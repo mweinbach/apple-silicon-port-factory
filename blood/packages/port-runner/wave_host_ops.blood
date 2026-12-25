@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// `WaveHost` v2 Tier-0 MVP opcode handlers (all 34 Tier-0 ops plus the 5
-/// lightweight helpers `DEBUG_OUTPUT`, `IS_DEBUGGER_PRESENT`, `HEAP_VALIDATE`,
-/// `CALL_GUEST_COM_SLOT`, and `ENCODE_DECODE_POINTER`).
+/// `WaveHost` v2 Tier-0..3 top-level dispatcher and Tier-0 inline handlers.
 ///
-/// Unimplemented Tier-1/2/3 opcodes return `WAVE_HOST_NOT_SUPPORTED` (`-6`)
-/// cleanly so subsequent phases can light them up incrementally.
+/// Tier-1/2/3 category handlers live in `wave_host_t*.blood` (`170` `LIVE` ops
+/// total across `T0=34/34`, `T1=56/56`, `T2=71/81`, `T3=9/13`; `14` ops with no
+/// host primitive return `WAVE_HOST_NOT_SUPPORTED` (`-6`) honestly).
 namespace port_runner
 
-priv const WAVE_HOST_CAPS_T0: u64 = 0x1u64
 priv const WAVE_HOST_MAX_IO_LEN: u64 = 64u64 * 1024u64 * 1024u64
 priv const WAVE_HOST_MAX_LOG_LEN: u64 = 4096u64
 priv const WAVE_HOST_MAX_CALL_ARGS: u32 = 64u32
@@ -576,63 +574,7 @@ priv fn wave_dispatch_dll_export(
     let .Some(args) = wave_collect_call_args(req, false, WAVE_HOST_MAX_CALL_ARGS) else {
         return port_wave_abi.WAVE_HOST_INVALID_ARG
     }
-    let n = args.len()
-    let tf = get_thread_frame(h)
-    let call_rsp = tf.active_rsp
-    if n > 4u64 {
-        let extra_n = n - 4u64
-        let .Some(cb_rsp) = callback_entry_rsp(tf.active_rsp, tf.stack_limit, tf.stack_base) else {
-            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
-        }
-        let frame_bytes = (0x20u64 + extra_n * 8u64 + 15u64) & (std.u64.MAX ^ 15u64)
-        if cb_rsp <= frame_bytes { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
-        call_rsp = cb_rsp - frame_bytes
-        if validate_win64_frame_bounds(cb_rsp, extra_n, tf.stack_limit, tf.stack_base).is_none() {
-            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
-        }
-        for i in 0u64..extra_n {
-            if (try port_guest_mem.wr_u64(call_rsp + 0x20u64 + i * 8u64, args[4u64 + i])).is_err() {
-                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
-            }
-        }
-    }
-    let cpu = x86_cpu.Cpu.new()
-    cpu.write_gpr(.RSP, call_rsp)
-    cpu.write_gpr(.RCX, if n > 0u64 { args[0] } else { 0u64 })
-    cpu.write_gpr(.RDX, if n > 1u64 { args[1] } else { 0u64 })
-    cpu.write_gpr(.R8, if n > 2u64 { args[2] } else { 0u64 })
-    cpu.write_gpr(.R9, if n > 3u64 { args[3] } else { 0u64 })
-    cpu.jx.teb = tf.teb_va
-    if (req.xmm_mask & 1u32) != 0u32 { cpu.xmm_set(0u8, req.x0_lo, req.x0_hi) }
-    if (req.xmm_mask & 2u32) != 0u32 { cpu.xmm_set(1u8, req.x1_lo, req.x1_hi) }
-    if (req.xmm_mask & 4u32) != 0u32 { cpu.xmm_set(2u8, req.x2_lo, req.x2_hi) }
-    if (req.xmm_mask & 8u32) != 0u32 { cpu.xmm_set(3u8, req.x3_lo, req.x3_hi) }
-
-    let empty_ext: Vec<ExtHandle> = Vec.new_linear()
-    defer close_ext_handle_vec(move empty_ext)
-    match dispatch_host_call(h, empty_ext, target_va, x86_exec.DEFAULT_RETURN_SENTINEL, 0u64, mut cpu) {
-        .Continue { rax } => {
-            rep.r0 = rax
-            rep.r1 = cpu.gpr[x86_cpu.GPR_RDX]
-            let (xl, xh) = cpu.xmm_get(0u8)
-            rep.xmm0_lo = xl
-            rep.xmm0_hi = xh
-            port_wave_abi.WAVE_HOST_OK
-        }
-        .ContinueCpu => {
-            rep.r0 = cpu.gpr[x86_cpu.GPR_RAX]
-            rep.r1 = cpu.gpr[x86_cpu.GPR_RDX]
-            let (xl, xh) = cpu.xmm_get(0u8)
-            rep.xmm0_lo = xl
-            rep.xmm0_hi = xh
-            port_wave_abi.WAVE_HOST_OK
-        }
-        .Stop(ps) => {
-            meta_set_pending_if_none(h, ps)
-            rep.status_flags = 1u32
-            port_wave_abi.WAVE_HOST_TRAP
-        }
-    }
+    wave_call_va(h, target_va, args.view_of(), req, mut rep)
 }
 
 priv fn dispatch_wave_host_op_with_layers(
@@ -696,7 +638,28 @@ priv fn dispatch_wave_host_op_with_layers(
             }
             port_wave_abi.WAVE_HOST_OK
         }
-        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        _ => match req.op >> 8u32 {
+            0x02u32 => wave_op_section(h, req, mut rep)
+            0x04u32 => wave_op_ole_strings(h, req, mut rep)
+            0x06u32 => wave_op_registry(h, req, mut rep)
+            0x07u32 => wave_op_vfs(h, req, mut rep)
+            0x08u32 => wave_op_handles_sync(h, req, mut rep)
+            0x09u32 => wave_op_threads_proc(h, req, mut rep)
+            0x0Au32 => wave_op_loader(h, req, mut rep)
+            0x0Bu32 => wave_op_com(h, req, mut rep)
+            0x0Cu32 => wave_op_user32(h, req, mut rep)
+            0x0Du32 => wave_op_gdi32(h, req, mut rep)
+            0x0Eu32 => wave_op_clock_tail(h, req, mut rep)
+            0x0Fu32 => wave_op_crypto_with_layers(h, req, mut rep)
+            0x10u32 => wave_op_security(h, req, mut rep)
+            0x11u32 => wave_op_net(h, req, mut rep)
+            0x12u32 => wave_op_locale(h, req, mut rep)
+            0x13u32 => wave_op_env_sys_power(h, req, mut rep)
+            0x14u32 => wave_op_eh_tail(h, req, mut rep)
+            0x15u32 => wave_op_diag_dev(h, req, mut rep)
+            0x16u32 => wave_op_media_mw(h, req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
     }
 }
 
@@ -707,16 +670,35 @@ priv fn dispatch_wave_host_op(
 ) -> i32 needs { RunnerHostServices } {
     let h = ctx.h
     let cat = req.op >> 8u32
-    if cat == 0x01u32 || cat == 0x02u32 {
+    if cat == 0x01u32 {
+        return wave_op_mem_and_vm(h, req, mut rep)
+    }
+    if cat == 0x02u32 {
+        if req.op == port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK {
+            return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        if req.op == port_wave_abi.WAVE_OP_VM_FLUSH_ICACHE {
+            return wave_op_vm_flush_icache(h, req, mut rep)
+        }
+        if req.op == port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN
+            || req.op == port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP
+        {
+            return run_with_wave_base_layers(ctx, req, mut rep)
+        }
         return wave_op_mem_and_vm(h, req, mut rep)
     }
     if cat == 0x03u32 {
         return wave_op_heap_and_alloc(h, req, mut rep)
     }
+    if cat == 0x17u32 {
+        return wave_op_shared_handles(ctx, req, mut rep)
+    }
     match req.op {
         port_wave_abi.WAVE_OP_PING_CAPS => {
             rep.r0 = port_wave_abi.WAVE_ABI_VERSION.to_u64()
-            rep.r1 = WAVE_HOST_CAPS_T0
+            rep.r1 = WAVE_HOST_CAPS_ALL
+            rep.r2 = WAVE_HOST_LIVE_OP_COUNT
+            rep.r3 = port_wave_abi.WAVE_OP_COUNT.to_u64()
             port_wave_abi.WAVE_HOST_OK
         }
         port_wave_abi.WAVE_OP_GET_ABI_VERSION => {
@@ -844,6 +826,90 @@ priv fn dispatch_wave_host_op(
             }
             port_wave_abi.WAVE_HOST_OK
         }
-        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        port_wave_abi.WAVE_OP_PROCESS_CREATE => {
+            win32_rt_base.tls_set_last_error(WAVE_ERR_NOT_SUPPORTED)
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        port_wave_abi.WAVE_OP_RO_ACTIVATION_OP
+        | port_wave_abi.WAVE_OP_GDI32_REGION_CLIP
+        | port_wave_abi.WAVE_OP_GDI32_TRANSFORM
+        | port_wave_abi.WAVE_OP_GDI32_COLOR_PAL
+        | port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK
+        | port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP
+        | port_wave_abi.WAVE_OP_SCM_OP
+        | port_wave_abi.WAVE_OP_WMI_PDH_OP
+        | port_wave_abi.WAVE_OP_GPU_KMT_OP
+        | port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        port_wave_abi.WAVE_OP_RANDOM_BYTES => wave_op_random_bytes(req, mut rep)
+        port_wave_abi.WAVE_OP_BCRYPT_HASH_OP => wave_op_bcrypt_hash(req, mut rep)
+        port_wave_abi.WAVE_OP_BCRYPT_HMAC_OP => wave_op_bcrypt_hmac(req, mut rep)
+        port_wave_abi.WAVE_OP_BCRYPT_CIPHER_OP => wave_op_bcrypt_cipher(req, mut rep)
+        port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP => {
+            if req.subop <= 4u64 {
+                wave_op_bcrypt_asym_fast(req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_CERT_STORE_OP => {
+            if req.subop == 9u64 || req.subop == 10u64 || req.subop == 12u64 {
+                wave_op_cert_apple(req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_CERT_CMS_VERIFY => {
+            if req.subop <= 3u64 {
+                wave_op_cms_apple(req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_DPAPI_SSPI_OP => {
+            if req.subop >= 10u64 {
+                wave_op_tls_apple(req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_HTTP_REQUEST => {
+            if req.subop <= 2u64 {
+                wave_op_http_apple(h, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_NET_PROXY_ONLINE => {
+            if req.subop == 0u64 {
+                rep.r0 = if with_meta(h, { mut m => m.net_online }) { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_ERROR_MODE_GET_SET => {
+            if req.subop <= 1u64 {
+                wave_op_error_mode_fast(h, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_NTSTATUS_TO_DOS => {
+            let st = u32_lo(req.a0).cast_signed()
+            rep.r0 = if req.subop == 1u64 {
+                win32_ntdll.rtl_nt_status_to_dos_error_no_teb(st).to_u64()
+            } else {
+                win32_ntdll.rtl_nt_status_to_dos_error(st).to_u64()
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        port_wave_abi.WAVE_OP_ZLIB_OP => wave_op_zlib(req, mut rep)
+        _ => {
+            if cat >= 0x04u32 && cat <= 0x16u32 {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            } else {
+                port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+        }
     }
 }

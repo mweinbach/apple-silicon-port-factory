@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-1/2 handlers for categories `0x0Bxx` (COM/OLE),
+/// `0x0Cxx` (User32/Windowing/Messages/Input), `0x0Dxx` (GDI32),
+/// `0x10xx` (Security/Token/Privilege/SID), and `0x17xx` (Shared Host Handles).
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 0x0Bxx — COM / OLE / WinRT (5 live; 0x0B06 RO_ACTIVATION_OP stays -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_com(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_CO_APARTMENT_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "ole32.dll", "CoInitializeEx", req, mut rep)
+            1u64 => wave_call_export_op(h, "ole32.dll", "CoInitialize", req, mut rep)
+            2u64 => wave_call_export_op(h, "ole32.dll", "CoUninitialize", req, mut rep)
+            3u64 => {
+                let tid = win32_kernel32.get_current_thread_id().to_u64()
+                let .Some(com) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let apt = com.apartment_for_thread(tid)
+                put_slot_with(h, SLOT_COM, move com) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+                if apt is .Some(entry) {
+                    rep.r0 = 1u64
+                    rep.r1 = match entry.model {
+                        .Sta => 0u64
+                        .Mta => 1u64
+                    }
+                    rep.r2 = entry.refcount
+                } else {
+                    rep.r0 = 0u64
+                    rep.r1 = 0u64
+                    rep.r2 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            4u64 => wave_call_export_op(h, "ole32.dll", "CoGetMalloc", req, mut rep)
+            5u64 => wave_call_export_op(h, "ole32.dll", "CoCreateGuid", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CO_CREATE_INSTANCE => match req.subop {
+            0u64 => wave_call_export_op(h, "ole32.dll", "CoCreateInstance", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT => match req.subop {
+            0u64 => wave_call_export_op(h, "ole32.dll", "CoGetClassObject", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CO_CLASS_REG => match req.subop {
+            0u64 => wave_call_export_op(h, "ole32.dll", "CoRegisterClassObject", req, mut rep)
+            1u64 => wave_call_export_op(h, "ole32.dll", "CoRevokeClassObject", req, mut rep)
+            2u64 => wave_call_export_op(h, "ole32.dll", "CoLockObjectExternal", req, mut rep)
+            3u64 => wave_call_export_op(h, "ole32.dll", "CoAddRefServerProcess", req, mut rep)
+            4u64 => wave_call_export_op(h, "ole32.dll", "CoReleaseServerProcess", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CO_MARSHAL_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "ole32.dll", "CreateStreamOnHGlobal", req, mut rep)
+            1u64 => wave_call_export_op(h, "ole32.dll", "CoSetProxyBlanket", req, mut rep)
+            2u64 => wave_call_export_op(h, "ole32.dll", "CoMarshalInterface", req, mut rep)
+            3u64 => wave_call_export_op(h, "ole32.dll", "CoUnmarshalInterface", req, mut rep)
+            4u64 => wave_call_export_op(h, "ole32.dll", "CoCreateFreeThreadedMarshaler", req, mut rep)
+            5u64 => wave_call_export_op(h, "ole32.dll", "CoGetObjectContext", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0Cxx — User32 / Windowing / Messages / Input (12 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_user32(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "CreateWindowExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "CreateWindowExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "DestroyWindow", req, mut rep)
+            3u64 => {
+                let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let live = if !uga.is_empty() { uga[0].user32.is_live_window(req.a0) } else { false }
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                rep.r0 = if live { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            4u64 => wave_call_export_op(h, "user32.dll", "GetDesktopWindow", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "GetWindowRect", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "GetClientRect", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "GetWindowThreadProcessId", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongPtrW", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongPtrA", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongA", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "GetWindowTextW", req, mut rep)
+            8u64 => wave_call_export_op(h, "user32.dll", "GetWindowTextA", req, mut rep)
+            9u64 => wave_call_export_op(h, "user32.dll", "GetWindowTextLengthA", req, mut rep)
+            10u64 => wave_call_export_op(h, "user32.dll", "IsIconic", req, mut rep)
+            11u64 => wave_call_export_op(h, "user32.dll", "GetWindow", req, mut rep)
+            12u64 => wave_call_export_op(h, "user32.dll", "GetTopWindow", req, mut rep)
+            13u64 => wave_call_export_op(h, "user32.dll", "GetDlgItem", req, mut rep)
+            14u64 => wave_call_export_op(h, "user32.dll", "GetWindowPlacement", req, mut rep)
+            15u64 => wave_call_export_op(h, "user32.dll", "GetFocus", req, mut rep)
+            16u64 => wave_call_export_op(h, "user32.dll", "GetActiveWindow", req, mut rep)
+            17u64 => wave_call_export_op(h, "user32.dll", "GetForegroundWindow", req, mut rep)
+            18u64 => wave_call_export_op(h, "user32.dll", "FindWindowExA", req, mut rep)
+            19u64 => wave_call_export_op(h, "user32.dll", "WindowFromPoint", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "ShowWindow", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "SetWindowPos", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "MoveWindow", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "SetWindowLongPtrW", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "SetWindowLongW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "SetWindowTextW", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "SetWindowTextA", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "SetFocus", req, mut rep)
+            8u64 => wave_call_export_op(h, "user32.dll", "SetForegroundWindow", req, mut rep)
+            9u64 => wave_call_export_op(h, "user32.dll", "SetCapture", req, mut rep)
+            10u64 => wave_call_export_op(h, "user32.dll", "ReleaseCapture", req, mut rep)
+            11u64 => wave_call_export_op(h, "user32.dll", "EnableWindow", req, mut rep)
+            12u64 => wave_call_export_op(h, "user32.dll", "InvalidateRect", req, mut rep)
+            13u64 => wave_call_export_op(h, "user32.dll", "SetDlgItemTextW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_CLASS_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "RegisterClassExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "RegisterClassExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "RegisterClassW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "RegisterClassA", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "UnregisterClassW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "DefWindowProcW", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "DefWindowProcA", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "CallWindowProcW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "SendMessageW", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "SendMessageA", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "PostMessageW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "PostMessageA", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "PostThreadMessageW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "PostThreadMessageA", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "PostQuitMessage", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_MSG_PUMP => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "PeekMessageW", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "PeekMessageA", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "GetMessageW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "GetMessageA", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "TranslateMessage", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "DispatchMessageW", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "DispatchMessageA", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "MsgWaitForMultipleObjectsEx", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_MONITOR_DPI => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "EnumDisplayMonitors", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "MonitorFromWindow", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "MonitorFromRect", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "MonitorFromPoint", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "GetMonitorInfoW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "GetMonitorInfoA", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "GetDpiForWindow", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "GetDisplayConfigBufferSizes", req, mut rep)
+            8u64 => wave_call_export_op(h, "user32.dll", "QueryDisplayConfig", req, mut rep)
+            9u64 => wave_call_export_op(h, "user32.dll", "DisplayConfigGetDeviceInfo", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_METRICS_SPI => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "GetSystemMetrics", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "GetSysColor", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "SystemParametersInfoW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "SystemParametersInfoA", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "AdjustWindowRectEx", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "ClientToScreen", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "ScreenToClient", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_INPUT_KBD => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "GetKeyState", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "GetAsyncKeyState", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "GetKeyboardState", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "SetKeyboardState", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "MapVirtualKeyW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "MapVirtualKeyA", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "MapVirtualKeyExW", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "MapVirtualKeyExA", req, mut rep)
+            8u64 => wave_call_export_op(h, "user32.dll", "ToUnicode", req, mut rep)
+            9u64 => wave_call_export_op(h, "user32.dll", "ToAscii", req, mut rep)
+            10u64 => wave_call_export_op(h, "user32.dll", "GetCursorPos", req, mut rep)
+            11u64 => wave_call_export_op(h, "user32.dll", "SetCursorPos", req, mut rep)
+            12u64 => wave_call_export_op(h, "user32.dll", "ClipCursor", req, mut rep)
+            13u64 => wave_call_export_op(h, "user32.dll", "GetClipCursor", req, mut rep)
+            14u64 => wave_call_export_op(h, "user32.dll", "ShowCursor", req, mut rep)
+            15u64 => wave_call_export_op(h, "user32.dll", "RegisterRawInputDevices", req, mut rep)
+            16u64 => wave_call_export_op(h, "user32.dll", "GetRawInputData", req, mut rep)
+            17u64 => wave_call_export_op(h, "user32.dll", "GetRawInputDeviceList", req, mut rep)
+            18u64 => wave_call_export_op(h, "user32.dll", "SendInput", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_CLIPBOARD => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "OpenClipboard", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "CloseClipboard", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "EmptyClipboard", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "GetClipboardData", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "SetClipboardData", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "IsClipboardFormatAvailable", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "RegisterClipboardFormatW", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "RegisterClipboardFormatA", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_TIMER_HOOK => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "SetTimer", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "KillTimer", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "MessageBoxW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "MessageBoxA", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "RegisterWindowMessageW", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "RegisterHotKey", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "UnregisterHotKey", req, mut rep)
+            7u64 => wave_call_export_op(h, "user32.dll", "RegisterDeviceNotificationW", req, mut rep)
+            8u64 => wave_call_export_op(h, "user32.dll", "UnregisterDeviceNotification", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => match req.subop {
+            0u64 => {
+                let interactive = with_meta(h) { mut m => m.windowed }
+                rep.r0 = if interactive { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            1u64 => wave_call_export_op(h, "user32.dll", "GetProcessWindowStation", req, mut rep)
+            2u64 => wave_call_export_op(h, "user32.dll", "GetUserObjectInformationW", req, mut rep)
+            3u64 => wave_call_export_op(h, "user32.dll", "GetGUIThreadInfo", req, mut rep)
+            4u64 => wave_call_export_op(h, "user32.dll", "GetProcessUIContextInformation", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0Dxx — GDI32 (5 live; 0x0D06..0x0D08 stay -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_gdi32(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_GDI32_DC_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "user32.dll", "GetDC", req, mut rep)
+            1u64 => wave_call_export_op(h, "user32.dll", "ReleaseDC", req, mut rep)
+            2u64 => wave_call_export_op(h, "gdi32.dll", "CreateCompatibleDC", req, mut rep)
+            3u64 => wave_call_export_op(h, "gdi32.dll", "DeleteDC", req, mut rep)
+            4u64 => wave_call_export_op(h, "gdi32.dll", "GetDeviceCaps", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "BeginPaint", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "EndPaint", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_GDI32_OBJECT_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "gdi32.dll", "SelectObject", req, mut rep)
+            1u64 => wave_call_export_op(h, "gdi32.dll", "DeleteObject", req, mut rep)
+            2u64 => wave_call_export_op(h, "gdi32.dll", "GetStockObject", req, mut rep)
+            3u64 => wave_call_export_op(h, "gdi32.dll", "GetObjectW", req, mut rep)
+            4u64 => wave_call_export_op(h, "gdi32.dll", "GetObjectA", req, mut rep)
+            5u64 => wave_call_export_op(h, "gdi32.dll", "GetCurrentObject", req, mut rep)
+            6u64 => wave_call_export_op(h, "gdi32.dll", "CreatePen", req, mut rep)
+            7u64 => wave_call_export_op(h, "gdi32.dll", "CreateSolidBrush", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_GDI32_BITMAP_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "gdi32.dll", "CreateBitmap", req, mut rep)
+            1u64 => wave_call_export_op(h, "gdi32.dll", "CreateCompatibleBitmap", req, mut rep)
+            2u64 => wave_call_export_op(h, "gdi32.dll", "CreateDIBSection", req, mut rep)
+            3u64 => wave_call_export_op(h, "gdi32.dll", "GetBitmapBits", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_GDI32_BLT_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "gdi32.dll", "BitBlt", req, mut rep)
+            1u64 => wave_call_export_op(h, "gdi32.dll", "StretchDIBits", req, mut rep)
+            2u64 => wave_call_export_op(h, "gdi32.dll", "SetDIBitsToDevice", req, mut rep)
+            3u64 => wave_call_export_op(h, "gdi32.dll", "PatBlt", req, mut rep)
+            4u64 => wave_call_export_op(h, "msimg32.dll", "AlphaBlend", req, mut rep)
+            5u64 => wave_call_export_op(h, "user32.dll", "FillRect", req, mut rep)
+            6u64 => wave_call_export_op(h, "user32.dll", "DrawFocusRect", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_GDI32_FONT_TEXT => match req.subop {
+            0u64 => wave_call_export_op(h, "gdi32.dll", "CreateFontA", req, mut rep)
+            1u64 => wave_call_export_op(h, "gdi32.dll", "CreateFontIndirectA", req, mut rep)
+            2u64 => wave_call_export_op(h, "gdi32.dll", "GetTextExtentPoint32W", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x10xx — Security / Token / Privilege / SID (4 live; 0x1005..0x1006 stay -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_security(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP => match req.subop {
+            0u64 => wave_call_export_op(h, "advapi32.dll", "OpenProcessToken", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtOpenProcessToken", req, mut rep)
+            2u64 => wave_call_export_op(h, "advapi32.dll", "DuplicateToken", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO => match req.subop {
+            0u64 => wave_call_export_op(h, "advapi32.dll", "GetTokenInformation", req, mut rep)
+            1u64 => wave_call_export_op(h, "advapi32.dll", "CheckTokenMembership", req, mut rep)
+            2u64 => {
+                let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let live = if !uga.is_empty() { uga[0].advapi32.is_live_token(req.a0) } else { false }
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                rep.r0 = if live { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            3u64 => {
+                let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let admin = if !uga.is_empty() { wave_uga_is_admin(uga[0]) } else { false }
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                rep.r0 = if admin { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            4u64 => {
+                let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let sid_opt: Option<Vec<u8>> = if !uga.is_empty() {
+                    (try uga[0].advapi32.default_user.encode()).ok()
+                } else {
+                    .None
+                }
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                let .Some(sb) = sid_opt else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                wave_write_host_bytes(req, mut rep, sb.view_of())
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_SEC_PRIVILEGE_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "advapi32.dll", "LookupPrivilegeValueA", req, mut rep)
+            1u64 => wave_call_export_op(h, "advapi32.dll", "AdjustTokenPrivileges", req, mut rep)
+            2u64 => wave_call_export_op(h, "advapi32.dll", "PrivilegeCheck", req, mut rep)
+            3u64 => wave_call_export_op(h, "advapi32.dll", "LookupPrivilegeValueW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT => match req.subop {
+            0u64 => wave_call_export_op(h, "advapi32.dll", "AllocateLocallyUniqueId", req, mut rep)
+            1u64 => wave_call_export_op(h, "advapi32.dll", "AllocateAndInitializeSid", req, mut rep)
+            2u64 => wave_call_export_op(h, "advapi32.dll", "FreeSid", req, mut rep)
+            3u64 => wave_call_export_op(h, "advapi32.dll", "IsValidSid", req, mut rep)
+            4u64 => wave_call_export_op(h, "advapi32.dll", "GetLengthSid", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x17xx — Shared Host Handle Registry (3 live; 0x1704 stays -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_shared_handles(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if req.op == port_wave_abi.WAVE_OP_SHARD_PEER_CALL {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    let extra_in: Vec<u8> = if req.op == port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER && req.in_len > 0u32 {
+        let n = req.in_len.to_u64()
+        if n > WAVE_MAX_SHARED_EXTRA || req.in_ptr == 0u64 {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let .Some(b) = wave_read_host_bytes(req.in_ptr, n) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        move b
+    } else {
+        []
+    }
+    let key = wave_shared_handle_key(req.a0, req.a1)
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    defer port_wave_abi.shared_table_release(move sh)
+    let (status, r0, r1, extra_out): (i32, u64, u64, Vec<u8>) = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let res: (i32, u64, u64, Vec<u8>) = match req.op {
+                    port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER => {
+                        let replaced = if value.entries.contains(key) { 1u64 } else { 0u64 }
+                        value.entries.insert(
+                            key.clone(),
+                            WaveSharedHandleEntry {
+                                native_val: req.a2
+                                flags: req.a3
+                                extra: std.mem.replace(mut extra_in, [])
+                            },
+                        )
+                        (port_wave_abi.WAVE_HOST_OK, replaced, value.entries.len(), [])
+                    }
+                    port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP => {
+                        if value.entries.get_view(key) is .Some(ev) {
+                            let cp: Vec<u8> = Vec.with_capacity(ev.extra.len())
+                            for i in 0u64..ev.extra.len() { cp.push(ev.extra[i]) }
+                            (port_wave_abi.WAVE_HOST_OK, ev.native_val, ev.flags, move cp)
+                        } else {
+                            (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, [])
+                        }
+                    }
+                    port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE => {
+                        if value.entries.remove(key) is .Some(ev) {
+                            (port_wave_abi.WAVE_HOST_OK, ev.native_val, ev.flags, [])
+                        } else {
+                            (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, [])
+                        }
+                    }
+                    _ => (port_wave_abi.WAVE_HOST_NOT_SUPPORTED, 0u64, 0u64, [])
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                move res
+            }
+            .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64, [])
+            .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64, 0u64, [])
+        }
+    }
+    if status != port_wave_abi.WAVE_HOST_OK {
+        return status
+    }
+    rep.r0 = r0
+    rep.r1 = r1
+    if req.op == port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP && !extra_out.is_empty() {
+        if req.out_ptr != 0u64 || req.out_cap > 0u32 {
+            return wave_write_host_bytes(req, mut rep, extra_out.view_of())
+        }
+        rep.out_len = extra_out.len().to_u32()
+    }
+    port_wave_abi.WAVE_HOST_OK
+}

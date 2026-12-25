@@ -27,6 +27,97 @@ priv fn wave_test_call_op(
     (rc, rep)
 }
 
+priv fn wave_test_call_bufs(
+    op: u32,
+    subop: u64,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.flags = flags
+    req.a0 = a0
+    req.a1 = a1
+    req.a2 = a2
+    req.a3 = a3
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out_buf)
+    (rc, rep)
+}
+
+test "wave_host_t123_ops_and_caps" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-wht-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        wt_run_t123_ops(tmp.path())?
+        wt_run_reentrancy(tmp.path())?
+    }
+}
+
+test "direct_host_bridges_7_w25_services" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-wdh-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        wt_run_direct_hosts(tmp.path())?
+    }
+}
+
 test "RunnerGuestIo and WaveGuestIo enforce 4 KiB subpage boundaries" {
     provide {
         std.sys.SystemFs,
@@ -350,8 +441,9 @@ test "WaveHost v2 Tier-0 MVP ops, nested clone, tls3 sync, and unsupported -6" {
         let (rc_lg, rep_lg) = wave_test_call_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert rc_lg == port_wave_abi.WAVE_HOST_OK && rep_lg.r0 == 0x456u64
 
-        let (rc_unsup, _) = wave_test_call_op(port_wave_abi.WAVE_OP_BSTR_ALLOC, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let (rc_unsup, _) = wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert rc_unsup == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert win32_rt_base.tls_get_last_error() == 50u32
     }
 }
 

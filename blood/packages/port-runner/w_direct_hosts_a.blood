@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `RunnerCrypt32CHost` (`0x15`) and `RunnerNcryptExtHost` (`0x6B`) layers
+/// bridging `win32-crypt32-c` and `win32-ncrypt-ext` to `port-runner`.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 1. `RunnerCrypt32CHost` (`win32-crypt32-c`, slot `0x15`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerCrypt32CHost(
+    move h: RunnerHandle,
+): win32_crypt32_c.Crypt32CHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_readable(addr: u64, len: u64) -> bool { runner_subpage_probe(h, addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { runner_subpage_probe(h, addr, len, true) }
+    fn is_valid_callback(va: u64) -> bool { wdh_is_valid_callback(h, va) }
+
+    fn call_guest(fn_va: u64, args: win32_crypt32_c.GuestCallArgs) -> Option<u64> {
+        let a: [u64; 9] = [args.a0, args.a1, args.a2, args.a3, args.a4, args.a5, args.a6, args.a7, args.a8]
+        invoke_guest_callback_args(h, fn_va, a).ok()
+    }
+
+    fn local_alloc(flags: u32, size: u64) -> u64 { wdh_local_alloc(h, flags, size) }
+    fn local_free(ptr: u64) { let _ = wdh_local_free(h, ptr) }
+    fn resolve_builtin_va(dll: str, symbol: str) -> Option<u64> { wave_resolve_export_va(h, dll, symbol) }
+
+    fn reg_open_current_user(sam: u32, out_hkey_va: u64) -> u32 {
+        let .Some(page) = acquire_burst_page(h) else { return WDH_ERR_NOT_ENOUGH_MEMORY }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u16(page.0, 0u16)
+        let a: [u64; 5] = [WDH_HKEY_CURRENT_USER, page.0, 0u64, sam.to_u64(), out_hkey_va]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_close_key(h_key: u64) -> u32 {
+        let a: [u64; 1] = [h_key]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegCloseKey", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_create_key_ex_w(args: win32_crypt32_c.RegCreateArgs) -> u32 {
+        let a: [u64; 9] = [
+            args.h_key, args.sub_key_va, args.reserved.to_u64(), args.class_va,
+            args.options.to_u64(), args.sam.to_u64(), args.sec_attr_va, args.out_key_va, args.out_disp_va,
+        ]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegCreateKeyExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_open_key_ex_w(h_key: u64, sub_key_va: u64, options: u32, sam: u32, out_key_va: u64) -> u32 {
+        let a: [u64; 5] = [h_key, sub_key_va, options.to_u64(), sam.to_u64(), out_key_va]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_delete_key_w(h_key: u64, sub_key_va: u64) -> u32 {
+        let a: [u64; 2] = [h_key, sub_key_va]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegDeleteKeyW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_delete_value_w(h_key: u64, value_name_va: u64) -> u32 {
+        let a: [u64; 2] = [h_key, value_name_va]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegDeleteValueW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_query_value_ex_w(h_key: u64, value_name_va: u64, type_va: u64, data_va: u64, cb_data_va: u64) -> u32 {
+        let a: [u64; 6] = [h_key, value_name_va, 0u64, type_va, data_va, cb_data_va]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegQueryValueExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_set_value_ex_w(h_key: u64, value_name_va: u64, reserved: u32, value_type: u32, data_va: u64, cb_data: u32) -> u32 {
+        let a: [u64; 6] = [h_key, value_name_va, reserved.to_u64(), value_type.to_u64(), data_va, cb_data.to_u64()]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegSetValueExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_enum_value_w(args: win32_crypt32_c.RegEnumValueArgs) -> u32 {
+        let a: [u64; 8] = [
+            args.h_key, args.index.to_u64(), args.name_va, args.cch_name_va,
+            0u64, args.type_va, args.data_va, args.cb_data_va,
+        ]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegEnumValueW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_enum_key_ex_w(h_key: u64, index: u32, name_va: u64, cch_name_va: u64) -> u32 {
+        let a: [u64; 8] = [h_key, index.to_u64(), name_va, cch_name_va, 0u64, 0u64, 0u64, 0u64]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegEnumKeyExW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_query_info_key_w(args: win32_crypt32_c.RegQueryInfoArgs) -> u32 {
+        let a: [u64; 12] = [
+            args.h_key, args.class_va, args.cch_class_va, 0u64,
+            args.sub_keys_va, args.max_sub_key_va, args.max_class_va,
+            args.values_va, args.max_val_name_va, args.max_val_len_va,
+            args.sec_desc_va, args.last_write_va,
+        ]
+        u32_lo(wdh_call_u64(h, "advapi32.dll", "RegQueryInfoKeyW", a) ?? WDH_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn crypt_enum_providers_w(index: u32, flags: u32, prov_type_va: u64, name_va: u64, cb_name_va: u64) -> (i32, u32) {
+        let a: [u64; 6] = [index.to_u64(), 0u64, flags.to_u64(), prov_type_va, name_va, cb_name_va]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptEnumProvidersW", a, WDH_ERR_NOT_SUPPORTED)
+        (if ok { 1i32 } else { 0i32 }, err)
+    }
+
+    fn crypt_set_provider_w(name_va: u64, prov_type: u32) -> (i32, u32) {
+        let a: [u64; 2] = [name_va, prov_type.to_u64()]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptSetProviderW", a, WDH_ERR_NOT_SUPPORTED)
+        (if ok { 1i32 } else { 0i32 }, err)
+    }
+
+    fn crypt_sign_hash_w(h_hash: u64, key_spec: u32, desc_va: u64, flags: u32, sig_va: u64, sig_len_va: u64) -> (i32, u32) {
+        let a: [u64; 6] = [h_hash, key_spec.to_u64(), desc_va, flags.to_u64(), sig_va, sig_len_va]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptSignHashW", a, WDH_ERR_NOT_SUPPORTED)
+        (if ok { 1i32 } else { 0i32 }, err)
+    }
+
+    fn crypt_verify_signature_w(h_hash: u64, sig_va: u64, sig_len: u32, h_pub_key: u64, desc_va: u64, flags: u32) -> (i32, u32) {
+        let a: [u64; 6] = [h_hash, sig_va, sig_len.to_u64(), h_pub_key, desc_va, flags.to_u64()]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptVerifySignatureW", a, WDH_ERR_NOT_SUPPORTED)
+        (if ok { 1i32 } else { 0i32 }, err)
+    }
+
+    fn crypt_get_prov_param_name(_h_prov: u64) -> (i32, u32) { (0i32, WDH_ERR_NOT_SUPPORTED) }
+
+    fn crypt_import_key(h_prov: u64, blob_va: u64, blob_len: u32, out_key_va: u64) -> (i32, u32) {
+        let a: [u64; 6] = [h_prov, blob_va, blob_len.to_u64(), 0u64, 0u64, out_key_va]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptImportKey", a, WDH_ERR_NOT_SUPPORTED)
+        (if ok { 1i32 } else { 0i32 }, err)
+    }
+
+    fn bcrypt_import_key_pair(alg_handle: u64, blob_type: str, blob: [u8]) -> Result<u64, u32> {
+        let need = 1024u64 + blob.len()
+        let .Some(sc) = wdh_alloc_scratch(need) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, 512u64, blob_type).is_none() { return .Err(WDH_ERR_INVALID_PARAMETER) }
+        let ph_va = sc.0 + 512u64
+        let blob_va = sc.0 + 528u64
+        port_guest_mem.GuestMemSys.wr_u64(ph_va, 0u64)
+        if !blob.is_empty() && (try port_guest_mem.write_from(blob_va, blob)).is_err() {
+            return .Err(WDH_ERR_ACCESS_DENIED)
+        }
+        let a: [u64; 7] = [alg_handle, 0u64, sc.0, ph_va, blob_va, blob.len(), 0u64]
+        let .Some(st_u) = wdh_call_u64(h, "bcrypt.dll", "BCryptImportKeyPair", a) else {
+            return .Err(WDH_ERR_NOT_SUPPORTED)
+        }
+        let st = u32_lo(st_u)
+        if st != 0u32 { return .Err(win32_ntdll.rtl_nt_status_to_dos_error_no_teb(st.cast_signed())) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(ph_va))
+    }
+
+    fn cert_acquire_signing_key(_cert_ctx_va: u64) -> Result<win32_crypt32_c.SigningKeyRef, u32> {
+        .Err(WDH_ERR_NOT_SUPPORTED)
+    }
+
+    fn crypt_release_context(h_prov: u64) {
+        let a: [u64; 2] = [h_prov, 0u64]
+        let _ = wdh_call_u64(h, "advapi32.dll", "CryptReleaseContext", a)
+    }
+
+    fn capi_key_is_rsa(_h_prov: u64, _key_spec: u32) -> Result<bool, u32> { .Err(WDH_ERR_NOT_SUPPORTED) }
+    fn capi_sign_bytes(_h_prov: u64, _key_spec: u32, _sig_oid: str, _data: [u8]) -> Result<Vec<u8>, u32> {
+        .Err(WDH_ERR_NOT_SUPPORTED)
+    }
+
+    fn create_cert_context_from_der(der: [u8]) -> u64 {
+        if der.is_empty() { return 0u64 }
+        let .Some(sc) = wdh_alloc_scratch(der.len()) else { return 0u64 }
+        defer wdh_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0, der)).is_err() { return 0u64 }
+        let a: [u64; 3] = [1u64, sc.0, der.len()]
+        wdh_call_u64(h, "crypt32.dll", "CertCreateCertificateContext", a) ?? 0u64
+    }
+
+    fn free_cert_context(ctx_va: u64) {
+        if ctx_va == 0u64 { return }
+        let a: [u64; 1] = [ctx_va]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCertificateContext", a)
+    }
+
+    fn store_open_memory() -> u64 {
+        let a: [u64; 5] = [2u64, 0u64, 0u64, 0u64, 0u64]
+        wdh_call_u64(h, "crypt32.dll", "CertOpenStore", a) ?? 0u64
+    }
+
+    fn store_add_encoded_cert(h_store: u64, encoding: u32, der: [u8], disp: u32) -> bool {
+        if h_store == 0u64 || der.is_empty() { return false }
+        let .Some(sc) = wdh_alloc_scratch(der.len()) else { return false }
+        defer wdh_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0, der)).is_err() { return false }
+        let a: [u64; 6] = [h_store, encoding.to_u64(), sc.0, der.len(), disp.to_u64(), 0u64]
+        (wdh_call_u64(h, "crypt32.dll", "CertAddEncodedCertificateToStore", a) ?? 0u64) != 0u64
+    }
+
+    fn store_close(h_store: u64) {
+        if h_store == 0u64 { return }
+        let a: [u64; 2] = [h_store, 0u64]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertCloseStore", a)
+    }
+
+    fn store_certs_der(h_store: u64) -> Result<Vec<Vec<u8>>, u32> {
+        if h_store == 0u64 { return .Err(WDH_ERR_INVALID_HANDLE) }
+        let out: Vec<Vec<u8>> = []
+        let prev: u64 = 0u64
+        let guard: u64 = 0u64
+        while guard < 1024u64 {
+            let a: [u64; 2] = [h_store, prev]
+            let cur = wdh_call_u64(h, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
+            if cur == 0u64 { break }
+            prev = cur
+            guard += 1u64
+            let .Ok(pb) = try port_guest_mem.probe_ld64(cur + 8u64) else { continue }
+            let .Ok(cb_u) = try port_guest_mem.probe_ld32(cur + 16u64) else { continue }
+            let cb = cb_u.to_u64()
+            if pb != 0u64 && cb > 0u64 && cb <= win32_crypt32.C32_MAX_DER_LEN {
+                let buf = Vec.zeroed_u8(cb)
+                if runner_subpage_read(h, pb, mut buf.view_of_mut()) {
+                    out.push(move buf)
+                }
+            }
+        }
+        .Ok(move out)
+    }
+
+    fn store_pfx_certs(h_store: u64, _flags: u32) -> Result<Vec<win32_crypt32_c.PfxCertEntry>, u32> {
+        if h_store == 0u64 { return .Err(WDH_ERR_INVALID_HANDLE) }
+        let out: Vec<win32_crypt32_c.PfxCertEntry> = []
+        let prev: u64 = 0u64
+        let guard: u64 = 0u64
+        while guard < 1024u64 {
+            let a: [u64; 2] = [h_store, prev]
+            let cur = wdh_call_u64(h, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
+            if cur == 0u64 { break }
+            prev = cur
+            guard += 1u64
+            let .Ok(pb) = try port_guest_mem.probe_ld64(cur + 8u64) else { continue }
+            let .Ok(cb_u) = try port_guest_mem.probe_ld32(cur + 16u64) else { continue }
+            let cb = cb_u.to_u64()
+            if pb != 0u64 && cb > 0u64 && cb <= win32_crypt32.C32_MAX_DER_LEN {
+                let buf = Vec.zeroed_u8(cb)
+                if runner_subpage_read(h, pb, mut buf.view_of_mut()) {
+                    out.push(win32_crypt32_c.PfxCertEntry { der: move buf, friendly_name_utf16le: .None })
+                }
+            }
+        }
+        .Ok(move out)
+    }
+
+    fn msg_snapshot_decoded(_h_msg: u64) -> Result<win32_crypt32_c.ExternalDecodedMsg, u32> {
+        .Err(WDH_ERR_NOT_SUPPORTED)
+    }
+    fn msg_commit_countersign(_commit: win32_crypt32_c.CountersignCommit) -> u32 { WDH_ERR_NOT_SUPPORTED }
+    fn verify_asymmetric_signature(_req: win32_crypt32_c.AsymmetricVerifyReq) -> i32 { -1i32 }
+    fn encrypt_3des_cbc(_key: [u8], _iv: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn rsa_encrypt_pkcs1(_n_be: [u8], _e_be: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `RunnerNcryptExtHost` (`win32-ncrypt-ext`, slot `0x6B`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerNcryptExtHost(
+    move h: RunnerHandle,
+): win32_ncrypt_ext.NcryptExtHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_readable(addr: u64, len: u64) -> bool { runner_subpage_probe(h, addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { runner_subpage_probe(h, addr, len, true) }
+    fn is_valid_mem_callback(va: u64) -> bool { wdh_is_valid_callback(h, va) }
+
+    fn call_guest(fn_va: u64, args: win32_ncrypt_ext.GuestCallArgs) -> Option<u64> {
+        let a: [u64; 8] = [args.a0, args.a1, args.a2, args.a3, args.a4, args.a5, args.a6, args.a7]
+        invoke_guest_callback_args(h, fn_va, a).ok()
+    }
+
+    fn local_alloc(flags: u32, size: u64) -> Option<u64> { .Some(wdh_local_alloc(h, flags, size)) }
+    fn local_free(va: u64) { let _ = wdh_local_free(h, va) }
+
+    fn bcrypt_open_alg(alg_name: str, flags: u32) -> win32_ncrypt_ext.HostBcHandle {
+        let .Some(page) = acquire_burst_page(h) else { return .Unavailable }
+        defer release_burst_page(h, page)
+        if wave_stage_utf16z(page.0 + 16u64, 512u64, alg_name).is_none() { return .Unavailable }
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let a: [u64; 4] = [page.0, page.0 + 16u64, 0u64, flags.to_u64()]
+        let .Some(st_u) = wdh_call_u64(h, "bcrypt.dll", "BCryptOpenAlgorithmProvider", a) else {
+            return .Unavailable
+        }
+        let st = u32_lo(st_u).cast_signed()
+        if st == 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(page.0)) } else { .Err(st) }
+    }
+
+    fn bcrypt_close_alg(h_alg: u64) -> win32_ncrypt_ext.HostBcStatus {
+        let a: [u64; 2] = [h_alg, 0u64]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptCloseAlgorithmProvider", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_generate_key_pair(_h_alg: u64, _bit_len: u32, _flags: u32) -> win32_ncrypt_ext.HostBcHandle {
+        .Unavailable
+    }
+    fn bcrypt_finalize_key_pair(_h_key: u64, _flags: u32) -> win32_ncrypt_ext.HostBcStatus { .Unavailable }
+
+    fn bcrypt_generate_symmetric_key(h_alg: u64, secret: [u8], flags: u32) -> win32_ncrypt_ext.HostBcHandle {
+        let .Some(sc) = wdh_alloc_scratch(64u64 + secret.len()) else { return .Unavailable }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        if !secret.is_empty() && (try port_guest_mem.write_from(sc.0 + 16u64, secret)).is_err() {
+            return .Unavailable
+        }
+        let a: [u64; 7] = [h_alg, sc.0, 0u64, 0u64, sc.0 + 16u64, secret.len(), flags.to_u64()]
+        let .Some(st_u) = wdh_call_u64(h, "bcrypt.dll", "BCryptGenerateSymmetricKey", a) else {
+            return .Unavailable
+        }
+        let st = u32_lo(st_u).cast_signed()
+        if st == 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(st) }
+    }
+
+    fn bcrypt_import_key_pair(h_alg: u64, blob_type: str, blob: [u8], flags: u32) -> win32_ncrypt_ext.HostBcHandle {
+        let .Some(sc) = wdh_alloc_scratch(1024u64 + blob.len()) else { return .Unavailable }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, 512u64, blob_type).is_none() { return .Unavailable }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 512u64, 0u64)
+        if !blob.is_empty() && (try port_guest_mem.write_from(sc.0 + 528u64, blob)).is_err() {
+            return .Unavailable
+        }
+        let a: [u64; 7] = [h_alg, 0u64, sc.0, sc.0 + 512u64, sc.0 + 528u64, blob.len(), flags.to_u64()]
+        let .Some(st_u) = wdh_call_u64(h, "bcrypt.dll", "BCryptImportKeyPair", a) else { return .Unavailable }
+        let st = u32_lo(st_u).cast_signed()
+        if st == 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 512u64)) } else { .Err(st) }
+    }
+
+    fn bcrypt_import_key(_h_alg: u64, _h_imp: u64, _bt: str, _blob: [u8], _flags: u32) -> win32_ncrypt_ext.HostBcHandle {
+        .Unavailable
+    }
+
+    fn bcrypt_export_key(
+        h_key: u64, h_export_key: u64, blob_type: str,
+        pb_output: u64, cb_output: u32, pcb_result: u64, flags: u32,
+    ) -> win32_ncrypt_ext.HostBcStatus {
+        let .Some(page) = acquire_burst_page(h) else { return .Unavailable }
+        defer release_burst_page(h, page)
+        if wave_stage_utf16z(page.0, 512u64, blob_type).is_none() { return .Unavailable }
+        let a: [u64; 7] = [h_key, h_export_key, page.0, pb_output, cb_output.to_u64(), pcb_result, flags.to_u64()]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptExportKey", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_destroy_key(h_key: u64) -> win32_ncrypt_ext.HostBcStatus {
+        let a: [u64; 1] = [h_key]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptDestroyKey", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_get_property(
+        h_obj: u64, prop: str, pb_output: u64, cb_output: u32, pcb_result: u64, flags: u32,
+    ) -> win32_ncrypt_ext.HostBcStatus {
+        let .Some(page) = acquire_burst_page(h) else { return .Unavailable }
+        defer release_burst_page(h, page)
+        if wave_stage_utf16z(page.0, 512u64, prop).is_none() { return .Unavailable }
+        let a: [u64; 6] = [h_obj, page.0, pb_output, cb_output.to_u64(), pcb_result, flags.to_u64()]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptGetProperty", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_set_property(h_obj: u64, prop: str, input: [u8], flags: u32) -> win32_ncrypt_ext.HostBcStatus {
+        let .Some(sc) = wdh_alloc_scratch(528u64 + input.len()) else { return .Unavailable }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, 512u64, prop).is_none() { return .Unavailable }
+        if !input.is_empty() && (try port_guest_mem.write_from(sc.0 + 512u64, input)).is_err() {
+            return .Unavailable
+        }
+        let a: [u64; 5] = [h_obj, sc.0, sc.0 + 512u64, input.len(), flags.to_u64()]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptSetProperty", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_crypt(args: win32_ncrypt_ext.BcCryptArgs) -> win32_ncrypt_ext.HostBcStatus {
+        let a: [u64; 10] = [
+            args.h_key, args.pb_input, args.cb_input.to_u64(), args.p_padding_info,
+            args.pb_iv, args.cb_iv.to_u64(), args.pb_output, args.cb_output.to_u64(),
+            args.pcb_result, args.dw_flags.to_u64(),
+        ]
+        let sym = if args.encrypt { "BCryptEncrypt" } else { "BCryptDecrypt" }
+        match wdh_call_u64(h, "bcrypt.dll", sym, a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_sign_hash(_args: win32_ncrypt_ext.BcSignArgs) -> win32_ncrypt_ext.HostBcStatus { .Unavailable }
+
+    fn bcrypt_verify_signature(args: win32_ncrypt_ext.BcVerifyArgs) -> win32_ncrypt_ext.HostBcStatus {
+        let a: [u64; 7] = [
+            args.h_key, args.p_padding_info, args.pb_hash, args.cb_hash.to_u64(),
+            args.pb_sig, args.cb_sig.to_u64(), args.dw_flags.to_u64(),
+        ]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptVerifySignature", a) {
+            .Some(st_u) => .Status(u32_lo(st_u).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn bcrypt_secret_agreement(_hp: u64, _hpub: u64, _f: u32) -> win32_ncrypt_ext.HostBcHandle { .Unavailable }
+    fn bcrypt_derive_key(_hs: u64, _kdf: str, _p: u64, _po: u64, _co: u32, _pr: u64, _f: u32) -> win32_ncrypt_ext.HostBcStatus {
+        .Unavailable
+    }
+    fn bcrypt_destroy_secret(_hs: u64) -> win32_ncrypt_ext.HostBcStatus { .Unavailable }
+    fn bcrypt_resolve_providers(_fv: u64, _ctx: u32, _f: u32) -> win32_ncrypt_ext.HostBcResolve { .Unavailable }
+    fn bcrypt_free_buffer(buf_va: u64) { let _ = wdh_heap_free(h, buf_va) }
+
+    fn aes_gcm_seal(_k: [u8], _n: [u8], _aad: [u8], _p: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
+    fn aes_gcm_open(_k: [u8], _n: [u8], _aad: [u8], _c: [u8], _t: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
+    fn chacha20_poly1305_seal(_k: [u8], _n: [u8], _aad: [u8], _p: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
+    fn chacha20_poly1305_open(_k: [u8], _n: [u8], _aad: [u8], _c: [u8], _t: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
+
+    fn capi_get_prov_param(h_prov: u64, param: u32, data_va: u64, len_va: u64, flags: u32) -> win32_ncrypt_ext.HostCapiStatus {
+        let a: [u64; 5] = [h_prov, param.to_u64(), data_va, len_va, flags.to_u64()]
+        let (ok, last_error) = wdh_call_bool_err(h, "advapi32.dll", "CryptGetProvParam", a, WDH_ERR_NOT_SUPPORTED)
+        win32_ncrypt_ext.HostCapiStatus { ok, last_error }
+    }
+
+    fn capi_get_key_param(h_key: u64, param: u32, data_va: u64, len_va: u64, flags: u32) -> win32_ncrypt_ext.HostCapiStatus {
+        let a: [u64; 5] = [h_key, param.to_u64(), data_va, len_va, flags.to_u64()]
+        let (ok, last_error) = wdh_call_bool_err(h, "advapi32.dll", "CryptGetKeyParam", a, WDH_ERR_NOT_SUPPORTED)
+        win32_ncrypt_ext.HostCapiStatus { ok, last_error }
+    }
+
+    fn capi_get_user_key(h_prov: u64, key_spec: u32) -> win32_ncrypt_ext.HostCapiHandle {
+        let .Some(page) = acquire_burst_page(h) else {
+            return win32_ncrypt_ext.HostCapiHandle { ok: false, last_error: WDH_ERR_NOT_ENOUGH_MEMORY, handle: 0u64 }
+        }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let a: [u64; 3] = [h_prov, key_spec.to_u64(), page.0]
+        let (ok, last_error) = wdh_call_bool_err(h, "advapi32.dll", "CryptGetUserKey", a, WDH_ERR_NOT_SUPPORTED)
+        let handle = if ok { port_guest_mem.GuestMemSys.rd_u64(page.0) } else { 0u64 }
+        win32_ncrypt_ext.HostCapiHandle { ok, last_error, handle }
+    }
+
+    fn capi_export_key(h_key: u64, h_exp_key: u64, blob_type: u32, flags: u32, data_va: u64, len_va: u64) -> win32_ncrypt_ext.HostCapiStatus {
+        let a: [u64; 6] = [h_key, h_exp_key, blob_type.to_u64(), flags.to_u64(), data_va, len_va]
+        let (ok, last_error) = wdh_call_bool_err(h, "advapi32.dll", "CryptExportKey", a, WDH_ERR_NOT_SUPPORTED)
+        win32_ncrypt_ext.HostCapiStatus { ok, last_error }
+    }
+
+    fn capi_destroy_key(h_key: u64) {
+        let a: [u64; 1] = [h_key]
+        let _ = wdh_call_u64(h, "advapi32.dll", "CryptDestroyKey", a)
+    }
+
+    fn event_create_manual_reset() -> win32_ncrypt_ext.HostEventCreated {
+        match wdh_event_create(h, true, false) {
+            .Some((handle, object_id)) => win32_ncrypt_ext.HostEventCreated { ok: true, handle, object_id }
+            .None => win32_ncrypt_ext.HostEventCreated { ok: false, handle: 0u64, object_id: 0u64 }
+        }
+    }
+
+    fn event_is_live(handle: u64, object_id: u64) -> bool {
+        wdh_event_object_id(h, handle) == .Some(object_id)
+    }
+
+    fn event_set(handle: u64, object_id: u64) {
+        let _ = wdh_event_set_checked(h, handle, .Some(object_id))
+    }
+
+    fn event_close(handle: u64) -> bool { wdh_event_close(h, handle) }
+
+    fn cert_acquire_private_key(cert_ctx_va: u64, flags: u32) -> win32_ncrypt_ext.HostCertKey {
+        let .Some(page) = acquire_burst_page(h) else {
+            return win32_ncrypt_ext.HostCertKey {}
+        }
+        defer release_burst_page(h, page)
+        let pk = page.0
+        let ps = page.0 + 8u64
+        let pf = page.0 + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(pk, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(ps, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(pf, 0u32)
+        let a: [u64; 6] = [cert_ctx_va, flags.to_u64(), 0u64, pk, ps, pf]
+        if (wdh_call_u64(h, "crypt32.dll", "CryptAcquireCertificatePrivateKey", a) ?? 0u64) == 0u64 {
+            return win32_ncrypt_ext.HostCertKey {}
+        }
+        win32_ncrypt_ext.HostCertKey {
+            ok: true
+            key_handle: port_guest_mem.GuestMemSys.rd_u64(pk)
+            key_spec: port_guest_mem.GuestMemSys.rd_u32(ps)
+            caller_free: port_guest_mem.GuestMemSys.rd_u32(pf) != 0u32
+        }
+    }
+
+    fn module_pin(image_name: str) -> Result<u64, i32> {
+        let base_opt: Option<u64> = with_mapper(h) { mut slot =>
+            let .Some(m) = slot else { return .None }
+            let mods = m.modules()
+            for i in 0u64..mods.len() {
+                if !mods[i].is_builtin && std.text.eq_ignore_ascii_case(mods[i].name, image_name) {
+                    return .Some(mods[i].base)
+                }
+            }
+            .None
+        }
+        let .Some(base) = base_opt else { return .Err(WDH_STATUS_DLL_NOT_FOUND) }
+        if !win32_kernel32.ModuleInfoHooks.add_ref(base) {
+            return .Err(WDH_STATUS_DLL_NOT_FOUND)
+        }
+        .Ok(base)
+    }
+
+    fn module_release(hmod: u64) {
+        if hmod == 0u64 { return }
+        let a: [u64; 1] = [hmod]
+        let _ = wdh_call_u64(h, "kernel32.dll", "FreeLibrary", a)
+    }
+
+    fn module_get_interface_proc(hmod: u64, proc_name: str) -> Result<u64, i32> {
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_STATUS_ENTRYPOINT_NOT_FOUND) }
+        defer release_burst_page(h, page)
+        let nb = std.bytes.of_str(proc_name)
+        if nb.len() >= 1024u64 { return .Err(WDH_STATUS_ENTRYPOINT_NOT_FOUND) }
+        if !nb.is_empty() && (try port_guest_mem.write_from(page.0, nb.view_of())).is_err() {
+            return .Err(WDH_STATUS_ENTRYPOINT_NOT_FOUND)
+        }
+        port_guest_mem.GuestMemSys.wr_u8(page.0 + nb.len(), 0u8)
+        let a: [u64; 2] = [hmod, page.0]
+        let va = wdh_call_u64(h, "kernel32.dll", "GetProcAddress", a) ?? 0u64
+        if va == 0u64 { .Err(WDH_STATUS_ENTRYPOINT_NOT_FOUND) } else { .Ok(va) }
+    }
+
+    fn module_is_valid_proc(hmod: u64, addr: u64) -> bool {
+        if hmod == 0u64 || addr == 0u64 { return false }
+        let same = win32_kernel32.ModuleInfoHooks.module_from_address(addr) == .Some(hmod)
+        same && wave_is_exec_va(h, addr)
+    }
+}

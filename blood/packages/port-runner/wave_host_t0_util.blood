@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared wire-codec, export-resolution, and Win64 dispatch helpers for
+/// `WaveHost` v2 Tier-1/2/3 handlers and the 7 direct W2-W5 `*Host` bridges.
+namespace port_runner
+
+priv const WAVE_HOST_CAPS_T0: u64 = 0x01u64
+priv const WAVE_HOST_CAPS_T1: u64 = 0x02u64
+priv const WAVE_HOST_CAPS_T2: u64 = 0x04u64
+priv const WAVE_HOST_CAPS_T3: u64 = 0x08u64
+priv const WAVE_HOST_CAPS_ALL: u64 = 0x0Fu64
+priv const WAVE_HOST_LIVE_OP_COUNT: u64 = 170u64
+
+priv const WAVE_MAX_CRYPTO_IO: u64 = 16u64 * 1024u64 * 1024u64
+priv const WAVE_MAX_SHARED_EXTRA: u64 = 4096u64
+priv const WAVE_MAX_STR_IO: u64 = 256u64 * 1024u64
+priv const WAVE_ERR_NOT_SUPPORTED: u32 = 50u32
+
+// ---------------------------------------------------------------------------
+// Per-runner cross-shard shared-handle registry (`0x1701..0x1703`, slot 7)
+// ---------------------------------------------------------------------------
+
+priv struct WaveSharedHandleEntry {
+    native_val: u64
+    flags: u64
+    extra: Vec<u8>
+}
+
+priv struct WaveSharedHandleTable {
+    entries: Map<str, WaveSharedHandleEntry>
+}
+
+priv fn new_wave_shared_handle_table() -> WaveSharedHandleTable {
+    WaveSharedHandleTable { entries: Map.new() }
+}
+
+priv fn wave_shared_handle_key(kind: u64, guest_handle: u64) -> str {
+    "$kind:$guest_handle"
+}
+
+// ---------------------------------------------------------------------------
+// Flat host-buffer wire codecs (align-1 safe via `port_guest_mem`)
+// ---------------------------------------------------------------------------
+
+priv fn wave_write_host_bytes(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n > std.u32.MAX.to_u64() {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    rep.out_len = n.to_u32()
+    if n == 0u64 {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if req.out_ptr == 0u64 || req.out_cap.to_u64() < n {
+        return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    }
+    if (try port_guest_mem.write_from(req.out_ptr, data)).is_err() {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wave_write_host_str(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    text: str,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    wave_write_host_bytes(req, mut rep, raw.view_of())
+}
+
+priv fn wave_read_utf8(
+    req: port_wave_abi.WaveHostReq,
+    max_len: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let n = req.in_len.to_u64()
+    if n == 0u64 {
+        return .Some("")
+    }
+    if n > max_len || req.in_ptr == 0u64 {
+        return .None
+    }
+    let .Some(bytes) = wave_read_host_bytes(req.in_ptr, n) else { return .None }
+    (try std.text.from_utf8_slice(bytes.view_of())).ok()
+}
+
+priv fn wave_rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() {
+        return .None
+    }
+    let v = buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+    .Some(v)
+}
+
+priv fn wave_rd_lp(buf: [u8], mut off: u64) -> Option<Vec<u8>> {
+    let .Some(len_u) = wave_rd_u32_le(buf, off) else { return .None }
+    let start = off + 4u64
+    let n = len_u.to_u64()
+    if n > buf.len() || start > buf.len() - n {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(buf[start + i])
+    }
+    off = start + n
+    .Some(move out)
+}
+
+priv fn wave_rd_rest(buf: [u8], off: u64) -> Vec<u8> {
+    if off >= buf.len() {
+        return []
+    }
+    let n = buf.len() - off
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(buf[off + i])
+    }
+    move out
+}
+
+priv fn wave_push_lp(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn wave_split_nul2(bytes: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let sep_opt: Option<u64> = for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(sep) = sep_opt else { return .None }
+    let left: Vec<u8> = Vec.with_capacity(sep)
+    for i in 0u64..sep { left.push(bytes[i]) }
+    let right_len = bytes.len() - sep - 1u64
+    let right: Vec<u8> = Vec.with_capacity(right_len)
+    for i in 0u64..right_len { right.push(bytes[sep + 1u64 + i]) }
+    .Some((move left, move right))
+}
+
+priv fn wave_stage_utf16z(dst_va: u64, cap_bytes: u64, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let enc = std.bytes.Bytes.new()
+    port_bytes.encode_utf16_le_into(text, mut enc)
+    let raw = enc.view_of()
+    let need = raw.len() + 2u64
+    if need > cap_bytes || dst_va == 0u64 {
+        return .None
+    }
+    if !raw.is_empty() && (try port_guest_mem.write_from(dst_va, raw)).is_err() {
+        return .None
+    }
+    if (try port_guest_mem.wr_u16(dst_va + raw.len(), 0u16)).is_err() {
+        return .None
+    }
+    .Some(raw.len() / 2u64)
+}
+
+priv fn wave_expand_env_in(env: [(str, str)], raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 37u8 {
+            let end_opt: Option<u64> = for j in (i + 1u64)..n {
+                if bytes[j] == 37u8 { break .Some(j) }
+            } else {
+                .None
+            }
+            if end_opt is .Some(end_j) && end_j > i + 1u64 {
+                if (try std.text.from_utf8_slice(bytes.view_of()[(i + 1u64)..end_j])) is .Ok(var_name) {
+                    let found_opt: Option<str> = for pair in env {
+                        if std.text.eq_ignore_ascii_case(pair.0, var_name) {
+                            break .Some(pair.1.clone())
+                        }
+                    } else {
+                        .None
+                    }
+                    if found_opt is .Some(val) {
+                        out.push_str(val)
+                        i = end_j + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    let raw_out = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw_out.view_of())
+}
+
+priv fn wave_sid_is_builtin_admin(sid: win32_user_gdi_advapi.Sid) -> bool {
+    sid.revision == 1u8
+        && sid.sub_authority_count == 2u8
+        && sid.identifier_authority[0] == 0u8
+        && sid.identifier_authority[1] == 0u8
+        && sid.identifier_authority[2] == 0u8
+        && sid.identifier_authority[3] == 0u8
+        && sid.identifier_authority[4] == 0u8
+        && sid.identifier_authority[5] == 5u8
+        && sid.sub_authorities[0] == 32u32
+        && sid.sub_authorities[1] == 544u32
+}
+
+priv fn wave_uga_is_admin(uga: win32_user_gdi_advapi.UserGdiAdvapiState) -> bool {
+    for grp in uga.advapi32.default_groups {
+        if (grp.attributes & 4u32) != 0u32 && wave_sid_is_builtin_admin(grp.sid) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wave_collect_op_args(
+    req: port_wave_abi.WaveHostReq,
+    max_n: u32,
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys } {
+    if req.args_ptr != 0u64 {
+        let n = req.nargs
+        if n > max_n { return .None }
+        let out: Vec<u64> = Vec.with_capacity(n.to_u64())
+        for i in 0u32..n {
+            let .Ok(v) = try port_guest_mem.probe_ld64(req.args_ptr + i.to_u64() * 8u64) else {
+                return .None
+            }
+            out.push(v)
+        }
+        return .Some(move out)
+    }
+    let inline_arr: [u64; 8] = [req.a0, req.a1, req.a2, req.a3, req.a4, req.a5, req.a6, req.a7]
+    let n = if req.nargs == 0u32 {
+        std.num.min(8u32, max_n)
+    } else {
+        if req.nargs > 8u32 || req.nargs > max_n { return .None }
+        req.nargs
+    }
+    let out: Vec<u64> = Vec.with_capacity(n.to_u64())
+    for i in 0u32..n {
+        out.push(inline_arr[i.to_u64()])
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Direct core-package export resolution (registry first, then core bands)
+// ---------------------------------------------------------------------------
+
+priv fn wave_resolve_uga_export(dll: str, name: str) -> Option<u64> {
+    let count = win32_user_gdi_advapi.EXPORT_COUNT
+    for i in 0u64..count {
+        if win32_user_gdi_advapi.export_entry(i.to_u32()) is .Some(e) {
+            if e.symbol == name && std.text.eq_ignore_ascii_case(e.dll, dll) {
+                return .Some(BAND_UGA_BASE + i * BAND_STRIDE)
+            }
+        }
+    }
+    .None
+}
+
+priv fn wave_resolve_core_band_va(dll: str, name: str) -> Option<u64> {
+    if std.text.eq_ignore_ascii_case(dll, "ntdll.dll") {
+        if win32_ntdll.export_id_by_name(name) is .Some(id) {
+            return .Some(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "kernel32.dll") {
+        if win32_kernel32.export_id_by_name(name) is .Some(id) {
+            return .Some(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "kernelbase.dll") {
+        if win32_registry.Export.from_name(name) is .Some(e) {
+            return .Some(BAND_REGISTRY_BASE + e.index() * BAND_STRIDE)
+        }
+        if win32_kernel32.export_id_by_name(name) is .Some(id) {
+            return .Some(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE)
+        }
+        return wave_resolve_uga_export("advapi32.dll", name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "advapi32.dll") {
+        if win32_registry.Export.from_name(name) is .Some(e) {
+            return .Some(BAND_REGISTRY_BASE + e.index() * BAND_STRIDE)
+        }
+        if wave_resolve_uga_export(dll, name) is .Some(va) {
+            return .Some(va)
+        }
+        return win32_crypt_extra.export_va(dll, name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "user32.dll") || std.text.eq_ignore_ascii_case(dll, "gdi32.dll") {
+        return wave_resolve_uga_export(dll, name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "ole32.dll")
+        || std.text.eq_ignore_ascii_case(dll, "oleaut32.dll")
+        || std.text.eq_ignore_ascii_case(dll, "combase.dll")
+        || std.text.eq_ignore_ascii_case(dll, "shell32.dll")
+        || std.text.eq_ignore_ascii_case(dll, "shlwapi.dll")
+    {
+        if win32_com_shell.export_id_by_name(name) is .Some(id) {
+            return .Some(BAND_COM_SHELL_BASE + id.to_u64() * BAND_STRIDE)
+        }
+        if win32_shell_misc.export_id_by_name(name) is .Some(id) {
+            return .Some(win32_shell_misc.DISPATCH_BASE + id.to_u64() * win32_shell_misc.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "ws2_32.dll") {
+        if win32_ws2.export_id_by_name(name) is .Some(id) {
+            return .Some(BAND_WS2_BASE + id.to_u64() * BAND_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "winmm.dll") {
+        if win32_winmm.Export.from_name(name) is .Some(e) {
+            return .Some(BAND_WINMM_BASE + e.index() * BAND_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "bcrypt.dll") || std.text.eq_ignore_ascii_case(dll, "bcryptprimitives.dll") {
+        if win32_bcrypt.BcryptExport.from_name(name) is .Some(e) {
+            return .Some(win32_bcrypt.DISPATCH_BASE + e.index() * win32_bcrypt.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "crypt32.dll") || std.text.eq_ignore_ascii_case(dll, "wintrust.dll") {
+        if win32_crypt32.Export.from_name(name) is .Some(e) {
+            return .Some(win32_crypt32.DISPATCH_BASE + e.index() * win32_crypt32.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "secur32.dll")
+        || std.text.eq_ignore_ascii_case(dll, "sspicli.dll")
+        || std.text.eq_ignore_ascii_case(dll, "cryptsp.dll")
+        || std.text.eq_ignore_ascii_case(dll, "dpapi.dll")
+    {
+        return win32_crypt_extra.export_va_by_name(name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "winhttp.dll")
+        || std.text.eq_ignore_ascii_case(dll, "wininet.dll")
+        || std.text.eq_ignore_ascii_case(dll, "dnsapi.dll")
+    {
+        if win32_net.Export.from_name(name) is .Some(e) {
+            return .Some(win32_net.DISPATCH_BASE + e.index() * win32_net.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "iphlpapi.dll") || std.text.eq_ignore_ascii_case(dll, "psapi.dll") {
+        if win32_shell_misc.export_id_by_name(name) is .Some(id) {
+            return .Some(win32_shell_misc.DISPATCH_BASE + id.to_u64() * win32_shell_misc.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "setupapi.dll") || std.text.eq_ignore_ascii_case(dll, "cfgmgr32.dll") {
+        if win32_setupapi.Export.from_name(name) is .Some(e) {
+            return .Some(win32_setupapi.DISPATCH_BASE + e.index() * win32_setupapi.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "hid.dll") {
+        if win32_input.hid_export_id(name) is .Some(id) {
+            return .Some(win32_input.DISPATCH_BASE + id.to_u64() * win32_input.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "xinput1_4.dll") || std.text.eq_ignore_ascii_case(dll, "xinput1_3.dll") {
+        if win32_input.xinput_export_id(name) is .Some(id) {
+            return .Some(win32_input.DISPATCH_BASE + id.to_u64() * win32_input.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "powrprof.dll") || std.text.eq_ignore_ascii_case(dll, "dbghelp.dll") {
+        if win32_dbghelp_imm.export_index_by_name(name) is .Some(idx) {
+            return .Some(win32_dbghelp_imm.DISPATCH_BASE + idx * win32_dbghelp_imm.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "mpr.dll")
+        || std.text.eq_ignore_ascii_case(dll, "msimg32.dll")
+        || std.text.eq_ignore_ascii_case(dll, "winspool.drv")
+    {
+        if win32_system_misc.export_id_by_name(name) is .Some(idx) {
+            return .Some(win32_system_misc.DISPATCH_BASE + idx * win32_system_misc.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "mfplat.dll") || std.text.eq_ignore_ascii_case(dll, "mf.dll") {
+        return win32_mf.export_va(name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "mmdevapi.dll") || std.text.eq_ignore_ascii_case(dll, "avrt.dll") {
+        if win32_audio.Export.from_dll_name(dll, name) is .Some(e) {
+            return .Some(win32_audio.DISPATCH_BASE + e.index() * win32_audio.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "xaudio2_9.dll") {
+        if win32_xaudio2.Export.from_name(name) is .Some(e) {
+            return .Some(win32_xaudio2.DISPATCH_BASE + e.index() * win32_xaudio2.DISPATCH_STRIDE)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "steam_api64.dll") {
+        if win32_steam.export_id_by_name(name) is .Some(id) {
+            return win32_steam.export_va_by_id(id)
+        }
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "eossdk-win64-shipping.dll") {
+        if win32_eos.export_id_by_name(name) is .Some(id) {
+            return win32_eos.export_va_by_id(id)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn wave_resolve_export_va(h: RunnerHandle, dll: str, name: str) -> Option<u64> {
+    let from_reg: Option<u64> = with_mapper(h) { mut slot =>
+        if slot is .Some(m) {
+            match (try m.registry.resolve(dll, .Name(name.clone()))) {
+                .Ok(.FnPtr(va)) => .Some(va)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    }
+    if from_reg.is_some() {
+        return from_reg
+    }
+    wave_resolve_core_band_va(dll, name)
+}
+
+priv fn wave_call_va(
+    h: RunnerHandle,
+    target_va: u64,
+    args: [u64],
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if target_va == 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let n = args.len()
+    if n > WAVE_HOST_MAX_CALL_ARGS.to_u64() {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let is_dispatch = resolve_dispatch_va(target_va).is_some()
+        || with_meta(h) { mut m => m.thunk_map.contains(target_va) }
+        || resolve_slab_meta_thunk_va(h, target_va).is_some()
+    if !is_dispatch {
+        if wave_is_exec_va(h, target_va) {
+            return wave_invoke_guest_full(h, target_va, args, req, mut rep)
+        }
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    let tf = get_thread_frame(h)
+    let prev_rsp = tf.active_rsp
+    let call_rsp = prev_rsp
+    if n > 4u64 {
+        let extra_n = n - 4u64
+        let .Some(cb_rsp) = callback_entry_rsp(prev_rsp, tf.stack_limit, tf.stack_base) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        let frame_bytes = (0x20u64 + extra_n * 8u64 + 15u64) & (std.u64.MAX ^ 15u64)
+        if cb_rsp <= frame_bytes {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        call_rsp = cb_rsp - frame_bytes
+        if validate_win64_frame_bounds(cb_rsp, extra_n, tf.stack_limit, tf.stack_base).is_none() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        for i in 0u64..extra_n {
+            if (try port_guest_mem.wr_u64(call_rsp + 0x20u64 + i * 8u64, args[4u64 + i])).is_err() {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+        }
+    }
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, call_rsp)
+    cpu.write_gpr(.RCX, if n > 0u64 { args[0] } else { 0u64 })
+    cpu.write_gpr(.RDX, if n > 1u64 { args[1] } else { 0u64 })
+    cpu.write_gpr(.R8, if n > 2u64 { args[2] } else { 0u64 })
+    cpu.write_gpr(.R9, if n > 3u64 { args[3] } else { 0u64 })
+    cpu.jx.teb = tf.teb_va
+    if (req.xmm_mask & 1u32) != 0u32 { cpu.xmm_set(0u8, req.x0_lo, req.x0_hi) }
+    if (req.xmm_mask & 2u32) != 0u32 { cpu.xmm_set(1u8, req.x1_lo, req.x1_hi) }
+    if (req.xmm_mask & 4u32) != 0u32 { cpu.xmm_set(2u8, req.x2_lo, req.x2_hi) }
+    if (req.xmm_mask & 8u32) != 0u32 { cpu.xmm_set(3u8, req.x3_lo, req.x3_hi) }
+
+    defer set_thread_active_rsp(h, prev_rsp)
+    if n > 4u64 {
+        set_thread_active_rsp(h, call_rsp)
+    }
+    let empty_ext: Vec<ExtHandle> = Vec.new_linear()
+    defer close_ext_handle_vec(move empty_ext)
+    match dispatch_host_call(h, empty_ext, target_va, x86_exec.DEFAULT_RETURN_SENTINEL, 0u64, mut cpu) {
+        .Continue { rax } => {
+            rep.r0 = rax
+            rep.r1 = cpu.gpr[x86_cpu.GPR_RDX]
+            let (xl, xh) = cpu.xmm_get(0u8)
+            rep.xmm0_lo = xl
+            rep.xmm0_hi = xh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        .ContinueCpu => {
+            rep.r0 = cpu.gpr[x86_cpu.GPR_RAX]
+            rep.r1 = cpu.gpr[x86_cpu.GPR_RDX]
+            let (xl, xh) = cpu.xmm_get(0u8)
+            rep.xmm0_lo = xl
+            rep.xmm0_hi = xh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        .Stop(ps) => {
+            meta_set_pending_if_none(h, ps)
+            rep.status_flags = 1u32
+            port_wave_abi.WAVE_HOST_TRAP
+        }
+    }
+}
+
+priv fn wave_call_export(
+    h: RunnerHandle,
+    dll: str,
+    name: str,
+    args: [u64],
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(va) = wave_resolve_export_va(h, dll, name) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let zero_req = port_wave_abi.WaveHostReq.zero()
+    wave_call_va(h, va, args, zero_req, mut rep)
+}
+
+priv fn wave_call_export_op(
+    h: RunnerHandle,
+    dll: str,
+    name: str,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(va) = wave_resolve_export_va(h, dll, name) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let .Some(args) = wave_collect_op_args(req, WAVE_HOST_MAX_CALL_ARGS) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    wave_call_va(h, va, args.view_of(), req, mut rep)
+}

@@ -1,0 +1,1084 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-1/2/3 handlers for categories `0x0Fxx` (Random/Crypto/
+/// Cert/Schannel), `0x11xx` (Winsock/DNS/HTTP/Adapters/WNet), `0x15xx`
+/// (ETW/SetupAPI/Zlib), and `0x16xx` (Audio/MF/Steam/EOS).
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 0x0Fxx — Random / BCrypt / Cert / CMS / DPAPI / TLS (9 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_hash_digest_len(alg: i32) -> u64 {
+    match alg {
+        win32_bcrypt.SHIM_HASH_MD5 => 16u64
+        win32_bcrypt.SHIM_HASH_SHA1 => 20u64
+        win32_bcrypt.SHIM_HASH_SHA256 => 32u64
+        win32_bcrypt.SHIM_HASH_SHA384 => 48u64
+        win32_bcrypt.SHIM_HASH_SHA512 => 64u64
+        _ => 0u64
+    }
+}
+
+priv fn wave_bc_err_to_rc(rc: i32) -> i32 {
+    match rc {
+        win32_bcrypt.SHIM_OK => port_wave_abi.WAVE_HOST_OK
+        win32_bcrypt.SHIM_ERR_BUFFER_TOO_SMALL => port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+        win32_bcrypt.SHIM_ERR_UNSUPPORTED => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        win32_bcrypt.SHIM_ERR_INVALID_SIGNATURE => port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_c32_err_to_rc(rc: i32) -> i32 {
+    match rc {
+        win32_crypt32.C32_OK => port_wave_abi.WAVE_HOST_OK
+        win32_crypt32.C32_ERR_BUFFER_TOO_SMALL => port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+        win32_crypt32.C32_ERR_UNSUPPORTED => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        win32_crypt32.C32_ERR_NOT_FOUND => port_wave_abi.WAVE_HOST_NOT_FOUND
+        win32_crypt32.C32_ERR_AUTH => port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_random_bytes(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let n = if req.a0 > 0u64 { req.a0 } else { req.out_cap.to_u64() }
+    if n == 0u64 {
+        rep.out_len = 0u32
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if n > WAVE_MAX_CRYPTO_IO || req.out_ptr == 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if req.out_cap.to_u64() < n {
+        rep.out_len = n.to_u32()
+        return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    }
+    let buf = Vec.zeroed_u8(n)
+    let rc = win32_bcrypt.BcryptAppleFfi.random(mut buf.view_of_mut(), n.to_u32())
+    if rc != win32_bcrypt.SHIM_OK {
+        return wave_bc_err_to_rc(rc)
+    }
+    wave_write_host_bytes(req, mut rep, buf.view_of())
+}
+
+priv fn wave_op_bcrypt_hash(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 => {
+            let alg = u32_lo(req.a0).cast_signed()
+            let dlen = wave_hash_digest_len(alg)
+            if dlen == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let n = req.in_len.to_u64()
+            if n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let hh: u64 = 0u64
+            let rc1 = win32_bcrypt.BcryptAppleFfi.hash_create(alg, 0i32, 0i32, dummy, 0u32, mut hh)
+            if rc1 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc1) }
+            defer { let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(hh) }
+            let src: [u8] = if data.is_empty() { dummy } else { data.view_of() }
+            if n > 0u64 {
+                let rc2 = win32_bcrypt.BcryptAppleFfi.hash_update(hh, src, n.to_u32())
+                if rc2 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc2) }
+            }
+            let out = Vec.zeroed_u8(dlen)
+            let rc3 = win32_bcrypt.BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), dlen.to_u32())
+            if rc3 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc3) }
+            wave_write_host_bytes(req, mut rep, out.view_of())
+        }
+        1u64 => {
+            let alg = u32_lo(req.a0).cast_signed()
+            let reusable = if req.a1 != 0u64 { 1i32 } else { 0i32 }
+            let hh: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.hash_create(alg, 0i32, reusable, dummy, 0u32, mut hh)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = hh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let n = req.in_len.to_u64()
+            if n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let src: [u8] = if data.is_empty() { dummy } else { data.view_of() }
+            wave_bc_err_to_rc(win32_bcrypt.BcryptAppleFfi.hash_update(req.a0, src, n.to_u32()))
+        }
+        3u64 => {
+            let dlen = if req.a1 > 0u64 { req.a1 } else { req.out_cap.to_u64() }
+            if dlen == 0u64 || dlen > 128u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if req.out_ptr == 0u64 || req.out_cap.to_u64() < dlen {
+                rep.out_len = dlen.to_u32()
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            let out = Vec.zeroed_u8(dlen)
+            let rc = win32_bcrypt.BcryptAppleFfi.hash_finish(req.a0, mut out.view_of_mut(), dlen.to_u32())
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            wave_write_host_bytes(req, mut rep, out.view_of())
+        }
+        4u64 => {
+            let dst: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.hash_duplicate(req.a0, mut dst)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = dst
+            port_wave_abi.WAVE_HOST_OK
+        }
+        5u64 => wave_bc_err_to_rc(win32_bcrypt.BcryptAppleFfi.hash_destroy(req.a0))
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_bcrypt_hmac(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 => {
+            let alg = u32_lo(req.a0).cast_signed()
+            let dlen = wave_hash_digest_len(alg)
+            let n = req.in_len.to_u64()
+            if dlen == 0u64 || n < 4u64 || n > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let off: u64 = 0u64
+            let .Some(key) = wave_rd_lp(raw.view_of(), mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let data = wave_rd_rest(raw.view_of(), off)
+            let kslice: [u8] = if key.is_empty() { dummy } else { key.view_of() }
+            let hh: u64 = 0u64
+            let rc1 = win32_bcrypt.BcryptAppleFfi.hash_create(alg, 1i32, 0i32, kslice, key.len().to_u32(), mut hh)
+            if rc1 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc1) }
+            defer { let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(hh) }
+            if !data.is_empty() {
+                let rc2 = win32_bcrypt.BcryptAppleFfi.hash_update(hh, data.view_of(), data.len().to_u32())
+                if rc2 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc2) }
+            }
+            let out = Vec.zeroed_u8(dlen)
+            let rc3 = win32_bcrypt.BcryptAppleFfi.hash_finish(hh, mut out.view_of_mut(), dlen.to_u32())
+            if rc3 != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc3) }
+            wave_write_host_bytes(req, mut rep, out.view_of())
+        }
+        1u64 => {
+            let alg = u32_lo(req.a0).cast_signed()
+            let reusable = if req.a1 != 0u64 { 1i32 } else { 0i32 }
+            let n = req.in_len.to_u64()
+            if n > 65536u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(key) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let kslice: [u8] = if key.is_empty() { dummy } else { key.view_of() }
+            let hh: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.hash_create(alg, 1i32, reusable, kslice, n.to_u32(), mut hh)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = hh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_bcrypt_cipher(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 => {
+            let n = req.in_len.to_u64()
+            if n == 0u64 || n > 1024u64 || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(key) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let ch: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.cipher_create(
+                u32_lo(req.a0).cast_signed(),
+                u32_lo(req.a1).cast_signed(),
+                key.view_of(),
+                n.to_u32(),
+                mut ch,
+            )
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = ch
+            port_wave_abi.WAVE_HOST_OK
+        }
+        1u64 => wave_bc_err_to_rc(win32_bcrypt.BcryptAppleFfi.cipher_set_mode(req.a0, u32_lo(req.a1).cast_signed()))
+        2u64 => {
+            let dst: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.cipher_duplicate(req.a0, mut dst)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = dst
+            port_wave_abi.WAVE_HOST_OK
+        }
+        3u64 => {
+            let buf = Vec.zeroed_u8(256u64)
+            let out_len: u32 = 0u32
+            let rc = win32_bcrypt.BcryptAppleFfi.cipher_export_raw(req.a0, mut buf.view_of_mut(), 256u32, mut out_len)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            wave_write_host_bytes(req, mut rep, buf.view_of()[0u64..out_len.to_u64()])
+        }
+        4u64 => {
+            let n = req.in_len.to_u64()
+            if n < 4u64 || n > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let off: u64 = 0u64
+            let .Some(iv) = wave_rd_lp(raw.view_of(), mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let input = wave_rd_rest(raw.view_of(), off)
+            let is_enc = if (req.flags & 1u16) != 0u16 { 1i32 } else { 0i32 }
+            let pkcs7 = if (req.flags & 2u16) != 0u16 { 1i32 } else { 0i32 }
+            let query_only = if (req.flags & 4u16) != 0u16 { 1i32 } else { 0i32 }
+            let iv_dummy: [u8; 1] = [0u8]
+            let out_cap_est = input.len() + 32u64
+            let out = Vec.zeroed_u8(std.num.max(out_cap_est, 1u64))
+            let iv_len = iv.len().to_u32()
+            let out_buf_len = out.len().to_u32()
+            let out_len: u32 = 0u32
+            let in_s: [u8] = if input.is_empty() { dummy } else { input.view_of() }
+            let rc: i32 = if iv.is_empty() {
+                win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+                    req.a0, is_enc, pkcs7, query_only,
+                    mut iv_dummy, 0u32,
+                    in_s, input.len().to_u32(),
+                    mut out.view_of_mut(), out_buf_len, mut out_len,
+                )
+            } else {
+                win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+                    req.a0, is_enc, pkcs7, query_only,
+                    mut iv.view_of_mut(), iv_len,
+                    in_s, input.len().to_u32(),
+                    mut out.view_of_mut(), out_buf_len, mut out_len,
+                )
+            }
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = iv.len()
+            rep.r1 = out_len.to_u64()
+            if query_only != 0i32 {
+                rep.out_len = (iv.len() + out_len.to_u64()).to_u32()
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let b = std.bytes.Bytes.with_capacity(iv.len() + out_len.to_u64())
+            b.push_bytes(iv.view_of())
+            b.push_bytes(out.view_of()[0u64..out_len.to_u64()])
+            let packed = std.bytes.Bytes.into_vec(move b)
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        5u64 => wave_bc_err_to_rc(win32_bcrypt.BcryptAppleFfi.cipher_destroy(req.a0))
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_bcrypt_asym_fast(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 => {
+            let prf = u32_lo(req.a0).cast_signed()
+            let iters = req.a1
+            let out_n = req.a2
+            let n = req.in_len.to_u64()
+            if out_n == 0u64 || out_n > 4096u64 || iters == 0u64 || n < 4u64 || n > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let off: u64 = 0u64
+            let .Some(pw) = wave_rd_lp(raw.view_of(), mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let salt = wave_rd_rest(raw.view_of(), off)
+            let pws: [u8] = if pw.is_empty() { dummy } else { pw.view_of() }
+            let salts: [u8] = if salt.is_empty() { dummy } else { salt.view_of() }
+            let out = Vec.zeroed_u8(out_n)
+            let rc = win32_bcrypt.BcryptAppleFfi.pbkdf2(
+                prf, pws, pw.len().to_u32(), salts, salt.len().to_u32(), iters,
+                mut out.view_of_mut(), out_n.to_u32(),
+            )
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            wave_write_host_bytes(req, mut rep, out.view_of())
+        }
+        1u64 => {
+            let n = req.in_len.to_u64()
+            if n == 0u64 || n > 65536u64 || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(der) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let rh: u64 = 0u64
+            let rc = win32_bcrypt.BcryptAppleFfi.rsa_pub_create(u32_lo(req.a0), der.view_of(), n.to_u32(), mut rh)
+            if rc != win32_bcrypt.SHIM_OK { return wave_bc_err_to_rc(rc) }
+            rep.r0 = rh
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let n = req.in_len.to_u64()
+            if n < 4u64 || n > 65536u64 || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let off: u64 = 0u64
+            let .Some(dig) = wave_rd_lp(raw.view_of(), mut off) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let sig = wave_rd_rest(raw.view_of(), off)
+            if dig.is_empty() || sig.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let rc = win32_bcrypt.BcryptAppleFfi.rsa_verify(
+                req.a0, u32_lo(req.a1).cast_signed(), u32_lo(req.a2).cast_signed(), u32_lo(req.a3),
+                dig.view_of(), dig.len().to_u32(), sig.view_of(), sig.len().to_u32(),
+            )
+            if rc == win32_bcrypt.SHIM_OK {
+                rep.r0 = 1u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if rc == win32_bcrypt.SHIM_ERR_INVALID_SIGNATURE {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            wave_bc_err_to_rc(rc)
+        }
+        3u64 => wave_bc_err_to_rc(win32_bcrypt.BcryptAppleFfi.rsa_destroy(req.a0))
+        4u64 => {
+            let n = req.in_len.to_u64()
+            if (n & 1u64) != 0u64 || n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            if n == 0u64 { rep.r0 = 1u64; return port_wave_abi.WAVE_HOST_OK }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let half = n / 2u64
+            let eq = win32_bcrypt.BcryptAppleFfi.consttime_eq(
+                raw.view_of()[0u64..half], raw.view_of()[half..n], half.to_u32(),
+            )
+            rep.r0 = if eq != 0i32 { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_cert_apple(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let n = req.in_len.to_u64()
+    if n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    match req.subop {
+        9u64 => match (try win32_crypt32.validate_cert_der(raw.view_of())) {
+            .Ok(info) => {
+                let b = std.bytes.Bytes.new()
+                let sb = std.bytes.of_str(info.subject)
+                wave_push_lp(mut b, sb.view_of())
+                b.push_bytes(info.serial.view_of())
+                let packed = std.bytes.Bytes.into_vec(move b)
+                wave_write_host_bytes(req, mut rep, packed.view_of())
+            }
+            .Err(e) => {
+                win32_rt_base.tls_set_last_error(e.win32_code())
+                port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+        }
+        10u64 => {
+            let off: u64 = 0u64
+            let .Some(der) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(dig) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let sig = wave_rd_rest(raw.view_of(), off)
+            if der.is_empty() || dig.is_empty() || sig.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let rc = win32_crypt32.Crypt32AppleFfi.cert_verify_ecdsa(
+                der.view_of(), der.len().to_u32(), u32_lo(req.a0),
+                dig.view_of(), dig.len().to_u32(), sig.view_of(), sig.len().to_u32(),
+            )
+            if rc == win32_crypt32.C32_OK { rep.r0 = 1u64; return port_wave_abi.WAVE_HOST_OK }
+            if rc == win32_crypt32.C32_ERR_AUTH { rep.r0 = 0u64; return port_wave_abi.WAVE_HOST_OK }
+            wave_c32_err_to_rc(rc)
+        }
+        12u64 => match (try win32_crypt32.compute_digest(u32_lo(req.a0), raw.view_of())) {
+            .Ok(dig) => wave_write_host_bytes(req, mut rep, dig.view_of())
+            .Err(e) => {
+                win32_rt_base.tls_set_last_error(e.win32_code())
+                port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_cms_apple(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let n = req.in_len.to_u64()
+    if n == 0u64 || n > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    match req.subop {
+        0u64 => {
+            let ns: u32 = 0u32
+            let nc: u32 = 0u32
+            let hc: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.cms_inspect(raw.view_of(), n.to_u32(), mut ns, mut nc, mut hc)
+            if rc != win32_crypt32.C32_OK { return wave_c32_err_to_rc(rc) }
+            rep.r0 = ns.to_u64()
+            rep.r1 = nc.to_u64()
+            rep.r2 = hc.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        1u64 => {
+            let cap = std.num.max(req.out_cap.to_u64(), 1u64)
+            if cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let out = Vec.zeroed_u8(cap)
+            let out_len: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.cms_copy_content(raw.view_of(), n.to_u32(), mut out.view_of_mut(), cap.to_u32(), mut out_len)
+            if rc == win32_crypt32.C32_ERR_BUFFER_TOO_SMALL {
+                rep.out_len = out_len
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            if rc != win32_crypt32.C32_OK { return wave_c32_err_to_rc(rc) }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+        }
+        2u64 => {
+            let cap = std.num.max(req.out_cap.to_u64(), 1u64)
+            if cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let out = Vec.zeroed_u8(cap)
+            let out_len: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.cms_copy_cert(raw.view_of(), n.to_u32(), u32_lo(req.a0), mut out.view_of_mut(), cap.to_u32(), mut out_len)
+            if rc == win32_crypt32.C32_ERR_BUFFER_TOO_SMALL {
+                rep.out_len = out_len
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            if rc != win32_crypt32.C32_OK { return wave_c32_err_to_rc(rc) }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+        }
+        3u64 => {
+            let off: u64 = 0u64
+            let .Some(pfx) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let pass_opt: Option<str> = if req.a0 != 0u64 {
+                let pb = wave_rd_rest(raw.view_of(), off)
+                let .Ok(ps) = try std.text.from_utf8_slice(pb.view_of()) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                .Some(ps)
+            } else {
+                .None
+            }
+            match (try win32_crypt32.extract_pfx_certs_der(pfx.view_of(), pass_opt)) {
+                .Ok(certs) => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_u32_le(certs.len().to_u32())
+                    for c in certs { wave_push_lp(mut b, c.view_of()) }
+                    rep.r0 = certs.len()
+                    let packed = std.bytes.Bytes.into_vec(move b)
+                    wave_write_host_bytes(req, mut rep, packed.view_of())
+                }
+                .Err(e) => {
+                    win32_rt_base.tls_set_last_error(e.win32_code())
+                    port_wave_abi.WAVE_HOST_ACCESS_DENIED
+                }
+            }
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_tls_apple(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        10u64 => {
+            let .Some(sni) = wave_read_utf8(req, 1024u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let sb = std.bytes.of_str(sni)
+            let ss: [u8] = if sb.is_empty() { dummy } else { sb.view_of() }
+            let th: u64 = 0u64
+            let rc = win32_crypt32.Crypt32AppleFfi.tls_create(
+                ss, sb.len().to_u32(), u32_lo(req.a0), u32_lo(req.a1), u32_lo(req.a2), mut th,
+            )
+            rep.r0 = th
+            rep.ntstatus = rc
+            if rc == win32_crypt32.C32_TLS_OK { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+        }
+        11u64 => {
+            rep.ntstatus = win32_crypt32.Crypt32AppleFfi.tls_destroy(req.a0)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        12u64 | 15u64 => {
+            let n = req.in_len.to_u64()
+            let cap = std.num.max(req.out_cap.to_u64(), 1u64)
+            if n > WAVE_MAX_CRYPTO_IO || cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(inp) = wave_read_host_bytes(req.in_ptr, n) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let ins: [u8] = if inp.is_empty() { dummy } else { inp.view_of() }
+            let out = Vec.zeroed_u8(cap)
+            let consumed: u32 = 0u32
+            let missing: u32 = 0u32
+            let out_len: u32 = 0u32
+            let rc: i32 = if req.subop == 12u64 {
+                win32_crypt32.Crypt32AppleFfi.tls_handshake(
+                    req.a0, ins, n.to_u32(), mut consumed, mut missing,
+                    mut out.view_of_mut(), cap.to_u32(), mut out_len,
+                )
+            } else {
+                win32_crypt32.Crypt32AppleFfi.tls_decrypt(
+                    req.a0, ins, n.to_u32(), mut consumed, mut missing,
+                    mut out.view_of_mut(), cap.to_u32(), mut out_len,
+                )
+            }
+            rep.r0 = rc.cast_unsigned().to_u64()
+            rep.r1 = consumed.to_u64()
+            rep.r2 = missing.to_u64()
+            rep.ntstatus = rc
+            if rc == win32_crypt32.C32_TLS_ERR_BUFFER {
+                rep.out_len = out_len
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+        }
+        13u64 => {
+            let cap = std.num.max(req.out_cap.to_u64(), 1u64)
+            if cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let out = Vec.zeroed_u8(cap)
+            let out_len: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.tls_shutdown(req.a0, mut out.view_of_mut(), cap.to_u32(), mut out_len)
+            rep.r0 = rc.cast_unsigned().to_u64()
+            rep.ntstatus = rc
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+        }
+        14u64 => {
+            let n = req.in_len.to_u64()
+            let cap = std.num.max(req.out_cap.to_u64(), 1u64)
+            if n > WAVE_MAX_CRYPTO_IO || cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(inp) = wave_read_host_bytes(req.in_ptr, n) else { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            let ins: [u8] = if inp.is_empty() { dummy } else { inp.view_of() }
+            let out = Vec.zeroed_u8(cap)
+            let out_len: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.tls_encrypt(req.a0, ins, n.to_u32(), mut out.view_of_mut(), cap.to_u32(), mut out_len)
+            rep.r0 = rc.cast_unsigned().to_u64()
+            rep.ntstatus = rc
+            if rc == win32_crypt32.C32_TLS_ERR_BUFFER {
+                rep.out_len = out_len
+                return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+        }
+        16u64 => {
+            let proto: u32 = 0u32
+            let cs: u32 = 0u32
+            let ready: u32 = 0u32
+            let rc = win32_crypt32.Crypt32AppleFfi.tls_get_info(req.a0, mut proto, mut cs, mut ready)
+            rep.r0 = proto.to_u64()
+            rep.r1 = cs.to_u64()
+            rep.r2 = ready.to_u64()
+            rep.ntstatus = rc
+            if rc == win32_crypt32.C32_TLS_OK { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_crypto_with_layers(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_BCRYPT_ASYM_OP => match req.subop {
+            5u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptDeriveKeyPBKDF2", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_BCRYPT_PROVIDER_PROP => match req.subop {
+            0u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptOpenAlgorithmProvider", req, mut rep)
+            1u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptCloseAlgorithmProvider", req, mut rep)
+            2u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptGetProperty", req, mut rep)
+            3u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptSetProperty", req, mut rep)
+            4u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptGenRandom", req, mut rep)
+            5u64 => wave_call_export_op(h, "bcrypt.dll", "BCryptFreeBuffer", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CERT_STORE_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "crypt32.dll", "CertOpenStore", req, mut rep)
+            1u64 => wave_call_export_op(h, "crypt32.dll", "CertOpenSystemStoreW", req, mut rep)
+            2u64 => wave_call_export_op(h, "crypt32.dll", "CertCloseStore", req, mut rep)
+            3u64 => wave_call_export_op(h, "crypt32.dll", "CertFindCertificateInStore", req, mut rep)
+            4u64 => wave_call_export_op(h, "crypt32.dll", "CertEnumCertificatesInStore", req, mut rep)
+            5u64 => wave_call_export_op(h, "crypt32.dll", "CertAddEncodedCertificateToStore", req, mut rep)
+            6u64 => wave_call_export_op(h, "crypt32.dll", "CertDeleteCertificateFromStore", req, mut rep)
+            7u64 => wave_call_export_op(h, "crypt32.dll", "CertGetCertificateChain", req, mut rep)
+            8u64 => wave_call_export_op(h, "crypt32.dll", "CertVerifyCertificateChainPolicy", req, mut rep)
+            9u64 | 10u64 | 12u64 => wave_op_cert_apple(req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CERT_CMS_VERIFY => match req.subop {
+            0u64 | 1u64 | 2u64 | 3u64 => wave_op_cms_apple(req, mut rep)
+            4u64 => wave_call_export_op(h, "wintrust.dll", "WinVerifyTrust", req, mut rep)
+            5u64 => wave_call_export_op(h, "crypt32.dll", "CryptMsgOpenToDecode", req, mut rep)
+            6u64 => wave_call_export_op(h, "crypt32.dll", "CryptMsgClose", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_DPAPI_SSPI_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "crypt32.dll", "CryptProtectData", req, mut rep)
+            1u64 => wave_call_export_op(h, "crypt32.dll", "CryptUnprotectData", req, mut rep)
+            2u64 => wave_call_export_op(h, "dpapi.dll", "CryptProtectMemory", req, mut rep)
+            3u64 => wave_call_export_op(h, "dpapi.dll", "CryptUnprotectMemory", req, mut rep)
+            4u64 => wave_call_export_op(h, "secur32.dll", "AcquireCredentialsHandleW", req, mut rep)
+            5u64 => wave_call_export_op(h, "secur32.dll", "FreeCredentialsHandle", req, mut rep)
+            6u64 => wave_call_export_op(h, "secur32.dll", "InitializeSecurityContextW", req, mut rep)
+            7u64 => wave_call_export_op(h, "secur32.dll", "DeleteSecurityContext", req, mut rep)
+            8u64 => wave_call_export_op(h, "secur32.dll", "QueryContextAttributesW", req, mut rep)
+            9u64 => wave_call_export_op(h, "secur32.dll", "QueryCredentialsAttributesW", req, mut rep)
+            10u64 | 11u64 | 12u64 | 13u64 | 14u64 | 15u64 | 16u64 => wave_op_tls_apple(req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x11xx — Networking / Winsock / DNS / HTTP / WNet (8 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_http_apple(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 => {
+            if !with_meta(h, { mut m => m.net_online }) {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let n = req.in_len.to_u64()
+            if n < 12u64 || n > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let off: u64 = 0u64
+            let .Some(method) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(url) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(hdrs) = wave_rd_lp(raw.view_of(), mut off) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let body = wave_rd_rest(raw.view_of(), off)
+            if method.is_empty() || url.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let opts = win32_net.NetHttpOpts {
+                timeout_ms: u32_lo(req.a0)
+                max_body_bytes: u32_lo(req.a1)
+                redirect_policy: u32_lo(req.a2)
+                tls_ignore_flags: u32_lo(req.a3)
+            }
+            let meta = win32_net.NetHttpMeta.default()
+            let hs: [u8] = if hdrs.is_empty() { dummy } else { hdrs.view_of() }
+            let bs: [u8] = if body.is_empty() { dummy } else { body.view_of() }
+            let rc = win32_net.NetAppleFfi.http_request(
+                method.view_of(), method.len().to_u32(),
+                url.view_of(), url.len().to_u32(),
+                hs, hdrs.len().to_u32(),
+                bs, body.len().to_u32(),
+                opts, mut meta,
+            )
+            rep.ntstatus = rc
+            if rc != win32_net.NET_FFI_OK { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
+            rep.r0 = meta.resp_id
+            rep.r1 = meta.status_code.to_u64()
+            rep.r2 = meta.url_len.to_u64() | (meta.headers_len.to_u64() << 32u32)
+            rep.r3 = meta.body_len.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        1u64 => {
+            let ulen = req.a1
+            let hlen = req.a2
+            let blen = req.a3
+            if ulen > 65536u64 || hlen > 1048576u64 || blen > WAVE_MAX_CRYPTO_IO {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let ub = Vec.zeroed_u8(std.num.max(ulen, 1u64))
+            let hb = Vec.zeroed_u8(std.num.max(hlen, 1u64))
+            let bb = Vec.zeroed_u8(std.num.max(blen, 1u64))
+            let rc = win32_net.NetAppleFfi.http_copy(
+                req.a0,
+                mut ub.view_of_mut(), ulen.to_u32(),
+                mut hb.view_of_mut(), hlen.to_u32(),
+                mut bb.view_of_mut(), blen.to_u32(),
+            )
+            rep.ntstatus = rc
+            if rc != win32_net.NET_FFI_OK { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let b = std.bytes.Bytes.with_capacity(8u64 + ulen + hlen + blen)
+            wave_push_lp(mut b, ub.view_of()[0u64..ulen])
+            wave_push_lp(mut b, hb.view_of()[0u64..hlen])
+            b.push_bytes(bb.view_of()[0u64..blen])
+            let packed = std.bytes.Bytes.into_vec(move b)
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        2u64 => {
+            rep.ntstatus = win32_net.NetAppleFfi.http_free(req.a0)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_net(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_WS2_SOCKET_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "ws2_32.dll", "socket", req, mut rep)
+            1u64 => wave_call_export_op(h, "ws2_32.dll", "WSASocketW", req, mut rep)
+            2u64 => wave_call_export_op(h, "ws2_32.dll", "closesocket", req, mut rep)
+            3u64 => wave_call_export_op(h, "ws2_32.dll", "shutdown", req, mut rep)
+            4u64 => wave_call_export_op(h, "ws2_32.dll", "ioctlsocket", req, mut rep)
+            5u64 => wave_call_export_op(h, "ws2_32.dll", "getsockopt", req, mut rep)
+            6u64 => wave_call_export_op(h, "ws2_32.dll", "setsockopt", req, mut rep)
+            7u64 => wave_call_export_op(h, "ws2_32.dll", "WSAStartup", req, mut rep)
+            8u64 => wave_call_export_op(h, "ws2_32.dll", "WSACleanup", req, mut rep)
+            9u64 => wave_call_export_op(h, "ws2_32.dll", "WSAGetLastError", req, mut rep)
+            10u64 => wave_call_export_op(h, "ws2_32.dll", "WSASetLastError", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_WS2_ADDR_IO => match req.subop {
+            0u64 => wave_call_export_op(h, "ws2_32.dll", "bind", req, mut rep)
+            1u64 => wave_call_export_op(h, "ws2_32.dll", "listen", req, mut rep)
+            2u64 => wave_call_export_op(h, "ws2_32.dll", "accept", req, mut rep)
+            3u64 => wave_call_export_op(h, "ws2_32.dll", "connect", req, mut rep)
+            4u64 => wave_call_export_op(h, "ws2_32.dll", "send", req, mut rep)
+            5u64 => wave_call_export_op(h, "ws2_32.dll", "recv", req, mut rep)
+            6u64 => wave_call_export_op(h, "ws2_32.dll", "sendto", req, mut rep)
+            7u64 => wave_call_export_op(h, "ws2_32.dll", "recvfrom", req, mut rep)
+            8u64 => wave_call_export_op(h, "ws2_32.dll", "select", req, mut rep)
+            9u64 => wave_call_export_op(h, "ws2_32.dll", "WSAPoll", req, mut rep)
+            10u64 => wave_call_export_op(h, "ws2_32.dll", "getsockname", req, mut rep)
+            11u64 => wave_call_export_op(h, "ws2_32.dll", "getpeername", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_WS2_EVENT_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "ws2_32.dll", "WSACreateEvent", req, mut rep)
+            1u64 => wave_call_export_op(h, "ws2_32.dll", "WSACloseEvent", req, mut rep)
+            2u64 => wave_call_export_op(h, "ws2_32.dll", "WSASetEvent", req, mut rep)
+            3u64 => wave_call_export_op(h, "ws2_32.dll", "WSAResetEvent", req, mut rep)
+            4u64 => wave_call_export_op(h, "ws2_32.dll", "WSAEventSelect", req, mut rep)
+            5u64 => wave_call_export_op(h, "ws2_32.dll", "WSAEnumNetworkEvents", req, mut rep)
+            6u64 => wave_call_export_op(h, "ws2_32.dll", "WSAWaitForMultipleEvents", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_DNS_RESOLVE => match req.subop {
+            0u64 => wave_call_export_op(h, "ws2_32.dll", "getaddrinfo", req, mut rep)
+            1u64 => wave_call_export_op(h, "ws2_32.dll", "GetAddrInfoW", req, mut rep)
+            2u64 => wave_call_export_op(h, "ws2_32.dll", "freeaddrinfo", req, mut rep)
+            3u64 => wave_call_export_op(h, "ws2_32.dll", "FreeAddrInfoW", req, mut rep)
+            4u64 => wave_call_export_op(h, "ws2_32.dll", "getnameinfo", req, mut rep)
+            5u64 => wave_call_export_op(h, "ws2_32.dll", "GetNameInfoW", req, mut rep)
+            6u64 => wave_call_export_op(h, "ws2_32.dll", "gethostname", req, mut rep)
+            7u64 => wave_call_export_op(h, "dnsapi.dll", "DnsQuery_A", req, mut rep)
+            8u64 => wave_call_export_op(h, "dnsapi.dll", "DnsQuery_W", req, mut rep)
+            9u64 => {
+                if !with_meta(h, { mut m => m.net_online }) {
+                    return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+                }
+                let .Some(q) = wave_read_utf8(req, 1024u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                if q.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                let qb = std.bytes.of_str(q)
+                let out = Vec.zeroed_u8(win32_net.NET_DNS_WIRE_BUF_BYTES)
+                let out_buf_len = win32_net.NET_DNS_WIRE_BUF_BYTES.to_u32()
+                let out_len: u32 = 0u32
+                let rc = win32_net.NetAppleFfi.dns_query(
+                    qb.view_of(), qb.len().to_u32(), (req.a0 & 0xFFFFu64).to_u16(), u32_lo(req.a1),
+                    mut out.view_of_mut(), out_buf_len, mut out_len,
+                )
+                rep.ntstatus = rc
+                if rc != win32_net.NET_FFI_OK { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len.to_u64()])
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_NET_ADAPTERS => match req.subop {
+            0u64 => wave_call_export_op(h, "iphlpapi.dll", "GetAdaptersAddresses", req, mut rep)
+            1u64 => wave_call_export_op(h, "iphlpapi.dll", "GetAdaptersInfo", req, mut rep)
+            2u64 => wave_call_export_op(h, "iphlpapi.dll", "GetIfTable", req, mut rep)
+            3u64 => wave_call_export_op(h, "iphlpapi.dll", "GetBestInterface", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_HTTP_REQUEST => match req.subop {
+            0u64 | 1u64 | 2u64 => wave_op_http_apple(h, req, mut rep)
+            3u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpOpen", req, mut rep)
+            4u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpConnect", req, mut rep)
+            5u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpOpenRequest", req, mut rep)
+            6u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpSendRequest", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_NET_PROXY_ONLINE => match req.subop {
+            0u64 => {
+                rep.r0 = if with_meta(h, { mut m => m.net_online }) { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            1u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpGetProxyForUrl", req, mut rep)
+            2u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpGetIEProxyConfigForCurrentUser", req, mut rep)
+            3u64 => wave_call_export_op(h, "winhttp.dll", "WinHttpGetDefaultProxyConfiguration", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_NET_WNET_RPC => match req.subop {
+            0u64 => wave_call_export_op(h, "mpr.dll", "WNetGetConnectionW", req, mut rep)
+            1u64 => wave_call_export_op(h, "mpr.dll", "WNetGetConnectionA", req, mut rep)
+            2u64 => wave_call_export_op(h, "mpr.dll", "WNetGetUniversalNameW", req, mut rep)
+            3u64 => wave_call_export_op(h, "mpr.dll", "WNetGetUserW", req, mut rep)
+            4u64 => wave_call_export_op(h, "mpr.dll", "WNetAddConnection2W", req, mut rep)
+            5u64 => wave_call_export_op(h, "mpr.dll", "WNetCancelConnection2W", req, mut rep)
+            6u64 => wave_call_export_op(h, "mpr.dll", "WNetOpenEnumW", req, mut rep)
+            7u64 => wave_call_export_op(h, "mpr.dll", "WNetCloseEnum", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x15xx — Zlib / ETW / SetupAPI (3 live; 0x1502 SCM & 0x1504 WMI stay -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_zlib(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dummy: [u8; 1] = [0u8]
+    match req.subop {
+        0u64 | 1u64 => {
+            let n = req.in_len.to_u64()
+            if n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let src: [u8] = if data.is_empty() { dummy } else { data.view_of() }
+            let seed = u32_lo(req.a0)
+            rep.r0 = if req.subop == 0u64 {
+                port_zlib.Zlib.crc32(seed, src, n.to_u32()).to_u64()
+            } else {
+                port_zlib.Zlib.adler32(seed, src, n.to_u32()).to_u64()
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let n = req.in_len.to_u64()
+            if n > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let src: [u8] = if data.is_empty() { dummy } else { data.view_of() }
+            let bound = port_zlib.Zlib.compress_bound(n)
+            let out = Vec.zeroed_u8(std.num.max(bound, 1u64))
+            let out_len = out.len()
+            let rc = port_zlib.Zlib.compress2(mut out.view_of_mut(), mut out_len, src, n, u32_lo(req.a0).cast_signed())
+            rep.ntstatus = rc
+            if rc != 0i32 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len])
+        }
+        3u64 => {
+            let n = req.in_len.to_u64()
+            let cap = if req.a0 > 0u64 { req.a0 } else { req.out_cap.to_u64() }
+            if n == 0u64 || n > WAVE_MAX_CRYPTO_IO || cap == 0u64 || cap > WAVE_MAX_CRYPTO_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let out = Vec.zeroed_u8(cap)
+            let out_len = cap
+            let rc = port_zlib.Zlib.uncompress(mut out.view_of_mut(), mut out_len, data.view_of(), n)
+            rep.ntstatus = rc
+            if rc == -5i32 { return port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL }
+            if rc != 0i32 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            wave_write_host_bytes(req, mut rep, out.view_of()[0u64..out_len])
+        }
+        4u64 => {
+            rep.r0 = port_zlib.Zlib.compress_bound(req.a0)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        5u64 => {
+            let rc: i32 = 0i32
+            let strm = port_zlib.Zlib.deflate_new(
+                u32_lo(req.a0).cast_signed(), u32_lo(req.a1).cast_signed(),
+                u32_lo(req.a2).cast_signed(), u32_lo(req.a3).cast_signed(), mut rc,
+            )
+            rep.r0 = strm
+            rep.r1 = rc.cast_unsigned().to_u64()
+            rep.ntstatus = rc
+            if rc == 0i32 { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+        }
+        6u64 | 10u64 => {
+            let n = req.in_len.to_u64()
+            let cap = req.out_cap.to_u64()
+            if n > WAVE_MAX_CRYPTO_IO || cap > WAVE_MAX_CRYPTO_IO { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let .Some(data) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let src: [u8] = if data.is_empty() { dummy } else { data.view_of() }
+            let out = Vec.zeroed_u8(std.num.max(cap, 1u64))
+            let consumed: u32 = 0u32
+            let written: u32 = 0u32
+            let adler: u32 = 0u32
+            let rc: i32 = if req.subop == 6u64 {
+                port_zlib.Zlib.deflate_step(
+                    req.a0, src, n.to_u32(), mut consumed,
+                    mut out.view_of_mut(), cap.to_u32(), mut written,
+                    u32_lo(req.a1).cast_signed(), mut adler,
+                )
+            } else {
+                port_zlib.Zlib.inflate_step(
+                    req.a0, src, n.to_u32(), mut consumed,
+                    mut out.view_of_mut(), cap.to_u32(), mut written,
+                    u32_lo(req.a1).cast_signed(), mut adler,
+                )
+            }
+            rep.r0 = rc.cast_unsigned().to_u64()
+            rep.r1 = consumed.to_u64()
+            rep.r2 = adler.to_u64()
+            rep.ntstatus = rc
+            if written > 0u32 {
+                return wave_write_host_bytes(req, mut rep, out.view_of()[0u64..written.to_u64()])
+            }
+            rep.out_len = 0u32
+            port_wave_abi.WAVE_HOST_OK
+        }
+        7u64 => { rep.r0 = port_zlib.Zlib.deflate_reset(req.a0).cast_unsigned().to_u64(); port_wave_abi.WAVE_HOST_OK }
+        8u64 => { rep.r0 = port_zlib.Zlib.deflate_free(req.a0).cast_unsigned().to_u64(); port_wave_abi.WAVE_HOST_OK }
+        9u64 => {
+            let rc: i32 = 0i32
+            let strm = port_zlib.Zlib.inflate_new(u32_lo(req.a0).cast_signed(), mut rc)
+            rep.r0 = strm
+            rep.r1 = rc.cast_unsigned().to_u64()
+            rep.ntstatus = rc
+            if rc == 0i32 { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+        }
+        11u64 => {
+            rep.r0 = port_zlib.Zlib.inflate_reset(req.a0, u32_lo(req.a1).cast_signed()).cast_unsigned().to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        12u64 => { rep.r0 = port_zlib.Zlib.inflate_free(req.a0).cast_unsigned().to_u64(); port_wave_abi.WAVE_HOST_OK }
+        13u64 => {
+            let ti: u64 = 0u64
+            let to: u64 = 0u64
+            let ad: u32 = 0u32
+            let rc = port_zlib.Zlib.stream_stats(req.a0, mut ti, mut to, mut ad)
+            rep.r0 = ti
+            rep.r1 = to
+            rep.r2 = ad.to_u64()
+            rep.ntstatus = rc
+            if rc == 0i32 { port_wave_abi.WAVE_HOST_OK } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_diag_dev(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_ETW_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "advapi32.dll", "EventRegister", req, mut rep)
+            1u64 => wave_call_export_op(h, "advapi32.dll", "EventUnregister", req, mut rep)
+            2u64 => wave_call_export_op(h, "advapi32.dll", "EventWriteTransfer", req, mut rep)
+            3u64 => wave_call_export_op(h, "advapi32.dll", "EventSetInformation", req, mut rep)
+            4u64 => wave_call_export_op(h, "advapi32.dll", "RegisterEventSourceW", req, mut rep)
+            5u64 => wave_call_export_op(h, "advapi32.dll", "DeregisterEventSource", req, mut rep)
+            6u64 => wave_call_export_op(h, "advapi32.dll", "ReportEventW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiGetClassDevsW", req, mut rep)
+            1u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiGetClassDevsA", req, mut rep)
+            2u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiEnumDeviceInterfaces", req, mut rep)
+            3u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", req, mut rep)
+            4u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiEnumDeviceInfo", req, mut rep)
+            5u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", req, mut rep)
+            6u64 => wave_call_export_op(h, "setupapi.dll", "SetupDiDestroyDeviceInfoList", req, mut rep)
+            7u64 => wave_call_export_op(h, "hid.dll", "HidD_GetHidGuid", req, mut rep)
+            8u64 => wave_call_export_op(h, "hid.dll", "HidD_GetAttributes", req, mut rep)
+            9u64 => wave_call_export_op(h, "hid.dll", "HidD_GetPreparsedData", req, mut rep)
+            10u64 => wave_call_export_op(h, "hid.dll", "HidD_FreePreparsedData", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x16xx — Audio / Media / Middleware (3 live; 0x1601 & 0x1605 stay -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_media_mw(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "mmdevapi.dll", "ActivateAudioInterfaceAsync", req, mut rep)
+            1u64 => wave_call_export_op(h, "xaudio2_9.dll", "XAudio2Create", req, mut rep)
+            2u64 => wave_call_export_op(h, "avrt.dll", "AvSetMmThreadCharacteristicsW", req, mut rep)
+            3u64 => wave_call_export_op(h, "avrt.dll", "AvRevertMmThreadCharacteristics", req, mut rep)
+            4u64 => wave_call_export_op(h, "winmm.dll", "timeGetTime", req, mut rep)
+            5u64 => wave_call_export_op(h, "winmm.dll", "waveOutGetNumDevs", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_MF_MEDIA_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "mfplat.dll", "MFStartup", req, mut rep)
+            1u64 => wave_call_export_op(h, "mfplat.dll", "MFShutdown", req, mut rep)
+            2u64 => wave_call_export_op(h, "mfplat.dll", "MFCreateAttributes", req, mut rep)
+            3u64 => wave_call_export_op(h, "mfplat.dll", "MFCreateMediaType", req, mut rep)
+            4u64 => wave_call_export_op(h, "mfplat.dll", "MFCreateMemoryBuffer", req, mut rep)
+            5u64 => wave_call_export_op(h, "mfplat.dll", "MFCreateSample", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_STEAM_EOS_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "steam_api64.dll", "SteamAPI_Init", req, mut rep)
+            1u64 => wave_call_export_op(h, "steam_api64.dll", "SteamAPI_Shutdown", req, mut rep)
+            2u64 => wave_call_export_op(h, "steam_api64.dll", "SteamAPI_RunCallbacks", req, mut rep)
+            3u64 => wave_call_export_op(h, "steam_api64.dll", "SteamAPI_IsSteamRunning", req, mut rep)
+            4u64 => wave_call_export_op(h, "eossdk-win64-shipping.dll", "EOS_Initialize", req, mut rep)
+            5u64 => wave_call_export_op(h, "eossdk-win64-shipping.dll", "EOS_Shutdown", req, mut rep)
+            6u64 => {
+                let app_opt = with_meta(h) { mut m => m.steam_app_id }
+                if app_opt is .Some(aid) {
+                    rep.r0 = 1u64
+                    rep.r1 = aid.to_u64()
+                } else {
+                    rep.r0 = 0u64
+                    rep.r1 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}

@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `RunnerBcryptSspiExtHost` (`0x6C`), `RunnerMiddleware1Host` (`0x9E`),
+/// `RunnerCryptoSec2Host` (`0xA2`), and `RunnerCryptoSec3Host` (`0xA3`) layers.
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 3. `RunnerBcryptSspiExtHost` (`win32-bcrypt-sspi-ext`, slot `0x6C`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerBcryptSspiExtHost(
+    move h: RunnerHandle,
+): win32_bcrypt_sspi_ext.BcryptSspiExtHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(runner_subpage_probe(h, addr, len, write))
+    }
+    fn is_unwritable_special_page(_addr: u64, _len: u64) -> bool { false }
+    fn shadow_heap_enabled() -> bool { false }
+
+    fn heap_alloc(size: u64, zero: bool) -> Option<u64> {
+        let p = wdh_heap_alloc(h, size, zero)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn heap_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+
+    fn context_buffer_alloc(size: u64, zero: bool) -> Option<u64> {
+        let p = wdh_heap_alloc(h, size, zero)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn context_buffer_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+
+    fn local_alloc(size: u64, zero: bool) -> Option<u64> {
+        let p = wdh_local_alloc(h, if zero { 0x40u32 } else { 0u32 }, size)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn local_free(ptr: u64) -> Option<bool> { .Some(wdh_local_free(h, ptr)) }
+    fn register_sspi_identity(_ptr: u64, _size: u64) {}
+    fn free_sspi_identity(_ptr: u64) -> bool { false }
+    fn register_cred_free(_ptr: u64) {}
+
+    fn lsa_alloc(size: u64) -> Option<u64> {
+        let p = wdh_vm_alloc(h, size)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn lsa_free(ptr: u64) -> Option<bool> { .Some(wdh_vm_free(h, ptr)) }
+
+    fn event_create_manual_reset() -> Option<win32_bcrypt_sspi_ext.HostEvent> {
+        match wdh_event_create(h, true, false) {
+            .Some((handle, object_id)) => .Some(win32_bcrypt_sspi_ext.HostEvent { handle, object_id })
+            .None => .None
+        }
+    }
+    fn event_object_id(handle: u64) -> Option<u64> { wdh_event_object_id(h, handle) }
+    fn event_set(handle: u64, object_id: u64) -> bool { wdh_event_set_checked(h, handle, .Some(object_id)) }
+    fn event_close(handle: u64) -> bool { wdh_event_close(h, handle) }
+
+    fn guest_tls_alloc() -> Option<u32> {
+        let empty: [u64; 0] = []
+        let idx = u32_lo(wdh_call_u64(h, "kernel32.dll", "TlsAlloc", empty) ?? 0xFFFF_FFFFu64)
+        if idx == 0xFFFF_FFFFu32 { .None } else { .Some(idx) }
+    }
+    fn guest_tls_get(slot: u32) -> Option<u64> {
+        let a: [u64; 1] = [slot.to_u64()]
+        wdh_call_u64(h, "kernel32.dll", "TlsGetValue", a)
+    }
+    fn guest_tls_set(slot: u32, val: u64) -> bool {
+        let a: [u64; 2] = [slot.to_u64(), val]
+        (wdh_call_u64(h, "kernel32.dll", "TlsSetValue", a) ?? 0u64) != 0u64
+    }
+    fn current_thread_id() -> u64 { win32_kernel32.get_current_thread_id().to_u64() }
+
+    fn reg_get_hklm_dword(subkey: str, value_name: str) -> win32_bcrypt_sspi_ext.HostRegDword {
+        match wdh_reg_query_hklm(h, subkey, value_name) {
+            .Ok((vt, data)) => {
+                if vt == 4u32 && data.len() == 4u64 {
+                    .Value(wave_rd_u32_le(data.view_of(), 0u64) ?? 0u32)
+                } else {
+                    .DataError
+                }
+            }
+            .Err(WDH_ERR_ACCESS_DENIED) => .AccessDenied
+            .Err(_) => .NotFound
+        }
+    }
+
+    fn lsa_guest_session() -> Option<win32_bcrypt_sspi_ext.HostLogonSession> {
+        .Some(win32_bcrypt_sspi_ext.HostLogonSession {
+            auth_id: 0x3E7u64
+            session_id: 1u32
+            user_name: wdh_user_name(h)
+            computer_name: wdh_computer_name(h)
+            user_sid: wdh_default_user_sid(h)
+        })
+    }
+    fn computer_name() -> Option<str> { .Some(wdh_computer_name(h)) }
+    fn lsa_policy_change_notify(_class: u32, _event: u64, _register: bool) -> Option<i32> { .None }
+
+    fn extra_algorithms() -> Vec<win32_bcrypt_sspi_ext.CngAlgInfo> { [] }
+    fn schannel_suite_names() -> Vec<str> { [] }
+    fn resolve_bcrypt_export(name: str) -> Option<u64> { wave_resolve_export_va(h, "bcrypt.dll", name) }
+
+    fn bcrypt_open_algorithm_provider(ph_alg: u64, psz_alg_id: u64, psz_impl: u64, flags: u32) -> i32 {
+        let a: [u64; 4] = [ph_alg, psz_alg_id, psz_impl, flags.to_u64()]
+        match wdh_call_u64(h, "bcrypt.dll", "BCryptOpenAlgorithmProvider", a) {
+            .Some(st_u) => u32_lo(st_u).cast_signed()
+            .None => WDH_STATUS_NOT_SUPPORTED
+        }
+    }
+
+    fn bcrypt_classify_alg(_handle: u64) -> win32_bcrypt_sspi_ext.BcryptAlgClass { .Invalid }
+    fn bcrypt_peek_capi_hash(_handle: u64) -> Option<u32> { .None }
+    fn bcrypt_consume_capi_hash(_handle: u64) -> win32_bcrypt_sspi_ext.HostCapiHash { .NotSupported }
+    fn bcrypt_lookup_kdf_key(_handle: u64) -> win32_bcrypt_sspi_ext.HostKdfLookup { .NotFound }
+    fn bcrypt_generate_key_pair(_ac: win32_bcrypt_sspi_ext.BcryptAlgClass, _len: u32, _f: u32) -> win32_bcrypt_sspi_ext.HostKeyPairResult {
+        win32_bcrypt_sspi_ext.HostKeyPairResult { status: WDH_STATUS_NOT_SUPPORTED, handle: 0u64 }
+    }
+    fn bcrypt_finalize_key_pair(_handle: u64, _flags: u32) -> i32 { WDH_STATUS_NOT_SUPPORTED }
+    fn bcrypt_sign_hash(_h: u64, _p: win32_bcrypt_sspi_ext.HostSignPadding, _d: [u8], _on: bool, _ol: u32, _f: u32) -> win32_bcrypt_sspi_ext.HostSignResult {
+        .Error(WDH_STATUS_NOT_SUPPORTED)
+    }
+    fn bcrypt_ecdh_agree(_ph: u64, _pubh: u64) -> win32_bcrypt_sspi_ext.HostEcdhResult {
+        .Error(WDH_STATUS_NOT_SUPPORTED)
+    }
+
+    fn sspi_valid_handle(_handle_ptr: u64, _is_cred: bool) -> bool { false }
+    fn sspi_set_app_data(_handle_ptr: u64, _data: [u8]) -> i32 { WDH_SEC_E_UNSUPPORTED }
+    fn sspi_set_principal(_handle_ptr: u64, _name: str) -> i32 { WDH_SEC_E_UNSUPPORTED }
+    fn sspi_query_attributes(handle_ptr: u64, attr: u32, buffer: u64, wide: bool, is_cred: bool) -> i32 {
+        let sym = if is_cred {
+            if wide { "QueryCredentialsAttributesW" } else { "QueryCredentialsAttributesA" }
+        } else {
+            if wide { "QueryContextAttributesW" } else { "QueryContextAttributesA" }
+        }
+        let a: [u64; 3] = [handle_ptr, attr.to_u64(), buffer]
+        match wdh_call_u64(h, "secur32.dll", sym, a) {
+            .Some(st_u) => u32_lo(st_u).cast_signed()
+            .None => WDH_SEC_E_UNSUPPORTED
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `RunnerMiddleware1Host` (`win32-t3-middleware-1`, slot `0x9E`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerMiddleware1Host(
+    move h: RunnerHandle,
+): win32_t3_middleware_1.Middleware1Host needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        runner_subpage_probe(h, addr, len, write)
+    }
+
+    fn call_guest8(va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        invoke_guest_callback_args(h, va, a).ok()
+    }
+
+    fn read_file(win_path: str) -> Result<Vec<u8>, u32> { wdh_vfs_read_file(h, win_path) }
+    fn write_file(win_path: str, data: [u8]) -> Result<(), u32> { wdh_vfs_write_file(h, win_path, data) }
+    fn delete_file(win_path: str) -> Result<(), u32> { w1_k32_delete_file_str(h, win_path) }
+    fn expand_env(text: str) -> Option<str> { wdh_expand_env(h, text) }
+
+    fn read_handle(handle: u64) -> Result<Vec<u8>, u32> {
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        let sz_va = page.0
+        let n_va = page.0 + 8u64
+        let sa: [u64; 2] = [handle, sz_va]
+        if (wdh_call_u64(h, "kernel32.dll", "GetFileSizeEx", sa) ?? 0u64) == 0u64 {
+            return .Err(win32_rt_base.tls_get_last_error())
+        }
+        let total = port_guest_mem.GuestMemSys.rd_u64(sz_va)
+        if total == 0u64 { return .Ok([]) }
+        if total > WAVE_MAX_CRYPTO_IO { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(sc) = wdh_alloc_scratch(total) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(n_va, 0u32)
+        let ra: [u64; 5] = [handle, sc.0, total, n_va, 0u64]
+        if (wdh_call_u64(h, "kernel32.dll", "ReadFile", ra) ?? 0u64) == 0u64 {
+            return .Err(win32_rt_base.tls_get_last_error())
+        }
+        let got = port_guest_mem.GuestMemSys.rd_u32(n_va).to_u64()
+        let out = Vec.zeroed_u8(got)
+        if got > 0u64 { port_guest_mem.GuestMemSys.read_into(sc.0, mut out.view_of_mut(), got) }
+        .Ok(move out)
+    }
+
+    fn truncate_handle(handle: u64) -> Result<(), u32> {
+        let sa: [u64; 4] = [handle, 0u64, 0u64, 0u64]
+        let (ok1, e1) = wdh_call_bool_err(h, "kernel32.dll", "SetFilePointerEx", sa, WDH_ERR_INVALID_HANDLE)
+        if !ok1 { return .Err(e1) }
+        let ea: [u64; 1] = [handle]
+        let (ok2, e2) = wdh_call_bool_err(h, "kernel32.dll", "SetEndOfFile", ea, WDH_ERR_INVALID_HANDLE)
+        if ok2 { .Ok(()) } else { .Err(e2) }
+    }
+
+    fn write_handle(handle: u64, data: [u8], filetime: Option<u64>) -> Result<(), u32> {
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        if !data.is_empty() {
+            let .Some(sc) = wdh_alloc_scratch(data.len()) else { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+            defer wdh_free_scratch(sc)
+            if (try port_guest_mem.write_from(sc.0, data)).is_err() { return .Err(WDH_ERR_ACCESS_DENIED) }
+            port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+            let wa: [u64; 5] = [handle, sc.0, data.len(), page.0, 0u64]
+            let (ok, err) = wdh_call_bool_err(h, "kernel32.dll", "WriteFile", wa, WDH_ERR_INVALID_HANDLE)
+            if !ok { return .Err(err) }
+        }
+        if filetime is .Some(ft) {
+            port_guest_mem.GuestMemSys.wr_u64(page.0 + 16u64, ft)
+            let ta: [u64; 4] = [handle, 0u64, 0u64, page.0 + 16u64]
+            let _ = wdh_call_u64(h, "kernel32.dll", "SetFileTime", ta)
+        }
+        .Ok(())
+    }
+
+    fn virtual_alloc(size: u64) -> u64 { wdh_vm_alloc(h, size) }
+    fn cab_dir_open_check(_win_dir: str) -> Result<u64, u32> { .Err(WDH_ERR_NOT_SUPPORTED) }
+    fn cab_extract_write(_dt: u64, _rp: str, _d: [u8], _cp: [str]) -> Result<u64, u32> { .Err(WDH_ERR_ACCESS_DENIED) }
+    fn cab_extract_delete(_wd: str, _rp: str, _id: u64) -> Result<(), u32> { .Err(WDH_ERR_ACCESS_DENIED) }
+
+    fn cab_heap_alloc(size: u64) -> Option<u64> {
+        let p = wdh_heap_alloc(h, size, false)
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+    fn cab_heap_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+    fn cab_heap_size(ptr: u64) -> Option<u64> { wdh_heap_size(h, ptr) }
+    fn hash_bytes(alg_id: u32, data: [u8]) -> Option<Vec<u8>> { wdh_hash_calg(alg_id, data) }
+
+    fn px_alloc(_size: u64, _tn: str, _fn: str, _line: i32) -> Option<u64> { .None }
+    fn px_dealloc(_ptr: u64) -> bool { false }
+    fn icu_default_locale() -> Option<str> { .None }
+    fn icu_bidi_open_sized(_ml: i32, _mr: i32) -> Result<u64, i32> { .Err(WDH_U_UNSUPPORTED) }
+    fn icu_bidi_close(_handle: u64) {}
+    fn icu_bidi_set_para(_h: u64, _t: [u16], _pl: u8, _el: Option<Vec<u8>>) -> win32_t3_middleware_1.IcuBidiSetParaResult {
+        win32_t3_middleware_1.IcuBidiSetParaResult { status: WDH_U_UNSUPPORTED, resolved_levels: .None }
+    }
+    fn icu_bidi_get_direction(_handle: u64) -> i32 { 0i32 }
+    fn icu_bidi_get_base_direction(_text_u16: [u16]) -> Option<i32> { .None }
+    fn icu_bidi_count_runs(_handle: u64) -> Result<i32, i32> { .Err(WDH_U_INVALID_STATE) }
+    fn icu_bidi_get_visual_run(_handle: u64, _idx: i32) -> Option<(i32, i32, i32)> { .None }
+    fn icu_brk_open(_kind: i32, _locale: str) -> Result<u64, i32> { .Err(WDH_U_UNSUPPORTED) }
+    fn icu_brk_close(_handle: u64) {}
+    fn icu_brk_clone(_handle: u64) -> Option<u64> { .None }
+    fn icu_brk_set_text(_handle: u64, _t: [u16]) -> i32 { WDH_U_UNSUPPORTED }
+    fn icu_brk_op(_handle: u64, _op: u32, _arg: i32) -> Option<i32> { .None }
+    fn icu_brk_rule_status_vec(_handle: u64, _cap: i32) -> Option<win32_t3_middleware_1.IcuRuleStatusVecResult> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `RunnerCryptoSec2Host` (`win32-t3-crypto-sec-2`, slot `0xA2`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerCryptoSec2Host(
+    move h: RunnerHandle,
+): win32_t3_crypto_sec_2.CryptoSec2Host needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { runner_subpage_probe(h, addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { wdh_is_valid_callback(h, addr) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { invoke_guest_callback_args(h, fn_va, args).ok() }
+
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { wdh_heap_alloc(h, bytes, zero) }
+    fn heap_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+    fn local_alloc(bytes: u64, zero: bool) -> u64 { wdh_local_alloc(h, if zero { 0x40u32 } else { 0u32 }, bytes) }
+    fn local_free(ptr: u64) -> bool { wdh_local_free(h, ptr) }
+
+    fn det_entropy_fill(_len: u64) -> Option<Vec<u8>> { .None }
+    fn md4_hash(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn des_crypt(_enc: bool, _k: [u8], _iv: [u8], _d: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+    fn rc4_apply(_k: [u8], _d: [u8]) -> Option<Vec<u8>> { .None }
+    fn rc4_stream_create(_k: [u8]) -> Option<u64> { .None }
+    fn rc4_stream_apply(_h: u64, _d: [u8]) -> Option<Vec<u8>> { .None }
+    fn rc4_stream_destroy(_h: u64) {}
+
+    fn stat_file(win_path: str) -> win32_t3_crypto_sec_2.HostFileStat {
+        match w1_k32_file_attrs(h, win_path) {
+            .Ok(attrs) => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return .Error(WDH_ERR_ACCESS_DENIED)
+                }
+                let key = (try nt.vfs.normalize(win_path)).ok() ?? win_path.clone()
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                .Found {
+                    canonical_key: key
+                    is_dir: (attrs & 0x10u32) != 0u32
+                    readonly: (attrs & 0x01u32) != 0u32
+                }
+            }
+            .Err(2u32) | .Err(3u32) => .NotFound
+            .Err(e) => .Error(e)
+        }
+    }
+
+    fn canonical_path_key(win_path: str) -> Option<str> {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return .None
+        }
+        let out = (try nt.vfs.normalize(win_path)).ok()
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        out
+    }
+
+    fn cryptext_open_cer(_hwnd: u64, _path: str) -> i32 { WDH_E_NOTIMPL }
+
+    fn rsaenh_cp_acquire_context(ph_prov: u64, psz_container_a: u64, dw_flags: u32, p_vtable_a: u64) -> win32_t3_crypto_sec_2.HostBoolResult {
+        let a: [u64; 4] = [ph_prov, psz_container_a, dw_flags.to_u64(), p_vtable_a]
+        let (ok, last_error) = wdh_call_bool_err(h, "rsaenh.dll", "CPAcquireContext", a, WDH_NTE_PROVIDER_DLL_FAIL)
+        win32_t3_crypto_sec_2.HostBoolResult { ok, last_error }
+    }
+
+    fn rsaenh_cp_get_prov_param(h_prov: u64, dw_param: u32, pb_data: u64, pdw_data_len: u64, dw_flags: u32) -> win32_t3_crypto_sec_2.HostBoolResult {
+        let a: [u64; 5] = [h_prov, dw_param.to_u64(), pb_data, pdw_data_len, dw_flags.to_u64()]
+        let (ok, last_error) = wdh_call_bool_err(h, "rsaenh.dll", "CPGetProvParam", a, WDH_NTE_PROVIDER_DLL_FAIL)
+        win32_t3_crypto_sec_2.HostBoolResult { ok, last_error }
+    }
+
+    fn event_object_id(handle: u64) -> Option<u64> { wdh_event_object_id(h, handle) }
+    fn event_set_by_id(handle: u64, object_id: u64) -> bool { wdh_event_set_checked(h, handle, .Some(object_id)) }
+    fn event_create(manual_reset: bool, initial_state: bool) -> Option<u64> {
+        match wdh_event_create(h, manual_reset, initial_state) {
+            .Some((ev_h, _)) => .Some(ev_h)
+            .None => .None
+        }
+    }
+    fn event_set(handle: u64) -> bool { wdh_event_set_checked(h, handle, .None) }
+    fn event_close(handle: u64) -> bool { wdh_event_close(h, handle) }
+
+    fn is_administrator() -> bool {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return false
+        }
+        let admin = if !uga.is_empty() { wave_uga_is_admin(uga[0]) } else { false }
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        admin
+    }
+
+    fn num_cpus() -> u32 {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return 1u32
+        }
+        let n = nt.config.processor_count
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        n
+    }
+
+    fn system_time_utc() -> Option<win32_t3_crypto_sec_2.SystemTime> {
+        let .Some(page) = acquire_burst_page(h) else { return .None }
+        defer release_burst_page(h, page)
+        let a: [u64; 1] = [page.0]
+        if wdh_call_u64(h, "kernel32.dll", "GetSystemTime", a).is_none() { return .None }
+        .Some(win32_t3_crypto_sec_2.SystemTime {
+            year: port_guest_mem.GuestMemSys.rd_u16(page.0 + 0u64)
+            month: port_guest_mem.GuestMemSys.rd_u16(page.0 + 2u64)
+            day_of_week: port_guest_mem.GuestMemSys.rd_u16(page.0 + 4u64)
+            day: port_guest_mem.GuestMemSys.rd_u16(page.0 + 6u64)
+            hour: port_guest_mem.GuestMemSys.rd_u16(page.0 + 8u64)
+            minute: port_guest_mem.GuestMemSys.rd_u16(page.0 + 10u64)
+            second: port_guest_mem.GuestMemSys.rd_u16(page.0 + 12u64)
+            milliseconds: port_guest_mem.GuestMemSys.rd_u16(page.0 + 14u64)
+        })
+    }
+
+    fn reg_query_hklm_values(subkey: str, value_names: [str]) -> Vec<win32_t3_crypto_sec_2.HostRegValue> {
+        let out: Vec<win32_t3_crypto_sec_2.HostRegValue> = Vec.with_capacity(value_names.len())
+        for vn in value_names {
+            match wdh_reg_query_hklm(h, subkey, vn) {
+                .Ok((reg_type, data)) => out.push(.Present { reg_type, data: move data })
+                .Err(_) => out.push(.Missing)
+            }
+        }
+        move out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `RunnerCryptoSec3Host` (`win32-t3-crypto-sec-3`, slot `0xA3`)
+// ---------------------------------------------------------------------------
+
+priv layer RunnerCryptoSec3Host(
+    move h: RunnerHandle,
+): win32_t3_crypto_sec_3.CryptoSec3Host needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { runner_subpage_probe(h, addr, len, write) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { invoke_guest_callback_args(h, fn_va, args).ok() }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wdh_cotaskmem_alloc(h, bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { wdh_cotaskmem_free(h, ptr) }
+    fn process_heap_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+
+    fn create_hstring(text: str) -> u64 fails { win32_t3_crypto_sec_3.HrError } {
+        let .Some(sc) = wdh_alloc_scratch(16u64 + text.len() * 2u64 + 4u64) else {
+            fail .Hr(WDH_E_NOTIMPL)
+        }
+        defer wdh_free_scratch(sc)
+        let .Some(cch) = wave_stage_utf16z(sc.0 + 16u64, sc.1 - 16u64, text) else {
+            fail .Hr(WDH_E_NOTIMPL)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let a: [u64; 3] = [sc.0 + 16u64, cch, sc.0]
+        let .Some(hr_u) = wdh_call_u64(h, "combase.dll", "WindowsCreateString", a) else {
+            fail .Hr(WDH_E_NOTIMPL)
+        }
+        let hr = u32_lo(hr_u).cast_signed()
+        if hr < 0i32 { fail .Hr(hr) }
+        port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    }
+
+    fn hstring_to_str(hs: u64) -> Option<str> {
+        let .Some(page) = acquire_burst_page(h) else { return .None }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+        let a: [u64; 2] = [hs, page.0]
+        let buf_va = wdh_call_u64(h, "combase.dll", "WindowsGetStringRawBuffer", a) ?? 0u64
+        let cch = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
+        if cch == 0u64 { return .Some("") }
+        if buf_va == 0u64 || cch > 1_048_576u64 { return .None }
+        let raw = Vec.zeroed_u8(cch * 2u64)
+        if !runner_subpage_read(h, buf_va, mut raw.view_of_mut()) { return .None }
+        let units: Vec<u16> = Vec.with_capacity(cch)
+        for i in 0u64..cch {
+            units.push((raw[i * 2u64].to_u32() | (raw[i * 2u64 + 1u64].to_u32() << 8u32)).to_u16())
+        }
+        .Some(w1_utf16_to_str_lossy(units.view_of()))
+    }
+
+    fn get_token_user_sid(token_handle: u64) -> Option<Vec<u8>> {
+        let .Some(page) = acquire_burst_page(h) else { return .None }
+        defer release_burst_page(h, page)
+        let buf_va = page.0
+        let ret_va = page.0 + 4096u64
+        port_guest_mem.GuestMemSys.wr_u32(ret_va, 0u32)
+        let a: [u64; 5] = [token_handle, 1u64, buf_va, 4096u64, ret_va]
+        if (wdh_call_u64(h, "advapi32.dll", "GetTokenInformation", a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        let psid = port_guest_mem.GuestMemSys.rd_u64(buf_va)
+        if psid == 0u64 { return .None }
+        let .Some(sid) = win32_user_gdi_advapi.Sid.read_from_guest(psid) else { return .None }
+        (try sid.encode()).ok()
+    }
+
+    fn cert_get_friendly_name_a(pccert: u64, buf_va: u64, cch: u32) -> u32 {
+        let a: [u64; 6] = [pccert, 5u64, 0u64, 0u64, buf_va, cch.to_u64()]
+        u32_lo(wdh_call_u64(h, "crypt32.dll", "CertGetNameStringA", a) ?? 0u64)
+    }
+
+    fn cert_get_friendly_name_w(pccert: u64, buf_va: u64, cch: u32) -> u32 {
+        let a: [u64; 6] = [pccert, 5u64, 0u64, 0u64, buf_va, cch.to_u64()]
+        u32_lo(wdh_call_u64(h, "crypt32.dll", "CertGetNameStringW", a) ?? 0u64)
+    }
+
+    fn rsaenh_get_prov_param(h_prov: u64, dw_param: u32, pb_data: u64, pdw_data_len: u64, dw_flags: u32) -> Option<bool> {
+        let a: [u64; 5] = [h_prov, dw_param.to_u64(), pb_data, pdw_data_len, dw_flags.to_u64()]
+        match wdh_call_u64(h, "rsaenh.dll", "CPGetProvParam", a) {
+            .Some(v) => .Some(v != 0u64)
+            .None => .None
+        }
+    }
+
+    fn dpapi_protect(_descr: str, _entropy: [u8], _plain: [u8]) -> Option<Vec<u8>> { .None }
+    fn dpapi_unprotect(_entropy: [u8], _blob: [u8]) -> Option<Vec<u8>> { .None }
+    fn cryptxml_verify_signature(_sig_va: u64, _key_va: u64, _flags: u32) -> i32 { WDH_E_NOTIMPL }
+    fn rc4_apply(_key: [u8], _state: [u8], _input: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .None }
+
+    fn read_win_file(win_path: str) -> Option<Vec<u8>> { wdh_vfs_read_file(h, win_path).ok() }
+    fn computer_name() -> Option<str> { .Some(wdh_computer_name(h)) }
+    fn current_user_info() -> Option<win32_t3_crypto_sec_3.HostUserInfo> {
+        let uname = wdh_user_name(h)
+        .Some(win32_t3_crypto_sec_3.HostUserInfo { uid: 0u32, user_name: uname.clone(), full_name: uname })
+    }
+
+    fn asn1_enc_append(_enc: u64, _data: [u8]) -> bool { false }
+    fn asn1_enc_set_error(_enc: u64, _err: i32) {}
+    fn asn1_dec_take(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_peek(_dec: u64, _len: u32) -> Option<Vec<u8>> { .None }
+    fn asn1_dec_set_error(_dec: u64, _err: i32) {}
+    fn asn1_free(_ptr: u64) -> bool { false }
+}

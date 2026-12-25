@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 Tier-1/2 handlers for categories `0x07xx` (VFS/Console),
+/// `0x08xx` (Handles/Sync/Events/Mutex/Sem/Timer/IOCP), `0x09xx` (Threads/
+/// Threadpool/Processes), `0x0Axx` (Loader/Modules/Resources), and `0x0Exx`
+/// (Timezone/SystemTimes).
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 0x07xx — VFS / Filesystem / Paths / Console (12 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_vfs_resolve_path(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if req.subop == 4u64 {
+        return wave_call_export_op(h, "kernel32.dll", "GetFullPathNameW", req, mut rep)
+    }
+    if req.subop == 5u64 {
+        return wave_call_export_op(h, "kernel32.dll", "GetFullPathNameA", req, mut rep)
+    }
+    let .Some(input) = wave_read_utf8(req, WAVE_MAX_STR_IO) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if input.is_empty() {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let (res_opt, err_code): (Option<str>, u32) = match req.subop {
+        0u64 => match (try nt.vfs.resolve(input)) {
+            .Ok(s) => (.Some(s), 0u32)
+            .Err(e) => (.None, e.win32_code())
+        }
+        1u64 => match (try nt.vfs.normalize(input)) {
+            .Ok(s) => (.Some(s), 0u32)
+            .Err(e) => (.None, e.win32_code())
+        }
+        2u64 => match (try nt.vfs.resolve_case_insensitive_cached(input)) {
+            .Ok(s) => (.Some(s), 0u32)
+            .Err(e) => (.None, e.win32_code())
+        }
+        3u64 => match nt.vfs.host_to_win(input) {
+            .Some(s) => (.Some(s), 0u32)
+            .None => (.None, win32_abi_core.ERROR_PATH_NOT_FOUND)
+        }
+        _ => (.None, win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if req.subop > 3u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(resolved) = res_opt else {
+        win32_rt_base.tls_set_last_error(err_code)
+        return port_wave_abi.WAVE_HOST_NOT_FOUND
+    }
+    wave_write_host_str(req, mut rep, resolved)
+}
+
+priv fn wave_op_vfs(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH => wave_op_vfs_resolve_path(h, req, mut rep)
+        port_wave_abi.WAVE_OP_VFS_OPEN => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateFileW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateFileA", req, mut rep)
+            2u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateFile", req, mut rep)
+            3u64 => wave_call_export_op(h, "ntdll.dll", "NtOpenFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_CLOSE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CloseHandle", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtClose", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_READ => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "ReadFile", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtReadFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_WRITE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "WriteFile", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtWriteFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_SEEK_STAT => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "SetFilePointerEx", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetFileSizeEx", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetFileAttributesW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetFileAttributesA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "GetFileAttributesExW", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "GetFileAttributesExA", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "SetFileAttributesW", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "GetFileTime", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "SetFileTime", req, mut rep)
+            9u64 => wave_call_export_op(h, "kernel32.dll", "FlushFileBuffers", req, mut rep)
+            10u64 => wave_call_export_op(h, "kernel32.dll", "SetEndOfFile", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "GetFileInformationByHandle", req, mut rep)
+            12u64 => wave_call_export_op(h, "kernel32.dll", "GetFileType", req, mut rep)
+            13u64 => wave_call_export_op(h, "kernel32.dll", "GetFinalPathNameByHandleW", req, mut rep)
+            14u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryInformationFile", req, mut rep)
+            15u64 => wave_call_export_op(h, "ntdll.dll", "NtSetInformationFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_DIR_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateDirectoryW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateDirectoryA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "RemoveDirectoryW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "RemoveDirectoryA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "DeleteFileW", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "DeleteFileA", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "MoveFileExW", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "CopyFileW", req, mut rep)
+            8u64 => wave_call_export_op(h, "ntdll.dll", "NtDeleteFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_LIST_DIR => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "FindFirstFileW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "FindFirstFileA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "FindNextFileW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "FindNextFileA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "FindClose", req, mut rep)
+            5u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryDirectoryFile", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_GET_SET_CWD => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetCurrentDirectoryW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetCurrentDirectoryA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "SetCurrentDirectoryW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "SetCurrentDirectoryA", req, mut rep)
+            4u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let cwd_b = std.bytes.of_str(nt.vfs.cwd())
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                wave_write_host_bytes(req, mut rep, cwd_b.view_of())
+            }
+            5u64 => {
+                let .Some(dir) = wave_read_utf8(req, WAVE_MAX_STR_IO) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let err_code: u32 = match (try nt.vfs.set_cwd(dir)) {
+                    .Ok(_) => 0u32
+                    .Err(e) => e.win32_code()
+                }
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if err_code != 0u32 {
+                    win32_rt_base.tls_set_last_error(err_code)
+                    return port_wave_abi.WAVE_HOST_NOT_FOUND
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetWindowsDirectoryW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetWindowsDirectoryA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetSystemDirectoryW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetSystemDirectoryA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "GetTempPathW", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "GetTempPathA", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "GetTempFileNameW", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "GetTempFileNameA", req, mut rep)
+            8u64 => wave_call_export_op(h, "shell32.dll", "SHGetKnownFolderPath", req, mut rep)
+            9u64 => wave_call_export_op(h, "shell32.dll", "SHGetFolderPathW", req, mut rep)
+            10u64 => wave_call_export_op(h, "shell32.dll", "SHGetFolderPathA", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "GetDiskFreeSpaceExW", req, mut rep)
+            12u64 | 13u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let val_opt: Option<str> = if req.subop == 12u64 {
+                    .Some(nt.vfs.config().drive_c.clone())
+                } else {
+                    nt.vfs.config().game_dir.clone()
+                }
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                let .Some(val) = val_opt else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                wave_write_host_str(req, mut rep, val)
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_VFS_DEVICE_IO => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "DeviceIoControl", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "QueryDosDeviceW", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "QueryDosDeviceA", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "CreateNamedPipeW", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "CreateNamedPipeA", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "ConnectNamedPipe", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "DisconnectNamedPipe", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "PeekNamedPipe", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "WaitNamedPipeW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CONSOLE_STDIO => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetStdHandle", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "SetStdHandle", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "ReadConsoleW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "ReadConsoleA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "WriteConsoleW", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "WriteConsoleA", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "GetConsoleMode", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "SetConsoleMode", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "GetConsoleScreenBufferInfo", req, mut rep)
+            9u64 => wave_call_export_op(h, "kernel32.dll", "AllocConsole", req, mut rep)
+            10u64 => wave_call_export_op(h, "kernel32.dll", "FreeConsole", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "GetConsoleWindow", req, mut rep)
+            12u64 => wave_call_export_op(h, "kernel32.dll", "GetConsoleCP", req, mut rep)
+            13u64 => wave_call_export_op(h, "kernel32.dll", "GetConsoleOutputCP", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x08xx — Handles / Sync / Events / Mutex / Sem / Timer / IOCP (12 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_handle_kind_code(k: win32_rt_base.HandleKind) -> u64 {
+    match k {
+        .File => 1u64
+        .Event => 2u64
+        .Mutex => 3u64
+        .Semaphore => 4u64
+        .Timer => 5u64
+        .Thread => 6u64
+        .Process => 7u64
+        .Section => 8u64
+        .Find => 9u64
+        .Heap => 10u64
+        .Key => 11u64
+        .Other => 12u64
+    }
+}
+
+priv fn wave_op_handles_sync(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_HANDLE_CLOSE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CloseHandle", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtClose", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_HANDLE_DUP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "DuplicateHandle", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtDuplicateObject", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetHandleInformation", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "SetHandleInformation", req, mut rep)
+            2u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let kind_opt = nt.handles.kind_of(req.a0)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if kind_opt is .Some(k) {
+                    rep.r0 = 1u64
+                    rep.r1 = wave_handle_kind_code(k)
+                } else {
+                    rep.r0 = 0u64
+                    rep.r1 = 0u64
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            3u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let oid: u64 = if nt.handles.get(req.a0) is .Some(obj) {
+                    if obj is .Event(ev) { ev.addr } else { 0u64 }
+                } else {
+                    0u64
+                }
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if oid == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                rep.r0 = oid
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "WaitForSingleObjectEx", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "WaitForSingleObject", req, mut rep)
+            2u64 => wave_call_export_op(h, "ntdll.dll", "NtWaitForSingleObject", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_HANDLE_WAIT_MULTIPLE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "WaitForMultipleObjectsEx", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "WaitForMultipleObjects", req, mut rep)
+            2u64 => wave_call_export_op(h, "ntdll.dll", "NtWaitForMultipleObjects", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "SignalObjectAndWait", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateEventExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateEventExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "CreateEventW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "CreateEventA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "OpenEventW", req, mut rep)
+            5u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateEvent", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_EVENT_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "SetEvent", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "ResetEvent", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "PulseEvent", req, mut rep)
+            3u64 => wave_call_export_op(h, "ntdll.dll", "NtSetEvent", req, mut rep)
+            4u64 => wave_call_export_op(h, "ntdll.dll", "NtResetEvent", req, mut rep)
+            5u64 => wave_call_export_op(h, "ntdll.dll", "NtClearEvent", req, mut rep)
+            6u64 => wave_call_export_op(h, "ntdll.dll", "NtPulseEvent", req, mut rep)
+            7u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let info: Option<(bool, bool, u64)> = if nt.handles.get(req.a0) is .Some(obj) {
+                    if obj is .Event(ev) {
+                        let sig = (try ev.is_signaled()).ok() ?? false
+                        .Some((sig, ev.is_manual_reset(), ev.addr))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                let .Some((sig, manual, oid)) = info else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                rep.r0 = if sig { 1u64 } else { 0u64 }
+                rep.r1 = if manual { 1u64 } else { 0u64 }
+                rep.r2 = oid
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateMutexExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateMutexW", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "CreateMutexA", req, mut rep)
+            3u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateMutant", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "OpenMutexW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_MUTEX_RELEASE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "ReleaseMutex", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtReleaseMutant", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_SEMAPHORE_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateSemaphoreExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateSemaphoreW", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "CreateSemaphoreA", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "OpenSemaphoreW", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "ReleaseSemaphore", req, mut rep)
+            5u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateSemaphore", req, mut rep)
+            6u64 => wave_call_export_op(h, "ntdll.dll", "NtReleaseSemaphore", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_TIMER_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateWaitableTimerExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CreateWaitableTimerW", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "SetWaitableTimer", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "CancelWaitableTimer", req, mut rep)
+            4u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateTimer", req, mut rep)
+            5u64 => wave_call_export_op(h, "ntdll.dll", "NtSetTimer", req, mut rep)
+            6u64 => wave_call_export_op(h, "ntdll.dll", "NtCancelTimer", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_IOCP_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateIoCompletionPort", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "PostQueuedCompletionStatus", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetQueuedCompletionStatus", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetQueuedCompletionStatusEx", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "CancelIoEx", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "CancelIo", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x09xx — Threads / Threadpool / Processes (9 remaining ops; 0x0908 stays -6)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_threads_proc(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_THREAD_SPAWN => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateThread", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_THREAD_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "OpenThread", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "ExitThread", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "TerminateThread", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "SuspendThread", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "ResumeThread", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "GetExitCodeThread", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "SwitchToThread", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "SleepEx", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "Sleep", req, mut rep)
+            9u64 => wave_call_export_op(h, "kernel32.dll", "GetThreadPriority", req, mut rep)
+            10u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadPriority", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadAffinityMask", req, mut rep)
+            12u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryInformationThread", req, mut rep)
+            13u64 => wave_call_export_op(h, "ntdll.dll", "NtSetInformationThread", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_THREAD_TLS_FLS => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "TlsAlloc", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "TlsFree", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "TlsGetValue", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "TlsSetValue", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "FlsAlloc", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "FlsFree", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "FlsGetValue", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "FlsSetValue", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_TP_SUBMIT_WORK => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolWork", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "SubmitThreadpoolWork", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolWorkCallbacks", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolWork", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "QueueUserWorkItem", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "TrySubmitThreadpoolCallback", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpool", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpool", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolWait", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolWait", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolWaitCallbacks", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolWait", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolTimer", req, mut rep)
+            7u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolTimer", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolTimerCallbacks", req, mut rep)
+            9u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolTimer", req, mut rep)
+            10u64 => wave_call_export_op(h, "kernel32.dll", "IsThreadpoolTimerSet", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolCleanupGroup", req, mut rep)
+            12u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolCleanupGroup", req, mut rep)
+            13u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolCleanupGroupMembers", req, mut rep)
+            14u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolThreadMaximum", req, mut rep)
+            15u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolThreadMinimum", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_PROCESS_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "OpenProcess", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "ExitProcess", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "TerminateProcess", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetExitCodeProcess", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "GetCurrentProcessId", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "GetCurrentProcess", req, mut rep)
+            6u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryInformationProcess", req, mut rep)
+            7u64 => wave_call_export_op(h, "ntdll.dll", "NtSetInformationProcess", req, mut rep)
+            8u64 => wave_call_export_op(h, "kernel32.dll", "CreateToolhelp32Snapshot", req, mut rep)
+            9u64 => wave_call_export_op(h, "kernel32.dll", "GetPriorityClass", req, mut rep)
+            10u64 => wave_call_export_op(h, "kernel32.dll", "SetPriorityClass", req, mut rep)
+            11u64 => wave_call_export_op(h, "kernel32.dll", "Process32FirstW", req, mut rep)
+            12u64 => wave_call_export_op(h, "kernel32.dll", "Process32NextW", req, mut rep)
+            13u64 => wave_call_export_op(h, "kernel32.dll", "Module32FirstW", req, mut rep)
+            14u64 => wave_call_export_op(h, "kernel32.dll", "Module32NextW", req, mut rep)
+            15u64 => wave_call_export_op(h, "kernel32.dll", "Thread32First", req, mut rep)
+            16u64 => wave_call_export_op(h, "kernel32.dll", "Thread32Next", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_WAIT_ON_ADDRESS => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "WaitOnAddress", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "WakeByAddressSingle", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "WakeByAddressAll", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_QUEUE_USER_APC => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "QueueUserAPC", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "NtTestAlert", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0Axx — Loader / Modules / PE Resources (8 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_loader(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "LoadLibraryExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "LoadLibraryExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "LoadLibraryW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "LoadLibraryA", req, mut rep)
+            4u64 => wave_call_export_op(h, "ntdll.dll", "LdrLoadDll", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "FreeLibrary", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "LdrUnloadDll", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_GET_MODULE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleHandleExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleHandleExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleHandleW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleHandleA", req, mut rep)
+            4u64 => {
+                let .Some(q) = wave_read_utf8(req, 4096u64) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                let found: Option<(u64, u32, bool)> = with_mapper(h) { mut slot =>
+                    let .Some(m) = slot else { return .None }
+                    if q.is_empty() {
+                        if m.exe_module() is .Some(em) {
+                            return .Some((em.base, em.size_of_image, em.is_builtin))
+                        }
+                        return .None
+                    }
+                    let mods = m.modules()
+                    for i in 0u64..mods.len() {
+                        if std.text.eq_ignore_ascii_case(mods[i].name, q)
+                            || std.text.eq_ignore_ascii_case(mods[i].full_path, q)
+                        {
+                            return .Some((mods[i].base, mods[i].size_of_image, mods[i].is_builtin))
+                        }
+                    }
+                    .None
+                }
+                let .Some((base, sz, bi)) = found else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                rep.r0 = base
+                rep.r1 = sz.to_u64()
+                rep.r2 = if bi { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            5u64 => {
+                let found: Option<(u64, u32, bool)> = with_mapper(h) { mut slot =>
+                    let .Some(m) = slot else { return .None }
+                    if m.module_at(req.a0) is .Some(lm) {
+                        return .Some((lm.base, lm.size_of_image, lm.is_builtin))
+                    }
+                    .None
+                }
+                let .Some((base, sz, bi)) = found else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+                rep.r0 = base
+                rep.r1 = sz.to_u64()
+                rep.r2 = if bi { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_GET_PROC => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetProcAddress", req, mut rep)
+            1u64 => wave_call_export_op(h, "ntdll.dll", "LdrGetProcedureAddress", req, mut rep)
+            2u64 => wave_call_export_op(h, "ntdll.dll", "LdrGetProcedureAddressEx", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_MODULE_PATH => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleFileNameW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetModuleFileNameA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetCommandLineW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetCommandLineA", req, mut rep)
+            4u64 => {
+                let .Some(p) = win32_kernel32.ModuleInfoHooks.get_module_file_name(req.a0) else {
+                    return port_wave_abi.WAVE_HOST_NOT_FOUND
+                }
+                wave_write_host_str(req, mut rep, p)
+            }
+            5u64 => {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let cmd = nt.config.command_line.clone()
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                wave_write_host_str(req, mut rep, cmd)
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_ENUM_MODULES => match req.subop {
+            0u64 => wave_call_export_op(h, "psapi.dll", "EnumProcessModules", req, mut rep)
+            1u64 => {
+                let b = std.bytes.Bytes.new()
+                let count: u64 = with_mapper(h) { mut slot =>
+                    let .Some(m) = slot else { return 0u64 }
+                    let mods = m.modules()
+                    b.push_u32_le(mods.len().to_u32())
+                    for i in 0u64..mods.len() {
+                        b.push_u64_le(mods[i].base)
+                        b.push_u32_le(mods[i].size_of_image)
+                        let nb = std.bytes.of_str(mods[i].name)
+                        wave_push_lp(mut b, nb.view_of())
+                    }
+                    mods.len()
+                }
+                rep.r0 = count
+                let raw = std.bytes.Bytes.into_vec(move b)
+                wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            2u64 => {
+                let count: u64 = with_mapper(h) { mut slot =>
+                    if slot is .Some(m) { m.modules().len() } else { 0u64 }
+                }
+                rep.r0 = count
+                port_wave_abi.WAVE_HOST_OK
+            }
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "FindResourceExW", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "FindResourceExA", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "FindResourceW", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "FindResourceA", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "LoadResource", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "LockResource", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "SizeofResource", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_LOADER_DLL_DIR => match req.subop {
+            0u64 => {
+                let b = std.bytes.Bytes.new()
+                let count: u64 = with_meta(h) { mut m =>
+                    for d in m.search_dirs {
+                        b.push_str(d)
+                        b.push_byte(0u8)
+                    }
+                    m.search_dirs.len()
+                }
+                rep.r0 = count
+                let raw = std.bytes.Bytes.into_vec(move b)
+                wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            1u64 => {
+                let .Some(dir) = wave_read_utf8(req, 4096u64) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                if dir.is_empty() { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+                let cookie: u64 = with_meta(h) { mut m =>
+                    m.search_dirs.push(dir.clone())
+                    m.search_dirs.len()
+                }
+                rep.r0 = cookie
+                port_wave_abi.WAVE_HOST_OK
+            }
+            2u64 => {
+                let .Some(dir) = wave_read_utf8(req, 4096u64) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                with_meta(h) { mut m =>
+                    m.search_dirs.clear()
+                    if !dir.is_empty() {
+                        m.search_dirs.push(dir.clone())
+                    }
+                }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            3u64 => wave_call_export_op(h, "kernel32.dll", "AddDllDirectory", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "SetDllDirectoryW", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "GetDllDirectoryW", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "SearchPathW", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0Exx — Clock / Timezone / SystemTimes (2 remaining T2 ops)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_clock_tail(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.op {
+        port_wave_abi.WAVE_OP_CLOCK_TIMEZONE => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetTimeZoneInformation", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetDynamicTimeZoneInformation", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES => match req.subop {
+            0u64 => wave_call_export_op(h, "kernel32.dll", "GetProcessTimes", req, mut rep)
+            1u64 => wave_call_export_op(h, "kernel32.dll", "GetThreadTimes", req, mut rep)
+            2u64 => wave_call_export_op(h, "kernel32.dll", "GetSystemTime", req, mut rep)
+            3u64 => wave_call_export_op(h, "kernel32.dll", "GetSystemTimeAsFileTime", req, mut rep)
+            4u64 => wave_call_export_op(h, "kernel32.dll", "GetSystemTimePreciseAsFileTime", req, mut rep)
+            5u64 => wave_call_export_op(h, "kernel32.dll", "FileTimeToSystemTime", req, mut rep)
+            6u64 => wave_call_export_op(h, "kernel32.dll", "SystemTimeToFileTime", req, mut rep)
+            _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+}

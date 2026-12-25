@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `RunnerCryptoSec1Host` (`0xA1`) layer bridging `win32-t3-crypto-sec-1`
+/// to `port-runner`.
+namespace port_runner
+
+priv fn wdh_cs1_bool(
+    h: RunnerHandle,
+    dll: str,
+    sym: str,
+    args: [u64],
+) -> win32_t3_crypto_sec_1.HostBool needs { RunnerHostServices, RunnerBaseLayers } {
+    let (ok, err) = wdh_call_bool_err(h, dll, sym, args, WDH_ERR_CALL_NOT_IMPLEMENTED)
+    if ok { win32_t3_crypto_sec_1.HostBool.success() } else { win32_t3_crypto_sec_1.HostBool.fail(err) }
+}
+
+priv layer RunnerCryptoSec1Host(
+    move h: RunnerHandle,
+): win32_t3_crypto_sec_1.CryptoSec1Host needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { runner_subpage_probe(h, addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { wdh_is_valid_callback(h, addr) }
+    fn is_valid_dialog_proc(addr: u64) -> bool { wdh_is_valid_callback(h, addr) }
+    fn is_valid_com_method(addr: u64) -> bool { wdh_is_valid_callback(h, addr) }
+    fn can_invoke_guest_hooks() -> bool { wdh_can_invoke_guest(h) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { invoke_guest_callback_args(h, fn_va, args).ok() }
+
+    fn heap_alloc(size: u64, zero: bool) -> u64 { wdh_heap_alloc(h, size, zero) }
+    fn heap_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+    fn heap_is_ours(ptr: u64) -> bool { wdh_heap_size(h, ptr).is_some() }
+    fn co_task_mem_alloc(size: u64) -> u64 { wdh_cotaskmem_alloc(h, size) }
+    fn co_task_mem_free(ptr: u64) -> bool { wdh_cotaskmem_free(h, ptr) }
+    fn local_alloc(size: u64, zero: bool) -> u64 { wdh_local_alloc(h, if zero { 0x40u32 } else { 0u32 }, size) }
+    fn local_free(ptr: u64) -> bool { wdh_local_free(h, ptr) }
+
+    fn des_block(_enc: bool, _key: [u8; 7], _block: [u8; 8]) -> Option<[u8; 8]> { .None }
+    fn md4_hash(_data: [u8]) -> Option<[u8; 16]> { .None }
+    fn rc4_crypt(_key: [u8], _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rtl_crypt_memory(_enc: bool, _flags: u32, _data: [u8]) -> Result<Vec<u8>, i32> {
+        .Err(WDH_STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn capi_check_prov(h_prov: u64) -> bool {
+        if h_prov == 0u64 { return false }
+        let .Some(page) = acquire_burst_page(h) else { return false }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+        let a: [u64; 5] = [h_prov, 4u64, 0u64, page.0, 0u64]
+        (wdh_call_u64(h, "advapi32.dll", "CryptGetProvParam", a) ?? 0u64) != 0u64
+    }
+
+    fn capi_acquire_context_a(ph_prov: u64, container: u64, provider: u64, prov_type: u32, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [ph_prov, container, provider, prov_type.to_u64(), flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptAcquireContextA", a)
+    }
+
+    fn capi_acquire_context_w(container: u64, provider: u64, prov_type: u32, flags: u32) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let a: [u64; 5] = [page.0, container, provider, prov_type.to_u64(), flags.to_u64()]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptAcquireContextW", a, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if ok { win32_t3_crypto_sec_1.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(page.0)) } else { win32_t3_crypto_sec_1.HostU64.fail(err) }
+    }
+
+    fn capi_acquire_context_a_handle(container: u64, provider: u64, prov_type: u32, flags: u32) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let a: [u64; 5] = [page.0, container, provider, prov_type.to_u64(), flags.to_u64()]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptAcquireContextA", a, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if ok { win32_t3_crypto_sec_1.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(page.0)) } else { win32_t3_crypto_sec_1.HostU64.fail(err) }
+    }
+
+    fn capi_release_context(h_prov: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 2] = [h_prov, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptReleaseContext", a)
+    }
+
+    fn capi_gen_random(h_prov: u64, len: u32, buf: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 3] = [h_prov, len.to_u64(), buf]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGenRandom", a)
+    }
+
+    fn capi_create_hash(h_prov: u64, alg_id: u32, h_key: u64, flags: u32, ph_hash: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [h_prov, alg_id.to_u64(), h_key, flags.to_u64(), ph_hash]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptCreateHash", a)
+    }
+
+    fn capi_hash_data(h_hash: u64, data: u64, len: u32, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_hash, data, len.to_u64(), flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptHashData", a)
+    }
+
+    fn capi_hash_session_key(h_hash: u64, h_key: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 3] = [h_hash, h_key, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptHashSessionKey", a)
+    }
+
+    fn capi_get_hash_param(h_hash: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [h_hash, param.to_u64(), data, pdw_len, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGetHashParam", a)
+    }
+
+    fn capi_set_hash_param(h_hash: u64, param: u32, data: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_hash, param.to_u64(), data, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptSetHashParam", a)
+    }
+
+    fn capi_destroy_hash(h_hash: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 1] = [h_hash]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDestroyHash", a)
+    }
+
+    fn capi_duplicate_hash(h_hash: u64, reserved: u64, flags: u32, ph_hash: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_hash, reserved, flags.to_u64(), ph_hash]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDuplicateHash", a)
+    }
+
+    fn capi_gen_key(h_prov: u64, alg_id: u32, flags: u32, ph_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_prov, alg_id.to_u64(), flags.to_u64(), ph_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGenKey", a)
+    }
+
+    fn capi_derive_key(h_prov: u64, alg_id: u32, h_base: u64, flags: u32, ph_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [h_prov, alg_id.to_u64(), h_base, flags.to_u64(), ph_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDeriveKey", a)
+    }
+
+    fn capi_import_key(h_prov: u64, data: u64, len: u32, h_pub: u64, flags: u32, ph_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 6] = [h_prov, data, len.to_u64(), h_pub, flags.to_u64(), ph_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptImportKey", a)
+    }
+
+    fn capi_import_key_bytes(h_prov: u64, blob: [u8], h_pub: u64, flags: u32) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(sc) = wdh_alloc_scratch(16u64 + blob.len()) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        if !blob.is_empty() && (try port_guest_mem.write_from(sc.0 + 16u64, blob)).is_err() {
+            return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_ACCESS_DENIED)
+        }
+        let a: [u64; 6] = [h_prov, sc.0 + 16u64, blob.len(), h_pub, flags.to_u64(), sc.0]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptImportKey", a, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if ok { win32_t3_crypto_sec_1.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_t3_crypto_sec_1.HostU64.fail(err) }
+    }
+
+    fn capi_export_key(h_key: u64, h_pub: u64, blob_type: u32, flags: u32, data: u64, pdw_len: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 6] = [h_key, h_pub, blob_type.to_u64(), flags.to_u64(), data, pdw_len]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptExportKey", a)
+    }
+
+    fn capi_export_key_bytes(h_key: u64, h_pub: u64, blob_type: u32, flags: u32) -> win32_t3_crypto_sec_1.HostBytes {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostBytes.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
+        let q: [u64; 6] = [h_key, h_pub, blob_type.to_u64(), flags.to_u64(), 0u64, page.0]
+        let (ok1, e1) = wdh_call_bool_err(h, "advapi32.dll", "CryptExportKey", q, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if !ok1 { return win32_t3_crypto_sec_1.HostBytes.fail(e1) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
+        if need == 0u64 { return win32_t3_crypto_sec_1.HostBytes.success([]) }
+        if need > 1_048_576u64 { return win32_t3_crypto_sec_1.HostBytes.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(sc) = wdh_alloc_scratch(need) else { return win32_t3_crypto_sec_1.HostBytes.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wdh_free_scratch(sc)
+        let g: [u64; 6] = [h_key, h_pub, blob_type.to_u64(), flags.to_u64(), sc.0, page.0]
+        let (ok2, e2) = wdh_call_bool_err(h, "advapi32.dll", "CryptExportKey", g, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if !ok2 { return win32_t3_crypto_sec_1.HostBytes.fail(e2) }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64(), need)
+        let out = Vec.zeroed_u8(got)
+        port_guest_mem.GuestMemSys.read_into(sc.0, mut out.view_of_mut(), got)
+        win32_t3_crypto_sec_1.HostBytes.success(move out)
+    }
+
+    fn capi_destroy_key(h_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 1] = [h_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDestroyKey", a)
+    }
+
+    fn capi_duplicate_key(h_key: u64, reserved: u64, flags: u32, ph_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_key, reserved, flags.to_u64(), ph_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDuplicateKey", a)
+    }
+
+    fn capi_encrypt(h_key: u64, h_hash: u64, final_blk: i32, flags: u32, data: u64, pdw_len: u64, buf_len: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 7] = [h_key, h_hash, final_blk.cast_unsigned().to_u64(), flags.to_u64(), data, pdw_len, buf_len.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptEncrypt", a)
+    }
+
+    fn capi_decrypt(h_key: u64, h_hash: u64, final_blk: i32, flags: u32, data: u64, pdw_len: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 6] = [h_key, h_hash, final_blk.cast_unsigned().to_u64(), flags.to_u64(), data, pdw_len]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptDecrypt", a)
+    }
+
+    fn capi_sign_hash_w(h_hash: u64, key_spec: u32, desc: u64, flags: u32, sig: u64, pdw_len: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 6] = [h_hash, key_spec.to_u64(), desc, flags.to_u64(), sig, pdw_len]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptSignHashW", a)
+    }
+
+    fn capi_verify_signature_w(h_hash: u64, sig: u64, sig_len: u32, h_pub: u64, desc: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 6] = [h_hash, sig, sig_len.to_u64(), h_pub, desc, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptVerifySignatureW", a)
+    }
+
+    fn capi_get_prov_param(h_prov: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [h_prov, param.to_u64(), data, pdw_len, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGetProvParam", a)
+    }
+
+    fn capi_set_prov_param(h_prov: u64, param: u32, data: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_prov, param.to_u64(), data, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptSetProvParam", a)
+    }
+
+    fn capi_get_key_param(h_key: u64, param: u32, data: u64, pdw_len: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 5] = [h_key, param.to_u64(), data, pdw_len, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGetKeyParam", a)
+    }
+
+    fn capi_set_key_param(h_key: u64, param: u32, data: u64, flags: u32) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 4] = [h_key, param.to_u64(), data, flags.to_u64()]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptSetKeyParam", a)
+    }
+
+    fn capi_get_user_key(h_prov: u64, key_spec: u32, ph_key: u64) -> win32_t3_crypto_sec_1.HostBool {
+        let a: [u64; 3] = [h_prov, key_spec.to_u64(), ph_key]
+        wdh_cs1_bool(h, "advapi32.dll", "CryptGetUserKey", a)
+    }
+
+    fn capi_get_user_key_handle(h_prov: u64, key_spec: u32) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0, 0u64)
+        let a: [u64; 3] = [h_prov, key_spec.to_u64(), page.0]
+        let (ok, err) = wdh_call_bool_err(h, "advapi32.dll", "CryptGetUserKey", a, WDH_ERR_CALL_NOT_IMPLEMENTED)
+        if ok { win32_t3_crypto_sec_1.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(page.0)) } else { win32_t3_crypto_sec_1.HostU64.fail(err) }
+    }
+
+    fn read_vfs_file(win_path: str) -> win32_t3_crypto_sec_1.HostBytes {
+        match wdh_vfs_read_file(h, win_path) {
+            .Ok(data) => win32_t3_crypto_sec_1.HostBytes.success(move data)
+            .Err(e) => win32_t3_crypto_sec_1.HostBytes.fail(e)
+        }
+    }
+
+    fn write_vfs_file(win_path: str, data: [u8]) -> win32_t3_crypto_sec_1.HostBool {
+        match wdh_vfs_write_file(h, win_path, data) {
+            .Ok(_) => win32_t3_crypto_sec_1.HostBool.success()
+            .Err(e) => win32_t3_crypto_sec_1.HostBool.fail(e)
+        }
+    }
+
+    fn reg_query_hklm(subkey: str, value_name: str) -> win32_t3_crypto_sec_1.HostRegValue {
+        match wdh_reg_query_hklm(h, subkey, value_name) {
+            .Ok((val_type, data)) => win32_t3_crypto_sec_1.HostRegValue { ok: true, err: 0u32, val_type, data: move data }
+            .Err(e) => win32_t3_crypto_sec_1.HostRegValue.fail(e)
+        }
+    }
+
+    fn expand_env_strings(raw: str) -> Option<str> { wdh_expand_env(h, raw) }
+    fn resolve_and_pin_guest_dll(_expanded: str) -> win32_t3_crypto_sec_1.HostPinnedDll {
+        win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+    }
+    fn unpin_guest_dll(_pin_id: u64) {}
+
+    fn get_module_handle_w(name: str) -> u64 {
+        if name.is_empty() {
+            return with_mapper(h) { mut slot =>
+                if slot is .Some(m) {
+                    if m.exe_module() is .Some(em) { return em.base }
+                }
+                0u64
+            }
+        }
+        with_mapper(h) { mut slot =>
+            let .Some(m) = slot else { return 0u64 }
+            let mods = m.modules()
+            for i in 0u64..mods.len() {
+                if std.text.eq_ignore_ascii_case(mods[i].name, name)
+                    || std.text.eq_ignore_ascii_case(mods[i].full_path, name)
+                {
+                    return mods[i].base
+                }
+            }
+            0u64
+        }
+    }
+
+    fn load_library_w(path: str) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        if wave_stage_utf16z(page.0, 4096u64, path).is_none() { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_INVALID_PARAMETER) }
+        let a: [u64; 1] = [page.0]
+        if wdh_call_u64(h, "kernel32.dll", "LoadLibraryW", a) is .Some(base) {
+            if base != 0u64 { return win32_t3_crypto_sec_1.HostU64.success(base) }
+            let le = win32_rt_base.tls_get_last_error()
+            return win32_t3_crypto_sec_1.HostU64.fail(if le != 0u32 { le } else { WDH_ERR_MOD_NOT_FOUND })
+        }
+        win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_MOD_NOT_FOUND)
+    }
+
+    fn free_library(hmod: u64) {
+        if hmod == 0u64 { return }
+        let a: [u64; 1] = [hmod]
+        let _ = wdh_call_u64(h, "kernel32.dll", "FreeLibrary", a)
+    }
+
+    fn get_proc_address(hmod: u64, proc_name: str) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        let nb = std.bytes.of_str(proc_name)
+        if nb.len() >= 1024u64 { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_INVALID_PARAMETER) }
+        if !nb.is_empty() && (try port_guest_mem.write_from(page.0, nb.view_of())).is_err() {
+            return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_ACCESS_DENIED)
+        }
+        port_guest_mem.GuestMemSys.wr_u8(page.0 + nb.len(), 0u8)
+        let a: [u64; 2] = [hmod, page.0]
+        let va = wdh_call_u64(h, "kernel32.dll", "GetProcAddress", a) ?? 0u64
+        if va == 0u64 { win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_PROC_NOT_FOUND) } else { win32_t3_crypto_sec_1.HostU64.success(va) }
+    }
+
+    fn module_is_live_guest_dll(hmod: u64) -> bool {
+        with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if m.module_by_base(hmod) is .Some(lm) { return !lm.is_builtin }
+            }
+            false
+        }
+    }
+    fn module_matches_identity(_hmod: u64, _dev: u64, _ino: u64) -> bool { false }
+    fn is_same_image_callback(hmod: u64, proc_va: u64) -> bool {
+        hmod != 0u64 && win32_kernel32.ModuleInfoHooks.module_from_address(proc_va) == .Some(hmod)
+    }
+    fn find_dialog_resource(_hinst: u64, _id: u64, _ns: str, _ansi: bool) -> bool { false }
+    fn close_handle(hv: u64) { let _ = wdh_event_close(h, hv) }
+
+    fn co_initialize() -> i32 {
+        let a: [u64; 2] = [0u64, 2u64]
+        match wdh_call_u64(h, "ole32.dll", "CoInitializeEx", a) {
+            .Some(v) => u32_lo(v).cast_signed()
+            .None => WDH_E_NOTIMPL
+        }
+    }
+    fn co_uninitialize() {
+        let empty: [u64; 0] = []
+        let _ = wdh_call_u64(h, "ole32.dll", "CoUninitialize", empty)
+    }
+    fn co_create_instance(clsid: win32_t3_crypto_sec_1.Guid, clsctx: u32, iid: win32_t3_crypto_sec_1.Guid) -> Result<u64, i32> {
+        let .Some(page) = acquire_burst_page(h) else { return .Err(WDH_CLASS_E_NOTAVAIL) }
+        defer release_burst_page(h, page)
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 0u64, clsid.lo)
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 8u64, clsid.hi)
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 16u64, iid.lo)
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 24u64, iid.hi)
+        port_guest_mem.GuestMemSys.wr_u64(page.0 + 32u64, 0u64)
+        let a: [u64; 5] = [page.0, 0u64, clsctx.to_u64(), page.0 + 16u64, page.0 + 32u64]
+        let .Some(hr_u) = wdh_call_u64(h, "ole32.dll", "CoCreateInstance", a) else { return .Err(WDH_CLASS_E_NOTAVAIL) }
+        let hr = u32_lo(hr_u).cast_signed()
+        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(page.0 + 32u64)) }
+    }
+
+    fn cert_open_store_system(store_name: str, encoding: u32, loc_flags: u32) -> win32_t3_crypto_sec_1.HostU64 {
+        let .Some(page) = acquire_burst_page(h) else { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_ENOUGH_MEMORY) }
+        defer release_burst_page(h, page)
+        if wave_stage_utf16z(page.0, 512u64, store_name).is_none() { return win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_INVALID_PARAMETER) }
+        let a: [u64; 5] = [10u64, encoding.to_u64(), 0u64, loc_flags.to_u64(), page.0]
+        match wdh_call_u64(h, "crypt32.dll", "CertOpenStore", a) {
+            .Some(v) => if v != 0u64 { win32_t3_crypto_sec_1.HostU64.success(v) } else { win32_t3_crypto_sec_1.HostU64.fail(win32_rt_base.tls_get_last_error()) }
+            .None => win32_t3_crypto_sec_1.HostU64.fail(WDH_ERR_NOT_SUPPORTED)
+        }
+    }
+    fn cert_open_store_pkcs7(_blob: [u8]) -> u64 { 0u64 }
+    fn cert_open_store_msg(_h_msg: u64) -> u64 { 0u64 }
+    fn cert_close_store(h_store: u64, flags: u32) {
+        let a: [u64; 2] = [h_store, flags.to_u64()]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertCloseStore", a)
+    }
+    fn cert_duplicate_store(_h_store: u64) -> u64 { 0u64 }
+    fn cert_is_owned_store(_h_store: u64) -> bool { false }
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64 {
+        if der.is_empty() { return 0u64 }
+        let .Some(sc) = wdh_alloc_scratch(der.len()) else { return 0u64 }
+        defer wdh_free_scratch(sc)
+        if (try port_guest_mem.write_from(sc.0, der)).is_err() { return 0u64 }
+        let a: [u64; 3] = [encoding.to_u64(), sc.0, der.len()]
+        wdh_call_u64(h, "crypt32.dll", "CertCreateCertificateContext", a) ?? 0u64
+    }
+    fn cert_duplicate_context(cert: u64) -> u64 {
+        let a: [u64; 1] = [cert]
+        wdh_call_u64(h, "crypt32.dll", "CertDuplicateCertificateContext", a) ?? 0u64
+    }
+    fn cert_free_context(cert: u64) {
+        let a: [u64; 1] = [cert]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertFreeCertificateContext", a)
+    }
+    fn cert_is_owned_context(_cert: u64) -> bool { false }
+    fn cert_add_context_to_store(_hs: u64, _c: u64, _d: u32) -> win32_t3_crypto_sec_1.HostBool {
+        win32_t3_crypto_sec_1.HostBool.fail(WDH_ERR_NOT_SUPPORTED)
+    }
+    fn cert_delete_from_store(cert: u64) {
+        let a: [u64; 1] = [cert]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CertDeleteCertificateFromStore", a)
+    }
+    fn cert_enum_in_store(h_store: u64, prev: u64) -> u64 {
+        let a: [u64; 2] = [h_store, prev]
+        wdh_call_u64(h, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
+    }
+    fn cert_duplicate_crl(_crl: u64) -> u64 { 0u64 }
+    fn cert_free_crl(_crl: u64) {}
+    fn cert_duplicate_ctl(_ctl: u64) -> u64 { 0u64 }
+    fn cert_free_ctl(_ctl: u64) {}
+    fn cert_find_extension_bytes(_oid: str, _c: u32, _rg: u64) -> Option<Vec<u8>> { .None }
+    fn cert_decode_basic_constraints2_ca(_der: [u8]) -> Option<bool> { .None }
+    fn cert_compare_names_eq(_a: u64, _b: u64) -> bool { false }
+    fn crypt_binary_to_base64_header(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn crypt_base64_any_to_binary(_raw: [u8]) -> Option<Vec<u8>> { .None }
+    fn pfx_import_cert_store(_pfx: [u8], _pw: u64, _f: u32) -> u64 { 0u64 }
+    fn crypt_msg_duplicate(_h_msg: u64) -> u64 { 0u64 }
+    fn crypt_msg_close(h_msg: u64) {
+        let a: [u64; 1] = [h_msg]
+        let _ = wdh_call_u64(h, "crypt32.dll", "CryptMsgClose", a)
+    }
+    fn cert_enum_properties(_cert: u64, _prev: u32) -> u32 { 0u32 }
+    fn cert_get_property(_cert: u64, _prop_id: u32) -> Option<Vec<u8>> { .None }
+    fn cert_set_property_wide(_cert: u64, _prop_id: u32, _text: Option<str>) -> bool { false }
+    fn cert_get_simple_name(_cert: u64, _issuer: bool) -> str { "" }
+    fn cert_name_to_x500_str(_blob_va: u64) -> str { "Unknown" }
+    fn cert_matches_eku(_cert: u64, _target_oid: str) -> bool { false }
+    fn oid_init_function_set(_name: str) -> u64 { 0u64 }
+    fn oid_get_default_address(_hs: u64, _dll: Option<str>, _ha: u64) -> win32_t3_crypto_sec_1.HostOidAddr {
+        win32_t3_crypto_sec_1.HostOidAddr {}
+    }
+    fn oid_free_address(_ha: u64) {}
+    fn oid_get_default_dll_list(_hs: u64) -> Vec<str> { [] }
+
+    fn current_thread_id() -> u64 { win32_kernel32.get_current_thread_id().to_u64() }
+    fn is_interactive() -> bool { with_meta(h) { mut m => m.windowed } }
+    fn has_modal_driver() -> bool { false }
+    fn ensure_common_ui_init() {}
+    fn get_desktop_window() -> u64 {
+        let empty: [u64; 0] = []
+        wdh_call_u64(h, "user32.dll", "GetDesktopWindow", empty) ?? 0u64
+    }
+    fn is_window(hwnd: u64) -> bool {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return false
+        }
+        let live = if !uga.is_empty() { uga[0].user32.is_live_window(hwnd) } else { false }
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        live
+    }
+    fn get_window_info(hwnd: u64) -> win32_t3_crypto_sec_1.HostWinInfo {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return win32_t3_crypto_sec_1.HostWinInfo {}
+        }
+        let info = if !uga.is_empty() {
+            if uga[0].user32.get_window(hwnd) is .Some(w) {
+                win32_t3_crypto_sec_1.HostWinInfo { exists: true, tid: w.owner_tid, destroying: false, native_control: false }
+            } else {
+                win32_t3_crypto_sec_1.HostWinInfo {}
+            }
+        } else {
+            win32_t3_crypto_sec_1.HostWinInfo {}
+        }
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        info
+    }
+    fn mark_window_msgbox(_hwnd: u64) {}
+    fn is_window_enabled(_hwnd: u64) -> bool { false }
+    fn enable_window(hwnd: u64, enable: bool) {
+        let a: [u64; 2] = [hwnd, if enable { 1u64 } else { 0u64 }]
+        let _ = wdh_call_u64(h, "user32.dll", "EnableWindow", a)
+    }
+    fn show_window(hwnd: u64, cmd: i32) {
+        let a: [u64; 2] = [hwnd, cmd.cast_unsigned().to_u64()]
+        let _ = wdh_call_u64(h, "user32.dll", "ShowWindow", a)
+    }
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, ht: i32, repaint: bool) {
+        let a: [u64; 6] = [
+            hwnd, x.cast_unsigned().to_u64(), y.cast_unsigned().to_u64(),
+            w.cast_unsigned().to_u64(), ht.cast_unsigned().to_u64(),
+            if repaint { 1u64 } else { 0u64 },
+        ]
+        let _ = wdh_call_u64(h, "user32.dll", "MoveWindow", a)
+    }
+    fn destroy_window(hwnd: u64) {
+        let a: [u64; 1] = [hwnd]
+        let _ = wdh_call_u64(h, "user32.dll", "DestroyWindow", a)
+    }
+    fn set_focus(hwnd: u64) {
+        let a: [u64; 1] = [hwnd]
+        let _ = wdh_call_u64(h, "user32.dll", "SetFocus", a)
+    }
+    fn get_dlg_item(hwnd: u64, id: i32) -> u64 {
+        let a: [u64; 2] = [hwnd, id.cast_unsigned().to_u64()]
+        wdh_call_u64(h, "user32.dll", "GetDlgItem", a) ?? 0u64
+    }
+    fn set_dlg_item_text_w(hwnd: u64, id: i32, text: str) {
+        let .Some(sc) = wdh_alloc_scratch(text.len() * 2u64 + 4u64) else { return }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, sc.1, text).is_none() { return }
+        let a: [u64; 3] = [hwnd, id.cast_unsigned().to_u64(), sc.0]
+        let _ = wdh_call_u64(h, "user32.dll", "SetDlgItemTextW", a)
+    }
+    fn get_dlg_item_text_w(_hwnd: u64, _id: i32) -> str { "" }
+    fn send_dlg_item_message_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _lp: i64) -> i64 { -1i64 }
+    fn send_dlg_item_str_w(_hwnd: u64, _id: i32, _msg: u32, _wp: u64, _text: str) -> i64 { -1i64 }
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        (wdh_call_u64(h, "user32.dll", "SendMessageW", a) ?? 0u64).cast_signed()
+    }
+    fn send_message_str_w(hwnd: u64, msg: u32, wp: u64, text: str) -> i64 {
+        let .Some(sc) = wdh_alloc_scratch(text.len() * 2u64 + 4u64) else { return -1i64 }
+        defer wdh_free_scratch(sc)
+        if wave_stage_utf16z(sc.0, sc.1, text).is_none() { return -1i64 }
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, sc.0]
+        (wdh_call_u64(h, "user32.dll", "SendMessageW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    }
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        let _ = wdh_call_u64(h, "user32.dll", "PostMessageW", a)
+    }
+    fn check_radio_button(_hwnd: u64, _f: i32, _l: i32, _c: i32) {}
+    fn is_dlg_button_checked(_hwnd: u64, _id: i32) -> u32 { 0u32 }
+    fn end_dialog(hwnd: u64, result: i64) {
+        let a: [u64; 2] = [hwnd, result.cast_unsigned()]
+        let _ = wdh_call_u64(h, "user32.dll", "EndDialog", a)
+    }
+    fn map_dialog_rect(_hwnd: u64, _r: win32_t3_crypto_sec_1.HostRect) -> Option<win32_t3_crypto_sec_1.HostRect> { .None }
+    fn get_window_long_ptr_w(hwnd: u64, idx: i32) -> i64 {
+        let a: [u64; 2] = [hwnd, idx.cast_unsigned().to_u64()]
+        (wdh_call_u64(h, "user32.dll", "GetWindowLongPtrW", a) ?? 0u64).cast_signed()
+    }
+    fn set_window_long_ptr_w(hwnd: u64, idx: i32, val: i64) {
+        let a: [u64; 3] = [hwnd, idx.cast_unsigned().to_u64(), val.cast_unsigned()]
+        let _ = wdh_call_u64(h, "user32.dll", "SetWindowLongPtrW", a)
+    }
+    fn load_icon_w(_icon_id: u64) -> u64 { 0u64 }
+    fn dialog_box_indirect_param_w(_t: u64, _o: u64, _p: u64, _lp: i64) -> i64 { -1i64 }
+    fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
+    fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
+}
