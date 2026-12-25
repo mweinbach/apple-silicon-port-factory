@@ -2742,59 +2742,104 @@ priv fn sleep_unlocked(
     }
 }
 
-priv fn wait_cv_seq(
+@derive(Copy, Eq)
+priv enum CvWaitOutcome {
+    Woke
+    TimedOut
+    Faulted
+    Aborted
+}
+
+priv fn is_cv_wait_aborted(h: RunnerHandle) -> bool needs { std.sys.Clock } {
+    let spawner_done = std.sync.Shared.with(h.inner) { ri =>
+        ri.atomics.spawner_done.load(.Acquire) != 0u32
+    }
+    spawner_done || !(check_wait_abort(h) is .None)
+}
+
+priv fn wait_cv_seq_checked(
     h: RunnerHandle,
     cv_va: u64,
     seq: u64,
     timeout_ms: u32,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+) -> CvWaitOutcome needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if is_cv_wait_aborted(h) {
+        return .Aborted
+    }
     if timeout_ms == 0u32 {
-        return .Some(false)
+        return .TimedOut
     }
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
     let spins: u32 = 0u32
+    let need_read = true
+    let has_parked = false
+    let parked_epoch: u64 = 0u64
     loop {
-        let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
-            return .Some(false)
+        if is_cv_wait_aborted(h) {
+            return .Aborted
         }
-        if cur != seq {
-            return .Some(true)
+        if has_parked && load_cv_epoch(h, cv_va) != parked_epoch {
+            need_read = true
+            has_parked = false
         }
-        if !(check_wait_abort(h) is .None) {
-            return .None
+        if need_read {
+            let .Ok(cur) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+                return if is_cv_wait_aborted(h) { .Aborted } else { .Faulted }
+            }
+            if cur != seq {
+                return .Woke
+            }
         }
         if has_deadline {
             let now = std.sys.Clock.now()
             if now >= deadline_ns {
-                return .Some(false)
+                return .TimedOut
             }
         }
         if spins < 32u32 {
             port_guest_mem.fence(.Acquire)
             spins += 1u32
         } else {
-            let seen_epoch = load_cv_epoch(h, cv_va)
-            let .Ok(recheck) = (try port_guest_mem.atomic_load_u64(cv_va, .SeqCst)) else {
-                return .Some(false)
-            }
-            if recheck != seq {
-                return .Some(true)
-            }
-            if !(check_wait_abort(h) is .None) {
-                return .None
+            let seen_epoch = if has_parked { parked_epoch } else { load_cv_epoch(h, cv_va) }
+            if need_read || !has_parked {
+                let .Ok(recheck) = (try port_guest_mem.try_atomic_load_u64(cv_va, .SeqCst)) else {
+                    return if is_cv_wait_aborted(h) { .Aborted } else { .Faulted }
+                }
+                if recheck != seq {
+                    return .Woke
+                }
+                if is_cv_wait_aborted(h) {
+                    return .Aborted
+                }
             }
             let sleep_ns = WAKE_FALLBACK_NS
             if has_deadline {
                 let now = std.sys.Clock.now()
                 if now >= deadline_ns {
-                    return .Some(false)
+                    return .TimedOut
                 }
                 sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
             }
+            parked_epoch = seen_epoch
+            has_parked = true
+            need_read = false
             wait_cv_bucket(h, cv_va, seen_epoch, sleep_ns)
         }
+    }
+}
+
+priv fn wait_cv_seq(
+    h: RunnerHandle,
+    cv_va: u64,
+    seq: u64,
+    timeout_ms: u32,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    match wait_cv_seq_checked(h, cv_va, seq, timeout_ms) {
+        .Woke => .Some(true)
+        .TimedOut => .Some(false)
+        .Faulted | .Aborted => .None
     }
 }
 
@@ -2805,13 +2850,26 @@ priv fn sleep_cv_srw_unlocked(
     timeout_ms: u32,
     flags: u32,
 ) -> WaitResult needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if is_cv_wait_aborted(h) {
+        return wait_abort_result(check_wait_abort(h))
+    }
     if cv_va == 0u64 || srw_va == 0u64 || cv_va > std.u64.MAX - 8u64 || srw_va > std.u64.MAX - 8u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return .Done(0u32)
     }
     let shared = (flags & CV_LOCKMODE_SHARED) != 0u32
-    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    let .Ok(seq) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+        return .Done(0u32)
+    }
+    if (try port_guest_mem.probe_ld64(srw_va)).is_err() {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
         return .Done(0u32)
     }
     if shared {
@@ -2820,15 +2878,27 @@ priv fn sleep_cv_srw_unlocked(
         win32_kernel32.release_srw_lock_exclusive(srw_va)
     }
     notify_lock_all(h, srw_va)
-    let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
-        return wait_abort_result(check_wait_abort(h))
+    let woke = match wait_cv_seq_checked(h, cv_va, seq, timeout_ms) {
+        .Woke => true
+        .TimedOut => false
+        .Aborted => return wait_abort_result(check_wait_abort(h))
+        .Faulted => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+            return .Done(0u32)
+        }
     }
     let lock_kind: u8 = if shared { 2u8 } else { 1u8 }
     loop {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        if (try port_guest_mem.probe_ld64(srw_va)).is_err() {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+            return .Done(0u32)
+        }
         if try_acquire_guest_lock_once(lock_kind, srw_va) { break }
-        let abort = check_wait_abort(h)
-        if !(abort is .None) {
-            return wait_abort_result(abort)
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
         }
         if wait_guest_lock_once(h, lock_kind, srw_va, 100_000u64) { break }
     }
@@ -2845,24 +2915,49 @@ priv fn sleep_cv_cs_unlocked(
     cs_va: u64,
     timeout_ms: u32,
 ) -> WaitResult needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
-    if cv_va == 0u64 || cs_va == 0u64 || cv_va > std.u64.MAX - 8u64 {
+    if is_cv_wait_aborted(h) {
+        return wait_abort_result(check_wait_abort(h))
+    }
+    if cv_va == 0u64 || cs_va == 0u64 || cv_va > std.u64.MAX - 8u64 || cs_va > std.u64.MAX - 40u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return .Done(0u32)
     }
-    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
-        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    let .Ok(seq) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+        return .Done(0u32)
+    }
+    if (try port_guest_mem.probe_ld64(cs_va)).is_err() || (try port_guest_mem.probe_ld64(cs_va + 32u64)).is_err() {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
         return .Done(0u32)
     }
     win32_kernel32.leave_critical_section(cs_va)
     notify_lock_one(h, cs_va)
-    let .Some(woke) = wait_cv_seq(h, cv_va, seq, timeout_ms) else {
-        return wait_abort_result(check_wait_abort(h))
+    let woke = match wait_cv_seq_checked(h, cv_va, seq, timeout_ms) {
+        .Woke => true
+        .TimedOut => false
+        .Aborted => return wait_abort_result(check_wait_abort(h))
+        .Faulted => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+            return .Done(0u32)
+        }
     }
     loop {
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
+        }
+        if (try port_guest_mem.probe_ld64(cs_va)).is_err() || (try port_guest_mem.probe_ld64(cs_va + 32u64)).is_err() {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_ADDRESS)
+            return .Done(0u32)
+        }
         if win32_kernel32.try_enter_critical_section(cs_va) != 0u32 { break }
-        let abort = check_wait_abort(h)
-        if !(abort is .None) {
-            return wait_abort_result(abort)
+        if is_cv_wait_aborted(h) {
+            return wait_abort_result(check_wait_abort(h))
         }
         if wait_guest_lock_once(h, 0u8, cs_va, 100_000u64) { break }
     }

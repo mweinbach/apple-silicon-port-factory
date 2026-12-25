@@ -707,6 +707,42 @@ ASPF_DEFINE_ATOMIC_OPS(u16, uint16_t, int16_t)
 ASPF_DEFINE_ATOMIC_OPS(u32, uint32_t, int32_t)
 ASPF_DEFINE_ATOMIC_OPS(u64, uint64_t, int64_t)
 
+int32_t aspf_mem_try_atomic_load_u64(uint64_t addr, uint32_t order, uint64_t *out_val) {
+    if (addr == 0u || out_val == NULL || addr > UINT64_MAX - 7u) {
+        return -1;
+    }
+    memory_order mo = aspf_load_order(order);
+    uint64_t v = 0u;
+    if ((addr & 7u) == 0u) {
+        if (mo == memory_order_seq_cst) {
+            atomic_thread_fence(memory_order_seq_cst);
+        }
+        int32_t rc = aspf_asm_probe_ld64(addr, &v);
+        if (rc != 0) {
+            return -1;
+        }
+        if (mo == memory_order_seq_cst) {
+            atomic_thread_fence(memory_order_seq_cst);
+        }
+        *out_val = v;
+        return 0;
+    }
+    uint32_t s0 = 0u, s1 = 0u;
+    aspf_stripes_lock(addr, sizeof(uint64_t), &s0, &s1);
+    int32_t rc = aspf_asm_probe_ld64(addr, &v);
+    if (g_held_stripes.count > 0u) {
+        aspf_stripes_unlock(s0, s1);
+    }
+    if (rc != 0) {
+        return -1;
+    }
+    if (mo == memory_order_seq_cst) {
+        atomic_thread_fence(memory_order_seq_cst);
+    }
+    *out_val = v;
+    return 0;
+}
+
 int32_t aspf_mem_atomic_cas_u128(
     uint64_t addr, uint64_t *exp_lo, uint64_t *exp_hi,
     uint64_t des_lo, uint64_t des_hi

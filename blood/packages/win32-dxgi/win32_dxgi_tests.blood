@@ -1227,3 +1227,64 @@ test "dxgi d3d10 hook and swapchain trace events" {
         let _ = com_release(mut st, mut dev, fac)
     }
 }
+
+test "w24_port_gpu_vendor_parse_default_and_adapter_desc" {
+    // Default / unset / blank / invalid preserves Apple (0x106B) and default UMD version.
+    assert parse_gpu_vendor_override("").is_none()
+    assert parse_gpu_vendor_override("   ").is_none()
+    assert parse_gpu_vendor_override("unknown").is_none()
+    assert parse_gpu_vendor_override("0x").is_none()
+    assert parse_gpu_vendor_override("0x0").is_none()
+    assert parse_gpu_vendor_override("0xZZZZ").is_none()
+    assert parse_gpu_vendor_override("0x100000000").is_none()
+
+    let apple_def = resolve_gpu_vendor_override(.None)
+    assert apple_def == GpuVendorOverride { vendor_id: VENDOR_APPLE, driver_version: DEFAULT_UMD_DRIVER_VERSION }
+    assert resolve_gpu_vendor_override(.Some("apple")) == apple_def
+    assert resolve_gpu_vendor_override(.Some(" APPLE ")) == apple_def
+    assert resolve_gpu_vendor_override(.Some("bogus")) == apple_def
+
+    // Named vendors and explicit hex VendorId (case-insensitive, trimmed).
+    let nv = parse_gpu_vendor_override(" NVIDIA ")
+    assert nv == .Some(GpuVendorOverride { vendor_id: VENDOR_NVIDIA, driver_version: NVIDIA_UMD_DRIVER_VERSION })
+    assert parse_gpu_vendor_override("amd") == .Some(GpuVendorOverride { vendor_id: VENDOR_AMD, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+    assert parse_gpu_vendor_override("Intel") == .Some(GpuVendorOverride { vendor_id: VENDOR_INTEL, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+    assert parse_gpu_vendor_override("0x10de") == nv
+    assert parse_gpu_vendor_override("0x1414") == .Some(GpuVendorOverride { vendor_id: 0x1414u32, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+
+    // Applying to AdapterInfo and DxgiState updates GetDesc1 and CheckInterfaceSupport.
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let ai = AdapterInfo.default_headless()
+        assert ai.vendor_id == VENDOR_APPLE && ai.driver_version == DEFAULT_UMD_DRIVER_VERSION
+        let st = DxgiState.new(move ai)?
+        defer st.destroy_with_device(mut dev)
+        let (scratch, scratch_len) = alloc_scratch(1)?
+        defer free_scratch(scratch, scratch_len)
+        let out_va = scratch + 0x10
+        let desc1_va = scratch + 0x100
+        let iid_va = scratch + 0x400
+        let umd_va = scratch + 0x420
+        let rsp = scratch + 0x800
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+        assert call_vtbl(mut st, mut dev, fac, FAC_ENUM_ADAPTERS1, 0, out_va, 0, rsp) == S_OK.to_u64()
+        let .Some(adp) = read_guest_u64(out_va) else { assert false; return }
+
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_DESC1, desc1_va, 0, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(desc1_va + 0x100) == VENDOR_APPLE
+        assert iid_idxgi_device().write_guest(iid_va)
+        assert call_vtbl(mut st, mut dev, adp, ADP_CHECK_INTERFACE_SUPPORT, iid_va, umd_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(umd_va) == .Some(DEFAULT_UMD_DRIVER_VERSION)
+
+        st.set_adapter_vendor(resolve_gpu_vendor_override(.Some("nvidia")))
+        assert call_vtbl(mut st, mut dev, adp, ADP_GET_DESC1, desc1_va, 0, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(desc1_va + 0x100) == VENDOR_NVIDIA
+        assert call_vtbl(mut st, mut dev, adp, ADP_CHECK_INTERFACE_SUPPORT, iid_va, umd_va, 0, rsp) == S_OK.to_u64()
+        assert read_guest_u64(umd_va) == .Some(NVIDIA_UMD_DRIVER_VERSION)
+        let _ = com_release(mut st, mut dev, adp)
+        let _ = com_release(mut st, mut dev, fac)
+    }
+}

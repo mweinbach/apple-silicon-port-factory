@@ -91,8 +91,12 @@ pub fn sleep_condition_variable_srw_unlocked(
         return 0
     }
     let shared = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0u32
-    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    let .Ok(seq) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
+        return 0
+    }
+    if (try port_guest_mem.probe_ld64(srw_va)).is_err() {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
         return 0
     }
     if shared {
@@ -101,6 +105,7 @@ pub fn sleep_condition_variable_srw_unlocked(
         release_srw_lock_exclusive(srw_va)
     }
     let woke = false
+    let faulted = false
     if timeout_ms > 0u32 {
         let has_dl = timeout_ms != INFINITE
         let freq = port_guest_mem.cntfrq()
@@ -112,7 +117,10 @@ pub fn sleep_condition_variable_srw_unlocked(
         }
         let spins: u32 = 0u32
         loop {
-            let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else { break }
+            let .Ok(cur) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+                faulted = true
+                break
+            }
             if cur != seq {
                 woke = true
                 break
@@ -129,6 +137,10 @@ pub fn sleep_condition_variable_srw_unlocked(
                 wf.close()
             }
         }
+    }
+    if faulted || (try port_guest_mem.probe_ld64(srw_va)).is_err() {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
+        return 0
     }
     if shared {
         acquire_srw_lock_shared(srw_va)
@@ -1097,16 +1109,21 @@ pub fn sleep_condition_variable_cs_unlocked(
     cs_va: u64,
     timeout_ms: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if cv_va == 0 || cs_va == 0 || checked_add64(cv_va, 8).is_none() {
+    if cv_va == 0 || cs_va == 0 || checked_add64(cv_va, 8).is_none() || checked_add64(cs_va, 40).is_none() {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let .Ok(seq) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else {
-        set_last_error_raw(ERROR_INVALID_PARAMETER)
+    let .Ok(seq) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
+        return 0
+    }
+    if (try port_guest_mem.probe_ld64(cs_va)).is_err() || (try port_guest_mem.probe_ld64(cs_va + 32u64)).is_err() {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
         return 0
     }
     leave_critical_section(cs_va)
     let woke = false
+    let faulted = false
     if timeout_ms > 0u32 {
         let has_dl = timeout_ms != INFINITE
         let freq = port_guest_mem.cntfrq()
@@ -1118,7 +1135,7 @@ pub fn sleep_condition_variable_cs_unlocked(
         }
         let spins: u32 = 0u32
         loop {
-            let .Ok(cur) = (try port_guest_mem.atomic_load_u64(cv_va, .Acquire)) else { break }
+            let .Ok(cur) = (try port_guest_mem.try_atomic_load_u64(cv_va, .Acquire)) else { faulted = true; break }
             if cur != seq { woke = true; break }
             if has_dl && freq != 0 && port_guest_mem.cntvct_ordered() >= dl_ticks { break }
             if spins < 32u32 {
@@ -1130,6 +1147,10 @@ pub fn sleep_condition_variable_cs_unlocked(
                 wf.close()
             }
         }
+    }
+    if faulted || (try port_guest_mem.probe_ld64(cs_va)).is_err() || (try port_guest_mem.probe_ld64(cs_va + 32u64)).is_err() {
+        set_last_error_raw(ERROR_INVALID_ADDRESS)
+        return 0
     }
     enter_critical_section(cs_va)
     if !woke {

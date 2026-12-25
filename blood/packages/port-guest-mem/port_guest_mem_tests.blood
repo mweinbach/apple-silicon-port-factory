@@ -716,6 +716,31 @@ test "guarded probes and signal safe sigaction delivery" {
         sig_install(.None)?
         assert global_load(62)? == 4
 
+        // Guarded `try_atomic_load_u64`: aligned, 4-byte unaligned, null/overflow,
+        // and fault recovery without leaving any atomic stripe lock held.
+        assert_err(try try_atomic_load_u64(0, .Acquire), .NullAddress)
+        assert_err(try try_atomic_load_u64(std.u64.MAX - 3u64, .Acquire), .Fault)
+        wr_u64(mem + 20, 0xCAFE_BABE_1234_5678u64)?
+        wr_u64(mem + 60, 0xDEAD_BEEF_F00D_C0DEu64)?
+        assert try_atomic_load_u64(mem + 8, .Relaxed)? == 0x1122_3344_5566_7788u64
+        assert try_atomic_load_u64(mem + 8, .Acquire)? == 0x1122_3344_5566_7788u64
+        assert try_atomic_load_u64(mem + 8, .SeqCst)? == 0x1122_3344_5566_7788u64
+        assert try_atomic_load_u64(mem + 20, .Acquire)? == 0xCAFE_BABE_1234_5678u64
+        assert try_atomic_load_u64(mem + 60, .SeqCst)? == 0xDEAD_BEEF_F00D_C0DEu64
+        global_store(62, 0)?
+        sig_install(.Some(TestCbSyms.sig_probe()))?
+        assert_err(try try_atomic_load_u64(none_page, .Acquire), .Fault)
+        assert_err(try try_atomic_load_u64(none_page + 4, .Acquire), .Fault)
+        assert_err(try try_atomic_load_u64(none_page + 60, .SeqCst), .Fault)
+        sig_install(.None)?
+        assert global_load(62)? == 3
+        // `mem` and `none_page` are page-aligned, so `+20` and `+60` reuse the exact
+        // same stripe index(es) (0, and 0+1); neither load may deadlock.
+        assert try_atomic_load_u64(mem + 20, .Acquire)? == 0xCAFE_BABE_1234_5678u64
+        assert atomic_load_u64(mem + 20, .Acquire)? == 0xCAFE_BABE_1234_5678u64
+        assert try_atomic_load_u64(mem + 60, .SeqCst)? == 0xDEAD_BEEF_F00D_C0DEu64
+        assert atomic_load_u64(mem + 60, .SeqCst)? == 0xDEAD_BEEF_F00D_C0DEu64
+
         // Worker-thread altstack install, idempotency, resize, and exit destructor cleanup.
         let abuf = mem + 64
         wr_u64(abuf, 99)?

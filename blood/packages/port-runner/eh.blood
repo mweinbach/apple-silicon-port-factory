@@ -1289,3 +1289,89 @@ priv fn runner_rtl_restore_context(
         .Invalid => .Continue { rax: 0u64 }
     }
 }
+
+priv fn eh_has_active_bridge(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys } {
+    let os_tid = port_guest_mem.thr_self_id()
+    with_meta(h) { mut m =>
+        match m.eh_raise_ctx_vas.get_view(os_tid) {
+            .Some(v) => !v.is_empty()
+            .None => false
+        }
+    }
+}
+
+priv fn probe_guest_readable(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || len == 0u64 || va > std.u64.MAX - len {
+        return false
+    }
+    let off: u64 = 0u64
+    while off < len {
+        if (try port_guest_mem.probe_ld8(va + off)).is_err() {
+            return false
+        }
+        off += 0x1000u64
+    }
+    (try port_guest_mem.probe_ld8(va + len - 1u64)).is_ok()
+}
+
+/// Checked `NtContinue` / `NtContinueEx` dispatch.
+///
+/// Validates `ctx_va` via guarded page probes, snapshots `CONTEXT` before
+/// running optional alertable APC delivery, propagates `.Stop(.Unwind)` across
+/// active `invoke_guest_callback_eh` frames (copying `CONTEXT` to a temp unwind
+/// page so `dispatch_guest_exception_at` can safely free its stack scratch page),
+/// and otherwise delegates to `runner_rtl_restore_context`.
+priv fn runner_nt_continue(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    ctx_va: u64,
+    alert: bool,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if ctx_va == 0u64 {
+        return .Continue { rax: win32_abi_core.STATUS_INVALID_PARAMETER.cast_unsigned().to_u64() }
+    }
+    let status_av = win32_abi_core.STATUS_ACCESS_VIOLATION.cast_unsigned().to_u64()
+    if !probe_guest_readable(ctx_va, win32_abi_core.CONTEXT_SIZE) {
+        return .Continue { rax: status_av }
+    }
+    let .Ok(ctx) = (try x86_eh.read_context_raw(ctx_va)) else {
+        return .Continue { rax: status_av }
+    }
+    let raw_eflags = ctx.eflags
+    let has_ctrl = (ctx.context_flags & 0x1u32) != 0u32
+    if alert {
+        let _ = deliver_pending_apcs(h)
+    }
+    if eh_has_active_bridge(h) {
+        if has_ctrl {
+            ctx.eflags = raw_eflags | 0x2u32
+        }
+        let ps = host_page_bytes()
+        let .Ok(tva) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
+            return .Continue { rax: win32_abi_core.STATUS_NO_MEMORY.cast_unsigned().to_u64() }
+        }
+        let _ = (try x86_eh.write_context_raw(tva, ctx)).is_ok()
+        eh_store_temp_unwind_page(h, tva, ps)
+        return .Stop(.Unwind {
+            target: win32_ntdll.UnwindTarget {
+                rip: ctx.rip
+                rsp: ctx.gpr[win32_abi_core.RSP]
+                return_value: ctx.gpr[win32_abi_core.RAX]
+                target_frame: ctx.gpr[win32_abi_core.RSP]
+                context_va: tva
+            }
+        })
+    }
+    let act = if probe_guest_readable(ctx_va, win32_abi_core.CONTEXT_SIZE) {
+        provide { RunnerGuestDispatch(h) } {
+            runner_rtl_restore_context(h, mut cpu, ctx_va, 0u64)
+        }
+    } else {
+        apply_context_to_cpu(mut cpu, ctx)
+        .ContinueCpu
+    }
+    if act is .ContinueCpu && has_ctrl && raw_eflags == 0u32 {
+        cpu.set_rflags(0x2u32)
+    }
+    act
+}

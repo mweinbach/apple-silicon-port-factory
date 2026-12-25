@@ -275,6 +275,7 @@ pub shareable extern service GuestMemSys {
     fn atomic_load_u16(addr: u64, order: u32) -> u16 = "aspf_mem_atomic_load_u16"
     fn atomic_load_u32(addr: u64, order: u32) -> u32 = "aspf_mem_atomic_load_u32"
     fn atomic_load_u64(addr: u64, order: u32) -> u64 = "aspf_mem_atomic_load_u64"
+    fn try_atomic_load_u64(addr: u64, order: u32, mut out_val: u64) -> i32 = "aspf_mem_try_atomic_load_u64"
 
     fn atomic_store_u8(addr: u64, v: u8, order: u32) = "aspf_mem_atomic_store_u8"
     fn atomic_store_u16(addr: u64, v: u16, order: u32) = "aspf_mem_atomic_store_u16"
@@ -631,6 +632,13 @@ pub fn atomic_load_u32(addr: u64, order: Ordering) -> u32 needs { GuestMemSys } 
 pub fn atomic_load_u64(addr: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
     check_addr(addr)?
     GuestMemSys.atomic_load_u64(addr, order.to_u32())
+}
+
+pub fn try_atomic_load_u64(addr: u64, order: Ordering) -> u64 needs { GuestMemSys } fails { MemError } {
+    check_addr(addr)?
+    let out: u64 = 0
+    if GuestMemSys.try_atomic_load_u64(addr, order.to_u32(), mut out) != 0 { fail .Fault }
+    out
 }
 
 pub fn atomic_store_u8(addr: u64, v: u8, order: Ordering) needs { GuestMemSys } fails { MemError } {

@@ -41,6 +41,8 @@ priv const PKT_OUT_D: u64 = 0x58u64
 priv const PKT_MODE: u64 = 0x60u64
 priv const PKT_CPU_COUNT: u64 = 0x68u64
 priv const W45_SET_THREAD_CONTEXT_VA: u64 = 0xFFFF_4000_2300_0BB0u64
+priv const W45_NT_CONTINUE_VA: u64 = 0xFFFF_4000_1C00_02C0u64
+priv const W45_NT_CONTINUE_EX_VA: u64 = 0xFFFF_4000_1C00_02D0u64
 priv const W45_NT_GET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_0390u64
 priv const W45_NT_SET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_04F0u64
 priv const W45_GET_PROCESS_ID_VA: u64 = 0xFFFF_4000_2300_05D0u64
@@ -1250,6 +1252,9 @@ priv struct SharedMeta {
     runner_game_dir: str = ""
     runner_has_fail_on_unimpl: bool = false
     child_exit_code_u32: Option<u32> = .None
+    gpu_vendor: Option<win32_dxgi.GpuVendorOverride> = .None
+    dxgi_vendor_applied: bool = false
+    sysmisc_vendor_applied: bool = false
 }
 
 priv struct RunnerFastThunkCfg {
@@ -2862,6 +2867,175 @@ priv fn try_dispatch_thread_ctx_wshard(
         return .Some(.Continue { rax: set_guest_thread_context_nt(h, rcx, rdx).cast_unsigned().to_u64() })
     }
     .None
+}
+
+priv fn try_dispatch_nt_continue_wshard(
+    h: RunnerHandle,
+    sid: u8,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if sid != WSHARD_NTDLL || (va != W45_NT_CONTINUE_VA && va != W45_NT_CONTINUE_EX_VA) {
+        return .None
+    }
+    if rcx == 0u64 {
+        return .Some(.Continue { rax: win32_abi_core.STATUS_INVALID_PARAMETER.cast_unsigned().to_u64() })
+    }
+    let alert = if va == W45_NT_CONTINUE_VA || rdx <= 0xFFu64 {
+        (rdx & 0xFFu64) != 0u64
+    } else {
+        if !probe_guest_readable(rdx, 8u64) {
+            return .Some(.Continue { rax: win32_abi_core.STATUS_ACCESS_VIOLATION.cast_unsigned().to_u64() })
+        }
+        (port_guest_mem.GuestMemSys.rd_u32(rdx + 4u64) & 1u32) != 0u32
+    }
+    .Some(runner_nt_continue(h, mut cpu, rcx, alert))
+}
+
+priv fn should_log_k32_oom(id: u32, rcx: u64, trace_gpu: bool, verbose: bool) -> bool {
+    if id != win32_kernel32.EXP_VIRTUAL_ALLOC && id != win32_kernel32.EXP_HEAP_ALLOC {
+        return false
+    }
+    if id == win32_kernel32.EXP_VIRTUAL_ALLOC && rcx != 0u64 {
+        return verbose
+    }
+    trace_gpu || verbose
+}
+
+priv fn apply_manifest_gpu_vendor_knob(
+    man_opt: Option<port_manifest.manifest.GameManifest>,
+    mut env: RunnerEnv,
+) {
+    if env.gpu_vendor.is_some() {
+        return
+    }
+    if man_opt is .Some(man) {
+        let eff = port_manifest.knobs.effective_manifest_knobs(man)
+        if (try eff.get("PORT_GPU_VENDOR")) is .Ok(v) {
+            let t = v.trim()
+            if !t.is_empty() {
+                env.gpu_vendor = .Some(move t)
+            }
+        }
+    }
+}
+
+priv fn ensure_dxgi_vendor_seeded(
+    h: RunnerHandle,
+    ext: ExtHandle,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (gv_opt, applied) = with_meta(h) { mut m => (m.gpu_vendor, m.dxgi_vendor_applied) }
+    if applied {
+        return
+    }
+    let .Some(gv) = gv_opt else {
+        with_meta(h) { mut m => m.dxgi_vendor_applied = true }
+        return
+    }
+    if gv.vendor_id == win32_dxgi.VENDOR_APPLE && gv.driver_version == win32_dxgi.DEFAULT_UMD_DRIVER_VERSION {
+        with_meta(h) { mut m => m.dxgi_vendor_applied = true }
+        return
+    }
+    // Preserve strict `dxgi` -> `d3d12` lock order matching `dispatch_ext_dxgi`.
+    match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.dxgi) }) {
+        .Ready(st) => {
+            st.set_adapter_vendor(gv)
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+            with_meta(h) { mut m => m.dxgi_vendor_applied = true }
+        }
+        .Init => {
+            let .Some(d3d12_st) = take_or_init_d3d12_com(h, ext) else {
+                std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dxgi) }
+                return
+            }
+            let .Some(be) = (try d3d12_st.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dxgi) }
+                return
+            }
+            let adapter = (try win32_dxgi.AdapterInfo.from_device(be.dev)).ok()
+                ?? win32_dxgi.AdapterInfo.default_headless()
+            adapter.apply_gpu_vendor(gv)
+            if adapter.adapter_luid != 0u64 {
+                be.adapter_luid = adapter.adapter_luid
+                d3d12_st.adapter_luid_override = adapter.adapter_luid
+            }
+            let trace_on = d3d12_st.trace_enabled
+            let made = try win32_dxgi.DxgiState.new(move adapter)
+            d3d12_st.backend.push(move be)
+            put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            match move made {
+                .Ok(state) => {
+                    if trace_on {
+                        state.set_trace_enabled(true)
+                    }
+                    put_ext_lazy_with(ext, move state) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+                    with_meta(h) { mut m => m.dxgi_vendor_applied = true }
+                }
+                .Err(_) => std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dxgi) }
+            }
+        }
+        .Busy => {}
+    }
+}
+
+priv fn ensure_system_misc_vendor_seeded(
+    h: RunnerHandle,
+    ext: ExtHandle,
+) needs { RunnerHostServices } {
+    let (gv_opt, applied) = with_meta(h) { mut m => (m.gpu_vendor, m.sysmisc_vendor_applied) }
+    if applied {
+        return
+    }
+    let .Some(gv) = gv_opt else {
+        with_meta(h) { mut m => m.sysmisc_vendor_applied = true }
+        return
+    }
+    if gv.vendor_id == win32_dxgi.VENDOR_APPLE && gv.driver_version == win32_dxgi.DEFAULT_UMD_DRIVER_VERSION {
+        with_meta(h) { mut m => m.sysmisc_vendor_applied = true }
+        return
+    }
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.system_misc) }) {
+        .Ready(s) => move s
+        .Init => win32_system_misc.SystemMiscState.new()
+        .Busy => return
+    }
+    let ai_opt: Option<win32_dxgi.AdapterInfo> = if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+        let got = (try win32_dxgi.AdapterInfo.from_device(dev)).ok()
+        dev.destroy()
+        move got
+    } else {
+        .None
+    }
+    if move ai_opt is .Some(ai) {
+        ai.apply_gpu_vendor(gv)
+        win32_system_misc.SystemMiscState.set_dxcore_adapter(mut st, win32_system_misc.DxCoreAdapterInfo {
+            description: ai.description.clone()
+            instance_luid: ai.adapter_luid
+            driver_version: ai.driver_version
+            vendor_id: ai.vendor_id
+            device_id: ai.device_id
+            sub_sys_id: ai.sub_sys_id
+            sub_vendor_id: 0u32
+            revision: ai.revision
+            kmd_model_version: 2700u32
+            compute_preemption: ai.compute_preemption.to_u16()
+            graphics_preemption: ai.graphics_preemption.to_u16()
+            dedicated_adapter_memory: ai.dedicated_video_memory
+            dedicated_system_memory: ai.dedicated_system_memory
+            shared_system_memory: ai.shared_system_memory
+            current_usage: ai.current_usage
+            acg_compatible: true
+            is_hardware: true
+            is_integrated: ai.unified_memory
+            is_detachable: false
+            present: ai.present
+        })
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.system_misc, sg_h) }
+    with_meta(h) { mut m => m.sysmisc_vendor_applied = true }
 }
 
 // ---------------------------------------------------------------------------
@@ -7504,7 +7678,7 @@ priv fn dispatch_kernel32_call_body(
     }
     match outcome {
         .Return64(v) => {
-            if v == 0u64 && meta_trace_gpu(h) && (id == win32_kernel32.EXP_VIRTUAL_ALLOC || id == win32_kernel32.EXP_HEAP_ALLOC) {
+            if v == 0u64 && should_log_k32_oom(id, args.rcx, meta_trace_gpu(h), meta_is_verbose(h)) {
                 emit_stderr_line("[oom] k32 alloc id=$id rcx=${win32_abi_core.format_hex_u64(args.rcx)} rdx=${win32_abi_core.format_hex_u64(args.rdx)} r8=${args.r8} r9=${win32_abi_core.format_hex_u64(args.r9)} @ ${symbolize_addr(h, cpu.rip)}")
             }
             .Continue { rax: v }
@@ -9308,10 +9482,25 @@ priv fn dispatch_host_call(
         }
         .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
             .Some(act) => act
-            .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
+            .None => match try_dispatch_nt_continue_wshard(h, sid, va, rcx, rdx, mut cpu) {
                 .Some(act) => act
-                .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
+                    .Some(act) => act
+                    .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                }
             }
+        }
+        .Dxgi(_) | .GpuVendor(_) => {
+            if !ext_v.is_empty() {
+                ensure_dxgi_vendor_seeded(h, ext_v[0])
+            }
+            dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        }
+        .SystemMisc(_) => {
+            if !ext_v.is_empty() {
+                ensure_system_misc_vendor_seeded(h, ext_v[0])
+            }
+            dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
         }
         .UcrtSys(va) => match try_dispatch_ucrt_proc(h, va, rcx, rdx, r8, r9, rsp) {
             .Some(act) => act
@@ -12901,6 +13090,16 @@ priv fn apply_runner_meta_extras(
     meta.pin_ymm_hi = env.pin_ymm_hi
     meta.upscaler_mode = extras.upscaler_mode
     meta.nvapi_enabled = extras.nvapi_enabled
+    let gv_opt: Option<win32_dxgi.GpuVendorOverride> = match env.gpu_vendor {
+        .Some(raw) => win32_dxgi.parse_gpu_vendor_override(raw)
+        .None => .None
+    }
+    meta.gpu_vendor = gv_opt
+    if env.nvapi.is_none() {
+        if gv_opt is .Some(gv) && gv.vendor_id == win32_dxgi.VENDOR_NVIDIA {
+            meta.nvapi_enabled = true
+        }
+    }
     meta.d3d11_disabled = env.d3d11_disabled
     meta.gl_programmable = env.gl_programmable
     meta.dxr_enabled = env.dxr_enabled
@@ -13071,6 +13270,7 @@ priv fn run_config_inner(
         return run_knobs_listing(man_opt, manifest_path, env, cfg.json_out)
     }
     let extras = apply_manifest_extra_fields(man_opt, cfg, mut env, verbose)
+    apply_manifest_gpu_vendor_knob(man_opt, mut env)
     let prewarm_force = match env.prewarm_shaders_mode {
         .Some(raw) => port_manifest.to_ascii_lower(raw.trim()) == "force"
         .None => false
@@ -13915,6 +14115,9 @@ priv fn run_config_inner(
     d3d12_pipeline.set_cache_only(shader_cache_only)
     defer d3d12_pipeline.set_cache_only(false)
     apply_runner_meta_extras(mut meta, cfg, env, extras, exe_base, all_guest_args.view_of())
+    if meta.gpu_vendor is .Some(gv) {
+        log_verbose(verbose || meta.trace_gpu, "[dxgi] PORT_GPU_VENDOR -> vendor=${win32_abi_core.format_hex_u64(gv.vendor_id.to_u64())} driver=${win32_abi_core.format_hex_u64(gv.driver_version)} nvapi=${meta.nvapi_enabled}")
+    }
     let eff_stage_rw: Option<str> = match env.shader_cache_root {
         .Some(r) => {
             let trimmed = r.trim()

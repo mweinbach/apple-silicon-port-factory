@@ -124,6 +124,12 @@ uint16_t aspf_mem_atomic_load_u16(uint64_t addr, uint32_t order);
 uint32_t aspf_mem_atomic_load_u32(uint64_t addr, uint32_t order);
 uint64_t aspf_mem_atomic_load_u64(uint64_t addr, uint32_t order);
 
+// Fault-probed 64-bit atomic load via `aspf_asm_probe_ld64`.
+// Returns 0 on success (*out_val written) or -1 on null/overflow/fault.
+// For misaligned addresses, acquires the striped spinlock around the probe and
+// always unlocks it before returning on fault.
+int32_t  aspf_mem_try_atomic_load_u64(uint64_t addr, uint32_t order, uint64_t *out_val);
+
 void aspf_mem_atomic_store_u8 (uint64_t addr, uint8_t  v, uint32_t order);
 void aspf_mem_atomic_store_u16(uint64_t addr, uint16_t v, uint32_t order);
 void aspf_mem_atomic_store_u32(uint64_t addr, uint32_t v, uint32_t order);

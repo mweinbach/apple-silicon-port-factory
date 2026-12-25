@@ -10,12 +10,97 @@ pub const ABI_VERSION: u32 = 1
 
 /// Default PCI vendor ID reported to guests (Apple Inc.).
 pub const VENDOR_APPLE: u32 = 0x106B
+/// NVIDIA PCI vendor ID (opt-in via `PORT_GPU_VENDOR=nvidia`).
+pub const VENDOR_NVIDIA: u32 = 0x10DE
+/// AMD PCI vendor ID (opt-in via `PORT_GPU_VENDOR=amd`).
+pub const VENDOR_AMD: u32 = 0x1002
+/// Intel PCI vendor ID (opt-in via `PORT_GPU_VENDOR=intel`).
+pub const VENDOR_INTEL: u32 = 0x8086
 /// Default non-zero subsystem identifier.
 pub const SUBSYS_APPLE: u32 = 0x106B_0001
 /// Default non-zero hardware revision.
 pub const REVISION_APPLE: u32 = 1
 /// Packed WDDM 3.2 UMD driver version (`32.0.15.4000`) for `CheckInterfaceSupport`.
 pub const DEFAULT_UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (15u64 << 16) | 4000u64
+/// NVIDIA-compatible WDDM 3.2 UMD driver version (`32.0.15.7216` / `572.16`).
+pub const NVIDIA_UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (15u64 << 16) | 7216u64
+
+/// Resolved PCI vendor ID and packed UMD driver version from `PORT_GPU_VENDOR`.
+@derive(Copy, Eq, Show)
+pub struct GpuVendorOverride {
+    pub vendor_id: u32
+    pub driver_version: u64
+}
+
+priv fn dxgi_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn dxgi_parse_hex_u32(digits: str) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 8u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            10u64 + (b - 'a').to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | nib
+    }
+    if acc == 0u64 || acc > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(acc.to_u32())
+}
+
+/// Parse a `PORT_GPU_VENDOR` string (`apple`, `nvidia`, `amd`, `intel`, or
+/// non-zero `0x...` hex PCI vendor ID). Returns `.None` when empty or invalid.
+pub fn parse_gpu_vendor_override(raw: str) -> Option<GpuVendorOverride> {
+    let norm = dxgi_ascii_lower(raw.trim())
+    if norm.is_empty() {
+        return .None
+    }
+    match norm {
+        "apple" => .Some(GpuVendorOverride { vendor_id: VENDOR_APPLE, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+        "nvidia" => .Some(GpuVendorOverride { vendor_id: VENDOR_NVIDIA, driver_version: NVIDIA_UMD_DRIVER_VERSION })
+        "amd" => .Some(GpuVendorOverride { vendor_id: VENDOR_AMD, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+        "intel" => .Some(GpuVendorOverride { vendor_id: VENDOR_INTEL, driver_version: DEFAULT_UMD_DRIVER_VERSION })
+        _ => {
+            if !norm.starts_with("0x") {
+                return .None
+            }
+            let .Some(vid) = dxgi_parse_hex_u32(norm[2u64..norm.len()]) else {
+                return .None
+            }
+            let drv = if vid == VENDOR_NVIDIA { NVIDIA_UMD_DRIVER_VERSION } else { DEFAULT_UMD_DRIVER_VERSION }
+            .Some(GpuVendorOverride { vendor_id: vid, driver_version: drv })
+        }
+    }
+}
+
+/// Resolve an optional `PORT_GPU_VENDOR` value, defaulting to Apple (`0x106B`).
+pub fn resolve_gpu_vendor_override(raw: Option<str>) -> GpuVendorOverride {
+    if raw is .Some(s) {
+        if parse_gpu_vendor_override(s) is .Some(ov) {
+            return ov
+        }
+    }
+    GpuVendorOverride { vendor_id: VENDOR_APPLE, driver_version: DEFAULT_UMD_DRIVER_VERSION }
+}
 
 // ---------------------------------------------------------------------------
 // Decoupling services (default headless / standalone layers)
@@ -270,6 +355,12 @@ pub fn AdapterInfo.default_headless() -> AdapterInfo {
         present: true
         outputs: [OutputInfo.default_primary()]
     }
+}
+
+/// Override the adapter's reported PCI vendor ID and packed UMD driver version.
+pub fn AdapterInfo.apply_gpu_vendor(mut a: AdapterInfo, ov: GpuVendorOverride) {
+    a.vendor_id = ov.vendor_id
+    a.driver_version = ov.driver_version
 }
 
 /// Populate `AdapterInfo` from a live `d3d12_resources.D3d12Device`.
@@ -709,4 +800,9 @@ pub fn DxgiState.destroy(
     }
     st.vtables = VtableAddresses {}
     st.vtbl_sealed = false
+}
+
+/// Update `st.adapter`'s reported PCI vendor ID and packed UMD driver version.
+pub fn DxgiState.set_adapter_vendor(mut st: DxgiState, ov: GpuVendorOverride) {
+    st.adapter.apply_gpu_vendor(ov)
 }

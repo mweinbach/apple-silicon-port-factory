@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 24 runtime fixes in `port-runner`:
+/// - Guarded `wait_cv_seq_checked` / `sleep_cv_{srw,cs}_unlocked` (abort-first,
+///   epoch-gated, and `PROT_NONE` 4-byte-unaligned fault without crashing)
+/// - `NtContinue` (`0x2C0`) / `NtContinueEx` (`0x2D0`) W45 shard intercept
+///   (validation, direct restore, alertable APC path, and `.Stop(.Unwind)` inside
+///   an active EH bridge copying `CONTEXT` to a temporary unwind page)
+/// - `PORT_GPU_VENDOR` env + manifest knob resolution
+/// - `should_log_k32_oom` downgrade of explicit-hint `VirtualAlloc` (`rcx != 0`)
+namespace port_runner
+
+priv layer W24TestW2Dispatch: W2Dispatch {
+    fn call_w2_direct(
+        _slot: u64, _va: u64,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0: u64, _x1: u64, _x2: u64, _x3: u64,
+    ) -> W2CallOutcome { .InitFail("w24-test") }
+    fn call_w2_shard(
+        _sid: u8, _host_ctx: u64, _va: u64,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0_lo: u64, _x0_hi: u64, _x1_lo: u64, _x1_hi: u64,
+        _x2_lo: u64, _x2_hi: u64, _x3_lo: u64, _x3_hi: u64,
+    ) -> W2CallOutcome { .InitFail("w24-test") }
+    fn call_w2_shard_contains(_sid: u8, _va: u64) -> bool { false }
+}
+
+test "w24_rt_pure_env_oom_and_va_constants" {
+    // 1. Exact W45 wntdll dispatch VAs for NtContinue and NtContinueEx.
+    assert resolve_dispatch_va(W45_NT_CONTINUE_VA) == .Some(.WShard(WSHARD_NTDLL, 0xFFFF_4000_1C00_02C0u64))
+    assert resolve_dispatch_va(W45_NT_CONTINUE_EX_VA) == .Some(.WShard(WSHARD_NTDLL, 0xFFFF_4000_1C00_02D0u64))
+
+    // 2. RunnerEnv.from_host reads and trims PORT_GPU_VENDOR.
+    let env_set = provide { SteamSnapshotEnv([("PORT_GPU_VENDOR", "  nvidia  ")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_set.gpu_vendor == .Some("nvidia")
+    let env_blank = provide { SteamSnapshotEnv([("PORT_GPU_VENDOR", "   ")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_blank.gpu_vendor.is_none()
+    let env_empty = provide { SteamSnapshotEnv([]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_empty.gpu_vendor.is_none()
+
+    // 3. Manifest [knobs] PORT_GPU_VENDOR applies only when host env is unset.
+    let man = port_manifest.manifest.GameManifest.parse("[knobs]\nPORT_GPU_VENDOR = \"nvidia\"\n")
+    let env_from_man = RunnerEnv {}
+    apply_manifest_gpu_vendor_knob(.Some(man.clone()), mut env_from_man)
+    assert env_from_man.gpu_vendor == .Some("nvidia")
+
+    let env_override = RunnerEnv { gpu_vendor: .Some("apple") }
+    apply_manifest_gpu_vendor_knob(.Some(move man), mut env_override)
+    assert env_override.gpu_vendor == .Some("apple")
+
+    // 4. [oom] logging skips VirtualAlloc hint probes (rcx != 0) unless verbose.
+    let va_id = win32_kernel32.EXP_VIRTUAL_ALLOC
+    let ha_id = win32_kernel32.EXP_HEAP_ALLOC
+    assert should_log_k32_oom(va_id, 0u64, true, false)
+    assert should_log_k32_oom(va_id, 0u64, false, true)
+    assert !should_log_k32_oom(va_id, 0u64, false, false)
+    assert !should_log_k32_oom(va_id, 0x10D8_0000u64, true, false)
+    assert !should_log_k32_oom(va_id, 0x10D8_0000u64, false, false)
+    assert should_log_k32_oom(va_id, 0x10D8_0000u64, false, true)
+    assert should_log_k32_oom(ha_id, 0x1000u64, true, false)
+    assert !should_log_k32_oom(win32_kernel32.EXP_CLOSE_HANDLE, 0u64, true, true)
+}
+
+test "w24_rt_cv_fault_and_nt_continue" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig {
+            port_signals.install()?
+        }
+        defer {
+            if !was_sig {
+                let _ = (try port_signals.restore()).is_ok()
+            }
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-w24-rt-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let ps = host_page_bytes()
+        let rw = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(rw, ps)).is_ok() }
+        let none_page = port_guest_mem.vm_reserve(0u64, ps, false)?
+        defer { let _ = (try port_guest_mem.vm_free(none_page, ps)).is_ok() }
+
+        // 1. NtContinue / NtContinueEx validation, direct restore, and EH bridge unwind.
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalNone,
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            let st_inv = win32_abi_core.STATUS_INVALID_PARAMETER.cast_unsigned().to_u64()
+            let st_av = win32_abi_core.STATUS_ACCESS_VIOLATION.cast_unsigned().to_u64()
+            let cpu = x86_cpu.Cpu.new()
+            cpu.jx.teb = 0x7000_1234_0000u64
+
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_VA, 0u64, 0u64, mut cpu) is .Some(.Continue { rax: r0 }) && r0 == st_inv
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_EX_VA, 0u64, 0u64, mut cpu) is .Some(.Continue { rax: r1 }) && r1 == st_inv
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_VA, none_page, 0u64, mut cpu) is .Some(.Continue { rax: r2 }) && r2 == st_av
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_EX_VA, rw, none_page, mut cpu) is .Some(.Continue { rax: r3 }) && r3 == st_av
+
+            // Direct restore updates RIP, RSP, GPRs, XMM0/XMM15, MXCSR, and EFlags while keeping TEB.
+            let ctx = cpu_to_context(x86_cpu.Cpu.new())
+            ctx.context_flags = 0x0010_000Fu32
+            ctx.rip = 0x0000_0001_4000_BEEFu64
+            ctx.eflags = 0x247u32
+            ctx.mx_csr = 0x1F80u32
+            for i in 0u64..16u64 {
+                ctx.gpr[i] = 0x1100_0000_0000_0000u64 + i * 0x111u64
+            }
+            ctx.gpr[win32_abi_core.RSP] = 0x0000_0000_005F_FF00u64
+            std.bytes.store_u64_le_slice(mut ctx.flt_save, win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET, 0x0123_4567_89AB_CDEFu64)
+            std.bytes.store_u64_le_slice(mut ctx.flt_save, win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET + 8u64, 0xFEDC_BA98_7654_3210u64)
+            let xmm15_off = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET + 15u64 * 16u64
+            std.bytes.store_u64_le_slice(mut ctx.flt_save, xmm15_off, 0xAAAA_BBBB_CCCC_DDDDu64)
+            std.bytes.store_u64_le_slice(mut ctx.flt_save, xmm15_off + 8u64, 0x5555_6666_7777_8888u64)
+            x86_eh.write_context_raw(rw, ctx)?
+
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_VA, rw, 0u64, mut cpu) is .Some(.ContinueCpu)
+            assert cpu.rip == 0x0000_0001_4000_BEEFu64
+            assert cpu.gpr[x86_cpu.GPR_RSP] == 0x0000_0000_005F_FF00u64
+            assert cpu.gpr[x86_cpu.GPR_RAX] == 0x1100_0000_0000_0000u64
+            assert cpu.gpr[x86_cpu.GPR_R15] == 0x1100_0000_0000_0000u64 + 15u64 * 0x111u64
+            assert cpu.xmm_get(0u8) == (0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64)
+            assert cpu.xmm_get(15u8) == (0xAAAA_BBBB_CCCC_DDDDu64, 0x5555_6666_7777_8888u64)
+            assert cpu.cf && cpu.zf && !cpu.sf
+            assert cpu.jx.teb == 0x7000_1234_0000u64
+
+            // NtContinueEx with KCONTINUE_ARGUMENT (ContinueFlags = 1, no queued APCs).
+            let karg_va = rw + 0x800u64
+            port_guest_mem.GuestMemSys.wr_u32(karg_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(karg_va + 4u64, 1u32)
+            cpu.rip = 0u64
+            assert try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_EX_VA, rw, karg_va, mut cpu) is .Some(.ContinueCpu)
+            assert cpu.rip == 0x0000_0001_4000_BEEFu64
+
+            // Inside an active EH bridge, NtContinue returns .Stop(.Unwind) with copied context_va.
+            eh_push_bridge(h, rw)
+            let act_u = try_dispatch_nt_continue_wshard(h, WSHARD_NTDLL, W45_NT_CONTINUE_VA, rw, 0u64, mut cpu)
+            eh_pop_bridge(h)
+            match act_u {
+                .Some(.Stop(.Unwind { target })) => {
+                    assert target.rip == 0x0000_0001_4000_BEEFu64
+                    assert target.rsp == 0x0000_0000_005F_FF00u64
+                    assert target.target_frame == 0x0000_0000_005F_FF00u64
+                    assert target.context_va != 0u64 && target.context_va != rw
+                    let copied = x86_eh.read_context_raw(target.context_va)?
+                    assert copied.rip == 0x0000_0001_4000_BEEFu64
+                }
+                _ => assert false
+            }
+            eh_free_temp_unwind_page(h)
+        }
+
+        // 2. apply_runner_meta_extras wires PORT_GPU_VENDOR + auto-enables nvapi unless overridden.
+        let cfg = RunnerConfig {}
+        let extras = default_manifest_extras()
+        let empty_args: [str; 0] = []
+        let env_nv = RunnerEnv { gpu_vendor: .Some("nvidia") }
+        with_meta(h) { mut m => apply_runner_meta_extras(mut m, cfg, env_nv, extras, 0u64, empty_args) }
+        assert (with_meta(h) { mut m => m.gpu_vendor }) == .Some(win32_dxgi.GpuVendorOverride {
+            vendor_id: win32_dxgi.VENDOR_NVIDIA
+            driver_version: win32_dxgi.NVIDIA_UMD_DRIVER_VERSION
+        })
+        assert (with_meta(h) { mut m => m.nvapi_enabled })
+        let env_nv_off = RunnerEnv { gpu_vendor: .Some("nvidia"), nvapi: .Some(false) }
+        with_meta(h) { mut m => apply_runner_meta_extras(mut m, cfg, env_nv_off, extras, 0u64, empty_args) }
+        assert !(with_meta(h) { mut m => m.nvapi_enabled })
+
+        // 3. Guarded wait_cv_seq_checked & sleep_cv_srw_unlocked on 4-byte-unaligned PROT_NONE.
+        let bad_cv = none_page + 4u64
+        let bad_srw = none_page + 12u64
+        assert wait_cv_seq_checked(h, bad_cv, 0u64, 50u32) is .Faulted
+        assert sleep_cv_srw_unlocked(h, bad_cv, bad_srw, 50u32, 0u32) == .Done(0u32)
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_ADDRESS
+        assert sleep_cv_cs_unlocked(h, bad_cv, none_page + 32u64, 50u32) == .Done(0u32)
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_INVALID_ADDRESS
+
+        // Stripe lock was NOT left stuck by the 4-byte-unaligned PROT_NONE probe.
+        port_guest_mem.wr_u64(rw + 20u64, 0x1234_5678_9ABC_DEF0u64)?
+        assert port_guest_mem.atomic_load_u64(rw + 20u64, .Acquire)? == 0x1234_5678_9ABC_DEF0u64
+
+        // Abort-first when spawner_done is set (returns .Aborted without touching bad_cv).
+        mark_spawner_done(h)
+        assert wait_cv_seq_checked(h, bad_cv, 0u64, INFINITE_MS) is .Aborted
+        assert sleep_cv_srw_unlocked(h, bad_cv, bad_srw, INFINITE_MS, 0u32) == .Exiting
+    }
+}
