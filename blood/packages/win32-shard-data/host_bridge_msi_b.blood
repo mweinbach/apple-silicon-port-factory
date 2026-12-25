@@ -1,0 +1,1041 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveMsiBHost` layer bridging `win32_msi_b` (`0x59`).
+namespace win32_shard_data
+
+priv fn msi_b_open_core_db_bytes(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    bytes: [u8],
+    is_patch: bool,
+) -> Option<win32_msi_core.MsiDatabase> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let clsid = if is_patch { win32_msi_core.CLSID_MSI_PATCH } else { win32_msi_core.CLSID_MSI_DATABASE }
+    provide { WaveMsiCoreHost(sh) } {
+        if win32_msi_core.load_cfb_database(bytes, .None, clsid) is .Some(db) {
+            return .Some(move db)
+        }
+        if !is_patch {
+            return win32_msi_core.deserialize_pfmsi(bytes, .None, true)
+        }
+        .None
+    }
+}
+
+priv layer WaveMsiBHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_msi_b.MsiBHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // 1. Memory probe, process/thread identity, time, environment, crypto
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
+    fn current_process_id() -> u32 { let (pid, _) = wb_pid_tid(); pid }
+    fn current_thread_id() -> u64 { let (_, tid) = wb_pid_tid(); if tid == 0u32 { 1u64 } else { tid.to_u64() } }
+
+    fn get_local_time() -> win32_msi_b.HostSystemTime {
+        match wb_get_local_systime() {
+            .Some((year, month, day, _, _, _)) => win32_msi_b.HostSystemTime { year, month, day }
+            .None => win32_msi_b.HostSystemTime {}
+        }
+    }
+
+    fn get_env(name: str) -> Option<str> { wb_env_get(name) }
+    fn set_env(name: str, value: str) -> bool { wb_env_set(name, value) }
+    fn expand_env(text: str) -> Option<str> { wb_env_expand(text) }
+    fn current_user_sid() -> Option<str> { wb_current_user_sid_str() }
+
+    fn canonicalize_sid(text: str) -> win32_msi_b.HostStrResult {
+        match wb_canonicalize_sid(text) {
+            .Ok(s) => .Ok(move s)
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn current_sam_username() -> Option<str> {
+        let .Some(comp) = wb_call_buf_str(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64, 0u64, "") else { return .None }
+        let .Some(user) = wb_call_buf_str(port_wave_abi.WAVE_OP_SYS_NAMES, 3u64, 0u64, "") else { return .None }
+        if comp.is_empty() || user.is_empty() { return .None }
+        .Some("$comp\\$user")
+    }
+
+    fn sha256(data: [u8]) -> Option<Vec<u8>> { wb_hash_bytes(3u64, 32u64, data) }
+
+    // 2. Offline servicing context (`win32-msi-c`)
+    fn offline_is_active() -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let act = !value.is_empty() && win32_msi_c.is_offline_active(value[0])
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    act
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn offline_context_pin_acquire(write: bool) -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
+                    let rc = match win32_msi_c.context_pin_acquire(mut value[0], write) {
+                        .Ok(_) => 0u32
+                        .Err(e) => e
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn offline_context_pin_release() {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_msi_c.context_pin_release(mut value[0]) }
+                tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+            }
+        }
+    }
+
+    fn offline_allow_install() -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let rc = if value.is_empty() { 0u32 } else {
+                        match win32_msi_c.allow_install(value[0]) { .Ok(_) => 0u32, .Err(e) => e }
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn offline_reject_write() -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let rc = if value.is_empty() { 0u32 } else {
+                        match win32_msi_c.reject_offline_write(value[0]) { .Ok(_) => 0u32, .Err(e) => e }
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn offline_remap_installer_path(path: str) -> Option<str> {
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        let out: Option<str> = if value.is_empty() { .None } else {
+                            win32_msi_c.remap_installer_path(value[0], path)
+                        }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
+
+    fn offline_open_key(root: u64, path: str, sam: u32) -> win32_msi_b.HostHandleResult {
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        let out: win32_msi_b.HostHandleResult = if value.is_empty() {
+                            match wb_reg_open(root, path, sam) { .Ok(h) => .Ok(h), .Err(e) => .Err(e) }
+                        } else {
+                            match win32_msi_c.offline_open_key(value[0], root, path, sam) {
+                                .Ok(h) => .Ok(h)
+                                .Err(e) => .Err(e)
+                            }
+                        }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended | .Invalid => .Err(WB_ERR_FILE_NOT_FOUND)
+                }
+            }
+        }
+    }
+
+    fn offline_create_key_inheriting(root: u64, path: str, sam: u32) -> win32_msi_b.HostCreateKeyResult {
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        let out: win32_msi_b.HostCreateKeyResult = if value.is_empty() {
+                            match wb_reg_create(root, path, sam) {
+                                .Ok((handle, disp)) => .Ok { handle, created: disp == 1u32 }
+                                .Err(e) => .Err(e)
+                            }
+                        } else {
+                            match win32_msi_c.offline_create_key_inheriting(value[0], root, path, sam) {
+                                .Ok(r) => .Ok { handle: r.hkey, created: r.disposition == 1u32 }
+                                .Err(e) => .Err(e)
+                            }
+                        }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended | .Invalid => .Err(WB_ERR_ACCESS_DENIED)
+                }
+            }
+        }
+    }
+
+    // 3. Registry
+    fn reg_open_key(root: u64, path: str, sam: u32) -> win32_msi_b.HostHandleResult {
+        match wb_reg_open(root, path, sam) { .Ok(h) => .Ok(h), .Err(e) => .Err(e) }
+    }
+
+    fn reg_create_key_inheriting(root: u64, path: str, sam: u32) -> win32_msi_b.HostCreateKeyResult {
+        match wb_reg_create(root, path, sam) {
+            .Ok((handle, disp)) => .Ok { handle, created: disp == 1u32 }
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn reg_close_key(key: u64) { wb_reg_close(key) }
+
+    fn reg_query_value(key: u64, name: str) -> win32_msi_b.HostRegValue {
+        match wb_reg_query(key, name, 262_144u64) {
+            .Ok((kind, data)) => .Ok { kind, data: move data }
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn reg_set_value(key: u64, name: str, kind: u32, data: [u8]) -> u32 { wb_reg_set(key, name, kind, data) }
+    fn reg_delete_value(key: u64, name: str) -> u32 { wb_reg_delete_value(key, name) }
+    fn reg_delete_key(root: u64, path: str) -> u32 { wb_reg_delete_key(root, path) }
+
+    fn reg_rename_key(root: u64, path: str, new_name: str) -> u32 {
+        let pva = wb_stage_u16z(path)
+        let nva = wb_stage_u16z(new_name)
+        defer { wb_scratch_free(pva); wb_scratch_free(nva) }
+        if pva == 0u64 || nva == 0u64 { return WB_ERR_NOT_ENOUGH_MEM }
+        let a: [u64; 3] = [root, pva, nva]
+        wb_u32(wb_call_export("advapi32.dll", "RegRenameKey", a) ?? WB_ERR_CALL_NOT_IMPL.to_u64())
+    }
+
+    fn reg_enum_key(key: u64, index: u32) -> win32_msi_b.HostStrResult {
+        match wb_reg_enum_key(key, index) { .Ok(s) => .Ok(move s), .Err(e) => .Err(e) }
+    }
+
+    fn reg_enum_value(key: u64, index: u32) -> win32_msi_b.HostStrResult {
+        match wb_reg_enum_value_name(key, index) { .Ok(s) => .Ok(move s), .Err(e) => .Err(e) }
+    }
+
+    fn reg_query_info(key: u64) -> win32_msi_b.HostRegInfo {
+        let buf = wb_scratch_alloc(544u64)
+        if buf == 0u64 { return win32_msi_b.HostRegInfo {} }
+        defer wb_scratch_free(buf)
+        let cch_va = buf + 512u64
+        let sk_va = buf + 520u64
+        let v_va = buf + 528u64
+        wb_wr_u32(cch_va, 256u32)
+        wb_wr_u32(sk_va, 0u32)
+        wb_wr_u32(v_va, 0u32)
+        let a: [u64; 12] = [key, buf, cch_va, 0u64, sk_va, 0u64, 0u64, v_va, 0u64, 0u64, 0u64, 0u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_REG_QUERY_INFO_FLUSH, 0u64, a) ?? WB_ERR_NOT_SUPPORTED.to_u64()) != 0u32 {
+            return win32_msi_b.HostRegInfo {}
+        }
+        win32_msi_b.HostRegInfo {
+            ok: true
+            class_name: wb_read_wstr(buf, 256u64)
+            subkeys: wb_rd_u32(sk_va)
+            values: wb_rd_u32(v_va)
+        }
+    }
+
+    // 4. Guest filesystem / VFS
+    fn installer_dir_roots() -> Option<win32_msi_b.HostInstallerRoots> {
+        let drive_c = wb_vfs_drive_c() ?? "C:"
+        let win_dir = wb_windows_dir_w() ?? "C:\\Windows"
+        let default_root = wb_join_win(win_dir, "Installer")
+        let home_dir = wb_env_get("USERPROFILE") ?? "C:\\users\\player"
+        .Some(win32_msi_b.HostInstallerRoots { drive_root: move drive_c, home_dir: move home_dir, default_root: move default_root })
+    }
+
+    fn verify_and_create_installer_dir(windows_dir: str, installer_leaf: str) -> bool {
+        let full = wb_join_win(windows_dir, installer_leaf)
+        if wb_vfs_resolve(full).is_none() && wb_vfs_resolve(windows_dir).is_none() { return false }
+        wb_create_dir_all(full) == WB_ERR_SUCCESS
+    }
+
+    fn installed_path_exists(path: str) -> bool { wb_get_file_attrs_w(path) != WB_INVALID_ATTRS }
+
+    fn installed_file_exists(path: str) -> bool {
+        let at = wb_get_file_attrs_w(path)
+        at != WB_INVALID_ATTRS && (at & WB_ATTR_DIR) == 0u32
+    }
+
+    fn archive_read_file(folder: str, leaf: str, max_bytes: u64) -> win32_msi_b.HostBytesResult {
+        if leaf.contains("\\") || leaf.contains("/") || leaf == ".." { return .Err(WB_ERR_INVALID_PARAM) }
+        let full = wb_join_win(folder, leaf)
+        match wb_read_file_all(full, max_bytes) {
+            .Ok(b) => .Ok(move b)
+            .Err(e) => .Err(e)
+        }
+    }
+
+    fn get_file_attributes(path: str) -> u32 { wb_get_file_attrs_w(path) }
+
+    fn get_file_size(path: str) -> Option<u64> {
+        match wb_get_file_attrs_ex(path) {
+            .Ok((attrs, _, _, size)) => if (attrs & WB_ATTR_DIR) == 0u32 { .Some(size) } else { .None }
+            .Err(_) => .None
+        }
+    }
+
+    // 5. Events, UI level, RPC, loader, guest execution, OLEAUT32
+    fn create_manual_reset_event() -> u64 {
+        let a: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) ?? 0u64
+    }
+
+    fn duplicate_event_handle(event_handle: u64) -> u64 {
+        let out_va = wb_scratch_alloc(8u64)
+        if out_va == 0u64 { return 0u64 }
+        defer wb_scratch_free(out_va)
+        wb_wr_u64(out_va, 0u64)
+        let cur = WB_INVALID_HANDLE
+        let a: [u64; 7] = [cur, event_handle, cur, out_va, 0u64, 0u64, 2u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a) ?? 0u64) == 0u32 { 0u64 } else { wb_rd_u64(out_va) }
+    }
+
+    fn close_event_handle(event_handle: u64) { let _ = wb_close_handle(event_handle) }
+    fn get_ui_level() -> u32 { wb_msi_ui_level() ?? 2u32 }
+
+    fn set_ui_level(level: u32) -> u32 {
+        let a: [u64; 2] = [level.to_u64(), 0u64]
+        wb_u32(wb_call_export("msi.dll", "MsiSetInternalUI", a) ?? 0u64)
+    }
+
+    fn rpc_is_server_listening(_endpoint: str) -> u32 { 1722u32 }
+
+    fn rpc_exchange_wine_msi(_endpoint: str, _proc_num: u32, _payload: [u8]) -> win32_msi_b.HostBytesResult {
+        .Err(1722u32)
+    }
+
+    fn loader_acquire_mapped_export(dll_path: str, proc_name: str) -> win32_msi_b.HostLoaderExport {
+        let pva = wb_stage_u16z(dll_path)
+        let nva = wb_stage_cstr(proc_name)
+        defer { wb_scratch_free(pva); wb_scratch_free(nva) }
+        if pva == 0u64 || nva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+        let la: [u64; 3] = [pva, 0u64, 0u64]
+        let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, la)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            return .Err(if rep.win32_err == 0u32 { WB_ERR_MOD_NOT_FOUND } else { rep.win32_err })
+        }
+        let hmod = rep.r0
+        let ga: [u64; 2] = [hmod, nva]
+        let entry = wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, ga) ?? 0u64
+        if entry == 0u64 {
+            let fa: [u64; 1] = [hmod]
+            let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, fa)
+            return .Err(127u32)
+        }
+        .Ok { token: hmod, entry_va: entry }
+    }
+
+    fn loader_release_module(token: u64) {
+        if token == 0u64 { return }
+        let fa: [u64; 1] = [token]
+        let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, fa)
+    }
+
+    fn has_guest_dispatcher() -> bool {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn call_guest_custom_action(entry_va: u64, h_install: u32) -> Option<u32> {
+        let a: [u64; 1] = [h_install.to_u64()]
+        match wb_call_guest(entry_va, a) {
+            .Some(v) => .Some(wb_u32(v))
+            .None => .None
+        }
+    }
+
+    fn sys_alloc_string_len(units: [u16]) -> u64 { wb_bstr_alloc_units(units) }
+    fn sys_free_string(bstr: u64) { wb_bstr_free(bstr) }
+
+    fn sys_string_byte_len(bstr: u64) -> u32 {
+        if bstr == 0u64 { return 0u32 }
+        let a: [u64; 1] = [bstr]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_BSTR_LEN, 1u64, a) ?? 0u64)
+    }
+
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, lcid: u32, flags: u16, vt: u16) -> i32 {
+        let a: [u64; 5] = [dst_va, src_va, lcid.to_u64(), flags.to_u64(), vt.to_u64()]
+        if wb_call_export("oleaut32.dll", "VariantChangeTypeEx", a) is .Some(v) { return wb_i32(v) }
+        let b: [u64; 4] = [dst_va, src_va, flags.to_u64(), vt.to_u64()]
+        wb_i32(wb_fwd_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 4u64, b) ?? wb_i32_u64(WB_E_NOTIMPL))
+    }
+
+    fn variant_clear(var_va: u64) {
+        let a: [u64; 1] = [var_va]
+        let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, a)
+    }
+
+    fn dos_date_to_variant_time_bits(dos_date: u16) -> Option<u64> {
+        let dva = wb_scratch_alloc(8u64)
+        if dva == 0u64 { return .None }
+        defer wb_scratch_free(dva)
+        wb_wr_u64(dva, 0u64)
+        let a: [u64; 3] = [dos_date.to_u64(), 0u64, dva]
+        if wb_i32(wb_call_export("oleaut32.dll", "DosDateTimeToVariantTime", a) ?? 0u64) == 0i32 { return .None }
+        .Some(wb_rd_u64(dva))
+    }
+
+    fn variant_time_bits_to_utc_filetime(date_bits: u64) -> Option<u64> {
+        let buf = wb_scratch_alloc(24u64)
+        if buf == 0u64 { return .None }
+        defer wb_scratch_free(buf)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+        req.nargs = 2u32
+        req.a1 = date_bits
+        req.a2 = buf
+        req.xmm_mask = 1u32
+        req.x0_lo = date_bits
+        let rep2 = port_wave_abi.WaveHostRep.zero()
+        let key = std.bytes.Bytes.new()
+        key.push_str("oleaut32.dll")
+        key.push_byte(0u8)
+        key.push_str("VariantTimeToSystemTime")
+        let empty: [u8; 0] = []
+        if port_wave_abi.host_call_bufs(mut req, mut rep2, key.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK
+            || wb_i32(rep2.r0) == 0i32
+        {
+            return .None
+        }
+        let fa: [u64; 2] = [buf, buf + 16u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 6u64, fa) ?? 0u64) == 0u32 { return .None }
+        .Some(wb_rd_u64(buf + 16u64))
+    }
+
+    fn utc_filetime_to_variant_time_bits(ft: u64) -> Option<u64> {
+        let buf = wb_scratch_alloc(32u64)
+        if buf == 0u64 { return .None }
+        defer wb_scratch_free(buf)
+        wb_wr_u64(buf, ft)
+        let fa: [u64; 2] = [buf, buf + 8u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 5u64, fa) ?? 0u64) == 0u32 { return .None }
+        let va: [u64; 2] = [buf + 8u64, buf + 24u64]
+        if wb_i32(wb_call_export("oleaut32.dll", "SystemTimeToVariantTime", va) ?? 0u64) == 0i32 { return .None }
+        .Some(wb_rd_u64(buf + 24u64))
+    }
+
+    fn mb_to_wide_acp(bytes: [u8]) -> Option<Vec<u16>> { wb_mb_to_wide(0u32, bytes) }
+
+    // 6. Sibling MSI core (`win32-msi-core`, `win32-msi-c`, `win32-msi`)
+    fn msi_is_handle_valid(h: u32) -> bool {
+        if h == 0u32 { return false }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && value[0].owns_handle(h)
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn msi_close_handle(h: u32) -> u32 {
+        if h == 0u32 { return WB_ERR_INVALID_HANDLE }
+        let closed_core: Option<u32> = provide { WaveMsiCoreHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                    .Claimed { lease, value } => {
+                        let rc: Option<u32> = if !value.is_empty() && value[0].owns_handle(h) {
+                            .Some(value[0].close_handle_with_host(h))
+                        } else {
+                            .None
+                        }
+                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                        rc
+                    }
+                    .Reentrant | .Contended | .Invalid => Option.None
+                }
+            }
+        }
+        if closed_core is .Some(rc) { return rc }
+        let a: [u64; 1] = [h.to_u64()]
+        wb_u32(wb_call_export("msi.dll", "MsiCloseHandle", a) ?? WB_ERR_INVALID_HANDLE.to_u64())
+    }
+
+    fn msi_alloc_transaction_handle() -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                    let h = value[0].insert_record(win32_msi_core.MsiRecord.new(0u32))
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    h
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn msi_alloc_file_record(path: str) -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                    let rec = win32_msi_core.MsiRecord.new(1u32)
+                    rec.fields[1] = .Str(path.clone())
+                    let h = value[0].insert_record(move rec)
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    h
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn msi_set_last_error_code(code: Option<i32>) {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    let rec_opt: Option<win32_msi_core.MsiRecord> = match code {
+                        .Some(c) => {
+                            let r = win32_msi_core.MsiRecord.new(1u32)
+                            r.fields[1] = .Int(c)
+                            .Some(move r)
+                        }
+                        .None => .None
+                    }
+                    value[0].set_last_error_record(move rec_opt)
+                }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+            }
+        }
+    }
+
+    fn msi_get_record_fields(h_record: u32) -> Option<Vec<win32_msi_b.HostFieldVal>> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<Vec<win32_msi_b.HostFieldVal>> = if value.is_empty() { .None } else {
+                        match value[0].get_record_clone(h_record) {
+                            .Some(r) => {
+                                let v: Vec<win32_msi_b.HostFieldVal> = Vec.with_capacity(r.fields.len())
+                                for i in 0u64..r.fields.len() { v.push(msi_core_field_to_b(r.fields[i])) }
+                                .Some(move v)
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_install_exists(h_install: u32) -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && value[0].installs.contains(h_install)
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn msi_install_get_property(h_install: u32, name: str) -> Option<str> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<str> = if value.is_empty() { .None } else { value[0].get_session_property(h_install, name) }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_install_set_property(h_install: u32, name: str, val: Option<str>) -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let rc = if value.is_empty() { WB_ERR_INVALID_HANDLE } else { value[0].set_session_property(h_install, name, val) }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => WB_ERR_INVALID_HANDLE
+            }
+        }
+    }
+
+    fn msi_install_format_path(h_install: u32, prefix: u8, token: str) -> Option<str> {
+        provide { WaveMsiCoreHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                    .Claimed { lease, value } => {
+                        let out: Option<str> = if value.is_empty() { .None } else {
+                            value[0].session_format_path(h_install, prefix, token)
+                        }
+                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
+
+    fn msi_install_ui_level(h_install: u32) -> Option<u32> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<u32> = if value.is_empty() { .None } else {
+                        match value[0].installs.values.get_view(h_install) {
+                            .Some(inst) => .Some(inst.ui_level)
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_install_db_info(h_install: u32) -> Option<win32_msi_b.HostInstallDbInfo> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_msi_b.HostInstallDbInfo> = if value.is_empty() { .None } else {
+                        match value[0].installs.values.get_view(h_install) {
+                            .Some(inst) => match value[0].db_pool.get_view(inst.db_id) {
+                                .Some(db) => {
+                                    let p: Option<str> = match db.path { .Some(s) => .Some(s.clone()), .None => .None }
+                                    .Some(win32_msi_b.HostInstallDbInfo { db_id: inst.db_id, read_only: db.read_only, path: move p })
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_open_bytes(bytes: [u8], is_patch: bool) -> u32 {
+        let .Some(db) = msi_b_open_core_db_bytes(sh, bytes, is_patch) else { return 0u32 }
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                    let id = win32_msi_core.alloc_db_in_pool(mut value[0], msi_clone_core_db(db))
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    id
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn msi_db_close(db_id: u32) {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_msi_core.release_db(mut value[0], db_id) }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+            }
+        }
+    }
+
+    fn msi_db_clone_to_session(_db_id: u32) -> win32_msi_b.HostMsiHandleResult { .Err(WB_ERR_CALL_NOT_IMPL) }
+
+    fn msi_db_set_read_only(db_id: u32, read_only: bool) {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    if value[0].db_pool.remove(db_id) is .Some(db) {
+                        db.read_only = read_only
+                        value[0].db_pool.insert(db_id, move db)
+                    }
+                }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+            }
+        }
+    }
+
+    fn msi_db_get_property(db_id: u32, name: str) -> Option<str> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<str> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => db.get_property(name)
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_get_all_properties(db_id: u32) -> Vec<(str, str)> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Vec<(str, str)> = if value.is_empty() { [] } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => msi_core_db_read_all_props(db)
+                            .None => []
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => []
+            }
+        }
+    }
+
+    fn msi_db_has_table(db_id: u32, table: str, case_insensitive: bool) -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() { false } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => if case_insensitive { db.find_table_key(table).is_some() } else { db.tables.contains(table) }
+                            .None => false
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn msi_db_populated_tables(db_id: u32) -> Vec<str> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Vec<str> = []
+                    if !value.is_empty() {
+                        if value[0].db_pool.get_view(db_id) is .Some(db) {
+                            let kv = db.tables.keys_view()
+                            for i in 0u64..kv.len() { out.push(kv[i].clone()) }
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => []
+            }
+        }
+    }
+
+    fn msi_db_read_table(db_id: u32, table: str) -> Option<win32_msi_b.HostTable> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_msi_b.HostTable> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => match db.find_table_key(table) {
+                                .Some(k) => match db.tables.get_view(k) {
+                                    .Some(t) => .Some(msi_core_table_to_b(t))
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_remove_table(db_id: u32, table: str) -> Option<win32_msi_b.HostTable> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_msi_b.HostTable> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.remove(db_id) {
+                            .Some(db) => {
+                                let removed: Option<win32_msi_b.HostTable> = match db.find_table_key(table) {
+                                    .Some(k) => match db.tables.remove(k) {
+                                        .Some(t) => .Some(msi_core_table_to_b(t))
+                                        .None => .None
+                                    }
+                                    .None => .None
+                                }
+                                value[0].db_pool.insert(db_id, move db)
+                                move removed
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_replace_table(db_id: u32, table: str, data: win32_msi_b.HostTable) -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() { false } else {
+                        match value[0].db_pool.remove(db_id) {
+                            .Some(db) => {
+                                let key = db.find_table_key(table) ?? table.clone()
+                                db.tables.insert(key, msi_b_table_to_core(table.clone(), data))
+                                value[0].db_pool.insert(db_id, move db)
+                                true
+                            }
+                            .None => false
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn msi_db_get_summary_str(db_id: u32, pid: u32) -> Option<str> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<str> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => match db.summary.get_view(pid) {
+                                .Some(.Str(s)) => .Some(s.clone())
+                                _ => .None
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_get_summary_int(db_id: u32, pid: u32) -> Option<i32> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<i32> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => match db.summary.get_view(pid) {
+                                .Some(.Int(n)) => .Some(n)
+                                _ => .None
+                            }
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+
+    fn msi_db_apply_embedded(db_id: u32, mst_bytes: [u8], flags: i32) -> u32 {
+        let snap: Option<(win32_msi_c.MsiDatabase, u32)> = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let s: Option<(win32_msi_c.MsiDatabase, u32)> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => .Some((msi_core_db_to_c(db), db.refcount))
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move s
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        let .Some((cdb, refc)) = snap else { return WB_ERR_INVALID_HANDLE }
+        let sql = win32_msi_c.SqlState.new()
+        let rc = provide { WaveMsiCHost(sh) } {
+            match win32_msi_c.transform_apply_embedded(mut cdb, mut sql, mst_bytes, flags) {
+                .Ok(_) => 0u32
+                .Err(e) => e
+            }
+        }
+        if rc != 0u32 { return rc }
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) is .Claimed { lease, value } {
+                if !value.is_empty() { value[0].db_pool.insert(db_id, msi_c_db_to_core(cdb, refc)) }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+            }
+        }
+        0u32
+    }
+
+    fn msi_patch_plan(db_id: u32, patch_images: Vec<Vec<u8>>) -> win32_msi_b.HostPatchPlan {
+        let snap: Option<win32_msi_c.MsiDatabase> = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    let s: Option<win32_msi_c.MsiDatabase> = if value.is_empty() { .None } else {
+                        match value[0].db_pool.get_view(db_id) {
+                            .Some(db) => .Some(msi_core_db_to_c(db))
+                            .None => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move s
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        let .Some(cdb) = snap else { return .Err(WB_ERR_INVALID_HANDLE) }
+        provide { WaveMsiCHost(sh) } {
+            match win32_msi_c.patch_plan(cdb, patch_images.view_of()) {
+                .Ok(steps) => {
+                    let out: Vec<(u64, str)> = Vec.with_capacity(steps.len())
+                    for i in 0u64..steps.len() { out.push((steps[i].patch_index, steps[i].substorage.clone())) }
+                    .Ok(move out)
+                }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    fn msi_patch_identity(bytes: [u8]) -> win32_msi_b.HostPatchIdentity {
+        provide { WaveMsiCHost(sh) } {
+            match win32_msi_c.patch_identity(bytes) {
+                .Ok((id, products)) => .Ok { id: move id, products: move products }
+                .Err(e) => .Err(e)
+            }
+        }
+    }
+
+    fn msi_evaluate_condition_props(props: Vec<(str, str)>, expr: str) -> i32 {
+        provide { WaveMsiCHost(sh) } {
+            win32_msi_c.evaluate_properties(msi_pairs_to_map(props), expr)
+        }
+    }
+
+    fn msi_evaluate_condition_handle(h_install: u32, expr: str) -> i32 {
+        provide { WaveMsiCHost(sh) } { win32_msi_c.evaluate_condition_handle(h_install, expr) }
+    }
+
+    fn msi_do_action(h_install: u32, action: str) -> u32 {
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
+                        let rc = win32_msi_c.custom_action(mut value[0], h_install, action)
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        rc
+                    }
+                    .Reentrant | .Contended | .Invalid => WB_ERR_CALL_NOT_IMPL
+                }
+            }
+        }
+    }
+
+    fn msi_advertised_features(_db_id: u32, _props: Vec<(str, str)>) -> win32_msi_b.HostPairsResult {
+        .Err(WB_ERR_CALL_NOT_IMPL)
+    }
+
+    fn msi_maintenance_prepare(_h_install: u32, _kind: u8, _name: str, _arg: u32, _source: Option<str>) -> win32_msi_b.HostMaintenanceResult {
+        .Err(WB_ERR_CALL_NOT_IMPL)
+    }
+
+    fn msi_open_product(product: str) -> win32_msi_b.HostMsiHandleResult {
+        let pva = wb_stage_u16z(product)
+        let hva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(hva) }
+        if pva == 0u64 || hva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+        wb_wr_u32(hva, 0u32)
+        provide { WaveMsiCoreHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                        let rc = win32_msi_core.msi_open_product(mut value[0], pva, hva, true)
+                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                        if rc == 0u32 { .Ok(wb_rd_u32(hva)) } else { .Err(rc) }
+                    }
+                    .Reentrant | .Contended | .Invalid => .Err(WB_ERR_CALL_NOT_IMPL)
+                }
+            }
+        }
+    }
+
+    fn msi_call_export(name: str, args: [u64]) -> Option<u64> {
+        wb_call_export("msi.dll", name, args)
+    }
+
+    fn msi_view_automation_error(_h_view: u32) -> Option<str> { .None }
+
+    fn msi_enable_log_automation(mode: str, file: str) -> u32 {
+        provide { WaveMsiCoreHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                        let rc = win32_msi_core.automation_enable_log(mut value[0], mode, file)
+                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                        rc
+                    }
+                    .Reentrant | .Contended | .Invalid => WB_ERR_CALL_NOT_IMPL
+                }
+            }
+        }
+    }
+
+    fn msi_dll_version() -> Option<str> {
+        let va = wb_scratch_alloc(20u64)
+        if va == 0u64 { return .None }
+        defer wb_scratch_free(va)
+        wb_wr_u32(va, 20u32)
+        if win32_msi_core.msi_dll_get_version(va) < 0i32 { return .None }
+        let maj = wb_rd_u32(va + 4u64)
+        let min = wb_rd_u32(va + 8u64)
+        let bld = wb_rd_u32(va + 12u64)
+        .Some("$maj.$min.$bld")
+    }
+}

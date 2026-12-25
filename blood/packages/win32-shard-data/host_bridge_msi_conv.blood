@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// In-shard MSI model conversion helpers bridging `win32_msi_core` (`0x58`),
+/// `win32_msi_b` (`0x59`), and `win32_msi_c` (`0x5A`).
+namespace win32_shard_data
+
+priv fn msi_clone_core_db(db: win32_msi_core.MsiDatabase) -> win32_msi_core.MsiDatabase {
+    let tables: Map<str, win32_msi_core.MsiTable> = Map.new()
+    let tk = db.tables.keys_view()
+    for i in 0u64..tk.len() {
+        let k = tk[i]
+        if db.tables.get_view(k) is .Some(t) {
+            tables.insert(k.clone(), t.clone_table())
+        }
+    }
+    let summary = win32_msi_core.clone_summary_map(db.summary)
+    let path: Option<str> = match db.path {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    let image: Option<win32_msi_core.CfbImage> = match db.image {
+        .Some(img) => .Some(img.clone_img())
+        .None => .None
+    }
+    win32_msi_core.MsiDatabase {
+        refcount: 1u32
+        path: move path
+        read_only: db.read_only
+        image: move image
+        output_copy: db.output_copy
+        codepage: db.codepage
+        tables: move tables
+        summary: move summary
+    }
+}
+
+priv fn msi_core_field_to_c(v: win32_msi_core.FieldVal) -> win32_msi_c.FieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream { data, pos } => .Stream { data: wb_clone_bytes(data.view_of()), pos }
+    }
+}
+
+priv fn msi_c_field_to_core(v: win32_msi_c.FieldVal) -> win32_msi_core.FieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream { data, pos } => .Stream { data: wb_clone_bytes(data.view_of()), pos }
+    }
+}
+
+priv fn msi_core_field_to_b(v: win32_msi_core.FieldVal) -> win32_msi_b.HostFieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream { .. } => .Stream
+    }
+}
+
+priv fn msi_b_field_to_core(v: win32_msi_b.HostFieldVal) -> win32_msi_core.FieldVal {
+    match v {
+        .Null => .Null
+        .Int(n) => .Int(n)
+        .Str(s) => .Str(s.clone())
+        .Stream => .Stream { data: [], pos: 0u64 }
+    }
+}
+
+priv fn msi_core_rec_to_c(r: win32_msi_core.MsiRecord) -> win32_msi_c.MsiRecord {
+    let fields: Vec<win32_msi_c.FieldVal> = Vec.with_capacity(r.fields.len())
+    for i in 0u64..r.fields.len() { fields.push(msi_core_field_to_c(r.fields[i])) }
+    win32_msi_c.MsiRecord { fields: move fields }
+}
+
+priv fn msi_c_rec_to_core(r: win32_msi_c.MsiRecord) -> win32_msi_core.MsiRecord {
+    let fields: Vec<win32_msi_core.FieldVal> = Vec.with_capacity(r.fields.len())
+    for i in 0u64..r.fields.len() { fields.push(msi_c_field_to_core(r.fields[i])) }
+    win32_msi_core.MsiRecord { fields: move fields }
+}
+
+priv fn msi_core_db_to_c(db: win32_msi_core.MsiDatabase) -> win32_msi_c.MsiDatabase {
+    let tables: Map<str, win32_msi_c.MsiTable> = Map.new()
+    let tk = db.tables.keys_view()
+    for i in 0u64..tk.len() {
+        let k = tk[i]
+        if db.tables.get_view(k) is .Some(t) {
+            let cols: Vec<win32_msi_c.MsiColumn> = Vec.with_capacity(t.columns.len())
+            for ci in 0u64..t.columns.len() {
+                cols.push(win32_msi_c.MsiColumn {
+                    name: t.columns[ci].name.clone()
+                    col_type: t.columns[ci].col_type.clone()
+                    is_key: t.columns[ci].is_key
+                })
+            }
+            let rows: Vec<Vec<win32_msi_c.FieldVal>> = Vec.with_capacity(t.rows.len())
+            for ri in 0u64..t.rows.len() {
+                let rv: Vec<win32_msi_c.FieldVal> = Vec.with_capacity(t.rows[ri].len())
+                for ci in 0u64..t.rows[ri].len() { rv.push(msi_core_field_to_c(t.rows[ri][ci])) }
+                rows.push(move rv)
+            }
+            tables.insert(k.clone(), win32_msi_c.MsiTable {
+                name: t.name.clone()
+                columns: move cols
+                rows: move rows
+                persistent: t.persistent
+            })
+        }
+    }
+    let summary: Map<u32, win32_msi_c.SummaryProp> = Map.new()
+    let sk = db.summary.keys_view()
+    for i in 0u64..sk.len() {
+        let k = sk[i]
+        if db.summary.get_view(k) is .Some(p) {
+            let cp: win32_msi_c.SummaryProp = match p {
+                .Int(n) => .Int(n)
+                .Str(s) => .Str(s.clone())
+                .FileTime(ft) => .FileTime(ft)
+            }
+            summary.insert(k, move cp)
+        }
+    }
+    let win_path: Option<str> = match db.path { .Some(p) => .Some(p.clone()), .None => .None }
+    let (has_image, image_bytes, managed): (bool, Option<Vec<u8>>, Vec<str>) = match db.image {
+        .Some(img) => {
+            let m: Vec<str> = Vec.with_capacity(img.replace.len())
+            for i in 0u64..img.replace.len() { m.push(img.replace[i].clone()) }
+            (true, if img.has_baseline { .Some(wb_clone_bytes(img.data.view_of())) } else { .None }, move m)
+        }
+        .None => (false, .None, [])
+    }
+    win32_msi_c.MsiDatabase {
+        win_path: move win_path
+        read_only: db.read_only
+        has_image
+        image_bytes: move image_bytes
+        managed_streams: move managed
+        output_copy: db.output_copy
+        codepage: db.codepage
+        tables: move tables
+        summary: move summary
+    }
+}
+
+priv fn msi_c_db_to_core(db: win32_msi_c.MsiDatabase, prev_ref: u32) -> win32_msi_core.MsiDatabase {
+    let tables: Map<str, win32_msi_core.MsiTable> = Map.new()
+    let tk = db.tables.keys_view()
+    for i in 0u64..tk.len() {
+        let k = tk[i]
+        if db.tables.get_view(k) is .Some(t) {
+            let cols: Vec<win32_msi_core.MsiColumn> = Vec.with_capacity(t.columns.len())
+            for ci in 0u64..t.columns.len() {
+                cols.push(win32_msi_core.MsiColumn {
+                    name: t.columns[ci].name.clone()
+                    col_type: t.columns[ci].col_type.clone()
+                    is_key: t.columns[ci].is_key
+                })
+            }
+            let rows: Vec<Vec<win32_msi_core.FieldVal>> = Vec.with_capacity(t.rows.len())
+            for ri in 0u64..t.rows.len() {
+                let rv: Vec<win32_msi_core.FieldVal> = Vec.with_capacity(t.rows[ri].len())
+                for ci in 0u64..t.rows[ri].len() { rv.push(msi_c_field_to_core(t.rows[ri][ci])) }
+                rows.push(move rv)
+            }
+            tables.insert(k.clone(), win32_msi_core.MsiTable {
+                name: t.name.clone()
+                columns: move cols
+                rows: move rows
+                persistent: t.persistent
+            })
+        }
+    }
+    let summary: Map<u32, win32_msi_core.SummaryProp> = Map.new()
+    let sk = db.summary.keys_view()
+    for i in 0u64..sk.len() {
+        let k = sk[i]
+        if db.summary.get_view(k) is .Some(p) {
+            let cp: win32_msi_core.SummaryProp = match p {
+                .Int(n) => .Int(n)
+                .Str(s) => .Str(s.clone())
+                .FileTime(ft) => .FileTime(ft)
+            }
+            summary.insert(k, move cp)
+        }
+    }
+    let path: Option<str> = match db.win_path { .Some(p) => .Some(p.clone()), .None => .None }
+    let image: Option<win32_msi_core.CfbImage> = if db.has_image {
+        let rep: Vec<str> = Vec.with_capacity(db.managed_streams.len())
+        for i in 0u64..db.managed_streams.len() { rep.push(db.managed_streams[i].clone()) }
+        let (hb, data): (bool, Vec<u8>) = match db.image_bytes {
+            .Some(b) => (true, wb_clone_bytes(b.view_of()))
+            .None => (false, [])
+        }
+        .Some(win32_msi_core.CfbImage {
+            has_baseline: hb
+            data: move data
+            writable: !db.read_only
+            replace: move rep
+        })
+    } else {
+        .None
+    }
+    win32_msi_core.MsiDatabase {
+        refcount: if prev_ref == 0u32 { 1u32 } else { prev_ref }
+        path: move path
+        read_only: db.read_only
+        image: move image
+        output_copy: db.output_copy
+        codepage: db.codepage
+        tables: move tables
+        summary: move summary
+    }
+}
+
+priv fn msi_core_table_to_b(t: win32_msi_core.MsiTable) -> win32_msi_b.HostTable {
+    let columns: Vec<win32_msi_b.HostColumn> = Vec.with_capacity(t.columns.len())
+    for i in 0u64..t.columns.len() {
+        columns.push(win32_msi_b.HostColumn { name: t.columns[i].name.clone(), is_key: t.columns[i].is_key })
+    }
+    let rows: Vec<Vec<win32_msi_b.HostFieldVal>> = Vec.with_capacity(t.rows.len())
+    for ri in 0u64..t.rows.len() {
+        let rv: Vec<win32_msi_b.HostFieldVal> = Vec.with_capacity(t.rows[ri].len())
+        for ci in 0u64..t.rows[ri].len() { rv.push(msi_core_field_to_b(t.rows[ri][ci])) }
+        rows.push(move rv)
+    }
+    win32_msi_b.HostTable { columns: move columns, rows: move rows }
+}
+
+priv fn msi_b_table_to_core(name: str, t: win32_msi_b.HostTable) -> win32_msi_core.MsiTable {
+    let columns: Vec<win32_msi_core.MsiColumn> = Vec.with_capacity(t.columns.len())
+    for i in 0u64..t.columns.len() {
+        columns.push(win32_msi_core.MsiColumn { name: t.columns[i].name.clone(), col_type: "S0", is_key: t.columns[i].is_key })
+    }
+    let rows: Vec<Vec<win32_msi_core.FieldVal>> = Vec.with_capacity(t.rows.len())
+    for ri in 0u64..t.rows.len() {
+        let rv: Vec<win32_msi_core.FieldVal> = Vec.with_capacity(t.rows[ri].len())
+        for ci in 0u64..t.rows[ri].len() { rv.push(msi_b_field_to_core(t.rows[ri][ci])) }
+        rows.push(move rv)
+    }
+    win32_msi_core.MsiTable { name: name.clone(), columns: move columns, rows: move rows, persistent: true }
+}
+
+priv fn msi_clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let kv = m.keys_view()
+    for i in 0u64..kv.len() {
+        let k = kv[i]
+        if m.get_view(k) is .Some(v) { out.insert(k.clone(), v.to_owned()) }
+    }
+    move out
+}
+
+priv fn msi_pairs_to_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0u64..pairs.len() {
+        out.insert(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    move out
+}
+
+priv fn msi_core_db_read_all_props(db: win32_msi_core.MsiDatabase) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(key) = db.find_table_key("Property") else { return move out }
+    let .Some(t) = db.tables.get_view(key) else { return move out }
+    let .Some(ki) = t.col_index("Property") else { return move out }
+    let .Some(vi) = t.col_index("Value") else { return move out }
+    for ri in 0u64..t.rows.len() {
+        let row = t.rows[ri]
+        if ki < row.len() && vi < row.len() {
+            if row[ki] is .Str(k) && row[vi] is .Str(v) {
+                out.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    move out
+}

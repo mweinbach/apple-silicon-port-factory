@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32_t3_web_xml_1` (`0xAA`) and
+/// `win32_t3_web_xml_2` (`0xAB`).
+namespace win32_shard_winstor
+
+priv const WX_CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEFi32
+priv const WX_S_FALSE: i32 = 1i32
+priv const WX_VT_UI1: u64 = 17u64
+priv const WX_HEAP_ZERO_MEMORY: u64 = 8u64
+priv const WX_MOVEFILE_REPLACE_EXISTING: u64 = 1u64
+
+priv fn wx_err_kind(e: u32) -> u8 {
+    match e {
+        0u32 => 0u8
+        2u32 | 3u32 | 15u32 => 1u8
+        80u32 | 183u32 => 2u8
+        5u32 | 19u32 | 32u32 | 33u32 => 3u8
+        _ => 4u8
+    }
+}
+
+priv fn wx_probe_first_fault_direct(addr: u64, last: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return .Some(cur) }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return .Some(cur)
+        }
+        if cur >= last { return .None }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        if page_base > std.u64.MAX - 0x1000u64 { return .Some(last) }
+        let next = page_base + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
+priv fn wx_probe_first_fault_subpage(addr: u64, len: u64, last: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ws_probe(addr, len, write) { return .None }
+    if !ws_probe(addr, 1u64, write) { return .Some(addr) }
+    let first_page = addr >> 12u32
+    let last_page = last >> 12u32
+    if first_page == last_page { return .Some(addr) }
+    let lo: u64 = 1u64
+    let hi: u64 = last_page - first_page
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        let prefix_end = ((first_page + mid) << 12u32) - 1u64
+        let prefix_len = (prefix_end - addr) + 1u64
+        if ws_probe(addr, prefix_len, write) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let fault_va = (first_page + lo) << 12u32
+    let check_va = if fault_va < addr { addr } else if fault_va > last { last } else { fault_va }
+    if ws_probe(check_va, 1u64, write) { .Some(last) } else { .Some(check_va) }
+}
+
+priv fn wx_sa_bound(subop: u64, psa: u64, dim: u32) -> win32_t3_web_xml_2.HostHresultI32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ova = ws_scratch_alloc(8u64)
+    if ova == 0u64 {
+        return win32_t3_web_xml_2.HostHresultI32 { handled: true, hr: WS_E_OUTOFMEMORY, value: 0i32 }
+    }
+    defer ws_scratch_free(ova)
+    ws_wr_u32(ova, 0u32)
+    let a: [u64; 3] = [psa, dim.to_u64(), ova]
+    let .Some(hr_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, subop, a) else {
+        return win32_t3_web_xml_2.HostHresultI32.default()
+    }
+    win32_t3_web_xml_2.HostHresultI32 {
+        handled: true,
+        hr: ws_i32(hr_u),
+        value: ws_rd_u32(ova).cast_signed(),
+    }
+}
+
+priv fn wx_sa_elem(subop: u64, psa: u64, idx: i32, ptr_va: u64) -> win32_t3_web_xml_2.HostHresult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let iva = ws_scratch_alloc(8u64)
+    if iva == 0u64 {
+        return win32_t3_web_xml_2.HostHresult { handled: true, hr: WS_E_OUTOFMEMORY }
+    }
+    defer ws_scratch_free(iva)
+    ws_wr_u32(iva, idx.cast_unsigned())
+    let a: [u64; 3] = [psa, iva, ptr_va]
+    let .Some(hr_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, subop, a) else {
+        return win32_t3_web_xml_2.HostHresult.default()
+    }
+    win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(hr_u) }
+}
+
+priv fn wx_fs_status_from_err(e: u32) -> win32_t3_web_xml_2.HostFsStatus {
+    if e == WS_ERR_CALL_NOT_IMPL {
+        win32_t3_web_xml_2.HostFsStatus.default()
+    } else {
+        win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(e) }
+    }
+}
+
+priv layer WaveWebXml1Host: win32_t3_web_xml_1.WebXml1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+        ws_probe(addr, len, write)
+    }
+
+    fn is_valid_com_method(addr: u64) -> bool {
+        ws_is_callable(addr)
+    }
+
+    fn callback_generation(_addr: u64) -> Option<u64> {
+        // WaveHost v2 does not expose a monotonic VmTable/code generation counter.
+        .None
+    }
+
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        ws_call_guest(fn_va, args)
+    }
+
+    fn alloc_scratch(bytes: u64) -> win32_t3_web_xml_1.HostResult<u64> {
+        let want = if bytes == 0u64 { 16u64 } else { bytes }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+        req.a2 = want
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            .Handled(rep.r0)
+        } else {
+            .Unavailable
+        }
+    }
+
+    fn free_scratch(ptr: u64) {
+        ws_scratch_free(ptr)
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_t3_web_xml_1.HostResult<u64> {
+        match ws_cotask_alloc(bytes) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn co_task_mem_free(ptr: u64) -> bool {
+        ws_cotask_free(ptr)
+    }
+
+    fn sys_alloc_string_len(units: [u16]) -> win32_t3_web_xml_1.HostResult<u64> {
+        match ws_bstr_alloc_units(units) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn sys_free_string(bstr: u64) -> bool {
+        ws_bstr_free(bstr)
+    }
+
+    fn safe_array_create_vector_u8(data: [u8]) -> win32_t3_web_xml_1.HostResult<Result<u64, i32>> {
+        if data.len() > std.u32.MAX.to_u64() {
+            return .Handled(.Err(WS_E_INVALIDARG))
+        }
+        let ca: [u64; 3] = [WX_VT_UI1, 0u64, data.len()]
+        let .Some(psa) = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 1u64, ca) else {
+            return .Unavailable
+        }
+        if psa == 0u64 { return .Handled(.Err(WS_E_OUTOFMEMORY)) }
+        if data.is_empty() { return .Handled(.Ok(psa)) }
+        let pva = ws_scratch_alloc(8u64)
+        if pva == 0u64 {
+            let da: [u64; 1] = [psa]
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, da)
+            return .Handled(.Err(WS_E_OUTOFMEMORY))
+        }
+        defer ws_scratch_free(pva)
+        ws_wr_u64(pva, 0u64)
+        let aa: [u64; 2] = [psa, pva]
+        let .Some(hr_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 4u64, aa) else {
+            let da: [u64; 1] = [psa]
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, da)
+            return .Unavailable
+        }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 {
+            let da: [u64; 1] = [psa]
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, da)
+            return .Handled(.Err(hr))
+        }
+        let dst = ws_rd_u64(pva)
+        let w_ok = dst != 0u64 && (try port_guest_mem.write_from(dst, data)).is_ok()
+        let ua: [u64; 1] = [psa]
+        let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 5u64, ua)
+        if !w_ok {
+            let da: [u64; 1] = [psa]
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, da)
+            return .Handled(.Err(WS_E_OUTOFMEMORY))
+        }
+        .Handled(.Ok(psa))
+    }
+
+    fn get_tick_count64() -> u64 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_MONO_NS)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            rep.r0 / 1_000_000u64
+        } else {
+            0u64
+        }
+    }
+
+    fn get_current_thread_id() -> u32 {
+        let (_, tid) = ws_pid_tid()
+        tid
+    }
+
+    fn read_file(win_path: str) -> win32_t3_web_xml_1.HostResult<Result<Vec<u8>, i32>> {
+        match ws_read_file_all(win_path, WS_MAX_FILE_READ) {
+            .Ok(b) => .Handled(.Ok(move b))
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+    }
+
+    fn write_file(win_path: str, data: [u8]) -> win32_t3_web_xml_1.HostResult<Result<(), i32>> {
+        let fh = match ws_create_file(win_path, WS_GENERIC_WRITE, WS_SHARE_ALL, WS_CREATE_ALWAYS, WS_ATTR_NORMAL.to_u64()) {
+            .Ok(h) => h
+            .Err(e) => return if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+        defer { let _ = ws_close_handle(fh) }
+        match ws_write_handle_all(fh, data) {
+            .Ok(_) => .Handled(.Ok(()))
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+    }
+
+    fn read_dir_names(win_path: str) -> win32_t3_web_xml_1.HostResult<Result<Vec<str>, i32>> {
+        match ws_get_file_attrs(win_path) {
+            .Ok(at) => if (at & WS_ATTR_DIR) == 0u32 { return .Handled(.Err(ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND))) }
+            .Err(e) => return if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+        match ws_find_files(ws_join_win(win_path, "*"), 16384u64) {
+            .Ok(entries) => {
+                let names: Vec<str> = Vec.with_capacity(entries.len())
+                for i in 0u64..entries.len() {
+                    names.push(ws_units_to_str(entries[i].0.view_of()))
+                }
+                names.sort()
+                .Handled(.Ok(move names))
+            }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+    }
+
+    fn purge_dir_files(win_path: str) -> win32_t3_web_xml_1.HostResult<Result<(), i32>> {
+        if ws_vfs_is_protected(win_path) {
+            return .Handled(.Err(ws_hr_from_win32(WS_ERR_ACCESS_DENIED)))
+        }
+        match ws_get_file_attrs(win_path) {
+            .Ok(at) => if (at & WS_ATTR_DIR) == 0u32 { return .Handled(.Err(ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND))) }
+            .Err(e) => return if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+        match ws_find_files(ws_join_win(win_path, "*"), 16384u64) {
+            .Ok(entries) => {
+                for i in 0u64..entries.len() {
+                    let at = entries[i].1
+                    if (at & WS_ATTR_DIR) != 0u32 || (at & WS_ATTR_REPARSE) != 0u32 { continue }
+                    let child = ws_join_win(win_path, ws_units_to_str(entries[i].0.view_of()))
+                    if ws_vfs_is_protected(child) { continue }
+                    let rc = ws_delete_file(child)
+                    if rc != WS_ERR_SUCCESS {
+                        return if rc == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(rc))) }
+                    }
+                }
+                .Handled(.Ok(()))
+            }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(.Err(ws_hr_from_win32(e))) }
+        }
+    }
+}
+
+priv layer WaveWebXml2Host: win32_t3_web_xml_2.WebXml2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        if len == 0u64 { return .Some(.None) }
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(.Some(addr)) }
+        if addr > std.u64.MAX - (len - 1u64) { return .Some(.Some(addr)) }
+        let last = addr + (len - 1u64)
+        if last >= 0xFFFF_0000_0000_0000u64 { return .Some(.Some(addr)) }
+        if !port_wave_abi.host_has_subpage_flag() {
+            return .Some(wx_probe_first_fault_direct(addr, last, write))
+        }
+        .Some(wx_probe_first_fault_subpage(addr, len, last, write))
+    }
+
+    fn is_unregistered_host_text(addr: u64) -> Option<bool> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_IS_VALID_CALLBACK)
+        req.a0 = addr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            .Some(rep.r0 == 0u64)
+        } else {
+            .None
+        }
+    }
+
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        ws_call_guest(fn_va, a)
+    }
+
+    fn current_tid() -> u32 {
+        let (_, tid) = ws_pid_tid()
+        tid
+    }
+
+    fn heap_alloc(size: u64, zero: bool) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+        req.a1 = if zero { WX_HEAP_ZERO_MEMORY } else { 0u64 }
+        req.a2 = size
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+
+    fn heap_realloc(ptr: u64, size: u64, zero: bool) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_REALLOC)
+        req.a1 = if zero { WX_HEAP_ZERO_MEMORY } else { 0u64 }
+        req.a2 = ptr
+        req.a3 = size
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+
+    fn heap_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+        req.a2 = ptr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> Option<u64> { ws_cotask_alloc(bytes) }
+    fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+
+    fn sys_alloc_string(text: str) -> Option<u64> {
+        let u = ws_str_to_units(text)
+        ws_bstr_alloc_units(u.view_of())
+    }
+
+    fn sys_free_string(bstr: u64) -> bool { ws_bstr_free(bstr) }
+
+    fn safe_array_get_lbound(psa: u64, dim: u32) -> win32_t3_web_xml_2.HostHresultI32 {
+        wx_sa_bound(8u64, psa, dim)
+    }
+
+    fn safe_array_get_ubound(psa: u64, dim: u32) -> win32_t3_web_xml_2.HostHresultI32 {
+        wx_sa_bound(9u64, psa, dim)
+    }
+
+    fn safe_array_get_element(psa: u64, idx: i32, out_va: u64) -> win32_t3_web_xml_2.HostHresult {
+        wx_sa_elem(14u64, psa, idx, out_va)
+    }
+
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> Option<u64> {
+        let a: [u64; 3] = [vt.to_u64(), ws_i32_u64(lbound), count.to_u64()]
+        ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 1u64, a)
+    }
+
+    fn safe_array_put_element(psa: u64, idx: i32, elem_va: u64) -> win32_t3_web_xml_2.HostHresult {
+        wx_sa_elem(13u64, psa, idx, elem_va)
+    }
+
+    fn safe_array_destroy(psa: u64) -> win32_t3_web_xml_2.HostHresult {
+        let a: [u64; 1] = [psa]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, a) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult.default()
+        }
+    }
+
+    fn variant_clear(var_va: u64) -> win32_t3_web_xml_2.HostHresult {
+        let a: [u64; 1] = [var_va]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, a) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult.default()
+        }
+    }
+
+    fn msxml3_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> win32_t3_web_xml_2.HostHresult {
+        let a: [u64; 3] = [rclsid, riid, ppv]
+        match ws_call_export("msxml3.dll", "DllGetClassObject", a) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult { handled: false, hr: WX_CLASS_E_CLASSNOTAVAILABLE }
+        }
+    }
+
+    fn msxml3_dll_can_unload_now() -> win32_t3_web_xml_2.HostHresult {
+        let empty: [u64; 0] = []
+        match ws_call_export("msxml3.dll", "DllCanUnloadNow", empty) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult { handled: false, hr: WX_S_FALSE }
+        }
+    }
+
+    fn msxml3_dll_register_server() -> win32_t3_web_xml_2.HostHresult {
+        let empty: [u64; 0] = []
+        match ws_call_export("msxml3.dll", "DllRegisterServer", empty) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult.default()
+        }
+    }
+
+    fn msxml3_dll_unregister_server() -> win32_t3_web_xml_2.HostHresult {
+        let empty: [u64; 0] = []
+        match ws_call_export("msxml3.dll", "DllUnregisterServer", empty) {
+            .Some(v) => win32_t3_web_xml_2.HostHresult { handled: true, hr: ws_i32(v) }
+            .None => win32_t3_web_xml_2.HostHresult.default()
+        }
+    }
+
+    fn reg_create_key_ex_w(hkey: u64, subkey: str, access: u32) -> win32_t3_web_xml_2.HostRegResult {
+        let u = ws_str_to_units(subkey)
+        match ws_reg_create_u16(hkey, u.view_of(), access) {
+            .Ok(hk) => win32_t3_web_xml_2.HostRegResult { handled: true, win32_err: 0u32, hkey: hk }
+            .Err(e) => if e == WS_ERR_NOT_SUPPORTED {
+                win32_t3_web_xml_2.HostRegResult.default()
+            } else {
+                win32_t3_web_xml_2.HostRegResult { handled: true, win32_err: e, hkey: 0u64 }
+            }
+        }
+    }
+
+    fn fs_cwd() -> Option<str> { ws_vfs_cwd() }
+    fn fs_absolute(win_path: str) -> Option<str> { ws_vfs_normalize(win_path) }
+
+    fn fs_list_drive_letters() -> Option<Vec<u8>> {
+        let empty: [u64; 0] = []
+        let .Some(mask_u) = ws_call_export("kernel32.dll", "GetLogicalDrives", empty) else { return .None }
+        let mask = ws_u32(mask_u)
+        let out: Vec<u8> = []
+        for i in 0u64..26u64 {
+            if (mask & (1u32 << i.to_u32())) != 0u32 {
+                out.push((65u64 + i).to_u8())
+            }
+        }
+        .Some(move out)
+    }
+
+    fn fs_stat(win_path: str) -> win32_t3_web_xml_2.HostFsStat {
+        match ws_get_file_attrs_ex(win_path) {
+            .Ok((at, _, _, sz)) => win32_t3_web_xml_2.HostFsStat {
+                handled: true,
+                exists: true,
+                is_dir: (at & WS_ATTR_DIR) != 0u32,
+                is_file: (at & WS_ATTR_DIR) == 0u32,
+                readonly: (at & WS_ATTR_READONLY) != 0u32,
+                size: sz,
+            }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL {
+                win32_t3_web_xml_2.HostFsStat.default()
+            } else {
+                win32_t3_web_xml_2.HostFsStat {
+                    handled: true,
+                    exists: false,
+                    is_file: false,
+                    is_dir: false,
+                    readonly: false,
+                    size: 0u64,
+                }
+            }
+        }
+    }
+
+    fn fs_read_all(win_path: str) -> win32_t3_web_xml_2.HostFsBytes {
+        match ws_read_file_all(win_path, WS_MAX_FILE_READ) {
+            .Ok(b) => win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: 0u8, bytes: move b }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL {
+                win32_t3_web_xml_2.HostFsBytes.default()
+            } else {
+                win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: wx_err_kind(e), bytes: [] }
+            }
+        }
+    }
+
+    fn fs_write_all(win_path: str, data: [u8], append: bool) -> win32_t3_web_xml_2.HostFsStatus {
+        let disp = if append { WS_OPEN_ALWAYS } else { WS_CREATE_ALWAYS }
+        let fh = match ws_create_file(win_path, WS_GENERIC_WRITE, WS_SHARE_ALL, disp, WS_ATTR_NORMAL.to_u64()) {
+            .Ok(h) => h
+            .Err(e) => return wx_fs_status_from_err(e)
+        }
+        defer { let _ = ws_close_handle(fh) }
+        if append {
+            let sa: [u64; 4] = [fh, 0u64, 0u64, 2u64]
+            let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa)
+            if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+            if ws_u32(rep.r0) == 0u32 {
+                return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(rep.win32_err) }
+            }
+        }
+        match ws_write_handle_all(fh, data) {
+            .Ok(_) => win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+            .Err(e) => wx_fs_status_from_err(e)
+        }
+    }
+
+    fn fs_read_dir(win_path: str) -> win32_t3_web_xml_2.HostFsDir {
+        match ws_get_file_attrs(win_path) {
+            .Ok(at) => if (at & WS_ATTR_DIR) == 0u32 {
+                return win32_t3_web_xml_2.HostFsDir { handled: true, err_kind: 1u8, entries: [] }
+            }
+            .Err(e) => return if e == WS_ERR_CALL_NOT_IMPL {
+                win32_t3_web_xml_2.HostFsDir.default()
+            } else {
+                win32_t3_web_xml_2.HostFsDir { handled: true, err_kind: wx_err_kind(e), entries: [] }
+            }
+        }
+        match ws_find_files(ws_join_win(win_path, "*"), 16384u64) {
+            .Ok(raw) => {
+                let entries: Vec<win32_t3_web_xml_2.HostFsDirEntry> = Vec.with_capacity(raw.len())
+                for i in 0u64..raw.len() {
+                    let is_dir = (raw[i].1 & WS_ATTR_DIR) != 0u32
+                    entries.push(win32_t3_web_xml_2.HostFsDirEntry {
+                        name: ws_units_to_str(raw[i].0.view_of()),
+                        is_dir,
+                        is_file: !is_dir,
+                        size: raw[i].2,
+                    })
+                }
+                win32_t3_web_xml_2.HostFsDir { handled: true, err_kind: 0u8, entries: move entries }
+            }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL {
+                win32_t3_web_xml_2.HostFsDir.default()
+            } else {
+                win32_t3_web_xml_2.HostFsDir { handled: true, err_kind: wx_err_kind(e), entries: [] }
+            }
+        }
+    }
+
+    fn fs_create_dir(win_path: str, recursive: bool) -> win32_t3_web_xml_2.HostFsStatus {
+        let rc = if recursive {
+            ws_create_dir_all(win_path)
+        } else {
+            let u = ws_str_to_units(win_path)
+            ws_create_dir_u16(u.view_of())
+        }
+        wx_fs_status_from_err(rc)
+    }
+
+    fn fs_remove_file(win_path: str) -> win32_t3_web_xml_2.HostFsStatus {
+        wx_fs_status_from_err(ws_delete_file(win_path))
+    }
+
+    fn fs_remove_dir_all(win_path: str) -> win32_t3_web_xml_2.HostFsStatus {
+        wx_fs_status_from_err(ws_remove_dir_all(win_path, 0u32))
+    }
+
+    fn fs_rename(src_win: str, dst_win: str) -> win32_t3_web_xml_2.HostFsStatus {
+        let sva = ws_stage_u16z(src_win)
+        let dva = ws_stage_u16z(dst_win)
+        defer { ws_scratch_free(sva); ws_scratch_free(dva) }
+        if sva == 0u64 || dva == 0u64 { return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 4u8 } }
+        let a: [u64; 3] = [sva, dva, WX_MOVEFILE_REPLACE_EXISTING]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, 6u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(rep.r0) != 0u32 {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+        } else {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(rep.win32_err) }
+        }
+    }
+
+    fn fs_copy_file(src_win: str, dst_win: str) -> win32_t3_web_xml_2.HostFsStatus {
+        let sva = ws_stage_u16z(src_win)
+        let dva = ws_stage_u16z(dst_win)
+        defer { ws_scratch_free(sva); ws_scratch_free(dva) }
+        if sva == 0u64 || dva == 0u64 { return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 4u8 } }
+        let a: [u64; 3] = [sva, dva, 0u64]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_DIR_OP, 7u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(rep.r0) != 0u32 {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+        } else {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(rep.win32_err) }
+        }
+    }
+
+    fn fs_open_file(win_path: str, write_mode: bool) -> win32_t3_web_xml_2.HostFsOpen {
+        let acc = if write_mode { WS_GENERIC_READ | WS_GENERIC_WRITE } else { WS_GENERIC_READ }
+        let disp = if write_mode { WS_CREATE_ALWAYS } else { WS_OPEN_EXISTING }
+        match ws_create_file(win_path, acc, WS_SHARE_ALL, disp, WS_ATTR_NORMAL.to_u64()) {
+            .Ok(h) => win32_t3_web_xml_2.HostFsOpen { handled: true, err_kind: 0u8, handle: h }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL {
+                win32_t3_web_xml_2.HostFsOpen.default()
+            } else {
+                win32_t3_web_xml_2.HostFsOpen { handled: true, err_kind: wx_err_kind(e), handle: 0u64 }
+            }
+        }
+    }
+
+    fn fs_close_file(handle: u64) {
+        let _ = ws_close_handle(handle)
+    }
+
+    fn fs_file_read(handle: u64, max_bytes: u32) -> win32_t3_web_xml_2.HostFsBytes {
+        if max_bytes == 0u32 {
+            return win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: 0u8, bytes: [] }
+        }
+        let cap = std.num.min(max_bytes.to_u64(), WS_MAX_IO_BUF)
+        let ccap = std.num.min(cap, 65536u64)
+        let buf = ws_scratch_alloc(ccap + 8u64)
+        if buf == 0u64 { return win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: 4u8, bytes: [] } }
+        defer ws_scratch_free(buf)
+        let nrd = buf + ccap
+        let out: Vec<u8> = []
+        while out.len() < cap {
+            let step = std.num.min(ccap, cap - out.len())
+            ws_wr_u32(nrd, 0u32)
+            let a: [u64; 5] = [handle, buf, step, nrd, 0u64]
+            let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, a)
+            if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsBytes.default() }
+            if ws_u32(rep.r0) == 0u32 {
+                return win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: wx_err_kind(rep.win32_err), bytes: [] }
+            }
+            let got = ws_rd_u32(nrd).to_u64()
+            if got == 0u64 { break }
+            let chunk = ws_read_bytes(buf, std.num.min(got, step))
+            for i in 0u64..chunk.len() { out.push(chunk[i]) }
+            if got < step { break }
+        }
+        win32_t3_web_xml_2.HostFsBytes { handled: true, err_kind: 0u8, bytes: move out }
+    }
+
+    fn fs_file_write(handle: u64, data: [u8]) -> win32_t3_web_xml_2.HostFsStatus {
+        match ws_write_handle_all(handle, data) {
+            .Ok(_) => win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+            .Err(e) => wx_fs_status_from_err(e)
+        }
+    }
+
+    fn fs_file_seek(handle: u64, offset: i64, origin: u32) -> win32_t3_web_xml_2.HostFsSeek {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return win32_t3_web_xml_2.HostFsSeek { handled: true, err_kind: 4u8, pos: 0u64 } }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 4] = [handle, offset.cast_unsigned(), ova, origin.to_u64()]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsSeek.default() }
+        if ws_u32(rep.r0) == 0u32 {
+            win32_t3_web_xml_2.HostFsSeek { handled: true, err_kind: wx_err_kind(rep.win32_err), pos: 0u64 }
+        } else {
+            win32_t3_web_xml_2.HostFsSeek { handled: true, err_kind: 0u8, pos: ws_rd_u64(ova) }
+        }
+    }
+
+    fn fs_file_set_len(handle: u64, new_len: u64) -> win32_t3_web_xml_2.HostFsStatus {
+        let cva = ws_scratch_alloc(8u64)
+        if cva == 0u64 { return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 4u8 } }
+        defer ws_scratch_free(cva)
+        ws_wr_u64(cva, 0u64)
+        let qa: [u64; 4] = [handle, 0u64, cva, 1u64]
+        let (qrc, qrep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, qa)
+        if qrc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(qrep.r0) == 0u32 {
+            return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(qrep.win32_err) }
+        }
+        let saved = ws_rd_u64(cva)
+        let sa: [u64; 4] = [handle, new_len, 0u64, 0u64]
+        let (src, srep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa)
+        if src != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(srep.r0) == 0u32 {
+            return win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(srep.win32_err) }
+        }
+        let ea: [u64; 1] = [handle]
+        let (erc, erep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 10u64, ea)
+        let restore = std.num.min(saved, new_len)
+        let ra: [u64; 4] = [handle, restore, 0u64, 0u64]
+        let _ = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, ra)
+        if erc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(erep.r0) == 0u32 {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(erep.win32_err) }
+        } else {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+        }
+    }
+
+    fn fs_file_flush(handle: u64) -> win32_t3_web_xml_2.HostFsStatus {
+        let a: [u64; 1] = [handle]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 9u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsStatus.default() }
+        if ws_u32(rep.r0) != 0u32 {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: 0u8 }
+        } else {
+            win32_t3_web_xml_2.HostFsStatus { handled: true, err_kind: wx_err_kind(rep.win32_err) }
+        }
+    }
+
+    fn fs_file_len(handle: u64) -> win32_t3_web_xml_2.HostFsLen {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return win32_t3_web_xml_2.HostFsLen { handled: true, err_kind: 4u8, len: 0u64 } }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [handle, ova]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 1u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return win32_t3_web_xml_2.HostFsLen.default() }
+        if ws_u32(rep.r0) == 0u32 {
+            win32_t3_web_xml_2.HostFsLen { handled: true, err_kind: wx_err_kind(rep.win32_err), len: 0u64 }
+        } else {
+            win32_t3_web_xml_2.HostFsLen { handled: true, err_kind: 0u8, len: ws_rd_u64(ova) }
+        }
+    }
+}

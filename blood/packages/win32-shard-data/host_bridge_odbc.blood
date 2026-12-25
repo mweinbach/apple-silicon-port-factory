@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveOdbcExtHost` layer bridging `win32_odbc_ext` (`0x86`).
+namespace win32_shard_data
+
+priv const WB_SQLITE_ERROR: i32 = 1i32
+priv const WB_SQLITE_CANTOPEN: i32 = 14i32
+priv const WB_SQLITE_TRANSIENT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn odbc_ver_query_str(ver_va: u64, sub: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sva = wb_stage_u16z(sub)
+    let out_va = wb_scratch_alloc(16u64)
+    defer { wb_scratch_free(sva); wb_scratch_free(out_va) }
+    if sva == 0u64 || out_va == 0u64 { return .None }
+    wb_wr_u64(out_va, 0u64)
+    wb_wr_u32(out_va + 8u64, 0u32)
+    let a: [u64; 4] = [ver_va, sva, out_va, out_va + 8u64]
+    if wb_u32(wb_call_export("version.dll", "VerQueryValueW", a) ?? 0u64) == 0u32 { return .None }
+    let ptr = wb_rd_u64(out_va)
+    let len = wb_rd_u32(out_va + 8u64).to_u64()
+    if ptr == 0u64 || len == 0u64 { return .None }
+    .Some(wb_read_wstr(ptr, std.num.min(len, 1024u64)))
+}
+
+priv layer WaveOdbcExtHost: win32_odbc_ext.OdbcExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // --- Guest memory probes, thread identity, last-error & callbacks ---
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { !wb_probe(addr, len, write) }
+    fn valid_callback(addr: u64) -> bool { wb_is_callable(addr) }
+    fn current_thread_id() -> u64 { let (_, tid) = wb_pid_tid(); if tid == 0u32 { 1u64 } else { tid.to_u64() } }
+    fn get_last_error() -> u32 { wb_get_last_error() }
+    fn set_last_error(code: u32) { wb_set_last_error(code) }
+
+    fn call_guest1(addr: u64, a0: u64) -> Option<u64> {
+        let a: [u64; 1] = [a0]
+        wb_call_guest(addr, a)
+    }
+
+    fn call_guest2(addr: u64, a0: u64, a1: u64) -> Option<u64> {
+        let a: [u64; 2] = [a0, a1]
+        wb_call_guest(addr, a)
+    }
+
+    // --- SQLite backend (delegated via `winsqlite3.dll` in `DllRegistry`) ---
+    fn sqlite_libversion_number() -> i32 {
+        let empty: [u64; 0] = []
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_libversion_number", empty) ?? 0u64)
+    }
+
+    fn sqlite_open(path: str) -> win32_odbc_ext.SqliteOpenResult {
+        let pva = wb_stage_cstr(path)
+        let dva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(dva) }
+        if pva == 0u64 || dva == 0u64 { return win32_odbc_ext.SqliteOpenResult { rc: WB_SQLITE_CANTOPEN, db: 0u64 } }
+        wb_wr_u64(dva, 0u64)
+        let a: [u64; 2] = [pva, dva]
+        let .Some(rc_u) = wb_call_export("winsqlite3.dll", "sqlite3_open", a) else {
+            return win32_odbc_ext.SqliteOpenResult { rc: WB_SQLITE_CANTOPEN, db: 0u64 }
+        }
+        win32_odbc_ext.SqliteOpenResult { rc: wb_i32(rc_u), db: wb_rd_u64(dva) }
+    }
+
+    fn sqlite_close(db: u64) -> i32 {
+        let a: [u64; 1] = [db]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_close", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_errmsg(db: u64) -> str {
+        let a: [u64; 1] = [db]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_errmsg", a) ?? 0u64
+        if p == 0u64 { "SQLite driver unavailable" } else { wb_read_cstr(p, 4096u64) }
+    }
+
+    fn sqlite_get_autocommit(db: u64) -> i32 {
+        let a: [u64; 1] = [db]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_get_autocommit", a) ?? 1u64)
+    }
+
+    fn sqlite_exec(db: u64, sql: str) -> i32 {
+        let sva = wb_stage_cstr(sql)
+        if sva == 0u64 { return WB_SQLITE_ERROR }
+        defer wb_scratch_free(sva)
+        let a: [u64; 5] = [db, sva, 0u64, 0u64, 0u64]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_exec", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_changes(db: u64) -> i32 {
+        let a: [u64; 1] = [db]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_changes", a) ?? 0u64)
+    }
+
+    fn sqlite_limit(db: u64, id: i32, new_val: i32) -> i32 {
+        let a: [u64; 3] = [db, wb_i32_u64(id), wb_i32_u64(new_val)]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_limit", a) ?? 0u64)
+    }
+
+    fn sqlite_prepare_v2(db: u64, sql: str) -> win32_odbc_ext.SqlitePrepareResult {
+        let raw = std.bytes.of_str(sql)
+        let sva = wb_stage_cstr(sql)
+        let pva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(sva); wb_scratch_free(pva) }
+        if sva == 0u64 || pva == 0u64 { return win32_odbc_ext.SqlitePrepareResult { rc: WB_SQLITE_ERROR, stmt: 0u64 } }
+        wb_wr_u64(pva, 0u64)
+        let a: [u64; 5] = [db, sva, raw.len(), pva, 0u64]
+        let .Some(rc_u) = wb_call_export("winsqlite3.dll", "sqlite3_prepare_v2", a) else {
+            return win32_odbc_ext.SqlitePrepareResult { rc: WB_SQLITE_ERROR, stmt: 0u64 }
+        }
+        win32_odbc_ext.SqlitePrepareResult { rc: wb_i32(rc_u), stmt: wb_rd_u64(pva) }
+    }
+
+    fn sqlite_finalize(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_finalize", a) ?? 0u64)
+    }
+
+    fn sqlite_reset(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_reset", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_stmt_readonly(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_stmt_readonly", a) ?? 0u64)
+    }
+
+    fn sqlite_sql(stmt: u64) -> Option<str> {
+        let a: [u64; 1] = [stmt]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_sql", a) ?? 0u64
+        if p == 0u64 { .None } else { .Some(wb_read_cstr(p, 65536u64)) }
+    }
+
+    fn sqlite_bind_parameter_count(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_parameter_count", a) ?? 0u64)
+    }
+
+    fn sqlite_bind_parameter_index(stmt: u64, name: str) -> i32 {
+        let nva = wb_stage_cstr(name)
+        if nva == 0u64 { return 0i32 }
+        defer wb_scratch_free(nva)
+        let a: [u64; 2] = [stmt, nva]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_parameter_index", a) ?? 0u64)
+    }
+
+    fn sqlite_bind_null(stmt: u64, idx: i32) -> i32 {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_null", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_bind_int64(stmt: u64, idx: i32, val: i64) -> i32 {
+        let a: [u64; 3] = [stmt, wb_i32_u64(idx), val.cast_unsigned()]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_int64", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_bind_double(stmt: u64, idx: i32, val: f64) -> i32 {
+        let bits = val.to_bits()
+        let a: [u64; 3] = [stmt, wb_i32_u64(idx), bits]
+        let (rc, rep) = wb_call_export_rep("winsqlite3.dll", "sqlite3_bind_double", a, 4u32, bits)
+        if rc == port_wave_abi.WAVE_HOST_OK { wb_i32(rep.r0) } else { WB_SQLITE_ERROR }
+    }
+
+    fn sqlite_bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 {
+        let dva = wb_stage_bytes(data)
+        if dva == 0u64 { return WB_SQLITE_ERROR }
+        defer wb_scratch_free(dva)
+        let a: [u64; 5] = [stmt, wb_i32_u64(idx), dva, data.len(), WB_SQLITE_TRANSIENT]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_text", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_bind_text16(stmt: u64, idx: i32, data: [u8]) -> i32 {
+        let dva = wb_stage_bytes(data)
+        if dva == 0u64 { return WB_SQLITE_ERROR }
+        defer wb_scratch_free(dva)
+        let a: [u64; 5] = [stmt, wb_i32_u64(idx), dva, data.len(), WB_SQLITE_TRANSIENT]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_text16", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32 {
+        let dva = wb_stage_bytes(data)
+        if dva == 0u64 { return WB_SQLITE_ERROR }
+        defer wb_scratch_free(dva)
+        let a: [u64; 5] = [stmt, wb_i32_u64(idx), dva, data.len(), WB_SQLITE_TRANSIENT]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_bind_blob", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_step(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_step", a) ?? wb_i32_u64(WB_SQLITE_ERROR))
+    }
+
+    fn sqlite_column_count(stmt: u64) -> i32 {
+        let a: [u64; 1] = [stmt]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_column_count", a) ?? 0u64)
+    }
+
+    fn sqlite_column_name(stmt: u64, idx: i32) -> Option<str> {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_column_name", a) ?? 0u64
+        if p == 0u64 { .None } else { .Some(wb_read_cstr(p, 4096u64)) }
+    }
+
+    fn sqlite_column_decltype(stmt: u64, idx: i32) -> Option<str> {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_column_decltype", a) ?? 0u64
+        if p == 0u64 { .None } else { .Some(wb_read_cstr(p, 4096u64)) }
+    }
+
+    fn sqlite_column_origin_name(stmt: u64, idx: i32) -> Option<str> {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_column_origin_name", a) ?? 0u64
+        if p == 0u64 { .None } else { .Some(wb_read_cstr(p, 4096u64)) }
+    }
+
+    fn sqlite_column_table_name(stmt: u64, idx: i32) -> Option<str> {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_column_table_name", a) ?? 0u64
+        if p == 0u64 { .None } else { .Some(wb_read_cstr(p, 4096u64)) }
+    }
+
+    fn sqlite_column_type(stmt: u64, idx: i32) -> i32 {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_column_type", a) ?? 5u64)
+    }
+
+    fn sqlite_column_int64(stmt: u64, idx: i32) -> i64 {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        (wb_call_export("winsqlite3.dll", "sqlite3_column_int64", a) ?? 0u64).cast_signed()
+    }
+
+    fn sqlite_column_double(stmt: u64, idx: i32) -> f64 {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let (rc, rep) = wb_call_export_rep("winsqlite3.dll", "sqlite3_column_double", a, 0u32, 0u64)
+        if rc == port_wave_abi.WAVE_HOST_OK { std.f64.from_bits(rep.xmm0_lo) } else { 0.0f64 }
+    }
+
+    fn sqlite_column_bytes_data(stmt: u64, idx: i32) -> Vec<u8> {
+        let a: [u64; 2] = [stmt, wb_i32_u64(idx)]
+        let p = wb_call_export("winsqlite3.dll", "sqlite3_column_blob", a) ?? 0u64
+        if p == 0u64 { return [] }
+        let n = wb_i32(wb_call_export("winsqlite3.dll", "sqlite3_column_bytes", a) ?? 0u64)
+        if n <= 0i32 || n.to_u64() > WB_MAX_IO_BUF { return [] }
+        wb_read_bytes(p, n.to_u64())
+    }
+
+    // --- Guest registry, clock, system info & confined VFS ---
+    fn reg_query_dword(hklm: bool, subkey: str, val: str) -> Result<Option<u32>, u32> {
+        let root = if hklm { WB_HKLM } else { WB_HKCU }
+        let hk = wb_reg_open(root, subkey, WB_KEY_READ)?
+        defer wb_reg_close(hk)
+        match wb_reg_query(hk, val, 16u64) {
+            .Ok((ty, data)) => if ty == WB_REG_DWORD && data.len() >= 4u64 {
+                .Ok(.Some(std.bytes.load_u32_le(data.view_of(), 0u64)))
+            } else {
+                .Ok(.None)
+            }
+            .Err(e) => if e == WB_ERR_FILE_NOT_FOUND { .Ok(.None) } else { .Err(e) }
+        }
+    }
+
+    fn reg_query_string_w(root: u64, subkey: str, val: str) -> Option<Vec<u16>> {
+        let .Ok(hk) = wb_reg_open(root, subkey, WB_KEY_READ) else { return .None }
+        defer wb_reg_close(hk)
+        let .Ok((ty, data)) = wb_reg_query(hk, val, 65536u64) else { return .None }
+        if ty != WB_REG_SZ && ty != WB_REG_EXPAND_SZ { return .None }
+        .Some(wb_str_to_units(wb_bytes_utf16_to_str(data.view_of())))
+    }
+
+    fn reg_key_exists(root: u64, subkey: str, sam: u32) -> bool {
+        match wb_reg_open(root, subkey, sam) {
+            .Ok(hk) => { wb_reg_close(hk); true }
+            .Err(_) => false
+        }
+    }
+
+    fn query_perf_counter() -> i64 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { 0i64 }
+    }
+
+    fn query_perf_freq() -> i64 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { rep.r1.cast_signed() } else { 0i64 }
+    }
+
+    fn current_exe_path() -> Option<str> {
+        wb_call_buf_str(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH, 4u64, 0u64, "")
+    }
+
+    fn get_system_dir_w() -> Vec<u16> {
+        match wb_system_dir_w() { .Some(s) => wb_str_to_units(s), .None => [] }
+    }
+
+    fn get_personal_dir_w() -> Vec<u16> {
+        match wb_folder_path_w(5i32) { .Some(s) => wb_str_to_units(s), .None => [] }
+    }
+
+    fn get_user_default_ui_lang() -> u16 {
+        let empty: [u64; 0] = []
+        wb_u16(wb_call_export("kernel32.dll", "GetUserDefaultUILanguage", empty) ?? 0u64)
+    }
+
+    fn get_file_attributes(path: [u16]) -> u32 {
+        let pva = wb_stage_u16z_units(path)
+        if pva == 0u64 { return WB_INVALID_ATTRS }
+        defer wb_scratch_free(pva)
+        let a: [u64; 1] = [pva]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 2u64, a) ?? WB_INVALID_ATTRS.to_u64())
+    }
+
+    fn create_directory(path: [u16]) -> bool {
+        let pva = wb_stage_u16z_units(path)
+        if pva == 0u64 { return false }
+        defer wb_scratch_free(pva)
+        let a: [u64; 2] = [pva, 0u64]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a) ?? 0u64) != 0u32
+    }
+
+    fn read_disk_file_bounded(win_path: str, max_bytes: u64) -> Option<Vec<u8>> {
+        wb_read_file_all(win_path, max_bytes).ok()
+    }
+
+    fn query_file_version_company(driver_path: str) -> win32_odbc_ext.DriverVersionInfo {
+        let pva = wb_stage_u16z(driver_path)
+        let hva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(hva) }
+        if pva == 0u64 || hva == 0u64 { return win32_odbc_ext.DriverVersionInfo { version: .None, company: .None } }
+        wb_wr_u32(hva, 0u32)
+        let sa: [u64; 2] = [pva, hva]
+        let sz = wb_u32(wb_call_export("version.dll", "GetFileVersionInfoSizeW", sa) ?? 0u64).to_u64()
+        if sz == 0u64 || sz > 4_194_304u64 { return win32_odbc_ext.DriverVersionInfo { version: .None, company: .None } }
+        let bva = wb_scratch_alloc(sz)
+        if bva == 0u64 { return win32_odbc_ext.DriverVersionInfo { version: .None, company: .None } }
+        defer wb_scratch_free(bva)
+        let ga: [u64; 4] = [pva, 0u64, sz, bva]
+        if wb_u32(wb_call_export("version.dll", "GetFileVersionInfoW", ga) ?? 0u64) == 0u32 {
+            return win32_odbc_ext.DriverVersionInfo { version: .None, company: .None }
+        }
+        let ver = odbc_ver_query_str(bva, "\\StringFileInfo\\040904B0\\FileVersion")
+        let comp = odbc_ver_query_str(bva, "\\StringFileInfo\\040904B0\\CompanyName")
+        win32_odbc_ext.DriverVersionInfo { version: move ver, company: move comp }
+    }
+
+    fn query_file_short_date(driver_path: str) -> Option<str> {
+        let .Ok((_, _, wft, _)) = wb_get_file_attrs_ex(driver_path) else { return .None }
+        if wft == 0u64 { return .None }
+        let buf = wb_scratch_alloc(24u64)
+        if buf == 0u64 { return .None }
+        defer wb_scratch_free(buf)
+        wb_wr_u64(buf, wft)
+        let fa: [u64; 2] = [buf, buf + 8u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 5u64, fa) ?? 0u64) == 0u32 { return .None }
+        let y = wb_rd_u16(buf + 8u64)
+        let m = wb_rd_u16(buf + 10u64)
+        let d = wb_rd_u16(buf + 14u64)
+        .Some("$m/$d/$y")
+    }
+
+    // --- Guest module loader & Win32 windowing ---
+    fn has_loader() -> bool {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PING_CAPS)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 >= 2u64
+    }
+
+    fn load_library_ex(path: str, flags: u32) -> u64 {
+        let pva = wb_stage_u16z(path)
+        if pva == 0u64 { return 0u64 }
+        defer wb_scratch_free(pva)
+        let a: [u64; 3] = [pva, 0u64, flags.to_u64()]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, a) ?? 0u64
+    }
+
+    fn get_proc_address(hmod: u64, name: str) -> u64 {
+        let nva = wb_stage_cstr(name)
+        if nva == 0u64 { return 0u64 }
+        defer wb_scratch_free(nva)
+        let a: [u64; 2] = [hmod, nva]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, a) ?? 0u64
+    }
+
+    fn free_library(hmod: u64) {
+        if hmod == 0u64 { return }
+        let a: [u64; 1] = [hmod]
+        let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, a)
+    }
+
+    fn is_window(hwnd: u64) -> bool {
+        let a: [u64; 1] = [hwnd]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) ?? 0u64) != 0u64
+    }
+
+    fn get_parent(hwnd: u64) -> u64 {
+        let a: [u64; 1] = [hwnd]
+        wb_call_export("user32.dll", "GetParent", a) ?? 0u64
+    }
+
+    fn get_dlg_item(hdlg: u64, ctrl_id: i32) -> u64 {
+        let a: [u64; 2] = [hdlg, wb_i32_u64(ctrl_id)]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, a) ?? 0u64
+    }
+
+    fn get_window_long_ptr(hwnd: u64, index: i32) -> i64 {
+        let a: [u64; 2] = [hwnd, wb_i32_u64(index)]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, a) ?? 0u64).cast_signed()
+    }
+
+    fn set_window_long_ptr(hwnd: u64, index: i32, val: i64) -> i64 {
+        let a: [u64; 3] = [hwnd, wb_i32_u64(index), val.cast_unsigned()]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, a) ?? 0u64).cast_signed()
+    }
+
+    fn get_window_rect(hwnd: u64) -> Option<win32_odbc_ext.WinRect> {
+        let rva = wb_scratch_alloc(16u64)
+        if rva == 0u64 { return .None }
+        defer wb_scratch_free(rva)
+        let a: [u64; 2] = [hwnd, rva]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, a) ?? 0u64) == 0u32 { return .None }
+        .Some(win32_odbc_ext.WinRect {
+            left: wb_rd_u32(rva).cast_signed()
+            top: wb_rd_u32(rva + 4u64).cast_signed()
+            right: wb_rd_u32(rva + 8u64).cast_signed()
+            bottom: wb_rd_u32(rva + 12u64).cast_signed()
+        })
+    }
+
+    fn get_system_metrics(index: i32) -> i32 {
+        let a: [u64; 1] = [wb_i32_u64(index)]
+        wb_i32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, a) ?? 0u64)
+    }
+
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool {
+        let a: [u64; 6] = [hwnd, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(w), wb_i32_u64(h), if repaint { 1u64 } else { 0u64 }]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 2u64, a) ?? 0u64) != 0u32
+    }
+
+    fn enable_window(hwnd: u64, enable: bool) -> bool {
+        let a: [u64; 2] = [hwnd, if enable { 1u64 } else { 0u64 }]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, a) ?? 0u64) != 0u32
+    }
+
+    fn set_focus(hwnd: u64) -> u64 {
+        let a: [u64; 1] = [hwnd]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, a) ?? 0u64
+    }
+
+    fn end_dialog(hdlg: u64, result: i64) -> bool {
+        let a: [u64; 2] = [hdlg, result.cast_unsigned()]
+        wb_u32(wb_call_export("user32.dll", "EndDialog", a) ?? 0u64) != 0u32
+    }
+
+    fn send_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, a) ?? 0u64).cast_signed()
+    }
+
+    fn post_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> bool {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
+        wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 3u64, a) ?? 0u64) != 0u32
+    }
+}

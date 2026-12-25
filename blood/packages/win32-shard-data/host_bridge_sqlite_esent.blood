@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWinsqlite3Host` (`0x68`) and `WaveEsentExtHost` (`0x85`) layers.
+namespace win32_shard_data
+
+// ---------------------------------------------------------------------------
+// 1. `WaveWinsqlite3Host` (`win32_winsqlite3_ext`, slot `0x68`)
+// ---------------------------------------------------------------------------
+// Bridges runtime, guest-memory, callback, VFS path, clock, sleep, log, and
+// CSPRNG hooks via `WaveHost` v2. Native `libsqlite3` ops honestly return
+// `.Unavailable` because `WaveHost` v2 defines no SQLite3 backend opcode
+// (and `winsqlite3.dll` routes back to this slot).
+
+priv layer WaveWinsqlite3Host: win32_winsqlite3_ext.Winsqlite3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe(addr, len, write))
+    }
+
+    fn is_callable(addr: u64) -> bool { wb_is_callable(addr) }
+
+    fn call_guest(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(target, a)
+    }
+
+    fn translate_path(win_path: str) -> Option<str> { wb_vfs_resolve(win_path) }
+
+    fn sleep_ms(ms: u32) -> win32_winsqlite3_ext.HostI32 {
+        let a: [u64; 1] = [ms.to_u64()]
+        match wb_fwd_u64(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, a) {
+            .Some(_) => .Handled(ms.cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn sleep_us(us: i32) -> win32_winsqlite3_ext.HostI32 {
+        if us <= 0i32 { return .Handled(0i32) }
+        let ms = ((us.to_u64() + 999u64) / 1000u64)
+        let a: [u64; 1] = [ms]
+        match wb_fwd_u64(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, a) {
+            .Some(_) => .Handled((ms * 1000u64).to_u32().cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn unix_epoch_ms() -> Option<i64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_UTC_FILETIME)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+        if rep.r0 < WB_FT_UNIX_EPOCH { return .Some(0i64) }
+        .Some(((rep.r0 - WB_FT_UNIX_EPOCH) / 10_000u64).cast_signed())
+    }
+
+    fn log_message(err_code: i32, msg: str) {
+        let line = "sqlite3($err_code): $msg"
+        let raw = std.bytes.of_str(line)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOG_TRACE)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
+
+    fn write_debug(msg: str) {
+        let raw = std.bytes.of_str(msg)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DEBUG_OUTPUT)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
+
+    fn set_directory(_dir_type: u32, _path_va: u64) {}
+
+    fn randomness(n: i32, dst_va: u64) -> win32_winsqlite3_ext.HostUnit {
+        if n <= 0i32 || dst_va == 0u64 { return .Handled }
+        let len = n.to_u64()
+        if len > WB_MAX_IO_BUF || !wb_probe(dst_va, len, true) { return .Unavailable }
+        let out = Vec.zeroed_u8(len)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RANDOM_BYTES)
+        req.a0 = len
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() != len { return .Unavailable }
+        if (try port_guest_mem.write_from(dst_va, out.view_of())).is_ok() { .Handled } else { .Unavailable }
+    }
+
+    // Native SQLite3 backend ops (unbacked in WaveHost v2 -> `.Unavailable`)
+    fn op0_i32(_op: win32_winsqlite3_ext.HostOp0I32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn op0_ptr(_op: win32_winsqlite3_ext.HostOp0Ptr) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn op0_i64(_op: win32_winsqlite3_ext.HostOp0I64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn thread_cleanup() -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn enable_shared_cache(_enable: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn errstr(_code: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn compileoption_get(_n: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn mutex_alloc(_id: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn release_memory(_n: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn memory_highwater(_reset_flag: i32) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn soft_heap_limit(_n: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn soft_heap_limit64(_n: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn hard_heap_limit64(_n: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn op_ptr_i32(_op: win32_winsqlite3_ext.HostOpPtrI32, _p: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn op_ptr_i64(_op: win32_winsqlite3_ext.HostOpPtrI64, _p: u64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn op_ptr_u32_subtype(_val: u64) -> win32_winsqlite3_ext.HostU32 { .Unavailable }
+    fn op_ptr_ptr(_op: win32_winsqlite3_ext.HostOpPtrPtr, _p: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn op_ptr_void(_op: win32_winsqlite3_ext.HostOpPtrVoid, _p: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn op_ptr_i32_i32(_op: win32_winsqlite3_ext.HostOpPtrI32I32, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn op_ptr_i32_i64(_stmt: u64, _col: i32) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn op_ptr_i32_ptr(_op: win32_winsqlite3_ext.HostOpPtrI32Ptr, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn op_ptr_i32_void(_op: win32_winsqlite3_ext.HostOpPtrI32Void, _p: u64, _a: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn op_ptr_i64_void(_is_rowid: bool, _p: u64, _v: i64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn op_ptr_ptr_i32(_op: win32_winsqlite3_ext.HostOpPtrPtrI32, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn op_ptr_ptr_ptr(_op: win32_winsqlite3_ext.HostOpPtrPtrPtr, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn op_ptr_i32_i32_i32(_op: win32_winsqlite3_ext.HostOpPtrI32I32I32, _p: u64, _a: i32, _b: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn op_ptr_i32_u64_i32(_op: win32_winsqlite3_ext.HostOpPtrI32U64I32, _p: u64, _a: i32, _b: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn malloc64(_n: u64, _is_64: bool) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn realloc64(_ptr: u64, _n: u64, _is_64: bool) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn free_ptr(_ptr: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn msize(_ptr: u64) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
+    fn bind_double(_stmt: u64, _idx: i32, _val_bits: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn column_double(_stmt: u64, _col: i32) -> win32_winsqlite3_ext.HostF64Bits { .Unavailable }
+    fn result_double(_ctx: u64, _val_bits: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn value_double(_val: u64) -> win32_winsqlite3_ext.HostF64Bits { .Unavailable }
+    fn open(_kind: u32, _path_utf8: str, _flags: i32, _vfs_name: Option<str>) -> win32_winsqlite3_ext.HostOpenResult { .Unavailable }
+    fn prepare(_db: u64, _v: u32, _u16: bool, _sql: u64, _n: i32, _fl: u32) -> win32_winsqlite3_ext.HostPrepareResult { .Unavailable }
+    fn bind_bytes(_stmt: u64, _idx: i32, _data: u64, _n: i32, _enc: i32, _st: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn result_bytes(_ctx: u64, _data: u64, _n: i32, _enc: i32, _st: bool) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn result_error(_ctx: u64, _data: u64, _n: i32, _u16: bool) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn result_value(_ctx: u64, _val: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn result_zeroblob64(_ctx: u64, _n: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn aggregate_context(_ctx: u64, _n_bytes: i32) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn set_auxdata(_ctx: u64, _n: i32, _data_va: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn set_errmsg(_db: u64, _code: i32, _msg_va: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn get_table(_db: u64, _sql_va: u64, _want_err: bool) -> win32_winsqlite3_ext.HostGetTableResult { .Unavailable }
+    fn table_column_metadata(_db: u64, _dn: u64, _tn: u64, _cn: u64) -> win32_winsqlite3_ext.HostColMetaResult { .Unavailable }
+    fn keyword_name(_index: i32) -> win32_winsqlite3_ext.HostKeywordResult { .Unavailable }
+    fn strnicmp(_a: u64, _b: u64, _n: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn strlike(_pattern: u64, _text: u64, _esc: u32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn uri_boolean(_filename: u64, _param: u64, _b_default: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn uri_int64(_filename: u64, _param: u64, _b_default: i64) -> win32_winsqlite3_ext.HostI64 { .Unavailable }
+    fn create_filename(_db: u64, _j: u64, _w: u64, _params: [u64]) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn str_append(_s: u64, _z: u64, _n: i32) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn str_appendall(_s: u64, _z: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn str_appendchar(_s: u64, _n: i32, _ch: u8) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn str_append_fmt(_s: u64, _spec: str, _ns: u32, _s0: i32, _s1: i32, _arg: win32_winsqlite3_ext.HostFmtArg) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn status32(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> win32_winsqlite3_ext.HostPairI32 { .Unavailable }
+    fn status64(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> win32_winsqlite3_ext.HostPairI64 { .Unavailable }
+    fn config(_op: i32, _a1: u64, _a2: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn db_config(_db: u64, _op: i32, _a1: u64, _want_out: bool) -> win32_winsqlite3_ext.HostI32OutResult { .Unavailable }
+    fn test_control(_op: i32, _a: u64, _b: u64) -> win32_winsqlite3_ext.HostI32OutResult { .Unavailable }
+    fn backup_init(_dd: u64, _dn: u64, _sd: u64, _sn: u64) -> win32_winsqlite3_ext.HostPtr { .Unavailable }
+    fn blob_open(_db: u64, _zd: u64, _zt: u64, _zc: u64, _row: i64, _fl: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
+    fn blob_reopen(_blob: u64, _row: i64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn blob_io(_is_write: bool, _blob: u64, _buf: u64, _n: i32, _off: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn wal_checkpoint_v2(_db: u64, _zd: u64, _mode: i32) -> win32_winsqlite3_ext.HostPairI32 { .Unavailable }
+    fn serialize(_db: u64, _schema: u64, _flags: u32) -> win32_winsqlite3_ext.HostSerializeResult { .Unavailable }
+    fn deserialize(_db: u64, _schema: u64, _data: u64, _ds: i64, _sb: i64, _fl: u32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn file_control(_db: u64, _zd: u64, _op: i32, _arg: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn file_control_ptr(_db: u64, _zd: u64, _op: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
+    fn exec_pragma_utf16le(_db: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn bind_guest_pointer(_stmt: u64, _idx: i32, _ptr_id: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn result_guest_pointer(_ctx: u64, _ptr_id: u64) -> win32_winsqlite3_ext.HostUnit { .Unavailable }
+    fn value_guest_pointer(_val: u64) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
+    fn set_db_hook(_db: u64, _kind: win32_winsqlite3_ext.HostHookKind, _en: bool, _param: u32, _tok: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn create_collation(_db: u64, _name: str, _rep: i32, _tok: u64, _rm: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn create_function(_db: u64, _name: str, _na: i32, _rep: i32, _tok: u64, _mask: u32, _win: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn overload_function(_db: u64, _name: u64, _na: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn set_autovacuum(_db: u64, _tok: u64, _cb: bool, _clr: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn set_clientdata(_db: u64, _key: str, _tok: u64, _clr: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn get_clientdata(_db: u64, _key: str) -> win32_winsqlite3_ext.HostU64 { .Unavailable }
+    fn rtree_register(_db: u64, _name: u64, _tok: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_register(_db: u64, _name: u64, _tok: u64, _v: i32, _mask: u32, _ep: bool, _sh: i32, _rm: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_drop_modules(_db: u64, _keep: [u64], _all: bool) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_declare(_db: u64, _sql: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_config(_db: u64, _op: i32, _val: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_in(_info: u64, _idx: i32, _handle: i32) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+    fn vtab_in_iter(_first: bool, _val: u64) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
+    fn vtab_rhs_value(_info: u64, _idx: i32) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
+    fn vfs_find(_name: Option<str>) -> Option<win32_winsqlite3_ext.HostVfsInfo> { .None }
+    fn vfs_register_bridge(_id: u64, _name: str, _fs: i32, _mp: i32, _le: bool, _t64: bool) -> win32_winsqlite3_ext.HostPtrOutResult { .Unavailable }
+    fn vfs_unregister_bridge(_va: u64) -> win32_winsqlite3_ext.HostI32 { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveEsentExtHost` (`win32_esent_ext`, slot `0x85`)
+// ---------------------------------------------------------------------------
+
+priv fn esent_err_from_win32(e: u32) -> i32 {
+    match e {
+        WB_ERR_SUCCESS => 0i32
+        WB_ERR_FILE_NOT_FOUND | WB_ERR_PATH_NOT_FOUND => -1044i32
+        WB_ERR_ACCESS_DENIED => -1032i32
+        WB_ERR_NOT_ENOUGH_MEM => -1011i32
+        WB_ERR_INVALID_PARAM | WB_ERR_DIRECTORY => -1044i32
+        WB_ERR_DIR_NOT_EMPTY => -504i32
+        WB_ERR_FILE_EXISTS | WB_ERR_ALREADY_EXISTS => -1022i32
+        _ => -1032i32
+    }
+}
+
+priv layer WaveEsentExtHost: win32_esent_ext.EsentExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { !wb_probe(addr, len, write) }
+    fn is_valid_callback(addr: u64) -> bool { wb_is_callable(addr) }
+
+    fn call_guest8(
+        addr: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(addr, a)
+    }
+
+    fn current_tid() -> u32 { let (_, tid) = wb_pid_tid(); tid }
+    fn process_id() -> u32 { let (pid, _) = wb_pid_tid(); pid }
+
+    fn computer_name() -> Option<str> {
+        wb_call_buf_str(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64, 0u64, "")
+    }
+
+    fn now_signature_time() -> Option<win32_esent_ext.SignatureTime> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_UTC_FILETIME)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+        let unix_nanos = if rep.r0 >= WB_FT_UNIX_EPOCH { (rep.r0 - WB_FT_UNIX_EPOCH) * 100u64 } else { 0u64 }
+        let .Some((year, month, day, hour, min, sec)) = wb_get_local_systime() else { return .None }
+        let yr_off: u8 = if year >= 1900u16 && (year - 1900u16) <= 255u16 { (year - 1900u16).to_u8() } else { 0u8 }
+        .Some(win32_esent_ext.SignatureTime {
+            unix_nanos
+            sec: sec.to_u8()
+            min: min.to_u8()
+            hour: hour.to_u8()
+            day: day.to_u8()
+            month: month.to_u8()
+            year_since_1900: yr_off
+        })
+    }
+
+    fn wer_register_memory_block(addr: u64, size: u32) -> i32 {
+        let a: [u64; 2] = [addr, size.to_u64()]
+        if wb_call_export("wer.dll", "WerRegisterMemoryBlock", a) is .Some(v) { return wb_i32(v) }
+        wb_i32(wb_call_export("kernel32.dll", "WerRegisterMemoryBlock", a) ?? wb_i32_u64(WB_E_NOTIMPL))
+    }
+
+    fn wer_unregister_memory_block(addr: u64) -> i32 {
+        let a: [u64; 1] = [addr]
+        if wb_call_export("wer.dll", "WerUnregisterMemoryBlock", a) is .Some(v) { return wb_i32(v) }
+        wb_i32(wb_call_export("kernel32.dll", "WerUnregisterMemoryBlock", a) ?? wb_i32_u64(WB_E_NOTIMPL))
+    }
+
+    fn vfs_is_mapped(win_path: str) -> bool { wb_vfs_resolve(win_path).is_some() }
+
+    fn vfs_is_protected(win_path: str) -> bool {
+        let .Some(host_p) = wb_vfs_resolve(win_path) else { return true }
+        let .Some(drive_c) = wb_vfs_drive_c() else { return true }
+        if drive_c.is_empty() { return true }
+        !(host_p == drive_c || host_p.starts_with("$drive_c/"))
+    }
+
+    fn vfs_stat(win_path: str) -> win32_esent_ext.VfsStat {
+        if wb_vfs_resolve(win_path).is_none() { return .Unmapped }
+        let pva = wb_stage_u16z(win_path)
+        if pva == 0u64 { return .Error }
+        defer wb_scratch_free(pva)
+        let a: [u64; 1] = [pva]
+        let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 2u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Error }
+        let at = wb_u32(rep.r0)
+        if at == WB_INVALID_ATTRS {
+            if rep.win32_err == WB_ERR_FILE_NOT_FOUND || rep.win32_err == WB_ERR_PATH_NOT_FOUND { .Missing } else { .Error }
+        } else if (at & WB_ATTR_DIR) != 0u32 {
+            .Dir
+        } else {
+            .File
+        }
+    }
+
+    fn vfs_read_file(win_path: str) -> Result<Vec<u8>, i32> {
+        match wb_read_file_all(win_path, WB_MAX_FILE_READ) {
+            .Ok(b) => .Ok(move b)
+            .Err(e) => .Err(esent_err_from_win32(e))
+        }
+    }
+
+    fn vfs_write_file(win_path: str, data: [u8]) -> i32 {
+        if wb_vfs_resolve(win_path).is_none() { return -1044i32 }
+        if wb_parent_win(win_path) is .Some(parent) {
+            let _ = wb_create_dir_all(parent)
+        }
+        match wb_write_file_atomic(win_path, data) {
+            .Ok(_) => 0i32
+            .Err(e) => esent_err_from_win32(e)
+        }
+    }
+
+    fn vfs_ensure_dir(win_path: str, create_if_missing: bool) -> i32 {
+        if wb_vfs_resolve(win_path).is_none() { return -1044i32 }
+        let at = wb_get_file_attrs_w(win_path)
+        if at != WB_INVALID_ATTRS {
+            return if (at & WB_ATTR_DIR) != 0u32 { 0i32 } else { -1044i32 }
+        }
+        if !create_if_missing { return -503i32 }
+        let rc = wb_create_dir_all(win_path)
+        if rc == WB_ERR_SUCCESS { 0i32 } else { -525i32 }
+    }
+
+    fn vfs_dir_is_empty(win_path: str) -> Result<bool, i32> {
+        match wb_find_dir_entries(win_path, 1u64) {
+            .Ok(v) => .Ok(v.is_empty())
+            .Err(e) => .Err(esent_err_from_win32(e))
+        }
+    }
+
+    fn vfs_remove_file(win_path: str) -> i32 {
+        esent_err_from_win32(wb_delete_file(win_path))
+    }
+
+    fn vfs_remove_dir_all(win_path: str) -> i32 {
+        esent_err_from_win32(wb_remove_dir_all(win_path, 0u32))
+    }
+
+    fn vfs_rename(src_win_path: str, dst_win_path: str) -> i32 {
+        esent_err_from_win32(wb_move_file(src_win_path, dst_win_path, 1u32))
+    }
+}

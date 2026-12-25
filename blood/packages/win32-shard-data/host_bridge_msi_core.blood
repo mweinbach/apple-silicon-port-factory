@@ -1,0 +1,633 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveMsiCoreHost` layer bridging `win32_msi_core` (`0x58`).
+namespace win32_shard_data
+
+priv fn msi_core_root_hkey(root: i32) -> Option<u64> {
+    match root {
+        0i32 => .Some(WB_HKCR)
+        1i32 => .Some(WB_HKCU)
+        2i32 => .Some(WB_HKLM)
+        3i32 => .Some(WB_HKU)
+        _ => .None
+    }
+}
+
+priv fn msi_has_drive_prefix(path: str) -> bool {
+    if path.len() < 2u64 || path.byte(1u64) != 58u8 { return false }
+    let c = path.byte(0u64)
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn msi_drive_letter_str(idx: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte((65u8.to_u32() + idx).to_u8())
+    b.push_byte(58u8)
+    (try std.text.from_utf8(std.bytes.Bytes.into_vec(move b))).ok() ?? "C:"
+}
+
+priv layer WaveMsiCoreHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_msi_core.MsiCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_inaccessible(va: u64, bytes: u64, write: bool) -> bool { !wb_probe(va, bytes, write) }
+    fn set_last_error(code: u32) { wb_set_last_error(code) }
+
+    fn current_thread_id() -> u64 {
+        let (_, tid) = wb_pid_tid()
+        if tid == 0u32 { 1u64 } else { tid.to_u64() }
+    }
+
+    fn get_env(name: str) -> Option<str> { wb_env_get(name) }
+    fn expand_env(text: str) -> str { wb_env_expand(text) ?? text.clone() }
+    fn get_folder_path(csidl: i32) -> Option<str> { wb_folder_path_w(csidl) }
+    fn get_current_dir() -> Option<str> { wb_vfs_cwd() }
+
+    fn list_mounts() -> Vec<win32_msi_core.HostMount> {
+        let out: Vec<win32_msi_core.HostMount> = []
+        let empty: [u64; 0] = []
+        let mask = wb_u32(wb_call_export("kernel32.dll", "GetLogicalDrives", empty) ?? 0u64)
+        for i in 0u32..26u32 {
+            if mask != 0u32 && (mask & (1u32 << i)) == 0u32 { continue }
+            let pref = msi_drive_letter_str(i)
+            let probe = "$pref\\"
+            if wb_vfs_resolve(probe).is_some() {
+                out.push(win32_msi_core.HostMount { prefix: move pref, is_host_root: false })
+            }
+        }
+        if out.is_empty() && wb_vfs_drive_c().is_some() {
+            out.push(win32_msi_core.HostMount { prefix: "C:", is_host_root: false })
+        }
+        move out
+    }
+
+    fn path_to_win(path: str) -> Option<str> {
+        if msi_has_drive_prefix(path) {
+            return match wb_vfs_normalize(path) {
+                .Some(n) => .Some(move n)
+                .None => .Some(path.clone())
+            }
+        }
+        if wb_vfs_host_to_win(path) is .Some(w) { return .Some(move w) }
+        wb_vfs_normalize(path)
+    }
+
+    fn read_file_bytes(guest_path: str, max_bytes: u64) -> win32_msi_core.HostFileRead {
+        match wb_read_file_all(guest_path, max_bytes) {
+            .Ok(data) => win32_msi_core.HostFileRead { ok: true, not_found: false, win32_error: 0u32, data: move data }
+            .Err(e) => win32_msi_core.HostFileRead {
+                ok: false
+                not_found: e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND
+                win32_error: e
+                data: []
+            }
+        }
+    }
+
+    fn read_file_stat(guest_path: str) -> win32_msi_core.HostFileStat {
+        match wb_get_file_attrs_ex(guest_path) {
+            .Ok((attrs, cft, wft, size)) => win32_msi_core.HostFileStat {
+                exists: true
+                is_file: (attrs & WB_ATTR_DIR) == 0u32
+                is_dir: (attrs & WB_ATTR_DIR) != 0u32
+                readonly: (attrs & WB_ATTR_READONLY) != 0u32
+                size
+                created_ft: cft
+                modified_ft: wft
+                has_created: cft != 0u64
+                has_modified: wft != 0u64
+                win32_error: 0u32
+            }
+            .Err(e) => win32_msi_core.HostFileStat { win32_error: e }
+        }
+    }
+
+    fn write_file_atomic(guest_path: str, data: [u8]) -> bool {
+        wb_write_file_atomic(guest_path, data).is_ok()
+    }
+
+    fn list_dir(guest_path: str) -> Vec<win32_msi_core.HostDirEntry> {
+        let out: Vec<win32_msi_core.HostDirEntry> = []
+        if wb_find_dir_entries(guest_path, 4096u64) is .Ok(entries) {
+            for i in 0u64..entries.len() {
+                let is_dir = (entries[i].1 & WB_ATTR_DIR) != 0u32
+                out.push(win32_msi_core.HostDirEntry { name: entries[i].0.clone(), is_dir, is_file: !is_dir })
+            }
+        }
+        move out
+    }
+
+    fn disk_free_space(drive_root: str) -> Option<u64> {
+        let pva = wb_stage_u16z(drive_root)
+        if pva == 0u64 { return .None }
+        defer wb_scratch_free(pva)
+        let fva = wb_scratch_alloc(8u64)
+        if fva == 0u64 { return .None }
+        defer wb_scratch_free(fva)
+        wb_wr_u64(fva, 0u64)
+        let a: [u64; 4] = [pva, fva, 0u64, 0u64]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, 11u64, a) ?? 0u64) == 0u32 { return .None }
+        .Some(wb_rd_u64(fva))
+    }
+
+    fn drive_is_writable_fixed(drive_root: str) -> bool {
+        let pva = wb_stage_u16z(drive_root)
+        if pva == 0u64 { return false }
+        defer wb_scratch_free(pva)
+        let a: [u64; 1] = [pva]
+        wb_u32(wb_call_export("kernel32.dll", "GetDriveTypeW", a) ?? 0u64) == 3u32
+    }
+
+    fn read_ini_string(guest_path: str, section: str, key: str) -> Option<str> {
+        let sentinel = "__ASPF_INI_MISS_7F3A__"
+        let pva = wb_stage_u16z(guest_path)
+        let sva = wb_stage_u16z(section)
+        let kva = wb_stage_u16z(key)
+        let dva = wb_stage_u16z(sentinel)
+        let out_va = wb_scratch_alloc(8192u64)
+        defer {
+            wb_scratch_free(pva)
+            wb_scratch_free(sva)
+            wb_scratch_free(kva)
+            wb_scratch_free(dva)
+            wb_scratch_free(out_va)
+        }
+        if pva == 0u64 || sva == 0u64 || kva == 0u64 || dva == 0u64 || out_va == 0u64 { return .None }
+        let a: [u64; 6] = [sva, kva, dva, out_va, 4096u64, pva]
+        let (rc, _) = wb_call_export_rep("kernel32.dll", "GetPrivateProfileStringW", a, 0u32, 0u64)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+        let val = wb_read_wstr(out_va, 4096u64)
+        if val == sentinel { .None } else { .Some(move val) }
+    }
+
+    fn log_open(guest_path: str, append: bool) -> u64 {
+        let disp = if append { WB_OPEN_ALWAYS } else { WB_CREATE_ALWAYS }
+        let .Ok(fh) = wb_create_file(guest_path, WB_GENERIC_WRITE, 3u64, disp, WB_ATTR_NORMAL.to_u64()) else {
+            return 0u64
+        }
+        if append {
+            let sa: [u64; 4] = [fh, 0u64, 0u64, 2u64]
+            let _ = wb_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa)
+        }
+        fh
+    }
+
+    fn log_write(sink_id: u64, line: str, flush: bool) -> bool {
+        if sink_id == 0u64 { return false }
+        let raw = std.bytes.of_str(line)
+        if wb_write_handle_all(sink_id, raw.view_of()).is_err() { return false }
+        if flush {
+            let fa: [u64; 1] = [sink_id]
+            let _ = wb_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 9u64, fa)
+        }
+        true
+    }
+
+    fn log_close(sink_id: u64) { let _ = wb_close_handle(sink_id) }
+
+    // External `win32-msi` handle bridge (only exports exposed by `win32-msi`)
+    fn host_open_database_ro(guest_path: str) -> u32 {
+        let pva = wb_stage_u16z(guest_path)
+        let hva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(hva) }
+        if pva == 0u64 || hva == 0u64 { return 0u32 }
+        wb_wr_u32(hva, 0u32)
+        let a: [u64; 3] = [pva, 0u64, hva]
+        if wb_u32(wb_call_export("msi.dll", "MsiOpenDatabaseW", a) ?? WB_ERR_NOT_SUPPORTED.to_u64()) == 0u32 {
+            wb_rd_u32(hva)
+        } else {
+            0u32
+        }
+    }
+
+    fn host_get_database_bytes(_h_db: u32) -> Option<Vec<u8>> { .None }
+    fn host_get_database_path(_h_db: u32) -> Option<str> { .None }
+    fn host_commit_database(_h_db: u32) -> u32 { WB_ERR_INVALID_HANDLE }
+    fn host_get_database_primary_keys(_h_db: u32, _table: str) -> win32_msi_core.HostPrimaryKeys {
+        win32_msi_core.HostPrimaryKeys {}
+    }
+    fn host_is_table_persistent(_h_db: u32, _table: str) -> i32 { win32_msi_core.MSICONDITION_ERROR }
+    fn host_get_db_property(_h_db: u32, _name: str) -> win32_msi_core.HostStringResult {
+        win32_msi_core.HostStringResult {}
+    }
+    fn host_set_db_property(_h_db: u32, _name: str, _value: Option<str>) -> u32 { WB_ERR_INVALID_HANDLE }
+    fn host_record_reset_stream(_h_rec: u32, _field: u32) -> u32 { WB_ERR_INVALID_HANDLE }
+    fn host_record_check_stream_field(_h_rec: u32, _field: u32) -> u32 { WB_ERR_INVALID_HANDLE }
+    fn host_record_set_stream(_h_rec: u32, _field: u32, _data: [u8]) -> u32 { WB_ERR_INVALID_HANDLE }
+    fn host_summary_set_property(_h_si: u32, _prop_id: u32, _vt: u32, _val: win32_msi_core.HostSummaryVal) -> u32 {
+        WB_ERR_INVALID_HANDLE
+    }
+    fn host_summary_persist(_h_si: u32) -> u32 { WB_ERR_INVALID_HANDLE }
+
+    fn host_alloc_record(fields: [str]) -> u32 {
+        let count = if fields.is_empty() { 0u64 } else { fields.len() - 1u64 }
+        let ca: [u64; 1] = [count]
+        let h = wb_u32(wb_call_export("msi.dll", "MsiCreateRecord", ca) ?? 0u64)
+        if h == 0u32 { return 0u32 }
+        for i in 0u64..fields.len() {
+            let sva = wb_stage_u16z(fields[i])
+            if sva == 0u64 {
+                let da: [u64; 1] = [h.to_u64()]
+                let _ = wb_call_export("msi.dll", "MsiCloseHandle", da)
+                return 0u32
+            }
+            let sa: [u64; 3] = [h.to_u64(), i, sva]
+            let rc = wb_u32(wb_call_export("msi.dll", "MsiRecordSetStringW", sa) ?? WB_ERR_FUNCTION_FAILED.to_u64())
+            wb_scratch_free(sva)
+            if rc != 0u32 {
+                let da: [u64; 1] = [h.to_u64()]
+                let _ = wb_call_export("msi.dll", "MsiCloseHandle", da)
+                return 0u32
+            }
+        }
+        h
+    }
+
+    fn host_close_handle(h: u32) -> u32 {
+        if h == 0u32 { return WB_ERR_INVALID_HANDLE }
+        let a: [u64; 1] = [h.to_u64()]
+        wb_u32(wb_call_export("msi.dll", "MsiCloseHandle", a) ?? WB_ERR_INVALID_HANDLE.to_u64())
+    }
+
+    // Cross-slice `win32-msi-b` (0x59) and `win32-msi-c` (0x5A) hooks
+    fn automation_busy() -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
+                .Claimed { lease, value } => {
+                    let busy = !value.is_empty() && win32_msi_b.automation_busy(value[0])
+                    tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+                    busy
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn automation_create_installer(riid_le: [u8; 16]) -> win32_msi_core.HostComCreate {
+        let sc = wb_scratch_alloc(24u64)
+        if sc == 0u64 { return win32_msi_core.HostComCreate {} }
+        defer wb_scratch_free(sc)
+        if (try port_guest_mem.write_from(sc, riid_le)).is_err() { return win32_msi_core.HostComCreate {} }
+        wb_wr_u64(sc + 16u64, 0u64)
+        provide { WaveMsiBHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_msi_b.MsiBState.new()) }
+                        let obj = win32_msi_b.new_automation_installer(mut value[0])
+                        let res = if obj == 0u64 {
+                            win32_msi_core.HostComCreate { hr: -0x7FF8_FFF2i32, iface_va: 0u64 }
+                        } else {
+                            let hr = win32_msi_b.auto_obj_qi(mut value[0], obj, sc, sc + 16u64)
+                            let _ = win32_msi_b.auto_obj_release(mut value[0], obj)
+                            let out_va = if hr >= 0i32 { wb_rd_u64(sc + 16u64) } else { 0u64 }
+                            win32_msi_core.HostComCreate { hr, iface_va: out_va }
+                        }
+                        tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+                        res
+                    }
+                    .Reentrant | .Contended | .Invalid => win32_msi_core.HostComCreate {}
+                }
+            }
+        }
+    }
+
+    fn offline_context_acquire(mutating: bool) -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
+                    let rc = match win32_msi_c.context_pin_acquire(mut value[0], mutating) {
+                        .Ok(_) => 0u32
+                        .Err(e) => e
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    rc
+                }
+                .Reentrant | .Contended | .Invalid => 0u32
+            }
+        }
+    }
+
+    fn offline_context_release() {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_msi_c.context_pin_release(mut value[0]) }
+                tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+            }
+        }
+    }
+
+    fn offline_is_active() -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let act = !value.is_empty() && win32_msi_c.is_offline_active(value[0])
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    act
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+
+    fn offline_remap_path(path: str) -> Option<str> {
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        let out: Option<str> = if value.is_empty() {
+                            .None
+                        } else {
+                            win32_msi_c.remap_installer_path(value[0], path)
+                        }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
+
+    fn reg_open_product(product_code: str) -> win32_msi_core.HostProductOpen {
+        provide { WaveMsiBHost(sh) } {
+            match win32_msi_b.reg_open_product(product_code) {
+                .Ok(props) => {
+                    let lp = match props.get_view("LocalPackage") { .Some(v) => v.to_owned(), .None => "" }
+                    win32_msi_core.HostProductOpen { ok: true, win32_error: 0u32, local_package: move lp }
+                }
+                .Err(e) => win32_msi_core.HostProductOpen { ok: false, win32_error: e, local_package: "" }
+            }
+        }
+    }
+
+    fn reg_valid_cache_path(path: str) -> bool {
+        provide { WaveMsiBHost(sh) } { win32_msi_b.valid_cache_path(path) }
+    }
+
+    fn reg_product_state(product_code: str) -> i32 {
+        provide { WaveMsiBHost(sh) } { win32_msi_b.reg_product_state(product_code) }
+    }
+
+    fn reg_product_property(product_code: str, prop_name: str) -> Option<str> {
+        provide { WaveMsiBHost(sh) } {
+            win32_msi_b.reg_product_property(product_code, .None, .None, prop_name).ok()
+        }
+    }
+
+    fn reg_related_products(upgrade_code: str) -> Option<Vec<str>> {
+        provide { WaveMsiBHost(sh) } { win32_msi_b.reg_related_products(upgrade_code).ok() }
+    }
+
+    fn reg_feature_state(product_code: str, feature: str) -> i32 {
+        provide { WaveMsiBHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_msi_b.MsiBState.new()) }
+                        let st = match win32_msi_b.reg_feature_state(mut value[0], product_code, .None, 7u32, feature) {
+                            .Ok(v) => v
+                            .Err(_) => -1i32
+                        }
+                        tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+                        st
+                    }
+                    .Reentrant | .Contended | .Invalid => -1i32
+                }
+            }
+        }
+    }
+
+    fn reg_component_state(product_code: str, context: u32, comp_guid: str) -> i32 {
+        provide { WaveMsiBHost(sh) } {
+            match win32_msi_b.reg_component_registration(product_code, comp_guid, .None, context) {
+                .Ok((installed, _)) => if installed { 3i32 } else { 2i32 }
+                .Err(e) => e
+            }
+        }
+    }
+
+    fn reg_component_registration(product_code: str, comp_guid: str, context: u32) -> win32_msi_core.HostCompReg {
+        provide { WaveMsiBHost(sh) } {
+            match win32_msi_b.reg_component_registration(product_code, comp_guid, .None, context) {
+                .Ok((installed, path)) => win32_msi_core.HostCompReg { ok: true, installed, path: move path }
+                .Err(_) => win32_msi_core.HostCompReg {}
+            }
+        }
+    }
+
+    fn reg_component_product(comp_guid: str) -> Option<str> {
+        provide { WaveMsiBHost(sh) } { win32_msi_b.reg_component_product(comp_guid).ok() }
+    }
+
+    fn reg_get_value(root: i32, key: str, name: str, view64: bool) -> win32_msi_core.HostRegValue {
+        let .Some(hk_root) = msi_core_root_hkey(root) else {
+            return win32_msi_core.HostRegValue { win32_error: WB_ERR_INVALID_PARAM }
+        }
+        let sam = WB_KEY_READ | (if view64 { 0x0100u32 } else { 0x0200u32 })
+        let .Ok(hk) = wb_reg_open(hk_root, key, sam) else {
+            return win32_msi_core.HostRegValue { win32_error: WB_ERR_FILE_NOT_FOUND }
+        }
+        defer wb_reg_close(hk)
+        match wb_reg_query(hk, name, 65536u64) {
+            .Ok((reg_type, data)) => win32_msi_core.HostRegValue { found: true, win32_error: 0u32, reg_type, data: move data }
+            .Err(e) => win32_msi_core.HostRegValue { win32_error: e }
+        }
+    }
+
+    fn eval_condition(_h_install: u32, expr: str) -> i32 {
+        // `SLOT_MSI_CORE` is currently leased by the caller; re-entering `MsiCHost.install_get`
+        // would return `.Reentrant`. Evaluate empty expressions honestly; fail closed otherwise.
+        if expr.trim().is_empty() { 2i32 } else { 3i32 }
+    }
+
+    fn run_custom_action(_h_install: u32, _action: str) -> u32 {
+        // Same-slot re-entrancy limitation while `SLOT_MSI_CORE` is leased by `dispatch.blood`.
+        1626u32
+    }
+
+    fn ui_level() -> u32 { wb_msi_ui_level() ?? 1u32 }
+
+    fn ui_show_error(text: str) {
+        let lvl = wb_msi_ui_level() ?? 1u32
+        provide { WaveMsiCHost(sh) } {
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) is .Claimed { lease, value } {
+                    if value.is_empty() { value.push(win32_msi_c.MsiCState.new()) }
+                    win32_msi_c.ui_show_error(mut value[0], lvl, .None, text)
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                }
+            }
+        }
+    }
+
+    // Crypto, trust, PE version/checksum, and codepage conversion
+    fn hash_bytes(alg: win32_msi_core.HashAlg, data: [u8]) -> Option<Vec<u8>> {
+        let (code, dlen): (u64, u64) = match alg {
+            .Md5 => (1u64, 16u64)
+            .Sha256 => (3u64, 32u64)
+            .Sha384 => (4u64, 48u64)
+            .Sha512 => (5u64, 64u64)
+        }
+        wb_hash_bytes(code, dlen, data)
+    }
+
+    fn verify_trust_blob(_blob: [u8]) -> win32_msi_core.HostTrustResult {
+        win32_msi_core.HostTrustResult {}
+    }
+
+    fn cert_create_context(encoding: u32, der: [u8]) -> u64 {
+        if der.is_empty() { return 0u64 }
+        let dva = wb_stage_bytes(der)
+        if dva == 0u64 { return 0u64 }
+        defer wb_scratch_free(dva)
+        let a: [u64; 3] = [encoding.to_u64(), dva, der.len()]
+        wb_call_export("crypt32.dll", "CertCreateCertificateContext", a) ?? 0u64
+    }
+
+    fn pe_version_resource(guest_path: str) -> Option<Vec<u8>> {
+        let pva = wb_stage_u16z(guest_path)
+        let hva = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(hva) }
+        if pva == 0u64 || hva == 0u64 { return .None }
+        wb_wr_u32(hva, 0u32)
+        let sa: [u64; 2] = [pva, hva]
+        let sz = wb_u32(wb_call_export("version.dll", "GetFileVersionInfoSizeW", sa) ?? 0u64).to_u64()
+        if sz == 0u64 || sz > 4_194_304u64 { return .None }
+        let bva = wb_scratch_alloc(sz)
+        if bva == 0u64 { return .None }
+        defer wb_scratch_free(bva)
+        let ga: [u64; 4] = [pva, 0u64, sz, bva]
+        if wb_u32(wb_call_export("version.dll", "GetFileVersionInfoW", ga) ?? 0u64) == 0u32 { return .None }
+        .Some(wb_read_bytes(bva, sz))
+    }
+
+    fn pe_file_checksums(guest_path: str) -> win32_msi_core.HostChecksums {
+        let pva = wb_stage_u16z(guest_path)
+        let out_va = wb_scratch_alloc(16u64)
+        defer { wb_scratch_free(pva); wb_scratch_free(out_va) }
+        if pva == 0u64 || out_va == 0u64 { return win32_msi_core.HostChecksums {} }
+        wb_wr_u32(out_va, 0u32)
+        wb_wr_u32(out_va + 8u64, 0u32)
+        let a: [u64; 3] = [pva, out_va, out_va + 8u64]
+        let .Some(rc_u) = wb_call_export("imagehlp.dll", "MapFileAndCheckSumW", a) else {
+            return win32_msi_core.HostChecksums {}
+        }
+        if wb_u32(rc_u) != 0u32 { return win32_msi_core.HostChecksums {} }
+        win32_msi_core.HostChecksums {
+            ok: true
+            header_sum: wb_rd_u32(out_va)
+            computed_sum: wb_rd_u32(out_va + 8u64)
+        }
+    }
+
+    fn decode_codepage(codepage: u32, data: [u8]) -> Option<str> {
+        let .Some(u) = wb_mb_to_wide(codepage, data) else { return .None }
+        .Some(wb_units_to_str(u.view_of()))
+    }
+
+    fn encode_codepage(codepage: u32, text: str) -> Option<Vec<u8>> {
+        let u = wb_str_to_units(text)
+        let .Some((bytes, _)) = wb_wide_to_mb(codepage, u.view_of()) else { return .None }
+        .Some(move bytes)
+    }
+
+    fn is_valid_codepage(codepage: u32) -> bool {
+        let a: [u64; 1] = [codepage.to_u64()]
+        match wb_call_export("kernel32.dll", "IsValidCodePage", a) {
+            .Some(v) => wb_u32(v) != 0u32
+            .None => codepage == 0u32 || codepage == 65001u32 || codepage == 1252u32
+        }
+    }
+
+    // USER32 / GDI32 UI preview and message box
+    fn message_box_ex(owner: u64, text_va: u64, caption_va: u64, style: u32, lang: u16, wide: bool) -> win32_msi_core.HostMsgBox {
+        let a: [u64; 5] = [owner, text_va, caption_va, style.to_u64(), lang.to_u64()]
+        let sym = if wide { "MessageBoxExW" } else { "MessageBoxExA" }
+        if wb_call_export("user32.dll", sym, a) is .Some(v) {
+            return win32_msi_core.HostMsgBox { handled: true, button: wb_u32(v) }
+        }
+        let b: [u64; 4] = [owner, text_va, caption_va, style.to_u64()]
+        let sub = if wide { 2u64 } else { 3u64 }
+        match wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, sub, b) {
+            .Some(v) => win32_msi_core.HostMsgBox { handled: true, button: wb_u32(v) }
+            .None => win32_msi_core.HostMsgBox {}
+        }
+    }
+
+    fn preview_create_dialog(template: [u8], parent: u64) -> u64 {
+        if template.is_empty() { return 0u64 }
+        let tva = wb_stage_bytes(template)
+        if tva == 0u64 { return 0u64 }
+        defer wb_scratch_free(tva)
+        let a: [u64; 5] = [0u64, tva, parent, 0u64, 0u64]
+        wb_call_export("user32.dll", "CreateDialogIndirectParamW", a) ?? 0u64
+    }
+
+    fn preview_show_dialog(hwnd: u64) -> bool {
+        let a: [u64; 2] = [hwnd, 5u64]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, a) ?? 0u64) != 0u64
+    }
+
+    fn preview_destroy_window(hwnd: u64) {
+        let a: [u64; 1] = [hwnd]
+        let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, a)
+    }
+
+    fn preview_get_dlg_item(hwnd: u64, id: i32) -> u64 {
+        let a: [u64; 2] = [hwnd, wb_i32_u64(id)]
+        wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, a) ?? 0u64
+    }
+
+    fn preview_is_window(hwnd: u64) -> bool {
+        let a: [u64; 1] = [hwnd]
+        (wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) ?? 0u64) != 0u64
+    }
+
+    fn preview_get_client_rect(hwnd: u64) -> win32_msi_core.HostRect {
+        let rva = wb_scratch_alloc(16u64)
+        if rva == 0u64 { return win32_msi_core.HostRect {} }
+        defer wb_scratch_free(rva)
+        let a: [u64; 2] = [hwnd, rva]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, a) ?? 0u64) == 0u32 {
+            return win32_msi_core.HostRect {}
+        }
+        win32_msi_core.HostRect {
+            ok: true
+            left: wb_rd_u32(rva).cast_signed()
+            top: wb_rd_u32(rva + 4u64).cast_signed()
+            right: wb_rd_u32(rva + 8u64).cast_signed()
+            bottom: wb_rd_u32(rva + 12u64).cast_signed()
+        }
+    }
+
+    fn preview_font_metrics() -> win32_msi_core.HostFontMetrics {
+        let da: [u64; 1] = [0u64]
+        let hdc = wb_fwd_u64(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, da) ?? 0u64
+        if hdc == 0u64 { return win32_msi_core.HostFontMetrics {} }
+        defer {
+            let ca: [u64; 1] = [hdc]
+            let _ = wb_fwd_u64(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, ca)
+        }
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        let sva = wb_stage_u16z(sample)
+        let sz_va = wb_scratch_alloc(8u64)
+        defer { wb_scratch_free(sva); wb_scratch_free(sz_va) }
+        if sva == 0u64 || sz_va == 0u64 { return win32_msi_core.HostFontMetrics {} }
+        let ea: [u64; 4] = [hdc, sva, 52u64, sz_va]
+        if wb_u32(wb_fwd_u64(port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 2u64, ea) ?? 0u64) == 0u32 {
+            return win32_msi_core.HostFontMetrics {}
+        }
+        let cx = wb_rd_u32(sz_va).cast_signed()
+        let cy = wb_rd_u32(sz_va + 4u64).cast_signed()
+        if cx <= 0i32 || cy <= 0i32 { return win32_msi_core.HostFontMetrics {} }
+        win32_msi_core.HostFontMetrics { ok: true, width: (cx + 26i32) / 52i32, height: cy }
+    }
+
+    fn get_system_metrics(index: i32) -> i32 {
+        let a: [u64; 1] = [wb_i32_u64(index)]
+        wb_i32(wb_fwd_u64(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, a) ?? 0u64)
+    }
+}

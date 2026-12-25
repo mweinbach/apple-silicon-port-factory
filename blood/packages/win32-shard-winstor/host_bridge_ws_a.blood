@@ -1,0 +1,748 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWinstorageAHost` layer bridging `win32_winstorage_a` (`0x72`).
+namespace win32_shard_winstor
+
+priv fn wsa_i32_ptr(res: Option<(i32, u64)>) -> win32_winstorage_a.HostI32PtrResult {
+    match res {
+        .Some((hr, ptr)) => .Handled { hr, ptr }
+        .None => .Unavailable
+    }
+}
+
+priv fn wsa_export_iid_ptr(
+    dll: str,
+    sym: str,
+    pre: [u64],
+    iid: port_bytes.Guid,
+) -> win32_winstorage_a.HostI32PtrResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let iva = ws_stage_guid(iid)
+    let pva = ws_scratch_alloc(8u64)
+    defer { ws_scratch_free(iva); ws_scratch_free(pva) }
+    if iva == 0u64 || pva == 0u64 { return .Unavailable }
+    ws_wr_u64(pva, 0u64)
+    let args: Vec<u64> = Vec.with_capacity(pre.len() + 2u64)
+    for i in 0u64..pre.len() { args.push(pre[i]) }
+    args.push(iva)
+    args.push(pva)
+    match ws_call_export(dll, sym, args.view_of()) {
+        .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(pva) }
+        .None => .Unavailable
+    }
+}
+
+priv layer WaveWinstorageAHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_winstorage_a.WinstorageAHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ws_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { ws_is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ws_call_guest(fn_va, args) }
+    fn get_last_error() -> u32 { ws_get_last_error() }
+    fn set_last_error(code: u32) { ws_set_last_error(code) }
+    fn current_thread_id() -> u32 { let (_, tid) = ws_pid_tid(); if tid == 0u32 { 1u32 } else { tid } }
+
+    fn user_name() -> str {
+        let s = ws_call_buf_str(port_wave_abi.WAVE_OP_SYS_NAMES, 3u64, 0u64, "") ?? ""
+        if s.is_empty() { "player" } else { move s }
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_winstorage_a.HostPtrResult {
+        match ws_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+
+    fn bstr_alloc_units(units: [u16]) -> win32_winstorage_a.HostPtrResult {
+        match ws_bstr_alloc_units(units) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn bstr_free(ptr: u64) -> bool { ws_bstr_free(ptr) }
+
+    fn prop_variant_to_string_alloc(pv_bytes: [u8]) -> win32_winstorage_a.HostI32PtrResult {
+        let pv = ws_stage_bytes(pv_bytes)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(pv); ws_scratch_free(ova) }
+        if pv == 0u64 || ova == 0u64 { return .Unavailable }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [pv, ova]
+        match ws_call_export("propsys.dll", "PropVariantToStringAlloc", a) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn hstring_create_units(units: [u16]) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_i32_ptr(ws_hstring_create(units))
+    }
+    fn hstring_delete(handle: u64) -> i32 { ws_hstring_delete(handle) ?? WS_E_NOTIMPL }
+
+    fn hstring_read_units(handle: u64) -> win32_winstorage_a.HostUnitsResult {
+        match ws_hstring_get_buf(handle) {
+            .Some((ptr, len)) => .Ok(ws_read_u16_n(ptr, len.to_u64()))
+            .None => .Unavailable
+        }
+    }
+
+    // COM activation & sibling `windows.storage`
+    fn co_create_instance(clsid: port_bytes.Guid, outer: u64, ctx: u32, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_i32_ptr(ws_co_create_raw(clsid.data1, clsid.data2, clsid.data3, clsid.data4, outer, ctx, iid.data1, iid.data2, iid.data3, iid.data4))
+    }
+
+    fn co_get_call_context(iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        let empty: [u64; 0] = []
+        wsa_export_iid_ptr("ole32.dll", "CoGetCallContext", empty, iid)
+    }
+
+    fn co_create_free_threaded_marshaler(outer: u64) -> win32_winstorage_a.HostI32PtrResult {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [outer, ova]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 4u64, a) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn clsid_from_string(text: str) -> Result<port_bytes.Guid, i32> {
+        let tva = ws_stage_u16z(text)
+        let gva = ws_scratch_alloc(16u64)
+        defer { ws_scratch_free(tva); ws_scratch_free(gva) }
+        if tva == 0u64 || gva == 0u64 { return .Err(WS_E_OUTOFMEMORY) }
+        let a: [u64; 2] = [tva, gva]
+        let .Some(hr_u) = ws_call_export("ole32.dll", "CLSIDFromString", a) else { return .Err(WS_E_NOTIMPL) }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 { .Err(hr) } else { .Ok(ws_read_guid(gva)) }
+    }
+
+    fn mru_get_class_object(clsid_va: u64, iid_va: u64, ppv_va: u64) -> Option<i32> {
+        provide { WaveWinStorageEHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_winstorage_e.WinStorageEState>>(SLOT_WINSTORAGE_E) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_winstorage_e.WinStorageEState.new()) }
+                        let out = win32_winstorage_e.mru_get_class_object(mut value[0], clsid_va, iid_va, ppv_va)
+                        tbl.release<Vec<win32_winstorage_e.WinStorageEState>>(SLOT_WINSTORAGE_E, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
+
+    fn globals_tls_thread_flags_va() -> win32_winstorage_a.HostPtrResult { .Unavailable }
+
+    fn globals_init_critical_section(cs_va: u64) -> bool {
+        let a: [u64; 1] = [cs_va]
+        ws_call_export("kernel32.dll", "InitializeCriticalSection", a).is_some()
+    }
+
+    // `shell32` / `shlwapi` / `shcore` / `ole32` / `xmllite` helpers
+    fn shell_create_instance(clsid: port_bytes.Guid, iid: port_bytes.Guid, outer: u64) -> Option<win32_winstorage_a.HostI32PtrResult> {
+        match ws_sh_co_create_raw(clsid.data1, clsid.data2, clsid.data3, clsid.data4, outer, iid.data1, iid.data2, iid.data3, iid.data4) {
+            .Some((hr, ptr)) => .Some(.Handled { hr, ptr })
+            .None => .None
+        }
+    }
+
+    fn shell_create_item_from_parsing_name(path: str, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        let pva = ws_stage_u16z(path)
+        if pva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(pva)
+        wsa_export_iid_ptr("shell32.dll", "SHCreateItemFromParsingName", [pva, 0u64], iid)
+    }
+
+    fn shell_create_item_from_id_list(pidl_va: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHCreateItemFromIDList", [pidl_va], iid)
+    }
+
+    fn shell_create_item_with_parent(pidl_parent: u64, psf_parent: u64, pidl: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHCreateItemWithParent", [pidl_parent, psf_parent, pidl], iid)
+    }
+
+    fn shell_create_shell_item_array(pidl_parent: u64, psf: u64, cidl: u32, apidl: u64) -> win32_winstorage_a.HostI32PtrResult {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 5] = [pidl_parent, psf, cidl.to_u64(), apidl, ova]
+        match ws_call_export("shell32.dll", "SHCreateShellItemArray", a) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_create_shell_item_array_from_data_object(pdo: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHCreateShellItemArrayFromDataObject", [pdo], iid)
+    }
+
+    fn shell_create_shell_item_array_from_shell_item(psi: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHCreateShellItemArrayFromShellItem", [psi], iid)
+    }
+
+    fn shell_get_item_from_data_object(pdo: u64, flags: u32, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHGetItemFromDataObject", [pdo, flags.to_u64()], iid)
+    }
+
+    fn shell_get_id_list_from_object(punk: u64) -> win32_winstorage_a.HostI32PtrResult {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        match ws_call_export("shell32.dll", "SHGetIDListFromObject", [punk, ova]) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_bind_to_object(psf: u64, pidl_va: u64, pbc: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        wsa_export_iid_ptr("shell32.dll", "SHBindToObject", [psf, pidl_va, pbc], iid)
+    }
+
+    fn shell_get_desktop_folder() -> win32_winstorage_a.HostI32PtrResult {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        match ws_call_export("shell32.dll", "SHGetDesktopFolder", [ova]) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_get_known_folder_path(rfid: port_bytes.Guid, flags: u32, token: u64) -> win32_winstorage_a.HostUnitsResult {
+        match ws_known_folder_path_raw(rfid.data1, rfid.data2, rfid.data3, rfid.data4, flags, token) {
+            .Some(.Ok(u)) => .Ok(move u)
+            .Some(.Err(hr)) => .Err(hr)
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_simple_id_list_from_path(path: str) -> win32_winstorage_a.HostPtrResult {
+        let pva = ws_stage_u16z(path)
+        if pva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(pva)
+        match ws_call_export("shell32.dll", "SHSimpleIDListFromPath", [pva]) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_il_clone(pidl_va: u64) -> win32_winstorage_a.HostPtrResult {
+        match ws_call_export("shell32.dll", "ILClone", [pidl_va]) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+
+    fn shell_il_free(pidl_va: u64) {
+        if pidl_va == 0u64 { return }
+        if ws_call_export("shell32.dll", "ILFree", [pidl_va]).is_none() { let _ = ws_cotask_free(pidl_va) }
+    }
+
+    fn shell_il_load_from_stream(stream_va: u64) -> win32_winstorage_a.HostI32PtrResult {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        if ws_call_export("shell32.dll", "ILLoadFromStreamEx", [stream_va, ova]) is .Some(hr_u) {
+            return .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+        }
+        match ws_call_export("shell32.dll", "ILLoadFromStream", [stream_va, ova]) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_bind_to_folder_id_list_parent_ex(
+        root: u64, pidl: u64, pbc: u64, iid: port_bytes.Guid, out_va: u64, last_va: u64,
+    ) -> win32_winstorage_a.HostI32Result {
+        let iva = ws_stage_guid(iid)
+        if iva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(iva)
+        match ws_call_export("shell32.dll", "SHBindToFolderIDListParentEx", [root, pidl, pbc, iva, out_va, last_va]) {
+            .Some(hr_u) => .Handled(ws_i32(hr_u))
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_deregister_window(hwnd: u64) {
+        let _ = ws_call_export("shell32.dll", "SHChangeNotifyDeregisterWindow", [hwnd])
+    }
+
+    fn shell_change_notify_register_thread(status: i32) {
+        let _ = ws_call_export("shell32.dll", "SHChangeNotifyRegisterThread", [ws_i32_u64(status)])
+    }
+
+    fn shell_create_default_extract_icon(iid_va: u64, out_va: u64) -> win32_winstorage_a.HostI32Result {
+        match ws_call_export("shell32.dll", "SHCreateDefaultExtractIcon", [iid_va, out_va]) {
+            .Some(hr_u) => .Handled(ws_i32(hr_u))
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_get_temporary_property_for_item(item: u64, key_va: u64, pv_va: u64) -> win32_winstorage_a.HostI32Result {
+        match ws_call_export("shell32.dll", "SHGetTemporaryPropertyForItem", [item, key_va, pv_va]) {
+            .Some(hr_u) => .Handled(ws_i32(hr_u))
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_set_user_location(csidl: Option<u8>, guid_str: Option<str>, token: u64, val: str, _dont_unexpand: bool) -> win32_winstorage_a.HostI32Result {
+        let vva = ws_stage_u16z(val)
+        if vva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(vva)
+        if guid_str is .Some(gs) {
+            let gsva = ws_stage_u16z(gs)
+            let gva = ws_scratch_alloc(16u64)
+            defer { ws_scratch_free(gsva); ws_scratch_free(gva) }
+            if gsva == 0u64 || gva == 0u64 { return .Unavailable }
+            if ws_call_export("ole32.dll", "CLSIDFromString", [gsva, gva]) is .Some(phr) {
+                if ws_i32(phr) < 0i32 { return .Handled(ws_i32(phr)) }
+                return match ws_call_export("shell32.dll", "SHSetKnownFolderPath", [gva, 0u64, token, vva]) {
+                    .Some(hr_u) => .Handled(ws_i32(hr_u))
+                    .None => .Unavailable
+                }
+            }
+            return .Unavailable
+        }
+        if csidl is .Some(c) {
+            return match ws_call_export("shell32.dll", "SHSetFolderPathW", [c.to_u64(), token, 0u64, vva]) {
+                .Some(hr_u) => .Handled(ws_i32(hr_u))
+                .None => .Unavailable
+            }
+        }
+        .Unavailable
+    }
+
+    fn shell_child_ui_object(folder: u64, child_pidl_va: u64, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        let iva = ws_stage_guid(iid)
+        let sc = ws_scratch_alloc(16u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(sc) }
+        if iva == 0u64 || sc == 0u64 { return .Unavailable }
+        ws_wr_u64(sc, child_pidl_va)
+        ws_wr_u64(sc + 8u64, 0u64)
+        match ws_call_com_slot(folder, 10u64, [0u64, 1u64, sc, iva, 0u64, sc + 8u64]) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(sc + 8u64) }
+            .None => .Unavailable
+        }
+    }
+
+    fn shell_str_ret_to_buf(strret_va: u64, pidl_va: u64) -> win32_winstorage_a.HostStrResult {
+        let bva = ws_scratch_alloc(8192u64)
+        if bva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(bva)
+        let .Some(hr_u) = ws_call_export("shlwapi.dll", "StrRetToBufW", [strret_va, pidl_va, bva, 4096u64]) else { return .Unavailable }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 { .Err(hr) } else { .Ok(ws_read_wstr(bva, 4096u64)) }
+    }
+
+    fn shell_path_create_from_url(url: str) -> win32_winstorage_a.HostStrResult {
+        let uva = ws_stage_u16z(url)
+        let bva = ws_scratch_alloc(8200u64)
+        defer { ws_scratch_free(uva); ws_scratch_free(bva) }
+        if uva == 0u64 || bva == 0u64 { return .Unavailable }
+        ws_wr_u32(bva + 8192u64, 4096u32)
+        let .Some(hr_u) = ws_call_export("shlwapi.dll", "PathCreateFromUrlW", [uva, bva, bva + 8192u64, 0u64]) else { return .Unavailable }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 { .Err(hr) } else { .Ok(ws_read_wstr(bva, 4096u64)) }
+    }
+
+    fn shell_path_combine(dir: Option<Vec<u16>>, name: Vec<u16>) -> Option<Vec<u16>> {
+        let dva = match dir { .Some(d) => ws_stage_u16z_units(d.view_of()), .None => 0u64 }
+        let nva = ws_stage_u16z_units(name.view_of())
+        let ova = ws_scratch_alloc(1024u64)
+        defer { ws_scratch_free(dva); ws_scratch_free(nva); ws_scratch_free(ova) }
+        if nva == 0u64 || ova == 0u64 { return .None }
+        if (ws_call_export("shlwapi.dll", "PathCombineW", [ova, dva, nva]) ?? 0u64) == 0u64 { return .None }
+        .Some(ws_read_u16z(ova, 512u64))
+    }
+
+    fn shell_path_file_exists(path_units: [u16]) -> bool {
+        ws_get_file_attrs_u16(path_units).is_ok()
+    }
+
+    fn shell_version_string(exe_path: str, field: str) -> Option<str> {
+        let pva = ws_stage_u16z(exe_path)
+        let hva = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(pva); ws_scratch_free(hva) }
+        if pva == 0u64 || hva == 0u64 { return .None }
+        ws_wr_u32(hva, 0u32)
+        let sz = ws_u32(ws_call_export("version.dll", "GetFileVersionInfoSizeW", [pva, hva]) ?? 0u64).to_u64()
+        if sz == 0u64 || sz > 4_194_304u64 { return .None }
+        let bva = ws_scratch_alloc(sz)
+        let qva = ws_stage_u16z("\\StringFileInfo\\040904B0\\$field")
+        let ova = ws_scratch_alloc(16u64)
+        defer { ws_scratch_free(bva); ws_scratch_free(qva); ws_scratch_free(ova) }
+        if bva == 0u64 || qva == 0u64 || ova == 0u64 { return .None }
+        if ws_u32(ws_call_export("version.dll", "GetFileVersionInfoW", [pva, 0u64, sz, bva]) ?? 0u64) == 0u32 { return .None }
+        if ws_u32(ws_call_export("version.dll", "VerQueryValueW", [bva, qva, ova, ova + 8u64]) ?? 0u64) == 0u32 { return .None }
+        let ptr = ws_rd_u64(ova)
+        let len = ws_rd_u32(ova + 8u64).to_u64()
+        if ptr == 0u64 || len == 0u64 { .None } else { .Some(ws_read_wstr(ptr, std.num.min(len, 1024u64))) }
+    }
+
+    fn shlwapi_assoc_create(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        let cva = ws_stage_guid(clsid)
+        if cva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(cva)
+        wsa_export_iid_ptr("shlwapi.dll", "AssocCreate", [cva], iid)
+    }
+
+    fn shlwapi_path_parse_icon_location(val: str) -> Option<win32_winstorage_a.IconLocationResult> {
+        let bva = ws_stage_u16z(val)
+        if bva == 0u64 { return .None }
+        defer ws_scratch_free(bva)
+        let .Some(idx_u) = ws_call_export("shlwapi.dll", "PathParseIconLocationW", [bva]) else { return .None }
+        .Some(win32_winstorage_a.IconLocationResult { path: ws_read_wstr(bva, 4096u64), index: ws_i32(idx_u) })
+    }
+
+    fn shlwapi_load_indirect_string(val: str) -> Option<str> { ws_load_indirect_str(val, 4096u64).ok() }
+
+    fn shlwapi_create_mem_stream(bytes: [u8]) -> win32_winstorage_a.HostPtrResult {
+        let bva = ws_stage_bytes(bytes)
+        if bva == 0u64 { return .Unavailable }
+        defer ws_scratch_free(bva)
+        match ws_call_export("shlwapi.dll", "SHCreateMemStream", [bva, bytes.len()]) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn shcore_get_policy_string(_polid: port_bytes.Guid) -> win32_winstorage_a.HostUnitsResult { .Unavailable }
+
+    fn xmllite_create_reader(iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
+        let iva = ws_stage_guid(iid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return .Unavailable }
+        ws_wr_u64(ova, 0u64)
+        match ws_call_export("xmllite.dll", "CreateXmlReader", [iva, ova, 0u64]) {
+            .Some(hr_u) => .Handled { hr: ws_i32(hr_u), ptr: ws_rd_u64(ova) }
+            .None => .Unavailable
+        }
+    }
+
+    fn ole32_create_memory_stream(bytes: [u8]) -> win32_winstorage_a.HostPtrResult {
+        let .Some(hmem) = ws_local_alloc(0x42u32, bytes.len()) else { return .Unavailable }
+        if hmem == 0u64 { return .Handled(0u64) }
+        if !bytes.is_empty() {
+            let lreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK)
+            lreq.a0 = hmem
+            let lrep = port_wave_abi.WaveHostRep.zero()
+            if port_wave_abi.host_call(mut lreq, mut lrep) == port_wave_abi.WAVE_HOST_OK && lrep.r0 != 0u64 {
+                let _ = (try port_guest_mem.write_from(lrep.r0, bytes)).is_ok()
+                let ureq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK)
+                ureq.subop = 1u64
+                ureq.a0 = hmem
+                let urep = port_wave_abi.WaveHostRep.zero()
+                let _ = port_wave_abi.host_call(mut ureq, mut urep)
+            }
+        }
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { let _ = ws_local_free(hmem); return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 0u64, [hmem, 1u64, ova]) {
+            .Some(hr_u) => if ws_i32(hr_u) >= 0i32 { .Handled(ws_rd_u64(ova)) } else { let _ = ws_local_free(hmem); .Handled(0u64) }
+            .None => { let _ = ws_local_free(hmem); .Unavailable }
+        }
+    }
+
+    // Guest registry
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> win32_winstorage_a.HostU32U64Result {
+        match ws_reg_open(root, subkey, access) {
+            .Ok(handle) => .Handled { status: 0u32, handle }
+            .Err(status) => if status == WS_ERR_NOT_SUPPORTED { .Unavailable } else { .Handled { status, handle: 0u64 } }
+        }
+    }
+
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> win32_winstorage_a.HostU32U64Result {
+        let u = ws_str_to_units(subkey)
+        match ws_reg_create_u16(root, u.view_of(), access) {
+            .Ok(handle) => .Handled { status: 0u32, handle }
+            .Err(status) => if status == WS_ERR_NOT_SUPPORTED { .Unavailable } else { .Handled { status, handle: 0u64 } }
+        }
+    }
+
+    fn reg_close_key(hkey: u64) -> u32 { ws_reg_close(hkey) }
+
+    fn reg_query_value(hkey: u64, name: str) -> win32_winstorage_a.HostRegValueResult {
+        let u = ws_str_to_units(name)
+        match ws_reg_query_u16(hkey, !name.is_empty(), u.view_of(), 262_144u64) {
+            .Ok((ty, bytes)) => .Ok(win32_winstorage_a.RegValueData { ty, bytes: move bytes })
+            .Err(e) => if e == WS_ERR_NOT_SUPPORTED { .Unavailable } else { .Err(e) }
+        }
+    }
+
+    fn reg_set_value(hkey: u64, name: str, ty: u32, bytes: [u8]) -> u32 {
+        let u = ws_str_to_units(name)
+        ws_reg_set_u16(hkey, u.view_of(), ty, bytes)
+    }
+
+    fn reg_enum_subkeys(hkey: u64, limit: u64) -> win32_winstorage_a.HostRegNamesResult {
+        let out: Vec<str> = []
+        let cap = std.num.min(limit, 8192u64)
+        for idx in 0u64..cap {
+            match ws_reg_enum_key_u16(hkey, idx.to_u32()) {
+                .Ok(u) => out.push(ws_units_to_str(u.view_of()))
+                .Err(e) => if e == WS_ERR_NO_MORE_ITEMS { break } else if e == WS_ERR_NOT_SUPPORTED { return .Unavailable } else { return .Err(e) }
+            }
+        }
+        .Ok(move out)
+    }
+
+    fn reg_enum_values(hkey: u64, limit: u64) -> win32_winstorage_a.HostRegNamesResult {
+        let out: Vec<str> = []
+        let cap = std.num.min(limit, 8192u64)
+        for idx in 0u64..cap {
+            match ws_reg_enum_val_name_u16(hkey, idx.to_u32()) {
+                .Ok(nu) => out.push(ws_units_to_str(nu.view_of()))
+                .Err(e) => if e == WS_ERR_NO_MORE_ITEMS { break } else if e == WS_ERR_NOT_SUPPORTED { return .Unavailable } else { return .Err(e) }
+            }
+        }
+        .Ok(move out)
+    }
+
+    fn reg_delete_tree(hkey: u64, subkey: str) -> u32 { ws_reg_delete_tree(hkey, .Some(subkey.clone())) }
+
+    // Guest tokens & handles
+    fn token_check_membership(token: u64, sid_bytes: [u8]) -> win32_winstorage_a.HostBoolResult {
+        let sva = ws_stage_bytes(sid_bytes)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(sva); ws_scratch_free(ova) }
+        if sva == 0u64 || ova == 0u64 { return .Unavailable }
+        ws_wr_u32(ova, 0u32)
+        let .Some(ok_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, [token, sva, ova]) else { return .Unavailable }
+        if ws_u32(ok_u) == 0u32 { .Unavailable } else { .Handled(ws_rd_u32(ova) != 0u32) }
+    }
+
+    fn token_open_thread(access: u32, open_as_self: bool) -> win32_winstorage_a.HostU32U64Result {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let ct: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+        let (rc, rep) = ws_call_export_rep("advapi32.dll", "OpenThreadToken", [ct, access.to_u64(), if open_as_self { 1u64 } else { 0u64 }, ova])
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        if ws_u32(rep.r0) != 0u32 { .Handled { status: 0u32, handle: ws_rd_u64(ova) } } else { .Handled { status: rep.win32_err, handle: 0u64 } }
+    }
+
+    fn token_open_process(process: u64, access: u32) -> win32_winstorage_a.HostU32U64Result {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Unavailable }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, [process, access.to_u64(), ova])
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        if ws_u32(rep.r0) != 0u32 { .Handled { status: 0u32, handle: ws_rd_u64(ova) } } else { .Handled { status: rep.win32_err, handle: 0u64 } }
+    }
+
+    fn token_query_u32(token: u64, class: u32) -> win32_winstorage_a.HostU32Result {
+        let sc = ws_scratch_alloc(16u64)
+        if sc == 0u64 { return .Unavailable }
+        defer ws_scratch_free(sc)
+        ws_wr_u32(sc, 0u32)
+        ws_wr_u32(sc + 8u64, 0u32)
+        let .Some(ok_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, [token, class.to_u64(), sc, 4u64, sc + 8u64]) else { return .Unavailable }
+        if ws_u32(ok_u) != 0u32 { .Handled(ws_rd_u32(sc)) } else { .Unavailable }
+    }
+
+    fn token_query_integrity_rid(token: u64) -> win32_winstorage_a.HostU32Result {
+        let sc = ws_scratch_alloc(256u64)
+        if sc == 0u64 { return .Unavailable }
+        defer ws_scratch_free(sc)
+        let .Some(ok_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, [token, 25u64, sc, 248u64, sc + 248u64]) else { return .Unavailable }
+        if ws_u32(ok_u) == 0u32 { return .Unavailable }
+        let sid = ws_rd_u64(sc)
+        if sid == 0u64 { return .Unavailable }
+        let cnt = ws_rd_u8(sid + 1u64).to_u64()
+        if cnt == 0u64 { return .Unavailable }
+        .Handled(ws_rd_u32(sid + 8u64 + (cnt - 1u64) * 4u64))
+    }
+
+    fn token_query_user_sid(token: u64) -> win32_winstorage_a.HostStrResult {
+        let sc = ws_scratch_alloc(256u64)
+        if sc == 0u64 { return .Unavailable }
+        defer ws_scratch_free(sc)
+        if ws_fwd_u64(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, [token, 1u64, sc, 248u64, sc + 248u64]) is .Some(ok_u) {
+            if ws_u32(ok_u) != 0u32 {
+                let sid = ws_rd_u64(sc)
+                if sid != 0u64 {
+                    let slen = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 4u64, [sid]) ?? 0u64).to_u64()
+                    if slen > 0u64 && slen <= 128u64 {
+                        let sb = ws_read_bytes(sid, slen)
+                        if ws_sid_to_string_w(sb.view_of()) is .Ok(su) {
+                            return .Ok(ws_units_to_str(su.view_of()))
+                        }
+                    }
+                }
+            }
+        }
+        let empty: [u8; 0] = []
+        if ws_call_buf_bytes(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 4u64, 0u64, empty) is .Some(def_sid) {
+            if ws_sid_to_string_w(def_sid.view_of()) is .Ok(su) {
+                return .Ok(ws_units_to_str(su.view_of()))
+            }
+        }
+        .Unavailable
+    }
+
+    fn handle_close(handle: u64) -> bool { ws_close_handle(handle) }
+
+    fn process_is_self(handle: u64) -> bool {
+        if handle == WS_INVALID_HANDLE { return true }
+        let (pid, _) = ws_pid_tid()
+        if pid == 0u32 { return false }
+        ws_u32(ws_call_export("kernel32.dll", "GetProcessId", [handle]) ?? 0u64) == pid
+    }
+
+    // Guest VFS, path & staging
+    fn vfs_normalize(path: str) -> Option<str> { ws_vfs_normalize(path) }
+
+    fn vfs_is_removable(path: str) -> bool {
+        match ws_drive_root_of(path) {
+            .Some(r) => ws_drive_type(r) == 2u32
+            .None => false
+        }
+    }
+
+    fn vfs_is_unc(path: str) -> bool { path.starts_with("\\\\") || path.starts_with("//") }
+    fn vfs_is_device_name(name: str) -> bool { ws_is_device_name(name) }
+
+    fn vfs_metadata(path: str) -> win32_winstorage_a.HostVfsMetaResult {
+        match ws_get_file_attrs_ex(path) {
+            .Ok((at, cft, wft, _)) => .Ok(win32_winstorage_a.VfsMeta {
+                exists: true
+                is_dir: (at & WS_ATTR_DIR) != 0u32
+                is_file: (at & WS_ATTR_DIR) == 0u32
+                is_symlink: (at & WS_ATTR_REPARSE) != 0u32
+                created_filetime: cft.cast_signed()
+                write_filetime: wft
+            })
+            .Err(e) => if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND {
+                .Ok(win32_winstorage_a.VfsMeta {
+                    exists: false, is_dir: false, is_file: false, is_symlink: false,
+                    created_filetime: 0i64, write_filetime: 0u64,
+                })
+            } else if e == WS_ERR_CALL_NOT_IMPL {
+                .Unavailable
+            } else {
+                .Err(e)
+            }
+        }
+    }
+
+    fn vfs_create_file(path: str, truncate: bool) -> win32_winstorage_a.HostU32Result {
+        let disp = if truncate { WS_CREATE_ALWAYS } else { WS_OPEN_ALWAYS }
+        match ws_create_file(path, WS_GENERIC_WRITE, WS_SHARE_ALL, disp, WS_ATTR_NORMAL.to_u64()) {
+            .Ok(fh) => { let _ = ws_close_handle(fh); .Handled(0u32) }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(e) }
+        }
+    }
+
+    fn vfs_create_dir_all(path: str) -> win32_winstorage_a.HostU32Result {
+        let rc = ws_create_dir_all(path)
+        if rc == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(rc) }
+    }
+
+    fn vfs_read_file(path: str, max_bytes: u64) -> win32_winstorage_a.HostBytesResult {
+        match ws_read_file_all(path, max_bytes) {
+            .Ok(b) => .Ok(move b)
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Err(e) }
+        }
+    }
+
+    fn vfs_check_host_readable(path: str) -> win32_winstorage_a.HostI32Result {
+        if ws_vfs_resolve(path).is_none() { return .Handled(ws_hr_from_win32(WS_ERR_PATH_NOT_FOUND)) }
+        match ws_get_file_attrs(path) {
+            .Ok(_) => .Handled(0i32)
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Handled(ws_hr_from_win32(e)) }
+        }
+    }
+
+    fn vfs_search_path(name: str) -> Option<str> {
+        let nva = ws_stage_u16z(name)
+        let bva = ws_scratch_alloc(8192u64)
+        defer { ws_scratch_free(nva); ws_scratch_free(bva) }
+        if nva == 0u64 || bva == 0u64 { return .None }
+        let n = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 6u64, [0u64, nva, 0u64, 4096u64, bva, 0u64]) ?? 0u64)
+        if n == 0u32 || n >= 4096u32 { .None } else { .Some(ws_read_wstr(bva, 4096u64)) }
+    }
+
+    fn vfs_expand_env(val: Vec<u16>) -> Option<Vec<u16>> { ws_expand_env_u16(val.view_of()) }
+
+    // Symlink-free `openat`/`O_NOFOLLOW` staging has no `WaveHost` v2 primitive; fail closed.
+    fn vfs_verify_no_dir_symlinks(_dir: str, _writable_target: bool) -> win32_winstorage_a.HostU32Result { .Unavailable }
+    fn vfs_ensure_trusted_dir_chain(_dir: str) -> win32_winstorage_a.HostU32Result { .Unavailable }
+
+    fn vfs_find_files(pattern: str, limit: u64) -> win32_winstorage_a.HostFindResult {
+        match ws_find_files(pattern, limit) {
+            .Ok(rows) => {
+                let out: Vec<win32_winstorage_a.VfsFindEntry> = Vec.with_capacity(rows.len())
+                for i in 0u64..rows.len() {
+                    let nu: Vec<u16> = Vec.with_capacity(rows[i].0.len())
+                    for j in 0u64..rows[i].0.len() { nu.push(rows[i].0[j]) }
+                    out.push(win32_winstorage_a.VfsFindEntry { name_units: move nu, attrs: rows[i].1 })
+                }
+                .Ok(move out)
+            }
+            .Err(e) => if e == WS_ERR_CALL_NOT_IMPL { .Unavailable } else { .Err(e) }
+        }
+    }
+
+    fn vfs_stage_exists(_path: str) -> win32_winstorage_a.HostU32Result { .Unavailable }
+    fn vfs_stage_read_and_mtime(_path: str, _max_bytes: u64) -> win32_winstorage_a.HostStagedReadResult { .Unavailable }
+    fn vfs_stage_install(_path: str, _bytes: [u8]) -> win32_winstorage_a.HostStagedInstallResult { .Unavailable }
+    fn vfs_stage_remove(_path: str) -> u32 { WS_ERR_NOT_SUPPORTED }
+
+    // Modal error dialog
+    fn dialog_validate_owner(hwnd: u64) -> u32 { ws_validate_owner(hwnd) }
+
+    fn dialog_owner_title(hwnd: u64, max_cch: u64) -> str {
+        if hwnd == 0u64 || max_cch == 0u64 { return "" }
+        let cap = std.num.min(max_cch, 4096u64)
+        let bva = ws_scratch_alloc(cap * 2u64)
+        if bva == 0u64 { return "" }
+        defer ws_scratch_free(bva)
+        let n = ws_i32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 7u64, [hwnd, bva, cap]) ?? 0u64)
+        if n <= 0i32 { "" } else { ws_read_wstr(bva, cap) }
+    }
+
+    fn dialog_format_system_error(err_code: u32, param_units: Option<Vec<u16>>) -> Option<Vec<u16>> {
+        match param_units {
+            .Some(u) => ws_format_system_msg(err_code, true, u.view_of())
+            .None => ws_format_system_msg(err_code, false, [])
+        }
+    }
+
+    fn dialog_load_shell32_string(res_id: u32, max_cch: u64) -> Option<Vec<u16>> {
+        let cap = std.num.min(if max_cch == 0u64 { 256u64 } else { max_cch }, 4096u64)
+        let nva = ws_stage_u16z("shell32.dll")
+        let bva = ws_scratch_alloc(cap * 2u64)
+        defer { ws_scratch_free(nva); ws_scratch_free(bva) }
+        if nva == 0u64 || bva == 0u64 { return .None }
+        let hmod = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, [nva, 0u64, 2u64]) ?? 0u64
+        if hmod == 0u64 { return .None }
+        defer { let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, [hmod]) }
+        let n = ws_i32(ws_call_export("user32.dll", "LoadStringW", [hmod, res_id.to_u64(), bva, cap]) ?? 0u64)
+        if n <= 0i32 { .None } else { .Some(ws_read_u16_n(bva, std.num.min(n.to_u64(), cap))) }
+    }
+
+    fn dialog_present_modal(
+        owner: u64, caption: str, body: str, style: u32, _template: [u8], _default_button: i32, _icon: u32,
+    ) -> win32_winstorage_a.HostI32Result {
+        let ireq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
+        let irep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut ireq, mut irep) != port_wave_abi.WAVE_HOST_OK || irep.r0 == 0u64 {
+            return .Unavailable
+        }
+        let bva = ws_stage_u16z(body)
+        let cva = ws_stage_u16z(caption)
+        defer { ws_scratch_free(bva); ws_scratch_free(cva) }
+        if bva == 0u64 || cva == 0u64 { return .Unavailable }
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 2u64, [owner, bva, cva, style.to_u64()]) {
+            .Some(v) => .Handled(ws_i32(v))
+            .None => .Unavailable
+        }
+    }
+}

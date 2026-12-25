@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layer for `win32_winstorage_e` (`0x76`).
+namespace win32_shard_winstor
+
+priv const WSE_TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFFu32
+priv const WSE_HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x02u32
+priv const WSE_DUPLICATE_SAME_ACCESS: u64 = 0x02u64
+priv const WSE_FILE_READ_ATTRIBUTES: u64 = 0x80u64
+priv const WSE_FILE_FLAG_BACKUP_SEMANTICS: u64 = 0x0200_0000u64
+priv const WSE_SSF_SHOWEXTENSIONS: u64 = 0x02u64
+priv const WSE_SHARD_PATHW: u64 = 0x03u64
+priv const WSE_CSTR_EQUAL: i32 = 2i32
+
+priv fn wse_ordinal_eq_ci(a: [u16], b: [u16]) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ava = ws_stage_u16z_units(a)
+    let bva = ws_stage_u16z_units(b)
+    defer { ws_scratch_free(ava); ws_scratch_free(bva) }
+    if ava == 0u64 || bva == 0u64 { return false }
+    let args: [u64; 5] = [ava, a.len(), bva, b.len(), 1u64]
+    match ws_fwd_u64(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 2u64, args) {
+        .Some(v) => ws_i32(v) == WSE_CSTR_EQUAL
+        .None => std.text.eq_ignore_ascii_case(ws_units_to_str(a), ws_units_to_str(b))
+    }
+}
+
+priv layer WaveWinStorageEHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_winstorage_e.WinStorageEHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // Memory probing, executable checks & guest Win64 callback dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+        ws_probe(addr, len, write)
+    }
+
+    fn is_callable(fn_va: u64) -> bool { ws_is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ws_call_guest(fn_va, args) }
+
+    // CoTaskMem allocator interop
+    fn co_task_mem_alloc(bytes: u64) -> win32_winstorage_e.HostPtrResult {
+        match ws_cotask_alloc(bytes) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> {
+        // WAVE_OP_COTASKMEM_FREE (0x0308) does not expose owns/extent queries.
+        .None
+    }
+
+    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+
+    // Guest Win32 TLS
+    fn tls_alloc() -> u32 {
+        let empty: [u64; 0] = []
+        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 0u64, empty) ?? WSE_TLS_OUT_OF_INDEXES.to_u64())
+    }
+
+    fn tls_free(slot: u32) -> bool {
+        let a: [u64; 1] = [slot.to_u64()]
+        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 1u64, a) ?? 0u64) != 0u32
+    }
+
+    fn tls_get_value(slot: u32) -> Result<u64, u32> {
+        ws_set_last_error(0u32)
+        let a: [u64; 1] = [slot.to_u64()]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 2u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WS_ERR_INVALID_PARAM) }
+        if rep.r0 == 0u64 && rep.win32_err != 0u32 { .Err(rep.win32_err) } else { .Ok(rep.r0) }
+    }
+
+    fn tls_set_value(slot: u32, val: u64) -> Result<(), u32> {
+        let a: [u64; 2] = [slot.to_u64(), val]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 3u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WS_ERR_INVALID_PARAM) }
+        if ws_u32(rep.r0) == 0u32 {
+            .Err(if rep.win32_err == 0u32 { WS_ERR_INVALID_PARAM } else { rep.win32_err })
+        } else {
+            .Ok(())
+        }
+    }
+
+    // Process, kernel handle, event & file-mapping helpers
+    fn get_current_process() -> u64 {
+        let empty: [u64; 0] = []
+        ws_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 5u64, empty) ?? 0u64
+    }
+
+    fn get_current_process_id() -> u32 {
+        let (pid, _) = ws_pid_tid()
+        pid
+    }
+
+    fn is_wow64_process2(proc_handle: u64) -> Option<(u16, u16)> {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .None }
+        defer ws_scratch_free(ova)
+        ws_wr_u16(ova, 0u16)
+        ws_wr_u16(ova + 2u64, 0u16)
+        let a: [u64; 3] = [proc_handle, ova, ova + 2u64]
+        let .Some(ok_u) = ws_call_export("kernel32.dll", "IsWow64Process2", a) else { return .None }
+        if ws_u32(ok_u) == 0u32 { .None } else { .Some((ws_rd_u16(ova), ws_rd_u16(ova + 2u64))) }
+    }
+
+    fn is_handle_protected(handle: u64) -> bool {
+        let fva = ws_scratch_alloc(8u64)
+        if fva == 0u64 { return true }
+        defer ws_scratch_free(fva)
+        ws_wr_u32(fva, 0u32)
+        let a: [u64; 2] = [handle, fva]
+        let .Some(ok_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 0u64, a) else { return true }
+        if ws_u32(ok_u) == 0u32 { false } else { (ws_rd_u32(fva) & WSE_HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0u32 }
+    }
+
+    fn handle_identity(handle: u64) -> Option<u64> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO)
+        req.subop = 3u64
+        req.a0 = handle
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            .Some(rep.r0)
+        } else {
+            .None
+        }
+    }
+
+    fn duplicate_handle_same_access(handle: u64) -> Option<u64> {
+        let empty: [u64; 0] = []
+        let cur = ws_fwd_u64(port_wave_abi.WAVE_OP_PROCESS_OP, 5u64, empty) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .None }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 7] = [cur, handle, cur, ova, 0u64, 0u64, WSE_DUPLICATE_SAME_ACCESS]
+        let .Some(ok_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a) else { return .None }
+        if ws_u32(ok_u) == 0u32 { .None } else { .Some(ws_rd_u64(ova)) }
+    }
+
+    fn close_handle(handle: u64) { let _ = ws_close_handle(handle) }
+
+    fn create_manual_reset_event(initial_state: bool) -> Option<u64> {
+        let a: [u64; 4] = [0u64, 1u64, if initial_state { 1u64 } else { 0u64 }, 0u64]
+        let .Some(h) = ws_fwd_u64(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) else { return .None }
+        if h == 0u64 { .None } else { .Some(h) }
+    }
+
+    fn set_event(handle: u64) {
+        let a: [u64; 1] = [handle]
+        let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, a)
+    }
+
+    fn reset_event(handle: u64) {
+        let a: [u64; 1] = [handle]
+        let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, a)
+    }
+
+    fn mapping_size(handle: u64) -> Option<u64> {
+        let bva = ws_scratch_alloc(32u64)
+        if bva == 0u64 { return .None }
+        defer ws_scratch_free(bva)
+        ws_wr_u64(bva + 16u64, 0u64)
+        let a: [u64; 5] = [handle, 0u64, bva, 24u64, 0u64]
+        let .Some(st_u) = ws_call_export("ntdll.dll", "NtQuerySection", a) else { return .None }
+        if ws_i32(st_u) < 0i32 { .None } else { .Some(ws_rd_u64(bva + 16u64)) }
+    }
+
+    // shlwapi / shcore shared memory & indirect/registry string helpers
+    fn sh_lock_shared_ex(handle: u64, pid: u32, write: bool) -> u64 {
+        let a: [u64; 3] = [handle, pid.to_u64(), if write { 1u64 } else { 0u64 }]
+        if ws_call_export_ord("shcore.dll", 183u16, a) is .Some(p) { return p }
+        if ws_call_export_ord("shlwapi.dll", 510u16, a) is .Some(p) { return p }
+        ws_call_export("shlwapi.dll", "SHLockSharedEx", a) ?? 0u64
+    }
+
+    fn sh_get_size_shared(ptr: u64) -> u64 {
+        let a: [u64; 1] = [ptr]
+        if ws_call_export_ord("shcore.dll", 185u16, a) is .Some(n) { return n }
+        ws_call_export("shlwapi.dll", "SHGetSizeShared", a) ?? 0u64
+    }
+
+    fn sh_unlock_shared(ptr: u64) {
+        let a: [u64; 1] = [ptr]
+        if ws_call_export("shcore.dll", "SHUnlockShared", a).is_none() {
+            let _ = ws_call_export("shlwapi.dll", "SHUnlockShared", a)
+        }
+    }
+
+    fn sh_free_shared(handle: u64, pid: u32) {
+        let a: [u64; 2] = [handle, pid.to_u64()]
+        if ws_call_export("shcore.dll", "SHFreeShared", a).is_none() {
+            let _ = ws_call_export("shlwapi.dll", "SHFreeShared", a)
+        }
+    }
+
+    fn sh_load_indirect_string(src: str, max_cch: u32) -> Result<str, i32> {
+        ws_load_indirect_str(src, max_cch.to_u64())
+    }
+
+    fn sh_reg_get_bool_us_value(subkey: str, value: str, default_val: bool) -> bool {
+        let sva = ws_stage_u16z(subkey)
+        let vva = ws_stage_u16z(value)
+        defer { ws_scratch_free(sva); ws_scratch_free(vva) }
+        if sva == 0u64 || vva == 0u64 { return default_val }
+        let a: [u64; 5] = [sva, vva, 0u64, 0u64, if default_val { 1u64 } else { 0u64 }]
+        match ws_call_export("shlwapi.dll", "SHRegGetBoolUSValueW", a) {
+            .Some(v) => ws_u32(v) != 0u32
+            .None => default_val
+        }
+    }
+
+    // Guest VFS file & directory helpers
+    fn create_file_read_attrs(path: str) -> Result<u64, u32> {
+        ws_create_file(path, WSE_FILE_READ_ATTRIBUTES, WS_SHARE_ALL, WS_OPEN_EXISTING, WSE_FILE_FLAG_BACKUP_SEMANTICS)
+    }
+
+    fn get_file_info_by_handle(handle: u64) -> Result<[u8; 52], u32> {
+        let bva = ws_scratch_alloc(56u64)
+        if bva == 0u64 { return .Err(WS_ERR_NOT_ENOUGH_MEM) }
+        defer ws_scratch_free(bva)
+        let a: [u64; 2] = [handle, bva]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WS_ERR_INVALID_HANDLE) }
+        if ws_u32(rep.r0) == 0u32 {
+            return .Err(if rep.win32_err == 0u32 { WS_ERR_INVALID_HANDLE } else { rep.win32_err })
+        }
+        let out: [u8; 52] = [0u8; 52]
+        for i in 0u64..52u64 { out[i] = ws_rd_u8(bva + i) }
+        .Ok(out)
+    }
+
+    fn read_dir_exact_match(parent_win: str, leaf: str) -> Result<Option<str>, u32> {
+        let entries = ws_find_files(ws_join_win(parent_win, "*"), 16384u64)?
+        let target = ws_str_to_units(leaf)
+        for i in 0u64..entries.len() {
+            if wse_ordinal_eq_ci(entries[i].0.view_of(), target.view_of()) {
+                return .Ok(.Some(ws_units_to_str(entries[i].0.view_of())))
+            }
+        }
+        .Ok(.None)
+    }
+
+    // Guest registry helpers
+    fn reg_open_key(root: u64, subkey: Option<str>, sam: u32) -> Result<u64, u32> {
+        match subkey {
+            .Some(s) => ws_reg_open(root, s, sam)
+            .None => {
+                let empty: [u16; 0] = []
+                ws_reg_open_u16(root, false, empty, sam)
+            }
+        }
+    }
+
+    fn reg_create_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> {
+        let u = ws_str_to_units(subkey)
+        ws_reg_create_u16(root, u.view_of(), sam)
+    }
+
+    fn reg_close_key(hkey: u64) { let _ = ws_reg_close(hkey) }
+
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> {
+        match name {
+            .Some(n) => {
+                let u = ws_str_to_units(n)
+                ws_reg_query_u16(hkey, true, u.view_of(), 262_144u64)
+            }
+            .None => {
+                let empty: [u16; 0] = []
+                ws_reg_query_u16(hkey, false, empty, 262_144u64)
+            }
+        }
+    }
+
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        let u = ws_str_to_units(name)
+        ws_reg_set_u16(hkey, u.view_of(), reg_type, data)
+    }
+
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        let nva = if name.is_empty() { 0u64 } else { ws_stage_u16z(name) }
+        if !name.is_empty() && nva == 0u64 { return WS_ERR_NOT_ENOUGH_MEM }
+        defer ws_scratch_free(nva)
+        let a: [u64; 2] = [hkey, nva]
+        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_REG_DELETE_VALUE, 0u64, a) ?? WS_ERR_NOT_SUPPORTED.to_u64())
+    }
+
+    fn reg_delete_tree(root: u64, subkey: str) -> u32 {
+        ws_reg_delete_tree(root, if subkey.is_empty() { .None } else { .Some(subkey.clone()) })
+    }
+
+    fn reg_enum_subkeys(hkey: u64, limit: u64) -> Vec<str> {
+        let out: Vec<str> = []
+        let cap = std.num.min(limit, 8192u64)
+        for i in 0u64..cap {
+            match ws_reg_enum_key_u16(hkey, i.to_u32()) {
+                .Ok(u) => out.push(ws_units_to_str(u.view_of()))
+                .Err(_) => break
+            }
+        }
+        move out
+    }
+
+    fn reg_enum_values(hkey: u64, limit: u64) -> Vec<win32_winstorage_e.RegEnumValueEntry> {
+        let out: Vec<win32_winstorage_e.RegEnumValueEntry> = []
+        let cap = std.num.min(limit, 8192u64)
+        for i in 0u64..cap {
+            match ws_reg_enum_val_u16(hkey, i.to_u32(), 262_144u64) {
+                .Ok((nu, ty, data)) => out.push(win32_winstorage_e.RegEnumValueEntry {
+                    name: ws_units_to_str(nu.view_of()),
+                    reg_type: ty,
+                    data: move data,
+                })
+                .Err(_) => break
+            }
+        }
+        move out
+    }
+
+    fn reg_migrate_index(
+        _hkey: u64,
+        _old_name: str,
+        _expected_old: [u8],
+        _new_name: str,
+        _new_data: [u8],
+        _moves: [win32_winstorage_e.RegRenamePair],
+        _max_item_bytes: u64,
+        _max_list_bytes: u64,
+    ) -> u32 {
+        // WaveHost v2 does not expose an atomic multi-value registry CAS migration op.
+        WS_ERR_CALL_NOT_IMPL
+    }
+
+    // shell32 & string/PIDL helpers
+    fn sh_get_show_extensions() -> bool {
+        let fva = ws_scratch_alloc(8u64)
+        if fva == 0u64 { return false }
+        defer ws_scratch_free(fva)
+        ws_wr_u32(fva, 0u32)
+        let a: [u64; 2] = [fva, WSE_SSF_SHOWEXTENSIONS]
+        if ws_call_export("shell32.dll", "SHGetSettings", a).is_none() { return false }
+        (ws_rd_u32(fva) & 0x02u32) != 0u32
+    }
+
+    fn sh_get_folder_path_csidl(csidl: i32) -> Result<str, i32> {
+        let bva = ws_scratch_alloc(520u64)
+        if bva == 0u64 { return .Err(WS_E_OUTOFMEMORY) }
+        defer ws_scratch_free(bva)
+        let a: [u64; 5] = [0u64, ws_i32_u64(csidl), 0u64, 0u64, bva]
+        let .Some(hr_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, 9u64, a) else {
+            return .Err(WS_E_NOTIMPL)
+        }
+        let hr = ws_i32(hr_u)
+        if hr < 0i32 { .Err(hr) } else { .Ok(ws_read_wstr(bva, 260u64)) }
+    }
+
+    fn sh_create_item_from_relative_name(
+        parent_va: u64,
+        name_w_va: u64,
+        riid: port_bytes.Guid,
+    ) -> (i32, u64) {
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 5] = [parent_va, name_w_va, 0u64, iva, ova]
+        let .Some(hr_u) = ws_call_export("shell32.dll", "SHCreateItemFromRelativeName", a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn sh_restricted(rest: u32) -> u32 {
+        let a: [u64; 1] = [rest.to_u64()]
+        ws_u32(ws_call_export("shell32.dll", "SHRestricted", a) ?? 0u64)
+    }
+
+    fn sh_add_to_recent_docs_path(path: str) {
+        let pva = ws_stage_u16z(path)
+        if pva == 0u64 { return }
+        defer ws_scratch_free(pva)
+        let a: [u64; 2] = [WSE_SHARD_PATHW, pva]
+        let _ = ws_call_export("shell32.dll", "SHAddToRecentDocs", a)
+    }
+
+    fn il_is_equal(pidl1_va: u64, pidl2_va: u64) -> bool {
+        let a: [u64; 2] = [pidl1_va, pidl2_va]
+        ws_u32(ws_call_export("shell32.dll", "ILIsEqual", a) ?? 0u64) != 0u32
+    }
+
+    fn compare_string_ordinal_ci(a: [u16], b: [u16]) -> Option<i32> {
+        let ava = ws_stage_u16z_units(a)
+        let bva = ws_stage_u16z_units(b)
+        defer { ws_scratch_free(ava); ws_scratch_free(bva) }
+        if ava == 0u64 || bva == 0u64 { return .None }
+        let args: [u64; 5] = [ava, a.len(), bva, b.len(), 1u64]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 2u64, args) {
+            .Some(v) => .Some(ws_i32(v))
+            .None => .None
+        }
+    }
+
+    fn str_cmp_iw(a: [u16], b: [u16]) -> Option<i32> {
+        let ava = ws_stage_u16z_units(a)
+        let bva = ws_stage_u16z_units(b)
+        defer { ws_scratch_free(ava); ws_scratch_free(bva) }
+        if ava == 0u64 || bva == 0u64 { return .None }
+        let args: [u64; 2] = [ava, bva]
+        match ws_call_export("shlwapi.dll", "StrCmpIW", args) {
+            .Some(v) => .Some(ws_i32(v))
+            .None => .None
+        }
+    }
+
+    // ole32 / oleaut32 / combase
+    fn co_create_instance(clsid: port_bytes.Guid, clsctx: u32, riid: port_bytes.Guid) -> (i32, u64) {
+        ws_co_create_raw(
+            clsid.data1, clsid.data2, clsid.data3, clsid.data4, 0u64, clsctx,
+            riid.data1, riid.data2, riid.data3, riid.data4,
+        ) ?? (WS_E_NOTIMPL, 0u64)
+    }
+
+    fn co_create_free_threaded_marshaler(outer_va: u64) -> (i32, u64) {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [outer_va, ova]
+        let .Some(hr_u) = ws_fwd_u64(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 4u64, a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn create_bind_ctx(reserved: u32) -> (i32, u64) {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [reserved.to_u64(), ova]
+        let .Some(hr_u) = ws_call_export("ole32.dll", "CreateBindCtx", a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn ro_get_agile_reference(options: u32, riid: port_bytes.Guid, obj_va: u64) -> (i32, u64) {
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 4] = [options.to_u64(), iva, obj_va, ova]
+        let .Some(hr_u) = ws_call_export("combase.dll", "RoGetAgileReference", a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn prop_variant_clear(pv_va: u64) -> i32 {
+        let a: [u64; 1] = [pv_va]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 5u64, a) {
+            .Some(v) => ws_i32(v)
+            .None => WS_E_NOTIMPL
+        }
+    }
+
+    fn prop_variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> i32 {
+        let a: [u64; 5] = [dst_va, src_va, 0u64, flags.to_u64(), vt.to_u64()]
+        match ws_call_export("propsys.dll", "PropVariantChangeType", a) {
+            .Some(v) => ws_i32(v)
+            .None => WS_E_NOTIMPL
+        }
+    }
+
+    fn variant_clear(var_va: u64) -> i32 {
+        let a: [u64; 1] = [var_va]
+        match ws_fwd_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, a) {
+            .Some(v) => ws_i32(v)
+            .None => WS_E_NOTIMPL
+        }
+    }
+
+    fn sys_alloc_string(text: str) -> u64 {
+        let u = ws_str_to_units(text)
+        ws_bstr_alloc_units(u.view_of()) ?? 0u64
+    }
+
+    fn ole_lock_server(lock: bool) -> i32 {
+        let empty: [u64; 0] = []
+        let sub = if lock { 3u64 } else { 4u64 }
+        if ws_fwd_u64(port_wave_abi.WAVE_OP_CO_CLASS_REG, sub, empty).is_some() { 0i32 } else { WS_E_NOTIMPL }
+    }
+
+    // propsys
+    fn ps_create_memory_property_store(riid: port_bytes.Guid) -> (i32, u64) {
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [iva, ova]
+        let .Some(hr_u) = ws_call_export("propsys.dll", "PSCreateMemoryPropertyStore", a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn ps_create_property_description_list(riid: port_bytes.Guid) -> Option<(i32, u64)> {
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return .Some((WS_E_OUTOFMEMORY, 0u64)) }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [iva, ova]
+        let .Some(hr_u) = ws_call_export("propsys.dll", "PSCreatePropertyDescriptionList", a) else { return .None }
+        .Some((ws_i32(hr_u), ws_rd_u64(ova)))
+    }
+
+    fn ps_get_property_description_list_from_string(
+        proplist: str,
+        riid: port_bytes.Guid,
+    ) -> (i32, u64) {
+        let pva = ws_stage_u16z(proplist)
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(pva); ws_scratch_free(iva); ws_scratch_free(ova) }
+        if pva == 0u64 || iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 3] = [pva, iva, ova]
+        let .Some(hr_u) = ws_call_export("propsys.dll", "PSGetPropertyDescriptionListFromString", a) else {
+            return (WS_E_NOTIMPL, 0u64)
+        }
+        (ws_i32(hr_u), ws_rd_u64(ova))
+    }
+
+    fn ps_get_property_key_from_name(name: str) -> Option<win32_winstorage_e.PropertyKey> {
+        let nva = ws_stage_u16z(name)
+        let kva = ws_scratch_alloc(24u64)
+        defer { ws_scratch_free(nva); ws_scratch_free(kva) }
+        if nva == 0u64 || kva == 0u64 { return .None }
+        let a: [u64; 2] = [nva, kva]
+        let .Some(hr_u) = ws_call_export("propsys.dll", "PSGetPropertyKeyFromName", a) else { return .None }
+        if ws_i32(hr_u) < 0i32 { return .None }
+        .Some(win32_winstorage_e.PropertyKey { fmtid: ws_read_guid(kva), pid: ws_rd_u32(kva + 16u64) })
+    }
+
+    fn ps_get_name_from_property_key(key: win32_winstorage_e.PropertyKey) -> Option<str> {
+        let kva = ws_scratch_alloc(24u64)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(kva); ws_scratch_free(ova) }
+        if kva == 0u64 || ova == 0u64 { return .None }
+        ws_wr_u32(kva, key.fmtid.data1)
+        ws_wr_u16(kva + 4u64, key.fmtid.data2)
+        ws_wr_u16(kva + 6u64, key.fmtid.data3)
+        for i in 0u64..8u64 { ws_wr_u8(kva + 8u64 + i, key.fmtid.data4[i]) }
+        ws_wr_u32(kva + 16u64, key.pid)
+        ws_wr_u64(ova, 0u64)
+        let a: [u64; 2] = [kva, ova]
+        let .Some(hr_u) = ws_call_export("propsys.dll", "PSGetNameFromPropertyKey", a) else { return .None }
+        let sptr = ws_rd_u64(ova)
+        defer { let _ = ws_cotask_free(sptr) }
+        if ws_i32(hr_u) < 0i32 || sptr == 0u64 { .None } else { .Some(ws_read_wstr(sptr, 4096u64)) }
+    }
+
+    // Sibling windows_storage hooks (0x72, 0x73, 0x74)
+    fn determine_folder_destination_parent_app_id(
+        resolver_va: u64,
+        item_va: u64,
+    ) -> Result<str, i32> {
+        let ova = ws_scratch_alloc(8u64)
+        if ova == 0u64 { return .Err(WS_E_OUTOFMEMORY) }
+        defer ws_scratch_free(ova)
+        ws_wr_u64(ova, 0u64)
+        let hr = provide { WaveWinstorageAHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() {
+                            if (try win32_winstorage_a.WinstorageAState.new()) is .Ok(fresh) {
+                                value.push(move fresh)
+                            }
+                        }
+                        let r = if value.is_empty() {
+                            WS_E_OUTOFMEMORY
+                        } else {
+                            win32_winstorage_a.determine_folder_destination_parent_app_id(
+                                mut value[0], resolver_va, item_va, 0u64, ova, 0u64,
+                            )
+                        }
+                        tbl.release<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => WS_E_NOTIMPL
+                }
+            }
+        }
+        let sptr = ws_rd_u64(ova)
+        defer { let _ = ws_cotask_free(sptr) }
+        if hr < 0i32 { .Err(hr) } else { .Ok(ws_read_wstr(sptr, 4096u64)) }
+    }
+
+    fn create_date_group_description(unit: u32, riid: port_bytes.Guid) -> (i32, u64) {
+        let iva = ws_stage_guid(riid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(iva); ws_scratch_free(ova) }
+        if iva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let hr = provide { WaveWinstorageBHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_winstorage_b.WinstorageBState.new()) }
+                        let r = win32_winstorage_b.create_date_group_description(
+                            mut value[0], unit, 0u64, 0u64, iva, ova,
+                        )
+                        tbl.release<Vec<win32_winstorage_b.WinstorageBState>>(SLOT_WINSTORAGE_B, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => WS_E_NOTIMPL
+                }
+            }
+        }
+        (hr, ws_rd_u64(ova))
+    }
+
+    fn get_command_provider_for_folder_type(ftid: port_bytes.Guid) -> (i32, u64) {
+        let gva = ws_stage_guid(ftid)
+        let ova = ws_scratch_alloc(8u64)
+        defer { ws_scratch_free(gva); ws_scratch_free(ova) }
+        if gva == 0u64 || ova == 0u64 { return (WS_E_OUTOFMEMORY, 0u64) }
+        ws_wr_u64(ova, 0u64)
+        let hr = provide { WaveWinStorageCHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_winstorage_c.WinStorageCState>>(SLOT_WINSTORAGE_C) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_winstorage_c.WinStorageCState.new()) }
+                        let r = win32_winstorage_c.get_command_provider_for_folder_type(mut value[0], gva, ova)
+                        tbl.release<Vec<win32_winstorage_c.WinStorageCState>>(SLOT_WINSTORAGE_C, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => WS_E_NOTIMPL
+                }
+            }
+        }
+        (hr, ws_rd_u64(ova))
+    }
+}
