@@ -57,6 +57,7 @@ pub const ICB_DXGI_FORMAT_R16_UINT: u32 = 57u32
 const ICB_DRAW_PARAMS_BYTES: u64 = 1520u64
 const ICB_DISPATCH_PARAMS_BYTES: u64 = 1160u64
 const ICB_MESH_PARAMS_BYTES: u64 = 1176u64
+const ICB_EXPAND_PARAMS_BYTES: u64 = 1104u64
 
 /// Command-buffer pool bucket matching `MTLIndirectCommandType`.
 @derive(Copy, Eq, Hash, Show)
@@ -352,6 +353,24 @@ struct PfIcbPatch {
     uint dst;
     uint dwords;
     uint kind;
+};
+
+struct PfIcbExpandParams {
+    ulong args;
+    ulong count;
+    ulong args_out;
+    ulong tlab_out;
+    ulong tlab_in;
+    ulong pred;
+    uint stride;
+    uint max_count;
+    uint work_offset;
+    uint work_size;
+    uint tlab_size;
+    uint tlab_stride;
+    uint npatch;
+    uint pred_op;
+    PfIcbPatch patches[PF_ICB_PATCHES];
 };
 
 struct PfIcbDrawParams {
@@ -705,6 +724,32 @@ kernel void pf_ei_encode_mesh(
     rc.draw_mesh_threadgroups(uint3(gx, gy, gz), obj_tg, uint3(p.mesh_x, p.mesh_y, p.mesh_z));
 }
 
+kernel void pf_ei_expand_args(
+    constant PfIcbExpandParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i >= p.max_count) return;
+    uint n = pf_chunk_active(p.count, p.max_count, 0u, p.max_count, p.pred, p.pred_op);
+    device const uchar* cmd = pf_ptr<const uchar>(p.args) + ulong(i) * ulong(p.stride);
+    device uint* dst = pf_ptr<uint>(p.args_out + ulong(i) * ulong(p.work_size));
+    uint words = p.work_size >> 2u;
+    if (i < n) {
+        for (uint w = 0u; w < words; ++w) {
+            dst[w] = pf_rd32(cmd, p.work_offset + 4u * w);
+        }
+        if (p.tlab_out != 0ul) {
+            pf_patch_tlab(
+                p.tlab_out, p.tlab_in, 0ul, p.tlab_size, p.tlab_stride,
+                p.npatch, p.patches, cmd, i, i
+            );
+        }
+    } else {
+        for (uint w = 0u; w < words; ++w) {
+            dst[w] = 0u;
+        }
+    }
+}
+
 #undef PF_ICB_VB
 #undef PF_ICB_PATCHES
 "#
@@ -716,6 +761,7 @@ struct IcbKernelCache {
     draw_pso: port_metal4.ComputePipeline
     dispatch_pso: port_metal4.ComputePipeline
     mesh_pso: port_metal4.ComputePipeline
+    expand_pso: port_metal4.ComputePipeline
     arg_table: port_metal4.ArgumentTable
 }
 
@@ -725,12 +771,14 @@ fn IcbKernelCache.empty() -> IcbKernelCache {
         draw_pso: port_metal4.ComputePipeline.null()
         dispatch_pso: port_metal4.ComputePipeline.null()
         mesh_pso: port_metal4.ComputePipeline.null()
+        expand_pso: port_metal4.ComputePipeline.null()
         arg_table: port_metal4.ArgumentTable.null()
     }
 }
 
 fn IcbKernelCache.is_ready(k: IcbKernelCache) -> bool {
-    !k.draw_pso.is_null() && !k.dispatch_pso.is_null() && !k.mesh_pso.is_null() && !k.arg_table.is_null()
+    !k.draw_pso.is_null() && !k.dispatch_pso.is_null() && !k.mesh_pso.is_null()
+        && !k.expand_pso.is_null() && !k.arg_table.is_null()
 }
 
 fn IcbKernelCache.ensure(
@@ -771,6 +819,13 @@ fn IcbKernelCache.ensure(
         )?
     } catch { e => fail err_from_metal(e) }
     errdefer port_metal4.release(mesh_pso.handle())
+    let expand_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_ei_expand_args", opts, "pf-ei-expand-args",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(expand_pso.handle())
     let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
         e => fail err_from_metal(e)
     }
@@ -778,11 +833,13 @@ fn IcbKernelCache.ensure(
     k.draw_pso = draw_pso
     k.dispatch_pso = dispatch_pso
     k.mesh_pso = mesh_pso
+    k.expand_pso = expand_pso
     k.arg_table = tbl
 }
 
 fn IcbKernelCache.destroy(mut k: IcbKernelCache) needs { port_metal4.Metal4Ffi } {
     if !k.arg_table.is_null() { port_metal4.release(k.arg_table.handle()) }
+    if !k.expand_pso.is_null() { port_metal4.release(k.expand_pso.handle()) }
     if !k.mesh_pso.is_null() { port_metal4.release(k.mesh_pso.handle()) }
     if !k.dispatch_pso.is_null() { port_metal4.release(k.dispatch_pso.handle()) }
     if !k.draw_pso.is_null() { port_metal4.release(k.draw_pso.handle()) }
@@ -998,6 +1055,42 @@ fn pack_icb_mesh_params(
     std.bytes.store_u32_le_slice(mut buf, 140u64, a.mesh_tg[2])
     std.bytes.store_u32_le_slice(mut buf, 144u64, a.flags)
     store_icb_patches(mut buf, 152u64, patches)
+    buf
+}
+
+struct IcbExpandArgs {
+    args_va: u64
+    count_va: u64
+    args_out_va: u64
+    tlab_out_va: u64
+    tlab_in_va: u64
+    pred_va: u64
+    stride: u32
+    max_count: u32
+    work_offset: u32
+    work_size: u32
+    tlab_size: u32
+    tlab_stride: u32
+    pred_op: u32
+}
+
+fn pack_icb_expand_params(a: IcbExpandArgs, patches: [IcbPatch]) -> Vec<u8> {
+    let buf = make_zero_vec(ICB_EXPAND_PARAMS_BYTES)
+    std.bytes.store_u64_le_slice(mut buf, 0u64, a.args_va)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, a.count_va)
+    std.bytes.store_u64_le_slice(mut buf, 16u64, a.args_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 24u64, a.tlab_out_va)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, a.tlab_in_va)
+    std.bytes.store_u64_le_slice(mut buf, 40u64, a.pred_va)
+    std.bytes.store_u32_le_slice(mut buf, 48u64, a.stride)
+    std.bytes.store_u32_le_slice(mut buf, 52u64, a.max_count)
+    std.bytes.store_u32_le_slice(mut buf, 56u64, a.work_offset)
+    std.bytes.store_u32_le_slice(mut buf, 60u64, a.work_size)
+    std.bytes.store_u32_le_slice(mut buf, 64u64, a.tlab_size)
+    std.bytes.store_u32_le_slice(mut buf, 68u64, a.tlab_stride)
+    std.bytes.store_u32_le_slice(mut buf, 72u64, patches.len().to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 76u64, a.pred_op)
+    store_icb_patches(mut buf, 80u64, patches)
     buf
 }
 

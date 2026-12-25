@@ -1215,12 +1215,16 @@ pub fn device_create_srv(
         st.cpu_srv_uav_pool.release(slot)
         return S_FALSE
     }
+    let is_struct = info.dim == D3D11_RESOURCE_DIMENSION_BUFFER
+        && (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
     let data = SrvData {
         resource_va: res_va
         d12_res: info.res_id
         is_default_heap: info.is_default_heap
         heap_slot: slot
         desc: stored
+        is_structured: is_struct
+        structure_byte_stride: if is_struct { info.struct_stride } else { 0u32 }
     }
     let .Some((_, va)) = com_alloc_object(mut st, .Srv(data)) else {
         st.cpu_srv_uav_pool.release(slot)
@@ -1337,6 +1341,8 @@ pub fn device_create_uav(
         if !counter_id.is_null() { st.retire_resource(counter_id) }
         return S_FALSE
     }
+    let is_struct = info.dim == D3D11_RESOURCE_DIMENSION_BUFFER
+        && (info.misc_flags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) != 0u32
     let data = UavData {
         resource_va: res_va
         d12_res: info.res_id
@@ -1344,6 +1350,8 @@ pub fn device_create_uav(
         is_default_heap: info.is_default_heap
         heap_slot: slot
         desc: stored
+        is_structured: is_struct
+        structure_byte_stride: if is_struct { info.struct_stride } else { 0u32 }
     }
     let .Some((_, va)) = com_alloc_object(mut st, .Uav(data)) else {
         st.cpu_srv_uav_pool.release(slot)
@@ -1534,12 +1542,26 @@ priv fn counts_from_bindings(bindings: [native_dxbc.Binding]) -> StageCounts {
     c
 }
 
+priv fn clone_bindings(bindings: [native_dxbc.Binding]) -> Vec<native_dxbc.Binding> {
+    let out: Vec<native_dxbc.Binding> = Vec.with_capacity(bindings.len())
+    for i in 0u64..bindings.len() { out.push(bindings[i]) }
+    out
+}
+
+priv fn validate_stage_binding_limits(stage: shader_types.ShaderStage, c: StageCounts) -> bool {
+    let max_uav: u64 = if stage is .Compute | .Fragment { D3D11_UAV_SLOT_COUNT } else { 0u64 }
+    c.cb.to_u64() <= D3D11_CB_SLOT_COUNT
+        && c.srv.to_u64() <= D3D11_SRV_SLOT_COUNT
+        && c.smp.to_u64() <= D3D11_SAMPLER_SLOT_COUNT
+        && c.uav.to_u64() <= max_uav
+}
+
 priv fn validate_linked_register_program(
     bc: [u8],
     stage: shader_types.ShaderStage,
     opts: shader_types.CompileOptions,
     profile: shader_types.Profile,
-) -> Result<StageCounts, d3d12_pipeline.PipelineError> {
+) -> Result<(StageCounts, Vec<native_dxbc.Binding>), d3d12_pipeline.PipelineError> {
     let req = native_dxbc.CompileRequest {
         dxil: bc
         entry_point: .None
@@ -1566,7 +1588,10 @@ priv fn validate_linked_register_program(
         _ => .Err(.InvalidArgument { message: "unexpected linked register shader stage" })
     }
     match vres {
-        .Ok(()) => .Ok(counts_from_bindings(prog.bindings()))
+        .Ok(()) => {
+            let bs = prog.bindings()
+            .Ok((counts_from_bindings(bs), clone_bindings(bs)))
+        }
         .Err(e) => .Err(e)
     }
 }
@@ -1577,14 +1602,14 @@ priv fn validate_linked_shader_with_fallback(
     stage: shader_types.ShaderStage,
     opts: shader_types.CompileOptions,
     unsupported_hr: u32,
-) -> Result<(StageCounts, bool), u32> {
+) -> Result<(StageCounts, bool, Vec<native_dxbc.Binding>), u32> {
     match validate_linked_register_program(bc, stage, opts, .Strict) {
-        .Ok(c) => .Ok((c, false))
+        .Ok((c, bs)) => .Ok((c, false, move bs))
         .Err(e) => {
             let is_unsup = e is .Unsupported { .. } | .NotImplemented { .. }
             if is_unsup && e.message().contains("packed_filter") {
                 match validate_linked_register_program(bc, stage, opts, .DebugFaults) {
-                    .Ok(c2) => .Ok((c2, true))
+                    .Ok((c2, bs2)) => .Ok((c2, true, move bs2))
                     .Err(e2) => {
                         if e2 is .Unsupported { .. } | .NotImplemented { .. } {
                             if unsupported_hr == E_NOTIMPL { st.record_error(E_NOTIMPL) }
@@ -1636,10 +1661,10 @@ priv fn device_create_shader_common(
     if prog.kind != expected_kind { return E_INVALIDARG }
 
     let opts = shader_types.CompileOptions.default()
-    let (counts, needs_compat_filter): (StageCounts, bool) = if expected_stage is .Geometry | .Hull | .Domain {
+    let (counts, needs_compat_filter, bindings): (StageCounts, bool, Vec<native_dxbc.Binding>) = if expected_stage is .Geometry | .Hull | .Domain {
         opts.geometry_tessellation_emulation = true
         match validate_linked_shader_with_fallback(mut st, bc.view_of(), expected_stage, opts, E_NOTIMPL) {
-            .Ok(pair) => pair
+            .Ok(triple) => triple
             .Err(hr) => return hr
         }
     } else {
@@ -1652,7 +1677,7 @@ priv fn device_create_shader_common(
             options: opts.clone()
         }
         match (try native_dxbc.translate_with_profile(req, .Strict, false)) {
-            .Ok(t) => (counts_from_bindings(t.bindings.view_of()), false)
+            .Ok(t) => (counts_from_bindings(t.bindings.view_of()), false, clone_bindings(t.bindings.view_of()))
             .Err(e) => {
                 if e.is_unsupported() && e.message().contains("packed_filter") {
                     let req2 = native_dxbc.CompileRequest {
@@ -1664,7 +1689,7 @@ priv fn device_create_shader_common(
                         options: opts
                     }
                     match (try native_dxbc.translate_with_profile(req2, .DebugFaults, false)) {
-                        .Ok(t2) => (counts_from_bindings(t2.bindings.view_of()), true)
+                        .Ok(t2) => (counts_from_bindings(t2.bindings.view_of()), true, clone_bindings(t2.bindings.view_of()))
                         .Err(e2) => return if e2.is_unsupported() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
                     }
                 } else if expected_stage == .Vertex && e.is_unsupported() && e.message().contains("SV_Position") {
@@ -1673,7 +1698,7 @@ priv fn device_create_shader_common(
                     lopts.geometry_tessellation_emulation = true
                     lopts.stage_in_mode = .SeparateFunction
                     match validate_linked_shader_with_fallback(mut st, bc.view_of(), .Vertex, lopts, DXGI_ERROR_UNSUPPORTED) {
-                        .Ok(pair) => pair
+                        .Ok(triple) => triple
                         .Err(hr) => return hr
                     }
                 } else {
@@ -1682,10 +1707,11 @@ priv fn device_create_shader_common(
             }
         }
     }
+    if !validate_stage_binding_limits(expected_stage, counts) { return E_INVALIDARG }
     if pp_shader_va == 0u64 { return S_FALSE }
 
     let uid = next_uid(mut st)
-    let sdata = ShaderData { uid, stage: expected_stage, bytecode: move bc, counts, needs_compat_filter }
+    let sdata = ShaderData { uid, stage: expected_stage, bytecode: move bc, counts, needs_compat_filter, bindings: move bindings }
     let payload = match expected_stage {
         .Vertex => ComPayload.VertexShader(move sdata)
         .Fragment => ComPayload.PixelShader(move sdata)

@@ -765,9 +765,12 @@ fn rt_compile_state_object_impl(
     let link_desc = StaticLinking.create(linked_fds.view_of(), [])?
     defer link_desc.destroy()
 
-    let pso = match (try create_compute_pipeline_v4(
+    let trace_depth = std.num.max(so.max_trace_recursion_depth, 1u32)
+    let call_depth = std.num.min(trace_depth, 4u32)
+    let max_call_stack_depth = std.num.min(trace_depth + call_depth + 4u32, 64u32)
+    let pso = match (try create_compute_pipeline_v4_with_call_stack_depth(
         comp, [], port_metal4.PipelineSerializer.null(), kfd, .Some(link_desc),
-        port_metal4.ComputePipelineOpts.defaults(), "pf-rt-pso",
+        max_call_stack_depth, port_metal4.ComputePipelineOpts.defaults(), "pf-rt-pso",
     )) {
         .Ok(p) => p
         .Err(e) => {

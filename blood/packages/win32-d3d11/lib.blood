@@ -418,6 +418,9 @@ pub struct D3d11State {
     pub exception_mode: u32
     pub gpu_thread_priority: i32
     pub last_error: u32
+    pub pending_submit_error: u32 = 0u32
+    pub pso_archive_hits: u64 = 0u64
+    pub pso_compiled: u64 = 0u64
     pub not_impl_count: u64
     pub primary_device_va: u64
     pub immediate_ctx_va: u64
@@ -943,6 +946,29 @@ pub fn D3d11State.flush_cmds(
     wait_idle: bool,
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if st.destroyed || st.dev.is_destroyed() || st.rt.is_destroyed() {
+        return
+    }
+    if st.dev.device_removed_reason() != S_OK {
+        st.pending_submit_error = S_OK
+        st.has_pending_cmds = false
+        return
+    }
+    if st.pending_submit_error != S_OK {
+        let reason = st.pending_submit_error
+        st.pending_submit_error = S_OK
+        st.has_pending_cmds = false
+        st.heaps_bound = false
+        st.reset_dirty_cache()
+        if st.cmd_open {
+            let _ = (try st.rt.close_command_list(st.dev, st.cmdlist_id)).is_ok()
+            st.cmd_open = false
+        }
+        let staging_drop = std.mem.replace(mut st.pending_staging, [])
+        for i in 0u64..staging_drop.len() {
+            st.retired_resources.push(RetiredResource { id: staging_drop[i], fence_value: 0u64 })
+        }
+        st.dev.mark_device_removed(reason)
+        st.record_error(reason)
         return
     }
     if !st.has_pending_cmds && st.cmd_open {

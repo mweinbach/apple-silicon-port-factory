@@ -117,6 +117,8 @@ pub struct PipelineStore {
     priv dev: port_metal4.Device
     priv compiler: port_metal4.Compiler
     priv cache: Option<metal_core.pipeline.PipelineCache>
+    priv stage_cache: StageCache
+    priv stage_cache_enabled: bool
     priv root_sigs: Vec<RootSigSlot>
     priv root_sig_by_hash: Map<shader_types.Hash128, u32>
     priv root_sig_free: Vec<u32>
@@ -151,6 +153,8 @@ priv fn make_empty_store(
         dev
         compiler
         cache
+        stage_cache: StageCache.new()
+        stage_cache_enabled: false
         root_sigs: []
         root_sig_by_hash: Map.new()
         root_sig_free: []
@@ -218,6 +222,41 @@ pub fn PipelineStore.mesh_pso_hits(s: PipelineStore) -> u64 { s.mesh_pso_hits }
 pub fn PipelineStore.cache(s: PipelineStore) -> Option<metal_core.pipeline.PipelineCache> { s.cache }
 pub fn PipelineStore.compiler(s: PipelineStore) -> port_metal4.Compiler { s.compiler }
 pub fn PipelineStore.device(s: PipelineStore) -> port_metal4.Device { s.dev }
+pub fn PipelineStore.stage_cache_stats(s: PipelineStore) -> StageCacheStats { s.stage_cache.stats() }
+
+/// Attach an external `metal_core.pipeline.PipelineCache` to an existing
+/// `PipelineStore`, adopting its `MTL4Compiler` (releasing the prior compiler).
+/// The caller retains ownership of `cache` and closes it after `destroy`.
+pub fn PipelineStore.attach_cache(
+    mut s: PipelineStore,
+    cache: metal_core.pipeline.PipelineCache,
+) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    let comp = cache.retain_compiler()
+    if comp.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    port_metal4.release(s.compiler.handle())
+    s.compiler = comp
+    s.cache = .Some(cache)
+}
+
+/// Enable this store's Tier-1 `StageCache` (synced with the process-wide
+/// `set_stage_cache_dirs` configuration) for `create_*_pso_cached`.
+pub fn PipelineStore.enable_stage_cache(mut s: PipelineStore) needs { port_guest_mem.GuestMemSys } {
+    apply_global_stage_cache_config(mut s.stage_cache)
+    s.stage_cache_enabled = true
+}
+
+priv fn restore_stage_cache(
+    mut s: PipelineStore,
+    move sc_box: std.sync.Shared<std.sync.Mutex<StageCache>>,
+) {
+    match std.sync.Shared.try_unwrap_mutex(move sc_box) {
+        .Ok(sc) => { s.stage_cache = move sc }
+        .Err(still_shared) => std.sync.Shared.release_mutex(move still_shared)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Deduplicated `MTLDepthStencilState` cache
@@ -522,14 +561,33 @@ pub fn PipelineStore.create_graphics_pso_cached(
     let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
     match s.cache {
         .Some(c) => {
-            let (pso, outcome, opts, colors) = create_graphics_with_cache_and_opts(s.dev, c, .Some(dss), desc)?
+            let (pso, outcome, opts, colors) = if s.stage_cache_enabled {
+                let sc_box = std.sync.Shared.new_mutex(std.mem.replace(mut s.stage_cache, StageCache.new()))
+                let res = try create_graphics_with_cache_and_stage_opts(s.dev, c, sc_box, .Some(dss), desc)
+                restore_stage_cache(mut s, move sc_box)
+                res?
+            } else {
+                create_graphics_with_cache_and_opts(s.dev, c, .Some(dss), desc)?
+            }
             let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .Some(opts), .Some(move colors))?
             if s.recipe_writer.is_some() {
                 enqueue_pending_recipe(mut s, build_pending_graphics_recipe(desc))
             }
             (id, outcome)
         }
-        .None => {
+        .None => if s.stage_cache_enabled {
+            let sc_box = std.sync.Shared.new_mutex(std.mem.replace(mut s.stage_cache, StageCache.new()))
+            let res = try GraphicsPipeline.create_v2_cached(
+                s.dev, s.compiler, [], port_metal4.PipelineSerializer.null(), sc_box, desc,
+            )
+            restore_stage_cache(mut s, move sc_box)
+            let (pso, _) = res?
+            let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .None, .None)?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_graphics_recipe(desc))
+            }
+            (id, .Compiled)
+        } else {
             let (pso, opts, colors) = create_graphics_with_dss_and_opts(s.dev, s.compiler, .Some(dss), desc)?
             let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .Some(opts), .Some(move colors))?
             if s.recipe_writer.is_some() {
@@ -758,14 +816,33 @@ pub fn PipelineStore.create_compute_pso_cached(
     }
     match s.cache {
         .Some(c) => {
-            let (pso, outcome, opts) = create_compute_with_cache_and_opts(s.dev, c, desc)?
+            let (pso, outcome, opts) = if s.stage_cache_enabled {
+                let sc_box = std.sync.Shared.new_mutex(std.mem.replace(mut s.stage_cache, StageCache.new()))
+                let res = try create_compute_with_cache_and_stage_opts(s.dev, c, sc_box, desc)
+                restore_stage_cache(mut s, move sc_box)
+                res?
+            } else {
+                create_compute_with_cache_and_opts(s.dev, c, desc)?
+            }
             let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .Some(opts))?
             if s.recipe_writer.is_some() {
                 enqueue_pending_recipe(mut s, build_pending_compute_recipe(desc))
             }
             (id, outcome)
         }
-        .None => {
+        .None => if s.stage_cache_enabled {
+            let sc_box = std.sync.Shared.new_mutex(std.mem.replace(mut s.stage_cache, StageCache.new()))
+            let res = try ComputePipeline.create_v2_cached(
+                s.dev, s.compiler, [], port_metal4.PipelineSerializer.null(), sc_box, desc,
+            )
+            restore_stage_cache(mut s, move sc_box)
+            let (pso, _) = res?
+            let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .None)?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_compute_recipe(desc))
+            }
+            (id, .Compiled)
+        } else {
             let (pso, opts) = create_compute_with_opts(s.dev, s.compiler, desc)?
             let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .Some(opts))?
             if s.recipe_writer.is_some() {
@@ -1151,6 +1228,8 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
     }
     s.recipe_writer = .None
     s.owns_recipe_writer = false
+    s.stage_cache.close()
+    s.stage_cache_enabled = false
     port_metal4.release(s.compiler.handle())
     port_metal4.release(s.dev.handle())
     s.compiler = port_metal4.Compiler.null()

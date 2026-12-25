@@ -8791,10 +8791,11 @@ static NSArray<id<MTL4Archive>> *aspf_collect_archives(
 
 // --- v4 PSO creation (MTL4FunctionDescriptor + MTL4StaticLinkingDescriptor + multi-archive) ---
 
-aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
+aspf_mtl_t aspf_mtl4_compute_pso_new_v4_ex(
     aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
     aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc_h, aspf_mtl_t static_linking_opt,
-    const aspf_mtl4_compute_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
+    uint32_t max_call_stack_depth, const aspf_mtl4_compute_pso_opts_t *opts,
+    const char *label, char *err, uint32_t err_cap
 ) {
     if (__builtin_expect(aspf_has_mtl26(), 1)) { ASPF_MTL_AVAIL_PUSH
         if (!aspf_handle_opt_valid(compiler_opt) || !aspf_handle_opt_valid(serializer_opt) ||
@@ -8908,7 +8909,17 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
                     }
                 }
                 if (ready) {
-                    if (compiler != nil) {
+                    MTL4PipelineStageDynamicLinkingDescriptor *dyn_linking = nil;
+                    if (max_call_stack_depth > 0u) {
+                        dyn_linking = [MTL4PipelineStageDynamicLinkingDescriptor new];
+                        if (dyn_linking == nil) {
+                            aspf_write_err_cstr(err, err_cap, "MTL4PipelineStageDynamicLinkingDescriptor allocation failed");
+                            ready = NO;
+                        } else {
+                            dyn_linking.maxCallStackDepth = (NSUInteger)max_call_stack_depth;
+                        }
+                    }
+                    if (ready && compiler != nil) {
                         MTL4CompilerTaskOptions *task_opts = nil;
                         if (arc_arr != nil) {
                             task_opts = [MTL4CompilerTaskOptions new];
@@ -8920,12 +8931,20 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
                             }
                         }
                         if (ready) {
-                            pso = [compiler newComputePipelineStateWithDescriptor:desc compilerTaskOptions:task_opts error:&ns_err];
+                            if (dyn_linking != nil) {
+                                pso = [compiler newComputePipelineStateWithDescriptor:desc dynamicLinkingDescriptor:dyn_linking compilerTaskOptions:task_opts error:&ns_err];
+                            } else {
+                                pso = [compiler newComputePipelineStateWithDescriptor:desc compilerTaskOptions:task_opts error:&ns_err];
+                            }
                         }
-                    } else {
+                    } else if (ready) {
                         for (id<MTL4Archive> a in arc_arr) {
                             NSError *a_err = nil;
-                            pso = [a newComputePipelineStateWithDescriptor:desc error:&a_err];
+                            if (dyn_linking != nil) {
+                                pso = [a newComputePipelineStateWithDescriptor:desc dynamicLinkingDescriptor:dyn_linking error:&a_err];
+                            } else {
+                                pso = [a newComputePipelineStateWithDescriptor:desc error:&a_err];
+                            }
                             if (pso != nil) {
                                 break;
                             }
@@ -8947,6 +8966,17 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
     ASPF_MTL_AVAIL_POP }
     aspf_write_err_cstr(err, err_cap, "Metal 4 requires macOS 26.0 / iOS 26.0 or later");
     return 0u;
+}
+
+aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
+    aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
+    aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc_h, aspf_mtl_t static_linking_opt,
+    const aspf_mtl4_compute_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
+) {
+    return aspf_mtl4_compute_pso_new_v4_ex(
+        compiler_opt, archives, archive_count, serializer_opt,
+        fn_desc_h, static_linking_opt, 0u, opts, label, err, err_cap
+    );
 }
 
 aspf_mtl_t aspf_mtl4_render_pso_new_v4(

@@ -256,26 +256,129 @@ priv fn stage_dirty_smp(stage: u32) -> u32 {
     }
 }
 
-priv fn take_stage_cbs(mut st: D3d11State, stage: u32) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+priv const WHOLE_CONSTANT_BUFFER: u32 = std.u32.MAX
+priv const MAX_VISIBLE_CONSTANTS: u32 = 4096u32
+
+priv fn take_stage_cbs_from(mut ctx: ContextBindings, stage: u32) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
     match stage {
-        0u32 => (std.mem.replace(mut st.ctx.vs.cbs, []), std.mem.replace(mut st.ctx.vs.cb_first, []), std.mem.replace(mut st.ctx.vs.cb_count, []))
-        1u32 => (std.mem.replace(mut st.ctx.ps.cbs, []), std.mem.replace(mut st.ctx.ps.cb_first, []), std.mem.replace(mut st.ctx.ps.cb_count, []))
-        2u32 => (std.mem.replace(mut st.ctx.cs.cbs, []), std.mem.replace(mut st.ctx.cs.cb_first, []), std.mem.replace(mut st.ctx.cs.cb_count, []))
-        3u32 => (std.mem.replace(mut st.ctx.gs.cbs, []), std.mem.replace(mut st.ctx.gs.cb_first, []), std.mem.replace(mut st.ctx.gs.cb_count, []))
-        4u32 => (std.mem.replace(mut st.ctx.hs.cbs, []), std.mem.replace(mut st.ctx.hs.cb_first, []), std.mem.replace(mut st.ctx.hs.cb_count, []))
-        _ => (std.mem.replace(mut st.ctx.ds.cbs, []), std.mem.replace(mut st.ctx.ds.cb_first, []), std.mem.replace(mut st.ctx.ds.cb_count, []))
+        0u32 => (std.mem.replace(mut ctx.vs.cbs, []), std.mem.replace(mut ctx.vs.cb_first, []), std.mem.replace(mut ctx.vs.cb_count, []))
+        1u32 => (std.mem.replace(mut ctx.ps.cbs, []), std.mem.replace(mut ctx.ps.cb_first, []), std.mem.replace(mut ctx.ps.cb_count, []))
+        2u32 => (std.mem.replace(mut ctx.cs.cbs, []), std.mem.replace(mut ctx.cs.cb_first, []), std.mem.replace(mut ctx.cs.cb_count, []))
+        3u32 => (std.mem.replace(mut ctx.gs.cbs, []), std.mem.replace(mut ctx.gs.cb_first, []), std.mem.replace(mut ctx.gs.cb_count, []))
+        4u32 => (std.mem.replace(mut ctx.hs.cbs, []), std.mem.replace(mut ctx.hs.cb_first, []), std.mem.replace(mut ctx.hs.cb_count, []))
+        _ => (std.mem.replace(mut ctx.ds.cbs, []), std.mem.replace(mut ctx.ds.cb_first, []), std.mem.replace(mut ctx.ds.cb_count, []))
     }
 }
 
-priv fn put_stage_cbs(mut st: D3d11State, stage: u32, move v: Vec<u64>, move f: Vec<u32>, move c: Vec<u32>) {
+priv fn put_stage_cbs_into(mut ctx: ContextBindings, stage: u32, move v: Vec<u64>, move f: Vec<u32>, move c: Vec<u32>) {
     match stage {
-        0u32 => { st.ctx.vs.cbs = move v; st.ctx.vs.cb_first = move f; st.ctx.vs.cb_count = move c }
-        1u32 => { st.ctx.ps.cbs = move v; st.ctx.ps.cb_first = move f; st.ctx.ps.cb_count = move c }
-        2u32 => { st.ctx.cs.cbs = move v; st.ctx.cs.cb_first = move f; st.ctx.cs.cb_count = move c }
-        3u32 => { st.ctx.gs.cbs = move v; st.ctx.gs.cb_first = move f; st.ctx.gs.cb_count = move c }
-        4u32 => { st.ctx.hs.cbs = move v; st.ctx.hs.cb_first = move f; st.ctx.hs.cb_count = move c }
-        _ => { st.ctx.ds.cbs = move v; st.ctx.ds.cb_first = move f; st.ctx.ds.cb_count = move c }
+        0u32 => { ctx.vs.cbs = move v; ctx.vs.cb_first = move f; ctx.vs.cb_count = move c }
+        1u32 => { ctx.ps.cbs = move v; ctx.ps.cb_first = move f; ctx.ps.cb_count = move c }
+        2u32 => { ctx.cs.cbs = move v; ctx.cs.cb_first = move f; ctx.cs.cb_count = move c }
+        3u32 => { ctx.gs.cbs = move v; ctx.gs.cb_first = move f; ctx.gs.cb_count = move c }
+        4u32 => { ctx.hs.cbs = move v; ctx.hs.cb_first = move f; ctx.hs.cb_count = move c }
+        _ => { ctx.ds.cbs = move v; ctx.ds.cb_first = move f; ctx.ds.cb_count = move c }
     }
+}
+
+priv fn snapshot_validated_cb_call(
+    start: u32,
+    count: u32,
+    arr_va: u64,
+    p_first_va: u64,
+    p_num_va: u64,
+) -> Option<(Vec<u64>, Vec<u32>, Vec<u32>)> needs { port_guest_mem.GuestMemSys } {
+    let s = start.to_u64()
+    let n = count.to_u64()
+    if s > D3D11_CB_SLOT_COUNT || n > D3D11_CB_SLOT_COUNT - s {
+        return .None
+    }
+    let has_ranges = p_first_va != 0u64 || p_num_va != 0u64
+    let firsts: Vec<u32> = []
+    let nums: Vec<u32> = []
+    if has_ranges {
+        if p_first_va == 0u64 || p_num_va == 0u64 {
+            return .None
+        }
+        if n > 0u64 {
+            if !guest_range_ok(p_first_va, n * 4u64) || !guest_range_ok(p_num_va, n * 4u64) {
+                return .None
+            }
+            for i in 0u64..n {
+                let fc = port_guest_mem.GuestMemSys.rd_u32(p_first_va + i * 4u64)
+                let nc = port_guest_mem.GuestMemSys.rd_u32(p_num_va + i * 4u64)
+                if (fc & 15u32) != 0u32 || (nc & 15u32) != 0u32 || nc > MAX_VISIBLE_CONSTANTS {
+                    return .None
+                }
+                firsts.push(fc)
+                nums.push(nc)
+            }
+        }
+    }
+    if n == 0u64 {
+        return .Some(([], [], []))
+    }
+    if arr_va != 0u64 && !guest_range_ok(arr_va, n * 8u64) {
+        return .None
+    }
+    let bufs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let va = if arr_va != 0u64 { port_guest_mem.GuestMemSys.rd_u64(arr_va + i * 8u64) } else { 0u64 }
+        bufs.push(va)
+    }
+    .Some((move bufs, move firsts, move nums))
+}
+
+priv fn validate_cb_slice_ranges(n: u64, firsts: [u32], counts: [u32]) -> bool {
+    if firsts.is_empty() && counts.is_empty() { return true }
+    if firsts.len() != n || counts.len() != n { return false }
+    for i in 0u64..n {
+        if (firsts[i] & 15u32) != 0u32 || (counts[i] & 15u32) != 0u32 || counts[i] > MAX_VISIBLE_CONSTANTS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_cbs_to_bindings(
+    mut st: D3d11State,
+    mut bindings: ContextBindings,
+    stage: u32,
+    start: u32,
+    bufs: [u64],
+    firsts: [u32],
+    counts: [u32],
+) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let s = start.to_u64()
+    let n = bufs.len()
+    if n == 0u64 || s > D3D11_CB_SLOT_COUNT || n > D3D11_CB_SLOT_COUNT - s {
+        return false
+    }
+    if !validate_cb_slice_ranges(n, firsts, counts) {
+        return false
+    }
+    let has_ranges = !firsts.is_empty()
+    let (v, fv, cv) = take_stage_cbs_from(mut bindings, stage)
+    let changed = false
+    for i in 0u64..n {
+        let old = v[s + i]
+        let next = replace_bound_va(mut st, old, bufs[i], .Buffer)
+        let (nf, nc) = if next == 0u64 {
+            (0u32, 0u32)
+        } else if has_ranges {
+            (firsts[i], counts[i])
+        } else {
+            (0u32, WHOLE_CONSTANT_BUFFER)
+        }
+        if next != old || fv[s + i] != nf || cv[s + i] != nc {
+            v[s + i] = next
+            fv[s + i] = nf
+            cv[s + i] = nc
+            changed = true
+        }
+    }
+    put_stage_cbs_into(mut bindings, stage, move v, move fv, move cv)
+    changed
 }
 
 priv fn set_stage_cbs_with_ranges(
@@ -287,25 +390,8 @@ priv fn set_stage_cbs_with_ranges(
     p_first_va: u64,
     p_num_va: u64,
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    let (v, fv, cv) = take_stage_cbs(mut st, stage)
-    let changed = set_slot_range_on_vec(mut st, mut v, start, count, arr_va, .Buffer)
-    let s = start.to_u64()
-    if count > 0u32 && s < fv.len() {
-        let eff = std.num.min(count.to_u64(), fv.len() - s)
-        let ok_f = p_first_va != 0u64 && guest_range_ok(p_first_va, eff * 4u64)
-        let ok_c = p_num_va != 0u64 && guest_range_ok(p_num_va, eff * 4u64)
-        for i in 0u64..eff {
-            let nf = if ok_f { port_guest_mem.GuestMemSys.rd_u32(p_first_va + i * 4u64) } else { 0u32 }
-            let nc = if ok_c { port_guest_mem.GuestMemSys.rd_u32(p_num_va + i * 4u64) } else { 0u32 }
-            if fv[s + i] != nf || cv[s + i] != nc {
-                fv[s + i] = nf
-                cv[s + i] = nc
-                changed = true
-            }
-        }
-    }
-    put_stage_cbs(mut st, stage, move v, move fv, move cv)
-    if changed { st.dirty |= stage_dirty_res(stage) }
+    let .Some((bufs, firsts, counts)) = snapshot_validated_cb_call(start, count, arr_va, p_first_va, p_num_va) else { return }
+    set_stage_cbs_slice(mut st, stage, start, bufs.view_of(), firsts.view_of(), counts.view_of())
 }
 
 priv fn set_stage_cbs_slice(
@@ -316,22 +402,9 @@ priv fn set_stage_cbs_slice(
     firsts: [u32],
     counts: [u32],
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    let (v, fv, cv) = take_stage_cbs(mut st, stage)
-    let changed = set_slot_range_slice(mut st, mut v, start, bufs, .Buffer)
-    let s = start.to_u64()
-    if bufs.len() > 0u64 && s < fv.len() {
-        let eff = std.num.min(bufs.len(), fv.len() - s)
-        for i in 0u64..eff {
-            let nf = if i < firsts.len() { firsts[i] } else { 0u32 }
-            let nc = if i < counts.len() { counts[i] } else { 0u32 }
-            if fv[s + i] != nf || cv[s + i] != nc {
-                fv[s + i] = nf
-                cv[s + i] = nc
-                changed = true
-            }
-        }
-    }
-    put_stage_cbs(mut st, stage, move v, move fv, move cv)
+    let cur = std.mem.replace(mut st.ctx, ContextBindings.new())
+    let changed = apply_cbs_to_bindings(mut st, mut cur, stage, start, bufs, firsts, counts)
+    st.ctx = move cur
     if changed { st.dirty |= stage_dirty_res(stage) }
 }
 
@@ -478,27 +551,46 @@ pub fn ctx_get_cbs(mut st: D3d11State, this_va: u64, stage: u32, start: u32, cou
     ctx_get_cbs1(mut st, this_va, stage, start, count, out_va, 0u64, 0u64)
 }
 
+priv fn write_stage_cbs_out(
+    mut st: D3d11State,
+    v: Vec<u64>,
+    fv: Vec<u32>,
+    cv: Vec<u32>,
+    start: u32,
+    count: u32,
+    out_va: u64,
+    p_first_va: u64,
+    p_num_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    get_slot_range_from_vec(mut st, v, start, count, out_va)
+    let s = start.to_u64()
+    for i in 0u64..count.to_u64() {
+        let f = if s + i < fv.len() { fv[s + i] } else { 0u32 }
+        let raw_c = if s + i < cv.len() { cv[s + i] } else { 0u32 }
+        let c = if raw_c == WHOLE_CONSTANT_BUFFER { 0u32 } else { raw_c }
+        if p_first_va != 0u64 { let _ = guest_wr_u32(p_first_va + i * 4u64, f) }
+        if p_num_va != 0u64 { let _ = guest_wr_u32(p_num_va + i * 4u64, c) }
+    }
+}
+
+priv fn clone_stage_cbs_from(ctx: ContextBindings, stage: u32) -> (Vec<u64>, Vec<u32>, Vec<u32>) {
+    match stage {
+        0u32 => (ctx.vs.cbs.clone(), ctx.vs.cb_first.clone(), ctx.vs.cb_count.clone())
+        1u32 => (ctx.ps.cbs.clone(), ctx.ps.cb_first.clone(), ctx.ps.cb_count.clone())
+        2u32 => (ctx.cs.cbs.clone(), ctx.cs.cb_first.clone(), ctx.cs.cb_count.clone())
+        3u32 => (ctx.gs.cbs.clone(), ctx.gs.cb_first.clone(), ctx.gs.cb_count.clone())
+        4u32 => (ctx.hs.cbs.clone(), ctx.hs.cb_first.clone(), ctx.hs.cb_count.clone())
+        _ => (ctx.ds.cbs.clone(), ctx.ds.cb_first.clone(), ctx.ds.cb_count.clone())
+    }
+}
+
 pub fn ctx_get_cbs1(
     mut st: D3d11State, this_va: u64, stage: u32, start: u32, count: u32,
     out_va: u64, p_first_va: u64, p_num_va: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Context) { return }
-    let (v, fv, cv) = match stage {
-        0u32 => (st.ctx.vs.cbs.clone(), st.ctx.vs.cb_first.clone(), st.ctx.vs.cb_count.clone())
-        1u32 => (st.ctx.ps.cbs.clone(), st.ctx.ps.cb_first.clone(), st.ctx.ps.cb_count.clone())
-        2u32 => (st.ctx.cs.cbs.clone(), st.ctx.cs.cb_first.clone(), st.ctx.cs.cb_count.clone())
-        3u32 => (st.ctx.gs.cbs.clone(), st.ctx.gs.cb_first.clone(), st.ctx.gs.cb_count.clone())
-        4u32 => (st.ctx.hs.cbs.clone(), st.ctx.hs.cb_first.clone(), st.ctx.hs.cb_count.clone())
-        _ => (st.ctx.ds.cbs.clone(), st.ctx.ds.cb_first.clone(), st.ctx.ds.cb_count.clone())
-    }
-    get_slot_range_from_vec(mut st, v, start, count, out_va)
-    let s = start.to_u64()
-    for i in 0u64..count.to_u64() {
-        let f = if s + i < fv.len() { fv[s + i] } else { 0u32 }
-        let c = if s + i < cv.len() { cv[s + i] } else { 0u32 }
-        if p_first_va != 0u64 { let _ = guest_wr_u32(p_first_va + i * 4u64, f) }
-        if p_num_va != 0u64 { let _ = guest_wr_u32(p_num_va + i * 4u64, c) }
-    }
+    let (v, fv, cv) = clone_stage_cbs_from(st.ctx, stage)
+    write_stage_cbs_out(mut st, v, fv, cv, start, count, out_va, p_first_va, p_num_va)
 }
 
 pub fn ctx_set_srvs(mut st: D3d11State, this_va: u64, stage: u32, start: u32, count: u32, arr_va: u64) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
@@ -1059,6 +1151,7 @@ pub fn ctx_map(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if p_mapped_va != 0u64 { let _ = MappedSubresource {}.write_guest(p_mapped_va) }
     if !st.is_live_kind(this_va, .Context) || p_mapped_va == 0u64 { return E_INVALIDARG }
+    if st.dev.device_removed_reason() != S_OK { return DXGI_ERROR_DEVICE_REMOVED }
     if (map_flags & (std.u32.MAX ^ D3D11_MAP_FLAG_DO_NOT_WAIT)) != 0u32 { return E_INVALIDARG }
     let .Some((h, snap)) = snap_for_map(st, res_va, subresource) else { return E_INVALIDARG }
     if subresource >= snap.sub_count { return E_INVALIDARG }
@@ -1075,6 +1168,9 @@ pub fn ctx_map(
             }
         } else {
             st.flush_cmds(true)
+            if st.dev.device_removed_reason() != S_OK {
+                return DXGI_ERROR_DEVICE_REMOVED
+            }
         }
     }
 
@@ -1961,20 +2057,20 @@ priv fn populate_stage_tables_indexed(
                     .Ok(c) => c, .Err(_) => return .None
                 }
                 let (cb_va, cb_first, cb_count) = stage_cb_entry(st, stage, i.to_u64())
-                let cbv_opt: Option<d3d12_resources.CbvDesc> = if cb_va != 0u64 {
+                let cbv_opt: Option<d3d12_resources.CbvDesc> = if cb_va != 0u64 && cb_count != 0u32 {
                     if st.resolve_handle(cb_va) is .Some(bh) {
                         if st.slots[bh.index().to_u64()].entry is .Some(be) && be.payload is .Buffer(r) {
                             let byte_off = cb_first.to_u64() * D3D11_CB_VECTOR_BYTES
                             if byte_off < r.physical_bytes {
                                 let avail = r.physical_bytes - byte_off
-                                let req_sz = if cb_count > 0u32 {
+                                let req_sz = if cb_count == WHOLE_CONSTANT_BUFFER {
+                                    std.num.min(avail, MAX_VISIBLE_CONSTANTS.to_u64() * D3D11_CB_VECTOR_BYTES)
+                                } else {
                                     let raw_sz = cb_count.to_u64() * D3D11_CB_VECTOR_BYTES
                                     let aligned = match (try port_bytes.align_up_u64(raw_sz, 256u64)) {
                                         .Ok(v) => v, .Err(_) => avail
                                     }
                                     std.num.min(aligned, avail)
-                                } else {
-                                    avail
                                 }
                                 match (try st.dev.get_resource(r.res_id)) {
                                     .Ok(res) => .Some(d3d12_resources.CbvDesc.new(res.gpu_virtual_address() + byte_off, req_sz.to_u32()))
@@ -2094,7 +2190,90 @@ priv fn shader_compile_opts_for(compat_filter: bool) -> d3d12_pipeline.ShaderCom
     co
 }
 
+priv fn srv_matches_binding(sv: SrvData, res: native_dxbc.Resource) -> bool {
+    let dim = sv.desc.view_dimension
+    let is_raw = dim == D3D11_SRV_DIMENSION_BUFFEREX && (sv.desc.u[2] & D3D11_BUFFEREX_SRV_FLAG_RAW) != 0u32
+    let is_buf = dim == D3D11_SRV_DIMENSION_BUFFER || dim == D3D11_SRV_DIMENSION_BUFFEREX
+    match res {
+        .RawBuffer => is_raw && !sv.is_structured
+        .StructuredBuffer { stride } => is_buf && !is_raw && sv.is_structured && (stride == 0u32 || sv.structure_byte_stride == stride)
+        .TypedBuffer(_) => is_buf && !is_raw && !sv.is_structured
+        .Texture2D(_) => dim == D3D11_SRV_DIMENSION_TEXTURE2D || dim == D3D11_SRV_DIMENSION_TEXTURE2DMS
+        .Texture2DArray(_) => dim == D3D11_SRV_DIMENSION_TEXTURE2DARRAY || dim == D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY
+        .TextureCube(_) => dim == D3D11_SRV_DIMENSION_TEXTURECUBE || dim == D3D11_SRV_DIMENSION_TEXTURECUBEARRAY
+        .ConstantBuffer { .. } | .Sampler => true
+    }
+}
+
+priv fn uav_matches_binding(uv: UavData, res: native_dxbc.Resource) -> bool {
+    let dim = uv.desc.view_dimension
+    let is_raw = dim == D3D11_UAV_DIMENSION_BUFFER && (uv.desc.u[2] & D3D11_BUFFER_UAV_FLAG_RAW) != 0u32
+    match res {
+        .RawBuffer => is_raw && !uv.is_structured
+        .StructuredBuffer { stride } => dim == D3D11_UAV_DIMENSION_BUFFER && !is_raw && uv.is_structured && (stride == 0u32 || uv.structure_byte_stride == stride)
+        .TypedBuffer(_) => dim == D3D11_UAV_DIMENSION_BUFFER && !is_raw && !uv.is_structured
+        .Texture2D(_) => dim == D3D11_UAV_DIMENSION_TEXTURE2D
+        .Texture2DArray(_) | .TextureCube(_) => dim == D3D11_UAV_DIMENSION_TEXTURE2DARRAY
+        .ConstantBuffer { .. } | .Sampler => true
+    }
+}
+
+priv fn stage_views_compatible(
+    st: D3d11State,
+    stage: u32,
+    shader_va: u64,
+    kind: ComKind,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if shader_va == 0u64 { return true }
+    let .Some(sh) = st.resolve_handle(shader_va) else { return true }
+    let bs: Vec<native_dxbc.Binding> = match st.slots[sh.index().to_u64()].entry {
+        .Some(e) => if e.payload.kind() == kind {
+            match e.payload {
+                .VertexShader(s) | .PixelShader(s) | .GeometryShader(s) | .HullShader(s) | .DomainShader(s) | .ComputeShader(s) => s.bindings.clone()
+                _ => []
+            }
+        } else { [] }
+        .None => []
+    }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        match b.class {
+            .Srv => {
+                let sva = stage_srv_va(st, stage, b.register.to_u64())
+                if sva != 0u64 {
+                    if st.resolve_handle(sva) is .Some(vh) {
+                        if st.slots[vh.index().to_u64()].entry is .Some(ve) && ve.payload is .Srv(sv) {
+                            if !srv_matches_binding(sv, b.resource) { return false }
+                        }
+                    }
+                }
+            }
+            .Uav => {
+                let uva = stage_uav_va(st, stage, b.register.to_u64())
+                if uva != 0u64 {
+                    if st.resolve_handle(uva) is .Some(vh) {
+                        if st.slots[vh.index().to_u64()].entry is .Some(ve) && ve.payload is .Uav(uv) {
+                            if !uav_matches_binding(uv, b.resource) { return false }
+                        }
+                    }
+                }
+            }
+            .Cbv | .Sampler => {}
+        }
+    }
+    true
+}
+
+priv fn reject_recording_invalid_view(mut st: D3d11State) -> bool {
+    if st.pending_submit_error == S_OK {
+        st.pending_submit_error = DXGI_ERROR_INVALID_CALL
+    }
+    st.has_pending_cmds = true
+    false
+}
+
 priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.dev.device_removed_reason() != S_OK || st.pending_submit_error != S_OK { return false }
     let vs_va = st.ctx.vs.shader_va
     let .Some((vs_uid, vs_counts)) = read_shader_uid_and_counts(st, vs_va, .VertexShader) else {
         st.record_error(DXGI_ERROR_INVALID_CALL)
@@ -2335,10 +2514,12 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
                 compile_opts: gfx_compile_opts
                 label: "d3d11-gfx-pso"
             }
-            let pso_id = match (try st.psos.create_graphics_pso(pdesc)) {
-                .Ok(id) => id
+            let (pso_id, outcome) = match (try st.psos.create_graphics_pso_cached(pdesc)) {
+                .Ok(pair) => pair
                 .Err(e) => { st.record_error(e.to_hresult()); return false }
             }
+            if outcome == .ArchiveHit { st.pso_archive_hits += 1u64 }
+            else if outcome == .Compiled { st.pso_compiled += 1u64 }
             let entry = CachedGfxPso {
                 pso: pso_id, root_sig: rs_id,
                 vs_counts, ps_counts,
@@ -2350,6 +2531,14 @@ priv fn prepare_draw(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys,
         }
     }
 
+    if !stage_views_compatible(st, 0u32, vs_va, .VertexShader)
+        || !stage_views_compatible(st, 1u32, ps_va, .PixelShader)
+        || !stage_views_compatible(st, 3u32, gs_va, .GeometryShader)
+        || !stage_views_compatible(st, 4u32, hs_va, .HullShader)
+        || !stage_views_compatible(st, 5u32, ds_va, .DomainShader)
+    {
+        return reject_recording_invalid_view(mut st)
+    }
     if !st.ensure_shader_visible_heaps_bound() { return false }
     let rs_changed = st.last_gfx_root_sig != .Some(cached.root_sig)
     if rs_changed {
@@ -2509,10 +2698,14 @@ pub fn ctx_draw_indexed_instanced(
 }
 
 priv fn prepare_dispatch(mut st: D3d11State) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.dev.device_removed_reason() != S_OK || st.pending_submit_error != S_OK { return false }
     let cs_va = st.ctx.cs.shader_va
     let .Some((cs_uid, cs_counts)) = read_shader_uid_and_counts(st, cs_va, .ComputeShader) else {
         st.record_error(DXGI_ERROR_INVALID_CALL)
         return false
+    }
+    if !stage_views_compatible(st, 2u32, cs_va, .ComputeShader) {
+        return reject_recording_invalid_view(mut st)
     }
     let cached = match st.cs_pso_cache.lookup(cs_uid) {
         .Some(c) => c
@@ -2530,15 +2723,17 @@ priv fn prepare_dispatch(mut st: D3d11State) -> bool needs { d3d12_resources.Gpu
                 .Ok(id) => id
                 .Err(e) => { st.record_error(e.to_hresult()); return false }
             }
-            let pso_id = match (try st.psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+            let (pso_id, outcome) = match (try st.psos.create_compute_pso_cached(d3d12_pipeline.ComputePipelineDesc {
                 shader: .Dxbc { bytes: move cs_bc }
                 root_signature: .Some(move rs_desc)
                 compile_opts: shader_compile_opts_for(cs_compat)
                 label: "d3d11-cs-pso"
             })) {
-                .Ok(id) => id
+                .Ok(pair) => pair
                 .Err(e) => { st.record_error(e.to_hresult()); return false }
             }
+            if outcome == .ArchiveHit { st.pso_archive_hits += 1u64 }
+            else if outcome == .Compiled { st.pso_compiled += 1u64 }
             let entry = CachedCsPso {
                 pso: pso_id, root_sig: rs_id, cs_counts,
                 cs_res_param: cs_rp, cs_smp_param: cs_sp,
@@ -2794,6 +2989,7 @@ pub fn ctx_get_data(
     flags: u32,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(this_va, .Context) { return E_INVALIDARG }
+    if st.dev.device_removed_reason() != S_OK { return DXGI_ERROR_DEVICE_REMOVED }
     let .Some(h) = st.resolve_handle(query_va) else { return E_INVALIDARG }
     let q_opt: Option<QueryData> = match st.slots[h.index().to_u64()].entry {
         .Some(e) => if e.payload is .Query(q) { .Some(q) } else { .None }
@@ -2806,6 +3002,7 @@ pub fn ctx_get_data(
     if q.fence_value > st.fence_value {
         if (flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0u32 {
             st.flush_cmds(false)
+            if st.dev.device_removed_reason() != S_OK { return DXGI_ERROR_DEVICE_REMOVED }
         } else {
             return S_FALSE
         }

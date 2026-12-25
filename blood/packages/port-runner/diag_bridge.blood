@@ -384,7 +384,7 @@ priv fn finalize_and_write_diag_reports(
     emit_json_stdout: bool,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     finalize_and_write_diag_reports_mode(
-        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, 0u64, d3d12_pipeline.StageCacheStats.default(),
+        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, 0u64, 0u64, 0u64, d3d12_pipeline.StageCacheStats.default(),
     )
 }
 
@@ -402,9 +402,9 @@ priv fn finalize_and_write_diag_reports_ext(
     fast_leaf: [(str, u64)],
     emit_json_stdout: bool,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
-    let (pso_mem_hits, st_stats) = snapshot_ext_diag_stats(ext, false)
+    let (pso_mem_hits, d11_arc, d11_comp, st_stats) = snapshot_ext_diag_stats(ext, false)
     finalize_and_write_diag_reports_mode(
-        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, pso_mem_hits, st_stats,
+        h, report_json_path, pe_path, exit_code, stop_reason, steps, host_calls, unresolved, mod_count, fast_leaf, emit_json_stdout, false, pso_mem_hits, d11_arc, d11_comp, st_stats,
     )
 }
 
@@ -422,6 +422,18 @@ priv fn d3d12_pso_memory_hits(inner: LazyInner<win32_d3d12_com.D3d12ComState>) -
     }
 }
 
+priv fn d3d11_diag_stats(
+    inner: LazyInner<win32_d3d11.D3d11State>,
+) -> (u64, u64, u64, d3d12_pipeline.StageCacheStats) {
+    if inner.state == LAZY_READY && !inner.val.is_empty() {
+        let st = inner.val[0]
+        let ps = st.psos.stats()
+        (ps.graphics_pso_hits + ps.compute_pso_hits, st.pso_archive_hits, st.pso_compiled, st.psos.stage_cache_stats())
+    } else {
+        (0u64, 0u64, 0u64, d3d12_pipeline.StageCacheStats.default())
+    }
+}
+
 priv fn finalize_and_write_diag_reports_mode(
     h: RunnerHandle,
     report_json_path: Option<str>,
@@ -436,6 +448,8 @@ priv fn finalize_and_write_diag_reports_mode(
     emit_json_stdout: bool,
     nonblocking: bool,
     pso_mem_hits: u64,
+    extra_pso_archive_hits: u64,
+    extra_pso_compiled: u64,
     st_stats: d3d12_pipeline.StageCacheStats,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock, OutputSink } {
     let now = std.sys.Clock.now()
@@ -481,10 +495,10 @@ priv fn finalize_and_write_diag_reports_mode(
         rep.aot_blocks_loaded = tb
         rep.aot_active = tb > 0u64
         rep.static_aot_modules = sm
-        rep.pso_compiled = pso_ok
+        rep.pso_compiled = pso_ok + extra_pso_compiled
         rep.pso_failures = pso_err
         rep.pso_cache_hits = pso_mem_hits
-        rep.pso_archive_hits = pso_archive_hits
+        rep.pso_archive_hits = pso_archive_hits + extra_pso_archive_hits
         rep.tier1_initialized = tier1_initialized
         rep.tier1_cache_hits = st_stats.hits
         rep.tier1_disk_hits = st_stats.disk_hits

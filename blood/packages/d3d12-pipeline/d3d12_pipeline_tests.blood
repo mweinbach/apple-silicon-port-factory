@@ -2378,6 +2378,51 @@ test "warm archive PSO bypasses saturated StageCache CompileLimiter, lower_ns ex
         assert fcs_wall >= 80_000_000u64
         assert fcs_lo == 0u64
 
+        // `InputLayout.dynamic_strides` emits `BUFFER_LAYOUT_STRIDE_DYNAMIC` unless explicit strides are given.
+        let elems = [shader_types.InputElement {
+            semantic_name: "POSITION", semantic_index: 0u32, format: 2u32,
+            input_slot: 0u32, aligned_byte_offset: 0u32, input_slot_class: INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0u32,
+        }]
+        let il_dyn = InputLayout.from_elements(elems, 0u32, 0u32, .None)?
+        assert il_dyn.dynamic_strides
+        let v3_dyn = convert_input_layouts_v3(il_dyn)
+        assert v3_dyn.len() == 1u64 && v3_dyn[0].stride == port_metal4.BUFFER_LAYOUT_STRIDE_DYNAMIC
+        let exp_s: [u32; 24] = [0u32; 24]
+        exp_s[0] = 48u32
+        let il_fix = InputLayout.from_elements(elems, 0u32, 0u32, .Some(exp_s))?
+        assert !il_fix.dynamic_strides
+        let v3_fix = convert_input_layouts_v3(il_fix)
+        assert v3_fix.len() == 1u64 && v3_fix[0].stride == 48u64
+
+        // `PipelineStore.attach_cache` + `enable_stage_cache` records stage stats and hits Tier-2 archive on reload.
+        let attach_msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void attach_cs(device uint *o [[buffer(0)]]) { o[0] = 17u; }\n"
+        let atmp = std.r#test.TempDir.with_prefix("d3d12_pipe_attach_")?
+        defer std.r#test.TempDir.close_quiet(move atmp)
+        let scfg = pso_manifest.PipelineCacheConfig { dir: .Some(atmp.path()), max_archives: 4, flush_on_drop: false }
+        let sc1 = try { metal_core.pipeline.PipelineCache.open(dev, scfg)? } catch { e => fail err_from_core(e) }
+        let s1 = PipelineStore.new(dev)?
+        s1.attach_cache(sc1)?
+        s1.enable_stage_cache()
+        let (_, so1) = s1.create_compute_pso_cached(ComputePipelineDesc {
+            shader: .Msl { source: attach_msl.clone(), entry: "attach_cs" }
+            label: "attach-cs"
+        })?
+        assert so1 == .Compiled && s1.stage_cache_stats().misses == 1u64
+        s1.destroy()
+        let _ = try { sc1.flush()? } catch { e => fail err_from_core(e) }
+        sc1.close()
+        let sc2 = try { metal_core.pipeline.PipelineCache.open(dev, scfg)? } catch { e => fail err_from_core(e) }
+        let s2 = PipelineStore.new(dev)?
+        s2.attach_cache(sc2)?
+        s2.enable_stage_cache()
+        let (_, so2) = s2.create_compute_pso_cached(ComputePipelineDesc {
+            shader: .Msl { source: attach_msl, entry: "attach_cs" }
+            label: "attach-cs"
+        })?
+        assert so2 == .ArchiveHit && s2.stage_cache_stats().misses == 1u64
+        s2.destroy()
+        sc2.close()
+
         let vs_msl = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 lwf_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\n"
         let vs_src: ShaderSource = .Msl { source: vs_msl.clone(), entry: "lwf_vs" }
         let g_desc_tmp = GraphicsPipelineDesc { vs: vs_src.clone(), ps: .None, rtv_formats: [], dsv_format: 40u32 }

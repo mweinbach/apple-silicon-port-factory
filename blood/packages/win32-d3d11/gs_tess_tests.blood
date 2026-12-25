@@ -569,3 +569,135 @@ test "d3d11 ia vertex buffer slots 17 and 31 round trip slot 32 rejected and liv
         assert st.last_error == S_OK
     }
 }
+
+priv fn gt11_sparse_cs(cb_slot: u32) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    build_test_dxbc(
+        0x0005_0050u32,
+        [],
+        [],
+        [
+            0x0100_406Au32,
+            0x0400_0059u32, 0x0020_8E46u32, cb_slot, 1u32,
+            0x0300_00A1u32, 0x0010_7000u32, 3u32,
+            0x0300_009Du32, 0x0011_E000u32, 1u32,
+            0x0200_005Fu32, 0x0002_0012u32,
+            0x0200_0068u32, 2u32,
+            0x0400_009Bu32, 4u32, 1u32, 1u32,
+            0x0600_0029u32, 0x0010_0012u32, 0u32, 0x0002_000Au32, 0x0000_4001u32, 2u32,
+            0x0700_00A5u32, 0x0010_0012u32, 1u32, 0x0010_000Au32, 0u32, 0x0010_7006u32, 3u32,
+            0x0800_001Eu32, 0x0010_0012u32, 1u32, 0x0010_000Au32, 1u32, 0x0020_800Au32, cb_slot, 0u32,
+            0x0700_00A6u32, 0x0011_E012u32, 1u32, 0x0010_000Au32, 0u32, 0x0010_000Au32, 1u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+test "d3d11 cb1 empty window, invalid range rejection, deferred GetCB1, b14, and structured-on-raw removal" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let (dev, ctx, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        let out_va = mem + 0x100u64
+        let desc_va = mem + 0x180u64
+        let init_va = mem + 0x200u64
+        let data_va = mem + 0x240u64
+        let arr_va = mem + 0x300u64
+        let fc_va = mem + 0x340u64
+        let nc_va = mem + 0x348u64
+        let g_fc = mem + 0x350u64
+        let g_nc = mem + 0x358u64
+        let bc_va = mem + 0x500u64
+
+        // Constant buffer filled with (1, 0, 0, 1) (512 bytes = 32 float4 constants).
+        gt11_wr_f32s(data_va, [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+        assert (BufferDesc { byte_width: 512u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_CONSTANT_BUFFER }).write_guest(desc_va)
+        assert (SubresourceData { sys_mem: data_va }).write_guest(init_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, init_va, out_va, rsp) == S_OK.to_u64()
+        let cb = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Whole-CB PSSetConstantBuffers stores WHOLE_CONSTANT_BUFFER (returned as 0 by GetConstantBuffers1).
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, cb)
+        let _ = call_com(mut st, ctx, CTX_PS_SET_CONSTANT_BUFFERS, 0u64, 1u64, arr_va, rsp)
+        assert st.ctx.ps.cb_count[0] == std.u32.MAX
+        write_stack_args(rsp, [g_fc, g_nc])
+        let _ = call_com(mut st, ctx, CTX_PS_GET_CONSTANT_BUFFERS1, 0u64, 1u64, out_va, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == cb && port_guest_mem.GuestMemSys.rd_u32(g_nc) == 0u32
+        let _ = call_com(mut st, cb, 2u64, 0u64, 0u64, 0u64, rsp)
+
+        // Explicit (0, 0) empty window stores 0 (distinct from WHOLE_CONSTANT_BUFFER).
+        port_guest_mem.GuestMemSys.wr_u32(fc_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(nc_va, 0u32)
+        write_stack_args(rsp, [fc_va, nc_va])
+        let _ = call_com(mut st, ctx, CTX_PS_SET_CONSTANT_BUFFERS1, 0u64, 1u64, arr_va, rsp)
+        assert st.ctx.ps.cb_count[0] == 0u32
+
+        // Deferred context: valid (16, 16) preserved across invalid (0, 4112) and (15, 16), cleared by ClearState.
+        assert call_com(mut st, dev, DEV_CREATE_DEFERRED_CONTEXT, 0u64, out_va, 0u64, rsp) == S_OK.to_u64()
+        let dc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u32(fc_va, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(nc_va, 16u32)
+        write_stack_args(rsp, [fc_va, nc_va])
+        let _ = call_com(mut st, dc, CTX_PS_SET_CONSTANT_BUFFERS1, 0u64, 1u64, arr_va, rsp)
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(fc_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(nc_va, 4112u32)
+        write_stack_args(rsp, [fc_va, nc_va])
+        let _ = call_com(mut st, dc, CTX_PS_SET_CONSTANT_BUFFERS1, 0u64, 1u64, arr_va, rsp)
+        port_guest_mem.GuestMemSys.wr_u32(fc_va, 15u32)
+        port_guest_mem.GuestMemSys.wr_u32(nc_va, 16u32)
+        write_stack_args(rsp, [fc_va, nc_va])
+        let _ = call_com(mut st, dc, CTX_PS_SET_CONSTANT_BUFFERS1, 0u64, 1u64, arr_va, rsp)
+        write_stack_args(rsp, [g_fc, g_nc])
+        let _ = call_com(mut st, dc, CTX_PS_GET_CONSTANT_BUFFERS1, 0u64, 1u64, out_va, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == cb
+        assert port_guest_mem.GuestMemSys.rd_u32(g_fc) == 16u32 && port_guest_mem.GuestMemSys.rd_u32(g_nc) == 16u32
+        let _ = call_com(mut st, cb, 2u64, 0u64, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, dc, CTX_CLEAR_STATE, 0u64, 0u64, 0u64, rsp)
+        write_stack_args(rsp, [g_fc, g_nc])
+        let _ = call_com(mut st, dc, CTX_PS_GET_CONSTANT_BUFFERS1, 0u64, 1u64, out_va, rsp)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+
+        // `cb14[1]` exceeds D3D11_CB_SLOT_COUNT (14) -> E_INVALIDARG; `cb2[1]` -> S_OK.
+        let cs14 = gt11_sparse_cs(14u32)?
+        port_guest_mem.write_from(bc_va, cs14.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_COMPUTE_SHADER, bc_va, cs14.len(), 0u64, rsp) == E_INVALIDARG.to_u64()
+        let cs2 = gt11_sparse_cs(2u32)?
+        port_guest_mem.write_from(bc_va, cs2.view_of())?
+        write_stack_args(rsp, [out_va])
+        assert call_com(mut st, dev, DEV_CREATE_COMPUTE_SHADER, bc_va, cs2.len(), 0u64, rsp) == S_OK.to_u64()
+        let cs = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Binding a structured SRV to raw `t3` defers DXGI_ERROR_INVALID_CALL until Map/Flush.
+        assert (BufferDesc { byte_width: 16u32, usage: D3D11_USAGE_DEFAULT, bind_flags: D3D11_BIND_SHADER_RESOURCE, misc_flags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, structure_byte_stride: 4u32 }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let sbuf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, dev, DEV_CREATE_SRV, sbuf, 0u64, out_va, rsp) == S_OK.to_u64()
+        let ssrv = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert (BufferDesc { byte_width: 16u32, usage: D3D11_USAGE_STAGING, cpu_access_flags: D3D11_CPU_ACCESS_READ }).write_guest(desc_va)
+        assert call_com(mut st, dev, DEV_CREATE_BUFFER, desc_va, 0u64, out_va, rsp) == S_OK.to_u64()
+        let stg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        port_guest_mem.GuestMemSys.wr_u32(desc_va, 0u32) // D3D11_QUERY_EVENT
+        port_guest_mem.GuestMemSys.wr_u32(desc_va + 4u64, 0u32)
+        assert call_com(mut st, dev, DEV_CREATE_QUERY, desc_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let q = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        port_guest_mem.GuestMemSys.wr_u64(arr_va, ssrv)
+        let _ = call_com(mut st, ctx, CTX_CS_SET_SHADER, cs, 0u64, 0u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_CS_SET_SHADER_RESOURCES, 3u64, 1u64, arr_va, rsp)
+        let _ = call_com(mut st, ctx, CTX_DISPATCH, 1u64, 1u64, 1u64, rsp)
+        let _ = call_com(mut st, ctx, CTX_END, q, 0u64, 0u64, rsp)
+        assert call_com(mut st, dev, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        let map_va = mem + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u64(map_va, 0xDEADu64)
+        write_stack_args(rsp, [0u64, map_va])
+        assert call_com(mut st, ctx, CTX_MAP, stg, 0u64, D3D11_MAP_READ.to_u64(), rsp) == DXGI_ERROR_DEVICE_REMOVED.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(map_va) == 0u64
+        assert call_com(mut st, dev, DEV_GET_DEVICE_REMOVED_REASON, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        write_stack_args(rsp, [1u64]) // D3D11_ASYNC_GETDATA_DONOTFLUSH
+        assert call_com(mut st, ctx, CTX_GET_DATA, q, mem + 0x420u64, 4u64, rsp) == DXGI_ERROR_DEVICE_REMOVED.to_u64()
+    }
+}

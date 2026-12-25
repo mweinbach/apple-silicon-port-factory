@@ -255,13 +255,26 @@ pub fn ComputePipeline.new_v4(
     fn_desc: FunctionDescriptor, static_linking: StaticLinkingDescriptor,
     opts: ComputePipelineOpts, label: str
 ) -> ComputePipeline needs { Metal4Ffi } fails { MetalError } {
+    ComputePipeline.new_v4_with_call_stack_depth(
+        compiler, archives, serializer, fn_desc, static_linking, 0u32, opts, label,
+    )?
+}
+
+/// Create a compute pipeline from an `MTL4FunctionDescriptor`, optional
+/// `MTL4StaticLinkingDescriptor`, optional `MTL4PipelineStageDynamicLinkingDescriptor.maxCallStackDepth`
+/// (when `max_call_stack_depth > 0`), and an array of lookup archives.
+pub fn ComputePipeline.new_v4_with_call_stack_depth(
+    compiler: Compiler, archives: [Archive], serializer: PipelineSerializer,
+    fn_desc: FunctionDescriptor, static_linking: StaticLinkingDescriptor,
+    max_call_stack_depth: u32, opts: ComputePipelineOpts, label: str
+) -> ComputePipeline needs { Metal4Ffi } fails { MetalError } {
     let arc_n = checked_u32_len(archives.len())?
     provide { std.mem.Arena } {
         let lbl = to_cstr(label)?
         let err: [u8; 1024] = [0u8; 1024]
-        let raw = Metal4Ffi.compute_pso_new_v4(
+        let raw = Metal4Ffi.compute_pso_new_v4_ex(
             compiler.raw, opt_slice(archives), arc_n, serializer.raw,
-            fn_desc.raw, static_linking.raw, opts, lbl, mut err, ERR_BUF_CAP
+            fn_desc.raw, static_linking.raw, max_call_stack_depth, opts, lbl, mut err, ERR_BUF_CAP
         )
         if raw == 0u64 {
             fail .Failed { message: cbuf_to_str(err, "newComputePipelineState (v4) failed") }

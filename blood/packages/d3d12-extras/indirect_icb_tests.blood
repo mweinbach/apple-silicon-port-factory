@@ -1313,6 +1313,14 @@ test "live metal4 execute_indirect_cmd_with_icb snapshot dispatch mesh and nativ
         )?
         assert r2.used_native_indirect && r2.commands_executed == 2u32
         assert icb_pool.stats().total_dispatches == 1u64
+        // D3D12 resets root constants modified by ExecuteIndirect to zero while preserving untouched slots.
+        let post_snap = try { rt.snapshot_indirect_bindings(dev, psos, cmd)? } catch { e => fail err_from_cmd(e) }
+        assert post_snap.graphics_root_args.len() >= 16u64
+        let c0 = try { port_bytes.read_u32_le(post_snap.graphics_root_args.view_of(), 0u64)? } catch { e => fail err_from_bytes(e, "post root") }
+        let c1 = try { port_bytes.read_u32_le(post_snap.graphics_root_args.view_of(), 4u64)? } catch { e => fail err_from_bytes(e, "post root") }
+        let c2 = try { port_bytes.read_u32_le(post_snap.graphics_root_args.view_of(), 8u64)? } catch { e => fail err_from_bytes(e, "post root") }
+        let c3 = try { port_bytes.read_u32_le(post_snap.graphics_root_args.view_of(), 12u64)? } catch { e => fail err_from_bytes(e, "post root") }
+        assert c0 == 0u32 && c1 == 0u32 && c2 == std.f32.to_bits(1.0f32) && c3 == 1u32
 
         try {
             rt.resource_barrier(mut dev, cmd, [d3d12_cmdlist.ResourceBarrier.transition_all(rt_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_COPY_SOURCE)])?

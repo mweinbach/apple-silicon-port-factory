@@ -525,6 +525,51 @@ pub fn ComputePipeline.create_on_device(
 /// Routes both v1-compatible and v2 pipelines (including `pin_threadgroup_size == true`)
 /// through `PipelineCache` so in-memory dedup, single-flight coalescing, indexed
 /// archive lookup, `CompileLimiter`, XPC retry, and serializer capture always apply.
+priv fn prepare_compute_with_stage_cache(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: ComputePipelineDesc,
+    pso_key: shader_types.Hash128,
+    bypass_limiter: bool,
+) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let (slot_plan, rs_hash) = validate_compute_desc(dev, compiler, desc)?
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+    let lower_opts = shader_types.CompileOptions.default()
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+    let key = compute_stage_key(desc.shader, .Compute, rs_pres, rs_hash, lower_opts, desc.compile_opts)
+    let claimed_key: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, claimed_key)
+    let lowered: LoweredStage = match begin_stage_claim(stage_cache, key) {
+        .Hit(cs) => .Cached(move cs)
+        .Leader => {
+            claimed_key = .Some(key)
+            lower_shader_stage(key, desc.shader, .Compute, desc.root_signature, lower_opts, desc.compile_opts)?
+        }
+    }
+    let (stage, store_key) = finish_lowered_stage_cached(dev, compiler, stage_cache, move lowered, desc.compile_opts, lbl, bypass_limiter)?
+    if store_key is .Some(k) { insert_stage_cache(stage_cache, k, stage) }
+    release_stage_claim(stage_cache, claimed_key)
+    claimed_key = .None
+    build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
+}
+
+priv fn create_compute_with_cache_and_stage_opts(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: ComputePipelineDesc,
+) -> (ComputePipeline, shader_types.CacheOutcomeKind, port_metal4.ComputePipelineOpts) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let compiler = cache.retain_compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    defer port_metal4.release(compiler.handle())
+    let pso_key = desc.cache_key()
+    let prep = prepare_compute_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_compute_key(pso_key))?
+    finish_compute_with_cache_and_opts(cache, desc, move prep)?
+}
+
 priv fn create_compute_with_cache_and_opts(
     dev: port_metal4.Device,
     cache: metal_core.pipeline.PipelineCache,
@@ -536,6 +581,14 @@ priv fn create_compute_with_cache_and_opts(
     }
     defer port_metal4.release(compiler.handle())
     let prep = prepare_compute(dev, compiler, desc)?
+    finish_compute_with_cache_and_opts(cache, desc, move prep)?
+}
+
+priv fn finish_compute_with_cache_and_opts(
+    cache: metal_core.pipeline.PipelineCache,
+    desc: ComputePipelineDesc,
+    move prep: PreparedCompute,
+) -> (ComputePipeline, shader_types.CacheOutcomeKind, port_metal4.ComputePipelineOpts) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let lbl = non_empty_label(desc.label, "d3d12-cs")
     let opts = prep.opts
     if stage_needs_specialization(prep.stage.reflection) {

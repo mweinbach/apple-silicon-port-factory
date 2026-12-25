@@ -601,6 +601,17 @@ priv fn ensure_runner_pso_cache(
     }
 }
 
+priv fn attach_d3d11_caches(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    mut st: win32_d3d11.D3d11State,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if ensure_runner_pso_cache(h, ext, st.psos.device()) is .Some(cache) {
+        let _ = (try st.psos.attach_cache(cache)).is_ok()
+    }
+    st.psos.enable_stage_cache()
+}
+
 priv fn ensure_fence_wake_sem(
     h: RunnerHandle,
 ) -> Option<port_metal4.Semaphore> needs { port_metal4.Metal4Ffi } {
@@ -3541,6 +3552,7 @@ priv fn dispatch_ext_d3d11(
                 std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d11) }
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d11 state init failed" })
             }
+            attach_d3d11_caches(h, ext, mut s)
             std.sync.Shared.with(ext.inner) { ex => ex.d11_initialized.store(1u32, .Release) }
             move s
         }

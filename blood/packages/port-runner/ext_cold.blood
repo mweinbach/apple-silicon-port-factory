@@ -188,7 +188,7 @@ priv fn with_upscalers_ext<R: ?Discard>(ext: ExtHandle, f: |mut UpscalerTable| -
 priv fn snapshot_ext_diag_stats(
     ext: ExtHandle,
     nonblocking: bool,
-) -> (u64, d3d12_pipeline.StageCacheStats) {
+) -> (u64, u64, u64, d3d12_pipeline.StageCacheStats) {
     let pso_mem_hits = std.sync.Shared.with(ext.inner) { ex =>
         if nonblocking {
             std.sync.Shared.try_with_mutex(ex.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) } ?? 0u64
@@ -203,7 +203,23 @@ priv fn snapshot_ext_diag_stats(
             std.sync.Shared.with_mutex(ex.stage_cache) { mut sc => sc.stats() }
         }
     }
-    (pso_mem_hits, st_stats)
+    let (d11_mem, d11_arc, d11_comp, d11_st) = std.sync.Shared.with(ext.inner) { ex =>
+        let zero = (0u64, 0u64, 0u64, d3d12_pipeline.StageCacheStats.default())
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ex.d3d11.mu) { mut inner => d3d11_diag_stats(inner) } ?? zero
+        } else {
+            std.sync.Shared.with_mutex(ex.d3d11.mu) { mut inner => d3d11_diag_stats(inner) }
+        }
+    }
+    let merged = d3d12_pipeline.StageCacheStats {
+        initialized: st_stats.initialized || d11_st.initialized
+        hits: st_stats.hits + d11_st.hits
+        misses: st_stats.misses + d11_st.misses
+        disk_hits: st_stats.disk_hits + d11_st.disk_hits
+        disk_misses: st_stats.disk_misses + d11_st.disk_misses
+        in_flight_waits: st_stats.in_flight_waits + d11_st.in_flight_waits
+    }
+    (pso_mem_hits + d11_mem, d11_arc, d11_comp, merged)
 }
 
 priv fn destroy_ext_cold_states(

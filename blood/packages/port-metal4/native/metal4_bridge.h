@@ -1470,6 +1470,12 @@ aspf_mtl_t aspf_mtl4_compute_pso_new_v4(
     aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc, aspf_mtl_t static_linking_opt,
     const aspf_mtl4_compute_pso_opts_t *opts, const char *label, char *err, uint32_t err_cap
 );
+aspf_mtl_t aspf_mtl4_compute_pso_new_v4_ex(
+    aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
+    aspf_mtl_t serializer_opt, aspf_mtl_t fn_desc, aspf_mtl_t static_linking_opt,
+    uint32_t max_call_stack_depth, const aspf_mtl4_compute_pso_opts_t *opts,
+    const char *label, char *err, uint32_t err_cap
+);
 aspf_mtl_t aspf_mtl4_render_pso_new_v4(
     aspf_mtl_t compiler_opt, const aspf_mtl_t *archives, uint32_t archive_count,
     aspf_mtl_t serializer_opt, aspf_mtl_t vs_fn_desc, aspf_mtl_t fs_fn_desc_opt,

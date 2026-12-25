@@ -229,11 +229,87 @@ priv fn def_read_u32_vec(va: u64, count: u32) -> Vec<u32> needs { port_guest_mem
     out
 }
 
-priv fn def_record_cbs(mut st: D3d11State, this_va: u64, stage: u32, start: u32, count: u32, arr_va: u64, p_first: u64, p_num: u64) needs { port_guest_mem.GuestMemSys } {
-    let bufs = read_guest_ptr_array(arr_va, count)
-    let first = def_read_u32_vec(p_first, count)
-    let cnt = def_read_u32_vec(p_num, count)
+priv fn def_record_cbs(
+    mut st: D3d11State, this_va: u64, stage: u32, start: u32, count: u32,
+    arr_va: u64, p_first: u64, p_num: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some((bufs, first, cnt)) = snapshot_validated_cb_call(start, count, arr_va, p_first, p_num) else { return }
+    if bufs.is_empty() { return }
+    if st.resolve_handle(this_va) is .Some(h) && com_take_entry(mut st, h) is .Some(entry) {
+        let dc_ctx_opt: Option<ContextBindings> = .None
+        let updated = match move entry.payload {
+            .DeferredContext(dc) => {
+                let nd = move dc
+                dc_ctx_opt = .Some(std.mem.replace(mut nd.ctx, ContextBindings.new()))
+                ComPayload.DeferredContext(move nd)
+            }
+            other => move other
+        }
+        entry.payload = move updated
+        com_put_entry(mut st, h, move entry)
+        if move dc_ctx_opt is .Some(dc_ctx) {
+            let _ = apply_cbs_to_bindings(mut st, mut dc_ctx, stage, start, bufs.view_of(), first.view_of(), cnt.view_of())
+            let orphan: Option<ContextBindings> = .None
+            if com_take_entry(mut st, h) is .Some(entry2) {
+                let updated2 = match move entry2.payload {
+                    .DeferredContext(dc) => {
+                        let nd = move dc
+                        nd.ctx = move dc_ctx
+                        ComPayload.DeferredContext(move nd)
+                    }
+                    other => {
+                        orphan = .Some(move dc_ctx)
+                        move other
+                    }
+                }
+                entry2.payload = move updated2
+                com_put_entry(mut st, h, move entry2)
+            } else {
+                orphan = .Some(move dc_ctx)
+            }
+            if move orphan is .Some(dead_ctx) {
+                let q: Vec<u64> = []
+                collect_context_bindings(dead_ctx, mut q)
+                com_drain_release_queue(mut st, mut q)
+            }
+        }
+    }
     def_push(mut st, this_va, .SetCbs { stage, start, bufs: move bufs, first: move first, count: move cnt })
+}
+
+priv fn def_get_cbs1(
+    mut st: D3d11State, this_va: u64, stage: u32, start: u32, count: u32,
+    out_va: u64, p_first_va: u64, p_num_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = st.resolve_handle(this_va) else { return }
+    let snap: Option<(Vec<u64>, Vec<u32>, Vec<u32>)> = match st.slots[h.index().to_u64()].entry {
+        .Some(e) => if e.payload is .DeferredContext(dc) { .Some(clone_stage_cbs_from(dc.ctx, stage)) } else { .None }
+        .None => .None
+    }
+    if move snap is .Some((v, fv, cv)) {
+        write_stage_cbs_out(mut st, v, fv, cv, start, count, out_va, p_first_va, p_num_va)
+    }
+}
+
+priv fn def_clear_state(mut st: D3d11State, this_va: u64) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if st.resolve_handle(this_va) is .Some(h) && com_take_entry(mut st, h) is .Some(entry) {
+        let to_release: Vec<u64> = []
+        let updated = match move entry.payload {
+            .DeferredContext(dc) => {
+                let nd = move dc
+                let old_ctx = std.mem.replace(mut nd.ctx, ContextBindings.new())
+                collect_context_bindings(old_ctx, mut to_release)
+                ComPayload.DeferredContext(move nd)
+            }
+            other => move other
+        }
+        entry.payload = move updated
+        com_put_entry(mut st, h, move entry)
+        if !to_release.is_empty() {
+            com_drain_release_queue(mut st, mut to_release)
+        }
+    }
+    def_push(mut st, this_va, .ClearState)
 }
 
 priv fn def_record_update_subresource(
@@ -399,7 +475,13 @@ pub fn dispatch_deferred_context(
         69u64 => def_push(mut st, this_va, .SetShader { stage: 2u32, shader_va: args.rdx })
         70u64 => { let v = read_guest_ptr_array(args.r9, args.u32(2u64)); def_push(mut st, this_va, .SetSamplers { stage: 2u32, start: args.u32(1u64), samplers: move v }) }
         71u64 => def_record_cbs(mut st, this_va, 2u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
-        110u64 => def_push(mut st, this_va, .ClearState)
+        72u64 => def_get_cbs1(mut st, this_va, 0u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        77u64 => def_get_cbs1(mut st, this_va, 1u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        81u64 => def_get_cbs1(mut st, this_va, 3u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        100u64 => def_get_cbs1(mut st, this_va, 4u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        104u64 => def_get_cbs1(mut st, this_va, 5u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        109u64 => def_get_cbs1(mut st, this_va, 2u32, args.u32(1u64), args.u32(2u64), args.r9, 0u64, 0u64)
+        110u64 => def_clear_state(mut st, this_va)
         111u64 => {}
         112u64 => return D3D11_DEVICE_CONTEXT_DEFERRED.to_u64()
         113u64 => return ctx_get_context_flags(st, this_va).to_u64()
@@ -412,6 +494,12 @@ pub fn dispatch_deferred_context(
         122u64 => def_record_cbs(mut st, this_va, 3u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
         123u64 => def_record_cbs(mut st, this_va, 1u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
         124u64 => def_record_cbs(mut st, this_va, 2u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        125u64 => def_get_cbs1(mut st, this_va, 0u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        126u64 => def_get_cbs1(mut st, this_va, 4u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        127u64 => def_get_cbs1(mut st, this_va, 5u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        128u64 => def_get_cbs1(mut st, this_va, 3u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        129u64 => def_get_cbs1(mut st, this_va, 1u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
+        130u64 => def_get_cbs1(mut st, this_va, 2u32, args.u32(1u64), args.u32(2u64), args.r9, args.arg(4u64), args.arg(5u64))
         132u64 => {
             let color = def_read_f32_4(args.r8, [0.0f32; 4])
             let pr = args.r9

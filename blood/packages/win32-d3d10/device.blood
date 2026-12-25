@@ -3,8 +3,8 @@
 /// Win64 COM dispatch backed strictly by `win32_d3d11`.
 ///
 /// Exact Windows x64 vtable indices follow `<d3d10.h>` and `<d3d10_1.h>`.
-/// `CreateGeometryShader`, `CreateGeometryShaderWithStreamOutput`, and
-/// `CreateCounter` return honest `E_NOTIMPL` (matching `win32_d3d11`).
+/// `CreateGeometryShaderWithStreamOutput` and `CreateCounter` return honest
+/// `E_NOTIMPL` (matching `win32_d3d11`).
 namespace win32_d3d10
 
 // ---------------------------------------------------------------------------
@@ -1342,8 +1342,11 @@ priv fn dispatch_device_create_query(
         }
         DEV10_CREATE_GEOMETRY_SHADER => {
             zero_opt_out_ptr(a.r9)
-            d11.record_error(win32_d3d11.E_NOTIMPL)
-            hresult_to_rax(E_NOTIMPL)
+            let vhr = validate_shader_feature_level(a.rdx, a.r8, fl)
+            if vhr != S_OK { return hresult_to_rax(vhr) }
+            port_guest_mem.GuestMemSys.wr_u64(tmp, 0u64)
+            let hr = win32_d3d11.device_create_geometry_shader(mut d11, d11_dev, a.rdx, a.r8, 0u64, if a.r9 != 0u64 { tmp } else { 0u64 })
+            hresult_to_rax(finish_wrapped_create(mut d10, mut d11, hr, tmp, a.r9, .GeometryShader, dev_va, 0u64))
         }
         DEV10_CREATE_GEOMETRY_SHADER_SO => {
             zero_opt_out_ptr(a.arg(6u64))

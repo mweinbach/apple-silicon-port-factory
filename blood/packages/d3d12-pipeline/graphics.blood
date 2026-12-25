@@ -634,6 +634,7 @@ priv fn build_prepared_graphics(
     }
     let v1_compatible = layouts_v1_ok
         && colors_v1_ok
+        && !(input_layout.dynamic_strides && !input_layout.layouts.is_empty())
         && opts.alpha_to_coverage == port_metal4.ALPHA_TO_COVERAGE_DISABLED
         && opts.alpha_to_one == port_metal4.ALPHA_TO_ONE_DISABLED
         && opts.rasterization_enabled == 1u32
@@ -868,7 +869,7 @@ pub fn GraphicsPipeline.create_v2_cached(
         .None => (port_metal4.Library.null(), "")
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
-    let pso: port_metal4.RenderPipeline = if graphics_needs_specialization(prep) {
+    let pso: port_metal4.RenderPipeline = if graphics_needs_v4(prep) {
         let (vs_fd, fs_fd) = match (try build_graphics_fn_descs(
             prep, port_metal4.FunctionConstants.null(), port_metal4.FunctionConstants.null(),
             desc.vs_spec, desc.ps_spec,
@@ -883,7 +884,7 @@ pub fn GraphicsPipeline.create_v2_cached(
             port_metal4.release(vs_fd.handle())
             if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
         }
-        let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+        let layouts_v3 = convert_input_layouts_v3(prep.input_layout)
         let no_link = port_metal4.StageLinkingV4.none()
         match probe_render_v4_archives(
             archives, vs_fd, fs_fd, no_link,
@@ -1029,6 +1030,11 @@ priv fn graphics_needs_specialization(prep: PreparedGraphics) -> bool {
     }
 }
 
+priv fn graphics_needs_v4(prep: PreparedGraphics) -> bool {
+    graphics_needs_specialization(prep)
+        || (prep.input_layout.dynamic_strides && !prep.input_layout.layouts.is_empty())
+}
+
 priv fn build_graphics_fn_descs(
     prep: PreparedGraphics,
     vs_constants: port_metal4.FunctionConstants,
@@ -1069,7 +1075,7 @@ priv fn compile_graphics_specialized_with_cache(
         port_metal4.release(vs_fd.handle())
         if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
     }
-    let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+    let layouts_v3 = convert_input_layouts_v3(prep.input_layout)
     let no_link = port_metal4.StageLinkingV4.none()
     let (pso, meta) = try {
         cache.probe_or_compile_render_v4(
@@ -1099,7 +1105,7 @@ priv fn create_graphics_with_dss_and_opts(
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let opts = prep.opts
     let colors = prep.colors.clone()
-    if graphics_needs_specialization(prep) {
+    if graphics_needs_v4(prep) {
         let (vs_fd, fs_fd) = match (try build_graphics_fn_descs(
             prep, port_metal4.FunctionConstants.null(), port_metal4.FunctionConstants.null(),
             desc.vs_spec, desc.ps_spec,
@@ -1114,7 +1120,7 @@ priv fn create_graphics_with_dss_and_opts(
             port_metal4.release(vs_fd.handle())
             if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
         }
-        let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+        let layouts_v3 = convert_input_layouts_v3(prep.input_layout)
         let pso = match (try port_metal4.RenderPipeline.new_v4(
             compiler, [], port_metal4.PipelineSerializer.null(),
             vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
@@ -1203,6 +1209,25 @@ pub fn GraphicsPipeline.create_on_device(
     GraphicsPipeline.create(dev, compiler, desc)?
 }
 
+priv fn create_graphics_with_cache_and_stage_opts(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let compiler = cache.retain_compiler()
+    if compiler.is_null() { fail .Unavailable { message: "PipelineCache is closed" } }
+    defer port_metal4.release(compiler.handle())
+    if desc.gs.is_some() || desc.hs.is_some() || desc.ds.is_some() {
+        return create_graphics_with_cache_and_opts(dev, cache, dss_opt, desc)?
+    }
+    let pso_key = desc.cache_key()
+    let st = PsoBuildStats.zero()
+    let (prep, _) = prepare_graphics_with_stage_cache(dev, compiler, stage_cache, desc, pso_key, cache.is_warm_render_key(pso_key), mut st)?
+    finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, move prep)?
+}
+
 priv fn create_graphics_with_cache_and_opts(
     dev: port_metal4.Device,
     cache: metal_core.pipeline.PipelineCache,
@@ -1224,10 +1249,20 @@ priv fn create_graphics_with_cache_and_opts(
         return (move built, outcome, opts, move colors)
     }
     let prep = prepare_graphics(dev, compiler, desc)?
+    finish_graphics_with_cache_and_opts(dev, cache, dss_opt, desc, move prep)?
+}
+
+priv fn finish_graphics_with_cache_and_opts(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+    move prep: PreparedGraphics,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let opts = prep.opts
     let colors = prep.colors.clone()
-    if graphics_needs_specialization(prep) {
+    if graphics_needs_v4(prep) {
         let (pso, outcome) = match (try compile_graphics_specialized_with_cache(
             cache, prep, desc.vs_spec, desc.ps_spec, lbl,
         )) {
@@ -1344,7 +1379,7 @@ pub fn GraphicsPipeline.create_with_disk_cache(
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
     let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) =
-        if graphics_needs_specialization(prep) {
+        if graphics_needs_v4(prep) {
             match (try compile_graphics_specialized_with_cache(
                 cache, prep, desc.vs_spec, desc.ps_spec, lbl,
             )) {

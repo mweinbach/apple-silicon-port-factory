@@ -10210,7 +10210,7 @@ priv fn emit_timeout_fast_exit_reports(
         try_sync_meta_for_timeout_report(ri, steps_used, host_calls, gpu_exec, gpu_pso_ok, gpu_pso_err, gpu_presents)
     }
     let fast_leaf = collect_fast_leaf_histogram(handle)
-    let (pso_mem_hits, st_stats) = snapshot_ext_diag_stats(ext, true)
+    let (pso_mem_hits, d11_arc, d11_comp, st_stats) = snapshot_ext_diag_stats(ext, true)
     finalize_and_write_diag_reports_mode(
         handle,
         report_json_path,
@@ -10225,6 +10225,8 @@ priv fn emit_timeout_fast_exit_reports(
         json_out,
         true,
         pso_mem_hits,
+        d11_arc,
+        d11_comp,
         st_stats,
     )
     emit_gpu_and_call_summary_mode(handle, ext, true)
@@ -11061,19 +11063,42 @@ priv fn run_config_inner(
     if env.mtl_shader_validation is .Some(v) { meta.pso_env.push(("MTL_SHADER_VALIDATION", v.clone())) }
     if meta.pso_cache_fallback is .Some(v) { meta.pso_env.push(("PORT_PSO_CACHE_FALLBACK", v.clone())) }
     apply_runner_meta_extras(mut meta, cfg, env, extras, exe_base, all_guest_args.view_of())
-    let eff_stage_rw: Option<str> = match meta.pso_cache_root {
+    let eff_stage_rw: Option<str> = match env.shader_cache_root {
         .Some(r) => {
             let trimmed = r.trim()
-            if !trimmed.is_empty() && trimmed != "0" && trimmed != "off" {
-                .Some(d3d12_pipeline.default_stage_cache_dir_from_pso_dir(trimmed))
+            if !trimmed.is_empty() && trimmed != "0" && port_manifest.to_ascii_lower(trimmed) != "off" {
+                .Some(trimmed)
             } else {
                 .None
             }
         }
-        .None => .None
+        .None => match meta.pso_cache_root {
+            .Some(r) => {
+                let trimmed = r.trim()
+                if !trimmed.is_empty() && trimmed != "0" && port_manifest.to_ascii_lower(trimmed) != "off" {
+                    .Some(d3d12_pipeline.default_stage_cache_dir_from_pso_dir(trimmed))
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
     }
-    if eff_stage_rw.is_some() || meta.pso_cache_fallback.is_some() {
-        d3d12_pipeline.set_stage_cache_dirs(eff_stage_rw, meta.pso_cache_fallback.clone())
+    let eff_stage_fb: Option<str> = match env.shader_cache_fallback {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if !trimmed.is_empty() && trimmed != "0" && port_manifest.to_ascii_lower(trimmed) != "off" {
+                .Some(trimmed)
+            } else {
+                .None
+            }
+        }
+        .None => meta.pso_cache_fallback.clone()
+    }
+    if eff_stage_rw.is_some() || eff_stage_fb.is_some()
+        || env.shader_cache_root.is_some() || env.shader_cache_fallback.is_some()
+    {
+        d3d12_pipeline.set_stage_cache_dirs(eff_stage_rw, eff_stage_fb)
     }
     if env.pso_record_recipes is .Some(rec_dir) {
         let rt = rec_dir.trim()

@@ -238,6 +238,62 @@ pub fn execute_dispatch_mesh_indirect_on_render_encoder(
     }
 }
 
+/// Reset every root constant / root descriptor modified by `sig` back to zero
+/// after `ExecuteIndirect` finishes (matching D3D12's rule that root arguments
+/// named in the command signature do not retain prior template values for later
+/// commands).
+fn reset_indirect_root_args(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+) fails { ExtrasError } {
+    if !sig.modifies_root_args { return }
+    let is_cs = sig.terminal == .Dispatch
+    for i in 0u64..sig.arguments.len() {
+        match sig.arguments[i].kind {
+            .Constant { root_parameter_index, dest_offset_in_32bit_values, num_32bit_values } => {
+                let zeros: Vec<u32> = Vec.with_capacity(num_32bit_values.to_u64())
+                for _ in 0u32..num_32bit_values { zeros.push(0u32) }
+                try {
+                    if is_cs {
+                        rt.set_compute_root_32bit_constants(cmd_id, root_parameter_index, zeros.view_of(), dest_offset_in_32bit_values)?
+                    } else {
+                        rt.set_graphics_root_32bit_constants(cmd_id, root_parameter_index, zeros.view_of(), dest_offset_in_32bit_values)?
+                    }
+                } catch { e => fail err_from_cmd(e) }
+            }
+            .IncrementingConstant { root_parameter_index, dest_offset_in_32bit_values } => {
+                try {
+                    if is_cs {
+                        rt.set_compute_root_32bit_constant(cmd_id, root_parameter_index, 0u32, dest_offset_in_32bit_values)?
+                    } else {
+                        rt.set_graphics_root_32bit_constant(cmd_id, root_parameter_index, 0u32, dest_offset_in_32bit_values)?
+                    }
+                } catch { e => fail err_from_cmd(e) }
+            }
+            .ConstantBufferView { root_parameter_index } => {
+                try {
+                    if is_cs { rt.set_compute_root_cbv(cmd_id, root_parameter_index, 0u64)? }
+                    else { rt.set_graphics_root_cbv(cmd_id, root_parameter_index, 0u64)? }
+                } catch { e => fail err_from_cmd(e) }
+            }
+            .ShaderResourceView { root_parameter_index } => {
+                try {
+                    if is_cs { rt.set_compute_root_srv(cmd_id, root_parameter_index, 0u64)? }
+                    else { rt.set_graphics_root_srv(cmd_id, root_parameter_index, 0u64)? }
+                } catch { e => fail err_from_cmd(e) }
+            }
+            .UnorderedAccessView { root_parameter_index } => {
+                try {
+                    if is_cs { rt.set_compute_root_uav(cmd_id, root_parameter_index, 0u64)? }
+                    else { rt.set_graphics_root_uav(cmd_id, root_parameter_index, 0u64)? }
+                } catch { e => fail err_from_cmd(e) }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Owned `MTLIndirectCommandBuffer` wrapper
 // ---------------------------------------------------------------------------

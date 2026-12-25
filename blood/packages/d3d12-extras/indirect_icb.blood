@@ -1109,6 +1109,155 @@ pub fn execute_indirect_gpu_icb(
     }
 }
 
+priv fn execute_indirect_gpu_expanded(
+    mut pool: IndirectIcbPool,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    sig: CommandSignature,
+    max_command_count: u32,
+    argument_buffer: d3d12_resources.ResourceId,
+    argument_buffer_offset: u64,
+    count_buffer: Option<IndirectCountBuffer>,
+    binding: IcbBindingSnapshot,
+) -> IndirectExecutionReport needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let (args_va, arg_handle, cnt_va, cnt_handle, eff_max) = resolve_indirect_buffers_for_icb(
+        dev, sig, max_command_count, argument_buffer, argument_buffer_offset, count_buffer,
+    )?
+    if eff_max == 0u32 {
+        return IndirectExecutionReport {
+            commands_requested: 0u32
+            commands_executed: 0u32
+            commands_skipped_empty: 0u32
+            terminal: sig.terminal
+            used_native_indirect: true
+        }
+    }
+    if eff_max > ICB_SINGLE_DISPATCH_MAX_COMMANDS {
+        fail .OutOfBounds { message: "GPU-expanded ExecuteIndirect max_command_count ($eff_max) exceeds single-dispatch limit" }
+    }
+    let work_size: u32 = match sig.terminal {
+        .Draw => DRAW_ARGUMENTS_SIZE
+        .DrawIndexed => DRAW_INDEXED_ARGUMENTS_SIZE
+        .Dispatch | .DispatchMesh => DISPATCH_ARGUMENTS_SIZE
+        .DispatchRays => fail .UnsupportedBridge(BRIDGE_CMDLIST_DISPATCH_RAYS)
+    }
+    let (patches, tlab_padded, tlab_size, tlab_stride) = resolve_tlab_plan(sig, binding)?
+    let has_patches = !patches.is_empty()
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    pool.ensure_ready(mtl)?
+    let args_bytes = checked_mul_u64(eff_max.to_u64(), work_size.to_u64(), "expanded indirect args bytes")?
+    let (ao_buf, _, args_out_va) = pool.alloc_scratch_buf(mtl, args_bytes, 16u64, false)?
+    let tlab_in_va: u64 = 0u64
+    let tlab_out_va: u64 = 0u64
+    let to_handle = port_metal4.MtlHandle.null()
+    if has_patches {
+        tlab_in_va = try { rt.stage_upload_bytes(dev, cmd_id, tlab_padded.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        let tb_bytes = checked_mul_u64(eff_max.to_u64(), tlab_stride.to_u64(), "expanded TLAB bytes")?
+        let (tb, _, tva) = pool.alloc_scratch_buf(mtl, tb_bytes, 256u64, false)?
+        tlab_out_va = tva
+        to_handle = tb.handle()
+    }
+    let cb = try { rt.raw_command_buffer(cmd_id)? } catch { e => fail err_from_cmd(e) }
+    pool.commit_and_attach_residency(cb)
+    let pbytes = pack_icb_expand_params(IcbExpandArgs {
+        args_va, count_va: cnt_va, args_out_va, tlab_out_va, tlab_in_va,
+        pred_va: binding.predication_va, stride: sig.byte_stride, max_count: eff_max,
+        work_offset: sig.terminal_offset, work_size, tlab_size, tlab_stride,
+        pred_op: binding.predication_op,
+    }, patches.view_of())
+    let pva = try { rt.stage_upload_bytes(dev, cmd_id, pbytes.view_of(), 16u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    let keep: Vec<port_metal4.MtlHandle> = []
+    push_non_null_handle(mut keep, pool.residency.handle())
+    push_non_null_handle(mut keep, ao_buf.handle())
+    push_non_null_handle(mut keep, to_handle)
+    push_non_null_handle(mut keep, pool.kernels.expand_pso.handle())
+    push_non_null_handle(mut keep, pool.kernels.arg_table.handle())
+    push_non_null_handle(mut keep, arg_handle)
+    push_non_null_handle(mut keep, cnt_handle)
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    dispatch_icb_encode_kernel(ce, pool.kernels.arg_table, pool.kernels.expand_pso, pva, eff_max)
+    port_metal4.encoder_barrier_after_encoder_stages(
+        ce.handle(), port_metal4.STAGE_DISPATCH, d3d12_cmdlist.STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+    )
+    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+    let is_compute = sig.terminal == .Dispatch
+    let is_mesh = sig.terminal == .DispatchMesh
+    let tbl = try { rt.raw_arg_table(cmd_id, is_compute)? } catch { e => fail err_from_cmd(e) }
+    let skipped = false
+    if is_compute {
+        match (try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }) {
+            .None => { skipped = true }
+            .Some(pd) => {
+                for i in 0u32..eff_max {
+                    if has_patches {
+                        tbl.set_address(tlab_out_va + i.to_u64() * tlab_stride.to_u64(), 2u32)
+                        pd.encoder.set_arg_table(tbl)
+                    }
+                    dispatch_threadgroups_indirect(pd.encoder, args_out_va + i.to_u64() * work_size.to_u64(), pd.threadgroup_size[0], pd.threadgroup_size[1], pd.threadgroup_size[2])?
+                }
+                try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+            }
+        }
+    } else if is_mesh {
+        match (try { rt.begin_ext_mesh_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }) {
+            .None => { skipped = true }
+            .Some((re, ot, mt, amp)) => {
+                let stages = if amp {
+                    port_metal4.RENDER_STAGE_OBJECT | port_metal4.RENDER_STAGE_MESH | port_metal4.RENDER_STAGE_FRAGMENT
+                } else {
+                    port_metal4.RENDER_STAGE_MESH | port_metal4.RENDER_STAGE_FRAGMENT
+                }
+                let osz = port_metal4.Size3 { x: ot[0], y: ot[1], z: ot[2] }
+                let msz = port_metal4.Size3 { x: mt[0], y: mt[1], z: mt[2] }
+                for i in 0u32..eff_max {
+                    if has_patches {
+                        tbl.set_address(tlab_out_va + i.to_u64() * tlab_stride.to_u64(), 2u32)
+                        re.set_arg_table(tbl, stages)
+                    }
+                    draw_mesh_threadgroups_indirect(re, args_out_va + i.to_u64() * work_size.to_u64(), osz, msz)?
+                }
+                try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
+            }
+        }
+    } else {
+        match (try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }) {
+            .None => { skipped = true }
+            .Some(pd) => {
+                let stages = port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT
+                for i in 0u32..eff_max {
+                    let ava = args_out_va + i.to_u64() * work_size.to_u64()
+                    if has_patches || binding.has_draw_params {
+                        if has_patches { tbl.set_address(tlab_out_va + i.to_u64() * tlab_stride.to_u64(), 2u32) }
+                        if binding.has_draw_params { tbl.set_address(ava, 4u32) }
+                        pd.encoder.set_arg_table(tbl, stages)
+                    }
+                    if sig.terminal == .DrawIndexed {
+                        if !pd.has_index_buffer { fail .InvalidCall { message: "GPU-expanded DrawIndexed requires a bound index buffer" } }
+                        draw_indexed_primitives_indirect(pd.encoder, pd.primitive_type, pd.index_type, pd.index_gpu_addr, pd.index_len, ava)?
+                    } else {
+                        draw_primitives_indirect(pd.encoder, pd.primitive_type, ava)?
+                    }
+                }
+                try { rt.finish_ext_render_encoder(cmd_id, keep.view_of(), true)? } catch { e => fail err_from_cmd(e) }
+            }
+        }
+    }
+    pool.stats.total_dispatches += 1u64
+    IndirectExecutionReport {
+        commands_requested: eff_max
+        commands_executed: if skipped { 0u32 } else { eff_max }
+        commands_skipped_empty: if skipped { eff_max } else { 0u32 }
+        terminal: sig.terminal
+        used_native_indirect: true
+    }
+}
+
 /// Unified `ExecuteIndirect` supporting CPU-accessible expansion, pooled GPU ICB
 /// encoding for `DEFAULT`-heap / GPU-count multi-arg commands when
 /// `binding.pipeline_supports_icb == true`, safe native-indirect fallback for
@@ -1158,6 +1307,15 @@ pub fn execute_indirect_with_icb(
             mut pool, mut rt, dev, psos, cmd_id, sig, max_command_count,
             argument_buffer, argument_buffer_offset, count_buffer, binding,
         )?
+    }
+    if sv && !inherit_bufs {
+        let (_, vbos) = icb_collect_vb_overrides(sig)?
+        if vbos.is_empty() && icb_find_ib_override(sig).is_none() {
+            return execute_indirect_gpu_expanded(
+                mut pool, mut rt, dev, psos, cmd_id, sig, max_command_count,
+                argument_buffer, argument_buffer_offset, count_buffer, binding,
+            )?
+        }
     }
     if !sig.modifies_root_args && sig.arguments.len() == 1u64 {
         return execute_indirect(
@@ -1215,10 +1373,14 @@ pub fn execute_indirect_cmd_with_icb(
     }
     let snap = try { rt.snapshot_indirect_bindings(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
     let binding = IcbBindingSnapshot.from_cmd_snapshot(snap, sig.terminal)
-    execute_indirect_with_icb(
+    let rep = execute_indirect_with_icb(
         mut pool, mut rt, dev, psos, cmd_id, sig, max_command_count,
         argument_buffer, argument_buffer_offset, count_buffer, binding,
     )?
+    if sig.modifies_root_args {
+        reset_indirect_root_args(mut rt, cmd_id, sig)?
+    }
+    rep
 }
 
 /// Encode up to one chunk of `DispatchMesh` indirect commands into a pooled
