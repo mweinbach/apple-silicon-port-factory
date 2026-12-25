@@ -106,6 +106,21 @@ priv layer TestMvkHwndSurfaceHook: Win32SurfaceHook {
     }
 }
 
+test "moltenvk surface creation marker matches Rust format" {
+    let metal_ok = mvk_format_win32_surface_marker(
+        0x42u64, 0xCAFEu64, "vkCreateMetalSurfaceEXT", 0i32, 0x1234u64,
+    )
+    assert metal_ok == "vkCreateWin32SurfaceKHR(hwnd=0x42, layer=0xcafe) -> vkCreateMetalSurfaceEXT=0 (surface=0x1234)\n"
+    let macos_ok = mvk_format_win32_surface_marker(
+        0u64, 0x100u64, "vkCreateMacOSSurfaceMVK", 0i32, 0u64,
+    )
+    assert macos_ok == "vkCreateWin32SurfaceKHR(hwnd=0x0, layer=0x100) -> vkCreateMacOSSurfaceMVK=0 (surface=0x0)\n"
+    let metal_err = mvk_format_win32_surface_marker(
+        0x42u64, 0xCAFEu64, "vkCreateMetalSurfaceEXT", -3i32, 0u64,
+    )
+    assert metal_err == "vkCreateWin32SurfaceKHR(hwnd=0x42, layer=0xcafe) -> vkCreateMetalSurfaceEXT=-3 (surface=0x0)\n"
+}
+
 test "moltenvk vkCreateWin32SurfaceKHR reads hwnd at offset 32 and checks 40-byte range" {
     provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys } {
         let (base, len) = alloc_scratch(1u64)

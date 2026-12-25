@@ -19,6 +19,30 @@ priv fn wh_nc_classify_file(
     (.FileDisk, wp)
 }
 
+priv fn wh_nc_volume_dir(
+    path: str,
+) -> str needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if path.is_empty() { return "C:\\" }
+    let attrs = wh_file_attrs_w(path)
+    if attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) != 0u32 {
+        return path.clone()
+    }
+    let last = path.byte(path.len() - 1u64)
+    if last == 92u8 || last == 47u8 {
+        return path.clone()
+    }
+    let split: Option<(str, str)> = match wh_split_last_byte(path, 92u8) {
+        .Some(p) => .Some(p)
+        .None => wh_split_last_byte(path, 47u8)
+    }
+    let .Some((parent, _leaf)) = split else { return "C:\\" }
+    if parent.is_empty() { return "C:\\" }
+    if parent.byte(parent.len() - 1u64) == 58u8 {
+        return "${parent}\\"
+    }
+    parent
+}
+
 priv fn wh_nc_walk_blocks(
     handle: u64,
 ) -> Vec<win32_ntdll_c.HostHeapBlock> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -389,6 +413,8 @@ priv layer WaveNtdllCHost(
     }
 
     fn file_info(handle: u64) -> Option<win32_ntdll_c.HostFileInfo> {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
         if wh_handle_kind(handle) != .Some(1u64) { return .None }
         let (kind, wp) = wh_nc_classify_file(handle)
         .Some(win32_ntdll_c.HostFileInfo {
@@ -415,8 +441,8 @@ priv layer WaveNtdllCHost(
         let .Some(sc) = wh_scratch_alloc(32u64) else { return .Win32Error(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
         port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, wh_u32(start))
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, wh_u32(start >> 32u32))
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, wh_u32(start))
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 20u64, wh_u32(start >> 32u32))
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, event)
         let a: [u64; 6] = [
             handle, flags.to_u64(), 0u64, wh_u32(len).to_u64(), wh_u32(len >> 32u32).to_u64(), sc.0,
@@ -437,8 +463,8 @@ priv layer WaveNtdllCHost(
         let .Some(sc) = wh_scratch_alloc(32u64) else { return .Win32Error(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
         port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, wh_u32(start))
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 12u64, wh_u32(start >> 32u32))
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, wh_u32(start))
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 20u64, wh_u32(start >> 32u32))
         let a: [u64; 5] = [handle, 0u64, wh_u32(len).to_u64(), wh_u32(len >> 32u32).to_u64(), sc.0]
         match wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "UnlockFileEx", a) {
             .None => .Unavailable
@@ -446,25 +472,54 @@ priv layer WaveNtdllCHost(
         }
     }
     fn volume_geometry(handle: u64) -> win32_ntdll_c.HostVolumeGeom fails { win32_ntdll_c.HostError } {
-        let root = wh_file_final_path(handle) ?? "C:\\"
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let root = match wh_file_final_path(handle) {
+            .Some(p) => wh_nc_volume_dir(p)
+            .None => "C:\\"
+        }
         let enc = win32_rt_base.utf8_to_utf16le_z(root)
-        let .Some(sc) = wh_scratch_alloc(32u64 + enc.len()) else { fail .Win32(WH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(sc) = wh_scratch_alloc(48u64 + enc.len()) else { fail .Win32(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
-        port_guest_mem.GuestMemSys.zero(sc.0, 24u64)
-        if !wh_stage_bytes(sc.0 + 32u64, enc.view_of()) { fail .Win32(WH_ERR_NOACCESS) }
-        let a: [u64; 4] = [sc.0 + 32u64, sc.0, sc.0 + 8u64, sc.0 + 16u64]
+        port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+        if !wh_stage_bytes(sc.0 + 48u64, enc.view_of()) { fail .Win32(WH_ERR_NOACCESS) }
+        let a: [u64; 4] = [sc.0 + 48u64, sc.0, sc.0 + 8u64, sc.0 + 16u64]
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_SPECIAL_DIRS, 11u64, a, WH_ERR_NOT_SUPPORTED)
         if !ok { fail .Win32(err) }
+        let avail_bytes = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 0u64)
+        let total_bytes = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+        let free_bytes = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+        let spc: u32 = 8u32
+        let bps: u32 = 512u32
+        let ga: [u64; 5] = [sc.0 + 48u64, sc.0 + 24u64, sc.0 + 28u64, sc.0 + 32u64, sc.0 + 36u64]
+        if (wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "GetDiskFreeSpaceW", ga) ?? 0u64) != 0u64 {
+            let q_spc = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 24u64)
+            let q_bps = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 28u64)
+            if q_spc != 0u32 && q_bps != 0u32 {
+                spc = q_spc
+                bps = q_bps
+            }
+        }
+        let cluster = spc.to_u64() * bps.to_u64()
         win32_ntdll_c.HostVolumeGeom {
-            total: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
-            available: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 0u64)
-            free: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
-            sectors_per_cluster: 8u32
-            bytes_per_sector: 512u32
+            total: total_bytes / cluster
+            available: avail_bytes / cluster
+            free: free_bytes / cluster
+            sectors_per_cluster: spc
+            bytes_per_sector: bps
         }
     }
     fn volume_device(h: u64) -> win32_ntdll_c.HostVolumeDevice fails { win32_ntdll_c.HostError } {
-        wh_v2_volume_device(h)?
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        let d = wh_v2_volume_device(h)?
+        if d.device_type == 0x07u32 {
+            return win32_ntdll_c.HostVolumeDevice {
+                device_type: 0x08u32 // FILE_DEVICE_DISK_FILE_SYSTEM
+                characteristics: d.characteristics
+            }
+        }
+        d
     }
     fn set_volume_label(_r: str, _l: str) -> u32 fails { win32_ntdll_c.HostError } { fail .Unavailable }
 

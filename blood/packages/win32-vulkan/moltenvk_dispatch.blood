@@ -835,6 +835,19 @@ priv fn mvk_handle_destroy_instance(mut mvk: MoltenVkState, instance: u64) needs
     }
 }
 
+priv fn mvk_format_win32_surface_marker(
+    hwnd: u64,
+    layer: u64,
+    entry_name: str,
+    rc: i32,
+    surface: u64,
+) -> str {
+    let hwnd_hex = win32_abi_core.format_hex_u64(hwnd)
+    let layer_hex = win32_abi_core.format_hex_u64(layer)
+    let surf_hex = win32_abi_core.format_hex_u64(surface)
+    "vkCreateWin32SurfaceKHR(hwnd=$hwnd_hex, layer=$layer_hex) -> $entry_name=$rc (surface=$surf_hex)\n"
+}
+
 priv fn mvk_handle_create_win32_surface(
     mvk: MoltenVkState,
     instance: u64,
@@ -863,18 +876,29 @@ priv fn mvk_handle_create_win32_surface(
         return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
     }
     let out_surf: u64 = 0u64
-    let rc = if ie.create_metal_surface_fn != 0u64 {
-        MoltenVkSys.create_metal_surface_raw(
-            ie.create_metal_surface_fn, instance, STYPE_METAL_SURFACE_CREATE_INFO_EXT, layer, mut out_surf,
+    let (rc, entry_name) = if ie.create_metal_surface_fn != 0u64 {
+        (
+            MoltenVkSys.create_metal_surface_raw(
+                ie.create_metal_surface_fn, instance, STYPE_METAL_SURFACE_CREATE_INFO_EXT, layer, mut out_surf,
+            ),
+            "vkCreateMetalSurfaceEXT",
         )
     } else if ie.create_macos_surface_fn != 0u64 {
-        MoltenVkSys.create_metal_surface_raw(
-            ie.create_macos_surface_fn, instance, STYPE_MACOS_SURFACE_CREATE_INFO_MVK, layer, mut out_surf,
+        (
+            MoltenVkSys.create_metal_surface_raw(
+                ie.create_macos_surface_fn, instance, STYPE_MACOS_SURFACE_CREATE_INFO_MVK, layer, mut out_surf,
+            ),
+            "vkCreateMacOSSurfaceMVK",
         )
     } else {
-        vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT
+        (vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT, "")
     }
     let _ = (try wr_u64_checked(out_surf_va, out_surf)).ok()
+    if !entry_name.is_empty() {
+        let line = mvk_format_win32_surface_marker(hwnd, layer, entry_name, rc, out_surf)
+        let raw: [u8] = line
+        port_guest_mem.write_stderr(raw)
+    }
     vk_ret(rc)
 }
 
