@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layer for `win32_msctf_ext` (`0x87`, 97 methods).
+namespace win32_shard_user32
+
+priv fn wb_imm_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, name: str, args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb_call(sh, "imm32.dll", name, args) ?? 0u64
+}
+
+priv layer WaveMsctfExtHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_msctf_ext.MsctfExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    // Guest memory probing & COM callback invocation (3)
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe(addr, len, write, false))
+    }
+    fn is_valid_callback(target: u64) -> bool { wb_is_valid_callback(target) }
+    fn call_guest(target: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let a: [u64; 4] = [a0, a1, a2, a3]
+        wb_call_guest(sh, target, a)
+    }
+
+    // COM task allocator & BSTR (5)
+    fn task_mem_alloc(bytes: u64) -> u64 {
+        wb_fwd1(port_wave_abi.WAVE_OP_COTASKMEM_ALLOC, 0u64, bytes) ?? 0u64
+    }
+    fn task_mem_free(ptr: u64) {
+        if ptr != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_COTASKMEM_FREE, 0u64, ptr) }
+    }
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64 {
+        wb_fwd2(port_wave_abi.WAVE_OP_BSTR_ALLOC, 1u64, src_va, cch.to_u64()) ?? 0u64
+    }
+    fn bstr_free(bstr_va: u64) {
+        if bstr_va != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_BSTR_FREE, 0u64, bstr_va) }
+    }
+    fn bstr_len(bstr_va: u64) -> u32 {
+        wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_BSTR_LEN, 0u64, bstr_va) ?? 0u64)
+    }
+
+    // Thread, process, clock, sync, and global memory (15)
+    fn current_tid() -> u32 { match wb_pid_tid() { .Some((_, t, _)) => t, .None => 0u32 } }
+    fn current_pid() -> u32 { match wb_pid_tid() { .Some((p, _, _)) => p, .None => 0u32 } }
+    fn get_tick_count() -> u32 { match wb_now_ms() { .Some(ms) => wb_lo32(ms), .None => 0u32 } }
+    fn is_thread_alive(tid: u32) -> Option<bool> { wb_is_thread_alive(tid) }
+    fn queue_has_owner(tid: u32) -> bool { wb_has_gui_thread_info(tid) }
+    fn create_mutex_w(name: str) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(name.len() * 4u64 + 8u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if wb_stage_wstr(sc.0, sc.1, name).is_none() { return 0u64 }
+        wb_fwd3(port_wave_abi.WAVE_OP_MUTEX_CREATE_OPEN, 1u64, 0u64, 0u64, sc.0) ?? 0u64
+    }
+    fn create_event_a(manual_reset: bool, initial_state: bool, name: str) -> win32_msctf_ext.HostCreateEventResult {
+        let .Some(sc) = wb_scratch_alloc(name.len() + 8u64) else {
+            return win32_msctf_ext.HostCreateEventResult.default()
+        }
+        defer wb_scratch_free(sc)
+        if wb_stage_cstr(sc.0, sc.1, name).is_none() {
+            return win32_msctf_ext.HostCreateEventResult.default()
+        }
+        win32_rt_base.tls_set_last_error(0u32)
+        let h = wb_fwd4(
+            port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 3u64,
+            0u64, wb_b(manual_reset), wb_b(initial_state), sc.0,
+        ) ?? 0u64
+        let err = win32_rt_base.tls_get_last_error()
+        win32_msctf_ext.HostCreateEventResult {
+            handle: h
+            already_exists: h != 0u64 && err == WB_ERR_ALREADY_EXISTS
+            invalid_handle: h == 0u64 && err == 6u32
+        }
+    }
+    fn open_event_a(access: u32, name: str) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(name.len() + 8u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if wb_stage_cstr(sc.0, sc.1, name).is_none() { return 0u64 }
+        wb_call3(sh, "kernel32.dll", "OpenEventA", access.to_u64(), 0u64, sc.0) ?? 0u64
+    }
+    fn set_event(handle: u64) -> bool {
+        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, handle))
+    }
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+        wb_lo32(wb_fwd2(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, handle, timeout_ms.to_u64()) ?? WB_WAIT_FAILED.to_u64())
+    }
+    fn close_handle(handle: u64) -> bool {
+        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, handle))
+    }
+    fn get_module_handle_a(name: str) -> u64 {
+        match wb_module_by_name(name) { .Some((base, _, _)) => base, .None => 0u64 }
+    }
+    fn global_size(hmem: u64) -> u64 { wb_call1(sh, "kernel32.dll", "GlobalSize", hmem) ?? 0u64 }
+    fn global_lock(hmem: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 0u64, hmem) ?? 0u64 }
+    fn global_unlock(hmem: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK, 1u64, hmem)) }
+
+    // Windowing, messaging, keyboard layouts, and TSF awareness (13)
+    fn window_info(hwnd: u64) -> Option<win32_msctf_ext.HostWindowInfo> {
+        let s = wb_win_snap(hwnd)?
+        let class_atom = wb_lo16(wb_call2(sh, "user32.dll", "GetClassLongPtrW", hwnd, wb_i32(-32i32)) ?? 0u64)
+        .Some(win32_msctf_ext.HostWindowInfo {
+            tid: s.tid
+            generation: s.hwnd
+            class_atom
+            destroying: false
+        })
+    }
+    fn get_focus() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64) ?? 0u64 }
+    fn get_keyboard_layout_list() -> Option<Vec<u64>> {
+        let n = wb_lo32_i(wb_call2(sh, "user32.dll", "GetKeyboardLayoutList", 0u64, 0u64)?)
+        if n <= 0i32 { return .None }
+        let cnt = std.num.min(n.to_u64(), 256u64)
+        let sc = wb_scratch_alloc(cnt * 8u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, cnt * 8u64)
+        let got = wb_lo32_i(wb_call2(sh, "user32.dll", "GetKeyboardLayoutList", cnt, sc.0)?)
+        if got <= 0i32 { return .None }
+        let keep = std.num.min(got.to_u64(), cnt)
+        let out: Vec<u64> = Vec.with_capacity(keep)
+        for i in 0u64..keep { out.push(port_guest_mem.GuestMemSys.rd_u64(sc.0 + i * 8u64)) }
+        .Some(move out)
+    }
+    fn register_window_message_a(name: str) -> u32 { wb_register_window_message_w(name) }
+    fn find_class_info(name: str) -> Option<win32_msctf_ext.HostClassInfo> {
+        let nb = name.len() * 4u64 + 8u64
+        let sc = wb_scratch_alloc(96u64 + nb)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 80u32)
+        if wb_stage_wstr(sc.0 + 96u64, nb, name).is_none() { return .None }
+        let atom = wb_lo16(wb_call3(sh, "user32.dll", "GetClassInfoExW", 0u64, sc.0 + 96u64, sc.0)?)
+        if atom == 0u16 { return .None }
+        .Some(win32_msctf_ext.HostClassInfo {
+            atom
+            wndproc: port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+        })
+    }
+    fn register_marshal_class(name: str, style: u32, wndproc: u64, instance: u64) -> u16 {
+        let cur = wb_call2(sh, "user32.dll", "LoadCursorW", 0u64, 32512u64) ?? 0u64
+        wb_register_class_a(style, wndproc, instance, cur, name)
+    }
+    fn create_message_window_a(class_name: str, title: str, style: u32, instance: u64) -> u64 {
+        wb_create_window_a_named(0u32, class_name, title, style, WB_HWND_MESSAGE, instance)
+    }
+    fn destroy_window(hwnd: u64) -> bool {
+        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
+    }
+    fn post_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool {
+        wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 3u64, hwnd, msg.to_u64(), wparam, lparam))
+    }
+    fn def_window_proc_a(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> i64 {
+        (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 6u64, hwnd, msg.to_u64(), wparam, lparam) ?? 0u64).cast_signed()
+    }
+    fn schedule_foreign_marshal_drain(_tid: u32) -> bool { false }
+    fn make_thread_tsf_event_aware(_bits: u32) {}
+    fn remove_thread_tsf_event_awareness_for(_tid: u32, _bits: u32) {}
+
+    // NLS / locale / codepage & GDI / icon helpers (25)
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<Vec<u16>> { wb_get_locale_info_w(lcid, lctype) }
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>> { wb_wide_to_mb(0u32, units) }
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>> { wb_mb_to_wide(0u32, bytes, false) }
+    fn create_icon_32bpp(width: i32, height: i32, and_mask: [u8], xor_bgra: [u8]) -> u64 {
+        let total = and_mask.len() + xor_bgra.len() + 16u64
+        if total > WB_MAX_IO { return 0u64 }
+        let .Some(sc) = wb_scratch_alloc(total) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        let and_va = sc.0
+        let xor_va = sc.0 + and_mask.len() + 8u64
+        if !and_mask.is_empty() && (try port_guest_mem.write_from(and_va, and_mask)).is_err() { return 0u64 }
+        if !xor_bgra.is_empty() && (try port_guest_mem.write_from(xor_va, xor_bgra)).is_err() { return 0u64 }
+        let a: [u64; 7] = [0u64, wb_i32(width), wb_i32(height), 1u64, 32u64, and_va, xor_va]
+        wb_call(sh, "user32.dll", "CreateIcon", a) ?? 0u64
+    }
+    fn copy_icon(hicon: u64) -> u64 { wb_call1(sh, "user32.dll", "CopyIcon", hicon) ?? 0u64 }
+    fn destroy_icon(hicon: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "DestroyIcon", hicon)) }
+    fn get_system_metrics(index: i32) -> i32 {
+        wb_lo32_i(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32(index)) ?? 0u64)
+    }
+    fn get_icon_title_logfont_a() -> Option<[u8; 60]> {
+        let sc = wb_scratch_alloc(64u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 60u64)
+        if !wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 3u64, 0x001Fu64, 60u64, sc.0, 0u64)) {
+            return .None
+        }
+        let out: [u8; 60] = [0u8; 60]
+        for i in 0u64..60u64 { out[i] = port_guest_mem.GuestMemSys.rd_u8(sc.0 + i) }
+        .Some(out)
+    }
+    fn get_sys_color(index: i32) -> u32 {
+        wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 1u64, wb_i32(index)) ?? 0u64)
+    }
+    fn get_dc(hwnd: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64 }
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 {
+        wb_lo32_i(wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, hwnd, hdc) ?? 0u64)
+    }
+    fn create_compatible_dc(hdc: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, hdc) ?? 0u64 }
+    fn delete_dc(hdc: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, hdc)) }
+    fn create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 {
+        wb_fwd3(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 1u64, hdc, wb_i32(cx), wb_i32(cy)) ?? 0u64
+    }
+    fn create_mono_bitmap(cx: i32, cy: i32) -> u64 {
+        let a: [u64; 5] = [wb_i32(cx), wb_i32(cy), 1u64, 1u64, 0u64]
+        wb_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 0u64, a) ?? 0u64
+    }
+    fn create_font_indirect_a(logfont_a: [u8; 60]) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(64u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        let lf: [u8; 60] = logfont_a
+        if (try port_guest_mem.write_from(sc.0, lf)).is_err() { return 0u64 }
+        wb_fwd1(port_wave_abi.WAVE_OP_GDI32_FONT_TEXT, 1u64, sc.0) ?? 0u64
+    }
+    fn get_text_metrics_total_height_a(hdc: u64) -> Option<i32> {
+        let sc = wb_scratch_alloc(64u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 56u64)
+        if !wb_nz(wb_call2(sh, "gdi32.dll", "GetTextMetricsA", hdc, sc.0)) { return .None }
+        let h = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64).cast_signed()
+        let el = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64).cast_signed()
+        .Some(wb_lo32_i((h.to_i64() + el.to_i64()).cast_unsigned()))
+    }
+    fn select_object(hdc: u64, obj: u64) -> u64 {
+        wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, hdc, obj) ?? 0u64
+    }
+    fn delete_object(obj: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, obj)) }
+    fn set_bk_color(hdc: u64, color: u32) -> u32 {
+        wb_lo32(wb_call2(sh, "gdi32.dll", "SetBkColor", hdc, color.to_u64()) ?? 0u64)
+    }
+    fn set_text_color(hdc: u64, color: u32) -> u32 {
+        wb_lo32(wb_call2(sh, "gdi32.dll", "SetTextColor", hdc, color.to_u64()) ?? 0u64)
+    }
+    fn fill_opaque_rect(hdc: u64, cx: i32, cy: i32) -> bool {
+        let empty: [u16; 0] = []
+        wb_gdi_ext_text_out_w(sh, hdc, 0i32, 0i32, 2u32, WbRect { left: 0i32, top: 0i32, right: cx, bottom: cy }, empty)
+    }
+    fn draw_centered_text_a(hdc: u64, text: [u8], cx: i32, cy: i32, flags: u32) -> i32 {
+        let .Some(sc) = wb_scratch_alloc(32u64 + text.len() + 4u64) else { return 0i32 }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, 0i32, 0i32, cx, cy)
+        if !text.is_empty() && (try port_guest_mem.write_from(sc.0 + 16u64, text)).is_err() { return 0i32 }
+        port_guest_mem.GuestMemSys.wr_u8(sc.0 + 16u64 + text.len(), 0u8)
+        let a: [u64; 5] = [hdc, sc.0 + 16u64, text.len(), sc.0, flags.to_u64()]
+        wb_lo32_i(wb_call(sh, "user32.dll", "DrawTextA", a) ?? 0u64)
+    }
+    fn pat_blt_black(hdc: u64, cx: i32, cy: i32) -> bool {
+        let a: [u64; 6] = [hdc, 0u64, 0u64, wb_i32(cx), wb_i32(cy), 0x0000_0042u64]
+        wb_nz(wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, a))
+    }
+    fn create_icon_indirect(hbm_mask: u64, hbm_color: u64) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, hbm_mask)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, hbm_color)
+        wb_call1(sh, "user32.dll", "CreateIconIndirect", sc.0) ?? 0u64
+    }
+
+    // System applet & CUAS / IMM32 delegation (36)
+    fn run_input_cpl() -> i32 { -2147467259i32 }
+    fn ctf_imm_enable_protected_code() -> bool {
+        wb_call0(sh, "imm32.dll", "CtfImmAppCompatEnableIMEonProtectedCode").is_some()
+    }
+    fn imm_associate_context(hwnd: u64, hime: u64) -> u64 {
+        wb_call2(sh, "imm32.dll", "ImmAssociateContext", hwnd, hime) ?? 0u64
+    }
+    fn imm_associate_context_ex(hwnd: u64, himc: u64, flags: u32) -> bool {
+        wb_nz(wb_call3(sh, "imm32.dll", "ImmAssociateContextEx", hwnd, himc, flags.to_u64()))
+    }
+    fn imm_create_context() -> u64 { wb_call0(sh, "imm32.dll", "ImmCreateContext") ?? 0u64 }
+    fn imm_destroy_context(himc: u64) -> bool { wb_nz(wb_call1(sh, "imm32.dll", "ImmDestroyContext", himc)) }
+    fn imm_disable_ime(tid: u32) -> bool { wb_nz(wb_call1(sh, "imm32.dll", "ImmDisableIME", tid.to_u64())) }
+    fn imm_get_candidate_list_a(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call4(sh, "imm32.dll", "ImmGetCandidateListA", himc, index.to_u64(), buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_candidate_list_w(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call4(sh, "imm32.dll", "ImmGetCandidateListW", himc, index.to_u64(), buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_candidate_list_count_a(himc: u64, out_size_va: u64) -> u32 {
+        wb_lo32(wb_call2(sh, "imm32.dll", "ImmGetCandidateListCountA", himc, out_size_va) ?? 0u64)
+    }
+    fn imm_get_candidate_list_count_w(himc: u64, out_size_va: u64) -> u32 {
+        wb_lo32(wb_call2(sh, "imm32.dll", "ImmGetCandidateListCountW", himc, out_size_va) ?? 0u64)
+    }
+    fn imm_get_candidate_window(himc: u64, index: u32, buf_va: u64) -> bool {
+        wb_nz(wb_call3(sh, "imm32.dll", "ImmGetCandidateWindow", himc, index.to_u64(), buf_va))
+    }
+    fn imm_get_composition_string_a(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> i32 {
+        wb_lo32_i(wb_call4(sh, "imm32.dll", "ImmGetCompositionStringA", himc, index.to_u64(), buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_composition_string_w(himc: u64, index: u32, buf_va: u64, buf_len: u32) -> i32 {
+        wb_lo32_i(wb_call4(sh, "imm32.dll", "ImmGetCompositionStringW", himc, index.to_u64(), buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_composition_window(himc: u64, buf_va: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmGetCompositionWindow", himc, buf_va))
+    }
+    fn imm_get_context(hwnd: u64) -> u64 { wb_call1(sh, "imm32.dll", "ImmGetContext", hwnd) ?? 0u64 }
+    fn imm_get_conversion_status(himc: u64, conv_va: u64, sent_va: u64) -> bool {
+        wb_nz(wb_call3(sh, "imm32.dll", "ImmGetConversionStatus", himc, conv_va, sent_va))
+    }
+    fn imm_get_default_ime_wnd(hwnd: u64) -> u64 { wb_call1(sh, "imm32.dll", "ImmGetDefaultIMEWnd", hwnd) ?? 0u64 }
+    fn imm_get_description_a(hkl: u64, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call3(sh, "imm32.dll", "ImmGetDescriptionA", hkl, buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_description_w(hkl: u64, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call3(sh, "imm32.dll", "ImmGetDescriptionW", hkl, buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_ime_file_name_a(hkl: u64, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call3(sh, "imm32.dll", "ImmGetIMEFileNameA", hkl, buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_ime_file_name_w(hkl: u64, buf_va: u64, buf_len: u32) -> u32 {
+        wb_lo32(wb_call3(sh, "imm32.dll", "ImmGetIMEFileNameW", hkl, buf_va, buf_len.to_u64()) ?? 0u64)
+    }
+    fn imm_get_open_status(himc: u64) -> bool { wb_nz(wb_call1(sh, "imm32.dll", "ImmGetOpenStatus", himc)) }
+    fn imm_get_property(hkl: u64, index: u32) -> u32 {
+        wb_lo32(wb_call2(sh, "imm32.dll", "ImmGetProperty", hkl, index.to_u64()) ?? 0u64)
+    }
+    fn imm_get_virtual_key(hwnd: u64) -> u32 {
+        wb_lo32(wb_call1(sh, "imm32.dll", "ImmGetVirtualKey", hwnd) ?? 0u64)
+    }
+    fn imm_is_ime(hkl: u64) -> bool { wb_nz(wb_call1(sh, "imm32.dll", "ImmIsIME", hkl)) }
+    fn imm_notify_ime(himc: u64, action: u32, index: u32, value: u32) -> bool {
+        wb_nz(wb_call4(sh, "imm32.dll", "ImmNotifyIME", himc, action.to_u64(), index.to_u64(), value.to_u64()))
+    }
+    fn imm_release_context(hwnd: u64, himc: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmReleaseContext", hwnd, himc))
+    }
+    fn imm_set_candidate_window(himc: u64, buf_va: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmSetCandidateWindow", himc, buf_va))
+    }
+    fn imm_set_composition_font_a(himc: u64, buf_va: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmSetCompositionFontA", himc, buf_va))
+    }
+    fn imm_set_composition_font_w(himc: u64, buf_va: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmSetCompositionFontW", himc, buf_va))
+    }
+    fn imm_set_composition_string_a(
+        himc: u64, index: u32, comp_va: u64, comp_len: u32, read_va: u64, read_len: u32,
+    ) -> bool {
+        let a: [u64; 6] = [himc, index.to_u64(), comp_va, comp_len.to_u64(), read_va, read_len.to_u64()]
+        wb_imm_c(sh, "ImmSetCompositionStringA", a) != 0u64
+    }
+    fn imm_set_composition_string_w(
+        himc: u64, index: u32, comp_va: u64, comp_len: u32, read_va: u64, read_len: u32,
+    ) -> bool {
+        let a: [u64; 6] = [himc, index.to_u64(), comp_va, comp_len.to_u64(), read_va, read_len.to_u64()]
+        wb_imm_c(sh, "ImmSetCompositionStringW", a) != 0u64
+    }
+    fn imm_set_composition_window(himc: u64, buf_va: u64) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmSetCompositionWindow", himc, buf_va))
+    }
+    fn imm_set_conversion_status(himc: u64, conv: u32, sent: u32) -> bool {
+        wb_nz(wb_call3(sh, "imm32.dll", "ImmSetConversionStatus", himc, conv.to_u64(), sent.to_u64()))
+    }
+    fn imm_set_open_status(himc: u64, open: bool) -> bool {
+        wb_nz(wb_call2(sh, "imm32.dll", "ImmSetOpenStatus", himc, wb_b(open)))
+    }
+}

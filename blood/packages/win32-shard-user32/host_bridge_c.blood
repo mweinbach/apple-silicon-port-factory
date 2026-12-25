@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layer for `win32_user32_c` (`0x28`, 179 methods).
+namespace win32_shard_user32
+
+priv fn wb_c_rect(r: WbRect) -> win32_user32_c.Rect {
+    win32_user32_c.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+priv layer WaveUser32CHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_user32_c.User32CHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    // Memory validation, thread, clock, and guest callbacks (8)
+    fn guest_valid_override(addr: u64, size: u64, write: bool) -> Option<bool> {
+        .Some(wb_probe(addr, size, write, false))
+    }
+    fn is_main_thread() -> bool { match wb_pid_tid() { .Some((_, _, m)) => m, .None => false } }
+    fn has_guest_dispatcher() -> bool { wb_can_invoke_guest() }
+    fn is_valid_guest_wndproc(addr: u64) -> bool { wb_is_valid_callback(addr) }
+    fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
+    fn call_guest8(addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wb_call_guest(sh, addr, a) ?? 0u64
+    }
+    fn call_guest13(addr: u64, a: [u64; 13]) -> Option<u64> {
+        let s: [u64; 13] = a
+        wb_call_guest(sh, addr, s)
+    }
+    fn sleep_ms(ms: u32) {
+        let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, ms.to_u64())
+    }
+
+    // Class registry bridge (4)
+    fn find_class_by_atom(_atom: u16) -> win32_user32_c.ClassLookup { .Unavailable }
+    fn find_class_by_name(_name: str) -> win32_user32_c.ClassLookup { .Unavailable }
+    fn unregister_class(is_atom: bool, atom: u16, name: str, inst: u64) -> win32_user32_c.HostStatus {
+        if is_atom {
+            let .Some(ok) = wb_fwd2(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, atom.to_u64(), inst) else { return .Unavailable }
+            return if ok != 0u64 { .Ok } else { .Err(win32_rt_base.tls_get_last_error()) }
+        }
+        let .Some(sc) = wb_scratch_alloc(name.len() * 4u64 + 8u64) else { return .Unavailable }
+        defer wb_scratch_free(sc)
+        if wb_stage_wstr(sc.0, sc.1, name).is_none() { return .Err(WB_ERR_INVALID_PARAMETER) }
+        let .Some(ok) = wb_fwd2(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, sc.0, inst) else { return .Unavailable }
+        if ok != 0u64 { .Ok } else { .Err(win32_rt_base.tls_get_last_error()) }
+    }
+    fn class_has_windows(_atom: u16, _name: str) -> bool { false }
+
+    // Window queries and mutations (58)
+    fn desktop_hwnd() -> u64 { wb_desktop_hwnd() }
+    fn desktop_handle_allowed(h: u64) -> bool { h != 0u64 }
+    fn window_exists(h: u64) -> bool { wb_is_window(h) }
+    fn window_snapshot(h: u64) -> Option<win32_user32_c.WindowSnapshot> {
+        let s = wb_win_snap(h)?
+        let cr = WbRect {
+            left: s.client_origin_x
+            top: s.client_origin_y
+            right: s.client_origin_x + (s.client.right - s.client.left)
+            bottom: s.client_origin_y + (s.client.bottom - s.client.top)
+        }
+        .Some(win32_user32_c.WindowSnapshot {
+            hwnd: s.hwnd
+            tid: s.tid.to_u64()
+            parent: s.parent
+            owner: s.owner
+            instance: s.instance
+            id: s.id
+            style: s.style
+            exstyle: s.exstyle
+            rect: wb_c_rect(s.outer)
+            client: wb_c_rect(cr)
+            normal: wb_c_rect(s.outer)
+            visible: s.visible
+            enabled: s.enabled
+            minimized: s.minimized
+            maximized: s.maximized
+            is_top_level: (s.style & 0x4000_0000u32) == 0u32
+        })
+    }
+    fn is_window_visible(h: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsWindowVisible", h)) }
+    fn is_window_enabled(h: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsWindowEnabled", h)) }
+    fn is_window_unicode(h: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsWindowUnicode", h)) }
+    fn is_iconic(h: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 10u64, h)) }
+    fn is_zoomed(h: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsZoomed", h)) }
+    fn client_size(h: u64) -> Option<(i32, i32)> {
+        let r = wb_client_rect(h)?
+        .Some((r.right - r.left, r.bottom - r.top))
+    }
+    fn client_origin_screen(h: u64) -> Option<win32_user32_c.Point> {
+        let (x, y) = wb_client_to_screen(h, 0i32, 0i32)?
+        .Some(win32_user32_c.Point { x, y })
+    }
+    fn window_rect_screen(h: u64) -> Option<win32_user32_c.Rect> {
+        let r = wb_window_rect(h)?
+        .Some(wb_c_rect(r))
+    }
+    fn screen_rects(h: u64) -> Option<win32_user32_c.ScreenRects> {
+        let s = wb_win_snap(h)?
+        let cr = WbRect {
+            left: s.client_origin_x
+            top: s.client_origin_y
+            right: s.client_origin_x + (s.client.right - s.client.left)
+            bottom: s.client_origin_y + (s.client.bottom - s.client.top)
+        }
+        .Some(win32_user32_c.ScreenRects { outer: wb_c_rect(s.outer), client: wb_c_rect(cr), style: s.style, exstyle: s.exstyle })
+    }
+    fn children_of(_p: u64) -> Vec<u64> { [] }
+    fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
+    fn internal_text(h: u64) -> Option<Vec<u16>> { wb_window_text_units(h) }
+    fn set_internal_text(h: u64, text: [u16]) { wb_set_window_text_units(h, text) }
+    fn set_window_style(h: u64, style: u32, _dirty: bool) {
+        let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, h, wb_i32(-16i32), style.to_u64())
+    }
+    fn set_window_exstyle(h: u64, exstyle: u32) {
+        let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, h, wb_i32(-20i32), exstyle.to_u64())
+    }
+    fn set_window_id(h: u64, id: u64) {
+        let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, h, wb_i32(-12i32), id)
+    }
+    fn set_window_nc_activated(_h: u64, _active: bool) {}
+    fn set_window_arranged(_h: u64, _ha: bool, _a: win32_user32_c.Rect, _n: win32_user32_c.Rect) {}
+    fn set_window_pos(h: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool {
+        let a: [u64; 7] = [h, after, wb_i32(x), wb_i32(y), wb_i32(cx), wb_i32(cy), flags.to_u64()]
+        wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a))
+    }
+    fn move_window(h: u64, x: i32, y: i32, cx: i32, cy: i32, repaint: bool) -> bool {
+        let a: [u64; 6] = [h, wb_i32(x), wb_i32(y), wb_i32(cx), wb_i32(cy), wb_b(repaint)]
+        wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 2u64, a))
+    }
+    fn show_window(h: u64, cmd: i32) -> bool {
+        wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, h, wb_i32(cmd)))
+    }
+    fn enable_window(h: u64, enable: bool) -> bool {
+        wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, h, wb_b(enable)))
+    }
+    fn destroy_window(h: u64) -> bool {
+        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, h))
+    }
+    fn create_window_ex_w(
+        exstyle: u32, class_ptr: u64, name_ptr: u64, style: u32,
+        x: i32, y: i32, cx: i32, cy: i32, parent: u64, menu: u64, instance: u64, param: u64,
+    ) -> u64 {
+        wb_create_window_w_raw(exstyle, class_ptr, name_ptr, style, x, y, cx, cy, parent, menu, instance, param)
+    }
+    fn invalidate_rect(h: u64, has_rect: bool, r: win32_user32_c.Rect, erase: bool) {
+        if !has_rect {
+            let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, h, 0u64, wb_b(erase))
+            return
+        }
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, h, sc.0, wb_b(erase))
+    }
+    fn invalidate_frame(h: u64) {
+        let a: [u64; 7] = [h, 0u64, 0u64, 0u64, 0u64, 0u64, 0x0037u64]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a)
+    }
+    fn update_window(h: u64) { let _ = wb_call1(sh, "user32.dll", "UpdateWindow", h) }
+    fn scroll_window_ex(h: u64, dx: i32, dy: i32, flags: u32) {
+        let a: [u64; 8] = [h, wb_i32(dx), wb_i32(dy), 0u64, 0u64, 0u64, 0u64, flags.to_u64()]
+        let _ = wb_call(sh, "user32.dll", "ScrollWindowEx", a)
+    }
+    fn begin_paint(h: u64) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(72u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 72u64)
+        wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 5u64, h, sc.0) ?? 0u64
+    }
+    fn end_paint(h: u64) {
+        let .Some(sc) = wb_scratch_alloc(72u64) else { return }
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 72u64)
+        let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 6u64, h, sc.0)
+    }
+    fn get_dc(h: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, h) ?? 0u64 }
+    fn release_dc(h: u64, dc: u64) { let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, h, dc) }
+    fn window_outer_dc(h: u64) -> u64 { wb_call1(sh, "user32.dll", "GetWindowDC", h) ?? 0u64 }
+    fn window_client_dc(h: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, h) ?? 0u64 }
+    fn dc_window_handle(dc: u64) -> u64 { wb_call1(sh, "user32.dll", "WindowFromDC", dc) ?? 0u64 }
+    fn client_to_screen(h: u64, pt: win32_user32_c.Point) -> Option<win32_user32_c.Point> {
+        let (x, y) = wb_client_to_screen(h, pt.x, pt.y)?
+        .Some(win32_user32_c.Point { x, y })
+    }
+    fn map_window_points(from: u64, to: u64, pt: win32_user32_c.Point) -> Option<win32_user32_c.Point> {
+        let sc = wb_scratch_alloc(16u64)?
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, pt.x.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, pt.y.cast_unsigned())
+        let _ = wb_call4(sh, "user32.dll", "MapWindowPoints", from, to, sc.0, 1u64)?
+        .Some(win32_user32_c.Point { x: port_guest_mem.GuestMemSys.rd_u32(sc.0).cast_signed(), y: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed() })
+    }
+    fn full_window_handle(h: u64) -> u64 { h }
+    fn get_dpi_for_window(h: u64) -> u32 {
+        let d = wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 6u64, h) ?? 96u64)
+        if d == 0u32 { 96u32 } else { d }
+    }
+    fn get_window_dpi_context(h: u64) -> i64 { (wb_call1(sh, "user32.dll", "GetWindowDpiAwarenessContext", h) ?? 0u64).cast_signed() }
+    fn set_thread_dpi_context(ctx: i64) -> i64 { (wb_call1(sh, "user32.dll", "SetThreadDpiAwarenessContext", ctx.cast_unsigned()) ?? 0u64).cast_signed() }
+    fn physical_child_rect(_p: u64, _r: win32_user32_c.Rect) -> Option<win32_user32_c.Rect> { .None }
+    fn dc_region_bounds(_h: u64, _o: bool) -> Option<win32_user32_c.Rect> { .None }
+    fn default_minmax(_s: u32, _e: u32) -> win32_user32_c.MinMaxInfo {
+        win32_user32_c.MinMaxInfo {
+            min_track: win32_user32_c.Point { x: 1i32, y: 1i32 }
+            max_track: win32_user32_c.Point { x: 1920i32, y: 1080i32 }
+        }
+    }
+    fn window_from_client(_h: u64, c: win32_user32_c.Rect, style: u32, exstyle: u32) -> win32_user32_c.Rect {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return c }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, c.left, c.top, c.right, c.bottom)
+        if wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 4u64, sc.0, style.to_u64(), 0u64, exstyle.to_u64())) {
+            wb_c_rect(wb_rd_rect(sc.0))
+        } else {
+            c
+        }
+    }
+    fn default_hit_test(h: u64, pt: win32_user32_c.Point) -> i64 {
+        let lp = (pt.x.cast_unsigned() & 0xFFFFu32).to_u64() | ((pt.y.cast_unsigned() & 0xFFFFu32).to_u64() << 16u32)
+        (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, h, 0x0084u64, 0u64, lp) ?? 0u64).cast_signed()
+    }
+    fn caption_bounds(_o: win32_user32_c.Rect, _c: win32_user32_c.Rect, _s: u32, _e: u32) -> Option<win32_user32_c.Rect> { .None }
+    fn caption_parts(_h: u64, _c: win32_user32_c.Rect, _s: u32, _e: u32) -> win32_user32_c.CaptionParts { win32_user32_c.CaptionParts {} }
+    fn default_nc_paint(_h: u64, _r: u64) {}
+    fn default_get_icon(_h: u64, _k: u64) -> u64 { 0u64 }
+    fn single_surface_mode() -> bool { false }
+    fn single_surface_has_rect(_s: u32) -> bool { false }
+    fn notify_win_event(event: u32, h: u64, id_object: i32, id_child: i32) {
+        let _ = wb_call4(sh, "user32.dll", "NotifyWinEvent", event.to_u64(), h, wb_i32(id_object), wb_i32(id_child))
+    }
+
+    // Messages and timers (7)
+    fn send_message(h: u64, m: u32, w: u64, l: i64) -> i64 {
+        (wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, h, m.to_u64(), w, l.cast_unsigned()) ?? 0u64).cast_signed()
+    }
+    fn send_message_checked(h: u64, m: u32, w: u64, l: i64) -> Option<i64> {
+        if !wb_is_window(h) { return .None }
+        let v = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, h, m.to_u64(), w, l.cast_unsigned())?
+        .Some(v.cast_signed())
+    }
+    fn post_message(h: u64, m: u32, w: u64, l: i64) {
+        let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, h, m.to_u64(), w, l.cast_unsigned())
+    }
+    fn def_window_proc_w(h: u64, m: u32, w: u64, l: i64) -> i64 {
+        (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, h, m.to_u64(), w, l.cast_unsigned()) ?? 0u64).cast_signed()
+    }
+    fn def_window_proc_a(h: u64, m: u32, w: u64, l: i64) -> i64 {
+        (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 6u64, h, m.to_u64(), w, l.cast_unsigned()) ?? 0u64).cast_signed()
+    }
+    fn set_system_timer(h: u64, id: u64, delay_ms: u32) {
+        let _ = wb_call4(sh, "user32.dll", "SetSystemTimer", h, id, delay_ms.to_u64(), 0u64)
+    }
+    fn kill_system_timer(h: u64, id: u64) {
+        let _ = wb_call2(sh, "user32.dll", "KillSystemTimer", h, id)
+    }
+
+    // Input, focus, and capture (9)
+    fn get_foreground_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64) ?? 0u64 }
+    fn set_foreground_window(h: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 8u64, h)) }
+    fn active_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64 }
+    fn focus_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64) ?? 0u64 }
+    fn set_focus(h: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, h) ?? 0u64 }
+    fn get_capture() -> u64 { wb_call0(sh, "user32.dll", "GetCapture") ?? 0u64 }
+    fn set_capture(h: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 9u64, h) ?? 0u64 }
+    fn release_capture() { let _ = wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 10u64) }
+    fn get_key_state(vk: i32) -> i16 { wb_lo16_i(wb_fwd1(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 0u64, wb_i32(vk)) ?? 0u64) }
+
+    // Metrics, menus, monitors, cursors, clipboard, dialogs (41)
+    fn get_system_metrics(index: i32) -> i32 {
+        match wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32(index)) {
+            .Some(v) => wb_lo32_i(v)
+            .None => provide { win32_user32_c.User32CHost.Unavailable } { win32_user32_c.User32CHost.get_system_metrics(index) }
+        }
+    }
+    fn get_minimized_metrics() -> Option<win32_user32_c.MinimizedMetrics> {
+        let sc = wb_scratch_alloc(24u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 20u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 20u32)
+        if !wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, 0x002Bu64, 20u64, sc.0, 0u64)) { return .None }
+        .Some(win32_user32_c.MinimizedMetrics {
+            width: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed()
+            horz_gap: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).cast_signed()
+            vert_gap: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 12u64).cast_signed()
+            arrange: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64).cast_signed()
+        })
+    }
+    fn get_wheel_scroll_lines() -> u32 {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return 3u32 }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 3u32)
+        if wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, 0x0068u64, 0u64, sc.0, 0u64)) {
+            port_guest_mem.GuestMemSys.rd_u32(sc.0)
+        } else {
+            3u32
+        }
+    }
+    fn get_sys_color(index: i32) -> u32 { wb_lo32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 1u64, wb_i32(index)) ?? 0u64) }
+    fn get_sys_color_brush(index: i32) -> u64 { wb_call1(sh, "user32.dll", "GetSysColorBrush", wb_i32(index)) ?? 0u64 }
+    fn primary_work_area() -> win32_user32_c.Rect {
+        match wb_primary_monitor_info() { .Some((_, w)) => wb_c_rect(w), .None => win32_user32_c.Rect {} }
+    }
+    fn work_area_for_window(h: u64) -> win32_user32_c.Rect {
+        let hm = wb_fwd2(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, h, 2u64) ?? 0u64
+        match wb_monitor_info(hm) { .Some((_, w)) => wb_c_rect(w), .None => win32_user32_c.Rect {} }
+    }
+    fn guest_monitors() -> Vec<win32_user32_c.MonitorRects> {
+        let out: Vec<win32_user32_c.MonitorRects> = []
+        if wb_primary_monitor_info() is .Some((r, w)) {
+            out.push(win32_user32_c.MonitorRects { rect: wb_c_rect(r), work: wb_c_rect(w) })
+        }
+        move out
+    }
+    fn get_menu(h: u64) -> u64 { wb_call1(sh, "user32.dll", "GetMenu", h) ?? 0u64 }
+    fn set_menu(h: u64, m: u64) -> bool { wb_nz(wb_call2(sh, "user32.dll", "SetMenu", h, m)) }
+    fn get_system_menu(h: u64, revert: bool) -> u64 { wb_call2(sh, "user32.dll", "GetSystemMenu", h, wb_b(revert)) ?? 0u64 }
+    fn is_menu(m: u64) -> bool { wb_nz(wb_call1(sh, "user32.dll", "IsMenu", m)) }
+    fn get_menu_item_count(m: u64) -> i32 { wb_lo32_i(wb_call1(sh, "user32.dll", "GetMenuItemCount", m) ?? std.u64.MAX) }
+    fn get_menu_state(m: u64, id: u32, flags: u32) -> u32 { wb_lo32(wb_call3(sh, "user32.dll", "GetMenuState", m, id.to_u64(), flags.to_u64()) ?? std.u32.MAX.to_u64()) }
+    fn get_menu_item_id(m: u64, pos: i32) -> u32 { wb_lo32(wb_call2(sh, "user32.dll", "GetMenuItemID", m, wb_i32(pos)) ?? std.u32.MAX.to_u64()) }
+    fn get_sub_menu(m: u64, pos: i32) -> u64 { wb_call2(sh, "user32.dll", "GetSubMenu", m, wb_i32(pos)) ?? 0u64 }
+    fn get_menu_item_bitmap(m: u64, pos: i32) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(80u64) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 80u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 80u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0x0080u32)
+        if wb_nz(wb_call4(sh, "user32.dll", "GetMenuItemInfoW", m, wb_i32(pos), 1u64, sc.0)) {
+            port_guest_mem.GuestMemSys.rd_u64(sc.0 + 72u64)
+        } else {
+            0u64
+        }
+    }
+    fn append_menu_w(m: u64, flags: u32, id: u64, text_ptr: u64) -> bool { wb_nz(wb_call4(sh, "user32.dll", "AppendMenuW", m, flags.to_u64(), id, text_ptr)) }
+    fn insert_menu_w(m: u64, pos: u32, flags: u32, id: u64, text_ptr: u64) -> bool {
+        let a: [u64; 5] = [m, pos.to_u64(), flags.to_u64(), id, text_ptr]
+        wb_nz(wb_call(sh, "user32.dll", "InsertMenuW", a))
+    }
+    fn remove_menu(m: u64, pos: u32, flags: u32) -> bool { wb_nz(wb_call3(sh, "user32.dll", "RemoveMenu", m, pos.to_u64(), flags.to_u64())) }
+    fn enable_menu_item(m: u64, id: u32, flags: u32) -> i32 { wb_lo32_i(wb_call3(sh, "user32.dll", "EnableMenuItem", m, id.to_u64(), flags.to_u64()) ?? std.u64.MAX) }
+    fn get_menu_default_item(m: u64, by_pos: u32, flags: u32) -> u32 { wb_lo32(wb_call3(sh, "user32.dll", "GetMenuDefaultItem", m, by_pos.to_u64(), flags.to_u64()) ?? std.u32.MAX.to_u64()) }
+    fn set_menu_default_item(m: u64, id: u32, by_pos: u32) { let _ = wb_call3(sh, "user32.dll", "SetMenuDefaultItem", m, id.to_u64(), by_pos.to_u64()) }
+    fn draw_menu_bar(h: u64) { let _ = wb_call1(sh, "user32.dll", "DrawMenuBar", h) }
+    fn load_icon_w(inst: u64, name_ptr: u64) -> u64 { wb_call2(sh, "user32.dll", "LoadIconW", inst, name_ptr) ?? 0u64 }
+    fn load_cursor_w(inst: u64, name_ptr: u64) -> u64 { wb_call2(sh, "user32.dll", "LoadCursorW", inst, name_ptr) ?? 0u64 }
+    fn load_bitmap_w(inst: u64, name_ptr: u64) -> u64 { wb_call2(sh, "user32.dll", "LoadBitmapW", inst, name_ptr) ?? 0u64 }
+    fn load_image_w(inst: u64, name_ptr: u64, kind: u32, cx: i32, cy: i32, flags: u32) -> u64 {
+        let a: [u64; 6] = [inst, name_ptr, kind.to_u64(), wb_i32(cx), wb_i32(cy), flags.to_u64()]
+        wb_call(sh, "user32.dll", "LoadImageW", a) ?? 0u64
+    }
+    fn icon_dimensions(hicon: u64) -> Option<(u32, u32)> {
+        let sc = wb_scratch_alloc(32u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 32u64)
+        if !wb_nz(wb_call2(sh, "user32.dll", "GetIconInfo", hicon, sc.0)) { return .None }
+        let hm = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+        let hc = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
+        defer {
+            if hm != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, hm) }
+            if hc != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, hc) }
+        }
+        let target = if hc != 0u64 { hc } else { hm }
+        let (w, h, _, _, _, _) = wb_gdi_bitmap_info(target)?
+        let ah = if h < 0i32 { -h } else { h }
+        let oh = if hc == 0u64 { ah / 2i32 } else { ah }
+        if w <= 0i32 || oh <= 0i32 { .None } else { .Some((w.to_u32(), oh.to_u32())) }
+    }
+    fn draw_icon_ex(dc: u64, x: i32, y: i32, hicon: u64, cx: i32, cy: i32) -> bool {
+        let a: [u64; 9] = [dc, wb_i32(x), wb_i32(y), hicon, wb_i32(cx), wb_i32(cy), 0u64, 0u64, 3u64]
+        wb_nz(wb_call(sh, "user32.dll", "DrawIconEx", a))
+    }
+    fn clipboard_read_unicode(h: u64, _multiline: bool) -> Option<Vec<u16>> { wb_clipboard_read_unicode(sh, h) }
+    fn clipboard_write_unicode(h: u64, text: [u16]) -> bool { wb_clipboard_write_unicode(h, text) }
+    fn get_dlg_item(dlg: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, dlg, wb_i32(id)) ?? 0u64 }
+    fn end_dialog(dlg: u64, result: i64) { let _ = wb_call2(sh, "user32.dll", "EndDialog", dlg, result.cast_unsigned()) }
+    fn run_modal_dialog(template_va: u64, _template_len: u64, owner: u64, dlgproc: u64, param: i64) -> i64 {
+        let a: [u64; 5] = [0u64, template_va, owner, dlgproc, param.cast_unsigned()]
+        (wb_call(sh, "user32.dll", "DialogBoxIndirectParamW", a) ?? std.u64.MAX).cast_signed()
+    }
+    fn dialog_font_units(hfont: u64) -> Option<(i32, i32)> {
+        let dc = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, 0u64)?
+        if dc == 0u64 { return .None }
+        defer { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dc) }
+        let old = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, dc, hfont) ?? 0u64
+        let res = wb_gdi_char_dims(sh, dc)
+        if old != 0u64 { let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, dc, old) }
+        res
+    }
+    fn dialog_proc_alias(_h: u64, _t: u64, _a: bool) -> u64 { 0u64 }
+    fn dialog_wow_get_info(_h: u64, _c: i32) -> u64 { 0u64 }
+    fn dialog_wow_run(_h: u64, _d: u64) -> i64 { 0i64 }
+    fn scroll_draw_target() -> Option<u64> { .None }
+    fn user_api_scroll_proc(_h: u64, _m: u32, _w: u64, _l: i64, _u: i32) -> Option<i64> { .None }
+
+    // GDI / drawing primitives (37)
+    fn gdi_get_object_type(h: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", h) ?? 0u64) }
+    fn gdi_get_bitmap_info(hbmp: u64) -> Option<win32_user32_c.BitmapInfo> {
+        let (w, h, _, planes, bpp, _) = wb_gdi_bitmap_info(hbmp)?
+        .Some(win32_user32_c.BitmapInfo { width: w, height: h, planes, bpp })
+    }
+    fn gdi_get_bitmap_bits_len(hbmp: u64) -> i32 {
+        wb_lo32_i(wb_fwd3(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 3u64, hbmp, 0u64, 0u64) ?? 0u64)
+    }
+    fn gdi_clone_bitmap(hbmp: u64, w: i32, h: i32, _bpp: u32) -> u64 {
+        let a: [u64; 5] = [hbmp, 0u64, wb_i32(w), wb_i32(h), 0x2000u64]
+        wb_call(sh, "user32.dll", "CopyImage", a) ?? 0u64
+    }
+    fn gdi_delete_object(h: u64) -> bool { wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, h)) }
+    fn gdi_get_current_object(dc: u64, kind: u32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, dc, kind.to_u64()) ?? 0u64 }
+    fn gdi_create_compatible_dc(dc: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, dc) ?? 0u64 }
+    fn gdi_create_compatible_bitmap(dc: u64, w: i32, h: i32) -> u64 { wb_fwd3(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 1u64, dc, wb_i32(w), wb_i32(h)) ?? 0u64 }
+    fn gdi_delete_dc(dc: u64) { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dc) }
+    fn gdi_select_object(dc: u64, h: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, dc, h) ?? 0u64 }
+    fn gdi_get_stock_object(idx: i32) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 2u64, wb_i32(idx)) ?? 0u64 }
+    fn gdi_save_dc(dc: u64) -> i32 { wb_lo32_i(wb_call1(sh, "gdi32.dll", "SaveDC", dc) ?? 0u64) }
+    fn gdi_restore_dc(dc: u64, level: i32) -> bool { wb_nz(wb_call2(sh, "gdi32.dll", "RestoreDC", dc, wb_i32(level))) }
+    fn gdi_intersect_clip_rect(dc: u64, r: win32_user32_c.Rect) -> i32 {
+        let a: [u64; 5] = [dc, wb_i32(r.left), wb_i32(r.top), wb_i32(r.right), wb_i32(r.bottom)]
+        wb_lo32_i(wb_call(sh, "gdi32.dll", "IntersectClipRect", a) ?? 0u64)
+    }
+    fn gdi_get_clip_box(dc: u64) -> (i32, win32_user32_c.Rect) {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return (0i32, win32_user32_c.Rect {}) }
+        defer wb_scratch_free(sc)
+        let k = wb_lo32_i(wb_call2(sh, "gdi32.dll", "GetClipBox", dc, sc.0) ?? 0u64)
+        (k, wb_c_rect(wb_rd_rect(sc.0)))
+    }
+    fn gdi_pat_blt(dc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
+        let a: [u64; 6] = [dc, wb_i32(x), wb_i32(y), wb_i32(w), wb_i32(h), rop.to_u64()]
+        wb_nz(wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, a))
+    }
+    fn gdi_bit_blt(dst: u64, dx: i32, dy: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> bool {
+        let a: [u64; 9] = [dst, wb_i32(dx), wb_i32(dy), wb_i32(w), wb_i32(h), src, wb_i32(sx), wb_i32(sy), rop.to_u64()]
+        wb_nz(wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 0u64, a))
+    }
+    fn gdi_stretch_blt(dst: u64, dr: win32_user32_c.Rect, src: u64, sr: win32_user32_c.Rect, rop: u32) -> bool {
+        let a: [u64; 11] = [
+            dst, wb_i32(dr.left), wb_i32(dr.top), wb_i32(dr.right - dr.left), wb_i32(dr.bottom - dr.top),
+            src, wb_i32(sr.left), wb_i32(sr.top), wb_i32(sr.right - sr.left), wb_i32(sr.bottom - sr.top),
+            rop.to_u64(),
+        ]
+        wb_nz(wb_call(sh, "gdi32.dll", "StretchBlt", a))
+    }
+    fn gdi_get_pixel(dc: u64, x: i32, y: i32) -> u32 { wb_lo32(wb_call3(sh, "gdi32.dll", "GetPixel", dc, wb_i32(x), wb_i32(y)) ?? std.u32.MAX.to_u64()) }
+    fn gdi_create_solid_brush(c: u32) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, c.to_u64()) ?? 0u64 }
+    fn gdi_set_bk_mode(dc: u64, m: i32) { let _ = wb_call2(sh, "gdi32.dll", "SetBkMode", dc, wb_i32(m)) }
+    fn gdi_set_bk_color(dc: u64, c: u32) { let _ = wb_call2(sh, "gdi32.dll", "SetBkColor", dc, c.to_u64()) }
+    fn gdi_set_text_color(dc: u64, c: u32) { let _ = wb_call2(sh, "gdi32.dll", "SetTextColor", dc, c.to_u64()) }
+    fn gdi_get_text_color(dc: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "GetTextColor", dc) ?? 0u64) }
+    fn gdi_text_out_w(dc: u64, x: i32, y: i32, text: [u16]) {
+        let .Some(sc) = wb_scratch_alloc(text.len() * 2u64 + 4u64) else { return }
+        defer wb_scratch_free(sc)
+        wb_stage_u16_z(sc.0, text)
+        let a: [u64; 5] = [dc, wb_i32(x), wb_i32(y), sc.0, text.len()]
+        let _ = wb_call(sh, "gdi32.dll", "TextOutW", a)
+    }
+    fn gdi_ext_text_out_w(dc: u64, x: i32, y: i32, opts: u32, r: win32_user32_c.Rect, text: [u16]) {
+        let _ = wb_gdi_ext_text_out_w(sh, dc, x, y, opts, WbRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, text)
+    }
+    fn gdi_tabbed_text_out_w(dc: u64, x: i32, y: i32, text: [u16], tabs: [i32], origin: i32) {
+        let tb = text.len() * 2u64 + 4u64
+        let .Some(sc) = wb_scratch_alloc(tb + tabs.len() * 4u64 + 4u64) else { return }
+        defer wb_scratch_free(sc)
+        wb_stage_u16_z(sc.0, text)
+        let tp = if tabs.is_empty() { 0u64 } else {
+            for i in 0u64..tabs.len() { port_guest_mem.GuestMemSys.wr_u32(sc.0 + tb + i * 4u64, tabs[i].cast_unsigned()) }
+            sc.0 + tb
+        }
+        let a: [u64; 8] = [dc, wb_i32(x), wb_i32(y), sc.0, text.len(), tabs.len(), tp, wb_i32(origin)]
+        let _ = wb_call(sh, "user32.dll", "TabbedTextOutW", a)
+    }
+    fn gdi_get_char_dimensions(dc: u64) -> Option<(i32, i32)> { wb_gdi_char_dims(sh, dc) }
+    fn gdi_get_text_extent_ex_w(dc: u64, text: [u16]) -> Option<Vec<i32>> {
+        if text.is_empty() { return .Some([]) }
+        let n = text.len()
+        let tb = n * 2u64 + 8u64
+        let sc = wb_scratch_alloc(16u64 + tb + n * 4u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 16u64)
+        wb_stage_u16_z(sc.0 + 16u64, text)
+        let dx_va = sc.0 + 16u64 + tb
+        let a: [u64; 7] = [dc, sc.0 + 16u64, n, 0x7FFF_FFFFu64, sc.0 + 8u64, dx_va, sc.0]
+        if !wb_nz(wb_call(sh, "gdi32.dll", "GetTextExtentExPointW", a)) { return .None }
+        let out: Vec<i32> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(port_guest_mem.GuestMemSys.rd_u32(dx_va + i * 4u64).cast_signed()) }
+        .Some(move out)
+    }
+    fn gdi_get_text_extent_cx(dc: u64, text: [u16]) -> Option<i32> {
+        let (cx, _) = wb_gdi_text_extent_w(dc, text)?
+        .Some(cx)
+    }
+    fn fill_rect(dc: u64, r: win32_user32_c.Rect, brush: u64) -> bool { wb_gdi_fill_rect(dc, r.left, r.top, r.right, r.bottom, brush) }
+    fn frame_rect(dc: u64, r: win32_user32_c.Rect, brush: u64) -> bool {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        wb_nz(wb_call3(sh, "user32.dll", "FrameRect", dc, sc.0, brush))
+    }
+    fn invert_rect(dc: u64, r: win32_user32_c.Rect) -> bool {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        wb_nz(wb_call2(sh, "user32.dll", "InvertRect", dc, sc.0))
+    }
+    fn draw_focus_rect(dc: u64, r: win32_user32_c.Rect) {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 6u64, dc, sc.0)
+    }
+    fn draw_edge(dc: u64, r: win32_user32_c.Rect, edge: u32, flags: u32) -> bool {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        wb_nz(wb_call4(sh, "user32.dll", "DrawEdge", dc, sc.0, edge.to_u64(), flags.to_u64()))
+    }
+    fn draw_frame_control(dc: u64, r: win32_user32_c.Rect, kind: u32, state: u32) -> Option<win32_user32_c.Rect> {
+        let sc = wb_scratch_alloc(16u64)?
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        if !wb_nz(wb_call4(sh, "user32.dll", "DrawFrameControl", dc, sc.0, kind.to_u64(), state.to_u64())) { return .None }
+        .Some(wb_c_rect(wb_rd_rect(sc.0)))
+    }
+    fn draw_caption(h: u64, dc: u64, r: win32_user32_c.Rect, flags: u32) -> bool {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        wb_nz(wb_call4(sh, "user32.dll", "DrawCaption", h, dc, sc.0, flags.to_u64()))
+    }
+    fn draw_text_w(dc: u64, text: [u16], r: win32_user32_c.Rect, flags: u32) -> (i32, win32_user32_c.Rect) {
+        let .Some(sc) = wb_scratch_alloc(16u64 + text.len() * 2u64 + 4u64) else { return (0i32, r) }
+        defer wb_scratch_free(sc)
+        wb_wr_rect(sc.0, r.left, r.top, r.right, r.bottom)
+        wb_stage_u16_z(sc.0 + 16u64, text)
+        let a: [u64; 5] = [dc, sc.0 + 16u64, text.len(), sc.0, flags.to_u64()]
+        let ht = wb_lo32_i(wb_call(sh, "user32.dll", "DrawTextW", a) ?? 0u64)
+        (ht, wb_c_rect(wb_rd_rect(sc.0)))
+    }
+
+    // NLS / VFS / DWM / win32u (15)
+    fn wide_to_mb(cp: u32, units: [u16]) -> Result<Vec<u8>, u32> {
+        match wb_wide_to_mb(cp, units) {
+            .Some(v) => .Ok(move v)
+            .None => .Err(WB_ERR_NOT_SUPPORTED)
+        }
+    }
+    fn is_valid_locale(lcid: u32) -> bool { wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 4u64, lcid.to_u64(), 1u64)) }
+    fn get_user_default_lcid() -> u32 { wb_lo32(wb_call0(sh, "kernel32.dll", "GetUserDefaultLCID") ?? 0x0409u64) }
+    fn enum_directory(pattern: str) -> Result<Vec<win32_user32_c.DirEntry>, u32> {
+        let .Some(res) = wb_list_dir_pattern(pattern) else { return .Err(WB_ERR_NOT_SUPPORTED) }
+        let raw = res?
+        let out: Vec<win32_user32_c.DirEntry> = Vec.with_capacity(raw.len())
+        for (name, attrs) in move raw { out.push(win32_user32_c.DirEntry { attrs, name }) }
+        .Ok(move out)
+    }
+    fn get_logical_drives() -> u32 { wb_lo32(wb_call0(sh, "kernel32.dll", "GetLogicalDrives") ?? 0u64) }
+    fn dwm_set_accent(_h: u64, _p0: u32, _p1: u32, _p2: u32, _p3: u32) -> bool { false }
+    fn dwm_set_caption_attribute(h: u64, selector: u32, value: u32) -> i32 {
+        let .Some(sc) = wb_scratch_alloc(16u64) else { return -0x7FFF_BFFFi32 }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, value)
+        wb_lo32_i(wb_call4(sh, "dwmapi.dll", "DwmSetWindowAttribute", h, selector.to_u64(), sc.0, 4u64) ?? (-0x7FFF_BFFFi32).to_i64().cast_unsigned())
+    }
+    fn nt_user_acquire_iam_key(key_out: u64) -> Option<i32> {
+        let v = wb_call1(sh, "win32u.dll", "NtUserAcquireIAMKey", key_out)?
+        .Some(wb_lo32_i(v))
+    }
+    fn nt_user_enable_iam_access(key_ptr: u64, enable: i32) -> Option<i32> {
+        let v = wb_call2(sh, "win32u.dll", "NtUserEnableIAMAccess", key_ptr, wb_i32(enable))?
+        .Some(wb_lo32_i(v))
+    }
+    fn nt_user_register_window_arrangement_callout(h: u64, register: i32) -> Option<i32> {
+        let v = wb_call2(sh, "win32u.dll", "NtUserRegisterWindowArrangementCallout", h, wb_i32(register))?
+        .Some(wb_lo32_i(v))
+    }
+    fn nt_user_enable_shell_window_management_behavior(mask: u32, flags: u32) -> Option<i32> {
+        let v = wb_call2(sh, "win32u.dll", "NtUserEnableShellWindowManagementBehavior", mask.to_u64(), flags.to_u64())?
+        .Some(wb_lo32_i(v))
+    }
+    fn win32u_delegate_move_size_to_shell(_h: u64, _e: u64) -> bool { false }
+    fn win32u_on_begin_size_drag(_h: u64, _id: u64, _e: u64, _k: bool) {}
+    fn win32u_on_move_drag_motion(_h: u64, _id: u64, _pt: win32_user32_c.Point, _mn: win32_user32_c.Point, _mx: win32_user32_c.Point) {}
+    fn win32u_validate_custom_dock_drop(_h: u64, _id: u64, _mn: win32_user32_c.Point, _mx: win32_user32_c.Point) -> Option<win32_user32_c.Rect> { .None }
+}
