@@ -124,9 +124,10 @@ priv fn untag_k32_ext_handle(h: u64) -> Option<u64> {
 }
 
 /// Return `true` iff `h` carries `K32_EXT_HANDLE_TAG` (`0x6B << 56`, covering
-/// anonymous pipes, IOCPs, Toolhelp32 snapshots, and job objects).
+/// IOCPs, Toolhelp32 snapshots, job objects, and spawned child handles) or the
+/// low 32-bit `K32_PIPE_HANDLE_TAG` band (named and anonymous pipes).
 pub fn is_k32_ext_handle(h: u64) -> bool {
-    (h & TP_HANDLE_TAG_MASK) == K32_EXT_HANDLE_TAG
+    (h & TP_HANDLE_TAG_MASK) == K32_EXT_HANDLE_TAG || is_low_pipe_handle(h)
 }
 
 /// Return `true` iff `h` is owned directly by `Kernel32State` and must be
@@ -137,7 +138,7 @@ pub fn is_k32_owned_handle(h: u64) -> bool {
 
 /// Return `true` iff `h` is a live pipe handle owned by `state`.
 pub fn is_pipe_handle(state: Kernel32State, h: u64) -> bool {
-    let .Some(raw) = untag_k32_ext_handle(h) else { return false }
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else { return false }
     match state.k32_handles.get(raw) {
         .Some(.PipeEnd(_)) | .Some(.NamedPipeServer(_)) | .Some(.NamedPipeClient(_)) => true
         _ => false
@@ -147,7 +148,7 @@ pub fn is_pipe_handle(state: Kernel32State, h: u64) -> bool {
 /// Return `true` iff `h` is a live, open, empty blocking pipe read handle
 /// (useful for embedding runners implementing unlocked cross-thread pipe reads).
 pub fn pipe_try_read_would_block(state: Kernel32State, h: u64) -> bool {
-    let .Some(raw) = untag_k32_ext_handle(h) else { return false }
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else { return false }
     let pipe_id = match state.k32_handles.get(raw) {
         .Some(.PipeEnd(pe)) if !pe.is_write => pe.pipe_id
         .Some(obj) if (obj is .NamedPipeServer(_)) || (obj is .NamedPipeClient(_)) => {
@@ -222,13 +223,17 @@ pub fn close_k32_handle(
     if is_file_mapping_handle(h) {
         return close_file_mapping(mut state, h)
     }
-    let .Some(raw) = untag_k32_ext_handle(h) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
     match (try state.k32_handles.close(raw)) {
-        .Ok(.Released { .. }) => 1
+        .Ok(.Released { .. }) => {
+            release_low_pipe_handle(mut state, h)
+            1
+        }
         .Ok(.Destroyed { value, .. }) => {
+            release_low_pipe_handle(mut state, h)
             finalize_k32_ext_obj(mut state, h, value)
             1
         }
@@ -260,7 +265,7 @@ pub fn duplicate_k32_ext_handle(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
-    let .Some(raw) = untag_k32_ext_handle(src_handle) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, src_handle) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -279,7 +284,16 @@ pub fn duplicate_k32_ext_handle(
             return 0
         }
     }
-    let dup_h = tag_k32_ext_handle(dup_raw)
+    let dup_h = if is_low_pipe_handle(src_handle) {
+        let .Some(lh) = alloc_low_pipe_handle(mut state, dup_raw) else {
+            let _ = (try state.k32_handles.close(dup_raw)).is_ok()
+            set_last_error_raw(win32_rt_base.HandleError.TableFull.win32_code())
+            return 0
+        }
+        lh
+    } else {
+        tag_k32_ext_handle(dup_raw)
+    }
     if !guest_write_u64(dst_handle_va, dup_h) {
         let _ = close_k32_handle(mut state, dup_h)
         set_last_error_raw(ERROR_NOACCESS)
@@ -301,7 +315,7 @@ pub fn get_k32_ext_handle_information(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let .Some(raw) = untag_k32_ext_handle(h_object) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, h_object) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -323,7 +337,7 @@ pub fn set_k32_ext_handle_information(
     dw_mask: u32,
     dw_flags: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(raw) = untag_k32_ext_handle(h_object) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, h_object) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -374,7 +388,7 @@ priv fn destroy_k32_ext_handles(mut state: Kernel32State) needs { port_guest_mem
 // ---------------------------------------------------------------------------
 
 priv fn lookup_pipe_end(state: Kernel32State, h: u64) -> Option<PipeEndObj> {
-    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else { return .None }
     match state.k32_handles.get(raw) {
         .Some(.PipeEnd(pe)) => .Some(pe)
         _ => .None
@@ -382,7 +396,7 @@ priv fn lookup_pipe_end(state: Kernel32State, h: u64) -> Option<PipeEndObj> {
 }
 
 priv fn lookup_named_pipe(state: Kernel32State, h: u64) -> Option<K32ExtObj> {
-    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    let .Some(raw) = resolve_k32_ext_handle(state, h) else { return .None }
     match state.k32_handles.get(raw) {
         .Some(.NamedPipeServer(id)) => .Some(.NamedPipeServer(id))
         .Some(.NamedPipeClient(id)) => .Some(.NamedPipeClient(id))
@@ -456,6 +470,19 @@ pub fn create_pipe(
             return 0
         }
     }
+    let .Some(hr) = alloc_low_pipe_handle(mut state, r_raw) else {
+        let _ = (try state.k32_handles.close(r_raw)).is_ok()
+        let _ = (try state.k32_handles.close(w_raw)).is_ok()
+        set_last_error_raw(win32_rt_base.HandleError.TableFull.win32_code())
+        return 0
+    }
+    let .Some(hw) = alloc_low_pipe_handle(mut state, w_raw) else {
+        release_low_pipe_handle(mut state, hr)
+        let _ = (try state.k32_handles.close(r_raw)).is_ok()
+        let _ = (try state.k32_handles.close(w_raw)).is_ok()
+        set_last_error_raw(win32_rt_base.HandleError.TableFull.win32_code())
+        return 0
+    }
     state.pipes.insert(pipe_id, PipeChannel {
         buf: Vec.new()
         read_pos: 0
@@ -464,8 +491,8 @@ pub fn create_pipe(
         read_open: true
         write_open: true
     })
-    let _ = guest_write_u64(read_out_va, tag_k32_ext_handle(r_raw))
-    let _ = guest_write_u64(write_out_va, tag_k32_ext_handle(w_raw))
+    let _ = guest_write_u64(read_out_va, hr)
+    let _ = guest_write_u64(write_out_va, hw)
     1
 }
 

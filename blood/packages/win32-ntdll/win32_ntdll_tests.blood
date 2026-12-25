@@ -2129,7 +2129,22 @@ test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2,
         let _ = guest_write_u64(cid_va, state.config.pid.to_u64())
         assert nt_open_process(mut state, out_p, 0, 0, cid_va) == STATUS_SUCCESS
         let opened_p = guest_read_u64(out_p) ?? 0
+        assert opened_p != 0u64 && opened_p != CURRENT_PROCESS_HANDLE
+        assert (opened_p & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64().cast_unsigned() == opened_p
         assert state.handles.kind_of(opened_p) == .Some(.Process)
+        let zero_to_va = scratch + 0x70
+        let _ = guest_write_u64(zero_to_va, 0u64)
+        assert nt_wait_for_single_object(mut state, opened_p, 0u8, zero_to_va) == STATUS_TIMEOUT
+        let dir_p = nt_open_current_process_handle(mut state, state.config.pid, true)
+        let dir_h = match dir_p {
+            .Ok(v) => v
+            .Err(_) => 0u64
+        }
+        assert dir_h != 0u64 && dir_h != CURRENT_PROCESS_HANDLE && dir_h != opened_p
+        assert state.handles.kind_of(dir_h) == .Some(.Process)
+        assert state.handles.flags(dir_h) == .Some(HANDLE_FLAG_INHERIT)
+        assert nt_wait_for_single_object(mut state, dir_h, 0u8, zero_to_va) == STATUS_TIMEOUT
+        assert nt_close(mut state, dir_h) == STATUS_SUCCESS
         let tok_va = scratch + 0x40
         assert nt_open_process_token(state, opened_p, 0, tok_va) == STATUS_SUCCESS
         assert (guest_read_u64(tok_va) ?? 0) == CURRENT_PROCESS_TOKEN

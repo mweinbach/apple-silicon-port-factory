@@ -4,10 +4,14 @@
 /// `CreateFile{A,W}` opening `\\.\pipe\...`, byte/message mode `ReadFile` /
 /// `WriteFile` / `PeekNamedPipe`, overlapped connect + `CancelIo{,Ex}`).
 ///
-/// Server and client endpoints share `K32_EXT_HANDLE_TAG` (`0x6B << 56`) so
+/// Server and client endpoints (plus anonymous pipes from `CreatePipe`) use the
+/// low positive sign-extended 32-bit `K32_PIPE_HANDLE_TAG` band
+/// (`0x4000_0004..=0x7F00_00FC`, disjoint from `nt.handles` across all
+/// generations), recognized by `is_k32_ext_handle` / `is_k32_owned_handle` so
 /// `CloseHandle`, `DuplicateHandle`, `GetFileType`, `FlushFileBuffers`,
 /// `Get/SetHandleInformation`, and IOCP association integrate with zero edits
-/// to `win32-ntdll` or `port-runner`.
+/// to `win32-ntdll` or `port-runner` while satisfying signed 32-bit `HANDLE`
+/// round-trips (`(HANDLE)(intptr_t)(int)h == h`).
 namespace win32_kernel32
 
 pub const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001
@@ -32,6 +36,10 @@ priv const NP_STATE_CONNECTED: u8 = 1
 priv const NP_STATE_DISCONNECTED: u8 = 2
 priv const NP_MAX_NAME_CHARS: u64 = 259
 priv const STATUS_CANCELLED_NP: i32 = -0x3FFF_FEE0 // 0xC000_0120
+priv const K32_PIPE_HI_BASE: u32 = 0x40
+priv const K32_PIPE_HI_COUNT: u32 = 64
+priv const K32_PIPE_LO_COUNT: u32 = 63
+priv const K32_PIPE_SLOTS: u32 = K32_PIPE_HI_COUNT * K32_PIPE_LO_COUNT
 
 priv const NP_READ_ACCESS_MASK: u32 =
     win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_ALL | win32_ntdll.FILE_READ_DATA
@@ -154,12 +162,15 @@ priv struct NamedPipeGroup {
     default_timeout: u32
 }
 
-/// Process-local registry of live named-pipe servers, clients, and connections.
+/// Process-local registry of live named-pipe servers, clients, and connections,
+/// plus the mapping from low 32-bit pipe handles to raw `k32_handles` tokens.
 priv struct NamedPipeTable {
     by_name: Map<str, NamedPipeGroup>
     servers: Map<u64, NamedPipeServer>
     clients: Map<u64, NamedPipeClient>
     conns: Map<u64, NamedPipeConn>
+    low_to_raw: Map<u64, u64>
+    next_low_slot: u32
 }
 
 priv fn named_pipe_table_new() -> NamedPipeTable {
@@ -168,6 +179,8 @@ priv fn named_pipe_table_new() -> NamedPipeTable {
         servers: Map.new()
         clients: Map.new()
         conns: Map.new()
+        low_to_raw: Map.new()
+        next_low_slot: 0u32
     }
 }
 
@@ -176,6 +189,50 @@ priv fn named_pipe_table_clear(mut t: NamedPipeTable) {
     t.servers.clear()
     t.clients.clear()
     t.conns.clear()
+    t.low_to_raw.clear()
+    t.next_low_slot = 0u32
+}
+
+priv fn is_low_pipe_handle(h: u64) -> bool {
+    (h & K32_PIPE_HANDLE_MASK) == K32_PIPE_HANDLE_TAG && (h & 0xFCu64) != 0u64
+}
+
+priv fn encode_low_pipe_slot(slot: u32) -> u64 {
+    let hi = (K32_PIPE_HI_BASE + (slot / K32_PIPE_LO_COUNT)).to_u64()
+    let lo = (1u32 + (slot % K32_PIPE_LO_COUNT)).to_u64()
+    (hi << 24u32) | (lo << 2u32)
+}
+
+priv fn alloc_low_pipe_handle(mut state: Kernel32State, raw: u64) -> Option<u64> {
+    if state.named_pipes.low_to_raw.len() >= K32_PIPE_SLOTS.to_u64() {
+        return .None
+    }
+    let cur = state.named_pipes.next_low_slot
+    let tried: u32 = 0u32
+    while tried < K32_PIPE_SLOTS {
+        let h = encode_low_pipe_slot(cur)
+        cur = if cur + 1u32 >= K32_PIPE_SLOTS { 0u32 } else { cur + 1u32 }
+        if !state.named_pipes.low_to_raw.contains(h) {
+            state.named_pipes.next_low_slot = cur
+            state.named_pipes.low_to_raw.insert(h, raw)
+            return .Some(h)
+        }
+        tried += 1u32
+    }
+    .None
+}
+
+priv fn release_low_pipe_handle(mut state: Kernel32State, h: u64) {
+    if is_low_pipe_handle(h) {
+        let _ = state.named_pipes.low_to_raw.remove(h)
+    }
+}
+
+priv fn resolve_k32_ext_handle(state: Kernel32State, h: u64) -> Option<u64> {
+    if is_low_pipe_handle(h) {
+        return state.named_pipes.low_to_raw.lookup(h)
+    }
+    untag_k32_ext_handle(h)
 }
 
 priv fn is_slash_u8(b: u8) -> bool {
@@ -335,6 +392,14 @@ priv fn create_named_pipe_common(
             return INVALID_HANDLE_VALUE
         }
     }
+    let .Some(h) = alloc_low_pipe_handle(mut state, raw) else {
+        let _ = (try state.k32_handles.close(raw)).is_ok()
+        if !group.servers.is_empty() {
+            state.named_pipes.by_name.insert(norm_name, move group)
+        }
+        set_last_error_raw(win32_rt_base.HandleError.TableFull.win32_code())
+        return INVALID_HANDLE_VALUE
+    }
     group.servers.push(sid)
     state.named_pipes.by_name.insert(norm_name.clone(), move group)
     state.named_pipes.servers.insert(sid, NamedPipeServer {
@@ -354,7 +419,7 @@ priv fn create_named_pipe_common(
         pending_handle: 0u64
     })
     set_last_error_raw(if existed { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS })
-    tag_k32_ext_handle(raw)
+    h
 }
 
 /// `CreateNamedPipeA`.
@@ -445,7 +510,13 @@ priv fn try_open_named_pipe(
             return .Some(INVALID_HANDLE_VALUE)
         }
     }
+    let .Some(h) = alloc_low_pipe_handle(mut state, raw) else {
+        let _ = (try state.k32_handles.close(raw)).is_ok()
+        set_last_error_raw(win32_rt_base.HandleError.TableFull.win32_code())
+        return .Some(INVALID_HANDLE_VALUE)
+    }
     let .Some(srv) = state.named_pipes.servers.remove(chosen_sid) else {
+        release_low_pipe_handle(mut state, h)
         let _ = (try state.k32_handles.close(raw)).is_ok()
         set_last_error_raw(ERROR_FILE_NOT_FOUND)
         return .Some(INVALID_HANDLE_VALUE)
@@ -491,7 +562,7 @@ priv fn try_open_named_pipe(
         }
     }
     set_last_error_raw(ERROR_SUCCESS)
-    .Some(tag_k32_ext_handle(raw))
+    .Some(h)
 }
 
 priv fn np_cancel_pending_connect(
@@ -518,7 +589,7 @@ pub fn connect_named_pipe(
     h_pipe: u64,
     ov_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(raw) = untag_k32_ext_handle(h_pipe) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, h_pipe) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0u32
     }
@@ -602,7 +673,7 @@ pub fn disconnect_named_pipe(
     nt: win32_ntdll.NtdllState,
     h_pipe: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(raw) = untag_k32_ext_handle(h_pipe) else {
+    let .Some(raw) = resolve_k32_ext_handle(state, h_pipe) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0u32
     }
@@ -683,7 +754,7 @@ priv fn np_cancel_io(
     h_pipe: u64,
     ov_filter: u64,
 ) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
-    let .Some(raw) = untag_k32_ext_handle(h_pipe) else { return .None }
+    let .Some(raw) = resolve_k32_ext_handle(state, h_pipe) else { return .None }
     let sid = match state.k32_handles.get(raw) {
         .Some(.NamedPipeServer(id)) => id
         .Some(.NamedPipeClient(_)) => return .Some(false)

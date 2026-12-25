@@ -1087,7 +1087,11 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             let src_h = args.arg(1)
             if is_k32_ext_handle(src_h) {
                 ret32(duplicate_k32_ext_handle(
-                    mut state, args.arg(0), src_h, args.arg(2), args.arg(3),
+                    mut state,
+                    normalize_self_process_handle(nt, args.arg(0)),
+                    src_h,
+                    normalize_self_process_handle(nt, args.arg(2)),
+                    args.arg(3),
                     args.u32(4), args.u32(5), args.u32(6),
                 ))
             } else {
@@ -1731,14 +1735,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
                 .Return64(0)
             }
         }
-        EXP_OPEN_PROCESS => {
-            if args.u32(2) == get_current_process_id(state) {
-                .Return64(CURRENT_PROCESS_HANDLE)
-            } else {
-                set_last_error_raw(ERROR_INVALID_PARAMETER)
-                .Return64(0)
-            }
-        }
+        EXP_OPEN_PROCESS => .Return64(open_process(state, mut nt, args.u32(0), args.u32(1), args.u32(2)))
         EXP_FLUSH_INSTRUCTION_CACHE => ret32(flush_instruction_cache(mut nt, args.arg(0), args.arg(1), args.arg(2)))
         EXP_ALLOC_CONSOLE => ret32(alloc_console(mut state))
         EXP_FREE_CONSOLE => ret32(free_console(mut state))
@@ -2010,7 +2007,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_K32_GET_MODULE_INFORMATION => ret32(k32_get_module_information(
             state, args.arg(0), args.arg(1), args.arg(2), args.u32(3),
         ))
-        EXP_IS_WOW64_PROCESS2 => ret32(is_wow64_process2(args.arg(0), args.arg(1), args.arg(2)))
+        EXP_IS_WOW64_PROCESS2 => ret32(is_wow64_process2(normalize_self_process_handle(nt, args.arg(0)), args.arg(1), args.arg(2)))
         EXP_GET_PROCESS_MITIGATION_POLICY => ret32(get_process_mitigation_policy(
             args.arg(0), args.arg(2), args.arg(3),
         ))
@@ -2029,7 +2026,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             .Return64(0)
         }
         EXP_OPEN_PROCESS_TOKEN => ret32(open_process_token(
-            args.arg(0), args.u32(1), args.arg(2),
+            normalize_self_process_handle(nt, args.arg(0)), args.u32(1), args.arg(2),
         ))
         EXP_GET_THREAD_ID => ret32(get_thread_id(state, args.arg(0)))
         EXP_RTL_RESTORE_CONTEXT => rtl_restore_context(args.arg(0), args.arg(1))

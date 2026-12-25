@@ -604,6 +604,7 @@ priv enum AcquireRecord {
     Semaphore(win32_rt_base.Semaphore)
     TimerAuto(u64)
     TimerManual
+    ProcessExited
 }
 
 @derive(Copy, Eq)
@@ -620,6 +621,8 @@ priv fn try_acquire_handle(
     tid: u64,
 ) -> TryAcquireOutcome needs { port_guest_mem.GuestMemSys } {
     let now = port_guest_mem.cntvct_ordered()
+    let is_proc = state.handles.kind_of(handle) == .Some(.Process)
+    let proc_exited = state.exit_code.is_some()
     let outcome: TryAcquireOutcome = .Invalid
     let _ = state.handles.get_mut(handle) { mut obj =>
         match obj {
@@ -662,7 +665,14 @@ priv fn try_acquire_handle(
                 }
                 obj = .Timer(tm)
             }
-            .File(_) | .Section(_) => outcome = .NotWaitable
+            .File(_) => outcome = .NotWaitable
+            .Section(_) => {
+                outcome = if is_proc {
+                    if proc_exited { .Acquired(.ProcessExited) } else { .Busy }
+                } else {
+                    .NotWaitable
+                }
+            }
         }
     }
     outcome
@@ -681,7 +691,7 @@ priv fn rollback_acquired(
             .EventAuto(ev) => {
                 let _ = (try ev.set()).is_ok()
             }
-            .EventManual | .TimerManual => {}
+            .EventManual | .TimerManual | .ProcessExited => {}
             .Mutant { mtx, abandoned } => {
                 if (try mtx.release_as(tid)).is_ok() && abandoned {
                     let _ = (try port_guest_mem.atomic_cas_u64(
@@ -712,7 +722,7 @@ priv fn rollback_acquired(
 priv fn validate_waitable_handle(state: NtdllState, handle: u64) -> i32 {
     let .Some(kind) = state.handles.kind_of(handle) else { return STATUS_INVALID_HANDLE }
     match kind {
-        .Event | .Mutex | .Semaphore | .Timer => STATUS_SUCCESS
+        .Event | .Mutex | .Semaphore | .Timer | .Process => STATUS_SUCCESS
         _ => STATUS_OBJECT_TYPE_MISMATCH
     }
 }
@@ -722,6 +732,7 @@ priv enum SyncObjKey {
     Event(u64)
     Mutant(u64)
     Semaphore(u64)
+    Process(u64)
 }
 
 /// Return `true` iff two validated live timer handles alias the same underlying `TimerObject`.
@@ -767,6 +778,7 @@ priv fn record_or_detect_dup_wait_obj(
         .Some(.Event(ev)) => .Some(.Event(ev.addr))
         .Some(.Mutant(mtx)) => .Some(.Mutant(mtx.addr))
         .Some(.Semaphore(sem)) => .Some(.Semaphore(sem.addr))
+        .Some(.Section(sec)) if sec.extra_id != 0u64 => .Some(.Process(sec.extra_id))
         _ => .None
     }
     if key_opt is .Some(key) {

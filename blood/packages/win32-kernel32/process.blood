@@ -32,8 +32,8 @@ pub fn terminate_process(
     h_process: u64,
     u_exit_code: u32,
 ) -> K32CallOutcome needs { port_guest_mem.GuestMemSys } {
-    if h_process == CURRENT_PROCESS_HANDLE {
-        return map_nt_outcome(win32_ntdll.nt_terminate_process(mut nt, h_process, u_exit_code))
+    if win32_ntdll.is_current_process_handle(nt, h_process) {
+        return map_nt_outcome(win32_ntdll.nt_terminate_process(mut nt, CURRENT_PROCESS_HANDLE, u_exit_code))
     }
     set_last_error_raw(ERROR_INVALID_HANDLE)
     .Return64(0)
@@ -70,7 +70,7 @@ pub fn get_exit_code_process(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    if h_process != CURRENT_PROCESS_HANDLE {
+    if !win32_ntdll.is_current_process_handle(nt, h_process) {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -80,6 +80,39 @@ pub fn get_exit_code_process(
         return 0
     }
     1
+}
+
+/// `OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId)`.
+/// Allocates a real, closeable `HandleKind.Process` handle in `nt.handles`
+/// when `dwProcessId` matches `GetCurrentProcessId()`, honoring `bInheritHandle`.
+/// Rejects unknown or zero PIDs with `ERROR_INVALID_PARAMETER` and returns `0`.
+pub fn open_process(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    _desired_access: u32,
+    inherit_handle: u32,
+    process_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let cur_pid = get_current_process_id(state)
+    if process_id == 0u32 || process_id != cur_pid {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match win32_ntdll.nt_open_current_process_handle(mut nt, cur_pid, inherit_handle != 0u32) {
+        .Ok(h) => h
+        .Err(st) => {
+            set_last_error_from_nt(st)
+            0u64
+        }
+    }
+}
+
+priv fn normalize_self_process_handle(nt: win32_ntdll.NtdllState, h: u64) -> u64 {
+    if win32_ntdll.is_current_process_handle(nt, h) { CURRENT_PROCESS_HANDLE } else { h }
 }
 
 // ---------------------------------------------------------------------------

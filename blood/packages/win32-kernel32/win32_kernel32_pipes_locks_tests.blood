@@ -3,6 +3,14 @@
 /// and POSIX `statvfs`-backed `GetDiskFreeSpace{Ex,}{A,W}`.
 namespace win32_kernel32
 
+priv fn is_sign_ext_i32_handle(h: u64) -> bool {
+    h != 0u64
+        && h != INVALID_HANDLE_VALUE
+        && h < 0x8000_0000u64
+        && (h & 3u64) == 0u64
+        && (h & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64().cast_unsigned() == h
+}
+
 priv fn write_cstr_pl(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
     for i in 0u64..s.len() {
         let _ = guest_write_u8(va + i, s.byte(i))
@@ -85,7 +93,14 @@ test "named pipe create connect duplex io message mode overlapped disconnect and
             1u32, 2048u32, 1024u32, 50u32, 0u64,
         )
         assert srv != INVALID_HANDLE_VALUE && get_last_error() == ERROR_SUCCESS
+        assert is_sign_ext_i32_handle(srv) && is_k32_ext_handle(srv) && is_k32_owned_handle(srv)
         assert is_pipe_handle(state, srv) && get_file_type_with_state(state, nt, srv) == FILE_TYPE_PIPE
+        // Low 32-bit pipe band is disjoint from nt.handles across all generations and std handles.
+        assert !is_k32_ext_handle(0x0000_0100u64) && !is_k32_owned_handle(0x0000_0100u64)
+        assert !is_k32_ext_handle(0x2B00_0100u64) && !is_k32_ext_handle(0x4000_0100u64)
+        assert !is_k32_ext_handle(0x7F00_0100u64) && !is_k32_ext_handle(0x4000_0000u64)
+        assert !is_k32_ext_handle(0x4000_0005u64) && !is_k32_ext_handle(0x8000_0004u64)
+        assert !is_k32_ext_handle(DEFAULT_STDIN_HANDLE) && !is_k32_ext_handle(CURRENT_PROCESS_HANDLE)
         assert wait_named_pipe_a(state, name_a_va, 0u32) == 1u32
 
         // Second instance with FIRST_PIPE_INSTANCE fails ERROR_ACCESS_DENIED; without it fails ERROR_PIPE_BUSY.
@@ -116,6 +131,21 @@ test "named pipe create connect duplex io message mode overlapped disconnect and
             0u32, 0u64, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0u64,
         )
         assert cli != INVALID_HANDLE_VALUE && get_last_error() == ERROR_SUCCESS
+        assert is_sign_ext_i32_handle(cli) && cli != srv && is_k32_ext_handle(cli)
+        let dup_va = buf + 0x528u64
+        assert duplicate_handle_checked(
+            mut state, mut nt, CURRENT_PROCESS_HANDLE, srv, CURRENT_PROCESS_HANDLE, dup_va,
+            0u32, 1u32, win32_ntdll.DUPLICATE_SAME_ACCESS,
+        ) == .Handled(1u32)
+        let srv_dup = guest_read_u64(dup_va) ?? 0u64
+        assert is_sign_ext_i32_handle(srv_dup) && srv_dup != srv && is_pipe_handle(state, srv_dup)
+        assert get_k32_ext_handle_information(state, srv_dup, fl_va) == 1u32
+        assert (guest_read_u32(fl_va) ?? 0u32) == win32_rt_base.HANDLE_FLAG_INHERIT
+        assert close_k32_handle(mut state, srv_dup) == 1u32
+        assert close_k32_handle(mut state, srv_dup) == 0u32 && get_last_error() == ERROR_INVALID_HANDLE
+        assert is_pipe_handle(state, srv)
+        let iocp = create_io_completion_port(mut state, nt, srv, 0u64, 0xCAFEu64, 0u32)
+        assert iocp != 0u64 && close_k32_handle(mut state, iocp) == 1u32
         assert get_overlapped_result_ex(srv, ov_va, n_va, 0u32, 0u32) == 1u32
         assert wait_named_pipe_w(state, name_va, 0u32) == 0u32
         assert get_last_error() == ERROR_SEM_TIMEOUT
@@ -171,7 +201,7 @@ test "named pipe create connect duplex io message mode overlapped disconnect and
         assert connect_named_pipe(mut state, nt, srv, ov_va) == 0u32
         assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
         let cli2 = create_file_w(mut state, mut nt, name_va, win32_ntdll.GENERIC_READ, 0u32, 0u64, OPEN_EXISTING, 0u32, 0u64)
-        assert cli2 != INVALID_HANDLE_VALUE
+        assert cli2 != INVALID_HANDLE_VALUE && is_sign_ext_i32_handle(cli2)
         assert write_file(mut state, mut nt, cli2, tx_va, 1u32, n_va, 0u64) == 0u32
         assert get_last_error() == ERROR_ACCESS_DENIED
         assert close_k32_handle(mut state, cli2) == 1u32
@@ -186,7 +216,7 @@ test "named pipe create connect duplex io message mode overlapped disconnect and
 
         // CreateNamedPipeA byte-mode NOWAIT pipe rejects READMODE_MESSAGE and reports ERROR_PIPE_LISTENING.
         let s_a = create_named_pipe_a(mut state, name_a_va, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 2u32, 0u32, 0u32, 0u32, 0u64)
-        assert s_a != INVALID_HANDLE_VALUE
+        assert s_a != INVALID_HANDLE_VALUE && is_sign_ext_i32_handle(s_a)
         assert connect_named_pipe(mut state, nt, s_a, 0u64) == 0u32
         assert get_last_error() == ERROR_PIPE_LISTENING
         let _ = guest_write_u32(mode_va, PIPE_READMODE_MESSAGE)

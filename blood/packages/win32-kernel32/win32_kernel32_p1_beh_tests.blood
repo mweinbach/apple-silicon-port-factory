@@ -185,17 +185,72 @@ test "p1 behavioral OpenProcess IsDebuggerPresent GetComputerNameW and console m
             restore_tls(tls)
         }
 
-        // OpenProcess compares against TEB PID (0x1000), not config default (1000).
+        // OpenProcess compares against TEB PID (0x1000), not config default (1000),
+        // and returns a real, closeable, sign-extended 32-bit HandleKind.Process handle.
         let open_ok = dispatch_kernel32(
             mut state, mut nt, "OpenProcess",
             win32_ntdll.Win64Args.from_host_call(0x0200u64, 0u64, 0x1000u64, 0u64, 0u64),
         )
-        assert open_ok == .Return64(CURRENT_PROCESS_HANDLE)
+        let hp = match open_ok {
+            .Return64(v) => v
+            _ => 0u64
+        }
+        assert is_sign_ext_i32_handle(hp) && hp != CURRENT_PROCESS_HANDLE
+        assert !is_k32_owned_handle(hp)
+        assert nt.handles.kind_of(hp) == .Some(.Process)
+        assert win32_ntdll.is_current_process_handle(nt, hp)
+        let info_va = buf + 0x200u64
+        assert get_handle_information(nt, hp, info_va) == 1u32
+        assert (guest_read_u32(info_va) ?? 99u32) == 0u32
+        let pbi_va = buf + 0x240u64
+        assert win32_ntdll.nt_query_information_process(nt, hp, win32_ntdll.PROCESS_BASIC_INFORMATION_CLASS, pbi_va, 48u32, info_va) == win32_ntdll.STATUS_SUCCESS
+        assert (guest_read_u64(pbi_va + 32u64) ?? 0u64) == 0x1000u64
+        assert get_exit_code_process(nt, hp, info_va) == 1u32
+        assert (guest_read_u32(info_va) ?? 0u32) == STILL_ACTIVE
+        assert wait_for_single_object(mut state, mut nt, hp, 0u32) == WAIT_TIMEOUT
+        let tok_va = buf + 0x280u64
+        assert dispatch_kernel32_by_id(mut state, mut nt, EXP_OPEN_PROCESS_TOKEN, win32_ntdll.Win64Args.from_regs(hp, 8u64, tok_va, 0, 0)) == .Return64(1u64)
+        assert (guest_read_u64(tok_va) ?? 0u64) == CURRENT_PROCESS_TOKEN
+        assert close_handle(mut nt, hp) == 1u32
+        assert nt.exit_code.is_none()
+        assert close_handle(mut nt, hp) == 0u32 && get_last_error() == ERROR_INVALID_HANDLE
+        assert !win32_ntdll.is_current_process_handle(nt, hp)
+
+        // Inheritable OpenProcess handle honors bInheritHandle=TRUE and works in DuplicateHandle
+        // (both as duplicated source and as source/target process duplicating a named pipe).
+        let hp_inh = open_process(state, mut nt, 0x100400u32, 1u32, 0x1000u32)
+        assert is_sign_ext_i32_handle(hp_inh) && hp_inh != CURRENT_PROCESS_HANDLE
+        assert get_handle_information(nt, hp_inh, info_va) == 1u32
+        assert (guest_read_u32(info_va) ?? 0u32) == win32_rt_base.HANDLE_FLAG_INHERIT
+        let dup_p_va = buf + 0x288u64
+        assert duplicate_handle(mut nt, hp_inh, hp_inh, hp_inh, dup_p_va, 0u32, 0u32, win32_ntdll.DUPLICATE_SAME_ACCESS) == 1u32
+        let hp_dup = guest_read_u64(dup_p_va) ?? 0u64
+        assert is_sign_ext_i32_handle(hp_dup) && hp_dup != hp_inh && nt.handles.kind_of(hp_dup) == .Some(.Process)
+        assert get_handle_information(nt, hp_dup, info_va) == 1u32 && (guest_read_u32(info_va) ?? 99u32) == 0u32
+        let pname_va = buf + 0x300u64
+        write_wstr(pname_va, "\\\\.\\pipe\\OpenProcDupTest")
+        let p_srv = create_named_pipe_w(mut state, pname_va, PIPE_ACCESS_DUPLEX, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64)
+        assert is_sign_ext_i32_handle(p_srv)
+        let dup_pipe_va = buf + 0x290u64
+        assert duplicate_handle_checked(mut state, mut nt, hp_inh, p_srv, hp_dup, dup_pipe_va, 0u32, 1u32, win32_ntdll.DUPLICATE_SAME_ACCESS) == .Handled(1u32)
+        let p_dup = guest_read_u64(dup_pipe_va) ?? 0u64
+        assert is_sign_ext_i32_handle(p_dup) && p_dup != p_srv
+        assert close_k32_handle(mut state, p_dup) == 1u32 && close_k32_handle(mut state, p_srv) == 1u32
+        assert close_handle(mut nt, hp_inh) == 1u32
+        assert win32_ntdll.is_current_process_handle(nt, hp_dup)
+        assert close_handle(mut nt, hp_dup) == 1u32
+        assert !win32_ntdll.is_current_process_handle(nt, hp_dup)
+
+        let open_zero = dispatch_kernel32(
+            mut state, mut nt, "OpenProcess",
+            win32_ntdll.Win64Args.from_host_call(0x0200u64, 0u64, 0u64, 0u64, 0u64),
+        )
+        assert open_zero == .Return64(0u64) && get_last_error() == ERROR_INVALID_PARAMETER
         let open_bad = dispatch_kernel32(
             mut state, mut nt, "OpenProcess",
             win32_ntdll.Win64Args.from_host_call(0x0200u64, 0u64, 0x9999u64, 0u64, 0u64),
         )
-        assert open_bad == .Return64(0u64)
+        assert open_bad == .Return64(0u64) && get_last_error() == ERROR_INVALID_PARAMETER
 
         // IsDebuggerPresent tracks PEB.BeingDebugged while pure compat fn stays 0.
         assert is_debugger_present() == 0u32

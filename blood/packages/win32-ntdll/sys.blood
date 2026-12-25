@@ -887,6 +887,23 @@ pub fn nt_open_process(
     STATUS_SUCCESS
 }
 
+/// Allocate a real, closeable `HandleKind.Process` handle for `pid` in `state.handles`
+/// without requiring guest scratch memory, setting `HANDLE_FLAG_INHERIT` when `inherit`
+/// is `true`.
+pub fn nt_open_current_process_handle(
+    mut state: NtdllState,
+    pid: u32,
+    inherit: bool,
+) -> Result<u64, i32> {
+    let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0u32 }
+    let h = try {
+        insert_extra_object(mut state, flags, 0u64, 0u32, .Process(pid))?
+    } catch {
+        e => return .Err(map_handle_err(e))
+    }
+    .Ok(h)
+}
+
 /// `NtOpenProcessToken(ProcessHandle, DesiredAccess, TokenHandle)`.
 /// Accepts `CURRENT_PROCESS_HANDLE` (or a duplicated process handle) and writes
 /// `CURRENT_PROCESS_TOKEN` (`-4`), matching `win32_kernel32.open_process_token`.
