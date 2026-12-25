@@ -1,0 +1,354 @@
+/// Additive macOS `'uchr'` / `UCKeyTranslate` keyboard translation helpers (for
+/// non-US layouts, dead keys, AltGr, and `win32-user-gdi-advapi` `ToUnicodeEx`)
+/// and `GCMouse` raw-delta source/deduplication helpers.
+/// Clean-room MIT/Apache-2.0.
+namespace win32_window
+
+/// Outcome of translating one keystroke via the native `'uchr'` /
+/// `UCKeyTranslate` bridge.
+@derive(Eq, Show)
+pub enum KeyTranslateOutcome {
+    /// One or more normalized UTF-16 code units produced.
+    Chars { pub units: Vec<u16> }
+    /// A dead key was entered; `units` carries the spacing dead-key glyph(s)
+    /// (matching Win32 `ToUnicodeEx` returning `-1`).
+    DeadKey { pub units: Vec<u16> }
+    /// The keystroke produced no character in the layout (or was a key-up).
+    None
+    /// Native `'uchr'` layout is unavailable (e.g. headless/non-macOS/invalid
+    /// buffer); callers should fall back to their static US layout table.
+    Unavailable
+}
+
+priv fn normalize_translated_units(
+    mac_keycode: u16,
+    mod_flags: u32,
+    raw: [u16; 16],
+    count: u32,
+) -> Vec<u16> {
+    let limit = if count < WIN_KBD_MAX_UNITS { count.to_u64() } else { WIN_KBD_MAX_UNITS.to_u64() }
+    let is_pure_ctrl = ((mod_flags & WIN_KBD_MOD_CTRL) != 0u32)
+        && ((mod_flags & (WIN_KBD_MOD_ALT | WIN_KBD_MOD_ALTGR)) == 0u32)
+    let out: Vec<u16> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let ch = raw[i]
+        if ch == 0u16 || (ch >= 0xF700u16 && ch <= 0xF8FFu16) {
+            continue
+        }
+        if ch == 0x007Fu16 {
+            out.push(0x0008u16)
+        } else if ch == 0x0003u16 && (mac_keycode == 0x004Cu16 || !is_pure_ctrl) {
+            out.push(0x000Du16)
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+priv fn decode_key_translate_result(
+    rc: i32,
+    status: u32,
+    mac_keycode: u16,
+    mod_flags: u32,
+    buf: [u16; 16],
+    out_len: u32,
+) -> KeyTranslateOutcome {
+    if rc != WIN_OK && rc != WIN_ERR_TOO_SMALL {
+        return .Unavailable
+    }
+    match status {
+        WIN_KBD_RES_CHARS => {
+            let units = normalize_translated_units(mac_keycode, mod_flags, buf, out_len)
+            if units.is_empty() {
+                .None
+            } else {
+                .Chars { units: move units }
+            }
+        }
+        WIN_KBD_RES_DEAD_KEY => {
+            let units = normalize_translated_units(mac_keycode, mod_flags, buf, out_len)
+            .DeadKey { units: move units }
+        }
+        WIN_KBD_RES_NONE => .None
+        _ => .Unavailable
+    }
+}
+
+/// Refresh the cached macOS `'uchr'` keyboard layout from the active Text Input
+/// Source (main thread + live GUI session only; never blocks on `dispatch_sync`).
+pub fn refresh_keyboard_layout() needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.kbd_refresh_layout())?
+}
+
+/// Return the monotonic generation of the cached `'uchr'` keyboard layout (`0`
+/// when no layout has been cached yet). Thread-safe.
+pub fn keyboard_layout_generation() -> u64 needs { WindowAppkitFfi } {
+    WindowAppkitFfi.kbd_layout_generation()
+}
+
+/// Translate a macOS `kVK_*` virtual keycode using the cached `'uchr'` layout.
+/// Thread-safe once the cache has been populated on the main thread (lazily
+/// initializes on the main thread when a GUI session is active).
+///
+/// Pass `WIN_KBD_MOD_*` bits in `mod_flags` (e.g. `ns_modifiers_to_kbd_mods` or
+/// `win32_key_state_to_kbd_mods`). Set `preserve_state = true` to mirror Win32
+/// `ToUnicodeEx` `wFlags` bit 2 (`0x0004`) and leave `dead_state` unchanged.
+pub fn key_to_unicode(
+    mac_keycode: u16,
+    mod_flags: u32,
+    preserve_state: bool,
+    mut dead_state: u32,
+) -> KeyTranslateOutcome needs { WindowAppkitFfi } {
+    let opts: u32 = if preserve_state { WIN_KBD_FLAG_PRESERVE_STATE } else { 0u32 }
+    let buf: [u16; 16] = [0u16; 16]
+    let out_len: u32 = 0u32
+    let status: u32 = WIN_KBD_RES_UNAVAILABLE
+    let rc = WindowAppkitFfi.key_to_unicode(
+        mac_keycode,
+        mod_flags,
+        opts,
+        mut dead_state,
+        mut buf,
+        WIN_KBD_MAX_UNITS,
+        mut out_len,
+        mut status,
+    )
+    decode_key_translate_result(rc, status, mac_keycode, mod_flags, buf, out_len)
+}
+
+/// Translate a macOS `kVK_*` virtual keycode against an explicit `'uchr'` byte
+/// slice (thread-safe and headless-safe on macOS; unaligned slices are copied
+/// internally). Returns `.Unavailable` for empty/invalid buffers or non-macOS.
+pub fn key_to_unicode_with_uchr(
+    uchr: [u8],
+    kbd_type: u32,
+    mac_keycode: u16,
+    mod_flags: u32,
+    preserve_state: bool,
+    mut dead_state: u32,
+) -> KeyTranslateOutcome needs { WindowAppkitFfi } {
+    if uchr.len() < 40u64 || uchr.len() > 4_194_304u64 {
+        return .Unavailable
+    }
+    let opts: u32 = if preserve_state { WIN_KBD_FLAG_PRESERVE_STATE } else { 0u32 }
+    let buf: [u16; 16] = [0u16; 16]
+    let out_len: u32 = 0u32
+    let status: u32 = WIN_KBD_RES_UNAVAILABLE
+    let rc = WindowAppkitFfi.key_to_unicode_with_uchr(
+        uchr,
+        uchr.len().to_u32(),
+        kbd_type,
+        mac_keycode,
+        mod_flags,
+        opts,
+        mut dead_state,
+        mut buf,
+        WIN_KBD_MAX_UNITS,
+        mut out_len,
+        mut status,
+    )
+    decode_key_translate_result(rc, status, mac_keycode, mod_flags, buf, out_len)
+}
+
+/// Translate a Win32 `(vk, scancode, key_state)` tuple using the cached macOS
+/// `'uchr'` layout (designed for `win32-user-gdi-advapi` `ToUnicodeEx`).
+///
+/// Key-up scancodes (`(scancode & 0x8000) != 0`) return `.None`. AltGr
+/// (`VK_RMENU` or `Ctrl + Alt`) maps to macOS `optionKey` without `controlKey`.
+/// Returns `.Unavailable` when no `'uchr'` layout is cached (caller falls back
+/// to the static US-QWERTY table).
+pub fn translate_vk_to_unicode(
+    vk: u32,
+    scancode: u32,
+    key_state: [u8; 256],
+    preserve_state: bool,
+    mut dead_state: u32,
+) -> KeyTranslateOutcome needs { WindowAppkitFfi } {
+    if (scancode & 0x8000u32) != 0u32 {
+        return .None
+    }
+    let .Some(mac_kc) = vk_to_mac_keycode(vk, scancode) else {
+        return .None
+    }
+    let mods = win32_key_state_to_kbd_mods(key_state)
+    key_to_unicode(mac_kc, mods, preserve_state, mut dead_state)
+}
+
+/// Translate a Win32 `(vk, scancode, key_state)` tuple against an explicit
+/// `'uchr'` byte slice (headless-safe on macOS).
+pub fn translate_vk_to_unicode_with_uchr(
+    uchr: [u8],
+    kbd_type: u32,
+    vk: u32,
+    scancode: u32,
+    key_state: [u8; 256],
+    preserve_state: bool,
+    mut dead_state: u32,
+) -> KeyTranslateOutcome needs { WindowAppkitFfi } {
+    if (scancode & 0x8000u32) != 0u32 {
+        return .None
+    }
+    let .Some(mac_kc) = vk_to_mac_keycode(vk, scancode) else {
+        return .None
+    }
+    let mods = win32_key_state_to_kbd_mods(key_state)
+    key_to_unicode_with_uchr(uchr, kbd_type, mac_kc, mods, preserve_state, mut dead_state)
+}
+
+// ---------------------------------------------------------------------------
+// Raw mouse input mode & GCMouse / NSEvent deduplication helpers
+// ---------------------------------------------------------------------------
+
+/// Policy governing raw mouse delta routing between `GCMouse` and AppKit `NSEvent`.
+@derive(Copy, Eq, Show)
+pub enum RawMouseMode {
+    /// Use `GCMouse` while actively delivering (within `WIN_GCMOUSE_ACTIVE_WINDOW_NS`);
+    /// fall back to AppKit `NSEvent` deltas otherwise (default).
+    Auto
+    /// Use `GCMouse` exclusively (always suppress `NSEvent` raw deltas).
+    GcMouse
+    /// Use AppKit `NSEvent` exclusively (ignore `GCMouse` raw deltas).
+    NsEvent
+}
+
+/// Decode a `WIN_RAW_MOUSE_*` integer into `RawMouseMode`.
+pub fn RawMouseMode.from_code(code: u32) -> Option<RawMouseMode> {
+    match code {
+        WIN_RAW_MOUSE_AUTO => .Some(.Auto)
+        WIN_RAW_MOUSE_GCMOUSE => .Some(.GcMouse)
+        WIN_RAW_MOUSE_NSEVENT => .Some(.NsEvent)
+        _ => .None
+    }
+}
+
+/// Encode `RawMouseMode` as its `WIN_RAW_MOUSE_*` integer constant.
+pub fn RawMouseMode.to_code(mode: RawMouseMode) -> u32 {
+    match mode {
+        .Auto => WIN_RAW_MOUSE_AUTO
+        .GcMouse => WIN_RAW_MOUSE_GCMOUSE
+        .NsEvent => WIN_RAW_MOUSE_NSEVENT
+    }
+}
+
+/// Select the active raw mouse delta source mode (thread-safe).
+pub fn set_raw_mouse_mode(mode: RawMouseMode) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.set_raw_mouse_mode(mode.to_code()))?
+}
+
+/// Return the active raw mouse delta source mode (thread-safe).
+pub fn raw_mouse_mode() -> RawMouseMode needs { WindowAppkitFfi } {
+    RawMouseMode.from_code(WindowAppkitFfi.raw_mouse_mode()) ?? .Auto
+}
+
+/// Explicitly start `GCMouse` connect/disconnect observers and delta handlers
+/// (idempotent, thread-safe; returns `.Unsupported` on platforms without `GCMouse`).
+pub fn gcmouse_start() needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.gcmouse_start())?
+}
+
+/// Stop `GCMouse` observers and detach delta handlers (idempotent, thread-safe).
+pub fn gcmouse_stop() needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.gcmouse_stop())?
+}
+
+/// Return the number of currently attached `GCMouse` devices (`0` before start).
+pub fn gcmouse_count() -> u32 needs { WindowAppkitFfi } {
+    WindowAppkitFfi.gcmouse_count()
+}
+
+/// Return `true` when `GCMouse` is currently delivering raw deltas within the
+/// active recency window (`WIN_GCMOUSE_ACTIVE_WINDOW_NS`) and not disabled.
+pub fn gcmouse_is_active() -> bool needs { WindowAppkitFfi } {
+    WindowAppkitFfi.gcmouse_is_active() != 0
+}
+
+priv fn trunc_f64_to_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    if v >= 2_147_483_647.0 {
+        return 2_147_483_647i32
+    }
+    if v <= -2_147_483_648.0 {
+        return -2_147_483_648i32
+    }
+    v.to_i32()
+}
+
+/// Pure fractional-delta accumulator and `GCMouse` / `NSEvent` deduplication
+/// filter mirroring the native `window_input_ext.m` state machine.
+@derive(Copy, Show)
+pub struct RawMouseDedup {
+    pub mode: RawMouseMode
+    priv acc_x: f64
+    priv acc_y: f64
+    priv last_gc_ns: u64
+    priv active_window_ns: u64
+}
+
+/// Create a `RawMouseDedup` with the default 500 ms `GCMouse` active window.
+pub fn RawMouseDedup.new(mode: RawMouseMode) -> RawMouseDedup {
+    RawMouseDedup {
+        mode: mode
+        acc_x: 0.0
+        acc_y: 0.0
+        last_gc_ns: 0u64
+        active_window_ns: WIN_GCMOUSE_ACTIVE_WINDOW_NS
+    }
+}
+
+/// Feed one `GCMouse` delta (`+X` right, `+Y` up) sampled at `now_ns`.
+/// Flips `dy` to `+Y` down, accumulates fractional remainders, and returns the
+/// truncated integer delta `(dx, dy)` when non-zero (or `.None` when ignored or
+/// purely sub-pixel).
+pub fn RawMouseDedup.feed_gcmouse(
+    mut d: RawMouseDedup,
+    dx: f64,
+    dy: f64,
+    now_ns: u64,
+) -> Option<(i32, i32)> {
+    if d.mode == .NsEvent || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {
+        return .None
+    }
+    if dx != 0.0 || dy != 0.0 {
+        d.last_gc_ns = if now_ns != 0u64 { now_ns } else { 1u64 }
+    }
+    d.acc_x += dx
+    d.acc_y += -dy
+    let ix = trunc_f64_to_i32(d.acc_x)
+    let iy = trunc_f64_to_i32(d.acc_y)
+    d.acc_x -= ix.to_f64()
+    d.acc_y -= iy.to_f64()
+    if ix == 0i32 && iy == 0i32 {
+        .None
+    } else {
+        .Some((ix, iy))
+    }
+}
+
+/// Return `true` when an AppKit `NSEvent` raw delta at `now_ns` should be
+/// suppressed to avoid double-counting against `GCMouse`.
+pub fn RawMouseDedup.suppresses_nsevent(d: RawMouseDedup, now_ns: u64) -> bool {
+    match d.mode {
+        .NsEvent => false
+        .GcMouse => true
+        .Auto => {
+            if d.last_gc_ns == 0u64 {
+                false
+            } else if now_ns < d.last_gc_ns {
+                true
+            } else {
+                (now_ns - d.last_gc_ns) <= d.active_window_ns
+            }
+        }
+    }
+}
+
+/// Reset `GCMouse` activity and fractional remainders when all `GCMouse`
+/// devices disconnect so `NSEvent` resumes immediately in `Auto` mode.
+pub fn RawMouseDedup.on_gcmouse_disconnected(mut d: RawMouseDedup) {
+    d.last_gc_ns = 0u64
+    d.acc_x = 0.0
+    d.acc_y = 0.0
+}

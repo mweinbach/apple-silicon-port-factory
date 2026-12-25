@@ -27,13 +27,13 @@
 #error "input_macos.m must be compiled with -fobjc-arc"
 #endif
 
+#include <CoreFoundation/CoreFoundation.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
 #include <pthread.h>
 
 #if TARGET_OS_OSX
-#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDKeys.h>
@@ -889,8 +889,8 @@ int32_t aspf_in_start(void) {
         id<NSObject> obsConn = nil;
         id<NSObject> obsDisc = nil;
         @try {
-#if TARGET_OS_OSX
-            if (@available(macOS 11.3, *)) {
+#if TARGET_OS_OSX || TARGET_OS_IOS
+            if (@available(macOS 11.3, iOS 14.5, *)) {
                 GCController.shouldMonitorBackgroundEvents = YES;
             }
 #endif

@@ -20,6 +20,7 @@ pub const WM_SIZE: u32 = 0x0005
 pub const WM_SETFOCUS: u32 = 0x0007
 pub const WM_KILLFOCUS: u32 = 0x0008
 pub const WM_CLOSE: u32 = 0x0010
+pub const WM_DISPLAYCHANGE: u32 = 0x007E
 pub const WM_KEYDOWN: u32 = 0x0100
 pub const WM_KEYUP: u32 = 0x0101
 pub const WM_CHAR: u32 = 0x0102
@@ -262,6 +263,7 @@ pub enum WindowEventKind {
     MouseWheel { delta_y: i32, delta_x: i32, precise: bool, flags: u32 }
     Minimize
     Restore
+    DisplayChanged { display_id: u32, dpi: u32, width: u32, height: u32 }
 }
 
 /// Typed window lifecycle or input event.
@@ -338,6 +340,16 @@ pub fn WindowEvent.from_raw(raw: WinEvent) -> Option<WindowEvent> {
         }
         WIN_EV_MINIMIZE => .Some(.Minimize)
         WIN_EV_RESTORE => .Some(.Restore)
+        WIN_EV_DISPLAY_CHANGED => {
+            let pa = raw.a.to_u64()
+            let pb = raw.b.to_u64()
+            .Some(.DisplayChanged {
+                display_id: (pa >> 32).to_u32()
+                dpi: (pa & 0xFFFF_FFFF).to_u32()
+                width: (pb >> 32).to_u32()
+                height: (pb & 0xFFFF_FFFF).to_u32()
+            })
+        }
         _ => .None
     }
     match kind {
@@ -422,10 +434,21 @@ pub fn Window.set_title(w: Window, title: str) needs { WindowAppkitFfi } fails {
     }
 }
 
-/// Show (`true`) or hide (`false`) the window.
+/// Show (`true`) or hide (`false`) the window. When showing a miniaturized
+/// `NSWindow`, calls `deminiaturize:` before `makeKeyAndOrderFront:`.
 pub fn Window.set_visible(w: Window, visible: bool) needs { WindowAppkitFfi } fails { WindowError } {
     let flag: i32 = if visible { 1 } else { 0 }
     check_rc(WindowAppkitFfi.set_visible(w.raw, flag))?
+}
+
+/// Restore a miniaturized or hidden window (`deminiaturize:` + `makeKeyAndOrderFront:`).
+pub fn Window.restore(w: Window) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.restore(w.raw))?
+}
+
+/// Miniaturize the window to the Dock (`miniaturize:`).
+pub fn Window.minimize(w: Window) needs { WindowAppkitFfi } fails { WindowError } {
+    check_rc(WindowAppkitFfi.minimize(w.raw))?
 }
 
 /// Resize the window's logical client content area.
@@ -1083,5 +1106,16 @@ pub fn event_to_win32(ev: WindowEvent) -> Option<Win32Message> {
         }
         .Minimize => .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_MINIMIZED, lparam: 0 })
         .Restore => .Some(Win32Message { msg: WM_SIZE, wparam: SIZE_RESTORED, lparam: 0 })
+        .DisplayChanged { width, height, .. } => {
+            if width == 0 || height == 0 {
+                .None
+            } else {
+                .Some(Win32Message {
+                    msg: WM_DISPLAYCHANGE
+                    wparam: 32
+                    lparam: pack_u16_pair(width, height)
+                })
+            }
+        }
     }
 }

@@ -364,3 +364,90 @@ pub fn encode_win32_key_lparam(
     }
     lp
 }
+
+/// Convert `NSEventModifierFlags` (including device-dependent right-Option bit
+/// `0x0040`) into `WIN_KBD_MOD_*` bits for `key_to_unicode*`.
+pub fn ns_modifiers_to_kbd_mods(ns_mods: u64) -> u32 {
+    let mods: u32 = 0
+    if (ns_mods & NS_MOD_SHIFT) != 0 { mods |= WIN_KBD_MOD_SHIFT }
+    if (ns_mods & NS_MOD_CONTROL) != 0 { mods |= WIN_KBD_MOD_CTRL }
+    if (ns_mods & NS_MOD_OPTION) != 0 { mods |= WIN_KBD_MOD_ALT }
+    if (ns_mods & NS_MOD_CAPS_LOCK) != 0 { mods |= WIN_KBD_MOD_CAPS }
+    if (ns_mods & 0x0040u64) != 0 { mods |= WIN_KBD_MOD_ALTGR }
+    mods
+}
+
+/// Convert a 256-byte Win32 `GetKeyboardState` array into `WIN_KBD_MOD_*` bits
+/// (setting `WIN_KBD_MOD_ALTGR` when `VK_RMENU` or `Ctrl + Alt` is pressed).
+pub fn win32_key_state_to_kbd_mods(keys: [u8; 256]) -> u32 {
+    let mods: u32 = 0
+    let shift = ((keys[VK_SHIFT.to_u64()] | keys[VK_LSHIFT.to_u64()] | keys[VK_RSHIFT.to_u64()]) & 0x80u8) != 0u8
+    let ctrl = ((keys[VK_CONTROL.to_u64()] | keys[VK_LCONTROL.to_u64()] | keys[VK_RCONTROL.to_u64()]) & 0x80u8) != 0u8
+    let ralt = (keys[VK_RMENU.to_u64()] & 0x80u8) != 0u8
+    let alt = (((keys[VK_MENU.to_u64()] | keys[VK_LMENU.to_u64()]) & 0x80u8) != 0u8) || ralt
+    let caps = (keys[VK_CAPITAL.to_u64()] & 0x01u8) != 0u8
+    if shift { mods |= WIN_KBD_MOD_SHIFT }
+    if ctrl { mods |= WIN_KBD_MOD_CTRL }
+    if alt { mods |= WIN_KBD_MOD_ALT }
+    if caps { mods |= WIN_KBD_MOD_CAPS }
+    if ralt || (ctrl && alt) { mods |= WIN_KBD_MOD_ALTGR }
+    mods
+}
+
+/// Reverse-map a Win32 `(vk, scancode)` pair to its positional macOS `kVK_*`
+/// keycode (`0x00..=0x7F`). When `scancode != 0` (low byte), matches the PS/2
+/// Set-1 scancode and extended bit (`0xE000` / `0x0100`) first so keypad and
+/// left/right keys disambiguate cleanly; otherwise scans `map_mac_keycode`
+/// preferring an exact `vk_lr` match and then a non-extended `vk` match.
+pub fn vk_to_mac_keycode(vk: u32, scancode: u32) -> Option<u16> {
+    let sc = (scancode & 0xFFu32).to_u8()
+    let ext = (scancode & 0x0100u32) != 0u32 || (scancode & 0xFF00u32) == 0xE000u32
+    if sc != 0u8 {
+        let fallback_sc: Option<u16> = .None
+        for kc in 0u16..128u16 {
+            let m = map_mac_keycode(kc)
+            if m.is_mapped() && m.scancode == sc {
+                if m.extended == ext {
+                    return .Some(kc)
+                }
+                if fallback_sc is .None {
+                    fallback_sc = .Some(kc)
+                }
+            }
+        }
+        if fallback_sc is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if vk == 0u32 || vk > 0xFFu32 {
+        return .None
+    }
+    let vk8 = vk.to_u8()
+    let ext_match: Option<u16> = .None
+    for kc in 0u16..128u16 {
+        let m = map_mac_keycode(kc)
+        if m.is_mapped() && m.vk_lr == vk8 {
+            if !m.extended {
+                return .Some(kc)
+            }
+            if ext_match is .None {
+                ext_match = .Some(kc)
+            }
+        }
+    }
+    if ext_match is .Some(found) {
+        return .Some(found)
+    }
+    for kc in 0u16..128u16 {
+        let m = map_mac_keycode(kc)
+        if m.is_mapped() && m.vk == vk8 {
+            if !m.extended {
+                return .Some(kc)
+            }
+            if ext_match is .None {
+                ext_match = .Some(kc)
+            }
+        }
+    }
+    ext_match
+}

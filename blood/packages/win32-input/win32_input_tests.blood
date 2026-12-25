@@ -1198,3 +1198,116 @@ test "native macOS input shim ABI, pre-start offline guards, and fallback descri
     }
     assert parsed.win_byte_len(.Input) >= 2u16
 }
+
+priv fn assert_xinput_ord(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    ordinal: u16,
+    name: str,
+    exp_id: u32,
+) fails { win32_abi_core.ResolveError } {
+    assert xinput_dll_ordinal_id(dll, ordinal) == .Some(exp_id)
+    assert xinput_export_ordinal(dll, exp_id) == .Some(ordinal)
+    assert reg.resolve_ordinal(dll, ordinal)? == reg.resolve_name(dll, name)?
+}
+
+test "XInput per-DLL ordinals match xinputuap 1_4 1_3 1_2 1_1 and 9_1_0" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg)
+
+    // xinputuap.dll: #2 = XInputEnable, #7 = XInputGetState, no #100 (no #1 here).
+    assert XINPUTUAP_ORDINAL_ENABLE == 2
+    assert XINPUTUAP_ORDINAL_GET_STATE == 7
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 2, "XInputEnable", EXP_XINPUT_ENABLE)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 3, "XInputGetAudioDeviceIds", EXP_XINPUT_GET_AUDIO_DEVICE_IDS)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 4, "XInputGetBatteryInformation", EXP_XINPUT_GET_BATTERY_INFORMATION)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 5, "XInputGetCapabilities", EXP_XINPUT_GET_CAPABILITIES)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 6, "XInputGetKeystroke", EXP_XINPUT_GET_KEYSTROKE)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 7, "XInputGetState", EXP_XINPUT_GET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUTUAP, 8, "XInputSetState", EXP_XINPUT_SET_STATE)?
+    assert reg.resolve_ordinal(DLL_XINPUTUAP, 2)? != reg.resolve_name(DLL_XINPUTUAP, "XInputGetState")?
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUTUAP, 1))
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUTUAP, 9))
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUTUAP, XINPUT_ORDINAL_100))
+    assert xinput_dll_ordinal_id(DLL_XINPUTUAP, XINPUT_ORDINAL_100).is_none()
+    assert xinput_dll_ordinal_id("XINPUTUAP", 2) == .Some(EXP_XINPUT_ENABLE)
+    assert xinput_dll_ordinal_id("XINPUTUAP.DLL", 7) == .Some(EXP_XINPUT_GET_STATE)
+    assert xinput_export_ordinal(DLL_XINPUTUAP, EXP_XINPUT_GET_STATE_EX).is_none()
+
+    // xinput1_4.dll: #2 = XInputGetState, #100 = XInputGetStateEx (no #6).
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 2, "XInputGetState", EXP_XINPUT_GET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 3, "XInputSetState", EXP_XINPUT_SET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 4, "XInputGetCapabilities", EXP_XINPUT_GET_CAPABILITIES)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 5, "XInputEnable", EXP_XINPUT_ENABLE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 7, "XInputGetBatteryInformation", EXP_XINPUT_GET_BATTERY_INFORMATION)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 8, "XInputGetKeystroke", EXP_XINPUT_GET_KEYSTROKE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_4, 10, "XInputGetAudioDeviceIds", EXP_XINPUT_GET_AUDIO_DEVICE_IDS)?
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUT1_4, 6))
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUT1_4, 9))
+    assert xinput_dll_ordinal_id(DLL_XINPUT1_4, 100) == .Some(EXP_XINPUT_GET_STATE_EX)
+    assert (try reg.resolve_ordinal(DLL_XINPUT1_4, 100)).is_ok()
+
+    // xinput1_3.dll: #2 = XInputGetState, #6 = XInputGetDSoundAudioDeviceGuids, #100 = XInputGetStateEx.
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 2, "XInputGetState", EXP_XINPUT_GET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 3, "XInputSetState", EXP_XINPUT_SET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 4, "XInputGetCapabilities", EXP_XINPUT_GET_CAPABILITIES)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 5, "XInputEnable", EXP_XINPUT_ENABLE)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 6, "XInputGetDSoundAudioDeviceGuids", EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 7, "XInputGetBatteryInformation", EXP_XINPUT_GET_BATTERY_INFORMATION)?
+    assert_xinput_ord(reg, DLL_XINPUT1_3, 8, "XInputGetKeystroke", EXP_XINPUT_GET_KEYSTROKE)?
+    assert xinput_dll_ordinal_id(DLL_XINPUT1_3, 100) == .Some(EXP_XINPUT_GET_STATE_EX)
+    assert (try reg.resolve_ordinal(DLL_XINPUT1_3, 100)).is_ok()
+
+    // xinput9_1_0.dll: #1..#4 (#4 = XInputGetState, no #100).
+    assert_xinput_ord(reg, DLL_XINPUT9_1_0, 1, "XInputGetCapabilities", EXP_XINPUT_GET_CAPABILITIES)?
+    assert_xinput_ord(reg, DLL_XINPUT9_1_0, 2, "XInputGetDSoundAudioDeviceGuids", EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)?
+    assert_xinput_ord(reg, DLL_XINPUT9_1_0, 3, "XInputSetState", EXP_XINPUT_SET_STATE)?
+    assert_xinput_ord(reg, DLL_XINPUT9_1_0, 4, "XInputGetState", EXP_XINPUT_GET_STATE)?
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUT9_1_0, 5))
+    assert_not_found(try reg.resolve_ordinal(DLL_XINPUT9_1_0, XINPUT_ORDINAL_100))
+
+    // xinput1_1.dll and xinput1_2.dll: #1..#5 (#5 = XInputGetState, no #100).
+    for dll in [DLL_XINPUT1_1, DLL_XINPUT1_2] {
+        assert_xinput_ord(reg, dll, 1, "XInputEnable", EXP_XINPUT_ENABLE)?
+        assert_xinput_ord(reg, dll, 2, "XInputGetCapabilities", EXP_XINPUT_GET_CAPABILITIES)?
+        assert_xinput_ord(reg, dll, 3, "XInputGetDSoundAudioDeviceGuids", EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)?
+        assert_xinput_ord(reg, dll, 4, "XInputSetState", EXP_XINPUT_SET_STATE)?
+        assert_xinput_ord(reg, dll, 5, "XInputGetState", EXP_XINPUT_GET_STATE)?
+        assert_not_found(try reg.resolve_ordinal(dll, 6))
+        assert_not_found(try reg.resolve_ordinal(dll, XINPUT_ORDINAL_100))
+    }
+
+    // dispatch_export respects per-DLL ordinals (xinputuap #2 disables XInput, #7 reads state, #100 is None).
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_page()?
+        defer { let _ = try port_guest_mem.vm_free(base, len) }
+        let input = InputState.new()
+        assert input.xinput.connect(0)
+        assert input.xinput.set_gamepad(0, XInputGamepad {
+            buttons: XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_GUIDE
+            left_trigger: 0
+            right_trigger: 0
+            thumb_lx: 0
+            thumb_ly: 0
+            thumb_rx: 0
+            thumb_ry: 0
+        })
+        let out_va = base + 1
+        let get_args = Win64Args.from_host_call(0, out_va, 0, 0, 0)
+        assert dispatch_export(mut input, DLL_XINPUTUAP, .Ordinal(7), get_args) == .Some(ERROR_SUCCESS.to_u64())
+        assert port_guest_mem.rd_u16(out_va + 4)? == XINPUT_GAMEPAD_A
+        assert dispatch_export(mut input, DLL_XINPUTUAP, .Ordinal(100), get_args).is_none()
+        // #2 on xinputuap is XInputEnable(FALSE); does not overwrite out_va and disables state.
+        let dis_args = Win64Args.from_host_call(0, 0, 0, 0, 0)
+        assert dispatch_export(mut input, DLL_XINPUTUAP, .Ordinal(2), dis_args) == .Some(0)
+        assert !input.xinput.is_enabled()
+        let en_args = Win64Args.from_host_call(1, 0, 0, 0, 0)
+        assert dispatch_export(mut input, DLL_XINPUTUAP, .Ordinal(2), en_args) == .Some(0)
+        assert input.xinput.is_enabled()
+        // #4 on xinput9_1_0 reads XInputGetState.
+        assert dispatch_export(mut input, DLL_XINPUT9_1_0, .Ordinal(4), get_args) == .Some(ERROR_SUCCESS.to_u64())
+        assert dispatch_export(mut input, DLL_XINPUT9_1_0, .Ordinal(100), get_args).is_none()
+        // #5 on xinput1_1 reads XInputGetState.
+        assert dispatch_export(mut input, DLL_XINPUT1_1, .Ordinal(5), get_args) == .Some(ERROR_SUCCESS.to_u64())
+    }
+}

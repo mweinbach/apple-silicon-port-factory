@@ -544,3 +544,277 @@ test "cursor warp, cursor visibility, monitor query, and read-only clipboard che
         }
     }
 }
+
+priv fn push_u16_le(mut b: Vec<u8>, x: u16) {
+    b.push((x & 0xFFu16).to_u8())
+    b.push(((x >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut b: Vec<u8>, x: u32) {
+    b.push((x & 0xFFu32).to_u8())
+    b.push(((x >> 8u32) & 0xFFu32).to_u8())
+    b.push(((x >> 16u32) & 0xFFu32).to_u8())
+    b.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Build a minimal valid Apple `'uchr'` binary layout (little-endian arm64):
+/// - table 0 (normal): Q(0x0C)->'a', A(0x00)->'q', [(0x21)->'ü', 1(0x12)->'&',
+///   E(0x0E)->state rec 1 ('e', or 'é' after dead acute),
+///   X(0x07)->'x', Space(0x31)->state rec 2 (' ', or '´' after dead acute).
+/// - table 1 (shift/caps): Q->'A', A->'Q', [->'Ü', 1->'1'.
+/// - table 2 (option/AltGr): E(0x0E)->'€' (0x20AC), 2(0x13)->state rec 0 (dead acute, state 1).
+priv fn build_synthetic_uchr() -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(920)
+    // UCKeyboardLayout header @ 0 (12 B)
+    push_u16_le(mut b, 0x1002u16) // kUCKeyLayoutHeaderFormat
+    push_u16_le(mut b, 0x0100u16) // version 1.0
+    push_u32_le(mut b, 0u32)      // featureInfoOffset
+    push_u32_le(mut b, 1u32)      // keyboardTypeCount
+
+    // UCKeyboardTypeHeader @ 12 (28 B) -> ends at 40
+    push_u32_le(mut b, 0u32)   // keyboardTypeFirst (default)
+    push_u32_le(mut b, 0u32)   // keyboardTypeLast
+    push_u32_le(mut b, 40u32)  // keyModifiersToTableNumOffset
+    push_u32_le(mut b, 64u32)  // keyToCharTableIndexOffset
+    push_u32_le(mut b, 852u32) // keyStateRecordsIndexOffset
+    push_u32_le(mut b, 900u32) // keyStateTerminatorsOffset
+    push_u32_le(mut b, 0u32)   // keySequenceDataIndexOffset
+
+    // UCKeyModifiersToTableNum @ 40 (24 B) -> ends at 64
+    push_u16_le(mut b, 0x3001u16)
+    push_u16_le(mut b, 0u16)
+    push_u32_le(mut b, 16u32)
+    let mod_map: [u8; 16] = [0u8; 16]
+    mod_map[2] = 1u8 // shiftKey >> 8
+    mod_map[4] = 1u8 // alphaLock >> 8
+    mod_map[6] = 0u8 // shift + caps
+    mod_map[8] = 2u8 // optionKey >> 8
+    for i in 0u64..16u64 {
+        b.push(mod_map[i])
+    }
+
+    // UCKeyToCharTableIndex @ 64 (20 B) -> ends at 84
+    push_u16_le(mut b, 0x4001u16)
+    push_u16_le(mut b, 128u16)
+    push_u32_le(mut b, 3u32)
+    push_u32_le(mut b, 84u32)  // table 0
+    push_u32_le(mut b, 340u32) // table 1
+    push_u32_le(mut b, 596u32) // table 2
+
+    // Table 0 @ 84 (256 B)
+    let t0: [u16; 128] = [0xFFFFu16; 128]
+    t0[0x0C] = 0x0061u16 // 'a'
+    t0[0x00] = 0x0071u16 // 'q'
+    t0[0x21] = 0x00FCu16 // 'ü'
+    t0[0x12] = 0x0026u16 // '&'
+    t0[0x07] = 0x0078u16 // 'x'
+    t0[0x0E] = 0x4001u16 // state record 1 ('e' / dead->'é')
+    t0[0x31] = 0x4002u16 // state record 2 (' ' / dead->'´')
+    for i in 0u64..128u64 { push_u16_le(mut b, t0[i]) }
+
+    // Table 1 @ 340 (256 B)
+    let t1: [u16; 128] = [0xFFFFu16; 128]
+    t1[0x0C] = 0x0041u16 // 'A'
+    t1[0x00] = 0x0051u16 // 'Q'
+    t1[0x21] = 0x00DCu16 // 'Ü'
+    t1[0x12] = 0x0031u16 // '1'
+    for i in 0u64..128u64 { push_u16_le(mut b, t1[i]) }
+
+    // Table 2 @ 596 (256 B)
+    let t2: [u16; 128] = [0xFFFFu16; 128]
+    t2[0x0E] = 0x20ACu16 // '€'
+    t2[0x13] = 0x4000u16 // state record 0 (dead acute -> state 1)
+    for i in 0u64..128u64 { push_u16_le(mut b, t2[i]) }
+
+    // UCKeyStateRecordsIndex @ 852: header(4) + 3*4 offsets(12) = 16 -> records at 868
+    push_u16_le(mut b, 0x5001u16)
+    push_u16_le(mut b, 3u16)
+    push_u32_le(mut b, 868u32) // record 0 (8 B)
+    push_u32_le(mut b, 876u32) // record 1 (12 B)
+    push_u32_le(mut b, 888u32) // record 2 (12 B) -> ends at 900
+
+    // Record 0 @ 868: dead acute (stateZeroChar=0xFFFF, nextState=1, count=0, fmt=1)
+    push_u16_le(mut b, 0xFFFFu16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0u16)
+    push_u16_le(mut b, 0x0001u16)
+
+    // Record 1 @ 876: 'e' in state 0, 'é' (0x00E9) in state 1
+    push_u16_le(mut b, 0x0065u16)
+    push_u16_le(mut b, 0u16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0x0001u16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0x00E9u16)
+
+    // Record 2 @ 888: ' ' in state 0, '´' (0x00B4) in state 1
+    push_u16_le(mut b, 0x0020u16)
+    push_u16_le(mut b, 0u16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0x0001u16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0x00B4u16)
+
+    // UCKeyStateTerminators @ 900: header(4) + 1 terminator(2) + 2 pad = 8 -> ends at 908
+    push_u16_le(mut b, 0x6001u16)
+    push_u16_le(mut b, 1u16)
+    push_u16_le(mut b, 0x00B4u16) // '´'
+    push_u16_le(mut b, 0u16)
+    b
+}
+
+test "uchr UCKeyTranslate handles non-US layouts AltGr dead keys and preserve_state" {
+    let uchr = build_synthetic_uchr()
+    assert uchr.len() == 908u64
+
+    // Reverse VK/scancode lookup and modifier conversion.
+    assert vk_to_mac_keycode(0x51u32, 0u32) == .Some(0x0Cu16) // VK_Q
+    assert vk_to_mac_keycode(VK_RETURN.to_u32(), 0u32) == .Some(0x24u16)
+    assert vk_to_mac_keycode(VK_RETURN.to_u32(), 0xE01Cu32) == .Some(0x4Cu16) // keypad enter
+    assert vk_to_mac_keycode(VK_RMENU.to_u32(), 0u32) == .Some(0x3Du16)
+    assert vk_to_mac_keycode(0u32, 0u32) is .None
+
+    let ks: [u8; 256] = [0u8; 256]
+    ks[VK_CONTROL.to_u64()] = 0x80u8
+    ks[VK_MENU.to_u64()] = 0x80u8
+    let altgr_mods = win32_key_state_to_kbd_mods(ks)
+    assert (altgr_mods & WIN_KBD_MOD_ALTGR) != 0u32
+    assert (ns_modifiers_to_kbd_mods(NS_MOD_SHIFT | NS_MOD_OPTION | 0x0040u64) & WIN_KBD_MOD_ALTGR) != 0u32
+
+    provide { WindowAppkitFfi } {
+        let dead: u32 = 0u32
+        // Empty / truncated uchr -> Unavailable.
+        let tiny: [u8; 4] = [0u8; 4]
+        assert key_to_unicode_with_uchr(tiny, 40u32, 0x0Cu16, 0u32, false, mut dead) == .Unavailable
+        assert dead == 0u32
+
+        // Non-US AZERTY & umlaut (also verify unaligned slice works via 1-byte offset).
+        let unaligned: Vec<u8> = [0xAAu8]
+        for i in 0u64..uchr.len() { unaligned.push(uchr[i]) }
+        let u_slice = unaligned.view_of()[1u64..(1u64 + uchr.len())]
+
+        assert key_to_unicode_with_uchr(u_slice, 40u32, 0x0Cu16, 0u32, false, mut dead)
+            == .Chars { units: [0x0061u16] } // Q -> 'a'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x0Cu16, WIN_KBD_MOD_SHIFT, false, mut dead)
+            == .Chars { units: [0x0041u16] } // Shift+Q -> 'A'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x00u16, 0u32, false, mut dead)
+            == .Chars { units: [0x0071u16] } // A -> 'q'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x21u16, 0u32, false, mut dead)
+            == .Chars { units: [0x00FCu16] } // [ -> 'ü'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x21u16, WIN_KBD_MOD_CAPS, false, mut dead)
+            == .Chars { units: [0x00DCu16] } // Caps+[ -> 'Ü'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x12u16, 0u32, false, mut dead)
+            == .Chars { units: [0x0026u16] } // 1 -> '&'
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x0Fu16, 0u32, false, mut dead) == .None
+
+        // AltGr via Ctrl+Alt in Win32 key_state and via VK_RMENU -> '€' (0x20AC).
+        assert translate_vk_to_unicode_with_uchr(uchr, 40u32, 0x45u32, 0u32, ks, false, mut dead)
+            == .Chars { units: [0x20ACu16] }
+        let ks_rm: [u8; 256] = [0u8; 256]
+        ks_rm[VK_RMENU.to_u64()] = 0x80u8
+        assert translate_vk_to_unicode_with_uchr(uchr, 40u32, 0x45u32, 0u32, ks_rm, false, mut dead)
+            == .Chars { units: [0x20ACu16] }
+
+        // Key-up scancode returns None.
+        let ks_empty: [u8; 256] = [0u8; 256]
+        assert translate_vk_to_unicode_with_uchr(uchr, 40u32, 0x51u32, 0x8010u32, ks_empty, false, mut dead) == .None
+
+        // Dead key with preserve_state=true leaves dead_state at 0.
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x13u16, WIN_KBD_MOD_OPTION, true, mut dead)
+            == .DeadKey { units: [0x00B4u16] }
+        assert dead == 0u32
+
+        // Dead key followed by 'e' -> 'é' and clears dead_state.
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x13u16, WIN_KBD_MOD_OPTION, false, mut dead)
+            == .DeadKey { units: [0x00B4u16] }
+        assert dead != 0u32
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x0Eu16, 0u32, false, mut dead)
+            == .Chars { units: [0x00E9u16] }
+        assert dead == 0u32
+
+        // Dead key followed by non-combining 'x' -> '´' + 'x' and clears dead_state.
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x13u16, WIN_KBD_MOD_OPTION, false, mut dead)
+            == .DeadKey { units: [0x00B4u16] }
+        assert key_to_unicode_with_uchr(uchr, 40u32, 0x07u16, 0u32, false, mut dead)
+            == .Chars { units: [0x00B4u16, 0x0078u16] }
+        assert dead == 0u32
+
+        // Live macOS layout probe when main thread + GUI session exist.
+        if has_gui_session() && is_main_thread() {
+            assert_ok(try refresh_keyboard_layout())
+            assert keyboard_layout_generation() >= 1u64
+            let live_dead: u32 = 0u32
+            assert translate_vk_to_unicode(VK_SPACE.to_u32(), 0u32, ks_empty, false, mut live_dead)
+                == .Chars { units: [0x0020u16] }
+        }
+    }
+}
+
+test "DisplayChanged event decode, restore/minimize handle checks, and GCMouse dedup" {
+    // DisplayChanged round-trip and WM_DISPLAYCHANGE translation.
+    let raw_dc = WinEvent {
+        window_handle: 0x5700_0001_0000_0000
+        kind: WIN_EV_DISPLAY_CHANGED
+        flags: 0
+        a: ((42u64 << 32u64) | 192u64).to_i64()
+        b: ((2560u64 << 32u64) | 1440u64).to_i64()
+        timestamp_ns: 777
+    }
+    let dec = WindowEvent.from_raw(raw_dc)
+    assert dec == .Some(WindowEvent {
+        window: WindowHandle.from_raw(0x5700_0001_0000_0000)
+        timestamp_ns: 777
+        kind: .DisplayChanged { display_id: 42u32, dpi: 192u32, width: 2560u32, height: 1440u32 }
+    })
+    assert event_to_win32(make_ev(1, .DisplayChanged { display_id: 1u32, dpi: 96u32, width: 1920u32, height: 1080u32 }))
+        == .Some(Win32Message { msg: WM_DISPLAYCHANGE, wparam: 32u64, lparam: (1080u64 << 16u64) | 1920u64 })
+    assert event_to_win32(make_ev(2, .DisplayChanged { display_id: 1u32, dpi: 96u32, width: 0u32, height: 0u32 })) is .None
+
+    // RawMouseMode encoding and pure GCMouse/NSEvent deduplication + Y-flip.
+    assert RawMouseMode.from_code(WIN_RAW_MOUSE_AUTO) == .Some(.Auto)
+    assert RawMouseMode.from_code(WIN_RAW_MOUSE_GCMOUSE) == .Some(.GcMouse)
+    assert RawMouseMode.from_code(WIN_RAW_MOUSE_NSEVENT) == .Some(.NsEvent)
+    assert RawMouseMode.from_code(99u32) is .None
+
+    let d = RawMouseDedup.new(.Auto)
+    assert !d.suppresses_nsevent(1_000_000_000u64)
+    // Fractional sub-pixel GCMouse deltas accumulate and suppress NSEvent (+Y up -> +Y down).
+    assert d.feed_gcmouse(0.6, -0.7, 1_000_000_000u64) is .None
+    assert d.suppresses_nsevent(1_200_000_000u64)
+    assert d.feed_gcmouse(1.7, -0.5, 1_200_000_000u64) == .Some((2i32, 1i32))
+    assert d.feed_gcmouse(0.8, -0.9, 1_300_000_000u64) == .Some((1i32, 1i32))
+    // After 500 ms without GCMouse input, NSEvent resumes.
+    assert !d.suppresses_nsevent(1_800_000_001u64)
+    // Disconnect immediately clears suppression.
+    let _ = d.feed_gcmouse(1.0, 0.0, 2_000_000_000u64)
+    assert d.suppresses_nsevent(2_100_000_000u64)
+    d.on_gcmouse_disconnected()
+    assert !d.suppresses_nsevent(2_100_000_000u64)
+
+    let d_gc = RawMouseDedup.new(.GcMouse)
+    assert d_gc.suppresses_nsevent(0u64)
+    let d_ns = RawMouseDedup.new(.NsEvent)
+    assert d_ns.feed_gcmouse(5.0, 5.0, 100u64) is .None
+    assert !d_ns.suppresses_nsevent(100u64)
+
+    // Native restore/minimize handle rejection and GCMouse mode/lifecycle probes.
+    provide { WindowAppkitFfi } {
+        assert_werr(try Window.null().restore(), .InvalidArgument)
+        assert_werr(try Window.null().minimize(), .InvalidArgument)
+        let forged = Window.from_raw(0x5700_0001_0000_0000)
+        assert_werr(try forged.restore(), .NotFound)
+        assert_werr(try forged.minimize(), .NotFound)
+
+        assert_ok(try gcmouse_stop())
+        assert gcmouse_count() == 0u32
+        assert !gcmouse_is_active()
+        assert raw_mouse_mode() == .Auto
+        assert_ok(try set_raw_mouse_mode(.NsEvent))
+        assert raw_mouse_mode() == .NsEvent
+        assert_ok(try set_raw_mouse_mode(.GcMouse))
+        assert raw_mouse_mode() == .GcMouse
+        assert WindowAppkitFfi.set_raw_mouse_mode(99u32) == WIN_ERR_INVALID
+        assert_ok(try set_raw_mouse_mode(.Auto))
+        assert_ok(try gcmouse_stop())
+    }
+}

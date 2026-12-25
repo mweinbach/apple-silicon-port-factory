@@ -24,9 +24,15 @@ pub const DLL_XINPUT9_1_0: str = "xinput9_1_0.dll"
 pub const DLL_XINPUTUAP: str = "xinputuap.dll"
 pub const DLL_HID: str = "hid.dll"
 
-/// Ordinal exporting `XInputGetState` in `xinput*.dll`.
+/// Ordinal exporting `XInputGetState` in `xinput1_3.dll` and `xinput1_4.dll`
+/// (and `XInputEnable` in `xinputuap.dll`).
 pub const XINPUT_ORDINAL_2: u16 = 2
-/// Ordinal exporting `XInputGetStateEx` in `xinput1_3.dll` and `xinput1_4.dll`.
+/// Ordinal exporting `XInputEnable` in `xinputuap.dll`.
+pub const XINPUTUAP_ORDINAL_ENABLE: u16 = 2
+/// Ordinal exporting `XInputGetState` in `xinputuap.dll`.
+pub const XINPUTUAP_ORDINAL_GET_STATE: u16 = 7
+/// Ordinal exporting `XInputGetStateEx` in `xinput1_3.dll` and `xinput1_4.dll`
+/// (absent in `xinputuap.dll`, `xinput1_1.dll`, `xinput1_2.dll`, and `xinput9_1_0.dll`).
 pub const XINPUT_ORDINAL_100: u16 = 100
 
 /// Byte offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
@@ -130,12 +136,140 @@ pub fn xinput_export_id(name: str) -> Option<u32> {
     }
 }
 
-/// Look up the dense export ID for an XInput ordinal (`100` -> `XInputGetStateEx`).
+/// Look up the dense export ID for the legacy version-agnostic XInput ordinal
+/// (`100` -> `XInputGetStateEx`). Prefer `xinput_dll_ordinal_id` for per-DLL
+/// ordinal resolution.
 pub fn xinput_ordinal_id(ordinal: u16) -> Option<u32> {
     if ordinal == XINPUT_ORDINAL_100 {
         .Some(EXP_XINPUT_GET_STATE_EX)
     } else {
         .None
+    }
+}
+
+priv fn canonical_xinput_dll(dll: str) -> str {
+    let n = ascii_lower(dll)
+    match n {
+        "xinput1_4" => DLL_XINPUT1_4
+        "xinput1_3" => DLL_XINPUT1_3
+        "xinput1_2" => DLL_XINPUT1_2
+        "xinput1_1" => DLL_XINPUT1_1
+        "xinput9_1_0" => DLL_XINPUT9_1_0
+        "xinputuap" => DLL_XINPUTUAP
+        _ => n
+    }
+}
+
+/// Look up the dense export ID (`0..9`) for `(dll, ordinal)` matching each
+/// versioned XInput DLL's PE32+ export table (case-insensitive, with or
+/// without `.dll`). Returns `.None` for unknown DLLs, unowned ordinals (such
+/// as `DllMain` `@1` and `XInputGetCapabilitiesEx` `@108`), and absent
+/// ordinals (such as `@100` on `xinputuap.dll` / `xinput9_1_0.dll` / `1_1` / `1_2`).
+pub fn xinput_dll_ordinal_id(dll: str, ordinal: u16) -> Option<u32> {
+    match canonical_xinput_dll(dll) {
+        "xinput1_4.dll" => match ordinal {
+            2 => .Some(EXP_XINPUT_GET_STATE)
+            3 => .Some(EXP_XINPUT_SET_STATE)
+            4 => .Some(EXP_XINPUT_GET_CAPABILITIES)
+            5 => .Some(EXP_XINPUT_ENABLE)
+            7 => .Some(EXP_XINPUT_GET_BATTERY_INFORMATION)
+            8 => .Some(EXP_XINPUT_GET_KEYSTROKE)
+            10 => .Some(EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+            100 => .Some(EXP_XINPUT_GET_STATE_EX)
+            _ => .None
+        }
+        "xinput1_3.dll" => match ordinal {
+            2 => .Some(EXP_XINPUT_GET_STATE)
+            3 => .Some(EXP_XINPUT_SET_STATE)
+            4 => .Some(EXP_XINPUT_GET_CAPABILITIES)
+            5 => .Some(EXP_XINPUT_ENABLE)
+            6 => .Some(EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+            7 => .Some(EXP_XINPUT_GET_BATTERY_INFORMATION)
+            8 => .Some(EXP_XINPUT_GET_KEYSTROKE)
+            100 => .Some(EXP_XINPUT_GET_STATE_EX)
+            _ => .None
+        }
+        "xinput1_2.dll" | "xinput1_1.dll" => match ordinal {
+            1 => .Some(EXP_XINPUT_ENABLE)
+            2 => .Some(EXP_XINPUT_GET_CAPABILITIES)
+            3 => .Some(EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+            4 => .Some(EXP_XINPUT_SET_STATE)
+            5 => .Some(EXP_XINPUT_GET_STATE)
+            _ => .None
+        }
+        "xinput9_1_0.dll" => match ordinal {
+            1 => .Some(EXP_XINPUT_GET_CAPABILITIES)
+            2 => .Some(EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+            3 => .Some(EXP_XINPUT_SET_STATE)
+            4 => .Some(EXP_XINPUT_GET_STATE)
+            _ => .None
+        }
+        "xinputuap.dll" => match ordinal {
+            2 => .Some(EXP_XINPUT_ENABLE)
+            3 => .Some(EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+            4 => .Some(EXP_XINPUT_GET_BATTERY_INFORMATION)
+            5 => .Some(EXP_XINPUT_GET_CAPABILITIES)
+            6 => .Some(EXP_XINPUT_GET_KEYSTROKE)
+            7 => .Some(EXP_XINPUT_GET_STATE)
+            8 => .Some(EXP_XINPUT_SET_STATE)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// Look up the PE32+ fixed ordinal for `(dll, id)` (`id` in `0..9`), returning
+/// `.None` when `dll` does not export `id`.
+pub fn xinput_export_ordinal(dll: str, id: u32) -> Option<u16> {
+    match canonical_xinput_dll(dll) {
+        "xinput1_4.dll" => match id {
+            EXP_XINPUT_GET_STATE => .Some(2)
+            EXP_XINPUT_SET_STATE => .Some(3)
+            EXP_XINPUT_GET_CAPABILITIES => .Some(4)
+            EXP_XINPUT_ENABLE => .Some(5)
+            EXP_XINPUT_GET_BATTERY_INFORMATION => .Some(7)
+            EXP_XINPUT_GET_KEYSTROKE => .Some(8)
+            EXP_XINPUT_GET_AUDIO_DEVICE_IDS => .Some(10)
+            EXP_XINPUT_GET_STATE_EX => .Some(100)
+            _ => .None
+        }
+        "xinput1_3.dll" => match id {
+            EXP_XINPUT_GET_STATE => .Some(2)
+            EXP_XINPUT_SET_STATE => .Some(3)
+            EXP_XINPUT_GET_CAPABILITIES => .Some(4)
+            EXP_XINPUT_ENABLE => .Some(5)
+            EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS => .Some(6)
+            EXP_XINPUT_GET_BATTERY_INFORMATION => .Some(7)
+            EXP_XINPUT_GET_KEYSTROKE => .Some(8)
+            EXP_XINPUT_GET_STATE_EX => .Some(100)
+            _ => .None
+        }
+        "xinput1_2.dll" | "xinput1_1.dll" => match id {
+            EXP_XINPUT_ENABLE => .Some(1)
+            EXP_XINPUT_GET_CAPABILITIES => .Some(2)
+            EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS => .Some(3)
+            EXP_XINPUT_SET_STATE => .Some(4)
+            EXP_XINPUT_GET_STATE => .Some(5)
+            _ => .None
+        }
+        "xinput9_1_0.dll" => match id {
+            EXP_XINPUT_GET_CAPABILITIES => .Some(1)
+            EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS => .Some(2)
+            EXP_XINPUT_SET_STATE => .Some(3)
+            EXP_XINPUT_GET_STATE => .Some(4)
+            _ => .None
+        }
+        "xinputuap.dll" => match id {
+            EXP_XINPUT_ENABLE => .Some(2)
+            EXP_XINPUT_GET_AUDIO_DEVICE_IDS => .Some(3)
+            EXP_XINPUT_GET_BATTERY_INFORMATION => .Some(4)
+            EXP_XINPUT_GET_CAPABILITIES => .Some(5)
+            EXP_XINPUT_GET_KEYSTROKE => .Some(6)
+            EXP_XINPUT_GET_STATE => .Some(7)
+            EXP_XINPUT_SET_STATE => .Some(8)
+            _ => .None
+        }
+        _ => .None
     }
 }
 
@@ -229,8 +363,8 @@ priv fn reg_xinput_name(
     let name = XINPUT_EXPORT_NAMES[id.to_u64()]
     let va = token_for(base, stride, id)
     reg.register_export(dll, .Name(name.clone()), .FnPtr(va))
-    if id == EXP_XINPUT_GET_STATE {
-        reg.register_export(dll, .Ordinal(XINPUT_ORDINAL_2), .FnPtr(va))
+    if xinput_export_ordinal(dll, id) is .Some(ord) {
+        reg.register_export(dll, .Ordinal(ord), .FnPtr(va))
     }
 }
 
@@ -238,28 +372,35 @@ priv fn reg_xinput_name(
 /// `xinput1_2.dll`, `xinput1_1.dll`, `xinput9_1_0.dll`, `xinputuap.dll`) using
 /// shared `FnPtr` tokens at `base + id * stride` (`id` in `0..9`).
 ///
-/// Matches each Windows DLL's real export surface per Microsoft Learn:
-/// - `xinput1_4.dll` / `xinputuap.dll`: 1.4 exports + ordinal `100` (`XInputGetStateEx`)
-/// - `xinput1_3.dll`: 1.3 exports (incl. `XInputGetDSoundAudioDeviceGuids`) + ordinal `100`
-/// - `xinput1_2.dll` / `xinput1_1.dll`: 1.1/1.2 exports
-/// - `xinput9_1_0.dll`: 9.1.0 core exports
+/// Matches each Windows DLL's PE32+ export surface and fixed ordinals:
+/// - `xinput1_4.dll`: `@2..@5`, `@7`, `@8`, `@10` + ordinal-only `@100` (`XInputGetStateEx`)
+/// - `xinputuap.dll`: `@2 = XInputEnable`, `@3..@6`, `@7 = XInputGetState`, `@8 = XInputSetState` (no `@100`)
+/// - `xinput1_3.dll`: `@2..@8` (incl. `XInputGetDSoundAudioDeviceGuids`) + ordinal-only `@100`
+/// - `xinput1_2.dll` / `xinput1_1.dll`: `@1..@5` (`@5 = XInputGetState`)
+/// - `xinput9_1_0.dll`: `@1..@4` (`@4 = XInputGetState`)
 pub fn register_xinput_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
     stride: u64,
 ) fails { RegisterError } {
     validate_thunk_range(base, stride, XINPUT_EXPORT_COUNT)?
-    let v14_dlls: [str; 2] = [DLL_XINPUT1_4, DLL_XINPUTUAP]
-    for dll in v14_dlls {
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_STATE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_SET_STATE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_CAPABILITIES)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_ENABLE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_BATTERY_INFORMATION)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_KEYSTROKE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
-        reg.register_export(dll, .Ordinal(XINPUT_ORDINAL_100), .FnPtr(token_for(base, stride, EXP_XINPUT_GET_STATE_EX)))
-    }
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_GET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_SET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_ENABLE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_GET_BATTERY_INFORMATION)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_GET_KEYSTROKE)
+    reg_xinput_name(mut reg, DLL_XINPUT1_4, base, stride, EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+    reg.register_export(DLL_XINPUT1_4, .Ordinal(XINPUT_ORDINAL_100), .FnPtr(token_for(base, stride, EXP_XINPUT_GET_STATE_EX)))
+
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_ENABLE)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_GET_AUDIO_DEVICE_IDS)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_GET_BATTERY_INFORMATION)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_GET_CAPABILITIES)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_GET_KEYSTROKE)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_GET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUTUAP, base, stride, EXP_XINPUT_SET_STATE)
+
     reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_STATE)
     reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_SET_STATE)
     reg_xinput_name(mut reg, DLL_XINPUT1_3, base, stride, EXP_XINPUT_GET_CAPABILITIES)
@@ -271,17 +412,17 @@ pub fn register_xinput_exports_at(
 
     let v11_dlls: [str; 2] = [DLL_XINPUT1_2, DLL_XINPUT1_1]
     for dll in v11_dlls {
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_STATE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_SET_STATE)
-        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_CAPABILITIES)
         reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_ENABLE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_CAPABILITIES)
         reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_SET_STATE)
+        reg_xinput_name(mut reg, dll, base, stride, EXP_XINPUT_GET_STATE)
     }
 
-    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_STATE)
-    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_SET_STATE)
     reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_CAPABILITIES)
     reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_DSOUND_AUDIO_DEVICE_GUIDS)
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_SET_STATE)
+    reg_xinput_name(mut reg, DLL_XINPUT9_1_0, base, stride, EXP_XINPUT_GET_STATE)
 }
 
 /// Register all 22 `hid.dll` exports at `base + i * stride` (`i` in `0..22`).
@@ -442,13 +583,26 @@ pub fn dispatch_xinput(
     dispatch_xinput_id(mut state, id, a)
 }
 
-/// Dispatch an XInput export by ordinal (`100` -> `XInputGetStateEx`).
+/// Dispatch an XInput export by legacy version-agnostic ordinal (`100` -> `XInputGetStateEx`).
+/// Prefer `dispatch_xinput_dll_ordinal` for per-DLL ordinal dispatch.
 pub fn dispatch_xinput_ordinal(
     mut state: XInputState,
     ordinal: u16,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     let .Some(id) = xinput_ordinal_id(ordinal) else { return .None }
+    dispatch_xinput_id(mut state, id, a)
+}
+
+/// Dispatch an XInput export by `(dll, ordinal)` using each DLL's exact PE32+
+/// ordinal mapping.
+pub fn dispatch_xinput_dll_ordinal(
+    mut state: XInputState,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = xinput_dll_ordinal_id(dll, ordinal) else { return .None }
     dispatch_xinput_id(mut state, id, a)
 }
 
@@ -620,7 +774,7 @@ pub fn is_xinput_dll(dll: str) -> bool {
 }
 
 /// Dispatch an export by `(dll, key)` against `InputState`, supporting both
-/// named symbols and XInput ordinal `100`.
+/// named symbols and per-DLL XInput ordinals (via `xinput_dll_ordinal_id`).
 pub fn dispatch_export(
     mut state: InputState,
     dll: str,
@@ -630,7 +784,7 @@ pub fn dispatch_export(
     if is_xinput_dll(dll) {
         return match key {
             .Name(sym) => dispatch_xinput(mut state.xinput, sym, a)
-            .Ordinal(ord) => dispatch_xinput_ordinal(mut state.xinput, ord, a)
+            .Ordinal(ord) => dispatch_xinput_dll_ordinal(mut state.xinput, dll, ord, a)
         }
     }
     let norm = ascii_lower(dll)

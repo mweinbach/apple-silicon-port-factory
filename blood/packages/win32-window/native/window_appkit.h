@@ -66,12 +66,14 @@ extern "C" {
 #define ASPF_WIN_EV_MOUSE_WHEEL       13u  /* a = delta_y (120/notch), b = delta_x (120/notch) */
 #define ASPF_WIN_EV_MINIMIZE          14u
 #define ASPF_WIN_EV_RESTORE           15u
+#define ASPF_WIN_EV_DISPLAY_CHANGED   16u  /* a = (display_id << 32) | dpi, b = (width << 32) | height */
 
 /* Event flags (`AspfWinEvent.flags`). */
 #define ASPF_WIN_EV_FLAG_REPEAT       (1u << 0) /* KEY_DOWN, CHAR */
 #define ASPF_WIN_EV_FLAG_DOWN         (1u << 0) /* MOUSE_BUTTON */
 #define ASPF_WIN_EV_FLAG_PRECISE      (1u << 0) /* MOUSE_WHEEL */
 #define ASPF_WIN_EV_FLAG_DOUBLE_CLICK (1u << 1) /* MOUSE_BUTTON */
+#define ASPF_WIN_EV_FLAG_RAW_GCMOUSE  (1u << 2) /* MOUSE_RAW_DELTA (delivered by GCMouse) */
 
 #define ASPF_WIN_EV_MOD_SHIFT         (1u << 8)
 #define ASPF_WIN_EV_MOD_CTRL          (1u << 9)
@@ -98,6 +100,30 @@ extern "C" {
 #define ASPF_WIN_MAX_CLIPBOARD_LEN    (16u * 1024u * 1024u)
 #define ASPF_WIN_MONITOR_NAME_CAP     128u
 #define ASPF_WIN_EVENT_RING_CAP       1024u
+#define ASPF_WIN_KBD_MAX_UNITS        16u
+
+/* Keyboard translation modifier bits (`aspf_win_key_to_unicode*`). */
+#define ASPF_WIN_KBD_MOD_SHIFT        (1u << 0)
+#define ASPF_WIN_KBD_MOD_CTRL         (1u << 1)
+#define ASPF_WIN_KBD_MOD_ALT          (1u << 2)
+#define ASPF_WIN_KBD_MOD_CAPS         (1u << 3)
+#define ASPF_WIN_KBD_MOD_ALTGR        (1u << 4)
+#define ASPF_WIN_KBD_MOD_OPTION       (1u << 5)
+
+/* Keyboard translation option flags. */
+#define ASPF_WIN_KBD_FLAG_PRESERVE_STATE (1u << 0)
+
+/* Keyboard translation status results (`*out_status`). */
+#define ASPF_WIN_KBD_RES_NONE         0u
+#define ASPF_WIN_KBD_RES_CHARS        1u
+#define ASPF_WIN_KBD_RES_DEAD_KEY     2u
+#define ASPF_WIN_KBD_RES_UNAVAILABLE  3u
+
+/* Raw mouse input source selection (`aspf_win_set_raw_mouse_mode`). */
+#define ASPF_WIN_RAW_MOUSE_AUTO       0u /* GCMouse while active (<= 500 ms), else NSEvent */
+#define ASPF_WIN_RAW_MOUSE_GCMOUSE    1u /* GCMouse only (suppress NSEvent raw deltas) */
+#define ASPF_WIN_RAW_MOUSE_NSEVENT    2u /* NSEvent only (disable GCMouse raw deltas) */
+#define ASPF_WIN_GCMOUSE_ACTIVE_WINDOW_NS 500000000ULL
 
 /* Window creation descriptor (40 bytes, align 8, zero implicit padding on LP64). */
 typedef struct AspfWinDesc {
@@ -206,6 +232,8 @@ int32_t  aspf_win_destroy(uint64_t handle);
 
 int32_t  aspf_win_set_title(uint64_t handle, const uint8_t *title_utf8, uint32_t title_len);
 int32_t  aspf_win_set_visible(uint64_t handle, int32_t visible);
+int32_t  aspf_win_restore(uint64_t handle);
+int32_t  aspf_win_minimize(uint64_t handle);
 int32_t  aspf_win_set_size(uint64_t handle, uint32_t width, uint32_t height);
 int32_t  aspf_win_set_fullscreen(uint64_t handle, int32_t fullscreen);
 int32_t  aspf_win_set_cursor_lock(uint64_t handle, int32_t locked);
@@ -229,6 +257,28 @@ int32_t  aspf_win_pump_events(uint32_t max_events);
 int32_t  aspf_win_poll_events(AspfWinEvent *out_buf, uint32_t cap,
                               uint32_t *out_count, uint64_t *out_dropped);
 int32_t  aspf_win_push_synthetic_event(const AspfWinEvent *ev);
+
+/* macOS 'uchr' / UCKeyTranslate keyboard layout helpers. */
+int32_t  aspf_win_kbd_refresh_layout(void);
+uint64_t aspf_win_kbd_layout_generation(void);
+int32_t  aspf_win_key_to_unicode(uint16_t mac_keycode, uint32_t mod_flags,
+                                 uint32_t options, uint32_t *io_dead_state,
+                                 uint16_t *out_units, uint32_t cap,
+                                 uint32_t *out_len, uint32_t *out_status);
+int32_t  aspf_win_key_to_unicode_with_uchr(const uint8_t *uchr, uint32_t uchr_len,
+                                           uint32_t kbd_type, uint16_t mac_keycode,
+                                           uint32_t mod_flags, uint32_t options,
+                                           uint32_t *io_dead_state,
+                                           uint16_t *out_units, uint32_t cap,
+                                           uint32_t *out_len, uint32_t *out_status);
+
+/* GCMouse raw delta input coordination (guarded @available(macOS 11.0, iOS 14.0, *)). */
+int32_t  aspf_win_set_raw_mouse_mode(uint32_t mode);
+uint32_t aspf_win_raw_mouse_mode(void);
+int32_t  aspf_win_gcmouse_start(void);
+int32_t  aspf_win_gcmouse_stop(void);
+uint32_t aspf_win_gcmouse_count(void);
+int32_t  aspf_win_gcmouse_is_active(void);
 
 #ifdef __cplusplus
 }

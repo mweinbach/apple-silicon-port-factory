@@ -45,12 +45,14 @@ pub const WIN_EV_MOUSE_BUTTON: u32 = 12
 pub const WIN_EV_MOUSE_WHEEL: u32 = 13
 pub const WIN_EV_MINIMIZE: u32 = 14
 pub const WIN_EV_RESTORE: u32 = 15
+pub const WIN_EV_DISPLAY_CHANGED: u32 = 16
 
 // Event flag bits (`WinEvent.flags`).
 pub const WIN_EV_FLAG_REPEAT: u32 = 1
 pub const WIN_EV_FLAG_DOWN: u32 = 1
 pub const WIN_EV_FLAG_PRECISE: u32 = 1
 pub const WIN_EV_FLAG_DOUBLE_CLICK: u32 = 2
+pub const WIN_EV_FLAG_RAW_GCMOUSE: u32 = 4
 
 pub const WIN_EV_MOD_SHIFT: u32 = 0x0100
 pub const WIN_EV_MOD_CTRL: u32 = 0x0200
@@ -77,6 +79,30 @@ pub const WIN_MAX_TITLE_LEN: u32 = 4096
 pub const WIN_MAX_CLIPBOARD_LEN: u32 = 16_777_216
 pub const WIN_MONITOR_NAME_CAP: u64 = 128
 pub const WIN_EVENT_RING_CAP: u32 = 1024
+pub const WIN_KBD_MAX_UNITS: u32 = 16
+
+// Keyboard translation modifier bits (`key_to_unicode*`).
+pub const WIN_KBD_MOD_SHIFT: u32 = 1
+pub const WIN_KBD_MOD_CTRL: u32 = 2
+pub const WIN_KBD_MOD_ALT: u32 = 4
+pub const WIN_KBD_MOD_CAPS: u32 = 8
+pub const WIN_KBD_MOD_ALTGR: u32 = 16
+pub const WIN_KBD_MOD_OPTION: u32 = 32
+
+// Keyboard translation option flags.
+pub const WIN_KBD_FLAG_PRESERVE_STATE: u32 = 1
+
+// Keyboard translation status discriminants (`out_status`).
+pub const WIN_KBD_RES_NONE: u32 = 0
+pub const WIN_KBD_RES_CHARS: u32 = 1
+pub const WIN_KBD_RES_DEAD_KEY: u32 = 2
+pub const WIN_KBD_RES_UNAVAILABLE: u32 = 3
+
+// Raw mouse input source modes (`set_raw_mouse_mode`).
+pub const WIN_RAW_MOUSE_AUTO: u32 = 0
+pub const WIN_RAW_MOUSE_GCMOUSE: u32 = 1
+pub const WIN_RAW_MOUSE_NSEVENT: u32 = 2
+pub const WIN_GCMOUSE_ACTIVE_WINDOW_NS: u64 = 500_000_000
 
 /// Window creation descriptor (`AspfWinDesc`, 40 B, align 8, zero padding).
 /// `title_utf8` holds a `const uint8_t *` address valid for the duration of
@@ -221,6 +247,8 @@ pub shareable extern service WindowAppkitFfi {
 
     fn set_title(handle: u64, @ptr title_utf8: [u8], title_len: u32) -> i32 = "aspf_win_set_title"
     fn set_visible(handle: u64, visible: i32) -> i32 = "aspf_win_set_visible"
+    fn restore(handle: u64) -> i32 = "aspf_win_restore"
+    fn minimize(handle: u64) -> i32 = "aspf_win_minimize"
     fn set_size(handle: u64, width: u32, height: u32) -> i32 = "aspf_win_set_size"
     fn set_fullscreen(handle: u64, fullscreen: i32) -> i32 = "aspf_win_set_fullscreen"
     fn set_cursor_lock(handle: u64, locked: i32) -> i32 = "aspf_win_set_cursor_lock"
@@ -245,4 +273,37 @@ pub shareable extern service WindowAppkitFfi {
         mut out_dropped: u64,
     ) -> i32 = "aspf_win_poll_events"
     fn push_synthetic_event(ev: WinEvent) -> i32 = "aspf_win_push_synthetic_event"
+
+    fn kbd_refresh_layout() -> i32 = "aspf_win_kbd_refresh_layout"
+    fn kbd_layout_generation() -> u64 = "aspf_win_kbd_layout_generation"
+    fn key_to_unicode(
+        mac_keycode: u16,
+        mod_flags: u32,
+        options: u32,
+        mut io_dead_state: u32,
+        @ptr mut out_units: [u16],
+        cap: u32,
+        mut out_len: u32,
+        mut out_status: u32,
+    ) -> i32 = "aspf_win_key_to_unicode"
+    fn key_to_unicode_with_uchr(
+        @ptr uchr: [u8],
+        uchr_len: u32,
+        kbd_type: u32,
+        mac_keycode: u16,
+        mod_flags: u32,
+        options: u32,
+        mut io_dead_state: u32,
+        @ptr mut out_units: [u16],
+        cap: u32,
+        mut out_len: u32,
+        mut out_status: u32,
+    ) -> i32 = "aspf_win_key_to_unicode_with_uchr"
+
+    fn set_raw_mouse_mode(mode: u32) -> i32 = "aspf_win_set_raw_mouse_mode"
+    fn raw_mouse_mode() -> u32 = "aspf_win_raw_mouse_mode"
+    fn gcmouse_start() -> i32 = "aspf_win_gcmouse_start"
+    fn gcmouse_stop() -> i32 = "aspf_win_gcmouse_stop"
+    fn gcmouse_count() -> u32 = "aspf_win_gcmouse_count"
+    fn gcmouse_is_active() -> i32 = "aspf_win_gcmouse_is_active"
 }

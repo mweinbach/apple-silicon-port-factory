@@ -7,7 +7,7 @@
  * `@try` or `@catch`.
  */
 
-#include "window_appkit.h"
+#include "window_appkit_internal.h"
 
 #include <limits.h>
 #include <math.h>
@@ -34,7 +34,6 @@
 #include <QuartzCore/CATransaction.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
-#include <time.h>
 
 /* ------------------------------------------------------------------------- */
 /* Generational handle table: [tag:8 ('W') | gen:32 | index:24]              */
@@ -72,18 +71,12 @@ static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER;
 static AspfWinSlot     g_win_slots[ASPF_WIN_MAX_SLOTS];
 static uint32_t        g_win_initialized = 0u;
 static uint32_t        g_win_free_head = ASPF_WIN_FREE_END;
+static uint32_t        g_win_open_count = 0u;
 
 /* Main-thread-only cursor lock refcount and balanced NSCursor visibility state. */
 static uint32_t g_cursor_lock_count = 0u;
 static uint8_t  g_cursor_user_hidden = 0u;
 static uint8_t  g_cursor_is_hidden = 0u;
-
-/* Bounded mutex-protected input & lifecycle event ring (drop-oldest). */
-static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
-static AspfWinEvent    g_ev_ring[ASPF_WIN_EVENT_RING_CAP];
-static uint32_t        g_ev_head = 0u;
-static uint32_t        g_ev_count = 0u;
-static uint64_t        g_ev_dropped = 0u;
 
 static void aspf_win_table_ensure_locked(void) {
     if (g_win_initialized != 0u) {
@@ -126,33 +119,12 @@ static AspfWinSlot *aspf_win_find_locked(uint64_t handle, uint32_t *out_idx) {
     return slot;
 }
 
-static uint64_t aspf_win_now_ns(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+static inline uint64_t aspf_win_now_ns(void) {
+    return aspf_win_priv_now_ns();
 }
 
-static void aspf_win_ring_push(const AspfWinEvent *ev) {
-    pthread_mutex_lock(&g_ev_mu);
-    if (g_ev_count == ASPF_WIN_EVENT_RING_CAP) {
-        g_ev_ring[g_ev_head] = *ev;
-        g_ev_head = (g_ev_head + 1u) % ASPF_WIN_EVENT_RING_CAP;
-        g_ev_dropped += 1u;
-    } else {
-        uint32_t tail = (g_ev_head + g_ev_count) % ASPF_WIN_EVENT_RING_CAP;
-        g_ev_ring[tail] = *ev;
-        g_ev_count += 1u;
-    }
-    pthread_mutex_unlock(&g_ev_mu);
-}
-
-static void aspf_win_emit(uint64_t handle, uint32_t kind, uint32_t flags, int64_t a, int64_t b) {
-    AspfWinEvent ev;
-    ev.window_handle = handle;
-    ev.kind = kind;
-    ev.flags = flags;
-    ev.a = a;
-    ev.b = b;
-    ev.timestamp_ns = aspf_win_now_ns();
-    aspf_win_ring_push(&ev);
+static inline void aspf_win_emit(uint64_t handle, uint32_t kind, uint32_t flags, int64_t a, int64_t b) {
+    aspf_win_priv_emit(handle, kind, flags, a, b);
 }
 
 static inline int64_t aspf_win_pack_i32_pair(int32_t hi, int32_t lo) {
@@ -165,62 +137,16 @@ static inline int64_t aspf_win_pack_u32_pair(uint32_t hi, uint32_t lo) {
     return (int64_t)u;
 }
 
-static int32_t aspf_win_clamp_i32(double v) {
-    if (!isfinite(v)) {
-        return 0;
-    }
-    double r = round(v);
-    if (r <= (double)INT32_MIN) {
-        return INT32_MIN;
-    }
-    if (r >= (double)INT32_MAX) {
-        return INT32_MAX;
-    }
-    return (int32_t)r;
+static inline int32_t aspf_win_clamp_i32(double v) {
+    return aspf_win_priv_clamp_i32(v);
 }
 
-static uint32_t aspf_win_clamp_u32(double v, uint32_t hi) {
-    if (!isfinite(v) || v <= 0.0) {
-        return 0u;
-    }
-    double r = round(v);
-    if (r >= (double)hi) {
-        return hi;
-    }
-    return (uint32_t)r;
+static inline uint32_t aspf_win_clamp_u32(double v, uint32_t hi) {
+    return aspf_win_priv_clamp_u32(v, hi);
 }
 
-static uint32_t aspf_win_gcd_u32(uint32_t a, uint32_t b) {
-    while (b != 0u) {
-        uint32_t t = a % b;
-        a = b;
-        b = t;
-    }
-    return (a == 0u) ? 1u : a;
-}
-
-static void aspf_win_scale_rational(double scale, uint32_t *out_num, uint32_t *out_den, uint32_t *out_dpi) {
-    double s = (isfinite(scale) && scale > 0.0) ? scale : 1.0;
-    double scaled = round(s * 1000.0);
-    if (!isfinite(scaled) || scaled < 100.0) {
-        scaled = 100.0;
-    } else if (scaled > 16000.0) {
-        scaled = 16000.0;
-    }
-    uint32_t num = (uint32_t)scaled;
-    uint32_t den = 1000u;
-    uint32_t g = aspf_win_gcd_u32(num, den);
-    num /= g;
-    den /= g;
-    uint64_t dpi64 = (96ULL * (uint64_t)num + (uint64_t)(den / 2u)) / (uint64_t)den;
-    if (dpi64 == 0ULL) {
-        dpi64 = 1ULL;
-    } else if (dpi64 > (uint64_t)UINT32_MAX) {
-        dpi64 = (uint64_t)UINT32_MAX;
-    }
-    *out_num = num;
-    *out_den = den;
-    *out_dpi = (uint32_t)dpi64;
+static inline void aspf_win_scale_rational(double scale, uint32_t *out_num, uint32_t *out_den, uint32_t *out_dpi) {
+    aspf_win_priv_scale_rational(scale, out_num, out_den, out_dpi);
 }
 
 static void aspf_win_compute_backing(double logical_w, double logical_h, double scale,
@@ -392,6 +318,8 @@ static void aspf_win_sync_metrics_for_handle(uint64_t handle, int emit_dpi_if_ch
     (void)notification;
     uint64_t h = self.windowHandle;
     if (h != 0ULL) {
+        aspf_win_priv_gcmouse_set_focused_handle(h, 1);
+        aspf_win_priv_kbd_reset_event_dead_state();
         aspf_win_sync_metrics_for_handle(h, 0);
         aspf_win_emit(h, ASPF_WIN_EV_FOCUS_GAINED, 0u, 0, 0);
     }
@@ -401,6 +329,8 @@ static void aspf_win_sync_metrics_for_handle(uint64_t handle, int emit_dpi_if_ch
     (void)notification;
     uint64_t h = self.windowHandle;
     if (h != 0ULL) {
+        aspf_win_priv_gcmouse_set_focused_handle(h, 0);
+        aspf_win_priv_kbd_reset_event_dead_state();
         aspf_win_sync_metrics_for_handle(h, 0);
         aspf_win_emit(h, ASPF_WIN_EV_FOCUS_LOST, 0u, 0, 0);
     }
@@ -430,6 +360,42 @@ static void aspf_win_sync_metrics_for_handle(uint64_t handle, int emit_dpi_if_ch
     if (h != 0ULL) {
         aspf_win_sync_metrics_for_handle(h, 1);
     }
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    uint64_t h = self.windowHandle;
+    if (h == 0ULL) {
+        return;
+    }
+    NSWindow *win = [notification.object isKindOfClass:[NSWindow class]]
+        ? (NSWindow *)notification.object : nil;
+    if (win != nil && [win.contentView isKindOfClass:[AspfMetalView class]]) {
+        NSRect cr = [win contentRectForFrameRect:win.frame];
+        [(AspfMetalView *)win.contentView aspfSyncDrawableWithSize:cr.size];
+    }
+    aspf_win_sync_metrics_for_handle(h, 1);
+    uint32_t display_id = 0u;
+    uint32_t dpi = 96u;
+    uint32_t screen_w = 0u;
+    uint32_t screen_h = 0u;
+    if (win != nil) {
+        NSScreen *sc = win.screen;
+        if (sc != nil) {
+            id num = [[sc deviceDescription] objectForKey:@"NSScreenNumber"];
+            if ([num isKindOfClass:[NSNumber class]]) {
+                display_id = [(NSNumber *)num unsignedIntValue];
+            }
+            uint32_t s_num = 1u;
+            uint32_t s_den = 1u;
+            aspf_win_scale_rational((double)[sc backingScaleFactor], &s_num, &s_den, &dpi);
+            NSRect fr = [sc frame];
+            screen_w = aspf_win_clamp_u32((double)fr.size.width, ASPF_WIN_MAX_DIM);
+            screen_h = aspf_win_clamp_u32((double)fr.size.height, ASPF_WIN_MAX_DIM);
+        }
+    }
+    aspf_win_emit(h, ASPF_WIN_EV_DISPLAY_CHANGED, 0u,
+                  aspf_win_pack_u32_pair(display_id, dpi),
+                  aspf_win_pack_u32_pair(screen_w, screen_h));
 }
 
 @end
@@ -606,16 +572,8 @@ static int32_t aspf_win_cursor_lock_acquire_one(void) {
     return ASPF_WIN_OK;
 }
 
-static double aspf_win_primary_screen_height(void) {
-    NSArray<NSScreen *> *screens = [NSScreen screens];
-    if (screens != nil && [screens count] > 0u) {
-        double h = (double)[[screens objectAtIndex:0u] frame].size.height;
-        if (isfinite(h) && h > 0.0) {
-            return h;
-        }
-    }
-    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-    return isfinite((double)bounds.size.height) ? (double)bounds.size.height : 0.0;
+static inline double aspf_win_primary_screen_height(void) {
+    return aspf_win_priv_primary_screen_height();
 }
 
 static int32_t aspf_win_apply_fullscreen_locked_main(AspfWinEntry *entry, AspfWindowHolder *holder, int32_t fullscreen) {
@@ -677,6 +635,19 @@ static uint32_t aspf_win_modifier_device_mask(uint16_t keycode) {
     }
 }
 
+static void aspf_win_emit_normalized_char(uint64_t handle, uint32_t kf, uint64_t mods,
+                                          uint16_t kc, int is_pure_ctrl, uint16_t ch) {
+    if (ch == 0u || (ch >= 0xF700u && ch <= 0xF8FFu)) {
+        return;
+    }
+    if (ch == 0x007Fu) {
+        ch = 0x0008u; /* Backspace */
+    } else if (ch == 0x0003u && (kc == 0x4Cu || !is_pure_ctrl)) {
+        ch = 0x000Du; /* Keypad Enter -> CR (preserve Ctrl+C) */
+    }
+    aspf_win_emit(handle, ASPF_WIN_EV_CHAR, kf, (int64_t)ch, (int64_t)mods);
+}
+
 static BOOL aspf_win_translate_nsevent(NSEvent *ev) {
     NSEventType ty = [ev type];
     NSWindow *win = [ev window];
@@ -698,21 +669,34 @@ static BOOL aspf_win_translate_nsevent(NSEvent *ev) {
                 return YES; /* Forward Command shortcuts to AppKit. */
             }
             uint32_t kf = base_flags | ([ev isARepeat] ? ASPF_WIN_EV_FLAG_REPEAT : 0u);
-            aspf_win_emit(handle, ASPF_WIN_EV_KEY_DOWN, kf, (int64_t)[ev keyCode], (int64_t)(uint64_t)mods);
-            NSString *chars = [ev characters];
-            if (chars != nil) {
-                NSUInteger len = [chars length];
-                for (NSUInteger i = 0u; i < len; ++i) {
-                    unichar ch = [chars characterAtIndex:i];
-                    if (ch == 0u || (ch >= 0xF700u && ch <= 0xF8FFu)) {
-                        continue;
+            uint16_t kc = [ev keyCode];
+            aspf_win_emit(handle, ASPF_WIN_EV_KEY_DOWN, kf, (int64_t)kc, (int64_t)(uint64_t)mods);
+            uint32_t kmods = 0u;
+            if ((mods & NSEventModifierFlagShift) != 0u)    { kmods |= ASPF_WIN_KBD_MOD_SHIFT; }
+            if ((mods & NSEventModifierFlagControl) != 0u)  { kmods |= ASPF_WIN_KBD_MOD_CTRL; }
+            if ((mods & NSEventModifierFlagOption) != 0u)   { kmods |= ASPF_WIN_KBD_MOD_ALT; }
+            if ((mods & NSEventModifierFlagCapsLock) != 0u) { kmods |= ASPF_WIN_KBD_MOD_CAPS; }
+            if (((uint64_t)mods & 0x0040ULL) != 0ULL)       { kmods |= ASPF_WIN_KBD_MOD_ALTGR; }
+            uint16_t units[ASPF_WIN_KBD_MAX_UNITS];
+            uint32_t ulen = 0u;
+            uint32_t ustatus = ASPF_WIN_KBD_RES_UNAVAILABLE;
+            int32_t krc = aspf_win_priv_kbd_translate_event(kc, kmods, units, ASPF_WIN_KBD_MAX_UNITS, &ulen, &ustatus);
+            int is_pure_ctrl = ((kmods & ASPF_WIN_KBD_MOD_CTRL) != 0u)
+                && ((kmods & (ASPF_WIN_KBD_MOD_ALT | ASPF_WIN_KBD_MOD_ALTGR)) == 0u);
+            if (krc == ASPF_WIN_OK && ustatus != ASPF_WIN_KBD_RES_UNAVAILABLE) {
+                if (ustatus == ASPF_WIN_KBD_RES_CHARS) {
+                    for (uint32_t i = 0u; i < ulen && i < ASPF_WIN_KBD_MAX_UNITS; ++i) {
+                        aspf_win_emit_normalized_char(handle, kf, (uint64_t)mods, kc, is_pure_ctrl, units[i]);
                     }
-                    if (ch == 0x007Fu) {
-                        ch = 0x0008u; /* Backspace */
-                    } else if (ch == 0x0003u) {
-                        ch = 0x000Du; /* Keypad Enter -> CR */
+                }
+            } else {
+                NSString *chars = [ev characters];
+                if (chars != nil) {
+                    NSUInteger len = [chars length];
+                    for (NSUInteger i = 0u; i < len; ++i) {
+                        aspf_win_emit_normalized_char(handle, kf, (uint64_t)mods, kc, is_pure_ctrl,
+                                                      (uint16_t)[chars characterAtIndex:i]);
                     }
-                    aspf_win_emit(handle, ASPF_WIN_EV_CHAR, kf, (int64_t)ch, (int64_t)(uint64_t)mods);
                 }
             }
             return NO;
@@ -748,7 +732,7 @@ static BOOL aspf_win_translate_nsevent(NSEvent *ev) {
         case NSEventTypeOtherMouseDragged: {
             int32_t dx = aspf_win_clamp_i32((double)[ev deltaX]);
             int32_t dy = aspf_win_clamp_i32((double)[ev deltaY]);
-            if (dx != 0 || dy != 0) {
+            if ((dx != 0 || dy != 0) && !aspf_win_priv_gcmouse_suppresses_nsevent(aspf_win_now_ns())) {
                 aspf_win_emit(handle, ASPF_WIN_EV_MOUSE_RAW_DELTA, base_flags, (int64_t)dx, (int64_t)dy);
             }
             if (!cursor_locked && view != nil) {
@@ -837,28 +821,6 @@ static int32_t aspf_win_lookup_main_entry(uint64_t handle, AspfWinEntry **out_en
 /* ------------------------------------------------------------------------- */
 /* Public C ABI                                                              */
 /* ------------------------------------------------------------------------- */
-
-uint32_t aspf_win_abi_version(void) {
-    return ASPF_WIN_ABI_VERSION;
-}
-
-int32_t aspf_win_has_gui_session(void) {
-    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
-    if (dict == NULL) {
-        return 0;
-    }
-    int32_t on_console = 0;
-    const void *val = CFDictionaryGetValue(dict, kCGSessionOnConsoleKey);
-    if (val != NULL && CFGetTypeID(val) == CFBooleanGetTypeID()) {
-        on_console = (val == kCFBooleanTrue) ? 1 : 0;
-    }
-    CFRelease(dict);
-    return on_console;
-}
-
-int32_t aspf_win_is_main_thread(void) {
-    return pthread_main_np() != 0 ? 1 : 0;
-}
 
 int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
     if (out_handle != NULL) {
@@ -1019,10 +981,18 @@ int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
                             entry->handle = created_handle;
                             entry->holder_cf = (void *)CFBridgingRetain(holder);
                             g_win_slots[idx].entry = entry;
+                            g_win_open_count += 1u;
                             pthread_mutex_unlock(&g_win_mu);
 
                             view.windowHandle = created_handle;
                             delegate.windowHandle = created_handle;
+                            aspf_win_priv_kbd_init_main();
+                            if ([win isKeyWindow]) {
+                                aspf_win_priv_gcmouse_set_focused_handle(created_handle, 1);
+                            }
+                            if ((desc->flags & ASPF_WIN_FLAG_HIDDEN) == 0u) {
+                                aspf_win_priv_gcmouse_ensure_auto_started();
+                            }
                             entry = NULL;
                             rc = ASPF_WIN_OK;
                         }
@@ -1080,6 +1050,10 @@ int32_t aspf_win_destroy(uint64_t handle) {
     }
     AspfWinEntry *entry = slot->entry;
     slot->entry = NULL;
+    if (g_win_open_count > 0u) {
+        g_win_open_count -= 1u;
+    }
+    uint32_t remaining_windows = g_win_open_count;
     if (slot->gen < ASPF_WIN_GEN_MAX) {
         slot->gen += 1u;
         slot->next_free = g_win_free_head;
@@ -1137,6 +1111,11 @@ int32_t aspf_win_destroy(uint64_t handle) {
         }
         free(entry);
     }
+    aspf_win_priv_gcmouse_set_focused_handle(handle, 0);
+    aspf_win_priv_gcmouse_set_locked_handle(handle, 0);
+    if (remaining_windows == 0u) {
+        aspf_win_priv_gcmouse_auto_stop_if_implicit();
+    }
     return rc;
 }
 
@@ -1190,10 +1169,41 @@ int32_t aspf_win_set_visible(uint64_t handle, int32_t visible) {
             holder = (__bridge AspfWindowHolder *)entry->holder_cf;
             if (holder != nil && holder.window != nil) {
                 if (visible != 0) {
+                    if ([holder.window isMiniaturized]) {
+                        [holder.window deminiaturize:nil];
+                    }
                     [holder.window makeKeyAndOrderFront:nil];
                 } else {
                     [holder.window orderOut:nil];
                 }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            rc = ASPF_WIN_ERR_OBJC;
+        }
+    }
+    if (rc == ASPF_WIN_OK) {
+        aspf_win_sync_metrics_for_handle(handle, 0);
+    }
+    return rc;
+}
+
+int32_t aspf_win_restore(uint64_t handle) {
+    return aspf_win_set_visible(handle, 1);
+}
+
+int32_t aspf_win_minimize(uint64_t handle) {
+    AspfWinEntry *entry = NULL;
+    int32_t rc = aspf_win_lookup_main_entry(handle, &entry);
+    if (rc != ASPF_WIN_OK) {
+        return rc;
+    }
+    @autoreleasepool {
+        AspfWindowHolder *holder = nil;
+        @try {
+            holder = (__bridge AspfWindowHolder *)entry->holder_cf;
+            if (holder != nil && holder.window != nil && ![holder.window isMiniaturized]) {
+                [holder.window miniaturize:nil];
             }
         } @catch (NSException *ex) {
             (void)ex;
@@ -1282,6 +1292,8 @@ int32_t aspf_win_set_cursor_lock(uint64_t handle, int32_t locked) {
                     if (holder != nil && holder.view != nil) {
                         holder.view.cursorLocked = YES;
                     }
+                    aspf_win_priv_gcmouse_set_locked_handle(handle, 1);
+                    aspf_win_priv_gcmouse_ensure_auto_started();
                 }
             } else {
                 aspf_win_cursor_lock_release_one();
@@ -1289,6 +1301,7 @@ int32_t aspf_win_set_cursor_lock(uint64_t handle, int32_t locked) {
                 if (holder != nil && holder.view != nil) {
                     holder.view.cursorLocked = NO;
                 }
+                aspf_win_priv_gcmouse_set_locked_handle(handle, 0);
             }
         } @catch (NSException *ex) {
             (void)ex;
@@ -1373,239 +1386,6 @@ int32_t aspf_win_warp_cursor(uint64_t handle, int32_t x, int32_t y) {
     return rc;
 }
 
-int32_t aspf_win_clipboard_get_utf8(uint8_t *out_buf, uint32_t cap, uint32_t *out_len) {
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    if (out_len == NULL || (cap > 0u && out_buf == NULL)) {
-        return ASPF_WIN_ERR_INVALID;
-    }
-    if (!pthread_main_np()) {
-        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
-    }
-    if (!aspf_win_has_gui_session()) {
-        return ASPF_WIN_ERR_NO_GUI;
-    }
-    int32_t rc = ASPF_WIN_OK;
-    uint32_t written = 0u;
-    @autoreleasepool {
-        NSPasteboard *pb = nil;
-        NSString *text = nil;
-        NSData *data = nil;
-        @try {
-            pb = [NSPasteboard generalPasteboard];
-            text = (pb != nil) ? [pb stringForType:NSPasteboardTypeString] : nil;
-            if (text == nil) {
-                rc = ASPF_WIN_ERR_NOT_FOUND;
-            } else {
-                data = [text dataUsingEncoding:NSUTF8StringEncoding];
-                if (data == nil) {
-                    rc = ASPF_WIN_ERR_OBJC;
-                } else {
-                    NSUInteger n = [data length];
-                    if (n > (NSUInteger)ASPF_WIN_MAX_CLIPBOARD_LEN) {
-                        rc = ASPF_WIN_ERR_OOM;
-                    } else {
-                        written = (uint32_t)n;
-                        if (n > (NSUInteger)cap) {
-                            rc = ASPF_WIN_ERR_TOO_SMALL;
-                        } else if (n > 0u) {
-                            memcpy(out_buf, [data bytes], (size_t)n);
-                        }
-                    }
-                }
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            rc = ASPF_WIN_ERR_OBJC;
-            written = 0u;
-        }
-    }
-    *out_len = written;
-    return rc;
-}
-
-int32_t aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len) {
-    if ((len > 0u && buf == NULL) || len > ASPF_WIN_MAX_CLIPBOARD_LEN) {
-        return ASPF_WIN_ERR_INVALID;
-    }
-    if (!pthread_main_np()) {
-        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
-    }
-    if (!aspf_win_has_gui_session()) {
-        return ASPF_WIN_ERR_NO_GUI;
-    }
-    int32_t rc = ASPF_WIN_OK;
-    @autoreleasepool {
-        NSString *text = nil;
-        NSPasteboard *pb = nil;
-        @try {
-            if (len == 0u) {
-                text = @"";
-            } else {
-                text = [[NSString alloc] initWithBytes:buf
-                                                length:(NSUInteger)len
-                                              encoding:NSUTF8StringEncoding];
-                if (text == nil) {
-                    rc = ASPF_WIN_ERR_INVALID;
-                }
-            }
-            if (rc == ASPF_WIN_OK) {
-                pb = [NSPasteboard generalPasteboard];
-                if (pb == nil) {
-                    rc = ASPF_WIN_ERR_OBJC;
-                } else {
-                    (void)[pb clearContents];
-                    if (![pb setString:text forType:NSPasteboardTypeString]) {
-                        rc = ASPF_WIN_ERR_OBJC;
-                    }
-                }
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            rc = ASPF_WIN_ERR_OBJC;
-        }
-    }
-    return rc;
-}
-
-int32_t aspf_win_clipboard_clear(void) {
-    if (!pthread_main_np()) {
-        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
-    }
-    if (!aspf_win_has_gui_session()) {
-        return ASPF_WIN_ERR_NO_GUI;
-    }
-    int32_t rc = ASPF_WIN_OK;
-    @autoreleasepool {
-        NSPasteboard *pb = nil;
-        @try {
-            pb = [NSPasteboard generalPasteboard];
-            if (pb == nil) {
-                rc = ASPF_WIN_ERR_OBJC;
-            } else {
-                (void)[pb clearContents];
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            rc = ASPF_WIN_ERR_OBJC;
-        }
-    }
-    return rc;
-}
-
-int32_t aspf_win_clipboard_has_text(void) {
-    if (!pthread_main_np() || !aspf_win_has_gui_session()) {
-        return 0;
-    }
-    int32_t has = 0;
-    @autoreleasepool {
-        NSPasteboard *pb = nil;
-        NSString *avail = nil;
-        @try {
-            pb = [NSPasteboard generalPasteboard];
-            if (pb != nil) {
-                avail = [pb availableTypeFromArray:@[NSPasteboardTypeString]];
-                has = (avail != nil) ? 1 : 0;
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            has = 0;
-        }
-    }
-    return has;
-}
-
-uint32_t aspf_win_monitor_count(void) {
-    if (!pthread_main_np() || !aspf_win_has_gui_session()) {
-        return 0u;
-    }
-    uint32_t count = 0u;
-    @autoreleasepool {
-        NSArray<NSScreen *> *screens = nil;
-        @try {
-            screens = [NSScreen screens];
-            if (screens != nil) {
-                NSUInteger n = [screens count];
-                count = (n > (NSUInteger)UINT32_MAX) ? UINT32_MAX : (uint32_t)n;
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            count = 0u;
-        }
-    }
-    return count;
-}
-
-int32_t aspf_win_monitor_info(uint32_t idx, AspfWinMonitorInfo *out_info) {
-    if (out_info != NULL) {
-        memset(out_info, 0, sizeof(*out_info));
-    }
-    if (out_info == NULL) {
-        return ASPF_WIN_ERR_INVALID;
-    }
-    if (!pthread_main_np()) {
-        return ASPF_WIN_ERR_NOT_MAIN_THREAD;
-    }
-    if (!aspf_win_has_gui_session()) {
-        return ASPF_WIN_ERR_NO_GUI;
-    }
-    int32_t rc = ASPF_WIN_OK;
-    @autoreleasepool {
-        NSArray<NSScreen *> *screens = nil;
-        NSScreen *sc = nil;
-        NSString *name = nil;
-        @try {
-            screens = [NSScreen screens];
-            if (screens == nil || (NSUInteger)idx >= [screens count]) {
-                rc = ASPF_WIN_ERR_NOT_FOUND;
-            } else {
-                double primary_h = (double)[[screens objectAtIndex:0u] frame].size.height;
-                if (!isfinite(primary_h)) {
-                    primary_h = 0.0;
-                }
-                sc = [screens objectAtIndex:(NSUInteger)idx];
-                NSRect fr = [sc frame];
-                NSRect vf = [sc visibleFrame];
-                out_info->frame_x = aspf_win_clamp_i32((double)fr.origin.x);
-                out_info->frame_y = aspf_win_clamp_i32(primary_h - ((double)fr.origin.y + (double)fr.size.height));
-                out_info->frame_w = aspf_win_clamp_i32((double)fr.size.width);
-                out_info->frame_h = aspf_win_clamp_i32((double)fr.size.height);
-                out_info->work_x = aspf_win_clamp_i32((double)vf.origin.x);
-                out_info->work_y = aspf_win_clamp_i32(primary_h - ((double)vf.origin.y + (double)vf.size.height));
-                out_info->work_w = aspf_win_clamp_i32((double)vf.size.width);
-                out_info->work_h = aspf_win_clamp_i32((double)vf.size.height);
-                aspf_win_scale_rational((double)[sc backingScaleFactor],
-                                        &out_info->scale_num,
-                                        &out_info->scale_den,
-                                        &out_info->dpi);
-                out_info->is_primary = (idx == 0u) ? 1u : 0u;
-                if (@available(macOS 10.15, *)) {
-                    name = [sc localizedName];
-                }
-                if (name == nil) {
-                    name = @"";
-                }
-                NSUInteger used = 0u;
-                (void)[name getBytes:out_info->name_utf8
-                           maxLength:(NSUInteger)(ASPF_WIN_MONITOR_NAME_CAP - 1u)
-                          usedLength:&used
-                            encoding:NSUTF8StringEncoding
-                             options:0
-                               range:NSMakeRange(0u, [name length])
-                      remainingRange:NULL];
-                out_info->name_utf8[used] = 0u;
-                out_info->name_len = (uint32_t)used;
-            }
-        } @catch (NSException *ex) {
-            (void)ex;
-            memset(out_info, 0, sizeof(*out_info));
-            rc = ASPF_WIN_ERR_OBJC;
-        }
-    }
-    return rc;
-}
-
 int32_t aspf_win_get_metrics(uint64_t handle, AspfWinMetrics *out_metrics) {
     if (out_metrics == NULL || handle == 0ULL) {
         return ASPF_WIN_ERR_INVALID;
@@ -1652,6 +1432,13 @@ int32_t aspf_win_pump_events(uint32_t max_events) {
     if (max_events == 0u || NSApp == nil) {
         return ASPF_WIN_OK;
     }
+    pthread_mutex_lock(&g_win_mu);
+    uint32_t open_now = g_win_open_count;
+    pthread_mutex_unlock(&g_win_mu);
+    if (open_now > 0u) {
+        aspf_win_priv_kbd_init_main();
+        aspf_win_priv_gcmouse_ensure_auto_started();
+    }
     int32_t rc = ASPF_WIN_OK;
     @autoreleasepool {
         NSApplication *app = nil;
@@ -1681,178 +1468,9 @@ int32_t aspf_win_pump_events(uint32_t max_events) {
     return rc;
 }
 
-int32_t aspf_win_poll_events(AspfWinEvent *out_buf, uint32_t cap,
-                             uint32_t *out_count, uint64_t *out_dropped) {
-    if (out_count == NULL || (cap > 0u && out_buf == NULL)) {
-        return ASPF_WIN_ERR_INVALID;
-    }
-    pthread_mutex_lock(&g_ev_mu);
-    uint32_t take = (cap < g_ev_count) ? cap : g_ev_count;
-    for (uint32_t i = 0u; i < take; ++i) {
-        out_buf[i] = g_ev_ring[g_ev_head];
-        g_ev_head = (g_ev_head + 1u) % ASPF_WIN_EVENT_RING_CAP;
-    }
-    g_ev_count -= take;
-    uint64_t dropped = g_ev_dropped;
-    pthread_mutex_unlock(&g_ev_mu);
-    *out_count = take;
-    if (out_dropped != NULL) {
-        *out_dropped = dropped;
-    }
-    return ASPF_WIN_OK;
-}
-
-int32_t aspf_win_push_synthetic_event(const AspfWinEvent *ev) {
-    if (ev == NULL) {
-        return ASPF_WIN_ERR_INVALID;
-    }
-    aspf_win_ring_push(ev);
-    return ASPF_WIN_OK;
-}
-
 #else /* !TARGET_OS_OSX */
 
-uint32_t aspf_win_abi_version(void) {
-    return ASPF_WIN_ABI_VERSION;
-}
-
-int32_t aspf_win_has_gui_session(void) {
-    return 0;
-}
-
-int32_t aspf_win_is_main_thread(void) {
-    return 0;
-}
-
-int32_t aspf_win_create(const AspfWinDesc *desc, uint64_t *out_handle) {
-    (void)desc;
-    if (out_handle != NULL) {
-        *out_handle = 0ULL;
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_destroy(uint64_t handle) {
-    (void)handle;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_title(uint64_t handle, const uint8_t *title_utf8, uint32_t title_len) {
-    (void)handle;
-    (void)title_utf8;
-    (void)title_len;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_visible(uint64_t handle, int32_t visible) {
-    (void)handle;
-    (void)visible;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_size(uint64_t handle, uint32_t width, uint32_t height) {
-    (void)handle;
-    (void)width;
-    (void)height;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_fullscreen(uint64_t handle, int32_t fullscreen) {
-    (void)handle;
-    (void)fullscreen;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_cursor_lock(uint64_t handle, int32_t locked) {
-    (void)handle;
-    (void)locked;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_set_cursor_visible(int32_t visible) {
-    (void)visible;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_warp_cursor(uint64_t handle, int32_t x, int32_t y) {
-    (void)handle;
-    (void)x;
-    (void)y;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_clipboard_get_utf8(uint8_t *out_buf, uint32_t cap, uint32_t *out_len) {
-    (void)out_buf;
-    (void)cap;
-    if (out_len != NULL) {
-        *out_len = 0u;
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_clipboard_set_utf8(const uint8_t *buf, uint32_t len) {
-    (void)buf;
-    (void)len;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_clipboard_clear(void) {
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_clipboard_has_text(void) {
-    return 0;
-}
-
-uint32_t aspf_win_monitor_count(void) {
-    return 0u;
-}
-
-int32_t aspf_win_monitor_info(uint32_t idx, AspfWinMonitorInfo *out_info) {
-    (void)idx;
-    if (out_info != NULL) {
-        memset(out_info, 0, sizeof(*out_info));
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_get_metrics(uint64_t handle, AspfWinMetrics *out_metrics) {
-    (void)handle;
-    if (out_metrics != NULL) {
-        memset(out_metrics, 0, sizeof(*out_metrics));
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_metal_layer(uint64_t handle, uint64_t *out_layer_ptr) {
-    (void)handle;
-    if (out_layer_ptr != NULL) {
-        *out_layer_ptr = 0ULL;
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_pump_events(uint32_t max_events) {
-    (void)max_events;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_poll_events(AspfWinEvent *out_buf, uint32_t cap,
-                             uint32_t *out_count, uint64_t *out_dropped) {
-    (void)out_buf;
-    (void)cap;
-    if (out_count != NULL) {
-        *out_count = 0u;
-    }
-    if (out_dropped != NULL) {
-        *out_dropped = 0ULL;
-    }
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
-
-int32_t aspf_win_push_synthetic_event(const AspfWinEvent *ev) {
-    (void)ev;
-    return ASPF_WIN_ERR_UNSUPPORTED;
-}
+/* Non-macOS stubs live in window_extras.m and window_input_ext.m. */
+typedef int aspf_win_appkit_non_osx_tu_t;
 
 #endif /* TARGET_OS_OSX */
