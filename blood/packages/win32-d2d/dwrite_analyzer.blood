@@ -1,0 +1,597 @@
+/// DirectWrite `IDWriteTextAnalyzer` (`AnalyzeScript`, `AnalyzeBidi`,
+/// `AnalyzeNumberSubstitution`, `AnalyzeLineBreakpoints`, `GetGlyphs`,
+/// `GetGlyphPlacements`, `GetGdiCompatibleGlyphPlacements`), with CoreText
+/// shaping via `DWriteFontBackend.Apple` and clean-room Unicode script, bidi,
+/// and line-breakpoint analysis helpers.
+namespace win32_d2d
+
+priv const DW_SHAPING_TEXT_IS_SHAPED_ALONE: u16 = 0x0001
+priv const DW_SHAPING_GLYPH_IS_CLUSTER_START: u16 = 0x0010
+priv const DW_SHAPING_GLYPH_IS_DIACRITIC: u16 = 0x0020
+priv const DW_SHAPING_GLYPH_IS_ZERO_WIDTH_SPACE: u16 = 0x0040
+
+priv const DW_SCRIPT_SHAPES_DEFAULT: u32 = 0
+priv const DW_SCRIPT_SHAPES_NO_VISUAL: u32 = 1
+
+// DirectWrite `DWRITE_BREAK_CONDITION` values (2 bits each in `DWRITE_LINE_BREAKPOINT`).
+priv const DW_BREAK_NEUTRAL: u8 = 0
+priv const DW_BREAK_CAN_BREAK: u8 = 1
+priv const DW_BREAK_MAY_NOT_BREAK: u8 = 2
+priv const DW_BREAK_MUST_BREAK: u8 = 3
+priv const DW_BP_IS_WHITESPACE: u8 = 1u8 << 4
+
+// ---------------------------------------------------------------------------
+// Clean-room Unicode script, bidi, and line-breakpoint classification
+// ---------------------------------------------------------------------------
+
+priv fn decode_utf16_at(units: [u16], i: u64) -> (u32, u64) {
+    let u0 = units[i].to_u32()
+    if u0 >= 0xD800 && u0 <= 0xDBFF && i + 1 < units.len() {
+        let u1 = units[i + 1].to_u32()
+        if u1 >= 0xDC00 && u1 <= 0xDFFF {
+            let cp = 0x10000u32 + ((u0 - 0xD800u32) << 10) + (u1 - 0xDC00u32)
+            return (cp, 2)
+        }
+    }
+    (u0, 1)
+}
+
+priv fn classify_script_id(cp: u32) -> (u16, bool) {
+    if cp < 0x0020 || (cp >= 0x007F && cp <= 0x009F) {
+        return (0u16, true) // no-visual control
+    }
+    if (cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A)
+        || (cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x1E00 && cp <= 0x1EFF)
+    {
+        return (1u16, false) // Latin
+    }
+    if cp >= 0x0370 && cp <= 0x03FF { return (2u16, false) } // Greek
+    if cp >= 0x0400 && cp <= 0x052F { return (3u16, false) } // Cyrillic
+    if cp >= 0x0590 && cp <= 0x05FF { return (4u16, false) } // Hebrew
+    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) { return (5u16, false) } // Arabic
+    if cp >= 0x0900 && cp <= 0x097F { return (6u16, false) } // Devanagari
+    if cp >= 0x0E00 && cp <= 0x0E7F { return (7u16, false) } // Thai
+    if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0xF900 && cp <= 0xFAFF)
+    {
+        return (8u16, false) // CJK / Kana
+    }
+    if (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) { return (9u16, false) } // Hangul
+    if cp >= 0x1F300 && cp <= 0x1FAFF { return (10u16, false) } // Emoji / pictographs
+    (0u16, false) // Common / inherited
+}
+
+/// Partition UTF-16 `units` into contiguous script runs (inheriting the nearest
+/// non-common script across ASCII spaces and punctuation).
+pub fn analyze_script_runs(units: [u16]) -> Vec<DWriteScriptRun> {
+    let n = units.len()
+    if n == 0 { return Vec.new() }
+    let scripts: Vec<u16> = Vec.with_capacity(n)
+    let shapes: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        scripts.push(0u16)
+        shapes.push(DW_SCRIPT_SHAPES_DEFAULT)
+    }
+    let i: u64 = 0
+    while i < n {
+        let (cp, step) = decode_utf16_at(units, i)
+        let (sid, no_vis) = classify_script_id(cp)
+        let sh = if no_vis { DW_SCRIPT_SHAPES_NO_VISUAL } else { DW_SCRIPT_SHAPES_DEFAULT }
+        for k in 0u64..step {
+            scripts[i + k] = sid
+            shapes[i + k] = sh
+        }
+        i += step
+    }
+    // Resolve Common (0) forward from preceding script, then backward from first strong script.
+    let prev: u16 = 0
+    for k in 0u64..n {
+        if scripts[k] != 0 {
+            prev = scripts[k]
+        } else if shapes[k] == DW_SCRIPT_SHAPES_DEFAULT && prev != 0 {
+            scripts[k] = prev
+        }
+    }
+    let first_strong: u16 = 1 // default to Latin when entirely neutral
+    for k in 0u64..n {
+        if scripts[k] != 0 { first_strong = scripts[k]; break }
+    }
+    for k in 0u64..n {
+        if scripts[k] == 0 && shapes[k] == DW_SCRIPT_SHAPES_DEFAULT {
+            scripts[k] = first_strong
+        }
+    }
+    let out: Vec<DWriteScriptRun> = Vec.new()
+    let run_start: u64 = 0
+    for k in 1u64..n {
+        if scripts[k] != scripts[run_start] || shapes[k] != shapes[run_start] {
+            out.push(DWriteScriptRun {
+                text_position: run_start.to_u32()
+                text_length: (k - run_start).to_u32()
+                analysis: DWriteScriptAnalysis { script: scripts[run_start], shapes: shapes[run_start] }
+            })
+            run_start = k
+        }
+    }
+    out.push(DWriteScriptRun {
+        text_position: run_start.to_u32()
+        text_length: (n - run_start).to_u32()
+        analysis: DWriteScriptAnalysis { script: scripts[run_start], shapes: shapes[run_start] }
+    })
+    move out
+}
+
+priv fn is_strong_rtl(cp: u32) -> bool {
+    (cp >= 0x0590 && cp <= 0x08FF)
+        || (cp >= 0xFB1D && cp <= 0xFDFF)
+        || (cp >= 0xFE70 && cp <= 0xFEFF)
+        || (cp >= 0x10800 && cp <= 0x10FFF)
+}
+
+priv fn is_strong_ltr(cp: u32) -> bool {
+    (cp >= 0x0041 && cp <= 0x005A)
+        || (cp >= 0x0061 && cp <= 0x007A)
+        || (cp >= 0x00C0 && cp <= 0x02B8)
+        || (cp >= 0x0370 && cp <= 0x058F)
+        || (cp >= 0x0900 && cp <= 0x1FFF)
+        || (cp >= 0x3040 && cp <= 0xD7FF)
+}
+
+/// Compute per-UTF-16-unit `(explicit_level, resolved_level)` embedding levels.
+pub fn analyze_bidi_levels(units: [u16], base_rtl: bool) -> Vec<(u8, u8)> {
+    let n = units.len()
+    let base: u8 = if base_rtl { 1u8 } else { 0u8 }
+    let rtl_lvl: u8 = 1u8
+    let ltr_lvl: u8 = if base_rtl { 2u8 } else { 0u8 }
+    let out: Vec<(u8, u8)> = Vec.with_capacity(n)
+    let cur: u8 = base
+    let i: u64 = 0
+    while i < n {
+        let (cp, step) = decode_utf16_at(units, i)
+        if cp == 0x000A || cp == 0x000D {
+            cur = base
+        } else if is_strong_rtl(cp) {
+            cur = rtl_lvl
+        } else if is_strong_ltr(cp) {
+            cur = ltr_lvl
+        }
+        let res = if cp == 0x0020 || cp == 0x0009 { cur } else if is_strong_rtl(cp) { rtl_lvl } else if is_strong_ltr(cp) { ltr_lvl } else { base }
+        for _ in 0u64..step {
+            out.push((base, res))
+        }
+        i += step
+    }
+    move out
+}
+
+priv fn pack_breakpoint(before: u8, after: u8, is_ws: bool) -> u8 {
+    let b = (before & 0x03u8) | ((after & 0x03u8) << 2)
+    if is_ws { b | DW_BP_IS_WHITESPACE } else { b }
+}
+
+priv fn is_cjk_breakable(cp: u32) -> bool {
+    (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF)
+}
+
+/// Compute packed `DWRITE_LINE_BREAKPOINT` bytes for each UTF-16 code unit.
+pub fn analyze_line_breakpoints(units: [u16]) -> Vec<u8> {
+    let n = units.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        let (cp, step) = decode_utf16_at(units, i)
+        if u == 0x000A {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_MUST_BREAK, true))
+        } else if u == 0x000D {
+            let followed_by_lf = i + 1 < n && units[i + 1] == 0x000A
+            let after = if followed_by_lf { DW_BREAK_MAY_NOT_BREAK } else { DW_BREAK_MUST_BREAK }
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, after, true))
+        } else if u == 0x0020 || u == 0x0009 {
+            out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_CAN_BREAK, true))
+        } else if u == 0x00A0 {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_MAY_NOT_BREAK, true))
+        } else if u == 0x002D || u == 0x002F {
+            out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_CAN_BREAK, false))
+        } else if is_cjk_breakable(cp) {
+            out.push(pack_breakpoint(DW_BREAK_CAN_BREAK, DW_BREAK_CAN_BREAK, false))
+            if step == 2 {
+                out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_CAN_BREAK, false))
+            }
+        } else {
+            out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_NEUTRAL, false))
+            if step == 2 {
+                out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_NEUTRAL, false))
+            }
+        }
+        i += step
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteTextAnalyzer::Analyze* (slots 3..=6)
+// ---------------------------------------------------------------------------
+
+priv fn collect_analysis_text(
+    source_va: u64,
+    text_position: u32,
+    text_length: u32,
+) -> Result<Vec<u16>, i32> needs { DWriteTextAnalysisHook } {
+    let want = text_length.to_u64()
+    if want > MAX_TEXT_LAYOUT_UNITS { return .Err(win32_abi_core.E_INVALIDARG) }
+    let out: Vec<u16> = Vec.with_capacity(want)
+    let pos = text_position.to_u64()
+    while out.len() < want {
+        let chunk = match DWriteTextAnalysisHook.get_text_at_position(source_va, pos.to_u32()) {
+            .Ok(c) => move c
+            .Err(hr) => return .Err(hr)
+        }
+        if chunk.is_empty() { break }
+        let take = std.num.min(chunk.len(), want - out.len())
+        for i in 0u64..take { out.push(chunk[i]) }
+        pos += take
+    }
+    if out.len() < want {
+        return .Err(win32_abi_core.E_INVALIDARG)
+    }
+    .Ok(move out)
+}
+
+priv fn dw_ta_analyze_script(
+    st: D2dState,
+    this_va: u64,
+    source_va: u64,
+    text_position: u32,
+    text_length: u32,
+    sink_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteTextAnalysisHook } {
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() || source_va == 0 || sink_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if text_length == 0 { return win32_abi_core.S_OK }
+    if !DWriteTextAnalysisHook.is_available() { return win32_abi_core.E_NOTIMPL }
+    let units = match collect_analysis_text(source_va, text_position, text_length) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let runs = analyze_script_runs(units.view_of())
+    for i in 0u64..runs.len() {
+        let r = runs[i]
+        let hr = DWriteTextAnalysisHook.set_script_analysis(
+            sink_va, text_position + r.text_position, r.text_length, r.analysis,
+        )
+        if hr < 0 { return hr }
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_ta_analyze_bidi(
+    st: D2dState,
+    this_va: u64,
+    source_va: u64,
+    text_position: u32,
+    text_length: u32,
+    sink_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteTextAnalysisHook } {
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() || source_va == 0 || sink_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if text_length == 0 { return win32_abi_core.S_OK }
+    if !DWriteTextAnalysisHook.is_available() { return win32_abi_core.E_NOTIMPL }
+    let units = match collect_analysis_text(source_va, text_position, text_length) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let dir = DWriteTextAnalysisHook.get_paragraph_reading_direction(source_va)
+    let levels = analyze_bidi_levels(units.view_of(), dir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)
+    if levels.is_empty() { return win32_abi_core.S_OK }
+    let start: u64 = 0
+    for i in 1u64..levels.len() {
+        if levels[i] != levels[start] {
+            let (el, rl) = levels[start]
+            let hr = DWriteTextAnalysisHook.set_bidi_level(
+                sink_va, text_position + start.to_u32(), (i - start).to_u32(), el, rl,
+            )
+            if hr < 0 { return hr }
+            start = i
+        }
+    }
+    let (el, rl) = levels[start]
+    DWriteTextAnalysisHook.set_bidi_level(
+        sink_va, text_position + start.to_u32(), (levels.len() - start).to_u32(), el, rl,
+    )
+}
+
+priv fn dw_ta_analyze_number_substitution(
+    st: D2dState,
+    this_va: u64,
+    source_va: u64,
+    text_position: u32,
+    text_length: u32,
+    sink_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteTextAnalysisHook } {
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() || source_va == 0 || sink_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if text_length == 0 { return win32_abi_core.S_OK }
+    if !DWriteTextAnalysisHook.is_available() { return win32_abi_core.E_NOTIMPL }
+    let pos: u64 = 0
+    let total = text_length.to_u64()
+    while pos < total {
+        let (run_len, sub_va) = match DWriteTextAnalysisHook.get_number_substitution(source_va, text_position + pos.to_u32()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        let step = if run_len == 0 { total - pos } else { std.num.min(run_len.to_u64(), total - pos) }
+        if sub_va != 0 {
+            let hr = DWriteTextAnalysisHook.set_number_substitution(
+                sink_va, text_position + pos.to_u32(), step.to_u32(), sub_va,
+            )
+            if hr < 0 { return hr }
+        }
+        pos += step
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_ta_analyze_line_breakpoints(
+    st: D2dState,
+    this_va: u64,
+    source_va: u64,
+    text_position: u32,
+    text_length: u32,
+    sink_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteTextAnalysisHook } {
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() || source_va == 0 || sink_va == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if text_length == 0 { return win32_abi_core.S_OK }
+    if !DWriteTextAnalysisHook.is_available() { return win32_abi_core.E_NOTIMPL }
+    let units = match collect_analysis_text(source_va, text_position, text_length) {
+        .Ok(u) => move u
+        .Err(hr) => return hr
+    }
+    let bps = analyze_line_breakpoints(units.view_of())
+    DWriteTextAnalysisHook.set_line_breakpoints(sink_va, text_position, text_length, bps.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteTextAnalyzer::GetGlyphs / GetGlyphPlacements (slots 7..=9)
+// ---------------------------------------------------------------------------
+
+priv fn read_guest_utf16_slice(addr: u64, len: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return .Some(Vec.new()) }
+    if !guest_span_ok(addr, len * 2) { return .None }
+    let out: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(guest_rd_u16(addr + i * 2) ?? 0u16)
+    }
+    .Some(move out)
+}
+
+priv fn dw_ta_get_glyphs_live(
+    st: D2dState,
+    this_va: u64,
+    text_va: u64,
+    text_len: u32,
+    font_face_va: u64,
+    is_sideways: i32,
+    is_rtl: i32,
+    locale_va: u64,
+    max_glyph_count: u32,
+    cluster_map_va: u64,
+    text_props_va: u64,
+    glyph_indices_va: u64,
+    glyph_props_va: u64,
+    actual_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if actual_count_va == 0 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u32(actual_count_va, 0u32)
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(rec) = read_font_record_from_face_va(st, font_face_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let n = text_len.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS { return win32_abi_core.E_INVALIDARG }
+    if n == 0 { return win32_abi_core.S_OK }
+    if !guest_span_ok(text_va, n * 2)
+        || !guest_span_ok(cluster_map_va, n * 2)
+        || !guest_span_ok(text_props_va, n * 2)
+    {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(units) = read_guest_utf16_slice(text_va, n) else { return win32_abi_core.E_INVALIDARG }
+    let locale = if locale_va != 0 { guest_rd_wstr(locale_va, MAX_WSTR_UNITS) ?? "" } else { "" }
+
+    if DWriteFontBackend.shape_run(rec, units.view_of(), 16.0, is_rtl != 0, is_sideways != 0, locale) is .Some(shaped) {
+        let gcnt = shaped.glyph_indices.len().to_u32()
+        let _ = guest_wr_u32(actual_count_va, gcnt)
+        if max_glyph_count < gcnt {
+            return E_NOT_SUFFICIENT_BUFFER
+        }
+        let gn = gcnt.to_u64()
+        if gn > 0 && (!guest_span_ok(glyph_indices_va, gn * 2) || !guest_span_ok(glyph_props_va, gn * 2)) {
+            return win32_abi_core.E_POINTER
+        }
+        for i in 0u64..n {
+            let cm = if i < shaped.cluster_map.len() { shaped.cluster_map[i] } else { 0u16 }
+            let _ = guest_wr_u16(cluster_map_va + i * 2, cm)
+            let _ = guest_wr_u16(text_props_va + i * 2, DW_SHAPING_TEXT_IS_SHAPED_ALONE)
+        }
+        for i in 0u64..gn {
+            let _ = guest_wr_u16(glyph_indices_va + i * 2, shaped.glyph_indices[i])
+            let raw_f = if i < shaped.glyph_flags.len() { shaped.glyph_flags[i] } else { 1u16 }
+            let gp: u16 = 0
+            if (raw_f & 1u16) != 0 { gp = gp | DW_SHAPING_GLYPH_IS_CLUSTER_START }
+            if (raw_f & 2u16) != 0 { gp = gp | DW_SHAPING_GLYPH_IS_DIACRITIC }
+            if (raw_f & 4u16) != 0 { gp = gp | DW_SHAPING_GLYPH_IS_ZERO_WIDTH_SPACE }
+            let _ = guest_wr_u16(glyph_props_va + i * 2, gp)
+        }
+        return win32_abi_core.S_OK
+    }
+
+    // Offline fallback path (1:1 code-unit mapping matching `DWriteFontBackend.Fallback`).
+    if max_glyph_count < text_len {
+        let _ = guest_wr_u32(actual_count_va, text_len)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if !guest_span_ok(glyph_indices_va, n * 2) || !guest_span_ok(glyph_props_va, n * 2) {
+        return win32_abi_core.E_POINTER
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u16(cluster_map_va + i * 2, (i & 0xFFFFu64).to_u16())
+        let _ = guest_wr_u16(text_props_va + i * 2, DW_SHAPING_TEXT_IS_SHAPED_ALONE)
+        let _ = guest_wr_u16(glyph_indices_va + i * 2, units[i])
+        let _ = guest_wr_u16(glyph_props_va + i * 2, DW_SHAPING_GLYPH_IS_CLUSTER_START)
+    }
+    let _ = guest_wr_u32(actual_count_va, text_len)
+    win32_abi_core.S_OK
+}
+
+/// Backward-compatible wrapper preserving the original `pub fn dw_ta_get_glyphs` signature.
+pub fn dw_ta_get_glyphs(
+    st: D2dState,
+    this_va: u64,
+    text_va: u64,
+    text_len: u32,
+    font_face_va: u64,
+    max_glyph_count: u32,
+    cluster_map_va: u64,
+    text_props_va: u64,
+    glyph_indices_va: u64,
+    glyph_props_va: u64,
+    actual_count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_ta_get_glyphs_live(
+            st, this_va, text_va, text_len, font_face_va, 0, 0, 0,
+            max_glyph_count, cluster_map_va, text_props_va,
+            glyph_indices_va, glyph_props_va, actual_count_va,
+        )
+    }
+}
+
+priv fn snap_gdi_advance(raw_adv: f64, pixels_per_dip: f64) -> f32 {
+    if raw_adv <= 0.0 { return 0.0 }
+    let scaled = raw_adv * pixels_per_dip
+    let snapped = std.num.max((scaled + 0.5).to_u64(), 1u64).to_f64()
+    (snapped / pixels_per_dip).to_f32()
+}
+
+priv fn dw_ta_get_glyph_placements_live(
+    st: D2dState,
+    this_va: u64,
+    text_va: u64,
+    text_len: u32,
+    glyph_indices_va: u64,
+    glyph_count: u32,
+    font_face_va: u64,
+    font_em_size: f32,
+    pixels_per_dip: f32,
+    is_sideways: i32,
+    is_rtl: i32,
+    locale_va: u64,
+    gdi_snap: bool,
+    advances_va: u64,
+    offsets_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if com_resolve_kind(st, this_va, .DWriteTextAnalyzer).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(rec) = read_font_record_from_face_va(st, font_face_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if font_em_size < 0.0 || !std.f32.is_finite(font_em_size) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if gdi_snap && (pixels_per_dip <= 0.0 || !std.f32.is_finite(pixels_per_dip)) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let n = glyph_count.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS { return win32_abi_core.E_INVALIDARG }
+    if n == 0 { return win32_abi_core.S_OK }
+    if !guest_span_ok(advances_va, n * 4) || !guest_span_ok(offsets_va, n * 8) {
+        return win32_abi_core.E_POINTER
+    }
+    let ppd = if gdi_snap { pixels_per_dip.to_f64() } else { 1.0 }
+    let gids = if glyph_indices_va != 0 {
+        read_guest_utf16_slice(glyph_indices_va, n) ?? Vec.new()
+    } else {
+        Vec.new()
+    }
+
+    // Prefer CoreText shaped positioning when the caller's glyphs match the shaped sequence.
+    if DWriteFontBackend.is_live() && text_va != 0 && text_len > 0 && text_len.to_u64() <= MAX_TEXT_LAYOUT_UNITS {
+        if read_guest_utf16_slice(text_va, text_len.to_u64()) is .Some(units) {
+            let locale = if locale_va != 0 { guest_rd_wstr(locale_va, MAX_WSTR_UNITS) ?? "" } else { "" }
+            if DWriteFontBackend.shape_run(rec, units.view_of(), font_em_size, is_rtl != 0, is_sideways != 0, locale) is .Some(shaped) {
+                let exact = shaped.glyph_indices.len() == n && gids.len() == n
+                let matches = exact
+                if matches {
+                    for i in 0u64..n {
+                        if shaped.glyph_indices[i] != gids[i] { matches = false; break }
+                    }
+                }
+                if matches {
+                    for i in 0u64..n {
+                        let a_raw = shaped.glyph_advances[i].to_f64()
+                        let a = if gdi_snap { snap_gdi_advance(a_raw, ppd) } else { a_raw.to_f32() }
+                        let _ = guest_wr_f32(advances_va + i * 4, a)
+                        let off = if i < shaped.glyph_offsets.len() { shaped.glyph_offsets[i] } else { DWriteGlyphOffset.default() }
+                        let _ = guest_wr_f32(offsets_va + i * 8, off.advance_offset)
+                        let _ = guest_wr_f32(offsets_va + i * 8 + 4, off.ascender_offset)
+                    }
+                    return win32_abi_core.S_OK
+                }
+            }
+        }
+    }
+
+    // Otherwise use real nominal design glyph advances scaled to `font_em_size`.
+    if DWriteFontBackend.is_live() && gids.len() == n {
+        let info = DWriteFontBackend.get_font_info(rec)
+        let upem = if info.metrics.design_units_per_em > 0 { info.metrics.design_units_per_em.to_f64() } else { 2048.0 }
+        let scale = font_em_size.to_f64() / upem
+        let gms = DWriteFontBackend.get_design_glyph_metrics(rec, gids.view_of(), is_sideways != 0)
+        for i in 0u64..n {
+            let aw_du = if i < gms.len() { gms[i].advance_width.to_f64() } else { 0.0 }
+            let raw_adv = aw_du * scale
+            let a = if gdi_snap { snap_gdi_advance(raw_adv, ppd) } else { raw_adv.to_f32() }
+            let _ = guest_wr_f32(advances_va + i * 4, a)
+            let _ = guest_wr_u64(offsets_va + i * 8, 0u64)
+        }
+        return win32_abi_core.S_OK
+    }
+
+    // Deterministic offline fallback (`0.6 * em_size`).
+    let raw_adv = font_em_size.to_f64() * 0.6
+    let adv = if gdi_snap { snap_gdi_advance(raw_adv, ppd) } else { raw_adv.to_f32() }
+    for i in 0u64..n {
+        let _ = guest_wr_f32(advances_va + i * 4, adv)
+        let _ = guest_wr_u64(offsets_va + i * 8, 0u64)
+    }
+    win32_abi_core.S_OK
+}
+
+/// Backward-compatible wrapper preserving the original `pub fn dw_ta_get_glyph_placements_common` signature.
+pub fn dw_ta_get_glyph_placements_common(
+    st: D2dState,
+    this_va: u64,
+    glyph_count: u32,
+    font_face_va: u64,
+    font_em_size: f32,
+    pixels_per_dip: f32,
+    gdi_snap: bool,
+    advances_va: u64,
+    offsets_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_ta_get_glyph_placements_live(
+            st, this_va, 0, 0, 0, glyph_count, font_face_va,
+            font_em_size, pixels_per_dip, 0, 0, 0, gdi_snap, advances_va, offsets_va,
+        )
+    }
+}

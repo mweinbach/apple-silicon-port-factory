@@ -1,6 +1,6 @@
 /// `DllRegistry` registration for `d2d1.dll`, `dwrite.dll`, and
 /// `windowscodecs.dll`, plus Win64 ABI dispatch (`dispatch_d2d`) for all 18
-/// exports and all 356 COM vtable slots in `[dispatch_base, dispatch_end)`.
+/// exports and all 529 COM vtable slots in `[dispatch_base, dispatch_end)`.
 ///
 /// # Win64 `RSP` & `XMM` convention
 /// Matches `x86_interp.InterpStop.HostCall`:
@@ -434,291 +434,7 @@ priv fn dispatch_d2d_brush(
     }
 }
 
-priv fn dispatch_dw_factory(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFactory).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_hr(dw_factory_get_system_font_collection(mut st, args.rcx, args.rdx, low_u32(args.r8).cast_signed()))
-        4 | 8 | 22 => not_impl_out(args.stack_arg(0))
-        5 | 6 | 13 | 14 => ret_hr(win32_abi_core.E_NOTIMPL)
-        7 => not_impl_out(args.r9)
-        9 | 12 => not_impl_out(args.stack_arg(2))
-        10 | 16 | 17 => not_impl_out(args.rdx)
-        11 | 20 => not_impl_out(args.r8)
-        21 => ret_hr(dw_factory_create_text_analyzer(mut st, args.rcx, args.rdx))
-        15 => ret_hr(dw_factory_create_text_format(
-            mut st,
-            args.rcx,
-            args.rdx,
-            args.r8,
-            low_u32(args.r9),
-            args.u32_arg(4),
-            args.u32_arg(5),
-            args.f32_arg(6),
-            args.arg(7),
-            args.arg(8),
-        ))
-        18 => ret_hr(dw_factory_create_text_layout(
-            mut st,
-            args.rcx,
-            args.rdx,
-            low_u32(args.r8),
-            args.r9,
-            args.f32_arg(4),
-            args.f32_arg(5),
-            args.arg(6),
-        ))
-        19 => not_impl_out(args.stack_arg(5))
-        23 => not_impl_out(args.stack_arg(4))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_font_coll(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFontCollection).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_u32(dw_font_coll_get_count(st, args.rcx))
-        4 => ret_hr(dw_font_coll_get_family(mut st, args.rcx, low_u32(args.rdx), args.r8))
-        5 => ret_hr(dw_font_coll_find_family_name(st, args.rcx, args.rdx, args.r8, args.r9))
-        6 => not_impl_out(args.r8)
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_font_family(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFontFamily).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_hr(dw_font_family_get_collection(mut st, args.rcx, args.rdx))
-        4 => ret_u32(dw_font_family_get_font_count(st, args.rcx))
-        5 => ret_hr(dw_font_family_get_font(mut st, args.rcx, low_u32(args.rdx), args.r8))
-        6 => ret_hr(dw_font_family_get_names(mut st, args.rcx, args.rdx))
-        7 => ret_hr(dw_font_family_get_first_matching_font(
-            mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8), low_u32(args.r9), args.stack_arg(0),
-        ))
-        8 => not_impl_out(args.stack_arg(0))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_font(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFont).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_hr(dw_font_get_family(mut st, args.rcx, args.rdx))
-        4 => ret_u32(dw_font_get_weight(st, args.rcx))
-        5 => ret_u32(DWRITE_FONT_STRETCH_NORMAL)
-        6 => ret_u32(DWRITE_FONT_STYLE_NORMAL)
-        7 => ret_u32(win32_abi_core.FALSE.cast_unsigned())
-        8 => ret_hr(dw_font_get_face_names(mut st, args.rcx, args.rdx))
-        9 => {
-            guest_zero_out_ptr(args.r8)
-            if args.r9 != 0 { let _ = guest_wr_i32(args.r9, win32_abi_core.FALSE) }
-            ret_hr(win32_abi_core.S_OK)
-        }
-        10 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
-        11 => { dw_font_get_metrics(st, args.rcx, args.rdx); ret_u64(0) }
-        12 => ret_hr(dw_font_has_character(st, args.rcx, low_u32(args.rdx), args.r8))
-        13 => ret_hr(dw_font_create_font_face(mut st, args.rcx, args.rdx))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_loc_strings(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteLocalizedStrings).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_u32(dw_loc_get_count(st, args.rcx))
-        4 => ret_hr(dw_loc_find_locale_name(st, args.rcx, args.rdx, args.r8, args.r9))
-        5 => ret_hr(dw_loc_get_locale_name_length(st, args.rcx, low_u32(args.rdx), args.r8))
-        6 => ret_hr(dw_loc_get_locale_name(st, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
-        7 => ret_hr(dw_loc_get_string_length(st, args.rcx, low_u32(args.rdx), args.r8))
-        8 => ret_hr(dw_loc_get_string(st, args.rcx, low_u32(args.rdx), args.r8, low_u32(args.r9)))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_text_format_slots(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_hr(dw_tf_set_text_alignment(mut st, args.rcx, low_u32(args.rdx)))
-        4 => ret_hr(dw_tf_set_paragraph_alignment(mut st, args.rcx, low_u32(args.rdx)))
-        5 => ret_hr(dw_tf_set_word_wrapping(mut st, args.rcx, low_u32(args.rdx)))
-        6 => ret_hr(dw_tf_set_reading_direction(mut st, args.rcx, low_u32(args.rdx)))
-        7 => ret_hr(dw_tf_set_flow_direction(mut st, args.rcx, low_u32(args.rdx)))
-        8 => ret_hr(dw_tf_set_incremental_tab_stop(mut st, args.rcx, args.f32_arg(1)))
-        9 => ret_hr(dw_tf_set_trimming(mut st, args.rcx, args.rdx, args.r8))
-        10 => ret_hr(dw_tf_set_line_spacing(mut st, args.rcx, low_u32(args.rdx), args.f32_arg(2), args.f32_arg(3)))
-        11 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.text_alignment, .None => 0 })
-        12 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.paragraph_alignment, .None => 0 })
-        13 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.word_wrapping, .None => 0 })
-        14 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.reading_direction, .None => 0 })
-        15 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.flow_direction, .None => 0 })
-        16 => ret_f32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.incremental_tab_stop, .None => 0.0 })
-        17 => ret_hr(dw_tf_get_trimming(st, args.rcx, args.rdx, args.r8))
-        18 => ret_hr(dw_tf_get_line_spacing(st, args.rcx, args.rdx, args.r8, args.r9))
-        19 => ret_hr(dw_tf_get_font_collection(mut st, args.rcx, args.rdx))
-        20 => ret_u32(match read_format_snapshot(st, args.rcx) {
-            .Some(tf) => win32_rt_base.utf16_code_unit_len(tf.family_name).to_u32()
-            .None => 0
-        })
-        21 => ret_hr(match read_format_snapshot(st, args.rcx) {
-            .Some(tf) => write_dwrite_wstr(args.rdx, low_u32(args.r8), tf.family_name)
-            .None => win32_abi_core.E_INVALIDARG
-        })
-        22 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_weight, .None => 0 })
-        23 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_style, .None => 0 })
-        24 => ret_u32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_stretch, .None => 0 })
-        25 => ret_f32(match read_format_snapshot(st, args.rcx) { .Some(tf) => tf.font_size, .None => 0.0 })
-        26 => ret_u32(match read_format_snapshot(st, args.rcx) {
-            .Some(tf) => win32_rt_base.utf16_code_unit_len(tf.locale_name).to_u32()
-            .None => 0
-        })
-        27 => ret_hr(match read_format_snapshot(st, args.rcx) {
-            .Some(tf) => write_dwrite_wstr(args.rdx, low_u32(args.r8), tf.locale_name)
-            .None => win32_abi_core.E_INVALIDARG
-        })
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_text_format(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteTextFormat).is_none() { return bad_this_result(slot, args) }
-    dispatch_dw_text_format_slots(mut st, slot, args)
-}
-
-priv fn dispatch_dw_text_layout(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteTextLayout).is_none() { return bad_this_result(slot, args) }
-    if slot < IDWRITE_TEXT_FORMAT_VTABLE_SLOTS {
-        return dispatch_dw_text_format_slots(mut st, slot, args)
-    }
-    match slot {
-        28 => ret_hr(dw_tl_set_max_width(mut st, args.rcx, args.f32_arg(1)))
-        29 => ret_hr(dw_tl_set_max_height(mut st, args.rcx, args.f32_arg(1)))
-        42 => ret_f32(dw_tl_get_max_width(st, args.rcx))
-        43 => ret_f32(dw_tl_get_max_height(st, args.rcx))
-        44 | 53 | 54 | 55 => not_impl_out(args.r8)
-        59 => ret_hr(dw_tl_get_line_metrics(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
-        60 => ret_hr(dw_tl_get_metrics(st, args.rcx, args.rdx))
-        63 => ret_hr(dw_tl_determine_min_width(st, args.rcx, args.rdx))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_font_face(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFontFace).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        3 => ret_u32(DWRITE_FONT_FACE_TYPE_TRUETYPE)
-        4 => {
-            if args.rdx != 0 { let _ = guest_wr_u32(args.rdx, 0u32) }
-            ret_hr(win32_abi_core.E_NOTIMPL)
-        }
-        5 => ret_u32(0u32)
-        6 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
-        7 => ret_u32(win32_abi_core.FALSE.cast_unsigned())
-        8 => { dw_font_face_get_metrics(st, args.rcx, args.rdx); ret_u64(0) }
-        9 => ret_u32(65535u32)
-        11 => ret_hr(dw_font_face_get_glyph_indices(st, args.rcx, args.rdx, low_u32(args.r8), args.r9))
-        12 => {
-            guest_zero_out_ptr(args.r8)
-            if args.r9 != 0 { let _ = guest_wr_u32(args.r9, 0u32) }
-            guest_zero_out_ptr(args.arg(4))
-            let exists_va = args.arg(5)
-            if exists_va != 0 { let _ = guest_wr_i32(exists_va, win32_abi_core.FALSE) }
-            ret_hr(win32_abi_core.S_OK)
-        }
-        13 => ret_u64(0)
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
-
-priv fn dispatch_dw_text_analyzer(
-    mut st: D2dState,
-    slot: u64,
-    args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteTextAnalyzer).is_none() { return bad_this_result(slot, args) }
-    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
-    match slot {
-        // Slot 7: GetGlyphs (18 parameters).
-        7 => ret_hr(dw_ta_get_glyphs(
-            st,
-            args.rcx,
-            args.rdx,
-            low_u32(args.r8),
-            args.r9,
-            args.u32_arg(12),
-            args.arg(13),
-            args.arg(14),
-            args.arg(15),
-            args.arg(16),
-            args.arg(17),
-        ))
-        // Slot 8: GetGlyphPlacements (19 parameters).
-        8 => ret_hr(dw_ta_get_glyph_placements_common(
-            st,
-            args.rcx,
-            args.u32_arg(7),
-            args.arg(8),
-            args.f32_arg(9),
-            1.0f32,
-            false,
-            args.arg(17),
-            args.arg(18),
-        ))
-        // Slot 9: GetGdiCompatibleGlyphPlacements (22 parameters).
-        9 => ret_hr(dw_ta_get_glyph_placements_common(
-            st,
-            args.rcx,
-            args.u32_arg(7),
-            args.arg(8),
-            args.f32_arg(9),
-            args.f32_arg(10),
-            true,
-            args.arg(20),
-            args.arg(21),
-        ))
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
-    }
-}
+// DirectWrite COM vtable dispatchers live in `dwrite_dispatch.blood`.
 
 priv fn dispatch_wic_factory(
     mut st: D2dState,
@@ -920,13 +636,21 @@ priv fn dispatch_wic_class_factory(
 // ---------------------------------------------------------------------------
 
 /// Dispatch any synthetic `d2d1.dll`, `dwrite.dll`, or `windowscodecs.dll`
-/// export or COM vtable thunk `va` in `st`'s `[dispatch_base, dispatch_end)`.
-/// Returns `.None` if `va` is outside the band or not 16-byte aligned.
-pub fn dispatch_d2d(
+/// export or COM vtable thunk `va` in `st`'s `[dispatch_base, dispatch_end)`
+/// using the active `DWriteFontBackend` and DirectWrite callback hooks.
+pub fn dispatch_d2d_with_hooks(
     mut st: D2dState,
     va: u64,
     args: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> Option<DispatchResult> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
     if !st.is_d2d_va(va) { return .None }
     let id = (va - st.dispatch_base) / DISPATCH_STRIDE
     if id < METHOD_D2D_FACTORY_BASE {
@@ -989,7 +713,72 @@ pub fn dispatch_d2d(
     if id < METHOD_DW_TEXT_ANALYZER_BASE {
         return .Some(dispatch_dw_font_face(mut st, id - METHOD_DW_FONT_FACE_BASE, args))
     }
-    .Some(dispatch_dw_text_analyzer(mut st, id - METHOD_DW_TEXT_ANALYZER_BASE, args))
+    if id < METHOD_DW_FONT_LIST_BASE {
+        return .Some(dispatch_dw_text_analyzer(mut st, id - METHOD_DW_TEXT_ANALYZER_BASE, args))
+    }
+    .Some(dispatch_dw_extended(mut st, id, args))
+}
+
+/// Dispatch using Apple CoreText / CoreGraphics / CoreFoundation directly
+/// (`DWriteFontBackend.Apple`) and fail-closed default callback hooks.
+pub fn dispatch_d2d_apple(
+    mut st: D2dState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, DWriteAppleFfi } {
+    provide {
+        DWriteFontBackend.Apple,
+        DWriteTextRendererHook.Unavailable,
+        DWriteGeometrySinkHook.Unavailable,
+        DWriteTextAnalysisHook.Unavailable,
+        DWriteCustomLoaderHook.Unavailable,
+    } {
+        dispatch_d2d_with_hooks(mut st, va, args)
+    }
+}
+
+/// Backward-compatible top-level dispatcher preserving the original `needs` row
+/// (`port_guest_mem.GuestMemSys, std.sys.Fs`) using `DWriteFontBackend.Fallback`.
+pub fn dispatch_d2d(
+    mut st: D2dState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    provide {
+        DWriteFontBackend.Fallback,
+        DWriteTextRendererHook.Unavailable,
+        DWriteGeometrySinkHook.Unavailable,
+        DWriteTextAnalysisHook.Unavailable,
+        DWriteCustomLoaderHook.Unavailable,
+    } {
+        dispatch_d2d_with_hooks(mut st, va, args)
+    }
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using the active
+/// `DWriteFontBackend` and DirectWrite callback hooks.
+pub fn dispatch_d2d_context_with_hooks(
+    mut st: D2dState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
+    let .Some(res) = dispatch_d2d_with_hooks(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    if res.returns_xmm0 {
+        ctx.set_xmm(0, win32_abi_core.M128A.from_parts(res.xmm0, 0))
+    } else {
+        ctx.gpr[win32_abi_core.RAX] = res.rax
+    }
+    true
 }
 
 /// Dispatch `va` against a `win32_abi_core.Context`, writing `RAX` or `XMM0`.

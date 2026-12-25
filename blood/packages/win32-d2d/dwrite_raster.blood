@@ -1,0 +1,298 @@
+/// DirectWrite `IDWriteGlyphRunAnalysis` (`GetAlphaTextureBounds`,
+/// `CreateAlphaTexture` for `DWRITE_TEXTURE_ALIASED_1X1` and
+/// `DWRITE_TEXTURE_CLEARTYPE_3X1`, and `GetAlphaBlendParams`), backed by
+/// Apple `CoreGraphics` / `CoreText` through `DWriteFontBackend`.
+namespace win32_d2d
+
+priv const DWRITE_GLYPH_RUN_SIZE: u64 = 48
+
+priv fn raster_params_for(
+    data: DWriteGlyphRunAnalysisData,
+    texture_type: u32,
+    has_clip: bool,
+) -> DwFfiRasterParams {
+    let flags: u32 = 0
+    if data.has_advances { flags = flags | 1u32 }
+    if data.has_offsets { flags = flags | 2u32 }
+    if data.is_sideways { flags = flags | 4u32 }
+    if data.is_rtl { flags = flags | 8u32 }
+    if has_clip { flags = flags | 16u32 }
+    DwFfiRasterParams {
+        em_size: data.font_em_size
+        pixels_per_dip: data.pixels_per_dip
+        m11: data.transform.m11
+        m12: data.transform.m12
+        m21: data.transform.m21
+        m22: data.transform.m22
+        dx: data.transform.dx
+        dy: data.transform.dy
+        baseline_x: data.baseline_x
+        baseline_y: data.baseline_y
+        glyph_count: data.glyph_indices.len().to_u32()
+        texture_type
+        flags
+        reserved: 0
+    }
+}
+
+priv fn dw_factory_create_glyph_run_analysis_live(
+    mut st: D2dState,
+    this_va: u64,
+    glyph_run_va: u64,
+    pixels_per_dip: f32,
+    transform_va: u64,
+    rendering_mode: u32,
+    baseline_x: f32,
+    baseline_y: f32,
+    out_gra_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_gra_va == 0 || !guest_wr_u64(out_gra_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    if com_resolve_kind(st, this_va, .DWriteFactory).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if glyph_run_va == 0 || !guest_span_ok(glyph_run_va, DWRITE_GLYPH_RUN_SIZE) {
+        return win32_abi_core.E_POINTER
+    }
+    if !std.f32.is_finite(pixels_per_dip) || pixels_per_dip <= 0.0
+        || !std.f32.is_finite(baseline_x) || !std.f32.is_finite(baseline_y)
+    {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let face_va = guest_rd_u64(glyph_run_va) ?? 0
+    let em_size = guest_rd_f32(glyph_run_va + 8) ?? 0.0
+    let glyph_count = guest_rd_u32(glyph_run_va + 12) ?? 0
+    let gids_va = guest_rd_u64(glyph_run_va + 16) ?? 0
+    let adv_va = guest_rd_u64(glyph_run_va + 24) ?? 0
+    let off_va = guest_rd_u64(glyph_run_va + 32) ?? 0
+    let is_sideways = (guest_rd_u32(glyph_run_va + 40) ?? 0) != 0
+    let bidi_level = guest_rd_u32(glyph_run_va + 44) ?? 0
+    if em_size < 0.0 || !std.f32.is_finite(em_size) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(rec) = read_font_record_from_face_va(st, face_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let n = glyph_count.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if n > 0 && !guest_span_ok(gids_va, n * 2) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if n > 0 && adv_va != 0 && !guest_span_ok(adv_va, n * 4) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if n > 0 && off_va != 0 && !guest_span_ok(off_va, n * 8) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let transform = if transform_va != 0 {
+        let .Some(m) = guest_rd_matrix(transform_va) else { return win32_abi_core.E_INVALIDARG }
+        m
+    } else {
+        D2dMatrix3x2.identity()
+    }
+    let gids: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { gids.push(guest_rd_u16(gids_va + i * 2) ?? 0u16) }
+    let advs: Vec<f32> = Vec.new()
+    if adv_va != 0 {
+        for i in 0u64..n { advs.push(guest_rd_f32(adv_va + i * 4) ?? 0.0) }
+    }
+    let offs: Vec<DWriteGlyphOffset> = Vec.new()
+    if off_va != 0 {
+        for i in 0u64..n {
+            offs.push(DWriteGlyphOffset {
+                advance_offset: guest_rd_f32(off_va + i * 8) ?? 0.0
+                ascender_offset: guest_rd_f32(off_va + i * 8 + 4) ?? 0.0
+            })
+        }
+    }
+    let data = DWriteGlyphRunAnalysisData {
+        record: move rec
+        font_em_size: em_size
+        pixels_per_dip
+        transform
+        rendering_mode
+        baseline_x
+        baseline_y
+        is_sideways
+        is_rtl: (bidi_level & 1u32) != 0
+        glyph_indices: move gids
+        glyph_advances: move advs
+        has_advances: adv_va != 0
+        glyph_offsets: move offs
+        has_offsets: off_va != 0
+        is_apple_backed: DWriteFontBackend.is_live()
+    }
+    if n > 0 && em_size > 0.0 {
+        let rp = raster_params_for(data, DWRITE_TEXTURE_CLEARTYPE_3X1, false)
+        match DWriteFontBackend.rasterize_glyph_run(
+            data.record, rp, data.glyph_indices.view_of(), data.glyph_advances.view_of(),
+            data.glyph_offsets.view_of(), DWriteRectI.default(), false,
+        ) {
+            .Ok((bounds, _)) => data.bounds = bounds
+            .Err(hr) => if DWriteFontBackend.is_live() { return hr }
+        }
+    }
+    let .Some(va) = com_alloc(mut st, .DWriteGlyphRunAnalysis(move data)) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_gra_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn gra_matches_texture_type(rendering_mode: u32, texture_type: u32) -> bool {
+    let is_aliased = rendering_mode == DWRITE_RENDERING_MODE_ALIASED
+    if is_aliased {
+        texture_type == DWRITE_TEXTURE_ALIASED_1X1
+    } else {
+        true
+    }
+}
+
+priv fn dw_gra_get_alpha_texture_bounds(
+    st: D2dState,
+    this_va: u64,
+    texture_type: u32,
+    out_rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_rect_va == 0 || !guest_span_ok(out_rect_va, 16) {
+        return win32_abi_core.E_POINTER
+    }
+    if texture_type != DWRITE_TEXTURE_ALIASED_1X1 && texture_type != DWRITE_TEXTURE_CLEARTYPE_3X1 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteGlyphRunAnalysis) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let rect = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteGlyphRunAnalysis(g) => {
+                if gra_matches_texture_type(g.rendering_mode, texture_type) {
+                    g.bounds
+                } else {
+                    DWriteRectI.default()
+                }
+            }
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    let _ = guest_wr_i32(out_rect_va, rect.left)
+    let _ = guest_wr_i32(out_rect_va + 4, rect.top)
+    let _ = guest_wr_i32(out_rect_va + 8, rect.right)
+    let _ = guest_wr_i32(out_rect_va + 12, rect.bottom)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_gra_create_alpha_texture_live(
+    st: D2dState,
+    this_va: u64,
+    texture_type: u32,
+    bounds_va: u64,
+    alpha_values_va: u64,
+    buf_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if bounds_va == 0 || !guest_span_ok(bounds_va, 16) {
+        return win32_abi_core.E_POINTER
+    }
+    if texture_type != DWRITE_TEXTURE_ALIASED_1X1 && texture_type != DWRITE_TEXTURE_CLEARTYPE_3X1 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteGlyphRunAnalysis) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let clip = DWriteRectI {
+        left: (guest_rd_u32(bounds_va) ?? 0).cast_signed()
+        top: (guest_rd_u32(bounds_va + 4) ?? 0).cast_signed()
+        right: (guest_rd_u32(bounds_va + 8) ?? 0).cast_signed()
+        bottom: (guest_rd_u32(bounds_va + 12) ?? 0).cast_signed()
+    }
+    if clip.right < clip.left || clip.bottom < clip.top {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let w = (clip.right.to_i64() - clip.left.to_i64()).to_u64()
+    let h_px = (clip.bottom.to_i64() - clip.top.to_i64()).to_u64()
+    let bpp: u64 = if texture_type == DWRITE_TEXTURE_CLEARTYPE_3X1 { 3 } else { 1 }
+    let .Ok(wh) = (try port_bytes.checked_mul_u64(w, h_px)) else { return win32_abi_core.E_INVALIDARG }
+    let .Ok(needed) = (try port_bytes.checked_mul_u64(wh, bpp)) else { return win32_abi_core.E_INVALIDARG }
+    if needed == 0 {
+        return win32_abi_core.S_OK
+    }
+    if alpha_values_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if buf_size.to_u64() < needed {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if !guest_span_ok(alpha_values_va, needed) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let res_opt: Option<Result<Vec<u8>, i32>> = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteGlyphRunAnalysis(g) => {
+                if !gra_matches_texture_type(g.rendering_mode, texture_type) {
+                    .Some(.Ok(Vec.zeroed_u8(needed)))
+                } else {
+                    let rp = raster_params_for(g, texture_type, true)
+                    match DWriteFontBackend.rasterize_glyph_run(
+                        g.record, rp, g.glyph_indices.view_of(), g.glyph_advances.view_of(),
+                        g.glyph_offsets.view_of(), clip, true,
+                    ) {
+                        .Ok((_, px)) => .Some(.Ok(move px))
+                        .Err(hr) => .Some(.Err(hr))
+                    }
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(res) = move res_opt else { return win32_abi_core.E_INVALIDARG }
+    let pixels = match move res {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    if pixels.len() < needed {
+        let zeros = Vec.zeroed_u8(needed)
+        let _ = guest_wr_bytes(alpha_values_va, zeros.view_of())
+        return win32_abi_core.S_OK
+    }
+    if !guest_wr_bytes(alpha_values_va, pixels.view_of()[0..needed]) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_gra_get_alpha_blend_params(
+    st: D2dState,
+    this_va: u64,
+    params_va: u64,
+    out_gamma_va: u64,
+    out_contrast_va: u64,
+    out_cleartype_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_gamma_va == 0 || out_contrast_va == 0 || out_cleartype_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    if com_resolve_kind(st, this_va, .DWriteGlyphRunAnalysis).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let gamma = 1.8f32
+    let contrast = 0.5f32
+    let cleartype = 0.5f32
+    if params_va != 0 {
+        if com_resolve_kind(st, params_va, .DWriteRenderingParams) is .Some(ph) {
+            if st.slots[ph.index.to_u64()].entry is .Some(e) && e.payload is .DWriteRenderingParams(rp) {
+                gamma = rp.gamma
+                contrast = rp.enhanced_contrast
+                cleartype = rp.clear_type_level
+            }
+        }
+    }
+    let _ = guest_wr_f32(out_gamma_va, gamma)
+    let _ = guest_wr_f32(out_contrast_va, contrast)
+    let _ = guest_wr_f32(out_cleartype_va, cleartype)
+    win32_abi_core.S_OK
+}

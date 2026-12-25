@@ -1,12 +1,23 @@
 /// `win32_d2d`: clean-room MIT/Apache-2.0 core COM implementation of `d2d1.dll`,
 /// `dwrite.dll`, and `windowscodecs.dll` (WIC) over `port_guest_mem`.
 ///
-/// Pure Blood (zero C/ObjC sources, zero native symbols, zero platform graphics
-/// or font framework dependencies). All COM vtables and object headers live on
-/// non-executable `PROT_RW` pages mapped through `port_guest_mem`, with
-/// generational COM handles and a retired-VA quarantine queue. All guest-memory
-/// reads and writes use unaligned-safe `port_guest_mem` helpers. Zero new TLS
-/// or process-global slots are claimed.
+/// DirectWrite (`dwrite.dll`) font discovery, metrics, OpenType table access,
+/// CoreText shaping and text layout, glyph outline extraction, and bitmap
+/// rasterization are backed by Apple `CoreText`, `CoreGraphics`, and
+/// `CoreFoundation` via `native/dwrite_apple.c` (`DWriteAppleFfi` /
+/// `DWriteFontBackend.Apple`), with a deterministic zero-FFI offline layer
+/// (`DWriteFontBackend.Fallback`) preserving legacy `dispatch_d2d` compatibility.
+///
+/// Note: Blood `0.0.21` `Ffi` accepts only `common`, `macos`, `linux`, and
+/// `windows` (no `ios:` key). `CoreText`, `CoreGraphics`, and `CoreFoundation`
+/// plus `native/dwrite_apple.c` are shared across macOS and iOS and live under
+/// `common: Link`.
+///
+/// All COM vtables and object headers live on non-executable `PROT_RW` pages
+/// mapped through `port_guest_mem`, with generational COM handles and a
+/// retired-VA quarantine queue. All guest-memory reads and writes use
+/// unaligned-safe `port_guest_mem` helpers. Zero new TLS or process-global
+/// slots are claimed.
 Package {
     name: "win32_d2d"
     version: "0.1.0"
@@ -19,5 +30,21 @@ Package {
         Dep { name: "win32_rt_base", allow_ffi: true }
         Dep { name: "port_guest_mem", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["aspf_dw_*"]
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/dwrite_apple.c", "native/dwrite_apple_layout.c"]
+            c_flags: [
+                "-O2",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Wstrict-prototypes",
+                "-Wno-unused-parameter",
+                "-fno-common",
+            ]
+            frameworks: ["CoreText", "CoreGraphics", "CoreFoundation"]
+        }
+    }
 }

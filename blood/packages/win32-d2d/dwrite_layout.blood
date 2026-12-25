@@ -1,0 +1,1189 @@
+/// DirectWrite `IDWriteTextLayout` implementation: per-range attribute setters
+/// and getters, CoreText-backed (`CTTypesetter`/`CTLine`/`CTRun`) line breaking
+/// and glyph layout via `DWriteFontBackend`, `GetMetrics`, `GetOverhangMetrics`,
+/// `GetLineMetrics`, `GetClusterMetrics`, `DetermineMinWidth`, `HitTestPoint`,
+/// `HitTestTextPosition`, `HitTestTextRange`, and `Draw` (via
+/// `DWriteTextRendererHook`).
+namespace win32_d2d
+
+priv const FALLBACK_ADVANCE_RATIO: f64 = 0.6
+
+// ---------------------------------------------------------------------------
+// MaxWidth / MaxHeight and per-range attribute setters & getters
+// ---------------------------------------------------------------------------
+
+pub fn dw_tl_set_max_width(mut st: D2dState, this_va: u64, val: f32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if val < 0.0 || std.f32.is_nan(val) { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    if move entry.payload is .DWriteTextLayout(tl) {
+        let next = move tl
+        next.max_width = val
+        entry.payload = .DWriteTextLayout(move next)
+        com_put(mut st, h, move entry)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dw_tl_set_max_height(mut st: D2dState, this_va: u64, val: f32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if val < 0.0 || std.f32.is_nan(val) { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    if move entry.payload is .DWriteTextLayout(tl) {
+        let next = move tl
+        next.max_height = val
+        entry.payload = .DWriteTextLayout(move next)
+        com_put(mut st, h, move entry)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dw_tl_get_max_width(st: D2dState, this_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return 0.0 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteTextLayout(tl) => tl.max_width, _ => 0.0 }
+        .None => 0.0
+    }
+}
+
+pub fn dw_tl_get_max_height(st: D2dState, this_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return 0.0 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteTextLayout(tl) => tl.max_height, _ => 0.0 }
+        .None => 0.0
+    }
+}
+
+priv fn span_end(s: DWriteFormatSpan) -> u64 {
+    std.u64.saturating_add(s.start.to_u64(), s.length.to_u64())
+}
+
+priv fn push_tl_span(
+    mut st: D2dState,
+    this_va: u64,
+    move span: DWriteFormatSpan,
+    retain_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return win32_abi_core.E_INVALIDARG }
+    if span.length == 0 { return win32_abi_core.S_OK }
+    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    if move entry.payload is .DWriteTextLayout(tl) {
+        let next = move tl
+        next.spans.push(move span)
+        entry.payload = .DWriteTextLayout(move next)
+        com_put(mut st, h, move entry)
+    }
+    if retain_va != 0 && st.resolve_handle(retain_va).is_some() {
+        let _ = com_add_ref(mut st, retain_va)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_tl_set_font_collection(mut st: D2dState, this_va: u64, coll_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if coll_va != 0 && com_resolve_kind(st, coll_va, .DWriteFontCollection).is_none() { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_collection: true, collection_va: coll_va }, coll_va)
+}
+
+priv fn dw_tl_set_font_family(mut st: D2dState, this_va: u64, name_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = guest_rd_wstr(name_va, MAX_WSTR_UNITS) else { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_family: true, family_name: move name }, 0)
+}
+
+priv fn dw_tl_set_font_weight(mut st: D2dState, this_va: u64, weight: u32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if weight == 0 || weight > 999 { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_weight: true, weight }, 0)
+}
+
+priv fn dw_tl_set_font_style(mut st: D2dState, this_va: u64, style: u32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if style > DWRITE_FONT_STYLE_ITALIC { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_style: true, style }, 0)
+}
+
+priv fn dw_tl_set_font_stretch(mut st: D2dState, this_va: u64, stretch: u32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if stretch > 9 { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_stretch: true, stretch }, 0)
+}
+
+priv fn dw_tl_set_font_size(mut st: D2dState, this_va: u64, size: f32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if size <= 0.0 || !std.f32.is_finite(size) { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_size: true, font_size: size }, 0)
+}
+
+priv fn dw_tl_set_underline(mut st: D2dState, this_va: u64, val: i32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_underline: true, underline: val != 0 }, 0)
+}
+
+priv fn dw_tl_set_strikethrough(mut st: D2dState, this_va: u64, val: i32, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_strikethrough: true, strikethrough: val != 0 }, 0)
+}
+
+priv fn dw_tl_set_drawing_effect(mut st: D2dState, this_va: u64, eff_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_effect: true, effect_va: eff_va }, eff_va)
+}
+
+priv fn dw_tl_set_inline_object(mut st: D2dState, this_va: u64, obj_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_inline: true, inline_va: obj_va }, obj_va)
+}
+
+priv fn dw_tl_set_typography(mut st: D2dState, this_va: u64, typo_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_typography: true, typography_va: typo_va }, typo_va)
+}
+
+priv fn dw_tl_set_locale_name(mut st: D2dState, this_va: u64, loc_va: u64, range_raw: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(loc) = guest_rd_wstr(loc_va, MAX_WSTR_UNITS) else { return win32_abi_core.E_INVALIDARG }
+    let r = DWriteTextRange.from_u64(range_raw)
+    push_tl_span(mut st, this_va, DWriteFormatSpan { start: r.start_position, length: r.length, has_locale: true, locale_name: move loc }, 0)
+}
+
+priv fn write_opt_text_range(out_va: u64, start: u32, len: u32) needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0 {
+        let _ = guest_wr_u32(out_va, start)
+        let _ = guest_wr_u32(out_va + 4, len)
+    }
+}
+
+priv fn span_has_attr(s: DWriteFormatSpan, kind: u32) -> bool {
+    match kind {
+        0 => s.has_collection
+        1 => s.has_family
+        2 => s.has_weight
+        3 => s.has_style
+        4 => s.has_stretch
+        5 => s.has_size
+        6 => s.has_underline
+        7 => s.has_strikethrough
+        8 => s.has_effect
+        9 => s.has_inline
+        10 => s.has_typography
+        11 => s.has_locale
+        _ => false
+    }
+}
+
+priv struct ResolvedAttr {
+    collection_va: u64 = 0
+    family_name: str = ""
+    weight: u32 = DWRITE_FONT_WEIGHT_NORMAL
+    style: u32 = 0
+    stretch: u32 = DWRITE_FONT_STRETCH_NORMAL
+    font_size: f32 = 16.0
+    underline: bool = false
+    strikethrough: bool = false
+    effect_va: u64 = 0
+    inline_va: u64 = 0
+    typography_va: u64 = 0
+    locale_name: str = ""
+    range_start: u32 = 0
+    range_len: u32 = 0
+}
+
+priv fn resolve_attr_at(tl: DWriteTextLayoutData, pos_u32: u32, kind: u32) -> ResolvedAttr {
+    let total_u16 = win32_rt_base.utf16_code_unit_len(tl.text)
+    let pos = pos_u32.to_u64()
+    let out = ResolvedAttr {
+        collection_va: tl.format.collection_va
+        family_name: tl.format.family_name.clone()
+        weight: tl.format.font_weight
+        style: tl.format.font_style
+        stretch: tl.format.font_stretch
+        font_size: tl.format.font_size
+        locale_name: tl.format.locale_name.clone()
+    }
+    let lo: u64 = 0
+    let hi: u64 = if total_u16 > pos { total_u16 } else { pos }
+    let n = tl.spans.len()
+    let i = n
+    let found = false
+    while i > 0 {
+        i -= 1
+        let s = tl.spans[i]
+        if !span_has_attr(s, kind) { continue }
+        let s0 = s.start.to_u64()
+        let s1 = span_end(s)
+        if !found {
+            if pos >= s0 && pos < s1 {
+                found = true
+                if s0 > lo { lo = s0 }
+                if s1 < hi { hi = s1 }
+                out.collection_va = s.collection_va
+                out.family_name = s.family_name.clone()
+                out.weight = s.weight
+                out.style = s.style
+                out.stretch = s.stretch
+                out.font_size = s.font_size
+                out.underline = s.underline
+                out.strikethrough = s.strikethrough
+                out.effect_va = s.effect_va
+                out.inline_va = s.inline_va
+                out.typography_va = s.typography_va
+                out.locale_name = s.locale_name.clone()
+            } else {
+                if s1 <= pos && s1 > lo { lo = s1 }
+                if s0 > pos && s0 < hi { hi = s0 }
+            }
+        }
+    }
+    if pos >= total_u16 {
+        out.range_start = total_u16.to_u32()
+        out.range_len = 0
+    } else {
+        out.range_start = lo.to_u32()
+        out.range_len = (hi - lo).to_u32()
+    }
+    move out
+}
+
+priv fn read_tl_attr(st: D2dState, this_va: u64, pos: u32, kind: u32) -> Option<ResolvedAttr> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, this_va, .DWriteTextLayout)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteTextLayout(tl) => .Some(resolve_attr_at(tl, pos, kind))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoreText-backed layout engine + fallback layout
+// ---------------------------------------------------------------------------
+
+priv fn utf8_to_utf16_units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(text.len())
+    for cp_raw in text.chars() {
+        let cp: u32 = cp_raw + 0u32
+        if cp <= 0xFFFF {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        }
+    }
+    move out
+}
+
+@derive(Copy, Default)
+priv struct LayoutCluster {
+    line_index: u32 = 0
+    text_pos: u32 = 0
+    length: u16 = 0
+    x: f32 = 0.0
+    width: f32 = 0.0
+    flags: u16 = 0
+    bidi_level: u32 = 0
+}
+
+@derive(Copy, Default)
+priv struct LayoutLineInfo {
+    start_u16: u32 = 0
+    length: u32 = 0
+    trailing_ws: u32 = 0
+    newline_len: u32 = 0
+    width: f32 = 0.0
+    width_ws: f32 = 0.0
+    left: f32 = 0.0
+    top: f32 = 0.0
+    height: f32 = 0.0
+    baseline: f32 = 0.0
+}
+
+priv struct SpanPiece {
+    start: u32 = 0
+    length: u32 = 0
+    family_name: str = ""
+    weight: u32 = DWRITE_FONT_WEIGHT_NORMAL
+    stretch: u32 = DWRITE_FONT_STRETCH_NORMAL
+    style: u32 = 0
+    font_size: f32 = 16.0
+    underline: bool = false
+    strikethrough: bool = false
+    effect_va: u64 = 0
+    locale_name: str = ""
+}
+
+priv struct LayoutSnapshot {
+    lines: Vec<LayoutLineInfo> = []
+    clusters: Vec<LayoutCluster> = []
+    runs: Vec<DwFfiLayoutRun> = []
+    pieces: Vec<SpanPiece> = []
+    glyph_indices: Vec<u16> = []
+    glyph_advances: Vec<f32> = []
+    glyph_offsets: Vec<DWriteGlyphOffset> = []
+    glyph_str_indices: Vec<u32> = []
+    total_width: f32 = 0.0
+    total_width_ws: f32 = 0.0
+    total_height: f32 = 0.0
+    left: f32 = 0.0
+    top: f32 = 0.0
+    max_bidi_depth: u32 = 1
+    utf16_len: u32 = 0
+}
+
+priv fn insert_unique_sorted(mut vals: Vec<u64>, v: u64) {
+    let i: u64 = 0
+    while i < vals.len() && vals[i] < v { i += 1 }
+    if i < vals.len() && vals[i] == v { return }
+    vals.push(v)
+    let j = vals.len() - 1
+    while j > i {
+        vals[j] = vals[j - 1]
+        j -= 1
+    }
+    vals[i] = v
+}
+
+priv fn build_span_pieces(tl: DWriteTextLayoutData, total_u16: u64) -> Vec<SpanPiece> {
+    if total_u16 == 0 || tl.spans.is_empty() { return Vec.new() }
+    let cuts: Vec<u64> = [0u64, total_u16]
+    for i in 0u64..tl.spans.len() {
+        let s0 = std.num.min(tl.spans[i].start.to_u64(), total_u16)
+        let s1 = std.num.min(span_end(tl.spans[i]), total_u16)
+        if s0 < s1 {
+            insert_unique_sorted(mut cuts, s0)
+            insert_unique_sorted(mut cuts, s1)
+        }
+    }
+    let out: Vec<SpanPiece> = Vec.with_capacity(cuts.len())
+    for i in 0u64..(cuts.len() - 1) {
+        let a = cuts[i]
+        let b = cuts[i + 1]
+        if a >= b { continue }
+        let p = SpanPiece {
+            start: a.to_u32()
+            length: (b - a).to_u32()
+            family_name: tl.format.family_name.clone()
+            weight: tl.format.font_weight
+            stretch: tl.format.font_stretch
+            style: tl.format.font_style
+            font_size: tl.format.font_size
+            locale_name: tl.format.locale_name.clone()
+        }
+        for s_i in 0u64..tl.spans.len() {
+            let s = tl.spans[s_i]
+            let s0 = s.start.to_u64()
+            let s1 = span_end(s)
+            if a >= s0 && b <= s1 {
+                if s.has_family { p.family_name = s.family_name.clone() }
+                if s.has_weight { p.weight = s.weight }
+                if s.has_stretch { p.stretch = s.stretch }
+                if s.has_style { p.style = s.style }
+                if s.has_size { p.font_size = s.font_size }
+                if s.has_underline { p.underline = s.underline }
+                if s.has_strikethrough { p.strikethrough = s.strikethrough }
+                if s.has_effect { p.effect_va = s.effect_va }
+                if s.has_locale { p.locale_name = s.locale_name.clone() }
+            }
+        }
+        out.push(move p)
+    }
+    move out
+}
+
+priv fn effective_line_height(tf: DWriteTextFormatData, nat_asc: f64, nat_desc: f64, nat_lead: f64) -> (f64, f64) {
+    let nat_h = if nat_asc + nat_desc + nat_lead > 0.0 {
+        nat_asc + nat_desc + (if nat_lead > 0.0 { nat_lead } else { 0.0 })
+    } else {
+        tf.font_size.to_f64() * FALLBACK_LINE_HEIGHT_RATIO
+    }
+    let nat_bl = if nat_asc > 0.0 { nat_asc } else { tf.font_size.to_f64() * FALLBACK_BASELINE_RATIO }
+    if tf.line_spacing_method == DWRITE_LINE_SPACING_METHOD_UNIFORM && tf.line_spacing > 0.0 {
+        return (tf.line_spacing.to_f64(), tf.baseline.to_f64())
+    }
+    if tf.line_spacing_method == DWRITE_LINE_SPACING_METHOD_PROPORTIONAL && tf.line_spacing > 0.0 {
+        return (nat_h * tf.line_spacing.to_f64(), nat_bl * tf.baseline.to_f64())
+    }
+    (nat_h, nat_bl)
+}
+
+priv fn line_left_offset(tf: DWriteTextFormatData, max_w: f64, line_w: f64) -> f64 {
+    if !std.f64.is_finite(max_w) { return 0.0 }
+    if tf.text_alignment == DWRITE_TEXT_ALIGNMENT_CENTER {
+        return (max_w - line_w) * 0.5
+    }
+    if tf.text_alignment == DWRITE_TEXT_ALIGNMENT_TRAILING {
+        return max_w - line_w
+    }
+    0.0
+}
+
+priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> LayoutSnapshot {
+    let n = units.len()
+    let char_adv = tl.format.font_size.to_f64() * FALLBACK_ADVANCE_RATIO
+    let tab_stop = if tl.format.incremental_tab_stop > 0.0 {
+        tl.format.incremental_tab_stop.to_f64()
+    } else {
+        tl.format.font_size.to_f64() * 4.0
+    }
+    let max_w = tl.max_width.to_f64()
+    let do_wrap = tl.format.word_wrapping != DWRITE_WORD_WRAPPING_NO_WRAP && std.f64.is_finite(max_w)
+    let char_wrap = tl.format.word_wrapping == DWRITE_WORD_WRAPPING_CHARACTER
+    let whole_word = tl.format.word_wrapping == DWRITE_WORD_WRAPPING_WHOLE_WORD
+    let (lh, bl) = effective_line_height(
+        tl.format,
+        tl.format.font_size.to_f64() * FALLBACK_BASELINE_RATIO,
+        tl.format.font_size.to_f64() * (FALLBACK_LINE_HEIGHT_RATIO - FALLBACK_BASELINE_RATIO),
+        0.0,
+    )
+    let lines: Vec<LayoutLineInfo> = Vec.new()
+    let cur = LayoutLineInfo { height: lh.to_f32(), baseline: bl.to_f32() }
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u == 0x000D || u == 0x000A {
+            let nl: u32 = if u == 0x000D && i + 1 < n && units[i + 1] == 0x000A { 2 } else { 1 }
+            cur.length += nl
+            cur.newline_len = nl
+            lines.push(cur)
+            i += nl.to_u64()
+            cur = LayoutLineInfo { start_u16: i.to_u32(), height: lh.to_f32(), baseline: bl.to_f32() }
+            continue
+        }
+        let is_sp = u == 0x0020 || u == 0x0009
+        if char_wrap || !do_wrap || is_sp {
+            let adv = if u == 0x0009 { tab_stop } else { char_adv }
+            if is_sp {
+                cur.width_ws = (cur.width_ws.to_f64() + adv).to_f32()
+                cur.length += 1
+                cur.trailing_ws += 1
+            } else {
+                if char_wrap && cur.length > cur.trailing_ws && cur.width_ws.to_f64() + adv > max_w {
+                    lines.push(cur)
+                    cur = LayoutLineInfo { start_u16: i.to_u32(), height: lh.to_f32(), baseline: bl.to_f32() }
+                }
+                cur.width_ws = (cur.width_ws.to_f64() + adv).to_f32()
+                cur.width = cur.width_ws
+                cur.length += 1
+                cur.trailing_ws = 0
+            }
+            i += 1
+            continue
+        }
+        let ws = i
+        let ww = 0.0
+        while i < n && units[i] != 0x000D && units[i] != 0x000A && units[i] != 0x0020 && units[i] != 0x0009 {
+            ww += char_adv
+            i += 1
+        }
+        let wlen = (i - ws).to_u32()
+        if cur.length > cur.trailing_ws && cur.width_ws.to_f64() + ww > max_w {
+            lines.push(cur)
+            cur = LayoutLineInfo { start_u16: ws.to_u32(), height: lh.to_f32(), baseline: bl.to_f32() }
+        }
+        if !whole_word && cur.length == 0 && ww > max_w && max_w >= char_adv {
+            for k in ws..i {
+                if cur.length > 0 && cur.width_ws.to_f64() + char_adv > max_w {
+                    lines.push(cur)
+                    cur = LayoutLineInfo { start_u16: k.to_u32(), height: lh.to_f32(), baseline: bl.to_f32() }
+                }
+                cur.width_ws = (cur.width_ws.to_f64() + char_adv).to_f32()
+                cur.width = cur.width_ws
+                cur.length += 1
+                cur.trailing_ws = 0
+            }
+        } else {
+            cur.width_ws = (cur.width_ws.to_f64() + ww).to_f32()
+            cur.width = cur.width_ws
+            cur.length += wlen
+            cur.trailing_ws = 0
+        }
+    }
+    lines.push(cur)
+    let snap = LayoutSnapshot { utf16_len: n.to_u32() }
+    let max_lw = 0.0
+    let max_lws = 0.0
+    let y = 0.0
+    for li in 0u64..lines.len() {
+        let ln = lines[li]
+        ln.top = y.to_f32()
+        ln.left = line_left_offset(tl.format, max_w, ln.width.to_f64()).to_f32()
+        if ln.width.to_f64() > max_lw { max_lw = ln.width.to_f64() }
+        if ln.width_ws.to_f64() > max_lws { max_lws = ln.width_ws.to_f64() }
+        y += ln.height.to_f64()
+        let cx = ln.left.to_f64()
+        let body = ln.length - ln.newline_len
+        for k in 0u64..body.to_u64() {
+            let p = ln.start_u16.to_u64() + k
+            let u = units[p]
+            let adv = if u == 0x0009 { tab_stop } else { char_adv }
+            let fl: u16 = if u == 0x0020 || u == 0x0009 { 0x0003u16 } else { 0u16 }
+            snap.clusters.push(LayoutCluster {
+                line_index: li.to_u32(), text_pos: p.to_u32(), length: 1,
+                x: cx.to_f32(), width: adv.to_f32(), flags: fl, bidi_level: 0
+            })
+            cx += adv
+        }
+        if ln.newline_len > 0 {
+            snap.clusters.push(LayoutCluster {
+                line_index: li.to_u32(), text_pos: ln.start_u16 + body, length: ln.newline_len.to_u16(),
+                x: cx.to_f32(), width: 0.0, flags: 0x0006u16, bidi_level: 0
+            })
+        }
+        lines[li] = ln
+    }
+    let mh = tl.max_height.to_f64()
+    let top_off = if !std.f64.is_finite(mh) {
+        0.0
+    } else if tl.format.paragraph_alignment == DWRITE_PARAGRAPH_ALIGNMENT_CENTER {
+        (mh - y) * 0.5
+    } else if tl.format.paragraph_alignment == DWRITE_PARAGRAPH_ALIGNMENT_FAR {
+        mh - y
+    } else {
+        0.0
+    }
+    if top_off != 0.0 {
+        for ln in mut lines { ln.top = (ln.top.to_f64() + top_off).to_f32() }
+    }
+    snap.lines = move lines
+    snap.total_width = max_lw.to_f32()
+    snap.total_width_ws = max_lws.to_f32()
+    snap.total_height = y.to_f32()
+    snap.left = line_left_offset(tl.format, max_w, max_lw).to_f32()
+    snap.top = top_off.to_f32()
+    move snap
+}
+
+priv fn compute_layout_snapshot(
+    st: D2dState,
+    tl: DWriteTextLayoutData,
+    override_wrap: Option<(f32, u32)>,
+) -> LayoutSnapshot needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let units = utf8_to_utf16_units(tl.text)
+    if !DWriteFontBackend.is_live() {
+        return compute_fallback_snapshot(tl, units.view_of())
+    }
+    let rec = resolve_font_record_for_format(
+        st, tl.format.collection_va, tl.format.family_name,
+        tl.format.font_weight, tl.format.font_stretch, tl.format.font_style,
+    )
+    let pieces = build_span_pieces(tl, units.len())
+    let ffi_spans: Vec<DwFfiLayoutSpan> = Vec.with_capacity(pieces.len())
+    let fam_buf = std.bytes.Bytes.new()
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        let (mapped, _, _) = resolve_alias_family_name(p.family_name)
+        let foff = fam_buf.len().to_u32()
+        fam_buf.push_str(mapped)
+        ffi_spans.push(DwFfiLayoutSpan {
+            start_u16: p.start
+            len_u16: p.length
+            family_off: foff
+            family_len: mapped.len().to_u32()
+            weight: p.weight
+            stretch: p.stretch
+            style: p.style
+            em_size: p.font_size
+        })
+    }
+    let (mw_f, wrap_mode) = match override_wrap {
+        .Some(pair) => pair
+        .None => (tl.max_width, tl.format.word_wrapping)
+    }
+    let params = DwFfiLayoutParams {
+        em_size: tl.format.font_size
+        max_width: mw_f
+        tab_stop: if tl.format.incremental_tab_stop > 0.0 { tl.format.incremental_tab_stop } else { tl.format.font_size * 4.0 }
+        word_wrapping: wrap_mode
+        flags: if tl.format.reading_direction == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT { 1u32 } else { 0u32 }
+        span_count: ffi_spans.len().to_u32()
+    }
+    let .Some(res) = DWriteFontBackend.layout_text(
+        rec, units.view_of(), params, ffi_spans.view_of(), fam_buf.view_of(),
+    ) else {
+        return compute_fallback_snapshot(tl, units.view_of())
+    }
+    let max_w = mw_f.to_f64()
+    let lines: Vec<LayoutLineInfo> = Vec.with_capacity(res.lines.len())
+    let max_lw = 0.0
+    let max_lws = 0.0
+    let y = 0.0
+    for i in 0u64..res.lines.len() {
+        let rl = res.lines[i]
+        let (lh, bl) = effective_line_height(tl.format, rl.ascent.to_f64(), rl.descent.to_f64(), rl.leading.to_f64())
+        let w = rl.width.to_f64()
+        let ws = rl.width_with_ws.to_f64()
+        if w > max_lw { max_lw = w }
+        if ws > max_lws { max_lws = ws }
+        lines.push(LayoutLineInfo {
+            start_u16: rl.start_u16
+            length: rl.len_u16
+            trailing_ws: rl.trailing_ws_u16
+            newline_len: rl.newline_u16
+            width: w.to_f32()
+            width_ws: ws.to_f32()
+            left: line_left_offset(tl.format, max_w, w).to_f32()
+            top: y.to_f32()
+            height: lh.to_f32()
+            baseline: bl.to_f32()
+        })
+        y += lh
+    }
+    let mh = tl.max_height.to_f64()
+    let top_off = if !std.f64.is_finite(mh) {
+        0.0
+    } else if tl.format.paragraph_alignment == DWRITE_PARAGRAPH_ALIGNMENT_CENTER {
+        (mh - y) * 0.5
+    } else if tl.format.paragraph_alignment == DWRITE_PARAGRAPH_ALIGNMENT_FAR {
+        mh - y
+    } else {
+        0.0
+    }
+    if top_off != 0.0 {
+        for ln in mut lines { ln.top = (ln.top.to_f64() + top_off).to_f32() }
+    }
+    // Derive per-UTF-16-unit advances from shaped runs to build clusters and hit-testing.
+    let n = units.len()
+    let unit_adv: Vec<f32> = Vec.with_capacity(n)
+    let unit_bidi: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0u64..n { unit_adv.push(0.0); unit_bidi.push(0u32) }
+    let max_bidi: u32 = 1
+    for ri in 0u64..res.runs.len() {
+        let r = res.runs[ri]
+        if r.bidi_level + 1 > max_bidi { max_bidi = r.bidi_level + 1 }
+        let gs = r.glyph_start.to_u64()
+        let gc = r.glyph_count.to_u64()
+        for g in gs..(gs + gc) {
+            if g < res.glyph_str_indices.len() && g < res.glyph_advances.len() {
+                let si = res.glyph_str_indices[g].to_u64()
+                if si < n {
+                    unit_adv[si] += res.glyph_advances[g]
+                    unit_bidi[si] = r.bidi_level
+                }
+            }
+        }
+    }
+    let clusters: Vec<LayoutCluster> = Vec.with_capacity(n)
+    for li in 0u64..lines.len() {
+        let ln = lines[li]
+        let cx = ln.left
+        let body = ln.length - ln.newline_len
+        let k: u64 = 0
+        while k < body.to_u64() {
+            let p = ln.start_u16.to_u64() + k
+            let (_, step) = decode_utf16_at(units.view_of(), p)
+            let w: f32 = 0.0
+            for s in 0u64..step {
+                if p + s < n { w += unit_adv[p + s] }
+            }
+            let u = units[p]
+            let fl: u16 = if u == 0x0020 || u == 0x0009 { 0x0003u16 } else { 0u16 }
+            clusters.push(LayoutCluster {
+                line_index: li.to_u32(), text_pos: p.to_u32(), length: step.to_u16(),
+                x: cx, width: w, flags: fl, bidi_level: unit_bidi[p]
+            })
+            cx += w
+            k += step
+        }
+        if ln.newline_len > 0 {
+            clusters.push(LayoutCluster {
+                line_index: li.to_u32(), text_pos: ln.start_u16 + body, length: ln.newline_len.to_u16(),
+                x: cx, width: 0.0, flags: 0x0006u16, bidi_level: 0
+            })
+        }
+    }
+    LayoutSnapshot {
+        lines: move lines
+        clusters: move clusters
+        runs: res.runs
+        pieces: move pieces
+        glyph_indices: res.glyph_indices
+        glyph_advances: res.glyph_advances
+        glyph_offsets: res.glyph_offsets
+        glyph_str_indices: res.glyph_str_indices
+        total_width: max_lw.to_f32()
+        total_width_ws: max_lws.to_f32()
+        total_height: y.to_f32()
+        left: line_left_offset(tl.format, max_w, max_lw).to_f32()
+        top: top_off.to_f32()
+        max_bidi_depth: max_bidi
+        utf16_len: n.to_u32()
+    }
+}
+
+priv fn snapshot_for_layout(
+    st: D2dState,
+    this_va: u64,
+    override_wrap: Option<(f32, u32)>,
+) -> Option<(LayoutSnapshot, f32, f32)> needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let h = com_resolve_kind(st, this_va, .DWriteTextLayout)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteTextLayout(tl) => .Some((compute_layout_snapshot(st, tl, override_wrap), tl.max_width, tl.max_height))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metrics, Overhang, LineMetrics, ClusterMetrics, DetermineMinWidth
+// ---------------------------------------------------------------------------
+
+priv fn dw_tl_get_metrics_live(st: D2dState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_span_ok(out_va, 36) { return win32_abi_core.E_INVALIDARG }
+    let .Some((snap, mw, mh)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    let _ = guest_wr_f32(out_va, snap.left)
+    let _ = guest_wr_f32(out_va + 4, snap.top)
+    let _ = guest_wr_f32(out_va + 8, snap.total_width)
+    let _ = guest_wr_f32(out_va + 12, snap.total_width_ws)
+    let _ = guest_wr_f32(out_va + 16, snap.total_height)
+    let _ = guest_wr_f32(out_va + 20, mw)
+    let _ = guest_wr_f32(out_va + 24, mh)
+    let _ = guest_wr_u32(out_va + 28, snap.max_bidi_depth)
+    let _ = guest_wr_u32(out_va + 32, snap.lines.len().to_u32())
+    win32_abi_core.S_OK
+}
+
+pub fn dw_tl_get_metrics(st: D2dState, this_va: u64, out_metrics_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } { dw_tl_get_metrics_live(st, this_va, out_metrics_va) }
+}
+
+priv fn dw_tl_get_overhang_metrics_live(st: D2dState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_va == 0 || !guest_span_ok(out_va, 16) { return win32_abi_core.E_POINTER }
+    let .Some((snap, mw, mh)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    let left_oh = -snap.left
+    let top_oh = -snap.top
+    let right_oh = if std.f32.is_finite(mw) { (snap.left + snap.total_width) - mw } else { 0.0f32 }
+    let bottom_oh = if std.f32.is_finite(mh) { (snap.top + snap.total_height) - mh } else { 0.0f32 }
+    let _ = guest_wr_f32(out_va, left_oh)
+    let _ = guest_wr_f32(out_va + 4, top_oh)
+    let _ = guest_wr_f32(out_va + 8, right_oh)
+    let _ = guest_wr_f32(out_va + 12, bottom_oh)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_tl_get_line_metrics_live(
+    st: D2dState,
+    this_va: u64,
+    out_lines_va: u64,
+    max_line_count: u32,
+    out_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_actual_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    let actual = snap.lines.len().to_u32()
+    let _ = guest_wr_u32(out_actual_va, actual)
+    if max_line_count < actual { return E_NOT_SUFFICIENT_BUFFER }
+    if actual > 0 && out_lines_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Ok(span) = (try port_bytes.checked_mul_u64(snap.lines.len(), 24)) else { return win32_abi_core.E_INVALIDARG }
+    if !guest_span_ok(out_lines_va, span) { return win32_abi_core.E_INVALIDARG }
+    for i in 0u64..snap.lines.len() {
+        let ln = snap.lines[i]
+        let off = out_lines_va + i * 24
+        let _ = guest_wr_u32(off, ln.length)
+        let _ = guest_wr_u32(off + 4, ln.trailing_ws)
+        let _ = guest_wr_u32(off + 8, ln.newline_len)
+        let _ = guest_wr_f32(off + 12, ln.height)
+        let _ = guest_wr_f32(off + 16, ln.baseline)
+        let _ = guest_wr_i32(off + 20, win32_abi_core.FALSE)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dw_tl_get_line_metrics(
+    st: D2dState,
+    this_va: u64,
+    out_lines_va: u64,
+    max_line_count: u32,
+    out_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_tl_get_line_metrics_live(st, this_va, out_lines_va, max_line_count, out_actual_va)
+    }
+}
+
+priv fn dw_tl_get_cluster_metrics_live(
+    st: D2dState,
+    this_va: u64,
+    out_clusters_va: u64,
+    max_count: u32,
+    out_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_actual_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    let actual = snap.clusters.len().to_u32()
+    let _ = guest_wr_u32(out_actual_va, actual)
+    if max_count < actual { return E_NOT_SUFFICIENT_BUFFER }
+    if actual == 0 { return win32_abi_core.S_OK }
+    if out_clusters_va == 0 || !guest_span_ok(out_clusters_va, snap.clusters.len() * 8) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    for i in 0u64..snap.clusters.len() {
+        let c = snap.clusters[i]
+        let off = out_clusters_va + i * 8
+        let _ = guest_wr_f32(off, c.width)
+        let _ = guest_wr_u16(off + 4, c.length)
+        let _ = guest_wr_u16(off + 6, c.flags)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_tl_determine_min_width_live(st: D2dState, this_va: u64, out_min_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_min_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .Some((0.0f32, DWRITE_WORD_WRAPPING_WHOLE_WORD))) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if DWriteFontBackend.is_live() {
+        let _ = guest_wr_f32(out_min_va, snap.total_width)
+        return win32_abi_core.S_OK
+    }
+    // Fallback: longest contiguous non-whitespace word.
+    let best: f32 = 0.0
+    let cur: f32 = 0.0
+    for i in 0u64..snap.clusters.len() {
+        let c = snap.clusters[i]
+        if (c.flags & 0x0002u16) != 0 {
+            if cur > best { best = cur }
+            cur = 0.0
+        } else {
+            cur += c.width
+        }
+    }
+    if cur > best { best = cur }
+    let _ = guest_wr_f32(out_min_va, best)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_tl_determine_min_width(st: D2dState, this_va: u64, out_min_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } { dw_tl_determine_min_width_live(st, this_va, out_min_va) }
+}
+
+// ---------------------------------------------------------------------------
+// HitTestPoint, HitTestTextPosition, HitTestTextRange
+// ---------------------------------------------------------------------------
+
+priv fn write_hit_test_metrics(out_va: u64, m: DWriteHitTestMetrics) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(out_va, m.text_position)
+    let _ = guest_wr_u32(out_va + 4, m.length)
+    let _ = guest_wr_f32(out_va + 8, m.left)
+    let _ = guest_wr_f32(out_va + 12, m.top)
+    let _ = guest_wr_f32(out_va + 16, m.width)
+    let _ = guest_wr_f32(out_va + 20, m.height)
+    let _ = guest_wr_u32(out_va + 24, m.bidi_level)
+    let _ = guest_wr_i32(out_va + 28, m.is_text)
+    let _ = guest_wr_i32(out_va + 32, m.is_trimmed)
+}
+
+priv fn dw_tl_hit_test_point_live(
+    st: D2dState,
+    this_va: u64,
+    px: f32,
+    py: f32,
+    out_trailing_va: u64,
+    out_inside_va: u64,
+    out_metrics_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_trailing_va == 0 || out_inside_va == 0 || out_metrics_va == 0 || !guest_span_ok(out_metrics_va, 36) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    if snap.lines.is_empty() {
+        let _ = guest_wr_i32(out_trailing_va, win32_abi_core.FALSE)
+        let _ = guest_wr_i32(out_inside_va, win32_abi_core.FALSE)
+        write_hit_test_metrics(out_metrics_va, DWriteHitTestMetrics.default())
+        return win32_abi_core.S_OK
+    }
+    let li: u64 = 0
+    let inside_y = for i in 0u64..snap.lines.len() {
+        let ln = snap.lines[i]
+        if py >= ln.top && py < ln.top + ln.height {
+            li = i
+            break true
+        }
+        if py >= ln.top + ln.height {
+            li = i
+        }
+    } else {
+        false
+    }
+    let ln = snap.lines[li]
+    let first_c: Option<u64> = .None
+    let last_c: Option<u64> = .None
+    let hit_c: Option<u64> = .None
+    for i in 0u64..snap.clusters.len() {
+        let c = snap.clusters[i]
+        if c.line_index.to_u64() != li { continue }
+        if (c.flags & 0x0004u16) != 0 { continue } // skip newline marker
+        if first_c.is_none() { first_c = .Some(i) }
+        last_c = .Some(i)
+        if px >= c.x && px < c.x + c.width {
+            hit_c = .Some(i)
+            break
+        }
+    }
+    let (trailing, inside, metrics): (bool, bool, DWriteHitTestMetrics) = match hit_c {
+        .Some(ci) => {
+            let c = snap.clusters[ci]
+            let tr = c.width > 0.0 && (px - c.x) >= c.width * 0.5
+            (tr, inside_y, DWriteHitTestMetrics {
+                text_position: c.text_pos, length: c.length.to_u32(),
+                left: c.x, top: ln.top, width: c.width, height: ln.height,
+                bidi_level: c.bidi_level, is_text: win32_abi_core.TRUE, is_trimmed: win32_abi_core.FALSE
+            })
+        }
+        .None => match (first_c, last_c) {
+            (.Some(fc), .Some(lc)) => {
+                if px < snap.clusters[fc].x {
+                    let c = snap.clusters[fc]
+                    (false, false, DWriteHitTestMetrics {
+                        text_position: c.text_pos, length: c.length.to_u32(),
+                        left: c.x, top: ln.top, width: c.width, height: ln.height,
+                        bidi_level: c.bidi_level, is_text: win32_abi_core.TRUE, is_trimmed: win32_abi_core.FALSE
+                    })
+                } else {
+                    let c = snap.clusters[lc]
+                    (true, false, DWriteHitTestMetrics {
+                        text_position: c.text_pos, length: c.length.to_u32(),
+                        left: c.x, top: ln.top, width: c.width, height: ln.height,
+                        bidi_level: c.bidi_level, is_text: win32_abi_core.TRUE, is_trimmed: win32_abi_core.FALSE
+                    })
+                }
+            }
+            _ => (false, false, DWriteHitTestMetrics {
+                text_position: ln.start_u16, length: 0,
+                left: ln.left, top: ln.top, width: 0.0, height: ln.height,
+                bidi_level: 0, is_text: win32_abi_core.FALSE, is_trimmed: win32_abi_core.FALSE
+            })
+        }
+    }
+    let _ = guest_wr_i32(out_trailing_va, if trailing { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
+    let _ = guest_wr_i32(out_inside_va, if inside { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
+    write_hit_test_metrics(out_metrics_va, metrics)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_tl_hit_test_text_position_live(
+    st: D2dState,
+    this_va: u64,
+    text_pos: u32,
+    is_trailing: i32,
+    out_x_va: u64,
+    out_y_va: u64,
+    out_metrics_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_x_va == 0 || out_y_va == 0 || out_metrics_va == 0 || !guest_span_ok(out_metrics_va, 36) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    if snap.lines.is_empty() {
+        let _ = guest_wr_f32(out_x_va, 0.0)
+        let _ = guest_wr_f32(out_y_va, 0.0)
+        write_hit_test_metrics(out_metrics_va, DWriteHitTestMetrics.default())
+        return win32_abi_core.S_OK
+    }
+    let tr = is_trailing != 0
+    for i in 0u64..snap.clusters.len() {
+        let c = snap.clusters[i]
+        let c_end = c.text_pos + c.length.to_u32()
+        if text_pos >= c.text_pos && text_pos < c_end {
+            let ln = snap.lines[c.line_index.to_u64()]
+            let is_rtl = (c.bidi_level & 1u32) != 0
+            let caret_x = if tr != is_rtl { c.x + c.width } else { c.x }
+            let _ = guest_wr_f32(out_x_va, caret_x)
+            let _ = guest_wr_f32(out_y_va, ln.top)
+            write_hit_test_metrics(out_metrics_va, DWriteHitTestMetrics {
+                text_position: c.text_pos, length: c.length.to_u32(),
+                left: c.x, top: ln.top, width: c.width, height: ln.height,
+                bidi_level: c.bidi_level, is_text: win32_abi_core.TRUE, is_trimmed: win32_abi_core.FALSE
+            })
+            return win32_abi_core.S_OK
+        }
+    }
+    let last_ln = snap.lines[snap.lines.len() - 1]
+    let end_x = last_ln.left + last_ln.width_ws
+    let _ = guest_wr_f32(out_x_va, end_x)
+    let _ = guest_wr_f32(out_y_va, last_ln.top)
+    write_hit_test_metrics(out_metrics_va, DWriteHitTestMetrics {
+        text_position: snap.utf16_len, length: 0,
+        left: end_x, top: last_ln.top, width: 0.0, height: last_ln.height,
+        bidi_level: 0, is_text: win32_abi_core.FALSE, is_trimmed: win32_abi_core.FALSE
+    })
+    win32_abi_core.S_OK
+}
+
+priv fn dw_tl_hit_test_text_range_live(
+    st: D2dState,
+    this_va: u64,
+    text_pos: u32,
+    text_len: u32,
+    origin_x: f32,
+    origin_y: f32,
+    out_metrics_va: u64,
+    max_count: u32,
+    out_actual_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_actual_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some((snap, _, _)) = snapshot_for_layout(st, this_va, .None) else { return win32_abi_core.E_INVALIDARG }
+    let r_start = text_pos.to_u64()
+    let r_end = std.u64.saturating_add(r_start, text_len.to_u64())
+    let rects: Vec<DWriteHitTestMetrics> = Vec.new()
+    if text_len == 0 || snap.lines.is_empty() {
+        let _ = guest_wr_u32(out_actual_va, 0)
+        return win32_abi_core.S_OK
+    }
+    for li in 0u64..snap.lines.len() {
+        let ln = snap.lines[li]
+        let has_any = false
+        let x0: f32 = 0.0
+        let x1: f32 = 0.0
+        let p0: u32 = 0
+        let p1: u32 = 0
+        let bidi: u32 = 0
+        for ci in 0u64..snap.clusters.len() {
+            let c = snap.clusters[ci]
+            if c.line_index.to_u64() != li { continue }
+            let cs = c.text_pos.to_u64()
+            let ce = cs + c.length.to_u64()
+            if ce <= r_start || cs >= r_end { continue }
+            if !has_any {
+                has_any = true
+                x0 = c.x
+                x1 = c.x + c.width
+                p0 = c.text_pos
+                p1 = ce.to_u32()
+                bidi = c.bidi_level
+            } else {
+                if c.x < x0 { x0 = c.x }
+                if c.x + c.width > x1 { x1 = c.x + c.width }
+                if c.text_pos < p0 { p0 = c.text_pos }
+                if ce.to_u32() > p1 { p1 = ce.to_u32() }
+            }
+        }
+        if has_any {
+            rects.push(DWriteHitTestMetrics {
+                text_position: p0, length: p1 - p0,
+                left: origin_x + x0, top: origin_y + ln.top,
+                width: x1 - x0, height: ln.height,
+                bidi_level: bidi, is_text: win32_abi_core.TRUE, is_trimmed: win32_abi_core.FALSE
+            })
+        }
+    }
+    let actual = rects.len().to_u32()
+    let _ = guest_wr_u32(out_actual_va, actual)
+    if max_count < actual { return E_NOT_SUFFICIENT_BUFFER }
+    if actual == 0 { return win32_abi_core.S_OK }
+    let .Ok(span) = (try port_bytes.checked_mul_u64(rects.len(), 36)) else { return win32_abi_core.E_INVALIDARG }
+    if out_metrics_va == 0 || !guest_span_ok(out_metrics_va, span) { return win32_abi_core.E_INVALIDARG }
+    for i in 0u64..rects.len() {
+        write_hit_test_metrics(out_metrics_va + i * 36, rects[i])
+    }
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteTextLayout::Draw (slot 58)
+// ---------------------------------------------------------------------------
+
+priv fn dw_tl_draw_live(
+    mut st: D2dState,
+    this_va: u64,
+    client_ctx_va: u64,
+    renderer_va: u64,
+    origin_x: f32,
+    origin_y: f32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend, DWriteTextRendererHook } {
+    if renderer_va == 0 { return win32_abi_core.E_INVALIDARG }
+    if !DWriteTextRendererHook.is_available() { return win32_abi_core.E_NOTIMPL }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteTextLayout) else { return win32_abi_core.E_INVALIDARG }
+    let (snap, base_fmt, gdi) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteTextLayout(tl) => (compute_layout_snapshot(st, tl, .None), clone_text_format(tl.format), tl.gdi_compatible)
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    let meas_mode = if gdi { DWRITE_MEASURING_MODE_GDI_CLASSIC } else { DWRITE_MEASURING_MODE_NATURAL }
+    for ri in 0u64..snap.runs.len() {
+        let r = snap.runs[ri]
+        let li = r.line_index.to_u64()
+        if li >= snap.lines.len() { continue }
+        let ln = snap.lines[li]
+        let (fam, wt, sr, sy, em, loc, eff, under, strike) = if r.span_index != 0xFFFF_FFFF && r.span_index.to_u64() < snap.pieces.len() {
+            let p = snap.pieces[r.span_index.to_u64()]
+            (p.family_name.clone(), p.weight, p.stretch, p.style, p.font_size, p.locale_name.clone(), p.effect_va, p.underline, p.strikethrough)
+        } else {
+            (base_fmt.family_name.clone(), base_fmt.font_weight, base_fmt.font_stretch, base_fmt.font_style, base_fmt.font_size, base_fmt.locale_name.clone(), 0u64, false, false)
+        }
+        let rec = resolve_font_record_for_format(st, base_fmt.collection_va, fam.clone(), wt, sr, sy)
+        let .Some(face_va) = com_alloc(mut st, .DWriteFontFace(DWriteFontFaceData {
+            font_va: 0, font_index: rec.face_index, record: move rec, has_record: true
+        })) else { return win32_abi_core.E_OUTOFMEMORY }
+        let gs = r.glyph_start.to_u64()
+        let gc = r.glyph_count.to_u64()
+        let gids: Vec<u16> = Vec.with_capacity(gc)
+        let advs: Vec<f32> = Vec.with_capacity(gc)
+        let offs: Vec<DWriteGlyphOffset> = Vec.with_capacity(gc)
+        let cmap: Vec<u16> = Vec.with_capacity(r.str_len_u16.to_u64())
+        for u in 0u64..r.str_len_u16.to_u64() { cmap.push((u & 0xFFFFu64).to_u16()) }
+        for g in 0u64..gc {
+            let gi = gs + g
+            gids.push(if gi < snap.glyph_indices.len() { snap.glyph_indices[gi] } else { 0u16 })
+            advs.push(if gi < snap.glyph_advances.len() { snap.glyph_advances[gi] } else { 0.0 })
+            offs.push(if gi < snap.glyph_offsets.len() { snap.glyph_offsets[gi] } else { DWriteGlyphOffset.default() })
+            if gi < snap.glyph_str_indices.len() {
+                let si = snap.glyph_str_indices[gi]
+                if si >= r.str_start_u16 {
+                    let rel = (si - r.str_start_u16).to_u64()
+                    if rel < cmap.len() { cmap[rel] = (g & 0xFFFFu64).to_u16() }
+                }
+            }
+        }
+        let bx = origin_x + ln.left + r.x_origin
+        let by = origin_y + ln.top + ln.baseline
+        let draw_run = DWriteDrawableGlyphRun {
+            font_face_va: face_va
+            family_name: move fam
+            font_weight: wt
+            font_stretch: sr
+            font_style: sy
+            font_em_size: em
+            baseline_origin_x: bx
+            baseline_origin_y: by
+            measuring_mode: meas_mode
+            bidi_level: r.bidi_level
+            is_sideways: false
+            text_position: r.str_start_u16
+            text_length: r.str_len_u16
+            locale_name: loc.clone()
+            client_drawing_effect_va: eff
+            glyph_indices: move gids
+            glyph_advances: move advs
+            glyph_offsets: move offs
+            cluster_map: move cmap
+        }
+        let hr = DWriteTextRendererHook.draw_glyph_run(renderer_va, client_ctx_va, draw_run)
+        let _ = com_release(mut st, face_va)
+        if hr < 0 { return hr }
+        if under {
+            let uhr = DWriteTextRendererHook.draw_underline(renderer_va, client_ctx_va, DWriteUnderlineRun {
+                baseline_origin_x: bx, baseline_origin_y: by, width: r.width,
+                thickness: em * 0.06f32, offset: em * 0.1f32, run_height: ln.height,
+                reading_direction: base_fmt.reading_direction, flow_direction: base_fmt.flow_direction,
+                measuring_mode: meas_mode, locale_name: loc.clone(), client_drawing_effect_va: eff
+            })
+            if uhr < 0 { return uhr }
+        }
+        if strike {
+            let shr = DWriteTextRendererHook.draw_strikethrough(renderer_va, client_ctx_va, DWriteUnderlineRun {
+                baseline_origin_x: bx, baseline_origin_y: by, width: r.width,
+                thickness: em * 0.06f32, offset: -em * 0.3f32, run_height: ln.height,
+                reading_direction: base_fmt.reading_direction, flow_direction: base_fmt.flow_direction,
+                measuring_mode: meas_mode, locale_name: move loc, client_drawing_effect_va: eff
+            })
+            if shr < 0 { return shr }
+        }
+    }
+    win32_abi_core.S_OK
+}

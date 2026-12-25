@@ -160,7 +160,7 @@ test "registry exposes all 18 exports and validates dispatch band" {
     assert DWRITE_EXPORT_COUNT == 1
     assert WIC_EXPORT_COUNT == 7
     assert TOTAL_EXPORT_COUNT == 18
-    assert TOTAL_VTABLE_SLOTS == 384
+    assert TOTAL_VTABLE_SLOTS == 529
 
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
@@ -465,14 +465,14 @@ test "DirectWrite factory, synthetic Sans collection, text format, and word-wrap
         assert call_exp(mut st, "DWriteCreateFactory", Win64Args.from_host_call(9, base, base + 24, 0, 0)).rax
             == hr_to_rax(win32_abi_core.E_INVALIDARG)
 
-        // Honest E_NOTIMPL methods on IDWriteFactory.
+        // Unimplemented IDWriteFactory slots still return honest E_NOTIMPL; implemented slots reject NULL out-ptrs.
         assert call_vtbl(mut st, fac, 4, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 7, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 16, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
         assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 20, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 22, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 7, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
+        assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
+        assert call_vtbl(mut st, fac, 16, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
+        assert call_vtbl(mut st, fac, 20, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
+        assert call_vtbl(mut st, fac, 22, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_POINTER)
 
         // System font collection -> 9 built-in synthetic families starting with "Sans" at index 0.
         assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax
@@ -882,8 +882,8 @@ test "all 18 COM vtables, QueryInterface, IWICStream IStream ops, and PBGRA rend
         assert_vtable_slots(st, .D2dFactory, 27)
         assert_vtable_slots(st, .D2dRenderTarget, 57)
         assert_vtable_slots(st, .D2dSolidColorBrush, 10)
-        assert_vtable_slots(st, .DWriteFactory, 24)
-        assert_vtable_slots(st, .DWriteFontCollection, 7)
+        assert_vtable_slots(st, .DWriteFactory, 57)
+        assert_vtable_slots(st, .DWriteFontCollection, 14)
         assert_vtable_slots(st, .DWriteFontFamily, 9)
         assert_vtable_slots(st, .DWriteFont, 14)
         assert_vtable_slots(st, .DWriteLocalizedStrings, 9)

@@ -1,0 +1,1027 @@
+/// DirectWrite Apple CoreText/CoreGraphics integration and parity tests
+/// (`DWriteAppleFfi`, `DWriteFontBackend.Apple`, `IDWriteFactory1..7`,
+/// font enumeration/aliases, `TryGetFontTable`, `GetGlyphRunOutline`,
+/// `IDWriteTextLayout`, `IDWriteTextAnalyzer`, `IDWriteGlyphRunAnalysis`,
+/// `IDWriteFontSet`/`Builder`, loaders, typography, rendering params).
+namespace win32_d2d
+
+priv fn f32_u64(v: f32) -> u64 {
+    std.f32.to_bits(v).to_u64()
+}
+
+priv fn pack_range(start: u32, len: u32) -> u64 {
+    start.to_u64() | (len.to_u64() << 32)
+}
+
+priv fn call_vtbl_dw(
+    mut st: D2dState,
+    this_va: u64,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(this_va)
+    assert vtbl != 0
+    let thunk = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8)
+    let .Some(res) = dispatch_d2d_with_hooks(mut st, thunk, args) else {
+        assert false
+        return DispatchResult.default()
+    }
+    res
+}
+
+priv fn call_exp_dw(
+    mut st: D2dState,
+    name: str,
+    args: Win64Args,
+) -> DispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
+    let .Some(va) = export_va(name) else {
+        assert false
+        return DispatchResult.default()
+    }
+    let .Some(res) = dispatch_d2d_with_hooks(mut st, va, args) else {
+        assert false
+        return DispatchResult.default()
+    }
+    res
+}
+
+priv fn rel_dw(mut st: D2dState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0 {
+        let _ = com_release(mut st, va)
+    }
+}
+
+priv fn bump_u32(addr: u64, delta: u32) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u32(addr)
+    port_guest_mem.GuestMemSys.wr_u32(addr, cur + delta)
+}
+
+priv layer DwTestGeoSink: DWriteGeometrySinkHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn begin_figure(sink_va: u64, _start: D2dPoint2F, _figure_begin: u32) {
+        if sink_va != 0 { bump_u32(sink_va, 1) }
+    }
+    fn add_lines(sink_va: u64, points: [D2dPoint2F]) {
+        if sink_va != 0 { bump_u32(sink_va + 4, points.len().to_u32()) }
+    }
+    fn add_beziers(sink_va: u64, beziers: [DWriteBezierSegment]) {
+        if sink_va != 0 { bump_u32(sink_va + 8, beziers.len().to_u32()) }
+    }
+    fn end_figure(sink_va: u64, _figure_end: u32) {
+        if sink_va != 0 { bump_u32(sink_va + 12, 1) }
+    }
+    fn close(sink_va: u64) -> i32 {
+        if sink_va != 0 { bump_u32(sink_va + 16, 1) }
+        win32_abi_core.S_OK
+    }
+}
+
+priv layer DwTestRenderer: DWriteTextRendererHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn draw_glyph_run(
+        _renderer_va: u64,
+        ctx_va: u64,
+        run: DWriteDrawableGlyphRun,
+    ) -> i32 {
+        if ctx_va != 0 {
+            bump_u32(ctx_va, 1)
+            bump_u32(ctx_va + 4, run.glyph_indices.len().to_u32())
+            if run.font_face_va != 0 {
+                bump_u32(ctx_va + 16, 1)
+            }
+        }
+        win32_abi_core.S_OK
+    }
+    fn draw_underline(_renderer_va: u64, ctx_va: u64, _u: DWriteUnderlineRun) -> i32 {
+        if ctx_va != 0 { bump_u32(ctx_va + 8, 1) }
+        win32_abi_core.S_OK
+    }
+    fn draw_strikethrough(_renderer_va: u64, ctx_va: u64, _s: DWriteUnderlineRun) -> i32 {
+        if ctx_va != 0 { bump_u32(ctx_va + 12, 1) }
+        win32_abi_core.S_OK
+    }
+}
+
+priv layer DwTestAnalysisHook: DWriteTextAnalysisHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available() -> bool { true }
+    fn get_text_at_position(source_va: u64, text_position: u32) -> Result<Vec<u16>, i32> {
+        let total = port_guest_mem.GuestMemSys.rd_u32(source_va)
+        if text_position >= total {
+            return .Ok([])
+        }
+        let rem = (total - text_position).to_u64()
+        let out: Vec<u16> = Vec.with_capacity(rem)
+        for i in 0u64..rem {
+            let idx = text_position.to_u64() + i
+            out.push(port_guest_mem.GuestMemSys.rd_u16(source_va + 8 + idx * 2))
+        }
+        .Ok(move out)
+    }
+    fn get_paragraph_reading_direction(source_va: u64) -> u32 {
+        port_guest_mem.GuestMemSys.rd_u32(source_va + 4)
+    }
+    fn get_number_substitution(_source_va: u64, _pos: u32) -> Result<(u32, u64), i32> {
+        .Ok((0u32, 0u64))
+    }
+    fn set_script_analysis(sink_va: u64, _pos: u32, _len: u32, _a: DWriteScriptAnalysis) -> i32 {
+        bump_u32(sink_va, 1)
+        win32_abi_core.S_OK
+    }
+    fn set_bidi_level(sink_va: u64, _pos: u32, _len: u32, _exp: u8, resolved: u8) -> i32 {
+        bump_u32(sink_va + 4, 1)
+        if resolved == 0 { port_guest_mem.GuestMemSys.wr_u32(sink_va + 8, 1) }
+        if resolved == 1 { port_guest_mem.GuestMemSys.wr_u32(sink_va + 12, 1) }
+        win32_abi_core.S_OK
+    }
+    fn set_line_breakpoints(sink_va: u64, _pos: u32, _len: u32, bps: [u8]) -> i32 {
+        let cur = port_guest_mem.GuestMemSys.rd_u32(sink_va + 16).to_u64()
+        for i in 0u64..bps.len() {
+            let _ = guest_wr_bytes(sink_va + 64 + cur + i, [bps[i]])
+        }
+        port_guest_mem.GuestMemSys.wr_u32(sink_va + 16, (cur + bps.len()).to_u32())
+        win32_abi_core.S_OK
+    }
+    fn set_number_substitution(sink_va: u64, _pos: u32, _len: u32, _sub_va: u64) -> i32 {
+        bump_u32(sink_va + 20, 1)
+        win32_abi_core.S_OK
+    }
+}
+
+priv layer DwTestCustomLoader: DWriteCustomLoaderHook needs { port_guest_mem.GuestMemSys } {
+    fn load_font_file(loader_va: u64, _key: [u8]) -> Result<Vec<u8>, i32> {
+        let n = port_guest_mem.GuestMemSys.rd_u32(loader_va).to_u64()
+        let p = port_guest_mem.GuestMemSys.rd_u64(loader_va + 8)
+        if n == 0 || p == 0 {
+            return .Err(DWRITE_E_FILENOTFOUND)
+        }
+        match guest_rd_bytes(p, n) {
+            .Some(b) => .Ok(move b)
+            .None => .Err(win32_abi_core.E_FAIL)
+        }
+    }
+}
+
+priv fn make_dw_factory(
+    mut st: D2dState,
+    scratch: u64,
+    iid: port_bytes.Guid,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
+    write_guid(scratch, iid)
+    let r = call_exp_dw(
+        mut st,
+        "DWriteCreateFactory",
+        Win64Args.from_host_call(DWRITE_FACTORY_TYPE_SHARED.to_u64(), scratch, scratch + 16, 0, 0),
+    )
+    assert r.rax == hr_to_rax(win32_abi_core.S_OK)
+    let fac = port_guest_mem.GuestMemSys.rd_u64(scratch + 16)
+    assert fac != 0
+    fac
+}
+
+priv fn open_family_face(
+    mut st: D2dState,
+    fac: u64,
+    scratch: u64,
+    rsp: u64,
+    family: str,
+) -> (u64, u64, u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DWriteFontBackend,
+    DWriteTextRendererHook,
+    DWriteGeometrySinkHook,
+    DWriteTextAnalysisHook,
+    DWriteCustomLoaderHook,
+} {
+    assert call_vtbl_dw(mut st, fac, 3, Win64Args.from_host_call(fac, scratch, 0, 0, 0)).rax
+        == hr_to_rax(win32_abi_core.S_OK)
+    let coll = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    write_wstr(scratch + 64, family)
+    assert call_vtbl_dw(
+        mut st,
+        coll,
+        5,
+        Win64Args.from_host_call(coll, scratch + 64, scratch + 8, scratch + 12, 0),
+    ).rax == hr_to_rax(win32_abi_core.S_OK)
+    assert port_guest_mem.GuestMemSys.rd_u32(scratch + 12) == 1
+    let idx = port_guest_mem.GuestMemSys.rd_u32(scratch + 8).to_u64()
+    assert call_vtbl_dw(mut st, coll, 4, Win64Args.from_host_call(coll, idx, scratch + 16, 0, 0)).rax
+        == hr_to_rax(win32_abi_core.S_OK)
+    let fam = port_guest_mem.GuestMemSys.rd_u64(scratch + 16)
+    write_stack_arg(rsp, 0, scratch + 24)
+    assert call_vtbl_dw(
+        mut st,
+        fam,
+        7,
+        Win64Args.from_host_call(
+            fam,
+            DWRITE_FONT_WEIGHT_NORMAL.to_u64(),
+            DWRITE_FONT_STRETCH_NORMAL.to_u64(),
+            DWRITE_FONT_STYLE_NORMAL.to_u64(),
+            rsp,
+        ),
+    ).rax == hr_to_rax(win32_abi_core.S_OK)
+    let font = port_guest_mem.GuestMemSys.rd_u64(scratch + 24)
+    assert call_vtbl_dw(mut st, font, 13, Win64Args.from_host_call(font, scratch + 32, 0, 0, 0)).rax
+        == hr_to_rax(win32_abi_core.S_OK)
+    let face = port_guest_mem.GuestMemSys.rd_u64(scratch + 32)
+    (coll, fam, font, face)
+}
+
+test "DirectWrite Factory1..7 QueryInterface and all 13 new COM vtable layouts" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DWriteTextRendererHook.Unavailable,
+            DWriteGeometrySinkHook.Unavailable,
+            DWriteTextAnalysisHook.Unavailable,
+            DWriteCustomLoaderHook.Unavailable,
+        } {
+            let (base, len) = alloc_scratch(1)
+            defer free_scratch(base, len)
+            let st = D2dState.new()
+            defer st.destroy()
+
+            let fac5 = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY5)
+            rel_dw(mut st, fac5)
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+
+            let iids: [port_bytes.Guid; 9] = [
+                IID_IUNKNOWN
+                IID_IDWRITE_FACTORY
+                IID_IDWRITE_FACTORY1
+                IID_IDWRITE_FACTORY2
+                IID_IDWRITE_FACTORY3
+                IID_IDWRITE_FACTORY4
+                IID_IDWRITE_FACTORY5
+                IID_IDWRITE_FACTORY6
+                IID_IDWRITE_FACTORY7
+            ]
+            for i in 0u64..9 {
+                write_guid(base, iids[i])
+                let r = call_vtbl_dw(mut st, fac, 0, Win64Args.from_host_call(fac, base, base + 16, 0, 0))
+                assert r.rax == hr_to_rax(win32_abi_core.S_OK)
+                let ppv = port_guest_mem.GuestMemSys.rd_u64(base + 16)
+                assert ppv == fac
+                rel_dw(mut st, ppv)
+            }
+
+            // Unrelated IID fails with E_NOINTERFACE and zeroes *ppv.
+            write_guid(base, IID_ID2D1_FACTORY)
+            port_guest_mem.GuestMemSys.wr_u64(base + 16, 0xDEAD)
+            let bad = call_vtbl_dw(mut st, fac, 0, Win64Args.from_host_call(fac, base, base + 16, 0, 0))
+            assert bad.rax == hr_to_rax(win32_abi_core.E_NOINTERFACE)
+            assert port_guest_mem.GuestMemSys.rd_u64(base + 16) == 0
+
+            // Verify all new COM vtable thunk ranges match ComKind metadata.
+            let kinds: [ComKind; 13] = [
+                .DWriteFontFace
+                .DWriteTextAnalyzer
+                .DWriteFontList
+                .DWriteFontFile
+                .DWriteLocalFontFileLoader
+                .DWriteInMemoryFontFileLoader
+                .DWriteFontFileStream
+                .DWriteFontFaceReference
+                .DWriteFontSet
+                .DWriteFontSetBuilder
+                .DWriteTypography
+                .DWriteNumberSubstitution
+                .DWriteRenderingParams
+            ]
+            for i in 0u64..13 {
+                let k = kinds[i]
+                let vt = st.vtables.for_kind(k)
+                assert vt != 0
+                let slots = k.vtable_len()
+                assert port_guest_mem.GuestMemSys.rd_u64(vt) == com_slot_va(k, 0)
+                assert port_guest_mem.GuestMemSys.rd_u64(vt + (slots - 1) * 8) == com_slot_va(k, slots - 1)
+            }
+            assert st.vtables.dw_inline_obj != 0
+            assert st.vtables.dw_gra != 0
+
+            // dispatch_d2d_apple helper reaches live CoreText without manual hook wiring.
+            let coll_thunk = com_slot_va(.DWriteFactory, 3)
+            let .Some(ar) = dispatch_d2d_apple(mut st, coll_thunk, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)) else {
+                assert false
+                return
+            }
+            assert ar.rax == hr_to_rax(win32_abi_core.S_OK)
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 32))
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}
+
+test "DirectWrite CoreText system fonts, aliases, metrics, glyph indices, and head table" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DWriteTextRendererHook.Unavailable,
+            DWriteGeometrySinkHook.Unavailable,
+            DWriteTextAnalysisHook.Unavailable,
+            DWriteCustomLoaderHook.Unavailable,
+        } {
+            let (base, len) = alloc_scratch(2)
+            defer free_scratch(base, len)
+            let rsp = base + 4096
+            let st = D2dState.new()
+            defer st.destroy()
+
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+            // GetSystemFontCollection via Factory (3), Factory3 (38), Factory6 (51), Factory7 (56).
+            assert call_vtbl_dw(mut st, fac, 3, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let coll = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            assert call_vtbl_dw(mut st, fac, 38, Win64Args.from_host_call(fac, 0, base + 40, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert call_vtbl_dw(mut st, fac, 51, Win64Args.from_host_call(fac, 0, 1, base + 48, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert call_vtbl_dw(mut st, fac, 56, Win64Args.from_host_call(fac, 0, 1, base + 56, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 40))
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 48))
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 56))
+
+            let fam_count = call_vtbl_dw(mut st, coll, 3, Win64Args.from_host_call(coll, 0, 0, 0, 0)).rax
+            assert fam_count > 10
+
+            // FindFamilyName matches Arial, Consolas (alias), Segoe UI (alias), case-insensitive.
+            let queries: [str; 4] = ["Arial", "arial", "Consolas", "Segoe UI"]
+            for i in 0u64..4 {
+                write_wstr(base + 128, queries[i])
+                assert call_vtbl_dw(
+                    mut st,
+                    coll,
+                    5,
+                    Win64Args.from_host_call(coll, base + 128, base + 64, base + 68, 0),
+                ).rax == hr_to_rax(win32_abi_core.S_OK)
+                assert port_guest_mem.GuestMemSys.rd_u32(base + 68) == 1
+                assert port_guest_mem.GuestMemSys.rd_u32(base + 64).to_u64() < fam_count
+            }
+            write_wstr(base + 128, "NoSuchFontFamilyXYZ")
+            assert call_vtbl_dw(
+                mut st,
+                coll,
+                5,
+                Win64Args.from_host_call(coll, base + 128, base + 64, base + 68, 0),
+            ).rax == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 68) == 0
+
+            // Inspect Arial font family, matching fonts, and real font face metrics.
+            let (c2, fam, font, face) = open_family_face(mut st, fac, base + 256, rsp, "Arial")
+            let fcount = call_vtbl_dw(mut st, fam, 4, Win64Args.from_host_call(fam, 0, 0, 0, 0)).rax
+            assert fcount >= 1
+            write_stack_arg(rsp, 0, base + 72)
+            assert call_vtbl_dw(mut st, fam, 8, Win64Args.from_host_call(fam, 400, 5, 0, rsp)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let flist = port_guest_mem.GuestMemSys.rd_u64(base + 72)
+            assert call_vtbl_dw(mut st, flist, 4, Win64Args.from_host_call(flist, 0, 0, 0, 0)).rax >= 1
+            rel_dw(mut st, flist)
+
+            let ftype = call_vtbl_dw(mut st, face, 3, Win64Args.from_host_call(face, 0, 0, 0, 0)).rax
+            assert ftype != DWRITE_FONT_FACE_TYPE_UNKNOWN.to_u64()
+            let gcount = call_vtbl_dw(mut st, face, 9, Win64Args.from_host_call(face, 0, 0, 0, 0)).rax
+            assert gcount > 100
+
+            let _ = call_vtbl_dw(mut st, face, 8, Win64Args.from_host_call(face, base + 512, 0, 0, 0))
+            let upem = port_guest_mem.GuestMemSys.rd_u16(base + 512)
+            let asc = port_guest_mem.GuestMemSys.rd_u16(base + 514)
+            let desc = port_guest_mem.GuestMemSys.rd_u16(base + 516)
+            let cap = port_guest_mem.GuestMemSys.rd_u16(base + 520)
+            assert upem > 0 && asc > 0 && desc > 0 && cap > 0
+
+            // GetGlyphIndices for 'i', 'W', 'A' -> non-zero, distinct.
+            port_guest_mem.GuestMemSys.wr_u32(base + 544, 0x0069u32)
+            port_guest_mem.GuestMemSys.wr_u32(base + 548, 0x0057u32)
+            port_guest_mem.GuestMemSys.wr_u32(base + 552, 0x0041u32)
+            assert call_vtbl_dw(mut st, face, 11, Win64Args.from_host_call(face, base + 544, 3, base + 560, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let gid_i = port_guest_mem.GuestMemSys.rd_u16(base + 560)
+            let gid_w = port_guest_mem.GuestMemSys.rd_u16(base + 562)
+            let gid_a = port_guest_mem.GuestMemSys.rd_u16(base + 564)
+            assert gid_i != 0 && gid_w != 0 && gid_a != 0
+            assert gid_i != gid_w && gid_w != gid_a
+
+            // GetDesignGlyphMetrics -> advanceWidth('W') > advanceWidth('i').
+            write_stack_arg(rsp, 0, 0)
+            assert call_vtbl_dw(mut st, face, 10, Win64Args.from_host_call(face, base + 560, 3, base + 600, rsp)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let adv_i = port_guest_mem.GuestMemSys.rd_u32(base + 600 + 4)
+            let adv_w = port_guest_mem.GuestMemSys.rd_u32(base + 600 + 28 + 4)
+            assert adv_w > adv_i && adv_i > 0
+
+            // GetFiles 2-call query.
+            assert call_vtbl_dw(mut st, face, 4, Win64Args.from_host_call(face, base + 700, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 700) == 1
+            assert call_vtbl_dw(mut st, face, 4, Win64Args.from_host_call(face, base + 700, base + 704, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 704))
+
+            // TryGetFontTable('head') -> 54 bytes, magic 0x5F0F3CF5 at offset 12.
+            let head_tag = dwrite_make_opentype_tag('h', 'e', 'a', 'd').to_u64()
+            write_stack_arg(rsp, 0, base + 728)
+            write_stack_arg(rsp, 1, base + 736)
+            assert call_vtbl_dw(mut st, face, 12, Win64Args.from_host_call(face, head_tag, base + 712, base + 720, rsp)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 736) == 1
+            let tbl_ptr = port_guest_mem.GuestMemSys.rd_u64(base + 712)
+            let tbl_sz = port_guest_mem.GuestMemSys.rd_u32(base + 720)
+            let tbl_ctx = port_guest_mem.GuestMemSys.rd_u64(base + 728)
+            assert tbl_ptr != 0 && tbl_sz == 54 && tbl_ctx != 0
+            let .Some(magic) = guest_rd_bytes(tbl_ptr + 12, 4) else {
+                assert false
+                return
+            }
+            assert magic[0] == 0x5F && magic[1] == 0x0F && magic[2] == 0x3C && magic[3] == 0xF5
+            assert st.heap_live_blocks() == 1
+            let _ = call_vtbl_dw(mut st, face, 13, Win64Args.from_host_call(face, tbl_ctx, 0, 0, 0))
+            assert st.heap_live_blocks() == 0
+
+            // Missing table returns S_OK with exists == FALSE.
+            let miss_tag = dwrite_make_opentype_tag('Z', 'Z', 'Z', 'Z').to_u64()
+            assert call_vtbl_dw(mut st, face, 12, Win64Args.from_host_call(face, miss_tag, base + 712, base + 720, rsp)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 736) == 0
+
+            rel_dw(mut st, face)
+            rel_dw(mut st, font)
+            rel_dw(mut st, fam)
+            rel_dw(mut st, c2)
+            rel_dw(mut st, coll)
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}
+
+test "DirectWrite CoreText TextLayout wrap, hit testing, ranges, and Draw hook" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DwTestRenderer,
+            DWriteGeometrySinkHook.Unavailable,
+            DWriteTextAnalysisHook.Unavailable,
+            DWriteCustomLoaderHook.Unavailable,
+        } {
+            let (base, len) = alloc_scratch(2)
+            defer free_scratch(base, len)
+            let rsp = base + 4096
+            let st = D2dState.new()
+            defer st.destroy()
+
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+            write_wstr(base + 64, "Segoe UI")
+            write_wstr(base + 128, "en-us")
+            write_stack_arg(rsp, 0, DWRITE_FONT_STYLE_NORMAL.to_u64())
+            write_stack_arg(rsp, 1, DWRITE_FONT_STRETCH_NORMAL.to_u64())
+            write_stack_arg(rsp, 2, f32_u64(20.0))
+            write_stack_arg(rsp, 3, base + 128)
+            write_stack_arg(rsp, 4, base + 32)
+            assert call_vtbl_dw(
+                mut st,
+                fac,
+                15,
+                Win64Args.from_host_call(fac, base + 64, 0, DWRITE_FONT_WEIGHT_NORMAL.to_u64(), rsp),
+            ).rax == hr_to_rax(win32_abi_core.S_OK)
+            let fmt = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+
+            let sample = "Hello wonderful DirectWrite world"
+            write_wstr(base + 256, sample)
+            write_stack_arg(rsp, 0, f32_u64(120.0))
+            write_stack_arg(rsp, 1, f32_u64(400.0))
+            write_stack_arg(rsp, 2, base + 40)
+            assert call_vtbl_dw(
+                mut st,
+                fac,
+                18,
+                Win64Args.from_host_call(fac, base + 256, sample.len(), fmt, rsp),
+            ).rax == hr_to_rax(win32_abi_core.S_OK)
+            let tl = port_guest_mem.GuestMemSys.rd_u64(base + 40)
+
+            // Narrow maxWidth wraps into >= 2 lines.
+            assert call_vtbl_dw(mut st, tl, 60, Win64Args.from_host_call(tl, base + 512, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let narrow_lines = port_guest_mem.GuestMemSys.rd_u32(base + 512 + 32)
+            let narrow_w = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 512 + 8))
+            let narrow_h = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 512 + 16))
+            assert narrow_lines >= 2 && narrow_w > 0.0 && narrow_h > 0.0
+
+            assert call_vtbl_dw(mut st, tl, 59, Win64Args.from_host_call(tl, base + 600, 8, base + 560, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 560) == narrow_lines
+
+            // Overhang, cluster metrics, and DetermineMinWidth.
+            assert call_vtbl_dw(mut st, tl, 61, Win64Args.from_host_call(tl, base + 564, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert call_vtbl_dw(mut st, tl, 62, Win64Args.from_host_call(tl, 0, 0, base + 580, 0)).rax
+                == hr_to_rax(E_NOT_SUFFICIENT_BUFFER)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 580).to_u64() == sample.len()
+            assert call_vtbl_dw(mut st, tl, 63, Win64Args.from_host_call(tl, base + 584, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 584)) > 0.0
+
+            // Widen maxWidth -> 1 line.
+            assert call_vtbl_dw(mut st, tl, 28, Win64Args.from_regs_xmm(tl, 0, 0, 0, 0, 0, f32_u64(1000.0), 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let got_mw = std.f32.from_bits(call_vtbl_dw(mut st, tl, 42, Win64Args.from_host_call(tl, 0, 0, 0, 0)).xmm0.to_u32())
+            assert approx(got_mw, 1000.0, 0.01)
+            assert call_vtbl_dw(mut st, tl, 29, Win64Args.from_regs_xmm(tl, 0, 0, 0, 0, 0, f32_u64(300.0), 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            let got_mh = std.f32.from_bits(call_vtbl_dw(mut st, tl, 43, Win64Args.from_host_call(tl, 0, 0, 0, 0)).xmm0.to_u32())
+            assert approx(got_mh, 300.0, 0.01)
+            assert call_vtbl_dw(mut st, tl, 60, Win64Args.from_host_call(tl, base + 512, 0, 0, 0)).rax
+                == hr_to_rax(win32_abi_core.S_OK)
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 512 + 32) == 1
+
+            // Alignment and word wrapping setters/getters.
+            assert call_vtbl_dw(mut st, tl, 3, Win64Args.from_host_call(tl, DWRITE_TEXT_ALIGNMENT_LEADING.to_u64(), 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 4, Win64Args.from_host_call(tl, DWRITE_PARAGRAPH_ALIGNMENT_CENTER.to_u64(), 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 12, Win64Args.from_host_call(tl, 0, 0, 0, 0)).rax == DWRITE_PARAGRAPH_ALIGNMENT_CENTER.to_u64()
+            assert call_vtbl_dw(mut st, tl, 5, Win64Args.from_host_call(tl, DWRITE_WORD_WRAPPING_WRAP.to_u64(), 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 13, Win64Args.from_host_call(tl, 0, 0, 0, 0)).rax == DWRITE_WORD_WRAPPING_WRAP.to_u64()
+            assert call_vtbl_dw(mut st, tl, 4, Win64Args.from_host_call(tl, DWRITE_PARAGRAPH_ALIGNMENT_NEAR.to_u64(), 0, 0, 0)).rax == 0
+
+            // HitTestPoint inside vs far outside.
+            write_stack_arg(rsp, 0, base + 804)
+            write_stack_arg(rsp, 1, base + 808)
+            assert call_vtbl_dw(mut st, tl, 64, Win64Args.from_regs_xmm(tl, 0, 0, base + 800, rsp, 0, f32_u64(2.0), f32_u64(10.0), 0)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 804) == 1
+            assert call_vtbl_dw(mut st, tl, 64, Win64Args.from_regs_xmm(tl, 0, 0, base + 800, rsp, 0, f32_u64(950.0), f32_u64(10.0), 0)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 804) == 0
+
+            // HitTestTextPosition pos 0 vs pos 1 trailing -> x1 > x0.
+            write_stack_arg(rsp, 0, base + 864)
+            write_stack_arg(rsp, 1, base + 872)
+            assert call_vtbl_dw(mut st, tl, 65, Win64Args.from_host_call(tl, 0, 0, base + 860, rsp)).rax == 0
+            let x0 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 860))
+            assert call_vtbl_dw(mut st, tl, 65, Win64Args.from_host_call(tl, 1, 1, base + 860, rsp)).rax == 0
+            let x1 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 860))
+            assert x1 > x0
+
+            // HitTestTextRange over "Hello".
+            write_stack_arg(rsp, 0, f32_u64(0.0))
+            write_stack_arg(rsp, 1, base + 920)
+            write_stack_arg(rsp, 2, 4)
+            write_stack_arg(rsp, 3, base + 912)
+            assert call_vtbl_dw(mut st, tl, 66, Win64Args.from_regs_xmm(tl, 0, 5, 0, rsp, 0, 0, 0, f32_u64(0.0))).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 912) >= 1
+
+            // Per-range setters/getters (size, weight, style, family, underline, strikethrough).
+            let rng = pack_range(6, 9)
+            write_wstr(base + 1100, "Arial")
+            assert call_vtbl_dw(mut st, tl, 31, Win64Args.from_host_call(tl, base + 1100, rng, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 32, Win64Args.from_host_call(tl, 700, rng, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 33, Win64Args.from_host_call(tl, DWRITE_FONT_STYLE_ITALIC.to_u64(), rng, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 35, Win64Args.from_regs_xmm(tl, 0, rng, 0, 0, 0, f32_u64(28.0), 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 36, Win64Args.from_host_call(tl, 1, rng, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, tl, 37, Win64Args.from_host_call(tl, 1, rng, 0, 0)).rax == 0
+
+            assert call_vtbl_dw(mut st, tl, 47, Win64Args.from_host_call(tl, 7, base + 1152, base + 1160, 0)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 1152) == 700
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 1160) == 6
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 1164) == 9
+            assert call_vtbl_dw(mut st, tl, 48, Win64Args.from_host_call(tl, 7, base + 1152, base + 1160, 0)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(base + 1152) == DWRITE_FONT_STYLE_ITALIC
+            assert call_vtbl_dw(mut st, tl, 50, Win64Args.from_host_call(tl, 7, base + 1152, base + 1160, 0)).rax == 0
+            assert approx(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 1152)), 28.0, 0.01)
+            assert call_vtbl_dw(mut st, tl, 46, Win64Args.from_host_call(tl, 7, base + 1200, 32, rsp)).rax == 0
+            assert read_wstr(base + 1200) == "Arial"
+
+            // Draw via DwTestRenderer hook records glyph runs, underline, and strikethrough.
+            let ctx_va = base + 1400
+            port_guest_mem.GuestMemSys.zero(ctx_va, 64)
+            write_stack_arg(rsp, 0, f32_u64(0.0))
+            assert call_vtbl_dw(mut st, tl, 58, Win64Args.from_regs_xmm(tl, ctx_va, 0x1000, 0, rsp, 0, 0, 0, f32_u64(0.0))).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(ctx_va) >= 1
+            assert port_guest_mem.GuestMemSys.rd_u32(ctx_va + 4) >= 10
+            assert port_guest_mem.GuestMemSys.rd_u32(ctx_va + 8) >= 1
+            assert port_guest_mem.GuestMemSys.rd_u32(ctx_va + 12) >= 1
+            assert port_guest_mem.GuestMemSys.rd_u32(ctx_va + 16) >= 1
+
+            // Draw returns E_NOTIMPL when DWriteTextRendererHook is Unavailable.
+            provide { DWriteTextRendererHook.Unavailable } {
+                let r_unavail = call_vtbl_dw(mut st, tl, 58, Win64Args.from_regs_xmm(tl, ctx_va, 0x1000, 0, rsp, 0, 0, 0, f32_u64(0.0)))
+                assert r_unavail.rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+            }
+
+            rel_dw(mut st, tl)
+            rel_dw(mut st, fmt)
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}
+
+test "DirectWrite glyph outline hook and CoreGraphics alpha texture rasterization" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DWriteTextRendererHook.Unavailable,
+            DwTestGeoSink,
+            DWriteTextAnalysisHook.Unavailable,
+            DWriteCustomLoaderHook.Unavailable,
+        } {
+            let (base, len) = alloc_scratch(4)
+            defer free_scratch(base, len)
+            let rsp = base + 8192
+            let st = D2dState.new()
+            defer st.destroy()
+
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+            let (coll, fam, font, face) = open_family_face(mut st, fac, base + 64, rsp, "Arial")
+
+            port_guest_mem.GuestMemSys.wr_u32(base + 256, 0x0041u32)
+            assert call_vtbl_dw(mut st, face, 11, Win64Args.from_host_call(face, base + 256, 1, base + 260, 0)).rax == 0
+            let gid_a = port_guest_mem.GuestMemSys.rd_u16(base + 260)
+            assert gid_a != 0
+
+            // GetGlyphRunOutline for 'A' calls begin/add/end, never Close().
+            let sink_va = base + 300
+            port_guest_mem.GuestMemSys.zero(sink_va, 64)
+            write_stack_arg(rsp, 0, 0)       // glyphOffsets
+            write_stack_arg(rsp, 1, 1)       // glyphCount
+            write_stack_arg(rsp, 2, 0)       // isSideways
+            write_stack_arg(rsp, 3, 0)       // isRightToLeft
+            write_stack_arg(rsp, 4, sink_va) // geometrySink
+            assert call_vtbl_dw(
+                mut st,
+                face,
+                14,
+                Win64Args.from_regs_xmm(face, 0, base + 260, 0, rsp, 0, f32_u64(48.0), 0, 0),
+            ).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(sink_va) >= 2
+            assert port_guest_mem.GuestMemSys.rd_u32(sink_va + 4) + port_guest_mem.GuestMemSys.rd_u32(sink_va + 8) > 0
+            assert port_guest_mem.GuestMemSys.rd_u32(sink_va + 12) == port_guest_mem.GuestMemSys.rd_u32(sink_va)
+            assert port_guest_mem.GuestMemSys.rd_u32(sink_va + 16) == 0
+
+            provide { DWriteGeometrySinkHook.Unavailable } {
+                let ru = call_vtbl_dw(
+                    mut st,
+                    face,
+                    14,
+                    Win64Args.from_regs_xmm(face, 0, base + 260, 0, rsp, 0, f32_u64(48.0), 0, 0),
+                )
+                assert ru.rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+            }
+
+            // Build DWRITE_GLYPH_RUN (48 B) for 'A' at 32 px.
+            let run_va = base + 400
+            port_guest_mem.GuestMemSys.zero(run_va, 48)
+            port_guest_mem.GuestMemSys.wr_u64(run_va, face)
+            port_guest_mem.GuestMemSys.wr_u32(run_va + 8, std.f32.to_bits(32.0))
+            port_guest_mem.GuestMemSys.wr_u32(run_va + 12, 1)
+            port_guest_mem.GuestMemSys.wr_u64(run_va + 16, base + 260)
+
+            // Aliased 1x1 texture.
+            write_stack_arg(rsp, 0, DWRITE_RENDERING_MODE_ALIASED.to_u64())
+            write_stack_arg(rsp, 1, DWRITE_MEASURING_MODE_NATURAL.to_u64())
+            write_stack_arg(rsp, 2, f32_u64(0.0))
+            write_stack_arg(rsp, 3, f32_u64(0.0))
+            write_stack_arg(rsp, 4, base + 464)
+            assert call_vtbl_dw(
+                mut st,
+                fac,
+                23,
+                Win64Args.from_regs_xmm(fac, run_va, 0, 0, rsp, 0, 0, f32_u64(1.0), 0),
+            ).rax == 0
+            let gra1 = port_guest_mem.GuestMemSys.rd_u64(base + 464)
+            let rect_va = base + 480
+            assert call_vtbl_dw(mut st, gra1, 3, Win64Args.from_host_call(gra1, DWRITE_TEXTURE_ALIASED_1X1.to_u64(), rect_va, 0, 0)).rax == 0
+            let w1 = port_guest_mem.GuestMemSys.rd_u32(rect_va + 8).cast_signed() - port_guest_mem.GuestMemSys.rd_u32(rect_va).cast_signed()
+            let h1 = port_guest_mem.GuestMemSys.rd_u32(rect_va + 12).cast_signed() - port_guest_mem.GuestMemSys.rd_u32(rect_va + 4).cast_signed()
+            assert w1 > 0 && h1 > 0
+            let tex_va = base + 1024
+            let sz1 = (w1 * h1).to_u64()
+            assert sz1 <= 4096
+            write_stack_arg(rsp, 0, sz1)
+            assert call_vtbl_dw(mut st, gra1, 4, Win64Args.from_host_call(gra1, DWRITE_TEXTURE_ALIASED_1X1.to_u64(), rect_va, tex_va, rsp)).rax == 0
+            let .Some(px1) = guest_rd_bytes(tex_va, sz1) else { assert false; return }
+            let ones: u64 = 0
+            for i in 0u64..px1.len() {
+                assert px1[i] == 0u8 || px1[i] == 255u8
+                if px1[i] == 255u8 { ones += 1 }
+            }
+            assert ones > 0
+            rel_dw(mut st, gra1)
+
+            // ClearType 3x1 texture via Factory::CreateGlyphRunAnalysis (NATURAL).
+            write_stack_arg(rsp, 0, DWRITE_RENDERING_MODE_NATURAL.to_u64())
+            write_stack_arg(rsp, 1, DWRITE_MEASURING_MODE_NATURAL.to_u64())
+            write_stack_arg(rsp, 2, f32_u64(0.0))
+            write_stack_arg(rsp, 3, f32_u64(0.0))
+            write_stack_arg(rsp, 4, base + 464)
+            assert call_vtbl_dw(
+                mut st,
+                fac,
+                23,
+                Win64Args.from_regs_xmm(fac, run_va, 0, 0, rsp, 0, 0, f32_u64(1.0), 0),
+            ).rax == 0
+            let gra3 = port_guest_mem.GuestMemSys.rd_u64(base + 464)
+            assert call_vtbl_dw(mut st, gra3, 3, Win64Args.from_host_call(gra3, DWRITE_TEXTURE_CLEARTYPE_3X1.to_u64(), rect_va, 0, 0)).rax == 0
+            let w3 = port_guest_mem.GuestMemSys.rd_u32(rect_va + 8).cast_signed() - port_guest_mem.GuestMemSys.rd_u32(rect_va).cast_signed()
+            let h3 = port_guest_mem.GuestMemSys.rd_u32(rect_va + 12).cast_signed() - port_guest_mem.GuestMemSys.rd_u32(rect_va + 4).cast_signed()
+            assert w3 > 0 && h3 > 0
+            let sz3 = (w3 * h3 * 3).to_u64()
+            assert sz3 <= 6144
+            write_stack_arg(rsp, 0, sz3)
+            assert call_vtbl_dw(mut st, gra3, 4, Win64Args.from_host_call(gra3, DWRITE_TEXTURE_CLEARTYPE_3X1.to_u64(), rect_va, tex_va, rsp)).rax == 0
+            let .Some(px3) = guest_rd_bytes(tex_va, sz3) else { assert false; return }
+            let nz3: u64 = 0
+            for i in 0u64..px3.len() {
+                if px3[i] > 0u8 { nz3 += 1 }
+            }
+            assert nz3 > 0
+
+            // GetAlphaBlendParams.
+            write_stack_arg(rsp, 0, base + 520)
+            assert call_vtbl_dw(mut st, gra3, 5, Win64Args.from_host_call(gra3, 0, base + 512, base + 516, rsp)).rax == 0
+            assert std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 512)) > 0.0
+
+            rel_dw(mut st, gra3)
+            rel_dw(mut st, face)
+            rel_dw(mut st, font)
+            rel_dw(mut st, fam)
+            rel_dw(mut st, coll)
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}
+
+test "DirectWrite TextAnalyzer script, bidi, breakpoints, and glyph shaping" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DWriteTextRendererHook.Unavailable,
+            DWriteGeometrySinkHook.Unavailable,
+            DwTestAnalysisHook,
+            DWriteCustomLoaderHook.Unavailable,
+        } {
+            let (base, len) = alloc_scratch(2)
+            defer free_scratch(base, len)
+            let rsp = base + 4096
+            let st = D2dState.new()
+            defer st.destroy()
+
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+            let (coll, fam, font, face) = open_family_face(mut st, fac, base + 64, rsp, "Arial")
+            assert call_vtbl_dw(mut st, fac, 21, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax == 0
+            let ta = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+
+            // AnalyzeScript: Latin + Cyrillic + CJK -> >= 3 runs.
+            let src = base + 512
+            let sink = base + 768
+            port_guest_mem.GuestMemSys.zero(sink, 128)
+            let mix_units: [u16; 3] = [0x0041u16, 0x0410u16, 0x4E2Du16]
+            port_guest_mem.GuestMemSys.wr_u32(src, 3)
+            port_guest_mem.GuestMemSys.wr_u32(src + 4, 0)
+            for i in 0u64..3 { port_guest_mem.GuestMemSys.wr_u16(src + 8 + i * 2, mix_units[i]) }
+            write_stack_arg(rsp, 0, sink)
+            assert call_vtbl_dw(mut st, ta, 3, Win64Args.from_host_call(ta, src, 0, 3, rsp)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(sink) >= 3
+
+            // AnalyzeBidi: Latin + Hebrew -> levels 0 and 1.
+            port_guest_mem.GuestMemSys.zero(sink, 128)
+            let bidi_units: [u16; 2] = [0x0041u16, 0x05D0u16]
+            port_guest_mem.GuestMemSys.wr_u32(src, 2)
+            for i in 0u64..2 { port_guest_mem.GuestMemSys.wr_u16(src + 8 + i * 2, bidi_units[i]) }
+            assert call_vtbl_dw(mut st, ta, 4, Win64Args.from_host_call(ta, src, 0, 2, rsp)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u32(sink + 8) == 1
+            assert port_guest_mem.GuestMemSys.rd_u32(sink + 12) == 1
+
+            // AnalyzeLineBreakpoints: "a b\nc".
+            port_guest_mem.GuestMemSys.zero(sink, 128)
+            let bp_units: [u16; 5] = [0x0061u16, 0x0020u16, 0x0062u16, 0x000Au16, 0x0063u16]
+            port_guest_mem.GuestMemSys.wr_u32(src, 5)
+            for i in 0u64..5 { port_guest_mem.GuestMemSys.wr_u16(src + 8 + i * 2, bp_units[i]) }
+            assert call_vtbl_dw(mut st, ta, 6, Win64Args.from_host_call(ta, src, 0, 5, rsp)).rax == 0
+            let .Some(bps) = guest_rd_bytes(sink + 64, 5) else { assert false; return }
+            assert ((bps[1] >> 2) & 0x03u8) == 1u8 // CAN_BREAK after ' '
+            assert ((bps[3] >> 2) & 0x03u8) == 3u8 // MUST_BREAK after '\n'
+
+            // GetGlyphs, GetGlyphPlacements, GetGdiCompatibleGlyphPlacements for "iW".
+            let txt_va = base + 1024
+            port_guest_mem.GuestMemSys.wr_u16(txt_va, 0x0069u16)
+            port_guest_mem.GuestMemSys.wr_u16(txt_va + 2, 0x0057u16)
+            let cmap = base + 1040
+            let tprops = base + 1056
+            let gids = base + 1072
+            let gprops = base + 1088
+            let actual = base + 1104
+            let adv = base + 1120
+            let off = base + 1136
+            write_stack_arg(rsp, 0, 0)      // arg4 isSideways
+            write_stack_arg(rsp, 1, 0)      // arg5 isRtl
+            write_stack_arg(rsp, 2, 0)      // arg6 script
+            write_stack_arg(rsp, 3, 0)      // arg7 locale
+            write_stack_arg(rsp, 4, 0)      // arg8 numSub
+            write_stack_arg(rsp, 5, 0)      // arg9 feats
+            write_stack_arg(rsp, 6, 0)      // arg10 featLens
+            write_stack_arg(rsp, 7, 0)      // arg11 featRuns
+            write_stack_arg(rsp, 8, 8)      // arg12 maxGlyphs
+            write_stack_arg(rsp, 9, cmap)   // arg13
+            write_stack_arg(rsp, 10, tprops)
+            write_stack_arg(rsp, 11, gids)
+            write_stack_arg(rsp, 12, gprops)
+            write_stack_arg(rsp, 13, actual)
+            assert call_vtbl_dw(mut st, ta, 7, Win64Args.from_host_call(ta, txt_va, 2, face, rsp)).rax == 0
+            let ng = port_guest_mem.GuestMemSys.rd_u32(actual)
+            assert ng == 2
+
+            write_stack_arg(rsp, 0, 2)             // arg4 textLen
+            write_stack_arg(rsp, 1, gids)          // arg5
+            write_stack_arg(rsp, 2, gprops)        // arg6
+            write_stack_arg(rsp, 3, ng.to_u64())   // arg7 glyphCount
+            write_stack_arg(rsp, 4, face)          // arg8
+            write_stack_arg(rsp, 5, f32_u64(24.0)) // arg9 emSize
+            for k in 6u64..13 { write_stack_arg(rsp, k, 0) }
+            write_stack_arg(rsp, 13, adv)          // arg17
+            write_stack_arg(rsp, 14, off)          // arg18
+            assert call_vtbl_dw(mut st, ta, 8, Win64Args.from_host_call(ta, txt_va, cmap, tprops, rsp)).rax == 0
+            let ai = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(adv))
+            let aw = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(adv + 4))
+            assert aw > ai && ai > 0.0
+
+            // GDI-compatible placements snap to integer px.
+            write_stack_arg(rsp, 6, f32_u64(1.0)) // arg10 ppd
+            for k in 7u64..16 { write_stack_arg(rsp, k, 0) }
+            write_stack_arg(rsp, 16, adv)         // arg20
+            write_stack_arg(rsp, 17, off)         // arg21
+            assert call_vtbl_dw(mut st, ta, 9, Win64Args.from_host_call(ta, txt_va, cmap, tprops, rsp)).rax == 0
+            let gi = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(adv))
+            assert approx(gi, std.f32.round(gi), 0.001)
+
+            rel_dw(mut st, ta)
+            rel_dw(mut st, face)
+            rel_dw(mut st, font)
+            rel_dw(mut st, fam)
+            rel_dw(mut st, coll)
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}
+
+test "DirectWrite auxiliary factory objects, FontSetBuilder, and font loaders" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DWriteAppleFfi } {
+        provide {
+            DWriteFontBackend.Apple,
+            DWriteTextRendererHook.Unavailable,
+            DWriteGeometrySinkHook.Unavailable,
+            DWriteTextAnalysisHook.Unavailable,
+            DwTestCustomLoader,
+        } {
+            let (base, len) = alloc_scratch(2)
+            defer free_scratch(base, len)
+            let rsp = base + 4096
+            assert (try std.sys.Fs.make_dir_all("/drive_c/Fonts")).is_ok()
+            assert (try std.sys.Fs.write("/drive_c/Fonts/dummy.ttf", [0u8, 1u8, 0u8, 0u8])).is_ok()
+            let .Ok(vfs) = (try win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\", .None))) else {
+                assert false
+                return
+            }
+            let st = D2dState.with_vfs(move vfs)
+            defer st.destroy()
+
+            let fac = make_dw_factory(mut st, base, IID_IDWRITE_FACTORY7)
+
+            // Typography add/count/get.
+            assert call_vtbl_dw(mut st, fac, 16, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax == 0
+            let typo = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            let liga = dwrite_make_opentype_tag('l', 'i', 'g', 'a').to_u64() | (1u64 << 32)
+            assert call_vtbl_dw(mut st, typo, 3, Win64Args.from_host_call(typo, liga, 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, typo, 4, Win64Args.from_host_call(typo, 0, 0, 0, 0)).rax == 1
+            assert call_vtbl_dw(mut st, typo, 5, Win64Args.from_host_call(typo, 0, base + 40, 0, 0)).rax == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(base + 40) == liga
+            rel_dw(mut st, typo)
+
+            // NumberSubstitution and RenderingParams (default + custom).
+            write_stack_arg(rsp, 0, base + 32)
+            assert call_vtbl_dw(mut st, fac, 22, Win64Args.from_host_call(fac, 2, 0, 0, rsp)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 32))
+            assert call_vtbl_dw(mut st, fac, 10, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax == 0
+            let rp0 = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            assert std.f32.from_bits(call_vtbl_dw(mut st, rp0, 3, Win64Args.from_host_call(rp0, 0, 0, 0, 0)).xmm0.to_u32()) > 1.0
+            rel_dw(mut st, rp0)
+
+            // Ellipsis trimming sign + GDI-compatible text layout.
+            write_wstr(base + 64, "Arial")
+            write_wstr(base + 96, "en-us")
+            write_stack_arg(rsp, 0, 0)
+            write_stack_arg(rsp, 1, 5)
+            write_stack_arg(rsp, 2, f32_u64(16.0))
+            write_stack_arg(rsp, 3, base + 96)
+            write_stack_arg(rsp, 4, base + 32)
+            assert call_vtbl_dw(mut st, fac, 15, Win64Args.from_host_call(fac, base + 64, 0, 400, rsp)).rax == 0
+            let fmt = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            assert call_vtbl_dw(mut st, fac, 20, Win64Args.from_host_call(fac, fmt, base + 40, 0, 0)).rax == 0
+            let sign = port_guest_mem.GuestMemSys.rd_u64(base + 40)
+            assert call_vtbl_dw(mut st, sign, 4, Win64Args.from_host_call(sign, base + 128, 0, 0, 0)).rax == 0
+            assert std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(base + 128)) > 0.0
+            write_wstr(base + 160, "Hi")
+            write_stack_arg(rsp, 0, f32_u64(200.0))
+            write_stack_arg(rsp, 1, f32_u64(50.0))
+            write_stack_arg(rsp, 2, f32_u64(1.0))
+            write_stack_arg(rsp, 3, 0)
+            write_stack_arg(rsp, 4, 1)
+            write_stack_arg(rsp, 5, base + 48)
+            assert call_vtbl_dw(mut st, fac, 19, Win64Args.from_host_call(fac, base + 160, 2, fmt, rsp)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 48))
+            rel_dw(mut st, sign)
+            rel_dw(mut st, fmt)
+
+            // GetSystemFontSet + CreateFontSetBuilder{,1,2} + CreateFontCollectionFromFontSet.
+            assert call_vtbl_dw(mut st, fac, 35, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax == 0
+            let fset = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            assert call_vtbl_dw(mut st, fset, 3, Win64Args.from_host_call(fset, 0, 0, 0, 0)).rax > 0
+            assert call_vtbl_dw(mut st, fac, 36, Win64Args.from_host_call(fac, base + 40, 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, fac, 43, Win64Args.from_host_call(fac, base + 48, 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, fac, 53, Win64Args.from_host_call(fac, base + 56, 0, 0, 0)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 48))
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 56))
+            let bld = port_guest_mem.GuestMemSys.rd_u64(base + 40)
+            assert call_vtbl_dw(mut st, bld, 5, Win64Args.from_host_call(bld, fset, 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, bld, 6, Win64Args.from_host_call(bld, base + 48, 0, 0, 0)).rax == 0
+            let built_set = port_guest_mem.GuestMemSys.rd_u64(base + 48)
+            assert call_vtbl_dw(mut st, fac, 37, Win64Args.from_host_call(fac, built_set, base + 56, 0, 0)).rax == 0
+            let built_coll = port_guest_mem.GuestMemSys.rd_u64(base + 56)
+            assert call_vtbl_dw(mut st, built_coll, 3, Win64Args.from_host_call(built_coll, 0, 0, 0, 0)).rax > 0
+            rel_dw(mut st, built_coll)
+            rel_dw(mut st, built_set)
+            rel_dw(mut st, bld)
+            rel_dw(mut st, fset)
+
+            // In-memory loader + register/duplicate/unregister + custom loader + MemFs font file.
+            assert call_vtbl_dw(mut st, fac, 44, Win64Args.from_host_call(fac, base + 32, 0, 0, 0)).rax == 0
+            let inmem = port_guest_mem.GuestMemSys.rd_u64(base + 32)
+            assert call_vtbl_dw(mut st, fac, 13, Win64Args.from_host_call(fac, inmem, 0, 0, 0)).rax == 0
+            assert call_vtbl_dw(mut st, fac, 13, Win64Args.from_host_call(fac, inmem, 0, 0, 0)).rax
+                == hr_to_rax(DWRITE_E_ALREADYREGISTERED)
+            assert guest_wr_bytes(base + 256, [0u8, 1u8, 0u8, 0u8])
+            write_stack_arg(rsp, 0, 0)
+            write_stack_arg(rsp, 1, base + 40)
+            assert call_vtbl_dw(mut st, inmem, 4, Win64Args.from_host_call(inmem, fac, base + 256, 4, rsp)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 40))
+            assert call_vtbl_dw(mut st, fac, 14, Win64Args.from_host_call(fac, inmem, 0, 0, 0)).rax == 0
+            rel_dw(mut st, inmem)
+
+            let ldr_va = base + 300
+            port_guest_mem.GuestMemSys.wr_u32(ldr_va, 4)
+            port_guest_mem.GuestMemSys.wr_u64(ldr_va + 8, base + 256)
+            write_stack_arg(rsp, 0, base + 40)
+            assert call_vtbl_dw(mut st, fac, 8, Win64Args.from_host_call(fac, base + 256, 4, ldr_va, rsp)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 40))
+
+            write_wstr(base + 350, "C:\\Fonts\\dummy.ttf")
+            assert call_vtbl_dw(mut st, fac, 7, Win64Args.from_host_call(fac, base + 350, 0, base + 40, 0)).rax == 0
+            rel_dw(mut st, port_guest_mem.GuestMemSys.rd_u64(base + 40))
+            write_wstr(base + 350, "C:\\Fonts\\missing.ttf")
+            assert call_vtbl_dw(mut st, fac, 7, Win64Args.from_host_call(fac, base + 350, 0, base + 40, 0)).rax
+                == hr_to_rax(DWRITE_E_FILENOTFOUND)
+
+            // AnalyzeContainerType (wOFF / wOF2).
+            assert guest_wr_bytes(base + 500, ['w', 'O', 'F', 'F'])
+            assert call_vtbl_dw(mut st, fac, 46, Win64Args.from_host_call(fac, base + 500, 4, 0, 0)).rax
+                == DWRITE_CONTAINER_TYPE_WOFF.to_u64()
+            assert guest_wr_bytes(base + 500, ['w', 'O', 'F', '2'])
+            assert call_vtbl_dw(mut st, fac, 46, Win64Args.from_host_call(fac, base + 500, 4, 0, 0)).rax
+                == DWRITE_CONTAINER_TYPE_WOFF2.to_u64()
+
+            rel_dw(mut st, fac)
+            assert st.live_object_count() == 0
+            assert st.heap_live_blocks() == 0
+        }
+    }
+}

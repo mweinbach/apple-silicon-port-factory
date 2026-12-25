@@ -1,0 +1,1261 @@
+/// DirectWrite font discovery, Windows-to-Apple family alias resolution, and COM
+/// implementations for `IDWriteFontCollection{,1..3}`, `IDWriteFontList`,
+/// `IDWriteFontFamily`, `IDWriteFont`, `IDWriteFontFace`, `IDWriteFontFile`,
+/// `IDWriteLocalFontFileLoader`, `IDWriteInMemoryFontFileLoader`,
+/// `IDWriteFontFileStream`, `IDWriteFontFaceReference`, `IDWriteFontSet`,
+/// `IDWriteFontSetBuilder{,1,2}`, and `IDWriteLocalizedStrings`.
+namespace win32_d2d
+
+priv const DW_DEFAULT_LOCALE: str = "en-US"
+priv const DW_NOT_FOUND_INDEX: u32 = 0xFFFF_FFFF
+
+// ---------------------------------------------------------------------------
+// Shared string, alias, and font-record resolution helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lb)
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+/// Ordered candidate Apple family names for common Windows font family names.
+priv fn windows_family_alias_candidates(lower: str) -> Vec<str> {
+    if lower == "segoe ui" || lower == "segoe ui variable" || lower == "segoe ui semibold"
+        || lower == "segoe ui light" || lower == "ms shell dlg" || lower == "ms shell dlg 2"
+        || lower == "sans" || lower == "sans-serif" || lower == "system" || lower == "default"
+        || lower == "calibri" || lower == "tahoma" || lower == "aptos" || lower == ""
+    {
+        return ["sf pro", "helvetica neue", "helvetica", "arial", "geneva"]
+    }
+    if lower == "arial" || lower == "arial unicode ms" {
+        return ["arial", "helvetica", "helvetica neue", "sf pro"]
+    }
+    if lower == "consolas" || lower == "cascadia mono" || lower == "cascadia code"
+        || lower == "monospace" || lower == "lucida console" || lower == "courier new"
+        || lower == "courier"
+    {
+        return ["consolas", "menlo", "courier new", "monaco", "courier", "sf mono"]
+    }
+    if lower == "times new roman" || lower == "times" || lower == "serif"
+        || lower == "cambria" || lower == "georgia"
+    {
+        return ["times new roman", "times", "new york", "georgia"]
+    }
+    if lower == "verdana" {
+        return ["verdana", "geneva", "helvetica", "arial"]
+    }
+    if lower == "comic sans ms" {
+        return ["comic sans ms", "chalkboard se", "marker felt"]
+    }
+    if lower == "impact" {
+        return ["impact", "arial black", "helvetica neue"]
+    }
+    if lower == "trebuchet ms" {
+        return ["trebuchet ms", "gill sans", "helvetica neue"]
+    }
+    Vec.new()
+}
+
+priv fn is_monospace_alias(lower: str) -> bool {
+    lower == "consolas" || lower == "cascadia mono" || lower == "cascadia code"
+        || lower == "monospace" || lower == "lucida console" || lower == "courier new"
+        || lower == "courier" || lower == "menlo" || lower == "monaco" || lower == "sf mono"
+}
+
+/// Resolve a Windows family name to a real family name for CoreText calls when
+/// not going through a specific collection.
+priv fn resolve_alias_family_name(name: str) -> (str, bool, bool) {
+    let lower = ascii_lower_str(name.trim())
+    let mono = is_monospace_alias(lower)
+    if lower.is_empty() || lower == "segoe ui" || lower == "segoe ui variable"
+        || lower == "ms shell dlg" || lower == "ms shell dlg 2"
+        || lower == "sans" || lower == "sans-serif" || lower == "system" || lower == "sf pro"
+    {
+        return ("SF Pro", true, false)
+    }
+    if lower == "consolas" || lower == "cascadia mono" || lower == "cascadia code"
+        || lower == "lucida console" || lower == "monospace"
+    {
+        return ("Menlo", false, true)
+    }
+    if lower == "calibri" || lower == "tahoma" || lower == "aptos" {
+        return ("Helvetica Neue", false, false)
+    }
+    if lower == "cambria" {
+        return ("Times New Roman", false, false)
+    }
+    if lower == "serif" {
+        return ("Times", false, false)
+    }
+    (name.clone(), false, mono)
+}
+
+priv fn build_system_font_collection_data(
+    family_model: u32,
+) -> DWriteFontCollectionData needs { DWriteFontBackend } {
+    let live = DWriteFontBackend.is_live()
+    let raw_names = DWriteFontBackend.enum_families()
+    let families: Vec<DWriteFamilyEntry> = Vec.new()
+    if raw_names.is_empty() {
+        for i in 0u64..SYSTEM_FONT_FAMILY_COUNT {
+            let nm = SYSTEM_FONT_FAMILIES[i].clone()
+            families.push(DWriteFamilyEntry {
+                is_system_ui: i == 0 && live
+                name: move nm
+                faces: Vec.new()
+                faces_loaded: false
+            })
+        }
+    } else {
+        for i in 0u64..raw_names.len() {
+            let nm = raw_names[i].clone()
+            let is_ui = win32_rt_base.ascii_eq_ignore_case(nm, "SF Pro")
+            families.push(DWriteFamilyEntry {
+                name: move nm
+                is_system_ui: is_ui
+                faces: Vec.new()
+                faces_loaded: false
+            })
+        }
+    }
+    DWriteFontCollectionData {
+        reserved: 0
+        families: move families
+        family_model
+        is_apple_backed: live
+    }
+}
+
+priv fn collection_find_family_index(fc: DWriteFontCollectionData, query: str) -> Option<u32> {
+    let trimmed = query.trim()
+    for i in 0u64..fc.families.len() {
+        if win32_rt_base.ascii_eq_ignore_case(fc.families[i].name, trimmed) {
+            return .Some(i.to_u32())
+        }
+    }
+    let lower = ascii_lower_str(trimmed)
+    let cands = windows_family_alias_candidates(lower)
+    for c in 0u64..cands.len() {
+        for i in 0u64..fc.families.len() {
+            if win32_rt_base.ascii_eq_ignore_case(fc.families[i].name, cands[c]) {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn score_font_match(rec: DWriteFontRecord, req_w: u32, req_s: u32, req_style: u32) -> i64 {
+    let rw = if req_w == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { req_w }
+    let rs = if req_s == 0 { DWRITE_FONT_STRETCH_NORMAL } else { req_s }
+    let fw = if rec.weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { rec.weight }
+    let fs = if rec.stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { rec.stretch }
+    let ds = (fs.to_i64() - rs.to_i64()) * 10
+    let dy = ((if rec.style != 0 { 1i64 } else { 0i64 }) - (if req_style != 0 { 1i64 } else { 0i64 })) * 7
+    let dw = ((fw.to_i64() - rw.to_i64()) * 5) / 100
+    ds * ds + dy * dy + dw * dw
+}
+
+priv fn ensure_family_faces_loaded(
+    mut st: D2dState,
+    coll_va: u64,
+    family_index: u32,
+) -> Vec<DWriteFontRecord> needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(ch) = com_resolve_kind(st, coll_va, .DWriteFontCollection) else {
+        return Vec.new()
+    }
+    let idx = family_index.to_u64()
+    let info_opt: Option<(str, bool, bool, Vec<DWriteFontRecord>)> = match st.slots[ch.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => {
+                if idx >= fc.families.len() {
+                    .None
+                } else if fc.families[idx].faces_loaded {
+                    let cloned: Vec<DWriteFontRecord> = Vec.with_capacity(fc.families[idx].faces.len())
+                    for i in 0u64..fc.families[idx].faces.len() {
+                        cloned.push(clone_font_record(fc.families[idx].faces[i]))
+                    }
+                    .Some((fc.families[idx].name.clone(), fc.families[idx].is_system_ui, true, move cloned))
+                } else {
+                    .Some((fc.families[idx].name.clone(), fc.families[idx].is_system_ui, false, Vec.new()))
+                }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((fam_name, is_ui, loaded, existing)) = move info_opt else {
+        return Vec.new()
+    }
+    if loaded {
+        return move existing
+    }
+    let fetched = DWriteFontBackend.enum_family_faces(fam_name.clone(), is_ui)
+    if fetched.is_empty() {
+        fetched.push(DWriteFontRecord {
+            family_name: fam_name.clone()
+            face_name: "Regular"
+            weight: DWRITE_FONT_WEIGHT_NORMAL
+            is_system_ui: is_ui
+        })
+        fetched.push(DWriteFontRecord {
+            family_name: fam_name.clone()
+            face_name: "Bold"
+            weight: DWRITE_FONT_WEIGHT_BOLD
+            is_system_ui: is_ui
+        })
+    }
+    let ret: Vec<DWriteFontRecord> = Vec.with_capacity(fetched.len())
+    for i in 0u64..fetched.len() {
+        ret.push(clone_font_record(fetched[i]))
+    }
+    if com_take(mut st, ch) is .Some(entry) {
+        if move entry.payload is .DWriteFontCollection(fc) {
+            let next = move fc
+            if idx < next.families.len() {
+                next.families[idx].faces = move fetched
+                next.families[idx].faces_loaded = true
+            }
+            entry.payload = .DWriteFontCollection(move next)
+            com_put(mut st, ch, move entry)
+        }
+    }
+    move ret
+}
+
+priv fn resolve_font_record_for_format(
+    st: D2dState,
+    coll_va: u64,
+    family_name: str,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+) -> DWriteFontRecord needs { port_guest_mem.GuestMemSys } {
+    if coll_va != 0 {
+        if com_resolve_kind(st, coll_va, .DWriteFontCollection) is .Some(ch) {
+            if st.slots[ch.index.to_u64()].entry is .Some(e) && e.payload is .DWriteFontCollection(fc) {
+                if collection_find_family_index(fc, family_name) is .Some(idx) {
+                    let fam = fc.families[idx.to_u64()]
+                    if fam.faces_loaded && !fam.faces.is_empty() {
+                        let best_i: u64 = 0
+                        let best_s = score_font_match(fam.faces[0], weight, stretch, style)
+                        for i in 1u64..fam.faces.len() {
+                            let s = score_font_match(fam.faces[i], weight, stretch, style)
+                            if s < best_s {
+                                best_s = s
+                                best_i = i
+                            }
+                        }
+                        return clone_font_record(fam.faces[best_i])
+                    }
+                    let lower = ascii_lower_str(fam.name)
+                    return DWriteFontRecord {
+                        family_name: fam.name.clone()
+                        weight: if weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { weight }
+                        stretch: if stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { stretch }
+                        style
+                        is_system_ui: fam.is_system_ui
+                        is_fixed_pitch: is_monospace_alias(lower)
+                    }
+                }
+            }
+        }
+    }
+    let (mapped, is_ui, is_mono) = resolve_alias_family_name(family_name)
+    DWriteFontRecord {
+        family_name: move mapped
+        weight: if weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { weight }
+        stretch: if stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { stretch }
+        style
+        is_system_ui: is_ui
+        is_fixed_pitch: is_mono
+    }
+}
+
+priv fn read_font_record_from_font_va(st: D2dState, font_va: u64) -> Option<DWriteFontRecord> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, font_va, .DWriteFont)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFont(f) => {
+                if f.has_record {
+                    return .Some(clone_font_record(f.record))
+                }
+                let w = if f.font_index == 1 { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL }
+                .Some(DWriteFontRecord { family_name: "Sans", weight: w })
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn read_font_record_from_face_va(st: D2dState, face_va: u64) -> Option<DWriteFontRecord> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, face_va, .DWriteFontFace)?
+    let (has_rec, rec, font_va, idx) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontFace(ff) => (ff.has_record, clone_font_record(ff.record), ff.font_va, ff.font_index)
+            _ => return .None
+        }
+        .None => return .None
+    }
+    if has_rec {
+        return .Some(move rec)
+    }
+    if font_va != 0 {
+        if read_font_record_from_font_va(st, font_va) is .Some(fr) {
+            return .Some(move fr)
+        }
+    }
+    let w = if idx == 1 { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL }
+    .Some(DWriteFontRecord { family_name: "Sans", weight: w })
+}
+
+priv fn write_font_metrics_to_guest(out_metrics_va: u64, m: DWriteFontMetrics) needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(out_metrics_va, 20) {
+        return
+    }
+    let _ = guest_wr_u16(out_metrics_va, m.design_units_per_em)
+    let _ = guest_wr_u16(out_metrics_va + 2, m.ascent)
+    let _ = guest_wr_u16(out_metrics_va + 4, m.descent)
+    let _ = guest_wr_u16(out_metrics_va + 6, m.line_gap.to_i32().cast_unsigned().to_u16())
+    let _ = guest_wr_u16(out_metrics_va + 8, m.cap_height)
+    let _ = guest_wr_u16(out_metrics_va + 10, m.x_height)
+    let _ = guest_wr_u16(out_metrics_va + 12, m.underline_position.to_i32().cast_unsigned().to_u16())
+    let _ = guest_wr_u16(out_metrics_va + 14, m.underline_thickness)
+    let _ = guest_wr_u16(out_metrics_va + 16, m.strikethrough_position.to_i32().cast_unsigned().to_u16())
+    let _ = guest_wr_u16(out_metrics_va + 18, m.strikethrough_thickness)
+}
+
+priv fn write_glyph_metrics_to_guest(out_va: u64, m: DWriteGlyphMetrics) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_i32(out_va, m.left_side_bearing)
+    let _ = guest_wr_u32(out_va + 4, m.advance_width)
+    let _ = guest_wr_i32(out_va + 8, m.right_side_bearing)
+    let _ = guest_wr_i32(out_va + 12, m.top_side_bearing)
+    let _ = guest_wr_u32(out_va + 16, m.advance_height)
+    let _ = guest_wr_i32(out_va + 20, m.bottom_side_bearing)
+    let _ = guest_wr_i32(out_va + 24, m.vertical_origin_y)
+}
+
+priv fn alloc_single_localized_string(
+    mut st: D2dState,
+    locale: str,
+    value: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let entries: Vec<LocalizedPair> = Vec.with_capacity(1)
+    entries.push(LocalizedPair { locale: locale.clone(), value: value.clone() })
+    com_alloc(mut st, .DWriteLocalizedStrings(DWriteLocalizedStringsData { entries }))
+}
+
+priv fn write_dwrite_wstr(addr: u64, size: u32, text: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf16_code_unit_len(text)
+    if size.to_u64() < units + 1 {
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    if addr == 0 {
+        return win32_abi_core.E_INVALIDARG
+    }
+    match (try win32_rt_base.write_wstr_u16(addr, size.to_u64(), text)) {
+        .Ok(_) => win32_abi_core.S_OK
+        .Err(win32_rt_base.StringError.InsufficientBuffer { .. }) => E_NOT_SUFFICIENT_BUFFER
+        .Err(_) => win32_abi_core.E_INVALIDARG
+    }
+}
+
+priv fn family_name_at(st: D2dState, coll_va: u64, family_index: u32) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let ch = com_resolve_kind(st, coll_va, .DWriteFontCollection)?
+    match st.slots[ch.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => {
+                let i = family_index.to_u64()
+                if i < fc.families.len() { .Some(fc.families[i].name.clone()) } else { .None }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteFontCollection{,1..3}
+// ---------------------------------------------------------------------------
+
+pub fn dw_font_coll_get_count(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontCollection) else { return 0 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => fc.families.len().to_u32()
+            _ => 0
+        }
+        .None => 0
+    }
+}
+
+pub fn dw_font_coll_get_family(
+    mut st: D2dState,
+    this_va: u64,
+    index: u32,
+    out_family_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_family_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_family_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontCollection) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let count: u64 = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => fc.families.len()
+            _ => 0
+        }
+        .None => 0
+    }
+    if index.to_u64() >= count {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(va) = com_alloc(
+        mut st,
+        .DWriteFontFamily(DWriteFontFamilyData { collection_va: this_va, family_index: index }),
+    ) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(out_family_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_coll_find_family_name(
+    st: D2dState,
+    this_va: u64,
+    name_va: u64,
+    out_index_va: u64,
+    out_exists_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_index_va == 0 || out_exists_va == 0 { return win32_abi_core.E_POINTER }
+    let _ = guest_wr_u32(out_index_va, DW_NOT_FOUND_INDEX)
+    let _ = guest_wr_i32(out_exists_va, win32_abi_core.FALSE)
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontCollection) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(name) = guest_rd_wstr(name_va, MAX_WSTR_UNITS) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .DWriteFontCollection(fc) {
+        if collection_find_family_index(fc, name) is .Some(idx) {
+            let _ = guest_wr_u32(out_index_va, idx)
+            let _ = guest_wr_i32(out_exists_va, win32_abi_core.TRUE)
+        }
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_coll_get_font_from_face(
+    mut st: D2dState,
+    this_va: u64,
+    face_va: u64,
+    out_font_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_font_va == 0 || !guest_wr_u64(out_font_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(ch) = com_resolve_kind(st, this_va, .DWriteFontCollection) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(rec) = read_font_record_from_face_va(st, face_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let fam_idx_opt: Option<u32> = match st.slots[ch.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => collection_find_family_index(fc, rec.family_name)
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(fam_idx) = fam_idx_opt else { return DWRITE_E_NOFONT }
+    let faces = ensure_family_faces_loaded(mut st, this_va, fam_idx)
+    if faces.is_empty() { return DWRITE_E_NOFONT }
+    let best_i: u64 = 0
+    let best_s = score_font_match(faces[0], rec.weight, rec.stretch, rec.style)
+    for i in 1u64..faces.len() {
+        let s = score_font_match(faces[i], rec.weight, rec.stretch, rec.style)
+        if s < best_s { best_s = s; best_i = i }
+    }
+    let .Some(fam_va) = com_alloc(
+        mut st,
+        .DWriteFontFamily(DWriteFontFamilyData { collection_va: this_va, family_index: fam_idx }),
+    ) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = com_add_ref(mut st, this_va)
+    let .Some(fva) = com_alloc(mut st, .DWriteFont(DWriteFontData {
+        family_va: fam_va
+        font_index: best_i.to_u32()
+        record: clone_font_record(faces[best_i])
+        has_record: true
+    })) else {
+        let _ = com_release(mut st, fam_va)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_font_va, fva)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_coll_get_font_set(
+    mut st: D2dState,
+    this_va: u64,
+    out_set_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_set_va == 0 || !guest_wr_u64(out_set_va, 0) { return win32_abi_core.E_POINTER }
+    let count = dw_font_coll_get_count(st, this_va).to_u64()
+    if com_resolve_kind(st, this_va, .DWriteFontCollection).is_none() {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let fonts: Vec<DWriteFontRecord> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        if family_name_at(st, this_va, i.to_u32()) is .Some(nm) {
+            fonts.push(DWriteFontRecord {
+                is_system_ui: win32_rt_base.ascii_eq_ignore_case(nm, "SF Pro")
+                family_name: move nm
+                face_name: "Regular"
+                weight: DWRITE_FONT_WEIGHT_NORMAL
+            })
+        }
+    }
+    let .Some(va) = com_alloc(mut st, .DWriteFontSet(DWriteFontSetData { fonts: move fonts })) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_set_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_coll_get_family_model(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontCollection) else {
+        return DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE
+    }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontCollection(fc) => fc.family_model
+            _ => DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE
+        }
+        .None => DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteFontList & IDWriteFontFamily
+// ---------------------------------------------------------------------------
+
+priv fn dw_font_list_get_collection(mut st: D2dState, this_va: u64, out_coll_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_coll_va == 0 || !guest_wr_u64(out_coll_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontList) else { return win32_abi_core.E_INVALIDARG }
+    let cva = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteFontList(fl) => fl.collection_va, _ => 0u64 }
+        .None => 0u64
+    }
+    if cva != 0 {
+        let _ = com_add_ref(mut st, cva)
+        let _ = guest_wr_u64(out_coll_va, cva)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_list_get_count(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontList) else { return 0 }
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteFontList(fl) => fl.fonts.len().to_u32(), _ => 0 }
+        .None => 0
+    }
+}
+
+priv fn dw_font_list_get_font(mut st: D2dState, this_va: u64, index: u32, out_font_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_font_va == 0 || !guest_wr_u64(out_font_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontList) else { return win32_abi_core.E_INVALIDARG }
+    let picked: Option<(u64, DWriteFontRecord)> = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontList(fl) => {
+                let i = index.to_u64()
+                if i < fl.fonts.len() { .Some((fl.family_va, clone_font_record(fl.fonts[i]))) } else { .None }
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some((fam_va, rec)) = move picked else { return win32_abi_core.E_INVALIDARG }
+    let .Some(va) = com_alloc(mut st, .DWriteFont(DWriteFontData {
+        family_va: fam_va
+        font_index: index
+        record: move rec
+        has_record: true
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    if fam_va != 0 { let _ = com_add_ref(mut st, fam_va) }
+    let _ = guest_wr_u64(out_font_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_family_get_collection(
+    mut st: D2dState,
+    this_va: u64,
+    out_coll_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_coll_va == 0 { return win32_abi_core.E_POINTER }
+    if !guest_wr_u64(out_coll_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontFamily) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let coll_va = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteFontFamily(ff) => ff.collection_va, _ => 0u64 }
+        .None => 0u64
+    }
+    let out_va = if coll_va != 0 {
+        let _ = com_add_ref(mut st, coll_va)
+        coll_va
+    } else {
+        let .Some(fresh) = com_alloc(mut st, .DWriteFontCollection(DWriteFontCollectionData {})) else {
+            return win32_abi_core.E_OUTOFMEMORY
+        }
+        fresh
+    }
+    let _ = guest_wr_u64(out_coll_va, out_va)
+    win32_abi_core.S_OK
+}
+
+priv fn read_family_ref(st: D2dState, this_va: u64) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys } {
+    let h = com_resolve_kind(st, this_va, .DWriteFontFamily)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontFamily(ff) => .Some((ff.collection_va, ff.family_index))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn dw_font_family_get_font_count_live(
+    mut st: D2dState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return 0 }
+    ensure_family_faces_loaded(mut st, cva, fidx).len().to_u32()
+}
+
+pub fn dw_font_family_get_font_count(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return 0 }
+    if com_resolve_kind(st, cva, .DWriteFontCollection) is .Some(ch) {
+        if st.slots[ch.index.to_u64()].entry is .Some(e) && e.payload is .DWriteFontCollection(fc) {
+            let i = fidx.to_u64()
+            if i < fc.families.len() && fc.families[i].faces_loaded {
+                return fc.families[i].faces.len().to_u32()
+            }
+        }
+    }
+    2
+}
+
+priv fn dw_font_family_get_font_live(
+    mut st: D2dState,
+    this_va: u64,
+    index: u32,
+    out_font_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_font_va == 0 || !guest_wr_u64(out_font_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let faces = ensure_family_faces_loaded(mut st, cva, fidx)
+    if index.to_u64() >= faces.len() { return win32_abi_core.E_INVALIDARG }
+    let .Some(va) = com_alloc(mut st, .DWriteFont(DWriteFontData {
+        family_va: this_va
+        font_index: index
+        record: clone_font_record(faces[index.to_u64()])
+        has_record: true
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(out_font_va, va)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_family_get_font(
+    mut st: D2dState,
+    this_va: u64,
+    index: u32,
+    out_font_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_family_get_font_live(mut st, this_va, index, out_font_va)
+    }
+}
+
+pub fn dw_font_family_get_names(
+    mut st: D2dState,
+    this_va: u64,
+    out_names_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_names_va == 0 || !guest_wr_u64(out_names_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let fam_name = family_name_at(st, cva, fidx) ?? "Sans"
+    let .Some(va) = alloc_single_localized_string(mut st, DW_DEFAULT_LOCALE, fam_name) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_names_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_family_get_first_matching_font_live(
+    mut st: D2dState,
+    this_va: u64,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    out_font_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_font_va == 0 || !guest_wr_u64(out_font_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let faces = ensure_family_faces_loaded(mut st, cva, fidx)
+    if faces.is_empty() { return DWRITE_E_NOFONT }
+    let best_i: u64 = 0
+    let best_s = score_font_match(faces[0], weight, stretch, style)
+    for i in 1u64..faces.len() {
+        let s = score_font_match(faces[i], weight, stretch, style)
+        if s < best_s { best_s = s; best_i = i }
+    }
+    dw_font_family_get_font_live(mut st, this_va, best_i.to_u32(), out_font_va)
+}
+
+pub fn dw_font_family_get_first_matching_font(
+    mut st: D2dState,
+    this_va: u64,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    out_font_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_family_get_first_matching_font_live(mut st, this_va, weight, stretch, style, out_font_va)
+    }
+}
+
+priv fn dw_font_family_get_matching_fonts_live(
+    mut st: D2dState,
+    this_va: u64,
+    weight: u32,
+    stretch: u32,
+    style: u32,
+    out_list_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_list_va == 0 || !guest_wr_u64(out_list_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((cva, fidx)) = read_family_ref(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let faces = ensure_family_faces_loaded(mut st, cva, fidx)
+    // Insertion sort indices by match score (families typically have <= 32 faces).
+    let order: Vec<u64> = Vec.with_capacity(faces.len())
+    for i in 0u64..faces.len() { order.push(i) }
+    for i in 1u64..order.len() {
+        let key_idx = order[i]
+        let key_s = score_font_match(faces[key_idx], weight, stretch, style)
+        let j = i
+        while j > 0 && score_font_match(faces[order[j - 1]], weight, stretch, style) > key_s {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+    }
+    let sorted: Vec<DWriteFontRecord> = Vec.with_capacity(order.len())
+    for i in 0u64..order.len() {
+        sorted.push(clone_font_record(faces[order[i]]))
+    }
+    let .Some(va) = com_alloc(mut st, .DWriteFontList(DWriteFontListData {
+        collection_va: cva
+        family_va: this_va
+        fonts: move sorted
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    if cva != 0 { let _ = com_add_ref(mut st, cva) }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(out_list_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteFont
+// ---------------------------------------------------------------------------
+
+pub fn dw_font_get_family(mut st: D2dState, this_va: u64, out_family_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_family_va == 0 || !guest_wr_u64(out_family_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFont) else { return win32_abi_core.E_INVALIDARG }
+    let fam_va = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .DWriteFont(f) => f.family_va, _ => 0u64 }
+        .None => 0u64
+    }
+    if fam_va == 0 { return win32_abi_core.E_FAIL }
+    let _ = com_add_ref(mut st, fam_va)
+    let _ = guest_wr_u64(out_family_va, fam_va)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_get_weight(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_font_va(st, this_va) {
+        .Some(r) => if r.weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { r.weight }
+        .None => DWRITE_FONT_WEIGHT_NORMAL
+    }
+}
+
+priv fn dw_font_get_stretch(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_font_va(st, this_va) {
+        .Some(r) => if r.stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { r.stretch }
+        .None => DWRITE_FONT_STRETCH_NORMAL
+    }
+}
+
+priv fn dw_font_get_style(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_font_va(st, this_va) {
+        .Some(r) => r.style
+        .None => DWRITE_FONT_STYLE_NORMAL
+    }
+}
+
+priv fn dw_font_is_symbol(st: D2dState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_font_va(st, this_va) {
+        .Some(r) => if r.is_symbol { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+        .None => win32_abi_core.FALSE
+    }
+}
+
+pub fn dw_font_get_face_names(mut st: D2dState, this_va: u64, out_names_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_names_va == 0 || !guest_wr_u64(out_names_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some(rec) = read_font_record_from_font_va(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let label = if rec.face_name.is_empty() {
+        if rec.weight >= 600 { "Bold" } else { "Regular" }
+    } else {
+        rec.face_name.clone()
+    }
+    let .Some(va) = alloc_single_localized_string(mut st, DW_DEFAULT_LOCALE, label) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_names_va, va)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_get_info_strings_live(
+    mut st: D2dState,
+    this_va: u64,
+    info_id: u32,
+    out_strings_va: u64,
+    out_exists_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    guest_zero_out_ptr(out_strings_va)
+    if out_exists_va != 0 { let _ = guest_wr_i32(out_exists_va, win32_abi_core.FALSE) }
+    if out_strings_va == 0 || out_exists_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some(rec) = read_font_record_from_font_va(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let info = DWriteFontBackend.get_font_info(rec)
+    let val: str = match info_id {
+        11 | 13 | 19 => if info.family_name.is_empty() { "" } else { info.family_name }
+        12 | 14 => if info.face_name.is_empty() { "" } else { info.face_name }
+        16 => info.full_name
+        17 => info.postscript_name
+        _ => ""
+    }
+    if val.is_empty() {
+        return win32_abi_core.S_OK
+    }
+    let .Some(va) = alloc_single_localized_string(mut st, DW_DEFAULT_LOCALE, val) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_strings_va, va)
+    let _ = guest_wr_i32(out_exists_va, win32_abi_core.TRUE)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_get_metrics_live(
+    st: D2dState,
+    this_va: u64,
+    out_metrics_va: u64,
+) needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_font_va(st, this_va) else { return }
+    let info = DWriteFontBackend.get_font_info(rec)
+    write_font_metrics_to_guest(out_metrics_va, info.metrics)
+}
+
+pub fn dw_font_get_metrics(st: D2dState, this_va: u64, out_metrics_va: u64) needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_get_metrics_live(st, this_va, out_metrics_va)
+    }
+}
+
+priv fn dw_font_has_character_live(
+    st: D2dState,
+    this_va: u64,
+    unicode_value: u32,
+    out_exists_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    if out_exists_va == 0 { return win32_abi_core.E_POINTER }
+    let .Some(rec) = read_font_record_from_font_va(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let cps: [u32; 1] = [unicode_value]
+    let gids = DWriteFontBackend.get_glyph_indices(rec, cps)
+    let exists = if !gids.is_empty() && gids[0] != 0u16 {
+        win32_abi_core.TRUE
+    } else {
+        win32_abi_core.FALSE
+    }
+    let _ = guest_wr_i32(out_exists_va, exists)
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_has_character(
+    st: D2dState,
+    this_va: u64,
+    unicode_value: u32,
+    out_exists_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_has_character_live(st, this_va, unicode_value, out_exists_va)
+    }
+}
+
+pub fn dw_font_create_font_face(
+    mut st: D2dState,
+    this_va: u64,
+    out_face_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_face_va == 0 || !guest_wr_u64(out_face_va, 0) {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFont) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let (font_index, has_rec, rec) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFont(f) => (f.font_index, f.has_record, clone_font_record(f.record))
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    let .Some(va) = com_alloc(mut st, .DWriteFontFace(DWriteFontFaceData {
+        font_va: this_va
+        font_index
+        record: move rec
+        has_record: has_rec
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    let _ = com_add_ref(mut st, this_va)
+    let _ = guest_wr_u64(out_face_va, va)
+    win32_abi_core.S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IDWriteFontFace
+// ---------------------------------------------------------------------------
+
+priv fn dw_font_face_get_type_live(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else { return DWRITE_FONT_FACE_TYPE_UNKNOWN }
+    DWriteFontBackend.get_font_info(rec).face_type
+}
+
+priv fn dw_font_face_get_glyph_count_live(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else { return 0 }
+    DWriteFontBackend.get_font_info(rec).glyph_count & 0xFFFF
+}
+
+priv fn dw_font_face_get_index(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_face_va(st, this_va) { .Some(r) => r.face_index, .None => 0 }
+}
+
+priv fn dw_font_face_get_simulations(st: D2dState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_face_va(st, this_va) { .Some(r) => r.simulations, .None => 0 }
+}
+
+priv fn dw_font_face_is_symbol(st: D2dState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match read_font_record_from_face_va(st, this_va) {
+        .Some(r) => if r.is_symbol { win32_abi_core.TRUE } else { win32_abi_core.FALSE }
+        .None => win32_abi_core.FALSE
+    }
+}
+
+priv fn dw_font_face_get_files(
+    mut st: D2dState,
+    this_va: u64,
+    num_files_va: u64,
+    out_files_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if num_files_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontFace) else { return win32_abi_core.E_INVALIDARG }
+    let (existing_file, rec) = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .DWriteFontFace(ff) => (ff.font_file_va, clone_font_record(ff.record))
+            _ => return win32_abi_core.E_INVALIDARG
+        }
+        .None => return win32_abi_core.E_INVALIDARG
+    }
+    if out_files_va == 0 {
+        let _ = guest_wr_u32(num_files_va, 1u32)
+        return win32_abi_core.S_OK
+    }
+    let cap = guest_rd_u32(num_files_va) ?? 0
+    if cap < 1 {
+        let _ = guest_wr_u32(num_files_va, 1u32)
+        return E_NOT_SUFFICIENT_BUFFER
+    }
+    let fva = if existing_file != 0 {
+        let _ = com_add_ref(mut st, existing_file)
+        existing_file
+    } else {
+        let vpath = if rec.file_path.is_empty() { "C:\\Windows\\Fonts\\${rec.family_name}.ttf" } else { rec.file_path.clone() }
+        let rkey = win32_rt_base.utf8_to_utf16le_z(vpath)
+        let .Some(created) = com_alloc(mut st, .DWriteFontFile(DWriteFontFileData {
+            path: move vpath
+            bytes: rec.font_bytes.clone()
+            ref_key: move rkey
+            is_local: !rec.from_data
+            is_in_memory: rec.from_data
+        })) else { return win32_abi_core.E_OUTOFMEMORY }
+        created
+    }
+    let _ = guest_wr_u64(out_files_va, fva)
+    let _ = guest_wr_u32(num_files_va, 1u32)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_face_get_metrics_live(
+    st: D2dState,
+    this_va: u64,
+    out_metrics_va: u64,
+) needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else { return }
+    let info = DWriteFontBackend.get_font_info(rec)
+    write_font_metrics_to_guest(out_metrics_va, info.metrics)
+}
+
+pub fn dw_font_face_get_metrics(st: D2dState, this_va: u64, out_metrics_va: u64) needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_face_get_metrics_live(st, this_va, out_metrics_va)
+    }
+}
+
+priv fn dw_font_face_get_glyph_indices_live(
+    st: D2dState,
+    this_va: u64,
+    code_points_va: u64,
+    count: u32,
+    out_indices_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let n = count.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS { return win32_abi_core.E_INVALIDARG }
+    if n == 0 { return win32_abi_core.S_OK }
+    if !guest_span_ok(code_points_va, n * 4) || !guest_span_ok(out_indices_va, n * 2) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let cps: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        cps.push(guest_rd_u32(code_points_va + i * 4) ?? 0u32)
+    }
+    let gids = DWriteFontBackend.get_glyph_indices(rec, cps.view_of())
+    for i in 0u64..n {
+        let gid = if i < gids.len() { gids[i] } else { 0u16 }
+        let _ = guest_wr_u16(out_indices_va + i * 2, gid)
+    }
+    win32_abi_core.S_OK
+}
+
+pub fn dw_font_face_get_glyph_indices(
+    st: D2dState,
+    this_va: u64,
+    code_points_va: u64,
+    count: u32,
+    out_indices_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { DWriteFontBackend.Fallback } {
+        dw_font_face_get_glyph_indices_live(st, this_va, code_points_va, count, out_indices_va)
+    }
+}
+
+priv fn dw_font_face_get_design_glyph_metrics_live(
+    st: D2dState,
+    this_va: u64,
+    gids_va: u64,
+    count: u32,
+    out_metrics_va: u64,
+    is_sideways: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let n = count.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS { return win32_abi_core.E_INVALIDARG }
+    if n == 0 { return win32_abi_core.S_OK }
+    let .Ok(out_span) = (try port_bytes.checked_mul_u64(n, 28)) else { return win32_abi_core.E_INVALIDARG }
+    if !guest_span_ok(gids_va, n * 2) || !guest_span_ok(out_metrics_va, out_span) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let gids: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        gids.push(guest_rd_u16(gids_va + i * 2) ?? 0u16)
+    }
+    let metrics = DWriteFontBackend.get_design_glyph_metrics(rec, gids.view_of(), is_sideways != 0)
+    for i in 0u64..n {
+        let m = if i < metrics.len() { metrics[i] } else { DWriteGlyphMetrics.default() }
+        write_glyph_metrics_to_guest(out_metrics_va + i * 28, m)
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_face_try_get_font_table_live(
+    mut st: D2dState,
+    this_va: u64,
+    dw_tag: u32,
+    out_data_va: u64,
+    out_size_va: u64,
+    out_ctx_va: u64,
+    out_exists_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
+    guest_zero_out_ptr(out_data_va)
+    if out_size_va != 0 { let _ = guest_wr_u32(out_size_va, 0) }
+    guest_zero_out_ptr(out_ctx_va)
+    if out_exists_va != 0 { let _ = guest_wr_i32(out_exists_va, win32_abi_core.FALSE) }
+    if out_data_va == 0 || out_size_va == 0 || out_ctx_va == 0 || out_exists_va == 0 {
+        return win32_abi_core.E_POINTER
+    }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontFace) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(bytes) = DWriteFontBackend.get_font_table(rec, dw_tag) else {
+        return win32_abi_core.S_OK
+    }
+    if bytes.len() > std.u32.MAX.to_u64() {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    let alloc_len = std.num.max(bytes.len(), 1u64)
+    let .Some(ptr) = heap_alloc_pixels(mut st, alloc_len) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if !bytes.is_empty() && !guest_wr_bytes(ptr, bytes.view_of()) {
+        heap_free_pixels(mut st, ptr)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if com_take(mut st, h) is .Some(entry) {
+        if move entry.payload is .DWriteFontFace(ff) {
+            let next = move ff
+            next.table_allocs.push(ptr)
+            entry.payload = .DWriteFontFace(move next)
+            com_put(mut st, h, move entry)
+        }
+    }
+    let _ = guest_wr_u64(out_data_va, ptr)
+    let _ = guest_wr_u32(out_size_va, bytes.len().to_u32())
+    let _ = guest_wr_u64(out_ctx_va, ptr)
+    let _ = guest_wr_i32(out_exists_va, win32_abi_core.TRUE)
+    win32_abi_core.S_OK
+}
+
+priv fn dw_font_face_release_font_table(
+    mut st: D2dState,
+    this_va: u64,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ctx_va == 0 { return }
+    let .Some(h) = com_resolve_kind(st, this_va, .DWriteFontFace) else { return }
+    let found = false
+    if com_take(mut st, h) is .Some(entry) {
+        if move entry.payload is .DWriteFontFace(ff) {
+            let next = move ff
+            let kept: Vec<u64> = Vec.with_capacity(next.table_allocs.len())
+            for i in 0u64..next.table_allocs.len() {
+                if !found && next.table_allocs[i] == ctx_va {
+                    found = true
+                } else {
+                    kept.push(next.table_allocs[i])
+                }
+            }
+            next.table_allocs = move kept
+            entry.payload = .DWriteFontFace(move next)
+            com_put(mut st, h, move entry)
+        }
+    }
+    if found {
+        heap_free_pixels(mut st, ctx_va)
+    }
+}
+
+priv fn flush_outline_lines(sink_va: u64, mut lines: Vec<D2dPoint2F>) needs { DWriteGeometrySinkHook } {
+    if !lines.is_empty() {
+        DWriteGeometrySinkHook.add_lines(sink_va, lines.view_of())
+        lines.clear()
+    }
+}
+
+priv fn flush_outline_beziers(sink_va: u64, mut beziers: Vec<DWriteBezierSegment>) needs { DWriteGeometrySinkHook } {
+    if !beziers.is_empty() {
+        DWriteGeometrySinkHook.add_beziers(sink_va, beziers.view_of())
+        beziers.clear()
+    }
+}
+
+priv fn dw_font_face_get_glyph_run_outline_live(
+    st: D2dState,
+    this_va: u64,
+    em_size: f32,
+    gids_va: u64,
+    advances_va: u64,
+    offsets_va: u64,
+    count: u32,
+    is_sideways: i32,
+    is_rtl: i32,
+    sink_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DWriteFontBackend, DWriteGeometrySinkHook } {
+    if sink_va == 0 { return win32_abi_core.E_INVALIDARG }
+    let .Some(rec) = read_font_record_from_face_va(st, this_va) else { return win32_abi_core.E_INVALIDARG }
+    if em_size < 0.0 || !std.f32.is_finite(em_size) { return win32_abi_core.E_INVALIDARG }
+    let n = count.to_u64()
+    if n > MAX_TEXT_LAYOUT_UNITS { return win32_abi_core.E_INVALIDARG }
+    if n == 0 { return win32_abi_core.S_OK }
+    if !guest_span_ok(gids_va, n * 2) { return win32_abi_core.E_INVALIDARG }
+    if advances_va != 0 && !guest_span_ok(advances_va, n * 4) { return win32_abi_core.E_INVALIDARG }
+    if offsets_va != 0 && !guest_span_ok(offsets_va, n * 8) { return win32_abi_core.E_INVALIDARG }
+    if !DWriteGeometrySinkHook.is_available() {
+        return win32_abi_core.E_NOTIMPL
+    }
+    let gids: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { gids.push(guest_rd_u16(gids_va + i * 2) ?? 0u16) }
+    let advs: Vec<f32> = Vec.new()
+    if advances_va != 0 {
+        for i in 0u64..n { advs.push(guest_rd_f32(advances_va + i * 4) ?? 0.0) }
+    }
+    let offs: Vec<DWriteGlyphOffset> = Vec.new()
+    if offsets_va != 0 {
+        for i in 0u64..n {
+            offs.push(DWriteGlyphOffset {
+                advance_offset: guest_rd_f32(offsets_va + i * 8) ?? 0.0
+                ascender_offset: guest_rd_f32(offsets_va + i * 8 + 4) ?? 0.0
+            })
+        }
+    }
+    let cmds = match DWriteFontBackend.get_glyph_run_outline(
+        rec, em_size, gids.view_of(), advs.view_of(), advances_va != 0,
+        offs.view_of(), offsets_va != 0, is_sideways != 0, is_rtl != 0,
+    ) {
+        .Ok(c) => move c
+        .Err(hr) => return hr
+    }
+    let line_batch: Vec<D2dPoint2F> = Vec.new()
+    let bez_batch: Vec<DWriteBezierSegment> = Vec.new()
+    for i in 0u64..cmds.len() {
+        let c = cmds[i]
+        if c.op == DWRITE_OUTLINE_BEGIN_FIGURE {
+            flush_outline_lines(sink_va, mut line_batch)
+            flush_outline_beziers(sink_va, mut bez_batch)
+            DWriteGeometrySinkHook.begin_figure(sink_va, D2dPoint2F { x: c.x1, y: c.y1 }, 0u32)
+        } else if c.op == DWRITE_OUTLINE_LINE_TO {
+            flush_outline_beziers(sink_va, mut bez_batch)
+            line_batch.push(D2dPoint2F { x: c.x1, y: c.y1 })
+        } else if c.op == DWRITE_OUTLINE_CUBIC_TO {
+            flush_outline_lines(sink_va, mut line_batch)
+            bez_batch.push(DWriteBezierSegment {
+                p1: D2dPoint2F { x: c.x1, y: c.y1 }
+                p2: D2dPoint2F { x: c.x2, y: c.y2 }
+                p3: D2dPoint2F { x: c.x3, y: c.y3 }
+            })
+        } else if c.op == DWRITE_OUTLINE_END_CLOSED || c.op == DWRITE_OUTLINE_END_OPEN {
+            flush_outline_lines(sink_va, mut line_batch)
+            flush_outline_beziers(sink_va, mut bez_batch)
+            let fig_end: u32 = if c.op == DWRITE_OUTLINE_END_CLOSED { 1u32 } else { 0u32 }
+            DWriteGeometrySinkHook.end_figure(sink_va, fig_end)
+        }
+    }
+    flush_outline_lines(sink_va, mut line_batch)
+    flush_outline_beziers(sink_va, mut bez_batch)
+    win32_abi_core.S_OK
+}

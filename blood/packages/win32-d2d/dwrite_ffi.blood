@@ -1,0 +1,1167 @@
+/// Raw C-ABI bindings (`DWriteAppleFfi`) for `native/dwrite_apple.c`, the
+/// `DWriteFontBackend` service (`Apple` and zero-FFI `Fallback` layers), and
+/// additive callback hooks for `ID2D1SimplifiedGeometrySink`,
+/// `IDWriteTextRenderer`, `IDWriteTextAnalysisSource`/`Sink`, and custom font
+/// file/collection loaders.
+///
+/// Consumers enabling real Apple CoreText/CoreGraphics backing set
+/// `allow_ffi: true` on their `win32_d2d` dependency and wire
+/// `provide { win32_d2d.DWriteAppleFfi, win32_d2d.DWriteFontBackend.Apple } { ... }`
+/// around `dispatch_d2d_with_hooks` or `dispatch_d2d_apple`.
+namespace win32_d2d
+
+pub const DWRITE_APPLE_ABI_VERSION: u32 = 1
+
+priv const DW_FFI_OK: i32 = 0
+priv const DW_FFI_ERR_BUFFER_TOO_SMALL: i32 = -4
+
+priv const DW_SPEC_SYSTEM_UI: u32 = 1u32 << 0
+priv const DW_SPEC_FROM_DATA: u32 = 1u32 << 1
+priv const DW_SPEC_FIXED_PITCH: u32 = 1u32 << 2
+
+// ---------------------------------------------------------------------------
+// Flat `@repr(C)` ABI structs mirroring `native/dwrite_apple.h`
+// ---------------------------------------------------------------------------
+
+/// Fixed-size font descriptor (112 B; omits `Copy`).
+@repr(C)
+@derive(Default)
+pub struct DwFfiFontSpec {
+    pub weight: u32 = 400
+    pub stretch: u32 = 5
+    pub style: u32 = 0
+    pub face_index: u32 = 0
+    pub simulations: u32 = 0
+    pub flags: u32 = 0
+    pub family_len: u32 = 0
+    pub family: [u8; 84] = [0u8; 84]
+}
+
+/// Enumerated face entry within one family (88 B; omits `Copy`).
+@repr(C)
+@derive(Default)
+pub struct DwFfiFaceDesc {
+    pub weight: u32 = 400
+    pub stretch: u32 = 5
+    pub style: u32 = 0
+    pub is_symbol: u32 = 0
+    pub face_type: u32 = 1
+    pub name_len: u32 = 0
+    pub name: [u8; 64] = [0u8; 64]
+}
+
+/// Font metrics in design units (20 B).
+@repr(C)
+@derive(Copy, Default, Eq)
+pub struct DwFfiFontMetrics {
+    pub design_units_per_em: u16 = 0
+    pub ascent: u16 = 0
+    pub descent: u16 = 0
+    pub line_gap: i16 = 0
+    pub cap_height: u16 = 0
+    pub x_height: u16 = 0
+    pub underline_position: i16 = 0
+    pub underline_thickness: u16 = 0
+    pub strikethrough_position: i16 = 0
+    pub strikethrough_thickness: u16 = 0
+}
+
+/// Extended font metadata (320 B; omits `Copy`).
+@repr(C)
+@derive(Default)
+pub struct DwFfiFontInfo {
+    pub glyph_count: u32 = 0
+    pub face_type: u32 = 1
+    pub is_symbol: u32 = 0
+    pub is_monospaced: u32 = 0
+    pub weight: u32 = 400
+    pub stretch: u32 = 5
+    pub style: u32 = 0
+    pub family_len: u32 = 0
+    pub face_len: u32 = 0
+    pub full_len: u32 = 0
+    pub postscript_len: u32 = 0
+    pub reserved: u32 = 0
+    pub family: [u8; 64] = [0u8; 64]
+    pub face: [u8; 48] = [0u8; 48]
+    pub full: [u8; 80] = [0u8; 80]
+    pub postscript: [u8; 80] = [0u8; 80]
+}
+
+/// Design-unit glyph metrics (28 B).
+@repr(C)
+@derive(Copy, Default, Eq)
+pub struct DwFfiGlyphMetrics {
+    pub left_side_bearing: i32 = 0
+    pub advance_width: u32 = 0
+    pub right_side_bearing: i32 = 0
+    pub top_side_bearing: i32 = 0
+    pub advance_height: u32 = 0
+    pub bottom_side_bearing: i32 = 0
+    pub vertical_origin_y: i32 = 0
+}
+
+/// Per-range font override for `aspf_dw_layout_text` (32 B).
+@repr(C)
+@derive(Copy, Default)
+pub struct DwFfiLayoutSpan {
+    pub start_u16: u32 = 0
+    pub len_u16: u32 = 0
+    pub family_off: u32 = 0
+    pub family_len: u32 = 0
+    pub weight: u32 = 0
+    pub stretch: u32 = 0
+    pub style: u32 = 0xFFFF_FFFF
+    pub em_size: f32 = 0.0
+}
+
+/// Computed line record returned by `aspf_dw_layout_text` (40 B).
+@repr(C)
+@derive(Copy, Default)
+pub struct DwFfiLayoutLine {
+    pub start_u16: u32 = 0
+    pub len_u16: u32 = 0
+    pub trailing_ws_u16: u32 = 0
+    pub newline_u16: u32 = 0
+    pub width: f32 = 0.0
+    pub width_with_ws: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub leading: f32 = 0.0
+    pub run_count: u32 = 0
+}
+
+/// Computed glyph run record returned by `aspf_dw_layout_text` (40 B).
+@repr(C)
+@derive(Copy, Default)
+pub struct DwFfiLayoutRun {
+    pub line_index: u32 = 0
+    pub span_index: u32 = 0xFFFF_FFFF
+    pub str_start_u16: u32 = 0
+    pub str_len_u16: u32 = 0
+    pub glyph_start: u32 = 0
+    pub glyph_count: u32 = 0
+    pub bidi_level: u32 = 0
+    pub x_origin: f32 = 0.0
+    pub width: f32 = 0.0
+    pub em_size: f32 = 0.0
+}
+
+/// Layout parameters (24 B).
+@repr(C)
+@derive(Copy, Default)
+pub struct DwFfiLayoutParams {
+    pub em_size: f32 = 16.0
+    pub max_width: f32 = 0.0
+    pub tab_stop: f32 = 64.0
+    pub word_wrapping: u32 = 0
+    pub flags: u32 = 0
+    pub span_count: u32 = 0
+}
+
+/// Output counts and capacities (24 B).
+@repr(C)
+@derive(Copy, Default, Eq)
+pub struct DwFfiLayoutCounts {
+    pub line_count: u32 = 0
+    pub run_count: u32 = 0
+    pub glyph_count: u32 = 0
+    pub max_lines: u32 = 0
+    pub max_runs: u32 = 0
+    pub max_glyphs: u32 = 0
+}
+
+/// Rasterization parameters (56 B).
+@repr(C)
+@derive(Copy, Default)
+pub struct DwFfiRasterParams {
+    pub em_size: f32 = 0.0
+    pub pixels_per_dip: f32 = 1.0
+    pub m11: f32 = 1.0
+    pub m12: f32 = 0.0
+    pub m21: f32 = 0.0
+    pub m22: f32 = 1.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub baseline_x: f32 = 0.0
+    pub baseline_y: f32 = 0.0
+    pub glyph_count: u32 = 0
+    pub texture_type: u32 = 0
+    pub flags: u32 = 0
+    pub reserved: u32 = 0
+}
+
+/// Raw C-ABI service wrapping `native/dwrite_apple.c` (`CoreText` + `CoreGraphics` + `CoreFoundation`).
+pub shareable extern service DWriteAppleFfi {
+    fn abi_version() -> u32 = "aspf_dw_abi_version"
+    fn enum_families(
+        @ptr mut out_utf8: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+        mut out_count: u32,
+    ) -> i32 = "aspf_dw_enum_families"
+    fn enum_family_faces(
+        @ptr family_utf8: [u8],
+        family_len: u32,
+        is_system_ui: u32,
+        @ptr mut out_faces: [DwFfiFaceDesc],
+        max_faces: u32,
+        mut out_count: u32,
+    ) -> i32 = "aspf_dw_enum_family_faces"
+    fn probe_font_data(
+        @ptr data: [u8],
+        data_len: u32,
+        mut out_face_count: u32,
+        mut out_file_type: u32,
+        mut out_face_type: u32,
+        mut out_supported: u32,
+    ) -> i32 = "aspf_dw_probe_font_data"
+    fn get_font_info(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        mut out_metrics: DwFfiFontMetrics,
+        mut out_info: DwFfiFontInfo,
+    ) -> i32 = "aspf_dw_get_font_info"
+    fn get_glyph_indices(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        @ptr codepoints: [u32],
+        count: u32,
+        @ptr mut out_gids: [u16],
+    ) -> i32 = "aspf_dw_get_glyph_indices"
+    fn get_design_glyph_metrics(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        @ptr gids: [u16],
+        count: u32,
+        is_sideways: u32,
+        @ptr mut out_metrics: [DwFfiGlyphMetrics],
+    ) -> i32 = "aspf_dw_get_design_glyph_metrics"
+    fn get_font_table(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        dw_tag: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+        mut out_exists: u32,
+    ) -> i32 = "aspf_dw_get_font_table"
+    fn get_glyph_run_outline(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        em_size: f32,
+        @ptr gids: [u16],
+        @ptr advances: [f32],
+        @ptr offsets_xy: [f32],
+        count: u32,
+        flags: u32,
+        @ptr mut out_cmds: [DWriteOutlineCmd],
+        max_cmds: u32,
+        mut out_count: u32,
+    ) -> i32 = "aspf_dw_get_glyph_run_outline"
+    fn shape_run(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        @ptr utf16: [u16],
+        utf16_len: u32,
+        em_size: f32,
+        flags: u32,
+        @ptr locale_utf8: [u8],
+        locale_len: u32,
+        @ptr mut out_cluster_map: [u16],
+        @ptr mut out_gids: [u16],
+        @ptr mut out_advances: [f32],
+        @ptr mut out_offsets_xy: [f32],
+        @ptr mut out_glyph_flags: [u16],
+        max_glyphs: u32,
+        mut out_glyph_count: u32,
+    ) -> i32 = "aspf_dw_shape_run"
+    fn layout_text(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        @ptr utf16: [u16],
+        utf16_len: u32,
+        params: DwFfiLayoutParams,
+        @ptr spans: [DwFfiLayoutSpan],
+        @ptr span_families_utf8: [u8],
+        span_families_len: u32,
+        @ptr mut out_lines: [DwFfiLayoutLine],
+        @ptr mut out_runs: [DwFfiLayoutRun],
+        @ptr mut out_gids: [u16],
+        @ptr mut out_advances: [f32],
+        @ptr mut out_offsets_xy: [f32],
+        @ptr mut out_str_indices: [u32],
+        mut io_counts: DwFfiLayoutCounts,
+    ) -> i32 = "aspf_dw_layout_text"
+    fn rasterize_glyph_run(
+        spec: DwFfiFontSpec,
+        @ptr data: [u8],
+        data_len: u32,
+        params: DwFfiRasterParams,
+        @ptr gids: [u16],
+        @ptr advances: [f32],
+        @ptr offsets_xy: [f32],
+        @ptr clip_rect4: [i32],
+        @ptr mut out_rect4: [i32],
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+        mut out_len: u32,
+    ) -> i32 = "aspf_dw_rasterize_glyph_run"
+}
+
+// ---------------------------------------------------------------------------
+// High-level backend result structs & additive callback hook services
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+pub struct DwFontProbeResult {
+    pub face_count: u32 = 0
+    pub file_type: u32 = DWRITE_FONT_FILE_TYPE_UNKNOWN
+    pub face_type: u32 = DWRITE_FONT_FACE_TYPE_UNKNOWN
+    pub is_supported: bool = false
+}
+
+pub struct DwFontInfoResult {
+    pub metrics: DWriteFontMetrics = DWriteFontMetrics { design_units_per_em: 2048 }
+    pub glyph_count: u32 = 0
+    pub face_type: u32 = DWRITE_FONT_FACE_TYPE_TRUETYPE
+    pub is_symbol: bool = false
+    pub is_monospaced: bool = false
+    pub weight: u32 = DWRITE_FONT_WEIGHT_NORMAL
+    pub stretch: u32 = DWRITE_FONT_STRETCH_NORMAL
+    pub style: u32 = DWRITE_FONT_STYLE_NORMAL
+    pub family_name: str = ""
+    pub face_name: str = ""
+    pub full_name: str = ""
+    pub postscript_name: str = ""
+}
+
+pub struct DwShapedRunResult {
+    pub cluster_map: Vec<u16> = []
+    pub glyph_indices: Vec<u16> = []
+    pub glyph_advances: Vec<f32> = []
+    pub glyph_offsets: Vec<DWriteGlyphOffset> = []
+    pub glyph_flags: Vec<u16> = []
+}
+
+pub struct DwBackendLayoutResult {
+    pub lines: Vec<DwFfiLayoutLine> = []
+    pub runs: Vec<DwFfiLayoutRun> = []
+    pub glyph_indices: Vec<u16> = []
+    pub glyph_advances: Vec<f32> = []
+    pub glyph_offsets: Vec<DWriteGlyphOffset> = []
+    pub glyph_str_indices: Vec<u32> = []
+    pub used_backend: bool = false
+}
+
+/// Additive hook bridging `IDWriteFontFace::GetGlyphRunOutline` to a guest or
+/// host `ID2D1SimplifiedGeometrySink`.
+pub service DWriteGeometrySinkHook default DWriteGeometrySinkHook.Unavailable {
+    fn is_available() -> bool
+    fn begin_figure(sink_va: u64, start: D2dPoint2F, figure_begin: u32)
+    fn add_lines(sink_va: u64, points: [D2dPoint2F])
+    fn add_beziers(sink_va: u64, beziers: [DWriteBezierSegment])
+    fn end_figure(sink_va: u64, figure_end: u32)
+    fn close(sink_va: u64) -> i32
+}
+
+/// Default fail-closed `DWriteGeometrySinkHook` (causes `GetGlyphRunOutline`
+/// to return `E_NOTIMPL` instead of silently dropping outlines).
+pub layer DWriteGeometrySinkHook.Unavailable: DWriteGeometrySinkHook {
+    fn is_available() -> bool { false }
+    fn begin_figure(_sink_va: u64, _start: D2dPoint2F, _figure_begin: u32) {}
+    fn add_lines(_sink_va: u64, _points: [D2dPoint2F]) {}
+    fn add_beziers(_sink_va: u64, _beziers: [DWriteBezierSegment]) {}
+    fn end_figure(_sink_va: u64, _figure_end: u32) {}
+    fn close(_sink_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+}
+
+/// Additive hook bridging `IDWriteTextLayout::Draw` to a guest or host
+/// `IDWriteTextRenderer`.
+pub service DWriteTextRendererHook default DWriteTextRendererHook.Unavailable {
+    fn is_available() -> bool
+    fn draw_glyph_run(
+        renderer_va: u64,
+        client_drawing_context_va: u64,
+        run: DWriteDrawableGlyphRun,
+    ) -> i32
+    fn draw_underline(
+        renderer_va: u64,
+        client_drawing_context_va: u64,
+        underline: DWriteUnderlineRun,
+    ) -> i32
+    fn draw_strikethrough(
+        renderer_va: u64,
+        client_drawing_context_va: u64,
+        strikethrough: DWriteUnderlineRun,
+    ) -> i32
+}
+
+/// Default fail-closed `DWriteTextRendererHook` (returns `E_NOTIMPL`).
+pub layer DWriteTextRendererHook.Unavailable: DWriteTextRendererHook {
+    fn is_available() -> bool { false }
+    fn draw_glyph_run(_r: u64, _ctx: u64, _run: DWriteDrawableGlyphRun) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn draw_underline(_r: u64, _ctx: u64, _u: DWriteUnderlineRun) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn draw_strikethrough(_r: u64, _ctx: u64, _s: DWriteUnderlineRun) -> i32 { win32_abi_core.E_NOTIMPL }
+}
+
+/// Additive hook bridging `IDWriteTextAnalyzer::Analyze{Script,Bidi,LineBreakpoints,NumberSubstitution}`
+/// to guest-implemented `IDWriteTextAnalysisSource` / `IDWriteTextAnalysisSink`.
+pub service DWriteTextAnalysisHook default DWriteTextAnalysisHook.Unavailable {
+    fn is_available() -> bool
+    fn get_text_at_position(source_va: u64, text_position: u32) -> Result<Vec<u16>, i32>
+    fn get_paragraph_reading_direction(source_va: u64) -> u32
+    fn get_number_substitution(source_va: u64, text_position: u32) -> Result<(u32, u64), i32>
+    fn set_script_analysis(sink_va: u64, pos: u32, len: u32, analysis: DWriteScriptAnalysis) -> i32
+    fn set_bidi_level(sink_va: u64, pos: u32, len: u32, explicit_level: u8, resolved_level: u8) -> i32
+    fn set_line_breakpoints(sink_va: u64, pos: u32, len: u32, breakpoints: [u8]) -> i32
+    fn set_number_substitution(sink_va: u64, pos: u32, len: u32, sub_va: u64) -> i32
+}
+
+/// Default fail-closed `DWriteTextAnalysisHook` (returns `E_NOTIMPL`).
+pub layer DWriteTextAnalysisHook.Unavailable: DWriteTextAnalysisHook {
+    fn is_available() -> bool { false }
+    fn get_text_at_position(_s: u64, _p: u32) -> Result<Vec<u16>, i32> { .Err(win32_abi_core.E_NOTIMPL) }
+    fn get_paragraph_reading_direction(_s: u64) -> u32 { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT }
+    fn get_number_substitution(_s: u64, _p: u32) -> Result<(u32, u64), i32> { .Err(win32_abi_core.E_NOTIMPL) }
+    fn set_script_analysis(_s: u64, _p: u32, _l: u32, _a: DWriteScriptAnalysis) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn set_bidi_level(_s: u64, _p: u32, _l: u32, _e: u8, _r: u8) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn set_line_breakpoints(_s: u64, _p: u32, _l: u32, _b: [u8]) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn set_number_substitution(_s: u64, _p: u32, _l: u32, _v: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+}
+
+/// Additive hook bridging guest-implemented `IDWriteFontFileLoader` for
+/// `CreateCustomFontFileReference` (built-in local and in-memory loaders work
+/// without this hook).
+pub service DWriteCustomLoaderHook default DWriteCustomLoaderHook.Unavailable {
+    fn load_font_file(loader_va: u64, key: [u8]) -> Result<Vec<u8>, i32>
+}
+
+/// Default fail-closed `DWriteCustomLoaderHook`.
+pub layer DWriteCustomLoaderHook.Unavailable: DWriteCustomLoaderHook {
+    fn load_font_file(_loader_va: u64, _key: [u8]) -> Result<Vec<u8>, i32> {
+        .Err(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+/// Font discovery, metrics, shaping, layout, outline, and rasterization service.
+pub service DWriteFontBackend default DWriteFontBackend.Fallback {
+    fn is_live() -> bool
+    fn enum_families() -> Vec<str>
+    fn enum_family_faces(family_name: str, is_system_ui: bool) -> Vec<DWriteFontRecord>
+    fn probe_font_data(data: [u8]) -> DwFontProbeResult
+    fn get_font_info(rec: DWriteFontRecord) -> DwFontInfoResult
+    fn get_glyph_indices(rec: DWriteFontRecord, codepoints: [u32]) -> Vec<u16>
+    fn get_design_glyph_metrics(rec: DWriteFontRecord, gids: [u16], is_sideways: bool) -> Vec<DWriteGlyphMetrics>
+    fn get_font_table(rec: DWriteFontRecord, dw_tag: u32) -> Option<Vec<u8>>
+    fn get_glyph_run_outline(
+        rec: DWriteFontRecord,
+        em_size: f32,
+        gids: [u16],
+        advances: [f32],
+        has_advances: bool,
+        offsets: [DWriteGlyphOffset],
+        has_offsets: bool,
+        is_sideways: bool,
+        is_rtl: bool,
+    ) -> Result<Vec<DWriteOutlineCmd>, i32>
+    fn shape_run(
+        rec: DWriteFontRecord,
+        utf16: [u16],
+        em_size: f32,
+        is_rtl: bool,
+        is_sideways: bool,
+        locale: str,
+    ) -> Option<DwShapedRunResult>
+    fn layout_text(
+        rec: DWriteFontRecord,
+        utf16: [u16],
+        params: DwFfiLayoutParams,
+        spans: [DwFfiLayoutSpan],
+        span_families_utf8: [u8],
+    ) -> Option<DwBackendLayoutResult>
+    fn rasterize_glyph_run(
+        rec: DWriteFontRecord,
+        params: DwFfiRasterParams,
+        gids: [u16],
+        advances: [f32],
+        offsets: [DWriteGlyphOffset],
+        clip: DWriteRectI,
+        want_pixels: bool,
+    ) -> Result<(DWriteRectI, Vec<u8>), i32>
+}
+
+// ---------------------------------------------------------------------------
+// Shared FFI marshalling helpers & `DWriteFontBackend.Apple`
+// ---------------------------------------------------------------------------
+
+priv fn build_ffi_spec(rec: DWriteFontRecord) -> DwFfiFontSpec {
+    let spec = DwFfiFontSpec.default()
+    spec.weight = if rec.weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { rec.weight }
+    spec.stretch = if rec.stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { rec.stretch }
+    spec.style = rec.style
+    spec.face_index = rec.face_index
+    spec.simulations = rec.simulations
+    let flags: u32 = 0
+    if rec.is_system_ui { flags = flags | DW_SPEC_SYSTEM_UI }
+    if rec.from_data { flags = flags | DW_SPEC_FROM_DATA }
+    if rec.is_fixed_pitch { flags = flags | DW_SPEC_FIXED_PITCH }
+    spec.flags = flags
+    let flen = std.num.min(rec.family_name.len(), 84u64)
+    for i in 0u64..flen {
+        spec.family[i] = rec.family_name.byte(i)
+    }
+    spec.family_len = flen.to_u32()
+    move spec
+}
+
+priv fn str_from_fixed_buf(buf: [u8], raw_len: u32) -> str {
+    let n = std.num.min(raw_len.to_u64(), buf.len())
+    if n == 0 { return "" }
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        v.push(buf[i])
+    }
+    (try std.text.from_utf8(v)).ok() ?? ""
+}
+
+priv fn str_to_utf8_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        v.push(s.byte(i))
+    }
+    move v
+}
+
+priv fn flatten_offsets(offsets: [DWriteGlyphOffset]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(offsets.len() * 2)
+    for i in 0u64..offsets.len() {
+        out.push(offsets[i].advance_offset)
+        out.push(offsets[i].ascender_offset)
+    }
+    move out
+}
+
+priv fn unflatten_offsets(xy: [f32], count: u64) -> Vec<DWriteGlyphOffset> {
+    let out: Vec<DWriteGlyphOffset> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(DWriteGlyphOffset {
+            advance_offset: xy[i * 2]
+            ascender_offset: xy[i * 2 + 1]
+        })
+    }
+    move out
+}
+
+priv fn fallback_default_metrics() -> DWriteFontMetrics {
+    DWriteFontMetrics {
+        design_units_per_em: 2048
+        ascent: 1638
+        descent: 410
+        line_gap: 410
+        cap_height: 1434
+        x_height: 1024
+        underline_position: -205
+        underline_thickness: 102
+        strikethrough_position: 512
+        strikethrough_thickness: 102
+    }
+}
+
+/// Apple CoreText / CoreGraphics / CoreFoundation layer for `DWriteFontBackend`.
+pub layer DWriteFontBackend.Apple: DWriteFontBackend needs { DWriteAppleFfi } {
+    fn is_live() -> bool { true }
+
+    fn enum_families() -> Vec<str> {
+        let dummy: [u8; 1] = [0u8]
+        let needed: u32 = 0
+        let count: u32 = 0
+        let rc = DWriteAppleFfi.enum_families(mut dummy, 0, mut needed, mut count)
+        if needed == 0 || (rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL) {
+            return Vec.new()
+        }
+        let buf = Vec.zeroed_u8(needed.to_u64())
+        let rc2 = DWriteAppleFfi.enum_families(mut buf.view_of_mut(), needed, mut needed, mut count)
+        if rc2 != DW_FFI_OK {
+            return Vec.new()
+        }
+        let out: Vec<str> = Vec.with_capacity(count.to_u64())
+        let start: u64 = 0
+        let total = needed.to_u64()
+        for i in 0u64..total {
+            if buf[i] == 0u8 {
+                if i > start {
+                    let s = (try std.text.from_utf8_slice(buf.view_of()[start..i])).ok() ?? ""
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+                start = i + 1
+            }
+        }
+        move out
+    }
+
+    fn enum_family_faces(family_name: str, is_system_ui: bool) -> Vec<DWriteFontRecord> {
+        let fbytes = str_to_utf8_vec(family_name)
+        let dummy_b: [u8; 1] = [0u8]
+        let fslice: [u8] = if fbytes.is_empty() { dummy_b } else { fbytes.view_of() }
+        let dummy_f: [DwFfiFaceDesc; 1] = [DwFfiFaceDesc.default()]
+        let cnt: u32 = 0
+        let ui_flag: u32 = if is_system_ui { 1 } else { 0 }
+        let rc = DWriteAppleFfi.enum_family_faces(fslice, fbytes.len().to_u32(), ui_flag, mut dummy_f, 0, mut cnt)
+        if cnt == 0 || (rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL) {
+            return Vec.new()
+        }
+        let arr: Vec<DwFfiFaceDesc> = Vec.with_capacity(cnt.to_u64())
+        for _ in 0u64..cnt.to_u64() {
+            arr.push(DwFfiFaceDesc.default())
+        }
+        let rc2 = DWriteAppleFfi.enum_family_faces(
+            fslice, fbytes.len().to_u32(), ui_flag, mut arr.view_of_mut(), cnt, mut cnt,
+        )
+        if rc2 != DW_FFI_OK {
+            return Vec.new()
+        }
+        let out: Vec<DWriteFontRecord> = Vec.with_capacity(cnt.to_u64())
+        for i in 0u64..cnt.to_u64() {
+            let fnm = str_from_fixed_buf(arr[i].name, arr[i].name_len)
+            out.push(DWriteFontRecord {
+                family_name: family_name.clone()
+                face_name: if fnm.is_empty() { "Regular" } else { move fnm }
+                weight: arr[i].weight
+                stretch: arr[i].stretch
+                style: arr[i].style
+                face_type: arr[i].face_type
+                is_symbol: arr[i].is_symbol != 0
+                is_system_ui
+            })
+        }
+        move out
+    }
+
+    fn probe_font_data(data: [u8]) -> DwFontProbeResult {
+        if data.is_empty() || data.len() > DWRITE_MAX_FONT_FILE_BYTES {
+            return DwFontProbeResult {}
+        }
+        let fc: u32 = 0
+        let ft: u32 = 0
+        let fat: u32 = DWRITE_FONT_FACE_TYPE_UNKNOWN
+        let sup: u32 = 0
+        let _ = DWriteAppleFfi.probe_font_data(data, data.len().to_u32(), mut fc, mut ft, mut fat, mut sup)
+        DwFontProbeResult { face_count: fc, file_type: ft, face_type: fat, is_supported: sup != 0 }
+    }
+
+    fn get_font_info(rec: DWriteFontRecord) -> DwFontInfoResult {
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let m = DwFfiFontMetrics.default()
+        let info = DwFfiFontInfo.default()
+        let rc = DWriteAppleFfi.get_font_info(spec, dslice, rec.font_bytes.len().to_u32(), mut m, mut info)
+        if rc != DW_FFI_OK {
+            return DwFontInfoResult {
+                metrics: fallback_default_metrics()
+                glyph_count: 65535
+                family_name: rec.family_name.clone()
+                face_name: rec.face_name.clone()
+            }
+        }
+        DwFontInfoResult {
+            metrics: DWriteFontMetrics {
+                design_units_per_em: m.design_units_per_em
+                ascent: m.ascent
+                descent: m.descent
+                line_gap: m.line_gap
+                cap_height: m.cap_height
+                x_height: m.x_height
+                underline_position: m.underline_position
+                underline_thickness: m.underline_thickness
+                strikethrough_position: m.strikethrough_position
+                strikethrough_thickness: m.strikethrough_thickness
+            }
+            glyph_count: info.glyph_count
+            face_type: info.face_type
+            is_symbol: info.is_symbol != 0
+            is_monospaced: info.is_monospaced != 0
+            weight: info.weight
+            stretch: info.stretch
+            style: info.style
+            family_name: str_from_fixed_buf(info.family, info.family_len)
+            face_name: str_from_fixed_buf(info.face, info.face_len)
+            full_name: str_from_fixed_buf(info.full, info.full_len)
+            postscript_name: str_from_fixed_buf(info.postscript, info.postscript_len)
+        }
+    }
+
+    fn get_glyph_indices(rec: DWriteFontRecord, codepoints: [u32]) -> Vec<u16> {
+        let n = codepoints.len()
+        if n == 0 { return Vec.new() }
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for _ in 0u64..n { out.push(0u16) }
+        let _ = DWriteAppleFfi.get_glyph_indices(
+            spec, dslice, rec.font_bytes.len().to_u32(), codepoints, n.to_u32(), mut out.view_of_mut(),
+        )
+        move out
+    }
+
+    fn get_design_glyph_metrics(rec: DWriteFontRecord, gids: [u16], is_sideways: bool) -> Vec<DWriteGlyphMetrics> {
+        let n = gids.len()
+        if n == 0 { return Vec.new() }
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let raw: Vec<DwFfiGlyphMetrics> = Vec.with_capacity(n)
+        for _ in 0u64..n { raw.push(DwFfiGlyphMetrics.default()) }
+        let sw: u32 = if is_sideways { 1 } else { 0 }
+        let rc = DWriteAppleFfi.get_design_glyph_metrics(
+            spec, dslice, rec.font_bytes.len().to_u32(), gids, n.to_u32(), sw, mut raw.view_of_mut(),
+        )
+        let out: Vec<DWriteGlyphMetrics> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if rc == DW_FFI_OK {
+                out.push(DWriteGlyphMetrics {
+                    left_side_bearing: raw[i].left_side_bearing
+                    advance_width: raw[i].advance_width
+                    right_side_bearing: raw[i].right_side_bearing
+                    top_side_bearing: raw[i].top_side_bearing
+                    advance_height: raw[i].advance_height
+                    bottom_side_bearing: raw[i].bottom_side_bearing
+                    vertical_origin_y: raw[i].vertical_origin_y
+                })
+            } else {
+                out.push(DWriteGlyphMetrics { advance_width: 1229, advance_height: 2048, vertical_origin_y: 1638 })
+            }
+        }
+        move out
+    }
+
+    fn get_font_table(rec: DWriteFontRecord, dw_tag: u32) -> Option<Vec<u8>> {
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let out_dummy: [u8; 1] = [0u8]
+        let needed: u32 = 0
+        let exists: u32 = 0
+        let rc = DWriteAppleFfi.get_font_table(
+            spec, dslice, rec.font_bytes.len().to_u32(), dw_tag, mut out_dummy, 0, mut needed, mut exists,
+        )
+        if exists == 0 || (rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL) {
+            return .None
+        }
+        if needed == 0 {
+            return .Some(Vec.new())
+        }
+        let buf = Vec.zeroed_u8(needed.to_u64())
+        let rc2 = DWriteAppleFfi.get_font_table(
+            spec, dslice, rec.font_bytes.len().to_u32(), dw_tag, mut buf.view_of_mut(), needed, mut needed, mut exists,
+        )
+        if rc2 != DW_FFI_OK || exists == 0 {
+            return .None
+        }
+        .Some(move buf)
+    }
+
+    fn get_glyph_run_outline(
+        rec: DWriteFontRecord,
+        em_size: f32,
+        gids: [u16],
+        advances: [f32],
+        has_advances: bool,
+        offsets: [DWriteGlyphOffset],
+        has_offsets: bool,
+        is_sideways: bool,
+        is_rtl: bool,
+    ) -> Result<Vec<DWriteOutlineCmd>, i32> {
+        if gids.is_empty() || em_size <= 0.0 {
+            return .Ok(Vec.new())
+        }
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dummy_f: [f32; 1] = [0.0]
+        let dummy_c: [DWriteOutlineCmd; 1] = [DWriteOutlineCmd.default()]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let aslice: [f32] = if has_advances && !advances.is_empty() { advances } else { dummy_f }
+        let off_xy = if has_offsets { flatten_offsets(offsets) } else { Vec.new() }
+        let oslice: [f32] = if off_xy.is_empty() { dummy_f } else { off_xy.view_of() }
+        let flags: u32 = 0
+        if has_advances { flags = flags | 1u32 }
+        if has_offsets { flags = flags | 2u32 }
+        if is_sideways { flags = flags | 4u32 }
+        if is_rtl { flags = flags | 8u32 }
+        let cnt: u32 = 0
+        let rc = DWriteAppleFfi.get_glyph_run_outline(
+            spec, dslice, rec.font_bytes.len().to_u32(), em_size,
+            gids, aslice, oslice, gids.len().to_u32(), flags, mut dummy_c, 0, mut cnt,
+        )
+        if cnt == 0 {
+            return if rc == DW_FFI_OK { .Ok(Vec.new()) } else { .Err(win32_abi_core.E_FAIL) }
+        }
+        if rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL {
+            return .Err(win32_abi_core.E_FAIL)
+        }
+        let cmds: Vec<DWriteOutlineCmd> = Vec.with_capacity(cnt.to_u64())
+        for _ in 0u64..cnt.to_u64() { cmds.push(DWriteOutlineCmd.default()) }
+        let rc2 = DWriteAppleFfi.get_glyph_run_outline(
+            spec, dslice, rec.font_bytes.len().to_u32(), em_size,
+            gids, aslice, oslice, gids.len().to_u32(), flags, mut cmds.view_of_mut(), cnt, mut cnt,
+        )
+        if rc2 != DW_FFI_OK {
+            return .Err(win32_abi_core.E_FAIL)
+        }
+        .Ok(move cmds)
+    }
+
+    fn shape_run(
+        rec: DWriteFontRecord,
+        utf16: [u16],
+        em_size: f32,
+        is_rtl: bool,
+        is_sideways: bool,
+        locale: str,
+    ) -> Option<DwShapedRunResult> {
+        let ulen = utf16.len()
+        if ulen == 0 {
+            return .Some(DwShapedRunResult {})
+        }
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dummy_cm: [u16; 1] = [0u16]
+        let dummy_gi: [u16; 1] = [0u16]
+        let dummy_gf: [u16; 1] = [0u16]
+        let dummy_adv: [f32; 1] = [0.0]
+        let dummy_off: [f32; 1] = [0.0]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let lbytes = str_to_utf8_vec(locale)
+        let lslice: [u8] = if lbytes.is_empty() { dummy_b } else { lbytes.view_of() }
+        let flags: u32 = (if is_rtl { 1u32 } else { 0u32 }) | (if is_sideways { 2u32 } else { 0u32 })
+        let gcnt: u32 = 0
+        let rc = DWriteAppleFfi.shape_run(
+            spec, dslice, rec.font_bytes.len().to_u32(), utf16, ulen.to_u32(), em_size, flags,
+            lslice, lbytes.len().to_u32(), mut dummy_cm, mut dummy_gi, mut dummy_adv, mut dummy_off,
+            mut dummy_gf, 0, mut gcnt,
+        )
+        if rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL {
+            return .None
+        }
+        let cmap: Vec<u16> = Vec.with_capacity(ulen)
+        for _ in 0u64..ulen { cmap.push(0u16) }
+        let gn = gcnt.to_u64()
+        let alloc_g = std.num.max(gn, 1u64)
+        let gids: Vec<u16> = Vec.with_capacity(alloc_g)
+        let advs: Vec<f32> = Vec.with_capacity(alloc_g)
+        let offs_xy: Vec<f32> = Vec.with_capacity(alloc_g * 2)
+        let gflags: Vec<u16> = Vec.with_capacity(alloc_g)
+        for _ in 0u64..alloc_g {
+            gids.push(0u16)
+            advs.push(0.0)
+            offs_xy.push(0.0)
+            offs_xy.push(0.0)
+            gflags.push(0u16)
+        }
+        let rc2 = DWriteAppleFfi.shape_run(
+            spec, dslice, rec.font_bytes.len().to_u32(), utf16, ulen.to_u32(), em_size, flags,
+            lslice, lbytes.len().to_u32(), mut cmap.view_of_mut(), mut gids.view_of_mut(),
+            mut advs.view_of_mut(), mut offs_xy.view_of_mut(), mut gflags.view_of_mut(),
+            alloc_g.to_u32(), mut gcnt,
+        )
+        if rc2 != DW_FFI_OK {
+            return .None
+        }
+        let final_g = gcnt.to_u64()
+        gids.truncate(final_g)
+        advs.truncate(final_g)
+        gflags.truncate(final_g)
+        .Some(DwShapedRunResult {
+            cluster_map: move cmap
+            glyph_indices: move gids
+            glyph_advances: move advs
+            glyph_offsets: unflatten_offsets(offs_xy.view_of(), final_g)
+            glyph_flags: move gflags
+        })
+    }
+
+    fn layout_text(
+        rec: DWriteFontRecord,
+        utf16: [u16],
+        params: DwFfiLayoutParams,
+        spans: [DwFfiLayoutSpan],
+        span_families_utf8: [u8],
+    ) -> Option<DwBackendLayoutResult> {
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dummy_in_u16: [u16; 1] = [0u16]
+        let dummy_out_u16: [u16; 1] = [0u16]
+        let dummy_u32: [u32; 1] = [0u32]
+        let dummy_adv: [f32; 1] = [0.0]
+        let dummy_off: [f32; 1] = [0.0]
+        let dummy_sp: [DwFfiLayoutSpan; 1] = [DwFfiLayoutSpan.default()]
+        let dummy_ln: [DwFfiLayoutLine; 1] = [DwFfiLayoutLine.default()]
+        let dummy_rn: [DwFfiLayoutRun; 1] = [DwFfiLayoutRun.default()]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let uslice: [u16] = if utf16.is_empty() { dummy_in_u16 } else { utf16 }
+        let spslice: [DwFfiLayoutSpan] = if spans.is_empty() { dummy_sp } else { spans }
+        let sfslice: [u8] = if span_families_utf8.is_empty() { dummy_b } else { span_families_utf8 }
+        let counts = DwFfiLayoutCounts.default()
+        let rc = DWriteAppleFfi.layout_text(
+            spec, dslice, rec.font_bytes.len().to_u32(), uslice, utf16.len().to_u32(),
+            params, spslice, sfslice, span_families_utf8.len().to_u32(),
+            mut dummy_ln, mut dummy_rn, mut dummy_out_u16, mut dummy_adv, mut dummy_off, mut dummy_u32,
+            mut counts,
+        )
+        if rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL {
+            return .None
+        }
+        let nl = std.num.max(counts.line_count.to_u64(), 1u64)
+        let nr = std.num.max(counts.run_count.to_u64(), 1u64)
+        let ng = std.num.max(counts.glyph_count.to_u64(), 1u64)
+        let lines: Vec<DwFfiLayoutLine> = Vec.with_capacity(nl)
+        for _ in 0u64..nl { lines.push(DwFfiLayoutLine.default()) }
+        let runs: Vec<DwFfiLayoutRun> = Vec.with_capacity(nr)
+        for _ in 0u64..nr { runs.push(DwFfiLayoutRun.default()) }
+        let gids: Vec<u16> = Vec.with_capacity(ng)
+        let advs: Vec<f32> = Vec.with_capacity(ng)
+        let offs_xy: Vec<f32> = Vec.with_capacity(ng * 2)
+        let sidx: Vec<u32> = Vec.with_capacity(ng)
+        for _ in 0u64..ng {
+            gids.push(0u16)
+            advs.push(0.0)
+            offs_xy.push(0.0)
+            offs_xy.push(0.0)
+            sidx.push(0u32)
+        }
+        counts.max_lines = nl.to_u32()
+        counts.max_runs = nr.to_u32()
+        counts.max_glyphs = ng.to_u32()
+        let rc2 = DWriteAppleFfi.layout_text(
+            spec, dslice, rec.font_bytes.len().to_u32(), uslice, utf16.len().to_u32(),
+            params, spslice, sfslice, span_families_utf8.len().to_u32(),
+            mut lines.view_of_mut(), mut runs.view_of_mut(), mut gids.view_of_mut(),
+            mut advs.view_of_mut(), mut offs_xy.view_of_mut(), mut sidx.view_of_mut(),
+            mut counts,
+        )
+        if rc2 != DW_FFI_OK {
+            return .None
+        }
+        let fl = counts.line_count.to_u64()
+        let fr = counts.run_count.to_u64()
+        let fg = counts.glyph_count.to_u64()
+        lines.truncate(fl)
+        runs.truncate(fr)
+        gids.truncate(fg)
+        advs.truncate(fg)
+        sidx.truncate(fg)
+        .Some(DwBackendLayoutResult {
+            lines: move lines
+            runs: move runs
+            glyph_indices: move gids
+            glyph_advances: move advs
+            glyph_offsets: unflatten_offsets(offs_xy.view_of(), fg)
+            glyph_str_indices: move sidx
+            used_backend: true
+        })
+    }
+
+    fn rasterize_glyph_run(
+        rec: DWriteFontRecord,
+        params: DwFfiRasterParams,
+        gids: [u16],
+        advances: [f32],
+        offsets: [DWriteGlyphOffset],
+        clip: DWriteRectI,
+        want_pixels: bool,
+    ) -> Result<(DWriteRectI, Vec<u8>), i32> {
+        let spec = build_ffi_spec(rec)
+        let dummy_b: [u8; 1] = [0u8]
+        let dummy_u16: [u16; 1] = [0u16]
+        let dummy_f: [f32; 1] = [0.0]
+        let dslice: [u8] = if rec.font_bytes.is_empty() { dummy_b } else { rec.font_bytes.view_of() }
+        let gslice: [u16] = if gids.is_empty() { dummy_u16 } else { gids }
+        let aslice: [f32] = if advances.is_empty() { dummy_f } else { advances }
+        let off_xy = flatten_offsets(offsets)
+        let oslice: [f32] = if off_xy.is_empty() { dummy_f } else { off_xy.view_of() }
+        let clip_arr: [i32; 4] = [clip.left, clip.top, clip.right, clip.bottom]
+        let rect_arr: [i32; 4] = [0, 0, 0, 0]
+        let out_dummy: [u8; 1] = [0u8]
+        let needed: u32 = 0
+        let rc = DWriteAppleFfi.rasterize_glyph_run(
+            spec, dslice, rec.font_bytes.len().to_u32(), params, gslice, aslice, oslice,
+            clip_arr, mut rect_arr, mut out_dummy, 0, mut needed,
+        )
+        if rc != DW_FFI_OK && rc != DW_FFI_ERR_BUFFER_TOO_SMALL {
+            return .Err(win32_abi_core.E_FAIL)
+        }
+        let bounds = DWriteRectI {
+            left: rect_arr[0], top: rect_arr[1], right: rect_arr[2], bottom: rect_arr[3]
+        }
+        if !want_pixels || needed == 0 {
+            return .Ok((bounds, Vec.new()))
+        }
+        let buf = Vec.zeroed_u8(needed.to_u64())
+        let rc2 = DWriteAppleFfi.rasterize_glyph_run(
+            spec, dslice, rec.font_bytes.len().to_u32(), params, gslice, aslice, oslice,
+            clip_arr, mut rect_arr, mut buf.view_of_mut(), needed, mut needed,
+        )
+        if rc2 != DW_FFI_OK {
+            return .Err(win32_abi_core.E_FAIL)
+        }
+        .Ok((bounds, move buf))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic zero-FFI offline fallback layer (`DWriteFontBackend.Fallback`)
+// ---------------------------------------------------------------------------
+
+/// Offline fallback used by legacy `dispatch_d2d` when callers do not supply
+/// `DWriteAppleFfi` / `DWriteFontBackend.Apple`.
+pub layer DWriteFontBackend.Fallback: DWriteFontBackend {
+    fn is_live() -> bool { false }
+
+    fn enum_families() -> Vec<str> {
+        let out: Vec<str> = Vec.with_capacity(SYSTEM_FONT_FAMILY_COUNT)
+        for i in 0u64..SYSTEM_FONT_FAMILY_COUNT {
+            out.push(SYSTEM_FONT_FAMILIES[i].clone())
+        }
+        move out
+    }
+
+    fn enum_family_faces(family_name: str, is_system_ui: bool) -> Vec<DWriteFontRecord> {
+        let out: Vec<DWriteFontRecord> = Vec.with_capacity(2)
+        out.push(DWriteFontRecord {
+            family_name: family_name.clone()
+            face_name: "Regular"
+            weight: DWRITE_FONT_WEIGHT_NORMAL
+            is_system_ui
+        })
+        out.push(DWriteFontRecord {
+            family_name: family_name.clone()
+            face_name: "Bold"
+            weight: DWRITE_FONT_WEIGHT_BOLD
+            is_system_ui
+        })
+        move out
+    }
+
+    fn probe_font_data(data: [u8]) -> DwFontProbeResult {
+        if data.len() < 12 {
+            return DwFontProbeResult {}
+        }
+        let b0 = data[0].to_u32()
+        let b1 = data[1].to_u32()
+        let b2 = data[2].to_u32()
+        let b3 = data[3].to_u32()
+        let tag = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        if tag == 0x0001_0000u32 || tag == 0x7472_7565u32 {
+            return DwFontProbeResult { face_count: 1, file_type: DWRITE_FONT_FILE_TYPE_TRUETYPE, face_type: DWRITE_FONT_FACE_TYPE_TRUETYPE, is_supported: true }
+        }
+        if tag == 0x4F54_544Fu32 {
+            return DwFontProbeResult { face_count: 1, file_type: DWRITE_FONT_FILE_TYPE_CFF, face_type: DWRITE_FONT_FACE_TYPE_CFF, is_supported: true }
+        }
+        if tag == 0x7474_6366u32 {
+            let num = (data[8].to_u32() << 24) | (data[9].to_u32() << 16) | (data[10].to_u32() << 8) | data[11].to_u32()
+            let fc = if num > 0 && num <= 256 { num } else { 1 }
+            return DwFontProbeResult { face_count: fc, file_type: DWRITE_FONT_FILE_TYPE_TRUETYPE_COLLECTION, face_type: DWRITE_FONT_FACE_TYPE_TRUETYPE_COLLECTION, is_supported: true }
+        }
+        DwFontProbeResult {}
+    }
+
+    fn get_font_info(rec: DWriteFontRecord) -> DwFontInfoResult {
+        DwFontInfoResult {
+            metrics: fallback_default_metrics()
+            glyph_count: 65535
+            face_type: rec.face_type
+            is_symbol: rec.is_symbol
+            weight: if rec.weight == 0 { DWRITE_FONT_WEIGHT_NORMAL } else { rec.weight }
+            stretch: if rec.stretch == 0 { DWRITE_FONT_STRETCH_NORMAL } else { rec.stretch }
+            style: rec.style
+            family_name: if rec.family_name.is_empty() { "Sans" } else { rec.family_name.clone() }
+            face_name: if rec.face_name.is_empty() { "Regular" } else { rec.face_name.clone() }
+        }
+    }
+
+    fn get_glyph_indices(_rec: DWriteFontRecord, codepoints: [u32]) -> Vec<u16> {
+        let out: Vec<u16> = Vec.with_capacity(codepoints.len())
+        for i in 0u64..codepoints.len() {
+            let cp = codepoints[i]
+            let gid: u16 = if cp == 0 { 0u16 } else if cp <= 0xFFFF { cp.to_u16() } else { 0xFFFDu16 }
+            out.push(gid)
+        }
+        move out
+    }
+
+    fn get_design_glyph_metrics(_rec: DWriteFontRecord, gids: [u16], _is_sideways: bool) -> Vec<DWriteGlyphMetrics> {
+        let out: Vec<DWriteGlyphMetrics> = Vec.with_capacity(gids.len())
+        for _ in 0u64..gids.len() {
+            out.push(DWriteGlyphMetrics {
+                left_side_bearing: 0
+                advance_width: 1229
+                right_side_bearing: 0
+                top_side_bearing: 0
+                advance_height: 2048
+                bottom_side_bearing: 0
+                vertical_origin_y: 1638
+            })
+        }
+        move out
+    }
+
+    fn get_font_table(_rec: DWriteFontRecord, _dw_tag: u32) -> Option<Vec<u8>> { .None }
+
+    fn get_glyph_run_outline(
+        _rec: DWriteFontRecord,
+        _em_size: f32,
+        _gids: [u16],
+        _advances: [f32],
+        _has_advances: bool,
+        _offsets: [DWriteGlyphOffset],
+        _has_offsets: bool,
+        _is_sideways: bool,
+        _is_rtl: bool,
+    ) -> Result<Vec<DWriteOutlineCmd>, i32> {
+        .Err(win32_abi_core.E_NOTIMPL)
+    }
+
+    fn shape_run(
+        _rec: DWriteFontRecord,
+        _utf16: [u16],
+        _em_size: f32,
+        _is_rtl: bool,
+        _is_sideways: bool,
+        _locale: str,
+    ) -> Option<DwShapedRunResult> {
+        .None
+    }
+
+    fn layout_text(
+        _rec: DWriteFontRecord,
+        _utf16: [u16],
+        _params: DwFfiLayoutParams,
+        _spans: [DwFfiLayoutSpan],
+        _span_families_utf8: [u8],
+    ) -> Option<DwBackendLayoutResult> {
+        .None
+    }
+
+    fn rasterize_glyph_run(
+        _rec: DWriteFontRecord,
+        _params: DwFfiRasterParams,
+        _gids: [u16],
+        _advances: [f32],
+        _offsets: [DWriteGlyphOffset],
+        _clip: DWriteRectI,
+        _want_pixels: bool,
+    ) -> Result<(DWriteRectI, Vec<u8>), i32> {
+        .Err(win32_abi_core.E_NOTIMPL)
+    }
+}
