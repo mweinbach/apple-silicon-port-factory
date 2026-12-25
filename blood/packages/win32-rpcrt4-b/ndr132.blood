@@ -535,13 +535,13 @@ priv fn n132_server_unmarshall(
     res
 }
 
-priv fn n132_server_marshall(
+priv fn n132_server_marshall_prepare(
     mut st: Rpcrt4BState,
     p_this: u64,
     p_channel: u64,
     p_stub_msg: u64,
-    p_format: u64
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    p_format: u64,
+) -> Result<(Ndr132Queue, u64, u32, bool), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     if p_stub_msg == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
     ndr_access(st, p_stub_msg, N132_STUB_MIN, true)?
     if n132_is_exec(p_stub_msg, N132_STUB_MIN) { return .Err(RPC_BAD_STUB_DATA) }
@@ -587,10 +587,18 @@ priv fn n132_server_marshall(
         ndr_access(st, rpc_msg, 0x50u64, true)?
         let handle = ndr_rd_u64(st, rpc_msg, 0u64)?
         let _ = ndr_get_buffer(mut st, p_stub_msg, requested, handle)?
+        .Ok((move q, 0u64, requested, false))
     } else {
         if p_this == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
-        ndr_stub_get(st, p_this, p_channel, p_stub_msg)?
+        .Ok((move q, rpc_msg, requested, true))
     }
+}
+
+priv fn n132_server_marshall_finish(
+    mut st: Rpcrt4BState,
+    q: Ndr132Queue,
+    p_stub_msg: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     for i in 0u64..q.params.len() {
         let e = q.params[i]
         if !e.is_out { continue }
@@ -610,6 +618,20 @@ priv fn n132_server_marshall(
     if used > cap { return .Err(RPC_BAD_STUB_DATA) }
     raw_wr_u32(final_msg + 0x18u64, used.to_u32())
     .Ok(())
+}
+
+priv fn n132_server_marshall(
+    mut st: Rpcrt4BState,
+    p_this: u64,
+    p_channel: u64,
+    p_stub_msg: u64,
+    p_format: u64
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let (q, _, _, need_ch_get) = n132_server_marshall_prepare(mut st, p_this, p_channel, p_stub_msg, p_format)?
+    if need_ch_get {
+        ndr_stub_get(st, p_this, p_channel, p_stub_msg)?
+    }
+    n132_server_marshall_finish(mut st, q, p_stub_msg)
 }
 
 priv fn op_ndr_server_unmarshall(mut st: Rpcrt4BState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {

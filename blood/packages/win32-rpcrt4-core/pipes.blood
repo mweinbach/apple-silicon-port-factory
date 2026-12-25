@@ -1026,18 +1026,33 @@ priv fn op_get_partial_buffer(mut st: Rpcrt4CoreState, stub_msg: u64) -> Result<
 // Internal local send/receive engines
 // ---------------------------------------------------------------------------
 
-priv fn pipe_ndr_send(
+priv enum PipeSendPrep {
+    Done(Result<i32, i32>)
+    Exchange {
+        dmsg: RpcTransportMsg
+        full_req: Vec<u8>
+        sig: u64
+        sowner: StreamOwner
+        msg_addr: u64
+        handle: u64
+        is_client: bool
+        async_msg: u64
+        is_partial: bool
+    }
+}
+
+priv fn pipe_ndr_send_prepare(
     mut st: Rpcrt4CoreState,
     pd: u64,
     stub_msg: u64,
     is_partial: bool,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
-    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
-    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+) -> PipeSendPrep needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Done(.Err(e)) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => return .Done(.Err(e)) }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
     if pipe_check_disjoint([(pd, P_DESC_SIZE), (stub_msg, P_STUB_MSG_MIN), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
-        return .Err(e)
+        return .Done(.Err(e))
     }
     let is_client = port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) != 0u8
     let async_msg = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG)
@@ -1050,27 +1065,27 @@ priv fn pipe_ndr_send(
     let buf_cap = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_BUFFER_LEN).to_u64()
     let .Some(used) = chk_sub(buf_cur, buf_base) else {
         if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+        return .Done(.Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)))
     }
     if used > buf_cap || pipe_check_span(buf_base, buf_cap).is_err() {
         if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+        return .Done(.Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)))
     }
     let (ob, oe) = match Rpcrt4CoreHost.ndr_msg_owned_bounds(owner_id, msg_addr) {
         .Ok(b) => b
         .Err(_) => {
             if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-            return .Err(pipe_error(mut st, pd, RPC_S_INVALID_BINDING))
+            return .Done(.Err(pipe_error(mut st, pd, RPC_S_INVALID_BINDING)))
         }
     }
     if ob != buf_base || used > sat_sub(oe, ob) {
         if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-        return .Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR))
+        return .Done(.Err(pipe_error(mut st, pd, RPC_S_INTERNAL_ERROR)))
     }
     if used > 0u64 {
         if ndr_access(mut st, buf_base, used, false) is .Err(e) {
             if is_client { pipe_stream_cleanup(mut st, msg_addr, sowner) }
-            return .Err(pipe_error(mut st, pd, e))
+            return .Done(.Err(pipe_error(mut st, pd, e)))
         }
     }
     wr_u32(msg_addr, P_RPC_MSG_BUFFER_LEN, used.to_u32())
@@ -1079,10 +1094,26 @@ priv fn pipe_ndr_send(
     let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
     wr_u32(msg_addr, P_RPC_MSG_FLAGS, if is_partial { rf | P_RPC_BUFFER_PARTIAL } else { rf & ~P_RPC_BUFFER_PARTIAL })
 
+    if is_client && !is_partial {
+        let tail = Vec.zeroed_u8(used)
+        for i in 0u64..used { tail[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
+        match pipe_stream_take_send(mut st, msg_addr, sowner, tail.view_of()) {
+            .Ok(full_req) => {
+                let dmsg = match ndr_msg_load(mut st, msg_addr) { .Ok(m) => m, .Err(e) => return .Done(.Err(e)) }
+                dmsg.flags &= ~(P_RPC_BUFFER_PARTIAL | P_RPC_BUFFER_EXTRA)
+                dmsg.length = full_req.len().to_u32()
+                let sig = alloc_signal(mut st)
+                return .Exchange { dmsg, full_req: move full_req, sig, sowner, msg_addr, handle, is_client, async_msg, is_partial }
+            }
+            .Err(e) => {
+                return .Done(pipe_ndr_send_complete(mut st, pd, stub_msg, msg_addr, sowner, is_client, async_msg, is_partial, e != RPC_S_INVALID_BINDING, e))
+            }
+        }
+    }
     let cleanup_on_err = is_client
     let status = if !is_client {
         if is_partial { RPC_S_SEND_INCOMPLETE } else { RPC_S_OK }
-    } else if is_partial {
+    } else {
         let data = Vec.zeroed_u8(used)
         for i in 0u64..used { data[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
         match pipe_stream_append(mut st, msg_addr, sowner, data.view_of()) {
@@ -1092,45 +1123,61 @@ priv fn pipe_ndr_send(
                 e
             }
         }
-    } else {
-        let tail = Vec.zeroed_u8(used)
-        for i in 0u64..used { tail[i] = port_guest_mem.GuestMemSys.rd_u8(buf_base + i) }
-        match pipe_stream_take_send(mut st, msg_addr, sowner, tail.view_of()) {
-            .Ok(full_req) => {
-                let dmsg = match ndr_msg_load(mut st, msg_addr) { .Ok(m) => m, .Err(e) => return .Err(e) }
-                dmsg.flags &= ~(P_RPC_BUFFER_PARTIAL | P_RPC_BUFFER_EXTRA)
-                dmsg.length = full_req.len().to_u32()
-                let sig = alloc_signal(mut st)
-                let ex = Rpcrt4CoreHost.transport_exchange(dmsg, full_req.view_of(), sig)
-                let _ = st.signals.remove(sig)
-                match ex {
-                    .Ok(reply) => {
-                        if !is_accessible(mut st, pd, P_DESC_SIZE, true)
-                            || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true)
-                            || !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true)
-                            || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_RPC_MSG) != msg_addr
-                            || port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE) != handle
-                        {
-                            RPC_X_BAD_STUB_DATA
-                        } else {
-                            match pipe_stream_stage_reply(mut st, msg_addr, sowner, move reply) {
-                                .Ok(()) => RPC_S_OK
-                                .Err(e) => {
-                                    if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
-                                    e
-                                }
-                            }
-                        }
+    }
+    .Done(pipe_ndr_send_complete(mut st, pd, stub_msg, msg_addr, sowner, is_client, async_msg, is_partial, cleanup_on_err, status))
+}
+
+priv fn pipe_ndr_send_after_exchange(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    msg_addr: u64,
+    handle: u64,
+    sowner: StreamOwner,
+    is_client: bool,
+    async_msg: u64,
+    is_partial: bool,
+    sig: u64,
+    move ex: Result<Vec<u8>, i32>,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let _ = st.signals.remove(sig)
+    let cleanup_on_err = is_client
+    let status = match ex {
+        .Ok(reply) => {
+            if !is_accessible(mut st, pd, P_DESC_SIZE, true)
+                || !is_accessible(mut st, stub_msg, P_STUB_MSG_MIN, true)
+                || !is_accessible(mut st, msg_addr, P_RPC_MSG_SIZE, true)
+                || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_RPC_MSG) != msg_addr
+                || port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE) != handle
+            {
+                RPC_X_BAD_STUB_DATA
+            } else {
+                match pipe_stream_stage_reply(mut st, msg_addr, sowner, move reply) {
+                    .Ok(()) => RPC_S_OK
+                    .Err(e) => {
+                        if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
+                        e
                     }
-                    .Err(e) => e
                 }
             }
-            .Err(e) => {
-                if e == RPC_S_INVALID_BINDING { cleanup_on_err = false }
-                e
-            }
         }
+        .Err(e) => e
     }
+    pipe_ndr_send_complete(mut st, pd, stub_msg, msg_addr, sowner, is_client, async_msg, is_partial, cleanup_on_err, status)
+}
+
+priv fn pipe_ndr_send_complete(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    msg_addr: u64,
+    sowner: StreamOwner,
+    is_client: bool,
+    async_msg: u64,
+    is_partial: bool,
+    cleanup_on_err: bool,
+    status: i32,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     if status != RPC_S_OK && !(status == RPC_S_SEND_INCOMPLETE && is_partial) {
         if cleanup_on_err { pipe_stream_cleanup(mut st, msg_addr, sowner) }
         if async_msg != 0u64 {
@@ -1159,6 +1206,21 @@ priv fn pipe_ndr_send(
         wr_u64(stub_msg, P_STUB_BUFFER, cb)
     }
     .Ok(status)
+}
+
+priv fn pipe_ndr_send(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    stub_msg: u64,
+    is_partial: bool,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match pipe_ndr_send_prepare(mut st, pd, stub_msg, is_partial) {
+        .Done(r) => r
+        .Exchange { dmsg, full_req, sig, sowner, msg_addr, handle, is_client, async_msg, is_partial: p_partial } => {
+            let ex = Rpcrt4CoreHost.transport_exchange(dmsg, full_req.view_of(), sig)
+            pipe_ndr_send_after_exchange(mut st, pd, stub_msg, msg_addr, handle, sowner, is_client, async_msg, p_partial, sig, move ex)
+        }
+    }
 }
 
 priv fn pipe_clear_no_buf_call(mut st: Rpcrt4CoreState, pd: u64) needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {

@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unlocked lease-based and cross-slice RPC helpers for `win32_shard_combase`.
+///
+/// Split out of `host_bridge_rpc.blood` and `host_bridge_util.blood` to keep
+/// every bridge file well under the 1,500 LOC cap. Every `provide` block stays
+/// strictly outside `sh.with { ... }` and every slot claim respects the
+/// canonical ordering helper `wb_claim_timeout`.
+namespace win32_shard_combase
+
+priv fn wb_rpc_b_patch_lease() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rpcrt4_b.Rpcrt4BStateLease,
+} {
+    if win32_rpcrt4_b.Rpcrt4BStateLease.take() is .Some(st) {
+        wb_patch_ndr_tables(mut st)
+        win32_rpcrt4_b.Rpcrt4BStateLease.put(move st)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn wb_rpc_b_sync_stub_msg(stub: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if stub != 0u64 && wb_probe_span(stub, 8u64, false) {
+        wb_ndr_msg_record(port_guest_mem.GuestMemSys.rd_u64(stub), stub)
+    }
+}
+
+priv fn wb_rpc_b_is_unlocked_id(id: u32) -> bool {
+    id == 36u32 || id == 37u32 || id == 56u32 || id == 160u32 || id == 167u32 || id == 169u32 || id == 170u32 || id == 174u32 || id == 180u32 || id == 261u32
+}
+
+priv fn wb_rpc_b_ndr_get_for_stub(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    owner: u64,
+    msg: u64,
+    handle: u64,
+    size: u32,
+) -> Result<win32_rpcrt4_core.NdrAllocResult, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let res: Result<(u64, Option<(u64, u64)>), i32> = provide { WaveRpcrt4BHost(sh.share(), false) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<(u64, Option<(u64, u64)>), i32> = if !value.is_empty() {
+                        wb_patch_ndr_tables(mut value[0u64])
+                        win32_rpcrt4_b.pub_ndr_msg_get_for_stub(mut value[0u64], owner, msg, handle, size)
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+    }
+    match res {
+        .Ok((addr, retired)) => {
+            wb_ndr_msg_record(msg, owner)
+            match retired {
+                .Some((rb, rl)) => .Ok(win32_rpcrt4_core.NdrAllocResult {
+                    addr, has_retired: true, retired_base: rb, retired_limit: rl,
+                })
+                .None => .Ok(win32_rpcrt4_core.NdrAllocResult {
+                    addr, has_retired: false, retired_base: 0u64, retired_limit: 0u64,
+                })
+            }
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn wb_rpc_b_ndr_snapshot(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    owner: u64,
+    msg: u64,
+    bytes: u64,
+) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    provide { WaveRpcrt4BHost(sh.share(), false) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<Vec<u8>, i32> = if !value.is_empty() {
+                        win32_rpcrt4_b.pub_ndr_msg_snapshot(value[0u64], owner, msg, bytes)
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+}
+
+priv fn wb_rpc_b_ndr_release(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    owner: u64,
+    msg: u64,
+) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let res: Result<(u64, u64), i32> = provide { WaveRpcrt4BHost(sh.share(), false) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<(u64, u64), i32> = if !value.is_empty() {
+                        win32_rpcrt4_b.pub_ndr_msg_release(mut value[0u64], owner, msg)
+                    } else {
+                        .Err(WB_RPC_INVALID_BINDING)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_INVALID_BINDING)
+            }
+        }
+    }
+    if res.is_ok() && msg != 0u64 {
+        wb_shared_remove(WB_KIND_NDR_MSG, msg)
+    }
+    res
+}
+
+priv fn wb_rpc_b_ndr_channel_bounds(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    stub: u64,
+    msg: u64,
+    channel: u64,
+) -> Result<(u64, u64), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    provide { WaveRpcrt4BHost(sh.share(), false) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<(u64, u64), i32> = if !value.is_empty() {
+                        win32_rpcrt4_b.pub_ndr_channel_bounds(value[0u64], stub, msg, channel)
+                    } else {
+                        .Err(WB_RPC_BAD_STUB_DATA)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_BAD_STUB_DATA)
+            }
+        }
+    }
+}
+
+priv fn wb_rpc_b_async_server_begin(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    width: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    provide { WaveRpcrt4BHost(sh.share(), false) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                .Claimed { lease, value } => {
+                    let r: Result<u64, i32> = if !value.is_empty() {
+                        win32_rpcrt4_b.async_server_begin(mut value[0u64], width)
+                    } else {
+                        .Err(WB_RPC_CANNOT_SUPPORT)
+                    }
+                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                    r
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+            }
+        }
+    }
+}
+
+priv fn wb_rpc_b_async_server_finish(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    state_va: u64,
+    invoked_ok: bool,
+    err_code: i32,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+            .Claimed { lease, value } => {
+                let r: Result<u64, i32> = if !value.is_empty() {
+                    win32_rpcrt4_b.async_server_finish(mut value[0u64], state_va, invoked_ok, err_code)
+                } else {
+                    .Err(WB_RPC_CANNOT_SUPPORT)
+                }
+                tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                r
+            }
+            .Reentrant | .Contended | .Invalid => .Err(WB_RPC_CANNOT_SUPPORT)
+        }
+    }
+}
+
+priv fn wb_rpc_b_transport_exchange(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: win32_rpcrt4_core.RpcTransportMsg,
+    payload: [u8],
+    signal_id: u64,
+) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let wire = win32_rpcrt4_b.RpcTransportExchangeReq {
+        handle: req.handle
+        representation: req.representation
+        buffer: req.buffer
+        length: req.length
+        proc_num: req.proc_num
+        syntax: req.syntax
+        interface_va: req.interface_va
+        token: req.token
+        epv: req.epv
+        import_context: req.import_context
+        flags: req.flags
+    }
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_rpcrt4_b { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    let out: Option<Result<Vec<u8>, i32>> = provide { WaveRpcrt4BHost(sh.share(), false), SlotLease_rpcrt4_b(move ctx) } {
+        if !wb_rpc_b_patch_lease() {
+            .None
+        } else {
+            win32_rpcrt4_b.transport_exchange_unlocked(wire, payload, signal_id)
+        }
+    }
+    std.sync.Shared.release(move meta)
+    match out {
+        .Some(r) => move r
+        .None => .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn wb_rpc_b_transport_exchange_stub(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    stub: u64,
+    end: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_rpcrt4_b { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    let out: Option<Result<u64, i32>> = provide { WaveRpcrt4BHost(sh.share(), false), SlotLease_rpcrt4_b(move ctx) } {
+        if !wb_rpc_b_patch_lease() {
+            .None
+        } else {
+            win32_rpcrt4_b.transport_exchange_stub_unlocked(stub, end)
+        }
+    }
+    std.sync.Shared.release(move meta)
+    match out {
+        .Some(.Ok(v)) => {
+            wb_rpc_b_sync_stub_msg(stub)
+            .Ok(v)
+        }
+        .Some(.Err(e)) => .Err(e)
+        .None => .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn wb_rpc_core_signal_status(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    signal_id: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    win32_rpcrt4_core.signal_status(value[0u64], signal_id)
+                } else {
+                    WB_RPC_OK
+                }
+                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
+                r
+            }
+            .Reentrant | .Contended | .Invalid => WB_RPC_OK
+        }
+    }
+}
+
+priv fn wb_rpc_core_local_server_dispatch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    msg_va: u64,
+    is_async: bool,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_rpcrt4_core { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    let out = provide { WaveRpcrt4CoreHost(sh.share(), false), SlotLease_rpcrt4_core(move ctx) } {
+        win32_rpcrt4_core.run_local_server_scratch_unlocked(msg_va, is_async)
+    }
+    std.sync.Shared.release(move meta)
+    match out {
+        .Some(.Ok(())) => WB_RPC_OK
+        .Some(.Err(e)) => e
+        .None => WB_RPC_CANNOT_SUPPORT
+    }
+}
+
+priv fn wb_rpc_core_association_drop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    assoc_id: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if assoc_id == 0u64 { return }
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_rpcrt4_core { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    provide { WaveRpcrt4CoreHost(sh.share(), false), SlotLease_rpcrt4_core(move ctx) } {
+        win32_rpcrt4_core.association_drop_unlocked(assoc_id)
+    }
+    std.sync.Shared.release(move meta)
+}
+
+priv fn wb_rpc_b_binding_discard(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let dropped: Option<u64> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+            .Claimed { lease, value } => {
+                let d: Option<u64> = if !value.is_empty() {
+                    win32_rpcrt4_b.binding_discard_ret_assoc(mut value[0u64], handle)
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                d
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    if dropped is .Some(assoc_id) {
+        wb_rpc_core_association_drop(sh, assoc_id)
+    }
+}
+
+priv fn wb_rpc_b_ndr_proxy_exchange(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    stub: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_rpcrt4_b { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    let out: Option<Result<(), i32>> = provide { WaveRpcrt4BHost(sh.share(), false), SlotLease_rpcrt4_b(move ctx) } {
+        if !wb_rpc_b_patch_lease() {
+            .None
+        } else {
+            win32_rpcrt4_b.ndr_proxy_exchange_unlocked(stub)
+        }
+    }
+    std.sync.Shared.release(move meta)
+    match out {
+        .Some(r) => r
+        .None => .Err(WB_RPC_CANNOT_SUPPORT)
+    }
+}
+
+priv fn wb_queue_user_apc_tid(
+    tid: u64,
+    func: u64,
+    a0: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if tid == 0u64 { return false }
+    if tid == wb_current_tid().to_u64() {
+        let args: [u64; 3] = [func, 0xFFFF_FFFF_FFFF_FFFEu64, a0]
+        return (wb_fwd(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, args) ?? 0u64) != 0u64
+    }
+    let open_args: [u64; 3] = [0x0010u64, 0u64, tid] // THREAD_SET_CONTEXT
+    let .Some(ht) = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, open_args) else { return false }
+    if ht == 0u64 { return false }
+    defer {
+        let ca: [u64; 1] = [ht]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ca)
+    }
+    let args: [u64; 3] = [func, ht, a0]
+    (wb_fwd(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, args) ?? 0u64) != 0u64
+}

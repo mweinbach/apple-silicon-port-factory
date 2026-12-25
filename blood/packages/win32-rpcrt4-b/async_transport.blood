@@ -270,8 +270,58 @@ priv fn op_async_cancel(mut st: Rpcrt4BState, state_va: u64, code: i32) -> i32 n
         return RPC_INVALID_ASYNC_CALL
     }
     let sig = call.signal_id
+    let err = if code == 0 { RPC_CALL_CANCELLED } else { code }
+    if call.role_kind == 2u8 {
+        call.status = .Some(err)
+        st.async_calls.insert(state_va, call)
+        if sig != 0u64 { let _ = Rpcrt4BHost.signal_cancel(sig, err) }
+        return RPC_OK
+    }
     st.async_calls.insert(state_va, call)
-    Rpcrt4BHost.signal_cancel(sig, if code == 0 { RPC_CALL_CANCELLED } else { code })
+    Rpcrt4BHost.signal_cancel(sig, err)
+}
+
+/// Allocate and bind a server-interpreter `RPC_ASYNC_STATE` (for `win32_rpcrt4_core`).
+pub fn async_server_begin(mut st: Rpcrt4BState, width: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost
+} {
+    let sig = match Rpcrt4BHost.current_call_info() {
+        .Some(f) => f.signal_id
+        .None => 0u64
+    }
+    let state_va = scratch_alloc(mut st, ASYNC_SIZE)
+    if state_va == 0u64 { return .Err(RPC_OUT_OF_MEMORY) }
+    raw_zero(state_va, ASYNC_SIZE)
+    let init_rc = op_async_initialize(st, state_va, ASYNC_SIZE.to_u32())
+    if init_rc != RPC_OK {
+        scratch_free(mut st, state_va)
+        return .Err(init_rc)
+    }
+    if async_bind(mut st, state_va, 2u8, 0u64, width, sig) is .Err(e) {
+        scratch_free(mut st, state_va)
+        return .Err(e)
+    }
+    .Ok(state_va)
+}
+
+/// Complete/retire a server-interpreter `RPC_ASYNC_STATE` (for `win32_rpcrt4_core`).
+pub fn async_server_finish(
+    mut st: Rpcrt4BState,
+    state_va: u64,
+    invoked_ok: bool,
+    err_code: i32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let call_opt = st.async_calls.remove(state_va)
+    scratch_free(mut st, state_va)
+    let .Some(call) = call_opt else { return .Err(RPC_INVALID_ASYNC_HANDLE) }
+    if call.role_kind != 2u8 { return .Err(RPC_INVALID_ASYNC_CALL) }
+    if !invoked_ok {
+        return .Err(if err_code != 0 { err_code } else { RPC_CALL_FAILED })
+    }
+    match call.status {
+        .Some(s) => if s == RPC_OK { .Ok(call.server_value) } else { .Err(s) }
+        .None => .Err(if err_code != 0 { err_code } else { RPC_CALL_FAILED })
+    }
 }
 
 /// Bind a client-interpreter async reply handle (for `win32_rpcrt4_core`).
@@ -381,7 +431,24 @@ priv fn route_validate(st: Rpcrt4BState, r: TransportRoute, msg: RpcMsg) -> Resu
     .Ok(())
 }
 
-priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, input: Vec<u8>, signal_id: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+@derive(Copy)
+priv struct PreparedRouteDispatch {
+    permit: u64
+    incoming: u64
+    msg_va: u64
+    in_va: u64
+    frame_id: u64
+    target_dispatch: u64
+    target_spec: u64
+}
+
+priv fn route_dispatch_prepare(
+    mut st: Rpcrt4BState,
+    r: TransportRoute,
+    client: RpcMsg,
+    input: [u8],
+    signal_id: u64,
+) -> Result<PreparedRouteDispatch, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     route_validate(st, r, client)?
     let op = rpc_msg_op(client)?
     if client.representation != NDR_LOCAL_REP { return .Err(RPC_CANNOT_SUPPORT) }
@@ -416,7 +483,7 @@ priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, 
         Rpcrt4BHost.server_leave(permit, false)
         return .Err(RPC_OUT_OF_MEMORY)
     }
-    raw_write_bytes(in_va, input.view_of())
+    raw_write_bytes(in_va, input)
     raw_wr_u64(msg_va, incoming)
     raw_wr_u32(msg_va + 8u64, NDR_LOCAL_REP)
     raw_wr_u64(msg_va + 16u64, in_va)
@@ -448,46 +515,70 @@ priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, 
             return .Err(e)
         }
     }
-    let disp_rc: i32 = match mgr_interpreter(target.dispatch) {
-        .Some(is_async) => Rpcrt4BHost.local_server_dispatch(msg_va, is_async)
-        .None => if Rpcrt4BHost.valid_callback(target.dispatch) {
-            let _ = Rpcrt4BHost.call_guest8(target.dispatch, msg_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(PreparedRouteDispatch {
+        permit, incoming, msg_va, in_va, frame_id,
+        target_dispatch: target.dispatch,
+        target_spec: target.spec,
+    })
+}
+
+priv fn route_dispatch_invoke(prep: PreparedRouteDispatch) -> i32 needs {
+    port_guest_mem.GuestMemSys, Rpcrt4BHost
+} {
+    match mgr_interpreter(prep.target_dispatch) {
+        .Some(is_async) => Rpcrt4BHost.local_server_dispatch(prep.msg_va, is_async)
+        .None => if Rpcrt4BHost.valid_callback(prep.target_dispatch) {
+            let _ = Rpcrt4BHost.call_guest8(prep.target_dispatch, prep.msg_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
             RPC_OK
         } else {
             RPC_CANNOT_SUPPORT
         }
     }
-    let reply = ndr_msg_retire_reply(mut st, msg_va)
-    let out_h = raw_rd_u64(msg_va)
-    let out_if = raw_rd_u64(msg_va + 40u64)
-    let out_rep = raw_rd_u32(msg_va + 8u64)
-    Rpcrt4BHost.call_pop(frame_id)
-    scratch_free(mut st, msg_va)
-    scratch_free(mut st, in_va)
-    let _ = binding_discard(mut st, incoming)
+}
+
+priv fn route_dispatch_finish(
+    mut st: Rpcrt4BState,
+    prep: PreparedRouteDispatch,
+    disp_rc: i32,
+    signal_id: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let reply = ndr_msg_retire_reply(mut st, prep.msg_va)
+    let out_h = raw_rd_u64(prep.msg_va)
+    let out_if = raw_rd_u64(prep.msg_va + 40u64)
+    let out_rep = raw_rd_u32(prep.msg_va + 8u64)
+    Rpcrt4BHost.call_pop(prep.frame_id)
+    scratch_free(mut st, prep.msg_va)
+    scratch_free(mut st, prep.in_va)
+    let _ = binding_discard(mut st, prep.incoming)
     if disp_rc != RPC_OK {
-        Rpcrt4BHost.server_leave(permit, false)
+        Rpcrt4BHost.server_leave(prep.permit, false)
         return .Err(disp_rc)
     }
     let post_sig = Rpcrt4BHost.signal_status(signal_id)
     if post_sig != RPC_OK {
-        Rpcrt4BHost.server_leave(permit, false)
+        Rpcrt4BHost.server_leave(prep.permit, false)
         return .Err(post_sig)
     }
-    if out_h != incoming || out_if != target.spec || out_rep != NDR_LOCAL_REP {
-        Rpcrt4BHost.server_leave(permit, false)
+    if out_h != prep.incoming || out_if != prep.target_spec || out_rep != NDR_LOCAL_REP {
+        Rpcrt4BHost.server_leave(prep.permit, false)
         return .Err(RPC_BAD_STUB_DATA)
     }
     match reply {
         .Ok(bytes) => {
-            Rpcrt4BHost.server_leave(permit, true)
+            Rpcrt4BHost.server_leave(prep.permit, true)
             .Ok(move bytes)
         }
         .Err(e) => {
-            Rpcrt4BHost.server_leave(permit, false)
+            Rpcrt4BHost.server_leave(prep.permit, false)
             .Err(e)
         }
     }
+}
+
+priv fn route_dispatch(mut st: Rpcrt4BState, r: TransportRoute, client: RpcMsg, input: Vec<u8>, signal_id: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let prep = route_dispatch_prepare(mut st, r, client, input.view_of(), signal_id)?
+    let disp_rc = route_dispatch_invoke(prep)
+    route_dispatch_finish(mut st, prep, disp_rc, signal_id)
 }
 
 priv fn conn_take(mut st: Rpcrt4BState, addr: u64, msg: RpcMsg) -> Result<TransportConn, i32> {

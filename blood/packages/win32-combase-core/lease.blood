@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/*.rs (Wine 11.23 / 12.0-rc2
+// dlls/combase/; Copyright 2002-2007 Robert Shearman for CodeWeavers, and the
+// Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_combase_core` (slot `0x16`), allowing guest callbacks to re-enter
+// `combase.dll` exports without `BUSY re-entrant` collisions.
+namespace win32_combase_core
+
+/// Ownership-transfer lease over `CombaseCoreState` (mirrors `D3dxStateLease`).
+pub service CombaseCoreStateLease {
+    fn take() -> Option<CombaseCoreState>
+    fn put(move st: CombaseCoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum CombaseCoreUnlockedResult {
+    Handled(CombaseCoreOutcome)
+    StateUnavailable
+    Fallback
+}
+
+priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    if fn_va == 0u64 { return .None }
+    if is_internal_token(fn_va) {
+        let .Some(st) = CombaseCoreStateLease.take() else { return .None }
+        let out = invoke_fn(mut st, fn_va, args)
+        CombaseCoreStateLease.put(move st)
+        return out
+    }
+    CombaseCoreHost.call_guest(fn_va, args)
+}
+
+priv fn com_call_add_ref_unlocked(obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Ok(addref) = com_read_slot(obj_va, 1u64) else { return 0u32 }
+    let .Some(raw) = invoke_fn_unlocked(addref, [obj_va]) else { return 0u32 }
+    (raw & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn com_call_release_unlocked(obj_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    if obj_va == 0u64 { return 0u32 }
+    let .Ok(rel) = com_read_slot(obj_va, 2u64) else { return 0u32 }
+    let .Some(raw) = invoke_fn_unlocked(rel, [obj_va]) else { return 0u32 }
+    (raw & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn com_call_qi_unlocked(obj_va: u64, iid: Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let qi = com_read_slot(obj_va, 0u64)?
+    let .Some(st) = CombaseCoreStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let scratch = alloc_scratch(mut st, 24u64)
+    CombaseCoreStateLease.put(move st)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let res = invoke_fn_unlocked(qi, [obj_va, scratch, scratch + 16u64])
+    let out_ptr = guest_rd_u64(scratch + 16u64) ?? 0u64
+    if CombaseCoreStateLease.take() is .Some(st2) {
+        free_scratch(mut st2, scratch)
+        CombaseCoreStateLease.put(move st2)
+    }
+    let .Some(raw) = res else { return .Err(E_NOTIMPL) }
+    let hr = (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { return .Err(hr) }
+    if out_ptr == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out_ptr)
+}
+
+priv fn internal_unmarshal_objref_unlocked(
+    objref_va: u64,
+    ppv_va: u64,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return .Handled(res_i32(E_POINTER)) }
+    if spans_overlap(objref_va, OBJREF_SIZE, ppv_va, 8u64) { return .Handled(res_i32(E_INVALIDARG)) }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    if objref_va == 0u64 || !is_accessible(objref_va, OBJREF_SIZE, false) { return .Handled(res_i32(E_POINTER)) }
+    if CombaseCoreHost.thread_state_closing() { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let .Some(apt) = current_apartment_id(st) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_NOTINITIALIZED))
+    }
+    let .Some(wire) = read_objref_wire(objref_va) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if !is_valid_standard_objref(wire) || wire.oxid_entry == 0u64 || !owns_objref_packet(st, objref_va, wire) {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    let .Some(orec) = st.oxids_by_handle.lookup(wire.oxid_entry) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if orec.oxid != wire.std_ref.oxid {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if !orec.local_process {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_OBJNOTCONNECTED))
+    }
+    let .Some(entry) = st.marshal_entries.lookup(wire.std_ref.ipid) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(CO_E_OBJNOTCONNECTED))
+    }
+    if entry.std_ref != wire.std_ref {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_INVALID_OBJREF))
+    }
+    if entry.owner != apt && !entry.agile {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(RPC_E_WRONG_THREAD))
+    }
+    let req_iid = if wire.iid == GUID_ZERO { entry.iid } else { wire.iid }
+    let identity_va = entry.identity_va
+    let consumed = entry.std_ref.c_public_refs != 0u32
+    if consumed {
+        let _ = remove_marshal_entry(mut st, wire.std_ref.ipid)
+    }
+    CombaseCoreStateLease.put(move st)
+    if !consumed {
+        let _ = com_call_add_ref_unlocked(identity_va)
+    }
+    let qres = com_call_qi_unlocked(identity_va, req_iid)
+    let _ = com_call_release_unlocked(identity_va)
+    let result_va = match qres {
+        .Ok(p) => p
+        .Err(hr) => return .Handled(res_i32(hr))
+    }
+    let closing = CombaseCoreHost.thread_state_closing()
+    let same_apt = if !closing {
+        match CombaseCoreStateLease.take() {
+            .Some(st2) => {
+                let ok = current_apartment_id(st2) == .Some(apt)
+                CombaseCoreStateLease.put(move st2)
+                ok
+            }
+            .None => false
+        }
+    } else {
+        false
+    }
+    if closing || !same_apt {
+        let _ = com_call_release_unlocked(result_va)
+        return .Handled(res_i32(CO_E_OBJNOTCONNECTED))
+    }
+    if !is_accessible(ppv_va, 8u64, true) {
+        let _ = com_call_release_unlocked(result_va)
+        return .Handled(res_i32(E_POINTER))
+    }
+    let _ = guest_wr_u64(ppv_va, result_va)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn ro_report_unhandled_error_unlocked(info_va: u64) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Some(st) = CombaseCoreStateLease.take() else { return .StateUnavailable }
+    let .Some(err_code) = restricted_error_code(st, info_va) else {
+        CombaseCoreStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    CombaseCoreStateLease.put(move st)
+    let _ = com_call_add_ref_unlocked(info_va)
+    match CombaseCoreHost.report_unhandled_error(info_va, err_code) {
+        .Handled(hr) => .Handled(res_i32(hr))
+        .Unavailable => {
+            let _ = com_call_release_unlocked(info_va)
+            .Handled(res_i32(S_OK))
+        }
+    }
+}
+
+/// Dispatch callback-invoking `win32_combase_core` tokens with `CombaseCoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CombaseCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost, CombaseCoreStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 111u32 {
+        return internal_unmarshal_objref_unlocked(a.rcx, a.rdx)
+    }
+    if id == 131u32 {
+        return ro_report_unhandled_error_unlocked(a.rcx)
+    }
+    .Fallback
+}
+
+/// Set per-thread COM call-context pointer (for `win32_combase_b` `ole_tls`).
+pub fn set_thread_call_context(mut state: CombaseCoreState, tid: u32, ctx: u64) {
+    let ts = get_thread_state(state, tid)
+    ts.call_context = ctx
+    set_thread_state(mut state, tid, ts)
+}
+
+/// Set per-thread call cancellation nesting depth (for `win32_combase_b` `ole_tls`).
+pub fn set_thread_cancel_depth(mut state: CombaseCoreState, tid: u32, depth: u32) {
+    let ts = get_thread_state(state, tid)
+    ts.cancel_depth = depth
+    set_thread_state(mut state, tid, ts)
+}
+
+/// Detach and clear all in-process ROT entries on process uninitialize.
+pub fn irot_detach_all(mut state: CombaseCoreState) {
+    state.irot_entries.clear()
+}
+
+/// Shared default apartment context identity `(token, context_guid)` for `tid`.
+pub fn default_apartment_context_identity(
+    mut state: CombaseCoreState,
+    tid: u32,
+) -> Option<(u64, Guid)> needs { port_guest_mem.GuestMemSys } {
+    let .Some(apt) = current_apartment_id_for(state, tid) else { return .None }
+    let tok = if apt.is_mta {
+        ensure_mta_context_token(mut state)
+    } else {
+        ensure_sta_context_token(mut state, tid)
+    }
+    if tok == 0u64 { return .None }
+    let gid = Guid {
+        d1: (apt.id & 0xFFFF_FFFFu64).to_u32()
+        d2: ((apt.id >> 32u32) & 0xFFFFu64).to_u16()
+        d3: if apt.is_mta { 0x4D54u16 } else { 0x5354u16 }
+        d4: [0x80u8, 0x43u8, 0x4Fu8, 0x4Du8, 0x43u8, 0x54u8, 0x58u8, if apt.is_mta { 1u8 } else { 0u8 }]
+    }
+    .Some((tok, gid))
+}

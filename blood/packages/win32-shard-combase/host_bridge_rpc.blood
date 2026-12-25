@@ -246,10 +246,10 @@ priv layer WaveRpcrt4CoreHost(
         let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, args)
     }
 
-    fn wait_step_ms(_ms: u32) -> bool {
-        // `SLOT_RPCRT4_CORE` stays leased for the entire dispatch, so another
-        // thread cannot update `st.signals` while we sleep here.
-        false
+    fn wait_step_ms(ms: u32) -> bool {
+        if wb_slot_owned_here(sh, SLOT_RPCRT4_CORE) { return false }
+        let args: [u64; 1] = [ms.to_u64()]
+        wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, args).is_some()
     }
 
     fn authz_free_context(ctx: u64) -> bool {
@@ -409,16 +409,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn binding_discard(handle: u64) {
-        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
-            sh.with { tbl =>
-            if tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) is .Claimed { lease, value } {
-                if !value.is_empty() {
-                    let _ = win32_rpcrt4_b.binding_discard(mut value[0u64], handle)
-                }
-                tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
-            }
-        }
-        }
+        wb_rpc_b_binding_discard(sh, handle)
     }
 
     fn binding_trim() {}
@@ -540,26 +531,24 @@ priv layer WaveRpcrt4CoreHost(
         obj: win32_rpcrt4_core.UuidKey,
         op: u32,
     ) -> Result<u64, i32> {
-        let .Some(sc) = wb_scratch_alloc(80u64) else { return .Err(WB_RPC_OUT_OF_MEMORY) }
-        defer wb_scratch_free(sc)
-        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 28u64, op)
         let if_b = wb_ifid_to_bytes(iface)
         let obj_b = wb_lohi_to_bytes(obj.lo, obj.hi)
+        let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
         provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
-            match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
-                .Claimed { lease, value } => {
-                    let r = if !value.is_empty() {
-                        win32_rpcrt4_b.managers_method(mut value[0u64], if_b, obj_b, sc.0)
-                    } else {
-                        .Err(WB_RPC_UNKNOWN_IF)
+                match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
+                    .Claimed { lease, value } => {
+                        let r: Result<u64, i32> = if !value.is_empty() {
+                            win32_rpcrt4_b.managers_method_by_key(mut value[0u64], if_b, obj_b, op)
+                        } else {
+                            .Err(WB_RPC_UNKNOWN_IF)
+                        }
+                        tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
+                        r
                     }
-                    tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
-                    r
+                    .Reentrant | .Contended | .Invalid => .Err(WB_RPC_UNKNOWN_IF)
                 }
-                .Reentrant | .Contended | .Invalid => .Err(WB_RPC_UNKNOWN_IF)
             }
-        }
         }
     }
 
@@ -598,13 +587,21 @@ priv layer WaveRpcrt4CoreHost(
         wb_ndr_msg_owned_bounds(owner, msg)
     }
 
-    fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<win32_rpcrt4_core.NdrAllocResult, i32> {
-        .Err(WB_RPC_CANNOT_SUPPORT)
+    fn ndr_msg_get_for_stub(owner: u64, msg: u64, handle: u64, size: u32) -> Result<win32_rpcrt4_core.NdrAllocResult, i32> {
+        wb_rpc_b_ndr_get_for_stub(sh, owner, msg, handle, size)
     }
 
-    fn ndr_msg_snapshot(_o: u64, _m: u64, _l: u64) -> Result<Vec<u8>, i32> { .Err(WB_RPC_INVALID_BINDING) }
-    fn ndr_msg_release(_o: u64, _m: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_INVALID_BINDING) }
-    fn ndr_channel_bounds(_s: u64, _m: u64, _c: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_BAD_STUB_DATA) }
+    fn ndr_msg_snapshot(owner: u64, msg: u64, len: u64) -> Result<Vec<u8>, i32> {
+        wb_rpc_b_ndr_snapshot(sh, owner, msg, len)
+    }
+
+    fn ndr_msg_release(owner: u64, msg: u64) -> Result<(u64, u64), i32> {
+        wb_rpc_b_ndr_release(sh, owner, msg)
+    }
+
+    fn ndr_channel_bounds(stub: u64, msg: u64, channel: u64) -> Result<(u64, u64), i32> {
+        wb_rpc_b_ndr_channel_bounds(sh, stub, msg, channel)
+    }
 
     fn ndr_channel_proxy_init(iface: u64, msg: u64, stub: u64, desc: u64, op: u32) -> Result<(), i32> {
         let args: [u64; 5] = [iface, msg, stub, desc, op.to_u64()]
@@ -617,8 +614,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn ndr_channel_proxy_exchange(stub: u64) -> Result<(), i32> {
-        let args: [u64; 2] = [0u64, stub]
-        wb_rpc_b_unit(sh, "NdrProxySendReceive", args)
+        wb_rpc_b_ndr_proxy_exchange(sh, stub)
     }
 
     fn ndr_channel_proxy_free(stub: u64) -> Result<(), i32> {
@@ -716,26 +712,24 @@ priv layer WaveRpcrt4CoreHost(
         }
     }
 
-    fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
-    fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
+    fn async_server_begin(width: u64) -> Result<u64, i32> {
+        wb_rpc_b_async_server_begin(sh, width)
+    }
 
-    // Local `ncalrpc` dispatch via `I_RpcSendReceive` re-enters `SLOT_RPCRT4_CORE`
-    // (`0x11 -> 0x12 -> 0x11`, e.g. `NdrServerCallAll` / `NdrPipesInitialize`); keep
-    // fail-closed while `SLOT_RPCRT4_CORE` stays leased across callbacks.
+    fn async_server_finish(state_va: u64, invoked_ok: bool, err_code: i32) -> Result<u64, i32> {
+        wb_rpc_b_async_server_finish(sh, state_va, invoked_ok, err_code)
+    }
+
     fn transport_exchange(
-        _req: win32_rpcrt4_core.RpcTransportMsg,
-        _payload: [u8],
-        _signal_id: u64,
+        req: win32_rpcrt4_core.RpcTransportMsg,
+        payload: [u8],
+        signal_id: u64,
     ) -> Result<Vec<u8>, i32> {
-        .Err(WB_RPC_CANNOT_SUPPORT)
+        wb_rpc_b_transport_exchange(sh, req, payload, signal_id)
     }
 
     fn transport_exchange_stub(stub: u64, end: u64) -> Result<u64, i32> {
-        let args: [u64; 2] = [stub, end]
-        match wb_rpc_b_call(sh, SLOT_RPCRT4_CORE, "NdrSendReceive", args) {
-            .Some(r) => r
-            .None => .Err(WB_RPC_CANNOT_SUPPORT)
-        }
+        wb_rpc_b_transport_exchange_stub(sh, stub, end)
     }
 
     fn transport_free(msg_addr: u64) -> Result<(), i32> {
@@ -976,8 +970,7 @@ priv layer WaveRpcrt4BHost(
     fn resolve_thread_handle(handle: u64) -> Option<u64> { wb_resolve_thread_handle(handle) }
 
     fn queue_user_apc(thread_token: u64, func: u64, a0: u64, _a1: u64, _a2: u64) -> bool {
-        let args: [u64; 3] = [func, thread_token, a0]
-        (wb_fwd(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, args) ?? 0u64) != 0u64
+        wb_queue_user_apc_tid(thread_token, func, a0)
     }
 
     fn uuid_create_sequential(out_va: u64) -> Option<i32> {
@@ -1213,7 +1206,9 @@ priv layer WaveRpcrt4BHost(
         }
     }
 
-    fn signal_status(_signal_id: u64) -> i32 { WB_RPC_OK }
+    fn signal_status(signal_id: u64) -> i32 {
+        wb_rpc_core_signal_status(sh, signal_id)
+    }
 
     fn signal_cancel(signal_id: u64, code: i32) -> i32 {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
@@ -1255,17 +1250,7 @@ priv layer WaveRpcrt4BHost(
     }
 
     fn context_association_drop(assoc_id: u64) {
-        let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
-            sh.with { tbl =>
-            if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
-                if !value.is_empty() {
-                    win32_rpcrt4_core.association_drop(mut value[0u64], assoc_id)
-                }
-                tbl.release<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, move lease, move value)
-            }
-        }
-        }
+        wb_rpc_core_association_drop(sh, assoc_id)
     }
 
     fn context_size(stub: u64, memory: u64, format: u64) -> i32 {
@@ -1345,13 +1330,7 @@ priv layer WaveRpcrt4BHost(
     }
 
     fn local_server_dispatch(msg_va: u64, is_async: bool) -> i32 {
-        let sym = if is_async { "NdrAsyncServerCall" } else { "NdrServerCall2" }
-        let args: [u64; 1] = [msg_va]
-        match wb_rpc_core_call(sh, SLOT_RPCRT4_B, sym, args) {
-            .Some(.Ok(v)) => wb_i32_lo(v)
-            .Some(.Err(e)) => e
-            .None => WB_RPC_CANNOT_SUPPORT
-        }
+        wb_rpc_core_local_server_dispatch(sh, msg_va, is_async)
     }
 
     fn local_serialized_fields(

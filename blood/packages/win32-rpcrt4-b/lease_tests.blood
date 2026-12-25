@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs (Wine 12.0-rc2 dlls/rpcrt4/;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `win32_rpcrt4_b` lease/async/ss helpers.
+namespace win32_rpcrt4_b
+
+test "ss_resolve_rejects_non_allocator_rpcrt4_exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Rpcrt4BHost.Unavailable } {
+            let ndr_alloc_va = DISPATCH_BASE + 56u64 * DISPATCH_STRIDE
+            let .Some(ss_alloc_id) = export_id_by_name("RpcSsAllocate") else {
+                assert false
+                return
+            }
+            let .Some(ss_free_id) = export_id_by_name("RpcSsFree") else {
+                assert false
+                return
+            }
+            let ss_alloc_va = DISPATCH_BASE + ss_alloc_id.to_u64() * DISPATCH_STRIDE
+            let ss_free_va = DISPATCH_BASE + ss_free_id.to_u64() * DISPATCH_STRIDE
+            assert ss_resolve(ndr_alloc_va, false).is_none()
+            assert ss_resolve(ss_free_va, false).is_none()
+            assert ss_resolve(ss_alloc_va, false) == .Some(ss_builtin_va(SS_KIND_MANAGED, false))
+            assert ss_resolve(ss_free_va, true) == .Some(ss_builtin_va(SS_KIND_MANAGED, true))
+            assert ss_resolve(0xFFFF_4000_9900_0000u64, false).is_none()
+        }
+    }
+}
+
+test "binding_discard_ret_assoc_only_on_last_ref" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Rpcrt4BState.new()
+        defer st.destroy()
+        let aid = 77u64
+        st.assoc_refs.insert(aid, 2u64)
+        let d1 = BindingDesc {
+            association: aid, object_text: [], id: NIL_UUID, protocol: [],
+            address: [], endpoint: [], options: [], com_timeout: 0u32,
+            server: false, dynamic: false, blocking_fn: 0u64, auth_opaque: 0u64, entry: .None,
+        }
+        let d2 = BindingDesc {
+            association: aid, object_text: [], id: NIL_UUID, protocol: [],
+            address: [], endpoint: [], options: [], com_timeout: 0u32,
+            server: false, dynamic: false, blocking_fn: 0u64, auth_opaque: 0u64, entry: .None,
+        }
+        st.bindings.insert(10u64, move d1)
+        st.bindings.insert(11u64, move d2)
+        assert binding_discard_ret_assoc(mut st, 10u64).is_none()
+        assert binding_discard_ret_assoc(mut st, 11u64) == .Some(aid)
+        assert binding_discard_ret_assoc(mut st, 11u64).is_none()
+    }
+}

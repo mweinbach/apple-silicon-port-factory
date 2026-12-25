@@ -247,11 +247,10 @@ priv fn pipe_send_recv_body(
     .Ok(())
 }
 
-priv fn pipe_send_recv_inner(
+priv fn pipe_send_recv_before_send(
     mut st: Rpcrt4CoreState,
     stub_msg: u64,
     pd: u64,
-    msg_addr: u64,
     pm_base: u64,
     tot: i16,
     scratch16: u64,
@@ -274,7 +273,18 @@ priv fn pipe_send_recv_inner(
             i += 1
         }
     }
-    if pipe_ndr_send(mut st, pd, stub_msg, false) is .Err(e) { return .Err(e) }
+    .Ok(())
+}
+
+priv fn pipe_send_recv_after_send(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+    pd: u64,
+    msg_addr: u64,
+    pm_base: u64,
+    tot: i16,
+    scratch16: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     wr_u32(pd, PD_PARTIAL_BUF_SIZE, 0u32)
     if port_guest_mem.GuestMemSys.rd_u16(pd + PD_OUT_PIPES) == 0u16 {
         let rf = port_guest_mem.GuestMemSys.rd_u32(msg_addr + P_RPC_MSG_FLAGS)
@@ -305,6 +315,20 @@ priv fn pipe_send_recv_inner(
         return pipe_ndr_receive(mut st, pd, stub_msg, 0u32, false)
     }
     .Ok(())
+}
+
+priv fn pipe_send_recv_inner(
+    mut st: Rpcrt4CoreState,
+    stub_msg: u64,
+    pd: u64,
+    msg_addr: u64,
+    pm_base: u64,
+    tot: i16,
+    scratch16: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if pipe_send_recv_before_send(mut st, stub_msg, pd, pm_base, tot, scratch16) is .Err(e) { return .Err(e) }
+    if pipe_ndr_send(mut st, pd, stub_msg, false) is .Err(e) { return .Err(e) }
+    pipe_send_recv_after_send(mut st, stub_msg, pd, msg_addr, pm_base, tot, scratch16)
 }
 
 // ---------------------------------------------------------------------------

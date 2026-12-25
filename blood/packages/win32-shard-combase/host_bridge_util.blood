@@ -1310,22 +1310,13 @@ priv fn wb_winrt2_report_unhandled(
     hr: i32,
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let timeout = wb_claim_timeout(caller_slot, SLOT_T3_WINRT_2)
-    provide { WaveWinrt2Host(sh.share()) } {
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, timeout) {
-                .Claimed { lease, value } => {
-                    let out: Option<i32> = if wb_ensure_winrt2_ready(mut value) {
-                        .Some(win32_t3_winrt_2.report_unhandled_error(mut value[0u64], info_va, hr))
-                    } else {
-                        .None
-                    }
-                    tbl.release<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, move lease, move value)
-                    out
-                }
-                .Reentrant | .Contended | .Invalid => .None
-            }
-        }
+    let meta = new_lease_meta()
+    let ctx = LeaseCtx_t3_winrt_2 { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
+    let out = provide { WaveWinrt2Host(sh.share()), SlotLease_t3_winrt_2(move ctx) } {
+        win32_t3_winrt_2.report_unhandled_error_unlocked(info_va, hr)
     }
+    std.sync.Shared.release(move meta)
+    out
 }
 
 priv fn wb_co_get_ps_clsid_bytes(

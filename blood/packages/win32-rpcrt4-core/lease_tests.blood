@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs (Wine 12.0-rc2 dlls/rpcrt4/;
+// Copyright the Wine project authors). See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Focused unit tests for `win32_rpcrt4_core` async reply retention on invalid destination.
+namespace win32_rpcrt4_core
+
+test "complete_async_reply_preserves_entry_on_invalid_dest" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { Rpcrt4CoreHost.Unavailable } {
+            let st = Rpcrt4CoreState.new()
+            defer st.destroy()
+            let proc = Oi2Proc {
+                desc: 0u64
+                index: 0u64
+                has_flags: false
+                flags: 0u32
+                params: []
+                records: []
+            }
+            let reply_id = 42u64
+            st.async_replies.insert(reply_id, AsyncReply {
+                has_return: true
+                return_width: 8u64
+                ret_val: 0x1122_3344_5566_7788u64
+                proc: move proc
+                values: []
+                dests: []
+            })
+            // NULL destination must fail with RPC_S_INVALID_ARG without consuming the reply.
+            assert complete_async_reply(mut st, reply_id, 0u64) == .Err(RPC_S_INVALID_ARG)
+            assert st.async_replies.contains(reply_id)
+            // Retry with a valid writable destination succeeds and consumes the reply.
+            let dst = scratch_alloc(mut st, 8u64)
+            assert dst != 0u64
+            assert complete_async_reply(mut st, reply_id, dst) == .Ok(())
+            assert port_guest_mem.GuestMemSys.rd_u64(dst) == 0x1122_3344_5566_7788u64
+            assert !st.async_replies.contains(reply_id)
+            scratch_free(mut st, dst)
+        }
+    }
+}

@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/cleanup58.rs (Wine 11.23 /
+// 12.0-rc2 dlls/combase; Copyright 1997 Marcus Meissner, 2004-2008 Robert
+// Shearman for CodeWeavers, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_combase_b` (slot `0x17`), allowing disconnect callbacks to re-enter
+// `InternalCoRegisterDisconnectCallback` / `InternalCoUnregisterDisconnectCallback`.
+namespace win32_combase_b
+
+/// Ownership-transfer lease over `CombaseBState` (mirrors `D3dxStateLease`).
+pub service CombaseBStateLease {
+    fn take() -> Option<CombaseBState>
+    fn put(move st: CombaseBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum CombaseBUnlockedResult {
+    Handled(CombaseBOutcome)
+    StateUnavailable
+    Fallback
+}
+
+priv fn com_invoke_fn_unlocked(fn_va: u64, obj_va: u64, extra: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if is_com_vtable_va(fn_va) {
+        let .Some(st) = CombaseBStateLease.take() else { return .None }
+        let out = com_invoke_fn(mut st, fn_va, obj_va, extra)
+        CombaseBStateLease.put(move st)
+        return out
+    }
+    let all: Vec<u64> = Vec.with_capacity(1u64 + extra.len())
+    all.push(obj_va)
+    for v in extra { all.push(v) }
+    CombaseBHost.call_guest(fn_va, all.view_of())
+}
+
+priv fn com_release_unlocked(obj_va: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 { return }
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    let target_res = validate_com_method(st, obj_va, 2u64)
+    CombaseBStateLease.put(move st)
+    if target_res is .Ok(fn_va) {
+        let empty: [u64; 0] = []
+        let _ = com_invoke_fn_unlocked(fn_va, obj_va, empty)
+    }
+}
+
+priv fn disc_invoke_on_disconnect_unlocked(cb_va: u64, context: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    let target_res = validate_com_method(st, cb_va, 3u64)
+    CombaseBStateLease.put(move st)
+    if target_res is .Ok(fn_va) {
+        let args: [u64; 1] = [context]
+        let _ = com_invoke_fn_unlocked(fn_va, cb_va, args)
+    }
+}
+
+priv fn cleanup_notify_disconnect_unlocked(apt: ApartmentId, canonical: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let key = AptObjKey { apartment: apt, canonical }
+    let .Some(st) = CombaseBStateLease.take() else { return }
+    if st.disc_epoch.lookup(key) is .Some(ep) {
+        st.disc_epoch.insert(key, wrap_inc64(ep))
+    }
+    if st.disc_epoch_agile.lookup(canonical) is .Some(ep) {
+        st.disc_epoch_agile.insert(canonical, wrap_inc64(ep))
+    }
+    if st.disc_order.is_empty() {
+        CombaseBStateLease.put(move st)
+        return
+    }
+    let has_matching = false
+    let has_agile = false
+    for i in 0u64..st.disc_order.len() {
+        let c = st.disc_order[i]
+        if st.disc_entries.lookup(c) is .Some(.Pending(p)) {
+            if p.canonical == canonical && (p.owner == apt || p.agile) {
+                has_matching = true
+                if p.agile { has_agile = true }
+            }
+        }
+    }
+    if !has_matching {
+        CombaseBStateLease.put(move st)
+        return
+    }
+    st.disc_active.insert(key, (st.disc_active.lookup(key) ?? 0u64) + 1u64)
+    if has_agile {
+        st.disc_active_agile.insert(canonical, (st.disc_active_agile.lookup(canonical) ?? 0u64) + 1u64)
+    }
+    CombaseBStateLease.put(move st)
+
+    loop {
+        let .Some(st_l) = CombaseBStateLease.take() else { break }
+        let popped = disc_pop_matching(mut st_l, apt, canonical)
+        CombaseBStateLease.put(move st_l)
+        let .Some(p) = popped else { break }
+        disc_invoke_on_disconnect_unlocked(p.callback_va, p.context)
+        com_release_unlocked(p.callback_va)
+    }
+
+    if CombaseBStateLease.take() is .Some(st_end) {
+        if st_end.disc_active.lookup(key) is .Some(d) {
+            if d <= 1u64 {
+                let _ = st_end.disc_active.remove(key)
+            } else {
+                st_end.disc_active.insert(key, d - 1u64)
+            }
+        }
+        if has_agile {
+            if st_end.disc_active_agile.lookup(canonical) is .Some(d) {
+                if d <= 1u64 {
+                    let _ = st_end.disc_active_agile.remove(canonical)
+                } else {
+                    st_end.disc_active_agile.insert(canonical, d - 1u64)
+                }
+            }
+        }
+        CombaseBStateLease.put(move st_end)
+    }
+}
+
+priv fn co_disconnect_object_unlocked(obj_va: u64, reserved: u32) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 || reserved != 0u32 { return .Handled(res_i32(E_INVALIDARG)) }
+    let owner = packet_owner_current()
+    let .Some(st) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let ident_res = iface_query(mut st, obj_va, IID_IUNKNOWN)
+    let .Ok(ident_va) = ident_res else {
+        CombaseBStateLease.put(move st)
+        return match ident_res {
+            .Err(hr) => .Handled(res_i32(hr))
+            .Ok(_) => .Handled(res_i32(E_FAIL))
+        }
+    }
+    let m_res = iface_optional(mut st, obj_va, IID_IMARSHAL)
+    match m_res {
+        .Ok(.Some(m_va)) => {
+            let target_res = validate_com_method(st, m_va, 8u64)
+            CombaseBStateLease.put(move st)
+            let hr_res: Result<i32, i32> = match target_res {
+                .Ok(fn_va) => {
+                    let args: [u64; 1] = [0u64]
+                    match com_invoke_fn_unlocked(fn_va, m_va, args) {
+                        .Some(v) => .Ok((v & 0xFFFF_FFFFu64).to_u32().cast_signed())
+                        .None => .Err(E_POINTER)
+                    }
+                }
+                .Err(hr) => .Err(hr)
+            }
+            com_release_unlocked(m_va)
+            match hr_res {
+                .Ok(hr) => if hr < 0i32 {
+                    com_release_unlocked(ident_va)
+                    return .Handled(res_i32(hr))
+                }
+                .Err(hr) => {
+                    com_release_unlocked(ident_va)
+                    return .Handled(res_i32(hr))
+                }
+            }
+        }
+        .Ok(.None) => {
+            CombaseBStateLease.put(move st)
+            if !owner.is_apartment {
+                com_release_unlocked(ident_va)
+                return .Handled(res_i32(CO_E_NOTINITIALIZED))
+            }
+        }
+        .Err(hr) => {
+            CombaseBStateLease.put(move st)
+            com_release_unlocked(ident_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+    if packet_owner_ensure(owner) is .Err(hr) {
+        com_release_unlocked(ident_va)
+        return .Handled(res_i32(hr))
+    }
+    let .Some(st2) = CombaseBStateLease.take() else { return .StateUnavailable }
+    revoke_for_disconnect(mut st2, owner, ident_va)
+    CombaseBStateLease.put(move st2)
+    if owner.is_apartment {
+        cleanup_notify_disconnect_unlocked(owner.apartment, ident_va)
+        CombaseBHost.objref124_notify_disconnect(owner.apartment, ident_va)
+    }
+    com_release_unlocked(ident_va)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn internal_co_unregister_disc_unlocked(reg_va: u64) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if reg_va == 0u64 { return .Handled(res_i32(E_INVALIDARG)) }
+    let .Some(st) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let .Some(entry) = st.disc_entries.remove(reg_va) else {
+        CombaseBStateLease.put(move st)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let cb_to_rel: u64 = 0u64
+    if entry is .Pending(p) {
+        let i = st.disc_order.len()
+        while i > 0u64 {
+            i -= 1u64
+            if st.disc_order[i] == reg_va {
+                st.disc_order = vec_remove_u64(st.disc_order, i)
+                break
+            }
+        }
+        cb_to_rel = p.callback_va
+    }
+    CombaseBStateLease.put(move st)
+    if cb_to_rel != 0u64 {
+        com_release_unlocked(cb_to_rel)
+    }
+    .Handled(res_i32(S_OK))
+}
+
+priv fn com_qi_raw_unlocked(
+    obj_va: u64,
+    iid: Guid,
+) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    if obj_va == 0u64 { return .Some(.Err(E_POINTER)) }
+    let .Some(st) = CombaseBStateLease.take() else { return .None }
+    let fn_va = match validate_com_method(st, obj_va, 0u64) {
+        .Ok(t) => t
+        .Err(hr) => {
+            CombaseBStateLease.put(move st)
+            return .Some(.Err(hr))
+        }
+    }
+    let sc = alloc_scratch(mut st, 24u64)
+    CombaseBStateLease.put(move st)
+    if sc == 0u64 { return .Some(.Err(E_OUTOFMEMORY)) }
+    let _ = guest_write_guid(sc, iid)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let args: [u64; 2] = [sc, sc + 16u64]
+    let raw_opt = com_invoke_fn_unlocked(fn_va, obj_va, args)
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    let .Some(st2) = CombaseBStateLease.take() else { return .None }
+    free_scratch(mut st2, sc)
+    let hr = match raw_opt {
+        .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_FAIL
+    }
+    let res: Result<u64, i32> = if hr != S_OK || out == 0u64 {
+        .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    } else if validate_com_method(st2, out, 2u64) is .Err(_) {
+        .Err(E_POINTER)
+    } else {
+        .Ok(out)
+    }
+    CombaseBStateLease.put(move st2)
+    .Some(res)
+}
+
+priv fn iface_query_unlocked(
+    obj_va: u64,
+    iid: Guid,
+) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let owner = packet_owner_current()
+    let .Some(res) = com_qi_raw_unlocked(obj_va, iid) else { return .None }
+    match res {
+        .Ok(ptr) => {
+            if packet_owner_ensure(owner) is .Err(hr) {
+                com_release_unlocked(ptr)
+                return .Some(.Err(hr))
+            }
+            .Some(.Ok(ptr))
+        }
+        .Err(hr) => {
+            if hr != E_POINTER && packet_owner_ensure(owner) is .Err(eh) {
+                return .Some(.Err(eh))
+            }
+            .Some(.Err(hr))
+        }
+    }
+}
+
+priv fn internal_co_register_disc_unlocked(
+    object_va: u64,
+    flags: u32,
+    cb_va: u64,
+    cookie_ctx: u64,
+    out_reg_va: u64,
+) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(st0) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let pre_err: Option<i32> = if wire_check(st0, out_reg_va, 8u64, true).is_err() {
+        .Some(E_POINTER)
+    } else {
+        port_guest_mem.GuestMemSys.wr_u64(out_reg_va, 0u64)
+        if (flags & MSHLFLAGS_INVALID_MASK) != 0u32 {
+            .Some(E_INVALIDARG)
+        } else {
+            .None
+        }
+    }
+    CombaseBStateLease.put(move st0)
+    if pre_err is .Some(hr) { return .Handled(res_i32(hr)) }
+    let .Some(apt) = CombaseBHost.current_apartment_id() else { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    if CombaseBHost.thread_state_closing() { return .Handled(res_i32(CO_E_NOTINITIALIZED)) }
+    if object_va == 0u64 { return .Handled(res_i32(E_UNEXPECTED)) }
+    let .Some(st_v) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let v_res = disc_validate_cb(st_v, cb_va)
+    CombaseBStateLease.put(move st_v)
+    if v_res is .Err(hr) { return .Handled(res_i32(hr)) }
+
+    let .Some(canon_res) = iface_query_unlocked(object_va, IID_IUNKNOWN) else { return .StateUnavailable }
+    let canonical_va = match canon_res {
+        .Ok(u) => u
+        .Err(hr) => return .Handled(res_i32(hr))
+    }
+    let .Some(nm_res) = iface_query_unlocked(object_va, IID_INO_MARSHAL) else { return .StateUnavailable }
+    match nm_res {
+        .Ok(nm) => {
+            com_release_unlocked(nm)
+            com_release_unlocked(canonical_va)
+            return .Handled(res_i32(CO_E_NOT_SUPPORTED))
+        }
+        .Err(hr) => if hr != E_NOINTERFACE {
+            com_release_unlocked(canonical_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+    let .Some(ag_res) = iface_query_unlocked(object_va, IID_IAGILE_OBJECT) else { return .StateUnavailable }
+    let agile = match ag_res {
+        .Ok(ag) => {
+            com_release_unlocked(ag)
+            true
+        }
+        .Err(hr) => if hr != E_NOINTERFACE {
+            com_release_unlocked(canonical_va)
+            return .Handled(res_i32(hr))
+        } else {
+            false
+        }
+    }
+    if CombaseBHost.current_apartment_id() != .Some(apt) || CombaseBHost.thread_state_closing() {
+        com_release_unlocked(canonical_va)
+        return .Handled(res_i32(CO_E_NOTINITIALIZED))
+    }
+    let .Some(st1) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let add_ref_fn = match disc_validate_cb(st1, cb_va) {
+        .Ok(t) => t
+        .Err(hr) => {
+            CombaseBStateLease.put(move st1)
+            com_release_unlocked(canonical_va)
+            return .Handled(res_i32(hr))
+        }
+    }
+    if disc_is_disconnecting(st1, apt, canonical_va, agile) {
+        CombaseBStateLease.put(move st1)
+        com_release_unlocked(canonical_va)
+        return .Handled(res_i32(E_UNEXPECTED))
+    }
+    let (ep_before, agile_ep_before) = disc_begin_in_flight(mut st1, apt, canonical_va, agile)
+    CombaseBStateLease.put(move st1)
+
+    let empty: [u64; 0] = []
+    let _ = com_invoke_fn_unlocked(add_ref_fn, cb_va, empty)
+
+    let still_apt = CombaseBHost.current_apartment_id() == .Some(apt) && !CombaseBHost.thread_state_closing()
+    let .Some(st2) = CombaseBStateLease.take() else { return .StateUnavailable }
+    let reg_res: Result<u64, i32> = if !still_apt {
+        .Err(CO_E_NOTINITIALIZED)
+    } else if disc_is_disconnecting(st2, apt, canonical_va, agile)
+        || !disc_epoch_unchanged(st2, apt, canonical_va, agile, ep_before, agile_ep_before)
+    {
+        .Err(E_UNEXPECTED)
+    } else if wire_check(st2, out_reg_va, 8u64, true).is_err() {
+        .Err(E_POINTER)
+    } else {
+        let cookie = disc_alloc_cookie(mut st2)
+        st2.disc_entries.insert(cookie, .Pending(PendingDisconnect {
+            owner: apt,
+            canonical: canonical_va,
+            agile,
+            callback_va: cb_va,
+            context: cookie_ctx,
+        }))
+        st2.disc_order.push(cookie)
+        .Ok(cookie)
+    }
+    disc_end_in_flight(mut st2, apt, canonical_va, agile)
+    CombaseBStateLease.put(move st2)
+    match reg_res {
+        .Ok(cookie) => {
+            port_guest_mem.GuestMemSys.wr_u64(out_reg_va, cookie)
+            com_release_unlocked(canonical_va)
+            .Handled(res_i32(S_OK))
+        }
+        .Err(hr) => {
+            com_release_unlocked(cb_va)
+            com_release_unlocked(canonical_va)
+            .Handled(res_i32(hr))
+        }
+    }
+}
+
+/// Dispatch callback-invoking `win32_combase_b` tokens with `CombaseBStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CombaseBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseBHost, CombaseBStateLease
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == 4u32 {
+        return co_disconnect_object_unlocked(a.rcx, a.u32(1u64))
+    }
+    if id == 30u32 {
+        return internal_co_register_disc_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))
+    }
+    if id == 32u32 {
+        return internal_co_unregister_disc_unlocked(a.rcx)
+    }
+    .Fallback
+}

@@ -287,24 +287,37 @@ priv fn pipes_init_body(
 // 4. NdrMarkNextActivePipe & 5. NdrIsAppDoneWithPipes
 // ---------------------------------------------------------------------------
 
-priv fn pipe_mark_next_inner(mut st: Rpcrt4CoreState, pd: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
-    let .Some(sess) = pipe_session_lookup(st, pd, 0u64) else { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
+@derive(Copy)
+priv enum PipeMarkNextPrep {
+    Done(Result<(), i32>)
+    CallInit {
+        tgt: u64
+        helper: u64
+        pm: u64
+        prev_st: u16
+        target_flag: u16
+        sess_stub_msg: u64
+    }
+}
+
+priv fn pipe_mark_next_prepare(mut st: Rpcrt4CoreState, pd: u64) -> PipeMarkNextPrep needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
+    let .Some(sess) = pipe_session_lookup(st, pd, 0u64) else { return .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT))) }
     if port_guest_mem.GuestMemSys.rd_u16(pd + PD_PIPE_VERSION) != P_PIPE_VERSION {
-        return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT))
+        return .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)))
     }
     let cur = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_CURRENT_PIPE))
     let total = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_TOTAL_PIPES))
     let pm_base = port_guest_mem.GuestMemSys.rd_u64(pd + PD_PIPE_MSG)
     if total != sess.total_pipes || pm_base != sess.pipe_msg_base || total < 0 || (total > 0 && pm_base == 0u64) {
-        return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT))
+        return .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)))
     }
     let (start_idx, target_flag) = if cur == -1 {
         let inp = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_IN_PIPES))
         (0i32, if inp != 0 { PF_IN } else { PF_OUT })
     } else {
-        let pm = match pipe_msg_at(pm_base, cur, total) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
-        if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+        let pm = match pipe_msg_at(pm_base, cur, total) { .Ok(v) => v, .Err(e) => return .Done(.Err(pipe_error(mut st, pd, e))) }
+        if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
         let ps = port_guest_mem.GuestMemSys.rd_u16(pm + PM_PIPE_STATUS)
         let pf = port_guest_mem.GuestMemSys.rd_u16(pm + PM_PIPE_FLAGS)
         wr_u16(pm, PM_PIPE_STATUS, P_STATUS_PROCESSED)
@@ -313,60 +326,81 @@ priv fn pipe_mark_next_inner(mut st: Rpcrt4CoreState, pd: u64) -> Result<(), i32
         if ps == P_STATUS_OUT {
             if (pf & PF_LAST_OUT) != 0u16 {
                 pipe_session_mark_completed(mut st, pd)
-                return .Ok(())
+                return .Done(.Ok(()))
             }
             (cur.to_i32() + 1, PF_OUT)
         } else if ps == P_STATUS_IN && (pf & PF_LAST_IN) != 0u16 {
             let stub_msg = port_guest_mem.GuestMemSys.rd_u64(pm + PM_STUB_MSG)
-            if stub_msg != sess.stub_msg { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
-            if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
+            if stub_msg != sess.stub_msg { return .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT))) }
+            if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Done(.Err(e)) }
             let msg_addr = port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_RPC_MSG)
-            if msg_addr != sess.msg_addr { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
-            if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+            if msg_addr != sess.msg_addr { return .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT))) }
+            if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
             let db = port_guest_mem.GuestMemSys.rd_u64(pd + PD_DISPATCH_BUF)
             if port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_BUFFER) != db {
                 pipe_free_buf_if_owned(mut st, stub_msg, msg_addr)
                 wr_u64(msg_addr, P_RPC_MSG_BUFFER, db)
             }
-            if pipe_reset_to_dispatch(mut st, pd, stub_msg) is .Err(e) { return .Err(e) }
+            if pipe_reset_to_dispatch(mut st, pd, stub_msg) is .Err(e) { return .Done(.Err(e)) }
             if port_guest_mem.GuestMemSys.rd_u16(pd + PD_OUT_PIPES) == 0u16 {
                 pipe_session_mark_completed(mut st, pd)
-                return .Ok(())
+                return .Done(.Ok(()))
             }
             (0i32, PF_OUT)
         } else {
             (cur.to_i32() + 1, if ps == P_STATUS_IN { PF_IN } else { PF_OUT })
         }
     }
-    let found_idx = -1i32
     let i = start_idx
     while i < total.to_i32() {
         let i16v = i.to_i16()
-        let pm = match pipe_msg_at(pm_base, i16v, total) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
-        if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+        let pm = match pipe_msg_at(pm_base, i16v, total) { .Ok(v) => v, .Err(e) => return .Done(.Err(pipe_error(mut st, pd, e))) }
+        if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Done(.Err(e)) }
         let fl = port_guest_mem.GuestMemSys.rd_u16(pm + PM_PIPE_FLAGS)
         if (fl & target_flag) != 0u16 {
             let prev_st = port_guest_mem.GuestMemSys.rd_u16(pm + PM_PIPE_STATUS)
             wr_u16(pd, PD_CURRENT_PIPE, i16_to_u16(i16v))
             wr_u16(pm, PM_PIPE_STATUS, if target_flag == PF_IN { P_STATUS_IN } else { P_STATUS_OUT })
-            if pipe_helper_call(mut st, pd, sess.stub_msg, HS_INIT_PIPE_STATE, pm, 0u64, 0u64) is .Err(e) {
-                if is_accessible(mut st, pd, P_DESC_SIZE, true) { wr_u16(pd, PD_CURRENT_PIPE, 0xFFFFu16) }
-                if is_accessible(mut st, pm, P_MSG_SIZE, true) { wr_u16(pm, PM_PIPE_STATUS, prev_st) }
-                return .Err(pipe_error(mut st, pd, e))
+            let gh = match ndr_rd_u64(mut st, pd, PD_PIPE_HELPER) { .Ok(v) => v, .Err(_) => 0u64 }
+            let tgt_res: Result<u64, i32> = if gh != sess.helper.helper {
+                .Err(RPC_X_BAD_STUB_DATA)
+            } else {
+                pipe_helper_verify(mut st, sess.helper, HS_INIT_PIPE_STATE)
             }
-            if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
-            if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Err(e) }
-            let eop = port_guest_mem.GuestMemSys.rd_u32(pd + PD_ST_END_OF_PIPE)
-            wr_u32(pd, PD_ST_END_OF_PIPE, eop & ~P_EOP_DONE)
-            found_idx = i
-            break
+            match tgt_res {
+                .Ok(tgt) => return .CallInit { tgt, helper: sess.helper.helper, pm, prev_st, target_flag, sess_stub_msg: sess.stub_msg }
+                .Err(e) => {
+                    if is_accessible(mut st, pd, P_DESC_SIZE, true) { wr_u16(pd, PD_CURRENT_PIPE, 0xFFFFu16) }
+                    if is_accessible(mut st, pm, P_MSG_SIZE, true) { wr_u16(pm, PM_PIPE_STATUS, prev_st) }
+                    return .Done(.Err(pipe_error(mut st, pd, e)))
+                }
+            }
         }
         i += 1
     }
-    if found_idx < 0 { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
-    let pm = match pipe_msg_at(pm_base, found_idx.to_i16(), total) { .Ok(v) => v, .Err(e) => return .Err(pipe_error(mut st, pd, e)) }
+    .Done(.Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)))
+}
+
+priv fn pipe_mark_next_finish(
+    mut st: Rpcrt4CoreState,
+    pd: u64,
+    pm: u64,
+    prev_st: u16,
+    target_flag: u16,
+    sess_stub_msg: u64,
+    call_res: Result<u64, i32>,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if call_res is .Err(e) {
+        if is_accessible(mut st, pd, P_DESC_SIZE, true) { wr_u16(pd, PD_CURRENT_PIPE, 0xFFFFu16) }
+        if is_accessible(mut st, pm, P_MSG_SIZE, true) { wr_u16(pm, PM_PIPE_STATUS, prev_st) }
+        return .Err(pipe_error(mut st, pd, e))
+    }
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { return .Err(e) }
+    if ndr_access(mut st, pm, P_MSG_SIZE, true) is .Err(e) { return .Err(e) }
+    let eop = port_guest_mem.GuestMemSys.rd_u32(pd + PD_ST_END_OF_PIPE)
+    wr_u32(pd, PD_ST_END_OF_PIPE, eop & ~P_EOP_DONE)
     let stub_msg = port_guest_mem.GuestMemSys.rd_u64(pm + PM_STUB_MSG)
-    if stub_msg != sess.stub_msg { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
+    if stub_msg != sess_stub_msg { return .Err(pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)) }
     if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { return .Err(e) }
     if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8
         && target_flag == PF_OUT
@@ -382,6 +416,16 @@ priv fn pipe_mark_next_inner(mut st: Rpcrt4CoreState, pd: u64) -> Result<(), i32
         wr_u16(pd, PD_FLAGS, f | PD_FLAG_SERVER_OUT_ALLOCED)
     }
     .Ok(())
+}
+
+priv fn pipe_mark_next_inner(mut st: Rpcrt4CoreState, pd: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    match pipe_mark_next_prepare(mut st, pd) {
+        .Done(r) => r
+        .CallInit { tgt, helper, pm, prev_st, target_flag, sess_stub_msg } => {
+            let call_res = call_guest8_or_err(tgt, helper, pm, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            pipe_mark_next_finish(mut st, pd, pm, prev_st, target_flag, sess_stub_msg, call_res)
+        }
+    }
 }
 
 priv fn op_mark_next_active_pipe(mut st: Rpcrt4CoreState, pd: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {

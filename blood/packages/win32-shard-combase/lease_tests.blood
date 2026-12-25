@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for the generated `lease_service` (`SlotLease_*`)
+/// ownership-transfer layers in `win32_shard_combase`.
+namespace win32_shard_combase
+
+priv fn nested_reacquire_combase_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let inner_meta = new_lease_meta()
+    let inner_ctx = LeaseCtx_combase_c { sh: sh.share(), meta: inner_meta.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_combase_c(move inner_ctx) } {
+        if win32_combase_c.CombaseCStateLease.take() is .Some(st) {
+            win32_combase_c.CombaseCStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = inner_meta.with { m => m.status.load(.Acquire) }
+    std.sync.Shared.release(move inner_meta)
+    (ok, status)
+}
+
+test "slot_lease_reentrancy_and_busy" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else {
+            assert false
+            return
+        }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let meta = new_lease_meta()
+        let ctx = LeaseCtx_combase_c { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+        provide { SlotLease_combase_c(move ctx) } {
+            // Lazy-initializes empty slot on first take.
+            let .Some(st) = win32_combase_c.CombaseCStateLease.take() else {
+                assert false
+                return
+            }
+            // Double-take on same layer while held returns None with BUSY.
+            assert win32_combase_c.CombaseCStateLease.take().is_none()
+            // Nested layer on the same thread while outer holds slot sees BUSY.
+            let (held_ok, held_st) = nested_reacquire_combase_c(sh)
+            assert !held_ok
+            assert held_st == LEASE_STATUS_BUSY
+            // Once put back, nested layer on the same thread succeeds cleanly.
+            win32_combase_c.CombaseCStateLease.put(move st)
+            let (free_ok, free_st) = nested_reacquire_combase_c(sh)
+            assert free_ok
+            assert free_st == LEASE_STATUS_OK
+        }
+        let st_after = meta.with { m => m.status.load(.Acquire) }
+        assert st_after == LEASE_STATUS_BUSY
+        std.sync.Shared.release(move meta)
+    }
+}
+
+test "slot_lease_defer_releases_unreturned_slot" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else {
+            assert false
+            return
+        }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let meta = new_lease_meta()
+        let ctx = LeaseCtx_combase_c { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+        provide { SlotLease_combase_c(move ctx) } {
+            let st_opt = win32_combase_c.CombaseCStateLease.take()
+            assert st_opt.is_some()
+            // Intentionally exit scope without calling `put` to verify `defer` releases the slot.
+            if st_opt is .Some(st) { st.destroy() }
+        }
+        std.sync.Shared.release(move meta)
+        // Subsequent claim must succeed without deadlocking or reporting BUSY.
+        let (ok, status) = nested_reacquire_combase_c(sh)
+        assert ok
+        assert status == LEASE_STATUS_OK
+    }
+}

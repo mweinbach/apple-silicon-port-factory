@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4.rs (Wine 12.0-rc2 dlls/rpcrt4/;
+// Copyright 2000 Huw D M Davies for CodeWeavers, 2002 Ove Kaven, TransGaming
+// Technologies, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+// `win32_rpcrt4_core` (slot `0x11`), allowing object-inquiry callbacks,
+// local `ncalrpc` server calls, and NDR pipes to re-enter without `BUSY`.
+namespace win32_rpcrt4_core
+
+/// Ownership-transfer lease over `Rpcrt4CoreState` (mirrors `D3dxStateLease`).
+pub service Rpcrt4CoreStateLease {
+    fn take() -> Option<Rpcrt4CoreState>
+    fn put(move st: Rpcrt4CoreState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Rpcrt4CoreUnlockedResult {
+    Handled(u64)
+    RaiseException(u32)
+    StateUnavailable
+    Fallback
+}
+
+priv fn rpc_c_raise(id: u32, code: i32) -> Rpcrt4CoreUnlockedResult needs { Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    let name = LOCAL_EXPORT_NAMES[id.to_u64()].clone()
+    if Rpcrt4CoreStateLease.take() is .Some(st) {
+        raise_rpc(mut st, id, name, code)
+        st.clear_last_exception()
+        Rpcrt4CoreStateLease.put(move st)
+    } else {
+        Rpcrt4CoreHost.raise_exception(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE, name, code.cast_unsigned())
+    }
+    .RaiseException(code.cast_unsigned())
+}
+
+priv fn rpc_c_finish_u64(id: u32, r: Result<u64, i32>) -> Rpcrt4CoreUnlockedResult needs { Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    match r {
+        .Ok(v) => .Handled(v)
+        .Err(code) => rpc_c_raise(id, code)
+    }
+}
+
+priv fn rpc_c_finish_unit(id: u32, r: Result<(), i32>) -> Rpcrt4CoreUnlockedResult needs { Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    match r {
+        .Ok(()) => .Handled(0u64)
+        .Err(code) => rpc_c_raise(id, code)
+    }
+}
+
+priv fn rpc_c_finish_i32(id: u32, r: Result<i32, i32>) -> Rpcrt4CoreUnlockedResult needs { Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    match r {
+        .Ok(v) => .Handled(i32_rax(v))
+        .Err(code) => rpc_c_raise(id, code)
+    }
+}
+
+priv fn op_object_inq_type_unlocked(
+    obj_ptr: u64,
+    out_ptr: u64,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if out_ptr != 0u64 && !is_accessible(mut st, out_ptr, 16u64, true) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(RPC_S_INVALID_ARG))
+    }
+    let .Some(obj) = uuid_input(mut st, obj_ptr) else {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(RPC_S_INVALID_ARG))
+    }
+    if obj.is_nil() {
+        Rpcrt4CoreStateLease.put(move st)
+        if out_ptr != 0u64 { wr_uuid(out_ptr, 0u64, UuidKey {}) }
+        return .Handled(i32_rax(RPC_S_OK))
+    }
+    if st.object_types.lookup(obj) is .Some(known) {
+        Rpcrt4CoreStateLease.put(move st)
+        if out_ptr != 0u64 { wr_uuid(out_ptr, 0u64, known) }
+        return .Handled(i32_rax(RPC_S_OK))
+    }
+    let inq = st.object_inquiry
+    if inq == 0u64 {
+        Rpcrt4CoreStateLease.put(move st)
+        if out_ptr != 0u64 { wr_uuid(out_ptr, 0u64, UuidKey {}) }
+        return .Handled(i32_rax(RPC_S_OBJECT_NOT_FOUND))
+    }
+    if !Rpcrt4CoreHost.valid_callback(inq) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(RPC_S_INVALID_ARG))
+    }
+    let scratch = scratch_alloc(mut st, 40u64)
+    Rpcrt4CoreStateLease.put(move st)
+    if scratch == 0u64 { return .Handled(i32_rax(RPC_S_OUT_OF_MEMORY)) }
+    wr_uuid(scratch, 0u64, obj)
+    wr_uuid(scratch, 16u64, UuidKey {})
+    wr_u32(scratch, 32u64, RPC_S_OBJECT_NOT_FOUND.cast_unsigned())
+    let called = Rpcrt4CoreHost.call_guest8(inq, scratch, scratch + 16u64, scratch + 32u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let value = UuidKey {
+        lo: port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+        hi: port_guest_mem.GuestMemSys.rd_u64(scratch + 24u64)
+    }
+    let status = port_guest_mem.GuestMemSys.rd_u32(scratch + 32u64).cast_signed()
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    scratch_free(mut st2, scratch)
+    let out_ok = out_ptr == 0u64 || is_accessible(mut st2, out_ptr, 16u64, true)
+    Rpcrt4CoreStateLease.put(move st2)
+    if called.is_none() { return .Handled(i32_rax(RPC_S_CANNOT_SUPPORT)) }
+    if !out_ok { return .Handled(i32_rax(RPC_S_INVALID_ARG)) }
+    if out_ptr != 0u64 { wr_uuid(out_ptr, 0u64, value) }
+    .Handled(i32_rax(status))
+}
+
+priv fn op_ndr_ns_send_receive_unlocked(
+    stub: u64,
+    end: u64,
+    auto_va: u64,
+) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let owner = match ndr_rd_u64(mut st, stub, 0u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    let binding = match ndr_rd_u64(mut st, owner, 0u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    let auto_h = match ndr_rd_u64(mut st, auto_va, 0u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    Rpcrt4CoreStateLease.put(move st)
+    if binding == 0u64 || auto_h != binding { return .Some(.Err(RPC_S_INVALID_BINDING)) }
+    .Some(Rpcrt4CoreHost.transport_exchange_stub(stub, end))
+}
+
+priv fn local_execute_unlocked(
+    src: LocalSource,
+    stk: Oi2Stack,
+    is_async: bool,
+) -> Option<Result<u64, i32>> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let lim = match fmt_open(mut st, src.string) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    let oi = match fmt_rd_u8(mut st, src.string, lim, src.offset + 1u64) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    if (oi & OI2_OI_OBJECT) != 0u8 {
+        if is_async { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(RPC_S_CANNOT_SUPPORT)) }
+        let proc = match oi2_proc_parse_object(mut st, src.desc, src.string, src.offset) { .Ok(p) => move p, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+        if src.has_index && proc.index != src.index { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(RPC_X_BAD_STUB_DATA)) }
+        let r = oi2_client_result(oi2_client_execute(mut st, proc, stk))
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Ok(r))
+    }
+    let plan = match local_plan_parse(mut st, src, is_async) { .Ok(p) => move p, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    let nslots = local_plan_slots(plan)
+    let slots = match oi2_stack_read(mut st, stk, nslots) { .Ok(v) => move v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    let async_state = if is_async { slots[0] } else { 0u64 }
+    let scratch = scratch_alloc(mut st, OI2_STUB_FRAME_BYTES + OI2_MSG_BYTES + OI2_VALS_BYTES)
+    if scratch == 0u64 { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(RPC_S_OUT_OF_MEMORY)) }
+    let stub = scratch
+    let msg = scratch + OI2_STUB_FRAME_BYTES
+    let vals_va = msg + OI2_MSG_BYTES
+    let dests = match oi2_capture_args(mut st, plan.proc, slots.view_of(), local_plan_inputs(plan), vals_va) {
+        .Ok(v) => move v
+        .Err(e) => { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+    }
+    let handle = match plan.binding {
+        .Explicit(bidx, indirect) => {
+            let s = slots[bidx]
+            if indirect {
+                match ndr_rd_u64(mut st, s, 0u64) { .Ok(v) => v, .Err(e) => { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+            } else { s }
+        }
+        .Implicit => {
+            let slot = match ndr_rd_u64(mut st, plan.proc.desc, 24u64) { .Ok(v) => v, .Err(e) => { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+            if slot == 0u64 { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(RPC_S_INVALID_BINDING)) }
+            match ndr_rd_u64(mut st, slot, 0u64) { .Ok(v) => v, .Err(e) => { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+        }
+        .Automatic => {
+            let reserved: Vec<(u64, u64)> = Vec.with_capacity(dests.len() + 2u64)
+            for i in 0u64..dests.len() { reserved.push(dests[i]) }
+            if !stk.is_varargs { reserved.push((stk.direct_base, nslots * 8u64)) }
+            if is_async { reserved.push((async_state, 112u64)) }
+            let (slot, h, fresh) = match ns_resolve_auto_slot(mut st, plan.proc.desc, reserved.view_of()) {
+                .Ok(t) => t
+                .Err(e) => { scratch_free(mut st, scratch); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+            }
+            if fresh { wr_u64(slot, 0u64, h) }
+            h
+        }
+    }
+    let sig = alloc_signal(mut st)
+    if is_async {
+        if Rpcrt4CoreHost.async_begin(async_state, sig) is .Err(e) {
+            let _ = st.signals.remove(sig)
+            scratch_free(mut st, scratch)
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Err(e))
+        }
+    }
+    let prep = match local_exchange_prepare(mut st, plan.proc, handle, stub, msg, vals_va) {
+        .Ok(p) => move p
+        .Err(e) => {
+            if !is_async {
+                let _ = st.signals.remove(sig)
+                scratch_free(mut st, scratch)
+                Rpcrt4CoreStateLease.put(move st)
+                return .Some(.Err(e))
+            }
+            let dr = Rpcrt4CoreHost.async_deliver_err(async_state, e)
+            scratch_free(mut st, scratch)
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(match dr { .Ok(()) => .Ok(0u64), .Err(de) => .Err(de) })
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st)
+
+    let wire_resp = Rpcrt4CoreHost.transport_exchange(prep.tmsg, prep.payload.view_of(), sig)
+
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
+    let ex_res: Result<(), i32> = match wire_resp {
+        .Ok(resp) => local_exchange_finish(mut st2, plan.proc, stub, msg, vals_va, resp.view_of())
+        .Err(e) => .Err(e)
+    }
+    if !is_async { let _ = st2.signals.remove(sig) }
+    if is_async {
+        let deliver_rid: Option<u64> = match ex_res {
+            .Ok(()) => {
+                let width = match local_plan_width(plan) { .Ok(w) => w, .Err(e) => { scratch_free(mut st2, scratch); Rpcrt4CoreStateLease.put(move st2); return .Some(.Err(e)) } }
+                let ret_val = if plan.returns {
+                    port_guest_mem.GuestMemSys.rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES)
+                } else { 0u64 }
+                let snap = snapshot_vals_vec(vals_va, local_plan_inputs(plan))
+                st2.next_reply_id = wrap_add_u64(st2.next_reply_id, 1u64)
+                let rid = st2.next_reply_id
+                st2.async_replies.insert(rid, AsyncReply {
+                    has_return: plan.returns, return_width: width, ret_val,
+                    proc: move plan.proc, values: move snap, dests: move dests,
+                })
+                .Some(rid)
+            }
+            .Err(_) => .None
+        }
+        scratch_free(mut st2, scratch)
+        Rpcrt4CoreStateLease.put(move st2)
+        if deliver_rid is .Some(rid) {
+            if Rpcrt4CoreHost.async_deliver_ok(async_state, rid) is .Err(e) {
+                if Rpcrt4CoreStateLease.take() is .Some(st3) {
+                    let _ = st3.async_replies.remove(rid)
+                    Rpcrt4CoreStateLease.put(move st3)
+                }
+                return .Some(.Err(e))
+            }
+        } else if ex_res is .Err(code) {
+            if Rpcrt4CoreHost.async_deliver_err(async_state, code) is .Err(e) { return .Some(.Err(e)) }
+        }
+        return .Some(.Ok(0u64))
+    }
+    let out: Result<u64, i32> = if ex_res is .Err(e) {
+        .Err(e)
+    } else if oi2_validate_records(mut st2, plan.proc) is .Err(e) {
+        .Err(e)
+    } else if oi2_publish_args(mut st2, plan.proc, dests.view_of(), vals_va, false) is .Err(e) {
+        .Err(e)
+    } else {
+        .Ok(if plan.returns { port_guest_mem.GuestMemSys.rd_u64(vals_va + local_plan_inputs(plan) * OI2_MAX_BYTES) } else { 0u64 })
+    }
+    scratch_free(mut st2, scratch)
+    Rpcrt4CoreStateLease.put(move st2)
+    .Some(out)
+}
+
+priv fn local_variadic_unlocked(a: Win64Args, proxy: bool, is_async: bool) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let stk = oi2_varargs_stack(a, if proxy { 3u64 } else { 2u64 })
+    if proxy {
+        if a.r8 != 0u64 { return .Some(.Err(RPC_S_CANNOT_SUPPORT)) }
+        let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+        let info = match stubless_read_info(mut st, a.rcx) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+        let op = low_u32(a.rdx).to_u64()
+        let src = match local_source_select(mut st, info[0], info[1], info[2], info[3], info[4], info[5], op) {
+            .Ok(s) => s
+            .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+        }
+        Rpcrt4CoreStateLease.put(move st)
+        return local_execute_unlocked(src, stk, is_async)
+    }
+    let src = LocalSource { desc: a.rcx, string: a.rdx, offset: 0u64, has_index: false, index: 0u64, has_types: false, types: 0u64 }
+    local_execute_unlocked(src, stk, is_async)
+}
+
+/// Unlocked `NdrServerCall*` / `NdrAsyncServerCall` (also reusable from `WaveRpcrt4BHost.local_server_dispatch`).
+pub fn local_server_unlocked(address: u64, is_async: bool, phase: u64) -> Option<Result<i32, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let prep = match local_server_prepare(mut st, address, is_async, phase) {
+        .Ok(p) => move p
+        .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+    }
+    let args = std.mem.take(mut prep.call_args)
+    let target = prep.target
+    let plan_async = prep.plan.is_async
+    let async_width = prep.async_width
+    Rpcrt4CoreStateLease.put(move st)
+    let ret_res = local_server_invoke(target, plan_async, async_width, mut args)
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
+    let out = local_server_finish(mut st2, prep, address, phase, ret_res)
+    Rpcrt4CoreStateLease.put(move st2)
+    .Some(out)
+}
+
+/// Unlocked `NdrServerCall*` / `NdrAsyncServerCall` with a temporary scratch `phase` slot.
+pub fn run_local_server_scratch_unlocked(msg: u64, is_async: bool) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let pva = scratch_alloc(mut st, 4u64)
+    Rpcrt4CoreStateLease.put(move st)
+    if pva == 0u64 { return .Some(.Err(RPC_S_OUT_OF_MEMORY)) }
+    wr_u32(pva, 0u64, 0u32)
+    let r = local_server_unlocked(msg, is_async, pva)
+    if Rpcrt4CoreStateLease.take() is .Some(st2) {
+        scratch_free(mut st2, pva)
+        Rpcrt4CoreStateLease.put(move st2)
+    }
+    match r {
+        .Some(.Ok(_)) => .Some(.Ok(()))
+        .Some(.Err(e)) => .Some(.Err(e))
+        .None => .None
+    }
+}
+
+priv fn op_mark_next_active_pipe_unlocked(pd: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(e))
+    }
+    let gid = match pipe_session_lookup(st, pd, 0u64) {
+        .Some(s) => match pipe_op_enter(mut st, s.stub_msg, P_STUB_MSG_MIN, pd, P_DESC_SIZE, s.msg_addr, P_RPC_MSG_SIZE) {
+            .Ok(v) => v
+            .Err(e) => { let pe = pipe_error(mut st, pd, e); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(pe)) }
+        }
+        .None => match pipe_op_enter(mut st, pd, P_DESC_SIZE, 0u64, 0u64, 0u64, 0u64) {
+            .Ok(v) => v
+            .Err(e) => { let pe = pipe_error(mut st, pd, e); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(pe)) }
+        }
+    }
+    match pipe_mark_next_prepare(mut st, pd) {
+        .Done(r) => {
+            pipe_op_leave(mut st, gid)
+            Rpcrt4CoreStateLease.put(move st)
+            .Some(r)
+        }
+        .CallInit { tgt, helper, pm, prev_st, target_flag, sess_stub_msg } => {
+            Rpcrt4CoreStateLease.put(move st)
+            let call_res = call_guest8_or_err(tgt, helper, pm, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
+            let r = pipe_mark_next_finish(mut st2, pd, pm, prev_st, target_flag, sess_stub_msg, call_res)
+            pipe_op_leave(mut st2, gid)
+            Rpcrt4CoreStateLease.put(move st2)
+            .Some(r)
+        }
+    }
+}
+
+priv fn op_pipe_send_receive_unlocked(stub_msg: u64, pd: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    if ndr_access(mut st, stub_msg, P_STUB_MSG_MIN, true) is .Err(e) { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+    if ndr_access(mut st, pd, P_DESC_SIZE, true) is .Err(e) { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+    let msg_addr = match ndr_rd_u64(mut st, stub_msg, P_STUB_RPC_MSG) { .Ok(v) => v, .Err(e) => { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) } }
+    if ndr_access(mut st, msg_addr, P_RPC_MSG_SIZE, true) is .Err(e) { Rpcrt4CoreStateLease.put(move st); return .Some(.Err(e)) }
+    if pipe_check_disjoint([(stub_msg, P_STUB_MSG_MIN), (pd, P_DESC_SIZE), (msg_addr, P_RPC_MSG_SIZE)]) is .Err(e) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(e))
+    }
+    let gid = match pipe_op_enter(mut st, stub_msg, P_STUB_MSG_MIN, pd, P_DESC_SIZE, msg_addr, P_RPC_MSG_SIZE) {
+        .Ok(v) => v
+        .Err(e) => { let pe = pipe_error(mut st, pd, e); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(pe)) }
+    }
+    let .Some(sess) = pipe_session_lookup(st, pd, stub_msg) else {
+        pipe_op_leave(mut st, gid)
+        let pe = pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(pe))
+    }
+    if sess.msg_addr != msg_addr || port_guest_mem.GuestMemSys.rd_u16(pd + PD_PIPE_VERSION) != P_PIPE_VERSION {
+        pipe_op_leave(mut st, gid)
+        let pe = pipe_error(mut st, pd, RPC_X_INVALID_PIPE_OBJECT)
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(pe))
+    }
+    if port_guest_mem.GuestMemSys.rd_u8(stub_msg + P_STUB_IS_CLIENT) == 0u8
+        || port_guest_mem.GuestMemSys.rd_u64(stub_msg + P_STUB_ASYNC_MSG) != 0u64
+    {
+        pipe_op_leave(mut st, gid)
+        let pe = pipe_error(mut st, pd, RPC_X_PIPE_DISCIPLINE_ERROR)
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(pe))
+    }
+    let exc = port_guest_mem.GuestMemSys.rd_u32(pd + PD_PIPE_EXCEPTION).cast_signed()
+    if exc != 0 { pipe_op_leave(mut st, gid); Rpcrt4CoreStateLease.put(move st); return .Some(.Err(exc)) }
+    let handle = port_guest_mem.GuestMemSys.rd_u64(msg_addr + P_RPC_MSG_HANDLE)
+    let sowner = StreamOwner { stub_msg, pipe_desc: pd, handle }
+    let tot = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(pd + PD_TOTAL_PIPES))
+    let pm_base = port_guest_mem.GuestMemSys.rd_u64(pd + PD_PIPE_MSG)
+    if tot != sess.total_pipes || pm_base != sess.pipe_msg_base || tot < 0 {
+        pipe_op_leave(mut st, gid)
+        let pe = pipe_error(mut st, pd, RPC_X_BAD_STUB_DATA)
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(pe))
+    }
+    let scratch16 = scratch_alloc(mut st, 16u64)
+    if scratch16 == 0u64 {
+        pipe_op_leave(mut st, gid)
+        let pe = pipe_error(mut st, pd, RPC_S_OUT_OF_MEMORY)
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(pe))
+    }
+    let rr: Result<(), i32> = if pipe_send_recv_before_send(mut st, stub_msg, pd, pm_base, tot, scratch16) is .Err(e) {
+        .Err(e)
+    } else {
+        match pipe_ndr_send_prepare(mut st, pd, stub_msg, false) {
+            .Done(.Err(e)) => .Err(e)
+            .Done(.Ok(_)) => pipe_send_recv_after_send(mut st, stub_msg, pd, msg_addr, pm_base, tot, scratch16)
+            .Exchange { dmsg, full_req, sig, sowner: so2, msg_addr: ma2, handle: h2, is_client, async_msg, is_partial } => {
+                Rpcrt4CoreStateLease.put(move st)
+                let ex = Rpcrt4CoreHost.transport_exchange(dmsg, full_req.view_of(), sig)
+                let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
+                let sr: Result<(), i32> = if pipe_ndr_send_after_exchange(mut st2, pd, stub_msg, ma2, h2, so2, is_client, async_msg, is_partial, sig, move ex) is .Err(e) {
+                    .Err(e)
+                } else {
+                    pipe_send_recv_after_send(mut st2, stub_msg, pd, msg_addr, pm_base, tot, scratch16)
+                }
+                scratch_free(mut st2, scratch16)
+                let out2: Result<(), i32> = if sr is .Err(e) {
+                    if e != RPC_S_INVALID_BINDING { pipe_stream_cleanup(mut st2, msg_addr, sowner) }
+                    if is_accessible(mut st2, pd, P_DESC_SIZE, true) { wr_u16(pd, PD_CURRENT_PIPE, 0xFFFFu16) }
+                    pipe_session_mark_completed(mut st2, pd)
+                    .Err(pipe_error(mut st2, pd, e))
+                } else {
+                    pipe_session_mark_completed(mut st2, pd)
+                    .Ok(())
+                }
+                pipe_op_leave(mut st2, gid)
+                Rpcrt4CoreStateLease.put(move st2)
+                return .Some(out2)
+            }
+        }
+    }
+    scratch_free(mut st, scratch16)
+    let out: Result<(), i32> = if rr is .Err(e) {
+        if e != RPC_S_INVALID_BINDING { pipe_stream_cleanup(mut st, msg_addr, sowner) }
+        if is_accessible(mut st, pd, P_DESC_SIZE, true) { wr_u16(pd, PD_CURRENT_PIPE, 0xFFFFu16) }
+        pipe_session_mark_completed(mut st, pd)
+        .Err(pipe_error(mut st, pd, e))
+    } else {
+        pipe_session_mark_completed(mut st, pd)
+        .Ok(())
+    }
+    pipe_op_leave(mut st, gid)
+    Rpcrt4CoreStateLease.put(move st)
+    .Some(out)
+}
+
+priv fn ctx_client_destroy_unlocked(slot: u64) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    if !is_accessible(mut st, slot, 8u64, false) || !is_accessible(mut st, slot, 8u64, true) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(RPC_X_SS_CONTEXT_MISMATCH))
+    }
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot)
+    wr_u64(slot, 0u64, 0u64)
+    let id = match ctx_client_remove(mut st, handle) {
+        .Ok(b) => b
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Err(e))
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    Rpcrt4CoreHost.binding_discard(id)
+    .Some(.Ok(()))
+}
+
+/// Drop client association `assoc_id` and invoke any due server-context rundown
+/// callbacks with `Rpcrt4CoreStateLease` released so `I_RpcGetCurrentCallHandle` succeeds.
+pub fn association_drop_unlocked(assoc_id: u64) needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let run_list: Vec<ServerCtxRecord> = []
+    if Rpcrt4CoreStateLease.take() is .Some(st) {
+        if st.associations.remove(assoc_id) is .Some(assoc) && assoc.has_contexts {
+            let keys = st.ctx_srv_records.keys_view()
+            let mark: Vec<UuidKey> = []
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if st.ctx_srv_records.lookup(k) is .Some(rec) && rec.assoc_id == assoc_id {
+                    mark.push(k)
+                }
+            }
+            for i in 0u64..mark.len() {
+                if st.ctx_srv_records.remove(mark[i]) is .Some(rec) {
+                    let r = rec
+                    r.retiring = true
+                    st.ctx_srv_records.insert(mark[i], r)
+                }
+            }
+            let keys2 = st.ctx_srv_records.keys_view()
+            let due: Vec<UuidKey> = []
+            for i in 0u64..keys2.len() {
+                let k = keys2[i]
+                if st.ctx_srv_records.lookup(k) is .Some(rec) && rec.retiring && !ctx_srv_is_borrowed(st, k) {
+                    due.push(k)
+                }
+            }
+            for i in 0u64..due.len() {
+                if st.ctx_srv_records.remove(due[i]) is .Some(rec) { run_list.push(rec) }
+            }
+        }
+        Rpcrt4CoreStateLease.put(move st)
+    }
+    for i in 0u64..run_list.len() {
+        let rec = run_list[i]
+        if rec.user != 0u64 && rec.rundown != 0u64 && Rpcrt4CoreHost.valid_callback(rec.rundown) {
+            let _ = Rpcrt4CoreHost.call_guest8(rec.rundown, rec.user, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+}
+
+priv fn oi2_client_send_body_unlocked(
+    proc: Oi2Proc,
+    object: u64,
+    dests: [(u64, u64)],
+    stub: u64,
+    msg: u64,
+    vals_va: u64,
+) -> Option<Result<(), i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let req_res: Result<u64, i32> = if oi2_validate_records(mut st, proc) is .Err(e) {
+        .Err(e)
+    } else if oi2_publish_args(mut st, proc, dests, vals_va, true) is .Err(e) {
+        .Err(e)
+    } else {
+        if proc.has_flags { wr_u32(msg, 72u64, proc.flags) }
+        oi2_wire_size(proc, 0u64, OI2_IN, vals_va)
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    let requested = match req_res { .Ok(v) => v, .Err(e) => return .Some(.Err(e)) }
+    wr_u32(stub, 40u64, requested.to_u32())
+    if Rpcrt4CoreHost.ndr_channel_proxy_get(object, stub) is .Err(e) { return .Some(.Err(e)) }
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .None }
+    let marshal_res: Result<(), i32> = match ndr_rd_u64(mut st2, stub, 8u64) {
+        .Err(e) => .Err(e)
+        .Ok(cur_buf) => match oi2_wire_size(proc, cur_buf, OI2_IN, vals_va) {
+            .Err(e) => .Err(e)
+            .Ok(actual) => if actual > requested {
+                .Err(RPC_X_BAD_STUB_DATA)
+            } else {
+                oi2_transfer(mut st2, proc, stub, vals_va, OI2_IN, true)
+            }
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st2)
+    if marshal_res is .Err(e) { return .Some(.Err(e)) }
+    if Rpcrt4CoreHost.ndr_channel_proxy_exchange(stub) is .Err(e) { return .Some(.Err(e)) }
+    let .Some(st3) = Rpcrt4CoreStateLease.take() else { return .None }
+    let out_res: Result<(), i32> = match ndr_rd_u64(mut st3, msg, 32u64) {
+        .Err(e) => .Err(e)
+        .Ok(syn) => if oi2_check_syntax(mut st3, syn) is .Err(e) {
+            .Err(e)
+        } else {
+            oi2_transfer(mut st3, proc, stub, vals_va, OI2_OUT, false)
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st3)
+    .Some(out_res)
+}
+
+priv fn oi2_client_execute_unlocked(
+    proc: Oi2Proc,
+    stk: Oi2Stack,
+) -> Option<Result<u64, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let slots = match oi2_stack_read(mut st, stk, proc.params.len()) {
+        .Ok(v) => move v
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Err(e))
+        }
+    }
+    let object = slots[0]
+    let scratch = scratch_alloc(mut st, OI2_STUB_FRAME_BYTES + OI2_MSG_BYTES + OI2_VALS_BYTES)
+    if scratch == 0u64 {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(.Err(RPC_S_OUT_OF_MEMORY))
+    }
+    let stub = scratch
+    let msg = scratch + OI2_STUB_FRAME_BYTES
+    let vals_va = msg + OI2_MSG_BYTES
+    let cnt = proc.params.len()
+    let dests = match oi2_capture_args(mut st, proc, slots.view_of(), cnt - 1u64, vals_va) {
+        .Ok(v) => move v
+        .Err(e) => {
+            scratch_free(mut st, scratch)
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Err(e))
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    let init_res = Rpcrt4CoreHost.ndr_channel_proxy_init(object, msg, stub, proc.desc, proc.index.to_u32())
+    if init_res is .Err(e) {
+        if Rpcrt4CoreStateLease.take() is .Some(st_f) {
+            scratch_free(mut st_f, scratch)
+            Rpcrt4CoreStateLease.put(move st_f)
+        }
+        return .Some(.Err(e))
+    }
+    let .Some(sent) = oi2_client_send_body_unlocked(proc, object, dests.view_of(), stub, msg, vals_va) else {
+        return .None
+    }
+    let cleanup = Rpcrt4CoreHost.ndr_channel_proxy_free(stub)
+    let .Some(st_end) = Rpcrt4CoreStateLease.take() else { return .None }
+    let final_res: Result<u64, i32> = if sent is .Err(e) {
+        .Err(e)
+    } else if cleanup is .Err(e) {
+        .Err(e)
+    } else if oi2_validate_records(mut st_end, proc) is .Err(e) {
+        .Err(e)
+    } else if oi2_publish_args(mut st_end, proc, dests.view_of(), vals_va, false) is .Err(e) {
+        .Err(e)
+    } else {
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(vals_va + (cnt - 1u64) * OI2_MAX_BYTES))
+    }
+    scratch_free(mut st_end, scratch)
+    Rpcrt4CoreStateLease.put(move st_end)
+    .Some(final_res)
+}
+
+priv fn interp_client_variadic_unlocked(a: Win64Args) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let proc_res = oi2_proc_parse_object(mut st, a.rcx, a.rdx, 0u64)
+    Rpcrt4CoreStateLease.put(move st)
+    let proc = match proc_res {
+        .Ok(p) => move p
+        .Err(e) => return .Handled(oi2_client_result(.Err(e)))
+    }
+    let stk = oi2_varargs_stack(a, 2u64)
+    match oi2_client_execute_unlocked(proc, stk) {
+        .Some(r) => .Handled(oi2_client_result(r))
+        .None => .StateUnavailable
+    }
+}
+
+priv fn interp_client_direct_unlocked(desc: u64, format: u64, stack: u64) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let proc_res = oi2_proc_parse_object(mut st, desc, format, 0u64)
+    Rpcrt4CoreStateLease.put(move st)
+    let proc = match proc_res {
+        .Ok(p) => move p
+        .Err(e) => return .Handled(oi2_client_result(.Err(e)))
+    }
+    let stk = Oi2Stack { is_varargs: false, direct_base: stack, first_idx: 0u64, args: Win64Args {}, has_limit: false, limit: 0u64 }
+    match oi2_client_execute_unlocked(proc, stk) {
+        .Some(r) => .Handled(oi2_client_result(r))
+        .None => .StateUnavailable
+    }
+}
+
+priv fn registered_stubless_call_unlocked(index: u64, a: Win64Args) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(proxy) = chk_sub(a.rcx, 8u64) else {
+        return .Handled(oi2_client_result(.Err(RPC_X_BAD_STUB_DATA)))
+    }
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let proc = match stubless_validate_and_load(mut st, proxy, index) {
+        .Ok(p) => move p
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(oi2_client_result(.Err(e)))
+        }
+    }
+    let a4 = win64_arg(mut st, a, 4u64)
+    let a5 = win64_arg(mut st, a, 5u64)
+    let a6 = win64_arg(mut st, a, 6u64)
+    let a7 = win64_arg(mut st, a, 7u64)
+    let sargs = scratch_alloc(mut st, 64u64)
+    Rpcrt4CoreStateLease.put(move st)
+    if sargs == 0u64 { return .Handled(oi2_client_result(.Err(RPC_S_OUT_OF_MEMORY))) }
+    wr_u64(sargs, 0u64, a.rcx)
+    wr_u64(sargs, 8u64, a.rdx)
+    wr_u64(sargs, 16u64, a.r8)
+    wr_u64(sargs, 24u64, a.r9)
+    wr_u64(sargs, 32u64, a4)
+    wr_u64(sargs, 40u64, a5)
+    wr_u64(sargs, 48u64, a6)
+    wr_u64(sargs, 56u64, a7)
+    let stk = Oi2Stack { is_varargs: false, direct_base: sargs, first_idx: 0u64, args: Win64Args {}, has_limit: true, limit: sargs + 64u64 }
+    let res_opt = oi2_client_execute_unlocked(proc, stk)
+    if Rpcrt4CoreStateLease.take() is .Some(st_f) {
+        scratch_free(mut st_f, sargs)
+        Rpcrt4CoreStateLease.put(move st_f)
+    }
+    match res_opt {
+        .Some(r) => .Handled(oi2_client_result(r))
+        .None => .StateUnavailable
+    }
+}
+
+priv fn com_call_method_unlocked(
+    obj_in: u64,
+    slot: u64,
+    arg2: u64,
+    arg3: u64,
+) -> Option<Result<u32, i32>> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(off) = chk_mul(slot, 8u64) else { return .Some(.Err(RPC_X_BAD_STUB_DATA)) }
+    let object = obj_in
+    for _ in 0u64..64u64 {
+        let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+        let table = match ndr_rd_u64(mut st, object, 0u64) {
+            .Ok(v) => v
+            .Err(e) => {
+                Rpcrt4CoreStateLease.put(move st)
+                return .Some(.Err(e))
+            }
+        }
+        if st.factory_vtable_va != 0u64 && table == st.factory_vtable_va && slot <= 2u64 {
+            let v: u32 = if slot == 0u64 {
+                factory_query(mut st, object, arg2, arg3).cast_unsigned()
+            } else if slot == 1u64 {
+                factory_add_ref(mut st, object)
+            } else {
+                factory_release(mut st, object)
+            }
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Ok(v))
+        }
+        if st.proxy_vtable_va != 0u64 && table == st.proxy_vtable_va && slot <= 2u64 {
+            if slot == 2u64 {
+                Rpcrt4CoreStateLease.put(move st)
+                return match control_release_unlocked(object) {
+                    .Some(v) => .Some(.Ok(v))
+                    .None => .None
+                }
+            }
+            let v: u32 = if slot == 0u64 {
+                control_query(mut st, object, arg2, arg3).cast_unsigned()
+            } else {
+                control_add_ref(mut st, object)
+            }
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Ok(v))
+        }
+        let target = match ndr_rd_u64(mut st, table, off) {
+            .Ok(v) => v
+            .Err(e) => {
+                Rpcrt4CoreStateLease.put(move st)
+                return .Some(.Err(e))
+            }
+        }
+        if com_is_proxy_method(slot, target) {
+            let next_res = proxy_outer(mut st, object, slot)
+            Rpcrt4CoreStateLease.put(move st)
+            match next_res {
+                .Ok(v) => { object = v; continue }
+                .Err(e) => return .Some(.Err(e))
+            }
+        }
+        if target == internal_va(INT_TYPEINFO_RELEASE) && slot == 2u64 {
+            let v = typeinfo_release_owned(mut st, object) ?? 0u32
+            Rpcrt4CoreStateLease.put(move st)
+            return .Some(.Ok(v))
+        }
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(match call_guest8_or_err(target, object, arg2, arg3, 0u64, 0u64, 0u64, 0u64, 0u64) {
+            .Ok(v) => .Ok(low_u32(v))
+            .Err(e) => .Err(e)
+        })
+    }
+    .Some(.Err(RPC_X_BAD_STUB_DATA))
+}
+
+priv fn control_release_unlocked(proxy: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .None }
+    let .Some(o) = st.com_proxies.get_view(proxy) else {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let (bytes, factory, old_ch) = (o.bytes, o.factory, o.channel)
+    if rpc_heap_size(mut st, proxy) != .Some(bytes) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let .Ok(cnt) = ndr_ref_op(mut st, proxy + 8u64, 2u32) else {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if cnt != 0u32 {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Some(cnt)
+    }
+    let removed = st.com_proxies.remove(proxy)
+    if removed is .Some(rem) {
+        if rem.table is .Some(t) {
+            if t.image_id is .Some(img_id) { ti_image_free(mut st, img_id) }
+        }
+    }
+    let drop_va = match com_exchange_tracked(mut st, proxy + 8u64, PROXY_CHANNEL_OFF, 0u64, .Some(old_ch)) {
+        .Ok(old) => old
+        .Err(_) => 0u64
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    if drop_va != 0u64 {
+        let _ = com_call_method_unlocked(drop_va, 2u64, 0u64, 0u64)
+    }
+    if Rpcrt4CoreStateLease.take() is .Some(st2) {
+        if factory != 0u64 { let _ = factory_release(mut st2, factory) }
+        if rpc_heap_size(mut st2, proxy) == .Some(bytes) { let _ = rpc_free(mut st2, proxy) }
+        Rpcrt4CoreStateLease.put(move st2)
+    }
+    .Some(0u32)
+}
+
+priv fn control_disconnect_unlocked(proxy: u64) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if proxy_validate(mut st, proxy).is_err() {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let old_ch = match st.com_proxies.remove(proxy) {
+        .Some(o) => {
+            let c = o.channel
+            o.channel = 0u64
+            st.com_proxies.insert(proxy, move o)
+            c
+        }
+        .None => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(0u64)
+        }
+    }
+    let drop_va = match com_exchange_tracked(mut st, proxy + 8u64, PROXY_CHANNEL_OFF, 0u64, .Some(old_ch)) {
+        .Ok(prev) => prev
+        .Err(_) => 0u64
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    if drop_va != 0u64 {
+        let _ = com_call_method_unlocked(drop_va, 2u64, 0u64, 0u64)
+    }
+    .Handled(0u64)
+}
+
+priv fn op_proxy_addref_or_rel_unlocked(iface: u64, slot: u64) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let outer_res = proxy_outer(mut st, iface, slot)
+    Rpcrt4CoreStateLease.put(move st)
+    let .Ok(outer) = outer_res else { return .Handled(0u64) }
+    if outer == iface { return .Handled(0u64) }
+    match com_call_method_unlocked(outer, slot, 0u64, 0u64) {
+        .Some(.Ok(v)) => .Handled(v.to_u64())
+        .Some(.Err(_)) => .Handled(0u64)
+        .None => .StateUnavailable
+    }
+}
+
+priv fn op_proxy_qi_unlocked(iface: u64, iid: u64, out: u64) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if com_clear_out(mut st, out).is_err() || com_access(mut st, iid, 16u64, false).is_err() {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(win32_abi_core.E_POINTER))
+    }
+    let outer_res = proxy_outer(mut st, iface, 0u64)
+    Rpcrt4CoreStateLease.put(move st)
+    let .Ok(outer) = outer_res else { return .Handled(i32_rax(win32_abi_core.E_POINTER)) }
+    if outer == iface { return .Handled(i32_rax(win32_abi_core.E_POINTER)) }
+    match com_call_method_unlocked(outer, 0u64, iid, out) {
+        .Some(.Ok(hr)) => .Handled(i32_rax(hr.cast_signed()))
+        .Some(.Err(_)) => .Handled(i32_rax(win32_abi_core.E_POINTER))
+        .None => .StateUnavailable
+    }
+}
+
+priv fn factory_publish_proxy_insert(
+    mut st: Rpcrt4CoreState,
+    factory: u64,
+    outer_in: u64,
+    move info: FactoryIface,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if !ensure_com_vtables(mut st) { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    let identity = match ndr_rd_uuid(mut st, info.iid, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if factory != 0u64 && factory_add_ref(mut st, factory) == 0u32 { return .Err(win32_abi_core.E_POINTER) }
+    let bytes = match info.interpreted {
+        .Some(t) => stubless_bytes(t)
+        .None => PROXY_SIZE
+    }
+    let proxy = rpc_alloc(mut st, bytes, true)
+    if proxy == 0u64 {
+        if factory != 0u64 { let _ = factory_release(mut st, factory) }
+        return .Err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    let outer = if outer_in == 0u64 { proxy } else { outer_in }
+    let methods = match info.interpreted {
+        .Some(t) => stubless_publish(t, proxy)
+        .None => info.proxy
+    }
+    wr_u64(proxy, 0u64, st.proxy_vtable_va)
+    wr_u64(proxy, 8u64, methods)
+    wr_u64(proxy, 16u64, 1u64)
+    wr_u64(proxy, 24u64, info.iid)
+    wr_u64(proxy, 32u64, outer)
+    wr_u64(proxy, 56u64, info.name)
+    wr_u64(proxy, 64u64, factory)
+    if st.com_proxies.contains(proxy) {
+        if factory != 0u64 { let _ = factory_release(mut st, factory) }
+        let _ = rpc_free(mut st, proxy)
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    st.com_proxies.insert(proxy, ComProxy {
+        address: proxy, bytes, methods, outer, factory,
+        iid_va: info.iid, identity, channel: 0u64, ref_count: 1u64, retired: false,
+        table: move info.interpreted,
+    })
+    .Ok(proxy)
+}
+
+priv fn factory_create_proxy_unlocked(
+    factory: u64,
+    outer: u64,
+    iid: u64,
+    buffer: u64,
+    out: u64,
+) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    if factory_clear_proxy_outputs(mut st, buffer, out) is .Err(e) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(e))
+    }
+    let list = match factory_list(mut st, factory) {
+        .Ok(v) => v
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(i32_rax(com_hr_status(.Err(e))))
+        }
+    }
+    let matched = match factory_find(mut st, list, iid) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(i32_rax(win32_abi_core.E_NOINTERFACE))
+        }
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(i32_rax(com_hr_status(.Err(e))))
+        }
+    }
+    if factory_list(mut st, factory) != .Ok(list) {
+        Rpcrt4CoreStateLease.put(move st)
+        return .Handled(i32_rax(win32_abi_core.E_INVALIDARG))
+    }
+    let (ml, mf, mi, mr, mp, ms, mu) = (matched.list, matched.file, matched.index, matched.requested, matched.info.proxy, matched.info.stub, matched.info.iid)
+    let proxy = match factory_publish_proxy_insert(mut st, factory, outer, move matched.info) {
+        .Ok(p) => p
+        .Err(e) => {
+            Rpcrt4CoreStateLease.put(move st)
+            return .Handled(i32_rax(com_hr_status(.Err(e))))
+        }
+    }
+    Rpcrt4CoreStateLease.put(move st)
+    let iface = proxy + 8u64
+    let .Some(add_res) = com_call_method_unlocked(iface, 1u64, 0u64, 0u64) else { return .StateUnavailable }
+    if add_res is .Err(e) {
+        let _ = control_release_unlocked(proxy)
+        return .Handled(i32_rax(com_hr_status(.Err(e))))
+    }
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let ok_pub = proxy_validate(mut st2, proxy).is_ok()
+        && com_access(mut st2, buffer, 8u64, true).is_ok()
+        && com_access(mut st2, out, 8u64, true).is_ok()
+    Rpcrt4CoreStateLease.put(move st2)
+    if !ok_pub {
+        let _ = com_call_method_unlocked(iface, 2u64, 0u64, 0u64)
+        let _ = control_release_unlocked(proxy)
+        return .Handled(i32_rax(win32_abi_core.E_POINTER))
+    }
+    wr_u64(buffer, 0u64, proxy)
+    wr_u64(out, 0u64, iface)
+    let .Some(st3) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let val_res = factory_validate_selection(mut st3, factory, iid, ml, mf, mi, mr, mp, ms, mu)
+    Rpcrt4CoreStateLease.put(move st3)
+    if val_res is .Err(e) {
+        let _ = com_call_method_unlocked(iface, 2u64, 0u64, 0u64)
+        let _ = control_release_unlocked(proxy)
+        wr_u64(buffer, 0u64, 0u64)
+        wr_u64(out, 0u64, 0u64)
+        return .Handled(i32_rax(com_hr_status(.Err(e))))
+    }
+    .Handled(i32_rax(win32_abi_core.S_OK))
+}
+
+priv fn control_connect_unlocked(proxy: u64, channel: u64) -> Rpcrt4CoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease
+} {
+    let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let v_res = proxy_validate(mut st, proxy)
+    Rpcrt4CoreStateLease.put(move st)
+    let .Ok(iface) = v_res else { return .Handled(i32_rax(win32_abi_core.E_INVALIDARG)) }
+    let .Some(add_res) = com_call_method_unlocked(channel, 1u64, 0u64, 0u64) else { return .StateUnavailable }
+    if add_res is .Err(e) { return .Handled(i32_rax(com_hr_status(.Err(e)))) }
+    let .Some(st2) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+    let old_ch_opt: Option<u64> = match st2.com_proxies.remove(proxy) {
+        .Some(o) => {
+            let c = o.channel
+            o.channel = channel
+            st2.com_proxies.insert(proxy, move o)
+            .Some(c)
+        }
+        .None => .None
+    }
+    let .Some(old_ch) = old_ch_opt else {
+        Rpcrt4CoreStateLease.put(move st2)
+        let _ = com_call_method_unlocked(channel, 2u64, 0u64, 0u64)
+        return .Handled(i32_rax(win32_abi_core.E_INVALIDARG))
+    }
+    let ex_res = com_exchange_tracked(mut st2, iface, PROXY_CHANNEL_OFF, channel, .Some(old_ch))
+    Rpcrt4CoreStateLease.put(move st2)
+    match ex_res {
+        .Ok(prev) => {
+            if prev != 0u64 { let _ = com_call_method_unlocked(prev, 2u64, 0u64, 0u64) }
+            .Handled(i32_rax(win32_abi_core.S_OK))
+        }
+        .Err(e) => {
+            let _ = com_call_method_unlocked(channel, 2u64, 0u64, 0u64)
+            .Handled(i32_rax(com_hr_status(.Err(e))))
+        }
+    }
+}
+
+/// Dispatch callback-invoking `win32_rpcrt4_core` exports with `Rpcrt4CoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Rpcrt4CoreUnlockedResult needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost, Rpcrt4CoreStateLease } {
+    if va >= INTERNAL_BASE && va < INTERNAL_END && ((va - INTERNAL_BASE) % DISPATCH_STRIDE) == 0u64 {
+        let iid = ((va - INTERNAL_BASE) / DISPATCH_STRIDE).to_u32()
+        if iid == 3u32 {
+            let .Some(st_a) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+            let out = win64_arg(mut st_a, a, 4u64)
+            Rpcrt4CoreStateLease.put(move st_a)
+            return factory_create_proxy_unlocked(a.rcx, a.rdx, a.r8, a.r9, out)
+        }
+        if iid == 7u32 {
+            return match control_release_unlocked(a.rcx) {
+                .Some(v) => .Handled(v.to_u64())
+                .None => .StateUnavailable
+            }
+        }
+        if iid == 8u32 {
+            return control_connect_unlocked(a.rcx, a.rdx)
+        }
+        if iid == 9u32 {
+            return control_disconnect_unlocked(a.rcx)
+        }
+        if iid >= INT_STUBLESS_FIRST && iid < INT_STUBLESS_FIRST + 30u32 {
+            return registered_stubless_call_unlocked((iid - INT_STUBLESS_FIRST).to_u64() + 3u64, a)
+        }
+        return .Fallback
+    }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        7u32 => op_proxy_addref_or_rel_unlocked(a.rcx, 1u64)
+        8u32 => op_proxy_qi_unlocked(a.rcx, a.rdx, a.r8)
+        9u32 => op_proxy_addref_or_rel_unlocked(a.rcx, 2u64)
+        49u32 => match local_variadic_unlocked(a, true, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        50u32 => match local_variadic_unlocked(a, false, true) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        51u32 => match run_local_server_scratch_unlocked(a.rcx, true) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        52u32 if a.rcx == 0u64 && a.rdx == 0u64 => match local_server_unlocked(a.r8, true, a.r9) { .Some(r) => rpc_c_finish_i32(id, r), .None => .StateUnavailable }
+        55u32 => {
+            let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+            let ord = local_ordinary(mut st, a.rdx)
+            Rpcrt4CoreStateLease.put(move st)
+            if !ord { return interp_client_variadic_unlocked(a) }
+            match local_variadic_unlocked(a, false, false) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        }
+        56u32 => match local_variadic_unlocked(a, true, false) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        61u32 => interp_client_variadic_unlocked(a)
+        74u32 => match op_mark_next_active_pipe_unlocked(a.rcx) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        76u32 => match op_ndr_ns_send_receive_unlocked(a.rcx, a.rdx, a.r8) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        82u32 => match op_pipe_send_receive_unlocked(a.rcx, a.rdx) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        87u32 | 88u32 | 89u32 => match run_local_server_scratch_unlocked(a.rcx, false) { .Some(r) => rpc_c_finish_unit(id, r), .None => .StateUnavailable }
+        94u32 | 95u32 if a.rcx == 0u64 && a.rdx == 0u64 => match local_server_unlocked(a.r8, false, a.r9) { .Some(r) => rpc_c_finish_i32(id, r), .None => .StateUnavailable }
+        98u32 => {
+            let .Some(st) = Rpcrt4CoreStateLease.take() else { return .StateUnavailable }
+            let ord = local_ordinary(mut st, a.rdx)
+            Rpcrt4CoreStateLease.put(move st)
+            if !ord { return interp_client_direct_unlocked(a.rcx, a.rdx, a.r8) }
+            let src = LocalSource { desc: a.rcx, string: a.rdx, offset: 0u64, has_index: false, index: 0u64, has_types: false, types: 0u64 }
+            let stk = Oi2Stack { is_varargs: false, direct_base: a.r8, first_idx: 0u64, args: Win64Args {}, has_limit: false, limit: 0u64 }
+            match local_execute_unlocked(src, stk, false) { .Some(r) => rpc_c_finish_u64(id, r), .None => .StateUnavailable }
+        }
+        155u32 => op_object_inq_type_unlocked(a.rcx, a.rdx)
+        189u32 => match ctx_client_destroy_unlocked(a.rcx) {
+            .Some(.Ok(())) => .Handled(i32_rax(RPC_S_OK))
+            .Some(.Err(e)) => .Handled(i32_rax(e))
+            .None => .StateUnavailable
+        }
+        192u32 => match ctx_client_destroy_unlocked(a.rcx) {
+            .Some(r) => rpc_c_finish_unit(id, r)
+            .None => .StateUnavailable
+        }
+        _ => .Fallback
+    }
+}

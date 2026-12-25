@@ -6,6 +6,26 @@
 /// sibling-sharing layers replace `<Host>.Unavailable`.
 namespace win32_shard_combase
 
+priv fn try_bridge_unlocked_rpcrt4_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rpcrt4_core.Rpcrt4CoreStateLease,
+} {
+    let a = win32_rpcrt4_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveRpcrt4CoreHost(sh.share(), true) } {
+        win32_rpcrt4_core.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .RaiseException(code) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_rpcrt4_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_rpcrt4_core.Rpcrt4CoreState,
@@ -26,10 +46,10 @@ priv fn try_bridge_unleased_rpcrt4_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    // When `SLOT_RPCRT4_B` (`0x12`) is already held on this thread (e.g.
-    // `I_RpcSendReceive` -> guest server dispatch -> `NdrServerUnmarshall`),
-    // raise `RPC_S_CALL_FAILED` (`0x6BE`) instead of returning `BUSY` (`0`)
-    // with uninitialized output parameter slots.
+    // `NdrGetUserMarshalInfo` called re-entrantly from a `*_User*` callback
+    // reads only guest `USER_MARSHAL_CB` / `MIDL_STUB_MESSAGE` (plus `0x1100_1001`).
+    // Callback-invoking exports (`I_RpcSendReceive`, `NdrServerMarshall`, etc.)
+    // now release `SLOT_RPCRT4_B` via `Rpcrt4BStateLease` instead of raising `0x6BE`.
     let .Some(id) = win32_rpcrt4_b.export_id_from_va(
         win32_rpcrt4_b.DISPATCH_BASE,
         win32_rpcrt4_b.DISPATCH_STRIDE,
@@ -37,13 +57,44 @@ priv fn try_bridge_unleased_rpcrt4_b(
     ) else { return .None }
     if !wb_slot_owned_here(sh, SLOT_RPCRT4_B) { return .None }
     if id == 128u32 {
-        // `NdrGetUserMarshalInfo` called re-entrantly from a `*_User*` callback
-        // reads only guest `USER_MARSHAL_CB` / `MIDL_STUB_MESSAGE` (plus `0x1100_1001`).
         let rc = wb_ndr_marshal_info_unleased(req.rcx, wb_u32_lo(req.rdx), req.r8)
         return .Some(port_wave_abi.WaveCallReply.continue_rax(rc))
     }
-    if id != 181u32 { return .None }
-    .Some(port_wave_abi.WaveCallReply.raise_exception(0x0000_06BEu32, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+    .None
+}
+
+priv fn try_bridge_unlocked_rpcrt4_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rpcrt4_b.Rpcrt4BStateLease,
+} {
+    let .Some(id) = win32_rpcrt4_b.export_id_from_va(
+        win32_rpcrt4_b.DISPATCH_BASE,
+        win32_rpcrt4_b.DISPATCH_STRIDE,
+        req.va,
+    ) else { return .Fallback }
+    if !wb_rpc_b_is_unlocked_id(id) { return .Fallback }
+    if !wb_rpc_b_patch_lease() { return .StateUnavailable }
+    let a = win32_rpcrt4_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveRpcrt4BHost(sh.share(), true) } {
+        win32_rpcrt4_b.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => {
+            if id == 174u32 {
+                wb_rpc_b_sync_stub_msg(req.rcx)
+            } else if win32_rpcrt4_b.export_name_by_id(id) is .Some(nm) {
+                wb_ndr_msg_sync_after(nm, req.rcx, rax)
+            }
+            .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        }
+        .RaiseException(code) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
 }
 
 priv fn bridge_rpcrt4_b(
@@ -70,6 +121,29 @@ priv fn bridge_rpcrt4_b(
     rep
 }
 
+priv fn try_bridge_unlocked_combase_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_core.CombaseCoreStateLease,
+} {
+    let a = win32_combase_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveCombaseCoreHost(sh.share()) } {
+        win32_combase_core.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .Handled(.RaiseException { code, fallback_rax: _ }) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+        .Handled(.FailFast { code, exception_count: _, info_va: _ }) => .Replied(port_wave_abi.WaveCallReply.fail_fast(code))
+        .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_combase_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_combase_core.CombaseCoreState,
@@ -83,6 +157,28 @@ priv fn bridge_combase_core(
     }
 }
 
+priv fn try_bridge_unlocked_combase_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_b.CombaseBStateLease,
+} {
+    let a = win32_combase_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveCombaseBHost(sh.share()) } {
+        win32_combase_b.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .Handled(.RaiseException { code, fallback_rax: _ }) => .Replied(port_wave_abi.WaveCallReply.raise_exception(code, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
+        .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_combase_b(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_combase_b.CombaseBState,
@@ -93,6 +189,27 @@ priv fn bridge_combase_b(
 } {
     provide { WaveCombaseBHost(sh.share()) } {
         dispatch_body_combase_b(mut st, req)
+    }
+}
+
+priv fn try_bridge_unlocked_combase_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_combase_c.CombaseCStateLease,
+} {
+    let a = win32_combase_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveCombaseCHost(sh.share()) } {
+        win32_combase_c.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(.Return(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v.to_u64()))
+        .Handled(.Return64(v)) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .Handled(.Unimplemented) => .Replied(port_wave_abi.WaveCallReply.unhandled())
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }
 
@@ -120,6 +237,13 @@ priv fn bridge_t3_winrt_1(
     provide { WaveWinrt1Host(sh.share()) } {
         dispatch_body_t3_winrt_1(mut st, req)
     }
+}
+
+priv fn try_bridge_unlocked_t3_winrt_2(
+    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    _req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome {
+    .Fallback
 }
 
 priv fn bridge_t3_winrt_2(

@@ -376,15 +376,19 @@ priv fn local_execute_body(
     }
 }
 
-priv fn local_exchange_wire(
+priv struct LocalExchangePrep {
+    tmsg: RpcTransportMsg
+    payload: Vec<u8>
+}
+
+priv fn local_exchange_prepare(
     mut st: Rpcrt4CoreState,
     proc: Oi2Proc,
     handle: u64,
-    sig: u64,
     stub: u64,
     msg: u64,
     vals_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<LocalExchangePrep, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     let iface_va = match ndr_rd_u64(mut st, proc.desc, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let requested = match oi2_wire_size(proc, 0u64, OI2_IN, vals_va) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let req_cap = if requested < 8u64 { 8u64 } else { requested }
@@ -419,10 +423,17 @@ priv fn local_exchange_wire(
         import_context: 0u64,
         flags: if proc.has_flags { proc.flags } else { 0u32 },
     }
-    let resp = match Rpcrt4CoreHost.transport_exchange(tmsg, payload.view_of(), sig) {
-        .Ok(v) => move v
-        .Err(e) => return .Err(e)
-    }
+    .Ok(LocalExchangePrep { tmsg, payload: move payload })
+}
+
+priv fn local_exchange_finish(
+    mut st: Rpcrt4CoreState,
+    proc: Oi2Proc,
+    stub: u64,
+    msg: u64,
+    vals_va: u64,
+    resp: [u8],
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     let resp_len = resp.len()
     let resp_cap = if resp_len < 8u64 { 8u64 } else { resp_len }
     let resp_va = scratch_alloc(mut st, resp_cap)
@@ -437,6 +448,26 @@ priv fn local_exchange_wire(
     ur
 }
 
+priv fn local_exchange_wire(
+    mut st: Rpcrt4CoreState,
+    proc: Oi2Proc,
+    handle: u64,
+    sig: u64,
+    stub: u64,
+    msg: u64,
+    vals_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let prep = match local_exchange_prepare(mut st, proc, handle, stub, msg, vals_va) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    let resp = match Rpcrt4CoreHost.transport_exchange(prep.tmsg, prep.payload.view_of(), sig) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    local_exchange_finish(mut st, proc, stub, msg, vals_va, resp.view_of())
+}
+
 /// Complete a previously queued asynchronous local RPC reply (for host
 /// `RpcCompleteAsyncCall` bridging into `win32-rpcrt4-b`).
 pub fn complete_async_reply(
@@ -446,12 +477,19 @@ pub fn complete_async_reply(
 ) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     let .Some(reply) = st.async_replies.remove(reply_id) else { return .Err(RPC_S_INVALID_ASYNC_HANDLE) }
     if reply.return_width == 0u64 {
-        if destination != 0u64 { return .Err(RPC_S_INVALID_ARG) }
+        if destination != 0u64 {
+            st.async_replies.insert(reply_id, move reply)
+            return .Err(RPC_S_INVALID_ARG)
+        }
     } else if !is_accessible(mut st, destination, reply.return_width, true) {
+        st.async_replies.insert(reply_id, move reply)
         return .Err(RPC_S_INVALID_ARG)
     }
     let vals_va = scratch_alloc(mut st, OI2_VALS_BYTES)
-    if vals_va == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+    if vals_va == 0u64 {
+        st.async_replies.insert(reply_id, move reply)
+        return .Err(RPC_S_OUT_OF_MEMORY)
+    }
     for i in 0u64..reply.values.len() {
         let base = vals_va + i * OI2_MAX_BYTES
         let row = reply.values[i]
@@ -505,12 +543,26 @@ priv fn local_variadic(
     local_execute(mut st, src, stk, is_async)
 }
 
-priv fn local_server(
+priv struct LocalServerPrep {
+    cur: CallFrame
+    msg: RpcTransportMsg
+    target: u64
+    op: u32
+    plan: LocalPlan
+    scratch: u64
+    stub: u64
+    vals_va: u64
+    inputs: u64
+    call_args: Vec<u64>
+    async_width: u64
+}
+
+priv fn local_server_prepare(
     mut st: Rpcrt4CoreState,
     address: u64,
     is_async: bool,
     phase: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+) -> Result<LocalServerPrep, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     let .Some(cur) = calls_current(st) else { return .Err(RPC_S_NO_CALL_ACTIVE) }
     if cur.message != address { return .Err(RPC_S_INVALID_BINDING) }
     let msg = match ndr_msg_load(mut st, address) { .Ok(m) => m, .Err(e) => return .Err(e) }
@@ -552,28 +604,22 @@ priv fn local_server(
     let stub = scratch
     let vals_va = scratch + OI2_STUB_FRAME_BYTES
     let hslot_va = vals_va + OI2_VALS_BYTES
-    let res = local_server_body(mut st, cur, msg, address, phase, target, op, plan, stub, vals_va, hslot_va)
-    scratch_free(mut st, scratch)
-    res
-}
-
-priv fn local_server_body(
-    mut st: Rpcrt4CoreState,
-    cur: CallFrame,
-    msg: RpcTransportMsg,
-    address: u64,
-    phase: u64,
-    target: u64,
-    op: u32,
-    plan: LocalPlan,
-    stub: u64,
-    vals_va: u64,
-    hslot_va: u64,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
-    if Rpcrt4CoreHost.ndr_stub_init(address, stub, plan.proc.desc, false, 0u32) is .Err(e) { return .Err(e) }
-    if oi2_transfer(mut st, plan.proc, stub, vals_va, OI2_IN, false) is .Err(e) { return .Err(e) }
-    if oi2_update_phase(mut st, phase, OI2_STUB_CALL_SERVER) is .Err(e) { return .Err(e) }
-    if signal_result(st, cur.signal_id) is .Err(e) { return .Err(e) }
+    if Rpcrt4CoreHost.ndr_stub_init(address, stub, plan.proc.desc, false, 0u32) is .Err(e) {
+        scratch_free(mut st, scratch)
+        return .Err(e)
+    }
+    if oi2_transfer(mut st, plan.proc, stub, vals_va, OI2_IN, false) is .Err(e) {
+        scratch_free(mut st, scratch)
+        return .Err(e)
+    }
+    if oi2_update_phase(mut st, phase, OI2_STUB_CALL_SERVER) is .Err(e) {
+        scratch_free(mut st, scratch)
+        return .Err(e)
+    }
+    if signal_result(st, cur.signal_id) is .Err(e) {
+        scratch_free(mut st, scratch)
+        return .Err(e)
+    }
     let nslots = local_plan_slots(plan)
     let call_args: Vec<u64> = Vec.with_capacity(nslots)
     for _ in 0u64..nslots { call_args.push(0u64) }
@@ -592,28 +638,82 @@ priv fn local_server_body(
         }
         call_args[p.stack.to_u64() / 8u64] = v
     }
-    if !Rpcrt4CoreHost.valid_callback(target) { return .Err(RPC_X_BAD_STUB_DATA) }
-    let ret = if plan.is_async {
-        let width = match local_plan_width(plan) { .Ok(w) => w, .Err(e) => return .Err(e) }
-        let astate = match Rpcrt4CoreHost.async_server_begin(width) { .Ok(v) => v, .Err(e) => return .Err(e) }
-        call_args[0u64] = astate
-        match local_call_guest_n(target, call_args.view_of()) {
-            .Ok(_) => match Rpcrt4CoreHost.async_server_finish(astate, true, 0) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            .Err(ce) => match Rpcrt4CoreHost.async_server_finish(astate, false, ce) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !Rpcrt4CoreHost.valid_callback(target) {
+        scratch_free(mut st, scratch)
+        return .Err(RPC_X_BAD_STUB_DATA)
+    }
+    let async_width: u64 = if plan.is_async {
+        match local_plan_width(plan) {
+            .Ok(w) => w
+            .Err(e) => {
+                scratch_free(mut st, scratch)
+                return .Err(e)
+            }
         }
     } else {
-        match local_call_guest_n(target, call_args.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        0u64
     }
-    if plan.returns { wr_u64(vals_va, inputs * OI2_MAX_BYTES, ret) }
-    if signal_result(st, cur.signal_id) is .Err(e) { return .Err(e) }
+    .Ok(LocalServerPrep {
+        cur, msg, target, op, plan: move plan, scratch, stub, vals_va, inputs,
+        call_args: move call_args, async_width,
+    })
+}
+
+priv fn local_server_invoke(
+    target: u64,
+    is_async: bool,
+    async_width: u64,
+    mut call_args: Vec<u64>,
+) -> Result<u64, i32> needs { Rpcrt4CoreHost } {
+    if is_async {
+        let astate = match Rpcrt4CoreHost.async_server_begin(async_width) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        call_args[0u64] = astate
+        match local_call_guest_n(target, call_args.view_of()) {
+            .Ok(_) => Rpcrt4CoreHost.async_server_finish(astate, true, 0)
+            .Err(ce) => Rpcrt4CoreHost.async_server_finish(astate, false, ce)
+        }
+    } else {
+        local_call_guest_n(target, call_args.view_of())
+    }
+}
+
+priv fn local_server_finish(
+    mut st: Rpcrt4CoreState,
+    prep: LocalServerPrep,
+    address: u64,
+    phase: u64,
+    ret_res: Result<u64, i32>,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    defer scratch_free(mut st, prep.scratch)
+    let ret = match ret_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if prep.plan.returns { wr_u64(prep.vals_va, prep.inputs * OI2_MAX_BYTES, ret) }
+    if signal_result(st, prep.cur.signal_id) is .Err(e) { return .Err(e) }
     let msg2 = match ndr_msg_load(mut st, address) { .Ok(m) => m, .Err(e) => return .Err(e) }
-    let tgt2 = match Rpcrt4CoreHost.managers_method(cur.service_if, cur.service_obj, op) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if msg2 != msg || tgt2 != target { return .Err(RPC_X_BAD_STUB_DATA) }
+    let tgt2 = match Rpcrt4CoreHost.managers_method(prep.cur.service_if, prep.cur.service_obj, prep.op) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if msg2 != prep.msg || tgt2 != prep.target { return .Err(RPC_X_BAD_STUB_DATA) }
     if oi2_update_phase(mut st, phase, OI2_STUB_MARSHAL) is .Err(e) { return .Err(e) }
-    let length = match oi2_wire_size(plan.proc, 0u64, OI2_OUT, vals_va) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    if Rpcrt4CoreHost.ndr_stub_get_buffer(stub, length.to_u32(), msg.handle) is .Err(e) { return .Err(e) }
-    if oi2_transfer(mut st, plan.proc, stub, vals_va, OI2_OUT, true) is .Err(e) { return .Err(e) }
+    let length = match oi2_wire_size(prep.plan.proc, 0u64, OI2_OUT, prep.vals_va) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if Rpcrt4CoreHost.ndr_stub_get_buffer(prep.stub, length.to_u32(), prep.msg.handle) is .Err(e) { return .Err(e) }
+    if oi2_transfer(mut st, prep.plan.proc, prep.stub, prep.vals_va, OI2_OUT, true) is .Err(e) { return .Err(e) }
     .Ok(RPC_S_OK)
+}
+
+priv fn local_server(
+    mut st: Rpcrt4CoreState,
+    address: u64,
+    is_async: bool,
+    phase: u64,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let prep = match local_server_prepare(mut st, address, is_async, phase) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    let args = std.mem.take(mut prep.call_args)
+    let ret_res = local_server_invoke(prep.target, prep.plan.is_async, prep.async_width, mut args)
+    local_server_finish(mut st, prep, address, phase, ret_res)
 }
 
 priv fn local_call_guest_n(target: u64, args: [u64]) -> Result<u64, i32> needs { Rpcrt4CoreHost } {

@@ -78,6 +78,8 @@ def validate_spec(spec: dict) -> None:
             seen_leaves.add(lpkg)
             if not SLOT_RE.match(slot) or slot in seen_slots:
                 raise ValueError(f"invalid/duplicate slot {slot!r} in {lpkg}")
+            if "lease_service" in leaf and not isinstance(leaf["lease_service"], bool):
+                raise ValueError(f"{lpkg}: lease_service must be a boolean")
             seen_slots.add(slot)
     if len(seen_leaves) != spec["sharded_pkg_count"]:
         raise ValueError(
@@ -641,6 +643,11 @@ def render_dispatch_blood(shard: dict) -> str:
         for p in pkgs
     )
     need_init_fault = any(p["new_kind"] in ("fallible", "init_data_checked") for p in pkgs)
+    any_lease = any(bool(p.get("lease_service", False)) for p in pkgs)
+    any_lease_fallible = any(
+        bool(p.get("lease_service", False)) and p["new_kind"] in ("fallible", "init_data_checked")
+        for p in pkgs
+    )
 
     lines = [
         BANNER.rstrip("\n"),
@@ -658,6 +665,16 @@ def render_dispatch_blood(shard: dict) -> str:
         "}",
         "",
     ]
+    if any_lease:
+        lines.extend(["priv const LEASE_STATUS_OK: u64 = 0u64", "priv const LEASE_STATUS_BUSY: u64 = 1u64", "priv const LEASE_STATUS_INVALID: u64 = 2u64"])
+        if any_lease_fallible:
+            lines.append("priv const LEASE_STATUS_INIT_FAILED: u64 = 3u64")
+        lines.extend([
+            "", "priv struct LeaseMeta {", "    lease_h: std.sync.Atomic<u64>", "    status: std.sync.Atomic<u64>", "}", "",
+            "priv fn new_lease_meta() -> std.sync.Shared<LeaseMeta> {", "    std.sync.Shared.new(LeaseMeta {",
+            "        lease_h: std.sync.Atomic.new(0u64)", "        status: std.sync.Atomic.new(LEASE_STATUS_OK)", "    })", "}", "",
+            "priv enum UnlockedDispatchOutcome {", "    Replied(port_wave_abi.WaveCallReply)", "    Fallback", "    StateUnavailable", "}", "",
+        ])
     if need_opt_u64:
         lines.extend(
             [
@@ -972,6 +989,7 @@ def render_dispatch_blood(shard: dict) -> str:
         lines.extend(["}", ""])
 
         unleased = bool(p.get("unleased_hook", False))
+        lease_svc = bool(p.get("lease_service", False))
         reent_sl = p.get("reentrant_stateless")
         # Slot claim/lazy-init/release wrapper
         pkg_needs = [
@@ -1019,6 +1037,69 @@ def render_dispatch_blood(shard: dict) -> str:
                     "",
                 ]
             )
+        if lease_svc:
+            vec_ty, box_ty = f"Vec<{mod}.{st}>", f"std.hot.BoxLease<Vec<{mod}.{st}>>"
+            lines.extend([
+                f"priv linear struct LeaseCtx_{sh} {{", "    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>",
+                "    meta: std.sync.Shared<LeaseMeta>", "    timeout_ns: u64", "}", "",
+                f"priv fn close_lease_ctx_{sh}(move ctx: LeaseCtx_{sh}) {{",
+                f"    let LeaseCtx_{sh} {{ sh, meta, timeout_ns: _ }} = move ctx",
+                "    let lh = meta.with { m => m.lease_h.swap(0u64, .AcqRel) }", "    if lh != 0u64 {", "        sh.with { tbl =>",
+                f"            if std.hot.try_box_into_inner<{box_ty}>(lh) is .Some(lease) {{",
+                f"                tbl.release<{vec_ty}>({sc}, move lease, [])", "            }", "        }", "    }",
+                "    port_wave_abi.shared_table_release(move sh)", "    std.sync.Shared.release(move meta)", "}", "",
+                f"priv layer SlotLease_{sh}(", f"    move ctx: LeaseCtx_{sh},",
+                f"): {mod}.{st}Lease needs {{ port_guest_mem.GuestMemSys }} {{", f"    defer close_lease_ctx_{sh}(move ctx)", "",
+                f"    fn take() -> Option<{mod}.{st}> {{",
+                "        if ctx.meta.with({ m => m.lease_h.load(.Acquire) != 0u64 }) {",
+                "            ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }", "            return .None", "        }",
+                "        ctx.sh.with { tbl =>", f"            match tbl.claim<{vec_ty}>({sc}, ctx.timeout_ns) {{",
+                "                .Claimed { lease, value } => {",
+            ])
+            init_map = {
+                "infallible": ([f"                    if value.is_empty() {{ value.push({mod}.{st}.new()) }}"], False),
+                "init_data": (["                    if value.is_empty() {", f"                        let fresh = {mod}.{st}.new()",
+                               "                        let _ = fresh.init_data()", "                        value.push(move fresh)", "                    }"], False),
+                "fallible": (["                    let ready = true", "                    if value.is_empty() {",
+                              f"                        if (try {mod}.{st}.new()) is .Ok(fresh) {{ value.push(move fresh) }} else {{ ready = false }}",
+                              "                    }"], True),
+                "init_data_checked": (["                    let ready = true", "                    if value.is_empty() {",
+                                       f"                        let fresh = {mod}.{st}.new()",
+                                       "                        if fresh.init_data() { value.push(move fresh) } else { fresh.destroy(); ready = false }",
+                                       "                    }"], True),
+            }
+            if nk not in init_map:
+                raise ValueError(f"unknown new_kind {nk!r}")
+            init_ls, is_fall = init_map[nk]
+            lines.extend(init_ls)
+            if is_fall:
+                lines.extend(["                    if !ready {", f"                        tbl.release<{vec_ty}>({sc}, move lease, move value)",
+                              "                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INIT_FAILED, .Release) }",
+                              "                        .None", "                    } else if (try value.pop()) is .Ok(st) {"])
+            else:
+                lines.append("                    if (try value.pop()) is .Ok(st) {")
+            lines.extend([
+                f"                        match std.hot.try_box_new<{box_ty}>(move lease) {{", "                            .Ok(lh) => {",
+                "                                ctx.meta.with { m =>", "                                    m.lease_h.store(lh, .Release)",
+                "                                    m.status.store(LEASE_STATUS_OK, .Release)", "                                }",
+                "                                .Some(move st)", "                            }", "                            .Err(ret_lease) => {",
+                "                                value.push(move st)", f"                                tbl.release<{vec_ty}>({sc}, move ret_lease, move value)",
+                "                                ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }",
+                "                                .None", "                            }", "                        }",
+                "                    } else {", f"                        tbl.release<{vec_ty}>({sc}, move lease, move value)",
+                "                        ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }",
+                "                        .None", "                    }", "                }",
+                "                .Reentrant | .Contended => {", "                    ctx.meta.with { m => m.status.store(LEASE_STATUS_BUSY, .Release) }",
+                "                    .None", "                }", "                .Invalid => {",
+                "                    ctx.meta.with { m => m.status.store(LEASE_STATUS_INVALID, .Release) }", "                    .None",
+                "                }", "            }", "        }", "    }", "",
+                f"    fn put(move st: {mod}.{st}) {{", "        let lh = ctx.meta.with { m => m.lease_h.swap(0u64, .AcqRel) }",
+                "        if lh == 0u64 { return }", f"        let staged = std.sync.Mutex.new<{vec_ty}>([move st])",
+                "        ctx.sh.with { tbl =>", f"            if std.hot.try_box_into_inner<{box_ty}>(lh) is .Some(lease) {{",
+                "                let v = staged.with { mut s => std.mem.replace(mut s, []) }",
+                f"                tbl.release<{vec_ty}>({sc}, move lease, move v)", "            }", "        }",
+                "        let _ = std.sync.Mutex.into_inner(move staged)", "    }", "}", "",
+            ])
         lines.extend(
             [
                 f"priv fn dispatch_pkg_{sh}(",
@@ -1037,6 +1118,22 @@ def render_dispatch_blood(shard: dict) -> str:
                     "    }",
                 ]
             )
+        if lease_svc:
+            lines.extend([
+                "    let lease_meta = new_lease_meta()",
+                f"    let lease_ctx = LeaseCtx_{sh} {{ sh: sh.share(), meta: lease_meta.share(), timeout_ns: 0u64 }}",
+                f"    let unlocked = provide {{ SlotLease_{sh}(move lease_ctx) }} {{", f"        try_bridge_unlocked_{sh}(sh, req)", "    }",
+                "    let lease_st = lease_meta.with { m => m.status.load(.Acquire) }", "    std.sync.Shared.release(move lease_meta)",
+                "    match unlocked {", "        .Replied(reply) => return .Replied(move reply)", "        .StateUnavailable => {",
+            ])
+            if nk in ("fallible", "init_data_checked"):
+                lines.append("            if lease_st == LEASE_STATUS_INIT_FAILED { return .Replied(init_fault()) }")
+            lines.append("            if lease_st == LEASE_STATUS_INVALID { return .Invalid }")
+            if reent_sl:
+                lines.extend([f"            if sh.with({{ tbl => tbl.is_owned_by_self({sc}) }}) {{",
+                              f"                if try_reentrant_stateless_{sh}(sh, req) is .Some(reply) {{",
+                              "                    return .Replied(move reply)", "                }", "            }"])
+            lines.extend(["            return .Busy", "        }", "        .Fallback => {}", "    }"])
         if reent_sl:
             lines.append("    let out: DispatchSlotOutcome = sh.with { tbl =>")
         else:
@@ -1191,6 +1288,10 @@ def render_host_bridge_stub(shard: dict) -> str:
                     "",
                 ]
             )
+        if p.get("lease_service", False):
+            lines.extend([f"priv fn try_bridge_unlocked_{sh}(", "    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,",
+                          "    _req: port_wave_abi.WaveCallReq,", ") -> UnlockedDispatchOutcome needs {", *br_needs,
+                          f"    {mod}.{st}Lease,", "} {", "    .Fallback", "}", ""])
         lines.extend(
             [
                 f"priv fn bridge_{sh}(",

@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/twinapi_appcore.rs (Wine 11.23 /
+// 12.0-rc2 WinRT DLLs; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Ownership-transfer lease service and unlocked re-entrant event dispatcher for
+// `win32_t3_winrt_2` (slot `0x8C`).
+namespace win32_t3_winrt_2
+
+/// Ownership-transfer lease over `Win32T3Winrt2State` (mirrors `D3dxStateLease`).
+pub service Win32T3Winrt2StateLease {
+    fn take() -> Option<Win32T3Winrt2State>
+    fn put(move st: Win32T3Winrt2State)
+}
+
+priv fn invoke_com_fn_unlocked(
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease } {
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return .None }
+    if st.com_depth >= MAX_COM_DEPTH {
+        Win32T3Winrt2StateLease.put(move st)
+        return .None
+    }
+    if com_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(slot) {
+        st.com_depth += 1u32
+        let res = dispatch_com_slot_with_host(
+            mut st,
+            slot,
+            Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64),
+        )
+        st.com_depth -= 1u32
+        Win32T3Winrt2StateLease.put(move st)
+        return res
+    }
+    Win32T3Winrt2StateLease.put(move st)
+    Winrt2Host.call_guest(fn_va, [rcx, rdx, r8, r9])
+}
+
+priv fn com_call_ref_unlocked(obj_va: u64, slot: u64) needs {
+    port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease
+} {
+    if obj_va == 0u64 { return }
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return }
+    if lookup_iface(st, obj_va) is .Some(ie) {
+        if slot == 1u64 {
+            let _ = com_add_ref_id(mut st, ie.obj_id)
+        } else {
+            let _ = com_release_va(mut st, obj_va)
+        }
+        Win32T3Winrt2StateLease.put(move st)
+        return
+    }
+    let fn_va = if accessible_bytes(obj_va, 8u64, false) {
+        let vtbl = rd_u64(obj_va)
+        if accessible_bytes(vtbl, (slot + 1u64) * 8u64, false) {
+            rd_u64(vtbl + slot * 8u64)
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    Win32T3Winrt2StateLease.put(move st)
+    if fn_va != 0u64 {
+        let _ = invoke_com_fn_unlocked(fn_va, obj_va, 0u64, 0u64, 0u64)
+    }
+}
+
+/// Dispatch an unhandled WinRT error using `Win32T3Winrt2StateLease` so guest
+/// event handlers can re-enter `CoreApplication` (unsubscribe/get_Error/Propagate).
+pub fn report_unhandled_error_unlocked(
+    info_va: u64,
+    code: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winrt2Host, Win32T3Winrt2StateLease } {
+    let .Some(st) = Win32T3Winrt2StateLease.take() else { return .None }
+    if st.destroyed {
+        Win32T3Winrt2StateLease.put(move st)
+        return .Some(code)
+    }
+    if st.unhandled_dispatching {
+        Win32T3Winrt2StateLease.put(move st)
+        return .Some(E_UNEXPECTED)
+    }
+    if st.unhandled_handlers.is_empty() {
+        Win32T3Winrt2StateLease.put(move st)
+        return .Some(code)
+    }
+    st.unhandled_dispatching = true
+    let snap: Vec<u64> = Vec.with_capacity(st.unhandled_handlers.len())
+    for i in 0u64..st.unhandled_handlers.len() {
+        snap.push(st.unhandled_handlers[i].handler)
+    }
+    let .Some((err_id, err_va)) = alloc_com_obj(
+        mut st, OBJ_UNHANDLED_ERR, [IF_UNHANDLED_ERR], [IID_IUNHANDLED_ERROR],
+        false, DLL_OWNER_NONE, 0u32, 0u64, true,
+    ) else {
+        st.unhandled_dispatching = false
+        Win32T3Winrt2StateLease.put(move st)
+        return .Some(E_OUTOFMEMORY)
+    }
+    st.unhandled_errs.insert(err_id, UnhandledErrData { info_va, code, handled: false })
+    let .Some((_, args_va)) = alloc_com_obj(
+        mut st, OBJ_UNHANDLED_ARGS, [IF_UNHANDLED_ARGS], [IID_IUNHANDLED_ERROR_ARGS],
+        false, DLL_OWNER_NONE, 0u32, err_va, true,
+    ) else {
+        let _ = com_release_va(mut st, err_va)
+        st.unhandled_dispatching = false
+        Win32T3Winrt2StateLease.put(move st)
+        return .Some(E_OUTOFMEMORY)
+    }
+    Win32T3Winrt2StateLease.put(move st)
+
+    for i in 0u64..snap.len() { com_call_ref_unlocked(snap[i], 1u64) }
+    if info_va != 0u64 { com_call_ref_unlocked(info_va, 1u64) }
+
+    let failed_hr: Option<i32> = for i in 0u64..snap.len() {
+        let h = snap[i]
+        let chk: Result<u64, i32> = match Win32T3Winrt2StateLease.take() {
+            .Some(st_c) => {
+                let r = check_com_method(st_c, h, 3u64)
+                Win32T3Winrt2StateLease.put(move st_c)
+                r
+            }
+            .None => .Err(E_UNEXPECTED)
+        }
+        match chk {
+            .Ok(target) => {
+                let hr = match invoke_com_fn_unlocked(target, h, 0u64, args_va, 0u64) {
+                    .Some(v) => low_u32(v).cast_signed()
+                    .None => E_NOTIMPL
+                }
+                if hr < 0i32 { break .Some(hr) }
+            }
+            .Err(hr) => break .Some(hr)
+        }
+    } else {
+        .None
+    }
+    let was_handled = false
+    if Win32T3Winrt2StateLease.take() is .Some(st_end) {
+        was_handled = if st_end.unhandled_errs.get_view(err_id) is .Some(d) { d.handled } else { false }
+        let _ = com_release_va(mut st_end, args_va)
+        st_end.unhandled_dispatching = false
+        Win32T3Winrt2StateLease.put(move st_end)
+    }
+    for i in 0u64..snap.len() { com_call_ref_unlocked(snap[i], 2u64) }
+    .Some(match failed_hr {
+        .Some(hr) => hr
+        .None => if was_handled { S_OK } else { code }
+    })
+}
