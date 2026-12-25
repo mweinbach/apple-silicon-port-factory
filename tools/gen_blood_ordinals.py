@@ -542,9 +542,6 @@ def verify_ws2(maps: dict[str, dict[str, list[tuple[int, str]]]]) -> dict[str, i
     entry_body = parse_fn_body(dtext, "export_entry", rel_dispatch)
     for sym, raw_ord in re.findall(r"=>\s*\(\"([^\"]+)\",\s*\.Some\((\d+)u16\)\)", entry_body):
         bound[sym].add(int(raw_ord))
-    if re.search(r'reg\.register_export\(DLL_NAME,\s*\.Ordinal\(1142u16\),\s*\.FnPtr\(gso_va\)\)', dtext):
-        bound["getsockopt"].add(1142)
-
     direct_names = set(enum_to_name.values()) - {
         "WSARecvMsg",
         "AcceptEx",
@@ -553,6 +550,59 @@ def verify_ws2(maps: dict[str, dict[str, list[tuple[int, str]]]]) -> dict[str, i
         "TransmitFile",
     }
     direct_names.update(re.findall(r"=>\s*\(\"([^\"]+)\",", entry_body))
+
+    reg_body = "\n".join(
+        line.split("//", 1)[0]
+        for line in parse_fn_body(dtext, "register_all_exports", rel_dispatch).splitlines()
+    )
+    if re.search(
+        r"let\s+(\w+)\s*=\s*export_ordinals_for_id\(id\)\s*for\s+(\w+)\s+in\s+\1\s*\{\s*reg\.register_export\(DLL_NAME,\s*\.Ordinal\(\2\),\s*\.FnPtr\(va\)\)\s*\}",
+        reg_body,
+        re.S,
+    ):
+        int_consts = {
+            k: int(v.replace("_", ""))
+            for k, v in re.findall(
+                r"^\s*(?:pub|priv)\s+const\s+([A-Z0-9_]+)\s*:\s*u(?:16|32|64)\s*=\s*([0-9_]+)(?:u(?:16|32|64))?(?:\s*//.*)?$",
+                dtext,
+                re.M,
+            )
+        }
+        id_to_name: dict[int, str] = {
+            int(raw_id): enum_to_name[variant]
+            for raw_id, variant in re.findall(
+                r"(\d+)u32\s*=>\s*\.Some\(\.(\w+)\)",
+                parse_fn_body(dtext, "legacy_export_from_id", rel_dispatch),
+            )
+        }
+        for raw_id, sym in re.findall(r"(\d+)u32\s*=>\s*\(\"([^\"]+)\",", entry_body):
+            id_to_name[int(raw_id)] = sym
+
+        def resolve_int(tok: str) -> int:
+            raw = re.sub(r"u(?:16|32|64)$", "", tok).replace("_", "")
+            if raw.isdigit():
+                return int(raw)
+            if tok not in int_consts:
+                raise RuntimeError(f"{rel_dispatch}: unknown integer constant {tok}")
+            return int_consts[tok]
+
+        ords_for_id_body = "\n".join(
+            line.split("//", 1)[0]
+            for line in parse_fn_body(dtext, "export_ordinals_for_id", rel_dispatch).splitlines()
+        )
+        for id_tok, ord_tok in re.findall(
+            r"\bif\s+id\s*==\s*(\w+)\s*\{\s*out\.push\((\w+)\)\s*\}",
+            ords_for_id_body,
+            re.S,
+        ):
+            slot_id = resolve_int(id_tok)
+            if slot_id not in id_to_name:
+                raise RuntimeError(
+                    f"{rel_dispatch}: export_ordinals_for_id references unknown slot {slot_id}"
+                )
+            sym = id_to_name[slot_id]
+            if sym in direct_names:
+                bound[sym].add(resolve_int(ord_tok))
 
     total = 0
     for sym in sorted(direct_names):
