@@ -1030,10 +1030,11 @@ priv fn provisioning_profile_to_json(
     path: str,
     check_bundle_id: Option<str>,
     check_udid: Option<str>,
+    cms_verified: bool,
 ) -> factory_json.JsonValue {
     let o = factory_json.JsonObj.with_capacity(17)
     o.str("path", path)
-    o.bool("cms_signature_verified", false)
+    o.bool("cms_signature_verified", cms_verified)
     o.str("name", p.name)
     o.str("team_name", p.team_name)
     o.str_array("team_identifiers", p.team_identifiers)
@@ -1100,7 +1101,7 @@ priv struct IosBundlePlanArgs {
 priv fn cmd_ios_bundle_plan(
     opts: GlobalOptions,
     a: IosBundlePlanArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
     let .Some(platform) = factory_bundle.Platform.parse(a.platform_raw) else {
         fail usage_error("ios-bundle: invalid target platform '${a.platform_raw}' (expected device/ios or sim/ios-sim)")
     }
@@ -1187,16 +1188,18 @@ priv fn cmd_ios_bundle_plan(
         warnings.push("no static .aot.o objects supplied; production zero-JIT iOS builds require at least one .aot.o object (pass --static-aot <file.aot.o> or --require-static-aot)")
     }
 
+    let prov_cms_verified = false
     let prov_val: Option<factory_json.JsonValue> = match a.provisioning_profile {
         .Some(pp) => {
             let resolved_pp = resolve_cli_read_path(pp)
             let prof = try { factory_ios_sign.parse_mobileprovision_file(resolved_pp)? } catch {
                 e => fail map_ios_sign(e)
             }
+            prov_cms_verified = verify_mobileprovision_cms(resolved_pp)
             if !prof.matches_bundle_id(eff_bundle_id) {
                 warnings.push("provisioning profile '${prof.name}' does not authorize bundle identifier '$eff_bundle_id'")
             }
-            .Some(provisioning_profile_to_json(prof, pp, .Some(eff_bundle_id.clone()), .None))
+            .Some(provisioning_profile_to_json(prof, pp, .Some(eff_bundle_id.clone()), .None, prov_cms_verified))
         }
         .None => .None
     }
@@ -1345,7 +1348,7 @@ priv fn cmd_ios_bundle_plan(
         b.push_line("    $ ${cmd.to_display_string()}")
     }
     if a.provisioning_profile is .Some(pp) {
-        b.push_line("  Profile         : $pp (cms_signature_verified=false)")
+        b.push_line("  Profile         : $pp (cms_signature_verified=$prov_cms_verified)")
     }
     b.push_line("  Entitlements XML preview (zero-MAP_JIT):")
     b.push_str(plan.entitlements_xml ?? ent_xml)
@@ -1516,7 +1519,7 @@ priv fn cmd_provisioning_inspect(
     path: str,
     check_bundle_id: Option<str>,
     check_udid: Option<str>,
-) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
     let resolved = resolve_cli_read_path(path)
     if !path_exists_any(resolved) {
         fail usage_error("provisioning-inspect: file not found: $path")
@@ -1524,15 +1527,16 @@ priv fn cmd_provisioning_inspect(
     let prof = try { factory_ios_sign.parse_mobileprovision_file(resolved)? } catch {
         e => fail map_ios_sign(e)
     }
+    let cms_verified = verify_mobileprovision_cms(resolved)
 
     if opts.json {
-        let data = provisioning_profile_to_json(prof, path, check_bundle_id, check_udid)
+        let data = provisioning_profile_to_json(prof, path, check_bundle_id, check_udid, cms_verified)
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("provisioning-inspect", move data), opts.pretty)
     }
 
     let b = std.text.Builder.with_capacity(512)
     b.push_line("=== Provisioning Profile: $path ===")
-    b.push_line("  CMS signature verified : false (offline XML plist extraction only)")
+    b.push_line("  CMS signature verified : $cms_verified (${if cms_verified { "verified via security cms -D -i" } else { "offline XML plist extraction only" }})")
     b.push_line("  Name                   : ${prof.name}")
     b.push_line("  UUID                   : ${prof.uuid}")
     b.push_line("  Team                   : ${prof.team_name} (${std.text.join(prof.team_identifiers, ", ")})")

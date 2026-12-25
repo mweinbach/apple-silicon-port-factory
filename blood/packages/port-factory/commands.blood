@@ -93,7 +93,7 @@ priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.
 
 /// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
 /// complete `CliOutput` with canonical exit code, stdout, and stderr.
-pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
     let parsed = match (try parse_args(args)) {
         .Ok(p) => p
         .Err(e) => {
@@ -115,7 +115,7 @@ pub fn run_args(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.s
 }
 
 /// Dispatch an already-parsed CLI invocation.
-pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
+pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox } {
     let opts = parsed.opts
     match parsed.command {
         .Help { topic } => {
@@ -180,6 +180,7 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
             finish_cmd(cname, opts, try cmd_bundle_app(opts, args))
         }
         .IosBundlePlan { args } => finish_cmd("ios-bundle", opts, try cmd_ios_bundle_plan(opts, args))
+        .IosBundle { args } => finish_cmd("ios-bundle", opts, try cmd_ios_bundle_build(opts, args))
         .PsoPrewarmPlan { args } => finish_cmd("pso-prewarm", opts, try cmd_pso_prewarm_plan(opts, args))
         .PsoPrewarmLive { args } => finish_cmd("pso-prewarm", opts, try cmd_pso_prewarm_live(opts, args))
         .ProvisioningInspect { path, bundle_id, udid } => finish_cmd("provisioning-inspect", opts, try cmd_provisioning_inspect(opts, path, bundle_id, udid))
@@ -192,8 +193,15 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .Store { args } => finish_cmd("store", opts, try cmd_store(opts, args))
         .VdfInspect { path, format, app_ids } => finish_cmd("vdf-inspect", opts, try cmd_vdf_inspect(opts, path, format, app_ids))
         .FrameReport { path, baseline, hitch_ms, regression_pct, top } => finish_cmd("frame-report", opts, try cmd_frame_report(opts, path, baseline, hitch_ms, regression_pct, top))
-        .BootTriage { log_file, exit_code, json_out } => finish_cmd("boot-triage", opts, try cmd_boot_triage(opts, log_file, exit_code, json_out))
+        .BootTriage { args } => {
+            if args.log_file is .Some(lf) {
+                finish_cmd("boot-triage", opts, try cmd_boot_triage(opts, lf, args.exit_code, args.json_out, args.summary_only))
+            } else {
+                finish_cmd("boot-triage", opts, try cmd_boot_triage_live(opts, args))
+            }
+        }
         .GpuAudit { args } => finish_cmd("gpu-audit", opts, try cmd_gpu_audit(opts, args))
+        .CubinAudit { args } => finish_cmd("cubin-audit", opts, try cmd_cubin_audit(opts, args))
         .EstimateStorage { args } => finish_cmd("estimate-storage", opts, try cmd_estimate_storage(opts, args))
         .ShaderFormats { sync, check, tsv_path } => finish_cmd("shader-formats", opts, try cmd_shader_formats(opts, sync, check, tsv_path))
         .ShaderInspect { paths } => finish_cmd("shader-inspect", opts, try cmd_shader_inspect(opts, paths))
@@ -255,6 +263,8 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .InstallMsc { pkg, dest } => finish_cmd("install-msc", opts, try cmd_install_msc(opts, pkg, dest))
         .OptimizeAssets { args } => finish_cmd("optimize-assets", opts, try cmd_optimize_assets(opts, args))
         .Bench { args } => finish_cmd("bench", opts, try cmd_bench(opts, args))
+        .Launcher { args } => finish_cmd("launcher", opts, try cmd_launcher(opts, args))
+        .LauncherApp { args } => finish_cmd("launcher-app", opts, try cmd_launcher_app(opts, args))
     }
 }
 

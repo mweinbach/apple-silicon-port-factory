@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Full iOS `.app` / `.ipa` bundle execution (`ios-bundle` without `--plan`) and
+/// `security cms -D -i` provisioning-profile signature verification.
+///
+/// Mirrors `crates/port-factory/src/ios_bundle.rs` and
+/// `crates/port-factory/src/ios_bundle/signing.rs`, delegating Blood staticlib
+/// compilation to `scripts/build_ios_staticlibs.sh`, host linking to
+/// `xcrun swiftc` (`ios/PortHost/*.swift`), signing to `xcodebuild` (automatic
+/// signing against `ios/PortHost/PortHost.xcodeproj`) or `codesign` (manual /
+/// ad-hoc), and `.ipa` archiving to `/usr/bin/zip`.
+namespace port_factory
+
+@derive(Eq, Show)
+priv struct IosBundleBuildArgs {
+    plan: IosBundlePlanArgs
+    out_path: str
+    ios_staticlib: Option<str> = .None
+    release: bool = true
+    device: Option<str> = .None
+    runner_path: Option<str> = .None
+    no_static_aot: bool = false
+    aot_max_funcs: u64 = 0u64
+    shards_spec: Option<str> = .None
+    force: bool = false
+    skip_verify: bool = false
+}
+
+/// Probe genuine CMS signature validity via macOS `security cms -D -i`.
+/// Returns `true` iff `security` exits `0` and emits an XML `<plist` payload;
+/// returns honest `false` when `security` is absent or verification fails.
+priv fn verify_mobileprovision_cms(path: str) -> bool needs { std.sys.Process } {
+    if (try run_tool_status("security", ["cms", "-D", "-i", path.clone()])) is .Ok(out) {
+        return output_exit_code(out) == 0i32 && out.stdout.contains("<plist")
+    }
+    false
+}
+
+priv fn ios_reserved_exec_name(name: str) -> bool {
+    let lower = port_manifest.to_ascii_lower(name)
+    lower == "game" || lower == "shadercache" || lower == "frameworks" || lower == "pkginfo"
+}
+
+priv fn ios_strip_ui_device_family(plist_xml: str) -> str fails { CmdError } {
+    let val = try { factory_doctor.plist_xml.parse_xml(plist_xml)? } catch {
+        e => fail map_doctor(e)
+    }
+    let dict = match val {
+        .Dictionary(d) => d
+        _ => fail runtime_error("ios-bundle: Info.plist root must be a <dict>")
+    }
+    let out = factory_doctor.plist_xml.PlistDict.new()
+    for ent in dict.entries {
+        if ent.0 != "UIDeviceFamily" {
+            out.insert(ent.0.clone(), ent.1.clone())
+        }
+    }
+    let wrapped = factory_doctor.plist_xml.PlistValue.Dictionary(move out)
+    try { wrapped.to_xml_string()? } catch {
+        e => fail map_doctor(e)
+    }
+}
+
+priv fn collect_files_with_suffix(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return out }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && e.name.ends_with(suffix) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for nm in names {
+        out.push(std.path.join(dir, nm))
+    }
+    out
+}
+
+priv fn read_link_flags_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(raw) = try factory_doctor.read_text_file(path) else { return out }
+    port_manifest.for_each_line(raw) { line =>
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn ios_validate_build_config(
+    a: IosBundleBuildArgs,
+) -> (factory_bundle.Platform, bool, bool) fails { CmdError } {
+    let p = a.plan
+    let .Some(platform) = factory_bundle.Platform.parse(p.platform_raw) else {
+        fail usage_error("ios-bundle: invalid target platform '${p.platform_raw}' (expected device/ios or sim/ios-sim)")
+    }
+    if !platform.is_ios_family() {
+        fail usage_error("ios-bundle: target platform must be ios or ios-sim")
+    }
+    let major = try { factory_ios_sign.validate_ios_min_os(p.min_ios_version)? } catch {
+        e => fail map_ios_sign(e)
+    }
+    if major < 26u32 {
+        fail usage_error("ios-bundle: Metal 4 requires iOS 26.0 or newer (got '${p.min_ios_version}')")
+    }
+    let lower_out = port_manifest.to_ascii_lower(a.out_path)
+    let is_ipa = lower_out.ends_with(".ipa")
+    let is_app = lower_out.ends_with(".app")
+    if !is_ipa && !is_app {
+        fail usage_error("ios-bundle: --out must end with .app or .ipa (got '${a.out_path}')")
+    }
+    let manual = match p.sign_identity {
+        .Some(id) => id != "-"
+        .None => false
+    }
+    if manual != p.provisioning_profile.is_some() {
+        fail usage_error("ios-bundle: manual signing requires both --sign <ID> and --provisioning-profile <FILE>")
+    }
+    if p.team_id.is_some() && p.sign_identity.is_some() {
+        fail usage_error("ios-bundle: choose either --team-id <TEAM> (automatic signing) or --sign <ID> (manual signing)")
+    }
+    if platform is .IOs {
+        if p.team_id.is_none() && !manual && !p.allow_adhoc_offline {
+            fail usage_error("ios-bundle: device signing requires --team-id <TEAM>, or --sign <ID> with --provisioning-profile <FILE> (pass --allow-adhoc-offline only for offline checks)")
+        }
+    } else {
+        if a.device.is_some() || p.team_id.is_some() || manual {
+            fail usage_error("ios-bundle: simulator builds use ad-hoc signing only")
+        }
+    }
+    (platform, is_ipa, manual)
+}
+
+priv struct IosStaticlibContext {
+    platform: factory_bundle.Platform
+    manifest: port_manifest.manifest.GameManifest
+    src_canon: str
+    exe_rel: str
+    repo_root: str
+    stage_root: str
+}
+
+priv fn ios_resolve_staticlibs(
+    opts: GlobalOptions,
+    a: IosBundleBuildArgs,
+    ctx: IosStaticlibContext,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let platform = ctx.platform
+    let manifest = ctx.manifest
+    let src_canon = ctx.src_canon
+    let exe_rel = ctx.exe_rel
+    let repo_root = ctx.repo_root
+    let stage_root = ctx.stage_root
+    let explicit_opt: Option<str> = match a.ios_staticlib {
+        .Some(p) => .Some(p.clone())
+        .None => env_non_empty("PORT_IOS_STATICLIB")
+    }
+    if explicit_opt is .Some(raw_lib) {
+        let rp = resolve_or_norm(resolve_cli_read_path(raw_lib))
+        if port_manifest.is_regular_file(rp) {
+            return ([rp], [])
+        }
+        if port_manifest.is_directory(rp) {
+            let libs = collect_files_with_suffix(rp, ".a")
+            if libs.is_empty() {
+                fail usage_error("ios-bundle: no .a static libraries found in '$raw_lib'")
+            }
+            let flags = read_link_flags_lines(std.path.join(rp, "ios_link_flags.txt"))
+            return (move libs, move flags)
+        }
+        fail usage_error("ios-bundle: --ios-staticlib not found: '$raw_lib'")
+    }
+    let script = std.path.join(repo_root, "scripts/build_ios_staticlibs.sh")
+    if !port_manifest.is_regular_file(script) {
+        fail usage_error("ios-bundle: '$script' not found; run from a source checkout or pass --ios-staticlib <FILE_OR_DIR>")
+    }
+    let spec_file = std.path.join(stage_root, "required_shards.json")
+    match a.shards_spec {
+        .Some(sp_raw) => {
+            let rp = resolve_or_norm(resolve_cli_read_path(sp_raw))
+            if !port_manifest.is_regular_file(rp) {
+                fail usage_error("ios-bundle: --shards-spec not found: '$sp_raw'")
+            }
+            copy_file_cow(rp, spec_file, "copy shards spec")?
+        }
+        .None => {
+            let sp_profile = a.plan.shard_profile.clone() ?? "domain"
+            let (splan, _) = compute_shard_plan_for_dir(
+                "ios-bundle",
+                opts,
+                src_canon,
+                manifest,
+                .Some(exe_rel.clone()),
+                a.plan.all_pes,
+                sp_profile,
+                a.plan.extra_dlls,
+                a.plan.extra_shards,
+                a.plan.dll_shard_map,
+                factory_bundle.DEFAULT_MAX_EXACT_LEAVES_PER_SHARD,
+            )?
+            let pretty = "${splan.to_json_pretty()}\n"
+            write_output_file_nofollow(spec_file, std.bytes.of_str(pretty).view_of())?
+        }
+    }
+    let libs_dir = std.path.join(stage_root, "ios-staticlibs")
+    let triple = if platform is .IOs { "ios-arm64" } else { "ios-arm64-sim" }
+    let sargs: Vec<str> = [
+        script,
+        "--core",
+        "--shards-spec", spec_file,
+        "--out-dir", libs_dir.clone(),
+        "--target", triple,
+        "--minos", a.plan.min_ios_version.clone(),
+        if a.release { "--release" } else { "--dev" },
+    ]
+    if env_non_empty("BLOOD_DB") is .Some(db_dir) {
+        sargs.push("--db")
+        sargs.push(db_dir)
+    }
+    let _ = run_tool_checked("/bin/bash", sargs.view_of(), "scripts/build_ios_staticlibs.sh")?
+    let libs = collect_files_with_suffix(libs_dir, ".a")
+    if libs.is_empty() {
+        fail runtime_error("ios-bundle: scripts/build_ios_staticlibs.sh produced no .a archives in '$libs_dir'")
+    }
+    let flags = read_link_flags_lines(std.path.join(libs_dir, "ios_link_flags.txt"))
+    (move libs, move flags)
+}
+
+priv fn ios_link_host_binary(
+    repo_root: str,
+    platform: factory_bundle.Platform,
+    min_ios: str,
+    release: bool,
+    aot_objects: [str],
+    staticlibs: [str],
+    extra_link_flags: [str],
+    exec_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let sdk_name = if platform is .IOs { "iphoneos" } else { "iphonesimulator" }
+    let swift_triple = if platform is .IOs {
+        "arm64-apple-ios$min_ios"
+    } else {
+        "arm64-apple-ios$min_ios-simulator"
+    }
+    let sdk_out = run_tool_checked("xcrun", ["--sdk", sdk_name.clone(), "--show-sdk-path"], "xcrun show-sdk-path")?
+    let sdk_path = sdk_out.stdout.trim()
+    let host_dir = std.path.join(repo_root, "ios/PortHost")
+    let bridging = std.path.join(host_dir, "PortHost-Bridging-Header.h")
+    if !port_manifest.is_regular_file(bridging) {
+        fail runtime_error("ios-bundle: missing bridging header '$bridging'")
+    }
+    let swift_names: [str; 5] = [
+        "PortHostApp.swift",
+        "MetalSurfaceView.swift",
+        "KeyboardBridge.swift",
+        "PhoneHaptics.swift",
+        "TouchOverlayView.swift",
+    ]
+    let args: Vec<str> = [
+        "--sdk", sdk_name, "swiftc",
+        "-target", swift_triple,
+        "-sdk", sdk_path,
+        "-import-objc-header", bridging,
+    ]
+    for sn in swift_names {
+        let sp = std.path.join(host_dir, sn)
+        if !port_manifest.is_regular_file(sp) {
+            fail runtime_error("ios-bundle: missing iOS host source '$sp'")
+        }
+        args.push(move sp)
+    }
+    if release {
+        args.push("-O")
+    }
+    for obj in aot_objects {
+        args.push(obj.clone())
+    }
+    for lib in staticlibs {
+        args.push(lib.clone())
+    }
+    if !extra_link_flags.is_empty() {
+        for fl in extra_link_flags {
+            args.push(fl.clone())
+        }
+    } else {
+        args.push("-lz")
+        let fws: [str; 14] = [
+            "Accelerate", "Metal", "QuartzCore", "UIKit", "Foundation",
+            "CoreFoundation", "AudioToolbox", "AVFAudio", "GameController",
+            "CoreHaptics", "VideoToolbox", "CoreMedia", "CoreVideo", "Security",
+        ]
+        for fw in fws {
+            args.push("-framework")
+            args.push(fw.clone())
+        }
+    }
+    args.push("-Xlinker")
+    args.push("-dead_strip")
+    if platform is .IOs {
+        args.push("-Xlinker")
+        args.push("-weak_framework")
+        args.push("-Xlinker")
+        args.push("MetalFX")
+    }
+    args.push("-Xlinker")
+    args.push("-rpath")
+    args.push("-Xlinker")
+    args.push("@executable_path/Frameworks")
+    args.push("-o")
+    args.push(exec_path.clone())
+    let _ = run_tool_checked("xcrun", args.view_of(), "xcrun swiftc link iOS host")?
+}
+
+priv struct IosSignContext {
+    platform: factory_bundle.Platform
+    repo_root: str
+    stage_root: str
+    app_dir: str
+    exec_name: str
+    bundle_id: str
+    ent_xml: str
+}
+
+priv fn ios_sign_staged_app(
+    a: IosBundleBuildArgs,
+    ctx: IosSignContext,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+    let platform = ctx.platform
+    let repo_root = ctx.repo_root
+    let stage_root = ctx.stage_root
+    let app_dir = ctx.app_dir
+    let exec_name = ctx.exec_name
+    let bundle_id = ctx.bundle_id
+    let ent_xml = ctx.ent_xml
+    let p = a.plan
+    let host_dir = std.path.join(repo_root, "ios/PortHost")
+    let proj_path = std.path.join(host_dir, "PortHost.xcodeproj")
+    let use_mem = (platform is .IOs) && (p.increased_memory_limit || p.extended_virtual_addressing)
+
+    if p.team_id is .Some(team) {
+        if !port_manifest.is_directory(proj_path) {
+            fail runtime_error("ios-bundle: Xcode project not found at '$proj_path'")
+        }
+        let products = std.path.join(stage_root, "products")
+        let derived = std.path.join(stage_root, "DerivedData")
+        let dest = match a.device {
+            .Some(udid) => "id=$udid"
+            .None => "generic/platform=iOS"
+        }
+        let ent_file_opt: Option<str> = if use_mem {
+            let ef = std.path.join(host_dir, "PortHost.entitlements")
+            if port_manifest.is_regular_file(ef) { .Some(resolve_or_norm(ef)) } else { .None }
+        } else {
+            .None
+        }
+        let xb_spec = factory_ios_sign.XcodebuildSpec {
+            project_path: proj_path
+            scheme: "PortHost"
+            configuration: if a.release { "Release" } else { "Debug" }
+            destination: dest
+            derived_data_path: derived
+            output_dir: products.clone()
+            product_name: exec_name.clone()
+            bundle_id: bundle_id.clone()
+            deployment_target: p.min_ios_version.clone()
+            team_id: .Some(team.clone())
+            port_input: .Some(app_dir.clone())
+            entitlements_path: ent_file_opt
+            allow_provisioning_updates: true
+            allow_provisioning_device_registration: true
+            action: "build"
+        }
+        let cmd_spec = try { factory_ios_sign.xcodebuild_command(xb_spec)? } catch {
+            e => fail map_ios_sign(e)
+        }
+        let _ = run_cmd_spec_checked(cmd_spec, "xcodebuild automatic signing")?
+        let signed = std.path.join(products, "$exec_name.app")
+        let unsigned = std.path.join(stage_root, "unsigned.app")
+        let _ = run_tool_checked("/bin/mv", [app_dir.clone(), unsigned], "stash unsigned .app")?
+        let _ = run_tool_checked("/bin/mv", [signed, app_dir.clone()], "move xcodebuild signed .app")?
+        let embedded = std.path.join(app_dir, "embedded.mobileprovision")
+        let cms_ok = port_manifest.is_regular_file(embedded) && verify_mobileprovision_cms(embedded)
+        return ("xcodebuild-automatic", cms_ok)
+    }
+
+    let identity = p.sign_identity.clone() ?? "-"
+    let signer = identity.clone()
+    let ent_path_opt: Option<str> = .None
+    let cms_ok = false
+    if p.provisioning_profile is .Some(raw_pp) {
+        let rp = resolve_cli_read_path(raw_pp)
+        let embedded = std.path.join(app_dir, "embedded.mobileprovision")
+        copy_file_cow(rp, embedded, "copy embedded.mobileprovision")?
+        let dict = decode_cms_plist(embedded)?
+        cms_ok = true
+        let prof = try { factory_ios_sign.parse_mobileprovision_file(embedded)? } catch {
+            e => fail map_ios_sign(e)
+        }
+        if !prof.matches_bundle_id(bundle_id) {
+            fail usage_error("ios-bundle: provisioning profile does not match bundle ID '$bundle_id'")
+        }
+        if a.device is .Some(udid) && !prof.includes_device(udid) {
+            fail usage_error("ios-bundle: provisioning profile excludes device UDID '$udid'")
+        }
+        let find_spec = factory_ios_sign.security_find_identity_command(true)
+        let id_out = run_cmd_spec_checked(find_spec, "security find-identity")?
+        let ids = factory_ios_sign.parse_find_identity_output(id_out.stdout)
+        let matched: Vec<str> = []
+        for cid in ids {
+            if (cid.name == identity || std.text.eq_ignore_ascii_case(cid.sha1_hex, identity))
+                && plist_has_cert_sha1(dict, cid.sha1_hex)
+            {
+                matched.push(cid.sha1_hex.clone())
+            }
+        }
+        if matched.is_empty() {
+            fail usage_error("ios-bundle: no matching signing identity in keychain and provisioning profile (run `port-factory ios-identities`)")
+        }
+        if matched.len() > 1u64 {
+            fail usage_error("ios-bundle: ambiguous signing identity '$identity'; specify its 40-hex SHA-1")
+        }
+        signer = matched[0].clone()
+        let ent_file = std.path.join(stage_root, "signed.entitlements")
+        write_output_file_nofollow(ent_file, std.bytes.of_str(ent_xml).view_of())?
+        ent_path_opt = .Some(move ent_file)
+    } else if use_mem {
+        let ent_file = std.path.join(stage_root, "signed.entitlements")
+        write_output_file_nofollow(ent_file, std.bytes.of_str(ent_xml).view_of())?
+        ent_path_opt = .Some(move ent_file)
+    }
+
+    let req = factory_ios_sign.CodesignRequest {
+        target_path: app_dir.clone()
+        identity: signer.clone()
+        platform
+        entitlements_path: ent_path_opt
+        is_executable: true
+        force: true
+        deep: false
+        hardened_runtime: false
+        timestamp: false
+        allow_adhoc_ios_offline: p.allow_adhoc_offline
+    }
+    let cs_spec = try { factory_ios_sign.codesign_sign_command(req)? } catch {
+        e => fail map_ios_sign(e)
+    }
+    let _ = run_cmd_spec_checked(cs_spec, "codesign iOS .app")?
+    let mode_label = if signer == "-" { "ad-hoc" } else { "manual-codesign" }
+    (mode_label, cms_ok)
+}
+
+priv fn cmd_ios_bundle_build(
+    opts: GlobalOptions,
+    a: IosBundleBuildArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (platform, is_ipa, _) = ios_validate_build_config(a)?
+    let p = a.plan
+    let manifest = load_optional_game_manifest("ios-bundle", p.manifest_path)?
+    let eff_app_name = if !p.title_explicit {
+        match manifest.name {
+            .Some(n) if !n.trim().is_empty() => factory_bundle.sanitize_app_name(n)
+            _ => p.app_name.clone()
+        }
+    } else {
+        p.app_name.clone()
+    }
+    let eff_bundle_id = if !p.bundle_id_explicit {
+        if manifest.name.is_some() || manifest.id.is_some() {
+            factory_bundle.build_bundle_identifier(manifest.store, manifest.id, eff_app_name)
+        } else {
+            p.bundle_id.clone()
+        }
+    } else {
+        p.bundle_id.clone()
+    }
+    try { factory_ios_sign.validate_bundle_id(eff_bundle_id)? } catch { e => fail map_ios_sign(e) }
+    if p.team_id is .Some(tid) {
+        try { factory_ios_sign.validate_team_id(tid)? } catch { e => fail map_ios_sign(e) }
+    }
+
+    let src_resolved = resolve_cli_read_path(p.source)
+    if !path_exists_any(src_resolved) {
+        fail usage_error("ios-bundle: source path not found: '${p.source}'")
+    }
+    let src_canon = resolve_or_norm(src_resolved)
+    let src_is_dir = port_manifest.is_directory(src_canon)
+    let out_norm = resolve_or_norm(std.path.normalize(a.out_path))
+    if path_is_same_or_under(out_norm, src_canon) || path_is_same_or_under(src_canon, out_norm) {
+        fail usage_error("ios-bundle: --out must not overlap source game directory")
+    }
+    if (try std.sys.Fs.lstat(out_norm)).is_ok() && !a.force {
+        fail usage_error("ios-bundle: destination already exists: '${a.out_path}' (pass --force to overwrite)")
+    }
+
+    let exe_rel: str = if !src_is_dir {
+        base_file_name(src_canon)
+    } else if p.executable_name != "PortHost" {
+        p.executable_name.clone()
+    } else {
+        match manifest.exe {
+            .Some(e) if !e.trim().is_empty() => e.trim()
+            _ => match discover_primary_exe_in_dir(src_canon) {
+                .Some(found) => found
+                .None => fail usage_error("ios-bundle: could not locate primary .exe in '$src_canon'; pass --exe <NAME>")
+            }
+        }
+    }
+    if !src_is_dir {
+        manifest.exe = .Some(exe_rel.clone())
+    } else if manifest.exe.is_none() {
+        manifest.exe = .Some(exe_rel.clone())
+    }
+    let exec_name = if p.executable_name != "PortHost" {
+        make_exec_ident(strip_exe_suffix(p.executable_name))
+    } else {
+        make_exec_ident(eff_app_name)
+    }
+    if ios_reserved_exec_name(exec_name) {
+        exec_name = "${exec_name}Host"
+    }
+
+    let repo_root = require_repo_root(opts.repo)?
+    let out_parent = parent_dir_of(out_norm)
+    try { std.sys.Fs.make_dir_all(out_parent)? } catch {
+        e => fail runtime_error("ios-bundle: mkdir '$out_parent' failed: ${e.kind}")
+    }
+    let pid = std.sys.Process.pid()
+    let stage_root = std.path.join(out_parent, ".pf-ios-stage-$pid")
+    remove_tree_best_effort(stage_root)
+    try { std.sys.Fs.make_dir_all(stage_root)? } catch {
+        e => fail runtime_error("ios-bundle: mkdir '$stage_root' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(stage_root)
+        fs_remove_tree_quiet(stage_root)
+    }
+
+    let app_dir = if is_ipa {
+        std.path.join(std.path.join(stage_root, "Payload"), "$eff_app_name.app")
+    } else {
+        std.path.join(stage_root, base_file_name(out_norm))
+    }
+    let game_dst = std.path.join(app_dir, "Game")
+    let shader_dst = std.path.join(app_dir, "ShaderCache")
+    try {
+        std.sys.Fs.make_dir_all(game_dst)?
+        std.sys.Fs.make_dir_all(shader_dst)?
+    } catch {
+        e => fail runtime_error("ios-bundle: mkdir stage subdirs failed: ${e.kind}")
+    }
+
+    let bundled_manifest = std.path.join(app_dir, "game.toml")
+    write_output_file_nofollow(bundled_manifest, std.bytes.of_str(manifest.to_toml()).view_of())?
+
+    let (staticlibs, extra_link_flags) = ios_resolve_staticlibs(
+        opts,
+        a,
+        IosStaticlibContext {
+            platform
+            manifest
+            src_canon: src_canon.clone()
+            exe_rel: exe_rel.clone()
+            repo_root: repo_root.clone()
+            stage_root: stage_root.clone()
+        },
+    )?
+
+    let aot_objects: Vec<str> = []
+    for obj in p.static_aot_objects {
+        let ro = resolve_or_norm(resolve_cli_read_path(obj))
+        if !port_manifest.is_regular_file(ro) {
+            fail usage_error("ios-bundle: static AOT object not found: '$obj'")
+        }
+        aot_objects.push(move ro)
+    }
+    if !a.no_static_aot && aot_objects.is_empty() {
+        if (try resolve_any_runner_binary(a.runner_path, .Some(repo_root.clone()))) is .Ok(runner) {
+            let aot_stage = std.path.join(stage_root, "aot_objs")
+            try { std.sys.Fs.make_dir_all(aot_stage)? } catch {
+                e => fail runtime_error("ios-bundle: mkdir '$aot_stage' failed: ${e.kind}")
+            }
+            let primary_pe = if src_is_dir {
+                std.path.join(src_canon, exe_rel.replace("\\", "/"))
+            } else {
+                src_canon.clone()
+            }
+            let rargs: Vec<str> = [
+                "--manifest", bundled_manifest.clone(),
+                "--game-dir", if src_is_dir { src_canon.clone() } else { parent_dir_of(src_canon) },
+                "--pe", primary_pe,
+                "--emit-static-o", aot_stage.clone(),
+                "--static-platform", if platform is .IOs { "ios" } else { "ios-sim" },
+            ]
+            if a.aot_max_funcs > 0u64 {
+                rargs.push("--aot-max-funcs")
+                rargs.push("${a.aot_max_funcs}")
+            }
+            let _ = run_tool_checked_with_env_override(
+                runner,
+                rargs.view_of(),
+                .Some(("IPHONEOS_DEPLOYMENT_TARGET", p.min_ios_version.clone())),
+                "port-runner --emit-static-o",
+            )?
+            for emitted in collect_files_with_suffix(aot_stage, ".aot.o") {
+                aot_objects.push(emitted.clone())
+            }
+        }
+    }
+    if p.require_static_aot && aot_objects.is_empty() {
+        fail usage_error("ios-bundle: --require-static-aot was set, but no .aot.o objects were supplied or emitted")
+    }
+
+    let exec_path = std.path.join(app_dir, exec_name)
+    ios_link_host_binary(
+        repo_root, platform, p.min_ios_version, a.release,
+        aot_objects.view_of(), staticlibs.view_of(), extra_link_flags.view_of(), exec_path,
+    )?
+
+    let app_id_ent: Option<str> = match p.team_id {
+        .Some(tid) => .Some("$tid.$eff_bundle_id")
+        .None => .None
+    }
+    let ent_spec = factory_ios_sign.EntitlementsSpec {
+        platform
+        allow_jit: false
+        allow_unsigned_executable_memory: false
+        disable_library_validation: false
+        hardened_runtime: false
+        application_identifier: move app_id_ent
+        team_identifier: p.team_id.clone()
+        increased_memory_limit: p.increased_memory_limit
+        extended_virtual_addressing: p.extended_virtual_addressing
+    }
+    let ent_xml = try { ent_spec.render_xml()? } catch { e => fail map_ios_sign(e) }
+    let cfg = factory_ios_sign.IosBundleConfig {
+        app_name: eff_app_name.clone()
+        bundle_id: eff_bundle_id.clone()
+        min_ios_version: p.min_ios_version.clone()
+        target_platform: platform
+        supports_extended_virtual_addressing: p.extended_virtual_addressing
+        increased_memory_limit: p.increased_memory_limit
+        pe_path: exe_rel.clone()
+        executable_name: .Some(exec_name.clone())
+        executable_src: .Some(exec_name.clone())
+        static_aot_objects: aot_objects.clone()
+        require_static_aot: p.require_static_aot
+        allow_dynamic_jit: false
+        game_dir: p.source.clone()
+        output_dir: out_parent.clone()
+        output_mode: if is_ipa { .Ipa } else { .App }
+        include_pkg_info: true
+        provisioning_profile_path: p.provisioning_profile.clone()
+        signing_identity: p.sign_identity.clone()
+        team_id: p.team_id.clone()
+        allow_adhoc_offline: p.allow_adhoc_offline
+        entitlements: .Some(move ent_spec)
+    }
+    let raw_plist = try { factory_ios_sign.render_ios_info_plist(cfg)? } catch { e => fail map_ios_sign(e) }
+    let final_plist = if p.team_id.is_some() { ios_strip_ui_device_family(raw_plist)? } else { raw_plist }
+    write_output_file_nofollow(std.path.join(app_dir, "Info.plist"), std.bytes.of_str(final_plist).view_of())?
+    write_output_file_nofollow(std.path.join(app_dir, "PkgInfo"), b"APPL????")?
+
+    if !src_is_dir {
+        copy_file_cow(src_canon, std.path.join(game_dst, base_file_name(src_canon)), "copy guest executable")?
+    } else {
+        let _ = copy_dir_cow(src_canon, game_dst)?
+        let _ = try {
+            factory_bundle.prune_macos_payload_dir(game_dst, factory_bundle.PayloadCopyOptions { skip_installers: true })?
+        } catch {
+            e => fail map_bundle(e)
+        }
+    }
+
+    let (signing_mode, cms_verified) = ios_sign_staged_app(
+        a,
+        IosSignContext {
+            platform
+            repo_root
+            stage_root: stage_root.clone()
+            app_dir: app_dir.clone()
+            exec_name: exec_name.clone()
+            bundle_id: eff_bundle_id.clone()
+            ent_xml
+        },
+    )?
+
+    let codesign_ok = false
+    if !a.skip_verify {
+        let rep = factory_bundle.verify_bundle_with_options(
+            app_dir,
+            platform,
+            factory_bundle.VerifyOptions { check_privacy_keys: false, check_symlinks: true },
+        )
+        if !rep.passed() {
+            fail verify_error("ios-bundle: structural verification failed for staged '$app_dir'")
+        }
+        let vspec = try { factory_ios_sign.codesign_verify_command(app_dir)? } catch {
+            e => fail map_ios_sign(e)
+        }
+        let vout = match vspec.cwd {
+            .Some(d) => run_tool_in_dir(vspec.program, vspec.args.view_of(), d)?
+            .None => run_tool_status(vspec.program, vspec.args.view_of())?
+        }
+        codesign_ok = output_exit_code(vout) == 0i32
+        if !codesign_ok {
+            fail verify_error("ios-bundle: codesign --verify failed: ${format_tool_failure(vout)}")
+        }
+    }
+
+    let staged_out = if is_ipa {
+        let ipa_stage = std.path.join(stage_root, base_file_name(out_norm))
+        let zspec = try { factory_ios_sign.zip_ipa_command(stage_root, "Payload", ipa_stage)? } catch {
+            e => fail map_ios_sign(e)
+        }
+        let _ = run_cmd_spec_checked(zspec, "zip Payload into .ipa")?
+        ipa_stage
+    } else {
+        app_dir.clone()
+    }
+    publish_staged_bundle(staged_out, out_norm, a.force)?
+
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(11)
+        o.bool("executed", true)
+        o.bool("zero_map_jit", true)
+        o.str("output_mode", if is_ipa { "ipa" } else { "app" })
+        o.str("output_path", out_norm)
+        o.str("bundle_id", eff_bundle_id)
+        o.str("executable", exec_name)
+        o.str("platform", platform.as_str())
+        o.str("signing_mode", signing_mode)
+        o.bool("cms_signature_verified", cms_verified)
+        o.bool("codesign_ok", codesign_ok)
+        o.u64("static_aot_objects", aot_objects.len())
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("ios-bundle", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text("Built iOS ${if is_ipa { ".ipa" } else { ".app" }}: $out_norm (bundle_id=$eff_bundle_id, signing=$signing_mode, cms_verified=$cms_verified, static_aot=${aot_objects.len()})\n")
+}

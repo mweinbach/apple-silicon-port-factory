@@ -40,6 +40,7 @@ pub fn main() -> u8 {
         std.sys.SystemEnv,
         std.sys.SystemStdio,
         std.sys.SystemProcess,
+        std.sys.Net.Live,
         std.sys.Clock.Live,
         std.tasks.PoolTasks,
         port_guest_mem.GuestMemSys,
@@ -47,7 +48,13 @@ pub fn main() -> u8 {
         bink2_vt.VideoToolbox,
     } {
         let args = std.os.args()
-        let out = run_args(args)
+        let out = match (try parse_args(args)) {
+            .Ok(parsed) => match parsed.command {
+                .Launcher { args: la } => finish_cmd("launcher", parsed.opts, try cmd_launcher_interactive(parsed.opts, la))
+                _ => run_parsed(parsed)
+            }
+            .Err(_) => run_args(args)
+        }
         let stdout_ok = write_stdout(out.stdout)
         write_stderr(out.stderr)
         let code: i32 = if !stdout_ok && out.exit_code == factory_json.exit_codes.OK {

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests covering the Wave 1 `port-factory` CLI completions:
+/// `cubin-audit`, `launcher`, `launcher-app`, `ios-bundle` (live validation),
+/// `store login --store steam`, `store list-owned --store steam|all`, and
+/// `boot-triage` live headless execution mode.
+namespace port_factory
+
+priv fn make_test_fatbin_blob() -> Vec<u8> {
+    let ptx: [u8] = b".version 8.5\n.target sm_89\n.address_size 64\n.visible .entry k() { ret; }\n\x00"
+    let elf: [u8] = b"\x7FELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xBE\x00"
+    let zstd_pay: [u8] = b"\x28\xB5\x2F\xFD\x00\x00\x00\x00"
+    // Entry 1: uncompressed PTX (ehsz=64, kind=1, arch=89).
+    // Entry 2: SASS ELF (ehsz=64, kind=2, arch=89).
+    // Entry 3: zstd-compressed PTX (ehsz=64, kind=1, arch=120, flags=0x40, decsz=16).
+    let body_sz = (64u64 + ptx.len()) + (64u64 + elf.len()) + (64u64 + zstd_pay.len())
+    let b = std.bytes.Bytes.with_capacity(16u64 + body_sz)
+    b.push_u32_le(0xBA55_ED50u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(16u16)
+    b.push_u64_le(body_sz)
+
+    // Entry 1: PTX
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(ptx.len())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(89u32)
+    for _ in 32u64..64u64 { b.push_byte(0u8) }
+    b.push_bytes(ptx)
+
+    // Entry 2: ELF (SASS)
+    b.push_u16_le(2u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(elf.len())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(89u32)
+    for _ in 32u64..64u64 { b.push_byte(0u8) }
+    b.push_bytes(elf)
+
+    // Entry 3: Zstd PTX
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(zstd_pay.len())
+    b.push_u32_le(zstd_pay.len().to_u32())
+    b.push_u32_le(0x40u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(120u32)
+    for _ in 32u64..56u64 { b.push_byte(0u8) }
+    b.push_u32_le(16u32)
+    b.push_u32_le(0u32)
+    b.push_bytes(zstd_pay)
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "cubin-audit extracts fatbin PTX/SASS/Zstd counts, VS_FIXEDFILEINFO, and never fakes translation" {
+    // VS_FIXEDFILEINFO (bogus first signature skipped, valid second parsed as 310.7.0.1).
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..4u64 { raw.push_byte(0u8) }
+    raw.push_u32_le(0xFEEF_04BDu32)
+    raw.push_u32_le(0xDEAD_BEEFu32)
+    for _ in 0u64..8u64 { raw.push_byte(0u8) }
+    raw.push_u32_le(0xFEEF_04BDu32)
+    raw.push_u32_le(0x0001_0000u32)
+    raw.push_u32_le((310u32 << 16) | 7u32)
+    raw.push_u32_le((0u32 << 16) | 1u32)
+    for _ in 0u64..20u64 { raw.push_byte(0u8) }
+    raw.push_u32_le(2u32)
+    for _ in 0u64..12u64 { raw.push_byte(0u8) }
+    assert cubin_extract_pe_file_version(raw.view_of()) == .Some("310.7.0.1")
+
+    // LZ4 raw block round-trip: 4 literal bytes "ABCD" + match offset 4 len 4 -> "ABCDABCD".
+    let lz4_in: [u8] = b"\x40ABCD\x04\x00"
+    let dec = cubin_lz4_decompress(lz4_in, 8u64)
+    assert dec is .Ok(d) && d.len() == 8u64 && d[0] == 'A' && d[7] == 'D'
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        let blob = make_test_fatbin_blob()
+        let dll = std.bytes.Bytes.new()
+        dll.push_bytes(raw.view_of())
+        dll.push_bytes(blob.view_of())
+        write_bin("/gpu/nvngx_sample.dll", std.bytes.Bytes.into_vec(move dll))?
+        let out = run_args(["cubin-audit", "/gpu", "--no-compile", "--nax", "both", "--json"])
+        std.r#test.assert_msg(out.exit_code == 0, "cubin-audit failed: ${out.stderr}\n${out.stdout}")
+        let env = factory_json.parse_envelope(out.stdout)?
+        assert env.data.get("fatbins") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("ptx_entries") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert env.data.get("sass_elf_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("compiled_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("translation_supported") is .Some(v) && v.as_bool() == .Some(false)
+        assert out.stdout.contains("nvngx_sample.dll (310.7.0.1)")
+        assert out.stdout.contains("sm_89:2")
+        assert out.stdout.contains("sm_120:1")
+        assert out.stdout.contains("8.5:1")
+        assert out.stdout.contains("zstd:1")
+        assert out.stdout.contains("none:1")
+    }
+}
+
+test "launcher HTTP parsing, loopback same-origin enforcement, routing, and launcher-app dry-run" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        write_txt("/repo/db/win32_apis.tsv", "dll\texport\tcategory\tstatus\tsource\n")?
+        write_txt("/repo/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        write_txt("/repo/scripts/build_aspf_app.sh", "#!/bin/bash\n")?
+        write_txt("/repo/macos/ASPF/Package.swift", "// swift-tools-version: 6.0\n")?
+        write_txt("/repo/games/sample/game.toml", "name = \"Sample\"\n")?
+
+        // HTTP parser rejects duplicate Host and malformed lines; router enforces loopback Host.
+        assert launcher_parse_http_request("").is_none()
+        assert launcher_parse_http_request("GET / HTTP/1.1\r\nHost: localhost:7420\r\nHost: evil:7420\r\n\r\n").is_none()
+        let .Some(bad_host) = launcher_parse_http_request("GET /api/ping HTTP/1.1\r\nHost: evil.example:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        let gopts = GlobalOptions { json: true, pretty: false, repo: .Some("/repo") }
+        assert launcher_route_request(bad_host, 7420u16, gopts, .Some("/repo")).status == "403 Forbidden"
+
+        let .Some(ok_ping) = launcher_parse_http_request("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        let ping_r = launcher_route_request(ok_ping, 7420u16, gopts, .Some("/repo"))
+        assert ping_r.status == "200 OK" && ping_r.body.contains("port-factory-ok")
+
+        let .Some(ok_root) = launcher_parse_http_request("GET / HTTP/1.1\r\nHost: localhost:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        assert launcher_route_request(ok_root, 7420u16, gopts, .Some("/repo")).body.contains("127.0.0.1:7420")
+
+        let .Some(ok_games) = launcher_parse_http_request("GET /api/games HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        assert launcher_route_request(ok_games, 7420u16, gopts, .Some("/repo")).body.contains("\"sample\"")
+
+        let .Some(ok_status) = launcher_parse_http_request("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        assert launcher_route_request(ok_status, 7420u16, gopts, .Some("/repo")).status == "200 OK"
+
+        let .Some(ok_post) = launcher_parse_http_request("POST /api/convert HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nOrigin: http://127.0.0.1:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        assert launcher_route_request(ok_post, 7420u16, gopts, .Some("/repo")).status == "405 Method Not Allowed"
+
+        let .Some(miss) = launcher_parse_http_request("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:7420\r\n\r\n") else {
+            assert false
+            return
+        }
+        assert launcher_route_request(miss, 7420u16, gopts, .Some("/repo")).status == "404 Not Found"
+
+        // launcher-app --dry-run succeeds and honestly flags missing Developer ID cert.
+        let la = run_args(["launcher-app", "--repo", "/repo", "--skip-runtime", "--dry-run", "--out", "/tmp/ASPF.app", "--json"])
+        std.r#test.assert_msg(la.exit_code == 0, "launcher-app dry-run failed: ${la.stderr}")
+        let la_env = factory_json.parse_envelope(la.stdout)?
+        assert la_env.data.get("executed") is .Some(v) && v.as_bool() == .Some(false)
+        assert la_env.data.get("developer_id_present") is .Some(v) && v.as_bool() == .Some(false)
+        assert la_env.data.get("sign_identity") is .Some(v) && v.as_str() == .Some("-")
+        assert la.stdout.contains("--skip-runtime")
+        assert run_args(["launcher-app", "--repo", "/repo", "--skip-runtime", "--build-runtime-sdk"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // launcher binds strictly to 127.0.0.1:0 and exits cleanly when --max-requests 0.
+        let ln = run_args(["launcher", "--repo", "/repo", "--port", "0", "--no-open", "--max-requests", "0", "--json"])
+        std.r#test.assert_msg(ln.exit_code == 0, "launcher bind failed: ${ln.stderr}\n${ln.stdout}")
+        let ln_env = factory_json.parse_envelope(ln.stdout)?
+        assert ln_env.data.get("bind") is .Some(v) && v.as_str() == .Some("127.0.0.1")
+        assert ln_env.data.get("read_only") is .Some(v) && v.as_bool() == .Some(true)
+        assert ln_env.data.get("port") is .Some(v) && (v.as_u64() ?? 0u64) > 0u64
+    }
+}
+
+test "store steam login dry-run, list-owned local cache, ios-bundle validation, and boot-triage live errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert parse_qr_cached_username("Saved token, login with -username alice_qr next time\n") == .Some("alice_qr")
+        assert parse_qr_cached_username("no marker here").is_none()
+
+        // store login --store steam requires --qr or --user; dry-run reports planned args.
+        assert run_args(["store", "login", "--store", "steam"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        let sl = run_args(["store", "login", "--store", "steam", "--qr", "--dry-run", "--json"])
+        std.r#test.assert_msg(sl.exit_code == 0, "store login dry-run failed: ${sl.stderr}")
+        assert sl.stdout.contains("-qr") && sl.stdout.contains("-manifest-only") && sl.stdout.contains("228980")
+
+        // store list-owned --store steam reads localconfig.vdf + librarycache + installed .acf (is_complete=false).
+        let vdf = "\"users\"\n{\n  \"76561198000000001\"\n  {\n    \"AccountName\" \"alice_test\"\n    \"MostRecent\" \"1\"\n  }\n}\n"
+        write_txt("/steam/config/loginusers.vdf", vdf)?
+        let acct32 = "${76_561_198_000_000_001u64 - 76_561_197_960_265_728u64}"
+        let lc = "\"UserLocalConfigStore\"\n{\n  \"Software\"\n  {\n    \"Valve\"\n    {\n      \"Steam\"\n      {\n        \"apps\"\n        {\n          \"620\"\n          {\n            \"name\" \"Portal 2\"\n          }\n        }\n      }\n    }\n  }\n}\n"
+        write_txt("/steam/userdata/$acct32/config/localconfig.vdf", lc)?
+        let owned = run_args(["store", "list-owned", "--store", "steam", "--steam-root", "/steam", "--json"])
+        std.r#test.assert_msg(owned.exit_code == 0, "store list-owned failed: ${owned.stderr}")
+        let oenv = factory_json.parse_envelope(owned.stdout)?
+        assert oenv.data.get("source") is .Some(v) && v.as_str() == .Some("local-cache")
+        assert oenv.data.get("is_complete") is .Some(v) && v.as_bool() == .Some(false)
+        assert owned.stdout.contains("620") && owned.stdout.contains("Portal 2")
+
+        // store list-owned --store all returns both steam and epic entries.
+        let owned_all = run_args(["store", "list-owned", "--store", "all", "--steam-root", "/steam", "--offline", "--json"])
+        std.r#test.assert_msg(owned_all.exit_code == 0, "store list-owned all failed: ${owned_all.stderr}")
+        assert owned_all.stdout.contains("\"steam\"") && owned_all.stdout.contains("\"epic\"")
+
+        // ios-bundle live validation rejects iOS < 26.0, missing signing on device, and team+sign conflict.
+        assert run_args(["ios-bundle", "/g", "--out", "/o.app", "--deployment-target", "18.0"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["ios-bundle", "/g", "--out", "/o.app"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["ios-bundle", "/g", "--out", "/o.app", "--team-id", "TEAM000001", "--sign", "-"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["ios-bundle", "/g", "--out", "/o.app", "--target", "sim", "--team-id", "TEAM000001"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // boot-triage live mode rejects missing --pe and invalid --timeout.
+        assert run_args(["boot-triage", "--pe", "/missing.exe", "--json"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["boot-triage", "--pe", "/missing.exe", "--timeout", "0"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        // Live mode with existing PE but no port-runner fails honestly with runtime_error.
+        write_bin("/game/tiny.exe", b"MZ")?
+        let bt_no_runner = run_args(["boot-triage", "--pe", "/game/tiny.exe", "--timeout", "5", "--json"])
+        assert bt_no_runner.exit_code == factory_json.exit_codes.RUNTIME_ERROR
+        assert bt_no_runner.stdout.contains("port-runner")
+    }
+}

@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `PsPcSdk.dll` hook catalog (all 17 signed-out hooks matching
+/// `crates/win32-rt/src/middleware/pspc.rs`), `DllRegistry` registration, and
+/// Win64 ABI dispatch for `win32_pspc`.
+///
+/// Arguments `0..4` arrive in `(rcx, rdx, r8, r9)`. All 17 hooks accept at most
+/// 2 register arguments (`rcx`, `rdx`); `rsp` is accepted for signature parity
+/// with sibling `win32_eos` and `win32_steam` packages.
+namespace win32_pspc
+
+/// Total number of `PsPcSdk.dll` signed-out hooks in this catalog.
+pub const PSPC_EXPORT_COUNT: u64 = 17
+/// Alias matching sibling `win32_eos.EXPORT_COUNT` / `win32_steam.EXPORT_COUNT`.
+pub const EXPORT_COUNT: u64 = PSPC_EXPORT_COUNT
+/// Exclusive upper bound of the default synthetic dispatch band (`0xFFFF_5053_5000_0110`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (PSPC_EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `RSP` to the 5th Win64 argument at `HostCall`.
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20
+
+priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
+
+/// Exact `PsPcSdk.dll` hook names in canonical slot order (`0..17`).
+pub const PSPC_EXPORT_NAMES: [str; 17] = [
+    "scePsPcHookApiCall"
+    "scePsPcInitializeInternal"
+    "scePsPcTerminate"
+    "scePsPcSetDeviceDataCollectionSetting"
+    "sceCommonDialogInitialize"
+    "sceCommonDialogIsUsed"
+    "sceNpRegisterStateCallbackA"
+    "sceNpUnregisterStateCallbackA"
+    "sceNpCheckCallback"
+    "sceNpGetState"
+    "sceUserServiceLoadLastSignInUser"
+    "sceSigninDialogInitialize"
+    "sceSigninDialogOpen"
+    "sceSigninDialogGetStatus"
+    "sceSigninDialogUpdateStatus"
+    "sceSigninDialogGetResult"
+    "sceSigninDialogTerminate"
+]
+
+/// Errors returned by `register_exports_at` on invalid dispatch-band parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Win64 integer/pointer argument frame for one inbound `PsPcSdk.dll` hook call.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub stack_args_va: u64 = 0
+}
+
+/// Construct `Win64Args` for a `HostCall` frame (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let stack_va = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
+}
+
+priv fn reg_i32(v: u64) -> i32 {
+    (v & LOW_U32_MASK).to_u32().cast_signed()
+}
+
+priv fn ret_i32(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+/// Return the exact symbol name for dense slot `id` (`0..PSPC_EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= PSPC_EXPORT_COUNT { .None } else { .Some(PSPC_EXPORT_NAMES[idx]) }
+}
+
+/// Look up the dense slot `id` for an exact case-sensitive `PsPcSdk.dll` hook name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..PSPC_EXPORT_COUNT {
+        if PSPC_EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id`.
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= PSPC_EXPORT_COUNT { .None } else { .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE) }
+}
+
+/// True iff `va` is a valid stride-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+/// Decode a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` into its dense slot `id`.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` into its dense slot `id`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if stride == 0u64 || va < base {
+        return .None
+    }
+    let delta = va - base
+    if (delta % stride) != 0u64 {
+        return .None
+    }
+    let idx = delta / stride
+    if idx >= PSPC_EXPORT_COUNT {
+        return .None
+    }
+    .Some(idx.to_u32())
+}
+
+/// Register all 17 `PsPcSdk.dll` hook exports at `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
+    for i in 0u64..PSPC_EXPORT_COUNT {
+        reg.register_export(DLL_NAME, .Name(PSPC_EXPORT_NAMES[i]), .FnPtr(DISPATCH_BASE + i * DISPATCH_STRIDE))
+    }
+}
+
+/// Register all 17 `PsPcSdk.dll` hook exports at `base + id * stride`,
+/// validating the entire range before mutating `reg`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) fails { RegisterError } {
+    if base == 0u64 {
+        fail .NullBase
+    }
+    if stride == 0u64 {
+        fail .ZeroStride
+    }
+    let .Some(span) = checked_mul64(PSPC_EXPORT_COUNT - 1u64, stride) else {
+        fail .AddressOverflow
+    }
+    if checked_add64(base, span).is_none() {
+        fail .AddressOverflow
+    }
+    for i in 0u64..PSPC_EXPORT_COUNT {
+        reg.register_export(DLL_NAME, .Name(PSPC_EXPORT_NAMES[i]), .FnPtr(base + i * stride))
+    }
+}
+
+/// Dispatch one `PsPcSdk.dll` hook by dense slot `id` (`0..PSPC_EXPORT_COUNT`).
+pub fn dispatch_by_id(
+    mut st: PspcState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id.to_u64() >= PSPC_EXPORT_COUNT {
+        return .None
+    }
+    let rax: u64 = match id {
+        0u32 => {
+            sce_pspc_hook_api_call(mut st, args.rcx)
+            0u64
+        }
+        1u32 => ret_i32(sce_pspc_initialize_internal(mut st, args.rcx, args.rdx))
+        2u32 => ret_i32(sce_pspc_terminate(mut st))
+        3u32 => ret_i32(sce_pspc_set_device_data_collection_setting(mut st, reg_i32(args.rcx)))
+        4u32 => ret_i32(sce_common_dialog_initialize(mut st))
+        5u32 => ret_i32(sce_common_dialog_is_used(st))
+        6u32 => ret_i32(sce_np_register_state_callback_a(mut st, args.rcx, args.rdx))
+        7u32 => ret_i32(sce_np_unregister_state_callback_a(mut st, reg_i32(args.rcx)))
+        8u32 => ret_i32(sce_np_check_callback(st))
+        9u32 => ret_i32(sce_np_get_state(st, reg_i32(args.rcx), args.rdx))
+        10u32 => ret_i32(sce_user_service_load_last_sign_in_user(st, args.rcx))
+        11u32 => ret_i32(sce_signin_dialog_initialize(mut st))
+        12u32 => ret_i32(sce_signin_dialog_open(mut st, args.rcx))
+        13u32 => ret_i32(sce_signin_dialog_get_status(st))
+        14u32 => ret_i32(sce_signin_dialog_update_status(st))
+        15u32 => ret_i32(sce_signin_dialog_get_result(st, args.rcx))
+        16u32 => ret_i32(sce_signin_dialog_terminate(mut st))
+        _ => return .None
+    }
+    .Some(rax)
+}
+
+/// Dispatch a `PsPcSdk.dll` hook by its default `DISPATCH_BASE` synthetic VA.
+pub fn dispatch_va(
+    mut st: PspcState,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va_at(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, rcx, rdx, r8, r9, rsp)
+}
+
+/// Dispatch a `PsPcSdk.dll` hook relative to `(base, stride)`.
+pub fn dispatch_va_at(
+    mut st: PspcState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}
+
+/// Dispatch a `PsPcSdk.dll` hook by exact case-sensitive name.
+pub fn dispatch_by_name(
+    mut st: PspcState,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    let args = Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    dispatch_by_id(mut st, id, args)
+}

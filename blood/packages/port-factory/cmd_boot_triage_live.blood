@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live headless `port-runner` execution for `boot-triage` (when `--log-file`
+/// is omitted and `--pe`, `--manifest`, or `--game-dir`+`--exe` is supplied),
+/// keeping `--log-file` offline classification in `cmd_report.blood` intact.
+///
+/// Mirrors `crates/port-factory/src/boot_triage.rs::run_boot_triage`.
+namespace port_factory
+
+priv const DEFAULT_BOOT_TRIAGE_TIMEOUT_SECS: f64 = 30.0
+priv const MAX_BOOT_TRIAGE_TIMEOUT_SECS: f64 = 86_400.0
+
+@derive(Eq, Show)
+priv struct BootTriageArgs {
+    log_file: Option<str> = .None
+    exit_code: Option<i32> = .None
+    json_out: Option<str> = .None
+    log_out: Option<str> = .None
+    summary_only: bool = false
+    manifest: Option<str> = .None
+    pe: Option<str> = .None
+    game_dir: Option<str> = .None
+    exe: Option<str> = .None
+    runner: Option<str> = .None
+    aot_dir: Option<str> = .None
+    drive_c: Option<str> = .None
+    timeout_secs: f64 = DEFAULT_BOOT_TRIAGE_TIMEOUT_SECS
+    max_frames: Option<u64> = .None
+    metal_validation: bool = false
+    extra_env: Vec<(str, str)> = []
+    game_args: Vec<str> = []
+}
+
+priv fn resolve_triage_runner_binary(
+    explicit: Option<str>,
+    repo_root: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys } fails { CmdError } {
+    match (try resolve_any_runner_binary(explicit, repo_root)) {
+        .Ok(p) => p
+        .Err(e) => {
+            let msg = e.message.replace("nan-trace:", "boot-triage:")
+            fail CmdError { code: e.code, message: msg }
+        }
+    }
+}
+
+priv fn append_dir_text_files(
+    dir: str,
+    prefix: str,
+    mut buf: std.text.Builder,
+) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let names: Vec<str> = []
+    for e in entries {
+        let lower = port_manifest.to_ascii_lower(e.name)
+        if e.kind is .File && (prefix.is_empty() || lower.starts_with(prefix)) {
+            if lower.ends_with(".log") || lower.ends_with(".txt") {
+                names.push(e.name.clone())
+            }
+        }
+    }
+    names.sort()
+    for nm in names {
+        let full = std.path.join(dir, nm)
+        if (try factory_report.read_text_bounded_nofollow(full, factory_report.MAX_LOG_BYTES)) is .Ok(txt) {
+            if !txt.is_empty() {
+                buf.push_line("--- $nm ---")
+                buf.push_str(txt)
+                if !txt.ends_with("\n") {
+                    buf.push_byte('\n')
+                }
+            }
+        }
+    }
+}
+
+priv fn build_merged_process_env(overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let map: Map<str, str> = Map.new()
+    for pair in vars {
+        map.insert(pair.0.clone(), pair.1.clone())
+    }
+    for kv in overrides {
+        map.insert(kv.0.clone(), kv.1.clone())
+    }
+    let out: Vec<str> = Vec.with_capacity(map.len())
+    for k in map.keys_view() {
+        let v = map.get_cloned(k) ?? ""
+        out.push("$k=$v")
+    }
+    out
+}
+
+priv fn format_boot_triage_summary_line(r: factory_report.TriageReport) -> str {
+    if r.blockers.is_empty() {
+        return "boot-triage: OK stage=${r.stage.as_str()} blockers=0 lines=${r.total_lines}\n"
+    }
+    let top = r.blockers[0]
+    "boot-triage: FAIL stage=${r.stage.as_str()} blockers=${r.blockers.len()} top=${top.kind.as_str()}:${top.key} lines=${r.total_lines}\n"
+}
+
+priv fn cmd_boot_triage_live(
+    opts: GlobalOptions,
+    a: BootTriageArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if a.manifest.is_none() && a.pe.is_none() && a.exe.is_none() {
+        fail usage_error("boot-triage requires --log-file <FILE>, --manifest <TOML>, --pe <EXE>, or --game-dir <DIR> --exe <EXE>")
+    }
+    if !std.f64.is_finite(a.timeout_secs) || a.timeout_secs <= 0.0 || a.timeout_secs > MAX_BOOT_TRIAGE_TIMEOUT_SECS {
+        fail usage_error("boot-triage: --timeout must be in (0, ${MAX_BOOT_TRIAGE_TIMEOUT_SECS}] seconds")
+    }
+    if a.pe is .Some(pe_raw) {
+        let rp = resolve_cli_read_path(pe_raw)
+        if !port_manifest.is_regular_file(rp) {
+            fail usage_error("boot-triage: --pe file not found: '$pe_raw'")
+        }
+    }
+    if a.manifest is .Some(m_raw) {
+        let rm = resolve_cli_read_path(m_raw)
+        if !port_manifest.is_regular_file(rm) {
+            fail usage_error("boot-triage: --manifest file not found: '$m_raw'")
+        }
+    }
+    let root_opt: Option<str> = if opts.repo.is_some() {
+        .Some(require_repo_root(opts.repo)?)
+    } else {
+        match (try find_repo_root(.None)) {
+            .Ok(r) => r
+            .Err(_) => .None
+        }
+    }
+    let runner = resolve_triage_runner_binary(a.runner, root_opt)?
+
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(std.sys.temp_dir(), "pf-boot-triage-$pid")
+    remove_tree_best_effort(tmp)
+    let log_dir = std.path.join(tmp, "logs")
+    let crash_dir = std.path.join(tmp, "crash")
+    let report_path = std.path.join(tmp, "boot_report.json")
+    try {
+        std.sys.Fs.make_dir_all(log_dir)?
+        std.sys.Fs.make_dir_all(crash_dir)?
+    } catch {
+        e => fail runtime_error("boot-triage: mkdir '$tmp' failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(tmp)
+        fs_remove_tree_quiet(tmp)
+    }
+
+    let cmd = std.sys.command(runner)
+    if a.manifest is .Some(m) {
+        std.sys.arg(mut cmd, "--manifest")
+        std.sys.arg(mut cmd, resolve_cli_read_path(m))
+    }
+    if a.game_dir is .Some(gd) {
+        std.sys.arg(mut cmd, "--game-dir")
+        std.sys.arg(mut cmd, resolve_cli_read_path(gd))
+    }
+    if a.pe is .Some(pe) {
+        std.sys.arg(mut cmd, "--pe")
+        std.sys.arg(mut cmd, resolve_cli_read_path(pe))
+    }
+    if a.exe is .Some(ex) {
+        std.sys.arg(mut cmd, "--exe")
+        std.sys.arg(mut cmd, ex)
+    }
+    if a.aot_dir is .Some(ad) {
+        std.sys.arg(mut cmd, "--aot-dir")
+        std.sys.arg(mut cmd, resolve_cli_read_path(ad))
+    }
+    if a.drive_c is .Some(dc) {
+        std.sys.arg(mut cmd, "--drive-c")
+        std.sys.arg(mut cmd, resolve_cli_read_path(dc))
+    }
+    std.sys.arg(mut cmd, "--report-json")
+    std.sys.arg(mut cmd, report_path)
+    std.sys.arg(mut cmd, "--timeout-secs")
+    std.sys.arg(mut cmd, "${a.timeout_secs}")
+    if a.max_frames is .Some(mf) && mf > 0u64 {
+        std.sys.arg(mut cmd, "--max-frames")
+        std.sys.arg(mut cmd, "$mf")
+    }
+    if !a.game_args.is_empty() {
+        std.sys.arg(mut cmd, "--")
+        for ga in a.game_args {
+            std.sys.arg(mut cmd, ga)
+        }
+    }
+
+    let overrides: Vec<(str, str)> = [
+        ("PORT_HEADLESS", "1"),
+        ("AW2_HEADLESS", "1"),
+        ("PORT_CHILD_STDIO", "1"),
+        ("PORT_CHILD_LOG_STDERR", "1"),
+        ("PORT_LOG_DIR", log_dir.clone()),
+        ("AW2_LOG_DIR", log_dir.clone()),
+        ("PORT_CRASH_DIR", crash_dir.clone()),
+        ("AW2_CRASH_DIR", crash_dir.clone()),
+    ]
+    if env_non_empty("PORT_AUDIO_BACKEND").is_none() && env_non_empty("AW2_AUDIO_BACKEND").is_none() {
+        overrides.push(("PORT_AUDIO_BACKEND", "null"))
+        overrides.push(("AW2_AUDIO_BACKEND", "null"))
+    }
+    if a.metal_validation {
+        overrides.push(("MTL_DEBUG_LAYER", "1"))
+    }
+    for kv in a.extra_env {
+        overrides.push((kv.0.clone(), kv.1.clone()))
+    }
+    cmd.env = .Some(build_merged_process_env(overrides.view_of()))
+    // Give port-runner its internal `--timeout-secs` budget plus a 5s parent watchdog grace.
+    let budget_secs = a.timeout_secs + 5.0
+    cmd.timeout_ns = (budget_secs * 1_000_000_000.0).to_u64()
+
+    let t0 = std.sys.Clock.now()
+    let run_res = try std.sys.Process.run_status(cmd)
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms: u64 = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+    let combined = std.text.Builder.with_capacity(4096)
+    let exit_code: Option<i32> = .None
+    let timed_out = false
+    match run_res {
+        .Ok(out) => {
+            let rc = output_exit_code(out)
+            exit_code = .Some(rc)
+            if rc == factory_json.exit_codes.TIMEOUT {
+                timed_out = true
+            }
+            if !out.stdout.is_empty() {
+                combined.push_str(out.stdout)
+                if !out.stdout.ends_with("\n") { combined.push_byte('\n') }
+            }
+            if !out.stderr.is_empty() {
+                combined.push_str(out.stderr)
+                if !out.stderr.ends_with("\n") { combined.push_byte('\n') }
+            }
+        }
+        .Err(err) => {
+            if err.kind is .TimedOut {
+                timed_out = true
+                exit_code = .Some(factory_json.exit_codes.TIMEOUT)
+                combined.push_line("port-runner: timed out after ${a.timeout_secs}s (parent watchdog killed child)")
+            } else {
+                fail runtime_error("boot-triage: failed to spawn '$runner': ${err.kind}")
+            }
+        }
+    }
+    append_dir_text_files(log_dir, "", mut combined)
+    append_dir_text_files(crash_dir, "crash-", mut combined)
+    let log_text = combined.finish()
+    let boot_report_present = port_manifest.is_regular_file(report_path)
+
+    if a.log_out is .Some(lp) {
+        let bytes: [u8] = log_text
+        try { shader_cache.write_atomic(lp, bytes)? } catch {
+            e => fail runtime_error("boot-triage: writing '$lp': ${e.message()}")
+        }
+    }
+
+    let report: factory_report.TriageReport = match root_opt {
+        .Some(root) => match (try factory_catalogs.win32_db.Win32Database.runtime(root)) {
+            .Ok(db) => factory_report.triage_boot_log_with_db(log_text, exit_code, db)
+            .Err(_) => factory_report.triage_boot_log(log_text, exit_code)
+        }
+        .None => factory_report.triage_boot_log(log_text, exit_code)
+    }
+
+    let (code, err_msg) = boot_triage_exit_code(report)
+    if opts.json || a.json_out.is_some() {
+        let base = parse_report_json_val(factory_report.format_triage_report_json(report))?
+        let data = append_object_fields(base, [
+            member("mode", .Str { value: "live" }),
+            member("runner", .Str { value: runner.clone() }),
+            member("timed_out", .Bool { value: timed_out }),
+            member("timeout_secs", .Float { value: a.timeout_secs }),
+            member("elapsed_ms", .UInt { value: elapsed_ms }),
+            member("boot_report_present", .Bool { value: boot_report_present }),
+        ])
+        let env = factory_json.JsonEnvelope.with_status("boot-triage", code, move data, err_msg)
+        if a.json_out is .Some(out_p) {
+            let text = encode_envelope(env, true)
+            let bytes: [u8] = text
+            try { shader_cache.write_atomic(out_p, bytes)? } catch {
+                e => fail runtime_error("boot-triage: writing '$out_p': ${e.message()}")
+            }
+        }
+        if opts.json {
+            return CliOutput.from_envelope(env, opts.pretty)
+        }
+    }
+    if a.summary_only {
+        return CliOutput.text(code, format_boot_triage_summary_line(report), "")
+    }
+    CliOutput.text(code, factory_report.format_triage_report_text(report), "")
+}

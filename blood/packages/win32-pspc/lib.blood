@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 signed-out hooks for the PlayStation PC SDK 3.50
+/// ABI (`PsPcSdk.dll`), mirroring `crates/win32-rt/src/middleware/pspc.rs`.
+///
+/// The loader maps the original verified PE and substitutes only these 17 entry
+/// points at import and `GetProcAddress` resolution. The controller driver and
+/// platform check run as guest code. There is no account, RPC server, overlay,
+/// or telemetry transport in the offline session.
+///
+/// All mutable state lives inside an owned `PspcState` (zero TLS or global
+/// slots). All guest-memory reads and writes are bounds-checked and unaligned.
+namespace win32_pspc
+
+/// Package ABI contract version for `win32_pspc`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name for `PsPcSdk.dll`.
+pub const DLL_NAME: str = "pspcsdk.dll"
+
+/// Supported PlayStation PC SDK ABI version string.
+pub const PSPC_SDK_VERSION: str = "3.50.00.11"
+
+/// Default synthetic `FnPtr` dispatch base (`"PSP"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`, unique top 40 bits).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5053_5000_0000
+/// Byte stride between adjacent synthetic dispatch VAs (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16
+
+/// Maximum number of concurrently registered `sceNp` state callbacks (IDs `1..=8`).
+pub const NP_MAX_CALLBACKS: u64 = 8
+
+/// `SceSigninDialogStatus` numeric values.
+pub const SIGNIN_STATUS_NONE: i32 = 0
+pub const SIGNIN_STATUS_INITIALIZED: i32 = 1
+pub const SIGNIN_STATUS_RUNNING: i32 = 2
+pub const SIGNIN_STATUS_FINISHED: i32 = 3
+
+// ---------------------------------------------------------------------------
+// Public SCE PlayStation PC SDK 3.50 status / error codes (Win64 `i32`)
+// ---------------------------------------------------------------------------
+
+pub const SCE_OK: i32 = 0
+/// `0x8A80_0104`
+pub const SDK_INVALID_ARGUMENT: i32 = -1971322620i32
+/// `0x8A80_0106`
+pub const SDK_FAILED: i32 = -1971322618i32
+/// `0x8A80_010E` — also returned by the dispatch library for absent optional APIs.
+pub const SDK_UNAVAILABLE: i32 = -1971322610i32
+
+/// `0x8055_0002`
+pub const NP_NOT_INITIALIZED: i32 = -2141913086i32
+/// `0x8055_0003`
+pub const NP_INVALID_ARGUMENT: i32 = -2141913085i32
+/// `0x8055_0007`
+pub const NP_NO_USER: i32 = -2141913081i32
+/// `0x8055_0008`
+pub const NP_ALREADY_REGISTERED: i32 = -2141913080i32
+/// `0x8055_0009`
+pub const NP_NOT_REGISTERED: i32 = -2141913079i32
+/// `0x8055_0015`
+pub const NP_INVALID_ID: i32 = -2141913067i32
+/// `0x8055_001D`
+pub const NP_CALLBACK_LIMIT: i32 = -2141913059i32
+
+/// `0x8096_0001`
+pub const USER_SERVICE_NOT_INITIALIZED: i32 = -2137653247i32
+/// `0x8096_0005`
+pub const USER_SERVICE_INVALID_ARGUMENT: i32 = -2137653243i32
+/// `0x8096_A802` — cannot load the requested user.
+pub const USER_SERVICE_NO_LAST_USER: i32 = -2137610238i32
+
+/// `0x80B8_0002`
+pub const DIALOG_ALREADY_INITIALIZED: i32 = -2135425022i32
+/// `0x80B8_0003`
+pub const SIGNIN_NOT_INITIALIZED: i32 = -2135425021i32
+/// `0x80B8_0004`
+pub const SIGNIN_ALREADY_INITIALIZED: i32 = -2135425020i32
+/// `0x80B8_0005`
+pub const SIGNIN_NO_RESULT: i32 = -2135425019i32
+/// `0x80B8_000A` — invalid dialog parameters.
+pub const DIALOG_INVALID_PARAMS: i32 = -2135425014i32
+/// `0x80B8_000B` — dialog already open / finished and not yet terminated.
+pub const DIALOG_ALREADY_OPEN: i32 = -2135425013i32
+/// `0x80B8_000D`
+pub const DIALOG_NULL: i32 = -2135425011i32
+
+/// Offset-tag constant embedded in the S22 `SceSigninDialogParam` common header.
+pub const SIGNIN_PARAM_HEADER_SIZE: u64 = 0x38
+/// Full S22 `SceSigninDialogParam` byte length.
+pub const SIGNIN_PARAM_TOTAL_SIZE: u64 = 0x50
+/// Magic offset subtracted from the truncated 32-bit param address at `+0x34`.
+pub const SIGNIN_PARAM_TAG_OFFSET: u32 = 0x3F2E_5EF7u32
+/// Byte size of the Win64 `SceSigninDialogResult` structure.
+pub const SIGNIN_RESULT_SIZE: u64 = 32
+/// Maximum ANSI bytes captured by `scePsPcHookApiCall` when `trace_hooks` is enabled.
+pub const HOOK_API_NAME_MAX: u64 = 128
+
+/// Offline sign-in explanation title and message for a windowed host presenter.
+pub const OFFLINE_ALERT_TITLE: str = "PlayStation Network is unavailable"
+pub const OFFLINE_ALERT_BODY: str = "This port runs in offline mode. You can continue playing signed out. Account linking, the PlayStation overlay and PlayStation trophies are unavailable."
+
+/// Lifecycle state of the sign-in dialog inside an active `PspcState` session.
+@derive(Copy, Eq, Show)
+pub enum SignInState {
+    Closed
+    Ready
+    Running { generation: u64 }
+    Finished { generation: u64 }
+}
+
+/// One registered `sceNp` state callback slot (Win64 function pointer and opaque context).
+@derive(Copy, Eq, Show)
+pub struct NpCallback {
+    pub callback_va: u64
+    pub context_va: u64
+}
+
+/// Owned, global-free `PsPcSdk.dll` offline signed-out session state.
+///
+/// Construct with `PspcState.new()`, reuse across `InitializeInternal` /
+/// `Terminate` cycles, and finalize with the idempotent `PspcState.destroy()`.
+/// Never allocates guest memory, never retains guest pointers across calls, and
+/// never touches network or windowing globals.
+pub struct PspcState {
+    priv initialized: bool
+    priv destroyed: bool
+    priv has_window: bool
+    priv trace_hooks: bool
+    priv common_dialog: bool
+    priv signin_dialog: SignInState
+    priv next_dialog_gen: u64
+    priv pending_alert_gen: Option<u64>
+    /// Local session preference set via `scePsPcSetDeviceDataCollectionSetting`.
+    /// Neither value transmits any data in offline mode.
+    priv collection: Option<i32>
+    /// One-based callback slots (`0..8` map to IDs `1..=8`).
+    priv callbacks: Vec<Option<NpCallback>>
+    priv hook_call_count: u64
+    priv last_hooked_api: str
+}
+
+priv fn empty_callback_slots() -> Vec<Option<NpCallback>> {
+    let slots: Vec<Option<NpCallback>> = Vec.with_capacity(NP_MAX_CALLBACKS)
+    for _ in 0u64..NP_MAX_CALLBACKS {
+        slots.push(.None)
+    }
+    slots
+}
+
+priv fn reset_session_fields(mut st: PspcState) {
+    st.initialized = false
+    st.common_dialog = false
+    st.signin_dialog = .Closed
+    st.pending_alert_gen = .None
+    st.collection = .None
+    for slot in mut st.callbacks {
+        slot = .None
+    }
+}
+
+/// Construct a fresh, uninitialized `PspcState` with zero side effects.
+pub fn PspcState.new() -> PspcState {
+    PspcState {
+        initialized: false
+        destroyed: false
+        has_window: false
+        trace_hooks: false
+        common_dialog: false
+        signin_dialog: .Closed
+        next_dialog_gen: 1u64
+        pending_alert_gen: .None
+        collection: .None
+        callbacks: empty_callback_slots()
+        hook_call_count: 0u64
+        last_hooked_api: ""
+    }
+}
+
+/// Tear down the session and prevent subsequent initialization. Idempotent.
+pub fn PspcState.destroy(mut st: PspcState) {
+    if st.destroyed {
+        return
+    }
+    reset_session_fields(mut st)
+    st.last_hooked_api = ""
+    st.destroyed = true
+}
+
+/// Return `true` iff `scePsPcInitializeInternal` succeeded and `Terminate`/`destroy` has not run.
+pub fn PspcState.is_initialized(st: PspcState) -> bool {
+    st.initialized && !st.destroyed
+}
+
+/// Return `true` after `PspcState.destroy()` has run.
+pub fn PspcState.is_destroyed(st: PspcState) -> bool {
+    st.destroyed
+}
+
+/// Configure whether the host currently has an active presentation window capable
+/// of showing the local offline-mode notice dialog (`OFFLINE_ALERT_*`).
+///
+/// When `false` (the default), `sceSigninDialogOpen` returns `SDK_UNAVAILABLE`
+/// immediately after validating parameters.
+pub fn PspcState.set_has_window(mut st: PspcState, active: bool) {
+    st.has_window = active
+}
+
+/// Return the current windowed-host flag.
+pub fn PspcState.has_window(st: PspcState) -> bool {
+    st.has_window
+}
+
+/// Enable or disable reading the ANSI API name passed to `scePsPcHookApiCall`.
+pub fn PspcState.set_trace_hooks(mut st: PspcState, enabled: bool) {
+    st.trace_hooks = enabled
+}
+
+/// Return the current `common_dialog` initialization state.
+pub fn PspcState.common_dialog_initialized(st: PspcState) -> bool {
+    st.initialized && st.common_dialog
+}
+
+/// Return the session-local device data collection preference (`Some(0 | 1)` or `None`).
+pub fn PspcState.collection_setting(st: PspcState) -> Option<i32> {
+    if st.initialized { st.collection } else { .None }
+}
+
+/// Return the current `SignInState` (`Closed` when uninitialized).
+pub fn PspcState.signin_state(st: PspcState) -> SignInState {
+    if st.initialized { st.signin_dialog } else { .Closed }
+}
+
+/// Return the number of currently registered `sceNp` state callbacks.
+pub fn PspcState.callback_count(st: PspcState) -> u64 {
+    if !st.initialized {
+        return 0u64
+    }
+    let n: u64 = 0u64
+    for i in 0u64..st.callbacks.len() {
+        if st.callbacks[i].is_some() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Return the total number of `scePsPcHookApiCall` invocations observed.
+pub fn PspcState.hook_call_count(st: PspcState) -> u64 {
+    st.hook_call_count
+}
+
+/// Return the most recent ANSI API name captured while `trace_hooks` was enabled.
+pub fn PspcState.last_hooked_api(st: PspcState) -> str {
+    st.last_hooked_api.clone()
+}
+
+/// Claim a pending windowed sign-in alert generation so the host runner can
+/// present `OFFLINE_ALERT_TITLE` / `OFFLINE_ALERT_BODY` asynchronously and call
+/// `complete_signin_dialog(gen)` once dismissed.
+pub fn PspcState.take_pending_signin_alert(mut st: PspcState) -> Option<u64> {
+    let gen = st.pending_alert_gen
+    st.pending_alert_gen = .None
+    gen
+}
+
+/// Mark the running offline sign-in notice dialog as dismissed when `generation`
+/// still matches the active dialog. Stale generations (e.g. after `Terminate` or
+/// a subsequent open) are ignored. Returns `true` iff the state transitioned.
+pub fn PspcState.complete_signin_dialog(mut st: PspcState, generation: u64) -> bool {
+    if !st.is_initialized() {
+        return false
+    }
+    if st.signin_dialog is .Running { generation: cur } && cur == generation {
+        st.signin_dialog = .Finished { generation }
+        if st.pending_alert_gen == .Some(generation) {
+            st.pending_alert_gen = .None
+        }
+        return true
+    }
+    false
+}
+
+/// Transition an active session's sign-in dialog directly into `Running` and
+/// return its generation token (useful when the host tracks dismissal externally).
+pub fn PspcState.begin_signin_dialog(mut st: PspcState) -> Option<u64> {
+    if !st.is_initialized() {
+        return .None
+    }
+    let gen = st.next_dialog_gen
+    st.next_dialog_gen = gen + 1u64
+    st.signin_dialog = .Running { generation: gen }
+    st.pending_alert_gen = .Some(gen)
+    .Some(gen)
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic & unaligned-safe guest-memory helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+// ---------------------------------------------------------------------------
+// The 17 signed-out `PsPcSdk.dll` hook implementations
+// ---------------------------------------------------------------------------
+
+/// `void scePsPcHookApiCall(const char *name)`
+///
+/// Called by the dispatch library before each API even when no observer is
+/// installed. Increments `hook_call_count` and, only when `trace_hooks` is
+/// enabled and `name_va != 0`, captures up to `HOOK_API_NAME_MAX` ANSI bytes.
+pub fn sce_pspc_hook_api_call(
+    mut st: PspcState,
+    name_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    st.hook_call_count += 1u64
+    if st.trace_hooks && name_va != 0u64 && valid_guest_span(name_va, 1u64) {
+        if (try win32_rt_base.read_cstr_u8(name_va, HOOK_API_NAME_MAX)) is .Ok(api) {
+            st.last_hooked_api = move api
+        }
+    }
+}
+
+/// `int32_t scePsPcInitializeInternal(const void *options, const void *title)`
+///
+/// Validates the option vector header `(entries: u64, count: u32)` at
+/// `options_va` without retaining either guest pointer, installing a crash
+/// reporter, or inspecting account material.
+pub fn sce_pspc_initialize_internal(
+    mut st: PspcState,
+    options_va: u64,
+    title_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if options_va == 0u64 || title_va == 0u64 || !valid_guest_span(options_va, 12u64) {
+        return SDK_INVALID_ARGUMENT
+    }
+    let entries = port_guest_mem.GuestMemSys.rd_u64(options_va)
+    let count = port_guest_mem.GuestMemSys.rd_u32(options_va + 8u64)
+    if count != 0u32 && entries == 0u64 {
+        return SDK_INVALID_ARGUMENT
+    }
+    if st.destroyed || st.initialized {
+        return SDK_FAILED
+    }
+    reset_session_fields(mut st)
+    st.initialized = true
+    SCE_OK
+}
+
+/// `int32_t scePsPcTerminate(void)`
+pub fn sce_pspc_terminate(mut st: PspcState) -> i32 {
+    if !st.is_initialized() {
+        return SDK_FAILED
+    }
+    reset_session_fields(mut st)
+    SCE_OK
+}
+
+/// `int32_t scePsPcSetDeviceDataCollectionSetting(int32_t value)`
+///
+/// Accepts `0` or `1` and stores the preference locally in the session.
+/// Neither value sends telemetry data in offline mode.
+pub fn sce_pspc_set_device_data_collection_setting(mut st: PspcState, value: i32) -> i32 {
+    if value != 0i32 && value != 1i32 {
+        return SDK_INVALID_ARGUMENT
+    }
+    if !st.is_initialized() {
+        return SDK_FAILED
+    }
+    st.collection = .Some(value)
+    SCE_OK
+}
+
+/// `int32_t sceCommonDialogInitialize(void)`
+pub fn sce_common_dialog_initialize(mut st: PspcState) -> i32 {
+    if !st.is_initialized() {
+        return SDK_FAILED
+    }
+    if st.common_dialog {
+        return DIALOG_ALREADY_INITIALIZED
+    }
+    st.common_dialog = true
+    SCE_OK
+}
+
+/// `int32_t sceCommonDialogIsUsed(void)`
+pub fn sce_common_dialog_is_used(st: PspcState) -> i32 {
+    if sce_signin_dialog_get_status(st) == SIGNIN_STATUS_RUNNING { 1i32 } else { 0i32 }
+}
+
+/// `int32_t sceNpRegisterStateCallbackA(void *callback, void *context)`
+///
+/// Returns a one-based callback ID in `1..=8` on success.
+pub fn sce_np_register_state_callback_a(
+    mut st: PspcState,
+    callback_va: u64,
+    context_va: u64,
+) -> i32 {
+    if !st.is_initialized() {
+        return NP_NOT_INITIALIZED
+    }
+    if callback_va == 0u64 {
+        return NP_INVALID_ARGUMENT
+    }
+    let free_slot: Option<u64> = .None
+    for i in 0u64..st.callbacks.len() {
+        match st.callbacks[i] {
+            .Some(entry) => {
+                if entry.callback_va == callback_va {
+                    return NP_ALREADY_REGISTERED
+                }
+            }
+            .None => {
+                if free_slot.is_none() {
+                    free_slot = .Some(i)
+                }
+            }
+        }
+    }
+    let .Some(idx) = free_slot else {
+        return NP_CALLBACK_LIMIT
+    }
+    st.callbacks[idx] = .Some(NpCallback { callback_va, context_va })
+    (idx + 1u64).to_i32()
+}
+
+/// `int32_t sceNpUnregisterStateCallbackA(int32_t id)`
+pub fn sce_np_unregister_state_callback_a(mut st: PspcState, id: i32) -> i32 {
+    if !st.is_initialized() {
+        return NP_NOT_INITIALIZED
+    }
+    if id < 1i32 || id.to_u64() > NP_MAX_CALLBACKS {
+        return NP_INVALID_ID
+    }
+    let idx = (id - 1i32).to_u64()
+    if st.callbacks[idx].is_none() {
+        return NP_NOT_REGISTERED
+    }
+    st.callbacks[idx] = .None
+    SCE_OK
+}
+
+/// `int32_t sceNpCheckCallback(void)`
+///
+/// No sign-in transitions are ever pending while signed out for the entire session.
+pub fn sce_np_check_callback(st: PspcState) -> i32 {
+    if !st.is_initialized() {
+        return NP_NOT_INITIALIZED
+    }
+    SCE_OK
+}
+
+/// `int32_t sceNpGetState(int32_t user, int32_t *state)`
+///
+/// Never fabricates a PSN user; leaves `state_va` untouched on error.
+pub fn sce_np_get_state(st: PspcState, user: i32, state_va: u64) -> i32 {
+    if !st.is_initialized() {
+        return NP_NOT_INITIALIZED
+    }
+    if user == -1i32 || state_va == 0u64 {
+        return NP_INVALID_ARGUMENT
+    }
+    NP_NO_USER
+}
+
+/// `int32_t sceUserServiceLoadLastSignInUser(int32_t *out)`
+///
+/// Checks `out_va` nullability before session initialization (matching Rust
+/// `pspc.rs`) and leaves `out_va` untouched on error.
+pub fn sce_user_service_load_last_sign_in_user(st: PspcState, out_va: u64) -> i32 {
+    if out_va == 0u64 {
+        return USER_SERVICE_INVALID_ARGUMENT
+    }
+    if !st.is_initialized() {
+        return USER_SERVICE_NOT_INITIALIZED
+    }
+    USER_SERVICE_NO_LAST_USER
+}
+
+/// `int32_t sceSigninDialogInitialize(void)`
+pub fn sce_signin_dialog_initialize(mut st: PspcState) -> i32 {
+    if !st.is_initialized() || !st.common_dialog {
+        return SIGNIN_NOT_INITIALIZED
+    }
+    if !(st.signin_dialog is .Closed) {
+        return SIGNIN_ALREADY_INITIALIZED
+    }
+    st.signin_dialog = .Ready
+    SCE_OK
+}
+
+/// Validate an 80-byte S22 `SceSigninDialogParam` header and attempt to open
+/// the offline-mode explanation dialog using an explicit `has_window` flag.
+pub fn open_signin_dialog(
+    mut st: PspcState,
+    params_va: u64,
+    has_window: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 {
+        return DIALOG_NULL
+    }
+    if !valid_guest_span(params_va, SIGNIN_PARAM_TOTAL_SIZE) {
+        return DIALOG_INVALID_PARAMS
+    }
+    let common_size = port_guest_mem.GuestMemSys.rd_u64(params_va)
+    let tag = port_guest_mem.GuestMemSys.rd_u32(params_va + 0x34u64)
+    let expected_tag = wrap_sub_u32((params_va & 0xFFFF_FFFFu64).to_u32(), SIGNIN_PARAM_TAG_OFFSET)
+    let total_size = port_guest_mem.GuestMemSys.rd_u32(params_va + 0x38u64)
+    let tail_reserved = port_guest_mem.GuestMemSys.rd_u64(params_va + 0x48u64)
+    if common_size != SIGNIN_PARAM_HEADER_SIZE
+        || tag != expected_tag
+        || total_size.to_u64() != SIGNIN_PARAM_TOTAL_SIZE
+        || tail_reserved != 0u64
+    {
+        return DIALOG_INVALID_PARAMS
+    }
+    for off in 0x10u64..0x34u64 {
+        if port_guest_mem.GuestMemSys.rd_u8(params_va + off) != 0u8 {
+            return DIALOG_INVALID_PARAMS
+        }
+    }
+    if !st.is_initialized() {
+        return SIGNIN_NOT_INITIALIZED
+    }
+    match st.signin_dialog {
+        .Closed => return SIGNIN_NOT_INITIALIZED
+        .Running { .. } | .Finished { .. } => return DIALOG_ALREADY_OPEN
+        .Ready => {}
+    }
+    if !has_window {
+        return SDK_UNAVAILABLE
+    }
+    let _ = st.begin_signin_dialog()
+    SCE_OK
+}
+
+/// `int32_t sceSigninDialogOpen(const void *params)`
+///
+/// Uses `st.has_window()` (default `false` -> `SDK_UNAVAILABLE`). When a host
+/// window is active, queues a local offline-mode notice generation obtainable
+/// via `PspcState.take_pending_signin_alert()`.
+pub fn sce_signin_dialog_open(
+    mut st: PspcState,
+    params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    open_signin_dialog(mut st, params_va, st.has_window)
+}
+
+/// `int32_t sceSigninDialogGetStatus(void)`
+pub fn sce_signin_dialog_get_status(st: PspcState) -> i32 {
+    if !st.is_initialized() {
+        return SIGNIN_STATUS_NONE
+    }
+    match st.signin_dialog {
+        .Closed => SIGNIN_STATUS_NONE
+        .Ready => SIGNIN_STATUS_INITIALIZED
+        .Running { .. } => SIGNIN_STATUS_RUNNING
+        .Finished { .. } => SIGNIN_STATUS_FINISHED
+    }
+}
+
+/// `int32_t sceSigninDialogUpdateStatus(void)`
+pub fn sce_signin_dialog_update_status(st: PspcState) -> i32 {
+    sce_signin_dialog_get_status(st)
+}
+
+/// `int32_t sceSigninDialogGetResult(void *out)`
+///
+/// When finished (`SIGNIN_STATUS_FINISHED`), writes the 32-byte Win64 result
+/// structure with `result = SDK_UNAVAILABLE`, `user_id = -1`, and zeroed
+/// reserved bytes, returning `SCE_OK` (`0`).
+pub fn sce_signin_dialog_get_result(
+    st: PspcState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 {
+        return DIALOG_NULL
+    }
+    match sce_signin_dialog_get_status(st) {
+        SIGNIN_STATUS_NONE => SIGNIN_NOT_INITIALIZED
+        SIGNIN_STATUS_FINISHED => {
+            if !valid_guest_span(out_va, SIGNIN_RESULT_SIZE) {
+                return DIALOG_NULL
+            }
+            for off in 0u64..SIGNIN_RESULT_SIZE {
+                port_guest_mem.GuestMemSys.wr_u8(out_va + off, 0u8)
+            }
+            port_guest_mem.GuestMemSys.wr_u32(out_va, SDK_UNAVAILABLE.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, 0xFFFF_FFFFu32)
+            SCE_OK
+        }
+        _ => SIGNIN_NO_RESULT
+    }
+}
+
+/// `int32_t sceSigninDialogTerminate(void)`
+pub fn sce_signin_dialog_terminate(mut st: PspcState) -> i32 {
+    if !st.is_initialized() || (st.signin_dialog is .Closed) {
+        return SIGNIN_NOT_INITIALIZED
+    }
+    st.signin_dialog = .Closed
+    st.pending_alert_gen = .None
+    SCE_OK
+}

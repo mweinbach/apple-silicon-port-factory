@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Steam `DepotDownloader` login and local-manifest / cache-backed `list-owned`
+/// extensions for `port-factory store` (`store login --store steam` and
+/// `store list-owned --store steam|epic|all`).
+///
+/// Mirrors `crates/port-factory/src/store/steam.rs` and
+/// `crates/port-factory/src/steam_library/discovery.rs::cached_apps` while
+/// staying honest about unverified local cache vs. authenticated remote API.
+namespace port_factory
+
+priv const STEAM_PROBE_APP_ID: str = "228980" // Steamworks Common Redistributables
+priv const STEAM_ID64_BASE: u64 = 76_561_197_960_265_728u64
+priv const STEAM_LOGIN_TIMEOUT_NS: u64 = 180u64 * 1_000_000_000u64
+priv const MAX_LOCALCONFIG_BYTES: u64 = 64u64 << 20
+priv const MAX_LIBRARYCACHE_JSON_BYTES: u64 = 4u64 << 20
+
+priv fn parse_qr_cached_username(stdout: str) -> Option<str> {
+    let marker = "login with -username "
+    let .Ok(idx) = try stdout.find(marker) else { return .None }
+    let start = idx + marker.len()
+    let raw: [u8] = stdout
+    if start >= raw.len() { return .None }
+    let b = std.text.Builder.new()
+    for i in start..raw.len() {
+        let ch = raw[i]
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { break }
+        b.push_byte(ch)
+    }
+    let user = b.finish().trim()
+    if user.is_empty() || !is_safe_tool_ident(user) { .None } else { .Some(move user) }
+}
+
+priv fn find_depot_downloader_account_config(depot_home: str) -> Option<str> needs { std.sys.Fs } {
+    let base = std.path.join(depot_home, "Library/Application Support/IsolatedStorage")
+    if !port_manifest.is_directory(base) { return .None }
+    let cur: Vec<str> = [base]
+    for _ in 0u64..3u64 {
+        let next: Vec<str> = []
+        for d in cur {
+            let .Ok(entries) = try std.sys.Fs.list(d) else { continue }
+            for e in entries {
+                if e.kind is .Dir {
+                    next.push(std.path.join(d, e.name))
+                }
+            }
+        }
+        cur = move next
+    }
+    for d in cur {
+        let f = std.path.join(d, "AssemFiles/account.config")
+        if factory_doctor.lstat_kind(f) is .Some(.File) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+priv fn read_steam_session_json(profile_dir: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let p = std.path.join(profile_dir, "session.json")
+    let .Ok(raw) = try factory_report.read_text_bounded_nofollow(p, 65_536u64) else {
+        return (.None, .None)
+    }
+    let .Ok(val) = try factory_json.parse_json(raw) else {
+        return (.None, .None)
+    }
+    let user: Option<str> = match val.get("username") {
+        .Some(v) => match v.as_str() { .Some(s) if !s.is_empty() => .Some(s.to_owned()), _ => .None }
+        .None => .None
+    }
+    let sid: Option<str> = match val.get("steam_id64") {
+        .Some(v) => match v.as_str() { .Some(s) if !s.is_empty() => .Some(s.to_owned()), _ => .None }
+        .None => .None
+    }
+    (user, sid)
+}
+
+priv fn resolve_steam_login_identity_for(
+    user_arg: Option<str>,
+    steam_id_arg: Option<str>,
+    loginusers: Option<str>,
+    steam_roots: [str],
+    profile_dir: str,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let (sess_user, sess_sid) = read_steam_session_json(profile_dir)
+    let want_user: Option<str> = match user_arg {
+        .Some(u) => .Some(u.clone())
+        .None => match sess_user {
+            .Some(u) => .Some(u)
+            .None => default_steam_user_env()
+        }
+    }
+    let want_sid: Option<str> = match steam_id_arg {
+        .Some(s) => .Some(s.clone())
+        .None => sess_sid
+    }
+    let rep = collect_accounts_report(loginusers, steam_roots)?
+    let local_users: Vec<factory_json.LocalSteamUser> = match rep.stores[0].local_users {
+        .Present { value } => value.clone()
+        _ => []
+    }
+    let matched: Option<factory_json.LocalSteamUser> = .None
+    for u in local_users {
+        let hit = match (want_sid, want_user) {
+            (.Some(sid), _) => u.steam_id64 == sid
+            (.None, .Some(un)) => std.text.eq_ignore_ascii_case(u.username, un)
+            (.None, .None) => u.most_recent
+        }
+        if hit {
+            matched = .Some(u.clone())
+            break
+        }
+    }
+    let final_user: Option<str> = match want_user {
+        .Some(u) => .Some(u)
+        .None => match matched { .Some(m) if !m.username.is_empty() => .Some(m.username.clone()), _ => .None }
+    }
+    let final_sid: Option<str> = match want_sid {
+        .Some(s) => .Some(s)
+        .None => match matched { .Some(m) => .Some(m.steam_id64.clone()), _ => .None }
+    }
+    (final_user, final_sid)
+}
+
+priv fn cmd_store_login_steam(
+    opts: GlobalOptions,
+    a: StoreArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let account = read_active_store_account("steam")
+    let profile_dir = std.path.join(store_profile_base("steam"), account)
+    let depot_home = resolve_or_norm(std.path.join(profile_dir, "depot-home"))
+    let session_path = std.path.join(profile_dir, "session.json")
+    let user_opt: Option<str> = match a.user {
+        .Some(u) => .Some(u.clone())
+        .None => match read_steam_session_json(profile_dir).0 {
+            .Some(u) => .Some(u)
+            .None => default_steam_user_env()
+        }
+    }
+    if !a.qr && user_opt.is_none() {
+        fail usage_error("store login --store steam: use --qr or --user <name> to authenticate via DepotDownloader")
+    }
+    if !a.qr {
+        if user_opt is .Some(u) && !is_safe_tool_ident(u) {
+            fail usage_error("store login --store steam: invalid --user '$u'")
+        }
+    }
+    if !is_safe_tool_ident(a.branch) {
+        fail usage_error("store login --store steam: invalid --branch '${a.branch}'")
+    }
+    if a.qr && port_manifest.is_regular_file(session_path) && !a.force {
+        fail usage_error("store login --store steam: profile '$account' is already signed in; log out, switch account, or pass --force")
+    }
+    let dd_opt = find_depot_downloader()
+    let pid = std.sys.Process.pid()
+    let probe_dir = resolve_or_norm(std.path.join(std.sys.temp_dir(), "pf-steam-login-$pid"))
+    let dd_args: Vec<str> = [
+        "-app", STEAM_PROBE_APP_ID,
+        "-os", "windows",
+        "-osarch", "64",
+        "-branch", a.branch.clone(),
+        "-dir", probe_dir.clone(),
+        "-manifest-only",
+    ]
+    if a.qr {
+        dd_args.push("-qr")
+        dd_args.push("-remember-password")
+    } else if user_opt is .Some(u) {
+        dd_args.push("-username")
+        dd_args.push(u.clone())
+        dd_args.push("-remember-password")
+    }
+    if a.dry_run || a.check_only {
+        if opts.json {
+            let d = factory_json.JsonObj.with_capacity(8)
+            d.str("store", "steam")
+            d.str("account", account)
+            d.bool("executed", false)
+            d.bool("logged_in", false)
+            d.bool("qr", a.qr)
+            d.opt_str("username", if a.qr { .None } else { user_opt })
+            d.opt_str("depot_downloader", dd_opt)
+            d.str_array("args", dd_args)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text("store login (steam, dry-run): ${dd_opt ?? "DepotDownloader"} ${std.text.join(dd_args, " ")}\n")
+    }
+    let .Some(bin) = dd_opt else {
+        fail usage_error("store login --store steam: DepotDownloader not found; run `port-factory steam-setup` or set PORT_DEPOT_DOWNLOADER")
+    }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(depot_home, "Library/Application Support"))?
+        std.sys.Fs.make_dir_all(probe_dir)?
+    } catch {
+        e => fail runtime_error("store login --store steam: mkdir failed: ${e.kind}")
+    }
+    defer {
+        remove_tree_best_effort(probe_dir)
+        fs_remove_tree_quiet(probe_dir)
+    }
+
+    let cmd = std.sys.command(bin)
+    std.sys.in_dir(mut cmd, depot_home)
+    for arg_s in dd_args {
+        std.sys.arg(mut cmd, arg_s)
+    }
+    cmd.env = .Some(build_merged_process_env([
+        ("HOME", depot_home.clone()),
+        ("CFFIXED_USER_HOME", depot_home.clone()),
+    ]))
+    cmd.timeout_ns = STEAM_LOGIN_TIMEOUT_NS
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => {
+            if err.kind is .TimedOut {
+                fail runtime_error("store login --store steam: DepotDownloader timed out after 180s waiting for authentication")
+            }
+            fail runtime_error("store login --store steam: failed to spawn DepotDownloader: ${err.kind}")
+        }
+    }
+    let rc = output_exit_code(out)
+    let combined = "${out.stdout}\n${out.stderr}"
+    if rc != 0i32 {
+        let detail = format_tool_failure(out)
+        fail runtime_error("store login --store steam: DepotDownloader failed (exit $rc): $detail")
+    }
+    let resolved_user: Option<str> = if a.qr {
+        parse_qr_cached_username(combined)
+    } else {
+        user_opt
+    }
+    let cached_cfg = find_depot_downloader_account_config(depot_home).is_some()
+    let sid_opt: Option<str> = match a.steam_id {
+        .Some(s) => .Some(s.clone())
+        .None => resolve_steam_login_identity_for(
+            resolved_user,
+            .None,
+            a.loginusers,
+            a.steam_roots.view_of(),
+            profile_dir,
+        )?.1
+    }
+    let so = factory_json.JsonObj.with_capacity(3)
+    so.opt_str("username", resolved_user)
+    so.opt_str("steam_id64", sid_opt)
+    so.bool("account_config_cached", cached_cfg)
+    let sess_text = "${so.build().to_json()}\n"
+    try { shader_cache.write_atomic(session_path, std.bytes.of_str(sess_text).view_of())? } catch {
+        e => fail runtime_error("store login --store steam: failed writing session.json: ${e.message()}")
+    }
+    write_active_store_account("steam", account)?
+
+    if opts.json {
+        let d = factory_json.JsonObj.with_capacity(7)
+        d.str("store", "steam")
+        d.str("account", account)
+        d.bool("logged_in", true)
+        d.bool("account_config_cached", cached_cfg)
+        d.opt_str("username", resolved_user)
+        d.opt_str("steam_id64", sid_opt)
+        d.str("depot_downloader", bin)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+    }
+    CliOutput.ok_text("Authenticated Steam profile '$account' via DepotDownloader (user=${resolved_user ?? "(unknown)"}, session_cached=$cached_cfg).\n")
+}
+
+priv fn steam_root_dirs_for_scan(explicit_roots: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if !explicit_roots.is_empty() {
+        for r in explicit_roots {
+            push_unique_str(mut out, resolve_cli_read_path(r))
+        }
+        return out
+    }
+    if factory_store.steam.default_steam_root() is .Some(def_r) {
+        push_unique_str(mut out, def_r)
+    }
+    out
+}
+
+priv fn scan_steam_localconfig_apps(
+    cfg_dir: str,
+    mut titles: Map<u32, str>,
+) needs { std.sys.Fs } {
+    let lc = std.path.join(cfg_dir, "localconfig.vdf")
+    if (try factory_report.read_text_bounded_nofollow(lc, MAX_LOCALCONFIG_BYTES)) is .Ok(raw) {
+        let vopts = factory_store.vdf_text.VdfOptions { allow_unknown_escapes: true }
+        if (try factory_store.vdf_text.parse_with(raw, vopts)) is .Ok(doc) {
+            if doc.get_path(["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"]) is .Some(apps_v) {
+                if apps_v.as_map() is .Some(entries) {
+                    for ent in entries {
+                        if factory_store.parse_u32_strict(ent.key) is .Some(aid) {
+                            let name = match ent.value.get_str("name") {
+                                .Some(s) if !s.is_empty() => s.to_owned()
+                                _ => titles.get_cloned(aid) ?? "Steam App $aid"
+                            }
+                            titles.insert(aid, move name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cache_dir = std.path.join(cfg_dir, "librarycache")
+    if (try std.sys.Fs.list(cache_dir)) is .Ok(entries) {
+        for e in entries {
+            if !(e.kind is .File) { continue }
+            let stem = match port_manifest.strip_suffix_view(e.name, ".json") {
+                .Some(sv) => sv.to_owned()
+                .None => continue
+            }
+            let .Some(aid) = factory_store.parse_u32_strict(stem) else { continue }
+            let full = std.path.join(cache_dir, e.name)
+            let name: str = titles.get_cloned(aid) ?? "Steam App $aid"
+            if (try factory_report.read_text_bounded_nofollow(full, MAX_LIBRARYCACHE_JSON_BYTES)) is .Ok(raw) {
+                if (try factory_json.parse_json(raw)) is .Ok(val) {
+                    if val.get("name") is .Some(nv) && nv.as_str() is .Some(ns) && !ns.is_empty() {
+                        name = ns.to_owned()
+                    }
+                }
+            }
+            titles.insert(aid, move name)
+        }
+    }
+}
+
+priv fn build_steam_owned_catalog_entry(
+    a: StoreArgs,
+    compat_records: [factory_catalogs.compatibility.CatalogRecord],
+) -> factory_json.StoreCatalogEntry needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let account = read_active_store_account("steam")
+    let profile_dir = std.path.join(store_profile_base("steam"), account)
+    let depot_home = std.path.join(profile_dir, "depot-home")
+    let (_, sid_opt) = resolve_steam_login_identity_for(
+        a.user,
+        a.steam_id,
+        a.loginusers,
+        a.steam_roots.view_of(),
+        profile_dir,
+    )?
+    let warnings: Vec<str> = []
+    if find_depot_downloader_account_config(depot_home).is_none() {
+        warnings.push("no active DepotDownloader session in profile '$account'")
+    }
+    if sid_opt.is_none() {
+        warnings.push("no SteamID64 resolved; log in, supply --steam-id, or pass --steam-root with loginusers.vdf")
+    }
+    warnings.push("account-local cache only. Ownership is unverified")
+
+    let titles: Map<u32, str> = Map.new()
+    let roots = steam_root_dirs_for_scan(a.steam_roots.view_of())
+    if sid_opt is .Some(sid) {
+        if factory_store.parse_u64_strict(sid) is .Some(sid64) && sid64 >= STEAM_ID64_BASE {
+            let acct32 = "${sid64 - STEAM_ID64_BASE}"
+            for r in roots {
+                let cfg = std.path.join(std.path.join(std.path.join(r, "userdata"), acct32), "config")
+                if port_manifest.is_directory(cfg) {
+                    scan_steam_localconfig_apps(cfg, mut titles)
+                }
+            }
+        }
+    }
+
+    let rep = discover_steam(a.steam_roots)
+    for w in rep.warnings {
+        warnings.push("${w.path}: ${w.message}")
+    }
+    let installed_by_id: Map<u32, u64> = Map.new()
+    for i in 0u64..rep.apps.len() {
+        let aid = rep.apps[i].manifest.app_id
+        installed_by_id.insert(aid, i)
+        if !rep.apps[i].manifest.name.is_empty() {
+            titles.insert(aid, rep.apps[i].manifest.name.clone())
+        } else if !titles.contains(aid) {
+            titles.insert(aid, "Steam App $aid")
+        }
+    }
+
+    let ids: Vec<u32> = []
+    for k in titles.keys_view() {
+        ids.push(k)
+    }
+    ids.sort()
+    let games: Vec<factory_json.StoreGameEntry> = Vec.with_capacity(ids.len())
+    for aid in ids {
+        let id_str = "$aid"
+        let title = titles.get_cloned(aid) ?? "Steam App $aid"
+        match installed_by_id.get_cloned(aid) {
+            .Some(idx) => {
+                let app = rep.apps[idx]
+                let m = app.manifest
+                let exe = steam_app_primary_exe(app)
+                let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "steam", id_str, title, true, "")
+                games.push(factory_json.StoreGameEntry {
+                    store: "steam"
+                    app_id: move id_str
+                    title: .Present { value: move title }
+                    install_path: .Present { value: app.install_path.clone() }
+                    executable: factory_json.OptionalField.from_nullable(exe)
+                    version: .Null
+                    build_id: if m.build_id > 0 { .Present { value: "${m.build_id}" } } else { .Absent }
+                    platform: .Null
+                    installed: .Present { value: m.is_fully_installed() && app.install_dir_exists }
+                    disk_size_bytes: .Present { value: m.size_on_disk }
+                    compatibility: .Present { value: move compat }
+                })
+            }
+            .None => {
+                let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "steam", id_str, title, true, "")
+                games.push(factory_json.StoreGameEntry {
+                    store: "steam"
+                    app_id: move id_str
+                    title: .Present { value: move title }
+                    install_path: .Null
+                    executable: .Null
+                    version: .Null
+                    platform: .Null
+                    installed: .Present { value: false }
+                    compatibility: .Present { value: move compat }
+                })
+            }
+        }
+    }
+    let total = games.len()
+    factory_json.StoreCatalogEntry {
+        store: "steam"
+        source: "local-cache"
+        is_complete: false
+        warnings
+        total
+        offset: a.offset
+        games: slice_games(games, a.offset, a.limit)
+    }
+}
+
+priv fn build_epic_owned_catalog_entry(
+    a: StoreArgs,
+    compat_records: [factory_catalogs.compatibility.CatalogRecord],
+) -> factory_json.StoreCatalogEntry needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !a.check_only {
+        if find_legendary() is .Some(bin) {
+            if (try run_tool_checked(bin, ["list", "--json"], "store list-owned")) is .Ok(out) {
+                if (try factory_json.parse_json(out.stdout)) is .Ok(val) {
+                    if val.as_array() is .Some(items) {
+                        let games: Vec<factory_json.StoreGameEntry> = Vec.with_capacity(items.len())
+                        for it in items {
+                            let app_name: str = match it.get("app_name") {
+                                .Some(v) => match v.as_str() { .Some(s) => s.to_owned(), .None => "" }
+                                .None => ""
+                            }
+                            if app_name.is_empty() { continue }
+                            let title = match it.get("app_title") {
+                                .Some(v) => match v.as_str() { .Some(s) if !s.is_empty() => s.to_owned(), _ => app_name.clone() }
+                                .None => app_name.clone()
+                            }
+                            let aid = app_name.clone()
+                            let compat = factory_catalogs.compatibility.Platforms.from_catalog(compat_records, "epic", aid, title, true, "")
+                            games.push(factory_json.StoreGameEntry {
+                                store: "epic"
+                                app_id: move aid
+                                title: .Present { value: move title }
+                                install_path: .Null
+                                executable: .Null
+                                version: .Null
+                                platform: .Null
+                                installed: .Present { value: false }
+                                compatibility: .Present { value: move compat }
+                            })
+                        }
+                        let total = games.len()
+                        return factory_json.StoreCatalogEntry {
+                            store: "epic"
+                            source: "legendary"
+                            is_complete: true
+                            warnings: []
+                            total
+                            offset: a.offset
+                            games: slice_games(games, a.offset, a.limit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let entry = build_epic_catalog_entry(a.epic_dir, compat_records, a.offset, a.limit)
+    entry.is_complete = false
+    entry.warnings.push("legendary unavailable or offline; showing local Epic .item manifests only")
+    entry
+}
+
+priv fn store_catalog_entry_to_json_val(move entry: factory_json.StoreCatalogEntry) -> factory_json.JsonValue fails { CmdError } {
+    let wrap = factory_json.StoreCatalogReport { stores: [move entry] }
+    let val = parse_report_json_val(wrap.to_json())?
+    if val.get("stores") is .Some(arr) && arr.as_array() is .Some(items) && !items.is_empty() {
+        items[0].clone()
+    } else {
+        val
+    }
+}
+
+priv fn cmd_store_list_owned(
+    opts: GlobalOptions,
+    a: StoreArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    if a.id.is_some() {
+        fail usage_error("store list-owned does not take a positional app ID")
+    }
+    let store = port_manifest.to_ascii_lower(a.store ?? "all")
+    let compat_records = load_compat_records_opt(opts.repo)?
+    if store == "epic" {
+        if a.check_only {
+            let entry = build_epic_owned_catalog_entry(a, compat_records)
+            if opts.json {
+                let val = store_catalog_entry_to_json_val(move entry)?
+                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move val), opts.pretty)
+            }
+            return CliOutput.ok_text(format_store_catalog_entry_text(entry, "owned (local cache)"))
+        }
+        let .Some(bin) = find_legendary() else {
+            fail usage_error("store list-owned --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
+        }
+        let out = run_tool_checked(bin, ["list", "--json"], "store list-owned")?
+        if opts.json {
+            let val = parse_report_json_val(out.stdout)?
+            let d = factory_json.JsonObj.with_capacity(3)
+            d.str("store", "epic")
+            d.str("source", "legendary")
+            d.val("games", move val)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
+        }
+        return CliOutput.ok_text(out.stdout)
+    }
+    if store == "steam" {
+        let entry = build_steam_owned_catalog_entry(a, compat_records)?
+        if opts.json {
+            let val = store_catalog_entry_to_json_val(move entry)?
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move val), opts.pretty)
+        }
+        return CliOutput.ok_text(format_store_catalog_entry_text(entry, "owned/cached"))
+    }
+    if store == "all" {
+        let steam_e = build_steam_owned_catalog_entry(a, compat_records)?
+        let epic_e = build_epic_owned_catalog_entry(a, compat_records)
+        let report = factory_json.StoreCatalogReport { stores: [move steam_e, move epic_e] }
+        if opts.json {
+            let val = parse_report_json_val(report.to_json())?
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", move val), opts.pretty)
+        }
+        let b = std.text.Builder.with_capacity(512)
+        for s in report.stores {
+            b.push_str(format_store_catalog_entry_text(s, "owned/cached"))
+        }
+        return CliOutput.ok_text(b.finish())
+    }
+    fail usage_error("store list-owned: invalid --store '$store' (expected steam, epic, or all)")
+}
+
+priv fn format_store_catalog_entry_text(s: factory_json.StoreCatalogEntry, label: str) -> str {
+    let b = std.text.Builder.with_capacity(256)
+    b.push_line("=== ${s.store} (${s.total} $label, source=${s.source}, complete=${s.is_complete}) ===")
+    for g in s.games {
+        let t = g.title.as_option() ?? g.app_id
+        let inst = match g.installed.as_option() { .Some(true) => " [installed]", _ => "" }
+        b.push_line("  - [${g.app_id}] $t$inst")
+    }
+    for w in s.warnings {
+        b.push_line("  [WARN] $w")
+    }
+    b.finish()
+}

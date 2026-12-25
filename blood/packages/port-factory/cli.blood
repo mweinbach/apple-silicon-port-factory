@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 84] = [
+pub const PORTED_COMMANDS: [str; 87] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -71,6 +71,7 @@ pub const PORTED_COMMANDS: [str; 84] = [
     "frame-report",
     "boot-triage",
     "gpu-audit",
+    "cubin-audit",
     "graphics-audit",
     "shader-audit",
     "pso-audit",
@@ -94,25 +95,20 @@ pub const PORTED_COMMANDS: [str; 84] = [
     "check-updates",
     "install-msc",
     "bench",
+    "launcher",
+    "launcher-app",
     "knobs",
     "status",
 ]
 
 /// Ported canonical commands whose live/mutating/device modes remain honestly gated (exit 2).
-pub const PARTIAL_MODE_COMMANDS: [str; 3] = [
-    "ios-bundle (--plan)",
-    "store (local/offline + DepotDownloader/legendary)",
-    "boot-triage (--log-file)",
-]
+pub const PARTIAL_MODE_COMMANDS: [str; 0] = []
 
 /// Canonical recognized subcommands still unimplemented in standalone Blood
 /// `port-factory` (each exits `2` with an explicit reason from `unimplemented_reason`).
-pub const UNIMPLEMENTED_COMMANDS: [str; 7] = [
+pub const UNIMPLEMENTED_COMMANDS: [str; 4] = [
     "aot",
     "aot-crate",
-    "cubin-audit",
-    "launcher",
-    "launcher-app",
     "scaffold-op",
     "scaffold-dll",
 ]
@@ -182,6 +178,7 @@ pub enum Command {
     PrunePlan { args: PrunePlanArgs }
     BundleApp { args: BundleAppArgs }
     IosBundlePlan { args: IosBundlePlanArgs }
+    IosBundle { args: IosBundleBuildArgs }
     PsoPrewarmPlan { args: PsoPrewarmPlanArgs }
     PsoPrewarmLive { args: PsoPrewarmLiveArgs }
     ProvisioningInspect { path: str, bundle_id: Option<str>, udid: Option<str> }
@@ -198,8 +195,9 @@ pub enum Command {
         regression_pct: f64
         top: u64
     }
-    BootTriage { log_file: str, exit_code: Option<i32>, json_out: Option<str> }
+    BootTriage { args: BootTriageArgs }
     GpuAudit { args: GpuAuditArgs }
+    CubinAudit { args: CubinAuditArgs }
     EstimateStorage { args: EstimateStorageArgs }
     ShaderFormats { sync: bool, check: bool, tsv_path: Option<str> }
     ShaderInspect { paths: Vec<str> }
@@ -243,6 +241,8 @@ pub enum Command {
     InstallMsc { pkg: str, dest: Option<str> }
     OptimizeAssets { args: OptimizeAssetsArgs }
     Bench { args: BenchArgs }
+    Launcher { args: LauncherArgs }
+    LauncherApp { args: LauncherAppArgs }
     Unimplemented { command: str, reason: str }
 }
 
@@ -352,9 +352,6 @@ pub fn unimplemented_reason(canonical: str) -> Option<str> {
     match canonical {
         "aot" => .Some("requires prototype x86-64-to-Rust static AOT compiler (not ported to Blood)")
         "aot-crate" => .Some("requires embeddable Rust AOT crate generator (not ported to Blood)")
-        "cubin-audit" => .Some("requires CUDA fatbin parser and PTX-to-MSL translator")
-        "launcher" => .Some("requires interactive HTTP server and launcher web UI")
-        "launcher-app" => .Some("requires building and signing ASPF.app via Cargo/Xcode")
         "scaffold-op" => .Some("requires Rust OpRecord and AOT lowering codegen templates")
         "scaffold-dll" => .Some("requires Rust Win32 DLL builtin codegen templates")
         _ => .None
@@ -409,17 +406,20 @@ pub fn format_help(topic: Option<str>) -> str {
             "sdk-verify" => "usage: port-factory sdk-verify <DIR> [--json [--pretty]]\n\nVerify sdk-manifest.json schema, required entries, unrecorded files, SHA-256 checksums, Mach-O/archive slices, and loader/shader ABI markers (exit 4 on failure).\n"
             "sdk-refresh-manifest" => "usage: port-factory sdk-refresh-manifest <DIR> [--json [--pretty]]\n\nValidate a Runtime SDK directory and atomically rewrite sdk-manifest.json with recomputed file sizes and SHA-256 digests.\n"
             "steam-postinstall" => "usage: port-factory steam-postinstall <GAME_DIR> [--appid <ID>] [--out <DIR> | -o <DIR>] [--json [--pretty]]\n\nScan <GAME_DIR> for *install*.vdf and redistributables, write optional steam_appid.txt (for non-zero numeric AppIDs), and emit steam_registry.tsv.\n"
-            "ios-bundle" => "usage: port-factory ios-bundle (<SOURCE> | --game-dir <DIR>) --plan [--manifest <TOML>] [--out-dir <DIR>] [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--shard-profile domain|exact] [--all-pes] [--extra-dll <DLL>]... [--extra-shard <SHARD>]... [--dll-shard-map <JSON>] [--repo <DIR>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). When --out-dir <DIR> is supplied, also writes required_shards.json and ios_shard_flags.txt (with required/stub -l<pfx> shard flags and the exact scripts/build_ios_staticlibs.sh invocation). Full Xcode .app/.ipa linking and signing without --plan is not implemented (exit 2); use --plan together with scripts/build_ios_staticlibs.sh and ios/PortHost.\n"
+            "ios-bundle" => "usage: port-factory ios-bundle (<SOURCE> | --game-dir <DIR>) [--plan] [--manifest <TOML>] [--out-dir <DIR>] [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM> | --team <TEAM>] [--sign <ID>] [--allow-adhoc-offline | --allow-adhoc] [--provisioning-profile <FILE>] [--ios-staticlib <FILE_OR_DIR>] [--shards-spec <JSON>] [--static-aot <FILE.aot.o>...] [--extra-aot-obj <FILE.aot.o>...] [--no-static-aot] [--aot-max-funcs <N>] [--runner <BIN>] [--device <UDID>] [--release | --debug] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--memory-entitlements] [--no-verify] [--force] [--profile <P>] [--shard-profile domain|exact] [--all-pes] [--extra-dll <DLL>]... [--extra-shard <SHARD>]... [--dll-shard-map <JSON>] [--repo <DIR>] [--json [--pretty]]\n\nWith --plan: offline iOS .app/.ipa bundle planner via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and .mobileprovision inspection (verifies CMS via `security cms -D -i` when available). When --out-dir <DIR> is supplied, also writes required_shards.json and ios_shard_flags.txt.\nWithout --plan: builds staticlibs via scripts/build_ios_staticlibs.sh (or reuses --ios-staticlib), links ios/PortHost via xcrun swiftc, signs via xcodebuild (with --team-id) or codesign (manual/ad-hoc), verifies with bundle/codesign checks, and zips Payload/<App>.app into .ipa when --out ends in .ipa.\n"
             "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [opts]\n       port-factory pso-prewarm [--manifest <DIR|records.p2m>] [--shader-cache <DIR>] [--pso-cache <DIR>] [--game-dir <DIR>] [--verify] [--verify-only] [--verify-blobs] [--inspect] [--allow-torn-tail] [--json [--pretty]]\n\nWith --plan: offline PSO prewarm planner via factory-ios-sign (archive_compiled: false).\nWithout --plan: live Metal 4 MTL4Archive compilation over records.p2m + ShaderCache (reports archive_compiled and skipped unsupported entries honestly).\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
             "bundle-verify" => "usage: port-factory bundle-verify <PATH.app...> [--full] [--no-codesign] [--no-privacy-keys] [--no-symlinks] [--json [--pretty]]\n\nVerify macOS .app bundle structure, Contents/Resources/Game symlink integrity, optional full CodeResources SHA-256 hashes (--full), and codesign --verify --deep --strict (unless --no-codesign). Exits 4 on failure.\n"
             "ios-verify" => "usage: port-factory ios-verify <PATH.app> [--platform ios|ios-sim] [--allow-adhoc] [--no-symlinks] [--json [--pretty]]\n\nOffline structural verification of unpacked iOS .app bundles (exit 4 on failure; .ipa ZIP and codesign --verify are not run).\n"
             "bundles" => "usage: port-factory bundles [--dir <DIR>...] [--repo DIR] [--json [--pretty]]\n\nList packaged .app/.ipa bundles from --dir, or <repo>/out/{apps,ios} plus mounted external volumes under /Volumes.\n"
             "steam-scan" => "usage: port-factory steam-scan [--root <DIR>...] [--repo DIR] [--json [--pretty]]\n\nRead-only discovery of local Steam libraryfolders.vdf and appmanifest_*.acf files.\n"
-            "store" => "usage: port-factory store <OP> [ID] [--store steam|epic|all] [--steam-root <DIR>...] [--epic-dir <DIR>] [--loginusers <FILE>] [--appinfo <FILE>] [--user <U>] [--branch <B>] [--dir <D>] [--qr] [--validate] [--check-only] [--dry-run] [--force] [--limit N] [--offset N] [--json [--pretty]]\n\nManage local Steam/Epic storefront manifests, accounts, and DepotDownloader/legendary workflows.\nOperations: list-installed, list-owned, status, info, accounts, login, logout, switch-account, download, verify, update, uninstall, launch-args, dlc, install-tool.\n"
+            "store" => "usage: port-factory store <OP> [ID] [--store steam|epic|all] [--steam-root <DIR>...] [--epic-dir <DIR>] [--loginusers <FILE>] [--appinfo <FILE>] [--user <U>] [--steam-id <ID64>] [--branch <B>] [--dir <D>] [--qr] [--validate] [--check-only | --offline] [--dry-run] [--force] [--limit N] [--offset N] [--json [--pretty]]\n\nManage local Steam/Epic storefront manifests, accounts, and DepotDownloader/legendary workflows.\nOperations: list-installed, list-owned, status, info, accounts, login, logout, switch-account, download, verify, update, uninstall, launch-args, dlc, install-tool.\n`store login --store steam` authenticates via DepotDownloader (`--qr` or `--user <U>`) in an isolated depot-home. `store list-owned --store steam|all` reads local Steam userdata/manifests/DepotDownloader cache (`is_complete: false`, unverified ownership) and merges Epic (`legendary` or local `.item`).\n"
             "vdf-inspect" => "usage: port-factory vdf-inspect <FILE> [--format auto|vdf|acf|libraryfolders|binary|appinfo|epic-item] [--app-id <ID>...] [--json [--pretty]]\n\nRead-only parser for Valve text/binary VDF, Steam .acf, libraryfolders.vdf, appinfo.vdf, and Epic .item manifests.\n"
             "frame-report" => "usage: port-factory frame-report <FILE> [--baseline <FILE>] [--hitch-ms F] [--regression-pct F] [--top N] [--json [--pretty]]\n\nSummarize (and optionally diff against --baseline) a frame breakdown JSON or plain-text frame timing log.\n"
-            "boot-triage" => "usage: port-factory boot-triage --log-file <FILE> [--exit-code N] [--summary-only] [--json-out <FILE>] [--repo DIR] [--json [--pretty]]\n\nOffline boot log classification (live headless port-runner execution is not implemented here).\n"
+            "boot-triage" => "usage: port-factory boot-triage --log-file <FILE> [--exit-code N] [--summary-only] [--json-out <FILE>] [--repo DIR] [--json [--pretty]]\n       port-factory boot-triage (--pe <EXE> | --manifest <TOML> | --game-dir <DIR> --exe <EXE>) [--game-dir <DIR>] [--runner <BIN>] [--timeout <SECS>] [--max-frames <N>] [--aot-dir <DIR>] [--drive-c <DIR>] [--metal-validation] [--env KEY=VAL]... [--log-out <FILE>] [--json-out <FILE>] [--summary-only] [--repo DIR] [--json [--pretty]] [-- <game-args...>]\n\nClassify a boot log offline (`--log-file`) or launch `port-runner` headless with a bounded timeout and classify the captured output/logs.\n"
+            "cubin-audit" => "usage: port-factory cubin-audit <FILE_OR_DIR...> [--no-compile] [--nax auto|0|1|both] [--max-samples N] [--fail-on error|warn|info] [--json [--pretty]]\n\nScan .dll/.exe/.cubin/.fatbin/.ptx files for CUDA fatbin v1 (`0xBA55ED50`) and ELF cubin containers, report PTX vs SASS/ELF counts, SM archs, compression kinds, and graphics middleware PE FileVersion. Container/PTX inspection only; PTX-to-MSL and ML framegen translation are not performed here (`translated_ok: 0`).\n"
+            "launcher" => "usage: port-factory launcher [--port <PORT>] [--workspace <DIR>] [--no-open] [--max-requests <N>] [--repo <DIR>] [--json [--pretty]]\n\nStart a minimal loopback-only (`127.0.0.1`) read-only HTTP status/UI server exposing `/`, `/api/ping`, `/api/status`, `/api/state`, `/api/games`, `/api/bundles`, and `/api/doctor` (default port 7420). Mutating POST actions are not exposed here; use `port-factory` CLI commands directly. Aliases: ui, gui.\n"
+            "launcher-app" => "usage: port-factory launcher-app [--out <PATH.app>] [--sign <ID>] [--skip-runtime | --runtime-sdk <DIR> | --build-runtime-sdk] [--version <V>] [--build-number <N>] [--update-url <HTTPS>] [--no-ios] [--debug] [--dry-run] [--repo <DIR>] [--json [--pretty]]\n\nBuild, stage, and sign `ASPF.app` from `macos/ASPF` (SwiftPM) via `scripts/build_aspf_app.sh`. Reports honestly when a `Developer ID Application` certificate is absent and supports ad-hoc (`-`) or `Apple Development` signing.\n"
             "gpu-audit" => "usage: port-factory gpu-audit [TARGET...] [--cache <DIR>...] [--selection <FILE>...] [--precompile-index <DIR>...] [--trace <FILE>...] [--verify-files] [--platform macos|ios|ios-simulator] [--max-samples N] [--fail-on warn|error] [--json [--pretty]]\n\nOffline audit of Tier-1 shader caches, selection files, sealed precompiled.tsv indices, and D3D12 binary traces.\n"
             "estimate-storage" => "usage: port-factory estimate-storage <DIR> [--out <DIR>] [--profile none|lossless|high|compact|full|balanced] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--no-duplicates] [--max-candidates N] [--bink-savings-pct N] [--json [--pretty]]\n\nRead-only local payload size and savings estimator with optional destination free-space check via --out (df -kP).\n"
             "shader-formats" => "usage: port-factory shader-formats [--sync | --check] [--tsv <PATH>] [--repo DIR] [--json [--pretty]]\n\nList, verify (--check, exit 4 on drift), or sync (--sync) the canonical 15-format db/shader_formats.tsv catalog.\n"
@@ -510,7 +510,7 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  bundle-app <src> --out App.app [..]   Build, prune, AOT-prewarm, sign, and verify a macOS .app bundle")
     b.push_line("  steam-convert <src> --format app [..] Alias for bundle-app (macOS .app packaging)")
     b.push_line("  bundle-export <app> <dest> [--force]  Verify and stage-copy a .app bundle to a destination folder/SSD")
-    b.push_line("  ios-bundle <src> --plan [opts]        Offline iOS .app/.ipa planner with entitlements XML (--plan only)")
+    b.push_line("  ios-bundle <src> [--plan] [opts]      Plan or build/sign an iOS .app/.ipa bundle (zero-MAP_JIT)")
     b.push_line("  ios-devices                           List connected iOS devices via xcrun devicectl")
     b.push_line("  ios-identities                        List macOS Keychain code-signing identities")
     b.push_line("  ios-install <app> --device <id>       Validate, install, and optionally --launch an iOS .app bundle")
@@ -529,8 +529,9 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  store <op> [id] [--store S]           Manage local Steam/Epic discovery, accounts & tools")
     b.push_line("  vdf-inspect <file> [--format FMT]     Read-only VDF/ACF/libraryfolders/appinfo/Epic .item parser")
     b.push_line("  frame-report <file> [--baseline F]    Summarize or diff frame breakdown JSON / timing logs")
-    b.push_line("  boot-triage --log-file <file>         Classify an offline boot log file")
+    b.push_line("  boot-triage --log-file F | --pe EXE   Classify an offline boot log or run headless port-runner triage")
     b.push_line("  gpu-audit [target...]                 Offline shader-cache, selection, precompile-index & trace audit")
+    b.push_line("  cubin-audit <file_or_dir...>          Scan CUDA fatbin/ELF cubin containers & middleware versions")
     b.push_line("  graphics-audit <target...>            Unified shader, PSO, frame & optional boot-triage audit")
     b.push_line("  shader-audit <target...>              Scan DXIL/DXBC/records.aw2m for hazards & translation gaps")
     b.push_line("  pso-audit <target...>                 Audit records.p2m manifests for integrity & readiness")
@@ -554,6 +555,8 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  check-updates --manifest-file <f>     Compare CLI/Runtime SDK semver against a release manifest")
     b.push_line("  install-msc <pkg> [--dest <dir>]      Verify Apple signature & extract Metal Shader Converter .pkg")
     b.push_line("  bench [--mode aot|jit|interp] [opts]  Run guest x64 benchmark via port-runner & compare baseline")
+    b.push_line("  launcher [--port PORT] [--no-open]    Start loopback-only (127.0.0.1) read-only HTTP status/UI server")
+    b.push_line("  launcher-app [--out PATH.app]         Build, stage, and sign ASPF.app via scripts/build_aspf_app.sh")
     b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
     b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
     b.push_line("")
@@ -837,6 +840,7 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "frame-report" => parse_frame_report(rest, eoo, cmd_hints)?
         "boot-triage" => parse_boot_triage(rest, eoo, cmd_hints)?
         "gpu-audit" => parse_gpu_audit(rest, eoo, cmd_hints)?
+        "cubin-audit" => parse_cubin_audit(rest, eoo, cmd_hints)?
         "estimate-storage" => parse_estimate_storage(rest, eoo, cmd_hints)?
         "shader-formats" => parse_shader_formats(rest, eoo, cmd_hints)?
         "shader-inspect" => parse_shader_inspect(rest, eoo, cmd_hints)?
@@ -883,6 +887,8 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "install-msc" => parse_install_msc(rest, eoo, cmd_hints)?
         "optimize-assets" => parse_optimize_assets(rest, eoo, cmd_hints)?
         "bench" => parse_bench(rest, eoo, cmd_hints)?
+        "launcher" => parse_launcher(rest, eoo, cmd_hints)?
+        "launcher-app" => parse_launcher_app(rest, eoo, cmd_hints)?
         _ => {
             fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
         }
@@ -1947,14 +1953,6 @@ priv fn parse_bundle_plan(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
 
 priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints: ScanHints) -> Command fails { ParseError } {
     let saw_plan = false
-    for i in 0..rest.len() {
-        if is_flag_pos(i, eoo, rest[i]) && rest[i] == "--plan" {
-            saw_plan = true
-        }
-    }
-    if !saw_plan {
-        fail make_parse_err(hints, "ios-bundle: building, linking, and signing runnable iOS .app/.ipa bundles is not implemented (requires Xcode, codesign, and zip); pass --plan --game-dir <dir> --out-dir <dir> to emit required_shards.json and ios_shard_flags.txt, then build staticlibs with scripts/build_ios_staticlibs.sh and link via ios/PortHost")
-    }
     let source: Option<str> = .None
     let out_app: Option<str> = .None
     let plan_out_dir: Option<str> = .None
@@ -1978,22 +1976,47 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
     let extra_dlls: Vec<str> = []
     let extra_shards: Vec<str> = []
     let dll_shard_map: Option<str> = .None
+    let ios_staticlib: Option<str> = .None
+    let release = true
+    let device: Option<str> = .None
+    let runner_path: Option<str> = .None
+    let no_static_aot = false
+    let aot_max_funcs: u64 = 0u64
+    let shards_spec: Option<str> = .None
+    let force = false
+    let skip_verify = false
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
         if is_flag_pos(i, eoo, tok) {
             if tok == "--plan" {
-                // already checked
+                saw_plan = true
             } else if tok == "--allow-jit" || tok == "--allow-dynamic-jit" {
                 fail make_parse_err(hints, "ios-bundle: dynamic JIT / MAP_JIT is strictly forbidden on iOS (zero-MAP_JIT static AOT only)")
             } else if tok == "--require-static-aot" {
                 require_static_aot = true
+            } else if tok == "--no-static-aot" {
+                no_static_aot = true
             } else if tok == "--increased-memory-limit" {
                 increased_memory = true
             } else if tok == "--extended-virtual-addressing" {
                 extended_va = true
-            } else if tok == "--allow-adhoc-offline" {
+            } else if tok == "--memory-entitlements" {
+                increased_memory = true
+                extended_va = true
+            } else if tok == "--no-memory-entitlements" {
+                increased_memory = false
+                extended_va = false
+            } else if tok == "--allow-adhoc-offline" || tok == "--allow-adhoc" {
                 allow_adhoc_offline = true
+            } else if tok == "--release" {
+                release = true
+            } else if tok == "--debug" {
+                release = false
+            } else if tok == "--force" || tok == "-f" {
+                force = true
+            } else if tok == "--no-verify" {
+                skip_verify = true
             } else if tok == "--all-pes" {
                 all_pes = true
             } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
@@ -2002,6 +2025,18 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
                 set_once_opt(mut manifest_path, "--manifest", move v, hints)?
             } else if take_opt_val(rest, mut i, "--out-dir", "<dir>", hints)? is .Some(v) {
                 set_once_opt(mut plan_out_dir, "--out-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--ios-staticlib", "<file|dir>", hints)? is .Some(v) {
+                set_once_opt(mut ios_staticlib, "--ios-staticlib", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--shards-spec", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut shards_spec, "--shards-spec", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<bin>", hints)? is .Some(v) {
+                set_once_opt(mut runner_path, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--device", "<udid>", hints)? is .Some(v) {
+                set_once_opt(mut device, "--device", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--aot-max-funcs", "<n>", hints)? is .Some(v) {
+                aot_max_funcs = parse_u64_flag(v, "--aot-max-funcs", hints)?
+            } else if take_opt_val(rest, mut i, "--max-funcs", "<n>", hints)? is .Some(v) {
+                aot_max_funcs = parse_u64_flag(v, "--max-funcs", hints)?
             } else if take_opt_val(rest, mut i, "--shard-profile", "<domain|exact>", hints)? is .Some(v) {
                 if factory_bundle.PruneProfile.parse(v).is_none() {
                     fail make_parse_err(hints, "ios-bundle: invalid --shard-profile '$v' (expected domain or exact)")
@@ -2033,26 +2068,30 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
                 set_once_opt(mut sign_id, "--sign", move v, hints)?
             } else if take_opt_val(rest, mut i, "--team-id", "<team-id>", hints)? is .Some(v) {
                 set_once_opt(mut team_id, "--team-id", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--team", "<team-id>", hints)? is .Some(v) {
+                set_once_opt(mut team_id, "--team", move v, hints)?
             } else if take_opt_val(rest, mut i, "--provisioning-profile", "<file>", hints)? is .Some(v) {
                 set_once_opt(mut prov_profile, "--provisioning-profile", move v, hints)?
             } else if take_opt_val(rest, mut i, "--static-aot", "<file.aot.o>", hints)? is .Some(v) {
+                static_aot_objects.push(move v)
+            } else if take_opt_val(rest, mut i, "--extra-aot-obj", "<file.aot.o>", hints)? is .Some(v) {
                 static_aot_objects.push(move v)
             } else if take_opt_val(rest, mut i, "--profile", "<profile>", hints)? is .Some(v) {
                 set_once_opt(mut profile, "--profile", move v, hints)?
             } else if take_opt_val(rest, mut i, "--static-aot-modules", "<n>", hints)? is .Some(v) {
                 let _ = parse_u64_flag(v, "--static-aot-modules", hints)?
             } else {
-                fail make_parse_err(hints, "unknown flag '$tok' for ios-bundle --plan")
+                fail make_parse_err(hints, "unknown flag '$tok' for ios-bundle")
             }
         } else if source.is_none() {
             source = .Some(tok.clone())
         } else {
-            fail make_parse_err(hints, "unexpected argument '$tok' for ios-bundle --plan")
+            fail make_parse_err(hints, "unexpected argument '$tok' for ios-bundle")
         }
         i += 1
     }
     let .Some(src) = source else {
-        fail make_parse_err(hints, "usage: port-factory ios-bundle (<source> | --game-dir <dir>) --plan [--manifest <toml>] [--out-dir <dir>] [--out <path.app|.ipa>] [--target device|sim] [--title NAME] [--bundle-id ID]")
+        fail make_parse_err(hints, "usage: port-factory ios-bundle (<source> | --game-dir <dir>) [--plan] [--manifest <toml>] [--out-dir <dir>] [--out <path.app|.ipa>] [--target device|sim] [--title NAME] [--bundle-id ID]")
     }
     let src_base = base_file_name(src)
     let title_explicit = title.is_some()
@@ -2061,7 +2100,7 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
     let bid = (move bundle_id) ?? factory_bundle.build_bundle_identifier(.None, .None, disp)
     let en = exe_name ?? "PortHost"
     let output_ipa = default_ipa
-    let (out_dir, app_name): (str, str) = match out_app {
+    let (out_dir, app_name, raw_out_path): (str, str, str) = match out_app {
         .Some(op) => {
             let bn = base_file_name(op)
             let bn_lower = port_manifest.to_ascii_lower(bn)
@@ -2078,38 +2117,60 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
                 .Some(p) if !p.is_empty() => p.to_owned()
                 _ => "."
             }
-            (move dir, if stem.is_empty() { disp.clone() } else { move stem })
+            (move dir, if stem.is_empty() { disp.clone() } else { move stem }, op)
         }
-        .None => (plan_out_dir.clone() ?? "out/ios", disp.clone())
+        .None => {
+            let d = plan_out_dir.clone() ?? "out/ios"
+            let ext = if output_ipa { "ipa" } else { "app" }
+            let clean = factory_bundle.sanitize_app_name(disp)
+            let op = std.path.join(d, "$clean.$ext")
+            (move d, disp.clone(), move op)
+        }
     }
-    .IosBundlePlan {
-        args: IosBundlePlanArgs {
-            source: move src
-            output_dir: move out_dir
-            app_name: move app_name
-            bundle_id: move bid
-            executable_name: move en
-            platform_raw: move target
-            output_ipa
-            min_ios_version: min_os
-            sign_identity: sign_id
-            team_id
-            provisioning_profile: prov_profile
-            static_aot_objects
-            require_static_aot
-            increased_memory_limit: increased_memory
-            extended_virtual_addressing: extended_va
-            allow_adhoc_offline
-            storage_profile: profile
-            manifest_path
-            plan_out_dir
-            shard_profile
-            all_pes
-            extra_dlls
-            extra_shards
-            dll_shard_map
-            title_explicit
-            bundle_id_explicit
+    let plan_args = IosBundlePlanArgs {
+        source: move src
+        output_dir: move out_dir
+        app_name: move app_name
+        bundle_id: move bid
+        executable_name: move en
+        platform_raw: move target
+        output_ipa
+        min_ios_version: min_os
+        sign_identity: sign_id
+        team_id
+        provisioning_profile: prov_profile
+        static_aot_objects
+        require_static_aot
+        increased_memory_limit: increased_memory
+        extended_virtual_addressing: extended_va
+        allow_adhoc_offline
+        storage_profile: profile
+        manifest_path
+        plan_out_dir
+        shard_profile
+        all_pes
+        extra_dlls
+        extra_shards
+        dll_shard_map
+        title_explicit
+        bundle_id_explicit
+    }
+    if saw_plan {
+        return .IosBundlePlan { args: move plan_args }
+    }
+    .IosBundle {
+        args: IosBundleBuildArgs {
+            plan: move plan_args
+            out_path: move raw_out_path
+            ios_staticlib
+            release
+            device
+            runner_path
+            no_static_aot
+            aot_max_funcs
+            shards_spec
+            force
+            skip_verify
         }
     }
 }
@@ -2234,6 +2295,7 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
     let offset: u64 = 0
     let loginusers: Option<str> = .None
     let user: Option<str> = .None
+    let steam_id: Option<str> = .None
     let branch = "public"
     let dir: Option<str> = .None
     let qr = false
@@ -2276,6 +2338,8 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
                 set_once_opt(mut user, "--user", move v, hints)?
             } else if take_opt_val(rest, mut i, "-u", "<user>", hints)? is .Some(v) {
                 set_once_opt(mut user, "--user", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--steam-id", "<id64>", hints)? is .Some(v) {
+                set_once_opt(mut steam_id, "--steam-id", move v, hints)?
             } else if take_opt_val(rest, mut i, "--branch", "<branch>", hints)? is .Some(v) {
                 branch = move v
             } else if take_opt_val(rest, mut i, "-b", "<branch>", hints)? is .Some(v) {
@@ -2311,7 +2375,7 @@ priv fn parse_store(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command 
     .Store {
         args: StoreArgs {
             op: op.clone(), id, store, steam_roots, epic_dir, appinfo, limit, offset,
-            loginusers, user, branch, dir, qr, validate, check_only, dry_run, force,
+            loginusers, user, steam_id, branch, dir, qr, validate, check_only, dry_run, force,
             archive, sha256, version,
         }
     }
@@ -2384,39 +2448,84 @@ priv fn parse_frame_report(rest: [str], eoo: Option<u64>, hints: ScanHints) -> C
 }
 
 priv fn parse_boot_triage(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
-    let saw_log = false
-    let saw_live = false
-    for i in 0..rest.len() {
-        let tok = rest[i]
-        if is_flag_pos(i, eoo, tok) {
-            if tok == "--log-file" || tok.starts_with("--log-file=") {
-                saw_log = true
-            } else if tok == "--manifest" || tok == "--pe" || tok == "--exe" || tok == "--game-dir"
-                || tok == "--runner" || tok == "--timeout" || tok == "--timeout-secs" || tok == "--max-frames"
-            {
-                saw_live = true
-            }
-        }
-    }
-    if saw_live && !saw_log {
-        fail make_parse_err(hints, "boot-triage: live headless port-runner execution is not implemented in standalone port-factory; pass --log-file <file> for offline triage")
-    }
     let log_file: Option<str> = .None
     let exit_code: Option<i32> = .None
     let json_out: Option<str> = .None
+    let log_out: Option<str> = .None
     let summary_only = false
+    let manifest: Option<str> = .None
+    let pe: Option<str> = .None
+    let game_dir: Option<str> = .None
+    let exe: Option<str> = .None
+    let runner: Option<str> = .None
+    let aot_dir: Option<str> = .None
+    let drive_c: Option<str> = .None
+    let timeout_secs: f64 = DEFAULT_BOOT_TRIAGE_TIMEOUT_SECS
+    let max_frames: Option<u64> = .None
+    let metal_validation = false
+    let extra_env: Vec<(str, str)> = []
+    let game_args: Vec<str> = []
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
-        if is_flag_pos(i, eoo, tok) {
+        if eoo is .Some(pos) && i >= pos {
+            game_args.push(tok.clone())
+        } else if is_flag_pos(i, eoo, tok) {
             if tok == "--summary-only" {
                 summary_only = true
+            } else if tok == "--metal-validation" {
+                metal_validation = true
             } else if tok == "--boot-report" || tok == "--crash-json" || tok == "--signal" || tok == "--timed-out" {
                 fail make_parse_err(hints, "boot-triage $tok sidecar/signal input is not implemented in factory-report")
             } else if take_opt_val(rest, mut i, "--log-file", "<file>", hints)? is .Some(v) {
                 set_once_opt(mut log_file, "--log-file", move v, hints)?
             } else if take_opt_val(rest, mut i, "--json-out", "<file>", hints)? is .Some(v) {
                 set_once_opt(mut json_out, "--json-out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--log-out", "<file>", hints)? is .Some(v) {
+                set_once_opt(mut log_out, "--log-out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--pe", "<exe>", hints)? is .Some(v) {
+                set_once_opt(mut pe, "--pe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--exe", "<name>", hints)? is .Some(v) {
+                set_once_opt(mut exe, "--exe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runner", "<path>", hints)? is .Some(v) {
+                set_once_opt(mut runner, "--runner", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--aot-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut aot_dir, "--aot-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--drive-c", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut drive_c, "--drive-c", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--timeout", "<secs>", hints)? is .Some(v) {
+                let s = parse_f64_flag(v, "--timeout", hints)?
+                if s <= 0.0 || s > MAX_BOOT_TRIAGE_TIMEOUT_SECS {
+                    fail make_parse_err(hints, "boot-triage: --timeout must be in (0, ${MAX_BOOT_TRIAGE_TIMEOUT_SECS}]")
+                }
+                timeout_secs = s
+            } else if take_opt_val(rest, mut i, "--timeout-secs", "<secs>", hints)? is .Some(v) {
+                let s = parse_f64_flag(v, "--timeout-secs", hints)?
+                if s <= 0.0 || s > MAX_BOOT_TRIAGE_TIMEOUT_SECS {
+                    fail make_parse_err(hints, "boot-triage: --timeout-secs must be in (0, ${MAX_BOOT_TRIAGE_TIMEOUT_SECS}]")
+                }
+                timeout_secs = s
+            } else if take_opt_val(rest, mut i, "--max-frames", "<n>", hints)? is .Some(v) {
+                let n = parse_u64_flag(v, "--max-frames", hints)?
+                max_frames = if n > 0u64 { .Some(n) } else { .None }
+            } else if take_opt_val(rest, mut i, "--env", "<KEY=VAL>", hints)? is .Some(v) {
+                let .Ok(eq) = try v.find("=") else {
+                    fail make_parse_err(hints, "boot-triage: --env expects KEY=VAL, got '$v'")
+                }
+                let ek = v[0..eq].trim()
+                if ek.is_empty() {
+                    fail make_parse_err(hints, "boot-triage: --env key cannot be empty")
+                }
+                extra_env.push((move ek, v[(eq + 1u64)..v.len()].clone()))
+            } else if take_opt_val(rest, mut i, "--args", "<str>", hints)? is .Some(v) {
+                for part in v.split(" ") {
+                    let t = part.trim()
+                    if !t.is_empty() { game_args.push(move t) }
+                }
             } else if tok == "--exit-code" {
                 if i + 1 >= rest.len() {
                     fail make_parse_err(hints, "--exit-code requires <n>")
@@ -2435,7 +2544,7 @@ priv fn parse_boot_triage(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
             } else {
                 fail make_parse_err(hints, "unknown flag '$tok' for boot-triage")
             }
-        } else if log_file.is_none() {
+        } else if log_file.is_none() && pe.is_none() && manifest.is_none() {
             log_file = .Some(tok.clone())
         } else {
             fail make_parse_err(hints, "unexpected argument '$tok' for boot-triage")
@@ -2445,10 +2554,17 @@ priv fn parse_boot_triage(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
     if summary_only && hints.json {
         fail make_parse_err(hints, "boot-triage: --json and --summary-only cannot be combined")
     }
-    let .Some(lf) = log_file else {
-        fail make_parse_err(hints, "usage: port-factory boot-triage --log-file <file> [--exit-code N] [--summary-only] [--json-out FILE]")
+    let has_live = manifest.is_some() || pe.is_some() || exe.is_some()
+    if log_file.is_none() && !has_live {
+        fail make_parse_err(hints, "usage: port-factory boot-triage (--log-file <file> | --pe <exe> | --manifest <toml>) [--timeout SECS] [--exit-code N] [--summary-only] [--json-out FILE]")
     }
-    .BootTriage { log_file: move lf, exit_code, json_out }
+    .BootTriage {
+        args: BootTriageArgs {
+            log_file, exit_code, json_out, log_out, summary_only,
+            manifest, pe, game_dir, exe, runner, aot_dir, drive_c,
+            timeout_secs, max_frames, metal_validation, extra_env, game_args,
+        }
+    }
 }
 
 priv fn parse_gpu_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {

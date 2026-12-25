@@ -385,3 +385,30 @@ test "prune scans synthetic win32 source packages in priority order" {
         assert idx.export_owner.get_cloned_str(prune_pair_key("libprotobuf.dll", "ProtoInit")) == .Some("win32-t3-middleware-2")
     }
 }
+
+test "prune skipped_symlinks matches python os.walk for dir and PE symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pf-prune-sym-")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/note.txt", "hi")?
+        std.sys.write_text("$root/real.dll", "not-pe")?
+        // Directory symlinks (including a self-link and a control-char name) must be recorded.
+        std.sys.Fs.symlink(root, "$root/loop_self")?
+        std.sys.Fs.symlink("$root/sub", "$root/\x05")?
+        // PE-extension symlink must be recorded.
+        std.sys.Fs.symlink("$root/real.dll", "$root/link.dll")?
+        // Non-PE file symlink and dangling symlinks must NOT be recorded (matching plan_game_shards.py).
+        std.sys.Fs.symlink("$root/note.txt", "$root/link.txt")?
+        std.sys.Fs.symlink("$root/missing_target", "$root/dangling")?
+
+        let file_index: Map<str, str> = Map.new()
+        let pe_cands: Vec<str> = []
+        let skipped: Set<str> = Set.new()
+        collect_dir_files_no_symlinks(root, mut file_index, mut pe_cands, mut skipped)?
+        let got = port_manifest.sorted_set_items(skipped)
+        assert got == ["\x05", "link.dll", "loop_self"]
+        assert pe_cands == ["real.dll"]
+    }
+}

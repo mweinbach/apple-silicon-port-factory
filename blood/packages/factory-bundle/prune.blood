@@ -1296,10 +1296,17 @@ priv fn collect_dir_files_no_symlinks(
             }
             match kind {
                 .Symlink => {
+                    // Match Python `os.walk(..., followlinks=False)` which uses
+                    // `DirEntry.is_dir(follow_symlinks=True)`: record symlinked
+                    // directories (resolved via `Fs.resolve` because `Fs.stat`
+                    // is `lstat` in Blood) and symlinked PE-extension files,
+                    // while silently skipping dangling or non-PE file symlinks.
                     if is_pe_scan_ext(ent.name) || ent.kind == .Dir {
                         let _ = skipped_symlinks.insert(move rel)
-                    } else if (try std.sys.Fs.stat(full)) is .Ok(tst) && tst.kind == .Dir {
-                        let _ = skipped_symlinks.insert(move rel)
+                    } else if (try std.sys.Fs.resolve(full)) is .Ok(resolved) {
+                        if (try std.sys.Fs.lstat(resolved)) is .Ok(tst) && tst.kind == .Dir {
+                            let _ = skipped_symlinks.insert(move rel)
+                        }
                     }
                 }
                 .Dir => dirs.push(move rel)

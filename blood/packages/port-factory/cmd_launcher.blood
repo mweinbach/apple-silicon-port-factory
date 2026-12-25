@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `launcher-app` (build/stage/sign `ASPF.app` from `macos/ASPF` via
+/// `scripts/build_aspf_app.sh`) and `launcher` (minimal loopback-only
+/// `127.0.0.1` HTTP/1.1 status/UI server over `std.sys.Net`).
+///
+/// Mirrors `crates/port-factory/src/launcher.rs::build_launcher_app_bundle` and
+/// the core read-only status/UI routes of `run_launcher`. Mutating job-runner
+/// POST endpoints from the Rust development launcher are honestly omitted here
+/// (returning `405 Method Not Allowed`) so users invoke mutating actions
+/// explicitly via `port-factory` CLI subcommands.
+namespace port_factory
+
+priv const DEFAULT_LAUNCHER_PORT: u16 = 7420u16
+priv const LAUNCHER_MAX_REQUEST_BYTES: u64 = 65_536u64
+priv const LOOPBACK_IPV4_BITS: u32 = 0x7F00_0001u32
+
+// ---------------------------------------------------------------------------
+// launcher-app [--out PATH.app] [--sign ID] [--skip-runtime | --runtime-sdk DIR | --build-runtime-sdk]
+//              [--version V] [--build-number N] [--update-url HTTPS] [--no-ios] [--debug] [--dry-run]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct LauncherAppArgs {
+    out_path: Option<str> = .None
+    runtime_sdk: Option<str> = .None
+    skip_runtime: bool = false
+    build_runtime_sdk: bool = false
+    version: Option<str> = .None
+    build_number: Option<str> = .None
+    update_url: Option<str> = .None
+    sign_identity: Option<str> = .None
+    no_ios: bool = false
+    debug: bool = false
+    dry_run: bool = false
+}
+
+priv fn probe_macos_signing_certs() -> (bool, bool, u64) needs { std.sys.Process } {
+    let spec = factory_ios_sign.security_find_identity_command(true)
+    let .Ok(out) = try run_tool_status(spec.program, spec.args.view_of()) else {
+        return (false, false, 0u64)
+    }
+    if output_exit_code(out) != 0i32 {
+        return (false, false, 0u64)
+    }
+    let ids = factory_ios_sign.parse_find_identity_output(out.stdout)
+    let has_dev_id = false
+    let has_apple_dev = false
+    for id in ids {
+        if id.name.starts_with("Developer ID Application") {
+            has_dev_id = true
+        }
+        if id.name.starts_with("Apple Development") {
+            has_apple_dev = true
+        }
+    }
+    (has_dev_id, has_apple_dev, ids.len())
+}
+
+priv fn cmd_launcher_app(
+    opts: GlobalOptions,
+    a: LauncherAppArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    let root = require_repo_root(opts.repo)?
+    let script = std.path.join(root, "scripts/build_aspf_app.sh")
+    if !port_manifest.is_regular_file(script) {
+        fail usage_error("launcher-app requires a source checkout containing scripts/build_aspf_app.sh; use the prebuilt ASPF.app instead")
+    }
+    let pkg_manifest = std.path.join(root, "macos/ASPF/Package.swift")
+    if !port_manifest.is_regular_file(pkg_manifest) {
+        fail usage_error("launcher-app: macos/ASPF/Package.swift not found in '$root'")
+    }
+    let out_app = match a.out_path {
+        .Some(op) => resolve_or_norm(std.path.normalize(op))
+        .None => std.path.join(std.path.join(root, "out/apps"), "ASPF.app")
+    }
+    if !out_app.ends_with(".app") {
+        fail usage_error("launcher-app: --out must end with .app (got '$out_app')")
+    }
+    let (has_dev_id, has_apple_dev, cert_count) = probe_macos_signing_certs()
+    let sign_id = a.sign_identity.clone() ?? "-"
+    let warnings: Vec<str> = []
+    if !has_dev_id {
+        if sign_id == "-" {
+            warnings.push("no 'Developer ID Application' certificate installed in keychain; signing ad-hoc ('-') (pass --sign '<Apple Development>' for local development signing)")
+        } else if sign_id.starts_with("Developer ID") {
+            warnings.push("no 'Developer ID Application' certificate detected in keychain; codesign may fail for '$sign_id'")
+        } else {
+            warnings.push("no 'Developer ID Application' certificate detected in keychain; signing with '$sign_id' (notarized distribution requires Developer ID Application)")
+        }
+    }
+
+    let sargs: Vec<str> = [script.clone()]
+    if a.skip_runtime {
+        sargs.push("--skip-runtime")
+    } else if a.runtime_sdk is .Some(sdk_dir) {
+        sargs.push("--runtime-sdk")
+        sargs.push(resolve_or_norm(resolve_cli_read_path(sdk_dir)))
+    } else {
+        sargs.push("--build-runtime-sdk")
+    }
+    sargs.push("--out")
+    sargs.push(out_app.clone())
+    sargs.push("--sign")
+    sargs.push(sign_id.clone())
+    if a.version is .Some(v) {
+        sargs.push("--version")
+        sargs.push(v.clone())
+    }
+    if a.build_number is .Some(bn) {
+        sargs.push("--build-number")
+        sargs.push(bn.clone())
+    }
+    if a.update_url is .Some(u) {
+        sargs.push("--update-url")
+        sargs.push(u.clone())
+    }
+    if a.no_ios { sargs.push("--no-ios") }
+    if a.debug { sargs.push("--debug") }
+
+    if a.dry_run {
+        if opts.json {
+            let o = factory_json.JsonObj.with_capacity(8)
+            o.bool("executed", false)
+            o.str("output_path", out_app)
+            o.str("sign_identity", sign_id)
+            o.bool("developer_id_present", has_dev_id)
+            o.bool("apple_development_present", has_apple_dev)
+            o.u64("valid_identities_found", cert_count)
+            o.str_array("args", sargs)
+            o.str_array("warnings", warnings)
+            return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("launcher-app", o.build()), opts.pretty)
+        }
+        let b = std.text.Builder.new()
+        b.push_line("=== launcher-app (dry-run; macos/ASPF is a SwiftPM package built via scripts/build_aspf_app.sh) ===")
+        b.push_line("  Output       : $out_app")
+        b.push_line("  Sign         : $sign_id (developer_id=$has_dev_id, apple_development=$has_apple_dev)")
+        b.push_line("  Command      : /bin/bash ${std.text.join(sargs, " ")}")
+        for w in warnings { b.push_line("  [WARN] $w") }
+        return CliOutput.ok_text(b.finish())
+    }
+
+    let _ = run_tool_checked("/bin/bash", sargs.view_of(), "scripts/build_aspf_app.sh")?
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(7)
+        o.bool("executed", true)
+        o.str("output_path", out_app)
+        o.str("sign_identity", sign_id)
+        o.bool("developer_id_present", has_dev_id)
+        o.bool("apple_development_present", has_apple_dev)
+        o.u64("valid_identities_found", cert_count)
+        o.str_array("warnings", warnings)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("launcher-app", o.build()), opts.pretty)
+    }
+    let b = std.text.Builder.new()
+    b.push_line("Built native ASPF app: $out_app (sign=$sign_id)")
+    for w in warnings { b.push_line("  [WARN] $w") }
+    b.push_line("Open in Finder or run: open \"$out_app\"")
+    CliOutput.ok_text(b.finish())
+}
+
+// ---------------------------------------------------------------------------
+// launcher [--port PORT] [--workspace DIR] [--no-open] [--max-requests N]
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct LauncherArgs {
+    port: u16 = DEFAULT_LAUNCHER_PORT
+    workspace: Option<str> = .None
+    no_open: bool = false
+    max_requests: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+priv struct LauncherHttpRequest {
+    method: str
+    path: str
+    headers: Map<str, str>
+}
+
+@derive(Eq, Show)
+priv struct LauncherHttpResponse {
+    status: str
+    content_type: str
+    body: str
+}
+
+priv fn launcher_parse_http_request(raw: str) -> Option<LauncherHttpRequest> {
+    let lines = raw.split("\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].trim()
+    if first.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for tok in first.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { parts.push(move t) }
+    }
+    if parts.len() < 2u64 { return .None }
+    let method = parts[0].clone()
+    let target = parts[1]
+    let path: str = match (try target.find("?")) {
+        .Ok(qi) => target[0..qi].clone()
+        .Err(_) => target.clone()
+    }
+    let headers: Map<str, str> = Map.new()
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { break }
+        let .Ok(ci) = try line.find(":") else { continue }
+        let k = port_manifest.to_ascii_lower(line[0..ci].trim())
+        let v = line[(ci + 1u64)..line.len()].trim()
+        if (k == "host" || k == "origin") && headers.contains(k) {
+            return .None
+        }
+        headers.insert(move k, move v)
+    }
+    .Some(LauncherHttpRequest { method, path, headers })
+}
+
+priv fn launcher_same_origin(req: LauncherHttpRequest, port: u16) -> bool {
+    let .Some(host_v) = req.headers.get_view("host") else { return false }
+    let ok_host = host_v == "127.0.0.1:$port" || host_v == "localhost:$port"
+    if !ok_host { return false }
+    if req.method == "POST" {
+        return req.headers.get_view("origin") is .Some(ov) && ov == "http://$host_v"
+    }
+    true
+}
+
+priv fn launcher_format_http_response(resp: LauncherHttpResponse) -> str {
+    let body_bytes: [u8] = resp.body
+    "HTTP/1.1 ${resp.status}\r\nContent-Type: ${resp.content_type}\r\nContent-Length: ${body_bytes.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${resp.body}"
+}
+
+priv fn launcher_html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn launcher_index_html(workspace: Option<str>, port: u16) -> str {
+    let ws = launcher_html_escape(workspace ?? "(no repository root detected)")
+    let b = std.text.Builder.with_capacity(2048)
+    b.push_line("<!doctype html>")
+    b.push_line("<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Port Factory Launcher (Blood)</title>")
+    b.push_line("<style>body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;margin:2rem;line-height:1.45}h1,h2{color:#fff}pre{background:#1b1b1f;padding:1rem;border-radius:8px;overflow:auto;max-height:24rem}.note{color:#bbb;font-size:0.9rem}a{color:#7cc4ff}</style></head><body>")
+    b.push_line("<h1>Apple Silicon Port Factory &mdash; Local Status UI</h1>")
+    b.push_line("<p class=\"note\">Bound strictly to <code>127.0.0.1:$port</code> &middot; Workspace: <code>$ws</code></p>")
+    b.push_line("<p class=\"note\">Read-only Blood launcher server (routes: <a href=\"/api/status\">/api/status</a>, <a href=\"/api/games\">/api/games</a>, <a href=\"/api/bundles\">/api/bundles</a>, <a href=\"/api/doctor\">/api/doctor</a>, <a href=\"/api/state\">/api/state</a>). Mutating download/convert actions require invoking the <code>port-factory</code> CLI directly.</p>")
+    b.push_line("<h2>Status</h2><pre id=\"status\">Loading...</pre>")
+    b.push_line("<h2>Games</h2><pre id=\"games\">Loading...</pre>")
+    b.push_line("<h2>Bundles</h2><pre id=\"bundles\">Loading...</pre>")
+    b.push_line("<h2>Doctor</h2><pre id=\"doctor\">Loading...</pre>")
+    b.push_line("<script>async function load(id,u){try{const r=await fetch(u);document.getElementById(id).textContent=JSON.stringify(await r.json(),null,2);}catch(e){document.getElementById(id).textContent=String(e);}}load('status','/api/status');load('games','/api/games');load('bundles','/api/bundles');load('doctor','/api/doctor');</script>")
+    b.push_line("</body></html>")
+    b.finish()
+}
+
+priv fn launcher_games_json(
+    opts: GlobalOptions,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let compat: Vec<factory_catalogs.compatibility.CatalogRecord> = match (try load_compat_records_opt(opts.repo)) {
+        .Ok(r) => r
+        .Err(_) => []
+    }
+    let steam_e = build_steam_catalog_entry([], compat.view_of(), 0u64, .None)
+    let epic_e = build_epic_catalog_entry(.None, compat.view_of(), 0u64, .None)
+    let manifests: Vec<str> = []
+    if opts.repo is .Some(root) {
+        let gdir = std.path.join(root, "games")
+        if (try std.sys.Fs.list(gdir)) is .Ok(entries) {
+            for e in entries {
+                if e.kind is .Dir && !e.name.starts_with("_") && !e.name.starts_with(".") {
+                    let mp = std.path.join(std.path.join(gdir, e.name), "game.toml")
+                    if port_manifest.is_regular_file(mp) {
+                        manifests.push(e.name.clone())
+                    }
+                }
+            }
+            manifests.sort()
+        }
+    }
+    let rep = factory_json.StoreCatalogReport { stores: [move steam_e, move epic_e] }
+    let base: factory_json.JsonValue = match (try factory_json.parse_json(rep.to_json())) {
+        .Ok(v) => v
+        .Err(_) => factory_json.JsonObj.new().build()
+    }
+    let data = append_object_fields(base, [
+        member("game_manifests", string_array_val(manifests)),
+    ])
+    encode_envelope(factory_json.JsonEnvelope.ok("launcher-games", move data), false).trim()
+}
+
+priv fn launcher_route_request(
+    req: LauncherHttpRequest,
+    port: u16,
+    base_opts: GlobalOptions,
+    workspace: Option<str>,
+) -> LauncherHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !launcher_same_origin(req, port) {
+        return LauncherHttpResponse {
+            status: "403 Forbidden"
+            content_type: "application/json; charset=utf-8"
+            body: "{\"error\":\"invalid host or origin\"}"
+        }
+    }
+    let jopts = GlobalOptions {
+        json: true
+        pretty: false
+        repo: workspace.clone()
+        runtime_sdk: base_opts.runtime_sdk.clone()
+    }
+    if req.method == "POST" {
+        return LauncherHttpResponse {
+            status: "405 Method Not Allowed"
+            content_type: "application/json; charset=utf-8"
+            body: "{\"error\":\"mutating endpoints are not exposed in standalone Blood read-only launcher; use the port-factory CLI\"}"
+        }
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return LauncherHttpResponse {
+            status: "405 Method Not Allowed"
+            content_type: "application/json; charset=utf-8"
+            body: "{\"error\":\"method not allowed\"}"
+        }
+    }
+    let resp = match req.path {
+        "/" | "/index.html" => LauncherHttpResponse {
+            status: "200 OK"
+            content_type: "text/html; charset=utf-8"
+            body: launcher_index_html(workspace, port)
+        }
+        "/api/ping" => LauncherHttpResponse {
+            status: "200 OK"
+            content_type: "application/json; charset=utf-8"
+            body: "{\"ok\":true,\"service\":\"port-factory-ok\",\"implementation\":\"blood\",\"read_only\":true}"
+        }
+        "/api/status" => {
+            let out = finish_cmd("status", jopts, try cmd_status(jopts))
+            LauncherHttpResponse {
+                status: if out.exit_code == 0i32 { "200 OK" } else { "500 Internal Server Error" }
+                content_type: "application/json; charset=utf-8"
+                body: out.stdout.trim()
+            }
+        }
+        "/api/games" => LauncherHttpResponse {
+            status: "200 OK"
+            content_type: "application/json; charset=utf-8"
+            body: launcher_games_json(jopts)
+        }
+        "/api/bundles" => {
+            let out = finish_cmd("bundles", jopts, try cmd_bundles(jopts, []))
+            LauncherHttpResponse {
+                status: if out.exit_code == 0i32 { "200 OK" } else { "500 Internal Server Error" }
+                content_type: "application/json; charset=utf-8"
+                body: out.stdout.trim()
+            }
+        }
+        "/api/doctor" => {
+            if workspace.is_none() {
+                LauncherHttpResponse {
+                    status: "200 OK"
+                    content_type: "application/json; charset=utf-8"
+                    body: "{\"ok\":false,\"error\":\"repository root not found; pass --workspace or --repo\"}"
+                }
+            } else {
+                let out = finish_cmd("doctor", jopts, try cmd_doctor(jopts, false))
+                LauncherHttpResponse {
+                    status: "200 OK"
+                    content_type: "application/json; charset=utf-8"
+                    body: out.stdout.trim()
+                }
+            }
+        }
+        "/api/state" => {
+            let st_raw = finish_cmd("status", jopts, try cmd_status(jopts)).stdout.trim()
+            let gm_raw = launcher_games_json(jopts)
+            let bn_raw = finish_cmd("bundles", jopts, try cmd_bundles(jopts, [])).stdout.trim()
+            let o = factory_json.JsonObj.with_capacity(5)
+            o.bool("ok", true)
+            o.bool("read_only", true)
+            o.opt_str("workspace", workspace)
+            if (try factory_json.parse_json(st_raw)) is .Ok(sv) { o.val("status", move sv) }
+            if (try factory_json.parse_json(gm_raw)) is .Ok(gv) { o.val("games", move gv) }
+            if (try factory_json.parse_json(bn_raw)) is .Ok(bv) { o.val("bundles", move bv) }
+            LauncherHttpResponse {
+                status: "200 OK"
+                content_type: "application/json; charset=utf-8"
+                body: o.build().to_json()
+            }
+        }
+        _ => LauncherHttpResponse {
+            status: "404 Not Found"
+            content_type: "application/json; charset=utf-8"
+            body: "{\"error\":\"not found\"}"
+        }
+    }
+    if req.method == "HEAD" {
+        return LauncherHttpResponse { status: resp.status, content_type: resp.content_type, body: "" }
+    }
+    resp
+}
+
+priv fn launcher_read_request_bytes(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() < LAUNCHER_MAX_REQUEST_BYTES {
+        let want = LAUNCHER_MAX_REQUEST_BYTES - buf.len()
+        let chunk = if want < 4096u64 { want } else { 4096u64 }
+        let .Ok(n) = try std.sys.Net.recv_upto(fd, mut buf, chunk) else { break }
+        if n == 0u64 { break }
+        if (try buf.to_str()) is .Ok(s) {
+            if s.contains("\r\n\r\n") || s.contains("\n\n") {
+                return s
+            }
+        }
+    }
+    (try buf.to_str()).unwrap_or("")
+}
+
+priv fn launcher_bind(
+    opts: GlobalOptions,
+    a: LauncherArgs,
+) -> (std.os.Fd, u16, Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Net } fails { CmdError } {
+    let workspace: Option<str> = match a.workspace {
+        .Some(w) => .Some(resolve_or_norm(resolve_cli_read_path(w)))
+        .None => match (try find_repo_root(opts.repo)) {
+            .Ok(r) => r
+            .Err(_) => .None
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.from_bits(LOOPBACK_IPV4_BITS)
+        port: a.port
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        err => fail runtime_error("launcher: failed binding 127.0.0.1:${a.port}: ${err.kind}")
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail runtime_error("launcher: local_port failed: ${err.kind}")
+        }
+    }
+    (move listener, actual_port, workspace)
+}
+
+priv fn launcher_accept_loop(
+    listener: std.os.Fd,
+    actual_port: u16,
+    workspace: Option<str>,
+    opts: GlobalOptions,
+    a: LauncherArgs,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net } {
+    let url = "http://127.0.0.1:$actual_port/"
+    if !a.no_open {
+        let _ = (try run_tool_status("/usr/bin/open", [url])).is_ok()
+    }
+    let served: u64 = 0u64
+    while true {
+        if a.max_requests is .Some(lim) && served >= lim {
+            break
+        }
+        let .Ok(client) = try std.sys.Net.accept(listener) else { continue }
+        let raw = launcher_read_request_bytes(client)
+        let resp = match launcher_parse_http_request(raw) {
+            .Some(req) => launcher_route_request(req, actual_port, opts, workspace)
+            .None => LauncherHttpResponse {
+                status: "400 Bad Request"
+                content_type: "application/json; charset=utf-8"
+                body: "{\"error\":\"malformed HTTP request\"}"
+            }
+        }
+        let wire = launcher_format_http_response(resp)
+        let wire_bytes: [u8] = wire
+        let _ = (try std.sys.Net.send(client, wire_bytes)).is_ok()
+        let _ = (try std.sys.Net.shutdown_write(client)).is_ok()
+        std.sys.Net.close_quiet(move client)
+        served += 1u64
+    }
+    served
+}
+
+priv fn launcher_banner(actual_port: u16, workspace: Option<str>) -> str {
+    "Port Factory launcher (Blood, read-only) listening at http://127.0.0.1:$actual_port/ (workspace=${workspace ?? "(none)"})\n"
+}
+
+priv fn launcher_finish_output(opts: GlobalOptions, port: u16, served: u64, banner: str) -> CliOutput {
+    if opts.json {
+        let o = factory_json.JsonObj.with_capacity(5)
+        o.str("bind", "127.0.0.1")
+        o.u64("port", port.to_u64())
+        o.str("url", "http://127.0.0.1:$port/")
+        o.u64("requests_served", served)
+        o.bool("read_only", true)
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("launcher", o.build()), opts.pretty)
+    }
+    CliOutput.ok_text(banner)
+}
+
+priv fn cmd_launcher(
+    opts: GlobalOptions,
+    a: LauncherArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net } fails { CmdError } {
+    let (listener, port, workspace) = launcher_bind(opts, a)?
+    let banner = launcher_banner(port, workspace)
+    let served = launcher_accept_loop(listener, port, workspace, opts, a)
+    std.sys.Net.close_quiet(move listener)
+    launcher_finish_output(opts, port, served, banner)
+}
+
+priv fn cmd_launcher_interactive(
+    opts: GlobalOptions,
+    a: LauncherArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Stdio } fails { CmdError } {
+    let (listener, port, workspace) = launcher_bind(opts, a)?
+    if !opts.json {
+        let _ = write_stdout(launcher_banner(port, workspace))
+    }
+    let served = launcher_accept_loop(listener, port, workspace, opts, a)
+    std.sys.Net.close_quiet(move listener)
+    if opts.json {
+        launcher_finish_output(opts, port, served, "")
+    } else {
+        CliOutput.ok_text("")
+    }
+}
+
+priv fn parse_launcher(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let port: u16 = DEFAULT_LAUNCHER_PORT
+    let workspace: Option<str> = .None
+    let no_open = false
+    let max_requests: Option<u64> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--no-open" {
+                no_open = true
+            } else if take_opt_val(rest, mut i, "--port", "<port>", hints)? is .Some(v) {
+                let n = parse_u64_flag(v, "--port", hints)?
+                if n > 65_535u64 {
+                    fail make_parse_err(hints, "launcher: --port must be in 0..=65535")
+                }
+                port = n.to_u16()
+            } else if take_opt_val(rest, mut i, "-p", "<port>", hints)? is .Some(v) {
+                let n = parse_u64_flag(v, "-p", hints)?
+                if n > 65_535u64 {
+                    fail make_parse_err(hints, "launcher: -p must be in 0..=65535")
+                }
+                port = n.to_u16()
+            } else if take_opt_val(rest, mut i, "--workspace", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut workspace, "--workspace", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-w", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut workspace, "-w", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--max-requests", "<n>", hints)? is .Some(v) {
+                max_requests = .Some(parse_u64_flag(v, "--max-requests", hints)?)
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for launcher")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for launcher")
+        }
+        i += 1
+    }
+    .Launcher { args: LauncherArgs { port, workspace, no_open, max_requests } }
+}
+
+priv fn parse_launcher_app(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let out_path: Option<str> = .None
+    let runtime_sdk: Option<str> = .None
+    let skip_runtime = false
+    let build_runtime_sdk = false
+    let version: Option<str> = .None
+    let build_number: Option<str> = .None
+    let update_url: Option<str> = .None
+    let sign_identity: Option<str> = .None
+    let no_ios = false
+    let debug = false
+    let dry_run = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--skip-runtime" {
+                skip_runtime = true
+            } else if tok == "--build-runtime-sdk" {
+                build_runtime_sdk = true
+            } else if tok == "--no-ios" {
+                no_ios = true
+            } else if tok == "--debug" {
+                debug = true
+            } else if tok == "--dry-run" {
+                dry_run = true
+            } else if take_opt_val(rest, mut i, "--out", "<path.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<path.app>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "-o", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--runtime-sdk", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut runtime_sdk, "--runtime-sdk", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--version", "<semver>", hints)? is .Some(v) {
+                set_once_opt(mut version, "--version", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--build-number", "<n>", hints)? is .Some(v) {
+                set_once_opt(mut build_number, "--build-number", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--update-url", "<https>", hints)? is .Some(v) {
+                set_once_opt(mut update_url, "--update-url", move v, hints)?
+            } else if take_sign_identity(rest, mut i, "--sign", hints)? is .Some(v) {
+                set_once_opt(mut sign_identity, "--sign", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for launcher-app")
+            }
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for launcher-app")
+        }
+        i += 1
+    }
+    let modes: u64 = (if skip_runtime { 1u64 } else { 0u64 })
+        + (if build_runtime_sdk { 1u64 } else { 0u64 })
+        + (if runtime_sdk.is_some() { 1u64 } else { 0u64 })
+    if modes > 1u64 {
+        fail make_parse_err(hints, "launcher-app: choose at most one of --skip-runtime, --build-runtime-sdk, or --runtime-sdk")
+    }
+    .LauncherApp {
+        args: LauncherAppArgs {
+            out_path, runtime_sdk, skip_runtime, build_runtime_sdk,
+            version, build_number, update_url, sign_identity, no_ios, debug, dry_run,
+        }
+    }
+}

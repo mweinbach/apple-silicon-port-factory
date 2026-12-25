@@ -150,6 +150,7 @@ priv struct StoreArgs {
     offset: u64
     loginusers: Option<str> = .None
     user: Option<str> = .None
+    steam_id: Option<str> = .None
     branch: str = "public"
     dir: Option<str> = .None
     qr: bool = false
@@ -560,10 +561,7 @@ priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sy
     if a.op == "login" {
         let store = require_single_store("login", a.store, .None)?
         if store == "steam" {
-            if find_depot_downloader().is_none() {
-                fail usage_error("store login --store steam: DepotDownloader not found; run `port-factory steam-setup` or set PORT_DEPOT_DOWNLOADER")
-            }
-            fail usage_error("store login --store steam: DepotDownloader authenticates per invocation (no standalone login verb); pass --qr or --user <name> to `port-factory steam-download` / `steam-update`")
+            return cmd_store_login_steam(opts, a)?
         }
         let .Some(bin) = find_legendary() else {
             fail usage_error("store login --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
@@ -583,24 +581,7 @@ priv fn cmd_store(opts: GlobalOptions, a: StoreArgs) -> CliOutput needs { std.sy
     }
 
     if a.op == "list-owned" {
-        let store = port_manifest.to_ascii_lower(a.store ?? "all")
-        if store == "epic" {
-            let .Some(bin) = find_legendary() else {
-                fail usage_error("store list-owned --store epic: legendary not found; run `port-factory store install-tool legendary` or set PORT_LEGENDARY")
-            }
-            let out = run_tool_checked(bin, ["list", "--json"], "store list-owned")?
-            let raw = out.stdout
-            if opts.json {
-                let val = parse_report_json_val(raw)?
-                let d = factory_json.JsonObj.with_capacity(3)
-                d.str("store", "epic")
-                d.str("source", "legendary")
-                d.val("games", move val)
-                return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("store", d.build()), opts.pretty)
-            }
-            return CliOutput.ok_text(raw)
-        }
-        fail usage_error("store list-owned --store $store: requires an authenticated Steam session/API key (not exposed offline); use `store list-installed` or `steam-scan` for local manifests")
+        return cmd_store_list_owned(opts, a)?
     }
 
     if a.op == "download" || a.op == "verify" || a.op == "update" {

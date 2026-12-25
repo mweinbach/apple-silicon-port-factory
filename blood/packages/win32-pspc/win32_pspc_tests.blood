@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `win32_pspc` (all 17 `PsPcSdk.dll` signed-out hooks, error
+/// code parity with `crates/win32-rt/src/middleware/pspc.rs`, unaligned Win64
+/// buffers, callback slot reuse, sign-in dialog header validation & lifecycle,
+/// generation-guarded completion, reversible init/terminate, and destroy).
+namespace win32_pspc
+
+priv fn alloc_page() -> (u64, u64) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let ps = port_guest_mem.page_size()
+    let len = if ps == 0u64 { 4096u64 } else { ps }
+    let va = port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)?
+    (va, len)
+}
+
+priv fn as_i32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn fill_valid_signin_params(params: u64) needs { port_guest_mem.GuestMemSys } {
+    for off in 0u64..SIGNIN_PARAM_TOTAL_SIZE {
+        port_guest_mem.GuestMemSys.wr_u8(params + off, 0u8)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(params, SIGNIN_PARAM_HEADER_SIZE)
+    let tag = wrap_sub_u32((params & 0xFFFF_FFFFu64).to_u32(), SIGNIN_PARAM_TAG_OFFSET)
+    port_guest_mem.GuestMemSys.wr_u32(params + 0x34u64, tag)
+    port_guest_mem.GuestMemSys.wr_u32(params + 0x38u64, SIGNIN_PARAM_TOTAL_SIZE.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(params + 0x3Cu64, 0xFFFF_FFFFu32)
+}
+
+test "win32_pspc error constants match exact SCE hex values" {
+    assert SCE_OK == 0i32
+    assert SDK_INVALID_ARGUMENT.cast_unsigned() == 0x8A80_0104u32
+    assert SDK_FAILED.cast_unsigned() == 0x8A80_0106u32
+    assert SDK_UNAVAILABLE.cast_unsigned() == 0x8A80_010Eu32
+    assert NP_NOT_INITIALIZED.cast_unsigned() == 0x8055_0002u32
+    assert NP_INVALID_ARGUMENT.cast_unsigned() == 0x8055_0003u32
+    assert NP_NO_USER.cast_unsigned() == 0x8055_0007u32
+    assert NP_ALREADY_REGISTERED.cast_unsigned() == 0x8055_0008u32
+    assert NP_NOT_REGISTERED.cast_unsigned() == 0x8055_0009u32
+    assert NP_INVALID_ID.cast_unsigned() == 0x8055_0015u32
+    assert NP_CALLBACK_LIMIT.cast_unsigned() == 0x8055_001Du32
+    assert USER_SERVICE_NOT_INITIALIZED.cast_unsigned() == 0x8096_0001u32
+    assert USER_SERVICE_INVALID_ARGUMENT.cast_unsigned() == 0x8096_0005u32
+    assert USER_SERVICE_NO_LAST_USER.cast_unsigned() == 0x8096_A802u32
+    assert DIALOG_ALREADY_INITIALIZED.cast_unsigned() == 0x80B8_0002u32
+    assert SIGNIN_NOT_INITIALIZED.cast_unsigned() == 0x80B8_0003u32
+    assert SIGNIN_ALREADY_INITIALIZED.cast_unsigned() == 0x80B8_0004u32
+    assert SIGNIN_NO_RESULT.cast_unsigned() == 0x80B8_0005u32
+    assert DIALOG_INVALID_PARAMS.cast_unsigned() == 0x80B8_000Au32
+    assert DIALOG_ALREADY_OPEN.cast_unsigned() == 0x80B8_000Bu32
+    assert DIALOG_NULL.cast_unsigned() == 0x80B8_000Du32
+}
+
+test "win32_pspc catalog registers only the 17 supported hooks and rejects invalid bands" {
+    assert PSPC_EXPORT_COUNT == 17u64
+    assert EXPORT_COUNT == 17u64
+    assert DISPATCH_BASE == 0xFFFF_5053_5000_0000u64
+    assert DISPATCH_END == DISPATCH_BASE + 17u64 * 16u64
+    assert DLL_NAME == "pspcsdk.dll"
+
+    let seen: Set<str> = Set.new()
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    assert reg.builtin_count() == 17u64
+
+    for i in 0u64..PSPC_EXPORT_COUNT {
+        let name = PSPC_EXPORT_NAMES[i]
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i.to_u32())
+        assert export_name_by_id(i.to_u32()) == .Some(name.clone())
+        let .Some(va) = export_va_by_id(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(va) == .Some(i.to_u32())
+        assert reg.resolve_name(DLL_NAME, name)? == .FnPtr(va)
+    }
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_by_name("sceNpAuthGetAuthorizationCodeV3").is_none()
+    assert export_id_by_name("sceNpTrophy2CreateContext").is_none()
+    assert export_name_by_id(17u32).is_none()
+
+    let reg2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg2, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg2, 0x1000u64, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg2, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+    assert reg2.builtin_count() == 0u64
+}
+
+test "win32_pspc signed-out lifecycle is reversible and never fabricates an account" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, len) = alloc_page()?
+        defer { let _ = (try port_guest_mem.vm_free(page, len)).is_ok() }
+
+        let st = PspcState.new()
+        defer st.destroy()
+        assert !st.is_initialized()
+        assert !st.is_destroyed()
+
+        // Deliberately unaligned option header, output buffer, and sign-in request.
+        let header = page + 1u64
+        let out = page + 64u64
+        let user = out + 1u64
+        let title = page + 256u64
+        let params = page + 513u64
+        for off in 0u64..32u64 {
+            port_guest_mem.GuestMemSys.wr_u8(header + off, 0u8)
+        }
+        for off in 0u64..96u64 {
+            port_guest_mem.GuestMemSys.wr_u8(out + off, 0x5Au8)
+        }
+        for off in 0u64..64u64 {
+            port_guest_mem.GuestMemSys.wr_u8(title + off, 0u8)
+        }
+
+        // Pre-init checks (including exact null-vs-session ordering).
+        assert sce_np_check_callback(st) == NP_NOT_INITIALIZED
+        assert sce_pspc_terminate(mut st) == SDK_FAILED
+        assert sce_common_dialog_initialize(mut st) == SDK_FAILED
+        assert sce_np_get_state(st, -1i32, 0u64) == NP_NOT_INITIALIZED
+        assert sce_user_service_load_last_sign_in_user(st, 0u64) == USER_SERVICE_INVALID_ARGUMENT
+        assert sce_user_service_load_last_sign_in_user(st, user) == USER_SERVICE_NOT_INITIALIZED
+        assert sce_pspc_set_device_data_collection_setting(mut st, 0i32) == SDK_FAILED
+        assert sce_pspc_set_device_data_collection_setting(mut st, 2i32) == SDK_INVALID_ARGUMENT
+        assert sce_signin_dialog_initialize(mut st) == SIGNIN_NOT_INITIALIZED
+        assert sce_signin_dialog_open(mut st, 0u64) == DIALOG_NULL
+        assert sce_signin_dialog_get_status(st) == 0i32
+
+        // Options header validation.
+        assert sce_pspc_initialize_internal(mut st, 0u64, title) == SDK_INVALID_ARGUMENT
+        assert sce_pspc_initialize_internal(mut st, header, 0u64) == SDK_INVALID_ARGUMENT
+        port_guest_mem.GuestMemSys.wr_u32(header + 8u64, 1u32)
+        assert sce_pspc_initialize_internal(mut st, header, title) == SDK_INVALID_ARGUMENT
+        port_guest_mem.GuestMemSys.wr_u32(header + 8u64, 0u32)
+
+        // Initialize via dispatch_by_name and confirm double-init fails.
+        assert as_i32(dispatch_by_name(mut st, "scePsPcInitializeInternal", header, title, 0, 0, 0) ?? 99u64) == 0i32
+        assert st.is_initialized()
+        assert sce_pspc_initialize_internal(mut st, header, title) == SDK_FAILED
+
+        // Common dialog + collection setting.
+        assert as_i32(dispatch_by_name(mut st, "sceCommonDialogInitialize", 0, 0, 0, 0, 0) ?? 99u64) == 0i32
+        assert st.common_dialog_initialized()
+        assert sce_common_dialog_initialize(mut st) == DIALOG_ALREADY_INITIALIZED
+        assert sce_pspc_set_device_data_collection_setting(mut st, 0i32) == 0i32
+        assert sce_pspc_set_device_data_collection_setting(mut st, 1i32) == 0i32
+        assert sce_pspc_set_device_data_collection_setting(mut st, 2i32) == SDK_INVALID_ARGUMENT
+        assert st.collection_setting() == .Some(1i32)
+
+        // NP state callbacks: 8 slots, duplicate/limit/invalid-id/reuse.
+        assert sce_np_register_state_callback_a(mut st, 0u64, 0u64) == NP_INVALID_ARGUMENT
+        for i in 1u64..=8u64 {
+            assert sce_np_register_state_callback_a(mut st, i, 100u64 + i) == i.to_i32()
+        }
+        assert st.callback_count() == 8u64
+        assert sce_np_register_state_callback_a(mut st, 1u64, 0u64) == NP_ALREADY_REGISTERED
+        assert sce_np_register_state_callback_a(mut st, 9u64, 0u64) == NP_CALLBACK_LIMIT
+        assert sce_np_unregister_state_callback_a(mut st, -1i32) == NP_INVALID_ID
+        assert sce_np_unregister_state_callback_a(mut st, 0i32) == NP_INVALID_ID
+        assert sce_np_unregister_state_callback_a(mut st, 9i32) == NP_INVALID_ID
+        assert sce_np_unregister_state_callback_a(mut st, 3i32) == 0i32
+        assert sce_np_unregister_state_callback_a(mut st, 3i32) == NP_NOT_REGISTERED
+        assert sce_np_register_state_callback_a(mut st, 9u64, 0u64) == 3i32
+
+        // CheckCallback / GetState / LoadLastSignInUser never fabricate users or write out buffer.
+        assert sce_np_check_callback(st) == 0i32
+        assert sce_np_get_state(st, 0i32, 0u64) == NP_INVALID_ARGUMENT
+        assert sce_np_get_state(st, -1i32, user) == NP_INVALID_ARGUMENT
+        assert sce_np_get_state(st, 0i32, user) == NP_NO_USER
+        assert sce_user_service_load_last_sign_in_user(st, user) == USER_SERVICE_NO_LAST_USER
+
+        // Sign-in dialog validation & headless open -> SDK_UNAVAILABLE.
+        assert sce_signin_dialog_update_status(st) == 0i32
+        assert sce_signin_dialog_initialize(mut st) == 0i32
+        assert sce_signin_dialog_initialize(mut st) == SIGNIN_ALREADY_INITIALIZED
+        assert sce_signin_dialog_open(mut st, 0u64) == DIALOG_NULL
+        assert sce_signin_dialog_open(mut st, out) == DIALOG_INVALID_PARAMS
+        fill_valid_signin_params(params)
+        // Non-zero reserved byte must be rejected.
+        port_guest_mem.GuestMemSys.wr_u8(params + 0x20u64, 1u8)
+        assert open_signin_dialog(mut st, params, false) == DIALOG_INVALID_PARAMS
+        port_guest_mem.GuestMemSys.wr_u8(params + 0x20u64, 0u8)
+        assert open_signin_dialog(mut st, params, false) == SDK_UNAVAILABLE
+        assert sce_signin_dialog_update_status(st) == 1i32
+        assert sce_common_dialog_is_used(st) == 0i32
+        assert sce_signin_dialog_get_result(st, user) == SIGNIN_NO_RESULT
+        for off in 0u64..96u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(out + off) == 0x5Au8
+        }
+
+        // Windowed open -> Running (2), duplicate open -> DIALOG_ALREADY_OPEN, finish -> Finished (3).
+        st.set_has_window(true)
+        assert as_i32(dispatch_va(mut st, DISPATCH_BASE + 12u64 * 16u64, params, 0, 0, 0, 0) ?? 99u64) == 0i32
+        assert sce_common_dialog_is_used(st) == 1i32
+        assert sce_signin_dialog_get_status(st) == 2i32
+        assert sce_signin_dialog_open(mut st, params) == DIALOG_ALREADY_OPEN
+        assert sce_signin_dialog_get_result(st, user) == SIGNIN_NO_RESULT
+        let .Some(gen1) = st.take_pending_signin_alert() else {
+            assert false
+            return
+        }
+        assert st.take_pending_signin_alert().is_none()
+        assert !st.complete_signin_dialog(gen1 + 99u64)
+        assert st.complete_signin_dialog(gen1)
+        assert sce_signin_dialog_update_status(st) == 3i32
+        assert sce_signin_dialog_get_result(st, user) == 0i32
+        assert port_guest_mem.GuestMemSys.rd_u32(user).cast_signed() == SDK_UNAVAILABLE
+        assert port_guest_mem.GuestMemSys.rd_u32(user + 4u64) == 0xFFFF_FFFFu32
+        for off in 9u64..33u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(out + off) == 0u8
+        }
+        assert port_guest_mem.GuestMemSys.rd_u8(out) == 0x5Au8
+        assert port_guest_mem.GuestMemSys.rd_u8(out + 33u64) == 0x5Au8
+
+        // Terminate dialog & session, then confirm clean re-initialization.
+        assert sce_signin_dialog_terminate(mut st) == 0i32
+        assert sce_signin_dialog_terminate(mut st) == SIGNIN_NOT_INITIALIZED
+        assert sce_pspc_terminate(mut st) == 0i32
+        assert sce_np_check_callback(st) == NP_NOT_INITIALIZED
+        assert sce_pspc_initialize_internal(mut st, header, title) == 0i32
+        assert sce_common_dialog_initialize(mut st) == 0i32
+        assert sce_np_register_state_callback_a(mut st, 1u64, 0u64) == 1i32
+        assert st.collection_setting().is_none()
+        assert sce_pspc_terminate(mut st) == 0i32
+
+        // Hook API call counter and opt-in tracing.
+        let name_va = page + 1024u64
+        let api_bytes: [u8] = b"sceNpGetState\x00"
+        port_guest_mem.GuestMemSys.write_from(name_va, api_bytes, api_bytes.len())
+        sce_pspc_hook_api_call(mut st, name_va)
+        assert st.hook_call_count() == 1u64
+        assert st.last_hooked_api() == ""
+        st.set_trace_hooks(true)
+        assert (dispatch_by_name(mut st, "scePsPcHookApiCall", name_va, 0, 0, 0, 0) ?? 1u64) == 0u64
+        assert st.hook_call_count() == 2u64
+        assert st.last_hooked_api() == "sceNpGetState"
+
+        // Idempotent destroy blocks further initialization.
+        st.destroy()
+        st.destroy()
+        assert st.is_destroyed()
+        assert sce_pspc_initialize_internal(mut st, header, title) == SDK_FAILED
+    }
+}
