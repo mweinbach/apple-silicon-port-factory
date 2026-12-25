@@ -1,0 +1,960 @@
+/// Compact, lock-free `AotCodeTable` backed directly by `ProbeTab` (zero duplicate
+/// `Map<u64, AotBlockEntry>` for clean blocks).
+///
+/// Only non-clean/fallback entries (`overrides`) and revivably killed entries
+/// (`killed`) live in `Map`s; clean blocks reside strictly inside the immutable
+/// `PROT_RW` `ProbeTab` (`active_tab`, or `backing_tab` while `defer_publish` is
+/// active) plus tiny dense metadata side arrays:
+/// - `enter_addrs`: deduplicated per-module `PinnedStubBank.enter()` VAs indexed by
+///   `ProbeTab` metadata `bits 53..62` (with `enter_extras` overflow map only beyond
+///   `1,022` distinct `enter_addr`s).
+/// - `host_words`: lazy `Vec<u8>` (aligned to `ProbeTab` slot `0..cap`, in 4-byte
+///   ARM64 words; `0` = unknown/0, `255` = exact `host_bytes_extra` lookup). Stays
+///   empty (`0 B`) when all blocks have `host_bytes == 0` (e.g. static AOT).
+/// - `cold_tails`: lazy 12-byte `{ slot, cold_delta, cold_bytes }` records for blocks
+///   with split cold tails (`cold_extra` only when `cold_addr - host_addr` overflows
+///   `i32`). Stays empty (`0 B`) when no block has a split cold tail.
+/// - `staged_clean`: transient 24-byte `{ rip, host_addr, meta }` vector populated
+///   only during `defer_publish` (or transient OOM) and immediately freed on `publish()`.
+/// - `fast_thunks`: pinned static PIC `APFT` entries inserted into `ProbeTab` first
+///   (or in-place when unpublished with `readers == 0`) with
+///   `PROBE_META_FLAG_PINNED | PROBE_META_FLAG_FAST_THUNK` so `AOT_PROBE` reloads
+///   them into `jit_table` after FIFO eviction without a host-call bounce.
+namespace x86_jit_exec
+
+/// One precompiled read-only AOT block entry stored in a shared `AotCodeTable`.
+/// Backing ARM64 executable pages stay owned by the caller (`LoadedAot` or signed
+/// static `libaot_*.dylib`) and must remain RX until `AotCodeTable.clear()` runs.
+///
+/// `guest_bytes` records the block's exact x86-64 guest byte length when known
+/// (`0` falls back to the conservative upper bound `insn_count * 15` during
+/// `AotCodeTable.invalidate_range`). `enter_addr` supplies the optional
+/// `PinnedStubBank.enter()` VA for pinned AOT blocks (`0` falls back to the
+/// enclosing `AotCodeTable.enter_addr()` or the runner's `PinnedStubBank`).
+/// `host_bytes` supplies the emitted ARM64 byte length (`0` uses nearest-block
+/// fallback during cold-path hardware-fault PC reverse lookup).
+@derive(Copy, Eq, Hash, Show)
+pub struct AotBlockEntry {
+    pub host_addr: u64
+    pub chain_addr: u64
+    pub insn_count: u32
+    pub guest_bytes: u32 = 0u32
+    pub static_host_call: bool = false
+    pub unguarded_ind_call: bool = false
+    pub is_pinned: bool = false
+    pub enter_addr: u64 = 0u64
+    pub host_bytes: u32 = 0u32
+    /// Byte length of the block's split cold tail (`0` when contiguous).
+    pub cold_bytes: u32 = 0u32
+    /// Host VA of the block's split cold tail (`0` when contiguous).
+    pub cold_addr: u64 = 0u64
+}
+
+priv const AOT_HOST_WORDS_OVERFLOW: u8 = 255u8
+priv const AOT_RANGE_MERGE_GAP: u64 = 4096u64
+priv const AOT_BLOOM_MIN_WORDS: u64 = 64u64
+priv const AOT_BLOOM_MAX_WORDS: u64 = 131_072u64
+priv const AOT_BLOOM_HASH2_MUL: u64 = 0xBF58_476D_1CE4_E5B9u64
+
+@derive(Copy, Eq)
+priv struct AotEnterSlot {
+    addr: u64
+    count: u64
+    pinned_count: u64
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct AotColdTail {
+    slot: u32
+    cold_delta: i32
+    cold_bytes: u32
+}
+
+@repr(C)
+@derive(Copy, Eq)
+priv struct AotStagedClean {
+    rip: u64
+    host_addr: u64
+    meta: u64
+}
+
+/// Immutable, pure-Blood (no `GuestMemSys`) range + 2-hash Bloom filter shared
+/// across all `JitExecState` threads via `std.sync.Shared<AotFilter>` so
+/// `FastBlockCache.run_burst_with`'s pure predicate stops immediately when guest
+/// execution lands on an AOT-compiled block.
+priv struct AotFilter {
+    /// Sorted, disjoint, inclusive `[lo, hi]` guest-VA spans covering live AOT blocks.
+    ranges: Vec<(u64, u64)>
+    min_rip: u64
+    max_rip: u64
+    bloom: Vec<u64>
+    bloom_word_mask: u64
+    bloom_shift: u32
+}
+
+priv fn aot_ranges_contains_va(ranges: [(u64, u64)], va: u64) -> bool {
+    let n = ranges.len()
+    if n == 0u64 {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = ranges[mid]
+        if va < r.0 {
+            hi = mid
+        } else if va > r.1 {
+            lo = mid + 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn aot_ranges_overlap_span(ranges: [(u64, u64)], base: u64, len: u64) -> bool {
+    if len == 0u64 || ranges.is_empty() {
+        return false
+    }
+    let last_off = len - 1u64
+    let wraps = base > std.u64.MAX - last_off
+    for r in ranges {
+        if wraps {
+            let hi_rem = std.u64.wrapping_add(base, last_off)
+            if r.1 >= base || r.0 <= hi_rem {
+                return true
+            }
+        } else {
+            let end_incl = base + last_off
+            if r.0 <= end_incl && base <= r.1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn aot_filter_check(f: AotFilter, va: u64) -> bool {
+    if va == 0u64 || f.ranges.is_empty() || va < f.min_rip || va > f.max_rip {
+        return false
+    }
+    if !aot_ranges_contains_va(f.ranges.view_of(), va) {
+        return false
+    }
+    if f.bloom.is_empty() {
+        return true
+    }
+    let h1 = std.u64.wrapping_mul(va, PROBE_TAB_FIB_MULT) >> f.bloom_shift
+    let w1 = (h1 >> 6u32) & f.bloom_word_mask
+    if (f.bloom[w1] & (1u64 << (h1 & 63u64))) == 0u64 {
+        return false
+    }
+    let h2 = std.u64.wrapping_mul(va, AOT_BLOOM_HASH2_MUL) >> f.bloom_shift
+    let w2 = (h2 >> 6u32) & f.bloom_word_mask
+    (f.bloom[w2] & (1u64 << (h2 & 63u64))) != 0u64
+}
+
+@overflow(wrap)
+priv fn aot_bloom_insert(mut bloom: Vec<u64>, word_mask: u64, shift: u32, va: u64) {
+    let h1 = std.u64.wrapping_mul(va, PROBE_TAB_FIB_MULT) >> shift
+    let w1 = (h1 >> 6u32) & word_mask
+    bloom[w1] |= 1u64 << (h1 & 63u64)
+    let h2 = std.u64.wrapping_mul(va, AOT_BLOOM_HASH2_MUL) >> shift
+    let w2 = (h2 >> 6u32) & word_mask
+    bloom[w2] |= 1u64 << (h2 & 63u64)
+}
+
+priv fn aot_bloom_shape(count: u64) -> (u64, u32) {
+    let want = if count / 32u64 < AOT_BLOOM_MIN_WORDS {
+        AOT_BLOOM_MIN_WORDS
+    } else if count / 32u64 > AOT_BLOOM_MAX_WORDS {
+        AOT_BLOOM_MAX_WORDS
+    } else {
+        count / 32u64
+    }
+    let words: u64 = AOT_BLOOM_MIN_WORDS
+    let log2_w: u32 = 6u32
+    while words < want && words < AOT_BLOOM_MAX_WORDS {
+        words <<= 1u32
+        log2_w += 1u32
+    }
+    let shift = 64u32 - (log2_w + 6u32)
+    (words, shift)
+}
+
+priv fn aot_coalesce_ranges(mut raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    if raw.is_empty() {
+        return []
+    }
+    raw.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else if a.1 < b.1 {
+            .Less
+        } else if a.1 > b.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let cur = raw[0u64]
+    let n = raw.len()
+    for i in 1u64..n {
+        let nxt = raw[i]
+        let limit = std.u64.saturating_add(cur.1, AOT_RANGE_MERGE_GAP)
+        if nxt.0 <= limit {
+            if nxt.1 > cur.1 {
+                cur = (cur.0, nxt.1)
+            }
+        } else {
+            out.push(cur)
+            cur = nxt
+        }
+    }
+    out.push(cur)
+    out
+}
+
+priv fn aot_append_raw_span(mut raw: Vec<(u64, u64)>, rip: u64, span: u64) {
+    if rip == 0u64 || span == 0u64 {
+        return
+    }
+    let last_off = span - 1u64
+    let lo = rip
+    let hi = if rip > std.u64.MAX - last_off { std.u64.MAX } else { rip + last_off }
+    let n = raw.len()
+    if n > 0u64 {
+        let prev = raw[n - 1u64]
+        let prev_lim = std.u64.saturating_add(prev.1, AOT_RANGE_MERGE_GAP)
+        let new_lim = std.u64.saturating_add(hi, AOT_RANGE_MERGE_GAP)
+        if lo <= prev_lim && prev.0 <= new_lim {
+            let mlo = if lo < prev.0 { lo } else { prev.0 }
+            let mhi = if hi > prev.1 { hi } else { prev.1 }
+            raw[n - 1u64] = (mlo, mhi)
+        } else {
+            raw.push((lo, hi))
+        }
+    } else {
+        raw.push((lo, hi))
+    }
+    if rip > std.u64.MAX - last_off {
+        raw.push((0u64, std.u64.wrapping_add(rip, last_off)))
+    }
+    if raw.len() >= 8192u64 {
+        raw = aot_coalesce_ranges(mut raw)
+    }
+}
+
+priv struct AotTableInner {
+    overrides: Map<u64, AotBlockEntry>
+    killed: Map<u64, AotBlockEntry>
+    staged_clean: Vec<AotStagedClean>
+    staged_host_words: Vec<u8>
+    staged_cold: Map<u64, (u64, u32)>
+    staged_ranges: Vec<(u64, u64)>
+    backing_tab: ProbeTabBuf
+    backing_skip: Set<u64>
+    clean_ranges: Vec<(u64, u64)>
+    enter_addrs: Vec<AotEnterSlot>
+    enter_extras: Map<u64, u64>
+    host_words: Vec<u8>
+    host_bytes_extra: Map<u64, u32>
+    cold_tails: Vec<AotColdTail>
+    cold_extra: Map<u64, (u64, u32)>
+    fast_thunks: Map<u64, u64>
+    fast_thunk_vas: Vec<u64>
+    live_count: u64
+    mod_va_gens: Map<u64, u64>
+    gen: u64
+    active_tab: ProbeTabBuf
+    retired: Vec<(u64, u64)>
+    ptr_cell_va: u64
+    ptr_cell_len: u64
+    defer_publish: bool
+    probe_dirty: bool
+    publish_count: u64
+    freed_count: u64
+    enter_addr_explicit: u64
+}
+
+/// Thread-safe shared lookup table of precompiled AOT blocks (`guest_rip -> entry`)
+/// attached to one or more `JitExecState` instances. Blocks registered here must have
+/// been compiled with the same `JitOptions` (`hw_fpcr`, `gs_teb`, `tso`, `max_insns`)
+/// as the consuming `JitExecState`.
+///
+/// Steady-state lookups query an immutable, lock-free, `PROT_RW` flat `ProbeTab`
+/// (see `probe_tab.blood`) without acquiring the backing mutex; clean entries are
+/// stored directly in `ProbeTab` (no duplicate `entries` map), while fallback
+/// entries live in `overrides` and revivably killed entries live in `killed`.
+/// Call `release(move table)` when `GuestMemSys` is in scope, or `clear()` /
+/// `dispose_probe_tab()` before `destroy(move table)`.
+pub linear struct AotCodeTable {
+    priv inner: std.sync.Shared<std.sync.Mutex<AotTableInner>>
+    priv gen: std.sync.Shared<std.sync.Atomic<u64>>
+    priv count: std.sync.Shared<std.sync.Atomic<u64>>
+    priv probe_ptr: std.sync.Shared<std.sync.Atomic<u64>>
+    priv ptr_cell: std.sync.Shared<std.sync.Atomic<u64>>
+    priv readers: std.sync.Shared<std.sync.Atomic<u64>>
+    priv pinned: std.sync.Shared<std.sync.Atomic<u64>>
+    priv enter_addr: std.sync.Shared<std.sync.Atomic<u64>>
+    priv ft_count: std.sync.Shared<std.sync.Atomic<u64>>
+    priv filter_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<AotFilter>>>>
+}
+
+priv fn aot_bump_gen_locked(mut st: AotTableInner) -> u64 {
+    st.gen = std.u64.wrapping_add(st.gen, 1u64)
+    if st.gen == 0u64 {
+        st.gen = 1u64
+    }
+    st.gen
+}
+
+priv fn aot_publish_meta(table: AotCodeTable, count_val: u64, gen_val: u64) {
+    // Store `count` before `gen` (both Release) so readers loading `gen` Acquire
+    // before `count` Acquire observe the updated entry count for that generation.
+    std.sync.Shared.with(table.count) { c => c.store(count_val, .Release) }
+    std.sync.Shared.with(table.gen) { g => g.store(gen_val, .Release) }
+}
+
+priv fn aot_set_filter(table: AotCodeTable, move next: Option<std.sync.Shared<AotFilter>>) {
+    let old_opt = std.sync.Shared.with_mutex(table.filter_slot) { mut slot =>
+        std.mem.replace(mut slot, move next)
+    }
+    if move old_opt is .Some(old) {
+        std.sync.Shared.release(move old)
+    }
+}
+
+priv fn aot_share_filter(table: AotCodeTable) -> Option<std.sync.Shared<AotFilter>> {
+    std.sync.Shared.with_mutex(table.filter_slot) { mut slot =>
+        if slot is .Some(f) {
+            .Some(std.sync.Shared.share(f))
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn aot_has_fast_thunks(table: AotCodeTable) -> bool {
+    std.sync.Shared.with(table.ft_count) { c => c.load(.Acquire) != 0u64 }
+}
+
+priv fn aot_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 {
+        return false
+    }
+    let a_last_off = a_len - 1u64
+    let b_last_off = b_len - 1u64
+    let a_wraps = a_start > std.u64.MAX - a_last_off
+    let b_wraps = b_start > std.u64.MAX - b_last_off
+    if !a_wraps && !b_wraps {
+        return a_start <= b_start + b_last_off && b_start <= a_start + a_last_off
+    }
+    if a_wraps && b_wraps {
+        return true
+    }
+    if a_wraps {
+        let a_hi_rem = std.u64.wrapping_add(a_start, a_last_off)
+        return b_start + b_last_off >= a_start || b_start <= a_hi_rem
+    }
+    let b_hi_rem = std.u64.wrapping_add(b_start, b_last_off)
+    a_start + a_last_off >= b_start || a_start <= b_hi_rem
+}
+
+priv fn aot_encode_host_word(hb: u32) -> (u8, bool) {
+    if hb == 0u32 {
+        return (0u8, false)
+    }
+    if (hb & 3u32) == 0u32 && (hb >> 2u32) < AOT_HOST_WORDS_OVERFLOW.to_u32() {
+        ((hb >> 2u32).to_u8(), false)
+    } else {
+        (AOT_HOST_WORDS_OVERFLOW, true)
+    }
+}
+
+priv fn aot_decode_host_word(st: AotTableInner, w: u8, rip: u64) -> u32 {
+    if w == 0u8 {
+        0u32
+    } else if w < AOT_HOST_WORDS_OVERFLOW {
+        w.to_u32() << 2u32
+    } else {
+        st.host_bytes_extra.lookup(rip) ?? 0u32
+    }
+}
+
+priv fn aot_encode_cold_delta(host_addr: u64, cold_addr: u64) -> Option<i32> {
+    let diff = std.u64.wrapping_sub(cold_addr, host_addr).cast_signed()
+    if diff >= std.i32.MIN.to_i64() && diff <= std.i32.MAX.to_i64() {
+        .Some(diff.to_i32())
+    } else {
+        .None
+    }
+}
+
+priv fn aot_enter_retain_locked(
+    mut st: AotTableInner,
+    rip: u64,
+    enter_addr: u64,
+    is_pinned: bool,
+    record_extra: bool,
+) -> u64 {
+    if enter_addr == 0u64 {
+        return 0u64
+    }
+    let n = st.enter_addrs.len()
+    for i in 0u64..n {
+        if st.enter_addrs[i].addr == enter_addr {
+            st.enter_addrs[i].count += 1u64
+            if is_pinned {
+                st.enter_addrs[i].pinned_count += 1u64
+            }
+            return i + 1u64
+        }
+    }
+    if n < PROBE_META_ENTER_MAX_INLINE {
+        st.enter_addrs.push(AotEnterSlot {
+            addr: enter_addr
+            count: 1u64
+            pinned_count: if is_pinned { 1u64 } else { 0u64 }
+        })
+        return n + 1u64
+    }
+    if record_extra {
+        st.enter_extras.insert(rip, enter_addr)
+    }
+    PROBE_META_ENTER_OVERFLOW
+}
+
+priv fn aot_enter_release_locked(
+    mut st: AotTableInner,
+    rip: u64,
+    enter_addr: u64,
+    is_pinned: bool,
+    cur_enter: u64,
+) -> bool {
+    if enter_addr == 0u64 {
+        return false
+    }
+    let n = st.enter_addrs.len()
+    for i in 0u64..n {
+        if st.enter_addrs[i].addr == enter_addr {
+            if st.enter_addrs[i].count > 0u64 {
+                st.enter_addrs[i].count -= 1u64
+            }
+            if is_pinned && st.enter_addrs[i].pinned_count > 0u64 {
+                st.enter_addrs[i].pinned_count -= 1u64
+            }
+            return st.enter_addr_explicit == 0u64
+                && cur_enter != 0u64
+                && enter_addr == cur_enter
+                && st.enter_addrs[i].pinned_count == 0u64
+        }
+    }
+    let _ = st.enter_extras.remove(rip)
+    st.enter_addr_explicit == 0u64 && cur_enter != 0u64 && enter_addr == cur_enter
+}
+
+priv fn aot_resolve_enter_addr(st: AotTableInner, rip: u64, meta: u64) -> u64 {
+    let code = probe_meta_enter_code(meta)
+    if code == 0u64 {
+        0u64
+    } else if code <= st.enter_addrs.len() {
+        st.enter_addrs[code - 1u64].addr
+    } else if code == PROBE_META_ENTER_OVERFLOW {
+        st.enter_extras.lookup(rip) ?? 0u64
+    } else {
+        0u64
+    }
+}
+
+priv fn aot_lookup_tab_cold(st: AotTableInner, slot_idx: u64, rip: u64, host_addr: u64, meta: u64) -> (u64, u32) {
+    if (meta & PROBE_META_FLAG_HAS_COLD) == 0u64 {
+        return (0u64, 0u32)
+    }
+    if st.cold_extra.lookup(rip) is .Some(pair) {
+        return pair
+    }
+    let want = slot_idx.to_u32()
+    for ct in st.cold_tails {
+        if ct.slot == want {
+            let caddr = std.u64.wrapping_add(host_addr, ct.cold_delta.to_i64().cast_unsigned())
+            return (caddr, ct.cold_bytes)
+        }
+    }
+    (0u64, 0u32)
+}
+
+priv fn aot_reconstruct_tab_entry(
+    st: AotTableInner,
+    slot_idx: u64,
+    rip: u64,
+    host_code: u64,
+    meta: u64,
+) -> AotBlockEntry {
+    let ent = probe_unpack_clean(host_code, meta)
+    ent.enter_addr = aot_resolve_enter_addr(st, rip, meta)
+    if slot_idx < st.host_words.len() {
+        ent.host_bytes = aot_decode_host_word(st, st.host_words[slot_idx], rip)
+    } else if !st.host_bytes_extra.is_empty() {
+        ent.host_bytes = st.host_bytes_extra.lookup(rip) ?? 0u32
+    }
+    let (ca, cb) = aot_lookup_tab_cold(st, slot_idx, rip, host_code, meta)
+    ent.cold_addr = ca
+    ent.cold_bytes = cb
+    ent
+}
+
+priv fn aot_reconstruct_staged_entry(st: AotTableInner, idx: u64) -> AotBlockEntry {
+    let sc = st.staged_clean[idx]
+    let ent = probe_unpack_clean(sc.host_addr, sc.meta)
+    ent.enter_addr = aot_resolve_enter_addr(st, sc.rip, sc.meta)
+    if idx < st.staged_host_words.len() {
+        ent.host_bytes = aot_decode_host_word(st, st.staged_host_words[idx], sc.rip)
+    } else if !st.host_bytes_extra.is_empty() {
+        ent.host_bytes = st.host_bytes_extra.lookup(sc.rip) ?? 0u32
+    }
+    if (sc.meta & PROBE_META_FLAG_HAS_COLD) != 0u64 {
+        if st.staged_cold.lookup(sc.rip) is .Some(pair) {
+            ent.cold_addr = pair.0
+            ent.cold_bytes = pair.1
+        }
+    }
+    ent
+}
+
+priv fn aot_current_tab(st: AotTableInner) -> ProbeTabBuf {
+    if st.active_tab.va != 0u64 { st.active_tab } else { st.backing_tab }
+}
+
+priv fn aot_reclaim_retired_locked(
+    mut st: AotTableInner,
+    readers: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.retired.is_empty() {
+        return 0u64
+    }
+    let active_readers = std.sync.Shared.with(readers) { r => r.load(.SeqCst) }
+    if active_readers != 0u64 {
+        return 0u64
+    }
+    let freed: u64 = 0u64
+    for pair in st.retired {
+        probe_tab_free_raw(pair.0, pair.1)
+        freed += 1u64
+    }
+    st.retired.clear()
+    st.freed_count += freed
+    freed
+}
+
+priv fn aot_store_published_va(table: AotCodeTable, st: AotTableInner, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.ptr_cell_va != 0u64 {
+        port_guest_mem.GuestMemSys.atomic_store_u64(
+            st.ptr_cell_va,
+            va,
+            port_guest_mem.Ordering.SeqCst.to_u32(),
+        )
+    }
+    std.sync.Shared.with(table.probe_ptr) { p => p.store(va, .SeqCst) }
+}
+
+priv fn aot_retire_old_tabs_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.active_tab.va != 0u64 {
+        st.retired.push((st.active_tab.va, st.active_tab.byte_len))
+        st.active_tab = empty_probe_tab_buf()
+    }
+    if st.backing_tab.va != 0u64 {
+        st.retired.push((st.backing_tab.va, st.backing_tab.byte_len))
+        st.backing_tab = empty_probe_tab_buf()
+    }
+    let _ = aot_reclaim_retired_locked(mut st, table.readers)
+}
+
+/// Unpublish any active `ProbeTab` while keeping it alive in `backing_tab` until the
+/// next `publish()` (so deferred mutations never drop already-loaded clean entries).
+priv fn aot_unpublish_probe_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.active_tab.va != 0u64 {
+        let old = st.active_tab
+        st.active_tab = empty_probe_tab_buf()
+        aot_store_published_va(table, st, 0u64)
+        if st.backing_tab.va != 0u64 {
+            st.retired.push((st.backing_tab.va, st.backing_tab.byte_len))
+        }
+        st.backing_tab = old
+        let _ = aot_reclaim_retired_locked(mut st, table.readers)
+    }
+    st.probe_dirty = st.live_count > 0u64
+    aot_set_filter(table, .None)
+}
+
+priv fn aot_alloc_host_words(cap: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        v.push(0u8)
+    }
+    v
+}
+
+priv fn aot_ensure_staged_host_words(mut st: AotTableInner, target_len: u64) {
+    if st.staged_host_words.len() >= target_len {
+        return
+    }
+    let cur = st.staged_host_words.len()
+    for _ in cur..target_len {
+        st.staged_host_words.push(0u8)
+    }
+}
+
+priv fn aot_build_cold_slot_map(cold_tails: [AotColdTail]) -> Map<u32, (i32, u32)> {
+    let m: Map<u32, (i32, u32)> = Map.new()
+    for ct in cold_tails {
+        m.insert(ct.slot, (ct.cold_delta, ct.cold_bytes))
+    }
+    m
+}
+
+/// Rebuild a fresh `ProbeTab` from `cur_tab` (minus `backing_skip`) + `staged_clean`
+/// + `overrides` + `fast_thunks`, install it atomically, retire superseded buffers,
+/// drop all transient staging buffers, and publish a fresh `AotFilter`.
+priv fn aot_publish_probe_locked(
+    table: AotCodeTable,
+    mut st: AotTableInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.live_count == 0u64 {
+        aot_store_published_va(table, st, 0u64)
+        aot_retire_old_tabs_locked(table, mut st)
+        st.staged_clean = []
+        st.staged_host_words = []
+        st.staged_cold = Map.new()
+        st.staged_ranges = []
+        st.backing_skip = Set.new()
+        st.clean_ranges = []
+        st.host_words = []
+        st.cold_tails = []
+        st.probe_dirty = false
+        aot_set_filter(table, .None)
+        return
+    }
+
+    let total_need = st.live_count + st.fast_thunk_vas.len()
+    let .Some(next) = probe_tab_alloc_raw(total_need, st.gen) else {
+        // OOM or `> PROBE_TAB_MAX_CAP`: unpublish stale `ProbeTab` while retaining
+        // `backing_tab` + `staged_clean` + `overrides` so zero entries are lost.
+        aot_unpublish_probe_locked(table, mut st)
+        return
+    }
+
+    let cap = next.cap
+    let shift = next.shift
+    let written: u64 = 0u64
+    let max_dist: u64 = 0u64
+
+    let need_hw = !st.host_words.is_empty() || !st.staged_host_words.is_empty() || !st.host_bytes_extra.is_empty()
+    let new_hw: Vec<u8> = if need_hw { aot_alloc_host_words(cap) } else { [] }
+    let any_hw = false
+    let new_cold: Vec<AotColdTail> = []
+    let new_cold_extra: Map<u64, (u64, u32)> = Map.new()
+
+    // 1. Insert pinned static `APFT` fast thunks FIRST so they sit at probe distance 0
+    //    (never hitting `STUB_AOT_PROBE_MAX_STEPS = 16`). If a real AOT block happens to
+    //    share the same VA, the AOT pass overwrites the slot below.
+    let ft_meta = PROBE_META_FLAG_PINNED | PROBE_META_FLAG_FAST_THUNK
+    for fva in st.fast_thunk_vas {
+        if st.fast_thunks.lookup(fva) is .Some(fhost) {
+            if fva != 0u64 && fhost != 0u64 && (fhost & 3u64) == 0u64 {
+                if probe_tab_insert_slot(next.va, cap, shift, fva, fhost, ft_meta, true) is .Some((_, is_new, dist)) {
+                    if is_new { written += 1u64 }
+                    if dist > max_dist { max_dist = dist }
+                }
+            }
+        }
+    }
+
+    let (bloom_words, bloom_shift) = aot_bloom_shape(st.live_count)
+    let bloom: Vec<u64> = Vec.with_capacity(bloom_words)
+    for _ in 0u64..bloom_words {
+        bloom.push(0u64)
+    }
+    let bloom_word_mask = bloom_words - 1u64
+    let raw_ranges: Vec<(u64, u64)> = []
+
+    // 2. Copy surviving clean entries from `cur_tab` (`active_tab` else `backing_tab`).
+    let cur_tab = aot_current_tab(st)
+    if cur_tab.va != 0u64 {
+        let old_entries = cur_tab.va + PROBE_TAB_ENTRIES_OFF
+        let old_meta = old_entries + cur_tab.cap * PROBE_TAB_ENTRY_BYTES
+        let has_skip = !st.backing_skip.is_empty()
+        let old_hw_len = st.host_words.len()
+        let has_cold_map = !st.cold_tails.is_empty()
+        let old_cold_map: Map<u32, (i32, u32)> = if has_cold_map {
+            aot_build_cold_slot_map(st.cold_tails.view_of())
+        } else {
+            Map.new()
+        }
+        let i: u64 = 0u64
+        while i < cur_tab.cap {
+            let slot = old_entries + i * PROBE_TAB_ENTRY_BYTES
+            let rip = port_guest_mem.GuestMemSys.rd_u64(slot)
+            if rip != 0u64 {
+                let meta = port_guest_mem.GuestMemSys.rd_u64(old_meta + i * PROBE_TAB_META_BYTES)
+                let skip_flag = (meta & (PROBE_META_FLAG_FALLBACK | PROBE_META_FLAG_FAST_THUNK)) != 0u64
+                if !skip_flag && !(has_skip && st.backing_skip.contains(rip)) {
+                    let host_code = port_guest_mem.GuestMemSys.rd_u64(slot + 8u64)
+                    if probe_tab_insert_slot(next.va, cap, shift, rip, host_code, meta, true) is .Some((nslot, is_new, dist)) {
+                        if is_new { written += 1u64 }
+                        if dist > max_dist { max_dist = dist }
+                        if need_hw {
+                            let w: u8 = if i < old_hw_len {
+                                st.host_words[i]
+                            } else if st.host_bytes_extra.contains(rip) {
+                                AOT_HOST_WORDS_OVERFLOW
+                            } else {
+                                0u8
+                            }
+                            if w != 0u8 {
+                                new_hw[nslot] = w
+                                any_hw = true
+                            }
+                        }
+                        if (meta & PROBE_META_FLAG_HAS_COLD) != 0u64 {
+                            if st.cold_extra.lookup(rip) is .Some(pair) {
+                                new_cold_extra.insert(rip, pair)
+                            } else if has_cold_map {
+                                if old_cold_map.lookup(i.to_u32()) is .Some(cp) {
+                                    new_cold.push(AotColdTail { slot: nslot.to_u32(), cold_delta: cp.0, cold_bytes: cp.1 })
+                                }
+                            }
+                        }
+                        aot_bloom_insert(mut bloom, bloom_word_mask, bloom_shift, rip)
+                        aot_append_raw_span(mut raw_ranges, rip, probe_meta_span(meta))
+                    } else {
+                        probe_tab_free_raw(next.va, next.byte_len)
+                        aot_unpublish_probe_locked(table, mut st)
+                        return
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // 3. Insert newly staged clean entries.
+    let ns = st.staged_clean.len()
+    let shw_len = st.staged_host_words.len()
+    for i in 0u64..ns {
+        let sc = st.staged_clean[i]
+        if probe_tab_insert_slot(next.va, cap, shift, sc.rip, sc.host_addr, sc.meta, true) is .Some((nslot, is_new, dist)) {
+            if is_new { written += 1u64 }
+            if dist > max_dist { max_dist = dist }
+            if need_hw {
+                let w: u8 = if i < shw_len {
+                    st.staged_host_words[i]
+                } else if st.host_bytes_extra.contains(sc.rip) {
+                    AOT_HOST_WORDS_OVERFLOW
+                } else {
+                    0u8
+                }
+                if w != 0u8 {
+                    new_hw[nslot] = w
+                    any_hw = true
+                }
+            }
+            if (sc.meta & PROBE_META_FLAG_HAS_COLD) != 0u64 {
+                if st.staged_cold.lookup(sc.rip) is .Some(pair) {
+                    match aot_encode_cold_delta(sc.host_addr, pair.0) {
+                        .Some(delta) => new_cold.push(AotColdTail { slot: nslot.to_u32(), cold_delta: delta, cold_bytes: pair.1 })
+                        .None => new_cold_extra.insert(sc.rip, pair)
+                    }
+                } else if st.cold_extra.lookup(sc.rip) is .Some(pair) {
+                    new_cold_extra.insert(sc.rip, pair)
+                }
+            }
+            aot_bloom_insert(mut bloom, bloom_word_mask, bloom_shift, sc.rip)
+            aot_append_raw_span(mut raw_ranges, sc.rip, probe_meta_span(sc.meta))
+        } else {
+            probe_tab_free_raw(next.va, next.byte_len)
+            aot_unpublish_probe_locked(table, mut st)
+            return
+        }
+    }
+
+    // 4. Insert fallback/override sentinel slots (`host_code = 0`, `PROBE_META_FLAG_FALLBACK`).
+    let okeys = st.overrides.keys_view()
+    let ovals = st.overrides.values_view()
+    let no = okeys.len()
+    for i in 0u64..no {
+        let rip = okeys[i]
+        let ent = ovals[i]
+        let (_, meta) = probe_tab_pack(ent)
+        if probe_tab_insert_slot(next.va, cap, shift, rip, 0u64, meta | PROBE_META_FLAG_FALLBACK, true) is .Some((_, is_new, dist)) {
+            if is_new { written += 1u64 }
+            if dist > max_dist { max_dist = dist }
+            let span = if ent.guest_bytes > 0u32 { ent.guest_bytes.to_u64() } else { ent.insn_count.to_u64() * 15u64 }
+            aot_bloom_insert(mut bloom, bloom_word_mask, bloom_shift, rip)
+            aot_append_raw_span(mut raw_ranges, rip, span)
+        } else {
+            probe_tab_free_raw(next.va, next.byte_len)
+            aot_unpublish_probe_locked(table, mut st)
+            return
+        }
+    }
+
+    port_guest_mem.GuestMemSys.wr_u64(next.va + PROBE_TAB_OFF_COUNT, written)
+    next.max_probe_dist = max_dist
+
+    // Atomically publish `next` and retire old active/backing buffers.
+    aot_store_published_va(table, st, next.va)
+    aot_retire_old_tabs_locked(table, mut st)
+    st.active_tab = next
+    st.publish_count += 1u64
+    st.probe_dirty = false
+
+    // Swap in new compact side tables and drop all transient staging buffers.
+    st.host_words = if any_hw { move new_hw } else { [] }
+    st.cold_tails = move new_cold
+    st.cold_extra = move new_cold_extra
+    st.staged_clean = []
+    st.staged_host_words = []
+    st.staged_cold = Map.new()
+    st.staged_ranges = []
+    st.backing_skip = Set.new()
+
+    let merged = aot_coalesce_ranges(mut raw_ranges)
+    let filter_ranges: Vec<(u64, u64)> = []
+    for r in merged {
+        filter_ranges.push(r)
+    }
+    let min_r: u64 = if merged.is_empty() { std.u64.MAX } else { merged[0u64].0 }
+    let max_r: u64 = if merged.is_empty() { 0u64 } else { merged[merged.len() - 1u64].1 }
+    st.clean_ranges = move merged
+    aot_set_filter(table, .Some(std.sync.Shared.new(AotFilter {
+        ranges: move filter_ranges
+        min_rip: min_r
+        max_rip: max_r
+        bloom: move bloom
+        bloom_word_mask
+        bloom_shift
+    })))
+}
+
+priv fn free_aot_table_inner(move st: AotTableInner) needs { port_guest_mem.GuestMemSys } {
+    if st.active_tab.va == 0u64 && st.backing_tab.va == 0u64 && st.retired.is_empty() && st.ptr_cell_va == 0u64 {
+        return
+    }
+    if st.ptr_cell_va != 0u64 {
+        port_guest_mem.GuestMemSys.atomic_store_u64(
+            st.ptr_cell_va,
+            0u64,
+            port_guest_mem.Ordering.SeqCst.to_u32(),
+        )
+    }
+    probe_tab_free_raw(st.active_tab.va, st.active_tab.byte_len)
+    probe_tab_free_raw(st.backing_tab.va, st.backing_tab.byte_len)
+    for pair in st.retired {
+        probe_tab_free_raw(pair.0, pair.1)
+    }
+    probe_tab_free_raw(st.ptr_cell_va, st.ptr_cell_len)
+}
+
+priv fn aot_recompute_enter_addr_locked(table: AotCodeTable, st: AotTableInner) -> (u64, u64) {
+    let want: u64 = if st.enter_addr_explicit != 0u64 {
+        st.enter_addr_explicit
+    } else {
+        let found: u64 = 0u64
+        for es in st.enter_addrs {
+            if es.pinned_count > 0u64 && (es.addr & 3u64) == 0u64 {
+                found = es.addr
+                break
+            }
+        }
+        if found == 0u64 && !st.enter_extras.is_empty() {
+            for ev in st.enter_extras.values_view() {
+                if ev != 0u64 && (ev & 3u64) == 0u64 {
+                    found = ev
+                    break
+                }
+            }
+        }
+        if found == 0u64 {
+            for ent in st.overrides.values_view() {
+                if ent.is_pinned && ent.enter_addr != 0u64 && (ent.enter_addr & 3u64) == 0u64 {
+                    found = ent.enter_addr
+                    break
+                }
+            }
+        }
+        found
+    }
+    let prev = std.sync.Shared.with(table.enter_addr) { e => e.swap(want, .AcqRel) }
+    (prev, want)
+}
+
+priv fn aot_stage_one_entry_locked(
+    mut st: AotTableInner,
+    rip: u64,
+    ent: AotBlockEntry,
+    table: AotCodeTable,
+    mut cur_enter: u64,
+) {
+    if st.enter_addr_explicit == 0u64
+        && cur_enter == 0u64
+        && ent.is_pinned
+        && ent.enter_addr != 0u64
+        && (ent.enter_addr & 3u64) == 0u64
+    {
+        cur_enter = ent.enter_addr
+        std.sync.Shared.with(table.enter_addr) { e => e.store(cur_enter, .Release) }
+    }
+    let (_, _, is_fb) = probe_tab_pack_clean(ent, 0u64, false)
+    if is_fb {
+        let _ = aot_enter_retain_locked(mut st, rip, ent.enter_addr, ent.is_pinned, false)
+        st.overrides.insert(rip, ent)
+        return
+    }
+    let enter_code = aot_enter_retain_locked(mut st, rip, ent.enter_addr, ent.is_pinned, true)
+    let has_cold = ent.cold_bytes != 0u32 || ent.cold_addr != 0u64
+    let (host_code, meta, _) = probe_tab_pack_clean(ent, enter_code, has_cold)
+    let sidx = st.staged_clean.len()
+    st.staged_clean.push(AotStagedClean { rip, host_addr: host_code, meta })
+    if ent.host_bytes != 0u32 {
+        let (hw, extra) = aot_encode_host_word(ent.host_bytes)
+        aot_ensure_staged_host_words(mut st, sidx + 1u64)
+        st.staged_host_words[sidx] = hw
+        if extra {
+            st.host_bytes_extra.insert(rip, ent.host_bytes)
+        }
+    } else if !st.staged_host_words.is_empty() {
+        st.staged_host_words.push(0u8)
+    }
+    if has_cold {
+        st.staged_cold.insert(rip, (ent.cold_addr, ent.cold_bytes))
+    }
+}
+
+priv fn aot_tab_contains_live(
+    st: AotTableInner,
+    cur_tab: ProbeTabBuf,
+    rip: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if cur_tab.va == 0u64 || (!st.backing_skip.is_empty() && st.backing_skip.contains(rip)) {
+        return false
+    }
+    if probe_tab_find_aot_slot(cur_tab.va, rip) is .Some((_, _, meta)) {
+        (meta & PROBE_META_FLAG_FALLBACK) == 0u64
+    } else {
+        false
+    }
+}
+

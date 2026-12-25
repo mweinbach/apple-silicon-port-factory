@@ -134,953 +134,7 @@ priv const FAST_FLAG_UNGUARDED_IC: u8 = 8u8
 priv const FAST_FLAG_AOT: u8 = 16u8
 priv const FAST_FLAG_PINNED: u8 = 32u8
 
-/// One precompiled read-only AOT block entry stored in a shared `AotCodeTable`.
-/// Backing ARM64 executable pages stay owned by the caller (`LoadedAot` or signed
-/// static `libaot_*.dylib`) and must remain RX until `AotCodeTable.clear()` runs.
-///
-/// `guest_bytes` records the block's exact x86-64 guest byte length when known
-/// (`0` falls back to the conservative upper bound `insn_count * 15` during
-/// `AotCodeTable.invalidate_range`). `enter_addr` supplies the optional
-/// `PinnedStubBank.enter()` VA for pinned AOT blocks (`0` falls back to the
-/// enclosing `AotCodeTable.enter_addr()` or the runner's `PinnedStubBank`).
-/// `host_bytes` supplies the emitted ARM64 byte length (`0` uses nearest-block
-/// fallback during cold-path hardware-fault PC reverse lookup).
-@derive(Copy, Eq, Hash, Show)
-pub struct AotBlockEntry {
-    pub host_addr: u64
-    pub chain_addr: u64
-    pub insn_count: u32
-    pub guest_bytes: u32 = 0u32
-    pub static_host_call: bool = false
-    pub unguarded_ind_call: bool = false
-    pub is_pinned: bool = false
-    pub enter_addr: u64 = 0u64
-    pub host_bytes: u32 = 0u32
-    /// Byte length of the block's split cold tail (`0` when contiguous).
-    pub cold_bytes: u32 = 0u32
-    /// Host VA of the block's split cold tail (`0` when contiguous).
-    pub cold_addr: u64 = 0u64
-}
-
-priv struct AotTableInner {
-    entries: Map<u64, AotBlockEntry>
-    killed: Map<u64, AotBlockEntry>
-    mod_va_gens: Map<u64, u64>
-    gen: u64
-    active_tab: ProbeTabBuf
-    retired: Vec<(u64, u64)>
-    ptr_cell_va: u64
-    ptr_cell_len: u64
-    defer_publish: bool
-    probe_dirty: bool
-    publish_count: u64
-    freed_count: u64
-    enter_addr_explicit: u64
-}
-
-/// Thread-safe shared lookup table of precompiled AOT blocks (`guest_rip -> entry`)
-/// attached to one or more `JitExecState` instances. Blocks registered here must have
-/// been compiled with the same `JitOptions` (`hw_fpcr`, `gs_teb`, `tso`, `max_insns`)
-/// as the consuming `JitExecState`.
-///
-/// Steady-state lookups query an immutable, lock-free, `PROT_RW` flat `ProbeTab`
-/// (see `probe_tab.blood`) without acquiring the backing map mutex; mutations
-/// (`insert_batch`, `invalidate_range`, `clear`) rebuild and atomically publish a
-/// fresh snapshot under the mutex, retiring old buffers safely once `readers == 0`.
-/// `gen` and `count` are mirrored in lock-free atomics so `run_burst_locked` checks
-/// invalidation generations without acquiring the backing map mutex.
-/// Call `destroy(move table)` when done; call `clear()` before unmapping any backing
-/// `LoadedAot` executable arena.
-pub linear struct AotCodeTable {
-    priv inner: std.sync.Shared<std.sync.Mutex<AotTableInner>>
-    priv gen: std.sync.Shared<std.sync.Atomic<u64>>
-    priv count: std.sync.Shared<std.sync.Atomic<u64>>
-    priv probe_ptr: std.sync.Shared<std.sync.Atomic<u64>>
-    priv ptr_cell: std.sync.Shared<std.sync.Atomic<u64>>
-    priv readers: std.sync.Shared<std.sync.Atomic<u64>>
-    priv pinned: std.sync.Shared<std.sync.Atomic<u64>>
-    priv enter_addr: std.sync.Shared<std.sync.Atomic<u64>>
-}
-
-priv fn aot_bump_gen_locked(mut st: AotTableInner) -> u64 {
-    st.gen = std.u64.wrapping_add(st.gen, 1u64)
-    if st.gen == 0u64 {
-        st.gen = 1u64
-    }
-    st.gen
-}
-
-priv fn aot_publish_meta(table: AotCodeTable, count_val: u64, gen_val: u64) {
-    // Store `count` before `gen` (both Release) so readers loading `gen` Acquire
-    // before `count` Acquire observe the updated entry count for that generation.
-    std.sync.Shared.with(table.count) { c => c.store(count_val, .Release) }
-    std.sync.Shared.with(table.gen) { g => g.store(gen_val, .Release) }
-}
-
-priv fn aot_reclaim_retired_locked(
-    mut st: AotTableInner,
-    readers: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if st.retired.is_empty() {
-        return 0u64
-    }
-    let active_readers = std.sync.Shared.with(readers) { r => r.load(.SeqCst) }
-    if active_readers != 0u64 {
-        return 0u64
-    }
-    let freed: u64 = 0u64
-    for pair in st.retired {
-        probe_tab_free_raw(pair.0, pair.1)
-        freed += 1u64
-    }
-    st.retired.clear()
-    st.freed_count += freed
-    freed
-}
-
-priv fn aot_install_probe_locked(
-    table: AotCodeTable,
-    mut st: AotTableInner,
-    next: ProbeTabBuf,
-) needs { port_guest_mem.GuestMemSys } {
-    let old = st.active_tab
-    if st.ptr_cell_va != 0u64 {
-        port_guest_mem.GuestMemSys.atomic_store_u64(
-            st.ptr_cell_va,
-            next.va,
-            port_guest_mem.Ordering.SeqCst.to_u32(),
-        )
-    }
-    std.sync.Shared.with(table.probe_ptr) { p => p.store(next.va, .SeqCst) }
-    st.active_tab = next
-    if next.va != 0u64 {
-        st.publish_count += 1u64
-    }
-    if old.va != 0u64 {
-        st.retired.push((old.va, old.byte_len))
-    }
-    let _ = aot_reclaim_retired_locked(mut st, table.readers)
-}
-
-priv fn aot_publish_probe_locked(
-    table: AotCodeTable,
-    mut st: AotTableInner,
-) needs { port_guest_mem.GuestMemSys } {
-    if st.entries.is_empty() {
-        if st.active_tab.va != 0u64 || !st.retired.is_empty() {
-            aot_install_probe_locked(table, mut st, empty_probe_tab_buf())
-        }
-        st.probe_dirty = false
-        return
-    }
-    let next = match probe_tab_build(st.entries, st.gen) {
-        .Some(buf) => buf
-        .None => empty_probe_tab_buf()
-    }
-    aot_install_probe_locked(table, mut st, next)
-    st.probe_dirty = false
-}
-
-priv fn aot_unpublish_probe_locked(
-    table: AotCodeTable,
-    mut st: AotTableInner,
-) needs { port_guest_mem.GuestMemSys } {
-    if st.active_tab.va != 0u64 {
-        aot_install_probe_locked(table, mut st, empty_probe_tab_buf())
-    }
-    st.probe_dirty = !st.entries.is_empty()
-}
-
-priv fn free_aot_table_inner(move st: AotTableInner) needs { port_guest_mem.GuestMemSys } {
-    if st.active_tab.va == 0u64 && st.retired.is_empty() && st.ptr_cell_va == 0u64 {
-        return
-    }
-    if st.ptr_cell_va != 0u64 {
-        port_guest_mem.GuestMemSys.atomic_store_u64(
-            st.ptr_cell_va,
-            0u64,
-            port_guest_mem.Ordering.SeqCst.to_u32(),
-        )
-    }
-    probe_tab_free_raw(st.active_tab.va, st.active_tab.byte_len)
-    for pair in st.retired {
-        probe_tab_free_raw(pair.0, pair.1)
-    }
-    probe_tab_free_raw(st.ptr_cell_va, st.ptr_cell_len)
-}
-
-priv fn aot_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
-    if a_len == 0u64 || b_len == 0u64 {
-        return false
-    }
-    let a_last_off = a_len - 1u64
-    let b_last_off = b_len - 1u64
-    let a_wraps = a_start > std.u64.MAX - a_last_off
-    let b_wraps = b_start > std.u64.MAX - b_last_off
-    if !a_wraps && !b_wraps {
-        return a_start <= b_start + b_last_off && b_start <= a_start + a_last_off
-    }
-    if a_wraps && b_wraps {
-        return true
-    }
-    if a_wraps {
-        let a_hi_rem = std.u64.wrapping_add(a_start, a_last_off)
-        return b_start + b_last_off >= a_start || b_start <= a_hi_rem
-    }
-    let b_hi_rem = std.u64.wrapping_add(b_start, b_last_off)
-    a_start + a_last_off >= b_start || a_start <= b_hi_rem
-}
-
-/// Construct an empty `AotCodeTable`.
-pub fn AotCodeTable.new() -> AotCodeTable {
-    AotCodeTable {
-        inner: std.sync.Shared.new_mutex(AotTableInner {
-            entries: Map.new()
-            killed: Map.new()
-            mod_va_gens: Map.new()
-            gen: 0u64
-            active_tab: empty_probe_tab_buf()
-            retired: []
-            ptr_cell_va: 0u64
-            ptr_cell_len: 0u64
-            defer_publish: false
-            probe_dirty: false
-            publish_count: 0u64
-            freed_count: 0u64
-            enter_addr_explicit: 0u64
-        })
-        gen: std.sync.Shared.new_atomic(0u64)
-        count: std.sync.Shared.new_atomic(0u64)
-        probe_ptr: std.sync.Shared.new_atomic(0u64)
-        ptr_cell: std.sync.Shared.new_atomic(0u64)
-        readers: std.sync.Shared.new_atomic(0u64)
-        pinned: std.sync.Shared.new_atomic(0u64)
-        enter_addr: std.sync.Shared.new_atomic(0u64)
-    }
-}
-
-/// Share a reference to the same underlying `AotCodeTable`.
-pub fn AotCodeTable.share(table: AotCodeTable) -> AotCodeTable {
-    AotCodeTable {
-        inner: std.sync.Shared.share(table.inner)
-        gen: std.sync.Shared.share(table.gen)
-        count: std.sync.Shared.share(table.count)
-        probe_ptr: std.sync.Shared.share(table.probe_ptr)
-        ptr_cell: std.sync.Shared.share(table.ptr_cell)
-        readers: std.sync.Shared.share(table.readers)
-        pinned: std.sync.Shared.share(table.pinned)
-        enter_addr: std.sync.Shared.share(table.enter_addr)
-    }
-}
-
-/// Mark whether this `AotCodeTable` carries register-pinned (`pin_regs`) blocks
-/// eligible for direct cross-chaining and inline `AOT_PROBE` from pinned JIT code.
-pub fn AotCodeTable.set_pinned(table: AotCodeTable, enabled: bool) {
-    let v: u64 = if enabled { 1u64 } else { 0u64 }
-    std.sync.Shared.with(table.pinned) { p => p.store(v, .Release) }
-}
-
-/// Return `true` iff this `AotCodeTable` is marked as register-pinned (`pin_regs`).
-pub fn AotCodeTable.is_pinned(table: AotCodeTable) -> bool {
-    std.sync.Shared.with(table.pinned) { p => p.load(.Acquire) != 0u64 }
-}
-
-priv fn aot_recompute_enter_addr_locked(table: AotCodeTable, st: AotTableInner) -> (u64, u64) {
-    let want: u64 = if st.enter_addr_explicit != 0u64 {
-        st.enter_addr_explicit
-    } else {
-        let found: u64 = 0u64
-        for ent in st.entries.values_view() {
-            if ent.is_pinned && ent.enter_addr != 0u64 {
-                found = ent.enter_addr
-                break
-            }
-        }
-        found
-    }
-    let prev = std.sync.Shared.with(table.enter_addr) { e => e.swap(want, .AcqRel) }
-    (prev, want)
-}
-
-/// Set (or clear with `0`) the explicit `PinnedStubBank.enter()` host VA used to
-/// enter pinned blocks in this `AotCodeTable` without allocating a `MAP_JIT` stub
-/// bank (e.g. `loaded.enter_addr()` for disk AOT or `code_base + enter_off` for
-/// static AOT). Ignores misaligned non-zero addresses. Passing `0` reverts to the
-/// first registered pinned entry's `enter_addr` (if any).
-pub fn AotCodeTable.set_enter_addr(table: AotCodeTable, addr: u64) {
-    if addr != 0u64 && (addr & 3u64) != 0u64 {
-        return
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.enter_addr_explicit = addr
-        let (prev, cur) = aot_recompute_enter_addr_locked(table, st)
-        if cur != prev {
-            let new_gen = aot_bump_gen_locked(mut st)
-            aot_publish_meta(table, st.entries.len(), new_gen)
-        }
-    }
-}
-
-/// Return the currently registered `PinnedStubBank.enter()` host VA (`0` if none)
-/// via a lock-free atomic acquire load.
-pub fn AotCodeTable.enter_addr(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) }
-}
-
-/// Insert a batch of `(guest_rip, entry)` records (skipping zero `guest_rip`,
-/// zero/unaligned `host_addr`, zero `insn_count`, or already-present `guest_rip`),
-/// bump the table generation, and publish a fresh `ProbeTab` once at the end of
-/// the batch (unless `set_defer_publish(true)` is active) when at least one entry
-/// is added. Returns the number of newly inserted blocks.
-pub fn AotCodeTable.insert_batch(
-    table: AotCodeTable,
-    items: [(u64, AotBlockEntry)],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if items.is_empty() {
-        return 0u64
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let added: u64 = 0u64
-        let cur_enter = std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) }
-        for pair in items {
-            let rip = pair.0
-            let ent = pair.1
-            if rip == 0u64 || ent.host_addr == 0u64 || (ent.host_addr & 3u64) != 0u64 || ent.insn_count == 0u32 {
-                continue
-            }
-            if !st.entries.contains(rip) {
-                if st.enter_addr_explicit == 0u64
-                    && cur_enter == 0u64
-                    && ent.is_pinned
-                    && ent.enter_addr != 0u64
-                    && (ent.enter_addr & 3u64) == 0u64
-                {
-                    cur_enter = ent.enter_addr
-                    std.sync.Shared.with(table.enter_addr) { e => e.store(cur_enter, .Release) }
-                }
-                st.entries.insert(rip, ent)
-                let _ = st.killed.remove(rip)
-                added += 1u64
-            }
-        }
-        if added > 0u64 {
-            let new_gen = aot_bump_gen_locked(mut st)
-            if st.defer_publish {
-                aot_unpublish_probe_locked(table, mut st)
-            } else {
-                aot_publish_probe_locked(table, mut st)
-            }
-            aot_publish_meta(table, st.entries.len(), new_gen)
-        }
-        added
-    }
-}
-
-/// Return the table's monotonic generation counter (`0` until first mutation,
-/// skipping `0` on wrap) via a lock-free atomic acquire load.
-pub fn AotCodeTable.generation(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with(table.gen) { g => g.load(.Acquire) }
-}
-
-/// Return the number of registered AOT blocks via a lock-free atomic acquire load.
-pub fn AotCodeTable.len(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with(table.count) { c => c.load(.Acquire) }
-}
-
-/// Remove every AOT entry whose guest byte span overlaps `[base, base + len)`,
-/// bumping `generation` whenever at least one entry is removed.
-///
-/// Passing `base == 0 && len == 0` clears all entries and unconditionally bumps
-/// `generation` (so attached threads flush their `fast_map` on their next sync).
-/// Any other call with `len == 0` is a no-op returning `0`.
-/// Returns the number of removed entries.
-pub fn AotCodeTable.invalidate_range(
-    table: AotCodeTable,
-    base: u64,
-    len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let full_clear = base == 0u64 && len == 0u64
-    if len == 0u64 && !full_clear {
-        return 0u64
-    }
-    if !full_clear && table.len() == 0u64 {
-        return 0u64
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        if full_clear {
-            let removed = st.entries.len()
-            if removed > 0u64 {
-                st.entries = Map.new()
-            }
-            if !st.killed.is_empty() {
-                st.killed = Map.new()
-            }
-            st.enter_addr_explicit = 0u64
-            std.sync.Shared.with(table.enter_addr) { e => e.store(0u64, .Release) }
-            let new_gen = aot_bump_gen_locked(mut st)
-            aot_publish_probe_locked(table, mut st)
-            aot_publish_meta(table, 0u64, new_gen)
-            return removed
-        }
-        if st.entries.is_empty() {
-            return 0u64
-        }
-        let to_remove: Vec<u64> = []
-        for rip in st.entries.keys_view() {
-            if st.entries.get_view(rip) is .Some(ent) {
-                let span = if ent.guest_bytes > 0u32 {
-                    ent.guest_bytes.to_u64()
-                } else {
-                    ent.insn_count.to_u64() * 15u64
-                }
-                if aot_ranges_overlap(rip, span, base, len) {
-                    to_remove.push(rip)
-                }
-            }
-        }
-        let removed = to_remove.len()
-        if removed > 0u64 {
-            let cur_enter = std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) }
-            let lost_enter = false
-            for rip in to_remove {
-                if st.entries.remove(rip) is .Some(old_ent) {
-                    if st.enter_addr_explicit == 0u64 && cur_enter != 0u64 && old_ent.enter_addr == cur_enter {
-                        lost_enter = true
-                    }
-                }
-            }
-            if lost_enter {
-                let _ = aot_recompute_enter_addr_locked(table, st)
-            }
-            let new_gen = aot_bump_gen_locked(mut st)
-            if st.defer_publish {
-                aot_unpublish_probe_locked(table, mut st)
-            } else {
-                aot_publish_probe_locked(table, mut st)
-            }
-            aot_publish_meta(table, st.entries.len(), new_gen)
-        }
-        removed
-    }
-}
-
-/// Remove all entries, unpublish `ProbeTab` (setting `probe_tab_ptr` and any
-/// `ptr_cell_va` to `0` immediately even when `defer_publish` is active), and bump
-/// the generation (call before unmapping backing arenas).
-pub fn AotCodeTable.clear(table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let had_enter = st.enter_addr_explicit != 0u64
-            || std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) } != 0u64
-        st.enter_addr_explicit = 0u64
-        std.sync.Shared.with(table.enter_addr) { e => e.store(0u64, .Release) }
-        if !st.entries.is_empty() || !st.killed.is_empty() || had_enter {
-            st.entries = Map.new()
-            st.killed = Map.new()
-            let new_gen = aot_bump_gen_locked(mut st)
-            aot_publish_probe_locked(table, mut st)
-            aot_publish_meta(table, 0u64, new_gen)
-        } else if st.active_tab.va != 0u64 || !st.retired.is_empty() {
-            aot_publish_probe_locked(table, mut st)
-        }
-    }
-}
-
-/// Unpublish the active `ProbeTab`, free all active and retired `ProbeTab`
-/// buffers, and (when `readers == 0`) also unmap the lazily allocated `ptr_cell`
-/// slot. Call once all guest readers/stubs have stopped referencing `ptr_cell`
-/// and before dropping the final handle via `destroy(move table)` in a context
-/// without `GuestMemSys`. Returns `true` iff no `vm_alloc` buffer remains live
-/// or deferred.
-pub fn AotCodeTable.dispose_probe_tab(table: AotCodeTable) -> bool needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let had_enter = st.enter_addr_explicit != 0u64
-            || std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) } != 0u64
-        st.enter_addr_explicit = 0u64
-        std.sync.Shared.with(table.enter_addr) { e => e.store(0u64, .Release) }
-        if !st.entries.is_empty() || !st.killed.is_empty() || had_enter {
-            st.entries = Map.new()
-            st.killed = Map.new()
-            let new_gen = aot_bump_gen_locked(mut st)
-            aot_publish_probe_locked(table, mut st)
-            aot_publish_meta(table, 0u64, new_gen)
-        } else if st.active_tab.va != 0u64 || !st.retired.is_empty() {
-            aot_publish_probe_locked(table, mut st)
-        }
-        let active_readers = std.sync.Shared.with(table.readers) { r => r.load(.SeqCst) }
-        if active_readers == 0u64 && st.ptr_cell_va != 0u64 {
-            std.sync.Shared.with(table.ptr_cell) { c => c.store(0u64, .SeqCst) }
-            port_guest_mem.GuestMemSys.atomic_store_u64(
-                st.ptr_cell_va,
-                0u64,
-                port_guest_mem.Ordering.SeqCst.to_u32(),
-            )
-            probe_tab_free_raw(st.ptr_cell_va, st.ptr_cell_len)
-            st.ptr_cell_va = 0u64
-            st.ptr_cell_len = 0u64
-            st.freed_count += 1u64
-        }
-        st.active_tab.va == 0u64 && st.retired.is_empty() && st.ptr_cell_va == 0u64
-    }
-}
-
-/// Enable or disable deferred `ProbeTab` publication for bulk multi-module loads.
-/// While `defer_flag` is `true`, mutations unpublish any stale `ProbeTab`
-/// (retiring it) and leave rebuilding until `publish()` or
-/// `set_defer_publish(false)`. Turning deferral off immediately publishes once if
-/// pending mutations exist.
-pub fn AotCodeTable.set_defer_publish(
-    table: AotCodeTable,
-    defer_flag: bool,
-) needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.defer_publish = defer_flag
-        if !defer_flag && st.probe_dirty {
-            aot_publish_probe_locked(table, mut st)
-        }
-    }
-}
-
-/// Explicitly rebuild and publish a fresh `ProbeTab` snapshot if pending mutations
-/// exist (or if non-empty and currently unpublished, e.g. after a transient OOM).
-/// Idempotent no-op when the published `ProbeTab` is already current.
-pub fn AotCodeTable.publish(table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        if st.entries.is_empty() {
-            if st.active_tab.va != 0u64 || !st.retired.is_empty() {
-                aot_publish_probe_locked(table, mut st)
-            }
-            st.probe_dirty = false
-        } else if st.probe_dirty || st.active_tab.va == 0u64 {
-            aot_publish_probe_locked(table, mut st)
-        }
-    }
-}
-
-/// Return the base VA of the currently published `PROT_RW` `ProbeTab` buffer via a
-/// lock-free atomic `Acquire` load (`0` when empty or unpublished).
-pub fn AotCodeTable.probe_tab_ptr(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with(table.probe_ptr) { p => p.load(.Acquire) }
-}
-
-/// Return the stable VA of a 64-bit `PROT_RW` pointer cell (lazily allocated once
-/// per `AotCodeTable`, freed on final `release` or `dispose_probe_tab`) whose
-/// value is atomically updated to the current `ProbeTab` VA on every publish
-/// (and `0` on clear/unpublish). Returns `.None` only if `vm_alloc` fails.
-pub fn AotCodeTable.probe_tab_atomic_slot(
-    table: AotCodeTable,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let existing = std.sync.Shared.with(table.ptr_cell) { c => c.load(.Acquire) }
-    if existing != 0u64 {
-        return .Some(existing)
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        if st.ptr_cell_va != 0u64 {
-            return .Some(st.ptr_cell_va)
-        }
-        let ps = port_guest_mem.page_size()
-        let len = if ps == 0u64 { 4096u64 } else { ps }
-        let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
-            return .None
-        }
-        port_guest_mem.GuestMemSys.atomic_store_u64(
-            va,
-            st.active_tab.va,
-            port_guest_mem.Ordering.Release.to_u32(),
-        )
-        st.ptr_cell_va = va
-        st.ptr_cell_len = len
-        std.sync.Shared.with(table.ptr_cell) { c => c.store(va, .Release) }
-        .Some(va)
-    }
-}
-
-/// Return the maximum linear-probe displacement observed while building the
-/// currently published `ProbeTab` (`0` when empty or unpublished).
-pub fn AotCodeTable.probe_tab_max_dist(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.active_tab.max_probe_dist
-    }
-}
-
-/// Free all deferred retired `ProbeTab` buffers via `vm_free` if no reader is
-/// currently pinned (`readers == 0`). Returns the number of buffers freed.
-pub fn AotCodeTable.reclaim_retired(table: AotCodeTable) -> u64 needs { port_guest_mem.GuestMemSys } {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        if st.retired.is_empty() {
-            return 0u64
-        }
-        aot_reclaim_retired_locked(mut st, table.readers)
-    }
-}
-
-/// Return the number of superseded `ProbeTab` buffers currently awaiting
-/// reclamation (deferred while readers were active).
-pub fn AotCodeTable.retired_count(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.retired.len()
-    }
-}
-
-/// Pin a reader against concurrent reclamation of `ProbeTab` buffers loaded after
-/// this call (`SeqCst`). Every call must be paired with `reader_exit`.
-pub fn AotCodeTable.reader_enter(table: AotCodeTable) {
-    std.sync.Shared.with(table.readers) { r =>
-        let _ = r.fetch_add(1u64, .SeqCst)
-    }
-}
-
-/// Release a reader pin acquired with `reader_enter` (`Release`).
-pub fn AotCodeTable.reader_exit(table: AotCodeTable) {
-    std.sync.Shared.with(table.readers) { r =>
-        loop {
-            let cur = r.load(.Acquire)
-            if cur == 0u64 {
-                return
-            }
-            let (_, ok) = r.compare_exchange(cur, cur - 1u64, .Release, .Relaxed)
-            if ok {
-                return
-            }
-        }
-    }
-}
-
-/// Record or overwrite the per-module `va_gen` generation counter for `mod_id`.
-pub fn AotCodeTable.set_module_va_gen(table: AotCodeTable, mod_id: u64, va_gen: u64) {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.mod_va_gens.insert(mod_id, va_gen)
-    }
-}
-
-/// Return the stored per-module `va_gen` generation counter for `mod_id` (`0` if unset).
-pub fn AotCodeTable.module_va_gen(table: AotCodeTable, mod_id: u64) -> u64 {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.mod_va_gens.lookup(mod_id) ?? 0u64
-    }
-}
-
-/// Atomically increment the per-module `va_gen` for `mod_id` (wrapping, skipping `0`)
-/// and return the new generation.
-pub fn AotCodeTable.bump_module_va_gen(table: AotCodeTable, mod_id: u64) -> u64 {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let prev = st.mod_va_gens.lookup(mod_id) ?? 0u64
-        let next = std.u64.wrapping_add(prev, 1u64)
-        if next == 0u64 {
-            next = 1u64
-        }
-        st.mod_va_gens.insert(mod_id, next)
-        next
-    }
-}
-
-/// Remove a batch of exact `guest_rip` entries from the active map and `ProbeTab`.
-/// When `permanent == false`, removed entries are retained in the dead set so
-/// `revive_batch` / `revive_va_range` can restore them after verifying unchanged bytes;
-/// when `permanent == true`, any previously stashed entry for `rip` is also discarded.
-/// Returns the number of live entries newly killed.
-pub fn AotCodeTable.kill_batch(
-    table: AotCodeTable,
-    rips: [u64],
-    permanent: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if rips.is_empty() {
-        return 0u64
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let killed: u64 = 0u64
-        let cur_enter = std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) }
-        let lost_enter = false
-        for rip in rips {
-            if st.entries.remove(rip) is .Some(old_ent) {
-                if !permanent {
-                    st.killed.insert(rip, old_ent)
-                } else {
-                    let _ = st.killed.remove(rip)
-                }
-                if st.enter_addr_explicit == 0u64 && cur_enter != 0u64 && old_ent.enter_addr == cur_enter {
-                    lost_enter = true
-                }
-                killed += 1u64
-            } else if permanent {
-                let _ = st.killed.remove(rip)
-            }
-        }
-        if killed > 0u64 {
-            if lost_enter {
-                let _ = aot_recompute_enter_addr_locked(table, st)
-            }
-            let new_gen = aot_bump_gen_locked(mut st)
-            if st.defer_publish {
-                aot_unpublish_probe_locked(table, mut st)
-            } else {
-                aot_publish_probe_locked(table, mut st)
-            }
-            aot_publish_meta(table, st.entries.len(), new_gen)
-        }
-        killed
-    }
-}
-
-/// Kill every live entry whose guest byte span overlaps `[base, base + len)`, removing
-/// it from the active map and `ProbeTab`. When `permanent == false`, entries are stashed
-/// for revival; when `permanent == true`, overlapping stashed entries are also discarded.
-/// Returns the number of live entries newly killed.
-pub fn AotCodeTable.kill_va_range(
-    table: AotCodeTable,
-    base: u64,
-    len: u64,
-    permanent: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 {
-        return 0u64
-    }
-    let to_kill: Vec<u64> = []
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        for rip in st.entries.keys_view() {
-            if st.entries.get_view(rip) is .Some(ent) {
-                let span = if ent.guest_bytes > 0u32 {
-                    ent.guest_bytes.to_u64()
-                } else {
-                    ent.insn_count.to_u64() * 15u64
-                }
-                if aot_ranges_overlap(rip, span, base, len) {
-                    to_kill.push(rip)
-                }
-            }
-        }
-        if permanent && !st.killed.is_empty() {
-            let drop_k: Vec<u64> = []
-            for rip in st.killed.keys_view() {
-                if st.killed.get_view(rip) is .Some(ent) {
-                    let span = if ent.guest_bytes > 0u32 {
-                        ent.guest_bytes.to_u64()
-                    } else {
-                        ent.insn_count.to_u64() * 15u64
-                    }
-                    if aot_ranges_overlap(rip, span, base, len) {
-                        drop_k.push(rip)
-                    }
-                }
-            }
-            for rip in drop_k {
-                let _ = st.killed.remove(rip)
-            }
-        }
-    }
-    table.kill_batch(to_kill.view_of(), permanent)
-}
-
-/// Restore the specified `rips` from the revivable killed set back into the active map
-/// and `ProbeTab` (callers must verify original guest bytes match first). Returns the
-/// number of entries restored.
-pub fn AotCodeTable.revive_batch(
-    table: AotCodeTable,
-    rips: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if rips.is_empty() {
-        return 0u64
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        if st.killed.is_empty() {
-            return 0u64
-        }
-        let revived: u64 = 0u64
-        let cur_enter = std.sync.Shared.with(table.enter_addr) { e => e.load(.Acquire) }
-        for rip in rips {
-            if st.killed.remove(rip) is .Some(ent) {
-                if !st.entries.contains(rip) {
-                    if st.enter_addr_explicit == 0u64
-                        && cur_enter == 0u64
-                        && ent.is_pinned
-                        && ent.enter_addr != 0u64
-                        && (ent.enter_addr & 3u64) == 0u64
-                    {
-                        cur_enter = ent.enter_addr
-                        std.sync.Shared.with(table.enter_addr) { e => e.store(cur_enter, .Release) }
-                    }
-                    st.entries.insert(rip, ent)
-                    revived += 1u64
-                }
-            }
-        }
-        if revived > 0u64 {
-            let new_gen = aot_bump_gen_locked(mut st)
-            if st.defer_publish {
-                aot_unpublish_probe_locked(table, mut st)
-            } else {
-                aot_publish_probe_locked(table, mut st)
-            }
-            aot_publish_meta(table, st.entries.len(), new_gen)
-        }
-        revived
-    }
-}
-
-/// Restore every revivable killed entry overlapping `[base, base + len)` back into the
-/// active map and `ProbeTab` (callers must verify original guest bytes match first).
-pub fn AotCodeTable.revive_va_range(
-    table: AotCodeTable,
-    base: u64,
-    len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 {
-        return 0u64
-    }
-    let to_revive: Vec<u64> = []
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        for rip in st.killed.keys_view() {
-            if st.killed.get_view(rip) is .Some(ent) {
-                let span = if ent.guest_bytes > 0u32 {
-                    ent.guest_bytes.to_u64()
-                } else {
-                    ent.insn_count.to_u64() * 15u64
-                }
-                if aot_ranges_overlap(rip, span, base, len) {
-                    to_revive.push(rip)
-                }
-            }
-        }
-    }
-    table.revive_batch(to_revive.view_of())
-}
-
-/// Return the number of revivable killed entries currently retained in `table`.
-pub fn AotCodeTable.killed_count(table: AotCodeTable) -> u64 {
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.killed.len()
-    }
-}
-
-/// Look up `rip` in `table`, querying the immutable lock-free `ProbeTab` first
-/// (zero mutex on normal hits and misses) and falling back to the mutex-guarded
-/// backing map only for `PROBE_META_FLAG_FALLBACK` entries or when unpublished.
-pub fn AotCodeTable.lookup(
-    table: AotCodeTable,
-    rip: u64,
-) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
-    aot_table_lookup(table, rip)
-}
-
-/// Release this handle to the shared `AotCodeTable`, freeing the active `ProbeTab`,
-/// every retired `ProbeTab`, and any allocated `ptr_cell` via `vm_free` once the
-/// last handle drops (race-free via `Shared.release_mutex_with`).
-pub fn AotCodeTable.release(move table: AotCodeTable) needs { port_guest_mem.GuestMemSys } {
-    let AotCodeTable { inner, gen, count, probe_ptr, ptr_cell, readers, pinned, enter_addr } = table
-    std.sync.Shared.release_mutex_with(move inner) { move st =>
-        free_aot_table_inner(move st)
-    }
-    std.sync.Shared.release_atomic(move gen)
-    std.sync.Shared.release_atomic(move count)
-    std.sync.Shared.release_atomic(move probe_ptr)
-    std.sync.Shared.release_atomic(move ptr_cell)
-    std.sync.Shared.release_atomic(move readers)
-    std.sync.Shared.release_atomic(move pinned)
-    std.sync.Shared.release_atomic(move enter_addr)
-}
-
-/// Release this handle to the shared `AotCodeTable` without requiring
-/// `GuestMemSys` (for callers whose teardown helper is effect-free, such as
-/// `JitExecState.destroy` or `RunnerHandle.close`). Call `release(move table)`
-/// when `GuestMemSys` is in scope, or call `clear()` (and `dispose_probe_tab()`
-/// if `probe_tab_atomic_slot()` was allocated) before dropping the final handle
-/// here so no `vm_alloc` mapping remains unfreed.
-pub fn AotCodeTable.destroy(move table: AotCodeTable) {
-    let AotCodeTable { inner, gen, count, probe_ptr, ptr_cell, readers, pinned, enter_addr } = table
-    std.sync.Shared.release_mutex(move inner)
-    std.sync.Shared.release_atomic(move gen)
-    std.sync.Shared.release_atomic(move count)
-    std.sync.Shared.release_atomic(move probe_ptr)
-    std.sync.Shared.release_atomic(move ptr_cell)
-    std.sync.Shared.release_atomic(move readers)
-    std.sync.Shared.release_atomic(move pinned)
-    std.sync.Shared.release_atomic(move enter_addr)
-}
-
-/// Cold-path reverse lookup locating the AOT block whose host code span contains
-/// `host_pc` (exact when `host_bytes != 0`, else closest preceding block within
-/// 64 KiB). Safe only outside async-signal context.
-priv fn aot_find_block_by_host_pc(
-    table: AotCodeTable,
-    host_pc: u64,
-) -> Option<(u64, AotBlockEntry)> {
-    if host_pc == 0u64 || table.len() == 0u64 {
-        return .None
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        let keys = st.entries.keys_view()
-        let vals = st.entries.values_view()
-        let n = keys.len()
-        if vals.len() != n {
-            return .None
-        }
-        let best_dist: u64 = 65536u64
-        let best: Option<(u64, AotBlockEntry)> = .None
-        let i: u64 = 0u64
-        while i < n {
-            let ent = vals[i]
-            if ent.host_addr != 0u64 && host_pc >= ent.host_addr {
-                let d = host_pc - ent.host_addr
-                if ent.host_bytes != 0u32 {
-                    if d < ent.host_bytes.to_u64() {
-                        return .Some((keys[i], ent))
-                    }
-                } else if d < best_dist {
-                    best_dist = d
-                    best = .Some((keys[i], ent))
-                }
-            }
-            if ent.cold_addr != 0u64 && ent.cold_bytes != 0u32 && host_pc >= ent.cold_addr {
-                if (host_pc - ent.cold_addr) < ent.cold_bytes.to_u64() {
-                    return .Some((keys[i], ent))
-                }
-            }
-            i += 1u64
-        }
-        best
-    }
-}
-
-priv fn aot_table_lookup(
-    table: AotCodeTable,
-    rip: u64,
-) -> Option<AotBlockEntry> needs { port_guest_mem.GuestMemSys } {
-    if rip == 0u64 {
-        return .None
-    }
-    // `SeqCst` pin before `SeqCst` load of `probe_ptr` pairs with the writer's
-    // `SeqCst` store of `probe_ptr` before `SeqCst` load of `readers`.
-    std.sync.Shared.with(table.readers) { r =>
-        let _ = r.fetch_add(1u64, .SeqCst)
-    }
-    let base = std.sync.Shared.with(table.probe_ptr) { p => p.load(.SeqCst) }
-    if base != 0u64 {
-        let res = probe_tab_lookup_raw(base, rip)
-        std.sync.Shared.with(table.readers) { r =>
-            let _ = r.fetch_sub(1u64, .Release)
-        }
-        match res {
-            .Hit(ent) => {
-                let out_ent = ent
-                if out_ent.is_pinned && out_ent.enter_addr == 0u64 {
-                    out_ent.enter_addr = table.enter_addr()
-                }
-                return .Some(out_ent)
-            }
-            .Miss => return .None
-            .Fallback => {}
-        }
-    } else {
-        std.sync.Shared.with(table.readers) { r =>
-            let _ = r.fetch_sub(1u64, .Release)
-        }
-        if table.len() == 0u64 {
-            return .None
-        }
-    }
-    std.sync.Shared.with_mutex(table.inner) { mut st =>
-        st.entries.lookup(rip)
-    }
-}
+// `AotCodeTable` and `AotBlockEntry` live in `aot_table.blood`.
 
 @derive(Copy, Eq, Hash, Show)
 priv struct FastBlockSlot {
@@ -1193,6 +247,18 @@ priv struct JitExecInner {
     static_fast_thunks: Map<u64, StaticFastThunkRec>
     static_fast_thunk_vas: Vec<u64>
     static_fast_thunks_in_rt: bool
+    static_fast_thunks_in_probe: bool
+    // Lazy `--aot-only` fallback `FastBlockCache` (`fast_loops` + `interp_arm64.S`)
+    // plus a tiny dedicated 8-slot cache for trapped pure-register self-loops.
+    fast_cache: x86_exec.FastBlockCache
+    loop_cache: x86_exec.FastBlockCache
+    fast_cache_inited: bool
+    fast_cache_dc_seen: bool
+    fast_cache_last_dc_inv: u64
+    fast_cache_last_dc_cap: u64
+    fast_blk_tags: Vec<u32>
+    fast_blk_info: Vec<u16>
+    fast_blk_gen: u32
     // Lazily allocated 1-page `PROT_RW` trap snapshot + `GuardTrap` + `StepPkt` buffer.
     trap_buf_va: u64
     trap_buf_len: u64
@@ -1316,6 +382,16 @@ priv fn state_with_ic_capacity(
             static_fast_thunks: Map.new()
             static_fast_thunk_vas: []
             static_fast_thunks_in_rt: false
+            static_fast_thunks_in_probe: false
+            fast_cache: x86_exec.FastBlockCache.new()
+            loop_cache: x86_exec.FastBlockCache.with_capacity(64u64, 8u64)
+            fast_cache_inited: false
+            fast_cache_dc_seen: false
+            fast_cache_last_dc_inv: 0u64
+            fast_cache_last_dc_cap: 0u64
+            fast_blk_tags: []
+            fast_blk_info: []
+            fast_blk_gen: 1u32
             trap_buf_va: 0u64
             trap_buf_len: 0u64
             last_hw_fault: .None
@@ -1359,6 +435,8 @@ pub fn JitExecState.set_aot_table(mut state: JitExecState, move table: AotCodeTa
         slot.bailout_rips = Map.new()
         slot.stub_probe_cell = 0u64
         slot.stub_rt_dirty = true
+        slot.static_fast_thunks_in_probe = false
+        clear_fast_cache_locked(mut slot)
         bump_fast_gen(mut slot)
     }
 }
@@ -1371,6 +449,7 @@ pub fn JitExecState.set_aot_only(state: JitExecState, enabled: bool) {
         if slot.aot_only != enabled {
             slot.aot_only = enabled
             slot.stub_rt_dirty = true
+            clear_fast_cache_locked(mut slot)
             bump_fast_gen(mut slot)
         }
         if enabled {
@@ -1646,6 +725,7 @@ pub fn JitExecState.register_static_fast_thunk(
         }
         slot.static_fast_thunks.insert(guest_va, StaticFastThunkRec { host_addr, kind })
         slot.static_fast_thunks_in_rt = false
+        slot.static_fast_thunks_in_probe = false
         if slot.stub_rt.is_allocated() && !slot.stub_rt_clean {
             slot.stub_rt_dirty = true
         }
@@ -1817,6 +897,7 @@ pub fn JitExecState.release(move state: JitExecState) needs { port_guest_mem.Gue
             destroy_trap_buf_locked(mut slot)
             destroy_ic_table_locked(mut slot)
             destroy_stub_rt_locked(mut slot)
+            release_fast_cache_locked(mut slot)
         }
     }
     let JitExecState { inner, aot } = state
@@ -1934,6 +1015,7 @@ priv fn runner_release_and_destroy(move state: JitExecState) needs { port_guest_
                 }
             }
             destroy_trap_buf_locked(mut slot)
+            release_fast_cache_locked(mut slot)
         }
     }
     let JitExecState { inner, aot } = state
@@ -2001,6 +1083,7 @@ priv fn clear_meta_only(mut slot: JitExecInner) {
     for tag in mut slot.hot_tags {
         tag = 0u64
     }
+    clear_fast_cache_locked(mut slot)
     bump_fast_gen(mut slot)
 }
 
@@ -2559,6 +1642,31 @@ priv fn sync_static_fast_thunks_locked(
         slot.stub_rt.set_fast_tls_mask(slot.fast_thunk_tls_mask)
         slot.fast_thunk_cfg_dirty = false
     }
+}
+
+priv fn sync_static_fast_thunks_to_probe_locked(
+    mut slot: JitExecInner,
+    aot: AotCodeTable,
+) needs { port_guest_mem.GuestMemSys } {
+    if slot.static_fast_thunks_in_probe || slot.static_fast_thunk_vas.is_empty() {
+        return
+    }
+    let skip_jit_ft = !slot.aot_only && !slot.fast_thunks.is_empty()
+    let items: Vec<(u64, u64)> = []
+    let n = slot.static_fast_thunk_vas.len()
+    for i in 0u64..n {
+        let va = slot.static_fast_thunk_vas[i]
+        if skip_jit_ft && slot.fast_thunks.contains(va) {
+            continue
+        }
+        if slot.static_fast_thunks.lookup(va) is .Some(rec) {
+            items.push((va, rec.host_addr))
+        }
+    }
+    if !items.is_empty() {
+        aot_sync_static_fast_thunks(aot, items.view_of())
+    }
+    slot.static_fast_thunks_in_probe = true
 }
 
 priv fn maybe_reinsert_static_fast_thunk_locked(
@@ -3179,6 +2287,8 @@ priv fn sync_generations(
             invalidate_ic_entries_locked(mut slot)
             invalidate_stub_rt_locked(mut slot)
             unpatch_aot_links_locked(mut slot)
+            clear_fast_cache_locked(mut slot)
+            slot.static_fast_thunks_in_probe = false
             slot.last_aot_gen = agen
             slot.last_aot_len = aot.len()
         }
@@ -3369,6 +2479,7 @@ priv fn run_burst_locked(
     let stats = x86_exec.JitBurstStats.zero()
     slot.last_hw_fault = .None
     sync_generations(mut slot, arena, hooks, aot)
+    sync_fast_cache_with_decode_cache(mut slot, decode_cache)
     let trap_buf: u64 = if ExecTrap.is_trapped() && port_signals.is_installed() {
         ensure_trap_buf_locked(mut slot) ?? 0u64
     } else {
@@ -3410,6 +2521,9 @@ priv fn run_burst_locked(
     let os_tid_loaded = false
     if (!aot_abi_matches || !use_stubs) && slot.has_aot_external_links {
         unpatch_aot_links_locked(mut slot)
+    }
+    if static_ft_active && !slot.static_fast_thunks_in_probe && aot_active && aot_pinned {
+        sync_static_fast_thunks_to_probe_locked(mut slot, aot)
     }
     let pinned_aot = false
     defer {
@@ -3499,6 +2613,17 @@ priv fn run_burst_locked(
             if fe.gen == slot.fast_gen && fe.rip == rip {
                 if (fe.flags & FAST_FLAG_BAILOUT) != 0u8 {
                     pending_ic_site = .None
+                    if slot.aot_only {
+                        if run_aot_only_fast_fallback(
+                            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+                            saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+                            ctx, remaining, mut decode_cache, has_hooks, hooks,
+                            aot_active, aot, mut pinned_aot, mut stats,
+                        ) is .Some(done) {
+                            return done
+                        }
+                        continue
+                    }
                     if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
                         return done
                     }
@@ -3552,7 +2677,12 @@ priv fn run_burst_locked(
                 fast_map_store(mut slot, rip, 0u64, 0u64, 0u32, FAST_FLAG_BAILOUT)
             }
             pending_ic_site = .None
-            if step_interp_synced(mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded, ctx, mut decode_cache, hooks, mut stats) is .Some(done) {
+            if run_aot_only_fast_fallback(
+                mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+                saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+                ctx, remaining, mut decode_cache, has_hooks, hooks,
+                aot_active, aot, mut pinned_aot, mut stats,
+            ) is .Some(done) {
                 return done
             }
             continue
@@ -3951,6 +3081,9 @@ priv fn run_burst_locked(
                 }
                 if !stub_probe_synced {
                     if aot_abi_matches {
+                        if static_ft_active && !pinned_aot {
+                            sync_static_fast_thunks_to_probe_locked(mut slot, aot)
+                        }
                         if !pinned_aot {
                             aot.reader_enter()
                             pinned_aot = true
@@ -3968,7 +3101,7 @@ priv fn run_burst_locked(
                     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_TABLE, cur_ctx)
                     stub_ctx_in_buf = cur_ctx
                 }
-                if ft_active {
+                if ft_active || (aot_abi_matches && aot_has_fast_thunks(aot)) {
                     if jit_ft_active {
                         if ensure_fast_thunks_ready_locked(mut slot, mut arena) is .Err(e) {
                             if force_frozen_tsc {
@@ -4001,6 +3134,9 @@ priv fn run_burst_locked(
                 }
                 if !stub_probe_synced {
                     if aot_pinned {
+                        if static_ft_active && !pinned_aot {
+                            sync_static_fast_thunks_to_probe_locked(mut slot, aot)
+                        }
                         if !pinned_aot {
                             aot.reader_enter()
                             pinned_aot = true
@@ -4018,7 +3154,7 @@ priv fn run_burst_locked(
                     port_guest_mem.GuestMemSys.wr_u64(cpu_buf_addr + x86_cpu.OFF_TABLE, cur_ctx)
                     stub_ctx_in_buf = cur_ctx
                 }
-                if static_ft_active {
+                if static_ft_active || (aot_pinned && aot_has_fast_thunks(aot)) {
                     if !os_tid_loaded {
                         os_tid_cached = normalized_os_tid()
                         os_tid_loaded = true
@@ -4110,7 +3246,7 @@ priv fn run_burst_locked(
         if force_frozen_tsc {
             port_guest_mem.GuestMemSys.wr_u8(cpu_buf_addr + x86_cpu.OFF_TSC_MODE, saved_tsc_mode)
         }
-        if ft_active && blk_is_pinned {
+        if (ft_active || (aot_pinned && aot_has_fast_thunks(aot))) && blk_is_pinned {
             sync_fast_thunk_last_err(slot, cpu_buf_addr)
         }
         if eff_opts.hw_fpcr
@@ -4317,12 +3453,15 @@ priv fn invalidate_state_range(
             }
             return (jit_removed + aot_removed, .None)
         }
-        // Always bump `fast_gen` even when `bailout_rips` and `slot.cache` are empty
-        // so direct-mapped `fast_map` entries (including AOT hits) never stay stale.
+        // Always bump `fast_gen` and flush `fast_cache` even when `bailout_rips` and
+        // `slot.cache` are empty so direct-mapped `fast_map` and `--aot-only`
+        // `FastBlockCache` entries never stay stale (including `(1, 0)` local flushes).
         bump_fast_gen(mut slot)
         if len == 0u64 {
+            invalidate_fast_cache_range_locked(mut slot, start, 0u64)
             return (0u64, .None)
         }
+        invalidate_fast_cache_range_locked(mut slot, start, len)
         invalidate_stub_rt_locked(mut slot)
         if !slot.bailout_rips.is_empty() {
             slot.bailout_rips = Map.new()
@@ -4441,6 +3580,25 @@ priv fn state_invalidate_stub_rt_for_test(state: JitExecState) needs { port_gues
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.stub_rt_clean = false
         invalidate_stub_rt_locked(mut slot)
+    }
+}
+
+priv fn state_stub_jit_set_for_test(
+    state: JitExecState,
+    guest_va: u64,
+) -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        if !slot.stub_rt.is_allocated() || slot.stub_rt.jit_base == 0u64 || guest_va == 0u64 {
+            return (0u64, 0u64, 0u64, 0u64)
+        }
+        let idx = (std.u64.wrapping_mul(guest_va, x86_jit.STUB_FIB_MULT) >> slot.stub_rt.jit_shift.to_u32()) & slot.stub_rt.jit_mask
+        let base = slot.stub_rt.jit_base + idx * x86_jit.STUB_JIT_SET_BYTES
+        (
+            port_guest_mem.GuestMemSys.rd_u64(base),
+            port_guest_mem.GuestMemSys.rd_u64(base + 8u64),
+            port_guest_mem.GuestMemSys.rd_u64(base + 16u64),
+            port_guest_mem.GuestMemSys.rd_u64(base + 24u64),
+        )
     }
 }
 

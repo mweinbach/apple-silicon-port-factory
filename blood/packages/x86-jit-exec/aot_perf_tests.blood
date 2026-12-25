@@ -1,0 +1,630 @@
+/// Regression and unit tests for:
+/// 1. `--aot-only` fast-block fallback (`FastBlockCache` + `fast_loops` + `interp_arm64.S`
+///    and trapped `STEP_MODE_BURST`) returning cleanly to AOT with zero `MAP_JIT`.
+/// 2. SMC / `VirtualProtect` invalidation of per-thread `FastBlockCache` / `loop_cache`
+///    (and intra-burst SMC in trapped `STEP_MODE_BURST`).
+/// 3. Compact `AotTableInner` (no duplicate `entries` map): clean vs fallback/killed/revived
+///    parity, `host_bytes`/`cold_addr`/`cold_bytes` reverse PC lookup, `enter_addr` rotation,
+///    and single-publish `defer_publish` across disjoint/overlapping bulk loads.
+/// 4. `APFT` static PIC fast-thunk pinning in `ProbeTab` surviving `jit_table` FIFO eviction
+///    and `ic_table` churn without a host-call bounce, with zero redundant rebuilds.
+namespace x86_jit_exec
+
+@overflow(wrap)
+priv fn perf_test_emit_rel32_call(mut out: Vec<u8>, cur_va: u64, target_va: u64) {
+    out.push(0xE8u8)
+    let rel = std.u64.wrapping_sub(target_va, cur_va + 5u64).to_u32()
+    push_u32_le(mut out, rel)
+}
+
+@overflow(wrap)
+priv fn perf_test_emit_rel32_jmp(mut out: Vec<u8>, cur_va: u64, target_va: u64) {
+    out.push(0xE9u8)
+    let rel = std.u64.wrapping_sub(target_va, cur_va + 5u64).to_u32()
+    push_u32_le(mut out, rel)
+}
+
+@overflow(wrap)
+priv fn perf_test_jit_set_idx(va: u64, shift: u32, mask: u64) -> u64 {
+    (std.u64.wrapping_mul(va, x86_jit.STUB_FIB_MULT) >> shift) & mask
+}
+
+priv fn perf_test_compile_pinned_aot(
+    rip: u64,
+    bank: x86_jit.PinnedStubBank,
+    guard_ic: bool,
+    mut aot_arena: x86_exec.JitArena,
+) -> (u64, u32, u32, u32) needs { port_guest_mem.GuestMemSys } fails { x86_jit.JitError } {
+    let opts = x86_jit.JitOptions.new_pinned()
+    opts.budget_light = false
+    let dc = x86_exec.DecodeCache.with_capacity(64u64)
+    let insns = x86_jit.decode_guest_block(rip, opts.max_insns, 64u32, mut dc)?
+    let sopts = x86_jit.StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: guard_ic
+        enable_ic: true
+        enable_ras: true
+    }
+    let .Compiled(sb) = x86_jit.compile_block_outcome_with_stubs(insns.view_of(), opts, x86_jit.FLAG_ALL, sopts)? else {
+        fail .EmptyBlock
+    }
+    let blk = move sb.block
+    let sites = move sb.stub_sites
+    let host = x86_jit.emit_block_with_pinned_stubs(mut blk, sites.view_of(), bank, mut aot_arena)?
+    (host, blk.insn_count, blk.guest_bytes, blk.host_bytes)
+}
+
+test "aot_only fast_cache fallback runs fast_loops and interp_arm64 with zero MAP_JIT" {
+    provide { port_guest_mem.GuestMemSys } {
+        // Note: intentionally runs even when `jit_available() == false` (no `JitArena` alloc).
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        defer {
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(data_pg, data_len)).is_ok()
+        }
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+
+        // 1. Dead-flag ALU prefix (eligible for `interp_arm64.S`) + `cmp` + `ret`:
+        //    `mov eax, 10; add eax, 5; xor edx, edx; mov ecx, 3; add eax, ecx; cmp eax, 18; ret`
+        let p_arm64 = code_pg + 0x00u64
+        port_guest_mem.write_from(p_arm64, [
+            0xB8u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, // mov eax, 10
+            0x83u8, 0xC0u8, 0x05u8,                 // add eax, 5
+            0x31u8, 0xD2u8,                         // xor edx, edx
+            0xB9u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, // mov ecx, 3
+            0x01u8, 0xC8u8,                         // add eax, ecx
+            0x83u8, 0xF8u8, 0x12u8,                 // cmp eax, 18
+            0xC3u8,                                 // ret
+        ])?
+
+        // 2. Counted self-loop (eligible for `fast_loops`):
+        //    `mov eax, 0; L: add eax, 3; dec ecx; jnz L; ret`
+        let p_loop = code_pg + 0x40u64
+        port_guest_mem.write_from(p_loop, [
+            0x31u8, 0xC0u8,         // xor eax, eax
+            0x83u8, 0xC0u8, 0x03u8, // add eax, 3
+            0xFFu8, 0xC9u8,         // dec ecx
+            0x75u8, 0xF9u8,         // jnz -7
+            0xC3u8,                 // ret
+        ])?
+
+        // 3. Memory sum loop (`rcx` = ptr, `rdx` = count)
+        let p_memsum = code_pg + 0x80u64
+        port_guest_mem.write_from(p_memsum, [
+            0x48u8, 0x31u8, 0xC0u8,       // xor rax, rax
+            0x48u8, 0x03u8, 0x01u8,       // add rax, [rcx]
+            0x48u8, 0x83u8, 0xC1u8, 0x08u8, // add rcx, 8
+            0x48u8, 0xFFu8, 0xCAu8,       // dec rdx
+            0x75u8, 0xF4u8,               // jnz -12
+            0xC3u8,                       // ret
+        ])?
+        for i in 0u64..16u64 {
+            port_guest_mem.wr_u64(data_pg + i * 8u64, i + 1u64)?
+        }
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        let obs = st.share()
+        defer obs.release()
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            let r1 = eng.call_guest_jit_no_hooks(mut c, p_arm64, x86_exec.GuestArgs.empty(), 64u64)?
+            assert r1 is .Returned { rax: 18u64, .. }
+            assert c.zf
+            assert eng.jit.capacity_bytes() == 0u64
+
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let r2 = eng.call_guest_jit_no_hooks(mut c, p_loop, x86_exec.GuestArgs.regs(100u64, 0u64, 0u64, 0u64), 2000u64)?
+            assert r2 is .Returned { rax: 300u64, .. }
+
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let r3 = eng.call_guest_jit_no_hooks(mut c, p_memsum, x86_exec.GuestArgs.regs(data_pg, 16u64, 0u64, 0u64), 2000u64)?
+            assert r3 is .Returned { rax: 136u64, .. }
+
+            let (fills, fast_steps, _loop_iters, arm64_steps, _inv) = state_fast_cache_stats_for_test(obs)
+            assert fills >= 3u64
+            assert fast_steps >= 300u64
+            assert arm64_steps >= 3u64
+            assert obs.cached_blocks() == 0u64
+            assert eng.jit.capacity_bytes() == 0u64
+
+            // Exact `StepLimit` on infinite loop `eb fe`
+            let p_inf = code_pg + 0xC0u64
+            port_guest_mem.write_from(p_inf, [0xEBu8, 0xFEu8])?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let r_lim = eng.call_guest_jit_no_hooks(mut c, p_inf, x86_exec.GuestArgs.empty(), 25u64)?
+            assert r_lim == .StepLimit { rip: p_inf, steps: 25u64 }
+        }
+    }
+}
+
+test "aot_only fast_cache returns cleanly to AOT on call jmp ret and fallthrough" {
+    provide { port_guest_mem.GuestMemSys, std.sys.SystemEnv } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.with_default_size()?
+        defer {
+            let _ = (try aot_arena.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            assert_tls_eq(before)
+        }
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+        let bank = x86_jit.emit_pinned_stub_bank(mut aot_arena)?
+
+        // AOT callee: `add ecx, 10; mov eax, ecx; ret`
+        let p_aot_fn = code_pg + 0x100u64
+        port_guest_mem.write_from(p_aot_fn, [0x83u8, 0xC1u8, 0x0Au8, 0x89u8, 0xC8u8, 0xC3u8])?
+        // AOT tail: `add eax, 100; ret`
+        let p_aot_tail = code_pg + 0x120u64
+        port_guest_mem.write_from(p_aot_tail, [0x83u8, 0xC0u8, 0x64u8, 0xC3u8])?
+        // Uncompiled entry calling AOT callee, then `add eax, 5`, then tail-jumping to AOT tail.
+        let p_miss = code_pg + 0x00u64
+        let mb: Vec<u8> = []
+        push_bytes(mut mb, [0x83u8, 0xC1u8, 0x01u8]) // add ecx, 1
+        perf_test_emit_rel32_call(mut mb, p_miss + mb.len(), p_aot_fn)
+        push_bytes(mut mb, [0x83u8, 0xC0u8, 0x05u8]) // add eax, 5
+        perf_test_emit_rel32_jmp(mut mb, p_miss + mb.len(), p_aot_tail)
+        port_guest_mem.write_from(p_miss, mb.view_of())?
+
+        // Uncompiled fallthrough straight into `p_aot_tail` (`mov eax, 7` at `p_aot_tail - 5`).
+        let p_fall = p_aot_tail - 5u64
+        port_guest_mem.write_from(p_fall, [0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8])?
+
+        let (hf, icf, gbf, hbf) = perf_test_compile_pinned_aot(p_aot_fn, bank, false, mut aot_arena)?
+        let (ht, ict, gbt, hbt) = perf_test_compile_pinned_aot(p_aot_tail, bank, false, mut aot_arena)?
+
+        let tbl = AotCodeTable.new()
+        tbl.set_pinned(true)
+        assert tbl.insert_batch([
+            (p_aot_fn, AotBlockEntry { host_addr: hf, chain_addr: hf, insn_count: icf, guest_bytes: gbf, is_pinned: true, enter_addr: bank.enter(), host_bytes: hbf }),
+            (p_aot_tail, AotBlockEntry { host_addr: ht, chain_addr: ht, insn_count: ict, guest_bytes: gbt, is_pinned: true, enter_addr: bank.enter(), host_bytes: hbt }),
+        ]) == 2u64
+        let tbl_hold = tbl.share()
+        defer tbl_hold.release()
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        st.set_aot_table(move tbl)
+        let obs = st.share()
+        defer obs.release()
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+
+            let hook_va: u64 = 0xFFFF_4000_1234_0000u64
+            let _ = eng.hooks.register(hook_va, "t.dll", "h", x86_exec.HOOK_FLAG_NONE)?
+
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            let r = eng.call_guest_jit(mut c, p_miss, x86_exec.GuestArgs.regs(4u64, 0u64, 0u64, 0u64), 200u64) { _call, mut _u =>
+                .Return { rax: 0u64 }
+            }?
+            // (4 + 1) + 10 + 5 + 100 = 120
+            assert r is .Returned { rax: 120u64, .. }
+            assert obs.aot_hits() >= 2u64
+            assert eng.jit.capacity_bytes() == 0u64
+
+            // Fallthrough from uncompiled block directly into AOT block.
+            let h_before = obs.aot_hits()
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let rf = eng.call_guest_jit(mut c, p_fall, x86_exec.GuestArgs.empty(), 64u64) { _call, mut _u =>
+                .Return { rax: 0u64 }
+            }?
+            assert rf is .Returned { rax: 107u64, .. }
+            assert obs.aot_hits() > h_before
+            assert eng.jit.capacity_bytes() == 0u64
+
+            // Real host hook called from uncompiled block still dispatches cleanly.
+            let p_hook_call = code_pg + 0x160u64
+            // `mov rax, rcx; call rax; ret`
+            port_guest_mem.write_from(p_hook_call, [0x48u8, 0x89u8, 0xC8u8, 0xFFu8, 0xD0u8, 0xC3u8])?
+            let h_hits: u64 = 0u64
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            let rh = eng.call_guest_jit(mut c, p_hook_call, x86_exec.GuestArgs.regs(hook_va, 0u64, 0u64, 0u64), 64u64) { call, mut _u =>
+                h_hits += 1u64
+                assert call.target_va == hook_va
+                .Return { rax: 0xBEEFu64 }
+            }?
+            assert h_hits == 1u64 && rh is .Returned { rax: 0xBEEFu64, .. }
+        }
+    }
+}
+
+test "aot_only SMC invalidation flushes FastBlockCache in untrapped and trapped modes" {
+    provide { port_guest_mem.GuestMemSys, port_signals.SignalSyms, JitExecSyms } {
+        let _ = (try port_signals.install()).is_ok()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (none_pg, none_len) = alloc_rw_page()?
+        let _ = (try port_guest_mem.vm_protect(none_pg, none_len, port_guest_mem.PROT_NONE)).is_ok()
+        defer {
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(none_pg, none_len)).is_ok()
+        }
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+        let p_fn = code_pg + 0x00u64
+        // `mov eax, 0x1111; ret`
+        port_guest_mem.write_from(p_fn, [0xB8u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0xC3u8])?
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        let obs = st.share()
+        defer obs.release()
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, p_fn, x86_exec.GuestArgs.empty(), 32u64)? is .Returned { rax: 0x1111u64, .. }
+            assert state_fast_cache_stats_for_test(obs).0 >= 1u64
+
+            // Patch immediate byte `0x1111 -> 0x2222` and call targeted `invalidate_code_range_jit`.
+            port_guest_mem.write_from(p_fn + 1u64, [0x22u8, 0x22u8])?
+            let _ = eng.invalidate_code_range_jit(p_fn, 6u64)?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, p_fn, x86_exec.GuestArgs.empty(), 32u64)? is .Returned { rax: 0x2222u64, .. }
+
+            // Patch again (`0x3333`) and invoke `JitRunner.invalidate_range(1, 0)` (local flush).
+            port_guest_mem.write_from(p_fn + 1u64, [0x33u8, 0x33u8])?
+            let _ = eng.cache.invalidate_range(p_fn, 6u64)
+            let _ = x86_exec.JitRunner.invalidate_range(1u64, 0u64)?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            assert eng.call_guest_jit_no_hooks(mut c, p_fn, x86_exec.GuestArgs.empty(), 32u64)? is .Returned { rax: 0x3333u64, .. }
+        }
+
+        // Trapped mode: pure-reg loop + exact fault in `STEP_MODE_BURST` + SMC flush.
+        let p_trap_fn = code_pg + 0x40u64
+        // `mov eax, 42; mov r12, 0x555; mov ebx, [rcx + 8]; ret`
+        port_guest_mem.write_from(p_trap_fn, [
+            0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8,       // mov eax, 42 (5)
+            0x49u8, 0xC7u8, 0xC4u8, 0x55u8, 0x05u8, 0x00u8, 0x00u8, // mov r12, 0x555 (7)
+            0x8Bu8, 0x59u8, 0x08u8,                       // mov ebx, [rcx + 8] (3)
+            0xC3u8,                                       // ret
+        ])?
+        // Pure-reg counted loop after a stack push (exercises `STEP_MODE_BURST` yield -> `fast_loops`).
+        let p_tloop = code_pg + 0x80u64
+        port_guest_mem.write_from(p_tloop, [
+            0x53u8,                 // push rbx
+            0x31u8, 0xC0u8,         // xor eax, eax
+            0x83u8, 0xC0u8, 0x02u8, // add eax, 2
+            0xFFu8, 0xC9u8,         // dec ecx
+            0x75u8, 0xF9u8,         // jnz -7
+            0x5Bu8,                 // pop rbx
+            0xC3u8,                 // ret
+        ])?
+        let st_t = JitExecState.new_tuned(0u32, 0u32)
+        st_t.set_aot_only(true)
+        let obs_t = st_t.share()
+        defer obs_t.release()
+        provide { JitRunnerLiveTrapped(move st_t) } {
+            let eng_t = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng_t.destroy_jit()).is_ok() }
+
+            let c = x86_cpu.Cpu.new()
+            c.write_gpr(.RSP, rsp_top)
+            let rl = eng_t.call_guest_jit_no_hooks(mut c, p_tloop, x86_exec.GuestArgs.regs(60u64, 0u64, 0u64, 0u64), 2000u64)?
+            assert rl is .Returned { rax: 120u64, .. }
+            assert state_fast_cache_stats_for_test(obs_t).1 > 0u64
+
+            if port_signals.is_installed() {
+                c.reset()
+                c.write_gpr(.RSP, rsp_top)
+                let rf = eng_t.call_guest_jit_no_hooks(mut c, p_trap_fn, x86_exec.GuestArgs.regs(none_pg, 0u64, 0u64, 0u64), 64u64)?
+                assert rf is .Fault { .. }
+                let .Some(hw) = take_last_hw_fault(obs_t) else { assert false; return }
+                assert !hw.from_jit && !hw.is_write
+                assert hw.guest_rip == p_trap_fn + 12u64
+                assert hw.fault_addr == none_pg + 8u64
+                assert c.read_gpr(.RAX) == 42u64
+                assert c.read_gpr(.R12) == 0x555u64
+
+                // Trapped SMC invalidation: patch `p_tloop` increment `2 -> 5` and invalidate.
+                port_guest_mem.write_from(p_tloop + 5u64, [0x05u8])?
+                let _ = eng_t.invalidate_code_range_jit(p_tloop, 12u64)?
+                c.reset()
+                c.write_gpr(.RSP, rsp_top)
+                let rl2 = eng_t.call_guest_jit_no_hooks(mut c, p_tloop, x86_exec.GuestArgs.regs(10u64, 0u64, 0u64, 0u64), 2000u64)?
+                assert rl2 is .Returned { rax: 50u64, .. }
+            }
+            assert eng_t.jit.capacity_bytes() == 0u64
+        }
+    }
+}
+
+test "AotTableInner compact ProbeTab backing parity without entries map" {
+    provide { port_guest_mem.GuestMemSys } {
+        let tbl = AotCodeTable.new()
+        defer tbl.release()
+        tbl.set_pinned(true)
+        tbl.set_defer_publish(true)
+
+        let enter_m1: u64 = 0x2000_0000_0000u64
+        let enter_m2: u64 = 0x3000_0000_0000u64
+
+        // Batch 1 (module 1): 800 clean blocks with host_bytes and split cold tails.
+        let b1: Vec<(u64, AotBlockEntry)> = []
+        for i in 0u64..800u64 {
+            let rip = 0x1_4000_1000u64 + i * 0x20u64
+            let host = if i == 7u64 { enter_m1 + 0x40_0000u64 } else { enter_m1 + 0x1000u64 + i * 0x40u64 }
+            let hb: u32 = if i == 7u64 { 1600u32 } else { (16u64 + (i % 10u64) * 4u64).to_u32() }
+            let ca: u64 = if i == 9u64 { 0x4000_0000_9000u64 } else if i % 4u64 == 0u64 { host + 0x10_0000u64 } else { 0u64 }
+            let cb: u32 = if ca != 0u64 { 32u32 } else { 0u32 }
+            b1.push((rip, AotBlockEntry {
+                host_addr: host
+                chain_addr: host
+                insn_count: (1u64 + (i % 32u64)).to_u32()
+                guest_bytes: 12u32
+                is_pinned: true
+                enter_addr: enter_m1
+                host_bytes: hb
+                cold_addr: ca
+                cold_bytes: cb
+            }))
+        }
+        assert tbl.insert_batch(b1.view_of()) == 800u64
+        assert tbl.probe_tab_ptr() == 0u64
+
+        // Batch 2 (module 2, disjoint): 400 clean blocks + 2 fallback blocks + 1 duplicate of b1[0].
+        let b2: Vec<(u64, AotBlockEntry)> = []
+        for i in 0u64..400u64 {
+            let rip = 0x7_0000_1000u64 + i * 0x20u64
+            let host = enter_m2 + 0x1000u64 + i * 0x40u64
+            b2.push((rip, AotBlockEntry {
+                host_addr: host
+                chain_addr: host
+                insn_count: 2u32
+                guest_bytes: 8u32
+                is_pinned: true
+                enter_addr: enter_m2
+            }))
+        }
+        let rip_fb1: u64 = 0x7_1000_0010u64
+        let ent_fb1 = AotBlockEntry { host_addr: enter_m2 + 0x5000u64, chain_addr: enter_m2 + 0x5000u64, insn_count: 3u32, guest_bytes: 8u32, static_host_call: true, is_pinned: true, enter_addr: enter_m2 }
+        let rip_fb2: u64 = 0x7_1000_0020u64
+        let ent_fb2 = AotBlockEntry { host_addr: enter_m2 + 0x6000u64, chain_addr: enter_m2 + 0x6000u64, insn_count: 70_000u32, guest_bytes: 8u32, is_pinned: true, enter_addr: enter_m2 }
+        b2.push((rip_fb1, ent_fb1))
+        b2.push((rip_fb2, ent_fb2))
+        assert tbl.insert_batch(b2.view_of()) == 402u64
+        // Overlapping duplicate batch while still deferred.
+        assert tbl.insert_batch([b1[0u64], b2[0u64]]) == 0u64
+
+        // Single publish builds `ProbeTab` exactly once and drops `staged_clean`.
+        tbl.set_defer_publish(false)
+        assert aot_table_stats_for_test(tbl).0 == 1u64
+        let (live, ovr, kil, staged, ft) = aot_table_mem_counts_for_test(tbl)
+        assert live == 1202u64 && ovr == 2u64 && kil == 0u64 && staged == 0u64 && ft == 0u64
+        assert tbl.len() == 1202u64
+        assert tbl.enter_addr() == enter_m1
+
+        // Lock-free lookup parity + fallback lookup parity.
+        assert aot_table_lookup_while_locked_for_test(tbl, b1[5u64].0) is .Some(g5) && g5.host_addr == b1[5u64].1.host_addr
+        assert aot_table_lookup_while_locked_for_test(tbl, 0x1_4000_1007u64).is_none()
+        assert tbl.lookup(rip_fb1) == .Some(ent_fb1)
+        assert tbl.lookup(rip_fb2) == .Some(ent_fb2)
+
+        // Reverse PC lookup for oversized `host_bytes = 1600`, near `cold_addr`, and >4 GiB `cold_addr`.
+        assert aot_find_block_by_host_pc(tbl, b1[7u64].1.host_addr + 1500u64) == .Some(b1[7u64])
+        assert aot_find_block_by_host_pc(tbl, b1[7u64].1.host_addr + 1600u64).is_none()
+        assert aot_find_block_by_host_pc(tbl, b1[0u64].1.cold_addr + 16u64) == .Some(b1[0u64])
+        assert aot_find_block_by_host_pc(tbl, b1[9u64].1.cold_addr + 8u64) == .Some(b1[9u64])
+
+        // Kill revivably (clean + fallback), confirm absent, then revive and confirm full fidelity.
+        assert tbl.kill_batch([b1[7u64].0, b1[9u64].0, rip_fb1], false) == 3u64
+        assert tbl.len() == 1199u64 && tbl.killed_count() == 3u64
+        assert tbl.lookup(b1[7u64].0).is_none() && tbl.lookup(rip_fb1).is_none()
+        assert tbl.revive_batch([b1[7u64].0, b1[9u64].0, rip_fb1]) == 3u64
+        assert tbl.len() == 1202u64 && tbl.killed_count() == 0u64
+        assert aot_find_block_by_host_pc(tbl, b1[7u64].1.host_addr + 1500u64) == .Some(b1[7u64])
+        assert aot_find_block_by_host_pc(tbl, b1[9u64].1.cold_addr + 8u64) == .Some(b1[9u64])
+        assert tbl.lookup(rip_fb1) == .Some(ent_fb1)
+
+        // Deferred kill + re-insert before publish (`backing_skip` preserves replacement).
+        tbl.set_defer_publish(true)
+        assert tbl.kill_batch([b1[1u64].0], true) == 1u64
+        assert tbl.lookup(b1[1u64].0).is_none()
+        let repl = AotBlockEntry { host_addr: enter_m1 + 0x9000u64, chain_addr: enter_m1 + 0x9000u64, insn_count: 9u32, guest_bytes: 12u32, is_pinned: true, enter_addr: enter_m1 }
+        assert tbl.insert_batch([(b1[1u64].0, repl)]) == 1u64
+        tbl.set_defer_publish(false)
+        assert tbl.lookup(b1[1u64].0) is .Some(gr) && gr.host_addr == repl.host_addr && gr.insn_count == 9u32
+
+        // Invalidating all of module 1 rotates `enter_addr` to module 2.
+        assert tbl.invalidate_range(0x1_4000_1000u64, 800u64 * 0x20u64) == 800u64
+        assert tbl.len() == 402u64
+        assert tbl.enter_addr() == enter_m2
+    }
+}
+
+test "APFT static fast thunks survive jit_table FIFO eviction via ProbeTab without host bounce" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !ensure_jit_or_skip() {
+            return
+        }
+        let before = snap_tls()
+        let (code_pg, code_len) = alloc_rw_page()?
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let aot_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        defer {
+            let _ = (try aot_arena.destroy()).is_ok()
+            let _ = (try port_guest_mem.vm_free(code_pg, code_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(stack_pg, stack_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(teb_pg, teb_len)).is_ok()
+            let _ = (try port_guest_mem.vm_free(data_pg, data_len)).is_ok()
+            assert_tls_eq(before)
+        }
+        port_guest_mem.zero(teb_pg, teb_len)?
+        port_guest_mem.zero(data_pg, data_len)?
+        port_guest_mem.wr_u32(teb_pg + 0x48u64, 0x1357_2468u32)? // GetCurrentThreadId TID
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+
+        // Build offline bank 0 with `PinnedStubBank` + `APFT` static fast-thunk table.
+        let sb_img = x86_jit.emit_pinned_stub_bank_words(0x2000_0000_0000u64)?
+        let off_bank = x86_jit.PinnedStubBank.from_offsets(0x2000_0000_0000u64, sb_img.offs)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words(off_bank)
+        let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+        let nop = 0xD503_201Fu32
+        let bank0_va = aot_arena.build_a64(1024u64) { mut asm =>
+            for wi in 0u64..1024u64 {
+                if wi < sb_img.words.len() {
+                    asm.emit(sb_img.words[wi])
+                } else if wi >= ft_off_w && wi < ft_off_w + ft_words.len() {
+                    asm.emit(ft_words[wi - ft_off_w])
+                } else {
+                    asm.emit(nop)
+                }
+            }
+        }?
+        let rt_bank = x86_jit.PinnedStubBank.from_offsets(bank0_va, sb_img.offs)
+        let tid_ft_host = x86_jit.read_static_fast_thunk_addr(bank0_va, .GetCurrentThreadId)
+        assert tid_ft_host != 0u64
+
+        // `jit_table` default shape: 32,768 sets -> shift = 49, mask = 0x7FFF.
+        let shift: u32 = 49u32
+        let mask: u64 = x86_jit.STUB_JIT_DEFAULT_SETS - 1u64
+        let ft_va: u64 = 0xFFFF_4000_0001_0000u64
+        let want_set = perf_test_jit_set_idx(ft_va, shift, mask)
+
+        // Caller (`jmp qword [r9]`) and two tiny AOT blocks (`mov eax, 1/2; ret`).
+        let p_jmp = code_pg + 0x00u64
+        port_guest_mem.write_from(p_jmp, [0x41u8, 0xFFu8, 0x21u8])? // jmp qword [r9]
+        let p_c1 = code_pg + 0x40u64
+        port_guest_mem.write_from(p_c1, [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        let p_c2 = code_pg + 0x60u64
+        port_guest_mem.write_from(p_c2, [0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        let (hj, icj, gbj, hbj) = perf_test_compile_pinned_aot(p_jmp, rt_bank, true, mut aot_arena)?
+        let (hc1, ic1, gb1, hb1) = perf_test_compile_pinned_aot(p_c1, rt_bank, false, mut aot_arena)?
+        let (hc2, ic2, gb2, hb2) = perf_test_compile_pinned_aot(p_c2, rt_bank, false, mut aot_arena)?
+
+        // Find two synthetic guest RIPs hashing to the exact same `jit_table` set as `ft_va`.
+        let col1: u64 = 0u64
+        let col2: u64 = 0u64
+        let cand: u64 = 0x1_8000_0000u64
+        while col2 == 0u64 {
+            if perf_test_jit_set_idx(cand, shift, mask) == want_set {
+                if col1 == 0u64 { col1 = cand } else { col2 = cand }
+            }
+            cand += 0x10u64
+        }
+
+        let tbl = AotCodeTable.new()
+        tbl.set_pinned(true)
+        assert tbl.insert_batch([
+            (p_jmp, AotBlockEntry { host_addr: hj, chain_addr: hj, insn_count: icj, guest_bytes: gbj, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hbj }),
+            (col1, AotBlockEntry { host_addr: hc1, chain_addr: hc1, insn_count: ic1, guest_bytes: gb1, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hb1 }),
+            (col2, AotBlockEntry { host_addr: hc2, chain_addr: hc2, insn_count: ic2, guest_bytes: gb2, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: hb2 }),
+        ]) == 3u64
+        let (pubs0, freed0, _) = aot_table_stats_for_test(tbl)
+        let tbl_hold = tbl.share()
+        defer tbl_hold.release()
+
+        let st = JitExecState.new_tuned(0u32, 0u32)
+        st.set_aot_only(true)
+        st.set_aot_table(move tbl)
+        st.register_static_fast_thunk(ft_va, tid_ft_host, .GetCurrentThreadId)
+        let obs = st.share()
+        defer obs.release()
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = (try eng.destroy_jit()).is_ok() }
+            let _ = eng.hooks.register(ft_va, "kernel32.dll", "GetCurrentThreadId", x86_exec.HOOK_FLAG_NONE)?
+
+            let iat_va = data_pg + 0x10u64
+            let host_calls: u64 = 0u64
+            let c = x86_cpu.Cpu.new()
+
+            // First call populates `ProbeTab` in place (zero extra rebuild/free when `readers == 0`)
+            // and runs `ft_va` inline without a host-call bounce.
+            port_guest_mem.wr_u64(iat_va, ft_va)?
+            c.write_gpr(.RSP, rsp_top)
+            c.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut c, p_jmp, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _cl, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0x1357_2468u64, .. }
+            assert host_calls == 0u64
+            assert tbl_hold.len() == 3u64
+            assert tbl_hold.lookup(ft_va).is_none()
+            assert aot_table_mem_counts_for_test(tbl_hold).4 == 1u64
+            assert aot_table_stats_for_test(tbl_hold).0 == pubs0
+            assert aot_table_stats_for_test(tbl_hold).1 == freed0
+
+            // Churn `jit_table` (and `ic_table`) at `want_set` by executing `col1` and `col2` via `AOT_PROBE`.
+            for target in [(col1, 1u64), (col2, 2u64)] {
+                port_guest_mem.wr_u64(iat_va, target.0)?
+                c.reset()
+                c.write_gpr(.RSP, rsp_top)
+                let rr = eng.call_guest_jit(mut c, p_jmp, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _cl, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }?
+                assert rr is .Returned { rax, .. } && rax == target.1
+            }
+            // Confirm `ft_va` was genuinely evicted from both ways of `jit_table[want_set]`.
+            let (r0, _, r1, _) = state_stub_jit_set_for_test(obs, ft_va)
+            assert r0 != ft_va && r1 != ft_va
+
+            // Calling `ft_va` again must recover via `ProbeTab` `AOT_PROBE` with ZERO host bounce
+            // and automatically refill `jit_table[want_set]`.
+            let probes_before = state_aot_probe_hits_for_test(obs)
+            port_guest_mem.wr_u64(iat_va, ft_va)?
+            c.reset()
+            c.write_gpr(.RSP, rsp_top)
+            c.jx.teb = teb_pg
+            assert eng.call_guest_jit(mut c, p_jmp, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _cl, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0u64 }
+            }? is .Returned { rax: 0x1357_2468u64, .. }
+            assert host_calls == 0u64
+            assert eng.last_jit_stats().blocks_entered == 1u64
+            assert eng.last_jit_stats().interp_insns == 0u64
+            assert state_aot_probe_hits_for_test(obs) > probes_before
+            let (nr0, _, nr1, _) = state_stub_jit_set_for_test(obs, ft_va)
+            assert nr0 == ft_va || nr1 == ft_va
+
+            // Second `JitExecState` sharing `tbl_hold` with identical `APFT` mapping performs zero rebuild.
+            let pubs_before2 = aot_table_stats_for_test(tbl_hold).0
+            let st2 = JitExecState.new_tuned(0u32, 0u32)
+            st2.set_aot_only(true)
+            st2.set_aot_table(tbl_hold.share())
+            st2.register_static_fast_thunk(ft_va, tid_ft_host, .GetCurrentThreadId)
+            provide { JitRunnerLive(move st2) } {
+                let eng2 = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+                defer { let _ = (try eng2.destroy_jit()).is_ok() }
+                let _ = eng2.hooks.register(ft_va, "kernel32.dll", "GetCurrentThreadId", x86_exec.HOOK_FLAG_NONE)?
+                c.reset()
+                c.write_gpr(.RSP, rsp_top)
+                c.jx.teb = teb_pg
+                assert eng2.call_guest_jit(mut c, p_jmp, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _cl, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0x1357_2468u64, .. }
+            }
+            assert host_calls == 0u64
+            assert aot_table_stats_for_test(tbl_hold).0 == pubs_before2
+            assert eng.jit.capacity_bytes() == 0u64
+        }
+    }
+}

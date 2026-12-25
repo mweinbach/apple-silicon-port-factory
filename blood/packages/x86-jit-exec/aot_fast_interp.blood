@@ -1,0 +1,1255 @@
+/// Fast `--aot-only` fallback burst execution over `x86_exec.FastBlockCache`
+/// (with `fast_loops` 34 kernels and static `interp_arm64.S` enabled) plus a
+/// zero-heap, lock-free trapped burst (`STEP_MODE_BURST`) executed inside
+/// `port_signals.with_fault_trap` for memory-touching code under
+/// `JitRunnerLiveTrapped`.
+///
+/// # Design & Safety Invariants
+///
+/// - **Zero `MAP_JIT` / strict W^X:** `FastBlockCache`, `fast_loops`, and
+///   `interp_arm64.S` (`aspf_interp_arm64_run` in `__TEXT,__text`) never allocate
+///   or write executable memory and run identically when `jit_available() == false`.
+/// - **Untrapped path (`JitRunnerLive` or `port_signals` not installed):** runs
+///   `slot.fast_cache.run_burst_with` directly (all 34 `fast_loops` kernels +
+///   `interp_arm64.S` + block chaining) up to `AOT_FAST_FALLBACK_BUDGET` (`4096`)
+///   steps, passing a lock-free `Shared<AotFilter>` range + Bloom predicate so
+///   execution exits immediately to `ProbeTab` / AOT whenever `rip` lands on an
+///   AOT-compiled block (as well as on host calls, syscalls, boundaries,
+///   exceptions, or budget exhaustion).
+/// - **Trapped path (`JitRunnerLiveTrapped` with `port_signals.is_installed()`):**
+///   1. Executes strictly non-faulting leading `FastBlockCache` slices (including
+///      `interp_arm64.S` prefixes) and pure-register self-loops (via `fast_loops`
+///      on `slot.loop_cache`, verifying `[RSP]` readability via `probe_ld64`)
+///      directly without `with_fault_trap` overhead.
+///   2. Executes memory-touching code inside a single `ExecTrap.run_step_trap`
+///      (`STEP_MODE_BURST`, up to `AOT_TRAP_BURST_BUDGET = 2048` steps) with a
+///      stack-allocated 32-slot raw-byte-validated `DecodedInsn` cache (catching
+///      even intra-burst SMC), lazy `Cpu` flush before every memory-touching /
+///      page-crossing instruction (preserving exact pre-fault `Cpu`, `steps`, and
+///      `JitHwFault`), and inline `probe_tab_lookup_raw` checks on the pinned
+///      `ProbeTab` for immediate AOT re-entry.
+/// - **SMC invalidation:** `fast_cache`, `loop_cache`, and the per-slot block
+///   classification tag array are flushed/invalidated in lockstep with
+///   `invalidate_range`, `clear_cache`, `JitExecState.clear`, `DecodeCache`
+///   invalidation counters, `AotCodeTable` generation bumps, `code_gen`, and
+///   `HookRegistry` changes.
+namespace x86_jit_exec
+
+/// Maximum guest instructions executed per `--aot-only` fast-fallback burst
+/// before returning to `run_burst_locked`.
+priv const AOT_FAST_FALLBACK_BUDGET: u64 = 4096u64
+
+/// Maximum guest instructions executed per single `with_fault_trap` invocation
+/// in trapped `--aot-only` `STEP_MODE_BURST`.
+priv const AOT_TRAP_BURST_BUDGET: u64 = 2048u64
+
+/// Direct-mapped side-table capacity for per-`FastBlockCache`-slot classification.
+priv const FAST_BLK_INFO_SLOTS: u64 = x86_exec.DEFAULT_FAST_BLOCKS_CAP
+priv const FAST_BLK_INFO_SHIFT: u32 = 50u32
+priv const FAST_BLK_INFO_FLAG_FPCR: u16 = 1u16 << 8
+priv const FAST_BLK_INFO_FLAG_WR_RSP: u16 = 1u16 << 9
+priv const FAST_BLK_INFO_FLAG_MEM_TAIL: u16 = 1u16 << 10
+priv const FAST_BLK_INFO_SAFE_MASK: u16 = 0xFFu16
+
+priv fn ensure_fast_cache_locked(mut slot: JitExecInner) {
+    if !slot.fast_cache_inited {
+        slot.fast_cache.enable_fast_loops(true)
+        slot.fast_cache.enable_interp_arm64(true)
+        slot.loop_cache.enable_fast_loops(true)
+        slot.loop_cache.enable_interp_arm64(true)
+        slot.fast_cache_inited = true
+    }
+}
+
+priv fn bump_fast_blk_gen(mut slot: JitExecInner) {
+    let next = std.u32.wrapping_add(slot.fast_blk_gen, 1u32)
+    if next == 0u32 {
+        slot.fast_blk_gen = 1u32
+        for tag in mut slot.fast_blk_tags {
+            tag = 0u32
+        }
+    } else {
+        slot.fast_blk_gen = next
+    }
+}
+
+priv fn clear_fast_cache_locked(mut slot: JitExecInner) {
+    if slot.fast_cache_inited {
+        slot.fast_cache.clear()
+        slot.loop_cache.clear()
+    }
+    bump_fast_blk_gen(mut slot)
+}
+
+priv fn release_fast_cache_locked(mut slot: JitExecInner) {
+    if slot.fast_cache_inited {
+        slot.fast_cache = x86_exec.FastBlockCache.new()
+        slot.loop_cache = x86_exec.FastBlockCache.with_capacity(64u64, 8u64)
+        slot.fast_cache_inited = false
+    }
+    slot.fast_blk_tags = []
+    slot.fast_blk_info = []
+    slot.fast_blk_gen = 1u32
+}
+
+priv fn invalidate_fast_cache_range_locked(mut slot: JitExecInner, start: u64, len: u64) {
+    if !slot.fast_cache_inited {
+        return
+    }
+    if len == 0u64 {
+        slot.fast_cache.clear()
+        slot.loop_cache.clear()
+    } else {
+        let _ = slot.fast_cache.invalidate_range(start, len)
+        let _ = slot.loop_cache.invalidate_range(start, len)
+    }
+    bump_fast_blk_gen(mut slot)
+}
+
+priv fn sync_fast_cache_with_decode_cache(mut slot: JitExecInner, decode_cache: x86_exec.DecodeCache) {
+    if !slot.fast_cache_inited {
+        return
+    }
+    let st = decode_cache.stats()
+    if !slot.fast_cache_dc_seen {
+        slot.fast_cache_last_dc_inv = st.invalidations
+        slot.fast_cache_last_dc_cap = st.capacity
+        slot.fast_cache_dc_seen = true
+        return
+    }
+    if st.invalidations != slot.fast_cache_last_dc_inv || st.capacity != slot.fast_cache_last_dc_cap {
+        clear_fast_cache_locked(mut slot)
+        slot.fast_cache_last_dc_inv = st.invalidations
+        slot.fast_cache_last_dc_cap = st.capacity
+    }
+}
+
+@overflow(wrap)
+priv fn fast_blk_info_idx(rip: u64) -> u64 {
+    (std.u64.wrapping_mul(rip, PROBE_TAB_FIB_MULT) >> FAST_BLK_INFO_SHIFT) & (FAST_BLK_INFO_SLOTS - 1u64)
+}
+
+priv fn ensure_fast_blk_info_locked(mut slot: JitExecInner) {
+    if slot.fast_blk_tags.len() == FAST_BLK_INFO_SLOTS {
+        return
+    }
+    let tags: Vec<u32> = Vec.with_capacity(FAST_BLK_INFO_SLOTS)
+    let info: Vec<u16> = Vec.with_capacity(FAST_BLK_INFO_SLOTS)
+    for _ in 0u64..FAST_BLK_INFO_SLOTS {
+        tags.push(0u32)
+        info.push(0u16)
+    }
+    slot.fast_blk_tags = move tags
+    slot.fast_blk_info = move info
+    if slot.fast_blk_gen == 0u32 {
+        slot.fast_blk_gen = 1u32
+    }
+}
+
+priv fn aot_filter_may_contain(
+    filter_opt: Option<std.sync.Shared<AotFilter>>,
+    va: u64,
+) -> bool {
+    if filter_opt is .Some(f) {
+        std.sync.Shared.with(f) { inner => aot_filter_check(inner, va) }
+    } else {
+        false
+    }
+}
+
+priv fn aot_filter_overlaps(
+    filter_opt: Option<std.sync.Shared<AotFilter>>,
+    base: u64,
+    len: u64,
+) -> bool {
+    if filter_opt is .Some(f) {
+        std.sync.Shared.with(f) { inner =>
+            !inner.ranges.is_empty() && aot_ranges_overlap_span(inner.ranges.view_of(), base, len)
+        }
+    } else {
+        false
+    }
+}
+
+priv fn aot_filter_bounds(filter_opt: Option<std.sync.Shared<AotFilter>>) -> (u64, u64) {
+    if filter_opt is .Some(f) {
+        std.sync.Shared.with(f) { inner => (inner.min_rip, inner.max_rip) }
+    } else {
+        (std.u64.MAX, 0u64)
+    }
+}
+
+@overflow(wrap)
+priv fn fast_cache_combined_gen(
+    hooks: x86_exec.HookRegistry,
+    aot_gen: u64,
+    has_filter: bool,
+) -> u64 {
+    let g = hooks.generation()
+        ^ std.u64.wrapping_mul(hooks.len(), 0xBF58_476D_1CE4_E5B9u64)
+        ^ std.u64.wrapping_mul(hooks.low_band_generation(), 0x94D0_49BB_1331_11EBu64)
+        ^ (hooks.low_band_len().rotate_left(19u64))
+        ^ std.u64.wrapping_mul(aot_gen, PROBE_TAB_FIB_MULT)
+        ^ (if has_filter { 1u64 << 63 } else { 0u64 })
+    if g == 0u64 { 1u64 } else { g }
+}
+
+/// Conservatively classify one `FastOp` for untrapped execution under
+/// `JitRunnerLiveTrapped`. Returns `(non_faulting, needs_fpcr, writes_rsp, slot_step)`.
+priv fn classify_fast_op_safe(op: x86_exec.FastOp, has_hooks: bool) -> (bool, bool, bool, u64) {
+    let k = op.kind
+    if (op.flags & x86_exec.FAST_FLAG_MEM) != 0u16 {
+        return (false, true, false, 1u64)
+    }
+    let rsp_u8 = x86_cpu.GPR_RSP.to_u8()
+    let wr_dst = op.dst == rsp_u8
+    if k == x86_exec.K_NOP || k == x86_exec.K_FLAG_OP {
+        return (true, false, false, 1u64)
+    }
+    if k == x86_exec.K_CMP_RR || k == x86_exec.K_CMP_RI
+        || k == x86_exec.K_TEST_RR || k == x86_exec.K_TEST_RI
+        || k == x86_exec.K_BT_RR || k == x86_exec.K_BT_RI
+        || k == x86_exec.K_JCC || k == x86_exec.K_JMP_REL || k == x86_exec.K_LOOP
+    {
+        return (true, false, false, 1u64)
+    }
+    if k == x86_exec.K_CMPJ_RR || k == x86_exec.K_CMPJ_RI
+        || k == x86_exec.K_TESTJ_RR || k == x86_exec.K_TESTJ_RI
+    {
+        return (true, false, false, 2u64)
+    }
+    if k == x86_exec.K_JMP_IND {
+        let ok = op.dst != x86_exec.FAST_REG_NONE && !has_hooks
+        return (ok, false, false, 1u64)
+    }
+    if k == x86_exec.K_XCHG_RR {
+        return (true, false, wr_dst || op.src == rsp_u8, 1u64)
+    }
+    if k == x86_exec.K_MUL1 || k == x86_exec.K_IMUL1 || k == x86_exec.K_SEXT_ACC {
+        return (true, false, false, 1u64)
+    }
+    let is_reg_alu = k == x86_exec.K_MOV_RR || k == x86_exec.K_MOV_RI
+        || k == x86_exec.K_MOVZX_RR || k == x86_exec.K_MOVSX_RR || k == x86_exec.K_MOVSXD_RR
+        || k == x86_exec.K_LEA
+        || k == x86_exec.K_ADD_RR || k == x86_exec.K_ADD_RI
+        || k == x86_exec.K_SUB_RR || k == x86_exec.K_SUB_RI
+        || k == x86_exec.K_ADC_RR || k == x86_exec.K_ADC_RI
+        || k == x86_exec.K_SBB_RR || k == x86_exec.K_SBB_RI
+        || k == x86_exec.K_AND_RR || k == x86_exec.K_AND_RI
+        || k == x86_exec.K_OR_RR || k == x86_exec.K_OR_RI
+        || k == x86_exec.K_XOR_RR || k == x86_exec.K_XOR_RI
+        || k == x86_exec.K_INC_R || k == x86_exec.K_DEC_R
+        || k == x86_exec.K_NEG_R || k == x86_exec.K_NOT_R
+        || k == x86_exec.K_SHL_RI || k == x86_exec.K_SHL_RC
+        || k == x86_exec.K_SHR_RI || k == x86_exec.K_SHR_RC
+        || k == x86_exec.K_SAR_RI || k == x86_exec.K_SAR_RC
+        || k == x86_exec.K_ROL_RI || k == x86_exec.K_ROL_RC
+        || k == x86_exec.K_ROR_RI || k == x86_exec.K_ROR_RC
+        || k == x86_exec.K_SHLD_R || k == x86_exec.K_SHRD_R
+        || k == x86_exec.K_IMUL_RR || k == x86_exec.K_IMUL_RRI
+        || k == x86_exec.K_CMOV_RR || k == x86_exec.K_SETCC_R
+        || k == x86_exec.K_BSF_RR || k == x86_exec.K_BSR_RR
+        || k == x86_exec.K_TZCNT_RR || k == x86_exec.K_LZCNT_RR || k == x86_exec.K_POPCNT_RR
+        || k == x86_exec.K_BIT_RR || k == x86_exec.K_BIT_RI
+        || k == x86_exec.K_BSWAP_R
+    if is_reg_alu {
+        return (true, false, wr_dst, 1u64)
+    }
+    if (k == x86_exec.K_MOVSS || k == x86_exec.K_MOVSD) && op.sub == x86_exec.FAST_SSE_RR {
+        return (true, false, false, 1u64)
+    }
+    (false, true, false, 1u64)
+}
+
+/// Inspect a cached `BlkEntry` in `slot.fast_cache` and return
+/// `(safe_n, needs_fpcr, writes_rsp, has_mem_tail)` (memoized per slot + `fast_blk_gen`).
+priv fn classify_cached_fast_block(
+    mut slot: JitExecInner,
+    blk: x86_exec.BlkEntry,
+    has_hooks: bool,
+    filter_opt: Option<std.sync.Shared<AotFilter>>,
+) -> (u64, bool, bool, bool) {
+    ensure_fast_blk_info_locked(mut slot)
+    let idx = fast_blk_info_idx(blk.rip)
+    let tag = slot.fast_blk_gen ^ (blk.gen.rotate_left(13u32))
+    let tag_nz = if tag == 0u32 { 1u32 } else { tag }
+    let check_interior_aot = aot_filter_overlaps(filter_opt, blk.rip, blk.len_bytes.to_u64())
+    if !check_interior_aot && slot.fast_blk_tags[idx] == tag_nz {
+        let bits = slot.fast_blk_info[idx]
+        return (
+            (bits & FAST_BLK_INFO_SAFE_MASK).to_u64(),
+            (bits & FAST_BLK_INFO_FLAG_FPCR) != 0u16,
+            (bits & FAST_BLK_INFO_FLAG_WR_RSP) != 0u16,
+            (bits & FAST_BLK_INFO_FLAG_MEM_TAIL) != 0u16,
+        )
+    }
+    let cnt = blk.count.to_u64()
+    let start = blk.start.to_u64()
+    let safe_n: u64 = 0u64
+    let needs_fpcr = false
+    let writes_rsp = false
+    while safe_n < cnt {
+        let .Some(op) = slot.fast_cache.op_at(start + safe_n) else { break }
+        if check_interior_aot && safe_n > 0u64 {
+            let op_rip = std.u64.wrapping_add(blk.rip, op.rip_off.to_u64())
+            if aot_filter_may_contain(filter_opt, op_rip) {
+                break
+            }
+        }
+        let (ok, fpcr, wr, step) = classify_fast_op_safe(op, has_hooks)
+        if !ok || safe_n + step > cnt {
+            break
+        }
+        if has_hooks && blk.has_host_target && safe_n + step == cnt {
+            break
+        }
+        if fpcr { needs_fpcr = true }
+        if wr { writes_rsp = true }
+        safe_n += step
+    }
+    let has_mem_tail = safe_n < cnt
+    if !check_interior_aot {
+        let packed = (safe_n.to_u16() & FAST_BLK_INFO_SAFE_MASK)
+            | (if needs_fpcr { FAST_BLK_INFO_FLAG_FPCR } else { 0u16 })
+            | (if writes_rsp { FAST_BLK_INFO_FLAG_WR_RSP } else { 0u16 })
+            | (if has_mem_tail { FAST_BLK_INFO_FLAG_MEM_TAIL } else { 0u16 })
+        slot.fast_blk_tags[idx] = tag_nz
+        slot.fast_blk_info[idx] = packed
+    }
+    (safe_n, needs_fpcr, writes_rsp, has_mem_tail)
+}
+
+priv fn insn_is_call_at(
+    call_rip: u64,
+    trap_buf: u64,
+    page_sz: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+) -> bool needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if call_rip == 0u64 {
+        return false
+    }
+    if decode_cache.peek(call_rip) is .Some(v) {
+        return v.mnemonic == .Call
+    }
+    if trap_buf != 0u64 && ExecTrap.is_trapped() {
+        return match move decode_one_trapped(trap_buf, call_rip, page_sz) {
+            .Ok(i) => i.mnemonic == .Call
+            _ => false
+        }
+    }
+    match (try decode_cache.decode_guest_view(call_rip)) {
+        .Ok(.Some(v)) => v.mnemonic == .Call
+        _ => match move (try decode_cache.decode_guest(call_rip)) {
+            .Ok(i) => i.mnemonic == .Call
+            _ => false
+        }
+    }
+}
+
+/// Undo/finish a synthetic `.HostCall` exit generated by `is_host_target` when
+/// `target_va` is NOT a real host hook (i.e. an AOT entry, Bloom false positive,
+/// or trapped pure-reg loop `fall_rip` guard). Returns `.Some(outcome)` only if
+/// pushing `return_rip` for a `.Call` faults.
+@overflow(wrap)
+priv fn reconcile_synthetic_stop(
+    mut slot: JitExecInner,
+    mut cpu: x86_cpu.Cpu,
+    target_va: u64,
+    return_rip: u64,
+    call_rip: u64,
+    steps: u64,
+    trap_buf: u64,
+    page_sz: u64,
+    tso: bool,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if call_rip == 0u64 {
+        // Block-entry intercept popped `[RSP]` and incremented `steps` before executing.
+        let adj = if steps > 0u64 { steps - 1u64 } else { 0u64 }
+        cpu.write_gpr(.RSP, std.u64.wrapping_sub(cpu.gpr[x86_cpu.GPR_RSP], 8u64))
+        cpu.rip = target_va
+        stats.steps += adj
+        stats.interp_insns += adj
+        return .None
+    }
+    if insn_is_call_at(call_rip, trap_buf, page_sz, mut decode_cache) {
+        let new_rsp = std.u64.wrapping_sub(cpu.gpr[x86_cpu.GPR_RSP], 8u64)
+        match write_u64_maybe_trapped(trap_buf, new_rsp, return_rip, tso) {
+            .Ok(_) => {
+                cpu.write_gpr(.RSP, new_rsp)
+                cpu.rip = target_va
+                stats.steps += steps
+                stats.interp_insns += steps
+                return .None
+            }
+            .Err(me) => {
+                let adj = if steps > 0u64 { steps - 1u64 } else { 0u64 }
+                cpu.rip = call_rip
+                stats.steps += adj
+                stats.interp_insns += adj
+                return .Some(.MemFault { rip: call_rip, err: me, stats })
+            }
+            .Fault(info) => {
+                let adj = if steps > 0u64 { steps - 1u64 } else { 0u64 }
+                cpu.rip = call_rip
+                stats.steps += adj
+                stats.interp_insns += adj
+                slot.last_hw_fault = .Some(hw_fault_from_info(info, call_rip, false, false))
+                return .Some(.MemFault { rip: call_rip, err: .Fault, stats })
+            }
+        }
+    }
+    // `jmp` / `jcc` / `loop` intercept popped `[RSP]` after executing the branch.
+    cpu.write_gpr(.RSP, std.u64.wrapping_sub(cpu.gpr[x86_cpu.GPR_RSP], 8u64))
+    cpu.rip = target_va
+    stats.steps += steps
+    stats.interp_insns += steps
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-heap trapped burst (`STEP_MODE_BURST`) called from `jit_exec_step_interp`
+// ---------------------------------------------------------------------------
+
+priv fn empty_jit_burst_dcache() -> [x86_ir.DecodedInsn; 32] {
+    [
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+        x86_ir.DecodedInsn.invalid(0u64), x86_ir.DecodedInsn.invalid(0u64),
+    ]
+}
+
+priv fn pack_raw_u64_le(buf: [u8; 15], off: u64, have: u64) -> u64 {
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 && off + i < have {
+        out |= buf[off + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    out
+}
+
+priv fn flush_trapped_burst_cpu(
+    cpu_buf: u64,
+    pkt: u64,
+    cpu: x86_cpu.Cpu,
+    steps: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try x86_exec.write_cpu_raw(cpu_buf, cpu)).is_ok()
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STEPS, steps)
+}
+
+priv fn write_burst_stop_payload(
+    pkt: u64,
+    stop: x86_interp.StepStop,
+    call_rip: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_C, call_rip)
+    match stop {
+        .Step => port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_STEP)
+        .Returned => port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_RETURNED)
+        .HostCall { target_va, return_rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, target_va)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_B, return_rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_CHECK_HOST)
+        }
+        .Syscall { next_rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, next_rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_SYSCALL)
+        }
+        .Breakpoint { rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_BREAKPOINT)
+        }
+        .Ud2 { rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_UD2)
+        }
+        .DivideByZero { rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DIV_ZERO)
+        }
+        .DivideOverflow { rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DIV_OVF)
+        }
+        .GeneralProtection { rip } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_GP)
+        }
+        .StepLimit => port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_STEP_LIMIT)
+        .Unimplemented { rip, mnemonic } => {
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, rip)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_B, mnemonic.to_u16().to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_UNIMPL)
+        }
+    }
+}
+
+/// Zero-heap, lock-free interpreter burst invoked strictly inside
+/// `port_signals.with_fault_trap` (when `hooks.low_band_len() == 0`).
+/// Caller must keep `probe_base` pinned via `AotCodeTable.reader_enter()`.
+@overflow(wrap)
+priv fn jit_exec_step_burst(pkt: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STEPS, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_C, 0u64)
+    let cpu_buf = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_CPU_BUF)
+    let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_buf) else {
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, 7u64)
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+        return
+    }
+    let ictx = read_pkt_ctx(pkt)
+    let sentinel = ictx.return_sentinel
+    let raw_ps = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_PAGE_SZ)
+    let ps = if raw_ps >= 4096u64 { raw_ps } else { 4096u64 }
+    let page_off_mask = ps - 1u64
+    let page_mask = std.u64.MAX ^ page_off_mask
+    let budget = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_BURST_BUDGET)
+    let probe_base = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_BURST_PROBE_BASE)
+    let aot_min = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_BURST_AOT_MIN)
+    let aot_max = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_BURST_AOT_MAX)
+    let has_hooks = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_BURST_HAS_HOOKS) != 0u64
+
+    let dcache_insn = empty_jit_burst_dcache()
+    let dcache_rip: [u64; 32] = [0u64; 32]
+    let dcache_lo: [u64; 32] = [0u64; 32]
+    let dcache_hi: [u64; 32] = [0u64; 32]
+    let dcache_have: [u8; 32] = [0u8; 32]
+    let buf: [u8; 15] = [0u8; 15]
+
+    let steps: u64 = 0u64
+    let cpu_dirty = false
+    let has_verified_page = false
+    let verified_fetch_page: u64 = 0u64
+    let prev_rip: u64 = 0u64
+    let last_back_rip: u64 = 0u64
+
+    loop {
+        let cur_rip = cpu.rip
+        if cur_rip == sentinel {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_RETURNED)
+            return
+        }
+        if steps >= budget {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_STEP_LIMIT)
+            return
+        }
+        if cur_rip == 0u64 {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_NULL_RIP)
+            return
+        }
+        if has_hooks && cur_rip >= x86_exec.HOOK_SYNTH_HIGH_BAND {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_AOT_OR_HOOK)
+            return
+        }
+        if steps > 0u64 && probe_base != 0u64 && cur_rip >= aot_min && cur_rip <= aot_max {
+            if !(probe_tab_lookup_raw(probe_base, cur_rip) is .Miss) {
+                flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_AOT_OR_HOOK)
+                return
+            }
+        }
+        let p_start = cur_rip & page_mask
+        let may_cross = (cur_rip & page_off_mask) > (ps - 15u64)
+        if cpu_dirty && (!has_verified_page || p_start != verified_fetch_page || may_cross) {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            cpu_dirty = false
+        }
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 0u64)
+        let have = raw_fetch_bytes(cur_rip, mut buf, ps, false)
+        if have == 0u64 {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DECODE_ERR)
+            return
+        }
+        if !may_cross {
+            verified_fetch_page = p_start
+            has_verified_page = true
+        }
+        let raw_lo = pack_raw_u64_le(buf, 0u64, have)
+        let raw_hi = pack_raw_u64_le(buf, 8u64, have)
+        let ds = (std.u64.wrapping_mul(cur_rip, PROBE_TAB_FIB_MULT) >> 59u32) & 31u64
+        let hit = dcache_rip[ds] == cur_rip
+            && dcache_have[ds].to_u64() == have
+            && dcache_lo[ds] == raw_lo
+            && dcache_hi[ds] == raw_hi
+        if !hit {
+            let dec = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip)
+            let crossed = false
+            if dec is .Err(.Truncated { .. }) && have < 15u64 {
+                if cpu_dirty {
+                    flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                    cpu_dirty = false
+                }
+                let have2 = raw_fetch_bytes(cur_rip, mut buf, ps, true)
+                if have2 > have {
+                    have = have2
+                    crossed = true
+                    dec = x86_decode_ext.decode_ir(buf[0u64..have], cur_rip)
+                }
+            }
+            match move dec {
+                .Ok(ins) => {
+                    dcache_insn[ds] = move ins
+                    if crossed {
+                        dcache_rip[ds] = 0u64
+                    } else {
+                        dcache_rip[ds] = cur_rip
+                        dcache_lo[ds] = raw_lo
+                        dcache_hi[ds] = raw_hi
+                        dcache_have[ds] = have.to_u8()
+                    }
+                }
+                .Err(_) => {
+                    flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                    port_guest_mem.GuestMemSys.write_from(pkt + SP_BYTES, buf, have)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, have)
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_DECODE_ERR)
+                    return
+                }
+            }
+        }
+        let may_fault = interp_insn_may_fault_mem(dcache_insn[ds])
+            || dcache_insn[ds].mnemonic == .Div
+            || dcache_insn[ds].mnemonic == .Idiv
+        // Yield hot pure-register backedges back to `FastBlockCache` (`fast_loops` + `interp_arm64.S`).
+        if steps > 0u64 && cur_rip <= prev_rip && !may_fault {
+            if last_back_rip == cur_rip {
+                flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_YIELD_FAST)
+                return
+            }
+            last_back_rip = cur_rip
+        }
+        if cpu_dirty && may_fault {
+            flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+            cpu_dirty = false
+        }
+        port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STAGE, 1u64)
+        prev_rip = cur_rip
+        let sres = try x86_interp.step_detail_with(mut cpu, dcache_insn[ds], ictx) { va =>
+            has_hooks && va >= x86_exec.HOOK_SYNTH_HIGH_BAND
+        }
+        match sres {
+            .Err(me) => {
+                cpu.rip = cur_rip
+                flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                if me == .NullAddress && cpu.gpr[x86_cpu.GPR_RSP] == 0u64 && has_hooks {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_AOT_OR_HOOK)
+                } else {
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_A, encode_mem_err(me))
+                    port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_TAG, STEP_TAG_MEM_ERR)
+                }
+                return
+            }
+            .Ok(.Step) => {
+                steps += 1u64
+                cpu_dirty = true
+            }
+            .Ok(other) => {
+                steps += 1u64
+                flush_trapped_burst_cpu(cpu_buf, pkt, cpu, steps)
+                write_burst_stop_payload(pkt, other, cur_rip)
+                return
+            }
+        }
+    }
+}
+
+priv fn decode_trapped_burst_outcome(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    mut cpu: x86_cpu.Cpu,
+    ctx: x86_interp.InterpCtx,
+    has_hooks: bool,
+    hooks: x86_exec.HookRegistry,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut stats: x86_exec.JitBurstStats,
+) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    let pkt = trap_buf + TRAP_BUF_OFF_PKT
+    let tag = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_TAG)
+    let out_a = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_A)
+    let out_b = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_B)
+    let out_c = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_C)
+    let ran = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_STEPS)
+    if tag == STEP_TAG_CHECK_HOST {
+        if has_hooks && hooks.is_host_target(out_a) {
+            stats.steps += ran
+            stats.interp_insns += ran
+            maybe_reinsert_static_fast_thunk_locked(mut slot, out_a)
+            return (false, ran, .Some(.Stopped {
+                stop: .HostCall { target_va: out_a, return_rip: out_b }
+                call_rip: out_c
+                stats
+            }))
+        }
+        let res = reconcile_synthetic_stop(
+            mut slot, mut cpu, out_a, out_b, out_c, ran, trap_buf, page_sz, ctx.tso, mut decode_cache, mut stats,
+        )
+        return (false, ran, res)
+    }
+    stats.steps += ran
+    stats.interp_insns += ran
+    if tag == STEP_TAG_STEP_LIMIT || tag == STEP_TAG_AOT_OR_HOOK {
+        return (false, ran, .None)
+    }
+    if tag == STEP_TAG_YIELD_FAST {
+        return (true, ran, .None)
+    }
+    if tag == STEP_TAG_RETURNED {
+        return (false, ran, .Some(.Stopped { stop: .Returned, call_rip: 0u64, stats }))
+    }
+    if tag == STEP_TAG_NULL_RIP {
+        cpu.rip = 0u64
+        return (false, ran, .Some(.NullRip { stats }))
+    }
+    if tag == STEP_TAG_MEM_ERR {
+        return (false, ran, .Some(.MemFault { rip: cpu.rip, err: decode_mem_err(out_a), stats }))
+    }
+    if tag == STEP_TAG_DECODE_ERR {
+        let cur_rip = cpu.rip
+        let raw: [u8; 15] = [0u8; 15]
+        let n = if out_a > 15u64 { 15u64 } else { out_a }
+        if n > 0u64 {
+            port_guest_mem.GuestMemSys.read_into(pkt + SP_BYTES, mut raw, n)
+        }
+        let de: x86_decode_mini.DecodeError = if n == 0u64 {
+            .Empty
+        } else {
+            match x86_decode_ext.decode_ir(raw[0u64..n], cur_rip) {
+                .Ok(_) => .InvalidModRm { rip: cur_rip }
+                .Err(e) => map_ext_decode_err_local(e, raw[0u64..n])
+            }
+        }
+        return (false, ran, .Some(.DecodeErr { rip: cur_rip, err: de, stats }))
+    }
+    let stop: x86_interp.StepStop = match tag {
+        STEP_TAG_SYSCALL => .Syscall { next_rip: out_a }
+        STEP_TAG_BREAKPOINT => .Breakpoint { rip: out_a }
+        STEP_TAG_UD2 => .Ud2 { rip: out_a }
+        STEP_TAG_DIV_ZERO => .DivideByZero { rip: out_a }
+        STEP_TAG_DIV_OVF => .DivideOverflow { rip: out_a }
+        STEP_TAG_GP => .GeneralProtection { rip: out_a }
+        STEP_TAG_UNIMPL => .Unimplemented {
+            rip: out_a
+            mnemonic: x86_ir.Mnemonic.from_u16(out_b.to_u16()) ?? .Invalid
+        }
+        _ => .StepLimit
+    }
+    let crip: u64 = if tag == STEP_TAG_SYSCALL { out_c } else { 0u64 }
+    (false, ran, .Some(.Stopped { stop, call_rip: crip, stats }))
+}
+
+priv fn count_safe_decoded_prefix(
+    insns: [x86_ir.DecodedInsn],
+    has_hooks: bool,
+    hooks: x86_exec.HookRegistry,
+    filter_opt: Option<std.sync.Shared<AotFilter>>,
+) -> (u64, bool) {
+    let n = insns.len()
+    let k: u64 = 0u64
+    let needs_fpcr = false
+    while k < n {
+        let ins = insns[k]
+        if k > 0u64 {
+            if has_hooks && hooks.is_host_target(ins.ip) {
+                break
+            }
+            if aot_filter_may_contain(filter_opt, ins.ip) {
+                break
+            }
+        }
+        if interp_insn_may_fault_mem(ins) || ins.mnemonic == .Div || ins.mnemonic == .Idiv {
+            break
+        }
+        // Avoid untrapped `[RSP]` pop on a jump/jcc targeting a host hook.
+        if has_hooks && ins.flow != .Next {
+            let stop_br = false
+            if ins.op_count == 1u8 {
+                let op0 = ins.op(0u8)
+                if op0.kind == .NearBranch || op0.kind == .Imm {
+                    stop_br = hooks.is_host_target(op0.imm) || aot_filter_may_contain(filter_opt, op0.imm)
+                } else {
+                    stop_br = true
+                }
+            } else {
+                stop_br = true
+            }
+            if stop_br {
+                break
+            }
+        }
+        if interp_insn_needs_host_fpcr(ins) {
+            needs_fpcr = true
+        }
+        k += 1u64
+    }
+    // Keep a leading `cmp`/`test` from fusing across a stopped trailing `jcc`.
+    if k > 0u64 && k < n {
+        let prev = insns[k - 1u64].mnemonic
+        if (prev == .Cmp || prev == .Test) && !x86_interp.jcc_cond(insns[k].mnemonic).is_none() {
+            k -= 1u64
+        }
+    }
+    (k, needs_fpcr)
+}
+
+priv fn finish_fast_burst_outcome(
+    mut slot: JitExecInner,
+    out: x86_exec.FastBurstOutcome,
+    entry_rip: u64,
+    mut cpu: x86_cpu.Cpu,
+    has_hooks: bool,
+    hooks: x86_exec.HookRegistry,
+    has_filter: bool,
+    filter_opt: Option<std.sync.Shared<AotFilter>>,
+    trap_buf: u64,
+    page_sz: u64,
+    tso: bool,
+    mut decode_cache: x86_exec.DecodeCache,
+    mut stats: x86_exec.JitBurstStats,
+) -> (bool, u64, Option<x86_exec.JitBurstOutcome>) needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    match out {
+        .Stopped { stop: .HostCall { target_va, return_rip }, call_rip, steps } => {
+            if has_hooks && hooks.is_host_target(target_va) {
+                stats.steps += steps
+                stats.interp_insns += steps
+                maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
+                return (false, steps, .Some(.Stopped {
+                    stop: .HostCall { target_va, return_rip }
+                    call_rip
+                    stats
+                }))
+            }
+            let before = stats.steps
+            let res = reconcile_synthetic_stop(
+                mut slot, mut cpu, target_va, return_rip, call_rip, steps,
+                trap_buf, page_sz, tso, mut decode_cache, mut stats,
+            )
+            (true, stats.steps - before, res)
+        }
+        .Stopped { stop: .StepLimit, steps, .. } => {
+            stats.steps += steps
+            stats.interp_insns += steps
+            (true, steps, .None)
+        }
+        .Stopped { stop, call_rip, steps } => {
+            stats.steps += steps
+            stats.interp_insns += steps
+            let crip: u64 = if stop is .Syscall { .. } { call_rip } else { 0u64 }
+            (false, steps, .Some(.Stopped { stop, call_rip: crip, stats }))
+        }
+        .NullRip { steps } => {
+            stats.steps += steps
+            stats.interp_insns += steps
+            cpu.rip = 0u64
+            (false, steps, .Some(.NullRip { stats }))
+        }
+        .DecodeErr { rip: erip, err, steps } => {
+            stats.steps += steps
+            stats.interp_insns += steps
+            cpu.rip = erip
+            (false, steps, .Some(.DecodeErr { rip: erip, err, stats }))
+        }
+        .MemFault { rip: frip, err, steps } => {
+            if err == .NullAddress
+                && cpu.gpr[x86_cpu.GPR_RSP] == 0u64
+                && has_filter
+                && frip != entry_rip
+                && !(has_hooks && hooks.is_host_target(frip))
+                && aot_filter_may_contain(filter_opt, frip)
+            {
+                stats.steps += steps
+                stats.interp_insns += steps
+                cpu.rip = frip
+                return (false, steps, .None)
+            }
+            stats.steps += steps
+            stats.interp_insns += steps
+            cpu.rip = frip
+            (false, steps, .Some(.MemFault { rip: frip, err, stats }))
+        }
+    }
+}
+
+/// Fast `--aot-only` miss handler routing execution through `FastBlockCache` +
+/// `fast_loops` + `interp_arm64.S` (and `STEP_MODE_BURST` for memory-touching
+/// code when trapped). Returns `.None` to continue `run_burst_locked` (e.g.
+/// when `cpu.rip` landed on an AOT block or burst budget elapsed), or
+/// `.Some(outcome)` on a terminal stop/fault/error.
+@overflow(wrap)
+priv fn run_aot_only_fast_fallback(
+    mut slot: JitExecInner,
+    trap_buf: u64,
+    page_sz: u64,
+    cpu_buf_addr: u64,
+    mut cpu: x86_cpu.Cpu,
+    mut cpu_in_buf: bool,
+    saved_ic: u64,
+    saved_ctx: u64,
+    saved_table: u64,
+    host_fpcr: u64,
+    host_fpcr_loaded: bool,
+    ctx: x86_interp.InterpCtx,
+    remaining: u64,
+    mut decode_cache: x86_exec.DecodeCache,
+    has_hooks: bool,
+    hooks: x86_exec.HookRegistry,
+    aot_active: bool,
+    aot: AotCodeTable,
+    mut pinned_aot: bool,
+    mut stats: x86_exec.JitBurstStats,
+) -> Option<x86_exec.JitBurstOutcome> needs { port_guest_mem.GuestMemSys, ExecTrap } {
+    if remaining == 0u64 {
+        return .None
+    }
+    let entry_rip = cpu.rip
+    let is_trapped = trap_buf != 0u64 && ExecTrap.is_trapped()
+
+    // Preserve the zero-flush in-buffer fast path for 1-instruction `jmp`/`call` IAT
+    // thunks when transitioning straight out of an AOT block.
+    if cpu_in_buf {
+        if decode_cache.peek_hit(entry_rip) is .Some(ins_view) {
+            if ins_view.mnemonic == .Call || ins_view.mnemonic == .Jmp {
+                match try_step_call_or_jmp_in_buf(
+                    mut slot,
+                    if is_trapped { trap_buf } else { 0u64 },
+                    cpu_buf_addr, mut cpu, mut cpu_in_buf,
+                    saved_ic, saved_ctx, saved_table,
+                    entry_rip, ins_view, ctx, hooks, mut stats,
+                ) {
+                    .Done(o) => {
+                        if o is .Stopped { stop: .HostCall { target_va, .. }, .. } {
+                            maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
+                        }
+                        return .Some(o)
+                    }
+                    .Continue => return .None
+                    .NotHandled => {}
+                }
+            }
+        }
+        if (try flush_cpu_from_buf(cpu_buf_addr, mut cpu, mut cpu_in_buf, saved_ic, saved_ctx, saved_table)) is .Err(e) {
+            return .Some(.Error { err: e, stats })
+        }
+    }
+
+    if decode_cache.capacity() == 0u64 {
+        return step_interp_synced(
+            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+            saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+            ctx, mut decode_cache, hooks, mut stats,
+        )
+    }
+
+    // Acquire a lock-free `AotFilter` snapshot once per burst. If AOT is active but
+    // currently unpublished (`defer_publish`), fall back to exact single-stepping so
+    // we never execute past an unpublished AOT entry.
+    let filter_opt: Option<std.sync.Shared<AotFilter>> = if aot_active {
+        aot_share_filter(aot)
+    } else {
+        .None
+    }
+    defer {
+        if move filter_opt is .Some(f) {
+            std.sync.Shared.release(move f)
+        }
+    }
+    if aot_active && filter_opt.is_none() {
+        return step_interp_synced(
+            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+            saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+            ctx, mut decode_cache, hooks, mut stats,
+        )
+    }
+    let has_filter = filter_opt.is_some()
+
+    ensure_fast_cache_locked(mut slot)
+    sync_fast_cache_with_decode_cache(mut slot, decode_cache)
+    let budget = if remaining > AOT_FAST_FALLBACK_BUDGET { AOT_FAST_FALLBACK_BUDGET } else { remaining }
+    let combined_gen = fast_cache_combined_gen(hooks, slot.last_aot_gen, has_filter)
+
+    // 1. Untrapped path: run `FastBlockCache` + all 34 `fast_loops` + `interp_arm64.S` directly.
+    if !is_trapped {
+        if host_fpcr_loaded {
+            set_fpcr_cached(mut slot, host_fpcr)
+        }
+        let out = slot.fast_cache.run_burst_with(
+            mut cpu,
+            ctx,
+            budget,
+            combined_gen,
+            mut decode_cache,
+        ) { va =>
+            (has_hooks && hooks.is_host_target(va))
+                || (has_filter && va != entry_rip && aot_filter_may_contain(filter_opt, va))
+        }
+        let (_, _, done) = finish_fast_burst_outcome(
+            mut slot, out, entry_rip, mut cpu, has_hooks, hooks, has_filter, filter_opt,
+            0u64, page_sz, ctx.tso, mut decode_cache, mut stats,
+        )
+        return done
+    }
+
+    // 2. Trapped path: run safe `FastBlockCache` prefixes / pure-reg `fast_loops` directly
+    //    and memory-touching runs inside a single `with_fault_trap` (`STEP_MODE_BURST`).
+    let ran_total: u64 = 0u64
+    let (aot_min, aot_max) = aot_filter_bounds(filter_opt)
+    while ran_total < budget {
+        let cur_rip = cpu.rip
+        if cur_rip == ctx.return_sentinel || cur_rip == 0u64 {
+            return .None
+        }
+        if has_hooks && hooks.is_host_target(cur_rip) {
+            return .None
+        }
+        if ran_total > 0u64 && has_filter && aot_filter_may_contain(filter_opt, cur_rip) {
+            if aot_table_lookup(aot, cur_rip).is_some() {
+                return .None
+            }
+        }
+        let cur_rem = budget - ran_total
+        let safe_n: u64 = 0u64
+        let needs_fpcr = false
+        let writes_rsp = false
+        let has_mem_tail = true
+        let cached_opt = slot.fast_cache.peek_block(cur_rip)
+        if cached_opt is .Some(blk) {
+            let cls = classify_cached_fast_block(mut slot, blk, has_hooks, filter_opt)
+            safe_n = cls.0
+            needs_fpcr = cls.1
+            writes_rsp = cls.2
+            has_mem_tail = cls.3
+        } else {
+            match move decode_guest_block_trapped(
+                trap_buf, cur_rip, x86_exec.FAST_BLK_MAX_INSNS.to_u32(), 512u32, page_sz, mut decode_cache, true,
+            ) {
+                .Ok(insns) => {
+                    if !insns.is_empty() {
+                        let (sn, fp) = count_safe_decoded_prefix(insns.view_of(), has_hooks, hooks, filter_opt)
+                        safe_n = sn
+                        needs_fpcr = fp
+                        has_mem_tail = sn < insns.len()
+                        writes_rsp = true
+                    }
+                }
+                .NullRip => {
+                    cpu.rip = 0u64
+                    return .Some(.NullRip { stats })
+                }
+                .Decode(de) => {
+                    cpu.rip = cur_rip
+                    return .Some(.DecodeErr { rip: cur_rip, err: de, stats })
+                }
+                .Fault(info) => {
+                    cpu.rip = cur_rip
+                    slot.last_hw_fault = .Some(hw_fault_from_info(info, cur_rip, true, false))
+                    return .Some(.MemFault { rip: cur_rip, err: .Fault, stats })
+                }
+                .Error(e) => return .Some(.Error { err: e, stats })
+            }
+        }
+
+        if safe_n > 0u64 {
+            if needs_fpcr && host_fpcr_loaded {
+                set_fpcr_cached(mut slot, host_fpcr)
+            }
+            // Pure-register self-loop fast path: dispatch via `slot.loop_cache` so
+            // `fast_loops` + `interp_arm64.S` execute the full trip count and exit
+            // cleanly on `blk.fall_rip` (only when `[RSP]` is readable).
+            let ran_loop = false
+            if cached_opt is .Some(blk) {
+                let is_self = !has_mem_tail
+                    && blk.taken_rip == cur_rip
+                    && blk.fall_rip != 0u64
+                    && blk.fall_rip != cur_rip
+                    && !blk.has_generic
+                    && !blk.has_host_target
+                    && !writes_rsp
+                    && cur_rem >= blk.count.to_u64() * 2u64
+                if is_self {
+                    let probe_tmp: u64 = 0u64
+                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                    if rsp != 0u64 && port_guest_mem.GuestMemSys.probe_ld64(rsp, mut probe_tmp) == 0i32 {
+                        let fall_rip = blk.fall_rip
+                        let lgen = fast_cache_combined_gen(hooks, slot.last_aot_gen ^ cur_rip ^ fall_rip.rotate_left(17u64), has_filter)
+                        let lout = slot.loop_cache.run_burst_with(
+                            mut cpu,
+                            ctx,
+                            cur_rem,
+                            lgen,
+                            mut decode_cache,
+                        ) { va =>
+                            va == fall_rip
+                                || (va != cur_rip && ((has_hooks && hooks.is_host_target(va)) || (has_filter && aot_filter_may_contain(filter_opt, va))))
+                        }
+                        let (keep_going, stepped, done) = finish_fast_burst_outcome(
+                            mut slot, lout, cur_rip, mut cpu, has_hooks, hooks, has_filter, filter_opt,
+                            trap_buf, page_sz, ctx.tso, mut decode_cache, mut stats,
+                        )
+                        if done is .Some(d) {
+                            return .Some(d)
+                        }
+                        ran_total += stepped
+                        ran_loop = true
+                        if !keep_going || stepped == 0u64 {
+                            return .None
+                        }
+                    }
+                }
+            }
+            if ran_loop {
+                continue
+            }
+            let run_n = if cur_rem < safe_n { cur_rem } else { safe_n }
+            let fout = slot.fast_cache.run_burst_with(
+                mut cpu,
+                ctx,
+                run_n,
+                combined_gen,
+                mut decode_cache,
+            ) { va =>
+                (has_hooks && hooks.is_host_target(va))
+                    || (has_filter && va != cur_rip && aot_filter_may_contain(filter_opt, va))
+            }
+            let (keep_going, stepped, done) = finish_fast_burst_outcome(
+                mut slot, fout, cur_rip, mut cpu, has_hooks, hooks, has_filter, filter_opt,
+                trap_buf, page_sz, ctx.tso, mut decode_cache, mut stats,
+            )
+            if done is .Some(d) {
+                return .Some(d)
+            }
+            ran_total += stepped
+            if !keep_going || stepped == 0u64 {
+                return .None
+            }
+            continue
+        }
+
+        // Memory-touching (or generic/hook-branch) instruction at `cur_rip`.
+        if !has_hooks || hooks.low_band_len() == 0u64 {
+            let probe_base: u64 = if aot_active {
+                if !pinned_aot {
+                    aot.reader_enter()
+                    pinned_aot = true
+                }
+                aot.probe_tab_ptr()
+            } else {
+                0u64
+            }
+            if !aot_active || probe_base != 0u64 {
+                if host_fpcr_loaded {
+                    set_fpcr_cached(mut slot, host_fpcr)
+                }
+                let tbudget = if cur_rem > AOT_TRAP_BURST_BUDGET { AOT_TRAP_BURST_BUDGET } else { cur_rem }
+                cpu.rip = cur_rip
+                if (try x86_exec.write_cpu_raw(cpu_buf_addr, cpu)) is .Err(e) {
+                    return .Some(.Error { err: e, stats })
+                }
+                let pkt = trap_buf + TRAP_BUF_OFF_PKT
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_MODE, STEP_MODE_BURST)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_CPU_BUF, cpu_buf_addr)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_PAGE_SZ, page_sz)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_BURST_BUDGET, tbudget)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_BURST_PROBE_BASE, probe_base)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_BURST_AOT_MIN, aot_min)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_BURST_AOT_MAX, aot_max)
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_BURST_HAS_HOOKS, if has_hooks { 1u64 } else { 0u64 })
+                port_guest_mem.GuestMemSys.wr_u64(pkt + SP_OUT_STEPS, 0u64)
+                write_pkt_ctx(pkt, ctx)
+                match (try ExecTrap.run_step_trap(trap_buf + TRAP_BUF_OFF_GUARD, pkt)) {
+                    .Ok(.Faulted(info)) => {
+                        let _ = (try x86_exec.read_cpu_raw_into(cpu_buf_addr, mut cpu)).is_ok()
+                        let ran = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_STEPS)
+                        let stage = port_guest_mem.GuestMemSys.rd_u64(pkt + SP_OUT_STAGE)
+                        stats.steps += ran
+                        stats.interp_insns += ran
+                        slot.last_hw_fault = .Some(hw_fault_from_info(info, cpu.rip, stage == 0u64, false))
+                        return .Some(.MemFault { rip: cpu.rip, err: .Fault, stats })
+                    }
+                    .Ok(.Ok(_)) => {
+                        if (try x86_exec.read_cpu_raw_into(cpu_buf_addr, mut cpu)) is .Err(e) {
+                            return .Some(.Error { err: e, stats })
+                        }
+                        let (yield_fast, stepped, done) = decode_trapped_burst_outcome(
+                            mut slot, trap_buf, page_sz, mut cpu, ctx, has_hooks, hooks, mut decode_cache, mut stats,
+                        )
+                        if done is .Some(d) {
+                            return .Some(d)
+                        }
+                        ran_total += stepped
+                        if yield_fast && stepped > 0u64 {
+                            continue
+                        }
+                        if stepped == 0u64 {
+                            return step_interp_trapped(
+                                mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+                                saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+                                ctx, mut decode_cache, hooks, mut stats,
+                            )
+                        }
+                        return .None
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+
+        // Low-band hooks present (or unpublished AOT / trap error): exact single step.
+        let before = stats.steps
+        if step_interp_trapped(
+            mut slot, trap_buf, page_sz, cpu_buf_addr, mut cpu, mut cpu_in_buf,
+            saved_ic, saved_ctx, saved_table, host_fpcr, host_fpcr_loaded,
+            ctx, mut decode_cache, hooks, mut stats,
+        ) is .Some(done) {
+            if done is .Stopped { stop: .HostCall { target_va, .. }, .. } {
+                maybe_reinsert_static_fast_thunk_locked(mut slot, target_va)
+            }
+            return .Some(done)
+        }
+        let stepped = stats.steps - before
+        ran_total += stepped
+        if stepped == 0u64 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn state_fast_cache_stats_for_test(state: JitExecState) -> (u64, u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex(state.inner) { mut slot =>
+        let fs = slot.fast_cache.stats()
+        let ls = slot.fast_cache.loop_stats()
+        let as_ = slot.fast_cache.interp_arm64_stats()
+        let ls2 = slot.loop_cache.loop_stats()
+        let as2 = slot.loop_cache.interp_arm64_stats()
+        (
+            fs.fills,
+            fs.fast_steps + slot.loop_cache.stats().fast_steps,
+            ls.loop_iters + ls2.loop_iters,
+            as_.prefix_steps + as2.prefix_steps,
+            fs.invalidations,
+        )
+    }
+}
