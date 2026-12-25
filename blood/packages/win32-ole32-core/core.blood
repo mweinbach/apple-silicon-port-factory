@@ -890,6 +890,19 @@ pub fn clear_thread_state(
     com_release(mut s, old)
 }
 
+/// Return the calling thread's current unowned `CoSetState` object VA (`0` if unset or closing).
+pub fn current_thread_state_object(s: Ole32CoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match s.thread_objs.lookup(current_tid()) {
+        .Some(t) => if t.closing { 0u64 } else { t.object_va }
+        .None => 0u64
+    }
+}
+
+/// Return `true` iff `va` is the default synthetic dispatch token for `ole32.dll!CoSetState`.
+pub fn is_co_set_state_va(va: u64) -> bool {
+    va == DISPATCH_BASE + (14u64 * DISPATCH_STRIDE)
+}
+
 priv fn runnable_call(
     mut s: Ole32CoreState,
     obj_va: u64,

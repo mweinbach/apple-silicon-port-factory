@@ -748,7 +748,7 @@ priv fn lk_save_moniker(mut state: Ole32BState, mk_va: u64) -> Result<Vec<u8>, i
     if hr_c < 0i32 { return .Err(hr_c) }
     let .Some(cls) = g_opt else { return .Err(OLE_E_CANT_GETMONIKER) }
     if !moniker_known_class(cls) { return .Err(OLE_E_CANT_GETMONIKER) }
-    let .Some(stm) = make_mem_stream(mut state, []) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(stm) = make_external_or_mem_stream(mut state, []) else { return .Err(E_OUTOFMEMORY) }
     if stm_write_exact(mut state, stm, cls.to_le_bytes()) is .Err(hr) { com_release(mut state, stm); return .Err(hr) }
     let hr_s = com_call2(mut state, mk_va, 6u64, stm, 0u64)
     if hr_s < 0i32 { com_release(mut state, stm); return .Err(hr_s) }
@@ -802,7 +802,7 @@ priv fn lk_header_encode(mut state: Ole32BState, hdr: LinkHeader) -> Result<Vec<
 
 priv fn lk_decode_mk_bytes(mut state: Ole32BState, move raw: Vec<u8>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
     let expected = raw.len()
-    let .Some(stm) = make_mem_stream(mut state, move raw) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(stm) = make_external_or_mem_stream(mut state, move raw) else { return .Err(E_OUTOFMEMORY) }
     let mk = match lk_load_moniker(mut state, stm) { .Ok(v) => v, .Err(hr) => { com_release(mut state, stm); return .Err(hr) } }
     let pos = stm_seek(mut state, stm, 0i64, 1u32)
     com_release(mut state, stm)

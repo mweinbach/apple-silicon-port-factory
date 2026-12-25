@@ -492,3 +492,61 @@ test "OleCreateEx instance validation select_inherited icons and NDR user marsha
         }
     }
 }
+
+test "co_set_state_va thread state object and ole_set_data_advise_source" {
+    assert EXPORT_NAMES[14u64] == "CoSetState"
+    assert is_co_set_state_va(DISPATCH_BASE + (14u64 * DISPATCH_STRIDE))
+    assert !is_co_set_state_va(DISPATCH_BASE + (13u64 * DISPATCH_STRIDE))
+    assert !is_co_set_state_va(DISPATCH_BASE + (15u64 * DISPATCH_STRIDE))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let mh_ref = std.sync.Shared.share(mh)
+        let slab = t_alloc_slab(4096u64)
+        defer t_free_slab(slab, 4096u64)
+
+        let (obj_va, src_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let o_slots: [u64; 3] = [CB_OUTER_QI, CB_OUTER_ADDREF, CB_OUTER_RELEASE]
+            let s_slots: [u64; 11] = [
+                CB_OUTER_QI, CB_OUTER_ADDREF, CB_OUTER_RELEASE,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+                CB_NOOP_OK, CB_NOOP_OK, CB_NOOP_OK,
+            ]
+            (mock_make_obj(mut m, o_slots), mock_make_obj(mut m, s_slots))
+        }
+
+        assert current_thread_state_object(st) == 0u64
+        provide { TestOleHost(move mh_ref) } {
+            assert low_i32(t_call(mut st, "CoSetState", obj_va, 0u64, 0u64, 0u64).rax) == S_OK
+            assert current_thread_state_object(st) == obj_va
+            assert low_i32(t_call(mut st, "CoSetState", 0u64, 0u64, 0u64, 0u64).rax) == S_OK
+            assert current_thread_state_object(st) == 0u64
+            assert low_i32(t_call(mut st, "CoSetState", obj_va, 0u64, 0u64, 0u64).rax) == S_OK
+            clear_thread_state(mut st)
+            assert current_thread_state_object(st) == 0u64
+
+            // Non-data IOleAdviseHolder and null holder are ignored safely.
+            ole_set_data_advise_source(mut st, 0u64, src_va)
+            assert low_i32(t_call(mut st, "CreateOleAdviseHolder", slab, 0u64, 0u64, 0u64).rax) == S_OK
+            let oah = guest_rd_u64(slab) ?? 0u64
+            let before = std.sync.Shared.with_mutex(mh) { m => (m.outer_addrefs, m.outer_releases) }
+            ole_set_data_advise_source(mut st, oah, src_va)
+            assert std.sync.Shared.with_mutex(mh) { m => (m.outer_addrefs, m.outer_releases) } == before
+            com_release(mut st, oah)
+
+            // IDataAdviseHolder retains delegate source on attach and releases on detach.
+            assert low_i32(t_call(mut st, "CreateDataAdviseHolder", slab, 0u64, 0u64, 0u64).rax) == S_OK
+            let dah = guest_rd_u64(slab) ?? 0u64
+            ole_set_data_advise_source(mut st, dah, src_va)
+            let mid = std.sync.Shared.with_mutex(mh) { m => (m.outer_addrefs, m.outer_releases) }
+            assert mid.0 == before.0 + 1u32 && mid.1 == before.1
+            ole_set_data_advise_source(mut st, dah, 0u64)
+            let after = std.sync.Shared.with_mutex(mh) { m => (m.outer_addrefs, m.outer_releases) }
+            assert after.0 == before.0 + 1u32 && after.1 == before.1 + 1u32
+            com_release(mut st, dah)
+        }
+    }
+}

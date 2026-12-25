@@ -68,6 +68,32 @@ priv fn make_mem_stream(mut state: Ole32BState, move data: Vec<u8>) -> Option<u6
     .Some(va)
 }
 
+/// Prefer a host-owned `CreateStreamOnHGlobal` stream (outside slot `0x0E`) so
+/// external/guest `IStream` callbacks (`CoMarshalInterface`, `ReleaseStgMedium`,
+/// `IPersistStream::{Load,Save}`) cannot re-enter `win32-ole32-b` with `BUSY`.
+/// Falls back to a local `MemStmObj` only when `Ole32BHost` returns `E_NOTIMPL`.
+priv fn make_external_or_mem_stream(
+    mut state: Ole32BState,
+    move data: Vec<u8>,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+    let res = Ole32BHost.create_stream_on_hglobal()
+    if res.hr >= 0i32 && res.ptr != 0u64 {
+        if !data.is_empty() {
+            if stm_write_exact(mut state, res.ptr, data) is .Err(_)
+                || stm_seek(mut state, res.ptr, 0i64, 0u32) is .Err(_)
+            {
+                com_release(mut state, res.ptr)
+                return .None
+            }
+        }
+        return .Some(res.ptr)
+    }
+    if res.hr == E_NOTIMPL && res.ptr == 0u64 {
+        return make_mem_stream(mut state, move data)
+    }
+    .None
+}
+
 /// Expose an in-memory `IStream` helper for tests and callers needing a local stream.
 pub fn create_memory_stream(mut state: Ole32BState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     make_mem_stream(mut state, [])

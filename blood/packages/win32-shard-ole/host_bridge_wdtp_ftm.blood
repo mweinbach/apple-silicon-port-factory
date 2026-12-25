@@ -760,7 +760,215 @@ priv fn wole_ftm_release(
 // ---------------------------------------------------------------------------
 
 priv const WOLE_GSLOT_OLE32_CORE: u64 = 0x0Du64
+priv const WOLE_GSLOT_OLE32_B: u64 = 0x0Eu64
 priv const WOLE_RPC_X_INVALID_BOUND: u32 = 1734u32
+priv const WOLE_BSTR_HEADER_SIZE: u64 = 16u64
+priv const WOLE_BSTR_LEN_PREFIX: u64 = 4u64
+priv const WOLE_BSTR_PREFIX_OFF: u64 = 12u64
+priv const WOLE_BSTR_MIN_EXTENT: u64 = 6u64
+priv const WOLE_CLEANUP_FLAG_ROT: u64 = 1u64
+priv const WOLE_TEB_RESERVED_FOR_OLE: u64 = 0x1758u64
+priv const WOLE_TLS_OFF_STATE: u64 = 0x118u64
+priv const WOLE_TLS_DATA_SIZE: u64 = 0x150u64
+
+/// Return `.Handled(true)` iff `bstr` is a live `BSTR` tracked by `win32-com-shell`
+/// (`IMalloc::GetSize(bstr - 4) == total - 12` and `IMalloc::GetSize(bstr - 16) == total`).
+priv fn wole_bstr_is_tracked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    bstr: u64,
+) -> win32_oleaut32_b.HostBoolResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bstr <= 0x1_000Fu64 || bstr >= 0xFFFF_0000_0000_0000u64 {
+        return .Handled(false)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((obj, get_sz)) = wole_get_imalloc_cached() else { return .Unavailable }
+    let .Some(s4) = wole_dispatch_va(sh, get_sz, [obj, bstr - WOLE_BSTR_LEN_PREFIX]) else {
+        return .Unavailable
+    }
+    if s4 == std.u64.MAX || s4 < WOLE_BSTR_MIN_EXTENT || s4 > std.u64.MAX - WOLE_BSTR_PREFIX_OFF {
+        return .Handled(false)
+    }
+    let .Some(s16) = wole_dispatch_va(sh, get_sz, [obj, bstr - WOLE_BSTR_HEADER_SIZE]) else {
+        return .Unavailable
+    }
+    .Handled(s16 != std.u64.MAX && s16 == s4 + WOLE_BSTR_PREFIX_OFF)
+}
+
+priv fn wole_peer_call_keep_le(
+    caller_gslot: u64,
+    dll: str,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    (wole_peer_call_rpc(caller_gslot, dll, name, args)).ok()
+}
+
+/// Ask `combase.dll!InternalTlsAllocData` to refresh the current thread's already
+/// installed `TlsData` block without allocating a new one or touching foreign blocks.
+priv fn wole_refresh_owned_tls_data() -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let teb = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
+    if teb == 0u64 { return 0u64 }
+    let tls_ptr = (try port_guest_mem.probe_ld64(teb + WOLE_TEB_RESERVED_FOR_OLE)).ok() ?? 0u64
+    if tls_ptr == 0u64 { return 0u64 }
+    let sc = wole_scratch_alloc(8u64)
+    if sc == 0u64 { return 0u64 }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+    let .Some(hr_u) = wole_peer_call_keep_le(
+        WOLE_GSLOT_OLE32_CORE, "combase.dll", "InternalTlsAllocData", [sc],
+    ) else {
+        return 0u64
+    }
+    if wole_i32(hr_u) < 0i32 { return 0u64 }
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+    if out == tls_ptr && wole_probe_or_direct(tls_ptr, WOLE_TLS_DATA_SIZE, true) { tls_ptr } else { 0u64 }
+}
+
+priv fn wole_sync_ole_tls_state(state_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let tls_ptr = wole_refresh_owned_tls_data()
+    if tls_ptr != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(tls_ptr + WOLE_TLS_OFF_STATE, state_va)
+    }
+}
+
+priv fn wole_has_lone_surrogate(units: [u16]) -> bool {
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= units.len() { return true }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return true }
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return true
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Mirror `crates/win32-rt/src/misc/ole32/registry.rs::package_on_file_drop`.
+priv fn wole_package_on_file_drop(path_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if path_va == 0u64 || !wole_probe_or_direct(path_va, 2u64, false) { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Ok(path) = (try win32_rt_base.read_wstr_u16_lossy(path_va, WOLE_MAX_STR_UNITS)) else {
+        return false
+    }
+    let dot: Option<u64> = .None
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 || b == 32u8 {
+            dot = .None
+        } else if b == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    let .Some(di) = dot else { return false }
+    let ext = path[di..path.len()].clone()
+    if ext.len() < 2u64 || ext.contains("\\") || ext.contains("/") { return false }
+    let sk = wole_stage_wstr(ext)
+    if sk == 0u64 { return false }
+    defer wole_scratch_free(sk)
+    let (err, ty, data) = wole_reg_get_value_w(WOLE_HKEY_CLASSES_ROOT, sk, 0u64, WOLE_RRF_RT_REG_SZ_OR_EXPAND)
+    if err != 0u32 || (ty != WOLE_REG_SZ && ty != WOLE_REG_EXPAND_SZ) { return false }
+    let units: Vec<u16> = []
+    let off: u64 = 0u64
+    while off + 2u64 <= data.len() {
+        let u = std.bytes.load_u16_le(data.view_of(), off)
+        if u == 0u16 { break }
+        units.push(u)
+        off += 2u64
+    }
+    if units.is_empty() || wole_has_lone_surrogate(units.view_of()) { return false }
+    let progid = wole_wunits_to_str(units.view_of())
+    if progid.is_empty() || progid.contains("\\") || progid.contains("/") { return false }
+    match wole_reg_open(WOLE_HKEY_CLASSES_ROOT, "$progid\\PackageOnFileDrop", WOLE_KEY_READ) {
+        .Ok(hk) => {
+            let _ = wole_reg_close(hk)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Mirror `crates/win32-rt/src/misc/combase/instance.rs::local_server`.
+priv fn wole_check_local_server(server_info_va: u64, clsctx: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if server_info_va != 0u64 {
+        if !wole_probe_or_direct(server_info_va, 32u64, false) { return WOLE_E_POINTER }
+        if port_guest_mem.GuestMemSys.rd_u32(server_info_va) != 0u32
+            || port_guest_mem.GuestMemSys.rd_u32(server_info_va + 24u64) != 0u32
+        {
+            return WOLE_E_INVALIDARG
+        }
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(server_info_va + 8u64)
+        if name_va != 0u64 {
+            let units: Vec<u16> = []
+            let closed = for i in 0u64..WOLE_MAX_STR_UNITS {
+                let off = i * 2u64
+                if name_va > std.u64.MAX - off { return WOLE_E_INVALIDARG }
+                let addr = name_va + off
+                if !wole_probe_or_direct(addr, 2u64, false) { return WOLE_E_INVALIDARG }
+                let u = port_guest_mem.GuestMemSys.rd_u16(addr)
+                if u == 0u16 { break true }
+                units.push(u)
+            } else {
+                false
+            }
+            if !closed { return WOLE_E_INVALIDARG }
+            if wole_has_lone_surrogate(units.view_of()) { return WOLE_CO_E_BAD_SERVER_NAME }
+            let raw = wole_wunits_to_str(units.view_of())
+            let host = if raw.starts_with("\\\\") { raw[2u64..raw.len()].clone() } else { raw.clone() }
+            if (host.is_empty() && !raw.is_empty()) || host.contains("\\") || host.contains("/") {
+                return WOLE_CO_E_BAD_SERVER_NAME
+            }
+            if !host.is_empty() && host != "." && !std.text.eq_ignore_ascii_case(host, "localhost") {
+                let sc = wole_scratch_alloc(520u64)
+                if sc == 0u64 { return WOLE_E_OUTOFMEMORY }
+                defer wole_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u32(sc + 512u64, 256u32)
+                let ok = wole_op_bool(port_wave_abi.WAVE_OP_SYS_NAMES, 0u64, [sc, sc + 512u64])
+                let matched = if ok {
+                    let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc + 512u64).to_u64(), 256u64)
+                    let local = wole_wunits_to_str(wole_rd_wunits(sc, n).view_of())
+                    std.text.eq_ignore_ascii_case(host, local)
+                } else {
+                    false
+                }
+                if !matched { return WOLE_CO_E_CANT_REMOTE }
+            }
+        }
+        if port_guest_mem.GuestMemSys.rd_u64(server_info_va + 16u64) != 0u64 {
+            return WOLE_CO_E_NOT_SUPPORTED
+        }
+    }
+    if (clsctx & 0x10u32) != 0u32 && (clsctx & 0x7u32) == 0u32 {
+        return WOLE_CO_E_CANT_REMOTE
+    }
+    WOLE_S_OK
+}
 
 priv fn wole_peer_call_rpc(
     caller_gslot: u64,

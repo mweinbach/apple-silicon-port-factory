@@ -16,9 +16,18 @@ priv fn bridge_ole32_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveOle32CoreHost(sh.share()) } {
-        dispatch_body_ole32_core(mut st, req)
+    let sync_state = false
+    let state_va = 0u64
+    let reply = provide { WaveOle32CoreHost(sh.share()) } {
+        let r = dispatch_body_ole32_core(mut st, req)
+        if win32_ole32_core.is_co_set_state_va(req.va) {
+            sync_state = true
+            state_va = win32_ole32_core.current_thread_state_object(st)
+        }
+        r
     }
+    if sync_state { wole_sync_ole_tls_state(state_va) }
+    reply
 }
 
 priv fn bridge_ole32_b(

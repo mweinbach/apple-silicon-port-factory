@@ -25,6 +25,8 @@ priv const MOCK_FN_LB_STAT: u64 = 0x0000_0000_2000_0440u64
 priv const MOCK_FN_DD_QCONT: u64 = 0x0000_0000_2000_0500u64
 priv const MOCK_FN_DD_FEED: u64 = 0x0000_0000_2000_0510u64
 priv const MOCK_FN_DATA_GET: u64 = 0x0000_0000_2000_0600u64
+priv const MOCK_FN_STM_WRITE: u64 = 0x0000_0000_2000_0610u64
+priv const MOCK_FN_STM_SEEK: u64 = 0x0000_0000_2000_0620u64
 
 // Layout of `cfg_va` (one 16 KiB test scratch page):
 // +0x00: apt_id (u64)
@@ -179,6 +181,22 @@ priv layer TestOle32BHost(cfg_va: u64): Ole32BHost needs { port_guest_mem.GuestM
         if fn_va == MOCK_FN_DATA_GET {
             return .Some(DV_E_FORMATETC.cast_unsigned().to_u64())
         }
+        if fn_va == MOCK_FN_STM_WRITE {
+            let cb = a2 & LOW_U32_MASK
+            let buf = port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64)
+            for i in 0u64..cb {
+                port_guest_mem.GuestMemSys.wr_u8(buf + i, port_guest_mem.GuestMemSys.rd_u8(a1 + i))
+            }
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 24u64, cb)
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, cb.to_u32()) }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_STM_SEEK {
+            let seeks = port_guest_mem.GuestMemSys.rd_u64(a0 + 32u64) + 1u64
+            port_guest_mem.GuestMemSys.wr_u64(a0 + 32u64, seeks)
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a3, a1) }
+            return .Some(0u64)
+        }
         .None
     }
     fn current_apartment_id() -> Option<u64> {
@@ -240,7 +258,16 @@ priv layer TestOle32BHost(cfg_va: u64): Ole32BHost needs { port_guest_mem.GuestM
         if p == 0u64 { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } } else { HostComResult { hr: S_OK, ptr: p } }
     }
     fn set_data_advise_source(_h: u64, _d: u64) {}
-    fn create_stream_on_hglobal() -> HostComResult { HostComResult { hr: E_NOTIMPL, ptr: 0u64 } }
+    fn create_stream_on_hglobal() -> HostComResult {
+        let mode = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x60u64)
+        if mode == 1u64 {
+            HostComResult { hr: S_OK, ptr: port_guest_mem.GuestMemSys.rd_u64(cfg_va + 0x68u64) }
+        } else if mode == 2u64 {
+            HostComResult { hr: E_OUTOFMEMORY, ptr: 0u64 }
+        } else {
+            HostComResult { hr: E_NOTIMPL, ptr: 0u64 }
+        }
+    }
     fn co_marshal_interface(_s: u64, _i: port_bytes.Guid, obj: u64, _c: u32, _d: u64, _f: u32) -> i32 {
         port_guest_mem.GuestMemSys.wr_u64(cfg_va + 0x58u64, obj)
         S_OK
@@ -1048,6 +1075,48 @@ test "ole32_b registry, fill async, dragdrop, default_handler, and linked" {
             com_release(mut state, stg)
         }
         assert state.live_face_count() == 2u64
+        state.destroy()
+        t_free_page(cfg, 65536u64)
+    }
+}
+
+test "ole32_b make_external_or_mem_stream prefers host stream and handles errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let cfg = t_alloc_page(65536u64)
+        let state = Ole32BState.new()?
+        let base_faces = state.live_face_count()
+        let stm_vt = cfg + 0x200u64
+        let stm_obj = cfg + 0x280u64
+        let stm_buf = cfg + 0x300u64
+        t_init_dummy_com(stm_obj, stm_vt, 8u64)
+        port_guest_mem.GuestMemSys.wr_u64(stm_vt + 32u64, MOCK_FN_STM_WRITE)
+        port_guest_mem.GuestMemSys.wr_u64(stm_vt + 40u64, MOCK_FN_STM_SEEK)
+        port_guest_mem.GuestMemSys.wr_u64(stm_obj + 16u64, stm_buf)
+
+        provide { TestOle32BHost(cfg) } {
+            // Host S_OK: uses external stream without allocating a VT_MEM_STM face.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x60u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x68u64, stm_obj)
+            let ext = make_external_or_mem_stream(mut state, [0x41u8, 0x42u8, 0x43u8])
+            assert ext == .Some(stm_obj)
+            assert state.live_face_count() == base_faces
+            assert port_guest_mem.GuestMemSys.rd_u64(stm_obj + 24u64) == 3u64
+            assert port_guest_mem.GuestMemSys.rd_u8(stm_buf + 1u64) == 0x42u8
+            assert port_guest_mem.GuestMemSys.rd_u64(stm_obj + 32u64) == 1u64
+
+            // Host real error (E_OUTOFMEMORY): returns .None without falling back.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x60u64, 2u64)
+            assert make_external_or_mem_stream(mut state, []).is_none()
+            assert state.live_face_count() == base_faces
+
+            // Host E_NOTIMPL: falls back to local VT_MEM_STM.
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 0x60u64, 0u64)
+            let loc = make_external_or_mem_stream(mut state, [0x7Fu8]) ?? 0u64
+            assert loc != 0u64 && loc != stm_obj
+            assert state.live_face_count() == base_faces + 1u64
+            com_release(mut state, loc)
+            assert state.live_face_count() == base_faces
+        }
         state.destroy()
         t_free_page(cfg, 65536u64)
     }

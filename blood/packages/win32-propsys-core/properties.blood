@@ -673,6 +673,14 @@ priv fn ps_get_property_description_by_name(mut s: PropsysCoreState, name_va: u6
     create_propdesc(mut s, move desc, riid_va, ppv_va)
 }
 
+priv fn ps_get_property_key_from_name(s: PropsysCoreState, name_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 || pkey_va == 0u64 { return E_POINTER }
+    let name = read_wide_z_str_lossy(name_va)
+    let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
+    write_pkey(pkey_va, PropertyKey { fmtid: desc.fmtid, pid: desc.pid })
+    S_OK
+}
+
 priv fn ps_get_name_from_property_key(s: PropsysCoreState, pkey_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
     if pkey_va == 0u64 || out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)

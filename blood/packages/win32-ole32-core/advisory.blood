@@ -670,6 +670,85 @@ priv fn adv_subscribe_remote(
     }
 }
 
+/// Attach or detach the delegate `IDataObject` backing an owned `IDataAdviseHolder`
+/// (`CreateDataAdviseHolder` result). Matches `ole32/advisory.rs::set_data_source`.
+pub fn ole_set_data_advise_source(
+    mut s: Ole32CoreState,
+    holder_va: u64,
+    source_va: u64,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    if holder_va == 0u64 || s.destroyed { return }
+    let .Some(hid) = s.adv_holder_by_va.lookup(holder_va) else { return }
+    let is_data = match s.adv_holders.get_view(hid) {
+        .Some(h) => h.is_data
+        .None => false
+    }
+    if !is_data { return }
+    let _ = adv_holder_add_ref(mut s, holder_va)
+    let new_src: u64 = if source_va != 0u64
+        && com_method_va(source_va, 1u64).is_some()
+        && com_method_va(source_va, 2u64).is_some()
+        && com_method_va(source_va, 9u64).is_some()
+        && com_method_va(source_va, 10u64).is_some()
+        && com_add_ref(mut s, source_va)
+    {
+        source_va
+    } else {
+        0u64
+    }
+    let prev: u64 = 0u64
+    let items: Vec<(u32, u32)> = []
+    if s.adv_holders.remove(hid) is .Some(h) {
+        prev = h.delegate_source
+        h.delegate_source = new_src
+        for i in 0u64..h.entries.len() {
+            if h.entries[i] is .Some(sub) {
+                items.push((sub.cookie, sub.sub_id))
+            }
+        }
+        s.adv_holders.insert(hid, move h)
+    } else {
+        if new_src != 0u64 { com_release(mut s, new_src) }
+        let _ = adv_holder_release(mut s, holder_va)
+        return
+    }
+    for i in 0u64..items.len() {
+        let (cookie, sub_id) = items[i]
+        let old_src: u64 = 0u64
+        let old_cookie: u32 = 0u32
+        let old_relay: u32 = 0u32
+        if prev != 0u64 && cookie != 0u32 {
+            let idx = (cookie - 1u32).to_u64()
+            if s.adv_holders.remove(hid) is .Some(h2) {
+                if idx < h2.entries.len() {
+                    if h2.entries[idx] is .Some(sub) && sub.sub_id == sub_id && sub.remote_source == prev {
+                        let .Some(mut_sub) = std.mem.replace(mut h2.entries[idx], .None) else {
+                            s.adv_holders.insert(hid, move h2)
+                            continue
+                        }
+                        old_src = mut_sub.remote_source
+                        old_cookie = mut_sub.remote_cookie
+                        old_relay = mut_sub.remote_relay_id
+                        mut_sub.remote_source = 0u64
+                        mut_sub.remote_cookie = 0u32
+                        mut_sub.remote_relay_id = 0u32
+                        h2.entries[idx] = .Some(move mut_sub)
+                    }
+                }
+                s.adv_holders.insert(hid, move h2)
+            }
+        }
+        if old_src != 0u64 {
+            adv_release_delegation(mut s, old_src, old_cookie, old_relay)
+        }
+        if new_src != 0u64 {
+            adv_subscribe_remote(mut s, hid, sub_id, cookie)
+        }
+    }
+    if prev != 0u64 { com_release(mut s, prev) }
+    let _ = adv_holder_release(mut s, holder_va)
+}
+
 priv fn adv_unadvise(mut s: Ole32CoreState, this_va: u64, cookie: u32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
     let .Some(hid) = s.adv_holder_by_va.lookup(this_va) else { return E_POINTER }
     let _ = adv_holder_add_ref(mut s, this_va)

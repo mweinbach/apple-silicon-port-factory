@@ -363,8 +363,22 @@ pub fn dispatch_by_id_xmm_with_host(
     }
 }
 
-/// Dispatch any slot `0x5D` export VA or internal COM vtable thunk VA under
-/// `PropsysCoreHost` with XMM args. Returns `.None` if outside this band or destroyed.
+priv fn dispatch_repl_by_id(
+    mut s: PropsysCoreState,
+    rid: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    match rid {
+        0u32 => .Some(res_hr(create_memory_property_store(mut s, a.rcx, a.rdx))) // PSCreateMemoryPropertyStore
+        1u32 => .Some(res_hr(ps_get_property_key_from_name(s, a.rcx, a.rdx))) // PSGetPropertyKeyFromName
+        2u32 => .Some(res_hr(pv_to_string_alloc(mut s, a.rcx, a.rdx))) // PropVariantToStringAlloc
+        _ => .None
+    }
+}
+
+/// Dispatch any slot `0x5D` export VA, replacement export VA, or internal COM
+/// vtable thunk VA under `PropsysCoreHost` with XMM args. Returns `.None` if
+/// outside this band or destroyed.
 pub fn dispatch_va_xmm_with_host(
     mut s: PropsysCoreState,
     va: u64,
@@ -374,6 +388,9 @@ pub fn dispatch_va_xmm_with_host(
     if s.destroyed { return .None }
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return dispatch_by_id_xmm_with_host(mut s, id, a, xmm)
+    }
+    if propsys_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(rid) {
+        return dispatch_repl_by_id(mut s, rid, a)
     }
     if is_vthunk_va(va) {
         let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
