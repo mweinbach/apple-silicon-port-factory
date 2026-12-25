@@ -19,6 +19,7 @@ priv const DW_BREAK_CAN_BREAK: u8 = 1
 priv const DW_BREAK_MAY_NOT_BREAK: u8 = 2
 priv const DW_BREAK_MUST_BREAK: u8 = 3
 priv const DW_BP_IS_WHITESPACE: u8 = 1u8 << 4
+priv const DW_BP_IS_SOFT_HYPHEN: u8 = 1u8 << 5
 
 // ---------------------------------------------------------------------------
 // Clean-room Unicode script, bidi, and line-breakpoint classification
@@ -58,6 +59,12 @@ priv fn classify_script_id(cp: u32) -> (u16, bool) {
     }
     if (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) { return (9u16, false) } // Hangul
     if cp >= 0x1F300 && cp <= 0x1FAFF { return (10u16, false) } // Emoji / pictographs
+    if cp >= 0x0530 && cp <= 0x058F { return (11u16, false) } // Armenian
+    if (cp >= 0x10A0 && cp <= 0x10FF) || (cp >= 0x1C90 && cp <= 0x1CBF) { return (12u16, false) } // Georgian
+    if cp >= 0x0980 && cp <= 0x09FF { return (13u16, false) } // Bengali
+    if cp >= 0x0B80 && cp <= 0x0BFF { return (14u16, false) } // Tamil
+    if cp >= 0x0E80 && cp <= 0x0EFF { return (15u16, false) } // Lao
+    if cp >= 0x1780 && cp <= 0x17FF { return (16u16, false) } // Khmer
     (0u16, false) // Common / inherited
 }
 
@@ -137,29 +144,101 @@ priv fn is_strong_ltr(cp: u32) -> bool {
         || (cp >= 0x3040 && cp <= 0xD7FF)
 }
 
-/// Compute per-UTF-16-unit `(explicit_level, resolved_level)` embedding levels.
+/// Compute per-UTF-16-unit `(explicit_level, resolved_level)` embedding levels
+/// following UAX #9 (embeddings/overrides/isolates, EN/AN digits, and neutrals).
 pub fn analyze_bidi_levels(units: [u16], base_rtl: bool) -> Vec<(u8, u8)> {
     let n = units.len()
     let base: u8 = if base_rtl { 1u8 } else { 0u8 }
-    let rtl_lvl: u8 = 1u8
-    let ltr_lvl: u8 = if base_rtl { 2u8 } else { 0u8 }
-    let out: Vec<(u8, u8)> = Vec.with_capacity(n)
-    let cur: u8 = base
+    let exp: Vec<u8> = Vec.with_capacity(n)
+    // 0=N, 1=L, 2=R, 3=AL, 4=EN, 5=AN, 6=B
+    let cls: Vec<u8> = Vec.with_capacity(n)
+    // Stack of (level, override: 0=none 1=L 2=R, is_isolate)
+    let stk_lvl: Vec<u8> = [base]
+    let stk_ovr: Vec<u8> = [0u8]
+    let stk_iso: Vec<bool> = [false]
     let i: u64 = 0
     while i < n {
         let (cp, step) = decode_utf16_at(units, i)
-        if cp == 0x000A || cp == 0x000D {
-            cur = base
-        } else if is_strong_rtl(cp) {
-            cur = rtl_lvl
-        } else if is_strong_ltr(cp) {
-            cur = ltr_lvl
-        }
-        let res = if cp == 0x0020 || cp == 0x0009 { cur } else if is_strong_rtl(cp) { rtl_lvl } else if is_strong_ltr(cp) { ltr_lvl } else { base }
-        for _ in 0u64..step {
-            out.push((base, res))
-        }
+        let cur_l = stk_lvl[stk_lvl.len() - 1u64]
+        let cur_o = stk_ovr[stk_ovr.len() - 1u64]
+        let c: u8 = if cp == 0x000A || cp == 0x000D || cp == 0x0085 || cp == 0x2029 {
+            stk_lvl.truncate(1u64); stk_ovr.truncate(1u64); stk_iso.truncate(1u64)
+            6u8
+        } else if cp == 0x202A || cp == 0x202D || cp == 0x2066 {
+            let nl = (cur_l + 2u8) & 0xFEu8
+            if nl <= 125u8 && stk_lvl.len() < 126u64 {
+                stk_lvl.push(nl); stk_ovr.push(if cp == 0x202D { 1u8 } else { 0u8 }); stk_iso.push(cp == 0x2066)
+            }
+            0u8
+        } else if cp == 0x202B || cp == 0x202E || cp == 0x2067 || cp == 0x2068 {
+            let nl = (cur_l + 1u8) | 1u8
+            if nl <= 125u8 && stk_lvl.len() < 126u64 {
+                stk_lvl.push(nl); stk_ovr.push(if cp == 0x202E { 2u8 } else { 0u8 }); stk_iso.push(cp == 0x2067 || cp == 0x2068)
+            }
+            0u8
+        } else if cp == 0x202C {
+            if stk_lvl.len() > 1u64 && !stk_iso[stk_iso.len() - 1u64] {
+                let _ = stk_lvl.try_pop(); let _ = stk_ovr.try_pop(); let _ = stk_iso.try_pop()
+            }
+            0u8
+        } else if cp == 0x2069 {
+            while stk_lvl.len() > 1u64 {
+                let was_iso = stk_iso[stk_iso.len() - 1u64]
+                let _ = stk_lvl.try_pop(); let _ = stk_ovr.try_pop(); let _ = stk_iso.try_pop()
+                if was_iso { break }
+            }
+            0u8
+        } else if cp == 0x200E { 1u8 }
+        else if cp == 0x200F { 2u8 }
+        else if cp == 0x061C { 3u8 }
+        else if cur_o != 0u8 { cur_o }
+        else if cp >= 0x0030 && cp <= 0x0039 { 4u8 }
+        else if (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9) { 5u8 }
+        else if (cp >= 0x0600 && cp <= 0x077F) || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) { 3u8 }
+        else if is_strong_rtl(cp) { 2u8 }
+        else if is_strong_ltr(cp) { 1u8 }
+        else { 0u8 }
+        let el = if c == 6u8 { base } else { stk_lvl[stk_lvl.len() - 1u64] }
+        for _ in 0u64..step { exp.push(el); cls.push(c) }
         i += step
+    }
+    // W2/W3: EN following AL becomes AN; AL becomes R.
+    let last_strong = 0u8
+    for k in 0u64..n {
+        if cls[k] == 6u8 { last_strong = 0u8 }
+        else if cls[k] == 1u8 || cls[k] == 2u8 || cls[k] == 3u8 { last_strong = cls[k] }
+        else if cls[k] == 4u8 && last_strong == 3u8 { cls[k] = 5u8 }
+    }
+    for k in 0u64..n { if cls[k] == 3u8 { cls[k] = 2u8 } }
+    // N1/N2: resolve neutrals between same-direction strong runs (numbers count as R for N1).
+    let out: Vec<(u8, u8)> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        if cls[k] == 0u8 {
+            let s = k
+            let el = exp[s]
+            let emb_dir: u8 = if (el & 1u8) != 0u8 { 2u8 } else { 1u8 }
+            while k < n && cls[k] == 0u8 && exp[k] == el { k += 1u64 }
+            let prev_d: u8 = if s > 0u64 && exp[s - 1u64] == el {
+                let pc = cls[s - 1u64]
+                if pc == 1u8 { 1u8 } else if pc == 2u8 || pc == 4u8 || pc == 5u8 { 2u8 } else { emb_dir }
+            } else { emb_dir }
+            let next_d: u8 = if k < n && exp[k] == el {
+                let nc = cls[k]
+                if nc == 1u8 { 1u8 } else if nc == 2u8 || nc == 4u8 || nc == 5u8 { 2u8 } else { emb_dir }
+            } else { emb_dir }
+            let nd = if prev_d == next_d { prev_d } else { emb_dir }
+            for j in s..k { cls[j] = nd }
+        } else { k += 1u64 }
+    }
+    for j in 0u64..n {
+        let el = exp[j]
+        let rl: u8 = if cls[j] == 6u8 { base } else if (el & 1u8) == 0u8 {
+            if cls[j] == 2u8 { el + 1u8 } else if cls[j] == 5u8 { el + 2u8 } else { el }
+        } else {
+            if cls[j] == 1u8 || cls[j] == 4u8 || cls[j] == 5u8 { el + 1u8 } else { el }
+        }
+        out.push((el, rl))
     }
     move out
 }
@@ -189,8 +268,16 @@ pub fn analyze_line_breakpoints(units: [u16]) -> Vec<u8> {
             out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, after, true))
         } else if u == 0x0020 || u == 0x0009 {
             out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_CAN_BREAK, true))
-        } else if u == 0x00A0 {
-            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_MAY_NOT_BREAK, true))
+        } else if u == 0x0085 || u == 0x2028 || u == 0x2029 {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_MUST_BREAK, true))
+        } else if u == 0x00AD {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_CAN_BREAK, false) | DW_BP_IS_SOFT_HYPHEN)
+        } else if u == 0x200B {
+            out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_CAN_BREAK, true))
+        } else if u == 0x00A0 || u == 0x2011 || u == 0x2060 || u == 0xFEFF {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_MAY_NOT_BREAK, u == 0x00A0))
+        } else if u >= 0x0300 && u <= 0x036F {
+            out.push(pack_breakpoint(DW_BREAK_MAY_NOT_BREAK, DW_BREAK_NEUTRAL, false))
         } else if u == 0x002D || u == 0x002F {
             out.push(pack_breakpoint(DW_BREAK_NEUTRAL, DW_BREAK_CAN_BREAK, false))
         } else if is_cjk_breakable(cp) {

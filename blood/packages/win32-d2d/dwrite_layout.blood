@@ -297,6 +297,7 @@ priv struct LayoutLineInfo {
     top: f32 = 0.0
     height: f32 = 0.0
     baseline: f32 = 0.0
+    is_trimmed: bool = false
 }
 
 priv struct SpanPiece {
@@ -418,7 +419,23 @@ priv fn line_left_offset(tf: DWriteTextFormatData, max_w: f64, line_w: f64) -> f
     0.0
 }
 
-priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> LayoutSnapshot {
+priv fn unit_adv_and_height(st: D2dState, tl: DWriteTextLayoutData, pos: u64, u: u16, tab_stop: f64, base_lh: f64, base_bl: f64) -> (f64, f64, f64) needs { port_guest_mem.GuestMemSys } {
+    let sz = if tl.spans.is_empty() { tl.format.font_size } else { resolve_attr_at(tl, pos.to_u32(), 5).font_size }
+    let inl_va = if tl.spans.is_empty() { 0u64 } else { resolve_attr_at(tl, pos.to_u32(), 9).inline_va }
+    if inl_va != 0 {
+        if com_resolve_kind(st, inl_va, .DWriteInlineObject) is .Some(ih) {
+            if st.slots[ih.index.to_u64()].entry is .Some(e) && e.payload is .DWriteInlineObject(io) {
+                return (io.width.to_f64(), std.f64.max(io.height.to_f64(), base_lh), std.f64.max(io.baseline.to_f64(), base_bl))
+            }
+        }
+    }
+    let adv = if u == 0x0009 { tab_stop } else { sz.to_f64() * FALLBACK_ADVANCE_RATIO }
+    let lh = std.f64.max(sz.to_f64() * FALLBACK_LINE_HEIGHT_RATIO, base_lh)
+    let bl = std.f64.max(sz.to_f64() * FALLBACK_BASELINE_RATIO, base_bl)
+    (adv, lh, bl)
+}
+
+priv fn compute_fallback_snapshot(st: D2dState, tl: DWriteTextLayoutData, units: [u16]) -> LayoutSnapshot needs { port_guest_mem.GuestMemSys } {
     let n = units.len()
     let char_adv = tl.format.font_size.to_f64() * FALLBACK_ADVANCE_RATIO
     let tab_stop = if tl.format.incremental_tab_stop > 0.0 {
@@ -452,7 +469,7 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
         }
         let is_sp = u == 0x0020 || u == 0x0009
         if char_wrap || !do_wrap || is_sp {
-            let adv = if u == 0x0009 { tab_stop } else { char_adv }
+            let (adv, ulh, ubl) = unit_adv_and_height(st, tl, i, u, tab_stop, lh, bl)
             if is_sp {
                 cur.width_ws = (cur.width_ws.to_f64() + adv).to_f32()
                 cur.length += 1
@@ -464,6 +481,8 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
                 }
                 cur.width_ws = (cur.width_ws.to_f64() + adv).to_f32()
                 cur.width = cur.width_ws
+                if ulh.to_f32() > cur.height { cur.height = ulh.to_f32() }
+                if ubl.to_f32() > cur.baseline { cur.baseline = ubl.to_f32() }
                 cur.length += 1
                 cur.trailing_ws = 0
             }
@@ -472,8 +491,13 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
         }
         let ws = i
         let ww = 0.0
+        let wlh = lh
+        let wbl = bl
         while i < n && units[i] != 0x000D && units[i] != 0x000A && units[i] != 0x0020 && units[i] != 0x0009 {
-            ww += char_adv
+            let (ua, ul, ub) = unit_adv_and_height(st, tl, i, units[i], tab_stop, lh, bl)
+            ww += ua
+            if ul > wlh { wlh = ul }
+            if ub > wbl { wbl = ub }
             i += 1
         }
         let wlen = (i - ws).to_u32()
@@ -495,6 +519,8 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
         } else {
             cur.width_ws = (cur.width_ws.to_f64() + ww).to_f32()
             cur.width = cur.width_ws
+            if wlh.to_f32() > cur.height { cur.height = wlh.to_f32() }
+            if wbl.to_f32() > cur.baseline { cur.baseline = wbl.to_f32() }
             cur.length += wlen
             cur.trailing_ws = 0
         }
@@ -516,7 +542,7 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
         for k in 0u64..body.to_u64() {
             let p = ln.start_u16.to_u64() + k
             let u = units[p]
-            let adv = if u == 0x0009 { tab_stop } else { char_adv }
+            let (adv, _, _) = unit_adv_and_height(st, tl, p, u, tab_stop, lh, bl)
             let fl: u16 = if u == 0x0020 || u == 0x0009 { 0x0003u16 } else { 0u16 }
             snap.clusters.push(LayoutCluster {
                 line_index: li.to_u32(), text_pos: p.to_u32(), length: 1,
@@ -545,12 +571,21 @@ priv fn compute_fallback_snapshot(tl: DWriteTextLayoutData, units: [u16]) -> Lay
     if top_off != 0.0 {
         for ln in mut lines { ln.top = (ln.top.to_f64() + top_off).to_f32() }
     }
+    let min_left = if lines.is_empty() { 0.0 } else { lines[0u64].left.to_f64() }
+    let has_trim = tl.format.trimming.granularity != DWRITE_TRIMMING_GRANULARITY_NONE && std.f64.is_finite(max_w)
+    for ln in mut lines {
+        if ln.left.to_f64() < min_left { min_left = ln.left.to_f64() }
+        if has_trim && ln.width.to_f64() > max_w { ln.is_trimmed = true }
+    }
     snap.lines = move lines
     snap.total_width = max_lw.to_f32()
     snap.total_width_ws = max_lws.to_f32()
     snap.total_height = y.to_f32()
-    snap.left = line_left_offset(tl.format, max_w, max_lw).to_f32()
+    snap.left = min_left.to_f32()
     snap.top = top_off.to_f32()
+    if tl.format.reading_direction == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT && snap.max_bidi_depth < 2u32 {
+        snap.max_bidi_depth = 2u32
+    }
     move snap
 }
 
@@ -561,7 +596,7 @@ priv fn compute_layout_snapshot(
 ) -> LayoutSnapshot needs { port_guest_mem.GuestMemSys, DWriteFontBackend } {
     let units = utf8_to_utf16_units(tl.text)
     if !DWriteFontBackend.is_live() {
-        return compute_fallback_snapshot(tl, units.view_of())
+        return compute_fallback_snapshot(st, tl, units.view_of())
     }
     let rec = resolve_font_record_for_format(
         st, tl.format.collection_va, tl.format.family_name,
@@ -601,7 +636,7 @@ priv fn compute_layout_snapshot(
     let .Some(res) = DWriteFontBackend.layout_text(
         rec, units.view_of(), params, ffi_spans.view_of(), fam_buf.view_of(),
     ) else {
-        return compute_fallback_snapshot(tl, units.view_of())
+        return compute_fallback_snapshot(st, tl, units.view_of())
     }
     let max_w = mw_f.to_f64()
     let lines: Vec<LayoutLineInfo> = Vec.with_capacity(res.lines.len())
@@ -692,6 +727,12 @@ priv fn compute_layout_snapshot(
             })
         }
     }
+    let min_l = if lines.is_empty() { 0.0f32 } else { lines[0u64].left }
+    let has_trim = tl.format.trimming.granularity != DWRITE_TRIMMING_GRANULARITY_NONE && std.f64.is_finite(max_w)
+    for ln in mut lines {
+        if ln.left < min_l { min_l = ln.left }
+        if has_trim && ln.width.to_f64() > max_w { ln.is_trimmed = true }
+    }
     LayoutSnapshot {
         lines: move lines
         clusters: move clusters
@@ -704,7 +745,7 @@ priv fn compute_layout_snapshot(
         total_width: max_lw.to_f32()
         total_width_ws: max_lws.to_f32()
         total_height: y.to_f32()
-        left: line_left_offset(tl.format, max_w, max_lw).to_f32()
+        left: min_l
         top: top_off.to_f32()
         max_bidi_depth: max_bidi
         utf16_len: n.to_u32()
@@ -787,7 +828,7 @@ priv fn dw_tl_get_line_metrics_live(
         let _ = guest_wr_u32(off + 8, ln.newline_len)
         let _ = guest_wr_f32(off + 12, ln.height)
         let _ = guest_wr_f32(off + 16, ln.baseline)
-        let _ = guest_wr_i32(off + 20, win32_abi_core.FALSE)
+        let _ = guest_wr_i32(off + 20, if ln.is_trimmed { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
     }
     win32_abi_core.S_OK
 }
@@ -926,7 +967,8 @@ priv fn dw_tl_hit_test_point_live(
     let (trailing, inside, metrics): (bool, bool, DWriteHitTestMetrics) = match hit_c {
         .Some(ci) => {
             let c = snap.clusters[ci]
-            let tr = c.width > 0.0 && (px - c.x) >= c.width * 0.5
+            let raw_tr = c.width > 0.0 && (px - c.x) >= c.width * 0.5
+            let tr = if (c.bidi_level & 1u32) != 0u32 { !raw_tr } else { raw_tr }
             (tr, inside_y, DWriteHitTestMetrics {
                 text_position: c.text_pos, length: c.length.to_u32(),
                 left: c.x, top: ln.top, width: c.width, height: ln.height,
@@ -1116,7 +1158,13 @@ priv fn dw_tl_draw_live(
         } else {
             (base_fmt.family_name.clone(), base_fmt.font_weight, base_fmt.font_stretch, base_fmt.font_style, base_fmt.font_size, base_fmt.locale_name.clone(), 0u64, false, false)
         }
-        let rec = resolve_font_record_for_format(st, base_fmt.collection_va, fam.clone(), wt, sr, sy)
+        let rec = resolve_font_record_for_format(st, base_fmt.collection_va, fam, wt, sr, sy)
+        let fm = DWriteFontBackend.get_font_info(rec).metrics
+        let upem = if fm.design_units_per_em > 0u16 { fm.design_units_per_em.to_f32() } else { 2048.0f32 }
+        let u_thick = if fm.underline_thickness > 0u16 { em * fm.underline_thickness.to_f32() / upem } else { em * 0.06f32 }
+        let u_off = if fm.underline_position != 0i16 { 0.0f32 - em * fm.underline_position.to_f32() / upem } else { em * 0.1f32 }
+        let s_thick = if fm.strikethrough_thickness > 0u16 { em * fm.strikethrough_thickness.to_f32() / upem } else { em * 0.06f32 }
+        let s_off = if fm.strikethrough_position != 0i16 { 0.0f32 - em * fm.strikethrough_position.to_f32() / upem } else { 0.0f32 - em * 0.3f32 }
         let .Some(face_va) = com_alloc(mut st, .DWriteFontFace(DWriteFontFaceData {
             font_va: 0, font_index: rec.face_index, record: move rec, has_record: true
         })) else { return win32_abi_core.E_OUTOFMEMORY }
@@ -1169,7 +1217,7 @@ priv fn dw_tl_draw_live(
         if under {
             let uhr = DWriteTextRendererHook.draw_underline(renderer_va, client_ctx_va, DWriteUnderlineRun {
                 baseline_origin_x: bx, baseline_origin_y: by, width: r.width,
-                thickness: em * 0.06f32, offset: em * 0.1f32, run_height: ln.height,
+                thickness: u_thick, offset: u_off, run_height: ln.height,
                 reading_direction: base_fmt.reading_direction, flow_direction: base_fmt.flow_direction,
                 measuring_mode: meas_mode, locale_name: loc.clone(), client_drawing_effect_va: eff
             })
@@ -1178,7 +1226,7 @@ priv fn dw_tl_draw_live(
         if strike {
             let shr = DWriteTextRendererHook.draw_strikethrough(renderer_va, client_ctx_va, DWriteUnderlineRun {
                 baseline_origin_x: bx, baseline_origin_y: by, width: r.width,
-                thickness: em * 0.06f32, offset: -em * 0.3f32, run_height: ln.height,
+                thickness: s_thick, offset: s_off, run_height: ln.height,
                 reading_direction: base_fmt.reading_direction, flow_direction: base_fmt.flow_direction,
                 measuring_mode: meas_mode, locale_name: move loc, client_drawing_effect_va: eff
             })

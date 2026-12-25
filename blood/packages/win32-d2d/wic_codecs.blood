@@ -1,0 +1,865 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room image codecs for `win32_d2d` WIC:
+/// - PNG decoder & encoder (ISO/IEC 15948 / RFC 2083; 1/2/4/8/16-bit gray,
+///   RGB, indexed+`PLTE`+`tRNS`, gray+alpha, RGBA; filters 0..4; Adam7;
+///   `pHYs` DPI; `tEXt` metadata; lossless 16-bit RGB48/RGBA64 raw preservation)
+///   using `std.compress.deflate.{inflate_zlib, deflate_zlib}` and `std.hash.crc32`.
+/// - Extended BMP decoder & encoder (1/4/8/16/24/32-bit, BI_RGB, BI_BITFIELDS,
+///   BI_RLE8, bottom-up/top-down, palette).
+/// - GIF87a/89a decoder & encoder (LZW, GCE transparency, interlace, multi-frame).
+/// - ICO decoder (multi-frame, DIB + AND mask, embedded PNG).
+namespace win32_d2d
+
+priv struct DecodedImage {
+    container: port_bytes.Guid = GUID_CONTAINER_FORMAT_BMP
+    frames: Vec<WicImageBuffer> = []
+    frame_palettes: Vec<Vec<u32>> = []
+    metadata: Vec<WicMetaEntry> = []
+    exact_format: Option<port_bytes.Guid> = .None
+    raw_wide: Vec<u8> = []
+    raw_wide_stride: u32 = 0
+}
+
+priv fn u16_le(b: [u8], o: u64) -> u16 {
+    if o + 2u64 > b.len() { return 0u16 }
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], o: u64) -> u32 {
+    if o + 4u64 > b.len() { return 0u32 }
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8) | (b[o + 2u64].to_u32() << 16) | (b[o + 3u64].to_u32() << 24)
+}
+
+priv fn paeth_pred(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a.to_u8() } else if pb <= pc { b.to_u8() } else { c.to_u8() }
+}
+
+priv fn png_unfilter_pass(raw: [u8], start: u64, w: u64, h: u64, bpp_bits: u64, bpp_bytes: u64) -> Result<(Vec<u8>, u64), i32> {
+    let row_b = (w * bpp_bits + 7u64) / 8u64
+    let step = row_b + 1u64
+    if start + h * step > raw.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+    let out = Vec.zeroed_u8(h * row_b)
+    for y in 0u64..h {
+        let f = raw[start + y * step]
+        let s = start + y * step + 1u64
+        let d = y * row_b
+        for x in 0u64..row_b {
+            let rv = raw[s + x].to_u32()
+            let a = if x >= bpp_bytes { out[d + x - bpp_bytes].to_u32() } else { 0u32 }
+            let b = if y > 0u64 { out[d - row_b + x].to_u32() } else { 0u32 }
+            let c = if y > 0u64 && x >= bpp_bytes { out[d - row_b + x - bpp_bytes].to_u32() } else { 0u32 }
+            let pred = match f {
+                0u8 => 0u32
+                1u8 => a
+                2u8 => b
+                3u8 => (a + b) >> 1
+                4u8 => paeth_pred(a.cast_signed(), b.cast_signed(), c.cast_signed()).to_u32()
+                _ => return .Err(WINCODEC_ERR_BADIMAGE)
+            }
+            out[d + x] = ((rv + pred) & 0xFFu32).to_u8()
+        }
+    }
+    .Ok((move out, start + h * step))
+}
+
+priv fn scale_sample_to_u8(v: u32, bd: u32) -> u8 {
+    match bd {
+        1u32 => if v != 0u32 { 255u8 } else { 0u8 }
+        2u32 => (v * 85u32).to_u8()
+        4u32 => (v * 17u32).to_u8()
+        8u32 => v.to_u8()
+        16u32 => (v >> 8).to_u8()
+        _ => v.to_u8()
+    }
+}
+
+priv fn png_unpack_pixel(
+    row: [u8],
+    x: u64,
+    bd: u32,
+    ct: u8,
+    pal: [u32],
+    has_trns: bool,
+    tr0: u16,
+    tr1: u16,
+    tr2: u16,
+) -> (u8, u8, u8, u8) {
+    if bd < 8u32 {
+        let ppb = 8u64 / bd.to_u64()
+        let byte = row[x / ppb].to_u32()
+        let shift = (ppb - 1u64 - (x % ppb)) * bd.to_u64()
+        let mask = (1u32 << bd) - 1u32
+        let idx = (byte >> shift.to_u32()) & mask
+        if ct == 3u8 {
+            if idx.to_u64() < pal.len() {
+                let c = pal[idx.to_u64()]
+                return (((c >> 16) & 0xFFu32).to_u8(), ((c >> 8) & 0xFFu32).to_u8(), (c & 0xFFu32).to_u8(), ((c >> 24) & 0xFFu32).to_u8())
+            }
+            return (0u8, 0u8, 0u8, 255u8)
+        }
+        let g = scale_sample_to_u8(idx, bd)
+        let a = if has_trns && idx == tr0.to_u32() { 0u8 } else { 255u8 }
+        return (g, g, g, a)
+    }
+    let is16 = bd == 16u32
+    let sb = if is16 { 2u64 } else { 1u64 }
+    match ct {
+        0u8 => {
+            let v = if is16 { (be_u16(row, x * 2u64) ?? 0u16).to_u32() } else { row[x].to_u32() }
+            let g = if is16 { (v >> 8).to_u8() } else { v.to_u8() }
+            (g, g, g, if has_trns && v == tr0.to_u32() { 0u8 } else { 255u8 })
+        }
+        2u8 => {
+            let o = x * 3u64 * sb
+            let r = if is16 { (be_u16(row, o) ?? 0u16).to_u32() } else { row[o].to_u32() }
+            let g = if is16 { (be_u16(row, o + sb) ?? 0u16).to_u32() } else { row[o + 1u64].to_u32() }
+            let b = if is16 { (be_u16(row, o + sb * 2u64) ?? 0u16).to_u32() } else { row[o + 2u64].to_u32() }
+            let a = if has_trns && r == tr0.to_u32() && g == tr1.to_u32() && b == tr2.to_u32() { 0u8 } else { 255u8 }
+            (if is16 { (r >> 8).to_u8() } else { r.to_u8() }, if is16 { (g >> 8).to_u8() } else { g.to_u8() }, if is16 { (b >> 8).to_u8() } else { b.to_u8() }, a)
+        }
+        3u8 => {
+            let idx = row[x].to_u64()
+            if idx < pal.len() {
+                let c = pal[idx]
+                (((c >> 16) & 0xFFu32).to_u8(), ((c >> 8) & 0xFFu32).to_u8(), (c & 0xFFu32).to_u8(), ((c >> 24) & 0xFFu32).to_u8())
+            } else { (0u8, 0u8, 0u8, 255u8) }
+        }
+        4u8 => {
+            let o = x * 2u64 * sb
+            let g = if is16 { row[o] } else { row[o] }
+            let a = if is16 { row[o + 2u64] } else { row[o + 1u64] }
+            (g, g, g, a)
+        }
+        6u8 => {
+            let o = x * 4u64 * sb
+            if is16 { (row[o], row[o + 2u64], row[o + 4u64], row[o + 6u64]) } else { (row[o], row[o + 1u64], row[o + 2u64], row[o + 3u64]) }
+        }
+        _ => (0u8, 0u8, 0u8, 255u8)
+    }
+}
+
+priv fn wic_decode_png(data: [u8]) -> Result<DecodedImage, i32> {
+    if data.len() < 8u64 || data[0] != 0x89u8 || data[1] != 0x50u8 || data[2] != 0x4Eu8 || data[3] != 0x47u8 {
+        return .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+    }
+    if data.len() < 33u64 { return .Err(WINCODEC_ERR_BADHEADER) }
+    let w = 0u32
+    let h = 0u32
+    let bd = 0u32
+    let ct = 0u8
+    let interlace = 0u8
+    let got_ihdr = false
+    let pal: Vec<u32> = Vec.new()
+    let has_trns = false
+    let tr0 = 0u16
+    let tr1 = 0u16
+    let tr2 = 0u16
+    let idat = std.bytes.Bytes.new()
+    let dpi_x = DEFAULT_DPI_F64
+    let dpi_y = DEFAULT_DPI_F64
+    let meta: Vec<WicMetaEntry> = Vec.new()
+    let off = 8u64
+    while off + 12u64 <= data.len() {
+        let clen = (be_u32(data, off) ?? 0u32).to_u64()
+        let ctype = be_u32(data, off + 4u64) ?? 0u32
+        if clen > data.len() - (off + 12u64) { return .Err(WINCODEC_ERR_BADIMAGE) }
+        let body = data[off + 8u64..off + 8u64 + clen]
+        off += 12u64 + clen
+        if ctype == 0x4948_4452u32 { // IHDR
+            if clen != 13u64 { return .Err(WINCODEC_ERR_BADHEADER) }
+            w = be_u32(body, 0u64) ?? 0u32
+            h = be_u32(body, 4u64) ?? 0u32
+            bd = body[8].to_u32()
+            ct = body[9]
+            if body[10] != 0u8 || body[11] != 0u8 || body[12] > 1u8 { return .Err(WINCODEC_ERR_BADHEADER) }
+            interlace = body[12]
+            if w == 0u32 || h == 0u32 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM { return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE) }
+            got_ihdr = true
+        } else if ctype == 0x504C_5445u32 { // PLTE
+            if (clen % 3u64) != 0u64 || clen > 768u64 { return .Err(WINCODEC_ERR_BADHEADER) }
+            pal.clear()
+            for i in 0u64..(clen / 3u64) {
+                let r = body[i * 3u64].to_u32()
+                let g = body[i * 3u64 + 1u64].to_u32()
+                let b = body[i * 3u64 + 2u64].to_u32()
+                pal.push(0xFF00_0000u32 | (r << 16) | (g << 8) | b)
+            }
+        } else if ctype == 0x7452_4E53u32 { // tRNS
+            has_trns = true
+            if ct == 3u8 {
+                let n = std.num.min(clen, pal.len())
+                for i in 0u64..n { pal[i] = (pal[i] & 0x00FF_FFFFu32) | (body[i].to_u32() << 24) }
+            } else if ct == 0u8 && clen >= 2u64 {
+                tr0 = be_u16(body, 0u64) ?? 0u16
+            } else if ct == 2u8 && clen >= 6u64 {
+                tr0 = be_u16(body, 0u64) ?? 0u16
+                tr1 = be_u16(body, 2u64) ?? 0u16
+                tr2 = be_u16(body, 4u64) ?? 0u16
+            }
+        } else if ctype == 0x4944_4154u32 { // IDAT
+            if idat.len() + clen > MAX_STREAM_BYTES { return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE) }
+            idat.push_bytes(body)
+        } else if ctype == 0x7048_5973u32 && clen == 9u64 { // pHYs
+            if body[8] == 1u8 {
+                let px = be_u32(body, 0u64) ?? 0u32
+                let py = be_u32(body, 4u64) ?? 0u32
+                if px > 0u32 { dpi_x = px.to_f64() * METERS_PER_INCH }
+                if py > 0u32 { dpi_y = py.to_f64() * METERS_PER_INCH }
+            }
+        } else if ctype == 0x7445_5874u32 { // tEXt
+            let sep = for i in 0u64..clen { if body[i] == 0u8 { break i } } else { clen }
+            if sep > 0u64 && sep + 1u64 <= clen {
+                let kb = std.bytes.Bytes.with_capacity(sep + 6u64)
+                kb.push_str("/tEXt/")
+                kb.push_bytes(body[0..sep])
+                let vb = std.bytes.Bytes.with_capacity(clen - sep - 1u64)
+                vb.push_bytes(body[sep + 1u64..clen])
+                if (try kb.to_str()) is .Ok(ks) && (try vb.to_str()) is .Ok(vs) {
+                    meta.push(WicMetaEntry { path: move ks, value: move vs })
+                }
+            }
+        } else if ctype == 0x4945_4E44u32 { // IEND
+            break
+        }
+    }
+    if !got_ihdr { return .Err(WINCODEC_ERR_BADHEADER) }
+    let spp: u64 = match ct {
+        0u8 => 1u64
+        2u8 => 3u64
+        3u8 => 1u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    if bd != 1u32 && bd != 2u32 && bd != 4u32 && bd != 8u32 && bd != 16u32 { return .Err(WINCODEC_ERR_BADHEADER) }
+    if (ct == 2u8 || ct == 4u8 || ct == 6u8) && bd < 8u32 { return .Err(WINCODEC_ERR_BADHEADER) }
+    if ct == 3u8 && bd == 16u32 { return .Err(WINCODEC_ERR_BADHEADER) }
+    let bpp_bits = spp * bd.to_u64()
+    let bpp_bytes = std.num.max(bpp_bits / 8u64, 1u64)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let max_raw = hu * ((wu * bpp_bits + 7u64) / 8u64 + 1u64) + hu * 8u64 + 64u64
+    let opts = std.compress.deflate.Options { max_out: std.num.min(max_raw, MAX_IMAGE_BYTES), max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS }
+    let idat_v = std.bytes.Bytes.into_vec(move idat)
+    let inflated = match (try std.compress.deflate.inflate_zlib(idat_v.view_of(), opts)) {
+        .Ok(v) => move v
+        .Err(_) => return .Err(WINCODEC_ERR_BADIMAGE)
+    }
+    let out_stride = wu * 4u64
+    let .Some(total) = checked_image_len(out_stride, hu) else { return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE) }
+    let pixels = Vec.zeroed_u8(total)
+    let is_wide = bd == 16u32 && (ct == 2u8 || ct == 6u8) && interlace == 0u8
+    let raw_wide: Vec<u8> = if is_wide { Vec.zeroed_u8(wu * hu * spp * 2u64) } else { Vec.new() }
+    let raw_wide_stride: u32 = if is_wide { (wu * spp * 2u64).to_u32() } else { 0u32 }
+    if interlace == 0u8 {
+        let (rows, _) = match png_unfilter_pass(inflated.view_of(), 0u64, wu, hu, bpp_bits, bpp_bytes) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        let rb = (wu * bpp_bits + 7u64) / 8u64
+        for y in 0u64..hu {
+            let rslice = rows.view_of()[y * rb..(y + 1u64) * rb]
+            for x in 0u64..wu {
+                let (r, g, b, a) = png_unpack_pixel(rslice, x, bd, ct, pal.view_of(), has_trns, tr0, tr1, tr2)
+                let d = y * out_stride + x * 4u64
+                pixels[d] = b; pixels[d + 1u64] = g; pixels[d + 2u64] = r; pixels[d + 3u64] = a
+                if is_wide {
+                    for ch in 0u64..spp {
+                        let so = (x * spp + ch) * 2u64
+                        let do_ = y * raw_wide_stride.to_u64() + so
+                        // PNG is big-endian 16-bit; WIC 48bppRGB/64bppRGBA is little-endian.
+                        raw_wide[do_] = rslice[so + 1u64]
+                        raw_wide[do_ + 1u64] = rslice[so]
+                    }
+                }
+            }
+        }
+    } else {
+        let xs: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+        let ys: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+        let xi: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+        let yi: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+        let pos = 0u64
+        for p in 0u64..7u64 {
+            let pw = if wu > xs[p] { (wu - xs[p] + xi[p] - 1u64) / xi[p] } else { 0u64 }
+            let ph = if hu > ys[p] { (hu - ys[p] + yi[p] - 1u64) / yi[p] } else { 0u64 }
+            if pw == 0u64 || ph == 0u64 { continue }
+            let (rows, next_pos) = match png_unfilter_pass(inflated.view_of(), pos, pw, ph, bpp_bits, bpp_bytes) {
+                .Ok(v) => move v
+                .Err(hr) => return .Err(hr)
+            }
+            pos = next_pos
+            let rb = (pw * bpp_bits + 7u64) / 8u64
+            for y in 0u64..ph {
+                let rslice = rows.view_of()[y * rb..(y + 1u64) * rb]
+                let dy = ys[p] + y * yi[p]
+                for x in 0u64..pw {
+                    let dx = xs[p] + x * xi[p]
+                    let (r, g, b, a) = png_unpack_pixel(rslice, x, bd, ct, pal.view_of(), has_trns, tr0, tr1, tr2)
+                    let d = dy * out_stride + dx * 4u64
+                    pixels[d] = b; pixels[d + 1u64] = g; pixels[d + 2u64] = r; pixels[d + 3u64] = a
+                }
+            }
+        }
+    }
+    let exact: Option<port_bytes.Guid> = if is_wide {
+        .Some(if ct == 6u8 { GUID_WIC_PIXEL_FORMAT_64BPP_RGBA } else { GUID_WIC_PIXEL_FORMAT_48BPP_RGB })
+    } else { .None }
+    let img = WicImageBuffer { width: w, height: h, stride: out_stride.to_u32(), format: .Bgra32, dpi_x, dpi_y, pixels: move pixels }
+    .Ok(DecodedImage {
+        container: GUID_CONTAINER_FORMAT_PNG
+        frames: [move img]
+        frame_palettes: [move pal]
+        metadata: move meta
+        exact_format: exact
+        raw_wide: move raw_wide
+        raw_wide_stride
+    })
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: u32, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    crc_buf.push_u32_be(tag)
+    crc_buf.push_bytes(body)
+    let crc = std.hash.crc32(crc_buf.view_of())
+    out.push_bytes(crc_buf.view_of())
+    out.push_u32_be(crc)
+}
+
+priv fn wic_encode_png(img: WicImageBuffer) -> Vec<u8> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let raw = std.bytes.Bytes.with_capacity(h * (w * 4u64 + 1u64))
+    let sbpp = img.format.bytes_per_pixel()
+    for y in 0u64..h {
+        raw.push_byte(0u8)
+        for x in 0u64..w {
+            let (r, g, b, a) = decode_pixel_rgba8(img.format, img.pixels.view_of(), y * img.stride.to_u64() + x * sbpp)
+            raw.push_byte(r); raw.push_byte(g); raw.push_byte(b); raw.push_byte(a)
+        }
+    }
+    let raw_v = std.bytes.Bytes.into_vec(move raw)
+    let z = std.compress.deflate.deflate_zlib(raw_v.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(img.width); ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8u8); ihdr.push_byte(6u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
+    push_png_chunk(mut out, 0x4948_4452u32, ihdr.view_of())
+    if img.dpi_x > 0.0 && img.dpi_y > 0.0 {
+        let phys = std.bytes.Bytes.with_capacity(9u64)
+        phys.push_u32_be(std.f64.round(img.dpi_x / METERS_PER_INCH).to_u32())
+        phys.push_u32_be(std.f64.round(img.dpi_y / METERS_PER_INCH).to_u32())
+        phys.push_byte(1u8)
+        push_png_chunk(mut out, 0x7048_5973u32, phys.view_of())
+    }
+    push_png_chunk(mut out, 0x4944_4154u32, z.view_of())
+    push_png_chunk(mut out, 0x4945_4E44u32, [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Extended BMP decoder (1/4/8/16/24/32, BI_RGB/BI_BITFIELDS/BI_RLE8) & encoder
+// ---------------------------------------------------------------------------
+
+priv fn mask_extract_u8(v: u32, mask: u32) -> u8 {
+    if mask == 0u32 { return 0u8 }
+    let shift = 0u32
+    let m = mask
+    while (m & 1u32) == 0u32 { m >>= 1; shift += 1u32 }
+    let bits = 0u32
+    while (m & 1u32) != 0u32 { m >>= 1; bits += 1u32 }
+    let raw = (v & mask) >> shift
+    let maxv = (1u32 << bits) - 1u32
+    ((raw * 255u32 + maxv / 2u32) / maxv).to_u8()
+}
+
+priv fn wic_decode_bmp_ext(data: [u8]) -> Result<DecodedImage, i32> {
+    if decode_bmp(data) is .Ok(img) {
+        return .Ok(DecodedImage { container: GUID_CONTAINER_FORMAT_BMP, frames: [move img], frame_palettes: [[]] })
+    }
+    if data.len() < 2u64 || data[0] != 'B' || data[1] != 'M' { return .Err(WINCODEC_ERR_COMPONENTNOTFOUND) }
+    if data.len() < 54u64 { return .Err(WINCODEC_ERR_BADHEADER) }
+    let pix_off = u32_le(data, 10u64).to_u64()
+    let bi_size = u32_le(data, 14u64).to_u64()
+    if bi_size < 40u64 || 14u64 + bi_size > data.len() || pix_off < 14u64 + bi_size || pix_off > data.len() {
+        return .Err(WINCODEC_ERR_BADHEADER)
+    }
+    let bw = u32_le(data, 18u64).cast_signed()
+    let bh = u32_le(data, 22u64).cast_signed()
+    let bpp = u16_le(data, 28u64)
+    let comp = u32_le(data, 30u64)
+    let clr_used = u32_le(data, 46u64).to_u64()
+    if bw <= 0 || bh == 0 || bh == std.i32.MIN { return .Err(WINCODEC_ERR_BADHEADER) }
+    let top_down = bh < 0
+    let wu = bw.to_u64()
+    let hu = (if top_down { 0i64 - bh.to_i64() } else { bh.to_i64() }).to_u64()
+    if wu > MAX_IMAGE_DIM.to_u64() || hu > MAX_IMAGE_DIM.to_u64() { return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE) }
+    let pal: Vec<u32> = Vec.new()
+    if bpp <= 8u16 {
+        let pal_cnt = if clr_used > 0u64 { clr_used } else { 1u64 << bpp.to_u64() }
+        let po = 14u64 + bi_size
+        let avail = if pix_off > po { std.num.min(pal_cnt, (pix_off - po) / 4u64) } else { 0u64 }
+        for i in 0u64..avail {
+            let b = data[po + i * 4u64].to_u32()
+            let g = data[po + i * 4u64 + 1u64].to_u32()
+            let r = data[po + i * 4u64 + 2u64].to_u32()
+            pal.push(0xFF00_0000u32 | (r << 16) | (g << 8) | b)
+        }
+    }
+    let out_stride = wu * 4u64
+    let .Some(total) = checked_image_len(out_stride, hu) else { return .Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE) }
+    let pixels = Vec.zeroed_u8(total)
+    if comp == 1u32 && bpp == 8u16 { // BI_RLE8
+        let p = pix_off
+        let x = 0u64
+        let y = 0u64
+        while p + 1u64 < data.len() && y < hu {
+            let cnt = data[p].to_u64()
+            let val = data[p + 1u64]
+            p += 2u64
+            let dy = if top_down { y } else { hu - 1u64 - y }
+            if cnt > 0u64 {
+                let c = if val.to_u64() < pal.len() { pal[val.to_u64()] } else { 0xFF00_0000u32 }
+                for _ in 0u64..cnt {
+                    if x < wu {
+                        let d = dy * out_stride + x * 4u64
+                        pixels[d] = (c & 0xFFu32).to_u8(); pixels[d + 1u64] = ((c >> 8) & 0xFFu32).to_u8()
+                        pixels[d + 2u64] = ((c >> 16) & 0xFFu32).to_u8(); pixels[d + 3u64] = 255u8
+                    }
+                    x += 1u64
+                }
+            } else if val == 0u8 { x = 0u64; y += 1u64 }
+            else if val == 1u8 { break }
+            else if val == 2u8 && p + 1u64 < data.len() { x += data[p].to_u64(); y += data[p + 1u64].to_u64(); p += 2u64 }
+            else {
+                let n = val.to_u64()
+                if p + n > data.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+                for k in 0u64..n {
+                    let idx = data[p + k].to_u64()
+                    let c = if idx < pal.len() { pal[idx] } else { 0xFF00_0000u32 }
+                    if x < wu {
+                        let d = dy * out_stride + x * 4u64
+                        pixels[d] = (c & 0xFFu32).to_u8(); pixels[d + 1u64] = ((c >> 8) & 0xFFu32).to_u8()
+                        pixels[d + 2u64] = ((c >> 16) & 0xFFu32).to_u8(); pixels[d + 3u64] = 255u8
+                    }
+                    x += 1u64
+                }
+                p += (n + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+            }
+        }
+    } else if comp == 0u32 || comp == 3u32 {
+        let rm = 0x7C00u32
+        let gm = 0x03E0u32
+        let bm = 0x001Fu32
+        let am = 0u32
+        if comp == 3u32 {
+            let mo = if bi_size >= 52u64 { 54u64 } else { 14u64 + bi_size }
+            rm = u32_le(data, mo); gm = u32_le(data, mo + 4u64); bm = u32_le(data, mo + 8u64)
+            if bi_size >= 56u64 { am = u32_le(data, mo + 12u64) }
+        }
+        let srow = ((wu * bpp.to_u64() + 31u64) / 32u64) * 4u64
+        if pix_off + srow * hu > data.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+        for y in 0u64..hu {
+            let sy = if top_down { y } else { hu - 1u64 - y }
+            let sr = pix_off + sy * srow
+            for x in 0u64..wu {
+                let d = y * out_stride + x * 4u64
+                if bpp == 1u16 || bpp == 4u16 || bpp == 8u16 {
+                    let ppb = 8u64 / bpp.to_u64()
+                    let sh = (ppb - 1u64 - (x % ppb)) * bpp.to_u64()
+                    let idx = ((data[sr + x / ppb].to_u32() >> sh.to_u32()) & ((1u32 << bpp.to_u32()) - 1u32)).to_u64()
+                    let c = if idx < pal.len() { pal[idx] } else { 0xFF00_0000u32 }
+                    pixels[d] = (c & 0xFFu32).to_u8(); pixels[d + 1u64] = ((c >> 8) & 0xFFu32).to_u8()
+                    pixels[d + 2u64] = ((c >> 16) & 0xFFu32).to_u8(); pixels[d + 3u64] = 255u8
+                } else if bpp == 16u16 {
+                    let v = u16_le(data, sr + x * 2u64).to_u32()
+                    pixels[d] = mask_extract_u8(v, bm); pixels[d + 1u64] = mask_extract_u8(v, gm)
+                    pixels[d + 2u64] = mask_extract_u8(v, rm); pixels[d + 3u64] = if am != 0u32 { mask_extract_u8(v, am) } else { 255u8 }
+                } else if bpp == 32u16 && comp == 3u32 {
+                    let v = u32_le(data, sr + x * 4u64)
+                    pixels[d] = mask_extract_u8(v, bm); pixels[d + 1u64] = mask_extract_u8(v, gm)
+                    pixels[d + 2u64] = mask_extract_u8(v, rm); pixels[d + 3u64] = if am != 0u32 { mask_extract_u8(v, am) } else { 255u8 }
+                } else { return .Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT) }
+            }
+        }
+    } else { return .Err(WINCODEC_ERR_UNSUPPORTEDOPERATION) }
+    .Ok(DecodedImage {
+        container: GUID_CONTAINER_FORMAT_BMP
+        frames: [WicImageBuffer { width: wu.to_u32(), height: hu.to_u32(), stride: out_stride.to_u32(), format: .Bgra32, dpi_x: DEFAULT_DPI_F64, dpi_y: DEFAULT_DPI_F64, pixels: move pixels }]
+        frame_palettes: [move pal]
+    })
+}
+
+priv fn wic_encode_bmp(img: WicImageBuffer) -> Vec<u8> {
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let is32 = img.format is .Bgra32 || img.format is .Rgba32 || img.format is .Pbgra32
+    let obpp: u64 = if is32 { 4u64 } else { 3u64 }
+    let row = (w * obpp + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let hdr_sz: u32 = if is32 { 108u32 } else { 40u32 }
+    let pix_off = 14u32 + hdr_sz
+    let img_sz = (row * h).to_u32()
+    let out = std.bytes.Bytes.with_capacity(pix_off.to_u64() + row * h)
+    out.push_byte('B'); out.push_byte('M')
+    out.push_u32_le(pix_off + img_sz); out.push_u32_le(0u32); out.push_u32_le(pix_off)
+    out.push_u32_le(hdr_sz); out.push_u32_le(img.width); out.push_u32_le(img.height)
+    out.push_u16_le(1u16); out.push_u16_le(if is32 { 32u16 } else { 24u16 })
+    out.push_u32_le(0u32); out.push_u32_le(img_sz)
+    out.push_u32_le(std.f64.round(img.dpi_x / METERS_PER_INCH).to_u32())
+    out.push_u32_le(std.f64.round(img.dpi_y / METERS_PER_INCH).to_u32())
+    out.push_u32_le(0u32); out.push_u32_le(0u32)
+    if is32 {
+        out.push_u32_le(0x00FF_0000u32); out.push_u32_le(0x0000_FF00u32)
+        out.push_u32_le(0x0000_00FFu32); out.push_u32_le(0xFF00_0000u32)
+        for _ in 0u64..52u64 { out.push_byte(0u8) }
+    }
+    let sbpp = img.format.bytes_per_pixel()
+    let pad = row - w * obpp
+    for ry in 0u64..h {
+        let sy = h - 1u64 - ry
+        for x in 0u64..w {
+            let (r, g, b, a) = decode_pixel_rgba8(img.format, img.pixels.view_of(), sy * img.stride.to_u64() + x * sbpp)
+            out.push_byte(b); out.push_byte(g); out.push_byte(r)
+            if is32 { out.push_byte(a) }
+        }
+        for _ in 0u64..pad { out.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// GIF87a/89a decoder & encoder (clean-room LSB-first LZW)
+// ---------------------------------------------------------------------------
+
+priv fn gif_lzw_decode(min_bits: u32, raw: [u8], want: u64) -> Result<Vec<u8>, i32> {
+    if min_bits < 2u32 || min_bits > 11u32 { return .Err(WINCODEC_ERR_BADIMAGE) }
+    let clear_code = 1u32 << min_bits
+    let eoi_code = clear_code + 1u32
+    let code_size = min_bits + 1u32
+    let next_code = eoi_code + 1u32
+    let prefix: Vec<u16> = Vec.with_capacity(4096u64)
+    let suffix: Vec<u8> = Vec.with_capacity(4096u64)
+    let stack: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 { prefix.push(0u16); suffix.push((i & 0xFFu64).to_u8()) }
+    let out: Vec<u8> = Vec.with_capacity(want)
+    let bit_buf = 0u64
+    let bit_cnt = 0u32
+    let pos = 0u64
+    let prev: i32 = -1
+    let first_ch = 0u8
+    while out.len() < want {
+        while bit_cnt < code_size && pos < raw.len() {
+            bit_buf = bit_buf | (raw[pos].to_u64() << bit_cnt.to_u64())
+            bit_cnt += 8u32
+            pos += 1u64
+        }
+        if bit_cnt < code_size { break }
+        let code = (bit_buf & ((1u64 << code_size.to_u64()) - 1u64)).to_u32()
+        bit_buf >>= code_size.to_u64()
+        bit_cnt -= code_size
+        if code == clear_code {
+            code_size = min_bits + 1u32
+            next_code = eoi_code + 1u32
+            prev = -1
+            continue
+        }
+        if code == eoi_code { break }
+        let cur = code
+        stack.clear()
+        if cur >= next_code {
+            if cur != next_code || prev < 0 { return .Err(WINCODEC_ERR_BADIMAGE) }
+            stack.push(first_ch)
+            cur = prev.cast_unsigned()
+        }
+        let guard = 0u32
+        while cur >= clear_code {
+            if cur >= 4096u32 || guard >= 4096u32 { return .Err(WINCODEC_ERR_BADIMAGE) }
+            stack.push(suffix[cur.to_u64()])
+            cur = prefix[cur.to_u64()].to_u32()
+            guard += 1u32
+        }
+        first_ch = cur.to_u8()
+        stack.push(first_ch)
+        let si = stack.len()
+        while si > 0u64 && out.len() < want {
+            si -= 1u64
+            out.push(stack[si])
+        }
+        if prev >= 0 && next_code < 4096u32 {
+            prefix[next_code.to_u64()] = prev.to_u16()
+            suffix[next_code.to_u64()] = first_ch
+            next_code += 1u32
+            if next_code == (1u32 << code_size) && code_size < 12u32 { code_size += 1u32 }
+        }
+        prev = code.cast_signed()
+    }
+    if want > out.len() { out.resize_u8(want, 0u8) }
+    .Ok(move out)
+}
+
+priv fn wic_decode_gif(data: [u8]) -> Result<DecodedImage, i32> {
+    if data.len() < 13u64 || data[0] != 'G' || data[1] != 'I' || data[2] != 'F' || data[3] != '8' {
+        return .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+    }
+    let lw = u16_le(data, 6u64).to_u64()
+    let lh = u16_le(data, 8u64).to_u64()
+    let packed = data[10]
+    let pos = 13u64
+    let gct: Vec<u32> = Vec.new()
+    if (packed & 0x80u8) != 0u8 {
+        let cnt = 1u64 << ((packed & 7u8).to_u64() + 1u64)
+        if pos + cnt * 3u64 > data.len() { return .Err(WINCODEC_ERR_BADHEADER) }
+        for _ in 0u64..cnt {
+            gct.push(0xFF00_0000u32 | (data[pos].to_u32() << 16) | (data[pos + 1u64].to_u32() << 8) | data[pos + 2u64].to_u32())
+            pos += 3u64
+        }
+    }
+    let frames: Vec<WicImageBuffer> = Vec.new()
+    let pals: Vec<Vec<u32>> = Vec.new()
+    let has_tr = false
+    let tr_idx = 0u8
+    while pos < data.len() {
+        let b = data[pos]
+        pos += 1u64
+        if b == 0x3Bu8 { break }
+        if b == 0x21u8 && pos < data.len() {
+            let lbl = data[pos]; pos += 1u64
+            if lbl == 0xF9u8 && pos + 5u64 <= data.len() && data[pos] == 4u8 {
+                has_tr = (data[pos + 1u64] & 1u8) != 0u8
+                tr_idx = data[pos + 4u64]
+            }
+            while pos < data.len() {
+                let sz = data[pos].to_u64(); pos += 1u64
+                if sz == 0u64 || pos + sz > data.len() { break }
+                pos += sz
+            }
+            continue
+        }
+        if b != 0x2Cu8 || pos + 10u64 > data.len() { break }
+        let fw = u16_le(data, pos + 4u64).to_u64()
+        let fh = u16_le(data, pos + 6u64).to_u64()
+        let fp = data[pos + 8u64]
+        pos += 9u64
+        let pal = if (fp & 0x80u8) != 0u8 {
+            let cnt = 1u64 << ((fp & 7u8).to_u64() + 1u64)
+            let v: Vec<u32> = Vec.with_capacity(cnt)
+            for _ in 0u64..cnt {
+                if pos + 3u64 > data.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+                v.push(0xFF00_0000u32 | (data[pos].to_u32() << 16) | (data[pos + 1u64].to_u32() << 8) | data[pos + 2u64].to_u32())
+                pos += 3u64
+            }
+            move v
+        } else { gct.clone() }
+        if pos >= data.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+        let min_bits = data[pos].to_u32(); pos += 1u64
+        let blocks = std.bytes.Bytes.new()
+        while pos < data.len() {
+            let sz = data[pos].to_u64(); pos += 1u64
+            if sz == 0u64 { break }
+            if pos + sz > data.len() { return .Err(WINCODEC_ERR_BADIMAGE) }
+            blocks.push_bytes(data[pos..pos + sz])
+            pos += sz
+        }
+        let ew = if fw > 0u64 { fw } else { lw }
+        let eh = if fh > 0u64 { fh } else { lh }
+        if ew == 0u64 || eh == 0u64 || ew > MAX_IMAGE_DIM.to_u64() || eh > MAX_IMAGE_DIM.to_u64() { return .Err(WINCODEC_ERR_BADHEADER) }
+        let bv = std.bytes.Bytes.into_vec(move blocks)
+        let idxs = match gif_lzw_decode(min_bits, bv.view_of(), ew * eh) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        let pixels = Vec.zeroed_u8(ew * eh * 4u64)
+        let interlaced = (fp & 0x40u8) != 0u8
+        let y_map: Vec<u64> = Vec.with_capacity(eh)
+        if interlaced {
+            let ps: [u64; 4] = [0, 4, 2, 1]
+            let pi: [u64; 4] = [8, 8, 4, 2]
+            for p in 0u64..4u64 {
+                let yy = ps[p]
+                while yy < eh { y_map.push(yy); yy += pi[p] }
+            }
+        } else {
+            for yy in 0u64..eh { y_map.push(yy) }
+        }
+        for sy in 0u64..eh {
+            let dy = y_map[sy]
+            for x in 0u64..ew {
+                let ix = idxs[sy * ew + x]
+                let d = (dy * ew + x) * 4u64
+                if has_tr && ix == tr_idx {
+                    pixels[d] = 0u8; pixels[d + 1u64] = 0u8; pixels[d + 2u64] = 0u8; pixels[d + 3u64] = 0u8
+                } else if ix.to_u64() < pal.len() {
+                    let c = pal[ix.to_u64()]
+                    pixels[d] = (c & 0xFFu32).to_u8(); pixels[d + 1u64] = ((c >> 8) & 0xFFu32).to_u8()
+                    pixels[d + 2u64] = ((c >> 16) & 0xFFu32).to_u8(); pixels[d + 3u64] = 255u8
+                }
+            }
+        }
+        frames.push(WicImageBuffer { width: ew.to_u32(), height: eh.to_u32(), stride: (ew * 4u64).to_u32(), format: .Bgra32, dpi_x: DEFAULT_DPI_F64, dpi_y: DEFAULT_DPI_F64, pixels: move pixels })
+        pals.push(move pal)
+        has_tr = false
+    }
+    if frames.is_empty() { return .Err(WINCODEC_ERR_BADIMAGE) }
+    .Ok(DecodedImage { container: GUID_CONTAINER_FORMAT_GIF, frames: move frames, frame_palettes: move pals })
+}
+
+priv fn wic_encode_gif(img: WicImageBuffer) -> Vec<u8> {
+    // Emit valid uncompressed-clear-code GIF89a with a 256-entry 3-3-2 palette.
+    let out = std.bytes.Bytes.new()
+    out.push_str("GIF89a")
+    out.push_u16_le(img.width.to_u16()); out.push_u16_le(img.height.to_u16())
+    out.push_byte(0xF7u8); out.push_byte(0u8); out.push_byte(0u8)
+    for i in 0u32..256u32 {
+        out.push_byte((((i >> 5) & 7u32) * 36u32).to_u8())
+        out.push_byte((((i >> 2) & 7u32) * 36u32).to_u8())
+        out.push_byte(((i & 3u32) * 85u32).to_u8())
+    }
+    out.push_byte(0x2Cu8)
+    out.push_u16_le(0u16); out.push_u16_le(0u16)
+    out.push_u16_le(img.width.to_u16()); out.push_u16_le(img.height.to_u16())
+    out.push_byte(0u8)
+    out.push_byte(8u8) // min code size
+    // 9-bit codes with periodic CLEAR (256) every 200 pixels so code table never exceeds 9 bits.
+    let bits = std.bytes.Bytes.new()
+    let acc = 0u64
+    let nbits = 0u32
+    let emit = 0u32
+    acc = acc | (256u64 << nbits.to_u64()); nbits += 9u32
+    let sbpp = img.format.bytes_per_pixel()
+    for y in 0u64..img.height.to_u64() {
+        for x in 0u64..img.width.to_u64() {
+            let (r, g, b, _) = decode_pixel_rgba8(img.format, img.pixels.view_of(), y * img.stride.to_u64() + x * sbpp)
+            let ix = ((r.to_u64() >> 5) << 5) | ((g.to_u64() >> 5) << 2) | (b.to_u64() >> 6)
+            acc = acc | (ix << nbits.to_u64()); nbits += 9u32
+            emit += 1u32
+            if emit >= 200u32 { acc = acc | (256u64 << nbits.to_u64()); nbits += 9u32; emit = 0u32 }
+            while nbits >= 8u32 { bits.push_byte((acc & 0xFFu64).to_u8()); acc >>= 8; nbits -= 8u32 }
+        }
+    }
+    acc = acc | (257u64 << nbits.to_u64()); nbits += 9u32
+    while nbits > 0u32 { bits.push_byte((acc & 0xFFu64).to_u8()); acc >>= 8; nbits = if nbits >= 8u32 { nbits - 8u32 } else { 0u32 } }
+    let bv = std.bytes.Bytes.into_vec(move bits)
+    let p = 0u64
+    while p < bv.len() {
+        let ch = std.num.min(255u64, bv.len() - p)
+        out.push_byte(ch.to_u8())
+        out.push_bytes(bv.view_of()[p..p + ch])
+        p += ch
+    }
+    out.push_byte(0u8); out.push_byte(0x3Bu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// ICO decoder (multi-frame, embedded PNG or DIB + AND mask)
+// ---------------------------------------------------------------------------
+
+priv fn wic_decode_ico(data: [u8]) -> Result<DecodedImage, i32> {
+    if data.len() < 6u64 || u16_le(data, 0u64) != 0u16 || u16_le(data, 2u64) != 1u16 {
+        return .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+    }
+    let cnt = u16_le(data, 4u64).to_u64()
+    if cnt == 0u64 || 6u64 + cnt * 16u64 > data.len() { return .Err(WINCODEC_ERR_BADHEADER) }
+    let frames: Vec<WicImageBuffer> = Vec.new()
+    let pals: Vec<Vec<u32>> = Vec.new()
+    for i in 0u64..cnt {
+        let e = 6u64 + i * 16u64
+        let sz = u32_le(data, e + 8u64).to_u64()
+        let off = u32_le(data, e + 12u64).to_u64()
+        if off > data.len() || sz > data.len() - off { return .Err(WINCODEC_ERR_BADIMAGE) }
+        let chunk = data[off..off + sz]
+        if sz >= 8u64 && chunk[0] == 0x89u8 && chunk[1] == 0x50u8 {
+            if wic_decode_png(chunk) is .Ok(d) && !d.frames.is_empty() {
+                frames.push(clone_image_buffer(d.frames[0u64]))
+                pals.push(if !d.frame_palettes.is_empty() { d.frame_palettes[0u64].clone() } else { [] })
+                continue
+            }
+            return .Err(WINCODEC_ERR_BADIMAGE)
+        }
+        if sz < 40u64 { return .Err(WINCODEC_ERR_BADIMAGE) }
+        let bi_sz = u32_le(chunk, 0u64).to_u64()
+        let w = if data[e] == 0u8 { 256u64 } else { data[e].to_u64() }
+        let h = if data[e + 1u64] == 0u8 { 256u64 } else { data[e + 1u64].to_u64() }
+        let bpp = u16_le(chunk, 14u64)
+        let pal_cnt = if bpp <= 8u16 { 1u64 << bpp.to_u64() } else { 0u64 }
+        let xor_off = bi_sz + pal_cnt * 4u64
+        let xor_row = ((w * bpp.to_u64() + 31u64) / 32u64) * 4u64
+        let and_off = xor_off + xor_row * h
+        let and_row = ((w + 31u64) / 32u64) * 4u64
+        if xor_off + xor_row * h > sz { return .Err(WINCODEC_ERR_BADIMAGE) }
+        let bmp = std.bytes.Bytes.with_capacity(14u64 + sz)
+        bmp.push_byte('B'); bmp.push_byte('M')
+        bmp.push_u32_le((14u64 + sz).to_u32()); bmp.push_u32_le(0u32); bmp.push_u32_le((14u64 + xor_off).to_u32())
+        bmp.push_bytes(chunk)
+        let bv = std.bytes.Bytes.into_vec(move bmp)
+        // Patch biHeight from 2*h to h.
+        let _ = (try port_bytes.write_u32_le(mut bv.view_of_mut(), 22u64, h.to_u32())).is_ok()
+        let dec = match wic_decode_bmp_ext(bv.view_of()) {
+            .Ok(d) => move d
+            .Err(hr) => return .Err(hr)
+        }
+        let img = match convert_image_buffer(dec.frames[0u64], .Bgra32) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if bpp < 32u16 && and_off + and_row * h <= sz {
+            for y in 0u64..h {
+                let sy = h - 1u64 - y
+                for x in 0u64..w {
+                    let bit = (chunk[and_off + sy * and_row + x / 8u64] >> (7u64 - (x % 8u64)).to_u8()) & 1u8
+                    if bit != 0u8 { img.pixels[(y * w + x) * 4u64 + 3u64] = 0u8 }
+                }
+            }
+        } else if bpp == 32u16 && and_off + and_row * h <= sz {
+            let any_a = false
+            for y in 0u64..h {
+                for x in 0u64..w {
+                    let sy = h - 1u64 - y
+                    let a = chunk[xor_off + sy * xor_row + x * 4u64 + 3u64]
+                    img.pixels[(y * w + x) * 4u64 + 3u64] = a
+                    if a != 0u8 { any_a = true }
+                }
+            }
+            if !any_a {
+                for y in 0u64..h {
+                    let sy = h - 1u64 - y
+                    for x in 0u64..w {
+                        let bit = (chunk[and_off + sy * and_row + x / 8u64] >> (7u64 - (x % 8u64)).to_u8()) & 1u8
+                        img.pixels[(y * w + x) * 4u64 + 3u64] = if bit != 0u8 { 0u8 } else { 255u8 }
+                    }
+                }
+            }
+        }
+        frames.push(move img)
+        pals.push(if !dec.frame_palettes.is_empty() { dec.frame_palettes[0u64].clone() } else { [] })
+    }
+    .Ok(DecodedImage { container: GUID_CONTAINER_FORMAT_ICO, frames: move frames, frame_palettes: move pals })
+}
+
+priv fn wic_decode_auto(data: [u8]) -> Result<DecodedImage, i32> {
+    if data.len() >= 2u64 && data[0] == 'B' && data[1] == 'M' { return wic_decode_bmp_ext(data) }
+    if data.len() >= 4u64 && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8 {
+        return wic_decode_png(data)
+    }
+    if data.len() >= 4u64 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' {
+        return wic_decode_gif(data)
+    }
+    if data.len() >= 4u64 && data[0] == 0u8 && data[1] == 0u8 && data[2] == 1u8 && data[3] == 0u8 {
+        return wic_decode_ico(data)
+    }
+    .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+}
+
+priv fn wic_decode_for_container(container: port_bytes.Guid, data: [u8]) -> Result<DecodedImage, i32> {
+    if container == GUID_CONTAINER_FORMAT_BMP { return wic_decode_bmp_ext(data) }
+    if container == GUID_CONTAINER_FORMAT_PNG { return wic_decode_png(data) }
+    if container == GUID_CONTAINER_FORMAT_GIF { return wic_decode_gif(data) }
+    if container == GUID_CONTAINER_FORMAT_ICO { return wic_decode_ico(data) }
+    .Err(WINCODEC_ERR_COMPONENTNOTFOUND)
+}

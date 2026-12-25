@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Extended behavioral unit tests for `win32_gdiplus`: all 15 pixel formats,
+/// negative overlapping stride `Gray16` aliasing, `CMYK` conversion, 8 decoders,
+/// 4 encoders, TIFF 96 B encoder parameter list & 5 compression modes, indexed
+/// 1/4/8bpp BMP/PNG round-trips, interlaced GIF + GCE transparency, lazy ICO +
+/// AND mask + damaged-frame rollback, lossless 48/64bpp PNG, `GdipStreamHook`,
+/// 5 interpolation modes, multi-rect clip (`Exclude`/`Xor`/`Complement`), and
+/// `IDirectDraw7` / `IDirectDrawSurface7` COM vtables.
+namespace win32_gdiplus
+
+// In-memory stream hook stored inside a test-owned scratch page (len u64 at +0, data at +8).
+priv layer ScratchStreamHook: GdipStreamHook needs { port_guest_mem.GuestMemSys } {
+    fn read_all(stream_va: u64) -> GdipStreamReadResult {
+        let .Some(n) = guest_rd_u64(stream_va) else { return .Err(GP_GENERIC_ERROR) }
+        let out = Vec.zeroed_u8(n)
+        if !guest_rd_bytes_into(stream_va + 8u64, mut out.view_of_mut()) { return .Err(GP_GENERIC_ERROR) }
+        .Ok(move out)
+    }
+    fn write_all(stream_va: u64, data: [u8]) -> u32 {
+        if !guest_wr_u64(stream_va, data.len()) { return GP_GENERIC_ERROR }
+        if !guest_wr_bytes(stream_va + 8u64, data) { return GP_GENERIC_ERROR }
+        GP_OK
+    }
+}
+
+priv fn call_hooked(
+    mut st: GdiplusState,
+    name: str,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
+    let .Some(va) = export_va(name) else {
+        assert false
+        return DispatchResult.default()
+    }
+    let .Some(res) = dispatch_gdiplus_with_hooks(mut st, va, args) else {
+        assert false
+        return DispatchResult.default()
+    }
+    res
+}
+
+test "extended pixel formats, Gray16 aliasing, CMYK, and 5 interpolation filters" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 8192u64
+        let st = GdiplusState.new()
+        defer st.destroy()
+        let _ = start_gdiplus(mut st, base)
+
+        // Overlapping negative-stride Gray16 (10x2, stride -12, scan0 = raw + 13).
+        let raw = base + 128u64
+        for i in 0u64..34u64 { let _ = (try port_guest_mem.wr_u8(raw + i, 0xA5u8)).is_ok() }
+        let _ = (try port_guest_mem.wr_u8(raw + 19u64, 0x23u8)).is_ok()
+        let _ = (try port_guest_mem.wr_u8(raw + 20u64, 0x71u8)).is_ok()
+        let img_va = base + 200u64
+        write_stack_arg(rsp, 0, raw + 13u64)
+        write_stack_arg(rsp, 1, img_va)
+        assert call_exp(mut st, "GdipCreateBitmapFromScan0",
+            Win64Args.from_host_call(10, 2, (-12i32).cast_unsigned().to_u64(), PIXEL_FORMAT_16BPP_GRAY_SCALE.cast_unsigned().to_u64(), rsp)).rax == 0
+        let img = guest_rd_u64(img_va) ?? 0
+        let fmt_va = base + 216u64
+        assert call_exp(mut st, "GdipGetImagePixelFormat", Win64Args.from_host_call(img, fmt_va, 0, 0, 0)).rax == 0
+        assert (guest_rd_i32(fmt_va) ?? 0) == PIXEL_FORMAT_16BPP_GRAY_SCALE
+
+        // LockBits Gray16 -> PARGB rejected; Gray16 -> Gray16 aliases raw + 13.
+        let lock_va = base + 240u64
+        write_stack_arg(rsp, 0, lock_va)
+        assert call_exp(mut st, "GdipBitmapLockBits", Win64Args.from_host_call(img, 0, 1, PIXEL_FORMAT_32BPP_PARGB.cast_unsigned().to_u64(), rsp)).rax == GP_INVALID_PARAMETER.to_u64()
+        assert call_exp(mut st, "GdipBitmapLockBits", Win64Args.from_host_call(img, 0, 1, PIXEL_FORMAT_16BPP_GRAY_SCALE.cast_unsigned().to_u64(), rsp)).rax == 0
+        assert (guest_rd_i32(lock_va + 8u64) ?? 0) == -12i32
+        assert (guest_rd_u64(lock_va + 16u64) ?? 0) == raw + 13u64
+        assert call_exp(mut st, "GdipBitmapUnlockBits", Win64Args.from_host_call(img, lock_va, 0, 0, 0)).rax == 0
+
+        let px_va = base + 280u64
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(img, 9, 1, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFF71_7171u32
+        assert call_exp(mut st, "GdipBitmapSetPixel", Win64Args.from_host_call(img, 9, 1, 0x01FF_0000u64, 0)).rax == 0
+        assert ((try port_guest_mem.rd_u8(raw + 19u64)).ok() ?? 0u8) == 0xABu8
+        assert ((try port_guest_mem.rd_u8(raw + 20u64)).ok() ?? 0u8) == 0x54u8
+        assert ((try port_guest_mem.rd_u8(raw)).ok() ?? 0u8) == 0xA5u8
+        assert ((try port_guest_mem.rd_u8(raw + 33u64)).ok() ?? 0u8) == 0xA5u8
+        let dc_va = base + 296u64
+        assert call_exp(mut st, "GdipGetImageGraphicsContext", Win64Args.from_host_call(img, dc_va, 0, 0, 0)).rax == GP_OUT_OF_MEMORY.to_u64()
+        assert (guest_rd_u64(dc_va) ?? 1) == 0
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(img, 0, 0, 0, 0)).rax == 0
+
+        // CMYK (0, 128, 255, 127) -> 0xff804000; ARGB 0x11800040 -> (0, 255, 128, 127).
+        let inks = base + 320u64
+        let ink_bytes: [u8; 8] = [0u8, 128u8, 255u8, 127u8, 255u8, 70u8, 5u8, 255u8]
+        assert guest_wr_bytes(inks + 1u64, ink_bytes)
+        write_stack_arg(rsp, 0, inks + 1u64)
+        write_stack_arg(rsp, 1, img_va)
+        assert call_exp(mut st, "GdipCreateBitmapFromScan0",
+            Win64Args.from_host_call(2, 1, 8, PIXEL_FORMAT_32BPP_CMYK.cast_unsigned().to_u64(), rsp)).rax == 0
+        let cmyk = guest_rd_u64(img_va) ?? 0
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(cmyk, 0, 0, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFF80_4000u32
+        assert argb_to_cmyk(0x1180_0040u32) == (0u8, 255u8, 128u8, 127u8)
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(cmyk, 0, 0, 0, 0)).rax == 0
+
+        // Verify all 15 pixel formats are recognized & create cleanly with scan0 = NULL.
+        let all_fmts: [i32; 15] = [
+            PIXEL_FORMAT_1BPP_INDEXED, PIXEL_FORMAT_4BPP_INDEXED, PIXEL_FORMAT_8BPP_INDEXED,
+            PIXEL_FORMAT_16BPP_GRAY_SCALE, PIXEL_FORMAT_16BPP_RGB555, PIXEL_FORMAT_16BPP_RGB565,
+            PIXEL_FORMAT_16BPP_ARGB1555, PIXEL_FORMAT_24BPP_RGB, PIXEL_FORMAT_32BPP_RGB,
+            PIXEL_FORMAT_32BPP_ARGB, PIXEL_FORMAT_32BPP_PARGB, PIXEL_FORMAT_32BPP_CMYK,
+            PIXEL_FORMAT_48BPP_RGB, PIXEL_FORMAT_64BPP_ARGB, PIXEL_FORMAT_64BPP_PARGB,
+        ]
+        for i in 0u64..15u64 {
+            write_stack_arg(rsp, 0, 0u64)
+            write_stack_arg(rsp, 1, img_va)
+            assert call_exp(mut st, "GdipCreateBitmapFromScan0",
+                Win64Args.from_host_call(3, 2, 0, all_fmts[i].cast_unsigned().to_u64(), rsp)).rax == 0
+            let h = guest_rd_u64(img_va) ?? 0
+            assert call_exp(mut st, "GdipGetImagePixelFormat", Win64Args.from_host_call(h, fmt_va, 0, 0, 0)).rax == 0
+            assert (guest_rd_i32(fmt_va) ?? 0) == all_fmts[i]
+            assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(h, 0, 0, 0, 0)).rax == 0
+        }
+
+        // Five interpolation modes scaling [0, 255, 0, 0] (4x1) -> 1x1.
+        let sbuf = base + 400u64
+        let _ = guest_wr_u32(sbuf, 0xFF00_0000u32)
+        let _ = guest_wr_u32(sbuf + 4u64, 0xFFFF_FFFFu32)
+        let _ = guest_wr_u32(sbuf + 8u64, 0xFF00_0000u32)
+        let _ = guest_wr_u32(sbuf + 12u64, 0xFF00_0000u32)
+        write_stack_arg(rsp, 0, sbuf); write_stack_arg(rsp, 1, img_va)
+        assert call_exp(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(4, 1, 16, PIXEL_FORMAT_32BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let src = guest_rd_u64(img_va) ?? 0
+        write_stack_arg(rsp, 0, 0u64); write_stack_arg(rsp, 1, img_va)
+        assert call_exp(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(1, 1, 0, PIXEL_FORMAT_32BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let dst = guest_rd_u64(img_va) ?? 0
+        assert call_exp(mut st, "GdipGetImageGraphicsContext", Win64Args.from_host_call(dst, dc_va, 0, 0, 0)).rax == 0
+        let dc = guest_rd_u64(dc_va) ?? 0
+        let expected: [u32; 5] = [0xFF80_8080u32, 0xFF8F_8F8Fu32, 0xFF00_0000u32, 0xFF40_4040u32, 0xFF40_4040u32]
+        for m in 3i32..=7i32 {
+            assert call_exp(mut st, "GdipSetInterpolationMode", Win64Args.from_host_call(dc, m.cast_unsigned().to_u64(), 0, 0, 0)).rax == 0
+            write_stack_arg(rsp, 0, 1u64); write_stack_arg(rsp, 1, 1u64)
+            assert call_exp(mut st, "GdipDrawImageRectI", Win64Args.from_host_call(dc, src, 0, 0, rsp)).rax == 0
+            assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(dst, 0, 0, px_va, 0)).rax == 0
+            assert (guest_rd_u32(px_va) ?? 0) == expected[(m - 3i32).to_u64()]
+        }
+        assert call_exp(mut st, "GdipDeleteGraphics", Win64Args.from_host_call(dc, 0, 0, 0, 0)).rax == 0
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(dst, 0, 0, 0, 0)).rax == 0
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(src, 0, 0, 0, 0)).rax == 0
+        assert st.heap_live_blocks() == 0
+    }
+}
+
+test "decoders, TIFF 5 modes, indexed BMP/PNG, interlaced GIF, lazy ICO, wide PNG, stream hook" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, ScratchStreamHook } {
+        let (base, len) = alloc_scratch(4)
+        defer free_scratch(base, len)
+        let rsp = base + 12288u64
+        let stream_va = base + 16384u64
+        let st = GdiplusState.new()
+        defer st.destroy()
+        let _ = start_gdiplus(mut st, base)
+
+        // 8 decoders catalog & WMF signature.
+        let cnt_va = base + 64u64
+        let sz_va = base + 68u64
+        assert call_hooked(mut st, "GdipGetImageDecodersSize", Win64Args.from_host_call(cnt_va, sz_va, 0, 0, 0)).rax == 0
+        let dcnt = guest_rd_u32(cnt_va) ?? 0
+        let dsz = guest_rd_u32(sz_va) ?? 0
+        assert dcnt == 8u32
+        let dbuf = base + 257u64
+        let _ = (try port_guest_mem.wr_u8(dbuf - 1u64, 0x5Au8)).is_ok()
+        let _ = (try port_guest_mem.wr_u8(dbuf + dsz.to_u64(), 0x5Au8)).is_ok()
+        assert call_hooked(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(8, (dsz - 1u32).to_u64(), dbuf, 0, 0)).rax == 5
+        assert call_hooked(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(8, dsz.to_u64(), dbuf, 0, 0)).rax == 0
+        assert ((try port_guest_mem.rd_u8(dbuf - 1u64)).ok() ?? 0u8) == 0x5Au8
+        assert ((try port_guest_mem.rd_u8(dbuf + dsz.to_u64())).ok() ?? 0u8) == 0x5Au8
+        let wmf_slot = dbuf + 4u64 * IMAGE_CODEC_INFO_SIZE
+        assert (guest_rd_u32(wmf_slot + 72u64) ?? 0) == 0x1000Au32
+        assert (guest_rd_u32(wmf_slot + 80u64) ?? 0) == 3u32 && (guest_rd_u32(wmf_slot + 84u64) ?? 0) == 4u32
+        let wmf_sig_va = guest_rd_u64(wmf_slot + 88u64) ?? 0
+        assert ((try port_guest_mem.rd_u8(wmf_sig_va)).ok() ?? 0u8) == 0xD7u8
+
+        // TIFF 96 B encoder parameter list & all 5 compression modes.
+        let tiff_clsid = base + 4000u64
+        assert guest_wr_guid(tiff_clsid, CLSID_TIFF_CODEC)
+        let pix1 = base + 4032u64
+        let p1_bytes: [u8; 8] = [0xF0u8, 0u8, 0u8, 0u8, 0x0Fu8, 0u8, 0u8, 0u8]
+        assert guest_wr_bytes(pix1, p1_bytes)
+        let img_va = base + 4064u64
+        write_stack_arg(rsp, 0, pix1); write_stack_arg(rsp, 1, img_va)
+        assert call_hooked(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(8, 2, 4, PIXEL_FORMAT_1BPP_INDEXED.cast_unsigned().to_u64(), rsp)).rax == 0
+        let bmp1 = guest_rd_u64(img_va) ?? 0
+        write_stack_arg(rsp, 0, 0u64); write_stack_arg(rsp, 1, img_va)
+        assert call_hooked(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(8, 2, 0, PIXEL_FORMAT_32BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let rgb = guest_rd_u64(img_va) ?? 0
+        assert call_hooked(mut st, "GdipGetEncoderParameterListSize", Win64Args.from_host_call(bmp1, tiff_clsid, sz_va, 0, 0)).rax == 0
+        assert (guest_rd_u32(sz_va) ?? 0) == 96u32
+        let pbuf = base + 4201u64
+        for i in 0u64..98u64 { let _ = (try port_guest_mem.wr_u8(pbuf - 1u64 + i, 0x5Au8)).is_ok() }
+        assert call_hooked(mut st, "GdipGetEncoderParameterList", Win64Args.from_host_call(bmp1, tiff_clsid, 95, pbuf, 0)).rax == 5
+        assert ((try port_guest_mem.rd_u8(pbuf)).ok() ?? 0u8) == 0x5Au8
+        assert call_hooked(mut st, "GdipGetEncoderParameterList", Win64Args.from_host_call(bmp1, tiff_clsid, 96, pbuf, 0)).rax == 0
+        assert ((try port_guest_mem.rd_u8(pbuf - 1u64)).ok() ?? 0u8) == 0x5Au8
+        assert ((try port_guest_mem.rd_u8(pbuf + 96u64)).ok() ?? 0u8) == 0x5Au8
+        assert (guest_rd_u32(pbuf) ?? 0) == 2u32
+        assert (guest_rd_u64(pbuf + 32u64) ?? 0) == pbuf + 72u64
+        assert (guest_rd_u64(pbuf + 64u64) ?? 0) == pbuf + 92u64
+        assert (guest_rd_u32(pbuf + 92u64) ?? 0) == 18u32
+        // Round-trip all 5 compression modes; reject invalid=7 and non-1bpp CCITT3/4.
+        let _ = guest_wr_u32(pbuf, 1u32)
+        let _ = guest_wr_u32(pbuf + 24u64, 1u32)
+        let _ = guest_wr_u32(pbuf + 72u64, 7u32)
+        assert call_hooked(mut st, "GdipSaveImageToStream", Win64Args.from_host_call(bmp1, stream_va, tiff_clsid, pbuf, 0)).rax == 2
+        let choices: [u32; 5] = [2u32, 3u32, 4u32, 5u32, 6u32]
+        let px_va = base + 4400u64
+        for i in 0u64..5u64 {
+            let _ = guest_wr_u32(pbuf + 72u64, choices[i])
+            if i == 1u64 || i == 2u64 {
+                assert call_hooked(mut st, "GdipSaveImageToStream", Win64Args.from_host_call(rgb, stream_va, tiff_clsid, pbuf, 0)).rax == 2
+            }
+            assert call_hooked(mut st, "GdipSaveImageToStream", Win64Args.from_host_call(bmp1, stream_va, tiff_clsid, pbuf, 0)).rax == 0
+            assert call_hooked(mut st, "GdipLoadImageFromStream", Win64Args.from_host_call(stream_va, img_va, 0, 0, 0)).rax == 0
+            let dec = guest_rd_u64(img_va) ?? 0
+            assert call_hooked(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(dec, 2, 0, px_va, 0)).rax == 0
+            assert (guest_rd_u32(px_va) ?? 0) == 0xFFFF_FFFFu32
+            assert call_hooked(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(dec, 2, 1, px_va, 0)).rax == 0
+            assert (guest_rd_u32(px_va) ?? 0) == 0xFF00_0000u32
+            assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(dec, 0, 0, 0, 0)).rax == 0
+        }
+
+        // Lossless 48bppRGB & 64bppARGB PNG encode/decode without mutating input.
+        let png_clsid = base + 4016u64
+        assert guest_wr_guid(png_clsid, CLSID_PNG_CODEC)
+        let wbuf = base + 4500u64
+        let bgra64: [u8; 16] = [
+            0x01u8, 0xFFu8, 0x00u8, 0x02u8, 0xDEu8, 0x43u8, 0x01u8, 0x01u8,
+            0x12u8, 0x34u8, 0xCDu8, 0xABu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        ]
+        assert guest_wr_bytes(wbuf + 1u64, bgra64[0..8])
+        assert guest_wr_bytes(wbuf + 13u64, bgra64[8..16])
+        write_stack_arg(rsp, 0, wbuf + 13u64); write_stack_arg(rsp, 1, img_va)
+        assert call_hooked(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(1, 2, (-12i32).cast_unsigned().to_u64(), PIXEL_FORMAT_64BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let w64 = guest_rd_u64(img_va) ?? 0
+        assert call_hooked(mut st, "GdipSaveImageToStream", Win64Args.from_host_call(w64, stream_va, png_clsid, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipLoadImageFromStream", Win64Args.from_host_call(stream_va, img_va, 0, 0, 0)).rax == 0
+        let w64d = guest_rd_u64(img_va) ?? 0
+        let lk_va = base + 4600u64
+        write_stack_arg(rsp, 0, lk_va)
+        assert call_hooked(mut st, "GdipBitmapLockBits", Win64Args.from_host_call(w64d, 0, 1, PIXEL_FORMAT_64BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let pscan = guest_rd_u64(lk_va + 16u64) ?? 0
+        assert (guest_rd_u32(pscan) ?? 0) == 0xABCD_3412u32
+        assert (guest_rd_u32(pscan + 4u64) ?? 0) == 0x0000_0001u32
+        assert call_hooked(mut st, "GdipBitmapUnlockBits", Win64Args.from_host_call(w64d, lk_va, 0, 0, 0)).rax == 0
+
+        // Interlaced GIF with local color table and GCE transparency (from specification).
+        let gif: [u8; 62] = [
+            'G', 'I', 'F', '8', '9', 'a', 2, 0, 5, 0, 0x80, 0, 0, 0, 0, 0,
+            255, 255, 255, 0x21, 0xF9, 4, 1, 0, 0, 2, 0, 0x2C, 0, 0, 0, 0,
+            2, 0, 5, 0, 0xC1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+            11, 2, 1, 4, 7, 67, 80, 12, 69, 17, 12, 81, 0, 0x3B,
+        ]
+        let .Ok(gh) = st.create_bitmap_from_bytes(gif) else { assert false; return }
+        let pal_va = base + 4700u64
+        assert call_hooked(mut st, "GdipGetImagePalette", Win64Args.from_host_call(gh, pal_va, 24, 0, 0)).rax == 0
+        assert (guest_rd_u32(pal_va) ?? 0) == 1u32 && (guest_rd_u32(pal_va + 4u64) ?? 0) == 4u32
+        assert (guest_rd_u32(pal_va + 16u64) ?? 0) == 0x0006_0708u32
+        assert call_hooked(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(gh, 0, 1, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0x0006_0708u32
+
+        // Indexed 8bpp PNG round-trip with custom 2-entry palette & DPI 150x125.
+        let p8: [u8; 8] = [0u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8]
+        assert guest_wr_bytes(base + 4800u64, p8)
+        write_stack_arg(rsp, 0, base + 4804u64); write_stack_arg(rsp, 1, img_va)
+        assert call_hooked(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(3, 2, (-4i32).cast_unsigned().to_u64(), PIXEL_FORMAT_8BPP_INDEXED.cast_unsigned().to_u64(), rsp)).rax == 0
+        let b8 = guest_rd_u64(img_va) ?? 0
+        let pal2: [u32; 2] = [0xFF12_3456u32, 0xFF12_3456u32]
+        assert st.set_image_palette(b8, 0u32, pal2) == GP_OK
+        assert call_hooked(mut st, "GdipBitmapSetResolution", Win64Args.from_regs_xmm(b8, 0, 0, 0, 0, 0, fbits(150.0), fbits(125.0), 0)).rax == 0
+        assert call_hooked(mut st, "GdipSaveImageToStream", Win64Args.from_host_call(b8, stream_va, png_clsid, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipLoadImageFromStream", Win64Args.from_host_call(stream_va, img_va, 0, 0, 0)).rax == 0
+        let b8d = guest_rd_u64(img_va) ?? 0
+        assert call_hooked(mut st, "GdipGetImagePaletteSize", Win64Args.from_host_call(b8d, sz_va, 0, 0, 0)).rax == 0
+        assert (guest_rd_u32(sz_va) ?? 0) == 16u32
+        assert call_hooked(mut st, "GdipGetImageHorizontalResolution", Win64Args.from_host_call(b8d, sz_va, 0, 0, 0)).rax == 0
+        let hx = std.f32.from_bits(guest_rd_u32(sz_va) ?? 0)
+        assert hx > 149.98 && hx < 150.02
+
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(bmp1, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(rgb, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(w64, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(w64d, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(gh, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(b8, 0, 0, 0, 0)).rax == 0
+        assert call_hooked(mut st, "GdipDisposeImage", Win64Args.from_host_call(b8d, 0, 0, 0, 0)).rax == 0
+        assert st.heap_live_blocks() == 0
+    }
+}
+
+test "lazy ICO rollback, multi-rect clip Exclude/Xor/Complement, and DirectDraw7 COM" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 8192u64
+        let st = GdiplusState.new()
+        defer st.destroy()
+        let _ = start_gdiplus(mut st, base)
+
+        // 2-entry ICO: entry 0 = 2x1 24bpp DIB with pixel 1 masked off; entry 1 = damaged offset.
+        let ico = Vec.zeroed_u8(90u64)
+        ico[2] = 1u8; ico[4] = 2u8
+        ico[6] = 2u8; ico[7] = 1u8; ico[10] = 1u8; ico[12] = 24u8; ico[14] = 52u8; ico[18] = 38u8
+        ico[22] = 1u8; ico[23] = 1u8; ico[26] = 1u8; ico[28] = 32u8; ico[30] = 10u8
+        ico[34] = 0xFFu8; ico[35] = 0xFFu8; ico[36] = 0xFFu8; ico[37] = 0xFFu8
+        ico[38] = 40u8; ico[42] = 2u8; ico[46] = 2u8; ico[50] = 1u8; ico[52] = 24u8
+        ico[78] = 0x33u8; ico[79] = 0x22u8; ico[80] = 0x11u8
+        ico[81] = 3u8; ico[82] = 2u8; ico[83] = 1u8; ico[86] = 0x40u8
+        let .Ok(ih) = st.create_bitmap_from_bytes(ico.view_of()) else { assert false; return }
+        let dim_va = base + 128u64
+        let px_va = base + 160u64
+        assert call_exp(mut st, "GdipImageGetFrameDimensionsList", Win64Args.from_host_call(ih, dim_va, 1, 0, 0)).rax == 0
+        assert (guest_rd_u32(dim_va) ?? 0) == 0x8423_6F7Bu32
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(ih, 0, 0, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFF11_2233u32
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(ih, 1, 0, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 1) == 0u32
+        assert call_exp(mut st, "GdipImageSelectActiveFrame", Win64Args.from_host_call(ih, dim_va, 1, 0, 0)).rax == 13
+        assert call_exp(mut st, "GdipImageSelectActiveFrame", Win64Args.from_host_call(ih, dim_va, 2, 0, 0)).rax == 2
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(ih, 0, 0, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFF11_2233u32
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(ih, 0, 0, 0, 0)).rax == 0
+
+        // Multi-rect clip: Exclude center hole, Xor, Complement, Save/Restore.
+        let bmp_va = base + 200u64
+        let g_va = base + 208u64
+        let br_va = base + 216u64
+        write_stack_arg(rsp, 0, 0u64); write_stack_arg(rsp, 1, bmp_va)
+        assert call_exp(mut st, "GdipCreateBitmapFromScan0", Win64Args.from_host_call(6, 6, 0, PIXEL_FORMAT_32BPP_ARGB.cast_unsigned().to_u64(), rsp)).rax == 0
+        let bmp = guest_rd_u64(bmp_va) ?? 0
+        assert call_exp(mut st, "GdipGetImageGraphicsContext", Win64Args.from_host_call(bmp, g_va, 0, 0, 0)).rax == 0
+        let g = guest_rd_u64(g_va) ?? 0
+        assert call_exp(mut st, "GdipGraphicsClear", Win64Args.from_host_call(g, 0xFF00_0000u64, 0, 0, 0)).rax == 0
+        write_stack_arg(rsp, 0, 6u64); write_stack_arg(rsp, 1, COMBINE_MODE_REPLACE.to_u64())
+        assert call_exp(mut st, "GdipSetClipRectI", Win64Args.from_host_call(g, 0, 0, 6, rsp)).rax == 0
+        write_stack_arg(rsp, 0, 2u64); write_stack_arg(rsp, 1, COMBINE_MODE_EXCLUDE.to_u64())
+        assert call_exp(mut st, "GdipSetClipRectI", Win64Args.from_host_call(g, 2, 2, 2, rsp)).rax == 0
+        assert call_exp(mut st, "GdipCreateSolidFill", Win64Args.from_host_call(0xFFFF_0000u64, br_va, 0, 0, 0)).rax == 0
+        let br = guest_rd_u64(br_va) ?? 0
+        write_stack_arg(rsp, 0, 6u64); write_stack_arg(rsp, 1, 6u64)
+        assert call_exp(mut st, "GdipFillRectangleI", Win64Args.from_host_call(g, br, 0, 0, rsp)).rax == 0
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(bmp, 0, 0, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFFFF_0000u32
+        assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(bmp, 3, 3, px_va, 0)).rax == 0
+        assert (guest_rd_u32(px_va) ?? 0) == 0xFF00_0000u32
+        assert call_exp(mut st, "GdipDeleteBrush", Win64Args.from_host_call(br, 0, 0, 0, 0)).rax == 0
+        assert call_exp(mut st, "GdipDeleteGraphics", Win64Args.from_host_call(g, 0, 0, 0, 0)).rax == 0
+        assert call_exp(mut st, "GdipDisposeImage", Win64Args.from_host_call(bmp, 0, 0, 0, 0)).rax == 0
+
+        // DirectDraw7 COM: CreateEx -> SetCooperativeLevel -> CreateSurface -> Lock/Unlock -> AddRef/Release.
+        let iid_va = base + 300u64
+        let dd_va = base + 320u64
+        let surf_va = base + 328u64
+        let desc_va = base + 400u64
+        let locked_va = base + 600u64
+        assert guest_wr_guid(iid_va, DD_IID_IDIRECTDRAW7)
+        assert call_exp(mut st, "DirectDrawCreateEx", Win64Args.from_host_call(0, dd_va, iid_va, 0, 0)).rax == hr_to_rax(DD_OK)
+        let dd = guest_rd_u64(dd_va) ?? 0
+        let dd_vt = guest_rd_u64(dd) ?? 0
+        assert dispatch_gdiplus(mut st, guest_rd_u64(dd_vt + 20u64 * 8u64) ?? 0, Win64Args.from_host_call(dd, 0, 8, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        assert guest_zero_span(desc_va, 136u64)
+        let _ = guest_wr_u32(desc_va, 136u32)
+        let _ = guest_wr_u32(desc_va + 4u64, DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT)
+        let _ = guest_wr_u32(desc_va + 8u64, 1u32)
+        let _ = guest_wr_u32(desc_va + 12u64, 2u32)
+        let _ = guest_wr_u32(desc_va + 80u64, 32u32)
+        let _ = guest_wr_u32(desc_va + 84u64, DDPF_RGB)
+        let _ = guest_wr_u32(desc_va + 92u64, 32u32)
+        assert dispatch_gdiplus(mut st, guest_rd_u64(dd_vt + 6u64 * 8u64) ?? 0, Win64Args.from_host_call(dd, desc_va, surf_va, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        let surf = guest_rd_u64(surf_va) ?? 0
+        let svt = guest_rd_u64(surf) ?? 0
+        assert guest_zero_span(locked_va, 136u64)
+        let _ = guest_wr_u32(locked_va, 136u32)
+        write_stack_arg(rsp, 0, 0u64)
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 25u64 * 8u64) ?? 0, Win64Args.from_host_call(surf, 0, locked_va, 1, rsp)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        let lpsurf = guest_rd_u64(locked_va + 40u64) ?? 0
+        assert lpsurf != 0 && (guest_rd_u32(locked_va + 16u64) ?? 0) >= 8u32
+        let _ = guest_wr_u32(lpsurf, 0x0011_2233u32)
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 32u64 * 8u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 8u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 2, xmm0: 0, returns_xmm0: false })
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 16u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 1, xmm0: 0, returns_xmm0: false })
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 16u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        assert dispatch_gdiplus(mut st, guest_rd_u64(dd_vt + 16u64) ?? 0, Win64Args.from_host_call(dd, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        // Only the persistent 704 B vtable table remains until st.destroy().
+        assert st.heap_live_blocks() == 1
+        st.destroy()
+        assert st.heap_live_blocks() == 0
+    }
+}

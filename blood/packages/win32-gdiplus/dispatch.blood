@@ -458,7 +458,7 @@ pub fn export_va(name: str) -> Option<u64> {
 }
 
 priv fn is_gdiplus_va_at(va: u64, base: u64) -> bool {
-    let span = TOTAL_EXPORT_COUNT * DISPATCH_STRIDE
+    let span = (TOTAL_EXPORT_COUNT + DDRAW_COM_TOTAL_SLOTS) * DISPATCH_STRIDE
     let .Ok(end) = (try port_bytes.checked_add_u64(base, span)) else { return false }
     if va < base || va >= end { return false }
     ((va - base) & (DISPATCH_STRIDE - 1)) == 0
@@ -530,11 +530,11 @@ pub fn register_exports_at(
 // Per-export Win64 dispatch
 // ---------------------------------------------------------------------------
 
-priv fn dispatch_gdiplus_idx(
+priv fn dispatch_gdiplus_lo(
     mut st: GdiplusState,
     idx: u64,
     args: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
     match idx {
         // Lifecycle (0..6)
         0 => ret_gp(gdip_startup(mut st, args.rcx, args.rdx, args.r8)) // GdiplusStartup
@@ -556,10 +556,10 @@ priv fn dispatch_gdiplus_idx(
         9 => ret_gp(gdip_load_image_from_file(mut st, args.rcx, args.rdx)) // GdipCreateBitmapFromFileICM
         10 => ret_gp(gdip_load_image_from_file(mut st, args.rcx, args.rdx)) // GdipLoadImageFromFile
         11 => ret_gp(gdip_load_image_from_file(mut st, args.rcx, args.rdx)) // GdipLoadImageFromFileICM
-        12 => ret_gp(gdip_load_image_from_stream(st, args.rcx, args.rdx)) // GdipCreateBitmapFromStream
-        13 => ret_gp(gdip_load_image_from_stream(st, args.rcx, args.rdx)) // GdipCreateBitmapFromStreamICM
-        14 => ret_gp(gdip_load_image_from_stream(st, args.rcx, args.rdx)) // GdipLoadImageFromStream
-        15 => ret_gp(gdip_load_image_from_stream(st, args.rcx, args.rdx)) // GdipLoadImageFromStreamICM
+        12 => ret_gp(gdip_load_image_from_stream_ext(mut st, args.rcx, args.rdx)) // GdipCreateBitmapFromStream
+        13 => ret_gp(gdip_load_image_from_stream_ext(mut st, args.rcx, args.rdx)) // GdipCreateBitmapFromStreamICM
+        14 => ret_gp(gdip_load_image_from_stream_ext(mut st, args.rcx, args.rdx)) // GdipLoadImageFromStream
+        15 => ret_gp(gdip_load_image_from_stream_ext(mut st, args.rcx, args.rdx)) // GdipLoadImageFromStreamICM
         16 => ret_gp(gdip_clone_image(mut st, args.rcx, args.rdx)) // GdipCloneImage
         17 => ret_gp(gdip_clone_bitmap_area( // GdipCloneBitmapArea
             mut st, args.f32_arg(0), args.f32_arg(1), args.f32_arg(2), args.f32_arg(3),
@@ -582,22 +582,22 @@ priv fn dispatch_gdiplus_idx(
         29 => ret_gp(gdip_get_image_raw_format(mut st, args.rcx, args.rdx)) // GdipGetImageRawFormat
         30 => ret_gp(gdip_get_image_bounds(mut st, args.rcx, args.rdx, args.r8)) // GdipGetImageBounds
         31 => ret_gp(gdip_bitmap_get_pixel(mut st, args.rcx, low_i32(args.rdx), low_i32(args.r8), args.r9)) // GdipBitmapGetPixel
-        32 => ret_gp(gdip_bitmap_set_pixel(mut st, args.rcx, low_i32(args.rdx), low_i32(args.r8), low_u32(args.r9))) // GdipBitmapSetPixel
+        32 => ret_gp(gdip_bitmap_set_pixel_ext(mut st, args.rcx, low_i32(args.rdx), low_i32(args.r8), low_u32(args.r9))) // GdipBitmapSetPixel
         33 => ret_gp(gdip_bitmap_lock_bits( // GdipBitmapLockBits
             mut st, args.rcx, args.rdx, low_u32(args.r8), low_i32(args.r9), args.stack_arg(0),
         ))
         34 => ret_gp(gdip_bitmap_unlock_bits(mut st, args.rcx, args.rdx)) // GdipBitmapUnlockBits
         35 => ret_gp(gdip_image_rotate_flip(mut st, args.rcx, low_u32(args.rdx))) // GdipImageRotateFlip
         36 => ret_gp(gdip_get_image_encoders_size(st, args.rcx, args.rdx)) // GdipGetImageEncodersSize
-        37 => ret_gp(gdip_get_image_encoders(st, low_u32(args.rcx), low_u32(args.rdx), args.r8)) // GdipGetImageEncoders
+        37 => ret_gp(gdip_get_image_encoders_ext(st, low_u32(args.rcx), low_u32(args.rdx), args.r8)) // GdipGetImageEncoders
         38 => ret_gp(gdip_get_image_decoders_size(st, args.rcx, args.rdx)) // GdipGetImageDecodersSize
         39 => ret_gp(gdip_get_image_decoders(st, low_u32(args.rcx), low_u32(args.rdx), args.r8)) // GdipGetImageDecoders
-        40 => ret_gp(gdip_save_image_to_file(st, args.rcx, args.rdx, args.r8, args.r9)) // GdipSaveImageToFile
-        41 => ret_gp(gdip_save_image_to_stream(st, args.rcx, args.rdx, args.r8, args.r9)) // GdipSaveImageToStream
+        40 => ret_gp(gdip_save_image_to_file_ext(mut st, args.rcx, args.rdx, args.r8, args.r9)) // GdipSaveImageToFile
+        41 => ret_gp(gdip_save_image_to_stream_ext(mut st, args.rcx, args.rdx, args.r8, args.r9)) // GdipSaveImageToStream
         42 => ret_gp(gdip_image_get_frame_dim_count(st, args.rcx, args.rdx)) // GdipImageGetFrameDimensionsCount
         43 => ret_gp(gdip_image_get_frame_dim_list(st, args.rcx, args.rdx, low_u32(args.r8))) // GdipImageGetFrameDimensionsList
         44 => ret_gp(gdip_image_get_frame_count(st, args.rcx, args.rdx, args.r8)) // GdipImageGetFrameCount
-        45 => ret_gp(gdip_image_select_active_frame(st, args.rcx, args.rdx, low_u32(args.r8))) // GdipImageSelectActiveFrame
+        45 => ret_gp(gdip_image_select_active_frame_ext(mut st, args.rcx, args.rdx, low_u32(args.r8))) // GdipImageSelectActiveFrame
         46 => ret_gp(gdip_get_image_palette_size(st, args.rcx, args.rdx)) // GdipGetImagePaletteSize
         47 => ret_gp(gdip_get_image_palette(st, args.rcx, args.rdx, low_i32(args.r8))) // GdipGetImagePalette
         48 => ret_gp(gdip_image_force_validation(st, args.rcx)) // GdipImageForceValidation
@@ -652,36 +652,46 @@ priv fn dispatch_gdiplus_idx(
         89 => ret_gp(gdip_scale_world_transform(mut st, args.rcx, args.f32_arg(1), args.f32_arg(2), low_u32(args.r9))) // GdipScaleWorldTransform
         90 => ret_gp(gdip_rotate_world_transform(mut st, args.rcx, args.f32_arg(1), low_u32(args.r8))) // GdipRotateWorldTransform
 
-        // Drawing (91..109)
-        91 => ret_gp(gdip_draw_image(mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3))) // GdipDrawImage
-        92 => ret_gp(gdip_draw_image_i(mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9))) // GdipDrawImageI
-        93 => ret_gp(gdip_draw_image_rect( // GdipDrawImageRect
+        // Drawing (91..100)
+        91 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image(mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3))) } // GdipDrawImage
+        92 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_i(mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9))) } // GdipDrawImageI
+        93 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_rect( // GdipDrawImageRect
             mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3), args.f32_arg(4), args.f32_arg(5),
-        ))
-        94 => ret_gp(gdip_draw_image_rect_i( // GdipDrawImageRectI
+        )) }
+        94 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_rect_i( // GdipDrawImageRectI
             mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9), args.i32_arg(4), args.i32_arg(5),
-        ))
-        95 => ret_gp(gdip_draw_image_rect_rect( // GdipDrawImageRectRect
+        )) }
+        95 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_rect_rect( // GdipDrawImageRectRect
             mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3),
             args.f32_arg(4), args.f32_arg(5), args.f32_arg(6), args.f32_arg(7),
             args.f32_arg(8), args.f32_arg(9), args.u32_arg(10), args.arg(11),
-        ))
-        96 => ret_gp(gdip_draw_image_rect_rect_i( // GdipDrawImageRectRectI
+        )) }
+        96 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_rect_rect_i( // GdipDrawImageRectRectI
             mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9),
             args.i32_arg(4), args.i32_arg(5), args.i32_arg(6), args.i32_arg(7),
             args.i32_arg(8), args.i32_arg(9), args.u32_arg(10), args.arg(11),
-        ))
-        97 => ret_gp(gdip_draw_image_point_rect( // GdipDrawImagePointRect
+        )) }
+        97 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_point_rect( // GdipDrawImagePointRect
             mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3),
             args.f32_arg(4), args.f32_arg(5), args.f32_arg(6), args.f32_arg(7), args.u32_arg(8),
-        ))
-        98 => ret_gp(gdip_draw_image_point_rect_i( // GdipDrawImagePointRectI
+        )) }
+        98 => { gdip_sync_aliased_shadow(mut st, args.rdx); ret_gp(gdip_draw_image_point_rect_i( // GdipDrawImagePointRectI
             mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9),
             args.i32_arg(4), args.i32_arg(5), args.i32_arg(6), args.i32_arg(7), args.u32_arg(8),
-        ))
+        )) }
         99 => ret_gp(gdip_fill_rectangle( // GdipFillRectangle
             mut st, args.rcx, args.rdx, args.f32_arg(2), args.f32_arg(3), args.f32_arg(4), args.f32_arg(5),
         ))
+        _ => ret_gp(GP_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_gdiplus_hi(
+    mut st: GdiplusState,
+    idx: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    match idx {
         100 => ret_gp(gdip_fill_rectangle_i( // GdipFillRectangleI
             mut st, args.rcx, args.rdx, low_i32(args.r8), low_i32(args.r9), args.i32_arg(4), args.i32_arg(5),
         ))
@@ -825,6 +835,18 @@ priv fn dispatch_gdiplus_idx(
     }
 }
 
+priv fn dispatch_gdiplus_idx(
+    mut st: GdiplusState,
+    idx: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
+    if idx < 100u64 {
+        dispatch_gdiplus_lo(mut st, idx, args)
+    } else {
+        dispatch_gdiplus_hi(mut st, idx, args)
+    }
+}
+
 priv fn dispatch_dcomp_idx(idx: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
     match idx {
         0 => ret_hr(dcomp_create_device(args.rcx, args.rdx, args.r8)) // DCompositionCreateDevice
@@ -861,11 +883,15 @@ priv fn dispatch_dxva2_idx(
     }
 }
 
-priv fn dispatch_ddraw_idx(idx: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn dispatch_ddraw_idx(
+    mut st: GdiplusState,
+    idx: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
     match idx {
-        0 => ret_hr(ddraw_create(args.rcx, args.rdx, args.r8)) // DirectDrawCreate
-        1 => ret_hr(ddraw_create_ex(args.rcx, args.rdx, args.r8, args.r9)) // DirectDrawCreateEx
-        2 => ret_hr(ddraw_create_clipper(low_u32(args.rcx), args.rdx, args.r8)) // DirectDrawCreateClipper
+        0 => ret_hr(ddraw_create_state(mut st, args.rcx, args.rdx, args.r8)) // DirectDrawCreate
+        1 => ret_hr(ddraw_create_ex_state(mut st, args.rcx, args.rdx, args.r8, args.r9)) // DirectDrawCreateEx
+        2 => ret_hr(ddraw_create_clipper_state(mut st, low_u32(args.rcx), args.rdx, args.r8)) // DirectDrawCreateClipper
         3 => ret_hr(ddraw_enumerate_a(args.rcx, args.rdx)) // DirectDrawEnumerateA
         4 => ret_hr(ddraw_enumerate_w(args.rcx, args.rdx)) // DirectDrawEnumerateW
         5 => ret_hr(ddraw_enumerate_ex_a(args.rcx, args.rdx, low_u32(args.r8))) // DirectDrawEnumerateExA
@@ -876,14 +902,13 @@ priv fn dispatch_ddraw_idx(idx: u64, args: Win64Args) -> DispatchResult needs { 
     }
 }
 
-/// Dispatch any synthetic `gdiplus.dll`, `dcomp.dll`, `dxva2.dll`, or `ddraw.dll`
-/// export thunk `va` in `st`'s `[dispatch_base, dispatch_end)`. Returns `.None`
-/// if `va` is outside the band or not 16-byte aligned.
-pub fn dispatch_gdiplus(
+/// Dispatch any synthetic export or DirectDraw COM thunk `va` in `st`'s band
+/// with an active `GdipStreamHook` service for COM `IStream` load/save.
+pub fn dispatch_gdiplus_with_hooks(
     mut st: GdiplusState,
     va: u64,
     args: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs, GdipStreamHook } {
     if !st.is_gdiplus_va(va) { return .None }
     let id = (va - st.dispatch_base) / DISPATCH_STRIDE
     if id < GDIPLUS_EXPORT_COUNT {
@@ -897,7 +922,24 @@ pub fn dispatch_gdiplus(
     if dxva2_id < DXVA2_EXPORT_COUNT {
         return .Some(dispatch_dxva2_idx(mut st, dxva2_id, args))
     }
-    .Some(dispatch_ddraw_idx(dxva2_id - DXVA2_EXPORT_COUNT, args))
+    let ddraw_id = dxva2_id - DXVA2_EXPORT_COUNT
+    if ddraw_id < DDRAW_EXPORT_COUNT {
+        return .Some(dispatch_ddraw_idx(mut st, ddraw_id, args))
+    }
+    .Some(dispatch_ddraw_com(mut st, ddraw_id - DDRAW_EXPORT_COUNT, args))
+}
+
+/// Dispatch any synthetic `gdiplus.dll`, `dcomp.dll`, `dxva2.dll`, or `ddraw.dll`
+/// export thunk `va` in `st`'s `[dispatch_base, dispatch_end)`. Returns `.None`
+/// if `va` is outside the band or not 16-byte aligned.
+pub fn dispatch_gdiplus(
+    mut st: GdiplusState,
+    va: u64,
+    args: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    provide { GdipStreamHook.Unavailable } {
+        dispatch_gdiplus_with_hooks(mut st, va, args)
+    }
 }
 
 /// Dispatch `va` against a `win32_abi_core.Context`, writing `RAX` (or `XMM0`).

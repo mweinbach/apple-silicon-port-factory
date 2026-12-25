@@ -160,7 +160,7 @@ test "registry exposes all 18 exports and validates dispatch band" {
     assert DWRITE_EXPORT_COUNT == 1
     assert WIC_EXPORT_COUNT == 7
     assert TOTAL_EXPORT_COUNT == 18
-    assert TOTAL_VTABLE_SLOTS == 529
+    assert TOTAL_VTABLE_SLOTS == METHOD_EXT_END - TOTAL_EXPORT_COUNT
 
     let reg = win32_abi_core.DllRegistry.new()
     register_exports(mut reg)
@@ -303,8 +303,7 @@ test "D2D1 matrix rotate, skew, invert, and scalar math via XMM dispatch" {
         assert call_exp(mut st, "D2D1CreateDevice", Win64Args.from_host_call(0, 0, base + 256, 0, 0)).rax
             == hr_to_rax(win32_abi_core.E_NOTIMPL)
         assert (guest_rd_u64(base + 256) ?? 1) == 0
-        assert call_exp(mut st, "D2D1ConvertColorSpace", Win64Args.zero()).rax
-            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_exp(mut st, "D2D1ConvertColorSpace", Win64Args.zero()).rax == 0
     }
 }
 
@@ -330,7 +329,7 @@ test "D2D1 WIC bitmap render target clears, alpha-blends FillRectangle, draws li
         assert approx(guest_rd_f32(base + 40) ?? 0.0, 96.0, 1.0e-5)
         assert approx(guest_rd_f32(base + 44) ?? 0.0, 96.0, 1.0e-5)
         assert call_vtbl(mut st, d2d_fac, 5, Win64Args.from_host_call(d2d_fac, 0, base + 48, 0, 0)).rax
-            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+            == hr_to_rax(win32_abi_core.E_INVALIDARG)
         assert call_vtbl(mut st, d2d_fac, 14, Win64Args.from_host_call(d2d_fac, 0, 0, base + 48, 0)).rax
             == hr_to_rax(win32_abi_core.E_NOTIMPL)
         assert call_vtbl(mut st, d2d_fac, 15, Win64Args.from_host_call(d2d_fac, 0, 0, base + 48, 0)).rax
@@ -467,7 +466,7 @@ test "DirectWrite factory, synthetic Sans collection, text format, and word-wrap
 
         // Unimplemented IDWriteFactory slots still return honest E_NOTIMPL; implemented slots reject NULL out-ptrs.
         assert call_vtbl(mut st, fac, 4, Win64Args.from_host_call(fac, 0, 0, 0, rsp)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
-        assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
         assert call_vtbl(mut st, fac, 7, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
         assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
         assert call_vtbl(mut st, fac, 16, Win64Args.from_host_call(fac, 0, 0, 0, 0)).rax == hr_to_rax(win32_abi_core.E_POINTER)
@@ -719,12 +718,12 @@ test "WIC pixel converter handles all 64 pairs, chained conversion, and BMP/non-
         let .Some(tpx) = guest_rd_bytes(base + 625, 12) else { assert false; return }
         assert tpx == bpx
 
-        // Non-BMP (PNG) returns honest WINCODEC_ERR_COMPONENTNOTFOUND.
+        // Truncated PNG (signature only) returns WINCODEC_ERR_BADHEADER now that PNG is supported.
         write_wstr(base + 700, "C:\\fake.png")
         write_stack_arg(rsp, 0, 0)
         write_stack_arg(rsp, 1, base + 744)
         assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 700, 0, GENERIC_READ.to_u64(), rsp)).rax
-            == hr_to_rax(WINCODEC_ERR_COMPONENTNOTFOUND)
+            == hr_to_rax(WINCODEC_ERR_BADHEADER)
 
         // Malformed BMPs (truncated, i32.MIN height).
         let trunc = bmp_bottom.clone()
@@ -897,7 +896,7 @@ test "all 18 COM vtables, QueryInterface, IWICStream IStream ops, and PBGRA rend
         assert_vtable_slots(st, .WicBitmapFrameDecode, 11)
         assert_vtable_slots(st, .WicStream, 18)
         assert_vtable_slots(st, .WicClassFactory, 5)
-        assert_vtable_slots(st, .DWriteFontFace, 18)
+        assert_vtable_slots(st, .DWriteFontFace, 30)
         assert_vtable_slots(st, .DWriteTextAnalyzer, 10)
 
         // QI ID2D1Factory -> ID2D1Factory1 succeeds; unknown IID returns E_NOINTERFACE and zeroes out-ptr.

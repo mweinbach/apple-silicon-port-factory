@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Extended COM vtable slot counts, GUIDs, payload records, and `ComKind`
+/// routing helpers for DirectWrite (`0x42`), Direct2D 1, and WIC in `win32_d2d`.
+///
+/// Derived strictly clean-room (MIT OR Apache-2.0) from Microsoft Direct2D 1,
+/// DirectWrite 1/2/3, and Windows Imaging Component public SDK specifications.
+namespace win32_d2d
+
+// ---------------------------------------------------------------------------
+// Extended vtable slot counts (verified against Win64 SDK ABI)
+// ---------------------------------------------------------------------------
+
+pub const IDWRITE_FONT_FACE1_VTABLE_SLOTS: u64 = 30
+pub const IDWRITE_GDI_INTEROP_VTABLE_SLOTS: u64 = 8
+pub const IDWRITE_BITMAP_RENDER_TARGET_VTABLE_SLOTS: u64 = 11
+pub const IDWRITE_FONT_FALLBACK_VTABLE_SLOTS: u64 = 4
+pub const IDWRITE_FONT_FALLBACK_BUILDER_VTABLE_SLOTS: u64 = 6
+pub const IDWRITE_STRING_LIST_VTABLE_SLOTS: u64 = 8
+
+pub const ID2D1_GEOMETRY_VTABLE_SLOTS: u64 = 17
+pub const ID2D1_RECT_GEOMETRY_VTABLE_SLOTS: u64 = 18
+pub const ID2D1_ROUNDED_RECT_GEOMETRY_VTABLE_SLOTS: u64 = 18
+pub const ID2D1_ELLIPSE_GEOMETRY_VTABLE_SLOTS: u64 = 18
+pub const ID2D1_GEOMETRY_GROUP_VTABLE_SLOTS: u64 = 20
+pub const ID2D1_TRANSFORMED_GEOMETRY_VTABLE_SLOTS: u64 = 19
+pub const ID2D1_PATH_GEOMETRY_VTABLE_SLOTS: u64 = 21
+pub const ID2D1_GEOMETRY_SINK_VTABLE_SLOTS: u64 = 15
+pub const ID2D1_STROKE_STYLE_VTABLE_SLOTS: u64 = 13
+pub const ID2D1_DRAWING_STATE_BLOCK_VTABLE_SLOTS: u64 = 8
+pub const ID2D1_BITMAP_VTABLE_SLOTS: u64 = 11
+pub const ID2D1_GRADIENT_STOP_COLL_VTABLE_SLOTS: u64 = 8
+pub const ID2D1_LINEAR_GRADIENT_BRUSH_VTABLE_SLOTS: u64 = 13
+pub const ID2D1_RADIAL_GRADIENT_BRUSH_VTABLE_SLOTS: u64 = 17
+pub const ID2D1_LAYER_VTABLE_SLOTS: u64 = 5
+
+pub const IWIC_PALETTE_VTABLE_SLOTS: u64 = 13
+pub const IWIC_BITMAP_SCALER_VTABLE_SLOTS: u64 = 9
+pub const IWIC_BITMAP_CLIPPER_VTABLE_SLOTS: u64 = 9
+pub const IWIC_BITMAP_FLIP_ROTATOR_VTABLE_SLOTS: u64 = 9
+pub const IWIC_BITMAP_ENCODER_VTABLE_SLOTS: u64 = 13
+pub const IWIC_BITMAP_FRAME_ENCODE_VTABLE_SLOTS: u64 = 14
+pub const IWIC_METADATA_QUERY_READER_VTABLE_SLOTS: u64 = 7
+
+// Extended method bases appended contiguously after `METHOD_DW_GRA_BASE`.
+pub const METHOD_EXT_BASE: u64 = METHOD_DW_GRA_BASE + IDWRITE_GLYPH_RUN_ANALYSIS_VTABLE_SLOTS
+pub const METHOD_DW_GDI_INTEROP_BASE: u64 = METHOD_EXT_BASE
+pub const METHOD_DW_BITMAP_RT_BASE: u64 = METHOD_DW_GDI_INTEROP_BASE + IDWRITE_GDI_INTEROP_VTABLE_SLOTS
+pub const METHOD_DW_FALLBACK_BASE: u64 = METHOD_DW_BITMAP_RT_BASE + IDWRITE_BITMAP_RENDER_TARGET_VTABLE_SLOTS
+pub const METHOD_DW_FALLBACK_BUILDER_BASE: u64 = METHOD_DW_FALLBACK_BASE + IDWRITE_FONT_FALLBACK_VTABLE_SLOTS
+pub const METHOD_DW_STRING_LIST_BASE: u64 = METHOD_DW_FALLBACK_BUILDER_BASE + IDWRITE_FONT_FALLBACK_BUILDER_VTABLE_SLOTS
+
+pub const METHOD_D2D_RECT_GEO_BASE: u64 = METHOD_DW_STRING_LIST_BASE + IDWRITE_STRING_LIST_VTABLE_SLOTS
+pub const METHOD_D2D_RRECT_GEO_BASE: u64 = METHOD_D2D_RECT_GEO_BASE + ID2D1_RECT_GEOMETRY_VTABLE_SLOTS
+pub const METHOD_D2D_ELLIPSE_GEO_BASE: u64 = METHOD_D2D_RRECT_GEO_BASE + ID2D1_ROUNDED_RECT_GEOMETRY_VTABLE_SLOTS
+pub const METHOD_D2D_GEO_GROUP_BASE: u64 = METHOD_D2D_ELLIPSE_GEO_BASE + ID2D1_ELLIPSE_GEOMETRY_VTABLE_SLOTS
+pub const METHOD_D2D_XFORM_GEO_BASE: u64 = METHOD_D2D_GEO_GROUP_BASE + ID2D1_GEOMETRY_GROUP_VTABLE_SLOTS
+pub const METHOD_D2D_PATH_GEO_BASE: u64 = METHOD_D2D_XFORM_GEO_BASE + ID2D1_TRANSFORMED_GEOMETRY_VTABLE_SLOTS
+pub const METHOD_D2D_GEO_SINK_BASE: u64 = METHOD_D2D_PATH_GEO_BASE + ID2D1_PATH_GEOMETRY_VTABLE_SLOTS
+pub const METHOD_D2D_STROKE_STYLE_BASE: u64 = METHOD_D2D_GEO_SINK_BASE + ID2D1_GEOMETRY_SINK_VTABLE_SLOTS
+pub const METHOD_D2D_STATE_BLOCK_BASE: u64 = METHOD_D2D_STROKE_STYLE_BASE + ID2D1_STROKE_STYLE_VTABLE_SLOTS
+pub const METHOD_D2D_BITMAP_BASE: u64 = METHOD_D2D_STATE_BLOCK_BASE + ID2D1_DRAWING_STATE_BLOCK_VTABLE_SLOTS
+pub const METHOD_D2D_GRAD_STOPS_BASE: u64 = METHOD_D2D_BITMAP_BASE + ID2D1_BITMAP_VTABLE_SLOTS
+pub const METHOD_D2D_LIN_BRUSH_BASE: u64 = METHOD_D2D_GRAD_STOPS_BASE + ID2D1_GRADIENT_STOP_COLL_VTABLE_SLOTS
+pub const METHOD_D2D_RAD_BRUSH_BASE: u64 = METHOD_D2D_LIN_BRUSH_BASE + ID2D1_LINEAR_GRADIENT_BRUSH_VTABLE_SLOTS
+pub const METHOD_D2D_LAYER_BASE: u64 = METHOD_D2D_RAD_BRUSH_BASE + ID2D1_RADIAL_GRADIENT_BRUSH_VTABLE_SLOTS
+pub const METHOD_D2D_BMP_RT_BASE: u64 = METHOD_D2D_LAYER_BASE + ID2D1_LAYER_VTABLE_SLOTS
+
+pub const METHOD_WIC_PALETTE_BASE: u64 = METHOD_D2D_BMP_RT_BASE + ID2D1_BITMAP_RENDER_TARGET_VTABLE_SLOTS
+pub const METHOD_WIC_SCALER_BASE: u64 = METHOD_WIC_PALETTE_BASE + IWIC_PALETTE_VTABLE_SLOTS
+pub const METHOD_WIC_CLIPPER_BASE: u64 = METHOD_WIC_SCALER_BASE + IWIC_BITMAP_SCALER_VTABLE_SLOTS
+pub const METHOD_WIC_FLIP_ROT_BASE: u64 = METHOD_WIC_CLIPPER_BASE + IWIC_BITMAP_CLIPPER_VTABLE_SLOTS
+pub const METHOD_WIC_ENCODER_BASE: u64 = METHOD_WIC_FLIP_ROT_BASE + IWIC_BITMAP_FLIP_ROTATOR_VTABLE_SLOTS
+pub const METHOD_WIC_FRAME_ENC_BASE: u64 = METHOD_WIC_ENCODER_BASE + IWIC_BITMAP_ENCODER_VTABLE_SLOTS
+pub const METHOD_WIC_META_READER_BASE: u64 = METHOD_WIC_FRAME_ENC_BASE + IWIC_BITMAP_FRAME_ENCODE_VTABLE_SLOTS
+pub const METHOD_EXT_END: u64 = METHOD_WIC_META_READER_BASE + IWIC_METADATA_QUERY_READER_VTABLE_SLOTS
+
+// ---------------------------------------------------------------------------
+// Extended GUIDs (DirectWrite, Direct2D 1, WIC)
+// ---------------------------------------------------------------------------
+
+pub const IID_IDWRITE_FONT_FALLBACK: port_bytes.Guid = port_bytes.Guid { data1: 0xEFA0_08F9, data2: 0xF7A1, data3: 0x48BF, data4: [0xB0, 0x5C, 0xF2, 0x24, 0x71, 0x3C, 0xC0, 0xFF] }
+pub const IID_IDWRITE_FONT_FALLBACK_BUILDER: port_bytes.Guid = port_bytes.Guid { data1: 0xFD88_2D06, data2: 0x8ABA, data3: 0x4FB8, data4: [0xB8, 0x49, 0x8B, 0xE8, 0xB7, 0x3E, 0x14, 0xDE] }
+pub const IID_IDWRITE_GDI_INTEROP: port_bytes.Guid = port_bytes.Guid { data1: 0x1EDD_9491, data2: 0x9853, data3: 0x4299, data4: [0x89, 0x8F, 0x64, 0x32, 0x98, 0x3B, 0x6F, 0x3A] }
+pub const IID_IDWRITE_BITMAP_RENDER_TARGET: port_bytes.Guid = port_bytes.Guid { data1: 0x5E5A_32A3, data2: 0x8DFF, data3: 0x4773, data4: [0x9F, 0xF6, 0x06, 0x96, 0xEA, 0xB7, 0x72, 0x67] }
+pub const IID_IDWRITE_STRING_LIST: port_bytes.Guid = port_bytes.Guid { data1: 0xCFEE_3140, data2: 0x1157, data3: 0x47CA, data4: [0x8B, 0x85, 0x31, 0xBF, 0xCF, 0x3F, 0x2D, 0x0E] }
+
+pub const IID_ID2D1_IMAGE: port_bytes.Guid = port_bytes.Guid { data1: 0x6501_9F75, data2: 0x8DA2, data3: 0x497C, data4: [0xB3, 0x2C, 0xDF, 0xA3, 0x4E, 0x48, 0xED, 0xE6] }
+pub const IID_ID2D1_BITMAP: port_bytes.Guid = port_bytes.Guid { data1: 0xA229_6057, data2: 0xEA42, data3: 0x4099, data4: [0x98, 0x3B, 0x53, 0x9F, 0xB6, 0x50, 0x54, 0x26] }
+pub const IID_ID2D1_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A1, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_RECT_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A2, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_ROUNDED_RECT_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A3, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_ELLIPSE_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A4, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_PATH_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A5, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_GEOMETRY_GROUP: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A6, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_TRANSFORMED_GEOMETRY: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06BB, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069E, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_GEOMETRY_SINK: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069F, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_STROKE_STYLE: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069D, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_DRAWING_STATE_BLOCK: port_bytes.Guid = port_bytes.Guid { data1: 0x2850_6E39, data2: 0xEBF6, data3: 0x46A1, data4: [0xBB, 0x47, 0xFD, 0x85, 0x56, 0x5A, 0xB9, 0x57] }
+pub const IID_ID2D1_GRADIENT_STOP_COLLECTION: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06A7, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_LINEAR_GRADIENT_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06AB, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_RADIAL_GRADIENT_BRUSH: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_06AC, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+pub const IID_ID2D1_LAYER: port_bytes.Guid = port_bytes.Guid { data1: 0x2CD9_069B, data2: 0x12E2, data3: 0x11DC, data4: [0x9F, 0xED, 0x00, 0x11, 0x43, 0xA0, 0x55, 0xF9] }
+
+pub const IID_IWIC_IMAGING_FACTORY2: port_bytes.Guid = port_bytes.Guid { data1: 0x7B81_6B45, data2: 0x1996, data3: 0x4476, data4: [0xB1, 0x32, 0xDE, 0x9E, 0x24, 0x7C, 0x8A, 0xF0] }
+pub const IID_IWIC_PALETTE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0040, data2: 0xA8F2, data3: 0x4877, data4: [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94] }
+pub const IID_IWIC_BITMAP_SCALER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0302, data2: 0xA8F2, data3: 0x4877, data4: [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94] }
+pub const IID_IWIC_BITMAP_CLIPPER: port_bytes.Guid = port_bytes.Guid { data1: 0xE4FB_CF03, data2: 0x223D, data3: 0x4E81, data4: [0x93, 0x33, 0xD6, 0x35, 0x55, 0x6D, 0xD1, 0xB5] }
+pub const IID_IWIC_BITMAP_FLIP_ROTATOR: port_bytes.Guid = port_bytes.Guid { data1: 0x5009_834F, data2: 0x2D6A, data3: 0x41CE, data4: [0x9E, 0x1B, 0x17, 0xC5, 0xAF, 0xF7, 0xA7, 0x82] }
+pub const IID_IWIC_BITMAP_ENCODER: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0103, data2: 0xA8F2, data3: 0x4877, data4: [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94] }
+pub const IID_IWIC_BITMAP_FRAME_ENCODE: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0105, data2: 0xA8F2, data3: 0x4877, data4: [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94] }
+pub const IID_IWIC_METADATA_QUERY_READER: port_bytes.Guid = port_bytes.Guid { data1: 0x3098_9668, data2: 0xE1C9, data3: 0x4597, data4: [0xB3, 0x95, 0x45, 0x8E, 0xED, 0xB8, 0x08, 0xDF] }
+
+pub const GUID_CONTAINER_FORMAT_PNG: port_bytes.Guid = port_bytes.Guid { data1: 0x1B7C_FAF4, data2: 0x713F, data3: 0x473C, data4: [0xBB, 0xCD, 0x61, 0x37, 0x42, 0x5F, 0xAE, 0xAF] }
+pub const GUID_CONTAINER_FORMAT_GIF: port_bytes.Guid = port_bytes.Guid { data1: 0x1F8A_5601, data2: 0x7D4D, data3: 0x4CBD, data4: [0x9C, 0x82, 0x1B, 0xC8, 0xD4, 0xEE, 0xB9, 0xA5] }
+pub const GUID_CONTAINER_FORMAT_ICO: port_bytes.Guid = port_bytes.Guid { data1: 0xA3A8_60C4, data2: 0x338F, data3: 0x4C17, data4: [0x91, 0x9A, 0xFB, 0xA4, 0xB5, 0x62, 0x8F, 0x21] }
+pub const GUID_CONTAINER_FORMAT_TIFF: port_bytes.Guid = port_bytes.Guid { data1: 0x163B_CC30, data2: 0xE2E9, data3: 0x4F0B, data4: [0x96, 0x1D, 0xA3, 0xE9, 0xFD, 0xB7, 0x88, 0xA3] }
+pub const GUID_CONTAINER_FORMAT_JPEG: port_bytes.Guid = port_bytes.Guid { data1: 0x19E4_A5AA, data2: 0x5662, data3: 0x4FC5, data4: [0xA0, 0xC0, 0x17, 0x58, 0x02, 0x8E, 0x10, 0x57] }
+
+pub const GUID_WIC_PIXEL_FORMAT_1BPP_INDEXED: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x01] }
+pub const GUID_WIC_PIXEL_FORMAT_4BPP_INDEXED: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x03] }
+pub const GUID_WIC_PIXEL_FORMAT_8BPP_INDEXED: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x04] }
+pub const GUID_WIC_PIXEL_FORMAT_16BPP_BGR555: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x09] }
+pub const GUID_WIC_PIXEL_FORMAT_16BPP_BGR565: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0A] }
+pub const GUID_WIC_PIXEL_FORMAT_16BPP_GRAY: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0B] }
+pub const GUID_WIC_PIXEL_FORMAT_16BPP_BGRA5551: port_bytes.Guid = port_bytes.Guid { data1: 0x05EC_7C2B, data2: 0xF1E6, data3: 0x4961, data4: [0xAD, 0x46, 0xE1, 0xCC, 0x81, 0x0A, 0x87, 0xD2] }
+pub const GUID_WIC_PIXEL_FORMAT_48BPP_RGB: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x15] }
+pub const GUID_WIC_PIXEL_FORMAT_64BPP_RGBA: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x16] }
+pub const GUID_WIC_PIXEL_FORMAT_64BPP_BGRA: port_bytes.Guid = port_bytes.Guid { data1: 0x1562_FF7C, data2: 0xD352, data3: 0x46F9, data4: [0x97, 0x9E, 0x42, 0x97, 0x6B, 0x79, 0x22, 0x46] }
+pub const GUID_WIC_PIXEL_FORMAT_32BPP_CMYK: port_bytes.Guid = port_bytes.Guid { data1: 0x6FDD_C324, data2: 0x4E03, data3: 0x4BFE, data4: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x1C] }
+pub const GUID_WIC_PIXEL_FORMAT_32BPP_PRGBA: port_bytes.Guid = port_bytes.Guid { data1: 0x3CC4_A650, data2: 0xA527, data3: 0x4D37, data4: [0xA9, 0x16, 0x31, 0x42, 0xC7, 0xEB, 0xED, 0xBA] }
+
+// ---------------------------------------------------------------------------
+// Extended COM kind discriminator & payloads (kept outside `lib.blood`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExtComKind {
+    DWriteGdiInterop
+    DWriteBitmapRenderTarget
+    DWriteFontFallback
+    DWriteFontFallbackBuilder
+    DWriteStringList
+    D2dRectGeometry
+    D2dRoundedRectGeometry
+    D2dEllipseGeometry
+    D2dGeometryGroup
+    D2dTransformedGeometry
+    D2dPathGeometry
+    D2dGeometrySink
+    D2dStrokeStyle
+    D2dDrawingStateBlock
+    D2dBitmap
+    D2dGradientStopCollection
+    D2dLinearGradientBrush
+    D2dRadialGradientBrush
+    D2dLayer
+    D2dBitmapRenderTarget
+    WicPalette
+    WicBitmapScaler
+    WicBitmapClipper
+    WicBitmapFlipRotator
+    WicBitmapEncoder
+    WicBitmapFrameEncode
+    WicMetadataQueryReader
+}
+
+@derive(Default, Eq)
+priv struct ExtVtableAddresses {
+    dw_gdi_interop: u64 = 0
+    dw_bitmap_rt: u64 = 0
+    dw_fallback: u64 = 0
+    dw_fallback_builder: u64 = 0
+    dw_string_list: u64 = 0
+    d2d_rect_geo: u64 = 0
+    d2d_rrect_geo: u64 = 0
+    d2d_ellipse_geo: u64 = 0
+    d2d_geo_group: u64 = 0
+    d2d_xform_geo: u64 = 0
+    d2d_path_geo: u64 = 0
+    d2d_geo_sink: u64 = 0
+    d2d_stroke_style: u64 = 0
+    d2d_state_block: u64 = 0
+    d2d_bitmap: u64 = 0
+    d2d_grad_stops: u64 = 0
+    d2d_lin_brush: u64 = 0
+    d2d_rad_brush: u64 = 0
+    d2d_layer: u64 = 0
+    d2d_bmp_rt: u64 = 0
+    wic_palette: u64 = 0
+    wic_scaler: u64 = 0
+    wic_clipper: u64 = 0
+    wic_flip_rot: u64 = 0
+    wic_encoder: u64 = 0
+    wic_frame_enc: u64 = 0
+    wic_meta_reader: u64 = 0
+}
+
+priv fn ext_kind_vtable_len(k: ExtComKind) -> u64 {
+    match k {
+        .DWriteGdiInterop => IDWRITE_GDI_INTEROP_VTABLE_SLOTS
+        .DWriteBitmapRenderTarget => IDWRITE_BITMAP_RENDER_TARGET_VTABLE_SLOTS
+        .DWriteFontFallback => IDWRITE_FONT_FALLBACK_VTABLE_SLOTS
+        .DWriteFontFallbackBuilder => IDWRITE_FONT_FALLBACK_BUILDER_VTABLE_SLOTS
+        .DWriteStringList => IDWRITE_STRING_LIST_VTABLE_SLOTS
+        .D2dRectGeometry => ID2D1_RECT_GEOMETRY_VTABLE_SLOTS
+        .D2dRoundedRectGeometry => ID2D1_ROUNDED_RECT_GEOMETRY_VTABLE_SLOTS
+        .D2dEllipseGeometry => ID2D1_ELLIPSE_GEOMETRY_VTABLE_SLOTS
+        .D2dGeometryGroup => ID2D1_GEOMETRY_GROUP_VTABLE_SLOTS
+        .D2dTransformedGeometry => ID2D1_TRANSFORMED_GEOMETRY_VTABLE_SLOTS
+        .D2dPathGeometry => ID2D1_PATH_GEOMETRY_VTABLE_SLOTS
+        .D2dGeometrySink => ID2D1_GEOMETRY_SINK_VTABLE_SLOTS
+        .D2dStrokeStyle => ID2D1_STROKE_STYLE_VTABLE_SLOTS
+        .D2dDrawingStateBlock => ID2D1_DRAWING_STATE_BLOCK_VTABLE_SLOTS
+        .D2dBitmap => ID2D1_BITMAP_VTABLE_SLOTS
+        .D2dGradientStopCollection => ID2D1_GRADIENT_STOP_COLL_VTABLE_SLOTS
+        .D2dLinearGradientBrush => ID2D1_LINEAR_GRADIENT_BRUSH_VTABLE_SLOTS
+        .D2dRadialGradientBrush => ID2D1_RADIAL_GRADIENT_BRUSH_VTABLE_SLOTS
+        .D2dLayer => ID2D1_LAYER_VTABLE_SLOTS
+        .D2dBitmapRenderTarget => ID2D1_BITMAP_RENDER_TARGET_VTABLE_SLOTS
+        .WicPalette => IWIC_PALETTE_VTABLE_SLOTS
+        .WicBitmapScaler => IWIC_BITMAP_SCALER_VTABLE_SLOTS
+        .WicBitmapClipper => IWIC_BITMAP_CLIPPER_VTABLE_SLOTS
+        .WicBitmapFlipRotator => IWIC_BITMAP_FLIP_ROTATOR_VTABLE_SLOTS
+        .WicBitmapEncoder => IWIC_BITMAP_ENCODER_VTABLE_SLOTS
+        .WicBitmapFrameEncode => IWIC_BITMAP_FRAME_ENCODE_VTABLE_SLOTS
+        .WicMetadataQueryReader => IWIC_METADATA_QUERY_READER_VTABLE_SLOTS
+    }
+}
+
+priv fn ext_kind_method_base(k: ExtComKind) -> u64 {
+    match k {
+        .DWriteGdiInterop => METHOD_DW_GDI_INTEROP_BASE
+        .DWriteBitmapRenderTarget => METHOD_DW_BITMAP_RT_BASE
+        .DWriteFontFallback => METHOD_DW_FALLBACK_BASE
+        .DWriteFontFallbackBuilder => METHOD_DW_FALLBACK_BUILDER_BASE
+        .DWriteStringList => METHOD_DW_STRING_LIST_BASE
+        .D2dRectGeometry => METHOD_D2D_RECT_GEO_BASE
+        .D2dRoundedRectGeometry => METHOD_D2D_RRECT_GEO_BASE
+        .D2dEllipseGeometry => METHOD_D2D_ELLIPSE_GEO_BASE
+        .D2dGeometryGroup => METHOD_D2D_GEO_GROUP_BASE
+        .D2dTransformedGeometry => METHOD_D2D_XFORM_GEO_BASE
+        .D2dPathGeometry => METHOD_D2D_PATH_GEO_BASE
+        .D2dGeometrySink => METHOD_D2D_GEO_SINK_BASE
+        .D2dStrokeStyle => METHOD_D2D_STROKE_STYLE_BASE
+        .D2dDrawingStateBlock => METHOD_D2D_STATE_BLOCK_BASE
+        .D2dBitmap => METHOD_D2D_BITMAP_BASE
+        .D2dGradientStopCollection => METHOD_D2D_GRAD_STOPS_BASE
+        .D2dLinearGradientBrush => METHOD_D2D_LIN_BRUSH_BASE
+        .D2dRadialGradientBrush => METHOD_D2D_RAD_BRUSH_BASE
+        .D2dLayer => METHOD_D2D_LAYER_BASE
+        .D2dBitmapRenderTarget => METHOD_D2D_BMP_RT_BASE
+        .WicPalette => METHOD_WIC_PALETTE_BASE
+        .WicBitmapScaler => METHOD_WIC_SCALER_BASE
+        .WicBitmapClipper => METHOD_WIC_CLIPPER_BASE
+        .WicBitmapFlipRotator => METHOD_WIC_FLIP_ROT_BASE
+        .WicBitmapEncoder => METHOD_WIC_ENCODER_BASE
+        .WicBitmapFrameEncode => METHOD_WIC_FRAME_ENC_BASE
+        .WicMetadataQueryReader => METHOD_WIC_META_READER_BASE
+    }
+}
+
+priv fn ext_kind_supports_iid(k: ExtComKind, iid: port_bytes.Guid) -> bool {
+    match k {
+        .DWriteGdiInterop => iid == IID_IDWRITE_GDI_INTEROP
+        .DWriteBitmapRenderTarget => iid == IID_IDWRITE_BITMAP_RENDER_TARGET
+        .DWriteFontFallback => iid == IID_IDWRITE_FONT_FALLBACK
+        .DWriteFontFallbackBuilder => iid == IID_IDWRITE_FONT_FALLBACK_BUILDER
+        .DWriteStringList => iid == IID_IDWRITE_STRING_LIST
+        .D2dRectGeometry => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_RECT_GEOMETRY
+        .D2dRoundedRectGeometry => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_ROUNDED_RECT_GEOMETRY
+        .D2dEllipseGeometry => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_ELLIPSE_GEOMETRY
+        .D2dGeometryGroup => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_GEOMETRY_GROUP
+        .D2dTransformedGeometry => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_TRANSFORMED_GEOMETRY
+        .D2dPathGeometry => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GEOMETRY || iid == IID_ID2D1_PATH_GEOMETRY
+        .D2dGeometrySink => iid == IID_ID2D1_SIMPLIFIED_GEOMETRY_SINK || iid == IID_ID2D1_GEOMETRY_SINK
+        .D2dStrokeStyle => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_STROKE_STYLE
+        .D2dDrawingStateBlock => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_DRAWING_STATE_BLOCK
+        .D2dBitmap => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_IMAGE || iid == IID_ID2D1_BITMAP
+        .D2dGradientStopCollection => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_GRADIENT_STOP_COLLECTION
+        .D2dLinearGradientBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_LINEAR_GRADIENT_BRUSH
+        .D2dRadialGradientBrush => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_RADIAL_GRADIENT_BRUSH
+        .D2dLayer => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_LAYER
+        .D2dBitmapRenderTarget => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET || iid == IID_ID2D1_BITMAP_RENDER_TARGET
+        .WicPalette => iid == IID_IWIC_PALETTE
+        .WicBitmapScaler => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_SCALER
+        .WicBitmapClipper => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_CLIPPER
+        .WicBitmapFlipRotator => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_FLIP_ROTATOR
+        .WicBitmapEncoder => iid == IID_IWIC_BITMAP_ENCODER
+        .WicBitmapFrameEncode => iid == IID_IWIC_BITMAP_FRAME_ENCODE
+        .WicMetadataQueryReader => iid == IID_IWIC_METADATA_QUERY_READER
+    }
+}
+
+priv fn ext_vtbl_for_kind(v: ExtVtableAddresses, k: ExtComKind) -> u64 {
+    match k {
+        .DWriteGdiInterop => v.dw_gdi_interop
+        .DWriteBitmapRenderTarget => v.dw_bitmap_rt
+        .DWriteFontFallback => v.dw_fallback
+        .DWriteFontFallbackBuilder => v.dw_fallback_builder
+        .DWriteStringList => v.dw_string_list
+        .D2dRectGeometry => v.d2d_rect_geo
+        .D2dRoundedRectGeometry => v.d2d_rrect_geo
+        .D2dEllipseGeometry => v.d2d_ellipse_geo
+        .D2dGeometryGroup => v.d2d_geo_group
+        .D2dTransformedGeometry => v.d2d_xform_geo
+        .D2dPathGeometry => v.d2d_path_geo
+        .D2dGeometrySink => v.d2d_geo_sink
+        .D2dStrokeStyle => v.d2d_stroke_style
+        .D2dDrawingStateBlock => v.d2d_state_block
+        .D2dBitmap => v.d2d_bitmap
+        .D2dGradientStopCollection => v.d2d_grad_stops
+        .D2dLinearGradientBrush => v.d2d_lin_brush
+        .D2dRadialGradientBrush => v.d2d_rad_brush
+        .D2dLayer => v.d2d_layer
+        .D2dBitmapRenderTarget => v.d2d_bmp_rt
+        .WicPalette => v.wic_palette
+        .WicBitmapScaler => v.wic_scaler
+        .WicBitmapClipper => v.wic_clipper
+        .WicBitmapFlipRotator => v.wic_flip_rot
+        .WicBitmapEncoder => v.wic_encoder
+        .WicBitmapFrameEncode => v.wic_frame_enc
+        .WicMetadataQueryReader => v.wic_meta_reader
+    }
+}
+
+priv fn emit_ext_vtables(base: u64, mut off: u64, db: u64) -> ExtVtableAddresses needs { port_guest_mem.GuestMemSys } {
+    let ev = ExtVtableAddresses.default()
+    ev.dw_gdi_interop = emit_vtbl(base, mut off, db, METHOD_DW_GDI_INTEROP_BASE, IDWRITE_GDI_INTEROP_VTABLE_SLOTS)
+    ev.dw_bitmap_rt = emit_vtbl(base, mut off, db, METHOD_DW_BITMAP_RT_BASE, IDWRITE_BITMAP_RENDER_TARGET_VTABLE_SLOTS)
+    ev.dw_fallback = emit_vtbl(base, mut off, db, METHOD_DW_FALLBACK_BASE, IDWRITE_FONT_FALLBACK_VTABLE_SLOTS)
+    ev.dw_fallback_builder = emit_vtbl(base, mut off, db, METHOD_DW_FALLBACK_BUILDER_BASE, IDWRITE_FONT_FALLBACK_BUILDER_VTABLE_SLOTS)
+    ev.dw_string_list = emit_vtbl(base, mut off, db, METHOD_DW_STRING_LIST_BASE, IDWRITE_STRING_LIST_VTABLE_SLOTS)
+    ev.d2d_rect_geo = emit_vtbl(base, mut off, db, METHOD_D2D_RECT_GEO_BASE, ID2D1_RECT_GEOMETRY_VTABLE_SLOTS)
+    ev.d2d_rrect_geo = emit_vtbl(base, mut off, db, METHOD_D2D_RRECT_GEO_BASE, ID2D1_ROUNDED_RECT_GEOMETRY_VTABLE_SLOTS)
+    ev.d2d_ellipse_geo = emit_vtbl(base, mut off, db, METHOD_D2D_ELLIPSE_GEO_BASE, ID2D1_ELLIPSE_GEOMETRY_VTABLE_SLOTS)
+    ev.d2d_geo_group = emit_vtbl(base, mut off, db, METHOD_D2D_GEO_GROUP_BASE, ID2D1_GEOMETRY_GROUP_VTABLE_SLOTS)
+    ev.d2d_xform_geo = emit_vtbl(base, mut off, db, METHOD_D2D_XFORM_GEO_BASE, ID2D1_TRANSFORMED_GEOMETRY_VTABLE_SLOTS)
+    ev.d2d_path_geo = emit_vtbl(base, mut off, db, METHOD_D2D_PATH_GEO_BASE, ID2D1_PATH_GEOMETRY_VTABLE_SLOTS)
+    ev.d2d_geo_sink = emit_vtbl(base, mut off, db, METHOD_D2D_GEO_SINK_BASE, ID2D1_GEOMETRY_SINK_VTABLE_SLOTS)
+    ev.d2d_stroke_style = emit_vtbl(base, mut off, db, METHOD_D2D_STROKE_STYLE_BASE, ID2D1_STROKE_STYLE_VTABLE_SLOTS)
+    ev.d2d_state_block = emit_vtbl(base, mut off, db, METHOD_D2D_STATE_BLOCK_BASE, ID2D1_DRAWING_STATE_BLOCK_VTABLE_SLOTS)
+    ev.d2d_bitmap = emit_vtbl(base, mut off, db, METHOD_D2D_BITMAP_BASE, ID2D1_BITMAP_VTABLE_SLOTS)
+    ev.d2d_grad_stops = emit_vtbl(base, mut off, db, METHOD_D2D_GRAD_STOPS_BASE, ID2D1_GRADIENT_STOP_COLL_VTABLE_SLOTS)
+    ev.d2d_lin_brush = emit_vtbl(base, mut off, db, METHOD_D2D_LIN_BRUSH_BASE, ID2D1_LINEAR_GRADIENT_BRUSH_VTABLE_SLOTS)
+    ev.d2d_rad_brush = emit_vtbl(base, mut off, db, METHOD_D2D_RAD_BRUSH_BASE, ID2D1_RADIAL_GRADIENT_BRUSH_VTABLE_SLOTS)
+    ev.d2d_layer = emit_vtbl(base, mut off, db, METHOD_D2D_LAYER_BASE, ID2D1_LAYER_VTABLE_SLOTS)
+    ev.d2d_bmp_rt = emit_vtbl(base, mut off, db, METHOD_D2D_BMP_RT_BASE, ID2D1_BITMAP_RENDER_TARGET_VTABLE_SLOTS)
+    ev.wic_palette = emit_vtbl(base, mut off, db, METHOD_WIC_PALETTE_BASE, IWIC_PALETTE_VTABLE_SLOTS)
+    ev.wic_scaler = emit_vtbl(base, mut off, db, METHOD_WIC_SCALER_BASE, IWIC_BITMAP_SCALER_VTABLE_SLOTS)
+    ev.wic_clipper = emit_vtbl(base, mut off, db, METHOD_WIC_CLIPPER_BASE, IWIC_BITMAP_CLIPPER_VTABLE_SLOTS)
+    ev.wic_flip_rot = emit_vtbl(base, mut off, db, METHOD_WIC_FLIP_ROT_BASE, IWIC_BITMAP_FLIP_ROTATOR_VTABLE_SLOTS)
+    ev.wic_encoder = emit_vtbl(base, mut off, db, METHOD_WIC_ENCODER_BASE, IWIC_BITMAP_ENCODER_VTABLE_SLOTS)
+    ev.wic_frame_enc = emit_vtbl(base, mut off, db, METHOD_WIC_FRAME_ENC_BASE, IWIC_BITMAP_FRAME_ENCODE_VTABLE_SLOTS)
+    ev.wic_meta_reader = emit_vtbl(base, mut off, db, METHOD_WIC_META_READER_BASE, IWIC_METADATA_QUERY_READER_VTABLE_SLOTS)
+    move ev
+}
+
+// ---------------------------------------------------------------------------
+// Extended payload records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+pub struct DWriteUnicodeRange {
+    pub first: u32 = 0
+    pub last: u32 = 0
+}
+
+pub struct DWriteFallbackMapping {
+    pub ranges: Vec<DWriteUnicodeRange> = []
+    pub target_families: Vec<str> = []
+    pub collection_va: u64 = 0
+    pub locale: str = ""
+    pub base_family: str = ""
+    pub scale: f32 = 1.0
+}
+
+pub struct DWriteFallbackData {
+    pub is_system: bool = false
+    pub mappings: Vec<DWriteFallbackMapping> = []
+}
+
+pub struct DWriteBitmapRtData {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pixels_per_dip: f32 = 1.0
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+    pub bgra: Vec<u8> = []
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dRoundedRect {
+    pub rect: D2dRectF = D2dRectF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    pub radius_x: f32 = 0.0
+    pub radius_y: f32 = 0.0
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dEllipse {
+    pub point: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub radius_x: f32 = 0.0
+    pub radius_y: f32 = 0.0
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dPathSegment {
+    /// 0 = Line(p1), 1 = Cubic(p1,p2,p3), 2 = Quad(p1,p2)
+    pub kind: u8 = 0
+    pub p1: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub p2: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub p3: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+}
+
+pub struct D2dPathFigure {
+    pub start: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub filled: bool = true
+    pub closed: bool = false
+    pub segments: Vec<D2dPathSegment> = []
+}
+
+pub struct D2dPathData {
+    pub factory_va: u64 = 0
+    pub fill_mode: u32 = 0
+    pub figures: Vec<D2dPathFigure> = []
+    pub opened: bool = false
+    pub finalized: bool = false
+}
+
+pub struct D2dSinkData {
+    pub path_va: u64 = 0
+    pub fill_mode: u32 = 0
+    pub in_figure: bool = false
+    pub closed: bool = false
+    pub cur_figure: D2dPathFigure = D2dPathFigure {}
+    pub figures: Vec<D2dPathFigure> = []
+}
+
+pub struct D2dStrokeStyleData {
+    pub factory_va: u64 = 0
+    pub start_cap: u32 = 0
+    pub end_cap: u32 = 0
+    pub dash_cap: u32 = 0
+    pub line_join: u32 = 0
+    pub miter_limit: f32 = 10.0
+    pub dash_style: u32 = 0
+    pub dash_offset: f32 = 0.0
+    pub dashes: Vec<f32> = []
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dDrawingStateData {
+    pub factory_va: u64 = 0
+    pub antialias_mode: u32 = 0
+    pub text_antialias_mode: u32 = 0
+    pub tag1: u64 = 0
+    pub tag2: u64 = 0
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+    pub text_params_va: u64 = 0
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dGradientStop {
+    pub position: f32 = 0.0
+    pub color: D2dColorF = D2dColorF { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+pub struct D2dGradStopsData {
+    pub factory_va: u64 = 0
+    pub gamma: u32 = 1
+    pub extend_mode: u32 = 0
+    pub stops: Vec<D2dGradientStop> = []
+}
+
+@derive(Copy, Default, Eq)
+pub struct D2dLinBrushData {
+    pub factory_va: u64 = 0
+    pub stops_va: u64 = 0
+    pub start: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub end: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub opacity: f32 = 1.0
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+}
+
+pub struct D2dRadBrushData {
+    pub factory_va: u64 = 0
+    pub stops_va: u64 = 0
+    pub center: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub offset: D2dPoint2F = D2dPoint2F { x: 0.0, y: 0.0 }
+    pub radius_x: f32 = 0.0
+    pub radius_y: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub transform: D2dMatrix3x2 = D2dMatrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+}
+
+@derive(Copy)
+pub struct D2dBitmapData {
+    pub factory_va: u64 = 0
+    pub wic_bitmap_va: u64 = 0
+    pub dxgi_format: u32 = DXGI_FORMAT_B8G8R8A8_UNORM
+    pub alpha_mode: u32 = D2D1_ALPHA_MODE_PREMULTIPLIED
+    pub dpi_x: f32 = 96.0
+    pub dpi_y: f32 = 96.0
+}
+
+pub struct D2dRtExtraState {
+    pub antialias_mode: u32 = 0
+    pub text_antialias_mode: u32 = 0
+    pub text_params_va: u64 = 0
+    pub clip_stack: Vec<D2dRectF> = []
+    pub bitmap_va: u64 = 0
+}
+
+pub struct WicPaletteData {
+    pub palette_type: u32 = 0
+    pub colors: Vec<u32> = []
+}
+
+@derive(Copy, Default, Eq)
+pub struct WicScalerData {
+    pub initialized: bool = false
+    pub source_va: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub mode: u32 = 0
+}
+
+@derive(Copy, Default, Eq)
+pub struct WicClipperData {
+    pub initialized: bool = false
+    pub source_va: u64 = 0
+    pub rect: WicRect = WicRect { x: 0, y: 0, width: 0, height: 0 }
+}
+
+@derive(Copy, Default, Eq)
+pub struct WicFlipRotData {
+    pub initialized: bool = false
+    pub source_va: u64 = 0
+    pub options: u32 = 0
+}
+
+pub struct WicEncoderData {
+    pub container: port_bytes.Guid = GUID_CONTAINER_FORMAT_PNG
+    pub stream_va: u64 = 0
+    pub initialized: bool = false
+    pub committed: bool = false
+    pub frames: Vec<WicImageBuffer> = []
+    pub frame_palettes: Vec<Vec<u32>> = []
+    pub frame_raw_fmt: Vec<port_bytes.Guid> = []
+    pub frame_raw_bytes: Vec<Vec<u8>> = []
+}
+
+pub struct WicFrameEncodeData {
+    pub encoder_va: u64 = 0
+    pub initialized: bool = false
+    pub committed: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub dpi_x: f64 = 96.0
+    pub dpi_y: f64 = 96.0
+    pub format: WicPixelFormat = .Bgra32
+    pub palette: Vec<u32> = []
+    pub next_row: u32 = 0
+    pub pixels: Vec<u8> = []
+}
+
+pub struct WicMetaEntry {
+    pub path: str = ""
+    pub value: str = ""
+}
+
+pub struct WicMetaReaderData {
+    pub container: port_bytes.Guid = GUID_CONTAINER_FORMAT_PNG
+    pub entries: Vec<WicMetaEntry> = []
+}
+
+/// Extra per-object side state for `WicBitmap` / `WicBitmapDecoder` / `WicBitmapFrameDecode` / `WicStream`.
+pub struct WicObjExtra {
+    pub container: port_bytes.Guid = GUID_CONTAINER_FORMAT_BMP
+    pub palette: Vec<u32> = []
+    pub frames: Vec<WicImageBuffer> = []
+    pub frame_palettes: Vec<Vec<u32>> = []
+    pub metadata: Vec<WicMetaEntry> = []
+    pub writable: bool = false
+    pub write_path: str = ""
+    pub exact_format_guid: Option<port_bytes.Guid> = .None
+    pub raw_wide_bytes: Vec<u8> = []
+    pub raw_wide_stride: u32 = 0
+    pub raw_wide_w: u32 = 0
+    pub raw_wide_h: u32 = 0
+}
+
+pub enum ExtComPayload {
+    DWriteGdiInterop(u32)
+    DWriteBitmapRenderTarget(DWriteBitmapRtData)
+    DWriteFontFallback(DWriteFallbackData)
+    DWriteFontFallbackBuilder(DWriteFallbackData)
+    DWriteStringList(Vec<LocalizedPair>)
+    D2dRectGeometry(u64, D2dRectF)
+    D2dRoundedRectGeometry(u64, D2dRoundedRect)
+    D2dEllipseGeometry(u64, D2dEllipse)
+    D2dGeometryGroup(u64, u32, Vec<u64>)
+    D2dTransformedGeometry(u64, u64, D2dMatrix3x2)
+    D2dPathGeometry(D2dPathData)
+    D2dGeometrySink(D2dSinkData)
+    D2dStrokeStyle(D2dStrokeStyleData)
+    D2dDrawingStateBlock(D2dDrawingStateData)
+    D2dBitmap(D2dBitmapData)
+    D2dGradientStopCollection(D2dGradStopsData)
+    D2dLinearGradientBrush(D2dLinBrushData)
+    D2dRadialGradientBrush(D2dRadBrushData)
+    D2dLayer(u64, f32, f32)
+    D2dBitmapRenderTarget(D2dRenderTargetData)
+    WicPalette(WicPaletteData)
+    WicBitmapScaler(WicScalerData)
+    WicBitmapClipper(WicClipperData)
+    WicBitmapFlipRotator(WicFlipRotData)
+    WicBitmapEncoder(WicEncoderData)
+    WicBitmapFrameEncode(WicFrameEncodeData)
+    WicMetadataQueryReader(WicMetaReaderData)
+}
+
+pub fn ExtComPayload.kind(p: ExtComPayload) -> ExtComKind {
+    match p {
+        .DWriteGdiInterop(_) => .DWriteGdiInterop
+        .DWriteBitmapRenderTarget(_) => .DWriteBitmapRenderTarget
+        .DWriteFontFallback(_) => .DWriteFontFallback
+        .DWriteFontFallbackBuilder(_) => .DWriteFontFallbackBuilder
+        .DWriteStringList(_) => .DWriteStringList
+        .D2dRectGeometry(_, _) => .D2dRectGeometry
+        .D2dRoundedRectGeometry(_, _) => .D2dRoundedRectGeometry
+        .D2dEllipseGeometry(_, _) => .D2dEllipseGeometry
+        .D2dGeometryGroup(_, _, _) => .D2dGeometryGroup
+        .D2dTransformedGeometry(_, _, _) => .D2dTransformedGeometry
+        .D2dPathGeometry(_) => .D2dPathGeometry
+        .D2dGeometrySink(_) => .D2dGeometrySink
+        .D2dStrokeStyle(_) => .D2dStrokeStyle
+        .D2dDrawingStateBlock(_) => .D2dDrawingStateBlock
+        .D2dBitmap(_) => .D2dBitmap
+        .D2dGradientStopCollection(_) => .D2dGradientStopCollection
+        .D2dLinearGradientBrush(_) => .D2dLinearGradientBrush
+        .D2dRadialGradientBrush(_) => .D2dRadialGradientBrush
+        .D2dLayer(_, _, _) => .D2dLayer
+        .D2dBitmapRenderTarget(_) => .D2dBitmapRenderTarget
+        .WicPalette(_) => .WicPalette
+        .WicBitmapScaler(_) => .WicBitmapScaler
+        .WicBitmapClipper(_) => .WicBitmapClipper
+        .WicBitmapFlipRotator(_) => .WicBitmapFlipRotator
+        .WicBitmapEncoder(_) => .WicBitmapEncoder
+        .WicBitmapFrameEncode(_) => .WicBitmapFrameEncode
+        .WicMetadataQueryReader(_) => .WicMetadataQueryReader
+    }
+}
+
+priv fn ext_finalize_payload(move p: ExtComPayload, mut queue: Vec<u64>) {
+    match move p {
+        .DWriteFontFallback(fd) | .DWriteFontFallbackBuilder(fd) => {
+            for i in 0u64..fd.mappings.len() {
+                if fd.mappings[i].collection_va != 0 { queue.push(fd.mappings[i].collection_va) }
+            }
+        }
+        .D2dRectGeometry(f, _) | .D2dRoundedRectGeometry(f, _) | .D2dEllipseGeometry(f, _) | .D2dLayer(f, _, _) => {
+            if f != 0 { queue.push(f) }
+        }
+        .D2dGeometryGroup(f, _, gs) => {
+            if f != 0 { queue.push(f) }
+            for i in 0u64..gs.len() { if gs[i] != 0 { queue.push(gs[i]) } }
+        }
+        .D2dTransformedGeometry(f, s, _) => {
+            if f != 0 { queue.push(f) }
+            if s != 0 { queue.push(s) }
+        }
+        .D2dPathGeometry(d) => { if d.factory_va != 0 { queue.push(d.factory_va) } }
+        .D2dGeometrySink(d) => { if d.path_va != 0 { queue.push(d.path_va) } }
+        .D2dStrokeStyle(d) => { if d.factory_va != 0 { queue.push(d.factory_va) } }
+        .D2dDrawingStateBlock(d) => {
+            if d.factory_va != 0 { queue.push(d.factory_va) }
+            if d.text_params_va != 0 { queue.push(d.text_params_va) }
+        }
+        .D2dBitmap(d) => {
+            if d.factory_va != 0 { queue.push(d.factory_va) }
+            if d.wic_bitmap_va != 0 { queue.push(d.wic_bitmap_va) }
+        }
+        .D2dGradientStopCollection(d) => { if d.factory_va != 0 { queue.push(d.factory_va) } }
+        .D2dLinearGradientBrush(d) => {
+            if d.factory_va != 0 { queue.push(d.factory_va) }
+            if d.stops_va != 0 { queue.push(d.stops_va) }
+        }
+        .D2dRadialGradientBrush(d) => {
+            if d.factory_va != 0 { queue.push(d.factory_va) }
+            if d.stops_va != 0 { queue.push(d.stops_va) }
+        }
+        .D2dBitmapRenderTarget(rt) => {
+            if rt.factory_va != 0 { queue.push(rt.factory_va) }
+            if rt.wic_bitmap_va != 0 { queue.push(rt.wic_bitmap_va) }
+        }
+        .WicBitmapScaler(s) => { if s.source_va != 0 { queue.push(s.source_va) } }
+        .WicBitmapClipper(c) => { if c.source_va != 0 { queue.push(c.source_va) } }
+        .WicBitmapFlipRotator(fr) => { if fr.source_va != 0 { queue.push(fr.source_va) } }
+        .WicBitmapEncoder(e) => { if e.stream_va != 0 { queue.push(e.stream_va) } }
+        .WicBitmapFrameEncode(fe) => { if fe.encoder_va != 0 { queue.push(fe.encoder_va) } }
+        _ => {}
+    }
+}
+
+priv fn com_resolve_ext(st: D2dState, this_va: u64, want: ExtComKind) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+    let h = st.resolve_handle(this_va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Ext(ep) => if ep.kind() == want { .Some(h) } else { .None }
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn com_alloc_ext(mut st: D2dState, move p: ExtComPayload) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    com_alloc(mut st, .Ext(move p))
+}

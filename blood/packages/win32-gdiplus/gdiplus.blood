@@ -39,11 +39,6 @@ priv const SYNTH_LINE_SPACING: u16 = 2458
 priv const SYNTH_ADVANCE_RATIO: f64 = 0.6
 priv const SYNTH_LINE_HEIGHT_RATIO: f64 = 1.2
 
-priv const BMP_CODEC_NAME: str = "Built-in BMP Codec"
-priv const BMP_CODEC_DESC: str = "BMP"
-priv const BMP_CODEC_EXT: str = "*.BMP;*.DIB"
-priv const BMP_CODEC_MIME: str = "image/bmp"
-
 // ---------------------------------------------------------------------------
 // Pixel, color, unit, and row-conversion helpers
 // ---------------------------------------------------------------------------
@@ -921,60 +916,6 @@ priv fn sample_bmp_nearest(
     }
 }
 
-priv fn raster_draw_image(
-    mut dst: BitmapObj,
-    src_w: u32,
-    src_h: u32,
-    src_fmt: SupportedPixelFormat,
-    src_pixels: [u8],
-    m: GpMatrix,
-    clip: Option<GpRectF>,
-    comp_mode: u32,
-    dx: f64,
-    dy: f64,
-    dw: f64,
-    dh: f64,
-    sx: f64,
-    sy: f64,
-    sw: f64,
-    sh: f64,
-) {
-    if dw == 0.0 || dh == 0.0 || sw == 0.0 || sh == 0.0 { return }
-    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy)
-        || !std.f64.is_finite(dw) || !std.f64.is_finite(dh)
-        || !std.f64.is_finite(sx) || !std.f64.is_finite(sy)
-        || !std.f64.is_finite(sw) || !std.f64.is_finite(sh)
-    {
-        return
-    }
-    let (cx0, cy0, cx1, cy1) = clip_bounds_px(dst.width, dst.height, clip)
-    if cx0 >= cx1 || cy0 >= cy1 { return }
-    let min_lx = std.f64.min(dx, dx + dw)
-    let min_ly = std.f64.min(dy, dy + dh)
-    let abs_dw = std.f64.abs(dw)
-    let abs_dh = std.f64.abs(dh)
-    let .Some(bbox) = transform_rect_bbox(m, min_lx, min_ly, abs_dw, abs_dh) else { return }
-    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
-    if bx0 >= bx1 || by0 >= by1 { return }
-    let .Some(inv) = matrix_invert(m) else { return }
-    for py in by0..by1 {
-        let cy = py.to_f64() + 0.5
-        for px in bx0..bx1 {
-            let cx = px.to_f64() + 0.5
-            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
-            let u = (lx - dx) / dw
-            let v = (ly - dy) / dh
-            if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 {
-                let sample_x = clamp_f64_to_i64(std.f64.floor(sx + u * sw), -1, src_w.to_i64())
-                let sample_y = clamp_f64_to_i64(std.f64.floor(sy + v * sh), -1, src_h.to_i64())
-                if sample_bmp_nearest(src_w, src_h, src_fmt, src_pixels, sample_x, sample_y) is .Some(argb) {
-                    bmp_blend_pixel(mut dst, px, py, argb, comp_mode)
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Uncompressed 24/32-bit BMP decoder and sandboxed VFS reader
 // ---------------------------------------------------------------------------
@@ -1128,11 +1069,11 @@ priv fn read_vfs_file_gp(st: GdiplusState, win_path: str) -> Result<Vec<u8>, u32
 /// callbacks in `GdipCreateBitmapFromStream`).
 pub fn GdiplusState.create_bitmap_from_bytes(mut st: GdiplusState, data: [u8]) -> Result<u64, u32> {
     if !require_init(st) { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
-    let bmp = match decode_bmp(data) {
+    let img = match gp_decode_auto(data) {
         .Ok(b) => move b
         .Err(code) => return .Err(code)
     }
-    match alloc_handle(mut st, .Bitmap(move bmp)) {
+    match ext_install_decoded(mut st, move img) {
         .Some(h) => .Ok(h)
         .None => .Err(GP_OUT_OF_MEMORY)
     }
@@ -1292,6 +1233,15 @@ pub fn gdip_create_bitmap_from_scan0(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_bitmap_va == 0 || !guest_span_ok(out_bitmap_va, 8) { return GP_INVALID_PARAMETER }
     if width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
+    if pf_is_ext(format_raw) {
+        match ext_create_bitmap_from_scan0(mut st, width.to_i64().to_u32(), height.to_i64().to_u32(), stride, format_raw, scan0) {
+            .Ok(h) => {
+                let _ = guest_wr_u64(out_bitmap_va, h)
+                return GP_OK
+            }
+            .Err(code) => return code
+        }
+    }
     let .Some(fmt) = SupportedPixelFormat.from_raw(format_raw) else { return GP_INVALID_PARAMETER }
     let w_u64 = width.to_i64().to_u64()
     let h_u64 = height.to_i64().to_u64()
@@ -1300,7 +1250,7 @@ pub fn gdip_create_bitmap_from_scan0(
     let .Some(_) = checked_bitmap_bytes(w_u64, h_u64, 4) else { return GP_OUT_OF_MEMORY }
     let row_bytes = w_u64 * bpp
     if scan0 != 0 {
-        if validate_strided_guest_span(scan0, stride, h_u64, row_bytes).is_none() {
+        if validate_scan0_span_relaxed(scan0, stride, h_u64, row_bytes).is_none() {
             return GP_INVALID_PARAMETER
         }
     }
@@ -1364,11 +1314,11 @@ pub fn gdip_load_image_from_file(
         .Ok(b) => move b
         .Err(code) => return code
     }
-    let bmp = match decode_bmp(bytes.view_of()) {
+    let img = match gp_decode_auto(bytes.view_of()) {
         .Ok(b) => move b
         .Err(code) => return code
     }
-    let .Some(h) = alloc_handle(mut st, .Bitmap(move bmp)) else { return GP_OUT_OF_MEMORY }
+    let .Some(h) = ext_install_decoded(mut st, move img) else { return GP_OUT_OF_MEMORY }
     let _ = guest_wr_u64(out_image_va, h)
     GP_OK
 }
@@ -1408,6 +1358,13 @@ pub fn gdip_clone_image(
     }
     put_bitmap(mut st, idx, move bmp)
     let .Some(h) = alloc_handle(mut st, .Bitmap(move copy)) else { return GP_OUT_OF_MEMORY }
+    let cloned_ex: Option<BitmapExtra> = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => .Some(clone_bitmap_extra(ex))
+        .None => .None
+    }
+    if move cloned_ex is .Some(cex) {
+        st.bmp_extra.insert(h, move cex)
+    }
     let _ = guest_wr_u64(out_clone_va, h)
     GP_OK
 }
@@ -1427,6 +1384,27 @@ pub fn gdip_clone_bitmap_area_i(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_dst_va == 0 || !guest_span_ok(out_dst_va, 8) { return GP_INVALID_PARAMETER }
     if x < 0 || y < 0 || width <= 0 || height <= 0 { return GP_INVALID_PARAMETER }
+    let src_has_ext = match st.bmp_extra.get_view(src_h) {
+        .Some(e) => e.has_ext_format
+        .None => false
+    }
+    if src_has_ext || pf_is_ext(format_raw) {
+        match ext_clone_bitmap_area(
+            mut st,
+            x.to_i64().to_u32(),
+            y.to_i64().to_u32(),
+            width.to_i64().to_u32(),
+            height.to_i64().to_u32(),
+            format_raw,
+            src_h,
+        ) {
+            .Ok(h) => {
+                let _ = guest_wr_u64(out_dst_va, h)
+                return GP_OK
+            }
+            .Err(code) => return code
+        }
+    }
     let .Some((idx, src)) = take_bitmap(mut st, src_h) else { return GP_INVALID_PARAMETER }
     let dst_fmt: SupportedPixelFormat = if format_raw == PIXEL_FORMAT_DONT_CARE {
         src.format
@@ -1506,6 +1484,11 @@ pub fn gdip_dispose_image(mut st: GdiplusState, image_h: u64) -> u32 needs { por
             heap_free_ptr(mut st, lk.buf_va)
         }
     }
+    if st.bmp_extra.remove(image_h) is .Some(ex) {
+        if ex.active_ext_lock is .Some(elk) && elk.owns_heap {
+            heap_free_ptr(mut st, elk.buf_va)
+        }
+    }
     GP_OK
 }
 
@@ -1557,8 +1540,12 @@ pub fn gdip_get_image_pixel_format(mut st: GdiplusState, image_h: u64, out_va: u
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0 { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
-    let raw = bmp.format.to_raw()
+    let base_raw = bmp.format.to_raw()
     put_bitmap(mut st, idx, move bmp)
+    let raw = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => if ex.has_ext_format { ex.format_raw } else { base_raw }
+        .None => base_raw
+    }
     if guest_wr_i32(out_va, raw) { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
@@ -1602,7 +1589,18 @@ pub fn gdip_get_image_flags(mut st: GdiplusState, image_h: u64, out_va: u64) -> 
     if out_va == 0 { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
     let flags = IMAGE_FLAGS_COLOR_SPACE_RGB | IMAGE_FLAGS_HAS_REAL_PIXEL_SIZE
-    if bmp.format.has_alpha() {
+    let ext_alpha = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => if ex.has_ext_format {
+            pf_has_alpha(ex.format_raw) || match ex.palette {
+                .Some(p) => (p.flags & PALETTE_FLAGS_HAS_ALPHA) != 0
+                .None => false
+            }
+        } else {
+            bmp.format.has_alpha()
+        }
+        .None => bmp.format.has_alpha()
+    }
+    if ext_alpha {
         flags |= IMAGE_FLAGS_HAS_ALPHA
     }
     if bmp.has_real_dpi {
@@ -1656,8 +1654,14 @@ pub fn gdip_bitmap_get_pixel(
         put_bitmap(mut st, idx, move bmp)
         return GP_INVALID_PARAMETER
     }
-    let argb = bmp_get_pixel_argb(bmp, x.to_i64().to_u32(), y.to_i64().to_u32())
+    let ux = x.to_i64().to_u32()
+    let uy = y.to_i64().to_u32()
+    let argb = bmp_get_pixel_argb(bmp, ux, uy)
     put_bitmap(mut st, idx, move bmp)
+    if st.bmp_extra.get_view(bmp_h) is .Some(ex) && ex.has_ext_format {
+        let .Some(ea) = ext_get_pixel_argb(ex, ux, uy) else { return GP_INVALID_PARAMETER }
+        argb = ea
+    }
     if guest_wr_u32(out_color_va, argb) { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
@@ -1670,7 +1674,17 @@ pub fn gdip_bitmap_set_pixel(mut st: GdiplusState, bmp_h: u64, x: i32, y: i32, c
         put_bitmap(mut st, idx, move bmp)
         return GP_INVALID_PARAMETER
     }
-    bmp_set_pixel_argb(mut bmp, x.to_i64().to_u32(), y.to_i64().to_u32(), color)
+    let ux = x.to_i64().to_u32()
+    let uy = y.to_i64().to_u32()
+    if st.bmp_extra.remove(bmp_h) is .Some(ex) {
+        let status = if ex.has_ext_format { ext_set_pixel_owned_only(mut ex, ux, uy, color) } else { GP_OK }
+        st.bmp_extra.insert(bmp_h, move ex)
+        if status != GP_OK {
+            put_bitmap(mut st, idx, move bmp)
+            return status
+        }
+    }
+    bmp_set_pixel_argb(mut bmp, ux, uy, color)
     put_bitmap(mut st, idx, move bmp)
     GP_OK
 }
@@ -1690,9 +1704,9 @@ pub fn gdip_bitmap_lock_bits(
     if (flags & valid_mask) != flags || (flags & (IMAGE_LOCK_MODE_READ | IMAGE_LOCK_MODE_WRITE)) == 0 {
         return GP_INVALID_PARAMETER
     }
-    let .Some(ext_fmt) = SupportedPixelFormat.from_raw(format_raw) else { return GP_INVALID_PARAMETER }
+    if !pf_is_known(format_raw) { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
-    if bmp.active_lock.is_some() {
+    if bmp.active_lock.is_some() || ext_is_locked(st, bmp_h) {
         put_bitmap(mut st, idx, move bmp)
         return GP_OBJECT_BUSY
     }
@@ -1711,6 +1725,22 @@ pub fn gdip_bitmap_lock_bits(
             return GP_INVALID_PARAMETER
         }
         (r.x.to_i64().to_u32(), r.y.to_i64().to_u32(), r.width.to_i64().to_u32(), r.height.to_i64().to_u32())
+    }
+    let has_ext = match st.bmp_extra.get_view(bmp_h) {
+        .Some(e) => e.has_ext_format
+        .None => false
+    }
+    if has_ext || pf_is_ext(format_raw) {
+        let bw = bmp.width
+        let bh = bmp.height
+        let bf = bmp.format
+        let pix_snap = if has_ext { Vec.new() } else { bmp.pixels.clone() }
+        put_bitmap(mut st, idx, move bmp)
+        return ext_lock_bits(mut st, bmp_h, rx, ry, rw, rh, flags, format_raw, locked_va, bw, bh, bf, pix_snap.view_of())
+    }
+    let .Some(ext_fmt) = SupportedPixelFormat.from_raw(format_raw) else {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
     }
     let ebpp = ext_fmt.bytes_per_pixel()
     let row_bytes = rw.to_u64() * ebpp
@@ -1790,6 +1820,10 @@ pub fn gdip_bitmap_unlock_bits(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if locked_va == 0 || !guest_span_ok(locked_va, BITMAP_DATA_SIZE) { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    if ext_unlock_bits(mut st, bmp_h, locked_va, mut bmp) is .Some(code) {
+        put_bitmap(mut st, idx, move bmp)
+        return code
+    }
     let .Some(lk) = bmp.active_lock else {
         put_bitmap(mut st, idx, move bmp)
         return GP_WRONG_STATE
@@ -1823,7 +1857,7 @@ pub fn gdip_image_rotate_flip(mut st: GdiplusState, image_h: u64, rf_type: u32) 
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if rf_type > 7 { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
-    if bmp.active_lock.is_some() {
+    if bmp.active_lock.is_some() || ext_is_locked(st, image_h) {
         put_bitmap(mut st, idx, move bmp)
         return GP_OBJECT_BUSY
     }
@@ -1861,16 +1895,8 @@ pub fn gdip_image_rotate_flip(mut st: GdiplusState, image_h: u64, rf_type: u32) 
     GP_OK
 }
 
-priv fn bmp_decoder_info_total_size() -> u64 {
-    let s_name = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_NAME) + 1) * 2
-    let s_desc = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_DESC) + 1) * 2
-    let s_ext = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_EXT) + 1) * 2
-    let s_mime = (win32_rt_base.utf16_code_unit_len(BMP_CODEC_MIME) + 1) * 2
-    IMAGE_CODEC_INFO_SIZE + s_name + s_desc + s_ext + s_mime + 4
-}
-
-/// `GdipGetImageEncodersSize(numEncoders, size)`. Reports `0` encoders honestly
-/// because `GdipSaveImageToFile` / `GdipSaveImageToStream` return `NotImplemented`.
+/// `GdipGetImageEncodersSize(numEncoders, size)`. Reports the 4 built-in real
+/// encoders (BMP, GIF, TIFF, PNG).
 pub fn gdip_get_image_encoders_size(
     st: GdiplusState,
     out_num_va: u64,
@@ -1878,7 +1904,8 @@ pub fn gdip_get_image_encoders_size(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_num_va == 0 || out_size_va == 0 { return GP_INVALID_PARAMETER }
-    if guest_wr_u32(out_num_va, 0) && guest_wr_u32(out_size_va, 0) {
+    let sz = codec_list_total_size(ENCODER_IDS).to_u32()
+    if guest_wr_u32(out_num_va, ENCODER_IDS.len().to_u32()) && guest_wr_u32(out_size_va, sz) {
         GP_OK
     } else {
         GP_INVALID_PARAMETER
@@ -1897,7 +1924,7 @@ pub fn gdip_get_image_encoders(
     GP_INVALID_PARAMETER
 }
 
-/// `GdipGetImageDecodersSize(numDecoders, size)`. Reports the single built-in BMP decoder.
+/// `GdipGetImageDecodersSize(numDecoders, size)`. Reports the 8 built-in decoders.
 pub fn gdip_get_image_decoders_size(
     st: GdiplusState,
     out_num_va: u64,
@@ -1905,8 +1932,8 @@ pub fn gdip_get_image_decoders_size(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_num_va == 0 || out_size_va == 0 { return GP_INVALID_PARAMETER }
-    let sz = bmp_decoder_info_total_size().to_u32()
-    if guest_wr_u32(out_num_va, 1u32) && guest_wr_u32(out_size_va, sz) {
+    let sz = codec_list_total_size(DECODER_IDS).to_u32()
+    if guest_wr_u32(out_num_va, DECODER_IDS.len().to_u32()) && guest_wr_u32(out_size_va, sz) {
         GP_OK
     } else {
         GP_INVALID_PARAMETER
@@ -1914,8 +1941,6 @@ pub fn gdip_get_image_decoders_size(
 }
 
 /// `GdipGetImageDecoders(numDecoders, size, decoders)`.
-/// Writes one Win64 `ImageCodecInfo` (104 B) followed by its packed UTF-16LE
-/// strings and `"BM"` signature pattern/mask inside the caller buffer.
 pub fn gdip_get_image_decoders(
     st: GdiplusState,
     num_decoders: u32,
@@ -1923,52 +1948,7 @@ pub fn gdip_get_image_decoders(
     decoders_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
-    let needed = bmp_decoder_info_total_size()
-    if decoders_va == 0 { return GP_INVALID_PARAMETER }
-    if num_decoders != 1 || size.to_u64() < needed { return GP_INSUFFICIENT_BUFFER }
-    if !guest_span_ok(decoders_va, needed) { return GP_INVALID_PARAMETER }
-
-    let name_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_NAME)
-    let desc_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_DESC)
-    let ext_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_EXT)
-    let mime_b = win32_rt_base.utf8_to_utf16le_z(BMP_CODEC_MIME)
-
-    let cur = decoders_va + IMAGE_CODEC_INFO_SIZE
-    let name_va = cur
-    let _ = guest_wr_bytes(name_va, name_b.view_of())
-    cur += name_b.len()
-    let desc_va = cur
-    let _ = guest_wr_bytes(desc_va, desc_b.view_of())
-    cur += desc_b.len()
-    let ext_va = cur
-    let _ = guest_wr_bytes(ext_va, ext_b.view_of())
-    cur += ext_b.len()
-    let mime_va = cur
-    let _ = guest_wr_bytes(mime_va, mime_b.view_of())
-    cur += mime_b.len()
-    let sig_pat_va = cur
-    let pat: [u8; 2] = ['B', 'M']
-    let _ = guest_wr_bytes(sig_pat_va, pat)
-    cur += 2
-    let sig_mask_va = cur
-    let mask: [u8; 2] = [0xFFu8, 0xFFu8]
-    let _ = guest_wr_bytes(sig_mask_va, mask)
-
-    let _ = guest_wr_guid(decoders_va, CLSID_BMP_CODEC)
-    let _ = guest_wr_guid(decoders_va + 16, IMAGE_FORMAT_BMP)
-    let _ = guest_wr_u64(decoders_va + 32, name_va)
-    let _ = guest_wr_u64(decoders_va + 40, 0)
-    let _ = guest_wr_u64(decoders_va + 48, desc_va)
-    let _ = guest_wr_u64(decoders_va + 56, ext_va)
-    let _ = guest_wr_u64(decoders_va + 64, mime_va)
-    let flags = IMAGE_CODEC_FLAGS_DECODER | IMAGE_CODEC_FLAGS_SUPPORT_BITMAP | IMAGE_CODEC_FLAGS_BUILTIN
-    let _ = guest_wr_u32(decoders_va + 72, flags)
-    let _ = guest_wr_u32(decoders_va + 76, 1u32)
-    let _ = guest_wr_u32(decoders_va + 80, 1u32)
-    let _ = guest_wr_u32(decoders_va + 84, 2u32)
-    let _ = guest_wr_u64(decoders_va + 88, sig_pat_va)
-    let _ = guest_wr_u64(decoders_va + 96, sig_mask_va)
-    GP_OK
+    write_codec_list(DECODER_IDS, num_decoders, size, decoders_va)
 }
 
 /// `GdipSaveImageToFile` (honest `GP_NOT_IMPLEMENTED`).
@@ -2019,7 +1999,11 @@ pub fn gdip_image_get_frame_dim_list(
     if out_ids_va == 0 || count == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
         return GP_INVALID_PARAMETER
     }
-    if guest_wr_guid(out_ids_va, FRAME_DIMENSION_PAGE) { GP_OK } else { GP_INVALID_PARAMETER }
+    let dim = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => ex.frame_dim
+        .None => FRAME_DIMENSION_PAGE
+    }
+    if guest_wr_guid(out_ids_va, dim) { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
 /// `GdipImageGetFrameCount(image, dimensionID, count)`.
@@ -2033,7 +2017,16 @@ pub fn gdip_image_get_frame_count(
     if dim_va == 0 || out_count_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
         return GP_INVALID_PARAMETER
     }
-    if guest_wr_u32(out_count_va, 1u32) { GP_OK } else { GP_INVALID_PARAMETER }
+    let cnt: u32 = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => {
+            if gp_rd_guid(dim_va) is .Some(g) && g != ex.frame_dim { return GP_INVALID_PARAMETER }
+            if !ex.ico_entries.is_empty() { ex.ico_entries.len().to_u32() }
+            else if !ex.frames.is_empty() { ex.frames.len().to_u32() }
+            else { 1u32 }
+        }
+        .None => 1u32
+    }
+    if guest_wr_u32(out_count_va, cnt) { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
 /// `GdipImageSelectActiveFrame(image, dimensionID, frameIndex)`.
@@ -2045,11 +2038,18 @@ pub fn gdip_image_select_active_frame(st: GdiplusState, image_h: u64, dim_va: u6
     GP_OK
 }
 
-/// `GdipGetImagePaletteSize(image, size)`. True-color bitmaps report empty palette (`8` B header).
+/// `GdipGetImagePaletteSize(image, size)`.
 pub fn gdip_get_image_palette_size(st: GdiplusState, image_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
-    if guest_wr_i32(out_va, 8) { GP_OK } else { GP_INVALID_PARAMETER }
+    let bytes: i32 = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => match ex.palette {
+            .Some(p) => (8u64 + p.entries.len() * 4u64).to_i32()
+            .None => 8i32
+        }
+        .None => 8i32
+    }
+    if guest_wr_i32(out_va, bytes) { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
 /// `GdipGetImagePalette(image, palette, size)`.
@@ -2061,6 +2061,19 @@ pub fn gdip_get_image_palette(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if st.bmp_extra.get_view(image_h) is .Some(ex) {
+        if ex.palette is .Some(p) {
+            let need = (8u64 + p.entries.len() * 4u64).to_i32()
+            if size < need { return GP_INSUFFICIENT_BUFFER }
+            if !guest_wr_u32(out_va, p.flags) || !guest_wr_u32(out_va + 4u64, p.entries.len().to_u32()) {
+                return GP_INVALID_PARAMETER
+            }
+            for i in 0u64..p.entries.len() {
+                if !guest_wr_u32(out_va + 8u64 + i * 4u64, p.entries[i]) { return GP_INVALID_PARAMETER }
+            }
+            return GP_OK
+        }
+    }
     if size < 8 { return GP_INSUFFICIENT_BUFFER }
     if guest_wr_u32(out_va, 0) && guest_wr_u32(out_va + 4, 0) { GP_OK } else { GP_INVALID_PARAMETER }
 }
@@ -2159,13 +2172,20 @@ pub fn gdip_get_image_graphics_context(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0 || !guest_span_ok(out_va, 8) { return GP_INVALID_PARAMETER }
     let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
-    if bmp.active_lock.is_some() {
+    if bmp.active_lock.is_some() || ext_is_locked(st, image_h) {
         put_bitmap(mut st, idx, move bmp)
         return GP_OBJECT_BUSY
+    }
+    let eff_fmt = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => if ex.has_ext_format { ex.format_raw } else { bmp.format.to_raw() }
+        .None => bmp.format.to_raw()
     }
     let dpi_x = bmp.dpi_x
     let dpi_y = bmp.dpi_y
     put_bitmap(mut st, idx, move bmp)
+    if !pf_allows_graphics(eff_fmt) {
+        return GP_OUT_OF_MEMORY
+    }
     let .Some(h) = alloc_handle(mut st, .Graphics(default_graphics_obj(image_h, dpi_x, dpi_y))) else {
         return GP_OUT_OF_MEMORY
     }
@@ -2177,6 +2197,7 @@ pub fn gdip_get_image_graphics_context(
 pub fn gdip_delete_graphics(mut st: GdiplusState, g_h: u64) -> u32 {
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if close_handle(mut st, g_h, .Graphics).is_none() { return GP_INVALID_PARAMETER }
+    let _ = st.gfx_extra.remove(g_h)
     GP_OK
 }
 
@@ -2200,11 +2221,14 @@ pub fn gdip_graphics_clear(mut st: GdiplusState, g_h: u64, color: u32) -> u32 {
     let clip = g.clip
     put_graphics(mut st, g_idx, move g)
     if target == 0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
     let (x0, y0, x1, y1) = clip_bounds_px(bmp.width, bmp.height, clip)
     for py in y0..y1 {
         for px in x0..x1 {
-            bmp_set_pixel_argb(mut bmp, px, py, color)
+            if opt_clip_contains(clip_rects, px, py) {
+                bmp_set_pixel_argb(mut bmp, px, py, color)
+            }
         }
     }
     put_bitmap(mut st, b_idx, move bmp)
@@ -2412,51 +2436,13 @@ pub fn gdip_set_clip_rect(
             }
         }
     }
-    let status = match combine_mode {
-        COMBINE_MODE_REPLACE => {
-            g.clip = .Some(rect)
-            GP_OK
-        }
-        COMBINE_MODE_INTERSECT => {
-            g.clip = match g.clip {
-                .None => .Some(rect)
-                .Some(cur) => {
-                    let nx0 = std.f32.max(cur.x, rect.x)
-                    let ny0 = std.f32.max(cur.y, rect.y)
-                    let nx1 = std.f32.min(cur.x + cur.width, rect.x + rect.width)
-                    let ny1 = std.f32.min(cur.y + cur.height, rect.y + rect.height)
-                    if nx1 <= nx0 || ny1 <= ny0 {
-                        .Some(GpRectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
-                    } else {
-                        .Some(GpRectF { x: nx0, y: ny0, width: nx1 - nx0, height: ny1 - ny0 })
-                    }
-                }
-            }
-            GP_OK
-        }
-        COMBINE_MODE_UNION => {
-            g.clip = match g.clip {
-                .None => .None
-                .Some(cur) => {
-                    if cur.width <= 0.0 || cur.height <= 0.0 {
-                        .Some(rect)
-                    } else if rect.width <= 0.0 || rect.height <= 0.0 {
-                        .Some(cur)
-                    } else {
-                        let nx0 = std.f32.min(cur.x, rect.x)
-                        let ny0 = std.f32.min(cur.y, rect.y)
-                        let nx1 = std.f32.max(cur.x + cur.width, rect.x + rect.width)
-                        let ny1 = std.f32.max(cur.y + cur.height, rect.y + rect.height)
-                        .Some(GpRectF { x: nx0, y: ny0, width: nx1 - nx0, height: ny1 - ny0 })
-                    }
-                }
-            }
-            GP_OK
-        }
-        _ => GP_NOT_IMPLEMENTED
-    }
+    let cur_clip = g.clip
     put_graphics(mut st, idx, move g)
-    status
+    let next_clip = gfx_apply_clip_combine(mut st, g_h, cur_clip, rect, combine_mode)
+    let .Some((idx2, g2)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
+    g2.clip = next_clip
+    put_graphics(mut st, idx2, move g2)
+    GP_OK
 }
 
 /// `GdipSetClipRectI(graphics, x, y, width, height, combineMode)`.
@@ -2517,6 +2503,7 @@ pub fn gdip_reset_clip(mut st: GdiplusState, g_h: u64) -> u32 {
     let .Some((idx, g)) = take_graphics(mut st, g_h) else { return GP_INVALID_PARAMETER }
     g.clip = .None
     put_graphics(mut st, idx, move g)
+    gfx_set_clip_rects(mut st, g_h, .None)
     GP_OK
 }
 
@@ -2558,6 +2545,7 @@ pub fn gdip_save_graphics(mut st: GdiplusState, g_h: u64, out_state_va: u64) -> 
         world_transform: g.world_transform
     })
     put_graphics(mut st, idx, move g)
+    gfx_save_clip_extra(mut st, g_h, sid)
     let _ = guest_wr_u32(out_state_va, sid)
     GP_OK
 }
@@ -2593,6 +2581,7 @@ pub fn gdip_restore_graphics(mut st: GdiplusState, g_h: u64, state_id: u32) -> u
         let _ = g.saved_states.try_pop()
     }
     put_graphics(mut st, idx, move g)
+    gfx_restore_clip_extra(mut st, g_h, state_id)
     GP_OK
 }
 
@@ -2710,6 +2699,14 @@ pub fn gdip_draw_image_rect_rect(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     if resolve_slot(st, img_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
     if target == 0 { return GP_OK }
+    let interp_mode: i32 = if take_graphics(mut st, g_h) is .Some((gi, gg)) {
+        let im = gg.interpolation_mode
+        put_graphics(mut st, gi, move gg)
+        im
+    } else {
+        INTERPOLATION_MODE_DEFAULT
+    }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     if target == img_h {
         let .Some((idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
         let sw = bmp.width
@@ -2718,7 +2715,7 @@ pub fn gdip_draw_image_rect_rect(
         let sx_scale = unit_to_px_scale(src_unit, bmp.dpi_x)
         let sy_scale = unit_to_px_scale(src_unit, bmp.dpi_y)
         let snap = bmp.pixels.clone()
-        raster_draw_image(
+        raster_draw_image_ext(
             mut bmp,
             sw,
             sh,
@@ -2727,6 +2724,8 @@ pub fn gdip_draw_image_rect_rect(
             m,
             clip,
             comp,
+            interp_mode,
+            clip_rects,
             dstx.to_f64(),
             dsty.to_f64(),
             dstw.to_f64(),
@@ -2746,7 +2745,7 @@ pub fn gdip_draw_image_rect_rect(
     }
     let sx_scale = unit_to_px_scale(src_unit, src.dpi_x)
     let sy_scale = unit_to_px_scale(src_unit, src.dpi_y)
-    raster_draw_image(
+    raster_draw_image_ext(
         mut dst,
         src.width,
         src.height,
@@ -2755,6 +2754,8 @@ pub fn gdip_draw_image_rect_rect(
         m,
         clip,
         comp,
+        interp_mode,
+        clip_rects,
         dstx.to_f64(),
         dsty.to_f64(),
         dstw.to_f64(),
@@ -2892,8 +2893,11 @@ pub fn gdip_fill_rectangle(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
     if target == 0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let snap_opt: Option<Vec<u8>> = if clip_rects.is_some() { .Some(bmp.pixels.clone()) } else { .None }
     raster_fill_rect(mut bmp, m, clip, comp, x, y, w, h, color)
+    if clip_rects is .Some(crs) && snap_opt is .Some(snap) { mask_draw_with_clip_rects(mut bmp, snap.view_of(), crs.view_of()) }
     put_bitmap(mut st, b_idx, move bmp)
     GP_OK
 }
@@ -2915,13 +2919,16 @@ pub fn gdip_draw_rectangle(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
     if target == 0 || w <= 0.0 || h <= 0.0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let snap_opt: Option<Vec<u8>> = if clip_rects.is_some() { .Some(bmp.pixels.clone()) } else { .None }
     let x2 = x + w
     let y2 = y + h
     raster_draw_line(mut bmp, m, clip, comp, x, y, x2, y, pen.width, pen.color)
     raster_draw_line(mut bmp, m, clip, comp, x2, y, x2, y2, pen.width, pen.color)
     raster_draw_line(mut bmp, m, clip, comp, x2, y2, x, y2, pen.width, pen.color)
     raster_draw_line(mut bmp, m, clip, comp, x, y2, x, y, pen.width, pen.color)
+    if clip_rects is .Some(crs) && snap_opt is .Some(snap) { mask_draw_with_clip_rects(mut bmp, snap.view_of(), crs.view_of()) }
     put_bitmap(mut st, b_idx, move bmp)
     GP_OK
 }
@@ -2943,8 +2950,11 @@ pub fn gdip_draw_line(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
     if target == 0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let snap_opt: Option<Vec<u8>> = if clip_rects.is_some() { .Some(bmp.pixels.clone()) } else { .None }
     raster_draw_line(mut bmp, m, clip, comp, x1, y1, x2, y2, pen.width, pen.color)
+    if clip_rects is .Some(crs) && snap_opt is .Some(snap) { mask_draw_with_clip_rects(mut bmp, snap.view_of(), crs.view_of()) }
     put_bitmap(mut st, b_idx, move bmp)
     GP_OK
 }
@@ -2966,8 +2976,11 @@ pub fn gdip_fill_ellipse(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     let .Some(color) = read_brush_color(mut st, brush_h) else { return GP_INVALID_PARAMETER }
     if target == 0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let snap_opt: Option<Vec<u8>> = if clip_rects.is_some() { .Some(bmp.pixels.clone()) } else { .None }
     raster_fill_ellipse(mut bmp, m, clip, comp, x, y, w, h, color)
+    if clip_rects is .Some(crs) && snap_opt is .Some(snap) { mask_draw_with_clip_rects(mut bmp, snap.view_of(), crs.view_of()) }
     put_bitmap(mut st, b_idx, move bmp)
     GP_OK
 }
@@ -2989,8 +3002,11 @@ pub fn gdip_draw_ellipse(
     let .Some((target, m, clip, comp)) = fetch_draw_ctx(mut st, g_h) else { return GP_INVALID_PARAMETER }
     let .Some(pen) = read_pen(mut st, pen_h) else { return GP_INVALID_PARAMETER }
     if target == 0 { return GP_OK }
+    let clip_rects = gfx_get_clip_rects(st, g_h)
     let .Some((b_idx, bmp)) = take_bitmap(mut st, target) else { return GP_INVALID_PARAMETER }
+    let snap_opt: Option<Vec<u8>> = if clip_rects.is_some() { .Some(bmp.pixels.clone()) } else { .None }
     raster_draw_ellipse(mut bmp, m, clip, comp, x, y, w, h, pen.width, pen.color)
+    if clip_rects is .Some(crs) && snap_opt is .Some(snap) { mask_draw_with_clip_rects(mut bmp, snap.view_of(), crs.view_of()) }
     put_bitmap(mut st, b_idx, move bmp)
     GP_OK
 }
@@ -4187,6 +4203,9 @@ pub fn gdip_get_encoder_parameter_list_size(
     if size_out == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
         return GP_INVALID_PARAMETER
     }
+    if gp_rd_guid(clsid_va) == .Some(CLSID_TIFF_CODEC) {
+        return if guest_wr_u32(size_out, TIFF_ENCODER_PARAM_BYTES) { GP_OK } else { GP_INVALID_PARAMETER }
+    }
     if !is_jpeg_clsid(clsid_va) {
         return GP_NOT_IMPLEMENTED
     }
@@ -4203,6 +4222,9 @@ pub fn gdip_get_encoder_parameter_list(
     if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
     if clsid_va == 0 || buf_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
         return GP_INVALID_PARAMETER
+    }
+    if gp_rd_guid(clsid_va) == .Some(CLSID_TIFF_CODEC) {
+        return write_tiff_encoder_params(size, buf_va)
     }
     if !is_jpeg_clsid(clsid_va) {
         return GP_NOT_IMPLEMENTED

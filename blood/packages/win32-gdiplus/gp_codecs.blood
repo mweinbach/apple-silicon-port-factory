@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room GDI+ codec catalog (8 decoders, 4 real encoders), TIFF/JPEG
+/// encoder parameter lists, `GdipStreamHook` service for Wave-2 COM `IStream`
+/// integration, multi-format decode/encode dispatch, VFS-sandboxed file saving,
+/// and additive Wave-2 host helpers on `GdiplusState`.
+namespace win32_gdiplus
+
+// ---------------------------------------------------------------------------
+// Format, codec, frame-dimension, and encoder-parameter GUIDs
+// ---------------------------------------------------------------------------
+
+priv const IMAGE_FORMAT_EMF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAC, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_WMF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAD, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_JPEG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAE, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_PNG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CAF, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_GIF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CB0, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_TIFF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CB1, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const IMAGE_FORMAT_ICO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CB5, data2: 0x0728, data3: 0x11D3,
+    data4: [0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+
+priv const CLSID_JPEG_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F401, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_GIF_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F402, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_EMF_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F403, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_WMF_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F404, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_TIFF_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F405, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_PNG_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F406, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+priv const CLSID_ICO_CODEC: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F407, data2: 0x1A04, data3: 0x11D3,
+    data4: [0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8],
+}
+
+priv const FRAME_DIMENSION_TIME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6AED_BD6D, data2: 0x3FB5, data3: 0x418A,
+    data4: [0x83u8, 0xA6u8, 0x7Fu8, 0x45u8, 0x22u8, 0x9Du8, 0xC8u8, 0x72u8],
+}
+priv const FRAME_DIMENSION_RESOLUTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8423_6F7B, data2: 0x3BC3, data3: 0x428D,
+    data4: [0x80u8, 0xA2u8, 0x05u8, 0x47u8, 0x14u8, 0x49u8, 0x26u8, 0xC4u8],
+}
+
+priv const ENCODER_COMPRESSION_GUID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE09D_739D, data2: 0xCCD4, data3: 0x44EE,
+    data4: [0x8Eu8, 0xBAu8, 0x3Fu8, 0xBFu8, 0x8Bu8, 0xE4u8, 0xFCu8, 0x58u8],
+}
+priv const ENCODER_SAVE_FLAG_GUID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2922_66FC, data2: 0xAC40, data3: 0x47BF,
+    data4: [0x8Cu8, 0xFCu8, 0xA8u8, 0x5Bu8, 0x89u8, 0xA6u8, 0x55u8, 0xDEu8],
+}
+
+priv const TIFF_ENCODER_PARAM_BYTES: u32 = 96u32
+priv const IMAGE_CODEC_FLAGS_SUPPORT_VECTOR: u32 = 0x0000_0008u32
+
+// ---------------------------------------------------------------------------
+// Stream callback hook service (default `.Unavailable` -> `GP_NOT_IMPLEMENTED`)
+// ---------------------------------------------------------------------------
+
+/// Result returned by `GdipStreamHook.read_all`.
+pub enum GdipStreamReadResult {
+    Ok(Vec<u8>)
+    Err(u32)
+    Unsupported
+}
+
+/// Optional host service bridging guest COM `IStream*` reads/writes into
+/// `GdipLoadImageFromStream` / `GdipSaveImageToStream`.
+///
+/// Contract: `read_all(stream_va)` seeks the stream to offset `0` and reads
+/// all bytes up to `MAX_FILE_BYTES`. `write_all(stream_va, data)` writes `data`
+/// into the stream at its current position and returns `GP_OK` or a `GpStatus`.
+pub service GdipStreamHook default GdipStreamHook.Unavailable {
+    fn read_all(stream_va: u64) -> GdipStreamReadResult
+    fn write_all(stream_va: u64, data: [u8]) -> u32
+}
+
+pub layer GdipStreamHook.Unavailable: GdipStreamHook {
+    fn read_all(_stream_va: u64) -> GdipStreamReadResult { .Unsupported }
+    fn write_all(_stream_va: u64, _data: [u8]) -> u32 { GP_NOT_IMPLEMENTED }
+}
+
+// ---------------------------------------------------------------------------
+// Codec catalog descriptors
+// ---------------------------------------------------------------------------
+
+priv struct CodecDesc {
+    clsid: port_bytes.Guid
+    format: port_bytes.Guid
+    name: str
+    desc: str
+    ext: str
+    mime: str
+    flags: u32
+    sig_count: u32
+    sig_size: u32
+    pat: Vec<u8>
+    mask: Vec<u8>
+}
+
+priv fn make_codec_desc(id: u32) -> CodecDesc {
+    let f_rw = IMAGE_CODEC_FLAGS_ENCODER | IMAGE_CODEC_FLAGS_DECODER
+        | IMAGE_CODEC_FLAGS_SUPPORT_BITMAP | IMAGE_CODEC_FLAGS_BUILTIN // 0x10007
+    let f_vec = IMAGE_CODEC_FLAGS_DECODER | IMAGE_CODEC_FLAGS_SUPPORT_VECTOR
+        | IMAGE_CODEC_FLAGS_BUILTIN // 0x1000a
+    let f_ro = IMAGE_CODEC_FLAGS_DECODER | IMAGE_CODEC_FLAGS_SUPPORT_BITMAP
+        | IMAGE_CODEC_FLAGS_BUILTIN // 0x10006
+    match id {
+        0u32 => CodecDesc {
+            clsid: CLSID_BMP_CODEC, format: IMAGE_FORMAT_BMP,
+            name: "Built-in BMP Codec", desc: "BMP", ext: "*.BMP;*.DIB;*.RLE", mime: "image/bmp",
+            flags: f_rw, sig_count: 1u32, sig_size: 2u32,
+            pat: ['B', 'M'], mask: [0xFFu8, 0xFFu8],
+        }
+        1u32 => CodecDesc {
+            clsid: CLSID_JPEG_CODEC, format: IMAGE_FORMAT_JPEG,
+            name: "Built-in JPEG Codec", desc: "JPEG", ext: "*.JPG;*.JPEG;*.JPE;*.JFIF", mime: "image/jpeg",
+            flags: f_rw, sig_count: 1u32, sig_size: 2u32,
+            pat: [0xFFu8, 0xD8u8], mask: [0xFFu8, 0xFFu8],
+        }
+        2u32 => CodecDesc {
+            clsid: CLSID_GIF_CODEC, format: IMAGE_FORMAT_GIF,
+            name: "Built-in GIF Codec", desc: "GIF", ext: "*.GIF", mime: "image/gif",
+            flags: f_rw, sig_count: 2u32, sig_size: 6u32,
+            pat: ['G', 'I', 'F', '8', '9', 'a', 'G', 'I', 'F', '8', '7', 'a'],
+            mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+        3u32 => CodecDesc {
+            clsid: CLSID_EMF_CODEC, format: IMAGE_FORMAT_EMF,
+            name: "Built-in EMF Codec", desc: "EMF", ext: "*.EMF", mime: "image/x-emf",
+            flags: f_vec, sig_count: 1u32, sig_size: 4u32,
+            pat: [0x01u8, 0x00u8, 0x00u8, 0x00u8], mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+        4u32 => CodecDesc {
+            clsid: CLSID_WMF_CODEC, format: IMAGE_FORMAT_WMF,
+            name: "Built-in WMF Codec", desc: "WMF", ext: "*.WMF", mime: "image/x-wmf",
+            flags: f_vec, sig_count: 3u32, sig_size: 4u32,
+            pat: [0xD7u8, 0xCDu8, 0xC6u8, 0x9Au8, 1u8, 0u8, 9u8, 0u8, 2u8, 0u8, 9u8, 0u8],
+            mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+        5u32 => CodecDesc {
+            clsid: CLSID_TIFF_CODEC, format: IMAGE_FORMAT_TIFF,
+            name: "Built-in TIFF Codec", desc: "TIFF", ext: "*.TIF;*.TIFF", mime: "image/tiff",
+            flags: f_rw, sig_count: 2u32, sig_size: 4u32,
+            pat: ['I', 'I', 42u8, 0u8, 'M', 'M', 0u8, 42u8],
+            mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+        6u32 => CodecDesc {
+            clsid: CLSID_PNG_CODEC, format: IMAGE_FORMAT_PNG,
+            name: "Built-in PNG Codec", desc: "PNG", ext: "*.PNG", mime: "image/png",
+            flags: f_rw, sig_count: 1u32, sig_size: 8u32,
+            pat: [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8],
+            mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+        _ => CodecDesc {
+            clsid: CLSID_ICO_CODEC, format: IMAGE_FORMAT_ICO,
+            name: "Built-in ICO Codec", desc: "ICO", ext: "*.ICO", mime: "image/x-icon",
+            flags: f_ro, sig_count: 1u32, sig_size: 4u32,
+            pat: [0u8, 0u8, 1u8, 0u8], mask: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        }
+    }
+}
+
+priv const DECODER_IDS: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
+priv const ENCODER_IDS: [u32; 4] = [0u32, 2u32, 5u32, 6u32] // BMP, GIF, TIFF, PNG
+
+priv fn codec_list_total_size(ids: [u32]) -> u64 {
+    let total = ids.len() * IMAGE_CODEC_INFO_SIZE
+    for i in 0u64..ids.len() {
+        let c = make_codec_desc(ids[i])
+        total += (win32_rt_base.utf16_code_unit_len(c.name) + 1u64) * 2u64
+        total += (win32_rt_base.utf16_code_unit_len(c.desc) + 1u64) * 2u64
+        total += (win32_rt_base.utf16_code_unit_len(c.ext) + 1u64) * 2u64
+        total += (win32_rt_base.utf16_code_unit_len(c.mime) + 1u64) * 2u64
+        total += c.pat.len() + c.mask.len()
+    }
+    total
+}
+
+priv fn write_codec_list(
+    ids: [u32],
+    num_req: u32,
+    size: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if buf_va == 0 { return GP_INVALID_PARAMETER }
+    let needed = codec_list_total_size(ids)
+    if num_req.to_u64() != ids.len() || size.to_u64() < needed { return GP_INSUFFICIENT_BUFFER }
+    if !guest_span_ok(buf_va, needed) { return GP_INVALID_PARAMETER }
+    let cur = buf_va + ids.len() * IMAGE_CODEC_INFO_SIZE
+    for i in 0u64..ids.len() {
+        let c = make_codec_desc(ids[i])
+        let nb = win32_rt_base.utf8_to_utf16le_z(c.name)
+        let db = win32_rt_base.utf8_to_utf16le_z(c.desc)
+        let eb = win32_rt_base.utf8_to_utf16le_z(c.ext)
+        let mb = win32_rt_base.utf8_to_utf16le_z(c.mime)
+        let n_va = cur; let _ = guest_wr_bytes(n_va, nb.view_of()); cur += nb.len()
+        let d_va = cur; let _ = guest_wr_bytes(d_va, db.view_of()); cur += db.len()
+        let e_va = cur; let _ = guest_wr_bytes(e_va, eb.view_of()); cur += eb.len()
+        let m_va = cur; let _ = guest_wr_bytes(m_va, mb.view_of()); cur += mb.len()
+        let p_va = cur; let _ = guest_wr_bytes(p_va, c.pat.view_of()); cur += c.pat.len()
+        let k_va = cur; let _ = guest_wr_bytes(k_va, c.mask.view_of()); cur += c.mask.len()
+        let slot = buf_va + i * IMAGE_CODEC_INFO_SIZE
+        let _ = guest_wr_guid(slot, c.clsid)
+        let _ = guest_wr_guid(slot + 16u64, c.format)
+        let _ = guest_wr_u64(slot + 32u64, n_va)
+        let _ = guest_wr_u64(slot + 40u64, 0u64)
+        let _ = guest_wr_u64(slot + 48u64, d_va)
+        let _ = guest_wr_u64(slot + 56u64, e_va)
+        let _ = guest_wr_u64(slot + 64u64, m_va)
+        let _ = guest_wr_u32(slot + 72u64, c.flags)
+        let _ = guest_wr_u32(slot + 76u64, 1u32)
+        let _ = guest_wr_u32(slot + 80u64, c.sig_count)
+        let _ = guest_wr_u32(slot + 84u64, c.sig_size)
+        let _ = guest_wr_u64(slot + 88u64, p_va)
+        let _ = guest_wr_u64(slot + 96u64, k_va)
+    }
+    GP_OK
+}
+
+priv fn gdip_get_image_encoders_ext(
+    st: GdiplusState,
+    num_encoders: u32,
+    size: u32,
+    encoders_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    write_codec_list(ENCODER_IDS, num_encoders, size, encoders_va)
+}
+
+// ---------------------------------------------------------------------------
+// Encoder parameter lists (TIFF 96 B + JPEG 48 B)
+// ---------------------------------------------------------------------------
+
+priv fn gp_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if !guest_span_ok(addr, 16u64) { return .None }
+    let raw = Vec.zeroed_u8(16u64)
+    if !guest_rd_bytes_into(addr, mut raw.view_of_mut()) { return .None }
+    (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
+}
+
+priv fn write_tiff_encoder_params(size: u32, buf_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if size < TIFF_ENCODER_PARAM_BYTES { return GP_INSUFFICIENT_BUFFER }
+    if !guest_span_ok(buf_va, TIFF_ENCODER_PARAM_BYTES.to_u64()) { return GP_INVALID_PARAMETER }
+    // Count=2 (+0), pad (+4), Param0 (+8..+40), Param1 (+40..+72), [2,3,4,5,6] (+72..+92), [18] (+92..+96).
+    let _ = guest_wr_u32(buf_va, 2u32)
+    let _ = guest_wr_u32(buf_va + 4u64, 0u32)
+    let _ = guest_wr_guid(buf_va + 8u64, ENCODER_COMPRESSION_GUID)
+    let _ = guest_wr_u32(buf_va + 24u64, 5u32)
+    let _ = guest_wr_u32(buf_va + 28u64, 4u32)
+    let _ = guest_wr_u64(buf_va + 32u64, buf_va + 72u64)
+    let _ = guest_wr_guid(buf_va + 40u64, ENCODER_SAVE_FLAG_GUID)
+    let _ = guest_wr_u32(buf_va + 56u64, 1u32)
+    let _ = guest_wr_u32(buf_va + 60u64, 4u32)
+    let _ = guest_wr_u64(buf_va + 64u64, buf_va + 92u64)
+    let _ = guest_wr_u32(buf_va + 72u64, 2u32)
+    let _ = guest_wr_u32(buf_va + 76u64, 3u32)
+    let _ = guest_wr_u32(buf_va + 80u64, 4u32)
+    let _ = guest_wr_u32(buf_va + 84u64, 5u32)
+    let _ = guest_wr_u32(buf_va + 88u64, 6u32)
+    let _ = guest_wr_u32(buf_va + 92u64, 18u32)
+    GP_OK
+}
+
+priv fn parse_tiff_compression_param(params_va: u64, is_1bpp: bool) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys } {
+    let default_tag = if is_1bpp { TIFF_COMP_CCITT4 } else { TIFF_COMP_LZW }
+    if params_va == 0 { return .Ok(default_tag) }
+    let .Some(count) = guest_rd_u32(params_va) else { return .Err(GP_INVALID_PARAMETER) }
+    if count > 64u32 { return .Err(GP_INVALID_PARAMETER) }
+    let tag = default_tag
+    for i in 0u64..count.to_u64() {
+        let p = params_va + 8u64 + i * 32u64
+        let .Some(gid) = gp_rd_guid(p) else { return .Err(GP_INVALID_PARAMETER) }
+        let .Some(nval) = guest_rd_u32(p + 16u64) else { return .Err(GP_INVALID_PARAMETER) }
+        let .Some(ptype) = guest_rd_u32(p + 20u64) else { return .Err(GP_INVALID_PARAMETER) }
+        let .Some(vptr) = guest_rd_u64(p + 24u64) else { return .Err(GP_INVALID_PARAMETER) }
+        if gid == ENCODER_COMPRESSION_GUID {
+            if nval != 1u32 || ptype != 4u32 || vptr == 0 { return .Err(GP_INVALID_PARAMETER) }
+            let .Some(val) = guest_rd_u32(vptr) else { return .Err(GP_INVALID_PARAMETER) }
+            tag = match val {
+                2u32 => TIFF_COMP_LZW
+                3u32 => TIFF_COMP_CCITT3
+                4u32 => TIFF_COMP_CCITT4
+                5u32 => TIFF_COMP_PACKBITS
+                6u32 => TIFF_COMP_NONE
+                _ => return .Err(GP_INVALID_PARAMETER)
+            }
+        }
+    }
+    .Ok(tag)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-format decode, encode, stream I/O, VFS save, active-frame selection
+// ---------------------------------------------------------------------------
+
+priv fn gp_decode_auto(data: [u8]) -> Result<GpDecodedImage, u32> {
+    if png_has_sig(data) {
+        let f = match gp_decode_png(data) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(GpDecodedImage {
+            frame0: move f, frame_dim: FRAME_DIMENSION_PAGE,
+            frames: Vec.new(), ico_raw: Vec.new(), ico_entries: Vec.new(),
+        })
+    }
+    if gif_has_sig(data) { return gp_decode_gif(data) }
+    if tiff_has_sig(data) { return gp_decode_tiff(data) }
+    if ico_has_sig(data) { return gp_decode_ico(data) }
+    if data.len() >= 2u64 && data[0] == 'B' && data[1] == 'M' {
+        let f = match gp_decode_bmp_ext(data) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok(GpDecodedImage {
+            frame0: move f, frame_dim: FRAME_DIMENSION_PAGE,
+            frames: Vec.new(), ico_raw: Vec.new(), ico_entries: Vec.new(),
+        })
+    }
+    .Err(GP_UNKNOWN_IMAGE_FORMAT)
+}
+
+priv fn gp_encode_image_ext(
+    mut st: GdiplusState,
+    image_h: u64,
+    clsid_va: u64,
+    params_va: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(clsid) = gp_rd_guid(clsid_va) else { return .Err(GP_INVALID_PARAMETER) }
+    let .Some(snap) = ext_snapshot_for_encode(mut st, image_h) else { return .Err(GP_INVALID_PARAMETER) }
+    if clsid == CLSID_BMP_CODEC || clsid == IMAGE_FORMAT_BMP {
+        return gp_encode_bmp(snap)
+    }
+    if clsid == CLSID_PNG_CODEC || clsid == IMAGE_FORMAT_PNG {
+        return gp_encode_png(snap)
+    }
+    if clsid == CLSID_GIF_CODEC || clsid == IMAGE_FORMAT_GIF {
+        return gp_encode_gif(snap)
+    }
+    if clsid == CLSID_TIFF_CODEC || clsid == IMAGE_FORMAT_TIFF {
+        let is_1bpp = snap.pixel_format == PIXEL_FORMAT_1BPP_INDEXED
+        let comp_tag = match parse_tiff_compression_param(params_va, is_1bpp) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        return gp_encode_tiff(snap, comp_tag)
+    }
+    .Err(GP_UNKNOWN_IMAGE_FORMAT)
+}
+
+priv fn gdip_load_image_from_stream_ext(
+    mut st: GdiplusState,
+    stream_va: u64,
+    out_image_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdipStreamHook } {
+    guest_zero_out_ptr(out_image_va)
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0 || out_image_va == 0 || !guest_span_ok(out_image_va, 8u64) {
+        return GP_INVALID_PARAMETER
+    }
+    let bytes = match GdipStreamHook.read_all(stream_va) {
+        .Ok(b) => move b
+        .Err(code) => return code
+        .Unsupported => return GP_NOT_IMPLEMENTED
+    }
+    if bytes.len() > MAX_FILE_BYTES { return GP_OUT_OF_MEMORY }
+    let img = match gp_decode_auto(bytes.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let .Some(hdl) = ext_install_decoded(mut st, move img) else { return GP_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(out_image_va, hdl)
+    GP_OK
+}
+
+priv fn gdip_save_image_to_stream_ext(
+    mut st: GdiplusState,
+    image_h: u64,
+    stream_va: u64,
+    clsid_va: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdipStreamHook } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if stream_va == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    let encoded = match gp_encode_image_ext(mut st, image_h, clsid_va, params_va) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    GdipStreamHook.write_all(stream_va, encoded.view_of())
+}
+
+priv fn gdip_save_image_to_file_ext(
+    mut st: GdiplusState,
+    image_h: u64,
+    filename_va: u64,
+    clsid_va: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if filename_va == 0 || clsid_va == 0 || resolve_slot(st, image_h, .Bitmap).is_none() {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(win_path) = guest_rd_wstr_z(filename_va, MAX_WSTR_UNITS) else { return GP_INVALID_PARAMETER }
+    let host_path = match st.vfs {
+        .Some(vfs) => match (try vfs.resolve(win_path)) {
+            .Ok(p) => p
+            .Err(e) => match e {
+                .EscapesRoot => return GP_ACCESS_DENIED
+                .EmptyPath | .InvalidPath => return GP_INVALID_PARAMETER
+                _ => return GP_FILE_NOT_FOUND
+            }
+        }
+        .None => return GP_FILE_NOT_FOUND
+    }
+    let encoded = match gp_encode_image_ext(mut st, image_h, clsid_va, params_va) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    match (try std.sys.Fs.write(host_path, encoded)) {
+        .Ok(_) => GP_OK
+        .Err(e) => match e.kind {
+            .NotFound | .NotDir => GP_FILE_NOT_FOUND
+            .Denied | .IsDir => GP_ACCESS_DENIED
+            _ => GP_GENERIC_ERROR
+        }
+    }
+}
+
+priv fn gdip_image_select_active_frame_ext(
+    mut st: GdiplusState,
+    image_h: u64,
+    dim_va: u64,
+    frame_idx: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(dim) = gp_rd_guid(dim_va) else { return GP_INVALID_PARAMETER }
+    if resolve_slot(st, image_h, .Bitmap).is_none() { return GP_INVALID_PARAMETER }
+    if ext_is_locked(st, image_h) { return GP_OBJECT_BUSY }
+    let .Some(ex) = st.bmp_extra.remove(image_h) else {
+        return if dim == FRAME_DIMENSION_PAGE && frame_idx == 0u32 { GP_OK } else { GP_INVALID_PARAMETER }
+    }
+    if dim != ex.frame_dim {
+        st.bmp_extra.insert(image_h, move ex)
+        return GP_INVALID_PARAMETER
+    }
+    let fi = frame_idx.to_u64()
+    if !ex.ico_entries.is_empty() {
+        if fi >= ex.ico_entries.len() {
+            st.bmp_extra.insert(image_h, move ex)
+            return GP_INVALID_PARAMETER
+        }
+        let decoded = match gp_decode_ico_entry(ex.ico_raw.view_of(), ex.ico_entries[fi]) {
+            .Ok(f) => move f
+            .Err(e) => {
+                st.bmp_extra.insert(image_h, move ex)
+                return e
+            }
+        }
+        let .Some((bidx, bmp)) = take_bitmap(mut st, image_h) else {
+            st.bmp_extra.insert(image_h, move ex)
+            return GP_INVALID_PARAMETER
+        }
+        if bmp.active_lock.is_some() {
+            put_bitmap(mut st, bidx, move bmp)
+            st.bmp_extra.insert(image_h, move ex)
+            return GP_OBJECT_BUSY
+        }
+        ext_apply_frame(mut bmp, mut ex, move decoded)
+        ex.active_frame = frame_idx
+        put_bitmap(mut st, bidx, move bmp)
+        st.bmp_extra.insert(image_h, move ex)
+        return GP_OK
+    }
+    if !ex.frames.is_empty() {
+        if fi >= ex.frames.len() {
+            st.bmp_extra.insert(image_h, move ex)
+            return GP_INVALID_PARAMETER
+        }
+        let chosen = clone_decoded_frame(ex.frames[fi])
+        let .Some((bidx, bmp)) = take_bitmap(mut st, image_h) else {
+            st.bmp_extra.insert(image_h, move ex)
+            return GP_INVALID_PARAMETER
+        }
+        ext_apply_frame(mut bmp, mut ex, move chosen)
+        ex.active_frame = frame_idx
+        put_bitmap(mut st, bidx, move bmp)
+        st.bmp_extra.insert(image_h, move ex)
+        return GP_OK
+    }
+    st.bmp_extra.insert(image_h, move ex)
+    if frame_idx == 0u32 { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+priv fn gdip_bitmap_set_pixel_ext(
+    mut st: GdiplusState,
+    bmp_h: u64,
+    x: i32,
+    y: i32,
+    color: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if x < 0 || y < 0 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, bmp_h) else { return GP_INVALID_PARAMETER }
+    if x.to_i64() >= bmp.width.to_i64() || y.to_i64() >= bmp.height.to_i64() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
+    }
+    let ux = x.to_i64().to_u32()
+    let uy = y.to_i64().to_u32()
+    if st.bmp_extra.remove(bmp_h) is .Some(ex) {
+        let status = if ex.has_ext_format {
+            ext_set_pixel_argb(mut ex, ux, uy, color)
+        } else {
+            GP_OK
+        }
+        if status == GP_OK && ex.has_ext_format && ex.ext_scan0 != 0 {
+            ext_sync_bmp_shadow(ex, mut bmp)
+        } else if status == GP_OK {
+            bmp_set_pixel_argb(mut bmp, ux, uy, color)
+        }
+        st.bmp_extra.insert(bmp_h, move ex)
+        put_bitmap(mut st, idx, move bmp)
+        return status
+    }
+    bmp_set_pixel_argb(mut bmp, ux, uy, color)
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// Additive Wave-2 host helpers on `GdiplusState` (for `win32-shard-gdi-d2d`)
+// ---------------------------------------------------------------------------
+
+/// Replace the color palette of a live `GpBitmap` and refresh its ARGB shadow.
+pub fn GdiplusState.set_image_palette(
+    mut st: GdiplusState,
+    image_h: u64,
+    flags: u32,
+    entries: [u32],
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if entries.len() > 256u64 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    let ev: Vec<u32> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() { ev.push(entries[i]) }
+    let pal = GpPaletteData { flags, entries: move ev }
+    let ex = st.bmp_extra.remove(image_h) ?? BitmapExtra { format_raw: bmp.format.to_raw(), has_ext_format: false }
+    ex.palette = .Some(move pal)
+    if ex.has_ext_format && ex.ext_scan0 == 0 {
+        bmp.pixels = build_argb_from_raw(ex.format_raw, bmp.width, bmp.height, ex.raw_bytes.view_of(), ex.raw_stride, clone_opt_palette(ex.palette))
+    }
+    st.bmp_extra.insert(image_h, move ex)
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+/// Read the color palette `(flags, entries)` of a live `GpBitmap`.
+pub fn GdiplusState.get_image_palette(st: GdiplusState, image_h: u64) -> Option<(u32, Vec<u32>)> {
+    if resolve_slot(st, image_h, .Bitmap).is_none() { return .None }
+    match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => match ex.palette {
+            .Some(p) => .Some((p.flags, p.entries.clone()))
+            .None => .Some((0u32, Vec.new()))
+        }
+        .None => .Some((0u32, Vec.new()))
+    }
+}
+
+/// Read a tightly packed straight-BGRA snapshot of `[x, x+w) x [y, y+h)`.
+pub fn GdiplusState.read_bitmap_argb_rect(
+    mut st: GdiplusState,
+    image_h: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let (idx, bmp) = take_bitmap(mut st, image_h)?
+    if x.to_u64() + w.to_u64() > bmp.width.to_u64() || y.to_u64() + h.to_u64() > bmp.height.to_u64() {
+        put_bitmap(mut st, idx, move bmp)
+        return .None
+    }
+    if st.bmp_extra.get_view(image_h) is .Some(ex) && ex.has_ext_format && ex.ext_scan0 != 0 {
+        ext_sync_bmp_shadow(ex, mut bmp)
+    }
+    let out = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    for ry in 0u32..h {
+        for rx in 0u32..w {
+            let (a, r, g, b) = unpack_argb(bmp_get_pixel_argb(bmp, x + rx, y + ry))
+            let o = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+            out[o] = b; out[o + 1u64] = g; out[o + 2u64] = r; out[o + 3u64] = a
+        }
+    }
+    put_bitmap(mut st, idx, move bmp)
+    .Some(move out)
+}
+
+/// Write a tightly packed straight-BGRA rect `[x, x+w) x [y, y+h)` into a `GpBitmap`.
+pub fn GdiplusState.write_bitmap_argb_rect(
+    mut st: GdiplusState,
+    image_h: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bgra: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if bgra.len() < w.to_u64() * h.to_u64() * 4u64 { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    if x.to_u64() + w.to_u64() > bmp.width.to_u64() || y.to_u64() + h.to_u64() > bmp.height.to_u64() {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_INVALID_PARAMETER
+    }
+    let has_ext = match st.bmp_extra.get_view(image_h) {
+        .Some(ex) => ex.has_ext_format
+        .None => false
+    }
+    if has_ext {
+        let .Some(ex) = st.bmp_extra.remove(image_h) else {
+            put_bitmap(mut st, idx, move bmp)
+            return GP_INVALID_PARAMETER
+        }
+        for ry in 0u32..h {
+            for rx in 0u32..w {
+                let o = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+                let c = pack_argb(bgra[o + 3u64], bgra[o + 2u64], bgra[o + 1u64], bgra[o])
+                let s = ext_set_pixel_argb(mut ex, x + rx, y + ry, c)
+                if s != GP_OK {
+                    st.bmp_extra.insert(image_h, move ex)
+                    put_bitmap(mut st, idx, move bmp)
+                    return s
+                }
+            }
+        }
+        ext_sync_bmp_shadow(ex, mut bmp)
+        st.bmp_extra.insert(image_h, move ex)
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OK
+    }
+    for ry in 0u32..h {
+        for rx in 0u32..w {
+            let o = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+            let c = pack_argb(bgra[o + 3u64], bgra[o + 2u64], bgra[o + 1u64], bgra[o])
+            bmp_set_pixel_argb(mut bmp, x + rx, y + ry, c)
+        }
+    }
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}
+
+/// Replace the native pixel format & owned raw bytes of a live `GpBitmap` (e.g.
+/// for `GdipBitmapConvertFormat`), detaching any prior guest `scan0` alias.
+pub fn GdiplusState.set_bitmap_extra_format(
+    mut st: GdiplusState,
+    image_h: u64,
+    format_raw: i32,
+    raw_stride: u32,
+    move raw_bytes: Vec<u8>,
+    pal_flags: u32,
+    pal_entries: [u32],
+) -> u32 {
+    if !require_init(st) { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !pf_is_known(format_raw) { return GP_INVALID_PARAMETER }
+    let .Some((idx, bmp)) = take_bitmap(mut st, image_h) else { return GP_INVALID_PARAMETER }
+    if bmp.active_lock.is_some() || ext_is_locked(st, image_h) {
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OBJECT_BUSY
+    }
+    let ex = st.bmp_extra.remove(image_h) ?? BitmapExtra { format_raw, has_ext_format: false }
+    if SupportedPixelFormat.from_raw(format_raw) is .Some(bf) {
+        bmp.format = bf
+        ex.format_raw = format_raw
+        ex.has_ext_format = false
+        ex.ext_scan0 = 0u64
+        ex.ext_stride = 0i32
+        ex.raw_bytes = Vec.new()
+        ex.raw_stride = 0u32
+        ex.palette = .None
+        if !ex.frames.is_empty() || !ex.ico_entries.is_empty() || ex.frame_dim != FRAME_DIMENSION_PAGE {
+            st.bmp_extra.insert(image_h, move ex)
+        }
+        put_bitmap(mut st, idx, move bmp)
+        return GP_OK
+    }
+    let pal: Option<GpPaletteData> = if pf_is_indexed(format_raw) {
+        let ev: Vec<u32> = Vec.with_capacity(pal_entries.len())
+        for i in 0u64..pal_entries.len() { ev.push(pal_entries[i]) }
+        .Some(if ev.is_empty() { default_palette_for(format_raw) } else { GpPaletteData { flags: pal_flags, entries: move ev } })
+    } else {
+        .None
+    }
+    bmp.format = .Argb32
+    bmp.pixels = build_argb_from_raw(format_raw, bmp.width, bmp.height, raw_bytes.view_of(), raw_stride, clone_opt_palette(pal))
+    ex.format_raw = format_raw
+    ex.has_ext_format = true
+    ex.ext_scan0 = 0u64
+    ex.ext_stride = 0i32
+    ex.raw_bytes = move raw_bytes
+    ex.raw_stride = raw_stride
+    ex.palette = move pal
+    st.bmp_extra.insert(image_h, move ex)
+    put_bitmap(mut st, idx, move bmp)
+    GP_OK
+}

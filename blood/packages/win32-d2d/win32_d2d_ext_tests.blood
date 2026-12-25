@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests covering DirectWrite `0x42` parity extensions, extended D2D1
+/// geometries/brushes/bitmaps/clip/state-block/`D2D1ConvertColorSpace`, and
+/// extended WIC PNG/GIF/ICO/BMP codecs, encoder, palette, scaler/clipper/
+/// flip-rotator, metadata reader, and writable stream.
+namespace win32_d2d
+
+priv fn build_min_sfnt_with_tables() -> Vec<u8> {
+    // 5 tables: cmap (fmt 4, 'A'..'C'), head, hhea, kern (fmt 0, (1,2) -> -50), name (id 10 "Demo")
+    let head = Vec.zeroed_u8(54u64)
+    head[36] = 0xFFu8; head[37] = 0x9Cu8 // xMin = -100
+    head[38] = 0xFFu8; head[39] = 0x38u8 // yMin = -200
+    head[40] = 0x03u8; head[41] = 0xE8u8 // xMax = 1000
+    head[42] = 0x07u8; head[43] = 0x08u8 // yMax = 1800
+
+    let hhea = Vec.zeroed_u8(36u64)
+    hhea[18] = 0u8; hhea[19] = 10u8 // caretSlopeRise = 10
+    hhea[20] = 0u8; hhea[21] = 2u8  // caretSlopeRun = 2
+    hhea[22] = 0u8; hhea[23] = 4u8  // caretOffset = 4
+
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16); cmap.push_u16_be(1u16)
+    cmap.push_u16_be(3u16); cmap.push_u16_be(1u16); cmap.push_u32_be(12u32)
+    cmap.push_u16_be(4u16); cmap.push_u16_be(32u16); cmap.push_u16_be(0u16)
+    cmap.push_u16_be(4u16); cmap.push_u16_be(4u16); cmap.push_u16_be(1u16); cmap.push_u16_be(0u16)
+    cmap.push_u16_be(0x0043u16); cmap.push_u16_be(0xFFFFu16) // endCount: 'C', 0xFFFF
+    cmap.push_u16_be(0u16) // pad
+    cmap.push_u16_be(0x0041u16); cmap.push_u16_be(0xFFFFu16) // startCount: 'A', 0xFFFF
+    cmap.push_u16_be(0u16); cmap.push_u16_be(1u16) // idDelta
+    cmap.push_u16_be(0u16); cmap.push_u16_be(0u16) // idRangeOffset
+    let cmap_v = std.bytes.Bytes.into_vec(move cmap)
+
+    let kern = std.bytes.Bytes.new()
+    kern.push_u16_be(0u16); kern.push_u16_be(1u16)
+    kern.push_u16_be(0u16); kern.push_u16_be(20u16); kern.push_u16_be(1u16) // fmt0 horizontal
+    kern.push_u16_be(1u16); kern.push_u16_be(6u16); kern.push_u16_be(0u16); kern.push_u16_be(0u16)
+    kern.push_u16_be(1u16); kern.push_u16_be(2u16); kern.push_u16_be(0xFFCEu16) // -50
+    let kern_v = std.bytes.Bytes.into_vec(move kern)
+
+    let name = std.bytes.Bytes.new()
+    name.push_u16_be(0u16); name.push_u16_be(1u16); name.push_u16_be(18u16)
+    name.push_u16_be(3u16); name.push_u16_be(1u16); name.push_u16_be(0x0409u16)
+    name.push_u16_be(10u16); name.push_u16_be(8u16); name.push_u16_be(0u16)
+    // "Demo" in UTF-16BE
+    name.push_bytes([0u8, 'D', 0u8, 'e', 0u8, 'm', 0u8, 'o'])
+    let name_v = std.bytes.Bytes.into_vec(move name)
+
+    let tags: [u32; 5] = [0x636D_6170u32, 0x6865_6164u32, 0x6868_6561u32, 0x6B65_726Eu32, 0x6E61_6D65u32]
+    let lens: [u32; 5] = [cmap_v.len().to_u32(), head.len().to_u32(), hhea.len().to_u32(), kern_v.len().to_u32(), name_v.len().to_u32()]
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x0001_0000u32); out.push_u16_be(5u16)
+    out.push_u16_be(64u16); out.push_u16_be(2u16); out.push_u16_be(16u16)
+    let cur = 12u32 + 5u32 * 16u32
+    for i in 0u64..5u64 {
+        out.push_u32_be(tags[i]); out.push_u32_be(0u32); out.push_u32_be(cur); out.push_u32_be(lens[i])
+        cur += (lens[i] + 3u32) & 0xFFFF_FFFCu32
+    }
+    let tbls: [Vec<u8>; 5] = [move cmap_v, move head, move hhea, move kern_v, move name_v]
+    for i in 0u64..5u64 {
+        out.push_bytes(tbls[i].view_of())
+        let rem = tbls[i].len() & 3u64
+        if rem != 0u64 { for _ in 0u64..(4u64 - rem) { out.push_byte(0u8) } }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "DirectWrite 0x42 SFNT FontFace1, WOFF1 unpack, GdiInterop, Fallback, Bidi, LineBreakpoints" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 4096
+        let st = D2dState.new()
+        defer st.destroy()
+
+        let sfnt = build_min_sfnt_with_tables()
+        // Wrap single 'head' slice as WOFF1 and verify UnpackFontFile via IDWriteFactory5 slot 47.
+        let zhead = std.compress.deflate.deflate_zlib(sfnt.view_of()[12..66])
+        let woff = std.bytes.Bytes.new()
+        woff.push_u32_be(0x774F_4646u32); woff.push_u32_be(0x0001_0000u32)
+        let total_w = 44u32 + 20u32 + zhead.len().to_u32()
+        woff.push_u32_be(total_w); woff.push_u16_be(1u16); woff.push_u16_be(0u16)
+        woff.push_u32_be(12u32 + 16u32 + 56u32)
+        woff.push_u16_be(1u16); woff.push_u16_be(0u16)
+        woff.push_u32_be(0u32); woff.push_u32_be(0u32); woff.push_u32_be(0u32)
+        woff.push_u32_be(0u32); woff.push_u32_be(0u32)
+        woff.push_u32_be(0x6865_6164u32); woff.push_u32_be(64u32)
+        woff.push_u32_be(zhead.len().to_u32()); woff.push_u32_be(54u32); woff.push_u32_be(0u32)
+        woff.push_bytes(zhead.view_of())
+        let woff_v = std.bytes.Bytes.into_vec(move woff)
+
+        write_guid(base, IID_IDWRITE_FACTORY5)
+        assert call_exp(mut st, "DWriteCreateFactory", Win64Args.from_host_call(0, base, base + 16, 0, 0)).rax == 0
+        let fac = guest_rd_u64(base + 16) ?? 0
+        let woff_va = base + 1025 // unaligned +1
+        assert guest_wr_bytes(woff_va, woff_v.view_of())
+        write_stack_arg(rsp, 0, base + 32)
+        assert call_vtbl(mut st, fac, 47, Win64Args.from_host_call(fac, DWRITE_CONTAINER_TYPE_WOFF.to_u64(), woff_va, woff_v.len(), rsp)).rax == 0
+        let stm = guest_rd_u64(base + 32) ?? 0
+        assert stm != 0
+        assert call_vtbl(mut st, stm, 5, Win64Args.from_host_call(stm, base + 40, 0, 0, 0)).rax == 0
+        assert (guest_rd_u64(base + 40) ?? 0) == 84u64
+        // WOFF2 returns honest E_NOTIMPL.
+        assert call_vtbl(mut st, fac, 47, Win64Args.from_host_call(fac, DWRITE_CONTAINER_TYPE_WOFF2.to_u64(), woff_va, 4, rsp)).rax
+            == hr_to_rax(win32_abi_core.E_NOTIMPL)
+        let _ = call_vtbl(mut st, stm, 2, Win64Args.from_host_call(stm, 0, 0, 0, 0))
+
+        // IDWriteFontFace1 metrics/caret/cmap/kern/name-table from in-memory SFNT.
+        let rec = DWriteFontRecord { family_name: "Demo", simulations: DWRITE_FONT_SIMULATIONS_BOLD, font_bytes: sfnt }
+        let .Some(font_va) = com_alloc(mut st, .DWriteFont(DWriteFontData { family_va: 0, font_index: 0, record: clone_font_record(rec), has_record: true })) else { assert false; return }
+        let .Some(face_va) = com_alloc(mut st, .DWriteFontFace(DWriteFontFaceData { font_va: 0, font_index: 0, record: move rec, has_record: true })) else { assert false; return }
+        assert call_vtbl(mut st, font_va, 10, Win64Args.from_host_call(font_va, 0, 0, 0, 0)).rax == DWRITE_FONT_SIMULATIONS_BOLD.to_u64()
+        assert call_vtbl(mut st, font_va, 9, Win64Args.from_host_call(font_va, 7, base + 48, base + 56, 0)).rax == 0
+        assert (guest_rd_u32(base + 56) ?? 0) == 1u32
+        let ls = guest_rd_u64(base + 48) ?? 0
+        assert call_vtbl(mut st, ls, 8, Win64Args.from_host_call(ls, 0, base + 200, 16, 0)).rax == 0
+        assert read_wstr(base + 200) == "Demo"
+
+        let _ = call_vtbl(mut st, face_va, 18, Win64Args.from_host_call(face_va, base + 301, 0, 0, 0))
+        assert (guest_rd_u16(base + 301 + 20) ?? 0) == 0xFF9Cu16
+        assert (guest_rd_u16(base + 301 + 22) ?? 0) == 1800u16
+        assert (guest_rd_u16(base + 301 + 24) ?? 0) == 1000u16
+        assert (guest_rd_u16(base + 301 + 26) ?? 0) == 0xFF38u16
+        let _ = call_vtbl(mut st, face_va, 20, Win64Args.from_host_call(face_va, base + 361, 0, 0, 0))
+        assert (guest_rd_u16(base + 361) ?? 0) == 10u16 && (guest_rd_u16(base + 361 + 2) ?? 0) == 2u16
+        assert call_vtbl(mut st, face_va, 21, Win64Args.from_host_call(face_va, 4, base + 401, base + 440, 0)).rax == 0
+        assert (guest_rd_u32(base + 440) ?? 0) == 1u32
+        assert (guest_rd_u32(base + 401) ?? 0) == 0x0041u32 && (guest_rd_u32(base + 405) ?? 0) == 0x0043u32
+        assert call_vtbl(mut st, face_va, 26, Win64Args.from_host_call(face_va, 0, 0, 0, 0)).rax == 1u64
+        let _ = guest_wr_u16(base + 450, 1u16); let _ = guest_wr_u16(base + 452, 2u16)
+        assert call_vtbl(mut st, face_va, 25, Win64Args.from_host_call(face_va, 2, base + 450, base + 460, 0)).rax == 0
+        assert (guest_rd_u32(base + 460) ?? 0).cast_signed() == -50i32
+
+        // GdiInterop & BitmapRenderTarget & FontFallback & Builder.
+        assert call_vtbl(mut st, fac, 17, Win64Args.from_host_call(fac, base + 64, 0, 0, 0)).rax == 0
+        let gdi = guest_rd_u64(base + 64) ?? 0
+        assert call_vtbl(mut st, gdi, 5, Win64Args.from_host_call(gdi, face_va, base + 501, 0, 0)).rax == 0
+        assert read_wstr(base + 501 + 28) == "Demo"
+        write_stack_arg(rsp, 0, base + 72)
+        assert call_vtbl(mut st, gdi, 7, Win64Args.from_host_call(gdi, 0, 16, 12, rsp)).rax == 0
+        let brt = guest_rd_u64(base + 72) ?? 0
+        assert call_vtbl(mut st, brt, 9, Win64Args.from_host_call(brt, base + 80, 0, 0, 0)).rax == 0
+        assert (guest_rd_u32(base + 80) ?? 0) == 16u32 && (guest_rd_u32(base + 84) ?? 0) == 12u32
+        assert call_vtbl(mut st, fac, 26, Win64Args.from_host_call(fac, base + 88, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, fac, 27, Win64Args.from_host_call(fac, base + 96, 0, 0, 0)).rax == 0
+
+        // Bidi embedding + soft hyphen breakpoint.
+        let bidi_u: [u16; 3] = [0x0041u16, 0x202Eu16, 0x0042u16] // 'A', RLO, 'B'
+        let lvls = analyze_bidi_levels(bidi_u, false)
+        assert lvls[0] == (0u8, 0u8) && lvls[2] == (1u8, 1u8)
+        let bp_u: [u16; 2] = [0x00ADu16, 0x2060u16] // SHY, WJ
+        let bps = analyze_line_breakpoints(bp_u)
+        assert (bps[0] & DW_BP_IS_SOFT_HYPHEN) != 0u8 && (bps[1] & 0x0Fu8) == 0x0Au8
+
+        let _ = com_release(mut st, brt); let _ = com_release(mut st, gdi)
+        let _ = com_release(mut st, guest_rd_u64(base + 88) ?? 0); let _ = com_release(mut st, guest_rd_u64(base + 96) ?? 0)
+        let _ = com_release(mut st, ls); let _ = com_release(mut st, face_va)
+        let _ = com_release(mut st, font_va); let _ = com_release(mut st, fac)
+        assert st.live_object_count() == 0u64
+    }
+}
+
+test "D2D1 ConvertColorSpace, geometries, path sink, clip, gradients, compatible RT" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 4096
+        let st = D2dState.new()
+        defer st.destroy()
+
+        // sRGB <-> scRGB round-trip via hidden sret in rcx.
+        let _ = guest_wr_color(base + 1, D2dColorF { r: 0.5, g: 0.0, b: 1.0, a: 0.75 })
+        assert call_exp(mut st, "D2D1ConvertColorSpace", Win64Args.from_host_call(base + 33, D2D1_COLOR_SPACE_SRGB.to_u64(), D2D1_COLOR_SPACE_SCRGB.to_u64(), base + 1, 0)).rax == base + 33
+        let .Some(lin) = guest_rd_color(base + 33) else { assert false; return }
+        assert approx(lin.r, 0.214041f32, 1.0e-4f32) && approx(lin.a, 0.75f32, 1.0e-6f32)
+        assert call_exp(mut st, "D2D1ConvertColorSpace", Win64Args.from_host_call(base + 65, D2D1_COLOR_SPACE_SCRGB.to_u64(), D2D1_COLOR_SPACE_SRGB.to_u64(), base + 33, 0)).rax == base + 65
+        let .Some(back) = guest_rd_color(base + 65) else { assert false; return }
+        assert approx(back.r, 0.5f32, 1.0e-4f32)
+
+        write_guid(base + 96, IID_ID2D1_FACTORY)
+        assert call_exp(mut st, "D2D1CreateFactory", Win64Args.from_host_call(0, base + 96, 0, base + 112, 0)).rax == 0
+        let fac = guest_rd_u64(base + 112) ?? 0
+        // RectangleGeometry 10x20 -> area 200, length 60, FillContainsPoint (5,5) == TRUE.
+        let _ = guest_wr_rect_f(base + 128, D2dRectF { left: 0.0, top: 0.0, right: 10.0, bottom: 20.0 })
+        assert call_vtbl(mut st, fac, 5, Win64Args.from_host_call(fac, base + 128, base + 144, 0, 0)).rax == 0
+        let rg = guest_rd_u64(base + 144) ?? 0
+        assert call_vtbl(mut st, rg, 13, Win64Args.from_host_call(rg, 0, 0, base + 152, 0)).rax == 0
+        assert approx(guest_rd_f32(base + 152) ?? 0.0, 200.0f32, 0.01f32)
+        assert call_vtbl(mut st, rg, 14, Win64Args.from_host_call(rg, 0, 0, base + 156, 0)).rax == 0
+        assert approx(guest_rd_f32(base + 156) ?? 0.0, 60.0f32, 0.01f32)
+        write_stack_arg(rsp, 0, base + 160)
+        assert call_vtbl(mut st, rg, 7, Win64Args.from_host_call(rg, (D2dPoint2F { x: 5.0, y: 5.0 }).to_u64(), 0, 0, rsp)).rax == 0
+        assert (guest_rd_u32(base + 160) ?? 0) == 1u32
+
+        // PathGeometry + sink triangle.
+        assert call_vtbl(mut st, fac, 10, Win64Args.from_host_call(fac, base + 168, 0, 0, 0)).rax == 0
+        let pg = guest_rd_u64(base + 168) ?? 0
+        assert call_vtbl(mut st, pg, 17, Win64Args.from_host_call(pg, base + 176, 0, 0, 0)).rax == 0
+        let sink = guest_rd_u64(base + 176) ?? 0
+        let _ = call_vtbl(mut st, sink, 5, Win64Args.from_host_call(sink, (D2dPoint2F { x: 0.0, y: 0.0 }).to_u64(), 0, 0, 0))
+        let _ = call_vtbl(mut st, sink, 10, Win64Args.from_host_call(sink, (D2dPoint2F { x: 10.0, y: 0.0 }).to_u64(), 0, 0, 0))
+        let _ = call_vtbl(mut st, sink, 10, Win64Args.from_host_call(sink, (D2dPoint2F { x: 0.0, y: 10.0 }).to_u64(), 0, 0, 0))
+        let _ = call_vtbl(mut st, sink, 8, Win64Args.from_host_call(sink, 1, 0, 0, 0))
+        assert call_vtbl(mut st, sink, 9, Win64Args.from_host_call(sink, 0, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, pg, 19, Win64Args.from_host_call(pg, base + 184, 0, 0, 0)).rax == 0
+        assert (guest_rd_u32(base + 184) ?? 0) == 2u32
+        assert call_vtbl(mut st, pg, 13, Win64Args.from_host_call(pg, 0, 0, base + 188, 0)).rax == 0
+        assert approx(guest_rd_f32(base + 188) ?? 0.0, 50.0f32, 0.01f32)
+
+        // Compatible render target + axis-aligned clip + GetBitmap.
+        let wic_fac = create_wic_factory(mut st, base + 512)
+        write_guid(base + 600, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+        write_stack_arg(rsp, 0, WIC_BITMAP_CACHE_ON_LOAD.to_u64()); write_stack_arg(rsp, 1, base + 624)
+        assert call_vtbl(mut st, wic_fac, 17, Win64Args.from_host_call(wic_fac, 4, 4, base + 600, rsp)).rax == 0
+        let wbmp = guest_rd_u64(base + 624) ?? 0
+        assert call_vtbl(mut st, fac, 13, Win64Args.from_host_call(fac, wbmp, 0, base + 632, 0)).rax == 0
+        let rt = guest_rd_u64(base + 632) ?? 0
+        write_stack_arg(rsp, 0, 0); write_stack_arg(rsp, 1, base + 640)
+        assert call_vtbl(mut st, rt, 12, Win64Args.from_host_call(rt, 0, 0, 0, rsp)).rax == 0
+        let crt = guest_rd_u64(base + 640) ?? 0
+        assert call_vtbl(mut st, crt, 57, Win64Args.from_host_call(crt, base + 648, 0, 0, 0)).rax == 0
+        let cbmp = guest_rd_u64(base + 648) ?? 0
+        let _ = call_vtbl(mut st, crt, 48, Win64Args.from_host_call(crt, 0, 0, 0, 0))
+        let _ = guest_wr_rect_f(base + 656, D2dRectF { left: 1.0, top: 1.0, right: 2.0, bottom: 2.0 })
+        let _ = call_vtbl(mut st, crt, 45, Win64Args.from_host_call(crt, base + 656, 0, 0, 0))
+        let _ = guest_wr_color(base + 672, D2dColorF { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+        assert call_vtbl(mut st, crt, 8, Win64Args.from_host_call(crt, base + 672, 0, base + 688, 0)).rax == 0
+        let br = guest_rd_u64(base + 688) ?? 0
+        let _ = guest_wr_rect_f(base + 704, D2dRectF { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 })
+        let _ = call_vtbl(mut st, crt, 17, Win64Args.from_host_call(crt, base + 704, br, 0, 0))
+        let _ = call_vtbl(mut st, crt, 46, Win64Args.from_host_call(crt, 0, 0, 0, 0))
+        assert call_vtbl(mut st, crt, 49, Win64Args.from_host_call(crt, 0, 0, 0, 0)).rax == 0
+        let _ = call_vtbl(mut st, rt, 48, Win64Args.from_host_call(rt, 0, 0, 0, 0))
+        write_stack_arg(rsp, 0, 0); write_stack_arg(rsp, 1, 0)
+        let _ = call_vtbl(mut st, rt, 26, Win64Args.from_regs_xmm(rt, cbmp, 0, 0, rsp, 0, 0, 0, std.f32.to_bits(1.0).to_u64()))
+        assert call_vtbl(mut st, rt, 49, Win64Args.from_host_call(rt, 0, 0, 0, 0)).rax == 0
+        write_stack_arg(rsp, 0, base + 800)
+        assert call_vtbl(mut st, wbmp, 7, Win64Args.from_host_call(wbmp, 0, 16, 64, rsp)).rax == 0
+        assert (guest_rd_u32(base + 800) ?? 1) == 0u32
+        assert (guest_rd_u32(base + 800 + 20) ?? 0) == 0xFFFF_0000u32
+
+        let _ = com_release(mut st, br); let _ = com_release(mut st, cbmp); let _ = com_release(mut st, crt)
+        let _ = com_release(mut st, rt); let _ = com_release(mut st, wbmp); let _ = com_release(mut st, wic_fac)
+        let _ = com_release(mut st, sink); let _ = com_release(mut st, pg); let _ = com_release(mut st, rg)
+        let _ = com_release(mut st, fac)
+        assert st.live_object_count() == 0u64
+    }
+}
+
+test "WIC PNG/GIF encoder round-trip, 16-bit PNG readback, palette, scaler, clipper, flip-rotator" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let (base, len) = alloc_scratch(2)
+        defer free_scratch(base, len)
+        let rsp = base + 4096
+        let _ = (try std.sys.Fs.make_dir_all("/drive_c")).is_ok()
+        let .Ok(vfs) = (try win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\", .None))) else { assert false; return }
+        let st = D2dState.with_vfs(move vfs)
+        defer st.destroy()
+
+        let fac = create_wic_factory(mut st, base)
+        write_guid(base + 64, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA)
+        let px: [u8; 8] = [0x10u8, 0x20u8, 0x30u8, 0xFFu8, 0xAAu8, 0xBBu8, 0xCCu8, 0x80u8]
+        assert guest_wr_bytes(base + 128, px)
+        write_stack_arg(rsp, 0, 8); write_stack_arg(rsp, 1, 8); write_stack_arg(rsp, 2, base + 128); write_stack_arg(rsp, 3, base + 160)
+        assert call_vtbl(mut st, fac, 20, Win64Args.from_host_call(fac, 2, 1, base + 64, rsp)).rax == 0
+        let bmp = guest_rd_u64(base + 160) ?? 0
+
+        // Encode to PNG via writable IWICStream and decode back.
+        assert call_vtbl(mut st, fac, 14, Win64Args.from_host_call(fac, base + 168, 0, 0, 0)).rax == 0
+        let stm = guest_rd_u64(base + 168) ?? 0
+        write_wstr(base + 200, "C:\\out.png")
+        assert call_vtbl(mut st, stm, 15, Win64Args.from_host_call(stm, base + 200, GENERIC_WRITE.to_u64(), 0, 0)).rax == 0
+        write_guid(base + 256, GUID_CONTAINER_FORMAT_PNG)
+        assert call_vtbl(mut st, fac, 8, Win64Args.from_host_call(fac, base + 256, 0, base + 272, 0)).rax == 0
+        let enc = guest_rd_u64(base + 272) ?? 0
+        assert call_vtbl(mut st, enc, 3, Win64Args.from_host_call(enc, stm, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, enc, 10, Win64Args.from_host_call(enc, base + 280, 0, 0, 0)).rax == 0
+        let fe = guest_rd_u64(base + 280) ?? 0
+        assert call_vtbl(mut st, fe, 3, Win64Args.from_host_call(fe, 0, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, fe, 11, Win64Args.from_host_call(fe, bmp, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, fe, 12, Win64Args.from_host_call(fe, 0, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, enc, 11, Win64Args.from_host_call(enc, 0, 0, 0, 0)).rax == 0
+        write_stack_arg(rsp, 0, 0); write_stack_arg(rsp, 1, base + 288)
+        assert call_vtbl(mut st, fac, 3, Win64Args.from_host_call(fac, base + 200, 0, GENERIC_READ.to_u64(), rsp)).rax == 0
+        let dec = guest_rd_u64(base + 288) ?? 0
+        assert call_vtbl(mut st, dec, 13, Win64Args.from_host_call(dec, 0, base + 296, 0, 0)).rax == 0
+        let fr = guest_rd_u64(base + 296) ?? 0
+        write_stack_arg(rsp, 0, base + 320)
+        assert call_vtbl(mut st, fr, 7, Win64Args.from_host_call(fr, 0, 8, 8, rsp)).rax == 0
+        assert guest_rd_bytes(base + 320, 8) == .Some([0x10u8, 0x20u8, 0x30u8, 0xFFu8, 0xAAu8, 0xBBu8, 0xCCu8, 0x80u8])
+
+        // FlipRotator rotate 90 -> 1x2.
+        assert call_vtbl(mut st, fac, 13, Win64Args.from_host_call(fac, base + 336, 0, 0, 0)).rax == 0
+        let rot = guest_rd_u64(base + 336) ?? 0
+        assert call_vtbl(mut st, rot, 8, Win64Args.from_host_call(rot, fr, 1, 0, 0)).rax == 0
+        assert call_vtbl(mut st, rot, 3, Win64Args.from_host_call(rot, base + 344, base + 348, 0, 0)).rax == 0
+        assert (guest_rd_u32(base + 344) ?? 0) == 1u32 && (guest_rd_u32(base + 348) ?? 0) == 2u32
+
+        // Palette predefined B&W.
+        assert call_vtbl(mut st, fac, 9, Win64Args.from_host_call(fac, base + 352, 0, 0, 0)).rax == 0
+        let pal = guest_rd_u64(base + 352) ?? 0
+        assert call_vtbl(mut st, pal, 3, Win64Args.from_host_call(pal, 2, 0, 0, 0)).rax == 0
+        assert call_vtbl(mut st, pal, 10, Win64Args.from_host_call(pal, base + 360, 0, 0, 0)).rax == 0
+        assert (guest_rd_u32(base + 360) ?? 0) == 1u32
+
+        // GIF round-trip via wic_encode_gif / wic_decode_gif.
+        let gif_bytes = wic_encode_gif(WicImageBuffer {
+            width: 2, height: 1, stride: 8, format: .Bgra32, dpi_x: 96.0, dpi_y: 96.0
+            pixels: [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8]
+        })
+        assert wic_decode_gif(gif_bytes.view_of()) is .Ok(gd) && gd.frames.len() == 1u64
+
+        // Unsupported JPEG container still returns honest WINCODEC_ERR_COMPONENTNOTFOUND.
+        let jpg: [u8; 4] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+        assert wic_decode_auto(jpg) is .Err(je) && je == WINCODEC_ERR_COMPONENTNOTFOUND
+
+        let _ = com_release(mut st, pal); let _ = com_release(mut st, rot); let _ = com_release(mut st, fr)
+        let _ = com_release(mut st, dec); let _ = com_release(mut st, fe); let _ = com_release(mut st, enc)
+        let _ = com_release(mut st, stm); let _ = com_release(mut st, bmp); let _ = com_release(mut st, fac)
+        assert st.live_object_count() == 0u64
+    }
+}

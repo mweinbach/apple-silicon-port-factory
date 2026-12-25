@@ -486,27 +486,27 @@ test "bitmap drawing, LockBits round-trip, RotateFlip, clone, and overflow guard
         assert call_exp(mut st, "GdipBitmapGetPixel", Win64Args.from_host_call(bmp, 2, 2, px_va, 0)).rax == 0
         assert port_guest_mem.GuestMemSys.rd_u32(px_va) != 0xFF55_6677
 
-        // Encoders (0) and Decoders (1 honest BMP entry).
+        // Encoders (4 real: BMP, GIF, TIFF, PNG) and Decoders (8 built-in).
         assert call_exp(mut st, "GdipGetImageEncodersSize", Win64Args.from_host_call(base + 305, base + 309, 0, 0, 0)).rax == 0
-        assert port_guest_mem.GuestMemSys.rd_u32(base + 305) == 0
-        assert port_guest_mem.GuestMemSys.rd_u32(base + 309) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(base + 305) == 4
+        assert port_guest_mem.GuestMemSys.rd_u32(base + 309) >= (IMAGE_CODEC_INFO_SIZE * 4).to_u32()
         assert call_exp(mut st, "GdipGetImageDecodersSize", Win64Args.from_host_call(base + 313, base + 317, 0, 0, 0)).rax == 0
         let ndec = port_guest_mem.GuestMemSys.rd_u32(base + 313)
         let dsz = port_guest_mem.GuestMemSys.rd_u32(base + 317)
-        assert ndec == 1 && dsz >= IMAGE_CODEC_INFO_SIZE.to_u32()
+        assert ndec == 8 && dsz >= (IMAGE_CODEC_INFO_SIZE * 8).to_u32()
         let dec_buf = base + 1025 // +1 unaligned
-        assert call_exp(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(1, (dsz - 1).to_u64(), dec_buf, 0, 0)).rax
+        assert call_exp(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(8, (dsz - 1).to_u64(), dec_buf, 0, 0)).rax
             == GP_INSUFFICIENT_BUFFER.to_u64()
-        assert call_exp(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(1, dsz.to_u64(), dec_buf, 0, 0)).rax == 0
+        assert call_exp(mut st, "GdipGetImageDecoders", Win64Args.from_host_call(8, dsz.to_u64(), dec_buf, 0, 0)).rax == 0
         assert rd_guid(dec_buf) == .Some(CLSID_BMP_CODEC)
         assert rd_guid(dec_buf + 16) == .Some(IMAGE_FORMAT_BMP)
         assert read_wstr(port_guest_mem.GuestMemSys.rd_u64(dec_buf + 64)) == "image/bmp"
 
-        // Stream & Save return honest NotImplemented.
+        // Stream without hook returns NotImplemented; Save without VFS returns FileNotFound.
         assert call_exp(mut st, "GdipCreateBitmapFromStream", Win64Args.from_host_call(0x1000, base + 330, 0, 0, 0)).rax
             == GP_NOT_IMPLEMENTED.to_u64()
         assert call_exp(mut st, "GdipSaveImageToFile", Win64Args.from_host_call(bmp, base + 340, base + 360, 0, 0)).rax
-            == GP_NOT_IMPLEMENTED.to_u64()
+            == GP_FILE_NOT_FOUND.to_u64()
 
         // Disposing while locked frees the heap buffer cleanly; stale & cross-kind rejected.
         write_stack_arg(rsp, 0, lock_va)
@@ -775,7 +775,7 @@ test "matrix multiply, invert, rotate, path, and synthetic Sans font metrics" {
         write_stack_arg(rsp, 0, 10)
         write_stack_arg(rsp, 1, COMBINE_MODE_EXCLUDE.to_u64())
         assert call_exp(mut st, "GdipSetClipRectI", Win64Args.from_host_call(g, 0, 0, 10, rsp)).rax
-            == GP_NOT_IMPLEMENTED.to_u64()
+            == GP_OK.to_u64()
 
         // GdipCreateFontFamilyFromName rejects empty name, resolves others to synthetic "Sans".
         write_wstr(base + 449, "")
@@ -872,19 +872,33 @@ test "dcomp, dxva2, and ddraw return honest responses and tagged monitor handles
         assert call_exp(mut st, "DestroyPhysicalMonitors", Win64Args.from_host_call(1, pm_va, 0, 0, 0)).rax == 1
         assert call_exp(mut st, "DestroyPhysicalMonitors", Win64Args.from_host_call(1, pm_va, 0, 0, 0)).rax == 0
 
-        // ddraw: zeroes *lplpDD and returns DDERR_UNSUPPORTED.
+        // ddraw: creates minimal COM objects (released via vtable slot 2); rejects null IID / out-ptr.
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xBEEF)
         assert call_exp(mut st, "DirectDrawCreate", Win64Args.from_host_call(0, out_va, 0, 0, 0)).rax
-            == hr_to_rax(DDERR_UNSUPPORTED)
-        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+            == hr_to_rax(DD_OK)
+        let dd1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert dd1 != 0
+        let dd1_rel = port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(dd1) + 16)
+        assert dispatch_gdiplus(mut st, dd1_rel, Win64Args.from_host_call(dd1, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xBEEF)
         assert call_exp(mut st, "DirectDrawCreateEx", Win64Args.from_host_call(0, out_va, 0, 0, 0)).rax
-            == hr_to_rax(DDERR_UNSUPPORTED)
+            == hr_to_rax(DDERR_INVALIDPARAMS)
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+        let iid_va = base + 500
+        assert guest_wr_guid(iid_va, DD_IID_IDIRECTDRAW7)
+        assert call_exp(mut st, "DirectDrawCreateEx", Win64Args.from_host_call(0, out_va, iid_va, 0, 0)).rax
+            == hr_to_rax(DD_OK)
+        let dd2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert dd2 != 0
+        let dd2_rel = port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(dd2) + 16)
+        assert dispatch_gdiplus(mut st, dd2_rel, Win64Args.from_host_call(dd2, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
         port_guest_mem.GuestMemSys.wr_u64(out_va, 0xBEEF)
         assert call_exp(mut st, "DirectDrawCreateClipper", Win64Args.from_host_call(0, out_va, 0, 0, 0)).rax
-            == hr_to_rax(DDERR_UNSUPPORTED)
-        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
+            == hr_to_rax(DD_OK)
+        let clip = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert clip != 0
+        let clip_rel = port_guest_mem.GuestMemSys.rd_u64(port_guest_mem.GuestMemSys.rd_u64(clip) + 16)
+        assert dispatch_gdiplus(mut st, clip_rel, Win64Args.from_host_call(clip, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
         assert call_exp(mut st, "DirectDrawCreate", Win64Args.from_host_call(0, 0, 0, 0, 0)).rax
             == hr_to_rax(DDERR_INVALIDPARAMS)
         assert call_exp(mut st, "DirectDrawEnumerateA", Win64Args.from_host_call(0x1000, 0, 0, 0, 0)).rax

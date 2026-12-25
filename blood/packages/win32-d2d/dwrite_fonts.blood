@@ -850,6 +850,13 @@ priv fn dw_font_get_info_strings_live(
         _ => ""
     }
     if val.is_empty() {
+        if dw_info_id_to_name_id(info_id) is .Some(nid) {
+            if dw_load_sfnt_table(rec, dwrite_make_opentype_tag('n', 'a', 'm', 'e')) is .Some(nt) {
+                val = sfnt_read_name_string(nt.view_of(), nid) ?? ""
+            }
+        }
+    }
+    if val.is_empty() {
         return win32_abi_core.S_OK
     }
     let .Some(va) = alloc_single_localized_string(mut st, DW_DEFAULT_LOCALE, val) else {
@@ -1185,7 +1192,7 @@ priv fn flush_outline_beziers(sink_va: u64, mut beziers: Vec<DWriteBezierSegment
 }
 
 priv fn dw_font_face_get_glyph_run_outline_live(
-    st: D2dState,
+    mut st: D2dState,
     this_va: u64,
     em_size: f32,
     gids_va: u64,
@@ -1205,7 +1212,8 @@ priv fn dw_font_face_get_glyph_run_outline_live(
     if !guest_span_ok(gids_va, n * 2) { return win32_abi_core.E_INVALIDARG }
     if advances_va != 0 && !guest_span_ok(advances_va, n * 4) { return win32_abi_core.E_INVALIDARG }
     if offsets_va != 0 && !guest_span_ok(offsets_va, n * 8) { return win32_abi_core.E_INVALIDARG }
-    if !DWriteGeometrySinkHook.is_available() {
+    let is_builtin_sink = com_resolve_ext(st, sink_va, .D2dGeometrySink).is_some()
+    if !is_builtin_sink && !DWriteGeometrySinkHook.is_available() {
         return win32_abi_core.E_NOTIMPL
     }
     let gids: Vec<u16> = Vec.with_capacity(n)
@@ -1229,6 +1237,10 @@ priv fn dw_font_face_get_glyph_run_outline_live(
     ) {
         .Ok(c) => move c
         .Err(hr) => return hr
+    }
+    if is_builtin_sink {
+        let _ = d2d_sink_write_outline_cmds(mut st, sink_va, cmds.view_of())
+        return win32_abi_core.S_OK
     }
     let line_batch: Vec<D2dPoint2F> = Vec.new()
     let bez_batch: Vec<DWriteBezierSegment> = Vec.new()

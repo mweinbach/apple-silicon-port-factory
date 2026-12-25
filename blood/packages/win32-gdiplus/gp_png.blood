@@ -1,0 +1,871 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room PNG (decode/encode, preserving indexed 1/4/8bpp + `PLTE` + `tRNS`
+/// + `pHYs` DPI, Adam7 interlacing, and lossless 16-bit `48bppRGB`/`64bppARGB`
+/// BGRA<->RGB(A) word swap) and extended BMP (1/4/8/16/24/32bpp `BI_RGB` /
+/// `BI_BITFIELDS` / `BI_RLE8` decode and encode) codecs for `win32_gdiplus`.
+namespace win32_gdiplus
+
+priv const PNG_SIG_LEN: u64 = 8u64
+priv const PNG_MAX_DECOMPRESSED: u64 = 256u64 * 1024u64 * 1024u64
+
+priv fn png_rd_u32_be(d: [u8], off: u64) -> u32 {
+    (d[off].to_u32() << 24)
+        | (d[off + 1u64].to_u32() << 16)
+        | (d[off + 2u64].to_u32() << 8)
+        | d[off + 3u64].to_u32()
+}
+
+priv fn png_has_sig(d: [u8]) -> bool {
+    d.len() >= PNG_SIG_LEN
+        && d[0] == 0x89u8 && d[1] == 0x50u8 && d[2] == 0x4Eu8 && d[3] == 0x47u8
+        && d[4] == 0x0Du8 && d[5] == 0x0Au8 && d[6] == 0x1Au8 && d[7] == 0x0Au8
+}
+
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn png_unfilter_row(
+    ftype: u8,
+    src: [u8],
+    prev: [u8],
+    bpp: u64,
+    mut dst: [u8],
+) -> bool {
+    let n = dst.len()
+    if ftype == 0u8 {
+        for i in 0u64..n { dst[i] = src[i] }
+        return true
+    }
+    if ftype == 1u8 {
+        for i in 0u64..n {
+            let left: u16 = if i >= bpp { dst[i - bpp].to_u16() } else { 0u16 }
+            dst[i] = ((src[i].to_u16() + left) & 0xFFu16).to_u8()
+        }
+        return true
+    }
+    if ftype == 2u8 {
+        for i in 0u64..n {
+            let up: u16 = if i < prev.len() { prev[i].to_u16() } else { 0u16 }
+            dst[i] = ((src[i].to_u16() + up) & 0xFFu16).to_u8()
+        }
+        return true
+    }
+    if ftype == 3u8 {
+        for i in 0u64..n {
+            let left: u16 = if i >= bpp { dst[i - bpp].to_u16() } else { 0u16 }
+            let up: u16 = if i < prev.len() { prev[i].to_u16() } else { 0u16 }
+            dst[i] = ((src[i].to_u16() + ((left + up) >> 1)) & 0xFFu16).to_u8()
+        }
+        return true
+    }
+    if ftype == 4u8 {
+        for i in 0u64..n {
+            let a: u8 = if i >= bpp { dst[i - bpp] } else { 0u8 }
+            let b: u8 = if i < prev.len() { prev[i] } else { 0u8 }
+            let c: u8 = if i >= bpp && (i - bpp) < prev.len() { prev[i - bpp] } else { 0u8 }
+            dst[i] = ((src[i].to_u16() + png_paeth(a, b, c).to_u16()) & 0xFFu16).to_u8()
+        }
+        return true
+    }
+    false
+}
+
+priv fn png_channels(ct: u8) -> u64 {
+    match ct {
+        0u8 | 3u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => 0u64
+    }
+}
+
+priv fn png_valid_ihdr(ct: u8, bd: u8) -> bool {
+    match ct {
+        0u8 => bd == 1u8 || bd == 2u8 || bd == 4u8 || bd == 8u8 || bd == 16u8
+        2u8 | 4u8 | 6u8 => bd == 8u8 || bd == 16u8
+        3u8 => bd == 1u8 || bd == 2u8 || bd == 4u8 || bd == 8u8
+        _ => false
+    }
+}
+
+priv fn png_unpack_sample_u8(row: [u8], x: u64, bd: u8) -> u8 {
+    if bd == 8u8 { return row[x] }
+    if bd == 1u8 { return ((row[x >> 3].to_u32() >> (7u32 - (x & 7u64).to_u32())) & 1u32).to_u8() }
+    if bd == 2u8 { return ((row[x >> 2].to_u32() >> (6u32 - ((x & 3u64) * 2u64).to_u32())) & 3u32).to_u8() }
+    if (x & 1u64) == 0 { row[x >> 1] >> 4 } else { row[x >> 1] & 0x0Fu8 }
+}
+
+priv fn png_scale_gray_u8(v: u8, bd: u8) -> u8 {
+    match bd {
+        1u8 => if v != 0 { 255u8 } else { 0u8 }
+        2u8 => v * 85u8
+        4u8 => v * 17u8
+        _ => v
+    }
+}
+
+priv fn png_set_packed_idx(fmt: i32, mut row: [u8], x: u64, idx: u8) {
+    if fmt == PIXEL_FORMAT_1BPP_INDEXED {
+        if (idx & 1u8) != 0 {
+            row[x >> 3] = row[x >> 3] | ((1u32 << (7u32 - (x & 7u64).to_u32())).to_u8())
+        }
+    } else if fmt == PIXEL_FORMAT_4BPP_INDEXED {
+        if (x & 1u64) == 0 {
+            row[x >> 1] = row[x >> 1] | ((idx & 0x0Fu8) << 4)
+        } else {
+            row[x >> 1] = row[x >> 1] | (idx & 0x0Fu8)
+        }
+    } else {
+        row[x] = idx
+    }
+}
+
+priv fn png_store_pixel(
+    out_fmt: i32,
+    ct: u8,
+    bd: u8,
+    row: [u8],
+    sx: u64,
+    dx: u64,
+    dy: u64,
+    width: u64,
+    pal: Option<GpPaletteData>,
+    has_trns_key: bool,
+    trns_r: u16,
+    trns_g: u16,
+    trns_b: u16,
+    raw_stride: u64,
+    mut argb: [u8],
+    mut raw: [u8],
+) {
+    let ao = (dy * width + dx) * 4u64
+    if ct == 3u8 {
+        let idx = png_unpack_sample_u8(row, sx, bd)
+        let c = palette_lookup(pal, idx.to_u64())
+        let (a, r, g, b) = unpack_argb(c)
+        argb[ao] = b; argb[ao + 1u64] = g; argb[ao + 2u64] = r; argb[ao + 3u64] = a
+        if raw_stride > 0 {
+            png_set_packed_idx(out_fmt, mut raw[dy * raw_stride..(dy + 1u64) * raw_stride], dx, idx)
+        }
+        return
+    }
+    if ct == 0u8 {
+        let (g8, a8): (u8, u8) = if bd == 16u8 {
+            let v16 = (row[sx * 2u64].to_u16() << 8) | row[sx * 2u64 + 1u64].to_u16()
+            let a: u8 = if has_trns_key && v16 == trns_r { 0u8 } else { 255u8 }
+            ((v16 >> 8).to_u8(), a)
+        } else {
+            let s = png_unpack_sample_u8(row, sx, bd)
+            let a: u8 = if has_trns_key && s.to_u16() == trns_r { 0u8 } else { 255u8 }
+            (png_scale_gray_u8(s, bd), a)
+        }
+        argb[ao] = g8; argb[ao + 1u64] = g8; argb[ao + 2u64] = g8; argb[ao + 3u64] = a8
+        return
+    }
+    if ct == 4u8 {
+        let (g8, a8): (u8, u8) = if bd == 16u8 {
+            (row[sx * 4u64], row[sx * 4u64 + 2u64])
+        } else {
+            (row[sx * 2u64], row[sx * 2u64 + 1u64])
+        }
+        argb[ao] = g8; argb[ao + 1u64] = g8; argb[ao + 2u64] = g8; argb[ao + 3u64] = a8
+        return
+    }
+    if ct == 2u8 {
+        if bd == 16u8 {
+            let r16 = (row[sx * 6u64].to_u16() << 8) | row[sx * 6u64 + 1u64].to_u16()
+            let g16 = (row[sx * 6u64 + 2u64].to_u16() << 8) | row[sx * 6u64 + 3u64].to_u16()
+            let b16 = (row[sx * 6u64 + 4u64].to_u16() << 8) | row[sx * 6u64 + 5u64].to_u16()
+            let a8: u8 = if has_trns_key && r16 == trns_r && g16 == trns_g && b16 == trns_b { 0u8 } else { 255u8 }
+            argb[ao] = (b16 >> 8).to_u8(); argb[ao + 1u64] = (g16 >> 8).to_u8(); argb[ao + 2u64] = (r16 >> 8).to_u8(); argb[ao + 3u64] = a8
+            if out_fmt == PIXEL_FORMAT_48BPP_RGB {
+                let ro = dy * raw_stride + dx * 6u64
+                wr_u16_le_s(mut raw, ro, b16)
+                wr_u16_le_s(mut raw, ro + 2u64, g16)
+                wr_u16_le_s(mut raw, ro + 4u64, r16)
+            }
+        } else {
+            let r = row[sx * 3u64]; let g = row[sx * 3u64 + 1u64]; let b = row[sx * 3u64 + 2u64]
+            let a8: u8 = if has_trns_key && r.to_u16() == trns_r && g.to_u16() == trns_g && b.to_u16() == trns_b { 0u8 } else { 255u8 }
+            argb[ao] = b; argb[ao + 1u64] = g; argb[ao + 2u64] = r; argb[ao + 3u64] = a8
+        }
+        return
+    }
+    if bd == 16u8 {
+        let r16 = (row[sx * 8u64].to_u16() << 8) | row[sx * 8u64 + 1u64].to_u16()
+        let g16 = (row[sx * 8u64 + 2u64].to_u16() << 8) | row[sx * 8u64 + 3u64].to_u16()
+        let b16 = (row[sx * 8u64 + 4u64].to_u16() << 8) | row[sx * 8u64 + 5u64].to_u16()
+        let a16 = (row[sx * 8u64 + 6u64].to_u16() << 8) | row[sx * 8u64 + 7u64].to_u16()
+        argb[ao] = (b16 >> 8).to_u8(); argb[ao + 1u64] = (g16 >> 8).to_u8(); argb[ao + 2u64] = (r16 >> 8).to_u8(); argb[ao + 3u64] = (a16 >> 8).to_u8()
+        if out_fmt == PIXEL_FORMAT_64BPP_ARGB {
+            let ro = dy * raw_stride + dx * 8u64
+            wr_u16_le_s(mut raw, ro, b16)
+            wr_u16_le_s(mut raw, ro + 2u64, g16)
+            wr_u16_le_s(mut raw, ro + 4u64, r16)
+            wr_u16_le_s(mut raw, ro + 6u64, a16)
+        }
+    } else {
+        argb[ao] = row[sx * 4u64 + 2u64]
+        argb[ao + 1u64] = row[sx * 4u64 + 1u64]
+        argb[ao + 2u64] = row[sx * 4u64]
+        argb[ao + 3u64] = row[sx * 4u64 + 3u64]
+    }
+}
+
+priv fn gp_decode_png(data: [u8]) -> Result<GpDecodedFrame, u32> {
+    if !png_has_sig(data) { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+    let pos: u64 = PNG_SIG_LEN
+    let seen_ihdr = false
+    let width: u64 = 0
+    let height: u64 = 0
+    let bd: u8 = 0
+    let ct: u8 = 0
+    let interlace: u8 = 0
+    let plte: Vec<u8> = Vec.new()
+    let trns: Vec<u8> = Vec.new()
+    let idat = std.bytes.Bytes.new()
+    let dpi_x: f32 = DEFAULT_DPI
+    let dpi_y: f32 = DEFAULT_DPI
+    let has_dpi = false
+    while pos + 12u64 <= data.len() {
+        let clen = png_rd_u32_be(data, pos).to_u64()
+        let ctype = png_rd_u32_be(data, pos + 4u64)
+        let .Ok(cdata_end) = (try port_bytes.checked_add_u64(pos + 8u64, clen)) else {
+            return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+        }
+        let .Ok(next_pos) = (try port_bytes.checked_add_u64(cdata_end, 4u64)) else {
+            return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+        }
+        if next_pos > data.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        let cdata = data[pos + 8u64..cdata_end]
+        if ctype == 0x4948_4452u32 { // IHDR
+            if seen_ihdr || clen != 13u64 { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+            width = png_rd_u32_be(cdata, 0u64).to_u64()
+            height = png_rd_u32_be(cdata, 4u64).to_u64()
+            bd = cdata[8]
+            ct = cdata[9]
+            if cdata[10] != 0u8 || cdata[11] != 0u8 || (cdata[12] != 0u8 && cdata[12] != 1u8) {
+                return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+            }
+            interlace = cdata[12]
+            if !png_valid_ihdr(ct, bd) || width == 0 || height == 0 {
+                return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+            }
+            if width > MAX_IMAGE_DIM.to_u64() || height > MAX_IMAGE_DIM.to_u64() {
+                return .Err(GP_OUT_OF_MEMORY)
+            }
+            seen_ihdr = true
+        } else if ctype == 0x504C_5445u32 { // PLTE
+            if (clen % 3u64) != 0 || clen == 0 || clen > 768u64 { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+            plte = Vec.with_capacity(clen)
+            for i in 0u64..clen { plte.push(cdata[i]) }
+        } else if ctype == 0x7452_4E53u32 { // tRNS
+            trns = Vec.with_capacity(clen)
+            for i in 0u64..clen { trns.push(cdata[i]) }
+        } else if ctype == 0x7048_5973u32 { // pHYs
+            if clen == 9u64 && cdata[8] == 1u8 {
+                let px = png_rd_u32_be(cdata, 0u64)
+                let py = png_rd_u32_be(cdata, 4u64)
+                if px > 0 && py > 0 {
+                    dpi_x = (px.to_f64() * METERS_PER_INCH_F64).to_f32()
+                    dpi_y = (py.to_f64() * METERS_PER_INCH_F64).to_f32()
+                    has_dpi = true
+                }
+            }
+        } else if ctype == 0x4944_4154u32 { // IDAT
+            if !seen_ihdr { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+            idat.push_bytes(cdata)
+        } else if ctype == 0x4945_4E44u32 { // IEND
+            break
+        }
+        pos = next_pos
+    }
+    if !seen_ihdr || idat.is_empty() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+    if checked_bitmap_bytes(width, height, 4u64).is_none() { return .Err(GP_OUT_OF_MEMORY) }
+    let pal: Option<GpPaletteData> = if ct == 3u8 {
+        if plte.is_empty() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        let cnt = plte.len() / 3u64
+        let entries: Vec<u32> = Vec.with_capacity(cnt)
+        let has_alpha = false
+        for i in 0u64..cnt {
+            let a = if i < trns.len() { trns[i] } else { 255u8 }
+            if a != 255u8 { has_alpha = true }
+            entries.push(pack_argb(a, plte[i * 3u64], plte[i * 3u64 + 1u64], plte[i * 3u64 + 2u64]))
+        }
+        let pflags = if has_alpha { PALETTE_FLAGS_HAS_ALPHA } else { 0u32 }
+        .Some(GpPaletteData { flags: pflags, entries: move entries })
+    } else {
+        .None
+    }
+    let has_trns_key = false
+    let trns_r: u16 = 0
+    let trns_g: u16 = 0
+    let trns_b: u16 = 0
+    if ct == 0u8 && trns.len() >= 2u64 {
+        has_trns_key = true
+        trns_r = (trns[0].to_u16() << 8) | trns[1].to_u16()
+    } else if ct == 2u8 && trns.len() >= 6u64 {
+        has_trns_key = true
+        trns_r = (trns[0].to_u16() << 8) | trns[1].to_u16()
+        trns_g = (trns[2].to_u16() << 8) | trns[3].to_u16()
+        trns_b = (trns[4].to_u16() << 8) | trns[5].to_u16()
+    }
+    let out_fmt: i32 = if ct == 3u8 {
+        match bd {
+            1u8 => PIXEL_FORMAT_1BPP_INDEXED
+            2u8 | 4u8 => PIXEL_FORMAT_4BPP_INDEXED
+            _ => PIXEL_FORMAT_8BPP_INDEXED
+        }
+    } else if ct == 2u8 && bd == 16u8 && !has_trns_key {
+        PIXEL_FORMAT_48BPP_RGB
+    } else if ct == 6u8 && bd == 16u8 {
+        PIXEL_FORMAT_64BPP_ARGB
+    } else if ct == 2u8 && !has_trns_key {
+        PIXEL_FORMAT_24BPP_RGB
+    } else {
+        PIXEL_FORMAT_32BPP_ARGB
+    }
+    let opts = std.compress.deflate.Options { max_out: PNG_MAX_DECOMPRESSED, max_blocks: 1_048_576u64, size_hint: 0u64 }
+    let .Ok(inflated) = (try std.compress.deflate.inflate_zlib(idat.view_of(), opts)) else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let ch = png_channels(ct)
+    let bpp_bits = ch * bd.to_u64()
+    let filter_bpp = std.num.max(1u64, (bpp_bits + 7u64) / 8u64)
+    let argb = Vec.zeroed_u8(width * height * 4u64)
+    let raw_stride: u64 = 0
+    let raw: Vec<u8> = Vec.new()
+    if pf_is_ext(out_fmt) {
+        let .Some(rb) = pf_row_bytes(out_fmt, width) else { return .Err(GP_OUT_OF_MEMORY) }
+        let .Ok(rs) = (try port_bytes.align_up_u64(rb, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
+        let .Ok(rt) = (try port_bytes.checked_mul_u64(rs, height)) else { return .Err(GP_OUT_OF_MEMORY) }
+        if rt > MAX_IMAGE_BYTES || rs > std.u32.MAX.to_u64() { return .Err(GP_OUT_OF_MEMORY) }
+        raw_stride = rs
+        raw = Vec.zeroed_u8(rt)
+    }
+    let in_off: u64 = 0
+    let inf_v = inflated.view_of()
+    if interlace == 0u8 {
+        let row_bytes = (width * bpp_bits + 7u64) / 8u64
+        let prev = Vec.zeroed_u8(row_bytes)
+        let cur = Vec.zeroed_u8(row_bytes)
+        for y in 0u64..height {
+            if in_off + 1u64 + row_bytes > inf_v.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+            let ft = inf_v[in_off]
+            if !png_unfilter_row(ft, inf_v[in_off + 1u64..in_off + 1u64 + row_bytes], prev.view_of(), filter_bpp, mut cur.view_of_mut()) {
+                return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+            }
+            in_off += 1u64 + row_bytes
+            for x in 0u64..width {
+                png_store_pixel(out_fmt, ct, bd, cur.view_of(), x, x, y, width, pal, has_trns_key, trns_r, trns_g, trns_b, raw_stride, mut argb.view_of_mut(), mut raw.view_of_mut())
+            }
+            for i in 0u64..row_bytes { prev[i] = cur[i] }
+        }
+    } else {
+        let x0s: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+        let y0s: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+        let dxs: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+        let dys: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+        for p in 0u64..7u64 {
+            if width <= x0s[p] || height <= y0s[p] { continue }
+            let pw = (width - x0s[p] + dxs[p] - 1u64) / dxs[p]
+            let ph = (height - y0s[p] + dys[p] - 1u64) / dys[p]
+            let rb = (pw * bpp_bits + 7u64) / 8u64
+            let prev = Vec.zeroed_u8(rb)
+            let cur = Vec.zeroed_u8(rb)
+            for py in 0u64..ph {
+                if in_off + 1u64 + rb > inf_v.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+                let ft = inf_v[in_off]
+                if !png_unfilter_row(ft, inf_v[in_off + 1u64..in_off + 1u64 + rb], prev.view_of(), filter_bpp, mut cur.view_of_mut()) {
+                    return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+                }
+                in_off += 1u64 + rb
+                let dy = y0s[p] + py * dys[p]
+                for px in 0u64..pw {
+                    png_store_pixel(out_fmt, ct, bd, cur.view_of(), px, x0s[p] + px * dxs[p], dy, width, pal, has_trns_key, trns_r, trns_g, trns_b, raw_stride, mut argb.view_of_mut(), mut raw.view_of_mut())
+                }
+                for i in 0u64..rb { prev[i] = cur[i] }
+            }
+        }
+    }
+    .Ok(GpDecodedFrame {
+        width: width.to_u32(), height: height.to_u32(),
+        pixel_format: out_fmt, raw_format: IMAGE_FORMAT_PNG,
+        dpi_x, dpi_y, has_real_dpi: has_dpi,
+        argb_pixels: move argb,
+        raw_bytes: move raw, raw_stride: raw_stride.to_u32(),
+        palette: move pal,
+    })
+}
+
+priv fn png_push_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let body = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    body.push_bytes(tag)
+    body.push_bytes(payload)
+    let crc = std.hash.crc32(body.view_of())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(crc)
+}
+
+priv fn gp_encode_png(f: GpDecodedFrame) -> Result<Vec<u8>, u32> {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    if w == 0 || h == 0 { return .Err(GP_INVALID_PARAMETER) }
+    let fmt = f.pixel_format
+    let (ct, bd): (u8, u8) = if fmt == PIXEL_FORMAT_1BPP_INDEXED {
+        (3u8, 1u8)
+    } else if fmt == PIXEL_FORMAT_4BPP_INDEXED {
+        (3u8, 4u8)
+    } else if fmt == PIXEL_FORMAT_8BPP_INDEXED {
+        (3u8, 8u8)
+    } else if fmt == PIXEL_FORMAT_48BPP_RGB {
+        (2u8, 16u8)
+    } else if fmt == PIXEL_FORMAT_64BPP_ARGB {
+        (6u8, 16u8)
+    } else if fmt == PIXEL_FORMAT_24BPP_RGB || fmt == PIXEL_FORMAT_32BPP_RGB {
+        (2u8, 8u8)
+    } else {
+        (6u8, 8u8)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(f.width)
+    ihdr.push_u32_be(f.height)
+    ihdr.push_byte(bd)
+    ihdr.push_byte(ct)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    png_push_chunk(mut out, ['I', 'H', 'D', 'R'], ihdr.view_of())
+
+    if ct == 3u8 {
+        let pal = match f.palette {
+            .Some(p) => clone_palette(p)
+            .None => default_palette_for(fmt)
+        }
+        let max_cnt = if bd == 1u8 { 2u64 } else if bd == 4u8 { 16u64 } else { 256u64 }
+        let cnt = std.num.min(pal.entries.len(), max_cnt)
+        if cnt == 0 { return .Err(GP_INVALID_PARAMETER) }
+        let plte = std.bytes.Bytes.with_capacity(cnt * 3u64)
+        let last_trans: i64 = -1i64
+        for i in 0u64..cnt {
+            let (a, r, g, b) = unpack_argb(pal.entries[i])
+            plte.push_byte(r); plte.push_byte(g); plte.push_byte(b)
+            if a != 255u8 { last_trans = i.to_i64() }
+        }
+        png_push_chunk(mut out, ['P', 'L', 'T', 'E'], plte.view_of())
+        if last_trans >= 0 {
+            let tlen = (last_trans + 1i64).to_u64()
+            let trns = std.bytes.Bytes.with_capacity(tlen)
+            for i in 0u64..tlen {
+                let (a, _, _, _) = unpack_argb(pal.entries[i])
+                trns.push_byte(a)
+            }
+            png_push_chunk(mut out, ['t', 'R', 'N', 'S'], trns.view_of())
+        }
+    }
+    if f.has_real_dpi || f.dpi_x != DEFAULT_DPI || f.dpi_y != DEFAULT_DPI {
+        let px = std.num.max(1i32, round_f64_to_i32(f.dpi_x.to_f64() / METERS_PER_INCH_F64)).to_u32()
+        let py = std.num.max(1i32, round_f64_to_i32(f.dpi_y.to_f64() / METERS_PER_INCH_F64)).to_u32()
+        let phys = std.bytes.Bytes.with_capacity(9u64)
+        phys.push_u32_be(px)
+        phys.push_u32_be(py)
+        phys.push_byte(1u8)
+        png_push_chunk(mut out, ['p', 'H', 'Y', 's'], phys.view_of())
+    }
+    let ch = png_channels(ct)
+    let row_bytes = (w * ch * bd.to_u64() + 7u64) / 8u64
+    let scan = std.bytes.Bytes.with_capacity(h * (row_bytes + 1u64))
+    let rs = f.raw_stride.to_u64()
+    for y in 0u64..h {
+        scan.push_byte(0u8)
+        if ct == 3u8 {
+            let off = y * rs
+            for i in 0u64..row_bytes {
+                scan.push_byte(if off + i < f.raw_bytes.len() { f.raw_bytes[off + i] } else { 0u8 })
+            }
+        } else if ct == 2u8 && bd == 16u8 {
+            let off = y * rs
+            for x in 0u64..w {
+                let po = off + x * 6u64
+                let b16 = rd_u16_le_s(f.raw_bytes.view_of(), po)
+                let g16 = rd_u16_le_s(f.raw_bytes.view_of(), po + 2u64)
+                let r16 = rd_u16_le_s(f.raw_bytes.view_of(), po + 4u64)
+                scan.push_u16_be(r16); scan.push_u16_be(g16); scan.push_u16_be(b16)
+            }
+        } else if ct == 6u8 && bd == 16u8 {
+            let off = y * rs
+            for x in 0u64..w {
+                let po = off + x * 8u64
+                let b16 = rd_u16_le_s(f.raw_bytes.view_of(), po)
+                let g16 = rd_u16_le_s(f.raw_bytes.view_of(), po + 2u64)
+                let r16 = rd_u16_le_s(f.raw_bytes.view_of(), po + 4u64)
+                let a16 = rd_u16_le_s(f.raw_bytes.view_of(), po + 6u64)
+                scan.push_u16_be(r16); scan.push_u16_be(g16); scan.push_u16_be(b16); scan.push_u16_be(a16)
+            }
+        } else if ct == 2u8 {
+            for x in 0u64..w {
+                let ao = (y * w + x) * 4u64
+                scan.push_byte(f.argb_pixels[ao + 2u64])
+                scan.push_byte(f.argb_pixels[ao + 1u64])
+                scan.push_byte(f.argb_pixels[ao])
+            }
+        } else {
+            for x in 0u64..w {
+                let ao = (y * w + x) * 4u64
+                scan.push_byte(f.argb_pixels[ao + 2u64])
+                scan.push_byte(f.argb_pixels[ao + 1u64])
+                scan.push_byte(f.argb_pixels[ao])
+                scan.push_byte(f.argb_pixels[ao + 3u64])
+            }
+        }
+    }
+    let z = std.compress.deflate.deflate_zlib(scan.view_of())
+    png_push_chunk(mut out, ['I', 'D', 'A', 'T'], z.view_of())
+    let empty: [u8; 0] = []
+    png_push_chunk(mut out, ['I', 'E', 'N', 'D'], empty)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// Extended BMP (1/4/8/16/24/32bpp) decoder (file or DIB) & encoder
+// ---------------------------------------------------------------------------
+
+priv fn mask_shift_and_bits(mask: u32) -> (u32, u32) {
+    if mask == 0 { return (0u32, 0u32) }
+    let m = mask
+    let sh: u32 = 0u32
+    while (m & 1u32) == 0 { m = m >> 1; sh += 1u32 }
+    let bits: u32 = 0u32
+    while (m & 1u32) != 0 { m = m >> 1; bits += 1u32 }
+    (sh, bits)
+}
+
+priv fn extract_masked_u8(val: u32, mask: u32) -> u8 {
+    if mask == 0 { return 0u8 }
+    let (sh, bits) = mask_shift_and_bits(mask)
+    let raw = (val & mask) >> sh
+    let maxv = (1u32 << bits) - 1u32
+    if maxv == 0 { return 0u8 }
+    ((raw * 255u32 + maxv / 2u32) / maxv).to_u8()
+}
+
+priv fn gp_decode_bmp_ext(data: [u8]) -> Result<GpDecodedFrame, u32> {
+    if data.len() < BMP_FILE_HEADER_SIZE + BMP_INFO_HEADER_MIN_SIZE || data[0] != 'B' || data[1] != 'M' {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let bf_off = ((try port_bytes.read_u32_le(data, 10u64)).ok() ?? 0u32).to_u64()
+    gp_decode_dib(data[14..data.len()], if bf_off >= 14u64 { bf_off - 14u64 } else { 0u64 }, false, IMAGE_FORMAT_BMP)
+}
+
+priv fn gp_decode_dib(
+    dib: [u8],
+    pix_off_in: u64,
+    is_ico: bool,
+    raw_format: port_bytes.Guid,
+) -> Result<GpDecodedFrame, u32> {
+    if dib.len() < 40u64 { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+    let bi_size = ((try port_bytes.read_u32_le(dib, 0u64)).ok() ?? 0u32).to_u64()
+    if bi_size < 40u64 || bi_size > dib.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+    let bi_w = (try port_bytes.read_i32_le(dib, 4u64)).ok() ?? 0i32
+    let bi_h_raw = (try port_bytes.read_i32_le(dib, 8u64)).ok() ?? 0i32
+    let planes = (try port_bytes.read_u16_le(dib, 12u64)).ok() ?? 0u16
+    let bpp = (try port_bytes.read_u16_le(dib, 14u64)).ok() ?? 0u16
+    let comp = (try port_bytes.read_u32_le(dib, 16u64)).ok() ?? 0u32
+    let x_ppm = (try port_bytes.read_i32_le(dib, 24u64)).ok() ?? 0i32
+    let y_ppm = (try port_bytes.read_i32_le(dib, 28u64)).ok() ?? 0i32
+    let clr_used = ((try port_bytes.read_u32_le(dib, 32u64)).ok() ?? 0u32).to_u64()
+    if planes != 1u16 || bi_w <= 0 || bi_h_raw == 0 || bi_h_raw == std.i32.MIN {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+    let top_down = bi_h_raw < 0
+    let w = bi_w.to_i64().to_u64()
+    let h_full = if top_down { (0i64 - bi_h_raw.to_i64()).to_u64() } else { bi_h_raw.to_i64().to_u64() }
+    let h = if is_ico { h_full / 2u64 } else { h_full }
+    if h == 0 { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+    if checked_bitmap_bytes(w, h, 4u64).is_none() { return .Err(GP_OUT_OF_MEMORY) }
+    let dpi_x = if x_ppm > 0 { (x_ppm.to_f64() * METERS_PER_INCH_F64).to_f32() } else { DEFAULT_DPI }
+    let dpi_y = if y_ppm > 0 { (y_ppm.to_f64() * METERS_PER_INCH_F64).to_f32() } else { DEFAULT_DPI }
+    let has_dpi = x_ppm > 0 && y_ppm > 0
+
+    let pal_off = bi_size
+    let pal_cnt: u64 = if bpp <= 8u16 {
+        let max_c = 1u64 << bpp.to_u64()
+        let c = if clr_used > 0 { clr_used } else { max_c }
+        std.num.min(c, 256u64)
+    } else {
+        0u64
+    }
+    let pix_off = if pix_off_in > 0 {
+        if pix_off_in < bi_size { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        pix_off_in
+    } else {
+        let mask_extra = if comp == 3u32 && bi_size == 40u64 { 12u64 } else { 0u64 }
+        bi_size + mask_extra + pal_cnt * 4u64
+    }
+    let pal: Option<GpPaletteData> = if pal_cnt > 0 {
+        if pal_off + pal_cnt * 4u64 > dib.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        let entries: Vec<u32> = Vec.with_capacity(pal_cnt)
+        for i in 0u64..pal_cnt {
+            let o = pal_off + i * 4u64
+            entries.push(pack_argb(255u8, dib[o + 2u64], dib[o + 1u64], dib[o]))
+        }
+        .Some(GpPaletteData { flags: 0u32, entries: move entries })
+    } else {
+        .None
+    }
+
+    let argb = Vec.zeroed_u8(w * h * 4u64)
+    let raw: Vec<u8> = Vec.new()
+    let raw_stride: u64 = 0
+    let out_fmt: i32 = PIXEL_FORMAT_32BPP_ARGB
+    let xor_end: u64 = pix_off
+
+    if bpp == 1u16 || bpp == 4u16 || bpp == 8u16 {
+        out_fmt = if bpp == 1u16 { PIXEL_FORMAT_1BPP_INDEXED } else if bpp == 4u16 { PIXEL_FORMAT_4BPP_INDEXED } else { PIXEL_FORMAT_8BPP_INDEXED }
+        let row_bytes = (w * bpp.to_u64() + 7u64) / 8u64
+        let .Ok(stride) = (try port_bytes.align_up_u64(row_bytes, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
+        raw_stride = stride
+        raw = Vec.zeroed_u8(stride * h)
+        if comp == 0u32 {
+            if pix_off + stride * h > dib.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+            for y in 0u64..h {
+                let sy = if top_down { y } else { h - 1u64 - y }
+                let so = pix_off + sy * stride
+                let doff = y * stride
+                for i in 0u64..row_bytes { raw[doff + i] = dib[so + i] }
+            }
+            xor_end = pix_off + stride * h
+        } else if comp == 1u32 && bpp == 8u16 { // BI_RLE8
+            let cx: u64 = 0
+            let cy: u64 = 0
+            let p = pix_off
+            while p + 1u64 < dib.len() {
+                let cnt = dib[p].to_u64()
+                let val = dib[p + 1u64]
+                p += 2u64
+                if cnt > 0 {
+                    for _ in 0u64..cnt {
+                        if cx < w && cy < h {
+                            let dy = if top_down { cy } else { h - 1u64 - cy }
+                            raw[dy * stride + cx] = val
+                        }
+                        cx += 1u64
+                    }
+                } else if val == 0u8 {
+                    cx = 0; cy += 1u64
+                } else if val == 1u8 {
+                    break
+                } else if val == 2u8 {
+                    if p + 1u64 >= dib.len() { break }
+                    cx += dib[p].to_u64(); cy += dib[p + 1u64].to_u64(); p += 2u64
+                } else {
+                    let abs_n = val.to_u64()
+                    if p + abs_n > dib.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+                    for i in 0u64..abs_n {
+                        if cx < w && cy < h {
+                            let dy = if top_down { cy } else { h - 1u64 - cy }
+                            raw[dy * stride + cx] = dib[p + i]
+                        }
+                        cx += 1u64
+                    }
+                    p += (abs_n + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+                }
+            }
+            xor_end = p
+        } else {
+            return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+        }
+        for y in 0u64..h {
+            decode_row_to_bgra(out_fmt, raw.view_of()[y * stride..y * stride + row_bytes], w.to_u32(), pal, mut argb.items.slice_mut(y * w * 4u64, (y + 1u64) * w * 4u64))
+        }
+    } else if bpp == 16u16 || bpp == 24u16 || bpp == 32u16 {
+        if comp != 0u32 && comp != 3u32 { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        let bpx = (bpp / 8u16).to_u64()
+        let .Ok(stride) = (try port_bytes.align_up_u64(w * bpx, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
+        if pix_off + stride * h > dib.len() { return .Err(GP_UNKNOWN_IMAGE_FORMAT) }
+        let rm: u32 = if bpp == 16u16 { 0x7C00u32 } else { 0x00FF_0000u32 }
+        let gm: u32 = if bpp == 16u16 { 0x03E0u32 } else { 0x0000_FF00u32 }
+        let bm: u32 = if bpp == 16u16 { 0x001Fu32 } else { 0x0000_00FFu32 }
+        let am: u32 = 0u32
+        if comp == 3u32 || bi_size >= 108u64 {
+            let mo = if bi_size >= 52u64 { 40u64 } else { bi_size }
+            if mo + 12u64 <= dib.len() {
+                rm = (try port_bytes.read_u32_le(dib, mo)).ok() ?? rm
+                gm = (try port_bytes.read_u32_le(dib, mo + 4u64)).ok() ?? gm
+                bm = (try port_bytes.read_u32_le(dib, mo + 8u64)).ok() ?? bm
+            }
+            if bi_size >= 108u64 {
+                am = (try port_bytes.read_u32_le(dib, 52u64)).ok() ?? 0u32
+            }
+        }
+        let has_alpha = bpp == 32u16 && (am == 0xFF00_0000u32 || (is_ico && comp == 0u32))
+        out_fmt = if bpp == 24u16 {
+            if is_ico { PIXEL_FORMAT_32BPP_ARGB } else { PIXEL_FORMAT_24BPP_RGB }
+        } else if bpp == 32u16 {
+            if has_alpha || is_ico { PIXEL_FORMAT_32BPP_ARGB } else { PIXEL_FORMAT_32BPP_RGB }
+        } else {
+            if is_ico { PIXEL_FORMAT_32BPP_ARGB } else { PIXEL_FORMAT_24BPP_RGB }
+        }
+        for y in 0u64..h {
+            let sy = if top_down { y } else { h - 1u64 - y }
+            let sr = pix_off + sy * stride
+            let dr = y * w * 4u64
+            for x in 0u64..w {
+                let sp = sr + x * bpx
+                let dp = dr + x * 4u64
+                if bpp == 24u16 {
+                    argb[dp] = dib[sp]; argb[dp + 1u64] = dib[sp + 1u64]; argb[dp + 2u64] = dib[sp + 2u64]; argb[dp + 3u64] = 255u8
+                } else if bpp == 32u16 && comp == 0u32 {
+                    argb[dp] = dib[sp]; argb[dp + 1u64] = dib[sp + 1u64]; argb[dp + 2u64] = dib[sp + 2u64]
+                    argb[dp + 3u64] = if has_alpha { dib[sp + 3u64] } else { 255u8 }
+                } else if bpp == 16u16 {
+                    let v = (dib[sp].to_u32()) | (dib[sp + 1u64].to_u32() << 8)
+                    argb[dp] = extract_masked_u8(v, bm)
+                    argb[dp + 1u64] = extract_masked_u8(v, gm)
+                    argb[dp + 2u64] = extract_masked_u8(v, rm)
+                    argb[dp + 3u64] = if am != 0 { extract_masked_u8(v, am) } else { 255u8 }
+                } else {
+                    let v = (try port_bytes.read_u32_le(dib, sp)).ok() ?? 0u32
+                    argb[dp] = extract_masked_u8(v, bm)
+                    argb[dp + 1u64] = extract_masked_u8(v, gm)
+                    argb[dp + 2u64] = extract_masked_u8(v, rm)
+                    argb[dp + 3u64] = if am != 0 { extract_masked_u8(v, am) } else { 255u8 }
+                }
+            }
+        }
+        xor_end = pix_off + stride * h
+    } else {
+        return .Err(GP_UNKNOWN_IMAGE_FORMAT)
+    }
+
+    if is_ico && bpp < 32u16 {
+        let and_row = (w + 7u64) / 8u64
+        let .Ok(and_stride) = (try port_bytes.align_up_u64(and_row, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
+        if xor_end + and_stride * h <= dib.len() {
+            out_fmt = PIXEL_FORMAT_32BPP_ARGB
+            raw = Vec.new()
+            raw_stride = 0u64
+            pal = .None
+            for y in 0u64..h {
+                let sy = if top_down { y } else { h - 1u64 - y }
+                let ar = xor_end + sy * and_stride
+                for x in 0u64..w {
+                    let masked = ((dib[ar + (x >> 3)].to_u32() >> (7u32 - (x & 7u64).to_u32())) & 1u32) != 0
+                    if masked {
+                        let dp = (y * w + x) * 4u64
+                        argb[dp] = 0u8; argb[dp + 1u64] = 0u8; argb[dp + 2u64] = 0u8; argb[dp + 3u64] = 0u8
+                    }
+                }
+            }
+        }
+    }
+    .Ok(GpDecodedFrame {
+        width: w.to_u32(), height: h.to_u32(),
+        pixel_format: out_fmt, raw_format,
+        dpi_x, dpi_y, has_real_dpi: has_dpi,
+        argb_pixels: move argb,
+        raw_bytes: move raw, raw_stride: raw_stride.to_u32(),
+        palette: move pal,
+    })
+}
+
+priv fn gp_encode_bmp(f: GpDecodedFrame) -> Result<Vec<u8>, u32> {
+    let w = f.width.to_u64()
+    let h = f.height.to_u64()
+    if w == 0 || h == 0 { return .Err(GP_INVALID_PARAMETER) }
+    let fmt = f.pixel_format
+    let indexed = pf_is_indexed(fmt)
+    let bpp: u16 = if fmt == PIXEL_FORMAT_1BPP_INDEXED {
+        1u16
+    } else if fmt == PIXEL_FORMAT_4BPP_INDEXED {
+        4u16
+    } else if fmt == PIXEL_FORMAT_8BPP_INDEXED {
+        8u16
+    } else if pf_has_alpha(fmt) {
+        32u16
+    } else {
+        24u16
+    }
+    let pal = if indexed {
+        match f.palette {
+            .Some(p) => clone_palette(p)
+            .None => default_palette_for(fmt)
+        }
+    } else {
+        GpPaletteData {}
+    }
+    let pal_bytes = pal.entries.len() * 4u64
+    let hdr_size: u32 = if bpp == 32u16 { 108u32 } else { 40u32 }
+    let row_bytes = (w * bpp.to_u64() + 7u64) / 8u64
+    let .Ok(stride) = (try port_bytes.align_up_u64(row_bytes, 4u64)) else { return .Err(GP_OUT_OF_MEMORY) }
+    let pix_off = 14u64 + hdr_size.to_u64() + pal_bytes
+    let img_size = stride * h
+    let total = pix_off + img_size
+    if total > std.u32.MAX.to_u64() { return .Err(GP_OUT_OF_MEMORY) }
+    let x_ppm = if f.has_real_dpi || f.dpi_x != DEFAULT_DPI { round_f64_to_i32(f.dpi_x.to_f64() / METERS_PER_INCH_F64) } else { 0i32 }
+    let y_ppm = if f.has_real_dpi || f.dpi_y != DEFAULT_DPI { round_f64_to_i32(f.dpi_y.to_f64() / METERS_PER_INCH_F64) } else { 0i32 }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte('B'); out.push_byte('M')
+    out.push_u32_le(total.to_u32())
+    out.push_u16_le(0u16); out.push_u16_le(0u16)
+    out.push_u32_le(pix_off.to_u32())
+    out.push_u32_le(hdr_size)
+    out.push_u32_le(f.width)
+    out.push_u32_le(f.height)
+    out.push_u16_le(1u16)
+    out.push_u16_le(bpp)
+    out.push_u32_le(0u32)
+    out.push_u32_le(img_size.to_u32())
+    out.push_u32_le(x_ppm.cast_unsigned())
+    out.push_u32_le(y_ppm.cast_unsigned())
+    out.push_u32_le(pal.entries.len().to_u32())
+    out.push_u32_le(0u32)
+    if hdr_size == 108u32 {
+        out.push_u32_le(0x00FF_0000u32)
+        out.push_u32_le(0x0000_FF00u32)
+        out.push_u32_le(0x0000_00FFu32)
+        out.push_u32_le(0xFF00_0000u32)
+        for _ in 0u64..52u64 { out.push_byte(0u8) }
+    }
+    for i in 0u64..pal.entries.len() {
+        let (_, r, g, b) = unpack_argb(pal.entries[i])
+        out.push_byte(b); out.push_byte(g); out.push_byte(r); out.push_byte(0u8)
+    }
+    let pad = stride - row_bytes
+    for y_idx in 0u64..h {
+        let y = h - 1u64 - y_idx
+        if indexed {
+            let so = y * f.raw_stride.to_u64()
+            for i in 0u64..row_bytes {
+                out.push_byte(if so + i < f.raw_bytes.len() { f.raw_bytes[so + i] } else { 0u8 })
+            }
+        } else if bpp == 32u16 {
+            for x in 0u64..w {
+                let ao = (y * w + x) * 4u64
+                out.push_byte(f.argb_pixels[ao]); out.push_byte(f.argb_pixels[ao + 1u64])
+                out.push_byte(f.argb_pixels[ao + 2u64]); out.push_byte(f.argb_pixels[ao + 3u64])
+            }
+        } else {
+            for x in 0u64..w {
+                let ao = (y * w + x) * 4u64
+                out.push_byte(f.argb_pixels[ao]); out.push_byte(f.argb_pixels[ao + 1u64])
+                out.push_byte(f.argb_pixels[ao + 2u64])
+            }
+        }
+        for _ in 0u64..pad { out.push_byte(0u8) }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

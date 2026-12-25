@@ -46,8 +46,9 @@ pub const DDRAW_EXPORT_COUNT: u64 = 9
 pub const TOTAL_EXPORT_COUNT: u64 =
     GDIPLUS_EXPORT_COUNT + DCOMP_EXPORT_COUNT + DXVA2_EXPORT_COUNT + DDRAW_EXPORT_COUNT
 
-/// Exclusive upper bound of the default dispatch range.
-pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the default dispatch range (exports + DirectDraw COM vtable slots).
+pub const DISPATCH_END: u64 =
+    DISPATCH_BASE + ((TOTAL_EXPORT_COUNT + DDRAW_COM_TOTAL_SLOTS) * DISPATCH_STRIDE)
 
 // ---------------------------------------------------------------------------
 // Allocation caps and defaults
@@ -793,6 +794,9 @@ pub struct GdiplusState {
     priv next_lock_token: u64
     priv heap: Option<win32_rt_base.GuestHeap>
     priv vfs: Option<win32_rt_base.Vfs>
+    priv bmp_extra: Map<u64, BitmapExtra>
+    priv gfx_extra: Map<u64, GraphicsExtra>
+    priv ddraw_com: Option<DdrawComState>
     priv destroyed: bool
 }
 
@@ -812,6 +816,9 @@ pub fn GdiplusState.new_at(dispatch_base: u64) -> GdiplusState {
         next_lock_token: 1
         heap: .None
         vfs: .None
+        bmp_extra: Map.new()
+        gfx_extra: Map.new()
+        ddraw_com: .None
         destroyed: false
     }
 }
@@ -880,6 +887,9 @@ pub fn GdiplusState.destroy(mut st: GdiplusState) needs { port_guest_mem.GuestMe
     st.objects.clear()
     st.free_slots.clear()
     st.startup_count = 0
+    st.bmp_extra = Map.new()
+    st.gfx_extra = Map.new()
+    st.ddraw_com = .None
     st.vfs = .None
 }
 

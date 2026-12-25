@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Extended `ID2D1RenderTarget` helpers and D2D1 COM object dispatchers.
+namespace win32_d2d
+
+// ---------------------------------------------------------------------------
+// ID2D1RenderTarget extended creation & drawing helpers
+// ---------------------------------------------------------------------------
+
+priv fn wic_fmt_from_dxgi(dxgi: u32, alpha: u32) -> WicPixelFormat {
+    match dxgi {
+        DXGI_FORMAT_R8G8B8A8_UNORM => .Rgba32
+        DXGI_FORMAT_A8_UNORM => .Alpha8
+        _ => if alpha == D2D1_ALPHA_MODE_PREMULTIPLIED { .Pbgra32 } else if alpha == D2D1_ALPHA_MODE_IGNORE { .Bgr32 } else { .Bgra32 }
+    }
+}
+
+priv fn d2d_rt_read_factory_and_bmp(st: D2dState, rt_va: u64) -> Option<(u64, u64, f32, f32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    let h = rt_resolve_any(st, rt_va)?
+    match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) =>
+                .Some((rt.factory_va, rt.wic_bitmap_va, rt.dpi_x, rt.dpi_y, rt.dxgi_format, rt.alpha_mode))
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn d2d_rt_create_bitmap_impl(
+    mut st: D2dState,
+    rt_va: u64,
+    size_packed: u64,
+    src_va: u64,
+    pitch: u32,
+    props_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !guest_wr_u64(out_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((fac_va, _, rt_dx, rt_dy, rt_fmt, rt_am)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return win32_abi_core.E_INVALIDARG }
+    let w = (size_packed & 0xFFFF_FFFFu64).to_u32()
+    let h = (size_packed >> 32).to_u32()
+    if w == 0u32 || h == 0u32 { return win32_abi_core.E_INVALIDARG }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM { return D2DERR_EXCEEDS_MAX_BITMAP_SIZE }
+    let dxgi = rt_fmt
+    let alpha = rt_am
+    let dpi_x = rt_dx
+    let dpi_y = rt_dy
+    if props_va != 0 && guest_span_ok(props_va, 16u64) {
+        let f = guest_rd_u32(props_va) ?? 0u32
+        let a = guest_rd_u32(props_va + 4) ?? 0u32
+        let px = guest_rd_f32(props_va + 8) ?? 0.0f32
+        let py = guest_rd_f32(props_va + 12) ?? 0.0f32
+        if f != 0u32 { dxgi = f }
+        if a != 0u32 { alpha = a }
+        if px > 0.0f32 { dpi_x = px }
+        if py > 0.0f32 { dpi_y = py }
+    }
+    let wfmt = wic_fmt_from_dxgi(dxgi, alpha)
+    let row_b = w.to_u64() * wfmt.bytes_per_pixel()
+    let .Some(total) = checked_image_len(row_b, h.to_u64()) else { return D2DERR_EXCEEDS_MAX_BITMAP_SIZE }
+    let pixels = Vec.zeroed_u8(total)
+    if src_va != 0 {
+        if pitch.to_u64() < row_b { return win32_abi_core.E_INVALIDARG }
+        let row = Vec.zeroed_u8(row_b)
+        for y in 0u64..h.to_u64() {
+            if !guest_span_ok(src_va + y * pitch.to_u64(), row_b) { return win32_abi_core.E_INVALIDARG }
+            if (try port_guest_mem.read_into(src_va + y * pitch.to_u64(), mut row.view_of_mut())).is_err() { return win32_abi_core.E_INVALIDARG }
+            for k in 0u64..row_b { pixels[y * row_b + k] = row[k] }
+        }
+    }
+    let .Some(wbmp) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: WicImageBuffer { width: w, height: h, stride: row_b.to_u32(), format: wfmt, dpi_x: dpi_x.to_f64(), dpi_y: dpi_y.to_f64(), pixels: move pixels }
+        active_read_locks: 0, active_write_lock: false
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    let .Some(bva) = com_alloc_ext(mut st, .D2dBitmap(D2dBitmapData {
+        factory_va: fac_va, wic_bitmap_va: wbmp, dxgi_format: dxgi, alpha_mode: alpha, dpi_x, dpi_y
+    })) else { let _ = com_release(mut st, wbmp); return win32_abi_core.E_OUTOFMEMORY }
+    if fac_va != 0 { let _ = com_add_ref(mut st, fac_va) }
+    let _ = guest_wr_u64(out_va, bva)
+    win32_abi_core.S_OK
+}
+
+priv fn d2d_rt_create_bitmap_from_wic(
+    mut st: D2dState,
+    rt_va: u64,
+    src_va: u64,
+    props_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !guest_wr_u64(out_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((fac_va, _, rt_dx, rt_dy, _, _)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return win32_abi_core.E_INVALIDARG }
+    let img = match source_materialize(st, src_va) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let dxgi = img.format.default_dxgi_format()
+    let alpha = img.format.default_alpha_mode()
+    let dpi_x = if img.dpi_x > 0.0 { img.dpi_x.to_f32() } else { rt_dx }
+    let dpi_y = if img.dpi_y > 0.0 { img.dpi_y.to_f32() } else { rt_dy }
+    if props_va != 0 && guest_span_ok(props_va, 16u64) {
+        let f = guest_rd_u32(props_va) ?? 0u32
+        let a = guest_rd_u32(props_va + 4) ?? 0u32
+        if f != 0u32 { dxgi = f }
+        if a != 0u32 { alpha = a }
+        let px = guest_rd_f32(props_va + 8) ?? 0.0f32
+        let py = guest_rd_f32(props_va + 12) ?? 0.0f32
+        if px > 0.0f32 { dpi_x = px }
+        if py > 0.0f32 { dpi_y = py }
+    }
+    let .Some(wbmp) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: move img, active_read_locks: 0, active_write_lock: false
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    let .Some(bva) = com_alloc_ext(mut st, .D2dBitmap(D2dBitmapData {
+        factory_va: fac_va, wic_bitmap_va: wbmp, dxgi_format: dxgi, alpha_mode: alpha, dpi_x, dpi_y
+    })) else { let _ = com_release(mut st, wbmp); return win32_abi_core.E_OUTOFMEMORY }
+    if fac_va != 0 { let _ = com_add_ref(mut st, fac_va) }
+    let _ = guest_wr_u64(out_va, bva)
+    win32_abi_core.S_OK
+}
+
+priv fn d2d_rt_create_compat(
+    mut st: D2dState,
+    rt_va: u64,
+    size_f_va: u64,
+    size_u_va: u64,
+    fmt_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 || !guest_wr_u64(out_va, 0) { return win32_abi_core.E_POINTER }
+    let .Some((fac_va, _, dpi_x, dpi_y, dxgi, alpha)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return win32_abi_core.E_INVALIDARG }
+    let .Some(h) = rt_resolve_any(st, rt_va) else { return win32_abi_core.E_INVALIDARG }
+    let (pw, ph, _, _) = rt_pixel_dims(st, h)
+    let w = pw
+    let hgt = ph
+    if size_u_va != 0 && guest_span_ok(size_u_va, 8u64) {
+        w = guest_rd_u32(size_u_va) ?? w
+        hgt = guest_rd_u32(size_u_va + 4) ?? hgt
+    } else if size_f_va != 0 && guest_span_ok(size_f_va, 8u64) {
+        let dw = (guest_rd_f32(size_f_va) ?? 0.0f32).to_f64() * (dpi_x.to_f64() / 96.0)
+        let dh = (guest_rd_f32(size_f_va + 4) ?? 0.0f32).to_f64() * (dpi_y.to_f64() / 96.0)
+        if dw > 0.0 { w = std.f64.ceil(dw).to_u32() }
+        if dh > 0.0 { hgt = std.f64.ceil(dh).to_u32() }
+    }
+    if fmt_va != 0 && guest_span_ok(fmt_va, 8u64) {
+        let f = guest_rd_u32(fmt_va) ?? 0u32
+        let a = guest_rd_u32(fmt_va + 4) ?? 0u32
+        if f != 0u32 { dxgi = f }
+        if a != 0u32 { alpha = a }
+    }
+    if w == 0u32 || hgt == 0u32 || w > MAX_IMAGE_DIM || hgt > MAX_IMAGE_DIM { return win32_abi_core.E_INVALIDARG }
+    let wfmt = wic_fmt_from_dxgi(dxgi, alpha)
+    let row_b = w.to_u64() * wfmt.bytes_per_pixel()
+    let .Some(total) = checked_image_len(row_b, hgt.to_u64()) else { return D2DERR_EXCEEDS_MAX_BITMAP_SIZE }
+    let .Some(wbmp) = com_alloc(mut st, .WicBitmap(WicBitmapData {
+        image: WicImageBuffer { width: w, height: hgt, stride: row_b.to_u32(), format: wfmt, dpi_x: dpi_x.to_f64(), dpi_y: dpi_y.to_f64(), pixels: Vec.zeroed_u8(total) }
+        active_read_locks: 0, active_write_lock: false
+    })) else { return win32_abi_core.E_OUTOFMEMORY }
+    let .Some(bva) = com_alloc_ext(mut st, .D2dBitmap(D2dBitmapData {
+        factory_va: fac_va, wic_bitmap_va: wbmp, dxgi_format: dxgi, alpha_mode: alpha, dpi_x, dpi_y
+    })) else { let _ = com_release(mut st, wbmp); return win32_abi_core.E_OUTOFMEMORY }
+    let .Some(crt_va) = com_alloc_ext(mut st, .D2dBitmapRenderTarget(D2dRenderTargetData {
+        factory_va: fac_va, wic_bitmap_va: wbmp, dxgi_format: dxgi, alpha_mode: alpha,
+        dpi_x, dpi_y, transform: D2dMatrix3x2.identity(), in_draw: false, last_error: 0, tag1: 0, tag2: 0
+    })) else {
+        let _ = com_release(mut st, bva)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if fac_va != 0 { let _ = com_add_ref(mut st, fac_va); let _ = com_add_ref(mut st, fac_va) }
+    let _ = com_add_ref(mut st, wbmp)
+    st.rt_extra.insert(crt_va, D2dRtExtraState { bitmap_va: bva })
+    let _ = guest_wr_u64(out_va, crt_va)
+    win32_abi_core.S_OK
+}
+
+priv fn d2d_rt_draw_bitmap_impl(
+    mut st: D2dState,
+    rt_va: u64,
+    bmp_va: u64,
+    dst_rect_va: u64,
+    opacity: f32,
+    src_rect_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = rt_resolve_any(st, rt_va) else { return }
+    let .Some((dst_wbmp, tm, dpi_x, dpi_y, in_draw)) = rt_snapshot(st, h) else { return }
+    if !in_draw { rt_mark_error(mut st, h, D2DERR_WRONG_STATE); return }
+    let .Some(sb_h) = com_resolve_ext(st, bmp_va, .D2dBitmap) else { return }
+    let src_wbmp = match st.slots[sb_h.index.to_u64()].entry {
+        .Some(e) => match e.payload { .Ext(.D2dBitmap(bd)) => bd.wic_bitmap_va, _ => return }
+        .None => return
+    }
+    let .Ok(src_img) = source_materialize(st, src_wbmp) else { return }
+    let sr = if src_rect_va != 0 { guest_rd_rect_f(src_rect_va) ?? D2dRectF { right: src_img.width.to_f32(), bottom: src_img.height.to_f32() } } else {
+        D2dRectF { right: src_img.width.to_f32(), bottom: src_img.height.to_f32() }
+    }
+    let dr = if dst_rect_va != 0 { guest_rd_rect_f(dst_rect_va) ?? sr } else { sr }
+    if dr.right <= dr.left || dr.bottom <= dr.top || sr.right <= sr.left || sr.bottom <= sr.top { return }
+    let m = total_rt_matrix(tm, dpi_x, dpi_y)
+    let .Some(inv) = invert_matrix(m) else { return }
+    let clip = rt_active_clip(st, rt_va)
+    let op = clamp01(opacity)
+    let .Some(dbh) = com_resolve_kind(st, dst_wbmp, .WicBitmap) else { return }
+    let .Some(bentry) = com_take(mut st, dbh) else { return }
+    if move bentry.payload is .WicBitmap(b) {
+        let next = move b
+        let (c0x, c0y) = transform_point(m, dr.left.to_f64(), dr.top.to_f64())
+        let (c1x, c1y) = transform_point(m, dr.right.to_f64(), dr.bottom.to_f64())
+        let bb = D2dRectF {
+            left: std.f64.min(c0x, c1x).to_f32(), top: std.f64.min(c0y, c1y).to_f32()
+            right: std.f64.max(c0x, c1x).to_f32(), bottom: std.f64.max(c0y, c1y).to_f32()
+        }
+        let (x0, y0, x1, y1) = clip_bounds_for_img(next.image.width, next.image.height, bb, clip, 0.5)
+        let dw = (dr.right - dr.left).to_f64()
+        let dh = (dr.bottom - dr.top).to_f64()
+        let sw = (sr.right - sr.left).to_f64()
+        let sh = (sr.bottom - sr.top).to_f64()
+        let sbpp = src_img.format.bytes_per_pixel()
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let (lx, ly) = transform_point(inv, px.to_f64() + 0.5, py.to_f64() + 0.5)
+                if lx < dr.left.to_f64() || lx >= dr.right.to_f64() || ly < dr.top.to_f64() || ly >= dr.bottom.to_f64() { continue }
+                let sx = std.f64.floor(sr.left.to_f64() + ((lx - dr.left.to_f64()) / dw) * sw).to_i64()
+                let sy = std.f64.floor(sr.top.to_f64() + ((ly - dr.top.to_f64()) / dh) * sh).to_i64()
+                if sx < 0 || sy < 0 || sx >= src_img.width.to_i64() || sy >= src_img.height.to_i64() { continue }
+                let off = sy.to_u64() * src_img.stride.to_u64() + sx.to_u64() * sbpp
+                let (r, g, bl, a) = decode_pixel_rgba8(src_img.format, src_img.pixels.view_of(), off)
+                blend_pixel(mut next.image, px, py, r.to_f64() / 255.0, g.to_f64() / 255.0, bl.to_f64() / 255.0, (a.to_f64() / 255.0) * op)
+            }
+        }
+        bentry.payload = .WicBitmap(move next)
+        com_put(mut st, dbh, move bentry)
+    }
+}
+
+priv fn d2d_rt_draw_rings_op(
+    mut st: D2dState,
+    rt_va: u64,
+    brush_va: u64,
+    rings: [PolyRing],
+    fill_mode: u32,
+    is_fill: bool,
+    stroke_w: f32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = rt_resolve_any(st, rt_va) else { return }
+    let .Some((wbmp, tm, dpi_x, dpi_y, in_draw)) = rt_snapshot(st, h) else { return }
+    if !in_draw { rt_mark_error(mut st, h, D2DERR_WRONG_STATE); return }
+    let .Some(bs) = resolve_brush_sampler(st, brush_va) else { return }
+    let m = total_rt_matrix(tm, dpi_x, dpi_y)
+    let .Some(inv) = invert_matrix(m) else { return }
+    let clip = rt_active_clip(st, rt_va)
+    let .Some(bh) = com_resolve_kind(st, wbmp, .WicBitmap) else { return }
+    let .Some(bentry) = com_take(mut st, bh) else { return }
+    if move bentry.payload is .WicBitmap(b) {
+        let next = move b
+        if !next.active_write_lock && next.active_read_locks == 0u32 {
+            if is_fill {
+                raster_fill_rings(mut next.image, rings, fill_mode, inv, bs, clip)
+            } else {
+                raster_stroke_rings(mut next.image, rings, stroke_w, inv, bs, clip)
+            }
+        }
+        bentry.payload = .WicBitmap(move next)
+        com_put(mut st, bh, move bentry)
+    }
+}
+
+priv fn dispatch_d2d_rt_ext(
+    mut st: D2dState,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let rt_va = args.rcx
+    match slot {
+        4 => ret_hr(d2d_rt_create_bitmap_impl(mut st, rt_va, args.rdx, args.r8, low_u32(args.r9), args.stack_arg(0), args.stack_arg(1)))
+        5 => ret_hr(d2d_rt_create_bitmap_from_wic(mut st, rt_va, args.rdx, args.r8, args.r9))
+        9 => {
+            let out_va = args.stack_arg(1)
+            if out_va == 0 || !guest_wr_u64(out_va, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some((fac_va, _, _, _, _, _)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let cnt = low_u32(args.r8).to_u64()
+            if cnt == 0u64 || cnt > D2D_MAX_GRAD_STOPS || !guest_span_ok(args.rdx, cnt * 20u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let stops: Vec<D2dGradientStop> = Vec.with_capacity(cnt)
+            for i in 0u64..cnt {
+                let off = args.rdx + i * 20u64
+                let pos = guest_rd_f32(off) ?? 0.0f32
+                let col = guest_rd_color(off + 4) ?? D2dColorF.default()
+                stops.push(D2dGradientStop { position: pos, color: col })
+            }
+            let .Some(va) = com_alloc_ext(mut st, .D2dGradientStopCollection(D2dGradStopsData {
+                factory_va: fac_va, gamma: low_u32(args.r9), extend_mode: args.u32_arg(4), stops: move stops
+            })) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            if fac_va != 0 { let _ = com_add_ref(mut st, fac_va) }
+            let _ = guest_wr_u64(out_va, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        10 | 11 => {
+            let out_va = args.stack_arg(0)
+            if out_va == 0 || !guest_wr_u64(out_va, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some((fac_va, _, _, _, _, _)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if com_resolve_ext(st, args.r9, .D2dGradientStopCollection).is_none() { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let op = 1.0f32
+            let tm = D2dMatrix3x2.identity()
+            if args.r8 != 0 && guest_span_ok(args.r8, 28u64) {
+                op = guest_rd_f32(args.r8) ?? 1.0f32
+                tm = guest_rd_matrix(args.r8 + 4) ?? D2dMatrix3x2.identity()
+            }
+            let va_opt = if slot == 10 {
+                if !guest_span_ok(args.rdx, 16u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                com_alloc_ext(mut st, .D2dLinearGradientBrush(D2dLinBrushData {
+                    factory_va: fac_va, stops_va: args.r9
+                    start: D2dPoint2F { x: guest_rd_f32(args.rdx) ?? 0.0, y: guest_rd_f32(args.rdx + 4) ?? 0.0 }
+                    end: D2dPoint2F { x: guest_rd_f32(args.rdx + 8) ?? 0.0, y: guest_rd_f32(args.rdx + 12) ?? 0.0 }
+                    opacity: op, transform: tm
+                }))
+            } else {
+                if !guest_span_ok(args.rdx, 24u64) { return ret_hr(win32_abi_core.E_INVALIDARG) }
+                com_alloc_ext(mut st, .D2dRadialGradientBrush(D2dRadBrushData {
+                    factory_va: fac_va, stops_va: args.r9
+                    center: D2dPoint2F { x: guest_rd_f32(args.rdx) ?? 0.0, y: guest_rd_f32(args.rdx + 4) ?? 0.0 }
+                    offset: D2dPoint2F { x: guest_rd_f32(args.rdx + 8) ?? 0.0, y: guest_rd_f32(args.rdx + 12) ?? 0.0 }
+                    radius_x: guest_rd_f32(args.rdx + 16) ?? 0.0, radius_y: guest_rd_f32(args.rdx + 20) ?? 0.0
+                    opacity: op, transform: tm
+                }))
+            }
+            let .Some(va) = va_opt else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            if fac_va != 0 { let _ = com_add_ref(mut st, fac_va) }
+            let _ = com_add_ref(mut st, args.r9)
+            let _ = guest_wr_u64(out_va, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        12 => ret_hr(d2d_rt_create_compat(mut st, rt_va, args.rdx, args.r8, args.r9, args.stack_arg(1)))
+        13 => {
+            if args.r8 == 0 || !guest_wr_u64(args.r8, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+            let .Some((fac_va, _, _, _, _, _)) = d2d_rt_read_factory_and_bmp(st, rt_va) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let w = if args.rdx != 0 { guest_rd_f32(args.rdx) ?? 0.0f32 } else { 0.0f32 }
+            let hgt = if args.rdx != 0 { guest_rd_f32(args.rdx + 4) ?? 0.0f32 } else { 0.0f32 }
+            let .Some(va) = com_alloc_ext(mut st, .D2dLayer(fac_va, w, hgt)) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+            if fac_va != 0 { let _ = com_add_ref(mut st, fac_va) }
+            let _ = guest_wr_u64(args.r8, va)
+            ret_hr(win32_abi_core.S_OK)
+        }
+        16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => {
+            let .Some(h) = rt_resolve_any(st, rt_va) else { return ret_u64(0) }
+            let .Some((_, tm, dx, dy, _)) = rt_snapshot(st, h) else { return ret_u64(0) }
+            let m = total_rt_matrix(tm, dx, dy)
+            let rings: Vec<PolyRing> = Vec.new()
+            let fm = 0u32
+            if slot == 16 || slot == 17 {
+                let .Some(r) = guest_rd_rect_f(args.rdx) else { return ret_u64(0) }
+                rings.push(flatten_rounded_rect(D2dRoundedRect { rect: r }, m))
+            } else if slot == 18 || slot == 19 {
+                let .Some(rr) = guest_rd_rrect(args.rdx) else { return ret_u64(0) }
+                rings.push(flatten_rounded_rect(rr, m))
+            } else if slot == 20 || slot == 21 {
+                let .Some(el) = guest_rd_ellipse(args.rdx) else { return ret_u64(0) }
+                rings.push(flatten_ellipse(el, m))
+            } else {
+                fm = collect_geometry_rings(st, args.rdx, m, 0u64, mut rings)
+            }
+            let is_fill = (slot & 1u64) == 1u64
+            let sw = if is_fill { 1.0f32 } else { args.f32_arg(3) }
+            d2d_rt_draw_rings_op(mut st, rt_va, args.r8, rings.view_of(), fm, is_fill, sw)
+            ret_u64(0)
+        }
+        26 => {
+            d2d_rt_draw_bitmap_impl(mut st, rt_va, args.rdx, args.r8, args.f32_arg(3), args.stack_arg(1))
+            ret_u64(0)
+        }
+        32 | 34 | 36 | 43 | 44 | 45 | 46 => dispatch_d2d_rt_state_slot(mut st, rt_va, slot, args)
+        33 => ret_u32(match st.rt_extra.get_view(rt_va) { .Some(e) => e.antialias_mode, .None => 0u32 })
+        35 => ret_u32(match st.rt_extra.get_view(rt_va) { .Some(e) => e.text_antialias_mode, .None => 0u32 })
+        37 => {
+            if args.rdx != 0 {
+                let tp = match st.rt_extra.get_view(rt_va) { .Some(e) => e.text_params_va, .None => 0u64 }
+                if tp != 0 { let _ = com_add_ref(mut st, tp) }
+                let _ = guest_wr_u64(args.rdx, tp)
+            }
+            ret_u64(0)
+        }
+        56 => {
+            let ok = if args.rdx == 0 || !guest_span_ok(args.rdx, 28u64) { false } else {
+                let rt_t = guest_rd_u32(args.rdx) ?? 99u32
+                let f = guest_rd_u32(args.rdx + 4) ?? 0u32
+                (rt_t == 0u32 || rt_t == 1u32) && (f == 0u32 || f == 28u32 || f == 65u32 || f == 87u32)
+            }
+            ret_u32(if ok { 1u32 } else { 0u32 })
+        }
+        _ => ret_u64(0)
+    }
+}
+
+priv fn dispatch_d2d_rt_state_slot(
+    mut st: D2dState,
+    rt_va: u64,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if slot == 43 || slot == 44 {
+        let .Some(dh) = com_resolve_ext(st, args.rdx, .D2dDrawingStateBlock) else { return ret_u64(0) }
+        let .Some(rh) = rt_resolve_any(st, rt_va) else { return ret_u64(0) }
+        if slot == 43 {
+            let (tm, t1, t2) = match st.slots[rh.index.to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .D2dRenderTarget(r) | .Ext(.D2dBitmapRenderTarget(r)) => (r.transform, r.tag1, r.tag2)
+                    _ => return ret_u64(0)
+                }
+                .None => return ret_u64(0)
+            }
+            let (aa, taa, tp) = match st.rt_extra.get_view(rt_va) {
+                .Some(ex) => (ex.antialias_mode, ex.text_antialias_mode, ex.text_params_va)
+                .None => (0u32, 0u32, 0u64)
+            }
+            let old_tp = 0u64
+            if com_take(mut st, dh) is .Some(entry) {
+                if move entry.payload is .Ext(.D2dDrawingStateBlock(ds)) {
+                    let next = move ds
+                    old_tp = next.text_params_va
+                    next.antialias_mode = aa
+                    next.text_antialias_mode = taa
+                    next.tag1 = t1
+                    next.tag2 = t2
+                    next.transform = tm
+                    next.text_params_va = tp
+                    entry.payload = .Ext(.D2dDrawingStateBlock(next))
+                    com_put(mut st, dh, move entry)
+                }
+            }
+            if tp != 0 { let _ = com_add_ref(mut st, tp) }
+            if old_tp != 0 { let _ = com_release(mut st, old_tp) }
+        } else {
+            let ds = match st.slots[dh.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dDrawingStateBlock(d)) => d, _ => return ret_u64(0) }
+                .None => return ret_u64(0)
+            }
+            if com_take(mut st, rh) is .Some(entry) {
+                match move entry.payload {
+                    .D2dRenderTarget(r) => {
+                        let next = move r
+                        next.transform = ds.transform; next.tag1 = ds.tag1; next.tag2 = ds.tag2
+                        entry.payload = .D2dRenderTarget(move next)
+                    }
+                    .Ext(.D2dBitmapRenderTarget(r)) => {
+                        let next = move r
+                        next.transform = ds.transform; next.tag1 = ds.tag1; next.tag2 = ds.tag2
+                        entry.payload = .Ext(.D2dBitmapRenderTarget(move next))
+                    }
+                    other => { entry.payload = move other }
+                }
+                com_put(mut st, rh, move entry)
+            }
+            let ex = st.rt_extra.remove(rt_va) ?? D2dRtExtraState {}
+            let old_tp = ex.text_params_va
+            ex.antialias_mode = ds.antialias_mode
+            ex.text_antialias_mode = ds.text_antialias_mode
+            ex.text_params_va = ds.text_params_va
+            st.rt_extra.insert(rt_va, move ex)
+            if ds.text_params_va != 0 { let _ = com_add_ref(mut st, ds.text_params_va) }
+            if old_tp != 0 { let _ = com_release(mut st, old_tp) }
+        }
+        return ret_u64(0)
+    }
+    let ex = st.rt_extra.remove(rt_va) ?? D2dRtExtraState {}
+    let old_tp = 0u64
+    let new_tp = 0u64
+    if slot == 32 {
+        ex.antialias_mode = low_u32(args.rdx)
+    } else if slot == 34 {
+        ex.text_antialias_mode = low_u32(args.rdx)
+    } else if slot == 36 {
+        old_tp = ex.text_params_va
+        new_tp = if args.rdx != 0 && com_resolve_kind(st, args.rdx, .DWriteRenderingParams).is_some() { args.rdx } else { 0u64 }
+        ex.text_params_va = new_tp
+    } else if slot == 45 {
+        if guest_rd_rect_f(args.rdx) is .Some(cr) {
+            if rt_resolve_any(st, rt_va) is .Some(rh) && rt_snapshot(st, rh) is .Some((_, tm, dx, dy, _)) {
+                let m = total_rt_matrix(tm, dx, dy)
+                let (x0, y0) = transform_point(m, cr.left.to_f64(), cr.top.to_f64())
+                let (x1, y1) = transform_point(m, cr.right.to_f64(), cr.bottom.to_f64())
+                ex.clip_stack.push(D2dRectF {
+                    left: std.f64.min(x0, x1).to_f32(), top: std.f64.min(y0, y1).to_f32()
+                    right: std.f64.max(x0, x1).to_f32(), bottom: std.f64.max(y0, y1).to_f32()
+                })
+            }
+        }
+    } else if slot == 46 {
+        let _ = ex.clip_stack.try_pop()
+    }
+    st.rt_extra.insert(rt_va, move ex)
+    if new_tp != 0 { let _ = com_add_ref(mut st, new_tp) }
+    if old_tp != 0 { let _ = com_release(mut st, old_tp) }
+    ret_u64(0)
+}
+
+// ---------------------------------------------------------------------------
+// Extended D2D1 COM object dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_d2d_geometry(
+    mut st: D2dState,
+    kind: ExtComKind,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_ext(st, args.rcx, kind) else { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    if slot == 3 {
+        let fva = match st.slots[h.index.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .Ext(.D2dRectGeometry(f, _)) | .Ext(.D2dRoundedRectGeometry(f, _))
+                | .Ext(.D2dEllipseGeometry(f, _)) | .Ext(.D2dGeometryGroup(f, _, _))
+                | .Ext(.D2dTransformedGeometry(f, _, _)) => f
+                .Ext(.D2dPathGeometry(pd)) => pd.factory_va
+                _ => 0u64
+            }
+            .None => 0u64
+        }
+        d2d_get_resource_factory(mut st, fva, args.rdx)
+        return ret_u64(0)
+    }
+    if slot < 17 {
+        let m_va = match slot { 4 | 13 | 14 => args.rdx, 5 => args.r9, 7 => args.r8, _ => 0u64 }
+        let m = if m_va != 0 { guest_rd_matrix(m_va) ?? D2dMatrix3x2.identity() } else { D2dMatrix3x2.identity() }
+        let rings: Vec<PolyRing> = Vec.new()
+        let fm = collect_geometry_rings(st, args.rcx, m, 0u64, mut rings)
+        return match slot {
+            4 => {
+                if args.r8 == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let _ = guest_wr_rect_f(args.r8, rings_bounds(rings.view_of()))
+                ret_hr(win32_abi_core.S_OK)
+            }
+            5 => {
+                let out_va = args.arg(5)
+                if out_va == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let half = std.f32.max(args.f32_arg(1), 0.0f32) * 0.5f32
+                let b = rings_bounds(rings.view_of())
+                if std.f32.is_finite(b.left) {
+                    b.left -= half; b.top -= half; b.right += half; b.bottom += half
+                }
+                let _ = guest_wr_rect_f(out_va, b)
+                ret_hr(win32_abi_core.S_OK)
+            }
+            7 => {
+                let out_va = args.arg(4)
+                if out_va == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let pt = D2dPoint2F.from_u64(args.rdx)
+                let hit = rings_fill_contains(rings.view_of(), fm, pt.x.to_f64(), pt.y.to_f64())
+                let _ = guest_wr_i32(out_va, if hit { 1i32 } else { 0i32 })
+                ret_hr(win32_abi_core.S_OK)
+            }
+            13 => {
+                if args.r9 == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let _ = guest_wr_f32(args.r9, rings_area(rings.view_of()))
+                ret_hr(win32_abi_core.S_OK)
+            }
+            14 => {
+                if args.r9 == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let _ = guest_wr_f32(args.r9, rings_length(rings.view_of()))
+                ret_hr(win32_abi_core.S_OK)
+            }
+            _ => ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+    }
+    match kind {
+        .D2dRectGeometry => {
+            if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dRectGeometry(_, r)) {
+                let _ = guest_wr_rect_f(args.rdx, r)
+            }
+            ret_u64(0)
+        }
+        .D2dRoundedRectGeometry => {
+            if args.rdx != 0 && guest_span_ok(args.rdx, 24u64) {
+                if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dRoundedRectGeometry(_, rr)) {
+                    let _ = guest_wr_rect_f(args.rdx, rr.rect)
+                    let _ = guest_wr_f32(args.rdx + 16, rr.radius_x)
+                    let _ = guest_wr_f32(args.rdx + 20, rr.radius_y)
+                }
+            }
+            ret_u64(0)
+        }
+        .D2dEllipseGeometry => {
+            if args.rdx != 0 && guest_span_ok(args.rdx, 16u64) {
+                if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dEllipseGeometry(_, el)) {
+                    let _ = guest_wr_f32(args.rdx, el.point.x)
+                    let _ = guest_wr_f32(args.rdx + 4, el.point.y)
+                    let _ = guest_wr_f32(args.rdx + 8, el.radius_x)
+                    let _ = guest_wr_f32(args.rdx + 12, el.radius_y)
+                }
+            }
+            ret_u64(0)
+        }
+        .D2dGeometryGroup => match slot {
+            17 => ret_u32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dGeometryGroup(_, fm, _)) => fm, _ => 0u32 }
+                .None => 0u32
+            })
+            18 => ret_u32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dGeometryGroup(_, _, gs)) => gs.len().to_u32(), _ => 0u32 }
+                .None => 0u32
+            })
+            19 => {
+                let gs = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload { .Ext(.D2dGeometryGroup(_, _, v)) => v.clone(), _ => Vec.new() }
+                    .None => Vec.new()
+                }
+                let n = std.num.min(low_u32(args.r8).to_u64(), gs.len())
+                for i in 0u64..n {
+                    let _ = com_add_ref(mut st, gs[i])
+                    let _ = guest_wr_u64(args.rdx + i * 8u64, gs[i])
+                }
+                ret_u64(0)
+            }
+            _ => ret_u64(0)
+        }
+        .D2dTransformedGeometry => {
+            if slot == 17 {
+                let sva = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload { .Ext(.D2dTransformedGeometry(_, s, _)) => s, _ => 0u64 }
+                    .None => 0u64
+                }
+                if sva != 0 && args.rdx != 0 { let _ = com_add_ref(mut st, sva); let _ = guest_wr_u64(args.rdx, sva) }
+            } else if slot == 18 && args.rdx != 0 {
+                if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dTransformedGeometry(_, _, m)) {
+                    let _ = guest_wr_matrix(args.rdx, m)
+                }
+            }
+            ret_u64(0)
+        }
+        .D2dPathGeometry => match slot {
+            17 => {
+                if args.rdx == 0 || !guest_wr_u64(args.rdx, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+                let can_open = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload { .Ext(.D2dPathGeometry(pd)) => !pd.opened && !pd.finalized, _ => false }
+                    .None => false
+                }
+                if !can_open { return ret_hr(D2DERR_WRONG_STATE) }
+                let .Some(sva) = com_alloc_ext(mut st, .D2dGeometrySink(D2dSinkData { path_va: args.rcx })) else { return ret_hr(win32_abi_core.E_OUTOFMEMORY) }
+                if com_take(mut st, h) is .Some(entry) {
+                    if move entry.payload is .Ext(.D2dPathGeometry(pd)) {
+                        let next = move pd
+                        next.opened = true
+                        entry.payload = .Ext(.D2dPathGeometry(move next))
+                        com_put(mut st, h, move entry)
+                    }
+                }
+                let _ = com_add_ref(mut st, args.rcx)
+                let _ = guest_wr_u64(args.rdx, sva)
+                ret_hr(win32_abi_core.S_OK)
+            }
+            18 => ret_hr(win32_abi_core.E_NOTIMPL)
+            19 | 20 => {
+                if args.rdx == 0 { return ret_hr(win32_abi_core.E_POINTER) }
+                let cnt = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload {
+                        .Ext(.D2dPathGeometry(pd)) => {
+                            if slot == 20 { pd.figures.len().to_u32() } else {
+                                let s = 0u64
+                                for i in 0u64..pd.figures.len() { s += pd.figures[i].segments.len() }
+                                s.to_u32()
+                            }
+                        }
+                        _ => 0u32
+                    }
+                    .None => 0u32
+                }
+                let _ = guest_wr_u32(args.rdx, cnt)
+                ret_hr(win32_abi_core.S_OK)
+            }
+            _ => ret_hr(win32_abi_core.E_NOTIMPL)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_d2d_sink(mut st: D2dState, slot: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_ext(st, args.rcx, .D2dGeometrySink) else { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    let .Some(entry) = com_take(mut st, h) else { return ret_u64(0) }
+    let commit_path = 0u64
+    let commit_fm = 0u32
+    let commit_figs: Vec<D2dPathFigure> = Vec.new()
+    let hr = win32_abi_core.S_OK
+    if move entry.payload is .Ext(.D2dGeometrySink(sd)) {
+        let next = move sd
+        if !next.closed {
+            match slot {
+                3 => { next.fill_mode = low_u32(args.rdx) }
+                4 => {}
+                5 => {
+                    next.in_figure = true
+                    next.cur_figure = D2dPathFigure { start: D2dPoint2F.from_u64(args.rdx), filled: low_u32(args.r8) == 0u32 }
+                }
+                6 => {
+                    let cnt = std.num.min(low_u32(args.r8).to_u64(), D2D_MAX_SEGMENTS)
+                    if next.in_figure && guest_span_ok(args.rdx, cnt * 8u64) {
+                        for i in 0u64..cnt {
+                            let x = guest_rd_f32(args.rdx + i * 8u64) ?? 0.0
+                            let y = guest_rd_f32(args.rdx + i * 8u64 + 4u64) ?? 0.0
+                            next.cur_figure.segments.push(D2dPathSegment { kind: 0u8, p1: D2dPoint2F { x, y } })
+                        }
+                    }
+                }
+                7 | 11 => {
+                    let cnt = if slot == 11 { 1u64 } else { std.num.min(low_u32(args.r8).to_u64(), D2D_MAX_SEGMENTS) }
+                    if next.in_figure && guest_span_ok(args.rdx, cnt * 24u64) {
+                        for i in 0u64..cnt {
+                            let o = args.rdx + i * 24u64
+                            next.cur_figure.segments.push(D2dPathSegment {
+                                kind: 1u8
+                                p1: D2dPoint2F { x: guest_rd_f32(o) ?? 0.0, y: guest_rd_f32(o + 4) ?? 0.0 }
+                                p2: D2dPoint2F { x: guest_rd_f32(o + 8) ?? 0.0, y: guest_rd_f32(o + 12) ?? 0.0 }
+                                p3: D2dPoint2F { x: guest_rd_f32(o + 16) ?? 0.0, y: guest_rd_f32(o + 20) ?? 0.0 }
+                            })
+                        }
+                    }
+                }
+                8 => {
+                    if next.in_figure {
+                        next.cur_figure.closed = low_u32(args.rdx) == 1u32
+                        let done = std.mem.replace(mut next.cur_figure, D2dPathFigure {})
+                        next.figures.push(move done)
+                        next.in_figure = false
+                    }
+                }
+                9 => {
+                    next.closed = true
+                    commit_path = next.path_va
+                    commit_fm = next.fill_mode
+                    commit_figs = std.mem.replace(mut next.figures, Vec.new())
+                }
+                10 => {
+                    if next.in_figure {
+                        next.cur_figure.segments.push(D2dPathSegment { kind: 0u8, p1: D2dPoint2F.from_u64(args.rdx) })
+                    }
+                }
+                12 | 13 => {
+                    let cnt = if slot == 12 { 1u64 } else { std.num.min(low_u32(args.r8).to_u64(), D2D_MAX_SEGMENTS) }
+                    if next.in_figure && guest_span_ok(args.rdx, cnt * 16u64) {
+                        for i in 0u64..cnt {
+                            let o = args.rdx + i * 16u64
+                            next.cur_figure.segments.push(D2dPathSegment {
+                                kind: 2u8
+                                p1: D2dPoint2F { x: guest_rd_f32(o) ?? 0.0, y: guest_rd_f32(o + 4) ?? 0.0 }
+                                p2: D2dPoint2F { x: guest_rd_f32(o + 8) ?? 0.0, y: guest_rd_f32(o + 12) ?? 0.0 }
+                            })
+                        }
+                    }
+                }
+                14 => {
+                    // AddArc: connect linearly to arc endpoint `point` at +0..+8
+                    if next.in_figure && guest_span_ok(args.rdx, 8u64) {
+                        let x = guest_rd_f32(args.rdx) ?? 0.0
+                        let y = guest_rd_f32(args.rdx + 4) ?? 0.0
+                        next.cur_figure.segments.push(D2dPathSegment { kind: 0u8, p1: D2dPoint2F { x, y } })
+                    }
+                }
+                _ => {}
+            }
+        } else if slot == 9 {
+            hr = D2DERR_WRONG_STATE
+        }
+        entry.payload = .Ext(.D2dGeometrySink(move next))
+        com_put(mut st, h, move entry)
+    }
+    if commit_path != 0 {
+        if com_resolve_ext(st, commit_path, .D2dPathGeometry) is .Some(ph) && com_take(mut st, ph) is .Some(pe) {
+            if move pe.payload is .Ext(.D2dPathGeometry(pd)) {
+                let next = move pd
+                next.fill_mode = commit_fm
+                next.figures = move commit_figs
+                next.finalized = true
+                pe.payload = .Ext(.D2dPathGeometry(move next))
+                com_put(mut st, ph, move pe)
+            }
+        }
+    }
+    if slot == 9 { ret_hr(hr) } else { ret_u64(0) }
+}
+
+priv fn dispatch_d2d_resource_misc(
+    mut st: D2dState,
+    kind: ExtComKind,
+    slot: u64,
+    args: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_ext(st, args.rcx, kind) else { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    match kind {
+        .D2dStrokeStyle => {
+            if slot == 3 {
+                let f = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload { .Ext(.D2dStrokeStyle(s)) => s.factory_va, _ => 0u64 }
+                    .None => 0u64
+                }
+                d2d_get_resource_factory(mut st, f, args.rdx)
+                return ret_u64(0)
+            }
+            let .Some(e) = st.slots[h.index.to_u64()].entry else { return ret_u64(0) }
+            let .Ext(.D2dStrokeStyle(s)) = e.payload else { return ret_u64(0) }
+            match slot {
+                4 => ret_u32(s.start_cap)
+                5 => ret_u32(s.end_cap)
+                6 => ret_u32(s.dash_cap)
+                7 => ret_f32(s.miter_limit)
+                8 => ret_u32(s.line_join)
+                9 => ret_f32(s.dash_offset)
+                10 => ret_u32(s.dash_style)
+                11 => ret_u32(s.dashes.len().to_u32())
+                12 => {
+                    let n = std.num.min(low_u32(args.r8).to_u64(), s.dashes.len())
+                    for i in 0u64..n { let _ = guest_wr_f32(args.rdx + i * 4u64, s.dashes[i]) }
+                    ret_u64(0)
+                }
+                _ => ret_u64(0)
+            }
+        }
+        .D2dDrawingStateBlock => match slot {
+            3 | 7 => {
+                let va = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload {
+                        .Ext(.D2dDrawingStateBlock(d)) => if slot == 3 { d.factory_va } else { d.text_params_va }
+                        _ => 0u64
+                    }
+                    .None => 0u64
+                }
+                d2d_get_resource_factory(mut st, va, args.rdx)
+                ret_u64(0)
+            }
+            4 => {
+                if args.rdx != 0 && guest_span_ok(args.rdx, 48u64) {
+                    if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dDrawingStateBlock(d)) {
+                        let _ = guest_wr_u32(args.rdx, d.antialias_mode)
+                        let _ = guest_wr_u32(args.rdx + 4, d.text_antialias_mode)
+                        let _ = guest_wr_u64(args.rdx + 8, d.tag1)
+                        let _ = guest_wr_u64(args.rdx + 16, d.tag2)
+                        let _ = guest_wr_matrix(args.rdx + 24, d.transform)
+                    }
+                }
+                ret_u64(0)
+            }
+            5 => {
+                if args.rdx != 0 && guest_span_ok(args.rdx, 48u64) && com_take(mut st, h) is .Some(entry) {
+                    if move entry.payload is .Ext(.D2dDrawingStateBlock(d)) {
+                        let next = move d
+                        next.antialias_mode = guest_rd_u32(args.rdx) ?? 0u32
+                        next.text_antialias_mode = guest_rd_u32(args.rdx + 4) ?? 0u32
+                        next.tag1 = guest_rd_u64(args.rdx + 8) ?? 0u64
+                        next.tag2 = guest_rd_u64(args.rdx + 16) ?? 0u64
+                        next.transform = guest_rd_matrix(args.rdx + 24) ?? D2dMatrix3x2.identity()
+                        entry.payload = .Ext(.D2dDrawingStateBlock(next))
+                        com_put(mut st, h, move entry)
+                    }
+                }
+                ret_u64(0)
+            }
+            6 => {
+                let old_tp = 0u64
+                if com_take(mut st, h) is .Some(entry) {
+                    if move entry.payload is .Ext(.D2dDrawingStateBlock(d)) {
+                        let next = move d
+                        old_tp = next.text_params_va
+                        next.text_params_va = args.rdx
+                        entry.payload = .Ext(.D2dDrawingStateBlock(next))
+                        com_put(mut st, h, move entry)
+                    }
+                }
+                if args.rdx != 0 { let _ = com_add_ref(mut st, args.rdx) }
+                if old_tp != 0 { let _ = com_release(mut st, old_tp) }
+                ret_u64(0)
+            }
+            _ => ret_u64(0)
+        }
+        .D2dLayer => {
+            if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dLayer(f, w, hgt)) {
+                if slot == 3 { d2d_get_resource_factory(mut st, f, args.rdx); return ret_u64(0) }
+                if slot == 4 && args.rdx != 0 {
+                    let _ = guest_wr_f32(args.rdx, w)
+                    let _ = guest_wr_f32(args.rdx + 4, hgt)
+                    return ret_u64(args.rdx)
+                }
+            }
+            ret_u64(0)
+        }
+        .D2dGradientStopCollection => match slot {
+            3 => {
+                let f = match st.slots[h.index.to_u64()].entry {
+                    .Some(e) => match e.payload { .Ext(.D2dGradientStopCollection(g)) => g.factory_va, _ => 0u64 }
+                    .None => 0u64
+                }
+                d2d_get_resource_factory(mut st, f, args.rdx)
+                ret_u64(0)
+            }
+            4 => ret_u32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dGradientStopCollection(g)) => g.stops.len().to_u32(), _ => 0u32 }
+                .None => 0u32
+            })
+            5 => {
+                if st.slots[h.index.to_u64()].entry is .Some(e) && e.payload is .Ext(.D2dGradientStopCollection(g)) {
+                    let n = std.num.min(low_u32(args.r8).to_u64(), g.stops.len())
+                    for i in 0u64..n {
+                        let _ = guest_wr_f32(args.rdx + i * 20u64, g.stops[i].position)
+                        let _ = guest_wr_color(args.rdx + i * 20u64 + 4u64, g.stops[i].color)
+                    }
+                }
+                ret_u64(0)
+            }
+            6 => ret_u32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dGradientStopCollection(g)) => g.gamma, _ => 0u32 }
+                .None => 0u32
+            })
+            7 => ret_u32(match st.slots[h.index.to_u64()].entry {
+                .Some(e) => match e.payload { .Ext(.D2dGradientStopCollection(g)) => g.extend_mode, _ => 0u32 }
+                .None => 0u32
+            })
+            _ => ret_u64(0)
+        }
+        _ => ret_u64(0)
+    }
+}
+
+priv fn dispatch_d2d_bitmap_obj(mut st: D2dState, slot: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = com_resolve_ext(st, args.rcx, .D2dBitmap) else { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    let bd = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => match e.payload {
+            .Ext(.D2dBitmap(b)) => (b.factory_va, b.wic_bitmap_va, b.dxgi_format, b.alpha_mode, b.dpi_x, b.dpi_y)
+            _ => return ret_u64(0)
+        }
+        .None => return ret_u64(0)
+    }
+    let (fva, wva, dxgi, alpha, dx, dy) = bd
+    match slot {
+        3 => { d2d_get_resource_factory(mut st, fva, args.rdx); ret_u64(0) }
+        4 | 5 => {
+            if args.rdx == 0 { return ret_u64(0) }
+            let (pw, ph) = match source_get_meta(st, wva) { .Ok((w, hgt, _, _, _)) => (w, hgt), .Err(_) => (0u32, 0u32) }
+            if slot == 4 {
+                let _ = guest_wr_f32(args.rdx, pw.to_f32() * 96.0f32 / dx)
+                let _ = guest_wr_f32(args.rdx + 4, ph.to_f32() * 96.0f32 / dy)
+            } else {
+                let _ = guest_wr_u32(args.rdx, pw)
+                let _ = guest_wr_u32(args.rdx + 4, ph)
+            }
+            ret_u64(args.rdx)
+        }
+        6 => {
+            if args.rdx != 0 { let _ = guest_wr_u32(args.rdx, dxgi); let _ = guest_wr_u32(args.rdx + 4, alpha) }
+            ret_u64(args.rdx)
+        }
+        7 => {
+            if args.rdx != 0 { let _ = guest_wr_f32(args.rdx, dx) }
+            if args.r8 != 0 { let _ = guest_wr_f32(args.r8, dy) }
+            ret_u64(0)
+        }
+        10 => {
+            // CopyFromMemory(dstRect, srcData, pitch)
+            let pitch = low_u32(args.r9).to_u64()
+            let .Some(wbh) = com_resolve_kind(st, wva, .WicBitmap) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(be) = com_take(mut st, wbh) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let hr = win32_abi_core.S_OK
+            if move be.payload is .WicBitmap(b) {
+                let next = move b
+                let (x0, y0, x1, y1) = if args.rdx != 0 && guest_span_ok(args.rdx, 16u64) {
+                    (guest_rd_u32(args.rdx) ?? 0u32, guest_rd_u32(args.rdx + 4) ?? 0u32, guest_rd_u32(args.rdx + 8) ?? 0u32, guest_rd_u32(args.rdx + 12) ?? 0u32)
+                } else { (0u32, 0u32, next.image.width, next.image.height) }
+                let bpp = next.image.format.bytes_per_pixel()
+                if x0 > x1 || y0 > y1 || x1 > next.image.width || y1 > next.image.height || pitch < (x1 - x0).to_u64() * bpp {
+                    hr = win32_abi_core.E_INVALIDARG
+                } else {
+                    let rb = (x1 - x0).to_u64() * bpp
+                    let row = Vec.zeroed_u8(rb)
+                    for y in 0u64..(y1 - y0).to_u64() {
+                        if (try port_guest_mem.read_into(args.r8 + y * pitch, mut row.view_of_mut())).is_err() {
+                            hr = win32_abi_core.E_INVALIDARG; break
+                        }
+                        let dst_o = (y0.to_u64() + y) * next.image.stride.to_u64() + x0.to_u64() * bpp
+                        for k in 0u64..rb { next.image.pixels[dst_o + k] = row[k] }
+                    }
+                }
+                be.payload = .WicBitmap(move next)
+                com_put(mut st, wbh, move be)
+            }
+            ret_hr(hr)
+        }
+        8 | 9 => {
+            // CopyFromBitmap / CopyFromRenderTarget
+            let src_wbmp = if slot == 8 {
+                match com_resolve_ext(st, args.r8, .D2dBitmap) {
+                    .Some(sh) => match st.slots[sh.index.to_u64()].entry {
+                        .Some(e) => match e.payload { .Ext(.D2dBitmap(sb)) => sb.wic_bitmap_va, _ => 0u64 }
+                        .None => 0u64
+                    }
+                    .None => 0u64
+                }
+            } else {
+                match d2d_rt_read_factory_and_bmp(st, args.r8) { .Some((_, sw, _, _, _, _)) => sw, .None => 0u64 }
+            }
+            if src_wbmp == 0 || src_wbmp == wva { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Ok(simg) = source_materialize(st, src_wbmp) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let dx0 = if args.rdx != 0 { guest_rd_u32(args.rdx) ?? 0u32 } else { 0u32 }
+            let dy0 = if args.rdx != 0 { guest_rd_u32(args.rdx + 4) ?? 0u32 } else { 0u32 }
+            let (sx0, sy0, sx1, sy1) = if args.r9 != 0 && guest_span_ok(args.r9, 16u64) {
+                (guest_rd_u32(args.r9) ?? 0u32, guest_rd_u32(args.r9 + 4) ?? 0u32, guest_rd_u32(args.r9 + 8) ?? 0u32, guest_rd_u32(args.r9 + 12) ?? 0u32)
+            } else { (0u32, 0u32, simg.width, simg.height) }
+            let .Some(wbh) = com_resolve_kind(st, wva, .WicBitmap) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            let .Some(be) = com_take(mut st, wbh) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
+            if move be.payload is .WicBitmap(b) {
+                let next = move b
+                let cw = std.num.min(sx1 - sx0, if dx0 < next.image.width { next.image.width - dx0 } else { 0u32 })
+                let ch = std.num.min(sy1 - sy0, if dy0 < next.image.height { next.image.height - dy0 } else { 0u32 })
+                let sbpp = simg.format.bytes_per_pixel()
+                let dbpp = next.image.format.bytes_per_pixel()
+                for y in 0u64..ch.to_u64() {
+                    for x in 0u64..cw.to_u64() {
+                        let so = (sy0.to_u64() + y) * simg.stride.to_u64() + (sx0.to_u64() + x) * sbpp
+                        let do_ = (dy0.to_u64() + y) * next.image.stride.to_u64() + (dx0.to_u64() + x) * dbpp
+                        let (r, g, bl, a) = decode_pixel_rgba8(simg.format, simg.pixels.view_of(), so)
+                        encode_pixel_rgba8(next.image.format, mut next.image.pixels.view_of_mut(), do_, r, g, bl, a)
+                    }
+                }
+                be.payload = .WicBitmap(move next)
+                com_put(mut st, wbh, move be)
+            }
+            ret_hr(win32_abi_core.S_OK)
+        }
+        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_d2d_grad_brush(mut st: D2dState, is_lin: bool, slot: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let kind: ExtComKind = if is_lin { .D2dLinearGradientBrush } else { .D2dRadialGradientBrush }
+    let .Some(h) = com_resolve_ext(st, args.rcx, kind) else { return bad_this_result(slot, args) }
+    if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    if slot == 3 || (is_lin && slot == 12) || (!is_lin && slot == 16) {
+        let va = match st.slots[h.index.to_u64()].entry {
+            .Some(e) => match e.payload {
+                .Ext(.D2dLinearGradientBrush(b)) => if slot == 3 { b.factory_va } else { b.stops_va }
+                .Ext(.D2dRadialGradientBrush(b)) => if slot == 3 { b.factory_va } else { b.stops_va }
+                _ => 0u64
+            }
+            .None => 0u64
+        }
+        d2d_get_resource_factory(mut st, va, args.rdx)
+        return ret_u64(0)
+    }
+    let .Some(entry) = com_take(mut st, h) else { return ret_u64(0) }
+    let res = ret_u64(0)
+    match move entry.payload {
+        .Ext(.D2dLinearGradientBrush(b)) => {
+            let n = b
+            match slot {
+                4 => { n.opacity = args.f32_arg(1) }
+                5 => { if guest_rd_matrix(args.rdx) is .Some(m) { n.transform = m } }
+                6 => { res = ret_f32(n.opacity) }
+                7 => { let _ = guest_wr_matrix(args.rdx, n.transform) }
+                8 => { n.start = D2dPoint2F.from_u64(args.rdx) }
+                9 => { n.end = D2dPoint2F.from_u64(args.rdx) }
+                10 => { if args.rdx != 0 { let _ = guest_wr_u64(args.rdx, n.start.to_u64()); res = ret_u64(args.rdx) } }
+                11 => { if args.rdx != 0 { let _ = guest_wr_u64(args.rdx, n.end.to_u64()); res = ret_u64(args.rdx) } }
+                _ => {}
+            }
+            entry.payload = .Ext(.D2dLinearGradientBrush(n))
+        }
+        .Ext(.D2dRadialGradientBrush(b)) => {
+            let n = move b
+            match slot {
+                4 => { n.opacity = args.f32_arg(1) }
+                5 => { if guest_rd_matrix(args.rdx) is .Some(m) { n.transform = m } }
+                6 => { res = ret_f32(n.opacity) }
+                7 => { let _ = guest_wr_matrix(args.rdx, n.transform) }
+                8 => { n.center = D2dPoint2F.from_u64(args.rdx) }
+                9 => { n.offset = D2dPoint2F.from_u64(args.rdx) }
+                10 => { n.radius_x = args.f32_arg(1) }
+                11 => { n.radius_y = args.f32_arg(1) }
+                12 => { if args.rdx != 0 { let _ = guest_wr_u64(args.rdx, n.center.to_u64()); res = ret_u64(args.rdx) } }
+                13 => { if args.rdx != 0 { let _ = guest_wr_u64(args.rdx, n.offset.to_u64()); res = ret_u64(args.rdx) } }
+                14 => { res = ret_f32(n.radius_x) }
+                15 => { res = ret_f32(n.radius_y) }
+                _ => {}
+            }
+            entry.payload = .Ext(.D2dRadialGradientBrush(move n))
+        }
+        other => { entry.payload = move other }
+    }
+    com_put(mut st, h, move entry)
+    res
+}
+
+priv fn dispatch_d2d_bmp_rt(mut st: D2dState, slot: u64, args: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    if com_resolve_ext(st, args.rcx, .D2dBitmapRenderTarget).is_none() { return bad_this_result(slot, args) }
+    if slot == 57 {
+        if args.rdx == 0 || !guest_wr_u64(args.rdx, 0) { return ret_hr(win32_abi_core.E_POINTER) }
+        let bva = match st.rt_extra.get_view(args.rcx) { .Some(e) => e.bitmap_va, .None => 0u64 }
+        if bva == 0 { return ret_hr(win32_abi_core.E_FAIL) }
+        let _ = com_add_ref(mut st, bva)
+        let _ = guest_wr_u64(args.rdx, bva)
+        return ret_hr(win32_abi_core.S_OK)
+    }
+    dispatch_d2d_rt(mut st, slot, args)
+}

@@ -46,7 +46,7 @@ priv fn dispatch_dw_factory(
             args.u32_arg(4), args.u32_arg(5), args.f32_arg(6), args.arg(7), args.arg(8),
         ))
         16 => ret_hr(dw_factory_create_typography(mut st, args.rcx, args.rdx))
-        17 => not_impl_out(args.rdx)
+        17 => ret_hr(dw_factory_get_gdi_interop(mut st, args.rcx, args.rdx))
         18 => ret_hr(dw_factory_create_text_layout(
             mut st, args.rcx, args.rdx, low_u32(args.r8), args.r9, args.f32_arg(4), args.f32_arg(5), args.arg(6),
         ))
@@ -70,7 +70,8 @@ priv fn dispatch_dw_factory(
             args.u32_arg(5), args.u32_arg(6), DWRITE_GRID_FIT_MODE_DEFAULT, args.arg(7),
         ))
         // IDWriteFactory2 (26..=30)
-        26 | 27 => not_impl_out(args.rdx)
+        26 => ret_hr(dw_factory_get_system_font_fallback(mut st, args.rcx, args.rdx))
+        27 => ret_hr(dw_factory_create_font_fallback_builder(mut st, args.rcx, args.rdx))
         28 => { guest_zero_out_ptr(args.arg(8)); ret_hr(DWRITE_E_NOCOLOR) }
         29 => ret_hr(dw_factory_create_rendering_params(
             mut st, args.rcx, args.f32_arg(1), args.f32_arg(2), args.f32_arg(3), args.f32_arg(4),
@@ -113,7 +114,7 @@ priv fn dispatch_dw_factory(
         44 => ret_hr(dw_factory_create_in_memory_loader(mut st, args.rcx, args.rdx))
         45 => not_impl_out(args.r9)
         46 => ret_u32(dw_factory_analyze_container_type(st, args.rcx, args.rdx, low_u32(args.r8)))
-        47 => not_impl_out(args.stack_arg(0))
+        47 => ret_hr(dw_factory_unpack_font_file(mut st, low_u32(args.rdx), args.r8, low_u32(args.r9), args.stack_arg(0)))
         // IDWriteFactory6 (48..=54)
         48 => ret_hr(dw_factory_create_font_face_ref_from_file_live(
             mut st, args.rcx, args.rdx, low_u32(args.r8), low_u32(args.r9), args.arg(6),
@@ -147,7 +148,7 @@ priv fn dispatch_dw_font_coll(
         5 => ret_hr(dw_font_coll_find_family_name(st, args.rcx, args.rdx, args.r8, args.r9))
         6 => ret_hr(dw_font_coll_get_font_from_face(mut st, args.rcx, args.rdx, args.r8))
         7 | 12 => ret_hr(dw_font_coll_get_font_set(mut st, args.rcx, args.rdx))
-        10 => not_impl_out(args.stack_arg(0))
+        10 => ret_hr(dw_font_coll_get_matching_fonts_live(mut st, args.rcx, args.rdx, args.stack_arg(0)))
         11 => ret_u32(dw_font_coll_get_family_model(st, args.rcx))
         13 => ret_u64(0)
         _ => ret_hr(win32_abi_core.E_NOTIMPL)
@@ -206,7 +207,7 @@ priv fn dispatch_dw_font(
         7 => ret_u32(dw_font_is_symbol(st, args.rcx).cast_unsigned())
         8 => ret_hr(dw_font_get_face_names(mut st, args.rcx, args.rdx))
         9 => ret_hr(dw_font_get_info_strings_live(mut st, args.rcx, low_u32(args.rdx), args.r8, args.r9))
-        10 => ret_u32(DWRITE_FONT_SIMULATIONS_NONE)
+        10 => ret_u32(dw_font_get_simulations_live(st, args.rcx))
         11 => { dw_font_get_metrics_live(st, args.rcx, args.rdx); ret_u64(0) }
         12 => ret_hr(dw_font_has_character_live(st, args.rcx, low_u32(args.rdx), args.r8))
         13 => ret_hr(dw_font_create_font_face(mut st, args.rcx, args.rdx))
@@ -221,6 +222,7 @@ priv fn dispatch_dw_font_face(
 ) -> DispatchResult needs { port_guest_mem.GuestMemSys, DWriteFontBackend, DWriteGeometrySinkHook } {
     if com_resolve_kind(st, args.rcx, .DWriteFontFace).is_none() { return bad_this_result(slot, args) }
     if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
+    if slot >= 18 { return dispatch_dw_font_face1_slot(st, slot, args) }
     match slot {
         3 => ret_u32(dw_font_face_get_type_live(st, args.rcx))
         4 => ret_hr(dw_font_face_get_files(mut st, args.rcx, args.rdx, args.r8))
@@ -238,7 +240,7 @@ priv fn dispatch_dw_font_face(
         ))
         13 => { dw_font_face_release_font_table(mut st, args.rcx, args.rdx); ret_u64(0) }
         14 => ret_hr(dw_font_face_get_glyph_run_outline_live(
-            st, args.rcx, args.f32_arg(1), args.r8, args.r9, args.arg(4),
+            mut st, args.rcx, args.f32_arg(1), args.r8, args.r9, args.arg(4),
             args.u32_arg(5), args.u32_arg(6).cast_signed(), args.u32_arg(7).cast_signed(), args.arg(8),
         ))
         15 => {
@@ -628,23 +630,12 @@ priv fn dispatch_dw_font_set(
     slot: u64,
     args: Win64Args,
 ) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
-    if com_resolve_kind(st, args.rcx, .DWriteFontSet).is_none() { return bad_this_result(slot, args) }
+    let .Some(h) = com_resolve_kind(st, args.rcx, .DWriteFontSet) else { return bad_this_result(slot, args) }
     if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
     match slot {
         3 => ret_u32(dw_font_set_get_count(st, args.rcx))
         4 => ret_hr(dw_font_set_get_face_ref(mut st, args.rcx, low_u32(args.rdx), args.r8))
-        5 | 6 => {
-            if args.r8 != 0 { let _ = guest_wr_u32(args.r8, DW_NOT_FOUND_INDEX) }
-            if args.r9 != 0 { let _ = guest_wr_i32(args.r9, win32_abi_core.FALSE) }
-            ret_hr(win32_abi_core.S_OK)
-        }
-        7 => not_impl_out(args.r8)
-        8 => not_impl_out(args.r9)
-        9 => not_impl_out(args.arg(4))
-        10 => { if args.r8 != 0 { let _ = guest_wr_u32(args.r8, 0) }; ret_hr(win32_abi_core.S_OK) }
-        11 => not_impl_out(args.arg(5))
-        12 => not_impl_out(args.r9)
-        _ => ret_hr(win32_abi_core.E_NOTIMPL)
+        _ => dispatch_dw_font_set_ext(mut st, h, slot, args)
     }
 }
 

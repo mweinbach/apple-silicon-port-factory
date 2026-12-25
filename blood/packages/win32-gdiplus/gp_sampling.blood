@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room GDI+ interpolation sampling (`Bilinear`, `Bicubic` Catmull-Rom,
+/// `NearestNeighbor`, `HighQualityBilinear`/`HighQualityBicubic` box-area
+/// downsampling) and multi-rectangle clip-region operations (`Replace`,
+/// `Intersect`, `Union`, `Xor`, `Exclude`, `Complement`).
+namespace win32_gdiplus
+
+// ---------------------------------------------------------------------------
+// Image sampling
+// ---------------------------------------------------------------------------
+
+priv fn clamp_idx_i64(v: i64, limit: u32) -> i64 {
+    if v < 0 { 0i64 } else if v >= limit.to_i64() { limit.to_i64() - 1i64 } else { v }
+}
+
+priv fn fetch_src_rgba_f64(
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    sx: i64,
+    sy: i64,
+) -> (f64, f64, f64, f64) {
+    let cx = clamp_idx_i64(sx, src_w)
+    let cy = clamp_idx_i64(sy, src_h)
+    let argb = sample_bmp_nearest(src_w, src_h, src_fmt, src_pixels, cx, cy) ?? 0u32
+    let (a, r, g, b) = unpack_argb(argb)
+    (r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+}
+
+priv fn clamp_round_u8(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    std.f64.floor(v + 0.5).to_u8()
+}
+
+priv fn catmull_rom_weight(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if ax < 1.0 {
+        1.5 * ax * ax * ax - 2.5 * ax * ax + 1.0
+    } else if ax < 2.0 {
+        -0.5 * ax * ax * ax + 2.5 * ax * ax - 4.0 * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+priv fn sample_bilinear(
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    fx: f64,
+    fy: f64,
+) -> u32 {
+    let ix = std.f64.floor(fx).to_i64()
+    let iy = std.f64.floor(fy).to_i64()
+    let tx = fx - ix.to_f64()
+    let ty = fy - iy.to_f64()
+    let (r00, g00, b00, a00) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix, iy)
+    let (r10, g10, b10, a10) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix + 1i64, iy)
+    let (r01, g01, b01, a01) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix, iy + 1i64)
+    let (r11, g11, b11, a11) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix + 1i64, iy + 1i64)
+    let wx0 = 1.0 - tx
+    let wy0 = 1.0 - ty
+    let r = (r00 * wx0 + r10 * tx) * wy0 + (r01 * wx0 + r11 * tx) * ty
+    let g = (g00 * wx0 + g10 * tx) * wy0 + (g01 * wx0 + g11 * tx) * ty
+    let b = (b00 * wx0 + b10 * tx) * wy0 + (b01 * wx0 + b11 * tx) * ty
+    let a = (a00 * wx0 + a10 * tx) * wy0 + (a01 * wx0 + a11 * tx) * ty
+    pack_argb(clamp_round_u8(a), clamp_round_u8(r), clamp_round_u8(g), clamp_round_u8(b))
+}
+
+priv fn sample_bicubic(
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    fx: f64,
+    fy: f64,
+) -> u32 {
+    let ix = std.f64.floor(fx).to_i64()
+    let iy = std.f64.floor(fy).to_i64()
+    let tx = fx - ix.to_f64()
+    let ty = fy - iy.to_f64()
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let sa = 0.0
+    let wsum = 0.0
+    for j in -1i64..3i64 {
+        let wy = catmull_rom_weight(j.to_f64() - ty)
+        for i in -1i64..3i64 {
+            let w = wy * catmull_rom_weight(i.to_f64() - tx)
+            let (r, g, b, a) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix + i, iy + j)
+            sr += r * w
+            sg += g * w
+            sb += b * w
+            sa += a * w
+            wsum += w
+        }
+    }
+    if wsum != 0.0 {
+        sr = sr / wsum
+        sg = sg / wsum
+        sb = sb / wsum
+        sa = sa / wsum
+    }
+    pack_argb(clamp_round_u8(sa), clamp_round_u8(sr), clamp_round_u8(sg), clamp_round_u8(sb))
+}
+
+priv fn sample_box_area(
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    x0_in: f64,
+    y0_in: f64,
+    x1_in: f64,
+    y1_in: f64,
+) -> u32 {
+    let x0 = std.f64.max(0.0, std.f64.min(x0_in, x1_in))
+    let x1 = std.f64.min(src_w.to_f64(), std.f64.max(x0_in, x1_in))
+    let y0 = std.f64.max(0.0, std.f64.min(y0_in, y1_in))
+    let y1 = std.f64.min(src_h.to_f64(), std.f64.max(y0_in, y1_in))
+    if x1 <= x0 || y1 <= y0 { return 0u32 }
+    let ix0 = std.f64.floor(x0).to_i64()
+    let ix1 = std.f64.ceil(x1).to_i64()
+    let iy0 = std.f64.floor(y0).to_i64()
+    let iy1 = std.f64.ceil(y1).to_i64()
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let sa = 0.0
+    let area = 0.0
+    for iy in iy0..iy1 {
+        let oy = std.f64.min(y1, (iy + 1i64).to_f64()) - std.f64.max(y0, iy.to_f64())
+        if oy <= 0.0 { continue }
+        for ix in ix0..ix1 {
+            let ox = std.f64.min(x1, (ix + 1i64).to_f64()) - std.f64.max(x0, ix.to_f64())
+            if ox <= 0.0 { continue }
+            let w = ox * oy
+            let (r, g, b, a) = fetch_src_rgba_f64(src_w, src_h, src_fmt, src_pixels, ix, iy)
+            sr += r * w
+            sg += g * w
+            sb += b * w
+            sa += a * w
+            area += w
+        }
+    }
+    if area <= 0.0 { return 0u32 }
+    pack_argb(
+        clamp_round_u8(sa / area),
+        clamp_round_u8(sr / area),
+        clamp_round_u8(sg / area),
+        clamp_round_u8(sb / area),
+    )
+}
+
+priv fn raster_draw_image_ext(
+    mut dst: BitmapObj,
+    src_w: u32,
+    src_h: u32,
+    src_fmt: SupportedPixelFormat,
+    src_pixels: [u8],
+    m: GpMatrix,
+    clip: Option<GpRectF>,
+    comp_mode: u32,
+    interp_mode: i32,
+    clip_rects: Option<Vec<GpRectF>>,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+) {
+    if dw == 0.0 || dh == 0.0 || sw == 0.0 || sh == 0.0 || src_w == 0 || src_h == 0 { return }
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy)
+        || !std.f64.is_finite(dw) || !std.f64.is_finite(dh)
+        || !std.f64.is_finite(sx) || !std.f64.is_finite(sy)
+        || !std.f64.is_finite(sw) || !std.f64.is_finite(sh)
+    {
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = clip_bounds_px(dst.width, dst.height, clip)
+    if cx0 >= cx1 || cy0 >= cy1 { return }
+    let min_lx = std.f64.min(dx, dx + dw)
+    let min_ly = std.f64.min(dy, dy + dh)
+    let .Some(bbox) = transform_rect_bbox(m, min_lx, min_ly, std.f64.abs(dw), std.f64.abs(dh)) else { return }
+    let (bx0, by0, bx1, by1) = intersect_span(bbox, cx0, cy0, cx1, cy1)
+    if bx0 >= bx1 || by0 >= by1 { return }
+    let .Some(inv) = matrix_invert(m) else { return }
+    let eff_mode = match interp_mode {
+        INTERPOLATION_MODE_DEFAULT | INTERPOLATION_MODE_LOW_QUALITY => INTERPOLATION_MODE_BILINEAR
+        INTERPOLATION_MODE_HIGH_QUALITY => INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC
+        _ => interp_mode
+    }
+    let step_x = std.f64.abs(sw / dw) * std.f64.sqrt(inv.m11.to_f64() * inv.m11.to_f64() + inv.m12.to_f64() * inv.m12.to_f64())
+    let step_y = std.f64.abs(sh / dh) * std.f64.sqrt(inv.m21.to_f64() * inv.m21.to_f64() + inv.m22.to_f64() * inv.m22.to_f64())
+    let is_down = step_x > 1.0 || step_y > 1.0
+    for py in by0..by1 {
+        let cy = py.to_f64() + 0.5
+        for px in bx0..bx1 {
+            if !opt_clip_contains(clip_rects, px, py) { continue }
+            let cx = px.to_f64() + 0.5
+            let (lx, ly) = matrix_apply_f64(inv, cx, cy)
+            let u = (lx - dx) / dw
+            let v = (ly - dy) / dh
+            if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 { continue }
+            let src_cx = sx + u * sw
+            let src_cy = sy + v * sh
+            let argb_opt: Option<u32> = if eff_mode == INTERPOLATION_MODE_NEAREST_NEIGHBOR {
+                let ix = clamp_f64_to_i64(std.f64.floor(src_cx), -1, src_w.to_i64())
+                let iy = clamp_f64_to_i64(std.f64.floor(src_cy), -1, src_h.to_i64())
+                sample_bmp_nearest(src_w, src_h, src_fmt, src_pixels, ix, iy)
+            } else if (eff_mode == INTERPOLATION_MODE_HIGH_QUALITY_BILINEAR
+                || eff_mode == INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC) && is_down
+            {
+                let hx = step_x * 0.5
+                let hy = step_y * 0.5
+                .Some(sample_box_area(src_w, src_h, src_fmt, src_pixels, src_cx - hx, src_cy - hy, src_cx + hx, src_cy + hy))
+            } else if eff_mode == INTERPOLATION_MODE_BICUBIC
+                || eff_mode == INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC
+            {
+                .Some(sample_bicubic(src_w, src_h, src_fmt, src_pixels, src_cx - 0.5, src_cy - 0.5))
+            } else {
+                .Some(sample_bilinear(src_w, src_h, src_fmt, src_pixels, src_cx - 0.5, src_cy - 0.5))
+            }
+            if argb_opt is .Some(argb) {
+                bmp_blend_pixel(mut dst, px, py, argb, comp_mode)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-rectangle clip regions (`Xor`, `Exclude`, `Complement`)
+// ---------------------------------------------------------------------------
+
+priv struct ClipSavedEntry {
+    state_id: u32
+    rects: Option<Vec<GpRectF>>
+}
+
+priv struct GraphicsExtra {
+    clip_rects: Option<Vec<GpRectF>> = .None
+    saved: Vec<ClipSavedEntry> = Vec.new()
+}
+
+priv fn clone_opt_rects(o: Option<Vec<GpRectF>>) -> Option<Vec<GpRectF>> {
+    match o {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+priv fn opt_clip_contains(o: Option<Vec<GpRectF>>, px: u32, py: u32) -> bool {
+    let .Some(rs) = o else { return true }
+    let cx = (px.to_f64() + 0.5).to_f32()
+    let cy = (py.to_f64() + 0.5).to_f32()
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        if cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rect_is_empty(r: GpRectF) -> bool {
+    r.width <= 0.0 || r.height <= 0.0
+}
+
+priv fn rect_subtract_one(a: GpRectF, b: GpRectF, mut out: Vec<GpRectF>) {
+    if rect_is_empty(a) { return }
+    let ax0 = a.x
+    let ay0 = a.y
+    let ax1 = a.x + a.width
+    let ay1 = a.y + a.height
+    let bx0 = std.f32.max(ax0, b.x)
+    let by0 = std.f32.max(ay0, b.y)
+    let bx1 = std.f32.min(ax1, b.x + b.width)
+    let by1 = std.f32.min(ay1, b.y + b.height)
+    if bx1 <= bx0 || by1 <= by0 {
+        out.push(a)
+        return
+    }
+    if by0 > ay0 {
+        out.push(GpRectF { x: ax0, y: ay0, width: ax1 - ax0, height: by0 - ay0 })
+    }
+    if by1 < ay1 {
+        out.push(GpRectF { x: ax0, y: by1, width: ax1 - ax0, height: ay1 - by1 })
+    }
+    if bx0 > ax0 {
+        out.push(GpRectF { x: ax0, y: by0, width: bx0 - ax0, height: by1 - by0 })
+    }
+    if bx1 < ax1 {
+        out.push(GpRectF { x: bx1, y: by0, width: ax1 - bx1, height: by1 - by0 })
+    }
+}
+
+priv fn rects_subtract_rect(rs: [GpRectF], b: GpRectF) -> Vec<GpRectF> {
+    let out: Vec<GpRectF> = Vec.new()
+    for i in 0u64..rs.len() {
+        rect_subtract_one(rs[i], b, mut out)
+    }
+    out
+}
+
+priv fn rect_subtract_rects(a: GpRectF, cuts: [GpRectF]) -> Vec<GpRectF> {
+    let cur: Vec<GpRectF> = Vec.new()
+    if !rect_is_empty(a) { cur.push(a) }
+    for i in 0u64..cuts.len() {
+        if cur.is_empty() { break }
+        cur = rects_subtract_rect(cur.view_of(), cuts[i])
+    }
+    cur
+}
+
+priv fn rects_intersect_rect(rs: [GpRectF], b: GpRectF) -> Vec<GpRectF> {
+    let out: Vec<GpRectF> = Vec.new()
+    if rect_is_empty(b) { return out }
+    for i in 0u64..rs.len() {
+        let a = rs[i]
+        let x0 = std.f32.max(a.x, b.x)
+        let y0 = std.f32.max(a.y, b.y)
+        let x1 = std.f32.min(a.x + a.width, b.x + b.width)
+        let y1 = std.f32.min(a.y + a.height, b.y + b.height)
+        if x1 > x0 && y1 > y0 {
+            out.push(GpRectF { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+        }
+    }
+    out
+}
+
+priv fn rects_bounding_box(rs: [GpRectF]) -> GpRectF {
+    if rs.is_empty() { return GpRectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+    let x0 = rs[0].x
+    let y0 = rs[0].y
+    let x1 = rs[0].x + rs[0].width
+    let y1 = rs[0].y + rs[0].height
+    for i in 1u64..rs.len() {
+        let r = rs[i]
+        x0 = std.f32.min(x0, r.x)
+        y0 = std.f32.min(y0, r.y)
+        x1 = std.f32.max(x1, r.x + r.width)
+        y1 = std.f32.max(y1, r.y + r.height)
+    }
+    GpRectF { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+priv const CLIP_INF_RECT: GpRectF = GpRectF {
+    x: -4_194_304.0
+    y: -4_194_304.0
+    width: 8_388_608.0
+    height: 8_388_608.0
+}
+
+priv fn gfx_get_clip_rects(st: GdiplusState, g_h: u64) -> Option<Vec<GpRectF>> {
+    match st.gfx_extra.get_view(g_h) {
+        .Some(gx) => clone_opt_rects(gx.clip_rects)
+        .None => .None
+    }
+}
+
+priv fn gfx_set_clip_rects(mut st: GdiplusState, g_h: u64, move rs: Option<Vec<GpRectF>>) {
+    let gx = st.gfx_extra.remove(g_h) ?? GraphicsExtra {}
+    gx.clip_rects = move rs
+    if gx.clip_rects.is_some() || !gx.saved.is_empty() {
+        st.gfx_extra.insert(g_h, move gx)
+    }
+}
+
+priv fn gfx_apply_clip_combine(
+    mut st: GdiplusState,
+    g_h: u64,
+    cur_clip: Option<GpRectF>,
+    rect: GpRectF,
+    mode: u32,
+) -> Option<GpRectF> {
+    if mode == COMBINE_MODE_REPLACE {
+        gfx_set_clip_rects(mut st, g_h, .None)
+        return .Some(rect)
+    }
+    let existing = gfx_get_clip_rects(st, g_h)
+    let cur_vec: Vec<GpRectF> = match move existing {
+        .Some(v) => move v
+        .None => match cur_clip {
+            .None => [CLIP_INF_RECT]
+            .Some(r) => if rect_is_empty(r) { Vec.new() } else { [r] }
+        }
+    }
+    let next: Vec<GpRectF> = match mode {
+        COMBINE_MODE_INTERSECT => rects_intersect_rect(cur_vec.view_of(), rect)
+        COMBINE_MODE_UNION => {
+            if cur_clip.is_none() && gfx_get_clip_rects(st, g_h).is_none() {
+                return .None
+            }
+            let extra = rect_subtract_rects(rect, cur_vec.view_of())
+            let out = move cur_vec
+            for i in 0u64..extra.len() { out.push(extra[i]) }
+            out
+        }
+        COMBINE_MODE_EXCLUDE => rects_subtract_rect(cur_vec.view_of(), rect)
+        COMBINE_MODE_COMPLEMENT => rect_subtract_rects(rect, cur_vec.view_of())
+        COMBINE_MODE_XOR => {
+            let left = rects_subtract_rect(cur_vec.view_of(), rect)
+            let right = rect_subtract_rects(rect, cur_vec.view_of())
+            for i in 0u64..right.len() { left.push(right[i]) }
+            left
+        }
+        _ => cur_vec
+    }
+    let bbox = rects_bounding_box(next.view_of())
+    if next.len() <= 1u64 {
+        gfx_set_clip_rects(mut st, g_h, .None)
+    } else {
+        gfx_set_clip_rects(mut st, g_h, .Some(move next))
+    }
+    .Some(bbox)
+}
+
+priv fn gfx_save_clip_extra(mut st: GdiplusState, g_h: u64, state_id: u32) {
+    let cur = gfx_get_clip_rects(st, g_h)
+    let gx = st.gfx_extra.remove(g_h) ?? GraphicsExtra {}
+    gx.saved.push(ClipSavedEntry { state_id, rects: move cur })
+    st.gfx_extra.insert(g_h, move gx)
+}
+
+priv fn gfx_restore_clip_extra(mut st: GdiplusState, g_h: u64, state_id: u32) {
+    let .Some(gx) = st.gfx_extra.remove(g_h) else { return }
+    let pos_opt: Option<u64> = for i in 0u64..gx.saved.len() {
+        let rev = gx.saved.len() - 1u64 - i
+        if gx.saved[rev].state_id == state_id { break .Some(rev) }
+    } else {
+        .None
+    }
+    if pos_opt is .Some(pos) {
+        gx.clip_rects = clone_opt_rects(gx.saved[pos].rects)
+        while gx.saved.len() > pos {
+            let _ = gx.saved.try_pop()
+        }
+    }
+    if gx.clip_rects.is_some() || !gx.saved.is_empty() {
+        st.gfx_extra.insert(g_h, move gx)
+    }
+}
+
+priv fn mask_draw_with_clip_rects(
+    mut bmp: BitmapObj,
+    saved_pixels: [u8],
+    clip_rects: [GpRectF],
+) {
+    let w = bmp.width
+    let h = bmp.height
+    for py in 0u32..h {
+        let cy = (py.to_f64() + 0.5).to_f32()
+        for px in 0u32..w {
+            let cx = (px.to_f64() + 0.5).to_f32()
+            let inside = for i in 0u64..clip_rects.len() {
+                let r = clip_rects[i]
+                if cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !inside {
+                let o = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                bmp.pixels[o] = saved_pixels[o]
+                bmp.pixels[o + 1u64] = saved_pixels[o + 1u64]
+                bmp.pixels[o + 2u64] = saved_pixels[o + 2u64]
+                bmp.pixels[o + 3u64] = saved_pixels[o + 3u64]
+            }
+        }
+    }
+}

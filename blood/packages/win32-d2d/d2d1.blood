@@ -707,24 +707,50 @@ priv fn read_brush_rgba(st: D2dState, brush_va: u64) -> Option<(f64, f64, f64, f
 
 priv fn rt_mark_error(mut st: D2dState, h: ComHandle, err: i32) {
     let .Some(entry) = com_take(mut st, h) else { return }
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        if next.last_error == win32_abi_core.S_OK {
-            next.last_error = err
+    match move entry.payload {
+        .D2dRenderTarget(rt) => {
+            let next = move rt
+            if next.last_error == win32_abi_core.S_OK { next.last_error = err }
+            entry.payload = .D2dRenderTarget(move next)
         }
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
+        .Ext(.D2dBitmapRenderTarget(rt)) => {
+            let next = move rt
+            if next.last_error == win32_abi_core.S_OK { next.last_error = err }
+            entry.payload = .Ext(.D2dBitmapRenderTarget(move next))
+        }
+        other => { entry.payload = move other }
     }
+    com_put(mut st, h, move entry)
 }
 
 priv fn rt_snapshot(st: D2dState, h: ComHandle) -> Option<(u64, D2dMatrix3x2, f32, f32, bool)> {
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => .Some((rt.wic_bitmap_va, rt.transform, rt.dpi_x, rt.dpi_y, rt.in_draw))
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => .Some((rt.wic_bitmap_va, rt.transform, rt.dpi_x, rt.dpi_y, rt.in_draw))
             _ => .None
         }
         .None => .None
     }
+}
+
+priv fn rt_take_data(mut st: D2dState, h: ComHandle) -> Option<(u64, u64, D2dRenderTargetData, bool)> {
+    let entry = com_take(mut st, h)?
+    let gva = entry.guest_va
+    let rc = entry.ref_count
+    match move entry.payload {
+        .D2dRenderTarget(rt) => .Some((gva, rc, move rt, false))
+        .Ext(.D2dBitmapRenderTarget(rt)) => .Some((gva, rc, move rt, true))
+        other => {
+            entry.payload = move other
+            com_put(mut st, h, move entry)
+            .None
+        }
+    }
+}
+
+priv fn rt_put_data(mut st: D2dState, h: ComHandle, guest_va: u64, ref_count: u64, move rt: D2dRenderTargetData, is_bmp: bool) {
+    let payload: ComPayload = if is_bmp { .Ext(.D2dBitmapRenderTarget(move rt)) } else { .D2dRenderTarget(move rt) }
+    com_put(mut st, h, ComEntry { guest_va, ref_count, payload: move payload })
 }
 
 // ---------------------------------------------------------------------------
@@ -733,10 +759,10 @@ priv fn rt_snapshot(st: D2dState, h: ComHandle) -> Option<(u64, D2dMatrix3x2, f3
 
 pub fn d2d_rt_get_factory(mut st: D2dState, this_va: u64, out_factory_va: u64) needs { port_guest_mem.GuestMemSys } {
     if out_factory_va == 0 { return }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     let fac_va = match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => rt.factory_va
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => rt.factory_va
             _ => 0u64
         }
         .None => 0u64
@@ -760,7 +786,7 @@ pub fn d2d_rt_create_solid_color_brush(
     if !guest_wr_u64(out_brush_va, 0) {
         return win32_abi_core.E_POINTER
     }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else {
+    let .Some(h) = rt_resolve_any(st, this_va) else {
         return win32_abi_core.E_INVALIDARG
     }
     let .Some(color) = guest_rd_color(color_va) else {
@@ -776,7 +802,7 @@ pub fn d2d_rt_create_solid_color_brush(
     }
     let factory_va = match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => rt.factory_va
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => rt.factory_va
             _ => 0u64
         }
         .None => 0u64
@@ -797,15 +823,12 @@ pub fn d2d_rt_create_solid_color_brush(
 }
 
 pub fn d2d_rt_begin_draw(mut st: D2dState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
-    let .Some(entry) = com_take(mut st, h) else { return }
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        next.in_draw = true
-        next.last_error = win32_abi_core.S_OK
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
-    }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
+    let .Some((gva, rc, rt, is_bmp)) = rt_take_data(mut st, h) else { return }
+    let next = move rt
+    next.in_draw = true
+    next.last_error = win32_abi_core.S_OK
+    rt_put_data(mut st, h, gva, rc, move next, is_bmp)
 }
 
 pub fn d2d_rt_end_draw(
@@ -814,29 +837,26 @@ pub fn d2d_rt_end_draw(
     out_tag1_va: u64,
     out_tag2_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else {
+    let .Some(h) = rt_resolve_any(st, this_va) else {
         return win32_abi_core.E_INVALIDARG
     }
-    let .Some(entry) = com_take(mut st, h) else { return win32_abi_core.E_INVALIDARG }
+    let .Some((gva, rc, rt, is_bmp)) = rt_take_data(mut st, h) else { return win32_abi_core.E_INVALIDARG }
     let hr = win32_abi_core.S_OK
     let t1: u64 = 0
     let t2: u64 = 0
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        if !next.in_draw {
-            hr = D2DERR_WRONG_STATE
-        } else {
-            next.in_draw = false
-            hr = next.last_error
-            if hr < 0 {
-                t1 = next.tag1
-                t2 = next.tag2
-            }
-            next.last_error = win32_abi_core.S_OK
+    let next = move rt
+    if !next.in_draw {
+        hr = D2DERR_WRONG_STATE
+    } else {
+        next.in_draw = false
+        hr = next.last_error
+        if hr < 0 {
+            t1 = next.tag1
+            t2 = next.tag2
         }
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
+        next.last_error = win32_abi_core.S_OK
     }
+    rt_put_data(mut st, h, gva, rc, move next, is_bmp)
     if out_tag1_va != 0 { let _ = guest_wr_u64(out_tag1_va, t1) }
     if out_tag2_va != 0 { let _ = guest_wr_u64(out_tag2_va, t2) }
     hr
@@ -848,12 +868,12 @@ pub fn d2d_rt_flush(
     out_tag1_va: u64,
     out_tag2_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else {
+    let .Some(h) = rt_resolve_any(st, this_va) else {
         return win32_abi_core.E_INVALIDARG
     }
     let (hr, t1, t2) = match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => {
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => {
                 if rt.last_error < 0 { (rt.last_error, rt.tag1, rt.tag2) } else { (win32_abi_core.S_OK, 0u64, 0u64) }
             }
             _ => (win32_abi_core.E_INVALIDARG, 0u64, 0u64)
@@ -866,7 +886,7 @@ pub fn d2d_rt_flush(
 }
 
 pub fn d2d_rt_clear(mut st: D2dState, this_va: u64, color_va: u64) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     let .Some((bmp_va, _, _, _, in_draw)) = rt_snapshot(st, h) else { return }
     if !in_draw {
         rt_mark_error(mut st, h, D2DERR_WRONG_STATE)
@@ -900,7 +920,7 @@ pub fn d2d_rt_fill_rectangle(
     rect_va: u64,
     brush_va: u64,
 ) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     let .Some((bmp_va, tm, dpi_x, dpi_y, in_draw)) = rt_snapshot(st, h) else { return }
     if !in_draw {
         rt_mark_error(mut st, h, D2DERR_WRONG_STATE)
@@ -934,7 +954,7 @@ pub fn d2d_rt_draw_line(
     stroke_width: f32,
     _stroke_style_va: u64,
 ) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     let .Some((bmp_va, tm, dpi_x, dpi_y, in_draw)) = rt_snapshot(st, h) else { return }
     if !in_draw {
         rt_mark_error(mut st, h, D2DERR_WRONG_STATE)
@@ -962,22 +982,19 @@ pub fn d2d_rt_draw_line(
 
 pub fn d2d_rt_set_transform(mut st: D2dState, this_va: u64, matrix_va: u64) needs { port_guest_mem.GuestMemSys } {
     let .Some(m) = guest_rd_matrix(matrix_va) else { return }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
-    let .Some(entry) = com_take(mut st, h) else { return }
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        next.transform = m
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
-    }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
+    let .Some((gva, rc, rt, is_bmp)) = rt_take_data(mut st, h) else { return }
+    let next = move rt
+    next.transform = m
+    rt_put_data(mut st, h, gva, rc, move next, is_bmp)
 }
 
 pub fn d2d_rt_get_transform(st: D2dState, this_va: u64, out_matrix_va: u64) needs { port_guest_mem.GuestMemSys } {
     if out_matrix_va == 0 { return }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => { let _ = guest_wr_matrix(out_matrix_va, rt.transform) }
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => { let _ = guest_wr_matrix(out_matrix_va, rt.transform) }
             _ => {}
         }
         .None => {}
@@ -985,22 +1002,19 @@ pub fn d2d_rt_get_transform(st: D2dState, this_va: u64, out_matrix_va: u64) need
 }
 
 pub fn d2d_rt_set_tags(mut st: D2dState, this_va: u64, tag1: u64, tag2: u64) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
-    let .Some(entry) = com_take(mut st, h) else { return }
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        next.tag1 = tag1
-        next.tag2 = tag2
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
-    }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
+    let .Some((gva, rc, rt, is_bmp)) = rt_take_data(mut st, h) else { return }
+    let next = move rt
+    next.tag1 = tag1
+    next.tag2 = tag2
+    rt_put_data(mut st, h, gva, rc, move next, is_bmp)
 }
 
 pub fn d2d_rt_get_tags(st: D2dState, this_va: u64, out_tag1_va: u64, out_tag2_va: u64) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => {
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => {
                 if out_tag1_va != 0 { let _ = guest_wr_u64(out_tag1_va, rt.tag1) }
                 if out_tag2_va != 0 { let _ = guest_wr_u64(out_tag2_va, rt.tag2) }
             }
@@ -1014,27 +1028,24 @@ pub fn d2d_rt_set_dpi(mut st: D2dState, this_va: u64, dpi_x: f32, dpi_y: f32) ne
     if dpi_x < 0.0 || dpi_y < 0.0 || !std.f32.is_finite(dpi_x) || !std.f32.is_finite(dpi_y) {
         return
     }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
-    let .Some(entry) = com_take(mut st, h) else { return }
-    if move entry.payload is .D2dRenderTarget(rt) {
-        let next = move rt
-        if dpi_x == 0.0 && dpi_y == 0.0 {
-            next.dpi_x = DEFAULT_DPI
-            next.dpi_y = DEFAULT_DPI
-        } else {
-            next.dpi_x = if dpi_x == 0.0 { DEFAULT_DPI } else { dpi_x }
-            next.dpi_y = if dpi_y == 0.0 { DEFAULT_DPI } else { dpi_y }
-        }
-        entry.payload = .D2dRenderTarget(move next)
-        com_put(mut st, h, move entry)
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
+    let .Some((gva, rc, rt, is_bmp)) = rt_take_data(mut st, h) else { return }
+    let next = move rt
+    if dpi_x == 0.0 && dpi_y == 0.0 {
+        next.dpi_x = DEFAULT_DPI
+        next.dpi_y = DEFAULT_DPI
+    } else {
+        next.dpi_x = if dpi_x == 0.0 { DEFAULT_DPI } else { dpi_x }
+        next.dpi_y = if dpi_y == 0.0 { DEFAULT_DPI } else { dpi_y }
     }
+    rt_put_data(mut st, h, gva, rc, move next, is_bmp)
 }
 
 pub fn d2d_rt_get_dpi(st: D2dState, this_va: u64, out_dpi_x_va: u64, out_dpi_y_va: u64) needs { port_guest_mem.GuestMemSys } {
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => {
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => {
                 if out_dpi_x_va != 0 { let _ = guest_wr_f32(out_dpi_x_va, rt.dpi_x) }
                 if out_dpi_y_va != 0 { let _ = guest_wr_f32(out_dpi_y_va, rt.dpi_y) }
             }
@@ -1063,10 +1074,10 @@ priv fn rt_pixel_dims(st: D2dState, h: ComHandle) -> (u32, u32, f32, f32) needs 
 /// `ID2D1RenderTarget::GetPixelFormat` (MSVC x64 hidden `sret` in `rdx`).
 pub fn d2d_rt_get_pixel_format(st: D2dState, this_va: u64, out_fmt_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if out_fmt_va == 0 { return 0 }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return out_fmt_va }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return out_fmt_va }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
-            .D2dRenderTarget(rt) => {
+            .D2dRenderTarget(rt) | .Ext(.D2dBitmapRenderTarget(rt)) => {
                 if guest_span_ok(out_fmt_va, 8) {
                     let _ = guest_wr_u32(out_fmt_va, rt.dxgi_format)
                     let _ = guest_wr_u32(out_fmt_va + 4, rt.alpha_mode)
@@ -1082,7 +1093,7 @@ pub fn d2d_rt_get_pixel_format(st: D2dState, this_va: u64, out_fmt_va: u64) -> u
 /// `ID2D1RenderTarget::GetSize` (DIPs; MSVC x64 hidden `sret` in `rdx`).
 pub fn d2d_rt_get_size(st: D2dState, this_va: u64, out_size_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if out_size_va == 0 { return 0 }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return out_size_va }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return out_size_va }
     let (pw, ph, dpi_x, dpi_y) = rt_pixel_dims(st, h)
     let dw = pw.to_f32() * DEFAULT_DPI / dpi_x
     let dh = ph.to_f32() * DEFAULT_DPI / dpi_y
@@ -1096,7 +1107,7 @@ pub fn d2d_rt_get_size(st: D2dState, this_va: u64, out_size_va: u64) -> u64 need
 /// `ID2D1RenderTarget::GetPixelSize` (pixels; MSVC x64 hidden `sret` in `rdx`).
 pub fn d2d_rt_get_pixel_size(st: D2dState, this_va: u64, out_size_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if out_size_va == 0 { return 0 }
-    let .Some(h) = com_resolve_kind(st, this_va, .D2dRenderTarget) else { return out_size_va }
+    let .Some(h) = rt_resolve_any(st, this_va) else { return out_size_va }
     let (pw, ph, _, _) = rt_pixel_dims(st, h)
     if guest_span_ok(out_size_va, 8) {
         let _ = guest_wr_u32(out_size_va, pw)

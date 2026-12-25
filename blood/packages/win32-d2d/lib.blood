@@ -100,7 +100,7 @@ pub const METHOD_WIC_FRAME_BASE: u64 = METHOD_WIC_DECODER_BASE + IWIC_BITMAP_DEC
 pub const METHOD_WIC_STREAM_BASE: u64 = METHOD_WIC_FRAME_BASE + IWIC_BITMAP_FRAME_DECODE_VTABLE_SLOTS
 pub const METHOD_WIC_CLASS_FACTORY_BASE: u64 = METHOD_WIC_STREAM_BASE + IWIC_STREAM_VTABLE_SLOTS
 pub const METHOD_DW_FONT_FACE_BASE: u64 = METHOD_WIC_CLASS_FACTORY_BASE + ICLASS_FACTORY_VTABLE_SLOTS
-pub const METHOD_DW_TEXT_ANALYZER_BASE: u64 = METHOD_DW_FONT_FACE_BASE + IDWRITE_FONT_FACE_VTABLE_SLOTS
+pub const METHOD_DW_TEXT_ANALYZER_BASE: u64 = METHOD_DW_FONT_FACE_BASE + IDWRITE_FONT_FACE1_VTABLE_SLOTS
 pub const METHOD_DW_FONT_LIST_BASE: u64 = METHOD_DW_TEXT_ANALYZER_BASE + IDWRITE_TEXT_ANALYZER_VTABLE_SLOTS
 pub const METHOD_DW_FONT_FILE_BASE: u64 = METHOD_DW_FONT_LIST_BASE + IDWRITE_FONT_LIST_VTABLE_SLOTS
 pub const METHOD_DW_LOCAL_LOADER_BASE: u64 = METHOD_DW_FONT_FILE_BASE + IDWRITE_FONT_FILE_VTABLE_SLOTS
@@ -114,9 +114,9 @@ pub const METHOD_DW_NUM_SUB_BASE: u64 = METHOD_DW_TYPOGRAPHY_BASE + IDWRITE_TYPO
 pub const METHOD_DW_RENDERING_PARAMS_BASE: u64 = METHOD_DW_NUM_SUB_BASE + IDWRITE_NUMBER_SUBSTITUTION_VTABLE_SLOTS
 pub const METHOD_DW_INLINE_OBJ_BASE: u64 = METHOD_DW_RENDERING_PARAMS_BASE + IDWRITE_RENDERING_PARAMS3_VTABLE_SLOTS
 pub const METHOD_DW_GRA_BASE: u64 = METHOD_DW_INLINE_OBJ_BASE + IDWRITE_INLINE_OBJECT_VTABLE_SLOTS
-pub const TOTAL_METHOD_COUNT: u64 = METHOD_DW_GRA_BASE + IDWRITE_GLYPH_RUN_ANALYSIS_VTABLE_SLOTS
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_EXT_END
 
-/// Total COM vtable slots populated across all 33 shared vtables (`529`).
+/// Total COM vtable slots populated across all shared vtables (core + extended).
 pub const TOTAL_VTABLE_SLOTS: u64 = TOTAL_METHOD_COUNT - TOTAL_EXPORT_COUNT
 
 /// Exclusive upper bound of the default dispatch range.
@@ -655,6 +655,7 @@ pub enum ComKind {
     DWriteRenderingParams
     DWriteInlineObject
     DWriteGlyphRunAnalysis
+    Ext(ExtComKind)
 }
 
 pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
@@ -670,6 +671,7 @@ pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
         .WicBitmapFrameDecode => IWIC_BITMAP_FRAME_DECODE_VTABLE_SLOTS
         .WicStream => IWIC_STREAM_VTABLE_SLOTS
         .WicClassFactory => ICLASS_FACTORY_VTABLE_SLOTS
+        .Ext(ek) => ext_kind_vtable_len(ek)
         _ => dwrite_kind_vtable_len(kind)
     }
 }
@@ -687,6 +689,7 @@ pub fn ComKind.method_base(kind: ComKind) -> u64 {
         .WicBitmapFrameDecode => METHOD_WIC_FRAME_BASE
         .WicStream => METHOD_WIC_STREAM_BASE
         .WicClassFactory => METHOD_WIC_CLASS_FACTORY_BASE
+        .Ext(ek) => ext_kind_method_base(ek)
         _ => dwrite_kind_method_base(kind)
     }
 }
@@ -700,7 +703,7 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: port_bytes.Guid) -> bool {
         .D2dRenderTarget => iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_RENDER_TARGET
         .D2dSolidColorBrush =>
             iid == IID_ID2D1_RESOURCE || iid == IID_ID2D1_BRUSH || iid == IID_ID2D1_SOLID_COLOR_BRUSH
-        .WicImagingFactory => iid == IID_IWIC_IMAGING_FACTORY
+        .WicImagingFactory => iid == IID_IWIC_IMAGING_FACTORY || iid == IID_IWIC_IMAGING_FACTORY2
         .WicBitmap => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP
         .WicBitmapLock => iid == IID_IWIC_BITMAP_LOCK
         .WicFormatConverter => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_FORMAT_CONVERTER
@@ -708,6 +711,7 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: port_bytes.Guid) -> bool {
         .WicBitmapFrameDecode => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_FRAME_DECODE
         .WicStream => iid == IID_ISEQUENTIAL_STREAM || iid == IID_ISTREAM || iid == IID_IWIC_STREAM
         .WicClassFactory => iid == IID_ICLASS_FACTORY
+        .Ext(ek) => ext_kind_supports_iid(ek, iid)
         _ => dwrite_kind_supports_iid(kind, iid)
     }
 }
@@ -837,6 +841,7 @@ pub enum ComPayload {
     DWriteRenderingParams(DWriteRenderingParamsData)
     DWriteInlineObject(DWriteInlineObjectData)
     DWriteGlyphRunAnalysis(DWriteGlyphRunAnalysisData)
+    Ext(ExtComPayload)
 }
 
 pub fn ComPayload.kind(p: ComPayload) -> ComKind {
@@ -874,6 +879,7 @@ pub fn ComPayload.kind(p: ComPayload) -> ComKind {
         .DWriteRenderingParams(_) => .DWriteRenderingParams
         .DWriteInlineObject(_) => .DWriteInlineObject
         .DWriteGlyphRunAnalysis(_) => .DWriteGlyphRunAnalysis
+        .Ext(ep) => .Ext(ep.kind())
     }
 }
 
@@ -969,6 +975,9 @@ pub struct D2dState {
     priv live_objects: u64
     priv heap: Option<win32_rt_base.GuestHeap>
     priv vfs: Option<win32_rt_base.Vfs>
+    priv ext_vtables: ExtVtableAddresses
+    priv rt_extra: Map<u64, D2dRtExtraState>
+    priv wic_extra: Map<u64, WicObjExtra>
     priv destroyed: bool
 }
 
@@ -993,6 +1002,9 @@ pub fn D2dState.new_at(dispatch_base: u64) -> D2dState {
         live_objects: 0
         heap: .None
         vfs: .None
+        ext_vtables: ExtVtableAddresses.default()
+        rt_extra: Map.new()
+        wic_extra: Map.new()
         destroyed: false
     }
 }
@@ -1049,6 +1061,9 @@ pub fn D2dState.destroy(mut st: D2dState) needs { port_guest_mem.GuestMemSys } {
     }
     st.vtbl_chunk = ArenaChunk.default()
     st.vtables = VtableAddresses.default()
+    st.ext_vtables = ExtVtableAddresses.default()
+    st.rt_extra.clear()
+    st.wic_extra.clear()
     for i in 0u64..st.object_arenas.len() {
         let chunk = st.object_arenas[i]
         if chunk.base != 0 && chunk.len != 0 {
@@ -1130,7 +1145,7 @@ priv fn ensure_vtables(mut st: D2dState) -> bool needs { port_guest_mem.GuestMem
     vt.wic_frame = emit_vtbl(base, mut off, db, METHOD_WIC_FRAME_BASE, IWIC_BITMAP_FRAME_DECODE_VTABLE_SLOTS)
     vt.wic_stream = emit_vtbl(base, mut off, db, METHOD_WIC_STREAM_BASE, IWIC_STREAM_VTABLE_SLOTS)
     vt.wic_class_factory = emit_vtbl(base, mut off, db, METHOD_WIC_CLASS_FACTORY_BASE, ICLASS_FACTORY_VTABLE_SLOTS)
-    vt.dw_font_face = emit_vtbl(base, mut off, db, METHOD_DW_FONT_FACE_BASE, IDWRITE_FONT_FACE_VTABLE_SLOTS)
+    vt.dw_font_face = emit_vtbl(base, mut off, db, METHOD_DW_FONT_FACE_BASE, IDWRITE_FONT_FACE1_VTABLE_SLOTS)
     vt.dw_text_analyzer = emit_vtbl(base, mut off, db, METHOD_DW_TEXT_ANALYZER_BASE, IDWRITE_TEXT_ANALYZER_VTABLE_SLOTS)
     vt.dw_font_list = emit_vtbl(base, mut off, db, METHOD_DW_FONT_LIST_BASE, IDWRITE_FONT_LIST_VTABLE_SLOTS)
     vt.dw_font_file = emit_vtbl(base, mut off, db, METHOD_DW_FONT_FILE_BASE, IDWRITE_FONT_FILE_VTABLE_SLOTS)
@@ -1145,6 +1160,7 @@ priv fn ensure_vtables(mut st: D2dState) -> bool needs { port_guest_mem.GuestMem
     vt.dw_rendering_params = emit_vtbl(base, mut off, db, METHOD_DW_RENDERING_PARAMS_BASE, IDWRITE_RENDERING_PARAMS3_VTABLE_SLOTS)
     vt.dw_inline_obj = emit_vtbl(base, mut off, db, METHOD_DW_INLINE_OBJ_BASE, IDWRITE_INLINE_OBJECT_VTABLE_SLOTS)
     vt.dw_gra = emit_vtbl(base, mut off, db, METHOD_DW_GRA_BASE, IDWRITE_GLYPH_RUN_ANALYSIS_VTABLE_SLOTS)
+    st.ext_vtables = emit_ext_vtables(base, mut off, db)
     st.vtbl_chunk = ArenaChunk { base, len: alloc_len, used: off }
     st.vtables = move vt
     true
@@ -1191,7 +1207,7 @@ priv fn com_alloc_header(mut st: D2dState) -> Option<u64> needs { port_guest_mem
 priv fn com_alloc(mut st: D2dState, move payload: ComPayload) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if !ensure_vtables(mut st) { return .None }
     let kind = payload.kind()
-    let vtbl_va = st.vtables.for_kind(kind)
+    let vtbl_va = match kind { .Ext(ek) => ext_vtbl_for_kind(st.ext_vtables, ek), _ => st.vtables.for_kind(kind) }
     if vtbl_va == 0 { return .None }
     let guest_va = com_alloc_header(mut st)?
     let (idx, gen): (u32, u32) = match st.free_slots.try_pop() {
@@ -1326,10 +1342,17 @@ priv fn com_retire_slot(mut st: D2dState, h: ComHandle) -> Option<ComEntry> need
 }
 
 priv fn com_finalize(mut st: D2dState, move entry: ComEntry, mut queue: Vec<u64>) needs { port_guest_mem.GuestMemSys } {
+    let gva = entry.guest_va
+    let _ = st.wic_extra.remove(gva)
     match move entry.payload {
         .D2dRenderTarget(rt) => {
+            rt_finalize_extra(mut st, gva, mut queue)
             if rt.factory_va != 0 { queue.push(rt.factory_va) }
             if rt.wic_bitmap_va != 0 { queue.push(rt.wic_bitmap_va) }
+        }
+        .Ext(ep) => {
+            rt_finalize_extra(mut st, gva, mut queue)
+            ext_finalize_payload(move ep, mut queue)
         }
         .D2dSolidColorBrush(b) => {
             if b.factory_va != 0 { queue.push(b.factory_va) }
