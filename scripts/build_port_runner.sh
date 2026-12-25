@@ -21,6 +21,7 @@ SELF_PROFILE=0
 SHARDS_ONLY=0
 RUN_TEST=0
 DB_DIR=""
+STORE_BRANCH="main"
 DOMAIN_SHARDS=1
 DLL_PROFILE=""
 SHARDS_SPEC=""
@@ -335,7 +336,18 @@ while [ $# -gt 0 ]; do
                 shift
             done
             ;;
-        -k|--timeout|--engine|--seed|--seeds|--fuzz|--replay|--trials|--shrink-probes|--slowest|--store-branch|--color|--format|--self-profile-trace|--pgo|--emit|--emit-header|--rt-prefix|--state-type)
+        --store-branch)
+            [ $# -ge 2 ] || { echo "error: $1 requires a value" >&2; exit 2; }
+            STORE_BRANCH="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --store-branch=*)
+            STORE_BRANCH="${1#--store-branch=}"
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+        -k|--timeout|--engine|--seed|--seeds|--fuzz|--replay|--trials|--shrink-probes|--slowest|--color|--format|--self-profile-trace|--pgo|--emit|--emit-header|--rt-prefix|--state-type)
             [ $# -ge 2 ] || { echo "error: $1 requires a value" >&2; exit 2; }
             EXTRA_ARGS+=("$1" "$2")
             shift 2
@@ -390,6 +402,24 @@ if [ -z "$SHARDS_OUT_DIR" ]; then
 fi
 
 mkdir -p "$SHARDS_OUT_DIR"
+
+if [ -z "$DB_DIR" ] && [ -n "${BLOOD_DB:-}" ]; then
+    DB_DIR="$(abs_path_from_cwd "$BLOOD_DB")"
+fi
+
+if [ -n "$DB_DIR" ] && [ -f "$DB_DIR/k2-cache/checkout-root.${STORE_BRANCH}" ]; then
+    recorded_root="$(cat "$DB_DIR/k2-cache/checkout-root.${STORE_BRANCH}")"
+    if [ -n "$recorded_root" ]; then
+        if [ -d "$recorded_root" ]; then
+            recorded_root="$(cd "$recorded_root" && pwd -P)"
+        fi
+        actual_root="$(cd "$BLOOD_DIR" && pwd -P)"
+        if [ "$recorded_root" != "$actual_root" ]; then
+            echo "error: Blood store '$DB_DIR' is bound to checkout '$recorded_root', not '$actual_root' (use a distinct --db / BLOOD_DB per checkout path)" >&2
+            exit 2
+        fi
+    fi
+fi
 
 GLOBAL_FLAGS=()
 if [ -n "$DB_DIR" ]; then
@@ -524,11 +554,13 @@ PY
         local pkg="$2"
         local pfx="$3"
         local out_a="$SHARDS_OUT_DIR/lib${pfx}.a"
-        local cmd=("$BLOOD")
+        local effective_db="$DB_DIR"
         if [ -n "$db_override" ]; then
-            cmd+=(--db "$db_override")
-        elif [ -n "$DB_DIR" ]; then
-            cmd+=(--db "$DB_DIR")
+            effective_db="$db_override"
+        fi
+        local cmd=("$BLOOD")
+        if [ -n "$effective_db" ]; then
+            cmd+=(--db "$effective_db")
         fi
         if [ "$SELF_PROFILE" -eq 1 ]; then
             cmd+=(--self-profile)
@@ -543,7 +575,11 @@ PY
         cmd+=(-o "$out_a")
         local t0 t1 bytes
         t0="$(now_ms)"
-        "${cmd[@]}"
+        if [ -n "$effective_db" ]; then
+            BLOOD_DB="$effective_db" "${cmd[@]}"
+        else
+            "${cmd[@]}"
+        fi
         t1="$(now_ms)"
         bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
         echo "[build_port_runner] built lib${pfx}.a (${bytes} bytes) in $(fmt_elapsed "$((t1 - t0))")" >&2
@@ -563,11 +599,18 @@ PY
             fi
             warm_cmd+=(check "${warm_pkgs[@]}")
             echo "[build_port_runner] warming Blood store before ${SHARD_JOBS}-way parallel shard builds" >&2
-            "${warm_cmd[@]}"
+            if [ -n "$DB_DIR" ]; then
+                BLOOD_DB="$DB_DIR" "${warm_cmd[@]}"
+            else
+                "${warm_cmd[@]}"
+            fi
 
+            # DB_DIR already reflects $BLOOD_DB (normalized before cd) when --db is omitted.
             base_db=""
             if [ -n "$DB_DIR" ]; then
                 base_db="$DB_DIR"
+            elif [ -n "${BLOOD_DB:-}" ]; then
+                base_db="$BLOOD_DB"
             elif [ -d "$BLOOD_DIR/.blood/store" ]; then
                 base_db="$BLOOD_DIR/.blood/store"
             elif [ -d "$BLOOD_DIR/.blood/store-main" ]; then
@@ -585,6 +628,7 @@ PY
                 for ((w = 0; w < n_workers; w++)); do
                     wdb="$WORK_TMP/db_${w}"
                     if ! cp -cR "$base_db" "$wdb" 2>/dev/null; then
+                        rm -rf "$wdb"
                         cp -R "$base_db" "$wdb"
                     fi
                 done
@@ -656,6 +700,9 @@ if [ "$RUN_TEST" -eq 1 ]; then
         cmd+=("${EXTRA_ARGS[@]}")
     fi
     echo "[build_port_runner] running port-runner tests (${PROFILE#--})" >&2
+    if [ -n "$DB_DIR" ]; then
+        exec env BLOOD_DB="$DB_DIR" "${cmd[@]}"
+    fi
     exec "${cmd[@]}"
 fi
 
@@ -681,7 +728,11 @@ if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
 fi
 echo "[build_port_runner] building port_runner.main (${PROFILE#--})" >&2
 t0="$(now_ms)"
-"${cmd[@]}"
+if [ -n "$DB_DIR" ]; then
+    BLOOD_DB="$DB_DIR" "${cmd[@]}"
+else
+    "${cmd[@]}"
+fi
 t1="$(now_ms)"
 if [ -n "$OUT_PATH" ] && [ -f "$OUT_PATH" ]; then
     bytes="$(wc -c < "$OUT_PATH" | tr -d '[:space:]')"

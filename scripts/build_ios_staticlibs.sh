@@ -3,8 +3,8 @@
 # Build iOS ARM64 static libraries (`lib<pfx>.a`) for Blood Win32 shards, compile
 # minimal C stubs for omitted shards, and (with `--core`) stage an APFS-CoW
 # shadow copy of `blood/` with `libs`/`frameworks`/`lib_dirs`/`ld_flags` stripped
-# so `blood 0.0.21 --emit staticlib --target ios-arm64` can emit `lib<pkg>_ios.a`
-# plus `ios_link_flags.txt` until `blood 0.0.22+` adds `Ffi.ios`.
+# so `blood 0.0.23 --emit staticlib --target ios-arm64` can emit `lib<pkg>_ios.a`
+# plus `ios_link_flags.txt` until Blood adds `Ffi.ios`.
 #
 # Written to run cleanly under bash 3.2+ and zsh (`set -euo pipefail`, no `path`
 # variable, no bash-4+ features, no 0-indexed array subscripting).
@@ -25,7 +25,7 @@ OPT_LEVEL=""
 LTO_MODE=""
 PROFILE="--release"
 TARGET_TRIPLE="ios-arm64"
-MINOS="17.0"
+MINOS="17.4"
 SDK_NAME=""
 BUILD_CORE=0
 CORE_PKG="port-runner"
@@ -79,7 +79,7 @@ Options:
   --lto <off|thin|full>   LTO mode passed to `blood build --lto`.
   --release | --dev       Build profile for `blood build` (default: --release).
   --target <triple>       Blood target triple (default: ios-arm64).
-  --minos <ver>           iOS min version for C stubs (default: 17.0).
+  --minos <ver>           iOS min version for C stubs (default: 17.4).
   --sdk <name>            Xcode SDK for C stubs (default: iphoneos, or
                           iphonesimulator when --target contains `sim`).
   --no-stubs              Do not emit stub `.a` archives for omitted shards.
@@ -575,6 +575,59 @@ clone_tree_entry() {
     fi
 }
 
+find_llvm_objcopy() {
+    if [ -n "${LLVM_OBJCOPY:-}" ]; then
+        if [ -x "${LLVM_OBJCOPY}" ]; then
+            printf '%s\n' "${LLVM_OBJCOPY}"
+            return 0
+        fi
+        local env_found=""
+        if env_found="$(command -v "${LLVM_OBJCOPY}" 2>/dev/null)" && [ -n "$env_found" ]; then
+            printf '%s\n' "$env_found"
+            return 0
+        fi
+    fi
+    local found=""
+    if found="$(command -v llvm-objcopy 2>/dev/null)" && [ -n "$found" ]; then
+        printf '%s\n' "$found"
+        return 0
+    fi
+    if [ -n "${HOME:-}" ] && [ -x "${HOME}/.swiftly/bin/llvm-objcopy" ]; then
+        printf '%s\n' "${HOME}/.swiftly/bin/llvm-objcopy"
+        return 0
+    fi
+    if [ -x "/opt/homebrew/opt/llvm/bin/llvm-objcopy" ]; then
+        printf '%s\n' "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+        return 0
+    fi
+    return 1
+}
+
+globalize_static_aot_symbols() {
+    local archive="$1"
+    local nm_out=""
+    if ! nm_out="$(xcrun nm "$archive" 2>/dev/null)"; then
+        echo "[build_ios_staticlibs] warning: xcrun nm failed on $(basename "$archive"); skipping static AOT symbol globalize" >&2
+        return 0
+    fi
+    local local_syms=""
+    local_syms="$(printf '%s\n' "$nm_out" | awk 'NF >= 2 && $(NF-1) == "t" && ($NF == "_port_static_aot_register_desc" || $NF == "_port_static_aot_host_xfer") { print $NF }' | sort -u)"
+    if [ -z "$local_syms" ]; then
+        return 0
+    fi
+    local objcopy_bin=""
+    if ! objcopy_bin="$(find_llvm_objcopy)"; then
+        echo "[build_ios_staticlibs] warning: llvm-objcopy not found; leaving localized static AOT symbols in $(basename "$archive") as local 't' (set LLVM_OBJCOPY or install llvm/swiftly)" >&2
+        return 0
+    fi
+    echo "[build_ios_staticlibs] globalizing static AOT symbols in $(basename "$archive") via ${objcopy_bin}" >&2
+    "$objcopy_bin" \
+        --globalize-symbol=_port_static_aot_register_desc \
+        --globalize-symbol=_port_static_aot_host_xfer \
+        "$archive"
+    xcrun ranlib "$archive"
+}
+
 build_core_shadow() {
     if [ ! -f "$BLOOD_DIR/packages/${CORE_PKG}/package.blood" ]; then
         echo "error: core package blood/packages/${CORE_PKG} not found" >&2
@@ -986,10 +1039,11 @@ PY
         return 0
     fi
 
+    local shadow_db="$SHADOW_TMP/blood-db"
     local out_a="$OUT_DIR/lib${core_ident}_ios.a"
     (
         cd "$shadow_blood"
-        cmd=("$BLOOD" build "packages/${CORE_PKG}" --emit staticlib --rt-prefix "$core_pfx" --target "$TARGET_TRIPLE" "$PROFILE")
+        cmd=("$BLOOD" --db "$shadow_db" build "packages/${CORE_PKG}" --emit staticlib --rt-prefix "$core_pfx" --target "$TARGET_TRIPLE" "$PROFILE")
         if [ -n "$OPT_LEVEL" ]; then
             cmd+=(--opt "$OPT_LEVEL")
         fi
@@ -998,8 +1052,9 @@ PY
         fi
         cmd+=(-o "$out_a")
         echo "[build_ios_staticlibs] build core ${CORE_PKG} (${core_pfx}, ${TARGET_TRIPLE}, ${PROFILE#--}) -> lib${core_ident}_ios.a" >&2
-        "${cmd[@]}"
+        BLOOD_DB="$shadow_db" "${cmd[@]}"
     )
+    globalize_static_aot_symbols "$out_a"
     local bytes
     bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
     echo "[build_ios_staticlibs] built lib${core_ident}_ios.a (${bytes} bytes)" >&2

@@ -820,10 +820,12 @@ priv fn with_stage_compile_gate_ex<R>(
         return f()?
     }
     defer std.sync.Shared.release(move coord)
-    let res: Result<R, PipelineError> = std.sync.Shared.with(coord) { sc =>
-        if bypass_limiter {
+    let res: Result<R, PipelineError> = if bypass_limiter {
+        std.sync.Shared.with(coord) { sc =>
             metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
-        } else {
+        }
+    } else {
+        std.sync.Shared.with(coord) { sc =>
             sc.limiter.acquire()
             defer sc.limiter.release()
             metal_core.pipeline.retry_on_xpc_interrupt(sc.xpc_gate, { => f() }) { e => e.message() }
