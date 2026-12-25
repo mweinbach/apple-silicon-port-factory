@@ -88,6 +88,8 @@ priv struct PipeChannel {
 @derive(Copy, Eq, Show)
 priv enum K32ExtObj {
     PipeEnd(PipeEndObj)
+    NamedPipeServer(u64)
+    NamedPipeClient(u64)
     Iocp(u64)
     Snapshot(u64)
     Job(u64)
@@ -137,7 +139,7 @@ pub fn is_k32_owned_handle(h: u64) -> bool {
 pub fn is_pipe_handle(state: Kernel32State, h: u64) -> bool {
     let .Some(raw) = untag_k32_ext_handle(h) else { return false }
     match state.k32_handles.get(raw) {
-        .Some(.PipeEnd(_)) => true
+        .Some(.PipeEnd(_)) | .Some(.NamedPipeServer(_)) | .Some(.NamedPipeClient(_)) => true
         _ => false
     }
 }
@@ -148,6 +150,9 @@ pub fn pipe_try_read_would_block(state: Kernel32State, h: u64) -> bool {
     let .Some(raw) = untag_k32_ext_handle(h) else { return false }
     let pipe_id = match state.k32_handles.get(raw) {
         .Some(.PipeEnd(pe)) if !pe.is_write => pe.pipe_id
+        .Some(obj) if (obj is .NamedPipeServer(_)) || (obj is .NamedPipeClient(_)) => {
+            return np_try_read_would_block(state, obj)
+        }
         _ => return false
     }
     let .Some(ch) = state.pipes.get_view(pipe_id) else { return false }
@@ -180,6 +185,8 @@ priv fn finalize_k32_ext_obj(
             let _ = state.iocp_assoc.remove(h)
             let _ = state.file_completion_modes.remove(h)
         }
+        .NamedPipeServer(sid) => { np_finalize_server(mut state, sid); state.disassociate_iocp_handle(h) }
+        .NamedPipeClient(cid) => { np_finalize_client(mut state, cid); state.disassociate_iocp_handle(h) }
         .Iocp(iocp_id) => {
             if state.iocp_rings.remove(iocp_id) is .Some(ring_va) {
                 iocp_ring_close(ring_va)
@@ -355,6 +362,7 @@ priv fn destroy_k32_ext_handles(mut state: Kernel32State) needs { port_guest_mem
     state.iocp_assoc.clear()
     state.file_completion_modes.clear()
     state.pipes.clear()
+    named_pipe_table_clear(mut state.named_pipes)
     state.named_jobs.clear()
     state.jobs.clear()
     state.snapshots.clear()
@@ -369,6 +377,15 @@ priv fn lookup_pipe_end(state: Kernel32State, h: u64) -> Option<PipeEndObj> {
     let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
     match state.k32_handles.get(raw) {
         .Some(.PipeEnd(pe)) => .Some(pe)
+        _ => .None
+    }
+}
+
+priv fn lookup_named_pipe(state: Kernel32State, h: u64) -> Option<K32ExtObj> {
+    let .Some(raw) = untag_k32_ext_handle(h) else { return .None }
+    match state.k32_handles.get(raw) {
+        .Some(.NamedPipeServer(id)) => .Some(.NamedPipeServer(id))
+        .Some(.NamedPipeClient(id)) => .Some(.NamedPipeClient(id))
         _ => .None
     }
 }
@@ -463,6 +480,9 @@ priv fn pipe_read_file(
     lp_overlapped: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(pe) = lookup_pipe_end(state, h_file) else {
+        if lookup_named_pipe(state, h_file) is .Some(obj) {
+            return np_read_file(mut state, nt, obj, h_file, lp_buffer, n_bytes, bytes_read_va, lp_overlapped)
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -550,6 +570,9 @@ priv fn pipe_write_file(
     lp_overlapped: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(pe) = lookup_pipe_end(state, h_file) else {
+        if lookup_named_pipe(state, h_file) is .Some(obj) {
+            return np_write_file(mut state, nt, obj, h_file, lp_buffer, n_bytes, bytes_written_va, lp_overlapped)
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -638,6 +661,9 @@ pub fn peek_named_pipe(
     guest_write_opt_u32(total_avail_va, 0)
     guest_write_opt_u32(bytes_left_va, 0)
     let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        if lookup_named_pipe(state, h_pipe) is .Some(obj) {
+            return np_peek_pipe(state, obj, lp_buffer, n_buffer_size, bytes_read_va, total_avail_va, bytes_left_va)
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -686,6 +712,9 @@ pub fn set_named_pipe_handle_state(
     _timeout_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        if lookup_named_pipe(state, h_pipe) is .Some(obj) {
+            return np_set_handle_state(mut state, obj, mode_va)
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -719,6 +748,9 @@ pub fn get_named_pipe_info(
     max_inst_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        if lookup_named_pipe(state, h_pipe) is .Some(obj) {
+            return np_get_info(state, obj, flags_va, out_size_va, in_size_va, max_inst_va)
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
@@ -746,6 +778,11 @@ priv fn get_named_pipe_handle_state_common(
     wide: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(pe) = lookup_pipe_end(state, h_pipe) else {
+        if lookup_named_pipe(state, h_pipe) is .Some(obj) {
+            return np_get_handle_state(
+                state, obj, state_va, cur_inst_va, max_count_va, timeout_va, user_name_va, max_user_name, wide,
+            )
+        }
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }

@@ -125,7 +125,7 @@ pub fn duplicate_handle_checked(
             same_access: (options & win32_ntdll.DUPLICATE_SAME_ACCESS) != 0u32
         }
     }
-    .Handled(duplicate_handle(
+    let ok = duplicate_handle(
         mut nt,
         src_process,
         src_handle,
@@ -134,7 +134,13 @@ pub fn duplicate_handle_checked(
         desired_access,
         inherit_handle,
         options,
-    ))
+    )
+    if ok != 0u32 && dst_handle_va != 0u64 {
+        if guest_read_u64(dst_handle_va) is .Some(dst_h) {
+            note_file_handle_duplicated(mut state, nt, src_handle, dst_h)
+        }
+    }
+    .Handled(ok)
 }
 
 /// `DuplicateHandle(hSourceProcessHandle, hSourceHandle, hTargetProcessHandle, lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions)`.
@@ -341,7 +347,11 @@ priv fn create_file_with_utf16_va(
     } else {
         set_last_error_raw(ERROR_SUCCESS)
     }
-    guest_read_u64(handle_va) ?? INVALID_HANDLE_VALUE
+    let out_h = guest_read_u64(handle_va) ?? INVALID_HANDLE_VALUE
+    if out_h != INVALID_HANDLE_VALUE {
+        note_file_handle_opened(mut state, nt, out_h)
+    }
+    out_h
 }
 
 /// `CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)`.
@@ -372,6 +382,16 @@ pub fn create_file_w(
             return INVALID_HANDLE_VALUE
         }
     }
+    if units >= 9u64 {
+        let u0 = guest_read_u16(lp_file_name) ?? 0u16
+        if u0 == '\\' || u0 == '/' {
+            if (try win32_rt_base.read_wstr_u16_lossy(lp_file_name, units + 1u64)) is .Ok(path) {
+                if try_open_named_pipe(mut state, nt, path, desired_access, security_attrs_va) is .Some(ph) {
+                    return ph
+                }
+            }
+        }
+    }
     create_file_with_utf16_va(
         mut state,
         mut nt,
@@ -399,6 +419,11 @@ pub fn create_file_a(
 ) -> u64 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
         return INVALID_HANDLE_VALUE
+    }
+    if path.len() >= 9u64 && (path.byte(0) == '\\' || path.byte(0) == '/') {
+        if try_open_named_pipe(mut state, nt, path, desired_access, security_attrs_va) is .Some(ph) {
+            return ph
+        }
     }
     let encoded = win32_rt_base.utf8_to_utf16le_z(path)
     let units = if encoded.len() >= 2 { (encoded.len() - 2) >> 1 } else { 0u64 }
@@ -587,6 +612,20 @@ pub fn read_file(
         h_event = ev
         byte_offset_va = scratch + 16
     }
+    if !state.file_locks.is_empty() && n_bytes > 0u32 {
+        let io_off: u64 = if lp_overlapped != 0 {
+            guest_read_u64(scratch + 16) ?? 0u64
+        } else {
+            match nt.handles.get(h_file) { .Some(.File(f)) => f.position, _ => 0u64 }
+        }
+        if check_file_io_lock_conflict(mut state, nt, h_file, io_off, n_bytes.to_u64(), false) {
+            if lp_overlapped != 0 {
+                complete_overlapped_io(nt, lp_overlapped, h_event, -0x3FFF_FFACi32, 0)
+            }
+            set_last_error_raw(ERROR_LOCK_VIOLATION)
+            return 0
+        }
+    }
     let st = win32_ntdll.nt_read_file(
         mut nt,
         h_file,
@@ -694,6 +733,20 @@ pub fn write_file(
         }
         h_event = ev
         byte_offset_va = scratch + 16
+    }
+    if !state.file_locks.is_empty() && n_bytes > 0u32 {
+        let io_off: u64 = if lp_overlapped != 0 {
+            guest_read_u64(scratch + 16) ?? 0u64
+        } else {
+            match nt.handles.get(h_file) { .Some(.File(f)) => f.position, _ => 0u64 }
+        }
+        if check_file_io_lock_conflict(mut state, nt, h_file, io_off, n_bytes.to_u64(), true) {
+            if lp_overlapped != 0 {
+                complete_overlapped_io(nt, lp_overlapped, h_event, -0x3FFF_FFACi32, 0)
+            }
+            set_last_error_raw(ERROR_LOCK_VIOLATION)
+            return 0
+        }
     }
     let st = win32_ntdll.nt_write_file(
         mut nt,

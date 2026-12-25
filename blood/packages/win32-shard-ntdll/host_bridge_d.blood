@@ -126,18 +126,29 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         fail .Win32 { code: 1008u32 }
     }
     fn token_duplicate_ex(
-        existing: u64, access: u32, imp_level: u32, token_type: u32,
+        existing: u64, _access: u32, imp_level: u32, _token_type: u32,
     ) -> u64 fails { win32_advapi32_a.HostError } {
+        // Delegate directly to `win32-user-gdi-advapi`'s `advapi32.dll!DuplicateToken`
+        // via `WAVE_OP_SEC_TOKEN_OPEN_DUP` subop 2, breaking the
+        // `advapi32-a -> kernelbase.dll!DuplicateTokenEx -> advapi32` self-cycle.
+        if existing == 0xFFFF_FFFF_FFFF_FFFBu64 {
+            // CurrentThreadToken pseudo-handle: no per-thread impersonation token is active.
+            fail .Win32 { code: 1008u32 }
+        }
+        let src = if existing == 0xFFFF_FFFF_FFFF_FFFAu64 {
+            // CurrentThreadEffectiveToken resolves to CurrentProcessToken without impersonation.
+            0xFFFF_FFFF_FFFF_FFFCu64
+        } else {
+            existing
+        }
         let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
         defer wh_scratch_free(sc)
-        let a: [u64; 6] = [existing, access.to_u64(), 0u64, imp_level.to_u64(), token_type.to_u64(), sc.0]
-        let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "kernelbase.dll", "DuplicateTokenEx", a) else {
-            fail .Unavailable
-        }
-        if r0 != 0u64 {
+        let a: [u64; 3] = [src, imp_level.to_u64(), sc.0]
+        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 2u64, a, WH_ERR_INVALID_HANDLE)
+        if ok {
             port_guest_mem.GuestMemSys.rd_u64(sc.0)
         } else {
-            fail .Win32 { code: wh_last_err_or(WH_ERR_INVALID_HANDLE) }
+            fail .Win32 { code: err }
         }
     }
     fn token_impersonate_logged_on(token: u64) -> u32 fails { win32_advapi32_a.HostError } {

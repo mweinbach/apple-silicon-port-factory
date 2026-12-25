@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for `GdiFallbackHook`, `OBJ_PAL`, `OBJ_DC` vs `OBJ_MEMDC`,
+/// `TEB_CLIENT_ID_PROCESS`, `GWLP_HINSTANCE`, and `hdc`-filtered `EnumDisplayMonitors`.
+namespace win32_user_gdi_advapi
+
+priv layer RecordingGdiFallback(log_va: u64): GdiFallbackHook needs { port_guest_mem.GuestMemSys } {
+    fn create_compatible_dc(hdc: u64) -> Option<u64> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0u64, hdc)
+        .Some(0xA400_0000_0000_0099u64)
+    }
+    fn delete_dc(hdc: u64) -> Option<i32> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, hdc)
+        .Some(WIN32_TRUE)
+    }
+    fn delete_object(ho: u64) -> Option<i32> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64, ho)
+        .Some(WIN32_TRUE)
+    }
+}
+
+priv layer MonCountCb(cnt_va: u64, last_va: u64): GuestWndProc needs { port_guest_mem.GuestMemSys } {
+    fn call(_cb: u64, hmon: u64, _hdc_lo: u32, _wp: u64, _lp: u64) -> u64 {
+        let cur = port_guest_mem.GuestMemSys.rd_u64(cnt_va)
+        port_guest_mem.GuestMemSys.wr_u64(cnt_va, cur + 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(last_va, hmon)
+        1u64
+    }
+}
+
+test "uga GdiFallbackHook OBJ_PAL OBJ_DC TEB pid GWLP_HINSTANCE and EnumDisplayMonitors hdc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = get_last_error()
+        let saved_teb = win32_rt_base.tls_get_teb()
+        let page = port_guest_mem.vm_alloc(0, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            win32_rt_base.tls_set_teb(saved_teb)
+            set_last_error(saved_err)
+            let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok()
+        }
+        let st = UserGdiAdvapiState.new()
+        defer st.destroy()
+
+        // GetDC(NULL) is OBJ_DC; CreateCompatibleDC(NULL) is OBJ_MEMDC; OBJ_PAL returns DEFAULT_PALETTE.
+        provide { GuestWndProc.Zero } {
+            let screen_dc = dispatch_export(mut st, DLL_USER32, "GetDC", Win64Args.default()) ?? 0u64
+            let mem_dc = create_compatible_dc(mut st.gdi32, 0u64)
+            assert screen_dc != 0u64 && mem_dc != 0u64
+            assert st.gdi32.is_display_dc(screen_dc) && !st.gdi32.is_display_dc(mem_dc)
+            assert get_object_type(st.gdi32, screen_dc) == OBJ_DC
+            assert get_object_type(st.gdi32, mem_dc) == OBJ_MEMDC
+            assert get_current_object(st.gdi32, screen_dc, OBJ_PAL) == HGDIOBJ_DEFAULT_PALETTE
+            assert get_current_object(st.gdi32, mem_dc, OBJ_PAL) == HGDIOBJ_DEFAULT_PALETTE
+            assert get_object_type(st.gdi32, HGDIOBJ_DEFAULT_PALETTE) == OBJ_PAL
+            assert !is_stock_font(HGDIOBJ_DEFAULT_PALETTE)
+            assert delete_dc(mut st.gdi32, screen_dc) == WIN32_TRUE
+            assert !st.gdi32.is_display_dc(screen_dc) && get_object_type(st.gdi32, screen_dc) == 0u32
+            assert delete_dc(mut st.gdi32, mem_dc) == WIN32_TRUE
+
+            // GdiFallbackHook delegates non-0x44 handles and keeps stale/null/local handles local.
+            let ext_dc: u64 = 0xA400_0000_0000_0010u64
+            let ext_obj: u64 = 0xA400_0000_0000_0020u64
+            let log_va = page + 0x100u64
+            let _ = (try port_guest_mem.zero(log_va, 24u64)).is_ok()
+            assert dispatch_export(mut st, DLL_GDI32, "DeleteDC", Win64Args.from_regs(ext_dc, 0, 0, 0, 0)) == .Some(0u64)
+            provide { KeyLayoutHook.UsFallback, RecordingGdiFallback(log_va) } {
+                assert dispatch_by_id_with_all_hooks(mut st, EXPORT_CREATE_COMPATIBLE_DC, Win64Args.from_regs(ext_dc, 0, 0, 0, 0))
+                    == .Some(0xA400_0000_0000_0099u64)
+                assert dispatch_by_id_with_all_hooks(mut st, EXPORT_DELETE_DC, Win64Args.from_regs(ext_dc, 0, 0, 0, 0))
+                    == .Some(1u64)
+                assert dispatch_by_id_with_all_hooks(mut st, EXPORT_DELETE_OBJECT, Win64Args.from_regs(ext_obj, 0, 0, 0, 0))
+                    == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0u64) == ext_dc
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64) == ext_dc
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64) == ext_obj
+                // Stale local 0x44 DC stays rejected locally without calling fallback.
+                let _ = (try port_guest_mem.zero(log_va, 24u64)).is_ok()
+                assert dispatch_by_id_with_all_hooks(mut st, EXPORT_DELETE_DC, Win64Args.from_regs(mem_dc, 0, 0, 0, 0))
+                    == .Some(0u64)
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64) == 0u64
+            }
+
+            // TEB_CLIENT_ID_PROCESS + GWLP_HINSTANCE (-6).
+            let pid_va = page + 0x200u64
+            let teb_va = page + 0x1000u64
+            let hw = create_window_ex_w(mut st.user32, CreateWindowExArgs {
+                class_name: ATOM_DIALOG.to_u64()
+                x: -600i32
+                y: 100i32
+                width: 200i32
+                height: 150i32
+                instance: 0x1_4000_0000u64
+            })
+            assert hw != 0u64
+            win32_rt_base.tls_set_teb(0u64)
+            let _ = dispatch_export(mut st, DLL_USER32, "GetWindowThreadProcessId", Win64Args.from_regs(hw, pid_va, 0, 0, 0))
+            assert guest_read_u32(pid_va) == .Some(1000u32)
+            let _ = (try port_guest_mem.zero(teb_va, 0x100u64)).is_ok()
+            port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS, 7777u64)
+            win32_rt_base.tls_set_teb(teb_va)
+            let _ = dispatch_export(mut st, DLL_USER32, "GetWindowThreadProcessId", Win64Args.from_regs(hw, pid_va, 0, 0, 0))
+            assert guest_read_u32(pid_va) == .Some(7777u32)
+
+            let gwlp_hinst = (-6i32).cast_unsigned().to_u64()
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowLongPtrW", Win64Args.from_regs(hw, gwlp_hinst, 0, 0, 0))
+                == .Some(0x1_4000_0000u64)
+            assert dispatch_export(mut st, DLL_USER32, "SetWindowLongPtrW", Win64Args.from_regs(hw, gwlp_hinst, 0x1_8000_0000u64, 0, 0))
+                == .Some(0x1_4000_0000u64)
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowLongPtrW", Win64Args.from_regs(hw, gwlp_hinst, 0, 0, 0))
+                == .Some(0x1_8000_0000u64)
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowLongW", Win64Args.from_regs(hw, gwlp_hinst, 0, 0, 0))
+                == .Some(0u64)
+            assert get_last_error() == 1413u32
+
+            // EnumDisplayMonitors honors non-NULL hdc bounds & rejects invalid hdc.
+            let mons: Vec<MonitorDesc> = [
+                MonitorDesc { handle: 0, frame: Rect { left: 0, top: 0, right: 1920, bottom: 1080 }, work: Rect { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 96, is_primary: true, device_name: "\\\\.\\DISPLAY1" },
+                MonitorDesc { handle: 0, frame: Rect { left: -1280, top: 0, right: 0, bottom: 1024 }, work: Rect { left: -1280, top: 0, right: 0, bottom: 1024 }, dpi: 96, is_primary: false, device_name: "\\\\.\\DISPLAY2" },
+            ]
+            set_monitors(mut st, move mons)
+            let wdc = dispatch_export(mut st, DLL_USER32, "GetDC", Win64Args.from_regs(hw, 0, 0, 0, 0)) ?? 0u64
+            let cnt_va = page + 0x300u64
+            let last_va = page + 0x308u64
+            port_guest_mem.GuestMemSys.wr_u64(cnt_va, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(last_va, 0u64)
+            provide { MonCountCb(cnt_va, last_va) } {
+                assert dispatch_export(mut st, DLL_USER32, "EnumDisplayMonitors", Win64Args.from_regs(0xDEADu64, 0, 0x1234u64, 0, 0)) == .Some(0u64)
+                assert dispatch_export(mut st, DLL_USER32, "EnumDisplayMonitors", Win64Args.from_regs(wdc, 0, 0x1234u64, 0, 0)) == .Some(1u64)
+                assert port_guest_mem.GuestMemSys.rd_u64(cnt_va) == 1u64
+                assert port_guest_mem.GuestMemSys.rd_u64(last_va) == HMONITOR_EXTRA_BASE
+            }
+            assert delete_dc(mut st.gdi32, wdc) == WIN32_TRUE
+        }
+    }
+}

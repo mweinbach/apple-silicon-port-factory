@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room process-local byte-range file locking (`LockFile`, `LockFileEx`,
+/// `UnlockFile`, `UnlockFileEx`) matching Microsoft Learn Win32 semantics.
+///
+/// Locks are owned by the open file description (`raw_fd` + live generational
+/// `HANDLE`s so duplicated handles share locks and stale entries are pruned even
+/// when `CloseHandle` completes via the `nt`-only fast path without `Kernel32State`).
+namespace win32_kernel32
+
+/// `LockFileEx` flag: return `ERROR_LOCK_VIOLATION` immediately on conflict.
+pub const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001
+/// `LockFileEx` flag: request an exclusive lock instead of a shared lock.
+pub const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002
+
+/// Win32 `ERROR_LOCK_VIOLATION` (33).
+pub const ERROR_LOCK_VIOLATION: u32 = 33
+/// Win32 `ERROR_NOT_LOCKED` (158).
+pub const ERROR_NOT_LOCKED: u32 = 158
+
+priv const FILE_LOCK_ACCESS_MASK: u32 =
+    win32_ntdll.GENERIC_READ
+        | win32_ntdll.GENERIC_WRITE
+        | win32_ntdll.GENERIC_ALL
+        | win32_ntdll.FILE_READ_DATA
+        | win32_ntdll.FILE_WRITE_DATA
+        | win32_ntdll.FILE_APPEND_DATA
+        | win32_ntdll.MAXIMUM_ALLOWED
+
+priv struct FileRangeLock {
+    file_key: str
+    raw_fd: i32
+    handles: Vec<u64>
+    offset: u64
+    len: u64
+    exclusive: bool
+}
+
+priv fn ranges_overlap_u64(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    if a_off <= b_off {
+        (b_off - a_off) < a_len
+    } else {
+        (a_off - b_off) < b_len
+    }
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs.view_of() {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn clone_file_lock(lk: FileRangeLock, move handles: Vec<u64>) -> FileRangeLock {
+    FileRangeLock {
+        file_key: lk.file_key.clone()
+        raw_fd: lk.raw_fd
+        handles: move handles
+        offset: lk.offset
+        len: lk.len
+        exclusive: lk.exclusive
+    }
+}
+
+priv fn clone_u64_vec(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for x in xs.view_of() {
+        out.push(x)
+    }
+    out
+}
+
+priv struct PendingFileLock {
+    file_key: str
+    raw_fd: i32
+    h_file: u64
+    offset: u64
+    len: u64
+    exclusive: bool
+    ov_va: u64
+    raw_ev: u64
+}
+
+priv fn clone_pending_lock(p: PendingFileLock) -> PendingFileLock {
+    PendingFileLock {
+        file_key: p.file_key.clone()
+        raw_fd: p.raw_fd
+        h_file: p.h_file
+        offset: p.offset
+        len: p.len
+        exclusive: p.exclusive
+        ov_va: p.ov_va
+        raw_ev: p.raw_ev
+    }
+}
+
+priv fn collect_live_fd_handles(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    raw_fd: i32,
+    extra: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if state.fd_handles.remove(raw_fd) is .Some(xs) {
+        for hh in xs.view_of() {
+            if nt.handles.get(hh) is .Some(.File(f)) && f.raw_fd == raw_fd && !vec_contains_u64(out, hh) {
+                out.push(hh)
+            }
+        }
+    }
+    if extra != 0u64 && !vec_contains_u64(out, extra) {
+        if nt.handles.get(extra) is .Some(.File(f)) && f.raw_fd == raw_fd {
+            out.push(extra)
+        }
+    }
+    if !out.is_empty() {
+        state.fd_handles.insert(raw_fd, clone_u64_vec(out))
+    }
+    out
+}
+
+priv fn prune_dead_file_locks(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+) {
+    if state.file_locks.is_empty() { return }
+    let kept: Vec<FileRangeLock> = Vec.with_capacity(state.file_locks.len())
+    for lk in state.file_locks.view_of() {
+        let live_hs: Vec<u64> = Vec.new()
+        for hh in lk.handles.view_of() {
+            if nt.handles.get(hh) is .Some(.File(f)) && f.raw_fd == lk.raw_fd {
+                live_hs.push(hh)
+            }
+        }
+        if live_hs.is_empty() {
+            if state.fd_handles.get_view(lk.raw_fd) is .Some(aliases) {
+                for ah in aliases.view_of() {
+                    if nt.handles.get(ah) is .Some(.File(f)) && f.raw_fd == lk.raw_fd {
+                        live_hs.push(ah)
+                    }
+                }
+            }
+        }
+        if !live_hs.is_empty() {
+            kept.push(clone_file_lock(lk, move live_hs))
+        }
+    }
+    state.file_locks = move kept
+}
+
+/// Drop any stale locks/aliases whose `raw_fd` was just reused by a newly opened file handle.
+priv fn note_file_handle_opened(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) {
+    let new_fd: i32 = match nt.handles.get(h_file) {
+        .Some(.File(f)) if f.raw_fd >= 0i32 => f.raw_fd
+        _ => return
+    }
+    let fresh: Vec<u64> = Vec.with_capacity(1u64)
+    fresh.push(h_file)
+    state.fd_handles.insert(new_fd, move fresh)
+    if state.file_locks.is_empty() { return }
+    let kept: Vec<FileRangeLock> = Vec.with_capacity(state.file_locks.len())
+    for lk in state.file_locks.view_of() {
+        if lk.raw_fd == new_fd && !vec_contains_u64(lk.handles, h_file) {
+            continue
+        }
+        kept.push(clone_file_lock(lk, clone_u64_vec(lk.handles)))
+    }
+    state.file_locks = move kept
+}
+
+/// Record a duplicated file handle against its `raw_fd` alias list and all active locks.
+priv fn note_file_handle_duplicated(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    src_h: u64,
+    dst_h: u64,
+) {
+    if src_h == 0u64 || dst_h == 0u64 || src_h == dst_h { return }
+    let raw_fd: i32 = match nt.handles.get(dst_h) {
+        .Some(.File(f)) if f.raw_fd >= 0i32 => f.raw_fd
+        _ => return
+    }
+    let aliases = collect_live_fd_handles(mut state, nt, raw_fd, src_h)
+    if !vec_contains_u64(aliases, dst_h) {
+        aliases.push(dst_h)
+        state.fd_handles.insert(raw_fd, move aliases)
+    }
+    for lk in mut state.file_locks {
+        if lk.raw_fd == raw_fd && !vec_contains_u64(lk.handles, dst_h) {
+            lk.handles.push(dst_h)
+        }
+    }
+}
+
+priv fn has_file_lock_conflict(
+    state: Kernel32State,
+    key: str,
+    offset: u64,
+    len: u64,
+    exclusive: bool,
+) -> bool {
+    if len == 0u64 { return false }
+    for lk in state.file_locks.view_of() {
+        if lk.file_key == key && (exclusive || lk.exclusive) && ranges_overlap_u64(lk.offset, lk.len, offset, len) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drain_pending_file_locks(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.pending_file_locks.is_empty() { return }
+    let prev = std.mem.take(mut state.pending_file_locks)
+    let still: Vec<PendingFileLock> = Vec.new()
+    for p in prev.view_of() {
+        let alive = match nt.handles.get(p.h_file) {
+            .Some(.File(f)) => f.raw_fd == p.raw_fd
+            _ => false
+        }
+        if !alive {
+            let h_ev = p.raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+            complete_overlapped_io(nt, p.ov_va, h_ev, STATUS_CANCELLED_NP, 0u64)
+            continue
+        }
+        if has_file_lock_conflict(state, p.file_key, p.offset, p.len, p.exclusive) {
+            still.push(clone_pending_lock(p))
+            continue
+        }
+        let hs = collect_live_fd_handles(mut state, nt, p.raw_fd, p.h_file)
+        state.file_locks.push(FileRangeLock {
+            file_key: p.file_key.clone()
+            raw_fd: p.raw_fd
+            handles: move hs
+            offset: p.offset
+            len: p.len
+            exclusive: p.exclusive
+        })
+        let h_ev = p.raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        complete_overlapped_io(nt, p.ov_va, h_ev, 0i32, 0u64)
+        if (p.raw_ev & 1u64) == 0u64 {
+            iocp_notify_handle_completion(state, p.h_file, 0u32, p.ov_va)
+        }
+    }
+    state.pending_file_locks = move still
+}
+
+priv fn fl_cancel_io(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    ov_filter: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.pending_file_locks.is_empty() { return false }
+    let prev = std.mem.take(mut state.pending_file_locks)
+    let still: Vec<PendingFileLock> = Vec.new()
+    let cancelled = false
+    for p in prev.view_of() {
+        if p.h_file == h_file && (ov_filter == 0u64 || p.ov_va == ov_filter) {
+            cancelled = true
+            let h_ev = p.raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+            complete_overlapped_io(nt, p.ov_va, h_ev, STATUS_CANCELLED_NP, 0u64)
+            if (p.raw_ev & 1u64) == 0u64 {
+                iocp_notify_handle_completion(state, p.h_file, 0u32, p.ov_va)
+            }
+        } else {
+            still.push(clone_pending_lock(p))
+        }
+    }
+    state.pending_file_locks = move still
+    cancelled
+}
+
+priv fn file_lock_identity(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> Option<(i32, str, u32)> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if h_file == 0u64 || h_file == INVALID_HANDLE_VALUE || is_k32_owned_handle(h_file) || is_default_std_handle(h_file) {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    let (raw_fd, is_dir, access, host_path): (i32, bool, u32, str) = match nt.handles.get(h_file) {
+        .Some(.File(f)) => (f.raw_fd, f.is_dir, f.access, f.host_path.clone())
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return .None
+        }
+    }
+    if raw_fd < 0i32 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if is_dir {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let fd = std.os.from_raw(raw_fd)
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    let key = match st_res {
+        .Ok(meta) => file_attr_override_key(host_path, meta) ?? "f:${raw_fd}"
+        .Err(_) => if !host_path.is_empty() { "p:${host_path}" } else { "f:${raw_fd}" }
+    }
+    .Some((raw_fd, move key, access))
+}
+
+priv fn read_lock_overlapped(ov_va: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if ov_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if checked_add64(ov_va, 32u64).is_none() {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    let .Some(off_lo) = guest_read_u32(ov_va + 16u64) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    let .Some(off_hi) = guest_read_u32(ov_va + 20u64) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    let .Some(raw_ev) = guest_read_u64(ov_va + 24u64) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    .Some(((off_hi.to_u64() << 32u64) | off_lo.to_u64(), raw_ev))
+}
+
+priv fn lock_file_common(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    offset: u64,
+    len: u64,
+    exclusive: bool,
+    ov_va: u64,
+    raw_ev: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some((raw_fd, key, access)) = file_lock_identity(nt, h_file) else { return 0u32 }
+    if (access & FILE_LOCK_ACCESS_MASK) == 0u32 {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0u32
+    }
+    prune_dead_file_locks(mut state, nt)
+    drain_pending_file_locks(mut state, nt)
+    if has_file_lock_conflict(state, key, offset, len, exclusive) {
+        set_last_error_raw(ERROR_LOCK_VIOLATION)
+        return 0u32
+    }
+    let hs = collect_live_fd_handles(mut state, nt, raw_fd, h_file)
+    state.file_locks.push(FileRangeLock {
+        file_key: move key
+        raw_fd
+        handles: move hs
+        offset
+        len
+        exclusive
+    })
+    if ov_va != 0u64 {
+        let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        if h_event != 0u64 { let _ = reset_event(nt, h_event) }
+        complete_overlapped_io(nt, ov_va, h_event, 0i32, 0u64)
+        if (raw_ev & 1u64) == 0u64 {
+            iocp_notify_handle_completion(state, h_file, 0u32, ov_va)
+        }
+    }
+    drain_pending_file_locks(mut state, nt)
+    1u32
+}
+
+priv fn unlock_file_common(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    offset: u64,
+    len: u64,
+    ov_va: u64,
+    raw_ev: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some((raw_fd, key, _access)) = file_lock_identity(nt, h_file) else { return 0u32 }
+    prune_dead_file_locks(mut state, nt)
+    let removed = false
+    let kept: Vec<FileRangeLock> = Vec.with_capacity(state.file_locks.len())
+    for lk in state.file_locks.view_of() {
+        if !removed && lk.file_key == key && lk.raw_fd == raw_fd && lk.offset == offset && lk.len == len {
+            removed = true
+            continue
+        }
+        kept.push(clone_file_lock(lk, clone_u64_vec(lk.handles)))
+    }
+    state.file_locks = move kept
+    if !removed {
+        set_last_error_raw(ERROR_NOT_LOCKED)
+        return 0u32
+    }
+    if ov_va != 0u64 {
+        let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        if h_event != 0u64 { let _ = reset_event(nt, h_event) }
+        complete_overlapped_io(nt, ov_va, h_event, 0i32, 0u64)
+        if (raw_ev & 1u64) == 0u64 {
+            iocp_notify_handle_completion(state, h_file, 0u32, ov_va)
+        }
+    }
+    drain_pending_file_locks(mut state, nt)
+    1u32
+}
+
+/// Return `true` iff reading or writing `[offset, offset + len)` on `h_file`
+/// conflicts with an active byte-range lock. Fast-exits when `file_locks` is empty.
+priv fn check_file_io_lock_conflict(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    offset: u64,
+    len: u64,
+    is_write: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if state.file_locks.is_empty() || len == 0u64 { return false }
+    let (raw_fd, host_path): (i32, str) = match nt.handles.get(h_file) {
+        .Some(.File(f)) if !f.is_dir && f.raw_fd >= 0i32 => (f.raw_fd, f.host_path.clone())
+        _ => return false
+    }
+    prune_dead_file_locks(mut state, nt)
+    drain_pending_file_locks(mut state, nt)
+    if state.file_locks.is_empty() { return false }
+    let fd = std.os.from_raw(raw_fd)
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let _ = std.os.into_raw(move fd)
+    let key = match st_res {
+        .Ok(meta) => file_attr_override_key(host_path, meta) ?? "f:${raw_fd}"
+        .Err(_) => if !host_path.is_empty() { "p:${host_path}" } else { "f:${raw_fd}" }
+    }
+    for lk in state.file_locks.view_of() {
+        if lk.file_key != key || !ranges_overlap_u64(lk.offset, lk.len, offset, len) {
+            continue
+        }
+        if is_write {
+            if !lk.exclusive || lk.raw_fd != raw_fd {
+                return true
+            }
+        } else if lk.exclusive && lk.raw_fd != raw_fd {
+            return true
+        }
+    }
+    false
+}
+
+/// `LockFile(hFile, dwFileOffsetLow, dwFileOffsetHigh, nNumberOfBytesToLockLow, nNumberOfBytesToLockHigh)`.
+pub fn lock_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    off_lo: u32,
+    off_hi: u32,
+    len_lo: u32,
+    len_hi: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let offset = (off_hi.to_u64() << 32u64) | off_lo.to_u64()
+    let len = (len_hi.to_u64() << 32u64) | len_lo.to_u64()
+    lock_file_common(mut state, nt, h_file, offset, len, true, 0u64, 0u64)
+}
+
+/// `LockFileEx(hFile, dwFlags, dwReserved, nNumberOfBytesToLockLow, nNumberOfBytesToLockHigh, lpOverlapped)`.
+pub fn lock_file_ex(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    flags: u32,
+    reserved: u32,
+    len_lo: u32,
+    len_hi: u32,
+    ov_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if reserved != 0u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some((offset, raw_ev)) = read_lock_overlapped(ov_va) else { return 0u32 }
+    let len = (len_hi.to_u64() << 32u64) | len_lo.to_u64()
+    let exclusive = (flags & LOCKFILE_EXCLUSIVE_LOCK) != 0u32
+    let fail_imm = (flags & LOCKFILE_FAIL_IMMEDIATELY) != 0u32
+    if !fail_imm {
+        let is_overlapped = match nt.handles.get(h_file) {
+            .Some(.File(f)) => (f.options & 0x0000_0020u32) == 0u32 // !FILE_SYNCHRONOUS_IO_NONALERT
+            _ => false
+        }
+        if is_overlapped {
+            let .Some((raw_fd, key, access)) = file_lock_identity(nt, h_file) else { return 0u32 }
+            if (access & FILE_LOCK_ACCESS_MASK) == 0u32 {
+                set_last_error_raw(ERROR_ACCESS_DENIED)
+                return 0u32
+            }
+            prune_dead_file_locks(mut state, nt)
+            drain_pending_file_locks(mut state, nt)
+            if has_file_lock_conflict(state, key, offset, len, exclusive) {
+                let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+                if h_ev != 0u64 { let _ = reset_event(nt, h_ev) }
+                let _ = guest_write_u64(ov_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+                let _ = guest_write_u64(ov_va + 8u64, 0u64)
+                state.pending_file_locks.push(PendingFileLock {
+                    file_key: move key
+                    raw_fd
+                    h_file
+                    offset
+                    len
+                    exclusive
+                    ov_va
+                    raw_ev
+                })
+                set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
+                return 0u32
+            }
+        }
+    }
+    lock_file_common(mut state, nt, h_file, offset, len, exclusive, ov_va, raw_ev)
+}
+
+/// `UnlockFile(hFile, dwFileOffsetLow, dwFileOffsetHigh, nNumberOfBytesToUnlockLow, nNumberOfBytesToUnlockHigh)`.
+pub fn unlock_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    off_lo: u32,
+    off_hi: u32,
+    len_lo: u32,
+    len_hi: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let offset = (off_hi.to_u64() << 32u64) | off_lo.to_u64()
+    let len = (len_hi.to_u64() << 32u64) | len_lo.to_u64()
+    unlock_file_common(mut state, nt, h_file, offset, len, 0u64, 0u64)
+}
+
+/// `UnlockFileEx(hFile, dwReserved, nNumberOfBytesToUnlockLow, nNumberOfBytesToUnlockHigh, lpOverlapped)`.
+pub fn unlock_file_ex(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    reserved: u32,
+    len_lo: u32,
+    len_hi: u32,
+    ov_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if reserved != 0u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some((offset, raw_ev)) = read_lock_overlapped(ov_va) else { return 0u32 }
+    let len = (len_hi.to_u64() << 32u64) | len_lo.to_u64()
+    unlock_file_common(mut state, nt, h_file, offset, len, ov_va, raw_ev)
+}

@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room additive GDI fallback delegation (`GdiFallbackHook`), display-DC
+/// classification (`create_display_dc`, `is_display_dc`, `get_object_type`),
+/// TEB-backed `effective_process_id`, and `hdc`-aware `EnumDisplayMonitors`.
+namespace win32_user_gdi_advapi
+
+/// Optional host hook invoked when `CreateCompatibleDC`, `DeleteDC`, or
+/// `DeleteObject` receives a non-null handle not tagged/owned by `Gdi32State`
+/// (for example, `0xA4`-tagged handles owned by `win32-gdi32-a` in `wwin32u`).
+///
+/// Returning `.None` declines the handle (caller returns `0` / `WIN32_FALSE`).
+pub shareable service GdiFallbackHook default GdiFallbackHook.Unavailable {
+    fn create_compatible_dc(hdc: u64) -> Option<u64>
+    fn delete_dc(hdc: u64) -> Option<i32>
+    fn delete_object(ho: u64) -> Option<i32>
+}
+
+/// Default `GdiFallbackHook` declining every non-local handle.
+pub layer GdiFallbackHook.Unavailable: GdiFallbackHook {
+    fn create_compatible_dc(_hdc: u64) -> Option<u64> { .None }
+    fn delete_dc(_hdc: u64) -> Option<i32> { .None }
+    fn delete_object(_ho: u64) -> Option<i32> { .None }
+}
+
+/// Create a display `HDC` (for `GetDC` / `BeginPaint`), including `hwnd == 0`,
+/// classified as `OBJ_DC` (`3`) rather than `OBJ_MEMDC` (`10`).
+pub fn create_display_dc(mut state: Gdi32State, hwnd: u64) -> u64 {
+    let hdc = create_compatible_dc(mut state, 0u64)
+    if hdc != 0u64 {
+        let _ = state.display_dcs.insert(hdc)
+        bind_dc_hwnd(mut state, hdc, hwnd)
+    }
+    hdc
+}
+
+/// Return `true` iff `hdc` is a live display DC created via `create_display_dc`
+/// (`GetDC` / `BeginPaint`, including `GetDC(NULL)`).
+pub fn Gdi32State.is_display_dc(state: Gdi32State, hdc: u64) -> bool {
+    state.is_live_dc(hdc) && state.display_dcs.contains(hdc)
+}
+
+/// Return the Win32 `OBJ_*` type code for a live handle owned by `state` (or a
+/// known stock handle including `HGDIOBJ_DEFAULT_PALETTE` -> `OBJ_PAL`), or `0`.
+pub fn get_object_type(state: Gdi32State, h: u64) -> u32 {
+    if h == 0u64 { return 0u32 }
+    if h == HGDIOBJ_DEFAULT_PALETTE { return OBJ_PAL }
+    if h == HGDIOBJ_DEFAULT_BITMAP { return OBJ_BITMAP }
+    if is_stock_brush(h) { return OBJ_BRUSH }
+    if is_stock_pen(h) { return OBJ_PEN }
+    if is_stock_font(h) { return OBJ_FONT }
+    if state.is_live_dc(h) {
+        return if state.display_dcs.contains(h) { OBJ_DC } else { OBJ_MEMDC }
+    }
+    if untag_handle(h, HBITMAP_HANDLE_TAG) is .Some(raw) && state.bitmaps.is_live(raw) { return OBJ_BITMAP }
+    if untag_handle(h, HPEN_HANDLE_TAG) is .Some(raw) && state.pens.is_live(raw) { return OBJ_PEN }
+    if untag_handle(h, HBRUSH_HANDLE_TAG) is .Some(raw) && state.brushes.is_live(raw) { return OBJ_BRUSH }
+    if state.fonts.contains(h) { return OBJ_FONT }
+    0u32
+}
+
+priv fn is_local_gdi_object(ho: u64) -> bool {
+    (ho >= HGDIOBJ_STOCK_BASE && ho < HGDIOBJ_STOCK_BASE + 256u64)
+        || has_handle_tag(ho, HBITMAP_HANDLE_TAG)
+        || has_handle_tag(ho, HPEN_HANDLE_TAG)
+        || has_handle_tag(ho, HBRUSH_HANDLE_TAG)
+        || has_handle_tag(ho, HDC_HANDLE_TAG)
+}
+
+/// `CreateCompatibleDC(hdc)` delegating non-null, non-`0x44` DCs to `GdiFallbackHook`.
+pub fn create_compatible_dc_with_fallback(mut state: Gdi32State, hdc: u64) -> u64 needs { GdiFallbackHook } {
+    if hdc == 0u64 || has_handle_tag(hdc, HDC_HANDLE_TAG) {
+        return create_compatible_dc(mut state, hdc)
+    }
+    GdiFallbackHook.create_compatible_dc(hdc) ?? 0u64
+}
+
+/// `DeleteDC(hdc)` delegating non-null, non-`0x44` DCs to `GdiFallbackHook`.
+pub fn delete_dc_with_fallback(mut state: Gdi32State, hdc: u64) -> i32 needs { GdiFallbackHook } {
+    if hdc == 0u64 { return WIN32_FALSE }
+    if has_handle_tag(hdc, HDC_HANDLE_TAG) {
+        return delete_dc(mut state, hdc)
+    }
+    GdiFallbackHook.delete_dc(hdc) ?? WIN32_FALSE
+}
+
+/// `DeleteObject(ho)` delegating non-null, non-local GDI handles to `GdiFallbackHook`.
+pub fn delete_object_gdi_with_fallback(
+    mut state: Gdi32State,
+    ho: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, GdiFallbackHook } {
+    if ho == 0u64 { return WIN32_FALSE }
+    if is_local_gdi_object(ho) {
+        return delete_object_gdi(mut state, ho)
+    }
+    GdiFallbackHook.delete_object(ho) ?? WIN32_FALSE
+}
+
+/// Return the effective Win32 process ID: non-zero `TEB.ClientId.UniqueProcess`
+/// when available, falling back to `state.ext.process_id` (default `1000u32`).
+pub fn effective_process_id(state: UserGdiAdvapiState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 && teb_va <= std.u64.MAX - win32_abi_core.TEB_CLIENT_ID_PROCESS {
+        if guest_read_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(teb_pid) {
+            let low = low_u32(teb_pid)
+            if low != 0u32 {
+                return low
+            }
+        }
+    }
+    if state.ext.process_id != 0u32 { state.ext.process_id } else { 1000u32 }
+}
+
+priv fn dc_visible_bounds(state: UserGdiAdvapiState, hdc: u64) -> (i32, i32, Rect) {
+    let sel_opt = state.gdi32.dc_sel.lookup(hdc)
+    if sel_opt is .Some(sel) && sel.hwnd != 0u64 {
+        if effective_window_rect(state, sel.hwnd) is .Some(wr) {
+            return (wr.left, wr.top, wr)
+        }
+        return (0i32, 0i32, Rect { left: 0, top: 0, right: 0, bottom: 0 })
+    }
+    if state.gdi32.display_dcs.contains(hdc) {
+        return (0i32, 0i32, virtual_screen_rect(state))
+    }
+    if sel_opt is .Some(sel) && untag_handle(sel.bitmap, HBITMAP_HANDLE_TAG) is .Some(raw) {
+        if state.gdi32.bitmaps.get(raw) is .Some(bmp) {
+            return (0i32, 0i32, Rect {
+                left: 0i32
+                top: 0i32
+                right: clamp_u32_to_i32(bmp.width)
+                bottom: clamp_u32_to_i32(bmp.height)
+            })
+        }
+    }
+    (0i32, 0i32, Rect { left: 0i32, top: 0i32, right: 1i32, bottom: 1i32 })
+}
+
+priv fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: std.num.max(a.left, b.left)
+        top: std.num.max(a.top, b.top)
+        right: std.num.min(a.right, b.right)
+        bottom: std.num.min(a.bottom, b.bottom)
+    }
+}
+
+priv fn enum_display_monitors_with_hdc(
+    state: UserGdiAdvapiState,
+    hdc: u64,
+    clip_va: u64,
+    cb_va: u64,
+    dw_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GuestWndProc } {
+    if cb_va == 0u64 {
+        return 0u64
+    }
+    if hdc == 0u64 {
+        return enum_display_monitors_impl(state, clip_va, cb_va, dw_data)
+    }
+    if !state.gdi32.is_live_dc(hdc) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let (ox, oy, bounds) = dc_visible_bounds(state, hdc)
+    let eff = if clip_va != 0u64 {
+        if try_read_rect_guest(clip_va) is .Some(cr) {
+            let shifted = Rect {
+                left: std.i32.wrapping_add(cr.left, ox)
+                top: std.i32.wrapping_add(cr.top, oy)
+                right: std.i32.wrapping_add(cr.right, ox)
+                bottom: std.i32.wrapping_add(cr.bottom, oy)
+            }
+            intersect_rect(bounds, shifted)
+        } else {
+            bounds
+        }
+    } else {
+        bounds
+    }
+    let mons = get_monitors(state)
+    let hdc_lo = low_u32(hdc)
+    for m in mons {
+        if rect_intersect_area(m.frame, eff) == 0u64 {
+            continue
+        }
+        let cont = GuestWndProc.call(cb_va, m.handle, hdc_lo, 0u64, dw_data)
+        if cont == 0u64 {
+            break
+        }
+    }
+    1u64
+}

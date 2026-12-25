@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Safe Blood wrapper around POSIX `statvfs` (`aspf_file_statvfs`) for querying
+/// filesystem capacity and fundamental block size on macOS, iOS, and Linux.
+namespace port_guest_mem
+
+/// Filesystem geometry and block counts reported by POSIX `statvfs`.
+@derive(Copy, Eq, Show)
+pub struct StatVfs {
+    pub bsize: u64
+    pub frsize: u64
+    pub blocks: u64
+    pub bfree: u64
+    pub bavail: u64
+}
+
+/// Query filesystem statistics for the host UTF-8 `path` via POSIX `statvfs`.
+/// Rejects empty, NUL-containing, or `>= 4096`-byte paths with `MemError`.
+pub fn file_statvfs(path: str) -> StatVfs needs { GuestMemSys } fails { MemError } {
+    let bytes: [u8] = path
+    if bytes.is_empty() {
+        fail .InvalidArgument
+    }
+    if bytes.len() >= 4096u64 {
+        fail .Os { code: 63i32 } // ENAMETOOLONG
+    }
+    let bsize: u64 = 0u64
+    let frsize: u64 = 0u64
+    let blocks: u64 = 0u64
+    let bfree: u64 = 0u64
+    let bavail: u64 = 0u64
+    check_rc(GuestMemSys.file_statvfs(
+        bytes,
+        bytes.len(),
+        mut bsize,
+        mut frsize,
+        mut blocks,
+        mut bfree,
+        mut bavail,
+    ))?
+    StatVfs { bsize, frsize, blocks, bfree, bavail }
+}

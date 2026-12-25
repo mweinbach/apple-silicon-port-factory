@@ -325,6 +325,7 @@ pub struct UgaBootExt {
     priv spi: SpiSettings
     priv event_sources: Set<u64>
     priv timers: Set<str>
+    priv hinstance_ov: Map<u64, u64>
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -372,6 +373,7 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         spi: SpiSettings.default_settings()
         event_sources: Set.new()
         timers: Set.new()
+        hinstance_ov: Map.new()
     }
 }
 
@@ -729,16 +731,20 @@ priv fn dispatch_boot_export(
                 set_last_error(ERROR_INVALID_WINDOW_HANDLE)
                 return .Some(0u64)
             }
+            let is_narrow = symbol == "GetWindowLongW" || symbol == "GetWindowLongA"
+            if is_narrow && idx == -6i32 {
+                set_last_error(1413u32) // ERROR_INVALID_INDEX
+                return .Some(0u64)
+            }
             let val: u64 = match idx {
                 -4i32 => effective_wndproc(state, hwnd)
-                -6i32 => match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 }
+                -6i32 => state.ext.hinstance_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 })
                 -12i32 => state.ext.wnd_id.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.menu, .None => 0u64 })
                 -16i32 => (state.ext.style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.style, .None => 0u32 })).to_u64()
                 -20i32 => (state.ext.ex_style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })).to_u64()
                 -21i32 => state.ext.user_data.lookup(hwnd) ?? 0u64
                 _ => 0u64
             }
-            let is_narrow = symbol == "GetWindowLongW" || symbol == "GetWindowLongA"
             .Some(if is_narrow { val & 0xFFFF_FFFFu64 } else { val })
         }
         "SetWindowLongPtrW" | "SetWindowLongW" => {
@@ -751,6 +757,7 @@ priv fn dispatch_boot_export(
             }
             let prev: u64 = match idx {
                 -4i32 => { let p = effective_wndproc(state, hwnd); state.ext.wndproc_ov.insert(hwnd, nv); p }
+                -6i32 => { let p = state.ext.hinstance_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.instance, .None => 0u64 }); state.ext.hinstance_ov.insert(hwnd, nv); p }
                 -12i32 => { let p = state.ext.wnd_id.lookup(hwnd) ?? 0u64; state.ext.wnd_id.insert(hwnd, nv); p }
                 -16i32 => { let p = (state.ext.style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.style, .None => 0u32 })).to_u64(); state.ext.style_ov.insert(hwnd, low_u32(nv)); p }
                 -20i32 => { let p = (state.ext.ex_style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) { .Some(w) => w.ex_style, .None => 0u32 })).to_u64(); state.ext.ex_style_ov.insert(hwnd, low_u32(nv)); p }
@@ -836,7 +843,7 @@ priv fn dispatch_boot_export(
                 }
             }
             if args.rdx != 0u64 {
-                let _ = guest_write_u32(args.rdx, state.ext.process_id)
+                let _ = guest_write_u32(args.rdx, effective_process_id(state))
             }
             .Some(tid.to_u64())
         }
@@ -899,7 +906,7 @@ priv fn dispatch_boot_export(
             .Some(0u64)
         }
         "EnumDisplayMonitors" => {
-            .Some(enum_display_monitors_impl(state, args.rdx, args.r8, args.r9))
+            .Some(enum_display_monitors_with_hdc(state, args.rcx, args.rdx, args.r8, args.r9))
         }
         "MonitorFromWindow" => .Some(monitor_from_window_impl(state, args.rcx, low_u32(args.rdx)))
         "MonitorFromRect" => .Some(monitor_from_rect_impl(state, args.rcx, low_u32(args.rdx)))
@@ -907,11 +914,7 @@ priv fn dispatch_boot_export(
         "GetMonitorInfoA" => .Some(write_monitor_info_by_handle(state, args.rcx, args.rdx, false))
         "GetMonitorInfoW" => .Some(write_monitor_info_by_handle(state, args.rcx, args.rdx, true))
         "GetDesktopWindow" => .Some(HWND_DESKTOP_PSEUDO)
-        "GetDC" => {
-            let hdc = create_compatible_dc(mut state.gdi32, 0u64)
-            bind_dc_hwnd(mut state.gdi32, hdc, args.rcx)
-            .Some(hdc)
-        }
+        "GetDC" => .Some(create_display_dc(mut state.gdi32, args.rcx))
         "ReleaseDC" => {
             let _ = delete_dc(mut state.gdi32, args.rdx)
             .Some(1u64)
@@ -1047,8 +1050,7 @@ priv fn dispatch_boot_export(
         }
         "RegisterDeviceNotificationW" => .Some(alloc_pseudo(mut state.ext))
         "BeginPaint" => {
-            let hdc = create_compatible_dc(mut state.gdi32, 0u64)
-            bind_dc_hwnd(mut state.gdi32, hdc, args.rcx)
+            let hdc = create_display_dc(mut state.gdi32, args.rcx)
             if args.rdx != 0u64 && checked_va_span(args.rdx, 72u64) {
                 let _ = (try port_guest_mem.zero(args.rdx, 72u64)).is_ok()
                 port_guest_mem.GuestMemSys.wr_u64(args.rdx, hdc)

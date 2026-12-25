@@ -382,20 +382,33 @@ pub fn dispatch_user32(
     }
 }
 
-/// Dispatch a `gdi32.dll` export by exact PE32+ symbol name.
-/// Returns `.Some(rax)` when handled, or `.None` for unknown symbols.
+/// Dispatch a `gdi32.dll` export by exact PE32+ symbol name using the default
+/// `GdiFallbackHook.Unavailable`. Returns `.Some(rax)` when handled, or `.None`.
 pub fn dispatch_gdi32(
     mut state: Gdi32State,
     display: DisplayMetrics,
     symbol: str,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { GdiFallbackHook.Unavailable } {
+        dispatch_gdi32_with_fallback(mut state, display, symbol, args)
+    }
+}
+
+/// Dispatch a `gdi32.dll` export by exact PE32+ symbol name with caller-supplied
+/// `GdiFallbackHook` delegation for non-local `HDC`/`HGDIOBJ` handles.
+pub fn dispatch_gdi32_with_fallback(
+    mut state: Gdi32State,
+    display: DisplayMetrics,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GdiFallbackHook } {
     match symbol {
         "CreateCompatibleDC" => {
-            .Some(create_compatible_dc(mut state, args.rcx))
+            .Some(create_compatible_dc_with_fallback(mut state, args.rcx))
         }
         "DeleteDC" => {
-            .Some(i32_to_rax(delete_dc(mut state, args.rcx)))
+            .Some(i32_to_rax(delete_dc_with_fallback(mut state, args.rcx)))
         }
         "GetDeviceCaps" => {
             .Some(i32_to_rax(get_device_caps(state, display, args.rcx, low_u32(args.rdx).cast_signed())))
@@ -404,7 +417,7 @@ pub fn dispatch_gdi32(
             .Some(i32_to_rax(get_bitmap_bits(state, args.rcx, args.arg_i32(1), args.r8)))
         }
         "DeleteObject" => {
-            .Some(i32_to_rax(delete_object_gdi(mut state, args.rcx)))
+            .Some(i32_to_rax(delete_object_gdi_with_fallback(mut state, args.rcx)))
         }
         "CreateBitmap" => {
             let .Some(bits_va) = args.try_arg_u64(4) else { return fail_bad_stack_arg() }
@@ -465,12 +478,25 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`
-/// with caller-supplied `GuestWndProc` and `KeyLayoutHook`.
+/// with caller-supplied `GuestWndProc` and `KeyLayoutHook` (and default
+/// `GdiFallbackHook.Unavailable`).
 pub fn dispatch_by_id_with_hooks(
     mut state: UserGdiAdvapiState,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
+    provide { GdiFallbackHook.Unavailable } {
+        dispatch_by_id_with_all_hooks(mut state, id, args)
+    }
+}
+
+/// Dispatch an export by dense ID (`0..EXPORT_COUNT`) against `UserGdiAdvapiState`
+/// with caller-supplied `GuestWndProc`, `KeyLayoutHook`, and `GdiFallbackHook`.
+pub fn dispatch_by_id_with_all_hooks(
+    mut state: UserGdiAdvapiState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook, GdiFallbackHook } {
     if id == EXPORT_CREATE_ICON_FROM_RESOURCE_EX {
         return .Some(create_icon_from_resource_ex(
             mut state.gdi32,
@@ -512,7 +538,7 @@ pub fn dispatch_by_id_with_hooks(
         return dispatch_user32(mut state.user32, state.display, entry.symbol, args)
     }
     if entry.dll == DLL_GDI32 {
-        return dispatch_gdi32(mut state.gdi32, state.display, entry.symbol, args)
+        return dispatch_gdi32_with_fallback(mut state.gdi32, state.display, entry.symbol, args)
     }
     if entry.dll == DLL_ADVAPI32 {
         return dispatch_advapi32(mut state.advapi32, entry.symbol, args)
@@ -546,13 +572,27 @@ pub fn dispatch_export(
 }
 
 /// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState` with
-/// caller-supplied `GuestWndProc` and `KeyLayoutHook`.
+/// caller-supplied `GuestWndProc` and `KeyLayoutHook` (and default
+/// `GdiFallbackHook.Unavailable`).
 pub fn dispatch_export_with_hooks(
     mut state: UserGdiAdvapiState,
     dll: str,
     symbol: str,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
+    provide { GdiFallbackHook.Unavailable } {
+        dispatch_export_with_all_hooks(mut state, dll, symbol, args)
+    }
+}
+
+/// Dispatch an export by `(dll, symbol)` against `UserGdiAdvapiState` with
+/// caller-supplied `GuestWndProc`, `KeyLayoutHook`, and `GdiFallbackHook`.
+pub fn dispatch_export_with_all_hooks(
+    mut state: UserGdiAdvapiState,
+    dll: str,
+    symbol: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook, GdiFallbackHook } {
     let norm = ascii_lower(dll)
     if norm == "user32" || norm == DLL_USER32 {
         if symbol == "GetSystemMetrics" {
@@ -574,7 +614,7 @@ pub fn dispatch_export_with_hooks(
         return dispatch_boot_export_for_dll(mut state, DLL_USER32, symbol, args)
     }
     if norm == "gdi32" || norm == DLL_GDI32 {
-        if dispatch_gdi32(mut state.gdi32, state.display, symbol, args) is .Some(v) { return .Some(v) }
+        if dispatch_gdi32_with_fallback(mut state.gdi32, state.display, symbol, args) is .Some(v) { return .Some(v) }
         return dispatch_boot_export_for_dll(mut state, DLL_GDI32, symbol, args)
     }
     if norm == "advapi32" || norm == DLL_ADVAPI32 {
@@ -608,4 +648,17 @@ pub fn dispatch_va_with_hooks(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook } {
     let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
     dispatch_by_id_with_hooks(mut state, id, args)
+}
+
+/// Dispatch an export by registered address `va` relative to `(base_va, stride)`
+/// with caller-supplied `GuestWndProc`, `KeyLayoutHook`, and `GdiFallbackHook`.
+pub fn dispatch_va_with_all_hooks(
+    mut state: UserGdiAdvapiState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GuestWndProc, KeyLayoutHook, GdiFallbackHook } {
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_all_hooks(mut state, id, args)
 }

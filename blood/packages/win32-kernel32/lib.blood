@@ -655,6 +655,14 @@ pub struct Kernel32State {
     priv next_ext_id: u64
     /// Live anonymous pipe buffers keyed by `pipe_id`.
     priv pipes: Map<u64, PipeChannel>
+    /// Live in-process named-pipe servers, clients, and connections.
+    priv named_pipes: NamedPipeTable
+    /// Process-local byte-range file locks (`LockFile` / `LockFileEx`).
+    priv file_locks: Vec<FileRangeLock>
+    /// Pending overlapped `LockFileEx` requests waiting for conflicting locks to release.
+    priv pending_file_locks: Vec<PendingFileLock>
+    /// Known live `HANDLE` aliases per raw host file descriptor (so duplicates created before `LockFile` retain ownership).
+    priv fd_handles: Map<i32, Vec<u64>>
     /// Live refcounted IOCP ring VAs keyed by `iocp_id`.
     priv iocp_rings: Map<u64, u64>
     /// File/pipe/external handle -> `(iocp_id, completion_key)` associations.
@@ -774,6 +782,10 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         k32_handles: win32_rt_base.HandleTable.with_capacity(16)
         next_ext_id: 1u64
         pipes: Map.new()
+        named_pipes: named_pipe_table_new()
+        file_locks: Vec.new()
+        pending_file_locks: Vec.new()
+        fd_handles: Map.new()
         iocp_rings: Map.new()
         iocp_assoc: Map.new()
         file_completion_modes: Map.new()
@@ -940,6 +952,10 @@ pub fn Kernel32State.destroy(
     state.global_handles = win32_rt_base.HandleTable.new()
     state.find_handles = win32_rt_base.HandleTable.new()
     destroy_k32_ext_handles(mut state)
+    state.file_locks.clear()
+    state.pending_file_locks.clear()
+    state.fd_handles.clear()
+    state.file_attrs.clear()
     state.dos_devices.clear()
     state.dos_device_display.clear()
     state.dos_vfs_drives.clear()

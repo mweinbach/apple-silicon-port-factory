@@ -271,6 +271,11 @@ int32_t  aspf_mem_map_file_ro_nofollow(
 );
 int32_t  aspf_mem_unmap_file(uint64_t addr, uint64_t len);
 int32_t  aspf_file_flock(int32_t fd, int32_t op);
+int32_t  aspf_file_statvfs(
+    const uint8_t *path, uint64_t path_len,
+    uint64_t *out_bsize, uint64_t *out_frsize,
+    uint64_t *out_blocks, uint64_t *out_bfree, uint64_t *out_bavail
+);
 
 // ---------------------------------------------------------------------------
 // 4. Thread-local storage & mutable process-global slots.

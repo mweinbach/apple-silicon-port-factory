@@ -1,0 +1,1205 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room in-process Win32 named pipes (`CreateNamedPipe{A,W}`,
+/// `ConnectNamedPipe`, `DisconnectNamedPipe`, `WaitNamedPipe{A,W}`, client
+/// `CreateFile{A,W}` opening `\\.\pipe\...`, byte/message mode `ReadFile` /
+/// `WriteFile` / `PeekNamedPipe`, overlapped connect + `CancelIo{,Ex}`).
+///
+/// Server and client endpoints share `K32_EXT_HANDLE_TAG` (`0x6B << 56`) so
+/// `CloseHandle`, `DuplicateHandle`, `GetFileType`, `FlushFileBuffers`,
+/// `Get/SetHandleInformation`, and IOCP association integrate with zero edits
+/// to `win32-ntdll` or `port-runner`.
+namespace win32_kernel32
+
+pub const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001
+pub const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002
+pub const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000
+pub const PIPE_CLIENT_END: u32 = 0x0000_0000
+pub const PIPE_SERVER_END: u32 = 0x0000_0001
+pub const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008
+pub const PIPE_UNLIMITED_INSTANCES: u32 = 255
+
+pub const ERROR_SEM_TIMEOUT: u32 = 121
+pub const ERROR_BAD_PIPE: u32 = 230
+pub const ERROR_PIPE_BUSY: u32 = 231
+pub const ERROR_PIPE_NOT_CONNECTED: u32 = 233
+pub const ERROR_PIPE_CONNECTED: u32 = 535
+pub const ERROR_PIPE_LISTENING: u32 = 536
+
+priv const NP_STATE_LISTENING: u8 = 0
+priv const NP_STATE_CONNECTED: u8 = 1
+priv const NP_STATE_DISCONNECTED: u8 = 2
+priv const NP_MAX_NAME_CHARS: u64 = 259
+priv const STATUS_CANCELLED_NP: i32 = -0x3FFF_FEE0 // 0xC000_0120
+
+priv const NP_READ_ACCESS_MASK: u32 =
+    win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_ALL | win32_ntdll.FILE_READ_DATA
+priv const NP_WRITE_ACCESS_MASK: u32 =
+    win32_ntdll.GENERIC_WRITE | win32_ntdll.GENERIC_ALL | win32_ntdll.FILE_WRITE_DATA | win32_ntdll.FILE_APPEND_DATA
+
+priv struct NamedPipeBuf {
+    buf: Vec<u8>
+    read_pos: u64
+    msg_lens: Vec<u64>
+    msg_head: u64
+}
+
+priv fn NamedPipeBuf.new() -> NamedPipeBuf {
+    NamedPipeBuf { buf: Vec.new(), read_pos: 0u64, msg_lens: Vec.new(), msg_head: 0u64 }
+}
+
+priv fn np_buf_avail(b: NamedPipeBuf) -> u64 {
+    b.buf.len() - b.read_pos
+}
+
+priv fn np_buf_has_msg(b: NamedPipeBuf) -> bool {
+    b.msg_head < b.msg_lens.len()
+}
+
+priv fn np_buf_compact(mut b: NamedPipeBuf) {
+    let len = b.buf.len()
+    if b.read_pos == len {
+        b.buf.clear()
+        b.read_pos = 0u64
+    } else if b.read_pos >= PIPE_COMPACT_THRESHOLD && b.read_pos * 2u64 >= len {
+        let next = Vec.with_capacity(len - b.read_pos)
+        let i = b.read_pos
+        while i < len {
+            next.push(b.buf[i])
+            i += 1u64
+        }
+        b.buf = move next
+        b.read_pos = 0u64
+    }
+    let mlen = b.msg_lens.len()
+    if b.msg_head == mlen {
+        b.msg_lens.clear()
+        b.msg_head = 0u64
+    } else if b.msg_head >= 64u64 && b.msg_head * 2u64 >= mlen {
+        let mnext = Vec.with_capacity(mlen - b.msg_head)
+        let j = b.msg_head
+        while j < mlen {
+            mnext.push(b.msg_lens[j])
+            j += 1u64
+        }
+        b.msg_lens = move mnext
+        b.msg_head = 0u64
+    }
+}
+
+priv fn np_buf_clear(mut b: NamedPipeBuf) {
+    b.buf.clear()
+    b.read_pos = 0u64
+    b.msg_lens.clear()
+    b.msg_head = 0u64
+}
+
+priv fn np_buf_consume_msgs_bytes(mut b: NamedPipeBuf, count: u64) {
+    let rem = count
+    while rem > 0u64 && b.msg_head < b.msg_lens.len() {
+        let cur = b.msg_lens[b.msg_head]
+        if rem >= cur {
+            rem -= cur
+            b.msg_head += 1u64
+        } else {
+            b.msg_lens[b.msg_head] = cur - rem
+            rem = 0u64
+        }
+    }
+}
+
+priv struct NamedPipeConn {
+    s2c: NamedPipeBuf
+    c2s: NamedPipeBuf
+    server_open: bool
+    client_open: bool
+    disconnected_by_server: bool
+    is_message_type: bool
+}
+
+priv struct NamedPipeServer {
+    norm_name: str
+    direction: u32
+    is_message_type: bool
+    read_mode: u32
+    overlapped: bool
+    max_instances: u32
+    out_buf_size: u32
+    in_buf_size: u32
+    state: u8
+    conn_id: u64
+    pending_ov: u64
+    pending_event: u64
+    pending_skip_iocp: bool
+    pending_handle: u64
+}
+
+priv struct NamedPipeClient {
+    conn_id: u64
+    norm_name: str
+    can_read: bool
+    can_write: bool
+    read_mode: u32
+    is_message_type: bool
+    max_instances: u32
+    out_buf_size: u32
+    in_buf_size: u32
+}
+
+priv struct NamedPipeGroup {
+    servers: Vec<u64>
+    direction: u32
+    max_instances: u32
+    default_timeout: u32
+}
+
+/// Process-local registry of live named-pipe servers, clients, and connections.
+priv struct NamedPipeTable {
+    by_name: Map<str, NamedPipeGroup>
+    servers: Map<u64, NamedPipeServer>
+    clients: Map<u64, NamedPipeClient>
+    conns: Map<u64, NamedPipeConn>
+}
+
+priv fn named_pipe_table_new() -> NamedPipeTable {
+    NamedPipeTable {
+        by_name: Map.new()
+        servers: Map.new()
+        clients: Map.new()
+        conns: Map.new()
+    }
+}
+
+priv fn named_pipe_table_clear(mut t: NamedPipeTable) {
+    t.by_name.clear()
+    t.servers.clear()
+    t.clients.clear()
+    t.conns.clear()
+}
+
+priv fn is_slash_u8(b: u8) -> bool {
+    b == '\\' || b == '/'
+}
+
+priv fn has_pipe_prefix_len(raw: str) -> u64 {
+    let n = raw.len()
+    // `\\.\pipe\`, `\\?\pipe\` (9 bytes)
+    if n >= 9u64 && is_slash_u8(raw.byte(0)) && is_slash_u8(raw.byte(1))
+        && (raw.byte(2) == '.' || raw.byte(2) == '?')
+        && is_slash_u8(raw.byte(3))
+        && ascii_lower_u8(raw.byte(4)) == 'p'
+        && ascii_lower_u8(raw.byte(5)) == 'i'
+        && ascii_lower_u8(raw.byte(6)) == 'p'
+        && ascii_lower_u8(raw.byte(7)) == 'e'
+        && is_slash_u8(raw.byte(8))
+    {
+        return 9u64
+    }
+    // `\??\pipe\` (9 bytes)
+    if n >= 9u64 && is_slash_u8(raw.byte(0))
+        && raw.byte(1) == '?' && raw.byte(2) == '?'
+        && is_slash_u8(raw.byte(3))
+        && ascii_lower_u8(raw.byte(4)) == 'p'
+        && ascii_lower_u8(raw.byte(5)) == 'i'
+        && ascii_lower_u8(raw.byte(6)) == 'p'
+        && ascii_lower_u8(raw.byte(7)) == 'e'
+        && is_slash_u8(raw.byte(8))
+    {
+        return 9u64
+    }
+    // `\device\namedpipe\` (18 bytes)
+    let nt_pfx = "\\device\\namedpipe\\"
+    if n >= 18u64 {
+        let ok = for i in 0u64..18u64 {
+            let b = raw.byte(i)
+            let p = nt_pfx.byte(i)
+            if p == '\\' {
+                if !is_slash_u8(b) { break false }
+            } else if ascii_lower_u8(b) != p {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return 18u64 }
+    }
+    0u64
+}
+
+priv fn normalize_named_pipe_path(raw: str) -> Option<str> {
+    let pfx = has_pipe_prefix_len(raw)
+    if pfx == 0u64 || pfx >= raw.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len() - pfx)
+    for i in pfx..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 { return .None }
+        if b == '/' {
+            out.push_byte('\\')
+        } else {
+            out.push_byte(ascii_lower_u8(b))
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn np_read_pipe_name(name_va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_NAME)
+        return .None
+    }
+    let raw = if wide {
+        read_guest_wstr(name_va, ERROR_INVALID_NAME)?
+    } else {
+        read_guest_cstr(name_va, ERROR_INVALID_NAME)?
+    }
+    if raw.len() > NP_MAX_NAME_CHARS {
+        set_last_error_raw(ERROR_FILENAME_EXCED_RANGE)
+        return .None
+    }
+    let .Some(norm) = normalize_named_pipe_path(raw) else {
+        set_last_error_raw(ERROR_INVALID_NAME)
+        return .None
+    }
+    .Some(move norm)
+}
+
+priv fn create_named_pipe_common(
+    mut state: Kernel32State,
+    name_va: u64,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf_size: u32,
+    in_buf_size: u32,
+    default_timeout: u32,
+    sa_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    let .Some(norm_name) = np_read_pipe_name(name_va, wide) else {
+        return INVALID_HANDLE_VALUE
+    }
+    let direction = open_mode & PIPE_ACCESS_DUPLEX
+    let is_message_type = (pipe_mode & PIPE_TYPE_MESSAGE) != 0u32
+    let valid_pm = PIPE_NOWAIT | PIPE_READMODE_MESSAGE | PIPE_TYPE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS
+    if direction == 0u32
+        || max_instances == 0u32
+        || max_instances > PIPE_UNLIMITED_INSTANCES
+        || (pipe_mode & (std.u32.MAX ^ valid_pm)) != 0u32
+        || ((pipe_mode & PIPE_READMODE_MESSAGE) != 0u32 && !is_message_type)
+    {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let existed = false
+    let eff_max = max_instances
+    let group_opt = state.named_pipes.by_name.remove(norm_name)
+    let group = match group_opt {
+        .Some(g) => {
+            if !g.servers.is_empty() {
+                existed = true
+                if g.direction != direction || (open_mode & FILE_FLAG_FIRST_PIPE_INSTANCE) != 0u32 {
+                    state.named_pipes.by_name.insert(norm_name, move g)
+                    set_last_error_raw(ERROR_ACCESS_DENIED)
+                    return INVALID_HANDLE_VALUE
+                }
+                if g.max_instances != PIPE_UNLIMITED_INSTANCES && g.servers.len() >= g.max_instances.to_u64() {
+                    state.named_pipes.by_name.insert(norm_name, move g)
+                    set_last_error_raw(ERROR_PIPE_BUSY)
+                    return INVALID_HANDLE_VALUE
+                }
+            }
+            eff_max = g.max_instances
+            g
+        }
+        .None => NamedPipeGroup {
+            servers: Vec.new()
+            direction
+            max_instances
+            default_timeout: if default_timeout == 0u32 { 50u32 } else { default_timeout }
+        }
+    }
+    let flags = if security_attrs_inherit(sa_va) { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let sid = alloc_ext_id(mut state)
+    let raw = match (try state.k32_handles.insert_with_flags(.File, flags, .NamedPipeServer(sid))) {
+        .Ok(r) => r
+        .Err(e) => {
+            if !group.servers.is_empty() {
+                state.named_pipes.by_name.insert(norm_name, move group)
+            }
+            set_last_error_raw(e.win32_code())
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    group.servers.push(sid)
+    state.named_pipes.by_name.insert(norm_name.clone(), move group)
+    state.named_pipes.servers.insert(sid, NamedPipeServer {
+        norm_name: move norm_name
+        direction
+        is_message_type
+        read_mode: pipe_mode & (PIPE_NOWAIT | PIPE_READMODE_MESSAGE)
+        overlapped: (open_mode & FILE_FLAG_OVERLAPPED) != 0u32
+        max_instances: eff_max
+        out_buf_size: if out_buf_size == 0u32 { DEFAULT_PIPE_CAPACITY.to_u32() } else { out_buf_size }
+        in_buf_size: if in_buf_size == 0u32 { DEFAULT_PIPE_CAPACITY.to_u32() } else { in_buf_size }
+        state: NP_STATE_LISTENING
+        conn_id: 0u64
+        pending_ov: 0u64
+        pending_event: 0u64
+        pending_skip_iocp: false
+        pending_handle: 0u64
+    })
+    set_last_error_raw(if existed { ERROR_ALREADY_EXISTS } else { ERROR_SUCCESS })
+    tag_k32_ext_handle(raw)
+}
+
+/// `CreateNamedPipeA`.
+pub fn create_named_pipe_a(
+    mut state: Kernel32State,
+    name_va: u64,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf_size: u32,
+    in_buf_size: u32,
+    default_timeout: u32,
+    sa_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_named_pipe_common(
+        mut state, name_va, open_mode, pipe_mode, max_instances,
+        out_buf_size, in_buf_size, default_timeout, sa_va, false,
+    )
+}
+
+/// `CreateNamedPipeW`.
+pub fn create_named_pipe_w(
+    mut state: Kernel32State,
+    name_va: u64,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf_size: u32,
+    in_buf_size: u32,
+    default_timeout: u32,
+    sa_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    create_named_pipe_common(
+        mut state, name_va, open_mode, pipe_mode, max_instances,
+        out_buf_size, in_buf_size, default_timeout, sa_va, true,
+    )
+}
+
+/// Attempt to open a named pipe when `CreateFile{A,W}` receives a `\\.\pipe\...` path.
+/// Returns `.None` when `path` does not begin with a named-pipe prefix.
+priv fn try_open_named_pipe(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    path: str,
+    desired_access: u32,
+    sa_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let pfx = has_pipe_prefix_len(path)
+    if pfx == 0u64 { return .None }
+    let .Some(norm_name) = normalize_named_pipe_path(path) else {
+        set_last_error_raw(ERROR_INVALID_NAME)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let .Some(group) = state.named_pipes.by_name.get_view(norm_name) else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    if group.servers.is_empty() {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let want_read = (desired_access & NP_READ_ACCESS_MASK) != 0u32
+    let want_write = (desired_access & NP_WRITE_ACCESS_MASK) != 0u32
+    if (want_read && (group.direction & PIPE_ACCESS_OUTBOUND) == 0u32)
+        || (want_write && (group.direction & PIPE_ACCESS_INBOUND) == 0u32)
+    {
+        set_last_error_raw(ERROR_ACCESS_DENIED)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let chosen_sid: u64 = 0u64
+    for sid in group.servers.view_of() {
+        if state.named_pipes.servers.get_view(sid) is .Some(srv) && srv.state == NP_STATE_LISTENING {
+            chosen_sid = sid
+            break
+        }
+    }
+    if chosen_sid == 0u64 {
+        set_last_error_raw(ERROR_PIPE_BUSY)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let flags = if security_attrs_inherit(sa_va) { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let cid = alloc_ext_id(mut state)
+    let conn_id = alloc_ext_id(mut state)
+    let raw = match (try state.k32_handles.insert_with_flags(.File, flags, .NamedPipeClient(cid))) {
+        .Ok(r) => r
+        .Err(e) => {
+            set_last_error_raw(e.win32_code())
+            return .Some(INVALID_HANDLE_VALUE)
+        }
+    }
+    let .Some(srv) = state.named_pipes.servers.remove(chosen_sid) else {
+        let _ = (try state.k32_handles.close(raw)).is_ok()
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return .Some(INVALID_HANDLE_VALUE)
+    }
+    let is_msg = srv.is_message_type
+    let max_inst = srv.max_instances
+    let out_sz = srv.out_buf_size
+    let in_sz = srv.in_buf_size
+    let pend_ov = srv.pending_ov
+    let pend_ev = srv.pending_event
+    let pend_skip = srv.pending_skip_iocp
+    let pend_h = srv.pending_handle
+    srv.state = NP_STATE_CONNECTED
+    srv.conn_id = conn_id
+    srv.pending_ov = 0u64
+    srv.pending_event = 0u64
+    srv.pending_skip_iocp = false
+    srv.pending_handle = 0u64
+    state.named_pipes.servers.insert(chosen_sid, move srv)
+    state.named_pipes.conns.insert(conn_id, NamedPipeConn {
+        s2c: NamedPipeBuf.new()
+        c2s: NamedPipeBuf.new()
+        server_open: true
+        client_open: true
+        disconnected_by_server: false
+        is_message_type: is_msg
+    })
+    state.named_pipes.clients.insert(cid, NamedPipeClient {
+        conn_id
+        norm_name: move norm_name
+        can_read: want_read
+        can_write: want_write
+        read_mode: PIPE_READMODE_BYTE | PIPE_WAIT
+        is_message_type: is_msg
+        max_instances: max_inst
+        out_buf_size: out_sz
+        in_buf_size: in_sz
+    })
+    if pend_ov != 0u64 {
+        complete_overlapped_io(nt, pend_ov, pend_ev, 0i32, 0u64)
+        if !pend_skip && pend_h != 0u64 {
+            iocp_notify_handle_completion(state, pend_h, 0u32, pend_ov)
+        }
+    }
+    set_last_error_raw(ERROR_SUCCESS)
+    .Some(tag_k32_ext_handle(raw))
+}
+
+priv fn np_cancel_pending_connect(
+    nt: win32_ntdll.NtdllState,
+    mut srv: NamedPipeServer,
+    ov_filter: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if srv.pending_ov == 0u64 { return false }
+    if ov_filter != 0u64 && srv.pending_ov != ov_filter { return false }
+    let ov = srv.pending_ov
+    let ev = srv.pending_event
+    srv.pending_ov = 0u64
+    srv.pending_event = 0u64
+    srv.pending_skip_iocp = false
+    srv.pending_handle = 0u64
+    complete_overlapped_io(nt, ov, ev, STATUS_CANCELLED_NP, 0u64)
+    true
+}
+
+/// `ConnectNamedPipe(hNamedPipe, lpOverlapped)`.
+pub fn connect_named_pipe(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_pipe: u64,
+    ov_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_k32_ext_handle(h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let sid = match state.k32_handles.get(raw) {
+        .Some(.NamedPipeServer(id)) => id
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+    }
+    let .Some(srv) = state.named_pipes.servers.remove(sid) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if srv.state == NP_STATE_CONNECTED {
+        let client_open = match state.named_pipes.conns.get_view(srv.conn_id) {
+            .Some(c) => c.client_open
+            .None => false
+        }
+        state.named_pipes.servers.insert(sid, move srv)
+        if !client_open {
+            set_last_error_raw(ERROR_NO_DATA)
+            return 0u32
+        }
+        if ov_va != 0u64 {
+            let .Some(raw_ev) = guest_read_u64(ov_va + 24u64) else {
+                set_last_error_raw(ERROR_NOACCESS)
+                return 0u32
+            }
+            let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+            complete_overlapped_io(nt, ov_va, h_ev, 0i32, 0u64)
+            if (raw_ev & 1u64) == 0u64 {
+                iocp_notify_handle_completion(state, h_pipe, 0u32, ov_va)
+            }
+        }
+        set_last_error_raw(ERROR_PIPE_CONNECTED)
+        return 0u32
+    }
+    if srv.state == NP_STATE_DISCONNECTED {
+        srv.state = NP_STATE_LISTENING
+    }
+    if (srv.read_mode & PIPE_NOWAIT) != 0u32 {
+        state.named_pipes.servers.insert(sid, move srv)
+        set_last_error_raw(ERROR_PIPE_LISTENING)
+        return 0u32
+    }
+    if ov_va != 0u64 {
+        if checked_add64(ov_va, 32u64).is_none() {
+            state.named_pipes.servers.insert(sid, move srv)
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
+        let .Some(raw_ev) = guest_read_u64(ov_va + 24u64) else {
+            state.named_pipes.servers.insert(sid, move srv)
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
+        let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        if h_ev != 0u64 { let _ = reset_event(nt, h_ev) }
+        let _ = guest_write_u64(ov_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+        let _ = guest_write_u64(ov_va + 8u64, 0u64)
+        srv.pending_ov = ov_va
+        srv.pending_event = h_ev
+        srv.pending_skip_iocp = (raw_ev & 1u64) != 0u64
+        srv.pending_handle = h_pipe
+        state.named_pipes.servers.insert(sid, move srv)
+        set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
+        return 0u32
+    }
+    // Non-overlapped wait without a pending client: return ERROR_PIPE_LISTENING
+    // rather than deadlocking the exclusive `Kernel32State` slot.
+    let err = if srv.overlapped { ERROR_INVALID_PARAMETER } else { ERROR_PIPE_LISTENING }
+    state.named_pipes.servers.insert(sid, move srv)
+    set_last_error_raw(err)
+    0u32
+}
+
+/// `DisconnectNamedPipe(hNamedPipe)`.
+pub fn disconnect_named_pipe(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_pipe: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_k32_ext_handle(h_pipe) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let sid = match state.k32_handles.get(raw) {
+        .Some(.NamedPipeServer(id)) => id
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return 0u32
+        }
+    }
+    let .Some(srv) = state.named_pipes.servers.remove(sid) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    let _ = np_cancel_pending_connect(nt, mut srv, 0u64)
+    if srv.state == NP_STATE_CONNECTED && srv.conn_id != 0u64 {
+        let cid = srv.conn_id
+        if state.named_pipes.conns.remove(cid) is .Some(conn) {
+            np_buf_clear(mut conn.s2c)
+            np_buf_clear(mut conn.c2s)
+            conn.server_open = false
+            conn.disconnected_by_server = true
+            if conn.client_open {
+                state.named_pipes.conns.insert(cid, move conn)
+            }
+        }
+    }
+    srv.conn_id = 0u64
+    srv.state = NP_STATE_DISCONNECTED
+    state.named_pipes.servers.insert(sid, move srv)
+    1u32
+}
+
+priv fn wait_named_pipe_common(
+    state: Kernel32State,
+    name_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(norm_name) = np_read_pipe_name(name_va, wide) else { return 0u32 }
+    let .Some(group) = state.named_pipes.by_name.get_view(norm_name) else {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    if group.servers.is_empty() {
+        set_last_error_raw(ERROR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    for sid in group.servers.view_of() {
+        if state.named_pipes.servers.get_view(sid) is .Some(srv) && srv.state == NP_STATE_LISTENING {
+            return 1u32
+        }
+    }
+    set_last_error_raw(ERROR_SEM_TIMEOUT)
+    0u32
+}
+
+/// `WaitNamedPipeA(lpNamedPipeName, nTimeOut)`.
+pub fn wait_named_pipe_a(
+    state: Kernel32State,
+    name_va: u64,
+    _timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    wait_named_pipe_common(state, name_va, false)
+}
+
+/// `WaitNamedPipeW(lpNamedPipeName, nTimeOut)`.
+pub fn wait_named_pipe_w(
+    state: Kernel32State,
+    name_va: u64,
+    _timeout_ms: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    wait_named_pipe_common(state, name_va, true)
+}
+
+priv fn np_cancel_io(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_pipe: u64,
+    ov_filter: u64,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = untag_k32_ext_handle(h_pipe) else { return .None }
+    let sid = match state.k32_handles.get(raw) {
+        .Some(.NamedPipeServer(id)) => id
+        .Some(.NamedPipeClient(_)) => return .Some(false)
+        _ => return .None
+    }
+    let .Some(srv) = state.named_pipes.servers.remove(sid) else { return .None }
+    let cancelled = np_cancel_pending_connect(nt, mut srv, ov_filter)
+    state.named_pipes.servers.insert(sid, move srv)
+    .Some(cancelled)
+}
+
+priv fn np_finalize_server(mut state: Kernel32State, sid: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(srv) = state.named_pipes.servers.remove(sid) else { return }
+    if srv.pending_ov != 0u64 {
+        let _ = guest_write_u64(srv.pending_ov, STATUS_CANCELLED_NP.cast_unsigned().to_u64())
+    }
+    if state.named_pipes.by_name.remove(srv.norm_name) is .Some(group) {
+        let kept: Vec<u64> = Vec.new()
+        for id in group.servers {
+            if id != sid { kept.push(id) }
+        }
+        if !kept.is_empty() {
+            group.servers = move kept
+            state.named_pipes.by_name.insert(srv.norm_name, move group)
+        }
+    }
+    if srv.conn_id != 0u64 {
+        if state.named_pipes.conns.remove(srv.conn_id) is .Some(conn) {
+            conn.server_open = false
+            if conn.client_open {
+                state.named_pipes.conns.insert(srv.conn_id, move conn)
+            }
+        }
+    }
+}
+
+priv fn np_finalize_client(mut state: Kernel32State, cid: u64) {
+    let .Some(cli) = state.named_pipes.clients.remove(cid) else { return }
+    if state.named_pipes.conns.remove(cli.conn_id) is .Some(conn) {
+        conn.client_open = false
+        if conn.server_open {
+            state.named_pipes.conns.insert(cli.conn_id, move conn)
+        }
+    }
+}
+
+priv fn np_resolve_endpoint(
+    state: Kernel32State,
+    obj: K32ExtObj,
+) -> Result<(u64, bool, bool, bool, u32), u32> {
+    // Returns (conn_id, is_server, can_read, can_write, read_mode).
+    match obj {
+        .NamedPipeServer(sid) => {
+            let .Some(srv) = state.named_pipes.servers.get_view(sid) else { return .Err(ERROR_INVALID_HANDLE) }
+            if srv.state == NP_STATE_LISTENING { return .Err(ERROR_PIPE_LISTENING) }
+            if srv.state == NP_STATE_DISCONNECTED || srv.conn_id == 0u64 { return .Err(ERROR_PIPE_NOT_CONNECTED) }
+            .Ok((
+                srv.conn_id,
+                true,
+                (srv.direction & PIPE_ACCESS_INBOUND) != 0u32,
+                (srv.direction & PIPE_ACCESS_OUTBOUND) != 0u32,
+                srv.read_mode,
+            ))
+        }
+        .NamedPipeClient(cid) => {
+            let .Some(cli) = state.named_pipes.clients.get_view(cid) else { return .Err(ERROR_INVALID_HANDLE) }
+            .Ok((cli.conn_id, false, cli.can_read, cli.can_write, cli.read_mode))
+        }
+        _ => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn np_read_from_buf(
+    mut b: NamedPipeBuf,
+    is_msg_type: bool,
+    msg_read_mode: bool,
+    peer_open: bool,
+    lp_buffer: u64,
+    want: u64,
+) -> Result<(u64, bool), u32> needs { port_guest_mem.GuestMemSys } {
+    let avail = np_buf_avail(b)
+    let has_msg = is_msg_type && np_buf_has_msg(b)
+    if avail == 0u64 && !has_msg {
+        return .Err(if peer_open { ERROR_NO_DATA } else { ERROR_BROKEN_PIPE })
+    }
+    if msg_read_mode && has_msg {
+        let msg_len = b.msg_lens[b.msg_head]
+        let take = std.num.min(msg_len, want)
+        let copied: u64 = 0u64
+        while copied < take {
+            let chunk = std.num.min(take - copied, PIPE_IO_CHUNK_BYTES)
+            let start = b.read_pos + copied
+            port_guest_mem.GuestMemSys.write_from(lp_buffer + copied, b.buf.view_of()[start..start + chunk], chunk)
+            copied += chunk
+        }
+        b.read_pos += take
+        let more = take < msg_len
+        if more {
+            b.msg_lens[b.msg_head] = msg_len - take
+        } else {
+            b.msg_head += 1u64
+        }
+        np_buf_compact(mut b)
+        return .Ok((take, more))
+    }
+    if want == 0u64 {
+        return .Ok((0u64, false))
+    }
+    let take = std.num.min(avail, want)
+    let copied: u64 = 0u64
+    while copied < take {
+        let chunk = std.num.min(take - copied, PIPE_IO_CHUNK_BYTES)
+        let start = b.read_pos + copied
+        port_guest_mem.GuestMemSys.write_from(lp_buffer + copied, b.buf.view_of()[start..start + chunk], chunk)
+        copied += chunk
+    }
+    b.read_pos += take
+    if is_msg_type {
+        np_buf_consume_msgs_bytes(mut b, take)
+    }
+    np_buf_compact(mut b)
+    .Ok((take, false))
+}
+
+priv fn np_write_to_buf(
+    mut b: NamedPipeBuf,
+    is_msg_type: bool,
+    lp_buffer: u64,
+    want: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(next_avail) = checked_add64(np_buf_avail(b), want) else {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if next_avail > MAX_PIPE_CAPACITY {
+        return .Err(ERROR_NO_DATA)
+    }
+    if want > 0u64 {
+        let tmp = Vec.zeroed_u8(std.num.min(want, PIPE_IO_CHUNK_BYTES))
+        let copied: u64 = 0u64
+        while copied < want {
+            let chunk = std.num.min(want - copied, PIPE_IO_CHUNK_BYTES)
+            port_guest_mem.GuestMemSys.read_into(lp_buffer + copied, mut tmp.view_of_mut(), chunk)
+            for i in 0u64..chunk {
+                b.buf.push(tmp[i])
+            }
+            copied += chunk
+        }
+    }
+    if is_msg_type {
+        b.msg_lens.push(want)
+    }
+    .Ok(())
+}
+
+priv fn np_read_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    obj: K32ExtObj,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_read_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (conn_id, is_server, can_read, _cw, read_mode) = match np_resolve_endpoint(state, obj) {
+        .Ok(v) => v
+        .Err(e) => { set_last_error_raw(e); return 0u32 }
+    }
+    if !can_read { set_last_error_raw(ERROR_ACCESS_DENIED); return 0u32 }
+    let want = n_bytes.to_u64()
+    if want > 0u64 && (lp_buffer == 0u64 || checked_add64(lp_buffer, want).is_none()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    let raw_ev: u64 = if lp_overlapped != 0u64 {
+        let .Some(ev) = guest_read_u64(lp_overlapped + 24u64) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
+        ev
+    } else { 0u64 }
+    let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+    if lp_overlapped != 0u64 && h_event != 0u64 { let _ = reset_event(nt, h_event) }
+    let .Some(conn) = state.named_pipes.conns.remove(conn_id) else {
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    if !is_server && conn.disconnected_by_server {
+        state.named_pipes.conns.insert(conn_id, move conn)
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    let peer_open = if is_server { conn.client_open } else { conn.server_open }
+    let msg_mode = conn.is_message_type && (read_mode & PIPE_READMODE_MESSAGE) != 0u32
+    let res = if is_server {
+        np_read_from_buf(mut conn.c2s, conn.is_message_type, msg_mode, peer_open, lp_buffer, want)
+    } else {
+        np_read_from_buf(mut conn.s2c, conn.is_message_type, msg_mode, peer_open, lp_buffer, want)
+    }
+    state.named_pipes.conns.insert(conn_id, move conn)
+    match res {
+        .Ok((take, more)) => {
+            guest_write_opt_u32(bytes_read_va, take.to_u32())
+            if lp_overlapped != 0u64 {
+                let st = if more { win32_abi_core.STATUS_BUFFER_OVERFLOW } else { 0i32 }
+                complete_overlapped_io(nt, lp_overlapped, h_event, st, take)
+                if (raw_ev & 1u64) == 0u64 {
+                    iocp_notify_handle_completion(state, h_file, take.to_u32(), lp_overlapped)
+                }
+            }
+            if more {
+                set_last_error_raw(ERROR_MORE_DATA)
+                0u32
+            } else {
+                1u32
+            }
+        }
+        .Err(e) => {
+            if lp_overlapped != 0u64 && e == ERROR_BROKEN_PIPE {
+                complete_overlapped_io(nt, lp_overlapped, h_event, STATUS_PIPE_BROKEN, 0u64)
+            }
+            set_last_error_raw(e)
+            0u32
+        }
+    }
+}
+
+priv fn np_write_file(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    obj: K32ExtObj,
+    h_file: u64,
+    lp_buffer: u64,
+    n_bytes: u32,
+    bytes_written_va: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (conn_id, is_server, _cr, can_write, _rm) = match np_resolve_endpoint(state, obj) {
+        .Ok(v) => v
+        .Err(e) => { set_last_error_raw(e); return 0u32 }
+    }
+    if !can_write { set_last_error_raw(ERROR_ACCESS_DENIED); return 0u32 }
+    let want = n_bytes.to_u64()
+    if want > 0u64 && (lp_buffer == 0u64 || checked_add64(lp_buffer, want).is_none()) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    let raw_ev: u64 = if lp_overlapped != 0u64 {
+        let .Some(ev) = guest_read_u64(lp_overlapped + 24u64) else {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
+        ev
+    } else { 0u64 }
+    let h_event = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+    if lp_overlapped != 0u64 && h_event != 0u64 { let _ = reset_event(nt, h_event) }
+    let .Some(conn) = state.named_pipes.conns.remove(conn_id) else {
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    if !is_server && conn.disconnected_by_server {
+        state.named_pipes.conns.insert(conn_id, move conn)
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    let peer_open = if is_server { conn.client_open } else { conn.server_open }
+    if !peer_open {
+        state.named_pipes.conns.insert(conn_id, move conn)
+        if lp_overlapped != 0u64 {
+            complete_overlapped_io(nt, lp_overlapped, h_event, STATUS_PIPE_BROKEN, 0u64)
+        }
+        set_last_error_raw(ERROR_NO_DATA)
+        return 0u32
+    }
+    let res = if is_server {
+        np_write_to_buf(mut conn.s2c, conn.is_message_type, lp_buffer, want)
+    } else {
+        np_write_to_buf(mut conn.c2s, conn.is_message_type, lp_buffer, want)
+    }
+    state.named_pipes.conns.insert(conn_id, move conn)
+    match res {
+        .Ok(()) => {
+            guest_write_opt_u32(bytes_written_va, n_bytes)
+            if lp_overlapped != 0u64 {
+                complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, want)
+                if (raw_ev & 1u64) == 0u64 {
+                    iocp_notify_handle_completion(state, h_file, n_bytes, lp_overlapped)
+                }
+            }
+            1u32
+        }
+        .Err(e) => {
+            set_last_error_raw(e)
+            0u32
+        }
+    }
+}
+
+priv fn np_peek_pipe(
+    state: Kernel32State,
+    obj: K32ExtObj,
+    lp_buffer: u64,
+    n_buffer_size: u32,
+    bytes_read_va: u64,
+    total_avail_va: u64,
+    bytes_left_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (conn_id, is_server, can_read, _cw, _rm) = match np_resolve_endpoint(state, obj) {
+        .Ok(v) => v
+        .Err(e) => { set_last_error_raw(e); return 0u32 }
+    }
+    if !can_read { set_last_error_raw(ERROR_ACCESS_DENIED); return 0u32 }
+    let .Some(conn) = state.named_pipes.conns.get_view(conn_id) else {
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    if !is_server && conn.disconnected_by_server {
+        set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+        return 0u32
+    }
+    let peer_open = if is_server { conn.client_open } else { conn.server_open }
+    let b = if is_server { conn.c2s } else { conn.s2c }
+    let avail = np_buf_avail(b)
+    let has_msg = conn.is_message_type && np_buf_has_msg(b)
+    if avail == 0u64 && !has_msg && !peer_open {
+        set_last_error_raw(ERROR_BROKEN_PIPE)
+        return 0u32
+    }
+    let msg_len = if has_msg { b.msg_lens[b.msg_head] } else { avail }
+    let take: u64 = if lp_buffer != 0u64 && n_buffer_size > 0u32 {
+        let want = n_buffer_size.to_u64()
+        if checked_add64(lp_buffer, want).is_none() {
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
+        let n = std.num.min(if has_msg { msg_len } else { avail }, want)
+        if n > 0u64 {
+            port_guest_mem.GuestMemSys.write_from(lp_buffer, b.buf.view_of()[b.read_pos..b.read_pos + n], n)
+        }
+        n
+    } else { 0u64 }
+    let left = if has_msg && msg_len > take { msg_len - take } else { 0u64 }
+    guest_write_opt_u32(bytes_read_va, take.to_u32())
+    guest_write_opt_u32(total_avail_va, std.num.min(avail, std.u32.MAX_U64).to_u32())
+    guest_write_opt_u32(bytes_left_va, std.num.min(left, std.u32.MAX_U64).to_u32())
+    1u32
+}
+
+priv fn np_try_read_would_block(state: Kernel32State, obj: K32ExtObj) -> bool {
+    let .Ok((conn_id, is_server, can_read, _cw, read_mode)) = np_resolve_endpoint(state, obj) else {
+        return false
+    }
+    if !can_read || (read_mode & PIPE_NOWAIT) != 0u32 { return false }
+    let .Some(conn) = state.named_pipes.conns.get_view(conn_id) else { return false }
+    if !is_server && conn.disconnected_by_server { return false }
+    let peer_open = if is_server { conn.client_open } else { conn.server_open }
+    if !peer_open { return false }
+    let b = if is_server { conn.c2s } else { conn.s2c }
+    np_buf_avail(b) == 0u64 && !(conn.is_message_type && np_buf_has_msg(b))
+}
+
+priv fn np_set_handle_state(
+    mut state: Kernel32State,
+    obj: K32ExtObj,
+    mode_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let is_msg: bool = match obj {
+        .NamedPipeServer(sid) => match state.named_pipes.servers.get_view(sid) {
+            .Some(s) => s.is_message_type
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        .NamedPipeClient(cid) => match state.named_pipes.clients.get_view(cid) {
+            .Some(c) => {
+                if state.named_pipes.conns.get_view(c.conn_id) is .Some(cn) && cn.disconnected_by_server {
+                    set_last_error_raw(ERROR_PIPE_NOT_CONNECTED)
+                    return 0u32
+                }
+                c.is_message_type
+            }
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        _ => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+    }
+    if mode_va == 0u64 { return 1u32 }
+    let .Some(mode) = guest_read_u32(mode_va) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    let valid = PIPE_NOWAIT | PIPE_READMODE_MESSAGE
+    if (mode & (std.u32.MAX ^ valid)) != 0u32 || ((mode & PIPE_READMODE_MESSAGE) != 0u32 && !is_msg) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    match obj {
+        .NamedPipeServer(sid) => {
+            if state.named_pipes.servers.remove(sid) is .Some(s) {
+                s.read_mode = mode
+                state.named_pipes.servers.insert(sid, move s)
+            }
+        }
+        .NamedPipeClient(cid) => {
+            if state.named_pipes.clients.remove(cid) is .Some(c) {
+                c.read_mode = mode
+                state.named_pipes.clients.insert(cid, move c)
+            }
+        }
+        _ => {}
+    }
+    1u32
+}
+
+priv fn np_get_info(
+    state: Kernel32State,
+    obj: K32ExtObj,
+    flags_va: u64,
+    out_size_va: u64,
+    in_size_va: u64,
+    max_inst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (flags, out_sz, in_sz, max_inst): (u32, u32, u32, u32) = match obj {
+        .NamedPipeServer(sid) => match state.named_pipes.servers.get_view(sid) {
+            .Some(s) => (
+                (if s.is_message_type { PIPE_TYPE_MESSAGE } else { PIPE_TYPE_BYTE }) | PIPE_SERVER_END,
+                s.out_buf_size, s.in_buf_size, s.max_instances,
+            )
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        .NamedPipeClient(cid) => match state.named_pipes.clients.get_view(cid) {
+            .Some(c) => (
+                (if c.is_message_type { PIPE_TYPE_MESSAGE } else { PIPE_TYPE_BYTE }) | PIPE_CLIENT_END,
+                c.out_buf_size, c.in_buf_size, c.max_instances,
+            )
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        _ => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+    }
+    guest_write_opt_u32(flags_va, flags)
+    guest_write_opt_u32(out_size_va, out_sz)
+    guest_write_opt_u32(in_size_va, in_sz)
+    guest_write_opt_u32(max_inst_va, max_inst)
+    1u32
+}
+
+priv fn np_get_handle_state(
+    state: Kernel32State,
+    obj: K32ExtObj,
+    state_va: u64,
+    cur_inst_va: u64,
+    max_count_va: u64,
+    timeout_va: u64,
+    user_name_va: u64,
+    max_user_name: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (mode, norm_name): (u32, str) = match obj {
+        .NamedPipeServer(sid) => match state.named_pipes.servers.get_view(sid) {
+            .Some(s) => (s.read_mode, s.norm_name.clone())
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        .NamedPipeClient(cid) => match state.named_pipes.clients.get_view(cid) {
+            .Some(c) => (c.read_mode, c.norm_name.clone())
+            .None => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+        }
+        _ => { set_last_error_raw(ERROR_INVALID_HANDLE); return 0u32 }
+    }
+    let insts: u32 = match state.named_pipes.by_name.get_view(norm_name) {
+        .Some(g) => g.servers.len().to_u32()
+        .None => 0u32
+    }
+    guest_write_opt_u32(state_va, mode)
+    guest_write_opt_u32(cur_inst_va, insts)
+    guest_write_opt_u32(max_count_va, 0u32)
+    guest_write_opt_u32(timeout_va, 0u32)
+    if user_name_va != 0u64 && max_user_name > 0u32 {
+        if wide {
+            let _ = guest_write_u16(user_name_va, 0u16)
+        } else {
+            let _ = guest_write_u8(user_name_va, 0u8)
+        }
+    }
+    1u32
+}
+
+/// `CancelIo(hFile)` cancelling pending overlapped named-pipe connects when present.
+pub fn cancel_io_with_state(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_file == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if np_cancel_io(mut state, nt, h_file, 0u64).is_some() {
+        return 1u32
+    }
+    let _ = fl_cancel_io(mut state, nt, h_file, 0u64)
+    cancel_io(h_file)
+}
+
+/// `CancelIoEx(hFile, lpOverlapped)` cancelling matching pending overlapped named-pipe connects.
+pub fn cancel_io_ex_with_state(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    lp_overlapped: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_file == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if np_cancel_io(mut state, nt, h_file, lp_overlapped) is .Some(true) {
+        return 1u32
+    }
+    if fl_cancel_io(mut state, nt, h_file, lp_overlapped) {
+        return 1u32
+    }
+    cancel_io_ex(h_file, lp_overlapped)
+}

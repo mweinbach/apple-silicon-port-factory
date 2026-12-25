@@ -1380,3 +1380,20 @@ test "subpage flag atomic stripes sharing and hpage concurrency primitives" {
         assert was_hpage_recently_frozen(hp_f0)
     }
 }
+
+test "file_statvfs queries host filesystem capacity and rejects invalid paths" {
+    provide { GuestMemSys } {
+        let sv = file_statvfs(".")?
+        assert sv.bsize > 0u64 || sv.frsize > 0u64
+        assert sv.blocks > 0u64
+        assert sv.bavail <= sv.blocks
+        assert sv.bfree <= sv.blocks
+
+        let empty_res = try file_statvfs("")
+        assert empty_res is .Err(.InvalidArgument)
+        let nul_res = try file_statvfs("/tmp/\u{0}bad")
+        assert nul_res is .Err(.Os { .. })
+        let missing_res = try file_statvfs("/nonexistent_aspf_statvfs_probe_path_99999")
+        assert missing_res is .Err(.Os { .. })
+    }
+}

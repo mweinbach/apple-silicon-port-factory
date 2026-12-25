@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room `GetDiskFreeSpaceEx{A,W}` and `GetDiskFreeSpace{A,W}` backed by
+/// VFS path resolution (`NtdllState.vfs`), `std.sys.Fs.stat`, and POSIX
+/// `statvfs` (`port_guest_mem.file_statvfs`).
+namespace win32_kernel32
+
+priv const DEFAULT_VOLUME_GUID_ROOT: str = "\\\\?\\volume{00000000-0000-0000-0000-000000000001}\\"
+priv const DEFAULT_VOLUME_GUID_NO_SLASH: str = "\\\\?\\volume{00000000-0000-0000-0000-000000000001}"
+
+@derive(Copy, Eq, Show)
+priv struct DiskSpaceSample {
+    avail: u64
+    total: u64
+    free: u64
+    sectors_per_cluster: u32
+    bytes_per_sector: u32
+    free_clusters: u32
+    total_clusters: u32
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    (try std.u64.checked_mul(a, b)).ok() ?? std.u64.MAX
+}
+
+priv fn ascii_eq_lower_literal(s: str, lower_lit: str) -> bool {
+    if s.len() != lower_lit.len() { return false }
+    for i in 0u64..s.len() {
+        let b = ascii_lower_u8(s.byte(i))
+        if b != lower_lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn map_statvfs_errno(code: i32) -> u32 {
+    match code {
+        2i32 | 20i32 => ERROR_PATH_NOT_FOUND // ENOENT, ENOTDIR
+        1i32 | 13i32 => ERROR_ACCESS_DENIED  // EPERM, EACCES
+        12i32 => ERROR_NOT_ENOUGH_MEMORY     // ENOMEM
+        22i32 => ERROR_INVALID_NAME          // EINVAL
+        36i32 | 63i32 => ERROR_FILENAME_EXCED_RANGE // ENAMETOOLONG (Linux / Darwin)
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+priv fn query_disk_space_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    wide: bool,
+) -> Option<DiskSpaceSample> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let win_path: str = if dir_va == 0u64 {
+        nt.vfs.cwd().to_owned()
+    } else {
+        let .Some(raw) = (if wide {
+            read_guest_wstr(dir_va, ERROR_PATH_NOT_FOUND)
+        } else {
+            read_guest_cstr(dir_va, ERROR_PATH_NOT_FOUND)
+        }) else {
+            return .None
+        }
+        if raw.is_empty() {
+            set_last_error_raw(ERROR_PATH_NOT_FOUND)
+            return .None
+        }
+        if ascii_eq_lower_literal(raw, DEFAULT_VOLUME_GUID_ROOT)
+            || ascii_eq_lower_literal(raw, DEFAULT_VOLUME_GUID_NO_SLASH)
+        {
+            "C:\\"
+        } else if raw.len() == 2u64 && is_ascii_alpha(raw.byte(0)) && raw.byte(1) == ':' {
+            "${raw}\\"
+        } else {
+            raw
+        }
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, win_path) else {
+        if get_last_error() == ERROR_FILE_NOT_FOUND {
+            set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        }
+        return .None
+    }
+    let meta = match (try std.sys.Fs.stat(host)) {
+        .Ok(m) => m
+        .Err(e) => {
+            let code = map_io_error(e)
+            set_last_error_raw(if code == ERROR_FILE_NOT_FOUND { ERROR_PATH_NOT_FOUND } else { code })
+            return .None
+        }
+    }
+    if !(meta.kind is .Dir) {
+        set_last_error_raw(ERROR_DIRECTORY)
+        return .None
+    }
+    let sv = match (try port_guest_mem.file_statvfs(host)) {
+        .Ok(v) => v
+        .Err(port_guest_mem.MemError.Os { code }) => {
+            set_last_error_raw(map_statvfs_errno(code))
+            return .None
+        }
+        .Err(_) => {
+            set_last_error_raw(ERROR_INVALID_PARAMETER)
+            return .None
+        }
+    }
+    let unit = if sv.frsize != 0u64 { sv.frsize } else { sv.bsize }
+    if unit == 0u64 {
+        set_last_error_raw(ERROR_GEN_FAILURE)
+        return .None
+    }
+    let avail = sat_mul_u64(sv.bavail, unit)
+    let total = sat_mul_u64(sv.blocks, unit)
+    let free = sat_mul_u64(sv.bfree, unit)
+    let sector = if unit >= 512u64 && (unit % 512u64) == 0u64 { 512u64 } else { 1u64 }
+    let spc = std.num.clamp(unit / sector, 1u64, std.u32.MAX_U64)
+    let cluster = sector * spc
+    .Some(DiskSpaceSample {
+        avail
+        total
+        free
+        sectors_per_cluster: spc.to_u32()
+        bytes_per_sector: sector.to_u32()
+        free_clusters: std.num.min(avail / cluster, std.u32.MAX_U64).to_u32()
+        total_clusters: std.num.min(total / cluster, std.u32.MAX_U64).to_u32()
+    })
+}
+
+priv fn get_disk_free_space_ex_common(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    avail_va: u64,
+    total_va: u64,
+    free_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(s) = query_disk_space_vfs(mut nt, dir_va, wide) else { return 0u32 }
+    if avail_va != 0u64 && !guest_write_u64(avail_va, s.avail) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    if total_va != 0u64 && !guest_write_u64(total_va, s.total) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    if free_va != 0u64 && !guest_write_u64(free_va, s.free) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    1u32
+}
+
+priv fn get_disk_free_space_common(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    spc_va: u64,
+    bps_va: u64,
+    free_c_va: u64,
+    total_c_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(s) = query_disk_space_vfs(mut nt, dir_va, wide) else { return 0u32 }
+    if spc_va != 0u64 && !guest_write_u32(spc_va, s.sectors_per_cluster) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    if bps_va != 0u64 && !guest_write_u32(bps_va, s.bytes_per_sector) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    if free_c_va != 0u64 && !guest_write_u32(free_c_va, s.free_clusters) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    if total_c_va != 0u64 && !guest_write_u32(total_c_va, s.total_clusters) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0u32
+    }
+    1u32
+}
+
+/// `GetDiskFreeSpaceExW(lpDirectoryName, lpFreeBytesAvailableToCaller, lpTotalNumberOfBytes, lpTotalNumberOfFreeBytes)`.
+pub fn get_disk_free_space_ex_w_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    avail_va: u64,
+    total_va: u64,
+    free_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_disk_free_space_ex_common(mut nt, dir_va, avail_va, total_va, free_va, true)
+}
+
+/// `GetDiskFreeSpaceExA(lpDirectoryName, lpFreeBytesAvailableToCaller, lpTotalNumberOfBytes, lpTotalNumberOfFreeBytes)`.
+pub fn get_disk_free_space_ex_a_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    avail_va: u64,
+    total_va: u64,
+    free_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_disk_free_space_ex_common(mut nt, dir_va, avail_va, total_va, free_va, false)
+}
+
+/// `GetDiskFreeSpaceW(lpRootPathName, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)`.
+pub fn get_disk_free_space_w_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    spc_va: u64,
+    bps_va: u64,
+    free_c_va: u64,
+    total_c_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_disk_free_space_common(mut nt, dir_va, spc_va, bps_va, free_c_va, total_c_va, true)
+}
+
+/// `GetDiskFreeSpaceA(lpRootPathName, lpSectorsPerCluster, lpBytesPerSector, lpNumberOfFreeClusters, lpTotalNumberOfClusters)`.
+pub fn get_disk_free_space_a_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    dir_va: u64,
+    spc_va: u64,
+    bps_va: u64,
+    free_c_va: u64,
+    total_c_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    get_disk_free_space_common(mut nt, dir_va, spc_va, bps_va, free_c_va, total_c_va, false)
+}

@@ -1091,10 +1091,17 @@ pub fn dispatch_kernel32_by_id_with_hooks(
                     args.u32(4), args.u32(5), args.u32(6),
                 ))
             } else {
-                ret32(duplicate_handle(
-                    mut nt, args.arg(0), src_h, args.arg(2), args.arg(3),
+                let dst_va = args.arg(3)
+                let ok = duplicate_handle(
+                    mut nt, args.arg(0), src_h, args.arg(2), dst_va,
                     args.u32(4), args.u32(5), args.u32(6),
-                ))
+                )
+                if ok != 0u32 && dst_va != 0u64 {
+                    if guest_read_u64(dst_va) is .Some(dst_h) {
+                        note_file_handle_duplicated(mut state, nt, src_h, dst_h)
+                    }
+                }
+                ret32(ok)
             }
         }
         EXP_GET_HANDLE_INFORMATION => {
@@ -1668,7 +1675,9 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_GET_STRING_TYPE_W => ret32(get_string_type_w(args.u32(0), args.arg(1), args.i32(2), args.arg(3)))
         EXP_FORMAT_MESSAGE_A => ret32(format_message_a(mut state, mut nt, args.u32(0), args.u32(2), args.arg(4), args.u32(5)))
         EXP_FORMAT_MESSAGE_W => ret32(format_message_w(mut state, mut nt, args.u32(0), args.u32(2), args.arg(4), args.u32(5)))
-        EXP_GET_DISK_FREE_SPACE_EX_W => ret32(get_disk_free_space_ex_w(args.arg(1), args.arg(2), args.arg(3)))
+        EXP_GET_DISK_FREE_SPACE_EX_W => ret32(get_disk_free_space_ex_w_vfs(
+            mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
+        ))
         EXP_GET_FILE_INFORMATION_BY_HANDLE => ret32(get_file_information_by_handle(mut state, nt, args.arg(0), args.arg(1)))
         EXP_SET_FILE_TIME => ret32(set_file_time(nt, args.arg(0)))
         EXP_SET_FILE_ATTRIBUTES_W => ret32(set_file_attributes_w_with_state(mut state, mut nt, args.arg(0), args.u32(1)))
@@ -1814,8 +1823,8 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_SIZEOF_RESOURCE => ret32(sizeof_resource(args.arg(1)))
         EXP_GET_OVERLAPPED_RESULT => ret32(get_overlapped_result_ex(args.arg(0), args.arg(1), args.arg(2), args.u32(3), 0))
         EXP_GET_OVERLAPPED_RESULT_EX => ret32(get_overlapped_result_ex(args.arg(0), args.arg(1), args.arg(2), args.u32(3), args.u32(4)))
-        EXP_CANCEL_IO => ret32(cancel_io(args.arg(0)))
-        EXP_CANCEL_IO_EX => ret32(cancel_io_ex(args.arg(0), args.arg(1)))
+        EXP_CANCEL_IO => ret32(cancel_io_with_state(mut state, nt, args.arg(0)))
+        EXP_CANCEL_IO_EX => ret32(cancel_io_ex_with_state(mut state, nt, args.arg(0), args.arg(1)))
         EXP_IS_API_SET_IMPLEMENTED => ret32(is_api_set_implemented(args.arg(0)))
         EXP_QUERY_DOS_DEVICE_A => ret32(query_dos_device_a_with_state(state, nt, args.arg(0), args.arg(1), args.u32(2)))
         EXP_QUERY_DOS_DEVICE_W => ret32(query_dos_device_w_with_state(state, nt, args.arg(0), args.arg(1), args.u32(2)))
@@ -1828,8 +1837,16 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_PEEK_NAMED_PIPE => ret32(peek_named_pipe(
             state, args.arg(0), args.arg(1), args.u32(2), args.arg(3), args.arg(4), args.arg(5),
         ))
-        EXP_CREATE_NAMED_PIPE_A | EXP_CREATE_NAMED_PIPE_W => .Return64(create_named_pipe_unimpl(args.arg(0)))
-        EXP_WAIT_NAMED_PIPE_A | EXP_WAIT_NAMED_PIPE_W => ret32(wait_named_pipe_unimpl(args.arg(0)))
+        EXP_CREATE_NAMED_PIPE_A => .Return64(create_named_pipe_a(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.u32(3),
+            args.u32(4), args.u32(5), args.u32(6), args.arg(7),
+        ))
+        EXP_CREATE_NAMED_PIPE_W => .Return64(create_named_pipe_w(
+            mut state, args.arg(0), args.u32(1), args.u32(2), args.u32(3),
+            args.u32(4), args.u32(5), args.u32(6), args.arg(7),
+        ))
+        EXP_WAIT_NAMED_PIPE_A => ret32(wait_named_pipe_a(state, args.arg(0), args.u32(1)))
+        EXP_WAIT_NAMED_PIPE_W => ret32(wait_named_pipe_w(state, args.arg(0), args.u32(1)))
         EXP_SET_NAMED_PIPE_HANDLE_STATE => ret32(set_named_pipe_handle_state(
             mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3),
         ))
@@ -1842,7 +1859,8 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_GET_NAMED_PIPE_HANDLE_STATE_W => ret32(get_named_pipe_handle_state_w(
             state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4), args.arg(5), args.u32(6),
         ))
-        EXP_CONNECT_NAMED_PIPE | EXP_DISCONNECT_NAMED_PIPE => ret32(named_pipe_conn_unimpl(args.arg(0)))
+        EXP_CONNECT_NAMED_PIPE => ret32(connect_named_pipe(mut state, nt, args.arg(0), args.arg(1)))
+        EXP_DISCONNECT_NAMED_PIPE => ret32(disconnect_named_pipe(mut state, nt, args.arg(0)))
         EXP_CREATE_PROCESS_A => ret32(create_process_ex_a(
             mut state, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.u32(4),
             args.u32(5), args.arg(6), args.arg(7), args.arg(8), args.arg(9),
@@ -1969,12 +1987,23 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         EXP_OPEN_SEMAPHORE_W => .Return64(open_semaphore_w(
             mut state, mut nt, args.u32(0), args.u32(1), args.arg(2),
         ))
-        EXP_GET_DISK_FREE_SPACE_A | EXP_GET_DISK_FREE_SPACE_W => {
-            set_last_error_raw(ERROR_NOT_SUPPORTED)
-            .Return64(0)
-        }
-        EXP_LOCK_FILE | EXP_LOCK_FILE_EX | EXP_UNLOCK_FILE | EXP_UNLOCK_FILE_EX => ret32(file_lock_unimpl(
-            nt, args.arg(0),
+        EXP_GET_DISK_FREE_SPACE_A => ret32(get_disk_free_space_a_vfs(
+            mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4),
+        ))
+        EXP_GET_DISK_FREE_SPACE_W => ret32(get_disk_free_space_w_vfs(
+            mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), args.arg(4),
+        ))
+        EXP_LOCK_FILE => ret32(lock_file(
+            mut state, nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.u32(4),
+        ))
+        EXP_LOCK_FILE_EX => ret32(lock_file_ex(
+            mut state, nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.u32(4), args.arg(5),
+        ))
+        EXP_UNLOCK_FILE => ret32(unlock_file(
+            mut state, nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.u32(4),
+        ))
+        EXP_UNLOCK_FILE_EX => ret32(unlock_file_ex(
+            mut state, nt, args.arg(0), args.u32(1), args.u32(2), args.u32(3), args.arg(4),
         ))
         EXP_HEAP_COMPACT => .Return64(heap_compact(nt, args.arg(0)))
         EXP_HEAP_WALK => ret32(heap_walk(nt, args.arg(0), args.arg(1)))

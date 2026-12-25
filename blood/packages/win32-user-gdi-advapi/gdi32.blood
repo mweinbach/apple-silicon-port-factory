@@ -45,6 +45,7 @@ pub const RC_BITBLT: i32 = 1
 pub const OBJ_PEN: u32 = 1
 pub const OBJ_BRUSH: u32 = 2
 pub const OBJ_DC: u32 = 3
+pub const OBJ_PAL: u32 = 5
 pub const OBJ_FONT: u32 = 6
 pub const OBJ_BITMAP: u32 = 7
 pub const OBJ_MEMDC: u32 = 10
@@ -60,6 +61,7 @@ pub const DSTINVERT: u32 = 0x0055_0009
 pub const HGDIOBJ_DEFAULT_BRUSH: u64 = HGDIOBJ_STOCK_BASE + 0u64   // WHITE_BRUSH
 pub const HGDIOBJ_DEFAULT_PEN: u64 = HGDIOBJ_STOCK_BASE + 7u64     // BLACK_PEN
 pub const HGDIOBJ_DEFAULT_FONT: u64 = HGDIOBJ_STOCK_BASE + 13u64   // SYSTEM_FONT
+pub const HGDIOBJ_DEFAULT_PALETTE: u64 = HGDIOBJ_STOCK_BASE + 15u64 // DEFAULT_PALETTE
 pub const HGDIOBJ_DEFAULT_BITMAP: u64 = HGDIOBJ_STOCK_BASE + 21u64 // 1x1 stock bitmap sentinel
 
 priv const MAX_COMPAT_BITMAP_DIM: u32 = 16_384
@@ -140,6 +142,7 @@ pub struct DcPixelSnapshot {
 /// DIB section backing mappings, selected DC objects, pens, brushes, fonts, and icons.
 pub struct Gdi32State {
     priv dcs: win32_rt_base.HandleTable<MemoryDc>
+    priv display_dcs: Set<u64>
     priv dc_sel: Map<u64, DcSelection>
     priv hwnd_backbuf: Map<u64, u64>
     priv bitmaps: win32_rt_base.HandleTable<BitmapObj>
@@ -156,6 +159,7 @@ pub struct Gdi32State {
 pub fn Gdi32State.new() -> Gdi32State {
     Gdi32State {
         dcs: win32_rt_base.HandleTable.new()
+        display_dcs: Set.new()
         dc_sel: Map.new()
         hwnd_backbuf: Map.new()
         bitmaps: win32_rt_base.HandleTable.new()
@@ -231,6 +235,7 @@ pub fn delete_dc(mut state: Gdi32State, hdc: u64) -> i32 {
     let .Some(raw) = untag_handle(hdc, HDC_HANDLE_TAG) else { return WIN32_FALSE }
     match (try state.dcs.close(raw)) {
         .Ok(_) => {
+            let _ = state.display_dcs.remove(hdc)
             let _ = state.dc_sel.remove(hdc)
             WIN32_TRUE
         }
@@ -720,7 +725,7 @@ priv fn is_stock_pen(h: u64) -> bool {
 priv fn is_stock_font(h: u64) -> bool {
     if h < HGDIOBJ_STOCK_BASE { return false }
     let idx = h - HGDIOBJ_STOCK_BASE
-    idx >= 10u64 && idx <= 17u64
+    idx >= 10u64 && idx <= 17u64 && idx != 15u64
 }
 
 /// Win32 `CreateBitmap(nWidth, nHeight, nPlanes, nBitCount, lpBits)` — creates
@@ -849,6 +854,7 @@ pub fn get_current_object(state: Gdi32State, hdc: u64, obj_type: u32) -> u64 {
     match obj_type {
         OBJ_PEN => sel.pen
         OBJ_BRUSH => sel.brush
+        OBJ_PAL => HGDIOBJ_DEFAULT_PALETTE
         OBJ_BITMAP => sel.bitmap
         OBJ_FONT => sel.font
         _ => 0u64

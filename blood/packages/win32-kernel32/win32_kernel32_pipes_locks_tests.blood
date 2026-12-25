@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests for `win32_kernel32` named pipes, byte-range file locks,
+/// and POSIX `statvfs`-backed `GetDiskFreeSpace{Ex,}{A,W}`.
+namespace win32_kernel32
+
+priv fn write_cstr_pl(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = guest_write_u8(va + i, s.byte(i))
+    }
+    let _ = guest_write_u8(va + s.len(), 0u8)
+}
+
+priv fn read_ascii_pl(va: u64, n: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        b.push_byte((try port_guest_mem.rd_u8(va + i)).ok() ?? 0u8)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+test "named pipe create connect duplex io message mode overlapped disconnect and errors" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let state = make_p5b_k32()
+        let nt = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig.with_drive_c("/vfs"))?
+        let (buf, buf_len) = alloc_test_buf(8192u64)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let name_va = buf + 0x000u64
+        let name_a_va = buf + 0x100u64
+        let bad_va = buf + 0x200u64
+        let tx_va = buf + 0x300u64
+        let rx_va = buf + 0x400u64
+        let n_va = buf + 0x500u64
+        let avail_va = buf + 0x504u64
+        let left_va = buf + 0x508u64
+        let fl_va = buf + 0x50Cu64
+        let out_va = buf + 0x510u64
+        let in_va = buf + 0x514u64
+        let max_va = buf + 0x518u64
+        let mode_va = buf + 0x51Cu64
+        let inst_va = buf + 0x520u64
+        let ov_va = buf + 0x600u64
+
+        // Invalid names / parameters.
+        write_wstr(bad_va, "C:\\not_a_pipe")
+        assert create_named_pipe_w(mut state, 0u64, PIPE_ACCESS_DUPLEX, 0u32, 1u32, 4096u32, 4096u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_NAME
+        assert create_named_pipe_w(mut state, bad_va, PIPE_ACCESS_DUPLEX, 0u32, 1u32, 4096u32, 4096u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_NAME
+        write_wstr(name_va, "\\\\.\\pipe\\DemoPipe")
+        write_cstr_pl(name_a_va, "\\\\.\\PIPE\\demopipe")
+        assert create_named_pipe_w(mut state, name_va, 0u32, 0u32, 1u32, 4096u32, 4096u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert create_named_pipe_w(mut state, name_va, PIPE_ACCESS_DUPLEX, 0u32, 0u32, 4096u32, 4096u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert create_named_pipe_w(mut state, name_va, PIPE_ACCESS_DUPLEX, PIPE_READMODE_MESSAGE, 1u32, 4096u32, 4096u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert wait_named_pipe_w(state, name_va, 0u32) == 0u32
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+        assert connect_named_pipe(mut state, nt, 0x1234u64, 0u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert disconnect_named_pipe(mut state, nt, 0x1234u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+
+        // Create message-mode overlapped duplex server (max 1 instance).
+        let srv = create_named_pipe_w(
+            mut state, name_va,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            1u32, 2048u32, 1024u32, 50u32, 0u64,
+        )
+        assert srv != INVALID_HANDLE_VALUE && get_last_error() == ERROR_SUCCESS
+        assert is_pipe_handle(state, srv) && get_file_type_with_state(state, nt, srv) == FILE_TYPE_PIPE
+        assert wait_named_pipe_a(state, name_a_va, 0u32) == 1u32
+
+        // Second instance with FIRST_PIPE_INSTANCE fails ERROR_ACCESS_DENIED; without it fails ERROR_PIPE_BUSY.
+        assert create_named_pipe_w(mut state, name_va, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_ACCESS_DENIED
+        assert create_named_pipe_w(mut state, name_va, PIPE_ACCESS_DUPLEX, 0u32, 1u32, 0u32, 0u32, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_PIPE_BUSY
+
+        // Overlapped ConnectNamedPipe queues pending + CancelIoEx cancels cleanly.
+        let ev = create_event_w(mut state, mut nt, 0u64, 1u32, 0u32, 0u64)
+        assert ev != 0u64
+        let _ = (try port_guest_mem.zero(ov_va, 32u64)).is_ok()
+        let _ = guest_write_u64(ov_va + 24u64, ev)
+        assert connect_named_pipe(mut state, nt, srv, ov_va) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
+        assert get_overlapped_result_ex(srv, ov_va, n_va, 0u32, 0u32) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_INCOMPLETE
+        assert cancel_io_ex_with_state(mut state, nt, srv, ov_va) == 1u32
+        assert get_overlapped_result_ex(srv, ov_va, n_va, 0u32, 0u32) == 0u32
+
+        // Re-arm overlapped ConnectNamedPipe and connect client via CreateFileA (case-insensitive).
+        let _ = reset_event(nt, ev)
+        assert connect_named_pipe(mut state, nt, srv, ov_va) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
+        let cli = create_file_a(
+            mut state, mut nt, name_a_va,
+            win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE,
+            0u32, 0u64, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0u64,
+        )
+        assert cli != INVALID_HANDLE_VALUE && get_last_error() == ERROR_SUCCESS
+        assert get_overlapped_result_ex(srv, ov_va, n_va, 0u32, 0u32) == 1u32
+        assert wait_named_pipe_w(state, name_va, 0u32) == 0u32
+        assert get_last_error() == ERROR_SEM_TIMEOUT
+        assert create_file_w(mut state, mut nt, name_va, win32_ntdll.GENERIC_READ, 0u32, 0u64, OPEN_EXISTING, 0u32, 0u64) == INVALID_HANDLE_VALUE
+        assert get_last_error() == ERROR_PIPE_BUSY
+        assert connect_named_pipe(mut state, nt, srv, ov_va) == 0u32
+        assert get_last_error() == ERROR_PIPE_CONNECTED
+
+        // GetNamedPipeInfo / GetNamedPipeHandleState / SetNamedPipeHandleState (switch client to message mode).
+        assert get_named_pipe_info(state, srv, fl_va, out_va, in_va, max_va) == 1u32
+        assert guest_read_u32(fl_va) == .Some(PIPE_TYPE_MESSAGE | PIPE_SERVER_END)
+        assert guest_read_u32(out_va) == .Some(2048u32) && guest_read_u32(in_va) == .Some(1024u32)
+        assert guest_read_u32(max_va) == .Some(1u32)
+        assert get_named_pipe_handle_state_w(state, cli, mode_va, inst_va, 0u64, 0u64, 0u64, 0u32) == 1u32
+        assert guest_read_u32(mode_va) == .Some(PIPE_READMODE_BYTE | PIPE_WAIT)
+        assert guest_read_u32(inst_va) == .Some(1u32)
+        let _ = guest_write_u32(mode_va, PIPE_READMODE_MESSAGE)
+        assert set_named_pipe_handle_state(mut state, cli, mode_va, 0u64, 0u64) == 1u32
+
+        // Bidirectional message-mode I/O + ERROR_MORE_DATA partial read + PeekNamedPipe.
+        write_cstr_pl(tx_va, "hello-world")
+        assert write_file(mut state, mut nt, srv, tx_va, 11u32, n_va, 0u64) == 1u32
+        assert guest_read_u32(n_va) == .Some(11u32)
+        assert peek_named_pipe(state, cli, rx_va, 5u32, n_va, avail_va, left_va) == 1u32
+        assert guest_read_u32(n_va) == .Some(5u32)
+        assert guest_read_u32(avail_va) == .Some(11u32)
+        assert guest_read_u32(left_va) == .Some(6u32)
+        assert read_ascii_pl(rx_va, 5u64) == "hello"
+
+        assert read_file(mut state, mut nt, cli, rx_va, 5u32, n_va, 0u64) == 0u32
+        assert get_last_error() == ERROR_MORE_DATA && guest_read_u32(n_va) == .Some(5u32)
+        assert read_file(mut state, mut nt, cli, rx_va + 5u64, 16u32, n_va, 0u64) == 1u32
+        assert guest_read_u32(n_va) == .Some(6u32)
+        assert read_ascii_pl(rx_va, 11u64) == "hello-world"
+
+        // Empty read returns ERROR_NO_DATA; client -> server round-trip succeeds.
+        assert pipe_try_read_would_block(state, cli)
+        assert read_file(mut state, mut nt, cli, rx_va, 4u32, n_va, 0u64) == 0u32
+        assert get_last_error() == ERROR_NO_DATA
+        write_cstr_pl(tx_va, "ping")
+        assert write_file(mut state, mut nt, cli, tx_va, 4u32, n_va, 0u64) == 1u32
+        assert read_file(mut state, mut nt, srv, rx_va, 16u32, n_va, 0u64) == 1u32
+        assert read_ascii_pl(rx_va, 4u64) == "ping"
+
+        // FlushFileBuffers succeeds on pipe handles.
+        assert dispatch_kernel32_by_id(mut state, mut nt, EXP_FLUSH_FILE_BUFFERS, win32_ntdll.Win64Args.from_regs(srv, 0, 0, 0, 0)) == .Return64(1u64)
+
+        // Disconnect detaches client (ERROR_PIPE_NOT_CONNECTED) and allows server reuse via ConnectNamedPipe.
+        assert disconnect_named_pipe(mut state, nt, srv) == 1u32
+        assert read_file(mut state, mut nt, cli, rx_va, 4u32, n_va, 0u64) == 0u32
+        assert get_last_error() == ERROR_PIPE_NOT_CONNECTED
+        assert close_k32_handle(mut state, cli) == 1u32
+        assert connect_named_pipe(mut state, nt, srv, ov_va) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
+        let cli2 = create_file_w(mut state, mut nt, name_va, win32_ntdll.GENERIC_READ, 0u32, 0u64, OPEN_EXISTING, 0u32, 0u64)
+        assert cli2 != INVALID_HANDLE_VALUE
+        assert write_file(mut state, mut nt, cli2, tx_va, 1u32, n_va, 0u64) == 0u32
+        assert get_last_error() == ERROR_ACCESS_DENIED
+        assert close_k32_handle(mut state, cli2) == 1u32
+        assert read_file(mut state, mut nt, srv, rx_va, 4u32, n_va, 0u64) == 0u32
+        assert get_last_error() == ERROR_BROKEN_PIPE
+        assert connect_named_pipe(mut state, nt, srv, 0u64) == 0u32
+        assert get_last_error() == ERROR_NO_DATA
+        assert close_k32_handle(mut state, srv) == 1u32
+        assert close_handle(mut nt, ev) == 1u32
+        assert wait_named_pipe_w(state, name_va, 0u32) == 0u32
+        assert get_last_error() == ERROR_FILE_NOT_FOUND
+
+        // CreateNamedPipeA byte-mode NOWAIT pipe rejects READMODE_MESSAGE and reports ERROR_PIPE_LISTENING.
+        let s_a = create_named_pipe_a(mut state, name_a_va, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 2u32, 0u32, 0u32, 0u32, 0u64)
+        assert s_a != INVALID_HANDLE_VALUE
+        assert connect_named_pipe(mut state, nt, s_a, 0u64) == 0u32
+        assert get_last_error() == ERROR_PIPE_LISTENING
+        let _ = guest_write_u32(mode_va, PIPE_READMODE_MESSAGE)
+        assert set_named_pipe_handle_state(mut state, s_a, mode_va, 0u64, 0u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert close_k32_handle(mut state, s_a) == 1u32
+    }
+}
+
+test "LockFileEx byte range locks and GetDiskFreeSpaceEx statvfs" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        Kernel32HooksDefault,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("k32-lk-")?
+        defer { tmp.close_quiet() }
+        let nt = win32_ntdll.NtdllState.with_drive_c(tmp.path())?
+        let state = make_p5b_k32()
+        let (buf, buf_len) = alloc_test_buf(8192u64)
+        defer {
+            let _ = guest_vm_free(buf, buf_len)
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+
+        let path_va = buf + 0x000u64
+        let ov_va = buf + 0x100u64
+        let data_va = buf + 0x200u64
+        let n_va = buf + 0x240u64
+        let dup_va = buf + 0x248u64
+        write_wstr(path_va, "C:\\locked.bin")
+        write_cstr_pl(data_va, "0123456789abcdef")
+
+        let h1 = create_file_w(mut state, mut nt, path_va, win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE, 7u32, 0u64, CREATE_ALWAYS, win32_ntdll.FILE_ATTRIBUTE_NORMAL, 0u64)
+        let h2 = create_file_w(mut state, mut nt, path_va, win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE, 7u32, 0u64, OPEN_EXISTING, 0u32, 0u64)
+        assert h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE
+        assert write_file(mut state, mut nt, h1, data_va, 16u32, n_va, 0u64) == 1u32
+
+        // Invalid handle / reserved / null OVERLAPPED.
+        let _ = (try port_guest_mem.zero(ov_va, 32u64)).is_ok()
+        assert lock_file_ex(mut state, nt, 0x9999u64, LOCKFILE_FAIL_IMMEDIATELY, 0u32, 4u32, 0u32, ov_va) == 0u32
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert lock_file_ex(mut state, nt, h1, LOCKFILE_FAIL_IMMEDIATELY, 1u32, 4u32, 0u32, ov_va) == 0u32
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert lock_file_ex(mut state, nt, h1, LOCKFILE_FAIL_IMMEDIATELY, 0u32, 4u32, 0u32, 0u64) == 0u32
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+
+        // Shared locks coexist across h1 and h2; overlapping exclusive lock fails ERROR_LOCK_VIOLATION (33).
+        let _ = guest_write_u32(ov_va + 16u64, 4u32) // offset = 4
+        assert lock_file_ex(mut state, nt, h1, LOCKFILE_FAIL_IMMEDIATELY, 0u32, 4u32, 0u32, ov_va) == 1u32
+        assert lock_file_ex(mut state, nt, h2, LOCKFILE_FAIL_IMMEDIATELY, 0u32, 4u32, 0u32, ov_va) == 1u32
+        assert lock_file_ex(mut state, nt, h1, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0u32, 2u32, 0u32, ov_va) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        // Shared lock blocks writes on both handles while allowing reads.
+        assert write_file(mut state, mut nt, h2, data_va, 2u32, n_va, ov_va) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        assert read_file(mut state, mut nt, h2, data_va + 0x20u64, 4u32, n_va, ov_va) == 1u32
+        assert read_ascii_pl(data_va + 0x20u64, 4u64) == "4567"
+
+        // Unlock mismatched length fails ERROR_NOT_LOCKED; exact unlock succeeds.
+        assert unlock_file_ex(mut state, nt, h1, 0u32, 2u32, 0u32, ov_va) == 0u32
+        assert get_last_error() == ERROR_NOT_LOCKED
+        assert unlock_file_ex(mut state, nt, h1, 0u32, 4u32, 0u32, ov_va) == 1u32
+        assert unlock_file_ex(mut state, nt, h2, 0u32, 4u32, 0u32, ov_va) == 1u32
+
+        // Exclusive lock on h1 blocks h2 read/write/lock, permits h1 & duplicated handle h1d, and cleans up on close.
+        assert lock_file(mut state, nt, h1, 4u32, 0u32, 4u32, 0u32) == 1u32
+        assert lock_file(mut state, nt, h2, 6u32, 0u32, 4u32, 0u32) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        assert read_file(mut state, mut nt, h2, data_va + 0x20u64, 4u32, n_va, ov_va) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        assert read_file(mut state, mut nt, h1, data_va + 0x20u64, 4u32, n_va, ov_va) == 1u32
+        let stk_va = buf + 0x1000u64
+        let _ = guest_write_u64(stk_va + 0u64, 0u64)
+        let _ = guest_write_u64(stk_va + 8u64, 0u64)
+        let _ = guest_write_u64(stk_va + 16u64, win32_ntdll.DUPLICATE_SAME_ACCESS.to_u64())
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_DUPLICATE_HANDLE,
+            win32_ntdll.Win64Args.from_regs(CURRENT_PROCESS_HANDLE, h1, CURRENT_PROCESS_HANDLE, dup_va, stk_va),
+        ) == .Return64(1u64)
+        let h1d = guest_read_u64(dup_va) ?? 0u64
+        assert close_handle(mut nt, h1) == 1u32
+        // Duplicate still holds lock until closed.
+        assert lock_file(mut state, nt, h2, 4u32, 0u32, 4u32, 0u32) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        assert unlock_file(mut state, nt, h1d, 4u32, 0u32, 4u32, 0u32) == 1u32
+        assert close_handle(mut nt, h1d) == 1u32
+        // DuplicateHandle BEFORE LockFile retains lock after original closes; overlapped LockFileEx queues and cancels/grants.
+        let h_dup_va = buf + 0x250u64
+        let h_pre = create_file_w(mut state, mut nt, path_va, win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE, 7u32, 0u64, OPEN_EXISTING, 0u32, 0u64)
+        let h_ov = create_file_w(mut state, mut nt, path_va, win32_ntdll.GENERIC_READ | win32_ntdll.GENERIC_WRITE, 7u32, 0u64, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0u64)
+        assert dispatch_kernel32_by_id(
+            mut state, mut nt, EXP_DUPLICATE_HANDLE,
+            win32_ntdll.Win64Args.from_regs(CURRENT_PROCESS_HANDLE, h_pre, CURRENT_PROCESS_HANDLE, h_dup_va, stk_va),
+        ) == .Return64(1u64)
+        let h_pre_d = guest_read_u64(h_dup_va) ?? 0u64
+        assert lock_file(mut state, nt, h_pre, 4u32, 0u32, 4u32, 0u32) == 1u32
+        assert close_handle(mut nt, h_pre) == 1u32
+        assert read_file(mut state, mut nt, h2, data_va + 0x20u64, 4u32, n_va, ov_va) == 0u32
+        assert get_last_error() == ERROR_LOCK_VIOLATION
+        let ov_lk = buf + 0x140u64
+        let _ = (try port_guest_mem.zero(ov_lk, 32u64)).is_ok()
+        let _ = guest_write_u32(ov_lk + 16u64, 4u32)
+        assert lock_file_ex(mut state, nt, h_ov, LOCKFILE_EXCLUSIVE_LOCK, 0u32, 4u32, 0u32, ov_lk) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
+        assert cancel_io_ex_with_state(mut state, nt, h_ov, ov_lk) == 1u32
+        assert lock_file_ex(mut state, nt, h_ov, LOCKFILE_EXCLUSIVE_LOCK, 0u32, 4u32, 0u32, ov_lk) == 0u32
+        assert get_last_error() == win32_abi_core.ERROR_IO_PENDING
+        assert unlock_file(mut state, nt, h_pre_d, 4u32, 0u32, 4u32, 0u32) == 1u32
+        assert get_overlapped_result_ex(h_ov, ov_lk, n_va, 0u32, 0u32) == 1u32
+        assert unlock_file_ex(mut state, nt, h_ov, 0u32, 4u32, 0u32, ov_lk) == 1u32
+        assert close_handle(mut nt, h_ov) == 1u32
+        assert close_handle(mut nt, h_pre_d) == 1u32
+        assert lock_file(mut state, nt, h2, 4u32, 0u32, 4u32, 0u32) == 1u32
+        assert close_handle(mut nt, h2) == 1u32
+
+        // GetDiskFreeSpaceEx{W,A} & GetDiskFreeSpace{W,A} via statvfs.
+        let dir_va = buf + 0x400u64
+        let dir_a_va = buf + 0x480u64
+        let miss_va = buf + 0x500u64
+        let out_va = buf + 0x580u64
+        write_wstr(dir_va, "C:\\")
+        write_cstr_pl(dir_a_va, "C:\\")
+        write_wstr(miss_va, "C:\\no_such_dir_999")
+        assert get_disk_free_space_ex_w_vfs(mut nt, dir_va, out_va, out_va + 8u64, out_va + 16u64) == 1u32
+        let av = guest_read_u64(out_va) ?? 0u64
+        let tot = guest_read_u64(out_va + 8u64) ?? 0u64
+        let fr = guest_read_u64(out_va + 16u64) ?? 0u64
+        assert tot > 0u64 && av <= tot && fr <= tot
+        assert get_disk_free_space_ex_a_vfs(mut nt, dir_a_va, out_va + 24u64, 0u64, 0u64) == 1u32
+        assert (guest_read_u64(out_va + 24u64) ?? 0u64) > 0u64
+        assert get_disk_free_space_w_vfs(mut nt, 0u64, out_va + 32u64, out_va + 36u64, out_va + 40u64, out_va + 44u64) == 1u32
+        let spc = guest_read_u32(out_va + 32u64) ?? 0u32
+        let bps = guest_read_u32(out_va + 36u64) ?? 0u32
+        let fc = guest_read_u32(out_va + 40u64) ?? 0u32
+        let tc = guest_read_u32(out_va + 44u64) ?? 0u32
+        assert spc > 0u32 && bps > 0u32 && tc > 0u32 && fc <= tc
+        assert get_disk_free_space_a_vfs(mut nt, dir_a_va, out_va + 48u64, 0u64, 0u64, 0u64) == 1u32
+        assert guest_read_u32(out_va + 48u64) == .Some(spc)
+        assert get_disk_free_space_ex_w_vfs(mut nt, miss_va, out_va, 0u64, 0u64) == 0u32
+        assert get_last_error() == ERROR_PATH_NOT_FOUND
+        assert get_disk_free_space_ex_w_vfs(mut nt, path_va, out_va, 0u64, 0u64) == 0u32
+        assert get_last_error() == ERROR_DIRECTORY
+    }
+}

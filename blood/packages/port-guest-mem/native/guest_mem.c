@@ -20,6 +20,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -1836,6 +1837,49 @@ int32_t aspf_file_flock(int32_t fd, int32_t op) {
         rc = flock((int)fd, fl_op);
     } while (rc != 0 && errno == EINTR);
     return (rc == 0) ? 0 : -errno;
+}
+
+int32_t aspf_file_statvfs(
+    const uint8_t *path, uint64_t path_len,
+    uint64_t *out_bsize, uint64_t *out_frsize,
+    uint64_t *out_blocks, uint64_t *out_bfree, uint64_t *out_bavail
+) {
+    if (out_bsize == NULL || out_frsize == NULL
+        || out_blocks == NULL || out_bfree == NULL || out_bavail == NULL) {
+        return -EINVAL;
+    }
+    *out_bsize = 0;
+    *out_frsize = 0;
+    *out_blocks = 0;
+    *out_bfree = 0;
+    *out_bavail = 0;
+    if (path == NULL || path_len == 0) {
+        return -EINVAL;
+    }
+    char buf[4096];
+    if (path_len >= sizeof(buf)) {
+        return -ENAMETOOLONG;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        return -EINVAL;
+    }
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+
+    struct statvfs sv;
+    int rc;
+    do {
+        rc = statvfs(buf, &sv);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        return -errno;
+    }
+    *out_bsize = (uint64_t)sv.f_bsize;
+    *out_frsize = (uint64_t)sv.f_frsize;
+    *out_blocks = (uint64_t)sv.f_blocks;
+    *out_bfree = (uint64_t)sv.f_bfree;
+    *out_bavail = (uint64_t)sv.f_bavail;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
