@@ -53,6 +53,11 @@ pub struct RunnerConfig {
     pub trace: bool = false
     pub stub_report: bool = false
     pub no_builtin_overrides: bool = false
+    pub guest_cmdline: Option<str> = .None
+    pub guest_exe_win: Option<str> = .None
+    pub cwd_win: Option<str> = .None
+    pub exit_code_file: Option<str> = .None
+    pub child_depth: Option<u32> = .None
     pub guest_args: Vec<str> = []
 }
 
@@ -143,6 +148,11 @@ pub fn format_help() -> str {
           --trace                 Enable verbose GPU/host-call tracing (same as PORT_TRACE_GPU=1)
           --stub-report           Print summary of hit runtime stubs/unimplemented APIs on exit
           --no-builtin-overrides  Disable manifest/env builtin DLL routing overrides
+          --guest-cmdline <raw>   Verbatim Windows command line for GetCommandLine{A,W} and CRT argv
+          --guest-exe-win <path>  Override Windows executable path reported to the guest
+          --cwd <win-dir>         Initial Windows working directory inside the VFS
+          --exit-code-file <path> Write exact 32-bit guest exit code to <path> atomically on exit
+          --child-depth <n>       Internal nested CreateProcess spawn depth (0..=8)
           -h, --help              Print this help text and exit
           -V, --version           Print version information and exit
 
@@ -401,6 +411,28 @@ pub fn parse_args(args: [str]) -> CliAction fails { CliError } {
                 cfg.verbose = true
                 i += 1u64
             }
+            "--guest-cmdline" => {
+                cfg.guest_cmdline = .Some(next_arg(args, i, "--guest-cmdline")?)
+                i += 2u64
+            }
+            "--guest-exe-win" => {
+                cfg.guest_exe_win = .Some(next_arg(args, i, "--guest-exe-win")?)
+                i += 2u64
+            }
+            "--cwd" => {
+                cfg.cwd_win = .Some(next_arg(args, i, "--cwd")?)
+                i += 2u64
+            }
+            "--exit-code-file" => {
+                cfg.exit_code_file = .Some(next_arg(args, i, "--exit-code-file")?)
+                i += 2u64
+            }
+            "--child-depth" => {
+                let raw = next_arg(args, i, "--child-depth")?
+                let v = parse_nonneg_u64(raw, "--child-depth")?
+                cfg.child_depth = .Some(if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() })
+                i += 2u64
+            }
             _ => {
                 i += parse_extra_cli_flag(tok, args, i, mut cfg)?
             }
@@ -491,6 +523,75 @@ pub fn format_win_cmdline(exe_win: str, guest_args: [str]) -> str {
         push_quoted_win_arg(mut out, arg)
     }
     out
+}
+
+/// Split a raw Windows command line into `argv` following Microsoft CRT rules
+/// (`argv[0]` toggles quotes without backslash escaping; `argv[1..]` interprets
+/// backslash runs preceding `"` and doubled `""` inside quotes).
+pub fn parse_win32_cmdline_runner(cmdline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmdline.len()
+    let i: u64 = 0u64
+    let is_first = true
+    while i < n {
+        while i < n && (cmdline.byte(i) == ' ' || cmdline.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let cur = std.bytes.Bytes.new()
+        let in_quotes = false
+        if is_first {
+            while i < n {
+                let b = cmdline.byte(i)
+                if !in_quotes && (b == ' ' || b == '\t') { break }
+                if b == '"' {
+                    in_quotes = !in_quotes
+                } else {
+                    cur.push_byte(b)
+                }
+                i += 1u64
+            }
+            is_first = false
+        } else {
+            while i < n {
+                let b = cmdline.byte(i)
+                if !in_quotes && (b == ' ' || b == '\t') { break }
+                if b == '\\' {
+                    let bs: u64 = 0u64
+                    while i < n && cmdline.byte(i) == '\\' {
+                        bs += 1u64
+                        i += 1u64
+                    }
+                    if i < n && cmdline.byte(i) == '"' {
+                        for _ in 0u64..(bs / 2u64) { cur.push_byte('\\') }
+                        if (bs & 1u64) == 1u64 {
+                            cur.push_byte('"')
+                        } else {
+                            in_quotes = !in_quotes
+                        }
+                        i += 1u64
+                    } else {
+                        for _ in 0u64..bs { cur.push_byte('\\') }
+                    }
+                } else if b == '"' {
+                    if in_quotes && i + 1u64 < n && cmdline.byte(i + 1u64) == '"' {
+                        cur.push_byte('"')
+                        i += 2u64
+                    } else {
+                        in_quotes = !in_quotes
+                        i += 1u64
+                    }
+                } else {
+                    cur.push_byte(b)
+                    i += 1u64
+                }
+            }
+        }
+        let raw = std.bytes.Bytes.into_vec(move cur)
+        let tok = std.text.from_utf8_lossy(raw.view_of())
+        out.push(move tok)
+    }
+    move out
 }
 
 /// Join a Windows directory prefix and relative filename with a single `\`.

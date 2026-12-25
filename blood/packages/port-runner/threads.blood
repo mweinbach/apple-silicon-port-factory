@@ -2154,12 +2154,305 @@ priv fn dispatch_k32_nt_sync_inplace(
     }
 }
 
+priv fn is_k32_child_tag(h_obj: u64) -> bool {
+    (h_obj & 0xFF00_0000_0000_0000u64) == win32_kernel32.K32_EXT_HANDLE_TAG
+}
+
+@derive(Copy, Eq)
+priv enum ChildWaitProbe {
+    NotChild
+    Running
+    Exited
+    SlotBusy
+}
+
+priv fn wait_child_single_opt(
+    h: RunnerHandle,
+    raw_h: u64,
+    timeout_ms: u32,
+    alertable: u32,
+) -> Option<WaitResult> needs { RunnerHostServices } {
+    let seen_child = false
+    let has_deadline = timeout_ms != INFINITE_MS
+    let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    let poll_step_ns = WAIT_POLL_INIT_NS
+    let slot_backoff_ns = SLOT_WAIT_INIT_NS
+    loop {
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return .Some(wait_abort_result(abort))
+        }
+        let seen_epoch = if timeout_ms != 0u32 { load_sync_handle_epoch(h, raw_h) } else { 0u64 }
+        let k_gen = load_slot_gen(h, SLOT_K32)
+        match probe_child_wait(h, raw_h) {
+            .NotChild => {
+                if !seen_child {
+                    return .None
+                }
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+            .Exited => return .Some(.Done(0u32))
+            .SlotBusy => {
+                let tid = current_nt_tid_u64()
+                if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+                    return .Some(.Done(WAIT_FAILED_U32))
+                }
+                wait_slot_wake(h, SLOT_K32, k_gen, slot_backoff_ns)
+                if slot_backoff_ns < SLOT_WAIT_MAX_NS {
+                    slot_backoff_ns = std.num.min(slot_backoff_ns * 2u64, SLOT_WAIT_MAX_NS)
+                }
+                continue
+            }
+            .Running => {
+                seen_child = true
+                slot_backoff_ns = SLOT_WAIT_INIT_NS
+            }
+        }
+        if alertable != 0u32 {
+            let .Some(apc_ready) = check_current_thread_apc_inplace(h) else {
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+            if apc_ready {
+                return .Some(.Done(win32_kernel32.WAIT_IO_COMPLETION))
+            }
+        }
+        if timeout_ms == 0u32 {
+            return .Some(.Done(WAIT_TIMEOUT_U32))
+        }
+        let sleep_ns = poll_step_ns
+        if has_deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return .Some(.Done(WAIT_TIMEOUT_U32))
+            }
+            sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
+        }
+        wait_sync_handle(h, raw_h, seen_epoch, sleep_ns)
+        if load_sync_handle_epoch(h, raw_h) != seen_epoch {
+            poll_step_ns = WAIT_POLL_INIT_NS
+        } else if poll_step_ns < 4_000_000u64 {
+            poll_step_ns = std.num.min(poll_step_ns * 2u64, 4_000_000u64)
+        }
+    }
+}
+
+priv fn wait_child_multiple_opt(
+    h: RunnerHandle,
+    translated: [u64],
+    wait_all: u32,
+    timeout_ms: u32,
+    alertable: u32,
+) -> Option<WaitResult> needs { RunnerHostServices, win32_ws2.EventSignaler } {
+    let n = translated.len()
+    let is_child: Vec<bool> = Vec.with_capacity(n)
+    let any_child = false
+    for i in 0u64..n {
+        let th = translated[i]
+        let c = if is_k32_child_tag(th) {
+            loop {
+                match probe_child_wait_no_poll(h, th) {
+                    .NotChild => break false
+                    .Running | .Exited => break true
+                    .SlotBusy => {
+                        let tid = current_nt_tid_u64()
+                        if is_destroying(h) || load_slot_owner(h, SLOT_K32) == tid {
+                            return .Some(.Done(WAIT_FAILED_U32))
+                        }
+                        sleep_brief_ns(200_000u64)
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if c { any_child = true }
+        is_child.push(c)
+    }
+    if !any_child {
+        return .None
+    }
+    if wait_all != 0u32 {
+        for i in 0u64..n {
+            for j in (i + 1u64)..n {
+                if translated[i] == translated[j] {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    return .Some(.Done(WAIT_FAILED_U32))
+                }
+            }
+        }
+    }
+    let nt_handles: Vec<u64> = []
+    for i in 0u64..n {
+        if !is_child[i] {
+            nt_handles.push(translated[i])
+        }
+    }
+    let nt_tid = current_nt_tid_u64()
+    if !nt_handles.is_empty() {
+        let valid_st: i32 = with_nt_slot(h) { mut slot =>
+            let .Some(nt) = slot else { return 0i32 }
+            for nh in nt_handles {
+                match nt.handles.get(nh) {
+                    .Some(.Event(_)) | .Some(.Mutant(_)) | .Some(.Semaphore(_)) | .Some(.Timer(_)) => {}
+                    .Some(.Section(_)) if nt.handles.kind_of(nh) == .Some(.Process) => {}
+                    .Some(.File(_)) | .Some(.Section(_)) => return win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH
+                    .None => return win32_ntdll.STATUS_INVALID_HANDLE
+                }
+            }
+            0i32
+        }
+        if valid_st < 0i32 {
+            set_last_error_from_ntstatus(valid_st)
+            return .Some(.Done(WAIT_FAILED_U32))
+        }
+    }
+    let has_deadline = timeout_ms != INFINITE_MS
+    let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    let poll_step_ns = WAIT_POLL_INIT_NS
+    let scratch_va: u64 = 0u64
+    let cache_va: u64 = 0u64
+    enter_sync_multi_handles(h, translated)
+    defer leave_sync_multi_handles(h, translated)
+    loop {
+        let abort = check_wait_abort(h)
+        if !(abort is .None) {
+            return .Some(wait_abort_result(abort))
+        }
+        let seen_seq = load_sync_global_epoch(h)
+        poll_ws2_event_selects(h)
+        let apc_ready = if alertable != 0u32 {
+            let .Some(p) = check_current_thread_apc_inplace(h) else {
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+            p
+        } else {
+            false
+        }
+        if wait_all == 0u32 {
+            let slot_busy = false
+            for i in 0u64..n {
+                let th = translated[i]
+                if is_child[i] {
+                    match probe_child_wait(h, th) {
+                        .Exited => return .Some(.Done(i.to_u32()))
+                        .NotChild => {
+                            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                            return .Some(.Done(WAIT_FAILED_U32))
+                        }
+                        .SlotBusy => slot_busy = true
+                        .Running => {}
+                    }
+                } else {
+                    if cache_va == 0u64 { cache_va = ensure_sync_cache_va(h) }
+                    let p = try_wait_single_borrowed(h, th, mut nt_tid, cache_va)
+                    if p is .NeedNtCall {
+                        if scratch_va == 0u64 { scratch_va = ensure_wait_scratch_va(h) }
+                        if scratch_va != 0u64 {
+                            p = try_wait_single_nt_mut(h, th, 0u32, scratch_va)
+                        }
+                    }
+                    match p {
+                        .Ready(rc) => {
+                            if rc == WAIT_ABANDONED_0_U32 {
+                                return .Some(.Done(WAIT_ABANDONED_0_U32 + i.to_u32()))
+                            }
+                            return .Some(.Done(i.to_u32()))
+                        }
+                        .NtError(st) => {
+                            set_last_error_from_ntstatus(st)
+                            return .Some(.Done(WAIT_FAILED_U32))
+                        }
+                        .SlotBusy => slot_busy = true
+                        .Busy | .BusyTimer | .NeedNtCall => {}
+                    }
+                }
+            }
+            if slot_busy {
+                sleep_brief_ns(200_000u64)
+                continue
+            }
+        } else {
+            let all_children_done = true
+            let slot_busy = false
+            for i in 0u64..n {
+                if is_child[i] {
+                    match probe_child_wait(h, translated[i]) {
+                        .Exited => {}
+                        .Running => all_children_done = false
+                        .SlotBusy => { all_children_done = false; slot_busy = true }
+                        .NotChild => {
+                            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                            return .Some(.Done(WAIT_FAILED_U32))
+                        }
+                    }
+                }
+            }
+            if slot_busy {
+                sleep_brief_ns(200_000u64)
+                continue
+            }
+            if all_children_done {
+                if nt_handles.is_empty() {
+                    return .Some(.Done(0u32))
+                }
+                if scratch_va == 0u64 {
+                    scratch_va = ensure_wait_scratch_va(h)
+                    if scratch_va == 0u64 {
+                        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                        return .Some(.Done(WAIT_FAILED_U32))
+                    }
+                }
+                match try_wait_multiple_nt_mut(h, nt_handles.view_of(), 1u32, 0u32, scratch_va) {
+                    .Ready(rc) => return .Some(.Done(rc))
+                    .NtError(st) => {
+                        set_last_error_from_ntstatus(st)
+                        return .Some(.Done(WAIT_FAILED_U32))
+                    }
+                    .SlotBusy => {
+                        sleep_brief_ns(200_000u64)
+                        continue
+                    }
+                    .Busy | .BusyTimer | .NeedNtCall => {}
+                }
+            }
+        }
+        if apc_ready {
+            return .Some(.Done(win32_kernel32.WAIT_IO_COMPLETION))
+        }
+        if timeout_ms == 0u32 {
+            return .Some(.Done(WAIT_TIMEOUT_U32))
+        }
+        let sleep_ns = poll_step_ns
+        if has_deadline {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                return .Some(.Done(WAIT_TIMEOUT_U32))
+            }
+            sleep_ns = std.num.min(sleep_ns, deadline_ns - now)
+        }
+        wait_sync_global(h, seen_seq, sleep_ns)
+        if load_sync_global_epoch(h) != seen_seq {
+            poll_step_ns = WAIT_POLL_INIT_NS
+        } else if poll_step_ns < 4_000_000u64 {
+            poll_step_ns = std.num.min(poll_step_ns * 2u64, 4_000_000u64)
+        }
+    }
+}
+
 priv fn wait_single_unlocked(
     h: RunnerHandle,
     raw_h: u64,
     timeout_ms: u32,
     alertable: u32,
 ) -> WaitResult needs { RunnerHostServices, win32_ws2.EventSignaler } {
+    if is_k32_child_tag(raw_h) {
+        if wait_child_single_opt(h, raw_h, timeout_ms, alertable) is .Some(wr) {
+            return wr
+        }
+    }
     let .Some(target_h) = resolve_wait_handle(h, raw_h) else {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
         return .Done(WAIT_FAILED_U32)
@@ -2300,6 +2593,16 @@ priv fn wait_multiple_unlocked(
             return .Done(WAIT_FAILED_U32)
         }
         translated.push(th)
+    }
+    let has_child_tag = for i in 0u64..translated.len() {
+        if is_k32_child_tag(translated[i]) { break true }
+    } else {
+        false
+    }
+    if has_child_tag {
+        if wait_child_multiple_opt(h, translated.view_of(), wait_all, timeout_ms, alertable) is .Some(wr) {
+            return wr
+        }
     }
     let nt_tid = current_nt_tid_u64()
     let has_deadline = timeout_ms != INFINITE_MS

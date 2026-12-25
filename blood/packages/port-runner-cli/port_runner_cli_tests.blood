@@ -378,3 +378,162 @@ test "stage worker pool skips spawn under cache-only off jobs=0 and joins cleanl
         assert metal_core.pipeline.global_stage_compiler_box() == 0u64
     }
 }
+
+priv layer VarsTestEnv(entries: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name { return .Some(entries[i].1.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..entries.len() {
+            if entries[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(entries[i].1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for i in 0u64..entries.len() {
+            let kb = std.bytes.Bytes.new()
+            kb.push_str(entries[i].0)
+            let vb = std.bytes.Bytes.new()
+            vb.push_str(entries[i].1)
+            out.push(std.sys.EnvEntryBytes { key: move kb, value: move vb })
+        }
+        move out
+    }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "async_proc encodes guest env hex and strips unsafe host env keys" {
+    let empty: Vec<(str, str)> = []
+    let enc_empty = encode_guest_env_hex(empty.view_of())
+    assert enc_empty == "00000000"
+    assert port_runner.decode_child_env_hex(enc_empty) == .Some([])
+
+    let pairs: Vec<(str, str)> = [
+        ("UCRT_SELFTEST_CHILD", "ok\u{20ac}"),
+        ("=C:", "C:\\Game"),
+        ("DYLD_INSERT_LIBRARIES", "/guest/only.dylib"),
+    ]
+    let enc = encode_guest_env_hex(pairs.view_of())
+    assert port_runner.decode_child_env_hex(enc) == .Some(pairs.clone())
+
+    let host_vars: Vec<(str, str)> = [
+        ("HOME", "/tmp/home"),
+        ("PORT_JIT", "1"),
+        ("PORT_AOT_DIR", "/tmp/aot"),
+        ("DYLD_LIBRARY_PATH", "/evil"),
+        ("DYLD_INSERT_LIBRARIES", "/evil.dylib"),
+        ("PORT_REPORT_JSON", "/tmp/parent.json"),
+        ("PORT_CHILD_ENV", "deadbeef"),
+        ("UNRELATED_SECRET", "nope"),
+    ]
+    let envp = provide { VarsTestEnv(host_vars) } {
+        build_sanitized_child_envp(enc, "C:\\Game", false)
+    }
+    assert envp.contains("HOME=/tmp/home")
+    assert envp.contains("PORT_JIT=1")
+    assert envp.contains("PORT_AOT_DIR=/tmp/aot")
+    assert envp.contains("PORT_CHILD_PROCESS=1")
+    assert envp.contains("PORT_CHILD_ENV=$enc")
+    assert envp.contains("PORT_CHILD_WIN_DIR=C:\\Game")
+    assert envp.contains("PORT_HEADLESS=1")
+    assert !envp.contains("DYLD_LIBRARY_PATH=/evil")
+    assert !envp.contains("DYLD_INSERT_LIBRARIES=/evil.dylib")
+    assert !envp.contains("PORT_REPORT_JSON=/tmp/parent.json")
+    assert !envp.contains("PORT_CHILD_ENV=deadbeef")
+    assert !envp.contains("UNRELATED_SECRET=nope")
+}
+
+test "async_proc native helper spawns polls kills detaches and reaps cleanly" {
+    provide { CliProcFfi, std.sys.SystemFs, std.sys.Clock.Live } {
+        defer CliProcFfi.reap_detached()
+        let .Ok(self_exe) = query_self_exe() else { assert false; return }
+        assert !self_exe.is_empty() && self_exe.starts_with("/")
+
+        let .Ok(ef) = create_unique_exit_file() else { assert false; return }
+        assert (std.sys.Fs.exists(ef) ?? false)
+        let _ = (try std.sys.Fs.remove(ef)).is_ok()
+
+        // 1. Spawn /usr/bin/true and poll until reaped with exit status 0.
+        let exe_t = "/usr/bin/true"
+        let argv_t = pack_strv([exe_t.clone()])
+        let envp_t = pack_strv(["PATH=/usr/bin:/bin"])
+        let eb_t = std.bytes.of_str(exe_t)
+        let empty_cwd: [u8; 0] = []
+        let pid_t: i32 = 0i32
+        assert CliProcFfi.spawn_argv(
+            eb_t.view_of(), eb_t.len().to_u32(),
+            argv_t.view_of(), argv_t.len().to_u32(),
+            envp_t.view_of(), envp_t.len().to_u32(),
+            empty_cwd, 0u32,
+            -1i32, -1i32, -1i32,
+            mut pid_t,
+        ) == 0i32
+        assert pid_t > 0i32
+        let status_t: i32 = 0i32
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let done_t = false
+        while std.sys.Clock.now() < deadline {
+            let st = CliProcFfi.poll_child(pid_t, mut status_t)
+            if st == 1i32 { done_t = true; break }
+            assert st == 0i32
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(1_000_000u64)
+            wf.close()
+        }
+        assert done_t && status_t == 0i32
+        assert CliProcFfi.poll_child(pid_t, mut status_t) == 2i32
+
+        // 2. Spawn /bin/sleep 30, kill via SIGKILL, confirm no longer tracked.
+        let exe_s = "/bin/sleep"
+        let argv_s = pack_strv([exe_s.clone(), "30"])
+        let eb_s = std.bytes.of_str(exe_s)
+        let pid_s: i32 = 0i32
+        assert CliProcFfi.spawn_argv(
+            eb_s.view_of(), eb_s.len().to_u32(),
+            argv_s.view_of(), argv_s.len().to_u32(),
+            envp_t.view_of(), envp_t.len().to_u32(),
+            empty_cwd, 0u32,
+            -1i32, -1i32, -1i32,
+            mut pid_s,
+        ) == 0i32
+        assert pid_s > 0i32
+        assert CliProcFfi.kill_child(pid_s) == 0i32
+        assert CliProcFfi.poll_child(pid_s, mut status_t) == 2i32
+
+        // 3. Detach a short-lived /bin/sleep 0.05 with a cleanup file and verify reaping unlinks it.
+        let .Ok(ef_d) = create_unique_exit_file() else { assert false; return }
+        let argv_d = pack_strv([exe_s.clone(), "0.05"])
+        let pid_d: i32 = 0i32
+        assert CliProcFfi.spawn_argv(
+            eb_s.view_of(), eb_s.len().to_u32(),
+            argv_d.view_of(), argv_d.len().to_u32(),
+            envp_t.view_of(), envp_t.len().to_u32(),
+            empty_cwd, 0u32,
+            -1i32, -1i32, -1i32,
+            mut pid_d,
+        ) == 0i32
+        let ef_db = std.bytes.of_str(ef_d)
+        assert CliProcFfi.detach_child(pid_d, ef_db.view_of(), ef_db.len().to_u32()) == 0i32
+        let dl_d = std.sys.Clock.now() + 5_000_000_000u64
+        while (std.sys.Fs.exists(ef_d) ?? false) && std.sys.Clock.now() < dl_d {
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(10_000_000u64)
+            wf.close()
+        }
+        assert !(std.sys.Fs.exists(ef_d) ?? false)
+
+        // 4. POSIX errno mapping sanity.
+        let depth_err = posix_errno_to_win32(2i32)
+        assert depth_err.0 == WIN32_ERR_FILE_NOT_FOUND
+    }
+}

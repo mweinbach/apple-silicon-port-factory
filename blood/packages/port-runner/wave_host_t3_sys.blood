@@ -1061,23 +1061,32 @@ priv fn wave_op_process_create(
                 }
                 return port_wave_abi.WAVE_HOST_INVALID_ARG
             }
-            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
-            }
-            let ok = provide { WaveK32ProcessSpawnHook } {
-                if wide {
-                    win32_kernel32.create_process_ex_w(
-                        mut k32, args[0], args[1], args[2], args[3],
-                        u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
-                    )
-                } else {
-                    win32_kernel32.create_process_ex_a(
-                        mut k32, args[0], args[1], args[2], args[3],
-                        u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
-                    )
+            let ok: u32 = if port_wave_abi.proc_spawn_has_cb() {
+                create_process_runner_from_args(
+                    h, args[0], args[1], args[2], args[3],
+                    u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
+                    wide,
+                )
+            } else {
+                let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 }
+                let res_ok = provide { WaveK32ProcessSpawnHook } {
+                    if wide {
+                        win32_kernel32.create_process_ex_w(
+                            mut k32, args[0], args[1], args[2], args[3],
+                            u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
+                        )
+                    } else {
+                        win32_kernel32.create_process_ex_a(
+                            mut k32, args[0], args[1], args[2], args[3],
+                            u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
+                        )
+                    }
+                }
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                res_ok
             }
-            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
             rep.r0 = ok.to_u64()
             if ok == 0u32 && win32_rt_base.tls_get_last_error() == WAVE_ERR_NOT_SUPPORTED {
                 return port_wave_abi.WAVE_HOST_NOT_SUPPORTED

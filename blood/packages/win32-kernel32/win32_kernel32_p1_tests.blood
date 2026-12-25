@@ -453,3 +453,33 @@ test "CreateProcessW defaults to Denied and delegates to ProcessSpawnHook when p
         }
     }
 }
+
+test "alloc_child_process_and_thread_handle use K32_EXT_HANDLE_TAG and honor inherit" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let state = Kernel32State.new(Kernel32Config.new("app.exe"))
+        let info = ChildProcessInfo { pid: 7777u32, tid: 7778u32, host_handle_id: 42u64 }
+        let .Some(hp) = state.alloc_child_process_handle(info, true) else { assert false; return }
+        let .Some(ht) = state.alloc_child_thread_handle(info, false) else { assert false; return }
+        assert (hp & TP_HANDLE_TAG_MASK) == K32_EXT_HANDLE_TAG
+        assert (ht & TP_HANDLE_TAG_MASK) == K32_EXT_HANDLE_TAG
+        assert is_k32_ext_handle(hp) && is_k32_owned_handle(hp)
+        assert state.child_process_info(hp) == .Some(info)
+        assert state.child_thread_info(hp).is_none()
+        assert state.child_thread_info(ht) == .Some(info)
+        assert state.child_process_info(ht).is_none()
+        let flags_va = port_guest_mem.vm_alloc(0u64, 0x1000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(flags_va, 0x1000u64)).is_ok() }
+        assert get_k32_ext_handle_information(state, hp, flags_va) == 1u32
+        assert guest_read_u32(flags_va) == .Some(win32_rt_base.HANDLE_FLAG_INHERIT)
+        assert get_k32_ext_handle_information(state, ht, flags_va) == 1u32
+        assert guest_read_u32(flags_va) == .Some(0u32)
+        assert close_k32_handle(mut state, hp) == 1u32
+        assert close_k32_handle(mut state, hp) == 0u32
+        assert close_k32_handle(mut state, ht) == 1u32
+        assert state.child_process_info(hp).is_none()
+        assert state.child_thread_info(ht).is_none()
+        state.destroy()
+        assert state.alloc_child_process_handle(info, false).is_none()
+        assert state.alloc_child_thread_handle(info, false).is_none()
+    }
+}

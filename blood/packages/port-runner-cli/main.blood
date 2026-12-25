@@ -587,12 +587,16 @@ priv fn cli_spawn_process_cb(
         std.sys.SystemEnv,
         std.sys.SystemProcess,
         port_guest_mem.GuestMemSys,
+        CliProcFfi,
     } {
         if op != port_wave_abi.WAVE_OP_PROCESS_CREATE || req_ptr == 0u64 || rep_ptr == 0u64 {
             return port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         let .Some(req) = port_wave_abi.read_host_req(req_ptr) else {
             return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        if req.subop >= PROC_SUBOP_SPAWN_PE_ASYNC && req.subop <= PROC_SUBOP_DETACH_CHILD {
+            return handle_async_process_subop(ctx, req, rep_ptr)
         }
         if req.subop != 0u64 {
             return fail_spawn_rep(rep_ptr, WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
@@ -735,6 +739,7 @@ pub fn main() -> u8 {
         port_runner.WaveShardFfi,
         port_runner.StdioOutputSink,
         CliSyms,
+        CliProcFfi,
     } {
         let seq_state = std.sync.Shared.new_mutex(SpawnSeqState { next_handle_id: 1u64 })
         let spawn_ctx: u64 = match std.hot.try_box_new_shared<std.sync.Shared<std.sync.Mutex<SpawnSeqState>>>(move seq_state) {
@@ -747,6 +752,7 @@ pub fn main() -> u8 {
         port_runner.wave_host_set_process_spawner_cfn(.Some(CliSyms.spawn_process()), spawn_ctx)
         defer {
             port_runner.wave_host_set_process_spawner_cfn(.None, 0u64)
+            CliProcFfi.reap_detached()
             if spawn_ctx != 0u64 {
                 if std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<SpawnSeqState>>>(spawn_ctx) is .Some(s) {
                     std.sync.Shared.release_mutex(move s)

@@ -43,6 +43,9 @@ priv const PKT_CPU_COUNT: u64 = 0x68u64
 priv const W45_SET_THREAD_CONTEXT_VA: u64 = 0xFFFF_4000_2300_0BB0u64
 priv const W45_NT_GET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_0390u64
 priv const W45_NT_SET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_04F0u64
+priv const W45_GET_PROCESS_ID_VA: u64 = 0xFFFF_4000_2300_05D0u64
+priv const W45_GET_PROCESS_ID_OF_THREAD_VA: u64 = 0xFFFF_4000_2300_05E0u64
+priv const W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA: u64 = 0xFFFF_4000_2300_0A30u64
 
 priv const PKT_MODE_BURST: u64 = 0u64
 priv const PKT_MODE_SETUP_FRAME: u64 = 1u64
@@ -1239,6 +1242,14 @@ priv struct SharedMeta {
     next_pin_id: u64 = 1u64
     file_map_sizes: Map<u64, u64> = Map.new()
     loaded_dll_host_paths: Map<u64, str> = Map.new()
+    child_procs: Map<u64, ChildProcEntry> = Map.new()
+    child_proc_by_pid: Map<u32, u64> = Map.new()
+    next_child_host_id: u64 = 1u64
+    child_depth: u32 = 0u32
+    runner_drive_c: str = ""
+    runner_game_dir: str = ""
+    runner_has_fail_on_unimpl: bool = false
+    child_exit_code_u32: Option<u32> = .None
 }
 
 priv struct RunnerFastThunkCfg {
@@ -2853,6 +2864,1995 @@ priv fn try_dispatch_thread_ctx_wshard(
     .None
 }
 
+// ---------------------------------------------------------------------------
+// Asynchronous Windows PE child processes (`CreateProcess{A,W}` / UCRT spawn)
+// ---------------------------------------------------------------------------
+
+priv const CP_SUBOP_SPAWN_PE_ASYNC: u64 = 0x10u64
+priv const CP_SUBOP_POLL_CHILD: u64 = 0x11u64
+priv const CP_SUBOP_KILL_CHILD: u64 = 0x12u64
+priv const CP_SUBOP_DETACH_CHILD: u64 = 0x13u64
+priv const CP_MAX_CHILD_DEPTH: u32 = 8u32
+priv const CP_STARTF_USESTDHANDLES: u32 = 0x0000_0100u32
+priv const CP_STARTUPINFO_MIN_SIZE: u32 = 104u32
+
+priv const CP_MODE_JIT: u32 = 1u32 << 0u32
+priv const CP_MODE_AOT_ONLY: u32 = 1u32 << 1u32
+priv const CP_MODE_AOT: u32 = 1u32 << 2u32
+priv const CP_MODE_WINDOWED: u32 = 1u32 << 3u32
+priv const CP_MODE_HAS_TIMEOUT: u32 = 1u32 << 4u32
+priv const CP_MODE_INHERIT_HANDLES: u32 = 1u32 << 5u32
+priv const CP_MODE_FAIL_UNIMPL: u32 = 1u32 << 6u32
+priv const CP_MODE_HAS_FAIL_UNIMPL: u32 = 1u32 << 7u32
+priv const CP_MODE_VERBOSE: u32 = 1u32 << 8u32
+
+priv const CP_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const CP_ERR_ACCESS_DENIED: u32 = 5u32
+priv const CP_ERR_INVALID_HANDLE: u32 = 6u32
+priv const CP_ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+priv const CP_ERR_GEN_FAILURE: u32 = 31u32
+priv const CP_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const CP_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const CP_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const CP_ERR_INVALID_NAME: u32 = 123u32
+priv const CP_ERR_BAD_EXE_FORMAT: u32 = 193u32
+priv const CP_ERR_DIRECTORY: u32 = 267u32
+priv const CP_ERR_TOO_MANY_POSTS: u32 = 298u32
+priv const CP_ERR_NOACCESS: u32 = 998u32
+
+priv const CP_ST_SUCCESS: i32 = 0i32
+priv const CP_ST_USER_APC: i32 = 0x0000_00C0i32
+priv const CP_ST_TIMEOUT: i32 = 0x0000_0102i32
+priv const CP_ST_INFO_LEN_MISMATCH: i32 = -1073741820i32
+priv const CP_ST_ACCESS_VIOLATION: i32 = -1073741819i32
+priv const CP_ST_INVALID_HANDLE: i32 = -1073741816i32
+priv const CP_ST_INVALID_PARAMETER: i32 = -1073741811i32
+
+priv const CP_UCRT_MAX_UNITS: u64 = 32_767u64
+priv const CP_UCRT_ID_CWAIT: u64 = 82u64
+
+priv struct ChildPendingSpawn {
+    exe_host_path: str
+    exe_win_path: str
+    raw_cmdline: str
+    cwd_host_path: str
+    cwd_win_path: str
+    drive_c: str
+    game_dir: str
+    win_dir: str
+    creation_flags: u32
+    child_depth: u32
+    mode_flags: u32
+    timeout_secs: u32
+    stdin_fd: i32
+    stdout_fd: i32
+    stderr_fd: i32
+    mounts: Vec<str>
+    env_pairs: Vec<(str, str)>
+}
+
+priv struct ChildProcEntry {
+    host_handle_id: u64
+    pid: u32
+    tid: u32
+    os_pid: i32
+    exe_win: str
+    exit_file: str
+    suspended: bool
+    suspend_count: u32
+    exited: bool
+    reaped: bool
+    exit_code: u32
+    refcount: u32
+    pending: Option<ChildPendingSpawn>
+}
+
+priv struct ChildSpawnContext {
+    has_app: bool
+    for_ucrt: bool
+    search_path: bool
+    drive_c: str
+    game_dir: str
+    win_dir: str
+    cwd_win: str
+    parent_exe_win: str
+    mounts: Vec<(str, str)>
+    extra_mount_specs: Vec<str>
+    parent_env: Vec<(str, str)>
+    child_depth: u32
+    mode_flags: u32
+    timeout_secs: u32
+    stdin_fd: i32
+    stdout_fd: i32
+    stderr_fd: i32
+    stdio_err: Option<u32>
+}
+
+priv struct ChildSpawnHookState {
+    ctx: ChildSpawnContext
+    spawned_host_id: Option<u64>
+}
+
+priv fn close_fd_pair_best_effort(stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) needs { port_guest_mem.GuestMemSys } {
+    if stdin_fd >= 0i32 { let _ = (try port_guest_mem.fd_close(stdin_fd)).is_ok() }
+    if stdout_fd >= 0i32 { let _ = (try port_guest_mem.fd_close(stdout_fd)).is_ok() }
+    if stderr_fd >= 0i32 { let _ = (try port_guest_mem.fd_close(stderr_fd)).is_ok() }
+}
+
+priv fn record_child_exit_code_u32(h: RunnerHandle, code: u32) {
+    with_meta(h) { mut m =>
+        if m.child_exit_code_u32.is_none() {
+            m.child_exit_code_u32 = .Some(code)
+        }
+    }
+}
+
+priv fn write_child_exit_code_file(exit_file: str, code: u32) needs { std.sys.Fs } {
+    let buf: [u8; 8] = [0u8; 8]
+    buf[0] = 'A'
+    buf[1] = 'P'
+    buf[2] = 'F'
+    buf[3] = 'X'
+    std.bytes.store_u32_le_slice(mut buf, 4u64, code)
+    let _ = (try std.sys.Fs.write_atomic(exit_file, buf[0u64..8u64])).is_ok()
+}
+
+priv fn read_child_exit_code_file(exit_file: str) -> Option<u32> needs { std.sys.Fs } {
+    if exit_file.is_empty() { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read(exit_file) else { return .None }
+    if bytes.len() != 8u64 { return .None }
+    if bytes[0] != 'A' || bytes[1] != 'P' || bytes[2] != 'F' || bytes[3] != 'X' {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(bytes.view_of(), 4u64))
+}
+
+priv fn decode_waitpid_status_u32(raw_status: i32) -> u32 {
+    let st = raw_status.cast_unsigned()
+    let sig = st & 0x7Fu32
+    if sig == 0u32 {
+        (st >> 8u32) & 0xFFu32
+    } else {
+        128u32 + sig
+    }
+}
+
+priv fn pack_lp_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn host_spawn_pe_async(
+    spec: ChildPendingSpawn,
+) -> Result<(i32, str), u32> needs { port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.new()
+    pack_lp_str(mut b, spec.exe_host_path)
+    pack_lp_str(mut b, spec.exe_win_path)
+    pack_lp_str(mut b, spec.raw_cmdline)
+    pack_lp_str(mut b, spec.cwd_host_path)
+    pack_lp_str(mut b, spec.cwd_win_path)
+    pack_lp_str(mut b, spec.drive_c)
+    pack_lp_str(mut b, spec.game_dir)
+    pack_lp_str(mut b, spec.win_dir)
+    b.push_u32_le(spec.creation_flags)
+    b.push_u32_le(spec.child_depth)
+    b.push_u32_le(spec.mode_flags)
+    b.push_u32_le(spec.timeout_secs)
+    b.push_u32_le(spec.stdin_fd.cast_unsigned())
+    b.push_u32_le(spec.stdout_fd.cast_unsigned())
+    b.push_u32_le(spec.stderr_fd.cast_unsigned())
+    b.push_u32_le(spec.mounts.len().to_u32())
+    for ms in spec.mounts {
+        pack_lp_str(mut b, ms)
+    }
+    b.push_u32_le(spec.env_pairs.len().to_u32())
+    for p in spec.env_pairs {
+        pack_lp_str(mut b, p.0)
+        pack_lp_str(mut b, p.1)
+    }
+    let packed = std.bytes.Bytes.into_vec(move b)
+    let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+    wreq.subop = CP_SUBOP_SPAWN_PE_ASYNC
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let rc = port_wave_abi.proc_spawn_call_bufs(mut wreq, mut wrep, packed.view_of(), mut out_buf)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        let code = if wrep.win32_err != 0u32 { wrep.win32_err } else { CP_ERR_NOT_SUPPORTED }
+        return .Err(code)
+    }
+    let os_pid = (wrep.r2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let olen = wrep.out_len.to_u64()
+    if os_pid <= 0i32 || olen > 4096u64 {
+        return .Err(CP_ERR_GEN_FAILURE)
+    }
+    let exit_file = if olen > 0u64 {
+        (try std.text.from_utf8_slice(out_buf[0u64..olen])).ok() ?? ""
+    } else {
+        ""
+    }
+    .Ok((os_pid, move exit_file))
+}
+
+priv fn host_poll_child(os_pid: i32) -> (u32, i32) needs { port_wave_abi.WaveHostSys } {
+    if os_pid <= 0i32 || !port_wave_abi.proc_spawn_has_cb() {
+        return (2u32, 0i32)
+    }
+    let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+    wreq.subop = CP_SUBOP_POLL_CHILD
+    wreq.a0 = os_pid.cast_unsigned().to_u64()
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.proc_spawn_call(wreq, mut wrep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return (2u32, 0i32)
+    }
+    ((wrep.r0 & 0xFFFF_FFFFu64).to_u32(), (wrep.r1 & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+priv fn host_kill_child(os_pid: i32) needs { port_wave_abi.WaveHostSys } {
+    if os_pid <= 0i32 || !port_wave_abi.proc_spawn_has_cb() {
+        return
+    }
+    let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+    wreq.subop = CP_SUBOP_KILL_CHILD
+    wreq.a0 = os_pid.cast_unsigned().to_u64()
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.proc_spawn_call(wreq, mut wrep)
+}
+
+priv fn host_detach_child(os_pid: i32, cleanup_path: str) needs { port_wave_abi.WaveHostSys, std.sys.Fs } {
+    if os_pid <= 0i32 || !port_wave_abi.proc_spawn_has_cb() {
+        if !cleanup_path.is_empty() {
+            let _ = (try std.sys.Fs.remove(cleanup_path)).is_ok()
+        }
+        return
+    }
+    let cbytes = std.bytes.of_str(cleanup_path)
+    let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+    wreq.subop = CP_SUBOP_DETACH_CHILD
+    wreq.a0 = os_pid.cast_unsigned().to_u64()
+    let wrep = port_wave_abi.WaveHostRep.zero()
+    let empty_out: [u8; 0] = []
+    let _ = port_wave_abi.proc_spawn_call_bufs(mut wreq, mut wrep, cbytes.view_of(), mut empty_out)
+}
+
+priv fn alloc_child_ids_locked(mut m: SharedMeta, pref_os_pid: i32) -> (u64, u32, u32) {
+    let hid = m.next_child_host_id
+    m.next_child_host_id = hid + 1u64
+    let cand: u32 = if pref_os_pid > 0i32 {
+        pref_os_pid.cast_unsigned()
+    } else {
+        0x4000_0000u32 + ((hid.to_u32() & 0x0FFF_FFFFu32) * 2u32)
+    }
+    let guard: u32 = 0u32
+    while (cand == 0u32 || cand == m.guest_pid || m.child_proc_by_pid.contains(cand)) && guard < 4096u32 {
+        cand = if cand >= 0x7FFF_FFFEu32 { 0x4000_0002u32 } else { cand + 2u32 }
+        guard += 1u32
+    }
+    let tid = 0x1000_0000u32 ^ (cand + 1u32)
+    (hid, cand, if tid == 0u32 { 1u32 } else { tid })
+}
+
+priv fn lookup_k32_child_info_nonblock(
+    h: RunnerHandle,
+    raw_h: u64,
+    allow_proc: bool,
+    allow_thr: bool,
+) -> (bool, Option<win32_kernel32.ChildProcessInfo>) {
+    if !is_k32_child_tag(raw_h) {
+        return (true, .None)
+    }
+    with_k32_slot(h) { mut slot =>
+        let .Some(k32) = slot else { return (false, .None) }
+        if allow_proc {
+            if k32.child_process_info(raw_h) is .Some(ci) {
+                return (true, .Some(ci))
+            }
+        }
+        if allow_thr {
+            if k32.child_thread_info(raw_h) is .Some(ci) {
+                return (true, .Some(ci))
+            }
+        }
+        (true, .None)
+    }
+}
+
+priv fn lookup_k32_child_info_blocking(
+    h: RunnerHandle,
+    raw_h: u64,
+    allow_proc: bool,
+    allow_thr: bool,
+) -> Option<win32_kernel32.ChildProcessInfo> needs { port_guest_mem.GuestMemSys } {
+    if !is_k32_child_tag(raw_h) {
+        return .None
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .None
+    }
+    let found: Option<win32_kernel32.ChildProcessInfo> = if allow_proc {
+        match k32.child_process_info(raw_h) {
+            .Some(ci) => .Some(ci)
+            .None => if allow_thr { k32.child_thread_info(raw_h) } else { .None }
+        }
+    } else if allow_thr {
+        k32.child_thread_info(raw_h)
+    } else {
+        .None
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    found
+}
+
+priv fn probe_child_wait_no_poll(h: RunnerHandle, raw_h: u64) -> ChildWaitProbe {
+    let (ok, info_opt) = lookup_k32_child_info_nonblock(h, raw_h, true, true)
+    if !ok { return .SlotBusy }
+    let .Some(ci) = info_opt else { return .NotChild }
+    with_meta(h) { mut m =>
+        match m.child_procs.get_view(ci.host_handle_id) {
+            .Some(ent) => if ent.exited { .Exited } else { .Running }
+            .None => .Exited
+        }
+    }
+}
+
+priv fn poll_child_host_id(
+    h: RunnerHandle,
+    host_handle_id: u64,
+    wake_h: u64,
+) -> (bool, u32) needs { port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let (already_exited, cur_code, os_pid, exit_file, suspended): (bool, u32, i32, str, bool) = with_meta(h) { mut m =>
+        match m.child_procs.get_view(host_handle_id) {
+            .Some(ent) => (ent.exited, ent.exit_code, ent.os_pid, ent.exit_file.clone(), ent.suspended)
+            .None => (true, 0u32, 0i32, "", false)
+        }
+    }
+    if already_exited {
+        return (true, cur_code)
+    }
+    if suspended || os_pid <= 0i32 {
+        return (false, STILL_ACTIVE_U32)
+    }
+    let (st, raw_status) = host_poll_child(os_pid)
+    if st == 0u32 {
+        return (false, STILL_ACTIVE_U32)
+    }
+    let resolved_code: u32 = match read_child_exit_code_file(exit_file) {
+        .Some(c) => c
+        .None => if st == 1u32 { decode_waitpid_status_u32(raw_status) } else { cur_code }
+    }
+    let final_code = with_meta(h) { mut m =>
+        if m.child_procs.remove(host_handle_id) is .Some(ent) {
+            if !ent.exited {
+                ent.exited = true
+                ent.exit_code = resolved_code
+            }
+            ent.reaped = true
+            ent.exit_file = ""
+            let fc = ent.exit_code
+            m.child_procs.insert(host_handle_id, move ent)
+            fc
+        } else {
+            resolved_code
+        }
+    }
+    if !exit_file.is_empty() {
+        let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+    }
+    if wake_h != 0u64 {
+        notify_sync_handle(h, wake_h)
+    }
+    notify_sync_change(h)
+    (true, final_code)
+}
+
+priv fn probe_child_wait(
+    h: RunnerHandle,
+    raw_h: u64,
+) -> ChildWaitProbe needs { port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let (ok, info_opt) = lookup_k32_child_info_nonblock(h, raw_h, true, true)
+    if !ok { return .SlotBusy }
+    let .Some(ci) = info_opt else { return .NotChild }
+    let (exited, _) = poll_child_host_id(h, ci.host_handle_id, raw_h)
+    if exited { .Exited } else { .Running }
+}
+
+priv fn retain_child_proc_ref(h: RunnerHandle, host_handle_id: u64) {
+    with_meta(h) { mut m =>
+        if m.child_procs.remove(host_handle_id) is .Some(ent) {
+            ent.refcount = ent.refcount + 1u32
+            m.child_procs.insert(host_handle_id, move ent)
+        }
+    }
+}
+
+priv fn release_child_proc_ref(
+    h: RunnerHandle,
+    host_handle_id: u64,
+    closed_h: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let removed_opt: Option<ChildProcEntry> = with_meta(h) { mut m =>
+        if m.child_procs.remove(host_handle_id) is .Some(ent) {
+            if ent.refcount > 1u32 {
+                ent.refcount -= 1u32
+                m.child_procs.insert(host_handle_id, move ent)
+                .None
+            } else {
+                let _ = m.child_proc_by_pid.remove(ent.pid)
+                .Some(move ent)
+            }
+        } else {
+            .None
+        }
+    }
+    if closed_h != 0u64 {
+        notify_sync_handle(h, closed_h)
+    }
+    if move removed_opt is .Some(ent) {
+        if ent.pending is .Some(ps) {
+            close_fd_pair_best_effort(ps.stdin_fd, ps.stdout_fd, ps.stderr_fd)
+        }
+        if !ent.reaped && ent.os_pid > 0i32 {
+            host_detach_child(ent.os_pid, ent.exit_file)
+        } else if !ent.exit_file.is_empty() {
+            let _ = (try std.sys.Fs.remove(ent.exit_file)).is_ok()
+        }
+    }
+}
+
+priv fn abort_unreturned_child_proc(
+    h: RunnerHandle,
+    host_handle_id: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let removed_opt: Option<ChildProcEntry> = with_meta(h) { mut m =>
+        if m.child_procs.remove(host_handle_id) is .Some(ent) {
+            let _ = m.child_proc_by_pid.remove(ent.pid)
+            .Some(move ent)
+        } else {
+            .None
+        }
+    }
+    if move removed_opt is .Some(ent) {
+        if ent.pending is .Some(ps) {
+            close_fd_pair_best_effort(ps.stdin_fd, ps.stdout_fd, ps.stderr_fd)
+        }
+        if !ent.reaped && ent.os_pid > 0i32 {
+            host_kill_child(ent.os_pid)
+        }
+        if !ent.exit_file.is_empty() {
+            let _ = (try std.sys.Fs.remove(ent.exit_file)).is_ok()
+        }
+    }
+}
+
+priv fn detach_all_child_procs(
+    h: RunnerHandle,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let entries: Vec<ChildProcEntry> = with_meta(h) { mut m =>
+        let keys = m.child_procs.keys_view()
+        let key_copy: Vec<u64> = Vec.with_capacity(keys.len())
+        for i in 0u64..keys.len() { key_copy.push(keys[i]) }
+        let out: Vec<ChildProcEntry> = Vec.with_capacity(key_copy.len())
+        for k in key_copy {
+            if m.child_procs.remove(k) is .Some(ent) {
+                out.push(move ent)
+            }
+        }
+        m.child_proc_by_pid = Map.new()
+        move out
+    }
+    for ent in entries {
+        if ent.pending is .Some(ps) {
+            close_fd_pair_best_effort(ps.stdin_fd, ps.stdout_fd, ps.stderr_fd)
+        }
+        if !ent.reaped && ent.os_pid > 0i32 {
+            host_detach_child(ent.os_pid, ent.exit_file)
+        } else if !ent.exit_file.is_empty() {
+            let _ = (try std.sys.Fs.remove(ent.exit_file)).is_ok()
+        }
+    }
+}
+
+priv fn close_child_handle_runner(
+    h: RunnerHandle,
+    raw_h: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    if !is_k32_child_tag(raw_h) {
+        return .None
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .None
+    }
+    let ci_opt: Option<win32_kernel32.ChildProcessInfo> = match k32.child_process_info(raw_h) {
+        .Some(ci) => .Some(ci)
+        .None => k32.child_thread_info(raw_h)
+    }
+    if ci_opt.is_none() {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return .None
+    }
+    let ok = win32_kernel32.close_k32_handle(mut k32, raw_h)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    if ok != 0u32 {
+        if ci_opt is .Some(ci) {
+            release_child_proc_ref(h, ci.host_handle_id, raw_h)
+        }
+    }
+    .Some(ok)
+}
+
+priv fn terminate_child_process_runner(
+    h: RunnerHandle,
+    raw_h: u64,
+    exit_code: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, true, false) else {
+        return .None
+    }
+    let (os_pid, exit_file, pend_fds): (i32, str, (i32, i32, i32)) = with_meta(h) { mut m =>
+        if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+            let pf: (i32, i32, i32) = if std.mem.take(mut ent.pending) is .Some(ps) {
+                (ps.stdin_fd, ps.stdout_fd, ps.stderr_fd)
+            } else {
+                (-1i32, -1i32, -1i32)
+            }
+            let pid_to_kill = if !ent.reaped && ent.os_pid > 0i32 { ent.os_pid } else { 0i32 }
+            let ef = ent.exit_file.clone()
+            if !ent.exited {
+                ent.exited = true
+                ent.exit_code = exit_code
+            }
+            ent.suspended = false
+            ent.suspend_count = 0u32
+            ent.reaped = true
+            ent.exit_file = ""
+            m.child_procs.insert(ci.host_handle_id, move ent)
+            (pid_to_kill, move ef, pf)
+        } else {
+            (0i32, "", (-1i32, -1i32, -1i32))
+        }
+    }
+    close_fd_pair_best_effort(pend_fds.0, pend_fds.1, pend_fds.2)
+    if os_pid > 0i32 {
+        host_kill_child(os_pid)
+    }
+    if !exit_file.is_empty() {
+        let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+    }
+    notify_sync_handle(h, raw_h)
+    notify_sync_change(h)
+    .Some(1u32)
+}
+
+priv fn get_child_exit_code_runner(
+    h: RunnerHandle,
+    raw_h: u64,
+    out_va: u64,
+    is_proc: bool,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, is_proc, !is_proc) else {
+        return .None
+    }
+    if out_va == 0u64 {
+        win32_rt_base.tls_set_last_error(CP_ERR_INVALID_PARAMETER)
+        return .Some(0u32)
+    }
+    let (exited, code) = poll_child_host_id(h, ci.host_handle_id, raw_h)
+    let val = if exited { code } else { STILL_ACTIVE_U32 }
+    if (try port_guest_mem.wr_u32(out_va, val)).is_err() {
+        win32_rt_base.tls_set_last_error(CP_ERR_NOACCESS)
+        return .Some(0u32)
+    }
+    .Some(1u32)
+}
+
+priv fn resume_child_thread_runner(
+    h: RunnerHandle,
+    raw_h: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, false, true) else {
+        return .None
+    }
+    let (prev, pending_opt, found): (u32, Option<ChildPendingSpawn>, bool) = with_meta(h) { mut m =>
+        if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+            if !ent.suspended || ent.exited {
+                m.child_procs.insert(ci.host_handle_id, move ent)
+                (0u32, .None, true)
+            } else {
+                let p = ent.suspend_count
+                if p > 1u32 {
+                    ent.suspend_count = p - 1u32
+                    m.child_procs.insert(ci.host_handle_id, move ent)
+                    (p, .None, true)
+                } else {
+                    let take_p = std.mem.take(mut ent.pending)
+                    ent.suspend_count = 0u32
+                    ent.suspended = false
+                    m.child_procs.insert(ci.host_handle_id, move ent)
+                    (p, move take_p, true)
+                }
+            }
+        } else {
+            (0u32, .None, false)
+        }
+    }
+    if !found {
+        return .Some(0u32)
+    }
+    let .Some(spec) = pending_opt else {
+        return .Some(prev)
+    }
+    let s_in = spec.stdin_fd
+    let s_out = spec.stdout_fd
+    let s_err = spec.stderr_fd
+    let spawn_res = host_spawn_pe_async(spec)
+    close_fd_pair_best_effort(s_in, s_out, s_err)
+    match spawn_res {
+        .Ok((os_pid, exit_file)) => {
+            let kill_now = with_meta(h) { mut m =>
+                if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+                    if ent.exited {
+                        m.child_procs.insert(ci.host_handle_id, move ent)
+                        true
+                    } else {
+                        ent.os_pid = os_pid
+                        ent.exit_file = exit_file.clone()
+                        m.child_procs.insert(ci.host_handle_id, move ent)
+                        false
+                    }
+                } else {
+                    true
+                }
+            }
+            if kill_now {
+                host_kill_child(os_pid)
+                if !exit_file.is_empty() {
+                    let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+                }
+            }
+            .Some(prev)
+        }
+        .Err(werr) => {
+            with_meta(h) { mut m =>
+                if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+                    ent.exited = true
+                    ent.reaped = true
+                    ent.exit_code = werr
+                    m.child_procs.insert(ci.host_handle_id, move ent)
+                }
+            }
+            notify_sync_handle(h, raw_h)
+            notify_sync_change(h)
+            win32_rt_base.tls_set_last_error(werr)
+            .Some(SUSPEND_FAILED_U32)
+        }
+    }
+}
+
+priv fn suspend_child_thread_runner(
+    h: RunnerHandle,
+    raw_h: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, false, true) else {
+        return .None
+    }
+    let res: Result<u32, u32> = with_meta(h) { mut m =>
+        if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+            if ent.suspended && !ent.exited {
+                if ent.suspend_count >= MAXIMUM_SUSPEND_COUNT {
+                    m.child_procs.insert(ci.host_handle_id, move ent)
+                    .Err(ERROR_SIGNAL_REFUSED_U32)
+                } else {
+                    let prev = ent.suspend_count
+                    ent.suspend_count = prev + 1u32
+                    m.child_procs.insert(ci.host_handle_id, move ent)
+                    .Ok(prev)
+                }
+            } else {
+                m.child_procs.insert(ci.host_handle_id, move ent)
+                .Err(CP_ERR_NOT_SUPPORTED)
+            }
+        } else {
+            .Err(CP_ERR_INVALID_HANDLE)
+        }
+    }
+    match res {
+        .Ok(prev) => .Some(prev)
+        .Err(werr) => {
+            win32_rt_base.tls_set_last_error(werr)
+            .Some(SUSPEND_FAILED_U32)
+        }
+    }
+}
+
+priv fn open_child_process_by_pid(
+    h: RunnerHandle,
+    pid: u32,
+    inherit: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    if pid == 0u32 { return .None }
+    let info_opt: Option<win32_kernel32.ChildProcessInfo> = with_meta(h) { mut m =>
+        let .Some(hid) = m.child_proc_by_pid.lookup(pid) else { return .None }
+        if m.child_procs.remove(hid) is .Some(ent) {
+            let ci = win32_kernel32.ChildProcessInfo {
+                pid: ent.pid
+                tid: ent.tid
+                host_handle_id: ent.host_handle_id
+            }
+            ent.refcount = ent.refcount + 1u32
+            m.child_procs.insert(hid, move ent)
+            .Some(ci)
+        } else {
+            .None
+        }
+    }
+    let .Some(ci) = info_opt else { return .None }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        release_child_proc_ref(h, ci.host_handle_id, 0u64)
+        return .Some(0u64)
+    }
+    let h_opt = k32.alloc_child_process_handle(ci, inherit)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    match h_opt {
+        .Some(ch) => .Some(ch)
+        .None => {
+            release_child_proc_ref(h, ci.host_handle_id, 0u64)
+            win32_rt_base.tls_set_last_error(CP_ERR_NOT_ENOUGH_MEMORY)
+            .Some(0u64)
+        }
+    }
+}
+
+priv fn query_child_basic_info_nt(
+    h: RunnerHandle,
+    raw_h: u64,
+    info_va: u64,
+    length: u32,
+    ret_len_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, std.sys.Fs } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, true, false) else {
+        return .None
+    }
+    if ret_len_va != 0u64 {
+        let rl: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_le_slice(mut rl, 0u64, 48u32)
+        let _ = runner_subpage_write(h, ret_len_va, rl)
+    }
+    if length < 48u32 {
+        return .Some(CP_ST_INFO_LEN_MISMATCH)
+    }
+    if info_va == 0u64 {
+        return .Some(CP_ST_ACCESS_VIOLATION)
+    }
+    let (exited, code) = poll_child_host_id(h, ci.host_handle_id, raw_h)
+    let parent_pid = with_meta(h) { mut m => m.guest_pid }
+    let buf: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, if exited { code } else { STILL_ACTIVE_U32 })
+    std.bytes.store_u64_le_slice(mut buf, 16u64, 1u64)
+    std.bytes.store_u32_le_slice(mut buf, 24u64, 8u32)
+    std.bytes.store_u64_le_slice(mut buf, 32u64, ci.pid.to_u64())
+    std.bytes.store_u64_le_slice(mut buf, 40u64, parent_pid.to_u64())
+    if !runner_subpage_write(h, info_va, buf) {
+        return .Some(CP_ST_ACCESS_VIOLATION)
+    }
+    .Some(CP_ST_SUCCESS)
+}
+
+priv fn query_child_full_image_name_w(
+    h: RunnerHandle,
+    raw_h: u64,
+    flags: u32,
+    buf_va: u64,
+    size_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(ci) = lookup_k32_child_info_blocking(h, raw_h, true, false) else {
+        return .None
+    }
+    if flags != 0u32 && flags != 1u32 {
+        win32_rt_base.tls_set_last_error(CP_ERR_INVALID_PARAMETER)
+        return .Some(0u32)
+    }
+    if buf_va == 0u64 || size_va == 0u64 {
+        win32_rt_base.tls_set_last_error(CP_ERR_INVALID_PARAMETER)
+        return .Some(0u32)
+    }
+    let sz_buf: [u8; 4] = [0u8; 4]
+    if !runner_subpage_read(h, size_va, mut sz_buf) {
+        win32_rt_base.tls_set_last_error(CP_ERR_NOACCESS)
+        return .Some(0u32)
+    }
+    let cap_units = std.bytes.load_u32_le(sz_buf, 0u64).to_u64()
+    let exe_win = with_meta(h) { mut m =>
+        match m.child_procs.get_view(ci.host_handle_id) {
+            .Some(ent) => ent.exe_win.clone()
+            .None => ""
+        }
+    }
+    let disp = if flags == 1u32 && exe_win.len() >= 2u64 && exe_win.byte(1u64) == ':' {
+        let tail: view str = exe_win[2u64..exe_win.len()]
+        "\\Device\\HarddiskVolume1$tail"
+    } else {
+        move exe_win
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(disp)
+    let need_units = enc.len() / 2u64
+    if cap_units < need_units {
+        win32_rt_base.tls_set_last_error(CP_ERR_INSUFFICIENT_BUFFER)
+        return .Some(0u32)
+    }
+    if !runner_subpage_write(h, buf_va, enc.view_of()) {
+        win32_rt_base.tls_set_last_error(CP_ERR_NOACCESS)
+        return .Some(0u32)
+    }
+    let out_units = if need_units > 0u64 { (need_units - 1u64).to_u32() } else { 0u32 }
+    std.bytes.store_u32_le_slice(mut sz_buf, 0u64, out_units)
+    if !runner_subpage_write(h, size_va, sz_buf) {
+        win32_rt_base.tls_set_last_error(CP_ERR_NOACCESS)
+        return .Some(0u32)
+    }
+    .Some(1u32)
+}
+
+priv fn try_dispatch_child_proc_wshard(
+    h: RunnerHandle,
+    sid: u8,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<DispatchAction> needs { port_guest_mem.GuestMemSys } {
+    if sid != WSHARD_KERNEL || !is_k32_child_tag(rcx) {
+        return .None
+    }
+    if va == W45_GET_PROCESS_ID_VA {
+        if lookup_k32_child_info_blocking(h, rcx, true, false) is .Some(ci) {
+            return .Some(.Continue { rax: ci.pid.to_u64() })
+        }
+        return .None
+    }
+    if va == W45_GET_PROCESS_ID_OF_THREAD_VA {
+        if lookup_k32_child_info_blocking(h, rcx, false, true) is .Some(ci) {
+            return .Some(.Continue { rax: ci.pid.to_u64() })
+        }
+        return .None
+    }
+    if va == W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA {
+        if query_child_full_image_name_w(h, rcx, u32_lo(rdx), r8, r9) is .Some(ok) {
+            return .Some(.Continue { rax: ok.to_u64() })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_nt_timeout_ms_for_child(
+    h: RunnerHandle,
+    timeout_va: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if timeout_va == 0u64 {
+        return .Ok(INFINITE_MS)
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    if !runner_subpage_read(h, timeout_va, mut buf) {
+        return .Err(CP_ST_ACCESS_VIOLATION)
+    }
+    let raw = std.bytes.load_u64_le(buf, 0u64).cast_signed()
+    if raw == 0i64 {
+        return .Ok(0u32)
+    }
+    if raw < 0i64 {
+        let mag: u64 = if raw == std.i64.MIN {
+            0x8000_0000_0000_0000u64
+        } else {
+            (0i64 - raw).cast_unsigned()
+        }
+        let ms = std.u64.saturating_add(mag, 9_999u64) / 10_000u64
+        let cap = (INFINITE_MS - 1u32).to_u64()
+        return .Ok(if ms > cap { INFINITE_MS - 1u32 } else { ms.to_u32() })
+    }
+    let now_ft = win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall())
+    let target = raw.cast_unsigned()
+    if target <= now_ft {
+        return .Ok(0u32)
+    }
+    let ms = std.u64.saturating_add(target - now_ft, 9_999u64) / 10_000u64
+    let cap = (INFINITE_MS - 1u32).to_u64()
+    .Ok(if ms > cap { INFINITE_MS - 1u32 } else { ms.to_u32() })
+}
+
+priv fn wait_rc_to_ntstatus(rc: u32) -> i32 {
+    if rc == WAIT_TIMEOUT_U32 {
+        CP_ST_TIMEOUT
+    } else if rc == win32_kernel32.WAIT_IO_COMPLETION {
+        CP_ST_USER_APC
+    } else if rc == WAIT_FAILED_U32 {
+        CP_ST_INVALID_HANDLE
+    } else {
+        rc.cast_signed()
+    }
+}
+
+priv fn cp_ends_with_ascii_ext3(s: str, e1: u8, e2: u8, e3: u8) -> bool {
+    let n = s.len()
+    if n < 4u64 || s.byte(n - 4u64) != '.' { return false }
+    let lo = port_manifest.to_ascii_lower(s[(n - 3u64)..n].clone())
+    lo.len() == 3u64 && lo.byte(0u64) == e1 && lo.byte(1u64) == e2 && lo.byte(2u64) == e3
+}
+
+priv fn is_posix_native_target(tok: str) -> bool {
+    if !tok.starts_with("/") || tok.starts_with("//") { return false }
+    if tok.contains("\\") { return false }
+    !(cp_ends_with_ascii_ext3(tok, 'e', 'x', 'e')
+        || cp_ends_with_ascii_ext3(tok, 'b', 'a', 't')
+        || cp_ends_with_ascii_ext3(tok, 'c', 'm', 'd'))
+}
+
+priv fn win_leaf_has_dot(p: str) -> bool {
+    let base = path_basename(p)
+    for i in 0u64..base.len() {
+        if base.byte(i) == '.' { return true }
+    }
+    false
+}
+
+priv fn win_parent_dir(p: str) -> str {
+    let n = p.len()
+    while n > 0u64 && (p.byte(n - 1u64) == '\\' || p.byte(n - 1u64) == '/') {
+        n -= 1u64
+    }
+    let i = n
+    while i > 0u64 && p.byte(i - 1u64) != '\\' && p.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    if i == 0u64 { return "" }
+    if i == 3u64 && p.byte(1u64) == ':' { return p[0u64..3u64].clone() }
+    p[0u64..(i - 1u64)].clone()
+}
+
+priv fn is_within_any_canon_root(canon_roots: [str], canon_path: str) -> bool {
+    for cr in canon_roots {
+        if canon_path == cr || is_strictly_within_dir(cr, canon_path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_pe32plus_file(host_path: str) -> Result<(), u32> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.stat(host_path)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(CP_ERR_FILE_NOT_FOUND)
+    }
+    if st.kind == .Dir { return .Err(CP_ERR_ACCESS_DENIED) }
+    if st.kind != .File { return .Err(CP_ERR_BAD_EXE_FORMAT) }
+    if st.len < 64u64 { return .Err(CP_ERR_BAD_EXE_FORMAT) }
+    let fd = match (try std.sys.Fs.open(host_path, .Read)) {
+        .Ok(f) => move f
+        .Err(_) => return .Err(CP_ERR_ACCESS_DENIED)
+    }
+    defer { let _ = (try std.sys.Fs.close(move fd)).is_ok() }
+    let hdr = std.bytes.Bytes.new()
+    let read_n = if st.len < 4096u64 { st.len } else { 4096u64 }
+    let _ = match (try std.sys.Fs.read_at(fd, 0u64, read_n, mut hdr)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(CP_ERR_ACCESS_DENIED)
+    }
+    let hv = hdr.view_of()
+    if hv.len() < 64u64 || hv[0] != 'M' || hv[1] != 'Z' {
+        return .Err(CP_ERR_BAD_EXE_FORMAT)
+    }
+    let e_lfanew = std.bytes.load_u32_le(hv, 0x3Cu64).to_u64()
+    if e_lfanew > st.len || st.len - e_lfanew < 26u64 {
+        return .Err(CP_ERR_BAD_EXE_FORMAT)
+    }
+    let pe_buf = std.bytes.Bytes.new()
+    let _ = match (try std.sys.Fs.read_at(fd, e_lfanew, 26u64, mut pe_buf)) {
+        .Ok(n) => n
+        .Err(_) => return .Err(CP_ERR_BAD_EXE_FORMAT)
+    }
+    let pv = pe_buf.view_of()
+    if pv.len() < 26u64 { return .Err(CP_ERR_BAD_EXE_FORMAT) }
+    if pv[0] != 'P' || pv[1] != 'E' || pv[2] != 0u8 || pv[3] != 0u8 {
+        return .Err(CP_ERR_BAD_EXE_FORMAT)
+    }
+    let machine = pv[4].to_u16() | (pv[5].to_u16() << 8u16)
+    let magic = pv[24].to_u16() | (pv[25].to_u16() << 8u16)
+    if machine != 0x8664u16 || magic != 0x020Bu16 {
+        return .Err(CP_ERR_BAD_EXE_FORMAT)
+    }
+    .Ok(())
+}
+
+priv fn build_spawn_vfs(ctx: ChildSpawnContext) -> Option<(win32_rt_base.Vfs, Vec<str>)> needs { std.sys.Fs } {
+    let vcfg = win32_rt_base.VfsConfig.new(ctx.drive_c, ctx.win_dir, .Some(ctx.game_dir.clone()))
+    let .Ok(vfs) = try win32_rt_base.Vfs.new(move vcfg) else { return .None }
+    for m in ctx.mounts {
+        let _ = (try vfs.add_mount(m.0, m.1)).is_ok()
+    }
+    if !ctx.cwd_win.is_empty() {
+        let _ = (try vfs.set_cwd(ctx.cwd_win)).is_ok()
+    }
+    let canon_roots: Vec<str> = []
+    for m in vfs.mounts() {
+        let cr = match (try std.sys.Fs.resolve(m.host_root)) {
+            .Ok(r) => trim_trailing_posix_slashes(r)
+            .Err(_) => trim_trailing_posix_slashes(m.host_root)
+        }
+        canon_roots.push(move cr)
+    }
+    .Some((move vfs, move canon_roots))
+}
+
+priv fn try_resolve_one_pe(
+    vfs: win32_rt_base.Vfs,
+    canon_roots: [str],
+    cand_win: str,
+) -> Result<(str, str), u32> needs { std.sys.Fs } {
+    if cand_win.is_empty() || str_contains_nul(cand_win) {
+        return .Err(CP_ERR_FILE_NOT_FOUND)
+    }
+    let host_path = match (try vfs.resolve_case_insensitive(cand_win)) {
+        .Ok(p) => move p
+        .Err(.EscapesRoot) => return .Err(CP_ERR_ACCESS_DENIED)
+        .Err(.InvalidPath) => return .Err(CP_ERR_INVALID_NAME)
+        .Err(_) => return .Err(CP_ERR_FILE_NOT_FOUND)
+    }
+    let .Ok(resolved) = try std.sys.Fs.resolve(host_path) else {
+        return .Err(CP_ERR_FILE_NOT_FOUND)
+    }
+    let canon_host = trim_trailing_posix_slashes(resolved)
+    if !is_within_any_canon_root(canon_roots, canon_host) {
+        return .Err(CP_ERR_ACCESS_DENIED)
+    }
+    match is_pe32plus_file(canon_host) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let exe_win = match vfs.host_to_win(host_path) {
+        .Some(w) => move w
+        .None => (try vfs.normalize(cand_win)).ok() ?? cand_win.clone()
+    }
+    .Ok((move canon_host, move exe_win))
+}
+
+priv fn extract_unquoted_cmdline_prefixes(cmdline: str) -> Vec<str> {
+    let n = cmdline.len()
+    let i: u64 = 0u64
+    while i < n && (cmdline.byte(i) == ' ' || cmdline.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i >= n { return [] }
+    if cmdline.byte(i) == '"' {
+        let start = i + 1u64
+        let end = start
+        while end < n && cmdline.byte(end) != '"' {
+            end += 1u64
+        }
+        return [cmdline[start..end].clone()]
+    }
+    let out: Vec<str> = []
+    let j = i
+    while j < n && out.len() < 32u64 {
+        while j < n && cmdline.byte(j) != ' ' && cmdline.byte(j) != '\t' {
+            j += 1u64
+        }
+        out.push(cmdline[i..j].clone())
+        while j < n && (cmdline.byte(j) == ' ' || cmdline.byte(j) == '\t') {
+            j += 1u64
+        }
+    }
+    move out
+}
+
+priv fn resolve_pe_candidate_win(
+    vfs: win32_rt_base.Vfs,
+    canon_roots: [str],
+    ctx: ChildSpawnContext,
+    raw_exe: str,
+    cmdline: str,
+    env_for_path: [(str, str)],
+) -> Result<(str, str), u32> needs { std.sys.Fs } {
+    let tokens: Vec<str> = if ctx.has_app {
+        [raw_exe.clone()]
+    } else {
+        extract_unquoted_cmdline_prefixes(cmdline)
+    }
+    if tokens.is_empty() {
+        return .Err(CP_ERR_FILE_NOT_FOUND)
+    }
+    let allow_ext = !ctx.has_app || ctx.for_ucrt
+    let first_err: u32 = CP_ERR_FILE_NOT_FOUND
+    for tok in tokens {
+        if tok.is_empty() { continue }
+        if str_contains_nul(tok) || tok.contains("\r") || tok.contains("\n") {
+            return .Err(CP_ERR_INVALID_NAME)
+        }
+        let variants: Vec<str> = if allow_ext && !win_leaf_has_dot(tok) {
+            [tok.clone(), "$tok.exe"]
+        } else {
+            [tok.clone()]
+        }
+        if has_path_sep_or_colon(tok) {
+            for v in variants {
+                match try_resolve_one_pe(vfs, canon_roots, v) {
+                    .Ok(pair) => return .Ok(move pair)
+                    .Err(e) => {
+                        if e == CP_ERR_ACCESS_DENIED { return .Err(e) }
+                        if first_err == CP_ERR_FILE_NOT_FOUND && e != CP_ERR_FILE_NOT_FOUND {
+                            first_err = e
+                        }
+                    }
+                }
+            }
+        } else {
+            let dirs: Vec<str> = []
+            if !ctx.for_ucrt {
+                let exe_dir = win_parent_dir(ctx.parent_exe_win)
+                if !exe_dir.is_empty() { dirs.push(move exe_dir) }
+            }
+            if !ctx.cwd_win.is_empty() { dirs.push(ctx.cwd_win.clone()) }
+            if !ctx.for_ucrt {
+                dirs.push("C:\\Windows\\System32")
+                dirs.push("C:\\Windows")
+            }
+            if !ctx.has_app || ctx.search_path {
+                for p in env_for_path {
+                    if port_manifest.to_ascii_lower(p.0) == "path" {
+                        let pv = p.1
+                        let start: u64 = 0u64
+                        for pi in 0u64..=pv.len() {
+                            if pi == pv.len() || pv.byte(pi) == ';' {
+                                let seg = pv[start..pi].trim()
+                                if !seg.is_empty() { dirs.push(move seg) }
+                                start = pi + 1u64
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            for d in dirs {
+                for v in variants {
+                    let cand = join_win_dir_file(d, v)
+                    match try_resolve_one_pe(vfs, canon_roots, cand) {
+                        .Ok(pair) => return .Ok(move pair)
+                        .Err(e) => {
+                            if e == CP_ERR_ACCESS_DENIED { return .Err(e) }
+                            if first_err == CP_ERR_FILE_NOT_FOUND && e != CP_ERR_FILE_NOT_FOUND {
+                                first_err = e
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Err(first_err)
+}
+
+priv fn resolve_cwd_win(
+    vfs: win32_rt_base.Vfs,
+    canon_roots: [str],
+    ctx: ChildSpawnContext,
+    cwd_opt: Option<str>,
+) -> Result<(str, str), u32> needs { std.sys.Fs } {
+    match cwd_opt {
+        .Some(cw) if !cw.is_empty() => {
+            if str_contains_nul(cw) || cw.contains("\r") || cw.contains("\n") {
+                return .Err(CP_ERR_INVALID_PARAMETER)
+            }
+            let norm_win = match (try vfs.normalize(cw)) {
+                .Ok(w) => w.clone()
+                .Err(.EscapesRoot) => return .Err(CP_ERR_ACCESS_DENIED)
+                .Err(_) => return .Err(CP_ERR_DIRECTORY)
+            }
+            let host_path = match (try vfs.resolve_case_insensitive(cw)) {
+                .Ok(p) => move p
+                .Err(.EscapesRoot) => return .Err(CP_ERR_ACCESS_DENIED)
+                .Err(_) => return .Err(CP_ERR_DIRECTORY)
+            }
+            let .Ok(resolved) = try std.sys.Fs.resolve(host_path) else {
+                return .Err(CP_ERR_DIRECTORY)
+            }
+            let canon_host = trim_trailing_posix_slashes(resolved)
+            if !is_within_any_canon_root(canon_roots, canon_host) {
+                return .Err(CP_ERR_ACCESS_DENIED)
+            }
+            let .Ok(st) = try std.sys.Fs.stat(canon_host) else {
+                return .Err(CP_ERR_DIRECTORY)
+            }
+            if st.kind != .Dir {
+                return .Err(CP_ERR_DIRECTORY)
+            }
+            .Ok((move canon_host, move norm_win))
+        }
+        _ => {
+            let cw = ctx.cwd_win.clone()
+            let ch: str = if !cw.is_empty() {
+                match (try vfs.resolve_case_insensitive(cw)) {
+                    .Ok(p) => match (try std.sys.Fs.resolve(p)) {
+                        .Ok(r) => {
+                            let cr = trim_trailing_posix_slashes(r)
+                            if is_within_any_canon_root(canon_roots, cr) { move cr } else { "" }
+                        }
+                        .Err(_) => ""
+                    }
+                    .Err(_) => ""
+                }
+            } else {
+                ""
+            }
+            .Ok((move ch, move cw))
+        }
+    }
+}
+
+priv fn resolve_one_stdio_fd(
+    k32: win32_kernel32.Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_std: u64,
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys } {
+    if h_std == 0u64
+        || h_std == win32_kernel32.INVALID_HANDLE_VALUE
+        || h_std == win32_kernel32.DEFAULT_STDIN_HANDLE
+        || h_std == win32_kernel32.DEFAULT_STDOUT_HANDLE
+        || h_std == win32_kernel32.DEFAULT_STDERR_HANDLE
+    {
+        return .Ok(-1i32)
+    }
+    if win32_kernel32.is_pipe_handle(k32, h_std) {
+        return .Err(CP_ERR_NOT_SUPPORTED)
+    }
+    if nt.handles.get(h_std) is .Some(.File(fo)) {
+        let flags = nt.handles.flags(h_std) ?? 0u32
+        if (flags & win32_rt_base.HANDLE_FLAG_INHERIT) == 0u32 {
+            return .Ok(-1i32)
+        }
+        if fo.raw_fd < 0i32 || fo.is_dir {
+            return .Err(CP_ERR_INVALID_HANDLE)
+        }
+        match (try port_guest_mem.fd_dup(fo.raw_fd)) {
+            .Ok(dfd) => return .Ok(dfd)
+            .Err(_) => return .Err(CP_ERR_INVALID_HANDLE)
+        }
+    }
+    .Ok(-1i32)
+}
+
+priv fn snapshot_child_spawn_ctx(
+    h: RunnerHandle,
+    has_app: bool,
+    for_ucrt: bool,
+    search_path: bool,
+    inherit_handles: bool,
+    use_std_handles: bool,
+    h_std_in: u64,
+    h_std_out: u64,
+    h_std_err: u64,
+) -> Option<ChildSpawnContext> needs { RunnerHostServices } {
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .None
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return .None
+    }
+    let parent_env: Vec<(str, str)> = Vec.with_capacity(k32.env.len())
+    for p in k32.env { parent_env.push((p.0.clone(), p.1.clone())) }
+    let parent_exe_win = k32.config.exe_path.clone()
+    let cwd_win = nt.vfs.cwd().to_owned()
+    let vfs_drive_c = nt.vfs.config().drive_c.clone()
+    let raw_mounts: Vec<(str, str)> = []
+    for m in nt.vfs.mounts() {
+        raw_mounts.push((m.win_prefix.clone(), m.host_root.clone()))
+    }
+    let s_in: i32 = -1i32
+    let s_out: i32 = -1i32
+    let s_err: i32 = -1i32
+    let stdio_err: Option<u32> = .None
+    if inherit_handles && use_std_handles {
+        match resolve_one_stdio_fd(k32, nt, h_std_in) {
+            .Ok(fd) => s_in = fd
+            .Err(e) => stdio_err = .Some(e)
+        }
+        if stdio_err.is_none() {
+            match resolve_one_stdio_fd(k32, nt, h_std_out) {
+                .Ok(fd) => s_out = fd
+                .Err(e) => stdio_err = .Some(e)
+            }
+        }
+        if stdio_err.is_none() {
+            match resolve_one_stdio_fd(k32, nt, h_std_err) {
+                .Ok(fd) => s_err = fd
+                .Err(e) => stdio_err = .Some(e)
+            }
+        }
+        if stdio_err.is_some() {
+            close_fd_pair_best_effort(s_in, s_out, s_err)
+            s_in = -1i32
+            s_out = -1i32
+            s_err = -1i32
+        }
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+
+    let (drive_c, game_dir, win_dir, child_depth, jit_e, aot_o, aot_e, win_m, fail_u, has_fail_u, verb) =
+        with_meta(h) { mut m =>
+            let dc = if m.runner_drive_c.is_empty() { vfs_drive_c.clone() } else { m.runner_drive_c.clone() }
+            let gd = m.runner_game_dir.clone()
+            (
+                move dc,
+                move gd,
+                m.win_dir.clone(),
+                m.child_depth,
+                m.jit_enabled,
+                m.aot_only,
+                m.aot_enabled,
+                m.windowed,
+                m.fail_on_unimpl_op,
+                m.runner_has_fail_on_unimpl,
+                m.verbose,
+            )
+        }
+    let abs_dc = (try std.sys.Fs.resolve(drive_c)).ok() ?? drive_c.clone()
+    let abs_gd = if game_dir.is_empty() { "" } else { (try std.sys.Fs.resolve(game_dir)).ok() ?? game_dir.clone() }
+    let mounts: Vec<(str, str)> = []
+    let extra_mount_specs: Vec<str> = []
+    let win_dir_lo = port_manifest.to_ascii_lower(win_dir)
+    for rm in raw_mounts {
+        let abs_hr = (try std.sys.Fs.resolve(rm.1)).ok() ?? rm.1.clone()
+        let wp_lo = port_manifest.to_ascii_lower(rm.0)
+        mounts.push((rm.0.clone(), abs_hr.clone()))
+        if wp_lo != "c:\\" && wp_lo != "c:" && wp_lo != win_dir_lo && wp_lo != "$win_dir_lo\\" {
+            extra_mount_specs.push("${rm.0}=$abs_hr")
+        }
+    }
+    let mode_flags: u32 = 0u32
+    if jit_e { mode_flags |= CP_MODE_JIT }
+    if aot_o { mode_flags |= CP_MODE_AOT_ONLY }
+    if aot_e { mode_flags |= CP_MODE_AOT }
+    if win_m { mode_flags |= CP_MODE_WINDOWED }
+    if inherit_handles { mode_flags |= CP_MODE_INHERIT_HANDLES }
+    if fail_u { mode_flags |= CP_MODE_FAIL_UNIMPL }
+    if has_fail_u { mode_flags |= CP_MODE_HAS_FAIL_UNIMPL }
+    if verb { mode_flags |= CP_MODE_VERBOSE }
+    let (has_dl, dl_ns) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.has_deadline, ri.atomics.deadline_ns)
+    }
+    let timeout_secs: u32 = 0u32
+    if has_dl {
+        let now = std.sys.Clock.now()
+        let rem_ns = std.u64.saturating_sub(dl_ns, now)
+        let rem_s = std.u64.saturating_add(rem_ns, 999_999_999u64) / 1_000_000_000u64
+        timeout_secs = if rem_s == 0u64 { 1u32 } else if rem_s > 86_400u64 { 86_400u32 } else { rem_s.to_u32() }
+        mode_flags |= CP_MODE_HAS_TIMEOUT
+    }
+    .Some(ChildSpawnContext {
+        has_app
+        for_ucrt
+        search_path
+        drive_c: move abs_dc
+        game_dir: move abs_gd
+        win_dir: move win_dir
+        cwd_win: move cwd_win
+        parent_exe_win: move parent_exe_win
+        mounts: move mounts
+        extra_mount_specs: move extra_mount_specs
+        parent_env: move parent_env
+        child_depth
+        mode_flags
+        timeout_secs
+        stdin_fd: s_in
+        stdout_fd: s_out
+        stderr_fd: s_err
+        stdio_err
+    })
+}
+
+priv fn execute_child_spawn_req(
+    h: RunnerHandle,
+    mut ctx: ChildSpawnContext,
+    req: win32_kernel32.ProcessSpawnRequest,
+    init_refcount: u32,
+) -> Result<win32_kernel32.ChildProcessInfo, win32_kernel32.Win32Err> needs { RunnerHostServices } {
+    if ctx.stdio_err is .Some(e) {
+        return .Err(win32_kernel32.Win32Err { code: e })
+    }
+    if ctx.child_depth >= CP_MAX_CHILD_DEPTH {
+        return .Err(win32_kernel32.Win32Err { code: CP_ERR_TOO_MANY_POSTS })
+    }
+    let first_tok: str = if ctx.has_app {
+        req.exe_win.clone()
+    } else {
+        let pfx = extract_unquoted_cmdline_prefixes(req.cmdline)
+        if pfx.is_empty() { "" } else { pfx[0].clone() }
+    }
+    if !first_tok.is_empty() && is_posix_native_target(first_tok) {
+        if !port_wave_abi.proc_spawn_has_cb() {
+            return .Err(win32_kernel32.Win32Err { code: CP_ERR_NOT_SUPPORTED })
+        }
+        let packed = wave_pack_spawn_req(req)
+        let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+        let wrep = port_wave_abi.WaveHostRep.zero()
+        let empty_out: [u8; 0] = []
+        let rc = port_wave_abi.proc_spawn_call_bufs(mut wreq, mut wrep, packed.view_of(), mut empty_out)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            let code = if wrep.win32_err != 0u32 { wrep.win32_err } else { CP_ERR_NOT_SUPPORTED }
+            return .Err(win32_kernel32.Win32Err { code })
+        }
+        let (hid, pid, tid) = with_meta(h) { mut m =>
+            let ids = alloc_child_ids_locked(mut m, 0i32)
+            m.child_proc_by_pid.insert(ids.1, ids.0)
+            m.child_procs.insert(ids.0, ChildProcEntry {
+                host_handle_id: ids.0
+                pid: ids.1
+                tid: ids.2
+                os_pid: 0i32
+                exe_win: first_tok.clone()
+                exit_file: ""
+                suspended: false
+                suspend_count: 0u32
+                exited: true
+                reaped: true
+                exit_code: 0u32
+                refcount: init_refcount
+                pending: .None
+            })
+            ids
+        }
+        return .Ok(win32_kernel32.ChildProcessInfo { pid, tid, host_handle_id: hid })
+    }
+    if !port_wave_abi.proc_spawn_has_cb() {
+        return .Err(win32_kernel32.Win32Err { code: CP_ERR_NOT_SUPPORTED })
+    }
+    let .Some((vfs, canon_roots)) = build_spawn_vfs(ctx) else {
+        return .Err(win32_kernel32.Win32Err { code: CP_ERR_GEN_FAILURE })
+    }
+    let env_pairs: Vec<(str, str)> = match req.env_block {
+        .Some(pairs) => {
+            let cp: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+            for p in pairs { cp.push((p.0.clone(), p.1.clone())) }
+            move cp
+        }
+        .None => ctx.parent_env.clone()
+    }
+    let (exe_host_path, exe_win_path) = match resolve_pe_candidate_win(
+        vfs,
+        canon_roots.view_of(),
+        ctx,
+        req.exe_win,
+        req.cmdline,
+        env_pairs.view_of(),
+    ) {
+        .Ok(pair) => move pair
+        .Err(code) => return .Err(win32_kernel32.Win32Err { code })
+    }
+    let (cwd_host_path, cwd_win_path) = match resolve_cwd_win(
+        vfs,
+        canon_roots.view_of(),
+        ctx,
+        req.cwd,
+    ) {
+        .Ok(pair) => move pair
+        .Err(code) => return .Err(win32_kernel32.Win32Err { code })
+    }
+    let s_in = ctx.stdin_fd
+    let s_out = ctx.stdout_fd
+    let s_err = ctx.stderr_fd
+    ctx.stdin_fd = -1i32
+    ctx.stdout_fd = -1i32
+    ctx.stderr_fd = -1i32
+    let spec = ChildPendingSpawn {
+        exe_host_path: move exe_host_path
+        exe_win_path: exe_win_path.clone()
+        raw_cmdline: req.cmdline.clone()
+        cwd_host_path: move cwd_host_path
+        cwd_win_path: move cwd_win_path
+        drive_c: ctx.drive_c.clone()
+        game_dir: ctx.game_dir.clone()
+        win_dir: ctx.win_dir.clone()
+        creation_flags: req.flags
+        child_depth: ctx.child_depth + 1u32
+        mode_flags: ctx.mode_flags
+        timeout_secs: ctx.timeout_secs
+        stdin_fd: s_in
+        stdout_fd: s_out
+        stderr_fd: s_err
+        mounts: ctx.extra_mount_specs.clone()
+        env_pairs: move env_pairs
+    }
+    let suspended = (req.flags & CREATE_SUSPENDED) != 0u32
+    if suspended {
+        let spec_cell = std.sync.Mutex.new(Option.Some(move spec))
+        defer { let _ = std.sync.Mutex.into_inner(move spec_cell) }
+        let (hid, pid, tid) = with_meta(h) { mut m =>
+            let ids = alloc_child_ids_locked(mut m, 0i32)
+            let taken_spec = spec_cell.with { mut o => std.mem.take(mut o) }
+            m.child_proc_by_pid.insert(ids.1, ids.0)
+            m.child_procs.insert(ids.0, ChildProcEntry {
+                host_handle_id: ids.0
+                pid: ids.1
+                tid: ids.2
+                os_pid: 0i32
+                exe_win: exe_win_path.clone()
+                exit_file: ""
+                suspended: true
+                suspend_count: 1u32
+                exited: false
+                reaped: false
+                exit_code: STILL_ACTIVE_U32
+                refcount: init_refcount
+                pending: move taken_spec
+            })
+            ids
+        }
+        return .Ok(win32_kernel32.ChildProcessInfo { pid, tid, host_handle_id: hid })
+    }
+    let spawn_res = host_spawn_pe_async(spec)
+    close_fd_pair_best_effort(s_in, s_out, s_err)
+    let (os_pid, exit_file) = match spawn_res {
+        .Ok(pair) => move pair
+        .Err(code) => return .Err(win32_kernel32.Win32Err { code })
+    }
+    let (hid, pid, tid) = with_meta(h) { mut m =>
+        let ids = alloc_child_ids_locked(mut m, os_pid)
+        m.child_proc_by_pid.insert(ids.1, ids.0)
+        m.child_procs.insert(ids.0, ChildProcEntry {
+            host_handle_id: ids.0
+            pid: ids.1
+            tid: ids.2
+            os_pid
+            exe_win: exe_win_path.clone()
+            exit_file: exit_file.clone()
+            suspended: false
+            suspend_count: 0u32
+            exited: false
+            reaped: false
+            exit_code: STILL_ACTIVE_U32
+            refcount: init_refcount
+            pending: .None
+        })
+        ids
+    }
+    .Ok(win32_kernel32.ChildProcessInfo { pid, tid, host_handle_id: hid })
+}
+
+priv linear struct ChildSpawnHookArg {
+    h: RunnerHandle
+    state: std.sync.Shared<std.sync.Mutex<ChildSpawnHookState>>
+}
+
+priv fn close_child_spawn_hook_arg(move arg: ChildSpawnHookArg) {
+    let ChildSpawnHookArg { h, state } = arg
+    std.sync.Shared.release_mutex(move state)
+    close_runner_handle(move h)
+}
+
+priv fn close_child_spawn_hook_arg_mu(move arg_mu: std.sync.Mutex<ChildSpawnHookArg>) {
+    close_child_spawn_hook_arg(std.sync.Mutex.into_inner(move arg_mu))
+}
+
+priv layer RunnerChildSpawnHook(
+    move arg_mu: std.sync.Mutex<ChildSpawnHookArg>,
+): win32_kernel32.ProcessSpawnHook needs { RunnerHostServices } {
+    defer close_child_spawn_hook_arg_mu(move arg_mu)
+
+    fn spawn(
+        req: win32_kernel32.ProcessSpawnRequest,
+    ) -> Result<win32_kernel32.ChildProcessInfo, win32_kernel32.Win32Err> {
+        let pair = arg_mu.with { a =>
+            ChildSpawnHookArg {
+                h: share_runner_handle(a.h)
+                state: std.sync.Shared.share(a.state)
+            }
+        }
+        let ChildSpawnHookArg { h: hh, state: st_sh } = pair
+        defer {
+            std.sync.Shared.release_mutex(move st_sh)
+            close_runner_handle(move hh)
+        }
+        std.sync.Shared.with_mutex(st_sh) { mut st =>
+            let r = execute_child_spawn_req(hh, mut st.ctx, req, 2u32)
+            if r is .Ok(ci) {
+                st.spawned_host_id = .Some(ci.host_handle_id)
+            }
+            r
+        }
+    }
+}
+
+priv fn create_process_runner_from_args(
+    h: RunnerHandle,
+    app_name_va: u64,
+    cmd_line_va: u64,
+    proc_attrs_va: u64,
+    thread_attrs_va: u64,
+    inherit_handles: u32,
+    creation_flags: u32,
+    env_va: u64,
+    cwd_va: u64,
+    startup_info_va: u64,
+    proc_info_va: u64,
+    wide: bool,
+) -> u32 needs { RunnerHostServices } {
+    let use_std = false
+    let h_in: u64 = 0u64
+    let h_out: u64 = 0u64
+    let h_err: u64 = 0u64
+    if inherit_handles != 0u32 && startup_info_va != 0u64 {
+        let si_cb_buf: [u8; 4] = [0u8; 4]
+        if runner_subpage_read(h, startup_info_va, mut si_cb_buf) {
+            let cb = std.bytes.load_u32_le(si_cb_buf, 0u64)
+            if cb >= CP_STARTUPINFO_MIN_SIZE {
+                let fl_buf: [u8; 4] = [0u8; 4]
+                let std_buf: [u8; 24] = [0u8; 24]
+                if runner_subpage_read(h, startup_info_va + 60u64, mut fl_buf)
+                    && (std.bytes.load_u32_le(fl_buf, 0u64) & CP_STARTF_USESTDHANDLES) != 0u32
+                    && runner_subpage_read(h, startup_info_va + 80u64, mut std_buf)
+                {
+                    use_std = true
+                    h_in = std.bytes.load_u64_le(std_buf, 0u64)
+                    h_out = std.bytes.load_u64_le(std_buf, 8u64)
+                    h_err = std.bytes.load_u64_le(std_buf, 16u64)
+                }
+            }
+        }
+    }
+    let .Some(ctx) = snapshot_child_spawn_ctx(
+        h,
+        app_name_va != 0u64,
+        false,
+        app_name_va == 0u64,
+        inherit_handles != 0u32,
+        use_std,
+        h_in,
+        h_out,
+        h_err,
+    ) else {
+        win32_rt_base.tls_set_last_error(CP_ERR_GEN_FAILURE)
+        return 0u32
+    }
+    let shared = std.sync.Shared.new_mutex(ChildSpawnHookState {
+        ctx: move ctx
+        spawned_host_id: .None
+    })
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        let fds = std.sync.Shared.with_mutex(shared) { mut st =>
+            let t = (st.ctx.stdin_fd, st.ctx.stdout_fd, st.ctx.stderr_fd)
+            st.ctx.stdin_fd = -1i32; st.ctx.stdout_fd = -1i32; st.ctx.stderr_fd = -1i32
+            t
+        }
+        close_fd_pair_best_effort(fds.0, fds.1, fds.2)
+        std.sync.Shared.release_mutex(move shared)
+        win32_rt_base.tls_set_last_error(CP_ERR_GEN_FAILURE)
+        return 0u32
+    }
+    let hook_arg = std.sync.Mutex.new(ChildSpawnHookArg {
+        h: share_runner_handle(h)
+        state: std.sync.Shared.share(shared)
+    })
+    let ok = provide { RunnerChildSpawnHook(move hook_arg) } {
+        if wide {
+            win32_kernel32.create_process_ex_w(
+                mut k32, app_name_va, cmd_line_va, proc_attrs_va, thread_attrs_va,
+                inherit_handles, creation_flags, env_va, cwd_va, startup_info_va, proc_info_va,
+            )
+        } else {
+            win32_kernel32.create_process_ex_a(
+                mut k32, app_name_va, cmd_line_va, proc_attrs_va, thread_attrs_va,
+                inherit_handles, creation_flags, env_va, cwd_va, startup_info_va, proc_info_va,
+            )
+        }
+    }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let (rem_fds, spawned_opt) = std.sync.Shared.with_mutex(shared) { mut st =>
+        let t = (st.ctx.stdin_fd, st.ctx.stdout_fd, st.ctx.stderr_fd)
+        st.ctx.stdin_fd = -1i32; st.ctx.stdout_fd = -1i32; st.ctx.stderr_fd = -1i32
+        (t, st.spawned_host_id)
+    }
+    std.sync.Shared.release_mutex(move shared)
+    close_fd_pair_best_effort(rem_fds.0, rem_fds.1, rem_fds.2)
+    if ok == 0u32 {
+        if spawned_opt is .Some(hid) {
+            abort_unreturned_child_proc(h, hid)
+        }
+    }
+    ok
+}
+
+priv fn ucrt_win32_to_errno(code: u32) -> i32 {
+    match code {
+        2u32 | 3u32 | 15u32 | 123u32 | 161u32 | 267u32 => 2i32  // ENOENT
+        5u32 | 19u32 | 32u32 | 33u32 => 13i32                   // EACCES
+        8u32 | 14u32 | 1455u32 => 12i32                         // ENOMEM
+        50u32 => 40i32                                          // ENOSYS
+        87u32 => 22i32                                          // EINVAL
+        193u32 => 8i32                                          // ENOEXEC
+        206u32 => 38i32                                         // ENAMETOOLONG
+        298u32 => 11i32                                         // EAGAIN
+        _ => 2i32                                               // ENOENT
+    }
+}
+
+priv fn ucrt_read_str_vec_checked(
+    h: RunnerHandle,
+    vec_va: u64,
+    wide: bool,
+    is_env: bool,
+) -> Option<Vec<str>> needs { port_guest_mem.GuestMemSys } {
+    if vec_va == 0u64 { return .None }
+    let items: Vec<str> = []
+    let used_units: u64 = 0u64
+    let reserve: u64 = if is_env { 1u64 } else { 0u64 }
+    let pbuf: [u8; 8] = [0u8; 8]
+    for i in 0u64..(CP_UCRT_MAX_UNITS + 1u64) {
+        let .Ok(off) = try std.u64.checked_mul(i, 8u64) else { return .None }
+        let .Ok(slot_va) = try std.u64.checked_add(vec_va, off) else { return .None }
+        if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+        let item_va = std.bytes.load_u64_le(pbuf, 0u64)
+        if item_va == 0u64 {
+            if !is_env && items.is_empty() { return .None }
+            return .Some(move items)
+        }
+        if used_units + reserve >= CP_UCRT_MAX_UNITS { return .None }
+        let cap = CP_UCRT_MAX_UNITS - used_units - reserve
+        let part_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_ucrt_sys.read_strict_proc_str_with_io(item_va, wide, cap)
+        }
+        let .Ok(part) = part_res else { return .None }
+        if i == 0u64 && !is_env && part.is_empty() { return .None }
+        used_units += win32_rt_base.utf16_code_unit_len(part) + 1u64
+        items.push(move part)
+    }
+    .None
+}
+
+priv fn ucrt_read_varargs_checked(
+    h: RunnerHandle,
+    args: win32_crt.Win64Args,
+    start_idx: u64,
+    wide: bool,
+    has_env: bool,
+) -> Option<(Vec<str>, u64)> needs { port_guest_mem.GuestMemSys } {
+    let items: Vec<str> = []
+    let used_units: u64 = 0u64
+    let pbuf: [u8; 8] = [0u8; 8]
+    for i in 0u64..(CP_UCRT_MAX_UNITS + 1u64) {
+        let idx = start_idx + i
+        let item_va: u64 = if idx == 0u64 {
+            args.rcx
+        } else if idx == 1u64 {
+            args.rdx
+        } else if idx == 2u64 {
+            args.r8
+        } else if idx == 3u64 {
+            args.r9
+        } else {
+            if args.stack_args_va == 0u64 { return .None }
+            let .Ok(off) = try std.u64.checked_mul(idx - 4u64, 8u64) else { return .None }
+            let .Ok(slot_va) = try std.u64.checked_add(args.stack_args_va, off) else { return .None }
+            if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+            std.bytes.load_u64_le(pbuf, 0u64)
+        }
+        if item_va == 0u64 {
+            if items.is_empty() { return .None }
+            let envp: u64 = if has_env {
+                let eidx = idx + 1u64
+                if eidx == 0u64 { args.rcx }
+                else if eidx == 1u64 { args.rdx }
+                else if eidx == 2u64 { args.r8 }
+                else if eidx == 3u64 { args.r9 }
+                else {
+                    if args.stack_args_va == 0u64 { return .None }
+                    let .Ok(off) = try std.u64.checked_mul(eidx - 4u64, 8u64) else { return .None }
+                    let .Ok(slot_va) = try std.u64.checked_add(args.stack_args_va, off) else { return .None }
+                    if !runner_subpage_read(h, slot_va, mut pbuf) { return .None }
+                    std.bytes.load_u64_le(pbuf, 0u64)
+                }
+            } else {
+                0u64
+            }
+            return .Some((move items, envp))
+        }
+        if used_units >= CP_UCRT_MAX_UNITS { return .None }
+        let cap = CP_UCRT_MAX_UNITS - used_units
+        let part_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_ucrt_sys.read_strict_proc_str_with_io(item_va, wide, cap)
+        }
+        let .Ok(part) = part_res else { return .None }
+        if i == 0u64 && part.is_empty() { return .None }
+        used_units += win32_rt_base.utf16_code_unit_len(part) + 1u64
+        items.push(move part)
+    }
+    .None
+}
+
+priv fn ucrt_spawn_spec_for_id(id: u64) -> Option<(bool, bool, bool, bool, bool)> {
+    // Returns (is_list, overlay, wide, use_path, has_env).
+    if id >= 94u64 && id <= 101u64 {
+        let k = id - 94u64
+        return .Some((k < 4u64, true, false, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 289u64 && id <= 296u64 {
+        let k = id - 289u64
+        return .Some((k < 4u64, false, false, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 336u64 && id <= 343u64 {
+        let k = id - 336u64
+        return .Some((k < 4u64, true, true, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    if id >= 363u64 && id <= 370u64 {
+        let k = id - 363u64
+        return .Some((k < 4u64, false, true, (k & 2u64) != 0u64, (k & 1u64) != 0u64))
+    }
+    .None
+}
+
+priv fn try_dispatch_ucrt_proc(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, win32_ws2.EventSignaler } {
+    if va < win32_ucrt_sys.DISPATCH_BASE || va >= win32_ucrt_sys.DISPATCH_END {
+        return .None
+    }
+    let delta = va - win32_ucrt_sys.DISPATCH_BASE
+    if (delta & (win32_ucrt_sys.DISPATCH_STRIDE - 1u64)) != 0u64 {
+        return .None
+    }
+    let id = delta / win32_ucrt_sys.DISPATCH_STRIDE
+    if id == CP_UCRT_ID_CWAIT {
+        let status_va = rcx
+        let child_h = rdx
+        let .Some(ci) = lookup_k32_child_info_blocking(h, child_h, true, false) else {
+            return .None
+        }
+        match wait_single_unlocked(h, child_h, INFINITE_MS, 0u32) {
+            .Done(0u32) => {}
+            .Timeout => return .Some(.Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _cwait" }))
+            .Exiting => return .Some(.Stop(.ThreadExit { code: 0u32 }))
+            .Done(_) => {
+                if status_va != 0u64 {
+                    let ff: [u8; 4] = [0xFFu8; 4]
+                    let _ = runner_subpage_write(h, status_va, ff)
+                }
+                set_runner_errno_dos(h, 10i32, CP_ERR_INVALID_HANDLE)
+                return .Some(.Continue { rax: std.u64.MAX })
+            }
+        }
+        let (_, code) = poll_child_host_id(h, ci.host_handle_id, child_h)
+        let _ = close_child_handle_runner(h, child_h)
+        if status_va != 0u64 {
+            let cb: [u8; 4] = [0u8; 4]
+            std.bytes.store_u32_le_slice(mut cb, 0u64, code)
+            let _ = runner_subpage_write(h, status_va, cb)
+        }
+        return .Some(.Continue { rax: child_h })
+    }
+    let .Some((is_list, overlay, wide, use_path, has_env)) = ucrt_spawn_spec_for_id(id) else {
+        return .None
+    }
+    if !port_wave_abi.proc_spawn_has_cb() {
+        return .None
+    }
+    let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+    let mode: i32 = if overlay { win32_ucrt_sys.P_OVERLAY } else { u32_lo(args.rcx).cast_signed() }
+    if mode < win32_ucrt_sys.P_WAIT || mode > win32_ucrt_sys.P_DETACH {
+        return .None
+    }
+    let name_va = if overlay { args.rcx } else { args.rdx }
+    if name_va == 0u64 {
+        return .None
+    }
+    let (argv_items, envp_va): (Vec<str>, u64) = if is_list {
+        let start_idx: u64 = if overlay { 1u64 } else { 2u64 }
+        let .Some(pair) = ucrt_read_varargs_checked(h, args, start_idx, wide, has_env) else {
+            return .None
+        }
+        move pair
+    } else {
+        let argv_va = if overlay { args.rdx } else { args.r8 }
+        let ev = if has_env { if overlay { args.r8 } else { args.r9 } } else { 0u64 }
+        let .Some(items) = ucrt_read_str_vec_checked(h, argv_va, wide, false) else {
+            return .None
+        }
+        (move items, ev)
+    }
+    let file_res = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+        win32_ucrt_sys.read_strict_proc_str_with_io(name_va, wide, CP_UCRT_MAX_UNITS)
+    }
+    let .Ok(file) = file_res else { return .None }
+    if file.is_empty() { return .None }
+    let env_pairs_opt: Option<Vec<(str, str)>> = if envp_va == 0u64 {
+        .None
+    } else {
+        let .Some(lines) = ucrt_read_str_vec_checked(h, envp_va, wide, true) else {
+            return .None
+        }
+        let pairs: Vec<(str, str)> = Vec.with_capacity(lines.len())
+        for line in lines {
+            let start: u64 = if !line.is_empty() && line.byte(0u64) == '=' { 1u64 } else { 0u64 }
+            let eq = std.text.find_byte_in(line, start, line.len(), '=')
+            if eq < line.len() && eq > 0u64 {
+                pairs.push((line[0u64..eq].clone(), line[(eq + 1u64)..line.len()].clone()))
+            }
+        }
+        .Some(move pairs)
+    }
+    let command = std.text.join(argv_items, " ")
+    let .Some(ctx) = snapshot_child_spawn_ctx(h, true, true, use_path, false, false, 0u64, 0u64, 0u64) else {
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    let req = win32_kernel32.ProcessSpawnRequest {
+        exe_win: move file
+        cmdline: move command
+        cwd: .None
+        flags: 0u32
+        inherit_handles: false
+        env_block: move env_pairs_opt
+    }
+    let ci = match execute_child_spawn_req(h, mut ctx, req, 1u32) {
+        .Ok(info) => info
+        .Err(we) => {
+            close_fd_pair_best_effort(ctx.stdin_fd, ctx.stdout_fd, ctx.stderr_fd)
+            let code = if we.code == 0u32 { CP_ERR_GEN_FAILURE } else { we.code }
+            set_runner_errno_dos(h, ucrt_win32_to_errno(code), code)
+            return .Some(.Continue { rax: std.u64.MAX })
+        }
+    }
+    close_fd_pair_best_effort(ctx.stdin_fd, ctx.stdout_fd, ctx.stderr_fd)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        abort_unreturned_child_proc(h, ci.host_handle_id)
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    let h_opt = k32.alloc_child_process_handle(ci, false)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let .Some(h_proc) = h_opt else {
+        abort_unreturned_child_proc(h, ci.host_handle_id)
+        set_runner_errno_dos(h, 12i32, CP_ERR_NOT_ENOUGH_MEMORY)
+        return .Some(.Continue { rax: std.u64.MAX })
+    }
+    if mode == win32_ucrt_sys.P_NOWAIT || mode == win32_ucrt_sys.P_NOWAITO {
+        return .Some(.Continue { rax: h_proc })
+    }
+    if mode == win32_ucrt_sys.P_DETACH {
+        let _ = close_child_handle_runner(h, h_proc)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    match wait_single_unlocked(h, h_proc, INFINITE_MS, 0u32) {
+        .Done(0u32) => {}
+        .Timeout => {
+            let _ = close_child_handle_runner(h, h_proc)
+            return .Some(.Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in _spawn" }))
+        }
+        .Exiting => {
+            let _ = close_child_handle_runner(h, h_proc)
+            return .Some(.Stop(.ThreadExit { code: 0u32 }))
+        }
+        .Done(_) => {
+            let _ = close_child_handle_runner(h, h_proc)
+            set_runner_errno_dos(h, 10i32, CP_ERR_INVALID_HANDLE)
+            return .Some(.Continue { rax: std.u64.MAX })
+        }
+    }
+    let (_, code) = poll_child_host_id(h, ci.host_handle_id, h_proc)
+    let _ = close_child_handle_runner(h, h_proc)
+    if mode == win32_ucrt_sys.P_OVERLAY {
+        record_child_exit_code_u32(h, code)
+        mark_process_exiting(h)
+        return .Some(.Stop(.Exit { code, reason: "_exec($code)" }))
+    }
+    .Some(.Continue { rax: code.cast_signed().to_i64().cast_unsigned() })
+}
+
 priv fn apply_unwind_target(
     mut cpu: x86_cpu.Cpu,
     target: win32_ntdll.UnwindTarget,
@@ -4217,6 +6217,75 @@ priv fn dispatch_ntdll_call(
     if id == win32_ntdll.EXP_RTL_RESTORE_CONTEXT {
         return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
     }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && is_k32_child_tag(args.arg(0u64)) {
+        if !(probe_child_wait_no_poll(h, args.arg(0u64)) is .NotChild) {
+            let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
+                .Ok(v) => v
+                .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+            }
+            return match wait_single_unlocked(h, args.arg(0u64), ms, args.u32(1u64) & 1u32) {
+                .Done(rc) => {
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                        let _ = deliver_pending_apcs(h)
+                    }
+                    .Continue { rax: win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64() }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForSingleObject" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_MULTIPLE_OBJECTS {
+        let cnt = args.u32(0u64)
+        let h_va = args.arg(1u64)
+        let wtype = args.u32(2u64)
+        if cnt >= 1u32 && cnt <= 64u32 && h_va != 0u64 && (wtype == win32_ntdll.WAIT_ALL || wtype == win32_ntdll.WAIT_ANY) {
+            let has_tag = false
+            let hbuf: [u8; 8] = [0u8; 8]
+            for i in 0u64..cnt.to_u64() {
+                if runner_subpage_read(h, h_va + i * 8u64, mut hbuf)
+                    && is_k32_child_tag(std.bytes.load_u64_le(hbuf, 0u64))
+                {
+                    has_tag = true
+                    break
+                }
+            }
+            if has_tag {
+                let ms = match parse_nt_timeout_ms_for_child(h, args.arg(4u64)) {
+                    .Ok(v) => v
+                    .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+                }
+                let wait_all = if wtype == win32_ntdll.WAIT_ALL { 1u32 } else { 0u32 }
+                return match wait_multiple_unlocked(h, cnt, h_va, wait_all, ms, args.u32(3u64) & 1u32) {
+                    .Done(rc) => {
+                        if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                            let _ = deliver_pending_apcs(h)
+                        }
+                        .Continue { rax: win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64() }
+                    }
+                    .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForMultipleObjects" })
+                    .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                }
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && is_k32_child_tag(args.arg(0u64)) {
+        if close_child_handle_runner(h, args.arg(0u64)) is .Some(ok) {
+            let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_TERMINATE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
+        if terminate_child_process_runner(h, args.arg(0u64), args.u32(1u64)) is .Some(ok) {
+            let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFO_PROCESS && is_k32_child_tag(args.arg(0u64)) && args.u32(1u64) == 0u32 {
+        if query_child_basic_info_nt(h, args.arg(0u64), args.arg(2u64), args.u32(3u64), args.arg(4u64)) is .Some(st) {
+            return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+    }
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
         let name = win32_ntdll.export_name_by_id(id) ?? "#$id"
         return reentrant_busy_action(h, "ntdll!$name")
@@ -4299,6 +6368,7 @@ priv fn dispatch_ntdll_call(
         .Return(v) => .Continue { rax: v.to_u64() }
         .Return64(v) => .Continue { rax: v }
         .TerminateProcess(code) => {
+            record_child_exit_code_u32(h, code)
             mark_process_exiting(h)
             .Stop(.Exit { code, reason: "NtTerminateProcess($code)" })
         }
@@ -4925,7 +6995,17 @@ priv fn dispatch_kernel32_call_body(
         if is_thread_handle(th) {
             return .Continue { rax: resume_guest_thread(h, th).to_u64() }
         }
+        if is_k32_child_tag(th) {
+            if resume_child_thread_runner(h, th) is .Some(prev) {
+                return .Continue { rax: prev.to_u64() }
+            }
+        }
         return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_SUSPEND_THREAD && is_k32_child_tag(args.arg(0u64)) {
+        if suspend_child_thread_runner(h, args.arg(0u64)) is .Some(prev) {
+            return .Continue { rax: prev.to_u64() }
+        }
     }
     if id == win32_kernel32.EXP_SUSPEND_THREAD && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: suspend_guest_thread(h, args.arg(0u64)).to_u64() }
@@ -5076,6 +7156,41 @@ priv fn dispatch_kernel32_call_body(
     if id == win32_kernel32.EXP_GET_EXIT_CODE_THREAD && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: get_thread_exit_code(h, args.arg(0u64), args.arg(1u64)).to_u64() }
     }
+    if id == win32_kernel32.EXP_GET_EXIT_CODE_THREAD && is_k32_child_tag(args.arg(0u64)) {
+        if get_child_exit_code_runner(h, args.arg(0u64), args.arg(1u64), false) is .Some(ok) {
+            return .Continue { rax: ok.to_u64() }
+        }
+    }
+    if id == win32_kernel32.EXP_GET_EXIT_CODE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
+        if get_child_exit_code_runner(h, args.arg(0u64), args.arg(1u64), true) is .Some(ok) {
+            return .Continue { rax: ok.to_u64() }
+        }
+    }
+    if id == win32_kernel32.EXP_GET_THREAD_ID && is_k32_child_tag(args.arg(0u64)) {
+        if lookup_k32_child_info_blocking(h, args.arg(0u64), false, true) is .Some(ci) {
+            return .Continue { rax: ci.tid.to_u64() }
+        }
+    }
+    if id == win32_kernel32.EXP_OPEN_PROCESS {
+        let want_pid = args.u32(2u64)
+        if want_pid != 0u32 {
+            if open_child_process_by_pid(h, want_pid, args.u32(1u64) != 0u32) is .Some(ch) {
+                return .Continue { rax: ch }
+            }
+        }
+    }
+    if (id == win32_kernel32.EXP_CREATE_PROCESS_A || id == win32_kernel32.EXP_CREATE_PROCESS_W)
+        && port_wave_abi.proc_spawn_has_cb()
+    {
+        let ok = create_process_runner_from_args(
+            h,
+            args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64),
+            args.u32(4u64), args.u32(5u64), args.arg(6u64), args.arg(7u64),
+            args.arg(8u64), args.arg(9u64),
+            id == win32_kernel32.EXP_CREATE_PROCESS_W,
+        )
+        return .Continue { rax: ok.to_u64() }
+    }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: close_thread_handle(h, args.arg(0u64)).to_u64() }
     }
@@ -5095,6 +7210,14 @@ priv fn dispatch_kernel32_call_body(
             return reentrant_busy_action(h, "ntdll DuplicateHandle")
         }
         let dup_closed_sync = (args.u32(6u64) & 1u32) != 0u32 && is_sync_wait_obj(nt, args.arg(1u64))
+        let dup_child_info: Option<win32_kernel32.ChildProcessInfo> = if is_k32_child_tag(args.arg(1u64)) {
+            match k32.child_process_info(args.arg(1u64)) {
+                .Some(ci) => .Some(ci)
+                .None => k32.child_thread_info(args.arg(1u64))
+            }
+        } else {
+            .None
+        }
         let dup_res = win32_kernel32.duplicate_handle_checked(
             mut k32, mut nt,
             args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64),
@@ -5109,6 +7232,18 @@ priv fn dispatch_kernel32_call_body(
         }
         match dup_res {
             .Handled(v) => {
+                if v != 0u32 {
+                    if dup_child_info is .Some(ci) {
+                        let dst_va = args.arg(3u64)
+                        let close_src = (args.u32(6u64) & 1u32) != 0u32
+                        if dst_va != 0u64 {
+                            retain_child_proc_ref(h, ci.host_handle_id)
+                        }
+                        if close_src {
+                            release_child_proc_ref(h, ci.host_handle_id, args.arg(1u64))
+                        }
+                    }
+                }
                 if v != 0u32 && win32_kernel32.is_file_mapping_handle(args.arg(1u64)) {
                     let src_h = args.arg(1u64)
                     let dst_va = args.arg(3u64)
@@ -5192,10 +7327,22 @@ priv fn dispatch_kernel32_call_body(
                 let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
                     return reentrant_busy_action(h, "kernel32 CloseHandle(k32)")
                 }
+                let child_info_opt: Option<win32_kernel32.ChildProcessInfo> = if is_k32_child_tag(hobj) {
+                    match k32.child_process_info(hobj) {
+                        .Some(ci) => .Some(ci)
+                        .None => k32.child_thread_info(hobj)
+                    }
+                } else {
+                    .None
+                }
                 let ok = win32_kernel32.close_k32_handle(mut k32, hobj).to_u64()
                 put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-                if ok != 0u64 && win32_kernel32.is_file_mapping_handle(hobj) {
-                    with_meta(h) { mut m => let _ = m.file_map_sizes.remove(hobj) }
+                if ok != 0u64 {
+                    if child_info_opt is .Some(ci) {
+                        release_child_proc_ref(h, ci.host_handle_id, hobj)
+                    } else if win32_kernel32.is_file_mapping_handle(hobj) {
+                        with_meta(h) { mut m => let _ = m.file_map_sizes.remove(hobj) }
+                    }
                 }
                 return .Continue { rax: ok }
             }
@@ -5204,13 +7351,24 @@ priv fn dispatch_kernel32_call_body(
             .Continue { rax: win32_kernel32.close_handle(mut nt, hobj).to_u64() }
         } else if id == win32_kernel32.EXP_EXIT_PROCESS {
             let code = args.u32(0u64)
+            record_child_exit_code_u32(h, code)
             let _ = win32_kernel32.exit_process(mut nt, code)
             mark_process_exiting(h)
             .Stop(.Exit { code, reason: "ExitProcess($code)" })
         } else {
+            let target_proc = args.arg(0u64)
             let code = args.u32(1u64)
-            match win32_kernel32.terminate_process(mut nt, args.arg(0u64), code) {
+            if is_k32_child_tag(target_proc) {
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if terminate_child_process_runner(h, target_proc, code) is .Some(ok) {
+                    return .Continue { rax: ok.to_u64() }
+                }
+                win32_rt_base.tls_set_last_error(CP_ERR_INVALID_HANDLE)
+                return .Continue { rax: 0u64 }
+            }
+            match win32_kernel32.terminate_process(mut nt, target_proc, code) {
                 .TerminateProcess(c) => {
+                    record_child_exit_code_u32(h, c)
                     mark_process_exiting(h)
                     .Stop(.Exit { code: c, reason: "TerminateProcess($c)" })
                 }
@@ -5443,6 +7601,7 @@ priv fn apply_crt_outcome(
         .Return(v) => .Continue { rax: v.to_u64() }
         .Return64(v) => .Continue { rax: v }
         .ExitProcess(code) => {
+            record_child_exit_code_u32(h, code)
             mark_process_exiting(h)
             .Stop(.Exit { code, reason: "crt_exit($code)" })
         }
@@ -5719,6 +7878,7 @@ priv fn dispatch_crt_call_body(
                 drain_crt_atexit(h)
             }
         }
+        record_child_exit_code_u32(h, code)
         mark_process_exiting(h)
         return .Stop(.Exit { code, reason: "exit($code)" })
     }
@@ -7147,6 +9307,13 @@ priv fn dispatch_host_call(
             }
         }
         .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
+            .Some(act) => act
+            .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
+                .Some(act) => act
+                .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+            }
+        }
+        .UcrtSys(va) => match try_dispatch_ucrt_proc(h, va, rcx, rdx, r8, r9, rsp) {
             .Some(act) => act
             .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
         }
@@ -10553,8 +12720,14 @@ priv fn execute_mapped_guest(
     let init_stop = run_pending_init_entries(handle, mut cpu)
     if init_stop is .Some(ps) {
         return match ps {
-            .Exit { code, reason } => (win32_exit_to_u8(code), reason)
-            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected init unwind")
         }
@@ -10563,8 +12736,14 @@ priv fn execute_mapped_guest(
     let apc_stop = meta_get_pending(handle)
     if !(apc_stop is .None) {
         return match apc_stop {
-            .Exit { code, reason } => (win32_exit_to_u8(code), reason)
-            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected apc unwind")
         }
@@ -10580,11 +12759,18 @@ priv fn execute_mapped_guest(
     match run_guest_call_ext(handle, ext_v, mut cpu, entry_va, move entry_args) {
         .Returned { rax } => {
             let c32 = (rax & 0xFFFF_FFFFu64).to_u32()
+            record_child_exit_code_u32(handle, c32)
             (win32_exit_to_u8(c32), "returned($c32)")
         }
         .Stopped(ps) => match ps {
-            .Exit { code, reason } => (win32_exit_to_u8(code), reason)
-            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
+            .Exit { code, reason } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), reason)
+            }
+            .ThreadExit { code } => {
+                record_child_exit_code_u32(handle, code)
+                (win32_exit_to_u8(code), "ExitThread($code)")
+            }
             .Fault { exit_code, reason } => (exit_code, reason)
             .Unwind { .. } => (EXIT_FAULT, "unhandled unwind")
             .None => (EXIT_OK, "ok")
@@ -10838,6 +13024,18 @@ priv fn run_config_inner(
 ) -> RunOutput needs { RunnerHostServices, std.tasks.Tasks, RunnerFastExit } {
     let env = env_in.clone()
     let verbose = cfg.verbose
+    let eff_child_depth = cfg.child_depth ?? (env.child_depth ?? 0u32)
+    if eff_child_depth > CP_MAX_CHILD_DEPTH {
+        emit_stderr_line("error: child process depth $eff_child_depth exceeds limit $CP_MAX_CHILD_DEPTH")
+        return RunOutput.with_code(EXIT_ERROR, "child process depth limit exceeded")
+    }
+    let eff_exit_file: Option<str> = match cfg.exit_code_file {
+        .Some(p) if !p.is_empty() => .Some(p.clone())
+        _ => match env.child_exit_file {
+            .Some(p) if !p.is_empty() => .Some(p.clone())
+            _ => .None
+        }
+    }
     let in_bundle = env.bundle_contents.is_some()
     let manifest_path: Option<str> = match cfg.manifest_path {
         .Some(p) => .Some(p.clone())
@@ -11073,14 +13271,24 @@ priv fn run_config_inner(
     let host_pcores = port_guest_mem.perf_core_count()
     let eff_cpus = resolve_effective_cpu_count(host_logical, host_pcores, env, manifest_cpu)
 
-    let win_dir: str = match target_opt {
-        .Some(t) => match t.manifest.win_dir {
-            .Some(w) => w.clone()
+    let win_dir: str = match env.child_win_dir {
+        .Some(w) if !w.is_empty() => w.clone()
+        _ => match target_opt {
+            .Some(t) => match t.manifest.win_dir {
+                .Some(w) => w.clone()
+                .None => "C:\\Game"
+            }
             .None => "C:\\Game"
         }
-        .None => "C:\\Game"
     }
-    let exe_win_path = join_win_dir_file(win_dir, exe_name)
+    let exe_win_path: str = match cfg.guest_exe_win {
+        .Some(w) if !w.is_empty() => w.clone()
+        _ => join_win_dir_file(win_dir, exe_name)
+    }
+    let init_cwd_win: str = match cfg.cwd_win {
+        .Some(cw) if !cw.is_empty() => cw.clone()
+        _ => win_dir.clone()
+    }
     let all_guest_args: Vec<str> = []
     if target_opt is .Some(t) {
         for a in t.default_args {
@@ -11090,44 +13298,63 @@ priv fn run_config_inner(
     for a in cfg.guest_args {
         all_guest_args.push(a.clone())
     }
-    let cmdline = format_win_cmdline(exe_win_path, all_guest_args.view_of())
+    let cmdline: str = match cfg.guest_cmdline {
+        .Some(raw_c) => raw_c.clone()
+        .None => format_win_cmdline(exe_win_path, all_guest_args.view_of())
+    }
 
     // Build CRT argv and env vectors.
-    let crt_argv: Vec<str> = [exe_win_path.clone()]
-    for a in all_guest_args {
-        crt_argv.push(a.clone())
-    }
-    let crt_env: Vec<str> = [
-        "TEMP=C:\\Temp",
-        "TMP=C:\\Temp",
-        "SystemRoot=C:\\Windows",
-        "WINDIR=C:\\Windows",
-        "COMSPEC=C:\\Windows\\System32\\cmd.exe",
-        "NUMBER_OF_PROCESSORS=$eff_cpus",
-    ]
-    let k32_env: Vec<(str, str)> = [
-        ("TEMP", "C:\\Temp"),
-        ("TMP", "C:\\Temp"),
-        ("SystemRoot", "C:\\Windows"),
-        ("WINDIR", "C:\\Windows"),
-        ("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
-        ("NUMBER_OF_PROCESSORS", "$eff_cpus"),
-    ]
-    let has_manifest_username = false
-    if target_opt is .Some(t) {
-        for k in t.manifest.launch_env.keys_view() {
-            if port_manifest.to_ascii_lower(k) == "username" {
-                has_manifest_username = true
+    let crt_argv: Vec<str> = match cfg.guest_cmdline {
+        .Some(raw_c) => {
+            let parsed = parse_win32_cmdline_runner(raw_c)
+            if parsed.is_empty() { [exe_win_path.clone()] } else { move parsed }
+        }
+        .None => {
+            let v: Vec<str> = [exe_win_path.clone()]
+            for a in all_guest_args {
+                v.push(a.clone())
             }
-            if t.manifest.launch_env.get_cloned(k) is .Some(v) {
-                crt_env.push("$k=$v")
-                k32_env.push((k.clone(), move v))
-            }
+            move v
         }
     }
-    if !has_manifest_username {
-        crt_env.push("USERNAME=Player")
-        k32_env.push(("USERNAME", "Player"))
+    let crt_env: Vec<str> = []
+    let k32_env: Vec<(str, str)> = []
+    if env.child_env is .Some(encoded_env) {
+        if decode_child_env_hex(encoded_env) is .Some(pairs) {
+            for p in pairs {
+                crt_env.push("${p.0}=${p.1}")
+                k32_env.push((p.0.clone(), p.1.clone()))
+            }
+        }
+    } else {
+        crt_env.push("TEMP=C:\\Temp")
+        crt_env.push("TMP=C:\\Temp")
+        crt_env.push("SystemRoot=C:\\Windows")
+        crt_env.push("WINDIR=C:\\Windows")
+        crt_env.push("COMSPEC=C:\\Windows\\System32\\cmd.exe")
+        crt_env.push("NUMBER_OF_PROCESSORS=$eff_cpus")
+        k32_env.push(("TEMP", "C:\\Temp"))
+        k32_env.push(("TMP", "C:\\Temp"))
+        k32_env.push(("SystemRoot", "C:\\Windows"))
+        k32_env.push(("WINDIR", "C:\\Windows"))
+        k32_env.push(("COMSPEC", "C:\\Windows\\System32\\cmd.exe"))
+        k32_env.push(("NUMBER_OF_PROCESSORS", "$eff_cpus"))
+        let has_manifest_username = false
+        if target_opt is .Some(t) {
+            for k in t.manifest.launch_env.keys_view() {
+                if port_manifest.to_ascii_lower(k) == "username" {
+                    has_manifest_username = true
+                }
+                if t.manifest.launch_env.get_cloned(k) is .Some(v) {
+                    crt_env.push("$k=$v")
+                    k32_env.push((k.clone(), move v))
+                }
+            }
+        }
+        if !has_manifest_username {
+            crt_env.push("USERNAME=Player")
+            k32_env.push(("USERNAME", "Player"))
+        }
     }
     let windowed = cfg.windowed ?? match env.headless {
         .Some(b) => !b
@@ -11176,7 +13403,7 @@ priv fn run_config_inner(
     mcfg.allow_wine_stubs = true
     mcfg.strict_builtin_data_rva = true
     mcfg.win_dir = win_dir.clone()
-    mcfg.current_dir = win_dir.clone()
+    mcfg.current_dir = init_cwd_win.clone()
     mcfg.command_line = cmdline.clone()
     mcfg.stack_limit = stack_limit
     mcfg.stack_base = stack_base
@@ -11545,6 +13772,9 @@ priv fn run_config_inner(
             emit_stderr_line("warning: ignoring malformed mount spec '$raw_ms'")
         }
     }
+    if (try nt_state.vfs.set_cwd(init_cwd_win)) is .Err(e) {
+        log_verbose(verbose, "warning: failed to set initial cwd '$init_cwd_win': $e")
+    }
 
     let k32_cfg = win32_kernel32.Kernel32Config.new(cmdline)
     let guest_pid = k32_cfg.pid
@@ -11570,6 +13800,7 @@ priv fn run_config_inner(
     for m in nt_state.vfs.mounts() {
         let _ = (try com_state.vfs.add_mount(m.win_prefix, m.host_root)).is_ok()
     }
+    let _ = (try com_state.vfs.set_cwd(init_cwd_win)).is_ok()
 
     let winmm_state = win32_winmm.WinmmState.new()
     let uga_state = win32_user_gdi_advapi.UserGdiAdvapiState.new()
@@ -11615,6 +13846,10 @@ priv fn run_config_inner(
     meta.aot_enabled = aot_enabled
     meta.aot_only = aot_only
     meta.aot_mode = aot_mode
+    meta.child_depth = eff_child_depth
+    meta.runner_drive_c = (try std.sys.Fs.resolve(drive_c)).ok() ?? drive_c.clone()
+    meta.runner_game_dir = (try std.sys.Fs.resolve(game_dir)).ok() ?? game_dir.clone()
+    meta.runner_has_fail_on_unimpl = cfg.fail_on_unimpl_op.is_some()
     meta.fast_thunks_enabled = resolve_fast_thunks_enabled(env.fast_thunks, verbose)
     meta.guest_pid = guest_pid
     meta.pointer_cookie = k32_state.pointer_cookie
@@ -11810,6 +14045,7 @@ priv fn run_config_inner(
     defer {
         emit_gpu_and_call_summary(handle, ext_handle)
         mark_destroying(handle)
+        detach_all_child_procs(handle)
         destroy_ext_cold_states(ext_handle, is_timeout_exit(handle))
         destroy_runner_state(handle)
         close_ext_handle(move ext_handle)
@@ -12034,6 +14270,9 @@ priv fn run_config_inner(
                 && main_res.1.starts_with("timeout")
             {
                 if !wait_spawner_done_bounded(handle, TIMEOUT_JOIN_GRACE_NS) {
+                    if eff_exit_file is .Some(ef) {
+                        write_child_exit_code_file(ef, EXIT_TIMEOUT.to_u32())
+                    }
                     emit_timeout_fast_exit_reports(
                         handle, ext_handle, report_json_path, pe_path, main_res.0, main_res.1, mod_count, cfg.json_out,
                     )
@@ -12049,6 +14288,10 @@ priv fn run_config_inner(
     close_and_drop_ext_ch(move ext_ch)
     final_code = run_res.0
     final_reason = run_res.1
+    if eff_exit_file is .Some(ef) {
+        let exact_u32 = with_meta(handle) { mut m => m.child_exit_code_u32 } ?? final_code.to_u32()
+        write_child_exit_code_file(ef, exact_u32)
+    }
     if final_code == EXIT_TIMEOUT {
         mark_timeout_exit(handle)
     }

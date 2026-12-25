@@ -87,6 +87,10 @@ pub struct RunnerEnv {
     pub present_capture_at: Option<str> = .None
     pub stall_ms: Option<u64> = .None
     pub log_dir: Option<str> = .None
+    pub child_env: Option<str> = .None
+    pub child_win_dir: Option<str> = .None
+    pub child_exit_file: Option<str> = .None
+    pub child_depth: Option<u32> = .None
 }
 
 priv fn read_opt_env(name: str) -> Option<str> needs { std.sys.Env } {
@@ -351,7 +355,78 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
             .Some(v) => .Some(move v)
             .None => read_opt_env("AW2_LOG_DIR")
         }
+        child_env: std.sys.Env.var("PORT_CHILD_ENV")
+        child_win_dir: read_opt_env("PORT_CHILD_WIN_DIR")
+        child_exit_file: read_opt_env("PORT_CHILD_EXIT_FILE")
+        child_depth: match read_opt_env("PORT_CHILD_DEPTH") {
+            .Some(v) => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                match parsed {
+                    .Some(n) => .Some(if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() })
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
     }
+}
+
+priv fn hex_val_byte(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn child_env_rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() { return .None }
+    .Some(
+        buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+/// Decode a hex-encoded `PORT_CHILD_ENV` payload (`u32_le count`, followed by
+/// `count` `(u32_le klen, k_utf8, u32_le vlen, v_utf8)` entries).
+pub fn decode_child_env_hex(encoded: str) -> Option<Vec<(str, str)>> {
+    let n = encoded.len()
+    if (n & 1u64) != 0u64 || n < 8u64 { return .None }
+    let blen = n / 2u64
+    let raw: Vec<u8> = Vec.with_capacity(blen)
+    for i in 0u64..blen {
+        let .Some(hi) = hex_val_byte(encoded.byte(i * 2u64)) else { return .None }
+        let .Some(lo) = hex_val_byte(encoded.byte(i * 2u64 + 1u64)) else { return .None }
+        raw.push(((hi.to_u32() << 4u32) | lo.to_u32()).to_u8())
+    }
+    let slice = raw.view_of()
+    let .Some(cnt) = child_env_rd_u32_le(slice, 0u64) else { return .None }
+    if cnt > 4096u32 { return .None }
+    let off: u64 = 4u64
+    let out: Vec<(str, str)> = Vec.with_capacity(cnt.to_u64())
+    for _ in 0u32..cnt {
+        let .Some(kl_u) = child_env_rd_u32_le(slice, off) else { return .None }
+        off += 4u64
+        let kl = kl_u.to_u64()
+        if kl > blen || off + kl > blen { return .None }
+        let .Ok(k) = try std.text.from_utf8_slice(slice[off..(off + kl)]) else { return .None }
+        off += kl
+        let .Some(vl_u) = child_env_rd_u32_le(slice, off) else { return .None }
+        off += 4u64
+        let vl = vl_u.to_u64()
+        if vl > blen || off + vl > blen { return .None }
+        let .Ok(v) = try std.text.from_utf8_slice(slice[off..(off + vl)]) else { return .None }
+        off += vl
+        out.push((move k, move v))
+    }
+    if off != blen { return .None }
+    .Some(move out)
 }
 
 /// Return the bundle resources root for `bundle_contents`:

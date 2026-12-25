@@ -115,6 +115,40 @@ priv fn normalize_self_process_handle(nt: win32_ntdll.NtdllState, h: u64) -> u64
     if win32_ntdll.is_current_process_handle(nt, h) { CURRENT_PROCESS_HANDLE } else { h }
 }
 
+/// Allocate a `K32_EXT_HANDLE_TAG` `ChildProcess` handle backed by `info`.
+/// Returns `.None` when `state` is destroyed or the extended handle table is full.
+pub fn Kernel32State.alloc_child_process_handle(
+    mut state: Kernel32State,
+    info: ChildProcessInfo,
+    inherit: bool,
+) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let .Ok(raw) = try state.k32_handles.insert_with_flags(.Process, flags, .ChildProcess(info)) else {
+        return .None
+    }
+    .Some(tag_k32_ext_handle(raw))
+}
+
+/// Allocate a `K32_EXT_HANDLE_TAG` `ChildThread` handle backed by `info`.
+/// Returns `.None` when `state` is destroyed or the extended handle table is full.
+pub fn Kernel32State.alloc_child_thread_handle(
+    mut state: Kernel32State,
+    info: ChildProcessInfo,
+    inherit: bool,
+) -> Option<u64> {
+    if state.destroyed {
+        return .None
+    }
+    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let .Ok(raw) = try state.k32_handles.insert_with_flags(.Thread, flags, .ChildThread(info)) else {
+        return .None
+    }
+    .Some(tag_k32_ext_handle(raw))
+}
+
 // ---------------------------------------------------------------------------
 // Command line (lazily cached in guest memory, freed by `Kernel32State.destroy`)
 // ---------------------------------------------------------------------------

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 24 async Windows PE `CreateProcess{A,W}` support
+/// in `port-runner` (CLI flags, command-line parsing, hex env decoding, W45 VA
+/// constants, exit-code file I/O, path/PE resolution, and child handle lifecycle).
+namespace port_runner
+
+priv fn w24_make_minimal_pe32plus() -> Vec<u8> {
+    let b = Vec.zeroed_u8(256u64)
+    b[0u64] = 'M'
+    b[1u64] = 'Z'
+    b[0x3Cu64] = 0x80u8
+    b[0x80u64] = 'P'
+    b[0x81u64] = 'E'
+    b[0x84u64] = 0x64u8
+    b[0x85u64] = 0x86u8
+    b[0x98u64] = 0x0Bu8
+    b[0x99u64] = 0x02u8
+    move b
+}
+
+test "w24_cp_pure_cli_cmdline_env_and_va_constants" {
+    // 1. CLI child flags round-trip without altering `--` guest args.
+    let .Ok(.Run(cfg)) = try parse_args([
+        "--pe", "/tmp/a.exe",
+        "--guest-cmdline", "self child_marker \"two words\"",
+        "--guest-exe-win", "C:\\Game\\ucrt_child.exe",
+        "--cwd", "C:\\Game\\Sub",
+        "--exit-code-file", "/tmp/exit.bin",
+        "--child-depth", "3",
+        "--", "ignored",
+    ]) else {
+        assert false
+        return
+    }
+    assert cfg.guest_cmdline == .Some("self child_marker \"two words\"")
+    assert cfg.guest_exe_win == .Some("C:\\Game\\ucrt_child.exe")
+    assert cfg.cwd_win == .Some("C:\\Game\\Sub")
+    assert cfg.exit_code_file == .Some("/tmp/exit.bin")
+    assert cfg.child_depth == .Some(3u32)
+
+    // 2. Microsoft CRT argv[0] (literal backslash before quote) + argv[1..] rules.
+    let a1 = parse_win32_cmdline_runner("self child_marker \"two words\"")
+    assert a1 == ["self", "child_marker", "two words"]
+    let a2 = parse_win32_cmdline_runner("\"C:\\My Dir\\child.exe\" a\\\"b c\\\\ \"d\"\"e\"")
+    assert a2 == ["C:\\My Dir\\child.exe", "a\"b", "c\\\\", "d\"e"]
+
+    // 3. Unquoted command-line progressive prefix extraction and POSIX detection.
+    let pfx = extract_unquoted_cmdline_prefixes("C:\\My Dir\\child arg1")
+    assert pfx == ["C:\\My", "C:\\My Dir\\child", "C:\\My Dir\\child arg1"]
+    assert extract_unquoted_cmdline_prefixes("\"C:\\My Dir\\child\" arg1") == ["C:\\My Dir\\child"]
+    assert is_posix_native_target("/usr/bin/true")
+    assert !is_posix_native_target("/tmp/tool.exe")
+    assert !is_posix_native_target("C:\\Game\\tool.exe")
+
+    // 4. Hex env decode rejects odd/short/corrupt payloads.
+    assert decode_child_env_hex("00000000") == .Some([])
+    assert decode_child_env_hex("000000").is_none()
+    assert decode_child_env_hex("0000000").is_none()
+    assert decode_child_env_hex("zzzzzzzz").is_none()
+
+    // 5. Waitpid status decode & UCRT spawn table coverage.
+    assert decode_waitpid_status_u32(42i32 << 8i32) == 42u32
+    assert decode_waitpid_status_u32(9i32) == 137u32
+    assert ucrt_spawn_spec_for_id(368u64) is .Some((false, false, true, false, true)) // _wspawnve
+    assert ucrt_spawn_spec_for_id(295u64) is .Some((false, false, false, true, false)) // _spawnvp
+    assert ucrt_spawn_spec_for_id(82u64).is_none() // _cwait
+    assert ucrt_win32_to_errno(CP_ERR_FILE_NOT_FOUND) == 2i32
+    assert ucrt_win32_to_errno(CP_ERR_INVALID_NAME) == 2i32
+    assert ucrt_win32_to_errno(CP_ERR_BAD_EXE_FORMAT) == 8i32
+
+    // 6. Exact W45 wkernel dispatch VAs for GetProcessId / GetProcessIdOfThread / QueryFullProcessImageNameW.
+    assert resolve_dispatch_va(W45_GET_PROCESS_ID_VA) == .Some(.WShard(WSHARD_KERNEL, W45_GET_PROCESS_ID_VA))
+    assert resolve_dispatch_va(W45_GET_PROCESS_ID_OF_THREAD_VA) == .Some(.WShard(WSHARD_KERNEL, W45_GET_PROCESS_ID_OF_THREAD_VA))
+    assert resolve_dispatch_va(W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA) == .Some(.WShard(WSHARD_KERNEL, W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA))
+}
+
+test "w24_cp_pure_exit_file_and_pe_resolution" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w24-cp-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let root = (try std.sys.Fs.resolve(tmp.path())).ok() ?? tmp.path()
+        let drive_c = std.path.join(root, "drive_c")
+        let game_dir = std.path.join(root, "game")
+        let sub_dir = std.path.join(game_dir, "sub")
+        std.sys.Fs.make_dir_all(drive_c)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+
+        // Exit-code file atomic round-trip + full 32-bit fidelity + empty/bad magic rejection.
+        let ef = std.path.join(root, "exit.bin")
+        assert read_child_exit_code_file(ef).is_none()
+        std.sys.Fs.write(ef, Vec.zeroed_u8(4u64))?
+        assert read_child_exit_code_file(ef).is_none()
+        write_child_exit_code_file(ef, 0x1234_5678u32)
+        assert read_child_exit_code_file(ef) == .Some(0x1234_5678u32)
+        write_child_exit_code_file(ef, 0xCAFE_BABEu32)
+        assert read_child_exit_code_file(ef) == .Some(0xCAFE_BABEu32)
+
+        // Minimal valid PE32+ and a non-PE text file.
+        let child_exe = std.path.join(game_dir, "child.exe")
+        std.sys.Fs.write(child_exe, w24_make_minimal_pe32plus())?
+        let not_pe = std.path.join(game_dir, "note.txt")
+        std.sys.Fs.write(not_pe, std.bytes.of_str("hello world"))?
+        assert is_pe32plus_file(child_exe) == .Ok(())
+        assert is_pe32plus_file(not_pe) == .Err(CP_ERR_BAD_EXE_FORMAT)
+
+        let ctx = ChildSpawnContext {
+            has_app: false
+            for_ucrt: false
+            search_path: true
+            drive_c: drive_c.clone()
+            game_dir: game_dir.clone()
+            win_dir: "C:\\Game"
+            cwd_win: "C:\\Game"
+            parent_exe_win: "C:\\Game\\parent.exe"
+            mounts: [("C:\\", drive_c.clone()), ("C:\\Game", game_dir.clone())]
+            extra_mount_specs: []
+            parent_env: []
+            child_depth: 0u32
+            mode_flags: 0u32
+            timeout_secs: 0u32
+            stdin_fd: -1i32
+            stdout_fd: -1i32
+            stderr_fd: -1i32
+            stdio_err: .None
+        }
+        let .Some((vfs, canon_roots)) = build_spawn_vfs(ctx) else { assert false; return }
+        let empty_env: [(str, str); 0] = []
+        let .Ok((hp, wp)) = resolve_pe_candidate_win(vfs, canon_roots.view_of(), ctx, "", "child --ok", empty_env) else {
+            assert false
+            return
+        }
+        assert hp == ((try std.sys.Fs.resolve(child_exe)).ok() ?? child_exe)
+        assert port_manifest.to_ascii_lower(wp) == "c:\\game\\child.exe"
+
+        assert resolve_pe_candidate_win(vfs, canon_roots.view_of(), ctx, "", "note.txt", empty_env) == .Err(CP_ERR_BAD_EXE_FORMAT)
+        assert resolve_pe_candidate_win(vfs, canon_roots.view_of(), ctx, "", "missing", empty_env) == .Err(CP_ERR_FILE_NOT_FOUND)
+        assert resolve_cwd_win(vfs, canon_roots.view_of(), ctx, .Some("C:\\Game\\sub")).is_ok()
+        assert resolve_cwd_win(vfs, canon_roots.view_of(), ctx, .Some("C:\\Game\\nope")) == .Err(CP_ERR_DIRECTORY)
+    }
+}
+
+test "w24_cp_lifecycle_handles_waits_terminate_open_and_depth" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w24-life-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            detach_all_child_procs(h)
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let page = port_guest_mem.vm_alloc(0u64, 0x1000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x1000u64)).is_ok() }
+
+        // Insert a synthetic suspended child process entry (no host OS process spawned).
+        let (hid, pid, tid) = with_meta(h) { mut m =>
+            let ids = alloc_child_ids_locked(mut m, 0i32)
+            m.child_proc_by_pid.insert(ids.1, ids.0)
+            m.child_procs.insert(ids.0, ChildProcEntry {
+                host_handle_id: ids.0
+                pid: ids.1
+                tid: ids.2
+                os_pid: 0i32
+                exe_win: "C:\\Game\\kid.exe"
+                exit_file: ""
+                suspended: true
+                suspend_count: 1u32
+                exited: false
+                reaped: false
+                exit_code: STILL_ACTIVE_U32
+                refcount: 2u32
+                pending: .None
+            })
+            ids
+        }
+        let ci = win32_kernel32.ChildProcessInfo { pid, tid, host_handle_id: hid }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { assert false; return }
+        let .Some(hp) = k32.alloc_child_process_handle(ci, false) else { assert false; return }
+        let .Some(ht) = k32.alloc_child_thread_handle(ci, false) else { assert false; return }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+
+        provide { RunnerEventSignaler(share_runner_handle(h)) } {
+            // GetProcessId / GetProcessIdOfThread via wshard intercept.
+            assert try_dispatch_child_proc_wshard(h, WSHARD_KERNEL, W45_GET_PROCESS_ID_VA, hp, 0u64, 0u64, 0u64) is .Some(.Continue { rax: r }) && r == pid.to_u64()
+            assert try_dispatch_child_proc_wshard(h, WSHARD_KERNEL, W45_GET_PROCESS_ID_OF_THREAD_VA, ht, 0u64, 0u64, 0u64) is .Some(.Continue { rax: r2 }) && r2 == pid.to_u64()
+
+            // Suspended: STILL_ACTIVE, WAIT_TIMEOUT, SuspendThread increments count.
+            assert get_child_exit_code_runner(h, hp, page, true) == .Some(1u32)
+            assert port_guest_mem.GuestMemSys.rd_u32(page) == STILL_ACTIVE_U32
+            assert wait_single_unlocked(h, hp, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
+            assert suspend_child_thread_runner(h, ht) == .Some(1u32)
+
+            // OpenProcess opens a second handle to the same live child PID.
+            let .Some(hp2) = open_child_process_by_pid(h, pid, false) else { assert false; return }
+            assert hp2 != 0u64 && hp2 != hp
+
+            // TerminateProcess sets exact 32-bit exit code and wakes waits.
+            assert terminate_child_process_runner(h, hp, 0xCAFE_BABEu32) == .Some(1u32)
+            assert wait_single_unlocked(h, hp, 0u32, 0u32) == .Done(0u32)
+            assert wait_single_unlocked(h, hp2, 0u32, 0u32) == .Done(0u32)
+            assert get_child_exit_code_runner(h, hp2, page, true) == .Some(1u32)
+            assert port_guest_mem.GuestMemSys.rd_u32(page) == 0xCAFE_BABEu32
+            assert get_child_exit_code_runner(h, ht, page, false) == .Some(1u32)
+            assert port_guest_mem.GuestMemSys.rd_u32(page) == 0xCAFE_BABEu32
+
+            // WaitForMultipleObjects WaitAll on [hp, ht] returns 0; duplicate fails.
+            port_guest_mem.GuestMemSys.wr_u64(page + 16u64, hp)
+            port_guest_mem.GuestMemSys.wr_u64(page + 24u64, ht)
+            assert wait_multiple_unlocked(h, 2u32, page + 16u64, 1u32, 0u32, 0u32) == .Done(0u32)
+            port_guest_mem.GuestMemSys.wr_u64(page + 24u64, hp)
+            assert wait_multiple_unlocked(h, 2u32, page + 16u64, 1u32, 0u32, 0u32) == .Done(WAIT_FAILED_U32)
+
+            // Refcounting removes entry only once all 3 handles close.
+            assert close_child_handle_runner(h, hp) == .Some(1u32)
+            assert close_child_handle_runner(h, hp2) == .Some(1u32)
+            assert (with_meta(h) { mut m => m.child_procs.contains(hid) })
+            assert close_child_handle_runner(h, ht) == .Some(1u32)
+            assert !(with_meta(h) { mut m => m.child_procs.contains(hid) })
+            assert open_child_process_by_pid(h, pid, false).is_none()
+
+            // Depth limit rejection at depth >= 8.
+            let .Some(ctx) = snapshot_child_spawn_ctx(h, true, false, false, false, false, 0u64, 0u64, 0u64) else { assert false; return }
+            ctx.child_depth = CP_MAX_CHILD_DEPTH
+            let req = win32_kernel32.ProcessSpawnRequest {
+                exe_win: "C:\\Game\\kid.exe"
+                cmdline: "kid.exe"
+                cwd: .None
+                flags: 0u32
+                inherit_handles: false
+                env_block: .None
+            }
+            assert execute_child_spawn_req(h, mut ctx, req, 2u32) == .Err(win32_kernel32.Win32Err { code: CP_ERR_TOO_MANY_POSTS })
+        }
+    }
+}

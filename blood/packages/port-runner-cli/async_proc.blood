@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// macOS-only asynchronous Windows PE child-process spawner helpers backed by
+/// `native/cli_proc.c` (`posix_spawn` + `waitpid(WNOHANG)` + `kill(SIGKILL)` +
+/// `_NSGetExecutablePath`). Keeps `port-runner` and `port-ios-host` strictly
+/// free of `.Process` and POSIX process-spawning symbols.
+namespace port_runner_cli
+
+priv const PROC_SUBOP_SPAWN_PE_ASYNC: u64 = 0x10u64
+priv const PROC_SUBOP_POLL_CHILD: u64 = 0x11u64
+priv const PROC_SUBOP_KILL_CHILD: u64 = 0x12u64
+priv const PROC_SUBOP_DETACH_CHILD: u64 = 0x13u64
+
+priv const MAX_ASYNC_SPAWN_REQ_BYTES: u64 = 1024u64 << 10
+priv const MAX_CHILD_DEPTH: u32 = 8u32
+priv const MAX_SPAWN_MOUNTS: u32 = 256u32
+
+priv const MODE_FLAG_JIT: u32 = 1u32 << 0u32
+priv const MODE_FLAG_AOT_ONLY: u32 = 1u32 << 1u32
+priv const MODE_FLAG_AOT: u32 = 1u32 << 2u32
+priv const MODE_FLAG_WINDOWED: u32 = 1u32 << 3u32
+priv const MODE_FLAG_HAS_TIMEOUT: u32 = 1u32 << 4u32
+priv const MODE_FLAG_FAIL_UNIMPL: u32 = 1u32 << 6u32
+priv const MODE_FLAG_HAS_FAIL_UNIMPL: u32 = 1u32 << 7u32
+priv const MODE_FLAG_VERBOSE: u32 = 1u32 << 8u32
+
+priv const WIN32_ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+priv const WIN32_ERR_GEN_FAILURE: u32 = 31u32
+priv const WIN32_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const WIN32_ERR_DIRECTORY: u32 = 267u32
+priv const WIN32_ERR_TOO_MANY_POSTS: u32 = 298u32
+
+priv shareable extern service CliProcFfi {
+    fn self_exe_path(@ptr mut buf: [u8], cap: u32, mut out_len: u32) -> i32 = "aspf_cli_self_exe_path"
+    fn create_exit_file(@ptr mut buf: [u8], cap: u32, mut out_len: u32) -> i32 = "aspf_cli_create_exit_file"
+    fn spawn_argv(
+        @ptr exe: [u8],
+        exe_len: u32,
+        @ptr packed_argv: [u8],
+        argv_len: u32,
+        @ptr packed_envp: [u8],
+        envp_len: u32,
+        @ptr cwd: [u8],
+        cwd_len: u32,
+        stdin_fd: i32,
+        stdout_fd: i32,
+        stderr_fd: i32,
+        mut out_pid: i32,
+    ) -> i32 = "aspf_cli_spawn_argv"
+    fn poll_child(pid: i32, mut out_status: i32) -> i32 = "aspf_cli_poll_child"
+    fn kill_child(pid: i32) -> i32 = "aspf_cli_kill_child"
+    fn detach_child(pid: i32, @ptr cleanup_path: [u8], cleanup_len: u32) -> i32 = "aspf_cli_detach_child"
+    fn reap_detached() = "aspf_cli_reap_detached"
+}
+
+priv fn posix_errno_to_win32(err: i32) -> (u32, i32) {
+    match err {
+        2i32 => (WIN32_ERR_FILE_NOT_FOUND, port_wave_abi.WAVE_HOST_NOT_FOUND)
+        1i32 | 13i32 => (WIN32_ERR_ACCESS_DENIED, port_wave_abi.WAVE_HOST_ACCESS_DENIED)
+        12i32 | 35i32 => (WIN32_ERR_NOT_ENOUGH_MEMORY, port_wave_abi.WAVE_HOST_UNAVAILABLE)
+        20i32 => (WIN32_ERR_DIRECTORY, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        22i32 | 36i32 | 63i32 | 7i32 => (WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        8i32 => (WIN32_ERR_BAD_EXE_FORMAT, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+        78i32 => (WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+        _ => (WIN32_ERR_GEN_FAILURE, port_wave_abi.WAVE_HOST_UNAVAILABLE)
+    }
+}
+
+priv fn pack_strv(items: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    for s in items {
+        let raw = std.bytes.of_str(s)
+        b.push_u32_le(raw.len().to_u32())
+        b.push_bytes(raw.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn encode_guest_env_hex(pairs: [(str, str)]) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(pairs.len().to_u32())
+    for p in pairs {
+        let kb = std.bytes.of_str(p.0)
+        let vb = std.bytes.of_str(p.1)
+        raw.push_u32_le(kb.len().to_u32())
+        raw.push_bytes(kb.view_of())
+        raw.push_u32_le(vb.len().to_u32())
+        raw.push_bytes(vb.view_of())
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let hex = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let v = bytes[i]
+        hex.push_byte(hex_nibble(((v.to_u32() >> 4u32) & 0xFu32).to_u8()))
+        hex.push_byte(hex_nibble(v & 0xFu8))
+    }
+    (try hex.to_str()).ok() ?? "00000000"
+}
+
+priv fn is_allowed_host_env_key(key: str) -> bool {
+    match key {
+        "HOME"
+        | "TMPDIR"
+        | "USER"
+        | "LOGNAME"
+        | "PATH"
+        | "LANG"
+        | "LC_ALL"
+        | "LC_CTYPE"
+        | "TRANSLATOR_HOME"
+        | "AW2_DRIVE_C"
+        | "PORT_AOT_DIR"
+        | "AW2_DLL_AOT_DIR"
+        | "PORT_AOT_FALLBACK_DIR"
+        | "PORT_AOT"
+        | "PORT_AOT_ONLY"
+        | "PORT_AOT_SKIP"
+        | "PORT_AOT_NO_LINK"
+        | "PORT_AOT_LSE2"
+        | "PORT_JIT"
+        | "PORT_JIT_LSE2"
+        | "PORT_FAST_THUNKS"
+        | "PORT_INTERP_LOOPS"
+        | "PORT_INTERP_ARM64"
+        | "PORT_INTERP_HW_TSO"
+        | "PORT_SHADER_CACHE"
+        | "AW2_SHADER_CACHE"
+        | "PORT_SHADER_CACHE_FALLBACK"
+        | "PORT_SHADER_BACKEND"
+        | "AW2_SHADER_BACKEND"
+        | "PORT_SHADER_TARGET"
+        | "PORT_SHADER_BUILD"
+        | "PORT_SHADER_CACHE_JOBS"
+        | "PORT_SHADER_CACHE_SYNC"
+        | "PORT_SHADER_CACHE_ASYNC_FLUSH_MS"
+        | "PORT_PSO_CACHE"
+        | "PORT_PSO_CACHE_FALLBACK"
+        | "PORT_AUDIO"
+        | "PORT_NET_OFFLINE"
+        | "PORT_BUILTIN_OVERRIDES"
+        | "PORT_REPO_ROOT"
+        | "PORT_FAIL_ON_UNIMPL_OP"
+        | "PORT_NUM_CPUS"
+        | "PORT_CPU_MODE"
+        | "PORT_CPU_MAX_CORES"
+        | "PORT_V8_JITLESS"
+        | "AW2_V8_JITLESS"
+        | "PORT_NO_BASE_RETRY"
+        | "PORT_MODE"
+        | "PORT_VULKAN_BACKEND"
+        | "PORT_VULKAN_DYLIB"
+        | "MOLTENVK_DYLIB"
+        | "PORT_MOLTENVK_DYLIB"
+        | "VULKAN_SDK"
+        | "PORT_D3D11"
+        | "PORT_DXR"
+        | "PORT_GL_PROGRAMMABLE"
+        | "PORT_UPSCALER"
+        | "PORT_METALFX"
+        | "PORT_METALFX_TEMPORAL"
+        | "PORT_NVAPI" => true
+        _ => false
+    }
+}
+
+priv fn build_sanitized_child_envp(
+    encoded_guest_env: str,
+    win_dir: str,
+    windowed: bool,
+) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let raw_vars = std.sys.Env.vars_bytes()
+    for i in 0u64..raw_vars.len() {
+        let .Ok(k) = try std.text.from_utf8_slice(raw_vars[i].key.view_of()) else { continue }
+        if !is_allowed_host_env_key(k) { continue }
+        if k.starts_with("DYLD_") { continue }
+        let .Ok(v) = try std.text.from_utf8_slice(raw_vars[i].value.view_of()) else { continue }
+        if contains_nul(std.bytes.of_str(v).view_of()) { continue }
+        out.push("$k=$v")
+    }
+    out.push("PORT_CHILD_PROCESS=1")
+    out.push("PORT_CHILD_ENV=$encoded_guest_env")
+    if !win_dir.is_empty() && !has_unsafe_path_bytes(win_dir) {
+        out.push("PORT_CHILD_WIN_DIR=$win_dir")
+    }
+    out.push(if windowed { "PORT_HEADLESS=0" } else { "PORT_HEADLESS=1" })
+    move out
+}
+
+priv fn query_self_exe() -> Result<str, i32> needs { CliProcFfi } {
+    let buf = Vec.zeroed_u8(4096u64)
+    let out_len: u32 = 0u32
+    let rc = CliProcFfi.self_exe_path(mut buf.items.slice_mut(0u64, 4096u64), 4096u32, mut out_len)
+    if rc != 0i32 { return .Err(rc) }
+    let n = out_len.to_u64()
+    if n == 0u64 || n > 4096u64 { return .Err(22i32) }
+    match (try std.text.from_utf8_slice(buf.view_of()[0u64..n])) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(22i32)
+    }
+}
+
+priv fn create_unique_exit_file() -> Result<str, i32> needs { CliProcFfi } {
+    let buf = Vec.zeroed_u8(4096u64)
+    let out_len: u32 = 0u32
+    let rc = CliProcFfi.create_exit_file(mut buf.items.slice_mut(0u64, 4096u64), 4096u32, mut out_len)
+    if rc != 0i32 { return .Err(rc) }
+    let n = out_len.to_u64()
+    if n == 0u64 || n > 4096u64 { return .Err(22i32) }
+    match (try std.text.from_utf8_slice(buf.view_of()[0u64..n])) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(22i32)
+    }
+}
+
+priv fn write_raw_bytes(ptr: u64, cap: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() > cap { return false }
+    if data.is_empty() { return true }
+    if ptr == 0u64 { return false }
+    for i in 0u64..data.len() {
+        port_guest_mem.GuestMemSys.wr_u8(ptr + i, data[i])
+    }
+    true
+}
+
+priv fn rd_i32_le(buf: [u8], mut off: u64) -> Option<i32> {
+    let .Some(u) = rd_u32_le(buf, off) else { return .None }
+    off += 4u64
+    .Some(u.cast_signed())
+}
+
+priv fn rd_u32_le_adv(buf: [u8], mut off: u64) -> Option<u32> {
+    let .Some(u) = rd_u32_le(buf, off) else { return .None }
+    off += 4u64
+    .Some(u)
+}
+
+priv fn handle_spawn_pe_async(
+    ctx: u64,
+    req: port_wave_abi.WaveHostReq,
+    rep_ptr: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys, CliProcFfi } {
+    let in_len = req.in_len.to_u64()
+    if in_len == 0u64 || in_len > MAX_ASYNC_SPAWN_REQ_BYTES || req.in_ptr == 0u64 {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(buf_vec) = read_raw_bytes(req.in_ptr, in_len) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let buf = buf_vec.view_of()
+    let off: u64 = 0u64
+    let .Some(exe_host_path) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(exe_win_path) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(raw_cmdline) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(cwd_host_path) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(cwd_win_path) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(drive_c) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(game_dir) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(win_dir) = rd_lp_utf8(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(_creation_flags) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(child_depth) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(mode_flags) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(timeout_secs) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(stdin_fd) = rd_i32_le(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(stdout_fd) = rd_i32_le(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(stderr_fd) = rd_i32_le(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let .Some(mount_cnt) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    if mount_cnt > MAX_SPAWN_MOUNTS {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let mounts: Vec<str> = Vec.with_capacity(mount_cnt.to_u64())
+    for _ in 0u32..mount_cnt {
+        let .Some(ms) = rd_lp_utf8(buf, mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if has_unsafe_path_bytes(ms) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        mounts.push(move ms)
+    }
+    let .Some(env_cnt) = rd_u32_le_adv(buf, mut off) else {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    if env_cnt > MAX_SPAWN_ENV_PAIRS {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let env_pairs: Vec<(str, str)> = Vec.with_capacity(env_cnt.to_u64())
+    for _ in 0u32..env_cnt {
+        let .Some(k) = rd_lp_utf8(buf, mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let .Some(v) = rd_lp_utf8(buf, mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if k.is_empty() || contains_nul(std.bytes.of_str(k).view_of()) || contains_nul(std.bytes.of_str(v).view_of()) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        env_pairs.push((move k, move v))
+    }
+
+    if child_depth > MAX_CHILD_DEPTH {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_TOO_MANY_POSTS, port_wave_abi.WAVE_HOST_ACCESS_DENIED)
+    }
+    if exe_host_path.is_empty()
+        || !exe_host_path.starts_with("/")
+        || has_unsafe_path_bytes(exe_host_path)
+        || drive_c.is_empty()
+        || has_unsafe_path_bytes(drive_c)
+        || has_unsafe_path_bytes(game_dir)
+        || has_unsafe_path_bytes(cwd_host_path)
+        || has_unsafe_path_bytes(cwd_win_path)
+        || has_unsafe_path_bytes(exe_win_path)
+        || contains_nul(std.bytes.of_str(raw_cmdline).view_of())
+    {
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let self_exe = match query_self_exe() {
+        .Ok(p) => move p
+        .Err(e) => {
+            let (werr, rc) = posix_errno_to_win32(e)
+            return fail_spawn_rep(rep_ptr, werr, rc)
+        }
+    }
+    let exit_file = match create_unique_exit_file() {
+        .Ok(p) => move p
+        .Err(e) => {
+            let (werr, rc) = posix_errno_to_win32(e)
+            return fail_spawn_rep(rep_ptr, werr, rc)
+        }
+    }
+    let exit_file_bytes = std.bytes.of_str(exit_file)
+    if exit_file_bytes.len() > req.out_cap.to_u64() {
+        let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INSUFFICIENT_BUFFER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+
+    let windowed = (mode_flags & MODE_FLAG_WINDOWED) != 0u32
+    let argv: Vec<str> = [
+        self_exe.clone(),
+        "--pe",
+        exe_host_path.clone(),
+        "--drive-c",
+        drive_c.clone(),
+    ]
+    if !game_dir.is_empty() {
+        argv.push("--game-dir")
+        argv.push(game_dir.clone())
+    }
+    for ms in mounts {
+        argv.push("--mount")
+        argv.push(ms.clone())
+    }
+    argv.push("--guest-cmdline")
+    argv.push(raw_cmdline.clone())
+    if !exe_win_path.is_empty() {
+        argv.push("--guest-exe-win")
+        argv.push(exe_win_path.clone())
+    }
+    if !cwd_win_path.is_empty() {
+        argv.push("--cwd")
+        argv.push(cwd_win_path.clone())
+    }
+    argv.push("--exit-code-file")
+    argv.push(exit_file.clone())
+    argv.push("--child-depth")
+    argv.push("$child_depth")
+    if (mode_flags & MODE_FLAG_AOT_ONLY) != 0u32 {
+        argv.push("--aot-only")
+    } else if (mode_flags & MODE_FLAG_JIT) != 0u32 {
+        argv.push("--jit")
+    } else {
+        argv.push("--no-jit")
+    }
+    if (mode_flags & MODE_FLAG_AOT) == 0u32 {
+        argv.push("--no-aot")
+    }
+    argv.push(if windowed { "--window" } else { "--headless" })
+    if (mode_flags & MODE_FLAG_HAS_TIMEOUT) != 0u32 && timeout_secs > 0u32 {
+        argv.push("--timeout-secs")
+        argv.push("$timeout_secs")
+    }
+    if (mode_flags & MODE_FLAG_HAS_FAIL_UNIMPL) != 0u32 {
+        argv.push(if (mode_flags & MODE_FLAG_FAIL_UNIMPL) != 0u32 {
+            "--fail-on-unimpl-op"
+        } else {
+            "--no-fail-on-unimpl-op"
+        })
+    }
+    if (mode_flags & MODE_FLAG_VERBOSE) != 0u32 {
+        argv.push("--verbose")
+    }
+
+    let encoded_env = encode_guest_env_hex(env_pairs.view_of())
+    let envp = build_sanitized_child_envp(encoded_env, win_dir, windowed)
+    let packed_argv = pack_strv(argv.view_of())
+    let packed_envp = pack_strv(envp.view_of())
+    let self_bytes = std.bytes.of_str(self_exe)
+    let cwd_bytes = std.bytes.of_str(cwd_host_path)
+    let child_pid: i32 = 0i32
+    let spawn_err = CliProcFfi.spawn_argv(
+        self_bytes.view_of(),
+        self_bytes.len().to_u32(),
+        packed_argv.view_of(),
+        packed_argv.len().to_u32(),
+        packed_envp.view_of(),
+        packed_envp.len().to_u32(),
+        cwd_bytes.view_of(),
+        cwd_bytes.len().to_u32(),
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
+        mut child_pid,
+    )
+    if spawn_err != 0i32 || child_pid <= 0i32 {
+        let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+        let (werr, rc) = posix_errno_to_win32(spawn_err)
+        return fail_spawn_rep(rep_ptr, werr, rc)
+    }
+    if !write_raw_bytes(req.out_ptr, req.out_cap.to_u64(), exit_file_bytes.view_of()) {
+        let _ = CliProcFfi.kill_child(child_pid)
+        let _ = (try std.sys.Fs.remove(exit_file)).is_ok()
+        return fail_spawn_rep(rep_ptr, WIN32_ERR_INSUFFICIENT_BUFFER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+    }
+    let hid = alloc_spawn_handle_id(ctx)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    rep.r0 = hid
+    rep.r2 = child_pid.cast_unsigned().to_u64()
+    rep.out_len = exit_file_bytes.len().to_u32()
+    let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn handle_async_process_subop(
+    ctx: u64,
+    req: port_wave_abi.WaveHostReq,
+    rep_ptr: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys, CliProcFfi } {
+    match req.subop {
+        PROC_SUBOP_SPAWN_PE_ASYNC => handle_spawn_pe_async(ctx, req, rep_ptr)
+        PROC_SUBOP_POLL_CHILD => {
+            let pid = (req.a0 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let status: i32 = 0i32
+            let st = CliProcFfi.poll_child(pid, mut status)
+            let rep = port_wave_abi.WaveHostRep.zero()
+            rep.r0 = st.cast_unsigned().to_u64()
+            rep.r1 = status.cast_unsigned().to_u64()
+            let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        PROC_SUBOP_KILL_CHILD => {
+            let pid = (req.a0 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let err = CliProcFfi.kill_child(pid)
+            if err != 0i32 {
+                let (werr, rc) = posix_errno_to_win32(err)
+                return fail_spawn_rep(rep_ptr, werr, rc)
+            }
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        PROC_SUBOP_DETACH_CHILD => {
+            let pid = (req.a0 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let in_len = req.in_len.to_u64()
+            let cbytes: Vec<u8> = if in_len > 0u64 && in_len <= 4096u64 && req.in_ptr != 0u64 {
+                read_raw_bytes(req.in_ptr, in_len) ?? []
+            } else {
+                []
+            }
+            let _ = CliProcFfi.detach_child(pid, cbytes.view_of(), cbytes.len().to_u32())
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => fail_spawn_rep(rep_ptr, WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+    }
+}
