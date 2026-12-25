@@ -1,0 +1,344 @@
+/// Jump-table target resolution and validation for offline AOT CFG closure (`x86_aot_cache`).
+///
+/// Split out of `jumptable.blood` to keep `jumptable.blood` under the per-file size budget.
+/// All functions live in `namespace x86_aot_cache` and stay `priv` to this package.
+namespace x86_aot_cache
+
+/// Maximum consecutive zero RVA32 holes skipped inside an intra-`.pdata` soft-bounded or
+/// unbounded `__ImageBase`-relative 32-bit jump table (e.g. `__assume(0)` switch gaps).
+priv const MAX_JT_ZERO_HOLES: u64 = 16u64
+
+priv fn read_ro_slice(data: [u8], ro_spans: [CodeSpan], rva: u64, len: u64) -> Option<u64> {
+    if len == 0u64 {
+        return .None
+    }
+    let .Some(si) = find_span_idx(ro_spans, rva) else { return .None }
+    let sp = ro_spans[si]
+    if len > sp.rva_end - rva {
+        return .None
+    }
+    let off = sp.data_off + (rva - sp.rva_start)
+    if off > data.len() || len > data.len() - off {
+        return .None
+    }
+    .Some(off)
+}
+
+priv fn is_valid_jt_target(data: [u8], exec_spans: [CodeSpan], mod_base: u64, rva: u64) -> bool {
+    let .Some(si) = find_span_idx(exec_spans, rva) else { return false }
+    let sp = exec_spans[si]
+    let off = sp.data_off + (rva - sp.rva_start)
+    let span_end = sp.data_off + (sp.rva_end - sp.rva_start)
+    if off >= span_end || span_end > data.len() {
+        return false
+    }
+    let avail = std.num.min(span_end - off, 15u64)
+    if avail == 0u64 {
+        return false
+    }
+    let b0 = data[off]
+    if b0 == 0xCCu8 {
+        return false
+    }
+    if b0 == 0x00u8 && avail >= 2u64 && data[off + 1u64] == 0x00u8 {
+        return false
+    }
+    let .Ok(ip) = try port_bytes.checked_add_u64(mod_base, rva) else {
+        return false
+    }
+    match move x86_decode_ext.decode_ir(data[off..(off + avail)], ip) {
+        .Ok(ins) => ins.len > 0u8 && ins.len.to_u64() <= avail && ins.mnemonic != .Invalid && ins.mnemonic != .Int3
+        .Err(_) => false
+    }
+}
+
+priv fn resolve_ptr_va_to_rva(va: u64, mod_base: u64, pref_base: u64, img_size: u64) -> Option<u64> {
+    if va == 0u64 || img_size == 0u64 {
+        return .None
+    }
+    if mod_base != 0u64 && va >= mod_base {
+        let rel = va - mod_base
+        if rel < img_size && rel <= std.u32.MAX.to_u64() {
+            return .Some(rel)
+        }
+    }
+    if pref_base != 0u64 && pref_base != mod_base && va >= pref_base {
+        let rel = va - pref_base
+        if rel < img_size && rel <= std.u32.MAX.to_u64() {
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+priv fn sort_dedup_jt_vas(mut targets: Vec<u64>, mod_base: u64) -> Vec<u64> {
+    targets.sort_unstable_by { a, b => cmp_u64(a, b) }
+    let out: Vec<u64> = Vec.with_capacity(targets.len())
+    for i in 0u64..targets.len() {
+        if i == 0u64 || targets[i] != targets[i - 1u64] {
+            if (try port_bytes.checked_add_u64(mod_base, targets[i])) is .Ok(va) {
+                out.push(va)
+            }
+        }
+    }
+    out
+}
+
+priv fn jt_target_matches_root(pdata: [PdataRange], cur_root: Option<u32>, target_rva: u64) -> bool {
+    match cur_root {
+        .Some(rr) => {
+            let .Some(tpr) = find_pdata_range(pdata, target_rva) else {
+                return false
+            }
+            tpr.root_rva == rr
+        }
+        .None => pdata.is_empty() || find_pdata_range(pdata, target_rva).is_none()
+    }
+}
+
+@overflow(wrap)
+priv fn resolve_scaled_slot_targets(
+    kind: JtVal,
+    data: [u8],
+    exec_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cur_root: Option<u32>,
+    mod_base: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> Vec<u64> {
+    if !jt_has_flag(kind, JTF_HAS_BOUND) || jt_has_flag(kind, JTF_SOFT_BOUND) || jt_has_flag(kind, JTF_HAS_INDIR) {
+        return []
+    }
+    let count = kind.bound.to_u64()
+    let stride = kind.stride.to_u64()
+    let valid_s = stride == 2u64 || stride == 4u64 || stride == 8u64 || stride == 16u64 || stride == 32u64 || stride == 64u64
+    if count == 0u64 || count > MAX_SCALED_SLOT_TABLE_ENTRIES || !valid_s {
+        return []
+    }
+    let .Some(tbl_rva) = resolve_ptr_va_to_rva(kind.tbl_va, mod_base, pref_base, img_size) else {
+        return []
+    }
+    let sub_from_base = jt_has_flag(kind, JTF_SUB_FROM_BASE)
+    let targets: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let delta = i * stride
+        let target_rva: u64 = if sub_from_base {
+            if delta > tbl_rva {
+                return []
+            }
+            tbl_rva - delta
+        } else {
+            let sum = tbl_rva + delta
+            if sum < tbl_rva {
+                return []
+            }
+            sum
+        }
+        if target_rva >= img_size || target_rva > std.u32.MAX.to_u64() {
+            return []
+        }
+        if !jt_target_matches_root(pdata, cur_root, target_rva) || !is_valid_jt_target(data, exec_spans, mod_base, target_rva) {
+            return []
+        }
+        targets.push(target_rva)
+    }
+    sort_dedup_jt_vas(mut targets, mod_base)
+}
+
+/// Resolve and validate a jump table for `kind` inside `.pdata` root `cur_root` (or a
+/// `.pdata`-less leaf function when `cur_root` is `.None`).
+///
+/// - Hard-bounded tables (`JTF_HAS_BOUND` without `JTF_SOFT_BOUND`, including all
+///   `.pdata`-less leaf tables which additionally forbid `JTF_HAS_ASSUMED_BASE`) are
+///   validated all-or-nothing: any invalid, escaping, or self-overlapping entry rejects
+///   the entire table.
+/// - Inside `.pdata`, soft-bounded (implicit 8-bit load) and unbounded (`__assume(0)`)
+///   tables probe sequentially up to `limit`, stop on the first invalid/escaping/
+///   self-overlapping entry, skip short runs (`< 16`) of `0` RVA32 holes after at least 2
+///   valid `__ImageBase`-relative entries, and require at least 2 valid entries overall.
+///
+/// Returns sorted, deduplicated target VAs.
+@overflow(wrap)
+priv fn resolve_jt_targets(
+    kind: JtVal,
+    data: [u8],
+    exec_spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    pdata: [PdataRange],
+    cur_root: Option<u32>,
+    mod_base: u64,
+    pref_base: u64,
+    img_size: u64,
+) -> Vec<u64> {
+    if kind.tag == JT_TABLE_PTR {
+        return resolve_scaled_slot_targets(kind, data, exec_spans, pdata, cur_root, mod_base, pref_base, img_size)
+    }
+    if kind.tag != JT_TARGET16 && kind.tag != JT_TARGET32 && kind.tag != JT_TARGET64 {
+        return []
+    }
+    let has_bound = jt_has_flag(kind, JTF_HAS_BOUND)
+    let is_soft = jt_has_flag(kind, JTF_SOFT_BOUND)
+    let assumed_base = jt_has_flag(kind, JTF_HAS_ASSUMED_BASE)
+    if has_bound && (kind.bound == 0u32 || kind.bound.to_u64() > MAX_JUMP_TABLE_ENTRIES) {
+        return []
+    }
+    let strict_all = false
+    let limit: u64 = 0u64
+    if cur_root.is_none() {
+        if !has_bound || is_soft || assumed_base {
+            return []
+        }
+        strict_all = true
+        limit = kind.bound.to_u64()
+    } else {
+        strict_all = has_bound && !is_soft
+        limit = if has_bound { kind.bound.to_u64() } else { MAX_JUMP_TABLE_ENTRIES }
+    }
+    let stride = kind.stride.to_u64()
+    if stride != 2u64 && stride != 4u64 && stride != 8u64 {
+        return []
+    }
+    let .Some(tbl_rva) = resolve_ptr_va_to_rva(kind.tbl_va, mod_base, pref_base, img_size) else {
+        return []
+    }
+    let has_indir = jt_has_flag(kind, JTF_HAS_INDIR)
+    let indir_elem = jt_indir_elem(kind).to_u64()
+    let indir_rva: u64 = 0u64
+    if has_indir {
+        if indir_elem != 1u64 && indir_elem != 2u64 {
+            return []
+        }
+        let .Some(ir) = resolve_ptr_va_to_rva(kind.indir_va, mod_base, pref_base, img_size) else {
+            return []
+        }
+        indir_rva = ir
+    }
+
+    let signed = jt_has_flag(kind, JTF_SIGNED)
+    let sub_from_base = jt_has_flag(kind, JTF_SUB_FROM_BASE)
+    let allow_zero_holes = cur_root.is_some()
+        && !strict_all
+        && stride == 4u64
+        && !signed
+        && !sub_from_base
+        && kind.base_va == mod_base
+    let init_cap = if strict_all { limit } else { std.num.min(limit, 32u64) }
+    let targets: Vec<u64> = Vec.with_capacity(init_cap)
+    let max_jt_idx: u64 = 0u64
+    let raw_count: u64 = 0u64
+    let zero_run: u64 = 0u64
+
+    for i in 0u64..limit {
+        let jt_idx = i
+        if has_indir {
+            let ioff_rva = indir_rva + i * indir_elem
+            if ioff_rva < indir_rva || ioff_rva >= img_size {
+                if strict_all { return [] }
+                break
+            }
+            let .Some(ioff) = read_ro_slice(data, ro_spans, ioff_rva, indir_elem) else {
+                if strict_all { return [] }
+                break
+            }
+            let v: u64 = if indir_elem == 1u64 {
+                data[ioff].to_u64()
+            } else {
+                std.bytes.load_u16_le(data, ioff).to_u64()
+            }
+            if v >= MAX_JUMP_TABLE_ENTRIES {
+                if strict_all { return [] }
+                break
+            }
+            jt_idx = v
+        }
+        let entry_rva = tbl_rva + jt_idx * stride
+        if entry_rva < tbl_rva || entry_rva >= img_size {
+            if strict_all { return [] }
+            break
+        }
+        let .Some(eoff) = read_ro_slice(data, ro_spans, entry_rva, stride) else {
+            if strict_all { return [] }
+            break
+        }
+        let target_rva: u64 = 0u64
+        if stride == 8u64 {
+            let raw_va = std.bytes.load_u64_le(data, eoff)
+            let .Some(r) = resolve_ptr_va_to_rva(raw_va, mod_base, pref_base, img_size) else {
+                if strict_all { return [] }
+                break
+            }
+            target_rva = r
+        } else {
+            let disp: u64 = 0u64
+            if stride == 2u64 {
+                let raw = std.bytes.load_u16_le(data, eoff).to_u64()
+                disp = if signed && (raw & 0x8000u64) != 0u64 {
+                    raw | 0xFFFF_FFFF_FFFF_0000u64
+                } else {
+                    raw
+                }
+            } else {
+                let raw32 = std.bytes.load_u32_le(data, eoff)
+                if raw32 == 0u32 && allow_zero_holes && raw_count >= 2u64 && zero_run < MAX_JT_ZERO_HOLES {
+                    zero_run += 1u64
+                    continue
+                }
+                let raw = raw32.to_u64()
+                disp = if signed && (raw & 0x8000_0000u64) != 0u64 {
+                    raw | 0xFFFF_FFFF_0000_0000u64
+                } else {
+                    raw
+                }
+            }
+            let tva = if sub_from_base { kind.base_va - disp } else { kind.base_va + disp }
+            if tva < mod_base {
+                if strict_all { return [] }
+                break
+            }
+            let r = tva - mod_base
+            if r >= img_size || r > std.u32.MAX.to_u64() {
+                if strict_all { return [] }
+                break
+            }
+            target_rva = r
+        }
+
+        // Guard against jump targets landing inside the table's own bytes (`.text` tables).
+        let cand_max_idx = if jt_idx > max_jt_idx { jt_idx } else { max_jt_idx }
+        let tbl_end_rva = std.u64.saturating_add(tbl_rva, (cand_max_idx + 1u64) * stride)
+        if target_rva >= tbl_rva && target_rva < tbl_end_rva {
+            if strict_all { return [] }
+            break
+        }
+        if !jt_target_matches_root(pdata, cur_root, target_rva) {
+            if strict_all { return [] }
+            break
+        }
+        if !is_valid_jt_target(data, exec_spans, mod_base, target_rva) {
+            if strict_all { return [] }
+            break
+        }
+        max_jt_idx = cand_max_idx
+        zero_run = 0u64
+        raw_count += 1u64
+        targets.push(target_rva)
+    }
+
+    if targets.is_empty() {
+        return []
+    }
+    if (!has_bound || is_soft || (assumed_base && kind.bound != 1u32)) && raw_count < 2u64 {
+        return []
+    }
+
+    // Re-check earlier targets against the final table extent (handles non-monotonic `has_indir`).
+    let final_tbl_end = std.u64.saturating_add(tbl_rva, (max_jt_idx + 1u64) * stride)
+    for t in targets {
+        if t >= tbl_rva && t < final_tbl_end {
+            return []
+        }
+    }
+
+    sort_dedup_jt_vas(mut targets, mod_base)
+}

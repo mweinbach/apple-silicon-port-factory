@@ -642,7 +642,7 @@ priv enum ItemOutcomeKind {
 priv struct BatchOutcome {
     va: u64
     reanalyze: bool
-    in_pdata: bool
+    track_jt: bool
     analyzed_insns: u32
     kind: ItemOutcomeKind
     edges: Vec<EdgeSpec>
@@ -666,7 +666,96 @@ priv struct PrewarmState {
     jt_sites: Set<u64>
 }
 
+/// True iff `rva` lies at a clean function entry boundary inside an executable span
+/// (16-byte aligned relative to span start, or immediately preceded by `0xCC`, `0x90`,
+/// or `0xC3` inside the same span) and passes `is_plausible_code_entry`.
+priv fn is_clean_code_entry(
+    data: [u8],
+    spans: [CodeSpan],
+    base_va: u64,
+    rva: u64,
+) -> bool {
+    let .Some(si) = find_span_idx(spans, rva) else { return false }
+    let sp = spans[si]
+    let clean_boundary = ((rva - sp.rva_start) & 0xFu64) == 0u64
+        || (rva > sp.rva_start
+            && match read_span_byte(data, spans, rva - 1u64) {
+                .Some(b) => b == 0xCCu8 || b == 0x90u8 || b == 0xC3u8
+                .None => false
+            })
+    clean_boundary && is_plausible_code_entry(data, spans, base_va, rva)
+}
+
+/// True iff an edge from a `.pdata` block targets the strict interior (after leading
+/// `0xCC` padding) of a sibling `.pdata` range at a plausible instruction boundary
+/// (e.g. embedded builtins or unchained split-unwind fragments).
+priv fn is_cross_pdata_interior(
+    data: [u8],
+    spans: [CodeSpan],
+    base_va: u64,
+    cur_root: Option<u32>,
+    dst_range: Option<PdataRange>,
+    dst_rva: u64,
+) -> bool {
+    if cur_root.is_some() && dst_range is .Some(dpr) {
+        let entry = skip_leading_int3(data, spans, dpr.begin_rva, dpr.end_rva)
+        dst_rva > entry.to_u64() && is_plausible_code_entry(data, spans, base_va, dst_rva)
+    } else {
+        false
+    }
+}
+
+/// Emit edges for `lea reg, [rip + disp32]` instructions targeting clean `.pdata`-less
+/// executable leaf function entries (e.g. function-pointer callbacks stored in tables).
+priv fn push_lea_leaf_edges(
+    insns: [x86_ir.DecodedInsn],
+    count: u64,
+    data: [u8],
+    spans: [CodeSpan],
+    pdata: [PdataRange],
+    base_va: u64,
+    cur_root: Option<u32>,
+    cur_depth: u32,
+    leaf_limit: u32,
+    mut edges: Vec<EdgeSpec>,
+) {
+    if pdata.is_empty() || count == 0u64 {
+        return
+    }
+    let n = std.num.min(count, insns.len())
+    for i in 0u64..n {
+        let ins = insns[i]
+        if ins.mnemonic != .Lea || ins.op_count < 2u8 {
+            continue
+        }
+        let op1 = ins.op(1u8)
+        if op1.kind != .Mem || !op1.mem.is_ip_rel() {
+            continue
+        }
+        let ea = jt_rip_ea(ins, op1.mem)
+        let .Some(ea_rva) = va_to_exec_rva(spans, base_va, ea) else {
+            continue
+        }
+        if find_pdata_range(pdata, ea_rva).is_some() {
+            continue
+        }
+        if !is_clean_code_entry(data, spans, base_va, ea_rva) {
+            continue
+        }
+        let edge_depth: u32 = if cur_root.is_some() {
+            0u32
+        } else {
+            if cur_depth >= leaf_limit {
+                continue
+            }
+            cur_depth + 1u32
+        }
+        edges.push(EdgeSpec { target: ea, depth: edge_depth, is_jt: false, same_pdata_root: false, hint: .None })
+    }
+}
+
 priv fn push_intra_edge(
+    data: [u8],
     spans: [CodeSpan],
     pdata: [PdataRange],
     base_va: u64,
@@ -681,17 +770,21 @@ priv fn push_intra_edge(
     }
     let same_root = false
     if !pdata.is_empty() {
-        let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
+        let dst_range = find_pdata_range(pdata, dst_rva)
+        let dst_root: Option<u32> = match dst_range {
             .Some(pr) => .Some(pr.root_rva)
             .None => .None
         }
         // Keep intra-function fallthrough and conditional edges within the same `.pdata`
-        // root (allowing contiguous/split `UNW_FLAG_CHAININFO` fragments, blocking edges
-        // that leave `[begin_rva, end_rva)` into another function or `.pdata`-less space).
+        // root (or both `.pdata`-less inside a leaf function). Also follow branches into
+        // the strict interior of a sibling `.pdata` range without leaking caller hints.
         if dst_root != cur_root {
-            return
+            if !is_cross_pdata_interior(data, spans, base_va, cur_root, dst_range, dst_rva) {
+                return
+            }
+        } else {
+            same_root = true
         }
-        same_root = cur_root.is_some()
     }
     let keep_hint: Option<JtRegs> = if same_root { move hint } else { .None }
     edges.push(EdgeSpec { target, depth: next_depth, is_jt: false, same_pdata_root: same_root, hint: move keep_hint })
@@ -714,7 +807,8 @@ priv fn push_direct_branch_edge(
     let edge_depth = next_depth
     let same_root = false
     if !pdata.is_empty() {
-        let dst_root: Option<u32> = match find_pdata_range(pdata, dst_rva) {
+        let dst_range = find_pdata_range(pdata, dst_rva)
+        let dst_root: Option<u32> = match dst_range {
             .Some(pr) => .Some(pr.root_rva)
             .None => .None
         }
@@ -728,11 +822,15 @@ priv fn push_direct_branch_edge(
             } else if cur_root.is_none() && dst_root.is_some() {
                 // Jump from a `.pdata`-less thunk (e.g. ILT gap thunk) into a `.pdata` function.
                 edge_depth = 0u32
+            } else if is_cross_pdata_interior(data, spans, base_va, cur_root, dst_range, dst_rva) {
+                // Split-unwind fragment or shared epilogue tail into the strict interior
+                // of a sibling `.pdata` range: follow without leaking caller hints.
+                edge_depth = next_depth
             } else {
                 return
             }
         } else {
-            same_root = cur_root.is_some()
+            same_root = true
         }
     }
     let keep_hint: Option<JtRegs> = if same_root { move hint } else { .None }
@@ -1931,7 +2029,7 @@ priv fn skip_or_reanalyze(va: u64, reanalyze: bool, rip: u64, reason: SkipReason
     BatchOutcome {
         va
         reanalyze
-        in_pdata: false
+        track_jt: false
         analyzed_insns: 0u32
         kind: if reanalyze { .Reanalyzed } else { .Skipped { rip, reason } }
         edges: []
@@ -2589,7 +2687,7 @@ priv fn compile_one_item(
     if item.reanalyze {
         let edges: Vec<EdgeSpec> = []
         let jt_found = false
-        if cur_root is .Some(root_rva) && item.depth < cur_limit {
+        if !pdata.is_empty() && item.depth < cur_limit {
             let cnt = std.num.min(item.insn_limit.to_u64(), insns.len())
             if cnt > 0u64 {
                 let analysis = analyze_block_jt(
@@ -2600,7 +2698,7 @@ priv fn compile_one_item(
                     spans,
                     ro_spans,
                     pdata,
-                    root_rva,
+                    cur_root,
                     base_va,
                     cfg.pref_base,
                     cfg.img_size,
@@ -2616,7 +2714,7 @@ priv fn compile_one_item(
                 }
                 match last.flow {
                     .Next | .IndirectCall | .Call => {
-                        push_intra_edge(spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
+                        push_intra_edge(data, spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
                     }
                     .UnconditionalBranch => {
                         if last_tgt != 0u64 {
@@ -2624,9 +2722,9 @@ priv fn compile_one_item(
                         }
                     }
                     .ConditionalBranch => {
-                        push_intra_edge(spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
+                        push_intra_edge(data, spans, pdata, base_va, cur_root, last_next, nd, move analysis.fall_regs, mut edges)
                         if last_tgt != 0u64 {
-                            push_intra_edge(spans, pdata, base_va, cur_root, last_tgt, nd, move analysis.taken_regs, mut edges)
+                            push_intra_edge(data, spans, pdata, base_va, cur_root, last_tgt, nd, move analysis.taken_regs, mut edges)
                         }
                     }
                     .IndirectBranch => {
@@ -2639,7 +2737,7 @@ priv fn compile_one_item(
         return BatchOutcome {
             va
             reanalyze: true
-            in_pdata: cur_root.is_some()
+            track_jt: !pdata.is_empty()
             analyzed_insns: item.insn_limit
             kind: .Reanalyzed
             edges: move edges
@@ -2716,7 +2814,7 @@ priv fn compile_one_item(
             let fall_hint: Option<JtRegs> = .None
             if item.depth < cur_limit {
                 let nd = item.depth + 1u32
-                if cur_root is .Some(root_rva) {
+                if !pdata.is_empty() {
                     let analysis = analyze_block_jt(
                         insns.view_of(),
                         1u64,
@@ -2725,7 +2823,7 @@ priv fn compile_one_item(
                         spans,
                         ro_spans,
                         pdata,
-                        root_rva,
+                        cur_root,
                         base_va,
                         cfg.pref_base,
                         cfg.img_size,
@@ -2735,17 +2833,18 @@ priv fn compile_one_item(
                 }
                 if cfg.continue_after_bailout {
                     if (first_flow == .Next || first_flow == .Call) && first_next > first_ip {
-                        push_intra_edge(spans, pdata, base_va, cur_root, first_next, nd, move fall_hint, mut edges)
+                        push_intra_edge(data, spans, pdata, base_va, cur_root, first_next, nd, move fall_hint, mut edges)
                     }
                     if first_call_target != 0u64 {
                         push_call_edge(spans, pdata, base_va, cur_root, first_call_target, item.depth, cfg.leaf_limit, mut edges)
                     }
                 }
+                push_lea_leaf_edges(insns.view_of(), 1u64, data, spans, pdata, base_va, cur_root, item.depth, cfg.leaf_limit, mut edges)
             }
             BatchOutcome {
                 va
                 reanalyze: false
-                in_pdata: cur_root.is_some()
+                track_jt: !pdata.is_empty()
                 analyzed_insns: 1u32
                 kind: .Skipped { rip: at_rip, reason: .Bailout(reason) }
                 edges: move edges
@@ -2764,7 +2863,7 @@ priv fn compile_one_item(
                 let nd = item.depth + 1u32
                 let taken_hint: Option<JtRegs> = .None
                 let fall_hint: Option<JtRegs> = .None
-                if cur_root is .Some(root_rva) && entry_compiled_n > 0u32 {
+                if !pdata.is_empty() && entry_compiled_n > 0u32 {
                     let analysis = analyze_block_jt(
                         insns.view_of(),
                         entry_compiled_n.to_u64(),
@@ -2773,7 +2872,7 @@ priv fn compile_one_item(
                         spans,
                         ro_spans,
                         pdata,
-                        root_rva,
+                        cur_root,
                         base_va,
                         cfg.pref_base,
                         cfg.img_size,
@@ -2790,36 +2889,48 @@ priv fn compile_one_item(
                     let entry_term = x86_jit.classify_region_term(insns.view_of(), entry_compiled_n.to_u64())
                     match entry_term {
                         .Fallthrough { next_rip } => {
-                            push_intra_edge(spans, pdata, base_va, cur_root, next_rip, nd, move fall_hint, mut edges)
+                            push_intra_edge(data, spans, pdata, base_va, cur_root, next_rip, nd, move fall_hint, mut edges)
                         }
                         .Jump { target } => {
                             push_direct_branch_edge(data, spans, pdata, base_va, cur_root, target, nd, move taken_hint, mut edges)
                         }
                         .Cond { fall_rip, taken_rip, .. } => {
-                            push_intra_edge(spans, pdata, base_va, cur_root, fall_rip, nd, move fall_hint, mut edges)
-                            push_intra_edge(spans, pdata, base_va, cur_root, taken_rip, nd, move taken_hint, mut edges)
+                            push_intra_edge(data, spans, pdata, base_va, cur_root, fall_rip, nd, move fall_hint, mut edges)
+                            push_intra_edge(data, spans, pdata, base_va, cur_root, taken_rip, nd, move taken_hint, mut edges)
                         }
                         .Call { target, ret_rip } => {
-                            push_intra_edge(spans, pdata, base_va, cur_root, ret_rip, nd, move fall_hint, mut edges)
+                            push_intra_edge(data, spans, pdata, base_va, cur_root, ret_rip, nd, move fall_hint, mut edges)
                             push_call_edge(spans, pdata, base_va, cur_root, target, item.depth, cfg.leaf_limit, mut edges)
                         }
                         .Ret | .Other => {
                             if block.exit_reason == .Call {
-                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                                push_intra_edge(data, spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
                             } else if block.exit_reason == .CondBranch {
-                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
-                                push_intra_edge(spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
+                                push_intra_edge(data, spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                                push_intra_edge(data, spans, pdata, base_va, cur_root, block.branch_target, nd, move taken_hint, mut edges)
                             } else if block.exit_reason == .Fallthrough {
-                                push_intra_edge(spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
+                                push_intra_edge(data, spans, pdata, base_va, cur_root, block.next_rip, nd, move fall_hint, mut edges)
                             }
                         }
                     }
+                    push_lea_leaf_edges(
+                        insns.view_of(),
+                        entry_compiled_n.to_u64(),
+                        data,
+                        spans,
+                        pdata,
+                        base_va,
+                        cur_root,
+                        item.depth,
+                        cfg.leaf_limit,
+                        mut edges,
+                    )
                 }
             }
             BatchOutcome {
                 va
                 reanalyze: false
-                in_pdata: cur_root.is_some()
+                track_jt: !pdata.is_empty()
                 analyzed_insns: entry_compiled_n
                 kind: .Compiled { block: move block, stub_sites: move sites }
                 edges: move edges
@@ -3022,7 +3133,7 @@ priv fn apply_wave_batches(
                 BatchOutcome {
                     va: 0u64
                     reanalyze: true
-                    in_pdata: false
+                    track_jt: false
                     analyzed_insns: 0u32
                     kind: .Reanalyzed
                     edges: []
@@ -3069,7 +3180,7 @@ priv fn apply_wave_batches(
             }
 
             if allow_edges {
-                if outcome.in_pdata && !outcome.reanalyze && outcome.analyzed_insns > 0u32 {
+                if outcome.track_jt && !outcome.reanalyze && outcome.analyzed_insns > 0u32 {
                     state.block_insn_counts.insert(outcome.va, outcome.analyzed_insns)
                 }
                 let is_new_jt_site = outcome.jt_found && state.jt_sites.insert(outcome.va)

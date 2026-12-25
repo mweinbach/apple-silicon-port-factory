@@ -4577,3 +4577,240 @@ test "g4 pe win64 flags_dead_at_ret default override and hot cold split" {
     }
     assert found_f0_keep
 }
+
+test "w24 aot discovery handles and shr bounds soft byte zero holes unbounded leaf jt lea leaf and cross pdata interior" {
+    let base: u64 = 0x1_8000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 3] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+        (".pdata", 0x3000u32, 0x1000u32, 0x3000u32, 0x1000u32, ro),
+    ]
+    let buf = build_custom_pe(base, 0x4000u32, 0x4000u64, secs)?
+    let img = buf.slice_mut(0u64, buf.len())
+    let opt: u64 = 0x98u64
+
+    // 1. Fn 1 @ [0x1000, 0x1100): `cmp r8, 0x100; ja; lea r9, [r8+0x1f]; and r9, -0x20;
+    //    mov r11, r9; shr r11, 5; mov r11d, [r10+r11*4+0x2000]; add r11, r10; jmp r11` (bound = 9).
+    port_bytes.write_bytes(mut img, 0x1000u64, [
+        0x4Cu8, 0x8Du8, 0x15u8, 0xF9u8, 0xEFu8, 0xFFu8, 0xFFu8, // lea r10, [rip - 0x1007]
+        0x49u8, 0x81u8, 0xF8u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, // cmp r8, 0x100
+        0x77u8, 0x20u8,                                         // ja +0x20 -> 0x1030
+        0x4Du8, 0x8Du8, 0x48u8, 0x1Fu8,                         // lea r9, [r8 + 0x1f]
+        0x49u8, 0x83u8, 0xE1u8, 0xE0u8,                         // and r9, -0x20
+        0x4Du8, 0x89u8, 0xCBu8,                                 // mov r11, r9
+        0x49u8, 0xC1u8, 0xEBu8, 0x05u8,                         // shr r11, 5
+        0x47u8, 0x8Bu8, 0x9Cu8, 0x9Au8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, // mov r11d, [r10+r11*4+0x2000]
+        0x4Du8, 0x01u8, 0xD3u8,                                 // add r11, r10
+        0x41u8, 0xFFu8, 0xE3u8,                                 // jmp r11
+    ])?
+    write_ret_case(mut img, 0x1030u64, 0u8)?
+    for i in 0u64..10u64 {
+        let crva = 0x1040u64 + i * 0x10u64
+        write_ret_case(mut img, crva, (i + 1u64).to_u8())?
+        port_bytes.write_u32_le(mut img, 0x2000u64 + i * 4u64, crva.to_u32())?
+    }
+
+    // 2. Fn 2 @ [0x1100, 0x1200): soft-bound `movzx eax, byte ptr [rsi]` with 0 RVA32 holes
+    //    and trailing 0xCCCCCCCC sentinel.
+    port_bytes.write_bytes(mut img, 0x1100u64, [
+        0x4Cu8, 0x8Du8, 0x0Du8, 0xF9u8, 0xEEu8, 0xFFu8, 0xFFu8, // lea r9, [rip - 0x1107]
+        0x0Fu8, 0xB6u8, 0x06u8,                                 // movzx eax, byte ptr [rsi]
+        0x41u8, 0x8Bu8, 0x84u8, 0x81u8, 0x40u8, 0x20u8, 0x00u8, 0x00u8, // mov eax, [r9+rax*4+0x2040]
+        0x4Cu8, 0x01u8, 0xC8u8,                                 // add rax, r9
+        0xFFu8, 0xE0u8,                                         // jmp rax
+    ])?
+    write_ret_case(mut img, 0x1140u64, 11u8)?
+    write_ret_case(mut img, 0x1150u64, 12u8)?
+    write_ret_case(mut img, 0x1160u64, 13u8)?
+    write_ret_case(mut img, 0x1170u64, 14u8)?
+    write_ret_case(mut img, 0x1180u64, 15u8)?
+    let t2: [u32; 9] = [0x1140u32, 0x1150u32, 0u32, 0u32, 0x1160u32, 0u32, 0x1170u32, 0xCCCC_CCCCu32, 0x1180u32]
+    for i in 0u64..t2.len() {
+        port_bytes.write_u32_le(mut img, 0x2040u64 + i * 4u64, t2[i])?
+    }
+
+    // 3a. Fn 3a @ [0x1200, 0x1280): unbounded `movsx rcx, byte ptr [rax+0x48]` terminated by 0xCCCCCCCC.
+    port_bytes.write_bytes(mut img, 0x1200u64, [
+        0x4Cu8, 0x8Du8, 0x0Du8, 0xF9u8, 0xEDu8, 0xFFu8, 0xFFu8, // lea r9, [rip - 0x1207]
+        0x48u8, 0x0Fu8, 0xBEu8, 0x48u8, 0x48u8,                 // movsx rcx, byte ptr [rax+0x48]
+        0x41u8, 0x8Bu8, 0x84u8, 0x89u8, 0x80u8, 0x20u8, 0x00u8, 0x00u8, // mov eax, [r9+rcx*4+0x2080]
+        0x4Cu8, 0x01u8, 0xC8u8,                                 // add rax, r9
+        0xFFu8, 0xE0u8,                                         // jmp rax
+    ])?
+    write_ret_case(mut img, 0x1240u64, 21u8)?
+    write_ret_case(mut img, 0x1250u64, 22u8)?
+    write_ret_case(mut img, 0x1260u64, 23u8)?
+    write_ret_case(mut img, 0x1270u64, 24u8)?
+    let t3a: [u32; 5] = [0x1240u32, 0x1250u32, 0x1260u32, 0xCCCC_CCCCu32, 0x1270u32]
+    for i in 0u64..t3a.len() {
+        port_bytes.write_u32_le(mut img, 0x2080u64 + i * 4u64, t3a[i])?
+    }
+
+    // 3b. Fn 3b @ [0x1280, 0x1300): single-entry unbounded table -> rejected (< 2 valid entries).
+    port_bytes.write_bytes(mut img, 0x1280u64, [
+        0x4Cu8, 0x8Du8, 0x0Du8, 0x79u8, 0xEDu8, 0xFFu8, 0xFFu8, // lea r9, [rip - 0x1287]
+        0x48u8, 0x0Fu8, 0xBEu8, 0x48u8, 0x48u8,
+        0x41u8, 0x8Bu8, 0x84u8, 0x89u8, 0xA0u8, 0x20u8, 0x00u8, 0x00u8,
+        0x4Cu8, 0x01u8, 0xC8u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x12C0u64, 25u8)?
+    port_bytes.write_u32_le(mut img, 0x20A0u64, 0x12C0u32)?
+    port_bytes.write_u32_le(mut img, 0x20A4u64, 0xCCCC_CCCCu32)?
+
+    // 4a. `.pdata`-less leaf @ 0x1300 with explicit `cmp ecx, 2; ja` -> all 3 cases discovered.
+    port_bytes.write_bytes(mut img, 0x1300u64, [
+        0x83u8, 0xF9u8, 0x02u8,                                 // cmp ecx, 2
+        0x77u8, 0x1Bu8,                                         // ja +0x1B -> 0x1320
+        0x48u8, 0x8Du8, 0x15u8, 0xF4u8, 0xECu8, 0xFFu8, 0xFFu8, // lea rdx, [rip - 0x130C]
+        0x8Bu8, 0x84u8, 0x8Au8, 0xC0u8, 0x20u8, 0x00u8, 0x00u8, // mov eax, [rdx+rcx*4+0x20C0]
+        0x48u8, 0x01u8, 0xD0u8,                                 // add rax, rdx
+        0xFFu8, 0xE0u8,                                         // jmp rax
+    ])?
+    write_ret_case(mut img, 0x1320u64, 30u8)?
+    write_ret_case(mut img, 0x1330u64, 31u8)?
+    write_ret_case(mut img, 0x1340u64, 32u8)?
+    write_ret_case(mut img, 0x1350u64, 33u8)?
+    port_bytes.write_u32_le(mut img, 0x20C0u64, 0x1330u32)?
+    port_bytes.write_u32_le(mut img, 0x20C4u64, 0x1340u32)?
+    port_bytes.write_u32_le(mut img, 0x20C8u64, 0x1350u32)?
+
+    // 4b. `.pdata`-less leaf @ 0x1360 escaping into `.pdata` Fn 1 (0x1040) -> whole table rejected.
+    port_bytes.write_bytes(mut img, 0x1360u64, [
+        0x83u8, 0xF9u8, 0x02u8,
+        0x77u8, 0x1Bu8,                                         // ja +0x1B -> 0x1380
+        0x48u8, 0x8Du8, 0x15u8, 0x94u8, 0xECu8, 0xFFu8, 0xFFu8, // lea rdx, [rip - 0x136C]
+        0x8Bu8, 0x84u8, 0x8Au8, 0xE0u8, 0x20u8, 0x00u8, 0x00u8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1380u64, 34u8)?
+    write_ret_case(mut img, 0x1390u64, 35u8)?
+    write_ret_case(mut img, 0x13A0u64, 36u8)?
+    port_bytes.write_u32_le(mut img, 0x20E0u64, 0x1390u32)?
+    port_bytes.write_u32_le(mut img, 0x20E4u64, 0x13A0u32)?
+    port_bytes.write_u32_le(mut img, 0x20E8u64, 0x1040u32)?
+
+    // 4c. `.pdata`-less leaf @ 0x13C0 with unbounded table -> rejected.
+    port_bytes.write_bytes(mut img, 0x13C0u64, [
+        0x48u8, 0x8Du8, 0x15u8, 0x39u8, 0xECu8, 0xFFu8, 0xFFu8, // lea rdx, [rip - 0x13C7]
+        0x8Bu8, 0x84u8, 0x8Au8, 0x00u8, 0x21u8, 0x00u8, 0x00u8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x13E0u64, 37u8)?
+    write_ret_case(mut img, 0x13F0u64, 38u8)?
+    port_bytes.write_u32_le(mut img, 0x2100u64, 0x13E0u32)?
+    port_bytes.write_u32_le(mut img, 0x2104u64, 0x13F0u32)?
+
+    // 5. `LeaLeaf` + `is_cross_pdata_interior`: Fn P1 @ [0x1400, 0x1480), Fn P2 @ [0x1500, 0x1580).
+    //    0x1400: lea rax, [rip + -> 0x1600] (clean 16B-aligned leaf)
+    port_bytes.write_bytes(mut img, 0x1400u64, [0x48u8, 0x8Du8, 0x05u8])?
+    port_bytes.write_u32_le(mut img, 0x1403u64, (0x1600i32 - 0x1407i32).cast_unsigned())?
+    //    0x1407: lea r8, [rip + -> 0x1625] (clean 0xCC-preceded leaf)
+    port_bytes.write_bytes(mut img, 0x1407u64, [0x4Cu8, 0x8Du8, 0x05u8])?
+    port_bytes.write_u32_le(mut img, 0x140Au64, (0x1625i32 - 0x140Ei32).cast_unsigned())?
+    //    0x140E: lea rcx, [rip + -> 0x1613] (unaligned, preceded by 0x01 -> rejected)
+    port_bytes.write_bytes(mut img, 0x140Eu64, [0x48u8, 0x8Du8, 0x0Du8])?
+    port_bytes.write_u32_le(mut img, 0x1411u64, (0x1613i32 - 0x1415i32).cast_unsigned())?
+    //    0x1415: lea rsi, [rip + -> 0x1520] (inside `.pdata` Fn P2 -> rejected by LeaLeaf)
+    port_bytes.write_bytes(mut img, 0x1415u64, [0x48u8, 0x8Du8, 0x35u8])?
+    port_bytes.write_u32_le(mut img, 0x1418u64, (0x1520i32 - 0x141Ci32).cast_unsigned())?
+    //    0x141C: lea rdx, [rip + -> 0x2120] (JT_CONST that must NOT leak into P2 @ 0x1550)
+    port_bytes.write_bytes(mut img, 0x141Cu64, [0x48u8, 0x8Du8, 0x15u8])?
+    port_bytes.write_u32_le(mut img, 0x141Fu64, (0x2120i32 - 0x1423i32).cast_unsigned())?
+    //    0x1423: test eax, eax; jz 0x1544 (cross-pdata strict interior via Intra)
+    port_bytes.write_bytes(mut img, 0x1423u64, [0x85u8, 0xC0u8, 0x0Fu8, 0x84u8])?
+    port_bytes.write_u32_le(mut img, 0x1427u64, (0x1544i32 - 0x142Bi32).cast_unsigned())?
+    //    0x142B: jmp 0x1550 (cross-pdata strict interior via TailBranch; must drop `rdx` hint)
+    img[0x142Bu64] = 0xE9u8
+    port_bytes.write_u32_le(mut img, 0x142Cu64, (0x1550i32 - 0x1430i32).cast_unsigned())?
+
+    img[0x1500u64] = 0xC3u8
+    write_ret_case(mut img, 0x1520u64, 41u8)?
+    write_ret_case(mut img, 0x1544u64, 42u8)?
+    // 0x1550: `and ecx, 1; movsxd rax, [rdx+rcx*4]; add rax, rdx; jmp rax` (only resolves if rdx leaked!)
+    port_bytes.write_bytes(mut img, 0x1550u64, [
+        0x83u8, 0xE1u8, 0x01u8,
+        0x48u8, 0x63u8, 0x04u8, 0x8Au8,
+        0x48u8, 0x01u8, 0xD0u8,
+        0xFFu8, 0xE0u8,
+    ])?
+    write_ret_case(mut img, 0x1568u64, 43u8)?
+    write_ret_case(mut img, 0x1570u64, 44u8)?
+    port_bytes.write_u32_le(mut img, 0x2120u64, (0x1568i32 - 0x2120i32).cast_unsigned())?
+    port_bytes.write_u32_le(mut img, 0x2124u64, (0x1570i32 - 0x2120i32).cast_unsigned())?
+
+    write_ret_case(mut img, 0x1600u64, 51u8)?
+    img[0x1612u64] = 0x01u8
+    write_ret_case(mut img, 0x1613u64, 52u8)?
+    img[0x1624u64] = 0xCCu8
+    write_ret_case(mut img, 0x1625u64, 53u8)?
+
+    // Plain UNWIND_INFO @ 0x2200.
+    img[0x2200u64] = 0x01u8
+    let rfs: [(u32, u32); 6] = [
+        (0x1000u32, 0x1100u32),
+        (0x1100u32, 0x1200u32),
+        (0x1200u32, 0x1280u32),
+        (0x1280u32, 0x1300u32),
+        (0x1400u32, 0x1480u32),
+        (0x1500u32, 0x1580u32),
+    ]
+    for i in 0u64..rfs.len() {
+        let o = 0x3000u64 + i * 12u64
+        port_bytes.write_u32_le(mut img, o, rfs[i].0)?
+        port_bytes.write_u32_le(mut img, o + 4u64, rfs[i].1)?
+        port_bytes.write_u32_le(mut img, o + 8u64, 0x2200u32)?
+    }
+    let pd = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, pd, 0x3000u32)?
+    port_bytes.write_u32_le(mut img, pd + 4u64, (rfs.len() * 12u64).to_u32())?
+
+    let extra: [u64; 3] = [base + 0x1300u64, base + 0x1360u64, base + 0x13C0u64]
+    let res = prewarm_pe_bytes("w24_disc.dll", buf.view_of(), .Mapped, .None, extra, PrewarmOptions.default())?
+    assert res.image.is_valid()
+
+    // 1. And/Shr bound = 9: 0x1040..0x10C0 discovered, 0x10D0 ignored.
+    for i in 0u64..9u64 {
+        assert has_block(res.image, base + 0x1040u64 + i * 0x10u64).is_some()
+    }
+    assert has_block(res.image, base + 0x10D0u64).is_none()
+
+    // 2. Soft byte bound with zero holes: 0x1140..0x1170 discovered, 0x1180 after 0xCCCCCCCC ignored.
+    assert has_block(res.image, base + 0x1140u64).is_some()
+    assert has_block(res.image, base + 0x1150u64).is_some()
+    assert has_block(res.image, base + 0x1160u64).is_some()
+    assert has_block(res.image, base + 0x1170u64).is_some()
+    assert has_block(res.image, base + 0x1180u64).is_none()
+
+    // 3. Unbounded `.pdata` switch: 3a discovered up to sentinel, 3b single-entry rejected.
+    assert has_block(res.image, base + 0x1240u64).is_some()
+    assert has_block(res.image, base + 0x1250u64).is_some()
+    assert has_block(res.image, base + 0x1260u64).is_some()
+    assert has_block(res.image, base + 0x1270u64).is_none()
+    assert has_block(res.image, base + 0x12C0u64).is_none()
+
+    // 4. `.pdata`-less leaf jump tables: 4a discovered, 4b escaping & 4c unbounded rejected.
+    assert has_block(res.image, base + 0x1330u64).is_some()
+    assert has_block(res.image, base + 0x1340u64).is_some()
+    assert has_block(res.image, base + 0x1350u64).is_some()
+    assert has_block(res.image, base + 0x1390u64).is_none()
+    assert has_block(res.image, base + 0x13A0u64).is_none()
+    assert has_block(res.image, base + 0x13E0u64).is_none()
+    assert has_block(res.image, base + 0x13F0u64).is_none()
+
+    // 5. `LeaLeaf` + `is_cross_pdata_interior` (with zero hint leakage).
+    assert has_block(res.image, base + 0x1600u64).is_some()
+    assert has_block(res.image, base + 0x1625u64).is_some()
+    assert has_block(res.image, base + 0x1613u64).is_none()
+    assert has_block(res.image, base + 0x1520u64).is_none()
+    assert has_block(res.image, base + 0x1544u64).is_some()
+    assert has_block(res.image, base + 0x1550u64).is_some()
+    assert has_block(res.image, base + 0x1568u64).is_none()
+    assert has_block(res.image, base + 0x1570u64).is_none()
+}
