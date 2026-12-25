@@ -672,7 +672,9 @@ priv layer WaveMsiBHost(
         }
     }
 
-    fn msi_db_clone_to_session(_db_id: u32) -> win32_msi_b.HostMsiHandleResult { .Err(WB_ERR_CALL_NOT_IMPL) }
+    fn msi_db_clone_to_session(db_id: u32) -> win32_msi_b.HostMsiHandleResult {
+        msi_b_clone_db_to_session(sh, db_id)
+    }
 
     fn msi_db_set_read_only(db_id: u32, read_only: bool) {
         sh.with { tbl =>
@@ -1009,7 +1011,22 @@ priv layer WaveMsiBHost(
         wb_call_export("msi.dll", name, args)
     }
 
-    fn msi_view_automation_error(_h_view: u32) -> Option<str> { .None }
+    fn msi_view_automation_error(h_view: u32) -> Option<str> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                .Claimed { lease, value } => {
+                    let out: Option<str> = if value.is_empty() {
+                        .None
+                    } else {
+                        win32_msi_c.view_automation_error(mut value[0], h_view)
+                    }
+                    tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
 
     fn msi_enable_log_automation(mode: str, file: str) -> u32 {
         provide { WaveMsiCoreHost(sh) } {

@@ -72,10 +72,15 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
     fn safe_read(addr: u64, len: u32) -> Option<Vec<u8>> { wb_safe_read(addr, len.to_u64()) }
     fn safe_write(addr: u64, data: [u8]) -> bool { wb_safe_write(addr, data) }
     fn capture_output_watch(addr: u64, len: u64) -> Option<u64> {
-        if addr != 0u64 && wb_probe(addr, len, true) { .Some(1u64) } else { .None }
+        if addr == 0u64 || !wb_probe(addr, len, true) { return .None }
+        if wd_watch_capture(WD_KIND_WER_WATCH, addr, len) is .Some(tok) { .Some(tok) } else { .Some(1u64) }
     }
-    fn is_output_watch_live(_token: u64) -> bool { true }
-    fn release_output_watch(_token: u64) {}
+    fn is_output_watch_live(token: u64) -> bool {
+        if token == 1u64 { true } else { wd_watch_live(WD_KIND_WER_WATCH, token) }
+    }
+    fn release_output_watch(token: u64) {
+        if token > 1u64 { let _ = wd_sh_remove(WD_KIND_WER_WATCH, token) }
+    }
 
     fn current_pid() -> u32 {
         if wb_pid_tid() is .Some((pid, _)) { pid } else { 0u32 }
@@ -308,15 +313,17 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
             .Err(e) => e
         }
     }
-    fn read_fixed_report_wer(_dir: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
-        .Err(WB_ERR_FILE_NOT_FOUND)
+    fn read_fixed_report_wer(dir: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        wd_wmi1_read_fixed_report_wer(dir, max_bytes)
     }
     fn create_owned_report_copy(
-        _dst_dir: str,
-        _src_wer: [u16],
-        _dst_wer: [u16],
-    ) -> Result<Option<u64>, u32> { .Err(WB_ERR_FILE_NOT_FOUND) }
-    fn remove_owned_report(_report_path: str, _stamp: u64) -> bool { false }
+        dst_dir: str,
+        src_wer: [u16],
+        dst_wer: [u16],
+    ) -> Result<Option<u64>, u32> { wd_wmi1_create_owned_report_copy(dst_dir, src_wer, dst_wer) }
+    fn remove_owned_report(report_path: str, stamp: u64) -> bool {
+        wd_wmi1_remove_owned_report(report_path, stamp)
+    }
 
     fn wait_event_signaled(handle: u64) -> bool {
         let a: [u64; 2] = [handle, 0u64]
@@ -373,29 +380,39 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         wb_vfs_write(output_handle, data)
     }
     fn local_http_request(
-        _url: str,
-        _has_body: bool,
-        _body: [u8],
-        _cancel_id: u64,
-    ) -> Result<win32_t3_diag_wmi_1.HttpResponse, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
-    fn signal_response_cancel(_cancel_id: u64) {}
-    fn is_response_cancelled(_cancel_id: u64) -> bool { false }
+        url: str,
+        has_body: bool,
+        body: [u8],
+        cancel_id: u64,
+    ) -> Result<win32_t3_diag_wmi_1.HttpResponse, u32> {
+        wd_wmi1_local_http(url, has_body, body, cancel_id)
+    }
+    fn signal_response_cancel(cancel_id: u64) { wd_wmi1_signal_cancel(cancel_id) }
+    fn is_response_cancelled(cancel_id: u64) -> bool { wd_wmi1_is_cancelled(cancel_id) }
 
-    fn sdb_get_file_attributes(_path: [u16]) -> Option<Vec<win32_t3_diag_wmi_1.SdbAttr>> { .None }
+    fn sdb_get_file_attributes(path: [u16]) -> Option<Vec<win32_t3_diag_wmi_1.SdbAttr>> { wd_wmi1_sdb_attrs(path) }
 
     fn is_interactive_gui() -> bool {
         let (ok, live) = wb_is_interactive()
         ok && live
     }
     fn has_modal_driver() -> bool { false }
-    fn get_window_info(_hwnd: u64) -> Option<win32_t3_diag_wmi_1.WindowInfo> { .None }
+    fn get_window_info(hwnd: u64) -> Option<win32_t3_diag_wmi_1.WindowInfo> { wd_wmi1_get_window_info(hwnd) }
     fn is_window_enabled(hwnd: u64) -> bool {
         let a: [u64; 1] = [hwnd]
         let (rc, rep) = wb_dispatch_export("user32.dll", "IsWindowEnabled", a)
         rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
-    fn is_typed_wndproc(_wndproc: u64) -> bool { false }
-    fn is_system_wndproc(_wndproc: u64, _kind: win32_t3_diag_wmi_1.SystemWndProcKind) -> bool { false }
+    fn is_typed_wndproc(wndproc: u64) -> bool {
+        wndproc != 0u64 && (
+            wd_wmi1_is_system_wndproc(wndproc, .DefDlgW)
+                || wd_wmi1_is_system_wndproc(wndproc, .Static)
+                || wd_wmi1_is_system_wndproc(wndproc, .Button)
+        )
+    }
+    fn is_system_wndproc(wndproc: u64, kind: win32_t3_diag_wmi_1.SystemWndProcKind) -> bool {
+        wd_wmi1_is_system_wndproc(wndproc, kind)
+    }
     fn show_window(hwnd: u64, cmd: i32) -> bool {
         let a: [u64; 2] = [hwnd, cmd.to_i64().cast_unsigned()]
         let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, a)
@@ -479,16 +496,23 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
     fn sys_alloc_string(text: str) -> u64 { wb_sys_alloc_string(text) ?? 0u64 }
 
     fn reg_open_hklm(subkey: str, access: u32) -> Result<u64, u32> {
-        wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, subkey, access)
+        let h = wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, subkey, access)?
+        wd_reg_record_path(WB_HKEY_LOCAL_MACHINE, subkey, h)
+        .Ok(h)
     }
     fn reg_create_hklm(subkey: str, access: u32) -> Result<u64, u32> {
         let (h, _) = wb_reg_create_w(WB_HKEY_LOCAL_MACHINE, subkey, 0u32, access)?
+        wd_reg_record_path(WB_HKEY_LOCAL_MACHINE, subkey, h)
         .Ok(h)
     }
     fn reg_open_subkey(parent: u64, subkey: str, access: u32) -> Result<u64, u32> {
-        wb_reg_open_w(parent, subkey, access)
+        let h = wb_reg_open_w(parent, subkey, access)?
+        wd_reg_record_path(parent, subkey, h)
+        .Ok(h)
     }
-    fn reg_close(hkey: u64) { let _ = wb_reg_close(hkey) }
+    fn reg_close(hkey: u64) {
+        if wb_reg_close(hkey) == 0u32 { let _ = wd_sh_remove(WD_KIND_REG_PATH, hkey) }
+    }
     fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> {
         wb_reg_query_w(hkey, name)
     }
@@ -501,19 +525,24 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
             .Err(e) => if e == WB_ERR_NO_MORE_ITEMS { .Ok(.None) } else { .Err(e) }
         }
     }
-    fn reg_key_path(_hkey: u64) -> Option<str> { .None }
+    fn reg_key_path(hkey: u64) -> Option<str> { wd_reg_key_path(hkey) }
     fn reg_publish_queue_entry(
-        _queue_key: u64,
-        _entry_name: str,
-        _entry_type: u32,
-        _entry_data: [u8],
-        _run_key: u64,
-        _run_name: str,
-        _run_type: u32,
-        _run_data: [u8],
-        _limit: u32,
-        _rank_mode: u32,
-    ) -> Result<Vec<str>, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+        queue_key: u64,
+        entry_name: str,
+        entry_type: u32,
+        entry_data: [u8],
+        run_key: u64,
+        run_name: str,
+        run_type: u32,
+        run_data: [u8],
+        limit: u32,
+        rank_mode: u32,
+    ) -> Result<Vec<str>, u32> {
+        wd_wmi2_publish_queue_entry(
+            queue_key, entry_name, entry_type, entry_data,
+            run_key, run_name, run_type, run_data, limit, rank_mode,
+        )
+    }
 
     fn file_open(win_path: str, access: u32, share: u32, disposition: u32, attrs: u32) -> Result<u64, u32> {
         wb_vfs_open_w(win_path, access, share, disposition, attrs)
@@ -567,18 +596,18 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
         let _ = wb_vfs_write(h, b.view_of())
     }
 
-    fn faultrep_verify_user_dumps_dir(_win_dir: str) -> Result<u64, u32> { .Err(WB_ERR_ACCESS_DENIED) }
-    fn faultrep_close_dir_token(_dir_token: u64) {}
-    fn faultrep_create_pinned_dump(_dir_token: u64, _leaf: str) -> Result<(u64, u64, str), u32> {
-        .Err(WB_ERR_ACCESS_DENIED)
+    fn faultrep_verify_user_dumps_dir(win_dir: str) -> Result<u64, u32> { wd_fr_verify_dir(win_dir) }
+    fn faultrep_close_dir_token(dir_token: u64) { let _ = wd_sh_remove(WD_KIND_FR_DIR, dir_token) }
+    fn faultrep_create_pinned_dump(dir_token: u64, leaf: str) -> Result<(u64, u64, str), u32> {
+        wd_fr_create_dump(dir_token, leaf)
     }
-    fn faultrep_verify_and_pin_dump(_dir_token: u64, _dump_token: u64) -> Result<u64, u32> {
-        .Err(WB_ERR_ACCESS_DENIED)
+    fn faultrep_verify_and_pin_dump(dir_token: u64, dump_token: u64) -> Result<u64, u32> {
+        wd_fr_verify_and_pin(dir_token, dump_token)
     }
-    fn faultrep_abort_pinned_dump(_dir_token: u64, _dump_token: u64) {}
-    fn faultrep_commit_slot(_slot_token: u64) {}
-    fn faultrep_rollback_slot(_slot_token: u64) {}
-    fn faultrep_evict_owned_dump(_dir_token: u64, _win_path: str) {}
+    fn faultrep_abort_pinned_dump(dir_token: u64, dump_token: u64) { wd_fr_abort_dump(dir_token, dump_token) }
+    fn faultrep_commit_slot(slot_token: u64) { wd_fr_finish_slot(slot_token, false) }
+    fn faultrep_rollback_slot(slot_token: u64) { wd_fr_finish_slot(slot_token, true) }
+    fn faultrep_evict_owned_dump(dir_token: u64, win_path: str) { wd_fr_evict_dump(dir_token, win_path) }
 
     fn minidump_write_current(pid: u32, h_file: u64) -> u32 {
         let a: [u64; 7] = [WB_INVALID_HANDLE, pid.to_u64(), h_file, 0u64, 0u64, 0u64, 0u64]
@@ -587,14 +616,14 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
         if rep.r0 != 0u64 { 0u32 } else { wb_err_or(rep.win32_err, WB_ERR_GEN_FAILURE) }
     }
     fn write_fault_snapshot(
-        _h_file: u64,
-        _tid: u32,
-        _has_er: bool,
-        _er_bytes: [u8],
-        _has_ctx: bool,
-        _ctx_bytes: [u8],
-    ) -> u32 { WB_ERR_NOT_SUPPORTED }
-    fn capture_guest_context() -> Option<Vec<u8>> { .None }
+        h_file: u64,
+        tid: u32,
+        has_er: bool,
+        er_bytes: [u8],
+        has_ctx: bool,
+        ctx_bytes: [u8],
+    ) -> u32 { wd_wmi2_write_fault_snapshot(h_file, tid, has_er, er_bytes, has_ctx, ctx_bytes) }
+    fn capture_guest_context() -> Option<Vec<u8>> { wd_capture_guest_context(WD_SLOT_HEX_WMI_2) }
     fn loader_main_module() -> win32_t3_diag_wmi_2.LoaderMainModule {
         let .Some((base, size, _)) = wb_get_module_by_name("") else { return .None }
         let path = wb_module_path(base) ?? ""
@@ -635,8 +664,16 @@ priv layer WaveDiagWmi2Host: win32_t3_diag_wmi_2.DiagWmi2Host needs {
         if rc != port_wave_abi.WAVE_HOST_OK { return (0u32, 0u32) }
         (wb_lo32(rep.r0), port_guest_mem.GuestMemSys.rd_u32(sc.0))
     }
-    fn wer_is_hang_disabled(_event_type: str, _app_name: str, _app_path: str, _hwnd: u64) -> bool { true }
-    fn wer_publish_machine_report(_report_dir: str, _report_wer_bytes: [u8]) -> bool { false }
+    fn wer_is_hang_disabled(_event_type: str, app_name: str, _app_path: str, _hwnd: u64) -> bool {
+        wd_wmi2_wer_root_disabled(WD_HKEY_CURRENT_USER, app_name)
+            || wd_wmi2_wer_root_disabled(WB_HKEY_LOCAL_MACHINE, app_name)
+    }
+    fn wer_publish_machine_report(report_dir: str, report_wer_bytes: [u8]) -> bool {
+        if report_dir.is_empty() { return false }
+        let .Ok(attrs) = wb_vfs_get_attrs_err(report_dir) else { return false }
+        if (attrs & WB_ATTR_DIR) == 0u32 || (attrs & WB_ATTR_REPARSE) != 0u32 { return false }
+        wb_write_file_atomic("$report_dir\\Report.wer", "wer", report_wer_bytes).is_ok()
+    }
     fn load_datafile_message(path: str, msg_id: u32, lang_id: u16) -> Option<str> {
         let enc = win32_rt_base.utf8_to_utf16le_z(path)
         let .Some(sc) = wb_scratch_alloc(enc.len() + 4096u64) else { return .None }
@@ -896,10 +933,22 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
         let _ = wb_dispatch_export("advapi32.dll", "SetServiceStatus", a)
     }
 
-    fn wow_get_descriptor(_segptr: u32, _ldt_entry_va: u64) -> bool { false }
-    fn wow_get_vdm_pointer(_vp: u32, _bytes: u32, _prot_mode: bool) -> u32 { 0u32 }
-    fn btcpu_get_context(_thread: u64, _process: u64, _ctx_va: u64) -> Option<i32> { .None }
-    fn btcpu_set_context(_thread: u64, _process: u64, _ctx_va: u64) -> Option<i32> { .None }
+    fn wow_get_descriptor(segptr: u32, ldt_entry_va: u64) -> bool {
+        let a: [u64; 2] = [segptr.to_u64(), ldt_entry_va]
+        wd_peer_call(WD_SLOT_HEX_WMI_3, "wow32.dll", "WOWGetDescriptor", a, true) is .Some(v) && v != 0u64
+    }
+    fn wow_get_vdm_pointer(vp: u32, bytes: u32, prot_mode: bool) -> u32 {
+        let a: [u64; 3] = [vp.to_u64(), bytes.to_u64(), if prot_mode { 1u64 } else { 0u64 }]
+        if wd_peer_call(WD_SLOT_HEX_WMI_3, "wow32.dll", "WOWGetVDMPointer", a, true) is .Some(v) { wb_lo32(v) } else { 0u32 }
+    }
+    fn btcpu_get_context(thread: u64, process: u64, ctx_va: u64) -> Option<i32> {
+        let a: [u64; 4] = [thread, process, 0u64, ctx_va]
+        if wd_peer_call(WD_SLOT_HEX_WMI_3, "wow64cpu.dll", "BTCpuGetContext", a, true) is .Some(v) { .Some(wb_lo32(v).cast_signed()) } else { .None }
+    }
+    fn btcpu_set_context(thread: u64, process: u64, ctx_va: u64) -> Option<i32> {
+        let a: [u64; 4] = [thread, process, 0u64, ctx_va]
+        if wd_peer_call(WD_SLOT_HEX_WMI_3, "wow64cpu.dll", "BTCpuSetContext", a, true) is .Some(v) { .Some(wb_lo32(v).cast_signed()) } else { .None }
+    }
     fn ntstatus_to_dos_error(status: i32) -> Option<u32> {
         let a: [u64; 1] = [status.to_i64().cast_unsigned()]
         let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_NTSTATUS_TO_DOS, 1u64, a)
@@ -994,8 +1043,15 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
     }
 
     fn hostname() -> Option<str> { wb_computer_name() }
-    fn cpu_brand() -> Option<str> { .None }
-    fn hw_model() -> Option<str> { .None }
+    fn cpu_brand() -> Option<str> {
+        if wd_wmi3_reg_hklm_str("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString") is .Some(s) {
+            return .Some(move s)
+        }
+        wb_get_env("PROCESSOR_IDENTIFIER")
+    }
+    fn hw_model() -> Option<str> {
+        wd_wmi3_reg_hklm_str("HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName")
+    }
     fn os_product_version() -> Option<str> {
         let (maj, min, bld, _) = wb_rtl_get_version()?
         .Some("$maj.$min.$bld")
@@ -1047,9 +1103,9 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
         wb_local_time_from_utc(boot_utc)
     }
     fn username() -> Option<str> { wb_user_name() }
-    fn gpu_info() -> Option<win32_t3_diag_wmi_3.HostGpuInfo> { .None }
-    fn network_interfaces() -> Vec<win32_t3_diag_wmi_3.HostNetIface> { [] }
-    fn sound_devices() -> Vec<win32_t3_diag_wmi_3.HostSoundDevice> { [] }
+    fn gpu_info() -> Option<win32_t3_diag_wmi_3.HostGpuInfo> { wd_wmi3_gpu_info() }
+    fn network_interfaces() -> Vec<win32_t3_diag_wmi_3.HostNetIface> { wd_wmi3_network_interfaces() }
+    fn sound_devices() -> Vec<win32_t3_diag_wmi_3.HostSoundDevice> { wd_wmi3_sound_devices() }
     fn process_info() -> Option<win32_t3_diag_wmi_3.HostProcessInfo> {
         let (pid, _) = wb_pid_tid()?
         let path = wb_module_path(0u64) ?? ""
@@ -1057,5 +1113,5 @@ priv layer WaveDiagWmi3Host: win32_t3_diag_wmi_3.DiagWmi3Host needs {
         let cmdline = wb_command_line() ?? ""
         .Some(win32_t3_diag_wmi_3.HostProcessInfo { pid, ppid: 0u32, exe_name: move exe_name, cmdline: move cmdline })
     }
-    fn cache_sizes_bytes() -> Option<(u64, u64)> { .None }
+    fn cache_sizes_bytes() -> Option<(u64, u64)> { wd_wmi3_cache_sizes_bytes() }
 }

@@ -14,17 +14,6 @@ priv fn ws_stage_res_id(dst: u64, cap: u64, text: str) -> Option<(u64, u64)> nee
     .Some((dst, n))
 }
 
-priv fn ws_empty_staged() -> win32_t3_os_admin_2.HostStagedTemp {
-    win32_t3_os_admin_2.HostStagedTemp {
-        ok: false
-        error: WS_ERR_NOT_SUPPORTED
-        temp_name: ""
-        temp_path: ""
-        stamp: win32_t3_os_admin_2.FileStamp {}
-        token: 0u64
-    }
-}
-
 priv fn ws_ptr2(v: Option<u64>) -> win32_t3_os_admin_2.HostPtrResult {
     if v is .Some(p) { .Handled(p) } else { .Unavailable }
 }
@@ -37,7 +26,9 @@ priv fn ws_bool2(v: Option<bool>) -> win32_t3_os_admin_2.HostBoolResult {
 // 4. `win32_t3_os_admin_1.OsAdmin1Host`
 // ---------------------------------------------------------------------------
 
-priv layer WaveOsAdmin1Host: win32_t3_os_admin_1.OsAdmin1Host needs {
+priv layer WaveOsAdmin1Host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_os_admin_1.OsAdmin1Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -70,7 +61,7 @@ priv layer WaveOsAdmin1Host: win32_t3_os_admin_1.OsAdmin1Host needs {
     fn get_current_process_id() -> u32 { if ws_pid_tid() is .Some((pid, _)) { pid } else { 1u32 } }
     fn get_current_session_id() -> u32 { ws_session_id() ?? 1u32 }
     fn get_current_thread_id() -> u32 { if ws_pid_tid() is .Some((_, tid)) { tid } else { 1u32 } }
-    fn resolve_thread_id(_thread_handle: u64) -> Option<u32> { .None }
+    fn resolve_thread_id(thread_handle: u64) -> Option<u32> { ws_resolve_thread_id(thread_handle) }
     fn current_filetime() -> u64 { ws_now_filetime() ?? 0u64 }
     fn get_env(name: str) -> Option<str> {
         let a: [u64; 0] = []
@@ -146,7 +137,7 @@ priv layer WaveOsAdmin1Host: win32_t3_os_admin_1.OsAdmin1Host needs {
         let .Some(ok) = ws_call_export("advapi32.dll", "DuplicateTokenEx", a) else { return .Err(WS_ERR_NO_TOKEN) }
         if ok == 0u64 { .Err(ws_last_err_or(WS_ERR_NO_TOKEN)) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) }
     }
-    fn get_user_profile_dir(_token_handle: u64) -> Result<str, u32> { .Err(WS_ERR_NOT_SUPPORTED) }
+    fn get_user_profile_dir(token_handle: u64) -> Result<str, u32> { ws_get_user_profile_dir(token_handle) }
     fn is_valid_event(event_handle: u64) -> bool {
         let a: [u64; 1] = [event_handle]
         if ws_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 2u64, a) is .Some(r) { r.r0 != 0u64 && r.r1 == 2u64 } else { false }
@@ -274,20 +265,22 @@ priv layer WaveOsAdmin1Host: win32_t3_os_admin_1.OsAdmin1Host needs {
         let _ = ws_call_export("win32u.dll", "NtGdiFlush", a)
     }
 
-    fn list_lan_adapter_names() -> Vec<str> { [] }
+    fn list_lan_adapter_names() -> Vec<str> { ws_list_lan_adapter_names() }
     fn net_get_any_dc_name(server: u64, domain: u64, pp_buf: u64) -> u32 {
         let a: [u64; 3] = [server, domain, pp_buf]
         if ws_call_export("netapi32.dll", "NetGetAnyDCName", a) is .Some(r) { ws_u32(r) } else { WS_ERR_NO_SUCH_DOMAIN }
     }
-    fn wts_query_config() -> Option<win32_t3_os_admin_1.WtsConfigInfo> { .None }
-    fn wts_set_config(_cfg: win32_t3_os_admin_1.WtsConfigInfo) {}
+    fn wts_query_config() -> Option<win32_t3_os_admin_1.WtsConfigInfo> { ws_wts_query_config(sh) }
+    fn wts_set_config(cfg: win32_t3_os_admin_1.WtsConfigInfo) { ws_wts_set_config(cfg) }
 }
 
 // ---------------------------------------------------------------------------
 // 5. `win32_t3_os_admin_2.OsAdmin2Host`
 // ---------------------------------------------------------------------------
 
-priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
+priv layer WaveOsAdmin2Host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_os_admin_2.OsAdmin2Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -369,13 +362,14 @@ priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
     fn current_pid() -> Option<u32> { if ws_pid_tid() is .Some((pid, _)) { .Some(pid) } else { .None } }
     fn current_tid() -> Option<u32> { if ws_pid_tid() is .Some((_, tid)) { .Some(tid) } else { .None } }
     fn current_session_id() -> Option<u32> { ws_session_id() }
-    fn active_console_session_id() -> Option<u32> { .None }
-    fn thread_count() -> Option<u32> { .None }
-    fn handle_count() -> Option<u32> { .None }
+    fn active_console_session_id() -> Option<u32> { ws_active_console_session_id() }
+    fn thread_count() -> Option<u32> { ws_thread_count() }
+    fn handle_count() -> Option<u32> { ws_handle_count() }
     fn computer_name() -> Option<str> { ws_sys_name(2u64) }
     fn user_name() -> Option<str> { ws_sys_name(3u64) }
     fn process_basename() -> Option<str> { ws_basename(ws_module_path(0u64)?) }
     fn winstation_name(session_id: u32) -> Option<str> {
+        if ws_slot_owned_here(sh, SLOT_T3_OS_ADMIN_1) { return .None }
         let sc = ws_scratch_alloc(128u64)?
         defer ws_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u16(sc.0, 0u16)
@@ -438,7 +432,7 @@ priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
         let a: [u64; 1] = [cp.to_u64()]
         if ws_call_export("kernel32.dll", "IsValidCodePage", a) is .Some(v) { .Some(v != 0u64) } else { .None }
     }
-    fn resource_language_order() -> Vec<u32> { [0x0409u32, 0u32] }
+    fn resource_language_order() -> Vec<u32> { ws_resource_language_order() }
     fn now_filetime() -> Option<u64> { ws_now_filetime() }
     fn fill_system_info(out_va: u64) -> bool {
         let a: [u64; 1] = [out_va]
@@ -506,7 +500,7 @@ priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
         let a: [u64; 2] = [sc.0, if next == 0u32 { 0x80u64 } else { next.to_u64() }]
         if ws_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 6u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
     }
-    fn is_protected_write(_win_path: str) -> bool { false }
+    fn is_protected_write(win_path: str) -> bool { ws_is_protected_write(win_path) }
     fn list_dir(win_path: str) -> Option<Vec<win32_t3_os_admin_2.HostDirEntry>> {
         let raw = ws_list_dir(win_path)?
         let out: Vec<win32_t3_os_admin_2.HostDirEntry> = Vec.with_capacity(raw.len())
@@ -570,11 +564,15 @@ priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
     }
     fn extract_cab_files(_cab_win: str, _expand_dir_win: str, _files: [str]) -> i32 { WS_E_NOTIMPL }
 
-    fn stage_create_temp_from_source(_s: str, _d: str, _p: str) -> win32_t3_os_admin_2.HostStagedTemp { ws_empty_staged() }
-    fn stage_reuse_temp(_t: str, _s: win32_t3_os_admin_2.FileStamp) -> win32_t3_os_admin_2.HostStagedTemp { ws_empty_staged() }
-    fn stage_keep_temp(_t: u64) -> win32_t3_os_admin_2.HostStagedTemp { ws_empty_staged() }
-    fn stage_install_temp(_t: u64, _d: str) -> u32 { WS_ERR_NOT_SUPPORTED }
-    fn stage_discard_temp(_t: u64) {}
+    fn stage_create_temp_from_source(s: str, d: str, p: str) -> win32_t3_os_admin_2.HostStagedTemp {
+        ws_stage_create_temp_from_source(s, d, p)
+    }
+    fn stage_reuse_temp(t: str, s: win32_t3_os_admin_2.FileStamp) -> win32_t3_os_admin_2.HostStagedTemp {
+        ws_stage_reuse_temp(t, s)
+    }
+    fn stage_keep_temp(t: u64) -> win32_t3_os_admin_2.HostStagedTemp { ws_stage_keep_temp(t) }
+    fn stage_install_temp(t: u64, d: str) -> u32 { ws_stage_install_temp(t, d) }
+    fn stage_discard_temp(t: u64) { ws_stage_discard_temp(t) }
 
     fn reg_open_key(root: u64, subkey: str, access: u32) -> win32_t3_os_admin_2.HostHandleResult {
         match ws_reg_open(root, subkey, access) {
@@ -628,8 +626,8 @@ priv layer WaveOsAdmin2Host: win32_t3_os_admin_2.OsAdmin2Host needs {
         let ptr = ws_op(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 5u64, la)?.r0
         ws_read_bytes(ptr, sz)
     }
-    fn create_process(_c: str, _d: Option<str>, _f: u32) -> win32_t3_os_admin_2.HostProcessResult {
-        win32_t3_os_admin_2.HostProcessResult { ok: false, error: WS_ERR_NOT_SUPPORTED, process_handle: 0u64 }
+    fn create_process(c: str, d: Option<str>, f: u32) -> win32_t3_os_admin_2.HostProcessResult {
+        ws_create_process(c, d, f)
     }
     fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 { ws_wait_single(handle, timeout_ms) }
     fn close_handle(handle: u64) -> bool { ws_close_handle(handle) }

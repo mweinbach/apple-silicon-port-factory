@@ -93,7 +93,7 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
         let (base, _, _) = wb_get_module_by_name(q)?
         .Some(base)
     }
-    fn symbolize(_addr: u64) -> Option<str> { .None }
+    fn symbolize(addr: u64) -> Option<str> { wd_symbolize(addr) }
     fn lookup_function_entry(addr: u64) -> Option<win32_dbghelp_ext.HostRuntimeFunction> {
         wb_lookup_runtime_fn(addr)
     }
@@ -101,11 +101,9 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
         wb_lookup_runtime_fn(addr)
     }
     fn get_thread_selector_entry(
-        _thread: u64,
-        _selector: u32,
-    ) -> win32_dbghelp_ext.HostSelectorResult {
-        win32_dbghelp_ext.HostSelectorResult { err: WB_ERR_NOT_SUPPORTED, descriptor: [0u8; 8] }
-    }
+        thread: u64,
+        selector: u32,
+    ) -> win32_dbghelp_ext.HostSelectorResult { wd_get_thread_selector_entry(thread, selector) }
     fn is_window(hwnd: u64) -> Option<bool> {
         let (ok, live) = wb_is_window(hwnd)
         if ok { .Some(live) } else { .None }
@@ -114,8 +112,8 @@ priv layer WaveDbghelpExtHost: win32_dbghelp_ext.DbghelpExtHost needs {
         let (major, minor, build, csd) = wb_rtl_get_version()?
         .Some(win32_dbghelp_ext.HostOsVersion { major, minor, build, csd: move csd })
     }
-    fn capture_guest_context() -> Option<Vec<u8>> { .None }
-    fn other_threads() -> Option<Vec<win32_dbghelp_ext.HostThreadSnapshot>> { .None }
+    fn capture_guest_context() -> Option<Vec<u8>> { wd_capture_guest_context(SLOT_HEX_DBGHELP_EXT) }
+    fn other_threads() -> Option<Vec<win32_dbghelp_ext.HostThreadSnapshot>> { wd_other_threads() }
     fn unix_timestamp_secs() -> Option<u32> {
         let ft = wb_utc_filetime()?
         if ft < WB_FT_UNIX_EPOCH { return .Some(0u32) }
@@ -326,9 +324,9 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
     port_wave_abi.WaveHostSys,
 } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
-    fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
-    fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool {
-        wb_probe(addr, len, false)
+    fn output_span_token(addr: u64, len: u64) -> u64 { wd_watch_capture(WD_KIND_PDH_SPAN, addr, len) ?? 0u64 }
+    fn output_span_still_valid(addr: u64, len: u64, token: u64) -> bool {
+        if token == 0u64 { wb_probe(addr, len, false) } else { wd_watch_live(WD_KIND_PDH_SPAN, token) }
     }
     fn process_heap_alloc(bytes: u64, zero: bool) -> u64 { wb_heap_alloc(bytes, zero).1 }
     fn process_heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
@@ -420,7 +418,7 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
         let ut = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
         .Some(std.u64.saturating_mul(std.u64.saturating_add(kt, ut), 100u64))
     }
-    fn sample_process_vm() -> Option<win32_pdh_perf_ext.ProcessVmMetrics> { .None }
+    fn sample_process_vm() -> Option<win32_pdh_perf_ext.ProcessVmMetrics> { wd_pdh_sample_process_vm() }
     fn sample_avail_phys_bytes() -> Option<u64> {
         let .Some(sc) = wb_scratch_alloc(64u64) else { return .None }
         defer wb_scratch_free(sc)
@@ -631,17 +629,15 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
         port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64)
     }
 
-    fn sql_connect(_dsn: str) -> u64 fails { win32_pdh_perf_ext.PdhError } {
-        fail .Code(win32_pdh_perf_ext.PDH_SQL_CONNECT_FAILED)
-    }
-    fn sql_disconnect(_conn: u64) {}
-    fn sql_exec(_conn: u64, _sql: str) -> i32 { win32_pdh_perf_ext.PDH_SQL_EXEC_DIRECT_FAILED }
+    fn sql_connect(dsn: str) -> u64 fails { win32_pdh_perf_ext.PdhError } { wd_pdh_sql_connect(dsn)? }
+    fn sql_disconnect(conn: u64) { wd_pdh_sql_disconnect(conn) }
+    fn sql_exec(conn: u64, sql: str) -> i32 { wd_pdh_sql_exec(conn, sql) }
     fn sql_query(
-        _conn: u64,
-        _sql: str,
-        _col_types: [u8],
+        conn: u64,
+        sql: str,
+        col_types: [u8],
     ) -> Vec<Vec<win32_pdh_perf_ext.SqlCell>> fails { win32_pdh_perf_ext.PdhError } {
-        fail .Code(win32_pdh_perf_ext.PDH_SQL_FETCH_FAILED)
+        wd_pdh_sql_query(conn, sql, col_types)?
     }
 
     fn is_window(hwnd: u64) -> bool {
@@ -807,7 +803,7 @@ priv layer WavePdhPerfExtHost: win32_pdh_perf_ext.PdhPerfExtHost needs {
     fn stop_pla_collector(_collector_id: u64) {}
 
     fn wbem_numeric_map(
-        _class_name: str,
-        _property_name: str,
-    ) -> Option<Vec<win32_pdh_perf_ext.WbemMapEntry>> { .None }
+        class_name: str,
+        property_name: str,
+    ) -> Option<Vec<win32_pdh_perf_ext.WbemMapEntry>> { wd_pdh_wbem_numeric_map(class_name, property_name) }
 }

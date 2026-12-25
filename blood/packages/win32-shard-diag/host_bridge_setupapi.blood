@@ -280,17 +280,17 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     }
     fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
     fn stage_copy(
-        _src: str,
-        _dst: str,
-        _raw: bool,
-        _overwrite: bool,
+        src: str,
+        dst: str,
+        raw: bool,
+        overwrite: bool,
     ) -> win32_setupapi_core.HostStagedCopy fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+        wd_setup_stage_copy(src, dst, raw, overwrite)?
     }
-    fn publish_staged_copy(_token: u64, _overwrite: bool) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    fn publish_staged_copy(token: u64, overwrite: bool) fails { win32_setupapi_core.HostErr } {
+        wd_setup_publish_staged(token, overwrite)?
     }
-    fn discard_staged_copy(_token: u64) {}
+    fn discard_staged_copy(token: u64) { wd_setup_discard_staged(token) }
     fn file_version(guest: str) -> Option<win32_setupapi_core.HostFileVersion> {
         let (version, has_lang, lang) = wb_file_version(guest)?
         .Some(win32_setupapi_core.HostFileVersion { version, has_lang, lang })
@@ -397,18 +397,14 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
             fail win32_setupapi_core.HostErr.of(wb_err_or(rep.win32_err, WB_ERR_ACCESS_DENIED))
         }
     }
-    fn take_ownership_file(_path: str) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
-    }
-    fn install_catalog(_source: str, _selected: Option<str>) -> str fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    fn take_ownership_file(path: str) fails { win32_setupapi_core.HostErr } { wd_setup_take_ownership(path)? }
+    fn install_catalog(source: str, selected: Option<str>) -> str fails { win32_setupapi_core.HostErr } {
+        wd_setup_install_catalog(source, selected)?
     }
     fn scm_apply_services(
-        _adds: Vec<win32_setupapi_core.HostServiceSpec>,
-        _deletes: Vec<str>,
-    ) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
-    }
+        adds: Vec<win32_setupapi_core.HostServiceSpec>,
+        deletes: Vec<str>,
+    ) fails { win32_setupapi_core.HostErr } { wd_setup_scm_apply(adds, deletes)? }
 
     fn get_inf_sources(_hinf: u64) -> Option<Vec<win32_setupapi_core.HostInfSource>> { .None }
     fn set_inf_user_dir(_hinf: u64, _id: u32, _dir: Option<str>) {}
@@ -474,14 +470,14 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     }
     fn device_ids(_set: u64, _device_key: u64, _compatible: bool) -> Vec<str> { [] }
     fn device_driver_text(_set: u64, _device_key: u64, _pid: u32) -> Option<str> { .None }
-    fn is_excluded_class(_class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    fn is_excluded_class(class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
+        wd_setup_is_excluded_class(class_guid)?
     }
     fn has_device_installer(_set: u64, _device_key: u64) -> bool fails { win32_setupapi_core.HostErr } {
         fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
     }
-    fn has_class_installer(_class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+    fn has_class_installer(class_guid: [u8; 16]) -> bool fails { win32_setupapi_core.HostErr } {
+        wd_setup_has_class_installer(class_guid)?
     }
     fn open_dev_reg_key(
         set: u64,
@@ -527,12 +523,12 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
     }
     fn cm_update_hw_prof_flags(
         _set: u64,
-        _devinst: u32,
-        _hw_profile: u32,
-        _set_mask: u32,
-        _clear_mask: u32,
+        devinst: u32,
+        hw_profile: u32,
+        set_mask: u32,
+        clear_mask: u32,
     ) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
+        wd_setup_cm_update_hw_prof_flags(devinst, hw_profile, set_mask, clear_mask)?
     }
     fn cm_disable_devnode(devinst: u32) fails { win32_setupapi_core.HostErr } {
         let a: [u64; 2] = [devinst.to_u64(), 0u64]
@@ -572,19 +568,19 @@ priv layer WaveSetupApiCoreHost: win32_setupapi_core.SetupApiCoreHost needs {
         }
     }
     fn cm_set_devnode_reg_prop(
-        _devinst: u32,
-        _prop_id: u32,
-        _data: Vec<u8>,
-    ) fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED)
-    }
+        devinst: u32,
+        prop_id: u32,
+        data: Vec<u8>,
+    ) fails { win32_setupapi_core.HostErr } { wd_setup_cm_set_reg_prop(devinst, prop_id, data)? }
 }
 
 // ---------------------------------------------------------------------------
 // 2. `WaveSetupApiBHost` (`win32-setupapi-b`, slot `0x10`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveSetupApiBHost: win32_setupapi_b.SetupApiBHost needs {
+priv layer WaveSetupApiBHost(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_setupapi_b.SetupApiBHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -681,10 +677,15 @@ priv layer WaveSetupApiBHost: win32_setupapi_b.SetupApiBHost needs {
     }
 
     fn ensure_hid_started() {}
-    fn hid_devices() -> Vec<win32_setupapi_b.HostHidDevice> { [] }
-    fn hid_max_inst() -> u32 { 0u32 }
+    fn hid_devices() -> Vec<win32_setupapi_b.HostHidDevice> { wd_setup_b_hid_devices() }
+    fn hid_max_inst() -> u32 {
+        let devs = wd_setup_b_hid_devices()
+        let mx: u32 = 0u32
+        for i in 0u64..devs.len() { mx = std.num.max(mx, devs[i].inst) }
+        mx
+    }
     fn hid_handle_devinst(_hfile: u64) -> Option<(u32, bool)> { .None }
-    fn display_adapter() -> Option<win32_setupapi_b.HostDisplayAdapter> { .None }
+    fn display_adapter() -> Option<win32_setupapi_b.HostDisplayAdapter> { wd_setup_b_display_adapter() }
 
     fn get_thread_locale() -> u32 { wb_get_thread_locale() }
     fn windows_dir() -> str { wb_vfs_special_dir_w(0u64) ?? "C:\\Windows" }
@@ -836,8 +837,10 @@ priv layer WaveSetupApiBHost: win32_setupapi_b.SetupApiBHost needs {
     fn extract_cab_member(_cab_path: str, _member: str, _max_bytes: u64) -> Result<Vec<u8>, u32> {
         .Err(WB_ERR_NOT_SUPPORTED)
     }
-    fn inf_get_section_rows(_hinf: u64, _section: str) -> Option<Vec<win32_setupapi_b.InfRow>> { .None }
-    fn inf_validate_win4(_win_path: str) -> bool { false }
+    fn inf_get_section_rows(hinf: u64, section: str) -> Option<Vec<win32_setupapi_b.InfRow>> {
+        wd_setup_b_inf_rows(sh, hinf, section)
+    }
+    fn inf_validate_win4(win_path: str) -> bool { wd_setup_b_inf_validate_win4(win_path) }
     fn get_file_version_info(win_path: str) -> Option<(u64, u16)> {
         let (ver, _, lang) = wb_file_version(win_path)?
         .Some((ver, lang))

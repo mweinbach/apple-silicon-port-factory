@@ -285,7 +285,27 @@ priv layer WaveMsiCHost(
         }
     }
 
-    fn install_do_action(_handle: u32, _action: str) -> u32 { 1626u32 }
+    fn install_do_action(handle: u32, action: str) -> u32 {
+        let ava = wb_stage_u16z(action)
+        if ava == 0u64 { return WB_ERR_NOT_ENOUGH_MEM }
+        defer wb_scratch_free(ava)
+        provide { WaveMsiCoreHost(sh) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                    .Claimed { lease, value } => {
+                        let rc = if value.is_empty() {
+                            WB_ERR_INVALID_HANDLE
+                        } else {
+                            win32_msi_core.msi_do_action(mut value[0], handle, ava, true)
+                        }
+                        tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                        rc
+                    }
+                    .Reentrant | .Contended | .Invalid => 1626u32
+                }
+            }
+        }
+    }
 
     fn install_set_target_path(handle: u32, folder: str, path: str) -> u32 {
         let fva = wb_stage_u16z(folder)
@@ -449,7 +469,14 @@ priv layer WaveMsiCHost(
         }
     }
 
-    fn note_msi_config_change() {}
+    fn note_msi_config_change() {
+        sh.with { tbl =>
+            if tbl.try_claim<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B) is .Claimed { lease, value } {
+                if !value.is_empty() { win32_msi_b.note_msi_config_change(mut value[0]) }
+                tbl.release<Vec<win32_msi_b.MsiBState>>(SLOT_MSI_B, move lease, move value)
+            }
+        }
+    }
 
     fn msi_configure_feature_w(product: str, feature: str, state: i32) -> u32 {
         let pva = wb_stage_u16z(product)
@@ -629,15 +656,15 @@ priv layer WaveMsiCHost(
         WB_ERR_SUCCESS
     }
 
-    // No POSIX `lstat`/`O_NOFOLLOW` pinned-fd unlink opcode in `WaveHost` v2; fail closed.
-    fn fs_resolve_existing_inode_ro(_normalized: str) -> Result<Option<win32_msi_c.FileInode>, u32> {
-        .Err(WB_ERR_ACCESS_DENIED)
+    // Confined file inode lookup and delete pin (`0x0706` subop 11 + `0x1701..0x1703`).
+    fn fs_resolve_existing_inode_ro(normalized: str) -> Result<Option<win32_msi_c.FileInode>, u32> {
+        msi_c_resolve_inode_ro(normalized)
     }
-    fn fs_pin_file_for_delete(_normalized: str) -> Result<Option<win32_msi_c.PinnedFile>, u32> {
-        .Err(WB_ERR_ACCESS_DENIED)
+    fn fs_pin_file_for_delete(normalized: str) -> Result<Option<win32_msi_c.PinnedFile>, u32> {
+        msi_c_pin_file_for_delete(normalized)
     }
-    fn fs_commit_pinned_delete(_token: u64) -> u32 { WB_ERR_ACCESS_DENIED }
-    fn fs_release_pinned_file(_token: u64) {}
+    fn fs_commit_pinned_delete(token: u64) -> u32 { msi_c_commit_pinned_delete(token) }
+    fn fs_release_pinned_file(token: u64) { msi_c_release_pinned_file(token) }
 
     // --- Guest registry, token elevation, ACL preflight, special folders ---
     fn reg_open_key(root: u64, subkey: str, sam: u32) -> Result<u64, u32> { wb_reg_open(root, subkey, sam) }
@@ -709,12 +736,12 @@ priv layer WaveMsiCHost(
         wb_reg_set(hkey, name, WB_REG_DWORD, b.view_of())
     }
 
-    // `WAVE_OP_SEC_ACCESS_CHECK` / `WAVE_OP_SEC_DESCRIPTOR_OP` are `NOT_SUPPORTED` (`-6`).
-    fn reg_preflight_access(_hkey: u64, _desired: u32, _allow_repair: bool) -> Result<bool, u32> {
-        .Err(WB_ERR_ACCESS_DENIED)
+    // Registry ACL preflight & repair (`0x1005` / `0x1006`).
+    fn reg_preflight_access(hkey: u64, desired: u32, allow_repair: bool) -> Result<bool, u32> {
+        msi_c_reg_preflight_access(hkey, desired, allow_repair)
     }
-    fn reg_ensure_access_with_repair(_parent: u64, _child: str, _desired: u32) -> u32 {
-        WB_ERR_ACCESS_DENIED
+    fn reg_ensure_access_with_repair(parent: u64, child: str, desired: u32) -> u32 {
+        msi_c_reg_ensure_access_with_repair(parent, child, desired)
     }
 
     fn token_is_elevated() -> bool {

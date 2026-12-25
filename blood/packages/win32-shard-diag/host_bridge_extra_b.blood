@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// WaveHost v2 helpers for `SetupApiCoreHost` (SCM/CM/class registry),
+/// `SetupApiBHost` (display/INF/HID), and `DiagWmi3Host` (GPU/NIC/audio/cache/
+/// CPU/BIOS/WoW64) inside `win32_shard_diag`.
+namespace win32_shard_diag
+
+priv fn wd_file_id_raw(
+    h: u64,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sc = wb_scratch_alloc(64u64)?
+    defer wb_scratch_free(sc)
+    let a: [u64; 2] = [h, sc.0]
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+    let hi = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 44u64).to_u64()
+    let lo = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 48u64).to_u64()
+    .Some((attrs, (hi << 32u64) | lo))
+}
+
+priv fn wd_stage_w_opt(va: u64, s_opt: Option<str>) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = s_opt else { return (0u64, va) }
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    if !wb_stage_bytes(va, enc.view_of()) { return (0u64, va) }
+    (va, va + enc.len())
+}
+
+// ---------------------------------------------------------------------------
+// `SetupApiCoreHost` (`0x0F`) SCM, CM, and class registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_setup_scm_apply(
+    adds: Vec<win32_setupapi_core.HostServiceSpec>,
+    deletes: Vec<str>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
+    if adds.is_empty() && deletes.is_empty() { return }
+    let oa: [u64; 3] = [0u64, 0u64, 0x000F_003Fu64] // SC_MANAGER_ALL_ACCESS
+    let (orc, orep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 0u64, oa)
+    if orc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+    let h_scm = orep.r0
+    if h_scm == 0u64 { fail win32_setupapi_core.HostErr.of(wb_err_or(orep.win32_err, WB_ERR_ACCESS_DENIED)) }
+    defer {
+        let ca: [u64; 1] = [h_scm]
+        let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, ca)
+    }
+    for i in 0u64..adds.len() {
+        let sp = adds[i]
+        let deps_b = std.bytes.Bytes.new()
+        for di in 0u64..sp.dependencies.len() {
+            let de = win32_rt_base.utf8_to_utf16le_z(sp.dependencies[di])
+            deps_b.push_bytes(de.view_of())
+        }
+        let has_deps = !deps_b.is_empty()
+        if has_deps { deps_b.push_u16_le(0u16) }
+        let est = (sp.name.len() + sp.binary.len() + 256u64) * 4u64 + deps_b.len() + 256u64
+        let .Some(sc) = wb_scratch_alloc(est) else { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_scratch_free(sc)
+        let desc_ptr_va = sc.0
+        let cur = sc.0 + 16u64
+        let (nm_va, c1) = wd_stage_w_opt(cur, .Some(sp.name.clone()))
+        let (dp_va, c2) = wd_stage_w_opt(c1, sp.display)
+        let (bn_va, c3) = wd_stage_w_opt(c2, .Some(sp.binary.clone()))
+        let (gr_va, c4) = wd_stage_w_opt(c3, sp.group)
+        let (ds_va, c5) = wd_stage_w_opt(c4, sp.description)
+        let dep_va: u64 = if has_deps {
+            let _ = wb_stage_bytes(c5, deps_b.view_of())
+            c5
+        } else {
+            0u64
+        }
+        let ca: [u64; 13] = [
+            h_scm, nm_va, dp_va, 0x000F_01FFu64, sp.service_type.to_u64(),
+            sp.start_type.to_u64(), sp.error_control.to_u64(), bn_va, gr_va,
+            0u64, dep_va, 0u64, 0u64,
+        ]
+        let (crc, crep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 5u64, ca)
+        let h_svc: u64 = if crc == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
+            crep.r0
+        } else if crc == port_wave_abi.WAVE_HOST_OK && crep.win32_err == 1073u32 { // ERROR_SERVICE_EXISTS
+            let osa: [u64; 3] = [h_scm, nm_va, 0x000F_01FFu64]
+            let (osrc, osrep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 2u64, osa)
+            if osrc != port_wave_abi.WAVE_HOST_OK || osrep.r0 == 0u64 {
+                fail win32_setupapi_core.HostErr.of(wb_err_or(osrep.win32_err, WB_ERR_ACCESS_DENIED))
+            }
+            let hs = osrep.r0
+            let cha: [u64; 11] = [
+                hs, sp.service_type.to_u64(), sp.start_type.to_u64(), sp.error_control.to_u64(),
+                bn_va, gr_va, 0u64, dep_va, 0u64, 0u64, dp_va,
+            ]
+            let (chrc, chrep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 14u64, cha)
+            if chrc != port_wave_abi.WAVE_HOST_OK || chrep.r0 == 0u64 {
+                let xa: [u64; 1] = [hs]
+                let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, xa)
+                fail win32_setupapi_core.HostErr.of(wb_err_or(chrep.win32_err, WB_ERR_GEN_FAILURE))
+            }
+            hs
+        } else {
+            let e = if crc != port_wave_abi.WAVE_HOST_OK { WB_ERR_NOT_SUPPORTED } else { wb_err_or(crep.win32_err, WB_ERR_GEN_FAILURE) }
+            fail win32_setupapi_core.HostErr.of(e)
+        }
+        if ds_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(desc_ptr_va, ds_va)
+            let c2a: [u64; 3] = [h_svc, 1u64, desc_ptr_va] // SERVICE_CONFIG_DESCRIPTION
+            let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 15u64, c2a)
+        }
+        let xa: [u64; 1] = [h_svc]
+        let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, xa)
+    }
+    for i in 0u64..deletes.len() {
+        let enc = win32_rt_base.utf8_to_utf16le_z(deletes[i])
+        let .Some(sc) = wb_scratch_alloc(enc.len()) else { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY) }
+        defer wb_scratch_free(sc)
+        if !wb_stage_bytes(sc.0, enc.view_of()) { fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER) }
+        let osa: [u64; 3] = [h_scm, sc.0, 0x0001_0000u64] // DELETE
+        let (osrc, osrep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 2u64, osa)
+        if osrc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+        if osrep.r0 == 0u64 {
+            if osrep.win32_err == 1060u32 { continue } // ERROR_SERVICE_DOES_NOT_EXIST
+            fail win32_setupapi_core.HostErr.of(wb_err_or(osrep.win32_err, WB_ERR_ACCESS_DENIED))
+        }
+        let hs = osrep.r0
+        let da: [u64; 1] = [hs]
+        let (drc, drep) = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 7u64, da)
+        let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, da)
+        if drc != port_wave_abi.WAVE_HOST_OK || (drep.r0 == 0u64 && drep.win32_err != 1072u32) {
+            fail win32_setupapi_core.HostErr.of(wb_err_or(drep.win32_err, WB_ERR_GEN_FAILURE))
+        }
+    }
+}
+
+priv fn wd_setup_is_excluded_class(
+    class_guid: [u8; 16],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
+    let sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\${wd_format_guid_braced(class_guid)}"
+    let hk = match wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, sub, WB_KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return false }
+            fail win32_setupapi_core.HostErr.of(e)
+        }
+    }
+    defer { let _ = wb_reg_close(hk) }
+    match wb_reg_query_w(hk, .Some("NoUseClass")) {
+        .Ok(_) => return true
+        .Err(e) if e != WB_ERR_FILE_NOT_FOUND => fail win32_setupapi_core.HostErr.of(e)
+        _ => {}
+    }
+    match wb_reg_query_w(hk, .Some("NoInstallClass")) {
+        .Ok(_) => true
+        .Err(e) if e == WB_ERR_FILE_NOT_FOUND => false
+        .Err(e) => fail win32_setupapi_core.HostErr.of(e)
+    }
+}
+
+priv fn wd_setup_has_class_installer(
+    class_guid: [u8; 16],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
+    let sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\${wd_format_guid_braced(class_guid)}"
+    let hk = match wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, sub, WB_KEY_READ) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return false }
+            fail win32_setupapi_core.HostErr.of(e)
+        }
+    }
+    defer { let _ = wb_reg_close(hk) }
+    match wb_reg_query_w(hk, .Some("Installer32")) {
+        .Ok((ty, data)) => (ty == 1u32 || ty == 2u32) && !wd_decode_utf16z(data.view_of()).trim().is_empty()
+        .Err(e) if e == WB_ERR_FILE_NOT_FOUND => false
+        .Err(e) => fail win32_setupapi_core.HostErr.of(e)
+    }
+}
+
+priv fn wd_setup_cm_update_hw_prof_flags(
+    devinst: u32,
+    hw_profile: u32,
+    set_mask: u32,
+    clear_mask: u32,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
+    let .Some(sc) = wb_scratch_alloc(1040u64) else { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_scratch_free(sc)
+    let fl_va = sc.0
+    let id_va = sc.0 + 16u64
+    let ia: [u64; 4] = [devinst.to_u64(), id_va, 512u64, 0u64]
+    let (irc, irep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_Device_IDW", ia, true)
+    if irc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+    if wb_lo32(irep.r0) != 0u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(wb_lo32(irep.r0))) }
+    port_guest_mem.GuestMemSys.wr_u32(fl_va, 0u32)
+    let ga: [u64; 4] = [id_va, hw_profile.to_u64(), fl_va, 0u64]
+    let (grc, grep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Get_HW_Prof_FlagsW", ga, true)
+    if grc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+    let gcr = wb_lo32(grep.r0)
+    if gcr != 0u32 && gcr != 37u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(gcr)) }
+    let cur = port_guest_mem.GuestMemSys.rd_u32(fl_va)
+    let next = (cur & (0xFFFF_FFFFu32 ^ clear_mask)) | set_mask
+    let sa: [u64; 4] = [id_va, next.to_u64(), hw_profile.to_u64(), 0u64]
+    let (src, srep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Set_HW_Prof_FlagsW", sa, true)
+    if src != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+    if wb_lo32(srep.r0) != 0u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(wb_lo32(srep.r0))) }
+}
+
+priv fn wd_setup_cm_set_reg_prop(
+    devinst: u32,
+    prop_id: u32,
+    data: Vec<u8>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
+    let .Some(sc) = wb_scratch_alloc(if data.is_empty() { 16u64 } else { data.len() }) else {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_ENOUGH_MEMORY)
+    }
+    defer wb_scratch_free(sc)
+    let buf_va = if data.is_empty() { 0u64 } else {
+        if !wb_stage_bytes(sc.0, data.view_of()) { fail win32_setupapi_core.HostErr.of(WB_ERR_INVALID_PARAMETER) }
+        sc.0
+    }
+    let a: [u64; 6] = [devinst.to_u64(), prop_id.to_u64(), WD_REG_MULTI_SZ.to_u64(), buf_va, data.len(), 0u64]
+    let (rc, rep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "CM_Set_DevNode_Registry_PropertyW", a, true)
+    if rc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
+    if wb_lo32(rep.r0) != 0u32 { fail win32_setupapi_core.HostErr.of(wb_cr_to_win32(wb_lo32(rep.r0))) }
+}
+
+// ---------------------------------------------------------------------------
+// `SetupApiBHost` (`0x10`) display, INF, and HID helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_setup_b_display_adapter() -> Option<win32_setupapi_b.HostDisplayAdapter> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    // flags = 0 => real adapter identity only (no synthetic fallback).
+    let (rc, _, raw) = wb_buf_bytes(port_wave_abi.WAVE_OP_GPU_KMT_OP, 0u64, 0u64, empty, 512u64, 8192u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 76u64 { return .None }
+    let s = raw.view_of()
+    let luid = std.bytes.load_u64_le(s, 0u64)
+    let ven = wd_rd_u32_le(s, 16u64)
+    let dev = wd_rd_u32_le(s, 20u64)
+    let sub = wd_rd_u32_le(s, 24u64)
+    let rev = wd_rd_u32_le(s, 28u64)
+    if ven == 0u32 && dev == 0u32 && luid == 0u64 { return .None }
+    let desc = if wd_read_lp(s, 72u64) is .Some((d, _)) { move d } else { "" }
+    let iface = ""
+    let (rc9, _, raw9) = wb_buf_bytes(port_wave_abi.WAVE_OP_GPU_KMT_OP, 9u64, 0u64, empty, 512u64, 8192u64)
+    if rc9 == port_wave_abi.WAVE_HOST_OK {
+        if wd_read_lp(raw9.view_of(), 0u64) is .Some((nm9, next9)) {
+            if desc.is_empty() && !nm9.is_empty() { desc = move nm9 }
+            if wd_read_lp(raw9.view_of(), next9) is .Some((if9, _)) { iface = move if9 }
+        }
+    }
+    let pb = std.bytes.Bytes.with_capacity(48u64)
+    pb.push_str("PCI\\VEN_")
+    wd_push_hex_upper(mut pb, (ven & 0xFFFFu32).to_u64(), 4u64)
+    pb.push_str("&DEV_")
+    wd_push_hex_upper(mut pb, (dev & 0xFFFFu32).to_u64(), 4u64)
+    pb.push_str("&SUBSYS_")
+    wd_push_hex_upper(mut pb, sub.to_u64(), 8u64)
+    pb.push_str("&REV_")
+    wd_push_hex_upper(mut pb, (rev & 0xFFu32).to_u64(), 2u64)
+    let pci_id = std.text.from_utf8_lossy(pb.view_of())
+    let inst_id = "$pci_id\\0&0&0"
+    if iface.is_empty() { iface = "\\\\?\\PCI#VEN_0000" }
+    .Some(win32_setupapi_b.HostDisplayAdapter {
+        name: move desc
+        vendor_name: wd_vendor_name(ven)
+        vendor_id: ven
+        device_id: dev
+        subsys_id: sub
+        pci_id: move pci_id
+        instance_id: move inst_id
+        interface_path: move iface
+        adapter_luid: luid
+    })
+}
+
+priv fn wd_setup_b_inf_rows(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hinf: u64,
+    section: str,
+) -> Option<Vec<win32_setupapi_b.InfRow>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hinf == 0u64 || hinf == WB_INVALID_HANDLE || section.is_empty() { return .None }
+    let core_res: Option<Vec<win32_setupapi_b.InfRow>> = provide { WaveSetupApiCoreHost } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_setupapi_core.SetupApiCoreState>>(SLOT_SETUPAPI_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Option<Vec<win32_setupapi_b.InfRow>> = if value.is_empty() {
+                        .None
+                    } else {
+                        match win32_setupapi_core.inf_collect_rows(mut value[0], hinf, section) {
+                            .Ok(rows) => {
+                                let mapped: Vec<win32_setupapi_b.InfRow> = Vec.with_capacity(rows.len())
+                                for r in move rows {
+                                    mapped.push(win32_setupapi_b.InfRow { key: move r.key, fields: move r.fields })
+                                }
+                                .Some(move mapped)
+                            }
+                            .Err(_) => .None
+                        }
+                    }
+                    tbl.release<Vec<win32_setupapi_core.SetupApiCoreState>>(SLOT_SETUPAPI_CORE, move lease, move value)
+                    move out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    if core_res.is_some() { return move core_res }
+    .None
+}
+
+priv fn wd_setup_b_inf_validate_win4(win_path: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Ok(data) = wb_vfs_read_all(win_path, 4u64 * 1024u64 * 1024u64) else { return false }
+    let .Ok(doc) = win32_setupapi_core.parse_inf_doc(0u64, win_path, data.view_of(), .None, 2u32) else {
+        return false
+    }
+    let udirs: Map<u32, str> = Map.new()
+    let sig_opt = provide { WaveSetupApiCoreHost } {
+        win32_setupapi_core.inf_doc_value(doc, udirs, "Version", "Signature")
+    }
+    let .Some(sig) = sig_opt else { return false }
+    let t = sig.trim()
+    std.text.eq_ignore_ascii_case(t, "$$Windows NT$$")
+        || std.text.eq_ignore_ascii_case(t, "$$Chicago$$")
+        || std.text.eq_ignore_ascii_case(t, "$$Windows 95$$")
+}
+
+priv fn wd_setup_b_hid_devices() -> Vec<win32_setupapi_b.HostHidDevice> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(2048u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let guid_va = sc.0
+    let ifd_va = sc.0 + 16u64 // SP_DEVICE_INTERFACE_DATA (32B)
+    let did_va = sc.0 + 48u64 // SP_DEVINFO_DATA (32B)
+    let req_va = sc.0 + 80u64
+    let ha_va = sc.0 + 96u64 // HIDD_ATTRIBUTES (12B)
+    let det_va = sc.0 + 128u64
+    let ga: [u64; 1] = [guid_va]
+    let (grc, _) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 7u64, ga)
+    if grc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let ca: [u64; 4] = [guid_va, 0u64, 0u64, 0x12u64] // DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    let (crc, crep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 0u64, ca)
+    if crc != port_wave_abi.WAVE_HOST_OK || crep.r0 == 0u64 || crep.r0 == WB_INVALID_HANDLE { return [] }
+    let hset = crep.r0
+    defer { let xa: [u64; 1] = [hset]; let _ = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 6u64, xa) }
+    let out: Vec<win32_setupapi_b.HostHidDevice> = []
+    for idx in 0u64..128u64 {
+        let z = Vec.zeroed_u8(64u64)
+        let _ = wb_stage_bytes(ifd_va, z.view_of())
+        port_guest_mem.GuestMemSys.wr_u32(ifd_va, 32u32)
+        let ea: [u64; 5] = [hset, 0u64, guid_va, idx, ifd_va]
+        let (erc, erep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 2u64, ea)
+        if erc != port_wave_abi.WAVE_HOST_OK || erep.r0 == 0u64 { break }
+        port_guest_mem.GuestMemSys.wr_u32(did_va, 32u32)
+        port_guest_mem.GuestMemSys.wr_u32(det_va, 8u32) // sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) on x64
+        port_guest_mem.GuestMemSys.wr_u32(req_va, 0u32)
+        let da: [u64; 6] = [hset, ifd_va, det_va, 1800u64, req_va, did_va]
+        let (drc, drep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 3u64, da)
+        if drc != port_wave_abi.WAVE_HOST_OK || drep.r0 == 0u64 { continue }
+        let dpath = wb_read_wstr(det_va + 4u64, 896u64) ?? ""
+        if dpath.is_empty() { continue }
+        let devinst = port_guest_mem.GuestMemSys.rd_u32(did_va + 20u64)
+        let vid: u16 = 0u16
+        let pid: u16 = 0u16
+        let ver: u16 = 0u16
+        if wb_vfs_open_w(dpath, 0u32, WB_FILE_SHARE_ALL, WB_OPEN_EXISTING, WB_ATTR_NORMAL) is .Ok(fh) {
+            port_guest_mem.GuestMemSys.wr_u32(ha_va, 12u32)
+            let aa: [u64; 2] = [fh, ha_va]
+            let (arc, arep) = wb_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 8u64, aa)
+            if arc == port_wave_abi.WAVE_HOST_OK && arep.r0 != 0u64 {
+                vid = port_guest_mem.GuestMemSys.rd_u16(ha_va + 4u64)
+                pid = port_guest_mem.GuestMemSys.rd_u16(ha_va + 6u64)
+                ver = port_guest_mem.GuestMemSys.rd_u16(ha_va + 8u64)
+            }
+            let _ = wb_close_handle(fh)
+        }
+        out.push(win32_setupapi_b.HostHidDevice {
+            inst: if devinst != 0u32 { devinst } else { (idx + 1u64).to_u32() }
+            path: move dpath
+            vendor_id: vid
+            product_id: pid
+            version: ver
+            usage_page: 0u16
+            usage: 0u16
+            location: 0u32
+            device_id: idx + 1u64
+            bluetooth: false
+            connected: true
+            product: ""
+            container_id: .None
+        })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// `DiagWmi3Host` (`0xB2`) helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_wmi3_reg_hklm_str(subkey: str, name: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let hk = wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, subkey, WB_KEY_READ).ok()?
+    defer { let _ = wb_reg_close(hk) }
+    let (ty, data) = wb_reg_query_w(hk, .Some(name.clone())).ok()?
+    if ty != 1u32 && ty != 2u32 { return .None }
+    let s = wd_decode_utf16z(data.view_of()).trim()
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn wd_wmi3_gpu_info() -> Option<win32_t3_diag_wmi_3.HostGpuInfo> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    let (rc, _, raw) = wb_buf_bytes(port_wave_abi.WAVE_OP_GPU_KMT_OP, 0u64, 0u64, empty, 512u64, 8192u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || raw.len() < 76u64 { return .None }
+    let s = raw.view_of()
+    let umd = std.bytes.load_u64_le(s, 8u64)
+    let ven = wd_rd_u32_le(s, 16u64)
+    let dev = wd_rd_u32_le(s, 20u64)
+    let vram = std.bytes.load_u64_le(s, 32u64)
+    if ven == 0u32 && dev == 0u32 && vram == 0u64 { return .None }
+    let name = if wd_read_lp(s, 72u64) is .Some((d, _)) { move d } else { "" }
+    let v0 = (umd >> 48u64) & 0xFFFFu64
+    let v1 = (umd >> 32u64) & 0xFFFFu64
+    let v2 = (umd >> 16u64) & 0xFFFFu64
+    let v3 = umd & 0xFFFFu64
+    .Some(win32_t3_diag_wmi_3.HostGpuInfo {
+        name: move name
+        vram_bytes: vram
+        pci_device_id: dev
+        vendor_id: ven
+        vendor_name: wd_vendor_name(ven)
+        driver_version: if umd != 0u64 { "$v0.$v1.$v2.$v3" } else { "" }
+    })
+}
+
+priv fn wd_prefix_to_mask(prefix: u8) -> str {
+    let p = if prefix > 32u8 { 32u8 } else { prefix }
+    let m: u32 = if p == 0u8 { 0u32 } else { 0xFFFF_FFFFu32 << (32u8 - p).to_u32() }
+    let b0 = (m >> 24u32) & 0xFFu32
+    let b1 = (m >> 16u32) & 0xFFu32
+    let b2 = (m >> 8u32) & 0xFFu32
+    let b3 = m & 0xFFu32
+    "$b0.$b1.$b2.$b3"
+}
+
+priv fn wd_wmi3_network_interfaces() -> Vec<win32_t3_diag_wmi_3.HostNetIface> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sz_sc) = wb_scratch_alloc(16u64) else { return [] }
+    defer wb_scratch_free(sz_sc)
+    let cap: u64 = 16_384u64
+    let .Some(buf_sc) = wb_scratch_alloc(cap) else { return [] }
+    defer wb_scratch_free(buf_sc)
+    port_guest_mem.GuestMemSys.wr_u32(sz_sc.0, cap.to_u32())
+    let a: [u64; 5] = [2u64, 0u64, 0u64, buf_sc.0, sz_sc.0] // AF_INET
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_NET_ADAPTERS, 0u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let st = wb_lo32(rep.r0)
+    if st == 111u32 {
+        let need = port_guest_mem.GuestMemSys.rd_u32(sz_sc.0).to_u64()
+        if need == 0u64 || need > 1_048_576u64 { return [] }
+        wb_scratch_free(buf_sc)
+        let .Some(nb) = wb_scratch_alloc(need) else { return [] }
+        buf_sc = nb
+        port_guest_mem.GuestMemSys.wr_u32(sz_sc.0, need.to_u32())
+        let a2: [u64; 5] = [2u64, 0u64, 0u64, buf_sc.0, sz_sc.0]
+        let (rc2, rep2) = wb_op(port_wave_abi.WAVE_OP_NET_ADAPTERS, 0u64, a2)
+        if rc2 != port_wave_abi.WAVE_HOST_OK { return [] }
+        st = wb_lo32(rep2.r0)
+    }
+    if st != 0u32 { return [] }
+    let out: Vec<win32_t3_diag_wmi_3.HostNetIface> = []
+    let cur = buf_sc.0
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 256u64 {
+        guard += 1u64
+        let idx = port_guest_mem.GuestMemSys.rd_u32(cur + 4u64)
+        let next = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(cur + 16u64)
+        let uni = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+        let mac_len = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cur + 88u64).to_u64(), 8u64)
+        let oper = port_guest_mem.GuestMemSys.rd_u32(cur + 104u64)
+        let mac_opt: Option<str> = if mac_len == 6u64 {
+            let mb = std.bytes.Bytes.with_capacity(17u64)
+            for mi in 0u64..6u64 {
+                if mi > 0u64 { mb.push_byte(58u8) }
+                wd_push_hex_upper(mut mb, port_guest_mem.GuestMemSys.rd_u8(cur + 80u64 + mi).to_u64(), 2u64)
+            }
+            .Some(std.text.from_utf8_lossy(mb.view_of()))
+        } else {
+            .None
+        }
+        let ipv4: Vec<str> = []
+        let masks: Vec<str> = []
+        let ucur = uni
+        let ug: u64 = 0u64
+        while ucur != 0u64 && ug < 64u64 {
+            ug += 1u64
+            let sa = port_guest_mem.GuestMemSys.rd_u64(ucur + 16u64)
+            let plen = port_guest_mem.GuestMemSys.rd_u8(ucur + 56u64)
+            if sa != 0u64 && port_guest_mem.GuestMemSys.rd_u16(sa) == 2u16 {
+                let i0 = port_guest_mem.GuestMemSys.rd_u8(sa + 4u64)
+                let i1 = port_guest_mem.GuestMemSys.rd_u8(sa + 5u64)
+                let i2 = port_guest_mem.GuestMemSys.rd_u8(sa + 6u64)
+                let i3 = port_guest_mem.GuestMemSys.rd_u8(sa + 7u64)
+                ipv4.push("$i0.$i1.$i2.$i3")
+                masks.push(wd_prefix_to_mask(plen))
+            }
+            ucur = port_guest_mem.GuestMemSys.rd_u64(ucur + 8u64)
+        }
+        out.push(win32_t3_diag_wmi_3.HostNetIface {
+            index: idx
+            name: wb_read_cstr(name_va, 260u64) ?? ""
+            mac: move mac_opt
+            ipv4: move ipv4
+            masks: move masks
+            is_up: oper == 1u32
+        })
+        cur = next
+    }
+    move out
+}
+
+priv fn wd_wmi3_sound_devices() -> Vec<win32_t3_diag_wmi_3.HostSoundDevice> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u64; 0] = []
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 5u64, empty) // waveOutGetNumDevs
+    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
+    let n = std.num.min(wb_lo32(rep.r0).to_u64(), 64u64)
+    if n == 0u64 { return [] }
+    let .Some(sc) = wb_scratch_alloc(96u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let out: Vec<win32_t3_diag_wmi_3.HostSoundDevice> = []
+    for i in 0u64..n {
+        let a: [u64; 3] = [i, sc.0, 84u64] // WAVEOUTCAPSW (84B, szPname at +8, 32 wchars)
+        if wd_peer_call(WD_SLOT_HEX_WMI_3, "winmm.dll", "waveOutGetDevCapsW", a, true) is .Some(r) && wb_lo32(r) == 0u32 {
+            let nm = wb_read_wstr(sc.0 + 8u64, 32u64) ?? ""
+            if !nm.is_empty() {
+                out.push(win32_t3_diag_wmi_3.HostSoundDevice { uid: "waveout-$i", name: move nm })
+            }
+        }
+    }
+    move out
+}
+
+priv fn wd_wmi3_cache_sizes_bytes() -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wb_scratch_alloc(4096u64)?
+    defer wb_scratch_free(sc)
+    let len_va = sc.0
+    let buf_va = sc.0 + 16u64
+    let cap: u64 = 4080u64
+    port_guest_mem.GuestMemSys.wr_u32(len_va, cap.to_u32())
+    // RelationCache = 2
+    let a: [u64; 3] = [2u64, buf_va, len_va]
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_SYS_INFO, 5u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let used = std.num.min(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64(), cap)
+    let l1_b: u64 = 0u64
+    let l2_b: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 16u64 <= used {
+        let rel = port_guest_mem.GuestMemSys.rd_u32(buf_va + off)
+        let sz = port_guest_mem.GuestMemSys.rd_u32(buf_va + off + 4u64).to_u64()
+        if sz < 16u64 || off + sz > used { break }
+        if rel == 2u32 {
+            let lvl = port_guest_mem.GuestMemSys.rd_u8(buf_va + off + 8u64)
+            let csz = port_guest_mem.GuestMemSys.rd_u32(buf_va + off + 12u64).to_u64()
+            if lvl == 1u8 { l1_b = std.num.max(l1_b, csz) }
+            else if lvl == 2u8 { l2_b = std.num.max(l2_b, csz) }
+        }
+        off += sz
+    }
+    if l1_b == 0u64 && l2_b == 0u64 { .None } else { .Some((l1_b, l2_b)) }
+}

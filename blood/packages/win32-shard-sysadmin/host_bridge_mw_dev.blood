@@ -46,7 +46,7 @@ priv layer WaveMiddleware2Host: win32_t3_middleware_2.Middleware2Host needs {
         let r = ws_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, a)?
         if r.r0 == 0u64 { .None } else { .Some((r.r0, port_guest_mem.GuestMemSys.rd_u32(sc.0))) }
     }
-    fn set_thread_name(_handle: u64, _name: str) {}
+    fn set_thread_name(handle: u64, name: str) { ws_set_thread_name(handle, name) }
     fn current_thread_id() -> u64 { if ws_pid_tid() is .Some((_, tid)) { tid.to_u64() } else { 0u64 } }
     fn exit_current_thread(code: u32) {
         let a: [u64; 1] = [code.to_u64()]
@@ -58,14 +58,26 @@ priv layer WaveMiddleware2Host: win32_t3_middleware_2.Middleware2Host needs {
         let a: [u64; 0] = []
         ws_call_export("physx3common_x64.dll", "?PxCreateCollection@@YAPEAVPxCollection@physx@@XZ", a) ?? 0u64
     }
-    fn physx_configured_version() -> Option<str> { .None }
+    fn physx_configured_version() -> Option<str> {
+        let a: [u64; 0] = []
+        let s = ws_op_str(port_wave_abi.WAVE_OP_ENV_GET, 6u64, a, "PORT_PHYSX_VERSION", 128u64)?
+        if s.is_empty() { .None } else { .Some(move s) }
+    }
     fn physx_on_completion_task(_task_va: u64, _run_fn_va: u64) -> bool { false }
     fn cohtml_on_first_advance(_view_id: u32) {}
     fn cohtml_on_advance(_view_id: u32, _advance_count: u32) {}
     fn cohtml_on_register_event(_view_id: u32, _event_name: str, _handler_va: u64) {}
     fn cohtml_on_trigger_event(_view_id: u32, _advance_count: u32, _event_name: Option<str>) {}
-    fn nvcloth_debug_nan_enabled() -> bool { false }
-    fn report_boundary_nan(_where_name: str, _addr: u64, _count: u64, _detail: str) {}
+    fn nvcloth_debug_nan_enabled() -> bool {
+        let a: [u64; 0] = []
+        if ws_op_str(port_wave_abi.WAVE_OP_ENV_GET, 6u64, a, "PORT_NVCLOTH_DEBUG_NAN", 32u64) is .Some(v) {
+            return v == "1" || std.text.eq_ignore_ascii_case(v, "true")
+        }
+        false
+    }
+    fn report_boundary_nan(where_name: str, addr: u64, count: u64, detail: str) {
+        ws_op_send_text(port_wave_abi.WAVE_OP_LOG_TRACE, 1u16, "[nan] $where_name addr=$addr count=$count $detail")
+    }
     fn log_message(level: u32, tag: str, message: str) {
         ws_op_send_text(port_wave_abi.WAVE_OP_LOG_TRACE, if level >= 2u32 { 1u16 } else { 0u16 }, "[$tag] $message")
     }
@@ -679,7 +691,7 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
     }
 
     fn query_performance_counter() -> Option<(i64, i64)> { ws_qpc() }
-    fn stall_us(_micros: u32) -> bool { false }
+    fn stall_us(micros: u32) -> bool { ws_stall_us(micros) }
     fn yield_now() { ws_yield() }
     fn get_system_time() -> Option<[u16; 8]> {
         let sc = ws_scratch_alloc(16u64)?
@@ -732,11 +744,11 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
     }
     fn reg_delete_key(hkey: u64, subkey: str) -> u32 { ws_reg_delete_key(hkey, subkey, 0u64) }
     fn reg_delete_tree_if_child_string(
-        _root: u64, _subkey: str, _h_child: u64,
-        _child_name: str, _value_name: str, _expected: str,
-    ) -> bool { false }
+        root: u64, subkey: str, h_child: u64,
+        child_name: str, value_name: str, expected: str,
+    ) -> bool { ws_reg_delete_tree_if_child_string(root, subkey, h_child, child_name, value_name, expected) }
 
-    fn scm_query_service_state(_service_name: str) -> Option<u32> { .None }
+    fn scm_query_service_state(service_name: str) -> Option<u32> { ws_scm_query_service_state(service_name) }
 
     fn get_thread_iso639_lang() -> Option<u16> {
         let s = ws_locale_info(0x0400u32, 0x0059u32)?
@@ -803,13 +815,19 @@ priv layer WaveDevStor1Host: win32_t3_dev_stor_1.DevStor1Host needs {
         if rc == 0u32 { .Ok(()) } else { .Err(rc) }
     }
 
-    fn watch_guest_range(_addr: u64, _len: u64) -> win32_t3_dev_stor_1.HostWatchResult { .Unavailable }
-    fn watch_is_live(_watch_id: u64) -> bool { false }
-    fn watch_release(_watch_id: u64) {}
+    fn watch_guest_range(addr: u64, len: u64) -> win32_t3_dev_stor_1.HostWatchResult {
+        ws_watch_guest_range(addr, len)
+    }
+    fn watch_is_live(watch_id: u64) -> bool { ws_watch_is_live(watch_id) }
+    fn watch_release(watch_id: u64) { ws_watch_release(watch_id) }
     fn etw_register_classic(_control_guid: [u8; 16], _event_guid: [u8; 16]) -> Option<u64> { .None }
     fn etw_unregister_classic(_provider_id: u64) {}
     fn etw_current_logger(_provider_id: u64) -> Option<win32_t3_dev_stor_1.EtwLoggerState> { .None }
-    fn etw_trace_event(_logger: u64, _header_va: u64) {}
+    fn etw_trace_event(logger: u64, header_va: u64) {
+        if logger == 0u64 || header_va == 0u64 { return }
+        let a: [u64; 2] = [logger, header_va]
+        let _ = ws_peer_call(WS_SLOT_HEX_DEV1, "advapi32.dll", "TraceEvent", a, true)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -852,7 +870,7 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     fn ktm_wait_object(_kind: u32, _obj_id: u32, _timeout_ms: u32) -> u32 { WS_ERR_NOT_SUPPORTED }
     fn reset_event(h_event: u64) -> bool { ws_event_op(1u64, h_event) }
     fn set_event(h_event: u64) -> bool { ws_event_op(0u64, h_event) }
-    fn is_valid_iocp(_h_port: u64) -> bool { false }
+    fn is_valid_iocp(h_port: u64) -> bool { ws_is_valid_iocp(h_port) }
     fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, _status: u64) -> bool {
         let a: [u64; 4] = [h_port, bytes.to_u64(), key, overlapped]
         if ws_op(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
@@ -880,10 +898,10 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     fn reg_enum_key_names(hkey: u64) -> Result<Vec<str>, u32> { ws_reg_enum_subkeys(hkey, 0u32) }
     fn reg_query_info_counts(hkey: u64) -> Result<(u32, u32), u32> { ws_reg_query_info_counts(hkey) }
 
-    fn require_privilege(_luid_low: u32) -> u32 { WS_ERR_PRIVILEGE_NOT_HELD }
-    fn power_sleep_enabled() -> bool { false }
-    fn power_lid_present() -> bool { false }
-    fn query_battery_samples() -> Option<win32_t3_dev_stor_2.HostBatteryInput> { .None }
+    fn require_privilege(luid_low: u32) -> u32 { ws_require_privilege(luid_low) }
+    fn power_sleep_enabled() -> bool { ws_power_cap_byte(5u64) }
+    fn power_lid_present() -> bool { ws_power_cap_byte(2u64) }
+    fn query_battery_samples() -> Option<win32_t3_dev_stor_2.HostBatteryInput> { ws_query_battery_samples() }
     fn query_power_timeouts() -> win32_t3_dev_stor_2.PowerTimeouts { win32_t3_dev_stor_2.PowerTimeouts.default() }
     fn query_display_power_on() -> Option<bool> { .None }
     fn query_low_power_mode() -> Option<bool> { .None }

@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// WaveHost v2 peer-call (`0x1704`), shared-handle (`0x1701..0x1703`),
+/// security descriptor (`0x1005`/`0x1006`), CMS trust (`0x0F08`), read-only
+/// `win32-msi` view forwarding, and MSI in-shard session helpers for
+/// `win32_shard_data`.
+namespace win32_shard_data
+
+priv const WB_SLOT_HEX_MSI_CORE: u64 = 0x58u64
+priv const WB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
+priv const WB_KIND_MSI_PINNED: u64 = 0x5A01u64
+priv const WB_ATTR_REPARSE: u32 = 0x0400u32
+
+// ---------------------------------------------------------------------------
+// `0x1704` peer export call (with `reserved = caller_slot` and `preserve_le`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_peer_call_rep(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let key = std.bytes.Bytes.with_capacity(dll.len() + sym.len() + 1u64)
+    key.push_str(dll)
+    key.push_byte(0u8)
+    key.push_str(sym)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = if preserve_le { 3u64 } else { 2u64 }
+    req.flags = if preserve_le { WB_PEER_FLAG_PRESERVE_LE } else { 0u16 }
+    req.reserved = caller_slot
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let n = args.len()
+    let spill: u64 = 0u64
+    if n <= 7u64 {
+        req.nargs = n.to_u32()
+        if n > 0u64 { req.a1 = args[0] }
+        if n > 1u64 { req.a2 = args[1] }
+        if n > 2u64 { req.a3 = args[2] }
+        if n > 3u64 { req.a4 = args[3] }
+        if n > 4u64 { req.a5 = args[4] }
+        if n > 5u64 { req.a6 = args[5] }
+        if n > 6u64 { req.a7 = args[6] }
+    } else {
+        spill = wb_stage_args(args)
+        if spill == 0u64 { return (port_wave_abi.WAVE_HOST_UNAVAILABLE, move rep) }
+        req.args_ptr = spill
+        req.nargs = n.to_u32()
+    }
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, key.view_of(), mut empty)
+    wb_scratch_free(spill)
+    (rc, move rep)
+}
+
+priv fn wb_peer_call(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wb_peer_call_rep(caller_slot, dll, sym, args, preserve_le)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1701..0x1703` shared handle registry & LUID allocator
+// ---------------------------------------------------------------------------
+
+priv fn wb_alloc_luid() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = wb_scratch_alloc(16u64)
+    if va == 0u64 { return 0u64 }
+    defer wb_scratch_free(va)
+    wb_wr_u64(va, 0u64)
+    let a: [u64; 1] = [va]
+    let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 0u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return 0u64 }
+    wb_rd_u64(va)
+}
+
+priv fn wb_sh_reg_bytes(
+    kind: u64,
+    key: u64,
+    val: u64,
+    flags: u64,
+    extra: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if extra.len() > 4096u64 { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, extra, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wb_sh_lookup_bytes(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let out = Vec.zeroed_u8(512u64)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        let need = rep.out_len.to_u64()
+        if need == 0u64 || need > 4096u64 { return .None }
+        out = Vec.zeroed_u8(need)
+        rep = port_wave_abi.WaveHostRep.zero()
+        rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let got = std.num.min(rep.out_len.to_u64(), out.len())
+    .Some((rep.r0, rep.r1, out.slice(0u64, got)))
+}
+
+priv fn wb_sh_remove(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [kind, key]
+    let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some((rep.r0, rep.r1)) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// File identity (`GetFileInformationByHandle`, `0x0706` subop 11) & delete pin
+// ---------------------------------------------------------------------------
+
+priv fn wb_file_info_by_handle(
+    h: u64,
+) -> Option<(u32, u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = wb_scratch_alloc(64u64)
+    if va == 0u64 { return .None }
+    defer wb_scratch_free(va)
+    let a: [u64; 2] = [h, va]
+    let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 11u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    // BY_HANDLE_FILE_INFORMATION: attrs(+0), vol_serial(+28), idx_hi(+44), idx_lo(+48).
+    let attrs = wb_rd_u32(va)
+    let vol = wb_rd_u32(va + 28u64).to_u64()
+    let hi = wb_rd_u32(va + 44u64).to_u64()
+    let lo = wb_rd_u32(va + 48u64).to_u64()
+    .Some((attrs, vol, (hi << 32u64) | lo))
+}
+
+priv fn wb_open_file_attrs_ro(
+    win_path: str,
+    access: u64,
+    share: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pva = wb_stage_u16z(win_path)
+    if pva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+    defer wb_scratch_free(pva)
+    let a: [u64; 7] = [pva, access, share, 0u64, WB_OPEN_EXISTING, 0x0020_0000u64, 0u64]
+    let (rc, rep) = wb_op_fwd(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, a)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WB_ERR_ACCESS_DENIED) }
+    if rep.r0 == WB_INVALID_HANDLE || rep.r0 == 0u64 {
+        return .Err(if rep.win32_err == 0u32 { WB_ERR_FILE_NOT_FOUND } else { rep.win32_err })
+    }
+    .Ok(rep.r0)
+}
+
+priv fn msi_c_resolve_inode_ro(
+    normalized: str,
+) -> Result<Option<win32_msi_c.FileInode>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if normalized.is_empty() || wb_vfs_resolve(normalized).is_none() {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    let st = match wb_get_file_attrs_ex(normalized) {
+        .Ok(v) => v
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            return .Err(e)
+        }
+    }
+    if (st.0 & (WB_ATTR_REPARSE | WB_ATTR_DIR)) != 0u32 {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    let fh = match wb_open_file_attrs_ro(normalized, 0x0080u64, WB_SHARE_ALL) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            return .Err(e)
+        }
+    }
+    defer { let _ = wb_close_handle(fh) }
+    let .Some((attrs, dev, ino)) = wb_file_info_by_handle(fh) else {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    if (attrs & (WB_ATTR_REPARSE | WB_ATTR_DIR)) != 0u32 {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    .Ok(.Some(win32_msi_c.FileInode { dev, ino }))
+}
+
+priv fn msi_c_pin_file_for_delete(
+    normalized: str,
+) -> Result<Option<win32_msi_c.PinnedFile>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if normalized.is_empty() || wb_vfs_resolve(normalized).is_none() {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    let st = match wb_get_file_attrs_ex(normalized) {
+        .Ok(v) => v
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            return .Err(e)
+        }
+    }
+    if (st.0 & (WB_ATTR_REPARSE | WB_ATTR_DIR)) != 0u32 {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    // Pin via open read-attributes handle with full sharing; re-check (dev, ino)
+    // right before unlink since WaveHost v2 exposes no O_NOFOLLOW unlinkat(dirfd).
+    let fh = match wb_open_file_attrs_ro(normalized, 0x0080u64, WB_SHARE_ALL) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            return .Err(e)
+        }
+    }
+    let .Some((attrs, dev, ino)) = wb_file_info_by_handle(fh) else {
+        let _ = wb_close_handle(fh)
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    if (attrs & (WB_ATTR_REPARSE | WB_ATTR_DIR)) != 0u32 {
+        let _ = wb_close_handle(fh)
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    let tok = wb_alloc_luid()
+    if tok == 0u64 {
+        let _ = wb_close_handle(fh)
+        return .Err(WB_ERR_NOT_ENOUGH_MEM)
+    }
+    let payload = std.bytes.Bytes.with_capacity(8u64 + normalized.len())
+    payload.push_u64_le(dev)
+    payload.push_str(normalized)
+    if !wb_sh_reg_bytes(WB_KIND_MSI_PINNED, tok, fh, ino, payload.view_of()) {
+        let _ = wb_close_handle(fh)
+        return .Err(WB_ERR_NOT_ENOUGH_MEM)
+    }
+    .Ok(.Some(win32_msi_c.PinnedFile { token: tok, inode: win32_msi_c.FileInode { dev, ino } }))
+}
+
+priv fn msi_c_commit_pinned_delete(
+    token: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 { return WB_ERR_INVALID_HANDLE }
+    let .Some((fh, exp_ino, extra)) = wb_sh_lookup_bytes(WB_KIND_MSI_PINNED, token) else {
+        return WB_ERR_INVALID_HANDLE
+    }
+    let _ = wb_sh_remove(WB_KIND_MSI_PINNED, token)
+    let fh_open = fh
+    defer { if fh_open != 0u64 { let _ = wb_close_handle(fh_open) } }
+    if extra.len() <= 8u64 { return WB_ERR_ACCESS_DENIED }
+    let exp_dev = std.bytes.load_u64_le(extra.view_of(), 0u64)
+    let path = std.text.from_utf8_lossy(extra.view_of()[8u64..extra.len()])
+    let check = match msi_c_resolve_inode_ro(path) {
+        .Ok(.Some(ino)) => ino
+        .Ok(.None) => return WB_ERR_SUCCESS
+        .Err(e) => return e
+    }
+    if (exp_ino != 0u64 || exp_dev != 0u64) && (check.dev != exp_dev || check.ino != exp_ino) {
+        return WB_ERR_ACCESS_DENIED
+    }
+    let _ = wb_close_handle(fh_open)
+    fh_open = 0u64
+    let rc = wb_delete_file(path)
+    if rc == WB_ERR_FILE_NOT_FOUND || rc == WB_ERR_PATH_NOT_FOUND { WB_ERR_SUCCESS } else { rc }
+}
+
+priv fn msi_c_release_pinned_file(
+    token: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 { return }
+    if wb_sh_remove(WB_KIND_MSI_PINNED, token) is .Some((fh, _)) {
+        let _ = wb_close_handle(fh)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry ACL preflight & repair (`0x1005` / `0x1006`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_is_elevated() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
+    req.subop = 3u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn msi_c_reg_preflight_access(
+    hkey: u64,
+    desired: u32,
+    allow_repair: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hkey == 0u64 { return .Err(WB_ERR_INVALID_HANDLE) }
+    let sc = wb_scratch_alloc(96u64)
+    if sc == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+    defer wb_scratch_free(sc)
+    let sd_ptr_va = sc
+    wb_wr_u64(sd_ptr_va, 0u64)
+    // GetSecurityInfo(hkey, SE_REGISTRY_KEY=4, OWNER|GROUP|DACL=7, ..., &pSD)
+    let ga: [u64; 8] = [hkey, 4u64, 7u64, 0u64, 0u64, 0u64, 0u64, sd_ptr_va]
+    let (grc, grep) = wb_op_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 20u64, ga)
+    if grc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(WB_ERR_ACCESS_DENIED)
+    }
+    let gst = wb_u32(grep.r0)
+    if gst != 0u32 {
+        if gst == WB_ERR_FILE_NOT_FOUND || gst == WB_ERR_NOT_SUPPORTED || gst == WB_ERR_CALL_NOT_IMPL {
+            return .Ok(false)
+        }
+        return .Err(gst)
+    }
+    let sd_va = wb_rd_u64(sd_ptr_va)
+    if sd_va == 0u64 { return .Ok(false) }
+    defer wb_local_free(sd_va)
+    // Measure self-relative SD length via GetSecurityDescriptorLength (`0x1006` subop 2).
+    let la: [u64; 1] = [sd_va]
+    let (lrc, lrep) = wb_op_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 2u64, la)
+    if lrc != port_wave_abi.WAVE_HOST_OK || wb_u32(lrep.r0) < 20u32 || wb_u32(lrep.r0) > 65536u32 {
+        return .Ok(false)
+    }
+    let sd_bytes = wb_read_bytes(sd_va, wb_u32(lrep.r0).to_u64())
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK)
+    req.subop = 11u64
+    req.a0 = 0u64
+    req.a1 = desired.to_u64()
+    // Registry GENERIC_MAPPING: read=0x20019, write=0x20006, exec=0x20019, all=0xF003F.
+    req.a2 = 0x20019u64 | (0x20006u64 << 32u32)
+    req.a3 = 0x20019u64 | (0xF003Fu64 << 32u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let arc = port_wave_abi.host_call_bufs(mut req, mut rep, sd_bytes.view_of(), mut empty)
+    if arc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        return .Ok(false)
+    }
+    if allow_repair && wb_is_elevated() {
+        return .Ok(true)
+    }
+    .Err(WB_ERR_ACCESS_DENIED)
+}
+
+priv fn msi_c_reg_ensure_access_with_repair(
+    parent: u64,
+    child: str,
+    desired: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if parent == 0u64 || child.is_empty() { return WB_ERR_INVALID_PARAM }
+    match wb_reg_open(parent, child, desired) {
+        .Ok(hk) => {
+            wb_reg_close(hk)
+            return WB_ERR_SUCCESS
+        }
+        .Err(e) => {
+            if e != WB_ERR_ACCESS_DENIED { return e }
+        }
+    }
+    if !wb_is_elevated() { return WB_ERR_ACCESS_DENIED }
+    // Open with WRITE_DAC and install a default permissive DACL when repairable.
+    let .Ok(wk) = wb_reg_open(parent, child, 0x0004_0000u32) else { return WB_ERR_ACCESS_DENIED }
+    defer wb_reg_close(wk)
+    let empty_sd: [u64; 8] = [wk, 4u64, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let (src, srep) = wb_op_fwd(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 21u64, empty_sd)
+    if src != port_wave_abi.WAVE_HOST_OK { return WB_ERR_ACCESS_DENIED }
+    let sst = wb_u32(srep.r0)
+    if sst != 0u32 { return sst }
+    match wb_reg_open(parent, child, desired) {
+        .Ok(hk2) => { wb_reg_close(hk2); WB_ERR_SUCCESS }
+        .Err(e2) => e2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only `win32-msi` direct-package queries (`0x1704`, `reserved = 0x58`)
+// ---------------------------------------------------------------------------
+
+priv fn msi_sql_safe_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 96u8 || b == 39u8 || b == 10u8 || b == 13u8 { return false }
+    }
+    true
+}
+
+priv fn msi_ext_db_valid(
+    h_db: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h_db == 0u32 { return false }
+    let a: [u64; 1] = [h_db.to_u64()]
+    let .Some(st) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiGetDatabaseState", a, true) else {
+        return false
+    }
+    wb_i32(st) != -1i32
+}
+
+priv fn msi_ext_open_view(
+    h_db: u32,
+    sql: str,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sva = wb_stage_u16z(sql)
+    let hva = wb_scratch_alloc(8u64)
+    defer { wb_scratch_free(sva); wb_scratch_free(hva) }
+    if sva == 0u64 || hva == 0u64 { return .Err(WB_ERR_NOT_ENOUGH_MEM) }
+    wb_wr_u32(hva, 0u32)
+    let a: [u64; 3] = [h_db.to_u64(), sva, hva]
+    let .Some(rc) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiDatabaseOpenViewW", a, true) else {
+        return .Err(WB_ERR_INVALID_HANDLE)
+    }
+    let code = wb_u32(rc)
+    if code != 0u32 { return .Err(code) }
+    .Ok(wb_rd_u32(hva))
+}
+
+priv fn msi_ext_close(h: u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u32 { return }
+    let a: [u64; 1] = [h.to_u64()]
+    let _ = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiCloseHandle", a, true)
+}
+
+priv fn msi_ext_rec_get_str(
+    h_rec: u32,
+    field: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cva = wb_scratch_alloc(8u64)
+    let bva = wb_scratch_alloc(1024u64)
+    defer { wb_scratch_free(cva); wb_scratch_free(bva) }
+    if cva == 0u64 || bva == 0u64 { return .None }
+    wb_wr_u32(cva, 512u32)
+    let a: [u64; 4] = [h_rec.to_u64(), field.to_u64(), bva, cva]
+    let rc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetStringW", a, true)?)
+    if rc == 0u32 {
+        return .Some(wb_read_wstr(bva, 512u64))
+    }
+    if rc == WB_ERR_MORE_DATA {
+        let need = wb_rd_u32(cva).to_u64() + 1u64
+        if need > 65536u64 { return .None }
+        let big = wb_scratch_alloc(need * 2u64)
+        if big == 0u64 { return .None }
+        defer wb_scratch_free(big)
+        wb_wr_u32(cva, need.to_u32())
+        let a2: [u64; 4] = [h_rec.to_u64(), field.to_u64(), big, cva]
+        if wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetStringW", a2, true)?) == 0u32 {
+            return .Some(wb_read_wstr(big, need))
+        }
+    }
+    .None
+}
+
+priv fn msi_core_host_is_table_persistent(
+    h_db: u32,
+    table: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !msi_ext_db_valid(h_db) { return win32_msi_core.MSICONDITION_ERROR }
+    if !msi_sql_safe_ident(table) { return win32_msi_core.MSICONDITION_NONE }
+    if table == "_Tables" || table == "_Columns" || table == "_Streams" || table == "_Storages" {
+        return win32_msi_core.MSICONDITION_NONE
+    }
+    let sql = "SELECT * FROM `$table`"
+    match msi_ext_open_view(h_db, sql) {
+        .Ok(vh) => {
+            msi_ext_close(vh)
+            win32_msi_core.MSICONDITION_TRUE
+        }
+        .Err(_) => win32_msi_core.MSICONDITION_NONE
+    }
+}
+
+priv fn msi_core_host_get_db_property(
+    h_db: u32,
+    name: str,
+) -> win32_msi_core.HostStringResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !msi_ext_db_valid(h_db) { return win32_msi_core.HostStringResult {} }
+    if !msi_sql_safe_ident(name) {
+        return win32_msi_core.HostStringResult { status: 0u32, value: "" }
+    }
+    let sql = "SELECT `Value` FROM `Property` WHERE `Property`='$name'"
+    let .Ok(vh) = msi_ext_open_view(h_db, sql) else {
+        return win32_msi_core.HostStringResult { status: 0u32, value: "" }
+    }
+    defer msi_ext_close(vh)
+    let ea: [u64; 2] = [vh.to_u64(), 0u64]
+    let erc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiViewExecute", ea, true) ?? 1u64)
+    if erc != 0u32 { return win32_msi_core.HostStringResult { status: 0u32, value: "" } }
+    let rva = wb_scratch_alloc(8u64)
+    if rva == 0u64 { return win32_msi_core.HostStringResult { status: WB_ERR_NOT_ENOUGH_MEM, value: "" } }
+    defer wb_scratch_free(rva)
+    wb_wr_u32(rva, 0u32)
+    let fa: [u64; 2] = [vh.to_u64(), rva]
+    let frc = wb_u32(wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiViewFetch", fa, true) ?? 259u64)
+    if frc != 0u32 { return win32_msi_core.HostStringResult { status: 0u32, value: "" } }
+    let rh = wb_rd_u32(rva)
+    defer msi_ext_close(rh)
+    let val = msi_ext_rec_get_str(rh, 1u32) ?? ""
+    win32_msi_core.HostStringResult { status: 0u32, value: move val }
+}
+
+priv fn msi_core_host_check_stream_field(
+    h_rec: u32,
+    field: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h_rec == 0u32 { return WB_ERR_INVALID_HANDLE }
+    let a: [u64; 1] = [h_rec.to_u64()]
+    let .Some(cnt_u) = wb_peer_call(WB_SLOT_HEX_MSI_CORE, "msi.dll", "MsiRecordGetFieldCount", a, true) else {
+        return WB_ERR_INVALID_HANDLE
+    }
+    let cnt = wb_u32(cnt_u)
+    if cnt == 0xFFFF_FFFFu32 { return WB_ERR_INVALID_HANDLE }
+    if field > cnt { return WB_ERR_INVALID_PARAM }
+    WB_ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Authenticode trust blob verification (`0x0F08` CMS / `WinVerifyTrustEx`)
+// ---------------------------------------------------------------------------
+
+priv fn msi_core_verify_trust_blob(
+    blob: [u8],
+) -> win32_msi_core.HostTrustResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if blob.is_empty() || blob.len() > WB_MAX_IO_BUF {
+        return win32_msi_core.HostTrustResult { hr: -0x7FF4_FF00i32 } // TRUST_E_NOSIGNATURE
+    }
+    // Inspect CMS/PKCS#7 blob via `WAVE_OP_CERT_CMS_VERIFY` (`0x0F08` subop 0).
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CERT_CMS_VERIFY)
+    req.subop = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, blob, mut empty)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return win32_msi_core.HostTrustResult {}
+    }
+    if rep.r0 == 0u64 {
+        return win32_msi_core.HostTrustResult { hr: -0x7FF4_FF00i32 }
+    }
+    // Extract first embedded signer cert DER (`0x0F08` subop 2) and delegate
+    // chain trust decision to `WinVerifyTrust` (`0x0F08` subop 4) via `WTD_CHOICE_BLOB`.
+    let cert_der: Vec<u8> = []
+    if rep.r1 > 0u64 {
+        let out = Vec.zeroed_u8(4096u64)
+        let cr = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CERT_CMS_VERIFY)
+        cr.subop = 2u64
+        cr.a0 = 0u64
+        let crep = port_wave_abi.WaveHostRep.zero()
+        let crc = port_wave_abi.host_call_bufs(mut cr, mut crep, blob, mut out.view_of_mut())
+        if crc == port_wave_abi.WAVE_HOST_OK && crep.out_len > 0u32 {
+            cert_der = out.slice(0u64, std.num.min(crep.out_len.to_u64(), out.len()))
+        }
+    }
+    let sc = wb_scratch_alloc(160u64)
+    let bva = wb_stage_bytes(blob)
+    defer { wb_scratch_free(sc); wb_scratch_free(bva) }
+    if sc == 0u64 || bva == 0u64 {
+        return win32_msi_core.HostTrustResult {}
+    }
+    for i in 0u64..160u64 { port_guest_mem.GuestMemSys.wr_u8(sc + i, 0u8) }
+    // WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE} at sc+0.
+    let guid: [u8; 16] = [
+        0x6Bu8, 0xC5u8, 0xAAu8, 0x00u8, 0x44u8, 0xCDu8, 0xD0u8, 0x11u8,
+        0x8Cu8, 0xC2u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC2u8, 0x95u8, 0xEEu8,
+    ]
+    let _ = (try port_guest_mem.write_from(sc, guid)).is_ok()
+    // WINTRUST_BLOB_INFO (56 B) at sc+16: cbStruct(+0), cbMemObject(+24), pbMemObject(+32).
+    let bi_va = sc + 16u64
+    wb_wr_u32(bi_va, 56u32)
+    wb_wr_u32(bi_va + 24u64, blob.len().to_u32())
+    wb_wr_u64(bi_va + 32u64, bva)
+    // WINTRUST_DATA (88 B) at sc+72: cbStruct(+0)=88, dwUIChoice(+24)=2 (NONE),
+    // fdwRevocationChecks(+28)=0, dwUnionChoice(+32)=3 (BLOB), pBlob(+40)=bi_va,
+    // dwStateAction(+48)=0 (IGNORE).
+    let wd_va = sc + 72u64
+    wb_wr_u32(wd_va, 88u32)
+    wb_wr_u32(wd_va + 24u64, 2u32)
+    wb_wr_u32(wd_va + 32u64, 3u32)
+    wb_wr_u64(wd_va + 40u64, bi_va)
+    let wa: [u64; 3] = [0xFFFF_FFFF_FFFF_FFFFu64, sc, wd_va]
+    let (wrc, wrep) = wb_op_fwd(port_wave_abi.WAVE_OP_CERT_CMS_VERIFY, 4u64, wa)
+    if wrc != port_wave_abi.WAVE_HOST_OK {
+        return win32_msi_core.HostTrustResult {}
+    }
+    let hr = wb_i32(wrep.r0)
+    win32_msi_core.HostTrustResult {
+        hr
+        has_signer_state: !cert_der.is_empty()
+        cert_encoding: if cert_der.is_empty() { 0u32 } else { 1u32 }
+        cert_der: move cert_der
+        encrypted_hash: []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-shard `MsiBHost.msi_db_clone_to_session` (claims `SLOT_MSI_CORE`)
+// ---------------------------------------------------------------------------
+
+priv fn msi_b_clone_db_to_session(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    db_id: u32,
+) -> win32_msi_b.HostMsiHandleResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ui_level = wb_msi_ui_level() ?? 2u32
+    let props: Map<str, str> = Map.new()
+    let cloned_opt: Option<win32_msi_core.MsiDatabase> = sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+            .Claimed { lease, value } => {
+                let out: Option<win32_msi_core.MsiDatabase> = if value.is_empty() {
+                    .None
+                } else {
+                    match value[0].db_pool.get_view(db_id) {
+                        .Some(db) => .Some(msi_clone_core_db(db))
+                        .None => .None
+                    }
+                }
+                tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                move out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(cloned) = move cloned_opt else { return .Err(WB_ERR_INVALID_HANDLE) }
+    if cloned.tables.get_view("Property") is .Some(ptbl) {
+        if ptbl.col_index("Property") is .Some(ki) && ptbl.col_index("Value") is .Some(vi) {
+            for r in 0u64..ptbl.rows.len() {
+                if ki < ptbl.rows[r].len() && vi < ptbl.rows[r].len() {
+                    if ptbl.rows[r][ki] is .Str(ks) && ptbl.rows[r][vi] is .Str(vs) {
+                        props.insert(ks.clone(), vs.clone())
+                    }
+                }
+            }
+        }
+    }
+    provide { WaveMsiCoreHost(sh) } {
+        win32_msi_core.populate_standard_folders(mut props)
+        let lvl_u = (ui_level & 7u32).to_u64()
+        props.insert("UILevel", "$lvl_u")
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_msi_core.MsiCoreState.new()) }
+                    let empty_path: Option<str> = .None
+                    let new_db_id = win32_msi_core.alloc_db_in_pool(mut value[0], std.mem.replace(mut cloned, win32_msi_core.MsiDatabase.new(move empty_path, false)))
+                    let log_id = value[0].active_log_id
+                    win32_msi_core.retain_log(mut value[0], log_id)
+                    let inst = win32_msi_core.MsiInstall {
+                        log_id
+                        ui_level
+                        db_id: new_db_id
+                        properties: std.mem.replace(mut props, Map.new())
+                        modes: Map.new()
+                        feature_attrs: Map.new()
+                        plan: win32_msi_core.FeaturePlan.empty()
+                    }
+                    let h = value[0].installs.insert(move inst)
+                    let res: win32_msi_b.HostMsiHandleResult = if h == 0u32 {
+                        win32_msi_core.release_db(mut value[0], new_db_id)
+                        win32_msi_core.release_log(mut value[0], log_id)
+                        .Err(WB_ERR_NOT_ENOUGH_MEM)
+                    } else {
+                        win32_msi_core.log_opened(mut value[0], log_id, h, ui_level)
+                        .Ok(h)
+                    }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                    move res
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WB_ERR_CALL_NOT_IMPL)
+            }
+        }
+    }
+}
