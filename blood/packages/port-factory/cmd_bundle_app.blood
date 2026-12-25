@@ -29,10 +29,17 @@ priv struct BundleAppArgs {
     aot_max_blocks: Option<u64>
     aot_threads: Option<u32>
     aot_opt: bool
+    no_aot_opt: bool = false
+    aot_budget_light: bool = false
+    no_aot_budget_light: bool = false
     aot_lse2: bool
     no_aot_lse2: bool = false
     static_exe_base: Option<str>
     precompiled_shaders: Option<str> = .None
+    prune_dlls: Option<str> = .None
+    shards_spec: Option<str> = .None
+    extra_dlls_dir: Option<str> = .None
+    include_all_game_dlls: bool = false
     symlink_game: bool
     verify: bool
     codesign_verify: bool
@@ -79,6 +86,158 @@ priv fn run_tool_checked(
         fail runtime_error("$label failed (exit $rc): $detail")
     }
     out
+}
+
+priv fn run_tool_checked_with_env_override(
+    program: str,
+    args: [str],
+    env_override: Option<(str, str)>,
+    label: str,
+) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { CmdError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if env_override is .Some((ek, ev)) {
+        let vars = std.sys.Env.vars()
+        let out_env: Vec<str> = Vec.with_capacity(vars.len() + 1u64)
+        for pair in vars {
+            if pair.0 != ek {
+                out_env.push("${pair.0}=${pair.1}")
+            }
+        }
+        out_env.push("$ek=$ev")
+        cmd.env = .Some(move out_env)
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail runtime_error("failed to spawn '$program': ${err.kind}")
+    }
+    let rc = output_exit_code(out)
+    if rc != 0i32 {
+        let detail = out.stderr.trim()
+        if detail.is_empty() {
+            detail = out.stdout.trim()
+        }
+        if detail.is_empty() {
+            fail runtime_error("$label failed (exit $rc)")
+        }
+        fail runtime_error("$label failed (exit $rc): $detail")
+    }
+    out
+}
+
+/// Resolve `bundle-app`'s effective `RunnerAotFlags`: `--static-aot` defaults
+/// `opt_region` ON (overridable via `--no-aot-opt` or `PORT_AOT_OPT=0`) and
+/// `lse2_tso` OFF; disk `.app` keeps `opt_region` default OFF and `lse2_tso`
+/// equal to `host_lse2`.
+priv fn resolve_bundle_aot_flags(
+    static_aot: bool,
+    aot_opt: bool,
+    no_aot_opt: bool,
+    aot_lse2: bool,
+    no_aot_lse2: bool,
+    host_lse2: bool,
+) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
+    let explicit_opt: Option<bool> = if aot_opt {
+        .Some(true)
+    } else if no_aot_opt {
+        .Some(false)
+    } else {
+        .None
+    }
+    let explicit_lse2: Option<bool> = if aot_lse2 {
+        .Some(true)
+    } else if no_aot_lse2 {
+        .Some(false)
+    } else {
+        .None
+    }
+    let default_opt = static_aot
+    let default_lse2 = if static_aot { false } else { host_lse2 }
+    resolve_runner_aot_flags_with_defaults(explicit_opt, default_opt, explicit_lse2, default_lse2)
+}
+
+priv fn alnum_lower_stem(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch < 128u8 && std.text.is_ascii_alnum(ch) {
+            b.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch })
+        }
+    }
+    b.finish()
+}
+
+/// Precompile additional non-overridden x86-64 DLLs (e.g. dynamic `LoadLibrary`
+/// targets omitted from `port-runner`'s static import closure) into `scratch`
+/// as relocatable `.aot.o` objects when `--include-all-game-dlls` or
+/// `--extra-dlls-dir` is passed with `--static-aot`.
+priv fn emit_extra_static_aot_dlls(
+    cmd_label: str,
+    roots: [str],
+    manifest: port_manifest.manifest.GameManifest,
+    exe_rel: str,
+    scratch: str,
+    aot_max_blocks: Option<u64>,
+    aot_threads: Option<u32>,
+    aot_flags: x86_aot_cache.RunnerAotFlags,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { CmdError } {
+    let emitted_stems: Set<str> = Set.new()
+    let skip_lower: Set<str> = Set.new()
+    let _ = skip_lower.insert(port_manifest.to_ascii_lower(base_file_name(exe_rel)))
+    if (try std.sys.Fs.list(scratch)) is .Ok(ents) {
+        for e in ents {
+            if port_manifest.strip_suffix_view(e.name, ".aot.o") is .Some(st) {
+                let so = st.to_owned()
+                let _ = emitted_stems.insert(alnum_lower_stem(so))
+                let _ = skip_lower.insert(port_manifest.to_ascii_lower(so))
+            }
+        }
+    }
+    let routing = manifest.routing_table([], .None)
+    let candidates = factory_bundle.discover_extra_game_dlls(roots, routing, skip_lower)
+    if candidates.is_empty() { return 0u64 }
+
+    let jit_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
+    let cg128 = x86_aot_cache.compute_codegen_hash_128(jit_opts, 0u64)
+    let eff_threads = aot_threads ?? x86_aot_cache.default_prewarm_threads()
+    let max_blocks = effective_bundle_aot_max_blocks(aot_max_blocks)
+    let extra_count: u64 = 0u64
+
+    for dll_path in candidates {
+        let base = base_file_name(dll_path)
+        let norm_name = x86_aot_cache.normalize_module_name(base)
+        let key = alnum_lower_stem(norm_name)
+        if !emitted_stems.insert(move key) { continue }
+        let .Ok(bytes) = try shader_cache.read_regular_bytes(dll_path, MAX_X86_PE_BYTES) else { continue }
+        if (try pe_image.Pe.parse(bytes.view_of())).is_err() { continue }
+        let pre_opts = x86_aot_cache.PrewarmOptions.default()
+        pre_opts.jit = jit_opts
+        if max_blocks > 0u64 { pre_opts.max_blocks = max_blocks }
+        let no_roots: [u64; 0] = []
+        let pw_res = if eff_threads > 1u32 {
+            try x86_aot_cache.prewarm_pe_bytes_parallel(norm_name, bytes.view_of(), .File, .None, no_roots, pre_opts)
+        } else {
+            try x86_aot_cache.prewarm_pe_bytes(norm_name, bytes.view_of(), .File, .None, no_roots, pre_opts)
+        }
+        let .Ok(res) = move pw_res else { continue }
+        if res.stats.blocks_compiled == 0u64 { continue }
+        let emit_opts = factory_bundle.StaticAotEmitOptions {
+            platform: .MacOs
+            chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
+            codegen_hash_hi: cg128[1]
+        }
+        let (obj_bytes, _) = try {
+            factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)?
+        } catch {
+            e => fail runtime_error("$cmd_label: emitting extra static AOT '$base': ${e.to_string()}")
+        }
+        let stem = sanitize_dylib_stem(base)
+        let out_obj = std.path.join(scratch, "extra_$stem.aot.o")
+        write_output_file_nofollow(out_obj, obj_bytes.view_of())?
+        extra_count += 1u64
+    }
+    extra_count
 }
 
 priv fn remove_tree_best_effort(path: str) needs { std.sys.Process } {
@@ -569,25 +728,149 @@ priv fn cmd_bundle_app(
         .None => .None
     }
 
-    let runner_bin = resolve_runner_binary(a.runner_path)?
+    let resolved_extra_dlls_dir: Option<str> = match a.extra_dlls_dir {
+        .Some(raw_ed) => {
+            let red = resolve_cli_read_path(raw_ed)
+            if !port_manifest.is_directory(red) {
+                fail usage_error("$cmd_label: --extra-dlls-dir directory not found: '$raw_ed'")
+            }
+            .Some(resolve_or_norm(red))
+        }
+        .None => .None
+    }
+
+    // Load or synthesize embedded `game.toml` before shard pruning so
+    // `[runtime] extra_dlls` and `extra_shards` are honored.
+    let manifest = load_optional_game_manifest(cmd_label, a.manifest_path)?
+
+    // Optional `--prune-dlls` or `--shards-spec`: plan/validate `required_shards.json`
+    // and build a pruned `port-runner` when `--runner` is omitted.
+    let pid_prune = std.sys.Process.pid()
+    let prune_scratch = std.path.join(std.sys.temp_dir(), "pf-prune-$pid_prune")
+    let used_prune_scratch = false
+    defer {
+        if used_prune_scratch {
+            remove_tree_best_effort(prune_scratch)
+        }
+    }
+    let staged_shards_spec_json: Option<str> = .None
+    let required_shards_list: Vec<str> = []
+    let prune_profile_label: Option<str> = .None
+    let pruned_runner_bin: Option<str> = .None
+
+    if a.prune_dlls is .Some(prof_raw) {
+        if !src_is_dir {
+            fail usage_error("$cmd_label: --prune-dlls requires a game directory source")
+        }
+        let (plan, repo_root) = compute_shard_plan_for_dir(
+            cmd_label,
+            opts,
+            src_canon,
+            manifest,
+            a.exe_name,
+            false,
+            prof_raw,
+            [],
+            [],
+            .None,
+            factory_bundle.DEFAULT_MAX_EXACT_LEAVES_PER_SHARD,
+        )?
+        let pretty = "${plan.to_json_pretty()}\n"
+        required_shards_list = plan.shards.clone()
+        prune_profile_label = .Some(plan.profile.as_str())
+        staged_shards_spec_json = .Some(pretty.clone())
+        if a.runner_path.is_none() {
+            if plan.profile is .Exact {
+                fail usage_error("$cmd_label: --prune-dlls=exact requires --runner <bin> built with bespoke exact shards (run `python3 tools/plan_game_shards.py --game-dir '$src_canon' --profile exact --emit-exact-dir <dir>` and build via scripts/build_port_runner.sh --shards-spec in a shadow workspace), or pass --prune-dlls=domain")
+            }
+            let build_script = std.path.join(repo_root, "scripts/build_port_runner.sh")
+            if !port_manifest.is_regular_file(build_script) {
+                fail usage_error("$cmd_label: --prune-dlls without --runner requires '$build_script' (or pass --runner <bin>)")
+            }
+            remove_tree_best_effort(prune_scratch)
+            try { std.sys.Fs.make_dir_all(prune_scratch)? } catch {
+                err => fail runtime_error("$cmd_label: mkdir '$prune_scratch' failed: ${err.kind}")
+            }
+            used_prune_scratch = true
+            let scratch_spec = std.path.join(prune_scratch, "required_shards.json")
+            let scratch_runner = std.path.join(prune_scratch, "port-runner")
+            try { std.sys.write_text(scratch_spec, pretty)? } catch {
+                err => fail runtime_error("$cmd_label: write required_shards.json failed: ${err.kind}")
+            }
+            let _ = run_tool_checked(
+                "/bin/bash",
+                [build_script, "--shards-spec", scratch_spec, "--release", "-o", scratch_runner.clone()],
+                "build pruned port-runner",
+            )?
+            pruned_runner_bin = .Some(move scratch_runner)
+        }
+    } else if a.shards_spec is .Some(spec_raw) {
+        let spec_path = resolve_cli_read_path(spec_raw)
+        if !port_manifest.is_regular_file(spec_path) {
+            fail usage_error("$cmd_label: --shards-spec not found: '$spec_raw'")
+        }
+        let spec_text = try { std.sys.Fs.read_text(spec_path)? } catch {
+            std.sys.IoError { kind, .. } => fail usage_error("$cmd_label: read --shards-spec '$spec_raw': $kind")
+            std.Malformed { .. } => fail usage_error("$cmd_label: malformed UTF-8 in --shards-spec '$spec_raw'")
+        }
+        let cat_opt: Option<factory_bundle.ShardCatalog> = match find_repo_root(opts.repo)? {
+            .Some(rr) => {
+                let mp = std.path.join(rr, "blood/data/win32_shards.json")
+                if port_manifest.is_regular_file(mp) {
+                    (try factory_bundle.ShardCatalog.load_file(mp)).ok()
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        let parsed_spec = try { factory_bundle.parse_shards_spec_json(spec_text, cat_opt)? } catch {
+            e => fail map_bundle(e)
+        }
+        required_shards_list = parsed_spec.shards.clone()
+        prune_profile_label = match parsed_spec.profile {
+            .Some(p) => .Some(p.as_str())
+            .None => .Some("spec")
+        }
+        staged_shards_spec_json = .Some(spec_text.clone())
+        if a.runner_path.is_none() {
+            if parsed_spec.profile is .Some(.Exact) {
+                fail usage_error("$cmd_label: --shards-spec with profile=exact requires --runner <bin> (or use a domain-profile spec)")
+            }
+            let repo_root = require_repo_root(opts.repo)?
+            let build_script = std.path.join(repo_root, "scripts/build_port_runner.sh")
+            if !port_manifest.is_regular_file(build_script) {
+                fail usage_error("$cmd_label: --shards-spec without --runner requires '$build_script' (or pass --runner <bin>)")
+            }
+            remove_tree_best_effort(prune_scratch)
+            try { std.sys.Fs.make_dir_all(prune_scratch)? } catch {
+                err => fail runtime_error("$cmd_label: mkdir '$prune_scratch' failed: ${err.kind}")
+            }
+            used_prune_scratch = true
+            let scratch_spec = std.path.join(prune_scratch, "required_shards.json")
+            let scratch_runner = std.path.join(prune_scratch, "port-runner")
+            try { std.sys.write_text(scratch_spec, spec_text)? } catch {
+                err => fail runtime_error("$cmd_label: write required_shards.json failed: ${err.kind}")
+            }
+            let _ = run_tool_checked(
+                "/bin/bash",
+                [build_script, "--shards-spec", scratch_spec, "--release", "-o", scratch_runner.clone()],
+                "build pruned port-runner",
+            )?
+            pruned_runner_bin = .Some(move scratch_runner)
+        }
+    }
+
+    let runner_bin = match pruned_runner_bin {
+        .Some(pb) => move pb
+        .None => resolve_runner_binary(a.runner_path)?
+    }
 
     if (try std.sys.Fs.lstat(out_norm)).is_ok() {
         if !a.force {
             fail usage_error("$cmd_label: output bundle already exists: '$out_norm' (remove it or pass --force)")
         }
         remove_tree_best_effort(out_norm)
-    }
-
-    // Load or synthesize embedded `game.toml`.
-    let manifest = match a.manifest_path {
-        .Some(mp) => {
-            let rp = resolve_cli_read_path(mp)
-            try { port_manifest.manifest.GameManifest.load_file(rp)? } catch {
-                std.sys.IoError { kind, .. } => fail usage_error("$cmd_label: failed to read manifest '$mp': $kind")
-                std.Malformed { .. } => fail usage_error("$cmd_label: malformed UTF-8 in manifest '$mp'")
-            }
-        }
-        .None => port_manifest.manifest.GameManifest.new()
     }
     let exe_rel: str = match a.exe_name {
         .Some(e) => e.clone()
@@ -669,10 +952,19 @@ priv fn cmd_bundle_app(
         err => fail runtime_error("$cmd_label: write Info.plist failed: ${err.kind}")
     }
 
-    // Write embedded `Resources/game.toml`.
+    // Write embedded `Resources/game.toml` (and optional `Resources/required_shards.json`).
     let manifest_dst = std.path.join(res_dir, "game.toml")
     try { std.sys.write_text(manifest_dst, manifest.to_toml())? } catch {
         err => fail runtime_error("$cmd_label: write game.toml failed: ${err.kind}")
+    }
+    let shards_spec_recorded = false
+    if staged_shards_spec_json is .Some(spec_txt) {
+        let spec_dst = std.path.join(res_dir, "required_shards.json")
+        try { std.sys.write_text(spec_dst, spec_txt)? } catch {
+            err => fail runtime_error("$cmd_label: write required_shards.json failed: ${err.kind}")
+        }
+        let _ = run_tool_checked("/bin/chmod", ["0644", spec_dst], "chmod required_shards.json")?
+        shards_spec_recorded = true
     }
     let _ = run_tool_checked(
         "/bin/chmod",
@@ -750,8 +1042,10 @@ priv fn cmd_bundle_app(
     // Offline AOT prewarm or static `.aot.o` -> `libaot_*.dylib` build in an external scratch dir.
     let aot_files_count: u64 = 0u64
     let static_dylib_count: u64 = 0u64
+    let extra_static_aot_dlls: u64 = 0u64
     let resolved_aot_threads: Option<u32> = .None
     let resolved_aot_flags = x86_aot_cache.RunnerAotFlags {}
+    let resolved_aot_budget_light = true
     let resolved_static_exe_base: Option<str> = .None
     let sign_id = a.sign_identity.clone() ?? "-"
     if prewarmed_aot_src is .Some(ad_src) {
@@ -759,18 +1053,18 @@ priv fn cmd_bundle_app(
     } else if a.prewarm_aot {
         let env_threads = resolve_env_aot_threads()?
         resolved_aot_threads = effective_bundle_aot_threads(a.aot_threads, env_threads)
-        let explicit_lse2: Option<bool> = if a.aot_lse2 {
-            .Some(true)
-        } else if a.no_aot_lse2 {
-            .Some(false)
-        } else {
-            .None
-        }
-        // Keep `--static-aot` default `lse2 = false` because hardened-runtime signed
+        // `--static-aot` defaults `opt_region = true` (overridable via `--no-aot-opt`
+        // or `PORT_AOT_OPT=0`) and `lse2 = false` because hardened-runtime signed
         // `__TEXT` without `allow-jit` cannot patch `STATIC_AOT_MOD_HAS_LSE2_RELOCS`
-        // or repeat `SIGBUS` traps in place (matching Rust `force_emit_static_o_env`).
-        let default_lse2 = if a.static_aot { false } else { host_has_lse2_tso() }
-        resolved_aot_flags = resolve_runner_aot_flags_with_default(a.aot_opt, explicit_lse2, default_lse2)
+        // in place. `budget_light` stays enabled in pinned `runner_aot_jit_opts()`.
+        resolved_aot_flags = resolve_bundle_aot_flags(
+            a.static_aot,
+            a.aot_opt,
+            a.no_aot_opt,
+            a.aot_lse2,
+            a.no_aot_lse2,
+            host_has_lse2_tso(),
+        )
         let primary_exe_path = if src_is_dir {
             std.path.join(src_canon, exe_rel.replace("\\", "/"))
         } else {
@@ -800,7 +1094,30 @@ priv fn cmd_bundle_app(
             resolved_static_exe_base,
             resolved_aot_flags,
         )
-        let _ = run_tool_checked(runner_dst, rargs.view_of(), "offline AOT prewarm")?
+        let opt_env_override: Option<(str, str)> = if !resolved_aot_flags.opt_region
+            && std.sys.Env.var_non_empty(ENV_AOT_OPT).is_some()
+        {
+            .Some((ENV_AOT_OPT, "0"))
+        } else {
+            .None
+        }
+        let _ = run_tool_checked_with_env_override(runner_dst, rargs.view_of(), opt_env_override, "offline AOT prewarm")?
+
+        if a.static_aot && (a.include_all_game_dlls || resolved_extra_dlls_dir.is_some()) {
+            let scan_roots: Vec<str> = []
+            if a.include_all_game_dlls { scan_roots.push(game_dst.clone()) }
+            if resolved_extra_dlls_dir is .Some(ed) { scan_roots.push(ed.clone()) }
+            extra_static_aot_dlls = emit_extra_static_aot_dlls(
+                cmd_label,
+                scan_roots.view_of(),
+                manifest,
+                exe_rel,
+                scratch,
+                a.aot_max_blocks,
+                resolved_aot_threads,
+                resolved_aot_flags,
+            )?
+        }
 
         let .Ok(entries) = try std.sys.Fs.list(scratch) else {
             fail runtime_error("$cmd_label: failed to list AOT scratch directory '$scratch'")
@@ -951,7 +1268,7 @@ priv fn cmd_bundle_app(
     let total_pruned = entries_pruned + symlinks_pruned
 
     if opts.json {
-        let d = factory_json.JsonObj.with_capacity(29)
+        let d = factory_json.JsonObj.with_capacity(34)
         d.str("app_path", out_norm)
         d.str("display_name", display_name)
         d.str("executable", exec_ident)
@@ -966,10 +1283,15 @@ priv fn cmd_bundle_app(
             .None => d.null("aot_threads")
         }
         d.bool("aot_opt", resolved_aot_flags.opt_region)
+        d.bool("aot_budget_light", resolved_aot_budget_light)
         d.bool("aot_lse2", resolved_aot_flags.lse2_tso)
         d.bool("allow_jit_entitlement", !a.static_aot)
         d.u64("aot_files", aot_files_count)
         d.u64("static_aot_dylibs", static_dylib_count)
+        d.u64("extra_static_aot_dlls", extra_static_aot_dlls)
+        d.opt_str("prune_dlls_profile", prune_profile_label)
+        d.bool("shards_spec_recorded", shards_spec_recorded)
+        d.str_array("required_shards", required_shards_list)
         d.u64("bundled_shader_cache_files", bundled_shader_cache_files)
         d.bool("cow_cloned", used_cow)
         d.bool("payload_pruned", payload_pruned)
@@ -1005,6 +1327,13 @@ priv fn cmd_bundle_app(
     }
     if resolved_aot_threads is .Some(n) {
         b.push_line("  AOT threads  : $n")
+    }
+    if shards_spec_recorded {
+        let scsv = if required_shards_list.is_empty() { "(none)" } else { std.text.join(required_shards_list, ",") }
+        b.push_line("  Shard spec   : Resources/required_shards.json (profile=${prune_profile_label ?? "spec"}, shards=[$scsv])")
+    }
+    if extra_static_aot_dlls > 0u64 {
+        b.push_line("  Extra DLLs   : $extra_static_aot_dlls dynamic DLL(s) precompiled into static .aot.o")
     }
     b.push_line("  Payload      : ${if a.symlink_game { "symlink" } else if used_cow { "APFS CoW clone" } else { "copy" }}")
     if payload_pruned {

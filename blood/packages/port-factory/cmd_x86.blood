@@ -31,15 +31,25 @@ priv fn resolve_opt_env_aot_flag(name: str) -> Option<bool> needs { std.sys.Env 
     }
 }
 
-priv fn resolve_runner_aot_flags_with_default(
-    explicit_opt: bool,
+priv fn resolve_runner_aot_flags_with_defaults(
+    explicit_opt: Option<bool>,
+    default_opt: bool,
     explicit_lse2: Option<bool>,
     default_lse2: bool,
 ) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
     x86_aot_cache.RunnerAotFlags {
         lse2_tso: explicit_lse2 ?? (resolve_opt_env_aot_flag(ENV_AOT_LSE2) ?? default_lse2)
-        opt_region: explicit_opt || (resolve_opt_env_aot_flag(ENV_AOT_OPT) ?? false)
+        opt_region: explicit_opt ?? (resolve_opt_env_aot_flag(ENV_AOT_OPT) ?? default_opt)
     }
+}
+
+priv fn resolve_runner_aot_flags_with_default(
+    explicit_opt: bool,
+    explicit_lse2: Option<bool>,
+    default_lse2: bool,
+) -> x86_aot_cache.RunnerAotFlags needs { std.sys.Env } {
+    let opt_override: Option<bool> = if explicit_opt { .Some(true) } else { .None }
+    resolve_runner_aot_flags_with_defaults(opt_override, false, explicit_lse2, default_lse2)
 }
 
 priv fn resolve_env_aot_threads() -> Option<u32> needs { std.sys.Env } fails { CmdError } {

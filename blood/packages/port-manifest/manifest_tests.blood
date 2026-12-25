@@ -62,6 +62,8 @@ test "manifest parses all checked in repo game manifests" {
                 }
             }
             assert port_manifest.knobs.validate_manifest_knobs(m.knobs).is_empty()
+            assert m.extra_dlls.is_empty()
+            assert m.extra_shards.is_empty()
             assert GameManifest.parse(m.to_toml()) == m
             checked += 1
         }
@@ -261,6 +263,37 @@ test "manifest parses runtime upscaler modes and roundtrips" {
     assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: true, temporal: false }) == .Spatial
     assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: false, temporal: true }) == .Off
     assert UpscalerMode.from_legacy_flags(LegacyUpscalerFlags { metalfx: false, temporal: false }) == .Off
+}
+
+test "manifest parses runtime extra_dlls and extra_shards and roundtrips" {
+    let empty = GameManifest.parse("[app]\nid = \"bare\"\n")
+    assert empty.extra_dlls.is_empty()
+    assert empty.extra_shards.is_empty()
+    assert !empty.to_toml().contains("extra_dlls")
+    assert !empty.to_toml().contains("extra_shards")
+
+    let src = r#"[app]
+id = "prune-demo"
+exe = "Demo.exe"
+
+[runtime]
+extra_dlls = [
+    "winhttp.dll", # loaded dynamically
+    "libcurl.dll",
+]
+extra_shards = ["wdiag", "wnet"]
+"#
+    let parsed = GameManifest.parse(src)
+    assert parsed.extra_dlls == ["winhttp.dll", "libcurl.dll"]
+    assert parsed.extra_shards == ["wdiag", "wnet"]
+    let rendered = parsed.to_toml()
+    assert rendered.contains("extra_dlls = [\"winhttp.dll\", \"libcurl.dll\"]")
+    assert rendered.contains("extra_shards = [\"wdiag\", \"wnet\"]")
+    assert GameManifest.parse(rendered) == parsed
+
+    let csv = GameManifest.parse("[runtime]\nextra_dlls = \"secur32.dll, crypt32.dll\"\nextra_shards = \"wntdll\"\n")
+    assert csv.extra_dlls == ["secur32.dll", "crypt32.dll"]
+    assert csv.extra_shards == ["wntdll"]
 }
 
 test "manifest discover_path and bundled_game_dir with memfs" {

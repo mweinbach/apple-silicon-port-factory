@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Demand-driven Win32 staticlib shard closure planner CLI handler (`prune-plan`)
+/// and shared planning helpers for `bundle-app --prune-dlls` and `ios-bundle --plan`.
+namespace port_factory
+
+@derive(Eq, Show)
+priv struct PrunePlanArgs {
+    game_dir: str
+    manifest_path: Option<str> = .None
+    exe_name: Option<str> = .None
+    all_pes: bool = false
+    profile_raw: str = "domain"
+    extra_dlls: Vec<str> = []
+    extra_shards: Vec<str> = []
+    dll_shard_map: Option<str> = .None
+    max_leaves_per_shard: u64 = factory_bundle.DEFAULT_MAX_EXACT_LEAVES_PER_SHARD
+    out_path: Option<str> = .None
+}
+
+priv fn load_optional_game_manifest(
+    cmd_label: str,
+    manifest_path: Option<str>,
+) -> port_manifest.manifest.GameManifest needs { std.sys.Fs } fails { CmdError } {
+    match manifest_path {
+        .Some(mp) => {
+            let rp = resolve_cli_read_path(mp)
+            try { port_manifest.manifest.GameManifest.load_file(rp)? } catch {
+                std.sys.IoError { kind, .. } => fail usage_error("$cmd_label: failed to read manifest '$mp': $kind")
+                std.Malformed { .. } => fail usage_error("$cmd_label: malformed UTF-8 in manifest '$mp'")
+            }
+        }
+        .None => port_manifest.manifest.GameManifest.new()
+    }
+}
+
+priv fn compute_shard_plan_for_dir(
+    cmd_label: str,
+    opts: GlobalOptions,
+    game_dir: str,
+    manifest: port_manifest.manifest.GameManifest,
+    exe_name: Option<str>,
+    all_pes: bool,
+    profile_raw: str,
+    extra_dlls: Vec<str>,
+    extra_shards: Vec<str>,
+    dll_shard_map: Option<str>,
+    max_leaves_per_shard: u64,
+) -> (factory_bundle.ShardPrunePlan, str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let .Some(profile) = factory_bundle.PruneProfile.parse(profile_raw) else {
+        fail usage_error("$cmd_label: invalid profile '$profile_raw' (expected domain or exact)")
+    }
+    let resolved_dir = resolve_cli_read_path(game_dir)
+    if !port_manifest.is_directory(resolved_dir) {
+        fail usage_error("$cmd_label: game directory not found: '$game_dir'")
+    }
+    let canon_dir = resolve_or_norm(resolved_dir)
+    let repo_root = require_repo_root(opts.repo)?
+    let resolved_map: Option<str> = match dll_shard_map {
+        .Some(mp) => {
+            let rm = resolve_cli_read_path(mp)
+            if !port_manifest.is_regular_file(rm) {
+                fail usage_error("$cmd_label: --dll-shard-map not found: '$mp'")
+            }
+            .Some(move rm)
+        }
+        .None => .None
+    }
+    let mode: factory_bundle.PruneMode = if all_pes { .AllPes } else { .Transitive }
+    let popts = factory_bundle.PruneOptions {
+        manifest: manifest.clone()
+        exe_override: exe_name.clone()
+        mode
+        profile
+        extra_dlls: extra_dlls.clone()
+        extra_shards: extra_shards.clone()
+        max_leaves_per_shard
+    }
+    let plan = try {
+        factory_bundle.plan_game_shards_from_repo(canon_dir, repo_root, resolved_map, popts)?
+    } catch {
+        e => fail map_bundle(e)
+    }
+    (move plan, move repo_root)
+}
+
+priv fn shard_plan_to_json_value(plan: factory_bundle.ShardPrunePlan) -> factory_json.JsonValue fails { CmdError } {
+    let raw = plan.to_json()
+    try { factory_json.parse_json(raw)? } catch { e => fail map_json(e) }
+}
+
+priv fn cmd_prune_plan(
+    opts: GlobalOptions,
+    a: PrunePlanArgs,
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let manifest = load_optional_game_manifest("prune-plan", a.manifest_path)?
+    let (plan, _) = compute_shard_plan_for_dir(
+        "prune-plan",
+        opts,
+        a.game_dir,
+        manifest,
+        a.exe_name,
+        a.all_pes,
+        a.profile_raw,
+        a.extra_dlls,
+        a.extra_shards,
+        a.dll_shard_map,
+        a.max_leaves_per_shard,
+    )?
+
+    if a.out_path is .Some(op) {
+        let pretty = "${plan.to_json_pretty()}\n"
+        let bytes = std.bytes.of_str(pretty)
+        write_output_file_nofollow(op, bytes.view_of())?
+    }
+
+    if opts.json {
+        let val = shard_plan_to_json_value(plan)?
+        return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("prune-plan", move val), opts.pretty)
+    }
+
+    let b = std.text.Builder.with_capacity(512)
+    b.push_str(plan.format_summary())
+    if a.out_path is .Some(op) {
+        b.push_line("  Wrote        : $op")
+    }
+    CliOutput.ok_text(b.finish())
+}

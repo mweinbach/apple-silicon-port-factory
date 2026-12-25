@@ -976,7 +976,7 @@ test "command registry status and help stay aligned with ported and unimplemente
         assert env.data.get("cli") is .Some(cli)
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 83
+        assert PORTED_COMMANDS.len() == 84
         assert UNIMPLEMENTED_COMMANDS.len() == 7
     }
 }
@@ -2182,6 +2182,47 @@ test "aot-opt and aot-lse2 CLI parsing env defaults help and forwarding" {
             == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
         std.sys.Env.Test.set("PORT_AOT_OPT", "")
         std.sys.Env.Test.set("PORT_AOT_LSE2", "")
+
+        // bundle-app --static-aot defaults opt_region ON and lse2_tso OFF; --no-aot-opt and PORT_AOT_OPT=0 override it.
+        assert resolve_bundle_aot_flags(true, false, false, false, false, true)
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+        assert resolve_bundle_aot_flags(false, false, false, false, false, true)
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: true, opt_region: false }
+        assert resolve_bundle_aot_flags(true, false, true, false, false, true)
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false }
+        std.sys.Env.Test.set("PORT_AOT_OPT", "0")
+        assert resolve_bundle_aot_flags(true, false, false, false, false, true)
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false }
+        assert resolve_bundle_aot_flags(true, true, false, false, false, true)
+            == x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+        std.sys.Env.Test.set("PORT_AOT_OPT", "")
+
+        // CLI flag parsing for prune-plan, bundle-app --prune-dlls/--shards-spec/--no-aot-opt, and ios-bundle --plan --game-dir --out-dir.
+        let pp_cmd = parse_args([
+            "prune-plan", "--game-dir", "/g", "--manifest", "/m.toml",
+            "--all-pes", "--profile", "exact", "--extra-dll", "winhttp.dll",
+            "--out", "/out/req.json",
+        ])?
+        assert pp_cmd.command is .PrunePlan { args: ppa }
+            && ppa.game_dir == "/g" && ppa.all_pes && ppa.profile_raw == "exact"
+            && ppa.extra_dlls == ["winhttp.dll"] && ppa.out_path == .Some("/out/req.json")
+        let ba_pr = parse_args([
+            "bundle-app", "/src", "--out", "/out/App.app", "--static-aot",
+            "--no-aot-opt", "--aot-budget-light", "--prune-dlls=exact", "--include-all-game-dlls",
+        ])?
+        assert ba_pr.command is .BundleApp { args: bpa }
+            && bpa.no_aot_opt && bpa.aot_budget_light && bpa.prune_dlls == .Some("exact") && bpa.include_all_game_dlls
+        assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--prune-dlls", "--shards-spec", "/s.json"])).is_err()
+        assert (try parse_args(["bundle-app", "/src", "--out", "/out/App.app", "--no-aot-budget-light"])).is_err()
+        let ib_cmd = parse_args([
+            "ios-bundle", "--plan", "--game-dir", "/g", "--manifest", "/m.toml", "--out-dir", "/ios-out",
+        ])?
+        assert ib_cmd.command is .IosBundlePlan { args: iba }
+            && iba.source == "/g" && iba.manifest_path == .Some("/m.toml") && iba.plan_out_dir == .Some("/ios-out")
+        let ib_noplan = run_args(["ios-bundle", "--game-dir", "/g"])
+        assert ib_noplan.exit_code == factory_json.exit_codes.USAGE_ERROR
+            && ib_noplan.stderr.contains("not implemented")
+            && ib_noplan.stderr.contains("scripts/build_ios_staticlibs.sh")
 
         // End-to-end aot-prewarm -> aot-static-obj with --aot-opt --aot-lse2 and env vars.
         let pe = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?

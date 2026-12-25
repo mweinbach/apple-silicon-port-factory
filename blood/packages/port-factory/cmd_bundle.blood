@@ -1086,12 +1086,21 @@ priv struct IosBundlePlanArgs {
     extended_virtual_addressing: bool
     allow_adhoc_offline: bool
     storage_profile: Option<str>
+    manifest_path: Option<str> = .None
+    plan_out_dir: Option<str> = .None
+    shard_profile: Option<str> = .None
+    all_pes: bool = false
+    extra_dlls: Vec<str> = []
+    extra_shards: Vec<str> = []
+    dll_shard_map: Option<str> = .None
+    title_explicit: bool = true
+    bundle_id_explicit: bool = true
 }
 
 priv fn cmd_ios_bundle_plan(
     opts: GlobalOptions,
     a: IosBundlePlanArgs,
-) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     let .Some(platform) = factory_bundle.Platform.parse(a.platform_raw) else {
         fail usage_error("ios-bundle: invalid target platform '${a.platform_raw}' (expected device/ios or sim/ios-sim)")
     }
@@ -1099,14 +1108,36 @@ priv fn cmd_ios_bundle_plan(
         fail usage_error("ios-bundle: target platform must be ios or ios-sim")
     }
 
+    let manifest = load_optional_game_manifest("ios-bundle", a.manifest_path)?
+    let eff_app_name = if !a.title_explicit {
+        match manifest.name {
+            .Some(n) if !n.trim().is_empty() => factory_bundle.sanitize_app_name(n)
+            _ => a.app_name.clone()
+        }
+    } else {
+        a.app_name.clone()
+    }
+    let eff_bundle_id = if !a.bundle_id_explicit {
+        match manifest.name {
+            .Some(_) => factory_bundle.build_bundle_identifier(manifest.store, manifest.id, eff_app_name)
+            .None => if manifest.id.is_some() {
+                factory_bundle.build_bundle_identifier(manifest.store, manifest.id, eff_app_name)
+            } else {
+                a.bundle_id.clone()
+            }
+        }
+    } else {
+        a.bundle_id.clone()
+    }
+
     // Strict reverse-DNS & zero-MAP_JIT entitlements preview via `factory_ios_sign`.
-    try { factory_ios_sign.validate_bundle_id(a.bundle_id)? } catch { e => fail map_ios_sign(e) }
+    try { factory_ios_sign.validate_bundle_id(eff_bundle_id)? } catch { e => fail map_ios_sign(e) }
     if a.team_id is .Some(tid) {
         try { factory_ios_sign.validate_team_id(tid)? } catch { e => fail map_ios_sign(e) }
     }
 
     let app_id_ent: Option<str> = match a.team_id {
-        .Some(tid) => .Some("$tid.${a.bundle_id}")
+        .Some(tid) => .Some("$tid.$eff_bundle_id")
         .None => .None
     }
     let ent_spec = factory_ios_sign.EntitlementsSpec {
@@ -1124,8 +1155,8 @@ priv fn cmd_ios_bundle_plan(
 
     let out_mode: factory_ios_sign.IosOutputMode = if a.output_ipa { .Ipa } else { .App }
     let cfg = factory_ios_sign.IosBundleConfig {
-        app_name: a.app_name.clone()
-        bundle_id: a.bundle_id.clone()
+        app_name: eff_app_name.clone()
+        bundle_id: eff_bundle_id.clone()
         min_ios_version: a.min_ios_version.clone()
         target_platform: platform
         supports_extended_virtual_addressing: a.extended_virtual_addressing
@@ -1162,10 +1193,10 @@ priv fn cmd_ios_bundle_plan(
             let prof = try { factory_ios_sign.parse_mobileprovision_file(resolved_pp)? } catch {
                 e => fail map_ios_sign(e)
             }
-            if !prof.matches_bundle_id(a.bundle_id) {
-                warnings.push("provisioning profile '${prof.name}' does not authorize bundle identifier '${a.bundle_id}'")
+            if !prof.matches_bundle_id(eff_bundle_id) {
+                warnings.push("provisioning profile '${prof.name}' does not authorize bundle identifier '$eff_bundle_id'")
             }
-            .Some(provisioning_profile_to_json(prof, pp, .Some(a.bundle_id.clone()), .None))
+            .Some(provisioning_profile_to_json(prof, pp, .Some(eff_bundle_id.clone()), .None))
         }
         .None => .None
     }
@@ -1186,6 +1217,52 @@ priv fn cmd_ios_bundle_plan(
         } else {
             .None
         }
+    }
+
+    let shard_plan_opt: Option<factory_bundle.ShardPrunePlan> = .None
+    let emitted_spec_path: Option<str> = .None
+    let emitted_flags_path: Option<str> = .None
+    let build_ios_cmd: Option<str> = .None
+    if a.plan_out_dir is .Some(raw_od) {
+        if raw_od.is_empty() || factory_doctor.contains_nul(raw_od) {
+            fail usage_error("ios-bundle: invalid --out-dir path")
+        }
+        let od = std.path.normalize(raw_od)
+        let sp_raw = a.shard_profile.clone() ?? "domain"
+        let exe_opt: Option<str> = if a.executable_name != "PortHost" {
+            .Some(a.executable_name.clone())
+        } else {
+            .None
+        }
+        let (splan, _) = compute_shard_plan_for_dir(
+            "ios-bundle",
+            opts,
+            a.source,
+            manifest,
+            exe_opt,
+            a.all_pes,
+            sp_raw,
+            a.extra_dlls,
+            a.extra_shards,
+            a.dll_shard_map,
+            factory_bundle.DEFAULT_MAX_EXACT_LEAVES_PER_SHARD,
+        )?
+        try { std.sys.Fs.make_dir_all(od)? } catch {
+            err => fail runtime_error("ios-bundle: mkdir '$od' failed: ${err.kind}")
+        }
+        let spec_file = std.path.join(od, "required_shards.json")
+        let flags_file = std.path.join(od, "ios_shard_flags.txt")
+        let libs_dir = std.path.join(od, "libs")
+        let pretty = "${splan.to_json_pretty()}\n"
+        let flags_txt = factory_bundle.format_ios_shard_flags(splan, spec_file, libs_dir)
+        let spec_bytes = std.bytes.of_str(pretty)
+        let flags_bytes = std.bytes.of_str(flags_txt)
+        write_output_file_nofollow(spec_file, spec_bytes.view_of())?
+        write_output_file_nofollow(flags_file, flags_bytes.view_of())?
+        build_ios_cmd = .Some("scripts/build_ios_staticlibs.sh --shards-spec $spec_file --out-dir $libs_dir")
+        emitted_spec_path = .Some(move spec_file)
+        emitted_flags_path = .Some(move flags_file)
+        shard_plan_opt = .Some(move splan)
     }
 
     if opts.json {
@@ -1221,7 +1298,7 @@ priv fn cmd_ios_bundle_plan(
             cmds.push(co.build())
         }
 
-        let o = factory_json.JsonObj.with_capacity(19)
+        let o = factory_json.JsonObj.with_capacity(23)
         o.bool("executed", false)
         o.bool("zero_map_jit", true)
         o.bool("reverse_dns_valid", true)
@@ -1243,11 +1320,21 @@ priv fn cmd_ios_bundle_plan(
         if storage_val is .Some(sv) {
             o.val("storage_estimate", move sv)
         }
+        if shard_plan_opt is .Some(splan) {
+            o.val("shard_plan", shard_plan_to_json_value(splan)?)
+            o.opt_str("required_shards_json", emitted_spec_path)
+            o.opt_str("ios_shard_flags", emitted_flags_path)
+            o.opt_str("build_ios_staticlibs_command", build_ios_cmd)
+        }
         return CliOutput.from_envelope(factory_json.JsonEnvelope.ok("ios-bundle", o.build()), opts.pretty)
     }
 
     let b = std.text.Builder.with_capacity(1024)
-    b.push_line("=== iOS Bundle Plan (dry-run; zero-MAP_JIT, no files written, no subprocesses executed) ===")
+    if emitted_spec_path.is_some() {
+        b.push_line("=== iOS Bundle Plan (zero-MAP_JIT; emitted shard plan files, no Xcode build executed) ===")
+    } else {
+        b.push_line("=== iOS Bundle Plan (dry-run; zero-MAP_JIT, no files written, no subprocesses executed) ===")
+    }
     b.push_line("  Bundle ID       : ${plan.bundle_id} (strict reverse-DNS valid)")
     b.push_line("  Output          : ${plan.output_path} (${if a.output_ipa { "ipa" } else { "app" }}, ${plan.target_platform.as_str()} >= ${plan.min_ios_version})")
     b.push_line("  App root        : ${plan.layout.app_root}")
@@ -1267,6 +1354,13 @@ priv fn cmd_ios_bundle_plan(
         for w in warnings {
             b.push_line("    [WARN] $w")
         }
+    }
+    if shard_plan_opt is .Some(splan) {
+        b.push_str(splan.format_summary())
+        if emitted_spec_path is .Some(sp) { b.push_line("  Wrote spec      : $sp") }
+        if emitted_flags_path is .Some(fp) { b.push_line("  Wrote flags     : $fp") }
+        if build_ios_cmd is .Some(bc) { b.push_line("  Next step       : $bc") }
+        b.push_line("  Xcode host      : link emitted staticlibs into ios/PortHost (full .ipa signing requires Xcode)")
     }
     CliOutput.ok_text(b.finish())
 }

@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 83] = [
+pub const PORTED_COMMANDS: [str; 84] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -46,6 +46,7 @@ pub const PORTED_COMMANDS: [str; 83] = [
     "macho-inspect",
     "aot-static-obj",
     "bundle-plan",
+    "prune-plan",
     "bundle-app",
     "steam-convert",
     "bundle-export",
@@ -178,6 +179,7 @@ pub enum Command {
         chain_entry_offset_override: Option<u32>
     }
     BundlePlan { args: BundlePlanArgs }
+    PrunePlan { args: PrunePlanArgs }
     BundleApp { args: BundleAppArgs }
     IosBundlePlan { args: IosBundlePlanArgs }
     PsoPrewarmPlan { args: PsoPrewarmPlanArgs }
@@ -392,7 +394,8 @@ pub fn format_help(topic: Option<str>) -> str {
             "macho-inspect" => "usage: port-factory macho-inspect <FILE...> [--symbols] [--static-aot] [--json [--pretty]]\n\nInspect 64-bit Mach-O and universal fat binaries (load commands, dylibs, rpaths, UUID, build versions, optional symbols/static AOT IDs).\n"
             "aot-static-obj" => "usage: port-factory aot-static-obj (<FILE.aot|FILE.exe|FILE.dll> | --manifest <game.toml>) [--game-dir <DIR>] [--max-funcs <N>] [--out <FILE.aot.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n       port-factory aot-to-o <IN.aot|PE> [<OUT.o>] [--platform ios|ios-sim|macos] [--minos <VER>] [--chain-entry-offset <N>] [--json [--pretty]]\n\nEmit a relocatable ARM64 Mach-O .aot.o object (StaticAotModuleDesc v7) from a v5-v9 .aot cache file, a raw PE32+ binary, or a game.toml manifest (prewarming automatically when given a PE or manifest). When --chain-entry-offset is omitted, uses 0 for pinned .aot images and 16 for unpinned images. Aliases: static-aot-obj, aot-to-o.\n"
             "bundle-plan" => "usage: port-factory bundle-plan --out-dir <DIR> --exe-src <FILE> --name <TITLE> --bundle-id <ID> [--exe <NAME>] [--platform macos|ios|ios-sim] [--app-name <STEM>] [--version <V>] [--short-version <V>] [--min-os <V>] [--sign <ID>] [--entitlements <PATH>] [--static-aot-modules <N>] [--no-pkg-info] [--json [--pretty]]\n\nCompute a pure macOS/iOS .app bundle assembly plan without writing files or spawning codesign/install_name_tool.\n"
-            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--game-mode | --no-game-mode] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--aot-dir <DIR>] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--aot-opt] [--aot-lse2 | --no-aot-lse2] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, pruning dangling/escaping/cyclic symlinks, .DepotDownloader, .DS_Store, and skipped Windows redistributable installers via factory-bundle before signing and bundle-verify, setting LSSupportsGameMode = true by default (--no-game-mode to omit), offline AOT prewarming (or copying existing prewarmed *.aot files via --aot-dir <DIR> in disk-AOT mode without re-running --prewarm-aot; default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; --aot-opt enables opt-in optimizing region/loop AOT translation [or PORT_AOT_OPT=1, default off, forwarded to port-runner]; --aot-lse2 / --no-aot-lse2 control LSE2 TSO AOT codegen [or PORT_AOT_LSE2=1/0, default on for disk .app on LSE2+LRCPC2 hosts and off for --static-aot]; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs), codesign, and bundle verification.\n"
+            "prune-plan" => "usage: port-factory prune-plan --game-dir <DIR> [--manifest <TOML>] [--exe <NAME>] [--all-pes] [--profile domain|exact] [--extra-dll <DLL>]... [--extra-shard <SHARD>]... [--dll-shard-map <JSON>] [--max-leaves-per-shard <N>] [--repo <DIR>] [--out <required_shards.json>] [--json [--pretty]]\n\nWalk a game directory's PE32+ import and delay-load tables (skipping symlinks and 32-bit PEs), resolve symbols against port-manifest, port-dll-tables, db/win32_apis.tsv, and blood/packages/win32-*/, and map required exports through blood/data/win32_shards.json to emit required_shards.json compatible with scripts/build_port_runner.sh --shards-spec and scripts/build_ios_staticlibs.sh --shards-spec.\n"
+            "bundle-app" | "steam-convert" => "usage: port-factory bundle-app <SOURCE> --out <APP.app> [--manifest <TOML>] [--runner <BIN>] [--exe <NAME>] [--name <TITLE>] [--bundle-id <ID>] [--min-os <VER>] [--game-mode | --no-game-mode] [--sign <ID> | --no-sign] [--prewarm-aot | --no-prewarm-aot] [--aot-dir <DIR>] [--static-aot] [--static-exe-base <HEX>] [--aot-max-blocks <N>] [--aot-threads <N>] [--aot-opt | --no-aot-opt] [--aot-budget-light | --no-aot-budget-light] [--aot-lse2 | --no-aot-lse2] [--prune-dlls[=domain|exact] | --shards-spec <JSON>] [--extra-dlls-dir <DIR>] [--include-all-game-dlls] [--symlink-game] [--no-verify] [--no-codesign-verify] [--force] [--json [--pretty]]\n\nPackage a self-contained macOS .app bundle using APFS CoW cloning, pruning dangling/escaping/cyclic symlinks, .DepotDownloader, .DS_Store, and skipped Windows redistributable installers via factory-bundle before signing and bundle-verify, setting LSSupportsGameMode = true by default (--no-game-mode to omit), offline AOT prewarming (or copying existing prewarmed *.aot files via --aot-dir <DIR> in disk-AOT mode without re-running --prewarm-aot; default --aot-max-blocks 0 = full 4,000,000 cap; --aot-threads defaults from PORT_AOT_THREADS; --aot-opt / --no-aot-opt control optimizing region/loop AOT translation [or PORT_AOT_OPT=1 / PORT_AOT_OPT=0; default on with --static-aot, off for disk .app]; --aot-budget-light is enabled by default in pinned runner AOT; --aot-lse2 / --no-aot-lse2 control LSE2 TSO AOT codegen [or PORT_AOT_LSE2=1/0, default on for disk .app on LSE2+LRCPC2 hosts and off for --static-aot]; or signed Frameworks/libaot_*.dylib with --static-aot, auto-selecting 0x8140000000 for qualifying large DIR64-relocatable EXEs, plus optional --include-all-game-dlls / --extra-dlls-dir <DIR> to precompile dynamic LoadLibrary DLLs), optional --prune-dlls[=domain|exact] or --shards-spec <JSON> (recording Contents/Resources/required_shards.json and invoking scripts/build_port_runner.sh --shards-spec when --runner is omitted), codesign, and bundle verification.\n"
             "bundle-export" => "usage: port-factory bundle-export <PATH.app> <DEST_DIR_OR_SSD> [--force] [--json [--pretty]]\n\nVerify a macOS or unpacked iOS .app bundle, stage-copy it (with COPYFILE_DISABLE=1) to the destination folder or external volume, run codesign --verify --deep --strict for macOS bundles, and publish it cleanly. Alias: export-bundle.\n"
             "oracle" => "usage: port-factory oracle [oracle-args...] [-- <extra-args...>]\n\nThin python3 wrapper invoking tools/debug/x86_oracle.py to replay PORT_NAN_TRACE / x86-verify snapshots on Rosetta 2 x86-64 hardware (forwards trailing args and exit code; use '-- --help' for the script's own help). Alias: x86-oracle.\n"
             "bisect-runtime" => "usage: port-factory bisect-runtime [bisect-args...] [-- <extra-args...>]\n\nThin python3 wrapper invoking tools/debug/bisect_runtime.py for execution-mode knob matrix and PORT_AOT_SKIP/PORT_JIT_SKIP binary search (forwards trailing args and exit code; use '-- --help' for the script's own help). Alias: bisect.\n"
@@ -406,7 +409,7 @@ pub fn format_help(topic: Option<str>) -> str {
             "sdk-verify" => "usage: port-factory sdk-verify <DIR> [--json [--pretty]]\n\nVerify sdk-manifest.json schema, required entries, unrecorded files, SHA-256 checksums, Mach-O/archive slices, and loader/shader ABI markers (exit 4 on failure).\n"
             "sdk-refresh-manifest" => "usage: port-factory sdk-refresh-manifest <DIR> [--json [--pretty]]\n\nValidate a Runtime SDK directory and atomically rewrite sdk-manifest.json with recomputed file sizes and SHA-256 digests.\n"
             "steam-postinstall" => "usage: port-factory steam-postinstall <GAME_DIR> [--appid <ID>] [--out <DIR> | -o <DIR>] [--json [--pretty]]\n\nScan <GAME_DIR> for *install*.vdf and redistributables, write optional steam_appid.txt (for non-zero numeric AppIDs), and emit steam_registry.tsv.\n"
-            "ios-bundle" => "usage: port-factory ios-bundle <SOURCE> --plan [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). Building, linking, and signing runnable bundles without --plan requires Xcode/Cargo/codesign and exits 2.\n"
+            "ios-bundle" => "usage: port-factory ios-bundle (<SOURCE> | --game-dir <DIR>) --plan [--manifest <TOML>] [--out-dir <DIR>] [--out <PATH.app|.ipa>] [--target device|sim] [--title <NAME>] [--bundle-id <ID>] [--exe <NAME>] [--deployment-target <VER>] [--team-id <TEAM>] [--sign <ID>] [--allow-adhoc-offline] [--provisioning-profile <FILE>] [--static-aot <FILE.aot.o>...] [--require-static-aot] [--increased-memory-limit] [--extended-virtual-addressing] [--profile <P>] [--shard-profile domain|exact] [--all-pes] [--extra-dll <DLL>]... [--extra-shard <SHARD>]... [--dll-shard-map <JSON>] [--repo <DIR>] [--json [--pretty]]\n\nOffline iOS .app/.ipa bundle planner (--plan) via factory-ios-sign with strict reverse-DNS validation, zero-MAP_JIT entitlements XML preview, and optional .mobileprovision inspection (cms_signature_verified: false). When --out-dir <DIR> is supplied, also writes required_shards.json and ios_shard_flags.txt (with required/stub -l<pfx> shard flags and the exact scripts/build_ios_staticlibs.sh invocation). Full Xcode .app/.ipa linking and signing without --plan is not implemented (exit 2); use --plan together with scripts/build_ios_staticlibs.sh and ios/PortHost.\n"
             "pso-prewarm" => "usage: port-factory pso-prewarm --plan --manifest <DIR|records.p2m> (--index <DIR|precompiled.tsv> | --cache-dir <DIR>) [opts]\n       port-factory pso-prewarm [--manifest <DIR|records.p2m>] [--shader-cache <DIR>] [--pso-cache <DIR>] [--game-dir <DIR>] [--verify] [--verify-only] [--verify-blobs] [--inspect] [--allow-torn-tail] [--json [--pretty]]\n\nWith --plan: offline PSO prewarm planner via factory-ios-sign (archive_compiled: false).\nWithout --plan: live Metal 4 MTL4Archive compilation over records.p2m + ShaderCache (reports archive_compiled and skipped unsupported entries honestly).\n"
             "provisioning-inspect" => "usage: port-factory provisioning-inspect <FILE.mobileprovision> [--bundle-id <ID>] [--udid <UDID>] [--json [--pretty]]\n\nExtract and inspect the embedded XML plist inside a .mobileprovision profile via factory-ios-sign (cms_signature_verified is always false).\n"
             "bundle-verify" => "usage: port-factory bundle-verify <PATH.app...> [--full] [--no-codesign] [--no-privacy-keys] [--no-symlinks] [--json [--pretty]]\n\nVerify macOS .app bundle structure, Contents/Resources/Game symlink integrity, optional full CodeResources SHA-256 hashes (--full), and codesign --verify --deep --strict (unless --no-codesign). Exits 4 on failure.\n"
@@ -503,6 +506,7 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  aot-static-obj <file.aot> [--out O]   Emit relocatable ARM64 Mach-O .aot.o (v7 desc) from a .aot file")
     b.push_line("  aot-to-o <in.aot> [<out.o>]           Alias for aot-static-obj (accepts positional output path)")
     b.push_line("  bundle-plan --out-dir D --exe-src F.. Pure macOS/iOS .app bundle layout & command plan")
+    b.push_line("  prune-plan --game-dir D [opts]        Plan required Win32 staticlib shards (required_shards.json)")
     b.push_line("  bundle-app <src> --out App.app [..]   Build, prune, AOT-prewarm, sign, and verify a macOS .app bundle")
     b.push_line("  steam-convert <src> --format app [..] Alias for bundle-app (macOS .app packaging)")
     b.push_line("  bundle-export <app> <dest> [--force]  Verify and stage-copy a .app bundle to a destination folder/SSD")
@@ -818,6 +822,7 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "macho-inspect" => parse_macho_inspect(rest, eoo, cmd_hints)?
         "aot-static-obj" => parse_aot_static_obj(rest, eoo, raw_cmd == "aot-to-o", cmd_hints)?
         "bundle-plan" => parse_bundle_plan(rest, eoo, cmd_hints)?
+        "prune-plan" => parse_prune_plan(rest, eoo, cmd_hints)?
         "bundle-app" => parse_bundle_app(rest, eoo, "bundle-app", cmd_hints)?
         "steam-convert" => parse_bundle_app(rest, eoo, "steam-convert", cmd_hints)?
         "ios-bundle" => parse_ios_bundle(rest, eoo, raw_cmd == "ios-ipa", cmd_hints)?
@@ -1599,11 +1604,18 @@ priv fn parse_bundle_app(
     let aot_max_blocks: Option<u64> = .None
     let aot_threads: Option<u32> = .None
     let aot_opt = false
+    let no_aot_opt = false
+    let aot_budget_light = false
+    let no_aot_budget_light = false
     let aot_lse2 = false
     let no_aot_lse2 = false
     let static_exe_base: Option<str> = .None
     let aot_dir: Option<str> = .None
     let precompiled_shaders: Option<str> = .None
+    let prune_dlls: Option<str> = .None
+    let shards_spec: Option<str> = .None
+    let extra_dlls_dir: Option<str> = .None
+    let include_all_game_dlls = false
     let symlink_game = false
     let verify = true
     let codesign_verify = true
@@ -1626,6 +1638,26 @@ priv fn parse_bundle_app(
                 static_aot = false
             } else if tok == "--aot-opt" {
                 aot_opt = true
+                no_aot_opt = false
+            } else if tok == "--no-aot-opt" {
+                aot_opt = false
+                no_aot_opt = true
+            } else if tok == "--aot-budget-light" {
+                aot_budget_light = true
+                no_aot_budget_light = false
+            } else if tok == "--no-aot-budget-light" {
+                aot_budget_light = false
+                no_aot_budget_light = true
+            } else if tok == "--prune-dlls" {
+                set_once_opt(mut prune_dlls, "--prune-dlls", "domain", hints)?
+            } else if tok.starts_with("--prune-dlls=") {
+                let pv = tok[13u64..tok.len()].clone()
+                if factory_bundle.PruneProfile.parse(pv).is_none() {
+                    fail make_parse_err(hints, "$cmd_name: invalid --prune-dlls profile '$pv' (expected domain or exact)")
+                }
+                set_once_opt(mut prune_dlls, "--prune-dlls", port_manifest.to_ascii_lower(pv), hints)?
+            } else if tok == "--include-all-game-dlls" {
+                include_all_game_dlls = true
             } else if tok == "--aot-lse2" {
                 aot_lse2 = true
                 no_aot_lse2 = false
@@ -1684,6 +1716,10 @@ priv fn parse_bundle_app(
                 set_once_opt(mut precompiled_shaders, "--precompiled-shaders", move v, hints)?
             } else if take_opt_val(rest, mut i, "--bundle-shader-cache", "<dir>", hints)? is .Some(v) {
                 set_once_opt(mut precompiled_shaders, "--bundle-shader-cache", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--shards-spec", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut shards_spec, "--shards-spec", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--extra-dlls-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut extra_dlls_dir, "--extra-dlls-dir", move v, hints)?
             } else if take_opt_val(rest, mut i, "--format", "<fmt>", hints)? is .Some(v) {
                 if port_manifest.to_ascii_lower(v) != "app" {
                     fail make_parse_err(hints, "$cmd_name: --format '$v' is not implemented (only 'app' is supported)")
@@ -1707,6 +1743,15 @@ priv fn parse_bundle_app(
     if aot_dir.is_some() && static_aot {
         fail make_parse_err(hints, "$cmd_name: --aot-dir cannot be combined with --static-aot (disk-AOT mode only)")
     }
+    if prune_dlls.is_some() && shards_spec.is_some() {
+        fail make_parse_err(hints, "$cmd_name: pass either --prune-dlls or --shards-spec, not both")
+    }
+    if (extra_dlls_dir.is_some() || include_all_game_dlls) && !static_aot {
+        fail make_parse_err(hints, "$cmd_name: --extra-dlls-dir and --include-all-game-dlls require --static-aot")
+    }
+    if no_aot_budget_light {
+        fail make_parse_err(hints, "$cmd_name: --no-aot-budget-light is not supported yet (pinned runner AOT always enables budget_light)")
+    }
     .BundleApp {
         args: BundleAppArgs {
             command_name: cmd_name.clone()
@@ -1726,15 +1771,95 @@ priv fn parse_bundle_app(
             aot_max_blocks
             aot_threads
             aot_opt
+            no_aot_opt
+            aot_budget_light
+            no_aot_budget_light
             aot_lse2
             no_aot_lse2
             static_exe_base
             precompiled_shaders
+            prune_dlls
+            shards_spec
+            extra_dlls_dir
+            include_all_game_dlls
             symlink_game
             verify
             codesign_verify
             force
             game_mode
+        }
+    }
+}
+
+priv fn parse_prune_plan(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Command fails { ParseError } {
+    let game_dir: Option<str> = .None
+    let manifest_path: Option<str> = .None
+    let exe_name: Option<str> = .None
+    let all_pes = false
+    let profile_raw = "domain"
+    let extra_dlls: Vec<str> = []
+    let extra_shards: Vec<str> = []
+    let dll_shard_map: Option<str> = .None
+    let max_leaves = factory_bundle.DEFAULT_MAX_EXACT_LEAVES_PER_SHARD
+    let out_path: Option<str> = .None
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let tok = rest[i]
+        if is_flag_pos(i, eoo, tok) {
+            if tok == "--all-pes" {
+                all_pes = true
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut game_dir, "--game-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_path, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--exe", "<name>", hints)? is .Some(v) {
+                set_once_opt(mut exe_name, "--exe", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--profile", "<domain|exact>", hints)? is .Some(v) {
+                if factory_bundle.PruneProfile.parse(v).is_none() {
+                    fail make_parse_err(hints, "prune-plan: invalid --profile '$v' (expected domain or exact)")
+                }
+                profile_raw = port_manifest.to_ascii_lower(v)
+            } else if take_opt_val(rest, mut i, "--extra-dll", "<dll>", hints)? is .Some(v) {
+                extra_dlls.push(move v)
+            } else if take_opt_val(rest, mut i, "--extra-shard", "<shard>", hints)? is .Some(v) {
+                extra_shards.push(move v)
+            } else if take_opt_val(rest, mut i, "--dll-shard-map", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut dll_shard_map, "--dll-shard-map", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--max-leaves-per-shard", "<n>", hints)? is .Some(v) {
+                let n = parse_u64_flag(v, "--max-leaves-per-shard", hints)?
+                if n == 0u64 || n > 63u64 {
+                    fail make_parse_err(hints, "prune-plan: --max-leaves-per-shard must be in 1..=63")
+                }
+                max_leaves = n
+            } else if take_opt_val(rest, mut i, "--out", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else if take_opt_val(rest, mut i, "-o", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut out_path, "--out", move v, hints)?
+            } else {
+                fail make_parse_err(hints, "unknown flag '$tok' for prune-plan")
+            }
+        } else if game_dir.is_none() {
+            game_dir = .Some(tok.clone())
+        } else {
+            fail make_parse_err(hints, "unexpected argument '$tok' for prune-plan")
+        }
+        i += 1u64
+    }
+    let .Some(gd) = game_dir else {
+        fail make_parse_err(hints, "prune-plan requires --game-dir <dir>")
+    }
+    .PrunePlan {
+        args: PrunePlanArgs {
+            game_dir: move gd
+            manifest_path
+            exe_name
+            all_pes
+            profile_raw
+            extra_dlls
+            extra_shards
+            dll_shard_map
+            max_leaves_per_shard: max_leaves
+            out_path
         }
     }
 }
@@ -1828,10 +1953,12 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
         }
     }
     if !saw_plan {
-        fail make_parse_err(hints, "ios-bundle: building, linking, and signing runnable iOS .app/.ipa bundles is not implemented (requires Cargo, Xcode, libport_loader.a, codesign, and zip); pass --plan for offline bundle planning")
+        fail make_parse_err(hints, "ios-bundle: building, linking, and signing runnable iOS .app/.ipa bundles is not implemented (requires Xcode, codesign, and zip); pass --plan --game-dir <dir> --out-dir <dir> to emit required_shards.json and ios_shard_flags.txt, then build staticlibs with scripts/build_ios_staticlibs.sh and link via ios/PortHost")
     }
     let source: Option<str> = .None
     let out_app: Option<str> = .None
+    let plan_out_dir: Option<str> = .None
+    let manifest_path: Option<str> = .None
     let target = "ios"
     let title: Option<str> = .None
     let bundle_id: Option<str> = .None
@@ -1846,6 +1973,11 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
     let extended_va = false
     let allow_adhoc_offline = false
     let profile: Option<str> = .None
+    let shard_profile: Option<str> = .None
+    let all_pes = false
+    let extra_dlls: Vec<str> = []
+    let extra_shards: Vec<str> = []
+    let dll_shard_map: Option<str> = .None
     let i: u64 = 0
     while i < rest.len() {
         let tok = rest[i]
@@ -1862,6 +1994,25 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
                 extended_va = true
             } else if tok == "--allow-adhoc-offline" {
                 allow_adhoc_offline = true
+            } else if tok == "--all-pes" {
+                all_pes = true
+            } else if take_opt_val(rest, mut i, "--game-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut source, "--game-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--manifest", "<toml>", hints)? is .Some(v) {
+                set_once_opt(mut manifest_path, "--manifest", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--out-dir", "<dir>", hints)? is .Some(v) {
+                set_once_opt(mut plan_out_dir, "--out-dir", move v, hints)?
+            } else if take_opt_val(rest, mut i, "--shard-profile", "<domain|exact>", hints)? is .Some(v) {
+                if factory_bundle.PruneProfile.parse(v).is_none() {
+                    fail make_parse_err(hints, "ios-bundle: invalid --shard-profile '$v' (expected domain or exact)")
+                }
+                set_once_opt(mut shard_profile, "--shard-profile", port_manifest.to_ascii_lower(v), hints)?
+            } else if take_opt_val(rest, mut i, "--extra-dll", "<dll>", hints)? is .Some(v) {
+                extra_dlls.push(move v)
+            } else if take_opt_val(rest, mut i, "--extra-shard", "<shard>", hints)? is .Some(v) {
+                extra_shards.push(move v)
+            } else if take_opt_val(rest, mut i, "--dll-shard-map", "<json>", hints)? is .Some(v) {
+                set_once_opt(mut dll_shard_map, "--dll-shard-map", move v, hints)?
             } else if take_opt_val(rest, mut i, "--out", "<path.app|.ipa>", hints)? is .Some(v) {
                 set_once_opt(mut out_app, "--out", move v, hints)?
             } else if take_opt_val(rest, mut i, "-o", "<path.app|.ipa>", hints)? is .Some(v) {
@@ -1901,11 +2052,13 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
         i += 1
     }
     let .Some(src) = source else {
-        fail make_parse_err(hints, "usage: port-factory ios-bundle <source> --plan [--out <path.app|.ipa>] [--target device|sim] [--title NAME] [--bundle-id ID]")
+        fail make_parse_err(hints, "usage: port-factory ios-bundle (<source> | --game-dir <dir>) --plan [--manifest <toml>] [--out-dir <dir>] [--out <path.app|.ipa>] [--target device|sim] [--title NAME] [--bundle-id ID]")
     }
     let src_base = base_file_name(src)
-    let disp = title ?? src_base.clone()
-    let bid = bundle_id ?? factory_bundle.build_bundle_identifier(.None, .None, disp)
+    let title_explicit = title.is_some()
+    let bundle_id_explicit = bundle_id.is_some()
+    let disp = (move title) ?? src_base.clone()
+    let bid = (move bundle_id) ?? factory_bundle.build_bundle_identifier(.None, .None, disp)
     let en = exe_name ?? "PortHost"
     let output_ipa = default_ipa
     let (out_dir, app_name): (str, str) = match out_app {
@@ -1927,7 +2080,7 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
             }
             (move dir, if stem.is_empty() { disp.clone() } else { move stem })
         }
-        .None => ("out/ios", disp.clone())
+        .None => (plan_out_dir.clone() ?? "out/ios", disp.clone())
     }
     .IosBundlePlan {
         args: IosBundlePlanArgs {
@@ -1948,6 +2101,15 @@ priv fn parse_ios_bundle(rest: [str], eoo: Option<u64>, default_ipa: bool, hints
             extended_virtual_addressing: extended_va
             allow_adhoc_offline
             storage_profile: profile
+            manifest_path
+            plan_out_dir
+            shard_profile
+            all_pes
+            extra_dlls
+            extra_shards
+            dll_shard_map
+            title_explicit
+            bundle_id_explicit
         }
     }
 }

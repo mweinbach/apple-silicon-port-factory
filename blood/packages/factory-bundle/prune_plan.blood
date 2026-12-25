@@ -1,0 +1,1222 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure data structures, shard catalog parser (`blood/data/win32_shards.json`),
+/// export/forward index helpers, `required_shards.json` serializer/validator,
+/// Option 2 exact-shard slot assignment, `ios_shard_flags.txt` formatter, and
+/// iOS framework/library closure collector for `factory_bundle`.
+///
+/// Declares `caps: []` and zero FFI; filesystem-reading entry points declare
+/// `needs { std.sys.Fs }` for `SystemFs` / `MemFs` injection.
+namespace factory_bundle
+
+/// Maximum leaf packages packed into one Option 2 bespoke exact shard so every
+/// generated archive stays safely below Blood's 16 MiB verdict-cache cap.
+pub const DEFAULT_MAX_EXACT_LEAVES_PER_SHARD: u64 = 12u64
+
+/// Maximum forwarder hops followed during PE or catalog export resolution.
+priv const PRUNE_FORWARDER_LIMIT: u64 = 8u64
+
+/// Default per-PE file read cap (1 GiB).
+pub const DEFAULT_PRUNE_MAX_PE_BYTES: u64 = 1024u64 << 20
+
+/// Shard selection profile.
+@derive(Copy, Eq, Hash, Show)
+pub enum PruneProfile {
+    /// Option 1: select the 0..19 pre-grouped domain shards and stub the rest.
+    Domain
+    /// Option 2: pack only the K required sharded leaves (`<= 12` per shard)
+    /// into existing shard slot prefixes (`wkernel`, `wntdll`, ...) and stub the rest.
+    Exact
+}
+
+/// Parse `"domain"` or `"exact"` (ASCII case-insensitive).
+pub fn PruneProfile.parse(raw: str) -> Option<PruneProfile> {
+    let t = std.text.trim_view(raw)
+    if std.text.eq_ignore_ascii_case(t, "domain") {
+        .Some(.Domain)
+    } else if std.text.eq_ignore_ascii_case(t, "exact") {
+        .Some(.Exact)
+    } else {
+        .None
+    }
+}
+
+/// Canonical lowercase string form (`"domain"` or `"exact"`).
+pub fn PruneProfile.as_str(p: PruneProfile) -> str {
+    match p {
+        .Domain => "domain"
+        .Exact => "exact"
+    }
+}
+
+/// PE32+ discovery mode within a game directory.
+@derive(Copy, Eq, Hash, Show)
+pub enum PruneMode {
+    /// Start at the root executable and walk eager + delay-load imports transitively.
+    Transitive
+    /// Scan every non-overridden x86-64 PE32+ binary in the game directory tree.
+    AllPes
+}
+
+/// Canonical lowercase string form (`"transitive"` or `"all_pes"`).
+pub fn PruneMode.as_str(m: PruneMode) -> str {
+    match m {
+        .Transitive => "transitive"
+        .AllPes => "all_pes"
+    }
+}
+
+/// Metadata for one domain shard declared in `blood/data/win32_shards.json`.
+@derive(Eq, Show)
+pub struct ShardInfo {
+    pub id: u64
+    pub domain: str
+    pub package_name: str
+    pub namespace_name: str
+    pub rt_prefix: str
+    pub leaves: Vec<str>
+}
+
+/// Parsed `blood/data/win32_shards.json` catalog.
+pub struct ShardCatalog {
+    pub shards: Vec<ShardInfo>
+    pub registration_order: Vec<str>
+    pub direct_w25: Vec<str>
+    priv direct_w25_set: Set<str>
+    priv pkg_to_shard: Map<str, str>
+    priv alias_to_prefix: Map<str, str>
+    priv prefix_to_index: Map<str, u64>
+    priv leaf_order: Map<str, u64>
+}
+
+/// Construct an empty `ShardCatalog`.
+pub fn ShardCatalog.empty() -> ShardCatalog {
+    ShardCatalog {
+        shards: []
+        registration_order: []
+        direct_w25: []
+        direct_w25_set: Set.new()
+        pkg_to_shard: Map.new()
+        alias_to_prefix: Map.new()
+        prefix_to_index: Map.new()
+        leaf_order: Map.new()
+    }
+}
+
+/// Resolve a shard token (`rt_prefix`, `domain`, `package`, or `namespace`)
+/// to its canonical `rt_prefix` (e.g. `"wsysadmin"`).
+pub fn ShardCatalog.resolve_shard(cat: ShardCatalog, tok: str) -> Option<str> {
+    let key = port_manifest.to_ascii_lower(tok.trim())
+    cat.alias_to_prefix.get_cloned_str(key)
+}
+
+/// Look up the shard `rt_prefix` owning sharded leaf package `pkg`.
+pub fn ShardCatalog.shard_for_leaf(cat: ShardCatalog, pkg: str) -> Option<str> {
+    cat.pkg_to_shard.get_cloned_str(pkg)
+}
+
+/// True iff `pkg` is listed in `direct_w25`.
+pub fn ShardCatalog.is_direct_w25(cat: ShardCatalog, pkg: str) -> bool {
+    cat.direct_w25_set.contains_str(pkg)
+}
+
+/// Look up the shard `package_name` (e.g. `"win32-shard-sysadmin"`) for `rt_prefix`.
+pub fn ShardCatalog.shard_package(cat: ShardCatalog, prefix: str) -> Option<str> {
+    if cat.prefix_to_index.get_cloned_str(prefix) is .Some(idx) {
+        if idx < cat.shards.len() {
+            return .Some(cat.shards[idx].package_name.clone())
+        }
+    }
+    .None
+}
+
+/// Return all declared shard `rt_prefix`es in manifest order.
+pub fn ShardCatalog.all_prefixes(cat: ShardCatalog) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(cat.shards.len())
+    for s in cat.shards {
+        out.push(s.rt_prefix.clone())
+    }
+    out
+}
+
+/// Return all sharded leaf package names sorted in `(registration_order, package_index)` order.
+pub fn ShardCatalog.ordered_sharded_leaves(cat: ShardCatalog) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(cat.leaf_order.len())
+    for k in cat.leaf_order.keys_view() {
+        out.push(k.clone())
+    }
+    out.sort_by { a, b =>
+        let oa = cat.leaf_order.get_cloned_str(a) ?? std.u64.MAX
+        let ob = cat.leaf_order.get_cloned_str(b) ?? std.u64.MAX
+        if oa < ob {
+            .Less
+        } else if oa > ob {
+            .Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    }
+    out
+}
+
+/// Return the leaves belonging to shard `prefix`, if found.
+pub fn ShardCatalog.leaves_of(cat: ShardCatalog, prefix: str) -> Vec<str> {
+    if cat.prefix_to_index.get_cloned_str(prefix) is .Some(idx) && idx < cat.shards.len() {
+        return cat.shards[idx].leaves.clone()
+    }
+    []
+}
+
+/// Return the ordering rank of sharded leaf `pkg`.
+pub fn ShardCatalog.leaf_rank(cat: ShardCatalog, pkg: str) -> u64 {
+    cat.leaf_order.get_cloned_str(pkg) ?? std.u64.MAX
+}
+
+priv fn parse_json_doc(raw: str, label: str) -> std.json.Doc fails { BundleError } {
+    let opts = std.json.ParseOptions {
+        max_depth: std.json.MAX_DEPTH
+        surrogates: .Reject
+    }
+    try {
+        std.json.Doc.parse_with(raw, opts)?
+    } catch {
+        std.json.Bad { .. } => fail BundleError.InvalidConfig { message: "invalid JSON in $label" }
+    }
+}
+
+priv fn j_req_str(obj: std.json.DocNode, key: str, label: str) -> str fails { BundleError } {
+    let .Some(child) = obj.get(key) else {
+        fail BundleError.InvalidConfig { message: "$label: missing required field '$key'" }
+    }
+    let .Some(s) = child.as_str() else {
+        fail BundleError.InvalidConfig { message: "$label: field '$key' must be a string" }
+    }
+    s
+}
+
+/// Parse `blood/data/win32_shards.json` from its UTF-8 JSON text.
+pub fn ShardCatalog.parse_json(raw: str) -> ShardCatalog fails { BundleError } {
+    let doc = parse_json_doc(raw, "win32_shards.json")?
+    let root = doc.root()
+    if !root.is_object() {
+        fail BundleError.InvalidConfig { message: "win32_shards.json root must be a JSON object" }
+    }
+    let cat = ShardCatalog.empty()
+    let reg_idx: Map<str, u64> = Map.new()
+    if root.get("registration_order") is .Some(ro_node) && ro_node.is_array() {
+        let it = ro_node.elems()
+        let pos: u64 = 0u64
+        loop {
+            let .Some(el) = it.next(ro_node) else { break }
+            if el.as_str() is .Some(pfx) {
+                cat.registration_order.push(pfx.clone())
+                reg_idx.insert(move pfx, pos)
+                pos += 1u64
+            }
+        }
+    }
+    if root.get("direct_w25") is .Some(dw_node) && dw_node.is_array() {
+        let it = dw_node.elems()
+        loop {
+            let .Some(el) = it.next(dw_node) else { break }
+            if el.is_object() {
+                let pkg = j_req_str(el, "pkg", "win32_shards.json direct_w25")?
+                if cat.direct_w25_set.insert(pkg.clone()) {
+                    cat.direct_w25.push(move pkg)
+                }
+            }
+        }
+    }
+    let .Some(shards_node) = root.get("shards") else {
+        fail BundleError.InvalidConfig { message: "win32_shards.json: missing 'shards' array" }
+    }
+    if !shards_node.is_array() {
+        fail BundleError.InvalidConfig { message: "win32_shards.json: 'shards' must be an array" }
+    }
+    let sit = shards_node.elems()
+    let fallback_id: u64 = 0u64
+    loop {
+        let .Some(sn) = sit.next(shards_node) else { break }
+        if !sn.is_object() {
+            fail BundleError.InvalidConfig { message: "win32_shards.json: shard entry must be an object" }
+        }
+        let sid: u64 = match sn.get("id") {
+            .Some(n) => n.as_u64() ?? fallback_id
+            .None => fallback_id
+        }
+        let domain = j_req_str(sn, "domain", "win32_shards.json shard")?
+        let package_name = j_req_str(sn, "package", "win32_shards.json shard")?
+        let namespace_name = j_req_str(sn, "namespace", "win32_shards.json shard")?
+        let rt_prefix = j_req_str(sn, "rt_prefix", "win32_shards.json shard")?
+        let leaves: Vec<str> = []
+        let r_i = reg_idx.get_cloned_str(rt_prefix) ?? (sid + 1000u64)
+        if sn.get("packages") is .Some(pn) && pn.is_array() {
+            let pit = pn.elems()
+            let p_i: u64 = 0u64
+            loop {
+                let .Some(ln) = pit.next(pn) else { break }
+                if ln.is_object() {
+                    let lpkg = j_req_str(ln, "pkg", "win32_shards.json shard.packages")?
+                    cat.pkg_to_shard.insert(lpkg.clone(), rt_prefix.clone())
+                    cat.leaf_order.insert(lpkg.clone(), (r_i << 16u32) | (p_i & 0xFFFFu64))
+                    leaves.push(move lpkg)
+                    p_i += 1u64
+                }
+            }
+        }
+        let idx = cat.shards.len()
+        cat.prefix_to_index.insert(rt_prefix.clone(), idx)
+        cat.alias_to_prefix.insert(port_manifest.to_ascii_lower(rt_prefix), rt_prefix.clone())
+        cat.alias_to_prefix.insert(port_manifest.to_ascii_lower(domain), rt_prefix.clone())
+        cat.alias_to_prefix.insert(port_manifest.to_ascii_lower(package_name), rt_prefix.clone())
+        cat.alias_to_prefix.insert(port_manifest.to_ascii_lower(namespace_name), rt_prefix.clone())
+        cat.shards.push(ShardInfo {
+            id: sid
+            domain: move domain
+            package_name: move package_name
+            namespace_name: move namespace_name
+            rt_prefix: move rt_prefix
+            leaves: move leaves
+        })
+        fallback_id += 1u64
+    }
+    cat
+}
+
+/// Load and parse `win32_shards.json` from `path`.
+pub fn ShardCatalog.load_file(path: str) -> ShardCatalog needs { std.sys.Fs } fails { BundleError } {
+    let raw = read_file_text(path)?
+    ShardCatalog.parse_json(raw)?
+}
+
+/// One bespoke exact shard slot assignment reusing an existing `win32-shard-*` slot.
+@derive(Eq, Show)
+pub struct ExactShardSlot {
+    pub slot_id: u64
+    pub slot_prefix: str
+    pub package_name: str
+    pub namespace_name: str
+    pub leaves: Vec<str>
+}
+
+/// Composite key `"$dll\0$sym"` used across export/forward maps.
+priv fn prune_pair_key(a: str, b: str) -> str {
+    let out = std.text.Builder.with_capacity(a.len() + 1u64 + b.len())
+    out.push_str(a)
+    out.push_byte(0u8)
+    out.push_str(b)
+    out.finish()
+}
+
+/// In-memory index mapping canonical `(dll, export)` pairs to owning `win32-*`
+/// packages, forwards, supplement stubs, known APIs, and optional `dll -> shard`
+/// fallback overrides.
+pub struct ExportIndex {
+    pub export_owner: Map<str, str>
+    pub export_owner_ci: Map<str, str>
+    pub pkg_forwards: Map<str, (str, str)>
+    pub dll_to_pkgs: Map<str, Vec<str>>
+    priv dll_pkg_seen: Set<str>
+    pub ver_forwards: Map<str, (str, str)>
+    pub supp_forwards: Map<str, (str, str)>
+    pub supp_stubs: Set<str>
+    pub known_apis: Set<str>
+    pub known_api_ordinals: Set<str>
+    pub ordinal_to_sym: Map<str, str>
+    pub dll_shard_map: Map<str, Vec<str>>
+}
+
+/// Construct an empty `ExportIndex`.
+pub fn ExportIndex.new() -> ExportIndex {
+    ExportIndex {
+        export_owner: Map.new()
+        export_owner_ci: Map.new()
+        pkg_forwards: Map.new()
+        dll_to_pkgs: Map.new()
+        dll_pkg_seen: Set.new()
+        ver_forwards: Map.new()
+        supp_forwards: Map.new()
+        supp_stubs: Set.new()
+        known_apis: Set.new()
+        known_api_ordinals: Set.new()
+        ordinal_to_sym: Map.new()
+        dll_shard_map: Map.new()
+    }
+}
+
+/// Record that `pkg` owns export `symbol` on `dll` (first-writer-wins so
+/// pre-W2 direct packages retain priority over W2-W5 extensions).
+pub fn ExportIndex.insert_export(mut idx: ExportIndex, dll: str, symbol: str, pkg: str) {
+    let cd = port_manifest.dll_map.canonical_dll(dll)
+    idx.record_dll_pkg(cd, pkg)
+    let k = prune_pair_key(cd, symbol)
+    if !idx.export_owner.contains_str(k) {
+        idx.export_owner.insert(move k, pkg.clone())
+    }
+    let kci = prune_pair_key(cd, port_manifest.to_ascii_lower(symbol))
+    if !idx.export_owner_ci.contains_str(kci) {
+        idx.export_owner_ci.insert(move kci, pkg.clone())
+    }
+}
+
+/// Record that `pkg` owns (or exposes exports on) `dll`.
+pub fn ExportIndex.record_dll_pkg(mut idx: ExportIndex, dll: str, pkg: str) {
+    let cd = port_manifest.dll_map.canonical_dll(dll)
+    let dk = prune_pair_key(cd, pkg)
+    if !idx.dll_pkg_seen.insert(move dk) {
+        return
+    }
+    let slot = idx.dll_to_pkgs.ensure_str(cd, [])
+    let vals = idx.dll_to_pkgs.values_view_mut()
+    vals[slot].push(pkg.clone())
+}
+
+/// Package-level export forward entry `(dll, sym) -> (target_dll, target_sym)`.
+@derive(Eq, Show)
+pub struct ExportForward {
+    pub dll: str
+    pub sym: str
+    pub target_dll: str
+    pub target_sym: str
+}
+
+/// Record a package-level export forward `(dll, sym) -> (target_dll, target_sym)`.
+pub fn ExportIndex.insert_pkg_forward(mut idx: ExportIndex, fwd: ExportForward) {
+    let cd = port_manifest.dll_map.canonical_dll(fwd.dll)
+    let ctd = port_manifest.dll_map.canonical_dll(fwd.target_dll)
+    let k = prune_pair_key(cd, fwd.sym)
+    if !idx.pkg_forwards.contains_str(k) {
+        let ts = if fwd.target_sym == "=" { fwd.sym.clone() } else { fwd.target_sym.clone() }
+        idx.pkg_forwards.insert(move k, (move ctd, move ts))
+    }
+}
+
+/// Record an optional `dll -> shard` fallback mapping (used when no symbol-level
+/// owner matches or when the DLL is supplied via `extra_dlls`).
+pub fn ExportIndex.insert_dll_shard(mut idx: ExportIndex, dll: str, shard_tok: str) {
+    let cd = port_manifest.dll_map.canonical_dll(dll)
+    let slot = idx.dll_shard_map.ensure_str(cd, [])
+    let vals = idx.dll_shard_map.values_view_mut()
+    if !vals[slot].contains(shard_tok) {
+        vals[slot].push(shard_tok.clone())
+    }
+}
+
+/// Parse an optional `dll -> shard` (or `dll -> [shards]`) JSON object into `idx`.
+pub fn ExportIndex.load_dll_shard_map_json(mut idx: ExportIndex, raw: str) fails { BundleError } {
+    let doc = parse_json_doc(raw, "dll_shard_map")?
+    let root = doc.root()
+    if !root.is_object() {
+        fail BundleError.InvalidConfig { message: "dll_shard_map must be a JSON object" }
+    }
+    let it = root.fields()
+    loop {
+        let .Some(f) = it.next(root) else { break }
+        let dll = f.key_str()
+        if f.value.as_str() is .Some(tok) {
+            idx.insert_dll_shard(dll, tok)
+        } else if f.value.is_array() {
+            let ait = f.value.elems()
+            loop {
+                let .Some(el) = ait.next(f.value) else { break }
+                if el.as_str() is .Some(tok) {
+                    idx.insert_dll_shard(dll, tok)
+                }
+            }
+        } else {
+            fail BundleError.InvalidConfig { message: "dll_shard_map['$dll'] must be a string or string array" }
+        }
+    }
+}
+
+/// Load a versioned-forwards TSV line (`dll\tsymbol\tordinal\ttarget_dll\ttarget_key`).
+priv fn ingest_versioned_forward_line(mut idx: ExportIndex, line: view str) {
+    if line.is_empty() { return }
+    let at: u64 = 0u64
+    let dll = port_manifest.tsv_next_field(line, mut at)
+    let sym = port_manifest.tsv_next_field(line, mut at)
+    let ord = port_manifest.tsv_next_field(line, mut at)
+    let tdll = port_manifest.tsv_next_field(line, mut at)
+    let tkey = port_manifest.tsv_next_field(line, mut at)
+    if dll.is_empty() || sym.is_empty() || tdll.is_empty() || tkey.is_empty() { return }
+    let nd = port_manifest.normalize_dll_name(dll)
+    let cd = port_manifest.dll_map.canonical_dll(nd)
+    let ctd = port_manifest.dll_map.canonical_dll(tdll)
+    let ts = if tkey == "=" { sym.to_owned() } else { tkey.to_owned() }
+    idx.ver_forwards.insert(prune_pair_key(nd, sym), (ctd.clone(), ts.clone()))
+    idx.ver_forwards.insert(prune_pair_key(cd, sym), (ctd.clone(), ts.clone()))
+    if ord != "-" {
+        if port_manifest.parse_u16_strict(ord) is .Some(ov) && ov > 0u16 {
+            let okey = "#$ov"
+            idx.ver_forwards.insert(prune_pair_key(nd, okey), (ctd.clone(), ts.clone()))
+            idx.ver_forwards.insert(prune_pair_key(cd, okey), (move ctd, move ts))
+        }
+    }
+}
+
+/// Load one supplement export TSV line (`module\tsymbol\tordinal\troute\ttarget`).
+priv fn ingest_supplement_export_line(mut idx: ExportIndex, line: view str) {
+    if line.is_empty() { return }
+    let at: u64 = 0u64
+    let mod_name = port_manifest.tsv_next_field(line, mut at)
+    let key = port_manifest.tsv_next_field(line, mut at)
+    let ord = port_manifest.tsv_next_field(line, mut at)
+    let route = port_manifest.tsv_next_field(line, mut at)
+    let target = port_manifest.tsv_next_field(line, mut at)
+    if mod_name.is_empty() || key.is_empty() || route.is_empty() { return }
+    let nd = port_manifest.normalize_dll_name(mod_name)
+    let cd = port_manifest.dll_map.canonical_dll(nd)
+    if route == "stub" || route == "syscall" {
+        let _ = idx.supp_stubs.insert(prune_pair_key(nd, key))
+        let _ = idx.supp_stubs.insert(prune_pair_key(cd, key))
+        if ord != "-" {
+            if port_manifest.parse_u16_strict(ord) is .Some(ov) && ov > 0u16 {
+                let okey = "#$ov"
+                let _ = idx.supp_stubs.insert(prune_pair_key(nd, okey))
+                let _ = idx.supp_stubs.insert(prune_pair_key(cd, okey))
+            }
+        }
+    } else if route.ends_with(".dll") {
+        let ctd = port_manifest.dll_map.canonical_dll(route)
+        let ts = if target == "=" { key.to_owned() } else { target.to_owned() }
+        idx.supp_forwards.insert(prune_pair_key(nd, key), (ctd.clone(), ts.clone()))
+        idx.supp_forwards.insert(prune_pair_key(cd, key), (ctd.clone(), ts.clone()))
+        if ord != "-" {
+            if port_manifest.parse_u16_strict(ord) is .Some(ov) && ov > 0u16 {
+                let okey = "#$ov"
+                idx.supp_forwards.insert(prune_pair_key(nd, okey), (ctd.clone(), ts.clone()))
+                idx.supp_forwards.insert(prune_pair_key(cd, okey), (move ctd, move ts))
+            }
+        }
+    }
+}
+
+/// Load the embedded `versioned_forwards` and supplement export tables from `port_dll_tables`.
+pub fn ExportIndex.load_embedded_tables(mut idx: ExportIndex) {
+    port_dll_tables.for_each_versioned_forward_line { line =>
+        ingest_versioned_forward_line(mut idx, line)
+    }
+    port_dll_tables.for_each_wine12_export_line { line =>
+        ingest_supplement_export_line(mut idx, line)
+    }
+}
+
+/// Load `db/win32_apis.tsv` (only columns 0..=2: `dll`, `symbol`, `ordinal`) into `idx`.
+pub fn ExportIndex.load_win32_apis_tsv(mut idx: ExportIndex, raw: str) {
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let first = true
+    while pos < n {
+        let nl = std.text.find_byte_in(raw, pos, n, '\n')
+        let end = if nl > pos && raw.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+        let line: view str = raw[pos..end]
+        pos = if nl < n { nl + 1u64 } else { n }
+        if first {
+            first = false
+            continue
+        }
+        if line.is_empty() { continue }
+        let at: u64 = 0u64
+        let dll = port_manifest.tsv_next_field(line, mut at)
+        let sym = port_manifest.tsv_next_field(line, mut at)
+        let ord = port_manifest.tsv_next_field(line, mut at)
+        if dll.is_empty() || sym.is_empty() { continue }
+        let sym_owned = sym.to_owned()
+        let cd = port_manifest.dll_map.canonical_dll(dll)
+        let _ = idx.known_apis.insert(prune_pair_key(cd, sym_owned))
+        let _ = idx.known_apis.insert(prune_pair_key(cd, port_manifest.to_ascii_lower(sym_owned)))
+        if ord != "-" {
+            if port_manifest.parse_u16_strict(ord) is .Some(ov) && ov > 0u16 {
+                let okey = "#$ov"
+                let pk = prune_pair_key(cd, okey)
+                let _ = idx.known_api_ordinals.insert(pk.clone())
+                if !sym_owned.starts_with("#") && !idx.ordinal_to_sym.contains_str(pk) {
+                    idx.ordinal_to_sym.insert(move pk, sym_owned.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Options controlling `plan_game_shards`.
+pub struct PruneOptions {
+    pub manifest: port_manifest.manifest.GameManifest = port_manifest.manifest.GameManifest.new()
+    pub exe_override: Option<str> = .None
+    pub mode: PruneMode = .Transitive
+    pub profile: PruneProfile = .Domain
+    pub extra_dlls: Vec<str> = []
+    pub extra_shards: Vec<str> = []
+    pub max_leaves_per_shard: u64 = DEFAULT_MAX_EXACT_LEAVES_PER_SHARD
+    pub max_pe_bytes: u64 = DEFAULT_PRUNE_MAX_PE_BYTES
+}
+
+/// Result of planning the required Win32 staticlib shards for a Windows x86-64 game.
+@derive(Eq, Show)
+pub struct ShardPrunePlan {
+    pub schema_version: u32 = 1u32
+    pub profile: PruneProfile
+    pub mode: PruneMode
+    pub game_dir: str
+    pub root_exe: Option<str>
+    pub guest_pes: Vec<str>
+    pub skipped_x86_pes: Vec<str>
+    pub skipped_symlinks: Vec<str>
+    pub import_count: u64
+    pub dlls: Vec<str>
+    pub packages: Vec<str>
+    pub all_packages: Vec<str>
+    pub shards: Vec<str>
+    pub shard_packages: Vec<str>
+    pub stub_shards: Vec<str>
+    pub domain_shards: Vec<str>
+    pub direct_w2_w5: Vec<str>
+    pub unresolved: Vec<str>
+    pub ios_frameworks: Vec<str>
+    pub ios_libs: Vec<str>
+    pub exact_shards: Vec<ExactShardSlot> = []
+}
+
+/// Pack `leaves` into `1..M` bespoke exact shard slots reusing the catalog's
+/// `rt_prefix` slots (`wkernel`, `wntdll`, ...) with at most `max_per_shard`
+/// leaves each, preserving registration order and keeping `win32-rpcrt4-core`
+/// paired with `win32-rpcrt4-b` inside the same slot.
+pub fn assign_exact_shard_slots(
+    leaves: [str],
+    catalog: ShardCatalog,
+    max_per_shard: u64,
+) -> Vec<ExactShardSlot> fails { BundleError } {
+    if max_per_shard == 0u64 || max_per_shard > 63u64 {
+        fail BundleError.InvalidConfig { message: "max_leaves_per_shard must be in 1..=63 (got $max_per_shard)" }
+    }
+    let ordered: Vec<str> = Vec.with_capacity(leaves.len())
+    for l in leaves {
+        ordered.push(l.clone())
+    }
+    ordered.sort_by { a, b =>
+        let ra = catalog.leaf_rank(a)
+        let rb = catalog.leaf_rank(b)
+        if ra < rb {
+            .Less
+        } else if ra > rb {
+            .Greater
+        } else {
+            std.text.cmp(a, b)
+        }
+    }
+    let chunks: Vec<Vec<str>> = []
+    let cur: Vec<str> = []
+    let n = ordered.len()
+    for i in 0u64..n {
+        let leaf = ordered[i]
+        if cur.len() + 1u64 == max_per_shard
+            && leaf == "win32-rpcrt4-core"
+            && i + 1u64 < n
+            && ordered[i + 1u64] == "win32-rpcrt4-b"
+            && !cur.is_empty()
+        {
+            chunks.push(move cur)
+            cur = []
+        }
+        cur.push(leaf.clone())
+        if cur.len() >= max_per_shard {
+            chunks.push(move cur)
+            cur = []
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(move cur)
+    }
+    if chunks.len() > catalog.shards.len() {
+        fail BundleError.InvalidConfig {
+            message: "exact profile produced ${chunks.len()} shards exceeding ${catalog.shards.len()} available slots"
+        }
+    }
+    let out: Vec<ExactShardSlot> = Vec.with_capacity(chunks.len())
+    for i in 0u64..chunks.len() {
+        let slot = catalog.shards[i]
+        out.push(ExactShardSlot {
+            slot_id: slot.id
+            slot_prefix: slot.rt_prefix.clone()
+            package_name: slot.package_name.clone()
+            namespace_name: slot.namespace_name.clone()
+            leaves: chunks[i].clone()
+        })
+    }
+    out
+}
+
+priv fn write_json_str_list(mut w: std.json.Writer, key: str, items: [str]) {
+    w.key(key)
+    w.begin_array()
+    for s in items {
+        w.str(s)
+    }
+    w.end_array()
+}
+
+/// Serialize `plan` to compact RFC 8259 `required_shards.json` compatible with
+/// both `scripts/build_port_runner.sh --shards-spec` and
+/// `scripts/build_ios_staticlibs.sh --shards-spec`.
+pub fn ShardPrunePlan.to_json(plan: ShardPrunePlan) -> str {
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.field_u64("schema_version", plan.schema_version.to_u64())
+    w.field_str("profile", plan.profile.as_str())
+    w.field_str("mode", plan.mode.as_str())
+    w.field_str("game_dir", plan.game_dir)
+    w.key("root_exe")
+    match plan.root_exe {
+        .Some(r) => w.str(r)
+        .None => w.null()
+    }
+    write_json_str_list(mut w, "guest_pes", plan.guest_pes.view_of())
+    write_json_str_list(mut w, "skipped_x86_pes", plan.skipped_x86_pes.view_of())
+    write_json_str_list(mut w, "skipped_symlinks", plan.skipped_symlinks.view_of())
+    w.field_u64("import_count", plan.import_count)
+    write_json_str_list(mut w, "dlls", plan.dlls.view_of())
+    write_json_str_list(mut w, "packages", plan.packages.view_of())
+    write_json_str_list(mut w, "all_packages", plan.all_packages.view_of())
+    write_json_str_list(mut w, "shards", plan.shards.view_of())
+    write_json_str_list(mut w, "shard_packages", plan.shard_packages.view_of())
+    write_json_str_list(mut w, "stub_shards", plan.stub_shards.view_of())
+    write_json_str_list(mut w, "domain_shards", plan.domain_shards.view_of())
+    write_json_str_list(mut w, "direct_w2_w5", plan.direct_w2_w5.view_of())
+    write_json_str_list(mut w, "unresolved", plan.unresolved.view_of())
+    write_json_str_list(mut w, "ios_frameworks", plan.ios_frameworks.view_of())
+    write_json_str_list(mut w, "ios_libs", plan.ios_libs.view_of())
+    if plan.profile is .Exact {
+        w.key("exact_shards")
+        w.begin_array()
+        for es in plan.exact_shards {
+            w.begin_object()
+            w.field_u64("slot_id", es.slot_id)
+            w.field_str("slot_prefix", es.slot_prefix)
+            w.field_str("package", es.package_name)
+            w.field_str("namespace", es.namespace_name)
+            write_json_str_list(mut w, "leaves", es.leaves.view_of())
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Serialize `plan` to 2-space indented `required_shards.json`.
+pub fn ShardPrunePlan.to_json_pretty(plan: ShardPrunePlan) -> str {
+    let compact = plan.to_json()
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// Format a concise human-readable closure summary matching `tools/plan_game_shards.py`.
+pub fn ShardPrunePlan.format_summary(plan: ShardPrunePlan) -> str {
+    let total_shards = plan.shards.len() + plan.stub_shards.len()
+    let shards_csv = if plan.shards.is_empty() { "(none)" } else { std.text.join(plan.shards, ",") }
+    let dom_csv = if plan.domain_shards.is_empty() { "(none)" } else { std.text.join(plan.domain_shards, ",") }
+    let pkgs_csv = if plan.packages.is_empty() { "none" } else { std.text.join(plan.packages, ", ") }
+    let dw_csv = if plan.direct_w2_w5.is_empty() { "none" } else { std.text.join(plan.direct_w2_w5, ", ") }
+    let root_lbl = plan.root_exe.clone() ?? "(all PEs)"
+    let b = std.text.Builder.with_capacity(512)
+    b.push_line("Shard prune plan (${plan.profile.as_str()}, mode=${plan.mode.as_str()}):")
+    b.push_line("  Game dir     : ${plan.game_dir}")
+    b.push_line("  Root EXE     : $root_lbl")
+    b.push_line("  Guest PEs    : ${plan.guest_pes.len()} x64 (skipped x86=${plan.skipped_x86_pes.len()}, symlinks=${plan.skipped_symlinks.len()})")
+    b.push_line("  Imports      : ${plan.import_count} across ${plan.dlls.len()} canonical builtin DLL(s)")
+    b.push_line("  Shards       : ${plan.shards.len()}/$total_shards [$shards_csv]")
+    if plan.profile is .Exact {
+        b.push_line("  Domain equiv : ${plan.domain_shards.len()}/$total_shards [$dom_csv]")
+    }
+    b.push_line("  Sharded pkgs : ${plan.packages.len()} ($pkgs_csv)")
+    b.push_line("  Direct W2-W5 : ${plan.direct_w2_w5.len()} ($dw_csv)")
+    b.push_line("  Unresolved   : ${plan.unresolved.len()}")
+    b.push_line("  iOS link     : ${plan.ios_frameworks.len()} framework(s), ${plan.ios_libs.len()} lib(s)")
+    b.finish()
+}
+
+/// Validated summary of an external `--shards-spec <json>` file.
+@derive(Eq, Show)
+pub struct ParsedShardsSpec {
+    pub profile: Option<PruneProfile>
+    pub shards: Vec<str>
+    pub stub_shards: Vec<str>
+}
+
+priv fn extract_shard_tokens(arr: std.json.DocNode, label: str) -> Vec<str> fails { BundleError } {
+    let out: Vec<str> = []
+    let it = arr.elems()
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        if el.as_str() is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() { out.push(move t) }
+        } else if el.is_object() {
+            let tok_opt: Option<str> = if el.get("rt_prefix") is .Some(v) && v.as_str() is .Some(s) {
+                .Some(s)
+            } else if el.get("package") is .Some(v) && v.as_str() is .Some(s) {
+                .Some(s)
+            } else if el.get("domain") is .Some(v) && v.as_str() is .Some(s) {
+                .Some(s)
+            } else {
+                .None
+            }
+            if tok_opt is .Some(t) && !t.trim().is_empty() {
+                out.push(t.trim())
+            } else {
+                fail BundleError.InvalidConfig { message: "$label: object entry missing 'rt_prefix'/'package'/'domain'" }
+            }
+        } else {
+            fail BundleError.InvalidConfig { message: "$label: entries must be strings or shard objects" }
+        }
+    }
+    out
+}
+
+/// Parse and validate a `--shards-spec` JSON file (either `[...]` or `{"shards":[...], ...}`),
+/// optionally verifying every token against `catalog`.
+pub fn parse_shards_spec_json(raw: str, catalog: Option<ShardCatalog>) -> ParsedShardsSpec fails { BundleError } {
+    let doc = parse_json_doc(raw, "shards-spec")?
+    let root = doc.root()
+    let profile: Option<PruneProfile> = .None
+    let shards: Vec<str> = []
+    let stub_shards: Vec<str> = []
+    if root.is_array() {
+        shards = extract_shard_tokens(root, "shards-spec")?
+    } else if root.is_object() {
+        if root.get("profile") is .Some(pn) && !pn.is_null() {
+            let .Some(ps) = pn.as_str() else {
+                fail BundleError.InvalidConfig { message: "shards-spec: 'profile' must be a string" }
+            }
+            let .Some(pp) = PruneProfile.parse(ps) else {
+                fail BundleError.InvalidConfig { message: "shards-spec: invalid profile '$ps' (expected domain or exact)" }
+            }
+            profile = .Some(pp)
+        }
+        let .Some(sn) = root.get("shards") else {
+            fail BundleError.InvalidConfig { message: "shards-spec: missing 'shards' array" }
+        }
+        if !sn.is_array() {
+            fail BundleError.InvalidConfig { message: "shards-spec: 'shards' must be an array" }
+        }
+        shards = extract_shard_tokens(sn, "shards-spec.shards")?
+        if root.get("stub_shards") is .Some(stn) && !stn.is_null() {
+            if !stn.is_array() {
+                fail BundleError.InvalidConfig { message: "shards-spec: 'stub_shards' must be an array" }
+            }
+            stub_shards = extract_shard_tokens(stn, "shards-spec.stub_shards")?
+        }
+    } else {
+        fail BundleError.InvalidConfig { message: "shards-spec must be a JSON array or object with 'shards' array" }
+    }
+    if catalog is .Some(cat) {
+        let norm_shards: Vec<str> = []
+        for tok in shards {
+            let .Some(pfx) = cat.resolve_shard(tok) else {
+                fail BundleError.InvalidConfig { message: "shards-spec: unknown domain shard '$tok'" }
+            }
+            if !norm_shards.contains(pfx) {
+                norm_shards.push(move pfx)
+            }
+        }
+        shards = move norm_shards
+        let norm_stubs: Vec<str> = []
+        for tok in stub_shards {
+            let .Some(pfx) = cat.resolve_shard(tok) else {
+                fail BundleError.InvalidConfig { message: "shards-spec: unknown stub shard '$tok'" }
+            }
+            if !norm_stubs.contains(pfx) && !shards.contains(pfx) {
+                norm_stubs.push(move pfx)
+            }
+        }
+        stub_shards = move norm_stubs
+    }
+    ParsedShardsSpec { profile, shards: move shards, stub_shards: move stub_shards }
+}
+
+/// Format `ios_shard_flags.txt` listing required `-l<pfx>` shard flags, stub
+/// `-l<pfx>` flags for omitted shards, iOS frameworks/libs, and the exact
+/// `scripts/build_ios_staticlibs.sh --shards-spec` invocation command.
+pub fn format_ios_shard_flags(
+    plan: ShardPrunePlan,
+    spec_path: str,
+    libs_out_dir: str,
+) -> str {
+    let total = plan.shards.len() + plan.stub_shards.len()
+    let b = std.text.Builder.with_capacity(1024)
+    b.push_line("# iOS staticlib shard link flags (generated by port-factory ios-bundle --plan)")
+    b.push_line("# Profile: ${plan.profile.as_str()} | Mode: ${plan.mode.as_str()} | Required shards: ${plan.shards.len()}/$total")
+    b.push_line("#")
+    b.push_line("# Build command:")
+    b.push_line("#   scripts/build_ios_staticlibs.sh --shards-spec $spec_path --out-dir $libs_out_dir")
+    b.push_line("#")
+    b.push_line("# Required shard archives (${plan.shards.len()}):")
+    for pfx in plan.shards {
+        b.push_line("-l$pfx")
+    }
+    b.push_line("#")
+    b.push_line("# Stub shard archives for omitted slots (${plan.stub_shards.len()}):")
+    for pfx in plan.stub_shards {
+        b.push_line("-l$pfx")
+    }
+    if !plan.ios_frameworks.is_empty() || !plan.ios_libs.is_empty() {
+        b.push_line("#")
+        b.push_line("# iOS frameworks and system libraries:")
+        for fw in plan.ios_frameworks {
+            b.push_line("-framework")
+            b.push_line(fw)
+        }
+        for lb in plan.ios_libs {
+            b.push_line("-l$lb")
+        }
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// iOS framework / library extraction (mirrors `scripts/build_ios_staticlibs.sh`)
+// ---------------------------------------------------------------------------
+
+priv const IOS_PREFERRED_FRAMEWORKS: [str; 19] = [
+    "Network", "Metal", "MetalFX", "QuartzCore", "CoreGraphics", "UIKit",
+    "Foundation", "CoreFoundation", "AudioToolbox", "CoreAudio", "AVFoundation",
+    "AVFAudio", "VideoToolbox", "CoreVideo", "CoreMedia", "GameController",
+    "CoreHaptics", "Security", "Accelerate",
+]
+
+priv const IOS_PREFERRED_LIBS: [str; 2] = ["z", "resolv"]
+
+priv fn is_macos_only_framework(fw: str) -> bool {
+    fw == "AppKit" || fw == "Carbon" || fw == "IOKit"
+}
+
+priv fn is_shard_lib_name(lb: str) -> bool {
+    lb == "wave4" || lb == "wave5a" || lb == "wave5b" || lb == "wave5c"
+        || lb == "wkernel" || lb == "wntdll" || lb == "wuser32" || lb == "wwin32u"
+        || lb == "wgdid2d" || lb == "wshell" || lb == "wole" || lb == "wcombase"
+        || lb == "wwinstor" || lb == "wmf" || lb == "wcodecs" || lb == "waudio"
+        || lb == "wgfx" || lb == "wnet" || lb == "wnetras" || lb == "wdotnet"
+        || lb == "wdata" || lb == "wdiag" || lb == "wsysadmin"
+}
+
+priv struct PkgManifestMeta {
+    deps: Vec<str>
+    frameworks: Vec<str>
+    libs: Vec<str>
+}
+
+priv fn strip_blood_comments(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let n = src.len()
+    let i: u64 = 0u64
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = src.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            } else if b == '\n' {
+                in_str = false
+            }
+            i += 1u64
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => src.clone() }
+}
+
+priv fn find_matching_delim(s: str, open_idx: u64, open_b: u8, close_b: u8) -> u64 {
+    let n = s.len()
+    let depth: u64 = 0u64
+    let i = open_idx
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = s.byte(i)
+        if in_str {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+            i += 1u64
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == open_b {
+            depth += 1u64
+        } else if b == close_b {
+            if depth <= 1u64 { return i }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn collect_quoted_strings_in(s: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < end {
+        let q = std.text.find_byte_in(s, i, end, '"')
+        if q >= end { break }
+        let j = q + 1u64
+        let has_esc = false
+        while j < end {
+            let b = s.byte(j)
+            if b == '\\' {
+                has_esc = true
+                j = if j + 2u64 <= end { j + 2u64 } else { end }
+            } else if b == '"' {
+                break
+            } else {
+                j += 1u64
+            }
+        }
+        if j < end {
+            if !has_esc {
+                let seg: view str = s[q + 1u64..j]
+                out.push(seg.to_owned())
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(j - q)
+                let k = q + 1u64
+                while k < j {
+                    let b = s.byte(k)
+                    if b == '\\' && k + 1u64 < j {
+                        buf.push_byte(s.byte(k + 1u64))
+                        k += 2u64
+                    } else {
+                        buf.push_byte(b)
+                        k += 1u64
+                    }
+                }
+                if (try std.bytes.Bytes.into_str(move buf)) is .Ok(u) {
+                    out.push(move u)
+                }
+            }
+            i = j + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn skip_ascii_ws(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn find_field_bracket_strings(s: str, start: u64, end: u64, field: str, mut out: Vec<str>) {
+    let i = start
+    let flen = field.len()
+    while i + flen < end {
+        let .Some(hit) = std.text.find_sub_in(s, i, end, field) else { break }
+        let before_ok = hit == start || !is_ident_byte(s.byte(hit - 1u64))
+        let after = hit + flen
+        if before_ok {
+            let p = skip_ascii_ws(s, after, end)
+            if p < end && s.byte(p) == ':' {
+                let q = skip_ascii_ws(s, p + 1u64, end)
+                if q < end && s.byte(q) == '[' {
+                    let close = find_matching_delim(s, q, '[', ']')
+                    let cap_end = if close < end { close } else { end }
+                    let items = collect_quoted_strings_in(s, q + 1u64, cap_end)
+                    for item in move items {
+                        out.push(move item)
+                    }
+                    i = if close < end { close + 1u64 } else { end }
+                    continue
+                }
+            }
+        }
+        i = after
+    }
+}
+
+priv fn parse_package_manifest_meta(raw: str) -> Option<(str, PkgManifestMeta)> {
+    let clean = strip_blood_comments(raw)
+    let n = clean.len()
+    let pkg_name = ""
+    let deps: Vec<str> = []
+    let frameworks: Vec<str> = []
+    let libs: Vec<str> = []
+
+    // Top-level `name: "..."`
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.text.find_byte_in(clean, pos, n, '\n')
+        let line: view str = std.text.trim_view(clean[pos..nl])
+        pos = if nl < n { nl + 1u64 } else { n }
+        if pkg_name.is_empty() && line.starts_with("name:") {
+            let qs = collect_quoted_strings_in(line.to_owned(), 5u64, line.len())
+            if !qs.is_empty() {
+                pkg_name = qs[0].clone()
+            }
+            break
+        }
+    }
+    if pkg_name.is_empty() { return .None }
+
+    // `deps: [ Dep { name: "..." ... } ]`
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hit) = std.text.find_sub_in(clean, i, n, "deps") else { break }
+        let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+        let p = skip_ascii_ws(clean, hit + 4u64, n)
+        if before_ok && p < n && clean.byte(p) == ':' {
+            let q = skip_ascii_ws(clean, p + 1u64, n)
+            if q < n && clean.byte(q) == '[' {
+                let close = find_matching_delim(clean, q, '[', ']')
+                let body_end = if close < n { close } else { n }
+                let j = q + 1u64
+                while j < body_end {
+                    let .Some(nh) = std.text.find_sub_in(clean, j, body_end, "name") else { break }
+                    let nb_ok = nh == q + 1u64 || !is_ident_byte(clean.byte(nh - 1u64))
+                    let np = skip_ascii_ws(clean, nh + 4u64, body_end)
+                    if nb_ok && np < body_end && clean.byte(np) == ':' {
+                        let qs = collect_quoted_strings_in(clean, np + 1u64, std.text.find_byte_in(clean, np + 1u64, body_end, '}'))
+                        if !qs.is_empty() {
+                            deps.push(qs[0].clone())
+                        }
+                    }
+                    j = nh + 4u64
+                }
+                break
+            }
+        }
+        i = hit + 4u64
+    }
+
+    // `common: Link { ... }` and `macos: Link { ... }`
+    let link_keys: [str; 2] = ["common", "macos"]
+    for lk in link_keys {
+        let klen = lk.len()
+        let li: u64 = 0u64
+        while li < n {
+            let .Some(hit) = std.text.find_sub_in(clean, li, n, lk) else { break }
+            let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+            let p = skip_ascii_ws(clean, hit + klen, n)
+            if before_ok && p < n && clean.byte(p) == ':' {
+                let q = skip_ascii_ws(clean, p + 1u64, n)
+                if q + 4u64 <= n && clean[q..q + 4u64] == "Link" {
+                    let b_open = skip_ascii_ws(clean, q + 4u64, n)
+                    if b_open < n && clean.byte(b_open) == '{' {
+                        let b_close = find_matching_delim(clean, b_open, '{', '}')
+                        let bend = if b_close < n { b_close } else { n }
+                        find_field_bracket_strings(clean, b_open + 1u64, bend, "frameworks", mut frameworks)
+                        find_field_bracket_strings(clean, b_open + 1u64, bend, "libs", mut libs)
+                        li = if b_close < n { b_close + 1u64 } else { n }
+                        continue
+                    }
+                }
+            }
+            li = hit + klen
+        }
+    }
+
+    .Some((move pkg_name, PkgManifestMeta { deps: move deps, frameworks: move frameworks, libs: move libs }))
+}
+
+/// Collect the deterministic iOS `(frameworks, libs)` link closure for `core_pkg`
+/// under `packages_dir` (e.g. `<repo>/blood/packages`), matching
+/// `scripts/build_ios_staticlibs.sh`.
+pub fn collect_ios_link_deps(
+    packages_dir: str,
+    core_pkg: str,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let core_manifest = std.path.join(std.path.join(packages_dir, core_pkg), "package.blood")
+    if !port_manifest.is_regular_file(core_manifest) {
+        return ([], [])
+    }
+    let .Ok(entries) = try std.sys.Fs.list(packages_dir) else { return ([], []) }
+    let pkgs: Map<str, PkgManifestMeta> = Map.new()
+    let dir_to_name: Map<str, str> = Map.new()
+    for ent in entries {
+        if ent.kind == .Symlink || ent.name.starts_with(".") { continue }
+        let pdir = std.path.join(packages_dir, ent.name)
+        let mf = std.path.join(pdir, "package.blood")
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(mf)
+        let .Some(raw) = raw_opt else { continue }
+        if parse_package_manifest_meta(raw) is .Some((pname, meta)) {
+            dir_to_name.insert(ent.name.clone(), pname.clone())
+            pkgs.insert(move pname, move meta)
+        }
+    }
+    let root_name = dir_to_name.get_cloned_str(core_pkg) ?? core_pkg.clone()
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = [move root_name]
+    let all_fw: Set<str> = Set.new()
+    let all_libs: Set<str> = Set.new()
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound { .. } => break }
+        if !seen.insert(cur.clone()) { continue }
+        let .Some(meta) = pkgs.get_view_str(cur) else { continue }
+        for fw in meta.frameworks {
+            if !is_macos_only_framework(fw) {
+                let _ = all_fw.insert(fw.clone())
+            }
+        }
+        for lb in meta.libs {
+            if !is_shard_lib_name(lb) {
+                let _ = all_libs.insert(lb.clone())
+            }
+        }
+        for dep in meta.deps {
+            if !seen.contains_str(dep) {
+                stack.push(dep.clone())
+            }
+        }
+    }
+    if core_pkg == "port-runner" {
+        let _ = all_fw.insert("UIKit")
+        let _ = all_fw.insert("AVFAudio")
+    }
+    let ordered_fw: Vec<str> = []
+    let fw_added: Set<str> = Set.new()
+    for fw in IOS_PREFERRED_FRAMEWORKS {
+        if all_fw.contains_str(fw) && fw_added.insert(fw.clone()) {
+            ordered_fw.push(fw.clone())
+        }
+    }
+    for fw in port_manifest.sorted_set_items(all_fw) {
+        if fw_added.insert(fw.clone()) {
+            ordered_fw.push(fw.clone())
+        }
+    }
+    let ordered_libs: Vec<str> = []
+    let lb_added: Set<str> = Set.new()
+    for lb in IOS_PREFERRED_LIBS {
+        if all_libs.contains_str(lb) && lb_added.insert(lb.clone()) {
+            ordered_libs.push(lb.clone())
+        }
+    }
+    for lb in port_manifest.sorted_set_items(all_libs) {
+        if lb_added.insert(lb.clone()) {
+            ordered_libs.push(lb.clone())
+        }
+    }
+    (move ordered_fw, move ordered_libs)
+}

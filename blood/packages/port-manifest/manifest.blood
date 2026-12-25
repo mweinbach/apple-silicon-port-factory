@@ -344,6 +344,8 @@ pub struct GameManifest {
     pub launch_env: Map<str, str> = Map.new()
     pub bundled_plugins: Vec<str> = []
     pub plugin_dirs: Vec<str> = []
+    pub extra_dlls: Vec<str> = []
+    pub extra_shards: Vec<str> = []
 
     // [dlls]
     pub dlls: Map<str, port_manifest.dll_map.DllRoute> = Map.new()
@@ -391,6 +393,8 @@ impl std.Eq for GameManifest {
             && map_eq(a.launch_env, b.launch_env)
             && a.bundled_plugins == b.bundled_plugins
             && a.plugin_dirs == b.plugin_dirs
+            && a.extra_dlls == b.extra_dlls
+            && a.extra_shards == b.extra_shards
             && map_eq(a.dlls, b.dlls)
             && map_eq(a.native_modules, b.native_modules)
             && map_eq(a.middleware, b.middleware)
@@ -726,6 +730,14 @@ priv fn apply_entry(mut m: GameManifest, section: str, raw_key: str, raw_val: st
         m.plugin_dirs = parse_string_list_value(raw_val)
         return
     }
+    if qualified == "extra_dlls" || qualified == "runtime.extra_dlls" {
+        m.extra_dlls = parse_string_list_value(raw_val)
+        return
+    }
+    if qualified == "extra_shards" || qualified == "runtime.extra_shards" {
+        m.extra_shards = parse_string_list_value(raw_val)
+        return
+    }
 
     let val = unquote(raw_val)
     match qualified {
@@ -827,6 +839,8 @@ pub fn GameManifest.to_toml(m: GameManifest) -> str {
         || m.args.is_some()
         || !m.bundled_plugins.is_empty()
         || !m.plugin_dirs.is_empty()
+        || !m.extra_dlls.is_empty()
+        || !m.extra_shards.is_empty()
     if has_runtime {
         start_section(mut out, mut wrote, "runtime")
         push_opt_bool(mut out, "preferred_base_retry", m.preferred_base_retry)
@@ -842,6 +856,8 @@ pub fn GameManifest.to_toml(m: GameManifest) -> str {
         push_opt_str(mut out, "args", m.args)
         push_string_array(mut out, "bundled_plugins", m.bundled_plugins)
         push_string_array(mut out, "plugin_dirs", m.plugin_dirs)
+        push_string_array(mut out, "extra_dlls", m.extra_dlls)
+        push_string_array(mut out, "extra_shards", m.extra_shards)
     }
 
     let mw_keys = port_manifest.sorted_map_keys(m.middleware)

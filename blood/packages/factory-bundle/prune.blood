@@ -1,0 +1,1901 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure-over-`Fs` PE32+ import/delay-load closure planner and `win32-*` export
+/// source scanner for `factory_bundle`.
+///
+/// Mirrors `tools/plan_game_shards.py`: skips symlinks and non-x86-64 (e.g.
+/// 32-bit `0x14c`) PEs, supports `Transitive` and `AllPes` modes, walks eager
+/// (`DataDirectory[1]`) and delay-load (`DataDirectory[13]`) imports, traces
+/// shipped PE export forwarders, resolves via `port_manifest` `DllRoutingTable`
+/// / `canonical_dll` / `api_sets` / `crt_forwards` / `d3dx_forwards`,
+/// `port_dll_tables` (`versioned_forwards` + supplement exports),
+/// `db/win32_apis.tsv`, `blood/packages/win32-*/` export tables, and
+/// `[runtime] extra_dlls` / `extra_shards`, and maps resolved `(dll, export)`
+/// pairs through `blood/data/win32_shards.json`.
+namespace factory_bundle
+
+priv fn is_dll_literal_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == ' ' || b == '*' || b == '\t' {
+            return false
+        }
+    }
+    let low = port_manifest.to_ascii_lower(s)
+    low.ends_with(".dll")
+        || low.ends_with(".drv")
+        || low.ends_with(".cpl")
+        || low.ends_with(".acm")
+        || low.ends_with(".ax")
+        || low.ends_with(".ocx")
+        || low.ends_with(".tlb")
+}
+
+priv fn is_pe_scan_ext(name: str) -> bool {
+    let low = port_manifest.to_ascii_lower(name)
+    low.ends_with(".exe")
+        || low.ends_with(".dll")
+        || low.ends_with(".ocx")
+        || low.ends_with(".cpl")
+        || low.ends_with(".acm")
+        || low.ends_with(".ax")
+        || low.ends_with(".drv")
+}
+
+priv fn is_aux_exe_name(lower: str) -> bool {
+    lower.starts_with("unins")
+        || lower.starts_with("crash")
+        || lower.starts_with("vc_redist")
+        || lower.starts_with("vcredist")
+        || lower == "dxsetup.exe"
+        || lower == "ue4prereqsetup_x64.exe"
+        || lower == "ueprereqsetup_x64.exe"
+}
+
+priv fn is_skip_win32_pkg(name: str) -> bool {
+    name == "win32-abi-core"
+        || name == "win32-rt-base"
+        || name.starts_with("win32-shard-")
+        || name.starts_with("win32-wave")
+}
+
+priv fn has_export_file_hint(raw: str) -> bool {
+    raw.contains("register_export")
+        || raw.contains("register_forward")
+        || raw.contains("register_alias")
+        || raw.contains("register_dll")
+        || raw.contains("EXPORT_")
+        || raw.contains("EXPORTS")
+        || raw.contains("SLICE_DLL_NAMES")
+        || raw.contains("export_name")
+        || raw.contains("DATA_EXPORT")
+        || raw.contains("FORWARD")
+        || raw.contains("CrtExportSpec")
+        || raw.contains("entry_at")
+        || raw.contains("entry_bucket")
+        || raw.contains("_DLL:")
+        || raw.contains("DLL_")
+        || raw.contains("Export.name")
+}
+
+priv fn read_ident_at(s: str, start: u64, end: u64) -> (view str, u64) from { s } {
+    let i = start
+    while i < end && is_ident_byte(s.byte(i)) {
+        i += 1u64
+    }
+    (s[start..i], i)
+}
+
+priv fn is_upper_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'A' && b <= 'Z') || std.text.is_ascii_digit(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_upper_const_start(s: str) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) >= 'A' && s.byte(0u64) <= 'Z' && is_upper_ident(s)
+}
+
+priv fn resolve_str_tok(tok: str, consts: Map<str, str>) -> Option<str> {
+    let t = tok.trim()
+    if port_manifest.strip_suffix_view(t, ".clone()") is .Some(st) {
+        t = std.text.trim_view(st).to_owned()
+    }
+    if t.len() >= 2u64 && t.byte(0u64) == '"' && t.byte(t.len() - 1u64) == '"' {
+        let inner: view str = t[1u64..t.len() - 1u64]
+        return .Some(inner.to_owned())
+    }
+    consts.get_cloned_str(t)
+}
+
+priv fn parse_u16_lit(tok: str) -> Option<u16> {
+    let t = tok.trim()
+    if port_manifest.strip_suffix_view(t, "u16") is .Some(st) {
+        t = st.to_owned()
+    } else if port_manifest.strip_suffix_view(t, "u32") is .Some(st) {
+        t = st.to_owned()
+    } else if port_manifest.strip_suffix_view(t, "u64") is .Some(st) {
+        t = st.to_owned()
+    }
+    let .Some(v) = port_manifest.parse_u16_strict(t) else { return .None }
+    if v == 0u16 { .None } else { .Some(v) }
+}
+
+priv fn read_quoted_at(s: str, q: u64, end: u64) -> Option<(view str, u64)> from { s } {
+    if q >= end || s.byte(q) != '"' { return .None }
+    let j = q + 1u64
+    while j < end {
+        let b = s.byte(j)
+        if b == '\\' || b == '\n' { return .None }
+        if b == '"' {
+            return .Some((s[q + 1u64..j], j + 1u64))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn read_str_or_ident_at(s: str, pos: u64, end: u64) -> Option<(str, u64)> {
+    let p = skip_ascii_ws(s, pos, end)
+    if p >= end { return .None }
+    if s.byte(p) == '"' {
+        let .Some((v, nxt)) = read_quoted_at(s, p, end) else { return .None }
+        return .Some(("\"${v.to_owned()}\"", nxt))
+    }
+    let (id, nxt) = read_ident_at(s, p, end)
+    if id.is_empty() { return .None }
+    .Some((id.to_owned(), nxt))
+}
+
+priv fn find_dll_in_comment(line: view str) -> Option<str> {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-'
+        if !ok {
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < n {
+            let c = line.byte(i)
+            if std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        let seg: view str = line[start..i]
+        let owned = seg.to_owned()
+        if is_dll_literal_str(owned) {
+            return .Some(port_manifest.dll_map.canonical_dll(owned))
+        }
+    }
+    .None
+}
+
+priv fn scan_comment_section_array(raw: str, body_start: u64, body_end: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let cur_dll: Option<str> = .None
+    let saw_marker = false
+    let pos = body_start
+    while pos < body_end {
+        let nl = std.text.find_byte_in(raw, pos, body_end, '\n')
+        let line: view str = raw[pos..nl]
+        pos = if nl < body_end { nl + 1u64 } else { body_end }
+        let trimmed: view str = std.text.trim_view(line)
+        if trimmed.starts_with("//") {
+            if find_dll_in_comment(trimmed) is .Some(cd) {
+                cur_dll = .Some(move cd)
+                saw_marker = true
+            }
+            continue
+        }
+        if cur_dll is .Some(cd) {
+            let code_end: u64 = match std.text.find_sub_in(line, 0u64, line.len(), "//") {
+                .Some(cpos) => cpos
+                .None => line.len()
+            }
+            let lits = collect_quoted_strings_in(line.to_owned(), 0u64, code_end)
+            for s in move lits {
+                if !s.is_empty() {
+                    out.push((cd.clone(), move s))
+                }
+            }
+        }
+    }
+    if saw_marker { out } else { [] }
+}
+
+priv fn strip_non_alnum_lower(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch < 128u8 && std.text.is_ascii_alnum(ch) {
+            b.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch })
+        }
+    }
+    b.finish()
+}
+
+priv fn dll_stem_of(dll: str) -> str {
+    match port_manifest.rfind_byte(dll, 0u64, dll.len(), '.') {
+        .Some(dot) => dll[0u64..dot].clone()
+        .None => dll.clone()
+    }
+}
+
+priv fn is_bad_export_array_name(aname: str) -> bool {
+    aname == "SLICE_DLL_NAMES"
+        || aname == "NEW_BUILTIN_DLL_NAMES"
+        || aname == "NEW_BUILTIN_DOTTED_ALIASES"
+        || aname.contains("ERR")
+        || aname.contains("MSG")
+        || aname.contains("WEEKDAY")
+        || aname.contains("MONTH")
+        || aname.contains("DAY_")
+        || aname.contains("LOCALE")
+        || aname.contains("TIMEZONE")
+        || aname.contains("CLASS")
+        || aname.contains("MIME")
+        || aname.contains("STATUS")
+        || aname.contains("EVENT")
+        || aname.contains("FILTER")
+        || aname.contains("TAG")
+        || aname.contains("REG_")
+        || aname.contains("TARGET")
+        || aname.contains("SOFTWARE_")
+        || aname.contains("ENV_")
+}
+
+priv fn has_export_array_keyword(aname: str) -> bool {
+    aname.contains("EXPORT")
+        || aname.contains("SYM")
+        || aname.contains("FUNC")
+        || aname.contains("NAME")
+        || aname.contains("ALIAS")
+        || aname.contains("FORWARD")
+}
+
+priv fn strip_array_suffix(aname: str) -> str {
+    let sufs: [str; 8] = [
+        "_EXPORT_NAMES",
+        "_EXPORT_SYMS",
+        "_DATA_EXPORTS",
+        "_DATA_NAMES",
+        "_EXPORTS",
+        "_NAMES",
+        "_SYMS",
+        "_SYMBOLS",
+    ]
+    for suf in sufs {
+        if port_manifest.strip_suffix_view(aname, suf) is .Some(st) {
+            return st.to_owned()
+        }
+    }
+    aname.clone()
+}
+
+priv fn match_array_to_dll(
+    aname: str,
+    explicit_bindings: Map<str, Set<str>>,
+    dll_consts: Map<str, str>,
+    pkg_dlls: Set<str>,
+    pkg_name: str,
+) -> Vec<str> {
+    if explicit_bindings.get_view_str(aname) is .Some(bs) {
+        return port_manifest.sorted_set_items(bs.to_owned())
+    }
+    let stem = strip_array_suffix(aname)
+    if !stem.is_empty() {
+        let cands: [str; 5] = [
+            "${stem}_DLL",
+            "DLL_${stem}",
+            "${stem}_DLL_NAME",
+            "DLL_${stem}_NAME",
+            stem.clone(),
+        ]
+        for c in cands {
+            if dll_consts.get_cloned_str(c) is .Some(cd) {
+                return [move cd]
+            }
+        }
+        let low_stem = strip_non_alnum_lower(stem)
+        if !low_stem.is_empty() {
+            let hits: Vec<str> = []
+            for d in pkg_dlls.items_view() {
+                if strip_non_alnum_lower(dll_stem_of(d)).starts_with(low_stem) {
+                    hits.push(d.clone())
+                }
+            }
+            if hits.len() == 1u64 {
+                return hits
+            }
+        }
+    }
+    if pkg_name == "win32-kernel32" {
+        return ["kernel32.dll", "kernelbase.dll"]
+    }
+    if pkg_dlls.len() == 1u64 {
+        return port_manifest.sorted_set_items(pkg_dlls)
+    }
+    []
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0u64
+    let depth: u64 = 0u64
+    let in_str = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == '"' {
+            in_str = !in_str
+        } else if !in_str {
+            if b == '(' || b == '[' || b == '{' {
+                depth += 1u64
+            } else if b == ')' || b == ']' || b == '}' {
+                if depth > 0u64 { depth -= 1u64 }
+            } else if b == ',' && depth == 0u64 {
+                let seg: view str = s[start..i]
+                out.push(std.text.trim_view(seg).to_owned())
+                start = i + 1u64
+            }
+        }
+    }
+    if start <= n {
+        let tail: view str = s[start..n]
+        out.push(std.text.trim_view(tail).to_owned())
+    }
+    out
+}
+
+priv fn parse_export_key_arg(raw_arg: str, consts: Map<str, str>) -> Option<str> {
+    let t = raw_arg.trim()
+    if port_manifest.strip_prefix_view(t, ".Name(") is .Some(rest) {
+        if port_manifest.strip_suffix_view(rest, ")") is .Some(inner) {
+            return resolve_str_tok(inner.to_owned(), consts)
+        }
+    }
+    if port_manifest.strip_prefix_view(t, ".Ordinal(") is .Some(rest) {
+        if port_manifest.strip_suffix_view(rest, ")") is .Some(inner) {
+            if parse_u16_lit(inner.to_owned()) is .Some(ov) {
+                return .Some("#$ov")
+            }
+        }
+    }
+    .None
+}
+
+priv fn scan_tuple_entries_in(
+    clean: str,
+    start: u64,
+    end: u64,
+    consts: Map<str, str>,
+    is_quad: bool,
+    mut pairs: Vec<(str, str)>,
+    mut fwds: Vec<(str, str, str, str)>,
+    mut pkg_dlls: Set<str>,
+) {
+    let i = start
+    while i < end {
+        let lp = std.text.find_byte_in(clean, i, end, '(')
+        if lp >= end { break }
+        let rp = find_matching_delim(clean, lp, '(', ')')
+        if rp >= end { break }
+        let parts = split_top_level_commas(clean[lp + 1u64..rp].clone())
+        if !is_quad && parts.len() == 2u64 {
+            if resolve_str_tok(parts[0], consts) is .Some(dv) && is_dll_literal_str(dv) {
+                if resolve_str_tok(parts[1], consts) is .Some(sv) && !sv.is_empty() {
+                    let cd = port_manifest.dll_map.canonical_dll(dv)
+                    let _ = pkg_dlls.insert(cd.clone())
+                    pairs.push((move cd, move sv))
+                }
+            }
+        } else if is_quad && parts.len() == 4u64 {
+            if resolve_str_tok(parts[0], consts) is .Some(d1)
+                && is_dll_literal_str(d1)
+                && resolve_str_tok(parts[1], consts) is .Some(s1)
+                && resolve_str_tok(parts[2], consts) is .Some(d2)
+                && is_dll_literal_str(d2)
+                && resolve_str_tok(parts[3], consts) is .Some(s2)
+            {
+                let cd1 = port_manifest.dll_map.canonical_dll(d1)
+                let cd2 = port_manifest.dll_map.canonical_dll(d2)
+                let _ = pkg_dlls.insert(cd1.clone())
+                pairs.push((cd1.clone(), s1.clone()))
+                fwds.push((move cd1, move s1, move cd2, move s2))
+            }
+        }
+        i = rp + 1u64
+    }
+}
+
+priv fn scan_call_sites(
+    clean: str,
+    consts: Map<str, str>,
+    mut pairs: Vec<(str, str)>,
+    mut fwds: Vec<(str, str, str, str)>,
+    mut pkg_dlls: Set<str>,
+    mut reg_dlls: Set<str>,
+    mut explicit_bindings: Map<str, Set<str>>,
+) {
+    let n = clean.len()
+    // 1. `register_*(` calls
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hit) = std.text.find_sub_in(clean, i, n, "register_") else { break }
+        let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+        let (fn_v, after_fn) = read_ident_at(clean, hit, n)
+        if !before_ok {
+            i = after_fn
+            continue
+        }
+        let lp = skip_ascii_ws(clean, after_fn, n)
+        if lp >= n || clean.byte(lp) != '(' {
+            i = after_fn
+            continue
+        }
+        let rp = find_matching_delim(clean, lp, '(', ')')
+        if rp >= n || rp - lp > 400u64 {
+            i = after_fn
+            continue
+        }
+        let fn_name = fn_v.to_owned()
+        let args = split_top_level_commas(clean[lp + 1u64..rp].clone())
+        if fn_name == "register_export" && args.len() >= 2u64 {
+            if resolve_str_tok(args[0], consts) is .Some(dv) && is_dll_literal_str(dv) {
+                let cd = port_manifest.dll_map.canonical_dll(dv)
+                let _ = pkg_dlls.insert(cd.clone())
+                let _ = reg_dlls.insert(cd.clone())
+                if parse_export_key_arg(args[1], consts) is .Some(kv) && !kv.is_empty() {
+                    pairs.push((move cd, move kv))
+                }
+            }
+        } else if fn_name == "register_forward" && args.len() >= 4u64 {
+            if resolve_str_tok(args[0], consts) is .Some(d1)
+                && is_dll_literal_str(d1)
+                && resolve_str_tok(args[2], consts) is .Some(d2)
+                && is_dll_literal_str(d2)
+            {
+                if parse_export_key_arg(args[1], consts) is .Some(k1)
+                    && parse_export_key_arg(args[3], consts) is .Some(k2)
+                {
+                    let cd1 = port_manifest.dll_map.canonical_dll(d1)
+                    let cd2 = port_manifest.dll_map.canonical_dll(d2)
+                    let _ = pkg_dlls.insert(cd1.clone())
+                    pairs.push((cd1.clone(), k1.clone()))
+                    fwds.push((move cd1, move k1, move cd2, move k2))
+                }
+            }
+        }
+        let found_dlls: Vec<str> = []
+        let found_arrs: Vec<str> = []
+        for a in args {
+            let trimmed: view str = std.text.trim_view(port_manifest.strip_prefix_view(a, "mut ") ?? a[0u64..a.len()])
+            let to = trimmed.to_owned()
+            if resolve_str_tok(to, consts) is .Some(dv) && is_dll_literal_str(dv) {
+                found_dlls.push(port_manifest.dll_map.canonical_dll(dv))
+            } else if is_upper_const_start(to) && to.contains("_") {
+                found_arrs.push(move to)
+            }
+        }
+        if found_dlls.len() == 1u64 {
+            let target_cd = found_dlls[0].clone()
+            for an in found_arrs {
+                let slot = explicit_bindings.ensure_str(an, Set.new())
+                let vals = explicit_bindings.values_view_mut()
+                let _ = vals[slot].insert(target_cd.clone())
+            }
+        }
+        i = rp + 1u64
+    }
+
+    // 2. `ex(DLL, "Sym")`, `ex_ord(DLL, "Sym", ord)`, `ex_noname(DLL, ord)`
+    let ex_names: [str; 3] = ["ex", "ex_ord", "ex_noname"]
+    for en in ex_names {
+        let elen = en.len()
+        let j: u64 = 0u64
+        while j < n {
+            let .Some(hit) = std.text.find_sub_in(clean, j, n, en) else { break }
+            let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+            let after = hit + elen
+            let after_ok = after >= n || !is_ident_byte(clean.byte(after))
+            if before_ok && after_ok {
+                let lp = skip_ascii_ws(clean, after, n)
+                if lp < n && clean.byte(lp) == '(' {
+                    let rp = find_matching_delim(clean, lp, '(', ')')
+                    if rp < n && rp - lp <= 260u64 {
+                        let args = split_top_level_commas(clean[lp + 1u64..rp].clone())
+                        if (en == "ex" || en == "ex_ord") && args.len() >= 2u64 {
+                            if resolve_str_tok(args[0], consts) is .Some(dv) && is_dll_literal_str(dv) {
+                                if resolve_str_tok(args[1], consts) is .Some(sv) && !sv.is_empty() {
+                                    let cd = port_manifest.dll_map.canonical_dll(dv)
+                                    let _ = pkg_dlls.insert(cd.clone())
+                                    pairs.push((cd.clone(), move sv))
+                                    if en == "ex_ord" && args.len() >= 3u64 {
+                                        if parse_u16_lit(args[2]) is .Some(ov) {
+                                            pairs.push((move cd, "#$ov"))
+                                        }
+                                    }
+                                }
+                            }
+                        } else if en == "ex_noname" && args.len() >= 2u64 {
+                            if resolve_str_tok(args[0], consts) is .Some(dv) && is_dll_literal_str(dv) {
+                                if parse_u16_lit(args[1]) is .Some(ov) {
+                                    let cd = port_manifest.dll_map.canonical_dll(dv)
+                                    let _ = pkg_dlls.insert(cd.clone())
+                                    pairs.push((move cd, "#$ov"))
+                                }
+                            }
+                        }
+                        j = rp + 1u64
+                        continue
+                    }
+                }
+            }
+            j = after
+        }
+    }
+
+    // 3. `dll: <expr>, name|symbol: "Sym"`
+    let k: u64 = 0u64
+    while k < n {
+        let .Some(hit) = std.text.find_sub_in(clean, k, n, "dll") else { break }
+        let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+        let p = skip_ascii_ws(clean, hit + 3u64, n)
+        if before_ok && p < n && clean.byte(p) == ':' {
+            if read_str_or_ident_at(clean, p + 1u64, n) is .Some((dtok, after_d)) {
+                if resolve_str_tok(dtok, consts) is .Some(dv) && is_dll_literal_str(dv) {
+                    let cpos = skip_ascii_ws(clean, after_d, n)
+                    if cpos < n && clean.byte(cpos) == ',' {
+                        let fpos = skip_ascii_ws(clean, cpos + 1u64, n)
+                        let (fname, after_f) = read_ident_at(clean, fpos, n)
+                        if fname == "name" || fname == "symbol" {
+                            let col2 = skip_ascii_ws(clean, after_f, n)
+                            if col2 < n && clean.byte(col2) == ':' {
+                                let qpos = skip_ascii_ws(clean, col2 + 1u64, n)
+                                if read_quoted_at(clean, qpos, n) is .Some((sv, after_s)) && !sv.is_empty() {
+                                    let cd = port_manifest.dll_map.canonical_dll(dv)
+                                    let _ = pkg_dlls.insert(cd.clone())
+                                    pairs.push((move cd, sv.to_owned()))
+                                    k = after_s
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        k = hit + 3u64
+    }
+
+    // 4. `CrtExportSpec { name: "Sym", dll_mask: ... }`
+    let c: u64 = 0u64
+    while c < n {
+        let .Some(hit) = std.text.find_sub_in(clean, c, n, "CrtExportSpec") else { break }
+        let lb = skip_ascii_ws(clean, hit + 13u64, n)
+        if lb < n && clean.byte(lb) == '{' {
+            let rb = find_matching_delim(clean, lb, '{', '}')
+            if rb < n && rb - lb <= 260u64 {
+                let body = clean[lb + 1u64..rb].clone()
+                let qs = collect_quoted_strings_in(body, 0u64, body.len())
+                if !qs.is_empty() && !qs[0].is_empty() {
+                    let sym = qs[0].clone()
+                    if body.contains("ALL_CORE") {
+                        pairs.push(("ucrtbase.dll", sym.clone()))
+                        pairs.push(("msvcrt.dll", sym.clone()))
+                        pairs.push(("vcruntime140.dll", sym.clone()))
+                    } else {
+                        if body.contains("UCRT") { pairs.push(("ucrtbase.dll", sym.clone())) }
+                        if body.contains("MSVCRT") { pairs.push(("msvcrt.dll", sym.clone())) }
+                        if body.contains("VCRUNTIME140_1") { pairs.push(("vcruntime140_1.dll", sym.clone())) }
+                        if body.contains("VCRT") || body.contains("VCRUNTIME140") {
+                            pairs.push(("vcruntime140.dll", sym.clone()))
+                        }
+                    }
+                }
+                c = rb + 1u64
+                continue
+            }
+        }
+        c = hit + 13u64
+    }
+}
+
+priv fn scan_export_name_fns(clean: str, mut fn_exp_syms: Vec<str>) {
+    let n = clean.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hit) = std.text.find_sub_in(clean, i, n, "fn ") else { break }
+        let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+        if !before_ok {
+            i = hit + 3u64
+            continue
+        }
+        let p = skip_ascii_ws(clean, hit + 3u64, n)
+        let (name1, after1) = read_ident_at(clean, p, n)
+        let matched = name1.starts_with("export_name")
+        let cur = after1
+        if !matched && cur < n && clean.byte(cur) == '.' {
+            let (name2, after2) = read_ident_at(clean, cur + 1u64, n)
+            if name1.ends_with("Export") && name2 == "name" {
+                matched = true
+                cur = after2
+            }
+        }
+        if matched {
+            let lb = std.text.find_byte_in(clean, cur, n, '{')
+            if lb < n {
+                let rb = find_matching_delim(clean, lb, '{', '}')
+                if rb < n {
+                    let lits = collect_quoted_strings_in(clean, lb + 1u64, rb)
+                    for s in move lits {
+                        if !s.is_empty() {
+                            fn_exp_syms.push(move s)
+                        }
+                    }
+                    i = rb + 1u64
+                    continue
+                }
+            }
+        }
+        i = hit + 3u64
+    }
+}
+
+priv fn scan_const_defs(
+    raw: str,
+    clean: str,
+    mut consts: Map<str, str>,
+    mut str_arrs: Map<str, Vec<str>>,
+    mut str_arr_raw_bodies: Map<str, str>,
+    mut tup2_bodies: Vec<str>,
+    mut tup4_bodies: Vec<str>,
+    mut raw_dll_lits: Set<str>,
+    mut comment_pairs: Map<str, Vec<(str, str)>>,
+) {
+    let n = clean.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hit) = std.text.find_sub_in(clean, i, n, "const ") else { break }
+        let before_ok = hit == 0u64 || !is_ident_byte(clean.byte(hit - 1u64))
+        if !before_ok {
+            i = hit + 6u64
+            continue
+        }
+        let np = skip_ascii_ws(clean, hit + 6u64, n)
+        let (name_v, after_n) = read_ident_at(clean, np, n)
+        if !is_upper_ident(name_v) {
+            i = after_n
+            continue
+        }
+        let col = skip_ascii_ws(clean, after_n, n)
+        if col >= n || clean.byte(col) != ':' {
+            i = after_n
+            continue
+        }
+        let tp = skip_ascii_ws(clean, col + 1u64, n)
+        if tp + 3u64 <= n && clean[tp..tp + 3u64] == "str" && (tp + 3u64 == n || !is_ident_byte(clean.byte(tp + 3u64))) {
+            let eq = skip_ascii_ws(clean, tp + 3u64, n)
+            if eq < n && clean.byte(eq) == '=' {
+                let qp = skip_ascii_ws(clean, eq + 1u64, n)
+                if read_quoted_at(clean, qp, n) is .Some((val_v, after_v)) {
+                    let val = val_v.to_owned()
+                    if is_dll_literal_str(val) {
+                        let _ = raw_dll_lits.insert(port_manifest.to_ascii_lower(val))
+                    }
+                    consts.insert(name_v.to_owned(), move val)
+                    i = after_v
+                    continue
+                }
+            }
+        } else if tp < n && clean.byte(tp) == '[' {
+            let trb = find_matching_delim(clean, tp, '[', ']')
+            if trb < n {
+                let ty_raw: str = clean[tp + 1u64..trb].clone()
+                let ty = ty_raw.replace(" ", "")
+                let eq = skip_ascii_ws(clean, trb + 1u64, n)
+                if eq < n && clean.byte(eq) == '=' {
+                    let blb = skip_ascii_ws(clean, eq + 1u64, n)
+                    if blb < n && clean.byte(blb) == '[' {
+                        let brb = find_matching_delim(clean, blb, '[', ']')
+                        if brb < n {
+                            let aname = name_v.to_owned()
+                            if ty.starts_with("str;") {
+                                let body = clean[blb + 1u64..brb].clone()
+                                let lits = collect_quoted_strings_in(clean, blb + 1u64, brb)
+                                str_arrs.insert(aname.clone(), move lits)
+                                str_arr_raw_bodies.insert(aname.clone(), move body)
+                                // Also parse raw body for `// foo.dll (...)` section markers if present.
+                                if raw.contains(aname) {
+                                    let .Some(rh) = std.text.find_sub_in(raw, 0u64, raw.len(), "const $aname") else {
+                                        i = brb + 1u64
+                                        continue
+                                    }
+                                    let req = std.text.find_byte_in(raw, rh, raw.len(), '=')
+                                    if req < raw.len() {
+                                        let rlb = skip_ascii_ws(raw, req + 1u64, raw.len())
+                                        if rlb < raw.len() && raw.byte(rlb) == '[' {
+                                            let rrb = find_matching_delim(raw, rlb, '[', ']')
+                                            if rrb < raw.len() {
+                                                let rslice: view str = raw[rlb + 1u64..rrb]
+                                                if rslice.contains(".dll") || rslice.contains(".ocx") || rslice.contains(".drv") {
+                                                    let cp = scan_comment_section_array(raw, rlb + 1u64, rrb)
+                                                    if !cp.is_empty() {
+                                                        comment_pairs.insert(move aname, move cp)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if ty.starts_with("(str,str);") && !aname.contains("ERR") && !aname.contains("MSG") && !aname.contains("MIME") {
+                                tup2_bodies.push(clean[blb + 1u64..brb].clone())
+                            } else if ty.starts_with("(str,str,str,str);") {
+                                tup4_bodies.push(clean[blb + 1u64..brb].clone())
+                            }
+                            i = brb + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i = after_n
+    }
+    // Collect any `.dll`/etc. string literals in `clean`.
+    let q: u64 = 0u64
+    while q < n {
+        let qs = std.text.find_byte_in(clean, q, n, '"')
+        if qs >= n { break }
+        if read_quoted_at(clean, qs, n) is .Some((val_v, nxt)) {
+            if val_v.len() <= 96u64 {
+                let owned = val_v.to_owned()
+                if is_dll_literal_str(owned) {
+                    let _ = raw_dll_lits.insert(port_manifest.to_ascii_lower(owned))
+                }
+            }
+            q = nxt
+        } else {
+            q = qs + 1u64
+        }
+    }
+}
+
+priv fn resolve_array_refs(body: str, consts: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = body.byte(i)
+        if b == '"' {
+            if read_quoted_at(body, i, n) is .Some((v, nxt)) {
+                out.push(v.to_owned())
+                i = nxt
+            } else {
+                i += 1u64
+            }
+        } else if b >= 'A' && b <= 'Z' {
+            let (id, nxt) = read_ident_at(body, i, n)
+            if consts.get_cloned_str(id) is .Some(v) {
+                out.push(move v)
+            }
+            i = nxt
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn all_are_dlls(items: [str]) -> bool {
+    if items.is_empty() { return false }
+    for s in items {
+        if !is_dll_literal_str(s) { return false }
+    }
+    true
+}
+
+priv fn bind_untagged_syms(
+    syms: [str],
+    cands: [str],
+    known_apis: Set<str>,
+    mut pairs: Vec<(str, str)>,
+) {
+    if cands.len() == 1u64 {
+        let cd = cands[0]
+        for s in syms {
+            if !s.is_empty() { pairs.push((cd.clone(), s.clone())) }
+        }
+        return
+    }
+    for s in syms {
+        if s.is_empty() { continue }
+        for cd in cands {
+            if known_apis.contains_str(prune_pair_key(cd, s)) {
+                pairs.push((cd.clone(), s.clone()))
+            }
+        }
+    }
+}
+
+priv fn scan_one_win32_package(
+    pkg_dir: str,
+    pkg_name: str,
+    wanted_dlls: Option<Set<str>>,
+    mut idx: ExportIndex,
+) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(pkg_dir) else { return }
+    let fnames: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") && e.kind == .File {
+            fnames.push(e.name.clone())
+        }
+    }
+    fnames.sort()
+    if fnames.is_empty() { return }
+
+    let consts: Map<str, str> = Map.new()
+    let str_arrs: Map<str, Vec<str>> = Map.new()
+    let str_arr_raw_bodies: Map<str, str> = Map.new()
+    let tup2_bodies: Vec<str> = []
+    let tup4_bodies: Vec<str> = []
+    let raw_dll_lits: Set<str> = Set.new()
+    let comment_pairs: Map<str, Vec<(str, str)>> = Map.new()
+    let clean_files: Vec<str> = []
+
+    for fn_name in fnames {
+        let fp = std.path.join(pkg_dir, fn_name)
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(fp)
+        let .Some(raw) = raw_opt else { continue }
+        if !has_export_file_hint(raw) { continue }
+        let clean = strip_blood_comments(raw)
+        scan_const_defs(
+            raw,
+            clean,
+            mut consts,
+            mut str_arrs,
+            mut str_arr_raw_bodies,
+            mut tup2_bodies,
+            mut tup4_bodies,
+            mut raw_dll_lits,
+            mut comment_pairs,
+        )
+        clean_files.push(move clean)
+    }
+    if clean_files.is_empty() { return }
+
+    if wanted_dlls is .Some(want) {
+        let touched = for dl in raw_dll_lits.items_view() {
+            let nd = port_manifest.normalize_dll_name(dl)
+            let cd = port_manifest.dll_map.canonical_dll(nd)
+            if want.contains_str(nd) || want.contains_str(cd) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !touched { return }
+    }
+
+    let dll_consts: Map<str, str> = Map.new()
+    let pkg_dlls: Set<str> = Set.new()
+    let reg_dlls: Set<str> = Set.new()
+    for k in consts.keys_view() {
+        let .Some(v) = consts.get_view_str(k) else { continue }
+        if !is_dll_literal_str(v.to_owned()) { continue }
+        let cd = port_manifest.dll_map.canonical_dll(v.to_owned())
+        let ko = k.clone()
+        if (ko.contains("DLL") || ko.ends_with("_MOD"))
+            && !ko.starts_with("FWD")
+            && !ko.contains("TARGET")
+            && !ko.contains("FALLBACK")
+        {
+            dll_consts.insert(move ko, cd.clone())
+            let _ = pkg_dlls.insert(move cd)
+        }
+    }
+
+    let str_arr_refs: Map<str, Vec<str>> = Map.new()
+    for aname in str_arr_raw_bodies.keys_view() {
+        let .Some(body) = str_arr_raw_bodies.get_view_str(aname) else { continue }
+        let refs = resolve_array_refs(body.to_owned(), consts)
+        let ao = aname.clone()
+        if ao == "SLICE_DLL_NAMES" || ao == "NEW_BUILTIN_DLL_NAMES" || (ao.contains("DLL_NAME") && all_are_dlls(refs.view_of())) {
+            for r in refs {
+                if is_dll_literal_str(r) {
+                    let cd = port_manifest.dll_map.canonical_dll(r)
+                    let _ = pkg_dlls.insert(cd.clone())
+                    let _ = reg_dlls.insert(move cd)
+                }
+            }
+        }
+        str_arr_refs.insert(move ao, move refs)
+    }
+
+    let pairs: Vec<(str, str)> = []
+    let fwds: Vec<(str, str, str, str)> = []
+    let explicit_bindings: Map<str, Set<str>> = Map.new()
+    let fn_exp_syms: Vec<str> = []
+
+    for body in tup2_bodies {
+        scan_tuple_entries_in(body, 0u64, body.len(), consts, false, mut pairs, mut fwds, mut pkg_dlls)
+    }
+    for body in tup4_bodies {
+        scan_tuple_entries_in(body, 0u64, body.len(), consts, true, mut pairs, mut fwds, mut pkg_dlls)
+    }
+    for clean in clean_files {
+        scan_call_sites(clean, consts, mut pairs, mut fwds, mut pkg_dlls, mut reg_dlls, mut explicit_bindings)
+        scan_export_name_fns(clean, mut fn_exp_syms)
+    }
+
+    // Parallel `EXPORT_DLLS` / `EXPORT_NAMES` and `FORWARD_*` arrays.
+    let parallel_handled: Set<str> = Set.new()
+    for aname in str_arrs.keys_view() {
+        let ao = aname.clone()
+        let .Some(lits) = str_arrs.get_view_str(ao) else { continue }
+        if lits.is_empty() { continue }
+        if port_manifest.strip_suffix_view(ao, "EXPORT_NAMES") is .Some(pfx) {
+            let dname = "${pfx.to_owned()}EXPORT_DLLS"
+            if str_arr_refs.get_view_str(dname) is .Some(drefs) && drefs.len() == lits.len() && all_are_dlls(drefs.view_of()) {
+                for i in 0u64..lits.len() {
+                    if !lits[i].is_empty() {
+                        let cd = port_manifest.dll_map.canonical_dll(drefs[i])
+                        let _ = pkg_dlls.insert(cd.clone())
+                        pairs.push((move cd, lits[i].clone()))
+                    }
+                }
+                let _ = parallel_handled.insert(move ao)
+            }
+        } else if port_manifest.strip_suffix_view(ao, "FORWARD_NAMES") is .Some(pfx) {
+            let po = pfx.to_owned()
+            let td_opt: Option<Vec<str>> = match str_arr_refs.get_cloned_str("${po}FORWARD_TARGET_DLLS") {
+                .Some(v) => .Some(move v)
+                .None => str_arr_refs.get_cloned_str("${po}FORWARD_DLLS")
+            }
+            let tn_opt: Option<Vec<str>> = match str_arr_refs.get_cloned_str("${po}FORWARD_TARGET_NAMES") {
+                .Some(v) => .Some(move v)
+                .None => str_arr_refs.get_cloned_str("${po}FORWARD_TARGETS")
+            }
+            let src_opt: Option<str> = if reg_dlls.len() == 1u64 {
+                .Some(port_manifest.sorted_set_items(reg_dlls)[0].clone())
+            } else if pkg_dlls.len() == 1u64 {
+                .Some(port_manifest.sorted_set_items(pkg_dlls)[0].clone())
+            } else {
+                .None
+            }
+            if src_opt is .Some(sd) && td_opt is .Some(td_refs) && td_refs.len() == lits.len() {
+                for i in 0u64..lits.len() {
+                    let sym = lits[i]
+                    let td = td_refs[i]
+                    let tn: str = match tn_opt {
+                        .Some(tnr) if tnr.len() == lits.len() => tnr[i].clone()
+                        _ => sym.clone()
+                    }
+                    if !sym.is_empty() && is_dll_literal_str(td) {
+                        pairs.push((sd.clone(), sym.clone()))
+                        fwds.push((sd.clone(), sym.clone(), port_manifest.dll_map.canonical_dll(td), move tn))
+                    }
+                }
+                let _ = parallel_handled.insert(move ao)
+            }
+        }
+    }
+
+    let pkg_stem_dlls: Set<str> = Set.new()
+    if pkg_name.starts_with("win32-") && !pkg_name.starts_with("win32-t3-") {
+        let rest: view str = pkg_name[6u64..pkg_name.len()]
+        let core_part = match port_manifest.split_once_opt(rest, "-") {
+            .Some((p, _)) => p.to_owned()
+            .None => rest.to_owned()
+        }
+        if !core_part.is_empty() {
+            let cand_cd = port_manifest.dll_map.canonical_dll("${core_part}.dll")
+            if pkg_dlls.contains_str(cand_cd) {
+                let _ = pkg_stem_dlls.insert(move cand_cd)
+            }
+        }
+    }
+
+    for aname in str_arrs.keys_view() {
+        let ao = aname.clone()
+        if parallel_handled.contains_str(ao) || is_bad_export_array_name(ao) || !has_export_array_keyword(ao) {
+            continue
+        }
+        let .Some(lits) = str_arrs.get_view_str(ao) else { continue }
+        if lits.is_empty() { continue }
+        if ao.contains("DLL") && all_are_dlls(lits.view_of()) { continue }
+        if comment_pairs.get_view_str(ao) is .Some(cp) && cp.len() >= lits.len() / 2u64 {
+            for p in cp.view_of() {
+                let _ = pkg_dlls.insert(p.0.clone())
+                pairs.push((p.0.clone(), p.1.clone()))
+            }
+            continue
+        }
+        let target_dlls = match_array_to_dll(ao, explicit_bindings, dll_consts, pkg_dlls, pkg_name)
+        if target_dlls.is_empty() && reg_dlls.len() == 1u64 {
+            let rd = port_manifest.sorted_set_items(reg_dlls)[0].clone()
+            if pkg_dlls.len() <= 1u64 || (pkg_stem_dlls.len() == 1u64 && pkg_stem_dlls.contains_str(rd)) {
+                target_dlls.push(move rd)
+            }
+        }
+        if target_dlls.is_empty() && pkg_stem_dlls.len() == 1u64 {
+            target_dlls = port_manifest.sorted_set_items(pkg_stem_dlls)
+        }
+        if !target_dlls.is_empty() {
+            for cd in target_dlls {
+                for s in lits.view_of() {
+                    if !s.is_empty() { pairs.push((cd.clone(), s.clone())) }
+                }
+            }
+        } else {
+            let cand_set: Set<str> = Set.new()
+            for d in pkg_dlls.items_view() { let _ = cand_set.insert(d.clone()) }
+            for d in reg_dlls.items_view() { let _ = cand_set.insert(d.clone()) }
+            if cand_set.is_empty() {
+                for d in raw_dll_lits.items_view() {
+                    let _ = cand_set.insert(port_manifest.dll_map.canonical_dll(d))
+                }
+            }
+            let cands = port_manifest.sorted_set_items(cand_set)
+            bind_untagged_syms(lits.view_of(), cands.view_of(), idx.known_apis, mut pairs)
+        }
+    }
+
+    if !fn_exp_syms.is_empty() {
+        let target_dlls: Vec<str> = if pkg_name == "win32-kernel32" {
+            ["kernel32.dll", "kernelbase.dll"]
+        } else if reg_dlls.len() == 1u64 {
+            port_manifest.sorted_set_items(reg_dlls)
+        } else if pkg_stem_dlls.len() == 1u64 {
+            port_manifest.sorted_set_items(pkg_stem_dlls)
+        } else if pkg_dlls.len() == 1u64 {
+            port_manifest.sorted_set_items(pkg_dlls)
+        } else {
+            let cs: Set<str> = Set.new()
+            for d in pkg_dlls.items_view() { let _ = cs.insert(d.clone()) }
+            for d in reg_dlls.items_view() { let _ = cs.insert(d.clone()) }
+            port_manifest.sorted_set_items(cs)
+        }
+        bind_untagged_syms(fn_exp_syms.view_of(), target_dlls.view_of(), idx.known_apis, mut pairs)
+    }
+
+    // `win32-kernel32` mirrors `kernel32.dll` exports onto `kernelbase.dll`.
+    if pkg_name == "win32-kernel32" {
+        let _ = pkg_dlls.insert("kernel32.dll")
+        let _ = pkg_dlls.insert("kernelbase.dll")
+        let extra_kb: Vec<(str, str)> = []
+        for p in pairs {
+            if p.0 == "kernel32.dll" {
+                extra_kb.push(("kernelbase.dll", p.1.clone()))
+            }
+        }
+        for p in extra_kb {
+            pairs.push((p.0.clone(), p.1.clone()))
+        }
+    }
+
+    for cd in pkg_dlls.items_view() {
+        idx.record_dll_pkg(cd, pkg_name)
+    }
+    for p in pairs {
+        idx.insert_export(p.0, p.1, pkg_name)
+    }
+    for f in fwds {
+        idx.insert_pkg_forward(ExportForward {
+            dll: f.0.clone()
+            sym: f.1.clone()
+            target_dll: f.2.clone()
+            target_sym: f.3.clone()
+        })
+    }
+}
+
+/// Scan `blood/packages/win32-*/` in `port-runner` registration priority order
+/// (pre-W2 direct, then `direct_w25`, then sharded leaves in `registration_order`),
+/// optionally skipping packages that never mention any DLL in `wanted_dlls`.
+pub fn ExportIndex.index_win32_packages_dir(
+    mut idx: ExportIndex,
+    packages_dir: str,
+    catalog: ShardCatalog,
+    wanted_dlls: Option<Set<str>>,
+) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(packages_dir) else { return }
+    let pre_w2: Vec<str> = []
+    for ent in entries {
+        if ent.kind == .Symlink || !ent.name.starts_with("win32-") || is_skip_win32_pkg(ent.name) {
+            continue
+        }
+        if catalog.shard_for_leaf(ent.name).is_some() || catalog.is_direct_w25(ent.name) {
+            continue
+        }
+        let mf = std.path.join(std.path.join(packages_dir, ent.name), "package.blood")
+        if port_manifest.is_regular_file(mf) {
+            pre_w2.push(ent.name.clone())
+        }
+    }
+    pre_w2.sort()
+    let ordered: Vec<str> = []
+    for p in pre_w2 { ordered.push(p.clone()) }
+    let dw_sorted = catalog.direct_w25.clone()
+    dw_sorted.sort()
+    for p in dw_sorted { ordered.push(p.clone()) }
+    for p in catalog.ordered_sharded_leaves() { ordered.push(p.clone()) }
+
+    for pkg in ordered {
+        let pdir = std.path.join(packages_dir, pkg)
+        if port_manifest.is_directory(pdir) {
+            scan_one_win32_package(pdir, pkg, wanted_dlls, mut idx)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ closure walk & plan construction
+// ---------------------------------------------------------------------------
+
+priv struct ScannedPe {
+    imports: Vec<(str, Vec<str>)>
+    exports_by_name: Map<str, Option<str>>
+    exports_by_ord: Map<u32, Option<str>>
+}
+
+priv enum PeLoadOutcome {
+    Ok(ScannedPe)
+    WrongArch
+    NotPe
+}
+
+priv fn load_scanned_pe(host_path: str, max_bytes: u64) -> PeLoadOutcome needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(host_path) else { return .NotPe }
+    if st.kind != .File || st.len < 64u64 || st.len > max_bytes { return .NotPe }
+    let hdr_len = if st.len < 4096u64 { st.len } else { 4096u64 }
+    if (try std.sys.Fs.read_regular_bounded(host_path, hdr_len)) is .Ok(hdr) {
+        match pe_image.probe_pe_arch_bytes(hdr.view_of()) {
+            .WrongArch(_) => return .WrongArch
+            .NotPe => {
+                // Only fast-reject if `e_lfanew` fits inside the probed prefix.
+                if hdr.len() == st.len { return .NotPe }
+            }
+            .Amd64Pe32Plus => {}
+        }
+    }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(host_path, max_bytes) else { return .NotPe }
+    match (try pe_image.Pe.parse(bytes.view_of())) {
+        .Err(.WrongArch(_)) => .WrongArch
+        .Err(_) => .NotPe
+        .Ok(pe) => {
+            if pe.headers.machine != pe_image.consts.IMAGE_FILE_MACHINE_AMD64 {
+                return .WrongArch
+            }
+            let imports: Vec<(str, Vec<str>)> = []
+            if (try pe.imports()) is .Ok(imps) {
+                for idll in move imps {
+                    let syms: Vec<str> = Vec.with_capacity(idll.entries.len())
+                    for e in idll.entries { syms.push(e.name.to_string()) }
+                    imports.push((idll.dll.clone(), move syms))
+                }
+            }
+            if (try pe.delay_imports()) is .Ok(dimps) {
+                for idll in move dimps {
+                    let syms: Vec<str> = Vec.with_capacity(idll.entries.len())
+                    for e in idll.entries { syms.push(e.name.to_string()) }
+                    imports.push((idll.dll.clone(), move syms))
+                }
+            }
+            let exports_by_name: Map<str, Option<str>> = Map.new()
+            let exports_by_ord: Map<u32, Option<str>> = Map.new()
+            if (try pe.exports()) is .Ok(exps) {
+                for e in exps.entries {
+                    let fwd: Option<str> = match e.target {
+                        .Rva(_) => .None
+                        .Forwarder(t) => .Some(t.clone())
+                    }
+                    exports_by_ord.insert(e.ordinal, fwd.clone())
+                    if e.name is .Some(nm) {
+                        exports_by_name.insert(nm.clone(), fwd)
+                    }
+                }
+            }
+            .Ok(ScannedPe {
+                imports: move imports
+                exports_by_name: move exports_by_name
+                exports_by_ord: move exports_by_ord
+            })
+        }
+    }
+}
+
+priv fn rel_dir_part(rel: str) -> str {
+    match port_manifest.rfind_byte(rel, 0u64, rel.len(), '/') {
+        .Some(sl) => rel[0u64..sl].clone()
+        .None => ""
+    }
+}
+
+priv fn lookup_pe_neighbor(file_index: Map<str, str>, requester: str, dll: str) -> Option<str> {
+    let norm = port_manifest.normalize_dll_name(dll)
+    let rdir = rel_dir_part(requester)
+    if file_index.get_cloned_str(prune_pair_key(rdir, norm)) is .Some(hit) {
+        return .Some(move hit)
+    }
+    file_index.get_cloned_str(prune_pair_key("", norm))
+}
+
+priv fn parse_pe_forwarder(fwd: str) -> Option<(str, str)> {
+    let .Some(dot) = port_manifest.rfind_byte(fwd, 0u64, fwd.len(), '.') else { return .None }
+    let d: view str = fwd[0u64..dot]
+    let s: view str = fwd[dot + 1u64..fwd.len()]
+    if d.is_empty() || s.is_empty() { return .None }
+    if std.text.trim_view(d).len() != d.len() || std.text.trim_view(s).len() != s.len() { return .None }
+    if port_manifest.strip_prefix_view(s, "#") is .Some(num) {
+        if num.is_empty() || num.starts_with("0") || num.starts_with("+") { return .None }
+        let .Some(ov) = port_manifest.parse_u16_strict(num) else { return .None }
+        if ov == 0u16 { return .None }
+    }
+    .Some((d.to_owned(), s.to_owned()))
+}
+
+priv fn discover_root_exe(game_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(game_dir) else { return .None }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    let best: Option<str> = .None
+    let best_sz: u64 = 0u64
+    let fallback: Option<str> = .None
+    for nm in names {
+        let low = port_manifest.to_ascii_lower(nm)
+        if !low.ends_with(".exe") { continue }
+        let full = std.path.join(game_dir, nm)
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if st.kind != .File { continue }
+        if fallback.is_none() { fallback = .Some(nm.clone()) }
+        if is_aux_exe_name(low) { continue }
+        if best.is_none() || st.len > best_sz {
+            best = .Some(nm.clone())
+            best_sz = st.len
+        }
+    }
+    match best {
+        .Some(b) => .Some(move b)
+        .None => fallback
+    }
+}
+
+priv fn collect_dir_files_no_symlinks(
+    game_dir: str,
+    mut file_index: Map<str, str>,
+    mut pe_candidates: Vec<str>,
+    mut skipped_symlinks: Set<str>,
+) needs { std.sys.Fs } fails { BundleError } {
+    let dirs: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let rel_dir = try { dirs.pop()? } catch { NotFound { .. } => break }
+        let entries = if rel_dir.is_empty() {
+            list_dir_entries(game_dir)?
+        } else {
+            list_dir_entries(std.path.join(game_dir, rel_dir))?
+        }
+        entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        for ent in entries {
+            let rel = if rel_dir.is_empty() { ent.name.clone() } else { "$rel_dir/${ent.name}" }
+            let full = std.path.join(game_dir, rel)
+            let kind = match (try std.sys.Fs.lstat(full)) {
+                .Ok(st) => st.kind
+                .Err(_) => ent.kind
+            }
+            match kind {
+                .Symlink => {
+                    if is_pe_scan_ext(ent.name) || ent.kind == .Dir {
+                        let _ = skipped_symlinks.insert(move rel)
+                    } else if (try std.sys.Fs.stat(full)) is .Ok(tst) && tst.kind == .Dir {
+                        let _ = skipped_symlinks.insert(move rel)
+                    }
+                }
+                .Dir => dirs.push(move rel)
+                .File => {
+                    let low = port_manifest.to_ascii_lower(ent.name)
+                    let key = prune_pair_key(rel_dir, low)
+                    if !file_index.contains_str(key) {
+                        file_index.insert(move key, rel.clone())
+                    }
+                    if is_pe_scan_ext(ent.name) {
+                        pe_candidates.push(move rel)
+                    }
+                }
+                .Other => {}
+            }
+        }
+    }
+    pe_candidates.sort()
+}
+
+priv fn plan_game_shards_impl(
+    game_dir: str,
+    catalog: ShardCatalog,
+    mut index: ExportIndex,
+    packages_dir_opt: Option<str>,
+    opts: PruneOptions,
+) -> ShardPrunePlan needs { std.sys.Fs } fails { BundleError } {
+    if !port_manifest.is_directory(game_dir) {
+        fail BundleError.NotFound { item: "game directory '$game_dir'" }
+    }
+    if opts.max_leaves_per_shard == 0u64 || opts.max_leaves_per_shard > 63u64 {
+        fail BundleError.InvalidConfig { message: "max_leaves_per_shard must be in 1..=63" }
+    }
+
+    let routing = opts.manifest.routing_table([], .None)
+    let file_index: Map<str, str> = Map.new()
+    let pe_candidates: Vec<str> = []
+    let skipped_symlinks: Set<str> = Set.new()
+    collect_dir_files_no_symlinks(game_dir, mut file_index, mut pe_candidates, mut skipped_symlinks)?
+
+    let root_exe_rel: Option<str> = match opts.exe_override {
+        .Some(ov) => {
+            let norm = ov.replace("\\", "/")
+            let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
+            let to = trimmed.to_owned()
+            let full = std.path.join(game_dir, to)
+            let found: Option<str> = if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                .Some(move to)
+            } else {
+                lookup_pe_neighbor(file_index, "", ov)
+            }
+            if found.is_none() {
+                fail BundleError.NotFound { item: "root executable '$ov' in '$game_dir'" }
+            }
+            found
+        }
+        .None => {
+            let from_m: Option<str> = match opts.manifest.exe {
+                .Some(me) if !me.trim().is_empty() => {
+                    let norm = me.trim().replace("\\", "/")
+                    let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
+                    let to = trimmed.to_owned()
+                    let full = std.path.join(game_dir, to)
+                    if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                        .Some(move to)
+                    } else {
+                        lookup_pe_neighbor(file_index, "", me.trim())
+                    }
+                }
+                _ => .None
+            }
+            match from_m {
+                .Some(r) => .Some(move r)
+                .None => discover_root_exe(game_dir)
+            }
+        }
+    }
+
+    let queue: Vec<str> = []
+    match opts.mode {
+        .AllPes => {
+            for rel in pe_candidates {
+                let base = basename_view(rel).to_owned()
+                if port_manifest.to_ascii_lower(base).ends_with(".dll")
+                    && (routing.is_builtin_override(base) || routing.is_disabled(base))
+                {
+                    continue
+                }
+                queue.push(rel.clone())
+            }
+        }
+        .Transitive => {
+            let .Some(root_rel) = root_exe_rel.clone() else {
+                fail BundleError.NotFound { item: "no .exe found in '$game_dir'; pass --exe, --manifest, or --all-pes" }
+            }
+            queue.push(move root_rel)
+        }
+    }
+
+    let parsed_cache: Map<str, ScannedPe> = Map.new()
+    let rejected_cache: Set<str> = Set.new()
+    let skipped_x86: Set<str> = Set.new()
+
+    let visited_pes: Set<str> = Set.new()
+    let guest_pes: Vec<str> = []
+    let raw_builtin_seen: Set<str> = Set.new()
+    let raw_builtin_imports: Vec<(str, str)> = []
+    let shipped_requests: Vec<(str, str)> = []
+
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let rel = queue[q_head].clone()
+        q_head += 1u64
+        if !visited_pes.insert(rel.clone()) { continue }
+        if !parsed_cache.contains_str(rel) && !rejected_cache.contains_str(rel) {
+            match load_scanned_pe(std.path.join(game_dir, rel), opts.max_pe_bytes) {
+                .Ok(sp) => parsed_cache.insert(rel.clone(), move sp)
+                .WrongArch => {
+                    let _ = skipped_x86.insert(rel.clone())
+                    let _ = rejected_cache.insert(rel.clone())
+                }
+                .NotPe => {
+                    let _ = rejected_cache.insert(rel.clone())
+                }
+            }
+        }
+        let .Some(pe_view) = parsed_cache.get_view_str(rel) else { continue }
+        guest_pes.push(port_manifest.to_ascii_lower(rel))
+        let imps_copy = pe_view.imports.clone()
+        for idll in move imps_copy {
+            let norm = port_manifest.normalize_dll_name(idll.0)
+            let is_api = norm.starts_with("api-ms-win-") || norm.starts_with("ext-ms-win-")
+            let shipped_ok: Option<str> = .None
+            if !is_api && !routing.is_builtin_override(norm) && !routing.is_disabled(norm) {
+                if lookup_pe_neighbor(file_index, rel, norm) is .Some(srel) {
+                    if !parsed_cache.contains_str(srel) && !rejected_cache.contains_str(srel) {
+                        match load_scanned_pe(std.path.join(game_dir, srel), opts.max_pe_bytes) {
+                            .Ok(sp) => parsed_cache.insert(srel.clone(), move sp)
+                            .WrongArch => {
+                                let _ = skipped_x86.insert(srel.clone())
+                                let _ = rejected_cache.insert(srel.clone())
+                            }
+                            .NotPe => {
+                                let _ = rejected_cache.insert(srel.clone())
+                            }
+                        }
+                    }
+                    if parsed_cache.contains_str(srel) {
+                        shipped_ok = .Some(move srel)
+                    }
+                }
+            }
+            if shipped_ok is .Some(srel) {
+                if !visited_pes.contains_str(srel) {
+                    queue.push(srel.clone())
+                }
+                for sym in idll.1 {
+                    shipped_requests.push((srel.clone(), sym.clone()))
+                }
+            } else {
+                for sym in idll.1 {
+                    let bk = prune_pair_key(norm, sym)
+                    if raw_builtin_seen.insert(move bk) {
+                        raw_builtin_imports.push((norm.clone(), sym.clone()))
+                    }
+                }
+            }
+        }
+    }
+
+    // Trace export forwarders on shipped guest DLLs into builtins.
+    for req in shipped_requests {
+        let cur_rel = req.0.clone()
+        let cur_sym = req.1.clone()
+        let seen_hop: Set<str> = Set.new()
+        for _ in 0u64..PRUNE_FORWARDER_LIMIT {
+            if !seen_hop.insert(prune_pair_key(cur_rel, cur_sym)) { break }
+            let .Some(pe) = parsed_cache.get_view_str(cur_rel) else { break }
+            let fwd_opt: Option<str> = if port_manifest.strip_prefix_view(cur_sym, "#") is .Some(num) {
+                match port_manifest.parse_u32_strict(num) {
+                    .Some(oid) => match pe.exports_by_ord.get_cloned(oid) {
+                        .Some(f) => f
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            } else {
+                match pe.exports_by_name.get_cloned_str(cur_sym) {
+                    .Some(f) => f
+                    .None => .None
+                }
+            }
+            let .Some(fwd) = fwd_opt else { break }
+            let .Some((tgt_dll, tgt_sym)) = parse_pe_forwarder(fwd) else { break }
+            let tnorm = port_manifest.normalize_dll_name(tgt_dll)
+            let is_api = tnorm.starts_with("api-ms-win-") || tnorm.starts_with("ext-ms-win-")
+            if !is_api && !routing.is_builtin_override(tnorm) && !routing.is_disabled(tnorm) {
+                if lookup_pe_neighbor(file_index, cur_rel, tnorm) is .Some(nxt) && parsed_cache.contains_str(nxt) {
+                    cur_rel = move nxt
+                    cur_sym = move tgt_sym
+                    continue
+                }
+            }
+            let bk = prune_pair_key(tnorm, tgt_sym)
+            if raw_builtin_seen.insert(move bk) {
+                raw_builtin_imports.push((move tnorm, move tgt_sym))
+            }
+            break
+        }
+    }
+
+    // Gather extra DLLs and extra shards from manifest + CLI options.
+    let all_extra_dlls: Vec<str> = []
+    for d in opts.manifest.extra_dlls {
+        let t = d.trim()
+        if !t.is_empty() { all_extra_dlls.push(move t) }
+    }
+    for d in opts.extra_dlls {
+        let t = d.trim()
+        if !t.is_empty() { all_extra_dlls.push(move t) }
+    }
+    let all_extra_shards: Vec<str> = []
+    for s in opts.manifest.extra_shards {
+        let t = s.trim()
+        if !t.is_empty() { all_extra_shards.push(move t) }
+    }
+    for s in opts.extra_shards {
+        let t = s.trim()
+        if !t.is_empty() { all_extra_shards.push(move t) }
+    }
+
+    let wanted_dlls: Set<str> = Set.new()
+    let builtin_dlls: Set<str> = Set.new()
+    for pair in raw_builtin_imports {
+        let nd = pair.0
+        let sym = pair.1
+        let cd = routing.resolve_target_dll(nd)
+        let _ = builtin_dlls.insert(cd.clone())
+        let _ = wanted_dlls.insert(nd.clone())
+        let _ = wanted_dlls.insert(cd.clone())
+        if index.ver_forwards.get_view_str(prune_pair_key(nd, sym)) is .Some(t) { let _ = wanted_dlls.insert(t.0.clone()) }
+        if index.ver_forwards.get_view_str(prune_pair_key(cd, sym)) is .Some(t) { let _ = wanted_dlls.insert(t.0.clone()) }
+        if index.supp_forwards.get_view_str(prune_pair_key(nd, sym)) is .Some(t) { let _ = wanted_dlls.insert(t.0.clone()) }
+        if index.supp_forwards.get_view_str(prune_pair_key(cd, sym)) is .Some(t) { let _ = wanted_dlls.insert(t.0.clone()) }
+        if port_manifest.crt_forwards.provider(cd, sym) is .Some(cf) { let _ = wanted_dlls.insert(move cf) }
+        if port_manifest.d3dx_forwards.provider(cd, sym) is .Some(df) { let _ = wanted_dlls.insert(move df) }
+    }
+    if wanted_dlls.contains_str("kernel32.dll") {
+        let _ = wanted_dlls.insert("kernelbase.dll")
+        let _ = wanted_dlls.insert("ntdll.dll")
+    }
+    if wanted_dlls.contains_str("kernelbase.dll") {
+        let _ = wanted_dlls.insert("kernel32.dll")
+        let _ = wanted_dlls.insert("ntdll.dll")
+    }
+    if wanted_dlls.contains_str("advapi32.dll") { let _ = wanted_dlls.insert("sechost.dll") }
+    if wanted_dlls.contains_str("ole32.dll") { let _ = wanted_dlls.insert("combase.dll") }
+    for ed in all_extra_dlls {
+        let ecd = routing.resolve_target_dll(ed)
+        let _ = builtin_dlls.insert(ecd.clone())
+        let _ = wanted_dlls.insert(port_manifest.normalize_dll_name(ed))
+        let _ = wanted_dlls.insert(move ecd)
+    }
+
+    if packages_dir_opt is .Some(pdir) {
+        index.index_win32_packages_dir(pdir, catalog, .Some(wanted_dlls))
+    }
+
+    // Deduplicate builtin imports by `(canonical_dll, sym)`.
+    let canon_imports_seen: Set<str> = Set.new()
+    let canon_imports: Vec<(str, str)> = []
+    for pair in move raw_builtin_imports {
+        let cd = routing.resolve_target_dll(pair.0)
+        if canon_imports_seen.insert(prune_pair_key(cd, pair.1)) {
+            canon_imports.push(move pair)
+        }
+    }
+
+    let resolved_all_pkgs: Set<str> = Set.new()
+    let resolved_sharded: Set<str> = Set.new()
+    let resolved_direct_w25: Set<str> = Set.new()
+    let extra_shard_set: Set<str> = Set.new()
+    let unresolved: Set<str> = Set.new()
+
+    for pair in canon_imports {
+        let norm_dll = pair.0
+        let sym = pair.1
+        let cur_nd = norm_dll.clone()
+        let cur_cd = routing.resolve_target_dll(norm_dll)
+        let cur_sym = sym.clone()
+        let seen_res: Set<str> = Set.new()
+        let handled = false
+        for _ in 0u64..PRUNE_FORWARDER_LIMIT {
+            if !seen_res.insert(prune_pair_key(cur_cd, cur_sym)) { break }
+            let owner: Option<str> = match index.export_owner.get_cloned_str(prune_pair_key(cur_cd, cur_sym)) {
+                .Some(o) => .Some(move o)
+                .None => match index.export_owner.get_cloned_str(prune_pair_key(cur_nd, cur_sym)) {
+                    .Some(o) => .Some(move o)
+                    .None => index.export_owner_ci.get_cloned_str(prune_pair_key(cur_cd, port_manifest.to_ascii_lower(cur_sym)))
+                }
+            }
+            if owner.is_none() && cur_sym.starts_with("#") {
+                let mapped: Option<str> = match index.ordinal_to_sym.get_cloned_str(prune_pair_key(cur_cd, cur_sym)) {
+                    .Some(m) => .Some(move m)
+                    .None => index.ordinal_to_sym.get_cloned_str(prune_pair_key(cur_nd, cur_sym))
+                }
+                if mapped is .Some(msym) {
+                    owner = match index.export_owner.get_cloned_str(prune_pair_key(cur_cd, msym)) {
+                        .Some(o) => .Some(move o)
+                        .None => match index.export_owner.get_cloned_str(prune_pair_key(cur_nd, msym)) {
+                            .Some(o) => .Some(move o)
+                            .None => index.export_owner_ci.get_cloned_str(prune_pair_key(cur_cd, port_manifest.to_ascii_lower(msym)))
+                        }
+                    }
+                }
+            }
+            if owner is .Some(pkg) {
+                let _ = resolved_all_pkgs.insert(pkg.clone())
+                if catalog.shard_for_leaf(pkg).is_some() {
+                    let _ = resolved_sharded.insert(pkg.clone())
+                } else if catalog.is_direct_w25(pkg) {
+                    let _ = resolved_direct_w25.insert(pkg.clone())
+                }
+                if index.pkg_forwards.get_cloned_str(prune_pair_key(cur_cd, cur_sym)) is .Some((td, ts)) {
+                    cur_cd = td.clone()
+                    cur_nd = move td
+                    cur_sym = move ts
+                    continue
+                }
+                handled = true
+                break
+            }
+            let vfwd: Option<(str, str)> = match index.ver_forwards.get_cloned_str(prune_pair_key(cur_nd, cur_sym)) {
+                .Some(t) => .Some(move t)
+                .None => index.ver_forwards.get_cloned_str(prune_pair_key(cur_cd, cur_sym))
+            }
+            if vfwd is .Some((td, ts)) {
+                let _ = builtin_dlls.insert(td.clone())
+                cur_cd = td.clone()
+                cur_nd = move td
+                cur_sym = move ts
+                continue
+            }
+            if port_manifest.crt_forwards.provider(cur_cd, cur_sym) is .Some(cf) {
+                let _ = builtin_dlls.insert(cf.clone())
+                cur_cd = cf.clone()
+                cur_nd = move cf
+                continue
+            }
+            if port_manifest.d3dx_forwards.provider(cur_cd, cur_sym) is .Some(df) {
+                let _ = builtin_dlls.insert(df.clone())
+                cur_cd = df.clone()
+                cur_nd = move df
+                continue
+            }
+            let sfwd: Option<(str, str)> = match index.supp_forwards.get_cloned_str(prune_pair_key(cur_nd, cur_sym)) {
+                .Some(t) => .Some(move t)
+                .None => index.supp_forwards.get_cloned_str(prune_pair_key(cur_cd, cur_sym))
+            }
+            if sfwd is .Some((td, ts)) {
+                let _ = builtin_dlls.insert(td.clone())
+                cur_cd = td.clone()
+                cur_nd = move td
+                cur_sym = move ts
+                continue
+            }
+            if index.known_apis.contains_str(prune_pair_key(cur_cd, cur_sym))
+                || index.known_apis.contains_str(prune_pair_key(cur_cd, port_manifest.to_ascii_lower(cur_sym)))
+                || index.known_api_ordinals.contains_str(prune_pair_key(cur_cd, cur_sym))
+                || index.supp_stubs.contains_str(prune_pair_key(cur_nd, cur_sym))
+                || index.supp_stubs.contains_str(prune_pair_key(cur_cd, cur_sym))
+            {
+                handled = true
+                break
+            }
+            if index.dll_shard_map.get_view_str(cur_cd) is .Some(stoks) {
+                for tok in stoks.view_of() {
+                    if catalog.resolve_shard(tok) is .Some(pfx) {
+                        let _ = extra_shard_set.insert(move pfx)
+                    }
+                }
+                handled = true
+                break
+            }
+            break
+        }
+        if !handled && !routing.is_disabled(norm_dll) {
+            let _ = unresolved.insert("${routing.resolve_target_dll(norm_dll)}!$sym")
+        }
+    }
+
+    // Apply `extra_dlls` conservatively (whole DLL).
+    for ed in all_extra_dlls {
+        let ecd = routing.resolve_target_dll(ed)
+        let _ = builtin_dlls.insert(ecd.clone())
+        let matched = false
+        if index.dll_to_pkgs.get_view_str(ecd) is .Some(plist) {
+            for pkg in plist.view_of() {
+                matched = true
+                let po = pkg.clone()
+                let _ = resolved_all_pkgs.insert(po.clone())
+                if catalog.shard_for_leaf(po).is_some() {
+                    let _ = resolved_sharded.insert(po.clone())
+                } else if catalog.is_direct_w25(po) {
+                    let _ = resolved_direct_w25.insert(po.clone())
+                }
+            }
+        }
+        if index.dll_shard_map.get_view_str(ecd) is .Some(stoks) {
+            matched = true
+            for tok in stoks.view_of() {
+                if catalog.resolve_shard(tok) is .Some(pfx) {
+                    let _ = extra_shard_set.insert(move pfx)
+                }
+            }
+        }
+        if !matched {
+            let _ = unresolved.insert("$ecd!*")
+        }
+    }
+
+    // Apply `extra_shards`.
+    for tok in all_extra_shards {
+        let .Some(pfx) = catalog.resolve_shard(tok) else {
+            fail BundleError.InvalidConfig { message: "unknown extra shard '$tok'" }
+        }
+        let _ = extra_shard_set.insert(move pfx)
+    }
+
+    let domain_set: Set<str> = Set.new()
+    for pkg in resolved_sharded.items_view() {
+        if catalog.shard_for_leaf(pkg) is .Some(pfx) {
+            let _ = domain_set.insert(move pfx)
+        }
+    }
+    for pfx in extra_shard_set.items_view() {
+        let _ = domain_set.insert(pfx.clone())
+    }
+    let domain_shards = port_manifest.sorted_set_items(domain_set)
+
+    let exact_leaves: Set<str> = Set.new()
+    for pkg in resolved_sharded.items_view() {
+        let _ = exact_leaves.insert(pkg.clone())
+    }
+    let selected_shards: Vec<str> = []
+    let selected_set: Set<str> = Set.new()
+    let exact_shards: Vec<ExactShardSlot> = []
+    match opts.profile {
+        .Domain => {
+            for pfx in domain_shards {
+                selected_shards.push(pfx.clone())
+                let _ = selected_set.insert(pfx.clone())
+            }
+        }
+        .Exact => {
+            for pfx in extra_shard_set.items_view() {
+                for leaf in catalog.leaves_of(pfx) {
+                    let _ = exact_leaves.insert(leaf.clone())
+                }
+            }
+            let sorted_leaves = port_manifest.sorted_set_items(exact_leaves)
+            exact_shards = assign_exact_shard_slots(sorted_leaves.view_of(), catalog, opts.max_leaves_per_shard)?
+            for es in exact_shards {
+                selected_shards.push(es.slot_prefix.clone())
+                let _ = selected_set.insert(es.slot_prefix.clone())
+            }
+        }
+    }
+
+    let stub_shards: Vec<str> = []
+    for pfx in catalog.all_prefixes() {
+        if !selected_set.contains_str(pfx) {
+            stub_shards.push(pfx.clone())
+        }
+    }
+    let shard_packages: Vec<str> = []
+    for pfx in selected_shards {
+        if catalog.shard_package(pfx) is .Some(sp) {
+            shard_packages.push(move sp)
+        }
+    }
+
+    let (ios_frameworks, ios_libs): (Vec<str>, Vec<str>) = match packages_dir_opt {
+        .Some(pdir) => collect_ios_link_deps(pdir, "port-runner")
+        .None => ([], [])
+    }
+
+    guest_pes.sort()
+    let packages_out = match opts.profile {
+        .Domain => port_manifest.sorted_set_items(resolved_sharded)
+        .Exact => port_manifest.sorted_set_items(exact_leaves)
+    }
+
+    ShardPrunePlan {
+        schema_version: 1u32
+        profile: opts.profile
+        mode: opts.mode
+        game_dir: game_dir.clone()
+        root_exe: root_exe_rel
+        guest_pes: move guest_pes
+        skipped_x86_pes: port_manifest.sorted_set_items(skipped_x86)
+        skipped_symlinks: port_manifest.sorted_set_items(skipped_symlinks)
+        import_count: canon_imports.len()
+        dlls: port_manifest.sorted_set_items(builtin_dlls)
+        packages: move packages_out
+        all_packages: port_manifest.sorted_set_items(resolved_all_pkgs)
+        shards: move selected_shards
+        shard_packages: move shard_packages
+        stub_shards: move stub_shards
+        domain_shards: move domain_shards
+        direct_w2_w5: port_manifest.sorted_set_items(resolved_direct_w25)
+        unresolved: port_manifest.sorted_set_items(unresolved)
+        ios_frameworks: move ios_frameworks
+        ios_libs: move ios_libs
+        exact_shards: move exact_shards
+    }
+}
+
+/// Plan required Win32 staticlib shards using a caller-supplied `ShardCatalog`
+/// and `ExportIndex` (suitable for `MemFs` unit tests and custom catalogs).
+pub fn plan_game_shards(
+    game_dir: str,
+    catalog: ShardCatalog,
+    mut index: ExportIndex,
+    opts: PruneOptions,
+) -> ShardPrunePlan needs { std.sys.Fs } fails { BundleError } {
+    plan_game_shards_impl(game_dir, catalog, mut index, .None, opts)?
+}
+
+/// Plan required Win32 staticlib shards against a repository checkout (`repo_root`),
+/// reading `blood/data/win32_shards.json`, `db/win32_apis.tsv`, embedded
+/// `port_dll_tables`, optional `dll_shard_map_path`, and `blood/packages/win32-*/`.
+pub fn plan_game_shards_from_repo(
+    game_dir: str,
+    repo_root: str,
+    dll_shard_map_path: Option<str>,
+    opts: PruneOptions,
+) -> ShardPrunePlan needs { std.sys.Fs } fails { BundleError } {
+    let manifest_path = std.path.join(repo_root, "blood/data/win32_shards.json")
+    let catalog = ShardCatalog.load_file(manifest_path)?
+    let index = ExportIndex.new()
+    index.load_embedded_tables()
+    let apis_path = std.path.join(repo_root, "db/win32_apis.tsv")
+    if port_manifest.is_regular_file(apis_path) {
+        let raw_apis = read_file_text(apis_path)?
+        index.load_win32_apis_tsv(raw_apis)
+    }
+    if dll_shard_map_path is .Some(mp) {
+        let raw_map = read_file_text(mp)?
+        index.load_dll_shard_map_json(raw_map)?
+    }
+    let packages_dir = std.path.join(repo_root, "blood/packages")
+    plan_game_shards_impl(game_dir, catalog, mut index, .Some(move packages_dir), opts)?
+}
+
+/// Discover extra non-symlink, non-overridden x86-64 PE32+ DLL files under
+/// `roots` whose lowercase filename is not in `skip_lower_names` (used by
+/// `bundle-app --static-aot` when `--include-all-game-dlls` or `--extra-dlls-dir`
+/// is supplied).
+pub fn discover_extra_game_dlls(
+    roots: [str],
+    routing: port_manifest.dll_map.DllRoutingTable,
+    skip_lower_names: Set<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let seen_lower: Set<str> = Set.new()
+    for root in roots {
+        if !port_manifest.is_directory(root) { continue }
+        let dirs: Vec<str> = [root.clone()]
+        while !dirs.is_empty() {
+            let cur = try { dirs.pop()? } catch { NotFound { .. } => break }
+            let .Ok(entries) = try std.sys.Fs.list(cur) else { continue }
+            entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            for ent in entries {
+                let full = std.path.join(cur, ent.name)
+                let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+                match st.kind {
+                    .Symlink | .Other => {}
+                    .Dir => dirs.push(move full)
+                    .File => {
+                        let low = port_manifest.to_ascii_lower(ent.name)
+                        if !low.ends_with(".dll") { continue }
+                        if skip_lower_names.contains_str(low) || seen_lower.contains_str(low) { continue }
+                        if routing.is_builtin_override(low) || routing.is_disabled(low) { continue }
+                        let probe_len = if st.len < 4096u64 { st.len } else { 4096u64 }
+                        if (try std.sys.Fs.read_regular_bounded(full, probe_len)) is .Ok(hdr) {
+                            if pe_image.probe_pe_arch_bytes(hdr.view_of()) is .Amd64Pe32Plus {
+                                let _ = seen_lower.insert(move low)
+                                found.push(move full)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort()
+    found
+}

@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `prune_plan.blood` and `prune.blood` (shard catalog parsing,
+/// `win32-*` source export scanning, PE32+ transitive/`all_pes` + delay-load
+/// closure, 32-bit PE32 skipping, `extra_dlls`/`extra_shards`, `domain` vs
+/// `exact` chunking, `required_shards.json`, and `ios_shard_flags.txt`).
+namespace factory_bundle
+
+priv fn put_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v.to_u32() >> 8u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    put_u32_le(mut buf, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32_le(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn append_cstr_padded(mut buf: Vec<u8>, s: str) -> u32 {
+    let off = buf.len().to_u32()
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+    buf.push(0u8)
+    while (buf.len() & 7u64) != 0u64 {
+        buf.push(0u8)
+    }
+    off
+}
+
+/// Build a flat-mapped PE32+ image (`file_offset == RVA`) with regular imports
+/// (`DataDirectory[1]`) and optional delay-load imports (`DataDirectory[13]`).
+priv fn build_test_pe64(
+    is_dll: bool,
+    eager: [(str, Vec<str>)],
+    delay: [(str, Vec<str>)],
+) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(2048)
+    for _ in 0u64..0x400u64 {
+        buf.push(0u8)
+    }
+    // DOS header
+    buf[0u64] = 'M'
+    buf[1u64] = 'Z'
+    put_u32_le(mut buf, 0x3Cu64, 0x80u32)
+    // PE signature
+    buf[0x80u64] = 'P'
+    buf[0x81u64] = 'E'
+    // COFF header (20 bytes at 0x84)
+    put_u16_le(mut buf, 0x84u64, 0x8664u16)
+    put_u16_le(mut buf, 0x86u64, 1u16) // 1 section
+    put_u16_le(mut buf, 0x94u64, 0xF0u16) // OptionalHeader64 size
+    put_u16_le(mut buf, 0x96u64, if is_dll { 0x2022u16 } else { 0x0022u16 })
+    // Optional header (at 0x98)
+    put_u16_le(mut buf, 0x98u64, 0x020Bu16) // PE32+
+    put_u64_le(mut buf, 0xB0u64, 0x1_4000_0000u64) // ImageBase
+    put_u32_le(mut buf, 0xB8u64, 0x1000u32) // SectionAlignment
+    put_u32_le(mut buf, 0xBCu64, 0x200u32) // FileAlignment
+    put_u32_le(mut buf, 0xD4u64, 0x400u32) // SizeOfHeaders
+    put_u32_le(mut buf, 0x104u64, 16u32) // NumberOfRvaAndSizes
+
+    // Build regular imports inside section starting at 0x400.
+    let imp_rva: u32 = 0u32
+    let imp_sz: u32 = 0u32
+    if !eager.is_empty() {
+        let name_rvas: Vec<u32> = []
+        let int_rvas: Vec<u32> = []
+        for grp in eager {
+            name_rvas.push(append_cstr_padded(mut buf, grp.0))
+            let hn_rvas: Vec<u32> = []
+            for sym in grp.1 {
+                let ho = buf.len().to_u32()
+                buf.push(0u8)
+                buf.push(0u8)
+                let _ = append_cstr_padded(mut buf, sym)
+                hn_rvas.push(ho)
+            }
+            let ioff = buf.len().to_u32()
+            for hr in hn_rvas {
+                let p = buf.len()
+                for _ in 0u64..8u64 { buf.push(0u8) }
+                put_u64_le(mut buf, p, hr.to_u64())
+            }
+            for _ in 0u64..8u64 { buf.push(0u8) }
+            int_rvas.push(ioff)
+        }
+        imp_rva = buf.len().to_u32()
+        for i in 0u64..eager.len() {
+            let p = buf.len()
+            for _ in 0u64..20u64 { buf.push(0u8) }
+            put_u32_le(mut buf, p, int_rvas[i])
+            put_u32_le(mut buf, p + 12u64, name_rvas[i])
+            put_u32_le(mut buf, p + 16u64, int_rvas[i])
+        }
+        for _ in 0u64..20u64 { buf.push(0u8) }
+        imp_sz = buf.len().to_u32() - imp_rva
+        while (buf.len() & 7u64) != 0u64 { buf.push(0u8) }
+    }
+
+    // Build delay-load imports (DataDirectory[13], RVA-based attributes = 1).
+    let dimp_rva: u32 = 0u32
+    let dimp_sz: u32 = 0u32
+    if !delay.is_empty() {
+        let name_rvas: Vec<u32> = []
+        let int_rvas: Vec<u32> = []
+        for grp in delay {
+            name_rvas.push(append_cstr_padded(mut buf, grp.0))
+            let hn_rvas: Vec<u32> = []
+            for sym in grp.1 {
+                let ho = buf.len().to_u32()
+                buf.push(0u8)
+                buf.push(0u8)
+                let _ = append_cstr_padded(mut buf, sym)
+                hn_rvas.push(ho)
+            }
+            let ioff = buf.len().to_u32()
+            for hr in hn_rvas {
+                let p = buf.len()
+                for _ in 0u64..8u64 { buf.push(0u8) }
+                put_u64_le(mut buf, p, hr.to_u64())
+            }
+            for _ in 0u64..8u64 { buf.push(0u8) }
+            int_rvas.push(ioff)
+        }
+        dimp_rva = buf.len().to_u32()
+        for i in 0u64..delay.len() {
+            let p = buf.len()
+            for _ in 0u64..32u64 { buf.push(0u8) }
+            put_u32_le(mut buf, p, 1u32) // RVA-based
+            put_u32_le(mut buf, p + 4u64, name_rvas[i])
+            put_u32_le(mut buf, p + 12u64, int_rvas[i])
+            put_u32_le(mut buf, p + 16u64, int_rvas[i])
+        }
+        for _ in 0u64..32u64 { buf.push(0u8) }
+        dimp_sz = buf.len().to_u32() - dimp_rva
+    }
+
+    let sec_len = buf.len().to_u32() - 0x400u32
+    put_u32_le(mut buf, 0xD0u64, buf.len().to_u32()) // SizeOfImage
+    // DataDirectory[1] (offset 0x108 + 8 = 0x110)
+    put_u32_le(mut buf, 0x110u64, imp_rva)
+    put_u32_le(mut buf, 0x114u64, imp_sz)
+    // DataDirectory[13] (offset 0x108 + 13*8 = 0x170)
+    put_u32_le(mut buf, 0x170u64, dimp_rva)
+    put_u32_le(mut buf, 0x174u64, dimp_sz)
+
+    // Section header (40 bytes at 0x188)
+    buf[0x188u64] = '.'
+    buf[0x189u64] = 'r'
+    buf[0x18Au64] = 'd'
+    buf[0x18Bu64] = 'a'
+    buf[0x18Cu64] = 't'
+    buf[0x18Du64] = 'a'
+    put_u32_le(mut buf, 0x190u64, sec_len)
+    put_u32_le(mut buf, 0x194u64, 0x400u32)
+    put_u32_le(mut buf, 0x198u64, sec_len)
+    put_u32_le(mut buf, 0x19Cu64, 0x400u32)
+    put_u32_le(mut buf, 0x1ACu64, 0x4000_0040u32)
+    buf
+}
+
+priv fn build_test_pe32_x86() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for _ in 0u64..0x200u64 { buf.push(0u8) }
+    buf[0u64] = 'M'
+    buf[1u64] = 'Z'
+    put_u32_le(mut buf, 0x3Cu64, 0x80u32)
+    buf[0x80u64] = 'P'
+    buf[0x81u64] = 'E'
+    put_u16_le(mut buf, 0x84u64, 0x014Cu16) // i386
+    put_u16_le(mut buf, 0x94u64, 0xE0u16)
+    put_u16_le(mut buf, 0x98u64, 0x010Bu16) // PE32
+    buf
+}
+
+priv fn sample_catalog_json() -> str {
+    """
+    {
+      "schema_version": 1,
+      "registration_order": ["wkernel", "wnetras", "wcombase", "wsysadmin"],
+      "direct_w25": [
+        { "pkg": "win32-t3-middleware-1" }
+      ],
+      "shards": [
+        {
+          "id": 0, "domain": "kernel", "package": "win32-shard-kernel",
+          "namespace": "win32_shard_kernel", "rt_prefix": "wkernel",
+          "packages": [
+            { "pkg": "win32-kernel32-core" },
+            { "pkg": "win32-kernel32-b" }
+          ]
+        },
+        {
+          "id": 1, "domain": "netras", "package": "win32-shard-netras",
+          "namespace": "win32_shard_netras", "rt_prefix": "wnetras",
+          "packages": [
+            { "pkg": "win32-t3-net-ras-3" }
+          ]
+        },
+        {
+          "id": 2, "domain": "combase", "package": "win32-shard-combase",
+          "namespace": "win32_shard_combase", "rt_prefix": "wcombase",
+          "packages": [
+            { "pkg": "win32-rpcrt4-core" },
+            { "pkg": "win32-rpcrt4-b" }
+          ]
+        },
+        {
+          "id": 3, "domain": "sysadmin", "package": "win32-shard-sysadmin",
+          "namespace": "win32_shard_sysadmin", "rt_prefix": "wsysadmin",
+          "packages": [
+            { "pkg": "win32-t3-middleware-2" }
+          ]
+        }
+      ]
+    }
+    """
+}
+
+test "prune parses checked in win32_shards.json catalog" {
+    provide { std.sys.SystemFs } {
+        let cat = ShardCatalog.load_file("data/win32_shards.json")?
+        assert cat.shards.len() == 19u64
+        assert cat.direct_w25.len() == 8u64
+        assert cat.ordered_sharded_leaves().len() == 146u64
+        assert cat.resolve_shard("wsysadmin") == .Some("wsysadmin")
+        assert cat.resolve_shard("sysadmin") == .Some("wsysadmin")
+        assert cat.resolve_shard("win32-shard-sysadmin") == .Some("wsysadmin")
+        assert cat.resolve_shard("win32_shard_sysadmin") == .Some("wsysadmin")
+        assert cat.shard_for_leaf("win32-t3-middleware-2") == .Some("wsysadmin")
+        assert cat.shard_for_leaf("win32-t3-net-ras-3") == .Some("wnetras")
+        assert cat.is_direct_w25("win32-t3-middleware-1")
+        assert !cat.is_direct_w25("win32-t3-middleware-2")
+    }
+}
+
+test "prune plan handles transitive delay-loads all_pes x86 skip extra_dlls and exact slots" {
+    provide { std.sys.MemFs } {
+        let cat = ShardCatalog.parse_json(sample_catalog_json())?
+        std.sys.Fs.make_dir_all("/game")?
+
+        let exe = build_test_pe64(
+            false,
+            [
+                ("API-MS-WIN-CORE-FILE-L1-1-0.DLL", ["CreateFileW"]),
+                ("helper.dll", ["HelpFn"]),
+                ("dbghelp32.dll", ["SymFromAddr"]),
+                ("libcurl.dll", ["curl_easy_init"]),
+            ],
+            [
+                ("libprotobuf.dll", ["ProtoInit"]),
+            ],
+        )
+        let helper = build_test_pe64(true, [("v8_zlib.dll", ["deflate"])], [])
+        let unused_dll = build_test_pe64(true, [("KERNEL32.dll", ["BackupRead"])], [])
+        let x86_dll = build_test_pe32_x86()
+
+        std.sys.Fs.write("/game/Game.exe", exe)?
+        std.sys.Fs.write("/game/helper.dll", helper)?
+        std.sys.Fs.write("/game/unused.dll", unused_dll)?
+        std.sys.Fs.write("/game/dbghelp32.dll", x86_dll)?
+
+        let idx = ExportIndex.new()
+        idx.insert_export("kernel32.dll", "CreateFileW", "win32-kernel32")
+        idx.insert_export("kernel32.dll", "BackupRead", "win32-kernel32-core")
+        idx.insert_export("libcurl.dll", "curl_easy_init", "win32-t3-net-ras-3")
+        idx.insert_export("libprotobuf.dll", "ProtoInit", "win32-t3-middleware-2")
+        idx.insert_export("v8_zlib.dll", "deflate", "win32-t3-middleware-1")
+        idx.insert_export("dbghelp32.dll", "SymFromAddr", "win32-dbghelp-imm")
+        idx.insert_dll_shard("dyn_only.dll", "wcombase")
+
+        // Transitive domain plan: pulls wnetras + wsysadmin, skips unused.dll and 32-bit dbghelp32.dll.
+        let p_trans = plan_game_shards("/game", cat, mut idx, PruneOptions {})?
+        assert p_trans.profile == .Domain
+        assert p_trans.mode == .Transitive
+        assert p_trans.guest_pes == ["game.exe", "helper.dll"]
+        assert p_trans.skipped_x86_pes == ["dbghelp32.dll"]
+        assert p_trans.shards == ["wnetras", "wsysadmin"]
+        assert p_trans.stub_shards == ["wkernel", "wcombase"]
+        assert p_trans.packages == ["win32-t3-middleware-2", "win32-t3-net-ras-3"]
+        assert p_trans.direct_w2_w5 == ["win32-t3-middleware-1"]
+        assert p_trans.unresolved.is_empty()
+
+        // JSON emission round-trips through parse_shards_spec_json.
+        let json_txt = p_trans.to_json_pretty()
+        let parsed = parse_shards_spec_json(json_txt, .Some(cat.clone()))?
+        assert parsed.profile == .Some(.Domain)
+        assert parsed.shards == ["wnetras", "wsysadmin"]
+        assert parsed.stub_shards == ["wkernel", "wcombase"]
+
+        // Bare JSON array form is also accepted by parse_shards_spec_json.
+        let arr_parsed = parse_shards_spec_json("[\"sysadmin\", \"wnetras\"]", .Some(cat.clone()))?
+        assert arr_parsed.shards == ["wsysadmin", "wnetras"]
+
+        // AllPes mode picks up unused.dll -> win32-kernel32-core -> wkernel.
+        let p_all = plan_game_shards("/game", cat, mut idx, PruneOptions { mode: .AllPes })?
+        assert p_all.shards == ["wkernel", "wnetras", "wsysadmin"]
+        assert p_all.stub_shards == ["wcombase"]
+
+        // Manifest extra_dlls & extra_shards.
+        let man = port_manifest.manifest.GameManifest.parse("[runtime]\nextra_dlls = [\"dyn_only.dll\"]\nextra_shards = [\"kernel\"]\n")
+        let p_extra = plan_game_shards("/game", cat, mut idx, PruneOptions { manifest: move man })?
+        assert p_extra.shards == ["wcombase", "wkernel", "wnetras", "wsysadmin"]
+
+        // Exact profile packs 2 leaves into slot 0 (`wkernel`) and stubs the other 3.
+        let p_exact = plan_game_shards("/game", cat, mut idx, PruneOptions { profile: .Exact })?
+        assert p_exact.profile == .Exact
+        assert p_exact.shards == ["wkernel"]
+        assert p_exact.stub_shards == ["wnetras", "wcombase", "wsysadmin"]
+        assert p_exact.exact_shards.len() == 1u64
+        assert p_exact.exact_shards[0u64].slot_prefix == "wkernel"
+        assert p_exact.exact_shards[0u64].leaves.len() == 2u64
+        assert p_exact.to_json().contains("\"exact_shards\"")
+
+        // `win32-rpcrt4-core` stays paired with `win32-rpcrt4-b` across chunk boundary.
+        let slots = assign_exact_shard_slots(
+            ["win32-kernel32-core", "win32-rpcrt4-core", "win32-rpcrt4-b"],
+            cat,
+            2u64,
+        )?
+        assert slots.len() == 2u64
+        assert slots[0u64].leaves == ["win32-kernel32-core"]
+        assert slots[1u64].leaves == ["win32-rpcrt4-core", "win32-rpcrt4-b"]
+
+        // iOS shard flags formatting.
+        let flags = format_ios_shard_flags(p_trans, "out/required_shards.json", "out/libs")
+        assert flags.contains("-lwnetras")
+        assert flags.contains("-lwsysadmin")
+        assert flags.contains("-lwkernel")
+        assert flags.contains("scripts/build_ios_staticlibs.sh --shards-spec out/required_shards.json --out-dir out/libs")
+    }
+}
+
+test "prune scans synthetic win32 source packages in priority order" {
+    provide { std.sys.MemFs } {
+        let cat = ShardCatalog.parse_json(sample_catalog_json())?
+        std.sys.Fs.make_dir_all("/repo/blood/packages/win32-kernel32")?
+        std.sys.Fs.make_dir_all("/repo/blood/packages/win32-kernel32-core")?
+        std.sys.Fs.make_dir_all("/repo/blood/packages/win32-t3-net-ras-3")?
+        std.sys.Fs.make_dir_all("/repo/blood/packages/win32-t3-middleware-1")?
+        std.sys.Fs.make_dir_all("/repo/blood/packages/win32-t3-middleware-2")?
+
+        std.sys.write_text("/repo/blood/packages/win32-kernel32/package.blood", "Package { name: \"win32_kernel32\" }\n")?
+        std.sys.write_text("/repo/blood/packages/win32-kernel32/dispatch.blood", """
+            pub const KERNEL32_DLL: str = "kernel32.dll"
+            pub const EXPORT_NAMES: [str; 1] = ["CreateFileW"]
+            """)?
+        std.sys.write_text("/repo/blood/packages/win32-kernel32-core/package.blood", "Package { name: \"win32_kernel32_core\" }\n")?
+        std.sys.write_text("/repo/blood/packages/win32-kernel32-core/dispatch.blood", """
+            pub const KERNEL32_DLL: str = "kernel32.dll"
+            priv fn export_name_part_0(id: u64) -> Option<str> {
+                match id { 0u64 => .Some("BackupRead"), _ => .None }
+            }
+            """)?
+        std.sys.write_text("/repo/blood/packages/win32-t3-net-ras-3/package.blood", "Package { name: \"win32_t3_net_ras_3\" }\n")?
+        std.sys.write_text("/repo/blood/packages/win32-t3-net-ras-3/tables.blood", """
+            pub const EXPORT_ENTRIES: [(str, str); 1] = [("libcurl.dll", "curl_easy_init")]
+            """)?
+        std.sys.write_text("/repo/blood/packages/win32-t3-middleware-1/package.blood", "Package { name: \"win32_t3_middleware_1\" }\n")?
+        std.sys.write_text("/repo/blood/packages/win32-t3-middleware-1/exports_data.blood", """
+            pub const EXPORT_NAMES: [str; 1] = [
+                // v8_zlib.dll (0..1)
+                "deflate",
+            ]
+            """)?
+        std.sys.write_text("/repo/blood/packages/win32-t3-middleware-2/package.blood", "Package { name: \"win32_t3_middleware_2\" }\n")?
+        std.sys.write_text("/repo/blood/packages/win32-t3-middleware-2/tables.blood", """
+            pub const DLL_PROTO: str = "libprotobuf.dll"
+            pub fn entry_at(id: u32) -> Option<E> { .Some(ex(DLL_PROTO, "ProtoInit")) }
+            """)?
+
+        let idx = ExportIndex.new()
+        idx.index_win32_packages_dir("/repo/blood/packages", cat, .None)
+        assert idx.export_owner.get_cloned_str(prune_pair_key("kernel32.dll", "CreateFileW")) == .Some("win32-kernel32")
+        assert idx.export_owner.get_cloned_str(prune_pair_key("kernelbase.dll", "CreateFileW")) == .Some("win32-kernel32")
+        assert idx.export_owner.get_cloned_str(prune_pair_key("kernel32.dll", "BackupRead")) == .Some("win32-kernel32-core")
+        assert idx.export_owner.get_cloned_str(prune_pair_key("libcurl.dll", "curl_easy_init")) == .Some("win32-t3-net-ras-3")
+        assert idx.export_owner.get_cloned_str(prune_pair_key("v8_zlib.dll", "deflate")) == .Some("win32-t3-middleware-1")
+        assert idx.export_owner.get_cloned_str(prune_pair_key("libprotobuf.dll", "ProtoInit")) == .Some("win32-t3-middleware-2")
+    }
+}
