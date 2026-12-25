@@ -49,11 +49,32 @@ priv fn compute_shard_plan_for_dir(
     let .Some(profile) = factory_bundle.PruneProfile.parse(profile_raw) else {
         fail usage_error("$cmd_label: invalid profile '$profile_raw' (expected domain or exact)")
     }
-    let resolved_dir = resolve_cli_read_path(game_dir)
-    if !port_manifest.is_directory(resolved_dir) {
-        fail usage_error("$cmd_label: game directory not found: '$game_dir'")
+    let resolved_src = resolve_cli_read_path(game_dir)
+    let canon_src = resolve_or_norm(resolved_src)
+    let is_single_exe = false
+    if port_manifest.is_regular_file(canon_src) {
+        if !port_manifest.to_ascii_lower(canon_src).ends_with(".exe") {
+            fail usage_error("$cmd_label: source file must be a .exe or game directory: '$game_dir'")
+        }
+        if all_pes {
+            fail usage_error("$cmd_label: --all-pes requires a game directory, not a single .exe: '$game_dir'")
+        }
+        let fname = base_file_name(canon_src)
+        if cmd_label == "prune-plan"
+            && exe_name is .Some(ov)
+            && !std.text.eq_ignore_ascii_case(base_file_name(ov), fname)
+        {
+            fail usage_error("$cmd_label: --exe '$ov' conflicts with single executable '$fname'")
+        }
+        is_single_exe = true
+    } else if !port_manifest.is_directory(canon_src) {
+        fail usage_error("$cmd_label: game directory or .exe not found: '$game_dir'")
     }
-    let canon_dir = resolve_or_norm(resolved_dir)
+    let eff_exe_name: Option<str> = if is_single_exe {
+        .Some(base_file_name(canon_src))
+    } else {
+        exe_name.clone()
+    }
     let repo_root = require_repo_root(opts.repo)?
     let resolved_map: Option<str> = match dll_shard_map {
         .Some(mp) => {
@@ -68,7 +89,7 @@ priv fn compute_shard_plan_for_dir(
     let mode: factory_bundle.PruneMode = if all_pes { .AllPes } else { .Transitive }
     let popts = factory_bundle.PruneOptions {
         manifest: manifest.clone()
-        exe_override: exe_name.clone()
+        exe_override: eff_exe_name
         mode
         profile
         extra_dlls: extra_dlls.clone()
@@ -76,7 +97,7 @@ priv fn compute_shard_plan_for_dir(
         max_leaves_per_shard
     }
     let plan = try {
-        factory_bundle.plan_game_shards_from_repo(canon_dir, repo_root, resolved_map, popts)?
+        factory_bundle.plan_game_shards_from_repo(canon_src, repo_root, resolved_map, popts)?
     } catch {
         e => fail map_bundle(e)
     }

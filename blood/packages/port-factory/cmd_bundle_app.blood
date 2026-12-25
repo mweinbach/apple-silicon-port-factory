@@ -157,6 +157,77 @@ priv fn resolve_bundle_aot_flags(
     resolve_runner_aot_flags_with_defaults(explicit_opt, default_opt, explicit_lse2, default_lse2)
 }
 
+priv fn is_host_game_dir_path(raw: str) -> bool {
+    let t = std.text.trim_view(raw)
+    if t.is_empty() { return false }
+    if t.starts_with("~") || t.starts_with("/") || t.starts_with("\\") { return true }
+    if !factory_bundle.is_safe_relative_path(t) { return true }
+    t.contains("/") || t.contains("\\")
+}
+
+/// Redact any host path in a packaged `required_shards.json`'s `game_dir` field
+/// to `label` (or `"<game-dir>"` if `label` is empty or path-like) so shipped
+/// `.app` bundles never embed absolute build-machine paths.
+priv fn redact_shards_spec_game_dir(spec_text: str, label: str) -> str {
+    let .Ok(val) = try factory_json.parse_json(spec_text) else { return spec_text.clone() }
+    let .Object { entries } = val else { return spec_text.clone() }
+    let clean_lbl = std.text.trim_view(label)
+    let replacement: str = if !clean_lbl.is_empty() && !is_host_game_dir_path(clean_lbl) {
+        clean_lbl.to_owned()
+    } else {
+        "<game-dir>"
+    }
+    let changed = false
+    for i in 0u64..entries.len() {
+        if entries[i].key == "game_dir" {
+            let needs_redact = entries[i].value.as_str() is .Some(v) && is_host_game_dir_path(v)
+            if needs_redact {
+                entries[i].value = .Str { value: replacement.clone() }
+                changed = true
+            }
+        }
+    }
+    if !changed { return spec_text.clone() }
+    let compact = (factory_json.JsonValue.Object { entries }).to_json()
+    "${factory_json.pretty_from_compact(compact)}\n"
+}
+
+priv fn bundle_codesign_verify_args(app_path: str, symlink_game: bool) -> Vec<str> {
+    if symlink_game {
+        // Strict verification rejects the escaping `Contents/Resources/Game` symlink;
+        // skip `--deep --strict` while still verifying the bundle binary and metadata seal.
+        ["--verify", "--no-strict", app_path.clone()]
+    } else {
+        ["--verify", "--deep", "--strict", app_path.clone()]
+    }
+}
+
+priv fn select_extra_static_aot_dlls(
+    game_scan_root: Option<str>,
+    extra_dlls_dir: Option<str>,
+    manifest: port_manifest.manifest.GameManifest,
+    skip_lower: Set<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let routing = manifest.routing_table([], .None)
+    let keep_dlls = manifest.effective_keep_dlls()
+    let candidates: Vec<str> = []
+    if game_scan_root is .Some(gr) {
+        let game_cands = factory_bundle.discover_extra_game_dlls([gr.clone()], routing, skip_lower)
+        for dp in move game_cands {
+            if !routing.should_strip_pc_dll(base_file_name(dp), keep_dlls) {
+                candidates.push(move dp)
+            }
+        }
+    }
+    if extra_dlls_dir is .Some(ed) {
+        let extra_cands = factory_bundle.discover_extra_game_dlls([ed.clone()], routing, skip_lower)
+        for dp in move extra_cands {
+            candidates.push(move dp)
+        }
+    }
+    candidates
+}
+
 priv fn alnum_lower_stem(s: str) -> str {
     let b = std.text.Builder.with_capacity(s.len())
     for i in 0u64..s.len() {
@@ -174,7 +245,8 @@ priv fn alnum_lower_stem(s: str) -> str {
 /// `--extra-dlls-dir` is passed with `--static-aot`.
 priv fn emit_extra_static_aot_dlls(
     cmd_label: str,
-    roots: [str],
+    game_scan_root: Option<str>,
+    extra_dlls_dir: Option<str>,
     manifest: port_manifest.manifest.GameManifest,
     exe_rel: str,
     scratch: str,
@@ -194,8 +266,7 @@ priv fn emit_extra_static_aot_dlls(
             }
         }
     }
-    let routing = manifest.routing_table([], .None)
-    let candidates = factory_bundle.discover_extra_game_dlls(roots, routing, skip_lower)
+    let candidates = select_extra_static_aot_dlls(game_scan_root, extra_dlls_dir, manifest, skip_lower)
     if candidates.is_empty() { return 0u64 }
 
     let jit_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
@@ -960,7 +1031,9 @@ priv fn cmd_bundle_app(
     let shards_spec_recorded = false
     if staged_shards_spec_json is .Some(spec_txt) {
         let spec_dst = std.path.join(res_dir, "required_shards.json")
-        try { std.sys.write_text(spec_dst, spec_txt)? } catch {
+        let safe_label = manifest.id.clone() ?? "<game-dir>"
+        let safe_spec = redact_shards_spec_game_dir(spec_txt, safe_label)
+        try { std.sys.write_text(spec_dst, safe_spec)? } catch {
             err => fail runtime_error("$cmd_label: write required_shards.json failed: ${err.kind}")
         }
         let _ = run_tool_checked("/bin/chmod", ["0644", spec_dst], "chmod required_shards.json")?
@@ -1104,12 +1177,17 @@ priv fn cmd_bundle_app(
         let _ = run_tool_checked_with_env_override(runner_dst, rargs.view_of(), opt_env_override, "offline AOT prewarm")?
 
         if a.static_aot && (a.include_all_game_dlls || resolved_extra_dlls_dir.is_some()) {
-            let scan_roots: Vec<str> = []
-            if a.include_all_game_dlls { scan_roots.push(game_dst.clone()) }
-            if resolved_extra_dlls_dir is .Some(ed) { scan_roots.push(ed.clone()) }
+            let game_scan_root: Option<str> = if a.include_all_game_dlls {
+                // `std.sys.Fs.stat` is `lstat` in Blood, so pass `src_canon` directly
+                // when `game_dst` is a symlink under `--symlink-game`.
+                .Some(if a.symlink_game && src_is_dir { src_canon.clone() } else { game_dst.clone() })
+            } else {
+                .None
+            }
             extra_static_aot_dlls = emit_extra_static_aot_dlls(
                 cmd_label,
-                scan_roots.view_of(),
+                game_scan_root,
+                resolved_extra_dlls_dir,
                 manifest,
                 exe_rel,
                 scratch,
@@ -1258,7 +1336,8 @@ priv fn cmd_bundle_app(
         }
         verified = true
         if signed && a.codesign_verify {
-            let _ = run_tool_checked("/usr/bin/codesign", ["--verify", "--deep", "--strict", out_norm.clone()], "codesign --verify")?
+            let cs_vargs = bundle_codesign_verify_args(out_norm, a.symlink_game)
+            let _ = run_tool_checked("/usr/bin/codesign", cs_vargs.view_of(), "codesign --verify")?
             codesign_verified = true
         }
     }

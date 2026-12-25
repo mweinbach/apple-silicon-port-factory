@@ -351,3 +351,22 @@ test "canonical dll dotted winrt and legacy override spec" {
     assert leg.is_disabled("foo.dll")
     assert leg.routes().contains("foo.dll")
 }
+
+test "prefix strip keeps non-builtin third-party guest dlls like chroma" {
+    let empty: Set<str> = Set.new()
+    let t = DllRoutingTable.new()
+    assert !t.should_strip_pc_dll("CChromaEditorLibrary64.dll", empty)
+    assert !t.should_strip_pc_dll("cchromaeditorlibrary.dll", empty)
+    for stripped in [
+        "nvngx_dlss.dll",
+        "sl.common.dll",
+        "nvToolsExt64_1.dll",
+        "amd_fidelityfx_upscaler_dx12.dll",
+        "amd_ags_x64.dll",
+        "d3dcompiler_47.dll",
+    ] {
+        assert t.should_strip_pc_dll(stripped, empty)
+    }
+    let disabled = DllRoutingTable.from_legacy_override_spec(.Some("CChromaEditorLibrary64.dll=disabled"))
+    assert disabled.should_strip_pc_dll("CChromaEditorLibrary64.dll", empty)
+}

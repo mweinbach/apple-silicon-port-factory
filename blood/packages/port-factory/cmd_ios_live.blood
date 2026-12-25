@@ -35,6 +35,117 @@ priv fn verify_mobileprovision_cms(path: str) -> bool needs { std.sys.Process } 
     false
 }
 
+priv fn ios_build_staticlibs_args(
+    script: str,
+    spec_file: str,
+    libs_dir: str,
+    platform: factory_bundle.Platform,
+    min_ios_version: str,
+    release: bool,
+    db_dir: Option<str>,
+) -> Vec<str> {
+    let triple = if platform is .IOs { "ios-arm64" } else { "ios-arm64-sim" }
+    let sargs: Vec<str> = [
+        script.clone(),
+        "--core",
+        "--core-pkg", "port-ios-host",
+        "--shards-spec", spec_file.clone(),
+        "--out-dir", libs_dir.clone(),
+        "--target", triple,
+        "--minos", min_ios_version.clone(),
+        if release { "--release" } else { "--dev" },
+    ]
+    if db_dir is .Some(db) {
+        sargs.push("--db")
+        sargs.push(db.clone())
+    }
+    sargs
+}
+
+/// Extract and validate concrete iOS signing entitlements from a CMS-decoded
+/// `.mobileprovision` dictionary (produced by `security cms -D -i`), mirroring
+/// `crates/port-factory/src/ios_bundle/signing.rs::merge`. Expands wildcard
+/// `application-identifier` patterns to `<PREFIX>.<bundle_id>`, populates
+/// `com.apple.developer.team-identifier` and `get-task-allow`, verifies any
+/// requested kernel memory entitlements are authorized by the profile, and
+/// renders via `EntitlementsSpec` (rejecting forbidden dynamic-JIT keys).
+priv fn ios_extract_profile_entitlements_xml(
+    profile_dict: factory_doctor.plist_xml.PlistDict,
+    bundle_id: str,
+    platform: factory_bundle.Platform,
+    req_increased_memory: bool,
+    req_extended_va: bool,
+) -> str fails { CmdError } {
+    let .Some(ent_val) = profile_dict.get("Entitlements") else {
+        fail usage_error("ios-bundle: provisioning profile is missing required 'Entitlements' dictionary")
+    }
+    let .Some(grants) = ent_val.as_dict() else {
+        fail usage_error("ios-bundle: provisioning profile 'Entitlements' must be a <dict>")
+    }
+    let .Some(team) = plist_first_team_id(profile_dict) else {
+        fail usage_error("ios-bundle: provisioning profile is missing required 'TeamIdentifier'")
+    }
+    let .Some(app_val) = grants.get(factory_ios_sign.ENT_APPLICATION_IDENTIFIER) else {
+        fail usage_error("ios-bundle: provisioning profile is missing 'Entitlements.application-identifier'")
+    }
+    let .Some(pattern_v) = app_val.as_str() else {
+        fail usage_error("ios-bundle: provisioning profile 'application-identifier' must be a <string>")
+    }
+    let pattern = pattern_v.to_owned()
+    if !factory_ios_sign.matches_app_id_pattern(pattern, bundle_id) {
+        fail usage_error("ios-bundle: provisioning profile does not match bundle ID '$bundle_id'")
+    }
+    let .Some((prefix_v, _)) = port_manifest.split_once_opt(pattern, ".") else {
+        fail usage_error("ios-bundle: invalid provisioning profile application-identifier '$pattern'")
+    }
+    let concrete_app_id = "${prefix_v.to_owned()}.$bundle_id"
+    let grant_team_ok = match grants.get(factory_ios_sign.ENT_TEAM_IDENTIFIER) {
+        .Some(tv) => match tv.as_str() {
+            .Some(gt) => gt == team
+            .None => false
+        }
+        .None => false
+    }
+    if !grant_team_ok {
+        fail usage_error("ios-bundle: provisioning profile team mismatch")
+    }
+    if req_increased_memory {
+        let ok = match grants.get(factory_ios_sign.ENT_INCREASED_MEMORY_LIMIT) {
+            .Some(v) => v.as_bool() == .Some(true)
+            .None => false
+        }
+        if !ok {
+            fail usage_error("ios-bundle: provisioning profile does not authorize '${factory_ios_sign.ENT_INCREASED_MEMORY_LIMIT}'")
+        }
+    }
+    if req_extended_va {
+        let ok = match grants.get(factory_ios_sign.ENT_EXTENDED_VIRTUAL_ADDRESSING) {
+            .Some(v) => v.as_bool() == .Some(true)
+            .None => false
+        }
+        if !ok {
+            fail usage_error("ios-bundle: provisioning profile does not authorize '${factory_ios_sign.ENT_EXTENDED_VIRTUAL_ADDRESSING}'")
+        }
+    }
+    let get_task_allow = match grants.get(factory_ios_sign.ENT_GET_TASK_ALLOW) {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+    let spec = factory_ios_sign.EntitlementsSpec {
+        platform
+        allow_jit: false
+        allow_unsigned_executable_memory: false
+        disable_library_validation: false
+        hardened_runtime: false
+        get_task_allow: .Some(get_task_allow)
+        application_identifier: .Some(move concrete_app_id)
+        team_identifier: .Some(move team)
+        increased_memory_limit: req_increased_memory
+        extended_virtual_addressing: req_extended_va
+    }
+    try { spec.render_xml()? } catch { e => fail map_ios_sign(e) }
+}
+
 priv fn ios_reserved_exec_name(name: str) -> bool {
     let lower = port_manifest.to_ascii_lower(name)
     lower == "game" || lower == "shadercache" || lower == "frameworks" || lower == "pkginfo"
@@ -204,20 +315,15 @@ priv fn ios_resolve_staticlibs(
         }
     }
     let libs_dir = std.path.join(stage_root, "ios-staticlibs")
-    let triple = if platform is .IOs { "ios-arm64" } else { "ios-arm64-sim" }
-    let sargs: Vec<str> = [
+    let sargs = ios_build_staticlibs_args(
         script,
-        "--core",
-        "--shards-spec", spec_file,
-        "--out-dir", libs_dir.clone(),
-        "--target", triple,
-        "--minos", a.plan.min_ios_version.clone(),
-        if a.release { "--release" } else { "--dev" },
-    ]
-    if env_non_empty("BLOOD_DB") is .Some(db_dir) {
-        sargs.push("--db")
-        sargs.push(db_dir)
-    }
+        spec_file,
+        libs_dir,
+        platform,
+        a.plan.min_ios_version,
+        a.release,
+        env_non_empty("BLOOD_DB"),
+    )
     let _ = run_tool_checked("/bin/bash", sargs.view_of(), "scripts/build_ios_staticlibs.sh")?
     let libs = collect_files_with_suffix(libs_dir, ".a")
     if libs.is_empty() {
@@ -421,8 +527,15 @@ priv fn ios_sign_staged_app(
             fail usage_error("ios-bundle: ambiguous signing identity '$identity'; specify its 40-hex SHA-1")
         }
         signer = matched[0].clone()
+        let merged_ent_xml = ios_extract_profile_entitlements_xml(
+            dict,
+            bundle_id,
+            platform,
+            (platform is .IOs) && p.increased_memory_limit,
+            (platform is .IOs) && p.extended_virtual_addressing,
+        )?
         let ent_file = std.path.join(stage_root, "signed.entitlements")
-        write_output_file_nofollow(ent_file, std.bytes.of_str(ent_xml).view_of())?
+        write_output_file_nofollow(ent_file, std.bytes.of_str(merged_ent_xml).view_of())?
         ent_path_opt = .Some(move ent_file)
     } else if use_mem {
         let ent_file = std.path.join(stage_root, "signed.entitlements")
@@ -543,9 +656,11 @@ priv fn cmd_ios_bundle_build(
     }
     let game_dst = std.path.join(app_dir, "Game")
     let shader_dst = std.path.join(app_dir, "ShaderCache")
+    let frameworks_dst = std.path.join(app_dir, "Frameworks")
     try {
         std.sys.Fs.make_dir_all(game_dst)?
         std.sys.Fs.make_dir_all(shader_dst)?
+        std.sys.Fs.make_dir_all(frameworks_dst)?
     } catch {
         e => fail runtime_error("ios-bundle: mkdir stage subdirs failed: ${e.kind}")
     }
@@ -617,6 +732,8 @@ priv fn cmd_ios_bundle_build(
         aot_objects.view_of(), staticlibs.view_of(), extra_link_flags.view_of(), exec_path,
     )?
 
+    // Manual `--provisioning-profile` signing replaces `ent_xml` inside
+    // `ios_sign_staged_app` from the CMS-decoded `Entitlements` dictionary.
     let app_id_ent: Option<str> = match p.team_id {
         .Some(tid) => .Some("$tid.$eff_bundle_id")
         .None => .None
@@ -693,7 +810,7 @@ priv fn cmd_ios_bundle_build(
             factory_bundle.VerifyOptions { check_privacy_keys: false, check_symlinks: true },
         )
         if !rep.passed() {
-            fail verify_error("ios-bundle: structural verification failed for staged '$app_dir'")
+            fail verify_error("ios-bundle: structural verification failed for staged '$app_dir':\n${rep.to_string().trim()}")
         }
         let vspec = try { factory_ios_sign.codesign_verify_command(app_dir)? } catch {
             e => fail map_ios_sign(e)

@@ -412,3 +412,53 @@ test "prune skipped_symlinks matches python os.walk for dir and PE symlinks" {
         assert pe_cands == ["real.dll"]
     }
 }
+
+test "plan_game_shards accepts single exe file without recursing subdirs" {
+    provide { std.sys.MemFs } {
+        let cat = ShardCatalog.parse_json(sample_catalog_json())?
+        let idx = ExportIndex.new()
+        idx.insert_export("kernel32.dll", "BackupRead", "win32-kernel32-core")
+        let helper = build_test_pe64(true, [("kernel32.dll", ["BackupRead"])], [])
+        let exe = build_test_pe64(false, [("helper.dll", ["Run"])], [])
+        let other = build_test_pe64(false, [("kernel32.dll", ["Other"])], [])
+        std.sys.Fs.make_dir_all("/g/sub")?
+        std.sys.Fs.write("/g/helper.dll", helper)?
+        std.sys.Fs.write("/g/hello.exe", exe)?
+        std.sys.Fs.write("/g/sub/other.exe", other)?
+        std.sys.write_text("/g/readme.txt", "hi")?
+
+        let p_file = plan_game_shards("/g/hello.exe", cat, mut idx, PruneOptions {})?
+        assert p_file.game_dir == "/g"
+        assert p_file.root_exe == .Some("hello.exe")
+        assert p_file.guest_pes == ["hello.exe", "helper.dll"]
+        assert p_file.shards == ["wkernel"]
+
+        assert (try plan_game_shards("/g/hello.exe", cat, mut idx, PruneOptions { mode: .AllPes })).is_err()
+        assert (try plan_game_shards("/g/readme.txt", cat, mut idx, PruneOptions {})).is_err()
+    }
+}
+
+test "discover_extra_game_dlls probes files over 4096 bytes and resolves symlink root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("pf-extra-dll-")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let game = "$root/game"
+        std.sys.Fs.make_dir_all(game)?
+        let big_dll = build_test_pe64(true, [], [])
+        while big_dll.len() < 8192u64 { big_dll.push(0u8) }
+        std.sys.Fs.write("$game/GuestLarge64.dll", big_dll)?
+        std.sys.Fs.write("$game/D3D12Core.dll", big_dll)?
+        std.sys.Fs.write("$game/already.dll", big_dll)?
+        std.sys.Fs.symlink("$game/GuestLarge64.dll", "$game/LinkInner.dll")?
+        let link_root = "$root/GameLink"
+        std.sys.Fs.symlink(game, link_root)?
+
+        let routing = port_manifest.dll_map.DllRoutingTable.new()
+        let skip: Set<str> = Set.new()
+        let _ = skip.insert("already.dll")
+        let found = discover_extra_game_dlls([link_root], routing, skip)
+        assert found.len() == 1u64
+        assert found[0u64].ends_with("/GuestLarge64.dll")
+    }
+}

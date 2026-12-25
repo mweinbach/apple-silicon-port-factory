@@ -1155,11 +1155,42 @@ priv enum PeLoadOutcome {
     NotPe
 }
 
+/// Read up to `max_bytes` from the start of a non-symlink regular file.
+/// Unlike `std.sys.Fs.read_regular_bounded` (which fails when `st.len > max_bytes`),
+/// this reads a bounded prefix from arbitrarily large PE files for header probing.
+priv fn read_file_prefix_nofollow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if max_bytes == 0u64 { return [] }
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return [] }
+    if st.kind != .File || st.len == 0u64 { return [] }
+    let target = if st.len < max_bytes { st.len } else { max_bytes }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return [] }
+    let buf = std.bytes.Bytes.with_capacity(target)
+    let ok = true
+    if (try std.sys.Fs.stat_fd(fd)) is .Ok(fst) && fst.kind == .File {
+        let off: u64 = 0u64
+        while off < target {
+            let rem = target - off
+            let .Ok(got) = try std.sys.Fs.read_at(fd, off, rem, mut buf) else {
+                ok = false
+                break
+            }
+            if got == 0u64 { break }
+            off += got
+        }
+    } else {
+        ok = false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return [] }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 priv fn load_scanned_pe(host_path: str, max_bytes: u64) -> PeLoadOutcome needs { std.sys.Fs } {
     let .Ok(st) = try std.sys.Fs.lstat(host_path) else { return .NotPe }
     if st.kind != .File || st.len < 64u64 || st.len > max_bytes { return .NotPe }
     let hdr_len = if st.len < 4096u64 { st.len } else { 4096u64 }
-    if (try std.sys.Fs.read_regular_bounded(host_path, hdr_len)) is .Ok(hdr) {
+    let hdr = read_file_prefix_nofollow(host_path, hdr_len)
+    if !hdr.is_empty() {
         match pe_image.probe_pe_arch_bytes(hdr.view_of()) {
             .WrongArch(_) => return .WrongArch
             .NotPe => {
@@ -1278,6 +1309,16 @@ priv fn collect_dir_files_no_symlinks(
     mut pe_candidates: Vec<str>,
     mut skipped_symlinks: Set<str>,
 ) needs { std.sys.Fs } fails { BundleError } {
+    collect_dir_files_no_symlinks_impl(game_dir, true, mut file_index, mut pe_candidates, mut skipped_symlinks)?
+}
+
+priv fn collect_dir_files_no_symlinks_impl(
+    game_dir: str,
+    recursive: bool,
+    mut file_index: Map<str, str>,
+    mut pe_candidates: Vec<str>,
+    mut skipped_symlinks: Set<str>,
+) needs { std.sys.Fs } fails { BundleError } {
     let dirs: Vec<str> = [""]
     while !dirs.is_empty() {
         let rel_dir = try { dirs.pop()? } catch { NotFound { .. } => break }
@@ -1296,6 +1337,7 @@ priv fn collect_dir_files_no_symlinks(
             }
             match kind {
                 .Symlink => {
+                    if !recursive { continue }
                     // Match Python `os.walk(..., followlinks=False)` which uses
                     // `DirEntry.is_dir(follow_symlinks=True)`: record symlinked
                     // directories (resolved via `Fs.resolve` because `Fs.stat`
@@ -1309,7 +1351,7 @@ priv fn collect_dir_files_no_symlinks(
                         }
                     }
                 }
-                .Dir => dirs.push(move rel)
+                .Dir => if recursive { dirs.push(move rel) }
                 .File => {
                     let low = port_manifest.to_ascii_lower(ent.name)
                     let key = prune_pair_key(rel_dir, low)
@@ -1334,7 +1376,20 @@ priv fn plan_game_shards_impl(
     packages_dir_opt: Option<str>,
     opts: PruneOptions,
 ) -> ShardPrunePlan needs { std.sys.Fs } fails { BundleError } {
-    if !port_manifest.is_directory(game_dir) {
+    let (scan_dir, single_exe_name): (str, Option<str>) = if port_manifest.is_directory(game_dir) {
+        (game_dir.clone(), .None)
+    } else if port_manifest.is_regular_file(game_dir)
+        && port_manifest.to_ascii_lower(game_dir).ends_with(".exe")
+    {
+        if opts.mode is .AllPes {
+            fail BundleError.InvalidConfig { message: "--all-pes requires a game directory, not a single executable '$game_dir'" }
+        }
+        let parent: str = match std.path.parent_view(game_dir) {
+            .Some(pv) if !pv.is_empty() => pv.to_owned()
+            _ => "."
+        }
+        (move parent, .Some(basename_view(game_dir).to_owned()))
+    } else {
         fail BundleError.NotFound { item: "game directory '$game_dir'" }
     }
     if opts.max_leaves_per_shard == 0u64 || opts.max_leaves_per_shard > 63u64 {
@@ -1345,42 +1400,45 @@ priv fn plan_game_shards_impl(
     let file_index: Map<str, str> = Map.new()
     let pe_candidates: Vec<str> = []
     let skipped_symlinks: Set<str> = Set.new()
-    collect_dir_files_no_symlinks(game_dir, mut file_index, mut pe_candidates, mut skipped_symlinks)?
+    collect_dir_files_no_symlinks_impl(scan_dir, single_exe_name.is_none(), mut file_index, mut pe_candidates, mut skipped_symlinks)?
 
-    let root_exe_rel: Option<str> = match opts.exe_override {
-        .Some(ov) => {
-            let norm = ov.replace("\\", "/")
-            let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
-            let to = trimmed.to_owned()
-            let full = std.path.join(game_dir, to)
-            let found: Option<str> = if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
-                .Some(move to)
-            } else {
-                lookup_pe_neighbor(file_index, "", ov)
-            }
-            if found.is_none() {
-                fail BundleError.NotFound { item: "root executable '$ov' in '$game_dir'" }
-            }
-            found
-        }
-        .None => {
-            let from_m: Option<str> = match opts.manifest.exe {
-                .Some(me) if !me.trim().is_empty() => {
-                    let norm = me.trim().replace("\\", "/")
-                    let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
-                    let to = trimmed.to_owned()
-                    let full = std.path.join(game_dir, to)
-                    if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
-                        .Some(move to)
-                    } else {
-                        lookup_pe_neighbor(file_index, "", me.trim())
-                    }
+    let root_exe_rel: Option<str> = match single_exe_name {
+        .Some(fname) => .Some(fname.clone())
+        .None => match opts.exe_override {
+            .Some(ov) => {
+                let norm = ov.replace("\\", "/")
+                let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
+                let to = trimmed.to_owned()
+                let full = std.path.join(scan_dir, to)
+                let found: Option<str> = if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                    .Some(move to)
+                } else {
+                    lookup_pe_neighbor(file_index, "", ov)
                 }
-                _ => .None
+                if found.is_none() {
+                    fail BundleError.NotFound { item: "root executable '$ov' in '$scan_dir'" }
+                }
+                found
             }
-            match from_m {
-                .Some(r) => .Some(move r)
-                .None => discover_root_exe(game_dir)
+            .None => {
+                let from_m: Option<str> = match opts.manifest.exe {
+                    .Some(me) if !me.trim().is_empty() => {
+                        let norm = me.trim().replace("\\", "/")
+                        let trimmed: view str = port_manifest.strip_prefix_view(norm, "/") ?? norm[0u64..norm.len()]
+                        let to = trimmed.to_owned()
+                        let full = std.path.join(scan_dir, to)
+                        if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
+                            .Some(move to)
+                        } else {
+                            lookup_pe_neighbor(file_index, "", me.trim())
+                        }
+                    }
+                    _ => .None
+                }
+                match from_m {
+                    .Some(r) => .Some(move r)
+                    .None => discover_root_exe(scan_dir)
+                }
             }
         }
     }
@@ -1400,7 +1458,7 @@ priv fn plan_game_shards_impl(
         }
         .Transitive => {
             let .Some(root_rel) = root_exe_rel.clone() else {
-                fail BundleError.NotFound { item: "no .exe found in '$game_dir'; pass --exe, --manifest, or --all-pes" }
+                fail BundleError.NotFound { item: "no .exe found in '$scan_dir'; pass --exe, --manifest, or --all-pes" }
             }
             queue.push(move root_rel)
         }
@@ -1422,7 +1480,7 @@ priv fn plan_game_shards_impl(
         q_head += 1u64
         if !visited_pes.insert(rel.clone()) { continue }
         if !parsed_cache.contains_str(rel) && !rejected_cache.contains_str(rel) {
-            match load_scanned_pe(std.path.join(game_dir, rel), opts.max_pe_bytes) {
+            match load_scanned_pe(std.path.join(scan_dir, rel), opts.max_pe_bytes) {
                 .Ok(sp) => parsed_cache.insert(rel.clone(), move sp)
                 .WrongArch => {
                     let _ = skipped_x86.insert(rel.clone())
@@ -1443,7 +1501,7 @@ priv fn plan_game_shards_impl(
             if !is_api && !routing.is_builtin_override(norm) && !routing.is_disabled(norm) {
                 if lookup_pe_neighbor(file_index, rel, norm) is .Some(srel) {
                     if !parsed_cache.contains_str(srel) && !rejected_cache.contains_str(srel) {
-                        match load_scanned_pe(std.path.join(game_dir, srel), opts.max_pe_bytes) {
+                        match load_scanned_pe(std.path.join(scan_dir, srel), opts.max_pe_bytes) {
                             .Ok(sp) => parsed_cache.insert(srel.clone(), move sp)
                             .WrongArch => {
                                 let _ = skipped_x86.insert(srel.clone())
@@ -1804,7 +1862,7 @@ priv fn plan_game_shards_impl(
         schema_version: 1u32
         profile: opts.profile
         mode: opts.mode
-        game_dir: game_dir.clone()
+        game_dir: scan_dir.clone()
         root_exe: root_exe_rel
         guest_pes: move guest_pes
         skipped_x86_pes: port_manifest.sorted_set_items(skipped_x86)
@@ -1874,8 +1932,15 @@ pub fn discover_extra_game_dlls(
     let found: Vec<str> = []
     let seen_lower: Set<str> = Set.new()
     for root in roots {
-        if !port_manifest.is_directory(root) { continue }
-        let dirs: Vec<str> = [root.clone()]
+        let eff_root = match (try std.sys.Fs.lstat(root)) {
+            .Ok(rst) if rst.kind == .Symlink => match (try std.sys.Fs.resolve(root)) {
+                .Ok(r) => if port_manifest.is_directory(r) { r } else { continue }
+                .Err(_) => continue
+            }
+            .Ok(rst) if rst.kind == .Dir => root.clone()
+            _ => continue
+        }
+        let dirs: Vec<str> = [move eff_root]
         while !dirs.is_empty() {
             let cur = try { dirs.pop()? } catch { NotFound { .. } => break }
             let .Ok(entries) = try std.sys.Fs.list(cur) else { continue }
@@ -1892,11 +1957,10 @@ pub fn discover_extra_game_dlls(
                         if skip_lower_names.contains_str(low) || seen_lower.contains_str(low) { continue }
                         if routing.is_builtin_override(low) || routing.is_disabled(low) { continue }
                         let probe_len = if st.len < 4096u64 { st.len } else { 4096u64 }
-                        if (try std.sys.Fs.read_regular_bounded(full, probe_len)) is .Ok(hdr) {
-                            if pe_image.probe_pe_arch_bytes(hdr.view_of()) is .Amd64Pe32Plus {
-                                let _ = seen_lower.insert(move low)
-                                found.push(move full)
-                            }
+                        let hdr = read_file_prefix_nofollow(full, probe_len)
+                        if !hdr.is_empty() && pe_image.probe_pe_arch_bytes(hdr.view_of()) is .Amd64Pe32Plus {
+                            let _ = seen_lower.insert(move low)
+                            found.push(move full)
                         }
                     }
                 }

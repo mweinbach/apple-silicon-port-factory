@@ -226,3 +226,176 @@ test "store steam login dry-run, list-owned local cache, ios-bundle validation, 
         assert bt_no_runner.stdout.contains("port-runner")
     }
 }
+
+priv fn make_test_profile_dict(
+    team_id: str,
+    grant_team: Option<str>,
+    app_pattern: Option<str>,
+    get_task_allow: Option<bool>,
+    inc_mem: bool,
+    ext_va: bool,
+) -> factory_doctor.plist_xml.PlistDict {
+    let grants = factory_doctor.plist_xml.PlistDict.new()
+    if app_pattern is .Some(pat) {
+        grants.insert(factory_ios_sign.ENT_APPLICATION_IDENTIFIER.clone(), .String(pat.clone()))
+    }
+    if grant_team is .Some(gt) {
+        grants.insert(factory_ios_sign.ENT_TEAM_IDENTIFIER.clone(), .String(gt.clone()))
+    }
+    if get_task_allow is .Some(dbg) {
+        grants.insert(factory_ios_sign.ENT_GET_TASK_ALLOW.clone(), .Boolean(dbg))
+    }
+    if inc_mem {
+        grants.insert(factory_ios_sign.ENT_INCREASED_MEMORY_LIMIT.clone(), .Boolean(true))
+    }
+    if ext_va {
+        grants.insert(factory_ios_sign.ENT_EXTENDED_VIRTUAL_ADDRESSING.clone(), .Boolean(true))
+    }
+    let root = factory_doctor.plist_xml.PlistDict.new()
+    root.insert("TeamIdentifier", .Array([.String(team_id.clone())]))
+    root.insert("Entitlements", .Dictionary(move grants))
+    root
+}
+
+test "ios-bundle staticlib args, profile entitlements extraction, and Frameworks layout" {
+    // 1. --core-pkg port-ios-host is always passed to build_ios_staticlibs.sh.
+    let sargs = ios_build_staticlibs_args(
+        "/repo/scripts/build_ios_staticlibs.sh",
+        "/stage/required_shards.json",
+        "/stage/libs",
+        .IOs,
+        "26.0",
+        true,
+        .Some("/tmp/db"),
+    )
+    let saw_core_pkg = false
+    for i in 0u64..sargs.len() {
+        if sargs[i] == "--core-pkg" && i + 1u64 < sargs.len() && sargs[i + 1u64] == "port-ios-host" {
+            saw_core_pkg = true
+        }
+    }
+    assert saw_core_pkg
+    assert sargs.contains("--core") && sargs.contains("ios-arm64") && sargs.contains("--db")
+
+    // 2. Wildcard profile expands application-identifier and keeps team + get-task-allow.
+    let wild = make_test_profile_dict("TEAM000001", .Some("TEAM000001"), .Some("TEAM000001.*"), .Some(true), true, false)
+    let xml = ios_extract_profile_entitlements_xml(wild, "com.example.demo", .IOs, true, false)?
+    assert !xml.contains("<dict/>")
+    assert !xml.contains("allow-jit")
+    assert xml.contains("<key>application-identifier</key>")
+    assert xml.contains("<string>TEAM000001.com.example.demo</string>")
+    assert xml.contains("<key>com.apple.developer.team-identifier</key>")
+    assert xml.contains("<string>TEAM000001</string>")
+    assert xml.contains("<key>get-task-allow</key>") && xml.contains("<true/>")
+    assert xml.contains("<key>com.apple.developer.kernel.increased-memory-limit</key>")
+
+    // Requesting an ungranted entitlement, mismatched bundle ID, mismatched team, or missing dict fails.
+    assert (try ios_extract_profile_entitlements_xml(wild, "com.example.demo", .IOs, false, true)).is_err()
+    let scoped = make_test_profile_dict("TEAM000001", .Some("TEAM000001"), .Some("TEAM000001.com.example.*"), .None, false, false)
+    let sxml = ios_extract_profile_entitlements_xml(scoped, "com.example.app", .IOs, false, false)?
+    assert sxml.contains("<string>TEAM000001.com.example.app</string>") && sxml.contains("<false/>")
+    assert (try ios_extract_profile_entitlements_xml(scoped, "com.other.app", .IOs, false, false)).is_err()
+    let bad_team = make_test_profile_dict("TEAM000001", .Some("TEAM999999"), .Some("TEAM000001.*"), .None, false, false)
+    assert (try ios_extract_profile_entitlements_xml(bad_team, "com.example.app", .IOs, false, false)).is_err()
+    let no_app = make_test_profile_dict("TEAM000001", .Some("TEAM000001"), .None, .None, false, false)
+    assert (try ios_extract_profile_entitlements_xml(no_app, "com.example.app", .IOs, false, false)).is_err()
+    let empty_dict = factory_doctor.plist_xml.PlistDict.new()
+    assert (try ios_extract_profile_entitlements_xml(empty_dict, "com.example.app", .IOs, false, false)).is_err()
+
+    // 3. iOS bundle layout check fails without Frameworks/ (with report text) and passes with it.
+    provide { std.sys.MemFs } {
+        let app = "/stage/Demo.app"
+        write_txt("$app/Info.plist", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Demo</string><key>CFBundleIdentifier</key><string>com.example.demo</string></dict></plist>\n")?
+        std.sys.Fs.make_dir_all("$app/Game")?
+        std.sys.Fs.make_dir_all("$app/ShaderCache")?
+        let r1 = factory_bundle.verify_bundle_with_options(app, .IOs, factory_bundle.VerifyOptions { check_privacy_keys: false, check_symlinks: true })
+        assert !r1.passed() && r1.to_string().contains("Frameworks")
+        std.sys.Fs.make_dir_all("$app/Frameworks")?
+        let r2 = factory_bundle.verify_bundle_with_options(app, .IOs, factory_bundle.VerifyOptions { check_privacy_keys: false, check_symlinks: true })
+        let layout_ok = false
+        for c in r2.checks {
+            if c.name == "layout" && c.severity is .Ok { layout_ok = true }
+        }
+        assert layout_ok
+    }
+}
+
+test "single-exe prune-plan and ios-bundle --plan, required_shards redaction, and symlink codesign" {
+    // 1. redact_shards_spec_game_dir strips absolute/home/Windows paths and keeps safe labels.
+    let abs_spec = "{\"schema_version\":1,\"game_dir\":\"/home/alice/Games/Demo\",\"shards\":[\"wkernel\"]}"
+    let red1 = redact_shards_spec_game_dir(abs_spec, "demo-id")
+    assert !red1.contains("/home/alice") && red1.contains("\"demo-id\"") && red1.contains("\"wkernel\"")
+    let red2 = redact_shards_spec_game_dir("{\"game_dir\":\"C:\\\\Games\\\\Demo\",\"shards\":[]}", "")
+    assert !red2.contains("C:") && red2.contains("\"<game-dir>\"")
+    let red3 = redact_shards_spec_game_dir("{\"game_dir\":\"~/Games/Demo\",\"shards\":[]}", "/unsafe")
+    assert !red3.contains("~") && red3.contains("\"<game-dir>\"")
+    let clean_spec = "{\"game_dir\":\"Demo\",\"shards\":[]}"
+    assert redact_shards_spec_game_dir(clean_spec, "demo-id") == clean_spec
+    assert redact_shards_spec_game_dir("[\"wkernel\"]", "demo-id") == "[\"wkernel\"]"
+
+    // 2. codesign verify omits --deep --strict only for --symlink-game.
+    let cs_self = bundle_codesign_verify_args("/tmp/A.app", false)
+    assert cs_self.contains("--deep") && cs_self.contains("--strict")
+    let cs_sym = bundle_codesign_verify_args("/tmp/A.app", true)
+    assert cs_sym.contains("--verify") && cs_sym.contains("--no-strict") && !cs_sym.contains("--deep") && !cs_sym.contains("--strict")
+
+    // 3. Single-exe prune-plan and ios-bundle --plan --out-dir on MemFs.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        write_txt("/repo/Cargo.toml", "[workspace]\n")?
+        write_txt("/repo/db/win32_apis.tsv", "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\n")?
+        write_txt("/repo/blood/data/win32_shards.json", "{\"schema_version\":1,\"registration_order\":[],\"direct_w25\":[],\"shards\":[]}")?
+        std.sys.Fs.make_dir_all("/repo/blood/packages")?
+        write_bin("/solo/hello.exe", make_test_pe_with_sections(b"\xC3", b"")?)?
+        write_txt("/solo/note.txt", "not-an-exe")?
+
+        let pp = run_args(["prune-plan", "/solo/hello.exe", "--repo", "/repo", "--json"])
+        std.r#test.assert_msg(pp.exit_code == 0, "single-exe prune-plan failed: ${pp.stdout}\n${pp.stderr}")
+        assert pp.stdout.contains("\"root_exe\":\"hello.exe\"") && pp.stdout.contains("\"game_dir\":\"/solo\"")
+
+        assert run_args(["prune-plan", "/solo/note.txt", "--repo", "/repo"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["prune-plan", "/solo/hello.exe", "--all-pes", "--repo", "/repo"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["prune-plan", "/solo/hello.exe", "--exe", "other.exe", "--repo", "/repo"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        let ibp = run_args(["ios-bundle", "/solo/hello.exe", "--plan", "--out-dir", "/plan_out", "--repo", "/repo", "--json"])
+        std.r#test.assert_msg(ibp.exit_code == 0, "single-exe ios-bundle --plan failed: ${ibp.stdout}\n${ibp.stderr}")
+        assert std.sys.Fs.exists("/plan_out/required_shards.json")?
+        assert std.sys.Fs.exists("/plan_out/ios_shard_flags.txt")?
+    }
+
+    // 4. End-to-end bundle-app --symlink-game --shards-spec verifies without --no-codesign-verify
+    //    and redacts the host absolute game_dir inside Contents/Resources/required_shards.json.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("pf-sym-redact-")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let runner = bcl_build_tiny_runner(root)?
+        let game_dir = std.path.join(root, "game")
+        write_bin(std.path.join(game_dir, "demo.exe"), make_test_pe_with_sections(b"\xC3", b"")?)?
+        let spec_in = std.path.join(root, "in_shards.json")
+        write_txt(spec_in, "{\"schema_version\":1,\"game_dir\":\"/home/alice/secret/game\",\"shards\":[]}\n")?
+        let app_out = std.path.join(root, "SymDemo.app")
+        let ba = run_args([
+            "bundle-app", game_dir, "--out", app_out.clone(),
+            "--runner", runner, "--no-prewarm-aot", "--symlink-game",
+            "--shards-spec", spec_in, "--json",
+        ])
+        std.r#test.assert_msg(ba.exit_code == 0, "bundle-app --symlink-game failed: ${ba.stdout}\n${ba.stderr}")
+        let pkg_spec = std.sys.Fs.read_text(std.path.join(app_out, "Contents/Resources/required_shards.json"))?
+        assert !pkg_spec.contains("/home/alice") && pkg_spec.contains("\"demo\"")
+
+        // 5. select_extra_static_aot_dlls keeps non-builtin CChromaEditorLibrary64.dll (>4 KiB)
+        //    and skips GPU-vendor sl.common.dll from --include-all-game-dlls, while --extra-dlls-dir
+        //    preserves explicit non-overridden DLLs.
+        let big_pe = make_test_pe_with_sections(b"\xC3", b"")?
+        while big_pe.len() < 8192u64 { big_pe.push(0u8) }
+        let g2 = std.path.join(root, "g2")
+        let ex2 = std.path.join(root, "ex2")
+        write_bin(std.path.join(g2, "CChromaEditorLibrary64.dll"), big_pe.clone())?
+        write_bin(std.path.join(g2, "sl.common.dll"), big_pe.clone())?
+        write_bin(std.path.join(ex2, "CustomExtra64.dll"), big_pe)?
+        let picked = select_extra_static_aot_dlls(.Some(g2), .Some(ex2), port_manifest.manifest.GameManifest.new(), Set.new())
+        assert picked.len() == 2u64
+        assert picked[0u64].ends_with("/CChromaEditorLibrary64.dll")
+        assert picked[1u64].ends_with("/CustomExtra64.dll")
+    }
+}

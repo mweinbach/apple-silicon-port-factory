@@ -557,8 +557,13 @@ build_real_shards() {
             if [ -n "$OPT_LEVEL" ]; then
                 cmd+=(--opt "$OPT_LEVEL")
             fi
+            # Forward `--lto` (e.g. `--lto off` to stay safe against `crc32` `PMULL`
+            # lowering on `ios-arm64`, or `thin`/`full` when explicitly requested).
+            if [ -n "$LTO_MODE" ]; then
+                cmd+=(--lto "$LTO_MODE")
+            fi
             cmd+=(-o "$out_a")
-            echo "[build_ios_staticlibs] build ${pkg} (${pfx}, ${TARGET_TRIPLE}, ${PROFILE#--}) -> lib${pfx}.a" >&2
+            echo "[build_ios_staticlibs] build ${pkg} (${pfx}, ${TARGET_TRIPLE}, ${PROFILE#--}${OPT_LEVEL:+, opt=$OPT_LEVEL}${LTO_MODE:+, lto=$LTO_MODE}) -> lib${pfx}.a" >&2
             "${cmd[@]}"
             bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
             echo "[build_ios_staticlibs] built lib${pfx}.a (${bytes} bytes)" >&2
