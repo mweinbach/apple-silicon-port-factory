@@ -857,7 +857,9 @@ priv fn wb_reg_open_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32> need
     }
     let st = wb_u32_lo(st_u)
     if st != 0u32 { return .Err(st) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+    let h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    wb_v2_reg_record_path(h, root, subkey)
+    .Ok(h)
 }
 
 priv fn wb_reg_create_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -873,12 +875,16 @@ priv fn wb_reg_create_w(root: u64, subkey: str, sam: u32) -> Result<u64, u32> ne
     }
     let st = wb_u32_lo(st_u)
     if st != 0u32 { return .Err(st) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+    let h = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    wb_v2_reg_record_path(h, root, subkey)
+    .Ok(h)
 }
 
 priv fn wb_reg_close(key: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let a: [u64; 1] = [key]
-    wb_u32_lo(wb_call_fwd_u64(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, a) ?? WB_ERR_NOT_SUPPORTED.to_u64())
+    let st = wb_u32_lo(wb_call_fwd_u64(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, a) ?? WB_ERR_NOT_SUPPORTED.to_u64())
+    if st == 0u32 { wb_v2_reg_forget_path(key) }
+    st
 }
 
 priv fn wb_reg_query_raw_w(key: u64, name: str) -> Result<(u32, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

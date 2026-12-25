@@ -134,7 +134,13 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         (wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 1u64, a) ?? 0u64) != 0u64
     }
     fn check_base_dir_root(_h: u64, _c: bool) -> i32 { WH_ST_NOT_SUPPORTED }
-    fn handle_event_access(_h: u64, _a: u32) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn handle_event_access(h: u64, _a: u32) -> u32 {
+        match wh_handle_kind(h) {
+            .Some(2u64) => 0u32
+            .Some(_) => 20u32
+            .None => WH_ERR_INVALID_HANDLE
+        }
+    }
     fn handle_is_event(h: u64) -> bool { wh_handle_kind(h) == .Some(2u64) }
     fn handle_reset_event(h: u64) -> bool { wh_event_reset(h) }
     fn handle_set_event(h: u64, prev_va: u64) -> i32 {
@@ -237,9 +243,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     }
     fn keyed_event_pair(_h: u64, _k: u64, _r: bool, _ht: bool, _ns: u64) -> i32 { WH_ST_NOT_SUPPORTED }
 
-    fn global_atom_lookup(_units: [u16], _add: bool) -> win32_ntdll_d.U16Err { .Err(WH_ERR_NOT_SUPPORTED) }
-    fn global_atom_delete(atom: u16) -> u16 { atom }
-    fn global_atom_info(_atom: u16) -> Option<win32_ntdll_d.AtomInfo> { .None }
+    fn global_atom_lookup(units: [u16], add: bool) -> win32_ntdll_d.U16Err { wh_v2_global_atom_lookup(units, add) }
+    fn global_atom_delete(atom: u16) -> u16 { wh_v2_global_atom_delete(atom) }
+    fn global_atom_info(atom: u16) -> Option<win32_ntdll_d.AtomInfo> { wh_v2_global_atom_info(atom) }
 
     fn has_loader() -> bool { wh_mod_count() > 0u64 || !wh_ldr_walk().is_empty() }
     fn loader_is_module_live(base: u64) -> bool {
@@ -260,7 +266,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     fn loader_module_from_address(addr: u64) -> Option<u64> {
         if wh_mod_by_addr(addr) is .Some((b, _, _)) { .Some(b) } else { .None }
     }
-    fn loader_datafile_mapping(_h: u64) -> Option<win32_ntdll_d.DatafileMapping> { .None }
+    fn loader_datafile_mapping(h: u64) -> Option<win32_ntdll_d.DatafileMapping> { wh_v2_loader_datafile_mapping(h) }
     fn loader_loaded_module_entries() -> Vec<win32_ntdll_d.LoadedModuleEntry> {
         let rows = wh_ldr_walk()
         let out: Vec<win32_ntdll_d.LoadedModuleEntry> = Vec.with_capacity(rows.len())
@@ -335,7 +341,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     fn loader_alternate_path(_p: str) -> Option<win32_ntdll_d.AlternatePath> { .None }
     fn loader_matching_satellite(_s: u64, _a: u64, _l: str) -> bool { false }
     fn loader_release_pin(_p: u64) {}
-    fn resource_language_order(_l: u32) -> Option<Vec<u16>> { .None }
+    fn resource_language_order(_l: u32) -> Option<Vec<u16>> { .Some(wh_v2_ui_languages(WH_SLOT_NTDLL_D)) }
     fn lookup_function_entry_no_callbacks(pc: u64) -> Option<win32_ntdll_d.RuntimeFunctionHit> {
         let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
         defer wh_scratch_free(sc)
@@ -392,7 +398,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
     }
 
     fn vm_check_process_handle(h: u64) -> i32 {
-        if h == WH_CURRENT_PROC { WH_ST_SUCCESS } else { WH_ST_INVALID_HANDLE }
+        if wh_v2_is_self_process(h) { WH_ST_SUCCESS } else { WH_ST_INVALID_HANDLE }
     }
     fn vm_registered_mapped_view_base(_addr: u64) -> Option<u64> { .None }
     fn section_file_disk_len(file_h: u64) -> win32_ntdll_d.U64Status {
@@ -427,7 +433,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let le = win32_rt_base.tls_get_last_error()
         if h != 0u64 { .Ok { handle: h, last_error: le } } else { .Err(if le != 0u32 { le } else { WH_ERR_INVALID_PARAMETER }) }
     }
-    fn section_mapping_total_size(_s: u64) -> Option<u64> { .None }
+    fn section_mapping_total_size(s: u64) -> Option<u64> {
+        if wh_v2_query_section_info(s) is .Some(info) { .Some(info.size) } else { .None }
+    }
     fn section_map_view3(
         sec_h: u64, proc_h: u64, base: u64, offset: u64, bytes: u64,
         alloc_type: u32, protect: u32, params_va: u64, count: u32,
@@ -533,8 +541,12 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         defer { let _ = wh_reg_close(ph) }
         wh_reg_delete_key(ph, leaf, 0u32)
     }
-    fn reg_rename_key(_key: u64, _new_name: str) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn reg_set_write_time(_key: u64, _ticks: u64) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn reg_rename_key(key: u64, new_name: str) -> u32 { wh_v2_reg_rename_key(key, .None, new_name) }
+    fn reg_set_write_time(key: u64, ticks: u64) -> u32 {
+        if wh_reg_query_info(key) is .Err(e) { return e }
+        wh_v2_sh_set_u64(WH_SHK_REG_WTIME, key, ticks)
+        0u32
+    }
     fn reg_native_watch(
         key: u64, has_other: bool, _oh: u64, _ob: bool, subtree: bool, filter: u32, event_h: u64, sync: bool,
     ) -> u32 {
@@ -583,9 +595,9 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         if ok { 0u32 } else { err }
     }
     fn token_create_restricted(
-        _t: u64, _f: u32, _d: u32, _g: u64, _dl: u32, _p: u64, _r: u32, _l: u64,
+        t: u64, f: u32, d: u32, g: u64, dl: u32, p: u64, r: u32, l: u64,
     ) -> win32_ntdll_d.HandleErr {
-        .Err(WH_ERR_NOT_SUPPORTED)
+        wh_v2_token_create_restricted(t, f, d, g, dl, p, r, l)
     }
     fn token_impersonate_anonymous(thread_h: u64) -> u32 {
         let a: [u64; 1] = [thread_h]
@@ -607,7 +619,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_D, "advapi32.dll", "DuplicateTokenEx", a, WH_ERR_NOT_SUPPORTED)
         if ok { .Ok { handle: port_guest_mem.GuestMemSys.rd_u64(sc.0), last_error: 0u32 } } else { .Err(err) }
     }
-    fn token_compare(_f: u64, _s: u64) -> win32_ntdll_d.BoolErr { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn token_compare(f: u64, s: u64) -> win32_ntdll_d.BoolErr { wh_v2_token_compare(f, s) }
     fn token_privilege_check(tok: u64, privilege: u32) -> win32_ntdll_d.BoolErr {
         let .Some(sc) = wh_scratch_alloc(32u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
@@ -623,8 +635,8 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let a: [u64; 1] = [sd_va]
         (wh_call_ext_safe(WH_SLOT_NTDLL_D, "advapi32.dll", "IsValidSecurityDescriptor", a) ?? 0u64) != 0u64
     }
-    fn sec_read_validate(_s: u64, _i: u32) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn sec_user_object_access(_i: u32, _w: bool) -> u32 { WH_ERR_NOT_SUPPORTED }
+    fn sec_read_validate(s: u64, i: u32) -> u32 { wh_v2_sec_read_validate(s, i) }
+    fn sec_user_object_access(i: u32, w: bool) -> u32 { wh_v2_sec_user_object_access(i, w) }
     fn sec_reg_get_key_security(h: u64, info: u32, sd_va: u64, cap: u32) -> win32_ntdll_d.SecGetRes {
         wh_nd_sec_get("RegGetKeySecurity", h, info, sd_va, cap, true)
     }
@@ -679,7 +691,7 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let a: [u64; 2] = [h, code.to_u64()]
         (wh_call_fwd(port_wave_abi.WAVE_OP_PROCESS_OP, 2u64, a) ?? 0u64) != 0u64
     }
-    fn proc_nt_device_to_win32(_nt: str) -> Option<str> { .None }
+    fn proc_nt_device_to_win32(nt: str) -> Option<str> { wh_v2_nt_device_to_win32(nt) }
     fn proc_path_absolute(p: str) -> str { wh_full_path_w(p) ?? p.clone() }
     fn proc_path_cwd() -> str {
         let (rc, s) = wh_call_str_out(port_wave_abi.WAVE_OP_VFS_GET_SET_CWD, 4u64, 0u64, .None)
@@ -712,8 +724,8 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
         .Ok(win32_ntdll_d.PeFileProbe { file_size, dos: move dos, nt_hdr: move nt_hdr })
     }
-    fn proc_spawn_native_child(_req: win32_ntdll_d.ChildSpawnReq) -> win32_ntdll_d.ChildSpawnRes {
-        .Err(WH_ST_NOT_SUPPORTED)
+    fn proc_spawn_native_child(req: win32_ntdll_d.ChildSpawnReq) -> win32_ntdll_d.ChildSpawnRes {
+        wh_v2_spawn_native_child(req)
     }
 
     fn file_info(h: u64) -> Option<win32_ntdll_d.FileHandleInfo> {
@@ -735,8 +747,12 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         }
         .Some(win32_ntdll_d.FileHandleInfo { kind, access: 0u32, flags: 0u32, win_path: wp, has_host_path: !wp.is_empty() })
     }
-    fn file_stat_dev_ino(_h: u64) -> Option<win32_ntdll_d.DevIno> { .None }
-    fn file_complete_native_io(_fh: u64, _eh: u64, _io: u64, _c: u64, _s: u32, _i: u64, _sy: bool) {}
+    fn file_stat_dev_ino(h: u64) -> Option<win32_ntdll_d.DevIno> {
+        if wh_v2_file_bhfi(h) is .Some((_, _, vol, ino)) { .Some(win32_ntdll_d.DevIno { dev: vol, ino }) } else { .None }
+    }
+    fn file_complete_native_io(fh: u64, eh: u64, io: u64, c: u64, s: u32, i: u64, sy: bool) {
+        wh_v2_complete_native_file_io(fh, eh, io, c, s, i, sy)
+    }
     fn pipe_create_w(
         win_path: str, open_mode: u32, pipe_mode: u32, max_inst: u32,
         out_quota: u32, in_quota: u32, timeout_ms: u32, inherit: bool,
@@ -759,8 +775,8 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
             .Err(wh_last_err_or(WH_ERR_INVALID_PARAMETER))
         }
     }
-    fn mailslot_create_w(_p: str, _m: u32, _t: u32, _i: bool) -> win32_ntdll_d.HandleErr {
-        .Err(WH_ERR_NOT_SUPPORTED)
+    fn mailslot_create_w(p: str, m: u32, t: u32, i: bool) -> win32_ntdll_d.HandleErr {
+        wh_v2_mailslot_create_w(p, m, t, i)
     }
     fn pipe_get_info_flags(h: u64) -> win32_ntdll_d.U32Err {
         let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
@@ -820,8 +836,8 @@ priv layer WaveNtdllDHost: win32_ntdll_d.NtdllDHost needs {
         let got = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
         if ok { .Done(got) } else if err == WH_ERR_MORE_DATA { .MoreData(got) } else if err == 997u32 { .Pending } else { .Err(err) }
     }
-    fn pipe_get_u32_attr(_h: u64, _k: u32) -> win32_ntdll_d.U32Err { .Err(WH_ERR_NOT_SUPPORTED) }
-    fn pipe_get_client_computer_name(_h: u64) -> win32_ntdll_d.WideErr { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn pipe_get_u32_attr(h: u64, k: u32) -> win32_ntdll_d.U32Err { wh_v2_pipe_u32_attr(h, k) }
+    fn pipe_get_client_computer_name(h: u64) -> win32_ntdll_d.WideErr { wh_v2_pipe_client_computer_name(h) }
     fn pipe_wait_w(win_path: str, timeout_ms: u32) -> u32 {
         let enc = win32_rt_base.utf8_to_utf16le_z(win_path)
         let .Some(sc) = wh_scratch_alloc(enc.len()) else { return WH_ERR_NOT_ENOUGH_MEMORY }

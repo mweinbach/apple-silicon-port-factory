@@ -96,13 +96,18 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
             .Err(code) => fail .Win32 { code }
         }
     }
-    fn reg_rename_key(_h: u64, _s: Option<str>, _nn: str) -> u32 fails { win32_advapi32_a.HostError } {
-        fail .Win32 { code: WH_ERR_NOT_SUPPORTED }
+    fn reg_rename_key(h: u64, s: Option<str>, nn: str) -> u32 fails { win32_advapi32_a.HostError } {
+        let code = wh_v2_reg_rename_key(h, s, nn)
+        if code == 0u32 { 0u32 } else { fail .Win32 { code } }
     }
-    // `win32_registry` has no predef-key override table; overrides remain in `Advapi32AState`.
-    fn reg_note_override(_r: u64) {}
+    fn reg_note_override(r: u64) { let _ = wh_v2_sh_bump_u64(WH_SHK_REG_OVERRIDE, r) }
 
-    fn has_privilege(_luid: u32) -> bool fails { win32_advapi32_a.HostError } { fail .Unavailable }
+    fn has_privilege(luid: u32) -> bool fails { win32_advapi32_a.HostError } {
+        match wh_v2_has_privilege(luid) {
+            .Some(v) => v
+            .None => fail .Unavailable
+        }
+    }
     fn token_check_query(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
         let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, 0u16, token, 0u64, 0u64, 0u64)
         if rc != port_wave_abi.WAVE_HOST_OK { fail .Unavailable }
@@ -180,7 +185,7 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         let (rc, r0) = wh_call_guest(addr, a)
         if rc == port_wave_abi.WAVE_HOST_OK { .Some(r0) } else { .None }
     }
-    fn queue_apc(_tid: u32, _cb: u64, _arg: u64) -> bool { false }
+    fn queue_apc(tid: u32, cb: u64, arg: u64) -> bool { wh_v2_queue_apc_tid(WH_SLOT_ADVAPI32_A, tid, cb, arg) }
     fn spawn_guest_thread(entry: u64, args: [u64]) -> u64 fails { win32_advapi32_a.HostError } {
         if args.len() > 1u64 { fail .Win32 { code: WH_ERR_NOT_SUPPORTED } }
         let param = if args.len() == 1u64 { args[0] } else { 0u64 }
@@ -260,7 +265,7 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_CLOCK_TIMEZONE, 0u64, a) else { return .None }
         if wh_u32(r0) == 0xFFFF_FFFFu32 { .None } else { .Some(wh_read_raw_vec(sc.0, 172u64)) }
     }
-    fn ui_languages() -> Vec<u16> { [] }
+    fn ui_languages() -> Vec<u16> { wh_v2_ui_languages(WH_SLOT_ADVAPI32_A) }
     fn should_forward_low_resources(_s: str) -> bool { false }
 
     fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { win32_advapi32_a.HostError } {
@@ -336,10 +341,13 @@ priv fn wh_ab_list_desc_rec(
     }
 }
 
-priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
+priv layer WaveAdvapi32BHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_advapi32_b.Advapi32BHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn heap_alloc(bytes: u64, zero: bool) -> u64 { wh_heap_alloc(bytes, zero) ?? 0u64 }
     fn heap_free(ptr: u64) -> bool { wh_heap_free(ptr) }
     fn heap_size(ptr: u64) -> Option<u64> { wh_heap_size(ptr) }
@@ -366,11 +374,11 @@ priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
     fn thread_id_from_handle(handle: u64) -> u32 { wh_thread_tid(WH_SLOT_ADVAPI32_B, handle) }
     fn event_object_id(handle: u64) -> Option<u64> { wh_event_oid(handle) }
     fn signal_event(handle: u64) -> bool { wh_event_set(handle) }
-    fn file_query_meta(_p: str, _w: bool) -> win32_advapi32_b.FileMeta fails { win32_advapi32_b.HostWin32Error } {
-        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    fn file_query_meta(p: str, w: bool) -> win32_advapi32_b.FileMeta fails { win32_advapi32_b.HostWin32Error } {
+        wh_v2_file_query_meta(p, w)?
     }
-    fn file_query_by_handle(_h: u64) -> win32_advapi32_b.FileHandleMeta fails { win32_advapi32_b.HostWin32Error } {
-        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    fn file_query_by_handle(h: u64) -> win32_advapi32_b.FileHandleMeta fails { win32_advapi32_b.HostWin32Error } {
+        wh_v2_file_query_by_handle(h)?
     }
     fn file_parent_is_dir(path: str) -> bool fails { win32_advapi32_b.HostWin32Error } {
         let .Some((parent, _)) = wh_split_last_byte(path, 92u8) else { return false }
@@ -384,8 +392,8 @@ priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
             .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
         }
     }
-    fn file_encryption_info(_p: str) -> win32_advapi32_b.FileEncryptInfo fails { win32_advapi32_b.HostWin32Error } {
-        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    fn file_encryption_info(p: str) -> win32_advapi32_b.FileEncryptInfo fails { win32_advapi32_b.HostWin32Error } {
+        wh_v2_file_encryption_info(p)?
     }
     fn reg_resolve_key(handle: u64, access: u32) -> str fails { win32_advapi32_b.HostWin32Error } {
         let vr = wh_reg_validate(handle, access)
@@ -452,8 +460,8 @@ priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
         move out
     }
     fn reg_notify_security_change(_p: str) {}
-    fn service_resolve_handle(_h: u64) -> Option<win32_advapi32_b.ServiceMeta> { .None }
-    fn service_exists_by_name(_n: str) -> bool { false }
+    fn service_resolve_handle(h: u64) -> Option<win32_advapi32_b.ServiceMeta> { wh_v2_svc_resolve_handle(sh, h) }
+    fn service_exists_by_name(n: str) -> bool { wh_v2_svc_exists_by_name(sh, n) }
     fn kernel_object_meta(handle: u64) -> Option<win32_advapi32_b.KernelObjMeta> {
         let .Some(oid) = wh_event_oid(handle) else { return .None }
         .Some(win32_advapi32_b.KernelObjMeta { object_id: oid, is_token: false, access: 0x001F_0003u32 })
@@ -482,11 +490,10 @@ priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
             .None => fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
         }
     }
-    // `WAVE_OP_BCRYPT_CIPHER_OP` (`0x0F04`) has no AAD/tag wire payload.
-    fn aes_gcm_seal(_k: [u8], _n: [u8], _a: [u8], _p: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
-        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    fn aes_gcm_seal(k: [u8], n: [u8], a: [u8], p: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        wh_v2_aes_gcm_seal(k, n, a, p)?
     }
-    fn aes_gcm_open(_k: [u8], _n: [u8], _a: [u8], _c: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
-        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    fn aes_gcm_open(k: [u8], n: [u8], a: [u8], c: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        wh_v2_aes_gcm_open(k, n, a, c)?
     }
 }

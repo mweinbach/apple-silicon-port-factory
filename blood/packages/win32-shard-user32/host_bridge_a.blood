@@ -352,7 +352,7 @@ priv layer WaveUser32CoreHost(
     fn now_ms() -> u64 { wb_now_ms() ?? 0u64 }
     fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool { wb_probe(va, bytes, write, false) }
     fn heap_alloc_size(va: u64) -> Option<u64> { wb_heap_size(va) }
-    fn is_console_subsystem() -> bool { false }
+    fn is_console_subsystem() -> bool { wb_nz(wb_fwd0(port_wave_abi.WAVE_OP_CONSOLE_STDIO, 11u64)) }
     fn is_valid_callback(fn_va: u64) -> bool { wb_is_valid_callback(fn_va) }
     fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
     fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
@@ -424,10 +424,10 @@ priv layer WaveUser32CoreHost(
         })
     }
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
-    fn message_only_windows() -> Vec<u64> { [] }
-    fn children_of(_hwnd: u64) -> Vec<u64> { [] }
-    fn descendants_of(_hwnd: u64) -> Vec<u64> { [] }
-    fn enabled_popup_of(_hwnd: u64) -> u64 { 0u64 }
+    fn message_only_windows() -> Vec<u64> { wb_v2_children_of(WB_HWND_MESSAGE) }
+    fn children_of(hwnd: u64) -> Vec<u64> { wb_v2_children_of(hwnd) }
+    fn descendants_of(hwnd: u64) -> Vec<u64> { wb_v2_descendants_of(hwnd) }
+    fn enabled_popup_of(hwnd: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, hwnd, 6u64) ?? 0u64 }
     fn active_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 16u64) ?? 0u64 }
     fn foreground_window() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64) ?? 0u64 }
     fn class_info(_hwnd: u64) -> Option<win32_user32_core.HostClassInfo> { .None }
@@ -480,7 +480,9 @@ priv layer WaveUser32CoreHost(
         let a: [u64; 7] = [hwnd, 0u64, wb_i32(outer.left), wb_i32(outer.top), wb_i32(outer.right - outer.left), wb_i32(outer.bottom - outer.top), 0x0014u64]
         wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a))
     }
-    fn update_window_placement_fields(_hwnd: u64, _normal: Option<win32_user32_core.U32Rect>, _min_pos: Option<win32_user32_core.U32Point>, _restore_max: Option<bool>) -> bool { false }
+    fn update_window_placement_fields(hwnd: u64, normal: Option<win32_user32_core.U32Rect>, min_pos: Option<win32_user32_core.U32Point>, restore_max: Option<bool>) -> bool {
+        wb_v2_update_placement(hwnd, normal, min_pos, restore_max)
+    }
     fn acquire_window_dc(hwnd: u64, _clip: u64, _flags: u32) -> u64 {
         wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64
     }
@@ -498,7 +500,7 @@ priv layer WaveUser32CoreHost(
     }
     fn mk_key_state() -> u64 { wb_mk_key_state() }
     fn caret_blink_time() -> u32 { wb_lo32(wb_call0(sh, "user32.dll", "GetCaretBlinkTime") ?? 530u64) }
-    fn double_click_time() -> u32 { 500u32 }
+    fn double_click_time() -> u32 { wb_v2_double_click_time(sh) }
     fn spi_get_u32(action: u32) -> u32 {
         let .Some(sc) = wb_scratch_alloc(16u64) else { return 0u32 }
         defer wb_scratch_free(sc)
@@ -520,7 +522,7 @@ priv layer WaveUser32CoreHost(
     fn single_surface_mode() -> bool { false }
     fn single_surface_top_level_rect(_style: u32) -> Option<win32_user32_core.U32Rect> { .None }
     fn titlebar_height_pt() -> f64 { 28.0 }
-    fn display_scale() -> f64 { 1.0 }
+    fn display_scale() -> f64 { wb_system_dpi(sh).to_f64() / 96.0 }
     fn system_dpi() -> u32 {
         let d = wb_lo32(wb_call0(sh, "win32u.dll", "NtUserGetDpiForCurrentProcess") ?? 96u64)
         if d == 0u32 { 96u32 } else { d }
@@ -547,9 +549,9 @@ priv layer WaveUser32CoreHost(
         win32_user32_core.U32Rect { left: 0i32, top: 0i32, right: 1280i32, bottom: 720i32 }
     }
     fn desktop_has_windows(_hdesk: u64) -> i32 { -6i32 }
-    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { true }
+    fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_v2_same_desktop(sh, tid_a, tid_b) }
     fn thread_desktop(tid: u32) -> u64 { wb_call1(sh, "user32.dll", "GetThreadDesktop", tid.to_u64()) ?? 0u64 }
-    fn window_logon_id(_tid: u32) -> u64 { 0u64 }
+    fn window_logon_id(_tid: u32) -> u64 { wb_v2_window_logon_id() }
     fn clip_cursor_rect(r: win32_user32_core.U32Rect) -> bool {
         let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
         defer wb_scratch_free(sc)
@@ -567,14 +569,14 @@ priv layer WaveUser32CoreHost(
     fn external_queue_is_hung(_tid: u32) -> bool { false }
     fn any_gui_thread_attached() -> bool { false }
     fn is_process_handle_current(hproc: u64) -> bool { wb_is_self_process(sh, hproc) }
-    fn child_process_state(_hproc: u64) -> i32 { 0i32 }
+    fn child_process_state(hproc: u64) -> i32 { wb_v2_child_process_state(sh, hproc) }
     fn wait_for_idle_event(timeout_ms: u32) -> u32 {
         if timeout_ms > 0u32 {
             let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, std.num.min(timeout_ms, 10u32).to_u64())
         }
         258u32
     }
-    fn wait_message_once(_timeout_ms: u32) -> bool { false }
+    fn wait_message_once(timeout_ms: u32) -> bool { wb_v2_wait_message_once(timeout_ms) }
     fn msg_wait_for_multiple_objects_ex(count: u32, handles_va: u64, timeout_ms: u32, mask: u32, flags: u32) -> u32 {
         let a: [u64; 5] = [count.to_u64(), handles_va, timeout_ms.to_u64(), mask.to_u64(), flags.to_u64()]
         wb_lo32(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, a) ?? WB_WAIT_FAILED.to_u64())
@@ -616,7 +618,7 @@ priv layer WaveUser32CoreHost(
     // GDI & caret bridge (20)
     fn gdi_get_object_type(hdc: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", hdc) ?? 0u64) }
     fn gdi_dc_window_handle(hdc: u64) -> u64 { wb_call1(sh, "user32.dll", "WindowFromDC", hdc) ?? 0u64 }
-    fn gdi_dc_is_outer(_hdc: u64) -> bool { false }
+    fn gdi_dc_is_outer(hdc: u64) -> bool { wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, hdc).is_some() }
     fn gdi_dc_is_memory_bitmap(hdc: u64) -> bool {
         wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", hdc) ?? 0u64) == 10u32
     }
@@ -648,7 +650,12 @@ priv layer WaveUser32CoreHost(
         for r in rects { v.push(WbRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }) }
         wb_gdi_replace_rgn(sh, hrgn, v.view_of()) != 0i32
     }
-    fn gdi_get_dc_visible_rects(_hdc: u64, _scroll_children: bool) -> Option<Vec<win32_user32_core.U32Rect>> { .None }
+    fn gdi_get_dc_visible_rects(hdc: u64, _scroll_children: bool) -> Option<Vec<win32_user32_core.U32Rect>> {
+        let rs = wb_v2_get_dc_clip_rects(hdc)?
+        let out: Vec<win32_user32_core.U32Rect> = Vec.with_capacity(rs.len())
+        for r in rs { out.push(wb_u32_rect(r)) }
+        .Some(move out)
+    }
     fn gdi_bit_blt_scroll(hdc: u64, dest: win32_user32_core.U32Rect, src_x: i32, src_y: i32, _clip_rects: [win32_user32_core.U32Rect]) -> bool {
         let a: [u64; 9] = [hdc, wb_i32(dest.left), wb_i32(dest.top), wb_i32(dest.right - dest.left), wb_i32(dest.bottom - dest.top), hdc, wb_i32(src_x), wb_i32(src_y), 0x00CC_0020u64]
         wb_nz(wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 0u64, a))
@@ -670,7 +677,7 @@ priv layer WaveUser32CoreHost(
         if !wb_nz(wb_call3(sh, "gdi32.dll", "DPtoLP", hdc, sc.0, 1u64)) { return .Some(pt) }
         .Some(win32_user32_core.U32Point { x: port_guest_mem.GuestMemSys.rd_u32(sc.0).cast_signed(), y: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed() })
     }
-    fn window_pending_update_rects(_hwnd: u64) -> Vec<win32_user32_core.U32Rect> { [] }
+    fn window_pending_update_rects(hwnd: u64) -> Vec<win32_user32_core.U32Rect> { wb_v2_pending_update_rects(sh, hwnd) }
     fn window_invalidate_rects(hwnd: u64, rects: [win32_user32_core.U32Rect], erase: bool, _children: bool) -> bool {
         if rects.is_empty() { return wb_nz(wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, hwnd, 0u64, wb_b(erase))) }
         let .Some(sc) = wb_scratch_alloc(16u64) else { return false }
@@ -682,7 +689,7 @@ priv layer WaveUser32CoreHost(
         }
         ok
     }
-    fn caret_info(_tid: u32) -> Option<win32_user32_core.HostCaretInfo> { .None }
+    fn caret_info(tid: u32) -> Option<win32_user32_core.HostCaretInfo> { wb_v2_caret_info(sh, tid) }
     fn caret_paint(_hwnd: u64, _hide: bool) {}
     fn caret_set_pos(x: i32, y: i32) -> bool { wb_nz(wb_call2(sh, "user32.dll", "SetCaretPos", wb_i32(x), wb_i32(y))) }
 
@@ -707,8 +714,14 @@ priv layer WaveUser32CoreHost(
     fn system_parameters_info_w(action: u32, uparam: u32, pv_va: u64, winini: u32) -> bool {
         wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, action.to_u64(), uparam.to_u64(), pv_va, winini.to_u64()))
     }
-    fn nt_user_set_display_config(_num_paths: u32, _paths_va: u64, _flags: u32, _token_va: u64, _broker: u64) -> u32 { 0xC000_00BBu32 }
-    fn nt_user_query_display_config(_flags: u32, _num_paths_va: u64, _paths_va: u64, _topo_va: u64, _token_va: u64) -> u32 { 0xC000_00BBu32 }
+    fn nt_user_set_display_config(num_paths: u32, paths_va: u64, flags: u32, token_va: u64, broker: u64) -> u32 {
+        let a: [u64; 5] = [num_paths.to_u64(), paths_va, flags.to_u64(), token_va, broker]
+        wb_lo32(wb_v2_peer_xshard(0x26u64, "win32u.dll", "NtUserSetDisplayConfig", false, a) ?? 0xC000_00BBu64)
+    }
+    fn nt_user_query_display_config(flags: u32, num_paths_va: u64, paths_va: u64, topo_va: u64, token_va: u64) -> u32 {
+        let a: [u64; 5] = [flags.to_u64(), num_paths_va, paths_va, topo_va, token_va]
+        wb_lo32(wb_v2_peer_xshard(0x26u64, "win32u.dll", "NtUserQueryDisplayConfig", false, a) ?? 0xC000_00BBu64)
+    }
     fn nt_user_functionalize_display_config(flags: u32, num_paths_va: u64, paths_va: u64, token_va: u64, broker: u64, topo_va: u64) -> u32 {
         let a: [u64; 6] = [flags.to_u64(), num_paths_va, paths_va, token_va, broker, topo_va]
         wb_lo32(wb_call(sh, "win32u.dll", "NtUserFunctionalizeDisplayConfig", a) ?? 0xC000_00BBu64)

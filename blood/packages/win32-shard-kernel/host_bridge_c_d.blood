@@ -110,7 +110,7 @@ priv layer WaveKernel32CHost(
         }
     }
 
-    fn sdb_has_perm_layer(_path: str) -> bool { false }
+    fn sdb_has_perm_layer(path: str) -> bool { wb_v2_sdb_has_perm_layer(path) }
 
     fn has_custom_sdb_exclusion(dos_path: str) -> bool {
         provide { WaveKernel32DHost(sh.share()) } {
@@ -133,10 +133,10 @@ priv layer WaveKernel32CHost(
         wb_reg_set_sz_units(hive, subkey, value_name, units.view_of())
     }
 
-    fn bump_nls_cache_update_count() {}
-    fn console_vdm_dirs_get() -> Option<Vec<u8>> { .None }
-    fn console_vdm_dirs_set(_data: [u8]) -> u32 { WB_ERR_INVALID_PARAMETER }
-    fn console_vdm_dirs_clear_if_attached() {}
+    fn bump_nls_cache_update_count() { wb_v2_nls_cache_bump() }
+    fn console_vdm_dirs_get() -> Option<Vec<u8>> { wb_v2_vdm_dirs_get(sh) }
+    fn console_vdm_dirs_set(data: [u8]) -> u32 { wb_v2_vdm_dirs_set(sh, data) }
+    fn console_vdm_dirs_clear_if_attached() { wb_v2_vdm_dirs_clear(sh) }
 
     fn default_locale(user: bool) -> u32 {
         let .Some(sc) = wb_alloc_scratch(16u64) else { return 0x0409u32 }
@@ -245,43 +245,43 @@ priv layer WaveKernel32CHost(
         if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_NOT_SUPPORTED)) } else { .Ok(()) }
     }
 
-    // No `libicucore` opcodes exist in the frozen 184-opcode `WaveHost` v2 spec.
-    fn icu_available() -> bool { false }
-    fn icu_char_category(_cp: u32) -> Option<i8> { .None }
-    fn icu_char_info(_unit: u16) -> Option<win32_kernel32_c.IcuCharInfo> { .None }
-    fn icu_char_name(_cp: u32) -> Option<str> { .None }
-    fn icu_nfd_decompose_unit(_unit: u16) -> Option<Vec<u16>> { .None }
-    fn icu_compose_pair(_a: u16, _b: u16) -> Option<i32> { .None }
-    fn icu_case_fold(_icu_locale: str, _src: [u16]) -> Option<Vec<u16>> { .None }
-    fn icu_strip_diacritics(_icu_locale: str, _src: [u16], _linguistic_only: bool) -> Option<Vec<u16>> { .None }
-    fn icu_transliterate(_id: str, _src: [u16]) -> Option<Vec<u16>> { .None }
-    fn icu_collator_version() -> Option<u32> { .None }
-    fn icu_collator_has_actual_keyword(_icu_id: str) -> bool { false }
-    fn icu_strcoll(_icu_locale: str, _lhs: [u16], _rhs: [u16], _flags: u32) -> Option<i32> { .None }
-    fn icu_search(_icu_locale: str, _needle: [u16], _haystack: [u16], _flags: u32, _reverse: bool, _overlap: bool) -> Option<Vec<(i32, i32)>> { .None }
-    fn icu_locale_for_lcid(_lcid: u32) -> Option<str> { .None }
-    fn icu_to_language_tag(_icu_id: str) -> Option<str> { .None }
-    fn icu_for_language_tag(_tag: str) -> Option<(str, u32)> { .None }
-    fn icu_available_locales() -> Vec<(str, str)> { [] }
-    fn icu_locale_parts(_icu_id: str) -> Option<(str, str, str)> { .None }
-    fn icu_display_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
-    fn icu_display_language(_icu_id: str, _in_locale: str) -> Option<str> { .None }
-    fn icu_display_country(_icu_id: str, _in_locale: str) -> Option<str> { .None }
-    fn icu_iso3_language(_icu_id: str) -> Option<str> { .None }
-    fn icu_iso3_country(_icu_id: str) -> Option<str> { .None }
-    fn icu_measurement_is_us(_icu_id: str) -> Option<bool> { .None }
-    fn icu_is_rtl(_icu_id: str) -> Option<bool> { .None }
-    fn icu_num_symbol(_icu_id: str, _style: i32, _sym: i32) -> Option<str> { .None }
-    fn icu_num_attr(_icu_id: str, _style: i32, _attr: i32) -> Option<i32> { .None }
-    fn icu_num_pattern(_icu_id: str, _style: i32) -> Option<str> { .None }
-    fn icu_date_pattern(_date_icu_id: str, _tstyle: i32, _dstyle: i32) -> Option<str> { .None }
-    fn icu_best_date_pattern(_date_icu_id: str, _skeleton: str) -> Option<str> { .None }
-    fn icu_date_symbol(_date_icu_id: str, _sym_type: i32, _idx: i32) -> Option<str> { .None }
-    fn icu_cal_attr(_icu_id: str, _attr: i32) -> Option<i32> { .None }
-    fn icu_currency_name(_icu_id: str, _in_locale: str) -> Option<str> { .None }
-    fn icu_ucnv_max_char_size(_cp_name: str) -> Option<u32> { .None }
-    fn icu_ucnv_load_sbcs(_cp_name: str) -> Option<Vec<u16>> { .None }
-    fn icu_ucnv_to_u16_single(_cp_name: str, _bytes: [u8]) -> Option<u16> { .None }
+    // Cross-shard `icu.dll` peer calls (`0x1704`, LE-preserving, fail-closed when `wdotnet` is absent/unbridged).
+    fn icu_available() -> bool { wb_icu_is_live(WB_GSLOT_KERNEL32_C) }
+    fn icu_char_category(cp: u32) -> Option<i8> { wb_icu_char_category(WB_GSLOT_KERNEL32_C, cp) }
+    fn icu_char_info(unit: u16) -> Option<win32_kernel32_c.IcuCharInfo> { wb_icu_char_info(unit) }
+    fn icu_char_name(cp: u32) -> Option<str> { wb_icu_char_name(cp) }
+    fn icu_nfd_decompose_unit(unit: u16) -> Option<Vec<u16>> { wb_icu_nfd_decomp("unorm2_getNFDInstance", unit) }
+    fn icu_compose_pair(a: u16, b: u16) -> Option<i32> { wb_icu_compose_pair(a, b) }
+    fn icu_case_fold(icu_locale: str, src: [u16]) -> Option<Vec<u16>> { wb_icu_case_fold(icu_locale, src) }
+    fn icu_strip_diacritics(icu_locale: str, src: [u16], linguistic_only: bool) -> Option<Vec<u16>> { wb_icu_strip_diacritics(icu_locale, src, linguistic_only) }
+    fn icu_transliterate(id: str, src: [u16]) -> Option<Vec<u16>> { wb_icu_transliterate(id, src) }
+    fn icu_collator_version() -> Option<u32> { wb_icu_collator_version() }
+    fn icu_collator_has_actual_keyword(icu_id: str) -> bool { wb_icu_collator_has_kw(icu_id) }
+    fn icu_strcoll(icu_locale: str, lhs: [u16], rhs: [u16], flags: u32) -> Option<i32> { wb_icu_strcoll(icu_locale, lhs, rhs, flags) }
+    fn icu_search(icu_locale: str, needle: [u16], haystack: [u16], flags: u32, reverse: bool, overlap: bool) -> Option<Vec<(i32, i32)>> { wb_icu_search(icu_locale, needle, haystack, flags, reverse, overlap) }
+    fn icu_locale_for_lcid(lcid: u32) -> Option<str> { wb_icu_locale_for_lcid(lcid) }
+    fn icu_to_language_tag(icu_id: str) -> Option<str> { wb_icu_to_language_tag(icu_id) }
+    fn icu_for_language_tag(tag: str) -> Option<(str, u32)> { wb_icu_for_language_tag(tag) }
+    fn icu_available_locales() -> Vec<(str, str)> { wb_icu_available_locales() }
+    fn icu_locale_parts(icu_id: str) -> Option<(str, str, str)> { wb_icu_locale_parts(icu_id) }
+    fn icu_display_name(icu_id: str, in_locale: str) -> Option<str> { wb_icu_u16_out_2c("uloc_getDisplayName", icu_id, in_locale) }
+    fn icu_display_language(icu_id: str, in_locale: str) -> Option<str> { wb_icu_u16_out_2c("uloc_getDisplayLanguage", icu_id, in_locale) }
+    fn icu_display_country(icu_id: str, in_locale: str) -> Option<str> { wb_icu_u16_out_2c("uloc_getDisplayCountry", icu_id, in_locale) }
+    fn icu_iso3_language(icu_id: str) -> Option<str> { wb_icu_iso3("uloc_getISO3Language", icu_id) }
+    fn icu_iso3_country(icu_id: str) -> Option<str> { wb_icu_iso3("uloc_getISO3Country", icu_id) }
+    fn icu_measurement_is_us(icu_id: str) -> Option<bool> { wb_icu_bool_err("ulocdata_getMeasurementSystem", icu_id, 1i32) }
+    fn icu_is_rtl(icu_id: str) -> Option<bool> { wb_icu_bool_err("uloc_getCharacterOrientation", icu_id, 1i32) }
+    fn icu_num_symbol(icu_id: str, style: i32, sym: i32) -> Option<str> { wb_icu_num_str(icu_id, style, true, sym) }
+    fn icu_num_attr(icu_id: str, style: i32, attr: i32) -> Option<i32> { wb_icu_num_attr(icu_id, style, attr) }
+    fn icu_num_pattern(icu_id: str, style: i32) -> Option<str> { wb_icu_num_str(icu_id, style, false, 0i32) }
+    fn icu_date_pattern(date_icu_id: str, tstyle: i32, dstyle: i32) -> Option<str> { wb_icu_date_pattern(date_icu_id, tstyle, dstyle) }
+    fn icu_best_date_pattern(date_icu_id: str, skeleton: str) -> Option<str> { wb_icu_best_date_pattern(date_icu_id, skeleton) }
+    fn icu_date_symbol(date_icu_id: str, sym_type: i32, idx: i32) -> Option<str> { wb_icu_date_symbol(date_icu_id, sym_type, idx) }
+    fn icu_cal_attr(icu_id: str, attr: i32) -> Option<i32> { wb_icu_cal_attr(icu_id, attr) }
+    fn icu_currency_name(icu_id: str, in_locale: str) -> Option<str> { wb_icu_currency_name(icu_id, in_locale) }
+    fn icu_ucnv_max_char_size(cp_name: str) -> Option<u32> { wb_icu_ucnv_max_char_size(cp_name) }
+    fn icu_ucnv_load_sbcs(cp_name: str) -> Option<Vec<u16>> { wb_icu_ucnv_load_sbcs(cp_name) }
+    fn icu_ucnv_to_u16_single(cp_name: str, bytes: [u8]) -> Option<u16> { wb_icu_ucnv_to_u16_single(cp_name, bytes) }
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +467,7 @@ priv layer WaveKernel32DHost(
         wb_call_guest(fp, a)
     }
 
-    fn guest_caller_rip() -> Option<u64> { .None }
+    fn guest_caller_rip() -> Option<u64> { wb_v2_stack_caller_rip() }
     fn current_pid() -> u32 { wb_pid_tid().0 }
     fn current_tid() -> u32 { wb_pid_tid().1 }
     fn num_cpus() -> u32 { std.num.max(wb_sys_summary().0, 1u32) }
@@ -564,8 +564,11 @@ priv layer WaveKernel32DHost(
         if rep.r0 == 0u64 { .Err(wb_last_err_or(WB_ERR_ACCESS_DENIED)) } else { .Ok(rep.r0) }
     }
 
-    fn close_host_handle(handle: u64) -> bool { wb_close_handle(handle) }
-    fn alloc_opaque_handle(_kind: u32) -> Option<u64> { .None }
+    fn close_host_handle(handle: u64) -> bool { wb_v2_close_obj_handle(handle) }
+    fn alloc_opaque_handle(kind: u32) -> Option<u64> {
+        let h = wb_v2_alloc_obj_handle(kind.to_u64() | 0x100u64, 0u64)
+        if h == 0u64 { .None } else { .Some(h) }
+    }
 
     fn handle_device_kind(handle: u64) -> win32_kernel32_d.HandleDeviceKind {
         let saved = win32_rt_base.tls_get_last_error()
@@ -749,7 +752,7 @@ priv layer WaveKernel32DHost(
 
     fn resolve_thread_tid(handle: u64) -> Result<u32, u32> { wb_thread_id_from_handle(handle) }
     fn is_thread_handle(handle: u64) -> bool { handle == WB_CURRENT_THREAD || wb_handle_kind(handle) == 6u64 }
-    fn get_thread_description(_handle: u64) -> Result<str, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn get_thread_description(handle: u64) -> Result<str, u32> { wb_v2_get_thread_desc(handle) }
 
     fn nt_set_context_thread(handle: u64, ctx_va: u64) -> i32 {
         let a: [u64; 2] = [handle, ctx_va]
@@ -771,7 +774,7 @@ priv layer WaveKernel32DHost(
         wb_dispatch_nt("ntdll.dll", "RtlWow64EnableFsRedirection", a, WB_STATUS_NOT_IMPLEMENTED)
     }
 
-    fn rtl_wow64_enable_fs_redirection_ex(_disable: u32, _prev_va: u64) -> i32 { WB_STATUS_NOT_IMPLEMENTED }
+    fn rtl_wow64_enable_fs_redirection_ex(disable: u32, prev_va: u64) -> i32 { wb_v2_wow64_fs_redir(disable, prev_va) }
 
     fn rtl_wow64_get_process_machines(handle: u64) -> Result<(u16, u16), i32> {
         let .Some(sc) = wb_alloc_scratch(16u64) else { return .Err(WB_STATUS_NO_MEMORY) }
@@ -920,8 +923,8 @@ priv layer WaveKernel32DHost(
     fn open_job_object(_access: u32, _inherit: bool, _name: str) -> win32_kernel32_d.HandleResult {
         .Err(WB_ERR_FILE_NOT_FOUND)
     }
-    fn is_process_in_job(_pid: u32, _job: u64) -> Result<bool, u32> { .Err(WB_ERR_CALL_NOT_IMPLEMENTED) }
-    fn terminate_job_object(_job: u64, _exit_code: u32) -> Result<bool, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn is_process_in_job(pid: u32, job: u64) -> Result<bool, u32> { wb_v2_is_process_in_job(pid, job) }
+    fn terminate_job_object(job: u64, exit_code: u32) -> Result<bool, u32> { wb_v2_terminate_job(job, exit_code) }
 
     fn toolhelp_next_heap(_snapshot: u64, _first: bool) -> Result<u64, u32> { .Err(WB_ERR_INVALID_HANDLE) }
     fn is_shadow_heap_on() -> bool { false }
@@ -929,9 +932,9 @@ priv layer WaveKernel32DHost(
     fn heap_walk_checked(_heap: u64, _previous: u64) -> win32_kernel32_d.HeapBlockStep {
         win32_kernel32_d.HeapBlockStep { status: WB_STATUS_INVALID_HANDLE, address: 0u64, size: 0u64 }
     }
-    fn visit_working_set() -> Result<Vec<win32_kernel32_d.WorkingSetPage>, i32> { .Err(WB_STATUS_NOT_IMPLEMENTED) }
-    fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { .Err(WB_ERR_NOT_SUPPORTED) }
-    fn snapshot_guest_region_count() -> Option<u32> { .None }
+    fn visit_working_set() -> Result<Vec<win32_kernel32_d.WorkingSetPage>, i32> { wb_v2_visit_working_set() }
+    fn trim_guest_private_pages(_target_bytes: u64) -> Result<(), u32> { wb_v2_trim_working_set() }
+    fn snapshot_guest_region_count() -> Option<u32> { wb_v2_region_count() }
 
     fn get_token_dword(token: u64, class: u32) -> Result<u32, u32> {
         let .Some(sc) = wb_alloc_scratch(32u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
@@ -1108,7 +1111,9 @@ priv layer WaveKernel32DHost(
     }
 
     fn configured_drives_mask() -> u32 { wb_configured_drives_mask() }
-    fn is_protected_alias_target(_dos_path: str) -> Result<bool, u32> { .Err(WB_ERR_PATH_NOT_FOUND) }
+    fn is_protected_alias_target(dos_path: str) -> Result<bool, u32> {
+        .Ok(wb_v2_is_protected_path(dos_path))
+    }
     fn has_configured_mount_under(_upper_prefix: str) -> bool { false }
 
     fn check_mount_dir_empty(dos_path: str) -> win32_kernel32_d.MountDirStatus {
@@ -1217,8 +1222,8 @@ priv layer WaveKernel32DHost(
         .Ok(win32_kernel32_d.GuestFileMeta { is_file: !is_dir, is_dir, size: (hi << 32u64) | lo })
     }
 
-    fn open_file_by_id(_h: u64, _id: u64, _ac: u32, _sh: u32, _in: bool, _fl: u32) -> win32_kernel32_d.OpenFileResult {
-        .Err(WB_ERR_INVALID_HANDLE)
+    fn open_file_by_id(h: u64, id: u64, ac: u32, sh_mode: u32, inh: bool, fl: u32) -> win32_kernel32_d.OpenFileResult {
+        wb_v2_open_file_by_id(h, id, ac, sh_mode, inh, fl)
     }
     fn find_file_link_names(_win_path: str) -> win32_kernel32_d.LinkListResult { .Err(WB_ERR_NOT_SUPPORTED) }
 

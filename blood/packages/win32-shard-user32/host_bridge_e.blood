@@ -330,8 +330,8 @@ priv layer WaveUxthemeExtHost(
         wb_gdi_create_rgn_from_rects(sh, wb_ux_to_wb_rect(bounds), rs.view_of())
     }
     fn gdi_create_rgn_from_contours(
-        _bounds: win32_uxtheme_ext.Rect, _contours: Vec<Vec<win32_uxtheme_ext.Point>>,
-    ) -> u64 { 0u64 }
+        bounds: win32_uxtheme_ext.Rect, contours: Vec<Vec<win32_uxtheme_ext.Point>>,
+    ) -> u64 { wb_v2_create_rgn_from_contours(sh, bounds, contours.view_of()) }
     fn gdi_get_clip_rgn(dc: u64, hrgn: u64) -> i32 {
         wb_lo32_i(wb_call2(sh, "gdi32.dll", "GetClipRgn", dc, hrgn) ?? wb_i32(-1i32))
     }
@@ -536,7 +536,7 @@ priv layer WaveUxthemeExtHost(
         wb_ux_rect(wb_rd_rect(sc.0))
     }
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
-    fn window_children(_hwnd: u64) -> Vec<u64> { [] }
+    fn window_children(hwnd: u64) -> Vec<u64> { wb_v2_children_of(hwnd) }
     fn get_menu(hwnd: u64) -> u64 { wb_call1(sh, "user32.dll", "GetMenu", hwnd) ?? 0u64 }
     fn existing_system_menu(hwnd: u64) -> u64 { wb_call2(sh, "user32.dll", "GetSystemMenu", hwnd, 0u64) ?? 0u64 }
     fn invalidate_frame(hwnd: u64) {
@@ -647,7 +647,7 @@ priv layer WaveUxthemeExtHost(
     fn destroy_window(hwnd: u64) {
         if hwnd != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd) }
     }
-    fn theme_hooks_active() -> bool { false }
+    fn theme_hooks_active() -> bool { wb_v2_theme_hooks_active(sh) }
     fn install_theme_hooks() -> i32 { 0i32 }
     fn unregister_user_api_hook() {
         let _ = wb_call0(sh, "user32.dll", "UnregisterUserApiHook")
@@ -768,7 +768,7 @@ priv layer WaveImm32ExtHost(
     }
     fn current_exe_leaf() -> Option<str> { .Some(wb_path_basename(wb_module_path(0u64)?)) }
     fn is_winlogon_thread() -> bool { false }
-    fn is_local_system() -> bool { false }
+    fn is_local_system() -> bool { wb_v2_is_local_system() }
     fn is_process_immersive() -> bool { false }
     fn is_extension_point_disabled() -> bool { false }
     fn is_explicit_mta_apartment() -> bool {
@@ -878,7 +878,7 @@ priv layer WaveImm32ExtHost(
     fn is_child_of(child: u64, parent: u64) -> bool {
         wb_nz(wb_call2(sh, "user32.dll", "IsChild", parent, child))
     }
-    fn window_children(_hwnd: u64) -> Vec<u64> { [] }
+    fn window_children(hwnd: u64) -> Vec<u64> { wb_v2_children_of(hwnd) }
     fn get_focus() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64) ?? 0u64 }
     fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         (wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 1u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned()) ?? 0u64).cast_signed()
@@ -909,7 +909,7 @@ priv layer WaveImm32ExtHost(
     fn activate_keyboard_layout(hkl: u64, flags: u32) -> u64 {
         wb_call2(sh, "user32.dll", "ActivateKeyboardLayout", hkl, flags.to_u64()) ?? 0u64
     }
-    fn layout_in_use(_hkl: u64) -> bool { false }
+    fn layout_in_use(hkl: u64) -> bool { wb_v2_layout_in_use(sh, hkl) }
     fn get_keyboard_state() -> Option<Vec<u8>> {
         let sc = wb_scratch_alloc(256u64)?
         defer wb_scratch_free(sc)
@@ -1015,17 +1015,17 @@ priv layer WaveImm32ExtHost(
         wb_read_bytes(sc.0, 352u64)
     }
     fn has_msctf() -> bool { wb_resolve("msctf.dll", "TF_CreateThreadMgr").is_some() }
-    fn msctf_text_services_started() -> bool { false }
-    fn msctf_activate_text_services(_flags: u32) -> win32_imm32_ext.HostI32Result { .Unavailable }
-    fn msctf_deactivate_text_services() {}
-    fn msctf_hide_language_bar() -> u32 { 0u32 }
-    fn msctf_restore_language_bar(_flags: u32) {}
-    fn msctf_active_keyboard_tip(_langid: u16) -> Option<win32_imm32_ext.ActiveKeyboardTip> { .None }
-    fn msctf_apply_tsf_focus_event(_hwnd: u64, _gained: bool) {}
-    fn get_thread_tsf_event_state(_tid: u32) -> u32 { 0u32 }
-    fn imp_get_ime(_hwnd: u64, _wide: bool) -> win32_imm32_ext.HostImpProfileResult { .Unavailable }
-    fn imp_query_ime(_wanted_name: str) -> win32_imm32_ext.HostImpProfileResult { .Unavailable }
-    fn imp_set_ime(_profile: Option<win32_imm32_ext.StoredImeProfile>) -> win32_imm32_ext.HostBoolResult {
-        .Unavailable
+    fn msctf_text_services_started() -> bool { wb_v2_msctf_started(sh) }
+    fn msctf_activate_text_services(flags: u32) -> win32_imm32_ext.HostI32Result { wb_v2_msctf_activate(sh, flags) }
+    fn msctf_deactivate_text_services() { wb_v2_msctf_deactivate(sh) }
+    fn msctf_hide_language_bar() -> u32 { wb_v2_msctf_langbar(sh, true, 0u32) }
+    fn msctf_restore_language_bar(flags: u32) { let _ = wb_v2_msctf_langbar(sh, false, flags) }
+    fn msctf_active_keyboard_tip(langid: u16) -> Option<win32_imm32_ext.ActiveKeyboardTip> { wb_v2_msctf_active_tip(sh, langid) }
+    fn msctf_apply_tsf_focus_event(hwnd: u64, gained: bool) { wb_v2_msctf_focus(sh, hwnd, gained) }
+    fn get_thread_tsf_event_state(tid: u32) -> u32 { wb_lo32(wb_v2_sh_get_u64(WB_SHK_U32_TSF_AWARE, tid.to_u64()) ?? 0u64) }
+    fn imp_get_ime(_hwnd: u64, _wide: bool) -> win32_imm32_ext.HostImpProfileResult { wb_v2_imp_get_or_query(sh, .None) }
+    fn imp_query_ime(wanted_name: str) -> win32_imm32_ext.HostImpProfileResult { wb_v2_imp_get_or_query(sh, .Some(wanted_name.clone())) }
+    fn imp_set_ime(profile: Option<win32_imm32_ext.StoredImeProfile>) -> win32_imm32_ext.HostBoolResult {
+        wb_v2_imp_set(sh, profile)
     }
 }

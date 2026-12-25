@@ -100,7 +100,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
 
     fn system_dir() -> str { wh_special_dir_w(2u64, "C:\\Windows\\System32") }
     fn path_absolute(win_path: str) -> Option<str> { .Some(wh_full_path_w(win_path) ?? win_path.clone()) }
-    fn is_dos_device_name(_win_path: str) -> bool { false }
+    fn is_dos_device_name(win_path: str) -> bool { wh_v2_is_dos_device_name(win_path) }
     fn dir_ensure_no_symlink(_win_path: str, _create: bool) -> win32_wintrust_ext.HostStatus {
         win32_wintrust_ext.HostStatus.fail(WH_ERR_NOT_SUPPORTED)
     }
@@ -276,7 +276,7 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
         let a: [u64; 2] = [store, 0u64]
         let _ = wh_call_ext_safe(WH_SLOT_WINTRUST_EXT, "crypt32.dll", "CertCloseStore", a)
     }
-    fn cert_store_is_valid(_store: u64) -> bool { false }
+    fn cert_store_is_valid(store: u64) -> bool { wh_v2_cert_store_is_valid(store) }
     fn cert_add_encoded_to_store(store: u64, encoding: u32, der: [u8], disp: u32) -> bool {
         let .Some(sc) = wh_scratch_alloc(der.len() + 1u64) else { return false }
         defer wh_scratch_free(sc)
@@ -485,10 +485,13 @@ priv fn wh_sc_sid_bytes(va: u64, max_len: u64) -> Option<Vec<u8>> needs { port_g
     .Some(wh_read_raw_vec(va, len))
 }
 
-priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost needs {
+priv layer WaveSechostCfgmgrHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_sechost_cfgmgr_ext.SechostCfgmgrHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn check_memory(addr: u64, len: u64, write: bool) -> bool { wh_probe(addr, len, write) }
     fn windows_dir() -> str { wh_special_dir_w(0u64, "C:\\Windows") }
     fn system_dir() -> str { wh_special_dir_w(2u64, "C:\\Windows\\system32") }
@@ -672,13 +675,13 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
             .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
         }
     }
-    fn primary_display_pci_id() -> str { "" }
+    fn primary_display_pci_id() -> str { wh_v2_primary_display_pci_id() }
     fn setup_collect_present_hwids() -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+        wh_v2_setup_present_hwids()
     }
     fn setup_verify_staged_inf(_s: str, _o: str) -> u32 { WH_ERR_NOT_SUPPORTED }
     fn setup_display_inf_paths() -> Vec<str> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+        wh_v2_setup_display_inf_paths()
     }
 
     fn pkg_check_store_boundaries(_i: str, _s: str) -> u32 { 0u32 }
@@ -731,7 +734,7 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
         }
     }
     fn effective_token_identity() -> win32_sechost_cfgmgr_ext.TokenIdentity fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+        wh_v2_effective_token_identity()?
     }
     fn open_effective_impersonation_token() -> u64 fails { win32_sechost_cfgmgr_ext.HostErr } {
         let .Some(sc) = wh_scratch_alloc(16u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_ENOUGH_MEMORY) }
@@ -763,14 +766,14 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
         let .Some(sid) = wh_sc_sid_bytes(sid_va, 68u64) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0078u32) }
         move sid
     }
-    fn token_appcontainer_sid(_t: u64) -> Option<Vec<u8>> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED)
+    fn token_appcontainer_sid(t: u64) -> Option<Vec<u8>> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_token_appcontainer_sid(t)?
     }
-    fn token_integrity_rid(_t: u64) -> u32 fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED)
+    fn token_integrity_rid(t: u64) -> u32 fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_token_integrity_rid(t)?
     }
-    fn token_is_appcontainer(_t: u64) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ST_U32_NOT_SUPPORTED)
+    fn token_is_appcontainer(t: u64) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_token_is_appcontainer(t)?
     }
     fn token_check_membership(token: u64, sid: [u8], _flags: u32) -> bool fails { win32_sechost_cfgmgr_ext.HostErr } {
         let .Some(sc) = wh_scratch_alloc(16u64 + sid.len()) else { fail win32_sechost_cfgmgr_ext.HostErr.of(0xC000_0017u32) }
@@ -888,14 +891,14 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
         let _ = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "advapi32.dll", "LsaFreeMemory", a)
     }
     fn advapi_convert_string_sd_domain(
-        _hd: bool, _d: u64, _r: u64, _t: u64, _w: bool, _rv: u32, _o: u64, _s: u64,
+        hd: bool, d: u64, r: u64, t: u64, w: bool, rv: u32, o: u64, s: u64,
     ) -> i32 {
-        0i32
+        wh_v2_advapi_convert_string_sd_domain(hd, d, r, t, w, rv, o, s)
     }
     fn advapi_convert_sd_to_string_root_domain_w(
-        _r: u64, _sd: u64, _rv: u32, _i: u32, _o: u64, _l: u64,
+        _r: u64, sd: u64, rv: u32, i: u32, o: u64, l: u64,
     ) -> i32 {
-        0i32
+        wh_v2_advapi_convert_sd_to_string_w(sd, rv, i, o, l)
     }
     fn advapi_lsa_manage_sid_name_mapping(_o: u32, _i: u64, _ou: u64) -> u32 { WH_ST_U32_NOT_SUPPORTED }
 
@@ -1046,14 +1049,14 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
             service_flags: port_guest_mem.GuestMemSys.rd_u32(b + 32u64)
         }
     }
-    fn scm_query_security(_s: u64, _i: u32) -> Vec<u8> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_ACCESS_DENIED)
+    fn scm_query_security(s: u64, i: u32) -> Vec<u8> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_scm_query_security(sh, s, i)?
     }
-    fn scm_enum_active_win32(_s: u64) -> Vec<win32_sechost_cfgmgr_ext.HostActiveService> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn scm_enum_active_win32(s: u64) -> Vec<win32_sechost_cfgmgr_ext.HostActiveService> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_scm_enum_active(sh, s)?
     }
-    fn scm_enum_probe(_h: u64) -> u32 { WH_ERR_INVALID_HANDLE }
-    fn scm_wait_service_state(_h: u64, _m: u32, _t: u32) -> u32 { WH_ERR_INVALID_HANDLE }
+    fn scm_enum_probe(h: u64) -> u32 { wh_v2_scm_enum_probe(sh, h) }
+    fn scm_wait_service_state(h: u64, m: u32, _t: u32) -> u32 { wh_v2_scm_wait_state(sh, h, m) }
     fn scm_control_service(svc: u64, control: u32) -> u32 {
         let .Some(sc) = wh_scratch_alloc(32u64) else { return WH_ERR_NOT_ENOUGH_MEMORY }
         defer wh_scratch_free(sc)
@@ -1062,12 +1065,18 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
         let (ok, err) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "advapi32.dll", "ControlService", a, WH_ERR_NOT_SUPPORTED)
         if ok { 0u32 } else { err }
     }
-    fn scm_service_sequence(_s: u64) -> Option<u32> { .None }
-    fn scm_service_handler(_s: u64, _r: u32) -> Option<(u64, u64)> { .None }
-    fn scm_status_handle_info(_s: u64) -> Option<win32_sechost_cfgmgr_ext.HostStatusHandleInfo> { .None }
-    fn scm_svc_handle_info(_s: u64) -> Option<win32_sechost_cfgmgr_ext.HostSvcHandleInfo> { .None }
-    fn scm_subscribe_change(_h: u64, _e: u32, _c: u64, _ct: u64, _o: u64) -> u32 { WH_ERR_NOT_SUPPORTED }
-    fn scm_unsubscribe_change(_s: u64) {}
+    fn scm_service_sequence(s: u64) -> Option<u32> { wh_v2_scm_service_sequence(sh, s) }
+    fn scm_service_handler(s: u64, r: u32) -> Option<(u64, u64)> { wh_v2_scm_service_handler(sh, s, r) }
+    fn scm_status_handle_info(s: u64) -> Option<win32_sechost_cfgmgr_ext.HostStatusHandleInfo> {
+        wh_v2_scm_status_handle_info(sh, s)
+    }
+    fn scm_svc_handle_info(s: u64) -> Option<win32_sechost_cfgmgr_ext.HostSvcHandleInfo> {
+        wh_v2_scm_svc_handle_info(sh, s)
+    }
+    fn scm_subscribe_change(h: u64, e: u32, c: u64, ct: u64, o: u64) -> u32 {
+        wh_v2_scm_subscribe_change(sh, h, e, c, ct, o)
+    }
+    fn scm_unsubscribe_change(s: u64) { wh_v2_scm_unsubscribe_change(sh, s) }
     fn rpc_bind_local_scm() -> u64 { 0u64 }
     fn rpc_current_call_handle() -> u64 { 0u64 }
     fn rpc_impersonate_client(binding: u64) -> u32 {
@@ -1078,17 +1087,17 @@ priv layer WaveSechostCfgmgrHost: win32_sechost_cfgmgr_ext.SechostCfgmgrHost nee
         let empty: [u64; 0] = []
         wh_call_ext_u32(WH_SLOT_SECHOST_EXT, "rpcrt4.dll", "RpcRevertToSelf", empty, WH_ERR_NOT_SUPPORTED)
     }
-    fn etw_query_realtime_consumer(_t: u64) -> (u32, u32) fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_HANDLE)
+    fn etw_query_realtime_consumer(t: u64) -> (u32, u32) fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_etw_query_consumer(sh, t)?
     }
-    fn etw_registered_guids(_a: bool) -> Vec<[u8; 16]> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+    fn etw_registered_guids(a: bool) -> Vec<[u8; 16]> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_etw_registered_guids(sh, a)
     }
     fn etw_group_guids() -> Vec<[u8; 16]> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_NOT_SUPPORTED)
+        wh_v2_etw_group_guids(sh)
     }
-    fn etw_session_disallowed(_h: u64) -> Vec<[u8; 16]> fails { win32_sechost_cfgmgr_ext.HostErr } {
-        fail win32_sechost_cfgmgr_ext.HostErr.of(WH_ERR_INVALID_HANDLE)
+    fn etw_session_disallowed(h: u64) -> Vec<[u8; 16]> fails { win32_sechost_cfgmgr_ext.HostErr } {
+        wh_v2_etw_session_disallowed(sh, h)?
     }
-    fn etw_consumer_alive(_h: u64) -> bool { false }
+    fn etw_consumer_alive(h: u64) -> bool { wh_v2_etw_consumer_alive(sh, h) }
 }

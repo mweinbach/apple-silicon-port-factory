@@ -46,10 +46,10 @@ priv layer WaveKernel32CoreHost(
         wb_has_privilege(12u32).ok() ?? false
     }
 
-    fn disk_file_info(_handle: u64) -> Result<win32_kernel32_core.DiskFileInfo, u32> {
-        .Err(WB_ERR_INVALID_HANDLE)
+    fn disk_file_info(handle: u64) -> Result<win32_kernel32_core.DiskFileInfo, u32> {
+        wb_v2_disk_file_info(handle)
     }
-    fn disk_file_validate_write(_handle: u64) -> u32 { WB_ERR_ACCESS_DENIED }
+    fn disk_file_validate_write(handle: u64) -> u32 { wb_v2_probe_disk_validate_write(handle) }
     fn disk_file_enable_nocache(handle: u64) -> u32 {
         provide { win32_kernel32_core.Kernel32CoreHost.Unavailable } {
             win32_kernel32_core.Kernel32CoreHost.disk_file_enable_nocache(handle)
@@ -71,8 +71,8 @@ priv layer WaveKernel32CoreHost(
         if ev != 0u64 { let _ = wb_set_event(ev) }
     }
 
-    fn file_has_completion_sink(_handle: u64) -> bool { false }
-    fn queue_io_apc(_tid: u32, _cb: u64, _err: u32, _bytes: u32, _ov: u64) {}
+    fn file_has_completion_sink(handle: u64) -> bool { wb_sh_get(WB_SHK_IOCP_BIND, handle).is_some() }
+    fn queue_io_apc(tid: u32, cb: u64, _err: u32, _bytes: u32, ov: u64) { wb_v2_queue_apc(tid, cb, ov) }
 
     fn set_overlapped_event(ov_va: u64) {
         if ov_va == 0u64 || !wb_probe_subpage(ov_va + 0x18u64, 8u64, false) { return }
@@ -86,10 +86,11 @@ priv layer WaveKernel32CoreHost(
         if ev != 0u64 { let _ = wb_reset_event(ev) }
     }
 
-    fn alloc_object_handle(_inherit: bool) -> u64 { 0u64 }
-    fn close_object_handle(handle: u64) -> bool { wb_close_handle(handle) }
+    fn alloc_object_handle(inherit: bool) -> u64 { wb_v2_alloc_obj_handle(1u64, if inherit { 1u64 } else { 0u64 }) }
+    fn close_object_handle(handle: u64) -> bool { wb_v2_close_obj_handle(handle) }
 
     fn duplicate_handle_close_source(handle: u64) -> u64 {
+        if wb_v2_dup_obj_close_source(handle) is .Some(nh) { return nh }
         let .Some(sc) = wb_alloc_scratch(16u64) else { return WB_INVALID_HANDLE }
         defer wb_free_scratch(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, WB_INVALID_HANDLE)
@@ -99,6 +100,7 @@ priv layer WaveKernel32CoreHost(
     }
 
     fn handle_identity(handle: u64) -> Option<u64> {
+        if wb_v2_obj_identity(handle) is .Some(oid) { return .Some(oid) }
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO)
         req.subop = 3u64
         req.a0 = handle
@@ -302,9 +304,7 @@ priv layer WaveKernel32CoreHost(
     fn now_filetime() -> u64 { wb_utc_filetime() }
 
     fn probe_local(unix_secs: i64) -> win32_kernel32_core.LocalTimeProbe {
-        provide { win32_kernel32_core.Kernel32CoreHost.Unavailable } {
-            win32_kernel32_core.Kernel32CoreHost.probe_local(unix_secs)
-        }
+        wb_v2_probe_local(unix_secs)
     }
 
     fn host_windows_tz_key() -> Option<str> {
@@ -349,7 +349,7 @@ priv layer WaveKernel32CoreHost(
         ))
     }
 
-    fn idle_processor_cycles() -> Option<Vec<u64>> { .None }
+    fn idle_processor_cycles() -> Option<Vec<u64>> { wb_v2_idle_cycles() }
 
     fn resolve_lcid(lcid: u32) -> win32_kernel32_core.HostLookup<u32> {
         provide { WaveKernel32CHost(sh.share()) } {
@@ -812,12 +812,14 @@ priv layer WaveKernel32BHost(
         }
     }
 
-    fn console_set_screen_info_ex(_handle: u64, _info: win32_kernel32_b.ConsoleScreenInfo) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn console_set_screen_info_ex(handle: u64, info: win32_kernel32_b.ConsoleScreenInfo) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_console_set_screen_info_ex(sh, handle, info)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
-    fn console_set_current_font_ex(_handle: u64, _info: win32_kernel32_b.ConsoleFontInfo) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn console_set_current_font_ex(handle: u64, info: win32_kernel32_b.ConsoleFontInfo) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_console_set_font_ex(sh, handle, info)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
     fn console_set_title(units: [u16]) fails { win32_kernel32_b.HostWin32Error } {
@@ -854,13 +856,13 @@ priv layer WaveKernel32BHost(
     }
 
     fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
-    fn has_completion_binding(_handle: u64) -> bool { false }
-    fn set_completion_modes(_handle: u64, _flags: u8) -> bool { false }
+    fn has_completion_binding(handle: u64) -> bool { wb_sh_get(WB_SHK_IOCP_BIND, handle).is_some() }
+    fn set_completion_modes(handle: u64, flags: u8) -> bool { wb_v2_set_completion_modes(handle, flags) }
     fn signal_event(handle: u64) -> bool { wb_set_event(handle) }
     fn signal_file_event(handle: u64) -> bool { wb_handle_kind(handle) == 2u64 && wb_set_event(handle) }
-    fn queue_native_apc(_tid: u32, _routine: u64, _a0: u64, _a1: u64, _a2: u64) {}
-    fn queue_io_completion_apc(_tid: u32, _routine: u64, _err: u32, _bytes: u32, _ov: u64) {}
-    fn post_io_completion(_handle: u64, _nt_status: u64, _bytes: u64, _key_or_ov: u64) {}
+    fn queue_native_apc(tid: u32, routine: u64, a0: u64, _a1: u64, _a2: u64) { wb_v2_queue_apc(tid, routine, a0) }
+    fn queue_io_completion_apc(tid: u32, routine: u64, _err: u32, _bytes: u32, ov: u64) { wb_v2_queue_apc(tid, routine, ov) }
+    fn post_io_completion(handle: u64, _nt_status: u64, bytes: u64, key_or_ov: u64) { wb_v2_post_file_iocp(handle, bytes, key_or_ov) }
 
     fn create_file(
         win_path: str, access: u32, share: u32, sec_va: u64,
@@ -937,8 +939,11 @@ priv layer WaveKernel32BHost(
         port_guest_mem.GuestMemSys.rd_u64(sc.0)
     }
 
-    fn get_file_handle_info(_handle: u64) -> win32_kernel32_b.OpenFileInfo fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn get_file_handle_info(handle: u64) -> win32_kernel32_b.OpenFileInfo fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_open_file_info(handle) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
 
     fn get_file_win_path(handle: u64) -> str fails { win32_kernel32_b.HostWin32Error } {
@@ -962,11 +967,13 @@ priv layer WaveKernel32BHost(
     fn set_file_nocache(_handle: u64) fails { win32_kernel32_b.HostWin32Error } {
         fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
     }
-    fn verify_open_file_target(_handle: u64) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn verify_open_file_target(handle: u64) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_verify_open_file_target(handle)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
-    fn copy_file_metadata_to(_src: u64, _dst: u64, _dst_path: str) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn copy_file_metadata_to(src: u64, dst: u64, dst_path: str) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_copy_file_metadata(src, dst, dst_path)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
     fn read_file_chunk_at(handle: u64, offset: u64, count: u64) -> Vec<u8> fails { win32_kernel32_b.HostWin32Error } {
@@ -986,13 +993,16 @@ priv layer WaveKernel32BHost(
     fn remove_pinned_file(_handle: u64) fails { win32_kernel32_b.HostWin32Error } {
         fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
     }
-    fn sync_file_path(_win_path: str) {}
+    fn sync_file_path(win_path: str) { wb_v2_sync_file_path(win_path) }
 
     fn validate_unc_path(_win_path: str) fails { win32_kernel32_b.HostWin32Error } {
         fail win32_kernel32_b.HostWin32Error { code: WB_ERR_BAD_NETPATH }
     }
-    fn is_raw_device(_win_path: str) -> bool fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn is_raw_device(win_path: str) -> bool fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_is_raw_device(win_path) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
 
     fn path_exists_stat(win_path: str) -> win32_kernel32_b.PathStat fails { win32_kernel32_b.HostWin32Error } {
@@ -1036,7 +1046,7 @@ priv layer WaveKernel32BHost(
         }
     }
 
-    fn is_protected_remove_or_rename(_win_path: str) -> bool { false }
+    fn is_protected_remove_or_rename(win_path: str) -> bool { wb_v2_is_protected_path(win_path) }
 
     fn same_host_path(a_win: str, b_win: str) -> bool fails { win32_kernel32_b.HostWin32Error } {
         let .Ok(pa) = wb_call_str_out(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, 0u64, a_win) else {
@@ -1094,8 +1104,9 @@ priv layer WaveKernel32BHost(
         if !ok { fail win32_kernel32_b.HostWin32Error { code: err } }
     }
 
-    fn reserve_delete_check(_win_path: str) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn reserve_delete_check(win_path: str) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_reserve_delete_check(win_path)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
     fn rename_file(src_win: str, dst_win: str, replace_existing: bool) fails { win32_kernel32_b.HostWin32Error } {
@@ -1117,14 +1128,23 @@ priv layer WaveKernel32BHost(
         fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
     }
 
-    fn read_file_ex(_h: u64, _b: u64, _c: u32, _ov: u64, _cb: u64) -> win32_kernel32_b.AsyncIoOutcome fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn read_file_ex(h: u64, b: u64, c: u32, ov: u64, _cb: u64) -> win32_kernel32_b.AsyncIoOutcome fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_read_write_file_ex(false, h, b, c, ov) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
-    fn write_file_ex(_h: u64, _b: u64, _c: u32, _ov: u64, _cb: u64) -> win32_kernel32_b.AsyncIoOutcome fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn write_file_ex(h: u64, b: u64, c: u32, ov: u64, _cb: u64) -> win32_kernel32_b.AsyncIoOutcome fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_read_write_file_ex(true, h, b, c, ov) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
-    fn pipe_info(_handle: u64) -> win32_kernel32_b.PipeInfo fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn pipe_info(handle: u64) -> win32_kernel32_b.PipeInfo fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_pipe_info(handle) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
     fn pipe_transact_async(_h: u64, _iv: u64, _is: u32, _ov: u64, _os: u32, _br: u64, _o: u64) -> win32_kernel32_b.TransactOutcome fails { win32_kernel32_b.HostWin32Error } {
         fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
@@ -1176,14 +1196,19 @@ priv layer WaveKernel32BHost(
         }
     }
 
-    fn find_first_change_notification(_p: str, _s: bool, _f: u32) -> u64 fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn find_first_change_notification(p: str, s: bool, f: u32) -> u64 fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_find_first_change(p, s, f) {
+            .Ok(h) => h
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
-    fn find_next_change_notification(_h: u64) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn find_next_change_notification(h: u64) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_find_next_change(h)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
-    fn find_close_change_notification(_h: u64) fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn find_close_change_notification(h: u64) fails { win32_kernel32_b.HostWin32Error } {
+        let code = wb_v2_find_close_change(h)
+        if code != WB_ERR_SUCCESS { fail win32_kernel32_b.HostWin32Error { code } }
     }
 
     fn create_file_mapping(
@@ -1242,8 +1267,11 @@ priv layer WaveKernel32BHost(
         rep.r0
     }
 
-    fn get_mapping_info(_handle: u64) -> win32_kernel32_b.MappingInfo fails { win32_kernel32_b.HostWin32Error } {
-        fail win32_kernel32_b.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+    fn get_mapping_info(handle: u64) -> win32_kernel32_b.MappingInfo fails { win32_kernel32_b.HostWin32Error } {
+        match wb_v2_mapping_info(WB_GSLOT_KERNEL32_B, handle) {
+            .Ok(v) => v
+            .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
+        }
     }
 
     fn map_view_of_file3(

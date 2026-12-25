@@ -121,7 +121,7 @@ priv layer WaveKernelbaseExtHost(
     }
 
     fn env_get(name: str) -> Option<Option<str>> { wb_get_env_tristate(name) }
-    fn env_generation() -> u32 { 0u32 }
+    fn env_generation() -> u32 { wb_v2_env_generation() }
     fn expand_env(text: str) -> Option<str> { wb_expand_env(text) }
     fn system_directory() -> Option<str> { wb_special_dir_w(2u64) }
     fn windows_directory() -> Option<str> { wb_special_dir_w(0u64) }
@@ -266,14 +266,14 @@ priv layer WaveKernelbaseExtHost(
     }
 
     fn global_handle_bounds() -> (u64, u64) { (0u64, 0u64) }
-    fn integrated_display_inches() -> Option<f64> { .None }
+    fn integrated_display_inches() -> Option<f64> { wb_v2_display_inches() }
     fn convert_aux_counter(_dir: u32, _from: u64, _to_va: u64, _err_va: u64) -> i32 { WB_STATUS_NOT_SUPPORTED }
 
     fn pipe_server_pid(pipe: u64) -> Result<u32, u32> { wb_kb_pipe_pid("GetNamedPipeServerProcessId", pipe) }
-    fn pipe_server_sid(_pipe: u64) -> Result<u32, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn pipe_server_sid(pipe: u64) -> Result<u32, u32> { wb_v2_pipe_sid(pipe, "GetNamedPipeServerProcessId") }
     fn pipe_client_pid(pipe: u64) -> Result<u32, u32> { wb_kb_pipe_pid("GetNamedPipeClientProcessId", pipe) }
-    fn pipe_client_sid(_pipe: u64) -> Result<u32, u32> { .Err(WB_ERR_INVALID_HANDLE) }
-    fn pipe_client_computer_name(_pipe: u64) -> Result<str, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn pipe_client_sid(pipe: u64) -> Result<u32, u32> { wb_v2_pipe_sid(pipe, "GetNamedPipeClientProcessId") }
+    fn pipe_client_computer_name(pipe: u64) -> Result<str, u32> { wb_v2_pipe_client_computer(pipe) }
 
     fn is_valid_pipe(pipe: u64) -> Result<(), u32> {
         let a: [u64; 1] = [pipe]
@@ -315,7 +315,7 @@ priv layer WaveKernelbaseExtHost(
         wb_u32_lo(wb_dispatch_u64("advapi32.dll", "RegOverridePredefKey", a) ?? WB_ERR_CALL_NOT_IMPLEMENTED.to_u64())
     }
 
-    fn reg_resolve_key_path(_key: u64) -> Result<str, u32> { .Err(WB_ERR_INVALID_HANDLE) }
+    fn reg_resolve_key_path(key: u64) -> Result<str, u32> { wb_v2_reg_resolve_key_path(key) }
     fn reg_get_dword(root: u64, subkey: str, value_name: str) -> Option<u32> {
         wb_reg_get_dword(root, subkey, value_name)
     }
@@ -485,8 +485,10 @@ priv layer WaveKernelbaseExtHost(
     }
 
     fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { .None }
-    fn is_allocation_generation_live(_base_va: u64, _gen: u64) -> bool { false }
-    fn get_nls_codepage_section(_cp: u32) -> Result<(u64, u64), i32> { .Err(WB_STATUS_OBJECT_NAME_NOT_FOUND) }
+    fn is_allocation_generation_live(base_va: u64, gen: u64) -> bool {
+        wb_sh_get(WB_SHK_ALLOC_GEN, base_va) is .Some((g, _)) && g == gen && wb_probe_subpage(base_va, 1u64, false)
+    }
+    fn get_nls_codepage_section(cp: u32) -> Result<(u64, u64), i32> { wb_v2_get_nls_section(WB_GSLOT_KERNELBASE_EXT, 11u32, cp) }
 
     fn unmap_view(base_va: u64) {
         let a: [u64; 1] = [base_va]
@@ -558,7 +560,7 @@ priv layer WaveKernelbaseExtHost(
         }
     }
 
-    fn nls_cache_update_count() -> Option<u32> { .None }
+    fn nls_cache_update_count() -> Option<u32> { wb_v2_nls_cache_count() }
 
     fn resolve_lcid(lcid: u32, allow_neutral: bool) -> Option<win32_kernelbase_ext.ResolvedLocale> {
         wb_kb_loc_from_c(sh, lcid, allow_neutral)
@@ -690,7 +692,7 @@ priv layer WaveKernelbaseExtHost(
         }
     }
 
-    fn icu_char_category(_ch: u16) -> Option<i8> { .None }
+    fn icu_char_category(ch: u16) -> Option<i8> { wb_icu_char_category(WB_GSLOT_KERNELBASE_EXT, ch.to_u32()) }
 
     fn enum_system_locales(callback: u64, flags: u32, unicode: bool, ex: bool, param: u64) -> bool {
         provide { WaveKernel32CHost(sh.share()) } {

@@ -53,7 +53,7 @@ priv layer WaveUser32BHost(
             iconic: s.minimized
         })
     }
-    fn window_children(_parent: u64) -> Vec<u64> { [] }
+    fn window_children(parent: u64) -> Vec<u64> { wb_v2_children_of(parent) }
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
     fn thread_has_windows(tid: u32) -> bool {
         if tid == 0u32 { return false }
@@ -67,7 +67,10 @@ priv layer WaveUser32BHost(
     fn window_get_ancestor(hwnd: u64, flags: u32) -> u64 { wb_call2(sh, "user32.dll", "GetAncestor", hwnd, flags.to_u64()) ?? 0u64 }
     fn window_get_dlg_item(hwnd: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, hwnd, wb_i32(id)) ?? 0u64 }
     fn window_from_dc(_hdc: u64) -> u64 { 0u64 }
-    fn window_last_active_popup(_hwnd: u64) -> u64 { 0u64 }
+    fn window_last_active_popup(hwnd: u64) -> u64 {
+        let p = wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, hwnd, 6u64) ?? 0u64
+        if p != 0u64 { p } else if wb_is_window(hwnd) { hwnd } else { 0u64 }
+    }
     fn window_internal_text(hwnd: u64) -> Option<Vec<u16>> { wb_window_text_units(hwnd) }
     fn window_set_text_units(hwnd: u64, units: [u16]) { wb_set_window_text_units(hwnd, units) }
     fn window_default_get_icon(_hwnd: u64, _kind: u32) -> u64 { 0u64 }
@@ -124,7 +127,7 @@ priv layer WaveUser32BHost(
         wb_fwd4(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 18u64, 0u64, 0u64, sc.0, 0u64) ?? 0u64
     }
     fn window_set_taskman(hwnd: u64) -> u64 { wb_call1(sh, "user32.dll", "SetTaskmanWindow", hwnd) ?? 0u64 }
-    fn window_caption_button_pressed(_hwnd: u64, _index: u32) -> bool { false }
+    fn window_caption_button_pressed(hwnd: u64, index: u32) -> bool { wb_v2_caption_pressed(sh, hwnd, index) }
     fn window_class_exists(name: str) -> bool {
         let .Some(sc) = wb_scratch_alloc(80u64 + name.len() * 4u64 + 8u64) else { return false }
         defer wb_scratch_free(sc)
@@ -316,7 +319,7 @@ priv layer WaveUser32BHost(
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0x20u64, extra)
         wb_nz(wb_fwd3(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, 1u64, sc.0, 40u64))
     }
-    fn allow_set_foreground_window(_pid: u32) -> bool { false }
+    fn allow_set_foreground_window(pid: u32) -> bool { wb_v2_allow_set_fg(sh, pid) }
     fn load_icon_id(id: u32) -> u64 { wb_call2(sh, "user32.dll", "LoadIconW", 0u64, id.to_u64()) ?? 0u64 }
     fn load_bitmap_file(path_units: [u16]) -> u64 {
         let .Some(sc) = wb_scratch_alloc(path_units.len() * 2u64 + 4u64) else { return 0u64 }
@@ -426,12 +429,12 @@ priv layer WaveUser32BHost(
     fn def_window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned()) ?? 0u64).cast_signed()
     }
-    fn scroll_wndproc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn scroll_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 0u32, hwnd, msg, wp, lp) }
     fn original_scroll_draw_va() -> u64 {
         provide { win32_user32_b.User32BHost.Unavailable } { win32_user32_b.User32BHost.original_scroll_draw_va() }
     }
-    fn button_wndproc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
-    fn static_wndproc(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn button_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 1u32, hwnd, msg, wp, lp) }
+    fn static_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_v2_call_ctrl_wndproc(sh, 2u32, hwnd, msg, wp, lp) }
 
     // GDI32, DWM & UxTheme (47)
     fn gdi_get_object_type(h: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", h) ?? 0u64) }
@@ -568,7 +571,7 @@ priv layer WaveUser32BHost(
     fn gdi_realize_palette(hdc: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "RealizePalette", hdc) ?? std.u32.MAX.to_u64()) }
     fn gdi_enable_eudc(enable: bool) -> i32 { wb_lo32_i(wb_call1(sh, "gdi32.dll", "EnableEUDC", wb_b(enable)) ?? 0u64) }
     fn dwm_caption_style(_hwnd: u64) -> win32_user32_b.CaptionStyle { win32_user32_b.CaptionStyle {} }
-    fn uxtheme_nonclient_flags(_hwnd: u64) -> u32 { 0u32 }
+    fn uxtheme_nonclient_flags(hwnd: u64) -> u32 { wb_v2_uxtheme_nc_flags(sh, hwnd) }
     fn caption_uses_lpk() -> bool { false }
     fn lw_load_fonts(_remote: bool) {}
 
@@ -652,9 +655,16 @@ priv layer WaveUser32BHost(
             integrity_rid: 0x2000u32
         })
     }
-    fn effective_token_integrity() -> win32_user32_b.EffectiveIntegrity { win32_user32_b.EffectiveIntegrity {} }
-    fn user_object_check(_sd: [u8], _desired: u32, _mapping: [u32; 4]) -> Result<u32, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
-    fn labeled_user_object_check(_sd: [u8], _desired: u32, _mapping: [u32; 4], _integrity_rid: u32) -> Result<u32, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
+    fn effective_token_integrity() -> win32_user32_b.EffectiveIntegrity { wb_v2_effective_integrity() }
+    fn user_object_check(sd: [u8], desired: u32, mapping: [u32; 4]) -> Result<u32, u32> {
+        wb_v2_user_object_check(sd, desired, mapping)
+    }
+    fn labeled_user_object_check(sd: [u8], desired: u32, mapping: [u32; 4], integrity_rid: u32) -> Result<u32, u32> {
+        let eff = wb_v2_effective_integrity()
+        let write_req = (desired & 0x500D_0000u32) != 0u32
+        if write_req && eff.valid && eff.rid < integrity_rid { return .Err(WB_ERR_ACCESS_DENIED) }
+        wb_v2_user_object_check(sd, desired, mapping)
+    }
     fn advapi_trace_mixed_dpi() {}
 
     // PowrProf, Imm32, Ole32 (9)

@@ -108,7 +108,7 @@ priv layer WaveUser32CHost(
         }
         .Some(win32_user32_c.ScreenRects { outer: wb_c_rect(s.outer), client: wb_c_rect(cr), style: s.style, exstyle: s.exstyle })
     }
-    fn children_of(_p: u64) -> Vec<u64> { [] }
+    fn children_of(p: u64) -> Vec<u64> { wb_v2_children_of(p) }
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() }
     fn internal_text(h: u64) -> Option<Vec<u16>> { wb_window_text_units(h) }
     fn set_internal_text(h: u64, text: [u16]) { wb_set_window_text_units(h, text) }
@@ -202,13 +202,8 @@ priv layer WaveUser32CHost(
     fn get_window_dpi_context(h: u64) -> i64 { (wb_call1(sh, "user32.dll", "GetWindowDpiAwarenessContext", h) ?? 0u64).cast_signed() }
     fn set_thread_dpi_context(ctx: i64) -> i64 { (wb_call1(sh, "user32.dll", "SetThreadDpiAwarenessContext", ctx.cast_unsigned()) ?? 0u64).cast_signed() }
     fn physical_child_rect(_p: u64, _r: win32_user32_c.Rect) -> Option<win32_user32_c.Rect> { .None }
-    fn dc_region_bounds(_h: u64, _o: bool) -> Option<win32_user32_c.Rect> { .None }
-    fn default_minmax(_s: u32, _e: u32) -> win32_user32_c.MinMaxInfo {
-        win32_user32_c.MinMaxInfo {
-            min_track: win32_user32_c.Point { x: 1i32, y: 1i32 }
-            max_track: win32_user32_c.Point { x: 1920i32, y: 1080i32 }
-        }
-    }
+    fn dc_region_bounds(h: u64, o: bool) -> Option<win32_user32_c.Rect> { .Some(wb_c_rect(wb_v2_dc_region_bounds(sh, h, o)?)) }
+    fn default_minmax(_s: u32, _e: u32) -> win32_user32_c.MinMaxInfo { wb_v2_default_minmax() }
     fn window_from_client(_h: u64, c: win32_user32_c.Rect, style: u32, exstyle: u32) -> win32_user32_c.Rect {
         let .Some(sc) = wb_scratch_alloc(16u64) else { return c }
         defer wb_scratch_free(sc)
@@ -223,7 +218,11 @@ priv layer WaveUser32CHost(
         let lp = (pt.x.cast_unsigned() & 0xFFFFu32).to_u64() | ((pt.y.cast_unsigned() & 0xFFFFu32).to_u64() << 16u32)
         (wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, h, 0x0084u64, 0u64, lp) ?? 0u64).cast_signed()
     }
-    fn caption_bounds(_o: win32_user32_c.Rect, _c: win32_user32_c.Rect, _s: u32, _e: u32) -> Option<win32_user32_c.Rect> { .None }
+    fn caption_bounds(o: win32_user32_c.Rect, c: win32_user32_c.Rect, s: u32, _e: u32) -> Option<win32_user32_c.Rect> {
+        let wo = WbRect { left: o.left, top: o.top, right: o.right, bottom: o.bottom }
+        let wc = WbRect { left: c.left, top: c.top, right: c.right, bottom: c.bottom }
+        .Some(wb_c_rect(wb_v2_caption_bounds(wo, wc, s)?))
+    }
     fn caption_parts(_h: u64, _c: win32_user32_c.Rect, _s: u32, _e: u32) -> win32_user32_c.CaptionParts { win32_user32_c.CaptionParts {} }
     fn default_nc_paint(_h: u64, _r: u64) {}
     fn default_get_icon(_h: u64, _k: u64) -> u64 { 0u64 }
@@ -564,7 +563,16 @@ priv layer WaveUser32CHost(
         .Ok(move out)
     }
     fn get_logical_drives() -> u32 { wb_lo32(wb_call0(sh, "kernel32.dll", "GetLogicalDrives") ?? 0u64) }
-    fn dwm_set_accent(_h: u64, _p0: u32, _p1: u32, _p2: u32, _p3: u32) -> bool { false }
+    fn dwm_set_accent(h: u64, p0: u32, p1: u32, p2: u32, p3: u32) -> bool {
+        if !wb_is_window(h) { return false }
+        let b = std.bytes.Bytes.with_capacity(16u64)
+        b.push_u32_le(p0)
+        b.push_u32_le(p1)
+        b.push_u32_le(p2)
+        b.push_u32_le(p3)
+        wb_v2_sh_set(WB_SHK_U32_ACCENT, h, std.bytes.Bytes.into_vec(move b).view_of())
+        true
+    }
     fn dwm_set_caption_attribute(h: u64, selector: u32, value: u32) -> i32 {
         let .Some(sc) = wb_scratch_alloc(16u64) else { return -0x7FFF_BFFFi32 }
         defer wb_scratch_free(sc)

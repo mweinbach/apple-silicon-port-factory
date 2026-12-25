@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `icu.dll` cross-shard peer-call bridge (`WAVE_OP_SHARD_PEER_CALL`, `0x1704`)
+/// for `win32_shard_kernel` (`Kernel32CHost`, `Kernel32EHost`, `KernelbaseExtHost`).
+///
+/// Every probe/call preserves `LastError` (`subop = 3`, `flags = 0x0C`) and passes
+/// the caller's global W2 slot in `reserved` so same-slot / same-shard re-entry is
+/// rejected fail-closed. Returns `false`/`.None`/`[]` whenever `wdotnet` (shard 15)
+/// is unloaded or `icu.dll!u_getVersion` leaves the version vector zeroed.
+namespace win32_shard_kernel
+
+priv const WB_ICU_DLL: str = "icu.dll"
+
+priv fn wb_icu_read_cstr_lossy(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va < WB_MIN_GUEST_ADDR || max_len == 0u64 { return "" }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+priv fn wb_icu_read_u16_vec(va: u64, count: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count { out.push(port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)) }
+    move out
+}
+
+priv fn wb_icu_call(
+    caller_slot: u64,
+    sym: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb_peer_call_u64(caller_slot, WB_ICU_DLL, sym, true, true, args)
+}
+
+priv fn wb_icu_is_live(
+    caller_slot: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_peer_shard_loaded(WB_SHARD_DOTNET) { return false }
+    if wb_sh_get(WB_SHK_ICU_AVAIL, 0u64) is .Some((cached, _)) {
+        if cached == 2u64 { return true }
+        if cached == 1u64 { return false }
+    }
+    let .Some((va, _, loaded)) = wb_peer_probe_export(WB_ICU_DLL, "u_getVersion") else { return false }
+    if va == 0u64 || !loaded { return false }
+    let .Some(sc) = wb_alloc_scratch(16u64) else { return false }
+    defer wb_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let _ = wb_icu_call(caller_slot, "u_getVersion", [sc.0])
+    let live = port_guest_mem.GuestMemSys.rd_u32(sc.0) != 0u32
+    let empty: [u8; 0] = []
+    let _ = wb_sh_set(WB_SHK_ICU_AVAIL, 0u64, if live { 2u64 } else { 1u64 }, 0u64, empty)
+    live
+}
+
+priv fn wb_icu_str_out_1c(
+    sym: str,
+    arg0: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(1024u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let in_va = sc.0
+    let out_va = sc.0 + 256u64
+    let err_va = sc.0 + 1008u64
+    if wb_stage_cstr_z(in_va, 256u64, arg0).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, sym, [in_va, out_va, 512u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    .Some(wb_icu_read_cstr_lossy(out_va, r.to_u64()))
+}
+
+priv fn wb_icu_u16_out_2c(
+    sym: str,
+    arg0: str,
+    arg1: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(2048u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let a0_va = sc.0
+    let a1_va = sc.0 + 256u64
+    let out_va = sc.0 + 512u64
+    let err_va = sc.0 + 2032u64
+    if wb_stage_cstr_z(a0_va, 256u64, arg0).is_none() { return .None }
+    if wb_stage_cstr_z(a1_va, 256u64, arg1).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, sym, [a0_va, a1_va, out_va, 512u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    let units = wb_icu_read_u16_vec(out_va, r.to_u64())
+    .Some(wb_units_to_str_lossy(units.view_of()))
+}
+
+priv fn wb_icu_char_category(
+    caller_slot: u64,
+    cp: u32,
+) -> Option<i8> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(caller_slot) { return .None }
+    let .Some(v) = wb_icu_call(caller_slot, "u_charType", [cp.to_u64()]) else { return .None }
+    let u = (v & 0xFFu64).to_u8()
+    .Some(if u >= 128u8 { (u.to_i32() - 256i32).to_i8() } else { u.to_i8() })
+}
+
+priv fn wb_icu_char_name(
+    cp: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(512u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let err_va = sc.0 + 496u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "u_charName", [cp.to_u64(), 2u64, sc.0, 256u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || r < 0i32 || r >= 256i32 { return .None }
+    .Some(wb_icu_read_cstr_lossy(sc.0, r.to_u64()))
+}
+
+priv fn wb_icu_nfd_decomp(
+    norm_sym: str,
+    unit: u16,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(128u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let err_va = sc.0 + 112u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(norm) = wb_icu_call(WB_GSLOT_KERNEL32_C, norm_sym, [err_va]) else { return .None }
+    if norm == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unorm2_getDecomposition", [norm, unit.to_u64(), sc.0, 32u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || r < 0i32 || r > 32i32 { return .None }
+    .Some(wb_icu_read_u16_vec(sc.0, r.to_u64()))
+}
+
+priv fn wb_icu_char_info(
+    unit: u16,
+) -> Option<win32_kernel32_c.IcuCharInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(cat) = wb_icu_char_category(WB_GSLOT_KERNEL32_C, unit.to_u32()) else { return .None }
+    let .Some(bidi_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "u_charDirection", [unit.to_u64()]) else { return .None }
+    let bidi = wb_i32_lo(bidi_raw)
+    let name = wb_icu_char_name(unit.to_u32()) ?? ""
+    let pair: Option<(u16, u16)> = match wb_icu_nfd_decomp("unorm2_getNFKDInstance", unit) {
+        .Some(v) if v.len() == 2u64 => .Some((v[0], v[1]))
+        _ => .None
+    }
+    .Some(win32_kernel32_c.IcuCharInfo { category: cat, bidi, name: move name, raw_nfkd_pair: pair })
+}
+
+priv fn wb_icu_compose_pair(
+    a: u16,
+    b: u16,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(32u64) else { return .None }
+    defer wb_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let .Some(nfc) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unorm2_getNFCInstance", [sc.0]) else { return .None }
+    if nfc == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()) > 0i32 { return .None }
+    let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unorm2_composePair", [nfc, a.to_u64(), b.to_u64()]) else { return .None }
+    .Some(wb_i32_lo(raw_v))
+}
+
+priv fn wb_icu_case_fold(
+    icu_locale: str,
+    src: [u16],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let opts: u64 = if icu_locale.starts_with("tr") || icu_locale.starts_with("az") { 1u64 } else { 0u64 }
+    let cap = src.len() * 3u64 + 32u64
+    let src_b = (src.len() + 1u64) * 2u64
+    let .Some(sc) = wb_alloc_scratch(src_b + cap * 2u64 + 32u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let src_va = sc.0
+    let dst_va = sc.0 + ((src_b + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let err_va = dst_va + cap * 2u64
+    for i in 0u64..src.len() { port_guest_mem.GuestMemSys.wr_u16(src_va + i * 2u64, src[i]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(n_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "u_strFoldCase", [dst_va, cap, src_va, src.len(), opts, err_va]) else { return .None }
+    let n = wb_i32_lo(n_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || n < 0i32 || n.to_u64() > cap { return .None }
+    .Some(wb_icu_read_u16_vec(dst_va, n.to_u64()))
+}
+
+priv fn wb_icu_strip_diacritics(
+    _icu_locale: str,
+    src: [u16],
+    _linguistic_only: bool,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let cap = src.len() * 4u64 + 32u64
+    let src_b = (src.len() + 1u64) * 2u64
+    let .Some(sc) = wb_alloc_scratch(src_b + cap * 2u64 + 32u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let src_va = sc.0
+    let dst_va = sc.0 + ((src_b + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let err_va = dst_va + cap * 2u64
+    for i in 0u64..src.len() { port_guest_mem.GuestMemSys.wr_u16(src_va + i * 2u64, src[i]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(nfd) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unorm2_getNFDInstance", [err_va]) else { return .None }
+    if nfd == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    let .Some(n_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unorm2_normalize", [nfd, src_va, src.len(), dst_va, cap, err_va]) else { return .None }
+    let n = wb_i32_lo(n_raw)
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    if st > 0i32 || n < 0i32 || n.to_u64() > cap { return .None }
+    let out: Vec<u16> = Vec.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        let u = port_guest_mem.GuestMemSys.rd_u16(dst_va + i * 2u64)
+        let cat = wb_icu_char_category(WB_GSLOT_KERNEL32_C, u.to_u32()) ?? 0i8
+        if cat != 6i8 { out.push(u) }
+    }
+    .Some(move out)
+}
+
+priv fn wb_icu_transliterate(
+    id: str,
+    src: [u16],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let cap = std.num.max(src.len() * 4u64 + 64u64, 256u64)
+    let id_u = win32_rt_base.utf8_to_utf16_units(id)
+    let .Some(sc) = wb_alloc_scratch((id_u.len() + 2u64) * 2u64 + cap * 2u64 + 64u64) else { return .None }
+    defer wb_free_scratch(sc)
+    let id_va = sc.0
+    for i in 0u64..id_u.len() { port_guest_mem.GuestMemSys.wr_u16(id_va + i * 2u64, id_u[i]) }
+    let buf_va = sc.0 + (((id_u.len() + 2u64) * 2u64 + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    for i in 0u64..src.len() { port_guest_mem.GuestMemSys.wr_u16(buf_va + i * 2u64, src[i]) }
+    let tlen_va = buf_va + cap * 2u64
+    let lim_va = tlen_va + 8u64
+    let err_va = lim_va + 8u64
+    port_guest_mem.GuestMemSys.wr_u32(tlen_va, src.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(lim_va, src.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(tr) = wb_icu_call(WB_GSLOT_KERNEL32_C, "utrans_openU", [id_va, id_u.len(), 0u64, 0u64, 0u64, 0u64, err_va]) else { return .None }
+    if tr == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "utrans_close", [tr]) }
+    if wb_icu_call(WB_GSLOT_KERNEL32_C, "utrans_transUChars", [tr, buf_va, tlen_va, cap, 0u64, lim_va, err_va]).is_none() { return .None }
+    let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+    let n = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(tlen_va).to_u64())
+    if st > 0i32 || n < 0i32 || n.to_u64() > cap { return .None }
+    .Some(wb_icu_read_u16_vec(buf_va, n.to_u64()))
+}
+
+priv fn wb_icu_open_collator(
+    loc_va: u64,
+    err_va: u64,
+    flags: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(coll) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_open", [loc_va, err_va]) else { return .None }
+    if coll == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    let ign_case = (flags & 0x01u32) != 0u32 || (flags & 0x0001_0000u32) != 0u32
+    let ign_diac = (flags & 0x02u32) != 0u32 || (flags & 0x0002_0000u32) != 0u32
+    let strength: u64 = if ign_diac && ign_case { 0u64 } else if ign_case { 1u64 } else { 2u64 }
+    let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setStrength", [coll, strength])
+    if (flags & 0x04u32) != 0u32 { // NORM_IGNORESYMBOLS
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+        let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setAttribute", [coll, 1u64, 20u64, err_va])
+    }
+    if (flags & 0x08u32) != 0u32 { // SORT_DIGITSASNUMBERS
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+        let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_setAttribute", [coll, 7u64, 17u64, err_va])
+    }
+    .Some(coll)
+}
+
+priv fn wb_icu_collator_version() -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(64u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 16u64, "en_US").is_none() { return .None }
+    let .Some(coll) = wb_icu_open_collator(sc.0, sc.0 + 32u64, 0u32) else { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_close", [coll]) }
+    if wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_getVersion", [coll, sc.0 + 16u64]).is_none() { return .None }
+    let b0 = port_guest_mem.GuestMemSys.rd_u8(sc.0 + 16u64).to_u32()
+    let b1 = port_guest_mem.GuestMemSys.rd_u8(sc.0 + 17u64).to_u32()
+    let b2 = port_guest_mem.GuestMemSys.rd_u8(sc.0 + 18u64).to_u32()
+    let b3 = port_guest_mem.GuestMemSys.rd_u8(sc.0 + 19u64).to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+priv fn wb_icu_collator_has_kw(
+    icu_id: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return false }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return false }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return false }
+    let .Some(coll) = wb_icu_open_collator(sc.0, sc.0 + 256u64, 0u32) else { return false }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_close", [coll]) }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let p = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_getLocaleByType", [coll, 0u64, sc.0 + 256u64]) ?? 0u64
+    if p == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 { return false }
+    wb_icu_read_cstr_lossy(p, 256u64).contains("collation=")
+}
+
+priv fn wb_icu_strcoll(
+    icu_locale: str,
+    lhs: [u16],
+    rhs: [u16],
+    flags: u32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let lb = (lhs.len() + 1u64) * 2u64
+    let rb = (rhs.len() + 1u64) * 2u64
+    let .Some(sc) = wb_alloc_scratch(288u64 + lb + rb + 32u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_locale).is_none() { return .None }
+    let l_va = sc.0 + 256u64
+    let r_va = l_va + ((lb + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let err_va = r_va + ((rb + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    for i in 0u64..lhs.len() { port_guest_mem.GuestMemSys.wr_u16(l_va + i * 2u64, lhs[i]) }
+    for i in 0u64..rhs.len() { port_guest_mem.GuestMemSys.wr_u16(r_va + i * 2u64, rhs[i]) }
+    let .Some(coll) = wb_icu_open_collator(sc.0, err_va, flags) else { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_close", [coll]) }
+    let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_strcoll", [coll, l_va, lhs.len(), r_va, rhs.len()]) else { return .None }
+    .Some(wb_i32_lo(raw_v))
+}
+
+priv fn wb_icu_search(
+    icu_locale: str,
+    needle: [u16],
+    haystack: [u16],
+    flags: u32,
+    reverse: bool,
+    overlap: bool,
+) -> Option<Vec<(i32, i32)>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let nb = (needle.len() + 1u64) * 2u64
+    let hb = (haystack.len() + 1u64) * 2u64
+    let .Some(sc) = wb_alloc_scratch(288u64 + nb + hb + 32u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_locale).is_none() { return .None }
+    let n_va = sc.0 + 256u64
+    let h_va = n_va + ((nb + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    let err_va = h_va + ((hb + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    for i in 0u64..needle.len() { port_guest_mem.GuestMemSys.wr_u16(n_va + i * 2u64, needle[i]) }
+    for i in 0u64..haystack.len() { port_guest_mem.GuestMemSys.wr_u16(h_va + i * 2u64, haystack[i]) }
+    let .Some(coll) = wb_icu_open_collator(sc.0, err_va, flags) else { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucol_close", [coll]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(sr) = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_openFromCollator", [n_va, needle.len(), h_va, haystack.len(), coll, 0u64, err_va]) else { return .None }
+    if sr == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_close", [sr]) }
+    if overlap {
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+        let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_setAttribute", [sr, 1u64, 17u64, err_va])
+    }
+    let out: Vec<(i32, i32)> = []
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(pos_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, if reverse { "usearch_last" } else { "usearch_first" }, [sr, err_va]) else { return .None }
+    let pos = wb_i32_lo(pos_raw)
+    while pos >= 0i32 && out.len() < 4096u64 {
+        let .Some(mlen_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "usearch_getMatchedLength", [sr]) else { return .None }
+        let mlen = wb_i32_lo(mlen_raw)
+        out.push((pos, mlen))
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+        let .Some(pos_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, if reverse { "usearch_previous" } else { "usearch_next" }, [sr, err_va]) else { return .None }
+        pos = wb_i32_lo(pos_raw)
+    }
+    .Some(move out)
+}
+
+priv fn wb_icu_locale_for_lcid(lcid: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return .None }
+    defer wb_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_getLocaleForLCID", [lcid.to_u64(), sc.0, 256u64, sc.0 + 256u64]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 || r <= 0i32 || r >= 256i32 { return .None }
+    .Some(wb_icu_read_cstr_lossy(sc.0, r.to_u64()))
+}
+
+priv fn wb_icu_to_language_tag(icu_id: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(544u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 512u64, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_toLanguageTag", [sc.0, sc.0 + 256u64, 256u64, 0u64, sc.0 + 512u64]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 512u64).to_u64()) > 0i32 || r <= 0i32 || r >= 256i32 { return .None }
+    .Some(wb_icu_read_cstr_lossy(sc.0 + 256u64, r.to_u64()))
+}
+
+priv fn wb_icu_for_language_tag(tag: str) -> Option<(str, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(560u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, tag).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 512u64, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_forLanguageTag", [sc.0, sc.0 + 256u64, 256u64, sc.0 + 528u64, sc.0 + 512u64]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 512u64).to_u64()) > 0i32 || r <= 0i32 || r >= 256i32 { return .None }
+    port_guest_mem.GuestMemSys.wr_u8(sc.0 + 256u64 + r.to_u64(), 0u8)
+    let id = wb_icu_read_cstr_lossy(sc.0 + 256u64, r.to_u64())
+    let lcid = wb_u32_lo(wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_getLCID", [sc.0 + 256u64]) ?? 0u64)
+    .Some((move id, lcid))
+}
+
+priv fn wb_icu_available_locales() -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return [] }
+    let cnt = wb_i32_lo(wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_countAvailable", []) ?? 0u64)
+    if cnt <= 0i32 { return [] }
+    let lim = std.num.min(cnt.to_u64(), 2048u64)
+    let out: Vec<(str, str)> = Vec.with_capacity(lim)
+    for i in 0u64..lim {
+        let p = wb_icu_call(WB_GSLOT_KERNEL32_C, "uloc_getAvailable", [i]) ?? 0u64
+        if p == 0u64 { continue }
+        let id = wb_icu_read_cstr_lossy(p, 128u64)
+        let cc = wb_icu_str_out_1c("uloc_getCountry", id) ?? ""
+        out.push((move id, move cc))
+    }
+    move out
+}
+
+priv fn wb_icu_locale_parts(icu_id: str) -> Option<(str, str, str)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(lang) = wb_icu_str_out_1c("uloc_getLanguage", icu_id) else { return .None }
+    let country = wb_icu_str_out_1c("uloc_getCountry", icu_id) ?? ""
+    let script = wb_icu_str_out_1c("uloc_getScript", icu_id) ?? ""
+    .Some((move lang, move country, move script))
+}
+
+priv fn wb_icu_iso3(sym: str, icu_id: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(256u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    let .Some(p) = wb_icu_call(WB_GSLOT_KERNEL32_C, sym, [sc.0]) else { return .None }
+    if p == 0u64 { return .None }
+    .Some(wb_icu_read_cstr_lossy(p, 16u64))
+}
+
+priv fn wb_icu_bool_err(sym: str, icu_id: str, want: i32) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let .Some(v_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, sym, [sc.0, sc.0 + 256u64]) else { return .None }
+    let v = wb_i32_lo(v_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 { return .None }
+    .Some(v == want)
+}
+
+priv fn wb_icu_num_str(
+    icu_id: str,
+    style: i32,
+    is_sym: bool,
+    sym: i32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(1536u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    let out_va = sc.0 + 256u64
+    let err_va = sc.0 + 1504u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(nf) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_open", [style.cast_unsigned().to_u64(), 0u64, 0u64, sc.0, 0u64, err_va]) else { return .None }
+    if nf == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_close", [nf]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let r = if is_sym {
+        let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_getSymbol", [nf, sym.cast_unsigned().to_u64(), out_va, 512u64, err_va]) else { return .None }
+        wb_i32_lo(raw_v)
+    } else {
+        let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_toPattern", [nf, 0u64, out_va, 512u64, err_va]) else { return .None }
+        wb_i32_lo(raw_v)
+    }
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    let u = wb_icu_read_u16_vec(out_va, r.to_u64())
+    .Some(wb_units_to_str_lossy(u.view_of()))
+}
+
+priv fn wb_icu_num_attr(icu_id: str, style: i32, attr: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let .Some(nf) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_open", [style.cast_unsigned().to_u64(), 0u64, 0u64, sc.0, 0u64, sc.0 + 256u64]) else { return .None }
+    if nf == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_close", [nf]) }
+    let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "unum_getAttribute", [nf, attr.cast_unsigned().to_u64()]) else { return .None }
+    .Some(wb_i32_lo(raw_v))
+}
+
+priv fn wb_icu_date_pattern(
+    icu_id: str,
+    tstyle: i32,
+    dstyle: i32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(1536u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    let out_va = sc.0 + 256u64
+    let err_va = sc.0 + 1504u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(df) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_open", [tstyle.cast_unsigned().to_u64(), dstyle.cast_unsigned().to_u64(), sc.0, 0u64, 0u64, 0u64, 0u64, err_va]) else { return .None }
+    if df == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_close", [df]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_toPattern", [df, 0u64, out_va, 512u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    let u = wb_icu_read_u16_vec(out_va, r.to_u64())
+    .Some(wb_units_to_str_lossy(u.view_of()))
+}
+
+priv fn wb_icu_best_date_pattern(
+    icu_id: str,
+    skeleton: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let sk = win32_rt_base.utf8_to_utf16_units(skeleton)
+    if sk.len() > 128u64 { return .None }
+    let .Some(sc) = wb_alloc_scratch(1792u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    let sk_va = sc.0 + 256u64
+    for i in 0u64..sk.len() { port_guest_mem.GuestMemSys.wr_u16(sk_va + i * 2u64, sk[i]) }
+    let out_va = sc.0 + 512u64
+    let err_va = sc.0 + 1760u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(pg) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udatpg_open", [sc.0, err_va]) else { return .None }
+    if pg == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "udatpg_close", [pg]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udatpg_getBestPattern", [pg, sk_va, sk.len(), out_va, 512u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    let u = wb_icu_read_u16_vec(out_va, r.to_u64())
+    .Some(wb_units_to_str_lossy(u.view_of()))
+}
+
+priv fn wb_icu_date_symbol(
+    icu_id: str,
+    sym_type: i32,
+    idx: i32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(1536u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    let out_va = sc.0 + 256u64
+    let err_va = sc.0 + 1504u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(df) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_open", [0xFFFF_FFFFu64, 2u64, sc.0, 0u64, 0u64, 0u64, 0u64, err_va]) else { return .None }
+    if df == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_close", [df]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(r_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "udat_getSymbols", [df, sym_type.cast_unsigned().to_u64(), idx.cast_unsigned().to_u64(), out_va, 512u64, err_va]) else { return .None }
+    let r = wb_i32_lo(r_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || r < 0i32 || r >= 512i32 { return .None }
+    let u = wb_icu_read_u16_vec(out_va, r.to_u64())
+    .Some(wb_units_to_str_lossy(u.view_of()))
+}
+
+priv fn wb_icu_cal_attr(icu_id: str, attr: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let .Some(cal) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucal_open", [0u64, 0u64, sc.0, 0u64, sc.0 + 256u64]) else { return .None }
+    if cal == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucal_close", [cal]) }
+    let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucal_getAttribute", [cal, attr.cast_unsigned().to_u64()]) else { return .None }
+    .Some(wb_i32_lo(raw_v))
+}
+
+priv fn wb_icu_currency_name(icu_id: str, in_locale: str) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(608u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, icu_id).is_none() { return .None }
+    if wb_stage_cstr_z(sc.0 + 256u64, 256u64, in_locale).is_none() { return .None }
+    let code_va = sc.0 + 512u64
+    let ch_va = sc.0 + 544u64
+    let len_va = sc.0 + 552u64
+    let err_va = sc.0 + 560u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(cl_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucurr_forLocale", [sc.0, code_va, 4u64, err_va]) else { return .None }
+    let cl = wb_i32_lo(cl_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || cl <= 0i32 { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(ptr) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucurr_getName", [code_va, sc.0 + 256u64, 1u64, ch_va, len_va, err_va]) else { return .None }
+    let n = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64())
+    if ptr == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || n < 0i32 || n > 256i32 {
+        return .None
+    }
+    let u = wb_icu_read_u16_vec(ptr, n.to_u64())
+    .Some(wb_units_to_str_lossy(u.view_of()))
+}
+
+priv fn wb_icu_ucnv_max_char_size(cp_name: str) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(288u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, cp_name).is_none() { return .None }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 256u64, 0u32)
+    let .Some(cnv) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_open", [sc.0, sc.0 + 256u64]) else { return .None }
+    if cnv == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 256u64).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_close", [cnv]) }
+    let .Some(m_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_getMaxCharSize", [cnv]) else { return .None }
+    let m = wb_i32_lo(m_raw)
+    if m <= 0i32 { .None } else { .Some(m.cast_unsigned()) }
+}
+
+priv fn wb_icu_ucnv_load_sbcs(cp_name: str) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return .None }
+    let .Some(sc) = wb_alloc_scratch(1024u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, cp_name).is_none() { return .None }
+    let in_va = sc.0 + 256u64
+    let out_va = sc.0 + 272u64
+    let err_va = sc.0 + 288u64
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(cnv) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_open", [sc.0, err_va]) else { return .None }
+    if cnv == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_close", [cnv]) }
+    let table: Vec<u16> = Vec.with_capacity(256u64)
+    for b in 0u64..256u64 {
+        port_guest_mem.GuestMemSys.wr_u8(in_va, b.to_u8())
+        port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+        let n = wb_i32_lo(wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_toUChars", [cnv, out_va, 4u64, in_va, 1u64, err_va]) ?? 0u64)
+        let st = wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64())
+        table.push(if st <= 0i32 && n == 1i32 { port_guest_mem.GuestMemSys.rd_u16(out_va) } else { 0xFFFDu16 })
+    }
+    .Some(move table)
+}
+
+priv fn wb_icu_ucnv_to_u16_single(cp_name: str, bytes: [u8]) -> Option<u16> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) || bytes.is_empty() || bytes.len() > 8u64 { return .None }
+    let .Some(sc) = wb_alloc_scratch(320u64) else { return .None }
+    defer wb_free_scratch(sc)
+    if wb_stage_cstr_z(sc.0, 256u64, cp_name).is_none() { return .None }
+    let in_va = sc.0 + 256u64
+    let out_va = sc.0 + 272u64
+    let err_va = sc.0 + 288u64
+    for i in 0u64..bytes.len() { port_guest_mem.GuestMemSys.wr_u8(in_va + i, bytes[i]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(cnv) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_open", [sc.0, err_va]) else { return .None }
+    if cnv == 0u64 || wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    defer { let _ = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_close", [cnv]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(n_raw) = wb_icu_call(WB_GSLOT_KERNEL32_C, "ucnv_toUChars", [cnv, out_va, 4u64, in_va, bytes.len(), err_va]) else { return .None }
+    let n = wb_i32_lo(n_raw)
+    if wb_i32_lo(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || n != 1i32 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(out_va))
+}
+
+priv fn wb_icu_east_asian_width(cp: u32) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_E) { return .None }
+    let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_E, "u_getIntPropertyValue", [cp.to_u64(), 0x1004u64]) else { return .None }
+    .Some(wb_i32_lo(raw_v))
+}

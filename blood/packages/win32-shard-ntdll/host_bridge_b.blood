@@ -123,10 +123,13 @@ priv fn wh_nc_job_create_or_open(
     (h, le)
 }
 
-priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
+priv layer WaveNtdllCHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_ntdll_c.NtdllCHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wh_probe(addr, len, write)) }
     fn is_guest_vm_addr(addr: u64) -> Option<bool> {
         match wh_vm_query_mbi(addr) {
@@ -303,7 +306,7 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
             .None
         }
     }
-    fn has_se_security_privilege() -> Option<bool> { .None }
+    fn has_se_security_privilege() -> Option<bool> { wh_v2_has_privilege(8u32) }
     fn spawn_user_thread(
         start: u64,
         param: u64,
@@ -347,13 +350,13 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
     }
     fn query_backtraces(_b: u64) -> u32 { WH_ST_U32_NOT_SUPPORTED }
     fn snapshot_locks() -> Vec<win32_ntdll_c.HostLockSnapshot> { [] }
-    fn is_valid_actctx(_a: u64) -> bool { false }
-    fn get_active_actctx() -> u64 { 0u64 }
-    fn release_actctx(_a: u64) {}
-    fn set_module_actctx(_b: u64, _a: u64, _l: u64, _r: u64) -> Option<(u64, u64)> { .None }
-    fn activate_module_actctx(_b: u64) -> Option<u64> { .None }
-    fn deactivate_module_actctx(_c: u64) {}
-    fn take_module_actctx(_b: u64) -> Option<(u64, u64, u64)> { .None }
+    fn is_valid_actctx(a: u64) -> bool { wh_v2_actctx_is_valid(sh, a) }
+    fn get_active_actctx() -> u64 { wh_v2_actctx_get_active(sh) }
+    fn release_actctx(a: u64) { wh_v2_actctx_release(sh, a) }
+    fn set_module_actctx(b: u64, a: u64, l: u64, r: u64) -> Option<(u64, u64)> { wh_v2_actctx_set_module(sh, b, a, l, r) }
+    fn activate_module_actctx(b: u64) -> Option<u64> { wh_v2_actctx_activate_module(sh, b) }
+    fn deactivate_module_actctx(c: u64) { wh_v2_actctx_deactivate_module(sh, c) }
+    fn take_module_actctx(b: u64) -> Option<(u64, u64, u64)> { wh_v2_actctx_take_module(sh, b) }
 
     fn classify_handle(handle: u64) -> win32_ntdll_c.HostHandleKind {
         if handle == WH_CURRENT_PROC { return .ProcessSelf }
@@ -377,9 +380,13 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
     fn host_named_object_exists(_n: str, _i: bool) -> Option<str> { .None }
     fn alert_status() -> u32 { 0x0000_00C0u32 }
 
-    fn host_iocp_post(_h: u64, _p: win32_ntdll_c.HostIocpPacket) -> Option<u32> { .None }
-    fn host_iocp_dequeue(_h: u64, _m: u32, _t: Option<i64>, _a: bool) -> win32_ntdll_c.HostIocpDequeue { .NotOwned }
-    fn host_iocp_create_or_open(_c: bool, _ac: u32, _n: Option<str>, _f: u32) -> Option<(u64, u32)> { .None }
+    fn host_iocp_post(h: u64, p: win32_ntdll_c.HostIocpPacket) -> Option<u32> { wh_v2_iocp_post(h, p) }
+    fn host_iocp_dequeue(h: u64, m: u32, t: Option<i64>, a: bool) -> win32_ntdll_c.HostIocpDequeue {
+        wh_v2_iocp_dequeue(h, m, t, a)
+    }
+    fn host_iocp_create_or_open(c: bool, _ac: u32, n: Option<str>, _f: u32) -> Option<(u64, u32)> {
+        wh_v2_iocp_create_or_open(c, n)
+    }
 
     fn file_info(handle: u64) -> Option<win32_ntdll_c.HostFileInfo> {
         if wh_handle_kind(handle) != .Some(1u64) { return .None }
@@ -393,8 +400,8 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
             object_id: handle
         })
     }
-    fn file_identity(_h: u64) -> win32_ntdll_c.HostFileIdentity fails { win32_ntdll_c.HostError } {
-        fail .Unavailable
+    fn file_identity(h: u64) -> win32_ntdll_c.HostFileIdentity fails { win32_ntdll_c.HostError } {
+        wh_v2_file_identity(h)?
     }
     fn file_lock(
         handle: u64,
@@ -456,8 +463,8 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
             bytes_per_sector: 512u32
         }
     }
-    fn volume_device(_h: u64) -> win32_ntdll_c.HostVolumeDevice fails { win32_ntdll_c.HostError } {
-        fail .Unavailable
+    fn volume_device(h: u64) -> win32_ntdll_c.HostVolumeDevice fails { win32_ntdll_c.HostError } {
+        wh_v2_volume_device(h)?
     }
     fn set_volume_label(_r: str, _l: str) -> u32 fails { win32_ntdll_c.HostError } { fail .Unavailable }
 
@@ -631,9 +638,9 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
     fn reg_set_value(key: u64, name: str, ty: u32, data: [u8]) -> u32 { wh_reg_set_value(key, name, ty, data) }
     fn reg_delete_value(key: u64, name: str) -> u32 { wh_reg_delete_value(key, name) }
     fn reg_rxact_commit(
-        _r: u64, _c: bool, _a: Vec<win32_ntdll_c.HostRxactAction>,
+        r: u64, c: bool, a: Vec<win32_ntdll_c.HostRxactAction>,
     ) -> Option<win32_ntdll_c.HostRxactError> {
-        .Some(.Unavailable)
+        wh_v2_reg_rxact_commit(r, c, a.view_of())
     }
 
     fn mb_to_unicode_n(src: [u8], max_out_bytes: u32) -> (Vec<u16>, u32) fails { win32_ntdll_c.HostError } {
@@ -650,7 +657,7 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
         let full = raw.len().to_u32()
         (wh_copy_slice(raw.view_of(), 0u64, max_out_bytes.to_u64()), full)
     }
-    fn bump_nls_cache_update() {}
+    fn bump_nls_cache_update() { let _ = wh_v2_sh_bump_u64(WH_SHK_NLS_CACHE, 0u64) }
     fn read_nls_file(win_path: str) -> win32_ntdll_c.HostNlsFile {
         match wh_file_read_all_bounded(win_path, 4u64 * 1024u64 * 1024u64) {
             .Ok(b) => win32_ntdll_c.HostNlsFile.Bytes(b.clone())
@@ -658,9 +665,11 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
             .Err(e) => .Status(wh_win32_to_nt_u32(e))
         }
     }
-    fn nls_table_notify(_a: u32, _ad: u8, _od: u8) {}
-    fn resolve_lcid(_id: u32) -> Option<win32_ntdll_c.HostLocale> { .None }
-    fn resolve_locale_tag(_t: str) -> Option<win32_ntdll_c.HostLocale> { .None }
+    fn nls_table_notify(a: u32, ad: u8, od: u8) {
+        wh_v2_sh_set_u64(WH_SHK_NLS_NOTIFY, 0u64, a.to_u64() | (ad.to_u64() << 32u32) | (od.to_u64() << 40u32))
+    }
+    fn resolve_lcid(id: u32) -> Option<win32_ntdll_c.HostLocale> { wh_v2_resolve_lcid(id) }
+    fn resolve_locale_tag(t: str) -> Option<win32_ntdll_c.HostLocale> { wh_v2_resolve_locale_tag(t) }
     fn is_valid_code_page(cp: u32) -> bool {
         let a: [u64; 1] = [cp.to_u64()]
         (wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "IsValidCodePage", a) ?? 0u64) != 0u64

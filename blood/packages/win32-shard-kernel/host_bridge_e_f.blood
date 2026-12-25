@@ -110,8 +110,8 @@ priv layer WaveKernel32EHost(
         port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
 
-    fn sortkey_file_size() -> Option<i64> { .None }
-    fn nls_section_size(_section_type: u32) -> Result<i64, i32> { .Err(WB_STATUS_NOT_SUPPORTED) }
+    fn sortkey_file_size() -> Option<i64> { wb_v2_sortkey_file_size() }
+    fn nls_section_size(section_type: u32) -> Result<i64, i32> { wb_v2_nls_section_size(section_type) }
 
     fn nt_open_data_file(nt_path_units: [u16]) -> win32_kernel32_e.OpenDataFileResult {
         let .Some(sc) = wb_alloc_scratch(8384u64) else {
@@ -142,7 +142,7 @@ priv layer WaveKernel32EHost(
         win32_kernel32_e.OpenDataFileResult { status: st, handle: h }
     }
 
-    fn nt_query_supported_architectures() -> Option<win32_kernel32_e.SupportedArchResult> { .None }
+    fn nt_query_supported_architectures() -> Option<win32_kernel32_e.SupportedArchResult> { wb_v2_supported_arches() }
 
     fn nt_query_process_execute_flags(process_handle: u64) -> Option<Result<u32, i32>> {
         let .Some(sc) = wb_alloc_scratch(16u64) else { return .None }
@@ -319,7 +319,7 @@ priv layer WaveKernel32EHost(
         let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, a)
     }
 
-    fn pipe_endpoint_info(_handle: u64) -> Option<win32_kernel32_e.PipeEndpointInfo> { .None }
+    fn pipe_endpoint_info(handle: u64) -> Option<win32_kernel32_e.PipeEndpointInfo> { wb_v2_pipe_endpoint_info(handle) }
     fn is_callable(va: u64) -> bool { wb_is_valid_callback(va) }
 
     fn call_guest6(
@@ -332,7 +332,7 @@ priv layer WaveKernel32EHost(
         }
     }
 
-    fn tp_is_valid_pool(_pool: u64) -> bool { false }
+    fn tp_is_valid_pool(pool: u64) -> bool { wb_v2_tp_valid_pool(pool) }
     fn tp_is_valid_cleanup_group(_group: u64) -> bool { false }
 
     fn tp_pool_may_run_long(pool: u64) -> i32 {
@@ -340,7 +340,7 @@ priv layer WaveKernel32EHost(
         wb_dispatch_nt("ntdll.dll", "TpCallbackMayRunLong", a, WB_STATUS_NOT_SUPPORTED)
     }
 
-    fn tp_default_stack_sizes() -> Option<(u64, u64)> { .None }
+    fn tp_default_stack_sizes() -> Option<(u64, u64)> { wb_v2_tp_default_stack_sizes() }
 
     fn tp_set_timer_ex(timer: u64, has_due: bool, due_ft: u64, period: u32, window: u32) -> Option<bool> {
         let .Some(sc) = wb_alloc_scratch(16u64) else { return .None }
@@ -358,8 +358,8 @@ priv layer WaveKernel32EHost(
         }
     }
 
-    fn tp_bind_io(_file_handle: u64, _tp_io_handle: u64) -> Result<(), u32> { .Err(WB_ERR_INVALID_HANDLE) }
-    fn tp_unbind_io(_file_handle: u64, _tp_io_handle: u64) {}
+    fn tp_bind_io(file_handle: u64, tp_io_handle: u64) -> Result<(), u32> { wb_v2_tp_bind_io(file_handle, tp_io_handle) }
+    fn tp_unbind_io(file_handle: u64, _tp_io_handle: u64) { wb_v2_tp_unbind_io(file_handle) }
     fn tp_register_group_io(_group: u64, _tp_io_handle: u64, _ctx: u64, _cancel_cb: u64) {}
     fn tp_unregister_group_io(_group: u64, _tp_io_handle: u64) -> bool { false }
 
@@ -435,8 +435,8 @@ priv layer WaveKernel32EHost(
         }
     }
 
-    fn icu_east_asian_width(_codepoint: u32) -> Option<i32> { .None }
-    fn measure_stock_font(_stock_index: i32) -> Option<win32_kernel32_e.ConsoleFontSpec> { .None }
+    fn icu_east_asian_width(codepoint: u32) -> Option<i32> { wb_icu_east_asian_width(codepoint) }
+    fn measure_stock_font(stock_index: i32) -> Option<win32_kernel32_e.ConsoleFontSpec> { wb_v2_measure_stock_font(stock_index) }
 
     fn user_is_valid_icon(hicon: u64) -> bool {
         if hicon == 0u64 { return false }
@@ -753,9 +753,7 @@ priv layer WaveKernel32FHost(
     fn heap_alloc(bytes: u64, zero: bool) -> u64 { wb_heap_alloc(bytes, zero) }
     fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
 
-    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
-        win32_rt_base.GuestIo.probe(addr, len, write)
-    }
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe_subpage(addr, len, write) }
 
     fn vm_first_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64> {
         wb_first_inaccessible_io(addr, len, write)
@@ -990,7 +988,7 @@ priv layer WaveKernel32FHost(
         if ok && kuser != 0u64 { kuser } else { 0x7FFE_0000u64 }
     }
 
-    fn read_kuser_shadow(_offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn read_kuser_shadow(offset: u64, len: u64) -> Option<Vec<u8>> { wb_v2_read_kuser_shadow(offset, len) }
     fn read_passive_snapshot(_ph: u64, _a: u64, _b: u64, _s: u64, _or: u64) -> Option<i32> { .None }
 
     fn read_process_memory(addr: u64, buf: u64, size: u64) -> u64 fails { win32_kernel32_f.HostWin32Error } {
@@ -1084,14 +1082,17 @@ priv layer WaveKernel32FHost(
         })
     }
 
-    fn vm_lock(_addr: u64, _size: u64) -> i32 { WB_STATUS_NOT_SUPPORTED }
-    fn vm_prefetch_range(_start: u64, _end: u64) -> bool { false }
+    fn vm_lock(addr: u64, size: u64) -> i32 { wb_v2_vm_lock(addr, size) }
+    fn vm_prefetch_range(start: u64, end: u64) -> bool { end >= start && wb_probe_subpage(start, end - start, false) }
     fn vm_discard(_addr: u64, _size: u64) -> u32 { WB_ERR_NOT_SUPPORTED }
     fn heap_all_handles() -> Vec<u64> fails { win32_kernel32_f.HostWin32Error } {
-        fail win32_kernel32_f.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+        match wb_v2_heap_all_handles() {
+            .Ok(v) => move v
+            .Err(code) => fail win32_kernel32_f.HostWin32Error { code }
+        }
     }
-    fn heap_lock(_h: u64) -> bool { false }
-    fn heap_unlock(_h: u64) -> bool { false }
+    fn heap_lock(h: u64) -> bool { wb_v2_heap_lock(h, false) }
+    fn heap_unlock(h: u64) -> bool { wb_v2_heap_lock(h, true) }
     fn heap_summary(_h: u64) -> win32_kernel32_f.HeapSummaryInfo fails { win32_kernel32_f.HostNtError } {
         fail win32_kernel32_f.HostNtError { status: WB_STATUS_NOT_SUPPORTED }
     }
@@ -1119,8 +1120,10 @@ priv layer WaveKernel32FHost(
         rep.r0 != 0u64
     }
 
-    fn register_secure_mem_callback(_cb: u64) -> i32 { WB_STATUS_NOT_SUPPORTED }
-    fn deregister_secure_mem_callback(_cb: u64) -> bool { false }
+    fn register_secure_mem_callback(cb: u64) -> i32 {
+        if wb_v2_reg_sec_mem_cb(cb, true) { WB_STATUS_SUCCESS } else { WB_STATUS_INVALID_PARAMETER }
+    }
+    fn deregister_secure_mem_callback(cb: u64) -> bool { wb_v2_reg_sec_mem_cb(cb, false) }
 
     fn loader_is_present() -> bool {
         let empty: [u8; 0] = []
@@ -1255,7 +1258,7 @@ priv layer WaveKernel32FHost(
         })
     }
 
-    fn loader_has_datafile_tag(_base: u64) -> bool { false }
+    fn loader_has_datafile_tag(base: u64) -> bool { wb_sh_get(WB_SHK_DATAFILE_TAG, base).is_some() }
 
     fn nls_resolve_lcid(lcid: u32) -> Option<win32_kernel32_f.ResolvedLocale> {
         provide { WaveKernel32CHost(sh.share()) } {
@@ -1295,7 +1298,7 @@ priv layer WaveKernel32FHost(
         }
     }
 
-    fn nls_resource_language_order() -> Vec<u16> { [] }
+    fn nls_resource_language_order() -> Vec<u16> { wb_v2_nls_lang_order() }
 
     fn nls_installed_ui_languages() -> Vec<str> {
         provide { WaveKernel32CHost(sh.share()) } {
