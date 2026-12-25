@@ -38,7 +38,11 @@ priv fn wb_kb_loc_from_c(
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_kernel32_c.Kernel32CState.new()) }
                     let (loc_opt, spec_opt) = {
-                        let l = win32_kernel32_c.resolve_lcid(mut value[0], lcid)
+                        let l = if allow_neutral {
+                            win32_kernel32_c.locale_names_sort_by_id(mut value[0], lcid)
+                        } else {
+                            win32_kernel32_c.resolve_lcid(mut value[0], lcid)
+                        }
                         let s = win32_kernel32_c.locale_names_specific_by_id(mut value[0], lcid)
                         (l, s)
                     }
@@ -51,7 +55,10 @@ priv fn wb_kb_loc_from_c(
                     }
                     match loc_opt {
                         .Some(l) => {
-                            let neutral = !l.invariant && spec_opt.is_none()
+                            let neutral = !l.invariant && match spec_opt {
+                                .Some(sp) => sp.lcid != l.lcid
+                                .None => true
+                            }
                             .Some(win32_kernelbase_ext.ResolvedLocale { lcid: l.lcid, bcp47: l.bcp47, is_neutral: neutral })
                         }
                         .None => .None

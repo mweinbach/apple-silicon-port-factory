@@ -760,12 +760,14 @@ pub fn Ws2State.getsockopt(
     optval_va: u64,
     optlen_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
-    if require_socket(st, sock).is_none() {
+    let .Some(info) = require_socket(st, sock) else {
         return SOCKET_ERROR
     }
-    if optval_va == 0 || optlen_va == 0 {
-        return fail_wsa(WSAEFAULT)
+    if optlen_va == 0 { return fail_wsa(WSAEFAULT) }
+    if level == SOL_SOCKET && (optname == SO_PROTOCOL_INFOA || optname == SO_PROTOCOL_INFOW) {
+        return getsockopt_protocol_info(info, optname == SO_PROTOCOL_INFOW, optval_va, optlen_va)
     }
+    if optval_va == 0 { return fail_wsa(WSAEFAULT) }
     let .Some((slvl, sopt)) = translate_sockopt(level, optname) else {
         return fail_wsa(WSAENOPROTOOPT)
     }

@@ -114,19 +114,16 @@ priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
         if rep.r0 != 0u64 { 0u32 } else { WH_ERR_INVALID_HANDLE }
     }
     fn token_open_thread(
-        thread_handle: u64, access: u32, open_as_self: bool,
+        thread_handle: u64, _access: u32, _open_as_self: bool,
     ) -> u64 fails { win32_advapi32_a.HostError } {
-        let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
-        defer wh_scratch_free(sc)
-        let a: [u64; 4] = [thread_handle, access.to_u64(), if open_as_self { 1u64 } else { 0u64 }, sc.0]
-        let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "kernelbase.dll", "OpenThreadToken", a) else {
-            fail .Unavailable
+        // Per-thread impersonation tokens are not yet tracked by the host;
+        // validate `thread_handle` directly (avoiding the advapi32 ->
+        // kernelbase -> kernel32 -> advapi32 forwarding cycle) and report
+        // ERROR_NO_TOKEN (1008) when the thread is not impersonating.
+        if wh_thread_tid(WH_SLOT_ADVAPI32_A, thread_handle) == 0u32 {
+            fail .Win32 { code: WH_ERR_INVALID_HANDLE }
         }
-        if r0 != 0u64 {
-            port_guest_mem.GuestMemSys.rd_u64(sc.0)
-        } else {
-            fail .Win32 { code: wh_last_err_or(WH_ERR_INVALID_HANDLE) }
-        }
+        fail .Win32 { code: 1008u32 }
     }
     fn token_duplicate_ex(
         existing: u64, access: u32, imp_level: u32, token_type: u32,

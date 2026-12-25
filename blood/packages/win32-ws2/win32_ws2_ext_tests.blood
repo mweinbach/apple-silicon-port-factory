@@ -750,3 +750,52 @@ test "ioctlsocket and transmit_file return WSAENOTSOCK before WSAStartup preserv
         assert port_guest_mem.GuestMemSys.rd_u32(argp_va) == 0xAABB_CCDDu32
     }
 }
+
+test "getsockopt SO_PROTOCOL_INFOW and SO_PROTOCOL_INFOA populate provider metadata" {
+    provide { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler.Noop, Ws2IocpHook.Noop, Ws2FileReadHook.Unavailable } {
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        port_guest_mem.zero(page, 16_384)?
+        win32_rt_base.tls_set_teb(page)
+        defer { win32_rt_base.tls_set_teb(0) }
+
+        let st = Ws2State.new()
+        defer st.destroy()
+        assert st.wsa_startup(WINSOCK_VERSION_2_2, page + 0x100u64) == 0
+        let tcp = st.socket(AF_INET.to_i32(), SOCK_STREAM, 0)
+        let udp6 = st.socket(AF_INET6.to_i32(), SOCK_DGRAM, IPPROTO_UDP)
+        assert tcp != INVALID_SOCKET && udp6 != INVALID_SOCKET
+
+        let len_va = page + 0x400u64
+        let out_va = page + 0x501u64 // unaligned
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 16u32)
+        assert st.getsockopt(tcp, SOL_SOCKET, SO_PROTOCOL_INFOW, out_va, len_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAEFAULT
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == WSAPROTOCOL_INFOW_SIZE.to_u32()
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 1024u32)
+        assert st.getsockopt(tcp, SOL_SOCKET, SO_PROTOCOL_INFOW, 0u64, len_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAEFAULT
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == WSAPROTOCOL_INFOW_SIZE.to_u32()
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, 1024u32)
+        assert st.getsockopt(tcp, SOL_SOCKET, SO_PROTOCOL_INFOW, out_va, len_va) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == WSAPROTOCOL_INFOW_SIZE.to_u32()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 76u64) == AF_INET.to_u32()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 88u64) == SOCK_STREAM.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 92u64) == IPPROTO_TCP.cast_unsigned()
+
+        port_guest_mem.GuestMemSys.wr_u32(len_va, WSAPROTOCOL_INFOA_SIZE.to_u32())
+        assert st.getsockopt(udp6, SOL_SOCKET, SO_PROTOCOL_INFOA, out_va, len_va) == 0
+        assert port_guest_mem.GuestMemSys.rd_u32(len_va) == WSAPROTOCOL_INFOA_SIZE.to_u32()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 76u64) == AF_INET6.to_u32()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 88u64) == SOCK_DGRAM.cast_unsigned()
+        assert port_guest_mem.GuestMemSys.rd_u32(out_va + 92u64) == IPPROTO_UDP.cast_unsigned()
+
+        assert st.setsockopt(tcp, SOL_SOCKET, SO_PROTOCOL_INFOW, out_va, WSAPROTOCOL_INFOW_SIZE.to_i32()) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOPROTOOPT
+        assert st.getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_PROTOCOL_INFOW, out_va, len_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOTSOCK
+        assert st.closesocket(tcp) == 0 && st.closesocket(udp6) == 0
+    }
+}

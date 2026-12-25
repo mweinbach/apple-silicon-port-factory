@@ -324,6 +324,7 @@ pub struct UgaBootExt {
     priv dead_key_state: u32
     priv spi: SpiSettings
     priv event_sources: Set<u64>
+    priv timers: Set<str>
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -370,6 +371,7 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         dead_key_state: 0u32
         spi: SpiSettings.default_settings()
         event_sources: Set.new()
+        timers: Set.new()
     }
 }
 
@@ -388,6 +390,22 @@ pub fn effective_wndproc(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
         return w.wndproc_va
     }
     0u64
+}
+
+priv fn effective_window_style(state: UserGdiAdvapiState, hwnd: u64) -> u32 {
+    if hwnd == HWND_DESKTOP_PSEUDO || hwnd == 0u64 { return 0u32 }
+    state.ext.style_ov.lookup(hwnd) ?? (match state.user32.get_window(hwnd) {
+        .Some(w) => w.style
+        .None => 0u32
+    })
+}
+
+priv fn window_chrome_padding(style: u32) -> (i32, i32) {
+    let has_cap = (style & WS_CAPTION) == WS_CAPTION
+    let has_frame = (style & WS_THICKFRAME) != 0u32
+    let bx = if has_frame { 8i32 } else if has_cap { 3i32 } else { 0i32 }
+    let top_pad = if has_cap { 31i32 } else { bx }
+    (bx, top_pad)
 }
 
 priv fn effective_window_rect(state: UserGdiAdvapiState, hwnd: u64) -> Option<Rect> {
@@ -688,7 +706,10 @@ priv fn dispatch_boot_export(
         }
         "GetClientRect" => {
             let .Some(r) = effective_window_rect(state, args.rcx) else { return .Some(0u64) }
-            let cr = Rect { left: 0, top: 0, right: r.right - r.left, bottom: r.bottom - r.top }
+            let (bx, top_pad) = window_chrome_padding(effective_window_style(state, args.rcx))
+            let cw = std.num.max(0i32, (r.right - r.left) - bx * 2i32)
+            let ch = std.num.max(0i32, (r.bottom - r.top) - (top_pad + bx))
+            let cr = Rect { left: 0, top: 0, right: cw, bottom: ch }
             .Some(if write_rect_guest(args.rdx, cr) { 1u64 } else { 0u64 })
         }
         "GetWindowRect" => {
@@ -697,11 +718,7 @@ priv fn dispatch_boot_export(
         }
         "AdjustWindowRectEx" => {
             let .Some(r) = try_read_rect_guest(args.rcx) else { return .Some(0u64) }
-            let style = low_u32(args.rdx)
-            let has_cap = (style & WS_CAPTION) == WS_CAPTION
-            let has_frame = (style & WS_THICKFRAME) != 0u32
-            let bx = if has_frame { 8i32 } else if has_cap { 3i32 } else { 0i32 }
-            let top_pad = if has_cap { 31i32 } else { bx }
+            let (bx, top_pad) = window_chrome_padding(low_u32(args.rdx))
             let out = Rect { left: r.left - bx, top: r.top - top_pad, right: r.right + bx, bottom: r.bottom + bx }
             .Some(if write_rect_guest(args.rcx, out) { 1u64 } else { 0u64 })
         }
@@ -1010,7 +1027,8 @@ priv fn dispatch_boot_export(
             .Some(register_raw_input_devices_impl(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
         }
         "RegisterHotKey" | "UnregisterHotKey"
-        | "UnregisterDeviceNotification" | "KillTimer" | "EndPaint" => .Some(1u64)
+        | "UnregisterDeviceNotification" | "EndPaint" => .Some(1u64)
+        "KillTimer" => .Some(if state.ext.timers.remove("${args.rcx}:${args.rdx}") { 1u64 } else { 0u64 })
         "MessageBoxW" | "MessageBoxA" => .Some(1u64)
         "GetWindowPlacement" => {
             let va = args.rdx
@@ -1023,8 +1041,9 @@ priv fn dispatch_boot_export(
             .Some(1u64)
         }
         "SetTimer" => {
-            let id = args.rdx
-            .Some(if id != 0u64 { id } else { alloc_pseudo(mut state.ext) })
+            let id = if args.rdx != 0u64 { args.rdx } else { alloc_pseudo(mut state.ext) }
+            let _ = state.ext.timers.insert("${args.rcx}:${id}")
+            .Some(id)
         }
         "RegisterDeviceNotificationW" => .Some(alloc_pseudo(mut state.ext))
         "BeginPaint" => {

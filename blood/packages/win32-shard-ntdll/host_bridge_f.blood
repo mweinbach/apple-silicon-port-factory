@@ -7,8 +7,94 @@ namespace win32_shard_ntdll
 // 9. `WaveWintrustExtHost` (`win32_wintrust_ext`, slot `0x61`)
 // ---------------------------------------------------------------------------
 
+priv const WH_WT_ERR_FILE_EXISTS: u32 = 80u32
+priv const WH_WT_ATTR_DIR: u32 = 0x0010u32
+priv const WH_WT_ATTR_REPARSE: u32 = 0x0400u32
+
 priv fn wh_wt_status(ok: bool, err: u32) -> win32_wintrust_ext.HostStatus {
     if ok { win32_wintrust_ext.HostStatus.success() } else { win32_wintrust_ext.HostStatus.fail(err) }
+}
+
+priv fn wh_wt_vfs_resolve(
+    win_path: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = std.bytes.of_str(win_path)
+    let (rc, _rep, out) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, 0u16, 0u64, 0u64, 0u64, raw.view_of(), 4096u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && !out.is_empty() {
+        (try std.text.from_utf8(out)).ok()
+    } else {
+        .None
+    }
+}
+
+priv fn wh_wt_create_dir_w(
+    win_path: str,
+) -> (bool, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(sc) = wh_scratch_alloc(enc.len()) else { return (false, WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    if !wh_stage_bytes(sc.0, enc.view_of()) { return (false, WH_ERR_NOACCESS) }
+    let a: [u64; 2] = [sc.0, 0u64]
+    wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DIR_OP, 0u64, a, WH_ERR_PATH_NOT_FOUND)
+}
+
+priv fn wh_wt_dir_ensure_no_symlink(
+    win_path: str,
+    create: bool,
+) -> win32_wintrust_ext.HostStatus needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if win_path.len() < 3u64 || win_path.byte(1u64) != 58u8 {
+        return win32_wintrust_ext.HostStatus.fail(WH_ERR_PATH_NOT_FOUND)
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let .Some(target_host) = wh_wt_vfs_resolve(win_path) else {
+        return win32_wintrust_ext.HostStatus.fail(WH_ERR_PATH_NOT_FOUND)
+    }
+    let n = win_path.len()
+    let i: u64 = 3u64
+    while i <= n {
+        let at_end = i == n
+        if at_end || win_path.byte(i) == 92u8 || win_path.byte(i) == 47u8 {
+            if i > 3u64 && win_path.byte(i - 1u64) != 92u8 && win_path.byte(i - 1u64) != 47u8 {
+                let sub = win_path[0u64..i].clone()
+                let check_step = true
+                if !at_end {
+                    match wh_wt_vfs_resolve(sub) {
+                        .Some(sub_host) => {
+                            let same_mount = target_host == sub_host
+                                || (target_host.starts_with(sub_host)
+                                    && (sub_host.ends_with("/") || target_host.byte(sub_host.len()) == 47u8))
+                            if !same_mount { check_step = false }
+                        }
+                        .None => { check_step = false }
+                    }
+                }
+                if check_step {
+                    let attrs = wh_file_attrs_w(sub)
+                    if attrs == 0xFFFF_FFFFu32 {
+                        if !create {
+                            return win32_wintrust_ext.HostStatus.fail(wh_last_err_or(WH_ERR_PATH_NOT_FOUND))
+                        }
+                        let (ok, err) = wh_wt_create_dir_w(sub)
+                        if !ok && err != WH_ERR_ALREADY_EXISTS && err != WH_WT_ERR_FILE_EXISTS {
+                            return win32_wintrust_ext.HostStatus.fail(err)
+                        }
+                        attrs = wh_file_attrs_w(sub)
+                        if attrs == 0xFFFF_FFFFu32 {
+                            return win32_wintrust_ext.HostStatus.fail(wh_last_err_or(WH_ERR_PATH_NOT_FOUND))
+                        }
+                    }
+                    if (attrs & WH_WT_ATTR_REPARSE) != 0u32 || (attrs & WH_WT_ATTR_DIR) == 0u32 {
+                        return win32_wintrust_ext.HostStatus.fail(WH_ERR_ACCESS_DENIED)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    win32_rt_base.tls_set_last_error(saved_le)
+    win32_wintrust_ext.HostStatus.success()
 }
 
 priv fn wh_wt_img_cert_data(
@@ -101,8 +187,8 @@ priv layer WaveWintrustExtHost: win32_wintrust_ext.WintrustExtHost needs {
     fn system_dir() -> str { wh_special_dir_w(2u64, "C:\\Windows\\System32") }
     fn path_absolute(win_path: str) -> Option<str> { .Some(wh_full_path_w(win_path) ?? win_path.clone()) }
     fn is_dos_device_name(win_path: str) -> bool { wh_v2_is_dos_device_name(win_path) }
-    fn dir_ensure_no_symlink(_win_path: str, _create: bool) -> win32_wintrust_ext.HostStatus {
-        win32_wintrust_ext.HostStatus.fail(WH_ERR_NOT_SUPPORTED)
+    fn dir_ensure_no_symlink(win_path: str, create: bool) -> win32_wintrust_ext.HostStatus {
+        wh_wt_dir_ensure_no_symlink(win_path, create)
     }
     fn file_open(win_path: str, access: u32, disposition: u32, flags: u32) -> win32_wintrust_ext.HostU64 {
         match wh_file_open_w(win_path, access, 7u32, disposition, flags) {

@@ -1029,3 +1029,58 @@ pub fn Ws2State.wsa_recv_msg_with_iocp(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
     wsa_recv_msg_impl(mut st, sock, msg_va, bytes_recvd_va, overlapped_va, completion_routine_va)
 }
+
+/// `getsockopt(SOL_SOCKET, SO_PROTOCOL_INFOA | SO_PROTOCOL_INFOW)`.
+priv fn getsockopt_protocol_info(
+    info: SocketInfo,
+    wide: bool,
+    optval_va: u64,
+    optlen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(cap_raw) = try port_guest_mem.rd_u32(optlen_va) else {
+        return fail_wsa(WSAEFAULT)
+    }
+    let cap_i = cap_raw.cast_signed()
+    let total = if wide { WSAPROTOCOL_INFOW_SIZE } else { WSAPROTOCOL_INFOA_SIZE }
+    let needed = total.to_u32()
+    if cap_i <= 0 {
+        return fail_wsa(WSAEFAULT)
+    }
+    if optval_va == 0u64 || cap_i.cast_unsigned() < needed {
+        let _ = (try port_guest_mem.wr_u32(optlen_va, needed)).is_ok()
+        return fail_wsa(WSAEFAULT)
+    }
+    if (try port_guest_mem.zero(optval_va, total)).is_err() {
+        return fail_wsa(WSAEFAULT)
+    }
+    let is_v4 = info.family == AF_INET
+    let is_v6 = info.family == AF_INET6
+    if !is_v4 && !is_v6 {
+        return fail_wsa(WSAEPROTONOSUPPORT)
+    }
+    let is_tcp = info.socktype == SOCK_STREAM && (info.protocol == 0 || info.protocol == IPPROTO_TCP)
+    let is_udp = info.socktype == SOCK_DGRAM && (info.protocol == 0 || info.protocol == IPPROTO_UDP)
+    if !is_tcp && !is_udp {
+        return fail_wsa(WSAEPROTONOSUPPORT)
+    }
+    let sflags: u32 = if is_udp { 0x0002_0209u32 } else { 0x0002_0066u32 }
+    let guid = if is_v4 { tcp_v4_provider_guid() } else { tcp_v6_provider_guid() }
+    let cat_id: u32 = if is_v4 {
+        if is_tcp { 1001u32 } else { 1002u32 }
+    } else if is_tcp {
+        1003u32
+    } else {
+        1004u32
+    }
+    let eff_proto = if is_tcp { IPPROTO_TCP } else { IPPROTO_UDP }
+    let label = if is_v4 {
+        if is_tcp { "MSAFD Tcpip [TCP/IP]" } else { "MSAFD Tcpip [UDP/IP]" }
+    } else if is_tcp {
+        "MSAFD Tcpip [TCP/IPv6]"
+    } else {
+        "MSAFD Tcpip [UDP/IPv6]"
+    }
+    write_protocol_info(optval_va, wide, sflags, guid, cat_id, info.family.to_i32(), info.socktype, eff_proto, 0u32, label)
+    let _ = (try port_guest_mem.wr_u32(optlen_va, needed)).is_ok()
+    0
+}

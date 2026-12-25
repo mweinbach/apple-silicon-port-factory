@@ -333,5 +333,44 @@ test "p1 behavioral FlushFileBuffers read-only and SetFileAttributesW fchmod" {
         )
         assert hn != INVALID_HANDLE_VALUE
         assert close_handle(mut nt, hn) == 1u32
+
+        // SetFileAttributesW preserves HIDDEN/SYSTEM on files and SYSTEM/READONLY on dirs (via Kernel32State).
+        let hs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+        assert set_file_attributes_w_with_state(mut state, mut nt, path_va, hs) == 1u32
+        assert (get_file_attributes_w_with_state(state, mut nt, path_va) & hs) == hs
+        assert get_file_attributes_ex_w_with_state(state, mut nt, path_va, GET_FILE_EX_INFO_STANDARD, ex_va) == 1u32
+        assert ((guest_read_u32(ex_va) ?? 0u32) & hs) == hs
+        assert set_file_attributes_w_with_state(mut state, mut nt, path_va, win32_ntdll.FILE_ATTRIBUTE_NORMAL) == 1u32
+        assert get_file_attributes_w_with_state(state, mut nt, path_va) == win32_ntdll.FILE_ATTRIBUTE_NORMAL
+
+        let dir_va = buf + 0x580u64
+        write_wstr(dir_va, "C:\\sub")
+        let dflags = win32_ntdll.FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_SYSTEM
+        assert set_file_attributes_w_with_state(mut state, mut nt, dir_va, dflags) == 1u32
+        assert (get_file_attributes_w_with_state(state, mut nt, dir_va) & dflags) == dflags
+
+        // GetLongPathNameW canonicalizes on-disk case without touching symlink target basenames.
+        let mixed_dir = std.path.join(tmp.path(), "MixedDir")
+        std.sys.Fs.create_dir(mixed_dir)?
+        let mixed_file = std.path.join(mixed_dir, "Sample.txt")
+        std.sys.Fs.write(mixed_file, std.bytes.of_str("ok"))?
+        let lp_in = buf + 0x600u64
+        let lp_out = buf + 0x700u64
+        write_wstr(lp_in, "C:\\mixeddir\\sample.txt")
+        let need = get_long_path_name_w_fs(nt, lp_in, 0u64, 0u32)
+        assert need == 23u32
+        let got = get_long_path_name_w_fs(nt, lp_in, lp_out, need)
+        assert got == 22u32
+        assert (read_guest_wstr(lp_out, 0u32) ?? "") == "C:\\MixedDir\\Sample.txt"
+        write_wstr(lp_in, "C:\\MixedDir\\*.txt")
+        assert get_long_path_name_w_fs(nt, lp_in, lp_out, 64u32) == 0u32
+        assert get_last_error() == ERROR_INVALID_NAME
+
+        // LocalFree double-free sets ERROR_INVALID_HANDLE (6), matching Win32.
+        let blk = local_alloc(mut nt, LPTR, 64u64)
+        assert blk != 0u64
+        assert local_free(mut nt, blk) == 0u64
+        assert local_free(mut nt, blk) == blk
+        assert get_last_error() == ERROR_INVALID_HANDLE
     }
 }

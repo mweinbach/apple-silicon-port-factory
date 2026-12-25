@@ -1074,14 +1074,12 @@ priv fn wb_v2_terminate_job(
 }
 
 priv fn wb_v2_wow64_fs_redir(
-    disable: u32,
-    prev_va: u64,
+    _disable: u32,
+    _prev_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if wb_peer_call_u64(WB_GSLOT_KERNEL32_D, "ntdll.dll", "RtlWow64EnableFsRedirectionEx", false, true, [disable.to_u64(), prev_va]) is .Some(st_u) {
-        wb_i32_lo(st_u)
-    } else {
-        WB_STATUS_NOT_IMPLEMENTED
-    }
+    // Native AMD64 processes have no WoW64 FS redirection (`ntdll.dll!RtlWow64EnableFsRedirectionEx`
+    // is intentionally unexported and returns `STATUS_NOT_IMPLEMENTED` without writing `prev_va`).
+    WB_STATUS_NOT_IMPLEMENTED
 }
 
 priv fn wb_v2_queue_apc(
@@ -1168,8 +1166,9 @@ priv fn wb_v2_supported_arches() -> Option<win32_kernel32_e.SupportedArchResult>
     defer wb_free_scratch(sc)
     let st_u = wb_call_fwd_u64(port_wave_abi.WAVE_OP_SYS_INFO, 4u64, [230u64, sc.0, 32u64, sc.0 + 32u64])
     let _ = st_u
-    // This runtime is native x86-64 guest execution (IMAGE_FILE_MACHINE_AMD64 = 0x8664).
-    .Some(win32_kernel32_e.SupportedArchResult { status: WB_STATUS_SUCCESS, machines: [0x8664u32] })
+    // Native x86-64 guest execution: IMAGE_FILE_MACHINE_AMD64 (0x8664) with
+    // KernelMode (bit 16) and UserMode (bit 17) enabled (0x0003_8664).
+    .Some(win32_kernel32_e.SupportedArchResult { status: WB_STATUS_SUCCESS, machines: [0x0003_8664u32] })
 }
 
 priv fn wb_v2_reg_sec_mem_cb(

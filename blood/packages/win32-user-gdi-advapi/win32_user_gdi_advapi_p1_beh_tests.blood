@@ -188,6 +188,45 @@ test "p1 behavioral GetSystemMetrics SystemParametersInfo and CCD virtual mode" 
         assert dispatch_export(mut st, DLL_USER32, "GetDisplayConfigBufferSizes", Win64Args.from_regs(qflags, np_va, nm_va, 0, 0)) == .Some(0u64)
         assert guest_read_u32(np_va) == .Some(1u32)
         assert guest_read_u32(nm_va) == .Some(3u32)
+
+        // GetClientRect inverts AdjustWindowRectEx chrome padding, honors style_ov, and clamps >= 0.
+        let rc_va = page + 0x300u64
+        let ws_overlappedwindow: u32 = 0x00CF_0000u32
+        assert write_rect_guest(rc_va, Rect { left: 0, top: 0, right: 256, bottom: 192 })
+        assert dispatch_export(mut st, DLL_USER32, "AdjustWindowRectEx", Win64Args.from_regs(rc_va, ws_overlappedwindow.to_u64(), 0, 0, 0)) == .Some(1u64)
+        let adj = try_read_rect_guest(rc_va) ?? Rect { left: 0, top: 0, right: 0, bottom: 0 }
+        let ow = adj.right - adj.left
+        let oh = adj.bottom - adj.top
+        assert ow == 272i32 && oh == 231i32
+        let hw = create_window_ex_w(mut st.user32, CreateWindowExArgs {
+            class_name: ATOM_DIALOG.to_u64()
+            style: ws_overlappedwindow
+            width: ow
+            height: oh
+        })
+        assert hw != 0u64
+        assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(hw, rc_va, 0, 0, 0)) == .Some(1u64)
+        assert try_read_rect_guest(rc_va) == .Some(Rect { left: 0, top: 0, right: 256, bottom: 192 })
+        // Resize via SetWindowPos to adjusted 320x200 -> outer 336x239 -> client 320x200.
+        let rsp = page + 0x400u64
+        let _ = guest_write_u64(rsp + 0x28u64, 336u64)
+        let _ = guest_write_u64(rsp + 0x30u64, 239u64)
+        let _ = guest_write_u64(rsp + 0x38u64, SWP_NOMOVE.to_u64())
+        assert dispatch_export(mut st, DLL_USER32, "SetWindowPos", Win64Args.from_regs(hw, 0, 0, 0, rsp)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(hw, rc_va, 0, 0, 0)) == .Some(1u64)
+        assert try_read_rect_guest(rc_va) == .Some(Rect { left: 0, top: 0, right: 320, bottom: 200 })
+        // Tiny outer rect smaller than chrome clamps to 0x0.
+        let _ = guest_write_u64(rsp + 0x28u64, 10u64)
+        let _ = guest_write_u64(rsp + 0x30u64, 20u64)
+        assert dispatch_export(mut st, DLL_USER32, "SetWindowPos", Win64Args.from_regs(hw, 0, 0, 0, rsp)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(hw, rc_va, 0, 0, 0)) == .Some(1u64)
+        assert try_read_rect_guest(rc_va) == .Some(Rect { left: 0, top: 0, right: 0, bottom: 0 })
+        // Style override to borderless (0) drops chrome; desktop pseudo-HWND stays full display.
+        let _ = dispatch_export(mut st, DLL_USER32, "SetWindowLongPtrW", Win64Args.from_regs(hw, (-16i32).cast_unsigned().to_u64(), 0u64, 0, 0))
+        assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(hw, rc_va, 0, 0, 0)) == .Some(1u64)
+        assert try_read_rect_guest(rc_va) == .Some(Rect { left: 0, top: 0, right: 10, bottom: 20 })
+        assert dispatch_export(mut st, DLL_USER32, "GetClientRect", Win64Args.from_regs(HWND_DESKTOP_PSEUDO, rc_va, 0, 0, 0)) == .Some(1u64)
+        assert try_read_rect_guest(rc_va) == .Some(Rect { left: 0, top: 0, right: clamp_u32_to_i32(st.display.width), bottom: clamp_u32_to_i32(st.display.height) })
         set_last_error(saved_err)
     }
 }
@@ -210,5 +249,16 @@ test "register_exports_at preserves pre-registered RegDeleteTreeW and keeps stan
         let st = UserGdiAdvapiState.new()
         defer st.gdi32.destroy()
         assert dispatch_by_id(mut st, 158u32, Win64Args.default()) == .Some(120u64)
+
+        // KillTimer tracks armed (hwnd, id) timers and returns 0 for unknown IDs.
+        let hwnd = 0x12340u64
+        assert dispatch_export(mut st, DLL_USER32, "KillTimer", Win64Args.from_regs(hwnd, 0xABCDu64, 0, 0, 0)) == .Some(0u64)
+        assert dispatch_export(mut st, DLL_USER32, "SetTimer", Win64Args.from_regs(hwnd, 0xABCDu64, 50, 0, 0)) == .Some(0xABCDu64)
+        assert dispatch_export(mut st, DLL_USER32, "KillTimer", Win64Args.from_regs(hwnd, 0xABCDu64, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "KillTimer", Win64Args.from_regs(hwnd, 0xABCDu64, 0, 0, 0)) == .Some(0u64)
+        let auto_id = dispatch_export(mut st, DLL_USER32, "SetTimer", Win64Args.from_regs(0u64, 0u64, 25, 0, 0)) ?? 0u64
+        assert auto_id != 0u64
+        assert dispatch_export(mut st, DLL_USER32, "KillTimer", Win64Args.from_regs(0u64, auto_id, 0, 0, 0)) == .Some(1u64)
+        assert dispatch_export(mut st, DLL_USER32, "KillTimer", Win64Args.from_regs(0u64, auto_id, 0, 0, 0)) == .Some(0u64)
     }
 }

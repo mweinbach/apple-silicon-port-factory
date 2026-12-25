@@ -258,7 +258,7 @@ priv fn find_first_with_dir_host(
         let mtime: u64 = 0u64
         let size: u64 = 0u64
         if (try std.sys.Fs.lstat(full_host)) is .Ok(meta) {
-            attrs = file_attrs_from_lstat(full_host, meta)
+            attrs = apply_file_attr_overlay(state, full_host, meta, file_attrs_from_lstat(full_host, meta))
             mtime = win32_ntdll.timestamp_to_filetime(meta.modified)
             ctime = if meta.changed.ns != 0 { win32_ntdll.timestamp_to_filetime(meta.changed) } else { mtime }
             size = if (meta.kind is .Dir) || (meta.kind is .Symlink) { 0u64 } else { meta.len }
@@ -769,6 +769,7 @@ pub fn get_file_information_by_handle(
         if st_res is .Ok(meta) {
             let dev_lo = (meta.dev & 0xFFFF_FFFFu64).to_u32()
             if dev_lo != 0u32 { vol_serial = dev_lo }
+            attrs = apply_file_attr_overlay(state, "", meta, attrs)
             file_index = if meta.inode != 0u64 {
                 meta.inode
             } else {

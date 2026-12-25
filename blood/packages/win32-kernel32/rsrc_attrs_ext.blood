@@ -7,24 +7,86 @@ namespace win32_kernel32
 
 priv const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813u32
 priv const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815u32
+priv const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002u32
+priv const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004u32
+priv const FILE_ATTR_OVERRIDE_MASK: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+priv const DIR_ATTR_OVERRIDE_MASK: u32 = FILE_ATTR_OVERRIDE_MASK | win32_ntdll.FILE_ATTRIBUTE_READONLY
 
-/// Apply `FILE_ATTRIBUTE_READONLY` on a resolved host file path.
-/// Only toggles POSIX write bits (`0o222`) on native regular files; leaves
-/// directories and in-memory test filesystems untouched.
-priv fn set_file_attributes_host(
+priv fn file_attr_override_key(host: str, meta: std.sys.Stat) -> Option<str> {
+    if meta.inode != 0u64 {
+        .Some("i:${meta.dev}:${meta.inode}")
+    } else if !host.is_empty() {
+        .Some("p:${host}")
+    } else {
+        .None
+    }
+}
+
+priv fn remember_file_attr_override(
+    mut state: Kernel32State,
+    host: str,
+    meta: std.sys.Stat,
+    attrs: u32,
+) {
+    let .Some(key) = file_attr_override_key(host, meta) else { return }
+    let mask = if meta.kind is .Dir { DIR_ATTR_OVERRIDE_MASK } else { FILE_ATTR_OVERRIDE_MASK }
+    let kept = attrs & mask
+    if kept != 0u32 {
+        state.file_attrs.insert(key, kept)
+    } else {
+        let _ = state.file_attrs.remove(key)
+    }
+}
+
+priv fn apply_file_attr_overlay(
+    state: Kernel32State,
+    host: str,
+    meta: std.sys.Stat,
+    base_attrs: u32,
+) -> u32 {
+    if (meta.kind is .Symlink) || state.file_attrs.len() == 0u64 {
+        return base_attrs
+    }
+    let .Some(key) = file_attr_override_key(host, meta) else { return base_attrs }
+    let .Some(extra) = state.file_attrs.lookup(key) else { return base_attrs }
+    let is_dir = (base_attrs & win32_ntdll.FILE_ATTRIBUTE_DIRECTORY) != 0u32
+    let mask = if is_dir { DIR_ATTR_OVERRIDE_MASK } else { FILE_ATTR_OVERRIDE_MASK }
+    let cleared = base_attrs & (0xFFFF_FFFFu32 ^ (mask | win32_ntdll.FILE_ATTRIBUTE_NORMAL))
+    let combined = cleared | (extra & mask)
+    if combined == 0u32 { win32_ntdll.FILE_ATTRIBUTE_NORMAL } else { combined }
+}
+
+priv fn set_file_attributes_host_opt_state(
     host: str,
     attrs: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    let meta = match (try std.sys.Fs.stat(host)) {
+) -> Option<(str, std.sys.Stat)> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let target = host.clone()
+    let meta = match (try std.sys.Fs.lstat(target)) {
         .Ok(m) => m
         .Err(e) => {
             set_last_error_raw(map_io_error(e))
-            return 0u32
+            return .None
+        }
+    }
+    if meta.kind is .Symlink {
+        target = match (try std.sys.Fs.resolve(target)) {
+            .Ok(r) => move r
+            .Err(e) => {
+                set_last_error_raw(map_io_error(e))
+                return .None
+            }
+        }
+        meta = match (try std.sys.Fs.lstat(target)) {
+            .Ok(m) => m
+            .Err(e) => {
+                set_last_error_raw(map_io_error(e))
+                return .None
+            }
         }
     }
     let mode_u32 = meta.mode.to_u32()
     if (meta.kind is .Dir) || mode_u32 == 0u32 {
-        return 1u32
+        return .Some((move target, meta))
     }
     let want_ro = (attrs & win32_ntdll.FILE_ATTRIBUTE_READONLY) != 0u32
     let cur_mode = mode_u32 & 0o7777u32
@@ -34,28 +96,237 @@ priv fn set_file_attributes_host(
         cur_mode | 0o200u32
     }
     if new_mode == cur_mode {
-        return 1u32
+        return .Some((move target, meta))
     }
-    let fd = match (try std.sys.Fs.open(host, .Read)) {
+    let fd = match (try std.sys.Fs.open(target, .Read)) {
         .Ok(f) => move f
         .Err(e) => {
             set_last_error_raw(map_io_error(e))
-            return 0u32
+            return .None
         }
     }
     if std.sys.Fs.native_fd(fd).is_none() {
         std.sys.Fs.close_quiet(move fd)
-        return 1u32
+        return .Some((move target, meta))
     }
     let res = try std.sys.set_file_mode(fd, new_mode)
     std.sys.Fs.close_quiet(move fd)
     match res {
-        .Ok(()) => 1u32
+        .Ok(()) => .Some((move target, meta))
         .Err(e) => {
             set_last_error_raw(map_io_error(e))
-            0u32
+            .None
         }
     }
+}
+
+/// Apply `FILE_ATTRIBUTE_READONLY` on a resolved host file path.
+/// Only toggles POSIX write bits (`0o222`) on native regular files; leaves
+/// directories and in-memory test filesystems untouched.
+priv fn set_file_attributes_host(
+    host: str,
+    attrs: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if set_file_attributes_host_opt_state(host, attrs).is_some() { 1u32 } else { 0u32 }
+}
+
+priv fn set_file_attributes_w_with_state(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    path_va: u64,
+    attrs: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(path_va, ERROR_PATH_NOT_FOUND) else { return 0u32 }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0u32 }
+    let .Some((target, meta)) = set_file_attributes_host_opt_state(host, attrs) else { return 0u32 }
+    remember_file_attr_override(mut state, target, meta, attrs)
+    1u32
+}
+
+priv fn get_file_attributes_host_with_state(
+    state: Kernel32State,
+    host: str,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let meta = try {
+        std.sys.Fs.lstat(host)?
+    } catch {
+        e => {
+            set_last_error_raw(map_io_error(e))
+            return INVALID_FILE_ATTRIBUTES
+        }
+    }
+    apply_file_attr_overlay(state, host, meta, file_attrs_from_lstat(host, meta))
+}
+
+priv fn get_file_attributes_a_with_state(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host_with_state(state, host)
+}
+
+priv fn get_file_attributes_w_with_state(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else {
+        return INVALID_FILE_ATTRIBUTES
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return INVALID_FILE_ATTRIBUTES }
+    get_file_attributes_host_with_state(state, host)
+}
+
+priv fn get_file_attributes_ex_host_with_state(
+    state: Kernel32State,
+    host: str,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if get_file_attributes_ex_host(host, info_va) == 0u32 {
+        return 0u32
+    }
+    if state.file_attrs.len() == 0u64 {
+        return 1u32
+    }
+    if (try std.sys.Fs.lstat(host)) is .Ok(meta) {
+        let cur = guest_read_u32(info_va) ?? 0u32
+        let overlaid = apply_file_attr_overlay(state, host, meta, cur)
+        if overlaid != cur {
+            let _ = guest_write_u32(info_va, overlaid)
+        }
+    }
+    1u32
+}
+
+priv fn get_file_attributes_ex_a_with_state(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0u32 }
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0u32 }
+    get_file_attributes_ex_host_with_state(state, host, info_va)
+}
+
+priv fn get_file_attributes_ex_w_with_state(
+    state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    lp_file_name: u64,
+    info_level: u32,
+    info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0u32 }
+    if info_level != GET_FILE_EX_INFO_STANDARD || info_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0u32 }
+    get_file_attributes_ex_host_with_state(state, host, info_va)
+}
+
+priv fn k32_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Clean-room `GetLongPathNameW` with on-disk directory-entry case canonicalization.
+/// Validates existence, rejects wildcards, preserves separators and any `\\?\` prefix,
+/// and never substitutes a symlink target's basename.
+priv fn get_long_path_name_w_fs(
+    nt: win32_ntdll.NtdllState,
+    src_va: u64,
+    dst_va: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(path) = read_guest_wstr(src_va, ERROR_INVALID_PARAMETER) else { return 0u32 }
+    if path.is_empty() {
+        set_last_error_raw(ERROR_PATH_NOT_FOUND)
+        return 0u32
+    }
+    let has_ext = path.starts_with("\\\\?\\")
+    let scan_start = if has_ext { 4u64 } else { 0u64 }
+    let n = path.len()
+    for i in scan_start..n {
+        let b = path.byte(i)
+        if b == 42u8 || b == 63u8 {
+            set_last_error_raw(ERROR_INVALID_NAME)
+            return 0u32
+        }
+    }
+    let .Some(target_host) = resolve_ci_imm(nt, path) else { return 0u32 }
+    if (try std.sys.Fs.lstat(target_host)) is .Err(e) {
+        set_last_error_raw(map_io_error(e))
+        return 0u32
+    }
+    if !has_ext && path.starts_with("\\\\") {
+        return write_sized_wstr(dst_va, cap, path, false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos = 0u64
+    if has_ext {
+        out.push_str("\\\\?\\")
+        pos = 4u64
+    }
+    while pos < n {
+        let sep = pos
+        while sep < n && path.byte(sep) != 92u8 && path.byte(sep) != 47u8 {
+            sep += 1u64
+        }
+        let comp = path[pos..sep]
+        let has_colon = comp.contains(":")
+        let replaced = false
+        if !comp.is_empty() && comp != "." && comp != ".." && !has_colon {
+            let parent_win = if pos == 0u64 { "." } else { path[0u64..pos].clone() }
+            if (try nt.vfs.resolve_case_insensitive(parent_win)) is .Ok(parent_host) {
+                if (try std.sys.Fs.list(parent_host)) is .Ok(entries) {
+                    let match_name: Option<str> = .None
+                    for i in 0u64..entries.len() {
+                        let cand = entries[i].name
+                        if cand == comp {
+                            match_name = .None
+                            break
+                        }
+                        if k32_ascii_eq_ci(cand, comp) {
+                            match_name = .Some(cand.clone())
+                        }
+                    }
+                    if match_name is .Some(sp) {
+                        out.push_str(sp)
+                        replaced = true
+                    }
+                }
+            }
+        }
+        if !replaced {
+            out.push_str(comp)
+        }
+        if sep < n {
+            out.push_byte(path.byte(sep))
+            pos = sep + 1u64
+        } else {
+            pos = sep
+        }
+    }
+    let final_path = (try out.to_str()).ok() ?? path
+    write_sized_wstr(dst_va, cap, final_path, false)
 }
 
 @derive(Copy)

@@ -396,7 +396,17 @@ priv fn wh_file_read_at(
     len: u64,
 ) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if offset > 0x7FFF_FFFF_FFFF_FFFFu64 { return .Err(WH_ERR_INVALID_PARAMETER) }
-    let _ = wh_file_seek(h, offset.cast_signed(), 0u32)?
+    let saved_pos = wh_file_seek(h, 0i64, 1u32)?
+    if saved_pos != offset {
+        let _ = wh_file_seek(h, offset.cast_signed(), 0u32)?
+    }
+    defer {
+        if saved_pos <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            let le = win32_rt_base.tls_get_last_error()
+            let _ = wh_file_seek(h, saved_pos.cast_signed(), 0u32)
+            win32_rt_base.tls_set_last_error(le)
+        }
+    }
     wh_file_read(h, len)
 }
 
