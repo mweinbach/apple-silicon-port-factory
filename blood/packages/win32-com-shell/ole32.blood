@@ -217,7 +217,7 @@ pub fn co_initialize_ex(
     mut state: ComShellState,
     pv_reserved: u64,
     dw_co_init: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_initialize_ex_for_thread(mut state, current_tid(), pv_reserved, dw_co_init)
 }
 
@@ -225,12 +225,12 @@ pub fn co_initialize_ex(
 pub fn co_initialize(
     mut state: ComShellState,
     pv_reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_initialize_ex(mut state, pv_reserved, COINIT_APARTMENTTHREADED)
 }
 
 /// `CoUninitialize()` for the calling thread.
-pub fn co_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys } {
+pub fn co_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_uninitialize_for_thread(mut state, current_tid())
 }
 
@@ -289,7 +289,7 @@ pub fn co_task_mem_free(
 priv fn co_task_alloc_wstr(
     mut state: ComShellState,
     text: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let encoded = win32_rt_base.utf8_to_utf16le_z(text)
     let ptr = co_task_mem_alloc(mut state, encoded.len())
     if ptr == 0 {
@@ -319,7 +319,7 @@ pub fn co_create_instance(
     dw_cls_context: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ComRegistry } {
+) -> i32 needs { port_guest_mem.GuestMemSys, ComRegistry, win32_rt_base.GuestIo } {
     if ppv == 0 || !guest_wr_u64(ppv, 0) {
         return E_POINTER
     }
@@ -441,14 +441,14 @@ pub fn revoke_class_object_entry(mut state: ComShellState, dw_register: u32) -> 
 /// stores the entry in `state.class_objects`, and returns `S_OK`. Because `win32_com_shell`
 /// does not invoke guest COM callbacks directly, an embedding runner should invoke
 /// `pUnk->AddRef()` on `S_OK` (and `pUnk->Release()` upon revocation) after releasing `SLOT_COM`.
-pub fn co_register_class_object(
+pub fn co_register_class_object_with_io(
     mut state: ComShellState,
     rclsid: u64,
     p_unk: u64,
     dw_cls_context: u32,
     flags: u32,
     lpdw_register: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdw_register == 0 || !guest_wr_u32(lpdw_register, 0u32) {
         return E_POINTER
     }
@@ -475,12 +475,28 @@ pub fn co_register_class_object(
     S_OK
 }
 
+/// Same as `co_register_class_object_with_io`, using `win32_rt_base.GuestIo.Direct`.
+pub fn co_register_class_object(
+    mut state: ComShellState,
+    rclsid: u64,
+    p_unk: u64,
+    dw_cls_context: u32,
+    flags: u32,
+    lpdw_register: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        co_register_class_object_with_io(
+            mut state, rclsid, p_unk, dw_cls_context, flags, lpdw_register,
+        )
+    }
+}
+
 /// `CoRevokeClassObject(dwRegister)`.
 /// Removes the registered entry or returns `CO_E_OBJNOTREG` if `dwRegister` is unknown.
 pub fn co_revoke_class_object(
     mut state: ComShellState,
     dw_register: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed || state.apartments.lookup(current_tid()).is_none() {
         return CO_E_NOTINITIALIZED
     }
@@ -503,7 +519,7 @@ pub fn co_get_class_object(
     pv_reserved: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0 || !guest_wr_u64(ppv, 0) {
         return E_POINTER
     }
@@ -554,7 +570,7 @@ pub fn generate_guid_v4() -> Option<port_bytes.Guid> needs { BcryptRngSys } {
 }
 
 /// `CoCreateGuid(pguid)` — writes an RFC 4122/9562 v4 GUID using the OS CSPRNG.
-pub fn co_create_guid(pguid: u64) -> i32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+pub fn co_create_guid(pguid: u64) -> i32 needs { BcryptRngSys, port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pguid == 0 || !is_valid_guest_span(pguid, 16) {
         return E_INVALIDARG
     }
@@ -570,12 +586,12 @@ pub fn co_create_guid(pguid: u64) -> i32 needs { BcryptRngSys, port_guest_mem.Gu
 /// `UuidCreate(puuid)` / `UuidCreateSequential(puuid)` — writes an RFC 4122/9562
 /// v4 UUID using the OS CSPRNG and returns an `RPC_STATUS` (`RPC_S_OK = 0` or
 /// `RPC_S_INVALID_ARG = 87`).
-pub fn uuid_create(puuid: u64) -> u32 needs { BcryptRngSys, port_guest_mem.GuestMemSys } {
+pub fn uuid_create(puuid: u64) -> u32 needs { BcryptRngSys, port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if co_create_guid(puuid) == S_OK { 0u32 } else { 87u32 }
 }
 
 /// `UuidCreateNil(puuid)` — writes the all-zero nil UUID (16 bytes).
-pub fn uuid_create_nil(puuid: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn uuid_create_nil(puuid: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if puuid == 0 || !is_valid_guest_span(puuid, 16) {
         return 87u32
     }
@@ -588,7 +604,7 @@ priv fn guid_from_braced_wstr(
     lpsz: u64,
     out_guid: u64,
     bad_str_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_guid == 0 || !is_valid_guest_span(out_guid, 16) {
         return E_INVALIDARG
     }
@@ -617,7 +633,7 @@ priv fn guid_from_braced_wstr(
 pub fn clsid_from_string(
     lpsz: u64,
     pclsid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guid_from_braced_wstr(lpsz, pclsid, CO_E_CLASSSTRING)
 }
 
@@ -625,7 +641,7 @@ pub fn clsid_from_string(
 pub fn iid_from_string(
     lpsz: u64,
     lpiid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guid_from_braced_wstr(lpsz, lpiid, CO_E_IIDSTRING)
 }
 
@@ -637,7 +653,7 @@ pub fn string_from_guid2(
     rguid: u64,
     lpsz: u64,
     cch_max: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rguid == 0 || lpsz == 0 || cch_max < GUID_STRING_CCH {
         return 0
     }
@@ -657,7 +673,7 @@ pub fn string_from_clsid(
     mut state: ComShellState,
     rclsid: u64,
     lplpsz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lplpsz == 0 || !guest_wr_u64(lplpsz, 0) {
         return E_POINTER
     }
@@ -677,7 +693,7 @@ pub fn string_from_clsid(
 }
 
 /// `IsEqualGUID(rguid1, rguid2)` — returns `1` (`TRUE`) if equal, `0` (`FALSE`) otherwise.
-pub fn is_equal_guid(rguid1: u64, rguid2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn is_equal_guid(rguid1: u64, rguid2: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(g1) = guest_read_guid(rguid1) else { return 0 }
     let .Some(g2) = guest_read_guid(rguid2) else { return 0 }
     if g1 == g2 { 1 } else { 0 }
@@ -702,7 +718,7 @@ pub fn co_get_current_process_for_thread(mut state: ComShellState, tid: u64) -> 
 /// `CoGetCurrentProcess()` for the calling thread.
 pub fn co_get_current_process(
     mut state: ComShellState,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_get_current_process_for_thread(mut state, current_tid())
 }
 
@@ -724,7 +740,7 @@ priv fn is_scalar_propvar_vt(vt: u16) -> bool {
 pub fn prop_variant_clear(
     mut state: ComShellState,
     pvar: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvar == 0 || !is_valid_guest_span(pvar, PROPVARIANT_SIZE) {
         return E_INVALIDARG
     }
@@ -791,12 +807,12 @@ pub const TYMED_FILE: u32 = 2
 pub fn ole_initialize(
     mut state: ComShellState,
     pv_reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_initialize(mut state, pv_reserved)
 }
 
 /// `OleUninitialize()` — releases STA COM apartment on calling thread.
-pub fn ole_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys } {
+pub fn ole_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_uninitialize(mut state)
 }
 
@@ -836,7 +852,7 @@ pub fn create_stream_on_hglobal(
     _h_global: u64,
     _f_delete_on_release: i32,
     ppstm: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppstm == 0 || !guest_wr_u64(ppstm, 0u64) {
         return E_POINTER
     }
@@ -848,7 +864,7 @@ pub fn create_stream_on_hglobal(
 pub fn co_get_malloc(
     dw_mem_context: u32,
     pp_malloc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_malloc == 0 || !guest_wr_u64(pp_malloc, 0u64) {
         return E_INVALIDARG
     }
@@ -886,7 +902,7 @@ pub fn revoke_drag_drop(hwnd: u64) -> i32 {
 pub fn release_stg_medium(
     mut state: ComShellState,
     pmedium: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pmedium == 0 || !is_valid_guest_span(pmedium, STGMEDIUM_SIZE) {
         return
     }

@@ -69,7 +69,7 @@ priv fn alloc_bstr_bytes(
     mut state: ComShellState,
     src_va: u64,
     byte_len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed {
         return 0
     }
@@ -102,7 +102,7 @@ priv fn alloc_bstr_bytes(
 pub fn sys_alloc_string(
     mut state: ComShellState,
     psz: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0 {
         return 0
     }
@@ -124,7 +124,7 @@ pub fn sys_alloc_string_len(
     mut state: ComShellState,
     str_in: u64,
     ui: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let byte_len = ui.to_u64() * 2
     if byte_len > std.u32.MAX.to_u64() {
         return 0
@@ -140,7 +140,7 @@ pub fn sys_alloc_string_byte_len(
     mut state: ComShellState,
     psz: u64,
     len: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     alloc_bstr_bytes(mut state, psz, len)
 }
 
@@ -154,7 +154,7 @@ pub fn sys_realloc_string(
     mut state: ComShellState,
     pbstr: u64,
     psz: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(old) = guest_rd_u64(pbstr) else {
         return 0
     }
@@ -223,7 +223,7 @@ priv fn is_known_byref_base(base: u16) -> bool {
 }
 
 /// `VariantInit(pvarg)` — sets `pvarg->vt = VT_EMPTY` without inspecting prior contents.
-pub fn variant_init(pvarg: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn variant_init(pvarg: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvarg == 0 {
         return
     }
@@ -240,7 +240,7 @@ pub fn variant_init(pvarg: u64) needs { port_guest_mem.GuestMemSys } {
 pub fn variant_clear(
     mut state: ComShellState,
     pvarg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvarg == 0 || !is_valid_guest_span(pvarg, VARIANT_SIZE) {
         return E_INVALIDARG
     }
@@ -301,7 +301,7 @@ pub fn variant_copy(
     mut state: ComShellState,
     pvarg_dest: u64,
     pvarg_src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvarg_dest == 0 || pvarg_src == 0
         || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
         || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)
@@ -395,7 +395,7 @@ pub fn variant_copy(
 pub fn var_i4_from_r8(
     dbl_in: f64,
     pl_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pl_out == 0 || !is_valid_guest_span(pl_out, 4) {
         return E_INVALIDARG
     }
@@ -414,7 +414,7 @@ pub fn var_i4_from_r8(
 
 /// `VarI8FromI1(cIn, pi64Out)` — sign-extends the low 8 bits of `c_raw` (ignoring
 /// non-canonical upper register bits per Win64 ABI).
-pub fn var_i8_from_i1(c_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn var_i8_from_i1(c_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) { return E_INVALIDARG }
     let b = c_raw & 0xFFu64
     let v: i64 = if b >= 0x80u64 { b.to_i64() - 256i64 } else { b.to_i64() }
@@ -423,14 +423,14 @@ pub fn var_i8_from_i1(c_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.Gue
 }
 
 /// `VarI8FromUI2(uiIn, pi64Out)` — zero-extends the low 16 bits of `w_raw`.
-pub fn var_i8_from_ui2(w_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn var_i8_from_ui2(w_raw: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) { return E_INVALIDARG }
     if !guest_wr_u64(out_va, w_raw & 0xFFFFu64) { return E_INVALIDARG }
     S_OK
 }
 
 /// `VarR8Round(dblIn, cDecimals, pdblOut)` — banker's rounding to `cDecimals` places.
-pub fn var_r8_round(dbl_in: f64, decimals: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn var_r8_round(dbl_in: f64, decimals: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) || decimals < 0 { return E_INVALIDARG }
     if dbl_in.is_nan() || !std.f64.is_finite(dbl_in) {
         if !guest_wr_u64(out_va, std.f64.to_bits(dbl_in)) { return E_INVALIDARG }
@@ -456,7 +456,7 @@ pub fn var_r8_round(dbl_in: f64, decimals: i32, out_va: u64) -> i32 needs { port
 
 /// `VarUI1FromI4(lIn, pbOut)` — narrows `i32` to `u8`, returning `DISP_E_OVERFLOW`
 /// without writing `*pbOut` when outside `0..=255`.
-pub fn var_ui1_from_i4(l_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn var_ui1_from_i4(l_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 1) { return E_INVALIDARG }
     if l_in < 0 || l_in > 255 { return DISP_E_OVERFLOW }
     if !guest_wr_u8(out_va, l_in.to_u8()) { return E_INVALIDARG }
@@ -518,7 +518,7 @@ priv fn safe_array_alloc_with_bounds(
     mut state: ComShellState,
     vt: u16,
     bounds: [(u32, i32)],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed { return 0 }
     let cdims = bounds.len()
     if cdims == 0 || cdims > SAFEARRAY_MAX_DIMS.to_u64() { return 0 }
@@ -561,7 +561,7 @@ priv fn safe_array_alloc_with_bounds(
     psa
 }
 
-priv fn safe_array_total_elements(psa: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn safe_array_total_elements(psa: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cdims_u16) = guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) else { return .None }
     let cdims = cdims_u16.to_u64()
     if cdims == 0 { return .Some(0) }
@@ -582,7 +582,7 @@ pub fn safe_array_create(
     vt: u16,
     c_dims: u32,
     rgsabound_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if c_dims == 0 || c_dims > SAFEARRAY_MAX_DIMS || rgsabound_va == 0 {
         return 0
     }
@@ -603,7 +603,7 @@ pub fn safe_array_create_vector(
     vt: u16,
     l_lbound: i32,
     c_elements: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bounds: [(u32, i32); 1] = [(c_elements, l_lbound)]
     safe_array_alloc_with_bounds(mut state, vt, bounds)
 }
@@ -612,7 +612,7 @@ pub fn safe_array_create_vector(
 pub fn safe_array_destroy(
     mut state: ComShellState,
     psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 { return S_OK }
     if state.destroyed || psa < SAFEARRAY_PREFIX_SIZE || !state.safearray_ptrs.contains(psa) {
         return E_INVALIDARG
@@ -646,7 +646,7 @@ pub fn safe_array_destroy(
 pub fn safe_array_lock(
     state: ComShellState,
     psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
         return E_INVALIDARG
     }
@@ -660,7 +660,7 @@ pub fn safe_array_lock(
 pub fn safe_array_unlock(
     state: ComShellState,
     psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
         return E_INVALIDARG
     }
@@ -675,7 +675,7 @@ pub fn safe_array_access_data(
     state: ComShellState,
     psa: u64,
     ppv_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_data == 0 || !is_valid_guest_span(ppv_data, 8) {
         return E_INVALIDARG
     }
@@ -694,18 +694,18 @@ pub fn safe_array_access_data(
 pub fn safe_array_unaccess_data(
     state: ComShellState,
     psa: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     safe_array_unlock(state, psa)
 }
 
 /// `SafeArrayGetDim(psa)` (ordinal `17`).
-pub fn safe_array_get_dim(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn safe_array_get_dim(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || !is_valid_guest_span(psa, SAFEARRAY_HEADER_SIZE) { return 0u32 }
     (guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) ?? 0u16).to_u32()
 }
 
 /// `SafeArrayGetElemsize(psa)` (ordinal `18`).
-pub fn safe_array_get_elemsize(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn safe_array_get_elemsize(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || !is_valid_guest_span(psa, SAFEARRAY_HEADER_SIZE) { return 0u32 }
     guest_rd_u32(psa + SAFEARRAY_OFF_CBELEMENTS) ?? 0u32
 }
@@ -713,7 +713,7 @@ pub fn safe_array_get_elemsize(psa: u64) -> u32 needs { port_guest_mem.GuestMemS
 priv fn safe_array_read_dim_bound(
     psa: u64,
     n_dim: u32,
-) -> Option<(u32, i32)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, i32)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cdims_u16) = guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) else { return .None }
     let cdims = cdims_u16.to_u32()
     if n_dim == 0u32 || n_dim > cdims { return .None }
@@ -729,7 +729,7 @@ pub fn safe_array_get_lbound(
     psa: u64,
     n_dim: u32,
     pl_lbound: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || pl_lbound == 0 || !is_valid_guest_span(pl_lbound, 4) {
         return E_INVALIDARG
     }
@@ -746,7 +746,7 @@ pub fn safe_array_get_ubound(
     psa: u64,
     n_dim: u32,
     pl_ubound: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || pl_ubound == 0 || !is_valid_guest_span(pl_ubound, 4) {
         return E_INVALIDARG
     }
@@ -762,7 +762,7 @@ pub fn safe_array_get_ubound(
 pub fn safe_array_get_vartype(
     psa: u64,
     pvt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || pvt == 0 || !is_valid_guest_span(pvt, 2)
         || !is_valid_guest_span(psa, SAFEARRAY_HEADER_SIZE)
     {
@@ -793,7 +793,7 @@ pub fn safe_array_get_vartype(
 priv fn safe_array_copy_ptr(
     mut state: ComShellState,
     psa: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 { return .Ok(0) }
     if state.destroyed || !state.safearray_ptrs.contains(psa) {
         return .Err(E_INVALIDARG)
@@ -859,7 +859,7 @@ pub fn safe_array_copy(
     mut state: ComShellState,
     psa: u64,
     ppsa_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppsa_out == 0 || !is_valid_guest_span(ppsa_out, 8) {
         return E_INVALIDARG
     }
@@ -876,7 +876,7 @@ pub fn safe_array_copy(
 priv fn safe_array_elem_va(
     psa: u64,
     rg_indices: u64,
-) -> Result<(u64, u16, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u16, u64), i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cdims_u16) = guest_rd_u16(psa + SAFEARRAY_OFF_CDIMS) else { return .Err(E_INVALIDARG) }
     let .Some(features) = guest_rd_u16(psa + SAFEARRAY_OFF_FEATURES) else { return .Err(E_INVALIDARG) }
     let .Some(cb_elem) = guest_rd_u32(psa + SAFEARRAY_OFF_CBELEMENTS) else { return .Err(E_INVALIDARG) }
@@ -930,7 +930,7 @@ pub fn safe_array_put_element(
     psa: u64,
     rg_indices: u64,
     pv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || rg_indices == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
         return E_INVALIDARG
     }
@@ -983,7 +983,7 @@ pub fn safe_array_get_element(
     psa: u64,
     rg_indices: u64,
     pv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0 || rg_indices == 0 || pv == 0 || state.destroyed || !state.safearray_ptrs.contains(psa) {
         return E_INVALIDARG
     }
@@ -1062,7 +1062,7 @@ priv fn variant_copy_ind_inner(
     pvarg_dest: u64,
     pvarg_src: u64,
     allow_byref_variant: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvarg_dest == 0 || pvarg_src == 0
         || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
         || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)
@@ -1180,7 +1180,7 @@ pub fn variant_copy_ind(
     mut state: ComShellState,
     pvarg_dest: u64,
     pvarg_src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     variant_copy_ind_inner(mut state, pvarg_dest, pvarg_src, true)
 }
 
@@ -1197,7 +1197,7 @@ priv enum VarVal {
 priv fn alloc_bstr_from_str(
     mut state: ComShellState,
     s: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units: Vec<u16> = []
     for cp in s.chars() {
         if cp <= 0xFFFFu32 {
@@ -1218,7 +1218,7 @@ priv fn alloc_bstr_from_str(
     bstr
 }
 
-priv fn read_bstr_ascii(bstr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn read_bstr_ascii(bstr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bstr == 0 { return .Some("") }
     let n = sys_string_len(bstr).to_u64()
     if n > 65_536u64 { return .None }
@@ -1231,7 +1231,7 @@ priv fn read_bstr_ascii(bstr: u64) -> Option<str> needs { port_guest_mem.GuestMe
     (try bytes.to_str()).ok()
 }
 
-priv fn read_scalar_raw(vt: u16, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn read_scalar_raw(vt: u16, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match scalar_vt_byte_size(vt) {
         1u64 => .Some(guest_rd_u8(ptr)?.to_u64())
         2u64 => .Some(guest_rd_u16(ptr)?.to_u64())
@@ -1241,7 +1241,7 @@ priv fn read_scalar_raw(vt: u16, ptr: u64) -> Option<u64> needs { port_guest_mem
     }
 }
 
-priv fn decode_var_val(vt: u16, raw: u64) -> Result<VarVal, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn decode_var_val(vt: u16, raw: u64) -> Result<VarVal, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match vt {
         VT_EMPTY => .Ok(.Empty)
         VT_NULL => .Ok(.Null)
@@ -1390,7 +1390,7 @@ pub fn variant_change_type(
     pvarg_src: u64,
     w_flags: u16,
     vt_dest: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvarg_dest == 0 || pvarg_src == 0
         || !is_valid_guest_span(pvarg_dest, VARIANT_SIZE)
         || !is_valid_guest_span(pvarg_src, VARIANT_SIZE)

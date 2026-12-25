@@ -22,6 +22,7 @@ priv fn dispatch_band_0(
     x: win32_crt.Win64XmmArgs,
 ) -> UcrtSysDispatchResult needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     win32_crt.CrtAllocator,
     x86_eh.GuestDispatch,
     UcrtSysHost,
@@ -308,6 +309,7 @@ priv fn dispatch_band_2(
     x: win32_crt.Win64XmmArgs,
 ) -> UcrtSysDispatchResult needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     win32_crt.CrtAllocator,
     x86_eh.GuestDispatch,
     UcrtSysHost,
@@ -682,8 +684,9 @@ priv fn dispatch_band_4(
     }
 }
 
-/// Dispatch a `win32_ucrt_sys` export by slot ID (`0..EXPORT_COUNT`).
-pub fn dispatch_by_id(
+/// Dispatch a `win32_ucrt_sys` export by slot ID (`0..EXPORT_COUNT`) using the
+/// active `win32_rt_base.GuestIo` layer.
+pub fn dispatch_by_id_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     id: u64,
@@ -691,6 +694,7 @@ pub fn dispatch_by_id(
     xmm: win32_crt.Win64XmmArgs,
 ) -> UcrtSysDispatchResult needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     win32_crt.CrtAllocator,
     x86_eh.GuestDispatch,
     UcrtSysHost,
@@ -703,7 +707,46 @@ pub fn dispatch_by_id(
     dispatch_unimplemented()
 }
 
-/// Dispatch a `win32_ucrt_sys` export by default-band synthetic VA.
+/// Dispatch a `win32_ucrt_sys` export by slot ID (`0..EXPORT_COUNT`) using
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    id: u64,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> UcrtSysDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_io(mut state, mut crt, id, args, xmm)
+    }
+}
+
+/// Dispatch a `win32_ucrt_sys` export by default-band synthetic VA using the
+/// active `win32_rt_base.GuestIo` layer.
+pub fn dispatch_va_with_io(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    va: u64,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> UcrtSysDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    let .Some(id) = export_id_from_va(va) else { return dispatch_unimplemented() }
+    dispatch_by_id_with_io(mut state, mut crt, id, args, xmm)
+}
+
+/// Dispatch a `win32_ucrt_sys` export by default-band synthetic VA using
+/// `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
@@ -716,11 +759,37 @@ pub fn dispatch_va(
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
-    let .Some(id) = export_id_from_va(va) else { return dispatch_unimplemented() }
-    dispatch_by_id(mut state, mut crt, id, args, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_io(mut state, mut crt, va, args, xmm)
+    }
 }
 
-/// Dispatch a `win32_ucrt_sys` export by custom-band synthetic token `(base, stride)`.
+/// Dispatch a `win32_ucrt_sys` export by custom-band synthetic token `(base, stride)`
+/// using the active `win32_rt_base.GuestIo` layer.
+pub fn dispatch_token_with_io(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    stride: u64,
+    token: u64,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> UcrtSysDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    if stride == 0u64 || token < base { return dispatch_unimplemented() }
+    let off = token - base
+    if (off % stride) != 0u64 { return dispatch_unimplemented() }
+    let id = off / stride
+    dispatch_by_id_with_io(mut state, mut crt, id, args, xmm)
+}
+
+/// Dispatch a `win32_ucrt_sys` export by custom-band synthetic token `(base, stride)`
+/// using `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_token(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
@@ -735,14 +804,32 @@ pub fn dispatch_token(
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
-    if stride == 0u64 || token < base { return dispatch_unimplemented() }
-    let off = token - base
-    if (off % stride) != 0u64 { return dispatch_unimplemented() }
-    let id = off / stride
-    dispatch_by_id(mut state, mut crt, id, args, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_io(mut state, mut crt, base, stride, token, args, xmm)
+    }
 }
 
-/// Dispatch a `win32_ucrt_sys` export by exact symbol name.
+/// Dispatch a `win32_ucrt_sys` export by exact symbol name using the active
+/// `win32_rt_base.GuestIo` layer.
+pub fn dispatch_by_name_with_io(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    name: str,
+    args: win32_crt.Win64Args,
+    xmm: win32_crt.Win64XmmArgs,
+) -> UcrtSysDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    let .Some(id) = export_id_by_name(name) else { return dispatch_unimplemented() }
+    dispatch_by_id_with_io(mut state, mut crt, id, args, xmm)
+}
+
+/// Dispatch a `win32_ucrt_sys` export by exact symbol name using
+/// `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_name(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
@@ -755,6 +842,7 @@ pub fn dispatch_by_name(
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
-    let .Some(id) = export_id_by_name(name) else { return dispatch_unimplemented() }
-    dispatch_by_id(mut state, mut crt, id, args, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_io(mut state, mut crt, name, args, xmm)
+    }
 }

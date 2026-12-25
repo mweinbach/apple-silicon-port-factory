@@ -111,7 +111,7 @@ priv fn u16_slice_eq(a: [u16], b: [u16]) -> bool {
     true
 }
 
-priv fn peb_environment_ptr() -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn peb_environment_ptr() -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let teb = win32_rt_base.tls_get_teb()
     if teb == 0u64 { return 0u64 }
     let .Ok(peb) = guest_rd_u64(teb + win32_abi_core.TEB_PEB) else { return 0u64 }
@@ -121,7 +121,7 @@ priv fn peb_environment_ptr() -> u64 needs { port_guest_mem.GuestMemSys, Kernelb
     (guest_rd_u64(params + win32_abi_core.PP_ENVIRONMENT)).ok() ?? 0u64
 }
 
-priv fn read_custom_env_path(env_ptr: u64) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_custom_env_path(env_ptr: u64) -> Result<Option<Vec<u16>>, ()> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cursor = env_ptr
     let consumed = 0u64
     while consumed < SP_MAX_ENV_UNITS {
@@ -189,7 +189,7 @@ priv fn issue_search_path(
     key_opt: Option<PathKey>,
     has_cwd: bool,
     cookie_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     // Check if active cache entry matches key + has_cwd.
     let active_matches_key = false
     let active_matches_all = false
@@ -330,7 +330,7 @@ priv fn op_base_get_process_dll_path(
     module_va: u64,
     env_va: u64,
     cookie_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if cookie_out == 0u64 || !guest_accessible(cookie_out, 8u64, true) {
         return 0u64
     }
@@ -402,7 +402,7 @@ priv fn op_base_get_process_exe_path(
     mut st: KernelbaseExtState,
     exe_va: u64,
     cookie_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if cookie_out == 0u64 || !guest_accessible(cookie_out, 8u64, true) {
         return 0u64
     }

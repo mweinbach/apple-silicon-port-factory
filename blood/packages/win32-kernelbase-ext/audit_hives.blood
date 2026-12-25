@@ -31,7 +31,7 @@ priv fn audit_right() -> Result<(), u32> needs { KernelbaseExtHost } {
     .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
 }
 
-priv fn validate_privileges_buf(ptr: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn validate_privileges_buf(ptr: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let cnt = match guest_rd_u32(ptr) {
         .Ok(v) => v.to_u64()
@@ -43,7 +43,7 @@ priv fn validate_privileges_buf(ptr: u64) -> Result<(), u32> needs { port_guest_
     .Ok(())
 }
 
-priv fn validate_audit_sd(ptr: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn validate_audit_sd(ptr: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !validate_guest_sd(ptr, false, .None, 3u32) {
         return .Err(ERROR_INVALID_SECURITY_DESCR)
     }
@@ -57,7 +57,7 @@ priv fn audit_bool(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn op_access_check_and_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_access_check_and_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let subsys = a.rcx
     let kind = a.r8
     let name = a.r9
@@ -94,12 +94,12 @@ priv fn op_access_check_and_audit_alarm_w(a: Win64Args) -> i32 needs { port_gues
     audit_bool(audit_right())
 }
 
-priv fn op_object_close_audit_alarm_w(subsys: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_object_close_audit_alarm_w(subsys: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if read_guest_name(subsys, true, 32768u64) is .Err(e) { return fail_bool(e) }
     audit_bool(audit_right())
 }
 
-priv fn op_object_open_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_object_open_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let subsys = a.rcx
     let kind = a.r8
     let name = a.r9
@@ -122,7 +122,7 @@ priv fn op_object_open_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem
     audit_bool(audit_right())
 }
 
-priv fn op_object_privilege_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_object_privilege_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let subsys = a.rcx
     let token = a.r8
     let privs = win64_arg(a, 4u64)
@@ -132,7 +132,7 @@ priv fn op_object_privilege_audit_alarm_w(a: Win64Args) -> i32 needs { port_gues
     audit_bool(audit_right())
 }
 
-priv fn op_privileged_service_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_privileged_service_audit_alarm_w(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let subsys = a.rcx
     let service = a.rdx
     let token = a.r8
@@ -148,7 +148,7 @@ priv fn op_privileged_service_audit_alarm_w(a: Win64Args) -> i32 needs { port_gu
 // Registry hives & RegLoadMUIStringA (11 exports)
 // ---------------------------------------------------------------------------
 
-priv fn required_hive_name(ptr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn required_hive_name(ptr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let s = match read_guest_name(ptr, wide, 32768u64) {
         .Ok(v) => move v
         .Err(e) => return .Err(e)
@@ -189,7 +189,7 @@ priv fn op_reg_load_app_key(
     options: u32,
     reserved: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if (options & (1u32 ^ std.u32.MAX)) != 0u32 || reserved != 0u32 || (access & 0x300u32) == 0x300u32 {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -234,7 +234,7 @@ priv fn op_reg_mount_key(
     file_va: u64,
     require_file: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let base = match KernelbaseExtHost.reg_resolve_key_path(key) {
         .Ok(s) => move s
         .Err(e) => return e
@@ -259,7 +259,7 @@ priv fn op_reg_restore_key(
     file_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if required_hive_name(file_va, wide) is .Err(e) { return e }
     if KernelbaseExtHost.reg_resolve_key_path(key) is .Err(e) { return e }
     if (flags & (0xBu32 ^ std.u32.MAX)) != 0u32 {
@@ -274,7 +274,7 @@ priv fn op_reg_save_key_ex(
     attrs_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if required_hive_name(file_va, wide) is .Err(e) { return e }
     if KernelbaseExtHost.reg_resolve_key_path(key) is .Err(e) { return e }
     if flags != 0u32 && flags != 1u32 && flags != 2u32 && flags != 4u32 {

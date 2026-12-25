@@ -72,7 +72,7 @@ pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: 
 }
 
 /// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if out of range / wrapping).
-pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { win32_rt_base.GuestIo } {
     match index {
         0 => a.rcx
         1 => a.rdx
@@ -88,12 +88,12 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
 }
 
 /// Read the low 32 bits of Win64 argument `index` (ignoring undefined upper 32 bits).
-pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { win32_rt_base.GuestIo } {
     (a.arg(index) & LOW_U32_MASK).to_u32()
 }
 
 /// Read the low 32 bits of Win64 argument `index` as a signed `i32`.
-pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { win32_rt_base.GuestIo } {
     a.u32(index).cast_signed()
 }
 
@@ -595,13 +595,15 @@ pub fn register_exports_table(
     register_exports(mut reg) { id => base_va + id.to_u64() * stride }
 }
 
-/// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`).
-pub fn dispatch_com_shell_by_id(
+/// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`) using
+/// the active `win32_rt_base.GuestIo` layer.
+pub fn dispatch_com_shell_by_id_with_io(
     mut state: ComShellState,
     id: u32,
     args: Win64Args,
 ) -> CallOutcome needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     BcryptRngSys,
     ComRegistry,
     std.sys.Fs,
@@ -874,7 +876,7 @@ pub fn dispatch_com_shell_by_id(
         EXP_GET_FILE_VERSION_INFO_EX_W => .Return(get_file_version_info_ex_w(
             mut state, args.u32(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
         ).cast_unsigned())
-        EXP_CO_REGISTER_CLASS_OBJECT => .Return(hresult_to_u32(co_register_class_object(
+        EXP_CO_REGISTER_CLASS_OBJECT => .Return(hresult_to_u32(co_register_class_object_with_io(
             mut state, args.arg(0), args.arg(1), args.u32(2), args.u32(3), args.arg(4),
         )))
         EXP_CO_REVOKE_CLASS_OBJECT => .Return(hresult_to_u32(
@@ -984,7 +986,43 @@ pub fn dispatch_com_shell_by_id(
     }
 }
 
-/// Dispatch an export by exact Win32 symbol `name` (all 61 export names are unique).
+/// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`) using
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_com_shell_by_id(
+    mut state: ComShellState,
+    id: u32,
+    args: Win64Args,
+) -> CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    BcryptRngSys,
+    ComRegistry,
+    std.sys.Fs,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_shell_by_id_with_io(mut state, id, args)
+    }
+}
+
+/// Dispatch an export by exact Win32 symbol `name` using the active
+/// `win32_rt_base.GuestIo` layer.
+pub fn dispatch_com_shell_with_io(
+    mut state: ComShellState,
+    name: str,
+    args: Win64Args,
+) -> CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    BcryptRngSys,
+    ComRegistry,
+    std.sys.Fs,
+} {
+    let .Some(id) = export_id_by_name(name) else {
+        return .Unimplemented
+    }
+    dispatch_com_shell_by_id_with_io(mut state, id, args)
+}
+
+/// Dispatch an export by exact Win32 symbol `name` using `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_com_shell(
     mut state: ComShellState,
     name: str,
@@ -995,8 +1033,7 @@ pub fn dispatch_com_shell(
     ComRegistry,
     std.sys.Fs,
 } {
-    let .Some(id) = export_id_by_name(name) else {
-        return .Unimplemented
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_shell_with_io(mut state, name, args)
     }
-    dispatch_com_shell_by_id(mut state, id, args)
 }

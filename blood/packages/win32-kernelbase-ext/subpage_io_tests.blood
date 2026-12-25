@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests verifying `win32_kernelbase_ext` routes guest probing, reads, and
+/// writes through `win32_rt_base.GuestIo` on a simulated 16 KiB host page whose
+/// subpage 1 (`[0x1000..0x2000)`) is denied.
+namespace win32_kernelbase_ext
+
+priv const SUBPAGE_HOST_LEN: u64 = 16384u64
+priv const SUBPAGE_DENY_LO: u64 = 4096u64
+priv const SUBPAGE_DENY_HI: u64 = 8192u64
+
+priv fn mock_translate_kb(
+    guest_base: u64,
+    backing: u64,
+    addr: u64,
+    len: u64,
+    write: bool,
+    deny_read: bool,
+) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Some(end) = checked_add64(addr, len) else { return .None }
+    let g_end = guest_base + SUBPAGE_HOST_LEN
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    let touches_denied = off < SUBPAGE_DENY_HI && off_end > SUBPAGE_DENY_LO
+    if touches_denied && (write || deny_read) { return .None }
+    .Some(backing + off)
+}
+
+/// Mock `GuestIo` translating a `PROT_NONE` 16 KiB host page at `guest_base`
+/// into a RW `backing` alias while denying `[0x1000..0x2000)`.
+priv layer MockSubpageIoKb(
+    guest_base: u64,
+    backing: u64,
+    deny_read: bool,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = mock_translate_kb(guest_base, backing, addr, len, write, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = mock_translate_kb(guest_base, backing, addr, dst.len(), false, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = mock_translate_kb(guest_base, backing, addr, src.len(), true, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let g_end = guest_base + SUBPAGE_HOST_LEN
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        let i: u64 = 0u64
+        while i < max_units {
+            let .Some(tva) = mock_translate_kb(guest_base, backing, cur, unit_bytes, false, deny_read) else {
+                return .None
+            }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+            i += 1u64
+        }
+        .None
+    }
+}
+
+test "GuestIo handles 4 KiB subpage 0 and rejects straddling writes atomically" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = win32_rt_base.tls_get_last_error()
+        let span = std.num.max(port_guest_mem.page_size(), SUBPAGE_HOST_LEN)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = KernelbaseExtState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+            win32_rt_base.tls_set_last_error(saved_err)
+        }
+
+        // Fill backing with 0xCC, then prepare an unaligned self-relative SD at +1.
+        let fill = Vec.with_capacity(SUBPAGE_HOST_LEN)
+        for _ in 0u64..SUBPAGE_HOST_LEN { fill.push(0xCCu8) }
+        port_guest_mem.write_from(backing, fill.view_of())?
+        port_guest_mem.GuestMemSys.zero(backing + 1u64, 40u64)
+        port_guest_mem.GuestMemSys.wr_u8(backing + 1u64, 1u8)
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4u64, 0x80u8)
+        port_guest_mem.GuestMemSys.wr_u8(backing + 55u64, 0u8)
+
+        let sd = guest_base + 1u64
+        let value = guest_base + 55u64
+        let query = guest_base + 61u64
+        let set_va = guest_base + 69u64
+        let get_rm_id = export_id_by_name("GetSecurityDescriptorRMControl") ?? 999u32
+        let get_rm_tok = export_token(get_rm_id) ?? 0u64
+
+        // Backward-compatible `dispatch_token` (GuestIo.Direct) works without providing `GuestIo`
+        // (checked on the RW `backing` page and on the low-guard address since no SIGBUS fixup is installed here).
+        assert dispatch_token(mut st, get_rm_tok, args2(0x1000u64, value)) == .Some(win32_abi_core.ERROR_NOACCESS.to_u64())
+        assert dispatch_token(mut st, get_rm_tok, args2(backing + 1u64, backing + 55u64))
+            == .Some(win32_abi_core.ERROR_INVALID_DATA.to_u64())
+
+        provide { MockSubpageIoKb(guest_base, backing, true) } {
+            win32_rt_base.tls_set_last_error(0x5322u32)
+            assert dispatch_token_with_io(mut st, get_rm_tok, args2(sd, value))
+                == .Some(win32_abi_core.ERROR_INVALID_DATA.to_u64())
+            assert dispatch_by_name_with_io(mut st, "SetSecurityDescriptorRMControl", args2(sd, value))
+                == .Some(win32_abi_core.ERROR_SUCCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "GetSecurityDescriptorRMControl", args2(sd, guest_base + 56u64))
+                == .Some(win32_abi_core.ERROR_SUCCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "SetSecurityDescriptorRMControl", args2(sd, guest_base + 57u64))
+                == .Some(win32_abi_core.ERROR_SUCCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "GetSecurityDescriptorRMControl", args2(sd, value))
+                == .Some(win32_abi_core.ERROR_SUCCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "SetSecurityDescriptorRMControl", args2(sd, 0u64))
+                == .Some(win32_abi_core.ERROR_SUCCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "GetSecurityDescriptorRMControl", args2(sd, value))
+                == .Some(win32_abi_core.ERROR_INVALID_DATA.to_u64())
+
+            assert dispatch_by_name_with_io(mut st, "QuerySecurityAccessMask", args2(0xFu64, query)) == .Some(0u64)
+            assert dispatch_by_name_with_io(mut st, "SetSecurityAccessMask", args2(0xFu64, set_va)) == .Some(0u64)
+            assert win32_rt_base.tls_get_last_error() == 0x5322u32
+
+            // Straddling write at buffer + 4095 must fail with ERROR_NOACCESS and no partial write.
+            assert dispatch_by_name_with_io(mut st, "SetSecurityAccessMask", args2(0x8u64, guest_base + 4095u64)) == .Some(0u64)
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+            // Straddling RMControl read/write also fails cleanly.
+            assert dispatch_va_with_io(
+                mut st,
+                DISPATCH_BASE,
+                DISPATCH_STRIDE,
+                export_token(export_id_by_name("SetSecurityDescriptorRMControl") ?? 999u32) ?? 0u64,
+                args2(guest_base + 4095u64, guest_base + 57u64),
+            ) == .Some(win32_abi_core.ERROR_NOACCESS.to_u64())
+            assert dispatch_by_name_with_io(mut st, "SetSecurityDescriptorRMControl", args2(sd, guest_base + 4096u64))
+                == .Some(win32_abi_core.ERROR_NOACCESS.to_u64())
+        }
+
+        assert port_guest_mem.GuestMemSys.rd_u8(backing) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 2u64) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 3u64) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 4u64) == 0x80u8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 55u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 56u64) == 0u8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 4095u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 4096u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u32(backing + 61u64) == (READ_CONTROL | ACCESS_SYSTEM_SECURITY)
+        assert port_guest_mem.GuestMemSys.rd_u32(backing + 69u64) == (WRITE_OWNER | WRITE_DAC | ACCESS_SYSTEM_SECURITY)
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 60u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 65u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 68u64) == 0xCCu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 73u64) == 0xCCu8
+    }
+}

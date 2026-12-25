@@ -228,7 +228,7 @@ priv fn dispatch_0_47(
     mut st: KernelbaseExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(i32_to_rax(op_access_check_and_audit_alarm_w(a)))
         1u32 => .Some(i32_to_rax(op_access_check_by_type_result_list(mut st, a)))
@@ -298,7 +298,7 @@ priv fn dispatch_48_95(
     mut st: KernelbaseExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     match id {
         48u32 => .Some(i32_to_rax(op_is_char_mask(low_u16(a.rcx), C1_BLANK)))
         49u32 => .Some(i32_to_rax(op_is_char_mask(low_u16(a.rcx), C1_CNTRL)))
@@ -364,12 +364,13 @@ priv fn dispatch_48_95(
     }
 }
 
-/// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `KernelbaseExtHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `KernelbaseExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: KernelbaseExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 48u32 {
         dispatch_0_47(mut st, id, a)
@@ -380,7 +381,33 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` using the active `KernelbaseExtHost`.
+/// Dispatch local slot `id` (`0..EXPORT_COUNT`) using the active `KernelbaseExtHost`
+/// and `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut st: KernelbaseExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active
+/// `KernelbaseExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: KernelbaseExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active
+/// `KernelbaseExtHost` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: KernelbaseExtState,
     base: u64,
@@ -388,11 +415,27 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` using `KernelbaseExtHost.Unavailable`.
+/// Dispatch a synthetic VA relative to `(base, stride)` using
+/// `KernelbaseExtHost.Unavailable` and the active `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(
+    mut st: KernelbaseExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { KernelbaseExtHost.Unavailable } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using
+/// `KernelbaseExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va(
     mut st: KernelbaseExtState,
     base: u64,
@@ -400,21 +443,45 @@ pub fn dispatch_va(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { KernelbaseExtHost.Unavailable } {
-        dispatch_va_with_host(mut st, base, stride, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_io(mut st, base, stride, va, a)
     }
 }
 
-/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active `KernelbaseExtHost`.
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active
+/// `KernelbaseExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut st: KernelbaseExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active
+/// `KernelbaseExtHost` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_token_with_host(
     mut st: KernelbaseExtState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
-    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, token, a)
+    }
 }
 
-/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `KernelbaseExtHost.Unavailable`.
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using
+/// `KernelbaseExtHost.Unavailable` and the active `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_io(
+    mut st: KernelbaseExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    dispatch_va_with_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using
+/// `KernelbaseExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_token(
     mut st: KernelbaseExtState,
     token: u64,
@@ -423,14 +490,27 @@ pub fn dispatch_token(
     dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
 }
 
-/// Dispatch a local export by exact case-sensitive symbol name using `KernelbaseExtHost.Unavailable`.
+/// Dispatch a local export by exact case-sensitive symbol name using
+/// `KernelbaseExtHost.Unavailable` and the active `win32_rt_base.GuestIo`.
+pub fn dispatch_by_name_with_io(
+    mut st: KernelbaseExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    provide { KernelbaseExtHost.Unavailable } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name using
+/// `KernelbaseExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_name(
     mut st: KernelbaseExtState,
     name: str,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    provide { KernelbaseExtHost.Unavailable } {
-        dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_io(mut st, name, a)
     }
 }

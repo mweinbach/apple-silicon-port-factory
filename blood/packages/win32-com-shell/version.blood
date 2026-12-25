@@ -498,7 +498,7 @@ priv fn load_packed_version_info(
 // Exported Win32 `version.dll` entry points
 // ---------------------------------------------------------------------------
 
-priv fn read_probed_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn read_probed_wstr(addr: u64, max_units: u64) -> Option<str> needs { win32_rt_base.GuestIo } {
     let .Some(units) = guest_read_wstr_units(addr, max_units) else { return .None }
     let raw = std.bytes.Bytes.with_capacity(units.len() * 2)
     for u in units {
@@ -507,16 +507,16 @@ priv fn read_probed_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_
     (try port_bytes.decode_utf16_le(raw.view_of())).ok()
 }
 
-priv fn read_probed_cstr_lossy(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    if guest_read_cstr_raw(addr, max_bytes).is_none() { return .None }
-    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+priv fn read_probed_cstr_lossy(addr: u64, max_bytes: u64) -> Option<str> needs { win32_rt_base.GuestIo } {
+    let .Some(raw) = guest_read_cstr_raw(addr, max_bytes) else { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
 }
 
 priv fn version_info_size_impl(
     state: ComShellState,
     win_path: str,
     lpdw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lpdw_handle != 0 && !guest_wr_u32(lpdw_handle, 0) {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
@@ -535,7 +535,7 @@ pub fn get_file_version_info_size_w(
     state: ComShellState,
     lptstr_filename: u64,
     lpdw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lpdw_handle != 0 && !guest_wr_u32(lpdw_handle, 0) {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
@@ -552,7 +552,7 @@ pub fn get_file_version_info_size_a(
     state: ComShellState,
     lptstr_filename: u64,
     lpdw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lpdw_handle != 0 && !guest_wr_u32(lpdw_handle, 0) {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
@@ -569,7 +569,7 @@ priv fn version_info_impl(
     win_path: str,
     dw_len: u32,
     lp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lp_data == 0 || dw_len == 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
@@ -600,7 +600,7 @@ pub fn get_file_version_info_w(
     _dw_handle: u32,
     dw_len: u32,
     lp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     let .Some(path) = read_probed_wstr(lptstr_filename, MAX_GUEST_WSTR_UNITS) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
@@ -615,7 +615,7 @@ pub fn get_file_version_info_a(
     _dw_handle: u32,
     dw_len: u32,
     lp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     let .Some(path) = read_probed_cstr_lossy(lptstr_filename, MAX_GUEST_CSTR_BYTES) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
@@ -636,7 +636,7 @@ pub fn get_file_version_info_size_ex_w(
     dw_flags: u32,
     lpwstr_filename: u64,
     lpdw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lpdw_handle != 0 && !guest_wr_u32(lpdw_handle, 0) {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
@@ -654,7 +654,7 @@ pub fn get_file_version_info_size_ex_a(
     dw_flags: u32,
     lpstr_filename: u64,
     lpdw_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if lpdw_handle != 0 && !guest_wr_u32(lpdw_handle, 0) {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
@@ -674,7 +674,7 @@ pub fn get_file_version_info_ex_w(
     dw_handle: u32,
     dw_len: u32,
     lp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
@@ -690,7 +690,7 @@ pub fn get_file_version_info_ex_a(
     dw_handle: u32,
     dw_len: u32,
     lp_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs, win32_rt_base.GuestIo } {
     if (dw_flags & (std.u32.MAX ^ FILE_VER_GET_VALID_MASK)) != 0 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0
@@ -698,7 +698,7 @@ pub fn get_file_version_info_ex_a(
     get_file_version_info_a(mut state, lpstr_filename, dw_handle, dw_len, lp_data)
 }
 
-priv fn read_guest_version_root(p_block: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+priv fn read_guest_version_root(p_block: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(w_len16) = guest_rd_u16(p_block) else { return .None }
     let w_len = w_len16.to_u64()
     if w_len < VERSION_NODE_HDR_SIZE || !is_valid_guest_span(p_block, w_len) {
@@ -722,11 +722,15 @@ pub fn ver_query_value_w(
     lp_sub_block: u64,
     lplp_buffer: u64,
     pu_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lplp_buffer == 0 || pu_len == 0 {
         return 0
     }
-    if !guest_wr_u64(lplp_buffer, 0) || !guest_wr_u32(pu_len, 0) {
+    if !probe_guest_span(lplp_buffer, 8, true)
+        || !probe_guest_span(pu_len, 4, true)
+        || !guest_wr_u64(lplp_buffer, 0)
+        || !guest_wr_u32(pu_len, 0)
+    {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
     }
@@ -755,11 +759,15 @@ pub fn ver_query_value_a(
     lp_sub_block: u64,
     lplp_buffer: u64,
     pu_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lplp_buffer == 0 || pu_len == 0 {
         return 0
     }
-    if !guest_wr_u64(lplp_buffer, 0) || !guest_wr_u32(pu_len, 0) {
+    if !probe_guest_span(lplp_buffer, 8, true)
+        || !probe_guest_span(pu_len, 4, true)
+        || !guest_wr_u64(lplp_buffer, 0)
+        || !guest_wr_u32(pu_len, 0)
+    {
         set_last_error(win32_abi_core.ERROR_NOACCESS)
         return 0
     }

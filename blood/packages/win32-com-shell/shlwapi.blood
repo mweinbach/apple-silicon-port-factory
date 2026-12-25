@@ -137,14 +137,14 @@ priv fn is_relative_a(bytes: [u8]) -> bool {
 }
 
 /// `PathIsRelativeW(lpszPath)` — returns `1` (`TRUE`) if relative/null/empty, `0` if absolute.
-pub fn path_is_relative_w(lpsz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_relative_w(lpsz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_path == 0 { return 1 }
     let .Some(units) = guest_read_wstr_units(lpsz_path, MAX_GUEST_WSTR_UNITS) else { return 1 }
     if is_relative_w(units.view_of()) { 1 } else { 0 }
 }
 
 /// `PathIsRelativeA(lpszPath)` — returns `1` (`TRUE`) if relative/null/empty, `0` if absolute.
-pub fn path_is_relative_a(lpsz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_is_relative_a(lpsz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpsz_path == 0 { return 1 }
     let .Some(bytes) = guest_read_cstr_raw(lpsz_path, MAX_GUEST_CSTR_BYTES) else { return 1 }
     if is_relative_a(bytes.view_of()) { 1 } else { 0 }
@@ -173,7 +173,7 @@ priv fn find_file_name_index_a(bytes: [u8]) -> u64 {
 }
 
 /// `PathFindFileNameW(pszPath)` — returns pointer into `pszPath` at the filename portion (`0` if null).
-pub fn path_find_file_name_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_file_name_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return psz_path }
     let idx = find_file_name_index_w(units.view_of())
@@ -181,7 +181,7 @@ pub fn path_find_file_name_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestM
 }
 
 /// `PathFindFileNameA(pszPath)` — returns pointer into `pszPath` at the filename portion (`0` if null).
-pub fn path_find_file_name_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_file_name_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return psz_path }
     psz_path + find_file_name_index_a(bytes.view_of())
@@ -217,7 +217,7 @@ priv fn find_extension_index_a(bytes: [u8]) -> u64 {
 
 /// `PathFindExtensionW(pszPath)` — returns pointer to the `.` preceding the extension,
 /// or to the terminating NUL if none exists (`0` if null).
-pub fn path_find_extension_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_extension_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return psz_path }
     psz_path + find_extension_index_w(units.view_of()) * 2
@@ -225,7 +225,7 @@ pub fn path_find_extension_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestM
 
 /// `PathFindExtensionA(pszPath)` — returns pointer to the `.` preceding the extension,
 /// or to the terminating NUL if none exists (`0` if null).
-pub fn path_find_extension_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_find_extension_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return psz_path }
     psz_path + find_extension_index_a(bytes.view_of())
@@ -291,7 +291,7 @@ priv fn remove_file_spec_len_a(bytes: [u8]) -> u64 {
 
 /// `PathRemoveFileSpecW(pszPath)` — strips the trailing component and backslash in place
 /// (preserving root backslashes). Returns `1` if modified, `0` otherwise.
-pub fn path_remove_file_spec_w(psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_file_spec_w(psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return 0 }
     let n = units.len()
@@ -303,7 +303,7 @@ pub fn path_remove_file_spec_w(psz_path: u64) -> i32 needs { port_guest_mem.Gues
 }
 
 /// `PathRemoveFileSpecA(pszPath)` — returns `1` if modified, `0` otherwise.
-pub fn path_remove_file_spec_a(psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_file_spec_a(psz_path: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return 0 }
     let n = bytes.len()
@@ -450,7 +450,7 @@ pub fn path_combine_w(
     psz_dest: u64,
     psz_dir: u64,
     psz_file: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_dest == 0 || !is_valid_guest_span(psz_dest, MAX_PATH * 2) {
         return 0
     }
@@ -493,7 +493,7 @@ pub fn path_combine_w(
 pub fn path_append_w(
     psz_path: u64,
     psz_more: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 || psz_more == 0 || !is_valid_guest_span(psz_path, MAX_PATH * 2) {
         return 0
     }
@@ -515,7 +515,7 @@ pub fn path_append_w(
 }
 
 /// `PathStripPathW(pszPath)` — removes the directory portion in place, leaving the filename.
-pub fn path_strip_path_w(psz_path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_strip_path_w(psz_path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return }
     let n = units.len()
@@ -528,7 +528,7 @@ pub fn path_strip_path_w(psz_path: u64) needs { port_guest_mem.GuestMemSys } {
 }
 
 /// `PathRemoveExtensionW(pszPath)` — truncates the filename extension in place, if present.
-pub fn path_remove_extension_w(psz_path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_extension_w(psz_path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return }
     let n = units.len()
@@ -542,7 +542,7 @@ pub fn path_remove_extension_w(psz_path: u64) needs { port_guest_mem.GuestMemSys
 ///
 /// Returns a pointer to the terminating NUL on success (including when `pszPath`
 /// is empty or already ends with `\`), or `0` if `pszPath` is null or lacks room.
-pub fn path_add_backslash_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_add_backslash_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 || !is_valid_guest_span(psz_path, MAX_PATH * 2) {
         return 0
     }
@@ -575,7 +575,7 @@ pub fn str_cmp_niw(
     psz1: u64,
     psz2: u64,
     n_char: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n_char <= 0 {
         return 0
     }
@@ -598,7 +598,7 @@ pub fn str_cmp_niw(
 
 /// `StrCmpIW(psz1, psz2)` — compares two NUL-terminated UTF-16LE strings ignoring
 /// ASCII letter case.
-pub fn str_cmp_iw(psz1: u64, psz2: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn str_cmp_iw(psz1: u64, psz2: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz1 == 0 && psz2 == 0 { return 0 }
     if psz1 == 0 { return -1 }
     if psz2 == 0 { return 1 }
@@ -610,7 +610,7 @@ pub fn str_cmp_iw(psz1: u64, psz2: u64) -> i32 needs { port_guest_mem.GuestMemSy
 ///
 /// Per Microsoft Learn (`shlwapi.dll`), an empty `pszSrch` (`L""`) returns `0`
 /// (unlike CRT `wcsstr`, which returns `pszFirst`).
-pub fn str_str_iw(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_iw(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_first == 0 || psz_srch == 0 {
         return 0
     }
@@ -646,7 +646,7 @@ pub fn str_str_iw(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.G
 
 priv const SHLWAPI_MAX_PATH: u64 = 260u64
 
-pub fn path_build_root_w(sz_root: u64, i_drive: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_build_root_w(sz_root: u64, i_drive: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz_root == 0 { return 0 }
     if i_drive < 0 || i_drive > 25 {
         let _ = guest_wr_u16(sz_root, 0u16)
@@ -660,7 +660,7 @@ pub fn path_build_root_w(sz_root: u64, i_drive: i32) -> u64 needs { port_guest_m
     sz_root
 }
 
-pub fn path_get_drive_number_w(psz: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_get_drive_number_w(psz: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0 { return -1 }
     let .Some(c0) = guest_rd_u16(psz) else { return -1 }
     let .Some(c1) = guest_rd_u16(psz + 2) else { return -1 }
@@ -684,14 +684,14 @@ priv fn find_ext_offset_w(units: [u16]) -> Option<u64> {
     dot
 }
 
-priv fn write_wstr_units(dst: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn write_wstr_units(dst: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..units.len() {
         if !guest_wr_u16(dst + i * 2, units[i]) { return false }
     }
     guest_wr_u16(dst + units.len() * 2, 0u16)
 }
 
-pub fn path_add_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_add_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0 { return 0 }
     let .Some(base) = guest_read_wstr_units(psz, SHLWAPI_MAX_PATH) else { return 0 }
     if find_ext_offset_w(base.view_of()).is_some() { return 0 }
@@ -707,7 +707,7 @@ pub fn path_add_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_me
     if write_wstr_units(psz, out.view_of()) { 1 } else { 0 }
 }
 
-pub fn path_rename_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn path_rename_extension_w(psz: u64, psz_ext: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz == 0 || psz_ext == 0 { return 0 }
     let .Some(base) = guest_read_wstr_units(psz, SHLWAPI_MAX_PATH) else { return 0 }
     let .Some(ext) = guest_read_wstr_units(psz_ext, SHLWAPI_MAX_PATH) else { return 0 }
@@ -735,7 +735,7 @@ priv fn guest_write_cstr_units_z(
     addr: u64,
     cap_bytes: u64,
     units: [u16],
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = units.len()
     if n + 1 > cap_bytes || !is_valid_guest_span(addr, n + 1) {
         return false
@@ -757,7 +757,7 @@ priv fn ascii_lower_u8(b: u8) -> u8 {
 pub fn path_canonicalize_w(
     psz_buf: u64,
     psz_path: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_buf == 0 || !is_valid_guest_span(psz_buf, MAX_PATH * 2) {
         return 0
     }
@@ -781,7 +781,7 @@ pub fn path_canonicalize_w(
 pub fn path_canonicalize_a(
     psz_buf: u64,
     psz_path: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_buf == 0 || !is_valid_guest_span(psz_buf, MAX_PATH) {
         return 0
     }
@@ -807,7 +807,7 @@ pub fn path_combine_a(
     psz_dest: u64,
     psz_dir: u64,
     psz_file: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_dest == 0 || !is_valid_guest_span(psz_dest, MAX_PATH) {
         return 0
     }
@@ -848,7 +848,7 @@ pub fn path_combine_a(
 pub fn path_append_a(
     psz_path: u64,
     psz_more: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 || psz_more == 0 || !is_valid_guest_span(psz_path, MAX_PATH) {
         return 0
     }
@@ -872,7 +872,7 @@ pub fn path_append_a(
 }
 
 /// `PathAddBackslashA(pszPath)` — ANSI counterpart of `PathAddBackslashW`.
-pub fn path_add_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_add_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 || !is_valid_guest_span(psz_path, MAX_PATH) {
         return 0
     }
@@ -894,7 +894,7 @@ pub fn path_add_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMe
 
 /// `PathRemoveBackslashW(pszPath)` — removes a trailing `\` (preserving root `\` / `X:\`).
 /// Returns a pointer to the last character of the resulting string (or terminating NUL if empty).
-pub fn path_remove_backslash_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_backslash_w(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(units) = guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) else { return psz_path }
     let n = units.len()
@@ -909,7 +909,7 @@ pub fn path_remove_backslash_w(psz_path: u64) -> u64 needs { port_guest_mem.Gues
 }
 
 /// `PathRemoveBackslashA(pszPath)` — ANSI counterpart of `PathRemoveBackslashW`.
-pub fn path_remove_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return 0 }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return psz_path }
     let n = bytes.len()
@@ -924,7 +924,7 @@ pub fn path_remove_backslash_a(psz_path: u64) -> u64 needs { port_guest_mem.Gues
 }
 
 /// `PathRemoveExtensionA(pszPath)` — ANSI counterpart of `PathRemoveExtensionW`.
-pub fn path_remove_extension_a(psz_path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_remove_extension_a(psz_path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return }
     let n = bytes.len()
@@ -935,7 +935,7 @@ pub fn path_remove_extension_a(psz_path: u64) needs { port_guest_mem.GuestMemSys
 }
 
 /// `PathStripPathA(pszPath)` — ANSI counterpart of `PathStripPathW`.
-pub fn path_strip_path_a(psz_path: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn path_strip_path_a(psz_path: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_path == 0 { return }
     let .Some(bytes) = guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) else { return }
     let n = bytes.len()
@@ -950,7 +950,7 @@ pub fn str_cmp_nia(
     psz1: u64,
     psz2: u64,
     n_char: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n_char <= 0 { return 0 }
     if psz1 == 0 && psz2 == 0 { return 0 }
     if psz1 == 0 { return -1 }
@@ -972,7 +972,7 @@ priv fn str_str_a_impl(
     psz_first: u64,
     psz_srch: u64,
     ignore_case: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_first == 0 || psz_srch == 0 { return 0 }
     let .Some(needle) = guest_read_cstr_raw(psz_srch, MAX_GUEST_CSTR_BYTES) else { return 0 }
     let m = needle.len()
@@ -997,17 +997,17 @@ priv fn str_str_a_impl(
 }
 
 /// `StrStrIA(pszFirst, pszSrch)` — case-insensitive ASCII/ANSI substring search (`0` on empty/miss).
-pub fn str_str_ia(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_ia(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     str_str_a_impl(psz_first, psz_srch, true)
 }
 
 /// `StrStrA(pszFirst, pszSrch)` — case-sensitive ANSI substring search (`0` on empty/miss).
-pub fn str_str_a(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_a(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     str_str_a_impl(psz_first, psz_srch, false)
 }
 
 /// `StrStrW(pszFirst, pszSrch)` — case-sensitive UTF-16LE substring search (`0` on empty/miss).
-pub fn str_str_w(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn str_str_w(psz_first: u64, psz_srch: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psz_first == 0 || psz_srch == 0 { return 0 }
     let .Some(needle) = guest_read_wstr_units(psz_srch, MAX_GUEST_WSTR_UNITS) else { return 0 }
     let m = needle.len()

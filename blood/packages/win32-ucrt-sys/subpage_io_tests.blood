@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests verifying `win32_ucrt_sys` routes probed guest reads, writes, and
+/// `__unDName{,Ex}` / C++ RTTI & unwind helpers through `win32_rt_base.GuestIo`
+/// on a simulated 16 KiB host page whose subpage 1 (`[0x1000..0x2000)`) is
+/// either `PAGE_READONLY` or `PAGE_NOACCESS`.
+namespace win32_ucrt_sys
+
+priv const SUBPAGE_HOST_LEN: u64 = 16384u64
+priv const SUBPAGE_DENY_LO: u64 = 4096u64
+priv const SUBPAGE_DENY_HI: u64 = 8192u64
+
+priv fn mock_translate_ucrt(
+    guest_base: u64,
+    backing: u64,
+    addr: u64,
+    len: u64,
+    write: bool,
+    deny_read: bool,
+) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Some(end) = checked_add64(addr, len) else { return .None }
+    let g_end = guest_base + SUBPAGE_HOST_LEN
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    let touches_denied = off < SUBPAGE_DENY_HI && off_end > SUBPAGE_DENY_LO
+    if touches_denied && (write || deny_read) { return .None }
+    .Some(backing + off)
+}
+
+/// Mock `GuestIo` translating a `PROT_NONE` 16 KiB host page at `guest_base`
+/// into a RW `backing` alias while restricting `[0x1000..0x2000)`.
+priv layer MockSubpageIoUcrt(
+    guest_base: u64,
+    backing: u64,
+    deny_read: bool,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = mock_translate_ucrt(guest_base, backing, addr, len, write, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = mock_translate_ucrt(guest_base, backing, addr, dst.len(), false, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = mock_translate_ucrt(guest_base, backing, addr, src.len(), true, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let g_end = guest_base + SUBPAGE_HOST_LEN
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = Vec.new()
+        let cur = addr
+        let i: u64 = 0u64
+        while i < max_units {
+            let .Some(tva) = mock_translate_ucrt(guest_base, backing, cur, unit_bytes, false, deny_read) else {
+                return .None
+            }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+            i += 1u64
+        }
+        .None
+    }
+}
+
+test "undname and probed helpers honor GuestIo across mixed 4 KiB subpages" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let span = std.num.max(port_guest_mem.page_size(), SUBPAGE_HOST_LEN)
+        let block = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let aux = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let crt = win32_crt.CrtState.default_state()?
+        let sys = UcrtSysState.new()?
+        defer {
+            sys.destroy()
+            crt.destroy()
+            let _ = (try port_guest_mem.vm_free(aux, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(block, span)).is_ok()
+        }
+
+        let dot_h = aux + 16u64
+        t_put_cstr(dot_h, ".H")
+        let stack_basic = aux + 128u64
+        let stack_ext = aux + 256u64
+        let _ = wr_u64(stack_basic + 8u64, 0u64) // arg 5 = flags (0)
+        let _ = wr_u64(stack_ext + 16u64, 0x30000u64) // arg 6 = flags (0x30000)
+
+        let basic_id = export_id_by_name("__unDName") ?? EXPORT_COUNT
+        let ext_id = export_id_by_name("__unDNameEx") ?? EXPORT_COUNT
+        let basic_va = DISPATCH_BASE + basic_id * DISPATCH_STRIDE
+        let ext_va = DISPATCH_BASE + ext_id * DISPATCH_STRIDE
+        let page = block + SUBPAGE_DENY_LO
+        let inplace = block + 79u64
+
+        for mode in 0u64..2u64 {
+            let deny_read = mode == 1u64
+            let fill = Vec.with_capacity(SUBPAGE_HOST_LEN)
+            for _ in 0u64..SUBPAGE_HOST_LEN { fill.push(0x5Au8) }
+            port_guest_mem.write_from(backing, fill.view_of())?
+            t_put_cstr(backing + 79u64, "?f.x@@YAXPEAH@Z")
+            t_put_cstr(backing + 4098u64, ".H")
+
+            // Backward-compatible `dispatch_va` (GuestIo.Direct) works without providing `GuestIo`
+            // (checked on low-guard address since no SIGBUS fixup handler is installed here).
+            assert dispatch_va(
+                mut sys,
+                mut crt,
+                ext_va,
+                win32_crt.Win64Args { rcx: 0x1000u64, rdx: dot_h, r8: 8u64, r9: 0u64, stack_args_va: stack_ext },
+                xmm0_none(),
+            ).rax == 0u64
+
+            provide { MockSubpageIoUcrt(block, backing, deny_read) } {
+                assert probe_span_writable(block, 4096u64)
+                assert !probe_span_writable(page - 1u64, 2u64)
+                assert !probe_span_writable(page, 1u64)
+
+                // In-place __unDNameEx inside subpage 0 succeeds.
+                assert dispatch_va_with_io(
+                    mut sys,
+                    mut crt,
+                    ext_va,
+                    win32_crt.Win64Args { rcx: inplace, rdx: inplace, r8: 64u64, r9: 0u64, stack_args_va: stack_ext },
+                    xmm0_none(),
+                ).rax == inplace
+                assert t_get_cstr(backing + 79u64) == "void __cdecl f.x(int *)"
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 78u64) == 0x5Au8
+
+                // Write inside subpage 0 tail succeeds; straddling at page - 3 fails without partial write.
+                assert dispatch_va_with_io(
+                    mut sys,
+                    mut crt,
+                    basic_va,
+                    win32_crt.Win64Args { rcx: page - 8u64, rdx: dot_h, r8: 4u64, r9: 0u64, stack_args_va: stack_basic },
+                    xmm0_none(),
+                ).rax == page - 8u64
+                assert dispatch_va_with_io(
+                    mut sys,
+                    mut crt,
+                    basic_va,
+                    win32_crt.Win64Args { rcx: page - 3u64, rdx: dot_h, r8: 4u64, r9: 0u64, stack_args_va: stack_basic },
+                    xmm0_none(),
+                ).rax == 0u64
+                assert dispatch_va_with_io(
+                    mut sys,
+                    mut crt,
+                    basic_va,
+                    win32_crt.Win64Args { rcx: page + 1u64, rdx: dot_h, r8: 4u64, r9: 0u64, stack_args_va: stack_basic },
+                    xmm0_none(),
+                ).rax == 0u64
+
+                if deny_read {
+                    assert dispatch_va_with_io(
+                        mut sys,
+                        mut crt,
+                        basic_va,
+                        win32_crt.Win64Args { rcx: block + 12u64, rdx: page + 2u64, r8: 4u64, r9: 0u64, stack_args_va: stack_basic },
+                        xmm0_none(),
+                    ).rax == 0u64
+                    assert port_guest_mem.GuestMemSys.rd_u8(backing + 12u64) == 0x5Au8
+                } else {
+                    // PAGE_READONLY sibling allows reading page + 2 while still rejecting writes.
+                    assert dispatch_va_with_io(
+                        mut sys,
+                        mut crt,
+                        basic_va,
+                        win32_crt.Win64Args { rcx: block + 12u64, rdx: page + 2u64, r8: 4u64, r9: 0u64, stack_args_va: stack_basic },
+                        xmm0_none(),
+                    ).rax == block + 12u64
+                    assert t_get_cstr(backing + 12u64) == "int"
+                }
+
+                // Frame unwind filter routes through GuestIo on subpage 0 and rejects denied subpage 1.
+                let ep_sub0 = block + 512u64
+                let rec_sub0 = block + 528u64
+                let _ = wr_u64(backing + 512u64, rec_sub0)
+                let _ = wr_u32(backing + 528u64, CXX_EXCEPTION_CODE)
+                assert ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, ep_sub0)
+                let _ = wr_u64(backing + 512u64, page + 8u64)
+                let _ = wr_u32(backing + 4104u64, CXX_EXCEPTION_CODE)
+                assert ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, ep_sub0) == !deny_read
+                if deny_read {
+                    assert !ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, page - 4u64)
+                } else {
+                    // Straddling read succeeds into PAGE_READONLY sibling, while straddling write fails atomically.
+                    assert probe_rd_u64(page - 4u64) == .Some(0x482E_5A5A_5A5A_5A5Au64)
+                    let bad: [u8; 8] = [0x11u8; 8]
+                    assert !probe_wr_bytes(page - 4u64, bad)
+                }
+
+                // Straddling write at page - 3 left page[-3..-1] completely unmodified.
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4093u64) == 0x5Au8
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4094u64) == 0x5Au8
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4095u64) == 0x5Au8
+
+                // NUL-terminated string ending at offset 4096 succeeds even when subpage 1 is NOACCESS.
+                t_put_cstr(backing + 4093u64, ".H")
+                assert probe_read_cstr_bytes(page - 3u64, 64u64) == .Some(['.', 'H'])
+            }
+
+            assert t_get_cstr(backing + 4088u64) == "int"
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4087u64) == 0x5Au8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4092u64) == 0x5Au8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4096u64) == 0x5Au8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4097u64) == 0x5Au8
+        }
+    }
+}

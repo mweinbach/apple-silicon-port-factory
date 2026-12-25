@@ -45,7 +45,7 @@ priv const USER_OVERRIDE_VALUES: [str; 30] = [
 // GetCPHashNode & NlsGetACPFromLocale (nls86.rs)
 // ---------------------------------------------------------------------------
 
-priv fn sec_u16(base: u64, word_idx: u64, byte_len: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn sec_u16(base: u64, word_idx: u64, byte_len: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let .Some(off) = checked_mul64(word_idx, 2u64) else { return .None }
     let .Some(end) = checked_add64(off, 2u64) else { return .None }
     if end > byte_len { return .None }
@@ -53,7 +53,7 @@ priv fn sec_u16(base: u64, word_idx: u64, byte_len: u64) -> Option<u16> needs { 
     (guest_rd_u16(addr)).ok()
 }
 
-priv fn build_cp_hash_bytes(cp: u32, base: u64, size: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn build_cp_hash_bytes(cp: u32, base: u64, size: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if base == 0u64 || size < 28u64 { return .None }
     let .Some(hw_u16) = sec_u16(base, 0u64, size) else { return .None }
     let hw = hw_u16.to_u64()
@@ -106,7 +106,7 @@ priv fn locale_default_acp(mut st: KernelbaseExtState, lcid: u32) -> Option<u32>
     .Some(v.to_u32())
 }
 
-priv fn lookup_or_create_cp_node(mut st: KernelbaseExtState, cp: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn lookup_or_create_cp_node(mut st: KernelbaseExtState, cp: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let resolved = if cp == CP_EUC_KR_ALIAS {
         CP_EUC_KR_TABLE
     } else if cp == CP_ISO_HEBREW_ALIAS {
@@ -136,7 +136,7 @@ priv fn lookup_or_create_cp_node(mut st: KernelbaseExtState, cp: u32) -> Result<
     .Ok(va)
 }
 
-priv fn op_get_cp_hash_node(mut st: KernelbaseExtState, cp: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_get_cp_hash_node(mut st: KernelbaseExtState, cp: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if out_va == 0u64 || guest_wr_u64(out_va, 0u64).is_err() {
         set_last_err(saved)
@@ -154,7 +154,7 @@ priv fn op_get_cp_hash_node(mut st: KernelbaseExtState, cp: u32, out_va: u64) ->
     res
 }
 
-priv fn op_nls_get_acp_from_locale(mut st: KernelbaseExtState, locale: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_get_acp_from_locale(mut st: KernelbaseExtState, locale: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let target_cp = if (flags & 0x6000_0000u32) != 0u32 || locale == LOCALE_SYSTEM_DEFAULT {
         KernelbaseExtHost.get_acp()
@@ -189,7 +189,7 @@ priv fn op_nls_get_acp_from_locale(mut st: KernelbaseExtState, locale: u32, flag
 // SpecialMBToWC (nls86.rs)
 // ---------------------------------------------------------------------------
 
-priv fn read_u16_table(va: u64, count: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_u16_table(va: u64, count: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let raw = match guest_read_vec(va, count * 2u64) {
         .Ok(b) => move b
         .Err(e) => return .Err(e)
@@ -206,7 +206,7 @@ priv fn op_special_mb_to_wc(
     cb_mb: i32,
     wc_va: u64,
     cch_wc: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if hash_va == 0u64 || cb_mb < 0i32 || cch_wc < 0i32 {
         set_last_err(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0i32
@@ -341,7 +341,7 @@ priv fn op_special_mb_to_wc(
 // NlsIsUserDefaultLocale & NlsWriteEtwEvent
 // ---------------------------------------------------------------------------
 
-priv fn op_nls_is_user_default_locale(mut st: KernelbaseExtState, token: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_is_user_default_locale(mut st: KernelbaseExtState, token: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if token == 0u64 {
         set_last_err(saved)
@@ -369,7 +369,7 @@ priv fn op_nls_write_etw_event(
     desc_va: u64,
     count: u32,
     data_va: u64,
-) -> u32 needs { KernelbaseExtHost } {
+) -> u32 needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if desc_va == 0u64 || count > MAX_ETW_DATA_COUNT || (count != 0u32 && data_va == 0u64) {
         return win32_abi_core.ERROR_INVALID_PARAMETER
     }
@@ -400,7 +400,7 @@ priv fn op_nls_write_etw_event(
 // Policy, InternalLcidToName, NlsUpdate*, OpenRegKey (retail50.rs)
 // ---------------------------------------------------------------------------
 
-priv fn op_check_group_policy_enabled(name_va: u64, check_user: i32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_check_group_policy_enabled(name_va: u64, check_user: i32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Ok(name) = read_guest_wide_str(name_va, 512u64) else {
         set_last_err(saved)
@@ -422,7 +422,7 @@ priv fn op_check_group_policy_enabled(name_va: u64, check_user: i32) -> i32 need
     win32_abi_core.FALSE
 }
 
-priv fn op_nls_check_policy(name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_check_policy(name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let rc = match flags {
         0x100u32 => if op_check_group_policy_enabled(name_va, win32_abi_core.TRUE) != 0i32 {
@@ -476,7 +476,7 @@ priv fn op_internal_lcid_to_name(mut st: KernelbaseExtState, lcid: u32, flags: u
     va
 }
 
-priv fn op_nls_dispatch_ansi_enum_proc(mut st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_dispatch_ansi_enum_proc(mut st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let locale = low_u32(a.rcx)
     let cb = a.rdx
     let flags = low_u32(a.r8)
@@ -552,7 +552,7 @@ priv fn clear_user_locale_overrides() needs { KernelbaseExtHost } {
     let _ = KernelbaseExtHost.reg_delete_value(HKCU, INTL_WORLD_REG_SUBKEY, "Currencies")
 }
 
-priv fn op_nls_update_locale(mut st: KernelbaseExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_update_locale(mut st: KernelbaseExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if name_va == 0u64 {
         set_last_err(saved)
@@ -608,7 +608,7 @@ priv fn op_nls_update_locale(mut st: KernelbaseExtState, name_va: u64, flags: u3
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn op_nls_update_system_locale(mut st: KernelbaseExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_nls_update_system_locale(mut st: KernelbaseExtState, name_va: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if name_va == 0u64 {
         set_last_err(saved)
@@ -647,7 +647,7 @@ priv fn op_nls_update_system_locale(mut st: KernelbaseExtState, name_va: u64, fl
     win32_abi_core.ERROR_SUCCESS
 }
 
-priv fn read_opt_wide_nt(ptr: u64) -> Result<Option<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_opt_wide_nt(ptr: u64) -> Result<Option<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     match read_guest_wide_units(ptr, MAX_REG_PATH_UNITS) {
         .Ok(u) => .Ok(.Some(u.clone()))
@@ -659,7 +659,7 @@ priv fn read_opt_wide_nt(ptr: u64) -> Result<Option<Vec<u16>>, i32> needs { port
     }
 }
 
-priv fn op_open_reg_key(out_va: u64, base_va: u64, sub_va: u64, access: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_open_reg_key(out_va: u64, base_va: u64, sub_va: u64, access: u32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if out_va == 0u64 || !guest_accessible(out_va, 8u64, true) {
         set_last_err(saved)
@@ -774,7 +774,7 @@ priv fn enum_call_end(saved: u32, ok: bool) -> i32 needs { port_guest_mem.GuestM
     }
 }
 
-priv fn op_internal_enum_system_locales(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_internal_enum_system_locales(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cb = a.rcx
     let flags = low_u32(a.rdx)
     let unicode = low_i32(a.r8) != 0i32
@@ -796,7 +796,7 @@ priv fn op_internal_enum_system_locales(a: Win64Args) -> i32 needs { port_guest_
     enum_call_end(saved, KernelbaseExtHost.enum_system_locales(cb, eff, unicode, ex, param))
 }
 
-priv fn op_internal_enum_calendar_info(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_internal_enum_calendar_info(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cb = a.rcx
     if !check_enum_cb(cb) { return win32_abi_core.FALSE }
     let (hl, lcid, bcp47) = match lookup_any_locale_token(st, a.rdx) {
@@ -814,7 +814,7 @@ priv fn op_internal_enum_calendar_info(st: KernelbaseExtState, a: Win64Args) -> 
     enum_call_end(saved, KernelbaseExtHost.enum_calendar_info(cb, hl, lcid, bcp47, cal, ty, wide || exex, kind, param))
 }
 
-priv fn op_internal_enum_date_formats(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_internal_enum_date_formats(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cb = a.rcx
     if !check_enum_cb(cb) { return win32_abi_core.FALSE }
     let (hl, lcid, bcp47) = match lookup_any_locale_token(st, a.rdx) {
@@ -831,7 +831,7 @@ priv fn op_internal_enum_date_formats(st: KernelbaseExtState, a: Win64Args) -> i
     enum_call_end(saved, KernelbaseExtHost.enum_date_formats(cb, hl, lcid, bcp47, flags, wide || exex, kind, param))
 }
 
-priv fn op_internal_enum_time_formats(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_internal_enum_time_formats(st: KernelbaseExtState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cb = a.rcx
     if !check_enum_cb(cb) { return win32_abi_core.FALSE }
     let (hl, lcid, bcp47) = match lookup_any_locale_token(st, a.rdx) {
@@ -847,7 +847,7 @@ priv fn op_internal_enum_time_formats(st: KernelbaseExtState, a: Win64Args) -> i
     enum_call_end(saved, KernelbaseExtHost.enum_time_formats(cb, hl, lcid, bcp47, flags, wide || ex, kind, param))
 }
 
-priv fn op_internal_enum_lang_group_locales(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_internal_enum_lang_group_locales(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let cb = a.rcx
     if !check_enum_cb(cb) { return win32_abi_core.FALSE }
     let unicode = low_i32(win64_arg(a, 4u64)) != 0i32

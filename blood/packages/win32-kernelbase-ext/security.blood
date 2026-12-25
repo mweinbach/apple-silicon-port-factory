@@ -91,7 +91,7 @@ priv fn op_derive_capability_sids_from_name(
     groups_count: u64,
     caps_out: u64,
     caps_count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || groups_out == 0u64 || caps_out == 0u64 || groups_count == 0u64 || caps_count == 0u64 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -175,7 +175,7 @@ priv fn op_derive_capability_sids_from_name(
 // RMControl & SecurityAccessMask
 // ---------------------------------------------------------------------------
 
-priv fn read_sd_rm_header(sd_va: u64) -> Result<(u8, u16), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_sd_rm_header(sd_va: u64) -> Result<(u8, u16), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let hdr = match guest_read_vec(sd_va, 4u64) {
         .Ok(b) => move b
@@ -185,7 +185,7 @@ priv fn read_sd_rm_header(sd_va: u64) -> Result<(u8, u16), u32> needs { port_gue
     .Ok((hdr[1], std.bytes.load_u16_le(hdr.view_of(), 2u64)))
 }
 
-priv fn op_get_sd_rm_control(sd_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_get_sd_rm_control(sd_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let (byte, ctrl) = match read_sd_rm_header(sd_va) {
         .Ok(p) => p
         .Err(e) => return e
@@ -199,7 +199,7 @@ priv fn op_get_sd_rm_control(sd_va: u64, out_va: u64) -> u32 needs { port_guest_
     }
 }
 
-priv fn op_set_sd_rm_control(sd_va: u64, val_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_set_sd_rm_control(sd_va: u64, val_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let (_, ctrl) = match read_sd_rm_header(sd_va) {
         .Ok(p) => p
         .Err(e) => return e
@@ -220,7 +220,7 @@ priv fn op_set_sd_rm_control(sd_va: u64, val_va: u64) -> u32 needs { port_guest_
     }
 }
 
-priv fn op_security_access_mask(info: u32, out_va: u64, is_set: bool) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_security_access_mask(info: u32, out_va: u64, is_set: bool) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let rights = 0u32
     if (info & 0x0000_0001u32) != 0u32 { rights |= if is_set { WRITE_OWNER } else { READ_CONTROL } }
     if (info & 0x0000_0002u32) != 0u32 { rights |= if is_set { WRITE_OWNER } else { READ_CONTROL } }
@@ -267,7 +267,7 @@ priv fn is_valid_acl_bytes(acl: [u8]) -> bool {
     true
 }
 
-priv fn validate_guest_sd(sd_va: u64, require_relative: bool, bound_opt: Option<u64>, required_mask: u32) -> bool needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn validate_guest_sd(sd_va: u64, require_relative: bool, bound_opt: Option<u64>, required_mask: u32) -> bool needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 { return false }
     let .Ok(hdr4) = guest_read_vec(sd_va, 4u64) else { return false }
     if hdr4[0] != 1u8 { return false }
@@ -326,14 +326,14 @@ priv fn validate_guest_sd(sd_va: u64, require_relative: bool, bound_opt: Option<
     true
 }
 
-priv fn op_is_valid_relative_sd(sd_va: u64, size: u32, required: u32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_is_valid_relative_sd(sd_va: u64, size: u32, required: u32) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !validate_guest_sd(sd_va, true, .Some(size.to_u64()), required) {
         return fail_bool(ERROR_INVALID_SECURITY_DESCR)
     }
     win32_abi_core.TRUE
 }
 
-priv fn op_make_absolute_sd2(sd_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn op_make_absolute_sd2(sd_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 || size_va == 0u64 {
         return fail_bool(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -463,7 +463,7 @@ priv fn hex_key_16(b: [u8]) -> str {
 priv fn op_access_check_by_type_result_list(
     mut st: KernelbaseExtState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
     let sd_va = a.rcx
     let principal_va = a.rdx
     let token = a.r8

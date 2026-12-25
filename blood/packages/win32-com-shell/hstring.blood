@@ -22,7 +22,7 @@ priv const HSTRING_OFF_INLINE_DATA: u64 = 28
 
 priv fn ensure_empty_hstring_buf(
     mut state: ComShellState,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed { return 0 }
     if state.empty_hstring_buf_va != 0 {
         return state.empty_hstring_buf_va
@@ -52,7 +52,7 @@ priv fn create_heap_hstring_raw(
     mut state: ComShellState,
     src_va: u64,
     length: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len64 = length.to_u64()
     if len64 == 0 { return .Some(0) }
     let .Some(payload_bytes) = checked_mul64(len64, 2) else { return .None }
@@ -77,7 +77,7 @@ pub fn windows_create_string(
     source_va: u64,
     length: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) {
         return E_INVALIDARG
     }
@@ -103,7 +103,7 @@ pub fn windows_create_string_reference(
     length: u32,
     header_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va != 0 && is_valid_guest_span(out_va, 8) {
         let _ = guest_wr_u64(out_va, 0)
     }
@@ -138,7 +138,7 @@ pub fn windows_create_string_reference(
 pub fn windows_delete_string(
     mut state: ComShellState,
     hstring: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hstring == 0 || state.destroyed {
         return S_OK
     }
@@ -164,7 +164,7 @@ pub fn windows_delete_string(
 }
 
 /// `WindowsGetStringLen(string)` — returns UTF-16 code-unit length (`0` if `NULL`).
-pub fn windows_get_string_len(hstring: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn windows_get_string_len(hstring: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hstring == 0 || !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
         return 0u32
     }
@@ -177,7 +177,7 @@ pub fn windows_get_string_raw_buffer(
     mut state: ComShellState,
     hstring: u64,
     length_out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hstring == 0 || !is_valid_guest_span(hstring, HSTRING_HEADER_SIZE) {
         if length_out_va != 0 && is_valid_guest_span(length_out_va, 4) {
             let _ = guest_wr_u32(length_out_va, 0u32)
@@ -193,7 +193,7 @@ pub fn windows_get_string_raw_buffer(
 }
 
 /// `WindowsIsStringEmpty(string)` — returns `1` (`TRUE`) for `NULL` or empty string.
-pub fn windows_is_string_empty(hstring: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn windows_is_string_empty(hstring: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if windows_get_string_len(hstring) == 0u32 { 1 } else { 0 }
 }
 
@@ -203,7 +203,7 @@ pub fn windows_duplicate_string(
     mut state: ComShellState,
     hstring: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) {
         return E_INVALIDARG
     }
@@ -237,7 +237,7 @@ pub fn windows_compare_string_ordinal(
     h1: u64,
     h2: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if result_va == 0 || !is_valid_guest_span(result_va, 4) {
         return E_INVALIDARG
     }
@@ -270,7 +270,7 @@ pub fn windows_compare_string_ordinal(
 pub fn windows_string_has_embedded_null(
     hstring: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 4) {
         return E_INVALIDARG
     }
@@ -294,7 +294,7 @@ pub fn windows_concat_string(
     h1: u64,
     h2: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0 || !is_valid_guest_span(out_va, 8) {
         return E_INVALIDARG
     }

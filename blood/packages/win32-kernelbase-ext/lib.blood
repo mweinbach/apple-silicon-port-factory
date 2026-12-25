@@ -255,28 +255,18 @@ pub service KernelbaseExtHost default KernelbaseExtHost.Unavailable {
     fn etw_event_unregister(reg_handle: u64) -> u32
 }
 
-priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr <= 0xFFFFu64 || addr >= GUEST_ADDR_MAX { return false }
     let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
     if last >= GUEST_ADDR_MAX { return false }
-    let cur = addr
-    loop {
-        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
-        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
-            return false
-        }
-        if cur >= last { return true }
-        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
-        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
-        cur = if next > last { last } else { next }
-    }
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
 /// Fail-closed default `KernelbaseExtHost`.
-pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost needs { port_guest_mem.GuestMemSys } {
-    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
-        .Some(probe_guest_span(addr, len, write))
+pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> {
+        .None
     }
     fn local_alloc(_size: u64) -> u64 { 0u64 }
     fn local_free(_ptr: u64) {}
@@ -677,84 +667,99 @@ priv fn span_plausible(addr: u64, len: u64) -> bool {
     end <= GUEST_ADDR_MAX
 }
 
-priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { KernelbaseExtHost } {
+priv fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if len > 0u64 && !span_plausible(addr, len) { return false }
     if KernelbaseExtHost.check_memory(addr, len, write) is .Some(ok) {
         return ok
     }
-    true
+    probe_guest_span(addr, len, write)
 }
 
-priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_read_vec(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, len, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf.view_of_mut()) {
         return .Err(win32_abi_core.ERROR_NOACCESS)
     }
     .Ok(move buf)
 }
 
-priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_write_slice(addr: u64, data: [u8]) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if data.len() == 0u64 { return .Ok(()) }
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, data.len(), true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    if (try port_guest_mem.write_from(addr, data)).is_err() {
+    if !win32_rt_base.GuestIo.write_from(addr, data) {
         return .Err(win32_abi_core.ERROR_NOACCESS)
     }
     .Ok(())
 }
 
-priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_rd_u8(addr: u64) -> Result<u8, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 1u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u8(addr))
+    let buf: [u8; 1] = [0u8; 1]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(buf[0])
 }
 
-priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_rd_u16(addr: u64) -> Result<u16, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 2u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u16(addr))
+    let buf: [u8; 2] = [0u8; 2]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(std.bytes.load_u16_le(buf, 0u64))
 }
 
-priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_rd_u32(addr: u64) -> Result<u32, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 4u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u32(addr))
+    let buf: [u8; 4] = [0u8; 4]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(std.bytes.load_u32_le(buf, 0u64))
 }
 
-priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_rd_u64(addr: u64) -> Result<u64, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if !guest_accessible(addr, 8u64, false) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(addr))
+    let buf: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
+    .Ok(std.bytes.load_u64_le(buf, 0u64))
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_wr_u8(addr: u64, v: u8) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, 1u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    let buf: [u8; 1] = [v]
+    if !win32_rt_base.GuestIo.write_from(addr, buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_wr_u16(addr: u64, v: u16) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, 2u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0u64, v)
+    if !win32_rt_base.GuestIo.write_from(addr, buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_wr_u32(addr: u64, v: u32) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, 4u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, v)
+    if !win32_rt_base.GuestIo.write_from(addr, buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn guest_wr_u64(addr: u64, v: u64) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     if !guest_accessible(addr, 8u64, true) { return .Err(win32_abi_core.ERROR_NOACCESS) }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, v)
+    if !win32_rt_base.GuestIo.write_from(addr, buf) { return .Err(win32_abi_core.ERROR_NOACCESS) }
     .Ok(())
 }
 
-priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     match index {
         0u64 => a.rcx
         1u64 => a.rdx
@@ -772,7 +777,7 @@ priv fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestM
     }
 }
 
-priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let out: Vec<u16> = []
     for i in 0u64..max_units {
@@ -788,7 +793,7 @@ priv fn read_guest_wide_units(addr: u64, max_units: u64) -> Result<Vec<u16>, u32
     .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
 }
 
-priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_guest_ansi_bytes(addr: u64, max_bytes: u64) -> Result<Vec<u8>, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
     let out: Vec<u8> = []
     for i in 0u64..max_bytes {
@@ -819,7 +824,7 @@ priv fn u16_units_to_str(units: [u16]) -> Result<str, u32> {
     }
 }
 
-priv fn read_guest_wide_str(addr: u64, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_guest_wide_str(addr: u64, max_units: u64) -> Result<str, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     let units = match read_guest_wide_units(addr, max_units) {
         .Ok(u) => move u
         .Err(e) => return .Err(e)
@@ -827,7 +832,7 @@ priv fn read_guest_wide_str(addr: u64, max_units: u64) -> Result<str, u32> needs
     u16_units_to_str(units.view_of())
 }
 
-priv fn read_guest_name(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn read_guest_name(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     if wide {
         return read_guest_wide_str(addr, max_len)
     }
@@ -838,7 +843,7 @@ priv fn read_guest_name(addr: u64, wide: bool, max_len: u64) -> Result<str, u32>
     .Ok(std.text.from_utf8_lossy(raw.view_of()))
 }
 
-priv fn write_u16_units(dst: u64, units: [u16]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, KernelbaseExtHost } {
+priv fn write_u16_units(dst: u64, units: [u16]) -> Result<(), u32> needs { KernelbaseExtHost, win32_rt_base.GuestIo } {
     let raw = u16_units_to_le_bytes(units)
     guest_write_slice(dst, raw.view_of())
 }

@@ -33,7 +33,7 @@ priv fn free_scratch(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
 }
 
-priv fn put_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn put_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(text)
     let _ = guest_write_bytes(addr, enc.view_of())
 }
@@ -266,7 +266,7 @@ test "hresult and ntstatus wire bit patterns match winerror" {
 }
 
 test "com apartment tracking per thread and mode transitions" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let teb = alloc_scratch(win32_abi_core.TEB_SIZE)
@@ -316,7 +316,7 @@ test "com apartment tracking per thread and mode transitions" {
 }
 
 test "com task memory alloc realloc and free semantics" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         defer {
@@ -348,7 +348,7 @@ test "com task memory alloc realloc and free semantics" {
 }
 
 test "com create instance honors initialization and registry delegation" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -388,7 +388,7 @@ test "com create instance honors initialization and registry delegation" {
 }
 
 test "guid v4 bits and unaligned string round trip" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -457,7 +457,7 @@ test "guid v4 bits and unaligned string round trip" {
 }
 
 test "bstr length prefix odd byte length realloc and null free" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -527,7 +527,7 @@ test "bstr length prefix odd byte length realloc and null free" {
 }
 
 test "variant init clear copy and propvariant clear" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -649,7 +649,7 @@ test "command line to argv w quotes backslashes and guest layout" {
     // argv[0] treats backslashes literally even before a closing quote.
     assert_argv("\"C:\\dir\\\" next", ["C:\\dir\\", "next"])
 
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -685,7 +685,7 @@ test "command line to argv w quotes backslashes and guest layout" {
 }
 
 test "known folders csidl and sh create directory ex w" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_sh_")?
         defer { tmp.close_quiet() }
@@ -755,7 +755,7 @@ test "known folders csidl and sh create directory ex w" {
 }
 
 test "shlwapi path predicates manipulation and string comparison" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_lw_")?
         defer { tmp.close_quiet() }
@@ -870,7 +870,7 @@ test "shlwapi path predicates manipulation and string comparison" {
 }
 
 test "bcrypt gen random handles system preferred and process prng" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(16384)
@@ -933,7 +933,7 @@ test "bcrypt gen random handles system preferred and process prng" {
 }
 
 test "version info parses synthetic pe32 plus rsrc and rejects truncated" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_ver_")?
         defer { tmp.close_quiet() }
@@ -1052,7 +1052,7 @@ test "version info parses synthetic pe32 plus rsrc and rejects truncated" {
 }
 
 test "dispatch registration across eight dlls host call stack args and destroy" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -1193,7 +1193,7 @@ test "dispatch registration across eight dlls host call stack args and destroy" 
 }
 
 test "var i4 from r8 rounds ties to even checks bounds and reads xmm0" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("/tmp")?
         let scratch = alloc_scratch(4096)
@@ -1280,7 +1280,7 @@ test "var i4 from r8 rounds ties to even checks bounds and reads xmm0" {
 }
 
 test "shell execute fail closed special folders pidls drag icons and aumid" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_p5b_")?
         defer { tmp.close_quiet() }
@@ -1425,7 +1425,7 @@ test "shell execute fail closed special folders pidls drag icons and aumid" {
 }
 
 test "ole32 additions and version ex info wrappers" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.SystemFs, std.sys.SystemEnv } {
         let tls = save_tls()
         let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_ole_ver_")?
         defer { tmp.close_quiet() }
@@ -1510,7 +1510,7 @@ test "ole32 additions and version ex info wrappers" {
 }
 
 test "CoRegisterClassObject, CoGetClassObject, CoRevokeClassObject, and lookup_class_object" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("C:\\")?
         let scratch = alloc_scratch(4096)
@@ -1604,7 +1604,7 @@ test "CoRegisterClassObject, CoGetClassObject, CoRevokeClassObject, and lookup_c
 }
 
 test "shlwapi ANSI path and canonicalize exports" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("C:\\")?
         let scratch = alloc_scratch(8192)
@@ -1676,7 +1676,7 @@ test "shlwapi ANSI path and canonicalize exports" {
 }
 
 test "oleaut32 SafeArray lifecycle bounds locking and copy" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("C:\\")?
         let scratch = alloc_scratch(4096)
@@ -1755,7 +1755,7 @@ test "oleaut32 SafeArray lifecycle bounds locking and copy" {
 }
 
 test "combase WinRT HSTRING exports and fast-pass references" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.MemFs } {
         let tls = save_tls()
         let state = ComShellState.with_drive_c("C:\\")?
         let scratch = alloc_scratch(4096)
@@ -1834,7 +1834,7 @@ test "combase WinRT HSTRING exports and fast-pass references" {
 }
 
 test "oleaut32 VariantChangeType, VariantCopyInd, VT_ARRAY VariantCopy, and SafeArray element access" {
-    provide { port_guest_mem.GuestMemSys, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, BcryptRngSys, ComRegistry.Empty, std.sys.Fs.Empty } {
         let state = ComShellState.with_drive_c("/c")?
         defer state.destroy()
         let scratch = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 4096))?

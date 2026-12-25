@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room unit tests verifying `win32_com_shell` routes guest probing,
+/// reads, writes, and terminated string scans through `win32_rt_base.GuestIo`
+/// on a simulated 16 KiB host page whose subpage 1 (`[0x1000..0x2000)`) is denied.
+namespace win32_com_shell
+
+priv const SUBPAGE_HOST_LEN: u64 = 16384
+priv const SUBPAGE_DENY_LO: u64 = 4096
+priv const SUBPAGE_DENY_HI: u64 = 8192
+
+priv fn mock_translate_cs(
+    guest_base: u64,
+    backing: u64,
+    addr: u64,
+    len: u64,
+    write: bool,
+    deny_read: bool,
+) -> Option<u64> {
+    if len == 0 { return .Some(addr) }
+    let .Some(end) = checked_add64(addr, len) else { return .None }
+    let g_end = guest_base + SUBPAGE_HOST_LEN
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    let touches_denied = off < SUBPAGE_DENY_HI && off_end > SUBPAGE_DENY_LO
+    if touches_denied && (write || deny_read) { return .None }
+    .Some(backing + off)
+}
+
+/// Mock `GuestIo` translating a `PROT_NONE` 16 KiB host page at `guest_base`
+/// into a RW `backing` alias while denying `[0x1000..0x2000)`.
+priv layer MockSubpageIoCs(
+    guest_base: u64,
+    backing: u64,
+    deny_read: bool,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = mock_translate_cs(guest_base, backing, addr, len, write, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = mock_translate_cs(guest_base, backing, addr, dst.len(), false, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = mock_translate_cs(guest_base, backing, addr, src.len(), true, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1 && unit_bytes != 2) || addr < 0x10000 || max_units == 0 {
+            return .None
+        }
+        let g_end = guest_base + SUBPAGE_HOST_LEN
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = Vec.new()
+        let cur = addr
+        let i: u64 = 0
+        while i < max_units {
+            let .Some(tva) = mock_translate_cs(guest_base, backing, cur, unit_bytes, false, deny_read) else {
+                return .None
+            }
+            if unit_bytes == 1 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+            i += 1
+        }
+        .None
+    }
+}
+
+priv fn raw_put_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if !raw.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn raw_put_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+}
+
+test "version APIs honor GuestIo across 4 KiB subpages without partial writes" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        BcryptRngSys,
+        ComRegistry.Empty,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_subpage_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ver_blob = build_sample_vs_version_info()
+        let pe = build_pe64_with_rsrc(.Some(ver_blob.clone()), .None)
+        std.sys.Fs.write(std.path.join(root, "ver.dll"), pe)?
+
+        let state = ComShellState.with_drive_c(root)?
+        let span = std.num.max(port_guest_mem.page_size(), SUBPAGE_HOST_LEN)
+        let page = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_RW, false)?
+        let aux = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(aux, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(page, span)).is_ok()
+            state.destroy()
+            restore_tls(tls)
+        }
+
+        let fill = Vec.with_capacity(SUBPAGE_HOST_LEN)
+        for _ in 0u64..SUBPAGE_HOST_LEN { fill.push(0xADu8) }
+        port_guest_mem.write_from(backing, fill.view_of())?
+
+        let path_aux = aux + 1
+        let sub_a_aux = aux + 257
+        let sub_w_aux = aux + 513
+        let stack_ex = aux + 1024
+        raw_put_wstr(path_aux, "C:\\ver.dll")
+        raw_put_cstr(sub_a_aux, "\\StringFileInfo\\040904b0\\FileDescription")
+        raw_put_wstr(sub_w_aux, "\\StringFileInfo\\040904b0\\ProductVersion")
+        // Also place narrow and wide strings inside subpage 0 backing itself.
+        let path_sub0 = page + 2049
+        let sub_a_sub0 = page + 2561
+        raw_put_wstr(backing + 2049, "C:\\ver.dll")
+        raw_put_cstr(backing + 2561, "\\StringFileInfo\\040904b0\\FileDescription")
+
+        let saved_va = page + 1
+        let na_va = page + 13
+        let nw_va = page + 21
+        let a_va = page + 33
+        let w_va = page + 45
+        let record_va = page + 65
+
+        // Backward-compatible `dispatch_com_shell_by_id` (GuestIo.Direct) rejects low-guard addresses
+        // without requiring callers to provide `GuestIo` (no SIGBUS fixup handler is installed here).
+        assert dispatch_com_shell_by_id(
+            mut state,
+            EXP_GET_FILE_VERSION_INFO_SIZE_W,
+            Win64Args.from_regs(path_aux, 0x1000, 0, 0, 0),
+        ) == .Return(0)
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+
+        provide { MockSubpageIoCs(page, backing, true) } {
+            let .Return(sz) = dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_GET_FILE_VERSION_INFO_SIZE_W,
+                Win64Args.from_regs(path_aux, saved_va, 0, 0, 0),
+            ) else {
+                assert false
+                return
+            }
+            assert sz >= ver_blob.len().to_u32()
+            assert dispatch_com_shell_with_io(
+                mut state,
+                "GetFileVersionInfoSizeExW",
+                Win64Args.from_regs(FILE_VER_GET_NEUTRAL.to_u64(), path_sub0, 0, 0, 0),
+            ) == .Return(sz)
+
+            port_guest_mem.GuestMemSys.wr_u64(stack_ex, record_va)
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_GET_FILE_VERSION_INFO_EX_W,
+                Win64Args.from_regs(FILE_VER_GET_NEUTRAL.to_u64(), path_aux, 0, sz.to_u64(), stack_ex),
+            ) == .Return(1)
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_GET_FILE_VERSION_INFO_W,
+                Win64Args.from_regs(path_sub0, 0, sz.to_u64(), record_va, 0),
+            ) == .Return(1)
+
+            // VerQueryValueA with narrow sub-block inside PROT_NONE-backed subpage 0.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_A,
+                Win64Args.from_regs(record_va, sub_a_sub0, a_va, na_va, 0),
+            ) == .Return(1)
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 13) == 17u32
+
+            // VerQueryValueW with wide sub-block outside subpage 0.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_W,
+                Win64Args.from_regs(record_va, sub_w_aux, w_va, nw_va, 0),
+            ) == .Return(1)
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 21) == 10u32
+            let prior_w_ptr = port_guest_mem.GuestMemSys.rd_u64(backing + 45)
+            assert prior_w_ptr != 0
+
+            // Straddling lplpBuffer at page + 4092 fails with ERROR_NOACCESS and leaves sentinels intact.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_A,
+                Win64Args.from_regs(record_va, sub_a_aux, page + 4092, na_va, 0),
+            ) == .Return(0)
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 13) == 17u32
+
+            // Straddling puLen at page + 4094 fails without clearing prior lplpBuffer or writing partial bytes.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_W,
+                Win64Args.from_regs(record_va, sub_w_aux, w_va, page + 4094, 0),
+            ) == .Return(0)
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 45) == prior_w_ptr
+
+            // Straddling lpdwHandle at page + 4094 also fails cleanly.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_GET_FILE_VERSION_INFO_SIZE_W,
+                Win64Args.from_regs(path_aux, page + 4094, 0, 0, 0),
+            ) == .Return(0)
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+        }
+
+        assert port_guest_mem.GuestMemSys.rd_u32(backing + 1) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u8(backing) == 0xADu8
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 5) == 0xADu8
+        for off in 4092u64..4097u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + off) == 0xADu8
+        }
+
+        // Wide string "\"\0" ending right at offset 4096 (touching zero bytes of subpage 1) succeeds.
+        raw_put_wstr(backing + 4092, "\\")
+        provide { MockSubpageIoCs(page, backing, true) } {
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_W,
+                Win64Args.from_regs(record_va, page + 4092, w_va, nw_va, 0),
+            ) == .Return(1)
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 21) == 52u32
+            // Reading a string starting at page + 4096 (NOACCESS) fails cleanly.
+            assert dispatch_com_shell_by_id_with_io(
+                mut state,
+                EXP_VER_QUERY_VALUE_W,
+                Win64Args.from_regs(record_va, page + 4096, w_va, nw_va, 0),
+            ) == .Return(0)
+        }
+    }
+}
