@@ -683,3 +683,172 @@ test "collate numpunct messages time_put ctraits locks support and destroy" {
         assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.default()).is_none()
     }
 }
+
+priv const LOC_TEST_NOCONV_TRUE: u64 = 0x5000u64
+priv const LOC_TEST_NOCONV_FALSE: u64 = 0x5010u64
+
+priv layer LocInitCvtHost: MsvcpLocaleHost {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _new_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> Option<u64> { .None }
+    fn call_guest8(
+        fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if fn_va == LOC_TEST_NOCONV_TRUE { return .Some(1u64) }
+        if fn_va == LOC_TEST_NOCONV_FALSE { return .Some(0u64) }
+        .None
+    }
+    fn get_errno() -> i32 { 0i32 }
+    fn set_errno(_code: i32) {}
+    fn setlocale(_category: i32, _name_va: u64) -> Option<u64> { .None }
+    fn lc_codepage() -> Option<u32> { .None }
+    fn lc_collate_cp() -> Option<u32> { .None }
+    fn mb_cur_max() -> Option<u32> { .None }
+    fn is_c_locale() -> Option<bool> { .None }
+    fn lc_lcid(_category: u32) -> Option<u32> { .None }
+    fn lc_locale_name(_category: u32) -> Option<u64> { .None }
+    fn pctype_ptr() -> Option<u64> { .None }
+    fn localeconv_ptr() -> Option<u64> { .None }
+    fn ismbblead(_b: u32) -> Option<bool> { .None }
+    fn valid_cp(_page: u32) -> Option<bool> { .None }
+    fn is_dbcs_lead_byte(_page: u32, _b: u8) -> Option<bool> { .None }
+    fn decode_cp(_page: u32, _src: [u8], _strict: bool) -> Option<Vec<u16>> { .None }
+    fn encode_cp(_page: u32, _wc: u16) -> Option<Vec<u8>> { .None }
+    fn ctype1_wide(_ch: u16) -> Option<u16> { .None }
+    fn case_map_wide(_page: u32, _locale_va: u64, _ch: u16, _upper: bool) -> Option<u16> { .None }
+    fn crt_getdays(_wide: bool) -> Option<u64> { .None }
+    fn crt_getmonths(_wide: bool) -> Option<u64> { .None }
+    fn crt_gettnames(_ver: u8, _wide: bool) -> Option<u64> { .None }
+    fn crt_getdateorder() -> Option<i32> { .None }
+    fn set_crt_new_handler(_wrapper_va: u64) {}
+    fn register_atexit(_fn_va: u64) -> bool { false }
+    fn register_vc80_wrapup(_fn_va: u64) -> bool { false }
+    fn write_stderr(_text_va: u64, _newline: bool) {}
+    fn wfsopen(_name_va: u64, _mode_va: u64, _share: i32) -> Option<u64> { .None }
+    fn current_canceling() -> Option<bool> { .None }
+    fn make_external_facet(_ver: u8, _family: u8, _kind: u8, _src_loc_va: u64) -> Option<u64> { .None }
+    fn filebuf_install_cvt(_ver: u8, _buf_va: u64, _cvt_va: u64, _noconv: bool) -> bool { false }
+    fn compare_wide(_locale_va: u64, _a: [u16], _b: [u16]) -> Option<i32> { .None }
+    fn sortkey_wide(_locale_va: u64, _src: [u16]) -> Option<Vec<u8>> { .None }
+    fn format_time(_ver: u8, _wide: bool, _names_va: u64, _tm_va: u64, _spec: u8, _modifier: u8) -> Option<Vec<u16>> { .None }
+}
+
+test "w1 locale facet_ctor_14 cp1252/cp932 fallbacks tnames initcvt and runtime slots" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpLocaleState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let page = t_alloc_page()
+        defer t_free_page(page)
+        let stk = page + 3800u64
+
+        // facet_ctor_14 clears upper 32-bit padding on VC11+; VC6-10 preserves 64 bits.
+        let f14 = page + 16u64
+        wr_u64(f14 + 8u64, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert facet_ctor_14(st, f14, 0x0000_0001_0000_0007u64) == f14
+        assert (rd_u64(f14 + 8u64) ?? 0u64) == 7u64
+        let f80 = page + 48u64
+        let _ = t_ret(t_call(mut st, reg, "msvcp80.dll", "??0facet@locale@std@@IEAA@_K@Z", f80, 0x0000_0001_0000_0007u64, 0, 0, 0, 0, 0, 0, 0))
+        assert (rd_u64(f80 + 8u64) ?? 0u64) == 0x0000_0001_0000_0007u64
+
+        // CP1252 & CP65001 ctype<_W>::_Dowiden/_Donarrow with MsvcpLocaleHost.Unavailable.
+        provide { MsvcpLocaleHost.Unavailable } {
+            let cw = page + 96u64
+            let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??0?$ctype@_W@std@@QEAA@_K@Z"#, cw, 0, 0, 0, 0, 0, 0, 0, 0))
+            assert is_valid_cp(1252u32) && is_valid_cp(932u32) && is_valid_cp(28591u32)
+            assert is_dbcs_lead(932u32, 0x82u8) && !is_dbcs_lead(932u32, 0x41u8)
+            // Patch VC14 ctype<_W> embedded _Cvtvec at +48: (page, mb_cur_max, is_clocale).
+            wr_u32(cw + 48u64, 1252u32)
+            wr_u32(cw + 52u64, 1u32)
+            wr_i32(cw + 56u64, 0i32)
+            assert ctype_wide_widen_ch_do(mut st, 140u8, cw, 0x80u8) == 0x20ACu16
+            assert ctype_wide_narrow_ch_do(mut st, 140u8, cw, 0x20ACu16, 0x3Fu8) == 0x80u8
+            wr_i32(cw + 56u64, 1i32)
+            assert ctype_wide_widen_ch_do(mut st, 140u8, cw, 0x80u8) == 0x0080u16
+            wr_u32(cw + 48u64, 65001u32)
+            wr_u32(cw + 52u64, 4u32)
+            wr_i32(cw + 56u64, 0i32)
+            assert ctype_wide_widen_ch_do(mut st, 140u8, cw, 0xC3u8) == 0xFFFFu16
+            assert ctype_wide_narrow_ch_do(mut st, 140u8, cw, 0x00E9u16, 0x21u8) == 0x21u8
+            assert ctype_wide_narrow_ch_do(mut st, 140u8, cw, 0x0078u16, 0x21u8) == 0x78u8
+
+            // VC60 codecvt<G,D,H>::length CP932 on {0x3042, 'A'} with max 1/2/3 -> 0/1/2.
+            let c60 = page + 160u64
+            let _ = t_ret(t_call(mut st, reg, "msvcp60.dll", r#"??0?$codecvt@GDH@std@@QEAA@_K@Z"#, c60, 0, 0, 0, 0, 0, 0, 0, 0))
+            wr_u32(c60 + 20u64, 932u32)
+            let ws = page + 240u64
+            let mbst = page + 260u64
+            wr_u16(ws + 0u64, 0x3042u16)
+            wr_u16(ws + 2u64, 0x0041u16)
+            wr_u16(ws + 4u64, 0x3043u16)
+            wr_u64(mbst, 0u64)
+            let len_sym = r#"?length@?$codecvt@GDH@std@@QEBAHAEAHPEBG1_K@Z"#
+            assert t_ret(t_call(mut st, reg, "msvcp60.dll", len_sym, c60, mbst, ws, ws + 4u64, stk, 1u64, 0, 0, 0)) == 0u64
+            assert t_ret(t_call(mut st, reg, "msvcp60.dll", len_sym, c60, mbst, ws, ws + 4u64, stk, 2u64, 0, 0, 0)) == 1u64
+            assert t_ret(t_call(mut st, reg, "msvcp60.dll", len_sym, c60, mbst, ws, ws + 4u64, stk, 3u64, 0, 0, 0)) == 2u64
+
+            // VC14 codecvt<_W,D,_Mbstatet> CP932 do_out/do_in round-trip.
+            let cw14 = page + 280u64
+            let _ = t_ret(t_call(mut st, reg, "msvcp140.dll", r#"??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z"#, cw14, 0, 0, 0, 0, 0, 0, 0, 0))
+            wr_u32(cw14 + 16u64, 932u32)
+            wr_u32(cw14 + 20u64, 2u32)
+            wr_i32(cw14 + 24u64, 0i32)
+            wr_u8(cw14 + 28u64 + (0x82u64 / 8u64), 1u8 << (0x82u8 % 8u8))
+            let snext = page + 360u64
+            let outb = page + 380u64
+            let dnext = page + 400u64
+            let wdst = page + 420u64
+            wr_u64(mbst, 0u64)
+            assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z"#, cw14, mbst, ws, ws + 6u64, stk, snext, outb, outb + 8u64, dnext)) == 0u64
+            assert (rd_u64(dnext) ?? 0u64) == outb + 5u64
+            assert (rd_u8(outb) ?? 0u8) == 0x82u8 && (rd_u8(outb + 1u64) ?? 0u8) == 0xA0u8
+            assert (rd_u8(outb + 2u64) ?? 0u8) == 0x41u8 && (rd_u8(outb + 3u64) ?? 0u8) == 0x82u8 && (rd_u8(outb + 4u64) ?? 0u8) == 0xA1u8
+            wr_u64(mbst, 0u64)
+            assert t_ret(t_call(mut st, reg, "msvcp140.dll", r#"?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z"#, cw14, mbst, outb, outb + 5u64, stk, snext, wdst, wdst + 6u64, dnext)) == 0u64
+            assert (rd_u16(wdst) ?? 0u16) == 0x3042u16 && (rd_u16(wdst + 2u64) ?? 0u16) == 0x0041u16 && (rd_u16(wdst + 4u64) ?? 0u16) == 0x3043u16
+
+            // _Locinfo::_Gettnames / _W_Gettnames populated "Sun" at +0 and L"Sun" at +352 (VC14) / +360 (VC10).
+            let tn14 = alloc_default_tnames(mut st, 140u8)
+            assert tn14 != 0u64 && t_read_ascii(rd_u64(tn14) ?? 0u64, 3u64) == "Sun"
+            let w14 = rd_u64(tn14 + 352u64) ?? 0u64
+            assert (rd_u16(w14) ?? 0u16) == 0x53u16 && (rd_u16(w14 + 4u64) ?? 0u16) == 0x6Eu16
+            let tn10 = alloc_default_tnames(mut st, 100u8)
+            assert tn10 != 0u64 && t_read_ascii(rd_u64(tn10) ?? 0u64, 3u64) == "Sun"
+            let w10 = rd_u64(tn10 + 360u64) ?? 0u64
+            assert (rd_u16(w10) ?? 0u16) == 0x53u16 && (rd_u16(w10 + 4u64) ?? 0u16) == 0x6Eu16
+        }
+
+        // filebuf_initcvt uses slot 1 / +112 on VC80 and slot 3 / +104 on VC140.
+        provide { LocInitCvtHost } {
+            let vt80 = page + 500u64
+            let vt14 = page + 560u64
+            let cv80 = page + 620u64
+            let cv14 = page + 640u64
+            let fb = page + 700u64
+            wr_u64(vt80 + 8u64, LOC_TEST_NOCONV_FALSE)
+            wr_u64(vt80 + 24u64, LOC_TEST_NOCONV_TRUE)
+            wr_u64(vt14 + 8u64, LOC_TEST_NOCONV_TRUE)
+            wr_u64(vt14 + 24u64, LOC_TEST_NOCONV_FALSE)
+            wr_u64(cv80, vt80)
+            wr_u64(cv14, vt14)
+            filebuf_initcvt(mut st, 80u8, fb, cv80)
+            assert (rd_u64(fb + 112u64) ?? 0u64) == cv80
+            wr_u64(vt80 + 8u64, LOC_TEST_NOCONV_TRUE)
+            filebuf_initcvt(mut st, 80u8, fb, cv80)
+            assert (rd_u64(fb + 112u64) ?? 1u64) == 0u64
+            filebuf_initcvt(mut st, 140u8, fb, cv14)
+            assert (rd_u64(fb + 104u64) ?? 0u64) == cv14
+        }
+
+        // locale_runtime_slots distinctness and VC14 classic + 8 == clocptr vs <140 classic == clocptr.
+        let (c14, cl14, gl14, vt14_s) = MsvcpLocaleState.locale_runtime_slots(st, 140u8)
+        let (c12, cl12, gl12, _) = MsvcpLocaleState.locale_runtime_slots(st, 120u8)
+        let (c60, cl60, gl60, _) = MsvcpLocaleState.locale_runtime_slots(st, 60u8)
+        assert c14 != 0u64 && cl14 != 0u64 && gl14 != 0u64 && vt14_s != 0u64
+        assert c14 != c12 && c12 != c60 && gl14 != gl12 && gl12 != gl60
+        assert c12 == cl12 && c60 == cl60 && c14 != cl14
+    }
+}

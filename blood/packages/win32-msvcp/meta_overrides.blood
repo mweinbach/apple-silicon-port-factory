@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room metadata overrides, 6-argument guest callback dispatch,
+/// version-isolated `std::locale` slot wiring, `ios_base::Init` flush cells,
+/// C-locale `__lc_time_data` snapshots, `num_put` virtual dispatch, and
+/// locale-holding `basic_istream::_Ipfx` for `win32_msvcp`.
+namespace win32_msvcp
+
+// Stream class tags for `MsvcpMetaOverrides.stream_vt`.
+priv const OVR_CLS_IOS_BASE: u32 = 0
+priv const OVR_CLS_BASIC_IOS: u32 = 1
+priv const OVR_CLS_ISTREAM: u32 = 2
+priv const OVR_CLS_OSTREAM: u32 = 3
+priv const OVR_CLS_IOSTREAM: u32 = 4
+priv const OVR_CLS_STREAMBUF: u32 = 5
+
+// Stream class tags for `MsvcpMetaOverrides.stream_vb`.
+priv const OVR_VB_ISTREAM: u32 = 1
+priv const OVR_VB_OSTREAM: u32 = 2
+
+// Companion `DataPtr` overrides wired by a host runner after companion stream
+// and locale packages allocate their per-version RTTI/vtable/vbtable slabs.
+priv struct MsvcpMetaOverrides {
+    vt_ios_base: u64
+    vb_off_16: u64
+    stream_vt: Map<u32, u64>
+    stream_vb: Map<u32, u64>
+    init_cnt: Map<u8, u64>
+    init_ptrs: Map<u16, u64>
+    clocptr: Map<u8, u64>
+    classic_loc: Map<u8, u64>
+    global_slot: Map<u8, u64>
+    vt_locimp: Map<u8, u64>
+    vt_facet_14: u64
+    vt_facet_legacy: u64
+    extra_classic_locimps: Set<u64>
+    extra_classic_locales: Set<u64>
+}
+
+priv fn msvcp_meta_overrides_new() -> MsvcpMetaOverrides {
+    MsvcpMetaOverrides {
+        vt_ios_base: 0u64
+        vb_off_16: 0u64
+        stream_vt: Map.new()
+        stream_vb: Map.new()
+        init_cnt: Map.new()
+        init_ptrs: Map.new()
+        clocptr: Map.new()
+        classic_loc: Map.new()
+        global_slot: Map.new()
+        vt_locimp: Map.new()
+        vt_facet_14: 0u64
+        vt_facet_legacy: 0u64
+        extra_classic_locimps: Set.new()
+        extra_classic_locales: Set.new()
+    }
+}
+
+priv fn ovr_key(ver: u8, cls: u32, elem_kind: u8) -> u32 {
+    (ver.to_u32() << 8u32) | (cls << 4u32) | (elem_kind.to_u32() & 0xFu32)
+}
+
+priv fn ovr_init_ptr_key(ver: u8, which: u8) -> u16 {
+    (ver.to_u16() << 4u16) | (which.to_u16() & 0xFu16)
+}
+
+priv fn ovr_dll_ver(dll: str) -> u8 {
+    if dll == MSVCP60_DLL { return 60u8 }
+    if dll == MSVCP80_DLL { return 80u8 }
+    if dll == MSVCP90_DLL { return 90u8 }
+    if dll == MSVCP100_DLL { return 100u8 }
+    if dll == MSVCP110_DLL { return 110u8 }
+    if dll == MSVCP120_DLL { return 120u8 }
+    140u8
+}
+
+/// Set direct `ios_base` vtable and 16-byte vbtable `DataPtr` overrides used
+/// when no per-(version, class, char-kind) override is registered. Pass `0`
+/// for either parameter to leave its existing override unchanged.
+pub fn MsvcpState.set_meta_ios_overrides(
+    mut state: MsvcpState,
+    vt_ios_base: u64,
+    vb_off_16: u64,
+) {
+    if state.destroyed { return }
+    if vt_ios_base != 0u64 { state.overrides.vt_ios_base = vt_ios_base }
+    if vb_off_16 != 0u64 { state.overrides.vb_off_16 = vb_off_16 }
+}
+
+/// Wire per-version `std::locale` backing slots for CRT generation `ver`
+/// (`60`, `80`, `90`, `100`, `110`, `120`, `140`; pass `0` for any omitted slot).
+/// When wired, `locale::classic`, `locale::empty`, `locale::global`,
+/// `_Getgloballocale`, and `basic_streambuf` constructors share those slots
+/// with the companion locale package instead of the single fallback singleton.
+pub fn MsvcpState.set_locale_runtime_slots(
+    mut state: MsvcpState,
+    ver: u8,
+    classic_loc_va: u64,
+    clocptr_va: u64,
+    global_slot_va: u64,
+    vt_locimp_va: u64,
+) {
+    if state.destroyed { return }
+    if classic_loc_va != 0u64 {
+        state.overrides.classic_loc.insert(ver, classic_loc_va)
+        let _ = state.overrides.extra_classic_locales.insert(classic_loc_va)
+    }
+    if clocptr_va != 0u64 { state.overrides.clocptr.insert(ver, clocptr_va) }
+    if global_slot_va != 0u64 { state.overrides.global_slot.insert(ver, global_slot_va) }
+    if vt_locimp_va != 0u64 { state.overrides.vt_locimp.insert(ver, vt_locimp_va) }
+}
+
+priv fn parse_stream_elem_kind(name: str, prefix: str) -> Option<u8> {
+    if !name.starts_with(prefix) { return .None }
+    let idx = prefix.len()
+    if idx >= name.len() { return .None }
+    let b = name.byte(idx)
+    if b == 'D' { return .Some(0u8) }
+    if b == 'G' { return .Some(1u8) }
+    if b == '_' && idx + 1 < name.len() && name.byte(idx + 1) == 'W' { return .Some(2u8) }
+    .None
+}
+
+/// Register a companion `DataPtr` override for `(dll, name) -> va`.
+///
+/// Recognizes `??_7*` stream/streambuf/`ios_base`/`_Locimp`/`facet` vtables,
+/// `??_8*` `basic_istream`/`basic_ostream` vbtables, `?_Init_cnt@Init` and
+/// narrow `?_Ptr_{cout,cerr,clog}` cells, `?_Clocptr` and `?_Global` slots,
+/// and updates any matching `(dll, name)` row in `msvcp_data_exports(state)`
+/// (such as per-version `?cin`/`?cout`/`?cerr`/`?clog`). Returns `true` if
+/// the symbol updated an override slot or an existing `data_exports` entry.
+pub fn MsvcpState.set_meta_data_override(
+    mut state: MsvcpState,
+    dll: str,
+    name: str,
+    va: u64,
+) -> bool {
+    if state.destroyed || va == 0u64 { return false }
+    let ver = ovr_dll_ver(dll)
+    let matched = false
+    if name == "??_7ios_base@std@@6B@" {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_IOS_BASE, 0u8), va)
+        if ver == 140u8 { state.overrides.vt_ios_base = va }
+        matched = true
+    } else if parse_stream_elem_kind(name, r"??_7?$basic_ios@") is .Some(k) {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_BASIC_IOS, k), va)
+        matched = true
+    } else if parse_stream_elem_kind(name, r"??_7?$basic_istream@") is .Some(k) {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_ISTREAM, k), va)
+        matched = true
+    } else if parse_stream_elem_kind(name, r"??_7?$basic_ostream@") is .Some(k) {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_OSTREAM, k), va)
+        matched = true
+    } else if parse_stream_elem_kind(name, r"??_7?$basic_iostream@") is .Some(k) {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_IOSTREAM, k), va)
+        matched = true
+    } else if parse_stream_elem_kind(name, r"??_7?$basic_streambuf@") is .Some(k) {
+        state.overrides.stream_vt.insert(ovr_key(ver, OVR_CLS_STREAMBUF, k), va)
+        matched = true
+    } else if name.ends_with("@7B@") {
+        if parse_stream_elem_kind(name, r"??_8?$basic_istream@") is .Some(k) {
+            state.overrides.stream_vb.insert(ovr_key(ver, OVR_VB_ISTREAM, k), va)
+            matched = true
+        } else if parse_stream_elem_kind(name, r"??_8?$basic_ostream@") is .Some(k) {
+            state.overrides.stream_vb.insert(ovr_key(ver, OVR_VB_OSTREAM, k), va)
+            matched = true
+        }
+    } else if name == "?_Init_cnt@Init@ios_base@std@@0HA" {
+        state.overrides.init_cnt.insert(ver, va)
+        matched = true
+    } else if name == r"?_Ptr_cout@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA" {
+        state.overrides.init_ptrs.insert(ovr_init_ptr_key(ver, 1u8), va)
+        matched = true
+    } else if name == r"?_Ptr_cerr@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA" {
+        state.overrides.init_ptrs.insert(ovr_init_ptr_key(ver, 2u8), va)
+        matched = true
+    } else if name == r"?_Ptr_clog@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA" {
+        state.overrides.init_ptrs.insert(ovr_init_ptr_key(ver, 3u8), va)
+        matched = true
+    } else if name == "?_Clocptr@_Locimp@locale@std@@0PEAV123@EA" {
+        state.overrides.clocptr.insert(ver, va)
+        matched = true
+    } else if name == "?_Global@_Locimp@locale@std@@0PEAV123@EA" {
+        state.overrides.global_slot.insert(ver, va)
+        matched = true
+    } else if name == "??_7_Locimp@locale@std@@6B@" {
+        state.overrides.vt_locimp.insert(ver, va)
+        matched = true
+    } else if name == "??_7facet@locale@std@@6B@" {
+        if ver >= 110u8 { state.overrides.vt_facet_14 = va } else { state.overrides.vt_facet_legacy = va }
+        matched = true
+    }
+    for i in 0u64..state.meta.data_exports.len() {
+        let d = state.meta.data_exports[i]
+        if d.dll == dll && d.name == name {
+            state.meta.data_exports[i] = MsvcpDataExport { dll: d.dll.clone(), name: d.name.clone(), va, size: d.size }
+            matched = true
+        }
+    }
+    matched
+}
+
+// ---------------------------------------------------------------------------
+// Stream vtable/vbtable resolution & `ios_base::Init`
+// ---------------------------------------------------------------------------
+
+priv fn resolve_ios_base_vt(state: MsvcpState, ver: u8) -> u64 {
+    if state.overrides.stream_vt.lookup(ovr_key(ver, OVR_CLS_IOS_BASE, 0u8)) is .Some(va) {
+        return va
+    }
+    if state.overrides.vt_ios_base != 0u64 { return state.overrides.vt_ios_base }
+    state.meta.vt_ios_base
+}
+
+priv fn resolve_stream_vt(state: MsvcpState, ver: u8, cls: u32, elem_kind: u8) -> u64 {
+    if state.overrides.stream_vt.lookup(ovr_key(ver, cls, elem_kind)) is .Some(va) {
+        return va
+    }
+    if cls != OVR_CLS_BASIC_IOS {
+        if state.overrides.stream_vt.lookup(ovr_key(ver, OVR_CLS_BASIC_IOS, elem_kind)) is .Some(va) {
+            return va
+        }
+    }
+    resolve_ios_base_vt(state, ver)
+}
+
+priv fn resolve_stream_vb(state: MsvcpState, ver: u8, cls: u32, elem_kind: u8, fallback: u64) -> u64 {
+    if state.overrides.stream_vb.lookup(ovr_key(ver, cls, elem_kind)) is .Some(va) {
+        return va
+    }
+    if fallback == state.meta.vb_off_16 && state.overrides.vb_off_16 != 0u64 {
+        return state.overrides.vb_off_16
+    }
+    fallback
+}
+
+priv fn resolve_sb_vt(state: MsvcpState, ver: u8, elem_kind: u8, fallback: u64) -> u64 {
+    if state.overrides.stream_vt.lookup(ovr_key(ver, OVR_CLS_STREAMBUF, elem_kind)) is .Some(va) {
+        return va
+    }
+    fallback
+}
+
+priv fn resolve_locimp_vt(state: MsvcpState, ver: u8) -> u64 {
+    if state.overrides.vt_locimp.lookup(ver) is .Some(va) { return va }
+    if ver >= 110u8 && state.overrides.vt_facet_14 != 0u64 { return state.overrides.vt_facet_14 }
+    if ver < 110u8 && state.overrides.vt_facet_legacy != 0u64 { return state.overrides.vt_facet_legacy }
+    vt_facet_for_ver(state, ver)
+}
+
+priv fn ios_init_ctor_op(state: MsvcpState, ver: u8) needs { port_guest_mem.GuestMemSys } {
+    let .Some(cnt_va) = state.overrides.init_cnt.lookup(ver) else { return }
+    let cur = guest_read_i32(cnt_va) ?? -1
+    let next = if cur < 0 { 1 } else { std.i32.wrapping_add(cur, 1) }
+    let _ = guest_write_i32(cnt_va, next)
+}
+
+priv fn ios_init_dtor_op(
+    mut state: MsvcpState,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
+    let .Some(cnt_va) = state.overrides.init_cnt.lookup(ver) else { return }
+    let cur = guest_read_i32(cnt_va) ?? 0
+    let _ = guest_write_i32(cnt_va, std.i32.wrapping_sub(cur, 1))
+    if cur == 1 {
+        // Flush `cerr`, `clog`, then `cout`, re-reading each pointer cell on each step.
+        let order: [u8; 3] = [2u8, 3u8, 1u8]
+        for i in 0u64..3u64 {
+            if state.overrides.init_ptrs.lookup(ovr_init_ptr_key(ver, order[i])) is .Some(cell_va) {
+                let s = guest_read_u64(cell_va) ?? 0u64
+                if s != 0u64 {
+                    let _ = ostream_flush(mut state, s, ver)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-version `std::locale` backing slot helpers
+// ---------------------------------------------------------------------------
+
+priv fn locimp_alloc_size(ver: u8) -> u64 {
+    if ver == 60u8 { 72u64 } else if ver == 80u8 || ver == 90u8 { 80u64 } else { 56u64 }
+}
+
+priv fn locale_has_version_slots(state: MsvcpState, ver: u8) -> bool {
+    state.overrides.clocptr.lookup(ver).is_some()
+        || state.overrides.global_slot.lookup(ver).is_some()
+        || state.overrides.classic_loc.lookup(ver).is_some()
+}
+
+priv fn is_classic_locimp(state: MsvcpState, imp_va: u64) -> bool {
+    imp_va == state.meta.classic_locimp || state.overrides.extra_classic_locimps.contains(imp_va)
+}
+
+priv fn locale_ensure_classic_imp(
+    mut state: MsvcpState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let .Some(slot_va) = state.overrides.clocptr.lookup(ver) else {
+        return state.meta.classic_locimp
+    }
+    let cur = guest_read_u64(slot_va) ?? 0u64
+    if cur != 0u64 {
+        let _ = state.overrides.extra_classic_locimps.insert(cur)
+        return cur
+    }
+    let sz = locimp_alloc_size(ver)
+    let .Some(imp) = host_alloc(mut state, sz, true) else {
+        return state.meta.classic_locimp
+    }
+    let _ = guest_write_u64(imp + 0u64, resolve_locimp_vt(state, ver))
+    let _ = guest_write_u64(imp + 8u64, 1u64)
+    let _ = guest_write_i32(imp + 32u64, 0x3Fi32)
+    if ver >= 100u8 {
+        // Heap-allocated "C" so companion `_Yarn` teardown can free it safely.
+        if host_alloc(mut state, 2u64, true) is .Some(cs) {
+            let _ = guest_write_u8(cs, 'C')
+            let _ = guest_write_u64(imp + 40u64, cs)
+        }
+    } else if ver == 60u8 {
+        // VC6 COW `basic_string<char>`: leading refcount byte `0`, `"C\0"`.
+        if host_alloc(mut state, 3u64, true) is .Some(raw) {
+            let _ = guest_write_u8(raw + 1u64, 'C')
+            let _ = guest_write_u64(imp + 48u64, raw + 1u64)
+            let _ = guest_write_u64(imp + 56u64, 1u64)
+            let _ = guest_write_u64(imp + 64u64, 1u64)
+        }
+    } else {
+        // VC8/VC9 SSO `basic_string<char>` with leading allocator/proxy at `+40`.
+        let _ = guest_write_u8(imp + 48u64, 'C')
+        let _ = guest_write_u64(imp + 64u64, 1u64)
+        let _ = guest_write_u64(imp + 72u64, 15u64)
+    }
+    let _ = guest_write_u64(slot_va, imp)
+    let _ = state.overrides.extra_classic_locimps.insert(imp)
+    imp
+}
+
+priv fn locale_classic_object_for_ver(
+    mut state: MsvcpState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if state.overrides.clocptr.lookup(ver) is .Some(slot_va) {
+        let imp = locale_ensure_classic_imp(mut state, ver)
+        if state.overrides.classic_loc.lookup(ver) is .Some(loc_va) {
+            if ver >= 140u8 {
+                let _ = guest_write_u64(loc_va, 0u64)
+                let _ = guest_write_u64(loc_va + 8u64, imp)
+            } else {
+                let _ = guest_write_u64(loc_va, imp)
+            }
+            let _ = state.overrides.extra_classic_locales.insert(loc_va)
+            return loc_va
+        }
+        if ver < 140u8 {
+            let _ = state.overrides.extra_classic_locales.insert(slot_va)
+            return slot_va
+        }
+    }
+    classic_locale_for_ver(state, ver)
+}
+
+priv fn locale_get_global_imp(
+    mut state: MsvcpState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if state.overrides.global_slot.lookup(ver) is .Some(g_va) {
+        let cur = guest_read_u64(g_va) ?? 0u64
+        if cur != 0u64 { return cur }
+        let classic = locale_ensure_classic_imp(mut state, ver)
+        if classic != 0u64 {
+            facet_incref_ver(mut state, classic, ver)
+            let _ = guest_write_u64(g_va, classic)
+        }
+        return classic
+    }
+    if state.meta.global_locimp != 0u64 {
+        state.meta.global_locimp
+    } else {
+        state.meta.classic_locimp
+    }
+}
+
+priv fn locale_set_global_imp(
+    mut state: MsvcpState,
+    ver: u8,
+    imp: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.overrides.global_slot.lookup(ver) is .Some(g_va) {
+        let _ = guest_write_u64(g_va, imp)
+        return
+    }
+    state.meta.global_locimp = imp
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room C-locale `__lc_time_data` snapshot (`_Locinfo::_Gettnames`)
+// ---------------------------------------------------------------------------
+
+priv fn c_lc_time_name(i: u64) -> str {
+    let names: [str; 43] = [
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+        "AM", "PM",
+        "MM/dd/yy", "dddd, MMMM dd, yyyy", "HH:mm:ss",
+    ]
+    if i < 43u64 { names[i].clone() } else { "" }
+}
+
+priv fn build_c_lc_time_data(
+    mut state: MsvcpState,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let is_vc11 = ver >= 110u8
+    let has_wide = ver >= 100u8
+    let wide_off: u64 = if is_vc11 { 352u64 } else { 360u64 }
+    let data_off: u64 = if is_vc11 { 704u64 } else if has_wide { 704u64 } else { 356u64 }
+    let total = data_off + 16u64
+    for i in 0u64..43u64 {
+        let n = c_lc_time_name(i).len()
+        total = total + n + 1u64
+        if has_wide { total = total + (n + 1u64) * 2u64 }
+    }
+    let .Some(block) = host_alloc(mut state, total, true) else { return 0u64 }
+    let cursor = block + data_off
+    for i in 0u64..43u64 {
+        let s = c_lc_time_name(i)
+        let n = s.len()
+        let _ = guest_write_u64(block + i * 8u64, cursor)
+        for j in 0u64..n { let _ = guest_write_u8(cursor + j, s.byte(j)) }
+        let _ = guest_write_u8(cursor + n, 0u8)
+        cursor = cursor + n + 1u64
+    }
+    if is_vc11 {
+        let _ = guest_write_i32(block + 344u64, 1)
+        let _ = guest_write_i32(block + 348u64, -1)
+        let _ = guest_write_u64(block + wide_off + 43u64 * 8u64, state.meta.str_c_locale)
+    } else {
+        let _ = guest_write_u32(block + 344u64, 9u32)
+        let _ = guest_write_i32(block + 348u64, 1)
+        let _ = guest_write_i32(block + 352u64, -1)
+    }
+    if has_wide {
+        if (cursor & 1u64) != 0u64 { cursor = cursor + 1u64 }
+        for i in 0u64..43u64 {
+            let s = c_lc_time_name(i)
+            let n = s.len()
+            let _ = guest_write_u64(block + wide_off + i * 8u64, cursor)
+            for j in 0u64..n { let _ = guest_write_u16(cursor + j * 2u64, s.byte(j).to_u16()) }
+            let _ = guest_write_u16(cursor + n * 2u64, 0u16)
+            cursor = cursor + (n + 1u64) * 2u64
+        }
+    }
+    block
+}
+
+// ---------------------------------------------------------------------------
+// `num_put` virtual dispatch & locale-holding `basic_istream::_Ipfx`
+// ---------------------------------------------------------------------------
+
+priv fn ios_current_locimp(state: MsvcpState, ios: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ios == 0u64 { return 0u64 }
+    let ploc = guest_read_u64(ios + ios_off_ploc(ver)) ?? 0u64
+    if ploc == 0u64 { return 0u64 }
+    locale_read_imp(state, ploc, ver)
+}
+
+priv fn ostream_try_num_put(
+    mut state: MsvcpState,
+    stream: u64,
+    elem_kind: u8,
+    vslot: u64,
+    val: u64,
+    ver: u8,
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
+    if ver < 110u8 || stream == 0u64 { return .None }
+    let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
+    let imp = ios_current_locimp(state, ios, ver)
+    if imp == 0u64 || is_classic_locimp(state, imp) { return .None }
+    let id_va = match elem_kind {
+        0u8 => state.meta.id_num_put_d
+        1u8 => state.meta.id_num_put_g
+        _ => state.meta.id_num_put_w
+    }
+    if id_va == 0u64 { return .None }
+    let fid = guest_read_u64(id_va) ?? 0u64
+    let facet = locimp_getfacet_op(imp, fid)
+    if facet == 0u64 { return .None }
+    let fvt = guest_read_u64(facet) ?? 0u64
+    if fvt == 0u64 { return .None }
+    let do_put_va = guest_read_u64(fvt + vslot * 8u64) ?? 0u64
+    if do_put_va == 0u64 { return .None }
+    let sb = basic_ios_rdbuf(ios)
+    let es = elem_bytes(elem_kind)
+    let fill = basic_ios_fill_get(ios, es)
+    let .Some(scratch) = host_alloc(mut state, 32u64, true) else { return .None }
+    let out_va = scratch
+    let first_va = scratch + 16u64
+    let _ = guest_write_u8(first_va, 0u8)
+    let _ = guest_write_u64(first_va + 8u64, sb)
+    // Retain a temporary `getloc()` `_Locimp` reference across `do_put`.
+    facet_incref_ver(mut state, imp, ver)
+    if sb != 0u64 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
+    let err: i32 = 0
+    if ios_rdstate(ios, ver) == 0 && sb != 0u64 {
+        let ret = invoke_guest_or_thunk6(mut state, do_put_va, facet, out_va, first_va, ios, fill, val)
+        let failed = (guest_read_u8(out_va) ?? 1u8) != 0u8
+        if ret.is_none() || failed {
+            err = IOS_BADBIT
+        }
+    } else if ios_rdstate(ios, ver) != 0 {
+        err = IOS_FAILBIT
+    }
+    if err != 0 {
+        let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | err)
+    }
+    ostream_osfx(mut state, stream, ver)
+    if sb != 0u64 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
+    host_free(mut state, scratch)
+    facet_decref_ver(mut state, imp, ver)
+    if ios_check_throw(mut state, ios, ver) is .Some(t) { return .Some(move t) }
+    .Some(.Return(stream))
+}
+
+priv fn ctype_is_space_char(tbl_va: u64, ch: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ch > 255u64 { return false }
+    if tbl_va != 0u64 {
+        let flags = guest_read_u16(tbl_va + ch * 2u64) ?? 0u16
+        return (flags & 0x0048u16) != 0u16
+    }
+    is_ascii_ws(ch)
+}
+
+priv fn istream_ipfx_op(
+    mut state: MsvcpState,
+    stream: u64,
+    noskip: bool,
+    elem_kind: u8,
+    ver: u8,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
+    let ios = stream_ios_base(stream, istream_default_ios_off(ver))
+    let sb = basic_ios_rdbuf(ios)
+    if ios_rdstate(ios, ver) != 0 || sb == 0u64 {
+        if ios != 0u64 {
+            let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_FAILBIT)
+        }
+        return false
+    }
+    if !noskip && (ios_flags_get(ios, ver) & FMT_SKIPWS) != 0 {
+        let es = elem_bytes(elem_kind)
+        let imp = ios_current_locimp(state, ios, ver)
+        let ctype_tbl: u64 = 0u64
+        let held = false
+        if imp != 0u64 && elem_kind == 0u8 && !is_classic_locimp(state, imp) {
+            let fid = if state.meta.id_ctype_d != 0u64 { guest_read_u64(state.meta.id_ctype_d) ?? 0u64 } else { 0u64 }
+            let facet = locimp_getfacet_op(imp, fid)
+            if facet != 0u64 {
+                ctype_tbl = guest_read_u64(facet + 0x18u64) ?? 0u64
+            }
+            facet_incref_ver(mut state, imp, ver)
+            held = true
+        }
+        loop {
+            let c = sb_sgetc(mut state, sb, es)
+            if sb_is_eof(c, es) {
+                let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
+                break
+            }
+            let is_ws = if elem_kind == 0u8 { ctype_is_space_char(ctype_tbl, c) } else { is_ascii_ws(c) }
+            if !is_ws { break }
+            let _ = sb_sbumpc(mut state, sb, es)
+        }
+        if held {
+            facet_decref_ver(mut state, imp, ver)
+        }
+    }
+    ios_rdstate(ios, ver) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Additive 6-arg frame dispatcher & 4-arg lock-free stateless fallback
+// ---------------------------------------------------------------------------
+
+/// Dispatch any `win32_msvcp` token against a full `port_guest_mem.CallFrame`
+/// with both `MsvcpHostHooks` and the additive 6-argument `MsvcpHostHooks6`
+/// callback service wired (used by 5-arg `basic_streambuf::pubseekoff` and
+/// 6-arg `num_put::do_put` virtual calls).
+pub fn dispatch_msvcp_any_frame_with_hooks6(
+    mut state: MsvcpState,
+    token: u64,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<MsvcpOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+    MsvcpHostHooks,
+    MsvcpHostHooks6,
+    ThreadSpawnHook,
+    TaskSpawnHook,
+} {
+    dispatch_msvcp_any_frame_inner(mut state, token, mut frame, stack_args_va)
+}
+
+/// Additive 4-argument lock-free fallback extending `try_dispatch_msvcp_stateless`
+/// with `basic_streambuf::{_Init, setg, setp}` and non-terminal `facet`
+/// refcount increments/decrements (`refs > 1`) for re-entrant callbacks invoked
+/// while `MsvcpState` is already borrowed on the calling thread.
+pub fn try_dispatch_msvcp_stateless4(
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if thunk_vtable_id_from_token(token) is .Some(tid) {
+        if tid == TVT_FACET_INCREF {
+            facet_vt_incref(rcx, false)
+            return .Some(0u64)
+        }
+        if tid == TVT_FACET_LEGACY_INCREF {
+            facet_vt_incref(rcx, true)
+            return .Some(0u64)
+        }
+        if tid == TVT_FACET_DECREF && rcx != 0u64 {
+            let cur = guest_read_u32(rcx + 8u64) ?? 0u32
+            if cur > 1u32 {
+                let _ = guest_write_u32(rcx + 8u64, cur - 1u32)
+                return .Some(0u64)
+            }
+            return .None
+        }
+        if tid == TVT_FACET_LEGACY_DECREF && rcx != 0u64 {
+            let cur = guest_read_u64(rcx + 8u64) ?? 0u64
+            if cur > 1u64 {
+                let _ = guest_write_u64(rcx + 8u64, cur - 1u64)
+                return .Some(0u64)
+            }
+            return .None
+        }
+    }
+    let op_info: Option<(u16, u8, u8)> = if export_id_from_token(token) is .Some(id) {
+        if id >= CORE_EXT_FIRST_ID && id.to_u64() < MSVCP_FN_EXPORT_COUNT {
+            let entry = CORE_EXT_OPS[(id - CORE_EXT_FIRST_ID).to_u64()]
+            .Some((entry.op, entry.aux, 140u8))
+        } else {
+            .None
+        }
+    } else if legacy_index_from_token(token) is .Some(idx) {
+        let specs = legacy_export_list()
+        if idx < specs.len() {
+            let sp = specs[idx]
+            .Some((sp.op, sp.aux, sp.ver))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if op_info is .Some((op, aux, ver)) {
+        let es = elem_bytes(aux)
+        match op {
+            OP_SB_INIT0 => { sb_init_ptrs(rcx, ver); return .Some(0u64) }
+            OP_SB_SETG => { sb_setg(rcx, rdx, r8, r9, es, ver); return .Some(0u64) }
+            OP_SB_SETP2 => { sb_setp3(rcx, rdx, rdx, r8, es, ver); return .Some(0u64) }
+            OP_SB_SETP3 => { sb_setp3(rcx, rdx, r8, r9, es, ver); return .Some(0u64) }
+            _ => {}
+        }
+    }
+    try_dispatch_msvcp_stateless(token, rcx, rdx, r8)
+}

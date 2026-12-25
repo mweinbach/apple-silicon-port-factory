@@ -217,6 +217,18 @@ priv fn fb_init(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, fp: u64
     fb_attach(mut state, ver, this, k, fp, which == 1)
 }
 
+priv fn fb_cvt_vslot_off(ver: u8, legacy_slot: u64) -> u64 {
+    let slot = if ver >= 110 { legacy_slot + 2 } else { legacy_slot }
+    slot * 8
+}
+
+priv fn fb_reset_putback(mut state: MsvcpStreamsState, ver: u8, this: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if ver > 60 && sb_eback(ver, this) == this + fb_off_putback(ver) {
+        let _ = state.fb_peeks.remove(this)
+        sb_setg(ver, this, wide, 0, 0, 0)
+    }
+}
+
 priv fn fb_endwrite(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) -> bool needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if this == 0 { return false }
     let cvt = fb_cvt_get(ver, this)
@@ -227,10 +239,11 @@ priv fn fb_endwrite(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) -> 
     }
     let fp = fb_file_get(ver, this)
     if fp == 0 { return false }
-    // Invoke codecvt::unshift (vtable slot 4 after dtor, in, out, ...) via guest bridge if present
+    // VC6 `codecvt` omits `do_unshift`.
+    if ver == 60 { return true }
     let vt = rd_u64(cvt) ?? 0
     if vt == 0 { return false }
-    let unshift_va = rd_u64(vt + 48) ?? 0
+    let unshift_va = rd_u64(vt + fb_cvt_vslot_off(ver, 6)) ?? 0
     if unshift_va == 0 { return false }
     let scratch = mem_alloc(mut state, 144, true)
     if scratch == 0 { return false }
@@ -297,11 +310,18 @@ priv fn fb_copy60(mut state: MsvcpStreamsState, dst: u64, src: u64, k: u8) -> u6
 
 priv fn fb_assign60(mut state: MsvcpStreamsState, dst: u64, src: u64, k: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if dst == 0 || src == 0 || dst == src { return dst }
+    let dst_fp = fb_file_get(60, dst)
+    let src_fp = fb_file_get(60, src)
     let owned = (rd_u8(dst + fb_off_close(60)) ?? 0) != 0
-    if owned && fb_file_get(60, dst) != 0 {
-        let _ = fb_close(mut state, 60, dst, k)
+    if dst_fp == src_fp && dst_fp != 0 {
+        // Preserve dst's ownership when assigning a non-owning handle to the same FILE*.
+        fb_attach(mut state, 60, dst, k, src_fp, owned)
+    } else {
+        if owned && dst_fp != 0 {
+            let _ = fb_close(mut state, 60, dst, k)
+        }
+        fb_attach(mut state, 60, dst, k, src_fp, false)
     }
-    fb_attach(mut state, 60, dst, k, fb_file_get(60, src), false)
     let _ = sb_copy_assign(mut state, 60, dst, src)
     dst
 }
@@ -331,10 +351,10 @@ priv fn fb_overflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, met
         return mv
     }
     let cvt = fb_cvt_get(ver, this)
+    fb_reset_putback(mut state, ver, this, wide)
     if cvt != 0 {
-        // Delegate to guest codecvt::out if present; otherwise fail honestly
         let vt = rd_u64(cvt) ?? 0
-        let out_va = if vt != 0 { rd_u64(vt + 40) ?? 0 } else { 0 }
+        let out_va = if vt != 0 { rd_u64(vt + fb_cvt_vslot_off(ver, 5)) ?? 0 } else { 0 }
         if out_va == 0 { return eof }
         let sc = mem_alloc(mut state, 160, true)
         if sc == 0 { return eof }
@@ -343,18 +363,34 @@ priv fn fb_overflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, met
         let from_next = sc + 8
         let to_next = sc + 16
         let buf = sc + 24
-        let res = call_guest_va(mut state, out_va, cvt, this + fb_off_state(ver), sc, sc + uw, from_next, buf, buf + 128, to_next) ?? 2
-        let code = (res & 0xFFFF_FFFFu64).to_u32()
-        let ok = if code == 0 || code == 1 {
-            let mid = rd_u64(to_next) ?? buf
-            if mid > buf && mid <= buf + 128 {
-                let n = mid - buf
-                MsvcpStreamHost.fwrite(buf, 1, n, fp) == n
+        let ok = false
+        let guard: u32 = 0
+        while guard < 16 {
+            let _ = wr_u64(from_next, sc)
+            let _ = wr_u64(to_next, buf)
+            let res = call_guest_va(mut state, out_va, cvt, this + fb_off_state(ver), sc, sc + uw, from_next, buf, buf + 128, to_next) ?? 2
+            let code = (res & 0xFFFF_FFFFu64).to_u32()
+            if code == 0 || code == 1 {
+                let mid = rd_u64(to_next) ?? buf
+                if mid > buf && mid <= buf + 128 {
+                    let n = mid - buf
+                    if MsvcpStreamHost.fwrite(buf, 1, n, fp) != n { break }
+                } else if mid > buf + 128 {
+                    break
+                }
+                let fnx = rd_u64(from_next) ?? sc
+                if fnx >= sc + uw {
+                    ok = true
+                    break
+                }
+                if code == 0 || mid == buf { break }
+            } else if code == 3 {
+                ok = MsvcpStreamHost.fwrite(sc, uw, 1, fp) == 1
+                break
             } else {
-                code == 0
+                break
             }
-        } else {
-            code == 3
+            guard += 1
         }
         if ok && ver != 60 { let _ = wr_u8(this + fb_off_wrote(ver, wide), 1) }
         mem_free(mut state, sc)
@@ -383,12 +419,78 @@ priv fn fb_pbackfail(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, me
         return if mv == eof { rd_unit(p, wide).to_u64() } else { mv }
     }
     if mv == eof { return eof }
+    let cvt = fb_cvt_get(ver, this)
+    if cvt != 0 && ver > 60 {
+        let dest = this + fb_off_putback(ver)
+        if gp == dest { return eof }
+        if eb == dest { let _ = state.fb_peeks.remove(this) }
+        wr_unit(dest, wide, (mv & 0xFFFFu64).to_u16())
+        sb_setg(ver, this, wide, dest, dest, wrap_add64(dest, w))
+        return mv
+    }
     if wide {
         let r = MsvcpStreamHost.ungetwc((mv & 0xFFFFu64).to_u16(), fp)
         return if r == WIDE_EOF { eof } else { r.to_u64() }
     }
     let r = MsvcpStreamHost.ungetc((mv & 0xFFu64).to_i32(), fp)
     if r == CHAR_EOF { eof } else { (r & 0xFF).to_i64().cast_unsigned() }
+}
+
+priv fn fb_read_converted(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, fp: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    let cvt = fb_cvt_get(ver, this)
+    if cvt == 0 { return .None }
+    let vt = rd_u64(cvt) ?? 0
+    let in_va = if vt != 0 { rd_u64(vt + fb_cvt_vslot_off(ver, 4)) ?? 0 } else { 0 }
+    if in_va == 0 { return .None }
+    let sc = mem_alloc(mut state, 64, true)
+    if sc == 0 { return .None }
+    let wide = kind_wide(k)
+    let uw = wide_width(wide)
+    let dest = sc + 32
+    let next_va = sc + 40
+    let prod_va = sc + 48
+    let saved = fb_state_get(ver, this)
+    let used: u64 = 0
+    let result: Option<u64> = .None
+    for len in 1u64..=32u64 {
+        let byte = MsvcpStreamHost.fgetc(fp)
+        if byte < 0 { break }
+        let _ = wr_u8(sc + len - 1, (byte & 0xFF).to_u8())
+        if ver == 60 {
+            fb_state_set(ver, this, saved)
+            used = 0
+        }
+        let first = sc + used
+        let _ = wr_u64(next_va, first)
+        let _ = wr_u64(prod_va, dest)
+        let .Some(raw) = call_guest_va(mut state, in_va, cvt, this + fb_off_state(ver), first, sc + len, next_va, dest, dest + uw, prod_va) else {
+            break
+        }
+        let code = (raw & 0xFFFF_FFFFu64).to_u32()
+        if code == 0 || code == 1 {
+            let nx = rd_u64(next_va) ?? first
+            if nx < first || nx > sc + len { break }
+            used = used + (nx - first)
+            let pr = rd_u64(prod_va) ?? dest
+            if pr == dest { continue }
+            if pr != dest + uw { break }
+            let rem = len
+            while rem > used {
+                rem -= 1
+                let _ = MsvcpStreamHost.ungetc((rd_u8(sc + rem) ?? 0u8).to_i32(), fp)
+            }
+            result = .Some(rd_unit(dest, wide).to_u64())
+            break
+        } else if code == 3 {
+            if len < uw { continue }
+            result = .Some(rd_unit(sc, wide).to_u64())
+            break
+        } else {
+            break
+        }
+    }
+    mem_free(mut state, sc)
+    result
 }
 
 priv fn fb_underflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
@@ -399,6 +501,22 @@ priv fn fb_underflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) ->
     }
     let fp = fb_file_get(ver, this)
     if fp == 0 { return eof }
+    let cvt = fb_cvt_get(ver, this)
+    if cvt != 0 && ver > 60 {
+        let saved_err = MsvcpStreamHost.errno_get()
+        let pos = MsvcpStreamHost.ftelli64(fp)
+        MsvcpStreamHost.errno_set(saved_err)
+        let peek = FbPeek { file: fp, facet: cvt, position: pos, state: fb_state_get(ver, this) }
+        let ch_raw = sb_vcall(mut state, ver, this, VSL_UFLOW, 0, 0, 0, 0) ?? eof
+        let ch = if wide { ch_raw & 0xFFFFu64 } else { ch_raw & 0xFFFF_FFFFu64 }
+        if ch == eof { return eof }
+        let pb_raw = sb_vcall(mut state, ver, this, VSL_PBACKFAIL, ch, 0, 0, 0) ?? eof
+        let pb = if wide { pb_raw & 0xFFFFu64 } else { pb_raw & 0xFFFF_FFFFu64 }
+        if pb != eof && fb_file_get(ver, this) == peek.file && fb_cvt_get(ver, this) == peek.facet && sb_gptr(ver, this) == this + fb_off_putback(ver) {
+            state.fb_peeks.insert(this, peek)
+        }
+        return pb
+    }
     if wide {
         let ch = MsvcpStreamHost.fgetwc(fp)
         if ch == WIDE_EOF { return eof }
@@ -420,8 +538,9 @@ priv fn fb_uflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) -> u64
     }
     let fp = fb_file_get(ver, this)
     if fp == 0 { return eof }
-    if ver != 60 && sb_gptr(ver, this) == this + fb_off_putback(ver) {
-        let _ = state.fb_peeks.remove(this)
+    fb_reset_putback(mut state, ver, this, wide)
+    if fb_cvt_get(ver, this) != 0 {
+        return fb_read_converted(mut state, ver, this, k, fp) ?? eof
     }
     if wide {
         let ch = MsvcpStreamHost.fgetwc(fp)
@@ -431,26 +550,45 @@ priv fn fb_uflow(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8) -> u64
     if ch == CHAR_EOF { eof } else { (ch & 0xFF).to_i64().cast_unsigned() }
 }
 
-priv fn fb_seekoff(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, out: u64, off: i64, way: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+priv fn fb_seek_impl(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, out: u64, off_in: i64, way_in: i32, state_in: Option<i64>) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if out == 0 { return 0 }
     wr_fpos_invalid(out)
     let fp = fb_file_get(ver, this)
-    if fp == 0 { return out }
-    if off == 0 && way == 1 {
-        let pos = MsvcpStreamHost.ftelli64(fp)
-        if pos >= 0 {
-            wr_fpos(out, pos, 0, fb_state_get(ver, this))
-        }
-        return out
-    }
+    if fp == 0 || way_in < 0 || way_in > 2 { return out }
     if !fb_endwrite(mut state, ver, this, k) { return out }
-    let _ = state.fb_peeks.remove(this)
-    if MsvcpStreamHost.fseeki64(fp, off, way) != 0 { return out }
-    let pos = MsvcpStreamHost.ftelli64(fp)
-    if pos >= 0 {
-        wr_fpos(out, pos, 0, fb_state_get(ver, this))
+    let wide = kind_wide(k)
+    let off = off_in
+    let way = way_in
+    let next_st = state_in
+    if ver > 60 && way == 1 && sb_gptr(ver, this) == this + fb_off_putback(ver) {
+        let cvt = fb_cvt_get(ver, this)
+        if state.fb_peeks.lookup(this) is .Some(peek) && peek.position >= 0 && peek.file == fp && peek.facet == cvt {
+            if off == 0 {
+                wr_fpos(out, 0, peek.position, peek.state)
+                return out
+            }
+            let .Some(sum) = (try std.i64.checked_add(peek.position, off)).ok() else { return out }
+            off = sum
+            way = 0
+            next_st = .Some(peek.state)
+        } else {
+            let .Some(adj) = (try std.i64.checked_sub(off, wide_width(wide).cast_signed())).ok() else { return out }
+            off = adj
+        }
     }
+    if (way != 1 || off != 0) && MsvcpStreamHost.fseeki64(fp, off, way) != 0 { return out }
+    let pos = MsvcpStreamHost.ftelli64(fp)
+    if pos < 0 { return out }
+    if next_st is .Some(s) {
+        fb_state_set(ver, this, s)
+    }
+    fb_reset_putback(mut state, ver, this, wide)
+    wr_fpos(out, 0, pos, fb_state_get(ver, this))
     out
+}
+
+priv fn fb_seekoff(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, out: u64, off: i64, way: i32) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    fb_seek_impl(mut state, ver, this, k, out, off, way, .None)
 }
 
 priv fn fb_seekpos(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, out: u64, pos_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
@@ -460,7 +598,12 @@ priv fn fb_seekpos(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, out:
     }
     let off = rd_i64(pos_va) ?? -1
     let fpos = rd_i64(pos_va + 8) ?? 0
-    fb_seekoff(mut state, ver, this, k, out, wrap_add_i64(off, fpos), 0)
+    let st = if ver >= 140 { rd_i64(pos_va + 16) ?? 0 } else { (rd_u32(pos_va + 16) ?? 0).to_i64() }
+    let .Some(total) = (try std.i64.checked_add(off, fpos)).ok() else {
+        wr_fpos_invalid(out)
+        return out
+    }
+    fb_seek_impl(mut state, ver, this, k, out, total, 0, .Some(st))
 }
 
 priv fn fb_setbuf(mut state: MsvcpStreamsState, ver: u8, this: u64, k: u8, buf: u64, count: i64) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
@@ -605,7 +748,18 @@ priv fn fstr_copy60(mut state: MsvcpStreamsState, this: u64, rhs: u64, k: u8, cl
 
 priv fn fstr_assign60(mut state: MsvcpStreamsState, this: u64, rhs: u64, k: u8, cls: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     if this == 0 || rhs == 0 || this == rhs { return this }
-    let _ = fb_assign60(mut state, this + derived_buf_off(cls), rhs + derived_buf_off(cls), k)
+    let dst_ios = ios_stream_base_of(this)
+    let src_ios = ios_stream_base_of(rhs)
+    let dst_buf = this + derived_buf_off(cls)
+    let src_buf = rhs + derived_buf_off(cls)
+    let is_short = k == KIND_SHORT
+    if dst_ios != 0 && src_ios != 0 {
+        let owned_buf = ios_rdbuf_get(src_ios) == src_buf
+        if ios_basic_assign60(mut state, dst_ios, src_ios, is_short) == 0 { return 0 }
+        if owned_buf { ios_set_rdbuf(dst_ios, dst_buf) }
+    }
+    if cls != CLS_OUT { is_gcount_set(this, is_gcount_get(rhs)) }
+    let _ = fb_assign60(mut state, dst_buf, src_buf, k)
     this
 }
 
@@ -680,6 +834,50 @@ priv fn standard_ensure_init(mut state: MsvcpStreamsState) needs { port_guest_me
 priv fn standard_get_obj(mut state: MsvcpStreamsState, ver: u8, k: u8, which: u8) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
     standard_ensure_init(mut state)
     state.slab.std_obj[ver_idx(ver) * 12 + k.to_u64() * 4 + (which & 3u8).to_u64()]
+}
+
+/// Eagerly construct all per-version standard stream objects (`cin`/`cout`/
+/// `cerr`/`clog` and wide variants) and their attached `basic_filebuf`s against
+/// `MsvcpStreamHost.iob_func(0..=2)`. Idempotent; safe to call at startup so
+/// `GetProcAddress` consumers observe initialized streams before any call.
+pub fn MsvcpStreamsState.init_standard_streams(
+    mut state: MsvcpStreamsState,
+) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {
+    if state.destroyed { return }
+    standard_ensure_init(mut state)
+}
+
+/// Return the 92 per-DLL standard stream `DataPtr` rows (`?cin`/`?cout`/`?cerr`/
+/// `?clog` and wide `G`/`_W` variants) pointing into `state`'s per-version
+/// `std_obj` storage (`msvcp_win.dll` shares `msvcp140.dll`; `msvcp60.dll` omits
+/// `_W`). Kept separate from `data_exports()` to preserve `DATA_EXPORT_COUNT`
+/// and zero overlap with `win32_msvcp`; runners can push these with overwrite
+/// or feed them to `win32_msvcp.MsvcpState.set_meta_data_override`.
+pub fn MsvcpStreamsState.standard_stream_exports(
+    state: MsvcpStreamsState,
+) -> Vec<StreamDataExport> {
+    let out: Vec<StreamDataExport> = Vec.with_capacity(92)
+    if state.destroyed { return move out }
+    let vers: [u8; 8] = [140, 140, 60, 80, 90, 100, 110, 120]
+    let tags: [str; 3] = ["D", "G", "_W"]
+    for did in 0u64..8 {
+        let dll = dll_name_for_id(did.to_u8())
+        let ver = vers[did]
+        let vi = ver_idx(ver)
+        let in_sz = is_ios_off(ver) + 96
+        let out_sz: u64 = (if ver >= 110 { 16 } else { 8 }) + 96
+        for ku in 0u64..3 {
+            if ver == 60 && ku == 2 { continue }
+            let t = tags[ku]
+            let pfx = if ku == 0 { "" } else { "w" }
+            let base_i = vi * 12 + ku * 4
+            out.push(StreamDataExport { dll: dll.clone(), name: "?${pfx}cin@std@@3V?$$basic_istream@${t}U?$$char_traits@${t}@std@@@1@A", va: state.slab.std_obj[base_i], size: in_sz })
+            out.push(StreamDataExport { dll: dll.clone(), name: "?${pfx}cout@std@@3V?$$basic_ostream@${t}U?$$char_traits@${t}@std@@@1@A", va: state.slab.std_obj[base_i + 1], size: out_sz })
+            out.push(StreamDataExport { dll: dll.clone(), name: "?${pfx}cerr@std@@3V?$$basic_ostream@${t}U?$$char_traits@${t}@std@@@1@A", va: state.slab.std_obj[base_i + 2], size: out_sz })
+            out.push(StreamDataExport { dll: dll.clone(), name: "?${pfx}clog@std@@3V?$$basic_ostream@${t}U?$$char_traits@${t}@std@@@1@A", va: state.slab.std_obj[base_i + 3], size: out_sz })
+        }
+    }
+    move out
 }
 
 priv fn standard_flush(mut state: MsvcpStreamsState, ver: u8, sub: u8) needs { port_guest_mem.GuestMemSys, MsvcpStreamHost } {

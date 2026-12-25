@@ -710,3 +710,121 @@ test "time base time get modern legacy and virtual override" {
         }
     }
 }
+
+test "w1 facets decode_cp_with_fallback time_get_getcat and vc60/80/90 money_io without host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpFacetsState.new()).ok() else { assert false; return }
+        defer st.destroy()
+        provide { MsvcpFacetsHost.Unavailable } {
+            let mem = alloc_guest(mut st, 4096u64, true)
+            let stk = mem
+            // time_get_getcat(140, KIND_SHORT) succeeds when host decode_cp returns .None.
+            let out_fac = mem + 0x60u64
+            wr_u64(out_fac, 0u64)
+            let cat = time_get_getcat(mut st, 140u8, KIND_SHORT, out_fac, 0u64)
+            assert cat == CAT_TIME && rd_u64(out_fac) != 0u64
+            // decode_cp_with_fallback handles CP0, CP1252 (0x80 -> U+20AC), and CP65001.
+            let b1252: [u8; 2] = [0x80u8, 'A']
+            let .Some(u1252) = decode_cp_with_fallback(1252u32, b1252) else { assert false; return }
+            assert u1252.len() == 2u64 && u1252[0] == 0x20ACu16 && u1252[1] == 0x0041u16
+            let b0: [u8; 1] = [0xE9u8]
+            let .Some(u0) = decode_cp_with_fallback(0u32, b0) else { assert false; return }
+            assert u0.len() == 1u64 && u0[0] == 0x00E9u16
+            let bu8: [u8; 2] = [0xC3u8, 0xA9u8]
+            let .Some(uu8) = decode_cp_with_fallback(65001u32, bu8) else { assert false; return }
+            assert uu8.len() == 1u64 && uu8[0] == 0x00E9u16
+
+            // Reproduce cpp_money_io across VC60, VC80, and VC90 with odd addresses and win32_msvcp classic().
+            let .Ok(mst) = (try win32_msvcp.MsvcpState.default_new()) else { assert false; return }
+            defer mst.destroy()
+            let mreg = win32_abi_core.DllRegistry.new()
+            let _ = win32_msvcp.register_msvcp_all_exports(mut mreg, mut mst)
+            let dlls: [u8; 3] = [FACETS_DLL_MSVCP60, FACETS_DLL_MSVCP80, FACETS_DLL_MSVCP90]
+            let dll_names: [str; 3] = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"]
+            let vers: [u8; 3] = [60u8, 80u8, 90u8]
+            let sb_ty = r#"?$basic_streambuf@DU?$char_traits@D@std@@@std@@"#
+            let put_ty = r#"?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"#
+            let get_ty = r#"?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@"#
+            for i in 0u64..3u64 {
+                let ver = vers[i]
+                let off: u64 = if ver == 80u8 { 8u64 } else { 0u64 }
+                let raw = mem + 0x100u64
+                wr_zero(raw, 0x400u64)
+                let sb = raw + 1u64
+                let ios = raw + 0x91u64
+                let obj = raw + 0x111u64
+                let arg = raw + 0x141u64
+                let out = raw + 0x171u64
+                let end = raw + 0x1A0u64
+                let text = raw + 0x1D0u64
+                for j in 0u64..11u64 { wr_u8(text + j, 0x55u8) }
+                let .Ok(.FnPtr(classic_va)) = (try mreg.resolve_name(dll_names[i], "?classic@locale@std@@SAAEBV12@XZ")) else { assert false; return }
+                let .Ok(.FnPtr(init_va)) = (try mreg.resolve_name(dll_names[i], "??0${sb_ty}IEAA@XZ")) else { assert false; return }
+                let .Ok(.FnPtr(setp_va)) = (try mreg.resolve_name(dll_names[i], "?setp@${sb_ty}IEAAXPEAD0@Z")) else { assert false; return }
+                let .Ok(.FnPtr(setg_va)) = (try mreg.resolve_name(dll_names[i], "?setg@${sb_ty}IEAAXPEAD00@Z")) else { assert false; return }
+                let loc = provide { std.sys.Clock.Fixed, win32_abi_core.RuntimeClock.Zero } {
+                    let f = port_guest_mem.CallFrame.zero()
+                    let r = (win32_msvcp.dispatch_msvcp_any_token(mut mst, classic_va, mut f, 0u64) ?? .Return(0u64)).to_rax() ?? 0u64
+                    let f1 = port_guest_mem.CallFrame.zero()
+                    f1.gpr[0] = sb
+                    let _ = win32_msvcp.dispatch_msvcp_any_token(mut mst, init_va, mut f1, 0u64)
+                    let f2 = port_guest_mem.CallFrame.zero()
+                    f2.gpr[0] = sb
+                    f2.gpr[1] = text + 1u64
+                    f2.gpr[2] = text + 9u64
+                    let _ = win32_msvcp.dispatch_msvcp_any_token(mut mst, setp_va, mut f2, 0u64)
+                    r
+                }
+                assert loc != 0u64
+                if ver == 60u8 { wr_u64(ios + 56u64, rd_u64(loc)) } else { wr_u64(ios + 64u64, loc) }
+                wr_i64(ios + (if ver == 60u8 { 32u64 } else { 40u64 }), 8)
+                if off != 0u64 { wr_u8(arg, 0x68u8) }
+                wr_u64(arg + off + 8u64, sb)
+                let mkput = must_fn_va(dlls[i], "??0${put_ty}QEAA@_K@Z")
+                let wfn = must_fn_va(dlls[i], "?put@${put_ty}QEBA?AV?$$ostreambuf_iterator@DU?$$char_traits@D@std@@@2@V32@_NAEAVios_base@2@DO@Z")
+                assert call_va(mut st, mkput, stk, obj, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == obj
+                assert call_va(mut st, wfn, stk, obj, out, arg, 0u64, ios, 0x5Fu64, std.f64.to_bits(-123.0), 0, 0).rax == out
+                assert read_ascii(text + 1u64, 8u64, false) == "____-123"
+                assert rd_u8(text) == 0x55u8 && rd_u8(text + 9u64) == 0x55u8
+                assert rd_u8(out + off) == 0u8 && (off == 0u64 || rd_u8(out) == 0x68u8)
+                // Overflow on 1.0 sets failed byte without mutating `arg`.
+                assert call_va(mut st, wfn, stk, obj, out, arg, 0u64, ios, 0x5Fu64, std.f64.to_bits(1.0), 0, 0).rax == out
+                assert rd_u8(out + off) == 1u8 && rd_u8(arg + off) == 0u8
+
+                // money_get reads -123.0 and _Getmfld returns "-123".
+                let mkget = must_fn_va(dlls[i], "??0${get_ty}QEAA@_K@Z")
+                let rfn = must_fn_va(dlls[i], "?get@${get_ty}QEBA?AV?$$istreambuf_iterator@DU?$$char_traits@D@std@@@2@V32@0_NAEAVios_base@2@AEAHAEAO@Z")
+                let gmfld = must_fn_va(dlls[i], "?_Getmfld@${get_ty}AEBA?AV?$$basic_string@DU?$$char_traits@D@std@@V?$$allocator@D@2@@2@AEAV?$$istreambuf_iterator@DU?$$char_traits@D@std@@@2@0_NAEAVios_base@2@@Z")
+                assert call_va(mut st, mkget, stk, obj, 0u64, 0, 0, 0, 0, 0, 0, 0).rax == obj
+                wr_u64(arg + off, sb)
+                wr_u64(arg + off + 8u64, 0u64)
+                provide { std.sys.Clock.Fixed, win32_abi_core.RuntimeClock.Zero } {
+                    let f3 = port_guest_mem.CallFrame.zero()
+                    f3.gpr[0] = sb
+                    f3.gpr[1] = text + 5u64
+                    f3.gpr[2] = text + 5u64
+                    f3.gpr[3] = text + 9u64
+                    let _ = win32_msvcp.dispatch_msvcp_any_token(mut mst, setg_va, mut f3, 0u64)
+                }
+                let stv = raw + 0x200u64
+                let nval = raw + 0x208u64
+                let bstr = raw + 0x221u64
+                wr_i32(stv, 0x10)
+                wr_u64(nval, std.f64.to_bits(72.0))
+                assert call_va(mut st, rfn, stk, obj, out, arg, end, 0u64, ios, stv, nval, 0).rax == out
+                assert std.f64.from_bits(rd_u64(nval)) == -123.0 && rd_i32(stv) == 0x11
+                provide { std.sys.Clock.Fixed, win32_abi_core.RuntimeClock.Zero } {
+                    let f4 = port_guest_mem.CallFrame.zero()
+                    f4.gpr[0] = sb
+                    f4.gpr[1] = text + 5u64
+                    f4.gpr[2] = text + 5u64
+                    f4.gpr[3] = text + 9u64
+                    let _ = win32_msvcp.dispatch_msvcp_any_token(mut mst, setg_va, mut f4, 0u64)
+                }
+                assert call_va(mut st, gmfld, stk, obj, bstr, arg, end, 0u64, ios, 0, 0, 0).rax == bstr
+                let .Some(du) = bstr_take_units(mut st, ver, bstr, 1u64) else { assert false; return }
+                assert du.len() == 4u64 && du[0] == c16('-') && du[1] == c16('1') && du[3] == c16('3')
+            }
+        }
+    }
+}

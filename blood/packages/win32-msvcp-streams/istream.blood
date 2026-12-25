@@ -250,19 +250,22 @@ priv fn is_get_str(
     if ok && n > 0 && dst != 0 {
         let stored: i64 = 0
         let count: i64 = 0
-        let saw_delim = false
-        while stored + 1 < n {
+        let limit = if consume_delim { n } else { n - 1 }
+        while stored < limit {
             let c = sb_peek_i32(mut state, ver, sb, wide)
             if c == CHAR_EOF {
                 err = err | IOS_EOF
                 break
             }
             if c.to_u16() == delim {
-                saw_delim = true
                 if consume_delim {
                     let _ = sb_bump_i32(mut state, ver, sb, wide)
                     count += 1
                 }
+                break
+            }
+            if consume_delim && stored + 1 >= n {
+                err = err | IOS_FAIL
                 break
             }
             let _ = sb_bump_i32(mut state, ver, sb, wide)
@@ -272,9 +275,9 @@ priv fn is_get_str(
         }
         wr_unit(dst + stored.cast_unsigned() * w, wide, 0)
         is_gcount_set(this, count)
-        if consume_delim && !saw_delim && (err & IOS_EOF) == 0 && stored + 1 >= n {
+        if !consume_delim && count == 0 {
             err = err | IOS_FAIL
-        } else if count == 0 {
+        } else if consume_delim && count == 0 && (err & IOS_FAIL) == 0 {
             err = err | IOS_FAIL
         }
     } else if dst != 0 && n > 0 {

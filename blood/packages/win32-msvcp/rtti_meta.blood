@@ -206,6 +206,9 @@ priv struct MsvcpMeta {
     id_ctype_d: u64
     id_ctype_g: u64
     id_ctype_w: u64
+    id_num_put_d: u64
+    id_num_put_g: u64
+    id_num_put_w: u64
     sched_obj: u64
     ctx_obj: u64
     // Standard streams (`cout`/`cin`/`cerr`/`clog` narrow + wide `G` + wide `_W`)
@@ -280,6 +283,9 @@ priv fn msvcp_meta_empty() -> MsvcpMeta {
         id_ctype_d: 0
         id_ctype_g: 0
         id_ctype_w: 0
+        id_num_put_d: 0
+        id_num_put_g: 0
+        id_num_put_w: 0
         sched_obj: 0
         ctx_obj: 0
         cout_va: 0
@@ -944,6 +950,9 @@ priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.G
         if i == 6u64 { m.id_ctype_d = slot }
         if i == 7u64 { m.id_ctype_g = slot }
         if i == 8u64 { m.id_ctype_w = slot }
+        if i == 12u64 { m.id_num_put_d = slot }
+        if i == 13u64 { m.id_num_put_g = slot }
+        if i == 14u64 { m.id_num_put_w = slot }
         de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
         de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
     }
@@ -1256,7 +1265,7 @@ priv fn dispatch_fixed_vthunk(
     r8: u64,
     r9: u64,
     stack_arg0: u64,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if tid < TVT_ERRCAT_DTOR {
         let vt = if rcx != 0 { guest_read_u64(rcx) ?? 0u64 } else { 0u64 }
         let prev_ver = state.active_ver

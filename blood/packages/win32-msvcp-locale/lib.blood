@@ -1124,12 +1124,18 @@ priv fn crt_lconv(st: MsvcpLocaleState) -> u64 needs { MsvcpLocaleHost } {
 
 priv fn is_valid_cp(page: u32) -> bool needs { MsvcpLocaleHost } {
     if page == 0u32 || page == 65001u32 { return true }
-    MsvcpLocaleHost.valid_cp(page) ?? false
+    match MsvcpLocaleHost.valid_cp(page) {
+        .Some(v) => v
+        .None => cp_fallback_valid(page)
+    }
 }
 
 priv fn is_dbcs_lead(page: u32, b: u8) -> bool needs { MsvcpLocaleHost } {
     if page == 0u32 || page == 65001u32 { return false }
-    MsvcpLocaleHost.is_dbcs_lead_byte(page, b) ?? false
+    match MsvcpLocaleHost.is_dbcs_lead_byte(page, b) {
+        .Some(v) => v
+        .None => cp_fallback_is_lead(page, b)
+    }
 }
 
 priv fn cp_decode_to_utf16(page: u32, src: [u8], strict: bool) -> Option<Vec<u16>> needs { MsvcpLocaleHost } {
@@ -1180,7 +1186,10 @@ priv fn cp_decode_to_utf16(page: u32, src: [u8], strict: bool) -> Option<Vec<u16
         }
         return .Some(move out)
     }
-    MsvcpLocaleHost.decode_cp(page, src, strict)
+    if MsvcpLocaleHost.decode_cp(page, src, strict) is .Some(host_out) {
+        return .Some(move host_out)
+    }
+    cp_fallback_decode(page, src, strict)
 }
 
 priv fn cp_encode_wc(page: u32, wc: u16) -> Option<Vec<u8>> needs { MsvcpLocaleHost } {
@@ -1204,7 +1213,22 @@ priv fn cp_encode_wc(page: u32, wc: u16) -> Option<Vec<u8>> needs { MsvcpLocaleH
         }
         return .Some(move out)
     }
-    MsvcpLocaleHost.encode_cp(page, wc)
+    if MsvcpLocaleHost.encode_cp(page, wc) is .Some(host_out) {
+        return .Some(move host_out)
+    }
+    cp_fallback_encode(page, wc)
+}
+
+/// Return `(classic_locale_va, clocptr_slot_va, global_slot_va, vt_locimp_va)`
+/// for CRT generation `ver` (`60`, `80`, `90`, `100`, `110`, `120`, `140`).
+/// Returns all zeros if `st` has been destroyed. On VC6..12 (`ver < 140`),
+/// `std::locale` is 8 bytes (`_Ptr` at `+0`), so `classic_locale_va == clocptr_slot_va`;
+/// on VC14+, `std::locale` is 16 bytes (`{ _Unused, _Ptr }`) with `_Ptr` at `+8`.
+pub fn MsvcpLocaleState.locale_runtime_slots(st: MsvcpLocaleState, ver: u8) -> (u64, u64, u64, u64) {
+    if st.destroyed { return (0u64, 0u64, 0u64, 0u64) }
+    let cloc = clocptr_va(st, ver)
+    let classic = if ver >= 140u8 { dk_va(st, DK_CLASSIC_140) } else { cloc }
+    (classic, cloc, global_ptr_va(st, ver), locimp_vt_va(st, ver))
 }
 
 priv fn ascii_lower(b: u8) -> u8 {

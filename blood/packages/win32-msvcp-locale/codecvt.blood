@@ -52,8 +52,9 @@ priv fn getcvt_110(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Msvcp
     wr_u32(out_va + 4u64, mcm)
     wr_i32(out_va + 8u64, if crt_is_clocale() { 1i32 } else { 0i32 })
     if mcm > 1u32 {
+        let cp = crt_codepage()
         for b in 0u64..256u64 {
-            if (MsvcpLocaleHost.ismbblead(b.to_u32()) ?? false) {
+            if (MsvcpLocaleHost.ismbblead(b.to_u32()) ?? is_dbcs_lead(cp, b.to_u8())) {
                 let off = out_va + 12u64 + (b / 8u64)
                 let cur = rd_u8(off) ?? 0u8
                 wr_u8(off, cur | (1u8 << (b % 8u64).to_u8()))
@@ -815,14 +816,16 @@ priv fn filebuf_initcvt(
     cvt_va: u64,
 ) needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
     if buf_va == 0u64 || cvt_va == 0u64 { return }
-    let slot = obj_vslot(cvt_va, 1u64)
+    let noconv_idx = if ver >= 110u8 { 3u64 } else { 1u64 }
+    let slot = obj_vslot(cvt_va, noconv_idx)
     let noconv = if slot != 0u64 {
         low_u8(invoke8(mut st, slot, cvt_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u8
     } else {
         false
     }
     if MsvcpLocaleHost.filebuf_install_cvt(ver, buf_va, cvt_va, noconv) { return }
-    if ver == 80u8 || ver == 90u8 { wr_u64(buf_va + 112u64, cvt_va) }
+    let cvt_off = if ver >= 80u8 && ver <= 100u8 { 112u64 } else { 104u64 }
+    wr_u64(buf_va + cvt_off, if noconv { 0u64 } else { cvt_va })
 }
 
 // ---------------------------------------------------------------------------

@@ -262,6 +262,22 @@ pub layer MsvcpHostHooks.Unavailable: MsvcpHostHooks {
     }
 }
 
+/// Additive 6-argument guest callback service preserving `MsvcpHostHooks`'s
+/// existing 4-argument ABI. Runners supply this via
+/// `dispatch_msvcp_any_frame_with_hooks6` so 5-arg `basic_streambuf::pubseekoff`
+/// and 6-arg `num_put::do_put` forward stack arguments intact.
+pub service MsvcpHostHooks6 default MsvcpHostHooks6.Unavailable {
+    /// Invoke a Win64 guest function `(a0, a1, a2, a3, a4, a5) -> rax`.
+    fn call_guest6(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 fails { CallbackError }
+}
+
+/// Default standalone layer for `MsvcpHostHooks6` when no runner is attached.
+pub layer MsvcpHostHooks6.Unavailable: MsvcpHostHooks6 {
+    fn call_guest6(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 fails { CallbackError } {
+        fail .Unavailable
+    }
+}
+
 /// Pending structured exception recorded alongside `MsvcpOutcome.Throw` so
 /// `port-runner` can raise the exact Win64 `EXCEPTION_RECORD` (`0xE06D_7363`
 /// with `ThrowInfo` + `image_base`, or `0xC000_0094` for `?_MP_Rem(..., 0)`).
@@ -482,6 +498,7 @@ pub struct MsvcpState {
     priv concrt_rwls: Map<u64, ConcrtRwlEntry>
     priv concrt_events: Map<u64, ConcrtEventEntry>
     priv meta: MsvcpMeta
+    priv overrides: MsvcpMetaOverrides
     priv concrt: ConcrtExtraState
     priv pending_exception: Option<MsvcpPendingException>
     priv std_stream_refs: Map<u64, u64>
@@ -613,6 +630,7 @@ pub fn MsvcpState.new(
         concrt_rwls: Map.new()
         concrt_events: Map.new()
         meta: move meta
+        overrides: msvcp_meta_overrides_new()
         concrt: concrt_extra_new()
         pending_exception: .None
         std_stream_refs: Map.new()
@@ -650,6 +668,7 @@ pub fn MsvcpState.destroy(mut state: MsvcpState) needs { port_guest_mem.GuestMem
     state.concrt_events.clear()
     concrt_extra_clear(mut state.concrt)
     state.meta = msvcp_meta_empty()
+    state.overrides = msvcp_meta_overrides_new()
     state.pending_exception = .None
     state.std_stream_refs.clear()
     state.legacy_specs.clear()
@@ -989,9 +1008,35 @@ priv fn invoke_guest_or_thunk(
         return dispatch_meta_thunk(mut state, slot, rcx, rdx).to_rax()
     }
     if thunk_vtable_id_from_token(fn_va) is .Some(tid) {
-        return dispatch_fixed_vthunk(mut state, tid, rcx, rdx, r8, r9, 0).to_rax()
+        return provide { MsvcpHostHooks6.Unavailable } {
+            dispatch_fixed_vthunk(mut state, tid, rcx, rdx, r8, r9, 0).to_rax()
+        }
     }
     (try MsvcpHostHooks.call_guest(fn_va, rcx, rdx, r8, r9)).ok()
+}
+
+priv fn invoke_guest_or_thunk6(
+    mut state: MsvcpState,
+    fn_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
+    if fn_va == 0 { return .None }
+    if meta_thunk_id_from_va(state, fn_va) is .Some(slot) {
+        return dispatch_meta_thunk(mut state, slot, a0, a1).to_rax()
+    }
+    if thunk_vtable_id_from_token(fn_va) is .Some(tid) {
+        return dispatch_fixed_vthunk(mut state, tid, a0, a1, a2, a3, a4).to_rax()
+    }
+    match (try MsvcpHostHooks6.call_guest6(fn_va, a0, a1, a2, a3, a4, a5)) {
+        .Ok(v) => .Some(v)
+        .Err(.Unavailable) => (try MsvcpHostHooks.call_guest(fn_va, a0, a1, a2, a3)).ok()
+        .Err(_) => .None
+    }
 }
 
 priv fn read_guest_cstr_or(

@@ -244,6 +244,47 @@ pub fn locimp_getfacet(imp: u64, id: u64) -> u64 needs { port_guest_mem.GuestMem
     0u64
 }
 
+priv const FACETS_CP1252_HIGH: [u16; 32] = [
+    0x20ACu16, 0x0081u16, 0x201Au16, 0x0192u16, 0x201Eu16, 0x2026u16, 0x2020u16, 0x2021u16,
+    0x02C6u16, 0x2030u16, 0x0160u16, 0x2039u16, 0x0152u16, 0x008Du16, 0x017Du16, 0x008Fu16,
+    0x0090u16, 0x2018u16, 0x2019u16, 0x201Cu16, 0x201Du16, 0x2022u16, 0x2013u16, 0x2014u16,
+    0x02DCu16, 0x2122u16, 0x0161u16, 0x203Au16, 0x0153u16, 0x009Du16, 0x017Eu16, 0x0178u16,
+]
+
+/// Decode `bytes` under Windows `cp`, consulting `MsvcpFacetsHost.decode_cp`
+/// first and falling back to C-locale (`0`), CP1252 (`1252`), ISO-8859-1
+/// (`28591`), and strict UTF-8 (`65001`) when the host hook returns `.None`.
+priv fn decode_cp_with_fallback(
+    cp: u32,
+    bytes: [u8],
+) -> Option<Vec<u16>> needs { MsvcpFacetsHost } {
+    if MsvcpFacetsHost.decode_cp(cp, bytes) is .Some(units) {
+        return .Some(move units)
+    }
+    if cp == 0u32 || cp == 28591u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() { out.push(bytes[i].to_u16()) }
+        return .Some(move out)
+    }
+    if cp == 1252u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            let u = if b >= 0x80u8 && b <= 0x9Fu8 {
+                FACETS_CP1252_HIGH[(b - 0x80u8).to_u64()]
+            } else {
+                b.to_u16()
+            }
+            out.push(u)
+        }
+        return .Some(move out)
+    }
+    if cp == 65001u32 {
+        return decode_utf8_strict_to_utf16(bytes)
+    }
+    .None
+}
+
 pub fn validate_locale_cstr(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, MsvcpFacetsHost } {
     if name_va == 0u64 { return false }
     let raw = read_cstr(name_va, 256u64)

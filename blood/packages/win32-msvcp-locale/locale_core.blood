@@ -41,7 +41,8 @@ priv fn fb_assign(this_va: u64, src_va: u64) -> u64 {
 priv fn facet_ctor_14(st: MsvcpLocaleState, this_va: u64, refs: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if this_va != 0u64 {
         wr_u64(this_va, dk_va(st, DK_VT_FACET_14))
-        wr_u32(this_va + 8u64, low_u32(refs))
+        // VC11+ `_Refs` is a 32-bit counter; clear the upper 32-bit padding.
+        wr_u64(this_va + 8u64, low_u32(refs).to_u64())
     }
     this_va
 }
@@ -257,10 +258,7 @@ priv fn alloc_default_tnames(
     mut st: MsvcpLocaleState,
     ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpLocaleHost } {
-    let buf = host_alloc(mut st, 768u64, true)
-    if buf == 0u64 { return 0u64 }
-    let _ = ver
-    buf
+    populate_default_tnames(mut st, ver)
 }
 
 priv fn locinfo_tnames(

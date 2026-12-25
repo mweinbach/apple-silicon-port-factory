@@ -657,3 +657,252 @@ test "ostream formatting, wide stringstream, VC60 copy60/runtime_error, and Init
         st.destroy()
     }
 }
+
+priv const STRM_FN_CVT_IN: u64 = 0x6000u64
+priv const STRM_FN_CVT_OUT: u64 = 0x6010u64
+priv const STRM_FN_CVT_UNSHIFT: u64 = 0x6020u64
+priv const STRM_MOCK_FP: u64 = 0x7000u64
+
+/// In-memory single-file + mock CP932 `codecvt` host backed by `ctrl` page:
+/// `[0] = len`, `[8] = pos`, `[16] = close_cnt`, `[24] = errno`, `[32..160] = bytes`.
+priv layer MockCp932StreamHost(ctrl: u64): MsvcpStreamHost needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn heap_size(_ptr: u64) -> u64 { 0 }
+    fn call_guest8(
+        fn_va: u64, _a0: u64, _a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, _a6: u64, a7: u64,
+    ) -> u64 fails { StreamCallbackError } {
+        if fn_va == STRM_FN_CVT_OUT {
+            if a3 < a2 + 2u64 { return 1u64 }
+            let wc = rd_u16(a2) ?? 0u16
+            if wc == 0x3042u16 {
+                let _ = wr_u8(a5, 0x82u8)
+                let _ = wr_u8(a5 + 1u64, 0xA0u8)
+                let _ = wr_u64(a4, a2 + 2u64)
+                let _ = wr_u64(a7, a5 + 2u64)
+                return 0u64
+            }
+            if wc == 0x0041u16 {
+                let _ = wr_u8(a5, 0x41u8)
+                let _ = wr_u64(a4, a2 + 2u64)
+                let _ = wr_u64(a7, a5 + 1u64)
+                return 0u64
+            }
+            if wc == 0x3043u16 {
+                let _ = wr_u8(a5, 0x82u8)
+                let _ = wr_u8(a5 + 1u64, 0xA1u8)
+                let _ = wr_u64(a4, a2 + 2u64)
+                let _ = wr_u64(a7, a5 + 2u64)
+                return 0u64
+            }
+            return 2u64
+        }
+        if fn_va == STRM_FN_CVT_IN {
+            let n = if a3 >= a2 { a3 - a2 } else { 0u64 }
+            if n == 0u64 { return 1u64 }
+            let b0 = rd_u8(a2) ?? 0u8
+            if b0 == 0x82u8 {
+                if n < 2u64 {
+                    let _ = wr_u64(a4, a2)
+                    let _ = wr_u64(a7, a5)
+                    return 1u64
+                }
+                let b1 = rd_u8(a2 + 1u64) ?? 0u8
+                let wc: u16 = if b1 == 0xA0u8 { 0x3042u16 } else { 0x3043u16 }
+                let _ = wr_u16(a5, wc)
+                let _ = wr_u64(a4, a2 + 2u64)
+                let _ = wr_u64(a7, a5 + 2u64)
+                return 0u64
+            }
+            if b0 == 0x41u8 {
+                let _ = wr_u16(a5, 0x0041u16)
+                let _ = wr_u64(a4, a2 + 1u64)
+                let _ = wr_u64(a7, a5 + 2u64)
+                return 0u64
+            }
+            return 2u64
+        }
+        if fn_va == STRM_FN_CVT_UNSHIFT {
+            let _ = wr_u64(a4, a2)
+            return 3u64
+        }
+        fail .Unavailable
+    }
+    fn uncaught_exceptions() -> u32 { 0 }
+    fn iob_func(fd: u32) -> u64 { STRM_MOCK_FP + fd.to_u64() * 8u64 }
+    fn sopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { -1 }
+    fn wsopen(_p: u64, _f: i32, _s: i32, _m: i32) -> i32 { -1 }
+    fn fdopen(_fd: i32, _m: u64) -> u64 { 0 }
+    fn close_fd(_fd: i32) -> i32 { -1 }
+    fn fclose(_fp: u64) -> i32 {
+        let _ = wr_u64(ctrl + 16u64, (rd_u64(ctrl + 16u64) ?? 0u64) + 1u64)
+        0
+    }
+    fn fflush(_fp: u64) -> i32 { 0 }
+    fn fgetc(_fp: u64) -> i32 {
+        let len = rd_u64(ctrl) ?? 0u64
+        let pos = rd_u64(ctrl + 8u64) ?? 0u64
+        if pos >= len { return CHAR_EOF }
+        let b = rd_u8(ctrl + 32u64 + pos) ?? 0u8
+        let _ = wr_u64(ctrl + 8u64, pos + 1u64)
+        b.to_i32()
+    }
+    fn fputc(_ch: i32, _fp: u64) -> i32 { CHAR_EOF }
+    fn ungetc(_ch: i32, _fp: u64) -> i32 {
+        let pos = rd_u64(ctrl + 8u64) ?? 0u64
+        if pos == 0u64 { return CHAR_EOF }
+        let _ = wr_u64(ctrl + 8u64, pos - 1u64)
+        0
+    }
+    fn fgetwc(_fp: u64) -> u16 { WIDE_EOF }
+    fn fputwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn ungetwc(_ch: u16, _fp: u64) -> u16 { WIDE_EOF }
+    fn fread(_d: u64, _s: u64, _c: u64, _fp: u64) -> u64 { 0 }
+    fn fwrite(src: u64, size: u64, count: u64, _fp: u64) -> u64 {
+        let total = size * count
+        let pos = rd_u64(ctrl + 8u64) ?? 0u64
+        let len = rd_u64(ctrl) ?? 0u64
+        for i in 0u64..total {
+            if pos + i < 128u64 {
+                let _ = wr_u8(ctrl + 32u64 + pos + i, rd_u8(src + i) ?? 0u8)
+            }
+        }
+        let np = pos + total
+        let _ = wr_u64(ctrl + 8u64, np)
+        if np > len { let _ = wr_u64(ctrl, np) }
+        count
+    }
+    fn fseeki64(_fp: u64, off: i64, origin: i32) -> i32 {
+        let len = (rd_u64(ctrl) ?? 0u64).cast_signed()
+        let pos = (rd_u64(ctrl + 8u64) ?? 0u64).cast_signed()
+        let base = if origin == 0 { 0 } else if origin == 1 { pos } else if origin == 2 { len } else { return -1 }
+        let .Ok(target) = (try std.i64.checked_add(base, off)) else { return -1 }
+        if target < 0 { return -1 }
+        let _ = wr_u64(ctrl + 8u64, target.cast_unsigned())
+        0
+    }
+    fn ftelli64(_fp: u64) -> i64 { (rd_u64(ctrl + 8u64) ?? 0u64).cast_signed() }
+    fn fgetpos(_fp: u64, pos_va: u64) -> i32 {
+        let _ = wr_i64(pos_va, (rd_u64(ctrl + 8u64) ?? 0u64).cast_signed())
+        0
+    }
+    fn setvbuf(_fp: u64, _b: u64, _m: i32, _sz: u64) -> i32 { 0 }
+    fn lock_file(_fp: u64) {}
+    fn unlock_file(_fp: u64) {}
+    fn get_stream_buffer_pointers(_fp: u64, _f: u64, _n: u64, _c: u64) -> i32 { -1 }
+    fn errno_get() -> i32 { rd_i32(ctrl + 24u64) ?? 0 }
+    fn errno_set(val: i32) { let _ = wr_i32(ctrl + 24u64, val) }
+}
+
+test "w1 streams filebuf cp932, vc60 assign60, standard stream exports, and getline n=1" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try MsvcpStreamsState.default_new()) else { assert false; return }
+        defer st.destroy()
+        let ctrl = alloc_page()
+        let page = alloc_page()
+        defer free_page(ctrl)
+        defer free_page(page)
+
+        provide { MockCp932StreamHost(ctrl) } {
+            // VC14 converted filebuf write/read/seekoff with mock CP932 codecvt.
+            let fb = page + 0x010u64
+            let cvt = page + 0x100u64
+            let cvt_vt = page + 0x140u64
+            let fpos = page + 0x200u64
+            let _ = wr_u64(cvt_vt + 6u64 * 8u64, STRM_FN_CVT_IN)
+            let _ = wr_u64(cvt_vt + 7u64 * 8u64, STRM_FN_CVT_OUT)
+            let _ = wr_u64(cvt_vt + 8u64 * 8u64, STRM_FN_CVT_UNSHIFT)
+            let _ = wr_u64(cvt, cvt_vt)
+            assert fb_ctor_file(mut st, 140, fb, KIND_WIDE, STRM_MOCK_FP) == fb
+            let _ = wr_u64(fb + fb_off_cvt(140), cvt)
+            assert fb_overflow(mut st, 140, fb, KIND_WIDE, 0x3042u64) == 0x3042u64
+            assert fb_overflow(mut st, 140, fb, KIND_WIDE, 0x0041u64) == 0x0041u64
+            assert fb_overflow(mut st, 140, fb, KIND_WIDE, 0x3043u64) == 0x3043u64
+            assert (rd_u64(ctrl) ?? 0u64) == 5u64
+            assert (rd_u8(ctrl + 32u64) ?? 0u8) == 0x82u8 && (rd_u8(ctrl + 33u64) ?? 0u8) == 0xA0u8
+            assert (rd_u8(ctrl + 34u64) ?? 0u8) == 0x41u8 && (rd_u8(ctrl + 35u64) ?? 0u8) == 0x82u8 && (rd_u8(ctrl + 36u64) ?? 0u8) == 0xA1u8
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 0) == fpos
+            assert (rd_i64(fpos) ?? -1) == 0 && (rd_i64(fpos + 8u64) ?? -1) == 0 && (rd_i64(fpos + 16u64) ?? -1) == 0
+            // underflow snapshots FbPeek at 0 while advancing underlying FILE* to 2.
+            assert fb_underflow(mut st, 140, fb, KIND_WIDE) == 0x3042u64
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 1) == fpos
+            assert (rd_i64(fpos) ?? -1) == 0 && (rd_i64(fpos + 8u64) ?? -1) == 0
+            assert fb_uflow(mut st, 140, fb, KIND_WIDE) == 0x3042u64
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 1) == fpos
+            assert (rd_i64(fpos) ?? -1) == 0 && (rd_i64(fpos + 8u64) ?? -1) == 2
+            assert fb_uflow(mut st, 140, fb, KIND_WIDE) == 0x0041u64
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 1) == fpos
+            assert (rd_i64(fpos) ?? -1) == 0 && (rd_i64(fpos + 8u64) ?? -1) == 3
+            // Seek from peeked 0 by +2 (cur), peek 'A' at pos=2, then overflow seekoff(INT64_MAX, cur).
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 0) == fpos
+            assert fb_underflow(mut st, 140, fb, KIND_WIDE) == 0x3042u64
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 2, 1) == fpos
+            assert fb_underflow(mut st, 140, fb, KIND_WIDE) == 0x0041u64
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, std.i64.MAX, 1) == fpos
+            assert (rd_i64(fpos) ?? 0) == -1 && (rd_i64(fpos + 8u64) ?? -1) == 0
+            assert fb_uflow(mut st, 140, fb, KIND_WIDE) == 0x0041u64
+            assert fb_underflow(mut st, 140, fb, KIND_WIDE) == 0x3043u64
+            // Invalid way=9 returns {-1, 0, 0}.
+            assert fb_seekoff(mut st, 140, fb, KIND_WIDE, fpos, 0, 9) == fpos
+            assert (rd_i64(fpos) ?? 0) == -1
+
+            // VC60 fb_assign60 same FILE* preserves ownership and does not call fclose.
+            let fb_a = page + 0x300u64
+            let fb_b = page + 0x400u64
+            assert fb_ctor_file(mut st, 60, fb_a, KIND_CHAR, STRM_MOCK_FP) == fb_a
+            assert fb_ctor_file(mut st, 60, fb_b, KIND_CHAR, STRM_MOCK_FP) == fb_b
+            let _ = wr_u8(fb_a + fb_off_close(60), 1u8)
+            let _ = wr_u8(fb_b + fb_off_close(60), 0u8)
+            let _ = fb_assign60(mut st, fb_a, fb_b, KIND_CHAR)
+            assert (rd_u64(ctrl + 16u64) ?? 1u64) == 0u64
+            assert (rd_u8(fb_a + fb_off_close(60)) ?? 0u8) == 1u8
+
+            // VC60 fstr_assign60 copies basic_ios state/flags and gcount while preserving embedded rdbuf.
+            let fs_a = page + 0x500u64
+            let fs_b = page + 0x700u64
+            assert fstr_ctor_file(mut st, 60, fs_a, KIND_CHAR, CLS_IN, STRM_MOCK_FP, 1) == fs_a
+            assert fstr_ctor_file(mut st, 60, fs_b, KIND_CHAR, CLS_IN, STRM_MOCK_FP, 1) == fs_b
+            let rdbuf_a = ios_rdbuf_get(ios_stream_base_of(fs_a))
+            let _ = ios_setf_mask(60, ios_stream_base_of(fs_b), FMT_HEX, FMT_BASEFIELD)
+            is_gcount_set(fs_b, 9)
+            let _ = fstr_assign60(mut st, fs_a, fs_b, KIND_CHAR, CLS_IN)
+            assert ios_rdbuf_get(ios_stream_base_of(fs_a)) == rdbuf_a
+            assert (ios_flags_get(60, ios_stream_base_of(fs_a)) & FMT_BASEFIELD) == FMT_HEX
+            assert is_gcount_get(fs_a) == 9
+
+            // init_standard_streams + standard_stream_exports (92 entries, msvcp140 == msvcp_win, distinct per ver).
+            st.init_standard_streams()
+            let sexp = st.standard_stream_exports()
+            assert sexp.len() == 92u64
+            let cout_sym = r"?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+            let c140: u64 = 0
+            let cwin: u64 = 0
+            let c60: u64 = 0
+            let c80: u64 = 0
+            for i in 0u64..sexp.len() {
+                if sexp[i].name == cout_sym {
+                    if sexp[i].dll == "msvcp140.dll" { c140 = sexp[i].va }
+                    if sexp[i].dll == "msvcp_win.dll" { cwin = sexp[i].va }
+                    if sexp[i].dll == "msvcp60.dll" { c60 = sexp[i].va }
+                    if sexp[i].dll == "msvcp80.dll" { c80 = sexp[i].va }
+                }
+            }
+            assert c140 != 0 && c140 == cwin && c140 != c60 && c60 != c80
+            assert ios_tie_get(ios_stream_base_of(standard_get_obj(mut st, 140, KIND_CHAR, 0))) == c140
+
+            // is_get_str (getline) with n == 1 on immediate delimiter consumes it with gcount == 1.
+            let is_sb = page + 0x900u64
+            let is_o = page + 0xA00u64
+            let raw_in = page + 0xB00u64
+            let dst = page + 0xB20u64
+            let _ = wr_u8(raw_in, '!')
+            let _ = wr_u8(raw_in + 1u64, 'c')
+            let _ = sb_ctor(mut st, 140, is_sb, KIND_CHAR)
+            sb_setg(140, is_sb, false, raw_in, raw_in, raw_in + 2u64)
+            let _ = is_ctor_sb(mut st, 140, is_o, KIND_CHAR, is_sb, false, 1)
+            let _ = is_get_str(mut st, 140, is_o, false, dst, 1, 0x21u16, true)
+            assert is_gcount_get(is_o) == 1 && (rd_u8(dst) ?? 1u8) == 0u8
+            assert ios_rdstate(140, ios_stream_base_of(is_o)) == IOS_GOOD
+        }
+    }
+}

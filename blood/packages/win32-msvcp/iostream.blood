@@ -144,21 +144,22 @@ priv fn sb_cells_shift(ver: u8) -> u64 {
 }
 
 priv fn sb_vptr_for_elem_ver(state: MsvcpState, elem_kind: u8, ver: u8) -> u64 {
-    if ver == 60u8 {
-        return if elem_kind == 0 { state.meta.vt_sb_d_vc60 } else { state.meta.vt_sb_g_vc60 }
-    }
-    if ver == 80u8 || ver == 90u8 {
-        return match elem_kind {
+    let base = if ver == 60u8 {
+        if elem_kind == 0 { state.meta.vt_sb_d_vc60 } else { state.meta.vt_sb_g_vc60 }
+    } else if ver == 80u8 || ver == 90u8 {
+        match elem_kind {
             0 => state.meta.vt_sb_d_vc80
             1 => state.meta.vt_sb_g_vc80
             _ => state.meta.vt_sb_w_vc80
         }
+    } else {
+        match elem_kind {
+            0 => state.meta.vt_sb_d
+            1 => state.meta.vt_sb_g
+            _ => state.meta.vt_sb_w
+        }
     }
-    match elem_kind {
-        0 => state.meta.vt_sb_d
-        1 => state.meta.vt_sb_g
-        _ => state.meta.vt_sb_w
-    }
+    resolve_sb_vt(state, ver, elem_kind, base)
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +169,7 @@ priv fn sb_vptr_for_elem_ver(state: MsvcpState, elem_kind: u8, ver: u8) -> u64 {
 priv fn ios_base_ctor(state: MsvcpState, ios: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     if ios == 0 { return 0 }
     let _ = guest_zero(ios, IOS_BASE_SIZE)
-    let _ = guest_write_u64(ios, state.meta.vt_ios_base)
+    let _ = guest_write_u64(ios, resolve_ios_base_vt(state, state.active_ver))
     ios
 }
 
@@ -187,17 +188,20 @@ priv fn ios_base_init_mode(
     let _ = guest_write_i64(ios + ios_off_wide(ver), 0)
     let _ = guest_write_u64(ios + ios_off_arr(ver), 0)
     let _ = guest_write_u64(ios + ios_off_calls(ver), 0)
-    let glob = state.meta.global_locimp
-    if use_global_locale && glob != 0 && glob != state.meta.classic_locimp {
-        if host_alloc(mut state, locale_size(ver), false) is .Some(slot) {
-            facet_incref_raw(mut state, glob)
-            locale_write_imp(slot, glob, ver)
-            let _ = guest_write_u64(ios + ios_off_ploc(ver), slot)
-            return glob
+    let classic = locale_ensure_classic_imp(mut state, ver)
+    if use_global_locale {
+        let glob = locale_get_global_imp(mut state, ver)
+        if glob != 0u64 && (locale_has_version_slots(state, ver) || glob != classic) {
+            if host_alloc(mut state, locale_size(ver), false) is .Some(slot) {
+                facet_incref_ver(mut state, glob, ver)
+                locale_write_imp(slot, glob, ver)
+                let _ = guest_write_u64(ios + ios_off_ploc(ver), slot)
+                return glob
+            }
         }
     }
-    let _ = guest_write_u64(ios + ios_off_ploc(ver), classic_locale_for_ver(state, ver))
-    state.meta.classic_locimp
+    let _ = guest_write_u64(ios + ios_off_ploc(ver), locale_classic_object_for_ver(mut state, ver))
+    classic
 }
 
 priv fn ios_base_init(
@@ -252,7 +256,7 @@ priv fn ios_base_tidy(
     if ploc != 0 && !is_classic_locale_va(state, ploc) {
         let imp = locale_read_imp(state, ploc, ver)
         if imp != 0 {
-            facet_decref_raw(mut state, imp)
+            facet_decref_ver(mut state, imp, ver)
         }
         host_free(mut state, ploc)
     }
@@ -434,7 +438,7 @@ priv fn ios_getloc(
     ver: u8,
 ) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     let ploc = if ios != 0 { guest_read_u64(ios + ios_off_ploc(ver)) ?? 0 } else { 0 }
-    let src = if ploc != 0 { ploc } else { classic_locale_for_ver(state, ver) }
+    let src = if ploc != 0 { ploc } else { locale_classic_object_for_ver(mut state, ver) }
     locale_ctor_copy(mut state, out_va, src, ver)
 }
 
@@ -448,34 +452,34 @@ priv fn ios_imbue(
     let old_ploc = if ios != 0 { guest_read_u64(ios + ios_off_ploc(ver)) ?? 0 } else { 0 }
     let old_is_classic = old_ploc == 0 || is_classic_locale_va(state, old_ploc)
     let old_imp = if old_is_classic {
-        state.meta.classic_locimp
+        locale_ensure_classic_imp(mut state, ver)
     } else {
         locale_read_imp(state, old_ploc, ver)
     }
     if out_va != 0 {
         if old_is_classic {
-            facet_incref_raw(mut state, old_imp)
+            facet_incref_ver(mut state, old_imp, ver)
         }
         locale_write_imp(out_va, old_imp, ver)
     }
     if ios != 0 && new_loc != 0 {
         let imp = locale_read_imp(state, new_loc, ver)
         if host_alloc(mut state, locale_size(ver), false) is .Some(slot) {
-            facet_incref_raw(mut state, imp)
+            facet_incref_ver(mut state, imp, ver)
             locale_write_imp(slot, imp, ver)
             let _ = guest_write_u64(ios + ios_off_ploc(ver), slot)
             if !old_is_classic {
                 if out_va == 0 {
-                    facet_decref_raw(mut state, old_imp)
+                    facet_decref_ver(mut state, old_imp, ver)
                 }
                 host_free(mut state, old_ploc)
             }
         } else if out_va != 0 && !old_is_classic {
-            facet_incref_raw(mut state, old_imp)
+            facet_incref_ver(mut state, old_imp, ver)
         }
         ios_callfns(mut state, ios, IOS_EV_IMBUE, ver)
     } else if out_va != 0 && !old_is_classic {
-        facet_incref_raw(mut state, old_imp)
+        facet_incref_ver(mut state, old_imp, ver)
     }
     out_va
 }
@@ -486,12 +490,13 @@ priv fn basic_ios_init(
     sb: u64,
     isstd: bool,
     elem_kind: u8,
+    cls: u32,
     use_global_locale: bool,
     ver: u8,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if ios == 0 { return }
     let _ = guest_zero(ios, BASIC_IOS_SIZE)
-    let _ = guest_write_u64(ios, state.meta.vt_ios_base)
+    let _ = guest_write_u64(ios, resolve_stream_vt(state, ver, cls, elem_kind))
     let cur_imp = ios_base_init_mode(mut state, ios, ver, use_global_locale)
     let _ = guest_write_u64(ios + IOS_OFF_STRBUF, sb)
     let _ = guest_write_u64(ios + IOS_OFF_TIE, 0)
@@ -563,12 +568,28 @@ priv fn sb_init_ptrs(sb: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
     let _ = guest_write_u64(b + SB_OFF_IPCOUNT, b + SB_OFF_PCOUNT)
 }
 
-priv fn sb_ctor(state: MsvcpState, sb: u64, elem_kind: u8, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sb_ctor(
+    mut state: MsvcpState,
+    sb: u64,
+    elem_kind: u8,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if sb == 0 { return 0 }
     let _ = guest_zero(sb, sb_size_for_ver(ver))
     let _ = guest_write_u64(sb, sb_vptr_for_elem_ver(state, elem_kind, ver))
     sb_init_ptrs(sb, ver)
-    let _ = guest_write_u64(sb + SB_OFF_PLOCALE + sb_cells_shift(ver), classic_locale_for_ver(state, ver))
+    let ploc_va = sb + SB_OFF_PLOCALE + sb_cells_shift(ver)
+    let classic = locale_ensure_classic_imp(mut state, ver)
+    let glob = locale_get_global_imp(mut state, ver)
+    if glob != 0u64 && (locale_has_version_slots(state, ver) || glob != classic) {
+        if host_alloc(mut state, locale_size(ver), false) is .Some(slot) {
+            facet_incref_ver(mut state, glob, ver)
+            locale_write_imp(slot, glob, ver)
+            let _ = guest_write_u64(ploc_va, slot)
+            return sb
+        }
+    }
+    let _ = guest_write_u64(ploc_va, locale_classic_object_for_ver(mut state, ver))
     sb
 }
 
@@ -579,7 +600,7 @@ priv fn sb_dtor(mut state: MsvcpState, sb: u64, ver: u8) needs { port_guest_mem.
     if ploc != 0 && !is_classic_locale_va(state, ploc) {
         let imp = locale_read_imp(state, ploc, ver)
         if imp != 0 {
-            facet_decref_raw(mut state, imp)
+            facet_decref_ver(mut state, imp, ver)
         }
         host_free(mut state, ploc)
         let _ = guest_write_u64(ploc_va, 0)
@@ -701,7 +722,7 @@ priv fn sb_dispatch_vslot(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if sb == 0 { return .None }
     let vt = guest_read_u64(sb) ?? 0
     if vt == 0 { return .None }
@@ -711,14 +732,14 @@ priv fn sb_dispatch_vslot(
     if thunk_vtable_id_from_token(fn_va) is .Some(tid) {
         return dispatch_fixed_vthunk(mut state, tid, sb, a1, a2, a3, a4).to_rax()
     }
-    invoke_guest_or_thunk(mut state, fn_va, sb, a1, a2, a3)
+    invoke_guest_or_thunk6(mut state, fn_va, sb, a1, a2, a3, a4, 0u64)
 }
 
 priv fn sb_sgetc(
     mut state: MsvcpState,
     sb: u64,
     elem_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if sb == 0 { return sb_eof(elem_size) }
     let ver = state.active_ver
     if sb_gcount(sb, ver) > 0 {
@@ -736,7 +757,7 @@ priv fn sb_sbumpc(
     mut state: MsvcpState,
     sb: u64,
     elem_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if sb == 0 { return sb_eof(elem_size) }
     let ver = state.active_ver
     if sb_gcount(sb, ver) > 0 {
@@ -756,7 +777,7 @@ priv fn sb_snextc(
     mut state: MsvcpState,
     sb: u64,
     elem_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let first = sb_sbumpc(mut state, sb, elem_size)
     if sb_is_eof(first, elem_size) { sb_eof(elem_size) } else { sb_sgetc(mut state, sb, elem_size) }
 }
@@ -766,7 +787,7 @@ priv fn sb_sputc(
     sb: u64,
     ch: u64,
     elem_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if sb == 0 { return sb_eof(elem_size) }
     let ver = state.active_ver
     if sb_pcount(sb, ver) > 0 {
@@ -792,7 +813,7 @@ priv fn sb_sputbackc(
     sb: u64,
     ch: u64,
     elem_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ver = state.active_ver
     let eb = sb_eback(sb, ver)
     let gp = sb_gptr(sb, ver)
@@ -815,7 +836,7 @@ priv fn sb_sputbackc(
 priv fn sb_in_avail(
     mut state: MsvcpState,
     sb: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if sb == 0 { return 0 }
     let c = sb_gcount(sb, state.active_ver)
     if c > 0 { return c.to_i64() }
@@ -829,7 +850,7 @@ priv fn sb_xsgetn_default(
     count: i64,
     elem_size: u64,
     ver: u8,
-) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if count <= 0 || dst == 0 { return 0 }
     let done: i64 = 0
     while done < count {
@@ -863,7 +884,7 @@ priv fn sb_xsputn_default(
     count: i64,
     elem_size: u64,
     ver: u8,
-) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> i64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     if count <= 0 || src == 0 { return 0 }
     let done: i64 = 0
     while done < count {
@@ -909,7 +930,7 @@ priv fn sb_vcall_default(
     _a3: u64,
     _a4: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     match slot {
         0 => {
             sb_dtor(mut state, sb, ver)
@@ -942,7 +963,7 @@ priv fn sb_pubseekoff(
     off: u64,
     way: u64,
     which: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     sb_dispatch_vslot(mut state, sb, SB_SLOT_SEEKOFF, ret_va, off, way, which) ?? fpos_write_invalid(ret_va)
 }
 
@@ -952,7 +973,7 @@ priv fn sb_pubseekpos(
     ret_va: u64,
     pos_va: u64,
     which: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     sb_dispatch_vslot(mut state, sb, SB_SLOT_SEEKPOS, ret_va, pos_va, which, 0) ?? fpos_write_invalid(ret_va)
 }
 
@@ -1345,7 +1366,7 @@ priv fn strsb_vcall(
     a3: u64,
     a4: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     match slot {
         0 => {
             strsb_dtor(mut state, sb, ver)
@@ -1487,7 +1508,7 @@ priv fn stringbuf_vcall(
     a3: u64,
     a4: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     match slot {
         0 => {
             stringbuf_dtor(mut state, sb, ver)
@@ -1642,8 +1663,9 @@ priv fn ostream_ctor(
     if is_most_derived != 0 {
         let off = ostream_default_ios_off(ver)
         let _ = guest_zero(this_va, off + BASIC_IOS_SIZE)
-        let _ = guest_write_u64(this_va, if off == 8 { state.meta.vb_off_8 } else { state.meta.vb_off_16 })
-        basic_ios_init(mut state, this_va + off, sb, isstd, elem_kind, true, ver)
+        let fb_vb = if off == 8 { state.meta.vb_off_8 } else { state.meta.vb_off_16 }
+        let _ = guest_write_u64(this_va, resolve_stream_vb(state, ver, OVR_VB_OSTREAM, elem_kind, fb_vb))
+        basic_ios_init(mut state, this_va + off, sb, isstd, elem_kind, OVR_CLS_OSTREAM, true, ver)
         if isstd { ios_base_addstd(mut state, this_va + off, ver) }
     }
     this_va
@@ -1664,7 +1686,7 @@ priv fn ostream_write_ascii_padded(
     text: str,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
@@ -1703,6 +1725,7 @@ priv fn ostream_write_ascii_padded(
     }
     let ns = ios_rdstate(ios, ver) | err
     let _ = guest_write_i32(ios + ios_off_state(ver), ns)
+    ostream_osfx(mut state, stream, ver)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1714,7 +1737,7 @@ priv fn ostream_insert_sb(
     src_sb: u64,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
@@ -1741,6 +1764,7 @@ priv fn ostream_insert_sb(
     let _ = ios_width_set(ios, 0, ver)
     let ns = ios_rdstate(ios, ver) | err
     let _ = guest_write_i32(ios + ios_off_state(ver), ns)
+    ostream_osfx(mut state, stream, ver)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1750,7 +1774,7 @@ priv fn ostream_flush(
     mut state: MsvcpState,
     stream: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 {
@@ -1769,7 +1793,7 @@ priv fn ostream_osfx(
     mut state: MsvcpState,
     stream: u64,
     ver: u8,
-) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     if ios_rdstate(ios, ver) == 0 && (ios_flags_get(ios, ver) & FMT_UNITBUF) != 0 {
         let sb = basic_ios_rdbuf(ios)
@@ -1789,7 +1813,7 @@ priv fn ostream_write(
     count: i64,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
@@ -1799,6 +1823,7 @@ priv fn ostream_write(
             let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
         }
     }
+    ostream_osfx(mut state, stream, ver)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1810,7 +1835,7 @@ priv fn ostream_put(
     ch: u64,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_LOCK, 0, 0, 0, 0) }
@@ -1819,6 +1844,7 @@ priv fn ostream_put(
             let _ = guest_write_i32(ios + ios_off_state(ver), ios_rdstate(ios, ver) | IOS_BADBIT)
         }
     }
+    ostream_osfx(mut state, stream, ver)
     if sb != 0 { let _ = sb_dispatch_vslot(mut state, sb, SB_SLOT_UNLOCK, 0, 0, 0, 0) }
     if ios_check_throw(mut state, ios, ver) is .Some(t) { return move t }
     .Return(stream)
@@ -1831,7 +1857,7 @@ priv fn ostream_insert_complex(
     is_f32: bool,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, ostream_default_ios_off(ver))
     let prec = ios_prec_get(ios, ver)
     let (re, im) = cpx_read(cpx_va, is_f32)
@@ -1864,9 +1890,10 @@ priv fn istream_ctor(
     if is_most_derived != 0 {
         let off = istream_default_ios_off(ver)
         let _ = guest_zero(this_va, off + BASIC_IOS_SIZE)
-        let _ = guest_write_u64(this_va, if off == 16 { state.meta.vb_off_16 } else { state.meta.vb_off_24 })
+        let fb_vb = if off == 16 { state.meta.vb_off_16 } else { state.meta.vb_off_24 }
+        let _ = guest_write_u64(this_va, resolve_stream_vb(state, ver, OVR_VB_ISTREAM, elem_kind, fb_vb))
         let _ = guest_write_i64(this_va + 8, 0)
-        basic_ios_init(mut state, this_va + off, sb, isstd, elem_kind, true, ver)
+        basic_ios_init(mut state, this_va + off, sb, isstd, elem_kind, OVR_CLS_ISTREAM, true, ver)
         if isstd { ios_base_addstd(mut state, this_va + off, ver) }
     }
     this_va
@@ -1887,7 +1914,7 @@ priv fn istream_read_impl(
     dst: u64,
     count: i64,
     ver: u8,
-) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let _ = guest_write_i64(stream + 8, 0)
@@ -1911,7 +1938,7 @@ priv fn istream_readsome(
     dst: u64,
     count: i64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let _ = guest_write_i64(stream + 8, 0)
@@ -1942,7 +1969,7 @@ priv fn istream_skip_ws(
     mut state: MsvcpState,
     sb: u64,
     elem_size: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     loop {
         let c = sb_sgetc(mut state, sb, elem_size)
         if sb_is_eof(c, elem_size) { return true }
@@ -1957,7 +1984,7 @@ priv fn istream_extract_char(
     out_va: u64,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
@@ -2014,7 +2041,7 @@ priv fn istream_extract_uint(
     _signed: bool,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
@@ -2076,7 +2103,7 @@ priv fn istream_extract_float(
     is_f32: bool,
     elem_size: u64,
     ver: u8,
-) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, MsvcpHostHooks6 } {
     let ios = stream_ios_base(stream, istream_default_ios_off(ver))
     let sb = basic_ios_rdbuf(ios)
     let err: i32 = 0
@@ -2151,7 +2178,8 @@ priv fn strstream_ctor(
             buf
         }
         let _ = strsb_ctor_buf(state, sb_va, buf, count, pstart, false, 60u8)
-        basic_ios_init(mut state, ios_va, sb_va, false, 0u8, false, 60u8)
+        let cls = if both { OVR_CLS_IOSTREAM } else { OVR_CLS_OSTREAM }
+        basic_ios_init(mut state, ios_va, sb_va, false, 0u8, cls, false, 60u8)
     }
     stream
 }

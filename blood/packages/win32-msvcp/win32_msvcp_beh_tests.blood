@@ -608,3 +608,399 @@ test "basic_streambuf VC80-100 lock shift and copied legacy vtable slot translat
         }
     }
 }
+
+priv const BEH6_FN_SEEKOFF: u64 = 0x3000u64
+priv const BEH6_FN_NUMPUT: u64 = 0x3010u64
+priv const BEH6_FN_LOCK: u64 = 0x3020u64
+priv const BEH6_FN_UNLOCK: u64 = 0x3030u64
+priv const BEH6_FN_SYNC: u64 = 0x3040u64
+priv const BEH6_FN_UNDERFLOW: u64 = 0x3050u64
+
+/// 6-arg + stream-event mock using `ctrl` slots `[112..224]`:
+/// `[112] = seekoff_mode`, `[120] = numput_val`, `[128] = numput_fill`,
+/// `[136] = numput_imp_va`, `[144] = numput_imp_refs`, `[152] = lock_cnt`,
+/// `[160] = unlock_cnt`, `[168] = sync_cnt`, `[176..192] = sync_order[0..3]`,
+/// `[200] = underflow_imp_va`, `[208] = underflow_imp_refs`, `[216] = underflow_text_va`.
+priv layer BehHostHooks6(ctrl: u64): MsvcpHostHooks6 needs { port_guest_mem.GuestMemSys } {
+    fn call_guest6(fn_va: u64, a0: u64, a1: u64, a2: u64, _a3: u64, a4: u64, a5: u64) -> u64 fails { CallbackError } {
+        if fn_va == BEH6_FN_SEEKOFF {
+            let _ = guest_write_u64(ctrl + 112u64, a4)
+            if a1 != 0u64 {
+                let _ = guest_write_u64(a1, a2)
+                let _ = guest_write_u64(a1 + 8u64, a4)
+                let _ = guest_write_u64(a1 + 16u64, 0u64)
+            }
+            return a1
+        }
+        if fn_va == BEH6_FN_NUMPUT {
+            let _ = guest_write_u64(ctrl + 128u64, a4)
+            let _ = guest_write_u64(ctrl + 120u64, a5)
+            let imp = guest_read_u64(ctrl + 136u64) ?? 0u64
+            if imp != 0u64 {
+                let _ = guest_write_u64(ctrl + 144u64, (guest_read_u32(imp + 8u64) ?? 0u32).to_u64())
+            }
+            if a1 != 0u64 {
+                let _ = guest_write_u8(a1, 0u8)
+                let _ = guest_write_u64(a1 + 8u64, guest_read_u64(a2 + 8u64) ?? 0u64)
+            }
+            return a1
+        }
+        if fn_va == BEH6_FN_LOCK {
+            let _ = guest_write_u64(ctrl + 152u64, (guest_read_u64(ctrl + 152u64) ?? 0u64) + 1u64)
+            return 0u64
+        }
+        if fn_va == BEH6_FN_UNLOCK {
+            let _ = guest_write_u64(ctrl + 160u64, (guest_read_u64(ctrl + 160u64) ?? 0u64) + 1u64)
+            return 0u64
+        }
+        if fn_va == BEH6_FN_SYNC {
+            let idx = guest_read_u64(ctrl + 168u64) ?? 0u64
+            if idx < 3u64 {
+                let _ = guest_write_u64(ctrl + 176u64 + idx * 8u64, a0)
+            }
+            let _ = guest_write_u64(ctrl + 168u64, idx + 1u64)
+            return 0u64
+        }
+        if fn_va == BEH6_FN_UNDERFLOW {
+            let imp = guest_read_u64(ctrl + 200u64) ?? 0u64
+            if imp != 0u64 {
+                let _ = guest_write_u64(ctrl + 208u64, (guest_read_u32(imp + 8u64) ?? 0u32).to_u64())
+            }
+            let txt = guest_read_u64(ctrl + 216u64) ?? 0u64
+            if txt != 0u64 {
+                sb_setg(a0, txt, txt, txt + 2u64, 1u64, 140u8)
+                return (guest_read_u8(txt) ?? 0xFFu8).to_u64()
+            }
+            return 0xFFFF_FFFFu64
+        }
+        fail .Unavailable
+    }
+}
+
+priv fn call_reg_fn6(
+    mut st: MsvcpState,
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    sym: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    s0: u64,
+) -> MsvcpOutcome needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+    MsvcpHostHooks,
+    MsvcpHostHooks6,
+    ThreadSpawnHook,
+    TaskSpawnHook,
+} {
+    let .Ok(.FnPtr(tok)) = (try reg.resolve_name(dll, sym)) else {
+        assert false
+        return .Return(0u64)
+    }
+    let sp = if s0 != 0u64 { alloc_test_page() } else { 0u64 }
+    if sp != 0u64 { let _ = guest_write_u64(sp, s0) }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    let out = dispatch_msvcp_any_frame_with_hooks6(mut st, tok, mut frame, sp) ?? .Return(0u64)
+    if sp != 0u64 { free_test_page(sp) }
+    out
+}
+
+test "w1 msvcp winerror text, vc6 basic_string cap, and metadata overrides" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            BehHostHooks(ctrl),
+            BehHostHooks6(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else { assert false; return }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            // winerror_message(5): short buffer preserves canaries and sets ERROR_INSUFFICIENT_BUFFER (122).
+            let buf = page + 16u64
+            for i in 0u64..32u64 { let _ = guest_write_u8(buf + i, 0xCCu8) }
+            win32_rt_base.tls_set_last_error(0u32)
+            assert winerror_message(5u32, buf + 1u64, 19u32) == 0u32
+            assert win32_rt_base.tls_get_last_error() == 122u32
+            assert (guest_read_u8(buf + 1u64) ?? 0u8) == 0xCCu8
+            assert winerror_message(5u32, buf + 1u64, 20u32) == 19u32
+            assert read_guest_cstr_or(buf + 1u64, "<err>") == "Access is denied.\r\n"
+            assert (guest_read_u8(buf) ?? 0u8) == 0xCCu8 && (guest_read_u8(buf + 21u64) ?? 0u8) == 0xCCu8
+
+            // VC6 basic_string rounds cap with `| 15`, so 15-char + 10-char self-append reallocates.
+            let str_ty = r#"?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"#
+            let s60 = page + 128u64
+            let lit = page + 192u64
+            let fifteen = "0123456789abcde"
+            for i in 0u64..fifteen.len() { let _ = guest_write_u8(lit + i, fifteen.byte(i)) }
+            let _ = guest_write_u8(lit + 15u64, 0u8)
+            assert call_reg_fn(mut st, reg, "msvcp60.dll", "??0${str_ty}QEAA@PEBDAEBV?$$allocator@D@1@@Z", s60, lit, 0, 0, 0, 0).0 == .Return(s60)
+            let p0 = call_reg_fn(mut st, reg, "msvcp60.dll", "?c_str@${str_ty}QEBAPEBDXZ", s60, 0, 0, 0, 0, 0).0.to_rax() ?? 0u64
+            assert p0 != 0u64
+            assert call_reg_fn(mut st, reg, "msvcp60.dll", "?capacity@${str_ty}QEBA_KXZ", s60, 0, 0, 0, 0, 0).0 == .Return(15u64)
+            assert call_reg_fn(mut st, reg, "msvcp60.dll", "?append@${str_ty}QEAAAEAV12@PEBD_K@Z", s60, p0 + 2u64, 10u64, 0, 0, 0).0 == .Return(s60)
+            let p1 = call_reg_fn(mut st, reg, "msvcp60.dll", "?c_str@${str_ty}QEBAPEBDXZ", s60, 0, 0, 0, 0, 0).0.to_rax() ?? 0u64
+            assert p1 != p0
+            assert read_guest_cstr_or(p1, "<err>") == "0123456789abcde23456789ab"
+
+            // Metadata overrides update vtables, vbtables, and `msvcp_data_exports`.
+            let os_ty = r#"?$basic_ostream@_WU?$char_traits@_W@std@@@std@@"#
+            let sb_ty = r#"?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@"#
+            let is_ty = r#"?$basic_istream@DU?$char_traits@D@std@@@std@@"#
+            let fake_os_vt = page + 0x400u64
+            let fake_os_vb = page + 0x440u64
+            let fake_sb_vt = page + 0x480u64
+            let fake_is_vt = page + 0x4C0u64
+            let fake_is_vb = page + 0x500u64
+            let _ = guest_write_i32(fake_os_vb + 4u64, 16)
+            let _ = guest_write_i32(fake_is_vb + 4u64, 24)
+            assert st.set_meta_data_override("msvcp140.dll", "??_7${os_ty}6B@", fake_os_vt)
+            assert st.set_meta_data_override("msvcp140.dll", "??_8${os_ty}7B@", fake_os_vb)
+            assert st.set_meta_data_override("msvcp140.dll", "??_7${sb_ty}6B@", fake_sb_vt)
+            assert st.set_meta_data_override("msvcp140.dll", "??_7${is_ty}6B@", fake_is_vt)
+            assert st.set_meta_data_override("msvcp140.dll", "??_8${is_ty}7B@", fake_is_vb)
+            let fake_cout = page + 0x540u64
+            let cout_sym = r#"?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"#
+            assert st.set_meta_data_override("msvcp140.dll", cout_sym, fake_cout)
+            let found_cout = false
+            let dex = msvcp_data_exports(st)
+            for i in 0u64..dex.len() {
+                if dex[i].dll == "msvcp140.dll" && dex[i].name == cout_sym {
+                    assert dex[i].va == fake_cout
+                    found_cout = true
+                }
+            }
+            assert found_cout
+            st.set_meta_ios_overrides(page + 0x580u64, page + 0x5C0u64)
+
+            let wsb = page + 0x600u64
+            let wos = page + 0x700u64
+            assert call_reg_fn(mut st, reg, "msvcp140.dll", "??0${sb_ty}IEAA@XZ", wsb, 0, 0, 0, 0, 0).0 == .Return(wsb)
+            assert (guest_read_u64(wsb) ?? 0u64) == fake_sb_vt
+            assert call_reg_fn(mut st, reg, "msvcp140.dll", "??0${os_ty}QEAA@PEAV?$$basic_streambuf@_WU?$$char_traits@_W@std@@@1@_N@Z", wos, wsb, 0, 1, 0, 0).0 == .Return(wos)
+            assert (guest_read_u64(wos) ?? 0u64) == fake_os_vb
+            assert (guest_read_u64(wos + 16u64) ?? 0u64) == fake_os_vt
+            // Put UNITBUF + sync + hex i16(-1) -> "ffff".
+            let wout = page + 0x800u64
+            let _ = guest_write_u64(fake_sb_vt + 8u64, BEH6_FN_LOCK)
+            let _ = guest_write_u64(fake_sb_vt + 16u64, BEH6_FN_UNLOCK)
+            let _ = guest_write_u64(fake_sb_vt + 10u64 * 8u64, BEH6_FN_SEEKOFF)
+            let _ = guest_write_u64(fake_sb_vt + 13u64 * 8u64, BEH6_FN_SYNC)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?setp@${sb_ty}IEAAXPEA_W0@Z", wsb, wout, wout + 32u64, 0, 0)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?flags@ios_base@std@@QEAAHH@Z", wos + 16u64, 0x203u64, 0, 0, 0)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?put@${os_ty}QEAAAEAV12@_W@Z", wos, 0x263Au64, 0, 0, 0) == .Return(wos)
+            assert (guest_read_u64(ctrl + 152u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 160u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 168u64) ?? 0u64) == 1u64
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?flags@ios_base@std@@QEAAHH@Z", wos + 16u64, 0x801u64, 0, 0, 0)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "??6${os_ty}QEAAAEAV01@F@Z", wos, 0xFFFF_FFFFu64, 0, 0, 0) == .Return(wos)
+            assert (guest_read_u16(wout) ?? 0u16) == 0x263Au16
+            for i in 0u64..4u64 { assert (guest_read_u16(wout + 2u64 + i * 2u64) ?? 0u16) == 0x0066u16 }
+
+            // 5-arg pubseekoff forwards `mode` via `MsvcpHostHooks6`.
+            let fpos = page + 0x880u64
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?pubseekoff@${sb_ty}QEAA?AV?$$fpos@U_Mbstatet@@@2@_JHH@Z", wsb, fpos, 19u64, 2u64, 3u64) == .Return(fpos)
+            assert (guest_read_u64(ctrl + 112u64) ?? 0u64) == 3u64
+        }
+    }
+}
+
+test "w1 msvcp istream getline/peek/ipfx, num_put6, init flush, tnames, locale slots, stateless4" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            BehHostHooks(ctrl),
+            BehHostHooks6(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else { assert false; return }
+            defer st.destroy()
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            let sb_ty = r#"?$basic_streambuf@DU?$char_traits@D@std@@@std@@"#
+            let is_ty = r#"?$basic_istream@DU?$char_traits@D@std@@@std@@"#
+            let os_ty = r#"?$basic_ostream@DU?$char_traits@D@std@@@std@@"#
+            let sb = page + 0x010u64
+            let is_obj = page + 0x100u64
+            let os_obj = page + 0x200u64
+            let src = page + 0x300u64
+            let dst = page + 0x320u64
+            let _ = guest_write_u8(src, '!')
+            let _ = guest_write_u8(src + 1u64, 'c')
+            let _ = guest_write_u8(src + 2u64, 0u8)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${sb_ty}IEAA@XZ", sb, 0, 0, 0, 0) == .Return(sb)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?setg@${sb_ty}IEAAXPEAD00@Z", sb, src, src, src + 2u64, 0)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${is_ty}QEAA@PEAV?$$basic_streambuf@DU?$$char_traits@D@std@@@1@_N1@Z", is_obj, sb, 0, 0, 1) == .Return(is_obj)
+            let _ = guest_write_u8(dst, 'X')
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?getline@${is_ty}QEAAAEAV12@PEAD_JD@Z", is_obj, dst, 1u64, 0x7654_3221u64, 0) == .Return(is_obj)
+            assert (guest_read_i64(is_obj + 8u64) ?? 0) == 1
+            assert (guest_read_u8(dst) ?? 0xFFu8) == 0u8
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?peek@${is_ty}QEAAHXZ", is_obj, 0, 0, 0, 0) == .Return(0x63u64)
+
+            // Custom vtable: peek locks/unlocks even when rdstate != 0.
+            let vt = page + 0x380u64
+            let _ = guest_copy_bytes(vt, guest_read_u64(sb) ?? 0u64, 15u64 * 8u64)
+            let _ = guest_write_u64(vt + 8u64, BEH6_FN_LOCK)
+            let _ = guest_write_u64(vt + 16u64, BEH6_FN_UNLOCK)
+            let _ = guest_write_u64(vt + 48u64, BEH6_FN_UNDERFLOW)
+            let _ = guest_write_u64(vt + 104u64, BEH6_FN_SYNC)
+            let _ = guest_write_u64(sb, vt)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?setstate@ios_base@std@@QEAAXH@Z", is_obj + 24u64, 3u64, 0, 0, 0)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?peek@${is_ty}QEAAHXZ", is_obj, 0, 0, 0, 0) == .Return(0xFFFF_FFFFu64)
+            assert (guest_read_u64(ctrl + 152u64) ?? 0u64) == 1u64
+            assert (guest_read_u64(ctrl + 160u64) ?? 0u64) == 1u64
+
+            // Custom ctype<D> (`#` = 8) & num_put<D> (slot 9) hold _Locimp ref across callback.
+            let loc = page + 0x420u64
+            let old_loc = page + 0x440u64
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?empty@locale@std@@SA?AV12@XZ", loc, 0, 0, 0, 0) == .Return(loc)
+            let imp = guest_read_u64(loc + 8u64) ?? 0u64
+            let fvec = page + 0x480u64
+            let ct_fac = page + 0x580u64
+            let ct_tbl = page + 0x600u64
+            let np_fac = page + 0x820u64
+            let np_vt = page + 0x860u64
+            let _ = guest_write_u16(ct_tbl + 0x23u64 * 2u64, 8u16)
+            let _ = guest_write_u64(ct_fac + 0u64, st.meta.vt_facet)
+            let _ = guest_write_u64(ct_fac + 8u64, 1u64)
+            let _ = guest_write_u64(ct_fac + 0x18u64, ct_tbl)
+            let _ = guest_write_u64(np_vt + 0u64, guest_read_u64(st.meta.vt_facet) ?? 0u64)
+            let _ = guest_write_u64(np_vt + 8u64, guest_read_u64(st.meta.vt_facet + 8u64) ?? 0u64)
+            let _ = guest_write_u64(np_vt + 16u64, guest_read_u64(st.meta.vt_facet + 16u64) ?? 0u64)
+            let _ = guest_write_u64(np_vt + 72u64, BEH6_FN_NUMPUT)
+            let _ = guest_write_u64(np_fac + 0u64, np_vt)
+            let _ = guest_write_u64(np_fac + 8u64, 1u64)
+            let ct_id = locale_id_to_size(mut st, st.meta.id_ctype_d)
+            let np_id = locale_id_to_size(mut st, st.meta.id_num_put_d)
+            assert ct_id < 30u64 && np_id < 30u64
+            let _ = guest_write_u64(fvec + ct_id * 8u64, ct_fac)
+            let _ = guest_write_u64(fvec + np_id * 8u64, np_fac)
+            let _ = guest_write_u64(imp + 16u64, fvec)
+            let _ = guest_write_u64(imp + 24u64, 30u64)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?clear@ios_base@std@@QEAAXH_N@Z", is_obj + 24u64, 0, 0, 0, 0)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z", is_obj + 24u64, old_loc, loc, 0, 0)
+            let utxt = page + 0x900u64
+            let _ = guest_write_u8(utxt, '#')
+            let _ = guest_write_u8(utxt + 1u64, '7')
+            let _ = guest_write_u64(ctrl + 200u64, imp)
+            let _ = guest_write_u64(ctrl + 216u64, utxt)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?setg@${sb_ty}IEAAXPEAD00@Z", sb, 0, 0, 0, 0)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?_Ipfx@${is_ty}QEAA_N_N@Z", is_obj, 0, 0, 0, 0) == .Return(1u64)
+            assert (guest_read_u64(ctrl + 208u64) ?? 0u64) == 3u64
+            assert (guest_read_u32(imp + 8u64) ?? 0u32) == 2u32
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "?peek@${is_ty}QEAAHXZ", is_obj, 0, 0, 0, 0) == .Return(0x37u64)
+
+            // num_put<D>::do_put receives 6th arg `val` and holds extra ref.
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${os_ty}QEAA@PEAV?$$basic_streambuf@DU?$$char_traits@D@std@@@1@_N@Z", os_obj, sb, 0, 1, 0) == .Return(os_obj)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z", os_obj + 16u64, old_loc, loc, 0, 0)
+            let _ = guest_write_u64(ctrl + 136u64, imp)
+            assert call_reg_fn6(mut st, reg, "msvcp140.dll", "??6${os_ty}QEAAAEAV01@H@Z", os_obj, 12345u64, 0, 0, 0) == .Return(os_obj)
+            assert (guest_read_u64(ctrl + 120u64) ?? 0u64) == 12345u64
+            assert (guest_read_u64(ctrl + 144u64) ?? 0u64) == 4u64
+            assert (guest_read_u32(imp + 8u64) ?? 0u32) == 3u32
+
+            // ios_base::Init ctor/dtor decrements counter and flushes cerr, clog, cout in order.
+            let cnt_va = page + 0x920u64
+            let pc_out = page + 0x928u64
+            let pc_err = page + 0x930u64
+            let pc_log = page + 0x938u64
+            let _ = guest_write_i32(cnt_va, -1)
+            let s_out = page + 0xA00u64
+            let s_err = page + 0xB00u64
+            let s_log = page + 0xC00u64
+            let sb_out = page + 0xD00u64
+            let sb_err = page + 0xD80u64
+            let sb_log = page + 0xE00u64
+            let _ = guest_write_u64(sb_out, vt)
+            let _ = guest_write_u64(sb_err, vt)
+            let _ = guest_write_u64(sb_log, vt)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${os_ty}QEAA@PEAV?$$basic_streambuf@DU?$$char_traits@D@std@@@1@_N@Z", s_out, sb_out, 0, 1, 0)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${os_ty}QEAA@PEAV?$$basic_streambuf@DU?$$char_traits@D@std@@@1@_N@Z", s_err, sb_err, 0, 1, 0)
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "??0${os_ty}QEAA@PEAV?$$basic_streambuf@DU?$$char_traits@D@std@@@1@_N@Z", s_log, sb_log, 0, 1, 0)
+            let _ = guest_write_u64(pc_out, s_out)
+            let _ = guest_write_u64(pc_err, s_err)
+            let _ = guest_write_u64(pc_log, s_log)
+            assert st.set_meta_data_override("msvcp140.dll", "?_Init_cnt@Init@ios_base@std@@0HA", cnt_va)
+            assert st.set_meta_data_override("msvcp140.dll", r"?_Ptr_cout@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", pc_out)
+            assert st.set_meta_data_override("msvcp140.dll", r"?_Ptr_cerr@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", pc_err)
+            assert st.set_meta_data_override("msvcp140.dll", r"?_Ptr_clog@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", pc_log)
+            ios_init_ctor_op(st, 140u8)
+            assert (guest_read_i32(cnt_va) ?? 0) == 1
+            ios_init_dtor_op(mut st, 140u8)
+            assert (guest_read_i32(cnt_va) ?? -1) == 0
+            assert (guest_read_u64(ctrl + 168u64) ?? 0u64) == 3u64
+            assert (guest_read_u64(ctrl + 176u64) ?? 0u64) == sb_err
+            assert (guest_read_u64(ctrl + 184u64) ?? 0u64) == sb_log
+            assert (guest_read_u64(ctrl + 192u64) ?? 0u64) == sb_out
+
+            // locinfo_gettnames populates "Sun" at +0 and L"Sun" at +352.
+            let tv = page + 0xE80u64
+            assert locinfo_gettnames(mut st, tv, 140u8) == tv
+            let snap = guest_read_u64(tv) ?? 0u64
+            assert snap != 0u64
+            assert read_guest_cstr_or(guest_read_u64(snap) ?? 0u64, "<err>") == "Sun"
+            let wsun = guest_read_u64(snap + 352u64) ?? 0u64
+            assert (guest_read_u16(wsun) ?? 0u16) == 0x53u16 && (guest_read_u16(wsun + 4u64) ?? 0u16) == 0x6Eu16
+
+            // set_locale_runtime_slots isolates versions and tracks sb_ctor/getloc/sb_dtor refs.
+            let c140 = page + 0xEA0u64
+            let cl140 = page + 0xEB0u64
+            let gl140 = page + 0xEB8u64
+            let c80 = page + 0xEC0u64
+            let gl80 = page + 0xEC8u64
+            st.set_locale_runtime_slots(140u8, c140, cl140, gl140, st.meta.vt_facet)
+            st.set_locale_runtime_slots(80u8, c80, c80, gl80, st.meta.vt_facet_legacy)
+            let g140 = locale_get_global_imp(mut st, 140u8)
+            let g80 = locale_get_global_imp(mut st, 80u8)
+            assert g140 != 0u64 && g80 != 0u64 && g140 != g80
+            let before140 = guest_read_u32(g140 + 8u64) ?? 0u32
+            let sb_iso = page + 0xF00u64
+            let loc_iso = page + 0xF80u64
+            assert sb_ctor(mut st, sb_iso, 0u8, 140u8) == sb_iso
+            let _ = call_reg_fn6(mut st, reg, "msvcp140.dll", "?getloc@${sb_ty}QEBA?AVlocale@2@XZ", sb_iso, loc_iso, 0, 0, 0)
+            assert (guest_read_u32(g140 + 8u64) ?? 0u32) == before140 + 2u32
+            locale_dtor(mut st, loc_iso, 140u8)
+            assert (guest_read_u32(g140 + 8u64) ?? 0u32) == before140 + 1u32
+            sb_dtor(mut st, sb_iso, 140u8)
+            assert (guest_read_u32(g140 + 8u64) ?? 0u32) == before140
+
+            // try_dispatch_msvcp_stateless4 handles setg and non-terminal facet decref.
+            let .Ok(.FnPtr(setg_tok)) = (try reg.resolve_name("msvcp140.dll", "?setg@${sb_ty}IEAAXPEAD00@Z")) else { assert false; return }
+            assert try_dispatch_msvcp_stateless4(setg_tok, sb, src, src, src + 1u64) == .Some(0u64)
+            assert sb_gptr(sb, 140u8) == src
+            assert try_dispatch_msvcp_stateless4(thunk_vtable_token(TVT_FACET_INCREF), imp, 0, 0, 0) == .Some(0u64)
+            assert try_dispatch_msvcp_stateless4(thunk_vtable_token(TVT_FACET_DECREF), imp, 0, 0, 0) == .Some(0u64)
+            let one_ref = page + 0xFA0u64
+            let _ = guest_write_u32(one_ref + 8u64, 1u32)
+            assert try_dispatch_msvcp_stateless4(thunk_vtable_token(TVT_FACET_DECREF), one_ref, 0, 0, 0) == .None
+            // Detach stack-backed fvec before cleanup.
+            let _ = guest_write_u64(imp + 16u64, 0u64)
+            let _ = guest_write_u64(imp + 24u64, 0u64)
+        }
+    }
+}
