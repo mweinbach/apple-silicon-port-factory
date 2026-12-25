@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive `PipelineStore` extensions: per-slot function-constant
+/// specialization caching (`specialize_*_pso`), optional `RecipeWriter` hooks
+/// (`set_recipe_writer`, `set_recipe_path`, `flush_pending_recipes`,
+/// `create_*_pso_recording`), and async-friendly mesh PSO prep
+/// (`prepare_mesh_pso`, `create_mesh_pso_cached`).
+namespace d3d12_pipeline
+
+// ---------------------------------------------------------------------------
+// Per-slot specialization cache cleanup & stats
+// ---------------------------------------------------------------------------
+
+priv fn drain_compute_spec_cache(
+    mut cache: Map<shader_types.Hash128, port_metal4.ComputePipeline>,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    if cache.len() == 0u64 {
+        return 0u64
+    }
+    let ks = cache.keys_view()
+    let owned: Vec<shader_types.Hash128> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() {
+        owned.push(ks[i])
+    }
+    let count: u64 = 0u64
+    for i in 0u64..owned.len() {
+        if cache.remove(owned[i]) is .Some(pso) {
+            port_metal4.release(pso.handle())
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn drain_render_spec_cache(
+    mut cache: Map<shader_types.Hash128, port_metal4.RenderPipeline>,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    if cache.len() == 0u64 {
+        return 0u64
+    }
+    let ks = cache.keys_view()
+    let owned: Vec<shader_types.Hash128> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() {
+        owned.push(ks[i])
+    }
+    let count: u64 = 0u64
+    for i in 0u64..owned.len() {
+        if cache.remove(owned[i]) is .Some(pso) {
+            port_metal4.release(pso.handle())
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Number of cached specialized PSO variants currently retained inside `s`.
+pub fn PipelineStore.spec_cache_count(s: PipelineStore) -> u64 { s.spec_pso_count }
+
+/// Number of specialization-cache hits served by `PipelineStore.specialize_*_pso`.
+pub fn PipelineStore.spec_cache_hits(s: PipelineStore) -> u64 { s.spec_pso_hits }
+
+// ---------------------------------------------------------------------------
+// Per-slot function-constant specialization (reusing compiled `MTLLibrary`s)
+// ---------------------------------------------------------------------------
+
+/// Return a **retained** `MTLComputePipelineState` for `id` specialized with
+/// `masks` (release via `port_metal4.release`). Returns the base pipeline
+/// when the shader declares no function constants or `masks` matches the base
+/// pipeline's specialization; otherwise caches the specialized variant in `id`'s
+/// slot keyed by `(base_key, masks)`.
+pub fn PipelineStore.specialize_compute_pso(
+    mut s: PipelineStore,
+    id: ComputePsoId,
+    masks: StageSpecMasks,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_compute_pso(id) {
+        fail .InvalidHandle { message: "invalid ComputePsoId" }
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.compute_psos[idx].key
+    let base_spec = s.compute_psos[idx].spec
+    let (base_pso, lib, entry, refl, opts): (
+        port_metal4.ComputePipeline,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.ComputePipelineOpts,
+    ) = match s.compute_psos[idx].value {
+        .Some(p) => (
+            p.pso,
+            p.library,
+            p.entry.clone(),
+            p.reflection.clone(),
+            s.compute_psos[idx].opts ?? compute_opts_from_pipeline(p),
+        )
+        .None => fail .InvalidHandle { message: "invalid ComputePsoId" }
+    }
+    if !stage_needs_specialization(refl) || masks == base_spec {
+        return base_pso.retain()
+    }
+    let skey = mix_spec_cache_key(base_key, SPEC_STAGE_COMPUTE, masks)
+    if s.compute_psos[idx].spec_cache.lookup(skey) is .Some(cached) {
+        s.spec_pso_hits += 1u64
+        return cached.retain()
+    }
+    if lib.is_null() {
+        fail .InvalidHandle { message: "compute pipeline has null MTLLibrary and cannot be specialized" }
+    }
+    let fd = specialize_function_descriptor(
+        lib, entry, refl, masks, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(fd.handle())
+    let compiled = try {
+        port_metal4.ComputePipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            fd, port_metal4.StaticLinkingDescriptor.null(), opts, "d3d12-cs-spec",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    s.compute_psos[idx].spec_cache.insert(skey, compiled.retain())
+    s.spec_pso_count += 1u64
+    compiled
+}
+
+/// Return a **retained** `MTLRenderPipelineState` for graphics PSO `id`
+/// specialized with `(vs_masks, ps_masks)` (release via `port_metal4.release`).
+pub fn PipelineStore.specialize_graphics_pso(
+    mut s: PipelineStore,
+    id: GraphicsPsoId,
+    vs_masks: StageSpecMasks,
+    ps_masks: StageSpecMasks,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_graphics_pso(id) {
+        fail .InvalidHandle { message: "invalid GraphicsPsoId" }
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.graphics_psos[idx].key
+    let base_vs_spec = s.graphics_psos[idx].vs_spec
+    let base_ps_spec = s.graphics_psos[idx].ps_spec
+    let (base_pso, vs_lib, vs_entry, vs_refl, ps_lib_opt, ps_entry_opt, ps_refl, il, opts, colors): (
+        port_metal4.RenderPipeline,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        InputLayout,
+        port_metal4.RenderPipelineOpts,
+        Vec<port_metal4.ColorAttachmentDesc>,
+    ) = match s.graphics_psos[idx].value {
+        .Some(p) => {
+            let (fb_opts, fb_colors) = render_opts_from_pipeline(p)
+            let eff_opts = s.graphics_psos[idx].opts ?? fb_opts
+            let eff_colors = match s.graphics_psos[idx].colors {
+                .Some(cs) => cs.clone()
+                .None => move fb_colors
+            }
+            (
+                p.pso, p.vs_library, p.vs_entry.clone(), p.vs_reflection.clone(),
+                p.ps_library, p.ps_entry.clone(), p.ps_reflection.clone(),
+                p.input_layout.clone(), eff_opts, eff_colors,
+            )
+        }
+        .None => fail .InvalidHandle { message: "invalid GraphicsPsoId" }
+    }
+    let needs_vs = stage_needs_specialization(vs_refl)
+    let needs_ps = stage_needs_specialization(ps_refl)
+    let eff_vs = if needs_vs { vs_masks } else { base_vs_spec }
+    let eff_ps = if needs_ps { ps_masks } else { base_ps_spec }
+    if (!needs_vs && !needs_ps) || (eff_vs == base_vs_spec && eff_ps == base_ps_spec) {
+        return base_pso.retain()
+    }
+    let k1 = mix_spec_cache_key(base_key, SPEC_STAGE_VERTEX, eff_vs)
+    let skey = mix_spec_cache_key(k1, SPEC_STAGE_FRAGMENT, eff_ps)
+    if s.graphics_psos[idx].spec_cache.lookup(skey) is .Some(cached) {
+        s.spec_pso_hits += 1u64
+        return cached.retain()
+    }
+    if vs_lib.is_null() {
+        fail .InvalidHandle { message: "graphics pipeline has null VS MTLLibrary and cannot be specialized" }
+    }
+    let vs_fd = specialize_function_descriptor(
+        vs_lib, vs_entry, vs_refl, eff_vs, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(vs_fd.handle())
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if ps_lib_opt is .Some(pl) && ps_entry_opt is .Some(pe) {
+        fs_fd = specialize_function_descriptor(
+            pl, pe, ps_refl, eff_ps, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let layouts_v3 = convert_layouts_v2_to_v3(il.layouts.view_of())
+    let compiled = try {
+        port_metal4.RenderPipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
+            il.attributes.view_of(), layouts_v3.view_of(), colors.view_of(),
+            opts, "d3d12-gfx-spec",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    s.graphics_psos[idx].spec_cache.insert(skey, compiled.retain())
+    s.spec_pso_count += 1u64
+    compiled
+}
+
+/// Return a **retained** `MTLRenderPipelineState` for mesh PSO `id` specialized
+/// with `(as_masks, ms_masks, ps_masks)` (release via `port_metal4.release`).
+pub fn PipelineStore.specialize_mesh_pso(
+    mut s: PipelineStore,
+    id: MeshPsoId,
+    as_masks: StageSpecMasks,
+    ms_masks: StageSpecMasks,
+    ps_masks: StageSpecMasks,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ensure_alive(s)?
+    if !s.contains_mesh_pso(id) {
+        fail .InvalidHandle { message: "invalid MeshPsoId" }
+    }
+    let idx = id.index.to_u64()
+    let base_key = s.mesh_psos[idx].key
+    let base_as = s.mesh_psos[idx].as_spec
+    let base_ms = s.mesh_psos[idx].ms_spec
+    let base_ps = s.mesh_psos[idx].ps_spec
+    let (base_pso, obj_lib, obj_entry, as_refl, mesh_lib, mesh_entry, ms_refl, ps_lib, ps_entry, ps_refl, opts, colors): (
+        port_metal4.RenderPipeline,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.Library,
+        str,
+        Option<shader_types.ShaderReflection>,
+        Option<port_metal4.Library>,
+        Option<str>,
+        Option<shader_types.ShaderReflection>,
+        port_metal4.MeshRenderPipelineOpts,
+        Vec<port_metal4.ColorAttachmentDesc>,
+    ) = match s.mesh_psos[idx].value {
+        .Some(p) => {
+            let (fb_opts, fb_colors) = mesh_opts_from_pipeline(p)
+            let eff_opts = match s.mesh_psos[idx].opts {
+                .Some(o) => o.clone()
+                .None => move fb_opts
+            }
+            let eff_colors = match s.mesh_psos[idx].colors {
+                .Some(cs) => cs.clone()
+                .None => move fb_colors
+            }
+            (
+                p.pso, p.object_library, p.object_entry.clone(), p.as_reflection.clone(),
+                p.mesh_library, p.mesh_entry.clone(), p.ms_reflection.clone(),
+                p.ps_library, p.ps_entry.clone(), p.ps_reflection.clone(),
+                eff_opts, eff_colors,
+            )
+        }
+        .None => fail .InvalidHandle { message: "invalid MeshPsoId" }
+    }
+    let needs_as = stage_needs_specialization(as_refl)
+    let needs_ms = stage_needs_specialization(ms_refl)
+    let needs_ps = stage_needs_specialization(ps_refl)
+    let eff_as = if needs_as { as_masks } else { base_as }
+    let eff_ms = if needs_ms { ms_masks } else { base_ms }
+    let eff_ps = if needs_ps { ps_masks } else { base_ps }
+    if (!needs_as && !needs_ms && !needs_ps)
+        || (eff_as == base_as && eff_ms == base_ms && eff_ps == base_ps)
+    {
+        return base_pso.retain()
+    }
+    let k1 = mix_spec_cache_key(base_key, SPEC_STAGE_AMPLIFICATION, eff_as)
+    let k2 = mix_spec_cache_key(k1, SPEC_STAGE_MESH, eff_ms)
+    let skey = mix_spec_cache_key(k2, SPEC_STAGE_FRAGMENT, eff_ps)
+    if s.mesh_psos[idx].spec_cache.lookup(skey) is .Some(cached) {
+        s.spec_pso_hits += 1u64
+        return cached.retain()
+    }
+    let mesh_fd = specialize_function_descriptor(
+        mesh_lib, mesh_entry, ms_refl, eff_ms, port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(mesh_fd.handle())
+    let obj_fd = port_metal4.FunctionDescriptor.null()
+    if obj_lib is .Some(ol) && obj_entry is .Some(oe) {
+        obj_fd = specialize_function_descriptor(
+            ol, oe, as_refl, eff_as, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+    }
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if ps_lib is .Some(pl) && ps_entry is .Some(pe) {
+        fs_fd = specialize_function_descriptor(
+            pl, pe, ps_refl, eff_ps, port_metal4.FunctionConstants.null(), "",
+        )?
+    }
+    defer {
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let compiled = try {
+        port_metal4.MeshRenderPipeline.new_v4(
+            s.compiler, [], port_metal4.PipelineSerializer.null(),
+            obj_fd, mesh_fd, fs_fd, port_metal4.MeshLinkingV4.none(),
+            colors.view_of(), opts, "d3d12-mesh-spec",
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    s.mesh_psos[idx].spec_cache.insert(skey, compiled.retain())
+    s.spec_pso_count += 1u64
+    compiled
+}
+
+// ---------------------------------------------------------------------------
+// Per-store `RecipeWriter` attachment, pending queue & recording entrypoints
+// ---------------------------------------------------------------------------
+
+priv fn enqueue_pending_recipe(mut s: PipelineStore, move rec_opt: Option<PendingRecipe>) {
+    let .Some(rec) = move rec_opt else { return }
+    if s.pending_recipe_keys.contains(rec.key) {
+        return
+    }
+    if s.recipe_writer is .Some(w) && w.has_seen(rec.key) {
+        return
+    }
+    let _ = s.pending_recipe_keys.insert(rec.key)
+    s.pending_recipes.push(move rec)
+}
+
+/// Attach or detach a caller-owned `RecipeWriter` on `s`.
+/// When attached, `create_*_pso` and `create_*_pso_cached` queue portable
+/// DXBC/DXIL recipes (without altering their `needs` row) for `flush_pending_recipes`,
+/// while `create_*_pso_recording` writes immediately. Closes any writer previously
+/// opened via `PipelineStore.set_recipe_path`.
+pub fn PipelineStore.set_recipe_writer(
+    mut s: PipelineStore,
+    writer: Option<metal_core.recipes.RecipeWriter>,
+) {
+    if s.owns_recipe_writer {
+        if s.recipe_writer is .Some(old) {
+            old.close()
+        }
+    }
+    s.recipe_writer = writer
+    s.owns_recipe_writer = false
+}
+
+/// Open and attach a store-owned `RecipeWriter` at `dir` (closed in `destroy`),
+/// or detach and close any existing owned writer when `dir` is `.None`/empty/`"0"`/`"off"`.
+pub fn PipelineStore.set_recipe_path(
+    mut s: PipelineStore,
+    dir: Option<str>,
+) needs { std.sys.Fs } fails { PipelineError } {
+    ensure_alive(s)?
+    let .Some(target) = normalize_opt_dir(dir) else {
+        s.set_recipe_writer(.None)
+        return
+    }
+    let opened = try { metal_core.recipes.RecipeWriter.open(target)? } catch {
+        e => fail err_from_core(e)
+    }
+    if s.owns_recipe_writer {
+        if s.recipe_writer is .Some(old) {
+            old.close()
+        }
+    }
+    s.recipe_writer = .Some(opened)
+    s.owns_recipe_writer = true
+}
+
+pub fn PipelineStore.recipe_writer(s: PipelineStore) -> Option<metal_core.recipes.RecipeWriter> {
+    s.recipe_writer
+}
+
+pub fn PipelineStore.record_recipe_path(s: PipelineStore) -> Option<str> {
+    let .Some(w) = s.recipe_writer else { return .None }
+    let d = w.dir()
+    if d.is_empty() { .None } else { .Some(d) }
+}
+
+pub fn PipelineStore.pending_recipe_count(s: PipelineStore) -> u64 {
+    s.pending_recipes.len()
+}
+
+/// Flush all recipes queued during `create_*_pso` into `s`'s attached
+/// `RecipeWriter`. Returns the number of newly appended records. On I/O error,
+/// retains unwritten recipes so a subsequent call can retry.
+pub fn PipelineStore.flush_pending_recipes(
+    mut s: PipelineStore,
+) -> u64 needs { std.sys.Fs } fails { PipelineError } {
+    let .Some(w) = s.recipe_writer else { return 0u64 }
+    if s.pending_recipes.is_empty() {
+        return 0u64
+    }
+    let written: u64 = 0u64
+    let queued = std.mem.replace(mut s.pending_recipes, [])
+    let i: u64 = 0u64
+    while i < queued.len() {
+        match (try write_pending_recipe(w, queued[i])) {
+            .Ok(appended) => {
+                let _ = s.pending_recipe_keys.remove(queued[i].key)
+                if appended { written += 1u64 }
+                i += 1u64
+            }
+            .Err(e) => {
+                let rem: Vec<PendingRecipe> = Vec.with_capacity(queued.len() - i)
+                for j in i..queued.len() {
+                    rem.push(queued[j].clone())
+                }
+                s.pending_recipes = move rem
+                fail e
+            }
+        }
+    }
+    written
+}
+
+priv fn effective_store_recipe_writer(
+    s: PipelineStore,
+) -> Option<metal_core.recipes.RecipeWriter> needs { port_guest_mem.GuestMemSys } {
+    if s.recipe_writer is .Some(w) {
+        return .Some(w)
+    }
+    recipe_writer()
+}
+
+/// Create or deduplicate a `ComputePipeline` and immediately flush its portable
+/// recipe to `s`'s attached `RecipeWriter` (falling back to the process-wide writer).
+pub fn PipelineStore.create_compute_pso_recording(
+    mut s: PipelineStore,
+    desc: ComputePipelineDesc,
+) -> ComputePsoId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let had_writer = s.recipe_writer.is_some()
+    let id = s.create_compute_pso(desc)?
+    if had_writer {
+        let _ = s.flush_pending_recipes()?
+    } else if effective_store_recipe_writer(s) is .Some(w) {
+        let _ = record_compute_recipe(w, desc)?
+    }
+    id
+}
+
+/// Create or deduplicate a `GraphicsPipeline` and immediately flush its portable
+/// recipe to `s`'s attached `RecipeWriter` (falling back to the process-wide writer).
+pub fn PipelineStore.create_graphics_pso_recording(
+    mut s: PipelineStore,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPsoId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let had_writer = s.recipe_writer.is_some()
+    let id = s.create_graphics_pso(desc)?
+    if had_writer {
+        let _ = s.flush_pending_recipes()?
+    } else if effective_store_recipe_writer(s) is .Some(w) {
+        let _ = record_graphics_recipe(w, desc)?
+    }
+    id
+}
+
+/// Create or deduplicate a `MeshPipeline` and immediately flush its portable
+/// recipe to `s`'s attached `RecipeWriter` (falling back to the process-wide writer).
+pub fn PipelineStore.create_mesh_pso_recording(
+    mut s: PipelineStore,
+    desc: MeshPipelineDesc,
+) -> MeshPsoId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let had_writer = s.recipe_writer.is_some()
+    let id = s.create_mesh_pso(desc)?
+    if had_writer {
+        let _ = s.flush_pending_recipes()?
+    } else if effective_store_recipe_writer(s) is .Some(w) {
+        let _ = record_mesh_recipe(w, desc)?
+    }
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Async-friendly mesh PSO prep & cached creation
+// ---------------------------------------------------------------------------
+
+/// Validate `desc` and probe `s`'s deduplication cache so callers can compile
+/// misses outside the `PipelineStore` lock (via `MeshPipeline.create_with_disk_cache`
+/// or `MeshPipeline.create_on_device`) and install the result with `adopt_mesh_pso`.
+pub fn PipelineStore.prepare_mesh_pso(
+    mut s: PipelineStore,
+    move desc: MeshPipelineDesc,
+) -> PreparedMeshPso fails { PipelineError } {
+    ensure_alive(s)?
+    desc.validate()?
+    let key = desc.cache_key()
+    if try_hit_mesh(mut s, key)? is .Some(id) {
+        return .Hit(id)
+    }
+    .CompileMesh { key, desc: move desc }
+}
+
+/// Create or deduplicate a `MeshPipeline`, routing misses through the attached
+/// `metal_core.pipeline.PipelineCache` when present.
+pub fn PipelineStore.create_mesh_pso_cached(
+    mut s: PipelineStore,
+    desc: MeshPipelineDesc,
+) -> (MeshPsoId, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    ensure_alive(s)?
+    let key = desc.cache_key()
+    if try_hit_mesh(mut s, key)? is .Some(id) {
+        return (id, .MemoryHit)
+    }
+    let ds_desc = resolve_mesh_depth_stencil(desc)?
+    let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
+    match s.cache {
+        .Some(c) => {
+            let (pso, outcome, opts, colors) = create_mesh_with_cache_and_opts(s.dev, c, .Some(dss), desc)?
+            let id = insert_mesh_pso_meta(
+                mut s, key, move pso, desc.as_spec, desc.ms_spec, desc.ps_spec, .Some(move opts), .Some(move colors),
+            )?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_mesh_recipe(desc))
+            }
+            (id, outcome)
+        }
+        .None => {
+            let nil = port_metal4.FunctionConstants.null()
+            let (pso, opts, colors) = create_mesh_v4_impl(
+                s.dev, s.compiler, [], port_metal4.PipelineSerializer.null(), .Some(dss), nil, nil, nil, desc,
+            )?
+            let id = insert_mesh_pso_meta(
+                mut s, key, move pso, desc.as_spec, desc.ms_spec, desc.ps_spec, .Some(move opts), .Some(move colors),
+            )?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_mesh_recipe(desc))
+            }
+            (id, .Compiled)
+        }
+    }
+}

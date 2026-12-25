@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Metal 4 function-constant specialization helpers (`pf_spec_flags`,
+/// `pf_spec_non_null`, `pf_spec_null`, and typed-buffer read/write masks),
+/// deterministic specialization cache-key mixing, and v4 archive-probe /
+/// compile helpers for specialized compute, graphics, and mesh pipelines.
+namespace d3d12_pipeline
+
+/// Canonical typed-buffer read specialization constant name (matches Rust `air_tbuf`).
+pub const TBUF_READ_MASK_FC_NAME: str = "__port_tbuf_read_mask"
+/// Canonical typed-buffer write specialization constant name (matches Rust `air_tbuf`).
+pub const TBUF_WRITE_MASK_FC_NAME: str = "__port_tbuf_write_mask"
+/// Canonical native DXIL specialization flags constant name (`MTLDataTypeUInt`).
+pub const PF_SPEC_FLAGS_FC_NAME: str = native_dxil.PF_SPEC_FLAGS_FC_NAME
+/// Canonical native DXIL proven non-null mask constant name (`MTLDataTypeULong`).
+pub const PF_SPEC_NON_NULL_FC_NAME: str = native_dxil.PF_SPEC_NON_NULL_FC_NAME
+/// Canonical native DXIL proven null mask constant name (`MTLDataTypeULong`).
+pub const PF_SPEC_NULL_FC_NAME: str = native_dxil.PF_SPEC_NULL_FC_NAME
+
+/// `MTLDataTypeLong` (84) and `MTLDataTypeULong` (85) from `MTLDataType.h`.
+pub const DATA_TYPE_LONG: u32 = 84u32
+pub const DATA_TYPE_ULONG: u32 = native_dxil.PF_SPEC_MASK_MTL_TYPE
+
+/// Stage discriminator tags used when mixing specialization masks into cache keys.
+pub const SPEC_STAGE_COMPUTE: u32 = 1u32
+pub const SPEC_STAGE_VERTEX: u32 = 2u32
+pub const SPEC_STAGE_FRAGMENT: u32 = 3u32
+pub const SPEC_STAGE_AMPLIFICATION: u32 = 4u32
+pub const SPEC_STAGE_MESH: u32 = 5u32
+
+/// Per-stage Metal function-constant specialization masks (40 B, `Copy`).
+/// All masks default to `0` (conservative / non-specialized when the shader
+/// declares no function constants).
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct StageSpecMasks {
+    /// Value bound to `pf_spec_flags` when declared (`MTLDataTypeUInt`).
+    pub flags: u32 = 0u32
+    /// Value bound to `__port_tbuf_read_mask` when declared.
+    pub tbuf_read_mask: u64 = 0u64
+    /// Value bound to `__port_tbuf_write_mask` when declared.
+    pub tbuf_write_mask: u64 = 0u64
+    /// Value bound to `pf_spec_non_null` when declared.
+    pub non_null_mask: u64 = 0u64
+    /// Value bound to `pf_spec_null` when declared.
+    pub null_mask: u64 = 0u64
+}
+
+pub fn StageSpecMasks.zero() -> StageSpecMasks {
+    StageSpecMasks {}
+}
+
+pub fn StageSpecMasks.with_flags(flags: u32) -> StageSpecMasks {
+    StageSpecMasks { flags }
+}
+
+pub fn StageSpecMasks.with_tbuf_masks(read_mask: u64, write_mask: u64) -> StageSpecMasks {
+    StageSpecMasks { tbuf_read_mask: read_mask, tbuf_write_mask: write_mask }
+}
+
+pub fn StageSpecMasks.is_zero(m: StageSpecMasks) -> bool {
+    m.flags == 0u32
+        && m.tbuf_read_mask == 0u64
+        && m.tbuf_write_mask == 0u64
+        && m.non_null_mask == 0u64
+        && m.null_mask == 0u64
+}
+
+pub fn StageSpecMasks.has_tbuf_masks(m: StageSpecMasks) -> bool {
+    m.tbuf_read_mask != 0u64 || m.tbuf_write_mask != 0u64
+}
+
+/// Return `true` iff `r` requires Metal function-constant specialization.
+pub fn reflection_needs_specialization(r: shader_types.ShaderReflection) -> bool {
+    r.needs_function_constants || !r.function_constants.is_empty()
+}
+
+/// Return `true` iff an optional stage reflection requires function-constant specialization.
+pub fn stage_needs_specialization(refl_opt: Option<shader_types.ShaderReflection>) -> bool {
+    match refl_opt {
+        .Some(r) => reflection_needs_specialization(r)
+        .None => false
+    }
+}
+
+/// Return `(has_read_mask, has_write_mask)` indicating whether `r` declares
+/// `TBUF_READ_MASK_FC_NAME` / `TBUF_WRITE_MASK_FC_NAME`.
+pub fn reflection_has_tbuf_masks(r: shader_types.ShaderReflection) -> (bool, bool) {
+    let has_r = false
+    let has_w = false
+    for i in 0u64..r.function_constants.len() {
+        let name = r.function_constants[i].name
+        if name == TBUF_READ_MASK_FC_NAME {
+            has_r = true
+        } else if name == TBUF_WRITE_MASK_FC_NAME {
+            has_w = true
+        }
+    }
+    (has_r, has_w)
+}
+
+/// Return `true` iff `r` declares the native `pf_spec_flags` constant.
+pub fn reflection_has_native_spec(r: shader_types.ShaderReflection) -> bool {
+    for i in 0u64..r.function_constants.len() {
+        if r.function_constants[i].name == PF_SPEC_FLAGS_FC_NAME {
+            return true
+        }
+    }
+    false
+}
+
+/// Fold typed-buffer `(read_mask, write_mask)` into `base_key` (returns `base_key`
+/// unchanged when both are `.None`).
+pub fn mix_tbuf_cache_key(
+    base_key: shader_types.Hash128,
+    read_mask: Option<u64>,
+    write_mask: Option<u64>,
+) -> shader_types.Hash128 {
+    let has_read = read_mask.is_some()
+    let has_write = write_mask.is_some()
+    if !has_read && !has_write {
+        return base_key
+    }
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/tbuf-fc-spec/v1")
+    k.hash128(base_key)
+    k.u32(if has_read { 1u32 } else { 0u32 })
+    k.u32(if has_write { 1u32 } else { 0u32 })
+    k.u64(read_mask ?? 0u64)
+    k.u64(write_mask ?? 0u64)
+    k.finish()
+}
+
+/// Fold non-zero `masks` for `stage_tag` into `base_key`. Returns `base_key`
+/// unchanged when `masks.is_zero()` so default/unspecialized keys are preserved.
+pub fn mix_spec_cache_key(
+    base_key: shader_types.Hash128,
+    stage_tag: u32,
+    masks: StageSpecMasks,
+) -> shader_types.Hash128 {
+    if masks.is_zero() {
+        return base_key
+    }
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/fc-spec/v1")
+    k.hash128(base_key)
+    k.u32(stage_tag)
+    k.u32(masks.flags)
+    k.u64(masks.tbuf_read_mask)
+    k.u64(masks.tbuf_write_mask)
+    k.u64(masks.non_null_mask)
+    k.u64(masks.null_mask)
+    k.finish()
+}
+
+/// Fold declared function-constant signatures into `base_key` when `refl_opt`
+/// requires specialization; returns `base_key` unchanged otherwise.
+pub fn mix_reflection_fc_key(
+    base_key: shader_types.Hash128,
+    stage_tag: u32,
+    refl_opt: Option<shader_types.ShaderReflection>,
+) -> shader_types.Hash128 {
+    let .Some(r) = refl_opt else { return base_key }
+    if !reflection_needs_specialization(r) {
+        return base_key
+    }
+    let k = shader_types.KeyHasher.new("d3d12-pipeline/fc-refl/v1")
+    k.hash128(base_key)
+    k.u32(stage_tag)
+    k.u32(if r.needs_function_constants { 1u32 } else { 0u32 })
+    k.u64(r.function_constants.len())
+    for i in 0u64..r.function_constants.len() {
+        k.str(r.function_constants[i].name)
+        k.u32(r.function_constants[i].ty)
+    }
+    k.finish()
+}
+
+/// Combine an explicit reflection override (e.g. from pre-lowered MSL/metallib)
+/// with a compiled stage's reflection (preferring the stage's own when present).
+priv fn merge_stage_reflection(
+    move stage_refl: Option<shader_types.ShaderReflection>,
+    override_refl: Option<shader_types.ShaderReflection>,
+) -> Option<shader_types.ShaderReflection> {
+    match move stage_refl {
+        .Some(r) => .Some(move r)
+        .None => override_refl.clone()
+    }
+}
+
+priv fn set_fc_u32_named(
+    fc: port_metal4.FunctionConstants,
+    name: str,
+    ty: u32,
+    value: u32,
+) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let buf: [u8; 4] = [
+        (value & 0xFFu32).to_u8(),
+        ((value >> 8u32) & 0xFFu32).to_u8(),
+        ((value >> 16u32) & 0xFFu32).to_u8(),
+        ((value >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    match (try fc.set_named(buf, ty, name)) {
+        .Ok(()) => {}
+        .Err(.InvalidArgument { .. }) => {
+            fail .Unsupported {
+                message: "function constant '$name' uses unsupported MTLDataType($ty) in port-metal4"
+            }
+        }
+        .Err(e) => fail err_from_metal(e)
+    }
+}
+
+priv fn set_fc_u64_named(
+    fc: port_metal4.FunctionConstants,
+    name: str,
+    ty: u32,
+    value: u64,
+) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if ty == port_metal4.DATA_TYPE_UINT || ty == port_metal4.DATA_TYPE_INT {
+        if value > std.u32.MAX.to_u64() {
+            fail .Unsupported {
+                message: "function constant '$name' (32-bit MTLDataType $ty) cannot represent 64-bit mask $value"
+            }
+        }
+        set_fc_u32_named(fc, name, ty, value.to_u32())?
+        return
+    }
+    let buf: [u8; 8] = [
+        (value & 0xFFu64).to_u8(),
+        ((value >> 8u64) & 0xFFu64).to_u8(),
+        ((value >> 16u64) & 0xFFu64).to_u8(),
+        ((value >> 24u64) & 0xFFu64).to_u8(),
+        ((value >> 32u64) & 0xFFu64).to_u8(),
+        ((value >> 40u64) & 0xFFu64).to_u8(),
+        ((value >> 48u64) & 0xFFu64).to_u8(),
+        ((value >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    match (try fc.set_named(buf, ty, name)) {
+        .Ok(()) => {}
+        .Err(.InvalidArgument { .. }) => {
+            if ty == DATA_TYPE_LONG || ty == DATA_TYPE_ULONG {
+                fail .Unsupported {
+                    message: "function constant '$name' requires 64-bit MTLDataType($ty), which port-metal4 aspf_mtl_data_type_min_bytes does not yet accept"
+                }
+            }
+            fail .Unsupported {
+                message: "function constant '$name' uses unsupported MTLDataType($ty) in port-metal4"
+            }
+        }
+        .Err(e) => fail err_from_metal(e)
+    }
+}
+
+priv fn set_fc_zero_named(
+    fc: port_metal4.FunctionConstants,
+    name: str,
+    ty: u32,
+) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let zeros: [u8; 64] = [0u8; 64]
+    match (try fc.set_named(zeros, ty, name)) {
+        .Ok(()) => {}
+        .Err(.InvalidArgument { .. }) => {
+            if ty == DATA_TYPE_LONG || ty == DATA_TYPE_ULONG {
+                fail .Unsupported {
+                    message: "function constant '$name' requires 64-bit MTLDataType($ty), which port-metal4 aspf_mtl_data_type_min_bytes does not yet accept"
+                }
+            }
+            fail .Unsupported {
+                message: "function constant '$name' uses unsupported MTLDataType($ty) in port-metal4"
+            }
+        }
+        .Err(e) => fail err_from_metal(e)
+    }
+}
+
+/// Build an owned `MTLFunctionConstantValues` for `refl` populated from `masks`
+/// (with zero defaults for any other declared function constants). Returns `.None`
+/// when `refl` does not require specialization. Caller releases the handle via
+/// `port_metal4.release(fc.handle())`.
+pub fn build_function_constants(
+    refl: shader_types.ShaderReflection,
+    masks: StageSpecMasks,
+) -> Option<port_metal4.FunctionConstants> needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if !reflection_needs_specialization(refl) {
+        return .None
+    }
+    let fc = try { port_metal4.FunctionConstants.new()? } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(fc.handle())
+    for i in 0u64..refl.function_constants.len() {
+        let c = refl.function_constants[i]
+        if c.name == TBUF_READ_MASK_FC_NAME {
+            set_fc_u64_named(fc, c.name, c.ty, masks.tbuf_read_mask)?
+        } else if c.name == TBUF_WRITE_MASK_FC_NAME {
+            set_fc_u64_named(fc, c.name, c.ty, masks.tbuf_write_mask)?
+        } else if c.name == PF_SPEC_FLAGS_FC_NAME {
+            if c.ty == DATA_TYPE_ULONG || c.ty == DATA_TYPE_LONG {
+                set_fc_u64_named(fc, c.name, c.ty, masks.flags.to_u64())?
+            } else {
+                set_fc_u32_named(fc, c.name, c.ty, masks.flags)?
+            }
+        } else if c.name == PF_SPEC_NON_NULL_FC_NAME {
+            set_fc_u64_named(fc, c.name, c.ty, masks.non_null_mask)?
+        } else if c.name == PF_SPEC_NULL_FC_NAME {
+            set_fc_u64_named(fc, c.name, c.ty, masks.null_mask)?
+        } else {
+            set_fc_zero_named(fc, c.name, c.ty)?
+        }
+    }
+    .Some(fc)
+}
+
+/// Build an `MTL4FunctionDescriptor` for `(lib, entry)`, specializing via
+/// `explicit_constants` (when non-null), else via `refl_opt` + `masks` when
+/// `refl_opt` declares function constants, else returning a plain library
+/// function descriptor. Caller releases via `port_metal4.release(fd.handle())`.
+pub fn specialize_function_descriptor(
+    lib: port_metal4.Library,
+    entry: str,
+    refl_opt: Option<shader_types.ShaderReflection>,
+    masks: StageSpecMasks,
+    explicit_constants: port_metal4.FunctionConstants,
+    specialized_name: str,
+) -> port_metal4.FunctionDescriptor needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    if !explicit_constants.is_null() {
+        return try {
+            port_metal4.FunctionDescriptor.specialized(lib, entry, specialized_name, explicit_constants)?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    if refl_opt is .Some(r) && reflection_needs_specialization(r) {
+        if build_function_constants(r, masks)? is .Some(fc) {
+            defer port_metal4.release(fc.handle())
+            return try {
+                port_metal4.FunctionDescriptor.specialized(lib, entry, specialized_name, fc)?
+            } catch {
+                e => fail err_from_metal(e)
+            }
+        }
+    }
+    if !specialized_name.is_empty() {
+        return try {
+            port_metal4.FunctionDescriptor.specialized(lib, entry, specialized_name, port_metal4.FunctionConstants.null())?
+        } catch {
+            e => fail err_from_metal(e)
+        }
+    }
+    try { port_metal4.FunctionDescriptor.library(lib, entry)? } catch {
+        e => fail err_from_metal(e)
+    }
+}
+
+priv fn convert_layouts_v2_to_v3(
+    layouts: [port_metal4.VertexLayoutDescV2],
+) -> Vec<port_metal4.VertexLayoutDescV3> {
+    let out: Vec<port_metal4.VertexLayoutDescV3> = Vec.with_capacity(layouts.len())
+    for i in 0u64..layouts.len() {
+        let l = layouts[i]
+        out.push(port_metal4.VertexLayoutDescV3.fixed(
+            l.buffer_index, l.stride.to_u64(), l.step_function, l.step_rate,
+        ))
+    }
+    out
+}
+
+priv fn release_archive_slice(archives: [port_metal4.Archive]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..archives.len() {
+        port_metal4.release(archives[i].handle())
+    }
+}
+
+/// Probe `archives` newest-first for a compute pipeline described by `fd` (no compilation).
+priv fn probe_compute_v4_archives(
+    archives: [port_metal4.Archive],
+    fd: port_metal4.FunctionDescriptor,
+    static_linking: port_metal4.StaticLinkingDescriptor,
+    opts: port_metal4.ComputePipelineOpts,
+    label: str,
+) -> Option<port_metal4.ComputePipeline> needs { port_metal4.Metal4Ffi } {
+    let ai = archives.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let arc = archives[ai]
+        if arc.is_null() { continue }
+        if (try port_metal4.ComputePipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [arc],
+            port_metal4.PipelineSerializer.null(),
+            fd,
+            static_linking,
+            opts,
+            label,
+        )) is .Ok(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Probe `archives` newest-first for a render pipeline described by `(vs_fd, fs_fd)`.
+priv fn probe_render_v4_archives(
+    archives: [port_metal4.Archive],
+    vs_fd: port_metal4.FunctionDescriptor,
+    fs_fd: port_metal4.FunctionDescriptor,
+    linking: port_metal4.StageLinkingV4,
+    attrs: [port_metal4.VertexAttrDesc],
+    layouts_v3: [port_metal4.VertexLayoutDescV3],
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.RenderPipelineOpts,
+    label: str,
+) -> Option<port_metal4.RenderPipeline> needs { port_metal4.Metal4Ffi } {
+    let ai = archives.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let arc = archives[ai]
+        if arc.is_null() { continue }
+        if (try port_metal4.RenderPipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [arc],
+            port_metal4.PipelineSerializer.null(),
+            vs_fd,
+            fs_fd,
+            linking,
+            attrs,
+            layouts_v3,
+            colors,
+            opts,
+            label,
+        )) is .Ok(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Probe `archives` newest-first for a mesh pipeline described by `(obj_fd, mesh_fd, fs_fd)`.
+priv fn probe_mesh_v4_archives(
+    archives: [port_metal4.Archive],
+    obj_fd: port_metal4.FunctionDescriptor,
+    mesh_fd: port_metal4.FunctionDescriptor,
+    fs_fd: port_metal4.FunctionDescriptor,
+    linking: port_metal4.MeshLinkingV4,
+    colors: [port_metal4.ColorAttachmentDesc],
+    opts: port_metal4.MeshRenderPipelineOpts,
+    label: str,
+) -> Option<port_metal4.RenderPipeline> needs { port_metal4.Metal4Ffi } {
+    let ai = archives.len()
+    while ai > 0u64 {
+        ai -= 1u64
+        let arc = archives[ai]
+        if arc.is_null() { continue }
+        if (try port_metal4.MeshRenderPipeline.new_v4(
+            port_metal4.Compiler.null(),
+            [arc],
+            port_metal4.PipelineSerializer.null(),
+            obj_fd,
+            mesh_fd,
+            fs_fd,
+            linking,
+            colors,
+            opts,
+            label,
+        )) is .Ok(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+/// Reconstruct `ComputePipelineOpts` for a `ComputePipeline` when exact slot
+/// creation options were not captured (e.g. adopted via `adopt_compute_pso`).
+priv fn compute_opts_from_pipeline(p: ComputePipeline) -> port_metal4.ComputePipelineOpts {
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    let tg = p.threadgroup_size
+    if tg[0] > 0u32 && tg[1] > 0u32 && tg[2] > 0u32 {
+        let total = tg[0] * tg[1] * tg[2]
+        opts.req_tg_x = tg[0]
+        opts.req_tg_y = tg[1]
+        opts.req_tg_z = tg[2]
+        opts.max_total_threads_per_tg = total
+        opts.tg_size_mult_exec_width = if (total % 32u32) == 0u32 { 1u32 } else { 0u32 }
+    }
+    opts
+}
+
+/// Reconstruct `RenderPipelineOpts` and color attachment descriptors for a
+/// `GraphicsPipeline` when exact slot options were not captured.
+priv fn render_opts_from_pipeline(
+    p: GraphicsPipeline,
+) -> (port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) {
+    let opts = port_metal4.RenderPipelineOpts {
+        topology_class: p.topology_class
+        sample_count: p.sample_count
+        alpha_to_coverage: if p.raster.alpha_to_coverage {
+            port_metal4.ALPHA_TO_COVERAGE_ENABLED
+        } else {
+            port_metal4.ALPHA_TO_COVERAGE_DISABLED
+        }
+        alpha_to_one: port_metal4.ALPHA_TO_ONE_DISABLED
+        rasterization_enabled: if p.rasterization_enabled { 1u32 } else { 0u32 }
+        max_vertex_amp: 1u32
+        color_mapping_state: port_metal4.COLOR_MAPPING_IDENTITY
+        support_icb: port_metal4.ICB_SUPPORT_DISABLED
+        support_vs_binary_link: 0u32
+        support_fs_binary_link: 0u32
+    }
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(p.rtv_formats.len())
+    for i in 0u64..p.rtv_formats.len() {
+        let dxgi = p.rtv_formats[i]
+        let mtl_fmt = if dxgi == 0u32 {
+            port_metal4.PIXEL_FORMAT_INVALID
+        } else {
+            d3d12_types.format_info(dxgi).mtl
+        }
+        colors.push(p.blend.attachments[i].to_color_attachment(mtl_fmt, true))
+    }
+    (opts, colors)
+}
+
+/// Reconstruct `MeshRenderPipelineOpts` and color attachments for a `MeshPipeline`
+/// when exact slot options were not captured.
+priv fn mesh_opts_from_pipeline(
+    p: MeshPipeline,
+) -> (port_metal4.MeshRenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) {
+    let opts = port_metal4.MeshRenderPipelineOpts.defaults()
+    opts.raster_sample_count = p.sample_count
+    opts.rasterization_enabled = if p.rasterization_enabled { 1u32 } else { 0u32 }
+    opts.alpha_to_coverage = if p.blend.alpha_to_coverage {
+        port_metal4.ALPHA_TO_COVERAGE_ENABLED
+    } else {
+        port_metal4.ALPHA_TO_COVERAGE_DISABLED
+    }
+    opts.payload_memory_length = p.payload_memory_length
+    opts.req_mesh_tg_x = p.mesh_threads[0]
+    opts.req_mesh_tg_y = p.mesh_threads[1]
+    opts.req_mesh_tg_z = p.mesh_threads[2]
+    if p.has_amplification {
+        opts.req_object_tg_x = p.object_threads[0]
+        opts.req_object_tg_y = p.object_threads[1]
+        opts.req_object_tg_z = p.object_threads[2]
+    }
+    let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(p.rtv_formats.len())
+    for i in 0u64..p.rtv_formats.len() {
+        let dxgi = p.rtv_formats[i]
+        let mtl_fmt = if dxgi == 0u32 {
+            port_metal4.PIXEL_FORMAT_INVALID
+        } else {
+            d3d12_types.format_info(dxgi).mtl
+        }
+        colors.push(p.blend.attachments[i].to_color_attachment(mtl_fmt, true))
+    }
+    (opts, colors)
+}

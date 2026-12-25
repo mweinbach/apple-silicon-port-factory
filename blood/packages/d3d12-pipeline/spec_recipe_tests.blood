@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live Metal 4 tests for G0-5 (function-constant specialization &
+/// typed-buffer DXIL lowering), G0-8 (`records.p2m` `RecipeWriter` recording),
+/// and G1-5 (async-friendly mesh PSO prep and cached creation).
+namespace d3d12_pipeline
+
+priv fn make_fc_refl(
+    stage: shader_types.ShaderStage,
+    fn_name: str,
+    needs_fc: bool,
+    fcs: Vec<shader_types.FunctionConstant>,
+) -> shader_types.ShaderReflection {
+    shader_types.ShaderReflection {
+        stage
+        function_name: fn_name.clone()
+        resources: []
+        needs_function_constants: needs_fc
+        function_constants: fcs.clone()
+        info: .None
+        json: ""
+    }
+}
+
+priv fn dispatch_compute_u32_readback(
+    dev: port_metal4.Device,
+    pso: port_metal4.ComputePipeline,
+) -> u32 needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let q = try { port_metal4.CommandQueue.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(q.handle())
+    let alloc = try { port_metal4.CommandAllocator.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(cb.handle())
+    let buf = try { port_metal4.Buffer.new(dev, 16u64, port_metal4.RESOURCE_STORAGE_SHARED, "fc-out")? } catch {
+        e => fail err_from_metal(e)
+    }
+    defer port_metal4.release(buf.handle())
+    let zero: [u8; 4] = [0u8; 4]
+    try { buf.write(0u64, zero)? } catch { e => fail err_from_metal(e) }
+    let rset = try { port_metal4.ResidencySet.new(dev, 4u32, "fc-rset")? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(rset.handle())
+    rset.add(buf.handle())
+    rset.commit()
+    q.add_residency(rset)
+    let at = try { port_metal4.ArgumentTable.new(dev, 4u32, 0u32, 0u32, true)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(at.handle())
+    at.set_address(buf.gpu_address(), 0u32)
+    cb.begin(alloc)
+    let enc = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(enc.handle())
+    enc.set_pso(pso)
+    enc.set_arg_table(at)
+    enc.dispatch_threadgroups(1u32, 1u32, 1u32, 1u32, 1u32, 1u32)
+    enc.end()
+    cb.end()
+    try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+    let out: [u8; 4] = [0u8; 4]
+    try { buf.read(0u64, mut out)? } catch { e => fail err_from_metal(e) }
+    out[0].to_u32() | (out[1].to_u32() << 8u32) | (out[2].to_u32() << 16u32) | (out[3].to_u32() << 24u32)
+}
+
+test "spec mask helpers and cache keys preserve defaults and separate non-zero masks" {
+    let base = shader_types.hash128(b"base-pso")
+    assert StageSpecMasks.zero().is_zero()
+    assert !StageSpecMasks.with_flags(1u32).is_zero()
+    assert !StageSpecMasks.with_flags(1u32).has_tbuf_masks()
+    assert StageSpecMasks.with_tbuf_masks(2u64, 0u64).has_tbuf_masks()
+
+    // Zero masks and absent flags preserve the exact base key.
+    assert mix_spec_cache_key(base, SPEC_STAGE_COMPUTE, StageSpecMasks.zero()) == base
+    assert mix_tbuf_cache_key(base, .None, .None) == base
+
+    // Non-zero masks and distinct stages produce distinct keys.
+    let k1 = mix_spec_cache_key(base, SPEC_STAGE_COMPUTE, StageSpecMasks.with_flags(1u32))
+    let k2 = mix_spec_cache_key(base, SPEC_STAGE_COMPUTE, StageSpecMasks.with_flags(2u32))
+    let kv = mix_spec_cache_key(base, SPEC_STAGE_VERTEX, StageSpecMasks.with_flags(1u32))
+    assert k1 != base && k2 != base && k1 != k2 && k1 != kv
+
+    let kt1 = mix_tbuf_cache_key(base, .Some(1u64), .None)
+    let kt2 = mix_tbuf_cache_key(base, .Some(3u64), .None)
+    assert kt1 != base && kt1 != kt2
+
+    let r_empty = make_fc_refl(.Compute, "cs", false, [])
+    assert !reflection_needs_specialization(r_empty)
+    assert !reflection_has_native_spec(r_empty)
+    assert reflection_has_tbuf_masks(r_empty) == (false, false)
+    assert mix_reflection_fc_key(base, SPEC_STAGE_COMPUTE, .Some(r_empty)) == base
+
+    let r_tbuf = make_fc_refl(.Compute, "cs", true, [
+        shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+        shader_types.FunctionConstant { name: TBUF_READ_MASK_FC_NAME, ty: DATA_TYPE_ULONG }
+        shader_types.FunctionConstant { name: TBUF_WRITE_MASK_FC_NAME, ty: DATA_TYPE_ULONG }
+    ])
+    assert reflection_needs_specialization(r_tbuf)
+    assert reflection_has_native_spec(r_tbuf)
+    assert reflection_has_tbuf_masks(r_tbuf) == (true, true)
+    assert mix_reflection_fc_key(base, SPEC_STAGE_COMPUTE, .Some(r_tbuf)) != base
+
+    let d0 = ComputePipelineDesc { shader: .Msl { source: "k", entry: "k" } }
+    let d1 = ComputePipelineDesc { shader: .Msl { source: "k", entry: "k" }, spec: StageSpecMasks.with_flags(4u32) }
+    assert d0.cache_key() != d1.cache_key()
+
+    let c_off = ComputePipelineDesc { shader: .Dxil { bytes: [1u8, 2u8] } }
+    let c_on = ComputePipelineDesc {
+        shader: .Dxil { bytes: [1u8, 2u8] }
+        compile_opts: ShaderCompileOptions { function_constants: true }
+    }
+    assert c_off.cache_key() != c_on.cache_key()
+}
+
+test "live function constant specialization and caching across compute graphics mesh and dxil" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+        let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(comp.handle())
+
+        // 1. MSL compute shader using `pf_spec_flags` + `__port_tbuf_read_mask` (uint).
+        let csrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nconstant uint __port_tbuf_read_mask [[function_constant(1)]];\nconstant uint kOther [[function_constant(2)]];\nkernel void fc_cs(device uint *out [[buffer(0)]]) { out[0] = pf_spec_flags * 100u + __port_tbuf_read_mask + kOther; }\n"
+        let crefl = make_fc_refl(.Compute, "fc_cs", true, [
+            shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+            shader_types.FunctionConstant { name: TBUF_READ_MASK_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+            shader_types.FunctionConstant { name: "kOther", ty: port_metal4.DATA_TYPE_UINT }
+        ])
+
+        let store = PipelineStore.new(dev)?
+        defer store.destroy()
+        let base_desc = ComputePipelineDesc {
+            shader: .Msl { source: csrc.clone(), entry: "fc_cs" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            reflection: .Some(crefl.clone())
+            label: "fc-cs-base"
+        }
+        let cid = store.create_compute_pso(base_desc)?
+        let base_h = store.specialize_compute_pso(cid, StageSpecMasks.zero())?
+        defer port_metal4.release(base_h.handle())
+        assert store.spec_cache_count() == 0u64
+        assert dispatch_compute_u32_readback(dev, base_h)? == 0u32
+
+        let m_a = StageSpecMasks { flags: 3u32, tbuf_read_mask: 7u64 }
+        let p_a1 = store.specialize_compute_pso(cid, m_a)?
+        defer port_metal4.release(p_a1.handle())
+        assert store.spec_cache_count() == 1u64
+        assert store.spec_cache_hits() == 0u64
+        assert dispatch_compute_u32_readback(dev, p_a1)? == 307u32
+
+        let p_a2 = store.specialize_compute_pso(cid, m_a)?
+        defer port_metal4.release(p_a2.handle())
+        assert store.spec_cache_count() == 1u64
+        assert store.spec_cache_hits() == 1u64
+
+        let m_b = StageSpecMasks { flags: 5u32, tbuf_read_mask: 11u64 }
+        let p_b = store.specialize_compute_pso(cid, m_b)?
+        defer port_metal4.release(p_b.handle())
+        assert store.spec_cache_count() == 2u64
+        assert dispatch_compute_u32_readback(dev, p_b)? == 511u32
+
+        // Distinct masks on `ComputePipelineDesc.spec` produce distinct store IDs & dedup cleanly.
+        let id_m1 = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Msl { source: csrc.clone(), entry: "fc_cs" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            reflection: .Some(crefl.clone())
+            spec: m_a
+        })?
+        let id_m2 = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Msl { source: csrc.clone(), entry: "fc_cs" }
+            threadgroup_size: .Some([1u32, 1u32, 1u32])
+            reflection: .Some(crefl.clone())
+            spec: m_a
+        })?
+        assert id_m1 != cid && id_m1 == id_m2
+        assert store.release_compute_pso(cid)
+        assert store.spec_cache_count() == 0u64
+
+        // Explicit `ComputePipeline.create_with_constants`.
+        let fc = try { port_metal4.FunctionConstants.new()? } catch { e => fail err_from_metal(e) }
+        defer port_metal4.release(fc.handle())
+        try { fc.set_u32(0u32, 9u32)? } catch { e => fail err_from_metal(e) }
+        try { fc.set_u32(1u32, 2u32)? } catch { e => fail err_from_metal(e) }
+        try { fc.set_u32(2u32, 1u32)? } catch { e => fail err_from_metal(e) }
+        let cp_c = ComputePipeline.create_with_constants(
+            dev, comp, fc, "",
+            ComputePipelineDesc {
+                shader: .Msl { source: csrc, entry: "fc_cs" }
+                threadgroup_size: .Some([1u32, 1u32, 1u32])
+            },
+        )?
+        defer cp_c.close()
+        assert dispatch_compute_u32_readback(dev, cp_c.pso)? == 903u32
+
+        // 2. 64-bit ULong mask constant fails honestly if port-metal4 lacks MTLDataTypeULong.
+        let r_u64 = make_fc_refl(.Compute, "cs", true, [
+            shader_types.FunctionConstant { name: TBUF_READ_MASK_FC_NAME, ty: DATA_TYPE_ULONG }
+        ])
+        match (try build_function_constants(r_u64, StageSpecMasks.with_tbuf_masks(1u64, 0u64))) {
+            .Ok(.Some(h)) => port_metal4.release(h.handle())
+            .Ok(.None) => assert false
+            .Err(e) => assert e is .Unsupported { .. }
+        }
+
+        // 3. Graphics pipeline specialization (`vs_spec` / `ps_spec` + `specialize_graphics_pso`).
+        let gsrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nvertex float4 fc_vs(uint vid [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 fc_fs() { return float4(float(pf_spec_flags), 0, 0, 1); }\n"
+        let fs_refl = make_fc_refl(.Fragment, "fc_fs", true, [
+            shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+        ])
+        let gid = store.create_graphics_pso(GraphicsPipelineDesc {
+            vs: .Msl { source: gsrc.clone(), entry: "fc_vs" }
+            ps: .Some(.Msl { source: gsrc.clone(), entry: "fc_fs" })
+            ps_reflection: .Some(fs_refl)
+            rtv_formats: [28u32]
+            label: "fc-gfx"
+        })?
+        let g_spec1 = store.specialize_graphics_pso(gid, StageSpecMasks.zero(), StageSpecMasks.with_flags(1u32))?
+        defer port_metal4.release(g_spec1.handle())
+        let g_spec2 = store.specialize_graphics_pso(gid, StageSpecMasks.zero(), StageSpecMasks.with_flags(1u32))?
+        defer port_metal4.release(g_spec2.handle())
+        assert store.spec_cache_hits() >= 2u64
+        let gp_c = GraphicsPipeline.create_with_constants(
+            dev, comp, .None, port_metal4.FunctionConstants.null(), fc,
+            GraphicsPipelineDesc {
+                vs: .Msl { source: gsrc.clone(), entry: "fc_vs" }
+                ps: .Some(.Msl { source: gsrc, entry: "fc_fs" })
+                rtv_formats: [28u32]
+            },
+        )?
+        gp_c.close()
+
+        // 4. Mesh pipeline specialization via `ms_reflection` + `create_with_constants`.
+        let msrc = "#include <metal_stdlib>\nusing namespace metal;\nconstant uint pf_spec_flags [[function_constant(0)]];\nstruct VOut { float4 pos [[position]]; };\nusing Tri = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void fc_ms(Tri out_m, uint tid [[thread_position_in_threadgroup]]) {\n    if (tid == 0) { out_m.set_primitive_count(pf_spec_flags == 0u ? 1u : 1u); VOut v; v.pos = float4(0,0,0,1); out_m.set_vertex(0, v); out_m.set_vertex(1, v); out_m.set_vertex(2, v); out_m.set_index(0, 0); out_m.set_index(1, 1); out_m.set_index(2, 2); }\n}\nfragment float4 fc_mps() { return float4(float(pf_spec_flags), 1, 0, 1); }\n"
+        let ms_refl = make_fc_refl(.Mesh, "fc_ms", true, [
+            shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+        ])
+        let mps_refl = make_fc_refl(.Fragment, "fc_mps", true, [
+            shader_types.FunctionConstant { name: PF_SPEC_FLAGS_FC_NAME, ty: port_metal4.DATA_TYPE_UINT }
+        ])
+        let mid = store.create_mesh_pso(MeshPipelineDesc {
+            mesh: .Msl { source: msrc.clone(), entry: "fc_ms" }
+            pixel: .Some(.Msl { source: msrc.clone(), entry: "fc_mps" })
+            mesh_threads: [1u32, 1u32, 1u32]
+            rtv_formats: [28u32]
+            ms_reflection: .Some(ms_refl)
+            ps_reflection: .Some(mps_refl)
+            label: "fc-mesh"
+        })?
+        let m_sp = store.specialize_mesh_pso(
+            mid, StageSpecMasks.zero(), StageSpecMasks.with_flags(2u32), StageSpecMasks.with_flags(2u32),
+        )?
+        defer port_metal4.release(m_sp.handle())
+        let mp_c = MeshPipeline.create_with_constants(
+            dev, comp, .None, port_metal4.FunctionConstants.null(), fc, fc,
+            MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "fc_ms" }
+                pixel: .Some(.Msl { source: msrc, entry: "fc_mps" })
+                mesh_threads: [1u32, 1u32, 1u32]
+                rtv_formats: [28u32]
+            },
+        )?
+        mp_c.close()
+
+        // 5. Real typed-buffer DXIL fixture (`typed_float.dxil`) with `function_constants: true`.
+        let tbuf_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/typed_float.dxil")?
+        let tbuf_pso = ComputePipeline.create(dev, comp, ComputePipelineDesc {
+            shader: .Dxil { bytes: tbuf_bytes.clone() }
+            compile_opts: ShaderCompileOptions { function_constants: true }
+            spec: StageSpecMasks.with_flags(1u32)
+            label: "typed-float-fc"
+        })?
+        defer tbuf_pso.close()
+        let .Some(trefl) = tbuf_pso.reflection else { assert false; return }
+        assert trefl.needs_function_constants
+        assert reflection_has_native_spec(trefl)
+        assert native_dxil.allows_native_function_constants(trefl)
+
+        // Same typed-buffer DXIL through `PipelineCache` (`create_with_cache` + `create_with_disk_cache`).
+        let mem_cfg = pso_manifest.PipelineCacheConfig {
+            dir: .None
+            max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+            flush_on_drop: false
+        }
+        let mcache = try { metal_core.pipeline.PipelineCache.open(dev, mem_cfg)? } catch {
+            e => fail err_from_core(e)
+        }
+        defer metal_core.pipeline.PipelineCache.close(move mcache)
+        let (tbuf_cached, tout) = ComputePipeline.create_with_cache(dev, mcache, ComputePipelineDesc {
+            shader: .Dxil { bytes: tbuf_bytes.clone() }
+            compile_opts: ShaderCompileOptions { function_constants: true }
+            spec: StageSpecMasks.with_flags(2u32)
+            label: "typed-float-fc-cached"
+        })?
+        assert tout == .Compiled
+        tbuf_cached.close()
+
+        let msc = std.sync.Shared.new_mutex(StageCache.new())
+        defer {
+            std.sync.Shared.with_mutex(msc) { mut c => c.close() }
+            std.sync.Shared.release_mutex(move msc)
+        }
+        let (tbuf_dc1, _) = ComputePipeline.create_with_disk_cache(dev, mcache, msc, ComputePipelineDesc {
+            shader: .Dxil { bytes: tbuf_bytes.clone() }
+            compile_opts: ShaderCompileOptions { function_constants: true }
+            spec: StageSpecMasks.with_flags(3u32)
+        })?
+        tbuf_dc1.close()
+        let (tbuf_dc2, dstats) = ComputePipeline.create_with_disk_cache(dev, mcache, msc, ComputePipelineDesc {
+            shader: .Dxil { bytes: tbuf_bytes }
+            compile_opts: ShaderCompileOptions { function_constants: true }
+            spec: StageSpecMasks.with_flags(4u32)
+        })?
+        assert dstats.stage_hits == 1u32
+        tbuf_dc2.close()
+    }
+}
+
+test "recipe writer records p2m round trip and async mesh prep" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = open_metal_device()?
+        defer port_metal4.release(dev.handle())
+        if !dev.supports_metal4() { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("d3d12_pipe_rec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rec_dir = std.path.join(tmp.path(), "manifest")
+        let pso_dir = std.path.join(tmp.path(), "pso_cache")
+
+        // Verify global unset fast path and `set_recipe_path` / `record_recipe_path`.
+        set_recipe_writer(.None)
+        defer set_recipe_writer(.None)
+        assert !recipe_writer_is_configured()
+        assert record_recipe_path().is_none()
+
+        set_recipe_path(.Some(rec_dir.clone()))?
+        assert recipe_writer_is_configured()
+        assert record_recipe_path() == .Some(rec_dir.clone())
+
+        let cs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs_rs = sample_dxil_dispatch_root()
+        let vs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        let ps_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ms_bytes = read_dxil_fixture("../crates/d3d12-metal/tests/fixtures/mesh_direct.ms.dxil")?
+        let mps_bytes = read_dxil_fixture("../crates/d3d12-metal/tests/fixtures/mesh.ps.dxil")?
+
+        let cfg = pso_manifest.PipelineCacheConfig {
+            dir: .Some(pso_dir)
+            max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+            flush_on_drop: false
+        }
+        let cache = try { metal_core.pipeline.PipelineCache.open(dev, cfg)? } catch {
+            e => fail err_from_core(e)
+        }
+        let sc = std.sync.Shared.new_mutex(StageCache.new())
+        defer {
+            std.sync.Shared.with_mutex(sc) { mut c => c.close() }
+            std.sync.Shared.release_mutex(move sc)
+            metal_core.pipeline.PipelineCache.close(move cache)
+        }
+
+        // Compute `create_with_disk_cache` writes a portable Compute record + blobs.
+        let cs_desc = ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            root_signature: .Some(cs_rs.clone())
+            pin_threadgroup_size: true
+            label: "rec-cs"
+        }
+        let (cp, _) = ComputePipeline.create_with_disk_cache(dev, cache, sc, cs_desc)?
+        cp.close()
+
+        // Duplicate call deduplicates cleanly (no second record appended).
+        let (cp2, _) = ComputePipeline.create_with_disk_cache(dev, cache, sc, ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes.clone() }
+            root_signature: .Some(cs_rs.clone())
+            pin_threadgroup_size: true
+        })?
+        cp2.close()
+
+        // Non-portable MSL input is skipped (returns None from build_compute_recipe).
+        assert build_compute_recipe(ComputePipelineDesc {
+            shader: .Msl { source: "kernel void k() {}", entry: "k" }
+        }).is_none()
+
+        // Store-attached `RecipeWriter` queues on `create_*_pso` and flushes via `flush_pending_recipes`.
+        let store_dir = std.path.join(tmp.path(), "store_manifest")
+        let store = PipelineStore.new(dev)?
+        defer store.destroy()
+        store.set_recipe_path(.Some(store_dir.clone()))?
+        assert store.record_recipe_path() == .Some(store_dir.clone())
+
+        let _ = store.create_compute_pso(ComputePipelineDesc {
+            shader: .Dxil { bytes: cs_bytes }
+            root_signature: .Some(cs_rs)
+        })?
+        assert store.pending_recipe_count() == 1u64
+        assert store.flush_pending_recipes()? == 1u64
+        assert store.pending_recipe_count() == 0u64
+
+        // Graphics recording helper writes a portable Graphics record.
+        let .Some(sw) = store.recipe_writer() else { assert false; return }
+        let g_desc = GraphicsPipelineDesc {
+            vs: .Dxil { bytes: vs_bytes }
+            ps: .Some(.Dxil { bytes: ps_bytes })
+            input_elements: sample_dxil_graphics_elements()
+            rtv_formats: [28u32]
+            sample_count: 1u32
+        }
+        assert record_graphics_recipe(sw, g_desc)?
+        assert !record_graphics_recipe(sw, GraphicsPipelineDesc {
+            vs: .Dxil { bytes: read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")? }
+            ps: .Some(.Dxil { bytes: read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")? })
+            input_elements: sample_dxil_graphics_elements()
+            rtv_formats: [28u32]
+            sample_count: 1u32
+        })?
+
+        // Async-friendly mesh PSO prep (`prepare_mesh_pso` -> `create_with_disk_cache` -> `adopt_mesh_pso`).
+        let bad_mesh = MeshPipelineDesc {
+            mesh: .Msl { source: "", entry: "ms" }
+        }
+        assert (try store.prepare_mesh_pso(move bad_mesh)) is .Err(.InvalidArgument { .. })
+
+        let m_desc = MeshPipelineDesc {
+            mesh: .Dxil { bytes: ms_bytes.clone() }
+            pixel: .Some(.Dxil { bytes: mps_bytes.clone() })
+            rtv_formats: [28u32]
+            label: "prep-mesh"
+        }
+        let prep1 = store.prepare_mesh_pso(move m_desc)?
+        let (mkey, mdesc_out): (shader_types.Hash128, MeshPipelineDesc) = match move prep1 {
+            .CompileMesh { key, desc } => (key, move desc)
+            .Hit(_) => { assert false; return }
+        }
+        let (mp, mstats) = MeshPipeline.create_with_disk_cache(dev, cache, sc, .None, mdesc_out)?
+        assert mstats.stage_misses == 2u32
+        let mid = store.adopt_mesh_pso(mkey, move mp)?
+        assert store.contains_mesh_pso(mid)
+
+        // Second `prepare_mesh_pso` hits the store without compiling.
+        let m_desc2 = MeshPipelineDesc {
+            mesh: .Dxil { bytes: ms_bytes.clone() }
+            pixel: .Some(.Dxil { bytes: mps_bytes.clone() })
+            rtv_formats: [28u32]
+        }
+        match store.prepare_mesh_pso(move m_desc2)? {
+            .Hit(hit_id) => assert hit_id == mid
+            .CompileMesh { .. } => assert false
+        }
+
+        // `MeshPipeline.create_on_device` works standalone.
+        let mp_dev = MeshPipeline.create_on_device(dev, MeshPipelineDesc {
+            mesh: .Dxil { bytes: ms_bytes }
+            pixel: .Some(.Dxil { bytes: mps_bytes })
+            rtv_formats: [28u32]
+        })?
+        mp_dev.close()
+
+        // Verify `records.p2m` round-trip and blob integrity for global writer (1 compute + 1 mesh).
+        let raw_g = std.sys.Fs.read(std.path.join(rec_dir, pso_manifest.RECORDS_FILE))?
+        let man_g = pso_manifest.PortablePsoManifest.from_bytes(rec_dir, raw_g.view_of())
+        assert man_g.clean_tail
+        assert man_g.entries.len() == 2u64
+        let sum_g = man_g.inspect { h =>
+            if h.is_zero() {
+                .Present { len: 0u64 }
+            } else {
+                match (try std.sys.Fs.read(pso_manifest.blob_path(rec_dir, h))) {
+                    .Ok(b) => if shader_types.hash128(b.view_of()) == h { .Present { len: b.len() } } else { .Corrupt }
+                    .Err(_) => .Missing
+                }
+            }
+        }
+        assert sum_g.compute == 1u64 && sum_g.mesh == 1u64
+        assert sum_g.missing_blobs == 0u64 && sum_g.corrupt_blobs == 0u64
+
+        // Verify `store_dir/records.p2m` (1 compute + 1 graphics).
+        let raw_s = std.sys.Fs.read(std.path.join(store_dir, pso_manifest.RECORDS_FILE))?
+        let man_s = pso_manifest.PortablePsoManifest.from_bytes(store_dir, raw_s.view_of())
+        assert man_s.clean_tail
+        assert man_s.entries.len() == 2u64
+    }
+}

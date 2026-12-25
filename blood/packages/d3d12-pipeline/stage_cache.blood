@@ -550,6 +550,7 @@ priv fn clone_compiled_stage_retained(s: CompiledStage) -> CompiledStage needs {
         reflection: s.reflection.clone()
         dxbc_translation: s.dxbc_translation.clone()
         dxbc_decl_threadgroup: s.dxbc_decl_threadgroup
+        dxil_numthreads: s.dxil_numthreads
     }
 }
 
@@ -563,6 +564,7 @@ priv enum LoweredStage {
         reflection: Option<shader_types.ShaderReflection>
         dxbc_translation: Option<native_dxbc.Translation>
         dxbc_decl_threadgroup: Option<[u32; 3]>
+        dxil_numthreads: Option<[u32; 3]>
         math_mode: i32
     }
     ReadyMetallib {
@@ -642,6 +644,7 @@ priv fn lower_shader_stage(
                 reflection: .None
                 dxbc_translation: .None
                 dxbc_decl_threadgroup: .None
+                dxil_numthreads: .None
                 math_mode: compile_opts.math_mode
             }
         }
@@ -713,6 +716,7 @@ priv fn lower_shader_stage(
                     reflection: .Some(move refl)
                     dxbc_translation: .Some(move translation)
                     dxbc_decl_threadgroup: decl_tg
+                    dxil_numthreads: .None
                     math_mode
                 }
             }
@@ -738,12 +742,18 @@ priv fn lower_dxil_to_ready(
         compile_opts.dxbc_profile,
         target,
         rtz_pack,
+        compile_opts.function_constants,
     )?
     let math_mode = effective_native_math_mode(compile_opts.dxbc_profile, compile_opts.math_mode)
     let entry = if !translation.entry_name.is_empty() {
         translation.entry_name.clone()
     } else {
         translation.reflection.function_name.clone()
+    }
+    let dxil_nt: Option<[u32; 3]> = if expected_stage is .Mesh | .Amplification {
+        .Some(translation.numthreads)
+    } else {
+        .None
     }
     .ReadyMsl {
         key
@@ -753,6 +763,7 @@ priv fn lower_dxil_to_ready(
         reflection: .Some(translation.reflection.clone())
         dxbc_translation: .None
         dxbc_decl_threadgroup: .None
+        dxil_numthreads: dxil_nt
         math_mode
     }
 }
@@ -766,7 +777,7 @@ priv fn finish_lowered_stage(
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None)
-        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode, .. } => {
+        .ReadyMsl { key, source, entry, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode, .. } => {
             let lib = compile_msl_library(
                 compiler, label, source, compile_opts.lang_version, math_mode, compile_opts.round_to_zero,
             )?
@@ -776,6 +787,7 @@ priv fn finish_lowered_stage(
                 reflection: move reflection
                 dxbc_translation: move dxbc_translation
                 dxbc_decl_threadgroup
+                dxil_numthreads
             }
             (move cs, .Some(key))
         }
@@ -840,7 +852,7 @@ priv fn finish_lowered_stage_cached(
 ) -> (CompiledStage, Option<shader_types.Hash128>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     match move lowered {
         .Cached(cs) => (move cs, .None)
-        .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, math_mode } => {
+        .ReadyMsl { key, source, entry, producer_tag, reflection, dxbc_translation, dxbc_decl_threadgroup, dxil_numthreads, math_mode } => {
             let (rw_dir, fb_dir, ver_tag) = std.sync.Shared.with_mutex(stage_cache) { mut c =>
                 (c.rw_dir.clone(), c.fallback_dir.clone(), c.compiler_version_tag.clone())
             }
@@ -880,6 +892,7 @@ priv fn finish_lowered_stage_cached(
                 reflection: move reflection
                 dxbc_translation: move dxbc_translation
                 dxbc_decl_threadgroup
+                dxil_numthreads
             }
             (move cs, .Some(key))
         }

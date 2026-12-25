@@ -68,6 +68,11 @@ priv struct GraphicsPsoSlot {
     ref_count: u32
     key: shader_types.Hash128
     value: Option<GraphicsPipeline>
+    vs_spec: StageSpecMasks = StageSpecMasks {}
+    ps_spec: StageSpecMasks = StageSpecMasks {}
+    opts: Option<port_metal4.RenderPipelineOpts> = .None
+    colors: Option<Vec<port_metal4.ColorAttachmentDesc>> = .None
+    spec_cache: Map<shader_types.Hash128, port_metal4.RenderPipeline> = Map.new()
 }
 
 priv struct ComputePsoSlot {
@@ -75,6 +80,9 @@ priv struct ComputePsoSlot {
     ref_count: u32
     key: shader_types.Hash128
     value: Option<ComputePipeline>
+    spec: StageSpecMasks = StageSpecMasks {}
+    opts: Option<port_metal4.ComputePipelineOpts> = .None
+    spec_cache: Map<shader_types.Hash128, port_metal4.ComputePipeline> = Map.new()
 }
 
 priv struct MeshPsoSlot {
@@ -82,6 +90,12 @@ priv struct MeshPsoSlot {
     ref_count: u32
     key: shader_types.Hash128
     value: Option<MeshPipeline>
+    as_spec: StageSpecMasks = StageSpecMasks {}
+    ms_spec: StageSpecMasks = StageSpecMasks {}
+    ps_spec: StageSpecMasks = StageSpecMasks {}
+    opts: Option<port_metal4.MeshRenderPipelineOpts> = .None
+    colors: Option<Vec<port_metal4.ColorAttachmentDesc>> = .None
+    spec_cache: Map<shader_types.Hash128, port_metal4.RenderPipeline> = Map.new()
 }
 
 /// Live counts and deduplication-hit counters for a `PipelineStore` (64 bytes).
@@ -117,6 +131,12 @@ pub struct PipelineStore {
     priv mesh_free: Vec<u32>
     priv mesh_pso_count: u64
     priv mesh_pso_hits: u64
+    priv spec_pso_count: u64
+    priv spec_pso_hits: u64
+    priv recipe_writer: Option<metal_core.recipes.RecipeWriter>
+    priv owns_recipe_writer: bool
+    priv pending_recipes: Vec<PendingRecipe>
+    priv pending_recipe_keys: Set<shader_types.Hash128>
     priv depth_stencils: Map<shader_types.Hash128, port_metal4.DepthStencilState>
     priv stats: PipelineStoreStats
     priv destroyed: bool
@@ -145,6 +165,12 @@ priv fn make_empty_store(
         mesh_free: []
         mesh_pso_count: 0u64
         mesh_pso_hits: 0u64
+        spec_pso_count: 0u64
+        spec_pso_hits: 0u64
+        recipe_writer: .None
+        owns_recipe_writer: false
+        pending_recipes: []
+        pending_recipe_keys: Set.new()
         depth_stencils: Map.new()
         stats: PipelineStoreStats {}
         destroyed: false
@@ -358,10 +384,14 @@ pub fn PipelineStore.release_root_signature(
 // Graphics pipelines
 // ---------------------------------------------------------------------------
 
-priv fn insert_graphics_pso(
+priv fn insert_graphics_pso_meta(
     mut s: PipelineStore,
     key: shader_types.Hash128,
     move pso: GraphicsPipeline,
+    vs_spec: StageSpecMasks,
+    ps_spec: StageSpecMasks,
+    opts: Option<port_metal4.RenderPipelineOpts>,
+    move colors: Option<Vec<port_metal4.ColorAttachmentDesc>>,
 ) -> GraphicsPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let id = match (try s.graphics_free.pop()) {
         .Ok(idx_u32) => {
@@ -372,6 +402,10 @@ priv fn insert_graphics_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                vs_spec
+                ps_spec
+                opts
+                colors: move colors
             }
             GraphicsPsoId { index: idx_u32, generation: gen }
         }
@@ -387,6 +421,10 @@ priv fn insert_graphics_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                vs_spec
+                ps_spec
+                opts
+                colors: move colors
             })
             GraphicsPsoId { index: idx_u32, generation: 1 }
         }
@@ -394,6 +432,14 @@ priv fn insert_graphics_pso(
     s.graphics_by_hash.insert(key, id.index)
     s.stats.graphics_pso_count += 1
     id
+}
+
+priv fn insert_graphics_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: GraphicsPipeline,
+) -> GraphicsPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    insert_graphics_pso_meta(mut s, key, move pso, StageSpecMasks.zero(), StageSpecMasks.zero(), .None, .None)?
 }
 
 priv fn try_hit_graphics(mut s: PipelineStore, key: shader_types.Hash128) -> Option<GraphicsPsoId> fails { PipelineError } {
@@ -453,8 +499,12 @@ pub fn PipelineStore.create_graphics_pso(
     }
     let ds_desc = resolve_graphics_depth_stencil(desc)?
     let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
-    let pso = GraphicsPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
-    insert_graphics_pso(mut s, key, move pso)?
+    let (pso, opts, colors) = create_graphics_with_dss_and_opts(s.dev, s.compiler, .Some(dss), desc)?
+    let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .Some(opts), .Some(move colors))?
+    if s.recipe_writer.is_some() {
+        enqueue_pending_recipe(mut s, build_pending_graphics_recipe(desc))
+    }
+    id
 }
 
 /// Create or deduplicate a `GraphicsPipeline`, routing misses through the
@@ -472,13 +522,19 @@ pub fn PipelineStore.create_graphics_pso_cached(
     let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
     match s.cache {
         .Some(c) => {
-            let (pso, outcome) = GraphicsPipeline.create_with_cache(s.dev, c, .Some(dss), desc)?
-            let id = insert_graphics_pso(mut s, key, move pso)?
+            let (pso, outcome, opts, colors) = create_graphics_with_cache_and_opts(s.dev, c, .Some(dss), desc)?
+            let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .Some(opts), .Some(move colors))?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_graphics_recipe(desc))
+            }
             (id, outcome)
         }
         .None => {
-            let pso = GraphicsPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
-            let id = insert_graphics_pso(mut s, key, move pso)?
+            let (pso, opts, colors) = create_graphics_with_dss_and_opts(s.dev, s.compiler, .Some(dss), desc)?
+            let id = insert_graphics_pso_meta(mut s, key, move pso, desc.vs_spec, desc.ps_spec, .Some(opts), .Some(move colors))?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_graphics_recipe(desc))
+            }
             (id, .Compiled)
         }
     }
@@ -541,6 +597,10 @@ pub fn PipelineStore.release_graphics_pso(
     }
     let empty: Option<GraphicsPipeline> = .None
     let old = std.mem.replace(mut s.graphics_psos[idx].value, move empty)
+    let drained = drain_render_spec_cache(mut s.graphics_psos[idx].spec_cache)
+    s.spec_pso_count = std.u64.saturating_sub(s.spec_pso_count, drained)
+    s.graphics_psos[idx].opts = .None
+    s.graphics_psos[idx].colors = .None
     let key = s.graphics_psos[idx].key
     let _ = s.graphics_by_hash.remove(key)
     s.graphics_psos[idx].ref_count = 0
@@ -565,10 +625,12 @@ pub fn PipelineStore.release_graphics_pso(
 // Compute pipelines
 // ---------------------------------------------------------------------------
 
-priv fn insert_compute_pso(
+priv fn insert_compute_pso_meta(
     mut s: PipelineStore,
     key: shader_types.Hash128,
     move pso: ComputePipeline,
+    spec: StageSpecMasks,
+    opts: Option<port_metal4.ComputePipelineOpts>,
 ) -> ComputePsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let id = match (try s.compute_free.pop()) {
         .Ok(idx_u32) => {
@@ -579,6 +641,8 @@ priv fn insert_compute_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                spec
+                opts
             }
             ComputePsoId { index: idx_u32, generation: gen }
         }
@@ -594,6 +658,8 @@ priv fn insert_compute_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                spec
+                opts
             })
             ComputePsoId { index: idx_u32, generation: 1 }
         }
@@ -601,6 +667,14 @@ priv fn insert_compute_pso(
     s.compute_by_hash.insert(key, id.index)
     s.stats.compute_pso_count += 1
     id
+}
+
+priv fn insert_compute_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: ComputePipeline,
+) -> ComputePsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    insert_compute_pso_meta(mut s, key, move pso, StageSpecMasks.zero(), .None)?
 }
 
 priv fn try_hit_compute(mut s: PipelineStore, key: shader_types.Hash128) -> Option<ComputePsoId> fails { PipelineError } {
@@ -658,8 +732,12 @@ pub fn PipelineStore.create_compute_pso(
     if try_hit_compute(mut s, key)? is .Some(id) {
         return id
     }
-    let pso = ComputePipeline.create(s.dev, s.compiler, desc)?
-    insert_compute_pso(mut s, key, move pso)?
+    let (pso, opts) = create_compute_with_opts(s.dev, s.compiler, desc)?
+    let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .Some(opts))?
+    if s.recipe_writer.is_some() {
+        enqueue_pending_recipe(mut s, build_pending_compute_recipe(desc))
+    }
+    id
 }
 
 /// Create or deduplicate a `ComputePipeline`, routing misses through the
@@ -675,13 +753,19 @@ pub fn PipelineStore.create_compute_pso_cached(
     }
     match s.cache {
         .Some(c) => {
-            let (pso, outcome) = ComputePipeline.create_with_cache(s.dev, c, desc)?
-            let id = insert_compute_pso(mut s, key, move pso)?
+            let (pso, outcome, opts) = create_compute_with_cache_and_opts(s.dev, c, desc)?
+            let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .Some(opts))?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_compute_recipe(desc))
+            }
             (id, outcome)
         }
         .None => {
-            let pso = ComputePipeline.create(s.dev, s.compiler, desc)?
-            let id = insert_compute_pso(mut s, key, move pso)?
+            let (pso, opts) = create_compute_with_opts(s.dev, s.compiler, desc)?
+            let id = insert_compute_pso_meta(mut s, key, move pso, desc.spec, .Some(opts))?
+            if s.recipe_writer.is_some() {
+                enqueue_pending_recipe(mut s, build_pending_compute_recipe(desc))
+            }
             (id, .Compiled)
         }
     }
@@ -735,6 +819,9 @@ pub fn PipelineStore.release_compute_pso(
     }
     let empty: Option<ComputePipeline> = .None
     let old = std.mem.replace(mut s.compute_psos[idx].value, move empty)
+    let drained = drain_compute_spec_cache(mut s.compute_psos[idx].spec_cache)
+    s.spec_pso_count = std.u64.saturating_sub(s.spec_pso_count, drained)
+    s.compute_psos[idx].opts = .None
     let key = s.compute_psos[idx].key
     let _ = s.compute_by_hash.remove(key)
     s.compute_psos[idx].ref_count = 0
@@ -759,10 +846,15 @@ pub fn PipelineStore.release_compute_pso(
 // Mesh pipelines
 // ---------------------------------------------------------------------------
 
-priv fn insert_mesh_pso(
+priv fn insert_mesh_pso_meta(
     mut s: PipelineStore,
     key: shader_types.Hash128,
     move pso: MeshPipeline,
+    as_spec: StageSpecMasks,
+    ms_spec: StageSpecMasks,
+    ps_spec: StageSpecMasks,
+    move opts: Option<port_metal4.MeshRenderPipelineOpts>,
+    move colors: Option<Vec<port_metal4.ColorAttachmentDesc>>,
 ) -> MeshPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let id = match (try s.mesh_free.pop()) {
         .Ok(idx_u32) => {
@@ -773,6 +865,11 @@ priv fn insert_mesh_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                as_spec
+                ms_spec
+                ps_spec
+                opts: move opts
+                colors: move colors
             }
             MeshPsoId { index: idx_u32, generation: gen }
         }
@@ -788,6 +885,11 @@ priv fn insert_mesh_pso(
                 ref_count: 1
                 key
                 value: .Some(move pso)
+                as_spec
+                ms_spec
+                ps_spec
+                opts: move opts
+                colors: move colors
             })
             MeshPsoId { index: idx_u32, generation: 1 }
         }
@@ -795,6 +897,14 @@ priv fn insert_mesh_pso(
     s.mesh_by_hash.insert(key, id.index)
     s.mesh_pso_count += 1
     id
+}
+
+priv fn insert_mesh_pso(
+    mut s: PipelineStore,
+    key: shader_types.Hash128,
+    move pso: MeshPipeline,
+) -> MeshPsoId needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    insert_mesh_pso_meta(mut s, key, move pso, StageSpecMasks.zero(), StageSpecMasks.zero(), StageSpecMasks.zero(), .None, .None)?
 }
 
 priv fn try_hit_mesh(mut s: PipelineStore, key: shader_types.Hash128) -> Option<MeshPsoId> fails { PipelineError } {
@@ -853,8 +963,17 @@ pub fn PipelineStore.create_mesh_pso(
     }
     let ds_desc = resolve_mesh_depth_stencil(desc)?
     let dss = get_or_insert_dss_borrowed(mut s, ds_desc, desc.label)?
-    let pso = MeshPipeline.create_with_dss(s.dev, s.compiler, .Some(dss), desc)?
-    insert_mesh_pso(mut s, key, move pso)?
+    let nil = port_metal4.FunctionConstants.null()
+    let (pso, opts, colors) = create_mesh_v4_impl(
+        s.dev, s.compiler, [], port_metal4.PipelineSerializer.null(), .Some(dss), nil, nil, nil, desc,
+    )?
+    let id = insert_mesh_pso_meta(
+        mut s, key, move pso, desc.as_spec, desc.ms_spec, desc.ps_spec, .Some(move opts), .Some(move colors),
+    )?
+    if s.recipe_writer.is_some() {
+        enqueue_pending_recipe(mut s, build_pending_mesh_recipe(desc))
+    }
+    id
 }
 
 pub fn PipelineStore.contains_mesh_pso(s: PipelineStore, id: MeshPsoId) -> bool {
@@ -914,6 +1033,10 @@ pub fn PipelineStore.release_mesh_pso(
     }
     let empty: Option<MeshPipeline> = .None
     let old = std.mem.replace(mut s.mesh_psos[idx].value, move empty)
+    let drained = drain_render_spec_cache(mut s.mesh_psos[idx].spec_cache)
+    s.spec_pso_count = std.u64.saturating_sub(s.spec_pso_count, drained)
+    s.mesh_psos[idx].opts = .None
+    s.mesh_psos[idx].colors = .None
     let key = s.mesh_psos[idx].key
     let _ = s.mesh_by_hash.remove(key)
     s.mesh_psos[idx].ref_count = 0
@@ -948,6 +1071,9 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
         if std.mem.replace(mut slot.value, move empty) is .Some(p) {
             p.close()
         }
+        let _ = drain_render_spec_cache(mut slot.spec_cache)
+        slot.opts = .None
+        slot.colors = .None
         slot.ref_count = 0
         slot.generation = next_generation(slot.generation) ?? 0u32
     }
@@ -956,6 +1082,8 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
         if std.mem.replace(mut slot.value, move empty) is .Some(p) {
             p.close()
         }
+        let _ = drain_compute_spec_cache(mut slot.spec_cache)
+        slot.opts = .None
         slot.ref_count = 0
         slot.generation = next_generation(slot.generation) ?? 0u32
     }
@@ -964,6 +1092,9 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
         if std.mem.replace(mut slot.value, move empty) is .Some(p) {
             p.close()
         }
+        let _ = drain_render_spec_cache(mut slot.spec_cache)
+        slot.opts = .None
+        slot.colors = .None
         slot.ref_count = 0
         slot.generation = next_generation(slot.generation) ?? 0u32
     }
@@ -991,10 +1122,20 @@ pub fn PipelineStore.destroy(mut s: PipelineStore) needs { port_metal4.Metal4Ffi
     s.compute_free = []
     s.mesh_free = []
     s.mesh_pso_count = 0
+    s.spec_pso_count = 0
     s.stats.root_sig_count = 0
     s.stats.graphics_pso_count = 0
     s.stats.compute_pso_count = 0
     s.stats.depth_stencil_count = 0
+    s.pending_recipes = []
+    s.pending_recipe_keys = Set.new()
+    if s.owns_recipe_writer {
+        if s.recipe_writer is .Some(w) {
+            w.close()
+        }
+    }
+    s.recipe_writer = .None
+    s.owns_recipe_writer = false
     port_metal4.release(s.compiler.handle())
     port_metal4.release(s.dev.handle())
     s.compiler = port_metal4.Compiler.null()

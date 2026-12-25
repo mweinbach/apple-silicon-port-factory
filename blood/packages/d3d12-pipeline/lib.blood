@@ -225,6 +225,8 @@ pub struct ShaderCompileOptions {
     pub round_to_zero: bool = false
     /// Lowering profile passed to `native_dxbc` and `native_dxil`.
     pub dxbc_profile: shader_types.Profile = .Strict
+    /// Emit `constant uint pf_spec_flags [[function_constant(0)]];` when lowering DXIL via `native_dxil`.
+    pub function_constants: bool = false
 }
 
 pub fn ShaderCompileOptions.defaults() -> ShaderCompileOptions {
@@ -241,6 +243,9 @@ priv fn hash_shader_compile_opts(opts: ShaderCompileOptions, mut k: shader_types
         .DebugFaults => 2
     }
     k.u32(prof)
+    if opts.function_constants {
+        k.u32(0x4643_0001u32)
+    }
 }
 
 /// Return `label` if non-empty, otherwise `fallback`.
@@ -281,6 +286,7 @@ priv struct CompiledStage {
     reflection: Option<shader_types.ShaderReflection>
     dxbc_translation: Option<native_dxbc.Translation>
     dxbc_decl_threadgroup: Option<[u32; 3]>
+    dxil_numthreads: Option<[u32; 3]> = .None
 }
 
 priv fn compile_msl_library(
@@ -368,6 +374,7 @@ priv fn lower_dxil_stage(
     profile: shader_types.Profile,
     target: shader_types.MetalTarget,
     rtz_pack: bool,
+    enable_function_constants: bool = false,
 ) -> native_dxil.Translation fails { PipelineError } {
     if bytes.is_empty() {
         fail .InvalidArgument { message: "${expected_stage.as_str()} DXIL bytecode is empty" }
@@ -423,17 +430,19 @@ priv fn lower_dxil_stage(
                 req.root_signature = .Some(rs.clone())
                 req.synthesize_root_signature = false
                 req.rtz_half_pack = use_rtz_pack
+                req.function_constants = enable_function_constants
                 native_dxil.translate(req)?
             }
             .None => {
-                if use_rtz_pack {
+                if use_rtz_pack || enable_function_constants {
                     let req = native_dxil.CompileRequest.default_for(bytes)
                     req.profile = profile
                     req.target = target.clone()
                     req.options = opts
                     req.sample_mask = sample_mask
                     req.synthesize_root_signature = true
-                    req.rtz_half_pack = true
+                    req.rtz_half_pack = use_rtz_pack
+                    req.function_constants = enable_function_constants
                     native_dxil.translate(req)?
                 } else {
                     native_dxil.translate_with_profile(bytes, profile, target, opts)?
@@ -483,11 +492,6 @@ priv fn compile_shader_stage(
 /// Raytracing state objects (DXR `CreateStateObject`) are deferred.
 pub fn create_raytracing_pipeline() fails { PipelineError } {
     fail .NotImplemented { message: "raytracing pipelines (DXR) are not implemented" }
-}
-
-/// Mesh / amplification shader pipelines are deferred.
-pub fn create_mesh_pipeline() fails { PipelineError } {
-    fail .NotImplemented { message: "mesh and amplification shader pipelines (AS/MS) are not implemented" }
 }
 
 /// Tessellation pipelines (HS/DS) are deferred (along with `tessellator_tables.zlib`).

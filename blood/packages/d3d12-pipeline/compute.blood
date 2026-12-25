@@ -27,6 +27,10 @@ pub struct ComputePipelineDesc {
     pub support_icb: bool = false
     pub scheduling: metal_core.m41.ComputeSchedulingOpts = metal_core.m41.ComputeSchedulingOpts {}
     pub compile_opts: ShaderCompileOptions = ShaderCompileOptions {}
+    /// Optional Metal function-constant specialization masks (all zero = default).
+    pub spec: StageSpecMasks = StageSpecMasks {}
+    /// Optional stage reflection metadata for pre-lowered MSL / metallib inputs.
+    pub reflection: Option<shader_types.ShaderReflection> = .None
     pub label: str = ""
 }
 
@@ -51,7 +55,9 @@ pub fn ComputePipelineDesc.cache_key(d: ComputePipelineDesc) -> shader_types.Has
     k.u32(if d.support_icb { 1 } else { 0 })
     k.hash128(d.scheduling.cache_key_salt())
     hash_shader_compile_opts(d.compile_opts, mut k)
-    k.finish()
+    let base = k.finish()
+    let with_refl = mix_reflection_fc_key(base, SPEC_STAGE_COMPUTE, d.reflection)
+    mix_spec_cache_key(with_refl, SPEC_STAGE_COMPUTE, d.spec)
 }
 
 /// Compiled Metal 4 compute pipeline owning its retained `MTLComputePipelineState`
@@ -164,6 +170,7 @@ priv fn build_prepared_compute(
     move stage: CompiledStage,
     pso_key: shader_types.Hash128,
 ) -> PreparedCompute needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    stage.reflection = merge_stage_reflection(move stage.reflection, desc.reflection)
 
     let reflected_tg: Option<[u32; 3]> = match stage.reflection {
         .Some(r) => r.threadgroup_size()
@@ -308,46 +315,81 @@ pub fn ComputePipeline.create_v2_cached(
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, desc.cache_key())?
-    let pso_opt: Option<port_metal4.ComputePipeline> = .None
-    let ai = archives.len()
-    while ai > 0u64 {
-        ai -= 1u64
-        let arc = archives[ai]
-        if arc.is_null() { continue }
-        if (try port_metal4.ComputePipeline.new_v2(
-            port_metal4.Compiler.null(),
-            arc,
-            port_metal4.PipelineSerializer.null(),
-            prep.stage.lib,
-            prep.stage.entry,
-            prep.opts,
-            lbl,
-        )) is .Ok(hit) {
-            pso_opt = .Some(hit)
-            stats.archive_hit = true
-            break
+    let pso: port_metal4.ComputePipeline = if stage_needs_specialization(prep.stage.reflection) {
+        let fd = match (try specialize_function_descriptor(
+            prep.stage.lib, prep.stage.entry, prep.stage.reflection, desc.spec,
+            port_metal4.FunctionConstants.null(), "",
+        )) {
+            .Ok(f) => f
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail e
+            }
         }
-    }
-    let pso = match pso_opt {
-        .Some(hit) => hit
-        .None => match (try with_stage_compile_gate(stage_cache) {
-            match (try port_metal4.ComputePipeline.new_v2(
-                compiler,
-                port_metal4.Archive.null(),
-                serializer,
+        defer port_metal4.release(fd.handle())
+        let no_link = port_metal4.StaticLinkingDescriptor.null()
+        match probe_compute_v4_archives(archives, fd, no_link, prep.opts, lbl) {
+            .Some(hit) => {
+                stats.archive_hit = true
+                hit
+            }
+            .None => match (try with_stage_compile_gate(stage_cache) {
+                match (try port_metal4.ComputePipeline.new_v4(
+                    compiler, [], serializer, fd, no_link, prep.opts, lbl,
+                )) {
+                    .Ok(p) => .Ok(p)
+                    .Err(e) => .Err(err_from_metal(e))
+                }
+            }) {
+                .Ok(p) => p
+                .Err(e) => {
+                    port_metal4.release(prep.stage.lib.handle())
+                    fail e
+                }
+            }
+        }
+    } else {
+        let pso_opt: Option<port_metal4.ComputePipeline> = .None
+        let ai = archives.len()
+        while ai > 0u64 {
+            ai -= 1u64
+            let arc = archives[ai]
+            if arc.is_null() { continue }
+            if (try port_metal4.ComputePipeline.new_v2(
+                port_metal4.Compiler.null(),
+                arc,
+                port_metal4.PipelineSerializer.null(),
                 prep.stage.lib,
                 prep.stage.entry,
                 prep.opts,
                 lbl,
-            )) {
-                .Ok(p) => .Ok(p)
-                .Err(e) => .Err(err_from_metal(e))
+            )) is .Ok(hit) {
+                pso_opt = .Some(hit)
+                stats.archive_hit = true
+                break
             }
-        }) {
-            .Ok(p) => p
-            .Err(e) => {
-                port_metal4.release(prep.stage.lib.handle())
-                fail e
+        }
+        match pso_opt {
+            .Some(hit) => hit
+            .None => match (try with_stage_compile_gate(stage_cache) {
+                match (try port_metal4.ComputePipeline.new_v2(
+                    compiler,
+                    port_metal4.Archive.null(),
+                    serializer,
+                    prep.stage.lib,
+                    prep.stage.entry,
+                    prep.opts,
+                    lbl,
+                )) {
+                    .Ok(p) => .Ok(p)
+                    .Err(e) => .Err(err_from_metal(e))
+                }
+            }) {
+                .Ok(p) => p
+                .Err(e) => {
+                    port_metal4.release(prep.stage.lib.handle())
+                    fail e
+                }
             }
         }
     }
@@ -371,13 +413,69 @@ priv fn finalize_compute(prep: PreparedCompute, pso: port_metal4.ComputePipeline
     }
 }
 
-/// Compile a `ComputePipeline` using `port_metal4.ComputePipeline.new_v2`.
-pub fn ComputePipeline.create(
+priv fn compile_compute_specialized_with_cache(
+    compiler: port_metal4.Compiler,
+    cache: metal_core.pipeline.PipelineCache,
+    prep: PreparedCompute,
+    masks: StageSpecMasks,
+    lbl: str,
+) -> (port_metal4.ComputePipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let fd = specialize_function_descriptor(
+        prep.stage.lib, prep.stage.entry, prep.stage.reflection, masks,
+        port_metal4.FunctionConstants.null(), "",
+    )?
+    defer port_metal4.release(fd.handle())
+    let no_link = port_metal4.StaticLinkingDescriptor.null()
+    let archives = cache.retain_archives()
+    defer release_archive_slice(archives.view_of())
+    if probe_compute_v4_archives(archives.view_of(), fd, no_link, prep.opts, lbl) is .Some(hit) {
+        return (hit, .ArchiveHit)
+    }
+    if metal_core.pipeline.is_archive_only_mode() {
+        fail .Unavailable { message: "compute pipeline ${prep.stage.entry} missed loaded MTL4 archives in archive-only mode" }
+    }
+    let pso = try {
+        port_metal4.ComputePipeline.new_v4(
+            compiler, [], port_metal4.PipelineSerializer.null(), fd, no_link, prep.opts, lbl,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    (pso, .Compiled)
+}
+
+priv fn create_compute_with_opts(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
     desc: ComputePipelineDesc,
-) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+) -> (ComputePipeline, port_metal4.ComputePipelineOpts) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let prep = prepare_compute(dev, compiler, desc)?
+    let lbl = non_empty_label(desc.label, "d3d12-cs")
+    let opts = prep.opts
+    if stage_needs_specialization(prep.stage.reflection) {
+        let fd = match (try specialize_function_descriptor(
+            prep.stage.lib, prep.stage.entry, prep.stage.reflection, desc.spec,
+            port_metal4.FunctionConstants.null(), "",
+        )) {
+            .Ok(f) => f
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail e
+            }
+        }
+        defer port_metal4.release(fd.handle())
+        let pso = match (try port_metal4.ComputePipeline.new_v4(
+            compiler, [], port_metal4.PipelineSerializer.null(), fd,
+            port_metal4.StaticLinkingDescriptor.null(), prep.opts, lbl,
+        )) {
+            .Ok(p) => p
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail err_from_metal(e)
+            }
+        }
+        return (finalize_compute(prep, pso), opts)
+    }
     let pso_res = try port_metal4.ComputePipeline.new_v2(
         compiler,
         port_metal4.Archive.null(),
@@ -385,7 +483,7 @@ pub fn ComputePipeline.create(
         prep.stage.lib,
         prep.stage.entry,
         prep.opts,
-        non_empty_label(desc.label, "d3d12-cs"),
+        lbl,
     )
     let pso = match pso_res {
         .Ok(p) => p
@@ -394,7 +492,32 @@ pub fn ComputePipeline.create(
             fail err_from_metal(e)
         }
     }
-    finalize_compute(prep, pso)
+    (finalize_compute(prep, pso), opts)
+}
+
+/// Compile a `ComputePipeline` using `port_metal4.ComputePipeline.new_v2`
+/// (or `new_v4` with `FunctionConstants` when the stage declares function constants).
+pub fn ComputePipeline.create(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let (built, _) = create_compute_with_opts(dev, compiler, desc)?
+    built
+}
+
+/// Compile a `ComputePipeline` with explicit `MTLFunctionConstantValues` specialization.
+pub fn ComputePipeline.create_with_constants(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    constants: port_metal4.FunctionConstants,
+    specialized_name: str,
+    desc: ComputePipelineDesc,
+) -> ComputePipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    ComputePipeline.create_v4(
+        dev, compiler, [], port_metal4.PipelineSerializer.null(),
+        port_metal4.StaticLinkingDescriptor.null(), constants, specialized_name, desc,
+    )?
 }
 
 /// Convenience wrapper creating a transient `MTL4Compiler` on `dev`.
@@ -411,11 +534,11 @@ pub fn ComputePipeline.create_on_device(
 /// Routes both v1-compatible and v2 pipelines (including `pin_threadgroup_size == true`)
 /// through `PipelineCache` so in-memory dedup, single-flight coalescing, indexed
 /// archive lookup, `CompileLimiter`, XPC retry, and serializer capture always apply.
-pub fn ComputePipeline.create_with_cache(
+priv fn create_compute_with_cache_and_opts(
     dev: port_metal4.Device,
     cache: metal_core.pipeline.PipelineCache,
     desc: ComputePipelineDesc,
-) -> (ComputePipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+) -> (ComputePipeline, shader_types.CacheOutcomeKind, port_metal4.ComputePipelineOpts) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
@@ -423,6 +546,16 @@ pub fn ComputePipeline.create_with_cache(
     defer port_metal4.release(compiler.handle())
     let prep = prepare_compute(dev, compiler, desc)?
     let lbl = non_empty_label(desc.label, "d3d12-cs")
+    let opts = prep.opts
+    if stage_needs_specialization(prep.stage.reflection) {
+        match (try compile_compute_specialized_with_cache(compiler, cache, prep, desc.spec, lbl)) {
+            .Ok((pso, outcome)) => return (finalize_compute(prep, pso), outcome, opts)
+            .Err(e) => {
+                port_metal4.release(prep.stage.lib.handle())
+                fail e
+            }
+        }
+    }
     if prep.v1_compatible {
         let mc_desc = metal_core.pipeline.ComputePipelineDesc {
             compute: metal_core.pipeline.function_descriptor(prep.stage.lib, prep.stage.entry)
@@ -431,7 +564,7 @@ pub fn ComputePipeline.create_with_cache(
         }
         let built = try cache.compute_pipeline_with_meta(.Some(prep.key), mc_desc)
         match built {
-            .Ok((pso, meta)) => return (finalize_compute(prep, pso), meta.outcome)
+            .Ok((pso, meta)) => return (finalize_compute(prep, pso), meta.outcome, opts)
             .Err(e) => {
                 port_metal4.release(prep.stage.lib.handle())
                 fail err_from_core(e)
@@ -439,12 +572,21 @@ pub fn ComputePipeline.create_with_cache(
         }
     }
     match (try cache.probe_or_compile_compute_v2(.Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl)) {
-        .Ok((pso, meta)) => (finalize_compute(prep, pso), meta.outcome)
+        .Ok((pso, meta)) => (finalize_compute(prep, pso), meta.outcome, opts)
         .Err(e) => {
             port_metal4.release(prep.stage.lib.handle())
             fail err_from_core(e)
         }
     }
+}
+
+pub fn ComputePipeline.create_with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    desc: ComputePipelineDesc,
+) -> (ComputePipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let (built, outcome, _) = create_compute_with_cache_and_opts(dev, cache, desc)?
+    (built, outcome)
 }
 
 /// Compile a `ComputePipeline` backed by both `stage_cache` (Tier-1 `.metallib`
@@ -499,23 +641,38 @@ pub fn ComputePipeline.create_with_disk_cache(
     stats.lib_ns = std.u64.saturating_sub(t2, t1)
 
     let prep = build_prepared_compute(move slot_plan, rs_hash, desc, move stage, pso_key)?
-    let (pso, meta) = match (try cache.probe_or_compile_compute_v2(
-        .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
-    )) {
-        .Ok(pair) => pair
-        .Err(e) => {
-            port_metal4.release(prep.stage.lib.handle())
-            fail err_from_core(e)
+    let (pso, outcome): (port_metal4.ComputePipeline, shader_types.CacheOutcomeKind) =
+        if stage_needs_specialization(prep.stage.reflection) {
+            match (try with_stage_compile_gate_ex(stage_cache, warm_pso) {
+                try compile_compute_specialized_with_cache(compiler, cache, prep, desc.spec, lbl)
+            }) {
+                .Ok(pair) => pair
+                .Err(e) => {
+                    port_metal4.release(prep.stage.lib.handle())
+                    fail e
+                }
+            }
+        } else {
+            match (try cache.probe_or_compile_compute_v2(
+                .Some(prep.key), prep.stage.lib, prep.stage.entry, prep.opts, lbl,
+            )) {
+                .Ok((p, meta)) => (p, meta.outcome)
+                .Err(e) => {
+                    port_metal4.release(prep.stage.lib.handle())
+                    fail err_from_core(e)
+                }
+            }
         }
-    }
-    stats.archive_hit = meta.outcome == .ArchiveHit
-    if meta.outcome == .Compiled {
+    stats.archive_hit = outcome == .ArchiveHit
+    if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {
             let _ = fe.message()
         }
     }
     stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
-    (finalize_compute(prep, pso), stats)
+    let built = finalize_compute(prep, pso)
+    try_record_global_compute_recipe(desc)
+    (built, stats)
 }
 
 /// Clone `p`, retaining its `MTLComputePipelineState` and `MTLLibrary`.

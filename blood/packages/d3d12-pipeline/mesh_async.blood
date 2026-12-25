@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Async-friendly mesh PSO preparation (`PreparedMeshPso` / `validate`) and
+/// cached/on-device `MeshPipeline` constructors mirroring `ComputePipeline` and
+/// `GraphicsPipeline` so `win32-d3d12-com` and `port-runner` can compile mesh
+/// PSOs outside the `D3d12ComState` lock.
+namespace d3d12_pipeline
+
+/// Outcome of validating a `MeshPipelineDesc` and checking `PipelineStore`'s
+/// deduplication cache so callers can compile misses without holding the store lock
+/// (mirrors `.CompileCompute` / `.CompileGraphics` in `win32-d3d12-com`).
+pub enum PreparedMeshPso {
+    Hit(MeshPsoId)
+    CompileMesh {
+        key: shader_types.Hash128
+        desc: MeshPipelineDesc
+    }
+}
+
+/// Validate `desc` without touching Metal or compiling any shader stages.
+/// Callers can invoke this before dropping a lock or queuing an async compile.
+pub fn MeshPipelineDesc.validate(desc: MeshPipelineDesc) fails { PipelineError } {
+    validate_mesh_desc(desc)?
+    let _ = translate_blend_state(desc.blend)?
+    let a2c = desc.blend.alpha_to_coverage_enable != 0i32
+    let _ = translate_raster_state(desc.rasterizer, a2c)?
+    let _ = resolve_mesh_depth_stencil(desc)?
+    let active_colors: u64 = 0u64
+    for i in 0u64..desc.rtv_formats.len() {
+        if desc.rtv_formats[i] != 0u32 { active_colors += 1u64 }
+    }
+    let raster_enabled = resolve_rasterization_enabled(
+        desc.pixel.is_some(), active_colors, desc.dsv_format, .None,
+    )
+    if desc.pixel.is_none() && raster_enabled && active_colors > 0u64 {
+        fail .InvalidArgument {
+            message: "mesh pipeline requires a pixel shader when rasterization is enabled with active color attachments"
+        }
+    }
+    if desc.root_signature is .Some(rs) {
+        let _ = SlotPlan.from_desc(rs)?
+    }
+}
+
+priv fn check_mesh_stage_not_legacy_dxbc(src: ShaderSource) fails { PipelineError } {
+    if src is .Dxbc { bytes } {
+        let is_dxil_wrapped = match (try dxbc_core.Container.parse(bytes.view_of())) {
+            .Ok(c) => c.shdr().is_none() && c.shex().is_none() && c.dxil().is_some()
+            .Err(_) => false
+        }
+        if !is_dxil_wrapped {
+            fail .Unsupported { message: "mesh/amplification pipelines require DXIL (SM 6.5+), MSL, or metallib" }
+        }
+    }
+}
+
+priv fn prepare_mesh_with_stage_cache(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    desc: MeshPipelineDesc,
+    pso_key: shader_types.Hash128,
+    bypass_limiter: bool,
+    mut stats: PsoBuildStats,
+) -> (PreparedMesh, u64) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vm = validate_mesh_pipeline(dev, compiler, desc)?
+    check_mesh_stage_not_legacy_dxbc(desc.mesh)?
+    if desc.amplification is .Some(amp) {
+        check_mesh_stage_not_legacy_dxbc(amp)?
+    }
+    let rs_pres: RootSigPresence = if desc.root_signature.is_some() { .Present } else { .Absent }
+    let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
+    let lower_ns: u64 = 0u64
+
+    let ms_opts = shader_types.CompileOptions.default()
+    let ms_key = compute_stage_key(desc.mesh, .Mesh, rs_pres, vm.rs_hash, ms_opts, desc.compile_opts)
+    let ms_claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, ms_claimed)
+    let ms_lowered: LoweredStage = match begin_stage_claim(stage_cache, ms_key) {
+        .Hit(cs) => {
+            stats.stage_hits += 1u32
+            .Cached(move cs)
+        }
+        .Leader => {
+            ms_claimed = .Some(ms_key)
+            stats.stage_misses += 1u32
+            let tl0 = std.sync.wait_clock_ns()
+            let l = lower_shader_stage(ms_key, desc.mesh, .Mesh, desc.root_signature, ms_opts, desc.compile_opts)?
+            lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0))
+            move l
+        }
+    }
+
+    let as_claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, as_claimed)
+    let as_lowered: Option<LoweredStage> = match desc.amplification {
+        .Some(amp) => {
+            let as_opts = shader_types.CompileOptions.default()
+            let as_key = compute_stage_key(amp, .Amplification, rs_pres, vm.rs_hash, as_opts, desc.compile_opts)
+            match begin_stage_claim(stage_cache, as_key) {
+                .Hit(cs) => {
+                    stats.stage_hits += 1u32
+                    .Some(.Cached(move cs))
+                }
+                .Leader => {
+                    as_claimed = .Some(as_key)
+                    stats.stage_misses += 1u32
+                    let tl0 = std.sync.wait_clock_ns()
+                    match (try lower_shader_stage(as_key, amp, .Amplification, desc.root_signature, as_opts, desc.compile_opts)) {
+                        .Ok(l) => {
+                            lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0))
+                            .Some(move l)
+                        }
+                        .Err(e) => {
+                            release_lowered_stage(move ms_lowered)
+                            fail e
+                        }
+                    }
+                }
+            }
+        }
+        .None => .None
+    }
+
+    let ps_claimed: Option<shader_types.Hash128> = .None
+    defer release_stage_claim(stage_cache, ps_claimed)
+    let ps_lowered: Option<LoweredStage> = match desc.pixel {
+        .Some(ps) => {
+            let ps_opts = pixel_compile_options(vm.blend, desc.rtv_formats.view_of())
+            ps_opts.sample_mask = partial_sample_mask(vm.sample_count, desc.sample_mask)
+            let ps_key = compute_stage_key(ps, .Fragment, rs_pres, vm.rs_hash, ps_opts, desc.compile_opts)
+            match begin_stage_claim(stage_cache, ps_key) {
+                .Hit(cs) => {
+                    stats.stage_hits += 1u32
+                    .Some(.Cached(move cs))
+                }
+                .Leader => {
+                    ps_claimed = .Some(ps_key)
+                    stats.stage_misses += 1u32
+                    let tl0 = std.sync.wait_clock_ns()
+                    match (try lower_shader_stage(ps_key, ps, .Fragment, desc.root_signature, ps_opts, desc.compile_opts)) {
+                        .Ok(l) => {
+                            lower_ns = std.u64.saturating_add(lower_ns, std.u64.saturating_sub(std.sync.wait_clock_ns(), tl0))
+                            .Some(move l)
+                        }
+                        .Err(e) => {
+                            release_lowered_stage(move ms_lowered)
+                            if move as_lowered is .Some(ao) { release_lowered_stage(move ao) }
+                            fail e
+                        }
+                    }
+                }
+            }
+        }
+        .None => .None
+    }
+    stats.lower_ns = lower_ns
+    let t1 = std.sync.wait_clock_ns()
+
+    let (ms_stage, ms_store) = match (try finish_lowered_stage_cached(
+        dev, compiler, stage_cache, move ms_lowered, desc.compile_opts, "$base_lbl-ms", bypass_limiter,
+    )) {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            if move as_lowered is .Some(ao) { release_lowered_stage(move ao) }
+            if move ps_lowered is .Some(po) { release_lowered_stage(move po) }
+            fail e
+        }
+    }
+    if ms_store is .Some(k) { insert_stage_cache(stage_cache, k, ms_stage) }
+    release_stage_claim(stage_cache, ms_claimed)
+    ms_claimed = .None
+
+    let as_stage: Option<CompiledStage> = match move as_lowered {
+        .Some(al) => match (try finish_lowered_stage_cached(
+            dev, compiler, stage_cache, move al, desc.compile_opts, "$base_lbl-as", bypass_limiter,
+        )) {
+            .Ok((st, as_store)) => {
+                if as_store is .Some(k) { insert_stage_cache(stage_cache, k, st) }
+                release_stage_claim(stage_cache, as_claimed)
+                as_claimed = .None
+                .Some(move st)
+            }
+            .Err(e) => {
+                port_metal4.release(ms_stage.lib.handle())
+                if move ps_lowered is .Some(po) { release_lowered_stage(move po) }
+                fail e
+            }
+        }
+        .None => .None
+    }
+
+    let ps_stage: Option<CompiledStage> = match move ps_lowered {
+        .Some(pl) => match (try finish_lowered_stage_cached(
+            dev, compiler, stage_cache, move pl, desc.compile_opts, "$base_lbl-ps", bypass_limiter,
+        )) {
+            .Ok((st, ps_store)) => {
+                if ps_store is .Some(k) { insert_stage_cache(stage_cache, k, st) }
+                release_stage_claim(stage_cache, ps_claimed)
+                ps_claimed = .None
+                .Some(move st)
+            }
+            .Err(e) => {
+                port_metal4.release(ms_stage.lib.handle())
+                if move as_stage is .Some(ast) { port_metal4.release(ast.lib.handle()) }
+                fail e
+            }
+        }
+        .None => .None
+    }
+
+    let t2 = std.sync.wait_clock_ns()
+    stats.lib_ns = std.u64.saturating_sub(t2, t1)
+    let prep = build_prepared_mesh(move vm, desc, move as_stage, move ms_stage, move ps_stage, pso_key)
+    (move prep, t2)
+}
+
+/// Convenience wrapper creating a transient `MTL4Compiler` on `dev`
+/// (matches `ComputePipeline.create_on_device` / `GraphicsPipeline.create_on_device`).
+pub fn MeshPipeline.create_on_device(
+    dev: port_metal4.Device,
+    desc: MeshPipelineDesc,
+) -> MeshPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let compiler = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(compiler.handle())
+    MeshPipeline.create(dev, compiler, desc)?
+}
+
+/// Compile a `MeshPipeline` reusing `stage_cache` (with single-flight dedup and
+/// Tier-1 `.metallib` probe), probing `archives` newest-first, and recording
+/// misses into `serializer`.
+pub fn MeshPipeline.create_v4_cached(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    archives: [port_metal4.Archive],
+    serializer: port_metal4.PipelineSerializer,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> (MeshPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let stats = PsoBuildStats.zero()
+    let (prep, t2) = prepare_mesh_with_stage_cache(
+        dev, compiler, stage_cache, desc, desc.cache_key(), false, mut stats,
+    )?
+    let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
+    let (obj_fd, mesh_fd, fs_fd) = match (try build_mesh_fn_descs(
+        prep,
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        desc,
+    )) {
+        .Ok(fds) => fds
+        .Err(e) => {
+            release_prepared_mesh_libs(prep)
+            fail e
+        }
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+        port_metal4.release(mesh_fd.handle())
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let pso = match probe_mesh_v4_archives(
+        archives, obj_fd, mesh_fd, fs_fd, desc.linking, prep.colors.view_of(), prep.opts, base_lbl,
+    ) {
+        .Some(hit) => {
+            stats.archive_hit = true
+            hit
+        }
+        .None => match (try with_stage_compile_gate(stage_cache) {
+            match (try port_metal4.MeshRenderPipeline.new_v4(
+                compiler, [], serializer,
+                obj_fd, mesh_fd, fs_fd, desc.linking,
+                prep.colors.view_of(), prep.opts, base_lbl,
+            )) {
+                .Ok(p) => .Ok(p)
+                .Err(e) => .Err(err_from_metal(e))
+            }
+        }) {
+            .Ok(p) => p
+            .Err(e) => {
+                release_prepared_mesh_libs(prep)
+                fail e
+            }
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    let built = finalize_mesh(dev, prep, pso, dss_opt, desc)?
+    (move built, stats)
+}
+
+/// Compile a `MeshPipeline` backed by `metal_core.pipeline.PipelineCache`
+/// (probing loaded `MTL4Archive`s before compiling on `cache`'s compiler).
+priv fn create_mesh_with_cache_and_opts(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> (MeshPipeline, shader_types.CacheOutcomeKind, port_metal4.MeshRenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let compiler = cache.retain_compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    defer port_metal4.release(compiler.handle())
+    let prep = prepare_mesh(dev, compiler, desc)?
+    let opts_copy = prep.opts.clone()
+    let colors_copy = prep.colors.clone()
+    let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
+    let (obj_fd, mesh_fd, fs_fd) = match (try build_mesh_fn_descs(
+        prep,
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        desc,
+    )) {
+        .Ok(fds) => fds
+        .Err(e) => {
+            release_prepared_mesh_libs(prep)
+            fail e
+        }
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+        port_metal4.release(mesh_fd.handle())
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let archives = cache.retain_archives()
+    defer release_archive_slice(archives.view_of())
+    if probe_mesh_v4_archives(
+        archives.view_of(), obj_fd, mesh_fd, fs_fd, desc.linking, prep.colors.view_of(), prep.opts, base_lbl,
+    ) is .Some(hit) {
+        let built = finalize_mesh(dev, prep, hit, dss_opt, desc)?
+        return (move built, .ArchiveHit, opts_copy, colors_copy)
+    }
+    if metal_core.pipeline.is_archive_only_mode() {
+        release_prepared_mesh_libs(prep)
+        fail .Unavailable { message: "mesh pipeline ${prep.ms_stage.entry} missed loaded MTL4 archives in archive-only mode" }
+    }
+    let pso = match (try port_metal4.MeshRenderPipeline.new_v4(
+        compiler, [], port_metal4.PipelineSerializer.null(),
+        obj_fd, mesh_fd, fs_fd, desc.linking,
+        prep.colors.view_of(), prep.opts, base_lbl,
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            release_prepared_mesh_libs(prep)
+            fail err_from_metal(e)
+        }
+    }
+    let built = finalize_mesh(dev, prep, pso, dss_opt, desc)?
+    (move built, .Compiled, opts_copy, colors_copy)
+}
+
+/// Compile a `MeshPipeline` backed by `metal_core.pipeline.PipelineCache`
+/// (probing loaded `MTL4Archive`s before compiling on `cache`'s compiler).
+pub fn MeshPipeline.create_with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> (MeshPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let (built, outcome, _, _) = create_mesh_with_cache_and_opts(dev, cache, dss_opt, desc)?
+    (move built, outcome)
+}
+
+/// Compile a `MeshPipeline` backed by both `stage_cache` (Tier-1 `.metallib`
+/// disk probe + single-flight) and `cache` (Tier-2 `MTL4Archive` probe),
+/// emitting a `records.p2m` entry when a global `RecipeWriter` is configured.
+/// Matches `ComputePipeline.create_with_disk_cache` / `GraphicsPipeline.create_with_disk_cache`.
+pub fn MeshPipeline.create_with_disk_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    stage_cache: std.sync.Shared<std.sync.Mutex<StageCache>>,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: MeshPipelineDesc,
+) -> (MeshPipeline, PsoBuildStats) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let compiler = cache.retain_compiler()
+    if compiler.is_null() {
+        fail .Unavailable { message: "PipelineCache is closed" }
+    }
+    defer port_metal4.release(compiler.handle())
+    sync_stage_cache_from_pipeline_cache(cache, stage_cache)
+    let stats = PsoBuildStats.zero()
+    let pso_key = desc.cache_key()
+    let warm_pso = cache.is_warm_render_key(pso_key)
+    let (prep, t2) = prepare_mesh_with_stage_cache(
+        dev, compiler, stage_cache, desc, pso_key, warm_pso, mut stats,
+    )?
+    let base_lbl = non_empty_label(desc.label, "d3d12-mesh")
+    let (obj_fd, mesh_fd, fs_fd) = match (try build_mesh_fn_descs(
+        prep,
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        port_metal4.FunctionConstants.null(),
+        desc,
+    )) {
+        .Ok(fds) => fds
+        .Err(e) => {
+            release_prepared_mesh_libs(prep)
+            fail e
+        }
+    }
+    defer {
+        if !obj_fd.is_null() { port_metal4.release(obj_fd.handle()) }
+        port_metal4.release(mesh_fd.handle())
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let archives = cache.retain_archives()
+    defer release_archive_slice(archives.view_of())
+    let pso = match probe_mesh_v4_archives(
+        archives.view_of(), obj_fd, mesh_fd, fs_fd, desc.linking, prep.colors.view_of(), prep.opts, base_lbl,
+    ) {
+        .Some(hit) => {
+            stats.archive_hit = true
+            hit
+        }
+        .None => {
+            if metal_core.pipeline.is_archive_only_mode() {
+                release_prepared_mesh_libs(prep)
+                fail .Unavailable { message: "mesh pipeline ${prep.ms_stage.entry} missed loaded MTL4 archives in archive-only mode" }
+            }
+            match (try with_stage_compile_gate(stage_cache) {
+                match (try port_metal4.MeshRenderPipeline.new_v4(
+                    compiler, [], port_metal4.PipelineSerializer.null(),
+                    obj_fd, mesh_fd, fs_fd, desc.linking,
+                    prep.colors.view_of(), prep.opts, base_lbl,
+                )) {
+                    .Ok(p) => .Ok(p)
+                    .Err(e) => .Err(err_from_metal(e))
+                }
+            }) {
+                .Ok(p) => p
+                .Err(e) => {
+                    release_prepared_mesh_libs(prep)
+                    fail e
+                }
+            }
+        }
+    }
+    if !stats.archive_hit {
+        if (try cache.flush_if_threshold()) is .Err(fe) {
+            let _ = fe.message()
+        }
+    }
+    stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
+    let built = finalize_mesh(dev, prep, pso, dss_opt, desc)?
+    try_record_global_mesh_recipe(desc)
+    (move built, stats)
+}

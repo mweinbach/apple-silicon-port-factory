@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 tests for G0-5 function-constant DXIL pipelines in `d3d12-replay`.
+namespace d3d12_replay
+
+priv fn read_replay_fixture(suffix: str) -> Vec<u8> needs { std.sys.Fs } {
+    let prefixes: [str; 3] = ["../", "../../../", ""]
+    for i in 0u64..3u64 {
+        let p = "${prefixes[i]}$suffix"
+        if (try std.sys.Fs.read_regular_bounded_nofollow(p, 2u64 * 1024u64 * 1024u64)) is .Ok(buf) {
+            return std.bytes.Bytes.into_vec(move buf)
+        }
+    }
+    assert false
+    []
+}
+
+test "metal backend replays typed buffer dxil and supports function constant pipelines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, ReplaySha256Ffi } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let tbuf_blob = read_replay_fixture("crates/dxil-metal/src/native_dxil/fixtures/typed_float.dxil")
+        let (src, tr) = prepare_dxil_source(tbuf_blob.view_of(), .None, shader_types.CompileOptions.default(), "compute")?
+        assert tr.stage == .Compute
+        let _ = src
+
+        // Replay `typed_float.dxil` through `MetalBackend` (zero Unsupported / Failed).
+        let w = trace_format.Writer.new()
+        w.write(.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+        w.write(.CreateComputePipelineState {
+            device: 0x10, pso: 0x21, root_signature: 0, cs: tbuf_blob.view_of(), flags: 0
+        }, 0, 2)?
+        let (rep, _) = replay_metal(w.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert rep.failed.total == 0u64
+        assert rep.unsupported_total() == 0u64
+
+        // Translate DXIL with `req.function_constants = true` (`needs_function_constants == true`)
+        // and compile via `MetalBackend.psos` (matching the removed Unsupported guard at line 1165).
+        let req = native_dxil.CompileRequest.default_for(tbuf_blob.view_of())
+        req.function_constants = true
+        let fc_tr = native_dxil.translate(req)?
+        assert fc_tr.reflection.needs_function_constants
+
+        let b = MetalBackend.open(MetalCaptureConfig { enabled: false })?
+        defer b.destroy()
+        let cid = b.psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+            shader: .Msl { source: fc_tr.msl.clone(), entry: fc_tr.entry_name.clone() }
+            threadgroup_size: .Some(fc_tr.numthreads)
+            reflection: .Some(fc_tr.reflection.clone())
+            label: "replay-fc-cs"
+        })?
+        assert b.psos.contains_compute_pso(cid)
+        let sp = b.psos.specialize_compute_pso(cid, d3d12_pipeline.StageSpecMasks.with_flags(1u32))?
+        port_metal4.release(sp.handle())
+
+        // Graphics DXIL with `function_constants: true` also compiles via `MetalBackend.psos`.
+        let vs_blob = read_replay_fixture("crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")
+        let ps_blob = read_replay_fixture("crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")
+        let vreq = native_dxil.CompileRequest.default_for(vs_blob.view_of())
+        vreq.function_constants = true
+        let vtr = native_dxil.translate(vreq)?
+        let preq = native_dxil.CompileRequest.default_for(ps_blob.view_of())
+        preq.function_constants = true
+        let ptr = native_dxil.translate(preq)?
+        assert vtr.reflection.needs_function_constants && ptr.reflection.needs_function_constants
+        let elems: Vec<shader_types.InputElement> = [
+            shader_types.InputElement {
+                semantic_name: "POSITION", semantic_index: 0, format: 2,
+                input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+                input_slot_class: d3d12_pipeline.INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+            }
+            shader_types.InputElement {
+                semantic_name: "DATA", semantic_index: 3, format: 16,
+                input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+                input_slot_class: d3d12_pipeline.INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+            }
+            shader_types.InputElement {
+                semantic_name: "TAG", semantic_index: 0, format: 43,
+                input_slot: 0, aligned_byte_offset: shader_types.APPEND_ALIGNED_ELEMENT,
+                input_slot_class: d3d12_pipeline.INPUT_CLASS_PER_VERTEX, instance_data_step_rate: 0
+            }
+        ]
+        let gid = b.psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+            vs: .Msl { source: vtr.msl.clone(), entry: vtr.entry_name.clone() }
+            ps: .Some(.Msl { source: ptr.msl.clone(), entry: ptr.entry_name.clone() })
+            input_elements: elems
+            vs_reflection: .Some(vtr.reflection.clone())
+            ps_reflection: .Some(ptr.reflection.clone())
+            rtv_formats: [28u32]
+            label: "replay-fc-gfx"
+        })?
+        assert b.psos.contains_graphics_pso(gid)
+    }
+}

@@ -66,6 +66,14 @@ pub struct GraphicsPipelineDesc {
     pub support_fs_binary_link: bool = false
     pub pso_opt_v2: bool = false
     pub compile_opts: ShaderCompileOptions = ShaderCompileOptions {}
+    /// Optional VS Metal function-constant specialization masks (all zero = default).
+    pub vs_spec: StageSpecMasks = StageSpecMasks {}
+    /// Optional PS Metal function-constant specialization masks (all zero = default).
+    pub ps_spec: StageSpecMasks = StageSpecMasks {}
+    /// Optional VS reflection metadata for pre-lowered MSL / metallib inputs.
+    pub vs_reflection: Option<shader_types.ShaderReflection> = .None
+    /// Optional PS reflection metadata for pre-lowered MSL / metallib inputs.
+    pub ps_reflection: Option<shader_types.ShaderReflection> = .None
     pub label: str = ""
 }
 
@@ -238,7 +246,11 @@ pub fn GraphicsPipelineDesc.cache_key(d: GraphicsPipelineDesc) -> shader_types.H
     k.u32(if d.support_fs_binary_link { 1 } else { 0 })
     k.u32(if d.pso_opt_v2 { 1 } else { 0 })
     hash_shader_compile_opts(d.compile_opts, mut k)
-    k.finish()
+    let base = k.finish()
+    let k1 = mix_reflection_fc_key(base, SPEC_STAGE_VERTEX, d.vs_reflection)
+    let k2 = mix_reflection_fc_key(k1, SPEC_STAGE_FRAGMENT, d.ps_reflection)
+    let k3 = mix_spec_cache_key(k2, SPEC_STAGE_VERTEX, d.vs_spec)
+    mix_spec_cache_key(k3, SPEC_STAGE_FRAGMENT, d.ps_spec)
 }
 
 /// Resolve effective `rasterizationEnabled` for a graphics pipeline.
@@ -509,6 +521,14 @@ priv fn build_prepared_graphics(
     let rast_enabled = vg.rast_enabled
     let topo_class = vg.topo_class
     let dsv_mtl = vg.dsv_mtl
+    vs_stage.reflection = merge_stage_reflection(move vs_stage.reflection, desc.vs_reflection)
+    ps_stage = match move ps_stage {
+        .Some(ps) => {
+            ps.reflection = merge_stage_reflection(move ps.reflection, desc.ps_reflection)
+            .Some(move ps)
+        }
+        .None => .None
+    }
 
     let il_res: Result<InputLayout, PipelineError> = match desc.raw_input_layout {
         .Some(il) => .Ok(il.clone())
@@ -816,36 +836,60 @@ pub fn GraphicsPipeline.create_v2_cached(
         .None => (port_metal4.Library.null(), "")
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
-    let pso_opt: Option<port_metal4.RenderPipeline> = .None
-    let ai = archives.len()
-    while ai > 0u64 {
-        ai -= 1u64
-        let arc = archives[ai]
-        if arc.is_null() { continue }
-        if (try port_metal4.RenderPipeline.new_v2(
-            port_metal4.Compiler.null(),
-            arc,
-            port_metal4.PipelineSerializer.null(),
-            prep.vs_stage.lib, prep.vs_stage.entry,
-            fs_lib, fs_name,
-            prep.input_layout.attributes.view_of(),
-            prep.input_layout.layouts.view_of(),
-            prep.colors.view_of(),
-            prep.opts,
-            lbl,
-        )) is .Ok(hit) {
-            pso_opt = .Some(hit)
-            stats.archive_hit = true
-            break
+    let pso: port_metal4.RenderPipeline = if graphics_needs_specialization(prep) {
+        let (vs_fd, fs_fd) = match (try build_graphics_fn_descs(
+            prep, port_metal4.FunctionConstants.null(), port_metal4.FunctionConstants.null(),
+            desc.vs_spec, desc.ps_spec,
+        )) {
+            .Ok(fds) => fds
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail e
+            }
         }
-    }
-    let pso = match pso_opt {
-        .Some(hit) => hit
-        .None => match (try with_stage_compile_gate(stage_cache) {
-            match (try port_metal4.RenderPipeline.new_v2(
-                compiler,
-                port_metal4.Archive.null(),
-                serializer,
+        defer {
+            port_metal4.release(vs_fd.handle())
+            if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+        }
+        let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+        let no_link = port_metal4.StageLinkingV4.none()
+        match probe_render_v4_archives(
+            archives, vs_fd, fs_fd, no_link,
+            prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
+            prep.opts, lbl,
+        ) {
+            .Some(hit) => {
+                stats.archive_hit = true
+                hit
+            }
+            .None => match (try with_stage_compile_gate(stage_cache) {
+                match (try port_metal4.RenderPipeline.new_v4(
+                    compiler, [], serializer, vs_fd, fs_fd, no_link,
+                    prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
+                    prep.opts, lbl,
+                )) {
+                    .Ok(p) => .Ok(p)
+                    .Err(e) => .Err(err_from_metal(e))
+                }
+            }) {
+                .Ok(p) => p
+                .Err(e) => {
+                    release_prepared_graphics_libs(prep)
+                    fail e
+                }
+            }
+        }
+    } else {
+        let pso_opt: Option<port_metal4.RenderPipeline> = .None
+        let ai = archives.len()
+        while ai > 0u64 {
+            ai -= 1u64
+            let arc = archives[ai]
+            if arc.is_null() { continue }
+            if (try port_metal4.RenderPipeline.new_v2(
+                port_metal4.Compiler.null(),
+                arc,
+                port_metal4.PipelineSerializer.null(),
                 prep.vs_stage.lib, prep.vs_stage.entry,
                 fs_lib, fs_name,
                 prep.input_layout.attributes.view_of(),
@@ -853,15 +897,36 @@ pub fn GraphicsPipeline.create_v2_cached(
                 prep.colors.view_of(),
                 prep.opts,
                 lbl,
-            )) {
-                .Ok(p) => .Ok(p)
-                .Err(e) => .Err(err_from_metal(e))
+            )) is .Ok(hit) {
+                pso_opt = .Some(hit)
+                stats.archive_hit = true
+                break
             }
-        }) {
-            .Ok(p) => p
-            .Err(e) => {
-                release_prepared_graphics_libs(prep)
-                fail e
+        }
+        match pso_opt {
+            .Some(hit) => hit
+            .None => match (try with_stage_compile_gate(stage_cache) {
+                match (try port_metal4.RenderPipeline.new_v2(
+                    compiler,
+                    port_metal4.Archive.null(),
+                    serializer,
+                    prep.vs_stage.lib, prep.vs_stage.entry,
+                    fs_lib, fs_name,
+                    prep.input_layout.attributes.view_of(),
+                    prep.input_layout.layouts.view_of(),
+                    prep.colors.view_of(),
+                    prep.opts,
+                    lbl,
+                )) {
+                    .Ok(p) => .Ok(p)
+                    .Err(e) => .Err(err_from_metal(e))
+                }
+            }) {
+                .Ok(p) => p
+                .Err(e) => {
+                    release_prepared_graphics_libs(prep)
+                    fail e
+                }
             }
         }
     }
@@ -921,15 +986,123 @@ priv fn finalize_graphics(
     }
 }
 
-/// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v2`,
-/// optionally retaining a pre-cached `DepthStencilState` when `dss_opt` is `.Some`.
-pub fn GraphicsPipeline.create_with_dss(
+priv fn graphics_needs_specialization(prep: PreparedGraphics) -> bool {
+    if stage_needs_specialization(prep.vs_stage.reflection) {
+        return true
+    }
+    match prep.ps_stage {
+        .Some(ps) => stage_needs_specialization(ps.reflection)
+        .None => false
+    }
+}
+
+priv fn build_graphics_fn_descs(
+    prep: PreparedGraphics,
+    vs_constants: port_metal4.FunctionConstants,
+    fs_constants: port_metal4.FunctionConstants,
+    vs_masks: StageSpecMasks,
+    ps_masks: StageSpecMasks,
+) -> (port_metal4.FunctionDescriptor, port_metal4.FunctionDescriptor) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let vs_fd = specialize_function_descriptor(
+        prep.vs_stage.lib, prep.vs_stage.entry, prep.vs_stage.reflection, vs_masks, vs_constants, "",
+    )?
+    let fs_fd = port_metal4.FunctionDescriptor.null()
+    if prep.ps_stage is .Some(ps) {
+        fs_fd = match (try specialize_function_descriptor(
+            ps.lib, ps.entry, ps.reflection, ps_masks, fs_constants, "",
+        )) {
+            .Ok(f) => f
+            .Err(e) => {
+                port_metal4.release(vs_fd.handle())
+                fail e
+            }
+        }
+    }
+    (vs_fd, fs_fd)
+}
+
+priv fn compile_graphics_specialized_with_cache(
+    compiler: port_metal4.Compiler,
+    cache: metal_core.pipeline.PipelineCache,
+    prep: PreparedGraphics,
+    vs_masks: StageSpecMasks,
+    ps_masks: StageSpecMasks,
+    lbl: str,
+) -> (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let (vs_fd, fs_fd) = build_graphics_fn_descs(
+        prep, port_metal4.FunctionConstants.null(), port_metal4.FunctionConstants.null(),
+        vs_masks, ps_masks,
+    )?
+    defer {
+        port_metal4.release(vs_fd.handle())
+        if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+    }
+    let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+    let no_link = port_metal4.StageLinkingV4.none()
+    let archives = cache.retain_archives()
+    defer release_archive_slice(archives.view_of())
+    if probe_render_v4_archives(
+        archives.view_of(), vs_fd, fs_fd, no_link,
+        prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
+        prep.opts, lbl,
+    ) is .Some(hit) {
+        return (hit, .ArchiveHit)
+    }
+    if metal_core.pipeline.is_archive_only_mode() {
+        fail .Unavailable { message: "render pipeline ${prep.vs_stage.entry} missed loaded MTL4 archives in archive-only mode" }
+    }
+    let pso = try {
+        port_metal4.RenderPipeline.new_v4(
+            compiler, [], port_metal4.PipelineSerializer.null(), vs_fd, fs_fd, no_link,
+            prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
+            prep.opts, lbl,
+        )?
+    } catch {
+        e => fail err_from_metal(e)
+    }
+    (pso, .Compiled)
+}
+
+priv fn create_graphics_with_dss_and_opts(
     dev: port_metal4.Device,
     compiler: port_metal4.Compiler,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
-) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+) -> (GraphicsPipeline, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi } fails { PipelineError } {
     let prep = prepare_graphics(dev, compiler, desc)?
+    let lbl = non_empty_label(desc.label, "d3d12-gfx")
+    let opts = prep.opts
+    let colors = prep.colors.clone()
+    if graphics_needs_specialization(prep) {
+        let (vs_fd, fs_fd) = match (try build_graphics_fn_descs(
+            prep, port_metal4.FunctionConstants.null(), port_metal4.FunctionConstants.null(),
+            desc.vs_spec, desc.ps_spec,
+        )) {
+            .Ok(fds) => fds
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail e
+            }
+        }
+        defer {
+            port_metal4.release(vs_fd.handle())
+            if !fs_fd.is_null() { port_metal4.release(fs_fd.handle()) }
+        }
+        let layouts_v3 = convert_layouts_v2_to_v3(prep.input_layout.layouts.view_of())
+        let pso = match (try port_metal4.RenderPipeline.new_v4(
+            compiler, [], port_metal4.PipelineSerializer.null(),
+            vs_fd, fs_fd, port_metal4.StageLinkingV4.none(),
+            prep.input_layout.attributes.view_of(), layouts_v3.view_of(), prep.colors.view_of(),
+            prep.opts, lbl,
+        )) {
+            .Ok(p) => p
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail err_from_metal(e)
+            }
+        }
+        return (finalize_graphics(dev, prep, pso, dss_opt, desc)?, opts, colors)
+    }
     let (fs_lib, fs_name): (port_metal4.Library, str) = match prep.ps_stage {
         .Some(ps) => (ps.lib, ps.entry.clone())
         .None => (port_metal4.Library.null(), "")
@@ -944,7 +1117,7 @@ pub fn GraphicsPipeline.create_with_dss(
         prep.input_layout.layouts.view_of(),
         prep.colors.view_of(),
         prep.opts,
-        non_empty_label(desc.label, "d3d12-gfx"),
+        lbl,
     )
     let pso = match pso_res {
         .Ok(p) => p
@@ -953,7 +1126,35 @@ pub fn GraphicsPipeline.create_with_dss(
             fail err_from_metal(e)
         }
     }
-    finalize_graphics(dev, prep, pso, dss_opt, desc)?
+    (finalize_graphics(dev, prep, pso, dss_opt, desc)?, opts, colors)
+}
+
+/// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v2`
+/// (or `new_v4` with `FunctionConstants` when VS or PS declares function constants),
+/// optionally retaining a pre-cached `DepthStencilState` when `dss_opt` is `.Some`.
+pub fn GraphicsPipeline.create_with_dss(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    let (built, _, _) = create_graphics_with_dss_and_opts(dev, compiler, dss_opt, desc)?
+    built
+}
+
+/// Compile a `GraphicsPipeline` with explicit per-stage `MTLFunctionConstantValues`.
+pub fn GraphicsPipeline.create_with_constants(
+    dev: port_metal4.Device,
+    compiler: port_metal4.Compiler,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    vs_constants: port_metal4.FunctionConstants,
+    fs_constants: port_metal4.FunctionConstants,
+    desc: GraphicsPipelineDesc,
+) -> GraphicsPipeline needs { port_metal4.Metal4Ffi } fails { PipelineError } {
+    GraphicsPipeline.create_v4(
+        dev, compiler, [], port_metal4.PipelineSerializer.null(), dss_opt,
+        port_metal4.StageLinkingV4.none(), vs_constants, fs_constants, desc,
+    )?
 }
 
 /// Compile a `GraphicsPipeline` via `port_metal4.RenderPipeline.new_v2` and
@@ -976,19 +1177,34 @@ pub fn GraphicsPipeline.create_on_device(
     GraphicsPipeline.create(dev, compiler, desc)?
 }
 
-/// Compile a `GraphicsPipeline` backed by `metal_core.pipeline.PipelineCache`.
-pub fn GraphicsPipeline.create_with_cache(
+priv fn create_graphics_with_cache_and_opts(
     dev: port_metal4.Device,
     cache: metal_core.pipeline.PipelineCache,
     dss_opt: Option<port_metal4.DepthStencilState>,
     desc: GraphicsPipelineDesc,
-) -> (GraphicsPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind, port_metal4.RenderPipelineOpts, Vec<port_metal4.ColorAttachmentDesc>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
     let compiler = cache.retain_compiler()
     if compiler.is_null() {
         fail .Unavailable { message: "PipelineCache is closed" }
     }
     defer port_metal4.release(compiler.handle())
     let prep = prepare_graphics(dev, compiler, desc)?
+    let lbl = non_empty_label(desc.label, "d3d12-gfx")
+    let opts = prep.opts
+    let colors = prep.colors.clone()
+    if graphics_needs_specialization(prep) {
+        let (pso, outcome) = match (try compile_graphics_specialized_with_cache(
+            compiler, cache, prep, desc.vs_spec, desc.ps_spec, lbl,
+        )) {
+            .Ok(pair) => pair
+            .Err(e) => {
+                release_prepared_graphics_libs(prep)
+                fail e
+            }
+        }
+        let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
+        return (built, outcome, opts, colors)
+    }
     if prep.v1_compatible {
         let v1_layouts: Vec<port_metal4.VertexLayoutDesc> = Vec.with_capacity(prep.input_layout.layouts.len())
         for i in 0u64..prep.input_layout.layouts.len() {
@@ -1008,12 +1224,12 @@ pub fn GraphicsPipeline.create_with_cache(
             depth_format: prep.dsv_mtl_format
             topology_class: prep.topology_class
             sample_count: prep.sample_count
-            label: non_empty_label(desc.label, "d3d12-gfx")
+            label: lbl
         }
         match (try cache.render_pipeline_with_meta(.Some(prep.key), mc_desc)) {
             .Ok((pso, meta)) => {
                 let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
-                return (built, meta.outcome)
+                return (built, meta.outcome, opts, colors)
             }
             .Err(e) => {
                 release_prepared_graphics_libs(prep)
@@ -1033,7 +1249,7 @@ pub fn GraphicsPipeline.create_with_cache(
         prep.input_layout.layouts.view_of(),
         prep.colors.view_of(),
         prep.opts,
-        non_empty_label(desc.label, "d3d12-gfx"),
+        lbl,
     )) {
         .Ok(pair) => pair
         .Err(e) => {
@@ -1042,7 +1258,18 @@ pub fn GraphicsPipeline.create_with_cache(
         }
     }
     let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
-    (built, meta.outcome)
+    (built, meta.outcome, opts, colors)
+}
+
+/// Compile a `GraphicsPipeline` backed by `metal_core.pipeline.PipelineCache`.
+pub fn GraphicsPipeline.create_with_cache(
+    dev: port_metal4.Device,
+    cache: metal_core.pipeline.PipelineCache,
+    dss_opt: Option<port_metal4.DepthStencilState>,
+    desc: GraphicsPipelineDesc,
+) -> (GraphicsPipeline, shader_types.CacheOutcomeKind) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { PipelineError } {
+    let (built, outcome, _, _) = create_graphics_with_cache_and_opts(dev, cache, dss_opt, desc)?
+    (built, outcome)
 }
 
 /// Compile a `GraphicsPipeline` backed by both `stage_cache` (Tier-1 `.metallib`
@@ -1070,30 +1297,46 @@ pub fn GraphicsPipeline.create_with_disk_cache(
         .None => (port_metal4.Library.null(), "")
     }
     let lbl = non_empty_label(desc.label, "d3d12-gfx")
-    let (pso, meta) = match (try cache.probe_or_compile_render_v2(
-        .Some(prep.key),
-        prep.vs_stage.lib, prep.vs_stage.entry,
-        fs_lib, fs_name,
-        prep.input_layout.attributes.view_of(),
-        prep.input_layout.layouts.view_of(),
-        prep.colors.view_of(),
-        prep.opts,
-        lbl,
-    )) {
-        .Ok(pair) => pair
-        .Err(e) => {
-            release_prepared_graphics_libs(prep)
-            fail err_from_core(e)
+    let (pso, outcome): (port_metal4.RenderPipeline, shader_types.CacheOutcomeKind) =
+        if graphics_needs_specialization(prep) {
+            match (try with_stage_compile_gate_ex(stage_cache, warm_pso) {
+                try compile_graphics_specialized_with_cache(
+                    compiler, cache, prep, desc.vs_spec, desc.ps_spec, lbl,
+                )
+            }) {
+                .Ok(pair) => pair
+                .Err(e) => {
+                    release_prepared_graphics_libs(prep)
+                    fail e
+                }
+            }
+        } else {
+            match (try cache.probe_or_compile_render_v2(
+                .Some(prep.key),
+                prep.vs_stage.lib, prep.vs_stage.entry,
+                fs_lib, fs_name,
+                prep.input_layout.attributes.view_of(),
+                prep.input_layout.layouts.view_of(),
+                prep.colors.view_of(),
+                prep.opts,
+                lbl,
+            )) {
+                .Ok((p, meta)) => (p, meta.outcome)
+                .Err(e) => {
+                    release_prepared_graphics_libs(prep)
+                    fail err_from_core(e)
+                }
+            }
         }
-    }
-    stats.archive_hit = meta.outcome == .ArchiveHit
-    if meta.outcome == .Compiled {
+    stats.archive_hit = outcome == .ArchiveHit
+    if outcome == .Compiled {
         if (try cache.flush_if_threshold()) is .Err(fe) {
             let _ = fe.message()
         }
     }
     stats.pso_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t2)
     let built = finalize_graphics(dev, prep, pso, dss_opt, desc)?
+    try_record_global_graphics_recipe(desc)
     (move built, stats)
 }
 

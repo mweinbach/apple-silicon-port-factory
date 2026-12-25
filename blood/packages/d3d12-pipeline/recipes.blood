@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Optional portable `records.p2m` `RecipeWriter` recording hooks for
+/// `d3d12_pipeline` (zero overhead when unset).
+///
+/// Mirrors `crates/d3d12-metal/src/metal/pso_manifest.rs` and emits portable
+/// `pso_manifest.PsoRecipe` records plus content-addressed `blobs/` entries
+/// for DXBC/DXIL pipelines (skipping non-portable raw MSL / `.metallib` inputs).
+namespace d3d12_pipeline
+
+/// Reserved `port_guest_mem` process-global atomic slot storing the optional
+/// `Shared<Mutex<GlobalRecipeState>>` handle (`0` = never configured).
+pub const GLOBAL_SLOT_RECIPE_WRITER: u32 = 32u32
+
+@derive(Copy)
+priv struct GlobalRecipeState {
+    writer: Option<metal_core.recipes.RecipeWriter>
+    owned: bool
+}
+
+priv fn global_recipe_slot() -> Option<std.sync.Shared<std.sync.Mutex<GlobalRecipeState>>> needs { port_guest_mem.GuestMemSys } {
+    metal_core.get_or_init_shared_slot<std.sync.Mutex<GlobalRecipeState>>(
+        GLOBAL_SLOT_RECIPE_WRITER,
+        { => std.sync.Shared.new_mutex(GlobalRecipeState { writer: .None, owned: false }) },
+        { move s => std.sync.Shared.release_mutex(move s) },
+    )
+}
+
+/// Install or clear the process-wide optional `metal_core.recipes.RecipeWriter`
+/// consulted by `create_with_disk_cache` and `PipelineStore.create_*_pso_recording`.
+///
+/// Passing `.Some(w)` does **not** transfer ownership; the caller retains
+/// ownership of `w` (or passes `metal_core.recipes.global_writer()`). Passing
+/// `.None` disables recording and closes any writer previously opened via
+/// `set_recipe_path`.
+pub fn set_recipe_writer(
+    writer: Option<metal_core.recipes.RecipeWriter>,
+) needs { port_guest_mem.GuestMemSys } {
+    if writer.is_none() && port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_RECIPE_WRITER) == 0u64 {
+        return
+    }
+    let .Some(g) = global_recipe_slot() else { return }
+    defer std.sync.Shared.release_mutex(move g)
+    let to_close: Option<metal_core.recipes.RecipeWriter> = std.sync.Shared.with_mutex(g) { mut st =>
+        let old = if st.owned { st.writer } else { .None }
+        st.writer = writer
+        st.owned = false
+        old
+    }
+    if to_close is .Some(w) {
+        w.close()
+    }
+}
+
+/// Return the active process-wide `RecipeWriter`, or `.None` when unset.
+/// Performs a single atomic load when never configured. Do **not** call `.close()`
+/// on the returned handle.
+pub fn recipe_writer() -> Option<metal_core.recipes.RecipeWriter> needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(GLOBAL_SLOT_RECIPE_WRITER)
+    let .Some(g) = metal_core.clone_shared_box<std.sync.Mutex<GlobalRecipeState>>(raw) else {
+        return .None
+    }
+    defer std.sync.Shared.release_mutex(move g)
+    std.sync.Shared.with_mutex(g) { mut st => st.writer }
+}
+
+/// Open and install a process-wide owned `RecipeWriter` rooted at `dir`, or
+/// clear and close any active writer when `dir` is `.None` / empty / `"0"` / `"off"`.
+pub fn set_recipe_path(
+    dir: Option<str>,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } fails { PipelineError } {
+    let norm = normalize_opt_dir(dir)
+    let .Some(target) = norm else {
+        set_recipe_writer(.None)
+        return
+    }
+    let opened = try { metal_core.recipes.RecipeWriter.open(target)? } catch {
+        e => fail err_from_core(e)
+    }
+    let .Some(g) = global_recipe_slot() else {
+        opened.close()
+        fail .Unavailable { message: "failed to allocate d3d12_pipeline recipe writer slot" }
+    }
+    defer std.sync.Shared.release_mutex(move g)
+    let to_close: Option<metal_core.recipes.RecipeWriter> = std.sync.Shared.with_mutex(g) { mut st =>
+        let old = if st.owned { st.writer } else { .None }
+        st.writer = .Some(opened)
+        st.owned = true
+        old
+    }
+    if to_close is .Some(w) {
+        w.close()
+    }
+}
+
+/// Return the manifest directory of the active process-wide `RecipeWriter`,
+/// or `.None` when recipe recording is disabled.
+pub fn record_recipe_path() -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let .Some(w) = recipe_writer() else { return .None }
+    let d = w.dir()
+    if d.is_empty() { .None } else { .Some(d) }
+}
+
+/// Return `true` iff a process-wide `RecipeWriter` is currently installed.
+pub fn recipe_writer_is_configured() -> bool needs { port_guest_mem.GuestMemSys } {
+    recipe_writer().is_some()
+}
+
+/// Buffered portable recipe awaiting a `std.sys.Fs`-capable flush (used when
+/// `PipelineStore.set_recipe_writer` is enabled for callers such as `win32-d3d11`
+/// that invoke `PipelineStore.create_*_pso` without `std.sys.Fs`).
+priv struct PendingRecipe {
+    key: shader_types.Hash128
+    payload: Vec<u8>
+    blobs: Vec<(shader_types.Hash128, Vec<u8>)>
+    taint_ledger: bool
+}
+
+priv fn blend_to_portable(b: BlendDesc) -> pso_manifest.PortableBlendDesc {
+    let rts: [pso_manifest.PortableRtBlendDesc; 8] = [pso_manifest.PortableRtBlendDesc {}; 8]
+    for i in 0u64..8u64 {
+        let rt = b.render_target[i]
+        rts[i] = pso_manifest.PortableRtBlendDesc {
+            blend_enable: rt.blend_enable
+            logic_op_enable: rt.logic_op_enable
+            src_blend: rt.src_blend
+            dest_blend: rt.dest_blend
+            blend_op: rt.blend_op
+            src_blend_alpha: rt.src_blend_alpha
+            dest_blend_alpha: rt.dest_blend_alpha
+            blend_op_alpha: rt.blend_op_alpha
+            logic_op: rt.logic_op
+            render_target_write_mask: rt.render_target_write_mask
+        }
+    }
+    pso_manifest.PortableBlendDesc {
+        alpha_to_coverage_enable: b.alpha_to_coverage_enable
+        independent_blend_enable: b.independent_blend_enable
+        render_target: rts
+    }
+}
+
+priv fn portable_shader_bytes(src: ShaderSource) -> Option<(shader_types.Hash128, Vec<u8>)> {
+    match src {
+        .Dxil { bytes } => {
+            if bytes.is_empty() { return .None }
+            .Some((shader_types.hash128(bytes.view_of()), bytes.clone()))
+        }
+        .Dxbc { bytes } => {
+            if bytes.is_empty() { return .None }
+            .Some((shader_types.hash128(bytes.view_of()), bytes.clone()))
+        }
+        .Msl { .. } | .Metallib { .. } => .None
+    }
+}
+
+priv fn collect_root_sig_blob(
+    rs_opt: Option<dxbc_core.RootSignatureDesc>,
+    explicit_hash: shader_types.Hash128,
+    mut blobs: Vec<(shader_types.Hash128, Vec<u8>)>,
+) -> shader_types.Hash128 {
+    match rs_opt {
+        .Some(rs) => match (try rs.to_rts0()) {
+            .Ok(raw) => {
+                let h = shader_types.hash128(raw.view_of())
+                blobs.push((h, move raw))
+                h
+            }
+            .Err(_) => explicit_hash
+        }
+        .None => explicit_hash
+    }
+}
+
+priv fn build_pending_compute_recipe(desc: ComputePipelineDesc) -> Option<PendingRecipe> {
+    let .Some((cs_hash, cs_bytes)) = portable_shader_bytes(desc.shader) else { return .None }
+    let blobs: Vec<(shader_types.Hash128, Vec<u8>)> = Vec.with_capacity(2u64)
+    let rs_hash = collect_root_sig_blob(desc.root_signature, desc.root_sig_hash, mut blobs)
+    blobs.push((cs_hash, move cs_bytes))
+    let recipe = pso_manifest.PsoRecipe.Compute {
+        rs_hash
+        cs_hash
+        pin_tg: desc.pin_threadgroup_size
+        immut_opt: false
+    }
+    let payload = pso_manifest.encode_recipe(recipe)
+    let key = shader_types.hash128(payload.view_of())
+    .Some(PendingRecipe {
+        key
+        payload
+        blobs
+        taint_ledger: desc.spec.has_tbuf_masks()
+    })
+}
+
+priv fn build_pending_graphics_recipe(desc: GraphicsPipelineDesc) -> Option<PendingRecipe> {
+    let .Some((vs_hash, vs_bytes)) = portable_shader_bytes(desc.vs) else { return .None }
+    let blobs: Vec<(shader_types.Hash128, Vec<u8>)> = Vec.with_capacity(3u64)
+    let rs_hash = collect_root_sig_blob(desc.root_signature, desc.root_sig_hash, mut blobs)
+    blobs.push((vs_hash, move vs_bytes))
+    let ps_hash: Option<shader_types.Hash128> = match desc.ps {
+        .Some(ps) => {
+            let .Some((ph, pb)) = portable_shader_bytes(ps) else { return .None }
+            blobs.push((ph, move pb))
+            .Some(ph)
+        }
+        .None => .None
+    }
+    let sc = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
+    let recipe = pso_manifest.PsoRecipe.Graphics {
+        rs_hash
+        vs_hash
+        ps_hash
+        blend: blend_to_portable(desc.blend)
+        sample_mask: desc.sample_mask
+        input_layout: desc.input_elements.clone()
+        strip_cut: desc.strip_cut_value
+        topology_type: desc.topology_type
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        sample_count: sc
+        lazy_icb: false
+        with_icb: desc.support_icb
+        immut_opt: false
+        pso_opt_v2: desc.pso_opt_v2
+    }
+    let payload = pso_manifest.encode_recipe(recipe)
+    let key = shader_types.hash128(payload.view_of())
+    .Some(PendingRecipe {
+        key
+        payload
+        blobs
+        taint_ledger: desc.vs_spec.has_tbuf_masks() || desc.ps_spec.has_tbuf_masks()
+    })
+}
+
+priv fn build_pending_mesh_recipe(desc: MeshPipelineDesc) -> Option<PendingRecipe> {
+    let .Some((ms_hash, ms_bytes)) = portable_shader_bytes(desc.mesh) else { return .None }
+    let blobs: Vec<(shader_types.Hash128, Vec<u8>)> = Vec.with_capacity(4u64)
+    let rs_hash = collect_root_sig_blob(desc.root_signature, desc.root_signature_hash, mut blobs)
+    let as_hash: Option<shader_types.Hash128> = match desc.amplification {
+        .Some(amp) => {
+            let .Some((ah, ab)) = portable_shader_bytes(amp) else { return .None }
+            blobs.push((ah, move ab))
+            .Some(ah)
+        }
+        .None => .None
+    }
+    blobs.push((ms_hash, move ms_bytes))
+    let ps_hash: Option<shader_types.Hash128> = match desc.pixel {
+        .Some(ps) => {
+            let .Some((ph, pb)) = portable_shader_bytes(ps) else { return .None }
+            blobs.push((ph, move pb))
+            .Some(ph)
+        }
+        .None => .None
+    }
+    let sc = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
+    let recipe = pso_manifest.PsoRecipe.Mesh {
+        rs_hash
+        as_hash
+        ms_hash
+        ps_hash
+        blend: blend_to_portable(desc.blend)
+        sample_mask: desc.sample_mask
+        rtv_formats: desc.rtv_formats.clone()
+        dsv_format: desc.dsv_format
+        sample_count: sc
+        with_icb: desc.support_icb
+        immut_opt: false
+        pso_opt_v2: false
+    }
+    let payload = pso_manifest.encode_recipe(recipe)
+    let key = shader_types.hash128(payload.view_of())
+    let taint = desc.as_spec.has_tbuf_masks()
+        || desc.ms_spec.has_tbuf_masks()
+        || desc.ps_spec.has_tbuf_masks()
+    .Some(PendingRecipe {
+        key
+        payload
+        blobs
+        taint_ledger: taint
+    })
+}
+
+priv fn write_pending_recipe(
+    w: metal_core.recipes.RecipeWriter,
+    rec: PendingRecipe,
+) -> bool needs { std.sys.Fs } fails { PipelineError } {
+    if w.has_seen(rec.key) {
+        return false
+    }
+    for i in 0u64..rec.blobs.len() {
+        let (h, bytes) = rec.blobs[i]
+        try { w.ensure_blob_with_hash(h, bytes.view_of())? } catch {
+            e => fail err_from_core(e)
+        }
+    }
+    try { w.append_encoded_record(rec.key, rec.payload.view_of(), rec.taint_ledger)? } catch {
+        e => fail err_from_core(e)
+    }
+}
+
+/// Record a portable DXBC/DXIL `ComputePipelineDesc` (and its root-signature and
+/// shader blobs) into `w`. Returns `true` iff a new record was appended; returns
+/// `false` for duplicates or non-portable MSL/metallib inputs.
+pub fn record_compute_recipe(
+    w: metal_core.recipes.RecipeWriter,
+    desc: ComputePipelineDesc,
+) -> bool needs { std.sys.Fs } fails { PipelineError } {
+    let .Some(rec) = build_pending_compute_recipe(desc) else { return false }
+    write_pending_recipe(w, rec)?
+}
+
+/// Record a portable DXBC/DXIL `GraphicsPipelineDesc` into `w`.
+pub fn record_graphics_recipe(
+    w: metal_core.recipes.RecipeWriter,
+    desc: GraphicsPipelineDesc,
+) -> bool needs { std.sys.Fs } fails { PipelineError } {
+    let .Some(rec) = build_pending_graphics_recipe(desc) else { return false }
+    write_pending_recipe(w, rec)?
+}
+
+/// Record a portable DXBC/DXIL `MeshPipelineDesc` into `w`.
+pub fn record_mesh_recipe(
+    w: metal_core.recipes.RecipeWriter,
+    desc: MeshPipelineDesc,
+) -> bool needs { std.sys.Fs } fails { PipelineError } {
+    let .Some(rec) = build_pending_mesh_recipe(desc) else { return false }
+    write_pending_recipe(w, rec)?
+}
+
+/// Best-effort recording hook invoked after `ComputePipeline.create_with_disk_cache`.
+priv fn try_record_global_compute_recipe(
+    desc: ComputePipelineDesc,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(w) = recipe_writer() else { return }
+    let _ = (try record_compute_recipe(w, desc)).is_ok()
+}
+
+/// Best-effort recording hook invoked after `GraphicsPipeline.create_with_disk_cache`.
+priv fn try_record_global_graphics_recipe(
+    desc: GraphicsPipelineDesc,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(w) = recipe_writer() else { return }
+    let _ = (try record_graphics_recipe(w, desc)).is_ok()
+}
+
+/// Best-effort recording hook invoked after `MeshPipeline.create_with_disk_cache`.
+priv fn try_record_global_mesh_recipe(
+    desc: MeshPipelineDesc,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(w) = recipe_writer() else { return }
+    let _ = (try record_mesh_recipe(w, desc)).is_ok()
+}
+
+/// Encode `desc` as a portable `pso_manifest.PsoRecipe` (`.None` for MSL/metallib).
+pub fn build_compute_recipe(desc: ComputePipelineDesc) -> Option<pso_manifest.PsoRecipe> {
+    let .Some(rec) = build_pending_compute_recipe(desc) else { return .None }
+    match (try pso_manifest.decode_recipe(rec.payload.view_of())) {
+        .Ok(entry) => .Some(entry.recipe)
+        .Err(_) => .None
+    }
+}
+
+/// Encode `desc` as a portable `pso_manifest.PsoRecipe` (`.None` for MSL/metallib).
+pub fn build_graphics_recipe(desc: GraphicsPipelineDesc) -> Option<pso_manifest.PsoRecipe> {
+    let .Some(rec) = build_pending_graphics_recipe(desc) else { return .None }
+    match (try pso_manifest.decode_recipe(rec.payload.view_of())) {
+        .Ok(entry) => .Some(entry.recipe)
+        .Err(_) => .None
+    }
+}
+
+/// Encode `desc` as a portable `pso_manifest.PsoRecipe` (`.None` for MSL/metallib).
+pub fn build_mesh_recipe(desc: MeshPipelineDesc) -> Option<pso_manifest.PsoRecipe> {
+    let .Some(rec) = build_pending_mesh_recipe(desc) else { return .None }
+    match (try pso_manifest.decode_recipe(rec.payload.view_of())) {
+        .Ok(entry) => .Some(entry.recipe)
+        .Err(_) => .None
+    }
+}

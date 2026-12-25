@@ -1161,9 +1161,6 @@ priv fn prepare_dxil_source(
         native_dxil.Error.Unsupported(msg) => fail .Unsupported { reason: "$stage_name DXIL: $msg" }
         native_dxil.Error.Invalid(msg) => fail .Failed { message: "$stage_name DXIL: $msg" }
     }
-    if tr.reflection.needs_function_constants {
-        fail .Unsupported { reason: "$stage_name DXIL requires Metal function constants (not wired in d3d12-pipeline)" }
-    }
     let src = d3d12_pipeline.ShaderSource.Msl { source: tr.msl.clone(), entry: tr.entry_name.clone() }
     (src, tr)
 }
@@ -1623,6 +1620,7 @@ priv fn MetalBackend.handle_create_graphics_pso(
     let samples = if desc.sample_count == 0u32 { 1u32 } else { desc.sample_count }
 
     let raw_il: Option<d3d12_pipeline.InputLayout> = .None
+    let vs_refl_opt: Option<shader_types.ShaderReflection> = .None
     let vs_src = match identify_shader_format(desc.vs) {
         .Dxbc { .. } => d3d12_pipeline.ShaderSource.Dxbc { bytes: copy_slice_to_vec(desc.vs) }
         .Dxil { .. } => {
@@ -1635,6 +1633,7 @@ priv fn MetalBackend.handle_create_graphics_pso(
                     fail e
                 }
             }
+            vs_refl_opt = .Some(tr.reflection.clone())
             match tr.reflection.info {
                 .Vertex { inputs, .. } => {
                     if !inputs.is_empty() || !input_elements.is_empty() {
@@ -1659,6 +1658,7 @@ priv fn MetalBackend.handle_create_graphics_pso(
         .Unknown => fail .Failed { message: "CreateGraphicsPipelineState: unrecognized vertex shader bytecode" }
     }
 
+    let ps_refl_opt: Option<shader_types.ShaderReflection> = .None
     let ps_src: Option<d3d12_pipeline.ShaderSource> = if desc.ps.is_empty() {
         .None
     } else {
@@ -1677,13 +1677,14 @@ priv fn MetalBackend.handle_create_graphics_pso(
                 if (desc.sample_mask & full_mask) != full_mask {
                     ps_opts.sample_mask = .Some(desc.sample_mask & full_mask)
                 }
-                let (src, _) = match (try prepare_dxil_source(desc.ps, rs_opt.clone(), ps_opts, "pixel")) {
+                let (src, ps_tr) = match (try prepare_dxil_source(desc.ps, rs_opt.clone(), ps_opts, "pixel")) {
                     .Ok(v) => v
                     .Err(e) => {
                         if e is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
                         fail e
                     }
                 }
+                ps_refl_opt = .Some(ps_tr.reflection.clone())
                 .Some(src)
             }
             .Unknown => fail .Failed { message: "CreateGraphicsPipelineState: unrecognized pixel shader bytecode" }
@@ -1705,6 +1706,8 @@ priv fn MetalBackend.handle_create_graphics_pso(
         topology_type: desc.primitive_topology_type
         strip_cut_value: desc.ib_strip_cut_value
         sample_count: samples
+        vs_reflection: vs_refl_opt
+        ps_reflection: ps_refl_opt
         label: "replay-gfx-${fmt_hex(pso_rec)}"
     }
     let gid = match (try b.psos.create_graphics_pso(pdesc)) {
@@ -1740,6 +1743,7 @@ priv fn MetalBackend.handle_create_compute_pso(
         }
     }
     let tg_opt: Option<[u32; 3]> = .None
+    let cs_refl_opt: Option<shader_types.ShaderReflection> = .None
     let cs_src = match identify_shader_format(cs) {
         .Dxbc { .. } => d3d12_pipeline.ShaderSource.Dxbc { bytes: copy_slice_to_vec(cs) }
         .Dxil { .. } => {
@@ -1751,6 +1755,7 @@ priv fn MetalBackend.handle_create_compute_pso(
                 }
             }
             tg_opt = .Some(tr.numthreads)
+            cs_refl_opt = .Some(tr.reflection.clone())
             src
         }
         .Unknown => fail .Failed { message: "CreateComputePipelineState: unrecognized compute shader bytecode" }
@@ -1759,6 +1764,7 @@ priv fn MetalBackend.handle_create_compute_pso(
         shader: cs_src
         root_signature: rs_opt
         threadgroup_size: tg_opt
+        reflection: cs_refl_opt
         label: "replay-cs-${fmt_hex(pso_rec)}"
     }
     let cid = match (try b.psos.create_compute_pso(cdesc)) {
@@ -1801,10 +1807,10 @@ priv fn prepare_mesh_stage_source(
     rs_opt: Option<dxbc_core.RootSignatureDesc>,
     opts: shader_types.CompileOptions,
     allow_dxbc_ps: bool,
-) -> (d3d12_pipeline.ShaderSource, [u32; 3]) fails { BackendError } {
+) -> (d3d12_pipeline.ShaderSource, [u32; 3], Option<shader_types.ShaderReflection>) fails { BackendError } {
     if blob.len() >= 4u64 && std.bytes.eq(blob[0..4], b"MTLB") {
         let entry = pick_mtlb_entry(blob, want_mtlb, fallback_entry)?
-        return (d3d12_pipeline.ShaderSource.Metallib { bytes: copy_slice_to_vec(blob), entry }, [1u32, 1u32, 1u32])
+        return (d3d12_pipeline.ShaderSource.Metallib { bytes: copy_slice_to_vec(blob), entry }, [1u32, 1u32, 1u32], .None)
     }
     match identify_shader_format(blob) {
         .Dxil { .. } => {
@@ -1814,7 +1820,7 @@ priv fn prepare_mesh_stage_source(
             } else {
                 tr.numthreads
             }
-            (src, tg)
+            (src, tg, .Some(tr.reflection.clone()))
         }
         .Dxbc { .. } => {
             if !allow_dxbc_ps {
@@ -1829,7 +1835,7 @@ priv fn prepare_mesh_stage_source(
                 options: opts.clone()
             }
             match (try native_dxbc.translate_with_profile(req, .Strict, false)) {
-                .Ok(t) => (d3d12_pipeline.ShaderSource.Msl { source: t.msl, entry: t.reflection.function_name }, [1u32, 1u32, 1u32])
+                .Ok(t) => (d3d12_pipeline.ShaderSource.Msl { source: t.msl, entry: t.reflection.function_name }, [1u32, 1u32, 1u32], .None)
                 .Err(.Unsupported(msg)) => fail .Unsupported { reason: "$stage_label DXBC: $msg" }
                 .Err(.Invalid(msg)) => fail .Failed { message: "$stage_label DXBC: $msg" }
             }
@@ -1898,7 +1904,7 @@ priv fn MetalBackend.handle_create_mesh_pso(
         desc.primitive_topology_type
     }
 
-    let (mesh_src, mesh_tg) = match (try prepare_mesh_stage_source(
+    let (mesh_src, mesh_tg, ms_refl_opt) = match (try prepare_mesh_stage_source(
         mesh, "mesh", .Mesh, "mesh_main", rs_opt.clone(), shader_types.CompileOptions.default(), false,
     )) {
         .Ok(v) => v
@@ -1909,8 +1915,9 @@ priv fn MetalBackend.handle_create_mesh_pso(
     }
     let amp_src_opt: Option<d3d12_pipeline.ShaderSource> = .None
     let obj_tg_opt: Option<[u32; 3]> = .None
+    let as_refl_opt: Option<shader_types.ShaderReflection> = .None
     if !amplification.is_empty() {
-        let (asrc, otg) = match (try prepare_mesh_stage_source(
+        let (asrc, otg, arefl) = match (try prepare_mesh_stage_source(
             amplification, "amplification", .Object, "object_main", rs_opt.clone(), shader_types.CompileOptions.default(), false,
         )) {
             .Ok(v) => v
@@ -1921,15 +1928,17 @@ priv fn MetalBackend.handle_create_mesh_pso(
         }
         amp_src_opt = .Some(asrc)
         obj_tg_opt = .Some(otg)
+        as_refl_opt = arefl
     }
     let ps_src_opt: Option<d3d12_pipeline.ShaderSource> = .None
+    let ps_refl_opt: Option<shader_types.ShaderReflection> = .None
     if !desc.ps.is_empty() {
         let ps_opts = d3d12_pipeline.pixel_compile_options(blend_state.clone(), rtv_formats.view_of())
         let full_mask: u32 = if samples >= 32u32 { std.u32.MAX } else { (1u32 << samples) - 1u32 }
         if (desc.sample_mask & full_mask) != full_mask {
             ps_opts.sample_mask = .Some(desc.sample_mask & full_mask)
         }
-        let (psrc, _) = match (try prepare_mesh_stage_source(
+        let (psrc, _, prefl) = match (try prepare_mesh_stage_source(
             desc.ps, "pixel", .Fragment, "frag_main", rs_opt.clone(), ps_opts, true,
         )) {
             .Ok(v) => v
@@ -1939,33 +1948,69 @@ priv fn MetalBackend.handle_create_mesh_pso(
             }
         }
         ps_src_opt = .Some(psrc)
+        ps_refl_opt = prefl
     }
 
     let has_object = amp_src_opt.is_some()
-    let mdesc = d3d12_extras.MeshPipelineDesc {
-        amplification: amp_src_opt
-        mesh: mesh_src
-        pixel: ps_src_opt
-        object_threads: obj_tg_opt
-        mesh_threads: mesh_tg
-        rtv_formats: rtv_formats.clone()
-        dsv_format: desc.dsv_format
-        sample_count: samples
-        sample_mask: desc.sample_mask
-        topology_type: topo_type
-        blend: blend.clone()
-        label: "replay-mesh-${fmt_hex(pso_rec)}"
-    }
-    let mp = match (try d3d12_extras.MeshRenderPipeline.create_from_desc(b.dev, b.psos.compiler(), mdesc)) {
-        .Ok(p) => p
-        .Err(e) => {
-            let mapped = map_extras_err(e)
-            if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
-            fail mapped
+    let any_mesh_fc = d3d12_pipeline.stage_needs_specialization(as_refl_opt)
+        || d3d12_pipeline.stage_needs_specialization(ms_refl_opt)
+        || d3d12_pipeline.stage_needs_specialization(ps_refl_opt)
+    let pso_retained: port_metal4.RenderPipeline = if any_mesh_fc {
+        let pdesc = d3d12_pipeline.MeshPipelineDesc {
+            amplification: amp_src_opt
+            mesh: mesh_src
+            pixel: ps_src_opt
+            object_threads: obj_tg_opt
+            mesh_threads: mesh_tg
+            rtv_formats: rtv_formats.clone()
+            dsv_format: desc.dsv_format
+            sample_count: samples
+            sample_mask: desc.sample_mask
+            topology_type: topo_type
+            blend: blend.clone()
+            as_reflection: as_refl_opt
+            ms_reflection: ms_refl_opt
+            ps_reflection: ps_refl_opt
+            label: "replay-mesh-${fmt_hex(pso_rec)}"
         }
+        let mp = match (try d3d12_pipeline.MeshPipeline.create(b.psos.device(), b.psos.compiler(), pdesc)) {
+            .Ok(p) => p
+            .Err(e) => {
+                let mapped = map_pso_err(e)
+                if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                fail mapped
+            }
+        }
+        let raw = mp.pso.retain()
+        mp.close()
+        raw
+    } else {
+        let mdesc = d3d12_extras.MeshPipelineDesc {
+            amplification: amp_src_opt
+            mesh: mesh_src
+            pixel: ps_src_opt
+            object_threads: obj_tg_opt
+            mesh_threads: mesh_tg
+            rtv_formats: rtv_formats.clone()
+            dsv_format: desc.dsv_format
+            sample_count: samples
+            sample_mask: desc.sample_mask
+            topology_type: topo_type
+            blend: blend.clone()
+            label: "replay-mesh-${fmt_hex(pso_rec)}"
+        }
+        let mp = match (try d3d12_extras.MeshRenderPipeline.create_from_desc(b.dev, b.psos.compiler(), mdesc)) {
+            .Ok(p) => p
+            .Err(e) => {
+                let mapped = map_extras_err(e)
+                if mapped is .Unsupported { .. } { let _ = b.unsupported_ids.insert(pso_rec) }
+                fail mapped
+            }
+        }
+        let raw = mp.mtl().retain()
+        mp.destroy()
+        raw
     }
-    let pso_retained = mp.mtl().retain()
-    mp.destroy()
     errdefer port_metal4.release(pso_retained.handle())
 
     let dss = try { b.psos.get_or_create_depth_stencil(ds_desc, "replay-mesh-dss-${fmt_hex(pso_rec)}")? } catch {
