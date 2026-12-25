@@ -497,13 +497,35 @@ priv fn fn_nt_gdi_set_private_device_gamma_ramp(
 }
 
 priv fn fn_nt_gdi_get_applied_device_gamma_ramp(
-    hdc: u64, ramp_va: u64,
+    state: Win32uBState, hdc: u64, ramp_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
     if ramp_va == 0u64 || !is_direct_display_dc(hdc) {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
-    let .Some((pub_r, priv_opt)) = Win32uBHost.gdi_gamma_ramps(hdc) else {
+    let .Some((pub_raw, priv_opt)) = Win32uBHost.gdi_gamma_ramps(hdc) else {
         return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    let pub_r: Vec<u16> = if !Win32uBHost.gdi_dc_has_explicit_gamma(hdc) {
+        let src_opt: Option<u32> = Win32uBHost.gdi_display_dc_source(hdc)
+        let eff_src: Option<u32> = if src_opt.is_some() {
+            src_opt
+        } else if Win32uBHost.call_gdi(.DcWindowHandle, hdc, 0u64, 0u64, 0u64, 0u64) != 0u64 {
+            .Some(0u32)
+        } else {
+            .None
+        }
+        let kmt_opt: Option<Vec<u16>> = if eff_src is .Some(s) {
+            kmt_gamma_for_dc(state, s)
+        } else {
+            .None
+        }
+        if move kmt_opt is .Some(kr) && kr.len() == GAMMA_RAMP_ENTRIES {
+            move kr
+        } else {
+            move pub_raw
+        }
+    } else {
+        move pub_raw
     }
     if pub_r.len() != GAMMA_RAMP_ENTRIES {
         return fail_bool(ERR_INVALID_PARAMETER)

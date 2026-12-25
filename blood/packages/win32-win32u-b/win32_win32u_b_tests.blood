@@ -36,6 +36,9 @@ priv const SC_VBLANK_WORKER_OK: u64 = 0x98u64
 priv const SC_RO_ADDR: u64 = 0xA0u64 // address treated as read-only by mock
 priv const SC_NAMEREG_KIND: u64 = 0xA8u64
 priv const SC_NAMEREG_ID: u64 = 0xB0u64
+priv const SC_EXPLICIT_GAMMA: u64 = 0xB8u64
+priv const SC_GAMMA_PUB_VAL: u64 = 0xC0u64
+priv const SC_GAMMA_PRIV_REV: u64 = 0xC8u64
 // 32 NT handle slots at 0x100, each 32 bytes: [handle, kind_tag, obj_id, access_and_grant]
 priv const SC_HTBL_BASE: u64 = 0x100u64
 priv const SC_HTBL_SLOTS: u64 = 32u64
@@ -344,14 +347,14 @@ priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
     fn dxva2_destroy_physical_monitor(_hmon: u64) -> i32 { WIN_FALSE }
     fn dxva2_save_current_monitor_settings(_hmon: u64) -> i32 { WIN_FALSE }
 
-    fn call_gdi(op: GdiOp, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+    fn call_gdi(op: GdiOp, _a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
         match op {
             .CreateSolidBrush => MOCK_BRUSH
             .DeleteObject => 1u64
             .CreateFontIndirectW => 0x000A_0001u64
             .SetSystemObject => 1u64
             .GetObjectType => 3u64
-            .GetDeviceCaps => 96u64
+            .GetDeviceCaps => if a1 == 2u64 { 1u64 } else { 96u64 }
             _ => 0u64
         }
     }
@@ -374,7 +377,21 @@ priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
     fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
     fn gdi_replace_region(_hrgn: u64, _rgn: RegionData) -> i32 { 0i32 }
     fn gdi_set_private_gamma_ramp(_hdc: u64, _has_ramp: bool, _ramp: [u16]) -> i32 { WIN_TRUE }
-    fn gdi_gamma_ramps(_hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> { .None }
+    fn gdi_gamma_ramps(_hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> {
+        let pv = sc_rd(sc, SC_GAMMA_PUB_VAL)
+        if pv == 0u64 { return .None }
+        let pub_r = Vec.with_capacity<u16>(GAMMA_RAMP_ENTRIES)
+        for _ in 0u64..GAMMA_RAMP_ENTRIES { pub_r.push(pv.to_u16()) }
+        let priv_opt: Option<Vec<u16>> = if sc_rd(sc, SC_GAMMA_PRIV_REV) != 0u64 {
+            let pr = Vec.with_capacity<u16>(GAMMA_RAMP_ENTRIES)
+            for _ in 0u64..3u64 {
+                for i in 0u64..256u64 { pr.push(((255u64 - i) * 257u64).to_u16()) }
+            }
+            .Some(move pr)
+        } else { .None }
+        .Some((move pub_r, move priv_opt))
+    }
+    fn gdi_dc_has_explicit_gamma(_hdc: u64) -> bool { sc_rd(sc, SC_EXPLICIT_GAMMA) != 0u64 }
     fn gdi_set_display_calibration_gamma(_tid: u32, _has_ramp: bool, _ramp: [u16]) -> u32 {
         let _ = sc_inc(sc, SC_CALIB_COUNT)
         ERR_SUCCESS
@@ -1147,6 +1164,7 @@ test "kmt_display_features_props_children_vblank_dupl" {
             state.kmt.shared_nt.insert(92u64, KmtSharedNt {
                 res_id: 91u64, sync_obj_id: 0u64, mutex_share_id: 0u64,
                 name: .None, open: 1u32, grants: 0u32, extra_refs: 0u32, access: KMT_RESOURCE_VALID_ACCESS,
+                owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
             })
             assert kmt_retain_shared_composition_resource(mut state, 92u64, 0u32, true) == .Err(ST_ACCESS_DENIED)
             assert kmt_retain_shared_composition_resource(mut state, 92u64, 0x000F_0000u32, true) == .Ok(92u64)
@@ -1158,6 +1176,190 @@ test "kmt_display_features_props_children_vblank_dupl" {
             kmt_release_shared_extra(mut state, 92u64)
             let .Some(sh_after) = state.kmt.shared_nt.get_view(92u64) else { assert false; return }
             assert sh_after.extra_refs == 0u32
+        }
+        state.destroy_with_host_via_mock(sc)
+    }
+}
+
+test "kmt_va_ops_shared_info_bundle_live_and_applied_gamma" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        provide { MockHost(sc) } {
+            let dev = make_device(mut state)
+            // RW and RO 8 KB standard allocations.
+            let page = scratch_alloc(mut state, 8192u64, true)
+            let std_a = scratch_alloc(mut state, 24u64, true)
+            let _ = wr_u32(std_a, 1u32)
+            let _ = wr_u64(std_a + 8u64, 8192u64)
+            let info = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u64(info + 8u64, page)
+            let ca = scratch_alloc(mut state, 72u64, true)
+            let _ = wr_u32(ca, dev)
+            let _ = wr_u64(ca + 32u64, std_a)
+            let _ = wr_u32(ca + 44u64, 1u32)
+            let _ = wr_u64(ca + 48u64, info)
+            let _ = wr_u32(ca + 56u64, ALLOC_STANDARD | ALLOC_EXISTING_SYS_MEM)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateAllocation2", ca, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let rw_alloc = rd_u32(info) ?? 0u32
+            let _ = wr_u32(ca + 56u64, ALLOC_STANDARD | ALLOC_EXISTING_SYS_MEM | ALLOC_READ_ONLY)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateAllocation2", ca, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let ro_alloc = rd_u32(info) ?? 0u32
+
+            let pq = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(pq, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreatePagingQueue", pq, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let pq_tok = rd_u32(pq + 8u64) ?? 0u32
+
+            // Reserve via adapter and paging queue; invalid size rejected.
+            assert kmt_va_reserve_op(mut state, .Some(MOCK_ADAPTER_LUID), 0u32, 0u64, 0u64, 0u64, 4096u64, false, 0u64) == .Err(ST_INVALID_PARAMETER)
+            let .Ok((r0, f0)) = kmt_va_reserve_op(mut state, .Some(MOCK_ADAPTER_LUID), 0u32, 0u64, 0u64, 0u64, 65536u64, false, 0u64) else { assert false; return }
+            assert r0 != 0u64 && f0 == 0u64
+            let .Ok((r1, f1)) = kmt_va_reserve_op(mut state, .None, pq_tok, 0u64, 0u64, 0u64, 65536u64, true, 0u64) else { assert false; return }
+            assert r1 != 0u64 && r1 != r0 && f1 == 1u64
+
+            // Map direct, reserved, and reject PROT_WRITE on RO allocation.
+            let .Ok((dm, _)) = kmt_va_map_op(mut state, pq_tok, 0u64, 0u64, 0u64, rw_alloc, 0u64, 2u64, KMT_VA_PROT_WRITE, 0u64) else { assert false; return }
+            assert kmt_va_is_mapped_backed(state, MOCK_ADAPTER_LUID, dm, 8192u64)
+            assert kmt_va_map_op(mut state, pq_tok, r0, 0u64, 0u64, ro_alloc, 0u64, 1u64, KMT_VA_PROT_WRITE, 0u64) == .Err(ST_ACCESS_DENIED)
+            assert kmt_va_map_op(mut state, pq_tok, r0, 0u64, 0u64, rw_alloc, 0u64, 2u64, 0u64, 0u64).is_ok()
+
+            // Legacy vs virtual context, monitored fence, deferred UpdateGpuVirtualAddress.
+            let cc = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u32(cc, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateContext", cc, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let leg_ctx = rd_u32(cc + 32u64) ?? 0u32
+            let cv = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u32(cv, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateContextVirtual", cv, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let vctx = rd_u32(cv + 32u64) ?? 0u32
+            let cs = scratch_alloc(mut state, 96u64, true)
+            let _ = wr_u32(cs, dev)
+            let _ = wr_u32(cs + 8u64, 5u32)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateSynchronizationObject2", cs, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let fence = rd_u32(cs + 88u64) ?? 0u32
+
+            assert kmt_va_update_op(mut state, dev, vctx, fence, 0u64, true, [
+                VaOp.Copy { src: r0, dst: r1, size: 4096u64 },
+                VaOp.Copy { src: r1 + 4096u64, dst: r1 + 8192u64, size: 4096u64 },
+            ]) == ST_INVALID_PARAMETER
+            assert kmt_va_update_op(mut state, dev, vctx, fence, 5u64, false, [
+                VaOp.Copy { src: r0, dst: r1, size: 4096u64 },
+                VaOp.SetSpecial { base: r1 + 4096u64, size: 4096u64, state: .NoAccess, protection: KMT_VA_PROT_NO_ACCESS, driver_protection: 0u64 },
+            ]) == ST_SUCCESS
+            assert !kmt_va_is_mapped_backed(state, MOCK_ADAPTER_LUID, r1, 4096u64)
+            let flist = scratch_alloc(mut state, 4u64, false)
+            let fvals = scratch_alloc(mut state, 8u64, false)
+            let _ = wr_u32(flist, fence)
+            let _ = wr_u64(fvals, 5u64)
+            let sig = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(sig, dev)
+            let _ = wr_u32(sig + 4u64, 1u32)
+            let _ = wr_u64(sig + 8u64, flist)
+            let _ = wr_u64(sig + 16u64, fvals)
+            assert call_host_i32(mut state, "NtGdiDdDDISignalSynchronizationObjectFromCpu", sig, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert kmt_va_is_mapped_backed(state, MOCK_ADAPTER_LUID, r1, 4096u64)
+
+            // UpdateAllocationProperty: change -> fence, repeat -> 0, locked -> busy.
+            let .Ok(pf1) = kmt_update_alloc_property_op(mut state, pq_tok, rw_alloc, 1u32, 1u32, 2u32, 14u32) else { assert false; return }
+            assert pf1 > 0u64
+            assert kmt_update_alloc_property_op(mut state, pq_tok, rw_alloc, 1u32, 1u32, 2u32, 14u32) == .Ok(0u64)
+            if state.kmt.allocations.lookup(rw_alloc) is .Some(a) {
+                let upd = a
+                upd.locks = 1u32
+                state.kmt.allocations.insert(rw_alloc, upd)
+            }
+            assert kmt_update_alloc_property_op(mut state, pq_tok, rw_alloc, 1u32, 2u32, 0u32, 4u32) == .Err(ST_ALLOCATION_BUSY)
+            if state.kmt.allocations.lookup(rw_alloc) is .Some(a) {
+                let upd = a
+                upd.locks = 0u32
+                state.kmt.allocations.insert(rw_alloc, upd)
+            }
+            // SubmitCommand & SubmitCommandToHwQueue (before offering `rw_alloc`).
+            assert kmt_submit_command_op(mut state, 0u64, 0u32, 0u32, 0u64, 0u32, [leg_ctx], []) == ST_INVALID_PARAMETER
+            assert kmt_submit_command_op(mut state, 0u64, 0u32, 0u32, 0u64, 0u32, [vctx], []) == ST_SUCCESS
+            assert kmt_submit_command_op(mut state, r1 + 4096u64, 16u32, 1u32, 0u64, 0u32, [vctx], []) == ST_INVALID_PARAMETER
+            assert kmt_submit_command_op(mut state, r0, 16u32, 1u32, 0u64, 0u32, [vctx], []) == ST_SUCCESS
+            assert kmt_submit_command_op(mut state, r0, 16u32, 0u32, 0u64, 0u32, [vctx], []) == ST_NOT_SUPPORTED
+            if state.kmt.allocations.lookup(rw_alloc) is .Some(a) {
+                let upd = a
+                upd.offered = true
+                state.kmt.allocations.insert(rw_alloc, upd)
+            }
+            kmt_flush_heap_transitions_op(mut state)
+            assert kmt_trim_process_commitment_op(mut state, 4096u64) == 8192u64
+            assert kmt_trim_process_commitment_op(mut state, 4096u64) == 0u64
+            assert kmt_submit_command_op(mut state, r0, 16u32, 1u32, 0u64, 0u32, [vctx], []) == ST_INVALID_PARAMETER
+            let hc = scratch_alloc(mut state, 40u64, true)
+            let _ = wr_u32(hc, dev)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateHwContext", hc, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let hq = scratch_alloc(mut state, 48u64, true)
+            let _ = wr_u32(hq, rd_u32(hc + 32u64) ?? 0u32)
+            assert call_host_i32(mut state, "NtGdiDdDDICreateHwQueue", hq, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let hq_tok = rd_u32(hq + 24u64) ?? 0u32
+            let hq_va = rd_u64(hq + 32u64) ?? 0u64
+            assert kmt_submit_command_to_hw_queue_op(mut state, hq_tok, 10u64, 0u64, 0u32, 0u32, []) == ST_SUCCESS
+            assert (rd_u64(hq_va) ?? 0u64) == 10u64
+            assert kmt_submit_command_to_hw_queue_op(mut state, hq_tok, 9u64, 0u64, 0u32, 0u32, []) == ST_INVALID_PARAMETER
+
+            // kmt_shared_resource_info & bundle-backed kmt_named_entry_live.
+            state.kmt.shared_res.insert(201u64, KmtSharedResource {
+                luid: MOCK_ADAPTER_LUID, owner: MOCK_PID, allow_local_open: true,
+                backing_id: 1u64, global: 0u32, nt: true, runtime: [], driver: [], refs: 1u32,
+            })
+            state.kmt.shared_res.insert(202u64, KmtSharedResource {
+                luid: MOCK_ADAPTER_LUID, owner: MOCK_PID, allow_local_open: false,
+                backing_id: 2u64, global: 0u32, nt: true, runtime: [], driver: [], refs: 1u32,
+            })
+            let bh = Win32uBHost.nt_insert_object(.DxgkBundle, 55u64, 0x001F_0000u32, false, 0u32)
+            state.kmt.shared_nt.insert(211u64, KmtSharedNt {
+                res_id: 201u64, sync_obj_id: 0u64, mutex_share_id: 0u64,
+                name: .None, open: 1u32, grants: 0u32, extra_refs: 0u32, access: 0x1234u32,
+                owner_bundle_id: 55u64, owner_bundle_handle: bh,
+            })
+            state.kmt.shared_nt.insert(212u64, KmtSharedNt {
+                res_id: 202u64, sync_obj_id: 0u64, mutex_share_id: 0u64,
+                name: .None, open: 1u32, grants: 0u32, extra_refs: 0u32, access: 0x1234u32,
+                owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
+            })
+            state.kmt.shared_nt.insert(213u64, KmtSharedNt {
+                res_id: 0u64, sync_obj_id: 77u64, mutex_share_id: 0u64,
+                name: .None, open: 1u32, grants: 0u32, extra_refs: 0u32, access: 0x1234u32,
+                owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
+            })
+            assert kmt_shared_resource_info(state, 211u64) == .Ok((MOCK_ADAPTER_LUID, 0x1234u32))
+            assert kmt_shared_resource_info(state, 212u64) == .Err(ST_ACCESS_DENIED)
+            assert kmt_shared_resource_info(state, 213u64) == .Err(ST_OBJECT_TYPE_MISMATCH)
+            let nr = NtNamedRef { kind: .DxgkShared, obj_id: 211u64, has_open_handles: false }
+            assert kmt_named_entry_live(state, nr)
+            let _ = Win32uBHost.nt_close_handle(bh)
+            assert !kmt_named_entry_live(state, nr)
+
+            // NtGdiGetAppliedDeviceGammaRamp: KMT overlay vs explicit gamma + private composition.
+            let modes = scratch_alloc(mut state, 4u64, false)
+            let srcs = scratch_alloc(mut state, 4u64, false)
+            let _ = wr_u32(modes, 2u32)
+            let _ = wr_u32(srcs, 0u32)
+            let svo = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(svo, dev)
+            let _ = wr_u64(svo + 8u64, modes)
+            let _ = wr_u64(svo + 16u64, srcs)
+            let _ = wr_u32(svo + 24u64, 1u32)
+            assert call_host_i32(mut state, "NtGdiDdDDISetVidPnSourceOwner", svo, 0u64, 0u64, 0u64) == ST_SUCCESS
+            let afg = scratch_alloc(mut state, 32u64, true)
+            let _ = wr_u32(afg, MOCK_ADAPTER_HANDLE)
+            assert call_host_i32(mut state, "NtGdiDdDDIAdjustFullscreenGamma", afg, 0u64, 0u64, 0u64) == ST_SUCCESS
+            sc_wr(sc, SC_GAMMA_PUB_VAL, 0x8000u64)
+            let out_g = scratch_alloc(mut state, GAMMA_RAMP_BYTES, true)
+            assert call_host_i32(mut state, "NtGdiGetAppliedDeviceGammaRamp", MOCK_DC, out_g, 0u64, 0u64) == WIN_TRUE
+            assert (rd_u16(out_g + 510u64) ?? 1u16) == 0u16
+            sc_wr(sc, SC_GAMMA_PRIV_REV, 1u64)
+            assert call_host_i32(mut state, "NtGdiGetAppliedDeviceGammaRamp", MOCK_DC, out_g, 0u64, 0u64) == WIN_TRUE
+            assert (rd_u16(out_g + 510u64) ?? 0u16) == 0xFFFFu16
+            sc_wr(sc, SC_EXPLICIT_GAMMA, 1u64)
+            sc_wr(sc, SC_GAMMA_PRIV_REV, 0u64)
+            assert call_host_i32(mut state, "NtGdiGetAppliedDeviceGammaRamp", MOCK_DC, out_g, 0u64, 0u64) == WIN_TRUE
+            assert (rd_u16(out_g + 510u64) ?? 0u16) == 0x8000u16
         }
         state.destroy_with_host_via_mock(sc)
     }

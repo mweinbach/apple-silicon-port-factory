@@ -238,10 +238,9 @@ priv fn fn_nt_gdi_ddi_set_display_mode(
         .Ok(v) => v
         .Err(e) => { return e }
     }
-    let found = false
-    for i in 0u64..mons.len() {
-        if kmt_primary_matches(layout, mons[i]) { found = true; break }
-    }
+    let found = for i in 0u64..mons.len() {
+        if kmt_primary_matches(layout, mons[i]) { break true }
+    } else { false }
     if !found { return ST_ALLOCATION_INVALID }
     if !Win32uBHost.dxgi_kmt_exclusive_owner(layout.id, device) { return ST_NOT_EXCLUSIVE_OWNER }
     if state.kmt.primary_locks.contains(layout.id) { return ST_ALLOCATION_BUSY }
@@ -272,6 +271,8 @@ priv fn fn_nt_gdi_ddi_get_shared_primary_handle(
 priv fn kmt_present_fill(
     mut state: Win32uBState, p: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
     if kmt_packet(p, 360u64, false) is .Err(e) { return e }
     let hwnd = rd_u64(p + 8u64) ?? 0u64
     let source = rd_u32(p + 20u64) ?? 0u32
@@ -386,14 +387,12 @@ priv fn fn_nt_gdi_ddi_query_vidpn_exclusive_ownership(
     } else {
         if !Win32uBHost.window_exists(hwnd) { return ST_INVALID_PARAMETER }
         let hm = Win32uBHost.call_user(.MonitorFromWindow, hwnd, 2u64, 0u64, 0u64, 0u64, 0u64)
-        let matched = false
-        for i in 0u64..mons.len() {
+        let matched = for i in 0u64..mons.len() {
             if Win32uBHost.monitor_hmonitor_for_id(mons[i].id) == hm {
                 source = i
-                matched = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !matched { return ST_INVALID_SOURCE }
     }
     if source >= mons.len() { return ST_INVALID_TARGET }

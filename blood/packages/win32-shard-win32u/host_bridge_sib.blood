@@ -456,8 +456,16 @@ priv fn sib_gdi_a_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u
         match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 let r: Option<(Vec<u16>, Option<Vec<u16>>)> = if !value.is_empty() && value[0].dcs.get_view(hdc) is .Some(dc) {
-                    let g = if dc.gamma_ramp is .Some(gv) { gv.clone() } else { [] }
-                    let pg: Option<Vec<u16>> = if dc.private_gamma_ramp is .Some(pv) { .Some(pv.clone()) } else { .None }
+                    let g: Vec<u16> = if dc.gamma_ramp is .Some(gv) && gv.len() == 768u64 {
+                        wb_clone_u16s(gv.view_of())
+                    } else if dc.display_source is .Some(s) && value[0].display_gamma.get_view(s) is .Some(dr) && dr.len() == 768u64 {
+                        wb_clone_u16s(dr.view_of())
+                    } else if dc.window != 0u64 && value[0].display_gamma.get_view(0u32) is .Some(dr2) && dr2.len() == 768u64 {
+                        wb_clone_u16s(dr2.view_of())
+                    } else {
+                        wb_identity_gamma()
+                    }
+                    let pg: Option<Vec<u16>> = if dc.private_gamma_ramp is .Some(pv) { .Some(wb_clone_u16s(pv.view_of())) } else { .None }
                     .Some((move g, move pg))
                 } else { .None }
                 tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
@@ -491,19 +499,39 @@ priv fn sib_gdi_a_set_priv_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable
 
 priv fn sib_gdi_a_set_calib_gamma(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tid: u32, has_r: bool, ramp: [u16]) -> u32 needs {
     port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
 } {
+    let mons = wb_kmt_monitors()
+    if tid.to_u64() >= mons.len() { return WB_ERR_INVALID_PARAMETER }
+    let mid = mons[tid.to_u64()].id
+    if wb_kmt_monitor_excl(mid) { return WB_ERR_ACCESS_DENIED }
+    let store = has_r && ramp.len() == 768u64 && !wb_is_identity_gamma(ramp)
+    let mon_count = mons.len()
     sh.with { tbl =>
         match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                if !value.is_empty() {
-                    if has_r {
+                let rc = 0u32
+                if value.is_empty() {
+                    if (try win32_gdi32_a.Gdi32AState.new()) is .Ok(fresh) {
+                        value.push(move fresh)
+                    } else {
+                        rc = WB_ERR_NOT_SUPPORTED
+                    }
+                }
+                if rc == 0u32 {
+                    let stale: Vec<u32> = []
+                    for k in value[0].display_gamma.keys_view() {
+                        if k.to_u64() >= mon_count { stale.push(k) }
+                    }
+                    for i in 0u64..stale.len() { let _ = value[0].display_gamma.remove(stale[i]) }
+                    if store {
                         value[0].display_gamma.insert(tid, wb_clone_u16s(ramp))
                     } else {
                         let _ = value[0].display_gamma.remove(tid)
                     }
                 }
                 tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
-                0u32
+                rc
             }
             .Invalid | .Reentrant | .Contended => WB_ERR_NOT_SUPPORTED
         }
@@ -754,7 +782,7 @@ priv fn sib_b_kmt_va_free(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, luid
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                let r = if !value.is_empty() { win32_win32u_b.kmt_va_free_range(mut value[0], luid, base, end) } else { WB_ST_NOT_IMPLEMENTED }
+                let r = if !value.is_empty() { win32_win32u_b.kmt_va_free_range(mut value[0], luid, base, end) } else { WB_ST_INVALID_PARAM }
                 tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
                 r
             }

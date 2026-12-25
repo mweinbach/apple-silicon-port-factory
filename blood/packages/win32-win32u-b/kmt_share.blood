@@ -24,6 +24,22 @@ priv struct KmtSharedNt {
     pub grants: u32
     pub extra_refs: u32
     pub access: u32
+    pub owner_bundle_id: u64
+    pub owner_bundle_handle: u64
+}
+
+priv fn kmt_named_entry_live(state: Win32uBState, r: NtNamedRef) -> bool needs { Win32uBHost } {
+    if r.has_open_handles { return true }
+    if r.kind is .DxgkShared {
+        if state.kmt.shared_nt.get_view(r.obj_id) is .Some(sh) {
+            if sh.owner_bundle_handle != 0u64 && sh.owner_bundle_id != 0u64 {
+                if Win32uBHost.nt_lookup_object(sh.owner_bundle_handle) is .Some(br) {
+                    return (br.kind is .DxgkBundle) && br.obj_id == sh.owner_bundle_id
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn normalize_resource_access(desired: u32) -> Option<u32> {
@@ -90,7 +106,7 @@ priv fn kmt_shared_bundle_member(
     state.kmt.shared_nt.insert(id, KmtSharedNt {
         res_id, sync_obj_id: sync_id, mutex_share_id: 0u64,
         name: move name, open: 1u32, grants: 0u32, extra_refs: 0u32,
-        access: access | STANDARD_RIGHTS_ALL,
+        access: access | STANDARD_RIGHTS_ALL, owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
     })
     .Ok(id)
 }
@@ -179,10 +195,11 @@ priv fn fn_nt_gdi_ddi_share_objects(
     }
     if name_opt is .Some(n) {
         if Win32uBHost.nt_find_named(n, true) is .Some(existing) {
-            if existing.has_open_handles {
+            if kmt_named_entry_live(state, existing) {
                 if mutex_share_id != 0u64 { Win32uBHost.km_release(mutex_share_id) }
                 return ST_OBJECT_NAME_COLLISION
             }
+            Win32uBHost.nt_unregister_named(n, existing.kind, existing.obj_id)
         }
     }
     if res_id != 0u64 { kmt_shared_res_retain(mut state, res_id) }
@@ -192,6 +209,7 @@ priv fn fn_nt_gdi_ddi_share_objects(
     state.kmt.shared_nt.insert(sh_id, KmtSharedNt {
         res_id, sync_obj_id: sync_id, mutex_share_id,
         name: clone_opt_str(name_opt), open: 0u32, grants: 0u32, extra_refs: 0u32, access: eff_access,
+        owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
     })
     let h = Win32uBHost.nt_insert_object(.DxgkShared, sh_id, eff_access, false, kmt_handle_flags(flags))
     if h == 0u64 {
@@ -220,7 +238,10 @@ priv fn kmt_open_name_impl(
     let (flags, name_opt) = match parse_kmt_attributes(attrs_va) { .Ok(v) => v, .Err(e) => { return e } }
     let .Some(name) = name_opt else { return ST_INVALID_PARAMETER }
     let .Some(existing) = Win32uBHost.nt_find_named(name, true) else { return ST_OBJECT_NAME_NOT_FOUND }
-    if !existing.has_open_handles { return ST_OBJECT_NAME_NOT_FOUND }
+    if !kmt_named_entry_live(state, existing) {
+        Win32uBHost.nt_unregister_named(name, existing.kind, existing.obj_id)
+        return ST_OBJECT_NAME_NOT_FOUND
+    }
     if !(existing.kind is .DxgkShared) { return ST_OBJECT_TYPE_MISMATCH }
     let .Some(sh) = state.kmt.shared_nt.get_view(existing.obj_id) else { return ST_OBJECT_TYPE_MISMATCH }
     if resource != (sh.res_id != 0u64) { return ST_OBJECT_TYPE_MISMATCH }
@@ -287,6 +308,15 @@ pub fn kmt_resource_identity(state: Win32uBState, sh_id: u64) -> Option<u64> {
     if sh.res_id == 0u64 { .None } else { .Some(sh.res_id) }
 }
 
+/// Hostless adapter-LUID and granted-access lookup for a `.DxgkShared` resource.
+pub fn kmt_shared_resource_info(state: Win32uBState, sh_id: u64) -> Result<(u64, u32), i32> {
+    if state.destroyed { return .Err(ST_INVALID_HANDLE) }
+    let res_id = match kmt_share_resource_id(state, sh_id) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let .Some(sh) = state.kmt.shared_nt.get_view(sh_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    let .Some(sr) = state.kmt.shared_res.get_view(res_id) else { return .Err(ST_OBJECT_TYPE_MISMATCH) }
+    .Ok((sr.luid, sh.access))
+}
+
 pub fn kmt_resource_basic_info(state: Win32uBState, sh_id: u64, access: u32, is_grant: bool) -> Option<ObjBasicInfo> {
     if !is_grant { return .None }
     let sh = state.kmt.shared_nt.get_view(sh_id)?
@@ -337,7 +367,7 @@ pub fn kmt_realization_grant(
     state.kmt.shared_nt.insert(new_id, KmtSharedNt {
         res_id, sync_obj_id: 0u64, mutex_share_id: 0u64,
         name: .None, open: 1u32, grants: 1u32, extra_refs: 0u32,
-        access: KMT_RESOURCE_VALID_ACCESS,
+        access: KMT_RESOURCE_VALID_ACCESS, owner_bundle_id: 0u64, owner_bundle_handle: 0u64,
     })
     .Ok(new_id)
 }

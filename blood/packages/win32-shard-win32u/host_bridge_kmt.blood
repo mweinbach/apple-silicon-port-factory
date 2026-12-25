@@ -622,6 +622,8 @@ priv fn wb_kmt_monitor_excl(mid: u32) -> bool needs {
     if wb_shared_lookup_le(WB_SHK_KMT_EXCL_OWNER, mid.to_u64()) is .Some(p) && p.0 != 0u64 {
         return true
     }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     (wb_fwd(port_wave_abi.WAVE_OP_GPU_KMT_OP, 10u64, [mid.to_u64()]) ?? 0u64) != 0u64
 }
 
@@ -670,12 +672,28 @@ priv fn wb_kmt_update_owners(device: u32, updates: [(u32, u32)]) -> i32 needs {
     }
     for i in 0u64..updates.len() {
         let (mid, mode) = updates[i]
-        if mode == 2u32 || mode == 4u32 {
-            if wb_shared_lookup_le(WB_SHK_KMT_EXCL_OWNER, mid.to_u64()) is .Some(p)
-                && p.0 != 0u64 && p.0 != dev64
+        if mode != 0u32 && mode != 1u32 && mode != 2u32 && mode != 4u32 {
+            return WB_ST_INVALID_PARAM
+        }
+        let k = mid.to_u64()
+        let cur_opt = wb_shared_lookup_le(WB_SHK_KMT_VIDPN_OWNER, k)
+        if cur_opt is .Some(p) {
+            let cur_mode = wb_u32(p.0)
+            let owner = p.1
+            if owner == dev64
+                && ((cur_mode == 2u32 && (mode == 1u32 || mode == 4u32))
+                    || (cur_mode == 4u32 && mode == 2u32))
             {
+                return WB_ST_INVALID_PARAM
+            }
+            if owner != dev64 && mode != 0u32 {
                 return win32_win32u_b.ST_SOURCE_IN_USE
             }
+        } else if mode != 0u32 && wb_kmt_monitor_excl(mid) {
+            return win32_win32u_b.ST_SOURCE_IN_USE
+        }
+        if mode == 1u32 {
+            return win32_win32u_b.ST_SOURCE_IN_USE
         }
     }
     for i in 0u64..updates.len() {
@@ -683,9 +701,9 @@ priv fn wb_kmt_update_owners(device: u32, updates: [(u32, u32)]) -> i32 needs {
         let k = mid.to_u64()
         if mode == 0u32 {
             wb_kmt_clear_device_mon(mid, dev64)
-        } else if mode == 2u32 || mode == 4u32 {
-            let _ = wb_shared_reg_le(WB_SHK_KMT_EXCL_OWNER, k, dev64, mode.to_u64())
-            let _ = wb_shared_reg_le(WB_SHK_KMT_VIDPN_OWNER, k, mode.to_u64(), dev64)
+        } else if mode == 2u32 {
+            let _ = wb_shared_reg_le(WB_SHK_KMT_EXCL_OWNER, k, dev64, 2u64)
+            let _ = wb_shared_reg_le(WB_SHK_KMT_VIDPN_OWNER, k, 2u64, dev64)
             wb_kmt_set_excl_flag(mid, true)
         } else {
             if wb_shared_lookup_le(WB_SHK_KMT_EXCL_OWNER, k) is .Some(p) && p.0 == dev64 {

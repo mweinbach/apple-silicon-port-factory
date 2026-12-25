@@ -533,3 +533,407 @@ priv fn kmt_drain_ready_va_updates(
     }
     true
 }
+
+priv fn va_check_reserved_slot(
+    state: Win32uBState, luid: u64, addr: u64, size: u64, mut slot: Option<u64>,
+) -> i32 {
+    if addr == 0u64 || size == 0u64
+        || (addr & (KMT_VA_PAGE_SIZE - 1u64)) != 0u64
+        || (size & (KMT_VA_PAGE_SIZE - 1u64)) != 0u64
+    {
+        return ST_INVALID_PARAMETER
+    }
+    let .Some(end) = checked_add64(addr, size) else { return ST_INVALID_PARAMETER }
+    let .Some(id) = kmt_va_containing_reserved_id(state, luid, addr, end) else {
+        return ST_INVALID_PARAMETER
+    }
+    if slot is .Some(prev) {
+        if prev != id { return ST_INVALID_PARAMETER }
+    } else {
+        slot = .Some(id)
+    }
+    ST_SUCCESS
+}
+
+/// Reserve a 64 KB-aligned GPU VA range on an adapter or paging queue.
+pub fn kmt_va_reserve_op(
+    mut state: Win32uBState,
+    adapter_luid: Option<u64>,
+    paging_queue: u32,
+    base: u64,
+    min_addr: u64,
+    max_addr: u64,
+    size: u64,
+    default_zero: bool,
+    driver_prot: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed || size == 0u64 || (size & (KMT_VA_RESERVE_GRANULARITY - 1u64)) != 0u64 {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    let luid = 0u64
+    let has_fence = false
+    let fence = 0u32
+    if adapter_luid is .Some(al) {
+        luid = al
+    } else {
+        let (dev_h, pf) = match kmt_paging_device(state, paging_queue) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        let dev = match kmt_check_device(state, dev_h) { .Ok(d) => d, .Err(e) => { return .Err(e) } }
+        luid = dev.luid
+        has_fence = true
+        fence = pf
+    }
+    let va_base = if base != 0u64 {
+        if (base & (KMT_VA_RESERVE_GRANULARITY - 1u64)) != 0u64 || base < KMT_VA_MIN {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        let .Some(end0) = checked_add64(base, size) else { return .Err(ST_INVALID_PARAMETER) }
+        if end0 > KMT_VA_MAX || kmt_va_intersects_any(state, luid, base, end0) {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        base
+    } else {
+        match kmt_va_find_free(state, luid, min_addr, max_addr, size, KMT_VA_RESERVE_GRANULARITY) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    let .Some(end) = checked_add64(va_base, size) else { return .Err(ST_INVALID_PARAMETER) }
+    let id = kmt_va_alloc_reservation_id(mut state)
+    let def_st: VaUnmappedState = if default_zero { .Zero } else { .NoAccess }
+    kmt_va_insert_range(mut state, VaRangeEntry {
+        base: va_base, luid, end, is_reserved: true, reservation_id: id,
+        default_state: def_st, owner_allocation: 0u32,
+    })
+    kmt_va_set_mapping(mut state, VaMapEntry {
+        base: va_base, luid, end, kind: va_unmapped_kind(def_st),
+        device: 0u32, token: 0u32, alloc_offset: 0u64,
+        protection: va_unmapped_prot(def_st), driver_protection: driver_prot,
+    })
+    let fv = if has_fence { kmt_complete_paging(mut state, fence) } else { 0u64 }
+    .Ok((va_base, fv))
+}
+
+/// Map an allocation slice (or Zero/NoAccess special state) into GPU VA space.
+pub fn kmt_va_map_op(
+    mut state: Win32uBState,
+    paging_queue: u32,
+    base: u64,
+    min_addr: u64,
+    max_addr: u64,
+    h_alloc: u32,
+    offset_pages: u64,
+    size_pages: u64,
+    protection: u64,
+    driver_prot: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed || size_pages == 0u64 { return .Err(ST_INVALID_PARAMETER) }
+    let .Some(size_bytes) = checked_mul64(size_pages, KMT_VA_PAGE_SIZE) else {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    let is_zero = (protection & KMT_VA_PROT_ZERO) != 0u64
+    let is_no_acc = (protection & KMT_VA_PROT_NO_ACCESS) != 0u64
+    let is_special = is_zero || is_no_acc
+    let (device, fence) = match kmt_paging_device(state, paging_queue) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return .Err(e) } }
+    let luid = dev.luid
+    let tkind: VaTargetKind = if is_zero { .Zero } else if is_no_acc { .NoAccess } else { .Allocation }
+    let alloc_off = 0u64
+    if !is_special {
+        let .Some(alloc) = state.kmt.allocations.lookup(h_alloc) else {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        if alloc.device != device { return .Err(ST_INVALID_PARAMETER) }
+        let .Some(backing) = state.kmt.backings.lookup(alloc.backing_id) else {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        if (protection & KMT_VA_PROT_WRITE) != 0u64 && backing.read_only {
+            return .Err(ST_ACCESS_DENIED)
+        }
+        let alloc_pages = backing.len / KMT_VA_PAGE_SIZE
+        let .Some(end_pages) = checked_add64(offset_pages, size_pages) else {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+        if end_pages > alloc_pages { return .Err(ST_INVALID_PARAMETER) }
+        alloc_off = offset_pages * KMT_VA_PAGE_SIZE
+    }
+    let va_base = 0u64
+    let insert_direct = false
+    let update_direct_base: Option<u64> = .None
+    if base != 0u64 {
+        let .Some(end0) = checked_add64(base, size_bytes) else { return .Err(ST_INVALID_PARAMETER) }
+        if !kmt_va_intersects_any(state, luid, base, end0) {
+            va_base = base
+            insert_direct = true
+        } else if kmt_va_containing_range(state, luid, base, end0) is .Some(r) {
+            if !r.is_reserved {
+                if is_special { return .Err(ST_INVALID_PARAMETER) }
+                if r.base == base && r.end == end0 { update_direct_base = .Some(r.base) }
+            }
+            va_base = base
+        } else {
+            return .Err(ST_INVALID_PARAMETER)
+        }
+    } else {
+        va_base = match kmt_va_find_free(state, luid, min_addr, max_addr, size_bytes, KMT_VA_PAGE_SIZE) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        insert_direct = true
+    }
+    let .Some(end) = checked_add64(va_base, size_bytes) else { return .Err(ST_INVALID_PARAMETER) }
+    let owner_alloc = if is_special { 0u32 } else { h_alloc }
+    if insert_direct {
+        kmt_va_insert_range(mut state, VaRangeEntry {
+            base: va_base, luid, end, is_reserved: false, reservation_id: 0u64,
+            default_state: .NoAccess, owner_allocation: owner_alloc,
+        })
+    } else if update_direct_base is .Some(db) {
+        let pos = va_lower_bound_ranges(state.kmt.va.ranges.view_of(), db)
+        if pos < state.kmt.va.ranges.len() && state.kmt.va.ranges[pos].base == db {
+            let cur = state.kmt.va.ranges[pos]
+            state.kmt.va.ranges[pos] = VaRangeEntry {
+                base: cur.base, luid: cur.luid, end: cur.end, is_reserved: false,
+                reservation_id: 0u64, default_state: cur.default_state, owner_allocation: owner_alloc,
+            }
+        }
+    }
+    kmt_va_set_mapping(mut state, VaMapEntry {
+        base: va_base, luid, end, kind: tkind,
+        device: if is_special { 0u32 } else { device },
+        token: owner_alloc, alloc_offset: alloc_off,
+        protection, driver_protection: driver_prot,
+    })
+    let fv = kmt_complete_paging(mut state, fence)
+    .Ok((va_base, fv))
+}
+
+/// Validate and apply (or enqueue behind `fence >= fence_value`) a GPU VA batch.
+pub fn kmt_va_update_op(
+    mut state: Win32uBState,
+    device: u32,
+    context: u32,
+    fence: u32,
+    fence_value: u64,
+    do_not_wait: bool,
+    ops: [VaOp],
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed || ops.is_empty() { return ST_INVALID_PARAMETER }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    let luid = dev.luid
+    let ctx_ok = if state.kmt.contexts.get_view(context) is .Some(c) { c.device == device } else { false }
+    if !ctx_ok { return ST_INVALID_PARAMETER }
+    let .Some(fl) = state.kmt.sync_local.lookup(fence) else { return ST_INVALID_PARAMETER }
+    let ust1 = kmt_sync_usable(state, fl, device, luid, true, true)
+    if ust1 != ST_SUCCESS { return ust1 }
+    if !do_not_wait {
+        let ust2 = kmt_sync_usable(state, fl, device, luid, false, true)
+        if ust2 != ST_SUCCESS { return ust2 }
+    }
+    let .Some(fobj) = state.kmt.sync_objs.lookup(fl.obj_id) else { return ST_INVALID_PARAMETER }
+    if !(fobj.kind is .Monitored) { return ST_INVALID_PARAMETER }
+    let dst_res: Option<u64> = .None
+    let src_res: Option<u64> = .None
+    let validated = Vec.with_capacity<VaOp>(ops.len())
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        match op {
+            .Map { base, size, device: _, allocation, alloc_offset, alloc_size, protection, driver_protection } => {
+                let rs = va_check_reserved_slot(state, luid, base, size, mut dst_res)
+                if rs != ST_SUCCESS { return rs }
+                let .Some(alloc) = state.kmt.allocations.lookup(allocation) else {
+                    return ST_INVALID_PARAMETER
+                }
+                if alloc.device != device { return ST_INVALID_PARAMETER }
+                let .Some(backing) = state.kmt.backings.lookup(alloc.backing_id) else {
+                    return ST_INVALID_PARAMETER
+                }
+                if (protection & KMT_VA_PROT_WRITE) != 0u64 && backing.read_only {
+                    return ST_ACCESS_DENIED
+                }
+                let eff = if alloc_size == 0u64 { size } else { alloc_size }
+                let .Some(ae) = checked_add64(alloc_offset, eff) else { return ST_INVALID_PARAMETER }
+                if ae > backing.len { return ST_INVALID_PARAMETER }
+                validated.push(VaOp.Map {
+                    base, size, device, allocation, alloc_offset, alloc_size: eff,
+                    protection, driver_protection,
+                })
+            }
+            .SetSpecial { base, size, .. } => {
+                let rs = va_check_reserved_slot(state, luid, base, size, mut dst_res)
+                if rs != ST_SUCCESS { return rs }
+                validated.push(op)
+            }
+            .Copy { src, dst, size } => {
+                let rs = va_check_reserved_slot(state, luid, src, size, mut src_res)
+                if rs != ST_SUCCESS { return rs }
+                let rd = va_check_reserved_slot(state, luid, dst, size, mut dst_res)
+                if rd != ST_SUCCESS { return rd }
+                validated.push(op)
+            }
+        }
+    }
+    if do_not_wait || kmt_sync_load_value(state, fl.obj_id) >= fence_value {
+        kmt_va_apply_ops(mut state, luid, validated.view_of())
+        kmt_sync_fetch_max_value(mut state, fl.obj_id, sat_add_u64(fence_value, 1u64))
+        kmt_advance(mut state)
+        ST_SUCCESS
+    } else {
+        kmt_va_push_pending_update(mut state, device, context, luid, fl.obj_id, fence_value, move validated)
+    }
+}
+
+/// Update `preferred_segment` / `unmoveable` on a guest allocation via paging queue.
+pub fn kmt_update_alloc_property_op(
+    mut state: Win32uBState,
+    paging_queue: u32,
+    h_alloc: u32,
+    supported_seg: u32,
+    preferred_seg: u32,
+    flags: u32,
+    mask: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return .Err(ST_INVALID_PARAMETER) }
+    let (device, fence) = match kmt_paging_device(state, paging_queue) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let .Some(alloc) = state.kmt.allocations.lookup(h_alloc) else {
+        return .Err(ST_INVALID_PARAMETER)
+    }
+    if alloc.device != device { return .Err(ST_INVALID_PARAMETER) }
+    let cp = kmt_alloc_can_page(state, alloc)
+    if cp != ST_SUCCESS { return .Err(cp) }
+    if alloc.offered { return .Err(ST_INVALID_PARAMETER) }
+    if (mask & 1u32) != 0u32 && (flags & 1u32) != 0u32 { return .Err(ST_NOT_SUPPORTED) }
+    if (mask & 2u32) != 0u32 && supported_seg != 1u32 { return .Err(ST_INVALID_PARAMETER) }
+    let changed = false
+    if (mask & 4u32) != 0u32 && alloc.preferred_segment != preferred_seg {
+        alloc.preferred_segment = preferred_seg
+        changed = true
+    }
+    if (mask & 8u32) != 0u32 {
+        let unm = (flags & 2u32) != 0u32
+        if alloc.unmoveable != unm {
+            alloc.unmoveable = unm
+            changed = true
+        }
+    }
+    if changed {
+        state.kmt.allocations.insert(h_alloc, alloc)
+        .Ok(kmt_complete_paging(mut state, fence))
+    } else {
+        .Ok(0u64)
+    }
+}
+
+/// Flush pending KMT queue/VA work for `NtGdiDdDDIFlushHeapTransitions`.
+pub fn kmt_flush_heap_transitions_op(
+    mut state: Win32uBState,
+) needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if !state.destroyed { kmt_advance(mut state) }
+}
+
+/// Mark offered allocations discarded up to `requested` bytes.
+pub fn kmt_trim_process_commitment_op(mut state: Win32uBState, requested: u64) -> u64 {
+    if state.destroyed || requested == 0u64 { return 0u64 }
+    let cands: Vec<u32> = []
+    let keys = state.kmt.allocations.keys_view()
+    for i in 0u64..keys.len() {
+        let tok = keys[i]
+        if state.kmt.allocations.lookup(tok) is .Some(a) {
+            if a.offered && !a.discarded { cands.push(tok) }
+        }
+    }
+    cands.sort()
+    let decommitted = 0u64
+    for i in 0u64..cands.len() {
+        if decommitted >= requested { break }
+        let tok = cands[i]
+        if state.kmt.allocations.lookup(tok) is .Some(a) {
+            let upd = a
+            upd.discarded = true
+            state.kmt.allocations.insert(tok, upd)
+            let blen = if state.kmt.backings.lookup(upd.backing_id) is .Some(b) { b.len } else { 0u64 }
+            decommitted = sat_add_u64(decommitted, blen)
+        }
+    }
+    if decommitted > 0u64 {
+        state.kmt.offer_uniqueness = wrap_add_u64(state.kmt.offer_uniqueness, 1u64)
+    }
+    decommitted
+}
+
+/// Validate and submit a virtual-addressing command barrier (`SubmitCommand`).
+pub fn kmt_submit_command_op(
+    mut state: Win32uBState,
+    commands: u64,
+    cmd_len: u32,
+    flags: u32,
+    present_token: u64,
+    pdd_size: u32,
+    contexts: [u32],
+    primaries: [u32],
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed || contexts.is_empty() { return ST_INVALID_PARAMETER }
+    let .Some(first) = state.kmt.contexts.get_view(contexts[0u64]) else {
+        return ST_INVALID_PARAMETER
+    }
+    if !first.virtual_addressing { return ST_INVALID_PARAMETER }
+    let device = first.device
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    for i in 1u64..contexts.len() {
+        let ok = if state.kmt.contexts.get_view(contexts[i]) is .Some(c) {
+            c.device == device && c.virtual_addressing
+        } else { false }
+        if !ok { return ST_INVALID_PARAMETER }
+    }
+    for i in 0u64..primaries.len() {
+        if kmt_primary_allocation(state, device, primaries[i]) is .Err(e) { return e }
+    }
+    if cmd_len > 0u32 && !kmt_va_is_mapped_backed(state, dev.luid, commands, cmd_len.to_u64()) {
+        return ST_INVALID_PARAMETER
+    }
+    if (flags & 2u32) != 0u32 || present_token != 0u64 || pdd_size != 0u32
+        || (cmd_len > 0u32 && (flags & 1u32) == 0u32)
+    {
+        return ST_NOT_SUPPORTED
+    }
+    kmt_enqueue_barrier(mut state, clone_u32_vec(contexts))
+}
+
+/// Validate and enqueue a progress-fence signal on a hardware queue.
+pub fn kmt_submit_command_to_hw_queue_op(
+    mut state: Win32uBState,
+    hw_queue: u32,
+    progress_id: u64,
+    cmd_buf: u64,
+    cmd_len: u32,
+    pdd_size: u32,
+    primaries: [u32],
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if state.destroyed { return ST_INVALID_PARAMETER }
+    let (device, pf_tok) = if state.kmt.hw_queues.get_view(hw_queue) is .Some(q) {
+        (q.device, q.progress_fence)
+    } else {
+        return ST_INVALID_PARAMETER
+    }
+    let dev = match kmt_check_device(state, device) { .Ok(d) => d, .Err(e) => { return e } }
+    for i in 0u64..primaries.len() {
+        if kmt_primary_allocation(state, device, primaries[i]) is .Err(e) { return e }
+    }
+    let .Some(fl) = state.kmt.sync_local.lookup(pf_tok) else { return ST_INVALID_PARAMETER }
+    if progress_id < kmt_sync_load_value(state, fl.obj_id) { return ST_INVALID_PARAMETER }
+    if cmd_len > 0u32 && !kmt_va_is_mapped_backed(state, dev.luid, cmd_buf, cmd_len.to_u64()) {
+        return ST_INVALID_PARAMETER
+    }
+    if pdd_size != 0u32 || cmd_len > 0u32 { return ST_NOT_SUPPORTED }
+    let ops: Vec<KmtOperand> = [KmtOperand { obj_id: fl.obj_id, value: progress_id }]
+    let qs: Vec<u32> = [hw_queue]
+    kmt_enqueue_hw(mut state, .Signal, false, move ops, move qs)
+}

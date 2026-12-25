@@ -458,19 +458,252 @@ priv fn wb_nt_tag_kind(tag: u64) -> win32_win32u_b.NtObjKind {
     }
 }
 
-priv fn wb_nt_insert_obj(k: win32_win32u_b.NtObjKind, obj_id: u64, access: u32, is_grant: bool) -> u64 needs {
+priv const WB_SHK_NT_NAMED: u64 = 0x5732_200Bu64
+priv const WB_SHK_NT_HANDLES: u64 = 0x5732_200Cu64
+priv const WB_NT_TAG_SWAPCHAIN: u64 = 6u64
+priv const WB_ST_OBJECT_NAME_COLLISION: i32 = -1073741771i32
+
+@overflow(wrap)
+priv fn wb_wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn wb_nt_obj_key(tag: u64, obj_id: u64) -> u64 {
+    (tag << 56u32) | (obj_id & 0x00FF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn wb_shared_reg_extra_le(
+    kind: u64, key: u64, val: u64, flags: u64, extra: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, extra, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wb_shared_lookup_extra_le(
+    kind: u64, key: u64,
+) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let cap: u64 = 256u64
+    let empty: [u8; 0] = []
+    for _ in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = kind
+        req.a1 = key
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+        let need = rep.out_len.to_u64()
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if need <= buf.len() { return .Some((rep.r0, rep.r1, buf.slice(0u64, need))) }
+            return .None
+        }
+        if rc != port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL || need <= cap || need > 4096u64 {
+            return .None
+        }
+        cap = need
+    }
+    .None
+}
+
+priv fn wb_nt_prune_handles(raw: [u8]) -> Vec<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = raw.len() / 16u64
+    let out: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let h = wb_le_u64(raw, i * 16u64)
+        let oid = wb_le_u64(raw, i * 16u64 + 8u64)
+        if h != 0u64 && oid != 0u64
+            && wb_handle_kind(h) == .Some(2u64)
+            && wb_event_oid(h) == .Some(oid)
+        {
+            out.push((h, oid))
+        }
+    }
+    move out
+}
+
+priv fn wb_nt_pack_handles(pairs: [(u64, u64)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(pairs.len() * 16u64)
+    for i in 0u64..pairs.len() {
+        b.push_u64_le(pairs[i].0)
+        b.push_u64_le(pairs[i].1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb_nt_track_handle(tag: u64, obj_id: u64, h: u64, oid: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tag == 0u64 || obj_id == 0u64 || h == 0u64 || oid == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let k = wb_nt_obj_key(tag, obj_id)
+    let live: Vec<(u64, u64)> = if wb_shared_lookup_extra_le(WB_SHK_NT_HANDLES, k) is .Some((_, _, raw)) {
+        wb_nt_prune_handles(raw.view_of())
+    } else {
+        []
+    }
+    for i in 0u64..live.len() {
+        if live[i].0 == h && live[i].1 == oid { return }
+    }
+    if live.len() >= 256u64 { return }
+    live.push((h, oid))
+    let packed = wb_nt_pack_handles(live.view_of())
+    let _ = wb_shared_reg_extra_le(WB_SHK_NT_HANDLES, k, live.len(), tag, packed.view_of())
+}
+
+priv fn wb_nt_track_if_nt_obj(h: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(oid) = wb_event_oid(h) else { return }
+    let .Some((obj_id, fl)) = wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) else { return }
+    let tag = (fl >> 32u32) & 0xFFu64
+    wb_nt_track_handle(tag, obj_id, h, oid)
+}
+
+priv fn wb_nt_has_live_handle(tag: u64, obj_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tag == 0u64 || obj_id == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let k = wb_nt_obj_key(tag, obj_id)
+    let .Some((_, _, raw)) = wb_shared_lookup_extra_le(WB_SHK_NT_HANDLES, k) else { return false }
+    let live = wb_nt_prune_handles(raw.view_of())
+    if live.is_empty() {
+        wb_shared_remove_le(WB_SHK_NT_HANDLES, k)
+        return false
+    }
+    if live.len() * 16u64 != raw.len() {
+        let packed = wb_nt_pack_handles(live.view_of())
+        let _ = wb_shared_reg_extra_le(WB_SHK_NT_HANDLES, k, live.len(), tag, packed.view_of())
+    }
+    true
+}
+
+priv fn wb_nt_normalize_name(name: str) -> str {
+    let p1 = "\\BaseNamedObjects\\"
+    let p2 = "\\Sessions\\1\\BaseNamedObjects\\"
+    if name.len() >= p2.len() && wb_ascii_eq_ci(name[0u64..p2.len()], p2) {
+        return name[p2.len()..name.len()].clone()
+    }
+    if name.len() >= p1.len() && wb_ascii_eq_ci(name[0u64..p1.len()], p1) {
+        return name[p1.len()..name.len()].clone()
+    }
+    name.clone()
+}
+
+priv fn wb_nt_name_hash_ci(name: str) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..name.len() {
+        h = wb_fnv_u64(h, wb_ascii_upper(name.byte(i)).to_u64())
+    }
+    h
+}
+
+priv fn wb_nt_named_find(name: str, ci: bool) -> Option<(u64, u64, bool)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let norm = wb_nt_normalize_name(name)
+    if norm.is_empty() || norm.len() > 4096u64 { return .None }
+    let base = wb_nt_name_hash_ci(norm)
+    for i in 0u64..8u64 {
+        let slot = wb_wrap_add_u64(base, i)
+        let .Some((obj_id, tag, raw)) = wb_shared_lookup_extra_le(WB_SHK_NT_NAMED, slot) else {
+            continue
+        }
+        let stored = wb_utf8_slice_or(raw.view_of(), 0u64, raw.len(), "")
+        let matched = if ci { wb_ascii_eq_ci(stored, norm) } else { stored == norm }
+        if matched {
+            return .Some((tag, obj_id, wb_nt_has_live_handle(tag, obj_id)))
+        }
+    }
+    .None
+}
+
+priv fn wb_nt_named_register(name: str, tag: u64, obj_id: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let norm = wb_nt_normalize_name(name)
+    if norm.is_empty() || norm.len() > 4096u64 { return false }
+    let base = wb_nt_name_hash_ci(norm)
+    let free_slot: Option<u64> = .None
+    for i in 0u64..8u64 {
+        let slot = wb_wrap_add_u64(base, i)
+        if wb_shared_lookup_extra_le(WB_SHK_NT_NAMED, slot) is .Some((eobj, etag, raw)) {
+            let stored = wb_utf8_slice_or(raw.view_of(), 0u64, raw.len(), "")
+            if wb_ascii_eq_ci(stored, norm) {
+                if wb_nt_has_live_handle(etag, eobj) { return false }
+                let nb = std.bytes.of_str(norm)
+                return wb_shared_reg_extra_le(WB_SHK_NT_NAMED, slot, obj_id, tag, nb.view_of())
+            }
+        } else if free_slot.is_none() {
+            free_slot = .Some(slot)
+        }
+    }
+    let .Some(target) = free_slot else { return false }
+    let nb = std.bytes.of_str(norm)
+    wb_shared_reg_extra_le(WB_SHK_NT_NAMED, target, obj_id, tag, nb.view_of())
+}
+
+priv fn wb_nt_named_unregister(name: str, tag: u64, obj_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let norm = wb_nt_normalize_name(name)
+    if norm.is_empty() || norm.len() > 4096u64 { return }
+    let base = wb_nt_name_hash_ci(norm)
+    for i in 0u64..8u64 {
+        let slot = wb_wrap_add_u64(base, i)
+        let .Some((eobj, etag, raw)) = wb_shared_lookup_extra_le(WB_SHK_NT_NAMED, slot) else {
+            continue
+        }
+        let stored = wb_utf8_slice_or(raw.view_of(), 0u64, raw.len(), "")
+        if wb_ascii_eq_ci(stored, norm) && eobj == obj_id && (tag == 0u64 || etag == tag) {
+            wb_shared_remove_le(WB_SHK_NT_NAMED, slot)
+            return
+        }
+    }
+}
+
+priv fn wb_nt_insert_obj_raw(tag: u64, obj_id: u64, access: u32, is_grant: bool) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
     let .Some((h, oid)) = wb_event_create_pair(true, false) else { return 0u64 }
-    let fl = (wb_nt_kind_tag(k) << 32u32) | (if is_grant { 1u64 << 40u32 } else { 0u64 }) | access.to_u64()
+    let fl = (tag << 32u32) | (if is_grant { 1u64 << 40u32 } else { 0u64 }) | access.to_u64()
     if !wb_shared_reg_le(WB_SHK_NT_OBJ, oid, obj_id, fl) {
         let _ = wb_close_handle(h)
         return 0u64
     }
+    wb_nt_track_handle(tag, obj_id, h, oid)
     h
+}
+
+priv fn wb_nt_insert_obj(k: win32_win32u_b.NtObjKind, obj_id: u64, access: u32, is_grant: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb_nt_insert_obj_raw(wb_nt_kind_tag(k), obj_id, access, is_grant)
 }
 
 priv fn wb_nt_lookup_obj(h: u64) -> Option<win32_win32u_b.NtObjRef> needs {
@@ -552,6 +785,388 @@ priv fn sib_core_open_adapter_from_gdi(
                     res
                 }
                 .Invalid | .Reentrant | .Contended => win32_gdi32_a.NTSTATUS_UNSUCCESSFUL
+            }
+        }
+    }
+}
+
+priv fn wb_identity_gamma() -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(768u64)
+    for i in 0u64..768u64 { out.push(((i & 0xFFu64) << 8u64).to_u16()) }
+    move out
+}
+
+priv fn wb_is_identity_gamma(ramp: [u16]) -> bool {
+    if ramp.len() != 768u64 { return false }
+    for i in 0u64..768u64 {
+        if ramp[i] != ((i & 0xFFu64) << 8u64).to_u16() { return false }
+    }
+    true
+}
+
+priv fn sib_gdi_a_has_explicit_gamma(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let has = !value.is_empty() && value[0u64].dcs.get_view(hdc) is .Some(dc) && dc.gamma_ramp.is_some()
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                has
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_gdi_a_get_device_caps(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hdc: u64, idx: i32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hdc == 0u64 { return .None }
+    let (owned, src): (bool, Option<u32>) = sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: (bool, Option<u32>) = if !value.is_empty() && !value[0u64].destroyed
+                    && value[0u64].dcs.get_view(hdc) is .Some(dc) && !dc.external_dc
+                {
+                    (true, dc.display_source)
+                } else {
+                    (false, .None)
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => (false, .None)
+        }
+    }
+    if !owned { return .None }
+    match idx {
+        2i32 => .Some(1i32) // TECHNOLOGY -> DT_RASDISPLAY
+        12i32 => .Some(32i32) // BITSPIXEL
+        14i32 => .Some(1i32) // PLANES
+        38i32 => .Some(1i32) // RASTERCAPS -> RC_BITBLT
+        4i32 | 6i32 | 8i32 | 10i32 | 88i32 | 90i32 | 116i32 => {
+            let dm = wb_kmt_display_metrics(src)
+            match idx {
+                4i32 => .Some(dm.width_mm)
+                6i32 => .Some(dm.height_mm)
+                8i32 => .Some(dm.width)
+                10i32 => .Some(dm.height)
+                88i32 | 90i32 => .Some(dm.dpi)
+                _ => .Some(dm.refresh_hz)
+            }
+        }
+        _ => .Some(0i32)
+    }
+}
+
+priv fn wb_b_find_named(name: str, ci: bool) -> Option<win32_win32u_b.NtNamedRef> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (tag, obj_id, has_open) = wb_nt_named_find(name, ci)?
+    .Some(win32_win32u_b.NtNamedRef {
+        kind: wb_nt_tag_kind(tag), obj_id, has_open_handles: has_open,
+    })
+}
+
+priv fn sib_b_is_shared_resource(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, sh_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty() && win32_win32u_b.kmt_resource_identity(value[0u64], sh_id).is_some()
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                ok
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn sib_b_shared_res_info(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, sh_id: u64,
+) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res = if !value.is_empty() {
+                    win32_win32u_b.kmt_shared_resource_info(value[0u64], sh_id)
+                } else {
+                    .Err(WB_ST_OBJECT_TYPE_MISMATCH)
+                }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_HANDLE)
+        }
+    }
+}
+
+priv fn sib_core_lookup_nt_obj(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, handle: u64,
+) -> win32_win32u_core.NtObjectKind needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == WB_CUR_PROC {
+        return .Process { granted_access: 0x001F_FFFFu32, is_self: true }
+    }
+    match wb_handle_kind(handle) {
+        .None => .Missing
+        .Some(2u64) => {
+            let oid = wb_event_oid(handle) ?? handle
+            if wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
+                let tag = (fl >> 32u32) & 0xFFu64
+                return match tag {
+                    1u64 => .Event
+                    3u64 => if sib_b_is_shared_resource(sh, obj_id) {
+                        .DxgkSharedResource { object_id: obj_id }
+                    } else { .Other }
+                    4u64 => .DxgkSharedBundle { object_id: obj_id }
+                    6u64 => .DxgkSharedSwapChain { object_id: obj_id }
+                    _ => .Other
+                }
+            }
+            if wb_is_tagged_fake_event(oid) { .Other } else { .Event }
+        }
+        .Some(7u64) => .Process { granted_access: 0x001F_FFFFu32, is_self: wb_is_self_process(handle) }
+        .Some(_) => .Other
+    }
+}
+
+priv fn sib_core_insert_nt_handle(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, kind: win32_win32u_core.NtObjectKind,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (tag, obj_id, access): (u64, u64, u32) = match kind {
+        .DxgkSharedResource { object_id } => {
+            let acc = if sib_b_shared_res_info(sh, object_id) is .Ok((_, a)) { a } else { 0x001F_0001u32 }
+            (3u64, object_id, acc)
+        }
+        .DxgkSharedBundle { object_id } => (4u64, object_id, 0x001F_0000u32)
+        .DxgkSharedSwapChain { object_id } => (WB_NT_TAG_SWAPCHAIN, object_id, 0x001F_0000u32)
+        _ => return .None
+    }
+    let h = wb_nt_insert_obj_raw(tag, obj_id, access, false)
+    if h != 0u64 { .Some(h) } else { .None }
+}
+
+priv fn wb_core_lookup_named(name: str) -> win32_win32u_core.NtObjectKind needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some((tag, obj_id, has_open)) = wb_nt_named_find(name, true) else { return .Missing }
+    if !has_open { return .Missing }
+    match tag {
+        3u64 => .DxgkSharedResource { object_id: obj_id }
+        4u64 => .DxgkSharedBundle { object_id: obj_id }
+        6u64 => .DxgkSharedSwapChain { object_id: obj_id }
+        _ => .Other
+    }
+}
+
+priv fn wb_core_insert_named(name: str, kind: win32_win32u_core.NtObjectKind) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let (tag, obj_id): (u64, u64) = match kind {
+        .DxgkSharedResource { object_id } => (3u64, object_id)
+        .DxgkSharedBundle { object_id } => (4u64, object_id)
+        .DxgkSharedSwapChain { object_id } => (WB_NT_TAG_SWAPCHAIN, object_id)
+        _ => return .Err(WB_ST_NOT_SUPPORTED)
+    }
+    if wb_nt_named_register(name, tag, obj_id) { .Ok(()) } else { .Err(WB_ST_OBJECT_NAME_COLLISION) }
+}
+
+priv fn sib_core_validate_shared_surface(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, device: u32, surf_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if surf_h == 0u64 { return WB_ST_INVALID_HANDLE }
+    let dev_luid = match wb_kmt_device_luid_for(WB_PKG_WIN32U_CORE, device) {
+        .Ok(l) => l
+        .Err(e) => { return e }
+    }
+    if wb_handle_kind(surf_h) == .Some(2u64) && wb_event_oid(surf_h) is .Some(oid) {
+        if wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
+            let tag = (fl >> 32u32) & 0xFFu64
+            if tag != 3u64 { return WB_ST_OBJECT_TYPE_MISMATCH }
+            let is_grant = ((fl >> 40u32) & 1u64) != 0u64
+            let (res_luid, sh_acc) = match sib_b_shared_res_info(sh, obj_id) {
+                .Ok(v) => v
+                .Err(e) => { return e }
+            }
+            let eff_acc = if is_grant { wb_u32(fl) } else { sh_acc }
+            if (eff_acc & 0x0002_0000u32) == 0u32 { return WB_ST_ACCESS_DENIED }
+            return if res_luid == dev_luid { 0i32 } else { WB_ST_INVALID_PARAM }
+        }
+    }
+    wb_kmt_validate_shared_surface(device, surf_h)
+}
+
+priv fn sib_b_kmt_va_reserve(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hl: bool, al: u64, pq: u32, b: u64, mn: u64, mx: u64, sz: u64, dz: bool, dp: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_b.Win32uBState.new()) }
+                    let al_opt: Option<u64> = if hl { .Some(al) } else { .None }
+                    let r = win32_win32u_b.kmt_va_reserve_op(mut value[0u64], al_opt, pq, b, mn, mx, sz, dz, dp)
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_PARAM)
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_va_map(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pq: u32, b: u64, mn: u64, mx: u64, ha: u32, op: u64, sp: u64, pr: u64, dp: u64,
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_b.kmt_va_map_op(mut value[0u64], pq, b, mn, mx, ha, op, sp, pr, dp)
+                    } else { .Err(WB_ST_INVALID_PARAM) }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_PARAM)
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_va_update(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    d: u32, c: u32, f: u32, fv: u64, dnw: bool, ops: [win32_win32u_core.KmtVaOp],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let conv: Vec<win32_win32u_b.VaOp> = Vec.with_capacity(ops.len())
+    for i in 0u64..ops.len() {
+        let o = ops[i]
+        match o.kind {
+            0u32 => conv.push(.Map {
+                base: o.base, size: o.size, device: o.device, allocation: o.allocation,
+                alloc_offset: o.alloc_offset, alloc_size: o.alloc_size,
+                protection: o.protection, driver_protection: o.driver_protection,
+            })
+            1u32 => conv.push(.SetSpecial {
+                base: o.base, size: o.size,
+                state: if o.special_zero { .Zero } else { .NoAccess },
+                protection: o.protection, driver_protection: o.driver_protection,
+            })
+            2u32 => conv.push(.Copy { src: o.copy_src, dst: o.base, size: o.size })
+            _ => return WB_ST_INVALID_PARAM
+        }
+    }
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_b.kmt_va_update_op(mut value[0u64], d, c, f, fv, dnw, conv.view_of())
+                    } else { WB_ST_INVALID_PARAM }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => WB_ST_INVALID_PARAM
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_update_alloc_prop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pq: u32, ha: u32, ss: u32, ps: u32, fl: u32, m: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_b.kmt_update_alloc_property_op(mut value[0u64], pq, ha, ss, ps, fl, m)
+                    } else { .Err(WB_ST_INVALID_PARAM) }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .Err(WB_ST_INVALID_PARAM)
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_flush_heap(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() { win32_win32u_b.kmt_flush_heap_transitions_op(mut value[0u64]) }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_trim_commit(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, requested: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let r = if !value.is_empty() {
+                    win32_win32u_b.kmt_trim_process_commitment_op(mut value[0u64], requested)
+                } else { 0u64 }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                r
+            }
+            .Invalid | .Reentrant | .Contended => 0u64
+        }
+    }
+}
+
+priv fn sib_b_kmt_submit_cmd(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cmd: u64, cl: u32, fl: u32, pt: u64, ps: u32, ctx: [u32], pr: [u32],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_b.kmt_submit_command_op(mut value[0u64], cmd, cl, fl, pt, ps, ctx, pr)
+                    } else { WB_ST_INVALID_PARAM }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => WB_ST_INVALID_PARAM
+            }
+        }
+    }
+}
+
+priv fn sib_b_kmt_submit_cmd_hq(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hq: u32, pi: u64, cb: u64, cl: u32, ps: u32, pr: [u32],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() {
+                        win32_win32u_b.kmt_submit_command_to_hw_queue_op(mut value[0u64], hq, pi, cb, cl, ps, pr)
+                    } else { WB_ST_INVALID_PARAM }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => WB_ST_INVALID_PARAM
             }
         }
     }

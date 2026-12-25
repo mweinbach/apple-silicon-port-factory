@@ -107,23 +107,21 @@ priv layer WaveWin32uCoreHost(
         }
     } // live
     fn nt_lookup_object(handle: u64) -> win32_win32u_core.NtObjectKind {
-        if handle == WB_CUR_PROC {
-            return .Process { granted_access: 0x001F_FFFFu32, is_self: true }
-        }
-        match wb_handle_kind(handle) {
-            .None => .Missing
-            .Some(2u64) => .Event
-            .Some(7u64) => .Process { granted_access: 0x001F_FFFFu32, is_self: wb_is_self_process(handle) }
-            .Some(_) => .Other
-        }
+        sib_core_lookup_nt_obj(sh, handle)
     } // live
-    fn nt_insert_handle(_kind: win32_win32u_core.NtObjectKind, _flags: u32) -> Option<u64> { .None } // fallback
+    fn nt_insert_handle(kind: win32_win32u_core.NtObjectKind, _flags: u32) -> Option<u64> {
+        sib_core_insert_nt_handle(sh, kind)
+    } // live
     fn nt_close_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
-    fn nt_lookup_named_object(_name: str) -> win32_win32u_core.NtObjectKind { .Missing } // fallback
-    fn nt_insert_named_object(_name: str, _kind: win32_win32u_core.NtObjectKind) -> Result<(), i32> {
-        .Err(WB_ST_NOT_IMPLEMENTED)
-    } // fallback
-    fn nt_unregister_named_object(_name: str, _object_id: u64) {} // fallback
+    fn nt_lookup_named_object(name: str) -> win32_win32u_core.NtObjectKind {
+        wb_core_lookup_named(name)
+    } // live
+    fn nt_insert_named_object(name: str, kind: win32_win32u_core.NtObjectKind) -> Result<(), i32> {
+        wb_core_insert_named(name, kind)
+    } // live
+    fn nt_unregister_named_object(name: str, object_id: u64) {
+        wb_nt_named_unregister(name, 0u64, object_id)
+    } // live
     fn event_set(handle: u64) { let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, [handle]) } // live
     fn event_reset(handle: u64) { let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, [handle]) } // live
 
@@ -273,30 +271,30 @@ priv layer WaveWin32uCoreHost(
     } // live
     fn kmt_device_luid(device: u32) -> Result<u64, i32> { wb_kmt_device_luid_for(WB_PKG_WIN32U_CORE, device) } // live
     fn kmt_validate_shared_surface(device: u32, sh_h: u64) -> i32 {
-        wb_kmt_validate_shared_surface(device, sh_h)
+        sib_core_validate_shared_surface(sh, device, sh_h)
     } // live
     fn kmt_get_shared_resource_adapter_luid(pv: u64) -> i32 { wb_kmt_shared_res_luid(pv) } // live
     fn kmt_va_reserve(
-        _hl: bool, _al: u64, _pq: u32, _b: u64, _min: u64, _max: u64, _sz: u64, _dz: bool, _dp: u64,
-    ) -> Result<(u64, u64), i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
+        hl: bool, al: u64, pq: u32, b: u64, mn: u64, mx: u64, sz: u64, dz: bool, dp: u64,
+    ) -> Result<(u64, u64), i32> { sib_b_kmt_va_reserve(sh, hl, al, pq, b, mn, mx, sz, dz, dp) } // live
     fn kmt_va_map(
-        _pq: u32, _b: u64, _min: u64, _max: u64, _ha: u32, _op: u64, _sp: u64, _pr: u64, _dp: u64,
-    ) -> Result<(u64, u64), i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
+        pq: u32, b: u64, mn: u64, mx: u64, ha: u32, op: u64, sp: u64, pr: u64, dp: u64,
+    ) -> Result<(u64, u64), i32> { sib_b_kmt_va_map(sh, pq, b, mn, mx, ha, op, sp, pr, dp) } // live
     fn kmt_va_free(luid: u64, base: u64, end: u64) -> i32 { sib_b_kmt_va_free(sh, luid, base, end) } // live
     fn kmt_va_update(
-        _d: u32, _c: u32, _f: u32, _fv: u64, _dnw: bool, _ops: [win32_win32u_core.KmtVaOp],
-    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+        d: u32, c: u32, f: u32, fv: u64, dnw: bool, ops: [win32_win32u_core.KmtVaOp],
+    ) -> i32 { sib_b_kmt_va_update(sh, d, c, f, fv, dnw, ops) } // live
     fn kmt_update_alloc_property(
-        _pq: u32, _ha: u32, _ss: u32, _ps: u32, _fl: u32, _m: u32,
-    ) -> Result<u64, i32> { .Err(WB_ST_NOT_IMPLEMENTED) } // fallback
-    fn kmt_flush_heap_transitions(_luid: u64) {} // fallback
-    fn kmt_trim_process_commitment(_requested: u64) -> u64 { 0u64 } // fallback
+        pq: u32, ha: u32, ss: u32, ps: u32, fl: u32, m: u32,
+    ) -> Result<u64, i32> { sib_b_kmt_update_alloc_prop(sh, pq, ha, ss, ps, fl, m) } // live
+    fn kmt_flush_heap_transitions(_luid: u64) { sib_b_kmt_flush_heap(sh) } // live
+    fn kmt_trim_process_commitment(requested: u64) -> u64 { sib_b_kmt_trim_commit(sh, requested) } // live
     fn kmt_submit_command(
-        _cmd: u64, _cl: u32, _fl: u32, _pt: u64, _ps: u32, _ctx: [u32], _pr: [u32],
-    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+        cmd: u64, cl: u32, fl: u32, pt: u64, ps: u32, ctx: [u32], pr: [u32],
+    ) -> i32 { sib_b_kmt_submit_cmd(sh, cmd, cl, fl, pt, ps, ctx, pr) } // live
     fn kmt_submit_command_to_hw_queue(
-        _hq: u32, _pi: u64, _cb: u64, _cl: u32, _ps: u32, _pr: [u32],
-    ) -> i32 { WB_ST_NOT_IMPLEMENTED } // fallback
+        hq: u32, pi: u64, cb: u64, cl: u32, ps: u32, pr: [u32],
+    ) -> i32 { sib_b_kmt_submit_cmd_hq(sh, hq, pi, cb, cl, ps, pr) } // live
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +307,13 @@ priv fn wb_call_gdi(
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     match op {
         .GetObjectType => sib_any_gdi_obj_type(sh, a0, true, true).to_u64()
-        .GetDeviceCaps => wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [a0, a1]) ?? 0u64
+        .GetDeviceCaps => {
+            if sib_gdi_a_get_device_caps(sh, a0, wb_i32(a1)) is .Some(v) {
+                wb_i32_u64(v)
+            } else {
+                wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [a0, a1]) ?? 0u64
+            }
+        }
         .DcWindowHandle => {
             let h = sib_gdi_a_dc_hwnd(sh, a0)
             if h != 0u64 { h } else { wb_call("user32.dll", "WindowFromDC", [a0]) ?? 0u64 }
@@ -440,9 +444,15 @@ priv layer WaveWin32uBHost(
         let fb = WB_ST_INVALID_HANDLE.cast_unsigned().to_u64()
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 1u64, [h]) ?? fb)
     } // live
-    fn nt_find_named(_name: str, _ci: bool) -> Option<win32_win32u_b.NtNamedRef> { .None } // fallback
-    fn nt_register_named(_name: str, _k: win32_win32u_b.NtObjKind, _id: u64) -> bool { false } // fallback
-    fn nt_unregister_named(_name: str, _k: win32_win32u_b.NtObjKind, _id: u64) {} // fallback
+    fn nt_find_named(name: str, ci: bool) -> Option<win32_win32u_b.NtNamedRef> {
+        wb_b_find_named(name, ci)
+    } // live
+    fn nt_register_named(name: str, k: win32_win32u_b.NtObjKind, id: u64) -> bool {
+        wb_nt_named_register(name, wb_nt_kind_tag(k), id)
+    } // live
+    fn nt_unregister_named(name: str, k: win32_win32u_b.NtObjKind, id: u64) {
+        wb_nt_named_unregister(name, wb_nt_kind_tag(k), id)
+    } // live
     fn nt_validate_base_root(_root: u64) -> i32 { WB_ST_INVALID_HANDLE } // fallback
     fn event_create(manual_reset: bool, initial: bool) -> Option<u64> {
         let .Some(p) = wb_event_create_pair(manual_reset, initial) else { return .None }
@@ -559,6 +569,7 @@ priv layer WaveWin32uBHost(
         sib_gdi_a_set_priv_gamma(sh, hdc, has_ramp, ramp)
     } // live
     fn gdi_gamma_ramps(hdc: u64) -> Option<(Vec<u16>, Option<Vec<u16>>)> { sib_gdi_a_gamma(sh, hdc) } // live
+    fn gdi_dc_has_explicit_gamma(hdc: u64) -> bool { sib_gdi_a_has_explicit_gamma(sh, hdc) } // live
     fn gdi_set_display_calibration_gamma(target_id: u32, has_ramp: bool, ramp: [u16]) -> u32 {
         sib_gdi_a_set_calib_gamma(sh, target_id, has_ramp, ramp)
     } // live

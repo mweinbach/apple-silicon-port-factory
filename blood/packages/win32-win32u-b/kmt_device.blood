@@ -98,7 +98,7 @@ priv fn kmt_bundle_on_close(
     b.open = sat_sub_u32(b.open, 1u32)
     if prev <= 1u32 {
         if b.name is .Some(n) {
-            Win32uBHost.nt_unregister_named(n.clone(), .DxgkBundle, id)
+            Win32uBHost.nt_unregister_named(n, .DxgkBundle, id)
         }
         for i in 0u64..b.items.len() {
             kmt_shared_on_close(mut state, b.items[i].shared_id, false)
@@ -213,10 +213,11 @@ priv fn fn_nt_gdi_ddi_create_bundle_object(
     }
     for i in 0u64..seen_names.len() {
         if Win32uBHost.nt_find_named(seen_names[i], true) is .Some(existing) {
-            if existing.has_open_handles {
+            if kmt_named_entry_live(state, existing) {
                 kmt_bundle_drop_items(mut state, items.view_of())
                 return ST_OBJECT_NAME_COLLISION
             }
+            Win32uBHost.nt_unregister_named(seen_names[i], existing.kind, existing.obj_id)
         }
     }
     let eff_access = bundle_access | STANDARD_RIGHTS_ALL
@@ -232,22 +233,28 @@ priv fn fn_nt_gdi_ddi_create_bundle_object(
         return ST_NO_MEMORY
     }
     kmt_bundle_on_open(mut state, bid)
-    let reg_failed = false
     for i in 0u64..item_ids.len() {
+        let sid = item_ids[i]
+        if state.kmt.shared_nt.remove(sid) is .Some(sh) {
+            sh.owner_bundle_id = bid
+            sh.owner_bundle_handle = h
+            state.kmt.shared_nt.insert(sid, move sh)
+        }
+    }
+    let reg_failed = for i in 0u64..item_ids.len() {
         let sid = item_ids[i]
         let nm_opt: Option<str> = if state.kmt.shared_nt.get_view(sid) is .Some(sh) {
             clone_opt_str(sh.name)
         } else { .None }
         if nm_opt is .Some(n) {
             if !Win32uBHost.nt_register_named(n, .DxgkShared, sid) {
-                reg_failed = true
-                break
+                break true
             }
         }
-    }
+    } else { false }
     if !reg_failed {
         if bundle_name is .Some(bn) {
-            if !Win32uBHost.nt_register_named(bn.clone(), .DxgkBundle, bid) {
+            if !Win32uBHost.nt_register_named(bn, .DxgkBundle, bid) {
                 reg_failed = true
             }
         }
@@ -368,7 +375,7 @@ priv fn dispmgr_on_close(mut state: Win32uBState, id: u64) needs { Win32uBHost }
     dm.open = sat_sub_u32(dm.open, 1u32)
     if prev <= 1u32 {
         if dm.name is .Some(n) {
-            Win32uBHost.nt_unregister_named(n.clone(), .DxgkDisplayManager, id)
+            Win32uBHost.nt_unregister_named(n, .DxgkDisplayManager, id)
         }
     } else {
         state.kmt.dispmgrs.insert(id, move dm)
@@ -415,11 +422,13 @@ priv fn fn_nt_gdi_ddi_dispmgr_create(
     if name_opt is .Some(key) {
         let ci = (attrs & OA_CASE_INSENSITIVE) != 0u32
         if Win32uBHost.nt_find_named(key, ci) is .Some(existing) {
-            if existing.has_open_handles {
+            if kmt_named_entry_live(state, existing) {
                 if !(existing.kind is .DxgkDisplayManager) { return ST_OBJECT_TYPE_MISMATCH }
                 if (attrs & OA_OPENIF) == 0u32 { return ST_OBJECT_NAME_COLLISION }
                 target_id = existing.obj_id
                 status = ST_OBJECT_NAME_EXISTS
+            } else {
+                Win32uBHost.nt_unregister_named(key, existing.kind, existing.obj_id)
             }
         }
     }
