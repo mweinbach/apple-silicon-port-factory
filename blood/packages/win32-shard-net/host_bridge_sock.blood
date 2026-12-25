@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-winsock-ext` (`0x5F`),
+/// `win32-dnsapi-ext` (`0x62`), and `win32-iphlpapi-ext` (`0x64`).
+namespace win32_shard_net
+
+priv const NB_WSANOTINITIALISED: u32 = 10093u32
+priv const NB_WSAEMSGSIZE: u32 = 10040u32
+priv const NB_SOL_SOCKET: u64 = 0xFFFFu64
+priv const NB_SO_TYPE: u64 = 0x1008u64
+priv const NB_DNS_RCODE_FORMAT: u32 = 9001u32
+priv const NB_DNS_RCODE_SERVFAIL: u32 = 9002u32
+priv const NB_DNS_RCODE_NAME_ERR: u32 = 9003u32
+priv const NB_DNS_RCODE_NOTIMPL: u32 = 9004u32
+priv const NB_DNS_RCODE_REFUSED: u32 = 9005u32
+priv const NB_DNS_INFO_NO_RECORDS: u32 = 9501u32
+priv const NB_DNS_ERROR_NO_TCPIP: u32 = 9852u32
+priv const NB_IFF_UP: u32 = 1u32
+priv const NB_IFF_LOOPBACK: u32 = 8u32
+priv const NB_IFF_RUNNING: u32 = 64u32
+
+priv fn nb_wsa_last_err() -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 9u64, []) else { return .None }
+    .Some(nb_lo32(r))
+}
+
+priv fn nb_wsa_set_err(code: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 10u64, [code.to_u64()])
+}
+
+priv fn nb_query_mib_sized(dll: str, sym: str, own_slot: u64) -> Option<win32_winsock_ext.MibBytesResult> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sz_va = nb_scratch_alloc(8u64)
+    if sz_va == 0u64 { return .None }
+    defer nb_scratch_free(sz_va)
+    let .Some(r1) = nb_call_dll_other(dll, sym, own_slot, [0u64, sz_va, 0u64]) else { return .None }
+    let st1 = nb_lo32(r1)
+    if st1 != 0u32 && st1 != NB_ERR_INSUFFICIENT_BUFFER && st1 != NB_ERR_BUFFER_OVERFLOW {
+        return .Some(.Err { code: st1 })
+    }
+    let need = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+    if need == 0u64 || need > NB_MAX_IO { return .Some(.Ok { data: [] }) }
+    let buf = nb_scratch_alloc(need)
+    if buf == 0u64 { return .None }
+    defer nb_scratch_free(buf)
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, need.to_u32())
+    let .Some(r2) = nb_call_dll_other(dll, sym, own_slot, [buf, sz_va, 0u64]) else { return .None }
+    let st2 = nb_lo32(r2)
+    if st2 != 0u32 { return .Some(.Err { code: st2 }) }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64(), need)
+    let .Some(data) = nb_read_bytes(buf, got) else { return .None }
+    .Some(.Ok { data: move data })
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveWinsockExtHost` (`win32-winsock-ext`, slot `0x5F`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(nb_probe(addr, len, write)) }
+    fn is_wsa_initialized() -> bool {
+        let .Some(prev) = nb_wsa_last_err() else { return false }
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, [NB_INVALID_HANDLE, NB_SOL_SOCKET, NB_SO_TYPE, 0u64, 0u64])
+        let err = nb_wsa_last_err() ?? NB_WSANOTINITIALISED
+        nb_wsa_set_err(prev)
+        err != NB_WSANOTINITIALISED
+    }
+    fn can_write_catalog() -> bool { nb_is_admin() }
+    fn canonicalize_path(path: str) -> Option<str> {
+        match nb_str_in_op(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, path, 512u64) {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+    }
+    fn read_etc_networks() -> Option<str> {
+        nb_vfs_read_all_text("C:\\Windows\\System32\\drivers\\etc\\networks", 1_048_576u64)
+    }
+    fn log_perror(prefix: str, wsa_err: u32) {
+        nb_log(port_wave_abi.WAVE_OP_LOG_TRACE, "$prefix: wsa_err=$wsa_err")
+    }
+
+    fn getsockopt(sock: u64, level: i32, optname: i32, val_va: u64, len_va: u64) -> Option<i32> {
+        let .Some(r) = nb_fwd(
+            port_wave_abi.WAVE_OP_WS2_SOCKET_OP,
+            5u64,
+            [sock, level.cast_unsigned().to_u64(), optname.cast_unsigned().to_u64(), val_va, len_va],
+        ) else { return .None }
+        .Some(nb_lo32(r).cast_signed())
+    }
+    fn setsockopt(sock: u64, level: i32, optname: i32, val_va: u64, len: i32) -> Option<i32> {
+        let .Some(r) = nb_fwd(
+            port_wave_abi.WAVE_OP_WS2_SOCKET_OP,
+            6u64,
+            [sock, level.cast_unsigned().to_u64(), optname.cast_unsigned().to_u64(), val_va, len.cast_unsigned().to_u64()],
+        ) else { return .None }
+        .Some(nb_lo32(r).cast_signed())
+    }
+    fn socket_type(sock: u64) -> Option<win32_winsock_ext.SocketTypeResult> {
+        let va = nb_scratch_alloc(8u64)
+        if va == 0u64 { return .None }
+        defer nb_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 4u64, 4u32)
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, [sock, NB_SOL_SOCKET, NB_SO_TYPE, va, va + 4u64]) else {
+            return .None
+        }
+        if nb_lo32(r).cast_signed() == 0i32 {
+            .Some(.Ok { kind: port_guest_mem.GuestMemSys.rd_u32(va).cast_signed() })
+        } else {
+            .Some(.Err { code: nb_wsa_last_err() ?? 10038u32 })
+        }
+    }
+    fn wsa_recv_sync(sock: u64, buf_va: u64, len: u32) -> Option<win32_winsock_ext.WsaRecvOutcome> {
+        let va = nb_scratch_alloc(32u64)
+        if va == 0u64 { return .None }
+        defer nb_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 0u64, len)
+        port_guest_mem.GuestMemSys.wr_u64(va + 8u64, buf_va)
+        let .Some(r) = nb_call_dll_other(
+            "ws2_32.dll",
+            "WSARecv",
+            0x5Fu64,
+            [sock, va, 1u64, va + 16u64, va + 20u64, 0u64, 0u64],
+        ) else { return .None }
+        let n = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+        if nb_lo32(r).cast_signed() == 0i32 {
+            .Some(.Ok { bytes: n })
+        } else {
+            let err = nb_wsa_last_err() ?? 10022u32
+            if err == NB_WSAEMSGSIZE { .Some(.Truncated { bytes: n }) } else { .Some(.Err { code: err }) }
+        }
+    }
+    fn wsa_recv_msg(
+        sock: u64, msg_va: u64, bytes_recvd_va: u64, overlapped_va: u64, completion_va: u64,
+    ) -> Option<i32> {
+        let args: [u64; 5] = [sock, msg_va, bytes_recvd_va, overlapped_va, completion_va]
+        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "WSARecvMsg", 0x5Fu64, args) {
+            .Some(v) => .Some(v)
+            .None => nb_call_dll_other("mswsock.dll", "WSARecvMsg", 0x5Fu64, args)
+        }
+        let .Some(v) = r else { return .None }
+        .Some(nb_lo32(v).cast_signed())
+    }
+    fn accept_ex(
+        s_listen: u64, s_accept: u64, out_buf_va: u64, recv_data_len: u32,
+        local_addr_len: u32, remote_addr_len: u32, bytes_recvd_va: u64, overlapped_va: u64,
+    ) -> Option<i32> {
+        let args: [u64; 8] = [
+            s_listen, s_accept, out_buf_va, recv_data_len.to_u64(),
+            local_addr_len.to_u64(), remote_addr_len.to_u64(), bytes_recvd_va, overlapped_va,
+        ]
+        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "AcceptEx", 0x5Fu64, args) {
+            .Some(v) => .Some(v)
+            .None => nb_call_dll_other("mswsock.dll", "AcceptEx", 0x5Fu64, args)
+        }
+        let .Some(v) = r else { return .None }
+        .Some(nb_lo32(v).cast_signed())
+    }
+    fn transmit_file(
+        sock: u64, h_file: u64, bytes_to_write: u32, bytes_per_send: u32,
+        overlapped_va: u64, buffers_va: u64, flags: u32,
+    ) -> Option<i32> {
+        let args: [u64; 7] = [
+            sock, h_file, bytes_to_write.to_u64(), bytes_per_send.to_u64(),
+            overlapped_va, buffers_va, flags.to_u64(),
+        ]
+        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "TransmitFile", 0x5Fu64, args) {
+            .Some(v) => .Some(v)
+            .None => nb_call_dll_other("mswsock.dll", "TransmitFile", 0x5Fu64, args)
+        }
+        let .Some(v) = r else { return .None }
+        .Some(nb_lo32(v).cast_signed())
+    }
+    fn socket_open_tcp_v4() -> Option<u64> {
+        nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 0u64, [2u64, 1u64, 6u64])
+    }
+    fn socket_bind_ipv4_any(sock: u64, port: u16) -> Option<i32> {
+        let sa = nb_scratch_alloc(16u64)
+        if sa == 0u64 { return .None }
+        defer nb_scratch_free(sa)
+        port_guest_mem.GuestMemSys.wr_u16(sa + 0u64, 2u16)
+        port_guest_mem.GuestMemSys.wr_u8(sa + 2u64, ((port >> 8u16) & 0xFFu16).to_u8())
+        port_guest_mem.GuestMemSys.wr_u8(sa + 3u64, (port & 0xFFu16).to_u8())
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 0u64, [sock, sa, 16u64]) else {
+            return .None
+        }
+        .Some(nb_lo32(r).cast_signed())
+    }
+    fn socket_close(sock: u64) {
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 2u64, [sock])
+    }
+    fn resolve_host_ips(name: str, port: u16) -> Option<Vec<win32_winsock_ext.IpAddress>> {
+        let nv = nb_stage_cstr(name)
+        let pv = if port == 0u16 { 0u64 } else { nb_stage_cstr("$port") }
+        let out_va = nb_scratch_alloc(8u64)
+        defer nb_scratch_free(nv)
+        defer nb_scratch_free(pv)
+        defer nb_scratch_free(out_va)
+        if nv == 0u64 || out_va == 0u64 { return .None }
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_DNS_RESOLVE, 0u64, [nv, pv, 0u64, out_va]) else {
+            return .None
+        }
+        if nb_lo32(r) != 0u32 { return .Some([]) }
+        let head = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        if head == 0u64 { return .Some([]) }
+        defer { let _ = nb_fwd(port_wave_abi.WAVE_OP_DNS_RESOLVE, 2u64, [head]) }
+        let out: Vec<win32_winsock_ext.IpAddress> = []
+        let cur = head
+        let guard: u64 = 0u64
+        while cur != 0u64 && guard < 128u64 {
+            guard += 1u64
+            let fam = port_guest_mem.GuestMemSys.rd_u32(cur + 4u64)
+            let sa = port_guest_mem.GuestMemSys.rd_u64(cur + 32u64)
+            if sa != 0u64 && fam == 2u32 {
+                let ip: [u8; 4] = [
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 4u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 5u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 6u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 7u64),
+                ]
+                out.push(.V4 { octets: ip })
+            } else if sa != 0u64 && fam == 23u32 {
+                let ip6: [u8; 16] = [0u8; 16]
+                for k in 0u64..16u64 { ip6[k] = port_guest_mem.GuestMemSys.rd_u8(sa + 8u64 + k) }
+                out.push(.V6 { octets: ip6 })
+            }
+            cur = port_guest_mem.GuestMemSys.rd_u64(cur + 40u64)
+        }
+        .Some(move out)
+    }
+
+    fn on_provider_config_changed() {}
+    fn on_post_routine_set(_routine: u64) {}
+    fn validate_event(h_event: u64) -> bool { nb_event_is_valid(h_event) }
+    fn reset_event(h_event: u64) { nb_event_reset(h_event) }
+    fn set_event(h_event: u64) { let _ = nb_event_set(h_event) }
+    fn validate_iocp(h_port: u64) -> bool { nb_handle_kind(h_port) == .Some(NB_HANDLE_OTHER) }
+    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, _status: u64) {
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [h_port, bytes.to_u64(), key, overlapped])
+    }
+    // QueueUserAPC carries only 1 parameter; do not fabricate a 4-arg IO APC.
+    fn validate_apc_thread() -> Option<u64> { .None }
+    fn queue_io_apc(_tt: u64, _r: u64, _e: u32, _b: u32, _ov: u64, _res: u32) {}
+
+    fn network_location_adapters() -> Option<Vec<win32_winsock_ext.NetworkLocationAdapter>> {
+        let .Ok(raw) = nb_enumerate_adapters() else { return .None }
+        let out: Vec<win32_winsock_ext.NetworkLocationAdapter> = []
+        for a in raw {
+            let nets: Vec<win32_winsock_ext.IpNetwork> = []
+            for p4 in a.v4 { nets.push(win32_winsock_ext.IpNetwork { address: .V4 { octets: p4.addr }, prefix: p4.prefix }) }
+            for p6 in a.v6 { nets.push(win32_winsock_ext.IpNetwork { address: .V6 { octets: p6.addr }, prefix: p6.prefix }) }
+            out.push(win32_winsock_ext.NetworkLocationAdapter {
+                name: a.name.clone()
+                if_type: a.if_type
+                speed: nb_lo32(std.num.min(a.speed, std.u32.MAX.to_u64()))
+                networks: move nets
+            })
+        }
+        .Some(move out)
+    }
+    fn set_network_location_watch(_active: bool) -> bool { false }
+    fn enumerate_host_interfaces() -> Option<Vec<win32_winsock_ext.HostInterfaceInfo>> {
+        let .Ok(raw) = nb_enumerate_adapters() else { return .None }
+        let out: Vec<win32_winsock_ext.HostInterfaceInfo> = []
+        for a in raw {
+            out.push(win32_winsock_ext.HostInterfaceInfo {
+                index: a.index
+                luid: a.luid
+                is_at_eligible: a.if_type != 24u32 && a.oper_status == 1u32
+            })
+        }
+        .Some(move out)
+    }
+    fn proxy_arp_snapshot(_idx: u32) -> Option<Vec<win32_winsock_ext.ProxyArpEntry>> { .None }
+    fn get_if_entry(iface_index: u32) -> Option<win32_winsock_ext.MibBytesResult> {
+        let va = nb_scratch_alloc(860u64)
+        if va == 0u64 { return .None }
+        defer nb_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 512u64, iface_index)
+        let .Some(r) = nb_call_dll_other("iphlpapi.dll", "GetIfEntry", 0x5Fu64, [va]) else { return .None }
+        let st = nb_lo32(r)
+        if st != 0u32 { return .Some(.Err { code: st }) }
+        let .Some(data) = nb_read_bytes(va, 860u64) else { return .None }
+        .Some(.Ok { data: move data })
+    }
+    fn get_mib_table(kind: win32_winsock_ext.MibTableKind) -> Option<win32_winsock_ext.MibBytesResult> {
+        match kind {
+            .IpAddr => nb_query_mib_sized("iphlpapi.dll", "GetIpAddrTable", 0x5Fu64)
+            .Tcp => nb_query_mib_sized("iphlpapi.dll", "GetTcpTable", 0x5Fu64)
+            .IpForward => nb_query_mib_sized("iphlpapi.dll", "GetIpForwardTable", 0x5Fu64)
+        }
+    }
+    fn get_mib_stats(kind: win32_winsock_ext.MibStatsKind) -> Option<win32_winsock_ext.MibBytesResult> {
+        let (sym, sz): (str, u64) = match kind {
+            .Ip => ("GetIpStatistics", 92u64)
+            .Tcp => ("GetTcpStatistics", 60u64)
+            .Udp => ("GetUdpStatistics", 20u64)
+        }
+        let va = nb_scratch_alloc(sz)
+        if va == 0u64 { return .None }
+        defer nb_scratch_free(va)
+        let .Some(r) = nb_call_dll_other("iphlpapi.dll", sym, 0x5Fu64, [va]) else { return .None }
+        let st = nb_lo32(r)
+        if st != 0u32 { return .Some(.Err { code: st }) }
+        let .Some(data) = nb_read_bytes(va, sz) else { return .None }
+        .Some(.Ok { data: move data })
+    }
+    fn get_ip_net_rows() -> Option<win32_winsock_ext.MibNetRowsResult> {
+        let out_va = nb_scratch_alloc(8u64)
+        if out_va == 0u64 { return .None }
+        defer nb_scratch_free(out_va)
+        let .Some(r) = nb_call_dll_other("iphlpapi.dll", "GetIpNetTable2", 0x5Fu64, [2u64, out_va]) else {
+            return .None
+        }
+        let st = nb_lo32(r)
+        if st != 0u32 { return .Some(.Err { code: st }) }
+        let tbl = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        if tbl == 0u64 { return .Some(.Ok { rows: [] }) }
+        defer { let _ = nb_call_dll_other("iphlpapi.dll", "FreeMibTable", 0x5Fu64, [tbl]) }
+        let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(tbl).to_u64(), 1024u64)
+        let rows: Vec<win32_winsock_ext.IpNetRow2> = []
+        // MIB_IPNET_TABLE2: +0 NumEntries, +8 Table[0] (MIB_IPNET_ROW2, 88 B)
+        for i in 0u64..cnt {
+            let base = tbl + 8u64 + i * 88u64
+            let ip: [u8; 4] = [
+                port_guest_mem.GuestMemSys.rd_u8(base + 4u64),
+                port_guest_mem.GuestMemSys.rd_u8(base + 5u64),
+                port_guest_mem.GuestMemSys.rd_u8(base + 6u64),
+                port_guest_mem.GuestMemSys.rd_u8(base + 7u64),
+            ]
+            let luid = port_guest_mem.GuestMemSys.rd_u64(base + 32u64)
+            let plen = std.num.min(port_guest_mem.GuestMemSys.rd_u32(base + 72u64), 8u32)
+            let phys: [u8; 8] = [0u8; 8]
+            for k in 0u64..plen.to_u64() { phys[k] = port_guest_mem.GuestMemSys.rd_u8(base + 40u64 + k) }
+            let state = port_guest_mem.GuestMemSys.rd_u32(base + 76u64)
+            rows.push(win32_winsock_ext.IpNetRow2 { luid, addr: ip, physical: phys, physical_len: plen, kind: state })
+        }
+        .Some(.Ok { rows: move rows })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `WaveDnsapiExtHost` (`win32-dnsapi-ext`, slot `0x62`)
+// ---------------------------------------------------------------------------
+
+priv fn nb_map_net_ffi_dns(nt: i32, rc: i32) -> u32 {
+    match nt {
+        -20i32 => NB_DNS_RCODE_NAME_ERR
+        -21i32 => NB_DNS_INFO_NO_RECORDS
+        -22i32 => NB_DNS_RCODE_SERVFAIL
+        -23i32 => NB_DNS_RCODE_REFUSED
+        -24i32 => NB_DNS_RCODE_FORMAT
+        -25i32 => NB_ERR_TIMEOUT
+        -26i32 | -27i32 => NB_ERR_INVALID_PARAMETER
+        _ => if rc == port_wave_abi.WAVE_HOST_ACCESS_DENIED {
+            NB_DNS_ERROR_NO_TCPIP
+        } else if rc == port_wave_abi.WAVE_HOST_NOT_FOUND {
+            NB_DNS_RCODE_NAME_ERR
+        } else {
+            NB_DNS_RCODE_NOTIMPL
+        }
+    }
+}
+
+priv layer WaveDnsapiExtHost: win32_dnsapi_ext.DnsapiExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { nb_probe(addr, len, write) }
+    fn valid_callback(fn_va: u64) -> bool { nb_is_valid_callback(fn_va) }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        nb_call_guest(fn_va, [a0, a1, a2, a3, a4, a5, a6, a7])
+    }
+    fn unix_time_secs() -> u64 {
+        let ft = nb_now_filetime()
+        if ft <= NB_FILETIME_UNIX_EPOCH { 0u64 } else { (ft - NB_FILETIME_UNIX_EPOCH) / 10_000_000u64 }
+    }
+    fn computer_name() -> str {
+        nb_computer_name() ?? win32_rt_base.AppIdentity.default_identity().computer_name
+    }
+    fn read_resolv_conf() -> Option<str> { .None }
+    fn read_hosts_file() -> Option<str> {
+        nb_vfs_read_all_text("C:\\Windows\\System32\\drivers\\etc\\hosts", 1_048_576u64)
+    }
+    fn local_addresses() -> Vec<win32_dnsapi_ext.HostIpAddr> {
+        let .Ok(raw) = nb_enumerate_adapters() else { return [] }
+        let out: Vec<win32_dnsapi_ext.HostIpAddr> = []
+        for a in raw {
+            for p4 in a.v4 { out.push(.V4(p4.addr)) }
+            for p6 in a.v6 { out.push(.V6(p6.addr)) }
+        }
+        move out
+    }
+    fn get_adapters_info() -> Vec<win32_dnsapi_ext.HostAdapterInfo> {
+        let .Ok(raw) = nb_enumerate_adapters() else { return [] }
+        let dns_ips = nb_dns_servers_v4(0x62u64).ok() ?? []
+        let dns_nbo: Vec<u32> = []
+        for d in dns_ips { dns_nbo.push(nb_bytes4_to_nbo(d)) }
+        let out: Vec<win32_dnsapi_ext.HostAdapterInfo> = []
+        for a in raw {
+            let ips: Vec<u32> = []
+            let masks: Vec<u32> = []
+            for p4 in a.v4 {
+                ips.push(nb_bytes4_to_nbo(p4.addr))
+                masks.push(nb_bytes4_to_nbo(nb_ipv4_mask(p4.prefix)))
+            }
+            out.push(win32_dnsapi_ext.HostAdapterInfo {
+                name: a.name.clone()
+                index: a.index
+                dhcp_enabled: (a.flags & 0x04u32) != 0u32
+                ips_nbo: move ips
+                masks_nbo: move masks
+                autoconfig_active: false
+                dns_servers_nbo: dns_nbo.clone()
+            })
+        }
+        move out
+    }
+    fn getaddrinfo(name: str, qtype: u16) -> win32_dnsapi_ext.HostAddrInfoResult {
+        let nv = nb_stage_cstr(name)
+        let hints = nb_scratch_alloc(56u64)
+        defer nb_scratch_free(nv)
+        defer nb_scratch_free(hints)
+        if nv == 0u64 || hints == 0u64 {
+            return win32_dnsapi_ext.HostAddrInfoResult { status: NB_DNS_RCODE_NAME_ERR, canon_name: "", v4: [], v6: [] }
+        }
+        let fam: u32 = if qtype == 1u16 { 2u32 } else if qtype == 28u16 { 23u32 } else { 0u32 }
+        port_guest_mem.GuestMemSys.wr_u32(hints + 0u64, 2u32) // AI_CANONNAME
+        port_guest_mem.GuestMemSys.wr_u32(hints + 4u64, fam)
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_DNS_RESOLVE, 0u64, [nv, 0u64, hints, hints + 48u64]) else {
+            return win32_dnsapi_ext.HostAddrInfoResult { status: NB_DNS_RCODE_NAME_ERR, canon_name: "", v4: [], v6: [] }
+        }
+        let st = nb_lo32(r)
+        if st != 0u32 {
+            return win32_dnsapi_ext.HostAddrInfoResult { status: NB_DNS_RCODE_NAME_ERR, canon_name: "", v4: [], v6: [] }
+        }
+        let head = port_guest_mem.GuestMemSys.rd_u64(hints + 48u64)
+        if head == 0u64 {
+            return win32_dnsapi_ext.HostAddrInfoResult { status: NB_DNS_INFO_NO_RECORDS, canon_name: "", v4: [], v6: [] }
+        }
+        defer { let _ = nb_fwd(port_wave_abi.WAVE_OP_DNS_RESOLVE, 2u64, [head]) }
+        let canon = nb_read_cstr(port_guest_mem.GuestMemSys.rd_u64(head + 24u64), 260u64)
+        let v4: Vec<[u8; 4]> = []
+        let v6: Vec<[u8; 16]> = []
+        let cur = head
+        let guard: u64 = 0u64
+        while cur != 0u64 && guard < 128u64 {
+            guard += 1u64
+            let cf = port_guest_mem.GuestMemSys.rd_u32(cur + 4u64)
+            let sa = port_guest_mem.GuestMemSys.rd_u64(cur + 32u64)
+            if sa != 0u64 && cf == 2u32 {
+                v4.push([
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 4u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 5u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 6u64),
+                    port_guest_mem.GuestMemSys.rd_u8(sa + 7u64),
+                ])
+            } else if sa != 0u64 && cf == 23u32 {
+                let ip6: [u8; 16] = [0u8; 16]
+                for k in 0u64..16u64 { ip6[k] = port_guest_mem.GuestMemSys.rd_u8(sa + 8u64 + k) }
+                v6.push(ip6)
+            }
+            cur = port_guest_mem.GuestMemSys.rd_u64(cur + 40u64)
+        }
+        win32_dnsapi_ext.HostAddrInfoResult { status: 0u32, canon_name: canon, v4: move v4, v6: move v6 }
+    }
+    fn wire_query(name: str, qtype: u16) -> Result<Vec<u8>, u32> {
+        let qb = std.bytes.of_str(name)
+        let out = Vec.zeroed_u8(65536u64)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DNS_RESOLVE)
+        req.subop = 9u64
+        req.a0 = qtype.to_u64()
+        req.a1 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, qb.view_of(), mut out.view_of_mut())
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            return .Err(nb_map_net_ffi_dns(rep.ntstatus, rc))
+        }
+        let n = std.num.min(rep.out_len.to_u64(), out.len())
+        .Ok(out.slice(0u64, n))
+    }
+    fn reg_hklm_key_exists(subkey: str) -> u32 {
+        let (st, hk) = nb_reg_open(NB_HKEY_LOCAL_MACHINE, subkey, NB_KEY_READ)
+        if st == 0u32 {
+            let _ = nb_reg_close(hk)
+            0u32
+        } else if st == NB_ERR_NOT_SUPPORTED {
+            NB_ERR_FILE_NOT_FOUND
+        } else {
+            st
+        }
+    }
+    fn reg_hklm_create_key(subkey: str, class_name: str, sam: u32) -> Result<u32, u32> {
+        let (st, hk, disp) = nb_reg_create(NB_HKEY_LOCAL_MACHINE, subkey, class_name, sam)
+        if st != 0u32 {
+            return .Err(if st == NB_ERR_NOT_SUPPORTED { NB_ERR_ACCESS_DENIED } else { st })
+        }
+        let _ = nb_reg_close(hk)
+        .Ok(disp)
+    }
+    fn reg_hklm_query_value(subkey: str, value_name: str) -> Result<win32_dnsapi_ext.HostRegValue, u32> {
+        let (st, hk) = nb_reg_open(NB_HKEY_LOCAL_MACHINE, subkey, NB_KEY_READ)
+        if st != 0u32 {
+            return .Err(if st == NB_ERR_NOT_SUPPORTED { NB_ERR_FILE_NOT_FOUND } else { st })
+        }
+        defer { let _ = nb_reg_close(hk) }
+        match nb_reg_query(hk, value_name) {
+            .Ok((reg_type, data)) => .Ok(win32_dnsapi_ext.HostRegValue { reg_type, data: move data })
+            .Err(e) => .Err(e)
+        }
+    }
+    fn reg_hklm_set_value(subkey: str, value_name: str, ty: u32, data: [u8]) -> u32 {
+        let (st, hk) = nb_reg_open(NB_HKEY_LOCAL_MACHINE, subkey, NB_KEY_WRITE)
+        if st != 0u32 {
+            return if st == NB_ERR_NOT_SUPPORTED { NB_ERR_ACCESS_DENIED } else { st }
+        }
+        defer { let _ = nb_reg_close(hk) }
+        nb_reg_set(hk, value_name, ty, data)
+    }
+    fn reg_hklm_delete_key(subkey: str) -> u32 {
+        let st = nb_reg_del_key(NB_HKEY_LOCAL_MACHINE, subkey)
+        if st == NB_ERR_NOT_SUPPORTED { NB_ERR_ACCESS_DENIED } else { st }
+    }
+    fn reg_hklm_enum_subkeys(subkey: str) -> Result<Vec<str>, u32> {
+        let (st, hk) = nb_reg_open(NB_HKEY_LOCAL_MACHINE, subkey, NB_KEY_READ)
+        if st != 0u32 {
+            return .Err(if st == NB_ERR_NOT_SUPPORTED { NB_ERR_FILE_NOT_FOUND } else { st })
+        }
+        defer { let _ = nb_reg_close(hk) }
+        nb_reg_enum_subkeys(hk)
+    }
+    fn scm_service_exists(service_name: str) -> u32 {
+        let .Some(hscm) = nb_call_dll("advapi32.dll", "OpenSCManagerW", [0u64, 0u64, 1u64]) else {
+            return NB_ERR_SERVICE_NOT_ACTIVE
+        }
+        if hscm == 0u64 { return NB_ERR_SERVICE_NOT_ACTIVE }
+        defer { let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [hscm]) }
+        let nv = nb_stage_wstr(service_name)
+        if nv == 0u64 { return NB_ERR_SERVICE_NOT_ACTIVE }
+        defer nb_scratch_free(nv)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "OpenServiceW", [hscm, nv, 4u64], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return NB_ERR_SERVICE_NOT_ACTIVE }
+        if rep.r0 == 0u64 { return if rep.win32_err == 0u32 { 1060u32 } else { rep.win32_err } }
+        let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [rep.r0])
+        0u32
+    }
+    fn scm_control_service(service_name: str, control_code: u32) -> u32 {
+        let .Some(hscm) = nb_call_dll("advapi32.dll", "OpenSCManagerW", [0u64, 0u64, 1u64]) else {
+            return NB_ERR_SERVICE_NOT_ACTIVE
+        }
+        if hscm == 0u64 { return NB_ERR_SERVICE_NOT_ACTIVE }
+        defer { let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [hscm]) }
+        let nv = nb_stage_wstr(service_name)
+        let ss = nb_scratch_alloc(36u64)
+        defer nb_scratch_free(nv)
+        defer nb_scratch_free(ss)
+        if nv == 0u64 || ss == 0u64 { return NB_ERR_SERVICE_NOT_ACTIVE }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "OpenServiceW", [hscm, nv, 0x0124u64], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            return if rc != 0i32 || rep.win32_err == 0u32 { NB_ERR_SERVICE_NOT_ACTIVE } else { rep.win32_err }
+        }
+        let hsvc = rep.r0
+        defer { let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [hsvc]) }
+        let rep2 = port_wave_abi.WaveHostRep.zero()
+        let rc2 = nb_call_dll_rep("advapi32.dll", "ControlService", [hsvc, control_code.to_u64(), ss], mut rep2)
+        if rc2 != port_wave_abi.WAVE_HOST_OK { return NB_ERR_SERVICE_NOT_ACTIVE }
+        if rep2.r0 != 0u64 { 0u32 } else if rep2.win32_err == 0u32 { NB_ERR_SERVICE_NOT_ACTIVE } else { rep2.win32_err }
+    }
+    fn set_event(handle: u64) -> bool { nb_event_set(handle) }
+    fn free_external_record_list(va: u64, free_type: u32) -> bool {
+        if va == 0u64 { return false }
+        nb_call_dll_other("dnsapi.dll", "DnsRecordListFree", 0x62u64, [va, free_type.to_u64()]).is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `WaveIphlpapiExtHost` (`win32-iphlpapi-ext`, slot `0x64`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
+} {
+    fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool> {
+        if len == 0u64 { return .Some(true) }
+        if addr < NB_GUEST_MIN || addr >= NB_GUEST_MAX || len > NB_GUEST_MAX - addr {
+            return .Some(false)
+        }
+        .Some(win32_rt_base.GuestIo.probe(addr, len, write))
+    }
+    fn can_write() -> bool { nb_is_admin() }
+    fn now_filetime() -> i64 { nb_now_filetime().cast_signed() }
+    fn current_pid() -> u32 {
+        match nb_pid_tid() {
+            .Some(pt) => pt.0
+            .None => 0u32
+        }
+    }
+    fn guest_main_module_path() -> Option<str> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH)
+        req.subop = 4u64
+        req.a0 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let buf = Vec.zeroed_u8(512u64)
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.out_len <= 65536u32 {
+            let need = rep.out_len.to_u64()
+            buf = Vec.zeroed_u8(need)
+            let req2 = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_MODULE_PATH)
+            req2.subop = 4u64
+            rc = port_wave_abi.host_call_bufs(mut req2, mut rep, empty, mut buf.view_of_mut())
+        }
+        if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+        let n = std.num.min(rep.out_len.to_u64(), buf.len())
+        let s = std.text.from_utf8_lossy(buf.view_of()[0u64..n])
+        if s.is_empty() { .None } else { .Some(s) }
+    }
+
+    fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<win32_iphlpapi_ext.HostInterface>, u32> {
+        let .Ok(raw) = nb_enumerate_adapters() else { return .Err(NB_ERR_NOT_SUPPORTED) }
+        let out: Vec<win32_iphlpapi_ext.HostInterface> = []
+        for a in raw {
+            let fl: u32 = if a.oper_status == 1u32 { NB_IFF_UP | NB_IFF_RUNNING } else { 0u32 }
+            if a.if_type == 24u32 { fl = fl | NB_IFF_LOOPBACK }
+            let ipv4: Vec<win32_iphlpapi_ext.HostIpv4> = []
+            for p4 in a.v4 {
+                ipv4.push(win32_iphlpapi_ext.HostIpv4 {
+                    addr: p4.addr
+                    mask: nb_ipv4_mask(p4.prefix)
+                    prefix_len: p4.prefix
+                })
+            }
+            let ipv6: Vec<win32_iphlpapi_ext.HostIpv6> = []
+            for p6 in a.v6 {
+                ipv6.push(win32_iphlpapi_ext.HostIpv6 {
+                    addr: p6.addr
+                    scope_id: p6.scope_id
+                    prefix_len: p6.prefix
+                    contiguous_mask: true
+                })
+            }
+            out.push(win32_iphlpapi_ext.HostInterface {
+                name: a.name.clone()
+                index: a.index
+                flags: fl
+                mac: a.mac
+                mac_len: a.mac_len
+                if_type: a.if_type
+                mtu: a.mtu
+                speed: a.speed
+                counters: [0u64; 18]
+                ipv4: move ipv4
+                ipv6: move ipv6
+            })
+        }
+        .Ok(move out)
+    }
+    fn read_ipv4_routes() -> Result<Vec<win32_iphlpapi_ext.HostRouteV4>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_netio_unicast(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioUnicast>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_netio_neighbours(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioNeighbour>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_netio_routes(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioRoute>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_netio_interfaces(_family: u16) -> Result<Vec<win32_iphlpapi_ext.NetioInterface>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_anycast_v6() -> Result<Vec<win32_iphlpapi_ext.AnycastEntry>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_dns_servers_v4() -> Result<Vec<[u8; 4]>, u32> { nb_dns_servers_v4(0x64u64) }
+    fn guest_igmp_groups(_addr: [u8; 4]) -> Result<Vec<[u8; 4]>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn dhcp_lease(_if_index: u32, _renew: bool) -> u32 { NB_ERR_NOT_SUPPORTED }
+
+    fn read_icmp_stats(_family: u16) -> Result<win32_iphlpapi_ext.IcmpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_ip_stats(_family: u16) -> Result<win32_iphlpapi_ext.IpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_tcp_stats(_family: u16) -> Result<win32_iphlpapi_ext.TcpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_udp_stats(_family: u16) -> Result<win32_iphlpapi_ext.UdpStatsRaw, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_tcp_endpoints(_table_kind: u32) -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn read_udp_endpoints() -> Result<Vec<win32_iphlpapi_ext.TransportEndpoint>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn tcp_observed_window(_key: win32_iphlpapi_ext.TcpConnKey, _enable: Option<bool>) -> Result<Option<[u8; 16]>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn tcp_abort_loopback(_key: win32_iphlpapi_ext.TcpConnKey) -> u32 { NB_ERR_NOT_SUPPORTED }
+
+    fn icmp_open(_ipv6: bool) -> Result<u64, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn icmp_close(_handle: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn icmp_echo(
+        _handle: u64, _ipv6: bool, _data: [u8], _opts: win32_iphlpapi_ext.EchoOptions, _timeout_ms: u32,
+    ) -> Result<win32_iphlpapi_ext.EchoReply, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn icmp_submit_event(
+        _handle: u64, _ipv6: bool, _event_h: u64, _data: [u8],
+        _opts: win32_iphlpapi_ext.EchoOptions, _reply_va: u64, _timeout_ms: u32,
+    ) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn icmp_submit_apc(
+        _handle: u64, _ipv6: bool, _apc_va: u64, _ctx_va: u64,
+        _data: [u8], _opts: win32_iphlpapi_ext.EchoOptions, _reply_va: u64, _timeout_ms: u32,
+    ) -> u32 { NB_ERR_NOT_SUPPORTED }
+
+    fn event_validate_modify(event_h: u64) -> u32 {
+        if nb_event_is_valid(event_h) { NB_ERR_SUCCESS } else { NB_ERR_INVALID_HANDLE }
+    }
+    fn event_set(event_h: u64) -> bool { nb_event_set(event_h) }
+    fn is_valid_callback(addr: u64) -> bool { nb_is_valid_callback(addr) }
+    fn call_guest_mib_callback(callback_va: u64, context_va: u64, row_va: u64, notification: u32) -> bool {
+        nb_call_guest(callback_va, [context_va, row_va, notification.to_u64()]).is_some()
+    }
+    fn nsi_request_change(_table_id: u32, _handle_out_va: u64, _overlapped_va: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn nsi_legacy_route_change(_handle_out_va: u64, _overlapped_va: u64, _subset: bool) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn nsi_cancel_change(_overlapped_va: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn nsi_notify_change(_event: win32_iphlpapi_ext.NsiChangeEvent) {}
+    fn mib_watch_open(
+        _table: u32, _family: u16, _callback_va: u64, _context_va: u64,
+    ) -> Result<u64, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
+    fn mib_watch_cancel(_handle: u64) -> u32 { NB_ERR_NOT_SUPPORTED }
+
+    fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64 {
+        nb_heap_alloc_raw(heap, flags.to_u64(), size) ?? 0u64
+    }
+    fn heap_realloc(heap: u64, flags: u32, ptr: u64, size: u64) -> u64 {
+        nb_heap_realloc_raw(heap, flags.to_u64(), ptr, size) ?? 0u64
+    }
+    fn heap_free(heap: u64, flags: u32, ptr: u64) -> bool {
+        nb_heap_free_raw(heap, flags.to_u64(), ptr)
+    }
+    fn local_alloc(flags: u32, size: u64) -> u64 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, flags.to_u64(), size, 0u64, 0u64, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+    }
+    // `win32_shell_misc.FreeMibTable` only frees its own private `GuestHeap`
+    // entries, so leave `mib_alloc` at `0` to use `IphlpapiExtState`'s heap.
+    fn mib_alloc(_size: u64) -> u64 { 0u64 }
+    fn mib_free(_ptr: u64) {}
+    fn pin_log_buffer(_addr: u64, _size: u64) -> Option<u64> { .None }
+    fn log_buffer_is_writable(_token: u64, _offset: u64, _len: u64) -> bool { false }
+    fn unpin_log_buffer(_token: u64) {}
+}

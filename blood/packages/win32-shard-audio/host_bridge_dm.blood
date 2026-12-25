@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-t3-audio-dm-1` (`0x99`),
+/// `win32-t3-audio-dm-2` (`0x9A`), and `win32-t3-audio-dm-3` (`0x9B`), using
+/// deadlock-free `try_claim` in-shard sibling calls and releasing every slot
+/// lease before invoking any external COM vtable method via `WaveHost`.
+namespace win32_shard_audio
+
+priv const AB_CLSCTX_ALL: u64 = 0x17u64
+priv const AB_CLS_NOT_AVAIL: i32 = -0x7FFB_FEEFi32
+
+priv fn ab_pb_guid_from_bytes(b: [u8; 16]) -> port_bytes.Guid {
+    let d1 = b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+    let d2 = b[4].to_u16() | (b[5].to_u16() << 8u16)
+    let d3 = b[6].to_u16() | (b[7].to_u16() << 8u16)
+    let d4: [u8; 8] = [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 }
+}
+
+priv fn ab_dm_create_segment_sibling(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sh_inner = sh.share()
+    provide { WaveAudioDm2Host(move sh_inner) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_audio_dm_2.AudioDm2State.new()) }
+                    let hr = win32_t3_audio_dm_2.create_dm_segment_qi(mut value[0], riid_va, ppv_va)
+                    tbl.release<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2, move lease, move value)
+                    hr
+                }
+                .Invalid | .Reentrant | .Contended => AB_CLS_NOT_AVAIL
+            }
+        }
+    }
+}
+
+priv fn ab_dm_create_dmusic8_sibling(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> win32_t3_audio_dm_2.HostI32PtrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = ab_scratch_alloc(24u64)
+    if va == 0u64 { return .Unavailable }
+    defer ab_scratch_free(va)
+    // IID_IDirectMusic8 = {2D3629F7-813D-4939-8508-F05C6B75FD97}
+    let iid = win32_t3_audio_dm_3.IID_IDIRECTMUSIC8
+    ab_write_guid_parts(va, iid.data1, iid.data2, iid.data3, iid.data4)
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                let hr = win32_t3_audio_dm_3.create_dmusic_qi(mut value[0], va, va + 16u64)
+                let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 16u64) } else { 0u64 }
+                tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                .Handled { hr, ptr }
+            }
+            .Invalid | .Reentrant | .Contended => .Unavailable
+        }
+    }
+}
+
+priv fn ab_dm_instantiate_dm3_cf(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    clsid_va: u64,
+    cf_iid_va: u64,
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let out = ab_scratch_alloc(8u64)
+    if out == 0u64 { return .None }
+    defer ab_scratch_free(out)
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                let hr = win32_t3_audio_dm_3.dmusic_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
+                if hr == AB_CLS_NOT_AVAIL {
+                    hr = win32_t3_audio_dm_3.dmband_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
+                }
+                if hr == AB_CLS_NOT_AVAIL {
+                    hr = win32_t3_audio_dm_3.dswave_dll_get_class_object(mut value[0], clsid_va, cf_iid_va, out)
+                }
+                let cf = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(out) } else { 0u64 }
+                tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                .Some((hr, cf))
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}
+
+priv fn ab_dm2_systime(local: bool) -> win32_t3_audio_dm_2.HostSystemTime needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let va = ab_scratch_alloc(16u64)
+    if va == 0u64 { return win32_t3_audio_dm_2.HostSystemTime.default() }
+    defer ab_scratch_free(va)
+    let ok = if local {
+        ab_call_dll("kernel32.dll", "GetLocalTime", [va]).is_some()
+    } else {
+        ab_fwd(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 2u64, [va]).is_some()
+    }
+    if !ok { return win32_t3_audio_dm_2.HostSystemTime.default() }
+    win32_t3_audio_dm_2.HostSystemTime {
+        year: port_guest_mem.GuestMemSys.rd_u16(va + 0u64)
+        month: port_guest_mem.GuestMemSys.rd_u16(va + 2u64)
+        day_of_week: port_guest_mem.GuestMemSys.rd_u16(va + 4u64)
+        day: port_guest_mem.GuestMemSys.rd_u16(va + 6u64)
+        hour: port_guest_mem.GuestMemSys.rd_u16(va + 8u64)
+        minute: port_guest_mem.GuestMemSys.rd_u16(va + 10u64)
+        second: port_guest_mem.GuestMemSys.rd_u16(va + 12u64)
+        milliseconds: port_guest_mem.GuestMemSys.rd_u16(va + 14u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveAudioDm1Host` (`win32-t3-audio-dm-1`, slot `0x99`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveAudioDm1Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_audio_dm_1.AudioDm1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_t3_audio_dm_1.HostPtrResult {
+        match ab_cotask_alloc(bytes) {
+            .Some(va) => .Ok(va)
+            .None => .Unavailable
+        }
+    }
+
+    fn com_call(obj_va: u64, slot: u64, args: win32_t3_audio_dm_1.ComCallArgs) -> win32_t3_audio_dm_1.HostComResult {
+        let a: [u64; 6] = [args.a0, args.a1, args.a2, args.a3, args.a4, args.a5]
+        match ab_call_com_slot(obj_va, slot, a) {
+            .Some(r) => .Ok(r)
+            .None => .Unavailable
+        }
+    }
+
+    fn vfs_read_file(win_path: str) -> win32_t3_audio_dm_1.HostReadResult {
+        let (rc, bytes, err) = ab_vfs_read_all(win_path, AB_MAX_IO)
+        if rc != 0i32 { return .Unavailable }
+        if err != 0u32 { return .NotFound }
+        .Ok(move bytes)
+    }
+
+    fn vfs_write_file(win_path: str, data: [u8]) -> bool {
+        ab_vfs_write_all(win_path, data)
+    }
+
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64 {
+        let mr = if manual_reset { 1u64 } else { 0u64 }
+        let init = if initial_state { 1u64 } else { 0u64 }
+        ab_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, [0u64, mr, init, 0u64]) ?? 0u64
+    }
+
+    fn set_event(handle: u64) { let _ = ab_event_set(handle) }
+    fn close_event(handle: u64) { let _ = ab_close_handle(handle) }
+
+    fn wait_event(handle: u64, timeout_ms: u32) -> u32 {
+        let .Some(r) = ab_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [handle, timeout_ms.to_u64()]) else {
+            return win32_t3_audio_dm_1.WAIT_FAILED
+        }
+        ab_lo32(r)
+    }
+
+    fn is_valid_event(handle: u64) -> bool { ab_event_is_valid(handle) }
+
+    fn ds_create_render_device(is_ds8: bool, iid: win32_t3_audio_dm_1.Guid) -> Result<u64, i32> {
+        let va = ab_scratch_alloc(32u64)
+        if va == 0u64 { return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER) }
+        defer ab_scratch_free(va)
+        let sym = if is_ds8 { "DirectSoundCreate8" } else { "DirectSoundCreate" }
+        let .Some(r) = ab_call_dll_other("dsound.dll", sym, AB_PKG_AUDIO_DM_1, [0u64, va, 0u64]) else {
+            return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER)
+        }
+        let hr = ab_lo32(r).cast_signed()
+        if hr < 0i32 { return .Err(hr) }
+        let ds = port_guest_mem.GuestMemSys.rd_u64(va)
+        if ds == 0u64 { return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER) }
+        defer ab_com_release(ds)
+        ab_write_guid_parts(va + 16u64, iid.data1, iid.data2, iid.data3, iid.data4)
+        port_guest_mem.GuestMemSys.wr_u64(va + 8u64, 0u64)
+        let .Some(qr) = ab_call_com_slot(ds, 0u64, [va + 16u64, va + 8u64]) else {
+            return .Err(win32_t3_audio_dm_1.E_NOINTERFACE)
+        }
+        let qhr = ab_lo32(qr).cast_signed()
+        if qhr < 0i32 { return .Err(qhr) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 8u64))
+    }
+
+    fn ds_create_full_duplex_render(
+        render_guid: Option<win32_t3_audio_dm_1.Guid>,
+        ds_desc_va: u64,
+        hwnd: u64,
+        coop_level: u32,
+    ) -> Result<u64, i32> {
+        let va = ab_scratch_alloc(56u64)
+        if va == 0u64 { return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER) }
+        defer ab_scratch_free(va)
+        let guid_arg: u64 = if render_guid is .Some(g) {
+            ab_write_guid_parts(va + 0u64, g.data1, g.data2, g.data3, g.data4)
+            va
+        } else {
+            0u64
+        }
+        let .Some(cr) = ab_call_dll_other("dsound.dll", "DirectSoundCreate8", AB_PKG_AUDIO_DM_1, [guid_arg, va + 16u64, 0u64]) else {
+            return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER)
+        }
+        let chr = ab_lo32(cr).cast_signed()
+        if chr < 0i32 { return .Err(chr) }
+        let ds8 = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+        if ds8 == 0u64 { return .Err(win32_t3_audio_dm_1.DSERR_NODRIVER) }
+        defer ab_com_release(ds8)
+        let .Some(sr) = ab_call_com_slot(ds8, 6u64, [hwnd, coop_level.to_u64()]) else {
+            return .Err(win32_t3_audio_dm_1.E_FAIL)
+        }
+        let shr = ab_lo32(sr).cast_signed()
+        if shr < 0i32 { return .Err(shr) }
+        let .Some(br) = ab_call_com_slot(ds8, 3u64, [ds_desc_va, va + 24u64, 0u64]) else {
+            return .Err(win32_t3_audio_dm_1.E_FAIL)
+        }
+        let bhr = ab_lo32(br).cast_signed()
+        if bhr < 0i32 { return .Err(bhr) }
+        let dsb = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+        if dsb == 0u64 { return .Err(win32_t3_audio_dm_1.E_FAIL) }
+        defer ab_com_release(dsb)
+        // IID_IDirectSoundBuffer8 = {6825A449-7524-4D82-920F-50E36AB3AB1E}
+        let d4: [u8; 8] = [0x92u8, 0x0Fu8, 0x50u8, 0xE3u8, 0x6Au8, 0xB3u8, 0xABu8, 0x1Eu8]
+        ab_write_guid_parts(va + 32u64, 0x6825_A449u32, 0x7524u16, 0x4D82u16, d4)
+        let .Some(qr) = ab_call_com_slot(dsb, 0u64, [va + 32u64, va + 48u64]) else {
+            return .Err(win32_t3_audio_dm_1.E_NOINTERFACE)
+        }
+        let qhr = ab_lo32(qr).cast_signed()
+        if qhr < 0i32 { return .Err(qhr) }
+        .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 48u64))
+    }
+
+    // Active-object count and capture device list are not exposed by `WaveHost` v2.
+    fn ds_has_active_objects() -> bool { false }
+    fn ds_input_devices() -> Option<Vec<win32_t3_audio_dm_1.HostCaptureDevice>> { .None }
+
+    fn ds_monotonic_ns() -> Option<u64> {
+        match ab_mono_pair() {
+            .Some(pair) => .Some(pair.0)
+            .None => .None
+        }
+    }
+
+    fn dm_create_segment(iid: win32_t3_audio_dm_1.Guid) -> Result<u64, i32> {
+        let va = ab_scratch_alloc(24u64)
+        if va == 0u64 { return .Err(win32_t3_audio_dm_1.CLASS_E_CLASSNOTAVAILABLE) }
+        defer ab_scratch_free(va)
+        ab_write_guid_parts(va, iid.data1, iid.data2, iid.data3, iid.data4)
+        let hr = ab_dm_create_segment_sibling(sh, va, va + 16u64)
+        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 16u64)) }
+    }
+
+    fn dm_create_segment_state(seg_va: u64, start_time: i32, start_point: i32, repeats: u32) -> u64 {
+        let sh_inner = sh.share()
+        provide { WaveAudioDm2Host(move sh_inner) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_t3_audio_dm_2.AudioDm2State.new()) }
+                        let out = win32_t3_audio_dm_2.create_dm_segstate(mut value[0], seg_va, repeats, start_time, start_point)
+                        tbl.release<Vec<win32_t3_audio_dm_2.AudioDm2State>>(SLOT_T3_AUDIO_DM_2, move lease, move value)
+                        out
+                    }
+                    .Invalid | .Reentrant | .Contended => 0u64
+                }
+            }
+        }
+    }
+
+    fn dm_create_band(iid: win32_t3_audio_dm_1.Guid) -> Result<u64, i32> {
+        let va = ab_scratch_alloc(24u64)
+        if va == 0u64 { return .Err(win32_t3_audio_dm_1.CLASS_E_CLASSNOTAVAILABLE) }
+        defer ab_scratch_free(va)
+        ab_write_guid_parts(va, iid.data1, iid.data2, iid.data3, iid.data4)
+        let hr = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_t3_audio_dm_3.AudioDm3State.new()) }
+                    let r = win32_t3_audio_dm_3.create_dmband_qi(mut value[0], va, va + 16u64)
+                    tbl.release<Vec<win32_t3_audio_dm_3.AudioDm3State>>(SLOT_T3_AUDIO_DM_3, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => AB_CLS_NOT_AVAIL
+            }
+        }
+        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 16u64)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `WaveAudioDm2Host` (`win32-t3-audio-dm-2`, slot `0x9A`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveAudioDm2Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_audio_dm_2.AudioDm2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ab_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { ab_is_valid_callback(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { ab_call_guest(fn_va, args) }
+    fn set_last_error(code: u32) { ab_set_last_error(code) }
+
+    fn current_pid() -> u32 {
+        match ab_pid_tid() {
+            .Some(pair) => if pair.0 == 0u32 { 1u32 } else { pair.0 }
+            .None => 1u32
+        }
+    }
+
+    fn current_tid() -> u32 {
+        match ab_pid_tid() {
+            .Some(pair) => if pair.1 == 0u32 { 1u32 } else { pair.1 }
+            .None => 1u32
+        }
+    }
+
+    fn interrupt_time_100ns() -> u64 { ab_interrupt_100ns() }
+
+    fn unbiased_interrupt_time() -> Option<u64> {
+        let va = ab_scratch_alloc(8u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(ok) = ab_call_dll("kernel32.dll", "QueryUnbiasedInterruptTime", [va]) else { return .None }
+        if ok == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u64(va)) }
+    }
+
+    fn local_time() -> win32_t3_audio_dm_2.HostSystemTime { ab_dm2_systime(true) }
+    fn system_time() -> win32_t3_audio_dm_2.HostSystemTime { ab_dm2_systime(false) }
+
+    fn is_debugger_present() -> bool {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64, mut rep)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn output_debug_string_a(text: [u8]) {
+        if text.is_empty() { return }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DEBUG_OUTPUT)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, text, mut empty)
+    }
+
+    // No `printf` diagnostic formatter opcode in frozen `WaveHost` v2 spec.
+    fn format_diagnostic_record(_slots: [u64], _limit: u64) -> Option<Vec<u8>> { .None }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_t3_audio_dm_2.HostPtrResult {
+        match ab_cotask_alloc(bytes) {
+            .Some(va) => .Handled(va)
+            .None => .Unavailable
+        }
+    }
+
+    fn co_task_mem_free(ptr: u64) -> bool { ab_cotask_free(ptr) }
+
+    fn co_create_guid() -> Option<port_bytes.Guid> {
+        let .Some(b) = ab_co_create_guid_bytes() else { return .None }
+        .Some(ab_pb_guid_from_bytes(b))
+    }
+
+    fn prop_variant_clear(pv_va: u64) -> win32_t3_audio_dm_2.HostI32Result {
+        match ab_fwd(port_wave_abi.WAVE_OP_VARIANT_OP, 5u64, [pv_va]) {
+            .Some(r) => .Handled(ab_lo32(r).cast_signed())
+            .None => .Unavailable
+        }
+    }
+
+    fn sh_load_indirect_string(src: str) -> win32_t3_audio_dm_2.HostStrResult {
+        let sv = ab_stage_wstr(src)
+        let out = ab_scratch_alloc(2048u64)
+        defer ab_scratch_free(sv)
+        defer ab_scratch_free(out)
+        if sv == 0u64 || out == 0u64 { return .Unavailable }
+        let .Some(r) = ab_call_dll("shlwapi.dll", "SHLoadIndirectString", [sv, out, 1024u64, 0u64]) else {
+            return .Unavailable
+        }
+        if ab_lo32(r).cast_signed() < 0i32 { .Err } else { .Ok(ab_read_wstr(out, 1024u64)) }
+    }
+
+    fn read_vfs_file(path: str, max_bytes: u64) -> win32_t3_audio_dm_2.HostBytesResult {
+        let (rc, bytes, err) = ab_vfs_read_all(path, max_bytes)
+        if rc != 0i32 { return .Unavailable }
+        if err != 0u32 { return .Err(err) }
+        .Ok(move bytes)
+    }
+
+    fn list_vfs_dir(dir: str) -> win32_t3_audio_dm_2.HostStrListResult {
+        let pat = dir.clone()
+        if pat.is_empty() || (!pat.ends_with("\\") && !pat.ends_with("/")) {
+            pat.push("\\*")
+        } else {
+            pat.push("*")
+        }
+        let pv = ab_stage_wstr(pat)
+        let fd = ab_scratch_alloc(600u64)
+        defer ab_scratch_free(pv)
+        defer ab_scratch_free(fd)
+        if pv == 0u64 || fd == 0u64 { return .Unavailable }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_fwd_rep(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 0u64, [pv, fd], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        let hf = rep.r0
+        if hf == AB_INVALID_HANDLE || hf == 0u64 {
+            let err = rep.win32_err
+            if err == AB_ERR_FILE_NOT_FOUND || err == AB_ERR_NO_MORE_FILES { return .Ok([]) }
+            return .Err(if err == 0u32 { AB_ERR_PATH_NOT_FOUND } else { err })
+        }
+        defer { let _ = ab_fwd(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 4u64, [hf]) }
+        let out: Vec<str> = []
+        let guard: u64 = 0u64
+        while guard < 8192u64 {
+            guard += 1u64
+            let name = ab_read_wstr(fd + 44u64, 260u64)
+            if name != "." && name != ".." && !name.is_empty() {
+                out.push(move name)
+            }
+            let next_ok = ab_fwd(port_wave_abi.WAVE_OP_VFS_LIST_DIR, 2u64, [hf, fd]) ?? 0u64
+            if next_ok == 0u64 { break }
+        }
+        .Ok(move out)
+    }
+
+    fn read_file_handle_at(handle: u64, offset: u32, max_bytes: u64) -> win32_t3_audio_dm_2.HostBytesResult {
+        let pos = ab_scratch_alloc(16u64)
+        if pos == 0u64 { return .Unavailable }
+        defer ab_scratch_free(pos)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc1 = ab_fwd_rep(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, [handle, 0u64, pos, 1u64], mut rep)
+        if rc1 != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        if rep.r0 == 0u64 { return .Err(if rep.win32_err == 0u32 { AB_ERR_INVALID_HANDLE } else { rep.win32_err }) }
+        let saved = port_guest_mem.GuestMemSys.rd_u64(pos)
+        let rc2 = ab_fwd_rep(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, [handle, offset.to_u64(), pos + 8u64, 0u64], mut rep)
+        if rc2 != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+        if rep.r0 == 0u64 {
+            let err = if rep.win32_err == 0u32 { AB_ERR_ACCESS_DENIED } else { rep.win32_err }
+            let _ = ab_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, [handle, saved, pos + 8u64, 0u64])
+            return .Err(err)
+        }
+        let (rrc, bytes, rerr) = ab_vfs_read_handle_cap(handle, max_bytes)
+        let _ = ab_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, [handle, saved, pos + 8u64, 0u64])
+        if rrc != 0i32 { return .Unavailable }
+        if rerr != 0u32 { return .Err(rerr) }
+        .Ok(move bytes)
+    }
+
+    fn reg_open_key(root: u64, subkey: str, sam: u32) -> win32_t3_audio_dm_2.HostRegKeyResult {
+        let (rc, st, hk) = ab_reg_open(root, subkey, sam)
+        if rc != 0i32 { return .Unavailable }
+        if st != 0u32 { .Err(st) } else { .Ok { hkey: hk, disposition: 2u32 } }
+    }
+
+    fn reg_create_key(root: u64, subkey: str, sam: u32) -> win32_t3_audio_dm_2.HostRegKeyResult {
+        let (rc, st, hk, disp) = ab_reg_create(root, subkey, sam)
+        if rc != 0i32 { return .Unavailable }
+        if st != 0u32 { .Err(st) } else { .Ok { hkey: hk, disposition: disp } }
+    }
+
+    fn reg_close_key(hkey: u64) { ab_reg_close(hkey) }
+
+    fn reg_query_value(hkey: u64, name: str, max_bytes: u64) -> win32_t3_audio_dm_2.HostRegValueResult {
+        let (rc, st, ty, data) = ab_reg_query(hkey, name, max_bytes)
+        if rc != 0i32 { return .Unavailable }
+        if st != 0u32 { .Err(st) } else { .Ok { reg_type: ty, data: move data } }
+    }
+
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        let nv = ab_stage_wstr(name)
+        let dv = ab_stage_bytes(data)
+        defer ab_scratch_free(nv)
+        defer ab_scratch_free(dv)
+        if nv == 0u64 || dv == 0u64 { return AB_ERR_NOT_SUPPORTED }
+        let .Some(r) = ab_fwd(
+            port_wave_abi.WAVE_OP_REG_SET_VALUE,
+            0u64,
+            [hkey, nv, 0u64, reg_type.to_u64(), dv, data.len()],
+        ) else { return AB_ERR_NOT_SUPPORTED }
+        ab_lo32(r)
+    }
+
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        let nv = ab_stage_wstr(name)
+        if nv == 0u64 { return AB_ERR_NOT_SUPPORTED }
+        defer ab_scratch_free(nv)
+        let .Some(r) = ab_fwd(port_wave_abi.WAVE_OP_REG_DELETE_VALUE, 0u64, [hkey, nv]) else {
+            return AB_ERR_NOT_SUPPORTED
+        }
+        ab_lo32(r)
+    }
+
+    fn reg_delete_tree(root: u64, subkey: str) -> u32 {
+        let sk = if subkey.is_empty() { 0u64 } else { ab_stage_wstr(subkey) }
+        if !subkey.is_empty() && sk == 0u64 { return AB_ERR_NOT_SUPPORTED }
+        defer ab_scratch_free(sk)
+        let .Some(r) = ab_fwd(port_wave_abi.WAVE_OP_REG_DELETE_KEY, 3u64, [root, sk]) else {
+            return AB_ERR_NOT_SUPPORTED
+        }
+        ab_lo32(r)
+    }
+
+    fn reg_enum_value_name(hkey: u64, index: u32) -> win32_t3_audio_dm_2.HostRegEnumResult {
+        let buf = ab_scratch_alloc(2056u64)
+        if buf == 0u64 { return .Unavailable }
+        defer ab_scratch_free(buf)
+        port_guest_mem.GuestMemSys.wr_u32(buf + 2048u64, 1024u32)
+        let args: [u64; 8] = [hkey, index.to_u64(), buf, buf + 2048u64, 0u64, 0u64, 0u64, 0u64]
+        let .Some(r) = ab_fwd(port_wave_abi.WAVE_OP_REG_ENUM_VALUE, 0u64, args) else { return .Unavailable }
+        let st = ab_lo32(r)
+        if st == 0u32 || st == AB_ERR_MORE_DATA { .Ok(ab_read_wstr(buf, 1024u64)) } else { .Err(st) }
+    }
+
+    fn reg_enum_key_name(hkey: u64, index: u32) -> win32_t3_audio_dm_2.HostRegEnumResult {
+        let buf = ab_scratch_alloc(2056u64)
+        if buf == 0u64 { return .Unavailable }
+        defer ab_scratch_free(buf)
+        port_guest_mem.GuestMemSys.wr_u32(buf + 2048u64, 1024u32)
+        let args: [u64; 8] = [hkey, index.to_u64(), buf, buf + 2048u64, 0u64, 0u64, 0u64, 0u64]
+        let .Some(r) = ab_fwd(port_wave_abi.WAVE_OP_REG_ENUM_KEY, 0u64, args) else { return .Unavailable }
+        let st = ab_lo32(r)
+        if st == 0u32 { .Ok(ab_read_wstr(buf, 1024u64)) } else { .Err(st) }
+    }
+
+    // Audio output device enumeration is not exposed in frozen `WaveHost` v2.
+    fn output_devices() -> Vec<win32_t3_audio_dm_2.HostAudioDevice> { [] }
+
+    fn dmus_create_dmusic8() -> win32_t3_audio_dm_2.HostI32PtrResult {
+        ab_dm_create_dmusic8_sibling(sh)
+    }
+
+    fn dmus_create_default_port(
+        has_params: bool,
+        params: win32_t3_audio_dm_2.HostDmusPortParams,
+    ) -> win32_t3_audio_dm_2.HostI32PtrResult {
+        let dm8 = match ab_dm_create_dmusic8_sibling(sh) {
+            .Handled { hr, ptr } if hr >= 0i32 && ptr != 0u64 => ptr
+            .Handled { hr, .. } => return .Handled { hr, ptr: 0u64 }
+            .Unavailable => return .Unavailable
+        }
+        defer ab_com_release(dm8)
+        // Scratch: +0 GUID_ZERO (16B), +16 out_port (8B), +24 DMUS_PORTPARAMS8 (36B)
+        let va = ab_scratch_alloc(64u64)
+        if va == 0u64 { return .Unavailable }
+        defer ab_scratch_free(va)
+        let p_arg: u64 = if has_params {
+            let p = va + 24u64
+            port_guest_mem.GuestMemSys.wr_u32(p + 0u64, params.dw_size)
+            port_guest_mem.GuestMemSys.wr_u32(p + 4u64, params.dw_valid_params)
+            port_guest_mem.GuestMemSys.wr_u32(p + 8u64, params.dw_voices)
+            port_guest_mem.GuestMemSys.wr_u32(p + 12u64, params.dw_channel_groups)
+            port_guest_mem.GuestMemSys.wr_u32(p + 16u64, params.dw_audio_channels)
+            port_guest_mem.GuestMemSys.wr_u32(p + 20u64, params.dw_sample_rate)
+            port_guest_mem.GuestMemSys.wr_u32(p + 24u64, params.dw_effect_flags)
+            port_guest_mem.GuestMemSys.wr_u32(p + 28u64, params.f_share.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(p + 32u64, params.dw_features)
+            p
+        } else {
+            0u64
+        }
+        // IDirectMusic8::CreatePort (slot 5)
+        let .Some(r) = ab_call_com_slot(dm8, 5u64, [va, p_arg, va + 16u64, 0u64]) else { return .Unavailable }
+        let hr = ab_lo32(r).cast_signed()
+        let port = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 16u64) } else { 0u64 }
+        .Handled { hr, ptr: port }
+    }
+
+    fn dmus_instantiate_class(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> win32_t3_audio_dm_2.HostI32PtrResult {
+        // Scratch: +0 clsid (16B), +16 iid (16B), +32 IID_IClassFactory (16B), +48 out (8B)
+        let va = ab_scratch_alloc(56u64)
+        if va == 0u64 { return .Unavailable }
+        defer ab_scratch_free(va)
+        ab_write_guid_parts(va + 0u64, clsid.data1, clsid.data2, clsid.data3, clsid.data4)
+        ab_write_guid_parts(va + 16u64, iid.data1, iid.data2, iid.data3, iid.data4)
+        ab_write_iclassfactory_iid(va + 32u64)
+        let c1 = win32_t3_audio_dm_1.Guid.new(clsid.data1, clsid.data2, clsid.data3, clsid.data4)
+        let i1 = win32_t3_audio_dm_1.Guid.new(iid.data1, iid.data2, iid.data3, iid.data4)
+        let sh_inner = sh.share()
+        let dm1_res: Option<(i32, u64)> = provide { WaveAudioDm1Host(move sh_inner) } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_t3_audio_dm_1.AudioDm1State>>(SLOT_T3_AUDIO_DM_1) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_t3_audio_dm_1.AudioDm1State.new()) }
+                        let h = win32_t3_audio_dm_1.dmstyle_create_instance(mut value[0], c1, i1, va + 48u64)
+                        let hr = if h == AB_CLS_NOT_AVAIL {
+                            win32_t3_audio_dm_1.dmcompos_create_instance(mut value[0], c1, i1, va + 48u64)
+                        } else {
+                            h
+                        }
+                        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 48u64) } else { 0u64 }
+                        tbl.release<Vec<win32_t3_audio_dm_1.AudioDm1State>>(SLOT_T3_AUDIO_DM_1, move lease, move value)
+                        .Some((hr, ptr))
+                    }
+                    .Invalid | .Reentrant | .Contended => .None
+                }
+            }
+        }
+        if dm1_res is .Some((hr, ptr)) && hr != AB_CLS_NOT_AVAIL {
+            return .Handled { hr, ptr }
+        }
+        if ab_dm_instantiate_dm3_cf(sh, va + 0u64, va + 32u64) is .Some((hr, cf)) && hr != AB_CLS_NOT_AVAIL {
+            if hr < 0i32 || cf == 0u64 { return .Handled { hr, ptr: 0u64 } }
+            return match ab_cf_create_and_release(cf, va + 16u64) {
+                .Some((ihr, ptr)) => .Handled { hr: ihr, ptr }
+                .None => .Unavailable
+            }
+        }
+        let .Some(r) = ab_fwd(
+            port_wave_abi.WAVE_OP_CO_CREATE_INSTANCE,
+            0u64,
+            [va + 0u64, 0u64, AB_CLSCTX_ALL, va + 16u64, va + 48u64],
+        ) else { return .Unavailable }
+        let hr = ab_lo32(r).cast_signed()
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 48u64) } else { 0u64 }
+        .Handled { hr, ptr }
+    }
+
+    fn dsound_create8() -> win32_t3_audio_dm_2.HostI32PtrResult {
+        let out = ab_scratch_alloc(8u64)
+        if out == 0u64 { return .Unavailable }
+        defer ab_scratch_free(out)
+        let .Some(r) = ab_call_dll_other("dsound.dll", "DirectSoundCreate8", AB_PKG_AUDIO_DM_2, [0u64, out, 0u64]) else {
+            return .Unavailable
+        }
+        let hr = ab_lo32(r).cast_signed()
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(out) } else { 0u64 }
+        .Handled { hr, ptr }
+    }
+
+    fn mmdevapi_create_enumerator(iid: port_bytes.Guid) -> win32_t3_audio_dm_2.HostI32PtrResult {
+        // Scratch: +0 CLSID_MMDeviceEnumerator, +16 IID_IClassFactory, +32 iid, +48 cf_out
+        let va = ab_scratch_alloc(56u64)
+        if va == 0u64 { return .Unavailable }
+        defer ab_scratch_free(va)
+        // {BCDE0395-E52F-467C-8E3D-C4579291692E}
+        let cd4: [u8; 8] = [0x8Eu8, 0x3Du8, 0xC4u8, 0x57u8, 0x92u8, 0x91u8, 0x69u8, 0x2Eu8]
+        ab_write_guid_parts(va + 0u64, 0xBCDE_0395u32, 0xE52Fu16, 0x467Cu16, cd4)
+        ab_write_iclassfactory_iid(va + 16u64)
+        ab_write_guid_parts(va + 32u64, iid.data1, iid.data2, iid.data3, iid.data4)
+        let .Some(r) = ab_call_dll_other(
+            "mmdevapi.dll", "DllGetClassObject", AB_PKG_AUDIO_DM_2,
+            [va + 0u64, va + 16u64, va + 48u64],
+        ) else { return .Unavailable }
+        let hr = ab_lo32(r).cast_signed()
+        let cf = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(va + 48u64) } else { 0u64 }
+        if hr < 0i32 || cf == 0u64 { return .Handled { hr, ptr: 0u64 } }
+        match ab_cf_create_and_release(cf, va + 32u64) {
+            .Some((ihr, ptr)) => .Handled { hr: ihr, ptr }
+            .None => .Unavailable
+        }
+    }
+
+    // Internal `win32-audio` cache purge and server lock count are unexposed.
+    fn mmdevapi_purge_device_cache() {}
+    fn mmdevapi_server_lock_count() -> u32 { 0u32 }
+
+    // `O_NOFOLLOW | O_NONBLOCK` + fixed-mount `(dev, ino)` candidate loading is
+    // not provided by frozen `WaveHost` v2; fail closed without faking safety.
+    fn audioses_read_system32_candidate(_max_bytes: u64) -> win32_t3_audio_dm_2.HostAudiosesCandidateResult {
+        .Unavailable
+    }
+    fn audioses_load_verified(
+        _win_path: str,
+        _dev: u64,
+        _ino: u64,
+        _digest: [u8; 32],
+        _rva: u32,
+    ) -> win32_t3_audio_dm_2.HostAudiosesLoadResult {
+        .Unavailable
+    }
+
+    fn audioses_is_module_live(mod_info: win32_t3_audio_dm_2.HostAudiosesModule) -> bool {
+        if mod_info.hmod == 0u64 { return false }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 5u64, mod_info.hmod, 0u64, 0u64, 0u64, mut rep)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 == mod_info.hmod && rep.r2 == 0u64
+    }
+
+    fn audioses_get_dll_get_class_object(mod_info: win32_t3_audio_dm_2.HostAudiosesModule) -> Option<u64> {
+        if mod_info.hmod == 0u64 { return .None }
+        let nv = ab_stage_cstr("DllGetClassObject")
+        if nv == 0u64 { return .None }
+        defer ab_scratch_free(nv)
+        let va = ab_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, [mod_info.hmod, nv]) ?? 0u64
+        if va == 0u64 { .None } else { .Some(va) }
+    }
+
+    fn audioses_is_valid_proc(mod_info: win32_t3_audio_dm_2.HostAudiosesModule, proc_va: u64) -> bool {
+        if mod_info.hmod == 0u64 || proc_va == 0u64 { return false }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc1 = ab_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 5u64, proc_va, 0u64, 0u64, 0u64, mut rep)
+        if rc1 != port_wave_abi.WAVE_HOST_OK || rep.r0 != mod_info.hmod || rep.r2 != 0u64 { return false }
+        let rc2 = ab_op(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 0u64, proc_va, 0u64, 0u64, 0u64, mut rep)
+        rc2 == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn audioses_free_library(mod_info: win32_t3_audio_dm_2.HostAudiosesModule) {
+        if mod_info.hmod != 0u64 {
+            let _ = ab_fwd(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, [mod_info.hmod])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. `WaveAudioDm3Host` (`win32-t3-audio-dm-3`, slot `0x9B`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveAudioDm3Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_audio_dm_3.AudioDm3Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ab_probe(addr, len, write) }
+
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
+        ab_call_guest(fn_va, [a0, a1, a2, a3, a4])
+    }
+
+    fn set_event(h_event: u64) -> bool { ab_event_set(h_event) }
+
+    fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> bool {
+        ab_post_message(hwnd, msg, wparam, lparam.cast_unsigned(), true)
+    }
+
+    fn interrupt_time_100ns() -> u64 { ab_interrupt_100ns() }
+    fn co_task_mem_alloc(size: u64) -> u64 { ab_cotask_alloc(size) ?? 0u64 }
+
+    fn dm_create_segment(riid: port_bytes.Guid, ppv_va: u64) -> i32 {
+        let va = ab_scratch_alloc(16u64)
+        if va == 0u64 { return win32_t3_audio_dm_3.CLASS_E_CLASSNOTAVAILABLE }
+        defer ab_scratch_free(va)
+        ab_write_guid_parts(va, riid.data1, riid.data2, riid.data3, riid.data4)
+        ab_dm_create_segment_sibling(sh, va, ppv_va)
+    }
+
+    fn dmo_register(name: str, clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 {
+        let nv = ab_stage_wstr(name)
+        let gv = ab_scratch_alloc(32u64)
+        defer ab_scratch_free(nv)
+        defer ab_scratch_free(gv)
+        if nv == 0u64 || gv == 0u64 { return win32_t3_audio_dm_3.E_NOTIMPL }
+        ab_write_guid_parts(gv + 0u64, clsid.data1, clsid.data2, clsid.data3, clsid.data4)
+        ab_write_guid_parts(gv + 16u64, category.data1, category.data2, category.data3, category.data4)
+        let args: [u64; 8] = [nv, gv + 0u64, gv + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let .Some(r) = ab_call_dll_other("msdmo.dll", "DMORegister", AB_PKG_AUDIO_DM_3, args) else {
+            return win32_t3_audio_dm_3.E_NOTIMPL
+        }
+        ab_lo32(r).cast_signed()
+    }
+
+    fn dmo_unregister(clsid: port_bytes.Guid, category: port_bytes.Guid) -> i32 {
+        let gv = ab_scratch_alloc(32u64)
+        if gv == 0u64 { return win32_t3_audio_dm_3.E_NOTIMPL }
+        defer ab_scratch_free(gv)
+        ab_write_guid_parts(gv + 0u64, clsid.data1, clsid.data2, clsid.data3, clsid.data4)
+        ab_write_guid_parts(gv + 16u64, category.data1, category.data2, category.data3, category.data4)
+        let .Some(r) = ab_call_dll_other("msdmo.dll", "DMOUnregister", AB_PKG_AUDIO_DM_3, [gv + 0u64, gv + 16u64]) else {
+            return win32_t3_audio_dm_3.E_NOTIMPL
+        }
+        ab_lo32(r).cast_signed()
+    }
+
+    // MP3 frame decoding and sibling `win32-media-extra` ACM table lookups are
+    // not exposed in frozen `WaveHost` v2.
+    fn decode_mp3_packet_pcm16(_packet: [u8], _target_channels: u32) -> Option<Vec<u8>> { .None }
+    fn acm_host_driver_id_of_obj(_hao: u64) -> Option<u64> { .None }
+    fn acm_host_is_open_driver(_had: u64) -> bool { false }
+    fn acm_host_is_open_stream(_has: u64) -> bool { false }
+}

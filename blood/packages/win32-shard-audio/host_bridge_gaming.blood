@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-t3-gaming-1` (`0x9C`) and
+/// `win32-t3-gaming-2` (`0x9D`).
+namespace win32_shard_audio
+
+// ---------------------------------------------------------------------------
+// 6. `WaveGaming1Host` (`win32-t3-gaming-1`, slot `0x9C`)
+// ---------------------------------------------------------------------------
+
+priv fn ab_g1_gamepad(s: AbXInputState) -> win32_t3_gaming_1.XInputGamepad {
+    win32_t3_gaming_1.XInputGamepad {
+        buttons: s.buttons
+        left_trigger: s.left_trigger
+        right_trigger: s.right_trigger
+        thumb_lx: s.thumb_lx
+        thumb_ly: s.thumb_ly
+        thumb_rx: s.thumb_rx
+        thumb_ry: s.thumb_ry
+    }
+}
+
+priv layer WaveGaming1Host: win32_t3_gaming_1.Gaming1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn probe_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64> {
+        ab_find_inaccessible(addr, len, write)
+    }
+
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let args: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        ab_call_guest(fn_va, args)
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> u64 { ab_cotask_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) { let _ = ab_cotask_free(ptr) }
+    fn new_guid() -> Option<[u8; 16]> { ab_co_create_guid_bytes() }
+
+    fn disable_thread_library_calls(instance: u64) {
+        if instance != 0u64 {
+            let _ = ab_call_dll("kernel32.dll", "DisableThreadLibraryCalls", [instance])
+        }
+    }
+
+    fn xinput_get_state_ex(user_index: u32) -> Option<win32_t3_gaming_1.XInputSlotInfo> {
+        let .Some(s) = ab_xinput_poll(user_index, true, AB_PKG_GAMING_1) else { return .None }
+        .Some(win32_t3_gaming_1.XInputSlotInfo {
+            packet_number: s.packet_number
+            gamepad: ab_g1_gamepad(s)
+        })
+    }
+
+    fn xinput_get_capabilities_ex(user_index: u32) -> Option<win32_t3_gaming_1.XInputCapsExInfo> {
+        if user_index >= 4u32 { return .None }
+        let va = ab_scratch_alloc(20u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(r) = ab_call_dll_other(
+            "xinput1_4.dll", "XInputGetCapabilities", AB_PKG_GAMING_1,
+            [user_index.to_u64(), 0u64, va],
+        ) else { return .None }
+        if ab_lo32(r) != 0u32 { return .None }
+        let gp = ab_read_xinput_gamepad_fields(va + 4u64, 0u32)
+        .Some(win32_t3_gaming_1.XInputCapsExInfo {
+            dev_type: port_guest_mem.GuestMemSys.rd_u8(va + 0u64)
+            sub_type: port_guest_mem.GuestMemSys.rd_u8(va + 1u64)
+            flags: port_guest_mem.GuestMemSys.rd_u16(va + 2u64)
+            gamepad: ab_g1_gamepad(gp)
+            vib_left: port_guest_mem.GuestMemSys.rd_u16(va + 16u64)
+            vib_right: port_guest_mem.GuestMemSys.rd_u16(va + 18u64)
+            vendor_id: 0x045Eu16
+            product_id: 0x028Eu16
+            version_number: 0u16
+        })
+    }
+
+    fn hid_handle_info(handle: u64) -> win32_t3_gaming_1.HidHandleInfo {
+        if handle == 0u64 || handle == AB_INVALID_HANDLE {
+            return win32_t3_gaming_1.HidHandleInfo { kind: .Invalid, unique_id: 0u64 }
+        }
+        let va = ab_scratch_alloc(12u64)
+        if va == 0u64 {
+            return win32_t3_gaming_1.HidHandleInfo { kind: .Invalid, unique_id: 0u64 }
+        }
+        defer ab_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va, 12u32)
+        let ok = ab_fwd(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 8u64, [handle, va]) ?? 0u64
+        if (ok & 0xFFu64) != 0u64 {
+            win32_t3_gaming_1.HidHandleInfo { kind: .Connected, unique_id: handle }
+        } else {
+            win32_t3_gaming_1.HidHandleInfo { kind: .Invalid, unique_id: 0u64 }
+        }
+    }
+
+    // The remaining HID queue/descriptor/raw-preparsed methods are not exposed
+    // by `win32-input` exports or frozen `WaveHost` v2 ops (the public `HidD_*`
+    // entry points live in `win32-t3-gaming-1` itself); fail closed.
+    fn hid_flush_queue(_handle: u64) -> bool { false }
+    fn hid_get_num_input_buffers(_handle: u64) -> Option<u32> { .None }
+    fn hid_set_num_input_buffers(_handle: u64, _count: u32) -> bool { false }
+    fn hid_get_indexed_string(_handle: u64, _index: u8) -> Option<str> { .None }
+    fn hid_get_physical_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        .Err(AB_ERR_NOT_SUPPORTED)
+    }
+    fn hid_get_ms_genre_descriptor(_handle: u64, _capacity: u32) -> Result<Vec<u8>, u32> {
+        .Err(AB_ERR_NOT_SUPPORTED)
+    }
+    fn hid_preparsed_descriptor(_pp: u64) -> Option<Vec<u8>> { .None }
+    fn hid_has_raw_preparsed() -> bool { false }
+    fn hid_raw_preparsed_descriptor(_token: u64) -> Option<Vec<u8>> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `WaveGaming2Host` (`win32-t3-gaming-2`, slot `0x9D`)
+// ---------------------------------------------------------------------------
+
+priv const AB_DIRECTINPUT_VERSION: u64 = 0x0800u64
+priv const AB_SIF_ALL: u32 = 0x17u32
+priv const AB_SPI_GETPENINTERACTIONMODEL: u64 = 0x2026u64
+
+priv fn ab_get_sys_metric(index: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(r) = ab_fwd(
+        port_wave_abi.WAVE_OP_USER32_METRICS_SPI,
+        0u64,
+        [index.cast_unsigned().to_u64()],
+    ) else { return 0i32 }
+    ab_lo32(r).cast_signed()
+}
+
+priv layer WaveGaming2Host: win32_t3_gaming_2.Gaming2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ab_probe(addr, len, write) }
+    fn is_valid_callback(va: u64) -> bool { ab_is_valid_callback(va) }
+
+    fn call_guest6(va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+        ab_call_guest(va, [a0, a1, a2, a3, a4, a5])
+    }
+
+    fn current_thread_id() -> u32 {
+        match ab_pid_tid() {
+            .Some(pair) => if pair.1 == 0u32 { 1u32 } else { pair.1 }
+            .None => 1u32
+        }
+    }
+
+    fn set_last_error(code: u32) { ab_set_last_error(code) }
+
+    fn monotonic_time_ns() -> u64 {
+        match ab_mono_pair() {
+            .Some(pair) => pair.0
+            .None => 0u64
+        }
+    }
+
+    fn start_gamepad() {
+        let _ = ab_call_dll("xinput1_4.dll", "XInputEnable", [1u64])
+    }
+
+    fn xinput_slot_connected(slot: u32) -> bool {
+        ab_xinput_poll(slot, false, AB_PKG_GAMING_2).is_some()
+    }
+
+    fn direct_input8_create(wide: bool) -> Result<u64, i32> {
+        let va = ab_scratch_alloc(24u64)
+        if va == 0u64 { return .Err(win32_abi_core.E_NOTIMPL) }
+        defer ab_scratch_free(va)
+        // IID_IDirectInput8{A,W} = {BF79803{0,1}-483A-4DA2-AA99-5D64ED369700}
+        let d1 = if wide { 0xBF79_8031u32 } else { 0xBF79_8030u32 }
+        let d4: [u8; 8] = [0xAAu8, 0x99u8, 0x5Du8, 0x64u8, 0xEDu8, 0x36u8, 0x97u8, 0x00u8]
+        ab_write_guid_parts(va, d1, 0x483Au16, 0x4DA2u16, d4)
+        let .Some(r) = ab_call_dll_other(
+            "dinput8.dll", "DirectInput8Create", AB_PKG_GAMING_2,
+            [0u64, AB_DIRECTINPUT_VERSION, va, va + 16u64, 0u64],
+        ) else { return .Err(win32_abi_core.E_NOTIMPL) }
+        let hr = ab_lo32(r).cast_signed()
+        if hr < 0i32 { .Err(hr) } else { .Ok(port_guest_mem.GuestMemSys.rd_u64(va + 16u64)) }
+    }
+
+    fn get_system_metrics(index: i32) -> i32 { ab_get_sys_metric(index) }
+
+    fn get_double_click_time() -> u32 {
+        let empty: [u64; 0] = []
+        let .Some(r) = ab_call_dll("user32.dll", "GetDoubleClickTime", empty) else { return 500u32 }
+        let v = ab_lo32(r)
+        if v == 0u32 { 500u32 } else { v }
+    }
+
+    fn get_dpi_for_system() -> u32 {
+        let empty: [u64; 0] = []
+        let .Some(r) = ab_call_dll("user32.dll", "GetDpiForSystem", empty) else { return 96u32 }
+        let v = ab_lo32(r)
+        if v == 0u32 { 96u32 } else { v }
+    }
+
+    fn window_exists(hwnd: u64) -> bool {
+        if hwnd == 0u64 { return false }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = ab_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, hwnd, 0u64, 0u64, 0u64, mut rep)
+        rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn window_thread_id(hwnd: u64) -> u32 {
+        if hwnd == 0u64 { return 0u32 }
+        ab_lo32(ab_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, 0u64]) ?? 0u64)
+    }
+
+    fn get_client_rect(hwnd: u64) -> Option<win32_t3_gaming_2.Rect> {
+        let va = ab_scratch_alloc(16u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(ok) = ab_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, [hwnd, va]) else { return .None }
+        if ok == 0u64 { return .None }
+        .Some(win32_t3_gaming_2.Rect {
+            left: port_guest_mem.GuestMemSys.rd_u32(va + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(va + 12u64).cast_signed()
+        })
+    }
+
+    fn get_virtual_screen() -> win32_t3_gaming_2.Rect {
+        let left = ab_get_sys_metric(76i32)
+        let top = ab_get_sys_metric(77i32)
+        let w = ab_get_sys_metric(78i32)
+        let h = ab_get_sys_metric(79i32)
+        win32_t3_gaming_2.Rect { left, top, right: left + w, bottom: top + h }
+    }
+
+    fn get_class_name(hwnd: u64) -> Option<str> {
+        let buf = ab_scratch_alloc(520u64)
+        if buf == 0u64 { return .None }
+        defer ab_scratch_free(buf)
+        let .Some(r) = ab_call_dll("user32.dll", "GetClassNameW", [hwnd, buf, 260u64]) else { return .None }
+        let n = ab_lo32(r)
+        if n == 0u32 { .None } else { .Some(ab_read_wstr(buf, std.num.min(n.to_u64() + 1u64, 260u64))) }
+    }
+
+    fn get_parent(hwnd: u64) -> u64 {
+        ab_call_dll("user32.dll", "GetParent", [hwnd]) ?? 0u64
+    }
+
+    fn post_message(hwnd: u64, msg: u32, wparam: u64, lparam: u64, wide: bool) -> bool {
+        ab_post_message(hwnd, msg, wparam, lparam, wide)
+    }
+
+    fn send_message_timeout(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        flags: u32,
+        timeout_ms: u32,
+    ) -> bool {
+        let out = ab_scratch_alloc(8u64)
+        if out == 0u64 { return false }
+        defer ab_scratch_free(out)
+        let args: [u64; 7] = [hwnd, msg.to_u64(), wparam, lparam, flags.to_u64(), timeout_ms.to_u64(), out]
+        (ab_call_dll("user32.dll", "SendMessageTimeoutW", args) ?? 0u64) != 0u64
+    }
+
+    fn get_pointer_type(pointer_id: u32) -> Option<u32> {
+        let out = ab_scratch_alloc(8u64)
+        if out == 0u64 { return .None }
+        defer ab_scratch_free(out)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetPointerType", [pointer_id.to_u64(), out]) else { return .None }
+        if ok == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(out)) }
+    }
+
+    fn get_pointer_pen_info(pointer_id: u32) -> Option<win32_t3_gaming_2.PenPointerSample> {
+        let va = ab_scratch_alloc(120u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetPointerPenInfo", [pointer_id.to_u64(), va]) else { return .None }
+        if ok == 0u64 { return .None }
+        .Some(win32_t3_gaming_2.PenPointerSample {
+            flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x0Cu64)
+            x: port_guest_mem.GuestMemSys.rd_u32(va + 0x20u64).cast_signed()
+            y: port_guest_mem.GuestMemSys.rd_u32(va + 0x24u64).cast_signed()
+            pen_flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x60u64)
+        })
+    }
+
+    fn get_pointer_touch_info(pointer_id: u32) -> Option<win32_t3_gaming_2.TouchPointerSample> {
+        let va = ab_scratch_alloc(144u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetPointerTouchInfo", [pointer_id.to_u64(), va]) else { return .None }
+        if ok == 0u64 { return .None }
+        .Some(win32_t3_gaming_2.TouchPointerSample {
+            flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x0Cu64)
+            x: port_guest_mem.GuestMemSys.rd_u32(va + 0x20u64).cast_signed()
+            y: port_guest_mem.GuestMemSys.rd_u32(va + 0x24u64).cast_signed()
+        })
+    }
+
+    fn is_touch_window(hwnd: u64) -> bool {
+        (ab_call_dll("user32.dll", "IsTouchWindow", [hwnd, 0u64]) ?? 0u64) != 0u64
+    }
+
+    fn get_gesture_config_block(hwnd: u64, gesture_id: u32) -> Option<u32> {
+        // Scratch: +0 GESTURECONFIG (12B: dwID, dwWant, dwBlock), +16 cIDs (4B)
+        let va = ab_scratch_alloc(24u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 0u64, gesture_id)
+        port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 1u32)
+        let args: [u64; 6] = [hwnd, 0u64, 0u64, va + 16u64, va, 12u64]
+        let .Some(ok) = ab_call_dll("user32.dll", "GetGestureConfig", args) else { return .None }
+        if ok == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(va + 8u64)) }
+    }
+
+    fn get_gesture_info(hgesture: u64) -> Option<win32_t3_gaming_2.GestureInfoData> {
+        let va = ab_scratch_alloc(56u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 0u64, 56u32)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetGestureInfo", [hgesture, va]) else { return .None }
+        if ok == 0u64 { return .None }
+        .Some(win32_t3_gaming_2.GestureInfoData {
+            flags: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+            id: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+            hwnd: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            x: ab_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(va + 24u64)).to_i32()
+            y: ab_u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(va + 26u64)).to_i32()
+            instance_id: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+            args: port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+        })
+    }
+
+    fn close_gesture_info_handle(hgesture: u64) -> bool {
+        (ab_call_dll("user32.dll", "CloseGestureInfoHandle", [hgesture]) ?? 0u64) != 0u64
+    }
+
+    // Internal user32 pointer/gesture injection & cursor/key-cache mutations
+    // have no public Win32 export or frozen `WaveHost` v2 opcode; fail closed.
+    fn inject_gesture_packet(_hwnd: u64, _tid: u32, _raw_56: [u8; 56]) -> bool { false }
+    fn promote_pointer(_pointer_id: u32, _flags: u32) -> bool { false }
+    fn post_promoted_pointer_mouse(
+        _hwnd: u64,
+        _flags: u32,
+        _pointer_type: u32,
+        _x: i32,
+        _y: i32,
+        _pointer_id: u32,
+    ) -> bool {
+        false
+    }
+    fn set_cached_cursor_pos(_x: i32, _y: i32) {}
+    fn set_vk_key_down_state(_vk: u16, _down: bool) {}
+
+    fn send_input_raw(input_40: [u8; 40]) -> u32 {
+        let va = ab_stage_bytes(input_40)
+        if va == 0u64 { return 0u32 }
+        defer ab_scratch_free(va)
+        ab_lo32(ab_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [1u64, va, 40u64]) ?? 0u64)
+    }
+
+    fn map_virtual_key_w(vk: u32, map_type: u32) -> u32 {
+        ab_lo32(ab_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 4u64, [vk.to_u64(), map_type.to_u64()]) ?? 0u64)
+    }
+
+    fn get_scroll_bar_state(hwnd: u64, obj_id: i32) -> Option<u32> {
+        let va = ab_scratch_alloc(60u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 0u64, 60u32)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetScrollBarInfo", [hwnd, obj_id.cast_unsigned().to_u64(), va]) else {
+            return .None
+        }
+        if ok == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(va + 0x24u64)) }
+    }
+
+    fn get_scroll_info(hwnd: u64, bar: i32) -> Option<win32_t3_gaming_2.ScrollInfoData> {
+        let va = ab_scratch_alloc(28u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        port_guest_mem.GuestMemSys.wr_u32(va + 0u64, 28u32)
+        port_guest_mem.GuestMemSys.wr_u32(va + 4u64, AB_SIF_ALL)
+        let .Some(ok) = ab_call_dll("user32.dll", "GetScrollInfo", [hwnd, bar.cast_unsigned().to_u64(), va]) else {
+            return .None
+        }
+        if ok == 0u64 { return .None }
+        .Some(win32_t3_gaming_2.ScrollInfoData {
+            min: port_guest_mem.GuestMemSys.rd_u32(va + 8u64).cast_signed()
+            max: port_guest_mem.GuestMemSys.rd_u32(va + 12u64).cast_signed()
+            page: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            pos: port_guest_mem.GuestMemSys.rd_u32(va + 20u64).cast_signed()
+        })
+    }
+
+    fn get_scroll_pos(hwnd: u64, bar: i32) -> i32 {
+        let .Some(r) = ab_call_dll("user32.dll", "GetScrollPos", [hwnd, bar.cast_unsigned().to_u64()]) else {
+            return 0i32
+        }
+        ab_lo32(r).cast_signed()
+    }
+
+    fn set_scroll_pos(hwnd: u64, bar: i32, pos: i32, redraw: bool) -> i32 {
+        let args: [u64; 4] = [
+            hwnd,
+            bar.cast_unsigned().to_u64(),
+            pos.cast_unsigned().to_u64(),
+            if redraw { 1u64 } else { 0u64 },
+        ]
+        let .Some(r) = ab_call_dll("user32.dll", "SetScrollPos", args) else { return 0i32 }
+        ab_lo32(r).cast_signed()
+    }
+
+    fn get_pen_interaction_model_spi() -> Option<u32> {
+        let va = ab_scratch_alloc(8u64)
+        if va == 0u64 { return .None }
+        defer ab_scratch_free(va)
+        let .Some(ok) = ab_fwd(
+            port_wave_abi.WAVE_OP_USER32_METRICS_SPI,
+            2u64,
+            [AB_SPI_GETPENINTERACTIONMODEL, 0u64, va, 0u64],
+        ) else { return .None }
+        if ok == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(va)) }
+    }
+}

@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 layers for `win32-netapi32-core` (`0x5B`) and
+/// `win32-netapi32-b` (`0x5C`), including deadlock-free `try_claim` in-shard
+/// sibling queries between the two packages.
+namespace win32_shard_net
+
+priv const NB_SC_MANAGER_CONNECT: u64 = 0x0001u64
+priv const NB_SC_MANAGER_ENUM: u64 = 0x0004u64
+priv const NB_SERVICE_QUERY_CONFIG: u64 = 0x0001u64
+priv const NB_SERVICE_QUERY_STATUS: u64 = 0x0004u64
+priv const NB_SERVICE_WIN32: u64 = 0x0030u64
+priv const NB_SERVICE_ACTIVE: u64 = 0x0001u64
+priv const NB_SC_ENUM_PROCESS_INFO: u64 = 0u64
+priv const NB_SC_STATUS_PROCESS_INFO: u64 = 0u64
+priv const NB_NERR_WKSTA_NOT_STARTED: u32 = 2138u32
+priv const NB_ERR_MR_MID_NOT_FOUND: u32 = 317u32
+priv const NB_STATUS_NO_TOKEN: i32 = 0xC000_007Cu32.cast_signed()
+
+// ---------------------------------------------------------------------------
+// 1. `WaveNetApi32CoreHost` (`win32-netapi32-core`, slot `0x5B`)
+// ---------------------------------------------------------------------------
+
+priv fn nb_is_server_operator() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if nb_is_admin() { return true }
+    // S-1-5-32-549 (BUILTIN\Server Operators): rev=1, count=2, auth=5, sub=[32, 549]
+    let va = nb_scratch_alloc(24u64)
+    if va == 0u64 { return false }
+    defer nb_scratch_free(va)
+    port_guest_mem.GuestMemSys.wr_u8(va + 0u64, 1u8)
+    port_guest_mem.GuestMemSys.wr_u8(va + 1u64, 2u8)
+    port_guest_mem.GuestMemSys.wr_u8(va + 7u64, 5u8)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, 32u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, 549u32)
+    let .Some(ok) = nb_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 1u64, [0u64, va, va + 16u64]) else {
+        return false
+    }
+    ok != 0u64 && port_guest_mem.GuestMemSys.rd_u32(va + 16u64) != 0u32
+}
+
+priv fn nb_enum_reg_values(hkey: u64) -> Vec<win32_netapi32_core.HostRegNamedValue> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let nbuf = nb_scratch_alloc(1040u64)
+    if nbuf == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    defer nb_scratch_free(nbuf)
+    let out: Vec<win32_netapi32_core.HostRegNamedValue> = []
+    let idx: u32 = 0u32
+    while idx < 4096u32 {
+        port_guest_mem.GuestMemSys.wr_u32(nbuf + 1024u64, 512u32)
+        port_guest_mem.GuestMemSys.wr_u32(nbuf + 1028u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(nbuf + 1032u64, 0u32)
+        let args: [u64; 8] = [hkey, idx.to_u64(), nbuf, nbuf + 1024u64, 0u64, nbuf + 1028u64, 0u64, nbuf + 1032u64]
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_REG_ENUM_VALUE, 0u64, args) else {
+            fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+        }
+        let st = nb_lo32(r)
+        if st == NB_ERR_NO_MORE_ITEMS { break }
+        if st != 0u32 && st != NB_ERR_MORE_DATA {
+            fail win32_netapi32_core.HostErr.of(st)
+        }
+        let name = nb_read_wstr(nbuf, 512u64)
+        let ty = port_guest_mem.GuestMemSys.rd_u32(nbuf + 1028u64)
+        let cb = port_guest_mem.GuestMemSys.rd_u32(nbuf + 1032u64).to_u64()
+        let data: Vec<u8> = if cb > 0u64 && cb <= NB_MAX_IO {
+            match nb_reg_query(hkey, name) {
+                .Ok(pair) => pair.1
+                .Err(_) => []
+            }
+        } else {
+            []
+        }
+        out.push(win32_netapi32_core.HostRegNamedValue { name, reg_type: ty, data: move data })
+        idx += 1u32
+    }
+    move out
+}
+
+priv fn nb_enum_active_services() -> Vec<win32_netapi32_core.HostServiceStatus> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} fails { win32_netapi32_core.HostErr } {
+    let .Some(hscm) = nb_call_dll("advapi32.dll", "OpenSCManagerW", [0u64, 0u64, NB_SC_MANAGER_ENUM]) else {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    if hscm == 0u64 {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    defer { let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [hscm]) }
+    let meta = nb_scratch_alloc(16u64)
+    if meta == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+    defer nb_scratch_free(meta)
+    let cap: u64 = 16384u64
+    let buf = nb_scratch_alloc(cap)
+    if buf == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+    defer nb_scratch_free(buf)
+    let args: [u64; 10] = [
+        hscm, NB_SC_ENUM_PROCESS_INFO, NB_SERVICE_WIN32, NB_SERVICE_ACTIVE,
+        buf, cap, meta, meta + 4u64, meta + 8u64, 0u64,
+    ]
+    let .Some(ok) = nb_call_dll("advapi32.dll", "EnumServicesStatusExW", args) else {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    if ok == 0u64 {
+        let need = port_guest_mem.GuestMemSys.rd_u32(meta).to_u64()
+        if need <= cap || need > NB_MAX_IO {
+            return []
+        }
+        nb_scratch_free(buf)
+        buf = nb_scratch_alloc(need)
+        if buf == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+        port_guest_mem.GuestMemSys.wr_u32(meta + 8u64, 0u32)
+        let args2: [u64; 10] = [
+            hscm, NB_SC_ENUM_PROCESS_INFO, NB_SERVICE_WIN32, NB_SERVICE_ACTIVE,
+            buf, need, meta, meta + 4u64, meta + 8u64, 0u64,
+        ]
+        if (nb_call_dll("advapi32.dll", "EnumServicesStatusExW", args2) ?? 0u64) == 0u64 {
+            return []
+        }
+    }
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(meta + 4u64).to_u64()
+    let out: Vec<win32_netapi32_core.HostServiceStatus> = []
+    // ENUM_SERVICE_STATUS_PROCESSW (Win64, 56 bytes)
+    for i in 0u64..std.num.min(cnt, 1024u64) {
+        let base = buf + i * 56u64
+        out.push(win32_netapi32_core.HostServiceStatus {
+            name: nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 0u64), 260u64)
+            display_name: nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 8u64), 260u64)
+            current_state: port_guest_mem.GuestMemSys.rd_u32(base + 20u64)
+            controls_accepted: port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+            win32_exit_code: port_guest_mem.GuestMemSys.rd_u32(base + 28u64)
+            service_specific_exit_code: port_guest_mem.GuestMemSys.rd_u32(base + 32u64)
+            check_point: port_guest_mem.GuestMemSys.rd_u32(base + 36u64)
+            wait_hint: port_guest_mem.GuestMemSys.rd_u32(base + 40u64)
+            process_id: port_guest_mem.GuestMemSys.rd_u32(base + 44u64)
+        })
+    }
+    move out
+}
+
+priv fn nb_query_emulated_domains_sibling(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> Vec<win32_netapi32_core.HostEmulatedDomain> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let out_va = nb_scratch_alloc(16u64)
+    if out_va == 0u64 { return [] }
+    defer nb_scratch_free(out_va)
+    let sh_inner = sh.share()
+    let (rows, ext_ptr): (Vec<win32_netapi32_core.HostEmulatedDomain>, u64) = provide { WaveNetApi32BHost(move sh_inner) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B) {
+                .Claimed { lease, value } => {
+                    let res: Vec<win32_netapi32_core.HostEmulatedDomain> = []
+                    let free_after: u64 = 0u64
+                    if !value.is_empty() {
+                        let st_code = win32_netapi32_b.op_i_browser_query_emulated_domains(mut value[0], 0u64, out_va, out_va + 8u64)
+                        let ptr = port_guest_mem.GuestMemSys.rd_u64(out_va)
+                        let cnt = port_guest_mem.GuestMemSys.rd_u32(out_va + 8u64).to_u64()
+                        if st_code == 0u32 && ptr != 0u64 {
+                            for i in 0u64..std.num.min(cnt, 256u64) {
+                                let base = ptr + i * 24u64
+                                res.push(win32_netapi32_core.HostEmulatedDomain {
+                                    domain: nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 0u64), 260u64)
+                                    server: nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 8u64), 260u64)
+                                    role: port_guest_mem.GuestMemSys.rd_u32(base + 16u64)
+                                })
+                            }
+                        }
+                        if ptr != 0u64 && !value[0].try_free_buffer(ptr) {
+                            free_after = ptr
+                        }
+                    }
+                    tbl.release<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B, move lease, move value)
+                    (move res, free_after)
+                }
+                .Invalid | .Reentrant | .Contended => ([], 0u64)
+            }
+        }
+    }
+    if ext_ptr != 0u64 {
+        let _ = nb_netapi_free(ext_ptr)
+    }
+    move rows
+}
+
+priv layer WaveNetApi32CoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_netapi32_core.NetApi32CoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn check_memory(addr: u64, len: u64, write: bool) -> bool { nb_probe(addr, len, write) }
+    fn computer_name() -> str { nb_computer_name() ?? "" }
+    fn workgroup() -> str { nb_workgroup() ?? "" }
+    fn current_uid() -> u32 { nb_current_uid() }
+    fn current_thread_id() -> u64 {
+        match nb_pid_tid() {
+            .Some(pt) => if pt.1 == 0u32 { 1u64 } else { pt.1.to_u64() }
+            .None => 1u64
+        }
+    }
+    fn can_write() -> bool { nb_is_admin() }
+    fn is_server_operator() -> bool { nb_is_server_operator() }
+    fn logical_drives_mask() -> u32 {
+        nb_lo32(nb_call_dll("kernel32.dll", "GetLogicalDrives", []) ?? 0u64) & 0x03FF_FFFFu32
+    }
+
+    fn now_filetime() -> u64 { nb_now_filetime() }
+    fn tick_count() -> u32 { nb_lo32(nb_mono_ms() ?? 0u64) }
+    fn local_tz_west_minutes(_unix_secs: u64) -> i32 { nb_tz_bias() ?? -1i32 }
+    fn local_system_time() -> win32_netapi32_core.HostSystemTime {
+        let .Some(w) = nb_get_systime_words(true) else {
+            return win32_netapi32_core.HostSystemTime.default()
+        }
+        win32_netapi32_core.HostSystemTime {
+            valid: true, year: w[0], month: w[1], day_of_week: w[2], day: w[3],
+            hour: w[4], minute: w[5], second: w[6], milliseconds: w[7],
+        }
+    }
+
+    fn netapi_alloc(bytes: u32) -> Option<u64> { nb_netapi_alloc(bytes) }
+    fn netapi_free(ptr: u64) -> bool { nb_netapi_free(ptr) }
+
+    fn debug_print_line(line: str) { nb_log(port_wave_abi.WAVE_OP_DEBUG_OUTPUT, line) }
+    fn vdbg_print_ex(component_id: u32, level: u32, fmt_va: u64, va_args: [u64]) -> i32 {
+        let list_va = if va_args.is_empty() { 0u64 } else { nb_stage_u64s(va_args) }
+        defer nb_scratch_free(list_va)
+        let .Some(r) = nb_call_dll(
+            "ntdll.dll",
+            "vDbgPrintEx",
+            [component_id.to_u64(), level.to_u64(), fmt_va, list_va],
+        ) else { return NB_STATUS_NOT_IMPLEMENTED }
+        nb_lo32(r).cast_signed()
+    }
+
+    fn reg_open_hklm(subkey: str, access: u32) -> u64 fails { win32_netapi32_core.HostErr } {
+        let (st, hk) = nb_reg_open(NB_HKEY_LOCAL_MACHINE, subkey, access)
+        if st != 0u32 { fail win32_netapi32_core.HostErr.of(st) }
+        hk
+    }
+    fn reg_create_hklm(subkey: str, access: u32) -> u64 fails { win32_netapi32_core.HostErr } {
+        let (st, hk, _) = nb_reg_create(NB_HKEY_LOCAL_MACHINE, subkey, "", access)
+        if st != 0u32 { fail win32_netapi32_core.HostErr.of(st) }
+        hk
+    }
+    fn reg_close(hkey: u64) { let _ = nb_reg_close(hkey) }
+    fn reg_query_value(hkey: u64, name: str) -> win32_netapi32_core.HostRegValue fails { win32_netapi32_core.HostErr } {
+        match nb_reg_query(hkey, name) {
+            .Ok((reg_type, data)) => win32_netapi32_core.HostRegValue { reg_type, data: move data }
+            .Err(st) => fail win32_netapi32_core.HostErr.of(st)
+        }
+    }
+    fn reg_enum_values(hkey: u64) -> Vec<win32_netapi32_core.HostRegNamedValue> fails { win32_netapi32_core.HostErr } {
+        nb_enum_reg_values(hkey)?
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        nb_reg_set(hkey, name, reg_type, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 { nb_reg_del_value(hkey, name) }
+
+    fn guest_service_bits() -> u32 { 0u32 }
+    fn legacy_server_service_bits() -> u32 {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B) {
+                .Claimed { lease, value } => {
+                    let bits = if value.is_empty() { 0u32 } else { win32_netapi32_b.server_service_bits(value[0]) }
+                    tbl.release<Vec<win32_netapi32_b.NetApi32BState>>(SLOT_NETAPI32_B, move lease, move value)
+                    bits
+                }
+                .Invalid | .Reentrant | .Contended => 0u32
+            }
+        }
+    }
+    fn guest_server_run(_record_perm_err: bool) -> Option<win32_netapi32_core.HostServerRun> { .None }
+    fn enum_active_services() -> Vec<win32_netapi32_core.HostServiceStatus> fails { win32_netapi32_core.HostErr } {
+        nb_enum_active_services()?
+    }
+    fn outbound_trust_names() -> Vec<Vec<u16>> { [] }
+    fn query_emulated_domains() -> Vec<win32_netapi32_core.HostEmulatedDomain> {
+        nb_query_emulated_domains_sibling(sh)
+    }
+    fn query_server_aliases() -> Vec<str> { [] }
+    fn wksta_statistics_get(server_va: u64, level: u32, options: u32, out_buf_va: u64) -> u32 {
+        let .Some(r) = nb_call_dll_other(
+            "netapi32.dll",
+            "NetWkstaStatisticsGet",
+            0x5Bu64,
+            [server_va, level.to_u64(), options.to_u64(), out_buf_va],
+        ) else { return NB_NERR_WKSTA_NOT_STARTED }
+        nb_lo32(r)
+    }
+
+    // SAM bridge: no SAM backend opcode in WaveHost v2 (honest ERROR_NOT_SUPPORTED).
+    fn sam_replica_source() -> str fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_enum_users() -> Vec<win32_netapi32_core.HostSamRidName> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_enum_groups() -> Vec<win32_netapi32_core.HostSamGroup> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_enum_aliases(_builtin: bool) -> Vec<win32_netapi32_core.HostSamAlias> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_query_user(_rid: u32, _include_detail: bool) -> win32_netapi32_core.HostSamUser fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_lookup_id(_builtin: bool, _rid: u32) -> win32_netapi32_core.HostSamRidName fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_get_group_members(_group_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_get_user_groups(_user_rid: u32) -> Vec<win32_netapi32_core.HostSamGroupMembership> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_get_alias_membership(_builtin: bool, _sids: [Vec<u8>]) -> Vec<u32> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_get_alias_members(_builtin: bool, _alias_rid: u32) -> Vec<Vec<u8>> fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_create_group(_name: str, _comment: str) -> u32 fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_set_group_name(_group_rid: u32, _name: str) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_set_group_comment(_group_rid: u32, _comment: str) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_delete_group(_group_rid: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_add_member_to_group(_group_rid: u32, _user_rid: u32, _attrs: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+    fn sam_remove_member_from_group(_group_rid: u32, _user_rid: u32) fails { win32_netapi32_core.HostErr } { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+
+    fn get_file_security(path_va: u64, info: u32) -> Vec<u8> fails { win32_netapi32_core.HostErr } {
+        let need_va = nb_scratch_alloc(8u64)
+        if need_va == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+        defer nb_scratch_free(need_va)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "GetFileSecurityW", [path_va, info.to_u64(), 0u64, 0u64, need_va], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(need_va).to_u64()
+        if rep.r0 == 0u64 && rep.win32_err != NB_ERR_INSUFFICIENT_BUFFER {
+            fail win32_netapi32_core.HostErr.of(if rep.win32_err == 0u32 { NB_ERR_NOT_SUPPORTED } else { rep.win32_err })
+        }
+        if need == 0u64 { return [] }
+        if need > NB_MAX_IO { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+        let buf = nb_scratch_alloc(need)
+        if buf == 0u64 { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+        defer nb_scratch_free(buf)
+        let rep2 = port_wave_abi.WaveHostRep.zero()
+        let rc2 = nb_call_dll_rep("advapi32.dll", "GetFileSecurityW", [path_va, info.to_u64(), buf, need, need_va], mut rep2)
+        if rc2 != port_wave_abi.WAVE_HOST_OK || rep2.r0 == 0u64 {
+            fail win32_netapi32_core.HostErr.of(if rep2.win32_err == 0u32 { NB_ERR_NOT_SUPPORTED } else { rep2.win32_err })
+        }
+        let .Some(bytes) = nb_read_bytes(buf, need) else { fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_ENOUGH_MEMORY) }
+        move bytes
+    }
+    fn set_file_security(path_va: u64, info: u32, sd_va: u64) -> u32 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "SetFileSecurityW", [path_va, info.to_u64(), sd_va], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return NB_ERR_NOT_SUPPORTED }
+        if rep.r0 != 0u64 { 0u32 } else if rep.win32_err == 0u32 { NB_ERR_ACCESS_DENIED } else { rep.win32_err }
+    }
+    fn create_security_object(
+        _aces: [win32_netapi32_core.HostAce],
+        _owner_sid: Option<Vec<u8>>,
+        _group_sid: Option<Vec<u8>>,
+        _generic_mapping: [u32; 4],
+    ) -> u64 fails { win32_netapi32_core.HostNtStatus } {
+        fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
+    }
+    fn delete_security_object(sd_ptr_va: u64) -> i32 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "DestroyPrivateObjectSecurity", [sd_ptr_va], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return NB_STATUS_NOT_IMPLEMENTED }
+        if rep.r0 != 0u64 { 0i32 } else { 0xC000_000Du32.cast_signed() }
+    }
+    fn access_check_thread_token(
+        _sd_va: u64,
+        _desired_access: u32,
+        _generic_mapping: [u32; 4],
+    ) -> i32 { NB_STATUS_NO_TOKEN }
+    fn enable_thread_privileges(_privs: [u32]) -> (u64, bool) fails { win32_netapi32_core.HostErr } {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    fn release_thread_privileges(_frame_id: u64, _installed_self: bool) {}
+    fn ntstatus_to_dos_error(status: i32) -> u32 {
+        nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
+    }
+
+    // AT scheduler (`mstask`): no backend opcode in WaveHost v2.
+    fn mstask_job_add(
+        _job_time: u64, _days_of_month: u32, _days_of_week: u8, _flags: u8, _command: str,
+    ) -> u32 fails { win32_netapi32_core.HostErr } {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    fn mstask_job_del(_first: u32, _last: u32) -> u32 { NB_ERR_NOT_SUPPORTED }
+    fn mstask_job_get_info(_id: u32) -> win32_netapi32_core.HostAtJob fails { win32_netapi32_core.HostErr } {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+    fn mstask_job_enum() -> Vec<win32_netapi32_core.HostAtJob> fails { win32_netapi32_core.HostErr } {
+        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+    }
+
+    fn use_add(local: str, remote: str, assignment: u32, user: Option<str>) -> u32 {
+        let nr = nb_scratch_alloc(48u64)
+        let loc_v = if local.is_empty() { 0u64 } else { nb_stage_wstr(local) }
+        let rem_v = nb_stage_wstr(remote)
+        let usr_v = if user is .Some(u) { nb_stage_wstr(u) } else { 0u64 }
+        defer nb_scratch_free(nr)
+        defer nb_scratch_free(loc_v)
+        defer nb_scratch_free(rem_v)
+        defer nb_scratch_free(usr_v)
+        if nr == 0u64 || rem_v == 0u64 { return NB_ERR_NOT_SUPPORTED }
+        port_guest_mem.GuestMemSys.wr_u32(nr + 4u64, assignment)
+        port_guest_mem.GuestMemSys.wr_u64(nr + 16u64, loc_v)
+        port_guest_mem.GuestMemSys.wr_u64(nr + 24u64, rem_v)
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 4u64, [nr, 0u64, usr_v, 0u64]) else {
+            return NB_ERR_NOT_SUPPORTED
+        }
+        nb_lo32(r)
+    }
+    fn use_del(name: str, force: u32) -> u32 {
+        let nv = nb_stage_wstr(name)
+        if nv == 0u64 { return NB_ERR_NOT_SUPPORTED }
+        defer nb_scratch_free(nv)
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 5u64, [nv, 0u64, force.to_u64()]) else {
+            return NB_ERR_NOT_SUPPORTED
+        }
+        nb_lo32(r)
+    }
+    fn use_mappings(_only_name: Option<str>) -> Vec<win32_netapi32_core.HostUseMapping> { [] }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveNetApi32BHost` (`win32-netapi32-b`, slot `0x5C`)
+// ---------------------------------------------------------------------------
+
+priv fn nb_read_ssp(va: u64) -> win32_netapi32_b.HostServiceStatus needs { port_guest_mem.GuestMemSys } {
+    win32_netapi32_b.HostServiceStatus {
+        service_type: port_guest_mem.GuestMemSys.rd_u32(va + 0u64)
+        current_state: port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+        controls_accepted: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+        win32_exit_code: port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+        service_specific_exit_code: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+        check_point: port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+        wait_hint: port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+        process_id: port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+    }
+}
+
+priv fn nb_browser_server_enum_sibling(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    server: Option<str>,
+    transport: Option<str>,
+    level: u32,
+    server_type: u32,
+    domain: Option<str>,
+) -> Result<Vec<win32_netapi32_b.HostServerRow>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let srv_v = if server is .Some(s) { nb_stage_wstr(s) } else { 0u64 }
+    let tr_v = if transport is .Some(t) { nb_stage_wstr(t) } else { 0u64 }
+    let dom_v = if domain is .Some(d) { nb_stage_wstr(d) } else { 0u64 }
+    let meta = nb_scratch_alloc(24u64)
+    defer nb_scratch_free(srv_v)
+    defer nb_scratch_free(tr_v)
+    defer nb_scratch_free(dom_v)
+    defer nb_scratch_free(meta)
+    if meta == 0u64 { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
+    let sh_inner = sh.share()
+    let (res, ext_ptr): (Result<Vec<win32_netapi32_b.HostServerRow>, u32>, u64) = provide { WaveNetApi32CoreHost(move sh_inner) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_netapi32_core.NetApi32CoreState.new()) }
+                    let st_code = win32_netapi32_core.api_i_browser_server_enum(
+                        mut value[0], srv_v, tr_v, 0u64, level, meta, 0xFFFF_FFFFu32,
+                        meta + 8u64, meta + 12u64, server_type, dom_v, meta + 16u64,
+                    )
+                    let ptr = port_guest_mem.GuestMemSys.rd_u64(meta)
+                    let cnt = port_guest_mem.GuestMemSys.rd_u32(meta + 8u64).to_u64()
+                    let free_after: u64 = 0u64
+                    let out: Result<Vec<win32_netapi32_b.HostServerRow>, u32> = if st_code != 0u32 && st_code != NB_ERR_MORE_DATA {
+                        .Err(st_code)
+                    } else {
+                        let rows: Vec<win32_netapi32_b.HostServerRow> = []
+                        let stride = if level == 101u32 { 40u64 } else { 16u64 }
+                        if ptr != 0u64 {
+                            for i in 0u64..std.num.min(cnt, 512u64) {
+                                let base = ptr + i * stride
+                                let comment = if level == 101u32 {
+                                    nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 32u64), 260u64)
+                                } else {
+                                    ""
+                                }
+                                rows.push(win32_netapi32_b.HostServerRow {
+                                    platform_id: port_guest_mem.GuestMemSys.rd_u32(base + 0u64)
+                                    name: nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(base + 8u64), 260u64)
+                                    version_major: if level == 101u32 { port_guest_mem.GuestMemSys.rd_u32(base + 16u64) } else { 10u32 }
+                                    version_minor: if level == 101u32 { port_guest_mem.GuestMemSys.rd_u32(base + 20u64) } else { 0u32 }
+                                    sv_type: if level == 101u32 { port_guest_mem.GuestMemSys.rd_u32(base + 24u64) } else { 0u32 }
+                                    comment
+                                })
+                            }
+                        }
+                        .Ok(move rows)
+                    }
+                    if ptr != 0u64 && !win32_netapi32_core.try_free_buffer(mut value[0], ptr) {
+                        free_after = ptr
+                    }
+                    tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                    (move out, free_after)
+                }
+                .Invalid | .Reentrant | .Contended => (.Err(NB_ERR_CALL_NOT_IMPLEMENTED), 0u64)
+            }
+        }
+    }
+    if ext_ptr != 0u64 {
+        let _ = nb_netapi_free(ext_ptr)
+    }
+    move res
+}
+
+priv layer WaveNetApi32BHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_netapi32_b.NetApi32BHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(nb_probe(addr, len, write)) }
+    fn valid_callback(va: u64) -> bool { nb_is_valid_callback(va) }
+    fn netapi_buffer_alloc(size: u32) -> u64 { nb_netapi_alloc(size) ?? 0u64 }
+    fn netapi_buffer_free(ptr: u64) -> bool { nb_netapi_free(ptr) }
+
+    fn computer_name() -> str { nb_computer_name() ?? "WORKSTATION" }
+    fn workgroup_name() -> str { nb_workgroup() ?? "WORKGROUP" }
+    fn windows_dir() -> str {
+        let (rc, s, err) = nb_vfs_special_w(0u64, false)
+        if rc == 0i32 && err == 0u32 && !s.is_empty() { s } else { "C:\\Windows" }
+    }
+    fn now_unix_secs() -> u32 {
+        let ft = nb_now_filetime()
+        if ft <= NB_FILETIME_UNIX_EPOCH { 0u32 } else { nb_lo32((ft - NB_FILETIME_UNIX_EPOCH) / 10_000_000u64) }
+    }
+    fn timezone_bias_minutes() -> Option<i32> { nb_tz_bias() }
+    fn upcase_u16(ch: u16) -> u16 {
+        if ch >= 97u16 && ch <= 122u16 { return ch - 32u16 }
+        if ch < 128u16 { return ch }
+        let .Some(r) = nb_call_dll("ntdll.dll", "RtlUpcaseUnicodeChar", [ch.to_u64()]) else { return ch }
+        nb_lo16(r)
+    }
+    fn nt_status_to_dos_error(status: i32) -> u32 {
+        nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
+    }
+    fn validate_dns_domain(name: str) -> Option<bool> {
+        let nv = nb_stage_wstr(name)
+        if nv == 0u64 { return .None }
+        defer nb_scratch_free(nv)
+        let .Some(r) = nb_call_dll_other("dnsapi.dll", "DnsValidateName_W", 0x5Cu64, [nv, 0u64]) else {
+            return .None
+        }
+        let st = nb_lo32(r)
+        .Some(st == 0u32 || st == 9556u32)
+    }
+    fn debug_log(line: str) { nb_log(port_wave_abi.WAVE_OP_DEBUG_OUTPUT, line) }
+
+    fn vfs_is_file(win_path: str) -> bool {
+        let .Some(attrs) = nb_vfs_get_attrs(win_path) else { return false }
+        attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) == 0u32
+    }
+    fn vfs_write_new(win_path: str, data: Vec<u8>) -> Result<(), u32> {
+        let (rc, h, err) = nb_vfs_open(win_path, 0x4000_0000u32, 0u32, 1u32, 0x80u32)
+        if rc != 0i32 || h == NB_INVALID_HANDLE || h == 0u64 {
+            return .Err(if rc != 0i32 || err == 0u32 { NB_ERR_CANT_ACCESS_FILE } else { err })
+        }
+        defer { let _ = nb_close_handle(h) }
+        nb_vfs_write_all(h, data.view_of())
+    }
+    fn mailslot_write(slot_path: str, packet: Vec<u8>) -> Result<(), u32> {
+        let (rc, h, err) = nb_vfs_open(slot_path, 0x4000_0000u32, 1u32, 3u32, 0x80u32)
+        if rc != 0i32 || h == NB_INVALID_HANDLE || h == 0u64 {
+            return .Err(if rc != 0i32 || err == 0u32 { NB_ERR_FILE_NOT_FOUND } else { err })
+        }
+        defer { let _ = nb_close_handle(h) }
+        nb_vfs_write_all(h, packet.view_of())
+    }
+
+    fn message_name_exists(alias_upper: str) -> Result<bool, u32> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+                .Claimed { lease, value } => {
+                    let found = false
+                    if !value.is_empty() {
+                        for m in value[0].message_names {
+                            if std.text.eq_ignore_ascii_case(m, alias_upper) {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                    .Ok(found)
+                }
+                .Invalid | .Reentrant | .Contended => .Err(NB_ERR_CALL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+    fn server_transports() -> Result<Vec<win32_netapi32_b.HostTransportRow>, u32> {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE) {
+                .Claimed { lease, value } => {
+                    let out: Vec<win32_netapi32_b.HostTransportRow> = []
+                    if !value.is_empty() {
+                        for r in value[0].server_transports {
+                            out.push(win32_netapi32_b.HostTransportRow {
+                                transport_name: r.transport_name.clone()
+                                transport_address: r.transport_address.clone()
+                            })
+                        }
+                    }
+                    tbl.release<Vec<win32_netapi32_core.NetApi32CoreState>>(SLOT_NETAPI32_CORE, move lease, move value)
+                    .Ok(move out)
+                }
+                .Invalid | .Reentrant | .Contended => .Err(NB_ERR_CALL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn scm_open() -> Result<u64, u32> {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "OpenSCManagerW", [0u64, 0u64, NB_SC_MANAGER_CONNECT], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
+        if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_ACCESS_DENIED } else { rep.win32_err }) } else { .Ok(rep.r0) }
+    }
+    fn scm_open_service(hscm: u64, name: str, access: u32) -> Result<u64, u32> {
+        let nv = nb_stage_wstr(name)
+        if nv == 0u64 { return .Err(1060u32) }
+        defer nb_scratch_free(nv)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let eff = access.to_u64() | NB_SERVICE_QUERY_STATUS | NB_SERVICE_QUERY_CONFIG
+        let rc = nb_call_dll_rep("advapi32.dll", "OpenServiceW", [hscm, nv, eff], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(1060u32) }
+        if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { 1060u32 } else { rep.win32_err }) } else { .Ok(rep.r0) }
+    }
+    fn scm_close(handle: u64) {
+        if handle != 0u64 { let _ = nb_call_dll("advapi32.dll", "CloseServiceHandle", [handle]) }
+    }
+    fn scm_query_status(hsvc: u64) -> Result<win32_netapi32_b.HostServiceStatus, u32> {
+        let va = nb_scratch_alloc(48u64)
+        if va == 0u64 { return .Err(NB_ERR_INVALID_HANDLE) }
+        defer nb_scratch_free(va)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "QueryServiceStatusEx", [hsvc, NB_SC_STATUS_PROCESS_INFO, va, 36u64, va + 40u64], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            return .Err(if rc != 0i32 || rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err })
+        }
+        .Ok(nb_read_ssp(va))
+    }
+    fn scm_query_display_name(hsvc: u64) -> Option<str> {
+        let va = nb_scratch_alloc(4112u64)
+        if va == 0u64 { return .None }
+        defer nb_scratch_free(va)
+        let .Some(ok) = nb_call_dll("advapi32.dll", "QueryServiceConfigW", [hsvc, va, 4096u64, va + 4096u64]) else {
+            return .None
+        }
+        if ok == 0u64 { return .None }
+        // QUERY_SERVICE_CONFIGW (Win64): +56 lpDisplayName
+        let dp = port_guest_mem.GuestMemSys.rd_u64(va + 56u64)
+        if dp == 0u64 { .None } else { .Some(nb_read_wstr(dp, 260u64)) }
+    }
+    fn scm_control_service(hsvc: u64, control: u32) -> Result<win32_netapi32_b.HostServiceStatus, u32> {
+        let va = nb_scratch_alloc(36u64)
+        if va == 0u64 { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
+        defer nb_scratch_free(va)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "ControlService", [hsvc, control.to_u64(), va], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
+        if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(nb_read_ssp(va)) }
+    }
+    fn scm_start_service(hsvc: u64, _args: Vec<str>) -> Result<(), u32> {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = nb_call_dll_rep("advapi32.dll", "StartServiceW", [hsvc, 0u64, 0u64], mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
+        if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(()) }
+    }
+
+    // SAM bridge: no backend opcode in WaveHost v2.
+    fn sam_user_exists(_name: str) -> bool { false }
+    fn sam_group_exists(_name: str) -> bool { false }
+    fn sam_user_groups(_name: str) -> Vec<str> { [] }
+    fn browser_server_enum(
+        server: Option<str>,
+        transport: Option<str>,
+        level: u32,
+        server_type: u32,
+        domain: Option<str>,
+    ) -> Result<Vec<win32_netapi32_b.HostServerRow>, u32> {
+        nb_browser_server_enum_sibling(sh, server, transport, level, server_type, domain)
+    }
+
+    fn event_is_valid(handle: u64) -> bool { nb_event_is_valid(handle) }
+    fn event_reset(handle: u64) { nb_event_reset(handle) }
+    fn event_set(handle: u64) { let _ = nb_event_set(handle) }
+}
