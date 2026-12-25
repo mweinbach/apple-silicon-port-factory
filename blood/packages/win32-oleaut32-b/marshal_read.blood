@@ -347,12 +347,30 @@ priv fn ndr_reader_array(
         let .Some(need) = checked_mul64(minimum, count) else { return .Err(RPC_X_INVALID_BOUND) }
         if need > r.cursor.limit - r.cursor.pos { return .Err(RPC_X_INVALID_BOUND) }
     }
-    let out_slot = oa_heap_alloc(mut state, 8u64, true)
-    if out_slot == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
-    let dhr = safe_array_alloc_descriptor(mut state, dims.to_u32(), out_slot)
-    let arr = port_guest_mem.GuestMemSys.rd_u64(out_slot)
-    oa_heap_free(mut state, out_slot)
-    if marshal_hr(dhr) is .Err(c) { return .Err(c) }
+    let host_owned = false
+    let arr: u64 = 0u64
+    if dims == 1u64 {
+        let host_vt: u16 = match cell {
+            .Interface(_) => if (flags & FADF_DISPATCH) != 0u16 || vt == VT_DISPATCH { VT_DISPATCH } else { VT_UNKNOWN }
+            _ => vt
+        }
+        if host_vt != 0u16 && host_vt != VT_RECORD {
+            let c0 = port_guest_mem.GuestMemSys.rd_u32(bounds)
+            let lb0 = port_guest_mem.GuestMemSys.rd_u32(bounds + 4u64).cast_signed()
+            if Oleaut32BHost.safe_array_create_vector(host_vt, lb0, c0) is .Handled(p) && p != 0u64 {
+                arr = p
+                host_owned = true
+            }
+        }
+    }
+    if !host_owned {
+        let out_slot = oa_heap_alloc(mut state, 8u64, true)
+        if out_slot == 0u64 { return .Err(RPC_S_OUT_OF_MEMORY) }
+        let dhr = safe_array_alloc_descriptor(mut state, dims.to_u32(), out_slot)
+        arr = port_guest_mem.GuestMemSys.rd_u64(out_slot)
+        oa_heap_free(mut state, out_slot)
+        if marshal_hr(dhr) is .Err(c) { return .Err(c) }
+    }
     if cell is .Interface(g) {
         if (flags & FADF_HAVEIID) != 0u16 {
             let evt = if (flags & FADF_DISPATCH) != 0u16 { VT_DISPATCH } else { VT_UNKNOWN }
@@ -372,9 +390,11 @@ priv fn ndr_reader_array(
     for i in 0u64..dims {
         let _ = guest_copy(arr + 24u64 + 8u64 * (dims - i - 1u64), bounds + i * 8u64, 8u64)
     }
-    if marshal_hr(safe_array_alloc_data(mut state, arr)) is .Err(c) {
-        let _ = safe_array_destroy_internal(mut state, arr)
-        return .Err(c)
+    if !host_owned {
+        if marshal_hr(safe_array_alloc_data(mut state, arr)) is .Err(c) {
+            let _ = safe_array_destroy_internal(mut state, arr)
+            return .Err(c)
+        }
     }
     let data = port_guest_mem.GuestMemSys.rd_u64(arr + 16u64)
     let err_code: Option<u32> = .None

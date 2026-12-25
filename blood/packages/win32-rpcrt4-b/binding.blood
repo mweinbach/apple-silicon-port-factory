@@ -765,22 +765,17 @@ priv fn op_binding_server_from_client(mut st: Rpcrt4BState, raw_id: u64, out_va:
     let id = current_or_explicit(raw_id)
     if !accessible(st, out_va, 8u64, true) { return RPC_INVALID_ARG }
     let .Some(desc) = st.bindings.remove(id) else {
-        raw_wr_u64(out_va, 0u64)
         return RPC_INVALID_BINDING
     }
     let is_srv = desc.server
     let copy = binding_clone(desc)
     st.bindings.insert(id, move desc)
     if !is_srv {
-        raw_wr_u64(out_va, 0u64)
         return RPC_INVALID_BINDING
     }
     let assoc = match assoc_alloc(mut st) {
         .Ok(a) => a
-        .Err(e) => {
-            raw_wr_u64(out_va, 0u64)
-            return e
-        }
+        .Err(e) => return e
     }
     copy.server = false
     copy.association = assoc

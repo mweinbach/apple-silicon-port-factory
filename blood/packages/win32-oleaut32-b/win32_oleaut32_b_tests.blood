@@ -425,7 +425,7 @@ test "format marshal user wire and com objects" {
     }
 }
 
-priv layer TestColorHost: Oleaut32BHost {
+priv layer TestColorHost: Oleaut32BHost needs { port_guest_mem.GuestMemSys } {
     fn bstr_alloc_bytes(_s: u64, _l: u32) -> HostPtrResult { .Unavailable }
     fn bstr_free(_b: u64) -> bool { false }
     fn bstr_is_tracked(_b: u64) -> HostBoolResult { .Unavailable }
@@ -462,7 +462,14 @@ priv layer TestColorHost: Oleaut32BHost {
     fn sh_create_stream_on_file_w(_p: u64, _m: u32) -> (i32, u64) { (E_NOTIMPL, 0u64) }
     fn create_memory_stream(_d: u64, _l: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
     fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _r: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
-    fn ndr_get_user_marshal_info(_f: u64) -> NdrWindowResult { .None }
+    fn ndr_get_user_marshal_info(f: u64) -> NdrWindowResult {
+        if f != 0u64 {
+            let tag = port_guest_mem.GuestMemSys.rd_u32(f)
+            if tag == 0xDEAD_0057u32 { return .RpcError(87u32) }
+            if tag == 0xDEAD_06F7u32 { return .RpcError(RPC_X_BAD_STUB_DATA) }
+        }
+        .None
+    }
     fn wdtp_prepare(_f: u64, _r: [WdtpOutRequest]) -> WdtpPrepareResult { .Err(RPC_S_CANNOT_SUPPORT) }
     fn wdtp_publish(_t: u64) -> Option<u32> { .Some(RPC_S_CANNOT_SUPPORT) }
     fn wdtp_discard(_t: u64) {}
@@ -736,6 +743,12 @@ test "safearray marshal user wire disp and host delegation" {
             let .Some(tok_ic) = export_token(id_ic) else { return }
             let o2 = dispatch_token_with_host(mut st, tok_ic, Win64Args { rdx: 0x100u64 }, zero_xmm())
             assert(o2 == .Some(.Return64(0x101u64)))
+            let flg = test_alloc(mut st, 32u64)
+            let wbuf = test_alloc(mut st, 16u64)
+            let _ = guest_wr_u32(flg, 0xDEAD_0057u32)
+            assert(marshal_buffer_limit(st, flg, wbuf, true).is_ok())
+            let _ = guest_wr_u32(flg, 0xDEAD_06F7u32)
+            assert(marshal_buffer_limit(st, flg, wbuf, true) == .Err(RPC_X_BAD_STUB_DATA))
         }
 
         // OaBuildVersion & SetOaNoCache

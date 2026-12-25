@@ -109,15 +109,19 @@ priv fn hstring_wire_window(flags_va: u64, base: u64, len: u64, write: bool) -> 
     CombaseCoreHost
 } {
     if base == 0u64 { return .Err(RPC_X_BAD_STUB_DATA) }
-    let avail: u64 = match CombaseCoreHost.ndr_user_marshal_window(flags_va) {
-        .Window { base: wb, len: wl } => {
-            if base < wb { return .Err(RPC_S_INVALID_BOUND) }
-            let off = base - wb
-            if off > wl { return .Err(RPC_S_INVALID_BOUND) }
-            wl - off
+    let avail: u64 = if flags_va != 0u64 && is_accessible(flags_va, 32u64, false) {
+        match CombaseCoreHost.ndr_user_marshal_window(flags_va) {
+            .Window { base: wb, len: wl } => {
+                if base < wb { return .Err(RPC_S_INVALID_BOUND) }
+                let off = base - wb
+                if off > wl { return .Err(RPC_S_INVALID_BOUND) }
+                wl - off
+            }
+            .RpcError(code) => if code == 87u32 { NDR_LIMIT } else { return .Err(code) }
+            .None => NDR_LIMIT
         }
-        .RpcError(code) => return .Err(code)
-        .None => NDR_LIMIT
+    } else {
+        NDR_LIMIT
     }
     let at = align_up_va(base, 8u64)
     let .Some(pad) = checked_sub64(at, base) else { return .Err(RPC_S_INVALID_BOUND) }

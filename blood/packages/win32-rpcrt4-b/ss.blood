@@ -46,7 +46,126 @@ priv fn ss_is_native(target: u64, is_free: bool) -> Option<u8> {
     .None
 }
 
-priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { Rpcrt4BHost } {
+priv fn pe_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn pe_canon_system_dll(mod_path: str) -> Option<str> {
+    let n = mod_path.len()
+    let sep: i64 = -1i64
+    for i in 0u64..n {
+        let c = mod_path.byte(i)
+        if c == 92u8 || c == 47u8 { sep = i.cast_signed() }
+    }
+    if sep < 17i64 { return .None }
+    let su = sep.cast_unsigned()
+    let suffix = "\\windows\\system32"
+    let slen = suffix.len()
+    for i in 0u64..slen {
+        let c = pe_ascii_lower(mod_path.byte(su - slen + i))
+        let w = suffix.byte(i)
+        let ok = c == w || (w == 92u8 && c == 47u8)
+        if !ok { return .None }
+    }
+    let blen = n - su - 1u64
+    if blen == 0u64 || blen > 32u64 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(blen)
+    for i in 0u64..blen { buf.push_byte(pe_ascii_lower(mod_path.byte(su + 1u64 + i))) }
+    let .Ok(name) = (try buf.to_str()) else { return .None }
+    if name == "rpcrt4.dll" || name == "ole32.dll" || name == "oleaut32.dll"
+        || name == "combase.dll" || name == "ucrtbase.dll"
+    {
+        .Some(move name)
+    } else {
+        .None
+    }
+}
+
+priv fn pe_is_builtin_thunk_stub(target: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    // Arm64Dispatch placeholder: sub rsp,0x28; add rsp,0x28; ret; 7x int3
+    let w0 = raw_rd_u64(target)
+    let w1 = raw_rd_u64(target + 8u64)
+    if w0 == 0x28C4_8348_28EC_8348u64 && w1 == 0xCCCC_CCCC_CCCC_CCC3u64 {
+        return true
+    }
+    // X64DirectJump: ff 25 00 00 00 00 <u64> cc cc
+    raw_rd_u32(target) == 0x0000_25FFu32
+        && raw_rd_u16(target + 4u64) == 0u16
+        && raw_rd_u16(target + 14u64) == 0xCCCCu16
+}
+
+priv fn pe_match_export_name(base: u64, target_rva: u32) -> Option<str> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let lfanew = raw_rd_u32(base + 0x3Cu64).to_u64()
+    if lfanew < 0x40u64 || lfanew > 0x1000u64 { return .None }
+    let .Some(nt) = checked_add64(base, lfanew) else { return .None }
+    if !mem_page_accessible(nt, 144u64, false) { return .None }
+    if raw_rd_u32(nt) != 0x0000_4550u32 || raw_rd_u16(nt + 24u64) != 0x020Bu16 { return .None }
+    let img_sz = raw_rd_u32(nt + 80u64).to_u64()
+    if target_rva.to_u64() >= img_sz || raw_rd_u32(nt + 132u64) == 0u32 { return .None }
+    let exp_rva = raw_rd_u32(nt + 136u64).to_u64()
+    let exp_sz = raw_rd_u32(nt + 140u64).to_u64()
+    if exp_rva == 0u64 || exp_sz < 40u64 { return .None }
+    let .Some(exp_va) = checked_add64(base, exp_rva) else { return .None }
+    if !mem_page_accessible(exp_va, 40u64, false) { return .None }
+    let num_funcs = raw_rd_u32(exp_va + 20u64).to_u64()
+    let num_names = raw_rd_u32(exp_va + 24u64).to_u64()
+    if num_funcs == 0u64 || num_names == 0u64 || num_funcs > 65536u64 || num_names > 65536u64 {
+        return .None
+    }
+    let .Some(aof) = checked_add64(base, raw_rd_u32(exp_va + 28u64).to_u64()) else { return .None }
+    let .Some(aon) = checked_add64(base, raw_rd_u32(exp_va + 32u64).to_u64()) else { return .None }
+    let .Some(aoo) = checked_add64(base, raw_rd_u32(exp_va + 36u64).to_u64()) else { return .None }
+    if !mem_page_accessible(aof, num_funcs * 4u64, false)
+        || !mem_page_accessible(aon, num_names * 4u64, false)
+        || !mem_page_accessible(aoo, num_names * 2u64, false)
+    {
+        return .None
+    }
+    for ni in 0u64..num_names {
+        let ord = raw_rd_u16(aoo + ni * 2u64).to_u64()
+        if ord < num_funcs && raw_rd_u32(aof + ord * 4u64) == target_rva {
+            let .Some(nm_va) = checked_add64(base, raw_rd_u32(aon + ni * 4u64).to_u64()) else { return .None }
+            let buf = std.bytes.Bytes.new()
+            for ci in 0u64..128u64 {
+                if !mem_page_accessible(nm_va + ci, 1u64, false) { return .None }
+                let b = raw_rd_u8(nm_va + ci)
+                if b == 0u8 {
+                    let .Ok(s) = (try buf.to_str()) else { return .None }
+                    return .Some(move s)
+                }
+                buf.push_byte(b)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Resolve a synthetic builtin PE export thunk VA (from `GetProcAddress`) back
+/// to its verified `(lowercase_system_dll, export_name)` identity.
+priv fn pe_resolve_builtin_thunk(target: u64) -> Option<(str, str)> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if target < 0x10000u64 || target >= 0x0001_0000_0000_0000u64 || (target & 15u64) != 0u64 {
+        return .None
+    }
+    if !mem_page_accessible(target, 16u64, false) || !pe_is_builtin_thunk_stub(target) {
+        return .None
+    }
+    let page = target & 0xFFFF_FFFF_FFFF_F000u64
+    for pi in 0u64..128u64 {
+        let off = pi * 0x1000u64
+        if page < off + 0x10000u64 { return .None }
+        let base = page - off
+        if !mem_page_accessible(base, 0x40u64, false) { return .None }
+        if raw_rd_u16(base) != 0x5A4Du16 { continue }
+        let .Some(mod_path) = Rpcrt4BHost.module_path(base) else { return .None }
+        let .Some(dll) = pe_canon_system_dll(mod_path) else { return .None }
+        let .Some(exp_name) = pe_match_export_name(base, (target - base).to_u32()) else { return .None }
+        return .Some((move dll, move exp_name))
+    }
+    .None
+}
+
+priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     if target == 0u64 { return .None }
     if ss_is_native(target, is_free).is_some() { return .Some(target) }
     for k in 0u8..5u8 {
@@ -60,6 +179,13 @@ priv fn ss_resolve(target: u64, is_free: bool) -> Option<u64> needs { Rpcrt4BHos
                 if DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE == target {
                     return .Some(ss_builtin_va(k, is_free))
                 }
+            }
+        }
+    }
+    if pe_resolve_builtin_thunk(target) is .Some((pe_dll, pe_name)) {
+        for k in 0u8..5u8 {
+            if pe_dll == ss_builtin_dll(k) && pe_name == ss_builtin_name(k, is_free) {
+                return .Some(ss_builtin_va(k, is_free))
             }
         }
     }
@@ -294,7 +420,7 @@ priv fn ss_free(mut st: Rpcrt4BState, node: u64) -> Result<(), i32> needs { port
     ss_check_or_mark(mut st, node, 0u64, true)
 }
 
-priv fn ss_checked_pair(alloc: u64, free: u64) -> Result<(u64, u64), i32> needs { Rpcrt4BHost } {
+priv fn ss_checked_pair(alloc: u64, free: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     let .Some(a) = ss_resolve(alloc, false) else { return .Err(RPC_INVALID_ARG) }
     let .Some(f) = ss_resolve(free, true) else { return .Err(RPC_INVALID_ARG) }
     if a == ss_builtin_va(SS_KIND_OSF, false) || f == ss_builtin_va(SS_KIND_OSF, true) {
@@ -359,7 +485,7 @@ priv fn ss_set_client_osf(st: Rpcrt4BState, msg_va: u64) -> Result<(), i32> need
     .Ok(())
 }
 
-priv fn ss_valid_free_callback(target: u64) -> bool needs { Rpcrt4BHost } {
+priv fn ss_valid_free_callback(target: u64) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     ss_resolve(target, true).is_some()
 }
 
@@ -406,7 +532,11 @@ priv fn ss_local_deallocator(st: Rpcrt4BState, target: u64) -> Result<u64, i32> 
 priv fn ss_alloc_callback(mut st: Rpcrt4BState, target: u64, size: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     let t = ss_active_callback(st, target, false)?
     if t == ss_builtin_va(SS_KIND_MANAGED, false) { return ss_allocate(mut st, size) }
-    if t == ss_builtin_va(SS_KIND_OLE, false) { return .Ok(Rpcrt4BHost.ole_alloc(size)) }
+    if t == ss_builtin_va(SS_KIND_OLE, false) {
+        let p = Rpcrt4BHost.ole_alloc(size)
+        if p != 0u64 { st.ss_ole_sizes.insert(p, size) }
+        return .Ok(p)
+    }
     if t == ss_builtin_va(SS_KIND_DEFAULT, false) { return .Ok(Rpcrt4BHost.heap_alloc(size, false)) }
     if t == ss_builtin_va(SS_KIND_CRT, false) { return .Ok(Rpcrt4BHost.crt_alloc(size)) }
     if Rpcrt4BHost.valid_callback(t) {
@@ -424,7 +554,15 @@ priv fn ss_check_block(mut st: Rpcrt4BState, target: u64, block: u64, minimum: u
         }
     }
     if t == ss_builtin_va(SS_KIND_OLE, true) || t == ss_builtin_va(SS_KIND_DEFAULT, true) || t == ss_builtin_va(SS_KIND_CRT, true) {
-        let .Some(sz) = Rpcrt4BHost.heap_size(block) else { return .Err(RPC_INVALID_BUFFER) }
+        let sz_opt: Option<u64> = if t == ss_builtin_va(SS_KIND_OLE, true) {
+            match Rpcrt4BHost.heap_size(block) {
+                .Some(s) => Option.Some(s)
+                .None => st.ss_ole_sizes.lookup(block)
+            }
+        } else {
+            Rpcrt4BHost.heap_size(block)
+        }
+        let .Some(sz) = sz_opt else { return .Err(RPC_INVALID_BUFFER) }
         if sz >= minimum { return .Ok(()) } else { return .Err(RPC_INVALID_BUFFER) }
     }
     if Rpcrt4BHost.valid_callback(t) { return .Ok(()) }
@@ -436,9 +574,22 @@ priv fn ss_free_callback(mut st: Rpcrt4BState, target: u64, memory: u64) -> Resu
     if t == ss_builtin_va(SS_KIND_MANAGED, true) { return ss_free(mut st, memory) }
     if t == ss_builtin_va(SS_KIND_OLE, true) || t == ss_builtin_va(SS_KIND_DEFAULT, true) || t == ss_builtin_va(SS_KIND_CRT, true) {
         if memory != 0u64 {
-            if ss_check_block(mut st, t, memory, 0u64).is_err() { return .Err(RPC_BAD_STUB_DATA) }
+            let checked = ss_check_block(mut st, t, memory, 0u64).is_ok()
+            // Direct guest `NdrOleAllocate` / `CoTaskMemAlloc` lives in
+            // `win32-com-shell`'s separate heap (invisible to `heap_size`).
+            // Keep `ss_builtin_va` / `ss_local_deallocator` callers strict, and
+            // forward non-local PE export thunk `NdrOleFree` calls cleanly when
+            // the pointer is accessible and not from `st.heap`.
+            let external_ole = !checked
+                && t == ss_builtin_va(SS_KIND_OLE, true)
+                && target != t
+                && local_heap_size(st, memory).is_none()
+                && mem_page_accessible(memory, 1u64, true)
+                && pe_resolve_builtin_thunk(target) is .Some(("rpcrt4.dll", "NdrOleFree"))
+            if !checked && !external_ole { return .Err(RPC_BAD_STUB_DATA) }
         }
         if t == ss_builtin_va(SS_KIND_OLE, true) {
+            if memory != 0u64 { let _ = st.ss_ole_sizes.remove(memory) }
             Rpcrt4BHost.ole_free(memory)
         } else if t == ss_builtin_va(SS_KIND_DEFAULT, true) {
             let _ = Rpcrt4BHost.heap_free(memory)

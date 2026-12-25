@@ -532,7 +532,7 @@ priv fn wire_buffer_limit(
                     }
                 }
                 .None => {}
-                .RpcError(code) => return .Err(code)
+                .RpcError(code) => if code != 87u32 { return .Err(code) }
             }
         }
     }
@@ -583,11 +583,12 @@ priv fn ensure_vtables(mut state: CombaseBState) -> bool needs { port_guest_mem.
     let v_ps = alloc_vtable(mut state, VT_POLICY_SET_BASE, 4u64)
     let v_ch = alloc_vtable(mut state, VT_CTX_CHNL_BASE, 9u64)
     let v_sw = alloc_vtable(mut state, VT_STD_WRAPPER_BASE, 9u64)
+    let v_ea = alloc_vtable(mut state, VT_EMPTY_ATTR_BASE, 10u64)
     if v_sm == 0u64 || v_ai == 0u64 || v_am == 0u64 || v_bm == 0u64
         || v_rp == 0u64 || v_rd == 0u64 || v_id == 0u64 || v_co == 0u64
         || v_cc == 0u64 || v_ct == 0u64 || v_ci == 0u64 || v_ep == 0u64
         || v_pc == 0u64 || v_pr == 0u64 || v_pi == 0u64 || v_ps == 0u64
-        || v_ch == 0u64 || v_sw == 0u64
+        || v_ch == 0u64 || v_sw == 0u64 || v_ea == 0u64
     {
         return false
     }
@@ -611,6 +612,7 @@ priv fn ensure_vtables(mut state: CombaseBState) -> bool needs { port_guest_mem.
         policy_set: v_ps
         ctx_chnl: v_ch
         std_wrapper: v_sw
+        empty_attr_view: v_ea
     }
     true
 }
@@ -738,6 +740,10 @@ priv fn check_own_vtable(
     if vtbl == v.std_wrapper {
         let ok = slot < 9u64 && wrapper_is_live(state, obj)
         return .Some(if ok { .Ok(vtable_token(VT_STD_WRAPPER_BASE + slot)) } else { .Err(E_POINTER) })
+    }
+    if vtbl == v.empty_attr_view {
+        let ok = slot < 10u64 && state.empty_attr_views.contains(obj)
+        return .Some(if ok { .Ok(vtable_token(VT_EMPTY_ATTR_BASE + slot)) } else { .Err(E_POINTER) })
     }
     .None
 }

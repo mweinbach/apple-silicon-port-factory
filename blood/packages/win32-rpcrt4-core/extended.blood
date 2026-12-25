@@ -68,6 +68,19 @@ priv fn eei_request(
     .Ok((count, flags == EEI_USE_FILE_TIME))
 }
 
+priv fn eei_current_pid() -> u32 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if chk_add(teb_va, win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(pid_va) {
+            if (try port_guest_mem.probe_ld64(pid_va)) is .Ok(raw) {
+                let lo = (raw & 0xFFFF_FFFFu64).to_u32()
+                if lo != 0u32 { return lo }
+            }
+        }
+    }
+    Rpcrt4CoreHost.current_process_id()
+}
+
 priv fn eei_capture(
     mut st: Rpcrt4CoreState,
     base: u64,
@@ -113,7 +126,7 @@ priv fn eei_capture(
     }
     .Ok(ErrRecord {
         status
-        pid: Rpcrt4CoreHost.current_process_id()
+        pid: eei_current_pid()
         timestamp: Rpcrt4CoreHost.now_filetime()
         params: move params
     })

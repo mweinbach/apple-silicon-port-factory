@@ -221,7 +221,14 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
     fn empty_attributes_view() -> u64 { 0xABCDu64 }
     fn create_buffer_copy(_cap: u32, _bytes: [u8], _cb_id: u64) -> (i32, u64) { (E_NOTIMPL, 0u64) }
 
-    fn ndr_get_user_marshal_info(_flags_va: u64) -> NdrWindowResult { .None }
+    fn ndr_get_user_marshal_info(flags_va: u64) -> NdrWindowResult {
+        if flags_va != 0u64 {
+            let tag = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+            if tag == 0xDEAD_0057u32 { return .RpcError(87u32) }
+            if tag == 0xDEAD_06F7u32 { return .RpcError(RPC_X_BAD_STUB_DATA) }
+        }
+        .None
+    }
     fn ndr_dll_get_class_object(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -> i32 { E_NOTIMPL }
     fn ndr_find_interface(_pfi: u64, _riid: u64) -> bool { false }
     fn ndr_server_initialize(_m: u64, _s: u64, _d: u64) -> Result<(), u32> {
@@ -592,6 +599,53 @@ test "cancel cleanup58 interface marshaling and ctx171 light187" {
 
             // DcomChannelSetHResult outside active server call
             assert(dcom_channel_set_hresult(mut st, 0u64, 0u64, E_FAIL) == RPC_E_CALL_COMPLETE)
+
+            // wire_buffer_limit ignores NdrGetUserMarshalInfo ERROR_INVALID_PARAMETER (87)
+            let wflg = alloc_scratch(mut st, 32u64)
+            let wbuf = alloc_scratch(mut st, 16u64)
+            port_guest_mem.GuestMemSys.wr_u32(wflg, 0xDEAD_0057u32)
+            assert(wire_buffer_limit(st, wflg, wbuf, true).is_ok())
+            port_guest_mem.GuestMemSys.wr_u32(wflg, 0xDEAD_06F7u32)
+            assert(wire_buffer_limit(st, wflg, wbuf, true) == .Err(RPC_X_BAD_STUB_DATA))
+
+            // pfi_list_has_iid finds IID in pProxyVtblList when pStubVtblList is NULL
+            let pfi_mem = alloc_scratch(mut st, 160u64)
+            let iid_va = pfi_mem
+            let _ = guest_write_guid(iid_va, IID_IDLL_SERVER_REGISTRATION)
+            let phdr_va = pfi_mem + 16u64
+            port_guest_mem.GuestMemSys.wr_u64(phdr_va, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(phdr_va + 8u64, iid_va)
+            let plist_va = pfi_mem + 32u64
+            port_guest_mem.GuestMemSys.wr_u64(plist_va, phdr_va)
+            port_guest_mem.GuestMemSys.wr_u64(plist_va + 8u64, 0u64)
+            let pfi_va = pfi_mem + 48u64
+            port_guest_mem.GuestMemSys.wr_u64(pfi_va, plist_va)
+            port_guest_mem.GuestMemSys.wr_u64(pfi_va + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u16(pfi_va + 40u64, 1u16)
+            port_guest_mem.GuestMemSys.wr_u16(pfi_va + 42u64, 2u16)
+            let pfiles_va = pfi_mem + 96u64
+            port_guest_mem.GuestMemSys.wr_u64(pfiles_va, pfi_va)
+            port_guest_mem.GuestMemSys.wr_u64(pfiles_va + 8u64, 0u64)
+            assert(pfi_list_has_iid(st, pfiles_va, IID_IDLL_SERVER_REGISTRATION))
+            assert(!pfi_list_has_iid(st, pfiles_va, IID_IMAP_VIEW_STR_OBJ))
+
+            // Fallback empty IMapView<HSTRING, IInspectable*> attributes view
+            let ev = reg_alloc_empty_attr_view(mut st)
+            assert(ev != 0u64)
+            let sz_out = alloc_scratch(mut st, 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(sz_out, 99u32)
+            assert(com_call_hr(mut st, ev, 7u64, [sz_out]) == .Ok(S_OK))
+            assert(port_guest_mem.GuestMemSys.rd_u32(sz_out) == 0u32)
+            let lk_out = alloc_scratch(mut st, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(lk_out, 1u64)
+            assert(com_call_hr(mut st, ev, 6u64, [0u64, lk_out]) == .Ok(E_BOUNDS_HR))
+            assert(port_guest_mem.GuestMemSys.rd_u64(lk_out) == 0u64)
+            let hk_out = alloc_scratch(mut st, 1u64)
+            port_guest_mem.GuestMemSys.wr_u8(hk_out, 1u8)
+            assert(com_call_hr(mut st, ev, 8u64, [0u64, hk_out]) == .Ok(S_OK))
+            assert(port_guest_mem.GuestMemSys.rd_u8(hk_out) == 0u8)
+            com_release(mut st, ev)
+            assert(!st.empty_attr_views.contains(ev))
         }
         st.destroy()
     }

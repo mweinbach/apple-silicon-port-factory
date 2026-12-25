@@ -706,7 +706,35 @@ priv fn ndr_stub_window(
         } else {
             match Rpcrt4CoreHost.ndr_msg_owned_bounds(stub, msg) {
                 .Ok(b) => b
-                .Err(e) => return .Err(e)
+                .Err(e) => if e == RPC_S_INVALID_BINDING
+                    && msg != 0u64
+                    && !ranges_overlap(stub, 194u64, msg, 80u64)
+                    && ndr_access(mut st, msg, 28u64, false).is_ok()
+                {
+                    let mh = port_guest_mem.GuestMemSys.rd_u64(msg)
+                    let mb = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
+                    let ml = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
+                    if mh != 0u64
+                        && Rpcrt4CoreHost.binding_validate(mh).is_ok()
+                        && mb != 0u64
+                        && ml <= 0x1000_0000u64
+                        && !ranges_overlap(mb, ml, stub, 194u64)
+                        && !ranges_overlap(mb, ml, msg, 80u64)
+                    {
+                        match chk_add(mb, ml) {
+                            .Some(me) => if ndr_access(mut st, mb, ml, writing).is_ok() {
+                                (mb, me)
+                            } else {
+                                return .Err(e)
+                            }
+                            .None => return .Err(e)
+                        }
+                    } else {
+                        return .Err(e)
+                    }
+                } else {
+                    return .Err(e)
+                }
             }
         }
         if is_client == 0u8 && raw_start != base {

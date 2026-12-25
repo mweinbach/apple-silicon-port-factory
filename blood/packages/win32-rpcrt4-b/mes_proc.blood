@@ -76,6 +76,172 @@ priv fn mes_proc_overlaps_fields(fields: [MesProcArg], addr: u64, native: u64) -
     false
 }
 
+priv fn mes_oi2_serialized_fields(
+    st: Rpcrt4BState,
+    call: MesProcCall,
+    desc: NdrFmt,
+    encode: bool,
+) -> Result<(u32, Vec<(u64, u8)>), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if ndr_fmt_u32(st, desc, 76u64)? < 0x20000u32 {
+        return .Err(RPC_WRONG_STUB_VERSION)
+    }
+    let fmt = ndr_fmt_new(st, call.format)?
+    let kind = ndr_fmt_u8(st, fmt, 0u64)?
+    let oi = ndr_fmt_u8(st, fmt, 1u64)?
+    if (oi & (0xFFu8 ^ 0x48u8)) != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let pos = 2u64
+    if (oi & 0x08u8) != 0u8 {
+        if ndr_fmt_u32(st, fmt, pos)? != 0u32 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        pos = pos + 4u64
+    }
+    let op = ndr_fmt_u16(st, fmt, pos)?
+    let stack_bytes = ndr_fmt_u16(st, fmt, pos + 2u64)?
+    pos = pos + 4u64
+    if op > 0x7FFFu16 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let has_explicit = false
+    let exp_idx = 0u64
+    let exp_indirect = false
+    if kind == 0u8 {
+        let tag = ndr_fmt_u8(st, fmt, pos)?
+        let hflag = ndr_fmt_u8(st, fmt, pos + 1u64)?
+        if tag != 0x32u8 || (hflag != 0u8 && hflag != 1u8 && hflag != 0x80u8) {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        let hoff = ndr_fmt_u16(st, fmt, pos + 2u64)?.to_u64()
+        pos = pos + 4u64
+        if (hoff & 7u64) != 0u64 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        has_explicit = true
+        exp_idx = hoff / 8u64
+        exp_indirect = hflag != 0u8
+    } else if kind != 0x32u8 && kind != 0x33u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let oif = ndr_fmt_u8(st, fmt, pos + 4u64)?
+    let count = ndr_fmt_u8(st, fmt, pos + 5u64)?.to_u64()
+    let returns = (oif & 0x04u8) != 0u8
+    if count > 14u64 || (oif & (0xFFu8 ^ 0x44u8)) != 0u8 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    let exp_n: u64 = if has_explicit { 1u64 } else { 0u64 }
+    let ret_n: u64 = if returns { 1u64 } else { 0u64 }
+    let total_slots = count + exp_n
+    if stack_bytes.to_u64() != total_slots * 8u64 || (returns && count == 0u64) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let in_slots = total_slots - ret_n
+    if in_slots > 13u64 {
+        return .Err(RPC_CANNOT_SUPPORT)
+    }
+    if has_explicit && exp_idx >= in_slots {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    pos = pos + 6u64
+    if (oif & 0x40u8) != 0u8 {
+        let esz = ndr_fmt_u8(st, fmt, pos)?
+        let eextra = ndr_fmt_u8(st, fmt, pos + 1u64)?
+        if (esz != 8u8 && esz != 10u8) || (eextra & 0xFEu8) != 0u8 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        for ei in 2u64..esz.to_u64() {
+            if ndr_fmt_u8(st, fmt, pos + ei)? != 0u8 {
+                return .Err(RPC_CANNOT_SUPPORT)
+            }
+        }
+        pos = pos + esz.to_u64()
+    }
+    let attrs: Vec<u16> = Vec.with_capacity(count)
+    let stacks: Vec<u64> = Vec.with_capacity(count)
+    let codes: Vec<u8> = Vec.with_capacity(count)
+    let slot = 0u64
+    for i in 0u64..count {
+        if has_explicit && exp_idx == slot {
+            slot = slot + 1u64
+        }
+        let attr = ndr_fmt_u16(st, fmt, pos + 6u64 * i)?
+        let pstack = ndr_fmt_u16(st, fmt, pos + 6u64 * i + 2u64)?.to_u64()
+        let code = ndr_fmt_u8(st, fmt, pos + 6u64 * i + 4u64)?
+        let reserved = ndr_fmt_u8(st, fmt, pos + 6u64 * i + 5u64)?
+        if pstack != slot * 8u64 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        if (attr & 0x0040u16) == 0u16 {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if reserved != 0u8 {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+        let is_last = returns && (i + 1u64 == count)
+        let supported = if is_last {
+            attr == 0x0070u16
+        } else {
+            attr == 0x0048u16 || attr == 0x0148u16 || attr == 0x0158u16 || attr == 0x2150u16
+        }
+        let is_scalar = (code >= 1u8 && code <= 9u8)
+            || code == 0x0Bu8 || code == 0x0Du8 || code == 0x0Eu8
+            || code == 0x10u8 || code == 0xB8u8 || code == 0xB9u8
+            || ((attr & 0x0100u16) != 0u16 && (code == 0x0Au8 || code == 0x0Cu8))
+        if !supported || !is_scalar {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        attrs.push(attr)
+        stacks.push(pstack)
+        codes.push(code)
+        slot = slot + 1u64
+    }
+    let .Some(end) = checked_add64(call.stack, in_slots * 8u64) else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if call.has_bound && end > call.bound {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if in_slots != 0u64 {
+        ndr_access(st, call.stack, in_slots * 8u64, false)?
+    }
+    if has_explicit {
+        if exp_indirect {
+            return .Err(RPC_CANNOT_SUPPORT)
+        }
+        if ndr_rd_u64(st, call.stack, exp_idx * 8u64)? != call.handle {
+            return .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+    let inputs = count - ret_n
+    let dir_bit: u16 = if encode { 0x0008u16 } else { 0x0010u16 }
+    let out: Vec<(u64, u8)> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let attr = attrs[i]
+        if (attr & dir_bit) == 0u16 { continue }
+        let address = if returns && i == inputs {
+            call.result_va
+        } else if (attr & 0x0100u16) != 0u16 {
+            ndr_rd_u64(st, call.stack, stacks[i])?
+        } else {
+            let .Some(a) = checked_add64(call.stack, stacks[i]) else {
+                return .Err(RPC_BAD_STUB_DATA)
+            }
+            a
+        }
+        if address == 0u64 {
+            return .Err(RPC_NULL_REF_POINTER)
+        }
+        let code = codes[i]
+        let (_, native) = ndr_scalar_layout(code)?
+        if !encode && address < end && call.stack < sat_add64(address, native) {
+            return .Err(RPC_INVALID_BUFFER)
+        }
+        out.push((address, code))
+    }
+    .Ok((op.to_u32(), move out))
+}
+
 priv fn mes_proc_plan_oi2(
     st: Rpcrt4BState,
     call: MesProcCall,
@@ -83,9 +249,13 @@ priv fn mes_proc_plan_oi2(
     desc: NdrFmt,
     encode: bool
 ) -> Result<MesProcPlan, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
-    let (number, values) = Rpcrt4BHost.local_serialized_fields(
+    let (number, values) = match Rpcrt4BHost.local_serialized_fields(
         call.desc, call.format, call.stack, call.has_bound, call.bound, call.handle, encode, call.result_va
-    )?
+    ) {
+        .Ok(p) => p
+        .Err(e) if e == RPC_CANNOT_SUPPORT => mes_oi2_serialized_fields(st, call, desc, encode)?
+        .Err(e) => return .Err(e)
+    }
     let fields: Vec<MesProcArg> = Vec.with_capacity(values.len())
     let bytes = 0u64
     for i in 0u64..values.len() {

@@ -154,7 +154,7 @@ priv fn um_probe_thunk(address: u64, dll: str, stem: str, suf: str) -> Option<st
     .None
 }
 
-priv fn um_resolve_target(address: u64, native: u64, op: u32) -> Result<(u8, str, str), i32> needs { Rpcrt4BHost } {
+priv fn um_resolve_target(address: u64, native: u64, op: u32) -> Result<(u8, str, str), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
     if address == 0u64 {
         return .Err(RPC_BAD_STUB_DATA)
     }
@@ -181,6 +181,12 @@ priv fn um_resolve_target(address: u64, native: u64, op: u32) -> Result<(u8, str
                 return .Err(RPC_BAD_STUB_DATA)
             }
         }
+    }
+    if pe_resolve_builtin_thunk(address) is .Some((dll, name)) {
+        if um_classify_builtin(native, op, dll, name) is .Some(kind) {
+            return .Ok((kind, move dll, move name))
+        }
+        return .Err(RPC_BAD_STUB_DATA)
     }
     if Rpcrt4BHost.valid_callback(address) {
         return .Ok((UM_TGT_GUEST, "", ""))

@@ -25,6 +25,51 @@ priv const SID_HEADER_SIZE: u64 = 8u64
 priv const SID_MAX_SUB_AUTHORITIES: u64 = 15u64
 priv const MAX_STRING_SID_CHARS: u64 = 256u64
 
+priv fn pfi_list_has_iid(
+    state: CombaseBState,
+    pfi_list_va: u64,
+    want: Guid,
+) -> bool needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    for fi in 0u64..256u64 {
+        let .Some(slot_va) = checked_add64(pfi_list_va, fi * 8u64) else { return false }
+        if wire_check(state, slot_va, 8u64, false).is_err() { return false }
+        let pfi = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+        if pfi == 0u64 { return false }
+        if wire_check(state, pfi, 44u64, false).is_err() { return false }
+        let proxies = port_guest_mem.GuestMemSys.rd_u64(pfi)
+        let stubs = port_guest_mem.GuestMemSys.rd_u64(pfi + 8u64)
+        let raw_count = port_guest_mem.GuestMemSys.rd_u16(pfi + 40u64).to_u64()
+        let count = if raw_count > 4096u64 { 4096u64 } else { raw_count }
+        if proxies != 0u64 {
+            for pi in 0u64..count {
+                let .Some(pv_ptr) = checked_add64(proxies, pi * 8u64) else { return false }
+                if wire_check(state, pv_ptr, 8u64, false).is_err() { break }
+                let pv = port_guest_mem.GuestMemSys.rd_u64(pv_ptr)
+                if pv == 0u64 { break }
+                if wire_check(state, pv, 16u64, false).is_err() { continue }
+                let piid = port_guest_mem.GuestMemSys.rd_u64(pv + 8u64)
+                if piid != 0u64 && wire_check(state, piid, 16u64, false).is_ok() {
+                    if guest_read_guid(piid) == .Some(want) { return true }
+                }
+            }
+        }
+        if stubs != 0u64 {
+            for si in 0u64..count {
+                let .Some(sv_ptr) = checked_add64(stubs, si * 8u64) else { return false }
+                if wire_check(state, sv_ptr, 8u64, false).is_err() { break }
+                let sv = port_guest_mem.GuestMemSys.rd_u64(sv_ptr)
+                if sv == 0u64 { break }
+                if wire_check(state, sv, 8u64, false).is_err() { continue }
+                let piid = port_guest_mem.GuestMemSys.rd_u64(sv)
+                if piid != 0u64 && wire_check(state, piid, 16u64, false).is_ok() {
+                    if guest_read_guid(piid) == .Some(want) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `HRESULT NdrOleDllGetClassObject(...)`.
 pub fn ndr_ole_dll_get_class_object(
     mut state: CombaseBState,
@@ -61,7 +106,9 @@ pub fn ndr_ole_dll_get_class_object(
     } else {
         false
     }
-    let matched = matched_clsid || CombaseBHost.ndr_find_interface(pfi_list_va, rclsid_va)
+    let matched = matched_clsid
+        || CombaseBHost.ndr_find_interface(pfi_list_va, rclsid_va)
+        || pfi_list_has_iid(state, pfi_list_va, rclsid)
     if !matched {
         port_guest_mem.GuestMemSys.wr_u64(ppv_va, 0u64)
         return CLASS_E_CLASSNOTAVAILABLE

@@ -838,6 +838,14 @@ priv fn sa_create_internal(
         let .Some(sz) = vt_elem_size(vt) else { return 0u64 }
         sz
     }
+    if dims == 1u32 && override_sz == 0u32 && vt != VT_RECORD && is_valid_guest_span(bounds_va, 8u64) {
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(bounds_va)
+        let lb = port_guest_mem.GuestMemSys.rd_u32(bounds_va + 4u64).cast_signed()
+        if Oleaut32BHost.safe_array_create_vector(vt, lb, cnt) is .Handled(p) && p != 0u64 {
+            sa_set_features_for_vt(vt, p)
+            return p
+        }
+    }
     let .Ok(out_slot) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
     let hr = safe_array_alloc_descriptor_ex(mut state, vt, dims, out_slot)
     let sa = port_guest_mem.GuestMemSys.rd_u64(out_slot)

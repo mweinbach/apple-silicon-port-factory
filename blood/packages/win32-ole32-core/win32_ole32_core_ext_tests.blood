@@ -163,7 +163,11 @@ test "clipboard Set Get IsCurrent and Flush" {
             assert com_call_hr(mut st, got, 3u64, slab + 64u64, slab + 128u64, 0u64, 0u64, 0u64, 0u64) == S_OK
             let h = guest_rd_u64(slab + 136u64) ?? 0u64
             assert (guest_rd_u8(h) ?? 0u8) == 'c'
+            assert std.sync.Shared.with_mutex(mh) { m => m.global_sizes.contains(h) }
             release_stg_medium_internal(mut st, slab + 128u64)
+            assert !std.sync.Shared.with_mutex(mh) { m => m.global_sizes.contains(h) }
+            assert (guest_rd_u32(slab + 128u64) ?? TYMED_HGLOBAL) == TYMED_NULL
+            assert (guest_rd_u64(slab + 136u64) ?? 1u64) == 0u64
             com_release(mut st, got)
 
             // Simulate User32 delivering WM_RENDERFORMAT (0x0305) to the owner window

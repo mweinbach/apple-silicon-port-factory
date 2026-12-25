@@ -16,6 +16,7 @@ priv const MOCK_FN_COM_RELEASE: u64 = 0x0000_0000_2000_0320u64
 priv const MOCK_FN_COM_OK: u64 = 0x0000_0000_2000_0330u64
 priv const MOCK_FN_COM_FALSE: u64 = 0x0000_0000_2000_0340u64
 priv const MOCK_FN_COM_ADVISE: u64 = 0x0000_0000_2000_0350u64
+priv const MOCK_FN_CF_CREATE_BAD: u64 = 0x0000_0000_2000_0360u64
 priv const MOCK_FN_LB_READ: u64 = 0x0000_0000_2000_0400u64
 priv const MOCK_FN_LB_WRITE: u64 = 0x0000_0000_2000_0410u64
 priv const MOCK_FN_LB_FLUSH: u64 = 0x0000_0000_2000_0420u64
@@ -122,6 +123,11 @@ priv layer TestOle32BHost(cfg_va: u64): Ole32BHost needs { port_guest_mem.GuestM
         if fn_va == MOCK_FN_COM_FALSE { return .Some(1u64) }
         if fn_va == MOCK_FN_COM_ADVISE {
             if a2 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a2, 77u32) }
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_CF_CREATE_BAD {
+            let bad_obj = port_guest_mem.GuestMemSys.rd_u64(a0 + 16u64)
+            if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a3, bad_obj) }
             return .Some(0u64)
         }
         if fn_va == MOCK_FN_LB_READ {
@@ -963,6 +969,22 @@ test "ole32_b registry, fill async, dragdrop, default_handler, and linked" {
             com_release(mut state, dh_run)
             com_release(mut state, dh)
             assert ole_create_embedding_helper(mut state, ga, mc, 0u32, 0u64, gb, out) == CLASS_E_NOAGGREGATION
+            // Server returned with NULL Release slot is rejected with E_NOTIMPL before QI
+            let bad_vt = cfg + 0x9C0u64
+            let bad_obj = cfg + 0x9E0u64
+            port_guest_mem.GuestMemSys.wr_u64(bad_vt, MOCK_FN_COM_QI)
+            port_guest_mem.GuestMemSys.wr_u64(bad_vt + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(bad_vt + 16u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(bad_obj, bad_vt)
+            port_guest_mem.GuestMemSys.wr_u32(bad_obj + 8u64, 1u32)
+            let cf_vt = cfg + 0xA00u64
+            let cf_obj = cfg + 0xA30u64
+            t_init_dummy_com(cf_obj, cf_vt, 4u64)
+            port_guest_mem.GuestMemSys.wr_u64(cf_vt + 24u64, MOCK_FN_CF_CREATE_BAD)
+            port_guest_mem.GuestMemSys.wr_u64(cf_obj + 16u64, bad_obj)
+            port_guest_mem.GuestMemSys.wr_u64(out, 1u64)
+            assert ole_create_embedding_helper(mut state, ga, 0u64, DH_INPROC_SERVER, cf_obj, gb, out) == E_NOTIMPL
+            assert port_guest_mem.GuestMemSys.rd_u64(out) == 0u64
 
             // StdOleLink + [MS-OLEDS] header + OleCreateLink*
             t_wr_wstr(pva, "C:\\doc.tst")

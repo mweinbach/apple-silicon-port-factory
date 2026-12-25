@@ -954,6 +954,76 @@ test "rpcrt4 b mes fixed buffer encode decode round trip" {
             assert raw_rd_u32(s_out + 4u64) == 0x99AA_BBCCu32
             assert call_h(mut st, "MesHandleFree", a1(dh2)) == 0u64
             assert st.last_exception().is_none()
+
+            // RpcBindingServerFromClient preserves *out on invalid binding
+            let out_b = arena + 3200u64
+            raw_wr_u64(out_b, 1u64)
+            assert call_h(mut st, "RpcBindingServerFromClient", a2(0xDEADu64, out_b)) == RPC_INVALID_BINDING.to_u64()
+            assert raw_rd_u64(out_b) == 1u64
+
+            // Builtin PE thunk classifier & export matcher & ss_ole_sizes tracking
+            assert pe_canon_system_dll("C:\\Windows\\System32\\RPCRT4.DLL") == .Some("rpcrt4.dll")
+            assert pe_canon_system_dll("C:\\Temp\\rpcrt4.dll").is_none()
+            assert pe_canon_system_dll("C:\\Windows\\System32\\evil.dll").is_none()
+            let pe_base = (arena + 0x4000u64) & 0xFFFF_FFFF_FFFF_F000u64
+            raw_wr_u16(pe_base, 0x5A4Du16)
+            raw_wr_u32(pe_base + 0x3Cu64, 0x80u32)
+            raw_wr_u32(pe_base + 0x80u64, 0x0000_4550u32)
+            raw_wr_u16(pe_base + 0x98u64, 0x020Bu16)
+            raw_wr_u32(pe_base + 0xD0u64, 0x1000u32)
+            raw_wr_u32(pe_base + 0x104u64, 16u32)
+            raw_wr_u32(pe_base + 0x108u64, 0x200u32)
+            raw_wr_u32(pe_base + 0x10Cu64, 0x100u32)
+            raw_wr_u32(pe_base + 0x214u64, 1u32)
+            raw_wr_u32(pe_base + 0x218u64, 1u32)
+            raw_wr_u32(pe_base + 0x21Cu64, 0x240u32)
+            raw_wr_u32(pe_base + 0x220u64, 0x250u32)
+            raw_wr_u32(pe_base + 0x224u64, 0x260u32)
+            raw_wr_u32(pe_base + 0x240u64, 0x300u32)
+            raw_wr_u32(pe_base + 0x250u64, 0x280u32)
+            raw_wr_u16(pe_base + 0x260u64, 0u16)
+            let nm_bytes: [u8; 11] = [78u8, 100u8, 114u8, 79u8, 108u8, 101u8, 70u8, 114u8, 101u8, 101u8, 0u8]
+            for i in 0u64..11u64 { raw_wr_u8(pe_base + 0x280u64 + i, nm_bytes[i]) }
+            raw_wr_u64(pe_base + 0x300u64, 0x28C4_8348_28EC_8348u64)
+            raw_wr_u64(pe_base + 0x308u64, 0xCCCC_CCCC_CCCC_CCC3u64)
+            assert pe_is_builtin_thunk_stub(pe_base + 0x300u64)
+            assert pe_match_export_name(pe_base, 0x300u32) == .Some("NdrOleFree")
+            assert pe_match_export_name(pe_base, 0x310u32).is_none()
+            st.ss_ole_sizes.insert(arena + 0x3400u64, 24u64)
+            assert known_heap_size(st, arena + 0x3400u64) == .Some(24u64)
+            assert ss_check_block(mut st, ss_builtin_va(SS_KIND_OLE, true), arena + 0x3400u64, 16u64).is_ok()
+            assert ss_free_callback(mut st, ss_builtin_va(SS_KIND_OLE, true), arena + 0x3400u64).is_ok()
+            assert known_heap_size(st, arena + 0x3400u64).is_none()
+            assert ss_free_callback(mut st, ss_builtin_va(SS_KIND_OLE, true), arena + 0x3400u64) == .Err(RPC_BAD_STUB_DATA)
+
+            // Oi2 mes_oi2_serialized_fields fallback (scalar return round-trip)
+            let cif = arena + 0x3600u64
+            raw_wr_u32(cif, 96u32)
+            raw_wr_u32(cif + 4u64, 0x4433_2211u32)
+            raw_wr_u16(cif + 20u64, 1u16)
+            raw_wr_syntax(cif + 24u64, NDR32_SYNTAX)
+            let d2 = arena + 0x3700u64
+            raw_wr_u64(d2, cif)
+            raw_wr_u32(d2 + 76u64, 0x50002u32)
+            let sfmt = arena + 0x3800u64
+            let sb: [u8; 24] = [
+                0x32u8, 0x40u8, 13u8, 0u8, 16u8, 0u8, 8u8, 0u8, 8u8, 0u8, 4u8, 2u8,
+                0x48u8, 0u8, 0u8, 0u8, 11u8, 0u8, 0x70u8, 0u8, 8u8, 0u8, 11u8, 0u8
+            ]
+            for i in 0u64..24u64 { raw_wr_u8(sfmt + i, sb[i]) }
+            let obuf = arena + 0x3900u64
+            let osz = arena + 0x3880u64
+            assert call_h(mut st, "MesEncodeFixedBufferHandleCreate", a4(obuf, 128u64, osz, h_slot)) == 0u64
+            let eh3 = raw_rd_u64(h_slot)
+            let sp = arena + 0x3A00u64
+            let val64 = 0xF012_3456_7654_3210u64
+            assert call_h(mut st, "NdrMesProcEncodeDecode2", Win64Args.from_host_call(eh3, d2, sfmt, val64, sp)) == 0u64
+            assert raw_rd_u32(osz) == 64u32 && raw_rd_u64(obuf + 56u64) == val64
+            assert call_h(mut st, "MesHandleFree", a1(eh3)) == 0u64
+            assert call_h(mut st, "MesDecodeBufferHandleCreate", a3(obuf, 64u64, h_slot)) == 0u64
+            let dh3 = raw_rd_u64(h_slot)
+            assert call_h(mut st, "NdrMesProcEncodeDecode2", Win64Args.from_host_call(dh3, d2, sfmt, 0u64, sp)) == val64
+            assert call_h(mut st, "MesHandleFree", a1(dh3)) == 0u64
         }
     }
 }

@@ -359,7 +359,14 @@ priv layer MockCombaseHost(ctrl: u64): CombaseCoreHost needs { port_guest_mem.Gu
     fn hstring_duplicate(_hstr: u64) -> HostI32PtrResult { .Unavailable }
     fn hstring_delete(_hstr: u64) -> HostI32Result { .Unavailable }
     fn hstring_is_tracked(_hstr: u64) -> HostBoolResult { .Unavailable }
-    fn ndr_user_marshal_window(_flags_va: u64) -> NdrWindowResult { .None }
+    fn ndr_user_marshal_window(flags_va: u64) -> NdrWindowResult {
+        if flags_va != 0u64 {
+            let tag = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+            if tag == 0xDEAD_0057u32 { return .RpcError(87u32) }
+            if tag == 0xDEAD_06F7u32 { return .RpcError(RPC_X_BAD_STUB_DATA) }
+        }
+        .None
+    }
 
     fn current_thread_id() -> u32 {
         let t = t_ctrl_rd(ctrl, CTRL_TID)
@@ -1196,6 +1203,16 @@ test "ext485 ndr tables modal loop appcontainer and at class create" {
             assert(guest_rd_u64(fwd_tbl) == .Some(NDR_TABLE_TOKEN_BASE + 31u64 * DISPATCH_STRIDE))
             assert(ndr_table_external_target(2u64).is_some())
             assert(t_call_i32(mut st, "NdrOleInitializeExtension", Win64Args.from_regs(p_ext, p_ext, 0u64, 0u64, 0u64)) == E_INVALIDARG)
+            assert(t_call_i32(mut st, "NdrOleInitializeExtension", Win64Args.from_regs(ext_tbl, p_fwd, 0u64, 0u64, 0u64)) == E_POINTER)
+            assert(t_call_i32(mut st, "NdrOleInitializeExtension", Win64Args.from_regs(p_ext, fwd_tbl, 0u64, 0u64, 0u64)) == E_POINTER)
+
+            // hstring_wire_window ignores ERROR_INVALID_PARAMETER (87)
+            let hflg = t_alloc(mut st, 32u64)
+            let hbuf = t_alloc(mut st, 32u64)
+            let _ = guest_wr_u32(hflg, 0xDEAD_0057u32)
+            assert(hstring_wire_window(hflg, hbuf, 16u64, true).is_ok())
+            let _ = guest_wr_u32(hflg, 0xDEAD_06F7u32)
+            assert(hstring_wire_window(hflg, hbuf, 16u64, true) == .Err(RPC_X_BAD_STUB_DATA))
 
             // CTypeFactory via rpc_dll_get_class_object
             let clsid_tf = t_guid(mut st, CLSID_TYPE_FACTORY)

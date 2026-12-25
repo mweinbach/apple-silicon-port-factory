@@ -473,6 +473,8 @@ priv layer MockRpcHost(move ms: std.sync.Shared<std.sync.Mutex<MockRpcState>>): 
         .Ok(va)
     }
     fn ndr_msg_owned_bounds(_owner: u64, msg: u64) -> Result<(u64, u64), i32> {
+        let force_err = std.sync.Shared.with_mutex(ms) { s => s.pipe_buf_va == 0xDEADu64 }
+        if force_err { return .Err(RPC_S_INVALID_BINDING) }
         let b = port_guest_mem.GuestMemSys.rd_u64(msg + 16u64)
         let l = port_guest_mem.GuestMemSys.rd_u32(msg + 24u64).to_u64()
         if b == 0u64 { .Err(RPC_S_INVALID_BINDING) } else { .Ok((b, b + l)) }
@@ -1050,6 +1052,27 @@ test "rpcrt4 core calls context handles com interpreter and pipes" {
         assert port_guest_mem.GuestMemSys.rd_u32(pulled_cnt) == 0u32
         let _ = call_host(mut st, "NdrIsAppDoneWithPipes", a1(pd))
         assert !st.has_last_exception
+
+        // eei_current_pid falls back to host when TEB is unset
+        assert eei_current_pid() == Rpcrt4CoreHost.current_process_id()
+
+        // ndr_stub_window fallback when ndr_msg_owned_bounds is unbridged (RPC_S_INVALID_BINDING)
+        let fstub = buf + 16000u64
+        let fmsg = buf + 16400u64
+        let fdata = buf + 16600u64
+        let live_h = Rpcrt4CoreHost.binding_local(RpcPeer { address: "", endpoint: "ep", dynamic: false }, false, UuidKey {}, .None).ok() ?? 0u64
+        assert live_h != 0u64
+        std.sync.Shared.with_mutex(mock) { mut s => s.pipe_buf_va = 0xDEADu64 }
+        wr_u64(fmsg, 0u64, 0x9999u64)
+        wr_u64(fmsg, 16u64, fdata)
+        wr_u32(fmsg, 24u64, 32u32)
+        wr_u64(fstub, 0u64, fmsg)
+        wr_u64(fstub, 8u64, fdata)
+        wr_u16(fstub, 192u64, 0x0200u16)
+        wr_u8(fstub, 56u64, 1u8)
+        assert ndr_stub_window(mut st, fstub, 4u64, 20u64, true).is_err()
+        wr_u64(fmsg, 0u64, live_h)
+        assert ndr_stub_window(mut st, fstub, 4u64, 20u64, true).is_ok()
     }
     }
 }
