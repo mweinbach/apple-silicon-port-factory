@@ -66,12 +66,15 @@ priv layer WaveNtdllCoreHost: win32_ntdll_core.NtdllCoreHost needs {
         wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetUserDefaultLCID", empty) ?? 0x0409u64)
     }
     fn system_default_lcid() -> u32 {
-        let empty: [u64; 0] = []
-        wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetSystemDefaultLCID", empty) ?? 0x0409u64)
+        // `kernel32.dll!GetSystemDefaultLCID` lives in `win32-kernel32-c` (`wkernel`
+        // slot `0x22`) and delegates back into `ntdll!NtQueryDefaultLocale`.
+        0x0409u32
     }
     fn user_default_ui_lang() -> u16 {
+        // `kernel32.dll!GetUserDefaultUILanguage` lives in `win32-kernel32-c` (`wkernel`
+        // slot `0x22`) and delegates back into `ntdll!NtQueryDefaultUILanguage`.
         let empty: [u64; 0] = []
-        (wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetUserDefaultUILanguage", empty) ?? 0x0409u64) & 0xFFFFu32).to_u16()
+        (wh_u32(wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernel32.dll", "GetUserDefaultLCID", empty) ?? 0x0409u64) & 0xFFFFu32).to_u16()
     }
     fn idle_processor_cycles() -> Option<Vec<u64>> { .None }
     fn build_lpi_ex(relation: u32) -> Option<Vec<u8>> {
@@ -103,18 +106,20 @@ priv layer WaveNtdllCoreHost: win32_ntdll_core.NtdllCoreHost needs {
         if t != 0u32 { .Some(t) } else { .None }
     }
     fn compare_objects(first: u64, second: u64) -> i32 {
-        let a: [u64; 2] = [first, second]
-        match wh_call_ext_safe(WH_SLOT_NTDLL_CORE, "kernelbase.dll", "CompareObjectHandles", a) {
-            .None => WH_ST_NOT_SUPPORTED
-            .Some(r0) => {
-                if r0 != 0u64 {
-                    WH_ST_SUCCESS
-                } else {
-                    let err = wh_last_err_or(WH_ERR_INVALID_HANDLE)
-                    if err == WH_ERR_INVALID_HANDLE { WH_ST_INVALID_HANDLE } else { WH_ST_UNSUCCESSFUL }
-                }
-            }
+        // Do not call `kernelbase.dll!CompareObjectHandles` (`wkernel` slot `0x03`),
+        // which delegates straight back into `ntdll!NtCompareObjects`.
+        let .Some((k1, oid1)) = wh_handle_identity(WH_SLOT_NTDLL_CORE, first) else {
+            return WH_ST_INVALID_HANDLE
         }
+        let .Some((k2, oid2)) = wh_handle_identity(WH_SLOT_NTDLL_CORE, second) else {
+            return WH_ST_INVALID_HANDLE
+        }
+        if first == second { return WH_ST_SUCCESS }
+        if k1 != k2 { return WH_ST_NOT_SAME_OBJECT }
+        if oid1 != 0u64 && oid2 != 0u64 {
+            return if oid1 == oid2 { WH_ST_SUCCESS } else { WH_ST_NOT_SAME_OBJECT }
+        }
+        WH_ST_NOT_SUPPORTED
     }
     fn close_handle(handle: u64) -> i32 {
         let a: [u64; 1] = [handle]
@@ -545,6 +550,8 @@ priv layer WaveNtdllCoreHost: win32_ntdll_core.NtdllCoreHost needs {
     }
     fn install_function_table_callback(_id: u64, _b: u64, _l: u32, _cb: u64, _ctx: u64) -> bool { false }
     fn resolve_ntdll_export(name: str) -> Option<u64> {
+        let pe_va = wh_ntdll_pe_export_va(name)
+        if pe_va != 0u64 { return .Some(pe_va) }
         if wh_resolve_export("ntdll.dll", name) is .Some((va, _)) { .Some(va) } else { .None }
     }
 
@@ -869,6 +876,19 @@ priv layer WaveNtdllBHost: win32_ntdll_b.NtdllBHost needs {
         wh_i32(wh_call_fwd(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 6u64, a) ?? WH_ST_NOT_SUPPORTED.cast_unsigned().to_u64())
     }
     fn sem_wait(h: u64, timeout_ms: u32) -> i32 {
+        // `SLOT_NTDLL_B` remains claimed in generated `dispatch.blood` across
+        // `bridge_ntdll_b`, so blocking indefinitely on an `RTL_RWLOCK` semaphore
+        // deadlocks any thread entering `RtlReleaseResource`. Probe non-blockingly
+        // once and fail with `STATUS_NOT_SUPPORTED` if the wait would block forever.
+        if timeout_ms == 0xFFFF_FFFFu32 {
+            let a0: [u64; 2] = [h, 0u64]
+            let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a0) else { return WH_ST_NOT_SUPPORTED }
+            return match wh_u32(r0) {
+                0u32 => WH_ST_SUCCESS
+                258u32 => WH_ST_NOT_SUPPORTED
+                _ => wh_win32_to_nt(wh_last_err_or(WH_ERR_INVALID_HANDLE))
+            }
+        }
         let a: [u64; 2] = [h, timeout_ms.to_u64()]
         let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) else { return WH_ST_NOT_SUPPORTED }
         match wh_u32(r0) {

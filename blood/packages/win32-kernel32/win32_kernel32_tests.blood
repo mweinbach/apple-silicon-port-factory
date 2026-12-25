@@ -921,6 +921,33 @@ test "modules register exports on both dlls and dispatch round trip" {
             assert (guest_read_u64(out_h) ?? 1) == 0
             assert get_module_file_name_w(state, hmod, path_out, 5) == 5
             assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            // Subpage-safe GetModuleHandleExW: sibling RW subpage on a restricted 16 KiB host page
+            // succeeds at an odd address, while PAGE_NOACCESS output fails with ERROR_NOACCESS.
+            let sp_base = virtual_alloc(mut state, mut nt, 0u64, 0x10000u64, 0x3000u32, 0x04u32)
+            assert sp_base != 0u64
+            let _ = (try port_guest_mem.fill(sp_base, 0xCCu8, 4096u64)).is_ok()
+            let sp_name = sp_base + 1u64
+            let sp_out = sp_base + 193u64
+            write_wstr(sp_name, "sample.dll")
+            assert virtual_protect(mut state, mut nt, sp_base + 4096u64, 4096u64, 0x01u32, buf + 400u64) == 1u32
+            assert dispatch_kernel32_by_id(
+                mut state,
+                mut nt,
+                EXP_GET_MODULE_HANDLE_EX_W,
+                win32_ntdll.Win64Args.from_regs(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT.to_u64(), sp_name, sp_out, 0u64, 0u64),
+            ) == .Return64(1u64)
+            assert dispatch_kernel32_by_id(
+                mut state,
+                mut nt,
+                EXP_GET_MODULE_HANDLE_EX_W,
+                win32_ntdll.Win64Args.from_regs(GET_MODULE_HANDLE_EX_FLAG_PIN.to_u64(), sp_name, sp_base + 4096u64, 0u64, 0u64),
+            ) == .Return64(0u64)
+            assert get_last_error() == ERROR_NOACCESS
+            assert virtual_protect(mut state, mut nt, sp_base + 4096u64, 4096u64, 0x04u32, buf + 400u64) == 1u32
+            assert (guest_read_u64(sp_out) ?? 0u64) == hmod
+            assert (guest_read_u8(sp_base + 192u64) ?? 0u8) == 0xCCu8
+            assert (guest_read_u8(sp_base + 201u64) ?? 0u8) == 0xCCu8
+            assert virtual_free(mut state, mut nt, sp_base, 0u64, 0x8000u32) == 1u32
             assert free_library(state, hmod) == 1
 
             // Dispatch round-trip: SetLastError / GetLastError with dirty upper bits.

@@ -27,6 +27,26 @@ priv fn fast_peb_lock_va() -> u64 needs { port_guest_mem.GuestMemSys } {
     rd_u64_raw(addr)
 }
 
+priv fn ensure_peb_lock_initialized(mut st: NtdllCState) needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if st.peb_lock_checked { return }
+    st.peb_lock_checked = true
+    let lock = fast_peb_lock_va()
+    if lock == 0u64 || !probe_write(lock, 40u64) { return }
+    // `port-mapper` allocates `PEB.FastPebLock` zero-filled (`LockCount == 0`
+    // instead of `0xFFFF_FFFF`). Initialize once if all 40 bytes are zero so
+    // `RtlEnterCriticalSection` does not spin forever treating it as contended.
+    let all_zero = for i in 0u64..5u64 {
+        if rd_u64_raw(lock + i * 8u64) != 0u64 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero {
+        let _ = NtdllCHost.init_cs_ex(lock, 0u32, 0u32)
+    }
+}
+
 pub fn rtl_acquire_peb_lock() needs { port_guest_mem.GuestMemSys, NtdllCHost } {
     let lock = fast_peb_lock_va()
     if lock != 0u64 {
@@ -238,6 +258,7 @@ priv fn pp_create(
     }
     let .Some(total) = checked_add64(size, env_space) else { return .Err(STATUS_NO_MEMORY) }
     if size > 0xFFFF_FFFFu64 { return .Err(STATUS_NO_MEMORY) }
+    ensure_peb_lock_initialized(mut st)
     let console = match pp_console_flags() {
         .Ok(c) => c
         .Err(e) => return .Err(e)

@@ -189,6 +189,123 @@ pub fn get_module_handle_w(
     lookup_module_by_name(name) ?? 0
 }
 
+priv fn decode_guest_str_bytes(raw: [u8], is_wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if is_wide {
+        match (try win32_rt_base.utf16le_to_utf8_lossy(raw)) {
+            .Ok(s) => .Some(s)
+            .Err(e) => {
+                set_last_error_raw(e.win32_code())
+                .None
+            }
+        }
+    } else {
+        match (try std.text.from_utf8_slice(raw)) {
+            .Ok(s) => .Some(s)
+            .Err(_) => {
+                set_last_error_raw(ERROR_INVALID_PARAMETER)
+                .None
+            }
+        }
+    }
+}
+
+priv fn direct_write_u64_safe(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, val)
+    win32_rt_base.direct_write_from(addr, buf)
+}
+
+priv fn vm_write_u64_safe(
+    mut vm: win32_ntdll.VmTable,
+    addr: u64,
+    val: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, val)
+    vm.write_guest_safe(addr, buf)
+}
+
+priv fn direct_read_guest_str(
+    addr: u64,
+    is_wide: bool,
+    null_err: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        set_last_error_raw(null_err)
+        return .None
+    }
+    let unit = if is_wide { 2u64 } else { 1u64 }
+    let max_u = if is_wide { MAX_GUEST_STRING_UNITS } else { MAX_GUEST_STRING_BYTES }
+    let .Some(raw) = win32_rt_base.direct_read_cstr_z(addr, unit, max_u) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    decode_guest_str_bytes(raw.view_of(), is_wide)
+}
+
+priv fn vm_read_guest_str(
+    vm: win32_ntdll.VmTable,
+    addr: u64,
+    is_wide: bool,
+    null_err: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 {
+        set_last_error_raw(null_err)
+        return .None
+    }
+    let unit = if is_wide { 2u64 } else { 1u64 }
+    let max_u = if is_wide { MAX_GUEST_STRING_UNITS } else { MAX_GUEST_STRING_BYTES }
+    let .Some(raw) = vm.read_guest_terminated_safe(addr, unit, max_u) else {
+        set_last_error_raw(ERROR_NOACCESS)
+        return .None
+    }
+    decode_guest_str_bytes(raw.view_of(), is_wide)
+}
+
+priv fn get_module_handle_ex_finish(
+    mut state: Kernel32State,
+    pin: bool,
+    unchanged: bool,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    if pin {
+        let _ = state.pinned_modules.insert(handle)
+    } else if !unchanged && resolve_main_module_handle(state) != .Some(handle) {
+        let _ = ModuleInfoHooks.add_ref(handle)
+    }
+}
+
+priv fn get_module_handle_ex_resolve_non_name(
+    state: Kernel32State,
+    from_addr: bool,
+    lp_module_name: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ModuleInfoHooks } {
+    if from_addr {
+        if lp_module_name == 0 {
+            set_last_error_raw(ERROR_MOD_NOT_FOUND)
+            .None
+        } else {
+            match ModuleInfoHooks.module_from_address(lp_module_name) {
+                .Some(h) if h != 0 => .Some(h)
+                _ => {
+                    set_last_error_raw(ERROR_MOD_NOT_FOUND)
+                    .None
+                }
+            }
+        }
+    } else {
+        match resolve_main_module_handle(state) {
+            .Some(base) => .Some(base)
+            .None => {
+                set_last_error_raw(ERROR_MOD_NOT_FOUND)
+                .None
+            }
+        }
+    }
+}
+
 priv fn get_module_handle_ex_common(
     mut state: Kernel32State,
     dw_flags: u32,
@@ -200,7 +317,7 @@ priv fn get_module_handle_ex_common(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    if !guest_write_u64(ph_module, 0) {
+    if !direct_write_u64_safe(ph_module, 0) {
         set_last_error_raw(ERROR_NOACCESS)
         return 0
     }
@@ -215,45 +332,71 @@ priv fn get_module_handle_ex_common(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let found: Option<u64> = if from_addr {
-        if lp_module_name == 0 {
-            set_last_error_raw(ERROR_MOD_NOT_FOUND)
-            .None
-        } else {
-            match ModuleInfoHooks.module_from_address(lp_module_name) {
-                .Some(h) if h != 0 => .Some(h)
-                _ => {
-                    set_last_error_raw(ERROR_MOD_NOT_FOUND)
-                    .None
-                }
-            }
-        }
-    } else if lp_module_name == 0 {
-        match resolve_main_module_handle(state) {
-            .Some(base) => .Some(base)
-            .None => {
-                set_last_error_raw(ERROR_MOD_NOT_FOUND)
-                .None
-            }
-        }
+    let found: Option<u64> = if from_addr || lp_module_name == 0 {
+        get_module_handle_ex_resolve_non_name(state, from_addr, lp_module_name)
     } else {
-        let name_opt = if is_wide {
-            read_guest_wstr(lp_module_name, ERROR_MOD_NOT_FOUND)
-        } else {
-            read_guest_cstr(lp_module_name, ERROR_MOD_NOT_FOUND)
-        }
-        match name_opt {
+        match direct_read_guest_str(lp_module_name, is_wide, ERROR_MOD_NOT_FOUND) {
             .Some(name) => lookup_module_by_name(name)
             .None => .None
         }
     }
     let .Some(handle) = found else { return 0 }
-    if pin {
-        let _ = state.pinned_modules.insert(handle)
-    } else if !unchanged && resolve_main_module_handle(state) != .Some(handle) {
-        let _ = ModuleInfoHooks.add_ref(handle)
+    if !direct_write_u64_safe(ph_module, handle) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
     }
-    let _ = guest_write_u64(ph_module, handle)
+    get_module_handle_ex_finish(mut state, pin, unchanged, handle)
+    1
+}
+
+/// 4 KiB-subpage-aware `GetModuleHandleEx{A,W}` used by `dispatch_kernel32_by_id`
+/// so sibling `PAGE_READWRITE` subpages sharing a 16 KiB host page with
+/// `PAGE_NOACCESS` / `PAGE_GUARD` succeed via `VmTable` alias mappings while
+/// truly inaccessible outputs fail cleanly with `ERROR_NOACCESS`.
+priv fn get_module_handle_ex_with_vm(
+    mut state: Kernel32State,
+    mut vm: win32_ntdll.VmTable,
+    dw_flags: u32,
+    lp_module_name: u64,
+    ph_module: u64,
+    is_wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks, ModuleInfoHooks } {
+    if !port_guest_mem.has_subpage_flag() {
+        return get_module_handle_ex_common(mut state, dw_flags, lp_module_name, ph_module, is_wide)
+    }
+    if ph_module == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    if !vm_write_u64_safe(mut vm, ph_module, 0) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    if (dw_flags & (std.u32.MAX ^ GET_MODULE_HANDLE_EX_VALID_FLAGS)) != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let pin = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_PIN) != 0
+    let unchanged = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) != 0
+    let from_addr = (dw_flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0
+    if pin && unchanged {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let found: Option<u64> = if from_addr || lp_module_name == 0 {
+        get_module_handle_ex_resolve_non_name(state, from_addr, lp_module_name)
+    } else {
+        match vm_read_guest_str(vm, lp_module_name, is_wide, ERROR_MOD_NOT_FOUND) {
+            .Some(name) => lookup_module_by_name(name)
+            .None => .None
+        }
+    }
+    let .Some(handle) = found else { return 0 }
+    if !vm_write_u64_safe(mut vm, ph_module, handle) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    get_module_handle_ex_finish(mut state, pin, unchanged, handle)
     1
 }
 

@@ -326,20 +326,7 @@ priv layer WaveNtdllCHost: win32_ntdll_c.NtdllCHost needs {
         fail .Unavailable
     }
 
-    fn get_ntdll_export_va(name: str) -> u64 {
-        if name.is_empty() { return 0u64 }
-        let .Some((nt_base, _, _)) = wh_mod_by_name("ntdll.dll") else { return 0u64 }
-        let raw = std.bytes.of_str(name)
-        let .Some(need) = wh_add64(raw.len(), 1u64) else { return 0u64 }
-        let .Some(sc) = wh_scratch_alloc(need) else { return 0u64 }
-        defer wh_scratch_free(sc)
-        if !wh_stage_cstr(sc.0, sc.1, raw.view_of()) { return 0u64 }
-        let saved_err = win32_rt_base.tls_get_last_error()
-        let a: [u64; 2] = [nt_base, sc.0]
-        let va = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, a) ?? 0u64
-        win32_rt_base.tls_set_last_error(saved_err)
-        va
-    }
+    fn get_ntdll_export_va(name: str) -> u64 { wh_ntdll_pe_export_va(name) }
     fn find_ldr_entry(base: u64) -> u64 { wh_ldr_find_entry(base) ?? 0u64 }
     fn capture_modules() -> Vec<win32_ntdll_c.HostModuleInfo> fails { win32_ntdll_c.HostError } {
         let rows = wh_ldr_walk()

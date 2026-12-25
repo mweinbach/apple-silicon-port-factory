@@ -54,6 +54,7 @@ priv const WH_ST_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCCi32
 priv const WH_ST_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32
 priv const WH_ST_DLL_NOT_FOUND: i32 = -0x3FFF_FECBi32
 priv const WH_ST_ENTRYPOINT_NOT_FOUND: i32 = -0x3FFF_FEC7i32
+priv const WH_ST_NOT_SAME_OBJECT: i32 = -0x3FFF_FBFFi32
 priv const WH_ST_U32_NOT_SUPPORTED: u32 = 0xC000_00BBu32
 priv const WH_ST_U32_NOT_FOUND: u32 = 0xC000_0034u32
 
@@ -1010,6 +1011,37 @@ priv fn wh_thread_tid(
     if h == WH_CURRENT_THR { return wh_pid_tid().1 }
     let a: [u64; 1] = [h]
     wh_u32(wh_call_ext_safe(self_slot, "kernel32.dll", "GetThreadId", a) ?? 0u64)
+}
+
+priv fn wh_handle_identity(
+    self_slot: u64,
+    h: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return .None }
+    if h == WH_CURRENT_PROC { return .Some((7u64, 1u64)) }
+    if h == WH_CURRENT_THR { return .Some((6u64, wh_thread_tid(self_slot, h).to_u64())) }
+    let .Some(k) = wh_handle_kind(h) else { return .None }
+    let oid = match k {
+        2u64 => wh_event_oid(h) ?? 0u64
+        6u64 => wh_thread_tid(self_slot, h).to_u64()
+        _ => 0u64
+    }
+    .Some((k, oid))
+}
+
+priv fn wh_ntdll_pe_export_va(name: str) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if name.is_empty() { return 0u64 }
+    let .Some((nt_base, _, _)) = wh_mod_by_name("ntdll.dll") else { return 0u64 }
+    let raw = std.bytes.of_str(name)
+    let .Some(need) = wh_add64(raw.len(), 1u64) else { return 0u64 }
+    let .Some(sc) = wh_scratch_alloc(need) else { return 0u64 }
+    defer wh_scratch_free(sc)
+    if !wh_stage_cstr(sc.0, sc.1, raw.view_of()) { return 0u64 }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let a: [u64; 2] = [nt_base, sc.0]
+    let va = wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, a) ?? 0u64
+    win32_rt_base.tls_set_last_error(saved_err)
+    va
 }
 
 // ---------------------------------------------------------------------------

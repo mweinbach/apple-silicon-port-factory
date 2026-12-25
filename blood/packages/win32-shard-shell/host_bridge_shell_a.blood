@@ -500,6 +500,12 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
     fn is_interactive() -> bool { wb_is_interactive() }
     fn show_notice(owner: u64, title: str, text: str, flags: u32) -> bool { wb_message_box_w(owner, text, title, flags) != 0i32 }
     fn run_shell_dialog(owner: u64, template_va: u64, proc_va: u64, token: i64, callback_driven: bool) -> (bool, u32, i64) {
+        // `win32-shell32-core` (slot `0x19`) stays claimed across `bridge_shell32_core`,
+        // so `DialogBoxIndirectParamW` (`wuser32` slot `0x2A`) cannot re-enter a `0x19`
+        // dialog proc to run `WM_INITDIALOG` / `BROWSECB` and would hang in `GetMessageW`.
+        if (proc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_1900_0000u64 {
+            return (false, 1459u32, -1i64)
+        }
         if !callback_driven && !wb_is_interactive() {
             return (false, 1459u32, -1i64)
         }
