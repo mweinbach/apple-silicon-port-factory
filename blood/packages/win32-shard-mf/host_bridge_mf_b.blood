@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveMfCHost` (`0x35`) and `WaveMfDHost` (`0x36`) layers for
+/// `win32_shard_mf`.
+namespace win32_shard_mf
+
+priv fn wmf_c_guid(g: win32_mf_c.Guid) -> [u8; 16] {
+    wmf_guid_bytes_parts(g.d1, g.d2, g.d3, g.d4)
+}
+
+priv fn wmf_d_guid(g: win32_mf_d.Guid) -> [u8; 16] {
+    wmf_guid_bytes_parts(g.d1, g.d2, g.d3, g.d4)
+}
+
+priv fn wmf_d_from_bytes(b: [u8; 16]) -> win32_mf_d.Guid {
+    win32_mf_d.Guid {
+        d1: std.bytes.load_u32_le(b, 0u64)
+        d2: std.bytes.load_u16_le(b, 4u64)
+        d3: std.bytes.load_u16_le(b, 6u64)
+        d4: wmf_guid_d4(b)
+    }
+}
+
+priv fn wmf_d_res(opt: Option<(i32, u64)>) -> Result<u64, i32> {
+    match opt {
+        .Some((hr, ptr)) => if hr >= 0i32 { .Ok(ptr) } else { .Err(hr) }
+        .None => .Err(WMF_E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveMfCHost` (`win32-mf-c`, slot `0x35`)
+// ---------------------------------------------------------------------------
+
+priv fn wmf_b_bm_id(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    st: win32_mf_b.MfBState,
+    ptr_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.local_block_map_id(st, ptr_va) }
+}
+
+priv fn wmf_b_bm_claim(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    ptr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_claim_cache(mut st, ptr_va) }
+}
+
+priv fn wmf_b_bm_release(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    ptr_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_release_cache(mut st, ptr_va) }
+}
+
+priv fn wmf_b_bm_open(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    st: win32_mf_b.MfBState,
+    h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_is_open(st, h) }
+}
+
+priv fn wmf_b_bm_write(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    st: win32_mf_b.MfBState,
+    h: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_can_write(st, h) }
+}
+
+priv fn wmf_b_bm_load(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    h: u64,
+    idx: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_load_sync(mut st, h, idx) }
+}
+
+priv fn wmf_b_bm_flush(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_flush_sync(mut st, h) }
+}
+
+priv fn wmf_b_bm_close(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    h: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, false) } { win32_mf_b.block_map_close_sync(mut st, h) }
+}
+
+priv fn wmf_b_create_audio_act(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mf_b.MfBState,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfBHost(move bh, true) } { win32_mf_b.create_audio_renderer_activate(mut st, out_va) }
+}
+
+priv layer WaveMfCHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    allow_mfb: bool,
+): win32_mf_c.MfCHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        wmf_call_guest(sh, WMF_BAND_MF_C, fn_va, args)
+    }
+    fn call_guest_xmm2(fn_va: u64, args: [u64], xmm2: u64) -> Option<u64> {
+        let xmm: [u64; 4] = [0u64, 0u64, xmm2, 0u64]
+        let mask = if xmm2 != 0u64 { 4u32 } else { 0u32 }
+        wmf_call_guest_xmm(sh, WMF_BAND_MF_C, fn_va, args, xmm, mask)
+    }
+    fn co_task_mem_alloc(bytes: u64) -> win32_mf_c.HostPtrResult {
+        match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+
+    fn current_thread_id() -> u32 { wmf_tid() }
+    fn current_apartment() -> win32_mf_c.ApartmentInfo {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CO_APARTMENT_OP)
+        req.subop = 3u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            return win32_mf_c.ApartmentInfo {}
+        }
+        if rep.r1 == 0u64 {
+            win32_mf_c.ApartmentInfo { kind: .Sta, id: wmf_tid().to_u64(), closing: false }
+        } else {
+            win32_mf_c.ApartmentInfo { kind: .Mta, id: 1u64, closing: false }
+        }
+    }
+
+    fn path_absolute(raw: str) -> Option<str> {
+        match wmf_get_full_path_name(raw) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+    }
+    fn path_is_unc(raw: str) -> bool { raw.starts_with(r"\\") || raw.starts_with("//") }
+    fn is_dos_device_name(raw: str) -> win32_mf_c.HostBoolResult {
+        .Handled(wmf_is_dos_device_name(raw))
+    }
+
+    fn co_create_instance(
+        clsid: win32_mf_c.Guid,
+        outer_va: u64,
+        clsctx: u32,
+        riid: win32_mf_c.Guid,
+    ) -> (i32, u64) {
+        wmf_co_create_instance(wmf_c_guid(clsid), outer_va, clsctx, wmf_c_guid(riid))
+            ?? (win32_mf_c.REGDB_E_CLASSNOTREG, 0u64)
+    }
+    fn git_register(cb_va: u64, iid: win32_mf_c.Guid) -> (i32, u32) {
+        wmf_git_register(sh, WMF_BAND_MF_C, cb_va, wmf_c_guid(iid))
+    }
+    fn git_revoke(cookie: u32) -> i32 { wmf_git_revoke(sh, WMF_BAND_MF_C, cookie) }
+    fn git_get(cookie: u32, iid: win32_mf_c.Guid) -> (i32, u64) {
+        wmf_git_get(sh, WMF_BAND_MF_C, cookie, wmf_c_guid(iid))
+    }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32 {
+        wmf_prop_variant_copy(sh, WMF_BAND_MF_C, dst_va, src_va) ?? WMF_E_NOTIMPL
+    }
+    fn prop_variant_clear(va: u64) -> i32 {
+        wmf_prop_variant_clear(va) ?? WMF_E_NOTIMPL
+    }
+
+    fn mf_create_file(access: u32, open_mode: u32, flags: u32, url_va: u64) -> (i32, u64) {
+        let a: [u64; 4] = [access.to_u64(), open_mode.to_u64(), flags.to_u64(), url_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFCreateFile", a) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_path_from_url(url_va: u64) -> (i32, u64) {
+        let a: [u64; 1] = [url_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFCreatePathFromURL", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_media_type() -> (i32, u64) {
+        let empty: [u64; 0] = []
+        wmf_mf_op_hr_ptr(3u64, empty) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_init_media_type_from_wfx(mt_va: u64, wfx_va: u64, size: u32) -> i32 {
+        let a: [u64; 3] = [mt_va, wfx_va, size.to_u64()]
+        wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFInitMediaTypeFromWaveFormatEx", a)
+            ?? WMF_E_NOTIMPL
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> (i32, u64) {
+        let a: [u64; 1] = [max_len.to_u64()]
+        wmf_mf_op_hr_ptr(4u64, a) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_sample() -> (i32, u64) {
+        let empty: [u64; 0] = []
+        wmf_mf_op_hr_ptr(5u64, empty) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_stream_descriptor(stream_id: u32, mt_va: u64) -> (i32, u64) {
+        wmf_create_stream_desc_one(sh, WMF_BAND_MF_C, stream_id, mt_va) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_presentation_descriptor(sd_va: u64) -> (i32, u64) {
+        let sds: [u64; 1] = [sd_va]
+        wmf_create_pres_desc(sh, WMF_BAND_MF_C, sds) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_event_queue() -> (i32, u64) {
+        let empty: [u64; 0] = []
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFCreateEventQueue", empty)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_media_event(met: u32, ext: win32_mf_c.Guid, status: i32, pv_va: u64) -> (i32, u64) {
+        wmf_create_media_event(sh, WMF_BAND_MF_C, met, wmf_c_guid(ext), status, pv_va)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64) {
+        let a: [u64; 3] = [obj_va, cb_va, state_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFCreateAsyncResult", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_is_live_native_result(_result_va: u64) -> bool { false }
+    fn mf_invoke_callback(result_va: u64) -> i32 {
+        let a: [u64; 1] = [result_va]
+        wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFInvokeCallback", a) ?? WMF_E_NOTIMPL
+    }
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 {
+        let a: [u64; 3] = [queue_id.to_u64(), cb_va, state_va]
+        wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+    }
+
+    fn mf_create_source_resolver() -> (i32, u64) {
+        let empty: [u64; 0] = []
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mf.dll", "MFCreateSourceResolver", empty)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn asf_validate_sink_profile(_info_va: u64) -> i32 { WMF_E_NOTIMPL }
+    fn asf_create_configured_sink(stream_va: u64, info_va: u64, streaming: bool) -> (i32, u64) {
+        if streaming || info_va != 0u64 { return (WMF_E_NOTIMPL, 0u64) }
+        let a: [u64; 1] = [stream_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfasfsrcsnk.dll", "MFCreateASFMediaSink", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_mpeg4_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64) {
+        let a: [u64; 3] = [stream_va, video_va, audio_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfmp4srcsnk.dll", "MFCreateMPEG4MediaSink", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_3gp_sink(stream_va: u64, video_va: u64, audio_va: u64) -> (i32, u64) {
+        let a: [u64; 3] = [stream_va, video_va, audio_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfmp4srcsnk.dll", "MFCreate3GPMediaSink", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mp4_create_mp3_sink(stream_va: u64) -> (i32, u64) {
+        let a: [u64; 1] = [stream_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfmp4srcsnk.dll", "MFCreateMP3MediaSink", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+
+    fn evr_create_mixer_and_presenter(
+        riid_mixer: win32_mf_c.Guid,
+        riid_presenter: win32_mf_c.Guid,
+    ) -> (i32, u64, u64) {
+        let .Some(sc) = wmf_alloc_scratch(64u64) else { return (WMF_E_OUTOFMEMORY, 0u64, 0u64) }
+        defer wmf_free_scratch(sc)
+        wmf_stage_guid(sc.0, wmf_c_guid(riid_mixer))
+        wmf_stage_guid(sc.0 + 16u64, wmf_c_guid(riid_presenter))
+        let pm = sc.0 + 32u64
+        let pp = sc.0 + 40u64
+        port_guest_mem.GuestMemSys.wr_u64(pm, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp, 0u64)
+        let a: [u64; 6] = [0u64, 0u64, sc.0, pm, sc.0 + 16u64, pp]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MF_C, "evr.dll", "MFCreateVideoMixerAndPresenter", a) else {
+            return (WMF_E_NOTIMPL, 0u64, 0u64)
+        }
+        (hr, port_guest_mem.GuestMemSys.rd_u64(pm), port_guest_mem.GuestMemSys.rd_u64(pp))
+    }
+    fn evr_presenter_record_sample(_presenter_va: u64, _sample_va: u64, _mt_va: u64) {}
+
+    fn local_block_map_id(ptr_va: u64) -> Option<u64> {
+        if !allow_mfb || ptr_va == 0u64 { return .None }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res: Option<u64> = if value.is_empty() {
+                        .None
+                    } else {
+                        wmf_b_bm_id(sh, value[0], ptr_va)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn local_block_map_claim(ptr_va: u64) -> Result<u64, i32> {
+        if !allow_mfb || ptr_va == 0u64 { return .Err(WMF_E_INVALIDARG) }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res: Result<u64, i32> = if value.is_empty() {
+                        .Err(WMF_E_INVALIDARG)
+                    } else {
+                        let hr = wmf_b_bm_claim(sh, mut value[0], ptr_va)
+                        if hr >= 0i32 { .Ok(ptr_va) } else { .Err(hr) }
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WMF_E_NOTIMPL)
+            }
+        }
+    }
+    fn local_block_map_release(handle: u64, ptr_va: u64) {
+        let p = if ptr_va != 0u64 { ptr_va } else { handle }
+        if !allow_mfb || p == 0u64 { return }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        wmf_b_bm_release(sh, mut value[0], p)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+    fn local_block_map_live(handle: u64, ptr_va: u64) -> bool {
+        if !allow_mfb || handle == 0u64 || handle != ptr_va { return false }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else {
+                        wmf_b_bm_id(sh, value[0], ptr_va).is_some()
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+    fn local_block_map_is_open(handle: u64) -> bool {
+        if !allow_mfb || handle == 0u64 { return false }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else {
+                        wmf_b_bm_open(sh, value[0], handle)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+    fn local_block_map_can_write(handle: u64) -> bool {
+        if !allow_mfb || handle == 0u64 { return false }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else {
+                        wmf_b_bm_write(sh, value[0], handle)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+    }
+    fn local_block_map_load(handle: u64, idx: u32) -> (i32, u64) {
+        if !allow_mfb || handle == 0u64 { return (WMF_E_INVALIDARG, 0u64) }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res: (i32, u64) = if value.is_empty() {
+                        (WMF_E_INVALIDARG, 0u64)
+                    } else {
+                        match wmf_b_bm_load(sh, mut value[0], handle, idx) {
+                            .Ok(buf) => (win32_abi_core.S_OK, buf)
+                            .Err(hr) => (hr, 0u64)
+                        }
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => (WMF_E_NOTIMPL, 0u64)
+            }
+        }
+    }
+    fn local_block_map_flush(handle: u64) -> i32 {
+        if !allow_mfb || handle == 0u64 { return WMF_E_INVALIDARG }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let hr = if value.is_empty() {
+                        WMF_E_INVALIDARG
+                    } else {
+                        wmf_b_bm_flush(sh, mut value[0], handle)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    hr
+                }
+                .Reentrant | .Contended | .Invalid => WMF_E_NOTIMPL
+            }
+        }
+    }
+    fn local_block_map_close(handle: u64) {
+        if !allow_mfb || handle == 0u64 { return }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        wmf_b_bm_close(sh, mut value[0], handle)
+                    }
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+
+    fn is_external_mf_own_object(_ptr_va: u64) -> bool { false }
+    fn notify_stream_event(_stream_id: u64) {}
+    fn wait_for_stream_event(_stream_id: u64) -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `WaveMfDHost` (`win32-mf-d`, slot `0x36`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveMfDHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mf_d.MfDHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
+    fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        wmf_call_guest(sh, WMF_BAND_MF_D, fn_va, args)
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm: [u64; 4]) -> Option<u64> {
+        let mask = (if xmm[0] != 0u64 { 1u32 } else { 0u32 })
+            | (if xmm[1] != 0u64 { 2u32 } else { 0u32 })
+            | (if xmm[2] != 0u64 { 4u32 } else { 0u32 })
+            | (if xmm[3] != 0u64 { 8u32 } else { 0u32 })
+        wmf_call_guest_xmm(sh, WMF_BAND_MF_D, fn_va, args, xmm, mask)
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_mf_d.HostPtrResult {
+        match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn process_heap_size(ptr: u64) -> Option<u64> { wmf_heap_size(ptr) }
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> win32_mf_d.HostPtrResult {
+        match wmf_bstr_alloc_va(src_va, len) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn sys_free_string(bstr_va: u64) -> bool { wmf_bstr_free(bstr_va) }
+
+    fn prop_variant_clear(pv_va: u64) -> Option<i32> { wmf_prop_variant_clear(pv_va) }
+    fn variant_clear(v_va: u64) -> Option<i32> {
+        let a: [u64; 1] = [v_va]
+        wmf_fwd_r0(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, a).map { move v => wmf_i32_lo(v) }
+    }
+    fn variant_change_type(dst_va: u64, src_va: u64, flags: u16, vt: u16) -> Option<i32> {
+        let a: [u64; 4] = [dst_va, src_va, flags.to_u64(), vt.to_u64()]
+        wmf_fwd_r0(port_wave_abi.WAVE_OP_VARIANT_OP, 4u64, a).map { move v => wmf_i32_lo(v) }
+    }
+    fn prop_variant_to_variant(pv_va: u64, v_va: u64) -> Option<i32> {
+        let a: [u64; 2] = [pv_va, v_va]
+        wmf_export_hr(sh, WMF_BAND_MF_D, "propsys.dll", "PropVariantToVariant", a)
+    }
+    fn clsid_from_string(wide_z_va: u64) -> Option<Result<win32_mf_d.Guid, i32>> {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Some(.Err(WMF_E_OUTOFMEMORY)) }
+        defer wmf_free_scratch(sc)
+        let a: [u64; 2] = [wide_z_va, sc.0]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MF_D, "ole32.dll", "CLSIDFromString", a) else {
+            return .None
+        }
+        if hr < 0i32 { .Some(.Err(hr)) } else { .Some(.Ok(wmf_d_from_bytes(wmf_read_guid(sc.0)))) }
+    }
+    fn co_create_guid() -> Result<win32_mf_d.Guid, i32> {
+        match wmf_co_create_guid() {
+            .Some(b) => .Ok(wmf_d_from_bytes(b))
+            .None => .Err(WMF_E_NOTIMPL)
+        }
+    }
+
+    fn rtworkq_active_generation() -> Option<u64> { .None }
+    fn is_native_async_result(_ptr_va: u64) -> bool { false }
+    fn mf_create_collection() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreateCollection", empty))
+    }
+    fn mf_create_media_type() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_mf_op_hr_ptr(3u64, empty))
+    }
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32> {
+        let a: [u64; 1] = [max_len.to_u64()]
+        wmf_d_res(wmf_mf_op_hr_ptr(4u64, a))
+    }
+    fn mf_create_sample() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_mf_op_hr_ptr(5u64, empty))
+    }
+    fn mf_create_event_queue() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreateEventQueue", empty))
+    }
+    fn mf_create_media_event(
+        met: u32,
+        ext: win32_mf_d.Guid,
+        status: i32,
+        pv_va: u64,
+    ) -> Result<u64, i32> {
+        wmf_d_res(wmf_create_media_event(sh, WMF_BAND_MF_D, met, wmf_d_guid(ext), status, pv_va))
+    }
+    fn mf_create_stream_descriptor(stream_id: u32, media_types_va: u64, count: u32) -> Result<u64, i32> {
+        let a: [u64; 3] = [stream_id.to_u64(), count.to_u64(), media_types_va]
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreateStreamDescriptor", a))
+    }
+    fn mf_create_presentation_descriptor(descs_va: u64, count: u32) -> Result<u64, i32> {
+        let a: [u64; 2] = [count.to_u64(), descs_va]
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreatePresentationDescriptor", a))
+    }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> Result<u64, i32> {
+        let a: [u64; 3] = [obj_va, cb_va, state_va]
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreateAsyncResult", a))
+    }
+    fn mf_invoke_callback(async_result_va: u64) -> i32 {
+        let a: [u64; 1] = [async_result_va]
+        wmf_export_hr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFInvokeCallback", a) ?? WMF_E_NOTIMPL
+    }
+    fn mf_put_work_item(queue: u32, cb_va: u64, state_va: u64) -> i32 {
+        let a: [u64; 3] = [queue.to_u64(), cb_va, state_va]
+        wmf_export_hr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+    }
+    fn mf_enum_ex(
+        category: win32_mf_d.Guid,
+        flags: u32,
+        in_info_va: u64,
+        out_info_va: u64,
+    ) -> win32_mf_d.MftEnumResult {
+        let .Some(sc) = wmf_alloc_scratch(64u64) else {
+            return win32_mf_d.MftEnumResult { hr: WMF_E_OUTOFMEMORY, activates_va: 0u64, count: 0u32 }
+        }
+        defer wmf_free_scratch(sc)
+        wmf_stage_guid(sc.0, wmf_d_guid(category))
+        let pa = sc.0 + 16u64
+        let pc = sc.0 + 24u64
+        port_guest_mem.GuestMemSys.wr_u64(pa, 0u64)
+        port_guest_mem.GuestMemSys.wr_u32(pc, 0u32)
+        let a: [u64; 6] = [sc.0, flags.to_u64(), in_info_va, out_info_va, pa, pc]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFTEnumEx", a) else {
+            return win32_mf_d.MftEnumResult { hr: WMF_E_NOTIMPL, activates_va: 0u64, count: 0u32 }
+        }
+        win32_mf_d.MftEnumResult {
+            hr
+            activates_va: port_guest_mem.GuestMemSys.rd_u64(pa)
+            count: port_guest_mem.GuestMemSys.rd_u32(pc)
+        }
+    }
+    fn mf_create_topology() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateTopology", empty))
+    }
+    fn mf_create_topology_node(node_type: u32) -> Result<u64, i32> {
+        let a: [u64; 1] = [node_type.to_u64()]
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateTopologyNode", a))
+    }
+    fn mf_create_transcode_sink_activate() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateTranscodeSinkActivate", empty))
+    }
+    fn mf_create_asf_content_info() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfasfsrcsnk.dll", "MFCreateASFContentInfo", empty))
+    }
+    fn mf_create_asf_profile() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfasfsrcsnk.dll", "MFCreateASFProfile", empty))
+    }
+    fn mf_create_asf_media_sink_activate(url_va: u64, content_info_va: u64) -> Result<u64, i32> {
+        let a: [u64; 2] = [url_va, content_info_va]
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateASFMediaSinkActivate", a))
+    }
+    fn mf_validate_asf_sink_profile(_content_info_va: u64) -> i32 { WMF_E_NOTIMPL }
+    fn mf_create_source_resolver() -> Result<u64, i32> {
+        let empty: [u64; 0] = []
+        wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mf.dll", "MFCreateSourceResolver", empty))
+    }
+    fn mf_create_audio_renderer_activate() -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_mf_b.MfBState.new()) }
+                    let hr = wmf_b_create_audio_act(sh, mut value[0], sc.0)
+                    tbl.release<Vec<win32_mf_b.MfBState>>(SLOT_MF_B, move lease, move value)
+                    if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(hr) }
+                }
+                .Reentrant | .Contended | .Invalid => .Err(WMF_E_NOTIMPL)
+            }
+        }
+    }
+
+    fn wininet_cache_snapshot(_url: str, _max_bytes: u64) -> win32_mf_d.CacheSnapshotResult {
+        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+
+    fn pmp_open_signaled_event(name: str) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(8192u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        if wmf_stage_utf16z(sc.0, 8192u64, name).is_none() { return .Err(WMF_E_INVALIDARG) }
+        let a: [u64; 3] = [WMF_SYNCHRONIZE.to_u64(), 0u64, sc.0]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 4u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        if rep.r0 == 0u64 { return .Err(wmf_hr_nz(rep.win32_err, WMF_E_FAIL)) }
+        let h = rep.r0
+        let wa: [u64; 2] = [h, 0u64]
+        let wr = wmf_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, wa) ?? WMF_WAIT_TIMEOUT.to_u64()
+        if wmf_u32_lo(wr) == 0u32 {
+            .Ok(h)
+        } else {
+            wmf_file_close(h)
+            .Err(win32_abi_core.hresult_from_win32(WMF_WAIT_TIMEOUT))
+        }
+    }
+    fn pmp_open_section(name: str) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(8192u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        if wmf_stage_utf16z(sc.0, 8192u64, name).is_none() { return .Err(WMF_E_INVALIDARG) }
+        let a: [u64; 3] = [WMF_FILE_MAP_ALL.to_u64(), 0u64, sc.0]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 2u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        if rep.r0 != 0u64 { return .Ok(rep.r0) }
+        if rep.win32_err == win32_abi_core.ERROR_FILE_NOT_FOUND { return .Ok(0u64) }
+        .Err(wmf_hr_nz(rep.win32_err, WMF_E_FAIL))
+    }
+    fn pmp_map_section_alias(section_id: u64, len: u64) -> win32_mf_d.SectionAliasResult {
+        if section_id == 0u64 || len == 0u64 { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+        let a: [u64; 5] = [section_id, WMF_FILE_MAP_WRITE.to_u64(), 0u64, 0u64, len]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 0u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+        }
+        if rep.r0 == 0u64 {
+            return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { win32_abi_core.ERROR_ACCESS_DENIED })
+        }
+        .Mapped { alias_id: rep.r0, va: rep.r0, len }
+    }
+    fn pmp_close_section_alias(alias_id: u64) {
+        if alias_id == 0u64 { return }
+        let a: [u64; 1] = [alias_id]
+        let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, a)
+    }
+    fn pmp_open_or_create_event(name: str, manual_reset: bool, initial_state: bool) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(8192u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        if wmf_stage_utf16z(sc.0, 8192u64, name).is_none() { return .Err(WMF_E_INVALIDARG) }
+        let mr = if manual_reset { 1u64 } else { 0u64 }
+        let init = if initial_state { 1u64 } else { 0u64 }
+        let a: [u64; 4] = [0u64, mr, init, sc.0]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        if rep.r0 != 0u64 { .Ok(rep.r0) } else { .Err(wmf_hr_nz(rep.win32_err, WMF_E_FAIL)) }
+    }
+    fn pmp_open_or_create_semaphore(name: str, initial_count: i32, max_count: i32) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(8192u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        if wmf_stage_utf16z(sc.0, 8192u64, name).is_none() { return .Err(WMF_E_INVALIDARG) }
+        let a: [u64; 4] = [0u64, wmf_i32_u64(initial_count), wmf_i32_u64(max_count), sc.0]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 1u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        if rep.r0 != 0u64 { .Ok(rep.r0) } else { .Err(wmf_hr_nz(rep.win32_err, WMF_E_FAIL)) }
+    }
+    fn pmp_close_kernel_obj(obj_id: u64) { wmf_file_close(obj_id) }
+}

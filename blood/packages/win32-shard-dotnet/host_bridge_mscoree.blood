@@ -1,0 +1,1184 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveMscoreeCoreHost` (`0x82`), `WaveMscoreeClrHost` (`0x83`), and
+/// `WaveDotnetAuxHost` (`0xA0`) layers for `win32_shard_dotnet`.
+namespace win32_shard_dotnet
+
+priv fn wdn_ee_com_release(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    obj_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if obj_va != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = wdn_call_com_slot(sh, self_band, obj_va, 2u32, empty)
+    }
+}
+
+priv fn wdn_read_win_file_clr(win_path: str, max_bytes: u64) -> win32_mscoree_clr.HostBytes needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wdn_file_read_all(win_path, max_bytes, false) {
+        .Ok(b) => .Ok(move b)
+        .Err(e) => if e == win32_abi_core.ERROR_NOT_SUPPORTED {
+            .Err(WDN_E_NOTIMPL)
+        } else {
+            .Err(wdn_hr_nz(e, WDN_E_FAIL))
+        }
+    }
+}
+
+priv fn wdn_utf16_bytes_to_str(bytes: [u8]) -> str {
+    let n = bytes.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+    let mut_end = n
+    while mut_end >= 2u64 {
+        if bytes[mut_end - 2u64] == 0u8 && bytes[mut_end - 1u64] == 0u8 {
+            mut_end -= 2u64
+        } else {
+            break
+        }
+    }
+    if mut_end == 0u64 { return "" }
+    (try win32_rt_base.utf16le_to_utf8_lossy(bytes[0u64..mut_end])).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 5. `WaveMscoreeCoreHost` (`win32-mscoree-core`, slot `0x82`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_ro_reopen_with_wave(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_t3_dotnet_aux.DotnetAuxState,
+    scope_va: u64,
+    data_va: u64,
+    size: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ah = sh.share()
+    provide { WaveDotnetAuxHost(move ah) } {
+        win32_t3_dotnet_aux.rometadata_reopen_scope_with_host(mut st, scope_va, data_va, size, flags)
+    }
+}
+
+priv fn wdn_ee_record_sn_unavail(
+    mut st: win32_mscoree_core.MscoreeCoreState,
+    hr: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { win32_mscoree_core.MscoreeCoreHost.Unavailable } {
+        win32_mscoree_core.record_strong_name_error(mut st, hr)
+    }
+}
+
+priv layer WaveMscoreeCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mscoree_core.MscoreeCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wdn_probe(addr, len, write) }
+    fn raise_access_violation(_export_name: str, _export_va: u64, is_write: bool, bad_addr: u64) {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RAISE_EXCEPTION)
+        req.a0 = WDN_STATUS_ACCESS_VIOLATION
+        req.a1 = 0u64
+        req.nargs = 2u32
+        req.a2 = if is_write { 1u64 } else { 0u64 }
+        req.a3 = bad_addr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = port_wave_abi.host_call(mut req, mut rep)
+    }
+
+    fn current_process_id() -> u32 {
+        match wdn_pid_tid() { .Some((pid, _)) => pid, .None => 0u32 }
+    }
+    fn current_thread_id() -> Option<u64> { wdn_pid_tid().map { move t => t.1 } }
+    fn get_thread_locale() -> u32 {
+        let empty: [u64; 0] = []
+        wdn_u32_lo(wdn_export_r0(sh, WDN_BAND_MSCOREE_CORE, "kernel32.dll", "GetThreadLocale", empty) ?? 0x0409u64)
+    }
+    fn process_code_heap() -> u64 {
+        let a: [u64; 3] = [0u64, 0u64, 0u64]
+        wdn_fwd_r0(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 1u64, a) ?? 0u64
+    }
+    fn process_heap_alloc(bytes: u64) -> Option<u64> { wdn_heap_alloc(0u64, 0u32, bytes) }
+    fn process_heap_free(ptr: u64) -> bool {
+        if ptr == 0u64 { true } else { wdn_heap_free(0u64, 0u32, ptr) ?? false }
+    }
+    fn query_perf_clock() -> Option<win32_mscoree_core.PerfClock> {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+        .Some(win32_mscoree_core.PerfClock {
+            counter: rep.r0.cast_signed()
+            frequency: rep.r1.cast_signed()
+        })
+    }
+
+    fn valid_callback(va: u64) -> bool { wdn_is_callable(va) }
+    fn callback_generation(_va: u64) -> win32_mscoree_core.HostCallbackGenResult { .Unavailable }
+    fn valid_code_va(va: u64) -> bool {
+        if va == 0u64 { return false }
+        let a: [u64; 1] = [va]
+        if (wdn_fwd_r0(port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE, 0u64, a) ?? 0u64) != 0u64 {
+            return true
+        }
+        wdn_is_callable(va)
+    }
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wdn_call_guest(sh, WDN_BAND_MSCOREE_CORE, target, a)
+    }
+
+    fn sha1(data: [u8]) -> Option<[u8; 20]> { wdn_sha1(data) }
+    fn sha256(data: [u8]) -> Option<[u8; 32]> { wdn_sha256(data) }
+
+    fn open_file_read(win_path: str) -> win32_mscoree_core.HostFileResult {
+        match wdn_file_open(win_path, WDN_GENERIC_READ, WDN_FILE_SHARE_RW_DEL, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL) {
+            .Ok(h) => .Ok(h)
+            .Err(e) => if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .ErrWin32(e) }
+        }
+    }
+    fn read_file(handle: u64, dst_va: u64, size: u32) -> win32_mscoree_core.HostReadResult {
+        match wdn_file_read_va(handle, dst_va, size) {
+            .Ok(n) => .Ok(n)
+            .Err(e) => if e == win32_abi_core.ERROR_NOT_SUPPORTED { .Unavailable } else { .ErrWin32(e) }
+        }
+    }
+    fn close_file(handle: u64) { wdn_file_close(handle) }
+    fn read_local_file_bytes(
+        win_path: str,
+        max_bytes: u64,
+        require_disk_type: bool,
+    ) -> win32_mscoree_core.HostBytesResult {
+        match wdn_file_read_all(win_path, max_bytes, require_disk_type) {
+            .Ok(b) => .Ok(move b)
+            .Err(e) => {
+                if e == win32_abi_core.ERROR_NOT_ENOUGH_MEMORY { return .ErrHr(WDN_E_OUTOFMEMORY) }
+                if e == win32_abi_core.ERROR_NOT_SUPPORTED { return .Unavailable }
+                .ErrWin32(e)
+            }
+        }
+    }
+    fn translate_win_path(win_path: str) -> Option<str> { wdn_vfs_resolve(win_path) }
+    fn get_local_app_data() -> win32_mscoree_core.HostStrHrResult {
+        match wdn_local_app_data() {
+            .Ok(s) => .Ok(move s)
+            .Err(hr) => if hr == WDN_E_NOTIMPL { .Unavailable } else { .Err(hr) }
+        }
+    }
+
+    fn create_image_reservation(bytes: [u8]) -> win32_mscoree_core.HostReservationResult {
+        let sz = bytes.len()
+        if sz == 0u64 { return .ErrWin32(win32_abi_core.ERROR_INVALID_PARAMETER) }
+        let a: [u64; 4] = [0u64, sz, WDN_MEM_COMMIT_RESERVE, WDN_PAGE_READWRITE]
+        let .Some(base) = wdn_fwd_r0(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, a) else {
+            return .Unavailable
+        }
+        if base == 0u64 { return .ErrWin32(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+        port_guest_mem.GuestMemSys.write_from(base, bytes, sz)
+        let _ = wdn_shared_reg(WDN_KIND_IMG_RES, base, base, sz)
+        .Ok { base, cookie: base }
+    }
+    fn verify_image_reservation(cookie: u64, base: u64, size: u64) -> bool {
+        if cookie == 0u64 { return false }
+        if wdn_shared_lookup(WDN_KIND_IMG_RES, cookie) is .Some((b, sz)) {
+            b == base && sz == size
+        } else {
+            false
+        }
+    }
+    fn release_image_reservation(cookie: u64) -> u32 {
+        let .Some((base, _)) = wdn_shared_remove(WDN_KIND_IMG_RES, cookie) else {
+            return win32_abi_core.ERROR_INVALID_HANDLE
+        }
+        let a: [u64; 3] = [base, 0u64, WDN_MEM_RELEASE]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_VM_FREE, 0u64, a)
+        0u32
+    }
+
+    fn reg_get_sz(root: u64, subkey: str, value_name: str) -> win32_mscoree_core.HostRegStrResult {
+        match wdn_reg_get_value(root, subkey, value_name, WDN_RRF_RT_REG_SZ) {
+            .Ok(b) => .Ok(wdn_utf16_bytes_to_str(b.view_of()))
+            .Err(e) => {
+                if e == win32_abi_core.ERROR_NOT_SUPPORTED { return .Unavailable }
+                if e == win32_abi_core.ERROR_FILE_NOT_FOUND || e == win32_abi_core.ERROR_PATH_NOT_FOUND {
+                    return .NotFound(e)
+                }
+                .ErrWin32(e)
+            }
+        }
+    }
+    fn reg_get_dword(root: u64, subkey: str, value_name: str) -> win32_mscoree_core.HostRegDwordResult {
+        match wdn_reg_get_value(root, subkey, value_name, WDN_RRF_RT_REG_DWORD) {
+            .Ok(b) => {
+                if b.len() < 4u64 { return .ErrWin32(win32_abi_core.ERROR_INVALID_PARAMETER) }
+                .Ok(std.bytes.load_u32_le(b.view_of(), 0u64))
+            }
+            .Err(e) => {
+                if e == win32_abi_core.ERROR_NOT_SUPPORTED { return .Unavailable }
+                if e == win32_abi_core.ERROR_FILE_NOT_FOUND || e == win32_abi_core.ERROR_PATH_NOT_FOUND {
+                    return .NotFound
+                }
+                .ErrWin32(e)
+            }
+        }
+    }
+    fn apply_com_registration(
+        _owner: win32_mscoree_core.RegOwner,
+        _keys: Vec<win32_mscoree_core.RegKeyEntry>,
+        _category: win32_mscoree_core.RegKeyEntry,
+        _remove: bool,
+    ) -> win32_mscoree_core.HostHrResult { .Unavailable }
+
+    fn system_message(code: u32) -> Option<str> { wdn_format_system_message(code) }
+    fn set_com_error_info(
+        description: str,
+        help_file: str,
+        help_context: u32,
+    ) -> win32_mscoree_core.HostHrResult {
+        let empty: [u64; 0] = []
+        let .Some((hr, cei)) = wdn_export_hr_ptr(sh, WDN_BAND_MSCOREE_CORE, "oleaut32.dll", "CreateErrorInfo", empty) else {
+            return .Unavailable
+        }
+        if hr < 0i32 || cei == 0u64 { return .Hr(if hr < 0i32 { hr } else { WDN_E_FAIL }) }
+        defer wdn_ee_com_release(sh, WDN_BAND_MSCOREE_CORE, cei)
+        let .Some(sc) = wdn_alloc_scratch(8192u64) else { return .Hr(WDN_E_OUTOFMEMORY) }
+        defer wdn_free_scratch(sc)
+        if !description.is_empty() && wdn_stage_utf16z(sc.0, 4096u64, description).is_some() {
+            let da: [u64; 1] = [sc.0]
+            let _ = wdn_call_com_slot(sh, WDN_BAND_MSCOREE_CORE, cei, 5u32, da)
+        }
+        if !help_file.is_empty() && wdn_stage_utf16z(sc.0 + 4096u64, 4000u64, help_file).is_some() {
+            let ha: [u64; 1] = [sc.0 + 4096u64]
+            let _ = wdn_call_com_slot(sh, WDN_BAND_MSCOREE_CORE, cei, 6u32, ha)
+        }
+        if help_context != 0u32 {
+            let ca: [u64; 1] = [help_context.to_u64()]
+            let _ = wdn_call_com_slot(sh, WDN_BAND_MSCOREE_CORE, cei, 7u32, ca)
+        }
+        // IID_IErrorInfo = {1CF2B120-547D-101B-8E65-08002B2BD119}
+        let iid: [u8; 16] = [
+            0x20u8, 0xB1u8, 0xF2u8, 0x1Cu8, 0x7Du8, 0x54u8, 0x1Bu8, 0x10u8,
+            0x8Eu8, 0x65u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Bu8, 0xD1u8, 0x19u8,
+        ]
+        let iid_va = sc.0 + 8128u64
+        let out_va = sc.0 + 8144u64
+        wdn_stage_guid(iid_va, iid)
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let qa: [u64; 2] = [iid_va, out_va]
+        let .Some(qr) = wdn_call_com_slot(sh, WDN_BAND_MSCOREE_CORE, cei, 0u32, qa) else {
+            return .Unavailable
+        }
+        let ei = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        if wdn_i32_lo(qr) < 0i32 || ei == 0u64 { return .Hr(wdn_i32_lo(qr)) }
+        defer wdn_ee_com_release(sh, WDN_BAND_MSCOREE_CORE, ei)
+        let sa: [u64; 2] = [0u64, ei]
+        match wdn_export_hr(sh, WDN_BAND_MSCOREE_CORE, "oleaut32.dll", "SetErrorInfo", sa) {
+            .Some(shr) => .Hr(shr)
+            .None => .Unavailable
+        }
+    }
+
+    fn lookup_mscorwks_name(name: str) -> Option<u64> { wdn_resolve_export("mscorwks.dll", name) }
+    fn lookup_mscorwks_ordinal(ord: u16) -> Option<u64> { wdn_resolve_export_ord("mscorwks.dll", ord) }
+    fn lookup_runtime_proc(name: str) -> Option<u64> {
+        if wdn_resolve_export("mscorwks.dll", name) is .Some(va) { return .Some(va) }
+        if wdn_resolve_export("mscoree.dll", name) is .Some(va) {
+            if !wdn_va_is_held(sh, WDN_BAND_MSCOREE_CORE, va) { return .Some(va) }
+        }
+        .None
+    }
+    fn load_library_shim(
+        library: str,
+        has_version: bool,
+        version: str,
+        reserved: u64,
+    ) -> win32_mscoree_core.HostU64HrResult {
+        let .Some(sc) = wdn_alloc_scratch(8192u64) else { return .Err(WDN_E_OUTOFMEMORY) }
+        defer wdn_free_scratch(sc)
+        if wdn_stage_utf16z(sc.0, 4096u64, library).is_none() { return .Err(WDN_E_INVALIDARG) }
+        let ver_va = if has_version {
+            if wdn_stage_utf16z(sc.0 + 4096u64, 4096u64, version).is_none() { return .Err(WDN_E_INVALIDARG) }
+            sc.0 + 4096u64
+        } else {
+            0u64
+        }
+        let a: [u64; 3] = [sc.0, ver_va, reserved]
+        match wdn_export_hr_ptr(sh, WDN_BAND_MSCOREE_CORE, "mscoree.dll", "LoadLibraryShim", a) {
+            .Some((hr, ptr)) => if hr >= 0i32 { .Ok(ptr) } else { .Err(hr) }
+            .None => .Unavailable
+        }
+    }
+    fn load_framework_library(
+        _library: str,
+        _has_version: bool,
+        _version: str,
+    ) -> win32_mscoree_core.HostU64HrResult { .Unavailable }
+    fn load_library(name: str) -> Option<u64> { wdn_load_library_w(name) }
+    fn get_guest_pe_proc_address(hmod: u64, name: str) -> Option<u64> { wdn_get_proc_address(hmod, name) }
+    fn free_library(hmod: u64) { wdn_free_library(hmod) }
+    fn acquire_verified_module(_hmod: u64) -> win32_mscoree_core.HostModuleResult { .Unavailable }
+
+    fn open_metadata_scope_from_bytes(
+        bytes: [u8],
+        path: str,
+        iid: [u8; 16],
+    ) -> win32_mscoree_core.HostU64HrResult {
+        match wdn_ro_open_scope(sh, bytes, path, iid) {
+            .Some(.Ok(ptr)) => .Ok(ptr)
+            .Some(.Err(hr)) => .Err(hr)
+            .None => .Unavailable
+        }
+    }
+    fn reopen_metadata_scope(
+        scope_va: u64,
+        data_va: u64,
+        size: u32,
+        flags: u32,
+    ) -> win32_mscoree_core.HostHrResult {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_dotnet_aux.DotnetAuxState>>(SLOT_T3_DOTNET_AUX, 0u64) {
+                .Claimed { lease, value } => {
+                    let res: win32_mscoree_core.HostHrResult = if value.is_empty() {
+                        .Hr(WDN_E_INVALIDARG)
+                    } else {
+                        .Hr(wdn_ro_reopen_with_wave(sh, mut value[0], scope_va, data_va, size, flags))
+                    }
+                    tbl.release<Vec<win32_t3_dotnet_aux.DotnetAuxState>>(SLOT_T3_DOTNET_AUX, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+    }
+    fn meta_data_get_dispenser(
+        clsid: [u8; 16],
+        iid: [u8; 16],
+    ) -> win32_mscoree_core.HostU64HrResult {
+        match wdn_ro_get_dispenser(sh, clsid, iid) {
+            .Some(.Ok(ptr)) => .Ok(ptr)
+            .Some(.Err(hr)) => .Err(hr)
+            .None => .Unavailable
+        }
+    }
+    fn get_latest_runtime_version() -> win32_mscoree_core.HostStrHrResult { .Unavailable }
+    fn set_strong_name_error(hr: i32) {
+        let tid = port_guest_mem.GuestMemSys.thr_self_id()
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_mscoree_clr.MscoreeClrState.new()) }
+                    // Write directly to avoid ping-pong with `MscoreeClrHost.record_strong_name_error`.
+                    value[0].last_sn_error.insert(tid, hr)
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+    fn cert_free_certificate_chain(chain_va: u64) {
+        if chain_va == 0u64 { return }
+        let a: [u64; 1] = [chain_va]
+        let _ = wdn_export_r0(sh, WDN_BAND_MSCOREE_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
+    }
+    fn fixups_detach(image_base: u64) {
+        if image_base == 0u64 { return }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_mscoree_clr.detach_vtable_fixups(mut value[0], image_base)
+                    }
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+
+    fn embedded_runtime_dir() -> Option<str> { .None }
+    fn embedded_runtime_version() -> Option<str> { .None }
+    fn mono_jit_init(_domain_name: str) -> bool { false }
+    fn execute_managed_entry(_entry_name: str) -> win32_mscoree_core.HostHrResult { .Unavailable }
+    fn execute_managed_method(
+        _asm: str,
+        _ty: str,
+        _method: str,
+        _arg: str,
+    ) -> win32_mscoree_core.HostU64HrResult { .Unavailable }
+    fn clr_create_domain(name: str) -> Option<u32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_mscoree_clr.MscoreeClrState.new()) }
+                    let res = win32_mscoree_clr.vm_create_domain(mut value[0], name).map { move p => p.1 }
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn clr_unload_domain(domain_id: u32) -> win32_mscoree_core.HostHrResult {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    let res: win32_mscoree_core.HostHrResult = if value.is_empty() {
+                        .Hr(WDN_E_INVALIDARG)
+                    } else if win32_mscoree_clr.vm_unload_domain(mut value[0], domain_id) {
+                        .Hr(win32_abi_core.S_OK)
+                    } else {
+                        .Hr(WDN_E_INVALIDARG)
+                    }
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .Unavailable
+            }
+        }
+    }
+    fn clr_domain_ids() -> Option<Vec<u32>> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    let ids: Vec<u32> = []
+                    if !value.is_empty() {
+                        if value[0].vm is .Some(vm) {
+                            for k in vm.domains_by_id.keys_view() { ids.push(k) }
+                        }
+                    }
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                    .Some(move ids)
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn clr_vm_counters() -> Option<win32_mscoree_core.ClrVmCounters> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+                .Claimed { lease, value } => {
+                    let c = if !value.is_empty() && value[0].vm is .Some(vm) {
+                        win32_mscoree_core.ClrVmCounters {
+                            assemblies_loaded: vm.assemblies.len().to_u32()
+                            domains_count: vm.domains.len().to_u32()
+                        }
+                    } else {
+                        win32_mscoree_core.ClrVmCounters {}
+                    }
+                    tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                    .Some(c)
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `WaveMscoreeClrHost` (`win32-mscoree-clr`, slot `0x83`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveMscoreeClrHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mscoree_clr.MscoreeClrHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wdn_probe(addr, len, write) }
+    fn is_private_rw_writable(addr: u64, len: u64) -> bool {
+        if len == 0u64 { return true }
+        if addr <= 0xFFFFu64 || addr >= WDN_SYNTH_MIN || len > WDN_SYNTH_MIN - addr { return false }
+        let end = addr + len
+        let cur = addr
+        while cur < end {
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION)
+            req.a0 = cur
+            let rep = port_wave_abi.WaveHostRep.zero()
+            if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return false }
+            let base = rep.r0
+            let rsz = rep.r1
+            let state = wdn_u32_lo(rep.r2)
+            let prot = wdn_u32_lo(rep.r2 >> 32u32)
+            let mtype = wdn_u32_lo(rep.r3 >> 32u32)
+            if rsz == 0u64 || state != WDN_MEM_COMMIT || mtype != WDN_MEM_PRIVATE { return false }
+            if prot != 0x04u32 && prot != 0x40u32 { return false }
+            let .Ok(rend) = try std.u64.checked_add(base, rsz) else { return false }
+            if rend <= cur { return false }
+            cur = rend
+        }
+        true
+    }
+    fn valid_callback(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wdn_call_guest(sh, WDN_BAND_MSCOREE_CLR, fn_va, a)
+    }
+
+    fn module_image_size(base: u64) -> Option<u64> {
+        let .Some((b, sz, _)) = wdn_mod_by_addr(base) else { return .None }
+        if b == base { .Some(sz) } else { .None }
+    }
+    fn is_builtin_module(base: u64) -> bool {
+        if wdn_mod_by_addr(base) is .Some((b, _, bi)) { b == base && bi } else { false }
+    }
+    fn load_library_exact(win_path: str) -> win32_mscoree_clr.HostU64 {
+        let .Some(sc) = wdn_alloc_scratch(8192u64) else {
+            return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        }
+        defer wdn_free_scratch(sc)
+        if wdn_stage_utf16z(sc.0, 8192u64, win_path).is_none() {
+            return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+        }
+        let a: [u64; 3] = [sc.0, 0u64, 0u64]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wdn_fwd(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(win32_abi_core.ERROR_MOD_NOT_FOUND)
+        }
+        if rep.r0 != 0u64 {
+            .Ok(rep.r0)
+        } else {
+            .Err(if rep.win32_err != 0u32 { rep.win32_err } else { win32_abi_core.ERROR_MOD_NOT_FOUND })
+        }
+    }
+    fn lookup_export(dll: str, name: str) -> Option<u64> { wdn_resolve_export(dll, name) }
+    fn load_and_get_proc(dll: str, name: str) -> Option<u64> {
+        if wdn_resolve_export(dll, name) is .Some(va) { return .Some(va) }
+        let .Some(h) = wdn_load_library_w(dll) else { return .None }
+        wdn_get_proc_address(h, name)
+    }
+
+    fn windows_directory() -> Option<str> { wdn_special_dir_w(0u64) }
+    fn embedded_runtime_version() -> str { win32_mscoree_clr.DEFAULT_RUNTIME_VERSION }
+    fn embedded_runtime_dir() -> str { win32_mscoree_clr.DEFAULT_RUNTIME_DIR }
+    fn win_path_is_file(win_path: str) -> bool {
+        if wdn_file_attrs(win_path) is .Some(a) {
+            a != std.u32.MAX && (a & WDN_FILE_ATTR_DIR) == 0u32
+        } else {
+            false
+        }
+    }
+    fn read_win_file(win_path: str, max_bytes: u64) -> win32_mscoree_clr.HostBytes {
+        wdn_read_win_file_clr(win_path, max_bytes)
+    }
+    fn write_win_file_existing(win_path: str, data: [u8]) -> win32_mscoree_clr.HostUnit {
+        let h = match wdn_file_open(
+            win_path, WDN_GENERIC_WRITE, WDN_FILE_SHARE_READ, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL,
+        ) {
+            .Ok(v) => v
+            .Err(e) => return .Err(if e == win32_abi_core.ERROR_NOT_SUPPORTED { WDN_E_NOTIMPL } else { wdn_hr_nz(e, WDN_E_FAIL) })
+        }
+        defer wdn_file_close(h)
+        if !data.is_empty() {
+            let cap: u64 = 65536u64
+            let .Some(sc) = wdn_alloc_scratch(std.num.min(data.len(), cap)) else {
+                return .Err(WDN_E_OUTOFMEMORY)
+            }
+            defer wdn_free_scratch(sc)
+            let done: u64 = 0u64
+            while done < data.len() {
+                let step = std.num.min(data.len() - done, cap)
+                port_guest_mem.GuestMemSys.write_from(sc.0, data[done..(done + step)], step)
+                let put = match wdn_file_write_va(h, sc.0, step.to_u32()) {
+                    .Ok(n) => n.to_u64()
+                    .Err(e) => return .Err(wdn_hr_nz(e, WDN_E_FAIL))
+                }
+                if put == 0u64 { return .Err(WDN_E_FAIL) }
+                done += put
+            }
+        }
+        let ea: [u64; 1] = [h]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 10u64, ea)
+        .Ok
+    }
+    fn file_handle_type(handle: u64) -> win32_mscoree_clr.HostU32 {
+        match wdn_file_type(handle) { .Ok(v) => .Ok(v), .Err(e) => .Err(e) }
+    }
+    fn file_handle_size(handle: u64) -> win32_mscoree_clr.HostU64 {
+        match wdn_file_size(handle) { .Ok(v) => .Ok(v), .Err(e) => .Err(e) }
+    }
+    fn file_handle_read_at(handle: u64, offset: u64, len: u64) -> win32_mscoree_clr.HostWinBytes {
+        match wdn_file_read_at_vec(handle, offset, len) { .Ok(v) => .Ok(move v), .Err(e) => .Err(e) }
+    }
+    fn decode_acp(bytes: [u8]) -> Option<Vec<u16>> { wdn_decode_acp(bytes) }
+
+    fn clr_create_instance(class_guid: [u8], iid_guid: [u8], out_va: u64) -> i32 {
+        if class_guid.len() != 16u64 || iid_guid.len() != 16u64 { return WDN_E_INVALIDARG }
+        let .Some(sc) = wdn_alloc_scratch(64u64) else { return WDN_E_OUTOFMEMORY }
+        defer wdn_free_scratch(sc)
+        port_guest_mem.GuestMemSys.write_from(sc.0, class_guid, 16u64)
+        port_guest_mem.GuestMemSys.write_from(sc.0 + 16u64, iid_guid, 16u64)
+        let a: [u64; 3] = [sc.0, sc.0 + 16u64, out_va]
+        wdn_export_hr(sh, WDN_BAND_MSCOREE_CLR, "mscoree.dll", "CLRCreateInstance", a) ?? WDN_E_NOTIMPL
+    }
+    fn get_cor_runtime_host() -> Option<u64> { wdn_mscoree_host_instance(sh, false) }
+    fn get_clr_runtime_host() -> Option<u64> { wdn_mscoree_host_instance(sh, true) }
+    fn mscoree_bind() -> i32 {
+        let a: [u64; 1] = [0u64]
+        wdn_export_hr(sh, WDN_BAND_MSCOREE_CLR, "mscoree.dll", "CoInitializeEE", a)
+            ?? win32_mscoree_clr.CLR_E_SHIM_RUNTIME
+    }
+    fn is_runtime_started() -> bool { wdn_mscoree_runtime_started(sh) }
+    fn get_startup_flags() -> Option<u32> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() {
+                        .None
+                    } else {
+                        .Some(win32_mscoree_core.get_default_startup_flags(value[0]))
+                    }
+                    tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn set_startup_flags(flags: u32) {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_mscoree_core.MscoreeCoreState.new()) is .Ok(fresh) {
+                            value.push(move fresh)
+                        } else {
+                            ready = false
+                        }
+                    }
+                    if ready { win32_mscoree_core.set_default_startup_flags(mut value[0], flags) }
+                    tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+    fn get_host_config_file() -> Option<str> { .None }
+    fn cor_dll_main(_hinst: u64, _reason: u32, _reserved: u64) -> i32 { win32_mscoree_clr.WIN32_FALSE }
+    fn record_strong_name_error(hr: i32) {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_mscoree_core.MscoreeCoreState.new()) is .Ok(fresh) {
+                            value.push(move fresh)
+                        } else {
+                            ready = false
+                        }
+                    }
+                    if ready {
+                        // Wrap in `.Unavailable` to prevent ping-pong back into `0x83`.
+                        wdn_ee_record_sn_unavail(mut value[0], hr)
+                    }
+                    tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+    fn alloc_strong_name_buffer(data: [u8]) -> Option<u64> {
+        let .Some(sc) = wdn_alloc_scratch(32u64) else { return .None }
+        defer wdn_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let ready = true
+                    if value.is_empty() {
+                        if (try win32_mscoree_core.MscoreeCoreState.new()) is .Ok(fresh) {
+                            value.push(move fresh)
+                        } else {
+                            ready = false
+                        }
+                    }
+                    let res = if ready && win32_mscoree_core.strong_name_publish_buffer(mut value[0], sc.0, sc.0 + 8u64, data).is_ok() {
+                        .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+                    } else {
+                        .None
+                    }
+                    tbl.release<Vec<win32_mscoree_core.MscoreeCoreState>>(SLOT_MSCOREE_CORE, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn read_config_stream_bytes(stream_va: u64) -> win32_mscoree_clr.HostBytes {
+        if stream_va == 0u64 { return .Err(WDN_E_INVALIDARG) }
+        let .Some(sc) = wdn_alloc_scratch(4112u64) else { return .Err(WDN_E_OUTOFMEMORY) }
+        defer wdn_free_scratch(sc)
+        let pcb_va = sc.0 + 4096u64
+        let out = std.bytes.Bytes.new()
+        let chunk: [u8; 4096] = [0u8; 4096]
+        let max_len: u64 = 16u64 * 1024u64 * 1024u64
+        loop {
+            port_guest_mem.GuestMemSys.wr_u32(pcb_va, 0u32)
+            let a: [u64; 3] = [sc.0, 4096u64, pcb_va]
+            let .Some(r0) = wdn_call_com_slot(sh, WDN_BAND_MSCOREE_CLR, stream_va, 3u32, a) else {
+                return .Err(WDN_E_NOTIMPL)
+            }
+            let hr = wdn_i32_lo(r0)
+            if hr < 0i32 { return .Err(hr) }
+            let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(pcb_va).to_u64(), 4096u64)
+            if got == 0u64 { break }
+            if out.len() + got > max_len { return .Err(WDN_E_OUTOFMEMORY) }
+            port_guest_mem.GuestMemSys.read_into(sc.0, mut chunk, got)
+            out.push_bytes(chunk[0u64..got])
+            if got < 4096u64 || hr == win32_abi_core.S_FALSE { break }
+        }
+        .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    fn read_config_file_bytes(win_path: str) -> win32_mscoree_clr.HostBytes {
+        wdn_read_win_file_clr(win_path, 16u64 * 1024u64 * 1024u64)
+    }
+
+    fn hash_bytes(alg: win32_mscoree_clr.DigestAlg, data: [u8]) -> win32_mscoree_clr.HostBytes {
+        let .Some((code, dlen)) = wdn_alg_code(alg) else { return .Err(WDN_E_NOTIMPL) }
+        match wdn_hash_oneshot(code, dlen, data) {
+            .Some(v) => .Ok(move v)
+            .None => .Err(WDN_E_NOTIMPL)
+        }
+    }
+    fn hash_begin(alg: win32_mscoree_clr.DigestAlg) -> win32_mscoree_clr.HostHrU64 {
+        let .Some((code, dlen)) = wdn_alg_code(alg) else { return .Err(WDN_E_NOTIMPL) }
+        let a: [u64; 2] = [code, 0u64]
+        let .Some(h) = wdn_fwd_r0(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP, 1u64, a) else {
+            return .Err(WDN_E_NOTIMPL)
+        }
+        if h == 0u64 { return .Err(WDN_E_FAIL) }
+        let _ = wdn_shared_reg(WDN_KIND_HASH_DLEN, h, dlen, 0u64)
+        .Ok(h)
+    }
+    fn hash_update(handle: u64, data: [u8]) -> win32_mscoree_clr.HostUnit {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP)
+        req.subop = 2u64
+        req.a0 = handle
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        if port_wave_abi.host_call_bufs(mut req, mut rep, data, mut empty) == port_wave_abi.WAVE_HOST_OK {
+            .Ok
+        } else {
+            .Err(WDN_E_FAIL)
+        }
+    }
+    fn hash_finish(handle: u64) -> win32_mscoree_clr.HostBytes {
+        let dlen = match wdn_shared_remove(WDN_KIND_HASH_DLEN, handle) {
+            .Some((n, _)) => n
+            .None => return .Err(WDN_E_INVALIDARG)
+        }
+        let out = Vec.zeroed_u8(dlen)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP)
+        req.subop = 3u64
+        req.a0 = handle
+        req.a1 = dlen
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        let da: [u64; 1] = [handle]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP, 5u64, da)
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == dlen {
+            .Ok(move out)
+        } else {
+            .Err(WDN_E_FAIL)
+        }
+    }
+    fn hash_abort(handle: u64) {
+        let _ = wdn_shared_remove(WDN_KIND_HASH_DLEN, handle)
+        let da: [u64; 1] = [handle]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_BCRYPT_HASH_OP, 5u64, da)
+    }
+    fn rsa_verify_pkcs1(
+        pub_der: [u8],
+        key_bits: u32,
+        alg: win32_mscoree_clr.DigestAlg,
+        digest: [u8],
+        sig_be: [u8],
+    ) -> win32_mscoree_clr.HostVerify {
+        wdn_rsa_verify_pkcs1(pub_der, key_bits, alg, digest, sig_be)
+    }
+    fn rsa_generate_capi_private(_bits: u32) -> win32_mscoree_clr.HostBytes {
+        .Err(win32_mscoree_clr.CORSEC_E_CRYPTO)
+    }
+    fn rsa_sign_pkcs1(
+        _priv_capi_blob: [u8],
+        _alg: win32_mscoree_clr.DigestAlg,
+        _digest: [u8],
+    ) -> win32_mscoree_clr.HostBytes { .Err(win32_mscoree_clr.CORSEC_E_CRYPTO) }
+
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64> { wdn_bstr_alloc_units(units) }
+
+    fn tick_count64() -> u64 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_MONO_NS)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            rep.r0 / 1_000_000u64
+        } else {
+            0u64
+        }
+    }
+    fn processor_count() -> u32 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SYS_INFO)
+        req.subop = 6u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 > 0u64 {
+            wdn_u32_lo(rep.r0)
+        } else {
+            1u32
+        }
+    }
+    fn cwd() -> str { wdn_cwd() ?? r"C:\" }
+    fn machine_name() -> str {
+        let empty: [u8; 0] = []
+        if wdn_call_buf_out(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64, 0u64, empty, 256u64) is .Ok((bytes, _)) {
+            if (try std.text.from_utf8(bytes)) is .Ok(s) {
+                if !s.is_empty() { return move s }
+            }
+        }
+        win32_rt_base.AppIdentity.default_identity().computer_name
+    }
+    fn get_env(key: str) -> Option<str> { wdn_env_get(key) }
+    fn set_env(key: str, value: Option<str>) {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_ENV_SET)
+        req.subop = 2u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        match value {
+            .Some(v) => {
+                let b = std.bytes.Bytes.with_capacity(key.len() + 1u64 + v.len())
+                b.push_str(key)
+                b.push_byte(0u8)
+                b.push_str(v)
+                let pv = std.bytes.Bytes.into_vec(move b)
+                let _ = port_wave_abi.host_call_bufs(mut req, mut rep, pv.view_of(), mut empty)
+            }
+            .None => {
+                req.flags = 1u16
+                let pv = std.bytes.of_str(key)
+                let _ = port_wave_abi.host_call_bufs(mut req, mut rep, pv.view_of(), mut empty)
+            }
+        }
+    }
+    fn env_vars() -> Vec<win32_mscoree_clr.EnvPair> {
+        let out: Vec<win32_mscoree_clr.EnvPair> = []
+        let empty: [u8; 0] = []
+        let .Ok((bytes, _)) = wdn_call_buf_out(port_wave_abi.WAVE_OP_ENV_GET, 7u64, 0u64, empty, 4096u64) else {
+            return move out
+        }
+        let .Ok(all) = try std.text.from_utf8(bytes) else { return move out }
+        for entry in all.split("\0") {
+            if entry.is_empty() { continue }
+            if (try entry.find("=")) is .Ok(eq) {
+                if eq > 0u64 {
+                    out.push(win32_mscoree_clr.EnvPair {
+                        key: entry[0u64..eq].clone()
+                        value: entry[(eq + 1u64)..entry.len()].clone()
+                    })
+                }
+            }
+        }
+        move out
+    }
+    fn expand_env(raw: str) -> str {
+        let in_b = std.bytes.of_str(raw)
+        if wdn_call_buf_out(port_wave_abi.WAVE_OP_ENV_EXPAND, 2u64, 0u64, in_b.view_of(), raw.len() + 256u64) is .Ok((bytes, _)) {
+            if (try std.text.from_utf8(bytes)) is .Ok(s) { return move s }
+        }
+        raw.clone()
+    }
+    fn on_env_exit(code: i32) {
+        let a: [u64; 1] = [wdn_i32_u64(code)]
+        let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_PROCESS_OP, 1u64, a)
+    }
+    fn console_write(msg: str) {
+        if msg.is_empty() { return }
+        let ga: [u64; 1] = [WDN_STD_OUTPUT_HANDLE]
+        if wdn_fwd_r0(port_wave_abi.WAVE_OP_CONSOLE_STDIO, 0u64, ga) is .Some(h) {
+            if h != 0u64 && h != win32_abi_core.INVALID_HANDLE_VALUE {
+                let raw = win32_rt_base.utf8_to_utf16le(msg)
+                let cch = raw.len() >> 1u32
+                if wdn_alloc_scratch(raw.len() + 16u64) is .Some(sc) {
+                    port_guest_mem.GuestMemSys.write_from(sc.0, raw.view_of(), raw.len())
+                    let wa: [u64; 5] = [h, sc.0, cch, sc.0 + raw.len(), 0u64]
+                    let ok = (wdn_fwd_r0(port_wave_abi.WAVE_OP_CONSOLE_STDIO, 4u64, wa) ?? 0u64) != 0u64
+                    wdn_free_scratch(sc)
+                    if ok { return }
+                }
+            }
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DEBUG_OUTPUT)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let raw = std.bytes.of_str(msg)
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
+    fn marshal_alloc(size: u64) -> Option<u64> {
+        let a: [u64; 2] = [0u64, size]
+        wdn_fwd_r0(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, a)
+    }
+    fn marshal_realloc(ptr: u64, size: u64) -> Option<u64> {
+        let a: [u64; 3] = [ptr, size, 2u64]
+        wdn_fwd_r0(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 1u64, a)
+    }
+    fn marshal_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        let a: [u64; 1] = [ptr]
+        if wdn_fwd_r0(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE, 0u64, a) is .Some(rem) {
+            rem == 0u64
+        } else {
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `WaveDotnetAuxHost` (`win32-t3-dotnet-aux`, slot `0xA0`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveDotnetAuxHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_dotnet_aux.DotnetAuxHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wdn_probe(addr, len, write) }
+    fn unix_timestamp_secs() -> u32 {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CLOCK_UTC_FILETIME)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return 0u32 }
+        if rep.r0 <= WDN_EPOCH_DIFF_100NS { return 0u32 }
+        wdn_u32_lo((rep.r0 - WDN_EPOCH_DIFF_100NS) / 10_000_000u64)
+    }
+    fn random_guid_bytes() -> Option<[u8; 16]> {
+        if wdn_alloc_scratch(32u64) is .Some(sc) {
+            let a: [u64; 1] = [sc.0]
+            let r = wdn_fwd_r0(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 5u64, a)
+            if r is .Some(r0) && wdn_i32_lo(r0) >= 0i32 {
+                let out: [u8; 16] = [0u8; 16]
+                port_guest_mem.GuestMemSys.read_into(sc.0, mut out, 16u64)
+                wdn_free_scratch(sc)
+                return .Some(out)
+            }
+            wdn_free_scratch(sc)
+        }
+        let .Some(v) = wdn_random_bytes(16u64) else { return .None }
+        let out: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { out[i] = v[i] }
+        out[7] = (out[7] & 0x0Fu8) | 0x40u8
+        out[8] = (out[8] & 0x3Fu8) | 0x80u8
+        .Some(out)
+    }
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]> { wdn_sha1(data) }
+
+    fn translate_win_path(win_path: str) -> Option<str> { wdn_vfs_resolve(win_path) }
+    fn read_local_image(win_path: str, max_bytes: u64) -> win32_t3_dotnet_aux.HostBytesResult {
+        match wdn_file_read_all(win_path, max_bytes, false) {
+            .Ok(b) => .Ok(move b)
+            .Err(e) => {
+                if e == win32_abi_core.ERROR_NOT_ENOUGH_MEMORY { return .ErrHr(WDN_E_OUTOFMEMORY) }
+                if e == win32_abi_core.ERROR_NOT_SUPPORTED { return .Unavailable }
+                .ErrWin32(e)
+            }
+        }
+    }
+    fn file_size(win_path: str) -> Option<u64> {
+        let .Ok(h) = wdn_file_open(
+            win_path, WDN_GENERIC_READ, WDN_FILE_SHARE_RW_DEL, WDN_OPEN_EXISTING, WDN_FILE_ATTR_NORMAL,
+        ) else { return .None }
+        let res = wdn_file_size(h).ok()
+        wdn_file_close(h)
+        res
+    }
+    fn list_subdirs(win_dir: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for entry in wdn_find_entries(win_dir) {
+            if entry.1 { out.push(entry.0.clone()) }
+        }
+        move out
+    }
+    fn clear_dir_contents(win_dir: str) {
+        for entry in wdn_find_entries(win_dir) {
+            let full = wdn_join_win(win_dir, entry.0)
+            if wdn_alloc_scratch(8192u64) is .Some(sc) {
+                if wdn_stage_utf16z(sc.0, 8192u64, full).is_some() {
+                    let a: [u64; 1] = [sc.0]
+                    let subop = if entry.1 { 2u64 } else { 4u64 }
+                    let _ = wdn_fwd_r0(port_wave_abi.WAVE_OP_VFS_DIR_OP, subop, a)
+                }
+                wdn_free_scratch(sc)
+            }
+        }
+    }
+
+    fn mscoree_runtime_started() -> bool { wdn_mscoree_runtime_started(sh) }
+    fn get_clr_runtime_host() -> Option<u64> { wdn_mscoree_host_instance(sh, true) }
+    fn oleaut_get_error_info(reserved: u32) -> win32_t3_dotnet_aux.HostU64HrResult {
+        let a: [u64; 1] = [reserved.to_u64()]
+        match wdn_export_hr_ptr(sh, WDN_BAND_DOTNET_AUX, "oleaut32.dll", "GetErrorInfo", a) {
+            .Some((hr, ptr)) => if hr >= 0i32 { .Ok(ptr) } else { .Err(hr) }
+            .None => .Unavailable
+        }
+    }
+    fn create_wbem_locator() -> win32_t3_dotnet_aux.HostU64HrResult {
+        let .Some(sc) = wdn_alloc_scratch(96u64) else { return .Err(WDN_E_OUTOFMEMORY) }
+        defer wdn_free_scratch(sc)
+        // CLSID_WbemLocator = {4590F811-1D3A-11D0-891F-00AA004B2E24}
+        let clsid: [u8; 16] = [
+            0x11u8, 0xF8u8, 0x90u8, 0x45u8, 0x3Au8, 0x1Du8, 0xD0u8, 0x11u8,
+            0x89u8, 0x1Fu8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8,
+        ]
+        // IID_IClassFactory = {00000001-0000-0000-C000-000000000046}
+        let iid_cf: [u8; 16] = [
+            0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+        ]
+        // IID_IWbemLocator = {DC12A687-737F-11CF-884D-00AA004B2E24}
+        let iid_wl: [u8; 16] = [
+            0x87u8, 0xA6u8, 0x12u8, 0xDCu8, 0x7Fu8, 0x73u8, 0xCFu8, 0x11u8,
+            0x88u8, 0x4Du8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0x2Eu8, 0x24u8,
+        ]
+        wdn_stage_guid(sc.0, clsid)
+        wdn_stage_guid(sc.0 + 16u64, iid_cf)
+        wdn_stage_guid(sc.0 + 32u64, iid_wl)
+        let pp_cf = sc.0 + 48u64
+        let pp_wl = sc.0 + 56u64
+        port_guest_mem.GuestMemSys.wr_u64(pp_cf, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp_wl, 0u64)
+        let ga: [u64; 3] = [sc.0, sc.0 + 16u64, pp_cf]
+        let .Some(hr_cf) = wdn_export_hr(sh, WDN_BAND_DOTNET_AUX, "wbemprox.dll", "DllGetClassObject", ga) else {
+            return .Unavailable
+        }
+        let cf = port_guest_mem.GuestMemSys.rd_u64(pp_cf)
+        if hr_cf < 0i32 || cf == 0u64 { return .Err(if hr_cf < 0i32 { hr_cf } else { WDN_E_FAIL }) }
+        defer wdn_ee_com_release(sh, WDN_BAND_DOTNET_AUX, cf)
+        let ca: [u64; 3] = [0u64, sc.0 + 32u64, pp_wl]
+        let .Some(r0) = wdn_call_com_slot(sh, WDN_BAND_DOTNET_AUX, cf, 3u32, ca) else {
+            return .Unavailable
+        }
+        let hr = wdn_i32_lo(r0)
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(pp_wl)) } else { .Err(hr) }
+    }
+    fn call_com_slot(obj_va: u64, slot: u32, args: [u64]) -> Option<u64> {
+        wdn_call_com_slot(sh, WDN_BAND_DOTNET_AUX, obj_va, slot, args)
+    }
+
+    // CoreCLR / hostfxr / Mono native bridges (no WaveHost v2 opcode)
+    fn coreclr_set_error_writer(_guest_cb: u64) {}
+    fn coreclr_initialize(_e: str, _d: str, _k: [str], _v: [str]) -> win32_t3_dotnet_aux.HostCoreClrInitResult { .Unavailable }
+    fn coreclr_execute_assembly(_h: u64, _d: u32, _a: [str], _p: str) -> win32_t3_dotnet_aux.HostU32HrResult { .Unavailable }
+    fn coreclr_create_delegate(_h: u64, _d: u32, _a: str, _t: str, _m: str) -> win32_t3_dotnet_aux.HostU64HrResult { .Unavailable }
+    fn coreclr_shutdown(_h: u64, _d: u32) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn coreclr_shutdown_2(_h: u64, _d: u32) -> win32_t3_dotnet_aux.HostI32HrResult { .Unavailable }
+    fn coreclr_execute_managed_entry(_p: str, _a: [str]) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn coreclr_execute_managed_method(_p: str, _t: str, _m: str, _a: str) -> win32_t3_dotnet_aux.HostU32HrResult { .Unavailable }
+
+    fn hostfxr_set_error_writer(_guest_cb: u64) {}
+    fn hostfxr_init_for_cmdline(_a: [str], _h: Option<str>, _r: Option<str>) -> win32_t3_dotnet_aux.HostU64HrResult { .Unavailable }
+    fn hostfxr_init_for_config(_c: str, _h: Option<str>, _r: Option<str>) -> win32_t3_dotnet_aux.HostU64HrResult { .Unavailable }
+    fn hostfxr_get_runtime_delegate(_c: u64, _dt: i32) -> win32_t3_dotnet_aux.HostFxrDelegateResult { .Unavailable }
+    fn hostfxr_del_load_assembly_and_get_fp(_a: str, _t: str, _m: str, _d: Option<str>, _u: bool, _r: u64) -> win32_t3_dotnet_aux.HostU64HrResult { .Unavailable }
+    fn hostfxr_del_get_fp(_t: str, _m: str, _d: Option<str>, _u: bool, _l: u64, _r: u64) -> win32_t3_dotnet_aux.HostU64HrResult { .Unavailable }
+    fn hostfxr_del_load_assembly(_a: str, _l: u64, _r: u64) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_del_load_assembly_bytes(_a: [u8], _s: [u8], _l: u64, _r: u64) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_run_app(_c: u64) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_get_property(_c: u64, _n: str) -> win32_t3_dotnet_aux.HostStrHrResult { .Unavailable }
+    fn hostfxr_set_property(_c: u64, _n: str, _v: Option<str>) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_get_properties(_c: u64) -> win32_t3_dotnet_aux.HostPropsResult { .Unavailable }
+    fn hostfxr_close(_c: u64) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_main_native(_a: [str]) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+    fn hostfxr_main_startupinfo_native(_a: [str], _h: Option<str>, _r: Option<str>, _p: Option<str>) -> win32_t3_dotnet_aux.HostHrResult { .Unavailable }
+
+    fn mono_set_dirs(_a: Option<str>, _c: Option<str>) {}
+    fn mono_set_assemblies_path(_p: Option<str>) {}
+    fn mono_config_parse(_f: Option<str>) {}
+    fn mono_jit_init(_d: str) -> u64 { 0u64 }
+    fn mono_jit_init_version(_d: str, _v: Option<str>) -> u64 { 0u64 }
+    fn mono_jit_cleanup(_d: u64) {}
+    fn mono_jit_exec(_d: u64, _a: u64, _args: [str]) -> i32 { -1i32 }
+    fn mono_domain_get() -> u64 { 0u64 }
+    fn mono_get_root_domain() -> u64 { 0u64 }
+    fn mono_domain_set(_d: u64, _f: i32) -> bool { false }
+    fn mono_thread_attach(_d: u64) -> u64 { 0u64 }
+    fn mono_thread_detach(_t: u64) {}
+    fn mono_thread_current() -> u64 { 0u64 }
+    fn mono_domain_assembly_open(_d: u64, _n: str) -> u64 { 0u64 }
+    fn mono_assembly_open(_f: str) -> win32_t3_dotnet_aux.HostMonoOpenResult { .Unavailable }
+    fn mono_image_open_from_data(_d: [u8], _nc: bool, _ro: bool) -> win32_t3_dotnet_aux.HostMonoOpenResult { .Unavailable }
+    fn mono_assembly_load_from(_i: u64, _f: Option<str>, _ro: bool) -> win32_t3_dotnet_aux.HostMonoOpenResult { .Unavailable }
+    fn mono_assembly_get_image(_a: u64) -> u64 { 0u64 }
+    fn mono_get_corlib() -> u64 { 0u64 }
+    fn mono_image_get_name(_i: u64) -> u64 { 0u64 }
+    fn mono_class_from_name(_i: u64, _ns: str, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_name(_k: u64) -> u64 { 0u64 }
+    fn mono_class_get_namespace(_k: u64) -> u64 { 0u64 }
+    fn mono_class_vtable(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_class_get_method_from_name(_k: u64, _n: str, _pc: i32) -> u64 { 0u64 }
+    fn mono_class_get_field_from_name(_k: u64, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_property_from_name(_k: u64, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_methods(_k: u64, _it: u64) -> win32_t3_dotnet_aux.HostMonoIterResult { .Unavailable }
+    fn mono_class_get_fields(_k: u64, _it: u64) -> win32_t3_dotnet_aux.HostMonoIterResult { .Unavailable }
+    fn mono_class_get_properties(_k: u64, _it: u64) -> win32_t3_dotnet_aux.HostMonoIterResult { .Unavailable }
+    fn mono_method_get_name(_m: u64) -> u64 { 0u64 }
+    fn mono_field_get_name(_f: u64) -> u64 { 0u64 }
+    fn mono_property_get_name(_p: u64) -> u64 { 0u64 }
+    fn mono_method_desc_new(_s: str, _inc: bool) -> u64 { 0u64 }
+    fn mono_method_desc_search_in_class(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_method_desc_search_in_image(_d: u64, _i: u64) -> u64 { 0u64 }
+    fn mono_method_desc_free(_d: u64) {}
+    fn mono_runtime_invoke(_m: u64, _o: u64, _p: u64) -> win32_t3_dotnet_aux.HostMonoInvokeResult { .Unavailable }
+    fn mono_add_internal_call(_n: str, _m: u64) {}
+    fn mono_string_new(_d: u64, _t: str) -> u64 { 0u64 }
+    fn mono_string_new_utf16(_d: u64, _u: [u16]) -> u64 { 0u64 }
+    fn mono_string_to_utf8(_s: u64) -> win32_t3_dotnet_aux.HostMonoUtf8Result { .Unavailable }
+    fn mono_string_chars(_s: u64) -> u64 { 0u64 }
+    fn mono_string_length(_s: u64) -> i32 { 0i32 }
+    fn mono_free(_p: u64) {}
+    fn mono_object_new(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_runtime_object_init(_o: u64) {}
+    fn mono_runtime_class_init(_v: u64) {}
+    fn mono_object_unbox(_o: u64) -> u64 { 0u64 }
+    fn mono_object_get_class(_o: u64) -> u64 { 0u64 }
+    fn mono_value_box(_d: u64, _k: u64, _v: u64) -> u64 { 0u64 }
+    fn mono_field_get_value(_o: u64, _f: u64, _v: u64) {}
+    fn mono_field_set_value(_o: u64, _f: u64, _v: u64) {}
+    fn mono_field_static_get_value(_vt: u64, _f: u64, _v: u64) {}
+    fn mono_field_static_set_value(_vt: u64, _f: u64, _v: u64) {}
+    fn mono_property_get_get_method(_p: u64) -> u64 { 0u64 }
+    fn mono_property_get_set_method(_p: u64) -> u64 { 0u64 }
+    fn mono_array_new(_d: u64, _e: u64, _n: u64) -> u64 { 0u64 }
+    fn mono_array_length(_a: u64) -> u64 { 0u64 }
+    fn mono_array_addr_with_size(_a: u64, _s: i32, _i: u64) -> u64 { 0u64 }
+    fn mono_array_element_size(_e: u64) -> i32 { 0i32 }
+    fn mono_gchandle_new(_o: u64, _p: bool) -> u32 { 0u32 }
+    fn mono_gchandle_new_weakref(_o: u64, _tr: bool) -> u32 { 0u32 }
+    fn mono_gchandle_get_target(_gchandle: u32) -> u64 { 0u64 }
+    fn mono_gchandle_free(_gchandle: u32) {}
+    fn mono_builtin_class(_which: u8) -> u64 { 0u64 }
+    fn mono_unity_set_vprintf_func(_fn_ptr: u64) {}
+}

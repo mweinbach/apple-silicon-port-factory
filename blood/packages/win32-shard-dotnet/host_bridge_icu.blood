@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveIcuCoreHost` (`0x56`) and `WaveIcuBHost` (`0x57`) layers for
+/// `win32_shard_dotnet`.
+///
+/// Guest memory/callback/allocator hooks and cross-slice `0x56 <-> 0x57` handle
+/// registries are wired live via `WaveHost` v2 and `ShardPkgTable`. Direct
+/// `libicucore` native FFI hooks have no `WaveHost` v2 opcodes and fail closed
+/// with `*.unavail()` / `.unavailable()` / `false` (matching `.Unavailable`).
+namespace win32_shard_dotnet
+
+// ---------------------------------------------------------------------------
+// 1. `WaveIcuCoreHost` (`win32-icu-core`, slot `0x56`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_icu_b_close_enum_unavail(
+    mut st: win32_icu_b.IcuBState,
+    h: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { win32_icu_b.IcuBHost.Unavailable } {
+        win32_icu_b.close_enum(mut st, h)
+    }
+}
+
+priv fn wdn_icu_b_close_coll_unavail(
+    mut st: win32_icu_b.IcuBState,
+    h: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { win32_icu_b.IcuBHost.Unavailable } {
+        win32_icu_b.close_collator(mut st, h)
+    }
+}
+
+priv layer WaveIcuCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_icu_core.IcuCoreHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wdn_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let a: [u64; 4] = [a0, a1, a2, a3]
+        wdn_call_guest(sh, WDN_BAND_ICU_CORE, fn_va, a)
+    }
+    fn call_guest5(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
+        let a: [u64; 5] = [a0, a1, a2, a3, a4]
+        wdn_call_guest(sh, WDN_BAND_ICU_CORE, fn_va, a)
+    }
+    fn heap_alloc_size(addr: u64) -> Option<u64> { wdn_heap_size(addr) }
+    fn stack_bounds() -> win32_icu_core.HostStackBounds {
+        let (lo, hi) = wdn_stack_bounds()
+        win32_icu_core.HostStackBounds { lo, hi }
+    }
+    fn co_task_mem_alloc(bytes: u64) -> u64 { wdn_cotask_alloc(bytes) ?? 0u64 }
+    fn co_task_mem_free(ptr: u64) -> bool { wdn_cotask_free(ptr) }
+    fn close_handle(_kind: u32, _native: u64) {}
+    fn shared_lookup(kind: u32, guest_handle: u64) -> win32_icu_core.HostSharedHandle {
+        if guest_handle == 0u64 { return win32_icu_core.HostSharedHandle {} }
+        let local = sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() {
+                        win32_icu_core.HostSharedHandle {}
+                    } else if kind == win32_icu_core.HK_ENUM && win32_icu_b.has_enum(value[0], guest_handle) {
+                        win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                    } else if kind == win32_icu_core.HK_CALENDAR && win32_icu_b.valid_calendar(value[0], guest_handle) {
+                        win32_icu_core.HostSharedHandle {
+                            found: true
+                            owned: win32_icu_b.owned_calendar(value[0], guest_handle)
+                            native: guest_handle
+                        }
+                    } else if kind == win32_icu_core.HK_DATE && win32_icu_b.valid_date(value[0], guest_handle) {
+                        win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                    } else if kind == win32_icu_core.HK_NUMBER && win32_icu_b.valid_number(value[0], guest_handle) {
+                        win32_icu_core.HostSharedHandle {
+                            found: true
+                            owned: win32_icu_b.owned_number(value[0], guest_handle)
+                            native: guest_handle
+                        }
+                    } else if kind == win32_icu_core.HK_COLLATOR && win32_icu_b.is_valid_collator(value[0], guest_handle) {
+                        win32_icu_core.HostSharedHandle { found: true, owned: true, native: guest_handle }
+                    } else {
+                        win32_icu_core.HostSharedHandle {}
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => win32_icu_core.HostSharedHandle {}
+            }
+        }
+        if local.found { return local }
+        if wdn_shared_lookup(WDN_KIND_ICU_BASE + kind.to_u64(), guest_handle) is .Some((native, flags)) {
+            return win32_icu_core.HostSharedHandle { found: true, owned: (flags & 1u64) != 0u64, native }
+        }
+        win32_icu_core.HostSharedHandle {}
+    }
+    fn shared_close(kind: u32, guest_handle: u64) -> bool {
+        if guest_handle == 0u64 { return false }
+        let closed = sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let ok = if value.is_empty() {
+                        false
+                    } else if kind == win32_icu_core.HK_ENUM && win32_icu_b.has_enum(value[0], guest_handle) {
+                        wdn_icu_b_close_enum_unavail(mut value[0], guest_handle)
+                        true
+                    } else if kind == win32_icu_core.HK_CALENDAR {
+                        win32_icu_b.take_calendar(mut value[0], guest_handle)
+                    } else if kind == win32_icu_core.HK_DATE {
+                        win32_icu_b.take_date(mut value[0], guest_handle)
+                    } else if kind == win32_icu_core.HK_NUMBER {
+                        win32_icu_b.take_number(mut value[0], guest_handle)
+                    } else if kind == win32_icu_core.HK_COLLATOR && win32_icu_b.is_valid_collator(value[0], guest_handle) {
+                        wdn_icu_b_close_coll_unavail(mut value[0], guest_handle)
+                        true
+                    } else {
+                        false
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        let _ = wdn_shared_remove(WDN_KIND_ICU_BASE + kind.to_u64(), guest_handle)
+        closed
+    }
+    fn default_zone() -> Option<Vec<u16>> {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() { .None } else { win32_icu_b.default_zone(value[0]) }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+    }
+    fn registered_locale(_has_loc: bool, _locale: [u8]) -> Option<Vec<u8>> { .None }
+    fn default_converter_name() -> Option<Vec<u8>> { .None }
+    fn msg_handle_info(handle: u64) -> win32_icu_core.HostMsgHandleInfo {
+        let snap_opt: Option<win32_icu_b.MessageSnapshot> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let s: Option<win32_icu_b.MessageSnapshot> = if value.is_empty() {
+                        .None
+                    } else {
+                        win32_icu_b.message_snapshot(value[0], handle)
+                    }
+                    tbl.release<Vec<win32_icu_b.IcuBState>>(SLOT_ICU_B, move lease, move value)
+                    s
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        let .Some(snap) = snap_opt else { return win32_icu_core.HostMsgHandleInfo.not_found() }
+        let has_locale = snap.field_locale_va != 0u64
+        let locale = if has_locale { wdn_read_guest_cstr_bytes(snap.field_locale_va, 256u64) } else { [] }
+        win32_icu_core.HostMsgHandleInfo {
+            found: true
+            available: true
+            native: 0u64
+            has_zone: snap.has_zone
+            zone: snap.zone
+            has_locale
+            locale: move locale
+            pattern: []
+            status: 0i32
+        }
+    }
+
+    // Stateless libicucore queries (no WaveHost v2 opcode)
+    fn has_symbol(_op: str) -> bool { false }
+    fn call_status(_op: str, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_ret(_op: str) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_1(_op: str, _a0: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_2(_op: str, _a0: i32, _a1: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_1_status(_op: str, _a0: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_f64_0(_op: str) -> win32_icu_core.HostF64 { win32_icu_core.HostF64.unavail() }
+    fn call_f64_i32(_op: str, _a0: i32) -> win32_icu_core.HostF64 { win32_icu_core.HostF64.unavail() }
+    fn call_ver_get(_op: str) -> win32_icu_core.HostVer { win32_icu_core.HostVer.unavail() }
+    fn call_ver_i32(_op: str, _a0: i32) -> win32_icu_core.HostVer { win32_icu_core.HostVer.unavail() }
+    fn call_ver_status(_op: str, _incoming: i32) -> win32_icu_core.HostVer { win32_icu_core.HostVer.unavail() }
+    fn call_h_ver(_op: str, _native: u64) -> win32_icu_core.HostVer { win32_icu_core.HostVer.unavail() }
+    fn call_str_0(_op: str) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_str_0_status(_op: str, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_str_i32(_op: str, _a0: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_str_i32_2(_op: str, _a0: i32, _a1: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_str_i32_3(_op: str, _a0: i32, _a1: i32, _a2: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_str_list_0(_op: str) -> win32_icu_core.HostBytesList { win32_icu_core.HostBytesList.unavail() }
+    fn call_cstr_to_i32(_op: str, _has_s: bool, _s: [u8]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_cstr_to_i32(_op: str, _a0: i32, _s: [u8]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_i32_cstr_to_i32_status(_op: str, _a0: i32, _s: [u8], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_cstr_to_i32_status(_op: str, _has_s: bool, _s: [u8], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_cstr_to_cstr(_op: str, _has_s: bool, _s: [u8]) -> win32_icu_core.HostKeyLookup { win32_icu_core.HostKeyLookup.unavail() }
+    fn call_cstr2_to_cstr(_op: str, _a: [u8], _b: [u8]) -> win32_icu_core.HostKeyLookup { win32_icu_core.HostKeyLookup.unavail() }
+    fn call_cstr2_to_i32(_op: str, _a: [u8], _b: [u8]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_cstr_fmt_u8(_op: str, _has_s: bool, _s: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_i32_fmt_u8(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_i32_2_fmt_u8(_op: str, _a0: i32, _a1: i32, _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_to_lang_tag(_s: [u8], _cap: i32, _strict: i8, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_for_lang_tag(_s: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostForLangTag { win32_icu_core.HostForLangTag.unavail() }
+    fn call_keyword_get(_loc: [u8], _kw: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_keyword_set(_kw: [u8], _has_val: bool, _val: [u8], _loc_buf: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn call_paper_size(_has_loc: bool, _loc: [u8], _incoming: i32) -> win32_icu_core.HostPaperSize { win32_icu_core.HostPaperSize.unavail() }
+    fn call_i32_fmt_u16(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn call_i32_fmt_i32s(_op: str, _a0: i32, _cap: i32, _incoming: i32) -> win32_icu_core.HostI32s { win32_icu_core.HostI32s.unavail() }
+    fn call_cstr_fmt_i32s(_op: str, _s: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostI32s { win32_icu_core.HostI32s.unavail() }
+    fn call_cstr2_fmt_u16(_op: str, _has_a: bool, _a: [u8], _has_b: bool, _b: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn call_cstr3_fmt_u16(_op: str, _has_a: bool, _a: [u8], _b: [u8], _has_c: bool, _c: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn call_u16_to_i32(_op: str, _s: [u16], _a0: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_u16_2_u32_status(_op: str, _a: [u16], _b: [u16], _opts: u32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn call_u16_u32_fmt_u16(_op: str, _src: [u16], _opts: u32, _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn call_case_map(_op: str, _src: [u16], _has_loc: bool, _loc: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn call_str_to_title(_src: [u16], _title_iter: u64, _has_loc: bool, _loc: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn get_default_tz(_initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+
+    // Open / clone / singleton libicucore handles (no WaveHost v2 opcode)
+    fn open_status(_op: str, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_i32_status(_op: str, _a0: i32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_u32_2_status(_op: str, _a0: u32, _a1: u32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_cstr_status(_op: str, _has_s: bool, _s: [u8], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_cstr_i32_status(_op: str, _has_s: bool, _s: [u8], _a0: i32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_cstr_i32s_status(_op: str, _has_s: bool, _s: [u8], _items: [i32], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_i32_2_status(_op: str, _native: u64, _a0: i32, _a1: i32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_cstr_status(_op: str, _native: u64, _s: [u8], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_u16_status(_op: str, _native: u64, _s: [u16], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_u64(_op: str, _native: u64) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_h_i32_u64(_op: str, _native: u64, _a0: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_enum_chars(_items: Vec<Vec<u8>>, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_enum_uchars(_items: Vec<Vec<u16>>, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_filtered_norm(_base: u64, _bounds: [i32], _strings: Vec<Vec<u16>>, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_ubrk(_kind: i32, _has_loc: bool, _loc: [u8], _has_text: bool, _text: [u16], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_udat(_time_style: i32, _date_style: i32, _has_loc: bool, _loc: [u8], _has_zone: bool, _zone: [u16], _has_pat: bool, _pat: [u16], _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_unum(_style: i32, _has_pat: bool, _pat: [u16], _has_loc: bool, _loc: [u8], _parse_err: [u8], _incoming: i32) -> win32_icu_core.HostOpenWithErr { win32_icu_core.HostOpenWithErr.unavail() }
+    fn open_ucal(_has_zone: bool, _zone: [u16], _has_loc: bool, _loc: [u8], _cal_type: i32, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_usearch(_pat: [u16], _src: [u16], _col: u64, _incoming: i32) -> win32_icu_core.HostU64 { win32_icu_core.HostU64.unavail() }
+    fn open_umsg(_pat: [u16], _has_loc: bool, _loc: [u8], _parse_err: [u8], _incoming: i32) -> win32_icu_core.HostOpenWithErr { win32_icu_core.HostOpenWithErr.unavail() }
+    fn open_trie_binary(_kind: i32, _width: i32, _data: [u8], _incoming: i32) -> win32_icu_core.HostTrieOpen { win32_icu_core.HostTrieOpen.unavail() }
+
+    // Handle method calls (no WaveHost v2 opcode)
+    fn h_void(_op: str, _native: u64) -> bool { false }
+    fn h_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_void_i32(_op: str, _native: u64, _a0: i32) -> bool { false }
+    fn h_void_i32_2(_op: str, _native: u64, _a0: i32, _a1: i32) -> bool { false }
+    fn h_void_i32_f64(_op: str, _native: u64, _a0: i32, _bits: u64) -> bool { false }
+    fn h_void_h(_op: str, _native: u64, _other: u64) -> bool { false }
+    fn h_void_f64_status(_op: str, _native: u64, _bits: u64, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_void_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_void_i32_2_status(_op: str, _native: u64, _a0: i32, _a1: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_void_i32_3_status(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_void_i32_6_status(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32, _a3: i32, _a4: i32, _a5: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32(_op: str, _native: u64) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_1(_op: str, _native: u64, _a0: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_2(_op: str, _native: u64, _a0: i32, _a1: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_3(_op: str, _native: u64, _a0: i32, _a1: i32, _a2: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_trie_u8_prev(_native: u64, _c: i32, _bytes: [u8]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_1_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_f64_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostF64 { win32_icu_core.HostF64.unavail() }
+    fn h_f64_i32(_op: str, _native: u64, _a0: i32) -> win32_icu_core.HostF64 { win32_icu_core.HostF64.unavail() }
+    fn h_f64_i32_status(_op: str, _native: u64, _bits: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_h_i32(_op: str, _a: u64, _b: u64) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32s_status(_op: str, _native: u64, _items: [i32], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_str(_op: str, _native: u64) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn h_str_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn h_str_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn h_i32s_out_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostI32s { win32_icu_core.HostI32s.unavail() }
+    fn h_u16_out_status(_op: str, _native: u64, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_u16_out_i32_status(_op: str, _native: u64, _a0: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_u16_out_cstr_status(_op: str, _native: u64, _s: [u8], _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_res_next_str(_native: u64, _incoming: i32) -> win32_icu_core.HostResNextStr { win32_icu_core.HostResNextStr.unavail() }
+    fn h_res_utf8(_op: str, _native: u64, _idx: i32, _key: [u8], _cap: i32, _has_len: bool, _force_copy: i8, _incoming: i32) -> win32_icu_core.HostResUtf8 { win32_icu_core.HostResUtf8.unavail() }
+    fn h_trie_to_binary(_native: u64) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn h_u16_fmt_u8(_op: str, _native: u64, _src: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn h_u8_fmt_u16(_op: str, _native: u64, _src: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn cnv_convert(_has_to: bool, _to_name: [u8], _has_from: bool, _from_name: [u8], _src: [u8], _cap: i32, _incoming: i32) -> win32_icu_core.HostBytes { win32_icu_core.HostBytes.unavail() }
+    fn cnv_stream_to_u(_native: u64, _src: [u8], _dst_cap: i32, _flush: bool, _incoming: i32) -> win32_icu_core.HostCnvStream { win32_icu_core.HostCnvStream.unavail() }
+    fn cnv_stream_from_u(_native: u64, _src: [u16], _dst_cap: i32, _flush: bool, _incoming: i32) -> win32_icu_core.HostCnvStream { win32_icu_core.HostCnvStream.unavail() }
+    fn col_key_hash(_key: [u8]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_cstr_fmt_u16(_op: str, _native: u64, _s: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_cstr2_fmt_u16(_op: str, _native: u64, _a: [u8], _b: [u8], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_fmt_u16(_op: str, _native: u64, _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_i32_fmt_u16(_op: str, _native: u64, _a0: i32, _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_i32_2_fmt_u16(_op: str, _native: u64, _a0: i32, _a1: i32, _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_u16_fmt_u16(_op: str, _native: u64, _src: [u16], _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn h_u16_status(_op: str, _native: u64, _src: [u16], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_i32_u16_status(_op: str, _native: u64, _a0: i32, _src: [u16], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_u16_2_i32(_op: str, _native: u64, _a: [u16], _b: [u16]) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn h_u8_2_i32_status(_op: str, _native: u64, _a: [u8], _b: [u8], _incoming: i32) -> win32_icu_core.HostI32 { win32_icu_core.HostI32.unavail() }
+    fn fmt_i32(_native: u64, _val: i32, _initial: [u16], _cap: i32, _has_pos: bool, _field: i32, _incoming: i32) -> win32_icu_core.HostFmtResult { win32_icu_core.HostFmtResult.unavail() }
+    fn fmt_i64(_native: u64, _val: i64, _initial: [u16], _cap: i32, _has_pos: bool, _field: i32, _incoming: i32) -> win32_icu_core.HostFmtResult { win32_icu_core.HostFmtResult.unavail() }
+    fn fmt_f64(_op: str, _native: u64, _bits: u64, _currency: [u16], _initial: [u16], _cap: i32, _has_pos: bool, _field: i32, _incoming: i32) -> win32_icu_core.HostFmtResult { win32_icu_core.HostFmtResult.unavail() }
+    fn parse_i32(_native: u64, _text: [u16], _has_pos: bool, _pos: i32, _incoming: i32) -> win32_icu_core.HostParseI32 { win32_icu_core.HostParseI32.unavail() }
+    fn parse_i64(_native: u64, _text: [u16], _has_pos: bool, _pos: i32, _incoming: i32) -> win32_icu_core.HostParseI64 { win32_icu_core.HostParseI64.unavail() }
+    fn parse_f64(_op: str, _native: u64, _text: [u16], _raw_len: i32, _has_pos: bool, _pos: i32, _incoming: i32) -> win32_icu_core.HostParseF64 { win32_icu_core.HostParseF64.unavail() }
+    fn parse_formattable(_native: u64, _text: [u16], _pos: i32, _incoming: i32) -> win32_icu_core.HostFormattable { win32_icu_core.HostFormattable.unavail() }
+    fn idna_call(_op: str, _native: u64, _is_utf8: bool, _u16_src: [u16], _u8_src: [u8], _initial_u16: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostIdnaOut { win32_icu_core.HostIdnaOut.unavail() }
+    fn accept_language(_dest_cap: i32, _accept: Vec<Vec<u8>>, _enum_h: u64, _incoming: i32) -> win32_icu_core.HostAcceptLang { win32_icu_core.HostAcceptLang.unavail() }
+    fn accept_language_http(_dest_cap: i32, _header: [u8], _enum_h: u64, _incoming: i32) -> win32_icu_core.HostAcceptLang { win32_icu_core.HostAcceptLang.unavail() }
+    fn msg_vformat(_fmt: u64, _args: Vec<win32_icu_core.HostMsgArg>, _initial: [u16], _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+
+    // UnicodeSet snapshot & range/name helpers (no WaveHost v2 opcode)
+    fn uset_binary_prop(_which: i32, _incoming: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_exemplar(_locdata_h: u64, _options: u32, _kind: i32, _incoming: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_contractions(_col_h: u64, _add_prefixes: i8, _incoming: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_parse_pattern(_pat: [u16], _options: u32, _incoming: i32) -> win32_icu_core.HostSetApply { win32_icu_core.HostSetApply.unavail() }
+    fn uset_apply_int_prop(_prop: i32, _val: i32, _incoming: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_apply_prop_alias(_prop: [u16], _val: [u16], _incoming: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_close_over(_bounds: [i32], _strings: Vec<Vec<u16>>, _attrs: i32) -> win32_icu_core.HostSetData { win32_icu_core.HostSetData.unavail() }
+    fn uset_to_pattern(_has_pat: bool, _pat: [u16], _options: u32, _bounds: [i32], _strings: Vec<Vec<u16>>, _escape: i8, _cap: i32, _incoming: i32) -> win32_icu_core.HostU16s { win32_icu_core.HostU16s.unavail() }
+    fn get_range_unfiltered(_op: str, _native: u64, _start: i32, _option: i32, _surrogate: u32) -> win32_icu_core.HostRangeResult { win32_icu_core.HostRangeResult.unavail() }
+    fn next_char_name(_start: i32, _limit: i32, _choice: i32, _incoming: i32) -> win32_icu_core.HostCharName { win32_icu_core.HostCharName.unavail() }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveIcuBHost` (`win32-icu-b`, slot `0x57`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_icu_b_open_enum(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+    ptrs_va: u64,
+    count: i32,
+    in_err: i32,
+) -> win32_icu_b.HostU64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wdn_alloc_scratch(16u64) else { return win32_icu_b.HostU64.unavailable() }
+    defer wdn_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, in_err.cast_unsigned())
+    let a: [u64; 3] = [ptrs_va, wdn_i32_u64(count), sc.0]
+    let .Some(r0) = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", name, a) else {
+        return win32_icu_b.HostU64.unavailable()
+    }
+    win32_icu_b.HostU64.ok(r0, port_guest_mem.GuestMemSys.rd_u32(sc.0).cast_signed())
+}
+
+priv layer WaveIcuBHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_icu_b.IcuBHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_readable(addr: u64, len: u64) -> bool { wdn_probe(addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { wdn_probe(addr, len, true) }
+    fn heap_alloc_size(addr: u64) -> Option<u64> { wdn_heap_size(addr) }
+    fn is_valid_callback(va: u64) -> bool { wdn_is_callable(va) }
+    fn incoming_stack_bounds() -> win32_icu_b.HostRange {
+        let (lo, hi) = wdn_stack_bounds()
+        win32_icu_b.HostRange { lo, hi }
+    }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wdn_call_guest(sh, WDN_BAND_ICU_B, fn_va, a)
+    }
+
+    // Native libicucore & C-trampoline hooks (no WaveHost v2 opcode)
+    fn icu_has(_name: str) -> bool { false }
+    fn icu_call(_name: str, _sig: str, _args: [u64; 13], _f0: f64, _f1: f64) -> win32_icu_b.HostCallResult {
+        win32_icu_b.HostCallResult.unavailable()
+    }
+    fn bidi_set_class_callback(_nb: u64, _oid: u64, _gf: u64, _gc: u64, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn regex_set_match_callback(_nr: u64, _gf: u64, _gc: u64, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn regex_set_progress_callback(_nr: u64, _gf: u64, _gc: u64, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn ucol_strcoll_iter(_nc: u64, _sv: u64, _sc: [u64; 7], _dv: u64, _dc: [u64; 7], _ie: i32) -> win32_icu_b.HostI32 {
+        win32_icu_b.HostI32.unavailable()
+    }
+    fn ucol_next_sort_key_part(_nc: u64, _sv: u64, _sc: [u64; 7], _st: u64, _dv: u64, _cnt: i32, _ie: i32) -> win32_icu_b.HostI32 {
+        win32_icu_b.HostI32.unavailable()
+    }
+    fn utrans_trans_replaceable(_inc: bool, _nt: u64, _rv: u64, _cbs: [u64; 6], _s: i32, _l: u64, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn ucnv_get_callback(_is_from: bool, _nc: u64) -> win32_icu_b.HostCallback {
+        win32_icu_b.HostCallback.default()
+    }
+    fn ucnv_set_callback(_is_from: bool, _nc: u64, _gf: u64, _gc: u64, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn ucnv_clone_scoped(_is_safe: bool, _nc: u64, _sv: u64, _ie: i32) -> win32_icu_b.HostU64 {
+        win32_icu_b.HostU64.unavailable()
+    }
+    fn ucnv_set_subst_string_scoped(_nc: u64, _sv: u64, _len: i32, _ie: i32) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn ucnv_active_callback() -> win32_icu_b.HostActiveCallback {
+        win32_icu_b.HostActiveCallback { cnv: 0u64, reason: -1i32 }
+    }
+
+    // Sibling `win32_icu_core` (`0x56`) bridges
+    fn default_locale_va() -> Option<u64> {
+        let empty: [u64; 0] = []
+        let .Some(va) = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "uloc_getDefault", empty) else {
+            return .None
+        }
+        if va == 0u64 { .None } else { .Some(va) }
+    }
+    fn ubrk_lookup(handle: u64) -> win32_icu_b.HostBreakInfo {
+        if handle == 0u64 { return win32_icu_b.HostBreakInfo.default() }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let res = if value.is_empty() {
+                        win32_icu_b.HostBreakInfo.default()
+                    } else {
+                        let info = win32_icu_core.lookup_local_handle(value[0], win32_icu_core.HK_BREAK, handle)
+                        if info.found {
+                            win32_icu_b.HostBreakInfo { kind: 1u8, native_ptr: info.native, adopted: !info.owned }
+                        } else {
+                            win32_icu_b.HostBreakInfo.default()
+                        }
+                    }
+                    tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                    res
+                }
+                .Reentrant | .Contended | .Invalid => win32_icu_b.HostBreakInfo.default()
+            }
+        }
+    }
+    fn ubrk_register_native(_native_ptr: u64, _adopted: bool) -> bool { false }
+    fn ubrk_clone_fallback(_handle: u64) -> u64 { 0u64 }
+    fn ubrk_close(handle: u64) {
+        if handle == 0u64 { return }
+        let a: [u64; 1] = [handle]
+        let _ = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "ubrk_close", a)
+    }
+    fn ubrk_set_adopted(handle: u64, adopted: bool) {
+        if !adopted || handle == 0u64 { return }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        let _ = win32_icu_core.mark_break_adopted(mut value[0], handle)
+                    }
+                    tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => ()
+            }
+        }
+    }
+    fn ubrk_remove(_handle: u64) {}
+    fn uset_status(handle: u64) -> u8 {
+        if handle == 0u64 { return win32_icu_b.USET_STATUS_UNKNOWN }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, 0u64) {
+                .Claimed { lease, value } => {
+                    let st_code = if value.is_empty() || !win32_icu_core.is_valid_uset(value[0], handle) {
+                        win32_icu_b.USET_STATUS_UNKNOWN
+                    } else if win32_icu_core.snapshot_uset_handle(value[0], handle) is .Some(snap) {
+                        if snap.strings.is_empty() {
+                            win32_icu_b.USET_STATUS_MUTABLE
+                        } else {
+                            win32_icu_b.USET_STATUS_MUTABLE_STRINGS
+                        }
+                    } else {
+                        win32_icu_b.USET_STATUS_UNKNOWN
+                    }
+                    tbl.release<Vec<win32_icu_core.IcuCoreState>>(SLOT_ICU_CORE, move lease, move value)
+                    st_code
+                }
+                .Reentrant | .Contended | .Invalid => win32_icu_b.USET_STATUS_UNKNOWN
+            }
+        }
+    }
+    fn uset_to_temp_native(_handle: u64) -> win32_icu_b.HostU64 { win32_icu_b.HostU64.unavailable() }
+    fn uset_from_native_replace(_handle: u64, _native_set: u64) -> win32_icu_b.HostStatus {
+        win32_icu_b.HostStatus.unavailable()
+    }
+    fn uset_from_native_register(_native_set: u64, _frozen: bool, _borrowed: bool) -> win32_icu_b.HostU64 {
+        win32_icu_b.HostU64.unavailable()
+    }
+    fn uset_remove_borrowed(_handle: u64) {}
+    fn uenum_open_char_strings(ptrs_va: u64, count: i32, in_err: i32) -> win32_icu_b.HostU64 {
+        wdn_icu_b_open_enum(sh, "uenum_openCharStringsEnumeration", ptrs_va, count, in_err)
+    }
+    fn uenum_open_uchar_strings(ptrs_va: u64, count: i32, in_err: i32) -> win32_icu_b.HostU64 {
+        wdn_icu_b_open_enum(sh, "uenum_openUCharStringsEnumeration", ptrs_va, count, in_err)
+    }
+    fn u_is_id_start(cp: i32) -> bool {
+        let a: [u64; 1] = [wdn_i32_u64(cp)]
+        if wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "u_isIDStart", a) is .Some(r0) {
+            return (r0 & 0xFFu64) != 0u64
+        }
+        (cp >= 65i32 && cp <= 90i32) || (cp >= 97i32 && cp <= 122i32)
+    }
+    fn u_is_id_part(cp: i32) -> bool {
+        let a: [u64; 1] = [wdn_i32_u64(cp)]
+        if wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "u_isIDPart", a) is .Some(r0) {
+            return (r0 & 0xFFu64) != 0u64
+        }
+        (cp >= 65i32 && cp <= 90i32)
+            || (cp >= 97i32 && cp <= 122i32)
+            || (cp >= 48i32 && cp <= 57i32)
+            || cp == 95i32
+    }
+    fn u_str_case_compare(a_va: u64, a_len: i32, b_va: u64, b_len: i32) -> Option<i32> {
+        let .Some(sc) = wdn_alloc_scratch(16u64) else { return .None }
+        defer wdn_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 6] = [a_va, wdn_i32_u64(a_len), b_va, wdn_i32_u64(b_len), 0u64, sc.0]
+        let .Some(r0) = wdn_export_r0(sh, WDN_BAND_ICU_B, "icu.dll", "u_strCaseCompare", a) else {
+            return .None
+        }
+        if port_guest_mem.GuestMemSys.rd_u32(sc.0).cast_signed() > 0i32 { return .None }
+        .Some(wdn_i32_lo(r0))
+    }
+}

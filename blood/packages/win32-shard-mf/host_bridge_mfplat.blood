@@ -1,0 +1,962 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveMfplatCoreHost` (`0x37`), `WaveMfplatBHost` (`0x38`), and
+/// `WaveMfreadwriteExtHost` (`0x39`) layers for `win32_shard_mf`.
+namespace win32_shard_mf
+
+priv fn wmf_pc_guid(g: win32_mfplat_core.Guid) -> [u8; 16] {
+    wmf_guid_bytes_parts(g.d1, g.d2, g.d3, g.d4)
+}
+
+priv fn wmf_pc_from_bytes(b: [u8; 16]) -> win32_mfplat_core.Guid {
+    win32_mfplat_core.Guid {
+        d1: std.bytes.load_u32_le(b, 0u64)
+        d2: std.bytes.load_u16_le(b, 4u64)
+        d3: std.bytes.load_u16_le(b, 6u64)
+        d4: wmf_guid_d4(b)
+    }
+}
+
+priv fn wmf_pb2_guid(g: win32_mfplat_b.Guid) -> [u8; 16] {
+    wmf_guid_bytes_parts(g.d1, g.d2, g.d3, g.d4)
+}
+
+priv fn wmf_pc_hp(opt: Option<(i32, u64)>) -> win32_mfplat_core.HostHrPtrResult {
+    match opt {
+        .Some((hr, ptr)) => .Handled { hr, ptr }
+        .None => .Unavailable
+    }
+}
+
+priv fn wmf_pc_hr(opt: Option<i32>) -> win32_mfplat_core.HostHrResult {
+    match opt {
+        .Some(hr) => .Handled(hr)
+        .None => .Unavailable
+    }
+}
+
+priv fn wmf_event_oid(handle: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return .None }
+    let a: [u64; 1] = [handle]
+    let .Some(oid) = wmf_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 3u64, a) else {
+        return .None
+    }
+    if oid == 0u64 { .None } else { .Some(oid) }
+}
+
+priv fn wmf_wsa_last_err() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    wmf_u32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 9u64, empty) ?? win32_mfplat_b.WSAEOPNOTSUPP.to_u64())
+}
+
+priv fn wmf_wsa_getname(sock: u64, subop: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wmf_alloc_scratch(256u64) else { return .Err(win32_mfplat_b.WSAEINVAL) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 128u64, 128u32)
+    let a: [u64; 3] = [sock, sc.0, sc.0 + 128u64]
+    let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, subop, a) else {
+        return .Err(win32_mfplat_b.WSAEOPNOTSUPP)
+    }
+    if wmf_i32_lo(r0) != 0i32 { return .Err(wmf_wsa_last_err()) }
+    let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 128u64).to_u64(), 128u64)
+    let out = Vec.zeroed_u8(n)
+    if n > 0u64 { port_guest_mem.GuestMemSys.read_into(sc.0, mut out.view_of_mut(), n) }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `WaveMfplatCoreHost` (`win32-mfplat-core`, slot `0x37`)
+// ---------------------------------------------------------------------------
+
+priv fn wmf_pb_protect_sd(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mfplat_b.MfplatBState,
+    sd_va: u64,
+    maj: win32_mfplat_b.Guid,
+    sub: win32_mfplat_b.Guid,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let bh = sh.share()
+    provide { WaveMfplatBHost(move bh) } {
+        win32_mfplat_b.protect_stream_descriptor_media_types(mut st, sd_va, maj, sub)
+    }
+}
+
+priv layer WaveMfplatCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mfplat_core.MfplatCoreHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm2_bits: u64) -> Option<u64> {
+        let xmm: [u64; 4] = [0u64, 0u64, xmm2_bits, 0u64]
+        let mask = if xmm2_bits != 0u64 { 4u32 } else { 0u32 }
+        wmf_call_guest_xmm(sh, WMF_BAND_MFPLAT_CORE, fn_va, args, xmm, mask)
+    }
+
+    fn heap_alloc(bytes: u64, flags: u32) -> win32_mfplat_core.HostPtrResult {
+        match wmf_heap_alloc(bytes, flags) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn heap_free(ptr: u64) -> bool { wmf_heap_free(ptr) }
+    fn co_task_mem_alloc(bytes: u64) -> win32_mfplat_core.HostPtrResult {
+        match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
+    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn sys_alloc_string_len(units: [u16]) -> win32_mfplat_core.HostPtrResult {
+        match wmf_bstr_alloc_units(units) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn sys_free_string(bstr: u64) -> bool { wmf_bstr_free(bstr) }
+
+    fn is_platform_active() -> bool { wmf_is_platform_active(sh, WMF_BAND_MFPLAT_CORE) }
+    fn platform_version() -> Option<u32> { .None }
+    fn system_time_100ns() -> Option<i64> { wmf_mf_system_time(sh, WMF_BAND_MFPLAT_CORE) }
+    fn now_filetime_100ns() -> Option<u64> { wmf_now_filetime() }
+    fn current_thread_id() -> u64 { wmf_tid().to_u64() }
+    fn is_queue_thread(_queue_id: u32) -> Option<bool> { .None }
+    fn block_queue_thread() -> win32_mfplat_core.HostHrResult { .Unavailable }
+    fn unblock_queue_thread() -> win32_mfplat_core.HostHrResult { .Unavailable }
+    fn work_queue_exists(_queue_id: u32) -> Option<bool> { .None }
+    fn alloc_work_queue(kind: u32) -> win32_mfplat_core.HostHrU32Result {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else {
+            return .Handled { hr: WMF_E_OUTOFMEMORY, val: 0u32 }
+        }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 2] = [kind.to_u64(), sc.0]
+        match wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFAllocateWorkQueueEx", a) {
+            .Some(hr) => .Handled { hr, val: port_guest_mem.GuestMemSys.rd_u32(sc.0) }
+            .None => .Unavailable
+        }
+    }
+    fn lock_work_queue(queue_id: u32) -> win32_mfplat_core.HostHrResult {
+        let a: [u64; 1] = [queue_id.to_u64()]
+        wmf_pc_hr(wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFLockWorkQueue", a))
+    }
+    fn unlock_work_queue(queue_id: u32) -> win32_mfplat_core.HostHrResult {
+        let a: [u64; 1] = [queue_id.to_u64()]
+        wmf_pc_hr(wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFUnlockWorkQueue", a))
+    }
+    // Owned by slot `0x37` itself: stay `.Unavailable` to avoid self-reentrancy.
+    fn put_work_item_ex2(_queue_id: u32, _priority: i32, _result_va: u64) -> win32_mfplat_core.HostHrResult {
+        .Unavailable
+    }
+    fn schedule_work_item_ex(_result_va: u64, _timeout_ms: i64) -> win32_mfplat_core.HostHrPtrResult {
+        .Unavailable
+    }
+    fn invoke_callback(_result_va: u64) -> win32_mfplat_core.HostHrResult { .Unavailable }
+    fn put_waiting_work_item(event_handle: u64, priority: i32, result_va: u64) -> Result<u64, i32> {
+        let a: [u64; 3] = [event_handle, wmf_i32_u64(priority), result_va]
+        match wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFPutWaitingWorkItem", a) {
+            .Some((hr, key)) => if hr >= 0i32 { .Ok(key) } else { .Err(hr) }
+            .None => .Err(WMF_E_NOTIMPL)
+        }
+    }
+    fn cancel_work_item(key: u64) -> i32 {
+        let a: [u64; 1] = [key]
+        wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFCancelWorkItem", a) ?? -0x3FF2_C941i32
+    }
+    fn bind_completion_tap(_file_handle: u64, _queue_id: u32) -> Result<u64, u32> {
+        .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+    }
+    fn unbind_completion_tap(_tap_id: u64) {}
+
+    fn event_create_auto() -> Option<u64> {
+        let a: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        let .Some(h) = wmf_fwd_r0(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) else {
+            return .None
+        }
+        if h == 0u64 { .None } else { .Some(h) }
+    }
+    fn event_close(handle: u64) { wmf_file_close(handle) }
+    fn event_is_valid(handle: u64) -> Option<u64> { wmf_event_oid(handle) }
+    fn event_set_if_same(handle: u64, identity: u64) -> bool {
+        let .Some(oid) = wmf_event_oid(handle) else { return false }
+        if oid != identity { return false }
+        let a: [u64; 1] = [handle]
+        (wmf_fwd_r0(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, a) ?? 0u64) != 0u64
+    }
+    fn event_set(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        (wmf_fwd_r0(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, a) ?? 0u64) != 0u64
+    }
+
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> Result<u64, u32> {
+        wmf_reg_open(root, subkey, access)
+    }
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> Result<u64, u32> {
+        wmf_reg_create(root, subkey, access)
+    }
+    fn reg_close_key(hkey: u64) { wmf_reg_close(hkey) }
+    fn reg_query_value(hkey: u64, name: str) -> win32_mfplat_core.HostRegValueResult {
+        match wmf_reg_query(hkey, name) {
+            .Ok((reg_type, data)) => .Ok { reg_type, data: move data }
+            .Err(e) => .Err(e)
+        }
+    }
+    fn reg_get_value(hkey: u64, name: str, flags: u32) -> win32_mfplat_core.HostRegValueResult {
+        match wmf_reg_get_value(hkey, name, flags) {
+            .Ok((reg_type, data)) => .Ok { reg_type, data: move data }
+            .Err(e) => .Err(e)
+        }
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        wmf_reg_set(hkey, name, reg_type, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 { wmf_reg_delete_value(hkey, name) }
+    fn reg_delete_key(hkey: u64, name: str) -> u32 { wmf_reg_delete_key(hkey, 0u64, name) }
+    fn reg_query_info(hkey: u64) -> Result<win32_mfplat_core.HostRegKeyInfo, u32> {
+        wmf_reg_query_info(hkey)
+    }
+    fn reg_enum_key(hkey: u64, index: u32) -> Result<str, u32> { wmf_reg_enum_key(hkey, index) }
+    fn reg_enum_value(hkey: u64, index: u32) -> Result<str, u32> { wmf_reg_enum_value(hkey, index) }
+
+    fn file_temp_dir() -> Option<str> { wmf_temp_dir() }
+    fn file_open(
+        path: str,
+        desired_access: u32,
+        share_mode: u32,
+        disposition: u32,
+        delete_on_close: bool,
+        no_buffering: bool,
+    ) -> Result<win32_mfplat_core.HostFileOpenOk, u32> {
+        let flags = WMF_FILE_ATTR_NORMAL
+            | (if delete_on_close { WMF_FILE_FLAG_DELETE_ON_CLOSE } else { 0u32 })
+            | (if no_buffering { WMF_FILE_FLAG_NO_BUFFERING } else { 0u32 })
+        let h = wmf_file_open(path, desired_access, share_mode, disposition, flags)?
+        let is_disk = wmf_file_type(h) == WMF_FILE_TYPE_DISK
+        let (has_last_write, last_write_ft) = match wmf_file_mtime(h) {
+            .Some(ft) => (true, ft)
+            .None => (false, 0u64)
+        }
+        .Ok(win32_mfplat_core.HostFileOpenOk { handle: h, is_disk, last_write_ft, has_last_write })
+    }
+    fn file_close(handle: u64) { wmf_file_close(handle) }
+    fn file_len(handle: u64) -> Result<u64, u32> { wmf_file_size(handle) }
+    fn file_set_len(handle: u64, len: u64) -> u32 { wmf_file_set_len(handle, len) }
+    fn file_read_at(handle: u64, pos: u64, dst_va: u64, len: u32) -> Result<u32, u32> {
+        if pos > std.i64.MAX.cast_unsigned() { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+        let _ = wmf_file_seek(handle, pos.cast_signed(), WMF_FILE_BEGIN)?
+        wmf_file_read_va(handle, dst_va, len)
+    }
+    fn file_write_at(handle: u64, pos: u64, src_va: u64, len: u32) -> Result<u32, u32> {
+        if pos > std.i64.MAX.cast_unsigned() { return .Err(win32_abi_core.ERROR_INVALID_PARAMETER) }
+        let _ = wmf_file_seek(handle, pos.cast_signed(), WMF_FILE_BEGIN)?
+        wmf_file_write_va(handle, src_va, len)
+    }
+    fn file_flush(handle: u64) -> u32 { wmf_file_flush(handle) }
+
+    fn get_adapters_addresses(family: u32, flags: u32, buf_va: u64, buf_len: u32) -> (u32, u32) {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else {
+            return (win32_abi_core.ERROR_NOT_ENOUGH_MEMORY, buf_len)
+        }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, buf_len)
+        let a: [u64; 5] = [family.to_u64(), flags.to_u64(), 0u64, buf_va, sc.0]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_NET_ADAPTERS, 0u64, a) else {
+            return (win32_abi_core.ERROR_NOT_SUPPORTED, 0u32)
+        }
+        (wmf_u32_lo(r0), port_guest_mem.GuestMemSys.rd_u32(sc.0))
+    }
+
+    fn co_create_guid() -> Option<win32_mfplat_core.Guid> {
+        wmf_co_create_guid().map { move b => wmf_pc_from_bytes(b) }
+    }
+    fn co_marshal_interface(
+        stream_va: u64,
+        iid: win32_mfplat_core.Guid,
+        punk_va: u64,
+        mshctx: u32,
+        mshlflags: u32,
+    ) -> i32 {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return WMF_E_OUTOFMEMORY }
+        defer wmf_free_scratch(sc)
+        wmf_stage_guid(sc.0, wmf_pc_guid(iid))
+        let a: [u64; 6] = [stream_va, sc.0, punk_va, mshctx.to_u64(), 0u64, mshlflags.to_u64()]
+        match wmf_fwd_r0(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 2u64, a) {
+            .Some(r0) => wmf_i32_lo(r0)
+            .None => WMF_E_NOTIMPL
+        }
+    }
+    fn co_unmarshal_interface(stream_va: u64, iid: win32_mfplat_core.Guid) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        wmf_stage_guid(sc.0, wmf_pc_guid(iid))
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+        let a: [u64; 3] = [stream_va, sc.0, sc.0 + 16u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_CO_MARSHAL_OP, 3u64, a) else {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        let hr = wmf_i32_lo(r0)
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)) } else { .Err(hr) }
+    }
+    fn variant_change_type(pv_dst_va: u64, pv_src_va: u64, flags: u16, vt_target: u16) -> i32 {
+        let a: [u64; 4] = [pv_dst_va, pv_src_va, flags.to_u64(), vt_target.to_u64()]
+        match wmf_fwd_r0(port_wave_abi.WAVE_OP_VARIANT_OP, 4u64, a) {
+            .Some(r0) => wmf_i32_lo(r0)
+            .None => WMF_E_NOTIMPL
+        }
+    }
+    fn multi_byte_to_wide(bytes: [u8]) -> Option<Vec<u16>> {
+        if bytes.is_empty() { return .Some([]) }
+        if bytes.len() > std.i32.MAX.cast_unsigned().to_u64() { return .None }
+        let .Some(ssc) = wmf_alloc_scratch(bytes.len()) else { return .None }
+        defer wmf_free_scratch(ssc)
+        port_guest_mem.GuestMemSys.write_from(ssc.0, bytes, bytes.len())
+        let q: [u64; 6] = [0u64, 0u64, ssc.0, bytes.len(), 0u64, 0u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, q) else { return .None }
+        let need = wmf_i32_lo(r0)
+        if need <= 0i32 { return .None }
+        let nu = need.cast_unsigned().to_u64()
+        let .Some(dsc) = wmf_alloc_scratch(nu * 2u64) else { return .None }
+        defer wmf_free_scratch(dsc)
+        let c: [u64; 6] = [0u64, 0u64, ssc.0, bytes.len(), dsc.0, nu]
+        let .Some(r1) = wmf_fwd_r0(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, c) else { return .None }
+        let got = wmf_i32_lo(r1)
+        if got <= 0i32 { return .None }
+        .Some(wmf_read_scratch_u16s(dsc.0, got.cast_unsigned().to_u64()))
+    }
+    fn is_external_media_event(_ptr_va: u64) -> bool { false }
+    fn create_external_media_event(
+        met: u32,
+        ext_guid: win32_mfplat_core.Guid,
+        hr_status: i32,
+        pv_va: u64,
+    ) -> win32_mfplat_core.HostHrPtrResult {
+        wmf_pc_hp(wmf_create_media_event(sh, WMF_BAND_MFPLAT_CORE, met, wmf_pc_guid(ext_guid), hr_status, pv_va))
+    }
+    fn create_external_dxgi_manager() -> Result<(u32, u64), win32_mfplat_core.HostHrResult> {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(.Handled(WMF_E_OUTOFMEMORY)) }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let a: [u64; 2] = [sc.0, sc.0 + 8u64]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "mfplat.dll", "MFCreateDXGIDeviceManager", a) else {
+            return .Err(.Unavailable)
+        }
+        if hr < 0i32 { return .Err(.Handled(hr)) }
+        .Ok((port_guest_mem.GuestMemSys.rd_u32(sc.0), port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)))
+    }
+    fn create_external_property_store() -> win32_mfplat_core.HostHrPtrResult {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else {
+            return .Handled { hr: WMF_E_OUTOFMEMORY, ptr: 0u64 }
+        }
+        defer wmf_free_scratch(sc)
+        // IID_IPropertyStore = {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+        let iid = wmf_guid_bytes_parts(
+            0x886D_8EEBu32, 0x8CF2u16, 0x4446u16,
+            [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8],
+        )
+        wmf_stage_guid(sc.0, iid)
+        let a: [u64; 1] = [sc.0]
+        wmf_pc_hp(wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "propsys.dll", "PSCreateMemoryPropertyStore", a))
+    }
+    fn create_external_tracked_sample() -> win32_mfplat_core.HostHrPtrResult { .Unavailable }
+    fn stream_over_ras(unk_va: u64) -> Result<u64, i32> {
+        let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        // IID_IStream = {0000000C-0000-0000-C000-000000000046}
+        let iid = wmf_guid_bytes_parts(0x0000_000Cu32, 0u16, 0u16, [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8])
+        wmf_stage_guid(sc.0, iid)
+        let a: [u64; 2] = [unk_va, sc.0]
+        match wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_CORE, "shcore.dll", "CreateStreamOverRandomAccessStream", a) {
+            .Some((hr, ptr)) => if hr >= 0i32 { .Ok(ptr) } else { .Err(hr) }
+            .None => .Err(WMF_E_NOTIMPL)
+        }
+    }
+    fn protect_stream_descriptor(
+        sd_va: u64,
+        major: win32_mfplat_core.Guid,
+        subtype: win32_mfplat_core.Guid,
+    ) -> i32 {
+        let maj_b = win32_mfplat_b.Guid { d1: major.d1, d2: major.d2, d3: major.d3, d4: major.d4 }
+        let sub_b = win32_mfplat_b.Guid { d1: subtype.d1, d2: subtype.d2, d3: subtype.d3, d4: subtype.d4 }
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, 0u64) {
+                .Claimed { lease, value } => {
+                    let hr = if value.is_empty() {
+                        WMF_E_INVALIDARG
+                    } else {
+                        wmf_pb_protect_sd(sh, mut value[0], sd_va, maj_b, sub_b)
+                    }
+                    tbl.release<Vec<win32_mfplat_b.MfplatBState>>(SLOT_MFPLAT_B, move lease, move value)
+                    hr
+                }
+                .Reentrant | .Contended | .Invalid => WMF_E_NOTIMPL
+            }
+        }
+    }
+    fn url_create_from_path(path: [u16]) -> Option<Result<(i32, Vec<u16>), i32>> {
+        let in_bytes = (path.len() + 1u64) * 2u64
+        let out_cch: u64 = 4096u64
+        let .Some(sc) = wmf_alloc_scratch(in_bytes + out_cch * 2u64 + 16u64) else {
+            return .Some(.Err(WMF_E_OUTOFMEMORY))
+        }
+        defer wmf_free_scratch(sc)
+        if !wmf_stage_u16z(sc.0, in_bytes, path) { return .Some(.Err(WMF_E_INVALIDARG)) }
+        let out_va = sc.0 + in_bytes
+        let cch_va = out_va + out_cch * 2u64
+        port_guest_mem.GuestMemSys.wr_u32(cch_va, out_cch.to_u32())
+        let a: [u64; 4] = [sc.0, out_va, cch_va, 0u64]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "shlwapi.dll", "UrlCreateFromPathW", a) else {
+            return .None
+        }
+        if hr < 0i32 { return .Some(.Err(hr)) }
+        let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64(), out_cch)
+        .Some(.Ok((hr, wmf_read_scratch_u16s(out_va, n))))
+    }
+    fn path_create_from_url(url: [u16]) -> Option<Result<Vec<u16>, i32>> {
+        let in_bytes = (url.len() + 1u64) * 2u64
+        let out_cch: u64 = 4096u64
+        let .Some(sc) = wmf_alloc_scratch(in_bytes + out_cch * 2u64 + 16u64) else {
+            return .Some(.Err(WMF_E_OUTOFMEMORY))
+        }
+        defer wmf_free_scratch(sc)
+        if !wmf_stage_u16z(sc.0, in_bytes, url) { return .Some(.Err(WMF_E_INVALIDARG)) }
+        let out_va = sc.0 + in_bytes
+        let cch_va = out_va + out_cch * 2u64
+        port_guest_mem.GuestMemSys.wr_u32(cch_va, out_cch.to_u32())
+        let a: [u64; 4] = [sc.0, out_va, cch_va, 0u64]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MFPLAT_CORE, "shlwapi.dll", "PathCreateFromUrlW", a) else {
+            return .None
+        }
+        if hr < 0i32 { return .Some(.Err(hr)) }
+        let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64(), out_cch)
+        .Some(.Ok(wmf_read_scratch_u16s(out_va, n)))
+    }
+    fn register_local_scheme_handler(_scheme: str, _activate_va: u64) -> win32_mfplat_core.HostHrResult {
+        .Unavailable
+    }
+    fn register_local_byte_stream_handler(
+        _ext: Option<str>,
+        _mime: Option<str>,
+        _activate_va: u64,
+    ) -> win32_mfplat_core.HostHrResult { .Unavailable }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `WaveMfplatBHost` (`win32-mfplat-b`, slot `0x38`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveMfplatBHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mfplat_b.MfplatBHost needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
+    fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
+    fn is_external_internal_vtable_target(_target: u64) -> bool { false }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        wmf_call_guest(sh, WMF_BAND_MFPLAT_B, fn_va, args)
+    }
+    fn call_guest_xmm(fn_va: u64, args: [u64], xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Option<u64> {
+        let xmm: [u64; 4] = [xmm0, xmm1, xmm2, xmm3]
+        let mask = (if xmm0 != 0u64 { 1u32 } else { 0u32 })
+            | (if xmm1 != 0u64 { 2u32 } else { 0u32 })
+            | (if xmm2 != 0u64 { 4u32 } else { 0u32 })
+            | (if xmm3 != 0u64 { 8u32 } else { 0u32 })
+        wmf_call_guest_xmm(sh, WMF_BAND_MFPLAT_B, fn_va, args, xmm, mask)
+    }
+
+    fn co_task_mem_alloc(bytes: u64) -> win32_mfplat_b.HostPtrResult {
+        match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
+    }
+    fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
+    fn sys_alloc_string_len(units: [u16]) -> u64 { wmf_bstr_alloc_units(units) ?? 0u64 }
+
+    fn mf_create_attributes(initial_size: u32) -> (i32, u64) {
+        let a: [u64; 1] = [initial_size.to_u64()]
+        wmf_mf_op_hr_ptr(2u64, a) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_media_type() -> (i32, u64) {
+        let empty: [u64; 0] = []
+        wmf_mf_op_hr_ptr(3u64, empty) ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_video_media_type(format_va: u64) -> (i32, u64) {
+        let a: [u64; 1] = [format_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFCreateVideoMediaType", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_create_dxgi_surface_buffer(
+        riid_va: u64,
+        surface_va: u64,
+        subresource: u32,
+        bottom_up: i32,
+    ) -> (i32, u64) {
+        let a: [u64; 4] = [riid_va, surface_va, subresource.to_u64(), wmf_i32_u64(bottom_up)]
+        wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFCreateDXGISurfaceBuffer", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_wrap_media_type(
+        original_va: u64,
+        major: win32_mfplat_b.Guid,
+        subtype: win32_mfplat_b.Guid,
+    ) -> (i32, u64) {
+        let .Some(sc) = wmf_alloc_scratch(64u64) else { return (WMF_E_OUTOFMEMORY, 0u64) }
+        defer wmf_free_scratch(sc)
+        wmf_stage_guid(sc.0, wmf_pb2_guid(major))
+        wmf_stage_guid(sc.0 + 16u64, wmf_pb2_guid(subtype))
+        let a: [u64; 3] = [original_va, sc.0, sc.0 + 16u64]
+        wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFWrapMediaType", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn is_native_media_type(_mt_va: u64) -> bool { false }
+    fn mf_init_attributes_from_blob(dest_va: u64, data: [u8]) -> i32 {
+        let n = data.len()
+        let .Some(sc) = wmf_alloc_scratch(if n == 0u64 { 16u64 } else { n }) else {
+            return WMF_E_OUTOFMEMORY
+        }
+        defer wmf_free_scratch(sc)
+        if n > 0u64 { port_guest_mem.GuestMemSys.write_from(sc.0, data, n) }
+        let a: [u64; 3] = [dest_va, if n == 0u64 { 0u64 } else { sc.0 }, n]
+        wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFInitAttributesFromBlob", a)
+            ?? WMF_E_NOTIMPL
+    }
+    fn mf_serialize_attributes_to_stream(store_va: u64, options: u32, stream_va: u64) -> i32 {
+        let a: [u64; 3] = [store_va, options.to_u64(), stream_va]
+        wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFSerializeAttributesToStream", a)
+            ?? WMF_E_NOTIMPL
+    }
+    fn mf_deserialize_attributes_from_stream(store_va: u64, options: u32, stream_va: u64) -> i32 {
+        let a: [u64; 3] = [store_va, options.to_u64(), stream_va]
+        wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFDeserializeAttributesFromStream", a)
+            ?? WMF_E_NOTIMPL
+    }
+    fn mf_get_system_time() -> i64 { wmf_mf_system_time(sh, WMF_BAND_MFPLAT_B) ?? 0i64 }
+    fn mf_get_config_dword(key_name: str) -> Result<u32, i32> {
+        let .Some(sc) = wmf_alloc_scratch(8192u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+        defer wmf_free_scratch(sc)
+        if wmf_stage_utf16z(sc.0, 8160u64, key_name).is_none() { return .Err(WMF_E_INVALIDARG) }
+        let out_va = sc.0 + 8160u64
+        port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32)
+        let a: [u64; 3] = [0u64, sc.0, out_va]
+        let .Some(hr) = wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFGetConfigurationDWORD", a) else {
+            return .Err(WMF_E_NOTIMPL)
+        }
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(out_va)) } else { .Err(hr) }
+    }
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> (i32, u64) {
+        let a: [u64; 3] = [obj_va, cb_va, state_va]
+        wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFCreateAsyncResult", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn mf_put_work_item(queue_id: u32, cb_va: u64, state_va: u64) -> i32 {
+        let a: [u64; 3] = [queue_id.to_u64(), cb_va, state_va]
+        wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
+    }
+    fn mf_publish_and_invoke_async(
+        _result_va: u64,
+        _cb_va: u64,
+        _status: i32,
+        _bytes: u32,
+        _generation: u64,
+    ) -> i32 { WMF_E_NOTIMPL }
+    fn is_native_async_result(_obj_va: u64) -> bool { false }
+    fn co_create_instance(
+        clsid: win32_mfplat_b.Guid,
+        clsctx: u32,
+        riid: win32_mfplat_b.Guid,
+    ) -> (i32, u64) {
+        wmf_co_create_instance(wmf_pb2_guid(clsid), 0u64, clsctx, wmf_pb2_guid(riid))
+            ?? (win32_mfplat_b.CLASS_E_CLASSNOTAVAILABLE, 0u64)
+    }
+    fn evr_new_video_sample(_expose_desired: bool) -> (i32, u64) {
+        let a: [u64; 1] = [0u64]
+        wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "evr.dll", "MFCreateVideoSampleFromSurface", a)
+            ?? (WMF_E_NOTIMPL, 0u64)
+    }
+    fn evr_attach_sample_lease(_sample_va: u64, _lease_id: u64) -> bool { false }
+
+    fn active_generation() -> Option<u64> { .None }
+    fn started_platform_state() -> Option<win32_mfplat_b.PlatformGenState> { .None }
+    fn mf_sockets_active() -> bool { false }
+    fn private_workqueues() -> bool { false }
+    fn ensure_io_port(generation: u64) -> u64 {
+        if wmf_shared_lookup(WMF_KIND_IOCP, generation) is .Some((existing, _)) {
+            if existing != 0u64 { return existing }
+        }
+        let a: [u64; 4] = [win32_abi_core.INVALID_HANDLE_VALUE, 0u64, 0u64, 0u64]
+        let .Some(h) = wmf_fwd_r0(port_wave_abi.WAVE_OP_IOCP_OP, 0u64, a) else { return 0u64 }
+        if h != 0u64 { let _ = wmf_shared_reg(WMF_KIND_IOCP, generation, h, 0u64) }
+        h
+    }
+    fn retire_io_port(generation: u64) {
+        if wmf_shared_remove(WMF_KIND_IOCP, generation) is .Some((h, _)) {
+            wmf_file_close(h)
+        }
+    }
+    fn join_io_port(file_handle: u64, port_handle: u64) -> i32 {
+        let a: [u64; 4] = [file_handle, port_handle, file_handle, 0u64]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if wmf_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 0u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return WMF_E_NOTIMPL
+        }
+        if rep.r0 != 0u64 { win32_abi_core.S_OK } else { wmf_hr_nz(rep.win32_err, WMF_E_FAIL) }
+    }
+    fn get_computer_name(format: u32) -> Result<str, u32> {
+        let .Some(sc) = wmf_alloc_scratch(2048u64) else {
+            return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 1024u64, 512u32)
+        let a: [u64; 3] = [format.to_u64(), sc.0, sc.0 + 1024u64]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wmf_call_export(sh, WMF_BAND_MFPLAT_B, "kernel32.dll", "GetComputerNameExW", a, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            if rep.r0 != 0u64 { return .Ok(wmf_read_scratch_utf16z(sc.0, 512u64)) }
+            return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { win32_abi_core.ERROR_INVALID_PARAMETER })
+        }
+        let empty: [u8; 0] = []
+        match wmf_call_buf_out(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64, 0u64, empty, 256u64) {
+            .Ok((bytes, _)) => match (try std.text.from_utf8(bytes)) {
+                .Ok(s) => .Ok(move s)
+                .Err(_) => .Err(win32_abi_core.ERROR_NOT_SUPPORTED)
+            }
+            .Err((_, w32)) => .Err(if w32 != 0u32 { w32 } else { win32_abi_core.ERROR_NOT_SUPPORTED })
+        }
+    }
+
+    fn hkcr_open(subkey: str, create: bool) -> Result<u64, u32> {
+        if create {
+            wmf_reg_create(WMF_HKEY_CLASSES_ROOT, subkey, WMF_KEY_ALL_ACCESS)
+        } else {
+            wmf_reg_open(WMF_HKEY_CLASSES_ROOT, subkey, WMF_KEY_READ)
+        }
+    }
+    fn hkcr_close(key: u64) { wmf_reg_close(key) }
+    fn hkcr_delete(subkey: str) -> u32 { wmf_reg_delete_key(WMF_HKEY_CLASSES_ROOT, 3u64, subkey) }
+    fn hkcr_enum_subkey(key: u64, index: u32) -> win32_mfplat_b.HostRegEnum {
+        match wmf_reg_enum_key(key, index) {
+            .Ok(s) => .Ok(move s)
+            .Err(e) => if e == WMF_ERR_NO_MORE_ITEMS { .NoMoreItems } else { .Err(e) }
+        }
+    }
+    fn hkcr_query_value(key: u64, name: str) -> win32_mfplat_b.HostRegValue {
+        match wmf_reg_query(key, name) {
+            .Ok((kind, data)) => .Ok { kind, data: move data }
+            .Err(e) => if e == win32_abi_core.ERROR_FILE_NOT_FOUND { .NotFound } else { .Err(e) }
+        }
+    }
+    fn hkcr_set_value(key: u64, name: str, kind: u32, data: [u8]) -> u32 {
+        wmf_reg_set(key, name, kind, data)
+    }
+
+    fn wsa_startup() -> u32 {
+        let .Some(sc) = wmf_alloc_scratch(1024u64) else { return win32_mfplat_b.WSAEINVAL }
+        defer wmf_free_scratch(sc)
+        let a: [u64; 2] = [0x0202u64, sc.0]
+        wmf_u32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 7u64, a) ?? win32_mfplat_b.WSAEOPNOTSUPP.to_u64())
+    }
+    fn wsa_cleanup() {
+        let empty: [u64; 0] = []
+        let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 8u64, empty)
+    }
+    fn wsa_last_error() -> u32 { wmf_wsa_last_err() }
+    fn wsa_socket(family: i32, sock_type: i32, protocol: i32, flags: u32) -> u64 {
+        let a: [u64; 6] = [
+            wmf_i32_u64(family), wmf_i32_u64(sock_type), wmf_i32_u64(protocol),
+            0u64, 0u64, flags.to_u64(),
+        ]
+        wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 1u64, a) ?? win32_mfplat_b.INVALID_SOCKET
+    }
+    fn wsa_closesocket(sock: u64) -> i32 {
+        let a: [u64; 1] = [sock]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 2u64, a) ?? std.u64.MAX)
+    }
+    fn wsa_shutdown(sock: u64, how: i32) -> i32 {
+        let a: [u64; 2] = [sock, wmf_i32_u64(how)]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 3u64, a) ?? std.u64.MAX)
+    }
+    fn wsa_bind(sock: u64, addr: [u8]) -> i32 {
+        if addr.is_empty() { return -1i32 }
+        let .Some(sc) = wmf_alloc_scratch(addr.len()) else { return -1i32 }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.write_from(sc.0, addr, addr.len())
+        let a: [u64; 3] = [sock, sc.0, addr.len()]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 0u64, a) ?? std.u64.MAX)
+    }
+    fn wsa_listen(sock: u64, backlog: i32) -> i32 {
+        let a: [u64; 2] = [sock, wmf_i32_u64(backlog)]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 1u64, a) ?? std.u64.MAX)
+    }
+    fn wsa_getsockname(sock: u64) -> Result<Vec<u8>, u32> { wmf_wsa_getname(sock, 10u64) }
+    fn wsa_getpeername(sock: u64) -> Result<Vec<u8>, u32> { wmf_wsa_getname(sock, 11u64) }
+    fn wsa_getsockopt(sock: u64, level: i32, optname: i32, max_len: u32) -> Result<Vec<u8>, u32> {
+        let cap = std.num.min(max_len.to_u64(), 65536u64)
+        let .Some(sc) = wmf_alloc_scratch(cap + 16u64) else { return .Err(win32_mfplat_b.WSAEINVAL) }
+        defer wmf_free_scratch(sc)
+        let len_va = sc.0 + cap
+        port_guest_mem.GuestMemSys.wr_u32(len_va, cap.to_u32())
+        let a: [u64; 5] = [sock, wmf_i32_u64(level), wmf_i32_u64(optname), sc.0, len_va]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, a) else {
+            return .Err(win32_mfplat_b.WSAEOPNOTSUPP)
+        }
+        if wmf_i32_lo(r0) != 0i32 { return .Err(wmf_wsa_last_err()) }
+        let n = std.num.min(port_guest_mem.GuestMemSys.rd_u32(len_va).to_u64(), cap)
+        let out = Vec.zeroed_u8(n)
+        if n > 0u64 { port_guest_mem.GuestMemSys.read_into(sc.0, mut out.view_of_mut(), n) }
+        .Ok(move out)
+    }
+    fn wsa_setsockopt(sock: u64, level: i32, optname: i32, val: [u8]) -> i32 {
+        let n = val.len()
+        let .Some(sc) = wmf_alloc_scratch(if n == 0u64 { 16u64 } else { n }) else { return -1i32 }
+        defer wmf_free_scratch(sc)
+        if n > 0u64 { port_guest_mem.GuestMemSys.write_from(sc.0, val, n) }
+        let a: [u64; 5] = [sock, wmf_i32_u64(level), wmf_i32_u64(optname), sc.0, n]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 6u64, a) ?? std.u64.MAX)
+    }
+    fn wsa_ioctlsocket_u32(sock: u64, cmd: i32, val: u32) -> i32 {
+        let .Some(sc) = wmf_alloc_scratch(16u64) else { return -1i32 }
+        defer wmf_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, val)
+        let a: [u64; 3] = [sock, wmf_i32_u64(cmd), sc.0]
+        wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 4u64, a) ?? std.u64.MAX)
+    }
+    fn submit_socket_op(
+        _op_id: u64,
+        _sock: u64,
+        _protocol: i32,
+        _flags: u32,
+        _kind: win32_mfplat_b.SocketOpKind,
+        _payload: [u8],
+        _remote: [u8],
+        _recv_buf_va: u64,
+        _recv_len: u32,
+        _remote_out_va: u64,
+        _generation: u64,
+    ) -> i32 { WMF_E_NOTIMPL }
+    fn submit_accept_op(_op_id: u64, _listen_sock: u64, _family: u16, _generation: u64) -> i32 {
+        WMF_E_NOTIMPL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. `WaveMfreadwriteExtHost` (`win32-mfreadwrite-ext`, slot `0x39`)
+// ---------------------------------------------------------------------------
+
+priv fn wmf_rw_com(opt: Option<(i32, u64)>) -> win32_mfreadwrite_ext.HostComResult {
+    match opt {
+        .Some((hr, ptr)) => win32_mfreadwrite_ext.HostComResult { hr, ptr }
+        .None => win32_mfreadwrite_ext.HostComResult { hr: WMF_E_NOTIMPL, ptr: 0u64 }
+    }
+}
+
+priv layer WaveMfreadwriteExtHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_mfreadwrite_ext.MfreadwriteExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer port_wave_abi.shared_table_release(move sh)
+
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wmf_probe(addr, len, write))
+    }
+    fn is_code_ptr(addr: u64) -> Option<bool> { .Some(wmf_is_callable(addr)) }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wmf_call_guest(sh, WMF_BAND_MFREADWRITE_EXT, fn_va, a)
+    }
+
+    fn mf_create_presentation_clock() -> win32_mfreadwrite_ext.HostComResult {
+        let empty: [u64; 0] = []
+        wmf_rw_com(wmf_export_hr_ptr(sh, WMF_BAND_MFREADWRITE_EXT, "mf.dll", "MFCreatePresentationClock", empty))
+    }
+    fn mf_create_system_time_source() -> win32_mfreadwrite_ext.HostComResult {
+        let empty: [u64; 0] = []
+        wmf_rw_com(wmf_export_hr_ptr(sh, WMF_BAND_MFREADWRITE_EXT, "mfplat.dll", "MFCreateSystemTimeSource", empty))
+    }
+    fn mf_get_service(
+        punk_va: u64,
+        service: port_bytes.Guid,
+        iid: port_bytes.Guid,
+    ) -> win32_mfreadwrite_ext.HostComResult {
+        wmf_rw_com(wmf_get_service(sh, WMF_BAND_MFREADWRITE_EXT, punk_va, wmf_pb_bytes(service), wmf_pb_bytes(iid)))
+    }
+    fn mf_get_system_time() -> i64 { wmf_mf_system_time(sh, WMF_BAND_MFREADWRITE_EXT) ?? 0i64 }
+    fn mf_shutdown_object(punk_va: u64) -> i32 {
+        let a: [u64; 1] = [punk_va]
+        wmf_export_hr(sh, WMF_BAND_MFREADWRITE_EXT, "mf.dll", "MFShutdownObject", a) ?? WMF_E_NOTIMPL
+    }
+    fn mf_create_sample() -> win32_mfreadwrite_ext.HostComResult {
+        let empty: [u64; 0] = []
+        wmf_rw_com(wmf_mf_op_hr_ptr(5u64, empty))
+    }
+    fn mf_create_aligned_memory_buffer(max_len: u32, alignment: u32) -> win32_mfreadwrite_ext.HostComResult {
+        let a: [u64; 2] = [max_len.to_u64(), alignment.to_u64()]
+        wmf_rw_com(wmf_export_hr_ptr(sh, WMF_BAND_MFREADWRITE_EXT, "mfplat.dll", "MFCreateAlignedMemoryBuffer", a))
+    }
+    fn writer_encoder(
+        _input_mt_va: u64,
+        _target_mt_va: u64,
+        _major: port_bytes.Guid,
+        _params_va: u64,
+    ) -> win32_mfreadwrite_ext.HostEncoderMftResult {
+        win32_mfreadwrite_ext.HostEncoderMftResult {
+            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
+            ptr: 0u64
+            category: port_bytes.Guid.nil()
+        }
+    }
+    fn create_resampler_mft() -> win32_mfreadwrite_ext.HostComResult {
+        let .Some(sc) = wmf_alloc_scratch(96u64) else {
+            return win32_mfreadwrite_ext.HostComResult { hr: WMF_E_OUTOFMEMORY, ptr: 0u64 }
+        }
+        defer wmf_free_scratch(sc)
+        let clsid = wmf_guid_bytes_parts(
+            0xF447_B69Eu32, 0x1884u16, 0x4A7Eu16,
+            [0x80u8, 0x55u8, 0x34u8, 0x6Fu8, 0x74u8, 0xD6u8, 0xEDu8, 0xB3u8],
+        )
+        let iid_cf = wmf_guid_bytes_parts(
+            0x0000_0001u32, 0u16, 0u16, [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8],
+        )
+        let iid_mft = wmf_guid_bytes_parts(
+            0xBF94_C121u32, 0x5B05u16, 0x4E6Fu16,
+            [0x80u8, 0x00u8, 0xBAu8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4Du8],
+        )
+        wmf_stage_guid(sc.0, clsid)
+        wmf_stage_guid(sc.0 + 16u64, iid_cf)
+        wmf_stage_guid(sc.0 + 32u64, iid_mft)
+        let pp_cf = sc.0 + 48u64
+        let pp_mft = sc.0 + 56u64
+        port_guest_mem.GuestMemSys.wr_u64(pp_cf, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp_mft, 0u64)
+        let ga: [u64; 3] = [sc.0, sc.0 + 16u64, pp_cf]
+        let .Some(hr_cf) = wmf_export_hr(sh, WMF_BAND_MFREADWRITE_EXT, "resampledmo.dll", "DllGetClassObject", ga) else {
+            return win32_mfreadwrite_ext.HostComResult {
+                hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
+                ptr: 0u64
+            }
+        }
+        let cf = port_guest_mem.GuestMemSys.rd_u64(pp_cf)
+        if hr_cf < 0i32 || cf == 0u64 {
+            return win32_mfreadwrite_ext.HostComResult {
+                hr: if hr_cf < 0i32 { hr_cf } else { win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND }
+                ptr: 0u64
+            }
+        }
+        defer wmf_com_release(sh, WMF_BAND_MFREADWRITE_EXT, cf)
+        let ca: [u64; 3] = [0u64, sc.0 + 32u64, pp_mft]
+        let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MFREADWRITE_EXT, cf, 3u32, ca) else {
+            return win32_mfreadwrite_ext.HostComResult {
+                hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
+                ptr: 0u64
+            }
+        }
+        win32_mfreadwrite_ext.HostComResult {
+            hr: wmf_i32_lo(r0)
+            ptr: port_guest_mem.GuestMemSys.rd_u64(pp_mft)
+        }
+    }
+    fn prop_variant_clear(pv_va: u64) -> i32 { wmf_prop_variant_clear(pv_va) ?? WMF_E_NOTIMPL }
+    fn wait_finalize(_writer_va: u64) -> Option<i32> { .None }
+
+    fn file_open_output(win_path: str) -> win32_mfreadwrite_ext.HostHandleResult {
+        match wmf_file_open(
+            win_path, WMF_GENERIC_WRITE, WMF_FILE_SHARE_READ, WMF_CREATE_ALWAYS, WMF_FILE_ATTR_NORMAL,
+        ) {
+            .Ok(h) => {
+                if wmf_file_type(h) != WMF_FILE_TYPE_DISK {
+                    wmf_file_close(h)
+                    return win32_mfreadwrite_ext.HostHandleResult { hr: WMF_E_INVALIDARG, handle: 0u64 }
+                }
+                win32_mfreadwrite_ext.HostHandleResult { hr: win32_abi_core.S_OK, handle: h }
+            }
+            .Err(e) => win32_mfreadwrite_ext.HostHandleResult {
+                hr: wmf_hr_nz(e, WMF_E_FAIL)
+                handle: 0u64
+            }
+        }
+    }
+    fn file_write(handle: u64, data: [u8]) -> win32_mfreadwrite_ext.HostWriteResult {
+        match wmf_file_write_vec(handle, data) {
+            .Ok(written) => win32_mfreadwrite_ext.HostWriteResult { hr: win32_abi_core.S_OK, written }
+            .Err(e) => win32_mfreadwrite_ext.HostWriteResult { hr: wmf_hr_nz(e, WMF_E_FAIL), written: 0u64 }
+        }
+    }
+    fn file_seek_start(handle: u64, offset: u64) -> i32 {
+        if offset > std.i64.MAX.cast_unsigned() { return WMF_E_INVALIDARG }
+        match wmf_file_seek(handle, offset.cast_signed(), WMF_FILE_BEGIN) {
+            .Ok(_) => win32_abi_core.S_OK
+            .Err(e) => wmf_hr_nz(e, WMF_E_FAIL)
+        }
+    }
+    fn file_position(handle: u64) -> win32_mfreadwrite_ext.HostPosResult {
+        match wmf_file_seek(handle, 0i64, WMF_FILE_CURRENT) {
+            .Ok(pos) => win32_mfreadwrite_ext.HostPosResult { hr: win32_abi_core.S_OK, pos }
+            .Err(e) => win32_mfreadwrite_ext.HostPosResult { hr: wmf_hr_nz(e, WMF_E_FAIL), pos: 0u64 }
+        }
+    }
+    fn file_flush(handle: u64) -> i32 {
+        let e = wmf_file_flush(handle)
+        if e == 0u32 { win32_abi_core.S_OK } else { wmf_hr_nz(e, WMF_E_FAIL) }
+    }
+    fn file_close(handle: u64) { wmf_file_close(handle) }
+
+    // No WaveHost v2 VideoToolbox / AudioToolbox encoder opcodes exist.
+    fn video_encoder_open(
+        _c: win32_mfreadwrite_ext.VideoCodec,
+        _f: win32_mfreadwrite_ext.VideoInputFormat,
+        _w: u32,
+        _h: u32,
+        _fn_: u32,
+        _fd: u32,
+        _br: u32,
+    ) -> win32_mfreadwrite_ext.HostHandleResult {
+        win32_mfreadwrite_ext.HostHandleResult {
+            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
+            handle: 0u64
+        }
+    }
+    fn video_encoder_encode(
+        _h: u64,
+        _s: [u8],
+        _hs: bool,
+        _ss: i32,
+        _pts: i64,
+        _dur: i64,
+    ) -> win32_mfreadwrite_ext.HostEncodeResult {
+        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+    }
+    fn video_encoder_flush(_h: u64) -> win32_mfreadwrite_ext.HostEncodeResult {
+        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+    }
+    fn video_encoder_discard(_h: u64) -> i32 { WMF_E_FAIL }
+    fn video_encoder_codec_config(_h: u64) -> Option<Vec<u8>> { .None }
+    fn video_encoder_close(_h: u64) {}
+
+    fn audio_encoder_open(
+        _sr: u32,
+        _ch: u16,
+        _bits: u16,
+        _fl: bool,
+        _br: u32,
+    ) -> win32_mfreadwrite_ext.HostAudioEncOpenResult {
+        win32_mfreadwrite_ext.HostAudioEncOpenResult {
+            hr: win32_mfreadwrite_ext.MF_E_TOPO_CODEC_NOT_FOUND
+            handle: 0u64
+            leading_prime_frames: 0u32
+            audio_specific_config: []
+        }
+    }
+    fn audio_encoder_encode(_h: u64, _pcm: [u8], _eof: bool) -> win32_mfreadwrite_ext.HostEncodeResult {
+        win32_mfreadwrite_ext.HostEncodeResult { hr: WMF_E_FAIL, packets: [] }
+    }
+    fn audio_encoder_reset(_h: u64) -> i32 { WMF_E_FAIL }
+    fn audio_encoder_close(_h: u64) {}
+}
