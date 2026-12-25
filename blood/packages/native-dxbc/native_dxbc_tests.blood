@@ -567,10 +567,11 @@ test "linked sm4 sampler visibility and strict packed filter deferral" {
     let (v, f) = textured_pair()?
     let rs = graphics_root()
     let vs = translate(CompileRequest.new(v, .Some(rs.clone()), shader_types.CompileOptions.default()))?
-    // Strict ordinary float sampling honestly defers to native_dxil::packed_filter.
-    let .Err(e_strict) = run_strict(f, .Some(rs.clone())) else { assert false; return }
-    assert e_strict.is_unsupported()
-    assert e_strict.message().contains("packed_filter")
+    // Strict ordinary float sampling emits the checked pf_packed_filter branch.
+    let ps_strict = run_strict(f, .Some(rs.clone()))?
+    assert ps_strict.msl.contains("pf_packed_filter(")
+    assert ps_strict.msl.contains("pf_footprint(")
+    assert ps_strict.msl.contains("pf_filter_line(")
     // Compat and DebugFaults profiles emit complete standard Metal sampling MSL.
     let ps = translate_with_profile(CompileRequest.new(f, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?
     let ps2 = translate_with_profile(CompileRequest.new(f, .Some(rs.clone()), shader_types.CompileOptions.default()), .Compat, false)?

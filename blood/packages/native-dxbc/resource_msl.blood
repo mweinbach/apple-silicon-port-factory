@@ -16,7 +16,7 @@ priv fn emit_resource_declarations(
     mut types: str,
     mut init: str,
     cfg: EmitConfig,
-) fails { DxbcLowerError } {
+) {
     if bindings.is_empty() {
         return
     }
@@ -40,9 +40,11 @@ priv fn emit_resource_declarations(
         }
     }
     if needs_packed_filter {
-        fail .Unsupported(
-            "strict-mode float texture sampling requires deferred native_dxil::packed_filter (LOD_MSL/PACKED_MSL/CUBE_MSL/token_fetch); select Profile.Compat or Profile.DebugFaults until native-dxil is integrated",
-        )
+        // The LOD rules choose the ordered operand for a single NaN.
+        types.push(PACKED_FILTER_MINMAX_MSL)
+        types.push(LOD_MSL)
+        types.push(PACKED_MSL)
+        types.push(CUBE_MSL)
     }
     if any_typed {
         emit_typed_helpers(mut types)
@@ -191,7 +193,7 @@ priv fn emit_memory_op(
         .RawBuffer | .StructuredBuffer { .. } => emit_buffer_op(p, bindings, m, mut s, cfg)?
         .TypedBuffer(t) => emit_typed_op(m, mut s, scalar_msl(t), fence, cfg)
         .Texture2D(t) | .Texture2DArray(t) | .TextureCube(t) => {
-            emit_texture_op(m, mut s, scalar_msl(t), fence, comparison, cfg)?
+            emit_texture_op(m, mut s, scalar_msl(t), fence, comparison, cfg)
         }
         _ => {}
     }
@@ -431,7 +433,7 @@ priv fn emit_texture_op(
     fence: bool,
     comparison: bool,
     cfg: EmitConfig,
-) fails { DxbcLowerError } {
+) {
     let n = mem_binding_name(m)
     let array = m.resource is .Texture2DArray(_)
     let cube = m.resource is .TextureCube(_)
@@ -590,9 +592,7 @@ priv fn emit_texture_op(
             } else {
                 let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
                 if !cfg.compat && is_ordinary {
-                    fail .Unsupported(
-                        "strict-mode float texture sampling requires deferred native_dxil::packed_filter::token_fetch",
-                    )
+                    emit_half_sample(mut s, n, sam, mode, cube, array, offset)
                 }
                 s.push("    if (min_lod <= float(tex.get_num_mip_levels()-1u)$extra) result = as_type<uint4>($call);\n")
                 s.push("    else result = as_type<uint4>($missing);\n  }\n")

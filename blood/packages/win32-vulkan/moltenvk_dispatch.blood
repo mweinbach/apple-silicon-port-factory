@@ -1,0 +1,1213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Win64 -> MoltenVK (external ICD) forwarding dispatch, handle-owner tracking,
+/// `VK_KHR_win32_surface` -> `VK_EXT_metal_surface` translation,
+/// `VK_KHR_portability_{enumeration,subset}` injection, allocator sanitization,
+/// and Win64 -> AAPCS64 float-arg / >8-arg stack-ABI adaptation.
+///
+/// Zero `port_metal4`, `Metal`, or Objective-C imports.
+namespace win32_vulkan
+
+priv const MVK_SCOPE_GLOBAL: u16 = 0u16
+priv const MVK_SCOPE_INSTANCE: u16 = 1u16
+priv const MVK_SCOPE_PHYS_DEV: u16 = 2u16
+priv const MVK_SCOPE_DEVICE: u16 = 3u16
+priv const MVK_SCOPE_QUEUE: u16 = 4u16
+priv const MVK_SCOPE_CMD_BUF: u16 = 5u16
+
+priv const MVK_RET_VOID: u16 = 0u16
+priv const MVK_RET_U32: u16 = 1u16
+priv const MVK_RET_U64: u16 = 2u16
+
+// Packed slot descriptor (`u16` per canonical export slot `0..255`):
+//   bits 0..3   : argc (`0..11`)
+//   bits 4..6   : scope (`0=Global, 1=Instance, 2=PhysDev, 3=Device, 4=Queue, 5=CmdBuf`)
+//   bits 7..9   : 0-based `pAllocator` arg index (`0` = none, `1..5` = index)
+//   bits 10..11 : return kind (`0=Void, 1=U32/VkResult/VkBool32, 2=U64`)
+priv const MVK_SLOT_META: [u16; 255] = [
+    0x0802u16, // 0: vkGetInstanceProcAddr
+    0x0401u16, // 1: vkEnumerateInstanceVersion
+    0x0403u16, // 2: vkEnumerateInstanceExtensionProperties
+    0x0402u16, // 3: vkEnumerateInstanceLayerProperties
+    0x0483u16, // 4: vkCreateInstance
+    0x0092u16, // 5: vkDestroyInstance
+    0x0413u16, // 6: vkEnumeratePhysicalDevices
+    0x0022u16, // 7: vkGetPhysicalDeviceProperties
+    0x0022u16, // 8: vkGetPhysicalDeviceProperties2
+    0x0022u16, // 9: vkGetPhysicalDeviceFeatures
+    0x0022u16, // 10: vkGetPhysicalDeviceFeatures2
+    0x0022u16, // 11: vkGetPhysicalDeviceMemoryProperties
+    0x0022u16, // 12: vkGetPhysicalDeviceMemoryProperties2
+    0x0023u16, // 13: vkGetPhysicalDeviceQueueFamilyProperties
+    0x0023u16, // 14: vkGetPhysicalDeviceQueueFamilyProperties2
+    0x0023u16, // 15: vkGetPhysicalDeviceFormatProperties
+    0x0023u16, // 16: vkGetPhysicalDeviceFormatProperties2
+    0x0424u16, // 17: vkEnumerateDeviceExtensionProperties
+    0x0524u16, // 18: vkCreateDevice
+    0x0832u16, // 19: vkGetDeviceProcAddr
+    0x0514u16, // 20: vkCreateWin32SurfaceKHR
+    0x0422u16, // 21: vkGetPhysicalDeviceWin32PresentationSupportKHR
+    0x0113u16, // 22: vkDestroySurfaceKHR
+    0x0424u16, // 23: vkGetPhysicalDeviceSurfaceSupportKHR
+    0x0423u16, // 24: vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+    0x0424u16, // 25: vkGetPhysicalDeviceSurfaceFormatsKHR
+    0x0424u16, // 26: vkGetPhysicalDeviceSurfacePresentModesKHR
+    0x00B2u16, // 27: vkDestroyDevice
+    0x0431u16, // 28: vkDeviceWaitIdle
+    0x0034u16, // 29: vkGetDeviceQueue
+    0x0441u16, // 30: vkQueueWaitIdle
+    0x0444u16, // 31: vkQueueSubmit
+    0x0444u16, // 32: vkQueueSubmit2
+    0x0534u16, // 33: vkAllocateMemory
+    0x0133u16, // 34: vkFreeMemory
+    0x0436u16, // 35: vkMapMemory
+    0x0433u16, // 36: vkMapMemory2
+    0x0032u16, // 37: vkUnmapMemory
+    0x0432u16, // 38: vkUnmapMemory2
+    0x0433u16, // 39: vkFlushMappedMemoryRanges
+    0x0433u16, // 40: vkInvalidateMappedMemoryRanges
+    0x0033u16, // 41: vkGetDeviceMemoryCommitment
+    0x0534u16, // 42: vkCreateBuffer
+    0x0133u16, // 43: vkDestroyBuffer
+    0x0033u16, // 44: vkGetBufferMemoryRequirements
+    0x0033u16, // 45: vkGetBufferMemoryRequirements2
+    0x0033u16, // 46: vkGetDeviceBufferMemoryRequirements
+    0x0434u16, // 47: vkBindBufferMemory
+    0x0433u16, // 48: vkBindBufferMemory2
+    0x0832u16, // 49: vkGetBufferDeviceAddress
+    0x0534u16, // 50: vkCreateImage
+    0x0133u16, // 51: vkDestroyImage
+    0x0033u16, // 52: vkGetImageMemoryRequirements
+    0x0033u16, // 53: vkGetImageMemoryRequirements2
+    0x0033u16, // 54: vkGetDeviceImageMemoryRequirements
+    0x0434u16, // 55: vkBindImageMemory
+    0x0433u16, // 56: vkBindImageMemory2
+    0x0034u16, // 57: vkGetImageSubresourceLayout
+    0x0534u16, // 58: vkCreateBufferView
+    0x0133u16, // 59: vkDestroyBufferView
+    0x0534u16, // 60: vkCreateImageView
+    0x0133u16, // 61: vkDestroyImageView
+    0x0534u16, // 62: vkCreateSampler
+    0x0133u16, // 63: vkDestroySampler
+    0x0534u16, // 64: vkCreateDescriptorSetLayout
+    0x0133u16, // 65: vkDestroyDescriptorSetLayout
+    0x0534u16, // 66: vkCreatePipelineLayout
+    0x0133u16, // 67: vkDestroyPipelineLayout
+    0x0534u16, // 68: vkCreateDescriptorPool
+    0x0133u16, // 69: vkDestroyDescriptorPool
+    0x0433u16, // 70: vkResetDescriptorPool
+    0x0433u16, // 71: vkAllocateDescriptorSets
+    0x0434u16, // 72: vkFreeDescriptorSets
+    0x0035u16, // 73: vkUpdateDescriptorSets
+    0x0534u16, // 74: vkCreateFence
+    0x0133u16, // 75: vkDestroyFence
+    0x0433u16, // 76: vkResetFences
+    0x0432u16, // 77: vkGetFenceStatus
+    0x0435u16, // 78: vkWaitForFences
+    0x0534u16, // 79: vkCreateSemaphore
+    0x0133u16, // 80: vkDestroySemaphore
+    0x0433u16, // 81: vkGetSemaphoreCounterValue
+    0x0432u16, // 82: vkSignalSemaphore
+    0x0433u16, // 83: vkWaitSemaphores
+    0x0534u16, // 84: vkCreateEvent
+    0x0133u16, // 85: vkDestroyEvent
+    0x0432u16, // 86: vkGetEventStatus
+    0x0432u16, // 87: vkSetEvent
+    0x0432u16, // 88: vkResetEvent
+    0x0534u16, // 89: vkCreateShaderModule
+    0x0133u16, // 90: vkDestroyShaderModule
+    0x0534u16, // 91: vkCreatePipelineCache
+    0x0133u16, // 92: vkDestroyPipelineCache
+    0x0434u16, // 93: vkGetPipelineCacheData
+    0x0434u16, // 94: vkMergePipelineCaches
+    0x0534u16, // 95: vkCreateRenderPass
+    0x0133u16, // 96: vkDestroyRenderPass
+    0x0534u16, // 97: vkCreateFramebuffer
+    0x0133u16, // 98: vkDestroyFramebuffer
+    0x0636u16, // 99: vkCreateComputePipelines
+    0x0636u16, // 100: vkCreateGraphicsPipelines
+    0x0133u16, // 101: vkDestroyPipeline
+    0x0534u16, // 102: vkCreateCommandPool
+    0x0133u16, // 103: vkDestroyCommandPool
+    0x0433u16, // 104: vkResetCommandPool
+    0x0433u16, // 105: vkAllocateCommandBuffers
+    0x0034u16, // 106: vkFreeCommandBuffers
+    0x0452u16, // 107: vkBeginCommandBuffer
+    0x0451u16, // 108: vkEndCommandBuffer
+    0x0452u16, // 109: vkResetCommandBuffer
+    0x0534u16, // 110: vkCreateSwapchainKHR
+    0x0133u16, // 111: vkDestroySwapchainKHR
+    0x0434u16, // 112: vkGetSwapchainImagesKHR
+    0x0436u16, // 113: vkAcquireNextImageKHR
+    0x0433u16, // 114: vkAcquireNextImage2KHR
+    0x0442u16, // 115: vkQueuePresentKHR
+    0x0053u16, // 116: vkCmdBeginRenderPass
+    0x0052u16, // 117: vkCmdNextSubpass
+    0x0051u16, // 118: vkCmdEndRenderPass
+    0x0052u16, // 119: vkCmdBeginRendering
+    0x0051u16, // 120: vkCmdEndRendering
+    0x0053u16, // 121: vkCmdBindPipeline
+    0x0058u16, // 122: vkCmdBindDescriptorSets
+    0x0056u16, // 123: vkCmdPushConstants
+    0x0055u16, // 124: vkCmdBindVertexBuffers
+    0x0054u16, // 125: vkCmdBindIndexBuffer
+    0x0054u16, // 126: vkCmdSetViewport
+    0x0054u16, // 127: vkCmdSetScissor
+    0x0052u16, // 128: vkCmdSetBlendConstants
+    0x0053u16, // 129: vkCmdSetStencilReference
+    0x0052u16, // 130: vkCmdSetCullMode
+    0x0052u16, // 131: vkCmdSetFrontFace
+    0x0052u16, // 132: vkCmdSetPrimitiveTopology
+    0x0055u16, // 133: vkCmdDraw
+    0x0056u16, // 134: vkCmdDrawIndexed
+    0x0054u16, // 135: vkCmdDispatch
+    0x0055u16, // 136: vkCmdCopyBuffer
+    0x0057u16, // 137: vkCmdCopyImage
+    0x0056u16, // 138: vkCmdCopyBufferToImage
+    0x0056u16, // 139: vkCmdCopyImageToBuffer
+    0x0058u16, // 140: vkCmdBlitImage
+    0x0055u16, // 141: vkCmdFillBuffer
+    0x0055u16, // 142: vkCmdUpdateBuffer
+    0x0056u16, // 143: vkCmdClearColorImage
+    0x0056u16, // 144: vkCmdClearDepthStencilImage
+    0x005Au16, // 145: vkCmdPipelineBarrier
+    0x0052u16, // 146: vkCmdPipelineBarrier2
+    0x0413u16, // 147: vkEnumeratePhysicalDeviceGroups
+    0x0427u16, // 148: vkGetPhysicalDeviceImageFormatProperties
+    0x0423u16, // 149: vkGetPhysicalDeviceImageFormatProperties2
+    0x0423u16, // 150: vkEnumerateDeviceLayerProperties
+    0x0423u16, // 151: vkGetPhysicalDeviceToolProperties
+    0x0423u16, // 152: vkGetPhysicalDeviceSurfaceCapabilities2KHR
+    0x0424u16, // 153: vkGetPhysicalDeviceSurfaceFormats2KHR
+    0x0033u16, // 154: vkGetDeviceQueue2
+    0x0444u16, // 155: vkQueueBindSparse
+    0x0034u16, // 156: vkGetImageSparseMemoryRequirements
+    0x0034u16, // 157: vkGetImageSparseMemoryRequirements2
+    0x0534u16, // 158: vkCreateSamplerYcbcrConversion
+    0x0133u16, // 159: vkDestroySamplerYcbcrConversion
+    0x0033u16, // 160: vkGetDescriptorSetLayoutSupport
+    0x0534u16, // 161: vkCreateDescriptorUpdateTemplate
+    0x0133u16, // 162: vkDestroyDescriptorUpdateTemplate
+    0x0034u16, // 163: vkUpdateDescriptorSetWithTemplate
+    0x0534u16, // 164: vkCreateRenderPass2
+    0x0033u16, // 165: vkGetRenderAreaGranularity
+    0x0033u16, // 166: vkTrimCommandPool
+    0x0035u16, // 167: vkGetDeviceGroupPeerMemoryFeatures
+    0x0534u16, // 168: vkCreateQueryPool
+    0x0133u16, // 169: vkDestroyQueryPool
+    0x0034u16, // 170: vkResetQueryPool
+    0x0438u16, // 171: vkGetQueryPoolResults
+    0x0432u16, // 172: vkSetDebugUtilsObjectNameEXT
+    0x0035u16, // 173: vkGetAccelerationStructureBuildSizesKHR
+    0x0534u16, // 174: vkCreateAccelerationStructureKHR
+    0x0133u16, // 175: vkDestroyAccelerationStructureKHR
+    0x0832u16, // 176: vkGetAccelerationStructureDeviceAddressKHR
+    0x04B3u16, // 177: vkCreateDeferredOperationKHR
+    0x0133u16, // 178: vkDestroyDeferredOperationKHR
+    0x0432u16, // 179: vkGetDeferredOperationMaxConcurrencyKHR
+    0x0432u16, // 180: vkGetDeferredOperationResultKHR
+    0x0432u16, // 181: vkDeferredOperationJoinKHR
+    0x06B7u16, // 182: vkCreateRayTracingPipelinesKHR
+    0x0436u16, // 183: vkGetRayTracingShaderGroupHandlesKHR
+    0x0054u16, // 184: vkCmdResetQueryPool
+    0x0054u16, // 185: vkCmdBeginQuery
+    0x0053u16, // 186: vkCmdEndQuery
+    0x0054u16, // 187: vkCmdWriteTimestamp
+    0x0054u16, // 188: vkCmdWriteTimestamp2
+    0x0058u16, // 189: vkCmdCopyQueryPoolResults
+    0x0052u16, // 190: vkCmdBeginDebugUtilsLabelEXT
+    0x0051u16, // 191: vkCmdEndDebugUtilsLabelEXT
+    0x0052u16, // 192: vkCmdInsertDebugUtilsLabelEXT
+    0x0056u16, // 193: vkCmdPushDescriptorSetKHR
+    0x0057u16, // 194: vkCmdResolveImage
+    0x0055u16, // 195: vkCmdDrawIndirect
+    0x0055u16, // 196: vkCmdDrawIndexedIndirect
+    0x0053u16, // 197: vkCmdDispatchIndirect
+    0x0054u16, // 198: vkCmdBuildAccelerationStructuresKHR
+    0x0052u16, // 199: vkCmdCopyAccelerationStructureKHR
+    0x0056u16, // 200: vkCmdWriteAccelerationStructuresPropertiesKHR
+    0x0054u16, // 201: vkCmdDrawMeshTasksEXT
+    0x0055u16, // 202: vkCmdDrawMeshTasksIndirectEXT
+    0x0057u16, // 203: vkCmdDrawMeshTasksIndirectCountEXT
+    0x0058u16, // 204: vkCmdTraceRaysKHR
+    0x0057u16, // 205: vkCmdBindVertexBuffers2
+    0x0053u16, // 206: vkCmdSetViewportWithCount
+    0x0053u16, // 207: vkCmdSetScissorWithCount
+    0x0052u16, // 208: vkCmdSetLineWidth
+    0x0054u16, // 209: vkCmdSetDepthBias
+    0x0052u16, // 210: vkCmdSetDepthBiasEnable
+    0x0053u16, // 211: vkCmdSetDepthBounds
+    0x0052u16, // 212: vkCmdSetDepthBoundsTestEnable
+    0x0052u16, // 213: vkCmdSetDepthTestEnable
+    0x0052u16, // 214: vkCmdSetDepthWriteEnable
+    0x0052u16, // 215: vkCmdSetDepthCompareOp
+    0x0052u16, // 216: vkCmdSetStencilTestEnable
+    0x0056u16, // 217: vkCmdSetStencilOp
+    0x0053u16, // 218: vkCmdSetStencilCompareMask
+    0x0053u16, // 219: vkCmdSetStencilWriteMask
+    0x0052u16, // 220: vkCmdSetRasterizerDiscardEnable
+    0x0052u16, // 221: vkCmdSetPrimitiveRestartEnable
+    0x0052u16, // 222: vkCmdSetPolygonModeEXT
+    0x0052u16, // 223: vkCmdSetDepthClampEnableEXT
+    0x0052u16, // 224: vkCmdSetDepthClipEnableEXT
+    0x0052u16, // 225: vkCmdSetPatchControlPointsEXT
+    0x0052u16, // 226: vkCmdSetDeviceMask
+    0x0053u16, // 227: vkCmdBeginRenderPass2
+    0x0053u16, // 228: vkCmdNextSubpass2
+    0x0052u16, // 229: vkCmdEndRenderPass2
+    0x0052u16, // 230: vkCmdCopyBuffer2
+    0x0052u16, // 231: vkCmdCopyImage2
+    0x0052u16, // 232: vkCmdCopyBufferToImage2
+    0x0052u16, // 233: vkCmdCopyImageToBuffer2
+    0x0052u16, // 234: vkCmdBlitImage2
+    0x0052u16, // 235: vkCmdResolveImage2
+    0x0053u16, // 236: vkCmdSetEvent
+    0x0053u16, // 237: vkCmdSetEvent2
+    0x0053u16, // 238: vkCmdResetEvent
+    0x0053u16, // 239: vkCmdResetEvent2
+    0x005Bu16, // 240: vkCmdWaitEvents
+    0x0054u16, // 241: vkCmdWaitEvents2
+    0x0053u16, // 242: vkCmdExecuteCommands
+    0x0057u16, // 243: vkCmdDrawIndirectCount
+    0x0057u16, // 244: vkCmdDrawIndexedIndirectCount
+    0x0534u16, // 245: vkCreatePrivateDataSlot
+    0x0133u16, // 246: vkDestroyPrivateDataSlot
+    0x0435u16, // 247: vkSetPrivateData
+    0x0035u16, // 248: vkGetPrivateData
+    0x0832u16, // 249: vkGetBufferOpaqueCaptureAddress
+    0x0832u16, // 250: vkGetBufferOpaqueCaptureAddressKHR
+    0x0034u16, // 251: vkGetDeviceImageSparseMemoryRequirements
+    0x0034u16, // 252: vkGetDeviceImageSparseMemoryRequirementsKHR
+    0x0055u16, // 253: vkCmdPushDescriptorSetWithTemplateKHR
+    0x0055u16, // 254: vkCmdPushDescriptorSetWithTemplate
+]
+
+/// Return the 0-based `VkAllocationCallbacks *` argument index sanitized to `NULL`
+/// for canonical dispatch slot `slot`, or `.None` if the command takes none.
+pub fn mvk_slot_allocator_index(slot: u64) -> Option<u64> {
+    if slot >= VULKAN_EXPORT_COUNT {
+        return .None
+    }
+    let idx = ((MVK_SLOT_META[slot] >> 7) & 7u16).to_u64()
+    if idx == 0u64 { .None } else { .Some(idx) }
+}
+
+priv fn mvk_incompatible_ret_for_slot(slot: u64) -> u64 {
+    if slot == 0u64 || slot == 19u64 || slot >= VULKAN_EXPORT_COUNT {
+        return 0u64
+    }
+    let ret_kind = (MVK_SLOT_META[slot] >> 10) & 3u16
+    if ret_kind == MVK_RET_VOID || ret_kind == MVK_RET_U64 {
+        0u64
+    } else if slot == 21u64 || slot == 179u64 {
+        0u64
+    } else {
+        vk_ret(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER)
+    }
+}
+
+priv fn mvk_err_ret_for_slot(slot: u64, code: i32) -> u64 {
+    if slot == 0u64 || slot == 19u64 || slot >= VULKAN_EXPORT_COUNT {
+        return 0u64
+    }
+    let ret_kind = (MVK_SLOT_META[slot] >> 10) & 3u16
+    if ret_kind == MVK_RET_U32 && slot != 21u64 && slot != 179u64 {
+        vk_ret(code)
+    } else {
+        0u64
+    }
+}
+
+priv struct MvkInstanceEntry {
+    pub win32_surface_enabled: bool
+    pub surface_enabled: bool
+    pub surface_caps2_enabled: bool
+    pub create_metal_surface_fn: u64
+    pub create_macos_surface_fn: u64
+    pub destroy_surface_fn: u64
+    pub gdpa_fallback_fn: u64
+    pub procs: Map<u64, u64>
+}
+
+priv struct MvkDeviceEntry {
+    pub instance: u64
+    pub physical_device: u64
+    pub gdpa_fn: u64
+    pub procs: Map<u64, u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct MvkCmdBufOwner {
+    pub device: u64
+    pub pool: u64
+}
+
+priv struct MoltenVkState {
+    pub driver: MoltenVkDriver
+    pub caps: MoltenVkInstanceCaps
+    pub global_procs: Map<u64, u64>
+    pub instances: Map<u64, MvkInstanceEntry>
+    pub physical_owners: Map<u64, u64>
+    pub devices: Map<u64, MvkDeviceEntry>
+    pub queue_owners: Map<u64, u64>
+    pub cmd_owners: Map<u64, MvkCmdBufOwner>
+}
+
+priv fn MoltenVkState.new(move driver: MoltenVkDriver) -> MoltenVkState needs { MoltenVkSys } {
+    let caps = driver.probe_instance_caps()
+    MoltenVkState {
+        driver: move driver
+        caps
+        global_procs: Map.new()
+        instances: Map.new()
+        physical_owners: Map.new()
+        devices: Map.new()
+        queue_owners: Map.new()
+        cmd_owners: Map.new()
+    }
+}
+
+priv fn pack_nul_strings(xs: [str]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        buf.push_str(xs[i])
+        buf.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn mvk_instance_permits_slot(ie: MvkInstanceEntry, slot: u64) -> bool {
+    if slot == SLOT_CREATE_WIN32_SURFACE || slot == SLOT_WIN32_PRESENT_SUPPORT {
+        ie.win32_surface_enabled
+    } else if slot >= SLOT_DESTROY_SURFACE && slot <= SLOT_SURFACE_PRESENT_MODES {
+        ie.surface_enabled || ie.win32_surface_enabled
+    } else if slot == SLOT_SURFACE_CAPS2 || slot == SLOT_SURFACE_FORMATS2 {
+        ie.surface_caps2_enabled
+    } else {
+        true
+    }
+}
+
+priv fn mvk_query_gipa_with_aliases(
+    drv: MoltenVkDriver,
+    instance: u64,
+    slot: u64,
+    primary_name: str,
+) -> u64 needs { MoltenVkSys } {
+    let p = drv.get_instance_proc_addr(instance, primary_name)
+    if p != 0u64 { return p }
+    let canon = VULKAN_EXPORT_NAMES[slot]
+    if canon != primary_name {
+        let pc = drv.get_instance_proc_addr(instance, canon)
+        if pc != 0u64 { return pc }
+    }
+    for i in 0u64..VULKAN_LOOKUP_COUNT {
+        if SORTED_PROC_SLOTS[i].to_u64() == slot {
+            let alias = SORTED_PROC_NAMES[i]
+            if alias != primary_name && alias != canon {
+                let pa = drv.get_instance_proc_addr(instance, alias)
+                if pa != 0u64 { return pa }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn mvk_call_gdpa(drv: MoltenVkDriver, gdpa_fn: u64, device: u64, name: str) -> u64 needs { MoltenVkSys } {
+    if gdpa_fn != 0u64 {
+        let nb = std.bytes.of_str(name)
+        return MoltenVkSys.call_gdpa_fn(gdpa_fn, device, nb, nb.len())
+    }
+    drv.get_device_proc_addr(device, name)
+}
+
+priv fn mvk_query_gdpa_with_aliases(
+    drv: MoltenVkDriver,
+    gdpa_fn: u64,
+    device: u64,
+    slot: u64,
+    primary_name: str,
+) -> u64 needs { MoltenVkSys } {
+    let p = mvk_call_gdpa(drv, gdpa_fn, device, primary_name)
+    if p != 0u64 { return p }
+    let canon = VULKAN_EXPORT_NAMES[slot]
+    if canon != primary_name {
+        let pc = mvk_call_gdpa(drv, gdpa_fn, device, canon)
+        if pc != 0u64 { return pc }
+    }
+    for i in 0u64..VULKAN_LOOKUP_COUNT {
+        if SORTED_PROC_SLOTS[i].to_u64() == slot {
+            let alias = SORTED_PROC_NAMES[i]
+            if alias != primary_name && alias != canon {
+                let pa = mvk_call_gdpa(drv, gdpa_fn, device, alias)
+                if pa != 0u64 { return pa }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn mvk_resolve_global(mut mvk: MoltenVkState, slot: u64) -> u64 needs { MoltenVkSys } {
+    if mvk.global_procs.lookup(slot) is .Some(cached) {
+        return cached
+    }
+    let p = mvk_query_gipa_with_aliases(mvk.driver, 0u64, slot, VULKAN_EXPORT_NAMES[slot])
+    mvk.global_procs.insert(slot, p)
+    p
+}
+
+priv fn mvk_resolve_instance(mut mvk: MoltenVkState, instance: u64, slot: u64) -> Result<u64, i32> needs { MoltenVkSys } {
+    let .Some(ie) = mvk.instances.remove(instance) else {
+        return .Err(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    if !mvk_instance_permits_slot(ie, slot) {
+        mvk.instances.insert(instance, move ie)
+        return .Err(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+    let found = match ie.procs.lookup(slot) {
+        .Some(cached) => cached
+        .None => {
+            let p = mvk_query_gipa_with_aliases(mvk.driver, instance, slot, VULKAN_EXPORT_NAMES[slot])
+            ie.procs.insert(slot, p)
+            p
+        }
+    }
+    mvk.instances.insert(instance, move ie)
+    if found == 0u64 {
+        .Err(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    } else {
+        .Ok(found)
+    }
+}
+
+priv fn mvk_resolve_device(mut mvk: MoltenVkState, device: u64, slot: u64) -> Result<u64, i32> needs { MoltenVkSys } {
+    let .Some(de) = mvk.devices.remove(device) else {
+        return .Err(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let found = match de.procs.lookup(slot) {
+        .Some(cached) => cached
+        .None => {
+            let p = mvk_query_gdpa_with_aliases(mvk.driver, de.gdpa_fn, device, slot, VULKAN_EXPORT_NAMES[slot])
+            let resolved = if p != 0u64 {
+                p
+            } else {
+                mvk_query_gipa_with_aliases(mvk.driver, de.instance, slot, VULKAN_EXPORT_NAMES[slot])
+            }
+            de.procs.insert(slot, resolved)
+            resolved
+        }
+    }
+    mvk.devices.insert(device, move de)
+    if found == 0u64 {
+        .Err(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    } else {
+        .Ok(found)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public VulkanBridgeState backend constructors & accessors
+// ---------------------------------------------------------------------------
+
+/// Create a `VulkanBridgeState` backed by an already-opened `MoltenVkDriver`.
+pub fn VulkanBridgeState.with_moltenvk_driver(
+    dispatch_base: u64,
+    move drv: MoltenVkDriver,
+) -> VulkanBridgeState needs { MoltenVkSys } {
+    let st = VulkanBridgeState.new_at(dispatch_base)
+    st.backend_kind = .MoltenVk
+    st.mvk = .Some(MoltenVkState.new(move drv))
+    st
+}
+
+/// Create a `VulkanBridgeState` with an explicit `VulkanBackend` selector and
+/// caller-supplied fallback ICD candidate list (no `std.sys.Env` required).
+pub fn VulkanBridgeState.new_with_backend_candidates(
+    dispatch_base: u64,
+    backend: VulkanBackend,
+    fallback_candidates: [str],
+) -> VulkanBridgeState needs { MoltenVkSys } fails { MoltenVkError } {
+    match backend {
+        .Auto | .Native => VulkanBridgeState.new_at(dispatch_base)
+        .None => {
+            let st = VulkanBridgeState.new_at(dispatch_base)
+            st.backend_kind = .Disabled
+            st
+        }
+        .MoltenVk { .. } => {
+            let .Some(drv) = backend.open_driver_with_candidates(fallback_candidates)? else {
+                fail .Disabled
+            }
+            VulkanBridgeState.with_moltenvk_driver(dispatch_base, move drv)
+        }
+    }
+}
+
+/// Create a `VulkanBridgeState` at `dispatch_base` with an explicit `VulkanBackend`.
+pub fn VulkanBridgeState.new_at_with_backend(
+    dispatch_base: u64,
+    backend: VulkanBackend,
+) -> VulkanBridgeState needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
+    match backend {
+        .Auto | .Native => VulkanBridgeState.new_at(dispatch_base)
+        .None => {
+            let st = VulkanBridgeState.new_at(dispatch_base)
+            st.backend_kind = .Disabled
+            st
+        }
+        .MoltenVk { .. } => {
+            let .Some(drv) = backend.open_driver()? else {
+                fail .Disabled
+            }
+            VulkanBridgeState.with_moltenvk_driver(dispatch_base, move drv)
+        }
+    }
+}
+
+/// Create a `VulkanBridgeState` at `DISPATCH_BASE` with an explicit `VulkanBackend`.
+pub fn VulkanBridgeState.new_with_backend(
+    backend: VulkanBackend,
+) -> VulkanBridgeState needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
+    VulkanBridgeState.new_at_with_backend(DISPATCH_BASE, backend)?
+}
+
+/// Create a `VulkanBridgeState` at `DISPATCH_BASE` honoring `PORT_VULKAN_BACKEND`
+/// and `PORT_VULKAN_DYLIB`. Defaults to native `vulkan-metal`.
+pub fn VulkanBridgeState.from_env() -> VulkanBridgeState needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
+    VulkanBridgeState.new_with_backend(resolve_vulkan_backend_env())?
+}
+
+/// Return the active `VulkanBackend` of `st`.
+pub fn VulkanBridgeState.backend(st: VulkanBridgeState) -> VulkanBackend {
+    match st.backend_kind {
+        .Native => .Native
+        .Disabled => .None
+        .MoltenVk => match st.mvk {
+            .Some(m) => .MoltenVk { dylib_path: .Some(m.driver.loaded_path.clone()) }
+            .None => .MoltenVk { dylib_path: .None }
+        }
+    }
+}
+
+pub fn VulkanBridgeState.is_native(st: VulkanBridgeState) -> bool { st.backend_kind == .Native }
+pub fn VulkanBridgeState.is_moltenvk(st: VulkanBridgeState) -> bool { st.backend_kind == .MoltenVk }
+pub fn VulkanBridgeState.is_disabled(st: VulkanBridgeState) -> bool { st.backend_kind == .Disabled }
+
+/// Destroy `st` and also close any attached `MoltenVkDriver` idempotently.
+pub fn VulkanBridgeState.destroy_with_mvk(
+    mut st: VulkanBridgeState,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, MoltenVkSys } {
+    if std.mem.take(mut st.mvk) is .Some(m) {
+        m.driver.close()
+    }
+    st.destroy()
+}
+
+/// Return probed instance extension capabilities of the attached MoltenVK ICD.
+pub fn VulkanBridgeState.moltenvk_instance_caps(st: VulkanBridgeState) -> MoltenVkInstanceCaps {
+    match st.mvk {
+        .Some(m) => m.caps
+        .None => MoltenVkInstanceCaps {}
+    }
+}
+
+/// Look up a host-only symbol from the attached `MoltenVkDriver` via `dlsym`.
+pub fn VulkanBridgeState.moltenvk_dlsym(st: VulkanBridgeState, name: str) -> u64 needs { MoltenVkSys } {
+    match st.mvk {
+        .Some(m) => m.driver.dlsym(name)
+        .None => 0u64
+    }
+}
+
+/// Query host-only `MoltenVkDriverAbi` on the attached MoltenVK ICD.
+pub fn VulkanBridgeState.moltenvk_driver_abi(
+    st: VulkanBridgeState,
+) -> MoltenVkDriverAbi needs { MoltenVkSys } fails { MoltenVkError } {
+    match st.mvk {
+        .Some(m) => m.driver.query_driver_abi()?
+        .None => fail .Disabled
+    }
+}
+
+/// Return `true` iff the attached MoltenVK ICD exports `portSetShaderMetadataMVK1`.
+pub fn VulkanBridgeState.moltenvk_supports_shader_metadata_v1(st: VulkanBridgeState) -> bool needs { MoltenVkSys } {
+    match st.mvk {
+        .Some(m) => m.driver.supports_shader_metadata_v1()
+        .None => false
+    }
+}
+
+/// Forward host-only `portSetShaderMetadataMVK1` to the attached MoltenVK ICD.
+pub fn VulkanBridgeState.moltenvk_set_shader_metadata_v1(
+    st: VulkanBridgeState,
+    shader_module: u64,
+    meta: MoltenVkShaderMetadataV1,
+) -> i32 needs { MoltenVkSys } fails { MoltenVkError } {
+    match st.mvk {
+        .Some(m) => m.driver.set_shader_metadata_v1(shader_module, meta)?
+        .None => fail .Disabled
+    }
+}
+
+/// Forward host-only `vkSetWorkgroupSizeMVK` to the attached MoltenVK ICD.
+pub fn VulkanBridgeState.moltenvk_set_workgroup_size(
+    st: VulkanBridgeState,
+    shader_module: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+) needs { MoltenVkSys } fails { MoltenVkError } {
+    match st.mvk {
+        .Some(m) => m.driver.set_workgroup_size(shader_module, x, y, z)?
+        .None => fail .Disabled
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoltenVK proc-addr lookup & Win64 dispatch forwarding
+// ---------------------------------------------------------------------------
+
+priv fn mvk_lookup_instance_proc(
+    mut mvk: MoltenVkState,
+    dispatch_base: u64,
+    instance: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    let .Some(slot) = proc_slot_by_name(name) else { return 0u64 }
+    let va = dispatch_base + slot * DISPATCH_STRIDE
+    if slot == 0u64 {
+        return va
+    }
+    if slot < FIRST_INSTANCE_SLOT {
+        if mvk_resolve_global(mut mvk, slot) != 0u64 { return va }
+        return 0u64
+    }
+    if instance == 0u64 {
+        return 0u64
+    }
+    let .Some(ie) = mvk.instances.get_view(instance) else { return 0u64 }
+    if !mvk_instance_permits_slot(ie, slot) {
+        return 0u64
+    }
+    if slot == SLOT_CREATE_WIN32_SURFACE {
+        return if ie.create_metal_surface_fn != 0u64 || ie.create_macos_surface_fn != 0u64 { va } else { 0u64 }
+    }
+    if slot == SLOT_WIN32_PRESENT_SUPPORT {
+        return va
+    }
+    if slot == SLOT_DESTROY_SURFACE {
+        return if ie.destroy_surface_fn != 0u64 { va } else { 0u64 }
+    }
+    if mvk_query_gipa_with_aliases(mvk.driver, instance, slot, name) != 0u64 { va } else { 0u64 }
+}
+
+priv fn mvk_lookup_device_proc(
+    mvk: MoltenVkState,
+    dispatch_base: u64,
+    device: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    if device == 0u64 { return 0u64 }
+    let .Some(slot) = proc_slot_by_name(name) else { return 0u64 }
+    if slot < FIRST_DEVICE_SLOT || slot_is_instance_only(slot) {
+        return 0u64
+    }
+    let .Some(de) = mvk.devices.get_view(device) else { return 0u64 }
+    if mvk_query_gdpa_with_aliases(mvk.driver, de.gdpa_fn, device, slot, name) != 0u64 {
+        dispatch_base + slot * DISPATCH_STRIDE
+    } else {
+        0u64
+    }
+}
+
+/// Resolve `name` via `vkGetInstanceProcAddr` supporting native, MoltenVK, and disabled backends.
+pub fn vk_get_instance_proc_addr_with_mvk(
+    mut st: VulkanBridgeState,
+    instance: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    match st.backend_kind {
+        .Native => vk_get_instance_proc_addr(st, instance, name)
+        .Disabled => 0u64
+        .MoltenVk => {
+            let .Some(mvk) = std.mem.take(mut st.mvk) else { return 0u64 }
+            let out = mvk_lookup_instance_proc(mut mvk, st.dispatch_base, instance, name)
+            st.mvk = .Some(move mvk)
+            out
+        }
+    }
+}
+
+/// Resolve `name` via `vkGetDeviceProcAddr` supporting native, MoltenVK, and disabled backends.
+pub fn vk_get_device_proc_addr_with_mvk(
+    st: VulkanBridgeState,
+    device: u64,
+    name: str,
+) -> u64 needs { MoltenVkSys } {
+    match st.backend_kind {
+        .Native => vk_get_device_proc_addr(st, device, name)
+        .Disabled => 0u64
+        .MoltenVk => match st.mvk {
+            .Some(mvk) => mvk_lookup_device_proc(mvk, st.dispatch_base, device, name)
+            .None => 0u64
+        }
+    }
+}
+
+priv fn mvk_handle_create_instance(
+    mut mvk: MoltenVkState,
+    ci_va: u64,
+    out_inst_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+    if out_inst_va != 0u64 && guest_range_ok(out_inst_va, 8u64) {
+        let _ = (try wr_u64_checked(out_inst_va, 0u64)).ok()
+    }
+    if ci_va == 0u64 || out_inst_va == 0u64 || !guest_range_ok(ci_va, 64u64) || !guest_range_ok(out_inst_va, 8u64) {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let create_fn = mvk_resolve_global(mut mvk, 4u64)
+    if create_fn == 0u64 {
+        return vk_ret(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER)
+    }
+    let .Ok(orig_flags) = try rd_u32_checked(ci_va + 16u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(layer_cnt) = try rd_u32_checked(ci_va + 32u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(layer_ptr) = try rd_u64_checked(ci_va + 40u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    if layer_cnt > 0u32 && layer_ptr == 0u64 {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let .Ok(ext_cnt) = try rd_u32_checked(ci_va + 48u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(ext_ptr) = try rd_u64_checked(ci_va + 56u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(req_exts) = try rd_cstr_array(ext_ptr, ext_cnt) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let target_surf = if mvk.caps.supports_metal_surface || !mvk.caps.supports_macos_surface {
+        EXT_EXT_METAL_SURFACE
+    } else {
+        EXT_MVK_MACOS_SURFACE
+    }
+    let (rewritten, new_flags) = rewrite_mvk_instance_extensions(
+        req_exts.view_of(), orig_flags, target_surf, mvk.caps.supports_portability_enumeration,
+    )
+    let packed = pack_nul_strings(rewritten.view_of())
+    let out_inst: u64 = 0u64
+    let rc = MoltenVkSys.create_instance_raw(
+        create_fn, ci_va, new_flags, packed.view_of(), packed.len(), rewritten.len().to_u32(), mut out_inst,
+    )
+    let _ = (try wr_u64_checked(out_inst_va, out_inst)).ok()
+    if rc == vulkan_types.VK_SUCCESS && out_inst != 0u64 {
+        let win32_en = str_vec_contains(req_exts.view_of(), EXT_KHR_WIN32_SURFACE)
+        let surf_en = str_vec_contains(req_exts.view_of(), EXT_KHR_SURFACE)
+        let caps2_en = str_vec_contains(req_exts.view_of(), "VK_KHR_get_surface_capabilities2")
+        let metal_fn = mvk.driver.get_instance_proc_addr(out_inst, "vkCreateMetalSurfaceEXT")
+        let macos_fn = mvk.driver.get_instance_proc_addr(out_inst, "vkCreateMacOSSurfaceMVK")
+        let destroy_surf = mvk.driver.get_instance_proc_addr(out_inst, "vkDestroySurfaceKHR")
+        let gdpa_fb = mvk.driver.get_instance_proc_addr(out_inst, "vkGetDeviceProcAddr")
+        mvk.instances.insert(out_inst, MvkInstanceEntry {
+            win32_surface_enabled: win32_en
+            surface_enabled: surf_en
+            surface_caps2_enabled: caps2_en
+            create_metal_surface_fn: metal_fn
+            create_macos_surface_fn: macos_fn
+            destroy_surface_fn: destroy_surf
+            gdpa_fallback_fn: gdpa_fb
+            procs: Map.new()
+        })
+    }
+    vk_ret(rc)
+}
+
+priv fn mvk_handle_destroy_instance(mut mvk: MoltenVkState, instance: u64) needs { MoltenVkSys } {
+    if instance == 0u64 { return }
+    let .Some(ie) = mvk.instances.remove(instance) else { return }
+    let pds = mvk.physical_owners.keys_view()
+    let drop_pds: Vec<u64> = []
+    for i in 0u64..pds.len() {
+        if mvk.physical_owners.lookup(pds[i]) == .Some(instance) {
+            drop_pds.push(pds[i])
+        }
+    }
+    for i in 0u64..drop_pds.len() {
+        let _ = mvk.physical_owners.remove(drop_pds[i])
+    }
+    let fn_ptr = match ie.procs.lookup(5u64) {
+        .Some(p) => p
+        .None => mvk.driver.get_instance_proc_addr(instance, "vkDestroyInstance")
+    }
+    if fn_ptr != 0u64 {
+        MoltenVkSys.call_void(fn_ptr, 2u32, instance, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn mvk_handle_create_win32_surface(
+    mvk: MoltenVkState,
+    instance: u64,
+    ci_va: u64,
+    out_surf_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    if out_surf_va != 0u64 && guest_range_ok(out_surf_va, 8u64) {
+        let _ = (try wr_u64_checked(out_surf_va, 0u64)).ok()
+    }
+    if instance == 0u64 || ci_va == 0u64 || out_surf_va == 0u64
+        || !guest_range_ok(ci_va, 32u64) || !guest_range_ok(out_surf_va, 8u64)
+    {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let .Some(ie) = mvk.instances.get_view(instance) else {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    if !ie.win32_surface_enabled {
+        return vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+    let .Ok(hwnd) = try rd_u64_checked(ci_va + 24u64) else {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let layer = Win32SurfaceHook.metal_layer_for_hwnd(hwnd)
+    if layer == 0u64 {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let out_surf: u64 = 0u64
+    let rc = if ie.create_metal_surface_fn != 0u64 {
+        MoltenVkSys.create_metal_surface_raw(
+            ie.create_metal_surface_fn, instance, STYPE_METAL_SURFACE_CREATE_INFO_EXT, layer, mut out_surf,
+        )
+    } else if ie.create_macos_surface_fn != 0u64 {
+        MoltenVkSys.create_metal_surface_raw(
+            ie.create_macos_surface_fn, instance, STYPE_MACOS_SURFACE_CREATE_INFO_MVK, layer, mut out_surf,
+        )
+    } else {
+        vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT
+    }
+    let _ = (try wr_u64_checked(out_surf_va, out_surf)).ok()
+    vk_ret(rc)
+}
+
+priv fn mvk_handle_create_device(
+    mut mvk: MoltenVkState,
+    phys_dev: u64,
+    ci_va: u64,
+    out_dev_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+    if out_dev_va != 0u64 && guest_range_ok(out_dev_va, 8u64) {
+        let _ = (try wr_u64_checked(out_dev_va, 0u64)).ok()
+    }
+    if phys_dev == 0u64 || ci_va == 0u64 || out_dev_va == 0u64
+        || !guest_range_ok(ci_va, 72u64) || !guest_range_ok(out_dev_va, 8u64)
+    {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let .Some(inst) = mvk.physical_owners.lookup(phys_dev) else {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let .Ok(create_fn) = mvk_resolve_instance(mut mvk, inst, 18u64) else {
+        return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+    }
+    let .Ok(ext_cnt) = try rd_u32_checked(ci_va + 48u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(ext_ptr) = try rd_u64_checked(ci_va + 56u64) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let .Ok(req_exts) = try rd_cstr_array(ext_ptr, ext_cnt) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+    let has_subset = match mvk_resolve_instance(mut mvk, inst, 17u64) {
+        .Ok(enum_fn) => {
+            let nb = std.bytes.of_str(EXT_KHR_PORTABILITY_SUBSET)
+            MoltenVkSys.has_device_ext(enum_fn, phys_dev, nb, nb.len()) != 0i32
+        }
+        .Err(_) => false
+    }
+    let rewritten = rewrite_mvk_device_extensions(req_exts.view_of(), has_subset)
+    let packed = pack_nul_strings(rewritten.view_of())
+    let out_dev: u64 = 0u64
+    let rc = MoltenVkSys.create_device_raw(
+        create_fn, phys_dev, ci_va, packed.view_of(), packed.len(), rewritten.len().to_u32(), mut out_dev,
+    )
+    let _ = (try wr_u64_checked(out_dev_va, out_dev)).ok()
+    if rc == vulkan_types.VK_SUCCESS && out_dev != 0u64 {
+        let gdpa_fn = match mvk.instances.get_view(inst) {
+            .Some(ie) => ie.gdpa_fallback_fn
+            .None => 0u64
+        }
+        mvk.devices.insert(out_dev, MvkDeviceEntry {
+            instance: inst
+            physical_device: phys_dev
+            gdpa_fn
+            procs: Map.new()
+        })
+    }
+    vk_ret(rc)
+}
+
+priv fn mvk_handle_destroy_device(mut mvk: MoltenVkState, device: u64) needs { MoltenVkSys } {
+    if device == 0u64 { return }
+    let .Some(de) = mvk.devices.remove(device) else { return }
+    let qkeys = mvk.queue_owners.keys_view()
+    let drop_q: Vec<u64> = []
+    for i in 0u64..qkeys.len() {
+        if mvk.queue_owners.lookup(qkeys[i]) == .Some(device) {
+            drop_q.push(qkeys[i])
+        }
+    }
+    for i in 0u64..drop_q.len() {
+        let _ = mvk.queue_owners.remove(drop_q[i])
+    }
+    let ckeys = mvk.cmd_owners.keys_view()
+    let drop_c: Vec<u64> = []
+    for i in 0u64..ckeys.len() {
+        if mvk.cmd_owners.lookup(ckeys[i]) is .Some(ow) && ow.device == device {
+            drop_c.push(ckeys[i])
+        }
+    }
+    for i in 0u64..drop_c.len() {
+        let _ = mvk.cmd_owners.remove(drop_c[i])
+    }
+    let fn_ptr = match de.procs.lookup(27u64) {
+        .Some(p) => p
+        .None => mvk_call_gdpa(mvk.driver, de.gdpa_fn, device, "vkDestroyDevice")
+    }
+    let resolved = if fn_ptr != 0u64 { fn_ptr } else { mvk.driver.get_instance_proc_addr(de.instance, "vkDestroyDevice") }
+    if resolved != 0u64 {
+        MoltenVkSys.call_void(resolved, 2u32, device, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn mvk_resolve_for_call(
+    mut mvk: MoltenVkState,
+    slot: u64,
+    first_arg: u64,
+) -> Result<u64, i32> needs { MoltenVkSys } {
+    let scope = (MVK_SLOT_META[slot] >> 4) & 7u16
+    match scope {
+        MVK_SCOPE_GLOBAL => {
+            let p = mvk_resolve_global(mut mvk, slot)
+            if p == 0u64 { .Err(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER) } else { .Ok(p) }
+        }
+        MVK_SCOPE_INSTANCE => mvk_resolve_instance(mut mvk, first_arg, slot)
+        MVK_SCOPE_PHYS_DEV => {
+            let .Some(inst) = mvk.physical_owners.lookup(first_arg) else {
+                return .Err(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+            }
+            mvk_resolve_instance(mut mvk, inst, slot)
+        }
+        MVK_SCOPE_DEVICE => mvk_resolve_device(mut mvk, first_arg, slot)
+        MVK_SCOPE_QUEUE => {
+            let .Some(dev) = mvk.queue_owners.lookup(first_arg) else {
+                return .Err(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+            }
+            mvk_resolve_device(mut mvk, dev, slot)
+        }
+        MVK_SCOPE_CMD_BUF => {
+            let .Some(ow) = mvk.cmd_owners.lookup(first_arg) else {
+                return .Err(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+            }
+            mvk_resolve_device(mut mvk, ow.device, slot)
+        }
+        _ => .Err(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+}
+
+priv fn mvk_dispatch_slot(
+    mut mvk: MoltenVkState,
+    dispatch_base: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    match slot {
+        0 => {
+            if a.rdx == 0u64 { return 0u64 }
+            let .Ok(name) = try rd_cstr_checked(a.rdx) else { return 0u64 }
+            return mvk_lookup_instance_proc(mut mvk, dispatch_base, a.rcx, name)
+        }
+        19 => {
+            if a.rdx == 0u64 { return 0u64 }
+            let .Ok(name) = try rd_cstr_checked(a.rdx) else { return 0u64 }
+            return mvk_lookup_device_proc(mvk, dispatch_base, a.rcx, name)
+        }
+        2 => {
+            if a.rdx == 0u64 || !guest_range_ok(a.rdx, 4u64) {
+                return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+            }
+            if a.r8 != 0u64 {
+                let .Ok(cap) = try rd_u32_checked(a.rdx) else { return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED) }
+                if (try check_guest_array(a.r8, cap.to_u64(), 260u64)).is_err() {
+                    return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+                }
+            }
+            if a.rcx != 0u64 {
+                if (try rd_cstr_checked(a.rcx)).is_err() {
+                    return vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+                }
+            }
+            let fn_ptr = mvk_resolve_global(mut mvk, 2u64)
+            return vk_ret(MoltenVkSys.enum_inst_exts_win32(fn_ptr, a.rcx, a.rdx, a.r8))
+        }
+        4 => return mvk_handle_create_instance(mut mvk, a.rcx, a.r8)
+        5 => { mvk_handle_destroy_instance(mut mvk, a.rcx); return 0u64 }
+        18 => return mvk_handle_create_device(mut mvk, a.rcx, a.rdx, a.r9)
+        20 => return mvk_handle_create_win32_surface(mvk, a.rcx, a.rdx, a.r9)
+        21 => {
+            let .Some(inst) = mvk.physical_owners.lookup(a.rcx) else { return 0u64 }
+            let .Some(ie) = mvk.instances.get_view(inst) else { return 0u64 }
+            return if ie.win32_surface_enabled { 1u64 } else { 0u64 }
+        }
+        22 => {
+            if mvk.instances.get_view(a.rcx) is .Some(ie) {
+                if ie.destroy_surface_fn != 0u64 {
+                    MoltenVkSys.call_void(ie.destroy_surface_fn, 3u32, a.rcx, a.rdx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+            return 0u64
+        }
+        27 => { mvk_handle_destroy_device(mut mvk, a.rcx); return 0u64 }
+        _ => {}
+    }
+
+    let fn_ptr = match mvk_resolve_for_call(mut mvk, slot, a.rcx) {
+        .Ok(p) => p
+        .Err(code) => return mvk_err_ret_for_slot(slot, code)
+    }
+
+    // Float-arg Win64 -> AAPCS64 adapters and >8-arg Darwin ARM64 stack-ABI wrappers.
+    if slot == 208u64 {
+        MoltenVkSys.call_cmd_f32(fn_ptr, a.rcx, 1u32, a.xmm1, 0u32, 0u32)
+        return 0u64
+    }
+    if slot == 209u64 {
+        MoltenVkSys.call_cmd_f32(fn_ptr, a.rcx, 3u32, a.xmm1, a.xmm2, a.xmm3)
+        return 0u64
+    }
+    if slot == 211u64 {
+        MoltenVkSys.call_cmd_f32(fn_ptr, a.rcx, 2u32, a.xmm1, a.xmm2, 0u32)
+        return 0u64
+    }
+    if slot == 145u64 {
+        MoltenVkSys.call_pipeline_barrier(
+            fn_ptr, a.rcx, a.u32(1), a.u32(2), a.u32(3),
+            a.u32(4), a.arg(5), a.u32(6), a.arg(7), a.u32(8), a.arg(9),
+        )
+        return 0u64
+    }
+    if slot == 240u64 {
+        MoltenVkSys.call_wait_events(
+            fn_ptr, a.rcx, a.u32(1), a.r8, a.u32(3), a.u32(4),
+            a.u32(5), a.arg(6), a.u32(7), a.arg(8), a.u32(9), a.arg(10),
+        )
+        return 0u64
+    }
+
+    let meta = MVK_SLOT_META[slot]
+    let argc = (meta & 0xFu16).to_u32()
+    let alloc_idx = ((meta >> 7) & 7u16).to_u64()
+    let ret_kind = (meta >> 10) & 3u16
+    let v0 = a.rcx
+    let v1 = if argc > 1u32 { if alloc_idx == 1u64 { 0u64 } else { a.rdx } } else { 0u64 }
+    let v2 = if argc > 2u32 { if alloc_idx == 2u64 { 0u64 } else { a.r8 } } else { 0u64 }
+    let v3 = if argc > 3u32 { if alloc_idx == 3u64 { 0u64 } else { a.r9 } } else { 0u64 }
+    let v4 = if argc > 4u32 { if alloc_idx == 4u64 { 0u64 } else { a.arg(4) } } else { 0u64 }
+    let v5 = if argc > 5u32 { if alloc_idx == 5u64 { 0u64 } else { a.arg(5) } } else { 0u64 }
+    let v6 = if argc > 6u32 { a.arg(6) } else { 0u64 }
+    let v7 = if argc > 7u32 { a.arg(7) } else { 0u64 }
+
+    // Pre-call owner-table cleanup for command-pool destroy and command-buffer free.
+    if slot == 103u64 && v1 != 0u64 {
+        let ckeys = mvk.cmd_owners.keys_view()
+        let drop_c: Vec<u64> = []
+        for i in 0u64..ckeys.len() {
+            if mvk.cmd_owners.lookup(ckeys[i]) is .Some(ow) && ow.pool == v1 {
+                drop_c.push(ckeys[i])
+            }
+        }
+        for i in 0u64..drop_c.len() {
+            let _ = mvk.cmd_owners.remove(drop_c[i])
+        }
+    } else if slot == 106u64 && v2 != 0u64 && v3 != 0u64 {
+        let cnt = (v2 & 0xFFFF_FFFFu64).to_u32()
+        if (try check_guest_array(v3, cnt.to_u64(), 8u64)).is_ok() {
+            for i in 0u64..cnt.to_u64() {
+                if (try rd_u64_checked(v3 + i * 8u64)) is .Ok(cb) && cb != 0u64 {
+                    let _ = mvk.cmd_owners.remove(cb)
+                }
+            }
+        }
+    }
+
+    let raw_ret: u64 = if ret_kind == MVK_RET_VOID {
+        MoltenVkSys.call_void(fn_ptr, argc, v0, v1, v2, v3, v4, v5, v6, v7)
+        0u64
+    } else {
+        MoltenVkSys.call_u64(fn_ptr, argc, v0, v1, v2, v3, v4, v5, v6, v7)
+    }
+    let out_ret: u64 = if ret_kind == MVK_RET_U32 {
+        raw_ret & 0xFFFF_FFFFu64
+    } else {
+        raw_ret
+    }
+    let rc_ok = (out_ret == 0u64) || (out_ret == vulkan_types.VK_INCOMPLETE.cast_unsigned().to_u64())
+
+    // Post-call dispatchable handle ownership tracking.
+    if slot == 6u64 && rc_ok && v1 != 0u64 && v2 != 0u64 {
+        if (try rd_u32_checked(v1)) is .Ok(cnt) && (try check_guest_array(v2, cnt.to_u64(), 8u64)).is_ok() {
+            for i in 0u64..cnt.to_u64() {
+                if (try rd_u64_checked(v2 + i * 8u64)) is .Ok(pd) && pd != 0u64 {
+                    mvk.physical_owners.insert(pd, v0)
+                }
+            }
+        }
+    } else if slot == 147u64 && rc_ok && v1 != 0u64 && v2 != 0u64 {
+        if (try rd_u32_checked(v1)) is .Ok(gcnt) && (try check_guest_array(v2, gcnt.to_u64(), 288u64)).is_ok() {
+            for g in 0u64..gcnt.to_u64() {
+                let base = v2 + g * 288u64
+                if (try rd_u32_checked(base + 16u64)) is .Ok(pcnt) {
+                    let lim = if pcnt > 32u32 { 32u32 } else { pcnt }
+                    for i in 0u64..lim.to_u64() {
+                        if (try rd_u64_checked(base + 24u64 + i * 8u64)) is .Ok(pd) && pd != 0u64 {
+                            mvk.physical_owners.insert(pd, v0)
+                        }
+                    }
+                }
+            }
+        }
+    } else if slot == 29u64 && v3 != 0u64 {
+        if (try rd_u64_checked(v3)) is .Ok(q) && q != 0u64 {
+            mvk.queue_owners.insert(q, v0)
+        }
+    } else if slot == 154u64 && v2 != 0u64 {
+        if (try rd_u64_checked(v2)) is .Ok(q) && q != 0u64 {
+            mvk.queue_owners.insert(q, v0)
+        }
+    } else if slot == 105u64 && out_ret == 0u64 && v1 != 0u64 && v2 != 0u64 {
+        if guest_range_ok(v1, 32u64) {
+            if (try rd_u64_checked(v1 + 16u64)) is .Ok(pool) {
+                if (try rd_u32_checked(v1 + 28u64)) is .Ok(cnt) && (try check_guest_array(v2, cnt.to_u64(), 8u64)).is_ok() {
+                    for i in 0u64..cnt.to_u64() {
+                        if (try rd_u64_checked(v2 + i * 8u64)) is .Ok(cb) && cb != 0u64 {
+                            mvk.cmd_owners.insert(cb, MvkCmdBufOwner { device: v0, pool })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out_ret
+}
+
+/// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`,
+/// supporting native `vulkan-metal` (default), optional MoltenVK ICD forwarding,
+/// and disabled (`VulkanBackend.None`) backends.
+pub fn dispatch_va_with_mvk(
+    mut st: VulkanBridgeState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    if !st.is_vulkan_va(va) {
+        return .None
+    }
+    match st.backend_kind {
+        .Native => dispatch_va(mut st, va, a)
+        .Disabled => {
+            let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
+            .Some(mvk_incompatible_ret_for_slot(slot))
+        }
+        .MoltenVk => {
+            let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
+            let .Some(mvk) = std.mem.take(mut st.mvk) else {
+                return .Some(mvk_incompatible_ret_for_slot(slot))
+            }
+            let ret = mvk_dispatch_slot(mut mvk, st.dispatch_base, slot, a)
+            st.mvk = .Some(move mvk)
+            .Some(ret)
+        }
+    }
+}

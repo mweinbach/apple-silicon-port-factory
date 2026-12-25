@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for strict-mode `packed_filter` MSL lowering in `native_dxbc`
+/// (2D, 2DArray, Cube, `sample`, `sample_l`, `sample_b`, `sample_d`, and
+/// deterministic output matching `crates/dxil-metal/src/native_dxbc`).
+namespace native_dxbc
+
+priv fn make_sample_mode_ps(op: u32, extra_words: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let body: Vec<u32> = [
+        // dcl_sampler s0, mode_default
+        0x0300_005au32, 0x0010_6000u32, 0u32,
+        // dcl_resource_texture2d (float,float,float,float) t0
+        0x0400_1858u32, 0x0010_7000u32, 0u32, 0x0000_5555u32,
+        // dcl_output o0.xyzw
+        0x0300_0065u32, 0x0010_20f2u32, 0u32,
+    ]
+    let total_len = 9u32 + extra_words.len().to_u32()
+    push_words(mut body, [
+        op | (total_len << 24),
+        // dst o0.xyzw
+        0x0010_20f2u32, 0u32,
+        // coord l(0.5)
+        0x0000_4001u32, 0x3f00_0000u32,
+        // resource t0.xyzw
+        0x0010_7e46u32, 0u32,
+        // sampler s0
+        0x0010_6000u32, 0u32,
+    ])
+    push_words(mut body, extra_words)
+    // ret
+    body.push(0x0100_003eu32)
+    make_shader(
+        0x0000_0050u32,
+        [],
+        [SigRow { name: "SV_Target", idx: 0u32, sys: 64u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }],
+        body,
+    )?
+}
+
+test "strict packed_filter lowers 2D, 2DArray, and Cube ordinary sampling deterministically" {
+    let rs = graphics_root()
+    let (_, f2d) = textured_pair()?
+    let t2d = run_strict(f2d, .Some(rs.clone()))?
+    let t2d_b = run_strict(f2d, .Some(rs.clone()))?
+    assert t2d.msl == t2d_b.msl
+    assert t2d.msl.contains("inline float pf_max(float a, float b)")
+    assert t2d.msl.contains("inline float pf_min(float a, float b)")
+    assert t2d.msl.contains("inline float4 pf_packed_filter(")
+    assert t2d.msl.contains("inline float4 pf_packed_spatial(")
+    assert t2d.msl.contains("inline float4 pf_cube_spatial(")
+    assert t2d.msl.contains("uint pf_image = uint(t0->meta >> 32);")
+    assert t2d.msl.contains("uint pf_word = uint(s0->meta >> 32);")
+    assert t2d.msl.contains("(pf_image & 255u) != 26u")
+    assert t2d.msl.contains("pf_filter_line(pf_fp, uv.xy, float(m), tap)")
+    assert t2d.msl.contains("} else\n        if (min_lod <= float(tex.get_num_mip_levels()-1u))")
+
+    // TextureCube (dim=6): uses pf_cube_lod + pf_cube_project + pf_cube_spatial.
+    let cube_b = sample_ps(6u32)?
+    let tcube = run_strict(cube_b, .Some(rs.clone()))?
+    assert tcube.msl.contains("pf_cube_lod(uv.xyz, dfdx(uv.xyz), dfdy(uv.xyz), float(tex.get_width()))")
+    assert tcube.msl.contains("auto pf_cube = pf_cube_project(uv.xyz);")
+    assert tcube.msl.contains("pf_cube_spatial(pf_cube.face, pf_cube.uv,")
+
+    // Texture2DArray (dim=8): passes rounded array slice into pf_tex.read.
+    let arr_b = sample_ps(8u32)?
+    let tarr = run_strict(arr_b, .Some(rs.clone()))?
+    assert tarr.msl.contains("pf_tex.read(p.xy, min(pf_ftou(rint(uv)).z, pf_tex.get_array_size() - 1u), m)")
+
+    // Compat and DebugFaults do NOT emit pf_packed_filter helpers.
+    let tc = translate_with_profile(CompileRequest.new(f2d, .Some(rs), shader_types.CompileOptions.default()), .Compat, false)?
+    assert !tc.msl.contains("pf_packed_filter(")
+}
+
+test "strict packed_filter lowers sample_l, sample_b, and sample_d modes" {
+    // sample_l (opcode 72 = 0x48): explicit LOD, no pf_filter_line / pf_footprint.
+    let sl = make_sample_mode_ps(72u32, [0x0000_4001u32, 0x3f80_0000u32])?
+    let tsl = run_strict(sl, .None)?
+    assert tsl.msl.contains("pf_packed_filter(")
+    assert !tsl.msl.contains("auto pf_fp = pf_footprint(")
+    assert !tsl.msl.contains("pf_filter_line(pf_fp")
+
+    // sample_b (opcode 74 = 0x4a): adds bias operand to pf_requested.
+    let sb = make_sample_mode_ps(74u32, [0x0000_4001u32, 0x3f00_0000u32])?
+    let tsb = run_strict(sb, .None)?
+    assert tsb.msl.contains("auto pf_fp = pf_footprint(")
+    assert tsb.msl.contains("float pf_requested = pf_fp.lod + pf_bias + pf_ftz(")
+
+    // sample_d (opcode 73 = 0x49): passes explicit dx, dy gradients (no dfdx/dfdy).
+    let sd = make_sample_mode_ps(73u32, [0x0000_4001u32, 0x3c80_0000u32, 0x0000_4001u32, 0x3c80_0000u32])?
+    let tsd = run_strict(sd, .None)?
+    assert tsd.msl.contains("auto pf_fp = pf_footprint(")
+    assert !tsd.msl.contains("dfdx(uv.xy)")
+}

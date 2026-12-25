@@ -1,4 +1,5 @@
-/* Clean-room MIT/Apache-2.0 optional POSIX dlopen shim for external Vulkan ICDs
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * Optional POSIX dlopen shim for external Vulkan ICDs
  * (e.g. MoltenVK when PORT_VULKAN_BACKEND=moltenvk or PORT_VULKAN_DYLIB is set).
  * Zero Metal, Cocoa, or Objective-C imports.
  */
@@ -32,5 +33,152 @@ uint64_t aspf_mvk_get_device_proc_addr(
     uint64_t device,
     const uint8_t *name_bytes,
     uint64_t name_len);
+
+uint64_t aspf_mvk_call_gdpa_fn(
+    uint64_t gdpa_fn_ptr,
+    uint64_t device,
+    const uint8_t *name_bytes,
+    uint64_t name_len);
+
+/* Generic AAPCS64 integer/pointer call forwarders for 0..=8 register args. */
+uint64_t aspf_mvk_call_u64(
+    uint64_t fn_ptr,
+    uint32_t argc,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5,
+    uint64_t a6,
+    uint64_t a7);
+
+void aspf_mvk_call_void(
+    uint64_t fn_ptr,
+    uint32_t argc,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5,
+    uint64_t a6,
+    uint64_t a7);
+
+/* Win64->AAPCS64 scalar float command-buffer forwarders (n_floats in 1..=3). */
+void aspf_mvk_call_cmd_f32(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t n_floats,
+    uint32_t f0_bits,
+    uint32_t f1_bits,
+    uint32_t f2_bits);
+
+/* Exact Darwin ARM64 stack-ABI forwarders for the two >8-arg Vulkan commands. */
+void aspf_mvk_call_pipeline_barrier(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t src_stage_mask,
+    uint32_t dst_stage_mask,
+    uint32_t dependency_flags,
+    uint32_t memory_barrier_count,
+    uint64_t p_memory_barriers,
+    uint32_t buffer_memory_barrier_count,
+    uint64_t p_buffer_memory_barriers,
+    uint32_t image_memory_barrier_count,
+    uint64_t p_image_memory_barriers);
+
+void aspf_mvk_call_wait_events(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t event_count,
+    uint64_t p_events,
+    uint32_t src_stage_mask,
+    uint32_t dst_stage_mask,
+    uint32_t memory_barrier_count,
+    uint64_t p_memory_barriers,
+    uint32_t buffer_memory_barrier_count,
+    uint64_t p_buffer_memory_barriers,
+    uint32_t image_memory_barrier_count,
+    uint64_t p_image_memory_barriers);
+
+/* Instance/device extension probes and rewritten create helpers (NULL allocator). */
+int32_t aspf_mvk_probe_instance_caps(
+    uint64_t enum_fn_ptr,
+    uint32_t *out_metal_surface,
+    uint32_t *out_macos_surface,
+    uint32_t *out_portability_enum);
+
+int32_t aspf_mvk_enum_inst_exts_win32(
+    uint64_t enum_fn_ptr,
+    uint64_t layer_name_va,
+    uint64_t count_va,
+    uint64_t props_va);
+
+int32_t aspf_mvk_has_device_ext(
+    uint64_t enum_fn_ptr,
+    uint64_t phys_dev,
+    const uint8_t *name_bytes,
+    uint64_t name_len);
+
+int32_t aspf_mvk_create_instance(
+    uint64_t create_fn_ptr,
+    uint64_t guest_ci_va,
+    uint32_t new_flags,
+    const uint8_t *exts_buf,
+    uint64_t exts_len,
+    uint32_t ext_count,
+    uint64_t *out_instance);
+
+int32_t aspf_mvk_create_device(
+    uint64_t create_fn_ptr,
+    uint64_t phys_dev,
+    uint64_t guest_ci_va,
+    const uint8_t *exts_buf,
+    uint64_t exts_len,
+    uint32_t ext_count,
+    uint64_t *out_device);
+
+int32_t aspf_mvk_create_metal_surface(
+    uint64_t create_fn_ptr,
+    uint64_t instance,
+    uint32_t stype,
+    uint64_t layer_ptr,
+    uint64_t *out_surface);
+
+/* Host-only MoltenVK ABI and optional portSetShaderMetadataMVK1 helpers. */
+int32_t aspf_mvk_same_image(uint64_t addr_a, uint64_t addr_b);
+
+int32_t aspf_mvk_query_driver_abi(
+    uint64_t raw_handle,
+    uint32_t *out_major,
+    uint32_t *out_minor,
+    uint32_t *out_patch,
+    uint32_t *out_metadata_version,
+    uint32_t *out_flip_y,
+    uint32_t *out_argument_buffers);
+
+int32_t aspf_mvk_set_workgroup_size(
+    uint64_t raw_handle,
+    uint64_t shader_module,
+    uint32_t x,
+    uint32_t y,
+    uint32_t z);
+
+int32_t aspf_mvk_set_shader_metadata_v1(
+    uint64_t raw_handle,
+    uint64_t shader_module,
+    const uint32_t *words,
+    uint64_t word_count,
+    const uint8_t *entry_bytes,
+    uint64_t entry_len,
+    const uint32_t *bindings_flat5,
+    uint64_t binding_count,
+    uint32_t stage,
+    uint32_t attribute_mask,
+    uint32_t sizes_buffer,
+    uint32_t flip_y,
+    uint32_t argument_buffers,
+    int32_t *out_vk_result);
 
 #endif /* ASPF_MOLTENVK_BRIDGE_H */

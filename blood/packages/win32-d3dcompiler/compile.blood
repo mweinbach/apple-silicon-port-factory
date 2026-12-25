@@ -86,6 +86,29 @@ priv fn read_vfs_file_entry(
     .Ok(move bytes)
 }
 
+priv fn compile_hlsl_core_with_dxc(
+    mut state: D3DCompilerState,
+    src_bytes: [u8],
+    source_name: str,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook, DxcCompileHook } {
+    let (hr, msg) = compile_hlsl_inner_with_dxc(
+        mut state, src_bytes, source_name, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code,
+    )
+    if !msg.is_empty() {
+        write_opt_error_blob(mut state, pp_error_msgs, msg)
+    }
+    hr
+}
+
 priv fn compile_hlsl_core(
     mut state: D3DCompilerState,
     src_bytes: [u8],
@@ -99,14 +122,12 @@ priv fn compile_hlsl_core(
     pp_code: u64,
     pp_error_msgs: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
-    let (hr, msg) = compile_hlsl_inner(
-        mut state, src_bytes, source_name, defines_va, include_va,
-        entrypoint_va, target_va, flags1, flags2, pp_code,
-    )
-    if !msg.is_empty() {
-        write_opt_error_blob(mut state, pp_error_msgs, msg)
+    provide { DxcCompileHook.Unavailable } {
+        compile_hlsl_core_with_dxc(
+            mut state, src_bytes, source_name, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+        )
     }
-    hr
 }
 
 priv fn compile_hlsl_inner(
@@ -118,9 +139,29 @@ priv fn compile_hlsl_inner(
     entrypoint_va: u64,
     target_va: u64,
     flags1: u32,
-    _flags2: u32,
+    flags2: u32,
     pp_code: u64,
 ) -> (i32, str) needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    provide { DxcCompileHook.Unavailable } {
+        compile_hlsl_inner_with_dxc(
+            mut state, src_bytes, source_name, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code,
+        )
+    }
+}
+
+priv fn compile_hlsl_inner_with_dxc(
+    mut state: D3DCompilerState,
+    src_bytes: [u8],
+    source_name: str,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    _flags2: u32,
+    pp_code: u64,
+) -> (i32, str) needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook, DxcCompileHook } {
     if state.destroyed {
         return (E_FAIL, "")
     }
@@ -172,15 +213,25 @@ priv fn compile_hlsl_inner(
             return (hr, err.message())
         }
     }
-    let outcome = match (try hlsl_dxbc.compile(preprocessed, source_name, entrypoint, target, flags1)) {
-        .Ok(o) => move o
+    // Always try pure-Blood `hlsl_dxbc` first (never promotes or fakes SM 6.0 on SM 4/5 DXBC).
+    // Only invoke optional `DxcCompileHook` when `hlsl_dxbc` reports `.Unsupported`.
+    let outcome_opt: Option<(Vec<u8>, str)> = match (try hlsl_dxbc.compile(preprocessed, source_name, entrypoint, target, flags1)) {
+        .Ok(o) => .Some((move o.bytecode, move o.warnings))
         .Err(err) => {
-            return (if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }, err.message())
+            if !err.is_unsupported() {
+                return (E_FAIL, err.message())
+            }
+            match DxcCompileHook.compile(preprocessed, source_name, entrypoint, target, flags1) {
+                .Compiled { bytecode, warnings } => .Some((move bytecode, move warnings))
+                .Failed { message } => return (E_FAIL, move message)
+                .Unavailable => return (E_NOTIMPL, err.message())
+            }
         }
     }
-    let hr = return_blob_vec(mut state, outcome.bytecode.view_of(), pp_code)
+    let .Some((bc_bytes, warnings)) = outcome_opt else { return (E_FAIL, "") }
+    let hr = return_blob_vec(mut state, bc_bytes.view_of(), pp_code)
     if hr == S_OK {
-        (S_OK, move outcome.warnings)
+        (S_OK, move warnings)
     } else {
         (hr, "")
     }

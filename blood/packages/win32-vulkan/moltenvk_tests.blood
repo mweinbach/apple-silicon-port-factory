@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `VulkanBackend` selector, MoltenVK extension rewriting,
+/// allocator sanitization, disabled backend behavior, and an env-gated live
+/// `libMoltenVK.dylib` smoke test (`PORT_VULKAN_DYLIB`).
+namespace win32_vulkan
+
+@derive(Copy)
+priv struct MvkBump {
+    pub cursor: u64
+    pub limit: u64
+}
+
+priv fn mvk_bump_new(base: u64, len: u64) -> MvkBump {
+    MvkBump { cursor: base, limit: base + len }
+}
+
+priv fn mvk_alloc(mut g: MvkBump, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if size == 0u64 { 1u64 } else { size }
+    let rem = g.cursor & 7u64
+    let addr = if rem == 0u64 { g.cursor } else { g.cursor + (8u64 - rem) }
+    assert addr + sz <= g.limit
+    port_guest_mem.GuestMemSys.zero(addr, sz)
+    g.cursor = addr + sz
+    addr
+}
+
+priv fn mvk_cstr(mut g: MvkBump, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(text)
+    let addr = mvk_alloc(mut g, b.len() + 1u64)
+    port_guest_mem.GuestMemSys.write_from(addr, b, b.len())
+    port_guest_mem.GuestMemSys.wr_u8(addr + b.len(), 0u8)
+    addr
+}
+
+test "vulkan backend selector resolution and extension rewriting" {
+    assert resolve_vulkan_backend(.None, .None) == .Native
+    assert resolve_vulkan_backend(.Some(""), .None) == .Native
+    assert resolve_vulkan_backend(.Some("auto"), .None) == .Native
+    assert resolve_vulkan_backend(.Some("native"), .Some("/opt/libMoltenVK.dylib")) == .Native
+    assert resolve_vulkan_backend(.Some("vulkan-metal"), .Some("/opt/libMoltenVK.dylib")) == .Native
+    assert resolve_vulkan_backend(.Some("none"), .Some("/opt/libMoltenVK.dylib")) == .None
+    assert resolve_vulkan_backend(.Some("disabled"), .None) == .None
+    assert resolve_vulkan_backend(.Some("off"), .None) == .None
+    assert resolve_vulkan_backend(.Some("moltenvk"), .None) == .MoltenVk { dylib_path: .None }
+    assert resolve_vulkan_backend(.Some("moltenvk"), .Some(" /opt/mvk.dylib ")) == .MoltenVk { dylib_path: .Some("/opt/mvk.dylib") }
+    assert resolve_vulkan_backend(.Some("auto"), .Some("/opt/mvk.dylib")) == .MoltenVk { dylib_path: .Some("/opt/mvk.dylib") }
+    assert resolve_vulkan_backend(.None, .Some("/opt/mvk.dylib")) == .MoltenVk { dylib_path: .Some("/opt/mvk.dylib") }
+
+    // Instance extension rewriting: VK_KHR_win32_surface -> VK_EXT_metal_surface + portability enumeration.
+    let (exts, flags) = rewrite_mvk_instance_extensions(
+        ["VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_metal_surface", "VK_KHR_surface"],
+        0x10u32,
+        EXT_EXT_METAL_SURFACE,
+        true,
+    )
+    assert flags == (0x10u32 | VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR)
+    assert exts.len() == 3u64
+    assert exts[0] == "VK_KHR_surface"
+    assert exts[1] == "VK_EXT_metal_surface"
+    assert exts[2] == "VK_KHR_portability_enumeration"
+
+    // Without portability enumeration, flags and extensions stay minimal; macos fallback works.
+    let (exts_mac, flags_mac) = rewrite_mvk_instance_extensions(
+        ["VK_KHR_win32_surface"],
+        0u32,
+        EXT_MVK_MACOS_SURFACE,
+        false,
+    )
+    assert flags_mac == 0u32
+    assert exts_mac.len() == 1u64 && exts_mac[0] == "VK_MVK_macos_surface"
+
+    // Device extension rewriting: preserves order, deduplicates, injects portability_subset.
+    let dexts = rewrite_mvk_device_extensions(["VK_KHR_swapchain", "VK_KHR_swapchain"], true)
+    assert dexts.len() == 2u64
+    assert dexts[0] == "VK_KHR_swapchain"
+    assert dexts[1] == "VK_KHR_portability_subset"
+    let dexts_dup = rewrite_mvk_device_extensions(["VK_KHR_portability_subset", "VK_KHR_swapchain"], true)
+    assert dexts_dup.len() == 2u64
+    let dexts_no = rewrite_mvk_device_extensions(["VK_KHR_swapchain"], false)
+    assert dexts_no.len() == 1u64
+
+    // Allocator sanitization table spot checks across create/destroy/pipeline/deferred-op slots.
+    assert sanitize_mvk_allocator(0xDEAD_BEEFu64) == 0u64
+    assert mvk_slot_allocator_index(4u64) == .Some(1u64)   // vkCreateInstance
+    assert mvk_slot_allocator_index(5u64) == .Some(1u64)   // vkDestroyInstance
+    assert mvk_slot_allocator_index(18u64) == .Some(2u64)  // vkCreateDevice
+    assert mvk_slot_allocator_index(27u64) == .Some(1u64)  // vkDestroyDevice
+    assert mvk_slot_allocator_index(89u64) == .Some(2u64)  // vkCreateShaderModule
+    assert mvk_slot_allocator_index(99u64) == .Some(4u64)  // vkCreateComputePipelines
+    assert mvk_slot_allocator_index(100u64) == .Some(4u64) // vkCreateGraphicsPipelines
+    assert mvk_slot_allocator_index(177u64) == .Some(1u64) // vkCreateDeferredOperationKHR
+    assert mvk_slot_allocator_index(182u64) == .Some(5u64) // vkCreateRayTracingPipelinesKHR
+    assert mvk_slot_allocator_index(245u64) == .Some(2u64) // vkCreatePrivateDataSlot
+    assert mvk_slot_allocator_index(133u64) is .None       // vkCmdDraw
+}
+
+test "VulkanBackend.None disables dispatch and invalid MoltenVk path fails honestly" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, std.sys.SystemEnv } {
+        let st_none = VulkanBridgeState.new_with_backend(.None)?
+        defer st_none.destroy_with_mvk()
+        assert st_none.is_disabled() && !st_none.is_native() && !st_none.is_moltenvk()
+        assert st_none.backend() == .None
+        assert vk_get_instance_proc_addr_with_mvk(mut st_none, 0u64, "vkCreateInstance") == 0u64
+        let r_ci = dispatch_va_with_mvk(mut st_none, export_va(4u64), Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64))
+        assert r_ci == .Some(vk_ret(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER))
+        assert (try st_none.moltenvk_driver_abi()) is .Err(.Disabled)
+
+        let st_auto = VulkanBridgeState.new_with_backend(.Auto)?
+        defer st_auto.destroy_with_mvk()
+        assert st_auto.is_native()
+
+        let bad = try VulkanBridgeState.new_with_backend(.MoltenVk { dylib_path: .Some("/nonexistent/libMoltenVK.dylib") })
+        assert bad is .Err(.OpenFailed { .. })
+    }
+}
+
+test "env-gated live MoltenVkDriver wiring smoke test via PORT_VULKAN_DYLIB" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, std.sys.SystemEnv } {
+        let dylib_opt = opt_trimmed_non_empty(std.sys.Env.var("PORT_VULKAN_DYLIB"))
+        assert resolve_vulkan_backend(.None, dylib_opt) == match dylib_opt {
+            .Some(p) => .MoltenVk { dylib_path: .Some(p.clone()) }
+            .None => .Native
+        }
+        let .Some(dylib) = dylib_opt else {
+            return
+        }
+        let st = VulkanBridgeState.new_with_backend(.MoltenVk { dylib_path: .Some(dylib.clone()) })?
+        defer st.destroy_with_mvk()
+        assert st.is_moltenvk()
+        assert st.backend() == .MoltenVk { dylib_path: .Some(dylib.clone()) }
+
+        // Probe ABI & portSetShaderMetadataMVK1 symbol ownership.
+        let abi = st.moltenvk_driver_abi()?
+        assert abi.major >= 1u32
+        let has_meta = st.moltenvk_supports_shader_metadata_v1()
+        assert (abi.metadata_version == 1u32) == has_meta
+        if has_meta {
+            assert st.moltenvk_dlsym("portSetShaderMetadataMVK1") != 0u64
+        }
+        let empty_meta = MoltenVkShaderMetadataV1 {
+            words: []
+            entry: "main"
+            bindings: []
+            stage: 0u32
+            attribute_mask: 0u32
+            sizes_buffer: 0xFFFF_FFFFu32
+            flip_y: abi.flip_y
+            argument_buffers: abi.argument_buffers
+        }
+        assert (try st.moltenvk_set_shader_metadata_v1(0u64, empty_meta)) is .Err(.InvalidHandle)
+
+        // Guest-invisible host-only symbols must NOT resolve via vkGetInstanceProcAddr.
+        assert vk_get_instance_proc_addr_with_mvk(mut st, 0u64, "portSetShaderMetadataMVK1") == 0u64
+        assert vk_get_instance_proc_addr_with_mvk(mut st, 0u64, "vkCreateMetalSurfaceEXT") == 0u64
+
+        // Allocate guest scratch buffer.
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = mvk_bump_new(base, len)
+
+        // vkEnumerateInstanceVersion (slot 1).
+        let p_ver = mvk_alloc(mut g, 4u64)
+        let r_ver = dispatch_va_with_mvk(mut st, export_va(1u64), Win64Args.from_host_call(p_ver, 0u64, 0u64, 0u64, 0u64))
+        assert r_ver == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ver) >= vulkan_types.VK_API_VERSION_1_0
+
+        // vkEnumerateInstanceExtensionProperties (slot 2) augments VK_KHR_win32_surface.
+        let p_cnt = mvk_alloc(mut g, 4u64)
+        assert dispatch_va_with_mvk(mut st, export_va(2u64), Win64Args.from_host_call(0u64, p_cnt, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let ext_cnt = port_guest_mem.GuestMemSys.rd_u32(p_cnt).to_u64()
+        assert ext_cnt > 0u64
+        let p_props = mvk_alloc(mut g, ext_cnt * 260u64)
+        let r_props = dispatch_va_with_mvk(mut st, export_va(2u64), Win64Args.from_host_call(0u64, p_cnt, p_props, 0u64, 0u64))
+        assert r_props == .Some(0u64)
+        let caps = st.moltenvk_instance_caps()
+        if caps.supports_metal_surface || caps.supports_macos_surface {
+            let saw_win32 = false
+            for i in 0u64..ext_cnt {
+                if (try rd_cstr_checked(p_props + i * 260u64)) == .Ok(EXT_KHR_WIN32_SURFACE) {
+                    saw_win32 = true
+                }
+            }
+            assert saw_win32
+        }
+
+        // vkCreateInstance with VK_KHR_win32_surface + bogus non-null guest pAllocator (must be sanitized to NULL!).
+        let s_surf = mvk_cstr(mut g, "VK_KHR_surface")
+        let s_w32 = mvk_cstr(mut g, "VK_KHR_win32_surface")
+        let pp_exts = mvk_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(pp_exts, s_surf)
+        port_guest_mem.GuestMemSys.wr_u64(pp_exts + 8u64, s_w32)
+        let ci = mvk_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(ci, 1u32) // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+        port_guest_mem.GuestMemSys.wr_u32(ci + 48u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(ci + 56u64, pp_exts)
+        let p_inst = mvk_alloc(mut g, 8u64)
+        let bogus_alloc = 0x0000_0000_DEAD_BEEFu64
+        let r_ci = dispatch_va_with_mvk(mut st, export_va(4u64), Win64Args.from_host_call(ci, bogus_alloc, p_inst, 0u64, 0u64))
+        assert r_ci == .Some(0u64)
+        let inst = port_guest_mem.GuestMemSys.rd_u64(p_inst)
+        assert inst != 0u64
+
+        // vkGetInstanceProcAddr exposes vkCreateWin32SurfaceKHR because VK_KHR_win32_surface was enabled.
+        assert vk_get_instance_proc_addr_with_mvk(mut st, inst, "vkCreateWin32SurfaceKHR") == export_va(20u64)
+
+        // Calling dispatch_va (without _with_mvk) on a MoltenVk state returns VK_ERROR_INCOMPATIBLE_DRIVER honestly.
+        assert dispatch_va(mut st, export_va(1u64), Win64Args.from_host_call(p_ver, 0u64, 0u64, 0u64, 0u64))
+            == .Some(vk_ret(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER))
+
+        // vkEnumeratePhysicalDevices (slot 6).
+        let p_pdc = mvk_alloc(mut g, 4u64)
+        assert dispatch_va_with_mvk(mut st, export_va(6u64), Win64Args.from_host_call(inst, p_pdc, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let pd_cnt = port_guest_mem.GuestMemSys.rd_u32(p_pdc).to_u64()
+        assert pd_cnt >= 1u64
+        let p_pds = mvk_alloc(mut g, pd_cnt * 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(6u64), Win64Args.from_host_call(inst, p_pdc, p_pds, 0u64, 0u64)) == .Some(0u64)
+        let pd = port_guest_mem.GuestMemSys.rd_u64(p_pds)
+        assert pd != 0u64
+
+        // vkGetPhysicalDeviceWin32PresentationSupportKHR (slot 21).
+        assert dispatch_va_with_mvk(mut st, export_va(21u64), Win64Args.from_host_call(pd, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+
+        // vkCreateDevice (slot 18) with empty requested extensions (VK_KHR_portability_subset auto-injected) + bogus allocator.
+        let p_prio = mvk_alloc(mut g, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_prio, 0x3F80_0000u32) // 1.0f
+        let qci = mvk_alloc(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(qci, 2u32) // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+        port_guest_mem.GuestMemSys.wr_u32(qci + 24u64, 1u32) // queueCount
+        port_guest_mem.GuestMemSys.wr_u64(qci + 32u64, p_prio)
+        let dci = mvk_alloc(mut g, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(dci, 3u32) // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+        port_guest_mem.GuestMemSys.wr_u32(dci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(dci + 24u64, qci)
+        let p_dev = mvk_alloc(mut g, 8u64)
+        let r_dev = dispatch_va_with_mvk(mut st, export_va(18u64), Win64Args.from_host_call(pd, dci, bogus_alloc, p_dev, 0u64))
+        assert r_dev == .Some(0u64)
+        let dev = port_guest_mem.GuestMemSys.rd_u64(p_dev)
+        assert dev != 0u64
+
+        // Command pool + command buffer + float-arg adaptation + 10-arg pipeline barrier.
+        let cpci = mvk_alloc(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(cpci, 39u32) // VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+        let p_cp = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(102u64), Win64Args.from_host_call(dev, cpci, bogus_alloc, p_cp, 0u64)) == .Some(0u64)
+        let cp = port_guest_mem.GuestMemSys.rd_u64(p_cp)
+        assert cp != 0u64
+
+        let cbai = mvk_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(cbai, 40u32) // VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+        port_guest_mem.GuestMemSys.wr_u64(cbai + 16u64, cp)
+        port_guest_mem.GuestMemSys.wr_u32(cbai + 28u64, 1u32)
+        let p_cb = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(105u64), Win64Args.from_host_call(dev, cbai, p_cb, 0u64, 0u64)) == .Some(0u64)
+        let cb = port_guest_mem.GuestMemSys.rd_u64(p_cb)
+        assert cb != 0u64
+
+        let cbbi = mvk_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(cbbi, 42u32) // VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+        assert dispatch_va_with_mvk(mut st, export_va(107u64), Win64Args.from_host_call(cb, cbbi, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(208u64), Win64Args.from_host_call_xmm(cb, 0u64, 0u64, 0u64, 0u64, 0u32, 0x3F80_0000u32, 0u32, 0u32))
+        let _ = dispatch_va_with_mvk(mut st, export_va(209u64), Win64Args.from_host_call_xmm(cb, 0u64, 0u64, 0u64, 0u64, 0u32, 0x3F00_0000u32, 0u32, 0x3F80_0000u32))
+        let _ = dispatch_va_with_mvk(mut st, export_va(211u64), Win64Args.from_host_call_xmm(cb, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0x3F80_0000u32, 0u32))
+        let rsp = mvk_alloc(mut g, 128u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(145u64), Win64Args.from_host_call(cb, 1u64, 1u64, 0u64, rsp))
+        assert dispatch_va_with_mvk(mut st, export_va(108u64), Win64Args.from_host_call(cb, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // Clean teardown with bogus non-null allocators sanitized to NULL.
+        let _ = dispatch_va_with_mvk(mut st, export_va(103u64), Win64Args.from_host_call(dev, cp, bogus_alloc, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(27u64), Win64Args.from_host_call(dev, bogus_alloc, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(5u64), Win64Args.from_host_call(inst, bogus_alloc, 0u64, 0u64, 0u64))
+    }
+}

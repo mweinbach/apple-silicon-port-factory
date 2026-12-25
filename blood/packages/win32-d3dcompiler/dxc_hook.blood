@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Optional host-configured DXC fallback hook (`DxcCompileHook`) and additive
+/// hook-aware `D3DCompile*` / `dispatch_*` entry points for `win32_d3dcompiler`.
+///
+/// Pure-Blood `hlsl_dxbc` always runs first; `DxcCompileHook` is called only
+/// when `hlsl_dxbc` rejects an unsupported profile or construct.
+namespace win32_d3dcompiler
+
+/// Outcome returned by an optional runtime DXC compiler backend.
+@derive(Eq, Show)
+pub enum DxcFallbackResult {
+    /// No DXC backend is configured/available or policy is `NativeOnly`.
+    Unavailable
+    /// DXC compiled the shader; bytes are returned verbatim without version rewriting.
+    Compiled { pub bytecode: Vec<u8>, pub warnings: str }
+    /// DXC ran and reported a compilation error or diagnostic.
+    Failed { pub message: str }
+}
+
+/// Optional fallback HLSL compiler service invoked after `hlsl_dxbc` returns
+/// `.Unsupported`. Defaults to `DxcCompileHook.Unavailable`.
+pub service DxcCompileHook default DxcCompileHook.Unavailable {
+    fn compile(
+        source: str,
+        source_name: str,
+        entrypoint: str,
+        target: str,
+        flags1: u32,
+    ) -> DxcFallbackResult
+}
+
+/// Default fail-closed `DxcCompileHook` (pure-Blood `hlsl_dxbc` only).
+pub layer DxcCompileHook.Unavailable: DxcCompileHook {
+    fn compile(
+        _source: str,
+        _source_name: str,
+        _entrypoint: str,
+        _target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        .Unavailable
+    }
+}
+
+/// `DxcCompileHook` backed by an explicit host-supplied `libdxcompiler.dylib`
+/// path via `shader_tools.DxcDylibSys`. Returns `.Unavailable` when `policy`
+/// is `.NativeOnly`, `dylib_path` is empty, or the dylib cannot be loaded.
+pub layer DxcDylibCompileHook(
+    dylib_path: str,
+    policy: shader_tools.HlslCompilerPolicy,
+): DxcCompileHook needs { shader_tools.DxcDylibSys } {
+    fn compile(
+        source: str,
+        source_name: str,
+        entrypoint: str,
+        target: str,
+        flags1: u32,
+    ) -> DxcFallbackResult {
+        if policy == .NativeOnly || dylib_path.trim().is_empty() {
+            return .Unavailable
+        }
+        let drv = match (try shader_tools.DxcDriver.open_path(dylib_path.trim())) {
+            .Ok(d) => move d
+            .Err(_) => return .Unavailable
+        }
+        defer drv.close()
+        let req = shader_tools.DxcCompileRequest {
+            source: source.clone()
+            source_name: source_name.clone()
+            entrypoint: entrypoint.clone()
+            target: target.clone()
+            flags1
+        }
+        match (try drv.compile(req)) {
+            .Ok(out) => .Compiled { bytecode: move out.bytecode, warnings: move out.warnings }
+            .Err(.CompileFailed { stderr, .. }) => .Failed { message: stderr }
+            .Err(_) => .Unavailable
+        }
+    }
+}
+
+/// `D3DCompile` with active `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn d3d_compile_with_dxc(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook, DxcCompileHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src_bytes = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let source_name: str = if source_name_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(source_name_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    compile_hlsl_core_with_dxc(
+        mut state,
+        src_bytes.view_of(),
+        source_name,
+        defines_va,
+        include_va,
+        entrypoint_va,
+        target_va,
+        flags1,
+        flags2,
+        pp_code,
+        pp_error_msgs,
+    )
+}
+
+/// `D3DCompile2` with active `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn d3d_compile2_with_dxc(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    _secondary_flags: u32,
+    secondary_data_va: u64,
+    secondary_data_size: u64,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook, DxcCompileHook } {
+    if secondary_data_size > 0 && (secondary_data_va == 0 || !is_valid_guest_span(secondary_data_va, secondary_data_size)) {
+        zero_opt_out_ptr(pp_code)
+        zero_opt_out_ptr(pp_error_msgs)
+        return E_INVALIDARG
+    }
+    d3d_compile_with_dxc(
+        mut state, src_va, src_size, source_name_va, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+    )
+}
+
+/// `D3DCompileFromFile` with active `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn d3d_compile_from_file_with_dxc(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook, DxcCompileHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if state.destroyed || file_name_va == 0 {
+        return if state.destroyed { E_FAIL } else { E_INVALIDARG }
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let bytes = match FileIoHook.read_file(win_path) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if bytes.is_empty() {
+        return E_INVALIDARG
+    }
+    if bytes.len() > MAX_BLOB_BYTES {
+        return E_OUTOFMEMORY
+    }
+    compile_hlsl_core_with_dxc(
+        mut state,
+        bytes.view_of(),
+        win_path,
+        defines_va,
+        include_va,
+        entrypoint_va,
+        target_va,
+        flags1,
+        flags2,
+        pp_code,
+        pp_error_msgs,
+    )
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by exact name with active `FileIoHook` and `IncludeHook`.
+pub fn dispatch_export_with_hooks(
+    mut state: D3DCompilerState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_hooks(mut state, id, a)
+}
+
+/// Dispatch an export or COM vtable method at `va` relative to `(base, stride)`
+/// with active `FileIoHook` and `IncludeHook` services.
+pub fn dispatch_va_with_hooks(
+    mut state: D3DCompilerState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_hooks(mut state, id, a)
+    }
+    if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch a `d3dcompiler_47.dll` export by dense ID (`0..28`) with active
+/// `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn dispatch_by_id_with_dxc(
+    mut state: D3DCompilerState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook, DxcCompileHook } {
+    let bad = hresult_to_rax(E_INVALIDARG)
+    match id {
+        EXP_D3D_COMPILE => {
+            let pp_code = a.try_arg(9) ?? 0
+            let pp_err = a.try_arg(10) ?? 0
+            let .Some(inc_va) = a.try_arg(4) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(entry_va) = a.try_arg(5) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(target_va) = a.try_arg(6) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f1) = a.try_arg(7) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f2) = a.try_arg(8) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            .Some(hresult_to_rax(d3d_compile_with_dxc(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, entry_va, target_va, low_u32(f1), low_u32(f2), pp_code, pp_err,
+            )))
+        }
+        EXP_D3D_COMPILE2 => {
+            let pp_code = a.try_arg(12) ?? 0
+            let pp_err = a.try_arg(13) ?? 0
+            let .Some(inc_va) = a.try_arg(4) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(entry_va) = a.try_arg(5) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(target_va) = a.try_arg(6) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f1) = a.try_arg(7) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f2) = a.try_arg(8) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(sf) = a.try_arg(9) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(sd) = a.try_arg(10) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(ss) = a.try_arg(11) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            .Some(hresult_to_rax(d3d_compile2_with_dxc(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, entry_va, target_va,
+                low_u32(f1), low_u32(f2), low_u32(sf), sd, ss, pp_code, pp_err,
+            )))
+        }
+        EXP_D3D_COMPILE_FROM_FILE => {
+            let pp_code = a.try_arg(7) ?? 0
+            let pp_err = a.try_arg(8) ?? 0
+            let .Some(target_va) = a.try_arg(4) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f1) = a.try_arg(5) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            let .Some(f2) = a.try_arg(6) else { zero_opt_out_ptr(pp_code); zero_opt_out_ptr(pp_err); return .Some(bad) }
+            .Some(hresult_to_rax(d3d_compile_from_file_with_dxc(
+                mut state, a.rcx, a.rdx, a.r8, a.r9, target_va, low_u32(f1), low_u32(f2), pp_code, pp_err,
+            )))
+        }
+        _ => dispatch_by_id_with_hooks(mut state, id, a)
+    }
+}
+
+/// Dispatch an export or COM vtable method at `va` relative to `(base, stride)`
+/// with active `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn dispatch_va_with_dxc(
+    mut state: D3DCompilerState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook, DxcCompileHook } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_dxc(mut state, id, a)
+    }
+    if decode_com_method_va(base, stride, va) is .Some((iface, slot)) {
+        return dispatch_com_method(mut state, iface, slot, a)
+    }
+    if state.dispatch_base != base || state.dispatch_stride != stride {
+        return dispatch_com_va(mut state, va, a)
+    }
+    .None
+}
+
+/// Dispatch an export or COM vtable method using default `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// with active `FileIoHook`, `IncludeHook`, and optional `DxcCompileHook`.
+pub fn dispatch_token_with_dxc(
+    mut state: D3DCompilerState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_zlib.Zlib, FileIoHook, IncludeHook, DxcCompileHook } {
+    dispatch_va_with_dxc(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}

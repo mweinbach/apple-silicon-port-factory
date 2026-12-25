@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for optional DXC (`libdxcompiler.dylib` FFI + `dxc` CLI) routing
+/// helpers in `shader_tools`.
+namespace shader_tools
+
+test "dxc policy, profile upgrade, args, windows source wrap, and candidates" {
+    assert resolve_hlsl_compiler_policy(.None) == .Auto
+    assert resolve_hlsl_compiler_policy(.Some("auto")) == .Auto
+    assert resolve_hlsl_compiler_policy(.Some("native")) == .NativeOnly
+    assert resolve_hlsl_compiler_policy(.Some(" NATIVE ")) == .NativeOnly
+
+    assert upgrade_dxc_target_profile("vs_4_0") == "vs_6_0"
+    assert upgrade_dxc_target_profile("ps_5_0") == "ps_6_0"
+    assert upgrade_dxc_target_profile("cs_5_1") == "cs_6_0"
+    assert upgrade_dxc_target_profile("lib_5_0") == "lib_6_3"
+    assert upgrade_dxc_target_profile("rootsig_1_1") == "rootsig_1_1"
+    assert upgrade_dxc_target_profile("PS_6_6") == "ps_6_6"
+
+    let args = build_dxc_compile_args("tri.hlsl", "VSMain", "vs_6_0", 1u32 | (1u32 << 3) | (1u32 << 15) | (1u32 << 18))
+    assert args.len() == 9u64
+    assert args[0] == "-E" && args[1] == "VSMain"
+    assert args[2] == "-T" && args[3] == "vs_6_0"
+    assert args[4] == "-Zi" && args[5] == "-O3" && args[6] == "-Zpr" && args[7] == "-WX"
+    assert args[8] == "tri.hlsl"
+
+    let lib_args = build_dxc_compile_args("", "Ignored", "lib_6_3", 1u32 << 2)
+    assert lib_args.len() == 3u64
+    assert lib_args[0] == "-T" && lib_args[1] == "lib_6_3" && lib_args[2] == "-Od"
+
+    let (ws, wn) = wrap_windows_source_name("float4 main() : SV_Target { return 0; }", "C:\\shd\\\"a\".hlsl")
+    assert wn.is_empty()
+    assert ws.starts_with("#line 1 \"C:\\\\shd\\\\\\\"a\\\".hlsl\"\n")
+    let (ps, pn) = wrap_windows_source_name("int x;", "local/a.hlsl")
+    assert ps == "int x;" && pn == "local/a.hlsl"
+
+    let cands = build_dxc_dylib_candidates(.Some("/opt/dxc.dylib"), .Some("/opt/dxc.dylib"), .Some("/opt/home"))
+    assert cands[0] == "/opt/dxc.dylib"
+    assert cands[1] == "/opt/home/.local/lib/libdxcompiler.dylib"
+    let bcands = build_dxc_bin_candidates(.Some("/opt/dxc"), .Some("/opt/dxc2"), .None)
+    assert bcands[0] == "/opt/dxc" && bcands[1] == "/opt/dxc2"
+}
+
+test "dxc driver and cli fail honestly on missing paths" {
+    provide { DxcDylibSys } {
+        assert (try DxcDriver.open_path("/nonexistent/libdxcompiler.dylib")) is .Err(.ToolchainUnavailable { .. })
+        assert (try DxcDriver.open_first([])) is .Err(.ToolchainUnavailable { .. })
+        assert (try DxcDriver.open_first(["/nonexistent/a.dylib", "/nonexistent/b.dylib"])) is .Err(.ToolchainUnavailable { .. })
+    }
+    provide { std.sys.SystemProcess, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp/dxc-test")?
+        let req = DxcCompileRequest {
+            source: "float4 main() : SV_Target { return 0; }"
+            source_name: ""
+            entrypoint: "main"
+            target: "ps_6_0"
+            flags1: 0u32
+        }
+        let res = try compile_hlsl_via_dxc_cli("/nonexistent/dxc", req, "/tmp/dxc-test")
+        assert res is .Err(.ToolchainUnavailable { .. })
+    }
+}

@@ -1,7 +1,12 @@
-/* Clean-room MIT/Apache-2.0 optional POSIX dlopen shim for external Vulkan ICDs.
- * Disabled by default; native vulkan-metal remains the default backend.
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * Optional POSIX dlopen shim and ABI forwarder for external Vulkan ICDs
+ * (MoltenVK). Disabled by default; native vulkan-metal stays the default.
+ * Zero Metal, Cocoa, or Objective-C imports.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "moltenvk_bridge.h"
 
@@ -9,16 +14,92 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ASPF_MVK_MAX_SLOTS 16u
 #define ASPF_MVK_MAX_PATH  4096u
 #define ASPF_MVK_MAX_SYM   256u
+#define ASPF_MVK_MAX_EXTS  16384u
 #define ASPF_MVK_SLOT_MASK 0x00FFFFFFu
+
+#define ASPF_VK_SUCCESS                      0
+#define ASPF_VK_INCOMPLETE                   5
+#define ASPF_VK_ERROR_OUT_OF_HOST_MEMORY    -1
+#define ASPF_VK_ERROR_INITIALIZATION_FAILED -3
 
 typedef void (*aspf_vk_void_fn_t)(void);
 typedef aspf_vk_void_fn_t (*aspf_vk_gipa_t)(uint64_t, const char *);
 typedef aspf_vk_void_fn_t (*aspf_vk_gdpa_t)(uint64_t, const char *);
+
+typedef struct aspf_vk_ext_prop {
+    char name[256];
+    uint32_t spec_version;
+} aspf_vk_ext_prop_t;
+_Static_assert(sizeof(aspf_vk_ext_prop_t) == 260u, "VkExtensionProperties size");
+
+typedef struct aspf_vk_instance_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t pad1;
+    const void *p_app_info;
+    uint32_t enabled_layer_count;
+    uint32_t pad2;
+    const char *const *pp_enabled_layer_names;
+    uint32_t enabled_extension_count;
+    uint32_t pad3;
+    const char *const *pp_enabled_extension_names;
+} aspf_vk_instance_ci_t;
+_Static_assert(sizeof(aspf_vk_instance_ci_t) == 64u, "VkInstanceCreateInfo size");
+
+typedef struct aspf_vk_device_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t queue_create_info_count;
+    const void *p_queue_create_infos;
+    uint32_t enabled_layer_count;
+    uint32_t pad3;
+    const char *const *pp_enabled_layer_names;
+    uint32_t enabled_extension_count;
+    uint32_t pad4;
+    const char *const *pp_enabled_extension_names;
+    const void *p_enabled_features;
+} aspf_vk_device_ci_t;
+_Static_assert(sizeof(aspf_vk_device_ci_t) == 72u, "VkDeviceCreateInfo size");
+_Static_assert(offsetof(aspf_vk_device_ci_t, queue_create_info_count) == 20u, "VkDeviceCreateInfo queueCount");
+_Static_assert(offsetof(aspf_vk_device_ci_t, enabled_extension_count) == 48u, "VkDeviceCreateInfo extCount");
+_Static_assert(offsetof(aspf_vk_device_ci_t, pp_enabled_extension_names) == 56u, "VkDeviceCreateInfo ppExts");
+_Static_assert(offsetof(aspf_vk_device_ci_t, p_enabled_features) == 64u, "VkDeviceCreateInfo pFeatures");
+
+typedef struct aspf_vk_metal_surface_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t pad1;
+    const void *p_layer;
+} aspf_vk_metal_surface_ci_t;
+_Static_assert(sizeof(aspf_vk_metal_surface_ci_t) == 32u, "VkMetalSurfaceCreateInfoEXT size");
+_Static_assert(offsetof(aspf_vk_metal_surface_ci_t, p_layer) == 24u, "VkMetalSurfaceCreateInfoEXT pLayer");
+
+/* Matches PFShaderV1 in crates/win32-rt/src/misc/vulkan_1/shaders/driver.rs. */
+typedef struct aspf_pf_shader_v1 {
+    const uint32_t *words;
+    size_t count;
+    const char *entry;
+    const uint32_t (*bindings)[5];
+    size_t binding_count;
+    uint32_t stage;
+    uint32_t attribute_mask;
+    uint32_t sizes_buffer;
+    uint32_t flip_y;
+    uint32_t argument_buffers;
+} aspf_pf_shader_v1_t;
+_Static_assert(sizeof(aspf_pf_shader_v1_t) == 64u, "PFShaderV1 size");
 
 typedef struct aspf_mvk_slot {
     void *dl_handle;
@@ -76,6 +157,89 @@ static bool decode_handle(uint64_t raw, uint32_t *out_idx, uint32_t *out_gen) {
     }
     *out_idx = idx;
     *out_gen = gen;
+    return true;
+}
+
+static bool lookup_owned_symbol(uint64_t raw_handle, const char *sym_name, void **out_sym) {
+    *out_sym = NULL;
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!decode_handle(raw_handle, &idx, &gen)) {
+        return false;
+    }
+    void *sym = NULL;
+    aspf_vk_gipa_t gipa = NULL;
+    pthread_mutex_lock(&g_mvk_mu);
+    if (g_mvk_slots[idx].live && g_mvk_slots[idx].generation == gen) {
+        gipa = g_mvk_slots[idx].gipa;
+        sym = dlsym(g_mvk_slots[idx].dl_handle, sym_name);
+    }
+    pthread_mutex_unlock(&g_mvk_mu);
+    if (sym == NULL || gipa == NULL) {
+        return false;
+    }
+    void *gipa_ptr = NULL;
+    memcpy(&gipa_ptr, &gipa, sizeof(gipa_ptr));
+    if (aspf_mvk_same_image((uint64_t)(uintptr_t)sym, (uint64_t)(uintptr_t)gipa_ptr) == 0) {
+        return false;
+    }
+    *out_sym = sym;
+    return true;
+}
+
+static bool build_ext_ptrs(
+    const uint8_t *exts_buf,
+    uint64_t exts_len,
+    uint32_t ext_count,
+    const char ***out_ptrs) {
+    *out_ptrs = NULL;
+    if (ext_count == 0u) {
+        return true;
+    }
+    if (ext_count > ASPF_MVK_MAX_EXTS || exts_buf == NULL || exts_len == 0u) {
+        return false;
+    }
+    const char **ptrs = (const char **)malloc((size_t)ext_count * sizeof(const char *));
+    if (ptrs == NULL) {
+        return false;
+    }
+    uint64_t pos = 0u;
+    for (uint32_t i = 0u; i < ext_count; i++) {
+        if (pos >= exts_len) {
+            free((void *)ptrs);
+            return false;
+        }
+        const uint8_t *nul = (const uint8_t *)memchr(exts_buf + pos, 0, (size_t)(exts_len - pos));
+        if (nul == NULL) {
+            free((void *)ptrs);
+            return false;
+        }
+        ptrs[i] = (const char *)(exts_buf + pos);
+        pos = (uint64_t)(nul - exts_buf) + 1u;
+    }
+    *out_ptrs = ptrs;
+    return true;
+}
+
+static bool ext_name_eq(const aspf_vk_ext_prop_t *p, const char *target) {
+    return strncmp(p->name, target, sizeof(p->name)) == 0;
+}
+
+static bool parse_u32_token(const char *s, const char **end_out, uint32_t *val_out) {
+    if (s == NULL || *s < '0' || *s > '9') {
+        return false;
+    }
+    uint32_t v = 0u;
+    while (*s >= '0' && *s <= '9') {
+        uint32_t d = (uint32_t)(*s - '0');
+        if (v > (UINT32_MAX - d) / 10u) {
+            return false;
+        }
+        v = v * 10u + d;
+        s++;
+    }
+    *end_out = s;
+    *val_out = v;
     return true;
 }
 
@@ -229,4 +393,568 @@ uint64_t aspf_mvk_get_device_proc_addr(
     uint64_t bits = 0u;
     memcpy(&bits, &fn, sizeof(bits));
     return bits;
+}
+
+uint64_t aspf_mvk_call_gdpa_fn(
+    uint64_t gdpa_fn_ptr,
+    uint64_t device,
+    const uint8_t *name_bytes,
+    uint64_t name_len) {
+    char cname[ASPF_MVK_MAX_SYM];
+    if (gdpa_fn_ptr == 0u || !copy_cstr(name_bytes, name_len, cname, sizeof(cname))) {
+        return 0u;
+    }
+    void *raw = (void *)(uintptr_t)gdpa_fn_ptr;
+    aspf_vk_gdpa_t gdpa = NULL;
+    memcpy(&gdpa, &raw, sizeof(gdpa));
+    aspf_vk_void_fn_t fn = gdpa(device, cname);
+    uint64_t bits = 0u;
+    memcpy(&bits, &fn, sizeof(bits));
+    return bits;
+}
+
+uint64_t aspf_mvk_call_u64(
+    uint64_t fn_ptr,
+    uint32_t argc,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5,
+    uint64_t a6,
+    uint64_t a7) {
+    if (fn_ptr == 0u) {
+        return 0u;
+    }
+    void *raw = (void *)(uintptr_t)fn_ptr;
+    switch (argc) {
+        case 0u: { uint64_t (*f)(void) = NULL; memcpy(&f, &raw, sizeof(f)); return f(); }
+        case 1u: { uint64_t (*f)(uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0); }
+        case 2u: { uint64_t (*f)(uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1); }
+        case 3u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2); }
+        case 4u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2, a3); }
+        case 5u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2, a3, a4); }
+        case 6u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2, a3, a4, a5); }
+        case 7u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2, a3, a4, a5, a6); }
+        case 8u: { uint64_t (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); return f(a0, a1, a2, a3, a4, a5, a6, a7); }
+        default: return 0u;
+    }
+}
+
+void aspf_mvk_call_void(
+    uint64_t fn_ptr,
+    uint32_t argc,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5,
+    uint64_t a6,
+    uint64_t a7) {
+    if (fn_ptr == 0u) {
+        return;
+    }
+    void *raw = (void *)(uintptr_t)fn_ptr;
+    switch (argc) {
+        case 0u: { void (*f)(void) = NULL; memcpy(&f, &raw, sizeof(f)); f(); break; }
+        case 1u: { void (*f)(uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0); break; }
+        case 2u: { void (*f)(uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1); break; }
+        case 3u: { void (*f)(uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2); break; }
+        case 4u: { void (*f)(uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2, a3); break; }
+        case 5u: { void (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2, a3, a4); break; }
+        case 6u: { void (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2, a3, a4, a5); break; }
+        case 7u: { void (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2, a3, a4, a5, a6); break; }
+        case 8u: { void (*f)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = NULL; memcpy(&f, &raw, sizeof(f)); f(a0, a1, a2, a3, a4, a5, a6, a7); break; }
+        default: break;
+    }
+}
+
+void aspf_mvk_call_cmd_f32(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t n_floats,
+    uint32_t f0_bits,
+    uint32_t f1_bits,
+    uint32_t f2_bits) {
+    if (fn_ptr == 0u) {
+        return;
+    }
+    float f0 = 0.0f;
+    float f1 = 0.0f;
+    float f2 = 0.0f;
+    memcpy(&f0, &f0_bits, sizeof(f0));
+    memcpy(&f1, &f1_bits, sizeof(f1));
+    memcpy(&f2, &f2_bits, sizeof(f2));
+    void *raw = (void *)(uintptr_t)fn_ptr;
+    if (n_floats == 1u) {
+        void (*f)(uint64_t, float) = NULL;
+        memcpy(&f, &raw, sizeof(f));
+        f(cmd_buf, f0);
+    } else if (n_floats == 2u) {
+        void (*f)(uint64_t, float, float) = NULL;
+        memcpy(&f, &raw, sizeof(f));
+        f(cmd_buf, f0, f1);
+    } else if (n_floats == 3u) {
+        void (*f)(uint64_t, float, float, float) = NULL;
+        memcpy(&f, &raw, sizeof(f));
+        f(cmd_buf, f0, f1, f2);
+    }
+}
+
+void aspf_mvk_call_pipeline_barrier(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t src_stage_mask,
+    uint32_t dst_stage_mask,
+    uint32_t dependency_flags,
+    uint32_t memory_barrier_count,
+    uint64_t p_memory_barriers,
+    uint32_t buffer_memory_barrier_count,
+    uint64_t p_buffer_memory_barriers,
+    uint32_t image_memory_barrier_count,
+    uint64_t p_image_memory_barriers) {
+    if (fn_ptr == 0u) {
+        return;
+    }
+    typedef void (*pfn_t)(
+        uint64_t, uint32_t, uint32_t, uint32_t,
+        uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t);
+    void *raw = (void *)(uintptr_t)fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    f(cmd_buf, src_stage_mask, dst_stage_mask, dependency_flags,
+      memory_barrier_count, p_memory_barriers,
+      buffer_memory_barrier_count, p_buffer_memory_barriers,
+      image_memory_barrier_count, p_image_memory_barriers);
+}
+
+void aspf_mvk_call_wait_events(
+    uint64_t fn_ptr,
+    uint64_t cmd_buf,
+    uint32_t event_count,
+    uint64_t p_events,
+    uint32_t src_stage_mask,
+    uint32_t dst_stage_mask,
+    uint32_t memory_barrier_count,
+    uint64_t p_memory_barriers,
+    uint32_t buffer_memory_barrier_count,
+    uint64_t p_buffer_memory_barriers,
+    uint32_t image_memory_barrier_count,
+    uint64_t p_image_memory_barriers) {
+    if (fn_ptr == 0u) {
+        return;
+    }
+    typedef void (*pfn_t)(
+        uint64_t, uint32_t, uint64_t, uint32_t, uint32_t,
+        uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t);
+    void *raw = (void *)(uintptr_t)fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    f(cmd_buf, event_count, p_events, src_stage_mask, dst_stage_mask,
+      memory_barrier_count, p_memory_barriers,
+      buffer_memory_barrier_count, p_buffer_memory_barriers,
+      image_memory_barrier_count, p_image_memory_barriers);
+}
+
+static int32_t fetch_all_inst_exts(
+    uint64_t enum_fn_ptr,
+    const char *layer_name,
+    aspf_vk_ext_prop_t **out_props,
+    uint32_t *out_count) {
+    *out_props = NULL;
+    *out_count = 0u;
+    if (enum_fn_ptr == 0u) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    typedef int32_t (*pfn_t)(const char *, uint32_t *, aspf_vk_ext_prop_t *);
+    void *raw = (void *)(uintptr_t)enum_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint32_t count = 0u;
+    int32_t rc = f(layer_name, &count, NULL);
+    if (rc < 0) {
+        return rc;
+    }
+    if (count == 0u) {
+        return ASPF_VK_SUCCESS;
+    }
+    if (count > ASPF_MVK_MAX_EXTS) {
+        count = ASPF_MVK_MAX_EXTS;
+    }
+    aspf_vk_ext_prop_t *props = (aspf_vk_ext_prop_t *)malloc((size_t)(count + 1u) * sizeof(aspf_vk_ext_prop_t));
+    if (props == NULL) {
+        return ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    rc = f(layer_name, &count, props);
+    if (rc < 0) {
+        free(props);
+        return rc;
+    }
+    *out_props = props;
+    *out_count = count;
+    return ASPF_VK_SUCCESS;
+}
+
+int32_t aspf_mvk_probe_instance_caps(
+    uint64_t enum_fn_ptr,
+    uint32_t *out_metal_surface,
+    uint32_t *out_macos_surface,
+    uint32_t *out_portability_enum) {
+    if (out_metal_surface != NULL) { *out_metal_surface = 0u; }
+    if (out_macos_surface != NULL) { *out_macos_surface = 0u; }
+    if (out_portability_enum != NULL) { *out_portability_enum = 0u; }
+    aspf_vk_ext_prop_t *props = NULL;
+    uint32_t count = 0u;
+    int32_t rc = fetch_all_inst_exts(enum_fn_ptr, NULL, &props, &count);
+    if (rc < 0) {
+        return rc;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (ext_name_eq(&props[i], "VK_EXT_metal_surface") && out_metal_surface != NULL) {
+            *out_metal_surface = 1u;
+        } else if (ext_name_eq(&props[i], "VK_MVK_macos_surface") && out_macos_surface != NULL) {
+            *out_macos_surface = 1u;
+        } else if (ext_name_eq(&props[i], "VK_KHR_portability_enumeration") && out_portability_enum != NULL) {
+            *out_portability_enum = 1u;
+        }
+    }
+    free(props);
+    return ASPF_VK_SUCCESS;
+}
+
+int32_t aspf_mvk_enum_inst_exts_win32(
+    uint64_t enum_fn_ptr,
+    uint64_t layer_name_va,
+    uint64_t count_va,
+    uint64_t props_va) {
+    if (count_va == 0u || enum_fn_ptr == 0u) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const char *layer_name = layer_name_va != 0u ? (const char *)(uintptr_t)layer_name_va : NULL;
+    aspf_vk_ext_prop_t *props = NULL;
+    uint32_t count = 0u;
+    int32_t rc = fetch_all_inst_exts(enum_fn_ptr, layer_name, &props, &count);
+    if (rc < 0) {
+        return rc;
+    }
+    if (layer_name == NULL && props != NULL) {
+        bool has_metal = false;
+        bool has_win32 = false;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (ext_name_eq(&props[i], "VK_EXT_metal_surface") || ext_name_eq(&props[i], "VK_MVK_macos_surface")) {
+                has_metal = true;
+            } else if (ext_name_eq(&props[i], "VK_KHR_win32_surface")) {
+                has_win32 = true;
+            }
+        }
+        if (has_metal && !has_win32) {
+            memset(&props[count], 0, sizeof(props[count]));
+            memcpy(props[count].name, "VK_KHR_win32_surface", 21u);
+            props[count].spec_version = 6u;
+            count += 1u;
+        }
+    }
+    if (props_va == 0u) {
+        memcpy((void *)(uintptr_t)count_va, &count, sizeof(count));
+        free(props);
+        return ASPF_VK_SUCCESS;
+    }
+    uint32_t cap = 0u;
+    memcpy(&cap, (const void *)(uintptr_t)count_va, sizeof(cap));
+    uint32_t to_copy = cap < count ? cap : count;
+    if (to_copy > 0u && props != NULL) {
+        memcpy((void *)(uintptr_t)props_va, props, (size_t)to_copy * sizeof(aspf_vk_ext_prop_t));
+    }
+    memcpy((void *)(uintptr_t)count_va, &to_copy, sizeof(to_copy));
+    free(props);
+    return to_copy < count ? ASPF_VK_INCOMPLETE : ASPF_VK_SUCCESS;
+}
+
+int32_t aspf_mvk_has_device_ext(
+    uint64_t enum_fn_ptr,
+    uint64_t phys_dev,
+    const uint8_t *name_bytes,
+    uint64_t name_len) {
+    char cname[ASPF_MVK_MAX_SYM];
+    if (enum_fn_ptr == 0u || phys_dev == 0u || !copy_cstr(name_bytes, name_len, cname, sizeof(cname))) {
+        return 0;
+    }
+    typedef int32_t (*pfn_t)(uint64_t, const char *, uint32_t *, aspf_vk_ext_prop_t *);
+    void *raw = (void *)(uintptr_t)enum_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint32_t count = 0u;
+    if (f(phys_dev, NULL, &count, NULL) < 0 || count == 0u) {
+        return 0;
+    }
+    if (count > ASPF_MVK_MAX_EXTS) {
+        count = ASPF_MVK_MAX_EXTS;
+    }
+    aspf_vk_ext_prop_t *props = (aspf_vk_ext_prop_t *)malloc((size_t)count * sizeof(aspf_vk_ext_prop_t));
+    if (props == NULL) {
+        return 0;
+    }
+    int32_t found = 0;
+    if (f(phys_dev, NULL, &count, props) >= 0) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if (ext_name_eq(&props[i], cname)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(props);
+    return found;
+}
+
+int32_t aspf_mvk_create_instance(
+    uint64_t create_fn_ptr,
+    uint64_t guest_ci_va,
+    uint32_t new_flags,
+    const uint8_t *exts_buf,
+    uint64_t exts_len,
+    uint32_t ext_count,
+    uint64_t *out_instance) {
+    if (out_instance != NULL) {
+        *out_instance = 0u;
+    }
+    if (create_fn_ptr == 0u || guest_ci_va == 0u || out_instance == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const char **ptrs = NULL;
+    if (!build_ext_ptrs(exts_buf, exts_len, ext_count, &ptrs)) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_instance_ci_t ci;
+    memcpy(&ci, (const void *)(uintptr_t)guest_ci_va, sizeof(ci));
+    ci.flags = new_flags;
+    ci.enabled_extension_count = ext_count;
+    ci.pp_enabled_extension_names = ptrs;
+    typedef int32_t (*pfn_t)(const aspf_vk_instance_ci_t *, const void *, uint64_t *);
+    void *raw = (void *)(uintptr_t)create_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint64_t inst = 0u;
+    int32_t rc = f(&ci, NULL, &inst);
+    *out_instance = inst;
+    free((void *)ptrs);
+    return rc;
+}
+
+int32_t aspf_mvk_create_device(
+    uint64_t create_fn_ptr,
+    uint64_t phys_dev,
+    uint64_t guest_ci_va,
+    const uint8_t *exts_buf,
+    uint64_t exts_len,
+    uint32_t ext_count,
+    uint64_t *out_device) {
+    if (out_device != NULL) {
+        *out_device = 0u;
+    }
+    if (create_fn_ptr == 0u || phys_dev == 0u || guest_ci_va == 0u || out_device == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const char **ptrs = NULL;
+    if (!build_ext_ptrs(exts_buf, exts_len, ext_count, &ptrs)) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_device_ci_t ci;
+    memcpy(&ci, (const void *)(uintptr_t)guest_ci_va, sizeof(ci));
+    ci.enabled_extension_count = ext_count;
+    ci.pp_enabled_extension_names = ptrs;
+    typedef int32_t (*pfn_t)(uint64_t, const aspf_vk_device_ci_t *, const void *, uint64_t *);
+    void *raw = (void *)(uintptr_t)create_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint64_t dev = 0u;
+    int32_t rc = f(phys_dev, &ci, NULL, &dev);
+    *out_device = dev;
+    free((void *)ptrs);
+    return rc;
+}
+
+int32_t aspf_mvk_create_metal_surface(
+    uint64_t create_fn_ptr,
+    uint64_t instance,
+    uint32_t stype,
+    uint64_t layer_ptr,
+    uint64_t *out_surface) {
+    if (out_surface != NULL) {
+        *out_surface = 0u;
+    }
+    if (create_fn_ptr == 0u || instance == 0u || layer_ptr == 0u || out_surface == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_metal_surface_ci_t ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.s_type = stype;
+    ci.p_layer = (const void *)(uintptr_t)layer_ptr;
+    typedef int32_t (*pfn_t)(uint64_t, const aspf_vk_metal_surface_ci_t *, const void *, uint64_t *);
+    void *raw = (void *)(uintptr_t)create_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint64_t surf = 0u;
+    int32_t rc = f(instance, &ci, NULL, &surf);
+    *out_surface = surf;
+    return rc;
+}
+
+int32_t aspf_mvk_same_image(uint64_t addr_a, uint64_t addr_b) {
+    if (addr_a == 0u || addr_b == 0u) {
+        return 0;
+    }
+    Dl_info ia;
+    Dl_info ib;
+    memset(&ia, 0, sizeof(ia));
+    memset(&ib, 0, sizeof(ib));
+    if (dladdr((const void *)(uintptr_t)addr_a, &ia) == 0) {
+        return 0;
+    }
+    if (dladdr((const void *)(uintptr_t)addr_b, &ib) == 0) {
+        return 0;
+    }
+    return ia.dli_fbase == ib.dli_fbase ? 1 : 0;
+}
+
+int32_t aspf_mvk_query_driver_abi(
+    uint64_t raw_handle,
+    uint32_t *out_major,
+    uint32_t *out_minor,
+    uint32_t *out_patch,
+    uint32_t *out_metadata_version,
+    uint32_t *out_flip_y,
+    uint32_t *out_argument_buffers) {
+    if (out_major != NULL) { *out_major = 0u; }
+    if (out_minor != NULL) { *out_minor = 0u; }
+    if (out_patch != NULL) { *out_patch = 0u; }
+    if (out_metadata_version != NULL) { *out_metadata_version = 0u; }
+    if (out_flip_y != NULL) { *out_flip_y = 0u; }
+    if (out_argument_buffers != NULL) { *out_argument_buffers = 0u; }
+
+    void *ver_sym = NULL;
+    void *cfg_sym = NULL;
+    if (!lookup_owned_symbol(raw_handle, "vkGetVersionStringsMVK", &ver_sym)) {
+        return -1;
+    }
+    if (!lookup_owned_symbol(raw_handle, "vkGetMoltenVKConfigurationMVK", &cfg_sym)) {
+        return -1;
+    }
+    typedef void (*pfn_ver_t)(char *, uint32_t, char *, uint32_t);
+    typedef int32_t (*pfn_cfg_t)(uint64_t, void *, size_t *);
+    pfn_ver_t get_ver = NULL;
+    pfn_cfg_t get_cfg = NULL;
+    memcpy(&get_ver, &ver_sym, sizeof(get_ver));
+    memcpy(&get_cfg, &cfg_sym, sizeof(get_cfg));
+
+    char mvk_ver[64];
+    char vk_ver[64];
+    memset(mvk_ver, 0, sizeof(mvk_ver));
+    memset(vk_ver, 0, sizeof(vk_ver));
+    get_ver(mvk_ver, (uint32_t)sizeof(mvk_ver), vk_ver, (uint32_t)sizeof(vk_ver));
+    mvk_ver[sizeof(mvk_ver) - 1u] = '\0';
+
+    uint32_t maj = 0u;
+    uint32_t min = 0u;
+    uint32_t pat = 0u;
+    const char *p = mvk_ver;
+    if (!parse_u32_token(p, &p, &maj) || *p != '.'
+        || !parse_u32_token(p + 1, &p, &min) || *p != '.'
+        || !parse_u32_token(p + 1, &p, &pat) || *p != '\0') {
+        return -1;
+    }
+
+    uint64_t prefix[19];
+    memset(prefix, 0, sizeof(prefix));
+    size_t sz = sizeof(prefix);
+    int32_t rc = get_cfg(0u, prefix, &sz);
+    if ((rc != ASPF_VK_SUCCESS && rc != ASPF_VK_INCOMPLETE) || sz < 148u) {
+        return -1;
+    }
+
+    uint32_t meta_ver = 0u;
+    void *meta_sym = NULL;
+    if (lookup_owned_symbol(raw_handle, "portSetShaderMetadataMVK1", &meta_sym)) {
+        meta_ver = 1u;
+    }
+    if (out_major != NULL) { *out_major = maj; }
+    if (out_minor != NULL) { *out_minor = min; }
+    if (out_patch != NULL) { *out_patch = pat; }
+    if (out_metadata_version != NULL) { *out_metadata_version = meta_ver; }
+    if (out_flip_y != NULL) { *out_flip_y = (prefix[0] >> 32) != 0u ? 1u : 0u; }
+    if (out_argument_buffers != NULL) { *out_argument_buffers = (uint32_t)prefix[18] != 0u ? 1u : 0u; }
+    return 0;
+}
+
+int32_t aspf_mvk_set_workgroup_size(
+    uint64_t raw_handle,
+    uint64_t shader_module,
+    uint32_t x,
+    uint32_t y,
+    uint32_t z) {
+    if (shader_module == 0u) {
+        return -1;
+    }
+    void *sym = NULL;
+    if (!lookup_owned_symbol(raw_handle, "vkSetWorkgroupSizeMVK", &sym)) {
+        return -1;
+    }
+    typedef void (*pfn_t)(uint64_t, uint32_t, uint32_t, uint32_t);
+    pfn_t f = NULL;
+    memcpy(&f, &sym, sizeof(f));
+    f(shader_module, x, y, z);
+    return 0;
+}
+
+int32_t aspf_mvk_set_shader_metadata_v1(
+    uint64_t raw_handle,
+    uint64_t shader_module,
+    const uint32_t *words,
+    uint64_t word_count,
+    const uint8_t *entry_bytes,
+    uint64_t entry_len,
+    const uint32_t *bindings_flat5,
+    uint64_t binding_count,
+    uint32_t stage,
+    uint32_t attribute_mask,
+    uint32_t sizes_buffer,
+    uint32_t flip_y,
+    uint32_t argument_buffers,
+    int32_t *out_vk_result) {
+    if (out_vk_result != NULL) {
+        *out_vk_result = ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (shader_module == 0u || (word_count > 0u && words == NULL) || (binding_count > 0u && bindings_flat5 == NULL)) {
+        return -1;
+    }
+    char centry[ASPF_MVK_MAX_SYM];
+    if (!copy_cstr(entry_bytes, entry_len, centry, sizeof(centry))) {
+        return -1;
+    }
+    void *sym = NULL;
+    if (!lookup_owned_symbol(raw_handle, "portSetShaderMetadataMVK1", &sym)) {
+        return -1;
+    }
+    aspf_pf_shader_v1_t meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.words = word_count > 0u ? words : NULL;
+    meta.count = (size_t)word_count;
+    meta.entry = centry;
+    meta.bindings = binding_count > 0u ? (const uint32_t (*)[5])(const void *)bindings_flat5 : NULL;
+    meta.binding_count = (size_t)binding_count;
+    meta.stage = stage;
+    meta.attribute_mask = attribute_mask;
+    meta.sizes_buffer = sizes_buffer;
+    meta.flip_y = flip_y != 0u ? 1u : 0u;
+    meta.argument_buffers = argument_buffers != 0u ? 1u : 0u;
+    typedef int32_t (*pfn_t)(uint64_t, const aspf_pf_shader_v1_t *);
+    pfn_t f = NULL;
+    memcpy(&f, &sym, sizeof(f));
+    int32_t rc = f(shader_module, &meta);
+    if (out_vk_result != NULL) {
+        *out_vk_result = rc;
+    }
+    return 0;
 }

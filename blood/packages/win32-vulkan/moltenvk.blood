@@ -1,17 +1,53 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 /// Optional external Vulkan ICD (`PORT_VULKAN_BACKEND=moltenvk` / `PORT_VULKAN_DYLIB`)
-/// POSIX `dlopen` forwarding hook backed by `native/moltenvk_bridge.c`.
+/// POSIX `dlopen` forwarding hook, backend selector, extension rewriting, and
+/// host-only `portSetShaderMetadataMVK1` ABI bridge backed by `native/moltenvk_bridge.c`.
 ///
 /// OFF by default — native `vulkan-metal` (`VulkanBridgeState.new()`) stays the
 /// default backend. Zero `port_metal4`, `Metal`, or Objective-C imports.
 namespace win32_vulkan
 
-/// Selected Vulkan runtime backend mode.
+/// Khronos `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` (`0x0000_0001`).
+pub const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: u32 = 1u32
+
+/// `VkStructureType` constants for Metal / macOS surface creation.
+pub const STYPE_METAL_SURFACE_CREATE_INFO_EXT: u32 = 1_000_217_000u32
+pub const STYPE_MACOS_SURFACE_CREATE_INFO_MVK: u32 = 1_000_123_000u32
+
+/// Additional portability / fallback surface extension names for MoltenVK.
+pub const EXT_MVK_MACOS_SURFACE: str = "VK_MVK_macos_surface"
+pub const EXT_KHR_PORTABILITY_ENUMERATION: str = "VK_KHR_portability_enumeration"
+pub const EXT_KHR_PORTABILITY_SUBSET: str = "VK_KHR_portability_subset"
+
+/// Legacy `VulkanBackendMode` preserved for backwards compatibility.
 @derive(Copy, Eq, Show)
 pub enum VulkanBackendMode {
     /// Default native `vulkan-metal` backend (`vulkan_resources`/`vulkan_pipeline`/`vulkan_ext`).
     Native
     /// Explicit opt-in external ICD (`libMoltenVK.dylib` / `libvulkan.1.dylib`).
     MoltenVk
+}
+
+/// Additive explicit Vulkan backend selector for `VulkanBridgeState`.
+@derive(Eq, Show)
+pub enum VulkanBackend {
+    /// Default native `vulkan-metal` backend (same as `Native` unless resolved
+    /// from env with `PORT_VULKAN_DYLIB` set).
+    Auto
+    /// Native `vulkan-metal` backend (`vulkan_resources`/`vulkan_pipeline`/`vulkan_ext`).
+    Native
+    /// Explicit external ICD (`libMoltenVK.dylib` / `libvulkan.1.dylib`).
+    /// When `dylib_path` is `.None`, `build_moltenvk_candidates` is searched.
+    MoltenVk { pub dylib_path: Option<str> }
+    /// Disable Vulkan execution (`VK_ERROR_INCOMPATIBLE_DRIVER` on calls).
+    None
+}
+
+@derive(Copy, Eq, Show)
+priv enum VulkanBackendKind {
+    Native
+    MoltenVk
+    Disabled
 }
 
 /// Errors produced when loading or querying an optional external Vulkan ICD.
@@ -21,9 +57,56 @@ pub enum MoltenVkError {
     NotFound { message: str }
     OpenFailed { path: str, message: str }
     InvalidHandle
+    Unsupported { message: str }
 }
 
-/// Flat C-ABI service wrapping `native/moltenvk_bridge.c` (`dlopen`/`dlsym`/`dlclose`).
+/// Host-only MoltenVK ABI snapshot queried from `vkGetVersionStringsMVK`,
+/// `vkGetMoltenVKConfigurationMVK`, and `portSetShaderMetadataMVK1`.
+@derive(Copy, Default, Eq, Show)
+pub struct MoltenVkDriverAbi {
+    pub major: u32 = 0
+    pub minor: u32 = 0
+    pub patch: u32 = 0
+    /// `1` when `portSetShaderMetadataMVK1` is exported by the same dylib image, else `0`.
+    pub metadata_version: u32 = 0
+    pub flip_y: bool = false
+    pub argument_buffers: bool = false
+}
+
+/// Return `true` iff `abi` matches the reviewed MoltenVK 1.4.0..=1.4.2 ABI.
+pub fn MoltenVkDriverAbi.is_verified_version(abi: MoltenVkDriverAbi) -> bool {
+    abi.major == 1u32 && abi.minor == 4u32 && abi.patch <= 2u32
+}
+
+/// Return `true` iff `abi` matches the reviewed `portSetShaderMetadataMVK1` build (`1.4.0`).
+pub fn MoltenVkDriverAbi.is_verified_metadata_v1(abi: MoltenVkDriverAbi) -> bool {
+    abi.major == 1u32 && abi.minor == 4u32 && abi.patch == 0u32 && abi.metadata_version == 1u32
+}
+
+/// Host-only metadata payload matching `PFShaderV1` in `portSetShaderMetadataMVK1`.
+@derive(Eq)
+pub struct MoltenVkShaderMetadataV1 {
+    pub words: Vec<u32>
+    pub entry: str
+    /// Flat binding rows of 5 `u32` words each (`[set, binding, kind, slot, aux]`).
+    pub bindings: Vec<[u32; 5]>
+    pub stage: u32
+    pub attribute_mask: u32
+    pub sizes_buffer: u32
+    pub flip_y: bool
+    pub argument_buffers: bool
+}
+
+/// Instance-level extension capabilities probed from a loaded ICD.
+@derive(Copy, Default, Eq, Show)
+pub struct MoltenVkInstanceCaps {
+    pub supports_metal_surface: bool = false
+    pub supports_macos_surface: bool = false
+    pub supports_portability_enumeration: bool = false
+}
+
+/// Flat C-ABI service wrapping `native/moltenvk_bridge.c` (`dlopen`/`dlsym`/`dlclose`
+/// and Win64->AAPCS64 Vulkan ICD forwarding).
 pub shareable extern service MoltenVkSys {
     fn open_dylib(
         @ptr target_path: [u8],
@@ -54,6 +137,163 @@ pub shareable extern service MoltenVkSys {
         @ptr name: [u8],
         name_len: u64,
     ) -> u64 = "aspf_mvk_get_device_proc_addr"
+
+    fn call_gdpa_fn(
+        gdpa_fn_ptr: u64,
+        device: u64,
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> u64 = "aspf_mvk_call_gdpa_fn"
+
+    fn call_u64(
+        fn_ptr: u64,
+        argc: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> u64 = "aspf_mvk_call_u64"
+
+    fn call_void(
+        fn_ptr: u64,
+        argc: u32,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) = "aspf_mvk_call_void"
+
+    fn call_cmd_f32(
+        fn_ptr: u64,
+        cmd_buf: u64,
+        n_floats: u32,
+        f0_bits: u32,
+        f1_bits: u32,
+        f2_bits: u32,
+    ) = "aspf_mvk_call_cmd_f32"
+
+    fn call_pipeline_barrier(
+        fn_ptr: u64,
+        cmd_buf: u64,
+        src_stage_mask: u32,
+        dst_stage_mask: u32,
+        dependency_flags: u32,
+        memory_barrier_count: u32,
+        p_memory_barriers: u64,
+        buffer_memory_barrier_count: u32,
+        p_buffer_memory_barriers: u64,
+        image_memory_barrier_count: u32,
+        p_image_memory_barriers: u64,
+    ) = "aspf_mvk_call_pipeline_barrier"
+
+    fn call_wait_events(
+        fn_ptr: u64,
+        cmd_buf: u64,
+        event_count: u32,
+        p_events: u64,
+        src_stage_mask: u32,
+        dst_stage_mask: u32,
+        memory_barrier_count: u32,
+        p_memory_barriers: u64,
+        buffer_memory_barrier_count: u32,
+        p_buffer_memory_barriers: u64,
+        image_memory_barrier_count: u32,
+        p_image_memory_barriers: u64,
+    ) = "aspf_mvk_call_wait_events"
+
+    fn probe_instance_caps(
+        enum_fn_ptr: u64,
+        mut out_metal: u32,
+        mut out_macos: u32,
+        mut out_port_enum: u32,
+    ) -> i32 = "aspf_mvk_probe_instance_caps"
+
+    fn enum_inst_exts_win32(
+        enum_fn_ptr: u64,
+        layer_name_va: u64,
+        count_va: u64,
+        props_va: u64,
+    ) -> i32 = "aspf_mvk_enum_inst_exts_win32"
+
+    fn has_device_ext(
+        enum_fn_ptr: u64,
+        phys_dev: u64,
+        @ptr name: [u8],
+        name_len: u64,
+    ) -> i32 = "aspf_mvk_has_device_ext"
+
+    fn create_instance_raw(
+        create_fn_ptr: u64,
+        guest_ci_va: u64,
+        new_flags: u32,
+        @ptr exts_buf: [u8],
+        exts_len: u64,
+        ext_count: u32,
+        mut out_instance: u64,
+    ) -> i32 = "aspf_mvk_create_instance"
+
+    fn create_device_raw(
+        create_fn_ptr: u64,
+        phys_dev: u64,
+        guest_ci_va: u64,
+        @ptr exts_buf: [u8],
+        exts_len: u64,
+        ext_count: u32,
+        mut out_device: u64,
+    ) -> i32 = "aspf_mvk_create_device"
+
+    fn create_metal_surface_raw(
+        create_fn_ptr: u64,
+        instance: u64,
+        stype: u32,
+        layer_ptr: u64,
+        mut out_surface: u64,
+    ) -> i32 = "aspf_mvk_create_metal_surface"
+
+    fn same_image(addr_a: u64, addr_b: u64) -> i32 = "aspf_mvk_same_image"
+
+    fn query_driver_abi_raw(
+        raw_handle: u64,
+        mut out_major: u32,
+        mut out_minor: u32,
+        mut out_patch: u32,
+        mut out_metadata_version: u32,
+        mut out_flip_y: u32,
+        mut out_argument_buffers: u32,
+    ) -> i32 = "aspf_mvk_query_driver_abi"
+
+    fn set_workgroup_size_raw(
+        raw_handle: u64,
+        shader_module: u64,
+        x: u32,
+        y: u32,
+        z: u32,
+    ) -> i32 = "aspf_mvk_set_workgroup_size"
+
+    fn set_shader_metadata_v1_raw(
+        raw_handle: u64,
+        shader_module: u64,
+        @ptr words: [u32],
+        word_count: u64,
+        @ptr entry: [u8],
+        entry_len: u64,
+        @ptr bindings_flat5: [u32],
+        binding_count: u64,
+        stage: u32,
+        attribute_mask: u32,
+        sizes_buffer: u32,
+        flip_y: u32,
+        argument_buffers: u32,
+        mut out_vk_result: i32,
+    ) -> i32 = "aspf_mvk_set_shader_metadata_v1"
 }
 
 priv fn ascii_lower_str(s: str) -> str {
@@ -69,28 +309,65 @@ priv fn ascii_lower_str(s: str) -> str {
     (try out.to_str()).ok() ?? s.clone()
 }
 
+priv fn opt_trimmed_non_empty(opt: Option<str>) -> Option<str> {
+    if opt is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Resolve the explicit `VulkanBackend` selector from `PORT_VULKAN_BACKEND` and
+/// `PORT_VULKAN_DYLIB`. Defaults to `VulkanBackend.Native` (unchanged default).
+pub fn resolve_vulkan_backend(
+    backend_env: Option<str>,
+    dylib_env: Option<str>,
+) -> VulkanBackend {
+    let dylib = opt_trimmed_non_empty(dylib_env)
+    if backend_env is .Some(raw) {
+        let norm = ascii_lower_str(raw.trim())
+        if norm == "none" || norm == "disabled" || norm == "off" {
+            return .None
+        }
+        if norm == "native" || norm == "vulkan-metal" || norm == "metal4" || norm == "metal" {
+            return .Native
+        }
+        if norm == "moltenvk" || norm == "mvk" || norm == "icd" || norm == "dylib" {
+            return .MoltenVk { dylib_path: move dylib }
+        }
+        if norm == "auto" || norm.is_empty() {
+            if dylib is .Some(dp) {
+                return .MoltenVk { dylib_path: .Some(move dp) }
+            }
+            return .Native
+        }
+    }
+    if dylib is .Some(dp) {
+        return .MoltenVk { dylib_path: .Some(move dp) }
+    }
+    .Native
+}
+
+/// Resolve the explicit `VulkanBackend` selector from process environment variables.
+pub fn resolve_vulkan_backend_env() -> VulkanBackend needs { std.sys.Env } {
+    resolve_vulkan_backend(
+        std.sys.Env.var("PORT_VULKAN_BACKEND"),
+        std.sys.Env.var("PORT_VULKAN_DYLIB"),
+    )
+}
+
 /// Resolve the requested Vulkan backend mode from `PORT_VULKAN_BACKEND` and
 /// `PORT_VULKAN_DYLIB` values. Defaults to `.Native`.
 pub fn resolve_vulkan_backend_mode(
     backend_env: Option<str>,
     dylib_env: Option<str>,
 ) -> VulkanBackendMode {
-    if backend_env is .Some(raw) {
-        let norm = ascii_lower_str(raw.trim())
-        if norm == "native" || norm == "vulkan-metal" || norm == "metal4" || norm == "metal" || norm == "auto" || norm.is_empty() {
-            if norm == "native" || norm == "vulkan-metal" || norm == "metal4" || norm == "metal" {
-                return .Native
-            }
-        } else if norm == "moltenvk" || norm == "mvk" || norm == "icd" || norm == "dylib" {
-            return .MoltenVk
-        }
+    match resolve_vulkan_backend(backend_env, dylib_env) {
+        .MoltenVk { .. } => .MoltenVk
+        _ => .Native
     }
-    if dylib_env is .Some(dp) {
-        if !dp.trim().is_empty() {
-            return .MoltenVk
-        }
-    }
-    .Native
 }
 
 /// Resolve the requested Vulkan backend mode from process environment variables.
@@ -99,6 +376,65 @@ pub fn resolve_vulkan_backend_mode_env() -> VulkanBackendMode needs { std.sys.En
         std.sys.Env.var("PORT_VULKAN_BACKEND"),
         std.sys.Env.var("PORT_VULKAN_DYLIB"),
     )
+}
+
+/// Sanitize a guest `VkAllocationCallbacks *` pointer before passing to a native
+/// ARM64 Vulkan ICD (guest x86-64 callback pointers cannot be executed directly).
+pub fn sanitize_mvk_allocator(_guest_allocator: u64) -> u64 {
+    0u64
+}
+
+/// Rewrite Windows Vulkan instance extensions for MoltenVK / macOS:
+/// - Rewrites `VK_KHR_win32_surface` -> `target_surface_ext` (`VK_EXT_metal_surface`
+///   or `VK_MVK_macos_surface`), keeping `VK_KHR_surface`.
+/// - Deduplicates while preserving order.
+/// - When `has_portability_enum` is true, appends `VK_KHR_portability_enumeration`
+///   and sets `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR` in `flags`.
+pub fn rewrite_mvk_instance_extensions(
+    requested: [str],
+    flags: u32,
+    target_surface_ext: str,
+    has_portability_enum: bool,
+) -> (Vec<str>, u32) {
+    let out: Vec<str> = Vec.with_capacity(requested.len() + 1u64)
+    let seen: Set<str> = Set.new()
+    for i in 0u64..requested.len() {
+        let raw = requested[i]
+        let mapped = if raw == EXT_KHR_WIN32_SURFACE { target_surface_ext } else { raw }
+        if !mapped.is_empty() && seen.insert(mapped.clone()) {
+            out.push(mapped.clone())
+        }
+    }
+    let out_flags = flags
+    if has_portability_enum {
+        if seen.insert(EXT_KHR_PORTABILITY_ENUMERATION.clone()) {
+            out.push(EXT_KHR_PORTABILITY_ENUMERATION.clone())
+        }
+        out_flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+    }
+    (move out, out_flags)
+}
+
+/// Rewrite Windows Vulkan device extensions for MoltenVK / macOS:
+/// - Preserves order and deduplicates requested names (never drops unknown ones).
+/// - When `has_portability_subset` is true, appends `VK_KHR_portability_subset`
+///   if not already present (VUID-VkDeviceCreateInfo-pProperties-04451).
+pub fn rewrite_mvk_device_extensions(
+    requested: [str],
+    has_portability_subset: bool,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(requested.len() + 1u64)
+    let seen: Set<str> = Set.new()
+    for i in 0u64..requested.len() {
+        let raw = requested[i]
+        if !raw.is_empty() && seen.insert(raw.clone()) {
+            out.push(raw.clone())
+        }
+    }
+    if has_portability_subset && seen.insert(EXT_KHR_PORTABILITY_SUBSET.clone()) {
+        out.push(EXT_KHR_PORTABILITY_SUBSET.clone())
+    }
+    out
 }
 
 priv fn push_unique_candidate(mut out: Vec<str>, mut seen: Set<str>, cand: str) {
@@ -221,6 +557,40 @@ pub fn MoltenVkDriver.try_load_from_env() -> MoltenVkDriver needs { std.sys.Env,
     MoltenVkDriver.open_first(cands)?
 }
 
+/// Open a `MoltenVkDriver` when `backend` is `.MoltenVk`, returning `.None` for
+/// `.Auto`, `.Native`, and `.None`. Uses `fallback_candidates` when `dylib_path` is `.None`.
+pub fn VulkanBackend.open_driver_with_candidates(
+    backend: VulkanBackend,
+    fallback_candidates: [str],
+) -> Option<MoltenVkDriver> needs { MoltenVkSys } fails { MoltenVkError } {
+    match backend {
+        .MoltenVk { dylib_path: .Some(p) } => .Some(MoltenVkDriver.open_path(p)?)
+        .MoltenVk { dylib_path: .None } => .Some(MoltenVkDriver.open_first(fallback_candidates)?)
+        _ => .None
+    }
+}
+
+/// Open a `MoltenVkDriver` for `backend`, resolving candidate paths from process env
+/// when `backend` is `.MoltenVk { dylib_path: .None }`.
+pub fn VulkanBackend.open_driver(
+    backend: VulkanBackend,
+) -> Option<MoltenVkDriver> needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
+    match backend {
+        .MoltenVk { dylib_path: .Some(p) } => .Some(MoltenVkDriver.open_path(p)?)
+        .MoltenVk { dylib_path: .None } => {
+            let cands = build_moltenvk_candidates(
+                std.sys.Env.var("PORT_VULKAN_DYLIB"),
+                std.sys.Env.var("MOLTENVK_DYLIB"),
+                std.sys.Env.var("PORT_MOLTENVK_DYLIB"),
+                .None,
+                std.sys.Env.var("VULKAN_SDK"),
+            )
+            .Some(MoltenVkDriver.open_first(cands)?)
+        }
+        _ => .None
+    }
+}
+
 /// Look up a raw exported symbol in `drv` via `dlsym`.
 pub fn MoltenVkDriver.dlsym(drv: MoltenVkDriver, name: str) -> u64 needs { MoltenVkSys } {
     if drv.raw_handle == 0u64 { return 0u64 }
@@ -248,6 +618,117 @@ pub fn MoltenVkDriver.get_device_proc_addr(
     if drv.raw_handle == 0u64 { return 0u64 }
     let nb = std.bytes.of_str(name)
     MoltenVkSys.get_device_proc_addr(drv.raw_handle, device, nb, nb.len())
+}
+
+/// Probe `VK_EXT_metal_surface`, `VK_MVK_macos_surface`, and
+/// `VK_KHR_portability_enumeration` from the loaded ICD.
+pub fn MoltenVkDriver.probe_instance_caps(drv: MoltenVkDriver) -> MoltenVkInstanceCaps needs { MoltenVkSys } {
+    if drv.raw_handle == 0u64 { return MoltenVkInstanceCaps {} }
+    let enum_fn = drv.get_instance_proc_addr(0u64, "vkEnumerateInstanceExtensionProperties")
+    if enum_fn == 0u64 { return MoltenVkInstanceCaps {} }
+    let metal: u32 = 0u32
+    let macos: u32 = 0u32
+    let port_enum: u32 = 0u32
+    let _ = MoltenVkSys.probe_instance_caps(enum_fn, mut metal, mut macos, mut port_enum)
+    MoltenVkInstanceCaps {
+        supports_metal_surface: metal != 0u32
+        supports_macos_surface: macos != 0u32
+        supports_portability_enumeration: port_enum != 0u32
+    }
+}
+
+/// Query host-only MoltenVK version/configuration ABI and verify same-image ownership.
+pub fn MoltenVkDriver.query_driver_abi(drv: MoltenVkDriver) -> MoltenVkDriverAbi needs { MoltenVkSys } fails { MoltenVkError } {
+    if drv.raw_handle == 0u64 {
+        fail .InvalidHandle
+    }
+    let maj: u32 = 0u32
+    let min: u32 = 0u32
+    let pat: u32 = 0u32
+    let meta_ver: u32 = 0u32
+    let flip_y: u32 = 0u32
+    let arg_bufs: u32 = 0u32
+    let rc = MoltenVkSys.query_driver_abi_raw(
+        drv.raw_handle, mut maj, mut min, mut pat, mut meta_ver, mut flip_y, mut arg_bufs,
+    )
+    if rc != 0i32 {
+        fail .Unsupported { message: "ICD does not expose compatible MoltenVK version/configuration symbols" }
+    }
+    MoltenVkDriverAbi {
+        major: maj
+        minor: min
+        patch: pat
+        metadata_version: meta_ver
+        flip_y: flip_y != 0u32
+        argument_buffers: arg_bufs != 0u32
+    }
+}
+
+/// Return `true` iff `drv` exports `portSetShaderMetadataMVK1` in the same dylib image.
+pub fn MoltenVkDriver.supports_shader_metadata_v1(drv: MoltenVkDriver) -> bool needs { MoltenVkSys } {
+    match (try drv.query_driver_abi()) {
+        .Ok(abi) => abi.metadata_version == 1u32
+        .Err(_) => false
+    }
+}
+
+/// Forward host-only `vkSetWorkgroupSizeMVK(shader_module, x, y, z)`.
+pub fn MoltenVkDriver.set_workgroup_size(
+    drv: MoltenVkDriver,
+    shader_module: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+) needs { MoltenVkSys } fails { MoltenVkError } {
+    if drv.raw_handle == 0u64 || shader_module == 0u64 {
+        fail .InvalidHandle
+    }
+    if MoltenVkSys.set_workgroup_size_raw(drv.raw_handle, shader_module, x, y, z) != 0i32 {
+        fail .Unsupported { message: "vkSetWorkgroupSizeMVK unavailable in active ICD" }
+    }
+}
+
+/// Forward host-only `portSetShaderMetadataMVK1(shader_module, &PFShaderV1)`.
+/// Returns the raw `VkResult` from MoltenVK.
+pub fn MoltenVkDriver.set_shader_metadata_v1(
+    drv: MoltenVkDriver,
+    shader_module: u64,
+    meta: MoltenVkShaderMetadataV1,
+) -> i32 needs { MoltenVkSys } fails { MoltenVkError } {
+    if drv.raw_handle == 0u64 || shader_module == 0u64 {
+        fail .InvalidHandle
+    }
+    let entry_bytes = std.bytes.of_str(meta.entry)
+    let flat: Vec<u32> = Vec.with_capacity(meta.bindings.len() * 5u64)
+    for i in 0u64..meta.bindings.len() {
+        let row = meta.bindings[i]
+        flat.push(row[0])
+        flat.push(row[1])
+        flat.push(row[2])
+        flat.push(row[3])
+        flat.push(row[4])
+    }
+    let vk_rc: i32 = vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+    let rc = MoltenVkSys.set_shader_metadata_v1_raw(
+        drv.raw_handle,
+        shader_module,
+        meta.words.view_of(),
+        meta.words.len(),
+        entry_bytes,
+        entry_bytes.len(),
+        flat.view_of(),
+        meta.bindings.len(),
+        meta.stage,
+        meta.attribute_mask,
+        meta.sizes_buffer,
+        if meta.flip_y { 1u32 } else { 0u32 },
+        if meta.argument_buffers { 1u32 } else { 0u32 },
+        mut vk_rc,
+    )
+    if rc != 0i32 {
+        fail .Unsupported { message: "portSetShaderMetadataMVK1 unavailable or invalid metadata arguments" }
+    }
+    vk_rc
 }
 
 /// Close the opened ICD handle idempotently.

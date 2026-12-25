@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests verifying:
+/// 1. Pure-Blood `hlsl_dxbc` remains the default compiler and emits honest SM 4.0
+///    DXBC (`Version == 0x10040` for `vs_4_0`, `0x00040` for `ps_4_0`) — never
+///    faking `0x10060` — even when a `DxcCompileHook` is active.
+/// 2. `IncludeHook` (`ID3DInclude::Open`) works across `dispatch_token_with_hooks`,
+///    `dispatch_va_with_hooks`, and `dispatch_export_with_hooks` (including nested
+///    local/system includes, `parent_file`, error propagation, and fail-closed
+///    `IncludeHook.Unavailable`).
+/// 3. Optional `DxcCompileHook` & `DxcDylibCompileHook` fire only when `hlsl_dxbc`
+///    returns `.Unsupported` (not on syntax diagnostics or supported SM 4/5 shaders).
+namespace win32_d3dcompiler
+
+priv layer DxcSpyHook: DxcCompileHook {
+    fn compile(
+        source: str,
+        _source_name: str,
+        entrypoint: str,
+        target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        if entrypoint == "FailDxc" {
+            return .Failed { message: "dxc-spy: deliberate compile failure" }
+        }
+        // Return a tiny recognizable sentinel payload verbatim with a warning.
+        let payload = "DXC_SPY:$target:$entrypoint:${source.len()}"
+        .Compiled { bytecode: std.bytes.of_str(payload), warnings: "dxc-spy: ok" }
+    }
+}
+
+priv layer DxcNeverCalledHook: DxcCompileHook {
+    fn compile(
+        _source: str,
+        _source_name: str,
+        _entrypoint: str,
+        _target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        .Failed { message: "DxcCompileHook must not be invoked when hlsl_dxbc succeeds or reports diagnostic" }
+    }
+}
+
+priv layer NestedIncludeHook: IncludeHook {
+    fn open(include_va: u64, include_type: u32, file_name: str, parent_file: str) -> Result<Vec<u8>, i32> {
+        if include_va != 0x0000_0000_0010_2030u64 {
+            return .Err(E_INVALIDARG)
+        }
+        if include_type == D3D_INCLUDE_LOCAL && file_name == "outer.hlsli" && parent_file == "main.hlsl" {
+            return .Ok(std.bytes.of_str("#include <inner.hlsli>\n#define OUTER_VAL (INNER_VAL + 1.0)\n"))
+        }
+        if include_type == D3D_INCLUDE_SYSTEM && file_name == "inner.hlsli" && parent_file == "outer.hlsli" {
+            return .Ok(std.bytes.of_str("#define INNER_VAL 0.5\n"))
+        }
+        if file_name == "missing.hlsli" {
+            return .Err(E_FAIL)
+        }
+        .Err(E_NOTIMPL)
+    }
+}
+
+priv fn write_stack_u64(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_HOST_CALL_STACK_OFFSET + i * 8u64, vals[i])
+    }
+}
+
+priv fn read_shader_desc_version(
+    mut state: D3DCompilerState,
+    blob_va: u64,
+    scratch: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let ptr = blob_get_buffer_pointer(state, blob_va)
+    let len = blob_get_buffer_size(state, blob_va)
+    let iid_va = scratch + 0xE00u64
+    let pp_refl = scratch + 0xE20u64
+    let desc_va = scratch + 0xE40u64
+    write_guid(iid_va, IID_ID3D11ShaderReflection)
+    port_guest_mem.GuestMemSys.wr_u64(pp_refl, 0u64)
+    let hr = d3d_reflect(mut state, ptr, len, iid_va, pp_refl)
+    assert hr == S_OK
+    let refl = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+    assert refl != 0u64
+    let hr_d = refl_get_desc(mut state, refl, desc_va)
+    assert hr_d == S_OK
+    let ver = port_guest_mem.GuestMemSys.rd_u32(desc_va)
+    let _ = refl_release(mut state, refl)
+    ver
+}
+
+test "pure-blood hlsl_dxbc stays default and reports honest 0x10040 on vs_4_0" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(4)?
+        defer free_scratch(scratch, scratch_len)
+
+        let src = "cbuffer Params : register(b2) { float4 tint; };\nfloat4 VS(float4 p : POSITION) : SV_Position { return p; }\nfloat4 PS() : SV_Target { return tint; }\n"
+        let sb: [u8] = src
+        let src_va = scratch
+        port_guest_mem.GuestMemSys.write_from(src_va, sb, sb.len())
+        let entry_vs = scratch + 0x200u64
+        let entry_ps = scratch + 0x220u64
+        let tgt_vs = scratch + 0x240u64
+        let tgt_ps = scratch + 0x260u64
+        let pp_code = scratch + 0x280u64
+        let pp_err = scratch + 0x290u64
+        let rsp = scratch + 0x300u64
+        write_cstr(entry_vs, "VS")
+        write_cstr(entry_ps, "PS")
+        write_cstr(tgt_vs, "vs_4_0")
+        write_cstr(tgt_ps, "ps_4_0")
+        let .Some(tok) = export_token(EXP_D3D_COMPILE) else { assert false; return }
+
+        // Compile vs_4_0 via dispatch_token_with_dxc with DxcNeverCalledHook installed.
+        write_stack_u64(rsp, [0u64, entry_vs, tgt_vs, 0u64, 0u64, pp_code, pp_err])
+        let r_vs = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcNeverCalledHook } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_vs == .Some(hresult_to_rax(S_OK))
+        let vs_blob = port_guest_mem.GuestMemSys.rd_u64(pp_code)
+        assert vs_blob != 0u64
+        let vs_ver = read_shader_desc_version(mut state, vs_blob, scratch)
+        assert vs_ver == 0x0001_0040u32
+        let _ = blob_release(mut state, vs_blob)
+
+        // Compile ps_4_0 via dispatch_token_with_hooks: honest 0x00040 (never 0x00060).
+        write_stack_u64(rsp, [0u64, entry_ps, tgt_ps, 0u64, 0u64, pp_code, pp_err])
+        let r_ps = provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+            dispatch_token_with_hooks(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_ps == .Some(hresult_to_rax(S_OK))
+        let ps_blob = port_guest_mem.GuestMemSys.rd_u64(pp_code)
+        assert ps_blob != 0u64
+        let ps_ver = read_shader_desc_version(mut state, ps_blob, scratch)
+        assert ps_ver == 0x0000_0040u32
+        let _ = blob_release(mut state, ps_blob)
+    }
+}
+
+test "IncludeHook resolves nested local and system includes via dispatch_*_with_hooks" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib } {
+        let base = 0xFFFF_5A00_0000_0000u64
+        let state = D3DCompilerState.with_dispatch_base(base, DISPATCH_STRIDE)?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(4)?
+        defer free_scratch(scratch, scratch_len)
+
+        let src = "#include \"outer.hlsli\"\nfloat4 PS() : SV_Target { return float4(OUTER_VAL, 0.0, 0.0, 1.0); }\n"
+        let sb: [u8] = src
+        let src_va = scratch
+        port_guest_mem.GuestMemSys.write_from(src_va, sb, sb.len())
+        let name_va = scratch + 0x200u64
+        let entry_va = scratch + 0x220u64
+        let tgt_va = scratch + 0x240u64
+        let pp_code = scratch + 0x280u64
+        let pp_err = scratch + 0x290u64
+        let rsp = scratch + 0x300u64
+        let inc_va = 0x0000_0000_0010_2030u64
+        write_cstr(name_va, "main.hlsl")
+        write_cstr(entry_va, "PS")
+        write_cstr(tgt_va, "ps_4_0")
+
+        // D3DCompile via custom-base dispatch_va_with_hooks.
+        write_stack_u64(rsp, [inc_va, entry_va, tgt_va, 0u64, 0u64, pp_code, pp_err])
+        let va = base + EXP_D3D_COMPILE.to_u64() * DISPATCH_STRIDE
+        let r_ok = provide { FileIoHook.Unavailable, NestedIncludeHook } {
+            dispatch_va_with_hooks(mut state, base, DISPATCH_STRIDE, va, Win64Args.from_host_call(src_va, sb.len(), name_va, 0u64, rsp))
+        }
+        assert r_ok == .Some(hresult_to_rax(S_OK))
+        let blob = port_guest_mem.GuestMemSys.rd_u64(pp_code)
+        assert read_shader_desc_version(mut state, blob, scratch) == 0x0000_0040u32
+        let _ = blob_release(mut state, blob)
+
+        // D3DCompile2 via dispatch_export_with_hooks.
+        write_stack_u64(rsp, [inc_va, entry_va, tgt_va, 0u64, 0u64, 0u64, 0u64, 0u64, pp_code, pp_err])
+        let r_c2 = provide { FileIoHook.Unavailable, NestedIncludeHook } {
+            dispatch_export_with_hooks(mut state, "D3DCompile2", Win64Args.from_host_call(src_va, sb.len(), name_va, 0u64, rsp))
+        }
+        assert r_c2 == .Some(hresult_to_rax(S_OK))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_code))
+
+        // Default IncludeHook.Unavailable fails closed with E_NOTIMPL.
+        write_stack_u64(rsp, [inc_va, entry_va, tgt_va, 0u64, 0u64, pp_code, pp_err])
+        let r_unavail = provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+            dispatch_export_with_hooks(mut state, "D3DCompile", Win64Args.from_host_call(src_va, sb.len(), name_va, 0u64, rsp))
+        }
+        assert r_unavail == .Some(hresult_to_rax(E_NOTIMPL))
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_code) == 0u64
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+
+        // Missing include returning E_FAIL from hook surfaces E_FAIL + error blob.
+        let bad_src = "#include \"missing.hlsli\"\nfloat4 PS() : SV_Target { return 0; }\n"
+        let bsb: [u8] = bad_src
+        port_guest_mem.GuestMemSys.write_from(src_va, bsb, bsb.len())
+        let r_miss = provide { FileIoHook.Unavailable, NestedIncludeHook } {
+            dispatch_export_with_hooks(mut state, "D3DCompile", Win64Args.from_host_call(src_va, bsb.len(), name_va, 0u64, rsp))
+        }
+        assert r_miss == .Some(hresult_to_rax(E_FAIL))
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_err) != 0u64
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+    }
+}
+
+test "DxcCompileHook and DxcDylibCompileHook only run on unsupported profiles" {
+    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib, shader_tools.DxcDylibSys } {
+        let state = D3DCompilerState.new()?
+        defer state.destroy()
+        let (scratch, scratch_len) = alloc_scratch(2)?
+        defer free_scratch(scratch, scratch_len)
+
+        let src = "float4 VS(float4 p : POSITION) : SV_Position { return p; }\n"
+        let sb: [u8] = src
+        let src_va = scratch
+        port_guest_mem.GuestMemSys.write_from(src_va, sb, sb.len())
+        let entry_va = scratch + 0x100u64
+        let entry_fail = scratch + 0x120u64
+        let tgt_60 = scratch + 0x140u64
+        let tgt_40 = scratch + 0x160u64
+        let pp_code = scratch + 0x180u64
+        let pp_err = scratch + 0x190u64
+        let rsp = scratch + 0x200u64
+        write_cstr(entry_va, "VS")
+        write_cstr(entry_fail, "FailDxc")
+        write_cstr(tgt_60, "vs_6_0")
+        write_cstr(tgt_40, "vs_4_0")
+        let .Some(tok) = export_token(EXP_D3D_COMPILE) else { assert false; return }
+
+        // vs_6_0 is unsupported by hlsl_dxbc -> DxcSpyHook runs and returns sentinel + warning.
+        write_stack_u64(rsp, [0u64, entry_va, tgt_60, 0u64, 0u64, pp_code, pp_err])
+        let r_spy = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcSpyHook } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_spy == .Some(hresult_to_rax(S_OK))
+        let out_bytes = blob_to_vec(state, port_guest_mem.GuestMemSys.rd_u64(pp_code))
+        let out_str = (try std.text.from_utf8(out_bytes)).ok() ?? ""
+        assert out_str.starts_with("DXC_SPY:vs_6_0:VS:")
+        let warn_bytes = blob_to_vec(state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+        let warn_str = (try std.text.from_utf8(warn_bytes)).ok() ?? ""
+        assert warn_str.starts_with("dxc-spy: ok")
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_code))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+
+        // DxcSpyHook returning .Failed surfaces E_FAIL + message.
+        write_stack_u64(rsp, [0u64, entry_fail, tgt_60, 0u64, 0u64, pp_code, pp_err])
+        let r_fail = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcSpyHook } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_fail == .Some(hresult_to_rax(E_FAIL))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+
+        // DxcDylibCompileHook with NativeOnly or nonexistent path stays E_NOTIMPL.
+        write_stack_u64(rsp, [0u64, entry_va, tgt_60, 0u64, 0u64, pp_code, pp_err])
+        let r_nat = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcDylibCompileHook("/nonexistent/libdxcompiler.dylib", .NativeOnly) } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_nat == .Some(hresult_to_rax(E_NOTIMPL))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+
+        let r_auto = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcDylibCompileHook("/nonexistent/libdxcompiler.dylib", .Auto) } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, sb.len(), 0u64, 0u64, rsp))
+        }
+        assert r_auto == .Some(hresult_to_rax(E_NOTIMPL))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+
+        // Syntax diagnostic on vs_4_0 does NOT invoke DxcCompileHook.
+        let bad = "float4 VS( { }\n"
+        let bad_b: [u8] = bad
+        port_guest_mem.GuestMemSys.write_from(src_va, bad_b, bad_b.len())
+        write_stack_u64(rsp, [0u64, entry_va, tgt_40, 0u64, 0u64, pp_code, pp_err])
+        let r_diag = provide { FileIoHook.Unavailable, IncludeHook.Unavailable, DxcSpyHook } {
+            dispatch_token_with_dxc(mut state, tok, Win64Args.from_host_call(src_va, bad_b.len(), 0u64, 0u64, rsp))
+        }
+        assert r_diag == .Some(hresult_to_rax(E_FAIL))
+        let _ = blob_release(mut state, port_guest_mem.GuestMemSys.rd_u64(pp_err))
+    }
+}

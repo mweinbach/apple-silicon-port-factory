@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Strict-mode narrow-float (`half` / `BC6H` / `RGB9E5`) packed-filter MSL
+/// helpers matching `crates/dxil-metal/src/native_dxil/packed_filter.rs`
+/// (`LOD_MSL`, `PACKED_MSL`, `CUBE_MSL`, `mask = 0` from `build.rs`) and
+/// `crates/dxil-metal/src/native_dxbc/resource_msl.rs::half_sample`.
+namespace native_dxbc
+
+pub const PACKED_FILTER_MINMAX_MSL: str =
+    "inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }\ninline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }\n"
+
+pub const LOD_MSL: str = r#"// See native_dxil::sampler for the checked metadata. A zero word can only
+// enter this path for a separately proved full-range linear sampler.
+inline float pf_last_lod(uint limits, float last) {
+    return limits == 0u ? last : min(last, float((limits >> 12) & 4095u) / 64.0f);
+}
+
+// For nearby finite values the difference is exact (Sterbenz). Use a
+// single rounding there. Keep separate products for distant endpoints,
+// including opposite signs whose difference can overflow. Bound finite
+// blends to the interval and preserve constant colors (§7.18.16).
+template<typename T>
+inline T pf_weighted(T a, T b, float f) {
+    T value = a * (1.0f - f) + b * f;
+    T delta = b - a;
+    value = select(value, fma(T(f), delta, a), abs(delta) <= min(abs(a), abs(b)));
+    // A positive blend of opposite signed zeros gives +0. Two negative
+    // zeros stay negative. Equal nonzero endpoints must survive exactly.
+    value = select(value, select(a, a + b, a == T(0)), a == b);
+    value = select(value, min(a, b), value < min(a, b));
+    return select(value, max(a, b), value > max(a, b));
+}
+
+// D3D11.3 §§7.18.16.2–3. Rounding rows separately can reverse a
+// bilinear ramp. Finite half and R11G11B10 values are multiples of 2^-24
+// below 2^16 in magnitude. Weights total at most 2^24, so each unsigned
+// sum fits 64 bits even when the result would overflow a signed integer.
+struct PFVolumeSum {
+    ulong4 positive, negative;
+    uint4 flags;
+};
+
+// Planar weights total at most 3*2^16 (including a cube corner).
+// Their signed sum fits 58 magnitude bits. Accumulate modulo 2^64
+// and recover the sign from bit 63, avoiding a second vector sum.
+struct PFPlaneSum {
+    ulong4 value;
+    uint4 flags;
+};
+
+// Every weight here is positive. Ignore zero-weight neighbors entirely.
+// Bits 0 and 1 record positive and negative infinity. Both together
+// mean NaN (also set both for a NaN tap). Bit 2 rules out all minus zero.
+// A widened finite nonzero texel has at most eleven significant bits.
+// With biased exponent e its value in 2^-24 units is sig * 2^(e-113).
+// For e < 113 the low bits shifted away are all zero. Split the shift
+// so the multiply for a plane (at most 11 + 18 bits) stays in uint.
+inline uint4 pf_significand(uint4 bits, thread uint4& flags, thread uint4& shift) {
+    uint4 mag = bits & 0x7fffffffu;
+    uint4 special = select(uint4(0), 1u + (bits >> 31), mag == 0x7f800000u);
+    flags |= select(special, uint4(3), mag > 0x7f800000u)
+           | (uint4(bits != 0x80000000u) << 2);
+    uint4 e = mag >> 23;
+    uint4 sig = 1024u | ((mag >> 13) & 1023u);
+    shift = clamp(e, 113u, 142u) - 113u;
+    return select(uint4(0), sig >> (113u - clamp(e, 103u, 113u)), (e != 0u) & (e != 255u));
+}
+
+inline void pf_packed_add(thread PFVolumeSum& sum, float4 texel, uint weight) {
+    uint4 bits = as_type<uint4>(texel), shift;
+    uint4 sig = pf_significand(bits, sum.flags, shift);
+    ulong4 term = (ulong4(sig) * ulong(weight)) << ulong4(shift);
+    bool4 neg = bits >= 0x80000000u;
+    sum.positive += select(term, ulong4(0), neg);
+    sum.negative += select(ulong4(0), term, neg);
+}
+
+inline void pf_packed_add(thread PFPlaneSum& sum, float4 texel, uint weight) {
+    uint4 bits = as_type<uint4>(texel), shift;
+    uint4 sig = pf_significand(bits, sum.flags, shift);
+    ulong4 term = ulong4(sig * weight) << ulong4(shift);
+    sum.value += select(term, 0ul - term, bits >= 0x80000000u);
+}
+
+inline ulong4 pf_magnitude(PFPlaneSum sum) {
+    return select(sum.value, 0ul - sum.value, sum.value >= (1ul << 63));
+}
+
+inline float4 pf_packed_finish(uint4 flags, bool4 negative, float4 magnitude) {
+    bool4 neg = negative | (flags == 0u);
+    uint4 bits = as_type<uint4>(magnitude) | (uint4(neg) << 31);
+    uint4 special = flags & 3u;
+    bits = select(bits, uint4(0x7f800000u), special == 1u);
+    bits = select(bits, uint4(0xff800000u), special == 2u);
+    return as_type<float4>(select(bits, uint4(0x7fc00000u), special == 3u));
+}
+
+// MSL §2.23 converts integers to float with ties to even. The remaining
+// scale is an exact power of two. Exact cancellation produces +0.
+inline float4 pf_packed_result(PFVolumeSum sum) {
+    ulong4 units = max(sum.positive, sum.negative) - min(sum.positive, sum.negative);
+    return pf_packed_finish(sum.flags, sum.negative > sum.positive,
+                            static_cast<float4>(units) * 0x1p-48f);
+}
+
+inline float4 pf_packed_result(PFPlaneSum sum) {
+    return pf_packed_finish(sum.flags, sum.value >= (1ul << 63),
+                            static_cast<float4>(pf_magnitude(sum)) * 0x1p-40f);
+}
+
+// A cube corner distributes the missing tap among three real texels.
+// Their integer weights total 3 * 2^16. Normalize small numerators so
+// every nonzero quotient has at least 31 significant bit positions.
+// Its low bit lies below the float halfway bit. OR the remainder into
+// that sticky bit so a value just above a tie rounds the right way.
+inline float4 pf_packed_thirds(PFPlaneSum sum) {
+    ulong4 units = pf_magnitude(sum);
+    bool4 small = units < (1ul << 32);
+    ulong4 n = select(units, units << 32, small);
+    // Avoid a 64-bit divide on Apple GPUs. Since 2^32 = 3 * 0x55555555 + 1,
+    // the two word remainders contribute at most one carry. The low
+    // quotient fits uint even for a high remainder of two and low UINT_MAX.
+    uint4 hi = uint4(n >> 32);
+    uint4 lo = uint4(n);
+    uint4 rem = hi % 3u + lo % 3u;
+    uint4 low = lo / 3u + (hi % 3u) * 0x55555555u + rem / 3u;
+    ulong4 q = (ulong4(hi / 3u) << 32) | ulong4(low | uint4(rem % 3u != 0u));
+    float4 scale = select(float4(0x1p-40f), float4(0x1p-72f), small);
+    return pf_packed_finish(sum.flags, sum.value >= (1ul << 63), static_cast<float4>(q) * scale);
+}
+
+template<typename Fetch>
+inline auto pf_filter_lod(uint limits, float lo, float hi, float lod, Fetch fetch) {
+    // D3D11.3 §§7.18.10–11. An ordinary sampler minimum beyond the last
+    // view level still selects that last level. The caller separately
+    // checks for an empty interval on instructions with a minimum.
+    float l = min(hi, pf_max(lo, pf_min(hi, lod)));
+    float base = floor(l);
+    if ((limits >> 24) == 0xa3u) return fetch(base + float(l - base >= 0.5f));
+
+    // Blend the two mip results in float. Relying on a single fractional
+    // fetch loses 1/256 steps on Apple9. Interpolating already blended
+    // comparisons can also lose precision to an intermediate UNORM result.
+    // At a fractional sampler boundary the physical sampler itself stops
+    // at that endpoint. Interpolate over just the remaining interval.
+    if (l == base || l == lo || l == hi) return fetch(l);
+    float a = max(lo, base);
+    float b = min(hi, base + 1.0f);
+    float f = (l - a) / (b - a);
+    return pf_weighted(fetch(a), fetch(b), f);
+}
+
+// D3D11.3 §7.18.11. The ratio and line are properties of the original
+// spatial derivatives. Scaling both gradients to apply bias would also
+// move the taps. A Metal bias can act before the hardware ratio limit.
+// Instead, bias the resulting mip and filter along the original line.
+struct PFFootprint {
+    float lod;
+    float2 span;
+    uint taps;
+};
+
+// Keep squared lengths through log2. In particular, sqrt(2) rounded to
+// float and then logged on Apple9 can fall below a nearest-mip midpoint.
+template<typename T>
+inline float pf_isotropic_lod(T x, T y) {
+    return 0.5f * log2(pf_max(dot(x, x), dot(y, y)));
+}
+
+inline PFFootprint pf_footprint(uint limits, float2 extent, float2 dx, float2 dy) {
+    float2 x = dx * extent, y = dy * extent;
+    uint mode = limits >> 24;
+    if (mode < 0xb2u || !all(isfinite(x)) || !all(isfinite(y))) {
+        // Isotropic approximation using the longer spatial difference.
+        // Skip the ellipse transform for nonfinite derivatives. In
+        // particular never turn a nonfinite ratio into a loop count.
+        return {pf_isotropic_lod(x, y), float2(0), 1u};
+    }
+    float limit = float(mode - 0xb0u);
+    float2 largest = max(abs(x), abs(y));
+    float size = max(largest.x, largest.y);
+    if (size == 0.0f) return {-INFINITY, float2(0), 1u};
+    // A common power of two preserves parallel and perpendicular inputs.
+    // The largest scaled component is in [1/2, 1), so major2 stays in
+    // [1/4, 4] even for differences that would overflow when squared.
+    int exponent = ilogb(size) + 1;
+    x = ldexp(x, int2(-exponent));
+    y = ldexp(y, int2(-exponent));
+
+    // The principal direction is the major eigenvector of J J^T.
+    // For zero, parallel or perpendicular vectors use the longer input.
+    float area = abs(x.x * y.y - x.y * y.x);
+    float xx = dot(x, x), yy = dot(y, y);
+    float2 axis = xx > yy ? x : y;
+    float major2 = max(xx, yy);
+    if (area != 0.0f && dot(x, y) != 0.0f) {
+        float2 u = float2(x.x, y.x), v = float2(x.y, y.y);
+        float a = dot(u, u), c = dot(v, v), b = 2.0f * dot(u, v);
+        float d = length(float2(a - c, b));
+        if (d != 0.0f) {
+            float2 direction = a >= c ? float2(d + (a - c), b) : float2(b, d + (c - a));
+            major2 = 0.5f * (a + c + d);
+            axis = normalize(direction / d) * sqrt(major2);
+        }
+    }
+    float limitedArea = max(area, major2 / limit);
+    float minor2 = (limitedArea * limitedArea) / major2;
+    // Reduce the ratio for subtexel minor lengths, but retain negative
+    // LOD for a subsequent positive bias. The tap pattern is an
+    // approximation: equal subintervals centered along the major axis.
+    // Above exponent 5 even the smallest major length already spans the
+    // maximum 16 taps. Do not overflow just to compare it with the ratio.
+    float span = ldexp(sqrt(major2), min(exponent, 5));
+    float ratio = clamp(min(major2 / limitedArea, span), 1.0f, limit);
+    return {0.5f * log2(minor2) + float(exponent),
+            ldexp(axis / extent, int2(exponent)), uint(ceil(ratio))};
+}
+
+template<typename Fetch>
+inline auto pf_filter_line(PFFootprint footprint, float2 uv, float mip, Fetch fetch) {
+    if (footprint.taps == 1u) return fetch(uv, mip);
+    float2 step = footprint.span / float(footprint.taps);
+    float center = 0.5f * float(footprint.taps - 1u);
+    auto result = fetch(uv - center * step, mip);
+    for (uint i = 1u; i < footprint.taps; ++i) {
+        auto value = fetch(uv + (float(i) - center) * step, mip);
+        result = pf_weighted(result, value, 1.0f / float(i + 1u));
+    }
+    return result;
+}
+
+// §7.18.13 allows trilinear cube filtering. For an anisotropic sampler
+// avoid calculate_unclamped_lod (which may return its minor-axis LOD).
+// Project both derivatives onto the selected face. Signs and swizzles
+// cancel in the length. D3D breaks ties Z, Y, X.
+inline float pf_cube_lod(float3 p, float3 dx, float3 dy, float width) {
+    float3 a = abs(p);
+    uint k = a.z >= max(a.x, a.y) ? 2u : (a.y >= a.x ? 1u : 0u);
+    float3 q = p / p[k];
+    dx = (dx - q * dx[k]) / a[k];
+    dy = (dy - q * dy[k]) / a[k];
+    dx[k] = dy[k] = 0.0f;
+    return pf_isotropic_lod(dx * (0.5f * width), dy * (0.5f * width));
+}
+
+// R11G11B10 keeps its two mapped color masks. A half image instead
+// carries four selectors (zero, one, R, G, B, A), with missing channels
+// already resolved by the view. Code zero is also the empty interval.
+inline float4 pf_mapped_color(uint image, uint code) {
+    if ((image & 255u) == 26u) {
+        uint mask = image >> (code == 1u ? 12 : 8);
+        return float4((uint4(mask) >> uint4(0, 1, 2, 3)) & 1u);
+    }
+    uint4 channels = (uint4(image) >> uint4(8, 11, 14, 17)) & 7u;
+    bool opaque = code != 0u && (code & 1u) == 0u;
+    uint ones = 2u | (code == 1u ? 60u : opaque ? 32u : 0u);
+    uint signs = ((code >> 1) - uint(opaque)) << 2;
+    uint4 bits = ((uint4(ones) >> channels) & 1u) * 0x3f800000u;
+    return as_type<float4>(bits | ((uint4(signs) >> channels) << 31));
+}
+
+inline uint pf_read_limits(uint word) {
+    return (word >> 24) == 0x4eu ? (word & 0xff0000u) << 8 : word;
+}
+
+// Integer reads bypass hardware sampler clamps. Keep their original
+// endpoints, choose min vs mag on the clamped LOD (even on a single-level
+// view), then limit the chosen levels to the actual view. The instruction
+// minimum can make the interval empty (§5.9.4.5.4).
+template<class Fetch, class Empty>
+inline float4 pf_packed_filter(ulong spatial, uint word, uint image, float last,
+                               float floor_lod, float lod, bool has_min, float minimum,
+                               Fetch fetch, Empty empty) {
+    bool exact = (word >> 24) == 0x4eu;
+    uint mode = exact ? ((word >> 16) & 255u) : word >> 24;
+    float lo = exact ? as_type<float>(uint(spatial >> 16)) : float(word & 4095u) / 64.0f;
+    float hi = exact ? as_type<float>((word << 16) | uint(spatial >> 48))
+                     : float((word >> 12) & 4095u) / 64.0f;
+    if (floor_lod > 0.0f) lo = max(lo, floor_lod);
+    if (has_min) {
+        lo = pf_max(lo, minimum);
+        if (lo > min(hi, last)) return empty();
+    }
+    float clamped = pf_max(lo, pf_min(hi, lod));
+    uint filter = uint(spatial) & 3u;
+    bool linear = filter == 1u || filter == (clamped <= 0.0f ? 2u : 3u);
+    float4 border = pf_mapped_color(image, uint(spatial >> 11) & 31u);
+    float l = clamp(clamped, 0.0f, last);
+    uint m = uint(floor(l));
+    float f = l - float(m);
+    if (mode == 0xa3u) {
+        m += uint(f >= 0.5f);
+        f = 0.0f;
+    }
+    float4 result;
+    for (uint i = 0; i <= uint(f != 0.0f); ++i) {
+        float4 t = fetch(m + i, linear, border);
+        result = i == 0 ? t : pf_weighted(result, t, f);
+    }
+    return result;
+}
+"#
+
+pub const PACKED_MSL: str = r#"// D3D11.3 §§3.2.4.1, 7.18.5–11 and 7.18.16. Apple9 can round
+// narrow float spatial samples at half precision. Read the actual mapped
+// view, round each spatial result once and blend mips in float. Never
+// fetch an unused neighbor, including at exact mip and texel centers.
+// Range reduction precedes scaling. Remove the nearest whole period, so
+// tiny negative coordinates keep their low bits. A period is an even
+// number of fixed-point units and cannot change a tie. Nonperiodic axes
+// keep enough padding for offsets even in a one-texel mip.
+inline int pf_fixed_texel(float u, int n, uint mode, bool linear) {
+    if (mode == 1u) u -= rint(u);
+    else if (mode == 2u) u -= 2.0f * rint(0.5f * u);
+    else if (!isnan(u)) u = clamp(u, -10.0f, 10.0f);
+    if (isnan(u)) return 0;
+
+    // Compare the exact product to the halfway threshold. Rounding the
+    // product to float first can move an odd-sized image across a tie.
+    // The half unit is representable throughout the reachable interior.
+    float scale = float(n) * 256.0f;
+    float shift = linear ? -128.0f : 0.0f;
+    float base = floor(fma(u, scale, shift));
+    float d = fma(u, scale, shift - (base + 0.5f));
+    int i = int(base);
+    return i + int(d > 0.0f || (d == 0.0f && (i & 1) != 0));
+}
+
+// -1 denotes a border tap. Apply offsets before the independent address
+// operation on each neighbor, including when several tiles are crossed.
+inline int pf_address(int i, int n, uint mode) {
+    if (uint(i) < uint(n)) return i;
+    if (mode == 4u) return -1;
+    if (mode == 1u) {
+        int t = i % n;
+        return t < 0 ? t + n : t;
+    }
+    if ((mode == 2u || mode == 5u) && i < 0) i = -1 - i;
+    if (mode == 2u) {
+        int t = i % (2 * n);
+        return min(t, 2 * n - 1 - t);
+    }
+    return clamp(i, 0, n - 1);
+}
+
+struct PFAxis { int2 p; uint f; };
+inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
+    uint mode = (encoded & 7u) ^ 3u;
+    int fixed = pf_fixed_texel(u, n, mode, linear);
+    int i = (fixed >> 8) + offset;
+    uint f = linear ? uint(fixed & 255) : 0u;
+    if (uint(i) < uint(n - 1)) return {int2(i, i + 1), f};
+    int a = pf_address(i, n, mode);
+    int b = f == 0u ? a : pf_address(i + 1, n, mode);
+    return {int2(a, b), a == b ? 0u : f};
+}
+
+template<class Read>
+inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
+                                uint state, bool linear, float4 border, Read read_texel) {
+    PFAxis x = pf_axis(uv.x, extent.x, offset.x, state >> 2, linear);
+    PFAxis y = axes >= 2u ? pf_axis(uv.y, extent.y, offset.y, state >> 5, linear)
+                          : PFAxis{int2(0), 0u};
+    PFAxis z = axes == 3u ? pf_axis(uv.z, extent.z, offset.z, state >> 8, linear)
+                          : PFAxis{int2(0), 0u};
+    if ((x.f | y.f | z.f) == 0u) {
+        int3 p(x.p.x, y.p.x, z.p.x);
+        return any(p < 0) ? border : read_texel(uint3(p));
+    }
+    // Keep 2D reads straight-line. Do not fetch an unweighted or
+    // out-of-range neighbor, even for a speculative intermediate.
+    if (axes < 3u) {
+        auto tap = [&](int2 p) {
+            return any(p < 0) ? border : read_texel(uint3(uint2(p), 0u));
+        };
+        uint a = 256u - x.f, b = 256u - y.f;
+        PFPlaneSum sum = {};
+        pf_packed_add(sum, tap(int2(x.p.x, y.p.x)), a * b);
+        if (x.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.x)), x.f * b);
+        if (y.f) pf_packed_add(sum, tap(int2(x.p.x, y.p.y)), a * y.f);
+        if (x.f && y.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.y)), x.f * y.f);
+        return pf_packed_result(sum);
+    }
+    // Inactive and collapsed axes contribute weight 256 to one tap.
+    // Each tap weight has denominator 2^24. Texel units add 24 bits.
+    PFVolumeSum sum = {};
+    for (uint k = 0; k <= uint(z.f != 0u); ++k) {
+        uint wz = k ? z.f : 256u - z.f;
+        for (uint j = 0; j <= uint(y.f != 0u); ++j) {
+            uint wyz = wz * (j ? y.f : 256u - y.f);
+            for (uint i = 0; i <= uint(x.f != 0u); ++i) {
+                int3 p(x.p[i], y.p[j], z.p[k]);
+                float4 t = any(p < 0) ? border : read_texel(uint3(p));
+                pf_packed_add(sum, t, wyz * (i ? x.f : 256u - x.f));
+            }
+        }
+    }
+    return pf_packed_result(sum);
+}
+"#
+
+pub const CUBE_MSL: str = r#"
+// D3D11.3 §§7.18.12–13, 7.18.16.2–3. On Apple9 a hardware linear
+// sample of a narrow float format can round a half-weight sum to half precision.
+// Separately rounding the rows to float can still break monotonicity.
+
+// Face order is +X, -X, +Y, -Y, +Z, -Z. Each row gives the neighbors
+// across left, right, top and bottom. Each entry describes the neighbor
+// face, the fixed axis (0 = x, 1 = y), whether it is high, and whether the
+// along-edge index runs backwards. This also works for odd and unit sides.
+// Linked stages share this header even when none instantiates the cube filter.
+[[maybe_unused]] static constant uchar4 pf_cube_edges[6][4] = {
+    {{4,0,1,0}, {5,0,0,0}, {2,0,1,1}, {3,0,1,0}},
+    {{5,0,1,0}, {4,0,0,0}, {2,0,0,0}, {3,0,0,1}},
+    {{1,1,0,0}, {0,1,0,1}, {5,1,0,1}, {4,1,0,0}},
+    {{1,1,1,1}, {0,1,1,0}, {4,1,1,0}, {5,1,1,1}},
+    {{1,0,1,0}, {0,0,0,0}, {2,1,1,0}, {3,1,0,0}},
+    {{0,0,1,0}, {1,0,0,0}, {2,1,0,1}, {3,1,1,1}}
+};
+
+inline int3 pf_cube_edge(uchar4 edge, int along, int last, thread int3& next) {
+    int fixed = edge.z ? last : 0;
+    int start = edge.w ? last - along : along;
+    int step = edge.w ? -1 : 1;
+    int3 p = int3(edge.y ? int2(start, fixed) : int2(fixed, start), edge.x);
+    next = p + (edge.y ? int3(step, 0, 0) : int3(0, step, 0));
+    return p;
+}
+
+template<class Fetch>
+inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch fetch) {
+    // Snap to 8 fractional texel bits before choosing the four neighbors.
+    float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
+    // §3.2.4.1 converts a NaN scaled coordinate to fixed zero. This
+    // also keeps 0/0 and infinity/infinity out of the integer conversion.
+    p = select(p, float2(0.0f), isnan(p));
+    p = rint(p * 256.0f) * (1.0f / 256.0f);
+    if (!linear) {
+        int2 point = clamp(int2(floor(p + 0.5f)), int2(0), int2(side - 1));
+        return fetch(uint2(point), face);
+    }
+    int2 xy = int2(floor(p));
+    uint2 f = uint2((p - float2(xy)) * 256.0f);
+
+    int last = side - 1;
+    bool x = xy.x < 0 || xy.x >= last;
+    bool y = xy.y < 0 || xy.y >= last;
+    int2 home = clamp(xy, int2(0), int2(last));
+    bool left = xy.x < 0;
+    bool top = xy.y < 0;
+
+    // Measure both distances from the tap on the primary face. A
+    // left/top crossing extends at most half a texel, so f stays below
+    // 256 on both axes and the primary tap always has positive weight.
+    f = select(f, 256u - f, xy < 0);
+    uint2 near = 256u - f;
+    uint diagonal_weight = f.x * f.y;
+    bool corner = x && y;
+    // Keep the missing corner tap's thirds exact. With a common
+    // denominator 3 * 65536 each real tap gets 3*w + w_missing.
+    uint scale = corner ? 3u : 1u;
+    uint extra = corner ? diagonal_weight : 0u;
+    PFPlaneSum sum = {};
+    pf_packed_add(sum, fetch(uint2(home), face), scale * near.x * near.y + extra);
+
+    // Crossing an edge rotates the diagonal. Never read a zero-weight
+    // neighbor, which might contain an infinity or NaN.
+    int3 diagonal(home + 1, face);
+    if (f.x != 0u) {
+        int3 b(home + int2(1, 0), face);
+        if (x) b = pf_cube_edge(pf_cube_edges[face][left ? 0 : 1], home.y, last, diagonal);
+        pf_packed_add(sum, fetch(uint2(b.xy), uint(b.z)), scale * f.x * near.y + extra);
+    }
+    if (f.y != 0u) {
+        int3 c(home + int2(0, 1), face);
+        if (y) c = pf_cube_edge(pf_cube_edges[face][top ? 2 : 3], home.x, last, diagonal);
+        pf_packed_add(sum, fetch(uint2(c.xy), uint(c.z)), scale * near.x * f.y + extra);
+    }
+    if (corner) return pf_packed_thirds(sum);
+    if (diagonal_weight != 0u) {
+        pf_packed_add(sum, fetch(uint2(diagonal.xy), uint(diagonal.z)), diagonal_weight);
+    }
+    return pf_packed_result(sum);
+}
+
+struct PFCube { uint face; float2 uv; };
+inline PFCube pf_cube_project(float3 ray) {
+    // Ignore unordered magnitudes and break ties Z, Y, X. Select minor
+    // components directly so an unrelated infinity cannot contaminate UV.
+    float3 a = select(abs(ray), float3(-1.0f), isnan(ray));
+    uint axis = a.z >= max(a.x, a.y) ? 2u : (a.y >= a.x ? 1u : 0u);
+    float major = axis == 2u ? ray.z : (axis == 1u ? ray.y : ray.x);
+    bool negative = major < 0.0f;
+    uint face = 2u * axis + uint(negative);
+    float u = axis == 0u ? (negative ? ray.z : -ray.z)
+                          : (axis == 2u && negative ? -ray.x : ray.x);
+    float v = axis == 1u ? (negative ? -ray.z : ray.z) : -ray.y;
+    return {face, float2(u, v) / abs(major)};
+}
+"#
+
+/// Emit `pf_level_color` matching `native_dxil::packed_filter::token_fetch`
+/// for the three legal DXBC sample shapes (`Texture2D`, `Texture2DArray`,
+/// `TextureCube`) with `rgb_plane = None`.
+priv fn emit_token_fetch(mut s: str, cube: bool, array: bool, offset: str, line: bool) {
+    let layer = if array {
+        ", min(pf_ftou(rint(uv)).z, pf_tex.get_array_size() - 1u)"
+    } else {
+        ""
+    }
+    if cube {
+        s.push("          auto pf_cube = pf_cube_project(uv.xyz);\n")
+        s.push("          auto pf_level_color = [&](uint m, bool linear, float4) {\n")
+        s.push("            auto read_texel = [&](uint2 p, uint f) { return pf_tex.read(p, f$layer, m); };\n")
+        s.push("            return pf_cube_spatial(pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel);\n")
+        s.push("          };\n")
+        return
+    }
+    s.push("          auto pf_level_color = [&](uint m, bool linear, float4 border) {\n")
+    s.push("            int3 extent(pf_tex.get_width(m), pf_tex.get_height(m), 1u);\n")
+    s.push("            auto read_texel = [&](uint3 p) { return pf_tex.read(p.xy$layer, m); };\n")
+    let args = "extent, int3($offset, 0), 2u, uint(pf_state), linear, border, read_texel"
+    if line {
+        s.push("            auto tap = [&](float2 uv, float) { return pf_packed_spatial(float3(uv, 0.5f), $args); };\n")
+        s.push("            return pf_filter_line(pf_fp, uv.xy, float(m), tap);\n")
+    } else {
+        s.push("            return pf_packed_spatial(float3(uv.xy, 0.5f), $args);\n")
+    }
+    s.push("          };\n")
+}
+
+/// Emit the checked `pf_packed_filter` branch before an ordinary float sample
+/// in strict mode, leaving zero-word and `R11G11B10` descriptors on the
+/// hardware `tex.sample` path.
+priv fn emit_half_sample(
+    mut s: str,
+    n: str,
+    sam: str,
+    mode: SampleMode,
+    cube: bool,
+    array: bool,
+    offset: str,
+) {
+    s.push("    uint pf_image = uint($n->meta >> 32);\n")
+    s.push("    uint pf_word = uint($sam->meta >> 32);\n")
+    s.push("    if (min_lod <= float(tex.get_num_mip_levels()-1u) && pf_word != 0u && pf_image != 0u && (pf_image & 255u) != 26u) {\n")
+    s.push("      auto pf_tex = tex; ulong pf_state = ${sam}_view->spatial;\n")
+    s.push("      float pf_bias = as_type<float>(uint($sam->meta));\n")
+    let line = !cube && !(mode is .Level(_))
+    let requested: str = match mode {
+        .Level(lod_op) => "${emit_float(lod_op)}.x + pf_bias"
+        _ => {
+            let sw = if cube { "xyz" } else { "xy" }
+            let (dx, dy) = match mode {
+                .Grad { dx: x, dy: y } => ("${emit_float(x)}.$sw", "${emit_float(y)}.$sw")
+                _ => ("dfdx(uv.$sw)", "dfdy(uv.$sw)")
+            }
+            let base: str = if cube {
+                "pf_cube_lod(uv.xyz, $dx, $dy, float(tex.get_width()))"
+            } else {
+                s.push("      auto pf_fp = pf_footprint(pf_read_limits(pf_word), float2(tex.get_width(), tex.get_height()), $dx, $dy);\n")
+                "pf_fp.lod"
+            }
+            let lod = "$base + pf_bias"
+            if mode is .Bias(b) {
+                lod.push(" + ${emit_float(b)}.x")
+            }
+            lod
+        }
+    }
+    s.push("      float pf_requested = $requested;\n")
+    emit_token_fetch(mut s, cube, array, offset, line)
+    s.push("      result = as_type<uint4>(pf_packed_filter(pf_state, pf_word, pf_image, float(tex.get_num_mip_levels()-1u), min_lod, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); }));\n    } else\n")
+}
