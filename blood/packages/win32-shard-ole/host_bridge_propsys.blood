@@ -1,0 +1,715 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WavePropsysCoreHost` (`0x5D`) and `WavePropsysBHost` (`0x5E`) layers.
+namespace win32_shard_ole
+
+priv fn psc_wr_systime(va: u64, st: win32_propsys_core.SystemTime) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(va + 0u64, st.year)
+    port_guest_mem.GuestMemSys.wr_u16(va + 2u64, st.month)
+    port_guest_mem.GuestMemSys.wr_u16(va + 4u64, st.day_of_week)
+    port_guest_mem.GuestMemSys.wr_u16(va + 6u64, st.day)
+    port_guest_mem.GuestMemSys.wr_u16(va + 8u64, st.hour)
+    port_guest_mem.GuestMemSys.wr_u16(va + 10u64, st.minute)
+    port_guest_mem.GuestMemSys.wr_u16(va + 12u64, st.second)
+    port_guest_mem.GuestMemSys.wr_u16(va + 14u64, st.milliseconds)
+}
+
+priv fn psc_rd_systime(va: u64) -> win32_propsys_core.SystemTime needs { port_guest_mem.GuestMemSys } {
+    win32_propsys_core.SystemTime {
+        year: port_guest_mem.GuestMemSys.rd_u16(va + 0u64)
+        month: port_guest_mem.GuestMemSys.rd_u16(va + 2u64)
+        day_of_week: port_guest_mem.GuestMemSys.rd_u16(va + 4u64)
+        day: port_guest_mem.GuestMemSys.rd_u16(va + 6u64)
+        hour: port_guest_mem.GuestMemSys.rd_u16(va + 8u64)
+        minute: port_guest_mem.GuestMemSys.rd_u16(va + 10u64)
+        second: port_guest_mem.GuestMemSys.rd_u16(va + 12u64)
+        milliseconds: port_guest_mem.GuestMemSys.rd_u16(va + 14u64)
+    }
+}
+
+priv fn psc_fmt_dt(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sym: str,
+    lcid: u32,
+    flags: u32,
+    st: win32_propsys_core.SystemTime,
+) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(16u64 + 512u64)
+    if sc == 0u64 { return .None }
+    defer wole_scratch_free(sc)
+    psc_wr_systime(sc, st)
+    let a: [u64; 6] = [lcid.to_u64(), flags.to_u64(), sc, 0u64, sc + 16u64, 256u64]
+    let got = wole_call_exp_i32(sh, "kernel32.dll", sym, a, 0i32)
+    if got <= 0i32 { return .None }
+    let units = wole_rd_wunits(sc + 16u64, std.num.min(got.cast_unsigned().to_u64(), 256u64))
+    if !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+        let _ = (try units.pop()).is_ok()
+    }
+    .Some(move units)
+}
+
+priv fn psc_fold_u16(ch: u16, upper: bool) -> Option<u16> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(8u64)
+    if sc == 0u64 { return .None }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u16(sc, ch)
+    let fl: u64 = if upper { 0x0200u64 } else { 0x0100u64 }
+    let a: [u64; 6] = [WOLE_LCID_INVARIANT.to_u64(), fl, sc, 1u64, sc + 4u64, 1u64]
+    let got = wole_op_i32(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 4u64, a, 0i32)
+    if got == 1i32 { .Some(port_guest_mem.GuestMemSys.rd_u16(sc + 4u64)) } else { .None }
+}
+
+priv fn psc_fmt_size(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sym: str,
+    bytes: i64,
+) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(256u64)
+    if sc == 0u64 { return .None }
+    defer wole_scratch_free(sc)
+    let .Some(ret) = wole_call_exp(sh, "shlwapi.dll", sym, [bytes.cast_unsigned(), sc, 128u64]) else {
+        return .None
+    }
+    if ret == 0u64 { return .None }
+    .Some(wole_rd_wunits_z(sc, 128u64))
+}
+
+priv fn psc_run_proxy_class_object(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    st: win32_propsys_b.PropsysBState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WavePropsysBHost(sh.share()) } {
+        win32_propsys_b.proxy_class_object(st, rclsid_va, riid_va, ppv_va)
+    }
+}
+
+priv fn psc_call_proxy_class_object(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_propsys_b.PropsysBState>>(SLOT_PROPSYS_B, WOLE_SIBLING_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let ready = true
+                if value.is_empty() {
+                    if (try win32_propsys_b.PropsysBState.new()) is .Ok(fresh) {
+                        value.push(move fresh)
+                    } else {
+                        ready = false
+                    }
+                }
+                let hr = if ready {
+                    psc_run_proxy_class_object(sh, value[0], rclsid_va, riid_va, ppv_va)
+                } else {
+                    WOLE_E_OUTOFMEMORY
+                }
+                tbl.release<Vec<win32_propsys_b.PropsysBState>>(SLOT_PROPSYS_B, move lease, move value)
+                hr
+            }
+            .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
+        }
+    }
+}
+
+priv fn psb_hr_ptr_1(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sym: str,
+    a0: u64,
+) -> win32_propsys_b.HostPtrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(8u64)
+    if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+    defer wole_scratch_free(sc)
+    let hr = wole_call_exp_i32(sh, "propsys.dll", sym, [a0, sc], WOLE_E_NOTIMPL)
+    let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc) } else { 0u64 }
+    win32_propsys_b.HostPtrResult { hr, ptr }
+}
+
+priv fn psb_wr_pkey(va: u64, key: win32_propsys_b.PropertyKey) needs { port_guest_mem.GuestMemSys } {
+    wole_wr_pb_guid(va, key.fmtid)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, key.pid)
+}
+
+priv fn psb_get_propdesc_by_key(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    key: win32_propsys_b.PropertyKey,
+    iid: port_bytes.Guid,
+) -> win32_propsys_b.HostPtrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(48u64)
+    if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+    defer wole_scratch_free(sc)
+    psb_wr_pkey(sc, key)
+    wole_wr_pb_guid(sc + 24u64, iid)
+    let hr = wole_call_exp_i32(sh, "propsys.dll", "PSGetPropertyDescription", [sc, sc + 24u64, sc + 40u64], WOLE_E_NOTIMPL)
+    let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 40u64) } else { 0u64 }
+    win32_propsys_b.HostPtrResult { hr, ptr }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WavePropsysCoreHost` (`win32-propsys-core`, slot `0x5D`)
+// ---------------------------------------------------------------------------
+
+priv layer WavePropsysCoreHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_propsys_core.PropsysCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer wole_release_sh(move sh)
+
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wole_probe_or_direct(addr, len, write))
+    }
+    fn is_valid_callback(target: u64) -> bool { wole_is_valid_cb(target) }
+    fn call_guest(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wole_call_guest(sh, target, a)
+    }
+
+    fn task_mem_alloc(bytes: u64) -> u64 { wole_cotask_alloc(bytes) ?? 0u64 }
+    fn task_mem_free(ptr: u64) { let _ = wole_cotask_free(ptr) }
+    fn bstr_alloc_len(src_va: u64, cch: u32) -> u64 { wole_bstr_alloc_len(src_va, cch) ?? 0u64 }
+    fn bstr_byte_len(bstr_va: u64) -> u32 {
+        wole_op_u32(port_wave_abi.WAVE_OP_BSTR_LEN, 1u64, [bstr_va], 0u32)
+    }
+
+    fn prop_variant_clear(pv_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 5u64, [pv_va], WOLE_E_NOTIMPL)
+    }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "ole32.dll", "PropVariantCopy", [dst_va, src_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_clear(var_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, [var_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 2u64, [dst_va, src_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 3u64, [dst_va, src_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_change_type_ex(dst_va: u64, src_va: u64, lcid: u32, flags: u16, vt: u16) -> i32 {
+        let a: [u64; 5] = [dst_va, src_va, lcid.to_u64(), flags.to_u64(), vt.to_u64()]
+        wole_call_exp_i32(sh, "oleaut32.dll", "VariantChangeTypeEx", a, WOLE_E_NOTIMPL)
+    }
+    fn var_cmp(left_va: u64, right_va: u64, lcid: u32, flags: u32) -> i32 {
+        let a: [u64; 4] = [left_va, right_va, lcid.to_u64(), flags.to_u64()]
+        wole_call_exp_i32(sh, "oleaut32.dll", "VarCmp", a, WOLE_E_NOTIMPL)
+    }
+    fn var_r8_from_str(str_va: u64, lcid: u32, flags: u32) -> win32_propsys_core.HostHrF64 {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_core.HostHrF64 { hr: WOLE_E_OUTOFMEMORY, value: 0.0f64 } }
+        defer wole_scratch_free(sc)
+        let a: [u64; 4] = [str_va, lcid.to_u64(), flags.to_u64(), sc]
+        let hr = wole_call_exp_i32(sh, "oleaut32.dll", "VarR8FromStr", a, WOLE_E_NOTIMPL)
+        let value = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_f64(sc) } else { 0.0f64 }
+        win32_propsys_core.HostHrF64 { hr, value }
+    }
+    fn var_bool_from_str(str_va: u64, lcid: u32, flags: u32) -> win32_propsys_core.HostHrI16 {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_core.HostHrI16 { hr: WOLE_E_OUTOFMEMORY, value: 0i16 } }
+        defer wole_scratch_free(sc)
+        let a: [u64; 4] = [str_va, lcid.to_u64(), flags.to_u64(), sc]
+        let hr = wole_call_exp_i32(sh, "oleaut32.dll", "VarBoolFromStr", a, WOLE_E_NOTIMPL)
+        let value = if hr >= 0i32 { wole_i16(port_guest_mem.GuestMemSys.rd_u16(sc).to_u64()) } else { 0i16 }
+        win32_propsys_core.HostHrI16 { hr, value }
+    }
+
+    fn safearray_create(vt: u16, dims: u32, bounds_va: u64) -> u64 {
+        wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 0u64, [vt.to_u64(), dims.to_u64(), bounds_va]) ?? 0u64
+    }
+    fn safearray_create_vector(vt: u16, lbound: i32, count: u32) -> u64 {
+        wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 1u64, [vt.to_u64(), wole_i32_u64(lbound), count.to_u64()]) ?? 0u64
+    }
+    fn safearray_destroy(psa_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, [psa_va], WOLE_E_NOTIMPL)
+    }
+    fn safearray_access_data(psa_va: u64) -> win32_propsys_core.HostHrPtr {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_core.HostHrPtr { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wole_scratch_free(sc)
+        let hr = wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 4u64, [psa_va, sc], WOLE_E_NOTIMPL)
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc) } else { 0u64 }
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+    fn safearray_unaccess_data(psa_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 5u64, [psa_va], WOLE_E_NOTIMPL)
+    }
+    fn safearray_get_dim(psa_va: u64) -> u32 {
+        wole_op_u32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 6u64, [psa_va], 0u32)
+    }
+    fn safearray_get_elemsize(psa_va: u64) -> u32 {
+        wole_op_u32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 7u64, [psa_va], 0u32)
+    }
+    fn safearray_get_vartype(psa_va: u64) -> win32_propsys_core.HostHrU16 {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_core.HostHrU16 { hr: WOLE_E_OUTOFMEMORY, value: 0u16 } }
+        defer wole_scratch_free(sc)
+        let hr = wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 10u64, [psa_va, sc], WOLE_E_NOTIMPL)
+        let value = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u16(sc) } else { 0u16 }
+        win32_propsys_core.HostHrU16 { hr, value }
+    }
+
+    fn current_apartment_id() -> Option<win32_propsys_core.HostApartmentId> {
+        let .Some((is_mta, tid)) = wole_apt_query() else { return .None }
+        let kind: win32_propsys_core.HostApartmentKind = if is_mta { .Mta } else { .Sta }
+        .Some(win32_propsys_core.HostApartmentId { kind, id: tid })
+    }
+    fn co_create_free_threaded_marshaler(outer_va: u64) -> win32_propsys_core.HostHrPtr {
+        let (hr, ptr) = wole_co_create_ftm(sh, outer_va)
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+    fn co_create_instance_inproc(clsid_va: u64, riid_va: u64) -> win32_propsys_core.HostHrPtr {
+        let (hr, ptr) = wole_co_create_inst(clsid_va, 0u64, 1u32, riid_va)
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+    fn create_stream_on_hglobal(delete_on_release: bool) -> win32_propsys_core.HostHrPtr {
+        let (hr, ptr) = wole_create_stream_hglobal(0u64, delete_on_release)
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+    fn ole_save_to_stream(persist_va: u64, stream_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "ole32.dll", "OleSaveToStream", [persist_va, stream_va], WOLE_E_NOTIMPL)
+    }
+    fn ole_load_from_stream(stream_va: u64, riid_va: u64) -> win32_propsys_core.HostHrPtr {
+        let (hr, ptr) = ob_hr_ptr_2(sh, "ole32.dll", "OleLoadFromStream", stream_va, riid_va)
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+
+    // Cross-slice `propsys.dll` (`win32_propsys_b`, slot `0x5E`) hooks
+    fn ps_proxy_class_object(rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 {
+        psc_call_proxy_class_object(sh, rclsid_va, riid_va, ppv_va)
+    }
+    fn ps_create_adapter_from_property_store(store_va: u64, riid_va: u64, ppv_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "PSCreateAdapterFromPropertyStore", [store_va, riid_va, ppv_va], WOLE_E_NOTIMPL)
+    }
+    fn ps_create_multiplex_property_store(objects_va: u64, count: u32, riid_va: u64, ppv_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "PSCreateMultiplexPropertyStore", [objects_va, count.to_u64(), riid_va, ppv_va], WOLE_E_NOTIMPL)
+    }
+    fn ps_create_property_store_from_property_set_storage(sets_va: u64, mode: u32, riid_va: u64, ppv_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "PSCreatePropertyStoreFromPropertySetStorage", [sets_va, mode.to_u64(), riid_va, ppv_va], WOLE_E_NOTIMPL)
+    }
+    fn ps_create_property_provider_ord400(delegate_va: u64, riid_va: u64, ppv_va: u64) -> i32 {
+        match wole_call_exp_ord(sh, "propsys.dll", 400u16, [delegate_va, riid_va, ppv_va]) {
+            .Some(v) => wole_i32(v)
+            .None => WOLE_E_NOTIMPL
+        }
+    }
+    fn prop_variant_to_variant(pv_va: u64, var_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "PropVariantToVariant", [pv_va, var_va], WOLE_E_NOTIMPL)
+    }
+
+    // NLS / codepage / locale / string comparison
+    fn decode_ansi(bytes: [u8]) -> Option<Vec<u16>> { wole_mb_to_wide(0u32, 0u32, bytes) }
+    fn encode_ansi(units: [u16]) -> Option<Vec<u8>> {
+        let .Some((b, _)) = wole_wide_to_mb(0u32, 0u32, units, false) else { return .None }
+        .Some(move b)
+    }
+    fn get_user_default_lcid() -> u32 {
+        let e: [u64; 0] = []
+        wole_call_exp_u32(sh, "kernel32.dll", "GetUserDefaultLCID", e, 0u32)
+    }
+    fn get_locale_info_w(lcid: u32, lctype: u32) -> Option<Vec<u16>> { wole_locale_info_w(lcid, lctype) }
+
+    fn get_string_type_bidi(units: [u16]) -> Option<Vec<u16>> {
+        if units.is_empty() { return .Some([]) }
+        let src = wole_stage_wunits(units)
+        if src == 0u64 { return .None }
+        defer wole_scratch_free(src)
+        let dst = wole_scratch_alloc(units.len() * 2u64)
+        if dst == 0u64 { return .None }
+        defer wole_scratch_free(dst)
+        let a: [u64; 4] = [2u64, src, units.len(), dst]
+        if !wole_op_bool(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 6u64, a) { return .None }
+        .Some(wole_rd_wunits(dst, units.len()))
+    }
+
+    fn get_date_format_w(lcid: u32, flags: u32, st: win32_propsys_core.SystemTime) -> Option<Vec<u16>> {
+        psc_fmt_dt(sh, "GetDateFormatW", lcid, flags, st)
+    }
+    fn get_time_format_w(lcid: u32, flags: u32, st: win32_propsys_core.SystemTime) -> Option<Vec<u16>> {
+        psc_fmt_dt(sh, "GetTimeFormatW", lcid, flags, st)
+    }
+    fn str_cmp_w(a: [u16], b: [u16], mode: u32) -> Option<i32> {
+        let sym = match mode {
+            0u32 => "StrCmpLogicalW"
+            1u32 => "StrCmpW"
+            2u32 => "StrCmpCW"
+            3u32 => "StrCmpIW"
+            4u32 => "StrCmpICW"
+            _ => return .None
+        }
+        let pa = wole_stage_wunits(a)
+        let pb = wole_stage_wunits(b)
+        defer wole_scratch_free(pa)
+        defer wole_scratch_free(pb)
+        if pa == 0u64 || pb == 0u64 { return .None }
+        match wole_call_exp(sh, "shlwapi.dll", sym, [pa, pb]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn fold_upper_u16(ch: u16) -> Option<u16> { psc_fold_u16(ch, true) }
+    fn fold_lower_u16(ch: u16) -> Option<u16> { psc_fold_u16(ch, false) }
+
+    // Time zone
+    fn filetime_to_local_filetime(utc_ticks: u64) -> Option<u64> {
+        let sc = wole_scratch_alloc(16u64)
+        if sc == 0u64 { return .None }
+        defer wole_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc, utc_ticks)
+        if wole_call_exp_u32(sh, "kernel32.dll", "FileTimeToLocalFileTime", [sc, sc + 8u64], 0u32) == 0u32 {
+            return .None
+        }
+        .Some(port_guest_mem.GuestMemSys.rd_u64(sc + 8u64))
+    }
+    fn systemtime_to_tz_local(utc: win32_propsys_core.SystemTime) -> Option<win32_propsys_core.SystemTime> {
+        let sc = wole_scratch_alloc(32u64)
+        if sc == 0u64 { return .None }
+        defer wole_scratch_free(sc)
+        psc_wr_systime(sc, utc)
+        if wole_call_exp_u32(sh, "kernel32.dll", "SystemTimeToTzSpecificLocalTime", [0u64, sc, sc + 16u64], 0u32) == 0u32 {
+            return .None
+        }
+        .Some(psc_rd_systime(sc + 16u64))
+    }
+    fn get_local_time() -> Option<win32_propsys_core.SystemTime> {
+        let sc = wole_scratch_alloc(16u64)
+        if sc == 0u64 { return .None }
+        defer wole_scratch_free(sc)
+        if wole_call_exp(sh, "kernel32.dll", "GetLocalTime", [sc]).is_none() { return .None }
+        .Some(psc_rd_systime(sc))
+    }
+
+    // Registry, shell, resources & filesystem
+    fn reg_get_value_w(
+        hkey: u64, subkey: [u16], has_value_name: bool, value_name: [u16], flags: u32,
+    ) -> win32_propsys_core.HostRegValue {
+        let sk = wole_stage_wunits(subkey)
+        let vn = if has_value_name { wole_stage_wunits(value_name) } else { 0u64 }
+        defer wole_scratch_free(sk)
+        defer wole_scratch_free(vn)
+        if sk == 0u64 || (has_value_name && vn == 0u64) {
+            return win32_propsys_core.HostRegValue { error: WOLE_ERR_NOT_ENOUGH_MEMORY, reg_type: 0u32, data: [] }
+        }
+        let (error, reg_type, data) = wole_reg_get_value_w(hkey, sk, vn, flags)
+        win32_propsys_core.HostRegValue { error, reg_type, data: move data }
+    }
+    fn sh_get_settings_show_extensions() -> Option<bool> {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return .None }
+        defer wole_scratch_free(sc)
+        if wole_call_exp(sh, "shell32.dll", "SHGetSettings", [sc, 2u64]).is_none() { return .None }
+        .Some((port_guest_mem.GuestMemSys.rd_u32(sc) & 2u32) != 0u32)
+    }
+    fn sh_load_indirect_string(src: [u16]) -> win32_propsys_core.HostHrWide {
+        let ps = wole_stage_wunits(src)
+        let dst = wole_scratch_alloc(4096u64 * 2u64)
+        defer wole_scratch_free(ps)
+        defer wole_scratch_free(dst)
+        if ps == 0u64 || dst == 0u64 {
+            return win32_propsys_core.HostHrWide { hr: WOLE_E_OUTOFMEMORY, units: [] }
+        }
+        let hr = wole_call_exp_i32(sh, "shlwapi.dll", "SHLoadIndirectString", [ps, dst, 4096u64, 0u64], WOLE_E_NOTIMPL)
+        let units = if hr >= 0i32 { wole_rd_wunits_z(dst, 4096u64) } else { [] }
+        win32_propsys_core.HostHrWide { hr, units: move units }
+    }
+    fn sh_create_mem_stream(data_va: u64, len: u32) -> u64 {
+        wole_call_exp(sh, "shlwapi.dll", "SHCreateMemStream", [data_va, len.to_u64()]) ?? 0u64
+    }
+    fn sh_create_stream_on_file_w(path_va: u64, mode: u32) -> win32_propsys_core.HostHrPtr {
+        let (hr, ptr) = ob_hr_ptr_2(sh, "shlwapi.dll", "SHCreateStreamOnFileW", path_va, mode.to_u64())
+        win32_propsys_core.HostHrPtr { hr, ptr }
+    }
+    fn sh_format_date_time_w(ft_va: u64, flags_va: u64, buf_va: u64, cch: u32) -> Option<i32> {
+        match wole_call_exp(sh, "shlwapi.dll", "SHFormatDateTimeW", [ft_va, flags_va, buf_va, cch.to_u64()]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn str_ret_to_str_w(strret_va: u64, pidl_va: u64, out_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "shlwapi.dll", "StrRetToStrW", [strret_va, pidl_va, out_va], WOLE_E_NOTIMPL)
+    }
+    fn str_ret_to_bstr(strret_va: u64, pidl_va: u64, out_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "shlwapi.dll", "StrRetToBSTR", [strret_va, pidl_va, out_va], WOLE_E_NOTIMPL)
+    }
+    fn str_format_byte_size_w(bytes: i64) -> Option<Vec<u16>> { psc_fmt_size(sh, "StrFormatByteSizeW", bytes) }
+    fn str_format_kb_size_w(bytes: i64) -> Option<Vec<u16>> { psc_fmt_size(sh, "StrFormatKBSizeW", bytes) }
+    fn load_string_w(hinst: u64, id: u32) -> Option<Vec<u16>> {
+        let sc = wole_scratch_alloc(4096u64 * 2u64)
+        if sc == 0u64 { return .None }
+        defer wole_scratch_free(sc)
+        let .Some(got_u) = wole_call_exp(sh, "user32.dll", "LoadStringW", [hinst, id.to_u64(), sc, 4096u64]) else {
+            return .None
+        }
+        let got = wole_i32(got_u)
+        if got <= 0i32 { return .Some([]) }
+        .Some(wole_rd_wunits(sc, std.num.min(got.cast_unsigned().to_u64(), 4095u64)))
+    }
+    fn expand_environment_strings_w(src: [u16]) -> Option<Vec<u16>> {
+        let ps = wole_stage_wunits(src)
+        if ps == 0u64 { return .None }
+        defer wole_scratch_free(ps)
+        let need = wole_op_u32(port_wave_abi.WAVE_OP_ENV_EXPAND, 0u64, [ps, 0u64, 0u64], 0u32).to_u64()
+        if need == 0u64 || need > WOLE_MAX_STR_UNITS { return .None }
+        let dst = wole_scratch_alloc(need * 2u64)
+        if dst == 0u64 { return .None }
+        defer wole_scratch_free(dst)
+        let got = wole_op_u32(port_wave_abi.WAVE_OP_ENV_EXPAND, 0u64, [ps, dst, need], 0u32).to_u64()
+        if got == 0u64 || got > need { return .None }
+        .Some(wole_rd_wunits(dst, got - 1u64))
+    }
+    fn get_full_path_name_w(src: [u16]) -> Option<Vec<u16>> {
+        let ps = wole_stage_wunits(src)
+        if ps == 0u64 { return .None }
+        defer wole_scratch_free(ps)
+        wole_full_path_units(ps)
+    }
+    fn read_guest_file(path: [u16], max_bytes: u64) -> win32_propsys_core.HostFileResult {
+        let ps = wole_stage_wunits(path)
+        if ps == 0u64 { return win32_propsys_core.HostFileResult { hr: WOLE_E_OUTOFMEMORY, data: [] } }
+        defer wole_scratch_free(ps)
+        match wole_file_read_w(ps, max_bytes) {
+            .Ok(data) => win32_propsys_core.HostFileResult { hr: WOLE_S_OK, data: move data }
+            .Err(err) => {
+                let hr = if err == win32_abi_core.ERROR_NOT_SUPPORTED { WOLE_E_NOTIMPL } else { wole_hr_from_win32(err) }
+                win32_propsys_core.HostFileResult { hr, data: [] }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WavePropsysBHost` (`win32-propsys-b`, slot `0x5E`)
+// ---------------------------------------------------------------------------
+
+priv layer WavePropsysBHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_propsys_b.PropsysBHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    defer wole_release_sh(move sh)
+
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(wole_probe_or_direct(addr, len, write))
+    }
+    fn heap_block_size(ptr: u64) -> Option<u64> { wole_heap_size(ptr) }
+    fn is_code_ptr(addr: u64) -> Option<bool> { wole_is_valid_cb_opt(addr) }
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wole_call_guest(sh, fn_va, a)
+    }
+
+    fn task_alloc(bytes: u64) -> Option<u64> { wole_cotask_alloc(bytes) }
+    fn task_free(ptr: u64) -> bool { wole_cotask_free(ptr) }
+
+    fn sys_alloc_string_len(units_va: u64, len: u32) -> u64 { wole_bstr_alloc_len(units_va, len) ?? 0u64 }
+    fn sys_free_string(bstr: u64) { let _ = wole_bstr_free(bstr) }
+    fn safe_array_create(vt: u16, dims: u32, rgsabound_va: u64) -> u64 {
+        wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 0u64, [vt.to_u64(), dims.to_u64(), rgsabound_va]) ?? 0u64
+    }
+    fn safe_array_create_vector(vt: u16, lbound: i32, count: u32) -> u64 {
+        wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 1u64, [vt.to_u64(), wole_i32_u64(lbound), count.to_u64()]) ?? 0u64
+    }
+    fn safe_array_destroy(psa: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, [psa], WOLE_E_NOTIMPL)
+    }
+    fn safe_array_get_dim(psa: u64) -> u32 {
+        wole_op_u32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 6u64, [psa], 0u32)
+    }
+    fn safe_array_get_elemsize(psa: u64) -> u32 {
+        wole_op_u32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 7u64, [psa], 0u32)
+    }
+    fn safe_array_get_vartype(psa: u64) -> win32_propsys_b.HostU16Result {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_b.HostU16Result { hr: WOLE_E_OUTOFMEMORY, value: 0u16 } }
+        defer wole_scratch_free(sc)
+        let hr = wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 10u64, [psa, sc], WOLE_E_NOTIMPL)
+        let value = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u16(sc) } else { 0u16 }
+        win32_propsys_b.HostU16Result { hr, value }
+    }
+    fn safe_array_access_data(psa: u64) -> win32_propsys_b.HostPtrResult {
+        let sc = wole_scratch_alloc(8u64)
+        if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wole_scratch_free(sc)
+        let hr = wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 4u64, [psa, sc], WOLE_E_NOTIMPL)
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc) } else { 0u64 }
+        win32_propsys_b.HostPtrResult { hr, ptr }
+    }
+    fn safe_array_unaccess_data(psa: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 5u64, [psa], WOLE_E_NOTIMPL)
+    }
+
+    fn variant_copy(dst_va: u64, src_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 2u64, [dst_va, src_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_copy_ind(dst_va: u64, src_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 3u64, [dst_va, src_va], WOLE_E_NOTIMPL)
+    }
+    fn variant_clear(var_va: u64) -> i32 {
+        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, [var_va], WOLE_E_NOTIMPL)
+    }
+    fn prop_variant_copy(dst_va: u64, src_va: u64) -> Option<i32> {
+        match wole_call_exp(sh, "ole32.dll", "PropVariantCopy", [dst_va, src_va]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn prop_variant_clear(pv_va: u64) -> Option<i32> {
+        match wole_op_u64(port_wave_abi.WAVE_OP_VARIANT_OP, 5u64, [pv_va]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn prop_variant_change_type(dst_va: u64, src_va: u64, flags: i32, vt: u16) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "PropVariantChangeType", [dst_va, src_va, wole_i32_u64(flags), vt.to_u64()], WOLE_E_NOTIMPL)
+    }
+    fn prop_variant_compare_ex(pv1_va: u64, pv2_va: u64, unit: i32, flags: i32) -> Option<i32> {
+        match wole_call_exp(sh, "propsys.dll", "PropVariantCompareEx", [pv1_va, pv2_va, wole_i32_u64(unit), wole_i32_u64(flags)]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn prop_variant_to_bstr(pv_va: u64) -> win32_propsys_b.HostPtrResult {
+        psb_hr_ptr_1(sh, "PropVariantToBSTR", pv_va)
+    }
+    fn prop_variant_to_string_alloc(pv_va: u64) -> win32_propsys_b.HostPtrResult {
+        psb_hr_ptr_1(sh, "PropVariantToStringAlloc", pv_va)
+    }
+    fn init_variant_from_file_time(ft_va: u64, var_va: u64) -> i32 {
+        wole_call_exp_i32(sh, "propsys.dll", "InitVariantFromFileTime", [ft_va, var_va], WOLE_E_NOTIMPL)
+    }
+    fn init_prop_variant_from_string_vector(ptrs_va: u64, count: u32, out_va: u64) -> Option<i32> {
+        match wole_call_exp(sh, "propsys.dll", "InitPropVariantFromStringVector", [ptrs_va, count.to_u64(), out_va]) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+
+    fn current_apartment_id() -> Option<u64> {
+        match wole_apt_query() {
+            .Some((_, id)) => .Some(id)
+            .None => .None
+        }
+    }
+    fn sh_create_mem_stream(data_va: u64, len: u32) -> u64 {
+        wole_call_exp(sh, "shlwapi.dll", "SHCreateMemStream", [data_va, len.to_u64()]) ?? 0u64
+    }
+    fn co_create_free_threaded_marshaler(outer_va: u64) -> win32_propsys_b.HostPtrResult {
+        let (hr, ptr) = wole_co_create_ftm(sh, outer_va)
+        win32_propsys_b.HostPtrResult { hr, ptr }
+    }
+    fn ndr_dll_get_class_object(
+        clsid_va: u64, iid_va: u64, out_va: u64,
+        proxy_file_list_va: u64, pclsid_va: u64, factory_va: u64,
+    ) -> i32 {
+        let a: [u64; 6] = [clsid_va, iid_va, out_va, proxy_file_list_va, pclsid_va, factory_va]
+        wole_call_exp_i32(sh, "rpcrt4.dll", "NdrDllGetClassObject", a, WOLE_E_NOTIMPL)
+    }
+    fn ps_create_property_store_from_object(
+        punk_va: u64, mode: u32, iid: port_bytes.Guid,
+    ) -> win32_propsys_b.HostPtrResult {
+        let sc = wole_scratch_alloc(24u64)
+        if sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+        defer wole_scratch_free(sc)
+        wole_wr_pb_guid(sc, iid)
+        let hr = wole_call_exp_i32(sh, "propsys.dll", "PSCreatePropertyStoreFromObject", [punk_va, mode.to_u64(), sc, sc + 16u64], WOLE_E_NOTIMPL)
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+        win32_propsys_b.HostPtrResult { hr, ptr }
+    }
+    fn ps_get_property_description(
+        key: win32_propsys_b.PropertyKey, iid: port_bytes.Guid,
+    ) -> win32_propsys_b.HostPtrResult {
+        psb_get_propdesc_by_key(sh, key, iid)
+    }
+    fn ps_create_propdesc_by_name_masked(
+        name: str, mask: u32, _flags: u32, iid: port_bytes.Guid,
+    ) -> win32_propsys_b.HostPtrResult {
+        if mask != 0u32 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_NOTIMPL, ptr: 0u64 } }
+        let pn = wole_stage_wstr(name)
+        let sc = wole_scratch_alloc(24u64)
+        defer wole_scratch_free(pn)
+        defer wole_scratch_free(sc)
+        if pn == 0u64 || sc == 0u64 { return win32_propsys_b.HostPtrResult { hr: WOLE_E_OUTOFMEMORY, ptr: 0u64 } }
+        wole_wr_pb_guid(sc, iid)
+        let hr = wole_call_exp_i32(sh, "propsys.dll", "PSGetPropertyDescriptionByName", [pn, sc, sc + 16u64], WOLE_E_NOTIMPL)
+        let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+        win32_propsys_b.HostPtrResult { hr, ptr }
+    }
+    fn ps_create_propdesc_by_key_masked(
+        key: win32_propsys_b.PropertyKey,
+        cur_flags_override: Option<u32>,
+        mask: u32,
+        _flags: u32,
+        iid: port_bytes.Guid,
+    ) -> win32_propsys_b.HostPtrResult {
+        if mask != 0u32 || cur_flags_override.is_some() {
+            return win32_propsys_b.HostPtrResult { hr: WOLE_E_NOTIMPL, ptr: 0u64 }
+        }
+        psb_get_propdesc_by_key(sh, key, iid)
+    }
+    fn get_acp() -> u32 {
+        let e: [u64; 0] = []
+        wole_op_u32(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE, 0u64, e, WOLE_CP_UTF8)
+    }
+    fn get_user_default_lcid() -> u32 {
+        let e: [u64; 0] = []
+        wole_call_exp_u32(sh, "kernel32.dll", "GetUserDefaultLCID", e, WOLE_LCID_US)
+    }
+    fn compare_string_w(lcid: u32, flags: u32, a: [u16], b: [u16]) -> Option<i32> {
+        let pa = wole_stage_wunits(a)
+        let pb = wole_stage_wunits(b)
+        defer wole_scratch_free(pa)
+        defer wole_scratch_free(pb)
+        if pa == 0u64 || pb == 0u64 { return .None }
+        let args: [u64; 6] = [lcid.to_u64(), flags.to_u64(), pa, a.len(), pb, b.len()]
+        match wole_op_u64(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 1u64, args) {
+            .Some(v) => .Some(wole_i32(v))
+            .None => .None
+        }
+    }
+    fn decode_ansi(bytes: [u8]) -> Result<Vec<u16>, i32> {
+        match wole_mb_to_wide(0u32, 0u32, bytes) {
+            .Some(u) => .Ok(move u)
+            .None => .Err(WOLE_E_NOTIMPL)
+        }
+    }
+    fn canonical_enum_has_text(_key: win32_propsys_b.PropertyKey, _units: [u16]) -> Result<bool, i32> {
+        .Err(WOLE_E_NOTIMPL)
+    }
+    fn canonical_enum_has_pv(_key: win32_propsys_b.PropertyKey, _pv_va: u64) -> Result<bool, i32> {
+        .Err(WOLE_E_NOTIMPL)
+    }
+}
