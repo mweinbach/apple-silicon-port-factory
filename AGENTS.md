@@ -172,16 +172,18 @@ Key host paths and env vars:
 
 ### Blood packages
 
-The incremental Blood `0.0.21` rewrite workspace lives under `blood/` (see
+The incremental Blood `0.0.23` rewrite workspace lives under `blood/` (`315` packages; see
 [`blood/README.md`](blood/README.md) and [`blood/workspace.blood`](blood/workspace.blood) for
-layout, store, and FFI rules). Blood packages use `package.blood` / `workspace.blood` manifests
-alongside `.blood` source files (the local `.blood/` compiler store and native build objects are
-gitignored):
+layout, `BLOOD_DB` store isolation, and FFI rules). Blood packages use `package.blood` /
+`workspace.blood` manifests alongside `.blood` source files (the local `.blood/` compiler store and
+native build objects are gitignored):
 
 - Run `blood guide` for syntax and laws, `blood guide std` for typed stdlib signatures, and
   `blood guide list` for all topics.
-- Run `blood check` and `blood test` after edits (both auto-sync disk; use `blood test` for the
-  inner loop).
+- Run `blood check` and `blood test packages/<name>` after edits from `blood/` with an isolated
+  `BLOOD_DB` per checkout (one `packages/<name>` per invocation; pass `-k` for a single
+  `packages/port-runner` test, and use `scripts/build_port_runner.sh` /
+  `scripts/build_ios_staticlibs.sh` for runner and iOS builds).
 - Run `blood check`, `blood lint`, and `blood build` as the finish gate for Blood changes.
 
 ---
@@ -298,7 +300,7 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 |---|---|
 | `README.md` | High-level project overview and quick start |
 | [`docs/README.md`](docs/README.md) | Full index of top-level guides in `docs/` grouped by subsystem |
-| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.21` workspace layout, store workflow, FFI, and manifest rules |
+| [`blood/README.md`](blood/README.md) | Incremental Blood `0.0.23` workspace layout, store workflow, FFI, and manifest rules |
 | `docs/END_GOAL.md` | What "done" looks like, finish-line criteria, and explicit non-goals |
 | `docs/WHATS_NEEDED.md` | Host machine prerequisites plus remaining engineering gaps across crates |
 | `docs/WHATS_NEXT.md` | Ordered immediate execution plan from right now forward |
