@@ -1,0 +1,379 @@
+namespace dxil_opt
+
+// Extra compute publication proofs for a single TGSM word reused across
+// synchronized phases and for a conditional-append counter (port of
+// `native_dxil/memory/barrier/publication.rs` and `publication/append.rs`).
+//
+// Only the synchronized load after publication becomes group-uniform; a
+// reservation's returned ticket remains lane-dependent, and the caller still
+// verifies convergence of every synchronizing barrier site.
+
+priv struct PubWord {
+    pub writes: Set<(u64, u64)>
+    pub reads: Vec<(u64, Option<(u64, u64)>)>
+}
+
+@derive(Copy, Eq)
+priv struct AffineIndex {
+    pub offset: u32
+    pub stride: u32
+}
+
+priv fn affine_scale(idx: AffineIndex, k: u32) -> Option<AffineIndex> {
+    let offset = checked_mul_u32_opt(idx.offset, k)?
+    let stride = checked_mul_u32_opt(idx.stride, k)?
+    .Some(AffineIndex { offset, stride })
+}
+
+priv fn affine_add(idx: AffineIndex, k: u32) -> Option<AffineIndex> {
+    let offset = checked_add_u32_opt(idx.offset, k)?
+    .Some(AffineIndex { offset, stride: idx.stride })
+}
+
+priv fn checked_shl_one(k: u32) -> Option<u32> {
+    if k >= 32u32 { .None } else { .Some(1u32 << k) }
+}
+
+priv fn stable_until_sync(
+    ir: dxil_parse.Shader,
+    sync: Set<(u64, u64)>,
+    writes: Set<(u64, u64)>,
+    block: u64,
+    fence: u64,
+) -> bool {
+    let seen: Set<(u64, u64)> = Set.new()
+    let pending: Vec<(u64, u64)> = [(block, fence + 1u64)]
+    while !pending.is_empty() {
+        let .Ok(cur) = try pending.pop() else { break }
+        if !seen.insert(cur) {
+            continue
+        }
+        let b = cur.0
+        let start = cur.1
+        let code = ir.blocks[b].code
+        let hit_sync = for n in start..code.len() {
+            if sync.contains((b, n)) {
+                break true
+            }
+            if writes.contains((b, n)) {
+                return false
+            }
+        } else {
+            false
+        }
+        if !hit_sync {
+            for tgt in ir.blocks[b].exit.targets() {
+                pending.push((tgt, 0u64))
+            }
+        }
+    }
+    true
+}
+
+priv fn append_first_record(
+    ir: dxil_parse.Shader,
+    writer: u64,
+    write_n: u64,
+) -> Option<Map<(u64, u32), u64>> {
+    let code = ir.blocks[writer].code
+    let ticket = code[write_n].result?
+    let xy = checked_mul_u32_opt(ir.threads[0], ir.threads[1])?
+    let lanes = checked_mul_u32_opt(xy, ir.threads[2])?
+    if lanes == 0u32 {
+        return .None
+    }
+    let last_lane = lanes - 1u32
+    let indices: Map<u64, AffineIndex> = Map.new()
+    indices.insert(ticket, AffineIndex { offset: 0u32, stride: 1u32 })
+    let addresses: Map<u64, (u64, AffineIndex)> = Map.new()
+    let strides_map: Map<u64, u32> = Map.new()
+    let first: Map<(u64, u32), u64> = Map.new()
+
+    for i in (write_n + 1u64)..code.len() {
+        let inst = code[i]
+        let uses_derived = for aid in inst.args {
+            if indices.contains(aid) || addresses.contains(aid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !uses_derived {
+            continue
+        }
+        match inst.op {
+            .Binary { code: bcode, flags: _ } => {
+                let rid = inst.result?
+                if ir.values[rid].ty != dxil_parse.UINT || inst.args.len() != 2u64 {
+                    return .None
+                }
+                let (x, k): (AffineIndex, u32) = if indices.get_cloned(inst.args[0]) is .Some(ix) {
+                    (ix, (try ir.uint(inst.args[1])).ok()?)
+                } else if (bcode == 0u32 || bcode == 2u32) {
+                    let ix = indices.get_cloned(inst.args[1])?
+                    (ix, (try ir.uint(inst.args[0])).ok()?)
+                } else {
+                    return .None
+                }
+                let next_idx: AffineIndex = if bcode == 0u32 {
+                    affine_add(x, k)?
+                } else if bcode == 2u32 {
+                    affine_scale(x, k)?
+                } else if bcode == 7u32 {
+                    affine_scale(x, checked_shl_one(k)?)?
+                } else {
+                    return .None
+                }
+                indices.insert(rid, next_idx)
+            }
+            .Memory(.Offset { bytes, strides }) => {
+                if strides.len() != 1u64 || inst.args.len() < 2u64 {
+                    return .None
+                }
+                let scale = strides[0]
+                let base = inst.args[0]
+                let .Some(g) = ir.globals.get_view(base) else { return .None }
+                let raw_idx = indices.get_cloned(inst.args[1])?
+                let scaled = affine_scale(raw_idx, scale)?
+                let idx = affine_add(scaled, bytes)?
+                let span = checked_mul_u32_opt(idx.stride, last_lane)?
+                let last = checked_add_u32_opt(span, idx.offset)?
+                if g.initial.is_some()
+                    || g.is_half
+                    || idx.offset >= idx.stride
+                    || (idx.offset % 4u32) != 0u32
+                    || (idx.stride % 4u32) != 0u32
+                    || (last / 4u32) >= g.words
+                {
+                    return .None
+                }
+                let rid = inst.result?
+                addresses.insert(rid, (base, idx))
+            }
+            .Memory(.Store) => {
+                if inst.args.len() < 2u64 {
+                    return .None
+                }
+                let ptr = inst.args[0]
+                let val = inst.args[1]
+                let (base, idx) = addresses.get_cloned(ptr)?
+                if indices.contains(val) {
+                    return .None
+                }
+                if strides_map.get_cloned(base) is .Some(prev) {
+                    if prev != idx.stride {
+                        return .None
+                    }
+                } else {
+                    strides_map.insert(base, idx.stride)
+                }
+                let cell = (base, idx.offset / 4u32)
+                if first.contains(cell) {
+                    return .None
+                }
+                first.insert(cell, ptr)
+            }
+            _ => return .None
+        }
+    }
+
+    for b in 0u64..ir.blocks.len() {
+        let blk = ir.blocks[b]
+        if blk.exit.operand() is .Some(op_id) && (indices.contains(op_id) || addresses.contains(op_id)) {
+            return .None
+        }
+        if b != writer {
+            for inst in blk.code {
+                for aid in inst.args {
+                    if indices.contains(aid) || addresses.contains(aid) {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    if first.is_empty() { .None } else { .Some(first) }
+}
+
+priv fn append_publication(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    dom: [Option<u64>],
+    loops: Map<u64, Set<u64>>,
+    word: PubWord,
+) -> Option<(u64, Vec<(u64, u32)>)> {
+    if word.reads.len() != 1u64 || word.writes.len() != 1u64 {
+        return .None
+    }
+    let (value, fence_opt) = word.reads[0]
+    let (reader, fence_n) = fence_opt?
+    let witems = word.writes.items_view()
+    let (writer, write_n) = witems[0]
+    let blk = ir.blocks[writer]
+    let reserve = blk.code[write_n]
+    let is_add_one = match reserve.op {
+        .Memory(.Atomic(sa)) => sa.op == .Add && reserve.args.len() >= 2u64 && (try ir.uint(reserve.args[1])) == .Ok(1u32)
+        _ => false
+    }
+    if !is_add_one || blk.exit != .Jump(reader) {
+        return .None
+    }
+    for h in loops.keys_view() {
+        if loops.get_view(h) is .Some(members) && members.contains(writer) {
+            return .None
+        }
+    }
+    let first = append_first_record(ir, writer, write_n)?
+    let arrays: Set<u64> = Set.new()
+    let stores: Set<u64> = Set.new()
+    for cell in first.keys_view() {
+        let _ = arrays.insert(cell.0)
+        if first.get_cloned(cell) is .Some(ptr) {
+            let _ = stores.insert(ptr)
+        }
+    }
+    let reads: Vec<(u64, u32)> = []
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for k in 0u64..code.len() {
+            let inst = code[k]
+            if !(inst.op is .Memory(.Load | .Store | .Atomic(_))) || inst.args.is_empty() {
+                continue
+            }
+            let ptr = inst.args[0]
+            let .Some(origin) = plan.memory.origin_of(ptr) else { return .None }
+            if !arrays.contains(origin) || stores.contains(ptr) {
+                continue
+            }
+            if !dxil_parse.cfg_dominates(dom, reader, b) || (b == reader && k <= fence_n) {
+                return .None
+            }
+            if inst.op is .Memory(.Load) && ptr < ir.values.len() {
+                if ir.values[ptr].data is .Address { base, bytes } {
+                    let cell = (base, bytes / 4u32)
+                    if first.contains(cell) {
+                        reads.push(cell)
+                    }
+                }
+            }
+        }
+    }
+    .Some((value, reads))
+}
+
+priv fn extend_publication(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    mut published: Set<u64>,
+    mut serialized: Set<u64>,
+    mut entry_words: Set<(u64, u32)>,
+) -> bool fails { OptError } {
+    if !is_compute_shader(ir) {
+        return false
+    }
+    let words: Map<u64, PubWord> = Map.new()
+    for gk in ir.globals.keys_view() {
+        if ir.globals.get_view(gk) is .Some(g) && g.words == 1u32 && g.initial.is_none() && !g.is_half {
+            words.insert(gk, PubWord { writes: Set.new(), reads: [] })
+        }
+    }
+    if words.is_empty() {
+        return false
+    }
+    let sync: Set<(u64, u64)> = Set.new()
+    for b in 0u64..ir.blocks.len() {
+        let fence: Option<(u64, u64)> = .None
+        let code = ir.blocks[b].code
+        for n in 0u64..code.len() {
+            let inst = code[n]
+            if inst.op is .Dx { opcode, callee: _ }
+                && (opcode == 80u32 || opcode == 244u32 || opcode == 245u32)
+            {
+                let bi = match (try dxil_bind.decode_barrier(ir, inst, opcode)) {
+                    .Ok(x) => x
+                    .Err(e) => fail OptError.from_bind(e).at(inst.loc.to_string())
+                }
+                if bi.shared && bi.sync && (bi.group || bi.device) {
+                    let _ = sync.insert((b, n))
+                    fence = .Some((b, n))
+                }
+            }
+            if !(inst.op is .Memory(.Load | .Store | .Atomic(_))) || inst.args.is_empty() {
+                continue
+            }
+            let ptr = inst.args[0]
+            let .Some(base) = plan.memory.origin_of(ptr) else { continue }
+            if ptr != base {
+                let _ = words.remove(base)
+            } else if words.remove(base) is .Some(w) {
+                if inst.op is .Memory(.Load) {
+                    if inst.result is .Some(rid) {
+                        w.reads.push((rid, fence))
+                    }
+                } else {
+                    let _ = w.writes.insert((b, n))
+                }
+                words.insert(base, move w)
+            }
+        }
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let .Some(loops) = dxil_parse.cfg_natural_loops(ir.blocks, order, pred) else {
+        return false
+    }
+    let before = published.len()
+    let keys: Vec<u64> = []
+    for k in words.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    for base in keys {
+        let .Some(word) = words.get_view(base) else { continue }
+        if plan.memory.is_atomic(base) && !plan.memory.serialized.contains(base) {
+            if append_publication(ir, plan, dom, loops, word) is .Some((value, cells)) {
+                let _ = entry_words.insert((base, 0u32))
+                for c in cells {
+                    let _ = entry_words.insert(c)
+                }
+                let _ = published.insert(value)
+            }
+            continue
+        }
+        let all_const_stores = for ws in word.writes.items_view() {
+            let inst = ir.blocks[ws.0].code[ws.1]
+            let ok = inst.op is .Memory(.Store)
+                && inst.args.len() >= 2u64
+                && (try ir.uint(inst.args[1])).is_ok()
+            if !ok { break false }
+        } else {
+            true
+        }
+        if !all_const_stores {
+            continue
+        }
+        for rd in word.reads {
+            let .Some((b, n)) = rd.1 else { continue }
+            let has_dom_write = for ws in word.writes.items_view() {
+                let (w, k) = ws
+                if (w == b && k < n) || (w != b && dxil_parse.cfg_dominates(dom, w, b)) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_dom_write && stable_until_sync(ir, sync, word.writes, b, n) {
+                let _ = serialized.insert(base)
+                let _ = published.insert(rd.0)
+            }
+        }
+    }
+    published.len() != before
+}

@@ -70,6 +70,9 @@ pub enum Ty {
     CompareExchange
     /// `dx.op.splitDouble` returns the low and high words, in that order.
     SplitDouble
+    /// Native 16-bit integer (SM 6.2+ `-enable-16bit-types`). Bit-pattern
+    /// carrier analogous to `Scalar.U32`; signedness belongs to the op.
+    Int16
     /// An opaque declaration or metadata-only type. Cannot be executed.
     Other
 }
@@ -94,6 +97,7 @@ priv fn ty_name(t: Ty) -> str {
         .Mask => "Mask"
         .CompareExchange => "CompareExchange"
         .SplitDouble => "SplitDouble"
+        .Int16 => "Int16"
         .Other => "Other"
     }
 }
@@ -106,6 +110,7 @@ impl std.Show for Ty {
 
 pub const BOOL: Ty = .Scalar(.Bool)
 pub const BYTE: Ty = .Scalar(.U8)
+pub const USHORT: Ty = .Int16
 pub const UINT: Ty = .Scalar(.U32)
 pub const ULONG: Ty = .Scalar(.U64)
 pub const FLOAT: Ty = .Scalar(.F32)
@@ -281,6 +286,8 @@ pub struct Global {
     pub words: u32
     /// AS0 immutable data in emitted word representation. AS3 is `.None`.
     pub initial: Option<Vec<u32>>
+    /// True iff this allocation stores native 2-byte `half` elements (`words` = element count).
+    pub is_half: bool = false
 }
 
 /// Only present between bitcode decoding and typed lane expansion.
@@ -742,6 +749,11 @@ pub struct Shader {
     pub blocks: Vec<Block>
     pub mesh: Option<MeshInterface> = .None
     pub tessellation: Option<TessInterface> = .None
+    /// True iff the module uses DXIL's native 16-bit layout (`-enable-16bit-types`)
+    /// with at least one `half` or `i16` type; `Scalar.MinFloat` represents exact `f16`.
+    pub native_16bit: bool = false
+    /// Private `alloca` SSA IDs backed by native 2-byte `half` elements (`words` = element count).
+    pub half_allocas: Set<u64> = Set.new()
 }
 
 /// Construct an empty default `Shader`.
@@ -767,6 +779,8 @@ pub fn Shader.new() -> Shader {
         blocks: []
         mesh: .None
         tessellation: .None
+        native_16bit: false
+        half_allocas: Set.new()
     }
 }
 

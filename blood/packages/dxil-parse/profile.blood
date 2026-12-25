@@ -17,8 +17,9 @@ priv const DOUBLE_FEATURE: u64 = 1u64
 priv const LOW_PRECISION: u64 = 1u64 << 5
 priv const NATIVE_LAYOUT: u64 = 1u64 << 23
 priv const MIN_FEATURE: u64 = 1u64 << 4
+priv const NATIVE_16BIT_FEATURE: u64 = 1u64 << 18
 priv const PRECISION_FLAGS: u64 = DOUBLE_FLAG | LOW_PRECISION
-priv const PRECISION_FEATURES: u64 = DOUBLE_FEATURE | MIN_FEATURE
+priv const PRECISION_FEATURES: u64 = DOUBLE_FEATURE | MIN_FEATURE | NATIVE_16BIT_FEATURE
 
 priv const U64_SHADER_FLAG: u64 = 1u64 << 20
 priv const U64_FEATURE: u64 = 1u64 << 15
@@ -53,8 +54,9 @@ priv fn precision_check_profile_opts(
     flags: u64,
     allow_cleared_doubles: bool,
 ) fails { DxilParseError } {
-    if (flags & LOW_PRECISION) != 0u64 && (flags & NATIVE_LAYOUT) != 0u64 {
-        fail .Unsupported("native 16-bit operations require exact narrow types")
+    let is_native = (flags & NATIVE_LAYOUT) != 0u64
+    if ir.native_16bit && !is_native {
+        fail .Unsupported("native 16-bit layout requires NativeLowPrecision shader flag")
     }
     let used: u64 = 0u64
     for b in ir.blocks {
@@ -62,20 +64,28 @@ priv fn precision_check_profile_opts(
             if inst.result is .Some(rid) {
                 let t = ir.ty(rid)?
                 if t == DOUBLE { used |= DOUBLE_FLAG }
-                else if t == MIN_FLOAT { used |= LOW_PRECISION }
+                else if t == MIN_FLOAT || t == USHORT { used |= LOW_PRECISION }
             }
             for aid in inst.args {
                 let t = ir.ty(aid)?
                 if t == DOUBLE { used |= DOUBLE_FLAG }
-                else if t == MIN_FLOAT { used |= LOW_PRECISION }
+                else if t == MIN_FLOAT || t == USHORT { used |= LOW_PRECISION }
             }
         }
     }
     let has_sfi0 = c.part(dxbc_core.FOURCC_SFI0).is_some()
     let sfi0 = c.feature_flags()
+    if has_sfi0 && is_native && (sfi0 & MIN_FEATURE) != 0u64 {
+        fail .Invalid("NativeLowPrecision shader sets legacy MinimumPrecision SFI0 bit")
+    }
+    if has_sfi0 && !is_native && (sfi0 & NATIVE_16BIT_FEATURE) != 0u64 {
+        fail .Invalid("legacy shader sets Native16BitOps SFI0 bit")
+    }
+    let low_feat = if is_native { NATIVE_16BIT_FEATURE } else { MIN_FEATURE }
+    let low_name = if is_native { "Native16BitOps" } else { "MinimumPrecision" }
     let pairs: [(u64, u64, str); 2] = [
         (DOUBLE_FLAG, DOUBLE_FEATURE, "Doubles"),
-        (LOW_PRECISION, MIN_FEATURE, "MinimumPrecision"),
+        (LOW_PRECISION, low_feat, low_name),
     ]
     for p in pairs {
         let declared = (flags & p.0) != 0u64

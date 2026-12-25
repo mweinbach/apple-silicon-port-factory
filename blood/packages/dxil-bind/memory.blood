@@ -30,6 +30,7 @@ pub const SHADER_FLAG_INT64_OPS: u64 = 1u64 << 20
 pub const FEATURE_DOUBLES: u64 = 1u64
 pub const FEATURE_MIN_PRECISION: u64 = 1u64 << 4
 pub const FEATURE_INT64_OPS: u64 = 1u64 << 15
+pub const FEATURE_NATIVE_16BIT: u64 = 1u64 << 18
 
 /// One immutable AS0 constant table global.
 @derive(Copy, Eq, Hash, Show)
@@ -37,6 +38,7 @@ pub struct ConstantTableEntry {
     pub id: u64
     pub words: u32
     pub bytes: u64
+    pub is_half: bool = false
 }
 
 /// One AS3 threadgroup shared memory (TGSM) allocation with its packed byte offset.
@@ -48,6 +50,7 @@ pub struct SharedAllocation {
     pub offset_bytes: u64
     pub align_bytes: u32
     pub atomic: bool
+    pub is_half: bool = false
 }
 
 /// One AS0 entry-block private `alloca` allocation.
@@ -57,6 +60,7 @@ pub struct PrivateAlloca {
     pub words: u32
     pub bytes: u64
     pub offset_bytes: u64
+    pub is_half: bool = false
 }
 
 /// Checked storage layout for a shader entry point (zero optimization caches).
@@ -80,7 +84,7 @@ pub struct MemoryLayout {
     pub constant_words: u64
     pub constant_bytes: u64
     pub shared_words: u64
-    /// Exact sum of TGSM bytes (`shared_words * 4`).
+    /// Exact sum of TGSM bytes (including 2-byte native `half` globals and alignment).
     pub shared_bytes: u64
     /// Total TGSM length rounded up to `TGSM_ALIGNMENT` (16 bytes), overflow-checked.
     pub shared_aligned_bytes: u64
@@ -92,6 +96,12 @@ pub struct MemoryLayout {
     pub has_device_fence: bool
     /// Optional mesh-shader `GetMeshPayload` (170) `(ssa_id, words)` read-only payload.
     pub payload: Option<(u64, u32)> = .None
+    /// Allocations storing native 2-byte `half` elements (`words` = element count).
+    pub half_allocs: Set<u64> = Set.new()
+    /// `(base, word)` TGSM cells initialized to `0u` at kernel entry for proven conditional-append publication.
+    pub entry_words: Set<(u64, u32)> = Set.new()
+    /// Plain shared allocations promoted to `atomic_uint` for multi-phase publication.
+    pub serialized: Set<u64> = Set.new()
 }
 
 /// Construct an empty `MemoryLayout`.
@@ -114,6 +124,9 @@ pub fn MemoryLayout.empty() -> MemoryLayout {
         group_sync: false
         has_device_fence: false
         payload: .None
+        half_allocs: Set.new()
+        entry_words: Set.new()
+        serialized: Set.new()
     }
 }
 
@@ -234,7 +247,7 @@ pub fn compute_memory_layout_with_inputs(
     }
     gkeys.sort()
 
-    let shared_ids: Vec<(u64, u32, u64)> = []
+    let shared_ids: Vec<(u64, u32, u64, bool)> = []
     let shared_cursor: u64 = 0u64
     for base in gkeys {
         let .Some(g) = shader.globals.get_view(base) else { continue }
@@ -249,19 +262,24 @@ pub fn compute_memory_layout_with_inputs(
         let ty = try { shader.ty(base)? } catch { e => fail BindError.from_parse(e) }
         let space = storage_ptr_info(ty)?.0
         let words64 = g.words.to_u64()
+        let unit64: u64 = if g.is_half { 2u64 } else { 4u64 }
         let bytes64 = try {
-            port_bytes.checked_mul_u64(words64, 4u64)?
+            port_bytes.checked_mul_u64(words64, unit64)?
         } catch {
             _ => fail .Invalid("global %$base byte size overflow")
         }
+        if g.is_half {
+            let _ = l.half_allocs.insert(base)
+        }
         if space == dxil_parse.ADDR_SPACE_SHARED && g.initial.is_none() {
+            let word_equiv = if g.is_half { (words64 + 1u64) / 2u64 } else { words64 }
             l.shared_words = try {
-                port_bytes.checked_add_u64(l.shared_words, words64)?
+                port_bytes.checked_add_u64(l.shared_words, word_equiv)?
             } catch {
                 _ => fail .Invalid("threadgroup storage word count overflow")
             }
             let aligned_off = try {
-                port_bytes.align_up_u64(shared_cursor, 4u64)?
+                port_bytes.align_up_u64(shared_cursor, unit64)?
             } catch {
                 _ => fail .Invalid("threadgroup storage offset overflow")
             }
@@ -270,10 +288,11 @@ pub fn compute_memory_layout_with_inputs(
             } catch {
                 _ => fail .Invalid("threadgroup storage size overflow")
             }
-            shared_ids.push((base, g.words, aligned_off))
+            shared_ids.push((base, g.words, aligned_off, g.is_half))
         } else if space == dxil_parse.ADDR_SPACE_PRIVATE && g.initial is .Some(init_words) && init_words.len() == words64 {
+            let word_equiv = if g.is_half { (words64 + 1u64) / 2u64 } else { words64 }
             l.constant_words = try {
-                port_bytes.checked_add_u64(l.constant_words, words64)?
+                port_bytes.checked_add_u64(l.constant_words, word_equiv)?
             } catch {
                 _ => fail .Invalid("constant table word count overflow")
             }
@@ -282,7 +301,7 @@ pub fn compute_memory_layout_with_inputs(
             } catch {
                 _ => fail .Invalid("constant table byte size overflow")
             }
-            l.constants.push(ConstantTableEntry { id: base, words: g.words, bytes: bytes64 })
+            l.constants.push(ConstantTableEntry { id: base, words: g.words, bytes: bytes64, is_half: g.is_half })
         } else {
             fail .Invalid("global %$base initializer or storage class")
         }
@@ -317,7 +336,8 @@ pub fn compute_memory_layout_with_inputs(
                 fail .Invalid("bad constant address %$id")
             }
             let base_ty = try { shader.ty(base)? } catch { e => fail BindError.from_parse(e) }
-            if storage_ptr_info(v.ty)?.0 != storage_ptr_info(base_ty)?.0 || (bytes % 4u32) != 0u32 {
+            let unit: u32 = if l.half_allocs.contains(base) { 2u32 } else { 4u32 }
+            if storage_ptr_info(v.ty)?.0 != storage_ptr_info(base_ty)?.0 || (bytes % unit) != 0u32 {
                 fail .Invalid("bad constant address %$id")
             }
             l.origins.insert(id, base)
@@ -348,6 +368,9 @@ pub fn compute_memory_layout_with_inputs(
                     }
                     l.local_words.insert(id, words)
                     l.origins.insert(id, id)
+                    if shader.half_allocas.contains(id) {
+                        let _ = l.half_allocs.insert(id)
+                    }
                 }
                 .Memory(.Offset { .. }) | .Memory(.Bitcast) => {
                     if inst.args.is_empty() {
@@ -405,8 +428,9 @@ pub fn compute_memory_layout_with_inputs(
     let priv_cursor: u64 = 0u64
     for id in lkeys {
         let .Some(words) = l.local_words.get_cloned(id) else { continue }
-        let bytes = words.to_u64() * 4u64
-        l.locals.push(PrivateAlloca { id, words, bytes, offset_bytes: priv_cursor })
+        let is_half = l.half_allocs.contains(id)
+        let bytes = words.to_u64() * (if is_half { 2u64 } else { 4u64 })
+        l.locals.push(PrivateAlloca { id, words, bytes, offset_bytes: priv_cursor, is_half })
         priv_cursor = try {
             port_bytes.checked_add_u64(priv_cursor, bytes)?
         } catch {
@@ -448,8 +472,25 @@ pub fn compute_memory_layout_with_inputs(
                         .at(inst.loc.to_string())
                 }
             }
+            if inst.op is .Memory(.Offset { bytes, strides }) && !inst.args.is_empty() {
+                if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    let unit: u32 = if l.half_allocs.contains(base) { 2u32 } else { 4u32 }
+                    if (bytes % unit) != 0u32 {
+                        fail BindError.Invalid("unaligned storage offset").at(inst.loc.to_string())
+                    }
+                    for st in strides {
+                        if (st % unit) != 0u32 {
+                            fail BindError.Invalid("unaligned storage stride").at(inst.loc.to_string())
+                        }
+                    }
+                }
+            }
             if inst.op is .Memory(.Atomic(_)) && !inst.args.is_empty() {
                 if l.origins.get_cloned(inst.args[0]) is .Some(base) {
+                    if l.half_allocs.contains(base) {
+                        fail BindError.Unsupported("atomic operation on 16-bit half storage")
+                            .at(inst.loc.to_string())
+                    }
                     if l.payload is .Some((pid, _)) && base == pid {
                         fail BindError.Invalid("atomic through read-only mesh payload %$base")
                             .at(inst.loc.to_string())
@@ -483,13 +524,16 @@ pub fn compute_memory_layout_with_inputs(
         let base = entry.0
         let words = entry.1
         let off = entry.2
+        let is_half = entry.3
+        let unit: u32 = if is_half { 2u32 } else { 4u32 }
         l.shared.push(SharedAllocation {
             id: base
             words
-            bytes: words.to_u64() * 4u64
+            bytes: words.to_u64() * unit.to_u64()
             offset_bytes: off
-            align_bytes: 4u32
+            align_bytes: unit
             atomic: l.atomics.contains(base)
+            is_half
         })
     }
     l
@@ -828,8 +872,9 @@ pub fn check_precision_profile(
     sfi0_opt: Option<u64>,
     flags: u64,
 ) fails { BindError } {
-    if (flags & SHADER_FLAG_LOW_PRECISION) != 0u64 && (flags & SHADER_FLAG_NATIVE_16BIT) != 0u64 {
-        fail .Unsupported("native 16-bit operations require exact narrow types")
+    let is_native = (flags & SHADER_FLAG_NATIVE_16BIT) != 0u64
+    if shader.native_16bit && !is_native {
+        fail .Unsupported("native 16-bit layout requires NativeLowPrecision shader flag")
     }
     let used: u64 = 0u64
     for b in shader.blocks {
@@ -837,18 +882,28 @@ pub fn check_precision_profile(
             if inst.result is .Some(rid) {
                 let t = try { shader.ty(rid)? } catch { e => fail BindError.from_parse(e) }
                 if t == dxil_parse.DOUBLE { used |= SHADER_FLAG_DOUBLES }
-                else if t == dxil_parse.MIN_FLOAT { used |= SHADER_FLAG_LOW_PRECISION }
+                else if t == dxil_parse.MIN_FLOAT || t == dxil_parse.USHORT { used |= SHADER_FLAG_LOW_PRECISION }
             }
             for aid in inst.args {
                 let t = try { shader.ty(aid)? } catch { e => fail BindError.from_parse(e) }
                 if t == dxil_parse.DOUBLE { used |= SHADER_FLAG_DOUBLES }
-                else if t == dxil_parse.MIN_FLOAT { used |= SHADER_FLAG_LOW_PRECISION }
+                else if t == dxil_parse.MIN_FLOAT || t == dxil_parse.USHORT { used |= SHADER_FLAG_LOW_PRECISION }
             }
         }
     }
+    if sfi0_opt is .Some(sfi0) {
+        if is_native && (sfi0 & FEATURE_MIN_PRECISION) != 0u64 {
+            fail .Invalid("NativeLowPrecision shader sets legacy MinimumPrecision SFI0 bit")
+        }
+        if !is_native && (sfi0 & FEATURE_NATIVE_16BIT) != 0u64 {
+            fail .Invalid("legacy shader sets Native16BitOps SFI0 bit")
+        }
+    }
+    let low_feat = if is_native { FEATURE_NATIVE_16BIT } else { FEATURE_MIN_PRECISION }
+    let low_name = if is_native { "Native16BitOps" } else { "MinimumPrecision" }
     let pairs: [(u64, u64, str); 2] = [
         (SHADER_FLAG_DOUBLES, FEATURE_DOUBLES, "Doubles")
-        (SHADER_FLAG_LOW_PRECISION, FEATURE_MIN_PRECISION, "MinimumPrecision")
+        (SHADER_FLAG_LOW_PRECISION, low_feat, low_name)
     ]
     for p in pairs {
         let declared = (flags & p.0) != 0u64

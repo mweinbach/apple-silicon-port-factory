@@ -1392,3 +1392,38 @@ test "convergence allows nonsync fence and rejects infinite loop barrier" {
     let (p2, rs2, cfg2) = plan_strict(inf)?
     assert (try optimize_default(inf, p2, rs2, cfg2)) is .Err(.Unsupported(_))
 }
+
+test "check_private_initialized tracks 2-byte stride for native half allocas" {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    sh.native_16bit = true
+    sh.shader_flags = 1u64 << 23
+    let ptr_ty = dxil_parse.Ty.Pointer { space: 0u32, scalar: .Some(.MinFloat) }
+    let slot = add_res(mut sh, ptr_ty)
+    let _ = sh.half_allocas.insert(slot)
+    let p1 = add_res(mut sh, ptr_ty)
+    let h0 = add_val(mut sh, dxil_parse.MIN_FLOAT, .Zero)
+    let ld = add_res(mut sh, dxil_parse.MIN_FLOAT)
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(0u64, 0u64, .Some(slot), .Memory(.Alloca { words: 2u32 }), [])
+            mk_inst(0u64, 1u64, .None, .Memory(.Store), [slot, h0])
+            mk_inst(0u64, 2u64, .Some(p1), .Memory(.Offset { bytes: 2u32, strides: [] }), [slot])
+            mk_inst(0u64, 3u64, .None, .Memory(.Store), [p1, h0])
+            mk_inst(0u64, 4u64, .Some(ld), .Memory(.Load), [p1])
+        ]
+        exit: .Return
+    })
+    let (plan_full, _, _) = plan_strict(sh)?
+    assert (try check_private_initialized(sh, plan_full, [slot])).is_ok()
+
+    // Removing the second element store (offset 2) leaves element 1 uninitialized -> rejected.
+    let partial = sh.clone()
+    partial.blocks[0].code = [
+        mk_inst(0u64, 0u64, .Some(slot), .Memory(.Alloca { words: 2u32 }), [])
+        mk_inst(0u64, 1u64, .None, .Memory(.Store), [slot, h0])
+        mk_inst(0u64, 2u64, .Some(p1), .Memory(.Offset { bytes: 2u32, strides: [] }), [slot])
+        mk_inst(0u64, 3u64, .Some(ld), .Memory(.Load), [p1])
+    ]
+    let (plan_part, _, _) = plan_strict(partial)?
+    assert (try check_private_initialized(partial, plan_part, [slot])) is .Err(.Unsupported(_))
+}

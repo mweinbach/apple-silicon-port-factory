@@ -1,0 +1,254 @@
+namespace dxil_emit
+
+// Wave/quad intrinsic lowering dispatch via `dxil_wave`.
+
+priv fn shader_uses_wave(shader: dxil_parse.Shader) -> bool {
+    for b in shader.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode, callee: _ } && dxil_wave.is_wave_opcode(opcode) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn wave_scalar_for(
+    shader: dxil_parse.Shader,
+    id: u64,
+    signed_int: bool,
+    native_half: bool,
+) -> dxil_wave.ScalarType fails { EmitError } {
+    let .Scalar(sc) = shader_ty(shader, id)? else {
+        fail .Invalid("wave operand %$id must be a scalar")
+    }
+    try {
+        dxil_wave.ScalarType.from_dxil(
+            sc,
+            dxil_wave.ScalarDecodeOpts { signed_int, native_half },
+        )?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+}
+
+priv fn emit_wave_op(
+    mut out: std.bytes.Bytes,
+    shader: dxil_parse.Shader,
+    stage: shader_types.ShaderStage,
+    inst: dxil_parse.Inst,
+    op: u32,
+    mut st: EmitState,
+) fails { EmitError } {
+    if !dxil_wave.is_lowered_wave_opcode(op) {
+        fail .Unsupported("excluded feature: wave opcode $op")
+    }
+    let .Some(id) = inst.result else {
+        fail .Invalid("wave intrinsic opcode $op missing SSA result")
+    }
+    let a = inst.args
+    let nh = st.native_half
+    let wop: dxil_wave.WaveOp = match op {
+        110 => {
+            if !a.is_empty() { fail .Invalid("waveIsFirstLane expects 0 operands") }
+            .IsFirstLane
+        }
+        111 => {
+            if !a.is_empty() { fail .Invalid("waveGetLaneIndex expects 0 operands") }
+            .GetLaneIndex
+        }
+        112 => {
+            if !a.is_empty() { fail .Invalid("waveGetLaneCount expects 0 operands") }
+            .GetLaneCount
+        }
+        113 => {
+            if a.len() != 1u64 { fail .Invalid("waveAnyTrue expects 1 operand") }
+            .AnyTrue { cond: value_for(shader, a[0], false)? }
+        }
+        114 => {
+            if a.len() != 1u64 { fail .Invalid("waveAllTrue expects 1 operand") }
+            .AllTrue { cond: value_for(shader, a[0], false)? }
+        }
+        115 => {
+            if a.len() != 1u64 { fail .Invalid("waveActiveAllEqual expects 1 operand") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .ActiveAllEqual { value: value_for(shader, a[0], nh)?, ty: wty }
+        }
+        116 => {
+            if a.len() != 1u64 { fail .Invalid("waveActiveBallot expects 1 operand") }
+            .ActiveBallot { cond: value_for(shader, a[0], false)? }
+        }
+        117 => {
+            if a.len() != 2u64 { fail .Invalid("waveReadLaneAt expects 2 operands") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .ReadLaneAt {
+                value: value_for(shader, a[0], nh)?
+                lane: value_for(shader, a[1], false)?
+                ty: wty
+            }
+        }
+        118 => {
+            if a.len() != 1u64 { fail .Invalid("waveReadLaneFirst expects 1 operand") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .ReadLaneFirst { value: value_for(shader, a[0], nh)?, ty: wty }
+        }
+        119 => {
+            if a.len() != 3u64 { fail .Invalid("waveActiveOp expects 3 operands") }
+            let kind_code = shader_uint(shader, a[1])?
+            let sign_code = shader_uint(shader, a[2])?
+            let rop = try {
+                dxil_wave.WaveReduceOp.from_dxil(kind_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let sign = try {
+                dxil_wave.WaveSignedness.from_dxil(sign_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], sign == .Signed, nh)?
+            .ActiveOp { value: value_for(shader, a[0], nh)?, ty: wty, op: rop, sign }
+        }
+        120 => {
+            if a.len() != 2u64 { fail .Invalid("waveActiveBit expects 2 operands") }
+            let bit_code = shader_uint(shader, a[1])?
+            let bop = try {
+                dxil_wave.WaveBitOp.from_dxil(bit_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], false, false)?
+            .ActiveBit { value: value_for(shader, a[0], false)?, ty: wty, op: bop }
+        }
+        121 => {
+            if a.len() != 3u64 { fail .Invalid("wavePrefixOp expects 3 operands") }
+            let kind_code = shader_uint(shader, a[1])?
+            let sign_code = shader_uint(shader, a[2])?
+            let pop = try {
+                dxil_wave.WavePrefixKind.from_dxil(kind_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let sign = try {
+                dxil_wave.WaveSignedness.from_dxil(sign_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], sign == .Signed, nh)?
+            .PrefixOp { value: value_for(shader, a[0], nh)?, ty: wty, op: pop, sign }
+        }
+        122 => {
+            if a.len() != 2u64 { fail .Invalid("quadReadLaneAt expects 2 operands") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            let lane_const: Option<u32> = match shader_value(shader, a[1])?.data {
+                .Zero => .Some(0u32)
+                .Bits(x) if x <= std.u32.MAX.to_u64() => .Some(x.to_u32())
+                _ => .None
+            }
+            .QuadReadLaneAt {
+                value: value_for(shader, a[0], nh)?
+                lane: value_for(shader, a[1], false)?
+                lane_const
+                ty: wty
+            }
+        }
+        123 => {
+            if a.len() != 2u64 { fail .Invalid("quadOp expects 2 operands") }
+            let dir_code = shader_uint(shader, a[1])?
+            let dir = try {
+                dxil_wave.QuadDir.from_dxil(dir_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .QuadOp { value: value_for(shader, a[0], nh)?, ty: wty, dir }
+        }
+        135 => {
+            if a.len() != 1u64 { fail .Invalid("waveAllBitCount expects 1 operand") }
+            .AllBitCount { cond: value_for(shader, a[0], false)? }
+        }
+        136 => {
+            if a.len() != 1u64 { fail .Invalid("wavePrefixBitCount expects 1 operand") }
+            .PrefixBitCount { cond: value_for(shader, a[0], false)? }
+        }
+        165 => {
+            if a.len() != 1u64 { fail .Invalid("waveMatch expects 1 operand") }
+            let wty = wave_scalar_for(shader, a[0], false, nh)?
+            .Match { value: value_for(shader, a[0], nh)?, ty: wty }
+        }
+        166 => {
+            if a.len() != 7u64 { fail .Invalid("waveMultiPrefixOp expects 7 operands") }
+            let kind_code = shader_uint(shader, a[5])?
+            let sign_code = shader_uint(shader, a[6])?
+            let mpop = try {
+                dxil_wave.WaveMultiPrefixKind.from_dxil(kind_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let sign = try {
+                dxil_wave.WaveSignedness.from_dxil(sign_code)?
+            } catch {
+                e => fail emit_err_from_wave(e)
+            }
+            let wty = wave_scalar_for(shader, a[0], sign == .Signed, nh)?
+            .MultiPrefixOp {
+                value: value_for(shader, a[0], nh)?
+                mask_lo: value_for(shader, a[1], false)?
+                mask_hi: value_for(shader, a[2], false)?
+                ty: wty
+                op: mpop
+                sign
+            }
+        }
+        167 => {
+            if a.len() != 5u64 { fail .Invalid("waveMultiPrefixBitCount expects 5 operands") }
+            .MultiPrefixBitCount {
+                cond: value_for(shader, a[0], false)?
+                mask_lo: value_for(shader, a[1], false)?
+                mask_hi: value_for(shader, a[2], false)?
+            }
+        }
+        221 => {
+            if !a.is_empty() { fail .Invalid("isHelperLane expects 0 operands") }
+            .IsHelperLane
+        }
+        222 => {
+            if a.len() != 2u64 { fail .Invalid("quadVote expects 2 operands") }
+            let kind_code = shader_uint(shader, a[1])?
+            if kind_code > 1u32 {
+                fail .Invalid("quadVote kind $kind_code outside 0..=1")
+            }
+            .QuadVote { cond: value_for(shader, a[0], false)?, all: kind_code == 1u32 }
+        }
+        _ => fail .Unsupported("excluded feature: wave opcode $op")
+    }
+    let sm_minor: u8 = match shader.wave.profile {
+        .Some(prof) => prof.minor
+        .None => 8u8
+    }
+    let wcfg = dxil_wave.WaveConfig.for_shader(stage, shader.threads, sm_minor)
+    let lw = try {
+        dxil_wave.lower_wave_op(wcfg, wop, mut st.wave_flags)?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+    // `dxil_emit` stores typeless 32-bit integers in `uint` SSA locals; bitcast
+    // signed `int` wave results back to `uint` before assigning.
+    let adjusted = if lw.result_type == .Scalar(.I32) {
+        dxil_wave.LoweredWave {
+            opcode: lw.opcode
+            expr: "as_type<uint>(${lw.expr})"
+            result_type: .Scalar(.U32)
+            flags: lw.flags
+            needs_helper_guard: lw.needs_helper_guard
+        }
+    } else {
+        move lw
+    }
+    let stmt = try {
+        dxil_wave.format_wave_assign("v$id", adjusted)?
+    } catch {
+        e => fail emit_err_from_wave(e)
+    }
+    out.push_str("  $stmt\n")
+}

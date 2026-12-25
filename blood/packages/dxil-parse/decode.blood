@@ -39,6 +39,7 @@ pub enum ModuleKind {
 pub struct Import {
     pub library: bool
     pub minimum: bool
+    pub native_layout: bool = false
     pub definitions: Vec<u64>
     pub types: Vec<LlvmType>
     pub shapes: Vec<Ty>
@@ -47,12 +48,14 @@ pub struct Import {
     pub ir: Shader
 }
 
-priv fn decode_types(module: StreamBlock, compute: bool) -> Vec<LlvmType> fails { DxilParseError } {
+priv fn decode_types(module: StreamBlock, compute: bool) -> (Vec<LlvmType>, bool) fails { DxilParseError } {
     let tb_idx = module.one_index(llvm_bitcode.TYPE_BLOCK_NEW)?
     let recs = module.children[tb_idx].block.records
     let out: Vec<LlvmType> = []
     let pending_name: Option<str> = .None
     let expected_count: Option<u64> = .None
+    let legacy_opt: Option<bool> = .None
+    let has_native_16 = false
     for r in recs {
         let code = r.code
         let len = r.data.len()
@@ -70,14 +73,38 @@ priv fn decode_types(module: StreamBlock, compute: bool) -> Vec<LlvmType> fails 
             .Plain(FLOAT)
         } else if code == 4u64 && len == 0 && compute {
             .Plain(DOUBLE)
-        } else if code == 10u64 && len == 0 && compute && storage_legacy_layout(module)? {
-            // The same LLVM half record denotes an exact 2-byte type under the
-            // native layout; leave it as `Other` (unsupported) in that case.
+        } else if code == 10u64 && len == 0 && compute {
+            let legacy = match legacy_opt {
+                .Some(b) => b
+                .None => {
+                    let b = storage_legacy_layout(module)?
+                    legacy_opt = .Some(b)
+                    b
+                }
+            }
+            if !legacy {
+                has_native_16 = true
+            }
             .Plain(MIN_FLOAT)
         } else if code == 7u64 && len == 1 && r.data[0] == 1u64 {
             .Plain(BOOL)
         } else if code == 7u64 && len == 1 && r.data[0] == 8u64 {
             .Plain(BYTE)
+        } else if code == 7u64 && len == 1 && r.data[0] == 16u64 && compute {
+            let legacy = match legacy_opt {
+                .Some(b) => b
+                .None => {
+                    let b = storage_legacy_layout(module)?
+                    legacy_opt = .Some(b)
+                    b
+                }
+            }
+            if !legacy {
+                has_native_16 = true
+                .Plain(USHORT)
+            } else {
+                .Other
+            }
         } else if code == 7u64 && len == 1 && r.data[0] == 32u64 {
             .Plain(UINT)
         } else if code == 7u64 && len == 1 && r.data[0] == 64u64 {
@@ -120,7 +147,7 @@ priv fn decode_types(module: StreamBlock, compute: bool) -> Vec<LlvmType> fails 
     if expected_count != .Some(out.len()) || pending_name.is_some() {
         fail .Invalid("type table size mismatch")
     }
-    out
+    (out, has_native_16)
 }
 
 priv fn plain_shape(types: [LlvmType], i: u64) -> Ty {
@@ -202,6 +229,15 @@ priv fn decode_shape(types: [LlvmType], id: u64) -> Ty fails { DxilParseError } 
             {
                 return .Resource(.F32)
             }
+            if name == "dx.types.ResRet.f16" && n == 5
+                && plain_shape(types, fields[0]) == MIN_FLOAT
+                && plain_shape(types, fields[1]) == MIN_FLOAT
+                && plain_shape(types, fields[2]) == MIN_FLOAT
+                && plain_shape(types, fields[3]) == MIN_FLOAT
+                && plain_shape(types, fields[4]) == UINT
+            {
+                return .Resource(.MinFloat)
+            }
             if name == "dx.types.CBufRet.i32" && n == 4
                 && plain_shape(types, fields[0]) == UINT
                 && plain_shape(types, fields[1]) == UINT
@@ -217,6 +253,14 @@ priv fn decode_shape(types: [LlvmType], id: u64) -> Ty fails { DxilParseError } 
                 && plain_shape(types, fields[3]) == FLOAT
             {
                 return .CBuffer(.F32)
+            }
+            if name == "dx.types.CBufRet.f16" && n == 4
+                && plain_shape(types, fields[0]) == MIN_FLOAT
+                && plain_shape(types, fields[1]) == MIN_FLOAT
+                && plain_shape(types, fields[2]) == MIN_FLOAT
+                && plain_shape(types, fields[3]) == MIN_FLOAT
+            {
+                return .CBuffer(.MinFloat)
             }
             if name == "dx.types.Dimensions" && n == 4
                 && plain_shape(types, fields[0]) == UINT
@@ -422,8 +466,10 @@ pub fn Import.open(module: StreamBlock, kind: ModuleKind) -> Import fails { Dxil
             }
         }
     }
-    let tys = decode_types(module, kind == .Compute)?
+    let (tys, has_native_16) = decode_types(module, kind == .Compute)?
     let reader = Import.with_types(move tys, kind == .Library)?
+    reader.native_layout = has_native_16
+    reader.ir.native_16bit = has_native_16
     import_functions(mut reader, module)?
     for child in module.children {
         if child.id == llvm_bitcode.CONSTANTS_BLOCK {
@@ -468,6 +514,8 @@ pub fn Import.constants(mut r: Import, block: StreamBlock) fails { DxilParseErro
                 .Bits(s & 1u64)
             } else if t == BYTE {
                 .Bits(s & 255u64)
+            } else if t == USHORT {
+                .Bits(s & 0xFFFFu64)
             } else if t == UINT {
                 .Bits(s & 0xFFFF_FFFFu64)
             } else if t == ULONG || t == .Other {
@@ -672,6 +720,7 @@ pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> In
     let args: Vec<u64> = []
     let code = rec.code
     let result_ty: u64 = 0u64
+    let is_half_alloca = false
     let op: Op = if code == 2u64 || code == 9u64 || code == 28u64 {
         let (a, t) = op_pair(words, r.value_types, mut r.expected, mut c)?
         let b = op_typed(words, r.value_types, mut r.expected, mut c, t)?
@@ -699,7 +748,7 @@ pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> In
         let cast_code = op_u32(words, mut c)?
         result_ty = dest
         if cast_code == 11u32 && src < r.types.len() && r.types[src] is .Pointer(_, _) {
-            storage_check_cast(r.types, r.minimum, src, dest)?
+            storage_check_cast_for(r.types, r.minimum, r.native_layout, src, dest)?
             .Memory(.Bitcast)
         } else {
             .Cast(cast_code)
@@ -707,7 +756,7 @@ pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> In
     } else if code == 4u64 || code == 19u64 || code == 20u64 || code == 24u64
         || code == 30u64 || code == 38u64 || code == 43u64 || code == 44u64 || code == 46u64
     {
-        let (ty, sop) = storage_instruction(
+        let (ty, sop, half_alloc) = storage_instruction_for(
             r.types,
             r.ir,
             r.value_types,
@@ -716,8 +765,10 @@ pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> In
             words,
             mut c,
             mut args,
+            r.native_layout,
         )?
         result_ty = ty
+        is_half_alloca = half_alloc
         move sop
     } else if code == 5u64 || code == 29u64 {
         let (yes, t) = op_pair(words, r.value_types, mut r.expected, mut c)?
@@ -849,7 +900,11 @@ pub fn Import.instruction(mut r: Import, rec: StreamRecord, loc: Location) -> In
     let result: Option<u64> = if r.shape(result_ty)? == .Void {
         .None
     } else {
-        .Some(r.push(result_ty, .Result)?)
+        let rid = r.push(result_ty, .Result)?
+        if is_half_alloca {
+            let _ = r.ir.half_allocas.insert(rid)
+        }
+        .Some(rid)
     }
     Inst { loc, result, op, args }
 }

@@ -503,9 +503,21 @@ priv fn replan_shader(
         .Err(e) => fail OptError.from_bind(e)
     }
     next.config.function_constants = cfg.function_constants
-    // Retain any atomic storage bases proven on `prev_plan`.
+    // Retain any atomic/serialized storage bases and entry-word initializations proven on `prev_plan`.
     for base in prev_plan.memory.atomics.items_view() {
         let _ = next.memory.atomics.insert(base)
+    }
+    for base in prev_plan.memory.serialized.items_view() {
+        let _ = next.memory.serialized.insert(base)
+        let _ = next.memory.atomics.insert(base)
+    }
+    for ew in prev_plan.memory.entry_words.items_view() {
+        let _ = next.memory.entry_words.insert(ew)
+    }
+    for i in 0u64..next.memory.shared.len() {
+        if next.memory.atomics.contains(next.memory.shared[i].id) {
+            next.memory.shared[i].atomic = true
+        }
     }
     // Preserve exact linked fragment output flags (e.g. `unspecified_alpha` from
     // `blend_alpha_only`) and recompute `possibly_unwritten` on the new IR.
@@ -619,7 +631,7 @@ priv fn verify_after_pass(
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     match (try check_convergence_impl(shader, next_plan)) {
-        .Ok(cr) => apply_convergence(mut hints, move cr)
+        .Ok(cr) => apply_convergence(mut hints, mut next_plan, move cr)
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
     next_plan
@@ -664,7 +676,7 @@ pub fn optimize_shader(
     let scratch_hints = dxil_bind.OptHints.empty()
     let scratch_stats = OptStats.zero()
     run_select_lanes(cur_shader, cur_plan, false, mut scratch_hints, mut scratch_stats)?
-    apply_convergence(mut hints, check_convergence_impl(cur_shader, cur_plan)?)
+    apply_convergence(mut hints, mut cur_plan, check_convergence_impl(cur_shader, cur_plan)?)
 
     // 4. Bounded 4-round fixed-point rewrite loop (skipped if disabled).
     let run_opt = !cur_shader.disable_optimizations
@@ -842,7 +854,7 @@ pub fn analyze_hints(
             hints.record_refinement(c.choice.clone())
         }
     }
-    apply_convergence(mut hints, check_convergence_impl(shader, plan)?)
+    apply_convergence_to_hints(mut hints, check_convergence_impl(shader, plan)?)
     let run_opt = !shader.disable_optimizations
     if run_opt && passes.dead_values {
         let live = compute_liveness(shader)

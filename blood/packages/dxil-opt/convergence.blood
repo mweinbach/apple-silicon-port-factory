@@ -893,13 +893,47 @@ priv struct ConvergenceResult {
     pub masked_rendezvous: Option<(u64, u64)>
     pub fragment_gradients: Map<u64, dxil_bind.FragmentGradientSite>
     pub varying_blocks: Set<u64>
+    pub serialized_shared: Set<u64>
+    pub entry_words: Set<(u64, u32)>
 }
 
-priv fn apply_convergence(mut hints: dxil_bind.OptHints, move cr: ConvergenceResult) {
-    let ConvergenceResult { masked_rendezvous, fragment_gradients, varying_blocks } = cr
+priv fn apply_convergence_to_hints(mut hints: dxil_bind.OptHints, move cr: ConvergenceResult) {
+    let ConvergenceResult {
+        masked_rendezvous
+        fragment_gradients
+        varying_blocks
+        serialized_shared
+        entry_words
+    } = cr
     hints.masked_rendezvous = masked_rendezvous
     hints.fragment_gradients = move fragment_gradients
     hints.varying_blocks = move varying_blocks
+    for b in serialized_shared.items_view() {
+        let _ = hints.serialized_shared.insert(b)
+    }
+    for ew in entry_words.items_view() {
+        let _ = hints.entry_words.insert(ew)
+    }
+}
+
+priv fn apply_convergence(
+    mut hints: dxil_bind.OptHints,
+    mut plan: dxil_bind.BindingPlan,
+    move cr: ConvergenceResult,
+) {
+    for b in cr.serialized_shared.items_view() {
+        let _ = plan.memory.serialized.insert(b)
+        let _ = plan.memory.atomics.insert(b)
+    }
+    for ew in cr.entry_words.items_view() {
+        let _ = plan.memory.entry_words.insert(ew)
+    }
+    for i in 0u64..plan.memory.shared.len() {
+        if plan.memory.atomics.contains(plan.memory.shared[i].id) {
+            plan.memory.shared[i].atomic = true
+        }
+    }
+    apply_convergence_to_hints(mut hints, move cr)
 }
 
 /// Verify compute barrier convergence and record fragment implicit-derivative
@@ -913,6 +947,8 @@ priv fn check_convergence_impl(
             masked_rendezvous: .None
             fragment_gradients: Map.new()
             varying_blocks: Set.new()
+            serialized_shared: Set.new()
+            entry_words: Set.new()
         }
     }
     let sync: Vec<(u64, dxil_parse.Location)> = []
@@ -946,6 +982,7 @@ priv fn check_convergence_impl(
                         if ir.globals.get_view(base) is .Some(g)
                             && g.initial.is_none()
                             && g.words == 1u32
+                            && !g.is_half
                         {
                             if inst.result is .Some(rid) {
                                 let key = (b, fence, base)
@@ -965,9 +1002,19 @@ priv fn check_convergence_impl(
     }
 
     let split: Option<(u64, u64)> = .None
+    let serialized_shared: Set<u64> = Set.new()
+    let entry_words: Set<(u64, u32)> = Set.new()
     if !sync.is_empty() {
         let published = collect_published_loads(ir, plan, candidates)?
-        split = check_group_barriers(ir, plan, published, sync)?
+        split = match (try check_group_barriers(ir, plan, published, sync)) {
+            .Ok(m) => m
+            .Err(e) => {
+                if !extend_publication(ir, plan, mut published, mut serialized_shared, mut entry_words)? {
+                    fail e
+                }
+                check_group_barriers(ir, plan, published, sync)?
+            }
+        }
     }
 
     let fragment_gradients: Map<u64, dxil_bind.FragmentGradientSite> = Map.new()
@@ -1056,6 +1103,8 @@ priv fn check_convergence_impl(
         masked_rendezvous: split
         fragment_gradients: move fragment_gradients
         varying_blocks: move varying_blocks
+        serialized_shared: move serialized_shared
+        entry_words: move entry_words
     }
 }
 

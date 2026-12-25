@@ -21,6 +21,10 @@ priv const ARRAYS_FEATURES: u64 = 3u64 << 25
 priv const RASTER_ORDER_SHADER_FLAG: u64 = 1u64 << 18
 priv const RASTER_ORDER_FEATURE: u64 = 1u64 << 12
 priv const RASTER_ORDER_ANNOTATION: u32 = 1u32 << 13
+priv const MSAD_SHADER_FLAG: u64 = 1u64 << 7
+priv const MSAD_FEATURE_FLAG: u64 = 1u64 << 6
+/// Reserved DX12 register space used by AMD AGS vendor shader intrinsics (`space2147420894`).
+priv const AMD_AGS_SHADER_EXT_SPACE: u32 = 0x7FFF_0ADEu32
 
 /// Parsed LLVM metadata tables owned independently of the `StreamBlock`.
 pub struct Metadata {
@@ -311,6 +315,10 @@ priv fn typed_buffer_channel_valid(component: u32) -> bool {
     component == 4u32 || component == 5u32 || component == 9u32 || component == 13u32 || component == 14u32
 }
 
+priv fn texture_channel_valid(component: u32) -> bool {
+    typed_buffer_channel_valid(component) || component == 8u32
+}
+
 priv fn view_kind(
     class: dxbc_core.DescriptorRangeType,
     shape: u32,
@@ -329,7 +337,7 @@ priv fn view_kind(
         }
         12 => fail .Unsupported("structure stride $detail")
         1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
-            if !typed_buffer_channel_valid(detail) {
+            if !texture_channel_valid(detail) {
                 fail .Unsupported("texture component $detail")
             }
             match shape {
@@ -505,14 +513,23 @@ pub fn Metadata.resource(
             _ => fail .Unsupported("resource kind $shape")
         }
     }
+    if props.remove(3u32) is .Some(a64_md) {
+        if m.uint(ir, a64_md)? != 0u32 {
+            fail .Unsupported("64-bit atomic use on typed resource (AtomicInt64OnTypedResource)")
+        }
+    }
     if props.len() > 0 {
         fail .Unsupported("resource properties ${fmt_u32_keys(props)}")
+    }
+    let space = m.uint(ir, space_md)?
+    if class == .Uav && space == AMD_AGS_SHADER_EXT_SPACE {
+        fail .Unsupported("UAV in AMD AGS shader extension space 0x7fff0ade")
     }
     uav_check(class, kind, globally_coherent, counter)?
     Resource {
         class
         id: m.uint(ir, id_md)?
-        space: m.uint(ir, space_md)?
+        space
         register
         upper
         name: m.string(name_md)?
@@ -667,6 +684,7 @@ pub fn Metadata.entry(
             | (1u64 << 15)
             | (1u64 << 23)
             | (1u64 << 33)
+            | MSAD_SHADER_FLAG
             | ARRAYS_SHADER_FLAGS
             | U64_SHADER_FLAG
             | WAVE_SHADER_FLAG
@@ -759,7 +777,7 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
     } else if ir.geometry.is_some() {
         fail .Invalid("geometry state without graphics interface")
     }
-    let known: u64 = 0x808u64 | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
+    let known: u64 = 0x808u64 | MSAD_FEATURE_FLAG | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
     if c.program() is .Some(p) {
         let resource_heap = p.minor >= 6u8 && (c.feature_flags() & (1u64 << 25)) != 0u64
         if p.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {

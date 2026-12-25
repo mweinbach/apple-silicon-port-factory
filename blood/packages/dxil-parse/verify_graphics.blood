@@ -1,0 +1,285 @@
+namespace dxil_parse
+
+// Graphics (VS/PS) and geometry (GS) DXIL intrinsic and output-completeness
+// verification helpers invoked by `verify.blood` and `verify_ops.blood`.
+
+priv fn graphics_handles(op: u32) -> bool {
+    op == 4u32
+        || op == 5u32
+        || op == 60u32
+        || op == 61u32
+        || op == 64u32
+        || (op >= 82u32 && op <= 86u32)
+        || op == 90u32
+        || op == 91u32
+        || op == 256u32
+        || op == 257u32
+}
+
+priv fn graphics_find_field(
+    g: GraphicsInterface,
+    ir: Shader,
+    args: [u64],
+    load: bool,
+) -> (u64, u32) fails { DxilParseError } {
+    if args.len() != 4 {
+        fail .Invalid("expected signature id, row, column and value or vertex axis")
+    }
+    let id = ir.uint(args[0])?
+    if ir.value(args[1])?.data is .Result {
+        fail .Unsupported("dynamic row of signature element $id")
+    }
+    let row = ir.uint(args[1])?
+    let column = ir.uint(args[2])?
+    let fields: [SignatureField] = if load { g.inputs } else { g.outputs }
+    let found: Option<u64> = .None
+    for k in 0u64..fields.len() {
+        if fields[k].id == id && fields[k].row == row {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(n) = found else {
+        fail .Invalid("unknown signature element $id row $row")
+    }
+    let f = fields[n]
+    if column >= f.width {
+        fail .Invalid("column $column outside ${f.name}${f.index}")
+    }
+    if load && f.semantic == .SampleIndex {
+        fail .Invalid("SV_SampleIndex requires dx.op.sampleIndex")
+    }
+    (n, column)
+}
+
+priv fn graphics_verify(
+    ir: Shader,
+    mut plan: VerifyPlan,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let .Some(g) = ir.graphics else {
+        fail .Invalid("missing graphics interface")
+    }
+    let a = inst.args
+    let is_vs_only = op == 256u32 || op == 257u32
+    if op != 4u32 && op != 5u32 && g.vertex != is_vs_only {
+        fail .Unsupported("intrinsic unavailable at this graphics stage")
+    }
+    if op == 4u32 || op == 5u32 {
+        let is_load = op == 4u32
+        let (idx, _) = graphics_find_field(g, ir, a, is_load)?
+        let f = if is_load { g.inputs[idx] } else { g.outputs[idx] }
+        let (fty, suffix) = if f.component == .Float { (FLOAT, "f32") } else { (UINT, "i32") }
+        if is_load {
+            check_signature(ir, name, ty, a, "loadInput.$suffix", fty, [UINT, UINT, BYTE, UINT])?
+            if ir.geometry is .Some(gs) {
+                if f.semantic == .PrimitiveId {
+                    fail .Invalid("SV_PrimitiveID requires dx.op.primitiveID")
+                }
+                ir.defined(a[3])?
+                if !(ir.value(a[3])?.data is .Result) && ir.uint(a[3])? >= geometry_vertices(gs) {
+                    fail .Invalid("geometry vertex axis outside input primitive")
+                }
+            } else if !ir.undef(a[3]) {
+                fail .Invalid("unexpected vertex axis")
+            }
+        } else {
+            check_signature(ir, name, ty, a, "storeOutput.$suffix", .Void, [UINT, UINT, BYTE, fty])?
+            ir.defined(a[3])?
+        }
+    } else if op == 60u32 || op == 61u32 || op == 64u32 {
+        texture_verify(ir, mut plan, inst, op, name, ty)?
+    } else if op == 82u32 {
+        check_signature(ir, name, ty, a, "discard", .Void, [BOOL])?
+        ir.defined(a[0])?
+    } else if op >= 83u32 && op <= 86u32 {
+        check_signature(ir, name, ty, a, "unary.f32", FLOAT, [FLOAT])?
+        ir.defined(a[0])?
+    } else if op == 90u32 {
+        check_signature(ir, name, ty, a, "sampleIndex.i32", UINT, [])?
+        let has_si = for f in g.inputs {
+            if f.semantic == .SampleIndex {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_si {
+            fail .Invalid("sampleIndex without SV_SampleIndex")
+        }
+    } else if op == 91u32 {
+        check_signature(ir, name, ty, a, "coverage.i32", UINT, [])?
+    } else if op == 256u32 {
+        check_signature(ir, name, ty, a, "startVertexLocation.i32", UINT, [])?
+    } else if op == 257u32 {
+        check_signature(ir, name, ty, a, "startInstanceLocation.i32", UINT, [])?
+    } else {
+        fail .Unsupported("graphics intrinsic")
+    }
+}
+
+priv fn graphics_check_complete(
+    g: GraphicsInterface,
+    b: u64,
+    set: [u8],
+    what: str,
+    targets: TargetCompleteness,
+    stream: Option<u32>,
+) fails { DxilParseError } {
+    for k in 0u64..g.outputs.len() {
+        let f = g.outputs[k]
+        if stream is .Some(st) && f.stream != st {
+            continue
+        }
+        if (targets is .Deferred) && !g.vertex && f.semantic == .Target {
+            continue
+        }
+        let required = ((1u32 << f.width) - 1u32).to_u8()
+        let mask = set[k]
+        if (mask & required) != required {
+            fail .Unsupported(
+                "block $b may $what incomplete ${f.name}${f.index} (mask ${fmt_hex(mask.to_u64())}, need ${fmt_hex(required.to_u64())})",
+            )
+        }
+    }
+}
+
+priv fn graphics_check_stage(
+    g: GraphicsInterface,
+    ir: Shader,
+    targets: TargetCompleteness,
+) fails { DxilParseError } {
+    for k in ir.globals.keys_view() {
+        if ir.globals.get_view(k) is .Some(gl) && gl.initial.is_none() {
+            fail .Unsupported("threadgroup storage or barrier in graphics")
+        }
+    }
+    for b in ir.blocks {
+        for inst in b.code {
+            if inst.op is .Dx { opcode: 80, callee: _ } {
+                fail .Unsupported("threadgroup storage or barrier in graphics")
+            }
+        }
+    }
+    if g.outputs.is_empty() {
+        return
+    }
+    if ir.blocks.is_empty() {
+        fail .Invalid("missing entry block")
+    }
+    let incoming: Vec<Option<Vec<u8>>> = Vec.with_capacity(ir.blocks.len())
+    for _ in 0u64..ir.blocks.len() {
+        incoming.push(.None)
+    }
+    let init_set: Vec<u8> = Vec.with_capacity(g.outputs.len())
+    for _ in 0u64..g.outputs.len() {
+        init_set.push(0u8)
+    }
+    incoming[0] = .Some(move init_set)
+    let todo: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+    while head < todo.len() {
+        let b = todo[head]
+        head += 1u64
+        let .Some(cur_set) = incoming[b].clone() else {
+            continue
+        }
+        let killed = for inst in ir.blocks[b].code {
+            if inst.op is .Dx { opcode: 82, callee: _ } {
+                if inst.args.len() != 1 {
+                    fail .Invalid("invalid discard operands")
+                }
+                if (try ir.bits(inst.args[0])) == .Ok(1u64) {
+                    break true
+                }
+            }
+            if inst.op is .Dx { opcode: 5, callee: _ } {
+                let (n, col) = graphics_find_field(g, ir, inst.args, false)?
+                cur_set[n] |= (1u32 << col).to_u8()
+            }
+            if ir.geometry.is_some()
+                && (inst.op is .Dx { opcode: 97, callee: _ } || inst.op is .Dx { opcode: 99, callee: _ })
+            {
+                let st = ir.uint(inst.args[0])?
+                graphics_check_complete(g, b, cur_set, "emit", .Strict, .Some(st))?
+            }
+        } else {
+            false
+        }
+        if killed {
+            continue
+        }
+        if ir.geometry.is_none() && ir.blocks[b].exit is .Return {
+            graphics_check_complete(g, b, cur_set, "return", targets, .None)?
+        }
+        for next in ir.blocks[b].exit.targets() {
+            if next >= incoming.len() {
+                fail .Invalid("missing successor")
+            }
+            if incoming[next] is .Some(prev) {
+                let changed = false
+                let merged = prev.clone()
+                for k in 0u64..merged.len() {
+                    let after = merged[k] & cur_set[k]
+                    if after != merged[k] {
+                        merged[k] = after
+                        changed = true
+                    }
+                }
+                if changed {
+                    incoming[next] = .Some(move merged)
+                    todo.push(next)
+                }
+            } else {
+                incoming[next] = .Some(cur_set.clone())
+                todo.push(next)
+            }
+        }
+    }
+}
+
+priv fn geometry_verify(
+    ir: Shader,
+    inst: Inst,
+    op: u32,
+    name: str,
+    ty: Ty,
+) fails { DxilParseError } {
+    let a = inst.args
+    if op >= 97u32 && op <= 99u32 {
+        let family = if op == 97u32 {
+            "emitStream"
+        } else if op == 98u32 {
+            "cutStream"
+        } else {
+            "emitThenCutStream"
+        }
+        check_signature(ir, name, ty, a, family, .Void, [BYTE])?
+        let stream = ir.uint(a[0])?
+        let mask: u32 = if ir.geometry is .Some(gs) { gs.stream_mask } else { 1u32 }
+        if stream >= 4u32 || (mask & (1u32 << stream)) == 0u32 {
+            fail .Unsupported("geometry output stream $stream")
+        }
+    } else if op == 100u32 {
+        check_signature(ir, name, ty, a, "gsInstanceID.i32", UINT, [])?
+    } else if op == 108u32 {
+        check_signature(ir, name, ty, a, "primitiveID.i32", UINT, [])?
+        let has_pid = false
+        if ir.graphics is .Some(g) {
+            for f in g.inputs {
+                if f.semantic == .PrimitiveId {
+                    has_pid = true
+                    break
+                }
+            }
+        }
+        if !has_pid {
+            fail .Invalid("primitiveID without SV_PrimitiveID input")
+        }
+    } else {
+        fail .Unsupported("geometry opcode $op")
+    }
+}

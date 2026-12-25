@@ -33,16 +33,25 @@ priv fn tex_shape(kind: dxil_parse.ResourceKind) -> TexShape fails { EmitError }
     }
 }
 
-priv fn tex_component(kind: dxil_parse.ResourceKind) -> (bool, str) fails { EmitError } {
+priv fn tex_component_for(kind: dxil_parse.ResourceKind, native_half: bool) -> (bool, str) fails { EmitError } {
     match kind.texture_component() {
         .Some(4) => (true, "int")
         .Some(5) => (true, "uint")
+        .Some(8) => (false, if native_half { "half" } else { "float" })
         .Some(9) | .Some(13) | .Some(14) => (false, "float")
         _ => fail .Invalid("expected texture resource, got ${std.text.show(kind)}")
     }
 }
 
 priv fn tex_descriptor_type(r: dxil_bind.ResourceAccess, read_write: bool) -> str fails { EmitError } {
+    tex_descriptor_type_for(r, read_write, false)?
+}
+
+priv fn tex_descriptor_type_for(
+    r: dxil_bind.ResourceAccess,
+    read_write: bool,
+    native_half: bool,
+) -> str fails { EmitError } {
     let sh = tex_shape(r.kind)?
     if r.comparison {
         if !r.kind.supports_depth() {
@@ -60,7 +69,7 @@ priv fn tex_descriptor_type(r: dxil_bind.ResourceAccess, read_write: bool) -> st
     } else {
         "read"
     }
-    let (_, comp) = tex_component(r.kind)?
+    let (_, comp) = tex_component_for(r.kind, native_half)?
     let coh = if r.globally_coherent { ", memory_coherence_device" } else { "" }
     "PFTexture<${sh.metal}<$comp, access::$access$coh>>"
 }
@@ -487,10 +496,10 @@ priv fn emit_texture_op(
     if sh.ms && op != 66u32 && op != 72u32 {
         fail .Unsupported("opcode $op on multisampled texture ${std.text.show(r.kind)}")
     }
-    let (is_int, elem) = tex_component(r.kind)?
-    let vec_ty = if is_int { "uint4" } else { "float4" }
+    let (is_int, elem) = tex_component_for(r.kind, st.native_half)?
+    let vec_ty = if is_int { "uint4" } else if elem == "half" { "half4" } else { "float4" }
     let read_write = r.needs_texture_read_write_for(plan.access, cfg.is_compat())
-    let slot = table_expr_for(st, r, tex_descriptor_type(r, read_write)?, is_local)?
+    let slot = table_expr_for(st, r, tex_descriptor_type_for(r, read_write, st.native_half)?, is_local)?
     out.push_str("    constant auto& t = $slot;\n")
 
     if inst.result is .Some(id) {
@@ -521,10 +530,10 @@ priv fn emit_texture_op(
     } else if op == 67u32 {
         let empty_off: Vec<i32> = []
         let coords = fmt_texel_coords(sh, shader, a[1..4], empty_off)?
-        let d0 = value_str(shader, a[4])?
-        let d1 = value_str(shader, a[5])?
-        let d2 = value_str(shader, a[6])?
-        let d3 = value_str(shader, a[7])?
+        let d0 = value_for(shader, a[4], st.native_half)?
+        let d1 = value_for(shader, a[5], st.native_half)?
+        let d2 = value_for(shader, a[6], st.native_half)?
+        let d3 = value_for(shader, a[7], st.native_half)?
         out.push_str("      t.tex.write(as_type<${elem}4>($vec_ty($d0, $d1, $d2, $d3)), $coords);\n")
         if read_write && !hints.is_terminal_write(inst.loc) {
             out.push_str("      t.tex.fence();\n")

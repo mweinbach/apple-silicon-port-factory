@@ -91,6 +91,7 @@ priv fn prepare_scalar_allocas(
         if w < 2u32 || w > 4u32
             || hints.omitted_values.contains(id)
             || plan.memory.atomics.contains(id)
+            || plan.memory.half_allocs.contains(id)
             || plan.memory.local_words.get_cloned(id) != .Some(w)
         {
             continue
@@ -173,12 +174,20 @@ priv fn emit_constant_declarations(
         let .Some(data) = g.initial else {
             fail .Invalid("constant global %${entry.id} missing initializer")
         }
-        out.push_str("constant uint pf_mem${entry.id}[] = {")
-        for w in data {
-            out.push_str(fmt_hex_u32_lit(w))
-            out.push_byte(',')
+        if entry.is_half {
+            out.push_str("constant half pf_mem${entry.id}[] = {")
+            for w in data {
+                out.push_str("half(as_type<float>(${fmt_hex_u32_lit(w)})),")
+            }
+            out.push_str("};\n")
+        } else {
+            out.push_str("constant uint pf_mem${entry.id}[] = {")
+            for w in data {
+                out.push_str(fmt_hex_u32_lit(w))
+                out.push_byte(',')
+            }
+            out.push_str("};\n")
         }
-        out.push_str("};\n")
     }
     out.push_str("}\n")
 }
@@ -195,20 +204,49 @@ priv fn emit_local_declarations(
         out.push_str("  using pf_lut_$const_scope::pf_mem${entry.id};\n")
     }
     for sh_alloc in plan.memory.shared {
-        let word_ty = if sh_alloc.atomic { "atomic_uint" } else { "uint" }
+        let is_at = sh_alloc.atomic || plan.memory.is_atomic(sh_alloc.id) || hints.serialized_shared.contains(sh_alloc.id)
+        let word_ty = if sh_alloc.is_half { "half" } else if is_at { "atomic_uint" } else { "uint" }
         out.push_str("  threadgroup $word_ty pf_mem${sh_alloc.id}[${sh_alloc.words}];\n")
     }
     for loc in plan.memory.locals {
         if hints.omitted_values.contains(loc.id) {
             continue
         }
-        if st.scalar_allocas.get_cloned(loc.id) is .Some(w) {
+        if loc.is_half {
+            out.push_str("  half pf_mem${loc.id}[${loc.words}];\n")
+        } else if st.scalar_allocas.get_cloned(loc.id) is .Some(w) {
             for k in 0u32..w {
                 out.push_str("  uint pf_mem${loc.id}_$k = 0u;\n")
             }
         } else {
             out.push_str("  uint pf_mem${loc.id}[${loc.words}];\n")
         }
+    }
+    let init_set: Set<(u64, u32)> = Set.new()
+    for ew in plan.memory.entry_words.items_view() {
+        let _ = init_set.insert(ew)
+    }
+    for ew in hints.entry_words.items_view() {
+        let _ = init_set.insert(ew)
+    }
+    if !init_set.is_empty() {
+        let init_list: Vec<(u64, u32)> = []
+        for ew in init_set.items_view() {
+            init_list.push(ew)
+        }
+        init_list.sort()
+        out.push_str("  // Chosen representation for unspecified initial append storage.\n")
+        out.push_str("  if (local_index == 0u) {\n")
+        for ew in init_list {
+            let (base, word) = ew
+            let cell = "pf_mem$base[$word]"
+            if plan.memory.is_atomic(base) || hints.serialized_shared.contains(base) {
+                out.push_str("    atomic_store_explicit(&$cell, 0u, memory_order_relaxed);\n")
+            } else {
+                out.push_str("    $cell = 0u;\n")
+            }
+        }
+        out.push_str("  }\n  threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);\n")
     }
 }
 
@@ -331,9 +369,10 @@ priv fn emit_storage_op(
                 e => fail EmitError.from_bind(e)
             }
             let ptr_expr = value_for(shader, ptr_id, nh)?
-            let index = "(($ptr_expr) >> 2)"
+            let is_half = plan.memory.half_allocs.contains(base)
+            let index = if is_half { "(($ptr_expr) >> 1)" } else { "(($ptr_expr) >> 2)" }
             let valid = "$index < ${words}u"
-            let is_atomic = plan.memory.is_atomic(base)
+            let is_atomic = plan.memory.is_atomic(base) || hints.serialized_shared.contains(base)
             let cell = "pf_mem$base[$index]"
             let compat = cfg.is_compat()
             match mop {
@@ -341,6 +380,14 @@ priv fn emit_storage_op(
                     let .Some(res_id) = inst.result else {
                         fail .Invalid("load missing result")
                     }
+                    if is_half {
+                        let hexpr: str = if compat && words > 0u32 {
+                            "select(half(0), pf_mem$base[min($index, ${words - 1u32}u)], $valid)"
+                        } else {
+                            "($valid ? $cell : half(0))"
+                        }
+                        out.push_str("  v$res_id = $hexpr;\n")
+                    } else {
                     let raw_ty = shader_ty(shader, res_id)?
                     let word_expr: str = if st.scalar_allocas.get_cloned(base) is .Some(sw) {
                         if st.scalar_offsets.get_cloned(ptr_id) is .Some(w) {
@@ -372,10 +419,14 @@ priv fn emit_storage_op(
                         let mty = msl_type(raw_ty)?
                         out.push_str("  v$res_id = as_type<$mty>($word_expr);\n")
                     }
+                    }
                 }
                 .Store => {
                     let val_id = inst.args[1]
                     let val_expr = value_for(shader, val_id, nh)?
+                    if is_half {
+                        out.push_str("  if ($valid) $cell = $val_expr;\n")
+                    } else {
                     let bits: str = if shader_ty(shader, val_id)? == dxil_parse.MIN_FLOAT && nh {
                         "as_type<uint>(float($val_expr))"
                     } else {
@@ -388,6 +439,7 @@ priv fn emit_storage_op(
                         out.push_str("  if ($valid) atomic_store_explicit(&$cell, $bits, memory_order_relaxed);\n")
                     } else {
                         out.push_str("  if ($valid) $cell = $bits;\n")
+                    }
                     }
                 }
                 .Atomic(sa) => {

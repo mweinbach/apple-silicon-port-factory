@@ -290,6 +290,7 @@ priv fn verify_instruction(
             }
             let ok = ((t == FLOAT || t == MIN_FLOAT) && predicate <= 15u32 && (flags & (~31u32)) == 0u32)
                 || (t == UINT && predicate >= 32u32 && predicate <= 41u32 && flags == 0u32)
+                || (t == USHORT && predicate >= 32u32 && predicate <= 41u32 && flags == 0u32)
                 || (t == ULONG && predicate >= 32u32 && predicate <= 37u32 && flags == 0u32)
                 || (t == BOOL && (predicate == 32u32 || predicate == 33u32) && flags == 0u32)
             if !ok {
@@ -297,7 +298,7 @@ priv fn verify_instruction(
             }
         }
         .Select | .Phi(_) => {
-            let ty_ok = ty == BOOL || ty == UINT || ty == ULONG || ty == FLOAT
+            let ty_ok = ty == BOOL || ty == USHORT || ty == UINT || ty == ULONG || ty == FLOAT
                 || ty == DOUBLE || ty == MIN_FLOAT || ty is .Pointer { .. }
             if !ty_ok {
                 fail .Unsupported("select or phi on ${ty_name(ty)}")
@@ -322,14 +323,14 @@ priv fn verify_instruction(
             }
             let ok = if ty == ULONG {
                 u64_binary_supported(code, flags)
-            } else if ty == UINT {
+            } else if ty == UINT || ty == USHORT {
                 code <= 12u32 && (flags & (~3u32)) == 0u32
             } else if ty == FLOAT {
                 (code <= 2u32 || code == 4u32 || code == 6u32) && (flags & (~31u32)) == 0u32
             } else if ty == DOUBLE {
                 code == 2u32 && (flags & (~31u32)) == 0u32
             } else if ty == MIN_FLOAT {
-                code <= 2u32 && (flags & (~31u32)) == 0u32
+                (code <= 2u32 || (ir.native_16bit && (code == 4u32 || code == 6u32))) && (flags & (~31u32)) == 0u32
             } else if ty == BOOL {
                 code >= 10u32 && code <= 12u32 && flags == 0u32
             } else {
@@ -341,18 +342,23 @@ priv fn verify_instruction(
         }
         .Cast(code) => {
             let src = ir.ty(a[0])?
-            let ok = (code == 0u32 && src == UINT && ty == BOOL)
-                || (code == 0u32 && src == ULONG && (ty == UINT || ty == BOOL))
-                || (code == 1u32 && (src == UINT || src == BOOL) && ty == ULONG)
-                || ((code == 1u32 || code == 2u32) && src == BOOL && ty == UINT)
-                || ((code == 3u32 || code == 4u32 || code == 11u32) && src == FLOAT && ty == UINT)
-                || ((code == 5u32 || code == 6u32 || code == 11u32) && src == UINT && ty == FLOAT)
-                || (code == 5u32 && src == BOOL && ty == FLOAT)
+            let ok = (code == 0u32 && src == UINT && (ty == BOOL || ty == USHORT))
+                || (code == 0u32 && src == ULONG && (ty == UINT || ty == USHORT || ty == BOOL))
+                || (code == 0u32 && src == USHORT && (ty == BYTE || ty == BOOL))
+                || (code == 1u32 && (src == UINT || src == USHORT || src == BOOL) && ty == ULONG)
+                || ((code == 1u32 || code == 2u32) && src == BOOL && (ty == UINT || ty == USHORT))
+                || (code == 1u32 && src == BYTE && ty == USHORT)
+                || ((code == 1u32 || code == 2u32) && src == USHORT && (ty == UINT || ty == ULONG))
+                || ((code == 3u32 || code == 4u32) && (src == FLOAT || (ir.native_16bit && src == MIN_FLOAT)) && (ty == UINT || ty == USHORT))
+                || ((code == 5u32 || code == 6u32) && (src == UINT || src == USHORT) && (ty == FLOAT || (ir.native_16bit && ty == MIN_FLOAT)))
+                || (code == 5u32 && src == BOOL && (ty == FLOAT || (ir.native_16bit && ty == MIN_FLOAT)))
                 || (code == 7u32 && src == DOUBLE && ty == FLOAT)
                 || (code == 8u32 && src == FLOAT && ty == DOUBLE)
                 || (code == 7u32 && src == FLOAT && ty == MIN_FLOAT)
                 || (code == 8u32 && src == MIN_FLOAT && ty == FLOAT)
-                || (code == 11u32 && src == ty && (ty == FLOAT || ty == UINT || ty == DOUBLE || ty == ULONG))
+                || (code == 11u32 && ((src == FLOAT && ty == UINT) || (src == UINT && ty == FLOAT)))
+                || (code == 11u32 && ir.native_16bit && ((src == MIN_FLOAT && ty == USHORT) || (src == USHORT && ty == MIN_FLOAT)))
+                || (code == 11u32 && src == ty && (ty == FLOAT || ty == UINT || ty == DOUBLE || ty == ULONG || ty == USHORT || ty == MIN_FLOAT))
             if !ok {
                 fail .Unsupported("cast $code from ${ty_name(src)} to ${ty_name(ty)}")
             }
@@ -399,6 +405,20 @@ priv fn verify_instruction(
     }
 }
 
+priv fn math_sig_for(op: u32, name: str, native_16bit: bool) -> Option<MathSig> {
+    let msig = math_signature(op)?
+    if native_16bit && name.ends_with(".f16") && msig.family.ends_with(".f32") {
+        let stem = msig.family[0..msig.family.len() - 4u64]
+        let ret = if msig.ret == FLOAT { MIN_FLOAT } else { msig.ret }
+        let params: Vec<Ty> = Vec.with_capacity(msig.params.len())
+        for p in msig.params {
+            params.push(if p == FLOAT { MIN_FLOAT } else { p })
+        }
+        return .Some(MathSig { family: "$stem.f16", ret, params })
+    }
+    .Some(move msig)
+}
+
 priv fn verify_dx(
     ir: Shader,
     inst: Inst,
@@ -408,7 +428,7 @@ priv fn verify_dx(
     mut plan: VerifyPlan,
 ) fails { DxilParseError } {
     let a = inst.args
-    if math_signature(op) is .Some(msig) {
+    if math_sig_for(op, name, ir.native_16bit) is .Some(msig) {
         check_signature(ir, name, ty, a, msig.family, msig.ret, msig.params)?
         for id in a {
             ir.defined(id)?

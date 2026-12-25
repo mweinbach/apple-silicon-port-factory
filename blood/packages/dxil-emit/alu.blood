@@ -16,12 +16,14 @@ priv fn msl_type_for(ty: dxil_parse.Ty, native_half: bool) -> str fails { EmitEr
     match ty {
         .Scalar(.Bool) => "bool"
         .Scalar(.U8) | .Scalar(.U32) => "uint"
+        .Int16 => "ushort"
         .Scalar(.U64) | .Scalar(.F64) => "ulong"
         .Scalar(.F32) => "float"
         .Scalar(.MinFloat) => if native_half { "half" } else { "float" }
         .Pointer { .. } => "uint"
         .CompareExchange | .SplitDouble => "uint2"
         .Resource(.F32) | .CBuffer(.F32) => "float4"
+        .Resource(.MinFloat) | .CBuffer(.MinFloat) => if native_half { "half4" } else { "float4" }
         .Resource(.U32) | .CBuffer(.U32) | .Dimensions | .Mask => "uint4"
         other => fail .Unsupported("MSL value type ${std.text.show(other)}")
     }
@@ -40,6 +42,7 @@ priv fn literal_for(ty: dxil_parse.Ty, bits: u64, native_half: bool) -> str fail
     match ty {
         .Scalar(.Bool) => if b32 != 0u32 { "true" } else { "false" }
         .Scalar(.U8) => "${b32 & 0xFFu32}u"
+        .Int16 => "ushort(${b32 & 0xFFFFu32}u)"
         .Scalar(.U32) => "${b32}u"
         .Scalar(.F32) => "as_type<float>(${fmt_hex_u32_lit(b32)})"
         .Scalar(.MinFloat) => {
@@ -143,6 +146,26 @@ priv fn emit_binary(
         emit_assign(mut out, inst, expr)?
         return
     }
+    if ty == dxil_parse.USHORT {
+        let expr: str = match code {
+            0 => "ushort($x + $y)"
+            1 => "ushort($x - $y)"
+            2 => "ushort($x * $y)"
+            3 => { st.flags.need_div16 = true; "pf_udiv16($x, $y)" }
+            4 => { st.flags.need_div16 = true; "pf_sdiv16($x, $y)" }
+            5 => { st.flags.need_div16 = true; "pf_urem16($x, $y)" }
+            6 => { st.flags.need_div16 = true; "pf_srem16($x, $y)" }
+            7 => "ushort($x << ($y & ushort(15u)))"
+            8 => "ushort($x >> ($y & ushort(15u)))"
+            9 => "as_type<ushort>(short(as_type<short>($x) >> short($y & ushort(15u))))"
+            10 => "ushort($x & $y)"
+            11 => "ushort($x | $y)"
+            12 => "ushort($x ^ $y)"
+            _ => fail .Unsupported("i16 binary opcode $code")
+        }
+        emit_assign(mut out, inst, expr)?
+        return
+    }
     if ty == dxil_parse.ULONG {
         let expr: str = match code {
             0 => "($x + $y)"
@@ -197,13 +220,15 @@ priv fn emit_cast(
         0 => {
             if ty == dxil_parse.UINT {
                 "uint($x)"
+            } else if ty == dxil_parse.USHORT {
+                "ushort($x)"
             } else if ty == dxil_parse.BYTE {
                 "(uint($x) & 0xffu)"
             } else if ty == dxil_parse.BOOL {
                 if src == dxil_parse.ULONG {
                     "(($x & 1ul) != 0ul)"
                 } else {
-                    "(($x & 1u) != 0u)"
+                    "((uint($x) & 1u) != 0u)"
                 }
             } else {
                 fail .Unsupported("trunc from ${std.text.show(src)} to ${std.text.show(ty)}")
@@ -214,6 +239,8 @@ priv fn emit_cast(
                 "ulong($x)"
             } else if ty == dxil_parse.UINT {
                 "uint($x)"
+            } else if ty == dxil_parse.USHORT {
+                "ushort($x)"
             } else {
                 fail .Unsupported("zext from ${std.text.show(src)} to ${std.text.show(ty)}")
             }
@@ -221,8 +248,14 @@ priv fn emit_cast(
         2 => {
             if src == dxil_parse.BOOL && ty == dxil_parse.UINT {
                 "(0u - uint($x))"
+            } else if src == dxil_parse.BOOL && ty == dxil_parse.USHORT {
+                "ushort(0u - uint($x))"
             } else if src == dxil_parse.BOOL && ty == dxil_parse.ULONG {
                 "(0ul - ulong($x))"
+            } else if src == dxil_parse.USHORT && ty == dxil_parse.UINT {
+                "as_type<uint>(int(as_type<short>($x)))"
+            } else if src == dxil_parse.USHORT && ty == dxil_parse.ULONG {
+                "as_type<ulong>(long(as_type<short>($x)))"
             } else if src == dxil_parse.UINT && ty == dxil_parse.ULONG {
                 "as_type<ulong>(long(as_type<int>($x)))"
             } else {
@@ -237,6 +270,13 @@ priv fn emit_cast(
                 } else {
                     st.flags.need_ftou32 = true
                     "pf_ftou($fx)"
+                }
+            } else if ty == dxil_parse.USHORT && src != dxil_parse.DOUBLE {
+                if fast {
+                    "ushort($fx)"
+                } else {
+                    st.flags.need_fto16 = true
+                    "pf_ftou16($fx)"
                 }
             } else if ty == dxil_parse.ULONG && src != dxil_parse.DOUBLE {
                 st.flags.need_ftou64 = true
@@ -253,6 +293,13 @@ priv fn emit_cast(
                 } else {
                     st.flags.need_ftoi32 = true
                     "pf_ftoi($fx)"
+                }
+            } else if ty == dxil_parse.USHORT && src != dxil_parse.DOUBLE {
+                if fast {
+                    "as_type<ushort>(short($fx))"
+                } else {
+                    st.flags.need_fto16 = true
+                    "pf_ftoi16($fx)"
                 }
             } else if ty == dxil_parse.ULONG && src != dxil_parse.DOUBLE {
                 st.flags.need_ftoi64 = true
@@ -273,6 +320,8 @@ priv fn emit_cast(
         6 => {
             let signed_f: str = if src == dxil_parse.UINT {
                 "float(as_type<int>($x))"
+            } else if src == dxil_parse.USHORT {
+                "float(as_type<short>($x))"
             } else if src == dxil_parse.ULONG {
                 "float(as_type<long>($x))"
             } else if src == dxil_parse.BOOL {
@@ -309,12 +358,16 @@ priv fn emit_cast(
             }
         }
         11 => {
+            let same_16 = nh && ((src == dxil_parse.MIN_FLOAT && ty == dxil_parse.USHORT)
+                || (src == dxil_parse.USHORT && ty == dxil_parse.MIN_FLOAT))
             let same_32 = (src == dxil_parse.FLOAT && ty == dxil_parse.UINT)
                 || (src == dxil_parse.UINT && ty == dxil_parse.FLOAT)
             let same_64 = (src == dxil_parse.DOUBLE && ty == dxil_parse.ULONG)
                 || (src == dxil_parse.ULONG && ty == dxil_parse.DOUBLE)
-            if src == ty && (ty == dxil_parse.FLOAT || ty == dxil_parse.UINT || ty == dxil_parse.DOUBLE || ty == dxil_parse.ULONG) {
+            if src == ty && (ty == dxil_parse.FLOAT || ty == dxil_parse.UINT || ty == dxil_parse.DOUBLE || ty == dxil_parse.ULONG || ty == dxil_parse.USHORT || ty == dxil_parse.MIN_FLOAT) {
                 x
+            } else if same_16 {
+                "as_type<${msl_type_for(ty, nh)?}>($x)"
             } else if same_32 {
                 "as_type<${msl_type(ty)?}>($x)"
             } else if same_64 {
@@ -388,6 +441,8 @@ priv fn emit_compare(
                 let sym = cmp_rel_symbol(pred)?
                 if op_ty == dxil_parse.ULONG {
                     "(as_type<long>($x) $sym as_type<long>($y))"
+                } else if op_ty == dxil_parse.USHORT {
+                    "(as_type<short>($x) $sym as_type<short>($y))"
                 } else {
                     "(as_type<int>($x) $sym as_type<int>($y))"
                 }
@@ -464,6 +519,7 @@ priv fn is_math_opcode(op: u32) -> bool {
         || op == 46u32
         || op == 48u32
         || op == 49u32
+        || op == 50u32
         || op == 51u32
         || op == 52u32
         || op == 53u32
@@ -510,6 +566,9 @@ priv fn emit_math(
     if a.len() != sig.params.len() {
         fail .Invalid("math intrinsic opcode $op expects ${sig.params.len()} operands, got ${a.len()}")
     }
+    let is_f16 = st.native_half
+        && ((inst.result is .Some(rid) && (try shader_ty(shader, rid)) == .Ok(dxil_parse.MIN_FLOAT))
+            || (!a.is_empty() && (try shader_ty(shader, a[0])) == .Ok(dxil_parse.MIN_FLOAT)))
     let args: Vec<str> = Vec.with_capacity(a.len())
     for id in a {
         args.push(value_for(shader, id, st.native_half)?)
@@ -521,7 +580,7 @@ priv fn emit_math(
                 "saturate(${args[0]})"
             } else {
                 st.flags.need_saturate = true
-                "pf_saturate(${args[0]})"
+                if is_f16 { "half(pf_saturate(float(${args[0]})))" } else { "pf_saturate(${args[0]})" }
             }
         }
         8 => "isnan(${args[0]})"
@@ -536,7 +595,7 @@ priv fn emit_math(
                 "fract(${args[0]})"
             } else {
                 st.flags.need_fract = true
-                "pf_fract(${args[0]})"
+                if is_f16 { "half(pf_fract(float(${args[0]})))" } else { "pf_fract(${args[0]})" }
             }
         }
         26 => "rint(${args[0]})"
@@ -559,7 +618,7 @@ priv fn emit_math(
                 "fmax(${args[0]}, ${args[1]})"
             } else {
                 st.flags.need_min_max = true
-                "pf_max(${args[0]}, ${args[1]})"
+                if is_f16 { "half(pf_max(float(${args[0]}), float(${args[1]})))" } else { "pf_max(${args[0]}, ${args[1]})" }
             }
         }
         36 => {
@@ -567,7 +626,7 @@ priv fn emit_math(
                 "fmin(${args[0]}, ${args[1]})"
             } else {
                 st.flags.need_min_max = true
-                "pf_min(${args[0]}, ${args[1]})"
+                if is_f16 { "half(pf_min(float(${args[0]}), float(${args[1]})))" } else { "pf_min(${args[0]}, ${args[1]})" }
             }
         }
         37 => "as_type<uint>(max(as_type<int>(${args[0]}), as_type<int>(${args[1]})))"
@@ -582,6 +641,10 @@ priv fn emit_math(
             }
         }
         48 | 49 => "((${args[0]} * ${args[1]}) + ${args[2]})"
+        50 => {
+            st.flags.need_msad = true
+            "pf_msad(${args[0]}, ${args[1]}, ${args[2]})"
+        }
         51 => {
             st.flags.need_bitfields = true
             "pf_extract(${args[0]}, ${args[1]}, ${args[2]}, true)"
@@ -603,7 +666,8 @@ priv fn emit_math(
                     lhs.push(args[k].clone())
                     rhs.push(args[n + k].clone())
                 }
-                "dot(float$n(${join_comma(lhs)}), float$n(${join_comma(rhs)}))"
+                let vty = if is_f16 { "half" } else { "float" }
+                "dot($vty$n(${join_comma(lhs)}), $vty$n(${join_comma(rhs)}))"
             } else {
                 let terms = std.bytes.Bytes.new()
                 for k in 0u64..n {

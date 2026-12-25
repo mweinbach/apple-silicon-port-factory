@@ -201,40 +201,40 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
         let s = sweep_dir("../crates/dxil-metal/src")?
         assert s.total == 307u64
         assert s.non_csvsps == 4u64
-        assert s.parse_err == 6u64
-        assert s.bind_ok == 293u64
+        assert s.parse_err == 5u64
+        assert s.bind_ok == 294u64
         assert s.bind_err == 4u64
-        assert s.opt_ok == 290u64
-        assert s.opt_unsup == 3u64
+        assert s.opt_ok == 293u64
+        assert s.opt_unsup == 1u64
         assert s.opt_inv == 0u64
-        assert s.none_ok == 290u64
-        assert s.none_unsup == 3u64
+        assert s.none_ok == 293u64
+        assert s.none_unsup == 1u64
         assert s.none_inv == 0u64
-        assert s.unsup_group_sync == 3u64
+        assert s.unsup_group_sync == 1u64
         assert s.unsup_implicit_deriv == 0u64
         assert s.unsup_undef_phi == 0u64
         assert s.unsup_unclassified == 0u64
         assert s.refined_shaders == 5u64
         assert s.guarded_unobs_shaders == 7u64
 
-        // Combined totals across all 392 tracked `.dxil` fixtures (356 `dxil_bind` Ok).
+        // Combined totals across all 392 tracked `.dxil` fixtures (357 `dxil_bind` Ok).
         assert t.total + s.total == 392u64
-        assert t.bind_ok + s.bind_ok == 356u64
-        assert t.opt_ok + s.opt_ok == 353u64
-        assert t.opt_unsup + s.opt_unsup == 3u64
+        assert t.bind_ok + s.bind_ok == 357u64
+        assert t.opt_ok + s.opt_ok == 356u64
+        assert t.opt_unsup + s.opt_unsup == 1u64
         assert t.opt_inv + s.opt_inv == 0u64
 
         let combined = OptStats.zero()
         combined.add(t.stats)
         combined.add(s.stats)
-        assert combined.rounds == 463u64
-        assert combined.simplify == 183u64
+        assert combined.rounds == 467u64
+        assert combined.simplify == 184u64
         assert combined.prune_control_flow == 0u64
         assert combined.common_expressions == 22u64
         assert combined.dead_values == 1u64
         assert combined.narrow_reads == 320u64
         assert combined.terminal_texture_writes == 3u64
-        assert combined.eliminated_values == 206u64
+        assert combined.eliminated_values == 207u64
         assert combined.eliminated_blocks == 0u64
         assert combined.refined_phis == 9u64
         assert combined.discarded_atomics == 54u64
@@ -275,5 +275,41 @@ test "optimizes all 392 tracked dxil fixtures with zero traps and exact counts" 
         )?
         assert open_opt.hints.refined_edges.len() == 1u64
         assert open_opt.hints.refined_edges[0].bits == 0u64
+
+        // Direct checks on publication-extended convergence fixtures (`collective_append`
+        // records entry-zeroed words, `collective_republish` promotes plain shared storage
+        // to serialized atomics, and `split_sync` remains honestly unsupported).
+        let app_sh = dxil_parse.parse_container(
+            std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/collective_append.dxil")?,
+        )?
+        let app_rs: Option<dxbc_core.RootSignatureDesc> = .Some(
+            dxil_bind.covering_root_signature(app_sh, 0u32)?,
+        )
+        let app_plan = dxil_bind.plan_shader(app_sh, app_rs, opts)?
+        let app_opt = optimize_default(app_sh, app_plan, app_rs, app_plan.config)?
+        assert !app_opt.hints.entry_words.is_empty()
+
+        let rep_sh = dxil_parse.parse_container(
+            std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/collective_republish.dxil")?,
+        )?
+        let rep_rs: Option<dxbc_core.RootSignatureDesc> = .Some(
+            dxil_bind.covering_root_signature(rep_sh, 0u32)?,
+        )
+        let rep_plan = dxil_bind.plan_shader(rep_sh, rep_rs, opts)?
+        let rep_opt = optimize_default(rep_sh, rep_plan, rep_rs, rep_plan.config)?
+        assert !rep_opt.hints.serialized_shared.is_empty()
+
+        let spl_sh = dxil_parse.parse_container(
+            std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil")?,
+        )?
+        let spl_rs: Option<dxbc_core.RootSignatureDesc> = .Some(
+            dxil_bind.covering_root_signature(spl_sh, 0u32)?,
+        )
+        let spl_plan = dxil_bind.plan_shader(spl_sh, spl_rs, opts)?
+        let .Err(.Unsupported(spl_msg)) = try optimize_default(spl_sh, spl_plan, spl_rs, spl_plan.config) else {
+            assert false
+            return
+        }
+        assert spl_msg.contains("group synchronization")
     }
 }
