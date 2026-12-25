@@ -22,6 +22,7 @@ priv const MAX_SPLIT_ITEMS: u64 = 4_194_304
 priv struct PrtBufObj {
     header_va: u64
     data_va: u64
+    gh_va: u64
     refcount: u32
     num_samples: u32
     num_coeffs: u32
@@ -67,6 +68,7 @@ priv fn create_prt_buffer_inner(
     state.ext.prt_bufs.push(.Some(PrtBufObj {
         header_va: hdr
         data_va
+        gh_va: 0u64
         refcount: 1u32
         num_samples
         num_coeffs
@@ -338,6 +340,198 @@ priv fn d3dx_save_prt_buffer_to_file(
     out.push_u32_le(if obj.is_texture { 1u32 } else { 0u32 })
     out.push_bytes(payload.view_of())
     if (try std.sys.Fs.write(host_path, std.bytes.Bytes.into_vec(move out))).is_ok() { S_OK } else { E_FAIL }
+}
+
+priv const GH_SLOT_ADDREF: u64 = 1u64
+priv const GH_SLOT_RELEASE: u64 = 2u64
+priv const GH_SLOT_GET_WIDTH: u64 = 3u64
+priv const GH_SLOT_GET_HEIGHT: u64 = 4u64
+priv const GH_SLOT_APPLY_FLOAT: u64 = 5u64
+
+priv fn prt_buf_release_unlocked(
+    this_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some((i, obj)) = lookup_prt_buf(st, this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(0u64))
+    }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount.to_u64()
+        st.ext.prt_bufs[i] = .Some(obj)
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_u64(rem))
+    }
+    let old_gh = obj.gh_va
+    st.ext.prt_bufs[i] = .None
+    let _ = st.ext.ext_objects.remove(obj.header_va)
+    if obj.data_va != 0u64 { let _ = (try st.heap.free(obj.data_va)).is_ok() }
+    poison_and_free_header(mut st, obj.header_va)
+    D3dxStateLease.put(move st)
+    if old_gh != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(old_gh, GH_SLOT_RELEASE, empty)
+    }
+    .Handled(DispatchResult.ok_u64(0u64))
+}
+
+priv fn prt_buf_attach_gh_unlocked(
+    this_va: u64,
+    gh_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if gh_va == 0u64 { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let meta = lookup_prt_buf(st, this_va)
+    D3dxStateLease.put(move st)
+    let .Some((_, obj)) = meta else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if !obj.is_texture { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    let empty: [u64; 0] = []
+    let .Some(gw_u) = d3dx_call_com(gh_va, GH_SLOT_GET_WIDTH, empty) else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    let .Some(gh_u) = d3dx_call_com(gh_va, GH_SLOT_GET_HEIGHT, empty) else {
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    if low_u32(gw_u) != obj.width || low_u32(gh_u) != obj.height {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let _ = d3dx_call_com(gh_va, GH_SLOT_ADDREF, empty)
+    let .Some(st2) = D3dxStateLease.take() else { return .StateUnavailable }
+    let prev_gh = 0u64
+    let ok = if lookup_prt_buf(st2, this_va) is .Some((i2, cur)) {
+        let next = cur
+        prev_gh = next.gh_va
+        next.gh_va = gh_va
+        st2.ext.prt_bufs[i2] = .Some(move next)
+        true
+    } else { false }
+    D3dxStateLease.put(move st2)
+    if prev_gh != 0u64 { let _ = d3dx_call_com(prev_gh, GH_SLOT_RELEASE, empty) }
+    if !ok {
+        let _ = d3dx_call_com(gh_va, GH_SLOT_RELEASE, empty)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn prt_buf_release_gh_unlocked(
+    this_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some((i, obj)) = lookup_prt_buf(st, this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let prev_gh = obj.gh_va
+    obj.gh_va = 0u64
+    st.ext.prt_bufs[i] = .Some(obj)
+    D3dxStateLease.put(move st)
+    if prev_gh != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = d3dx_call_com(prev_gh, GH_SLOT_RELEASE, empty)
+    }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn prt_buf_eval_gh_unlocked(
+    this_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let meta = lookup_prt_buf(st, this_va)
+    D3dxStateLease.put(move st)
+    let .Some((_, obj)) = meta else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if !obj.is_texture || obj.locked || obj.gh_va == 0u64 {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let stride = obj.num_coeffs.to_u64() * obj.num_channels.to_u64()
+    let extra: [u64; 4] = [obj.data_va, stride, obj.width.to_u64(), obj.height.to_u64()]
+    let .Some(hr) = d3dx_call_com_hr(obj.gh_va, GH_SLOT_APPLY_FLOAT, extra) else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn prt_buf_extract_texture_unlocked(
+    this_va: u64,
+    channel: u32,
+    start_coeff: u32,
+    num_coeffs_out: u32,
+    tex_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if tex_va == 0u64 || num_coeffs_out == 0u32 {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let meta = lookup_prt_buf(st, this_va)
+    D3dxStateLease.put(move st)
+    let .Some((_, obj)) = meta else { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    if !obj.is_texture || obj.locked || channel >= obj.num_channels
+        || start_coeff >= obj.num_coeffs || start_coeff + num_coeffs_out > obj.num_coeffs
+    {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(sc) = d3dx_scratch_alloc(64u64) else {
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    let lr_va = sc.0 + 32u64
+    let da: [u64; 2] = [0u64, desc_va]
+    let .Some(dhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_GET_LEVEL_DESC, da) else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    if dhr < 0i32 { return .Handled(DispatchResult.ok_hr(dhr)) }
+    let fmt = d3dx_rd_u32_unchecked(desc_va)
+    let tw = d3dx_rd_u32_unchecked(desc_va + 24u64)
+    let th = d3dx_rd_u32_unchecked(desc_va + 28u64)
+    if tw != obj.width || th != obj.height {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let comps: u64 = match fmt {
+        D3DFMT_R32F => 1u64
+        D3DFMT_G32R32F => 2u64
+        D3DFMT_A32B32G32R32F => 4u64
+        _ => return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    if num_coeffs_out.to_u64() > comps {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let la: [u64; 4] = [0u64, lr_va, 0u64, 0u64]
+    let .Some(lhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_LOCK_RECT, la) else {
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    if lhr < 0i32 { return .Handled(DispatchResult.ok_hr(lhr)) }
+    let pitch = d3dx_rd_u32_unchecked(lr_va).cast_signed().to_i64()
+    let bits = d3dx_rd_u64_unchecked(lr_va + 8u64)
+    let w = obj.width.to_u64()
+    let h = obj.height.to_u64()
+    let bpp = comps * 4u64
+    let body_hr = S_OK
+    if bits == 0u64 || pitch < (w * bpp).cast_signed() || !is_valid_guest_span(bits, pitch.cast_unsigned() * (h - 1u64) + w * bpp) {
+        body_hr = D3DERR_INVALIDCALL
+    } else {
+        let sample_floats = obj.num_coeffs.to_u64() * obj.num_channels.to_u64()
+        let ch_off = channel.to_u64() * obj.num_coeffs.to_u64()
+        for y in 0u64..h {
+            let row = bits + y * pitch.cast_unsigned()
+            for x in 0u64..w {
+                let s = y * w + x
+                let dst = row + x * bpp
+                for k in 0u64..comps {
+                    let val = if k < num_coeffs_out.to_u64() {
+                        let idx_f = s * sample_floats + ch_off + start_coeff.to_u64() + k
+                        d3dx_rd_f32_unchecked(obj.data_va + idx_f * 4u64)
+                    } else if k == 3u64 { 1.0f32 } else { 0.0f32 }
+                    d3dx_wr_f32_unchecked(dst + k * 4u64, val)
+                }
+            }
+        }
+    }
+    let ua: [u64; 1] = [0u64]
+    let uhr = d3dx_call_com_hr(tex_va, TEX_SLOT_UNLOCK_RECT, ua) ?? E_FAIL
+    if body_hr < 0i32 { return .Handled(DispatchResult.ok_hr(body_hr)) }
+    .Handled(DispatchResult.ok_hr(if uhr < 0i32 { uhr } else { S_OK }))
 }
 
 /// `D3DXLoadPRTBufferFromFile{A,W}(pFilename, ppBuffer) -> HRESULT`.

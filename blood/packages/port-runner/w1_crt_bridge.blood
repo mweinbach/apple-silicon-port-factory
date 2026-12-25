@@ -20,12 +20,16 @@ priv fn crt_reent_sync_before_w1(
     }
     let mode = win32_crt.crt_configthreadlocale(mut crt, 0i32).cast_unsigned()
     let mh = crt.user_matherr
+    let em = win32_crt.crt_set_error_mode(mut crt, win32_crt.CRT_REPORT_ERRMODE).cast_unsigned()
     std.sync.Shared.with(h.inner) { ri_h =>
         if ri_h.atomics.crt_thread_locale_dirty.load(.Acquire) == 0u32 {
             ri_h.atomics.crt_thread_locale_mode.store(mode, .Release)
         }
         if ri_h.atomics.crt_user_matherr_dirty.load(.Acquire) == 0u32 {
             ri_h.atomics.crt_user_matherr.store(mh, .Release)
+        }
+        if ri_h.atomics.crt_error_mode_dirty.load(.Acquire) == 0u32 {
+            ri_h.atomics.crt_error_mode.store(em, .Release)
         }
     }
 }
@@ -35,9 +39,10 @@ priv fn crt_reent_sync_after_dispatch(
     mut crt: win32_crt.CrtState,
     publish_clean: bool,
 ) needs { port_guest_mem.GuestMemSys } {
-    let (m_dirty, m_val, l_dirty, l_val) = std.sync.Shared.with(h.inner) { ri_h =>
+    let (m_dirty, m_val, l_dirty, l_val, e_dirty, e_val) = std.sync.Shared.with(h.inner) { ri_h =>
         let md = ri_h.atomics.crt_user_matherr_dirty.load(.Acquire)
         let ld = ri_h.atomics.crt_thread_locale_dirty.load(.Acquire)
+        let ed = ri_h.atomics.crt_error_mode_dirty.load(.Acquire)
         let mv = if md != 0u32 {
             let v = ri_h.atomics.crt_user_matherr.load(.Acquire)
             ri_h.atomics.crt_user_matherr_dirty.store(0u32, .Release)
@@ -48,13 +53,21 @@ priv fn crt_reent_sync_after_dispatch(
             ri_h.atomics.crt_thread_locale_dirty.store(0u32, .Release)
             v
         } else { 0u32 }
-        (md, mv, ld, lv)
+        let ev = if ed != 0u32 {
+            let v = ri_h.atomics.crt_error_mode.load(.Acquire)
+            ri_h.atomics.crt_error_mode_dirty.store(0u32, .Release)
+            v
+        } else { 0u32 }
+        (md, mv, ld, lv, ed, ev)
     }
     if m_dirty != 0u32 {
         crt.user_matherr = m_val
     }
     if l_dirty != 0u32 {
         let _ = win32_crt.crt_configthreadlocale(mut crt, l_val.cast_signed())
+    }
+    if e_dirty != 0u32 {
+        let _ = win32_crt.crt_set_error_mode(mut crt, e_val.cast_signed())
     }
     if publish_clean {
         if m_dirty == 0u32 {
@@ -64,6 +77,10 @@ priv fn crt_reent_sync_after_dispatch(
         if l_dirty == 0u32 {
             let mode = win32_crt.crt_configthreadlocale(mut crt, 0i32).cast_unsigned()
             std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_thread_locale_mode.store(mode, .Release) }
+        }
+        if e_dirty == 0u32 {
+            let em = win32_crt.crt_set_error_mode(mut crt, win32_crt.CRT_REPORT_ERRMODE).cast_unsigned()
+            std.sync.Shared.with(h.inner) { ri_h => ri_h.atomics.crt_error_mode.store(em, .Release) }
         }
     }
 }
@@ -288,6 +305,11 @@ priv fn dispatch_w1_ucrt_sys(
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+        if band_slot(va, win32_ucrt_sys.DISPATCH_BASE, win32_ucrt_sys.EXPORT_COUNT) is .Some(slot) {
+            if win32_ucrt_sys.export_name_by_id(slot) == .Some("_gmtime32") {
+                return .Continue { rax: dispatch_ucrt_gmtime32_reentrant(h, rcx) }
+            }
+        }
         return reentrant_busy_action_va(h, "ucrt-sys while CrtState busy", va)
     }
     crt_reent_sync_before_w1(h, mut crt)
@@ -386,9 +408,21 @@ priv fn dispatch_w1_msvcrt_ext(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let st = match take_or_init_w1_msvcrt_ext(h, va) {
-        .Ok(s) => move s
-        .Err(act) => return act
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.msvcrt_ext) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_msvcrt_ext.MsvcrtExtState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.msvcrt_ext) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcrt-ext init failed" })
+            }
+            move s
+        }
+        .Busy => {
+            if try_queue_busy_msvcrt_matherr(h, va, rcx) {
+                return .Continue { rax: 0u64 }
+            }
+            return reentrant_busy_action_va(h, "win32-msvcrt-ext", va)
+        }
     }
     if win32_msvcrt_ext.override_op_flags_from_va(
         mut st, win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE, va,
@@ -418,11 +452,13 @@ priv fn dispatch_w1_msvcrt_ext(
         win32_crt.CrtCallbackRunner.FromGuestDispatch,
         RunnerMsvcrtExtHost(new_w1_mxcsr_ctx(share_runner_handle(h), mx.share())),
     } {
-        win32_msvcrt_ext.dispatch_va_with_crt_and_host(
+        let r_out = win32_msvcrt_ext.dispatch_va_with_crt_and_host(
             mut st, mut crt,
             win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE,
             va, args, xmm,
         )
+        flush_pending_msvcrt_matherr(h, mut st, mut crt)
+        r_out
     }
     let (new_mx, mx_dirty) = std.sync.Shared.with_mutex(mx) { s => (s.0, s.1) }
     std.sync.Shared.release_mutex(move mx)

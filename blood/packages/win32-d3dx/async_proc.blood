@@ -29,6 +29,7 @@ priv struct DataProcObj {
     kind: DataProcKind
     source_name: str
     defines: Vec<shader_tools.MacroDefine>
+    include_va: u64
     entrypoint: str
     profile: str
     flags1: u32
@@ -667,6 +668,7 @@ priv fn d3dx_create_async_preprocess_processor(
         kind: .Preprocess
         source_name: move source_name
         defines: move defines
+        include_va: a.r8
         entrypoint: ""
         profile: ""
         flags1: 0u32
@@ -710,6 +712,7 @@ priv fn d3dx_create_async_compiler_processor(
         kind: .Compile
         source_name: move source_name
         defines: move defines
+        include_va: a.r8
         entrypoint: move entrypoint
         profile: move profile
         flags1: low_u32(flags1_u)
@@ -902,6 +905,170 @@ priv fn d3dx9_preprocess_shader(
     }
     let .Some(defines) = read_d3d_macros(a.r8) else { return D3DERR_INVALIDCALL }
     run_preprocess_to_blobs(mut state, src, "", defines.view_of(), pp_text_va, pp_err_va)
+}
+
+priv fn preprocess_text_with_opt_include(
+    source: str,
+    source_name: str,
+    defines: [shader_tools.MacroDefine],
+    include_va: u64,
+) -> Result<str, shader_tools.ToolError> needs { D3dxHost } {
+    if include_va != 0u64 {
+        provide { D3dxIncludeAdapter(include_va) } {
+            try shader_tools.preprocess_hlsl_with_resolver(source, source_name, defines)
+        }
+    } else {
+        try shader_tools.preprocess_hlsl(source, source_name, defines)
+    }
+}
+
+priv fn d3dx9_preprocess_shader_unlocked(
+    a: Win64Args,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let include_va = a.r9
+    let pp_text_va = a.try_arg(4u64) ?? 0u64
+    let pp_err_va = a.try_arg(5u64) ?? 0u64
+    zero_opt_out_ptr(pp_text_va)
+    zero_opt_out_ptr(pp_err_va)
+    if pp_text_va == 0u64 || !is_valid_guest_span(pp_text_va, 8u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let src = match read_shader_source(a.rcx, low_u32(a.rdx).to_u64()) {
+        .Ok(s) => move s
+        .Err(_) => return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(defines) = read_d3d_macros(a.r8) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let pp_res = preprocess_text_with_opt_include(src, "", defines.view_of(), include_va)
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let hr = match move pp_res {
+        .Ok(text) => write_cstr_blob(mut st, text, pp_text_va)
+        .Err(err) => {
+            let _ = write_cstr_blob(mut st, err.message(), pp_err_va)
+            match err { .Unsupported { .. } => E_NOTIMPL, _ => E_FAIL }
+        }
+    }
+    D3dxStateLease.put(move st)
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn d3dx10_preprocess_from_memory_unlocked(
+    a: Win64Args,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let include_va = a.try_arg(4u64) ?? 0u64
+    let pump_va = a.try_arg(5u64) ?? 0u64
+    let pp_text_va = a.try_arg(6u64) ?? 0u64
+    let pp_err_va = a.try_arg(7u64) ?? 0u64
+    let p_hr_va = a.try_arg(8u64) ?? 0u64
+    zero_opt_out_ptr(pp_text_va)
+    zero_opt_out_ptr(pp_err_va)
+    if pump_va != 0u64 { write_opt_hr(p_hr_va, E_NOTIMPL); return .Handled(DispatchResult.ok_hr(E_NOTIMPL)) }
+    if pp_text_va == 0u64 || !is_valid_guest_span(pp_text_va, 8u64) {
+        write_opt_hr(p_hr_va, E_INVALIDARG); return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let src = match read_shader_source(a.rcx, a.rdx) {
+        .Ok(s) => move s
+        .Err(hr) => { write_opt_hr(p_hr_va, hr); return .Handled(DispatchResult.ok_hr(hr)) }
+    }
+    let .Some(source_name) = read_opt_shader_str(a.r8) else {
+        write_opt_hr(p_hr_va, E_INVALIDARG); return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let .Some(defines) = read_d3d_macros(a.r9) else {
+        write_opt_hr(p_hr_va, E_INVALIDARG); return .Handled(DispatchResult.ok_hr(E_INVALIDARG))
+    }
+    let pp_res = preprocess_text_with_opt_include(src, source_name, defines.view_of(), include_va)
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let hr = match move pp_res {
+        .Ok(text) => write_cstr_blob(mut st, text, pp_text_va)
+        .Err(err) => {
+            let _ = write_cstr_blob(mut st, err.message(), pp_err_va)
+            match err { .Unsupported { .. } => E_NOTIMPL, _ => E_FAIL }
+        }
+    }
+    D3dxStateLease.put(move st)
+    write_opt_hr(p_hr_va, hr)
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn data_proc_process_unlocked_if_include(
+    this_va: u64,
+    data_va: u64,
+    size: u64,
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return .Some(.StateUnavailable) }
+    let .Some((i, obj)) = take_data_proc(mut st, this_va) else {
+        D3dxStateLease.put(move st)
+        return .None
+    }
+    if obj.include_va == 0u64 {
+        let _ = (try st.ext.data_procs.replace(i, .Some(move obj))).is_ok()
+        D3dxStateLease.put(move st)
+        return .None
+    }
+    let src_name = obj.source_name.clone()
+    let inc_va = obj.include_va
+    let defs: Vec<shader_tools.MacroDefine> = Vec.with_capacity(obj.defines.len())
+    for k in 0u64..obj.defines.len() { defs.push(obj.defines[k].clone()) }
+    let is_compile = match obj.kind { .Compile => true, .Preprocess => false }
+    let is_d3dx11 = obj.is_d3dx11
+    let profile = obj.profile.clone()
+    let entry = obj.entrypoint.clone()
+    let flags1 = obj.flags1
+    let pp_out = obj.pp_out_va
+    let pp_err = obj.pp_err_va
+    obj.processed_ok = false
+    let _ = (try st.ext.data_procs.replace(i, .Some(move obj))).is_ok()
+    D3dxStateLease.put(move st)
+
+    let src = match read_shader_source(data_va, size) {
+        .Ok(s) => move s
+        .Err(e) => {
+            zero_opt_out_ptr(pp_out)
+            zero_opt_out_ptr(pp_err)
+            return .Some(.Handled(DispatchResult.ok_hr(e)))
+        }
+    }
+    let pp_res = preprocess_text_with_opt_include(src, src_name, defs.view_of(), inc_va)
+    let .Some(st2) = D3dxStateLease.take() else { return .Some(.StateUnavailable) }
+    zero_opt_out_ptr(pp_out)
+    zero_opt_out_ptr(pp_err)
+    let out_hr = match move pp_res {
+        .Err(err) => {
+            let _ = write_cstr_blob(mut st2, err.message(), pp_err)
+            match err { .Unsupported { .. } => E_NOTIMPL, _ => E_FAIL }
+        }
+        .Ok(preprocessed) => if !is_compile {
+            write_cstr_blob(mut st2, preprocessed, pp_out)
+        } else if !is_d3dx11 && (profile == "fx_4_0" || profile == "fx_4_1") {
+            match compile_fx10_dxbc(preprocessed, profile == "fx_4_1") {
+                .Ok(bytes) => write_bytes_blob(mut st2, bytes.view_of(), false, pp_out)
+                .Err(msg) => { let _ = write_cstr_blob(mut st2, msg, pp_err); E_FAIL }
+            }
+        } else if entry.is_empty() {
+            let _ = write_cstr_blob(mut st2, "missing shader entry point", pp_err)
+            E_FAIL
+        } else {
+            match (try hlsl_dxbc.compile(preprocessed, src_name, entry, profile, flags1)) {
+                .Ok(outcome) => {
+                    if !outcome.warnings.is_empty() {
+                        let _ = write_cstr_blob(mut st2, outcome.warnings, pp_err)
+                    }
+                    write_bytes_blob(mut st2, outcome.bytecode.view_of(), false, pp_out)
+                }
+                .Err(err) => {
+                    let _ = write_cstr_blob(mut st2, err.message(), pp_err)
+                    if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }
+                }
+            }
+        }
+    }
+    if out_hr == S_OK && take_data_proc(mut st2, this_va) is .Some((i2, obj2)) {
+        obj2.processed_ok = true
+        let _ = (try st2.ext.data_procs.replace(i2, .Some(move obj2))).is_ok()
+    }
+    D3dxStateLease.put(move st2)
+    .Some(.Handled(DispatchResult.ok_hr(out_hr)))
 }
 
 /// `D3DX10CreateDevice(pAdapter, DriverType, Software, Flags, ppDevice) -> HRESULT`.

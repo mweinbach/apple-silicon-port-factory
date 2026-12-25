@@ -636,7 +636,10 @@ def render_dispatch_blood(shard: dict) -> str:
     need_opt_u64 = any(p["outcome_kind"] in ("opt_u64", "opt_to_rax") for p in pkgs)
     need_xmm = any(p["outcome_kind"] == "opt_disp_xmm" for p in pkgs)
     need_read_stack = any(p["args_kind"] == "u64_7" for p in pkgs)
-    need_low_u32 = any(p["args_kind"] == "from_host_call_xmm4_u32" for p in pkgs)
+    need_low_u32 = any(
+        p["args_kind"] == "from_host_call_xmm4_u32" or bool(p.get("reentrant_stateless"))
+        for p in pkgs
+    )
     need_init_fault = any(p["new_kind"] in ("fallible", "init_data_checked") for p in pkgs)
 
     lines = [
@@ -969,6 +972,7 @@ def render_dispatch_blood(shard: dict) -> str:
         lines.extend(["}", ""])
 
         unleased = bool(p.get("unleased_hook", False))
+        reent_sl = p.get("reentrant_stateless")
         # Slot claim/lazy-init/release wrapper
         pkg_needs = [
             "    port_guest_mem.GuestMemSys,",
@@ -976,6 +980,45 @@ def render_dispatch_blood(shard: dict) -> str:
         ]
         if gio:
             pkg_needs.append("    win32_rt_base.GuestIo,")
+        if reent_sl:
+            sl_layer = reent_sl["layer"]
+            sl_cases = reent_sl["cases"]
+            if len(sl_cases) >= MAX_MATCH_ARMS:
+                raise ValueError(f"{p['pkg']}: reentrant_stateless exceeds {MAX_MATCH_ARMS - 1} cases")
+            lines.extend(
+                [
+                    f"priv fn try_reentrant_stateless_{sh}(",
+                    "    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,",
+                    "    req: port_wave_abi.WaveCallReq,",
+                    ") -> Option<port_wave_abi.WaveCallReply> needs {",
+                    *pkg_needs,
+                    "} {",
+                    f"    let base = {mod}.DISPATCH_BASE",
+                    f"    let stride = {mod}.DISPATCH_STRIDE",
+                    "    if req.va < base || stride == 0u64 || ((req.va - base) % stride) != 0u64 {",
+                    "        return .None",
+                    "    }",
+                    "    let id = (req.va - base) / stride",
+                    f"    let a = {mod}.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)",
+                    f"    let rax_opt: Option<u64> = provide {{ {sl_layer} }} {{",
+                    "        match id {",
+                ]
+            )
+            for case in sl_cases:
+                lines.append(f"            {int(case['id'])}u64 => .Some({case['expr']})")
+            lines.extend(
+                [
+                    "            _ => .None",
+                    "        }",
+                    "    }",
+                    "    match rax_opt {",
+                    "        .Some(rax) => .Some(port_wave_abi.WaveCallReply.continue_rax(rax))",
+                    "        .None => .None",
+                    "    }",
+                    "}",
+                    "",
+                ]
+            )
         lines.extend(
             [
                 f"priv fn dispatch_pkg_{sh}(",
@@ -994,9 +1037,12 @@ def render_dispatch_blood(shard: dict) -> str:
                     "    }",
                 ]
             )
+        if reent_sl:
+            lines.append("    let out: DispatchSlotOutcome = sh.with { tbl =>")
+        else:
+            lines.append("    sh.with { tbl =>")
         lines.extend(
             [
-                "    sh.with { tbl =>",
                 f"        match tbl.claim<Vec<{mod}.{st}>>({sc}, 0u64) {{",
                 "            .Claimed { lease, value } => {",
             ]
@@ -1056,6 +1102,21 @@ def render_dispatch_blood(shard: dict) -> str:
                 "            .Invalid => .Invalid",
                 "        }",
                 "    }",
+            ]
+        )
+        if reent_sl:
+            lines.extend(
+                [
+                    f"    if out is .Busy && sh.with({{ tbl => tbl.is_owned_by_self({sc}) }}) {{",
+                    f"        if try_reentrant_stateless_{sh}(sh, req) is .Some(reply) {{",
+                    "            return .Replied(move reply)",
+                    "        }",
+                    "    }",
+                    "    out",
+                ]
+            )
+        lines.extend(
+            [
                 "}",
                 "",
             ]

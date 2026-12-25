@@ -112,6 +112,17 @@ pub fn LayerRegistry.clear(mut reg: LayerRegistry) {
     reg.dispatch_depth = 0u32
 }
 
+/// Clone a snapshot of `reg` (custom registrations and current `dispatch_depth`)
+/// so `port-runner` can release its `D3d12ComState` lease across custom layer
+/// sizing callbacks without aliasing `D3d12ComState`.
+pub fn LayerRegistry.clone_snapshot(reg: LayerRegistry) -> LayerRegistry {
+    let copy: Vec<D3d12LayerRegistration> = Vec.with_capacity(reg.custom.len())
+    for i in 0u64..reg.custom.len() {
+        copy.push(reg.custom[i])
+    }
+    LayerRegistry { custom: move copy, dispatch_depth: reg.dispatch_depth }
+}
+
 pub fn LayerRegistry.lookup(reg: LayerRegistry, index: u32) -> Option<LayerEntry> {
     match index {
         BUILTIN_INDEX_OUTERMOST => .Some(.BuiltinOutermost)
@@ -715,6 +726,128 @@ priv fn d3d12_core_create_layered_device_io(
     )
     st.layers.dispatch_depth = std.u32.saturating_sub(st.layers.dispatch_depth, 1u32)
     hr
+}
+
+/// Evaluate cumulative layered-device size against an owned `LayerRegistry`
+/// snapshot so callers can drop their `D3d12ComState` lease across guest
+/// callbacks.
+pub fn d3d12_core_get_layered_device_size_from_registry_io(
+    reg: LayerRegistry,
+    p_args_va: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, LayeredDeviceHook, win32_rt_base.GuestIo } {
+    if size != LAYERED_CREATION_ARGS_SIZE || reg.dispatch_depth >= MAX_LAYER_DEPTH {
+        return LAYERED_SIZE_ERROR
+    }
+    let .Some(args) = read_layered_args_io(p_args_va) else {
+        return LAYERED_SIZE_ERROR
+    }
+    get_layered_size_step_io(reg, args, reg.dispatch_depth)
+}
+
+/// Snapshot `st.layers` and increment `dispatch_depth` for an unlocked
+/// `D3D12CoreGetLayeredDeviceSize` call. Returns `.None` when at `MAX_LAYER_DEPTH`.
+pub fn D3d12ComState.snapshot_and_enter_layer_dispatch(
+    mut st: D3d12ComState,
+) -> Option<LayerRegistry> {
+    if st.layers.dispatch_depth >= MAX_LAYER_DEPTH {
+        return .None
+    }
+    let snap = st.layers.clone_snapshot()
+    st.layers.dispatch_depth += 1u32
+    .Some(move snap)
+}
+
+/// Decrement `st.layers.dispatch_depth` after an unlocked layered call finishes.
+pub fn D3d12ComState.leave_layer_dispatch(mut st: D3d12ComState) {
+    st.layers.dispatch_depth = std.u32.saturating_sub(st.layers.dispatch_depth, 1u32)
+}
+
+/// Outcome of the locked prefix of split `D3D12CoreCreateLayeredDevice`.
+@derive(Copy)
+pub enum CreateLayeredBegin {
+    Done(u32)
+    InvokeCustom {
+        pub cb: u64
+        pub layer_id: u32
+        pub next_args: LayeredDeviceCreationArgs
+    }
+}
+
+/// Outcome of the locked suffix of split `D3D12CoreCreateLayeredDevice`.
+@derive(Copy, Eq)
+pub enum CreateLayeredFinish {
+    Done(u32)
+    ReleaseGuestAndFail { pub obj_va: u64 }
+}
+
+/// Begin `D3D12CoreCreateLayeredDevice` while holding `st`. Built-in chains
+/// complete immediately (`.Done`). Custom layers validate and increment
+/// `st.layers.dispatch_depth`, returning `.InvokeCustom` so the caller can
+/// release `st` across the guest callback and then call
+/// `d3d12_core_create_layered_device_finish_io`.
+pub fn d3d12_core_create_layered_device_begin_io(
+    mut st: D3d12ComState,
+    p_args_va: u64,
+    size: u64,
+    p_outer_va: u64,
+    riid_va: u64,
+    out_device_va: u64,
+) -> CreateLayeredBegin needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook, win32_rt_base.GuestIo } {
+    if !write_layered_u64_io(out_device_va, 0u64) {
+        return .Done(E_UNEXPECTED)
+    }
+    let .Some((args, layer_id, layer_index, next_args)) = read_layered_args_step_io(p_args_va, size) else {
+        return .Done(E_INVALIDARG)
+    }
+    let .Some(iid) = read_layered_guid_io(riid_va) else { return .Done(E_INVALIDARG) }
+    let .Some(entry) = st.layers.lookup(layer_index) else { return .Done(E_INVALIDARG) }
+    if st.layers.dispatch_depth >= MAX_LAYER_DEPTH {
+        return .Done(E_UNEXPECTED)
+    }
+    if entry is .Custom(creg) {
+        if layer_id != creg.layer_id || !LayeredDeviceHook.valid_callback(creg.pfn_create_layered_device) {
+            return .Done(E_INVALIDARG)
+        }
+        st.layers.dispatch_depth += 1u32
+        return .InvokeCustom { cb: creg.pfn_create_layered_device, layer_id, next_args }
+    }
+    st.layers.dispatch_depth += 1u32
+    let hr = create_layered_device_inner_io(
+        mut st, args, layer_id, entry, next_args, p_outer_va, riid_va, iid, out_device_va,
+    )
+    st.layers.dispatch_depth = std.u32.saturating_sub(st.layers.dispatch_depth, 1u32)
+    .Done(hr)
+}
+
+/// Finish a custom `D3D12CoreCreateLayeredDevice` after the unlocked guest
+/// callback returns `(hr, produced)`. Decrements `st.layers.dispatch_depth`,
+/// stores `produced` into `out_device_va` (subpage-safely), releases
+/// runtime-owned objects on revoked output pages, and returns
+/// `.ReleaseGuestAndFail` for non-runtime guest wrappers so the caller can
+/// invoke validated guest `IUnknown::Release` after releasing `st`.
+pub fn d3d12_core_create_layered_device_finish_io(
+    mut st: D3d12ComState,
+    hr: u32,
+    produced: u64,
+    out_device_va: u64,
+) -> CreateLayeredFinish needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    st.layers.dispatch_depth = std.u32.saturating_sub(st.layers.dispatch_depth, 1u32)
+    if hr >= 0x8000_0000u32 {
+        let _ = write_layered_u64_io(out_device_va, 0u64)
+        return .Done(hr)
+    }
+    if write_layered_u64_io(out_device_va, produced) {
+        return .Done(hr)
+    }
+    if produced != 0u64 {
+        if st.resolve_handle(produced).is_some() {
+            let _ = com_release(mut st, produced)
+            return .Done(E_UNEXPECTED)
+        }
+        return .ReleaseGuestAndFail { obj_va: produced }
+    }
+    .Done(E_UNEXPECTED)
 }
 
 /// Create a layered D3D12 device backed by `d3d12_create_device` (built-in

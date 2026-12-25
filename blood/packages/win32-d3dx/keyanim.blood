@@ -777,3 +777,47 @@ priv fn keyanim_has_callback_between(state: D3dxState, va: u64, pos0: f64, pos1:
     }
     false
 }
+
+@derive(Copy)
+priv struct PendingAnimCb {
+    track: u32
+    data_va: u64
+    order_t: f64
+}
+
+/// Collect callback keys fired on `(pos0, pos1]` (half-open on the left so
+/// adjacent piecewise integration segments never double-fire a boundary key),
+/// tagging each entry with its interpolated firing time for ordering.
+priv fn keyanim_collect_callbacks(
+    state: D3dxState,
+    va: u64,
+    pos0: f64,
+    pos1: f64,
+    t_seg_start: f64,
+    t_seg_end: f64,
+    track: u32,
+    mut out: Vec<PendingAnimCb>,
+) {
+    let .Some(.KeyAnim(idx)) = state.ext.ext_objects.lookup(va) else { return }
+    let .Some(.Some(obj)) = state.ext.keyanims.get_view(idx.to_u64()) else { return }
+    if obj.callbacks.is_empty() || obj.ticks_per_sec <= 0.0 || pos1 <= pos0 { return }
+    let period = keyanim_period(obj)
+    let span = pos1 - pos0
+    let cbv = obj.callbacks.view_of()
+    for i in 0u64..cbv.len() {
+        let base = cbv[i].time.to_f64() / obj.ticks_per_sec
+        if obj.playback == D3DXPLAY_LOOP && period > 0.0 {
+            let cyc = std.f64.floor((pos0 - base) / period)
+            for d in -1i64..=3i64 {
+                let c = base + (cyc + d.to_f64()) * period
+                if c > pos0 && c <= pos1 {
+                    let u = (c - pos0) / span
+                    out.push(PendingAnimCb { track, data_va: cbv[i].data_va, order_t: t_seg_start + (t_seg_end - t_seg_start) * u })
+                }
+            }
+        } else if base > pos0 && base <= pos1 {
+            let u = (base - pos0) / span
+            out.push(PendingAnimCb { track, data_va: cbv[i].data_va, order_t: t_seg_start + (t_seg_end - t_seg_start) * u })
+        }
+    }
+}

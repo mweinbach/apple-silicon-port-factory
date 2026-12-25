@@ -241,5 +241,34 @@ test "TLS mirroring Win64 args and std.hot handle helpers round-trip" {
         let .Some(taken) = handle_take<DemoState>(h) else { assert false; return }
         assert taken.counter == 12u64
         assert handle_with<DemoState, u64>(h) { s => s.counter } == .Invalid
+
+        // ShardPkgTable.is_owned_by_self lifecycle.
+        let tbl = ShardPkgTable.new(1u64)
+        assert tbl.install<DemoState>(0u64, DemoState { counter: 1u64 })
+        assert !tbl.is_owned_by_self(0u64)
+        assert !tbl.is_owned_by_self(1u64)
+        let claimed = false
+        let owned_inside = false
+        let saw_reent = false
+        match tbl.claim<DemoState>(0u64, 0u64) {
+            .Claimed { lease, value } => {
+                claimed = true
+                owned_inside = tbl.is_owned_by_self(0u64)
+                match tbl.try_claim<DemoState>(0u64) {
+                    .Claimed { lease: l2, value: v2 } => {
+                        tbl.release<DemoState>(0u64, move l2, move v2)
+                    }
+                    .Reentrant => { saw_reent = true }
+                    .Invalid | .Contended => {}
+                }
+                tbl.release<DemoState>(0u64, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+        assert claimed && owned_inside && saw_reent
+        assert !tbl.is_owned_by_self(0u64)
+        tbl.begin_destroy()
+        assert !tbl.is_owned_by_self(0u64)
+        assert tbl.take<DemoState>(0u64).is_some()
     }
 }

@@ -516,3 +516,95 @@ priv fn dispatch_skin9_slot(
     let _ = (try state.ext.skin9s.replace(i, .Some(move obj))).is_ok()
     res
 }
+
+/// Unlocked `ID3DXSkinInfo::GetMaxFaceInfluences(pIB, NumFaces, pMaxFaceInfluences)`:
+/// snapshots per-vertex active bone sets and releases `D3dxState` before
+/// calling `IDirect3DIndexBuffer9::{GetDesc(13), Lock(11), Unlock(12)}` so
+/// guest callbacks can re-enter `ID3DXSkinInfo` (e.g. `GetNumBones`).
+priv fn skin9_get_max_face_influences_unlocked(
+    this_va: u64,
+    ib_va: u64,
+    num_faces: u32,
+    out_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if ib_va == 0u64 || out_va == 0u64 || !is_valid_guest_span(out_va, 4u64) {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some(.Skin9(idx)) = st.ext.ext_objects.lookup(this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(.Some(obj)) = st.ext.skin9s.get_view(idx.to_u64()) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let nv = obj.num_vertices.to_u64()
+    let min_w = obj.min_influence
+    let per_v: Vec<Vec<u32>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv { per_v.push(Vec.new()) }
+    for b in 0u64..obj.bones.len() {
+        let inf = obj.bones[b].influences.view_of()
+        for k in 0u64..inf.len() {
+            if inf[k].weight >= min_w && inf[k].vertex.to_u64() < nv {
+                per_v[inf[k].vertex.to_u64()].push(b.to_u32())
+            }
+        }
+    }
+    D3dxStateLease.put(move st)
+
+    let .Some(sc) = d3dx_scratch_alloc(64u64) else {
+        return .Handled(DispatchResult.ok_hr(E_OUTOFMEMORY))
+    }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    let ptr_va = sc.0 + 32u64
+    let da: [u64; 1] = [desc_va]
+    let .Some(dhr) = d3dx_call_com_hr(ib_va, 13u64, da) else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    if dhr < 0i32 { return .Handled(DispatchResult.ok_hr(dhr)) }
+    let fmt = d3dx_rd_u32_unchecked(desc_va)
+    let sz = d3dx_rd_u32_unchecked(desc_va + 16u64).to_u64()
+    let is_32 = if fmt == 101u32 { false } else if fmt == 102u32 { true } else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let elem_sz = if is_32 { 4u64 } else { 2u64 }
+    let .Some(cnt) = checked_mul64(num_faces.to_u64(), 3u64) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(need_bytes) = checked_mul64(cnt, elem_sz) else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    if need_bytes > sz { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+    d3dx_wr_u64_unchecked(ptr_va, 0u64)
+    let la: [u64; 4] = [0u64, sz, ptr_va, D3DPOOL_LOCK_READONLY]
+    let .Some(lhr) = d3dx_call_com_hr(ib_va, 11u64, la) else {
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    if lhr < 0i32 { return .Handled(DispatchResult.ok_hr(lhr)) }
+    let ib_ptr = d3dx_rd_u64_unchecked(ptr_va)
+    let idx_opt = mesh_read_indices(ib_ptr, cnt, is_32)
+    let empty: [u64; 0] = []
+    let _ = d3dx_call_com_hr(ib_va, 12u64, empty)
+    let .Some(indices) = idx_opt else {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let best: u32 = 0u32
+    let seen: Vec<u32> = Vec.new()
+    for f in 0u64..num_faces.to_u64() {
+        seen.clear()
+        for c in 0u64..3u64 {
+            let v = indices[f * 3u64 + c].to_u64()
+            if v >= nv { return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL)) }
+            let bs = per_v[v].view_of()
+            for k in 0u64..bs.len() {
+                let b = bs[k]
+                if !seen.contains(b) { seen.push(b) }
+            }
+        }
+        if seen.len().to_u32() > best { best = seen.len().to_u32() }
+    }
+    let _ = guest_wr_u32(out_va, best)
+    .Handled(DispatchResult.ok_hr(S_OK))
+}

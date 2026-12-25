@@ -3172,41 +3172,7 @@ priv fn dispatch_ext_media_input(
             finish_opt_u64(h, target, res)
         }
         .Bink2(va) => dispatch_ext_bink2(h, ext, target, va, rcx, rdx, r8, r9, rsp)
-        .D3dx(va) => {
-            let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3dx) }) {
-                .Ready(s) => {
-                    let cur_vfs_gen = load_vfs_gen(h)
-                    let prev_gen = std.sync.Shared.with(ext.inner) { ex => ex.d3dx_vfs_gen.load(.Acquire) }
-                    if prev_gen != cur_vfs_gen {
-                        if make_vfs_snapshot(h) is .Some(vfs) {
-                            s.set_vfs(move vfs)
-                            std.sync.Shared.with(ext.inner) { ex => ex.d3dx_vfs_gen.store(cur_vfs_gen, .Release) }
-                        }
-                    }
-                    move s
-                }
-                .Init => {
-                    let cur_vfs_gen = load_vfs_gen(h)
-                    let .Ok(s) = try win32_d3dx.D3dxState.new() else {
-                        std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3dx) }
-                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3dx init failed" })
-                    }
-                    if make_vfs_snapshot(h) is .Some(vfs) {
-                        s.set_vfs(move vfs)
-                        std.sync.Shared.with(ext.inner) { ex => ex.d3dx_vfs_gen.store(cur_vfs_gen, .Release) }
-                    }
-                    move s
-                }
-                .Busy => return reentrant_busy_action(h, "win32-d3dx")
-            }
-            let args = win32_d3dx.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-            let res = win32_d3dx.dispatch_token_with_fs(mut st, va, args)
-            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3dx, sg_h) }
-            match res {
-                .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
-                .None => finish_opt_u64(h, target, .None)
-            }
-        }
+        .D3dx(va) => dispatch_ext_d3dx_reentrant(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         .GpuVendor(va) => dispatch_ext_gpu_vendor(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
         .Gdiplus(va) => {
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.gdiplus) }) {
@@ -3225,7 +3191,10 @@ priv fn dispatch_ext_media_input(
                 .Busy => return reentrant_busy_action(h, "win32-gdiplus")
             }
             let args = win32_gdiplus.Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
-            let res = win32_gdiplus.dispatch_gdiplus(mut st, va, args)
+            let gp_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
+            let res = provide { RunnerGdipStreamHook(move gp_hook_st) } {
+                win32_gdiplus.dispatch_gdiplus_with_hooks(mut st, va, args)
+            }
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.gdiplus, sg_h) }
             match res {
                 .Some(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
@@ -3780,35 +3749,9 @@ priv fn dispatch_ext_d3d12(
     let layer_lo = win32_d3d12_com.DISPATCH_BASE + 8u64 * win32_d3d12_com.DISPATCH_STRIDE
     let layer_hi = win32_d3d12_com.DISPATCH_BASE + 10u64 * win32_d3d12_com.DISPATCH_STRIDE
     if va >= layer_lo && va <= layer_hi {
-        let args_l = win32_d3d12_com.Win64Args.from_host_call_xmm(
-            rcx, rdx, r8, r9, rsp,
-            low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+        return dispatch_ext_d3d12_layered(
+            h, ext, target, va, layer_lo, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3,
         )
-        let lay_busy = false
-        let .Some(st_l) = take_or_init_d3d12_com_flagged(h, ext, mut lay_busy) else {
-            if lay_busy {
-                let _ = reentrant_busy_action(h, "win32-d3d12-com layered")
-                let busy_rax = if va == layer_lo + win32_d3d12_com.DISPATCH_STRIDE {
-                    win32_d3d12_com.LAYERED_SIZE_ERROR
-                } else {
-                    win32_d3d12_com.E_UNEXPECTED.to_u64()
-                }
-                return .Continue { rax: busy_rax }
-            }
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
-        }
-        let lay_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
-        let res_l = provide {
-            RunnerLayeredDeviceHook(move lay_hook_st),
-            RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
-        } {
-            win32_d3d12_com.dispatch_va_with_layers_and_io(mut st_l, va, args_l)
-        }
-        if st_l.trace_has_pending_flush() {
-            let _ = (try st_l.flush_trace_pending()).is_ok()
-        }
-        put_ext_lazy_with(ext, move st_l) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
-        return finish_opt_u64(h, target, res_l)
     }
     if va == win32_d3d12_com.com_slot_va(.Device, 11u64) {
         return dispatch_d3d12_create_pso_unlocked(h, ext, va, .Compute, rcx, rdx, r8, r9, cpu.rip)

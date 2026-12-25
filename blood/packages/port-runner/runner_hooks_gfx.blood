@@ -293,12 +293,25 @@ priv layer RunnerLayeredDeviceHook(
         if addr < 0x10000u64 {
             return false
         }
-        let vm_exec = if std.sync.Shared.with(st.h.inner, { ri_h => take_slot_mt(st.h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
-            let ok = match nt.vm.host_prot_at(addr) {
-                .Some(p) => (p & port_guest_mem.PROT_EXEC) != 0u32
-                .None => false
+        let vm_exec = if acquire_burst_page(st.h) is .Some(page) {
+            let tmp = page.0
+            let qst = if std.sync.Shared.with(st.h.inner, { ri_h => take_slot_mt(st.h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let s = win32_ntdll.nt_query_virtual_memory(
+                    nt, std.u64.MAX, addr, 0u32, tmp, WAVE_HOST_MBI_SIZE, 0u64,
+                )
+                put_slot_with(st.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                s
+            } else {
+                -1i32
             }
-            put_slot_with(st.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            let ok = if qst >= 0i32 {
+                let state = port_guest_mem.GuestMemSys.rd_u32(tmp + 32u64)
+                let prot = port_guest_mem.GuestMemSys.rd_u32(tmp + 36u64)
+                state == 0x1000u32 && (prot & 0x100u32) == 0u32 && win32_ntdll.is_exec_protect(prot)
+            } else {
+                false
+            }
+            release_burst_page(st.h, page)
             ok
         } else {
             false

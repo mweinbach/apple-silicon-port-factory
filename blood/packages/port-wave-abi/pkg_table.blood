@@ -117,6 +117,18 @@ pub fn ShardPkgTable.owner_tid(t: ShardPkgTable, slot: u64) -> u64 {
     t.owners[slot].load(.Acquire)
 }
 
+/// Return `true` iff `t` is not destroying and the calling OS thread currently
+/// holds the exclusive lease on `slot`.
+pub fn ShardPkgTable.is_owned_by_self(
+    t: ShardPkgTable,
+    slot: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if slot >= t.count || t.is_destroying() {
+        return false
+    }
+    t.owners[slot].load(.Acquire) == self_tid_nonzero()
+}
+
 /// Mark the table as destroying so blocked `claim` callers return `.Invalid`.
 pub fn ShardPkgTable.begin_destroy(t: ShardPkgTable) {
     t.destroying.store(1u64, .Release)

@@ -25,7 +25,9 @@ priv const COM_SKIN9_BASE_INDEX: u64 = 0x320
 priv const SKIN9_VTABLE_SLOTS: u64 = 27
 priv const COM_ANIM_CTRL_BASE_INDEX: u64 = 0x340
 priv const ANIM_CTRL_VTABLE_SLOTS: u64 = 42
-priv const EXT_COM_DISPATCH_END_INDEX: u64 = COM_ANIM_CTRL_BASE_INDEX + ANIM_CTRL_VTABLE_SLOTS
+priv const COM_PRT_COMP_BASE_INDEX: u64 = 0x370
+priv const PRT_COMP_VTABLE_SLOTS: u64 = 17
+priv const EXT_COM_DISPATCH_END_INDEX: u64 = COM_PRT_COMP_BASE_INDEX + PRT_COMP_VTABLE_SLOTS
 
 priv const VTABLE_OFF_SKIN10: u64 = 0x100
 priv const VTABLE_OFF_KEYANIM: u64 = 0x1C0
@@ -37,6 +39,7 @@ priv const VTABLE_OFF_DATA_PROC: u64 = 0x400
 priv const VTABLE_OFF_PRT_BUF: u64 = 0x420
 priv const VTABLE_OFF_SKIN9: u64 = 0x4E0
 priv const VTABLE_OFF_ANIM_CTRL: u64 = 0x5C0
+priv const VTABLE_OFF_PRT_COMP: u64 = 0x720
 
 priv const KIND_SKIN10: u64 = 3
 priv const KIND_KEYANIM: u64 = 4
@@ -48,6 +51,7 @@ priv const KIND_DATA_PROC: u64 = 9
 priv const KIND_PRT_BUF: u64 = 10
 priv const KIND_SKIN9: u64 = 11
 priv const KIND_ANIM_CTRL: u64 = 12
+priv const KIND_PRT_COMP: u64 = 13
 
 @derive(Copy, Eq)
 priv enum ExtObjectRef {
@@ -61,6 +65,7 @@ priv enum ExtObjectRef {
     PrtBuf(u32)
     Skin9(u32)
     AnimCtrl(u32)
+    PrtCompBuf(u32)
 }
 
 @derive(Copy, Eq)
@@ -75,6 +80,7 @@ priv enum ExtComKind {
     PrtBuf
     Skin9
     AnimCtrl
+    PrtCompBuf
 }
 
 priv struct D3dxExtState {
@@ -88,6 +94,7 @@ priv struct D3dxExtState {
     prt_bufs: Vec<Option<PrtBufObj>>
     skin9s: Vec<Option<Skin9Obj>>
     anim_ctrls: Vec<Option<AnimCtrlObj>>
+    prt_comps: Vec<Option<PrtCompBufObj>>
     ext_objects: Map<u64, ExtObjectRef>
     target_name_vas: Vec<u64>
 }
@@ -104,6 +111,7 @@ priv fn ext_state_new() -> D3dxExtState {
         prt_bufs: Vec.new()
         skin9s: Vec.new()
         anim_ctrls: Vec.new()
+        prt_comps: Vec.new()
         ext_objects: Map.new()
         target_name_vas: Vec.new()
     }
@@ -120,6 +128,7 @@ priv fn ext_state_clear(mut ext: D3dxExtState) {
     ext.prt_bufs.clear()
     ext.skin9s.clear()
     ext.anim_ctrls.clear()
+    ext.prt_comps.clear()
     ext.ext_objects.clear()
     ext.target_name_vas.clear()
 }
@@ -139,6 +148,7 @@ priv fn populate_ext_vtables(
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_PRT_BUF, base, stride, COM_PRT_BUF_BASE_INDEX, PRT_BUF_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_SKIN9, base, stride, COM_SKIN9_BASE_INDEX, SKIN9_VTABLE_SLOTS)?
     write_raw_vtable_entries(vtable_va + VTABLE_OFF_ANIM_CTRL, base, stride, COM_ANIM_CTRL_BASE_INDEX, ANIM_CTRL_VTABLE_SLOTS)?
+    write_raw_vtable_entries(vtable_va + VTABLE_OFF_PRT_COMP, base, stride, COM_PRT_COMP_BASE_INDEX, PRT_COMP_VTABLE_SLOTS)?
 }
 
 priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind, u64)> {
@@ -176,6 +186,9 @@ priv fn decode_ext_com_va(base: u64, stride: u64, va: u64) -> Option<(ExtComKind
     if idx >= COM_ANIM_CTRL_BASE_INDEX && idx < COM_ANIM_CTRL_BASE_INDEX + ANIM_CTRL_VTABLE_SLOTS {
         return .Some((.AnimCtrl, idx - COM_ANIM_CTRL_BASE_INDEX))
     }
+    if idx >= COM_PRT_COMP_BASE_INDEX && idx < COM_PRT_COMP_BASE_INDEX + PRT_COMP_VTABLE_SLOTS {
+        return .Some((.PrtCompBuf, idx - COM_PRT_COMP_BASE_INDEX))
+    }
     .None
 }
 
@@ -196,6 +209,7 @@ priv fn dispatch_ext_com_kind(
         .PrtBuf => dispatch_prt_buf_slot(mut state, slot, a)
         .Skin9 => dispatch_skin9_slot(mut state, slot, a)
         .AnimCtrl => dispatch_anim_ctrl_slot(mut state, slot, a)
+        .PrtCompBuf => dispatch_prt_comp_slot(mut state, slot, a)
     }
 }
 
@@ -301,6 +315,10 @@ priv fn dispatch_ext_export_with_fs(
         "D3DXSavePRTBufferToFileW" => .Some(DispatchResult.ok_hr(d3dx_save_prt_buffer_to_file(state, a.rcx, a.rdx, true)))
         "D3DXLoadPRTBufferFromFileA" => .Some(DispatchResult.ok_hr(d3dx_load_prt_buffer_from_file(mut state, a.rcx, a.rdx, false)))
         "D3DXLoadPRTBufferFromFileW" => .Some(DispatchResult.ok_hr(d3dx_load_prt_buffer_from_file(mut state, a.rcx, a.rdx, true)))
+        "D3DXSavePRTCompBufferToFileA" => .Some(DispatchResult.ok_hr(d3dx_save_prt_comp_buffer_to_file(state, a.rcx, a.rdx, false)))
+        "D3DXSavePRTCompBufferToFileW" => .Some(DispatchResult.ok_hr(d3dx_save_prt_comp_buffer_to_file(state, a.rcx, a.rdx, true)))
+        "D3DXLoadPRTCompBufferFromFileA" => .Some(DispatchResult.ok_hr(d3dx_load_prt_comp_buffer_from_file(mut state, a.rcx, a.rdx, false)))
+        "D3DXLoadPRTCompBufferFromFileW" => .Some(DispatchResult.ok_hr(d3dx_load_prt_comp_buffer_from_file(mut state, a.rcx, a.rdx, true)))
         _ => .None
     }
 }

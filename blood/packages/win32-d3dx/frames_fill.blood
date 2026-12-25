@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 D3DX9 frame hierarchy callbacks
+/// (`D3DXFrameRegisterNamedMatrices`, `D3DXFrameDestroy`,
+/// `D3DXFrameCalculateBoundingSphere`) and CPU procedural texture filling
+/// (`D3DXFillTexture`, `D3DXFillCubeTexture`, `D3DXFillVolumeTexture`) via
+/// `D3dxHost` with `D3dxState` unlocked across all callbacks.
+namespace win32_d3dx
+
+priv const FRAME_OFF_MATRIX: u64 = 8u64
+priv const FRAME_OFF_MESH_CONTAINER: u64 = 72u64
+priv const MC_OFF_MESH_TYPE: u64 = 8u64
+priv const MC_OFF_MESH_PTR: u64 = 16u64
+priv const MC_OFF_NEXT: u64 = 64u64
+priv const D3DXMESHTYPE_MESH: u32 = 1u32
+
+priv const ALLOC_SLOT_DESTROY_FRAME: u64 = 2u64
+priv const ALLOC_SLOT_DESTROY_MC: u64 = 3u64
+priv const CTRL_SLOT_REGISTER_OUTPUT: u64 = 7u64
+
+priv const D3DLOCK_DISCARD_FLAG: u64 = 0x2000u64
+
+priv const TEX_SLOT_GET_LEVEL_COUNT: u64 = 13u64
+priv const TEX_SLOT_GET_LEVEL_DESC: u64 = 17u64
+priv const TEX_SLOT_GET_SURFACE_LEVEL: u64 = 18u64
+priv const TEX_SLOT_LOCK_RECT: u64 = 19u64
+priv const TEX_SLOT_UNLOCK_RECT: u64 = 20u64
+priv const SURF_SLOT_RELEASE: u64 = 2u64
+priv const SURF_SLOT_LOCK_RECT: u64 = 13u64
+priv const SURF_SLOT_UNLOCK_RECT: u64 = 14u64
+
+priv fn d3dx_frame_register_named_matrices_unlocked(
+    root_va: u64,
+    ctrl_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    if root_va == 0u64 || ctrl_va == 0u64 {
+        return .Handled(DispatchResult.ok_hr(S_OK))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let owned_res: Option<i32> = if st.ext.ext_objects.lookup(ctrl_va) is .Some(.AnimCtrl(_)) {
+        .Some(d3dx_frame_register_named_matrices(mut st, root_va, ctrl_va))
+    } else {
+        .None
+    }
+    D3dxStateLease.put(move st)
+    if owned_res is .Some(hr) {
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    let stack: Vec<u64> = [root_va]
+    let visited: Set<u64> = Set.new()
+    while !stack.is_empty() && visited.len() < MAX_FRAME_NODES {
+        let .Ok(cur) = try stack.pop() else { break }
+        if cur == 0u64 || !visited.insert(cur) { continue }
+        if guest_rd_u64(cur + FRAME_OFF_NAME) is .Some(n_va) && n_va != 0u64 {
+            let extra: [u64; 5] = [n_va, cur + FRAME_OFF_MATRIX, 0u64, 0u64, 0u64]
+            let .Some(hr) = d3dx_call_com_hr(ctrl_va, CTRL_SLOT_REGISTER_OUTPUT, extra) else {
+                return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+            }
+            if hr < 0i32 { return .Handled(DispatchResult.ok_hr(hr)) }
+        }
+        if guest_rd_u64(cur + FRAME_OFF_SIBLING) is .Some(sib) && sib != 0u64 { stack.push(sib) }
+        if guest_rd_u64(cur + FRAME_OFF_FIRST_CHILD) is .Some(ch) && ch != 0u64 { stack.push(ch) }
+    }
+    .Handled(DispatchResult.ok_hr(S_OK))
+}
+
+priv fn frame_destroy_rec(
+    frame_va: u64,
+    alloc_va: u64,
+    mut visited: Set<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if frame_va == 0u64 || visited.len() >= MAX_FRAME_NODES || !visited.insert(frame_va) {
+        return S_OK
+    }
+    let sib = guest_rd_u64(frame_va + FRAME_OFF_SIBLING) ?? 0u64
+    let ch = guest_rd_u64(frame_va + FRAME_OFF_FIRST_CHILD) ?? 0u64
+    let mc = guest_rd_u64(frame_va + FRAME_OFF_MESH_CONTAINER) ?? 0u64
+    if ch != 0u64 {
+        let hr = frame_destroy_rec(ch, alloc_va, mut visited)
+        if hr < 0i32 { return hr }
+        let _ = guest_wr_u64(frame_va + FRAME_OFF_FIRST_CHILD, 0u64)
+    }
+    let cur_mc = mc
+    let mc_steps: u64 = 0u64
+    while cur_mc != 0u64 && mc_steps < MAX_FRAME_NODES {
+        let next_mc = guest_rd_u64(cur_mc + MC_OFF_NEXT) ?? 0u64
+        let a: [u64; 1] = [cur_mc]
+        let .Some(hr) = d3dx_call_com_hr(alloc_va, ALLOC_SLOT_DESTROY_MC, a) else { return E_NOTIMPL }
+        if hr < 0i32 { return hr }
+        cur_mc = next_mc
+        mc_steps += 1u64
+    }
+    let _ = guest_wr_u64(frame_va + FRAME_OFF_MESH_CONTAINER, 0u64)
+    let _ = guest_wr_u64(frame_va + FRAME_OFF_FIRST_CHILD, 0u64)
+    let _ = guest_wr_u64(frame_va + FRAME_OFF_SIBLING, 0u64)
+    let fa: [u64; 1] = [frame_va]
+    let .Some(hr) = d3dx_call_com_hr(alloc_va, ALLOC_SLOT_DESTROY_FRAME, fa) else { return E_NOTIMPL }
+    if hr < 0i32 { return hr }
+    if sib != 0u64 {
+        return frame_destroy_rec(sib, alloc_va, mut visited)
+    }
+    S_OK
+}
+
+priv fn d3dx_frame_destroy_unlocked(
+    root_va: u64,
+    alloc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if root_va == 0u64 { return S_OK }
+    if alloc_va == 0u64 { return D3DERR_INVALIDCALL }
+    let visited: Set<u64> = Set.new()
+    frame_destroy_rec(root_va, alloc_va, mut visited)
+}
+
+priv fn transform_point_mat4(p: Vec3, m: Mat4) -> Vec3 {
+    Vec3 {
+        x: p.x * m.m[0] + p.y * m.m[4] + p.z * m.m[8] + m.m[12]
+        y: p.x * m.m[1] + p.y * m.m[5] + p.z * m.m[9] + m.m[13]
+        z: p.x * m.m[2] + p.y * m.m[6] + p.z * m.m[10] + m.m[14]
+    }
+}
+
+priv fn collect_mesh_points_unlocked(
+    mesh_va: u64,
+    world: Mat4,
+    sc: (u64, u64),
+    mut pts: Vec<Vec3>,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let empty: [u64; 0] = []
+    let .Some(nv_u) = d3dx_call_com(mesh_va, MESH_SLOT_GET_NUM_VERTS, empty) else { return E_NOTIMPL }
+    let .Some(st_u) = d3dx_call_com(mesh_va, MESH_SLOT_GET_STRIDE, empty) else { return E_FAIL }
+    let nv = low_u32(nv_u).to_u64()
+    let stride = low_u32(st_u).to_u64()
+    if nv == 0u64 { return S_OK }
+    let .Some(decl) = mesh_read_decl_unlocked(mesh_va, sc.0 + 64u64) else { return D3DERR_INVALIDCALL }
+    let .Some(pos_off) = d3dx_find_decl_offset(decl.view_of(), D3DDECLUSAGE_POSITION, D3DDECLTYPE_FLOAT3) else {
+        return D3DERR_INVALIDCALL
+    }
+    d3dx_wr_u64_unchecked(sc.0, 0u64)
+    let lv: [u64; 2] = [D3DPOOL_LOCK_READONLY, sc.0]
+    let .Some(lhr) = d3dx_call_com_hr(mesh_va, MESH_SLOT_LOCK_VB, lv) else { return E_FAIL }
+    if lhr < 0i32 { return lhr }
+    let vb_ptr = d3dx_rd_u64_unchecked(sc.0)
+    let hr = S_OK
+    for v in 0u64..nv {
+        let .Some(p) = guest_read_vec3(vb_ptr + v * stride + pos_off) else { hr = D3DERR_INVALIDCALL; break }
+        pts.push(transform_point_mat4(p, world))
+    }
+    let _ = d3dx_call_com_hr(mesh_va, MESH_SLOT_UNLOCK_VB, empty)
+    hr
+}
+
+priv fn frame_collect_rec(
+    frame_va: u64,
+    parent_world: Mat4,
+    sc: (u64, u64),
+    mut visited: Set<u64>,
+    mut pts: Vec<Vec3>,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if frame_va == 0u64 || visited.len() >= MAX_FRAME_NODES || !visited.insert(frame_va) {
+        return S_OK
+    }
+    let .Some(local) = guest_read_mat4(frame_va + FRAME_OFF_MATRIX) else { return D3DERR_INVALIDCALL }
+    let world = mat4_mul(local, parent_world)
+    let cur_mc = guest_rd_u64(frame_va + FRAME_OFF_MESH_CONTAINER) ?? 0u64
+    let steps: u64 = 0u64
+    while cur_mc != 0u64 && steps < MAX_FRAME_NODES {
+        let mtype = d3dx_guest_read_u32_opt(cur_mc + MC_OFF_MESH_TYPE) ?? 0u32
+        let mptr = guest_rd_u64(cur_mc + MC_OFF_MESH_PTR) ?? 0u64
+        if mptr != 0u64 {
+            if mtype == D3DXMESHTYPE_MESH {
+                let hr = collect_mesh_points_unlocked(mptr, world, sc, mut pts)
+                if hr < 0i32 { return hr }
+            }
+        }
+        cur_mc = guest_rd_u64(cur_mc + MC_OFF_NEXT) ?? 0u64
+        steps += 1u64
+    }
+    let ch = guest_rd_u64(frame_va + FRAME_OFF_FIRST_CHILD) ?? 0u64
+    if ch != 0u64 {
+        let hr = frame_collect_rec(ch, world, sc, mut visited, mut pts)
+        if hr < 0i32 { return hr }
+    }
+    let sib = guest_rd_u64(frame_va + FRAME_OFF_SIBLING) ?? 0u64
+    if sib != 0u64 {
+        let hr = frame_collect_rec(sib, parent_world, sc, mut visited, mut pts)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn d3dx_frame_calc_bounding_sphere_unlocked(
+    root_va: u64,
+    p_center: u64,
+    p_radius: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if p_center == 0u64 || p_radius == 0u64 { return D3DERR_INVALIDCALL }
+    if root_va == 0u64 {
+        let _ = d3dx_guest_write_vec3_opt(p_center, Vec3.default())
+        let _ = d3dx_guest_write_f32_opt(p_radius, 0.0f32)
+        return S_OK
+    }
+    let .Some(sc) = d3dx_scratch_alloc(1024u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let visited: Set<u64> = Set.new()
+    let pts: Vec<Vec3> = Vec.new()
+    let hr = frame_collect_rec(root_va, Mat4.identity(), sc, mut visited, mut pts)
+    if hr < 0i32 { return hr }
+    if pts.is_empty() {
+        let _ = d3dx_guest_write_vec3_opt(p_center, Vec3.default())
+        let _ = d3dx_guest_write_f32_opt(p_radius, 0.0f32)
+        return S_OK
+    }
+    let min_x = pts[0].x; let max_x = pts[0].x
+    let min_y = pts[0].y; let max_y = pts[0].y
+    let min_z = pts[0].z; let max_z = pts[0].z
+    for i in 1u64..pts.len() {
+        let p = pts[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let c = Vec3 {
+        x: (min_x + max_x) * 0.5f32
+        y: (min_y + max_y) * 0.5f32
+        z: (min_z + max_z) * 0.5f32
+    }
+    let max_d2 = 0.0f32
+    for i in 0u64..pts.len() {
+        let dx = pts[i].x - c.x
+        let dy = pts[i].y - c.y
+        let dz = pts[i].z - c.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 > max_d2 { max_d2 = d2 }
+    }
+    let _ = d3dx_guest_write_vec3_opt(p_center, c)
+    let _ = d3dx_guest_write_f32_opt(p_radius, std.f32.sqrt(max_d2))
+    S_OK
+}
+
+priv fn fill_fmt_bpp(fmt: u32) -> u64 {
+    match fmt {
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_A8B8G8R8 | D3DFMT_X8B8G8R8 | D3DFMT_R32F => 4u64
+        D3DFMT_G32R32F => 8u64
+        D3DFMT_A32B32G32R32F => 16u64
+        _ => 0u64
+    }
+}
+
+priv fn clamp_u8_f32(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { return 0u32 }
+    if v >= 1.0f32 { return 255u32 }
+    (v * 255.0f32 + 0.5f32).to_u32_sat()
+}
+
+priv fn write_fill_texel(dst: u64, fmt: u32, r: f32, g: f32, b: f32, a: f32) needs { port_guest_mem.GuestMemSys } {
+    match fmt {
+        D3DFMT_A8R8G8B8 => {
+            let w = (clamp_u8_f32(a) << 24u32) | (clamp_u8_f32(r) << 16u32) | (clamp_u8_f32(g) << 8u32) | clamp_u8_f32(b)
+            d3dx_wr_u32_unchecked(dst, w)
+        }
+        D3DFMT_X8R8G8B8 => {
+            let w = 0xFF00_0000u32 | (clamp_u8_f32(r) << 16u32) | (clamp_u8_f32(g) << 8u32) | clamp_u8_f32(b)
+            d3dx_wr_u32_unchecked(dst, w)
+        }
+        D3DFMT_A8B8G8R8 => {
+            let w = (clamp_u8_f32(a) << 24u32) | (clamp_u8_f32(b) << 16u32) | (clamp_u8_f32(g) << 8u32) | clamp_u8_f32(r)
+            d3dx_wr_u32_unchecked(dst, w)
+        }
+        D3DFMT_X8B8G8R8 => {
+            let w = 0xFF00_0000u32 | (clamp_u8_f32(b) << 16u32) | (clamp_u8_f32(g) << 8u32) | clamp_u8_f32(r)
+            d3dx_wr_u32_unchecked(dst, w)
+        }
+        D3DFMT_R32F => d3dx_wr_f32_unchecked(dst, r)
+        D3DFMT_G32R32F => {
+            d3dx_wr_f32_unchecked(dst, r)
+            d3dx_wr_f32_unchecked(dst + 4u64, g)
+        }
+        D3DFMT_A32B32G32R32F => {
+            d3dx_wr_f32_unchecked(dst, r)
+            d3dx_wr_f32_unchecked(dst + 4u64, g)
+            d3dx_wr_f32_unchecked(dst + 8u64, b)
+            d3dx_wr_f32_unchecked(dst + 12u64, a)
+        }
+        _ => {}
+    }
+}
+
+priv fn d3dx_fill_texture_unlocked(
+    tex_va: u64,
+    fn_va: u64,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if tex_va == 0u64 || fn_va == 0u64 { return D3DERR_INVALIDCALL }
+    let empty: [u64; 0] = []
+    let .Some(lv_u) = d3dx_call_com(tex_va, TEX_SLOT_GET_LEVEL_COUNT, empty) else { return E_NOTIMPL }
+    let levels = low_u32(lv_u)
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    let lr_va = sc.0 + 32u64
+    let surf_out = sc.0 + 48u64
+    let out_va = sc.0 + 64u64
+    let coord_va = sc.0 + 80u64
+    let size_va = sc.0 + 96u64
+    for m in 0u32..levels {
+        let da: [u64; 2] = [m.to_u64(), desc_va]
+        let .Some(dhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_GET_LEVEL_DESC, da) else { return E_FAIL }
+        if dhr < 0i32 { return dhr }
+        let fmt = d3dx_rd_u32_unchecked(desc_va)
+        let w = d3dx_rd_u32_unchecked(desc_va + 24u64).to_u64()
+        let h = d3dx_rd_u32_unchecked(desc_va + 28u64).to_u64()
+        let bpp = fill_fmt_bpp(fmt)
+        if bpp == 0u64 || w == 0u64 || h == 0u64 { return D3DERR_INVALIDCALL }
+        d3dx_wr_u64_unchecked(surf_out, 0u64)
+        let ga: [u64; 2] = [m.to_u64(), surf_out]
+        let .Some(ghr) = d3dx_call_com_hr(tex_va, TEX_SLOT_GET_SURFACE_LEVEL, ga) else { return E_FAIL }
+        if ghr < 0i32 { return ghr }
+        let surf_va = d3dx_rd_u64_unchecked(surf_out)
+        if surf_va == 0u64 { return E_FAIL }
+        let la: [u64; 3] = [lr_va, 0u64, 0u64]
+        let lhr_opt = d3dx_call_com_hr(surf_va, SURF_SLOT_LOCK_RECT, la)
+        let lhr = lhr_opt ?? E_FAIL
+        if lhr < 0i32 {
+            let _ = d3dx_call_com(surf_va, SURF_SLOT_RELEASE, empty)
+            return lhr
+        }
+        let pitch = d3dx_rd_u32_unchecked(lr_va).cast_signed().to_i64()
+        let bits = d3dx_rd_u64_unchecked(lr_va + 8u64)
+        let min_pitch = (w * bpp).cast_signed()
+        let body_hr = S_OK
+        if bits == 0u64 || pitch < min_pitch || !is_valid_guest_span(bits, (pitch.cast_unsigned() * (h - 1u64)) + w * bpp) {
+            body_hr = D3DERR_INVALIDCALL
+        } else {
+            let sx = 1.0f32 / w.to_f32()
+            let sy = 1.0f32 / h.to_f32()
+            d3dx_wr_f32_unchecked(size_va, sx)
+            d3dx_wr_f32_unchecked(size_va + 4u64, sy)
+            for y in 0u64..h {
+                d3dx_wr_f32_unchecked(coord_va + 4u64, (y.to_f32() + 0.5f32) * sy)
+                let row = bits + y * pitch.cast_unsigned()
+                for x in 0u64..w {
+                    d3dx_wr_f32_unchecked(coord_va, (x.to_f32() + 0.5f32) * sx)
+                    let ca: [u64; 4] = [out_va, coord_va, size_va, ctx_va]
+                    if D3dxHost.call_guest(fn_va, ca).is_none() { body_hr = E_FAIL; break }
+                    write_fill_texel(
+                        row + x * bpp, fmt,
+                        d3dx_rd_f32_unchecked(out_va),
+                        d3dx_rd_f32_unchecked(out_va + 4u64),
+                        d3dx_rd_f32_unchecked(out_va + 8u64),
+                        d3dx_rd_f32_unchecked(out_va + 12u64),
+                    )
+                }
+                if body_hr < 0i32 { break }
+            }
+        }
+        let uhr = d3dx_call_com_hr(surf_va, SURF_SLOT_UNLOCK_RECT, empty) ?? E_FAIL
+        let _ = d3dx_call_com(surf_va, SURF_SLOT_RELEASE, empty)
+        if body_hr < 0i32 { return body_hr }
+        if uhr < 0i32 { return uhr }
+    }
+    S_OK
+}
+
+priv fn cube_face_coord(face: u32, u: f32, v: f32, du: f32, dv: f32) -> (Vec3, Vec3) {
+    match face {
+        0u32 => (Vec3 { x: 1.0f32, y: -v, z: -u }, Vec3 { x: 0.0f32, y: dv, z: du })
+        1u32 => (Vec3 { x: -1.0f32, y: -v, z: u }, Vec3 { x: 0.0f32, y: dv, z: du })
+        2u32 => (Vec3 { x: u, y: 1.0f32, z: v }, Vec3 { x: du, y: 0.0f32, z: dv })
+        3u32 => (Vec3 { x: u, y: -1.0f32, z: -v }, Vec3 { x: du, y: 0.0f32, z: dv })
+        4u32 => (Vec3 { x: u, y: -v, z: 1.0f32 }, Vec3 { x: du, y: dv, z: 0.0f32 })
+        _ => (Vec3 { x: -u, y: -v, z: -1.0f32 }, Vec3 { x: du, y: dv, z: 0.0f32 })
+    }
+}
+
+priv fn d3dx_fill_cube_texture_unlocked(
+    tex_va: u64,
+    fn_va: u64,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if tex_va == 0u64 || fn_va == 0u64 { return D3DERR_INVALIDCALL }
+    let empty: [u64; 0] = []
+    let .Some(lv_u) = d3dx_call_com(tex_va, TEX_SLOT_GET_LEVEL_COUNT, empty) else { return E_NOTIMPL }
+    let levels = low_u32(lv_u)
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    let lr_va = sc.0 + 32u64
+    let out_va = sc.0 + 64u64
+    let coord_va = sc.0 + 80u64
+    let size_va = sc.0 + 96u64
+    for m in 0u32..levels {
+        let da: [u64; 2] = [m.to_u64(), desc_va]
+        let .Some(dhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_GET_LEVEL_DESC, da) else { return E_FAIL }
+        if dhr < 0i32 { return dhr }
+        let fmt = d3dx_rd_u32_unchecked(desc_va)
+        let w = d3dx_rd_u32_unchecked(desc_va + 24u64).to_u64()
+        let h = d3dx_rd_u32_unchecked(desc_va + 28u64).to_u64()
+        let bpp = fill_fmt_bpp(fmt)
+        if bpp == 0u64 || w == 0u64 || h == 0u64 { return D3DERR_INVALIDCALL }
+        let du = 2.0f32 / w.to_f32()
+        let dv = 2.0f32 / h.to_f32()
+        for f in 0u32..6u32 {
+            let la: [u64; 5] = [f.to_u64(), m.to_u64(), lr_va, 0u64, D3DLOCK_DISCARD_FLAG]
+            let .Some(lhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_LOCK_RECT, la) else { return E_FAIL }
+            if lhr < 0i32 { return lhr }
+            let pitch = d3dx_rd_u32_unchecked(lr_va).cast_signed().to_i64()
+            let bits = d3dx_rd_u64_unchecked(lr_va + 8u64)
+            let body_hr = S_OK
+            if bits == 0u64 || pitch < (w * bpp).cast_signed() || !is_valid_guest_span(bits, pitch.cast_unsigned() * (h - 1u64) + w * bpp) {
+                body_hr = D3DERR_INVALIDCALL
+            } else {
+                for y in 0u64..h {
+                    let v = (y.to_f32() + 0.5f32) * dv - 1.0f32
+                    let row = bits + y * pitch.cast_unsigned()
+                    for x in 0u64..w {
+                        let u = (x.to_f32() + 0.5f32) * du - 1.0f32
+                        let (cv, sv) = cube_face_coord(f, u, v, du, dv)
+                        let _ = d3dx_guest_write_vec3_opt(coord_va, cv)
+                        let _ = d3dx_guest_write_vec3_opt(size_va, sv)
+                        let ca: [u64; 4] = [out_va, coord_va, size_va, ctx_va]
+                        if D3dxHost.call_guest(fn_va, ca).is_none() { body_hr = E_FAIL; break }
+                        write_fill_texel(
+                            row + x * bpp, fmt,
+                            d3dx_rd_f32_unchecked(out_va),
+                            d3dx_rd_f32_unchecked(out_va + 4u64),
+                            d3dx_rd_f32_unchecked(out_va + 8u64),
+                            d3dx_rd_f32_unchecked(out_va + 12u64),
+                        )
+                    }
+                    if body_hr < 0i32 { break }
+                }
+            }
+            let ua: [u64; 2] = [f.to_u64(), m.to_u64()]
+            let uhr = d3dx_call_com_hr(tex_va, TEX_SLOT_UNLOCK_RECT, ua) ?? E_FAIL
+            if body_hr < 0i32 { return body_hr }
+            if uhr < 0i32 { return uhr }
+        }
+    }
+    S_OK
+}
+
+priv fn d3dx_fill_volume_texture_unlocked(
+    tex_va: u64,
+    fn_va: u64,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    if tex_va == 0u64 || fn_va == 0u64 { return D3DERR_INVALIDCALL }
+    let empty: [u64; 0] = []
+    let .Some(lv_u) = d3dx_call_com(tex_va, TEX_SLOT_GET_LEVEL_COUNT, empty) else { return E_NOTIMPL }
+    let levels = low_u32(lv_u)
+    let .Some(sc) = d3dx_scratch_alloc(256u64) else { return E_OUTOFMEMORY }
+    defer d3dx_scratch_free(sc)
+    let desc_va = sc.0
+    let lb_va = sc.0 + 32u64
+    let out_va = sc.0 + 64u64
+    let coord_va = sc.0 + 80u64
+    let size_va = sc.0 + 96u64
+    for m in 0u32..levels {
+        let da: [u64; 2] = [m.to_u64(), desc_va]
+        let .Some(dhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_GET_LEVEL_DESC, da) else { return E_FAIL }
+        if dhr < 0i32 { return dhr }
+        let fmt = d3dx_rd_u32_unchecked(desc_va)
+        let w = d3dx_rd_u32_unchecked(desc_va + 16u64).to_u64()
+        let h = d3dx_rd_u32_unchecked(desc_va + 20u64).to_u64()
+        let d = d3dx_rd_u32_unchecked(desc_va + 24u64).to_u64()
+        let bpp = fill_fmt_bpp(fmt)
+        if bpp == 0u64 || w == 0u64 || h == 0u64 || d == 0u64 { return D3DERR_INVALIDCALL }
+        let la: [u64; 4] = [m.to_u64(), lb_va, 0u64, D3DLOCK_DISCARD_FLAG]
+        let .Some(lhr) = d3dx_call_com_hr(tex_va, TEX_SLOT_LOCK_RECT, la) else { return E_FAIL }
+        if lhr < 0i32 { return lhr }
+        let rpitch = d3dx_rd_u32_unchecked(lb_va).cast_signed().to_i64()
+        let spitch = d3dx_rd_u32_unchecked(lb_va + 4u64).cast_signed().to_i64()
+        let bits = d3dx_rd_u64_unchecked(lb_va + 8u64)
+        let min_row = (w * bpp).cast_signed()
+        let min_slice = rpitch * (h - 1u64).cast_signed() + min_row
+        let body_hr = S_OK
+        if bits == 0u64 || rpitch < min_row || spitch < min_slice
+            || !is_valid_guest_span(bits, spitch.cast_unsigned() * (d - 1u64) + min_slice.cast_unsigned())
+        {
+            body_hr = D3DERR_INVALIDCALL
+        } else {
+            let sx = 1.0f32 / w.to_f32()
+            let sy = 1.0f32 / h.to_f32()
+            let sz = 1.0f32 / d.to_f32()
+            let _ = d3dx_guest_write_vec3_opt(size_va, Vec3 { x: sx, y: sy, z: sz })
+            for z in 0u64..d {
+                let slice = bits + z * spitch.cast_unsigned()
+                let cz = (z.to_f32() + 0.5f32) * sz
+                for y in 0u64..h {
+                    let row = slice + y * rpitch.cast_unsigned()
+                    let cy = (y.to_f32() + 0.5f32) * sy
+                    for x in 0u64..w {
+                        let cx = (x.to_f32() + 0.5f32) * sx
+                        let _ = d3dx_guest_write_vec3_opt(coord_va, Vec3 { x: cx, y: cy, z: cz })
+                        let ca: [u64; 4] = [out_va, coord_va, size_va, ctx_va]
+                        if D3dxHost.call_guest(fn_va, ca).is_none() { body_hr = E_FAIL; break }
+                        write_fill_texel(
+                            row + x * bpp, fmt,
+                            d3dx_rd_f32_unchecked(out_va),
+                            d3dx_rd_f32_unchecked(out_va + 4u64),
+                            d3dx_rd_f32_unchecked(out_va + 8u64),
+                            d3dx_rd_f32_unchecked(out_va + 12u64),
+                        )
+                    }
+                    if body_hr < 0i32 { break }
+                }
+                if body_hr < 0i32 { break }
+            }
+        }
+        let ua: [u64; 1] = [m.to_u64()]
+        let uhr = d3dx_call_com_hr(tex_va, TEX_SLOT_UNLOCK_RECT, ua) ?? E_FAIL
+        if body_hr < 0i32 { return body_hr }
+        if uhr < 0i32 { return uhr }
+    }
+    S_OK
+}

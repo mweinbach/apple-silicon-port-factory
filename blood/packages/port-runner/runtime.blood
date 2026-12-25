@@ -1098,6 +1098,10 @@ priv struct SharedMeta {
     w1_meta: W1MetaRanges
     sdk_version_page: win32_d3d12_com.SdkVersionPage
     type_info_vftable_page: (u64, u64)
+    reent_tm_pages: Vec<(u64, u64)>
+    reent_tm_cur: (u64, u64)
+    reent_tm_next: u64
+    reent_tm_slots: Map<u64, u64>
     eh_catch_plans: Map<u64, win32_crt.CxxCatchPlan>
     dxgi_waitables: Map<u64, u64>
     boot_ns: u64
@@ -1663,6 +1667,15 @@ priv fn destroy_runner_state(
             let _ = (try port_guest_mem.vm_free(meta.type_info_vftable_page.0, meta.type_info_vftable_page.1)).is_ok()
             meta.type_info_vftable_page = (0u64, 0u64)
         }
+        for tp in meta.reent_tm_pages {
+            if tp.0 != 0u64 && tp.1 != 0u64 {
+                let _ = (try port_guest_mem.vm_free(tp.0, tp.1)).is_ok()
+            }
+        }
+        meta.reent_tm_pages.clear()
+        meta.reent_tm_cur = (0u64, 0u64)
+        meta.reent_tm_next = 0u64
+        meta.reent_tm_slots = Map.new()
     }
 }
 
@@ -5767,13 +5780,20 @@ priv fn dispatch_crt_call_body(
         if cur_h > win32_crt.SIG_IGN && cur_h != win32_crt.SIG_ERR {
             let _ = win32_crt.crt_signal(mut crt, sig, win32_crt.SIG_DFL)
             put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
-            let subcode: u64 = if sig == win32_crt.SIGFPE { win32_crt.FPE_EXPLICITGEN.to_u64() } else { 0u64 }
-            let ok = invoke_guest_callback(h, cur_h, sig.cast_unsigned().to_u64(), subcode, 0u64, 0u64).is_ok()
-            return .Continue { rax: if ok { 0u64 } else { (-1i32).cast_unsigned().to_u64() } }
+            let subcode: u32 = if sig == win32_crt.SIGFPE { win32_crt.FPE_EXPLICITGEN } else { 0u32 }
+            return match invoke_signal_handler_with_ucrt_tls(h, cur_h, sig, subcode, 0u64) {
+                .Ok(ok) => .Continue { rax: if ok { 0u64 } else { (-1i32).cast_unsigned().to_u64() } }
+                .Err(ps) => .Stop(move ps)
+            }
         }
         let oc = win32_crt.crt_raise(mut crt, sig)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
         return apply_crt_outcome(h, mut cpu, id, oc)
+    }
+    if id == win32_crt.EXP_SEH_FILTER_DLL || id == win32_crt.EXP_SEH_FILTER_EXE {
+        return dispatch_crt_seh_filter(
+            h, id == win32_crt.EXP_SEH_FILTER_DLL, args.u32(0u64), args.rdx,
+        )
     }
     if id == win32_crt.EXP_PURECALL {
         let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
@@ -5828,6 +5848,12 @@ priv fn dispatch_crt_call_body(
                 return .Continue { rax: prev.cast_unsigned().to_u64() }
             }
             return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+        }
+        if id == win32_crt.EXP_SET_ERROR_MODE {
+            return crt_reent_handle_busy_error_mode(h, args.i32(0u64))
+        }
+        if id == win32_crt.EXP_STRTOD || id == win32_crt.EXP_STRTOF {
+            return dispatch_crt_strtod_reentrant(mut cpu, args.rcx, args.rdx, id == win32_crt.EXP_STRTOF)
         }
         let name = win32_crt.export_name_by_id(id) ?? "#$id"
         return reentrant_busy_action(h, "crt!$name")
@@ -5894,7 +5920,12 @@ priv fn dispatch_crt_call_body(
             cpu.set_mxcsr(runner_crt_cw_to_mxcsr(cw_out) | (old_mx & 0x3Fu32))
         }
     }
-    crt_reent_sync_after_dispatch(h, mut crt, id == win32_crt.EXP_SETUSERMATHERR || id == win32_crt.EXP_CONFIGTHREADLOCALE)
+    crt_reent_sync_after_dispatch(
+        h, mut crt,
+        id == win32_crt.EXP_SETUSERMATHERR
+            || id == win32_crt.EXP_CONFIGTHREADLOCALE
+            || id == win32_crt.EXP_SET_ERROR_MODE,
+    )
     put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     if res.returns_xmm0 {
         cpu.xmm_set(0u8, res.xmm0, 0u64)
@@ -10077,6 +10108,10 @@ priv fn make_empty_meta(
         w1_meta: empty_w1_meta_ranges()
         sdk_version_page: win32_d3d12_com.SdkVersionPage.default()
         type_info_vftable_page: (0u64, 0u64)
+        reent_tm_pages: []
+        reent_tm_cur: (0u64, 0u64)
+        reent_tm_next: 0u64
+        reent_tm_slots: Map.new()
         eh_catch_plans: Map.new()
         dxgi_waitables: Map.new()
         boot_ns: limits.start_ns

@@ -21,6 +21,10 @@ priv fn reply_opt_u64(res: Option<u64>) -> port_wave_abi.WaveCallReply {
     }
 }
 
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
 priv fn init_fault() -> port_wave_abi.WaveCallReply {
     port_wave_abi.WaveCallReply.fault(EXIT_FAULT)
 }
@@ -62,6 +66,54 @@ priv fn dispatch_body_user32_core(
     reply_opt_u64(win32_user32_core.dispatch_va_with_host(mut st, req.va, a))
 }
 
+priv fn try_reentrant_stateless_user32_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_user32_core.DISPATCH_BASE
+    let stride = win32_user32_core.DISPATCH_STRIDE
+    if req.va < base || stride == 0u64 || ((req.va - base) % stride) != 0u64 {
+        return .None
+    }
+    let id = (req.va - base) / stride
+    let a = win32_user32_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let rax_opt: Option<u64> = provide { WaveUser32CoreHost(sh.share()) } {
+        match id {
+            8u64 => .Some(win32_user32_core.u32_call_window_proc_a(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+            55u64 => .Some(win32_user32_core.u32_get_ancestor(a.rcx, low_u32(a.rdx)))
+            56u64 => .Some(win32_user32_core.u32_get_class_long_a(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
+            57u64 => .Some(win32_user32_core.u32_get_class_long_ptr_a(a.rcx, low_u32(a.rdx).cast_signed()))
+            58u64 => .Some(win32_user32_core.u32_get_class_long_ptr_w(a.rcx, low_u32(a.rdx).cast_signed()))
+            59u64 => .Some(win32_user32_core.u32_get_class_long_w(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
+            60u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_get_class_name_a(a.rcx, a.rdx, low_u32(a.r8).cast_signed())))
+            61u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_get_class_name_w(a.rcx, a.rdx, low_u32(a.r8).cast_signed())))
+            62u64 => .Some(win32_user32_core.u32_get_class_word(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
+            73u64 => .Some(win32_user32_core.u32_get_parent(a.rcx))
+            80u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_get_window_info(a.rcx, a.rdx)))
+            85u64 => .Some(win32_user32_core.u32_get_window_word(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
+            89u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_child(a.rcx, a.rdx)))
+            91u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_hung_app_window(a.rcx)))
+            92u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_window(a.rcx)))
+            93u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_window_enabled(a.rcx)))
+            94u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_window_unicode(a.rcx)))
+            95u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_window_visible(a.rcx)))
+            96u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_is_zoomed(a.rcx)))
+            99u64 => .Some(win32_user32_core.i32_to_u64(win32_user32_core.u32_map_window_points(a.rcx, a.rdx, a.r8, low_u32(a.r9))))
+            104u64 => .Some(win32_user32_core.u32_real_get_window_class_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+            105u64 => .Some(win32_user32_core.u32_real_get_window_class_a(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+            106u64 => .Some(win32_user32_core.u32_real_get_window_class_w(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+            _ => .None
+        }
+    }
+    match rax_opt {
+        .Some(rax) => .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .None => .None
+    }
+}
+
 priv fn dispatch_pkg_user32_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -69,7 +121,7 @@ priv fn dispatch_pkg_user32_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    sh.with { tbl =>
+    let out: DispatchSlotOutcome = sh.with { tbl =>
         match tbl.claim<Vec<win32_user32_core.User32CoreState>>(SLOT_USER32_CORE, 0u64) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_user32_core.User32CoreState.new()) }
@@ -81,6 +133,12 @@ priv fn dispatch_pkg_user32_core(
             .Invalid => .Invalid
         }
     }
+    if out is .Busy && sh.with({ tbl => tbl.is_owned_by_self(SLOT_USER32_CORE) }) {
+        if try_reentrant_stateless_user32_core(sh, req) is .Some(reply) {
+            return .Replied(move reply)
+        }
+    }
+    out
 }
 
 priv fn dispatch_body_user32_b(

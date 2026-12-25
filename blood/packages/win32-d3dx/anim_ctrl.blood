@@ -337,11 +337,12 @@ priv fn ctrl_blend_outputs(state: D3dxState, obj: AnimCtrlObj) needs { port_gues
     }
 }
 
-priv fn ctrl_advance_time(
+priv fn ctrl_advance_time_collect(
     state: D3dxState,
     mut obj: AnimCtrlObj,
     dt: f64,
-    cb_handler_va: u64,
+    collect: bool,
+    mut pending: Vec<PendingAnimCb>,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if !std.f64.is_finite(dt) || dt < 0.0 { return D3DERR_INVALIDCALL }
     let t0 = obj.time
@@ -407,10 +408,8 @@ priv fn ctrl_advance_time(
                 sim_tracks[ti].speed.to_f64() * seg_dt
             }
             let new_pos = old_pos + dpos
-            if cb_handler_va != 0u64 && sim_tracks[ti].anim_set_va != 0u64 {
-                if keyanim_has_callback_between(state, sim_tracks[ti].anim_set_va, old_pos, new_pos) {
-                    return E_NOTIMPL
-                }
+            if collect && sim_tracks[ti].anim_set_va != 0u64 {
+                keyanim_collect_callbacks(state, sim_tracks[ti].anim_set_va, old_pos, new_pos, a, b, ti.to_u32(), mut pending)
             }
             sim_tracks[ti].position = new_pos
         }
@@ -442,6 +441,74 @@ priv fn ctrl_advance_time(
     obj.events = move kept
     ctrl_blend_outputs(state, obj)
     S_OK
+}
+
+priv fn ctrl_advance_time(
+    state: D3dxState,
+    mut obj: AnimCtrlObj,
+    dt: f64,
+    cb_handler_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cb_handler_va != 0u64 && std.f64.is_finite(dt) && dt >= 0.0 {
+        // Standalone path without `D3dxHost`: reject if any callback key would fire.
+        let t0 = obj.time
+        let t1 = t0 + dt
+        for ti in 0u64..obj.tracks.len() {
+            let tr = obj.tracks[ti]
+            if tr.enable && tr.anim_set_va != 0u64 {
+                let est = tr.position + tr.speed.to_f64() * (t1 - t0)
+                if keyanim_has_callback_between(state, tr.anim_set_va, tr.position, est) {
+                    return E_NOTIMPL
+                }
+            }
+        }
+    }
+    let ignored: Vec<PendingAnimCb> = Vec.new()
+    ctrl_advance_time_collect(state, mut obj, dt, false, mut ignored)
+}
+
+/// Unlocked `ID3DXAnimationController::AdvanceTime(TimeDelta, pCallbackHandler)`:
+/// commits the integrated controller state and returns `D3dxState` to
+/// `D3dxStateLease` BEFORE invoking each triggered
+/// `ID3DXAnimationCallbackHandler::HandleCallback(track, data)` so re-entrant
+/// calls (e.g. `GetTime()`) observe the updated state without `BUSY`.
+priv fn anim_ctrl_advance_time_unlocked(
+    this_va: u64,
+    dt: f64,
+    cb_handler_va: u64,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let .Some((i, obj)) = take_anim_ctrl(mut st, this_va) else {
+        D3dxStateLease.put(move st)
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let pending: Vec<PendingAnimCb> = Vec.new()
+    let hr = ctrl_advance_time_collect(st, mut obj, dt, cb_handler_va != 0u64, mut pending)
+    let _ = (try st.ext.anim_ctrls.replace(i, .Some(move obj))).is_ok()
+    D3dxStateLease.put(move st)
+    if hr < 0i32 || cb_handler_va == 0u64 || pending.is_empty() {
+        return .Handled(DispatchResult.ok_hr(hr))
+    }
+    // Insertion-sort pending callbacks by firing time.
+    for k in 1u64..pending.len() {
+        let item = pending[k]
+        let j = k
+        while j > 0u64 && pending[j - 1u64].order_t > item.order_t {
+            pending[j] = pending[j - 1u64]
+            j -= 1u64
+        }
+        pending[j] = item
+    }
+    for k in 0u64..pending.len() {
+        let cb = pending[k]
+        // `ID3DXAnimationCallbackHandler` has no `IUnknown` prefix; `HandleCallback` is slot 0.
+        let extra: [u64; 2] = [cb.track.to_u64(), cb.data_va]
+        let .Some(cb_hr) = d3dx_call_com_hr(cb_handler_va, 0u64, extra) else {
+            return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+        }
+        if cb_hr < 0i32 { return .Handled(DispatchResult.ok_hr(cb_hr)) }
+    }
+    .Handled(DispatchResult.ok_hr(S_OK))
 }
 
 priv fn dispatch_anim_ctrl_events(mut obj: AnimCtrlObj, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {

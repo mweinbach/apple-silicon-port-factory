@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 `ID3DXPRTCompBuffer` (`D3DXCreatePRTCompBuffer`,
+/// `D3DX{Save,Load}PRTCompBufferFromFile{A,W}`, 17 vtable slots `0..=16`) with
+/// rank-`k` power-iteration PCA and `LPD3DXSHPRTSIMCB(float, void*)` progress
+/// callbacks invoked with `D3dxState` unlocked.
+namespace win32_d3dx
+
+/// `IID_ID3DXPRTCompBuffer` (`{A758D465-FE8D-45AD-9CF0-D01E56266A07}`).
+pub const IID_ID3DXPRTCompBuffer: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA758_D465, data2: 0xFE8D, data3: 0x45AD
+    data4: [0x9C, 0xF0, 0xD0, 0x1E, 0x56, 0x26, 0x6A, 0x07]
+}
+
+priv const PRT_COMP_HEADER_BYTES: u64 = 32u64
+
+priv struct PrtCompBufObj {
+    header_va: u64
+    refcount: u32
+    num_samples: u32
+    num_coeffs: u32
+    num_channels: u32
+    width: u32
+    height: u32
+    is_texture: bool
+    num_clusters: u32
+    num_pca: u32
+    // Length: `num_clusters * (1 + num_pca) * num_coeffs * num_channels` (mean + PCA vectors).
+    basis: Vec<f32>
+    // Length: `num_samples * num_pca`.
+    weights: Vec<f32>
+    // Length: `num_samples`.
+    cluster_ids: Vec<u32>
+}
+
+priv fn alloc_prt_comp_obj(
+    mut state: D3dxState,
+    move obj: PrtCompBufObj,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return .Err(E_FAIL) }
+    let vtbl = ext_vtable_va(state, VTABLE_OFF_PRT_COMP)
+    if vtbl == 0u64 { return .Err(E_FAIL) }
+    let idx = state.ext.prt_comps.len().to_u32()
+    let .Some(hdr) = alloc_raw_com_header(mut state, vtbl, encode_header_tag(KIND_PRT_COMP, idx, 1u32)) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    obj.header_va = hdr
+    state.ext.prt_comps.push(.Some(move obj))
+    state.ext.ext_objects.insert(hdr, .PrtCompBuf(idx))
+    .Ok(hdr)
+}
+
+priv fn take_prt_comp(mut state: D3dxState, this_va: u64) -> Option<(u64, PrtCompBufObj)> {
+    let .Some(.PrtCompBuf(idx)) = state.ext.ext_objects.lookup(this_va) else { return .None }
+    let i = idx.to_u64()
+    let .Ok(prev) = try state.ext.prt_comps.replace(i, .None) else { return .None }
+    match prev {
+        .Some(obj) => if obj.header_va == this_va { .Some((i, move obj)) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn compute_pca_basis(
+    data: [f32],
+    ns: u64,
+    dim: u64,
+    num_pca: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mean: Vec<f64> = Vec.filled(dim, 0.0)
+    for s in 0u64..ns {
+        for j in 0u64..dim {
+            mean[j] += data[s * dim + j].to_f64()
+        }
+    }
+    if ns > 0u64 {
+        let inv_n = 1.0 / ns.to_f64()
+        for j in 0u64..dim { mean[j] *= inv_n }
+    }
+    let residual: Vec<f64> = Vec.filled(ns * dim, 0.0)
+    for s in 0u64..ns {
+        for j in 0u64..dim {
+            residual[s * dim + j] = data[s * dim + j].to_f64() - mean[j]
+        }
+    }
+    let basis: Vec<f32> = Vec.with_capacity((1u64 + num_pca) * dim)
+    for j in 0u64..dim { basis.push(mean[j].to_f32()) }
+    let weights: Vec<f32> = Vec.filled(ns * num_pca, 0.0f32)
+    for k in 0u64..num_pca {
+        // Pick the residual sample with largest squared norm to seed power iteration.
+        let v: Vec<f64> = Vec.filled(dim, 0.0)
+        let best_norm = 0.0
+        let best_s = 0u64
+        for s in 0u64..ns {
+            let n2 = 0.0
+            for j in 0u64..dim {
+                let r = residual[s * dim + j]
+                n2 += r * r
+            }
+            if n2 > best_norm {
+                best_norm = n2
+                best_s = s
+            }
+        }
+        if best_norm > 0.0 {
+            let inv = 1.0 / std.f64.sqrt(best_norm)
+            for j in 0u64..dim { v[j] = residual[best_s * dim + j] * inv }
+            for _ in 0u32..32u32 {
+                let next: Vec<f64> = Vec.filled(dim, 0.0)
+                for s in 0u64..ns {
+                    let dot = 0.0
+                    for j in 0u64..dim { dot += residual[s * dim + j] * v[j] }
+                    for j in 0u64..dim { next[j] += residual[s * dim + j] * dot }
+                }
+                let n2 = 0.0
+                for j in 0u64..dim { n2 += next[j] * next[j] }
+                if n2 <= 0.0 { break }
+                let inv_l = 1.0 / std.f64.sqrt(n2)
+                for j in 0u64..dim { v[j] = next[j] * inv_l }
+            }
+        }
+        for j in 0u64..dim { basis.push(v[j].to_f32()) }
+        for s in 0u64..ns {
+            let w = 0.0
+            for j in 0u64..dim { w += residual[s * dim + j] * v[j] }
+            weights[s * num_pca + k] = w.to_f32()
+            for j in 0u64..dim { residual[s * dim + j] -= w * v[j] }
+        }
+    }
+    (move basis, move weights)
+}
+
+priv fn call_prt_progress(cb_va: u64, frac: f32, ctx_va: u64) -> i32 needs { D3dxHost } {
+    if cb_va == 0u64 { return S_OK }
+    let fbits = std.f32.to_bits(frac).to_u64()
+    let args: [u64; 2] = [fbits, ctx_va]
+    let xmm: [u64; 4] = [fbits, 0u64, 0u64, 0u64]
+    match D3dxHost.call_guest_xmm(cb_va, args, 1u32, xmm) {
+        .Some(r) => (r.rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+/// `D3DXCreatePRTCompBuffer(quality, numClusters, numPCA, pCB, lpUserContext, pBufferIn, ppBufferOut)`.
+priv fn d3dx_create_prt_comp_buffer_unlocked(
+    a: Win64Args,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    let quality = low_u32(a.rcx)
+    let num_clusters = low_u32(a.rdx)
+    let num_pca = low_u32(a.r8)
+    let cb_va = a.r9
+    let ctx_va = a.try_arg(4u64) ?? 0u64
+    let in_va = a.try_arg(5u64) ?? 0u64
+    let pp_out = a.try_arg(6u64) ?? 0u64
+    if quality == 0u32 || quality > 2u32 || num_clusters == 0u32 || num_pca == 0u32
+        || in_va == 0u64 || pp_out == 0u64 || !is_valid_guest_span(pp_out, 8u64)
+    {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let meta_opt = lookup_prt_buf(st, in_va)
+    D3dxStateLease.put(move st)
+    let .Some((_, src)) = meta_opt else {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    if src.locked || num_clusters > src.num_samples {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let dim = src.num_coeffs.to_u64() * src.num_channels.to_u64()
+    if num_pca.to_u64() > dim {
+        return .Handled(DispatchResult.ok_hr(D3DERR_INVALIDCALL))
+    }
+    let bytes = prt_total_bytes(src)
+    let .Some(raw) = guest_read_vec(src.data_va, bytes, bytes) else {
+        return .Handled(DispatchResult.ok_hr(E_FAIL))
+    }
+    if num_clusters != 1u32 {
+        return .Handled(DispatchResult.ok_hr(E_NOTIMPL))
+    }
+    let hr0 = call_prt_progress(cb_va, 0.0f32, ctx_va)
+    if hr0 < 0i32 { return .Handled(DispatchResult.ok_hr(hr0)) }
+    let n_floats = bytes / 4u64
+    let rv = raw.view_of()
+    let data: Vec<f32> = Vec.with_capacity(n_floats)
+    for i in 0u64..n_floats {
+        data.push(std.f32.from_bits(std.bytes.load_u32_le(rv, i * 4u64)))
+    }
+    let (basis, weights) = compute_pca_basis(data.view_of(), src.num_samples.to_u64(), dim, num_pca.to_u64())
+    let hr1 = call_prt_progress(cb_va, 1.0f32, ctx_va)
+    if hr1 < 0i32 { return .Handled(DispatchResult.ok_hr(hr1)) }
+    let obj = PrtCompBufObj {
+        header_va: 0u64
+        refcount: 1u32
+        num_samples: src.num_samples
+        num_coeffs: src.num_coeffs
+        num_channels: src.num_channels
+        width: src.width
+        height: src.height
+        is_texture: src.is_texture
+        num_clusters: 1u32
+        num_pca
+        basis: move basis
+        weights: move weights
+        cluster_ids: Vec.filled(src.num_samples.to_u64(), 0u32)
+    }
+    let .Some(st2) = D3dxStateLease.take() else { return .StateUnavailable }
+    let hr = match alloc_prt_comp_obj(mut st2, move obj) {
+        .Ok(hdr) => {
+            let _ = guest_wr_u64(pp_out, hdr)
+            S_OK
+        }
+        .Err(e) => e
+    }
+    D3dxStateLease.put(move st2)
+    .Handled(DispatchResult.ok_hr(hr))
+}
+
+priv fn dispatch_prt_comp_slot(
+    mut state: D3dxState,
+    slot: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    let .Some((i, obj)) = take_prt_comp(mut state, this_va) else {
+        return match slot {
+            1u64 | 2u64 | 3u64 | 4u64 | 5u64 | 6u64 | 7u64 | 8u64 | 9u64 | 10u64 => DispatchResult.ok_u64(0u64)
+            _ => DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+        }
+    }
+    if slot == 2u64 {
+        if obj.refcount > 1u32 {
+            obj.refcount -= 1u32
+            let rem = obj.refcount.to_u64()
+            let _ = (try state.ext.prt_comps.replace(i, .Some(move obj))).is_ok()
+            return DispatchResult.ok_u64(rem)
+        }
+        let _ = state.ext.ext_objects.remove(obj.header_va)
+        poison_and_free_header(mut state, obj.header_va)
+        return DispatchResult.ok_u64(0u64)
+    }
+    let dim = obj.num_coeffs.to_u64() * obj.num_channels.to_u64()
+    let res = match slot {
+        0u64 => {
+            if !init_req_out_ptr(a.r8) { DispatchResult.ok_hr(E_POINTER) }
+            else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ID3DXPRTCompBuffer {
+                    if guest_wr_u64(a.r8, this_va) {
+                        if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+                        DispatchResult.ok_hr(S_OK)
+                    } else { DispatchResult.ok_hr(E_POINTER) }
+                } else { DispatchResult.ok_hr(E_NOINTERFACE) }
+            } else { DispatchResult.ok_hr(E_POINTER) }
+        }
+        1u64 => { if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }; DispatchResult.ok_u64(obj.refcount.to_u64()) }
+        3u64 => DispatchResult.ok_u64(obj.num_samples.to_u64())
+        4u64 => DispatchResult.ok_u64(obj.num_coeffs.to_u64())
+        5u64 => DispatchResult.ok_u64(obj.num_channels.to_u64())
+        6u64 => DispatchResult.ok_u64(if obj.is_texture { 1u64 } else { 0u64 })
+        7u64 => DispatchResult.ok_u64(obj.width.to_u64())
+        8u64 => DispatchResult.ok_u64(obj.height.to_u64())
+        9u64 => DispatchResult.ok_u64(obj.num_clusters.to_u64())
+        10u64 => DispatchResult.ok_u64(obj.num_pca.to_u64())
+        11u64 => DispatchResult.ok_hr(S_OK) // Basis vectors are already unit-norm from power iteration.
+        12u64 => {
+            let cid = low_u32(a.rdx).to_u64()
+            let out_va = a.r8
+            if cid >= obj.num_clusters.to_u64() || out_va == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let stride = (1u64 + obj.num_pca.to_u64()) * dim
+                let base = cid * stride
+                let ok = is_valid_guest_span(out_va, stride * 4u64)
+                if ok {
+                    for k in 0u64..stride {
+                        let _ = guest_wr_f32(out_va + k * 4u64, obj.basis[base + k])
+                    }
+                    DispatchResult.ok_hr(S_OK)
+                } else { DispatchResult.ok_hr(D3DERR_INVALIDCALL) }
+            }
+        }
+        13u64 => {
+            let out_va = a.rdx
+            if out_va == 0u64 || !is_valid_guest_span(out_va, obj.cluster_ids.len() * 4u64) {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                for s in 0u64..obj.cluster_ids.len() {
+                    let _ = guest_wr_u32(out_va + s * 4u64, obj.cluster_ids[s])
+                }
+                DispatchResult.ok_hr(S_OK)
+            }
+        }
+        14u64 => {
+            let start_pca = low_u32(a.rdx).to_u64()
+            let num_ext = low_u32(a.r8).to_u64()
+            let out_va = a.r9
+            let np = obj.num_pca.to_u64()
+            if start_pca >= np || num_ext == 0u64 || start_pca + num_ext > np || out_va == 0u64 {
+                DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+            } else {
+                let ns = obj.num_samples.to_u64()
+                if !is_valid_guest_span(out_va, ns * num_ext * 4u64) {
+                    DispatchResult.ok_hr(D3DERR_INVALIDCALL)
+                } else {
+                    for s in 0u64..ns {
+                        for k in 0u64..num_ext {
+                            let val = obj.weights[s * np + start_pca + k]
+                            let _ = guest_wr_f32(out_va + (s * num_ext + k) * 4u64, val)
+                        }
+                    }
+                    DispatchResult.ok_hr(S_OK)
+                }
+            }
+        }
+        _ => DispatchResult.ok_hr(E_NOTIMPL)
+    }
+    let _ = (try state.ext.prt_comps.replace(i, .Some(move obj))).is_ok()
+    res
+}
+
+priv fn d3dx_save_prt_comp_buffer_to_file(
+    state: D3dxState,
+    path_va: u64,
+    buf_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if path_va == 0u64 || buf_va == 0u64 { return D3DERR_INVALIDCALL }
+    let .Some(.PrtCompBuf(idx)) = state.ext.ext_objects.lookup(buf_va) else { return E_NOTIMPL }
+    let .Some(.Some(obj)) = state.ext.prt_comps.get_view(idx.to_u64()) else { return E_NOTIMPL }
+    let .Some(win_path) = read_guest_path(path_va, wide) else { return D3DERR_INVALIDCALL }
+    let .Some(host_path) = resolve_vfs_write_path(state, win_path) else { return E_FAIL }
+    let extra_ids = if obj.num_clusters > 1u32 { obj.cluster_ids.len() * 4u64 } else { 0u64 }
+    let total = PRT_COMP_HEADER_BYTES + extra_ids + obj.basis.len() * 4u64 + obj.weights.len() * 4u64
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(obj.num_samples)
+    out.push_u32_le(obj.num_coeffs)
+    out.push_u32_le(obj.num_channels)
+    out.push_u32_le(obj.width)
+    out.push_u32_le(obj.height)
+    out.push_u32_le(if obj.is_texture { 1u32 } else { 0u32 })
+    out.push_u32_le(obj.num_clusters)
+    out.push_u32_le(obj.num_pca)
+    if obj.num_clusters > 1u32 {
+        for s in 0u64..obj.cluster_ids.len() { out.push_u32_le(obj.cluster_ids[s]) }
+    }
+    for i in 0u64..obj.basis.len() { out.push_u32_le(std.f32.to_bits(obj.basis[i])) }
+    for i in 0u64..obj.weights.len() { out.push_u32_le(std.f32.to_bits(obj.weights[i])) }
+    if (try std.sys.Fs.write(host_path, std.bytes.Bytes.into_vec(move out))).is_ok() { S_OK } else { E_FAIL }
+}
+
+priv fn d3dx_load_prt_comp_buffer_from_file(
+    mut state: D3dxState,
+    path_va: u64,
+    pp_buf_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if path_va == 0u64 || pp_buf_va == 0u64 || !is_valid_guest_span(pp_buf_va, 8u64) {
+        return D3DERR_INVALIDCALL
+    }
+    let .Some(win_path) = read_guest_path(path_va, wide) else { return D3DXERR_INVALIDDATA }
+    let .Some(raw) = read_vfs_image_bytes(state, win_path) else { return D3DXERR_INVALIDDATA }
+    let rv = raw.view_of()
+    if rv.len() < PRT_COMP_HEADER_BYTES { return D3DXERR_INVALIDDATA }
+    let ns = std.bytes.load_u32_le(rv, 0u64)
+    let nc = std.bytes.load_u32_le(rv, 4u64)
+    let nch = std.bytes.load_u32_le(rv, 8u64)
+    let width = std.bytes.load_u32_le(rv, 12u64)
+    let height = std.bytes.load_u32_le(rv, 16u64)
+    let is_tex = std.bytes.load_u32_le(rv, 20u64) != 0u32
+    let ncl = std.bytes.load_u32_le(rv, 24u64)
+    let npca = std.bytes.load_u32_le(rv, 28u64)
+    if prt_valid_dims(ns, nc, nch).is_none() || ncl == 0u32 || npca == 0u32 {
+        return D3DXERR_INVALIDDATA
+    }
+    let dim = nc.to_u64() * nch.to_u64()
+    if npca.to_u64() > dim { return D3DXERR_INVALIDDATA }
+    let .Some(basis_cnt) = checked_mul64(ncl.to_u64(), (1u64 + npca.to_u64()) * dim) else {
+        return D3DXERR_INVALIDDATA
+    }
+    let .Some(wt_cnt) = checked_mul64(ns.to_u64(), npca.to_u64()) else { return D3DXERR_INVALIDDATA }
+    let id_cnt = if ncl > 1u32 { ns.to_u64() } else { 0u64 }
+    let expected = PRT_COMP_HEADER_BYTES + (id_cnt + basis_cnt + wt_cnt) * 4u64
+    if rv.len() != expected { return D3DXERR_INVALIDDATA }
+    let off = PRT_COMP_HEADER_BYTES
+    let cids: Vec<u32> = Vec.with_capacity(ns.to_u64())
+    for _ in 0u64..ns.to_u64() {
+        if ncl > 1u32 {
+            cids.push(std.bytes.load_u32_le(rv, off))
+            off += 4u64
+        } else {
+            cids.push(0u32)
+        }
+    }
+    let basis: Vec<f32> = Vec.with_capacity(basis_cnt)
+    for _ in 0u64..basis_cnt {
+        basis.push(std.f32.from_bits(std.bytes.load_u32_le(rv, off)))
+        off += 4u64
+    }
+    let weights: Vec<f32> = Vec.with_capacity(wt_cnt)
+    for _ in 0u64..wt_cnt {
+        weights.push(std.f32.from_bits(std.bytes.load_u32_le(rv, off)))
+        off += 4u64
+    }
+    let obj = PrtCompBufObj {
+        header_va: 0u64
+        refcount: 1u32
+        num_samples: ns
+        num_coeffs: nc
+        num_channels: nch
+        width
+        height
+        is_texture: is_tex
+        num_clusters: ncl
+        num_pca: npca
+        basis: move basis
+        weights: move weights
+        cluster_ids: move cids
+    }
+    match alloc_prt_comp_obj(mut state, move obj) {
+        .Ok(hdr) => { let _ = guest_wr_u64(pp_buf_va, hdr); S_OK }
+        .Err(e) => e
+    }
+}

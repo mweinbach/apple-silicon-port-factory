@@ -1,0 +1,1141 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Re-entrant host callback bridges and lock-free same-slot fallbacks for
+/// `port-runner`:
+/// - `invoke_guest_or_dispatch_ext_xmm`: Win64 multi-arg + XMM0..3 callback
+///   helper routing builtin/slab dispatch tokens directly via
+///   `dispatch_host_call` and guest code via `run_guest_call_ext` using the
+///   caller's `ExtHandle`.
+/// - `RunnerGdipStreamHook`: `win32_gdiplus.GdipStreamHook` backed by COM
+///   `IStream::{Read,Write,Seek}`.
+/// - `RunnerD3dxHost` / `RunnerD3dxStateLease` / `dispatch_ext_d3dx_reentrant`:
+///   unlocked `win32_d3dx` dispatch releasing `ext.d3dx` across guest callbacks
+///   and `ID3DInclude` resolution.
+/// - `dispatch_ext_d3d12_layered`: snapshot/split-phase `D3D12CoreGetLayeredDeviceSize`
+///   and `D3D12CoreCreateLayeredDevice` releasing `ext.d3d12` across custom
+///   layer callbacks and validated guest `IUnknown::Release`.
+/// - Sound re-entrant CRT/UCRT/MSVCRT helpers (`_seh_filter_{exe,dll}`,
+///   `raise` TLS save/restore, `_set_error_mode`, `strtod`/`strtof`,
+///   `_gmtime32`, and deferred `__setusermatherr` overrides `32..=37`).
+namespace port_runner
+
+priv const GDIP_OK: u32 = 0u32
+priv const GDIP_GENERIC_ERROR: u32 = 1u32
+priv const GDIP_OUT_OF_MEMORY: u32 = 3u32
+priv const GDIP_STREAM_CHUNK: u64 = 65536u64
+priv const GDIP_S_FALSE: i32 = 1i32
+
+priv const MSVCRT_MATHERR_OVR_LO: u32 = 32u32
+priv const MSVCRT_MATHERR_OVR_HI: u32 = 37u32
+
+priv const REENT_TM_SLOT_BYTES: u64 = 64u64
+priv const REENT_MIN_GMTIME32: i64 = -43_200i64
+priv const REENT_MAX_STRTOD_SCAN: u64 = 1024u64
+
+priv const EXC_ACCESS_VIOLATION_U32: u32 = 0xC000_0005u32
+priv const EXC_ILLEGAL_INSTRUCTION_U32: u32 = 0xC000_001Du32
+priv const EXC_FLT_DENORMAL_U32: u32 = 0xC000_008Du32
+priv const EXC_FLT_DIVIDE_BY_ZERO_U32: u32 = 0xC000_008Eu32
+priv const EXC_FLT_INEXACT_U32: u32 = 0xC000_008Fu32
+priv const EXC_FLT_INVALID_OP_U32: u32 = 0xC000_0090u32
+priv const EXC_FLT_OVERFLOW_U32: u32 = 0xC000_0091u32
+priv const EXC_FLT_STACK_CHECK_U32: u32 = 0xC000_0092u32
+priv const EXC_FLT_UNDERFLOW_U32: u32 = 0xC000_0093u32
+priv const EXC_PRIV_INSTRUCTION_U32: u32 = 0xC000_0096u32
+
+priv const CRT_FPE_INVALID: u32 = 0x81u32
+priv const CRT_FPE_DENORMAL: u32 = 0x82u32
+priv const CRT_FPE_ZERODIVIDE: u32 = 0x83u32
+priv const CRT_FPE_OVERFLOW: u32 = 0x84u32
+priv const CRT_FPE_UNDERFLOW: u32 = 0x85u32
+priv const CRT_FPE_INEXACT: u32 = 0x86u32
+priv const CRT_FPE_STACKCHECK: u32 = 0x8Au32
+
+// ---------------------------------------------------------------------------
+// Ext-thread multi-arg / XMM Win64 callback (dispatch token or guest code)
+// ---------------------------------------------------------------------------
+
+priv fn is_runner_dispatch_token(h: RunnerHandle, target_va: u64) -> bool {
+    resolve_dispatch_va(target_va).is_some()
+        || with_meta(h) { mut m => m.thunk_map.contains(target_va) }
+        || resolve_slab_meta_thunk_va(h, target_va).is_some()
+}
+
+priv fn invoke_guest_or_dispatch_ext_xmm(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target_va: u64,
+    args: [u64],
+    xmm_mask: u32,
+    xmm: [u64; 4],
+) -> Result<(u64, u64, u64), u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if target_va == 0u64 {
+        return .Err(1u64)
+    }
+    let depth = with_meta(h) { mut m => m.callback_depth }
+    if depth >= MAX_CALLBACK_DEPTH {
+        return .Err(win32_abi_core.STATUS_STACK_OVERFLOW.cast_unsigned().to_u64())
+    }
+    let n = args.len()
+    let rcx = if n > 0u64 { args[0] } else { 0u64 }
+    let rdx = if n > 1u64 { args[1] } else { 0u64 }
+    let r8 = if n > 2u64 { args[2] } else { 0u64 }
+    let r9 = if n > 3u64 { args[3] } else { 0u64 }
+    let tf = get_thread_frame(h)
+
+    if is_runner_dispatch_token(h, target_va) {
+        let prev_rsp = tf.active_rsp
+        let call_rsp = prev_rsp
+        if n > 4u64 {
+            let extra_n = n - 4u64
+            let .Some(cb_rsp) = callback_entry_rsp(prev_rsp, tf.stack_limit, tf.stack_base) else {
+                return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+            }
+            if validate_win64_frame_bounds(cb_rsp, extra_n, tf.stack_limit, tf.stack_base).is_none() {
+                return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+            }
+            let frame_bytes = (0x20u64 + extra_n * 8u64 + 15u64) & (std.u64.MAX ^ 15u64)
+            if cb_rsp <= frame_bytes {
+                return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+            }
+            call_rsp = cb_rsp - frame_bytes
+            for i in 0u64..extra_n {
+                if (try port_guest_mem.wr_u64(call_rsp + 0x20u64 + i * 8u64, args[4u64 + i])).is_err() {
+                    return .Err(3u64)
+                }
+            }
+        }
+        with_meta(h) { mut m => m.callback_depth += 1u64 }
+        defer {
+            with_meta(h) { mut m =>
+                if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+            }
+        }
+        defer set_thread_active_rsp(h, prev_rsp)
+        if n > 4u64 {
+            set_thread_active_rsp(h, call_rsp)
+        }
+        let cpu = x86_cpu.Cpu.new()
+        cpu.write_gpr(.RSP, call_rsp)
+        cpu.write_gpr(.RCX, rcx)
+        cpu.write_gpr(.RDX, rdx)
+        cpu.write_gpr(.R8, r8)
+        cpu.write_gpr(.R9, r9)
+        cpu.jx.teb = tf.teb_va
+        if (xmm_mask & 1u32) != 0u32 { cpu.xmm_set(0u8, xmm[0], 0u64) }
+        if (xmm_mask & 2u32) != 0u32 { cpu.xmm_set(1u8, xmm[1], 0u64) }
+        if (xmm_mask & 4u32) != 0u32 { cpu.xmm_set(2u8, xmm[2], 0u64) }
+        if (xmm_mask & 8u32) != 0u32 { cpu.xmm_set(3u8, xmm[3], 0u64) }
+        let ext_v: Vec<ExtHandle> = Vec.new_linear()
+        ext_v.push_linear(share_ext_handle(ext))
+        defer close_ext_handle_vec(move ext_v)
+        return match dispatch_host_call(
+            h, ext_v, target_va, x86_exec.DEFAULT_RETURN_SENTINEL, 0u64, mut cpu,
+        ) {
+            .Continue { rax } => {
+                let (xl, xh) = cpu.xmm_get(0u8)
+                .Ok((rax, xl, xh))
+            }
+            .ContinueCpu => {
+                let (xl, xh) = cpu.xmm_get(0u8)
+                .Ok((cpu.gpr[x86_cpu.GPR_RAX], xl, xh))
+            }
+            .Stop(ps) => {
+                meta_set_pending_if_none(h, ps)
+                .Err(2u64)
+            }
+        }
+    }
+
+    let .Some(cb_rsp) = callback_entry_rsp(tf.active_rsp, tf.stack_limit, tf.stack_base) else {
+        return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+    }
+    let stack_args: Vec<u64> = if n > 4u64 {
+        let sa: Vec<u64> = Vec.with_capacity(n - 4u64)
+        for i in 4u64..n { sa.push(args[i]) }
+        move sa
+    } else {
+        []
+    }
+    if validate_win64_frame_bounds(cb_rsp, stack_args.len(), tf.stack_limit, tf.stack_base).is_none() {
+        return .Err(port_signals.EXCEPTION_STACK_OVERFLOW.to_u64())
+    }
+    with_meta(h) { mut m => m.callback_depth += 1u64 }
+    defer {
+        with_meta(h) { mut m =>
+            if m.callback_depth > 0u64 { m.callback_depth -= 1u64 }
+        }
+    }
+    let cpu = x86_cpu.Cpu.new()
+    cpu.write_gpr(.RSP, cb_rsp)
+    cpu.jx.teb = tf.teb_va
+    let ga = if stack_args.is_empty() {
+        x86_exec.GuestArgs.regs(rcx, rdx, r8, r9)
+    } else {
+        x86_exec.GuestArgs.with_stack(rcx, rdx, r8, r9, stack_args.view_of())
+    }
+    if (xmm_mask & 1u32) != 0u32 { ga = ga.with_xmm(0u8, xmm[0], 0u64) }
+    if (xmm_mask & 2u32) != 0u32 { ga = ga.with_xmm(1u8, xmm[1], 0u64) }
+    if (xmm_mask & 4u32) != 0u32 { ga = ga.with_xmm(2u8, xmm[2], 0u64) }
+    if (xmm_mask & 8u32) != 0u32 { ga = ga.with_xmm(3u8, xmm[3], 0u64) }
+    let ext_v: Vec<ExtHandle> = Vec.new_linear()
+    ext_v.push_linear(share_ext_handle(ext))
+    defer close_ext_handle_vec(move ext_v)
+    match run_guest_call_ext(h, ext_v, mut cpu, target_va, move ga) {
+        .Returned { rax } => {
+            let (xl, xh) = cpu.xmm_get(0u8)
+            .Ok((rax, xl, xh))
+        }
+        .Stopped(ps) => {
+            meta_set_pending_if_none(h, ps)
+            .Err(2u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `win32_gdiplus.GdipStreamHook` (`IStream::{Read,Write,Seek}`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_aligned_rw_scratch(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    let want = if min_bytes == 0u64 { page } else { min_bytes }
+    let .Ok(len) = try port_bytes.align_up_u64(want, page) else { return .None }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
+        return .None
+    }
+    .Some((va, len))
+}
+
+priv fn read_com_vtable_fn(obj_va: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if obj_va == 0u64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.rd_u64(obj_va) else { return .None }
+    if vtbl == 0u64 { return .None }
+    let .Ok(off) = try port_bytes.checked_mul_u64(slot, 8u64) else { return .None }
+    let .Ok(entry_va) = try port_bytes.checked_add_u64(vtbl, off) else { return .None }
+    let .Ok(fn_va) = try port_guest_mem.rd_u64(entry_va) else { return .None }
+    if fn_va == 0u64 { .None } else { .Some(fn_va) }
+}
+
+priv layer RunnerGdipStreamHook(
+    move st: RunnerExtHookState,
+): win32_gdiplus.GdipStreamHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_ext_hook_state(move st)
+
+    fn read_all(stream_va: u64) -> win32_gdiplus.GdipStreamReadResult {
+        if stream_va == 0u64 { return .Err(GDIP_GENERIC_ERROR) }
+        let .Some(read_fn) = read_com_vtable_fn(stream_va, 3u64) else {
+            return .Err(GDIP_GENERIC_ERROR)
+        }
+        let .Some(seek_fn) = read_com_vtable_fn(stream_va, 5u64) else {
+            return .Err(GDIP_GENERIC_ERROR)
+        }
+        let zero_xmm: [u64; 4] = [0u64; 4]
+        let seek_args: [u64; 4] = [stream_va, 0u64, 0u64, 0u64]
+        let .Ok((seek_raw, _, _)) = invoke_guest_or_dispatch_ext_xmm(
+            st.h, st.ext, seek_fn, seek_args, 0u32, zero_xmm,
+        ) else {
+            return .Err(GDIP_GENERIC_ERROR)
+        }
+        let seek_hr = (seek_raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if seek_hr < 0i32 && seek_hr != win32_abi_core.E_NOTIMPL {
+            return .Err(GDIP_GENERIC_ERROR)
+        }
+        let .Some((sc_va, sc_len)) = alloc_aligned_rw_scratch(GDIP_STREAM_CHUNK + 16u64) else {
+            return .Err(GDIP_OUT_OF_MEMORY)
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc_va, sc_len)).is_ok() }
+        let buf_va = sc_va + 16u64
+        let out = std.bytes.Bytes.new()
+        let tmp = Vec.zeroed_u8(GDIP_STREAM_CHUNK)
+        let limit = win32_gdiplus.MAX_FILE_BYTES
+        while true {
+            let at_limit = out.len() >= limit
+            let want = if at_limit {
+                1u64
+            } else {
+                let rem = limit - out.len()
+                if rem > GDIP_STREAM_CHUNK { GDIP_STREAM_CHUNK } else { rem }
+            }
+            port_guest_mem.GuestMemSys.wr_u32(sc_va, 0u32)
+            let read_args: [u64; 4] = [stream_va, buf_va, want, sc_va]
+            let .Ok((raw_hr, _, _)) = invoke_guest_or_dispatch_ext_xmm(
+                st.h, st.ext, read_fn, read_args, 0u32, zero_xmm,
+            ) else {
+                return .Err(GDIP_GENERIC_ERROR)
+            }
+            let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if hr < 0i32 {
+                return .Err(GDIP_GENERIC_ERROR)
+            }
+            let got = port_guest_mem.GuestMemSys.rd_u32(sc_va).to_u64()
+            if got > want {
+                return .Err(GDIP_GENERIC_ERROR)
+            }
+            if got == 0u64 {
+                break
+            }
+            if at_limit {
+                return .Err(GDIP_OUT_OF_MEMORY)
+            }
+            let dst = tmp.items.slice_mut(0u64, got)
+            if (try port_guest_mem.read_into(buf_va, mut dst)).is_err() {
+                return .Err(GDIP_GENERIC_ERROR)
+            }
+            out.push_bytes(tmp[0u64..got])
+            if hr == GDIP_S_FALSE {
+                break
+            }
+        }
+        .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+
+    fn write_all(stream_va: u64, data: [u8]) -> u32 {
+        if stream_va == 0u64 { return GDIP_GENERIC_ERROR }
+        if data.is_empty() { return GDIP_OK }
+        let .Some(write_fn) = read_com_vtable_fn(stream_va, 4u64) else {
+            return GDIP_GENERIC_ERROR
+        }
+        let .Some((sc_va, sc_len)) = alloc_aligned_rw_scratch(GDIP_STREAM_CHUNK + 16u64) else {
+            return GDIP_OUT_OF_MEMORY
+        }
+        defer { let _ = (try port_guest_mem.vm_free(sc_va, sc_len)).is_ok() }
+        let buf_va = sc_va + 16u64
+        let zero_xmm: [u64; 4] = [0u64; 4]
+        let off: u64 = 0u64
+        while off < data.len() {
+            let rem = data.len() - off
+            let want = if rem > GDIP_STREAM_CHUNK { GDIP_STREAM_CHUNK } else { rem }
+            if (try port_guest_mem.write_from(buf_va, data[off..off + want])).is_err() {
+                return GDIP_GENERIC_ERROR
+            }
+            port_guest_mem.GuestMemSys.wr_u32(sc_va, 0u32)
+            let write_args: [u64; 4] = [stream_va, buf_va, want, sc_va]
+            let .Ok((raw_hr, _, _)) = invoke_guest_or_dispatch_ext_xmm(
+                st.h, st.ext, write_fn, write_args, 0u32, zero_xmm,
+            ) else {
+                return GDIP_GENERIC_ERROR
+            }
+            let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            if hr < 0i32 {
+                return GDIP_GENERIC_ERROR
+            }
+            let wrote = port_guest_mem.GuestMemSys.rd_u32(sc_va).to_u64()
+            if wrote == 0u64 || wrote > want {
+                return GDIP_GENERIC_ERROR
+            }
+            off += wrote
+        }
+        GDIP_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `win32_d3dx` unlocked lease & re-entrant `D3dxHost`
+// ---------------------------------------------------------------------------
+
+priv fn open_guest_d3d_include_ext(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    include_va: u64,
+    include_type: u32,
+    file_name: str,
+    parent_file: str,
+) -> Result<Vec<u8>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if include_va == 0u64 || file_name.is_empty() {
+        return .Err(D3D_E_FAIL)
+    }
+    if include_va == D3D_STANDARD_FILE_INCLUDE {
+        if !parent_file.is_empty() {
+            let pdir = (try std.path.parent(parent_file)).ok() ?? ""
+            if !pdir.is_empty() {
+                if read_shader_file_via_vfs(h, "$pdir\\$file_name") is .Ok(bytes) {
+                    return .Ok(move bytes)
+                }
+            }
+        }
+        return read_shader_file_via_vfs(h, file_name)
+    }
+    let .Ok(vtbl) = try port_guest_mem.rd_u64(include_va) else { return .Err(D3D_E_FAIL) }
+    if vtbl == 0u64 { return .Err(D3D_E_FAIL) }
+    let .Ok(open_fn) = try port_guest_mem.rd_u64(vtbl) else { return .Err(D3D_E_FAIL) }
+    let .Ok(close_fn) = try port_guest_mem.rd_u64(vtbl + 8u64) else { return .Err(D3D_E_FAIL) }
+    if open_fn == 0u64 { return .Err(D3D_E_FAIL) }
+    let name_bytes = std.bytes.of_str(file_name)
+    if name_bytes.len() > 2000u64 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let .Some((base, map_len)) = alloc_aligned_rw_scratch(name_bytes.len() + 32u64) else {
+        return .Err(win32_abi_core.E_OUTOFMEMORY)
+    }
+    defer { let _ = (try port_guest_mem.vm_free(base, map_len)).is_ok() }
+    let pp_va = base
+    let pb_va = base + 8u64
+    let name_va = base + 16u64
+    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pb_va, 0u32)
+    port_guest_mem.GuestMemSys.write_from(name_va, name_bytes, name_bytes.len())
+    port_guest_mem.GuestMemSys.wr_u8(name_va + name_bytes.len(), 0u8)
+    let zero_xmm: [u64; 4] = [0u64; 4]
+    let open_args: [u64; 6] = [include_va, include_type.to_u64(), name_va, 0u64, pp_va, pb_va]
+    let .Ok((raw_hr, _, _)) = invoke_guest_or_dispatch_ext_xmm(
+        h, ext, open_fn, open_args, 0u32, zero_xmm,
+    ) else {
+        return .Err(D3D_E_FAIL)
+    }
+    let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 {
+        return .Err(hr)
+    }
+    let data_va = port_guest_mem.GuestMemSys.rd_u64(pp_va)
+    let data_len = port_guest_mem.GuestMemSys.rd_u32(pb_va).to_u64()
+    if data_va == 0u64 || data_len > D3D_INCLUDE_MAX_BYTES {
+        if data_va != 0u64 && close_fn != 0u64 {
+            let close_args: [u64; 2] = [include_va, data_va]
+            let _ = invoke_guest_or_dispatch_ext_xmm(h, ext, close_fn, close_args, 0u32, zero_xmm)
+        }
+        return .Err(D3D_E_FAIL)
+    }
+    let out = Vec.zeroed_u8(data_len)
+    let read_ok = if data_len == 0u64 {
+        true
+    } else {
+        (try port_guest_mem.read_into(data_va, mut out.items.slice_mut(0u64, data_len))).is_ok()
+    }
+    if close_fn != 0u64 {
+        let close_args: [u64; 2] = [include_va, data_va]
+        let _ = invoke_guest_or_dispatch_ext_xmm(h, ext, close_fn, close_args, 0u32, zero_xmm)
+    }
+    if read_ok { .Ok(move out) } else { .Err(D3D_E_FAIL) }
+}
+
+priv layer RunnerD3dxHost(
+    move st: RunnerExtHookState,
+): win32_d3dx.D3dxHost needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_ext_hook_state(move st)
+
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        let zero_xmm: [u64; 4] = [0u64; 4]
+        match invoke_guest_or_dispatch_ext_xmm(st.h, st.ext, fn_va, args, 0u32, zero_xmm) {
+            .Ok((rax, _, _)) => .Some(rax)
+            .Err(_) => .None
+        }
+    }
+
+    fn call_guest_xmm(
+        fn_va: u64,
+        args: [u64],
+        xmm_mask: u32,
+        xmm: [u64; 4],
+    ) -> Option<win32_d3dx.D3dxCallResult> {
+        match invoke_guest_or_dispatch_ext_xmm(st.h, st.ext, fn_va, args, xmm_mask, xmm) {
+            .Ok((rax, xmm0_lo, xmm0_hi)) => .Some(win32_d3dx.D3dxCallResult { rax, xmm0_lo, xmm0_hi })
+            .Err(_) => .None
+        }
+    }
+
+    fn open_include(
+        include_va: u64,
+        include_type: u32,
+        file_name: str,
+        parent_file: str,
+    ) -> Result<Vec<u8>, i32> {
+        open_guest_d3d_include_ext(st.h, st.ext, include_va, include_type, file_name, parent_file)
+    }
+}
+
+priv linear struct RunnerD3dxLeaseState {
+    h: RunnerHandle
+    ext: ExtHandle
+    init_failed: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+priv fn close_runner_d3dx_lease_state(move st: RunnerD3dxLeaseState) {
+    let RunnerD3dxLeaseState { h, ext, init_failed } = move st
+    std.sync.Shared.release_mutex(move init_failed)
+    close_ext_handle(move ext)
+    close_runner_handle(move h)
+}
+
+priv layer RunnerD3dxStateLease(
+    move st: RunnerD3dxLeaseState,
+): win32_d3dx.D3dxStateLease needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_d3dx_lease_state(move st)
+
+    fn take() -> Option<win32_d3dx.D3dxState> {
+        match std.sync.Shared.with(st.ext.inner, { ex_h => take_lazy(ex_h.d3dx) }) {
+            .Ready(s) => {
+                let cur_vfs_gen = load_vfs_gen(st.h)
+                let prev_gen = std.sync.Shared.with(st.ext.inner) { ex => ex.d3dx_vfs_gen.load(.Acquire) }
+                if prev_gen != cur_vfs_gen {
+                    if make_vfs_snapshot(st.h) is .Some(vfs) {
+                        s.set_vfs(move vfs)
+                        std.sync.Shared.with(st.ext.inner) { ex => ex.d3dx_vfs_gen.store(cur_vfs_gen, .Release) }
+                    }
+                }
+                .Some(move s)
+            }
+            .Init => {
+                let cur_vfs_gen = load_vfs_gen(st.h)
+                let .Ok(s) = try win32_d3dx.D3dxState.new() else {
+                    std.sync.Shared.with(st.ext.inner) { ex_h => release_lazy_uninit(ex_h.d3dx) }
+                    std.sync.Shared.with_mutex(st.init_failed) { mut f => f = true }
+                    return .None
+                }
+                if make_vfs_snapshot(st.h) is .Some(vfs) {
+                    s.set_vfs(move vfs)
+                    std.sync.Shared.with(st.ext.inner) { ex => ex.d3dx_vfs_gen.store(cur_vfs_gen, .Release) }
+                }
+                .Some(move s)
+            }
+            .Busy => .None
+        }
+    }
+
+    fn put(move d3dx: win32_d3dx.D3dxState) {
+        put_ext_lazy_with(st.ext, move d3dx) { ex_h, sg_h => put_lazy_staged(ex_h.d3dx, sg_h) }
+    }
+}
+
+priv fn dispatch_ext_d3dx_reentrant(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let init_failed = std.sync.Shared.new_mutex(false)
+    let args = win32_d3dx.Win64Args.from_host_call_xmm(rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+    let host_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
+    let lease_st = RunnerD3dxLeaseState {
+        h: share_runner_handle(h),
+        ext: share_ext_handle(ext),
+        init_failed: init_failed.share(),
+    }
+    let res = provide {
+        RunnerD3dxHost(move host_st),
+        RunnerD3dxStateLease(move lease_st),
+    } {
+        win32_d3dx.dispatch_token_unlocked(va, args)
+    }
+    let failed = std.sync.Shared.with_mutex(init_failed) { f => f }
+    std.sync.Shared.release_mutex(move init_failed)
+    match res {
+        .Handled(r) => finish_xmm_result(mut cpu, r.rax, r.xmm0, r.returns_xmm0)
+        .Unhandled => finish_opt_u64(h, target, .None)
+        .StateUnavailable => {
+            if failed {
+                .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3dx init failed" })
+            } else {
+                reentrant_busy_action(h, "win32-d3dx")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `win32_d3d12_com` unlocked layered device dispatch (`zero_d3d140`)
+// ---------------------------------------------------------------------------
+
+priv fn subpage_read_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    if addr < 0x10000u64 || addr > std.u64.MAX - 8u64 {
+        return .None
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf[0..8]) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf[0..8], 0u64))
+}
+
+priv fn dispatch_ext_d3d12_layered(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    layer_lo: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0: u64, x1: u64, x2: u64, x3: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let stride = win32_d3d12_com.DISPATCH_STRIDE
+    let is_get_size = va == layer_lo + stride
+    let is_create = va == layer_lo
+    let busy_rax = if is_get_size {
+        win32_d3d12_com.LAYERED_SIZE_ERROR
+    } else {
+        win32_d3d12_com.E_UNEXPECTED.to_u64()
+    }
+    let args_l = win32_d3d12_com.Win64Args.from_host_call_xmm(
+        rcx, rdx, r8, r9, rsp,
+        low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+    )
+    let lay_busy = false
+    let .Some(st_l) = take_or_init_d3d12_com_flagged(h, ext, mut lay_busy) else {
+        if lay_busy {
+            let _ = reentrant_busy_action(h, "win32-d3d12-com layered")
+            return .Continue { rax: busy_rax }
+        }
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
+    }
+
+    if is_get_size {
+        let snap_opt = st_l.snapshot_and_enter_layer_dispatch()
+        put_ext_lazy_with(ext, move st_l) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        let .Some(snap) = snap_opt else {
+            return .Continue { rax: win32_d3d12_com.LAYERED_SIZE_ERROR }
+        }
+        let lay_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
+        let sz = provide {
+            RunnerLayeredDeviceHook(move lay_hook_st),
+            RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+        } {
+            win32_d3d12_com.d3d12_core_get_layered_device_size_from_registry_io(snap, rcx, rdx)
+        }
+        let back_busy = false
+        if take_or_init_d3d12_com_flagged(h, ext, mut back_busy) is .Some(st_back) {
+            st_back.leave_layer_dispatch()
+            put_ext_lazy_with(ext, move st_back) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        }
+        return .Continue { rax: sz }
+    }
+
+    if is_create {
+        let out_device_va = args_l.arg(4u64)
+        let lay_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
+        let begin = provide {
+            RunnerLayeredDeviceHook(move lay_hook_st),
+            RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+        } {
+            win32_d3d12_com.d3d12_core_create_layered_device_begin_io(
+                mut st_l, rcx, rdx, r8, r9, out_device_va,
+            )
+        }
+        if st_l.trace_has_pending_flush() {
+            let _ = (try st_l.flush_trace_pending()).is_ok()
+        }
+        put_ext_lazy_with(ext, move st_l) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        let (cb, layer_id, next_args) = match begin {
+            .Done(hr) => return .Continue { rax: hr.to_u64() }
+            .InvokeCustom { cb, layer_id, next_args } => (cb, layer_id, next_args)
+        }
+        let .Some((tmp_va, tmp_len)) = alloc_aligned_rw_scratch(0x40u64) else {
+            let b = false
+            if take_or_init_d3d12_com_flagged(h, ext, mut b) is .Some(st_b) {
+                st_b.leave_layer_dispatch()
+                put_ext_lazy_with(ext, move st_b) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            }
+            return .Continue { rax: win32_abi_core.E_OUTOFMEMORY.cast_unsigned().to_u64() }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(tmp_va, tmp_len)).is_ok() }
+        port_guest_mem.GuestMemSys.wr_u64(tmp_va, next_args.layer_memory)
+        port_guest_mem.GuestMemSys.wr_u64(tmp_va + 8u64, next_args.layer_memory_size)
+        port_guest_mem.GuestMemSys.wr_u64(tmp_va + 16u64, next_args.layer_ids)
+        port_guest_mem.GuestMemSys.wr_u64(tmp_va + 24u64, next_args.layer_indices)
+        port_guest_mem.GuestMemSys.wr_u64(tmp_va + 32u64, next_args.ddi_version)
+        port_guest_mem.GuestMemSys.wr_u32(tmp_va + 40u64, next_args.feature_level)
+        port_guest_mem.GuestMemSys.wr_u32(tmp_va + 44u64, next_args.reserved)
+        let out_tmp_va = tmp_va + win32_d3d12_com.LAYERED_CREATION_ARGS_SIZE
+        port_guest_mem.GuestMemSys.wr_u64(out_tmp_va, 0u64)
+        let cb_args: [u64; 6] = [
+            layer_id.to_u64(),
+            tmp_va,
+            win32_d3d12_com.LAYERED_CREATION_ARGS_SIZE,
+            r8,
+            r9,
+            out_tmp_va,
+        ]
+        let cb_hr = match invoke_guest_callback_args_ext(h, ext, cb, cb_args) {
+            .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32()
+            .Err(_) => win32_abi_core.E_NOTIMPL.cast_unsigned()
+        }
+        let produced = port_guest_mem.GuestMemSys.rd_u64(out_tmp_va)
+        let fin_busy = false
+        let .Some(st_f) = take_or_init_d3d12_com_flagged(h, ext, mut fin_busy) else {
+            return .Continue { rax: win32_d3d12_com.E_UNEXPECTED.to_u64() }
+        }
+        let fin = provide {
+            RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+        } {
+            win32_d3d12_com.d3d12_core_create_layered_device_finish_io(
+                mut st_f, cb_hr, produced, out_device_va,
+            )
+        }
+        if st_f.trace_has_pending_flush() {
+            let _ = (try st_f.flush_trace_pending()).is_ok()
+        }
+        put_ext_lazy_with(ext, move st_f) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return match fin {
+            .Done(fhr) => .Continue { rax: fhr.to_u64() }
+            .ReleaseGuestAndFail { obj_va } => {
+                let rel_fn_opt: Option<u64> = provide {
+                    RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+                } {
+                    match subpage_read_u64(obj_va) {
+                        .Some(vtbl) => subpage_read_u64(vtbl + 16u64)
+                        .None => .None
+                    }
+                }
+                if rel_fn_opt is .Some(rel_fn) {
+                    let chk_st = RunnerExtHookState {
+                        h: share_runner_handle(h),
+                        ext: share_ext_handle(ext),
+                    }
+                    let valid = provide { RunnerLayeredDeviceHook(move chk_st) } {
+                        win32_d3d12_com.LayeredDeviceHook.valid_callback(rel_fn)
+                    }
+                    if valid {
+                        let rel_args: [u64; 1] = [obj_va]
+                        let _ = invoke_guest_callback_args_ext(h, ext, rel_fn, rel_args)
+                    }
+                }
+                .Continue { rax: win32_d3d12_com.E_UNEXPECTED.to_u64() }
+            }
+        }
+    }
+
+    // `D3D12CoreRegisterLayers` (index 10): mutates `st.layers` without callbacks.
+    let lay_hook_st = RunnerExtHookState { h: share_runner_handle(h), ext: share_ext_handle(ext) }
+    let res_l = provide {
+        RunnerLayeredDeviceHook(move lay_hook_st),
+        RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
+    } {
+        win32_d3d12_com.dispatch_va_with_layers_and_io(mut st_l, va, args_l)
+    }
+    if st_l.trace_has_pending_flush() {
+        let _ = (try st_l.flush_trace_pending()).is_ok()
+    }
+    put_ext_lazy_with(ext, move st_l) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    finish_opt_u64(h, target, res_l)
+}
+
+// ---------------------------------------------------------------------------
+// Sound re-entrant CRT / UCRT / MSVCRT helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_reent_crt_errno(code: i32) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let ev = RunnerThreadLocal.get_crt_errno_va()
+    if ev != 0u64 {
+        let _ = (try port_guest_mem.wr_u32(ev, code.cast_unsigned())).is_ok()
+    }
+}
+
+priv fn crt_reent_handle_busy_error_mode(
+    h: RunnerHandle,
+    mode: i32,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if mode < 0i32 || mode > win32_crt.CRT_REPORT_ERRMODE {
+        set_reent_crt_errno(win32_crt.EINVAL)
+        return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+    }
+    let prev = std.sync.Shared.with(h.inner) { ri_h =>
+        ri_h.atomics.crt_error_mode.load(.Acquire).cast_signed()
+    }
+    if mode != win32_crt.CRT_REPORT_ERRMODE {
+        std.sync.Shared.with(h.inner) { ri_h =>
+            ri_h.atomics.crt_error_mode.store(mode.cast_unsigned(), .Release)
+            ri_h.atomics.crt_error_mode_dirty.store(1u32, .Release)
+        }
+    }
+    .Continue { rax: prev.cast_unsigned().to_u64() }
+}
+
+priv fn try_read_ucrt_tls_slot_va(
+    h: RunnerHandle,
+    is_fpecode: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_sys) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_ucrt_sys.UcrtSysState.new() else {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.ucrt_sys) }
+                return 0u64
+            }
+            move s
+        }
+        .Busy => return 0u64
+    }
+    let va = if is_fpecode {
+        win32_ucrt_sys.ucrt_fpecode(mut st)
+    } else {
+        win32_ucrt_sys.ucrt_pxcptinfoptrs(mut st)
+    }
+    put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+    va
+}
+
+priv fn map_seh_code_to_sig(code: u32) -> Option<(i32, u32)> {
+    match code {
+        EXC_ACCESS_VIOLATION_U32 => .Some((win32_crt.SIGSEGV, 0u32))
+        EXC_ILLEGAL_INSTRUCTION_U32 | EXC_PRIV_INSTRUCTION_U32 => .Some((win32_crt.SIGILL, 0u32))
+        EXC_FLT_DENORMAL_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_DENORMAL))
+        EXC_FLT_DIVIDE_BY_ZERO_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_ZERODIVIDE))
+        EXC_FLT_INEXACT_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_INEXACT))
+        EXC_FLT_INVALID_OP_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_INVALID))
+        EXC_FLT_OVERFLOW_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_OVERFLOW))
+        EXC_FLT_STACK_CHECK_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_STACKCHECK))
+        EXC_FLT_UNDERFLOW_U32 => .Some((win32_crt.SIGFPE, CRT_FPE_UNDERFLOW))
+        _ => .None
+    }
+}
+
+priv fn invoke_signal_handler_with_ucrt_tls(
+    h: RunnerHandle,
+    handler: u64,
+    sig: i32,
+    subcode: u32,
+    ptrs_va: u64,
+) -> Result<bool, PendingStop> needs { RunnerHostServices, RunnerBaseLayers } {
+    let pxcpt_va = try_read_ucrt_tls_slot_va(h, false)
+    let saved_pxcpt = if pxcpt_va != 0u64 {
+        let old = (try port_guest_mem.rd_u64(pxcpt_va)).ok() ?? 0u64
+        let _ = (try port_guest_mem.wr_u64(pxcpt_va, ptrs_va)).is_ok()
+        old
+    } else {
+        0u64
+    }
+    defer {
+        if pxcpt_va != 0u64 {
+            let _ = (try port_guest_mem.wr_u64(pxcpt_va, saved_pxcpt)).is_ok()
+        }
+    }
+    let fpe_va = if sig == win32_crt.SIGFPE {
+        try_read_ucrt_tls_slot_va(h, true)
+    } else {
+        0u64
+    }
+    let saved_fpe = if fpe_va != 0u64 {
+        let old = (try port_guest_mem.rd_u32(fpe_va)).ok() ?? 0u32
+        let _ = (try port_guest_mem.wr_u32(fpe_va, subcode)).is_ok()
+        old
+    } else {
+        0u32
+    }
+    defer {
+        if fpe_va != 0u64 {
+            let _ = (try port_guest_mem.wr_u32(fpe_va, saved_fpe)).is_ok()
+        }
+    }
+    let ok = invoke_guest_callback(
+        h, handler, sig.cast_unsigned().to_u64(), subcode.to_u64(), 0u64, 0u64,
+    ).is_ok()
+    let ps = meta_get_pending(h)
+    if !(ps is .None) {
+        meta_clear_pending(h)
+        return .Err(move ps)
+    }
+    .Ok(ok)
+}
+
+priv fn dispatch_crt_seh_filter(
+    h: RunnerHandle,
+    is_dll: bool,
+    code: u32,
+    ptrs_va: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if is_dll && code != win32_abi_core.CXX_EXCEPTION {
+        return .Continue { rax: 0u64 }
+    }
+    if ptrs_va == 0u64 {
+        return .Continue { rax: 0u64 }
+    }
+    let .Ok(rec_va) = try port_guest_mem.rd_u64(ptrs_va) else {
+        return .Continue { rax: 0u64 }
+    }
+    if rec_va == 0u64 {
+        return .Continue { rax: 0u64 }
+    }
+    let .Ok(rec_code) = try port_guest_mem.rd_u32(rec_va) else {
+        return .Continue { rax: 0u64 }
+    }
+    let .Some((sig, subcode)) = map_seh_code_to_sig(rec_code) else {
+        return .Continue { rax: 0u64 }
+    }
+    let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
+        let lbl = if is_dll { "crt!_seh_filter_dll" } else { "crt!_seh_filter_exe" }
+        return reentrant_busy_action(h, lbl)
+    }
+    let cur_h = win32_crt.crt_signal(mut crt, sig, win32_crt.SIG_GET)
+    if cur_h == win32_crt.SIG_DFL || cur_h == win32_crt.SIG_ERR {
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        return .Continue { rax: 0u64 }
+    }
+    if cur_h == win32_crt.SIG_IGN {
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        return .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+    }
+    let _ = win32_crt.crt_signal(mut crt, sig, win32_crt.SIG_DFL)
+    put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    match invoke_signal_handler_with_ucrt_tls(h, cur_h, sig, subcode, ptrs_va) {
+        .Ok(_) => .Continue { rax: (-1i32).cast_unsigned().to_u64() }
+        .Err(ps) => .Stop(move ps)
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn ascii_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ascii_eq_icase(bytes: [u8], off: u64, lit: [u8]) -> bool {
+    if off + lit.len() > bytes.len() { return false }
+    for i in 0u64..lit.len() {
+        if ascii_lower_byte(bytes[off + i]) != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dispatch_crt_strtod_reentrant(
+    mut cpu: x86_cpu.Cpu,
+    s_va: u64,
+    endptr_va: u64,
+    is_f32: bool,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if s_va == 0u64 {
+        if endptr_va != 0u64 {
+            let _ = (try port_guest_mem.wr_u64(endptr_va, 0u64)).is_ok()
+        }
+        set_reent_crt_errno(win32_crt.EINVAL)
+        cpu.xmm_set(0u8, 0u64, 0u64)
+        return .Continue { rax: 0u64 }
+    }
+    let raw: Vec<u8> = []
+    while raw.len() < REENT_MAX_STRTOD_SCAN {
+        let .Ok(b) = try port_guest_mem.rd_u8(s_va + raw.len()) else { break }
+        if b == 0u8 { break }
+        raw.push(b)
+    }
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && ascii_is_space(raw[i]) { i += 1u64 }
+    let start = i
+    let neg = false
+    if i < n && (raw[i] == '+' || raw[i] == '-') {
+        neg = raw[i] == '-'
+        i += 1u64
+    }
+    let val: f64 = 0.0
+    let used: u64 = 0u64
+    if ascii_eq_icase(raw, i, std.bytes.of_str("infinity")) {
+        val = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        used = i + 8u64
+    } else if ascii_eq_icase(raw, i, std.bytes.of_str("inf")) {
+        val = if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        used = i + 3u64
+    } else if ascii_eq_icase(raw, i, std.bytes.of_str("nan")) {
+        val = std.f64.NAN
+        used = i + 3u64
+    } else {
+        let has_digits = false
+        while i < n && ascii_is_digit(raw[i]) {
+            has_digits = true
+            i += 1u64
+        }
+        if i < n && raw[i] == '.' {
+            i += 1u64
+            while i < n && ascii_is_digit(raw[i]) {
+                has_digits = true
+                i += 1u64
+            }
+        }
+        if has_digits {
+            if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+                let save = i
+                i += 1u64
+                if i < n && (raw[i] == '+' || raw[i] == '-') { i += 1u64 }
+                let exp_ok = false
+                while i < n && ascii_is_digit(raw[i]) {
+                    exp_ok = true
+                    i += 1u64
+                }
+                if !exp_ok { i = save }
+            }
+            if (try std.text.from_utf8_slice(raw[start..i])) is .Ok(tok) {
+                if (try std.num.parse_f64(tok)) is .Ok(parsed) {
+                    val = parsed
+                    used = i
+                    if std.f64.is_infinite(val) {
+                        set_reent_crt_errno(win32_crt.ERANGE)
+                    }
+                }
+            }
+        }
+    }
+    if endptr_va != 0u64 {
+        let _ = (try port_guest_mem.wr_u64(endptr_va, s_va + used)).is_ok()
+    }
+    let out_bits = if is_f32 {
+        let f = val.to_f32()
+        if std.f64.is_finite(val) && std.f32.is_infinite(f) {
+            set_reent_crt_errno(win32_crt.ERANGE)
+        }
+        std.f32.to_bits(f).to_u64()
+    } else {
+        std.f64.to_bits(val)
+    }
+    cpu.xmm_set(0u8, out_bits, 0u64)
+    .Continue { rax: 0u64 }
+}
+
+priv fn alloc_reent_tm_slot(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let tid_key = get_thread_frame(h).teb_va
+    let existing = with_meta(h) { mut m => m.reent_tm_slots.lookup(tid_key) ?? 0u64 }
+    if existing != 0u64 {
+        return existing
+    }
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    with_meta(h) { mut m =>
+        if m.reent_tm_slots.lookup(tid_key) is .Some(v) {
+            v
+        } else {
+            let ok = true
+            if m.reent_tm_cur.0 == 0u64 || m.reent_tm_next + REENT_TM_SLOT_BYTES > m.reent_tm_cur.1 {
+                match (try port_guest_mem.vm_alloc(0u64, page, port_guest_mem.PROT_RW, false)) {
+                    .Ok(base) => {
+                        m.reent_tm_pages.push((base, page))
+                        m.reent_tm_cur = (base, page)
+                        m.reent_tm_next = 0u64
+                    }
+                    .Err(_) => {
+                        ok = false
+                    }
+                }
+            }
+            if ok {
+                let slot_va = m.reent_tm_cur.0 + m.reent_tm_next
+                m.reent_tm_next += REENT_TM_SLOT_BYTES
+                m.reent_tm_slots.insert(tid_key, slot_va)
+                slot_va
+            } else {
+                0u64
+            }
+        }
+    }
+}
+
+priv fn reent_div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b) < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn reent_mod_floor(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+priv fn dispatch_ucrt_gmtime32_reentrant(
+    h: RunnerHandle,
+    t_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if t_va == 0u64 {
+        set_reent_crt_errno(win32_crt.EINVAL)
+        return 0u64
+    }
+    let .Ok(raw_t) = try port_guest_mem.rd_u32(t_va) else {
+        set_reent_crt_errno(win32_crt.EINVAL)
+        return 0u64
+    }
+    let t = raw_t.cast_signed().to_i64()
+    if t < REENT_MIN_GMTIME32 {
+        set_reent_crt_errno(win32_crt.EINVAL)
+        return 0u64
+    }
+    let slot_va = alloc_reent_tm_slot(h)
+    if slot_va == 0u64 {
+        return 0u64
+    }
+    let days = reent_div_floor(t, 86_400i64)
+    let rem = reent_mod_floor(t, 86_400i64)
+    let hour = (rem / 3_600i64).to_i32()
+    let min = ((rem % 3_600i64) / 60i64).to_i32()
+    let sec = (rem % 60i64).to_i32()
+    let wday = reent_mod_floor(days + 4i64, 7i64).to_i32()
+    // Howard Hinnant's public-domain civil_from_days (days since 1970-01-01).
+    let z = days + 719_468i64
+    let era = reent_div_floor(z, 146_097i64)
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let mday = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_i32()
+    let mon0 = (if mp < 10i64 { mp + 2i64 } else { mp - 10i64 }).to_i32()
+    let year = if mon0 < 2i32 { y + 1i64 } else { y }
+    let leap = (year % 4i64) == 0i64 && ((year % 100i64) != 0i64 || (year % 400i64) == 0i64)
+    let yday = (if mon0 >= 2i32 { doy + 59i64 + (if leap { 1i64 } else { 0i64 }) } else { doy - 306i64 }).to_i32()
+    port_guest_mem.GuestMemSys.wr_u32(slot_va, sec.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 4u64, min.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 8u64, hour.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 12u64, mday.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 16u64, mon0.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 20u64, (year - 1900i64).to_i32().cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 24u64, wday.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 28u64, yday.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(slot_va + 32u64, 0u32)
+    slot_va
+}
+
+priv fn try_queue_busy_msvcrt_matherr(h: RunnerHandle, va: u64, handler: u64) -> bool {
+    let .Some(oid) = win32_msvcrt_ext.override_id_from_va(
+        win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE, va,
+    ) else {
+        return false
+    }
+    if oid < MSVCRT_MATHERR_OVR_LO || oid > MSVCRT_MATHERR_OVR_HI {
+        return false
+    }
+    let idx = (oid - MSVCRT_MATHERR_OVR_LO).to_u64()
+    let bit = 1u32 << (oid - MSVCRT_MATHERR_OVR_LO)
+    std.sync.Shared.with(h.inner) { ri_h =>
+        ri_h.atomics.msvcrt_matherr_pending[idx].store(handler, .Release)
+        let _ = ri_h.atomics.msvcrt_matherr_pending_mask.fetch_or(bit, .AcqRel)
+    }
+    true
+}
+
+priv fn flush_pending_msvcrt_matherr(
+    h: RunnerHandle,
+    mut st: win32_msvcrt_ext.MsvcrtExtState,
+    mut crt: win32_crt.CrtState,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    win32_crt.CrtCallbackRunner,
+    x86_eh.GuestDispatch,
+    win32_msvcrt_ext.MsvcrtExtHost,
+} {
+    let mask = std.sync.Shared.with(h.inner) { ri_h =>
+        ri_h.atomics.msvcrt_matherr_pending_mask.swap(0u32, .AcqRel)
+    }
+    if mask == 0u32 {
+        return
+    }
+    let xmm = win32_crt.Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64)
+    for k in 0u64..6u64 {
+        let bit = 1u32 << k.to_u32()
+        if (mask & bit) != 0u32 {
+            let handler = std.sync.Shared.with(h.inner) { ri_h =>
+                ri_h.atomics.msvcrt_matherr_pending[k].load(.Acquire)
+            }
+            let ovr_va = win32_msvcrt_ext.DISPATCH_BASE
+                + (win32_msvcrt_ext.OVERRIDE_BASE_INDEX + MSVCRT_MATHERR_OVR_LO.to_u64() + k)
+                * win32_msvcrt_ext.DISPATCH_STRIDE
+            let args = win32_crt.Win64Args.from_host_call(handler, 0u64, 0u64, 0u64, 0u64)
+            let _ = win32_msvcrt_ext.dispatch_va_with_crt_and_host(
+                mut st, mut crt,
+                win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE,
+                ovr_va, args, xmm,
+            )
+        }
+    }
+}

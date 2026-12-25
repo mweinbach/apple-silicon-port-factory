@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room additive re-entrant guest callback bridge (`D3dxHost`) and
+/// exclusive-lease release protocol (`D3dxStateLease`) for `win32_d3dx`.
+///
+/// Operations that invoke caller-supplied Win64 callbacks or external COM
+/// vtables move `D3dxState` back into `D3dxStateLease` BEFORE issuing any
+/// `D3dxHost` call, eliminating same-slot `BUSY re-entrant` failures with zero
+/// aliasing (e.g. `ID3DXAnimationController::AdvanceTime` calling back into
+/// `GetTime`, or `ID3DXSkinInfo::GetMaxFaceInfluences` calling `GetNumBones`).
+namespace win32_d3dx
+
+/// Result of a Win64 guest or COM callback invoked via `D3dxHost`.
+@derive(Copy, Default, Eq, Show)
+pub struct D3dxCallResult {
+    pub rax: u64 = 0u64
+    pub xmm0_lo: u64 = 0u64
+    pub xmm0_hi: u64 = 0u64
+}
+
+/// Optional host service providing Win64 multi-arg / FP (`xmm0..xmm3`) guest
+/// callback execution and `ID3DInclude` opening to `win32_d3dx`.
+pub service D3dxHost default D3dxHost.Unavailable {
+    /// Invoke Win64 target `fn_va` with integer arguments (`rcx..r9`, then stack).
+    /// Returns `.None` when unavailable, `fn_va == 0`, or the guest stops/traps.
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    /// Invoke Win64 target `fn_va` with integer arguments and up to 4 64-bit
+    /// XMM register lanes selected by `xmm_mask` bits `0..3`.
+    fn call_guest_xmm(
+        fn_va: u64,
+        args: [u64],
+        xmm_mask: u32,
+        xmm: [u64; 4],
+    ) -> Option<D3dxCallResult>
+
+    /// Open a shader `#include` via guest `ID3DInclude` (`include_va > 1`) or
+    /// `D3D_COMPILE_STANDARD_FILE_INCLUDE` (`include_va == 1`).
+    fn open_include(
+        include_va: u64,
+        include_type: u32,
+        file_name: str,
+        parent_file: str,
+    ) -> Result<Vec<u8>, i32>
+}
+
+/// Default fail-closed `D3dxHost` layer for standalone callers/tests.
+pub layer D3dxHost.Unavailable: D3dxHost {
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn call_guest_xmm(
+        _fn_va: u64,
+        _args: [u64],
+        _xmm_mask: u32,
+        _xmm: [u64; 4],
+    ) -> Option<D3dxCallResult> {
+        .None
+    }
+    fn open_include(
+        _include_va: u64,
+        _include_type: u32,
+        _file_name: str,
+        _parent_file: str,
+    ) -> Result<Vec<u8>, i32> {
+        .Err(E_NOTIMPL)
+    }
+}
+
+/// Ownership-transfer lease over a single `D3dxState` so callback-invoking
+/// `win32_d3dx` routines can return `D3dxState` before invoking `D3dxHost` and
+/// re-acquire it afterward without holding any simultaneous borrow.
+pub service D3dxStateLease {
+    fn take() -> Option<D3dxState>
+    fn put(move st: D3dxState)
+}
+
+/// Outcome of `dispatch_va_unlocked` / `dispatch_token_unlocked`.
+@derive(Copy)
+pub enum D3dxUnlockedResult {
+    Handled(DispatchResult)
+    Unhandled
+    StateUnavailable
+}
+
+priv fn d3dx_read_vtable_slot(obj_va: u64, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if obj_va == 0u64 { return .None }
+    let vtbl = guest_rd_u64(obj_va)?
+    if vtbl == 0u64 { return .None }
+    let off = checked_mul64(slot, 8u64)?
+    let entry_va = checked_add64(vtbl, off)?
+    let fn_va = guest_rd_u64(entry_va)?
+    if fn_va == 0u64 { .None } else { .Some(fn_va) }
+}
+
+priv fn d3dx_call_com(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    let fn_va = d3dx_read_vtable_slot(obj_va, slot)?
+    let args: Vec<u64> = Vec.with_capacity(extra.len() + 1u64)
+    args.push(obj_va)
+    for i in 0u64..extra.len() { args.push(extra[i]) }
+    D3dxHost.call_guest(fn_va, args.view_of())
+}
+
+priv fn d3dx_call_com_hr(
+    obj_va: u64,
+    slot: u64,
+    extra: [u64],
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, D3dxHost } {
+    match d3dx_call_com(obj_va, slot, extra) {
+        .Some(v) => .Some((v & 0xFFFF_FFFFu64).to_u32().cast_signed())
+        .None => .None
+    }
+}
+
+priv fn d3dx_scratch_alloc(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    let want = if min_bytes == 0u64 { page } else { min_bytes }
+    let len = (try port_bytes.align_up_u64(want, page)).ok()?
+    let va = (try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false)).ok()?
+    .Some((va, len))
+}
+
+priv fn d3dx_scratch_free(sc: (u64, u64)) needs { port_guest_mem.GuestMemSys } {
+    if sc.0 != 0u64 && sc.1 != 0u64 {
+        let _ = (try port_guest_mem.vm_free(sc.0, sc.1)).is_ok()
+    }
+}
+
+priv fn d3dx_rd_u32_unchecked(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+
+priv fn d3dx_rd_u64_unchecked(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+priv fn d3dx_wr_u32_unchecked(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+
+priv fn d3dx_wr_u64_unchecked(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+priv fn d3dx_wr_f32_unchecked(va: u64, v: f32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, std.f32.to_bits(v))
+}
+
+priv fn d3dx_rd_f32_unchecked(va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(va))
+}
+
+priv fn d3dx_guest_read_u32_opt(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(va))
+}
+
+priv fn d3dx_guest_read_u16_opt(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(va))
+}
+
+priv fn d3dx_guest_read_f32_opt(va: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    match d3dx_guest_read_u32_opt(va) {
+        .Some(bits) => .Some(std.f32.from_bits(bits))
+        .None => .None
+    }
+}
+
+priv fn d3dx_guest_write_f32_opt(va: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, std.f32.to_bits(v))
+    true
+}
+
+priv fn d3dx_guest_write_u32_opt(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+    true
+}
+
+priv fn d3dx_guest_write_vec3_opt(va: u64, v: Vec3) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(va, 12u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(va, std.f32.to_bits(v.x))
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, std.f32.to_bits(v.y))
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, std.f32.to_bits(v.z))
+    true
+}
+
+priv layer D3dxIncludeAdapter(
+    include_va: u64,
+): shader_tools.HlslIncludeResolver needs { D3dxHost } {
+    fn resolve(is_system: bool, file_name: str, parent_file: str) -> str fails { shader_tools.ToolError } {
+        let inc_type = if is_system { 1u32 } else { 0u32 }
+        match D3dxHost.open_include(include_va, inc_type, file_name, parent_file) {
+            .Ok(bytes) => {
+                match (try std.text.from_utf8(bytes)) {
+                    .Ok(s) => s
+                    .Err(_) => fail .InvalidInput { message: "include '$file_name' is not valid UTF-8" }
+                }
+            }
+            .Err(hr) => {
+                if hr == E_NOTIMPL {
+                    fail .Unsupported { message: "cannot open include file '$file_name': no include handler provided" }
+                }
+                fail .InvalidInput { message: "cannot open include file '$file_name'" }
+            }
+        }
+    }
+}
+
+priv fn try_dispatch_export_unlocked(
+    name: str,
+    a: Win64Args,
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    match name {
+        "D3DXPreprocessShader" => {
+            if a.r9 == 0u64 { return .None }
+            .Some(d3dx9_preprocess_shader_unlocked(a))
+        }
+        "D3DX10PreprocessShaderFromMemory" | "D3DX11PreprocessShaderFromMemory" => {
+            let inc_va = a.try_arg(4u64) ?? 0u64
+            if inc_va == 0u64 { return .None }
+            .Some(d3dx10_preprocess_from_memory_unlocked(a))
+        }
+        "D3DXFrameRegisterNamedMatrices" => .Some(d3dx_frame_register_named_matrices_unlocked(a.rcx, a.rdx)),
+        "D3DXFrameDestroy" => .Some(.Handled(DispatchResult.ok_hr(d3dx_frame_destroy_unlocked(a.rcx, a.rdx)))),
+        "D3DXFrameCalculateBoundingSphere" => .Some(.Handled(DispatchResult.ok_hr(d3dx_frame_calc_bounding_sphere_unlocked(a.rcx, a.rdx, a.r8)))),
+        "D3DXFillTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx_fill_texture_unlocked(a.rcx, a.rdx, a.r8)))),
+        "D3DXFillCubeTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx_fill_cube_texture_unlocked(a.rcx, a.rdx, a.r8)))),
+        "D3DXFillVolumeTexture" => .Some(.Handled(DispatchResult.ok_hr(d3dx_fill_volume_texture_unlocked(a.rcx, a.rdx, a.r8)))),
+        "D3DXValidMesh" => .Some(d3dx_valid_mesh_unlocked(a.rcx, a.rdx, a.r8)),
+        "D3DXComputeNormals" => .Some(.Handled(DispatchResult.ok_hr(d3dx_compute_normals_unlocked(a.rcx, a.rdx)))),
+        "D3DXIntersect" => .Some(d3dx_intersect_unlocked(a, false)),
+        "D3DXIntersectSubset" => .Some(d3dx_intersect_unlocked(a, true)),
+        "D3DXCreatePRTCompBuffer" => .Some(d3dx_create_prt_comp_buffer_unlocked(a)),
+        _ => .None
+    }
+}
+
+priv fn try_dispatch_ext_com_unlocked(
+    kind: ExtComKind,
+    slot: u64,
+    a: Win64Args,
+) -> Option<D3dxUnlockedResult> needs { port_guest_mem.GuestMemSys, D3dxHost, D3dxStateLease } {
+    match kind {
+        .AnimCtrl => if slot == 13u64 {
+            .Some(anim_ctrl_advance_time_unlocked(a.rcx, std.f64.from_bits(a.xmm1), a.r8))
+        } else { .None }
+        .Skin9 => if slot == 11u64 {
+            .Some(skin9_get_max_face_influences_unlocked(a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        } else { .None }
+        .PrtBuf => match slot {
+            2u64 => .Some(prt_buf_release_unlocked(a.rcx))
+            14u64 => .Some(prt_buf_attach_gh_unlocked(a.rcx, a.rdx))
+            15u64 => .Some(prt_buf_release_gh_unlocked(a.rcx))
+            16u64 => .Some(prt_buf_eval_gh_unlocked(a.rcx))
+            17u64 => .Some(prt_buf_extract_texture_unlocked(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.try_arg(4u64) ?? 0u64))
+            _ => .None
+        }
+        .DataProc => if slot == 0u64 {
+            data_proc_process_unlocked_if_include(a.rcx, a.rdx, a.r8)
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// Dispatch an export or COM token using `D3dxStateLease` and `D3dxHost`,
+/// releasing the `D3dxState` lease before any guest callback executes.
+pub fn dispatch_va_unlocked(
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        if export_name_by_id(id) is .Some(name) {
+            if try_dispatch_export_unlocked(name, a) is .Some(res) {
+                return res
+            }
+        }
+    } else if decode_ext_com_va(base, stride, va) is .Some((kind, slot)) {
+        if try_dispatch_ext_com_unlocked(kind, slot, a) is .Some(res) {
+            return res
+        }
+    }
+    let .Some(st) = D3dxStateLease.take() else { return .StateUnavailable }
+    let res = dispatch_va_with_fs(mut st, base, stride, va, a)
+    D3dxStateLease.put(move st)
+    match res {
+        .Some(r) => .Handled(r)
+        .None => .Unhandled
+    }
+}
+
+/// Dispatch an export or COM token using the default `DISPATCH_BASE` /
+/// `DISPATCH_STRIDE`, `D3dxStateLease`, and `D3dxHost`.
+pub fn dispatch_token_unlocked(
+    token: u64,
+    a: Win64Args,
+) -> D3dxUnlockedResult needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost, D3dxStateLease } {
+    dispatch_va_unlocked(DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Direct `D3dxHost`-aware dispatch helper taking an owned `D3dxState` and
+/// returning the updated state alongside the dispatch result (useful for
+/// standalone callers/tests without a `LazyCell`).
+pub fn dispatch_token_with_host(
+    move state: D3dxState,
+    token: u64,
+    a: Win64Args,
+) -> (Option<D3dxState>, Option<DispatchResult>) needs { port_guest_mem.GuestMemSys, std.sys.Fs, D3dxHost } {
+    let box_st = std.sync.Shared.new_mutex(Option<D3dxState>.Some(move state))
+    let res = provide { LocalD3dxLease(LocalD3dxLeaseState { slot: box_st.share() }) } {
+        dispatch_token_unlocked(token, a)
+    }
+    let back = std.sync.Shared.with_mutex(box_st) { mut slot => std.mem.take(mut slot) }
+    std.sync.Shared.release_mutex(move box_st)
+    let out: Option<DispatchResult> = match res {
+        .Handled(r) => .Some(r)
+        .Unhandled | .StateUnavailable => .None
+    }
+    (move back, out)
+}
+
+priv fn put_local_d3dx_slot(
+    slot: std.sync.Shared<std.sync.Mutex<Option<D3dxState>>>,
+    move st: D3dxState,
+) {
+    let staged = std.sync.Mutex.new(Option<D3dxState>.Some(move st))
+    std.sync.Shared.with_mutex(slot) { mut s =>
+        let v = staged.with { mut sg => std.mem.take(mut sg) }
+        s = move v
+    }
+    let _ = std.sync.Mutex.into_inner(move staged)
+}
+
+priv linear struct LocalD3dxLeaseState {
+    slot: std.sync.Shared<std.sync.Mutex<Option<D3dxState>>>
+}
+
+priv fn close_local_d3dx_lease_state(move st: LocalD3dxLeaseState) {
+    let LocalD3dxLeaseState { slot } = move st
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv fn take_local_d3dx_slot(
+    slot: std.sync.Shared<std.sync.Mutex<Option<D3dxState>>>,
+) -> Option<D3dxState> {
+    std.sync.Shared.with_mutex(slot) { mut s => std.mem.take(mut s) }
+}
+
+priv layer LocalD3dxLease(
+    move st: LocalD3dxLeaseState,
+): D3dxStateLease {
+    defer close_local_d3dx_lease_state(move st)
+
+    fn take() -> Option<D3dxState> {
+        take_local_d3dx_slot(st.slot)
+    }
+
+    fn put(move d3dx: D3dxState) {
+        put_local_d3dx_slot(st.slot, move d3dx)
+    }
+}

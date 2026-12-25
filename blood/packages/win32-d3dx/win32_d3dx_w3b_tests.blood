@@ -298,3 +298,125 @@ test "ID3DXPRTBuffer lifecycle, VFS save/load, split mesh, ID3DXSkinInfo, and An
         assert call_obj(mut state, sk2, 2u64, Win64Args.from_host_call(sk2, 0, 0, 0, 0)).rax == 0u64
     }
 }
+
+priv linear struct ReentAnimTestCtx {
+    slot: std.sync.Shared<std.sync.Mutex<Option<D3dxState>>>
+    seen: std.sync.Shared<std.sync.Mutex<(u32, u64, u64)>>
+    ctrl_va: u64
+    get_time_tok: u64
+}
+
+priv fn close_reent_anim_test_ctx(move c: ReentAnimTestCtx) {
+    let ReentAnimTestCtx { slot, seen, .. } = move c
+    std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.release_mutex(move slot)
+}
+
+priv layer ReentAnimTestHost(
+    move ctx: ReentAnimTestCtx,
+): D3dxHost needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    defer close_reent_anim_test_ctx(move ctx)
+
+    fn call_guest(_fn_va: u64, args: [u64]) -> Option<u64> {
+        let data_va = if args.len() > 2u64 { args[2] } else { 0u64 }
+        let res = provide {
+            D3dxHost.Unavailable,
+            LocalD3dxLease(LocalD3dxLeaseState { slot: ctx.slot.share() }),
+        } {
+            dispatch_token_unlocked(
+                ctx.get_time_tok,
+                Win64Args.from_host_call(ctx.ctrl_va, 0, 0, 0, 0),
+            )
+        }
+        let t_bits = match res {
+            .Handled(r) => r.xmm0
+            .Unhandled | .StateUnavailable => 0u64
+        }
+        std.sync.Shared.with_mutex(ctx.seen) { mut s =>
+            s = (s.0 + 1u32, data_va, t_bits)
+        }
+        .Some(0u64)
+    }
+
+    fn call_guest_xmm(
+        _fn_va: u64,
+        _args: [u64],
+        _xmm_mask: u32,
+        _xmm: [u64; 4],
+    ) -> Option<D3dxCallResult> {
+        .None
+    }
+
+    fn open_include(
+        _include_va: u64,
+        _include_type: u32,
+        _file_name: str,
+        _parent_file: str,
+    ) -> Result<Vec<u8>, i32> {
+        .Err(E_NOTIMPL)
+    }
+}
+
+test "D3dxHost and D3dxStateLease allow re-entrant GetTime inside AdvanceTime callback" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let state = D3dxState.new()?
+        let (base, len) = alloc_scratch(1u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 2048u64
+        let pp = base + 16u64
+        let pp2 = base + 24u64
+        assert guest_wr_u64(rsp + 0x20u64, pp)
+        assert call_exp(mut state, "D3DXCreateAnimationController", Win64Args.from_host_call(1, 2, 2, 2, rsp)).rax == 0u64
+        let ctrl = guest_rd_u64(pp) ?? 0u64
+        let name_va = base + 64u64
+        write_cstr(name_va, "cb")
+        let cb_key_va = base + 128u64
+        assert guest_wr_f32(cb_key_va, 1.0f32)
+        assert guest_wr_u32(cb_key_va + 4u64, 0u32)
+        assert guest_wr_u64(cb_key_va + 8u64, 0xCAFE_BABEu64)
+        assert guest_wr_u64(rsp + 0x20u64, 1u64)
+        assert guest_wr_u64(rsp + 0x28u64, cb_key_va)
+        assert guest_wr_u64(rsp + 0x30u64, pp2)
+        assert call_exp(mut state, "D3DXCreateKeyframedAnimationSet",
+            Win64Args.from_host_call_xmm(name_va, 0, 1, 1, rsp, 0, std.f64.to_bits(1.0), 0, 0)).rax == 0u64
+        let aset = guest_rd_u64(pp2) ?? 0u64
+        assert call_obj(mut state, ctrl, 8u64, Win64Args.from_host_call(ctrl, aset, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut state, ctrl, 16u64, Win64Args.from_host_call(ctrl, 0, aset, 0, 0)).rax == 0u64
+        assert call_obj(mut state, ctrl, 22u64, Win64Args.from_host_call(ctrl, 0, 1, 0, 0)).rax == 0u64
+        let handler_vtbl = base + 256u64
+        let handler_obj = base + 272u64
+        assert guest_wr_u64(handler_vtbl, 0x1234_5678u64)
+        assert guest_wr_u64(handler_obj, handler_vtbl)
+        let ctrl_vtbl = guest_rd_u64(ctrl) ?? 0u64
+        let adv_tok = guest_rd_u64(ctrl_vtbl + 13u64 * 8u64) ?? 0u64
+        let gt_tok = guest_rd_u64(ctrl_vtbl + 15u64 * 8u64) ?? 0u64
+
+        let slot = std.sync.Shared.new_mutex(Option<D3dxState>.Some(move state))
+        let seen = std.sync.Shared.new_mutex((0u32, 0u64, 0u64))
+        let ctx = ReentAnimTestCtx { slot: slot.share(), seen: seen.share(), ctrl_va: ctrl, get_time_tok: gt_tok }
+        let res = provide {
+            ReentAnimTestHost(move ctx),
+            LocalD3dxLease(LocalD3dxLeaseState { slot: slot.share() }),
+        } {
+            dispatch_token_unlocked(
+                adv_tok,
+                Win64Args.from_host_call_xmm(ctrl, 0, handler_obj, 0, 0, 0, std.f64.to_bits(2.0), 0, 0),
+            )
+        }
+        assert match res {
+            .Handled(r) => r.rax == 0u64
+            .Unhandled | .StateUnavailable => false
+        }
+        let (cnt, got_data, got_time_bits) = std.sync.Shared.with_mutex(seen) { s => s }
+        std.sync.Shared.release_mutex(move seen)
+        assert cnt == 1u32
+        assert got_data == 0xCAFE_BABEu64
+        assert std.f64.from_bits(got_time_bits) == 2.0
+        let back = std.sync.Shared.with_mutex(slot) { mut s => std.mem.take(mut s) }
+        std.sync.Shared.release_mutex(move slot)
+        let .Some(st_back) = back else { assert false; return }
+        assert call_obj(mut st_back, ctrl, 2u64, Win64Args.from_host_call(ctrl, 0, 0, 0, 0)).rax == 0u64
+        assert call_obj(mut st_back, aset, 2u64, Win64Args.from_host_call(aset, 0, 0, 0, 0)).rax == 0u64
+        st_back.destroy()
+    }
+}
