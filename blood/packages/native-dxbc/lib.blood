@@ -50,7 +50,8 @@ pub enum Location {
     Constants { offset: u32, words: u32 }
 }
 
-/// Potential accesses, including conditional paths. SM4/5.0 registers use space 0.
+/// Potential accesses, including conditional paths. SM4/5.0 registers use space 0;
+/// SM5.1 preserves declared register spaces verbatim (including `0xFFFFFFFF`).
 @derive(Copy, Eq, Hash, Show)
 pub struct Binding {
     pub class: dxbc_core.DescriptorRangeType
@@ -68,6 +69,7 @@ pub struct Binding {
     /// s0..s15 used for ordinary samples of this float SRV. `.Some(0)`
     /// proves loads, queries or gathers only.
     pub filter_samplers: Option<u16>
+    pub space: u32 = 0u32
 }
 
 /// Only `Unsupported` permits a caller to try a compatibility compiler or
@@ -159,6 +161,9 @@ pub fn check_filter_links(rows: [Binding]) fails { DxbcLowerError } {
     let samplers: u16 = 0
     for b in rows {
         if b.class == .Sampler || b.resource == .Sampler {
+            if b.space != 0u32 {
+                fail .Unsupported("DXBC filter sampler link in non-zero register space")
+            }
             if b.register >= 16u32 {
                 fail .Invalid("DXBC sampler register")
             }
@@ -396,9 +401,9 @@ priv fn fmt_hex_padded(value: u64, width: u64) -> str {
     s
 }
 
-priv fn fmt_hex(value: u64) -> str {
+priv fn fmt_hex_raw(value: u64) -> str {
     if value == 0 {
-        return "0x0"
+        return "0"
     }
     let full: str = ""
     std.text.push_hex_u64(mut full, value, 16)
@@ -407,9 +412,13 @@ priv fn fmt_hex(value: u64) -> str {
     while start < 15 && raw[start] == '0' {
         start += 1
     }
-    let s: str = "0x"
+    let s: str = ""
     s.push(full[start..16])
     s
+}
+
+priv fn fmt_hex(value: u64) -> str {
+    "0x${fmt_hex_raw(value)}"
 }
 
 priv fn class_debug(c: dxbc_core.DescriptorRangeType) -> str {

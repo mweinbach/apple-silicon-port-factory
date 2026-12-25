@@ -56,6 +56,7 @@ priv struct ResourceInfo {
     is_input_attachment: bool
     is_acceleration_structure: bool
     read_only: bool
+    non_writable: bool = false
     non_readable: bool
     is_push_constant: bool
     debug_name: str
@@ -635,7 +636,7 @@ priv fn plan_resources_and_io(
         let mapped = lookup_binding_map(opts.binding_map, set, binding)
         if g.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
             match m.types[eti].kind {
-                .Image { dim, sampled, depth, .. } => {
+                .Image { dim, sampled, depth, access, .. } => {
                     let is_ia = dim == spirv_decode.Dim.SUBPASS_DATA
                     if is_ia {
                         if ctx.stage != .Fragment {
@@ -669,6 +670,26 @@ priv fn plan_resources_and_io(
                         BindingKind.Texture
                     }
                     let is_depth = !is_ia && (depth == 1u32 || cg.depth_compared_vars.contains(g.id))
+                    let (eff_nw, eff_nr): (bool, bool) = if !is_ia
+                        && sampled == 2u32
+                        && access.is_none()
+                        && !non_writable
+                        && !non_readable
+                    {
+                        let has_rd = cg.image_read_vars.contains(g.id)
+                        let has_wr = cg.image_write_vars.contains(g.id)
+                        if has_rd && has_wr {
+                            (false, false)
+                        } else if has_wr {
+                            (false, true)
+                        } else {
+                            // Read-only or unused undecorated storage image uses access::read
+                            // so it does not consume Metal's 8-texture read_write stage budget.
+                            (true, false)
+                        }
+                    } else {
+                        (non_writable, non_readable)
+                    }
                     let idx = ctx.resources.len()
                     ctx.resources.push(ResourceInfo {
                         var_id: g.id
@@ -688,7 +709,8 @@ priv fn plan_resources_and_io(
                         is_input_attachment: is_ia
                         is_acceleration_structure: false
                         read_only: true
-                        non_readable
+                        non_writable: eff_nw
+                        non_readable: eff_nr
                         is_push_constant: false
                         debug_name: dname.clone()
                     })
@@ -1251,13 +1273,9 @@ priv fn format_global_param(m: SpvModule, ctx: EmitCtx, gid: u32, with_attr: boo
         }
         let eti = get_type_idx(m, r.elem_ty)?
         if r.storage_class == spirv_decode.StorageClass.UNIFORM_CONSTANT {
-            let nw = match get_deco_opt(m, gid) {
-                .Some(di) => m.decos[di].non_writable
-                .None => false
-            }
             match m.types[eti].kind {
                 .Image { .. } => {
-                    let it = format_image_type(m, r.elem_ty, r.is_depth, nw, r.non_readable)?
+                    let it = format_image_type(m, r.elem_ty, r.is_depth, r.non_writable, r.non_readable)?
                     let attr = if with_attr { " [[texture(${r.msl_index})]]" } else { "" }
                     if r.desc_array_mode == 1u8 {
                         return "array<$it, ${r.array_len}> v_$gid$attr"
@@ -2702,14 +2720,10 @@ priv fn emit_desc_array_structs(m: SpvModule, ctx: EmitCtx, mut out: str) fails 
         let r = ctx.resources[i]
         if r.desc_array_mode == 2u8 {
             let eti = get_type_idx(m, r.elem_ty)?
-            let nw = match get_deco_opt(m, r.var_id) {
-                .Some(di) => m.decos[di].non_writable
-                .None => false
-            }
             out.push("struct spv_desc_${r.var_id} {\n")
             match m.types[eti].kind {
                 .Image { .. } => {
-                    let it = format_image_type(m, r.elem_ty, r.is_depth, nw, r.non_readable)?
+                    let it = format_image_type(m, r.elem_ty, r.is_depth, r.non_writable, r.non_readable)?
                     out.push("    $it val;\n")
                 }
                 .Sampler => {

@@ -98,8 +98,25 @@ priv fn ir_block_debug(b: IrBlock) -> str {
     }
 }
 
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct Sm51IdKey {
+    pub class: dxbc_core.DescriptorRangeType
+    pub id: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct Sm51Range {
+    pub space: u32
+    pub lower: u32
+    pub upper: u32
+    pub resource: Resource
+    pub returns: Option<u32>
+    pub counter: bool
+}
+
 priv struct ProgramIr {
     pub stage: shader_types.ShaderStage
+    pub sm51: bool
     pub optimizations: Optimizations
     pub geometry: GeometryDecls
     pub tess: Option<Tessellation>
@@ -111,6 +128,7 @@ priv struct ProgramIr {
     pub locals: Map<Local, u8>
     pub indexable_temps: Map<u32, XTempDecl>
     pub resources: Map<ResourceKey, ResourceDecl>
+    pub sm51_ranges: Map<Sm51IdKey, Sm51Range>
     pub shared: Map<u32, SharedMem>
     pub immediate: Vec<[u32; 4]>
     pub code: Vec<Step>
@@ -151,7 +169,8 @@ priv fn decode_ir(
     c: dxbc_core.Container,
     words: [u32],
 ) -> ProgramIr fails { DxbcLowerError } {
-    if (stage is .Hull | .Domain) && (words[0] & 0xFFFFu32) != 0x50u32 {
+    let version = words[0] & 0xFFFFu32
+    if (stage is .Hull | .Domain) && version < 0x50u32 {
         fail .Invalid("hull and domain shaders require SM5.0")
     }
     let instructions = frame_instructions(words)?
@@ -164,6 +183,7 @@ priv fn decode_ir(
     let outputs = parse_signature(c, stage, false)?
     let p = ProgramIr {
         stage
+        sm51: version == 0x51u32
         optimizations: Optimizations.zero()
         geometry: geometry_decls_default()
         tess: .None
@@ -175,6 +195,7 @@ priv fn decode_ir(
         locals: Map.new()
         indexable_temps: Map.new()
         resources: Map.new()
+        sm51_ranges: Map.new()
         shared: Map.new()
         immediate: []
         code: []
@@ -335,6 +356,7 @@ priv fn resolve_bindings(p: ProgramIr, root: Option<ResolvedRoot>) -> Vec<Bindin
             comparison: d.comparison
             atomic: d.atomic
             filter_samplers: .None
+            space: key.space
         })
     }
     out
@@ -480,7 +502,7 @@ priv fn program_instruction(
     if p.stage == .Hull && p.phase == .None {
         fail .Invalid("hull shader must begin with hs_decls")
     }
-    let r = WordReader { pos: inst.word + 1, end: inst.word + inst.len }
+    let r = WordReader { pos: inst.word + 1, end: inst.word + inst.len, sm51: p.sm51 }
     if is_decl_opcode(opcode) {
         if !p.code.is_empty() {
             fail .Invalid("declaration after executable code")
@@ -1041,73 +1063,187 @@ priv fn program_declare(
         }
         p.shared.insert(id, SharedMem { stride: stride_opt, bytes, atomic: false })
     } else {
-        let a = reader_operand(mut r, words)?
-        operand_plain(a)?
-        let returns: Option<u32> = .None
-        let counter = false
-        let (key, resource) = if op == 89u32 {
-            check_controls(flags, 0x800u32)?
-            let .Constant(slot, idx) = a.reg else {
-                fail .Invalid("expected constant buffer declaration")
-            }
-            if idx.relative.is_some() {
-                fail .Invalid("expected constant buffer declaration")
-            }
-            let vectors = idx.base
-            if vectors == 0u32 {
-                fail .Unsupported("unsized constant buffer declaration")
-            }
-            if vectors > 4096u32 {
-                fail .Invalid("cb$slot has $vectors vectors")
-            }
-            (ResourceKey { class: .Cbv, register: slot }, Resource.ConstantBuffer { vectors })
-        } else if op == 90u32 {
-            check_controls(flags, 0u32)?
-            (operand_handle(a, .Sampler)?, Resource.Sampler)
-        } else if op == 88u32 || op == 156u32 {
-            check_controls(flags, 0xF800u32)?
-            let raw = reader_word(mut r, words)?
-            let t = decode_return_scalar(raw)?
-            returns = .Some(raw)
-            let dim = flags >> 11
-            let res: Resource = match dim {
-                1u32 => .TypedBuffer(t)
-                3u32 => .Texture2D(t)
-                6u32 if op == 88u32 => .TextureCube(t)
-                6u32 => fail .Invalid("a cube cannot be bound as a UAV")
-                8u32 => .Texture2DArray(t)
-                n => fail .Unsupported("typed resource dimension $n")
-            }
-            let class: dxbc_core.DescriptorRangeType = if op == 88u32 { .Srv } else { .Uav }
-            (operand_handle(a, class)?, res)
+        program_declare_resource(mut p, op, flags, mut r, words)?
+    }
+}
+
+priv fn decode_resource_decl_body(
+    op: u32,
+    flags: u32,
+    cb_vectors: u32,
+    mut r: WordReader,
+    words: [u32],
+) -> (Resource, Option<u32>, bool) fails { DxbcLowerError } {
+    if op == 89u32 {
+        check_controls(flags, 0x800u32)?
+        if cb_vectors == 0u32 {
+            fail .Unsupported("unsized constant buffer declaration")
+        }
+        if cb_vectors > 4096u32 {
+            fail .Invalid("cb has $cb_vectors vectors")
+        }
+        (Resource.ConstantBuffer { vectors: cb_vectors }, .None, false)
+    } else if op == 90u32 {
+        check_controls(flags, 0u32)?
+        (Resource.Sampler, .None, false)
+    } else if op == 88u32 || op == 156u32 {
+        check_controls(flags, 0xF800u32)?
+        let raw = reader_word(mut r, words)?
+        let t = decode_return_scalar(raw)?
+        let dim = flags >> 11
+        let res: Resource = match dim {
+            1u32 => .TypedBuffer(t)
+            3u32 => .Texture2D(t)
+            6u32 if op == 88u32 => .TextureCube(t)
+            6u32 => fail .Invalid("a cube cannot be bound as a UAV")
+            8u32 => .Texture2DArray(t)
+            n => fail .Unsupported("typed resource dimension $n")
+        }
+        (res, .Some(raw), false)
+    } else {
+        // 157, 158, 161, 162
+        check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
+        let counter = op == 158u32 && (flags & 0x0080_0000u32) != 0u32
+        let res: Resource = if op == 158u32 || op == 162u32 {
+            .StructuredBuffer { stride: validate_stride(reader_word(mut r, words)?)? }
         } else {
-            // 157, 158, 161, 162
-            check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
-            counter = op == 158u32 && (flags & 0x0080_0000u32) != 0u32
-            let res: Resource = if op == 158u32 || op == 162u32 {
-                .StructuredBuffer { stride: validate_stride(reader_word(mut r, words)?)? }
-            } else {
-                .RawBuffer
+            .RawBuffer
+        }
+        (res, .None, counter)
+    }
+}
+
+priv fn program_declare_resource(
+    mut p: ProgramIr,
+    op: u32,
+    flags: u32,
+    mut r: WordReader,
+    words: [u32],
+) fails { DxbcLowerError } {
+    if p.sm51 {
+        let (file, class): (u32, dxbc_core.DescriptorRangeType) = if op == 89u32 {
+            (8u32, .Cbv)
+        } else if op == 90u32 {
+            (6u32, .Sampler)
+        } else if op == 88u32 || op == 161u32 || op == 162u32 {
+            (7u32, .Srv)
+        } else {
+            (30u32, .Uav)
+        }
+        let (id, lower, upper) = decode_sm51_decl_operand(mut r, words, file)?
+        let cb_vectors = if op == 89u32 { reader_word(mut r, words)? } else { 0u32 }
+        let (resource, returns, counter) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
+        let space = reader_word(mut r, words)?
+        if lower == std.u32.MAX || lower > upper {
+            fail .Invalid("invalid SM5.1 resource range [${lower}:${upper}]")
+        }
+        if upper == std.u32.MAX {
+            fail .Unsupported("unbounded SM5.1 resource range [${lower}:unbounded]")
+        }
+        let id_key = Sm51IdKey { class, id }
+        if p.sm51_ranges.contains(id_key) {
+            fail .Invalid("duplicate SM5.1 ${class_debug(class)} declaration id $id")
+        }
+        let overlap = false
+        p.sm51_ranges.for_each { k, prev =>
+            if k.class == class && prev.space == space && lower <= prev.upper && prev.lower <= upper {
+                overlap = true
             }
-            let class: dxbc_core.DescriptorRangeType = if op <= 158u32 { .Uav } else { .Srv }
-            (operand_handle(a, class)?, res)
         }
-        if p.resources.contains(key) {
-            fail .Invalid("duplicate declaration for ${binding_name(key)}")
+        if overlap {
+            fail .Invalid("overlapping SM5.1 ${class_debug(class)} range [${lower}:${upper}] in space $space")
         }
+        p.sm51_ranges.insert(id_key, Sm51Range { space, lower, upper, resource, returns, counter })
+        return
+    }
+    let a = reader_operand(mut r, words)?
+    operand_plain(a)?
+    let (key, cb_vectors): (ResourceKey, u32) = if op == 89u32 {
+        check_controls(flags, 0x800u32)?
+        let .Constant(_, slot, idx) = a.reg else {
+            fail .Invalid("expected constant buffer declaration")
+        }
+        if idx.relative.is_some() {
+            fail .Invalid("expected constant buffer declaration")
+        }
+        if idx.base > 4096u32 {
+            fail .Invalid("cb$slot has ${idx.base} vectors")
+        }
+        (ResourceKey { class: .Cbv, space: 0u32, register: slot }, idx.base)
+    } else if op == 90u32 {
+        check_controls(flags, 0u32)?
+        (operand_handle(a, .Sampler)?, 0u32)
+    } else if op == 88u32 || op == 156u32 {
+        check_controls(flags, 0xF800u32)?
+        let class: dxbc_core.DescriptorRangeType = if op == 88u32 { .Srv } else { .Uav }
+        (operand_handle(a, class)?, 0u32)
+    } else {
+        check_controls(flags, if op == 158u32 { 0x0080_0000u32 } else { 0u32 })?
+        let class: dxbc_core.DescriptorRangeType = if op <= 158u32 { .Uav } else { .Srv }
+        (operand_handle(a, class)?, 0u32)
+    }
+    let (resource, returns, counter) = decode_resource_decl_body(op, flags, cb_vectors, mut r, words)?
+    if p.resources.contains(key) {
+        fail .Invalid("duplicate declaration for ${binding_name(key)}")
+    }
+    p.resources.insert(
+        key,
+        ResourceDecl {
+            resource
+            returns
+            read: false
+            write: false
+            counter
+            comparison: false
+            non_comparison: false
+            atomic: false
+        },
+    )
+}
+
+priv fn program_resolve_sm51(
+    mut p: ProgramIr,
+    class: dxbc_core.DescriptorRangeType,
+    id: u32,
+    register: u32,
+) -> ResourceKey fails { DxbcLowerError } {
+    let .Some(rng) = p.sm51_ranges.lookup(Sm51IdKey { class, id }) else {
+        fail .Invalid("undeclared SM5.1 ${class_debug(class)} id $id")
+    }
+    if register < rng.lower || register > rng.upper {
+        fail .Invalid("SM5.1 ${class_debug(class)} register $register outside [${rng.lower}:${rng.upper}]")
+    }
+    let key = ResourceKey { class, space: rng.space, register }
+    if !p.resources.contains(key) {
         p.resources.insert(
             key,
             ResourceDecl {
-                resource
-                returns
+                resource: rng.resource
+                returns: rng.returns
                 read: false
                 write: false
-                counter
+                counter: rng.counter
                 comparison: false
                 non_comparison: false
                 atomic: false
             },
         )
+    }
+    key
+}
+
+priv fn program_operand(mut p: ProgramIr, mut r: WordReader, words: [u32]) -> Operand fails { DxbcLowerError } {
+    let a = reader_operand(mut r, words)?
+    match a.reg {
+        .Sm51Handle { class, id, register } => {
+            let key = program_resolve_sm51(mut p, class, id, register)?
+            Operand { reg: .Handle(key), select: a.select, modifier: a.modifier }
+        }
+        .Sm51Constant { id, register, index } => {
+            let key = program_resolve_sm51(mut p, .Cbv, id, register)?
+            Operand { reg: .Constant(key.space, key.register, index), select: a.select, modifier: a.modifier }
+        }
+        _ => a
     }
 }
 
@@ -1185,7 +1321,7 @@ priv fn program_dest(mut p: ProgramIr, a: Operand, allow_null: bool) -> Option<D
 }
 
 priv fn program_source(mut p: ProgramIr, mut r: WordReader, words: [u32], mask: u8) -> Operand fails { DxbcLowerError } {
-    let op = reader_operand(mut r, words)?
+    let op = program_operand(mut p, mut r, words)?
     program_value(mut p, op, mask)?
 }
 
@@ -1203,8 +1339,8 @@ priv fn program_value(mut p: ProgramIr, a: Operand, mask: u8) -> Operand fails {
             .None
         }
         .Literal(_) => .None
-        .Constant(slot, idx) => {
-            let key = ResourceKey { class: .Cbv, register: slot }
+        .Constant(space, slot, idx) => {
+            let key = ResourceKey { class: .Cbv, space, register: slot }
             let d = program_access_read(p, key)?
             d.read = true
             p.resources.insert(key, d)

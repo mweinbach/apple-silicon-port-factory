@@ -1228,3 +1228,32 @@ test "shader_hub respects CompilerPolicy and lowers in-register FP64 DXIL" {
         assert !fp64_t.warnings.is_empty()
     }
 }
+
+test "shader_hub propagates SM5.1 DXBC register spaces including 0xFFFFFFFF" {
+    let cs51 = make_dxbc_shader(
+        0x0005_0051u32,
+        [],
+        [],
+        [
+            0x0100_086Au32,
+            0x0700_00A2u32, 0x0030_7E46u32, 0u32, 0u32, 0u32, 4u32, 0u32,
+            0x0700_009Eu32, 0x0031_EE46u32, 0u32, 4u32, 4u32, 4u32, 0xFFFF_FFFFu32,
+            0x0200_0068u32, 1u32,
+            0x0400_009Bu32, 1u32, 1u32, 1u32,
+            0x0A00_00A7u32, 0x0010_0012u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0020_7006u32, 0u32, 0u32,
+            0x0A00_00A8u32, 0x0021_E012u32, 0u32, 4u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0010_000Au32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+    assert detect_format(cs51) == .DxbcSm45
+    let tr = translate(ShaderRequest.new(cs51))?
+    assert tr.producer == .NativeDxbc && tr.stage == .Compute
+    assert tr.reflection.bindings.len() == 2
+    assert tr.reflection.bindings[0].space == 0u32 && tr.reflection.bindings[0].name == "t0"
+    assert tr.reflection.bindings[1].space == 0xFFFF_FFFFu32 && tr.reflection.bindings[1].name == "u4_sffffffff"
+    assert tr.reflection.raw.resources[1].space == 0xFFFF_FFFFu32
+    let req_c = ShaderRequest.new(cs51)
+    req_c.profile = .Compat
+    let tr_c = translate(req_c)?
+    assert tr_c.reflection.bindings.len() == 2
+}

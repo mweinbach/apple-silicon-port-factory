@@ -101,7 +101,7 @@ priv fn decode_memory(
         if dst is .Some(d) && mask_count(d.mask) != 1u32 {
             fail .Invalid("UAV counter destination must select one lane")
         }
-        let handle = reader_operand(mut r, words)?
+        let handle = program_operand(mut p, mut r, words)?
         operand_plain(handle)?
         if handle.select != .None {
             fail .Invalid("unexpected component selection on UAV counter handle")
@@ -148,7 +148,7 @@ priv fn decode_memory(
         } else {
             .None
         }
-        let handle = reader_operand(mut r, words)?
+        let handle = program_operand(mut p, mut r, words)?
         operand_plain(handle)?
         if !(handle.select is .None | .Mask(1u8)) {
             fail .Invalid("unexpected component selection on atomic handle")
@@ -215,11 +215,11 @@ priv fn decode_memory(
     let dst: Option<Dest> = if write { .None } else { program_dest(mut p, reader_operand(mut r, words)?, false)? }
     // For stores the handle is the destination, for loads it follows
     // the address (including the structured member's byte offset).
-    let first = reader_operand(mut r, words)?
+    let first = program_operand(mut p, mut r, words)?
     let coord_opt: Option<Operand> = if op == 121u32 {
         .None
     } else if write {
-        .Some(reader_operand(mut r, words)?)
+        .Some(program_operand(mut p, mut r, words)?)
     } else {
         .Some(first)
     }
@@ -233,7 +233,7 @@ priv fn decode_memory(
     } else {
         .None
     }
-    let handle = if write || op == 121u32 { first } else { reader_operand(mut r, words)? }
+    let handle = if write || op == 121u32 { first } else { program_operand(mut p, mut r, words)? }
     operand_plain(handle)?
     let (target, resource, returns, uav) = match handle.reg {
         .Handle(key) if key.class == .Srv || key.class == .Uav => {
@@ -356,7 +356,7 @@ priv fn decode_memory(
             }
             p.resources.insert(key, decl)
         }
-        let s = reader_operand(mut r, words)?
+        let s = program_operand(mut p, mut r, words)?
         let sampler = operand_handle(s, .Sampler)?
         let sd = program_access_read(p, sampler)?
         if (compare && sd.non_comparison) || (!compare && sd.comparison) {

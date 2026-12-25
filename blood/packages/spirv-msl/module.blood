@@ -1465,6 +1465,10 @@ priv struct CallGraph {
     depth_compared_vars: Set<u32>
     /// Global `OpVariable` IDs that are accessed via `OpAtomic*`.
     atomic_vars: Set<u32>
+    /// Global storage-image `OpVariable` IDs read (or conservatively escaped) in reachable code.
+    image_read_vars: Set<u32>
+    /// Global storage-image `OpVariable` IDs written (or conservatively escaped) in reachable code.
+    image_write_vars: Set<u32>
     /// Accessed `(var_id, member_idx)` packed keys for interface struct blocks (`gl_PerVertex`).
     accessed_iface_members: Set<u64>
 }
@@ -1480,6 +1484,8 @@ priv fn build_call_graph(m: SpvModule, ep_idx: u64) -> CallGraph fails { SpirvMs
         used_globals_sets: []
         depth_compared_vars: Set.new()
         atomic_vars: Set.new()
+        image_read_vars: Set.new()
+        image_write_vars: Set.new()
         accessed_iface_members: Set.new()
     }
     let state: Map<u32, u32> = Map.new()
@@ -1655,6 +1661,8 @@ priv fn visit_call_dfs(
         }
     }
 
+    analyze_func_image_usage(m, fi, mut cg)
+
     for ci in 0u64..callees.len() {
         let callee_id = callees[ci]
         let .Some(cfi) = map_get_u64(m.func_idx, callee_id) else {
@@ -1674,6 +1682,256 @@ priv fn visit_call_dfs(
     cg.fn_globals_idx.insert(fid, gi)
     state.insert(fid, 2u32)
     order.push(fi)
+}
+
+priv fn is_storage_image_global(m: SpvModule, g: VarDef) -> bool {
+    if g.storage_class != spirv_decode.StorageClass.UNIFORM_CONSTANT {
+        return false
+    }
+    let tid = g.ptr_ty
+    let steps: u32 = 0u32
+    while steps < MAX_TYPE_DEPTH {
+        let .Some(ti) = map_get_u64(m.type_idx, tid) else { return false }
+        match m.types[ti].kind {
+            .Pointer { pointee, .. } => tid = pointee
+            .Array { elem, .. } | .RuntimeArray { elem } => tid = elem
+            .Image { sampled, .. } => return sampled == 2u32
+            _ => return false
+        }
+        steps += 1u32
+    }
+    false
+}
+
+priv fn propagate_img_origins(
+    dst: u32,
+    src: u32,
+    mut origin_idx: Map<u32, u64>,
+    mut origin_sets: Vec<Set<u32>>,
+) -> bool {
+    let .Some(si) = map_get_u64(origin_idx, src) else { return false }
+    if dst == src { return false }
+    let vals: Vec<u32> = []
+    let sv = origin_sets[si].items_view()
+    for i in 0u64..sv.len() { vals.push(sv[i]) }
+    let di: u64 = match map_get_u64(origin_idx, dst) {
+        .Some(idx) => idx
+        .None => {
+            let idx = origin_sets.len()
+            origin_sets.push(Set.new())
+            origin_idx.insert(dst, idx)
+            idx
+        }
+    }
+    let changed = false
+    for i in 0u64..vals.len() {
+        if origin_sets[di].insert(vals[i]) { changed = true }
+    }
+    changed
+}
+
+priv fn mark_img_use(
+    id: u32,
+    rd: bool,
+    wr: bool,
+    origin_idx: Map<u32, u64>,
+    origin_sets: Vec<Set<u32>>,
+    mut cg: CallGraph,
+) {
+    let .Some(oi) = map_get_u64(origin_idx, id) else { return }
+    let items = origin_sets[oi].items_view()
+    for i in 0u64..items.len() {
+        let gv = items[i]
+        if rd { let _ = cg.image_read_vars.insert(gv) }
+        if wr { let _ = cg.image_write_vars.insert(gv) }
+    }
+}
+
+priv fn mark_img_rw_range(
+    w: [u32],
+    from: u64,
+    origin_idx: Map<u32, u64>,
+    origin_sets: Vec<Set<u32>>,
+    mut cg: CallGraph,
+) {
+    let i = from
+    while i < w.len() {
+        mark_img_use(w[i], true, true, origin_idx, origin_sets, mut cg)
+        i += 1
+    }
+}
+
+/// Conservatively classify read/write usage of every storage-image global within `fi`.
+/// Propagates origins to a fixed point across `OpPhi`, `OpSelect`, `OpLoad`, `OpCopyObject`,
+/// `Op*AccessChain`, `OpSampledImage`, and `OpImage`. Any unknown or escaping use (including
+/// `OpImageTexelPointer`, atomics, `OpFunctionCall` arguments, `OpStore`, `OpReturnValue`,
+/// and `OpPhi`/`OpSelect` mixing distinct origins) marks both read and write.
+priv fn analyze_func_image_usage(m: SpvModule, fi: u64, mut cg: CallGraph) {
+    let origin_idx: Map<u32, u64> = Map.new()
+    let origin_sets: Vec<Set<u32>> = []
+    for gi in 0u64..m.globals.len() {
+        let g = m.globals[gi]
+        if is_storage_image_global(m, g) {
+            let s: Set<u32> = Set.new()
+            let _ = s.insert(g.id)
+            origin_idx.insert(g.id, origin_sets.len())
+            origin_sets.push(s)
+        }
+    }
+    if origin_sets.is_empty() { return }
+
+    let blocks = m.funcs[fi].blocks
+    let changed = true
+    while changed {
+        changed = false
+        for bi in 0u64..blocks.len() {
+            let blk = blocks[bi]
+            for pi in 0u64..blk.phis.len() {
+                let ph = blk.phis[pi]
+                for ki in 0u64..ph.values.len() {
+                    if propagate_img_origins(ph.id, ph.values[ki], mut origin_idx, mut origin_sets) {
+                        changed = true
+                    }
+                }
+            }
+            for ii in 0u64..blk.insts.len() {
+                let op = blk.insts[ii].op
+                let w = blk.insts[ii].words
+                if (op == spirv_decode.Op.ACCESS_CHAIN
+                    || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+                    || op == SpvOp.PTR_ACCESS_CHAIN
+                    || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+                    || op == spirv_decode.Op.LOAD
+                    || op == spirv_decode.Op.COPY_OBJECT
+                    || op == SpvOp.SAMPLED_IMAGE
+                    || op == SpvOp.IMAGE)
+                    && w.len() >= 4
+                {
+                    if propagate_img_origins(w[2], w[3], mut origin_idx, mut origin_sets) {
+                        changed = true
+                    }
+                } else if op == spirv_decode.Op.SELECT && w.len() == 6 {
+                    if propagate_img_origins(w[2], w[4], mut origin_idx, mut origin_sets) {
+                        changed = true
+                    }
+                    if propagate_img_origins(w[2], w[5], mut origin_idx, mut origin_sets) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        for pi in 0u64..blk.phis.len() {
+            let ph = blk.phis[pi]
+            if map_get_u64(origin_idx, ph.id) is .Some(oi) {
+                let mixed = origin_sets[oi].len() > 1u64
+                if !mixed {
+                    for ki in 0u64..ph.values.len() {
+                        if !origin_idx.contains(ph.values[ki]) { mixed = true }
+                    }
+                }
+                if mixed {
+                    mark_img_use(ph.id, true, true, origin_idx, origin_sets, mut cg)
+                }
+            }
+        }
+        for ii in 0u64..blk.insts.len() {
+            let op = blk.insts[ii].op
+            let w = blk.insts[ii].words
+            if is_debug_only_op(op) || op == SpvOp.SELECTION_MERGE || op == SpvOp.LOOP_MERGE {
+                continue
+            }
+            if op == spirv_decode.Op.IMAGE_READ || op == spirv_decode.Op.IMAGE_FETCH {
+                if w.len() >= 4 { mark_img_use(w[3], true, false, origin_idx, origin_sets, mut cg) }
+                if w.len() >= 5 { mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg) }
+                mark_img_rw_range(w, 6u64, origin_idx, origin_sets, mut cg)
+            } else if op == spirv_decode.Op.IMAGE_WRITE {
+                if w.len() >= 2 { mark_img_use(w[1], false, true, origin_idx, origin_sets, mut cg) }
+                if w.len() >= 3 { mark_img_use(w[2], true, true, origin_idx, origin_sets, mut cg) }
+                if w.len() >= 4 { mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg) }
+                mark_img_rw_range(w, 5u64, origin_idx, origin_sets, mut cg)
+            } else if op == SpvOp.IMAGE_QUERY_SIZE {
+                continue
+            } else if op == SpvOp.IMAGE_QUERY_SIZE_LOD {
+                if w.len() >= 5 { mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg) }
+            } else if op == spirv_decode.Op.ACCESS_CHAIN
+                || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+                || op == SpvOp.PTR_ACCESS_CHAIN
+                || op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+            {
+                mark_img_rw_range(w, 4u64, origin_idx, origin_sets, mut cg)
+            } else if op == spirv_decode.Op.LOAD || op == spirv_decode.Op.COPY_OBJECT || op == SpvOp.IMAGE {
+                continue
+            } else if op == SpvOp.SAMPLED_IMAGE {
+                if w.len() >= 5 { mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg) }
+            } else if op == spirv_decode.Op.SELECT && w.len() == 6 {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+                if map_get_u64(origin_idx, w[2]) is .Some(oi) {
+                    if origin_sets[oi].len() > 1u64 || !origin_idx.contains(w[4]) || !origin_idx.contains(w[5]) {
+                        mark_img_use(w[2], true, true, origin_idx, origin_sets, mut cg)
+                    }
+                }
+            } else if op == spirv_decode.Op.FUNCTION_CALL {
+                mark_img_rw_range(w, 4u64, origin_idx, origin_sets, mut cg)
+            } else if (op == spirv_decode.Op.STORE || op == spirv_decode.Op.COPY_MEMORY) && w.len() >= 3 {
+                mark_img_use(w[1], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[2], true, true, origin_idx, origin_sets, mut cg)
+            } else if op == spirv_decode.Op.ARRAY_LENGTH && w.len() == 5 {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+            } else if op == spirv_decode.Op.COMPOSITE_EXTRACT && w.len() >= 4 {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+            } else if (op == spirv_decode.Op.COMPOSITE_INSERT || op == SpvOp.VECTOR_SHUFFLE) && w.len() >= 5 {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg)
+            } else if op == spirv_decode.Op.EXT_INST && w.len() >= 5 {
+                mark_img_rw_range(w, 5u64, origin_idx, origin_sets, mut cg)
+            } else if (op == SpvOp.GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                || (op >= SpvOp.GROUP_NON_UNIFORM_I_ADD && op <= SpvOp.GROUP_NON_UNIFORM_LOGICAL_XOR))
+                && w.len() >= 6
+            {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[5], true, true, origin_idx, origin_sets, mut cg)
+            } else if (op == spirv_decode.Op.IMAGE_SAMPLE_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_EXPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_PROJ_EXPLICIT_LOD)
+                && w.len() >= 5
+            {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_rw_range(w, 6u64, origin_idx, origin_sets, mut cg)
+            } else if (op == spirv_decode.Op.IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD
+                || op == spirv_decode.Op.IMAGE_GATHER
+                || op == spirv_decode.Op.IMAGE_DREF_GATHER)
+                && w.len() >= 6
+            {
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[4], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[5], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_rw_range(w, 7u64, origin_idx, origin_sets, mut cg)
+            } else if (op == 256u32 || op == 257u32) && w.len() >= 2 {
+                // OpLifetimeStart / OpLifetimeStop: w[2] is a literal size, not an ID.
+                mark_img_use(w[1], true, true, origin_idx, origin_sets, mut cg)
+            } else if op == 64u32 && w.len() >= 4 {
+                // OpCopyMemorySized: w[4] is an optional literal memory operands mask.
+                mark_img_use(w[1], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[2], true, true, origin_idx, origin_sets, mut cg)
+                mark_img_use(w[3], true, true, origin_idx, origin_sets, mut cg)
+            } else {
+                let start: u64 = if block_inst_has_result(op) { 3u64 } else { 1u64 }
+                mark_img_rw_range(w, start, origin_idx, origin_sets, mut cg)
+            }
+        }
+        if blk.has_term && blk.term.op == SpvOp.RETURN_VALUE && blk.term.words.len() == 2 {
+            mark_img_use(blk.term.words[1], true, true, origin_idx, origin_sets, mut cg)
+        }
+    }
 }
 
 priv fn is_atomic_op(op: u32) -> bool {

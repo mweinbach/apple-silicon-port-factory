@@ -406,7 +406,17 @@ priv fn dxbc_binding_name(b: native_dxbc.Binding) -> str {
         .Uav => "u"
         .Sampler => "s"
     }
-    "$prefix${b.register}"
+    if b.space == 0u32 {
+        return "$prefix${b.register}"
+    }
+    let full: str = ""
+    std.text.push_hex_u64(mut full, b.space.to_u64(), 16)
+    let raw: [u8] = full
+    let start: u64 = 0
+    while start < 15 && raw[start] == '0' {
+        start += 1
+    }
+    "$prefix${b.register}_s${full[start..16]}"
 }
 
 priv fn translate_dxbc(
@@ -428,7 +438,7 @@ priv fn translate_dxbc(
         const_bytes = std.u64.saturating_add(const_bytes, sz)
         bindings.push(BindingInfo {
             kind
-            space: 0u32
+            space: b.space
             slot: b.register
             msl_index: .None
             size_bytes: sz

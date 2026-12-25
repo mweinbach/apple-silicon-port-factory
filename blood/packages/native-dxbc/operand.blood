@@ -34,8 +34,8 @@ priv fn reg_index_zero() -> RegIndex {
 priv enum Local {
     Temp(u32)
     IndexedTemp(u32, RegIndex)
-    /// Internal temporary for repeated static CB reads in one arithmetic run.
-    ConstantValue(u32, u32)
+    /// Internal temporary for repeated static CB reads in one arithmetic run: `(space, slot, vector)`.
+    ConstantValue(u32, u32, u32)
     Input(u32)
     Vertex(u32, u32)
     PrimitiveId
@@ -57,7 +57,13 @@ priv fn local_name(local: Local) -> str {
     match local {
         .Temp(i) => "r$i"
         .IndexedTemp(_, _) => "x_unreachable"
-        .ConstantValue(slot, vector) => "pf_b${slot}_v$vector"
+        .ConstantValue(space, slot, vector) => {
+            if space == 0u32 {
+                "pf_b${slot}_v$vector"
+            } else {
+                "pf_b${slot}_s${fmt_hex_raw(space.to_u64())}_v$vector"
+            }
+        }
         .Input(i) => "v$i"
         .Vertex(v, i) => "v${i}[$v]"
         .PrimitiveId => "uint4(primitiveID)"
@@ -80,12 +86,14 @@ priv fn local_name(local: Local) -> str {
 priv enum Reg {
     Local(Local)
     Literal([u32; 4])
-    Constant(u32, RegIndex)
+    Constant(u32, u32, RegIndex)
+    Sm51Constant { id: u32, register: u32, index: RegIndex }
     ImmediateBuffer(RegIndex)
     InputControlPoint(RegIndex, u32)
     OutputControlPoint(RegIndex, u32)
     PatchConstant(RegIndex)
     Handle(ResourceKey)
+    Sm51Handle { class: dxbc_core.DescriptorRangeType, id: u32, register: u32 }
     Shared(u32)
     Stream(u32)
     Null
@@ -186,6 +194,7 @@ priv fn operand_handle(a: Operand, class: dxbc_core.DescriptorRangeType) -> Reso
 priv struct WordReader {
     pub pos: u64
     pub end: u64
+    pub sm51: bool = false
 }
 
 priv fn reader_word(mut r: WordReader, words: [u32]) -> u32 fails { DxbcLowerError } {
@@ -207,14 +216,51 @@ priv fn reader_operand(mut r: WordReader, words: [u32]) -> Operand fails { DxbcL
     decode_operand(mut r, words, false)?
 }
 
-priv fn is_relative_allowed(kind: u32, dim: u32) -> bool {
+priv fn is_relative_allowed(kind: u32, dim: u32, sm51: bool) -> bool {
     (kind == 2u32 && dim == 0u32)
         || (kind == 3u32 && dim == 1u32)
-        || (kind == 8u32 && dim == 1u32)
+        || (kind == 8u32 && dim == (if sm51 { 2u32 } else { 1u32 }))
         || (kind == 9u32 && dim == 0u32)
         || (kind == 25u32 && dim == 0u32)
         || (kind == 26u32 && dim == 0u32)
         || (kind == 27u32 && dim == 0u32)
+}
+
+/// Decode an SM 5.1 3D resource declaration operand `(id, lower, upper)` for register file `expected_kind`.
+priv fn decode_sm51_decl_operand(
+    mut r: WordReader,
+    words: [u32],
+    expected_kind: u32,
+) -> (u32, u32, u32) fails { DxbcLowerError } {
+    let token = reader_word(mut r, words)?
+    if (token >> 31) != 0u32 {
+        fail .Invalid("unexpected operand modifier")
+    }
+    let sel_kind = token & 3u32
+    if sel_kind == 3u32 || (sel_kind == 2u32 && ((token >> 2) & 3u32) == 3u32) {
+        fail .Invalid("reserved component selection")
+    }
+    let kind = (token >> 12) & 0xFFu32
+    let dimensions = (token >> 20) & 3u32
+    if kind != expected_kind {
+        fail .Invalid("expected declaration register file $expected_kind, found $kind")
+    }
+    if dimensions != 3u32 {
+        fail .Invalid("SM5.1 declaration register file $kind expects 3 indices, found $dimensions")
+    }
+    for i in 0u32..3u32 {
+        let repr = (token >> (22u32 + 3u32 * i)) & 7u32
+        if repr != 0u32 {
+            if repr == 2u32 || repr == 3u32 || repr == 1u32 || repr == 4u32 {
+                fail .Unsupported("index encoding $repr in SM5.1 declaration")
+            }
+            fail .Invalid("reserved index encoding $repr")
+        }
+    }
+    let id = reader_word(mut r, words)?
+    let lower = reader_word(mut r, words)?
+    let upper = reader_word(mut r, words)?
+    (id, lower, upper)
 }
 
 priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand fails { DxbcLowerError } {
@@ -251,8 +297,11 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
     }
     let kind = (token >> 12) & 0xFFu32
     let dimensions = (token >> 20) & 3u32
+    let sm51 = r.sm51
     let expected: u32 = match kind {
         1u32 if dimensions == 2u32 => 2u32
+        8u32 if sm51 => 3u32
+        6u32 | 7u32 | 30u32 if sm51 => 2u32
         3u32 | 8u32 | 25u32 | 26u32 => 2u32
         0u32 | 1u32 | 2u32 | 6u32 | 7u32 | 9u32 | 16u32 | 27u32 | 30u32 | 31u32 => 1u32
         4u32 | 11u32 | 12u32 | 13u32 | 22u32 | 23u32 | 24u32 | 28u32 | 32u32 | 33u32 | 34u32 | 36u32 | 37u32 => 0u32
@@ -262,10 +311,10 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
         fail .Invalid("register file $kind expects $expected indices, found $dimensions")
     }
     let shift_hi = 22u32 + 3u32 * dimensions
-    if ((token & 0x7FFF_FFFFu32) >> shift_hi) != 0u32 {
+    if shift_hi < 31u32 && ((token & 0x7FFF_FFFFu32) >> shift_hi) != 0u32 {
         fail .Invalid("reserved index bits")
     }
-    let indices: [RegIndex; 2] = [reg_index_zero(), reg_index_zero()]
+    let indices: [RegIndex; 3] = [reg_index_zero(), reg_index_zero(), reg_index_zero()]
     for i in 0u32..dimensions {
         let repr = (token >> (22u32 + 3u32 * i)) & 7u32
         if repr > 4u32 {
@@ -278,7 +327,7 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
         let relative: Option<RelIndex> = if repr == 0u32 {
             .None
         } else {
-            if nested || !is_relative_allowed(kind, i) {
+            if nested || !is_relative_allowed(kind, i, sm51) {
                 fail .Unsupported("relative addressing of register file $kind, index $i")
             }
             let rel = decode_operand(mut r, words, true)?
@@ -322,9 +371,12 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
             }
             _ => fail .Invalid("malformed immediate32")
         }
-        6u32 => .Handle(ResourceKey { class: .Sampler, register: slot })
-        7u32 => .Handle(ResourceKey { class: .Srv, register: slot })
-        8u32 => .Constant(slot, indices[1])
+        6u32 if sm51 => .Sm51Handle { class: .Sampler, id: slot, register: indices[1].base }
+        7u32 if sm51 => .Sm51Handle { class: .Srv, id: slot, register: indices[1].base }
+        8u32 if sm51 => .Sm51Constant { id: slot, register: indices[1].base, index: indices[2] }
+        6u32 => .Handle(ResourceKey { class: .Sampler, space: 0u32, register: slot })
+        7u32 => .Handle(ResourceKey { class: .Srv, space: 0u32, register: slot })
+        8u32 => .Constant(0u32, slot, indices[1])
         9u32 => .ImmediateBuffer(indices[0])
         11u32 => .Local(.PrimitiveId)
         12u32 => .Local(.Depth)
@@ -337,7 +389,8 @@ priv fn decode_operand(mut r: WordReader, words: [u32], nested: bool) -> Operand
         26u32 => .OutputControlPoint(indices[0], indices[1].base)
         27u32 => .PatchConstant(indices[0])
         28u32 => .Local(.DomainLocation)
-        30u32 => .Handle(ResourceKey { class: .Uav, register: slot })
+        30u32 if sm51 => .Sm51Handle { class: .Uav, id: slot, register: indices[1].base }
+        30u32 => .Handle(ResourceKey { class: .Uav, space: 0u32, register: slot })
         31u32 => .Shared(slot)
         32u32 => .Local(.Dispatch)
         33u32 => .Local(.Group)

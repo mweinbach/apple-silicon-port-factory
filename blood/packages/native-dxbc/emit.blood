@@ -43,7 +43,10 @@ priv fn emit_selected(a: Operand) -> str {
         .Local(.IndexedTemp(slot, i)) => "pf_xload(x$slot, pf_x${slot}_len, ${emit_index(i)})"
         .Local(local) => local_name(local)
         .Literal(lit) => emit_literal(lit)
-        .Constant(slot, i) => "pf_cb(b${slot}_data, b${slot}_words, ${emit_index(i)})"
+        .Constant(space, slot, i) => {
+            let n = binding_name(ResourceKey { class: .Cbv, space, register: slot })
+            "pf_cb(${n}_data, ${n}_words, ${emit_index(i)})"
+        }
         .ImmediateBuffer(i) => "pf_immediate(${emit_index(i)})"
         .InputControlPoint(cp, reg) => "pf_vicp(pf_icp, ${emit_index(cp)}, ${reg}u)"
         .OutputControlPoint(cp, reg) => "pf_vocp(pf_ocp, ${emit_index(cp)}, ${reg}u)"
@@ -290,7 +293,7 @@ priv fn emit_body_in(
             .Output(r) if shared_out => {
                 msl.push("  thread uint4& o$r = pf_out.row[$r];\n")
             }
-            .Temp(_) | .ConstantValue(_, _) | .Input(_) | .Output(_) | .Depth | .DomainLocation => {
+            .Temp(_) | .ConstantValue(_, _, _) | .Input(_) | .Output(_) | .Depth | .DomainLocation => {
                 msl.push("  uint4 ${local_name(local)} = uint4(0);\n")
             }
             _ => {}

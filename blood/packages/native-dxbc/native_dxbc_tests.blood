@@ -725,7 +725,11 @@ test "rejects truncation bad flow registers and unsupported profiles" {
     let .Err(e_gs) = run_strict(gs_bare, .None) else { assert false; return }
     assert !e_gs.is_unsupported()
 
-    let unsup_profiles: [u32; 3] = [0x50051u32, 0x30050u32, 0x40050u32]
+    let cs51_bare = make_shader(0x50051u32, [], [], [0x0100003eu32])?
+    let .Err(e_cs51) = run_strict(cs51_bare, .None) else { assert false; return }
+    assert !e_cs51.is_unsupported()
+
+    let unsup_profiles: [u32; 2] = [0x30050u32, 0x40050u32]
     for prof in unsup_profiles {
         let sh = make_shader(prof, [], [], [0x0100003eu32])?
         let .Err(e) = run_strict(sh, .None) else { assert false; return }
@@ -1568,4 +1572,138 @@ test "dcl_input vThreadIDInGroupFlattened zero-component encoding" {
     let cs = make_shader(0x50050u32, [], [], words)?
     let res = run_strict(cs, .None)
     assert res.is_ok()
+}
+
+test "SM5.1 register spaces, 3D/2D operand decoding, and honest rejection" {
+    // 1. space=0xFFFFFFFF + space=0 sharing register 0, logical id != register, CB reuse, atomic, root sig.
+    let w: Vec<u32> = []
+    push_inst(mut w, 106u32 | 0x800u32, [])
+    // dcl_constantBuffer CB0[0:0][2], space=0xFFFFFFFF
+    push_inst(mut w, 89u32, [0x0030_8E46u32, 0u32, 0u32, 0u32, 2u32, 0xFFFF_FFFFu32])
+    // dcl_constantBuffer CB1[0:0][2], space=0
+    push_inst(mut w, 89u32, [0x0030_8E46u32, 1u32, 0u32, 0u32, 2u32, 0u32])
+    // dcl_resource_structured T0[5:5], stride=4, space=0xFFFFFFFF
+    push_inst(mut w, 162u32, [0x0030_7E46u32, 0u32, 5u32, 5u32, 4u32, 0xFFFF_FFFFu32])
+    // dcl_uav_structured U0[0:0], stride=4, space=0xFFFFFFFF
+    push_inst(mut w, 158u32, [0x0031_EE46u32, 0u32, 0u32, 0u32, 4u32, 0xFFFF_FFFFu32])
+    // dcl_uav_structured U1[2:4], stride=4, space=0xFFFFFFFF (static access to reg 4)
+    push_inst(mut w, 158u32, [0x0031_EE46u32, 1u32, 2u32, 4u32, 4u32, 0xFFFF_FFFFu32])
+    push_inst(mut w, 104u32, [2u32])
+    push_inst(mut w, 155u32, [1u32, 1u32, 1u32])
+    // ld_structured r0.x, l(0), l(0), T0[5].x
+    push_inst(mut w, 167u32, [0x0010_0012u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0020_7006u32, 0u32, 5u32])
+    // iadd r1.x, r0.x, CB0[0][0].x (twice to trigger CB reuse in space 0xFFFFFFFF)
+    push_inst(mut w, 30u32, [0x0010_0012u32, 1u32, 0x0010_000Au32, 0u32, 0x0030_800Au32, 0u32, 0u32, 0u32])
+    push_inst(mut w, 30u32, [0x0010_0012u32, 1u32, 0x0010_000Au32, 1u32, 0x0030_800Au32, 0u32, 0u32, 0u32])
+    // iadd r1.x, r1.x, CB1[0][r0.x].x (relative vector index in dim 2 is allowed)
+    push_inst(mut w, 30u32, [0x0010_0012u32, 1u32, 0x0010_000Au32, 1u32, 0x2030_800Au32, 1u32, 0u32, 0x0010_000Au32, 0u32])
+    // imm_atomic_iadd r0.y, U0[0], l(0,0), r1.x
+    push_inst(mut w, 180u32, [0x0010_0022u32, 0u32, 0x0021_E000u32, 0u32, 0u32, 0x4002u32, 0u32, 0u32, 0u32, 0u32, 0x0010_000Au32, 1u32])
+    // store_structured U1[4].x, l(0), l(0), r0.y
+    push_inst(mut w, 168u32, [0x0021_E012u32, 1u32, 4u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0010_001Au32, 0u32])
+    push_inst(mut w, 62u32, [])
+    let cs = make_shader(0x0005_0051u32, [], [], w)?
+    let rs = mk_desc([
+        dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .DescriptorTable([
+                dxbc_core.DescriptorRange { range_type: .Srv, num_descriptors: 1u32, base_shader_register: 5u32, register_space: 0xFFFF_FFFFu32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32 },
+                dxbc_core.DescriptorRange { range_type: .Uav, num_descriptors: 5u32, base_shader_register: 0u32, register_space: 0xFFFF_FFFFu32, flags: 0u32, offset_in_descriptors_from_table_start: 1u32 },
+            ])
+        },
+        dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .Descriptor(.Cbv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0xFFFF_FFFFu32, flags: 0u32 })
+        },
+        dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 8u32 }
+        },
+    ])
+    let tr = translate(CompileRequest.new(cs.view_of(), .Some(rs), shader_types.CompileOptions.default()))?
+    assert tr.bindings.len() == 5
+    assert tr.msl.contains("t5_sffffffff")
+    assert tr.msl.contains("u0_sffffffff")
+    assert tr.msl.contains("u4_sffffffff")
+    assert tr.msl.contains("b0_sffffffff_data")
+    assert tr.msl.contains("pf_b0_sffffffff_v0")
+    assert tr.msl.contains("b0_data")
+    let saw_max_space = false
+    let saw_zero_space = false
+    for b in tr.bindings {
+        if b.space == 0xFFFF_FFFFu32 { saw_max_space = true }
+        if b.space == 0u32 && b.class == .Cbv && b.register == 0u32 { saw_zero_space = true }
+    }
+    assert saw_max_space && saw_zero_space
+    let saw_ref_max = false
+    for rl in tr.reflection.resources {
+        if rl.space == 0xFFFF_FFFFu32 && rl.slot == 5u32 && rl.name == "t5_sffffffff" { saw_ref_max = true }
+    }
+    assert saw_ref_max
+
+    // Root signature missing space 0xFFFFFFFF (only providing space 0) fails cleanly.
+    let bad_rs = mk_desc([
+        dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .DescriptorTable([
+                dxbc_core.DescriptorRange { range_type: .Srv, num_descriptors: 1u32, base_shader_register: 5u32, register_space: 0u32, flags: 0u32, offset_in_descriptors_from_table_start: 0u32 },
+            ])
+        },
+    ])
+    let .Err(e_mrs) = run_strict(cs, .Some(bad_rs)) else { assert false; return }
+    assert !e_mrs.is_unsupported() && e_mrs.message().contains("4294967295")
+
+    // 2. Dynamic resource indexing T0[r0.x] (repr1 = 2 at bits 25..27 -> 0x0400_0000) -> Unsupported.
+    let wd: Vec<u32> = []
+    push_inst(mut wd, 162u32, [0x0030_7E46u32, 0u32, 0u32, 3u32, 4u32, 0u32])
+    push_inst(mut wd, 104u32, [1u32])
+    push_inst(mut wd, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wd, 167u32, [0x0010_0012u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0420_7006u32, 0u32, 0x0010_000Au32, 0u32])
+    push_inst(mut wd, 62u32, [])
+    let .Err(e_dyn) = run_strict(make_shader(0x0005_0051u32, [], [], wd)?, .None) else { assert false; return }
+    assert e_dyn.is_unsupported()
+
+    // 3. Dynamic CB array indexing CB0[r0.x][0] (repr1 = 2 -> 0x0400_0000) -> Unsupported.
+    let wdc: Vec<u32> = []
+    push_inst(mut wdc, 89u32, [0x0030_8E46u32, 0u32, 0u32, 3u32, 1u32, 0u32])
+    push_inst(mut wdc, 104u32, [1u32])
+    push_inst(mut wdc, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wdc, 54u32, [0x0010_0012u32, 0u32, 0x0430_800Au32, 0u32, 0x0010_000Au32, 0u32, 0u32])
+    push_inst(mut wdc, 62u32, [])
+    let .Err(e_dync) = run_strict(make_shader(0x0005_0051u32, [], [], wdc)?, .None) else { assert false; return }
+    assert e_dync.is_unsupported()
+
+    // 4. Unbounded range T0[0:0xFFFFFFFF] -> Unsupported.
+    let wu: Vec<u32> = []
+    push_inst(mut wu, 162u32, [0x0030_7E46u32, 0u32, 0u32, 0xFFFF_FFFFu32, 4u32, 0u32])
+    push_inst(mut wu, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wu, 62u32, [])
+    let .Err(e_unb) = run_strict(make_shader(0x0005_0051u32, [], [], wu)?, .None) else { assert false; return }
+    assert e_unb.is_unsupported()
+
+    // 5. Inverted range T0[5:2] and out-of-range access T0[5] for T0[2:4] -> Invalid.
+    let wi: Vec<u32> = []
+    push_inst(mut wi, 162u32, [0x0030_7E46u32, 0u32, 5u32, 2u32, 4u32, 0u32])
+    push_inst(mut wi, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wi, 62u32, [])
+    let .Err(e_inv) = run_strict(make_shader(0x0005_0051u32, [], [], wi)?, .None) else { assert false; return }
+    assert !e_inv.is_unsupported()
+
+    let wo: Vec<u32> = []
+    push_inst(mut wo, 162u32, [0x0030_7E46u32, 0u32, 2u32, 4u32, 4u32, 0u32])
+    push_inst(mut wo, 104u32, [1u32])
+    push_inst(mut wo, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wo, 167u32, [0x0010_0012u32, 0u32, 0x4001u32, 0u32, 0x4001u32, 0u32, 0x0020_7006u32, 0u32, 5u32])
+    push_inst(mut wo, 62u32, [])
+    let .Err(e_oor) = run_strict(make_shader(0x0005_0051u32, [], [], wo)?, .None) else { assert false; return }
+    assert !e_oor.is_unsupported()
+
+    // 6. Overlapping ranges in same space -> Invalid.
+    let wov: Vec<u32> = []
+    push_inst(mut wov, 162u32, [0x0030_7E46u32, 0u32, 1u32, 3u32, 4u32, 7u32])
+    push_inst(mut wov, 162u32, [0x0030_7E46u32, 1u32, 3u32, 5u32, 4u32, 7u32])
+    push_inst(mut wov, 155u32, [1u32, 1u32, 1u32])
+    push_inst(mut wov, 62u32, [])
+    let .Err(e_ov) = run_strict(make_shader(0x0005_0051u32, [], [], wov)?, .None) else { assert false; return }
+    assert !e_ov.is_unsupported()
 }

@@ -6,6 +6,7 @@ namespace native_dxbc
 @derive(Copy, Eq, Ord, Hash, Show)
 priv struct ResourceKey {
     pub class: dxbc_core.DescriptorRangeType
+    pub space: u32 = 0u32
     pub register: u32
 }
 
@@ -21,7 +22,11 @@ priv fn binding_name(key: ResourceKey) -> str {
         .Uav => "u"
         .Sampler => "s"
     }
-    "$prefix${key.register}"
+    if key.space == 0u32 {
+        "$prefix${key.register}"
+    } else {
+        "$prefix${key.register}_s${fmt_hex_raw(key.space.to_u64())}"
+    }
 }
 
 priv fn binding_is_float_image(b: Binding) -> bool {
@@ -46,27 +51,30 @@ priv fn binding_reflect(b: Binding) -> shader_types.ResourceLocation {
     }
     shader_types.ResourceLocation {
         resource_type
-        space: 0u32
+        space: b.space
         slot: b.register
         top_level_offset
         size_bytes
-        name: binding_name(ResourceKey { class: b.class, register: b.register })
+        name: binding_name(ResourceKey { class: b.class, space: b.space, register: b.register })
     }
 }
 
-priv fn collect_sample_masks(code: [Step], mut masks: Map<u32, u16>) fails { DxbcLowerError } {
+priv fn collect_sample_masks(code: [Step], mut masks: Map<ResourceKey, u16>) fails { DxbcLowerError } {
     for step in code {
         if step.op is .Memory(m) {
             if m.target is .Binding(image) {
                 if m.action is .Sample { sampler, mode, .. } {
                     let is_ordinary = !(mode is .Gather { .. } | .Compare { .. } | .GatherCompare { .. })
                     if is_ordinary {
+                        if sampler.space != 0u32 {
+                            fail .Unsupported("ordinary sampling with sampler in non-zero register space")
+                        }
                         if sampler.register >= 16u32 {
                             fail .Invalid("DXBC sampler register")
                         }
                         let bit: u16 = 1u16 << sampler.register.to_u16()
-                        let cur: u16 = masks.lookup(image.register) ?? 0u16
-                        masks.insert(image.register, cur | bit)
+                        let cur: u16 = masks.lookup(image) ?? 0u16
+                        masks.insert(image, cur | bit)
                     }
                 }
             }
@@ -83,14 +91,15 @@ priv fn link_samples(prog: ProgramIr, mut rows: Vec<Binding>) fails { DxbcLowerE
     if !any_sampler {
         return
     }
-    let masks: Map<u32, u16> = Map.new()
+    let masks: Map<ResourceKey, u16> = Map.new()
     collect_sample_masks(prog.code, mut masks)?
     for i in 0u64..prog.phases.len() {
         collect_sample_masks(prog.phases[i].code, mut masks)?
     }
     for i in 0u64..rows.len() {
         if binding_is_float_image(rows[i]) {
-            let mask = masks.remove(rows[i].register) ?? 0u16
+            let key = ResourceKey { class: rows[i].class, space: rows[i].space, register: rows[i].register }
+            let mask = masks.remove(key) ?? 0u16
             rows[i].filter_samplers = .Some(mask)
         }
     }
@@ -154,7 +163,7 @@ priv fn resolve_binding_location(
         match p.kind {
             .DescriptorTable { ranges, .. } => {
                 for range in ranges {
-                    if range.range_type != class || range.register_space != 0u32 {
+                    if range.range_type != class || range.register_space != key.space {
                         continue
                     }
                     if reg < range.base_shader_register {
@@ -173,7 +182,7 @@ priv fn resolve_binding_location(
                 }
             }
             .Constants { shader_register, register_space, num_32bit_values } => {
-                if class == .Cbv && register_space == 0u32 && shader_register == reg {
+                if class == .Cbv && register_space == key.space && shader_register == reg {
                     if num_32bit_values == 0u32 {
                         fail .Invalid("empty root constants")
                     }
@@ -184,7 +193,7 @@ priv fn resolve_binding_location(
                 let kind_ok = (kind == .Cbv && class == .Cbv)
                     || (kind == .Srv && class == .Srv)
                     || (kind == .Uav && class == .Uav)
-                if register_space == 0u32 && shader_register == reg && kind_ok {
+                if register_space == key.space && shader_register == reg && kind_ok {
                     let is_buf = resource is .ConstantBuffer { .. } | .RawBuffer | .StructuredBuffer { .. }
                     if !is_buf {
                         fail .Invalid("${binding_name(key)} needs a view descriptor")
@@ -199,7 +208,7 @@ priv fn resolve_binding_location(
             for idx in 0u64..r.desc.static_samplers.len() {
                 let s = r.desc.static_samplers[idx]
                 if (s.visibility == 0u32 || s.visibility == visibility)
-                    && s.register_space == 0u32
+                    && s.register_space == key.space
                     && s.shader_register == reg
                 {
                     if s.flags != 0u32 {
@@ -216,7 +225,7 @@ priv fn resolve_binding_location(
         }
     }
     let .Some(loc) = found else {
-        fail .Invalid("root has no visible ${stage.as_str()} binding for ${binding_name(key)} in space 0")
+        fail .Invalid("root has no visible ${stage.as_str()} binding for ${binding_name(key)} in space ${key.space}")
     }
     loc
 }

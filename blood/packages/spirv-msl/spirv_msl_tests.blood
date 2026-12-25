@@ -3478,3 +3478,281 @@ test "live xcrun metal -std=metal4.0 compiles all extended capability shaders" {
         }
     }
 }
+
+/// Helper: compute shader with `n_wo` undecorated write-only storage images (plus `OpImageQuerySize`
+/// on image 0) to verify narrowing clears Metal 4.0's 8 direct `read_write` texture limit.
+priv fn build_many_writeonly_storage_images_shader(n_wo: u64) -> Vec<u32> {
+    let b = SpvBuilder.new(0x0001_0300u32)
+    let tv = b.id()
+    let tf = b.id()
+    let ti = b.id()
+    let tf32 = b.id()
+    let tiv2 = b.id()
+    let tv4 = b.id()
+    let t_img = b.id()
+    let p_img = b.id()
+    let ci0 = b.id()
+    let cf0 = b.id()
+    let cxy = b.id()
+    let cv4 = b.id()
+    let vars: Vec<u32> = []
+    for _ in 0u64..n_wo { vars.push(b.id()) }
+    let f_main = b.id()
+    let lm = b.id()
+    let qsz = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.CAPABILITY, [SpvCap.IMAGE_QUERY])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [f_main, spirv_decode.ExecutionMode.LOCAL_SIZE, 8, 8, 1])
+    for i in 0u64..n_wo {
+        b.inst(spirv_decode.Op.DECORATE, [vars[i], spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+        b.inst(spirv_decode.Op.DECORATE, [vars[i], spirv_decode.Decoration.BINDING, i.to_u32()])
+    }
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [tf32, 32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tiv2, ti, 2])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv4, tf32, 4])
+    b.inst(spirv_decode.Op.TYPE_IMAGE, [t_img, tf32, spirv_decode.Dim.DIM_2D, 0, 0, 0, 2, spirv_decode.ImageFormat.RGBA32F])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_img, spirv_decode.StorageClass.UNIFORM_CONSTANT, t_img])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, ci0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [tf32, cf0, f32_bits(1.0f32)])
+    b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [tiv2, cxy, ci0, ci0])
+    b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [tv4, cv4, cf0, cf0, cf0, cf0])
+    for i in 0u64..n_wo {
+        b.inst(spirv_decode.Op.VARIABLE, [p_img, vars[i], spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    }
+    b.inst(spirv_decode.Op.FUNCTION, [tv, f_main, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [lm])
+    for i in 0u64..n_wo {
+        let lv = b.id()
+        b.inst(spirv_decode.Op.LOAD, [t_img, lv, vars[i]])
+        if i == 0u64 {
+            b.inst(SpvOp.IMAGE_QUERY_SIZE, [tiv2, qsz, lv])
+        }
+        b.inst(spirv_decode.Op.IMAGE_WRITE, [lv, cxy, cv4])
+    }
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+test "storage image narrowing respects usage, decorations, helpers, aliases, and atomics" {
+    let b = SpvBuilder.new(0x0001_0300u32)
+    let tv = b.id()
+    let tf = b.id()
+    let ti = b.id()
+    let tu = b.id()
+    let tf32 = b.id()
+    let tiv2 = b.id()
+    let tv4 = b.id()
+    let t_img = b.id()
+    let t_img_arr = b.id()
+    let p_img = b.id()
+    let p_img_arr = b.id()
+    let ci0 = b.id()
+    let ci1 = b.id()
+    let cu2 = b.id()
+    let cxy = b.id()
+    let cf0 = b.id()
+    let cv4 = b.id()
+    // 0: ro, 1: wo (via CopyObject), 2: rw, 3: unused NonReadable, 4: helper_ro + main_wo -> rw,
+    // 5: helper_wo only -> wo, 6: arr[0] rd + arr[1] wr -> rw, 7: arr[0] wr -> wo,
+    // 8: passed to OpFunctionCall -> rw, 9: unused undecorated -> ro (not in main, keep live via query)
+    let v_ro = b.id()
+    let v_wo = b.id()
+    let v_rw = b.id()
+    let v_deco_nr = b.id()
+    let v_h_rw = b.id()
+    let v_h_wo = b.id()
+    let v_arr_rw = b.id()
+    let v_arr_wo = b.id()
+    let v_arg_rw = b.id()
+    let v_qonly = b.id()
+    let f_main = b.id()
+    let f_helper = b.id()
+    let f_sink = b.id()
+    let tf_sink = b.id()
+    let hp_img = b.id()
+    let lm = b.id()
+    let lh = b.id()
+    let ls = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.CAPABILITY, [SpvCap.IMAGE_QUERY])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, f_main], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [f_main, spirv_decode.ExecutionMode.LOCAL_SIZE, 1, 1, 1])
+
+    let all_vars: [u32; 10] = [v_ro, v_wo, v_rw, v_deco_nr, v_h_rw, v_h_wo, v_arr_rw, v_arr_wo, v_arg_rw, v_qonly]
+    for i in 0u64..10u64 {
+        b.inst(spirv_decode.Op.DECORATE, [all_vars[i], spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+        b.inst(spirv_decode.Op.DECORATE, [all_vars[i], spirv_decode.Decoration.BINDING, i.to_u32()])
+    }
+    b.inst(spirv_decode.Op.DECORATE, [v_deco_nr, spirv_decode.Decoration.NON_READABLE])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_INT, [tu, 32, 0])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [tf32, 32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tiv2, ti, 2])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv4, tf32, 4])
+    b.inst(spirv_decode.Op.CONSTANT, [tu, cu2, 2])
+    b.inst(spirv_decode.Op.TYPE_IMAGE, [t_img, tf32, spirv_decode.Dim.DIM_2D, 0, 0, 0, 2, spirv_decode.ImageFormat.RGBA32F])
+    b.inst(spirv_decode.Op.TYPE_ARRAY, [t_img_arr, t_img, cu2])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_img, spirv_decode.StorageClass.UNIFORM_CONSTANT, t_img])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_img_arr, spirv_decode.StorageClass.UNIFORM_CONSTANT, t_img_arr])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf_sink, tv, t_img])
+
+    b.inst(spirv_decode.Op.CONSTANT, [ti, ci0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, ci1, 1])
+    b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [tiv2, cxy, ci0, ci0])
+    b.inst(spirv_decode.Op.CONSTANT, [tf32, cf0, f32_bits(0.5f32)])
+    b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [tv4, cv4, cf0, cf0, cf0, cf0])
+
+    for i in 0u64..10u64 {
+        let pty = if i == 6u64 || i == 7u64 { p_img_arr } else { p_img }
+        b.inst(spirv_decode.Op.VARIABLE, [pty, all_vars[i], spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    }
+
+    // Helper: reads v_h_rw, writes v_h_wo.
+    let lh_rd = b.id(); let lh_val = b.id(); let lh_wr = b.id()
+    b.inst(spirv_decode.Op.FUNCTION, [tv, f_helper, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [lh])
+    b.inst(spirv_decode.Op.LOAD, [t_img, lh_rd, v_h_rw])
+    b.inst(spirv_decode.Op.IMAGE_READ, [tv4, lh_val, lh_rd, cxy])
+    b.inst(spirv_decode.Op.LOAD, [t_img, lh_wr, v_h_wo])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [lh_wr, cxy, lh_val])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+
+    // Sink taking an image value by argument -> caller must keep v_arg_rw read_write.
+    b.inst(spirv_decode.Op.FUNCTION, [tv, f_sink, 0, tf_sink])
+    b.inst(spirv_decode.Op.FUNCTION_PARAMETER, [t_img, hp_img])
+    b.inst(spirv_decode.Op.LABEL, [ls])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+
+    // Main
+    let l_ro = b.id(); let px_ro = b.id()
+    let l_wo = b.id(); let cp_wo = b.id()
+    let l_rw = b.id(); let px_rw = b.id()
+    let l_dnr = b.id(); let q_dnr = b.id()
+    let l_hrw = b.id(); let c_h = b.id()
+    let p_ar0 = b.id(); let p_ar1 = b.id(); let l_ar0 = b.id(); let l_ar1 = b.id(); let px_ar0 = b.id()
+    let p_aw0 = b.id(); let l_aw0 = b.id()
+    let l_arg = b.id(); let c_s = b.id()
+    let l_qo = b.id(); let q_qo = b.id()
+    b.inst(spirv_decode.Op.FUNCTION, [tv, f_main, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [lm])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_ro, v_ro])
+    b.inst(spirv_decode.Op.IMAGE_READ, [tv4, px_ro, l_ro, cxy])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_wo, v_wo])
+    b.inst(spirv_decode.Op.COPY_OBJECT, [t_img, cp_wo, l_wo])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [cp_wo, cxy, px_ro])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_rw, v_rw])
+    b.inst(spirv_decode.Op.IMAGE_READ, [tv4, px_rw, l_rw, cxy])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [l_rw, cxy, px_rw])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_dnr, v_deco_nr])
+    b.inst(SpvOp.IMAGE_QUERY_SIZE, [tiv2, q_dnr, l_dnr])
+    b.inst(spirv_decode.Op.FUNCTION_CALL, [tv, c_h, f_helper])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_hrw, v_h_rw])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [l_hrw, cxy, cv4])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_img, p_ar0, v_arr_rw, ci0])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_img, p_ar1, v_arr_rw, ci1])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_ar0, p_ar0])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_ar1, p_ar1])
+    b.inst(spirv_decode.Op.IMAGE_READ, [tv4, px_ar0, l_ar0, cxy])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [l_ar1, cxy, px_ar0])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_img, p_aw0, v_arr_wo, ci0])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_aw0, p_aw0])
+    b.inst(spirv_decode.Op.IMAGE_WRITE, [l_aw0, cxy, cv4])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_arg, v_arg_rw])
+    b.inst(spirv_decode.Op.FUNCTION_CALL, [tv, c_s, f_sink, l_arg])
+    b.inst(spirv_decode.Op.LOAD, [t_img, l_qo, v_qonly])
+    b.inst(SpvOp.IMAGE_QUERY_SIZE, [tiv2, q_qo, l_qo])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    let _ = (q_dnr, c_h, c_s, q_qo)
+
+    let tr = translate(b.finish(), TranslateOptions.default())?
+    assert tr.msl.contains("texture2d<float, access::read> v_$v_ro ")
+    assert tr.msl.contains("texture2d<float, access::write> v_$v_wo ")
+    assert tr.msl.contains("texture2d<float, access::read_write> v_$v_rw ")
+    assert tr.msl.contains("texture2d<float, access::write> v_$v_deco_nr ")
+    assert tr.msl.contains("texture2d<float, access::read_write> v_$v_h_rw")
+    assert tr.msl.contains("texture2d<float, access::write> v_$v_h_wo")
+    assert tr.msl.contains("array<texture2d<float, access::read_write>, 2> v_$v_arr_rw ")
+    assert tr.msl.contains("array<texture2d<float, access::write>, 2> v_$v_arr_wo ")
+    assert tr.msl.contains("texture2d<float, access::read_write> v_$v_arg_rw ")
+    assert tr.msl.contains("texture2d<float, access::read> v_$v_qonly ")
+
+    // Atomic via OpImageTexelPointer (opcode 60) + OpAtomicIAdd keeps both read and write in CallGraph,
+    // and OpSelect mixing two distinct storage images keeps both read and write.
+    let ba = SpvBuilder.new(0x0001_0300u32)
+    let a_tv = ba.id(); let a_tf = ba.id(); let a_ti = ba.id(); let a_tu = ba.id(); let a_tb = ba.id()
+    let a_tiv2 = ba.id(); let a_tuv4 = ba.id(); let a_img = ba.id(); let a_pimg = ba.id(); let a_pimgu = ba.id()
+    let a_c0 = ba.id(); let a_c1 = ba.id(); let a_ct = ba.id(); let a_cxy = ba.id(); let a_cv4 = ba.id()
+    let a_v_atom = ba.id(); let a_v_sa = ba.id(); let a_v_sb = ba.id()
+    let a_fm = ba.id(); let a_lm = ba.id()
+    let a_tp = ba.id(); let a_old = ba.id(); let a_lsa = ba.id(); let a_lsb = ba.id(); let a_sel = ba.id()
+    ba.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    ba.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    ba.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, a_fm], "main", [])
+    ba.inst(spirv_decode.Op.EXECUTION_MODE, [a_fm, spirv_decode.ExecutionMode.LOCAL_SIZE, 1, 1, 1])
+    ba.inst(spirv_decode.Op.TYPE_VOID, [a_tv])
+    ba.inst(spirv_decode.Op.TYPE_FUNCTION, [a_tf, a_tv])
+    ba.inst(spirv_decode.Op.TYPE_BOOL, [a_tb])
+    ba.inst(spirv_decode.Op.TYPE_INT, [a_ti, 32, 1])
+    ba.inst(spirv_decode.Op.TYPE_INT, [a_tu, 32, 0])
+    ba.inst(spirv_decode.Op.TYPE_VECTOR, [a_tiv2, a_ti, 2])
+    ba.inst(spirv_decode.Op.TYPE_VECTOR, [a_tuv4, a_tu, 4])
+    ba.inst(spirv_decode.Op.TYPE_IMAGE, [a_img, a_tu, spirv_decode.Dim.DIM_2D, 0, 0, 0, 2, 33u32])
+    ba.inst(spirv_decode.Op.TYPE_POINTER, [a_pimg, spirv_decode.StorageClass.UNIFORM_CONSTANT, a_img])
+    ba.inst(spirv_decode.Op.TYPE_POINTER, [a_pimgu, 11u32, a_tu])
+    ba.inst(spirv_decode.Op.CONSTANT, [a_ti, a_c0, 0])
+    ba.inst(spirv_decode.Op.CONSTANT, [a_tu, a_c1, 1])
+    ba.inst(spirv_decode.Op.CONSTANT_TRUE, [a_tb, a_ct])
+    ba.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [a_tiv2, a_cxy, a_c0, a_c0])
+    ba.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [a_tuv4, a_cv4, a_c1, a_c1, a_c1, a_c1])
+    ba.inst(spirv_decode.Op.VARIABLE, [a_pimg, a_v_atom, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    ba.inst(spirv_decode.Op.VARIABLE, [a_pimg, a_v_sa, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    ba.inst(spirv_decode.Op.VARIABLE, [a_pimg, a_v_sb, spirv_decode.StorageClass.UNIFORM_CONSTANT])
+    ba.inst(spirv_decode.Op.FUNCTION, [a_tv, a_fm, 0, a_tf])
+    ba.inst(spirv_decode.Op.LABEL, [a_lm])
+    ba.inst(60u32, [a_pimgu, a_tp, a_v_atom, a_cxy, a_c0])
+    ba.inst(spirv_decode.Op.ATOMIC_I_ADD, [a_tu, a_old, a_tp, a_c1, a_c0, a_c1])
+    ba.inst(spirv_decode.Op.LOAD, [a_img, a_lsa, a_v_sa])
+    ba.inst(spirv_decode.Op.LOAD, [a_img, a_lsb, a_v_sb])
+    ba.inst(spirv_decode.Op.SELECT, [a_img, a_sel, a_ct, a_lsa, a_lsb])
+    ba.inst(spirv_decode.Op.IMAGE_WRITE, [a_sel, a_cxy, a_cv4])
+    ba.inst(spirv_decode.Op.RETURN, [])
+    ba.inst(spirv_decode.Op.FUNCTION_END, [])
+    let _ = a_old
+    let am = parse_module(ba.finish())?
+    let acg = build_call_graph(am, 0u64)?
+    assert acg.image_read_vars.contains(a_v_atom) && acg.image_write_vars.contains(a_v_atom)
+    assert acg.image_read_vars.contains(a_v_sa) && acg.image_write_vars.contains(a_v_sa)
+    assert acg.image_read_vars.contains(a_v_sb) && acg.image_write_vars.contains(a_v_sb)
+
+    // 10 write-only undecorated storage images compile cleanly under live xcrun metal -std=metal4.0.
+    let tr10 = translate(build_many_writeonly_storage_images_shader(10u64), TranslateOptions.default())?
+    assert !tr10.msl.contains("access::read_write")
+    assert tr10.msl.contains("access::write")
+    provide { std.sys.Host } {
+        if probe_xcrun_metal() {
+            match compile_msl4("narrow_10_writeonly", tr10.msl) {
+                .Ok(()) => {}
+                .Err(msg) => std.r#test.fail_msg(msg)
+            }
+            match compile_msl4("narrow_matrix", tr.msl) {
+                .Ok(()) => {}
+                .Err(msg) => std.r#test.fail_msg(msg)
+            }
+        }
+    }
+}
