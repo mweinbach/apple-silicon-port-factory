@@ -135,18 +135,21 @@ pub fn u32b_register_system_thread(
     }
 }
 
-pub fn u32b_register_tasklist(window: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
-    if window == 0u32 {
+pub fn u32b_register_tasklist_hwnd(window: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if window == 0u64 {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE).cast_unsigned()
     }
-    let h = window.to_u64()
-    let .Some(w) = User32BHost.window_snapshot(h) else {
+    let .Some(w) = User32BHost.window_snapshot(window) else {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE).cast_unsigned()
     }
     if w.message_only || (w.style & WS_CHILD) != 0u32 || w.destroying {
         return fail_bool(ERR_INVALID_PARAMETER).cast_unsigned()
     }
-    if User32BHost.window_set_taskman(h) != 0u64 { 1u32 } else { 0u32 }
+    if User32BHost.window_set_taskman(window) != 0u64 { 1u32 } else { 0u32 }
+}
+
+pub fn u32b_register_tasklist(window: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    u32b_register_tasklist_hwnd(window.to_u64())
 }
 
 /// Execute the queued logoff consent round on the caller's message loop and

@@ -48,6 +48,7 @@ priv layer WaveUser32BHost(
                 right: s.client_origin_x + (s.client.right - s.client.left)
                 bottom: s.client_origin_y + (s.client.bottom - s.client.top)
             }
+            message_only: s.message_only
             visible: s.visible
             enabled: s.enabled
             iconic: s.minimized
@@ -88,7 +89,9 @@ priv layer WaveUser32BHost(
     }
     fn window_set_msgbox_flag(_hwnd: u64) {}
     fn window_set_nc_dpi_scaling(hwnd: u64) -> bool {
-        wb_nz(wb_call1(sh, "win32u.dll", "NtUserEnableNonClientDpiScaling", hwnd))
+        if !wb_is_window(hwnd) { return false }
+        wb_v2_sh_set_u64(WB_SHK_U32_NC_DPI, hwnd, 1u64)
+        true
     }
     fn window_enable(hwnd: u64, enable: bool) -> bool {
         wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, hwnd, wb_b(enable)))
@@ -114,7 +117,9 @@ priv layer WaveUser32BHost(
         wb_create_window_w_named(ex_style, "#32768", "", style, x, y, w, h, parent, 0u64, 0u64, 0u64)
     }
     fn window_destroy(hwnd: u64) -> bool {
-        wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
+        let ok = wb_nz(wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd))
+        if ok { wb_v2_sh_rem(WB_SHK_U32_NC_DPI, hwnd) }
+        ok
     }
     fn window_get_dc(hwnd: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64 }
     fn window_release_dc(hwnd: u64, hdc: u64) {

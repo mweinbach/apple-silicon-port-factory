@@ -162,6 +162,23 @@ pub fn fn_get_shell_change_notify_window(state: User32EState) -> u64 {
     state.change_notify_hwnd
 }
 
+/// Win32 `GetShellChangeNotifyWindow()` with `IsWindow` validation (clears stale destroyed HWND).
+pub fn fn_get_shell_change_notify_window_live(
+    mut state: User32EState,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32EHost } {
+    let h = state.change_notify_hwnd
+    if h == 0u64 { return 0u64 }
+    let saved = get_last_error()
+    let alive = User32EHost.window_exists(h)
+    set_last_error(saved)
+    if !alive {
+        state.change_notify_hwnd = 0u64
+        User32EHost.publish_notify_window(0u64)
+        return 0u64
+    }
+    h
+}
+
 /// Win32 `SetShellChangeNotifyWindow(hwnd)`.
 pub fn fn_set_shell_change_notify_window(
     mut state: User32EState,

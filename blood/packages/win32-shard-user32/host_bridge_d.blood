@@ -99,6 +99,14 @@ priv layer WaveUser32DHost(
             right: s.client_origin_x + (s.client.right - s.client.left)
             bottom: s.client_origin_y + (s.client.bottom - s.client.top)
         }
+        let dpi_ctx = wb_v2_window_dpi_context(sh, hwnd)
+        let desk = wb_desktop_hwnd()
+        let is_child = (s.style & 0x4000_0000u32) != 0u32
+        let pmv2_top = (dpi_ctx & 0x7FFF_FFFFu32) == win32_user32_b.DPI_PER_MONITOR_V2
+            && !is_child
+            && !s.message_only
+            && (desk == 0u64 || s.hwnd != desk)
+        let nc_dpi = pmv2_top || wb_v2_sh_get_u64(WB_SHK_U32_NC_DPI, hwnd).is_some()
         .Some(win32_user32_d.HostWindowInfo {
             hwnd: s.hwnd
             tid: s.tid
@@ -109,10 +117,10 @@ priv layer WaveUser32DHost(
             enabled: s.enabled
             minimized: s.minimized
             destroying: false
-            message_only: s.parent == WB_HWND_MESSAGE
-            dpi_context: 0u32
+            message_only: s.message_only
+            dpi_context: dpi_ctx
             override_dpi: 0u32
-            nc_dpi_scaling: false
+            nc_dpi_scaling: nc_dpi
             rect: wb_d_rect(s.outer)
             client: wb_d_rect(cr)
         })
@@ -137,7 +145,11 @@ priv layer WaveUser32DHost(
     fn child_layout_offset(_parent_hwnd: u64, _child_rect: win32_user32_d.WinRect) -> Option<i32> { .None }
     fn window_from_point(pt: win32_user32_d.WinPoint) -> u64 {
         let packed = pt.x.cast_unsigned().to_u64() | (pt.y.cast_unsigned().to_u64() << 32u64)
-        wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 19u64, packed) ?? 0u64
+        let hit = wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 19u64, packed) ?? 0u64
+        if wb_window_hit_ok(hit, pt.x, pt.y) {
+            return wb_hit_test_descendant(hit, pt.x, pt.y)
+        }
+        wb_hit_test_from_point(pt.x, pt.y)
     }
     fn window_has_queue(tid: u32) -> bool { wb_has_gui_thread_info(tid) }
     fn ensure_gui_thread() -> Option<bool> { .None }
@@ -146,7 +158,7 @@ priv layer WaveUser32DHost(
         wb_call1(sh, "user32.dll", "GetThreadDesktop", tid.to_u64()) ?? 0u64
     }
     fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_v2_same_desktop(sh, tid_a, tid_b) }
-    fn on_interactive_station() -> bool { wb_is_interactive() }
+    fn on_interactive_station() -> bool { wb_v2_on_interactive_station(sh) }
     fn set_station_lock(hwinsta: u64, locked: bool) -> Option<bool> { wb_v2_set_station_lock(sh, hwinsta, locked) }
     fn has_journal_record_hook() -> bool { false }
     fn acknowledge_attach(_tid: u32) {}
@@ -236,7 +248,18 @@ priv layer WaveUser32DHost(
             let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hw, 0x007Eu64, bpp.to_u64(), lp)
         }
     }
-    fn post_pointer_frame(_hwnd: u64, _tid: u32, _msgs: [win32_user32_d.WinMsg], _frame_id: u64) -> bool { false }
+    fn post_pointer_frame(hwnd: u64, _tid: u32, msgs: [win32_user32_d.WinMsg], _frame_id: u64) -> bool {
+        if msgs.is_empty() { return false }
+        let any = false
+        for i in 0u64..msgs.len() {
+            let m = msgs[i]
+            let target = if m.hwnd != 0u64 { m.hwnd } else { hwnd }
+            if wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, target, m.message.to_u64(), m.wparam, m.lparam)) {
+                any = true
+            }
+        }
+        any
+    }
     fn pointer_redirect_target(_kind: u32) -> Option<u64> { .None }
     fn delegate_holds_frame(_tid: u32, _hwnd: u64, _frame_id: u64) -> bool { false }
     fn on_pointer_device_change(_handle: u64, _reason: u32) {}

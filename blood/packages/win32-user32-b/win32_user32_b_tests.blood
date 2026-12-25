@@ -795,6 +795,16 @@ priv fn t_run_menus_stations_draw() needs { port_guest_mem.GuestMemSys } {
         assert u32b_set_logon_notify_window(mut s, u32b_get_process_window_station(s), MOCK_HWND) == 1u32
         assert u32b_lock_work_station(s) == WIN32_TRUE
         assert u32b_register_tasklist(MOCK_HWND.to_u32()) == 1u32
+        assert u32b_register_tasklist_hwnd(MOCK_HWND) == 1u32
+        assert u32b_register_tasklist_hwnd(0x0001_0000_0000_0000u64 | MOCK_HWND) == 0u32
+        assert get_last_error() == ERR_INVALID_WINDOW_HANDLE
+        if export_id_by_name("RegisterTasklist") is .Some(rt_id) {
+            if export_token(rt_id) is .Some(rt_tok) {
+                assert dispatch_va_with_host(mut s, rt_tok, Win64Args.from_regs(0x0001_0000_0000_0000u64 | MOCK_HWND, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+                assert get_last_error() == ERR_INVALID_WINDOW_HANDLE
+                assert dispatch_va_with_host(mut s, rt_tok, Win64Args.from_regs(MOCK_HWND, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            }
+        }
         set_last_error(0x4567u32)
         assert u32b_user_signal_proc(mut s, 0x10u32, tid, 2u32, 0u16) == 0u16
         assert get_last_error() == 0x4567u32

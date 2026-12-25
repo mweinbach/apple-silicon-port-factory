@@ -271,3 +271,31 @@ test "retail GdipPlayTSClientRecord actions clip reorder and dirty rect" {
         }
     }
 }
+
+test "com_method_target accepts unmapped synthetic dispatch tokens" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let slab = std.sync.Shared.with_mutex(mh) { mut m => mock_alloc(mut m, 256u64) }
+        let obj = slab
+        let vtbl = slab + 16u64
+        let tok_ok = 0xFFFF_4000_0000_1234u64
+        let tok_bad = 0xFFFF_4000_0000_9999u64
+        let _ = guest_wr_u64(obj, vtbl)
+        let _ = guest_wr_u64(vtbl + 0u64, tok_ok)
+        let _ = guest_wr_u64(vtbl + 8u64, tok_bad)
+        let _ = guest_wr_u64(vtbl + 16u64, 0u64)
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            assert (try com_method_target(obj, 0u64)).ok() == .Some(tok_ok)
+            match try com_method_target(obj, 1u64) {
+                .Err(e) => assert e.status == STATUS_INVALID_PARAMETER
+                .Ok(_) => assert false
+            }
+            match try com_method_target(obj, 2u64) {
+                .Err(e) => assert e.status == STATUS_INVALID_PARAMETER
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

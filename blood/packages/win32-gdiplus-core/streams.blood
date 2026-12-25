@@ -101,7 +101,10 @@ pub fn com_method_target(
     let .Some(target) = guest_rd_u64(vtbl + slot * 8u64) else {
         fail StatusErr { status: STATUS_INVALID_PARAMETER }
     }
-    if !guest_buf_ok(target, 1u64, 1u64, false) || !GdiplusCoreHost.is_valid_callback(target) {
+    // Builtin COM vtables (`ole32`, `ddraw`, ...) store synthetic `VA_DISPATCH`
+    // tokens outside mapped guest pages; `is_valid_callback` validates both
+    // dispatch tokens/thunks and executable guest code.
+    if target == 0u64 || !GdiplusCoreHost.is_valid_callback(target) {
         fail StatusErr { status: STATUS_INVALID_PARAMETER }
     }
     target

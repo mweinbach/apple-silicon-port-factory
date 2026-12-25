@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared GDI+ bridge helpers for `win32_shard_gdi_d2d` (`host_bridge_gdiplus`
+/// and `host_bridge_gdiplus_b`): disjoint `0x1701..0x1703` handle/target/recorder
+/// tracking, `NULL`-DC `GetDeviceCaps` fallback, `LockBits`-based pixel reads/
+/// writes, `GpGraphics` / `GpFont` state marshaling, and EMF/EMF+ record splitting.
+namespace win32_shard_gdi_d2d
+
+// Disjoint `0x1701..0x1703` shared-handle kinds (`0x4750_10xx`; `0x4750_1001` is in `win32_shard_user32`).
+priv const GD_SHK_HANDLE_KIND: u64 = 0x4750_1002u64
+priv const GD_SHK_GFX_TARGET: u64 = 0x4750_1003u64
+priv const GD_SHK_MF_REC_ID: u64 = 0x4750_1004u64
+
+priv const GD_PF_ARGB32: i32 = 0x0026_200Ai32
+priv const GD_MAX_PIXELS_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn gd_shared_reg(
+    kind: u64,
+    key: u64,
+    val0: u64,
+    val1: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val0
+    req.a3 = val1
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn gd_shared_rem(
+    kind: u64,
+    key: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = gd_last_err()
+    defer gd_set_last_err(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn gd_gdi_get_device_caps(
+    hdc: u64,
+    index: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hdc != 0u64 {
+        let a: [u64; 2] = [hdc, gd_i32_u64(index)]
+        return gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+    }
+    let z: [u64; 1] = [0u64]
+    let scr = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, z) ?? 0u64
+    if scr != 0u64 {
+        let a: [u64; 2] = [scr, gd_i32_u64(index)]
+        let v = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+        let r: [u64; 2] = [0u64, scr]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, r)
+        if v != 0i32 { return v }
+    }
+    let mem = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, z) ?? 0u64
+    if mem == 0u64 { return 0i32 }
+    let a: [u64; 2] = [mem, gd_i32_u64(index)]
+    let v = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+    let d: [u64; 1] = [mem]
+    let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, d)
+    v
+}
+
+priv fn gd_gdi_is_valid_dc_handle(hdc: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hdc == 0u64 { return false }
+    let ty = gd_gdi_get_object_type(hdc)
+    ty == 3u32 || ty == 4u32 || ty == 10u32 || ty == 12u32
+}
+
+// ---------------------------------------------------------------------------
+// Backing handle-slot allocation in `win32_gdiplus` so `GdipDelete*` succeeds
+// ---------------------------------------------------------------------------
+
+priv fn gd_gdip_alloc_handle(
+    self_slot: u64,
+    kind: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pair: (u32, u64) = match kind {
+        1u32 => {
+            let p: [u64; 1] = [0u64]
+            gd_gdip_out_handle(self_slot, "GdipCreatePath", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        }
+        3u32 => {
+            let one = gd_f32_u64(1.0f32)
+            let p: [u64; 3] = [one, one, 0u64]
+            gd_gdip_out_handle(self_slot, "GdipCreateAdjustableArrowCap", p, 0x03u32, one, one, 0u64, 0u64)
+        }
+        4u32 => {
+            let one = gd_f32_u64(1.0f32)
+            let p: [u64; 3] = [0u64, one, 0u64]
+            gd_gdip_out_handle(self_slot, "GdipCreatePen1", p, 0x02u32, 0u64, one, 0u64, 0u64)
+        }
+        5u32 | 6u32 | 7u32 | 11u32 | 12u32 => {
+            let p: [u64; 1] = [0u64]
+            gd_gdip_out_handle(self_slot, "GdipCreateSolidFill", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        }
+        _ => return .None
+    }
+    if pair.0 != 0u32 || pair.1 == 0u64 { return .None }
+    gd_shared_reg(GD_SHK_HANDLE_KIND, pair.1, kind.to_u64(), 0u64)
+    .Some(pair.1)
+}
+
+priv fn gd_gdip_release_handle(
+    self_slot: u64,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 { return }
+    let .Some((kind, _)) = gd_shared_lookup(GD_SHK_HANDLE_KIND, handle) else { return }
+    gd_shared_rem(GD_SHK_HANDLE_KIND, handle)
+    let sym = match kind {
+        1u64 => "GdipDeletePath"
+        3u64 => "GdipDeleteCustomLineCap"
+        4u64 => "GdipDeletePen"
+        5u64 | 6u64 | 7u64 | 11u64 | 12u64 => "GdipDeleteBrush"
+        _ => return
+    }
+    let a: [u64; 1] = [handle]
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, sym, a)
+}
+
+// ---------------------------------------------------------------------------
+// Pixel-format math, `LockBits` read/write, palette & raw format queries
+// ---------------------------------------------------------------------------
+
+priv fn gd_gdip_pf_bpp(fmt: i32) -> u64 {
+    ((fmt.cast_unsigned() >> 8u32) & 0xFFu32).to_u64()
+}
+
+priv fn gd_gdip_pf_row_bytes(fmt: i32, width: u32) -> Option<u64> {
+    let bpp = gd_gdip_pf_bpp(fmt)
+    if bpp == 0u64 || width == 0u32 { return .None }
+    let .Ok(bits) = try std.u64.checked_mul(width.to_u64(), bpp) else { return .None }
+    let .Ok(pad) = try std.u64.checked_add(bits, 7u64) else { return .None }
+    .Some(pad / 8u64)
+}
+
+priv fn gd_gdip_strided_row_va(scan0: u64, stride: i32, y: u64) -> Option<u64> {
+    if stride >= 0i32 {
+        let .Ok(off) = try std.u64.checked_mul(stride.to_u64(), y) else { return .None }
+        (try std.u64.checked_add(scan0, off)).ok()
+    } else {
+        let mag = (0i64 - stride.to_i64()).cast_unsigned()
+        let .Ok(off) = try std.u64.checked_mul(mag, y) else { return .None }
+        if off > scan0 { .None } else { .Some(scan0 - off) }
+    }
+}
+
+priv fn gd_gdip_lock_read_rect(
+    self_slot: u64,
+    handle: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    req_fmt: i32,
+) -> Result<(u64, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 || w == 0u32 || h == 0u32 { return .Err(2u32) }
+    let .Some(rb) = gd_gdip_pf_row_bytes(req_fmt, w) else { return .Err(2u32) }
+    let aligned = ((rb + 3u64) / 4u64) * 4u64
+    let .Ok(total) = try std.u64.checked_mul(aligned, h.to_u64()) else { return .Err(3u32) }
+    if total == 0u64 || total > GD_MAX_PIXELS_BYTES { return .Err(3u32) }
+    let .Some(sc) = gd_scratch_alloc(64u64) else { return .Err(3u32) }
+    defer gd_scratch_free(sc)
+    let rva = sc.addr
+    let bdva = sc.addr + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(rva + 0u64, x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rva + 4u64, y.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rva + 8u64, w)
+    port_guest_mem.GuestMemSys.wr_u32(rva + 12u64, h)
+    for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u64(bdva + i * 8u64, 0u64) }
+    let la: [u64; 5] = [handle, rva, 1u64, gd_i32_u64(req_fmt), bdva]
+    let st = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipBitmapLockBits", la) ?? GD_GP_NOT_IMPL.to_u64())
+    if st != 0u32 { return .Err(st) }
+    defer {
+        let ua: [u64; 2] = [handle, bdva]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipBitmapUnlockBits", ua)
+    }
+    let stride = port_guest_mem.GuestMemSys.rd_u32(bdva + 8u64).cast_signed()
+    let scan0 = port_guest_mem.GuestMemSys.rd_u64(bdva + 16u64)
+    if scan0 == 0u64 || stride == 0i32 { return .Err(1u32) }
+    let out = Vec.zeroed_u8(total)
+    for row in 0u64..h.to_u64() {
+        let .Some(sva) = gd_gdip_strided_row_va(scan0, stride, row) else { return .Err(2u32) }
+        let dst_off = row * aligned
+        if !gd_read_guest(sva, mut out.items.slice_mut(dst_off, dst_off + rb)) { return .Err(1u32) }
+    }
+    .Ok((aligned, move out))
+}
+
+priv fn gd_gdip_lock_write_rect(
+    self_slot: u64,
+    handle: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    req_fmt: i32,
+    src_stride: u64,
+    src_bytes: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 || w == 0u32 || h == 0u32 { return 2u32 }
+    let .Some(rb) = gd_gdip_pf_row_bytes(req_fmt, w) else { return 2u32 }
+    if src_stride < rb { return 2u32 }
+    let .Some(sc) = gd_scratch_alloc(64u64) else { return 3u32 }
+    defer gd_scratch_free(sc)
+    let rva = sc.addr
+    let bdva = sc.addr + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(rva + 0u64, x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rva + 4u64, y.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(rva + 8u64, w)
+    port_guest_mem.GuestMemSys.wr_u32(rva + 12u64, h)
+    for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u64(bdva + i * 8u64, 0u64) }
+    let la: [u64; 5] = [handle, rva, 2u64, gd_i32_u64(req_fmt), bdva]
+    let st = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipBitmapLockBits", la) ?? GD_GP_NOT_IMPL.to_u64())
+    if st != 0u32 { return st }
+    let stride = port_guest_mem.GuestMemSys.rd_u32(bdva + 8u64).cast_signed()
+    let scan0 = port_guest_mem.GuestMemSys.rd_u64(bdva + 16u64)
+    let err = 0u32
+    if scan0 == 0u64 || stride == 0i32 {
+        err = 1u32
+    } else {
+        for row in 0u64..h.to_u64() {
+            let so = row * src_stride
+            if so + rb > src_bytes.len() { err = 2u32; break }
+            let .Some(dva) = gd_gdip_strided_row_va(scan0, stride, row) else { err = 2u32; break }
+            if !gd_write_guest(dva, src_bytes[so..(so + rb)]) { err = 1u32; break }
+        }
+    }
+    let ua: [u64; 2] = [handle, bdva]
+    let ust = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipBitmapUnlockBits", ua) ?? GD_GP_NOT_IMPL.to_u64())
+    if err != 0u32 { err } else { ust }
+}
+
+priv fn gd_gdip_read_argb_u32_rect(
+    self_slot: u64,
+    handle: u64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u32>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (stride, bytes) = gd_gdip_lock_read_rect(self_slot, handle, x, y, w, h, GD_PF_ARGB32)?
+    let .Ok(n) = try std.u64.checked_mul(w.to_u64(), h.to_u64()) else { return .Err(3u32) }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let v = bytes.view_of()
+    for row in 0u64..h.to_u64() {
+        let base = row * stride
+        for col in 0u64..w.to_u64() {
+            out.push(std.bytes.load_u32_le(v, base + col * 4u64))
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn gd_gdip_read_palette(
+    self_slot: u64,
+    handle: u64,
+) -> (u32, Vec<u32>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return (0u32, []) }
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+    let sa: [u64; 2] = [handle, sc.addr]
+    let st = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImagePaletteSize", sa) ?? 1u64)
+    let sz = port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64()
+    gd_scratch_free(sc)
+    if st != 0u32 || sz < 8u64 || sz > 8u64 + 65536u64 * 4u64 { return (0u32, []) }
+    let .Some(psc) = gd_scratch_alloc(sz) else { return (0u32, []) }
+    defer gd_scratch_free(psc)
+    let ga: [u64; 3] = [handle, psc.addr, sz]
+    if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImagePalette", ga) ?? 1u64) != 0u32 {
+        return (0u32, [])
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(psc.addr)
+    let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(psc.addr + 4u64).to_u64(), (sz - 8u64) / 4u64)
+    let entries: Vec<u32> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        entries.push(port_guest_mem.GuestMemSys.rd_u32(psc.addr + 8u64 + i * 4u64))
+    }
+    (flags, move entries)
+}
+
+priv fn gd_gdip_read_raw_format_bytes(
+    self_slot: u64,
+    handle: u64,
+) -> [u8; 16] needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let out: [u8; 16] = [0xAAu8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return out }
+    defer gd_scratch_free(sc)
+    let a: [u64; 2] = [handle, sc.addr]
+    if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImageRawFormat", a) ?? 1u64) == 0u32 {
+        for i in 0u64..16u64 { out[i] = port_guest_mem.GuestMemSys.rd_u8(sc.addr + i) }
+    }
+    out
+}
+
+priv fn gd_bytes_to_guid(b: [u8; 16]) -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+        data2: b[4].to_u16() | (b[5].to_u16() << 8u16)
+        data3: b[6].to_u16() | (b[7].to_u16() << 8u16)
+        data4: [b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+    }
+}
+
+priv fn gd_pal_matches(got_flags: u32, got: [u32], want_flags: u32, want: [u32]) -> bool {
+    if got_flags != want_flags || got.len() != want.len() { return false }
+    for i in 0u64..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn gd_gdip_create_bitmap_raw(
+    self_slot: u64,
+    w: u32,
+    h: u32,
+    fmt: i32,
+    src_stride: u64,
+    src_bytes: [u8],
+    xres: f32,
+    yres: f32,
+    pal_flags: u32,
+    pal_entries: [u32],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if w == 0u32 || h == 0u32 { return .Err(2u32) }
+    // Pass `scan0 = 0` so `win32_gdiplus` owns its pixel backing (no dangling guest alias).
+    let p: [u64; 5] = [w.to_u64(), h.to_u64(), 0u64, gd_i32_u64(fmt), 0u64]
+    let (st, bm) = gd_gdip_out_handle(self_slot, "GdipCreateBitmapFromScan0", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if st != 0u32 || bm == 0u64 { return .Err(if st != 0u32 { st } else { 3u32 }) }
+    let wst = gd_gdip_lock_write_rect(self_slot, bm, 0i32, 0i32, w, h, fmt, src_stride, src_bytes)
+    if wst != 0u32 {
+        let da: [u64; 1] = [bm]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDisposeImage", da)
+        return .Err(wst)
+    }
+    if xres > 0.0f32 && yres > 0.0f32 {
+        let bx = gd_f32_u64(xres)
+        let by = gd_f32_u64(yres)
+        let ra: [u64; 3] = [bm, bx, by]
+        let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipBitmapSetResolution", ra, 0x06u32, 0u64, bx, by, 0u64)
+    }
+    if !pal_entries.is_empty() {
+        let (gf, ge) = gd_gdip_read_palette(self_slot, bm)
+        if !gd_pal_matches(gf, ge.view_of(), pal_flags, pal_entries) {
+            // `win32_gdiplus` does not export `GdipSetImagePalette`; try once on another slot, else fail honestly.
+            let n = pal_entries.len()
+            let set_ok = if gd_scratch_alloc(8u64 + n * 4u64) is .Some(psc) {
+                port_guest_mem.GuestMemSys.wr_u32(psc.addr, pal_flags)
+                port_guest_mem.GuestMemSys.wr_u32(psc.addr + 4u64, n.to_u32())
+                for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u32(psc.addr + 8u64 + i * 4u64, pal_entries[i]) }
+                let sa: [u64; 2] = [bm, psc.addr]
+                let ok = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetImagePalette", sa) ?? 6u64) == 0u32
+                gd_scratch_free(psc)
+                ok
+            } else {
+                false
+            }
+            if !set_ok {
+                let da: [u64; 1] = [bm]
+                let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDisposeImage", da)
+                return .Err(6u32)
+            }
+        }
+    }
+    .Ok(bm)
+}
+
+// ---------------------------------------------------------------------------
+// `GpGraphics` state read/write & `GpFont` queries
+// ---------------------------------------------------------------------------
+
+@derive(Default)
+priv struct GdGfxRaw {
+    target_kind: u32 = 0u32
+    target_handle: u64 = 0u64
+    dpi_x: f32 = 96.0f32
+    dpi_y: f32 = 96.0f32
+    world: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    page_unit: u32 = 1u32
+    page_scale: f32 = 1.0f32
+    smoothing: i32 = 0i32
+    interp: i32 = 3i32
+    compositing: u32 = 0u32
+    quality: i32 = 0i32
+    pixel_offset: i32 = 0i32
+    text_hint: u32 = 0u32
+    bounds_w: i32 = 0i32
+    bounds_h: i32 = 0i32
+    has_clip: bool = false
+    clip_x: f32 = 0.0f32
+    clip_y: f32 = 0.0f32
+    clip_w: f32 = 0.0f32
+    clip_h: f32 = 0.0f32
+}
+
+priv fn gd_gdip_read_graphics_raw(
+    self_slot: u64,
+    h: u64,
+) -> Option<GdGfxRaw> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(80u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let ua: [u64; 2] = [h, sc.addr + 0u64]
+    if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetPageUnit", ua)?) != 0u32 { return .None }
+    let g = GdGfxRaw.default()
+    g.page_unit = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64)
+    let syms: [(str, u64); 9] = [
+        ("GdipGetPageScale", 4u64),
+        ("GdipGetDpiX", 8u64),
+        ("GdipGetDpiY", 12u64),
+        ("GdipGetSmoothingMode", 16u64),
+        ("GdipGetInterpolationMode", 20u64),
+        ("GdipGetCompositingMode", 24u64),
+        ("GdipGetCompositingQuality", 28u64),
+        ("GdipGetPixelOffsetMode", 32u64),
+        ("GdipGetTextRenderingHint", 36u64),
+    ]
+    for i in 0u64..9u64 {
+        let off = syms[i].1
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + off, 0u32)
+        let a: [u64; 2] = [h, sc.addr + off]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, syms[i].0, a)
+    }
+    let ps = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64))
+    let dx = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64))
+    let dy = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64))
+    g.page_scale = if ps > 0.0f32 { ps } else { 1.0f32 }
+    g.dpi_x = if dx > 0.0f32 { dx } else { 96.0f32 }
+    g.dpi_y = if dy > 0.0f32 { dy } else { 96.0f32 }
+    g.smoothing = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 16u64).cast_signed()
+    g.interp = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 20u64).cast_signed()
+    g.compositing = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 24u64)
+    g.quality = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 28u64).cast_signed()
+    g.pixel_offset = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 32u64).cast_signed()
+    g.text_hint = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 36u64)
+    let mp: [u64; 0] = []
+    let (mst, hm) = gd_gdip_out_handle(self_slot, "GdipCreateMatrix", mp, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if mst == 0u32 && hm != 0u64 {
+        let wa: [u64; 2] = [h, hm]
+        if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetWorldTransform", wa) ?? 1u64) == 0u32 {
+            if gd_gdip_get_matrix(self_slot, hm) is .Some(m) { g.world = m }
+        }
+        let _ = gd_gdip_delete_matrix(self_slot, hm)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 40u64, 0u32)
+    let ea: [u64; 2] = [h, sc.addr + 40u64]
+    let e_ok = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipIsClipEmpty", ea) ?? 1u64) == 0u32
+    let is_empty = e_ok && port_guest_mem.GuestMemSys.rd_u32(sc.addr + 40u64) != 0u32
+    if is_empty {
+        g.has_clip = true
+    } else {
+        let ca: [u64; 2] = [h, sc.addr + 48u64]
+        if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetClipBounds", ca) ?? 1u64) == 0u32 {
+            let cx = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 48u64))
+            let cy = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 52u64))
+            let cw = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 56u64))
+            let ch = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 60u64))
+            if std.f32.is_finite(cx) && std.f32.is_finite(cy) && std.f32.is_finite(cw) && std.f32.is_finite(ch)
+                && std.f32.abs(cx) < 1_000_000.0f32 && std.f32.abs(cy) < 1_000_000.0f32
+                && cw < 1_000_000.0f32 && ch < 1_000_000.0f32
+            {
+                g.has_clip = true
+                g.clip_x = cx
+                g.clip_y = cy
+                g.clip_w = cw
+                g.clip_h = ch
+            }
+        }
+    }
+    if gd_shared_lookup(GD_SHK_GFX_TARGET, h) is .Some((tk, th)) {
+        g.target_kind = gd_lo32(tk)
+        g.target_handle = th
+        if g.target_kind == 0u32 && th != 0u64 {
+            let iwa: [u64; 2] = [th, sc.addr + 64u64]
+            let iha: [u64; 2] = [th, sc.addr + 68u64]
+            if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImageWidth", iwa) ?? 1u64) == 0u32
+                && gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImageHeight", iha) ?? 1u64) == 0u32
+            {
+                g.bounds_w = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 64u64).cast_signed()
+                g.bounds_h = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 68u64).cast_signed()
+            }
+        } else if g.target_kind == 1u32 && th != 0u64 {
+            g.bounds_w = gd_gdi_get_device_caps(th, 8i32)
+            g.bounds_h = gd_gdi_get_device_caps(th, 10i32)
+        }
+    }
+    .Some(g)
+}
+
+priv fn gd_gdip_write_graphics_raw(
+    self_slot: u64,
+    h: u64,
+    world: [f32; 6],
+    page_unit: u32,
+    page_scale: f32,
+    smoothing: i32,
+    interp: i32,
+    compositing: u32,
+    quality: i32,
+    pixel_offset: i32,
+    text_hint: u32,
+    has_clip: bool,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (mst, hm) = gd_gdip_create_matrix(self_slot, world)
+    if mst != 0u32 { return mst }
+    let wa: [u64; 2] = [h, hm]
+    let st = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetWorldTransform", wa) ?? 6u64)
+    let _ = gd_gdip_delete_matrix(self_slot, hm)
+    if st != 0u32 { return st }
+    let ua: [u64; 2] = [h, page_unit.to_u64()]
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetPageUnit", ua)
+    let bps = gd_f32_u64(page_scale)
+    let psa: [u64; 2] = [h, bps]
+    let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetPageScale", psa, 0x02u32, 0u64, bps, 0u64, 0u64)
+    let pairs: [(str, u64); 6] = [
+        ("GdipSetSmoothingMode", gd_i32_u64(smoothing)),
+        ("GdipSetInterpolationMode", gd_i32_u64(interp)),
+        ("GdipSetCompositingMode", compositing.to_u64()),
+        ("GdipSetCompositingQuality", gd_i32_u64(quality)),
+        ("GdipSetPixelOffsetMode", gd_i32_u64(pixel_offset)),
+        ("GdipSetTextRenderingHint", text_hint.to_u64()),
+    ]
+    for i in 0u64..6u64 {
+        let a: [u64; 2] = [h, pairs[i].1]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, pairs[i].0, a)
+    }
+    if !has_clip {
+        let ra: [u64; 1] = [h]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipResetClip", ra)
+    } else {
+        let bx = gd_f32_u64(cx)
+        let by = gd_f32_u64(cy)
+        let bw = gd_f32_u64(cw)
+        let bh = gd_f32_u64(ch)
+        let ca: [u64; 6] = [h, bx, by, bw, bh, 0u64]
+        let _ = gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetClipRect", ca, 0x0Eu32, 0u64, bx, by, bw)
+    }
+    0u32
+}
+
+priv fn gd_gdip_read_family_name(
+    self_slot: u64,
+    fam: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if fam == 0u64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(128u64) else { return .None }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u16(sc.addr, 0u16)
+    let a: [u64; 3] = [fam, sc.addr, 0u64]
+    if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetFamilyName", a) ?? 1u64) != 0u32 {
+        return .None
+    }
+    (try win32_rt_base.read_wstr_u16_lossy(sc.addr, 32u64)).ok()
+}
+
+priv fn gd_gdip_read_family_metrics(
+    self_slot: u64,
+    fam: u64,
+    style: i32,
+) -> (u16, u16, u16, u16) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return (2048u16, 1854u16, 434u16, 2355u16) }
+    defer gd_scratch_free(sc)
+    let syms: [(str, u64); 4] = [
+        ("GdipGetEmHeight", 0u64),
+        ("GdipGetCellAscent", 2u64),
+        ("GdipGetCellDescent", 4u64),
+        ("GdipGetLineSpacing", 6u64),
+    ]
+    for i in 0u64..4u64 {
+        port_guest_mem.GuestMemSys.wr_u16(sc.addr + syms[i].1, 0u16)
+        let a: [u64; 3] = [fam, gd_i32_u64(style), sc.addr + syms[i].1]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, syms[i].0, a)
+    }
+    (
+        port_guest_mem.GuestMemSys.rd_u16(sc.addr + 0u64),
+        port_guest_mem.GuestMemSys.rd_u16(sc.addr + 2u64),
+        port_guest_mem.GuestMemSys.rd_u16(sc.addr + 4u64),
+        port_guest_mem.GuestMemSys.rd_u16(sc.addr + 6u64),
+    )
+}
+
+priv fn gd_gdip_read_font_info(
+    self_slot: u64,
+    font: u64,
+) -> Option<win32_gdiplus_b.HostFontInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if font == 0u64 { return .None }
+    let fp: [u64; 1] = [font]
+    let (fst, fam) = gd_gdip_out_handle(self_slot, "GdipGetFamily", fp, 0u32, 0u64, 0u64, 0u64, 0u64)
+    if fst != 0u32 || fam == 0u64 { return .None }
+    defer {
+        let da: [u64; 1] = [fam]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDeleteFontFamily", da)
+    }
+    let family_name = gd_gdip_read_family_name(self_slot, fam) ?? ""
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let sa: [u64; 2] = [font, sc.addr + 0u64]
+    let ta: [u64; 2] = [font, sc.addr + 4u64]
+    let ua: [u64; 2] = [font, sc.addr + 8u64]
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetFontSize", sa)
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetFontStyle", ta)
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetFontUnit", ua)
+    let size = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64))
+    let style = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+    let unit = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64)
+    let (em, ascent, descent, spacing) = gd_gdip_read_family_metrics(self_slot, fam, style)
+    .Some(win32_gdiplus_b.HostFontInfo {
+        family_handle: 0u64
+        family_name
+        host_face_id: 0u64
+        size
+        style
+        unit
+        weight: if (style & 1i32) != 0i32 { 700u16 } else { 400u16 }
+        charset: 0u8
+        em: if em != 0u16 { em } else { 2048u16 }
+        ascent
+        descent
+        spacing
+        cell: ascent.to_u32() + descent.to_u32()
+    })
+}
+
+priv fn gd_gdip_read_font_base(
+    self_slot: u64,
+    font: u64,
+) -> Option<(u64, str, f32, i32, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let info = gd_gdip_read_font_info(self_slot, font)?
+    .Some((info.family_handle, info.family_name, info.size, info.style, info.unit))
+}
+
+priv fn gd_gdip_draw_argb_snapshot(
+    self_slot: u64,
+    graphics: u64,
+    world_m: [f32; 6],
+    w: u32,
+    hgt: u32,
+    pixels: [u32],
+    dst: win32_gdiplus_b.GpRectF,
+    src: win32_gdiplus_b.GpRectF,
+    nearest: bool,
+    src_copy: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if graphics == 0u64 || w == 0u32 || hgt == 0u32 { return 2u32 }
+    let .Ok(npix) = try std.u64.checked_mul(w.to_u64(), hgt.to_u64()) else { return 3u32 }
+    if pixels.len() < npix || npix * 4u64 > GD_MAX_PIXELS_BYTES { return 2u32 }
+    let bytes = Vec.zeroed_u8(npix * 4u64)
+    for i in 0u64..npix {
+        let c = pixels[i]
+        bytes[i * 4u64 + 0u64] = (c & 0xFFu32).to_u8()
+        bytes[i * 4u64 + 1u64] = ((c >> 8u32) & 0xFFu32).to_u8()
+        bytes[i * 4u64 + 2u64] = ((c >> 16u32) & 0xFFu32).to_u8()
+        bytes[i * 4u64 + 3u64] = ((c >> 24u32) & 0xFFu32).to_u8()
+    }
+    let empty_pal: [u32; 0] = []
+    let bm = match gd_gdip_create_bitmap_raw(
+        self_slot, w, hgt, GD_PF_ARGB32, w.to_u64() * 4u64, bytes.view_of(), 96.0f32, 96.0f32, 0u32, empty_pal,
+    ) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    defer {
+        let da: [u64; 1] = [bm]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDisposeImage", da)
+    }
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return 3u32 }
+    defer gd_scratch_free(sc)
+    let gca: [u64; 2] = [graphics, sc.addr + 0u64]
+    let gia: [u64; 2] = [graphics, sc.addr + 4u64]
+    let have_c = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetCompositingMode", gca) ?? 1u64) == 0u32
+    let have_i = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetInterpolationMode", gia) ?? 1u64) == 0u32
+    let old_c = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64)
+    let old_i = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+    let mp: [u64; 0] = []
+    let (mst, old_hm) = gd_gdip_out_handle(self_slot, "GdipCreateMatrix", mp, 0u32, 0u64, 0u64, 0u64, 0u64)
+    let have_m = false
+    if mst == 0u32 && old_hm != 0u64 {
+        let gwa: [u64; 2] = [graphics, old_hm]
+        have_m = gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetWorldTransform", gwa) ?? 1u64) == 0u32
+    }
+    let (nmst, new_hm) = gd_gdip_create_matrix(self_slot, world_m)
+    if nmst == 0u32 && new_hm != 0u64 {
+        let swa: [u64; 2] = [graphics, new_hm]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetWorldTransform", swa)
+        let _ = gd_gdip_delete_matrix(self_slot, new_hm)
+    }
+    let sca: [u64; 2] = [graphics, if src_copy { 1u64 } else { 0u64 }]
+    let sia: [u64; 2] = [graphics, if nearest { 5u64 } else { 3u64 }]
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetCompositingMode", sca)
+    let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetInterpolationMode", sia)
+    let dx = gd_f32_u64(dst.x)
+    let dy = gd_f32_u64(dst.y)
+    let draw_a: [u64; 14] = [
+        graphics, bm, dx, dy, gd_f32_u64(dst.width), gd_f32_u64(dst.height),
+        gd_f32_u64(src.x), gd_f32_u64(src.y), gd_f32_u64(src.width), gd_f32_u64(src.height),
+        2u64, 0u64, 0u64, 0u64,
+    ]
+    let st = gd_lo32(gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipDrawImageRectRect", draw_a, 0x0Cu32, 0u64, 0u64, dx, dy) ?? GD_GP_NOT_IMPL.to_u64())
+    if have_c {
+        let rca: [u64; 2] = [graphics, old_c.to_u64()]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetCompositingMode", rca)
+    }
+    if have_i {
+        let ria: [u64; 2] = [graphics, old_i.to_u64()]
+        let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetInterpolationMode", ria)
+    }
+    if old_hm != 0u64 {
+        if have_m {
+            let rwa: [u64; 2] = [graphics, old_hm]
+            let _ = gd_call_dll_other(self_slot, GD_GP_DLL, "GdipSetWorldTransform", rwa)
+        }
+        let _ = gd_gdip_delete_matrix(self_slot, old_hm)
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// EMF / EMF+ record splitter for sibling metafile playback & enumeration
+// ---------------------------------------------------------------------------
+
+priv fn gd_gdip_emf_split_records(bytes: [u8]) -> Result<Vec<win32_gdiplus_b.HostMetaRecord>, u32> {
+    let out: Vec<win32_gdiplus_b.HostMetaRecord> = []
+    let pos: u64 = 0u64
+    let n = bytes.len()
+    while pos + 8u64 <= n {
+        let rty = std.bytes.load_u32_le(bytes, pos)
+        let rsz = std.bytes.load_u32_le(bytes, pos + 4u64).to_u64()
+        if rsz < 8u64 || (rsz & 3u64) != 0u64 || pos + rsz > n { return .Err(1u32) }
+        let is_plus = rty == 70u32 && rsz >= 16u64
+            && std.bytes.load_u32_le(bytes, pos + 12u64) == 0x2B46_4D45u32
+        if is_plus {
+            let cnt = std.bytes.load_u32_le(bytes, pos + 8u64).to_u64()
+            if cnt < 4u64 || 12u64 + cnt > rsz { return .Err(1u32) }
+            let end = pos + 12u64 + cnt
+            let p = pos + 16u64
+            while p + 12u64 <= end {
+                let ty = std.bytes.load_u16_le(bytes, p).to_u32()
+                let fl = std.bytes.load_u16_le(bytes, p + 2u64).to_u32()
+                let sz = std.bytes.load_u32_le(bytes, p + 4u64).to_u64()
+                let dsz = std.bytes.load_u32_le(bytes, p + 8u64).to_u64()
+                if sz < 12u64 || (sz & 3u64) != 0u64 || dsz > sz - 12u64 || p + sz > end { return .Err(1u32) }
+                let pay = Vec.zeroed_u8(dsz)
+                for i in 0u64..dsz { pay[i] = bytes[p + 12u64 + i] }
+                out.push(win32_gdiplus_b.HostMetaRecord { rec_type: ty, flags: fl, data: move pay })
+                p += sz
+            }
+        } else {
+            let dsz = rsz - 8u64
+            let pay = Vec.zeroed_u8(dsz)
+            for i in 0u64..dsz { pay[i] = bytes[pos + 8u64 + i] }
+            out.push(win32_gdiplus_b.HostMetaRecord { rec_type: rty, flags: 0u32, data: move pay })
+        }
+        pos += rsz
+        if rty == 14u32 { break }
+    }
+    .Ok(move out)
+}
+
+priv fn gd_gdip_mf_info_from_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> Option<win32_gdiplus_b.HostImageInfo> needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+            .Claimed { lease, value } => {
+                let res: Option<win32_gdiplus_b.HostImageInfo> = if !value.is_empty() {
+                    if value[0u64].metafiles.get_view(handle) is .Some(mf) {
+                        if mf.detached {
+                            .None
+                        } else {
+                            let xr = std.f32.from_bits(mf.header.dpi_x_bits)
+                            let yr = std.f32.from_bits(mf.header.dpi_y_bits)
+                            .Some(win32_gdiplus_b.HostImageInfo {
+                                kind: 2u32
+                                width: if mf.header.bounds.width > 0i32 { mf.header.bounds.width.cast_unsigned() } else { 0u32 }
+                                height: if mf.header.bounds.height > 0i32 { mf.header.bounds.height.cast_unsigned() } else { 0u32 }
+                                format: GD_PF_ARGB32
+                                xres: if xr > 0.0f32 { xr } else { 96.0f32 }
+                                yres: if yr > 0.0f32 { yr } else { 96.0f32 }
+                                logical_dpi_x: if mf.logical_dpi[0] > 0i32 { mf.logical_dpi[0].cast_unsigned() } else { 0u32 }
+                                logical_dpi_y: if mf.logical_dpi[1] > 0i32 { mf.logical_dpi[1].cast_unsigned() } else { 0u32 }
+                                locked: mf.busy
+                                recording: mf.recording
+                                bounds: win32_gdiplus_b.GpRectF {
+                                    x: mf.bounds.x, y: mf.bounds.y, width: mf.bounds.width, height: mf.bounds.height,
+                                }
+                            })
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+}

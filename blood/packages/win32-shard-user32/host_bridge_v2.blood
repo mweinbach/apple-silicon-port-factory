@@ -17,6 +17,7 @@ priv const WB_SHK_U32_CORE_WIN: u64 = 0x5755_0005u64
 priv const WB_SHK_U32_OUTER_DC: u64 = 0x5755_0006u64
 priv const WB_SHK_U32_SHELL_CLIP: u64 = 0x5755_0007u64
 priv const WB_SHK_U32_ACCENT: u64 = 0x5755_0008u64
+priv const WB_SHK_U32_NC_DPI: u64 = 0x4750_1001u64
 
 // ---------------------------------------------------------------------------
 // Shared-handle, buffer-RPC & `0x1704` helpers
@@ -174,6 +175,7 @@ priv fn wb_v2_children_of(parent: u64) -> Vec<u64> needs { port_guest_mem.GuestM
         cur = next
         guard += 1u64
     }
+    wb_uga_append_children(parent, mut out, false)
     move out
 }
 
@@ -717,6 +719,37 @@ priv fn wb_v2_process_dpi_context(sh: std.sync.Shared<port_wave_abi.ShardPkgTabl
             .Invalid | .Reentrant | .Contended => .None
         }
     }
+}
+
+priv fn wb_v2_on_interactive_station(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let from_b: Option<bool> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let res: Option<bool> = if !value.is_empty() {
+                    .Some(win32_user32_b.station_on_interactive_station(value[0u64]))
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+    if from_b is .Some(v) { return v }
+    wb_is_interactive_station(sh)
+}
+
+priv fn wb_v2_window_dpi_context(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let ctx = wb_lo32(wb_call1(sh, "user32.dll", "GetWindowDpiAwarenessContext", hwnd) ?? 0u64)
+    win32_rt_base.tls_set_last_error(saved)
+    ctx
 }
 
 priv fn wb_v2_theme_hooks_active(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs { port_guest_mem.GuestMemSys } {

@@ -650,6 +650,26 @@ priv fn gd_stream_read_all(
     if stream_va <= 0xFFFFu64 { return .None }
     let .Some(sc) = gd_scratch_alloc(16u64 + 65536u64) else { return .None }
     defer gd_scratch_free(sc)
+    // Save current cursor, rewind to start of stream, and restore on exit so
+    // callers like `GdipGetMetafileHeaderFromStream` followed by
+    // `GdipCreateMetafileFromStream` see the full stream payload.
+    let saved_pos: Option<u64> = {
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr + 8u64, 0u64)
+        let q: [u64; 3] = [0u64, 1u64, sc.addr + 8u64] // STREAM_SEEK_CUR
+        if gd_com_call_slot(stream_va, 5u64, q) is .Some(hr_q) && gd_lo_i32(hr_q) >= 0i32 {
+            let r: [u64; 3] = [0u64, 0u64, 0u64] // STREAM_SEEK_SET = 0
+            let _ = gd_com_call_slot(stream_va, 5u64, r)
+            .Some(port_guest_mem.GuestMemSys.rd_u64(sc.addr + 8u64))
+        } else {
+            .None
+        }
+    }
+    defer {
+        if saved_pos is .Some(pos) {
+            let r: [u64; 3] = [pos, 0u64, 0u64] // STREAM_SEEK_SET
+            let _ = gd_com_call_slot(stream_va, 5u64, r)
+        }
+    }
     let out: Vec<u8> = []
     loop {
         port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
