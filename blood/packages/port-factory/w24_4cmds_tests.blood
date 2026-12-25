@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and parity tests covering the 4 newly ported `port-factory` CLI commands:
+/// `scaffold-op`, `scaffold-dll`, `aot`, and `aot-crate`, plus the `91/0/0`
+/// `status` registry counts.
+namespace port_factory
+
+/// Build a synthetic PE32+ DLL containing `.text` and `.rdata` with an export
+/// table carrying named exports (mapping each name to `rva`) plus an optional
+/// ordinal-only export at `ord_only_rva`.
+priv fn w24_make_pe_with_exports(
+    dll_name: str,
+    text_code: [u8],
+    named_exports: [(str, u32)],
+    ord_only_rva: Option<u32>,
+) -> Vec<u8> fails { port_bytes.BytesError } {
+    let text_rva: u32 = 0x1000u32
+    let rdata_rva: u32 = 0x2000u32
+    let text_off: u64 = 0x200u64
+    let rdata_off: u64 = 0x400u64
+
+    let rdata = std.bytes.Bytes.new()
+    let exp_dir_size: u32 = 40u32
+    rdata.resize(exp_dir_size.to_u64(), 0u8)
+
+    let total_fns = named_exports.len() + (if ord_only_rva.is_some() { 1u64 } else { 0u64 })
+    let eat_off = rdata.len()
+    let eat_rva = rdata_rva + eat_off.to_u32()
+    rdata.resize(rdata.len() + total_fns * 4u64, 0u8)
+
+    let enpt_off = rdata.len()
+    let enpt_rva = rdata_rva + enpt_off.to_u32()
+    rdata.resize(rdata.len() + named_exports.len() * 4u64, 0u8)
+
+    let eot_off = rdata.len()
+    let eot_rva = rdata_rva + eot_off.to_u32()
+    rdata.resize(rdata.len() + named_exports.len() * 2u64, 0u8)
+
+    let dll_name_rva = rdata_rva + rdata.len().to_u32()
+    rdata.push_str(dll_name)
+    rdata.push_byte(0u8)
+
+    for i in 0u64..named_exports.len() {
+        let nrva = rdata_rva + rdata.len().to_u32()
+        rdata.push_str(named_exports[i].0)
+        rdata.push_byte(0u8)
+        rdata.put_u32_le(eat_off + i * 4u64, named_exports[i].1)
+        rdata.put_u32_le(enpt_off + i * 4u64, nrva)
+        rdata.put_u16_le(eot_off + i * 2u64, i.to_u16())
+    }
+    if ord_only_rva is .Some(orva) {
+        rdata.put_u32_le(eat_off + named_exports.len() * 4u64, orva)
+    }
+
+    // IMAGE_EXPORT_DIRECTORY (base ordinal = 1).
+    rdata.put_u32_le(12u64, dll_name_rva)
+    rdata.put_u32_le(16u64, 1u32)
+    rdata.put_u32_le(20u64, total_fns.to_u32())
+    rdata.put_u32_le(24u64, named_exports.len().to_u32())
+    rdata.put_u32_le(28u64, eat_rva)
+    rdata.put_u32_le(32u64, enpt_rva)
+    rdata.put_u32_le(36u64, eot_rva)
+
+    let exp_total_size = rdata.len().to_u32()
+    let raw_vec = make_test_pe_with_sections(text_code, rdata.view_of())?
+    let buf = std.bytes.Bytes.with_capacity(raw_vec.len())
+    buf.push_bytes(raw_vec.view_of())
+    let img = buf.slice_mut(0u64, raw_vec.len())
+    // Mark as DLL and set DataDirectory[0] = Export Table at rdata_rva.
+    port_bytes.write_u16_le(mut img, 0x80u64 + 22u64, 0x2022u16)?
+    port_bytes.write_u32_le(mut img, 0x98u64 + 112u64, rdata_rva)?
+    port_bytes.write_u32_le(mut img, 0x98u64 + 116u64, exp_total_size)?
+    // Unused locals keep layout explicit.
+    let _ = text_rva
+    let _ = text_off
+    let _ = rdata_off
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Build a PE32+ with `text_code` at `.text` (RVA 0x1000) and a single import
+/// from `dll!sym` plus an IAT slot at a known RVA, returning `(pe_bytes, iat_rva)`.
+priv fn w24_make_pe_with_import_and_code(
+    dll: str,
+    sym: str,
+    text_code: [u8],
+) -> (Vec<u8>, u32) fails { port_bytes.BytesError } {
+    let base_pe = make_test_pe([(dll.clone(), [sym.clone()])])?
+    let pe = try pe_image.Pe.parse(base_pe.view_of())
+    let iat_rva: u32 = match move pe {
+        .Ok(parsed) => match (try parsed.imports()) {
+            .Ok(imps) if !imps.is_empty() && !imps[0u64].entries.is_empty() => imps[0u64].entries[0u64].iat_rva
+            _ => 0u32
+        }
+        .Err(_) => 0u32
+    }
+    let buf = std.bytes.Bytes.with_capacity(base_pe.len())
+    buf.push_bytes(base_pe.view_of())
+    let img = buf.slice_mut(0u64, base_pe.len())
+    // .text is at file offset 0x200 with VirtualSize at section header + 8.
+    let s0 = 0x80u64 + 24u64 + 240u64
+    port_bytes.write_u32_le(mut img, s0 + 8u64, text_code.len().to_u32())?
+    port_bytes.write_bytes(mut img, 0x200u64, text_code)?
+    (std.bytes.Bytes.into_vec(move buf), iat_rva)
+}
+
+priv fn w24_run_ok(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn w24_seed_repo_with_misc(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_minimal_repo(root)?
+    write_txt("$root/crates/win32-rt/src/misc/mod.rs", "pub mod alpha;\npub mod beta;\n\n// trailing comment\n")?
+    let db_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tcrates/win32-rt/src/kernel32/file.rs\n"
+    write_txt("$root/db/win32_apis.tsv", db_tsv)?
+}
+
+test "w24 status reports 91 ported 0 partial 0 unimplemented and help lists all 4" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        let st = run_args(["status"])
+        assert st.exit_code == 0
+        assert st.stdout.contains("91 ported, 0 partial, 0 unimplemented")
+        let help = format_help(.None)
+        assert help.contains("  aot ")
+        assert help.contains("  aot-crate ")
+        assert help.contains("  scaffold-op ")
+        assert help.contains("  scaffold-dll ")
+    }
+}
+
+test "w24 scaffold-op template parity, categories, --from-pe, json, and error cases" {
+    // Exact Rust template shape from crates/port-factory/src/scaffold.rs.
+    let s = generate_op_scaffold("vgf2p8affineqb", "SIMD_FP_PACKED", "eor + tbl")
+    assert s.contains("Scaffold for x86-64 -> ARM64 Operation: `vgf2p8affineqb` (`Mnemonic::Vgf2p8affineqb`)")
+    assert s.contains("crates/port-factory/src/ops_db/catalog_simd.rs (SIMD_OPS_CATALOG)")
+    assert s.contains("id: \"SIMD_FP_PACKED_VGF2P8AFFINEQB\",")
+    assert s.contains("fast_kind_id: 125,")
+    assert s.contains("category: OpCategory::SimdFpPacked,")
+    assert s.contains("arm64_pattern: \"eor + tbl\",")
+    assert s.contains("verified_vectors: 100,")
+    assert s.contains("Mnemonic::Vgf2p8affineqb => {")
+    assert s.contains("/* TODO: eor + tbl */")
+    assert s.contains("./tools/opsdb.sh doctor")
+
+    // Underscore -> PascalCase and category mappings.
+    assert generate_op_scaffold("my_custom_op", "BIT", "rbit").contains("Mnemonic::MyCustomOp =>")
+    assert generate_op_scaffold("x", "BIT_MANIP", "p").contains("OpCategory::GpBit")
+    assert generate_op_scaffold("x", "SIMD_FP_SCALAR", "p").contains("OpCategory::SimdFpScalar")
+    assert generate_op_scaffold("x", "CONTROL_FLOW", "p").contains("OpCategory::GpStackCf")
+    assert generate_op_scaffold("x", "ATOMIC", "p").contains("OpCategory::GpAtomic")
+    assert generate_op_scaffold("x", "DATA", "p").contains("OpCategory::GpMove")
+    assert generate_op_scaffold("x", "UNKNOWN_CAT", "p").contains("OpCategory::GpAlu")
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        let jout = run_args(["scaffold-op", "my_op", "--category", "SIMD", "--arm64", "fadd", "--json"])
+        std.r#test.assert_msg(jout.exit_code == 0, "scaffold-op json failed: ${jout.stderr}\n${jout.stdout}")
+        let jenv = factory_json.parse_envelope(jout.stdout)?
+        assert jenv.data.get("mnemonic") is .Some(v) && v.as_str() == .Some("my_op")
+        assert jenv.data.get("pascal_name") is .Some(v) && v.as_str() == .Some("MyOp")
+        assert jenv.data.get("category_enum") is .Some(v) && v.as_str() == .Some("SimdFpPacked")
+
+        // --from-pe on a fully covered PE (mov eax, 42; ret).
+        let pe_ok = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
+        write_bin("/pe/covered.exe", move pe_ok)?
+        let cov = run_args(["scaffold-op", "--from-pe", "/pe/covered.exe"])
+        std.r#test.assert_msg(cov.exit_code == 0, "scaffold-op --from-pe failed: ${cov.stderr}")
+        assert cov.stdout == "100.00% of instructions in /pe/covered.exe are already covered!\n"
+
+        // --from-pe on a PE containing unmapped instructions (2x swapgs, 1x rdpkru, 1x ret).
+        let pe_miss = make_test_pe_with_sections(b"\x0F\x01\xF8\x0F\x01\xF8\x0F\x01\xEE\xC3", b"")?
+        write_bin("/pe/missing_ops.exe", move pe_miss)?
+        let miss = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--category", "SYSTEM"])
+        std.r#test.assert_msg(miss.exit_code == 0, "scaffold-op --from-pe missing ops failed: ${miss.stderr}")
+        assert miss.stdout.contains("=== Untranslated / Non-JIT Ops in /pe/missing_ops.exe (2 mnemonics) ===")
+        assert miss.stdout.contains("swapgs") && miss.stdout.contains("count=2")
+        assert miss.stdout.contains("rdpkru") && miss.stdout.contains("count=1")
+        assert miss.stdout.contains("Mnemonic::Swapgs =>")
+        assert miss.stdout.contains("Mnemonic::Rdpkru =>")
+        let miss_j = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--json"])
+        assert miss_j.exit_code == 0
+        let mj_env = factory_json.parse_envelope(miss_j.stdout)?
+        assert mj_env.data.get("missing_count") is .Some(v) && v.as_u64() == .Some(2u64)
+
+        // --from-pe JSON on missing file fails with USAGE_ERROR.
+        assert run_args(["scaffold-op", "--from-pe", "/pe/missing.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-op", "--bogus"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-op", "a", "b"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "w24 scaffold-dll preview, exports, imports, --write idempotency, and safety" {
+    assert dll_stem_ident("foo-bar.dll") == "foo_bar"
+    assert dll_stem_ident("3dfx.dll") == "_3dfx"
+    assert dll_stem_ident("ZLIB1.DLL") == "zlib1"
+    assert sc_fmt_rust_debug_str("a\"b\\c\n\t\x01") == "\"a\\\"b\\\\c\\n\\t\\u{1}\""
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        w24_seed_repo_with_misc("/ws")?
+
+        // No PEs -> default Initialize / Shutdown preview.
+        let prev = run_args(["scaffold-dll", "my-cool.dll", "--repo", "/ws"])
+        std.r#test.assert_msg(prev.exit_code == 0, "scaffold-dll preview failed: ${prev.stderr}")
+        assert prev.stdout.contains("// === Preview: crates/win32-rt/src/misc/my_cool.rs (2 exports) ===")
+        assert prev.stdout.contains("pub static ORDINALS: &[(u16, &str)] = &[];")
+        assert prev.stdout.contains("pub static EXTRA_EXPORTS: &[crate::Export] = &[];")
+        assert prev.stdout.contains("pub unsafe extern \"win64\" fn my_cool_Initialize(")
+        assert prev.stdout.contains("pub unsafe extern \"win64\" fn my_cool_Shutdown(")
+        assert !std.sys.Fs.exists("/ws/crates/win32-rt/src/misc/my_cool.rs")?
+
+        // DLL PE with C export, mangled C++ export, and ordinal-only export (lexicographically sorted names).
+        let dll_pe = w24_make_pe_with_exports(
+            "sample_lib.dll",
+            b"\xC3",
+            [("?Foo@@YAHXZ", 0x1000u32), ("SampleInit", 0x1000u32)],
+            .Some(0x1000u32),
+        )?
+        write_bin("/bin/sample_lib.dll", move dll_pe)?
+
+        // Consumer PE importing an unresolved symbol + a resolved kernel32 symbol.
+        let app_pe = make_test_pe([
+            ("sample_lib.dll", ["SampleExtra"]),
+            ("kernel32.dll", ["CreateFileW"]),
+        ])?
+        write_bin("/bin/app.exe", move app_pe)?
+
+        let jout = run_args(["scaffold-dll", "sample_lib.dll", "/bin/sample_lib.dll", "/bin/app.exe", "--repo", "/ws", "--json"])
+        std.r#test.assert_msg(jout.exit_code == 0, "scaffold-dll json failed: ${jout.stderr}")
+        let jenv = factory_json.parse_envelope(jout.stdout)?
+        assert jenv.data.get("export_count") is .Some(v) && v.as_u64() == .Some(4u64)
+        assert jout.stdout.contains("SampleInit")
+        assert jout.stdout.contains("SampleExtra")
+        assert jout.stdout.contains("sample_lib_ord_3")
+        assert jout.stdout.contains("?Foo@@YAHXZ")
+
+        // --write creates misc/sample_lib.rs and registers `pub mod sample_lib;` once.
+        let w1 = run_args(["scaffold-dll", "sample_lib.dll", "/bin/sample_lib.dll", "--repo", "/ws", "--write"])
+        std.r#test.assert_msg(w1.exit_code == 0, "scaffold-dll --write failed: ${w1.stderr}")
+        assert w1.stdout.contains("wrote 3 exports for sample_lib.dll -> /ws/crates/win32-rt/src/misc/sample_lib.rs")
+        let gen = std.sys.Fs.read_text("/ws/crates/win32-rt/src/misc/sample_lib.rs")?
+        assert gen.contains("mangled_stub_zero")
+        assert gen.contains("(1, \"?Foo@@YAHXZ\"),")
+        assert gen.contains("(2, \"SampleInit\"),")
+        assert gen.contains("(3, \"sample_lib_ord_3\"),")
+        assert gen.contains("pub unsafe extern \"win64\" fn SampleInit(")
+        let mod1 = std.sys.Fs.read_text("/ws/crates/win32-rt/src/misc/mod.rs")?
+        assert mod1 == "pub mod alpha;\npub mod beta;\npub mod sample_lib;\n\n// trailing comment\n"
+
+        // Second --write is idempotent on mod.rs.
+        let w2 = run_args(["scaffold-dll", "sample_lib.dll", "/bin/sample_lib.dll", "--repo", "/ws", "--write"])
+        assert w2.exit_code == 0
+        assert std.sys.Fs.read_text("/ws/crates/win32-rt/src/misc/mod.rs")? == mod1
+
+        // Consumer-only scan for kernel32 skips CreateFileW (already in workspace src).
+        let k32 = run_args(["scaffold-dll", "kernel32.dll", "/bin/app.exe", "--repo", "/ws", "--json"])
+        assert k32.exit_code == 0 && !k32.stdout.contains("\"CreateFileW\"")
+
+        // Traversal / path-separator / empty stem rejected.
+        assert run_args(["scaffold-dll", "../evil.dll", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-dll", "a/b.dll", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-dll", ".dll", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-dll", "ok.dll", "--nope", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "w24 aot classify_iat_abi, lowering, IAT thunk, fallback honesty, and CLI flags" {
+    assert classify_iat_abi("kernel32.dll", "ReadFileEx") == .IntArgs(5u8)
+    assert classify_iat_abi("kernel32.dll", "CreateFileW") == .IntArgs(7u8)
+    assert classify_iat_abi("comctl32.dll", "#410") == .IntArgs(4u8)
+    assert classify_iat_abi("ucrtbase.dll", "printf") == .Fallback
+    assert classify_iat_abi("custom.dll", "UnknownExport") == .Fallback
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        w24_seed_repo_with_misc("/ws")?
+        // Code: add eax, ecx (01 C8); addss xmm0, xmm1 (F3 0F 58 C1 -> unimpl fallback); ret (C3).
+        let (pe_bytes, iat_rva) = w24_make_pe_with_import_and_code("kernel32.dll", "CreateFileW", b"\x01\xC8\xF3\x0F\x58\xC1\xC3")?
+        assert iat_rva != 0u32
+        write_bin("/in/demo.exe", move pe_bytes)?
+
+        let out = run_args(["aot", "/in/demo.exe", "--repo", "/ws", "--out", "/out/demo.rs", "--no-win64-attr", "--json"])
+        std.r#test.assert_msg(out.exit_code == 0, "aot failed: ${out.stderr}\n${out.stdout}")
+        let env = factory_json.parse_envelope(out.stdout)?
+        assert env.data.get("functions") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("imports") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("bound_imports") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("total_instructions") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert env.data.get("lowered_instructions") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert env.data.get("fallback_instructions") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("fully_lowered_functions") is .Some(v) && v.as_u64() == .Some(0u64)
+
+        let rs = std.sys.Fs.read_text("/out/demo.rs")?
+        assert rs.contains("// AUTO-GENERATED by `port-factory aot` from `demo.exe`.")
+        assert !rs.contains("win64_abi::win64_abi")
+        assert rs.contains("pub extern \"C\" fn fn_rva_00001000")
+        assert rs.contains("// [AOT_UNIMPLEMENTED] mnemonic=Addss")
+        assert rs.contains("fully_lowered: false")
+        assert rs.contains("mod aot_tsc {")
+        assert rs.contains("symbol: \"CreateFileW\"")
+
+        // Plain-text report with --max-fns 0 (unlimited) and default win64 attribute.
+        let txt = run_args(["aot", "/in/demo.exe", "--repo", "/ws", "--max-fns", "0"])
+        assert txt.exit_code == 0
+        assert txt.stdout.contains("=== Static AOT Compilation Report: demo.exe ===")
+        assert txt.stdout.contains("Preferred ImageBase   : 0x0000000140000000")
+        assert txt.stdout.contains("2/3 instructions lowered (66.67%), 1 fallback")
+
+        // Error cases: missing file, invalid PE, unknown flag, bad --max-fns.
+        assert run_args(["aot", "/in/nope.exe", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        write_bin("/in/bad.exe", b"NOT_A_PE")?
+        assert run_args(["aot", "/in/bad.exe", "--repo", "/ws"]).exit_code == factory_json.exit_codes.RUNTIME_ERROR
+        assert run_args(["aot", "/in/demo.exe", "--max-fns", "abc", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot", "/in/demo.exe", "--unknown", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // IAT thunk (`ff 25 disp32`) targeting CloseHandle (IntArgs(1) -> exact thunk) and --max-fns.
+        let (probe_pe, ch_iat) = w24_make_pe_with_import_and_code("kernel32.dll", "CloseHandle", b"\xC3")?
+        let _ = probe_pe
+        let disp_i32 = (ch_iat.to_i64() - 0x1006i64).to_u32()
+        let thunk_buf = std.bytes.Bytes.with_capacity(6u64)
+        thunk_buf.push_byte(0xFFu8)
+        thunk_buf.push_byte(0x25u8)
+        thunk_buf.push_u32_le(disp_i32)
+        let (thunk_pe, _) = w24_make_pe_with_import_and_code("kernel32.dll", "CloseHandle", thunk_buf.view_of())?
+        write_bin("/in/thunk.exe", move thunk_pe)?
+        let tk = run_args(["aot", "/in/thunk.exe", "--repo", "/ws", "--out", "/out/thunk.rs", "--json"])
+        std.r#test.assert_msg(tk.exit_code == 0, "aot thunk failed: ${tk.stderr}")
+        let tk_env = factory_json.parse_envelope(tk.stdout)?
+        assert tk_env.data.get("iat_thunks") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert tk_env.data.get("fallback_instructions") is .Some(v) && v.as_u64() == .Some(0u64)
+        let tk_rs = std.sys.Fs.read_text("/out/thunk.rs")?
+        assert tk_rs.contains("IAT Thunk 0x00001000 -> kernel32.dll!CloseHandle")
+        assert tk_rs.contains("win64_abi::win64_abi")
+        assert tk_rs.contains("fully_lowered: true")
+
+        // --max-fns caps exported functions in multi-export DLL.
+        let multi = w24_make_pe_with_exports("m.dll", b"\xC3\xC3\xC3", [("f1", 0x1000u32), ("f2", 0x1001u32), ("f3", 0x1002u32)], .None)?
+        write_bin("/in/m.dll", move multi)?
+        let cap1 = run_args(["aot", "/in/m.dll", "--repo", "/ws", "--max-fns", "1", "--json"])
+        assert cap1.exit_code == 0
+        let c1_env = factory_json.parse_envelope(cap1.stdout)?
+        assert c1_env.data.get("functions") is .Some(v) && v.as_u64() == .Some(1u64)
+    }
+}
+
+test "w24 aot and aot-crate real temp-dir compilation with rustc and symlink safety" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("b24-pf4-")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let ws = std.path.join(root, "ws")
+        w24_seed_repo_with_misc(ws)?
+
+        // Export `add_two(rcx, rdx) -> rcx + rdx` (48 8D 04 11 C3: lea rax, [rcx+rdx]; ret)
+        // and `const_42() -> 42` (B8 2A 00 00 00 C3).
+        let code: [u8] = b"\x48\x8D\x04\x11\xC3\xB8\x2A\x00\x00\x00\xC3"
+        let dll = w24_make_pe_with_exports(
+            "math_tiny.dll",
+            code,
+            [("add_two", 0x1000u32), ("const_42", 0x1005u32)],
+            .None,
+        )?
+        let pe_path = std.path.join(root, "math_tiny.dll")
+        write_bin(pe_path, move dll)?
+
+        // 1. aot-crate with custom --name.
+        let crate_dir = std.path.join(root, "my_crate")
+        let ac = run_args(["aot-crate", pe_path.clone(), "--out", crate_dir.clone(), "--name", "aot_math_tiny", "--repo", ws.clone()])
+        std.r#test.assert_msg(ac.exit_code == 0, "aot-crate failed: ${ac.stderr}\n${ac.stdout}")
+        assert ac.stdout.contains("=== Generated Embeddable AOT Rust Crate: aot-math-tiny ===")
+        assert ac.stdout.contains("Compiled Functions    : 2 (2 exported)")
+        assert ac.stdout.contains("`aot_math_tiny::init_embedded_module();`")
+
+        let toml = std.sys.Fs.read_text(std.path.join(crate_dir, "Cargo.toml"))?
+        assert toml.contains("name = \"aot-math-tiny\"")
+        assert toml.contains("name = \"aot_math_tiny\"")
+        assert toml.contains("path = \"src/lib.rs\"")
+
+        let sec_bin = std.sys.Fs.read(std.path.join(crate_dir, "src/sections.bin"))?
+        assert sec_bin.len() == 0x3000u64
+        assert sec_bin[0x1000u64] == 0x48u8 && sec_bin[0x1005u64] == 0xB8u8 && sec_bin[0x1006u64] == 0x2Au8
+
+        let lib_rs = std.sys.Fs.read_text(std.path.join(crate_dir, "src/lib.rs"))?
+        assert lib_rs.contains("pub extern \"C\" fn add_two(")
+        assert lib_rs.contains("pub extern \"C\" fn const_42(")
+        assert lib_rs.contains("pub fn init_embedded_module() -> u64")
+        assert lib_rs.contains("pub unsafe fn bind_iat_slot(")
+
+        // Default --name and --json mode for aot-crate.
+        let def_dir = std.path.join(root, "def_crate")
+        let ac_j = run_args(["aot-crate", pe_path.clone(), "--out", def_dir.clone(), "--repo", ws.clone(), "--json"])
+        std.r#test.assert_msg(ac_j.exit_code == 0, "aot-crate json failed: ${ac_j.stderr}")
+        let ac_env = factory_json.parse_envelope(ac_j.stdout)?
+        assert ac_env.data.get("crate_name") is .Some(v) && v.as_str() == .Some("aot-math-tiny")
+        assert ac_env.data.get("lib_name") is .Some(v) && v.as_str() == .Some("aot_math_tiny")
+        assert ac_env.data.get("fallback_instructions") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert std.sys.Fs.exists(std.path.join(def_dir, "Cargo.toml"))?
+
+        // Compile generated crate with rustc and run a tiny driver when rustc is installed.
+        let ver_cmd = std.sys.command("rustc")
+        std.sys.arg(mut ver_cmd, "--version")
+        if w24_run_ok(ver_cmd) {
+            let rlib = std.path.join(root, "libaot_math_tiny.rlib")
+            let cmd_rc = std.sys.command("rustc")
+            std.sys.arg(mut cmd_rc, "--edition=2021")
+            std.sys.arg(mut cmd_rc, "--crate-type=lib")
+            std.sys.arg(mut cmd_rc, "--crate-name=aot_math_tiny")
+            std.sys.arg(mut cmd_rc, std.path.join(crate_dir, "src/lib.rs"))
+            std.sys.arg(mut cmd_rc, "-o")
+            std.sys.arg(mut cmd_rc, rlib)
+            std.r#test.assert_msg(w24_run_ok(cmd_rc), "generated aot-crate rustc compile failed")
+            let drv_rs = std.path.join(root, "driver.rs")
+            let drv_bin = std.path.join(root, "driver")
+            write_txt(drv_rs, "fn main() { aot_math_tiny::init_embedded_module(); assert_eq!(aot_math_tiny::add_two(19, 23, 0, 0), 42); assert_eq!(aot_math_tiny::const_42(0, 0, 0, 0), 42); }\n")?
+            let cmd_drv = std.sys.command("rustc")
+            std.sys.arg(mut cmd_drv, "--edition=2021")
+            std.sys.arg(mut cmd_drv, drv_rs)
+            std.sys.arg(mut cmd_drv, "--extern")
+            std.sys.arg(mut cmd_drv, "aot_math_tiny=$rlib")
+            std.sys.arg(mut cmd_drv, "-o")
+            std.sys.arg(mut cmd_drv, drv_bin)
+            std.r#test.assert_msg(w24_run_ok(cmd_drv), "driver rustc compile failed")
+            std.r#test.assert_msg(w24_run_ok(std.sys.command(drv_bin)), "AOT-compiled driver execution failed")
+        }
+
+        // 2. aot-crate validation errors: invalid --name, missing --out, symlink --out.
+        assert run_args(["aot-crate", pe_path.clone(), "--out", std.path.join(root, "c2"), "--name", "../bad", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-crate", pe_path.clone(), "--out", std.path.join(root, "c3"), "--name", "-bad", "--repo", ws.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["aot-crate", pe_path.clone(), "--repo", ws.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        let sym_out = std.path.join(root, "sym_out")
+        let ln_cmd = std.sys.command("ln")
+        std.sys.arg(mut ln_cmd, "-s")
+        std.sys.arg(mut ln_cmd, crate_dir)
+        std.sys.arg(mut ln_cmd, sym_out)
+        if w24_run_ok(ln_cmd) {
+            assert run_args(["aot-crate", pe_path.clone(), "--out", sym_out.clone(), "--repo", ws.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+            assert run_args(["aot", pe_path, "--out", sym_out, "--repo", ws.clone()]).exit_code == factory_json.exit_codes.USAGE_ERROR
+            // scaffold-dll --write refuses symlink target in misc/.
+            let sym_dll = std.path.join(ws, "crates/win32-rt/src/misc/evil_sym.rs")
+            let ln2 = std.sys.command("ln")
+            std.sys.arg(mut ln2, "-s")
+            std.sys.arg(mut ln2, std.path.join(root, "outside.rs"))
+            std.sys.arg(mut ln2, sym_dll)
+            if w24_run_ok(ln2) {
+                assert run_args(["scaffold-dll", "evil_sym.dll", "--write", "--repo", ws]).exit_code == factory_json.exit_codes.USAGE_ERROR
+            }
+        }
+    }
+}

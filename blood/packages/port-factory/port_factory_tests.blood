@@ -176,10 +176,17 @@ test "cli parser rejects unknown flags missing values and invalid combinations" 
 
 test "cli rejects unimplemented subcommands with non-zero exit and specific reason" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, std.sys.Net.Live } {
+        // All 91 canonical subcommands are now ported natively (0 unimplemented).
+        assert UNIMPLEMENTED_COMMANDS.len() == 0
+        assert PARTIAL_MODE_COMMANDS.len() == 0
         let cmds: [str; 4] = [
             "aot", "aot-crate", "scaffold-op", "scaffold-dll",
         ]
         for c in cmds {
+            assert unimplemented_reason(c).is_none()
+            let out_help = run_args([c.clone(), "--help"])
+            assert out_help.exit_code == 0
+            assert out_help.stdout.contains("usage: port-factory $c")
             let out = run_args([c.clone(), "--json"])
             assert out.exit_code == factory_json.exit_codes.USAGE_ERROR
             assert out.stderr.is_empty()
@@ -188,16 +195,8 @@ test "cli rejects unimplemented subcommands with non-zero exit and specific reas
             assert env.command == c
             assert !env.ok
             assert env.exit_code == factory_json.exit_codes.USAGE_ERROR
-            assert env.error is .Some(msg) && msg.contains("not implemented")
+            assert env.error is .Some(msg) && !msg.contains("not implemented") && msg.contains("usage:")
         }
-        // Unimplemented command with --help and flags must still exit non-zero.
-        let out_help = run_args(["aot", "--help"])
-        assert out_help.exit_code == factory_json.exit_codes.USAGE_ERROR
-        assert out_help.stderr.contains("not implemented")
-
-        // Specific backend reasons are surfaced.
-        let out_aot = run_args(["aot"])
-        assert out_aot.exit_code == factory_json.exit_codes.USAGE_ERROR && out_aot.stderr.contains("Rust")
 
         // Wired commands reject missing prerequisites/args honestly (and list-owned uses local-cache).
         assert run_args(["cubin-audit"]).exit_code == factory_json.exit_codes.USAGE_ERROR
@@ -968,14 +967,17 @@ test "command registry status and help stay aligned with ported and unimplemente
         let env = factory_json.parse_envelope(st.stdout)?
         assert env.data.get("subsystems") is .Some(subs)
             && subs.get("ported_count") is .Some(pc) && pc.as_u64() == .Some(PORTED_COMMANDS.len())
+            && subs.get("partial_count") is .Some(prc) && prc.as_u64() == .Some(PARTIAL_MODE_COMMANDS.len())
             && subs.get("unimplemented_count") is .Some(uc) && uc.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
             && subs.get("ported") is .Some(pa) && pa.as_array() is .Some(pitems) && pitems.len() == PORTED_COMMANDS.len()
             && subs.get("unimplemented") is .Some(ua) && ua.as_array() is .Some(uitems) && uitems.len() == UNIMPLEMENTED_COMMANDS.len()
         assert env.data.get("cli") is .Some(cli)
             && cli.get("ported_commands") is .Some(cp) && cp.as_u64() == .Some(PORTED_COMMANDS.len())
+            && cli.get("partial_commands") is .Some(cpr) && cpr.as_u64() == .Some(PARTIAL_MODE_COMMANDS.len())
             && cli.get("unimplemented_commands") is .Some(cu) && cu.as_u64() == .Some(UNIMPLEMENTED_COMMANDS.len())
-        assert PORTED_COMMANDS.len() == 87
-        assert UNIMPLEMENTED_COMMANDS.len() == 4
+        assert PORTED_COMMANDS.len() == 91
+        assert PARTIAL_MODE_COMMANDS.len() == 0
+        assert UNIMPLEMENTED_COMMANDS.len() == 0
     }
 }
 

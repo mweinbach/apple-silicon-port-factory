@@ -265,6 +265,10 @@ pub fn run_parsed(parsed: ParsedCli) -> CliOutput needs { std.sys.Fs, std.sys.En
         .Bench { args } => finish_cmd("bench", opts, try cmd_bench(opts, args))
         .Launcher { args } => finish_cmd("launcher", opts, try cmd_launcher(opts, args))
         .LauncherApp { args } => finish_cmd("launcher-app", opts, try cmd_launcher_app(opts, args))
+        .Aot { args } => finish_cmd("aot", opts, try cmd_aot(opts, args))
+        .AotCrate { args } => finish_cmd("aot-crate", opts, try cmd_aot_crate(opts, args))
+        .ScaffoldOp { args } => finish_cmd("scaffold-op", opts, try cmd_scaffold_op(opts, args))
+        .ScaffoldDll { args } => finish_cmd("scaffold-dll", opts, try cmd_scaffold_dll(opts, args))
     }
 }
 
@@ -2339,11 +2343,12 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         let unimpl_list: Vec<str> = Vec.with_capacity(UNIMPLEMENTED_COMMANDS.len())
         for c in UNIMPLEMENTED_COMMANDS { unimpl_list.push(c.clone()) }
 
-        let cli_obj = factory_json.JsonObj.with_capacity(5)
+        let cli_obj = factory_json.JsonObj.with_capacity(6)
         cli_obj.str("version", CLI_VERSION)
         cli_obj.str("implementation", "blood")
         cli_obj.u64("schema_version", factory_json.SCHEMA_VERSION.to_u64())
         cli_obj.u64("ported_commands", ported_list.len())
+        cli_obj.u64("partial_commands", partial_list.len())
         cli_obj.u64("unimplemented_commands", unimpl_list.len())
 
         let ws_obj = factory_json.JsonObj.with_capacity(6)
@@ -2385,8 +2390,9 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         ios_obj.val("devices", .Array { items: [] })
         ios_obj.str("warning", "not probed automatically by status; run 'port-factory ios-devices' to query xcrun devicectl")
 
-        let subs_obj = factory_json.JsonObj.with_capacity(5)
+        let subs_obj = factory_json.JsonObj.with_capacity(6)
         subs_obj.u64("ported_count", ported_list.len())
+        subs_obj.u64("partial_count", partial_list.len())
         subs_obj.u64("unimplemented_count", unimpl_list.len())
         subs_obj.str_array("ported", ported_list)
         subs_obj.str_array("partial_modes", partial_list)
@@ -2419,7 +2425,7 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
         }
     }
     b.push_line("  Built-in counts : $ops_count ops families, $gp_count game profiles, $knob_count knobs")
-    b.push_line("  Commands        : ${PORTED_COMMANDS.len()} ported, ${UNIMPLEMENTED_COMMANDS.len()} unimplemented (exit 2)")
+    b.push_line("  Commands        : ${PORTED_COMMANDS.len()} ported, ${PARTIAL_MODE_COMMANDS.len()} partial, ${UNIMPLEMENTED_COMMANDS.len()} unimplemented (exit 2)")
     b.push_line("  Stores          : offline read-only local discovery (steam-scan / store list-installed); login/network unimplemented")
     b.push_line("  iOS devices     : not probed (run 'port-factory ios-devices')")
     CliOutput.ok_text(b.finish())

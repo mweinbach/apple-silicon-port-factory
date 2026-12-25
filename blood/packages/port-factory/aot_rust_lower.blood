@@ -1,0 +1,1296 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Register, memory effective-address, condition-code, and instruction-level
+/// lowering (`x86-64 -> Native Rust/ARM64`) for the standalone `port-factory aot`
+/// and `port-factory aot-crate` compiler.
+///
+/// Mirrors `crates/port-factory/src/aot/operands.rs` and `lower.rs`.
+namespace port_factory
+
+priv const AOT_GP_NAMES: [str; 16] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+]
+
+priv const AOT_GP32_NAMES: [str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+]
+
+priv const AOT_GP16_NAMES: [str; 16] = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+    "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w",
+]
+
+priv const AOT_GP8L_NAMES: [str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+    "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+]
+
+priv const AOT_GP8H_NAMES: [str; 4] = ["ah", "ch", "dh", "bh"]
+
+priv fn aot_lo_reg_display(r: x86_ir.Reg) -> str {
+    if r.is_gpr() {
+        let idx = r.index().to_u64()
+        if r.is_high8() { return AOT_GP8H_NAMES[idx & 3u64] }
+        return match r.bit_width() {
+            8u16 => AOT_GP8L_NAMES[idx & 15u64]
+            16u16 => AOT_GP16_NAMES[idx & 15u64]
+            32u16 => AOT_GP32_NAMES[idx & 15u64]
+            _ => AOT_GP_NAMES[idx & 15u64]
+        }
+    }
+    if r.is_xmm() { return "xmm${r.index()}" }
+    if r.is_ymm() { return "ymm${r.index()}" }
+    if r.is_zmm() { return "zmm${r.index()}" }
+    if r.is_mm() { return "mm${r.index()}" }
+    if r.is_st() { return "st(${r.index()})" }
+    if r.is_k() { return "k${r.index()}" }
+    if r == .RIP { return "rip" }
+    if r == .EIP { return "eip" }
+    match r {
+        .ES => "es"
+        .CS => "cs"
+        .SS => "ss"
+        .DS => "ds"
+        .FS => "fs"
+        .GS => "gs"
+        _ => "reg"
+    }
+}
+
+priv fn aot_lo_format_mem_comment(ins: x86_ir.DecodedInsn, m: x86_ir.MemOp) -> str {
+    let b = std.text.Builder.with_capacity(24u64)
+    if m.seg != .None {
+        b.push_str(aot_lo_reg_display(m.seg))
+        b.push_byte(':')
+    }
+    b.push_byte('[')
+    if m.is_ip_rel() {
+        let va = aot_lo_ip_rel_va(ins, m)
+        b.push_str("rip+0x")
+        sc_push_hex_u64(mut b, va, 1u64, false)
+        b.push_byte(']')
+        return b.finish()
+    }
+    let need_plus = false
+    if m.base != .None {
+        b.push_str(aot_lo_reg_display(m.base))
+        need_plus = true
+    }
+    if m.index != .None {
+        if need_plus { b.push_byte('+') }
+        b.push_str(aot_lo_reg_display(m.index))
+        if m.scale > 1u8 {
+            b.push_byte('*')
+            b.push_u64(m.scale.to_u64())
+        }
+        need_plus = true
+    }
+    if m.disp != 0i64 || !need_plus {
+        if m.disp < 0i64 && need_plus {
+            b.push_str("-0x")
+            let mag = std.u64.wrapping_sub(0u64, m.disp.cast_unsigned())
+            sc_push_hex_u64(mut b, mag, 1u64, false)
+        } else {
+            if need_plus { b.push_byte('+') }
+            b.push_str("0x")
+            sc_push_hex_u64(mut b, m.disp.cast_unsigned(), 1u64, false)
+        }
+    }
+    b.push_byte(']')
+    b.finish()
+}
+
+/// Format a concise Intel-style disassembly comment for `ins`.
+priv fn aot_lo_format_insn_comment(ins: x86_ir.DecodedInsn, _image_base: u64) -> str {
+    let b = std.text.Builder.with_capacity(32u64)
+    if ins.is_lock() { b.push_str("lock ") }
+    if ins.is_rep() { b.push_str("rep ") } else if ins.is_repne() { b.push_str("repne ") }
+    b.push_str(port_manifest.to_ascii_lower(ins.mnemonic.to_name()))
+    if ins.op_count > 0u8 {
+        b.push_byte(' ')
+        for i in 0u8..ins.op_count {
+            if i > 0u8 { b.push_str(", ") }
+            let op = ins.op(i)
+            match op.kind {
+                .Reg => b.push_str(aot_lo_reg_display(op.reg))
+                .Mem => b.push_str(aot_lo_format_mem_comment(ins, op.mem))
+                .Imm | .NearBranch => {
+                    b.push_str("0x")
+                    sc_push_hex_u64(mut b, op.imm, 1u64, false)
+                }
+                .FarBranch => {
+                    b.push_str("0x")
+                    sc_push_hex_u64(mut b, op.selector.to_u64(), 1u64, false)
+                    b.push_str(":0x")
+                    sc_push_hex_u64(mut b, op.imm, 1u64, false)
+                }
+                .None => {}
+            }
+        }
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Operand expression builders
+// ---------------------------------------------------------------------------
+
+priv fn aot_lo_cond_expr(cc: x86_ir.CondCode) -> str {
+    match cc {
+        .O => "of"
+        .NO => "!of"
+        .B => "cf"
+        .AE => "!cf"
+        .E => "zf"
+        .NE => "!zf"
+        .BE => "(cf || zf)"
+        .A => "(!cf && !zf)"
+        .S => "sf"
+        .NS => "!sf"
+        .L => "(sf != of)"
+        .GE => "(sf == of)"
+        .LE => "(zf || (sf != of))"
+        .G => "(!zf && (sf == of))"
+        .P => "false"
+        .NP => "true"
+        .None => "true"
+    }
+}
+
+priv fn aot_lo_is_xmm(r: x86_ir.Reg) -> bool {
+    (r.is_xmm() || r.is_ymm()) && r.index() < 16u8
+}
+
+priv fn aot_lo_xmm_index(r: x86_ir.Reg) -> u64 {
+    if aot_lo_is_xmm(r) { r.index().to_u64() } else { 0u64 }
+}
+
+priv fn aot_lo_reg_bits(r: x86_ir.Reg) -> u32 {
+    if aot_lo_is_xmm(r) { return 128u32 }
+    match r.bit_width() {
+        8u16 => 8u32
+        16u16 => 16u32
+        32u16 => 32u32
+        _ => 64u32
+    }
+}
+
+priv fn aot_lo_gp_name(r: x86_ir.Reg) -> str {
+    if r.is_gpr() { AOT_GP_NAMES[(r.index() & 15u8).to_u64()] } else { "rax" }
+}
+
+priv fn aot_lo_ip_rel_va(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp) -> u64 {
+    std.u64.wrapping_add(ins.next_ip(), mem.disp.cast_unsigned())
+}
+
+priv fn aot_lo_op_bits(ins: x86_ir.DecodedInsn, op_idx: u8) -> u32 {
+    let op = ins.op(op_idx)
+    match op.kind {
+        .Reg => aot_lo_reg_bits(op.reg)
+        .Mem => match op.mem.size_bytes {
+            1u8 => 8u32
+            2u8 => 16u32
+            4u8 => 32u32
+            8u8 => 64u32
+            16u8 | 32u8 => 128u32
+            _ => 64u32
+        }
+        .Imm => match op.width_bits {
+            8u16 => 8u32
+            16u16 => 16u32
+            32u16 => 32u32
+            _ => 64u32
+        }
+        _ => 64u32
+    }
+}
+
+priv fn aot_lo_read_reg_u64(r: x86_ir.Reg) -> str {
+    if aot_lo_is_xmm(r) {
+        return "(xmm[${aot_lo_xmm_index(r)}] as u64)"
+    }
+    let name = aot_lo_gp_name(r)
+    if r.is_high8() {
+        return "(($name >> 8) & 0xFF)"
+    }
+    match aot_lo_reg_bits(r) {
+        8u32 => "($name & 0xFF)"
+        16u32 => "($name & 0xFFFF)"
+        32u32 => "($name & 0xFFFF_FFFF)"
+        _ => name.clone()
+    }
+}
+
+priv fn aot_lo_write_reg_u64(r: x86_ir.Reg, val_var: str) -> str {
+    if aot_lo_is_xmm(r) {
+        return "xmm[${aot_lo_xmm_index(r)}] = ($val_var) as u128;"
+    }
+    let name = aot_lo_gp_name(r)
+    if r.is_high8() {
+        return "$name = ($name & !0xFF00) | ((($val_var) & 0xFF) << 8);"
+    }
+    match aot_lo_reg_bits(r) {
+        8u32 => "$name = ($name & !0xFF) | (($val_var) & 0xFF);"
+        16u32 => "$name = ($name & !0xFFFF) | (($val_var) & 0xFFFF);"
+        32u32 => "$name = ($val_var) & 0xFFFF_FFFF;"
+        _ => "$name = $val_var;"
+    }
+}
+
+priv fn aot_lo_mem_addr_expr(ins: x86_ir.DecodedInsn, mem: x86_ir.MemOp, image_base: u64) -> str {
+    if mem.is_ip_rel() {
+        let va = aot_lo_ip_rel_va(ins, mem)
+        if va >= image_base {
+            let rva = va - image_base
+            return "image_base().wrapping_add(0x${sc_hex_u64(rva, 1u64, true)})"
+        }
+        return "0x${sc_hex_u64(va, 16u64, true)}u64"
+    }
+    let parts: Vec<str> = []
+    if mem.base != .None {
+        parts.push(aot_lo_read_reg_u64(mem.base))
+    }
+    if mem.index != .None {
+        let idx_expr = aot_lo_read_reg_u64(mem.index)
+        if mem.scale > 1u8 {
+            parts.push("$idx_expr.wrapping_mul(${mem.scale})")
+        } else {
+            parts.push(move idx_expr)
+        }
+    }
+    let disp = mem.disp.cast_unsigned()
+    if disp != 0u64 || parts.is_empty() {
+        parts.push("0x${sc_hex_u64(disp, 1u64, true)}u64")
+    }
+    let expr = parts[0u64].clone()
+    for i in 1u64..parts.len() {
+        expr = "$expr.wrapping_add(${parts[i]})"
+    }
+    expr
+}
+
+priv fn aot_lo_read_op_u64(ins: x86_ir.DecodedInsn, op_idx: u8, bits: u32, image_base: u64) -> str {
+    let op = ins.op(op_idx)
+    match op.kind {
+        .Reg => aot_lo_read_reg_u64(op.reg)
+        .Imm => "0x${sc_hex_u64(op.imm, 1u64, true)}u64"
+        .Mem => {
+            let addr = aot_lo_mem_addr_expr(ins, op.mem, image_base)
+            aot_lo_rd_mem(bits, addr)
+        }
+        _ => "0u64"
+    }
+}
+
+priv fn aot_lo_write_op_u64(ins: x86_ir.DecodedInsn, op_idx: u8, bits: u32, val_var: str, image_base: u64) -> str {
+    let op = ins.op(op_idx)
+    match op.kind {
+        .Reg => aot_lo_write_reg_u64(op.reg, val_var)
+        .Mem => {
+            let addr = aot_lo_mem_addr_expr(ins, op.mem, image_base)
+            aot_lo_wr_mem(bits, addr, val_var)
+        }
+        _ => ""
+    }
+}
+
+priv fn aot_lo_read_op_u128(ins: x86_ir.DecodedInsn, op_idx: u8, image_base: u64) -> str {
+    let op = ins.op(op_idx)
+    if op.kind == .Reg && aot_lo_is_xmm(op.reg) {
+        return "xmm[${aot_lo_xmm_index(op.reg)}]"
+    }
+    if op.kind == .Mem {
+        let addr = aot_lo_mem_addr_expr(ins, op.mem, image_base)
+        return "rd128($addr)"
+    }
+    "(${aot_lo_read_op_u64(ins, op_idx, 64u32, image_base)} as u128)"
+}
+
+priv fn aot_lo_write_op_u128(ins: x86_ir.DecodedInsn, op_idx: u8, val_var: str, image_base: u64) -> str {
+    let op = ins.op(op_idx)
+    if op.kind == .Reg && aot_lo_is_xmm(op.reg) {
+        return "xmm[${aot_lo_xmm_index(op.reg)}] = $val_var;"
+    }
+    if op.kind == .Mem {
+        let addr = aot_lo_mem_addr_expr(ins, op.mem, image_base)
+        return "wr128($addr, $val_var);"
+    }
+    ""
+}
+
+priv fn aot_lo_sext_expr(val: str, src_bits: u32) -> str {
+    match src_bits {
+        8u32 => "(($val) as u8 as i8 as i64 as u64)"
+        16u32 => "(($val) as u16 as i16 as i64 as u64)"
+        32u32 => "(($val) as u32 as i32 as i64 as u64)"
+        _ => "($val)"
+    }
+}
+
+priv fn aot_lo_mask_lit(bits: u32) -> str {
+    match bits {
+        8u32 => "0xFFu64"
+        16u32 => "0xFFFFu64"
+        32u32 => "0xFFFF_FFFFu64"
+        _ => "u64::MAX"
+    }
+}
+
+priv fn aot_lo_rd_mem(bits: u32, addr: str) -> str {
+    match bits {
+        8u32 => "(rd8($addr) as u64)"
+        16u32 => "(rd16($addr) as u64)"
+        32u32 => "(rd32($addr) as u64)"
+        _ => "rd64($addr)"
+    }
+}
+
+priv fn aot_lo_wr_mem(bits: u32, addr: str, val: str) -> str {
+    match bits {
+        8u32 => "wr8($addr, ($val) as u8);"
+        16u32 => "wr16($addr, ($val) as u16);"
+        32u32 => "wr32($addr, ($val) as u32);"
+        _ => "wr64($addr, $val);"
+    }
+}
+
+priv fn aot_lo_lk(op: str, bits: u32) -> str {
+    let w = match bits {
+        8u32 => "8"
+        16u32 => "16"
+        32u32 => "32"
+        _ => "64"
+    }
+    "aot_lk_${op}${w}"
+}
+
+priv fn aot_lo_acc_reg(bits: u32) -> x86_ir.Reg {
+    match bits {
+        8u32 => .AL
+        16u32 => .AX
+        32u32 => .EAX
+        _ => .RAX
+    }
+}
+
+priv fn aot_lo_is_mem(ins: x86_ir.DecodedInsn, op_idx: u8) -> bool {
+    ins.op_count > op_idx && ins.op(op_idx).kind == .Mem
+}
+
+priv fn aot_lo_is_locked_rmw(ins: x86_ir.DecodedInsn) -> bool {
+    ins.is_lock() && aot_lo_is_mem(ins, 0u8)
+}
+
+priv fn aot_lo_is_string_op(ins: x86_ir.DecodedInsn) -> bool {
+    if (ins.flag_read_mask & x86_ir.FLAG_MASK_DF) == 0u8 {
+        return false
+    }
+    !(ins.op_count > 0u8 && ins.op(0u8).kind == .Reg && aot_lo_is_xmm(ins.op(0u8).reg))
+}
+
+priv fn aot_lo_is_valid_rust_ident(s: str) -> bool {
+    if !sc_is_c_ident(s) {
+        return false
+    }
+    match s {
+        "fn" | "let" | "mut" | "pub" | "mod" | "use" | "struct" | "enum" | "impl"
+        | "trait" | "type" | "where" | "for" | "loop" | "while" | "if" | "else"
+        | "match" | "return" | "break" | "continue" | "unsafe" | "extern" | "crate"
+        | "self" | "super" | "in" | "as" | "ref" | "move" | "box" | "const" | "static" => false
+        _ => true
+    }
+}
+
+priv fn aot_lo_is_block_terminator(ins: x86_ir.DecodedInsn) -> bool {
+    match ins.mnemonic {
+        .Ret | .Jmp | .Int3 | .Ud2 => return true
+        _ => {}
+    }
+    ins.cond != .None && ins.op_count == 1u8 && ins.op(0u8).kind == .NearBranch
+}
+
+// ---------------------------------------------------------------------------
+// Lowering helpers (split across 3 groups to keep every match <= 40 arms)
+// ---------------------------------------------------------------------------
+
+priv struct AotLowerCtx {
+    image_base: u64
+    next_blk_rva: Option<u32>
+    local_insn_rvas: Set<u32>
+    known_fn_rvas: Set<u32>
+    iat_thunks: Map<u32, u32>
+    import_idx_by_rva: Map<u32, u64>
+    imports: Vec<AotImportBinding>
+    ops_index: factory_catalogs.ops_db.OpsIndex
+}
+
+priv fn aot_lo_emit_iat_call(
+    mut b: std.text.Builder,
+    iat_rva: u32,
+    imp: AotImportBinding,
+    is_tail_jmp: bool,
+) -> bool {
+    let stack_base = if is_tail_jmp { "0x28" } else { "0x20" }
+    let assign_or_ret = if is_tail_jmp { "return " } else { "rax = " }
+    let verb = if is_tail_jmp { "tail-jmp" } else { "call" }
+    let rva_hex = sc_hex_u32(iat_rva, 8u64, true)
+    match imp.call_abi {
+        .IntArgs(arity) => {
+            let exact = !is_tail_jmp || arity <= 4u8
+            if exact {
+                b.push_line("                    // Direct Win32 IAT $verb (int_args=$arity): ${imp.canonical_dll}!${imp.symbol} (win32=${sc_fmt_rust_opt_str(imp.rust_path)})")
+            } else {
+                b.push_line("                    // [AOT_FALLBACK] tail-jmp to $arity-arg IAT ${imp.canonical_dll}!${imp.symbol} exceeds 4-GPR standalone entry ABI")
+            }
+            b.push_line("                    ${assign_or_ret}call_iat_args(0x$rva_hex, rcx, rdx, r8, r9, rsp, $stack_base, $arity);")
+            exact
+        }
+        .Fallback => {
+            b.push_line("                    // [AOT_FALLBACK] IAT $verb ${imp.canonical_dll}!${imp.symbol} has non-4GPR/float/variadic/unknown ABI")
+            b.push_line("                    ${assign_or_ret}call_iat_args(0x$rva_hex, rcx, rdx, r8, r9, rsp, $stack_base, 8);")
+            false
+        }
+    }
+}
+
+priv fn aot_lo_emit_add_sub(
+    mut b: std.text.Builder,
+    bits: u32,
+    a: str,
+    rhs: str,
+    carry_in: str,
+    is_sub: bool,
+    wr: str,
+    write_back: bool,
+) {
+    let mask = aot_lo_mask_lit(bits)
+    let sign_shift = bits - 1u32
+    let op_call = if is_sub {
+        "wrapping_sub(_b).wrapping_sub(_c)"
+    } else {
+        "wrapping_add(_b).wrapping_add(_c)"
+    }
+    let cf_expr = if is_sub {
+        "(_a as u128) < (_b as u128 + _c as u128)"
+    } else {
+        "((_a as u128) + (_b as u128) + (_c as u128)) > ($mask as u128)"
+    }
+    let of_expr = if is_sub {
+        "(((_a ^ _b) & (_a ^ _r)) >> $sign_shift) != 0"
+    } else {
+        "((!(_a ^ _b) & (_a ^ _r)) >> $sign_shift) != 0"
+    }
+    let tail = if write_back { wr } else { "" }
+    b.push_line("                    { let _a = ($a) & $mask; let _b = ($rhs) & $mask; let _c = $carry_in; let _r = (_a.$op_call) & $mask; cf = $cf_expr; zf = _r == 0; sf = (_r >> $sign_shift) != 0; of = $of_expr; $tail }")
+}
+
+priv fn aot_lo_ctrl_mov(
+    mut b: std.text.Builder,
+    ins: x86_ir.DecodedInsn,
+    ctx: AotLowerCtx,
+    mut terminated: bool,
+) -> Option<bool> {
+    let base = ctx.image_base
+    match ins.mnemonic {
+        .Nop | .Endbr64 | .Endbr32 | .Prefetcht0 | .Prefetcht1 | .Prefetcht2
+        | .Prefetchnta | .Prefetchw | .Pause | .Lfence | .Sfence => .Some(true)
+        .Mfence => {
+            b.push_line("                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);")
+            .Some(true)
+        }
+        .Int3 | .Ud2 => {
+            b.push_line("                    return rax;")
+            terminated = true
+            .Some(true)
+        }
+        .Ret => {
+            let imm: u64 = if ins.op_count > 0u8 && ins.op(0u8).kind == .Imm && ins.op(0u8).width_bits == 16u16 {
+                ins.op(0u8).imm
+            } else {
+                0u64
+            }
+            b.push_line("                    let _ret_addr = rd64s(rsp); rsp = rsp.wrapping_add(${8u64 + imm}); return rax;")
+            terminated = true
+            .Some(true)
+        }
+        .Push => {
+            let val = aot_lo_read_op_u64(ins, 0u8, 64u32, base)
+            b.push_line("                    { let _v = $val; rsp = rsp.wrapping_sub(8); wr64s(rsp, _v); }")
+            .Some(true)
+        }
+        .Pop => {
+            let wr = aot_lo_write_op_u64(ins, 0u8, 64u32, "_v", base)
+            b.push_line("                    { let _v = rd64s(rsp); rsp = rsp.wrapping_add(8); $wr }")
+            .Some(true)
+        }
+        .Leave => {
+            b.push_line("                    rsp = rbp; rbp = rd64s(rsp); rsp = rsp.wrapping_add(8);")
+            .Some(true)
+        }
+        .Call => {
+            let op0 = ins.op(0u8)
+            if op0.kind == .NearBranch {
+                let target_va = op0.imm
+                if target_va >= base {
+                    let target_rva = ((target_va - base) & 0xFFFF_FFFFu64).to_u32()
+                    if ctx.iat_thunks.get_cloned(target_rva) is .Some(iat_rva)
+                        && ctx.import_idx_by_rva.get_cloned(iat_rva) is .Some(ii)
+                    {
+                        return .Some(aot_lo_emit_iat_call(mut b, iat_rva, ctx.imports[ii], false))
+                    }
+                    if ctx.known_fn_rvas.contains(target_rva) {
+                        b.push_line("                    rax = fn_rva_${sc_hex_u32(target_rva, 8u64, false)}(rcx, rdx, r8, r9);")
+                        return .Some(true)
+                    }
+                }
+                b.push_line("                    rax = call_indirect(0x${sc_hex_u64(target_va, 16u64, true)}, rcx, rdx, r8, r9);")
+                return .Some(true)
+            }
+            if op0.kind == .Mem && op0.mem.is_ip_rel() {
+                let target_va = aot_lo_ip_rel_va(ins, op0.mem)
+                if target_va >= base {
+                    let iat_rva = ((target_va - base) & 0xFFFF_FFFFu64).to_u32()
+                    if ctx.import_idx_by_rva.get_cloned(iat_rva) is .Some(ii) {
+                        return .Some(aot_lo_emit_iat_call(mut b, iat_rva, ctx.imports[ii], false))
+                    }
+                }
+            }
+            let target_expr = aot_lo_read_op_u64(ins, 0u8, 64u32, base)
+            b.push_line("                    rax = call_indirect($target_expr, rcx, rdx, r8, r9);")
+            .Some(true)
+        }
+        .Jmp => {
+            let op0 = ins.op(0u8)
+            terminated = true
+            if op0.kind == .NearBranch {
+                let target_va = op0.imm
+                if target_va >= base {
+                    let target_rva = ((target_va - base) & 0xFFFF_FFFFu64).to_u32()
+                    if ctx.local_insn_rvas.contains(target_rva) {
+                        b.push_line("                    pc = 0x${sc_hex_u32(target_rva, 8u64, true)};")
+                        return .Some(true)
+                    }
+                    if ctx.iat_thunks.get_cloned(target_rva) is .Some(iat_rva)
+                        && ctx.import_idx_by_rva.get_cloned(iat_rva) is .Some(ii)
+                    {
+                        return .Some(aot_lo_emit_iat_call(mut b, iat_rva, ctx.imports[ii], true))
+                    }
+                    if ctx.known_fn_rvas.contains(target_rva) {
+                        b.push_line("                    return fn_rva_${sc_hex_u32(target_rva, 8u64, false)}(rcx, rdx, r8, r9);")
+                        return .Some(true)
+                    }
+                }
+                b.push_line("                    return call_indirect(0x${sc_hex_u64(target_va, 16u64, true)}, rcx, rdx, r8, r9);")
+                return .Some(true)
+            }
+            if op0.kind == .Mem && op0.mem.is_ip_rel() {
+                let target_va = aot_lo_ip_rel_va(ins, op0.mem)
+                if target_va >= base {
+                    let iat_rva = ((target_va - base) & 0xFFFF_FFFFu64).to_u32()
+                    if ctx.import_idx_by_rva.get_cloned(iat_rva) is .Some(ii) {
+                        return .Some(aot_lo_emit_iat_call(mut b, iat_rva, ctx.imports[ii], true))
+                    }
+                }
+            }
+            let target_expr = aot_lo_read_op_u64(ins, 0u8, 64u32, base)
+            b.push_line("                    { let _t = $target_expr; let _b = image_base(); if _t >= _b && _t < _b + SIZE_OF_IMAGE as u64 { pc = (_t - _b) as u32; } else { return call_indirect(_t, rcx, rdx, r8, r9); } }")
+            .Some(true)
+        }
+        _ if ins.cond != .None && ins.op_count == 1u8 && ins.op(0u8).kind == .NearBranch => {
+            let cond = aot_lo_cond_expr(ins.cond)
+            let target_rva = (std.u64.saturating_sub(ins.op(0u8).imm, base) & 0xFFFF_FFFFu64).to_u32()
+            let ft = sc_hex_u32(ctx.next_blk_rva ?? 0u32, 8u64, true)
+            if ctx.local_insn_rvas.contains(target_rva) {
+                b.push_line("                    if $cond { pc = 0x${sc_hex_u32(target_rva, 8u64, true)}; } else { pc = 0x$ft; }")
+            } else if ctx.known_fn_rvas.contains(target_rva) {
+                b.push_line("                    if $cond { return fn_rva_${sc_hex_u32(target_rva, 8u64, false)}(rcx, rdx, r8, r9); } else { pc = 0x$ft; }")
+            } else {
+                b.push_line("                    if $cond { pc = 0x${sc_hex_u32(target_rva, 8u64, true)}; } else { pc = 0x$ft; }")
+            }
+            terminated = true
+            .Some(true)
+        }
+        .Lea => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let addr = aot_lo_mem_addr_expr(ins, ins.op(1u8).mem, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_ea", base)
+            b.push_line("                    { let _ea = $addr; $wr }")
+            .Some(true)
+        }
+        .Mov | .Movnti => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            if bits == 128u32 {
+                let src = aot_lo_read_op_u128(ins, 1u8, base)
+                let wr = aot_lo_write_op_u128(ins, 0u8, "_v", base)
+                b.push_line("                    { let _v = $src; $wr }")
+            } else {
+                let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+                let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_v", base)
+                b.push_line("                    { let _v = $src; $wr }")
+            }
+            .Some(true)
+        }
+        .Movzx => {
+            let dst_bits = aot_lo_op_bits(ins, 0u8)
+            let src_bits = aot_lo_op_bits(ins, 1u8)
+            let src = aot_lo_read_op_u64(ins, 1u8, src_bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, dst_bits, "_v", base)
+            b.push_line("                    { let _v = $src; $wr }")
+            .Some(true)
+        }
+        .Movsx | .Movsxd => {
+            let dst_bits = aot_lo_op_bits(ins, 0u8)
+            let src_bits = aot_lo_op_bits(ins, 1u8)
+            let src = aot_lo_read_op_u64(ins, 1u8, src_bits, base)
+            let sext = aot_lo_sext_expr(src, src_bits)
+            let wr = aot_lo_write_op_u64(ins, 0u8, dst_bits, "_v", base)
+            b.push_line("                    { let _v = $sext; $wr }")
+            .Some(true)
+        }
+        .Xchg => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mem_op: Option<u8> = if aot_lo_is_mem(ins, 0u8) {
+                .Some(0u8)
+            } else if aot_lo_is_mem(ins, 1u8) {
+                .Some(1u8)
+            } else {
+                .None
+            }
+            if mem_op is .Some(m) {
+                let r = 1u8 - m
+                let mask = aot_lo_mask_lit(bits)
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(m).mem, base)
+                let v = aot_lo_read_op_u64(ins, r, bits, base)
+                let wr = aot_lo_write_op_u64(ins, r, bits, "_old", base)
+                let f = aot_lo_lk("xchg", bits)
+                b.push_line("                    { let _v = ($v) & $mask; let _old = $f($addr, _v); $wr }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let rhs = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let w0 = aot_lo_write_op_u64(ins, 0u8, bits, "_b", base)
+            let w1 = aot_lo_write_op_u64(ins, 1u8, bits, "_a", base)
+            b.push_line("                    { let _a = $a; let _b = $rhs; $w0 $w1 }")
+            .Some(true)
+        }
+        _ => .None
+    }
+}
+
+priv fn aot_lo_alu_bit(
+    mut b: std.text.Builder,
+    ins: x86_ir.DecodedInsn,
+    base: u64,
+) -> Option<bool> {
+    let mn = ins.mnemonic
+    match mn {
+        .Add | .Adc | .Sub | .Sbb | .Cmp => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let is_sub = mn is .Sub | .Sbb | .Cmp
+            let carry_in = if mn is .Adc | .Sbb { "if cf { 1u64 } else { 0u64 }" } else { "0u64" }
+            let rhs = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            if aot_lo_is_locked_rmw(ins) && mn != .Cmp {
+                let mask = aot_lo_mask_lit(bits)
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk(if is_sub { "sub" } else { "add" }, bits)
+                b.push_line("                    { let _bv = ($rhs) & $mask; let _cv = $carry_in; let _old = $f($addr, _bv.wrapping_add(_cv) & $mask);")
+                aot_lo_emit_add_sub(mut b, bits, "_old", "_bv", "_cv", is_sub, "", false)
+                b.push_line("                    }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wb = mn != .Cmp
+            let wr = if wb { aot_lo_write_op_u64(ins, 0u8, bits, "_r", base) } else { "" }
+            aot_lo_emit_add_sub(mut b, bits, a, rhs, carry_in, is_sub, wr, wb)
+            .Some(true)
+        }
+        .Inc | .Dec => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let s = bits - 1u32
+            let op_fn = if mn == .Inc { "wrapping_add(1)" } else { "wrapping_sub(1)" }
+            let of_expr = if mn == .Inc { "_r == (1u64 << $s)" } else { "_a == (1u64 << $s)" }
+            let flags = "zf = _r == 0; sf = (_r >> $s) != 0; of = $of_expr;"
+            if aot_lo_is_locked_rmw(ins) {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk(if mn == .Inc { "add" } else { "sub" }, bits)
+                b.push_line("                    { let _a = $f($addr, 1) & $mask; let _r = _a.$op_fn & $mask; $flags }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            b.push_line("                    { let _a = ($a) & $mask; let _r = _a.$op_fn & $mask; $flags $wr }")
+            .Some(true)
+        }
+        .Neg => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let s = bits - 1u32
+            let flags = "cf = _a != 0; zf = _r == 0; sf = (_r >> $s) != 0; of = _a == (1u64 << $s);"
+            if aot_lo_is_locked_rmw(ins) {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk("rmw", bits)
+                b.push_line("                    { let _a = $f($addr, |_x| _x.wrapping_neg()) & $mask; let _r = (0u64.wrapping_sub(_a)) & $mask; $flags }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            b.push_line("                    { let _a = ($a) & $mask; let _r = (0u64.wrapping_sub(_a)) & $mask; $flags $wr }")
+            .Some(true)
+        }
+        .Not => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            if aot_lo_is_locked_rmw(ins) {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk("rmw", bits)
+                b.push_line("                    { let _ = $f($addr, |_x| !_x); }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            let mask = aot_lo_mask_lit(bits)
+            b.push_line("                    { let _r = (!($a)) & $mask; $wr }")
+            .Some(true)
+        }
+        .And | .Or | .Xor | .Test => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            if mn == .Xor && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Reg && ins.op(0u8).reg == ins.op(1u8).reg {
+                let wr = aot_lo_write_op_u64(ins, 0u8, bits, "0", base)
+                b.push_line("                    { $wr cf = false; of = false; zf = true; sf = false; }")
+                return .Some(true)
+            }
+            let rhs = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let mask = aot_lo_mask_lit(bits)
+            let s = bits - 1u32
+            let op_sym = match mn {
+                .And | .Test => "&"
+                .Or => "|"
+                _ => "^"
+            }
+            let flags = "cf = false; of = false; zf = _r == 0; sf = (_r >> $s) != 0;"
+            if aot_lo_is_locked_rmw(ins) && mn != .Test {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk(if mn == .And { "and" } else if mn == .Or { "or" } else { "xor" }, bits)
+                b.push_line("                    { let _bv = ($rhs) & $mask; let _old = $f($addr, _bv); let _r = (_old $op_sym _bv) & $mask; $flags }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = if mn == .Test { "" } else { aot_lo_write_op_u64(ins, 0u8, bits, "_r", base) }
+            b.push_line("                    { let _r = (($a) $op_sym ($rhs)) & $mask; $flags $wr }")
+            .Some(true)
+        }
+        .Shl | .Sal | .Shr | .Sar | .Rol | .Ror => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let cnt = if ins.op_count > 1u8 { aot_lo_read_op_u64(ins, 1u8, 8u32, base) } else { "1u64" }
+            let smask = if bits == 64u32 { 63u32 } else { 31u32 }
+            let mask = aot_lo_mask_lit(bits)
+            let s = bits - 1u32
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            let sext = aot_lo_sext_expr("_a", bits)
+            let msb_r = "(((_r >> $s) & 1) != 0)"
+            let (expr, flags) = match mn {
+                .Shl | .Sal => (
+                    "(_a.wrapping_shl(_c)) & $mask",
+                    "cf = _c <= $bits && ((_a >> ($bits - _c)) & 1) != 0; zf = _r == 0; sf = $msb_r; of = $msb_r != cf;",
+                )
+                .Shr => (
+                    "(_a & $mask).wrapping_shr(_c)",
+                    "cf = ((_a & $mask).wrapping_shr(_c - 1) & 1) != 0; zf = _r == 0; sf = $msb_r; of = ((_a >> $s) & 1) != 0;",
+                )
+                .Sar => (
+                    "(($sext as i64).wrapping_shr(_c) as u64) & $mask",
+                    "cf = ((($sext as i64).wrapping_shr(_c - 1) as u64) & 1) != 0; zf = _r == 0; sf = $msb_r; of = false;",
+                )
+                .Rol => (
+                    "(((_a & $mask).wrapping_shl(_c % $bits)) | ((_a & $mask).wrapping_shr(($bits - (_c % $bits)) % $bits))) & $mask",
+                    "cf = (_r & 1) != 0; of = $msb_r != cf;",
+                )
+                _ => (
+                    "(((_a & $mask).wrapping_shr(_c % $bits)) | ((_a & $mask).wrapping_shl(($bits - (_c % $bits)) % $bits))) & $mask",
+                    "cf = $msb_r; of = cf != (((_r >> ${s - 1u32}) & 1) != 0);",
+                )
+            }
+            b.push_line("                    { let _a = ($a) & $mask; let _c = (($cnt) as u32) & $smask; let _r = if _c == 0 { _a } else { $expr }; if _c != 0 { $flags } $wr }")
+            .Some(true)
+        }
+        .Shld | .Shrd => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let s = bits - 1u32
+            let d = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let cnt = aot_lo_read_op_u64(ins, 2u8, 8u32, base)
+            let smask = if bits == 64u32 { 63u32 } else { 31u32 }
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            let (expr, cf_expr) = if mn == .Shld {
+                (
+                    "(((((_d as u128) << $bits) | (_s as u128)) << _c) >> $bits) as u64 & $mask",
+                    "(((_d as u128) << _c) >> $bits) & 1 != 0",
+                )
+            } else {
+                (
+                    "((((_s as u128) << $bits) | (_d as u128)) >> _c) as u64 & $mask",
+                    "((_d as u128) >> (_c - 1)) & 1 != 0",
+                )
+            }
+            b.push_line("                    { let _d = ($d) & $mask; let _s = ($src) & $mask; let _c = (($cnt) as u32) & $smask; if _c != 0 { let _r = $expr; cf = $cf_expr; zf = _r == 0; sf = ((_r >> $s) & 1) != 0; of = ((_r ^ _d) >> $s) & 1 != 0; $wr } }")
+            .Some(true)
+        }
+        .Imul | .Mul => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let signed = mn == .Imul
+            if ins.op_count == 1u8 {
+                let src = aot_lo_read_op_u64(ins, 0u8, bits, base)
+                let prod = if signed {
+                    let sa = aot_lo_sext_expr("rax & $mask", bits)
+                    let sb = aot_lo_sext_expr("($src) & $mask", bits)
+                    let slo = aot_lo_sext_expr("_lo", bits)
+                    "let _p = (($sa) as i64 as i128) * (($sb) as i64 as i128); let _lo = (_p as u64) & $mask; let _hi = ((_p >> $bits) as u64) & $mask; cf = _p != (($slo) as i64 as i128);"
+                } else {
+                    "let _p = ((rax & $mask) as u128) * ((($src) & $mask) as u128); let _lo = (_p as u64) & $mask; let _hi = ((_p >> $bits) as u64) & $mask; cf = _hi != 0;"
+                }
+                let wb = match bits {
+                    8u32 => "rax = (rax & !0xFFFF) | _lo | (_hi << 8);"
+                    16u32 => "rax = (rax & !0xFFFF) | _lo; rdx = (rdx & !0xFFFF) | _hi;"
+                    _ => "rax = _lo; rdx = _hi;"
+                }
+                b.push_line("                    { $prod of = cf; $wb }")
+                return .Some(true)
+            }
+            if ins.op_count == 2u8 || ins.op_count == 3u8 {
+                let x: u8 = if ins.op_count == 2u8 { 0u8 } else { 1u8 }
+                let y: u8 = if ins.op_count == 2u8 { 1u8 } else { 2u8 }
+                let a = aot_lo_read_op_u64(ins, x, bits, base)
+                let rhs = aot_lo_read_op_u64(ins, y, bits, base)
+                let sa = aot_lo_sext_expr("($a) & $mask", bits)
+                let sb = aot_lo_sext_expr("($rhs) & $mask", bits)
+                let sr = aot_lo_sext_expr("_r", bits)
+                let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+                b.push_line("                    { let _p = (($sa) as i64 as i128) * (($sb) as i64 as i128); let _r = (_p as u64) & $mask; cf = _p != (($sr) as i64 as i128); of = cf; $wr }")
+                return .Some(true)
+            }
+            .Some(false)
+        }
+        .Div | .Idiv => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let src = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wb = match bits {
+                8u32 => "rax = (rax & !0xFFFF) | (_q & 0xFF) | ((_r & 0xFF) << 8);"
+                16u32 => "rax = (rax & !0xFFFF) | _q; rdx = (rdx & !0xFFFF) | _r;"
+                _ => "rax = _q; rdx = _r;"
+            }
+            if mn == .Div {
+                let n_u = match bits {
+                    8u32 => "(rax & 0xFFFF) as u128"
+                    16u32 => "(((rdx & 0xFFFF) << 16) | (rax & 0xFFFF)) as u128"
+                    32u32 => "(((rdx & 0xFFFF_FFFF) << 32) | (rax & 0xFFFF_FFFF)) as u128"
+                    _ => "((rdx as u128) << 64) | (rax as u128)"
+                }
+                b.push_line("                    { let _dv = (($src) & $mask) as u128; let _n: u128 = $n_u; if _dv != 0 && _n / _dv <= ($mask as u128) { let _q = (_n / _dv) as u64; let _r = (_n % _dv) as u64; $wb } }")
+            } else {
+                let n_s = match bits {
+                    8u32 => "(rax as u16 as i16) as i128"
+                    16u32 => "((((rdx & 0xFFFF) << 16) | (rax & 0xFFFF)) as u32 as i32) as i128"
+                    32u32 => "((((rdx & 0xFFFF_FFFF) << 32) | (rax & 0xFFFF_FFFF)) as i64) as i128"
+                    _ => "(((rdx as u128) << 64) | (rax as u128)) as i128"
+                }
+                let sd = aot_lo_sext_expr("($src) & $mask", bits)
+                let s = bits - 1u32
+                b.push_line("                    { let _dv = (($sd) as i64) as i128; let _n: i128 = $n_s; if let Some(_qq) = _n.checked_div(_dv) { if _qq >= -(1i128 << $s) && _qq < (1i128 << $s) { let _q = (_qq as u64) & $mask; let _r = (_n.wrapping_rem(_dv) as u64) & $mask; $wb } } }")
+            }
+            .Some(true)
+        }
+        .Cbw => { b.push_line("                    rax = (rax & !0xFFFF) | ((rax as u8 as i8 as i16 as u16) as u64);"); .Some(true) }
+        .Cwde => { b.push_line("                    rax = (rax as u16 as i16 as i32 as u32) as u64;"); .Some(true) }
+        .Cwd => { b.push_line("                    rdx = (rdx & !0xFFFF) | (if (rax & 0x8000) != 0 { 0xFFFF } else { 0 });"); .Some(true) }
+        .Cdqe => { b.push_line("                    rax = (rax as u32 as i32 as i64) as u64;"); .Some(true) }
+        .Cdq => { b.push_line("                    rdx = if (rax & 0x8000_0000) != 0 { 0xFFFF_FFFF } else { 0 };"); .Some(true) }
+        .Cqo => { b.push_line("                    rdx = if (rax >> 63) != 0 { u64::MAX } else { 0 };"); .Some(true) }
+        .Bswap => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            if bits == 64u32 {
+                b.push_line("                    { let _r = ($a).swap_bytes(); $wr }")
+            } else {
+                b.push_line("                    { let _r = (($a) as u32).swap_bytes() as u64; $wr }")
+            }
+            .Some(true)
+        }
+        .Bt | .Bts | .Btr | .Btc => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let bm = bits - 1u32
+            let new_expr: Option<str> = match mn {
+                .Bts => .Some("_a | _m")
+                .Btr => .Some("_a & !_m")
+                .Btc => .Some("_a ^ _m")
+                _ => .None
+            }
+            let off = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            if aot_lo_is_mem(ins, 0u8) {
+                let mbase = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let addr_stmt = if ins.op(1u8).kind == .Reg {
+                    let soff = aot_lo_sext_expr(off, bits)
+                    let shift: u32 = if bits == 16u32 { 4u32 } else if bits == 32u32 { 5u32 } else { 6u32 }
+                    let nbytes = bits / 8u32
+                    "let _off = $soff; let _ea = ($mbase).wrapping_add((((_off as i64) >> $shift) as u64).wrapping_mul($nbytes)); let _bit = (_off & $bm) as u32;"
+                } else {
+                    "let _ea = $mbase; let _bit = (($off) & $bm) as u32;"
+                }
+                match new_expr {
+                    .Some(_) if ins.is_lock() => {
+                        let (fname, farg) = match mn {
+                            .Bts => ("or", "_m")
+                            .Btr => ("and", "!_m & $mask")
+                            _ => ("xor", "_m")
+                        }
+                        let f = aot_lo_lk(fname, bits)
+                        b.push_line("                    { $addr_stmt let _m = 1u64 << _bit; let _a = $f(_ea, $farg); cf = ((_a >> _bit) & 1) != 0; }")
+                    }
+                    .Some(e) => {
+                        let rd = aot_lo_rd_mem(bits, "_ea")
+                        let wr = aot_lo_wr_mem(bits, "_ea", "_r")
+                        b.push_line("                    { $addr_stmt let _m = 1u64 << _bit; let _a = $rd; cf = ((_a >> _bit) & 1) != 0; let _r = ($e) & $mask; $wr }")
+                    }
+                    .None => {
+                        let rd = aot_lo_rd_mem(bits, "_ea")
+                        b.push_line("                    { $addr_stmt let _a = $rd; cf = ((_a >> _bit) & 1) != 0; }")
+                    }
+                }
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let tail = match new_expr {
+                .Some(e) => "let _r = ($e) & $mask; ${aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)}"
+                .None => ""
+            }
+            b.push_line("                    { let _a = ($a) & $mask; let _bit = (($off) & $bm) as u32; let _m = 1u64 << _bit; cf = ((_a >> _bit) & 1) != 0; $tail }")
+            .Some(true)
+        }
+        .Tzcnt | .Bsf | .Lzcnt | .Bsr => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            let body = match mn {
+                .Tzcnt => "let _r = if _s == 0 { ${bits}u64 } else { _s.trailing_zeros() as u64 }; cf = _s == 0; zf = _r == 0; $wr"
+                .Lzcnt => "let _r = if _s == 0 { ${bits}u64 } else { (_s.leading_zeros() - ${64u32 - bits}) as u64 }; cf = _s == 0; zf = _r == 0; $wr"
+                .Bsf => "zf = _s == 0; if !zf { let _r = _s.trailing_zeros() as u64; $wr }"
+                _ => "zf = _s == 0; if !zf { let _r = (63 - _s.leading_zeros()) as u64; $wr }"
+            }
+            b.push_line("                    { let _s = ($src) & $mask; $body }")
+            .Some(true)
+        }
+        .Popcnt => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_r", base)
+            b.push_line("                    { let _s = ($src) & $mask; let _r = _s.count_ones() as u64; zf = _r == 0; cf = false; of = false; sf = false; $wr }")
+            .Some(true)
+        }
+        _ if ins.cond != .None && ins.op_count == 2u8 => {
+            let cond = aot_lo_cond_expr(ins.cond)
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let dst = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "_v", base)
+            b.push_line("                    { let _v = if $cond { $src } else { $dst }; $wr }")
+            .Some(true)
+        }
+        _ if ins.cond != .None && ins.op_count == 1u8 && ins.op(0u8).kind != .NearBranch => {
+            let cond = aot_lo_cond_expr(ins.cond)
+            let wr = aot_lo_write_op_u64(ins, 0u8, 8u32, "_v", base)
+            b.push_line("                    { let _v = if $cond { 1u64 } else { 0u64 }; $wr }")
+            .Some(true)
+        }
+        _ => .None
+    }
+}
+
+priv fn aot_lo_simd_sys(
+    mut b: std.text.Builder,
+    ins: x86_ir.DecodedInsn,
+    base: u64,
+) -> Option<bool> {
+    let mn = ins.mnemonic
+    let mn_pascal = sc_ascii_pascal_case(mn.to_name())
+    match mn {
+        .Movups | .Movaps | .Movupd | .Movapd | .Movdqu | .Movdqa
+        | .Vmovups | .Vmovaps | .Vmovdqu | .Vmovdqa => {
+            let src = aot_lo_read_op_u128(ins, 1u8, base)
+            let wr = aot_lo_write_op_u128(ins, 0u8, "_v", base)
+            b.push_line("                    { let _v = $src; $wr }")
+            let is_256 = false
+            for i in 0u8..ins.op_count {
+                let op = ins.op(i)
+                if (op.kind == .Reg && (op.reg.is_ymm() || op.reg.is_zmm()))
+                    || (op.kind == .Mem && op.mem.size_bytes >= 32u8)
+                {
+                    is_256 = true
+                }
+            }
+            .Some(!is_256)
+        }
+        .Stosb | .Stosw | .Stosd | .Stosq
+        | .Movsb | .Movsw | .Movsd | .Movsq
+        | .Lodsb | .Lodsw | .Lodsd | .Lodsq if aot_lo_is_string_op(ins) => {
+            let n: u32 = match mn {
+                .Stosb | .Movsb | .Lodsb => 1u32
+                .Stosw | .Movsw | .Lodsw => 2u32
+                .Stosd | .Movsd | .Lodsd => 4u32
+                _ => 8u32
+            }
+            let bits = n * 8u32
+            let mask = aot_lo_mask_lit(bits)
+            let ty = "u$bits"
+            let rep = ins.is_rep() || ins.is_repne()
+            let stmt = match mn {
+                .Stosb | .Stosw | .Stosd | .Stosq => {
+                    if !rep {
+                        "{ ${aot_lo_wr_mem(bits, "rdi", "rax & $mask")} rdi = rdi.wrapping_add($n); }"
+                    } else if n == 1u32 {
+                        "{ core::ptr::write_bytes(rdi as *mut u8, (rax & 0xFF) as u8, rcx as usize); rdi = rdi.wrapping_add(rcx); rcx = 0; }"
+                    } else {
+                        "{ let _v = (rax & $mask) as $ty; while rcx != 0 { core::ptr::write_unaligned(rdi as *mut $ty, _v); rdi = rdi.wrapping_add($n); rcx = rcx.wrapping_sub(1); } }"
+                    }
+                }
+                .Movsb | .Movsw | .Movsd | .Movsq => {
+                    if !rep {
+                        "{ let _v = ${aot_lo_rd_mem(bits, "rsi")}; ${aot_lo_wr_mem(bits, "rdi", "_v")} rsi = rsi.wrapping_add($n); rdi = rdi.wrapping_add($n); }"
+                    } else {
+                        "{ let _bytes = rcx.wrapping_mul($n); if rdi.wrapping_sub(rsi) >= _bytes { core::ptr::copy(rsi as *const u8, rdi as *mut u8, _bytes as usize); rsi = rsi.wrapping_add(_bytes); rdi = rdi.wrapping_add(_bytes); rcx = 0; } else { while rcx != 0 { let _v = core::ptr::read_unaligned(rsi as *const $ty); core::ptr::write_unaligned(rdi as *mut $ty, _v); rsi = rsi.wrapping_add($n); rdi = rdi.wrapping_add($n); rcx = rcx.wrapping_sub(1); } } }"
+                    }
+                }
+                _ => {
+                    let rd = aot_lo_rd_mem(bits, "rsi")
+                    let wr = aot_lo_write_reg_u64(aot_lo_acc_reg(bits), "_v")
+                    if !rep {
+                        "{ let _v = $rd; $wr rsi = rsi.wrapping_add($n); }"
+                    } else {
+                        "{ while rcx != 0 { let _v = $rd; $wr rsi = rsi.wrapping_add($n); rcx = rcx.wrapping_sub(1); } }"
+                    }
+                }
+            }
+            b.push_line("                    $stmt")
+            .Some(true)
+        }
+        .Movss | .Movsd | .Movq | .Movd => {
+            let w: u32 = if mn is .Movss | .Movd { 32u32 } else { 64u32 }
+            let lowmask = if w == 32u32 { "0xFFFF_FFFFu128" } else { "0xFFFF_FFFF_FFFF_FFFFu128" }
+            let dst_xmm = ins.op(0u8).kind == .Reg && aot_lo_is_xmm(ins.op(0u8).reg)
+            let src_xmm = ins.op(1u8).kind == .Reg && aot_lo_is_xmm(ins.op(1u8).reg)
+            if dst_xmm {
+                let d = aot_lo_xmm_index(ins.op(0u8).reg)
+                if src_xmm && mn is .Movss | .Movsd {
+                    let s = aot_lo_xmm_index(ins.op(1u8).reg)
+                    b.push_line("                    xmm[$d] = (xmm[$d] & !$lowmask) | (xmm[$s] & $lowmask);")
+                } else {
+                    let src = if src_xmm {
+                        "(xmm[${aot_lo_xmm_index(ins.op(1u8).reg)}] as u64)"
+                    } else {
+                        aot_lo_read_op_u64(ins, 1u8, w, base)
+                    }
+                    b.push_line("                    xmm[$d] = (($src) as u128) & $lowmask;")
+                }
+                return .Some(true)
+            }
+            if src_xmm {
+                let s = aot_lo_xmm_index(ins.op(1u8).reg)
+                let wr = aot_lo_write_op_u64(ins, 0u8, w, "_v", base)
+                let m = aot_lo_mask_lit(w)
+                b.push_line("                    { let _v = (xmm[$s] as u64) & $m; $wr }")
+                return .Some(true)
+            }
+            b.push_line("                    // [AOT_UNIMPLEMENTED] mnemonic=$mn_pascal (mmx)")
+            .Some(false)
+        }
+        .Xorps | .Xorpd | .Pxor | .Vpxor | .Vxorps => {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && aot_lo_is_xmm(ins.op(0u8).reg) {
+                let d = aot_lo_xmm_index(ins.op(0u8).reg)
+                if ins.op(1u8).kind == .Reg && ins.op(0u8).reg == ins.op(1u8).reg {
+                    b.push_line("                    xmm[$d] = 0;")
+                } else {
+                    let s = aot_lo_read_op_u128(ins, 1u8, base)
+                    b.push_line("                    xmm[$d] ^= $s;")
+                }
+                return .Some(true)
+            }
+            b.push_line("                    // [AOT_UNIMPLEMENTED] mnemonic=$mn_pascal")
+            .Some(false)
+        }
+        .Pand | .Por | .Pandn => {
+            if ins.op(0u8).kind == .Reg && aot_lo_is_xmm(ins.op(0u8).reg) {
+                let d = aot_lo_xmm_index(ins.op(0u8).reg)
+                let s = aot_lo_read_op_u128(ins, 1u8, base)
+                if mn == .Pand {
+                    b.push_line("                    xmm[$d] &= $s;")
+                } else if mn == .Por {
+                    b.push_line("                    xmm[$d] |= $s;")
+                } else {
+                    b.push_line("                    xmm[$d] = (!xmm[$d]) & ($s);")
+                }
+                return .Some(true)
+            }
+            b.push_line("                    // [AOT_UNIMPLEMENTED] mnemonic=$mn_pascal")
+            .Some(false)
+        }
+        .Paddb | .Paddw | .Paddd | .Paddq | .Psubb | .Psubw | .Psubd | .Psubq
+        | .Psubusb | .Psubusw | .Pcmpeqb | .Pcmpeqw | .Pcmpeqd | .Pmovmskb
+        | .Pshufd | .Psrldq | .Pslldq | .Psllw | .Pslld | .Psllq
+        | .Psrlw | .Psrld | .Psrlq | .Psraw | .Psrad
+        | .Punpcklbw | .Punpcklwd | .Punpckldq | .Punpcklqdq
+        | .Punpckhbw | .Punpckhwd | .Punpckhdq | .Punpckhqdq
+        | .Addss | .Subss | .Mulss | .Divss | .Addsd | .Subsd | .Mulsd | .Divsd
+        | .Ucomiss | .Ucomisd | .Comiss | .Comisd
+        | .Cvtsi2ss | .Cvtsi2sd | .Cvtss2sd | .Cvtsd2ss | .Cvttss2si | .Cvttsd2si => {
+            b.push_line("                    // [AOT_UNIMPLEMENTED] mnemonic=$mn_pascal")
+            .Some(false)
+        }
+        .Cmpxchg => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let src = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            let wr_acc = aot_lo_write_reg_u64(aot_lo_acc_reg(bits), "_old")
+            if aot_lo_is_mem(ins, 0u8) {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk("cas", bits)
+                b.push_line("                    { let _src = ($src) & $mask; let _acc = rax & $mask; let _old = $f($addr, _acc, _src);")
+                aot_lo_emit_add_sub(mut b, bits, "_acc", "_old", "0u64", true, "", false)
+                b.push_line("                    if !zf { $wr_acc } }")
+                return .Some(true)
+            }
+            let dst = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr_dst = aot_lo_write_op_u64(ins, 0u8, bits, "_src", base)
+            b.push_line("                    { let _old = ($dst) & $mask; let _src = ($src) & $mask; let _acc = rax & $mask;")
+            aot_lo_emit_add_sub(mut b, bits, "_acc", "_old", "0u64", true, "", false)
+            b.push_line("                    if zf { $wr_dst } else { $wr_acc } }")
+            .Some(true)
+        }
+        .Cmpxchg8b | .Cmpxchg16b => {
+            if !aot_lo_is_mem(ins, 0u8) { return .Some(false) }
+            let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+            if mn == .Cmpxchg16b {
+                b.push_line("                    { let (_ok, _lo, _hi) = aot_lk_cas128($addr, rax, rdx, rbx, rcx); zf = _ok; if !_ok { rax = _lo; rdx = _hi; } }")
+            } else {
+                b.push_line("                    { let _exp = ((rdx & 0xFFFF_FFFF) << 32) | (rax & 0xFFFF_FFFF); let _new = ((rcx & 0xFFFF_FFFF) << 32) | (rbx & 0xFFFF_FFFF); let _old = aot_lk_cas64($addr, _exp, _new); zf = _old == _exp; if !zf { rax = _old & 0xFFFF_FFFF; rdx = _old >> 32; } }")
+            }
+            .Some(true)
+        }
+        .Xadd => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let mask = aot_lo_mask_lit(bits)
+            let rhs = aot_lo_read_op_u64(ins, 1u8, bits, base)
+            if aot_lo_is_mem(ins, 0u8) {
+                let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+                let f = aot_lo_lk("add", bits)
+                let wr_src = aot_lo_write_op_u64(ins, 1u8, bits, "_old", base)
+                b.push_line("                    { let _bv = ($rhs) & $mask; let _old = $f($addr, _bv);")
+                aot_lo_emit_add_sub(mut b, bits, "_old", "_bv", "0u64", false, "", false)
+                b.push_line("                    $wr_src }")
+                return .Some(true)
+            }
+            let a = aot_lo_read_op_u64(ins, 0u8, bits, base)
+            let wr_src = aot_lo_write_op_u64(ins, 1u8, bits, "_dv", base)
+            let wr_dst = aot_lo_write_op_u64(ins, 0u8, bits, "_sum", base)
+            b.push_line("                    { let _dv = ($a) & $mask; let _bv = ($rhs) & $mask; let _sum = _dv.wrapping_add(_bv) & $mask;")
+            aot_lo_emit_add_sub(mut b, bits, "_dv", "_bv", "0u64", false, "", false)
+            b.push_line("                    $wr_src $wr_dst }")
+            .Some(true)
+        }
+        .Enter => {
+            let alloc: u64 = if ins.op_count > 0u8 && ins.op(0u8).kind == .Imm && ins.op(0u8).width_bits == 16u16 {
+                ins.op(0u8).imm
+            } else {
+                0u64
+            }
+            b.push_line("                    rsp = rsp.wrapping_sub(8); wr64s(rsp, rbp); rbp = rsp; rsp = rsp.wrapping_sub($alloc);")
+            .Some(true)
+        }
+        .Xlatb => {
+            b.push_line("                    { let _idx = rax & 0xFF; let _b = rd8(rbx.wrapping_add(_idx)) as u64; rax = (rax & !0xFF) | _b; }")
+            .Some(true)
+        }
+        .Rdrand | .Rdseed => {
+            let bits = aot_lo_op_bits(ins, 0u8)
+            let wr = aot_lo_write_op_u64(ins, 0u8, bits, "0x9E37_79B9_7F4A_7C15u64", base)
+            b.push_line("                    { $wr cf = true; zf = false; sf = false; of = false; }")
+            .Some(true)
+        }
+        .Xtest => { b.push_line("                    { zf = true; cf = false; sf = false; of = false; }"); .Some(true) }
+        .Syscall | .Sysenter => {
+            let next_va = sc_hex_u64(ins.next_ip(), 16u64, true)
+            b.push_line("                    { let _r10 = if r10 != 0 { r10 } else { rcx }; rcx = 0x$next_va; r11 = 0x202; rax = aot_nt_syscall(rax as u32, _r10, rdx, r8, r9, rsp); }")
+            .Some(true)
+        }
+        .Cpuid => { b.push_line("                    { let (_a, _b, _c, _d) = aot_cpuid(rax as u32, rcx as u32); rax = _a; rbx = _b; rcx = _c; rdx = _d; }"); .Some(true) }
+        .Xgetbv => { b.push_line("                    { rax = 7; rdx = 0; }"); .Some(true) }
+        .Rdtsc => { b.push_line("                    { let _t = aot_read_tsc(false); rax = _t & 0xFFFF_FFFF; rdx = _t >> 32; }"); .Some(true) }
+        .Rdtscp => { b.push_line("                    { let _t = aot_read_tsc(true); rax = _t & 0xFFFF_FFFF; rdx = _t >> 32; rcx = 0; }"); .Some(true) }
+        .Clc => { b.push_line("                    cf = false;"); .Some(true) }
+        .Stc => { b.push_line("                    cf = true;"); .Some(true) }
+        .Cmc => { b.push_line("                    cf = !cf;"); .Some(true) }
+        .Sahf => { b.push_line("                    { let _ah = (rax >> 8) & 0xFF; sf = (_ah & 0x80) != 0; zf = (_ah & 0x40) != 0; cf = (_ah & 1) != 0; }"); .Some(true) }
+        .Lahf => {
+            b.push_line("                    rax = (rax & !0xFF00) | ((sf as u64) << 15) | ((zf as u64) << 14) | (1u64 << 9) | ((cf as u64) << 8);")
+            .Some(false)
+        }
+        .Std => { b.push_line("                    // [AOT_UNIMPLEMENTED] std (DF=1 not modeled)"); .Some(false) }
+        .Stmxcsr => {
+            let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+            b.push_line("                    wr32($addr, 0x1F80);")
+            .Some(true)
+        }
+        .Fnstcw => {
+            let addr = aot_lo_mem_addr_expr(ins, ins.op(0u8).mem, base)
+            b.push_line("                    wr16($addr, 0x027F);")
+            .Some(true)
+        }
+        .Cld | .Fninit | .Fnclex | .Fldcw | .Ldmxcsr
+        | .Clflush | .Clflushopt | .Clwb | .Xend => .Some(true)
+        _ => .None
+    }
+}
+
+/// Lower one decoded x86-64 instruction into Rust statements inside a basic block.
+/// Returns `true` iff lowered with exact semantics (no fallback or approximation).
+priv fn aot_lo_lower_insn(
+    mut b: std.text.Builder,
+    ins: x86_ir.DecodedInsn,
+    ctx: AotLowerCtx,
+    mut terminated: bool,
+) -> bool {
+    let exact = if aot_lo_ctrl_mov(mut b, ins, ctx, mut terminated) is .Some(ok) {
+        ok
+    } else if aot_lo_alu_bit(mut b, ins, ctx.image_base) is .Some(ok) {
+        ok
+    } else if aot_lo_simd_sys(mut b, ins, ctx.image_base) is .Some(ok) {
+        ok
+    } else {
+        let mn_pascal = sc_ascii_pascal_case(ins.mnemonic.to_name())
+        let shape = x86_audit.insn_to_shape(ins)
+        match ctx.ops_index.classify(shape) {
+            .Some(rec) => {
+                if rec.tier == .TrapOrBoundary {
+                    b.push_line("                    return rax;")
+                    terminated = true
+                    true
+                } else {
+                    b.push_line("                    // [AOT_MAPPED:${rec.id}] mnemonic=$mn_pascal (not lowered)")
+                    false
+                }
+            }
+            .None => {
+                b.push_line("                    // [AOT_FALLBACK] mnemonic=$mn_pascal")
+                false
+            }
+        }
+    }
+    let uses_parity = ins.cond is .P | .NP
+    exact && !uses_parity
+}

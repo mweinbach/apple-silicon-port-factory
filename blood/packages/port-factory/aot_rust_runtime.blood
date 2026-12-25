@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Data model, Win64 IAT calling-convention arity classification, static PE32+
+/// callback-root discovery, and Rust runtime-prelude/directory emitters for the
+/// standalone `port-factory aot` and `port-factory aot-crate` compiler.
+///
+/// Mirrors `crates/port-factory/src/aot/abi.rs` and `runtime.rs`.
+namespace port_factory
+
+/// Win64 calling-convention bridge classification for an IAT import in standalone AOT code.
+@derive(Copy, Eq, Show)
+pub enum IatCallAbi {
+    IntArgs(u8)
+    Fallback
+}
+
+pub fn IatCallAbi.int_arity(abi: IatCallAbi) -> Option<u8> {
+    match abi {
+        .IntArgs(n) => .Some(n)
+        .Fallback => .None
+    }
+}
+
+pub fn IatCallAbi.debug_str(abi: IatCallAbi) -> str {
+    match abi {
+        .IntArgs(n) => "IntArgs($n)"
+        .Fallback => "Fallback"
+    }
+}
+
+/// A bound import slot in the PE's Import Address Table (IAT).
+@derive(Eq, Show)
+pub struct AotImportBinding {
+    pub iat_rva: u32
+    pub raw_dll: str
+    pub canonical_dll: str
+    pub symbol: str
+    pub rust_path: Option<str>
+    pub category: str
+    pub call_abi: IatCallAbi
+}
+
+/// One discovered executable callback or EH continuation root in the PE image.
+@derive(Eq, Show)
+pub struct AotCallbackRoot {
+    pub rva: u32
+    pub kind: str
+    pub is_eh_continuation: bool
+}
+
+/// Metadata for a single lifted function in the PE image.
+@derive(Eq, Show)
+pub struct AotFunctionMeta {
+    pub begin_rva: u32
+    pub end_rva: u32
+    pub rust_ident: str
+    pub export_names: Vec<str>
+    pub iat_thunk_rva: Option<u32>
+    pub block_count: u64
+    pub instruction_count: u64
+    pub lowered_instructions: u64
+    pub fallback_instructions: u64
+}
+
+/// Statistics and generated Rust source from AOT-compiling a PE32+ binary.
+pub struct AotModuleOutput {
+    pub binary_name: str
+    pub image_base: u64
+    pub size_of_image: u32
+    pub entry_rva: u32
+    pub functions: Vec<AotFunctionMeta>
+    pub imports: Vec<AotImportBinding>
+    pub callback_roots: Vec<AotCallbackRoot>
+    pub eh_continuations: Vec<u32>
+    pub total_instructions: u64
+    pub lowered_instructions: u64
+    pub fallback_instructions: u64
+    pub rust_source: str
+}
+
+pub fn AotModuleOutput.lowering_coverage_pct(out: AotModuleOutput) -> f64 {
+    if out.total_instructions == 0u64 {
+        100.0f64
+    } else {
+        (out.lowered_instructions.to_f64() * 100.0f64) / out.total_instructions.to_f64()
+    }
+}
+
+/// Options controlling the standalone PE-to-Rust AOT compiler.
+pub struct AotRustOptions {
+    pub emit_win64_abi_attr: bool = true
+    pub filter_rvas: Set<u32>
+    pub max_functions: u64 = 0u64
+}
+
+pub fn AotRustOptions.default() -> AotRustOptions {
+    AotRustOptions {
+        emit_win64_abi_attr: true
+        filter_rvas: Set.new()
+        max_functions: 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win64 IAT arity classification (split to keep every match compact)
+// ---------------------------------------------------------------------------
+
+priv fn aot_rt_normalize_iat_sym(canonical_dll: str, symbol: str) -> str {
+    if canonical_dll == "comctl32.dll" || canonical_dll == "uxtheme.dll" {
+        if symbol == "#410" || symbol == "ordinal_410" { return "SetWindowSubclass" }
+        if symbol == "#411" || symbol == "ordinal_411" { return "GetWindowSubclass" }
+        if symbol == "#412" || symbol == "ordinal_412" { return "RemoveWindowSubclass" }
+        if symbol == "#413" || symbol == "ordinal_413" { return "DefSubclassProc" }
+    }
+    symbol.clone()
+}
+
+priv fn aot_rt_arity_0(sym: str) -> Option<u8> {
+    match sym {
+        "GetLastError" | "GetCurrentProcess" | "GetCurrentProcessId"
+        | "GetCurrentThread" | "GetCurrentThreadId" | "GetTickCount"
+        | "GetTickCount64" | "IsDebuggerPresent" | "SwitchToThread"
+        | "TlsAlloc" | "CoUninitialize" | "OleUninitialize"
+        | "RoUninitialize" | "InitCommonControls" | "abort"
+        | "_cexit" | "_errno" => .Some(0u8)
+        _ => .None
+    }
+}
+
+priv fn aot_rt_arity_1(sym: str) -> Option<u8> {
+    match sym {
+        "SetLastError" | "CloseHandle" | "FreeLibrary"
+        | "LoadLibraryA" | "LoadLibraryW" | "GetModuleHandleA" | "GetModuleHandleW"
+        | "SetDefaultDllDirectories" | "AddDllDirectory" | "RemoveDllDirectory"
+        | "SetDllDirectoryA" | "SetDllDirectoryW" | "DisableThreadLibraryCalls"
+        | "Sleep" | "ExitProcess" | "ExitThread"
+        | "TlsFree" | "TlsGetValue" | "FlsAlloc" | "FlsFree" | "FlsGetValue"
+        | "SetEvent" | "ResetEvent"
+        | "InitializeCriticalSection" | "DeleteCriticalSection"
+        | "EnterCriticalSection" | "LeaveCriticalSection" | "TryEnterCriticalSection"
+        | "InitializeSRWLock" | "AcquireSRWLockExclusive" | "ReleaseSRWLockExclusive"
+        | "AcquireSRWLockShared" | "ReleaseSRWLockShared"
+        | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
+        | "GetSystemTimeAsFileTime" | "IsProcessorFeaturePresent"
+        | "OutputDebugStringA" | "OutputDebugStringW"
+        | "EncodePointer" | "DecodePointer" | "RtlCaptureContext"
+        | "UnhandledExceptionFilter" | "SetUnhandledExceptionFilter" => .Some(1u8)
+        _ => match sym {
+            "CoInitialize" | "OleInitialize" | "RoInitialize" | "CoRevokeClassObject"
+            | "CoTaskMemAlloc" | "CoTaskMemFree"
+            | "RegisterClassA" | "RegisterClassW" | "RegisterClassExA" | "RegisterClassExW"
+            | "DispatchMessageA" | "DispatchMessageW" | "TranslateMessage"
+            | "DestroyWindow" | "IsWindow" | "InitCommonControlsEx"
+            | "malloc" | "free" | "strlen" | "wcslen"
+            | "atexit" | "_onexit" | "_crt_atexit" | "_crt_at_quick_exit"
+            | "exit" | "_amsg_exit" | "_lock" | "_unlock" | "_close"
+            | "fclose" | "fflush" | "ferror" | "feof" | "clearerr"
+            | "getc" | "puts" | "strerror" => .Some(1u8)
+            _ => .None
+        }
+    }
+}
+
+priv fn aot_rt_arity_2(sym: str) -> Option<u8> {
+    match sym {
+        "GetProcAddress" | "TlsSetValue" | "FlsSetValue"
+        | "WaitForSingleObject" | "SleepEx" | "TerminateProcess"
+        | "FreeLibraryAndExitThread" | "FreeLibraryWhenCallbackReturns"
+        | "CoInitializeEx" | "AddVectoredExceptionHandler" | "AddVectoredContinueHandler"
+        | "RemoveVectoredExceptionHandler" | "RemoveVectoredContinueHandler"
+        | "EndDialog" | "GetDlgItem" | "GetDlgCtrlID"
+        | "IsDialogMessageA" | "IsDialogMessageW" | "EnumWindows" | "KillTimer"
+        | "GetWindowLongPtrA" | "GetWindowLongPtrW" | "GetClassLongPtrA" | "GetClassLongPtrW"
+        | "ShowWindow" | "EnableWindow"
+        | "calloc" | "realloc" | "strcmp" | "strcpy" | "strcat"
+        | "strchr" | "strrchr" | "strstr"
+        | "fopen" | "fdopen" | "ftell" | "fputc" | "putc" | "ungetc"
+        | "_initterm" | "_initterm_e" | "_register_onexit_function"
+        | "_fstati64" | "_fstat64" | "_stat64" => .Some(2u8)
+        _ => .None
+    }
+}
+
+priv fn aot_rt_arity_3_4(sym: str) -> Option<u8> {
+    match sym {
+        "LoadLibraryExA" | "LoadLibraryExW" | "GetModuleHandleExA" | "GetModuleHandleExW"
+        | "GetModuleFileNameA" | "GetModuleFileNameW"
+        | "VirtualFree" | "VirtualQuery" | "HeapAlloc" | "HeapFree"
+        | "QueueUserAPC" | "QueueUserWorkItem" | "RtlQueueWorkItem"
+        | "CreateThreadpoolWork" | "TrySubmitThreadpoolCallback"
+        | "CreateThreadpoolTimer" | "CreateThreadpoolWait"
+        | "WaitForSingleObjectEx" | "RtlLookupFunctionEntry" | "RemoveWindowSubclass"
+        | "SetWindowLongPtrA" | "SetWindowLongPtrW" | "SetClassLongPtrA" | "SetClassLongPtrW"
+        | "SetDlgItemTextA" | "SetDlgItemTextW" | "EnumChildWindows" | "EnumThreadWindows"
+        | "RoGetActivationFactory" | "memcpy" | "memmove" | "memset" | "memcmp" | "memchr"
+        | "strncmp" | "strncpy" | "_beginthread" | "_open" | "_wopen"
+        | "_read" | "_write" | "_lseek" | "_lseeki64"
+        | "fseek" | "fgets" | "wcstombs" | "__dllonexit" => .Some(3u8)
+        _ => match sym {
+            "VirtualAlloc" | "VirtualProtect" | "HeapReAlloc"
+            | "CreateEventA" | "CreateEventW" | "CreateEventExA" | "CreateEventExW"
+            | "WaitForMultipleObjects" | "RaiseException"
+            | "LdrLoadDll" | "LdrGetProcedureAddress" | "CreateThreadpoolIo" | "QueueUserAPC2"
+            | "SetWindowSubclass" | "GetWindowSubclass" | "DefSubclassProc"
+            | "DefWindowProcA" | "DefWindowProcW" | "DefDlgProcA" | "DefDlgProcW"
+            | "SendMessageA" | "SendMessageW" | "PostMessageA" | "PostMessageW"
+            | "GetMessageA" | "GetMessageW" | "SetTimer"
+            | "GetDlgItemTextA" | "GetDlgItemTextW" | "SetDlgItemInt" | "GetDlgItemInt"
+            | "EnumDisplayMonitors" | "SetWindowsHookExA" | "SetWindowsHookExW"
+            | "fread" | "fwrite" | "vsnprintf" | "_vsnprintf" => .Some(4u8)
+            _ => .None
+        }
+    }
+}
+
+priv fn aot_rt_arity_5_plus(sym: str) -> Option<u8> {
+    match sym {
+        "ReadFileEx" | "WriteFileEx" | "ReadFile" | "WriteFile"
+        | "VirtualProtectEx" | "MapViewOfFile" | "WaitForMultipleObjectsEx"
+        | "CoCreateInstance" | "CoGetClassObject" | "CoRegisterClassObject"
+        | "DialogBoxParamA" | "DialogBoxParamW" | "DialogBoxIndirectParamA" | "DialogBoxIndirectParamW"
+        | "CreateDialogParamA" | "CreateDialogParamW" | "CreateDialogIndirectParamA" | "CreateDialogIndirectParamW"
+        | "PeekMessageA" | "PeekMessageW" | "SendDlgItemMessageA" | "SendDlgItemMessageW"
+        | "CallWindowProcA" | "CallWindowProcW" | "LdrGetProcedureAddressEx" | "timeSetEvent" => .Some(5u8)
+        "CreateThread" | "_beginthreadex" | "RegisterWaitForSingleObject" | "RtlRegisterWait"
+        | "RtlInstallFunctionTableCallback" | "SetWaitableTimer"
+        | "CreateFileMappingA" | "CreateFileMappingW"
+        | "GetQueuedCompletionStatusEx" | "MultiByteToWideChar" => .Some(6u8)
+        "CreateFileA" | "CreateFileW" | "CreateTimerQueueTimer" | "SetWaitableTimerEx" => .Some(7u8)
+        "WideCharToMultiByte" | "DeviceIoControl" | "RtlVirtualUnwind" => .Some(8u8)
+        "CreateProcessA" | "CreateProcessW" => .Some(10u8)
+        "CreateWindowExA" | "CreateWindowExW" => .Some(12u8)
+        _ => .None
+    }
+}
+
+/// Classify a canonical `(dll, symbol)` IAT import for the standalone emitter's ABI bridge.
+pub fn classify_iat_abi(canonical_dll: str, symbol: str) -> IatCallAbi {
+    let norm = aot_rt_normalize_iat_sym(canonical_dll, symbol)
+    if aot_rt_arity_0(norm) is .Some(n) { return .IntArgs(n) }
+    if aot_rt_arity_1(norm) is .Some(n) { return .IntArgs(n) }
+    if aot_rt_arity_2(norm) is .Some(n) { return .IntArgs(n) }
+    if aot_rt_arity_3_4(norm) is .Some(n) { return .IntArgs(n) }
+    if aot_rt_arity_5_plus(norm) is .Some(n) { return .IntArgs(n) }
+    .Fallback
+}
+
+// ---------------------------------------------------------------------------
+// Static PE32+ callback root & EH continuation discovery
+// ---------------------------------------------------------------------------
+
+priv fn aot_rt_in_ranges(ranges: [(u32, u32)], rva: u32) -> bool {
+    for pair in ranges {
+        if rva >= pair.0 && rva < pair.1 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn aot_rt_range_hi(ranges: [(u32, u32)], rva: u32) -> Option<u32> {
+    for pair in ranges {
+        if rva >= pair.0 && rva < pair.1 {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn aot_rt_va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Option<u32> {
+    if va < image_base {
+        return .None
+    }
+    let rel = va - image_base
+    if rel < size_of_image.to_u64() {
+        .Some(rel.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn aot_rt_is_plausible_code(
+    pe: pe_image.Pe,
+    exec_ranges: [(u32, u32)],
+    image_base: u64,
+    rva: u32,
+) -> bool {
+    let .Some(hi) = aot_rt_range_hi(exec_ranges, rva) else { return false }
+    let .Ok(b0) = try pe.bytes_at(rva, 1u64) else { return false }
+    if b0[0u64] == 0xCCu8 {
+        return false
+    }
+    let avail = std.num.min((hi - rva).to_u64(), 15u64)
+    let .Ok(slice) = try pe.bytes_at(rva, avail) else { return false }
+    if slice.len() >= 2u64 && slice[0u64] == 0x00u8 && slice[1u64] == 0x00u8 {
+        return false
+    }
+    let rip = std.u64.wrapping_add(image_base, rva.to_u64())
+    match move x86_decode_ext.decode_ir(slice, rip) {
+        .Ok(ins) => ins.is_valid()
+        .Err(_) => false
+    }
+}
+
+priv fn aot_rt_rd32(pe: pe_image.Pe, rva: u32) -> Option<u32> {
+    match (try pe.u32_at(rva)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn aot_rt_rd64(pe: pe_image.Pe, rva: u32) -> Option<u64> {
+    match (try pe.u64_at(rva)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn aot_rt_push_root(mut roots: Vec<AotCallbackRoot>, rva: u32, kind: str, is_eh: bool) {
+    roots.push(AotCallbackRoot { rva, kind: kind.clone(), is_eh_continuation: is_eh })
+}
+
+priv fn aot_rt_cmp_root(a: AotCallbackRoot, b: AotCallbackRoot) -> Ordering {
+    let c0 = factory_catalogs.cmp_u64(a.rva.to_u64(), b.rva.to_u64())
+    let c1 = factory_catalogs.then_cmp(c0, std.text.cmp(a.kind, b.kind))
+    let ea: u64 = if a.is_eh_continuation { 1u64 } else { 0u64 }
+    let eb: u64 = if b.is_eh_continuation { 1u64 } else { 0u64 }
+    factory_catalogs.then_cmp(c1, factory_catalogs.cmp_u64(ea, eb))
+}
+
+@derive(Copy, Eq)
+priv enum TrackVal {
+    Unknown
+    Va(u64)
+    StackOff(i64)
+    Scalar(i64)
+}
+
+priv fn aot_rt_direct_callback_arg(norm_sym: str) -> Option<(u8, str)> {
+    match norm_sym {
+        "CreateThread" | "_beginthreadex" => .Some((2u8, "worker"))
+        "_beginthread" | "CreateThreadpoolWork" | "TrySubmitThreadpoolCallback"
+        | "QueueUserWorkItem" | "RtlQueueWorkItem" => .Some((0u8, "worker"))
+        "CreateThreadpoolTimer" => .Some((0u8, "timer"))
+        "CreateTimerQueueTimer" | "timeSetEvent" => .Some((2u8, "timer"))
+        "SetTimer" | "SetWaitableTimer" | "SetWaitableTimerEx" => .Some((3u8, "timer"))
+        "CreateThreadpoolWait" => .Some((0u8, "wait"))
+        "RegisterWaitForSingleObject" | "RtlRegisterWait" => .Some((2u8, "wait"))
+        "QueueUserAPC" | "QueueUserAPC2" => .Some((0u8, "apc"))
+        "CreateThreadpoolIo" => .Some((1u8, "apc"))
+        "ReadFileEx" | "WriteFileEx" => .Some((4u8, "apc"))
+        "FlsAlloc" => .Some((0u8, "fls"))
+        "SetWindowSubclass" | "SetWindowsHookExW" | "SetWindowsHookExA"
+        | "EnumChildWindows" => .Some((1u8, "wndproc"))
+        "EnumWindows" | "EnumThreadWindows" => .Some((0u8, "wndproc"))
+        "EnumDisplayMonitors" => .Some((2u8, "wndproc"))
+        "DialogBoxParamW" | "DialogBoxParamA" | "DialogBoxIndirectParamW"
+        | "DialogBoxIndirectParamA" | "CreateDialogParamW" | "CreateDialogParamA"
+        | "CreateDialogIndirectParamW" | "CreateDialogIndirectParamA" => .Some((3u8, "wndproc"))
+        "atexit" | "_onexit" | "_crt_atexit" | "_crt_at_quick_exit" => .Some((0u8, "crt_ctor_dtor"))
+        "_register_onexit_function" => .Some((1u8, "crt_ctor_dtor"))
+        "AddVectoredExceptionHandler" | "AddVectoredContinueHandler" => .Some((1u8, "unwind_handler"))
+        "SetUnhandledExceptionFilter" => .Some((0u8, "unwind_handler"))
+        "RtlInstallFunctionTableCallback" => .Some((3u8, "unwind_handler"))
+        _ => .None
+    }
+}
+
+priv fn aot_rt_scan_com_vtable(
+    pe: pe_image.Pe,
+    exec_ranges: [(u32, u32)],
+    image_base: u64,
+    size_of_image: u32,
+    vt_rva: u32,
+    mut scanned: Set<u32>,
+    mut roots: Vec<AotCallbackRoot>,
+) {
+    if !scanned.insert(vt_rva) {
+        return
+    }
+    let slots: Vec<u32> = []
+    for i in 0u32..32u32 {
+        let .Some(va) = aot_rt_rd64(pe, std.u32.saturating_add(vt_rva, i * 8u32)) else { break }
+        let .Some(rva) = aot_rt_va_to_rva(va, image_base, size_of_image) else { break }
+        if !aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+            break
+        }
+        slots.push(rva)
+    }
+    if slots.len() >= 3u64 {
+        for rva in slots {
+            aot_rt_push_root(mut roots, rva, "com_sink", false)
+        }
+    }
+}
+
+priv fn aot_rt_imm_i64(op: x86_ir.Operand) -> Option<i64> {
+    if op.kind != .Imm {
+        return .None
+    }
+    let v = op.imm
+    let s: i64 = match op.width_bits {
+        8u16 => {
+            let b = v & 0xFFu64
+            if (b & 0x80u64) != 0u64 { (b | 0xFFFF_FFFF_FFFF_FF00u64).cast_signed() } else { b.cast_signed() }
+        }
+        16u16 => {
+            let w = v & 0xFFFFu64
+            if (w & 0x8000u64) != 0u64 { (w | 0xFFFF_FFFF_FFFF_0000u64).cast_signed() } else { w.cast_signed() }
+        }
+        32u16 => (v & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()
+        _ => v.cast_signed()
+    }
+    .Some(s)
+}
+
+priv fn aot_rt_track_arg(regs: [TrackVal; 16], stack: Map<i64, TrackVal>, idx: u8) -> TrackVal {
+    match idx {
+        0u8 => regs[1u64]
+        1u8 => regs[2u64]
+        2u8 => regs[8u64]
+        3u8 => regs[9u64]
+        n => {
+            let off = 0x20i64 + (n - 4u8).to_i64() * 8i64
+            stack.get_cloned(off) ?? .Unknown
+        }
+    }
+}
+
+priv fn aot_rt_discover_static_tables(
+    pe: pe_image.Pe,
+    exec_ranges: [(u32, u32)],
+    image_base: u64,
+    size_of_image: u32,
+    mut roots: Vec<AotCallbackRoot>,
+) {
+    // 1. TLS callbacks (DataDirectory[9]).
+    if (try pe.tls()) is .Ok(.Some(tls)) {
+        if aot_rt_va_to_rva(tls.callbacks_va, image_base, size_of_image) is .Some(tbl_rva) {
+            for i in 0u32..1024u32 {
+                let .Some(va) = aot_rt_rd64(pe, std.u32.saturating_add(tbl_rva, i * 8u32)) else { break }
+                if va == 0u64 { break }
+                if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                    if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                        aot_rt_push_root(mut roots, rva, "tls_callback", false)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. .pdata unwind handlers + C_SCOPE_TABLE handlers & continuations.
+    if (try pe.runtime_functions()) is .Ok(rfs) {
+        for rf in rfs {
+            if rf.begin_rva >= rf.end_rva || rf.unwind_rva == 0u32 || (rf.unwind_rva & 1u32) != 0u32 {
+                continue
+            }
+            let .Ok(hdr) = try pe.bytes_at(rf.unwind_rva, 4u64) else { continue }
+            let flags = hdr[0u64] >> 3u8
+            if (flags & 4u8) != 0u8 || (flags & 3u8) == 0u8 {
+                continue
+            }
+            let count_codes = hdr[2u64].to_u32()
+            let aligned_codes = (count_codes + 1u32) & 0xFFFF_FFFEu32
+            let handler_off = std.u32.saturating_add(rf.unwind_rva, 4u32 + aligned_codes * 2u32)
+            if aot_rt_rd32(pe, handler_off) is .Some(hrva) && hrva != 0u32 {
+                if aot_rt_is_plausible_code(pe, exec_ranges, image_base, hrva) {
+                    aot_rt_push_root(mut roots, hrva, "unwind_handler", false)
+                }
+            }
+            let scope_off = std.u32.saturating_add(handler_off, 4u32)
+            if aot_rt_rd32(pe, scope_off) is .Some(count) && count > 0u32 && count <= 256u32 {
+                let all_valid = for si in 0u32..count {
+                    let rec = std.u32.saturating_add(scope_off, 4u32 + si * 16u32)
+                    let .Some(sb) = aot_rt_rd32(pe, rec) else { break false }
+                    let .Some(se) = aot_rt_rd32(pe, std.u32.saturating_add(rec, 4u32)) else { break false }
+                    if !(sb >= rf.begin_rva && sb < se && se <= rf.end_rva) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_valid {
+                    for si in 0u32..count {
+                        let rec = std.u32.saturating_add(scope_off, 4u32 + si * 16u32)
+                        if aot_rt_rd32(pe, std.u32.saturating_add(rec, 8u32)) is .Some(sh) && sh > 1u32 {
+                            if aot_rt_is_plausible_code(pe, exec_ranges, image_base, sh) {
+                                aot_rt_push_root(mut roots, sh, "unwind_handler", false)
+                            }
+                        }
+                        if aot_rt_rd32(pe, std.u32.saturating_add(rec, 12u32)) is .Some(sj)
+                            && sj != 0u32 && sj >= rf.begin_rva && sj < rf.end_rva
+                        {
+                            if aot_rt_is_plausible_code(pe, exec_ranges, image_base, sj) {
+                                aot_rt_push_root(mut roots, sj, "eh_continuation", true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Load Config Directory (DataDirectory[10]): CFG functions + EH continuations.
+    let lc_dir = pe.headers.dir(10u64)
+    if lc_dir.rva != 0u32 && lc_dir.size >= 4u32 {
+        if aot_rt_rd32(pe, lc_dir.rva) is .Some(lc_size) && lc_size >= 0x94u32 {
+            let guard_flags = aot_rt_rd32(pe, std.u32.saturating_add(lc_dir.rva, 0x90u32)) ?? 0u32
+            let extra = (guard_flags & 0xF000_0000u32) >> 28u32
+            let stride = 4u32 + extra
+            if (guard_flags & 0x0000_0400u32) != 0u32 {
+                if aot_rt_rd64(pe, std.u32.saturating_add(lc_dir.rva, 0x80u32)) is .Some(tbl_va)
+                    && aot_rt_rd64(pe, std.u32.saturating_add(lc_dir.rva, 0x88u32)) is .Some(count)
+                {
+                    if aot_rt_va_to_rva(tbl_va, image_base, size_of_image) is .Some(tbl_rva) {
+                        let lim = std.num.min(count, 262_144u64).to_u32()
+                        for i in 0u32..lim {
+                            if aot_rt_rd32(pe, std.u32.saturating_add(tbl_rva, std.u32.saturating_mul(i, stride))) is .Some(rva) {
+                                if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                    aot_rt_push_root(mut roots, rva, "cfg_target", false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if lc_size >= 0x120u32 && (guard_flags & 0x0040_0000u32) != 0u32 {
+                if aot_rt_rd64(pe, std.u32.saturating_add(lc_dir.rva, 0x110u32)) is .Some(tbl_va)
+                    && aot_rt_rd64(pe, std.u32.saturating_add(lc_dir.rva, 0x118u32)) is .Some(count)
+                {
+                    if aot_rt_va_to_rva(tbl_va, image_base, size_of_image) is .Some(tbl_rva) {
+                        let lim = std.num.min(count, 262_144u64).to_u32()
+                        for i in 0u32..lim {
+                            if aot_rt_rd32(pe, std.u32.saturating_add(tbl_rva, std.u32.saturating_mul(i, stride))) is .Some(rva) {
+                                if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                    aot_rt_push_root(mut roots, rva, "eh_continuation", true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. .CRT* constructor / destructor pointer arrays.
+    for sec in pe.sections {
+        if sec.name.starts_with(".CRT") && sec.raw_size >= 8u32 {
+            let end = std.u32.saturating_add(sec.rva, std.num.min(sec.raw_size, sec.mem_size()))
+            let off = std.u32.saturating_add(sec.rva, 7u32) & 0xFFFF_FFF8u32
+            while std.u32.saturating_add(off, 8u32) <= end && off < end {
+                if aot_rt_rd64(pe, off) is .Some(va) {
+                    if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                        if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                            aot_rt_push_root(mut roots, rva, "crt_ctor_dtor", false)
+                        }
+                    }
+                }
+                if off > std.u32.MAX - 8u32 { break }
+                off += 8u32
+            }
+        }
+    }
+
+    // 5. DIR64 base relocations pointing into executable code.
+    let reloc_dir = pe.headers.dir(5u64)
+    if reloc_dir.rva != 0u32 && reloc_dir.size >= 8u32 {
+        if (try pe.bytes_at(reloc_dir.rva, reloc_dir.size.to_u64())) is .Ok(rb) {
+            let pos: u64 = 0u64
+            while pos + 8u64 <= rb.len() {
+                let page_rva = (try port_bytes.read_u32_le(rb, pos)).ok() ?? 0u32
+                let blk_sz = ((try port_bytes.read_u32_le(rb, pos + 4u64)).ok() ?? 0u32).to_u64()
+                if blk_sz < 8u64 || pos + blk_sz > rb.len() {
+                    break
+                }
+                let ep = pos + 8u64
+                while ep + 2u64 <= pos + blk_sz {
+                    let ent = (try port_bytes.read_u16_le(rb, ep)).ok() ?? 0u16
+                    if (ent >> 12u16) == 10u16 {
+                        let slot_rva = std.u32.wrapping_add(page_rva, (ent & 0x0FFFu16).to_u32())
+                        if aot_rt_rd64(pe, slot_rva) is .Some(va) {
+                            if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                                if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                    aot_rt_push_root(mut roots, rva, "reloc_code_ptr", false)
+                                }
+                            }
+                        }
+                    }
+                    ep += 2u64
+                }
+                pos += blk_sz
+            }
+        }
+    }
+}
+
+priv fn aot_rt_discover_pe_callback_roots(
+    pe: pe_image.Pe,
+    exec_ranges: [(u32, u32)],
+    imports: [AotImportBinding],
+    import_idx_by_rva: Map<u32, u64>,
+    iat_thunks: Map<u32, u32>,
+) -> Vec<AotCallbackRoot> {
+    let image_base = pe.headers.image_base
+    let size_of_image = pe.headers.size_of_image
+    let roots: Vec<AotCallbackRoot> = []
+    aot_rt_discover_static_tables(pe, exec_ranges, image_base, size_of_image, mut roots)
+
+    let data_ranges: Vec<(u32, u32)> = []
+    for s in pe.sections {
+        if !s.is_exec() && (s.characteristics & pe_image.consts.IMAGE_SCN_CNT_CODE) == 0u32 && s.raw_size > 0u32 {
+            data_ranges.push((s.rva, std.u32.saturating_add(s.rva, std.num.min(s.raw_size, s.mem_size()))))
+        }
+    }
+    let scanned_vtables: Set<u32> = Set.new()
+
+    // 6. Static callback registration call sites & COM vtable stores.
+    for pair in exec_ranges {
+        let sec_lo = pair.0
+        let sec_len = (pair.1 - pair.0).to_u64()
+        let .Ok(code) = try pe.bytes_at(sec_lo, sec_len) else { continue }
+        let regs: [TrackVal; 16] = [.Unknown; 16]
+        let stack: Map<i64, TrackVal> = Map.new()
+        let pos: u64 = 0u64
+        while pos < code.len() {
+            let rip = std.u64.wrapping_add(std.u64.wrapping_add(image_base, sec_lo.to_u64()), pos)
+            let rem = code.len() - pos
+            let win = code[pos..(pos + std.num.min(rem, x86_decode_ext.MAX_INSN_LEN))]
+            let ins = match move x86_decode_ext.decode_ir(win, rip) {
+                .Ok(v) if v.is_valid() && v.len.to_u64() > 0u64 && v.len.to_u64() <= rem => v
+                _ => {
+                    regs = [.Unknown; 16]
+                    stack.clear()
+                    pos += 1u64
+                    continue
+                }
+            }
+            pos += ins.len.to_u64()
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            match ins.mnemonic {
+                .Lea => {
+                    if op0.kind == .Reg && op1.kind == .Mem {
+                        if op0.reg.gpr_index() is .Some(d) {
+                            regs[d.to_u64()] = if op1.mem.is_ip_rel() {
+                                .Va(aot_lo_ip_rel_va(ins, op1.mem))
+                            } else if op1.mem.base == .RSP && op1.mem.index == .None {
+                                .StackOff(op1.mem.disp)
+                            } else {
+                                .Unknown
+                            }
+                        }
+                    }
+                }
+                .Mov => {
+                    if op0.kind == .Reg && op1.kind == .Reg {
+                        if op0.reg.gpr_index() is .Some(d) && op1.reg.gpr_index() is .Some(s) {
+                            regs[d.to_u64()] = regs[s.to_u64()]
+                        }
+                    } else if op0.kind == .Reg && op1.kind == .Imm {
+                        if op0.reg.gpr_index() is .Some(d) && aot_rt_imm_i64(op1) is .Some(imm) {
+                            let u = imm.cast_unsigned()
+                            regs[d.to_u64()] = if aot_rt_va_to_rva(u, image_base, size_of_image).is_some() {
+                                .Va(u)
+                            } else {
+                                .Scalar(imm)
+                            }
+                        }
+                    } else if op0.kind == .Mem && op1.kind == .Reg {
+                        if op1.reg.gpr_index() is .Some(s) {
+                            let val = regs[s.to_u64()]
+                            if op0.mem.base == .RSP && op0.mem.index == .None {
+                                let off = op0.mem.disp
+                                if off >= 0i64 && off <= 0x200i64 {
+                                    stack.insert(off, val)
+                                }
+                            } else if op0.mem.base.gpr_index() is .Some(bi) && op0.mem.index == .None {
+                                if regs[bi.to_u64()] is .StackOff(so) {
+                                    let off = std.i64.wrapping_add(so, op0.mem.disp)
+                                    if off >= 0i64 && off <= 0x200i64 {
+                                        stack.insert(off, val)
+                                    }
+                                }
+                                if op0.mem.disp == 0i64 && val is .Va(vt_va) {
+                                    if aot_rt_va_to_rva(vt_va, image_base, size_of_image) is .Some(vt_rva) {
+                                        if aot_rt_in_ranges(data_ranges.view_of(), vt_rva) {
+                                            aot_rt_scan_com_vtable(pe, exec_ranges, image_base, size_of_image, vt_rva, mut scanned_vtables, mut roots)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .Xor => {
+                    if op0.kind == .Reg && op1.kind == .Reg {
+                        if op0.reg.gpr_index() is .Some(d) && op1.reg.gpr_index() is .Some(s) {
+                            regs[d.to_u64()] = if d == s { .Scalar(0i64) } else { .Unknown }
+                        }
+                    }
+                }
+                .Call => {
+                    let iat_rva: Option<u32> = if op0.kind == .Mem && op0.mem.is_ip_rel() {
+                        aot_rt_va_to_rva(aot_lo_ip_rel_va(ins, op0.mem), image_base, size_of_image)
+                    } else if op0.kind == .NearBranch {
+                        match aot_rt_va_to_rva(op0.imm, image_base, size_of_image) {
+                            .Some(tr) => iat_thunks.get_cloned(tr)
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if iat_rva is .Some(ir) && import_idx_by_rva.get_cloned(ir) is .Some(ii) {
+                        let imp = imports[ii]
+                        let norm_sym = if (imp.canonical_dll == "comctl32.dll" || imp.canonical_dll == "uxtheme.dll")
+                            && (imp.symbol == "#410" || imp.symbol == "ordinal_410")
+                        {
+                            "SetWindowSubclass"
+                        } else {
+                            imp.symbol.clone()
+                        }
+                        if aot_rt_direct_callback_arg(norm_sym) is .Some((arg_idx, kind)) {
+                            if aot_rt_track_arg(regs, stack, arg_idx) is .Va(va) {
+                                if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                                    if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                        aot_rt_push_root(mut roots, rva, kind, false)
+                                    }
+                                }
+                            }
+                        } else if norm_sym == "RegisterClassW" || norm_sym == "RegisterClassA"
+                            || norm_sym == "RegisterClassExW" || norm_sym == "RegisterClassExA"
+                        {
+                            match aot_rt_track_arg(regs, stack, 0u8) {
+                                .StackOff(so) => {
+                                    if stack.get_cloned(std.i64.wrapping_add(so, 8i64)) is .Some(.Va(va)) {
+                                        if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                                            if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                                aot_rt_push_root(mut roots, rva, "wndproc", false)
+                                            }
+                                        }
+                                    }
+                                }
+                                .Va(va) => {
+                                    if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(srva) {
+                                        if aot_rt_rd64(pe, std.u32.saturating_add(srva, 8u32)) is .Some(wp_va) {
+                                            if aot_rt_va_to_rva(wp_va, image_base, size_of_image) is .Some(rva) {
+                                                if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                                    aot_rt_push_root(mut roots, rva, "wndproc", false)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if norm_sym == "SetWindowLongPtrW" || norm_sym == "SetWindowLongPtrA" {
+                            if aot_rt_track_arg(regs, stack, 1u8) is .Scalar(-4i64) | .Scalar(8i64) {
+                                if aot_rt_track_arg(regs, stack, 2u8) is .Va(va) {
+                                    if aot_rt_va_to_rva(va, image_base, size_of_image) is .Some(rva) {
+                                        if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                            aot_rt_push_root(mut roots, rva, "wndproc", false)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if norm_sym == "_initterm" || norm_sym == "_initterm_e" {
+                            if aot_rt_track_arg(regs, stack, 0u8) is .Va(lo_va)
+                                && aot_rt_track_arg(regs, stack, 1u8) is .Va(hi_va)
+                            {
+                                if aot_rt_va_to_rva(lo_va, image_base, size_of_image) is .Some(r_lo)
+                                    && aot_rt_va_to_rva(hi_va, image_base, size_of_image) is .Some(r_hi)
+                                {
+                                    if r_lo < r_hi && (r_hi - r_lo) <= 0x10_000u32 {
+                                        let p = r_lo
+                                        while std.u32.saturating_add(p, 8u32) <= r_hi && p < r_hi {
+                                            if aot_rt_rd64(pe, p) is .Some(cb_va) {
+                                                if aot_rt_va_to_rva(cb_va, image_base, size_of_image) is .Some(rva) {
+                                                    if aot_rt_is_plausible_code(pe, exec_ranges, image_base, rva) {
+                                                        aot_rt_push_root(mut roots, rva, "crt_ctor_dtor", false)
+                                                    }
+                                                }
+                                            }
+                                            if p > std.u32.MAX - 8u32 { break }
+                                            p += 8u32
+                                        }
+                                    }
+                                }
+                            }
+                        } else if norm_sym == "CoRegisterClassObject" {
+                            if aot_rt_track_arg(regs, stack, 1u8) is .Va(obj_va) {
+                                if aot_rt_va_to_rva(obj_va, image_base, size_of_image) is .Some(obj_rva) {
+                                    if aot_rt_rd64(pe, obj_rva) is .Some(vt_va) {
+                                        if aot_rt_va_to_rva(vt_va, image_base, size_of_image) is .Some(vt_rva) {
+                                            if aot_rt_in_ranges(data_ranges.view_of(), vt_rva) {
+                                                aot_rt_scan_com_vtable(pe, exec_ranges, image_base, size_of_image, vt_rva, mut scanned_vtables, mut roots)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let clobber: [u64; 7] = [0u64, 1u64, 2u64, 8u64, 9u64, 10u64, 11u64]
+                    for r in clobber {
+                        regs[r] = .Unknown
+                    }
+                }
+                .Ret | .Int3 | .Ud2 | .Jmp => {
+                    regs = [.Unknown; 16]
+                    stack.clear()
+                }
+                _ => {
+                    if ins.flow != .ConditionalBranch && ins.op_count > 0u8 && op0.kind == .Reg {
+                        if op0.reg.gpr_index() is .Some(d) {
+                            regs[d.to_u64()] = .Unknown
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    roots.sort_by { a, b => aot_rt_cmp_root(a, b) }
+    let dedup: Vec<AotCallbackRoot> = Vec.with_capacity(roots.len())
+    for r in roots {
+        if dedup.is_empty() || dedup[dedup.len() - 1u64] != r {
+            dedup.push(r.clone())
+        }
+    }
+    dedup
+}
+
+// ---------------------------------------------------------------------------
+// Rust runtime prelude, import table, and function directory emission
+// ---------------------------------------------------------------------------
+
+priv fn aot_rt_emit_prelude(mut b: std.text.Builder, image_base: u64, size_of_image: u32) {
+    b.push_line("pub const PREFERRED_IMAGE_BASE: u64 = 0x${sc_hex_u64(image_base, 16u64, true)};")
+    b.push_line("pub const SIZE_OF_IMAGE: u32 = 0x${sc_hex_u32(size_of_image, 8u64, true)};")
+    b.push_str(AOT_RUST_RUNTIME_HELPERS)
+    b.push_str(AOT_TSO_ATOMICS_PRELUDE)
+    b.push_str("\nmod aot_tsc {\n")
+    b.push_str(AOT_TSC_SOURCE)
+    b.push_str("\n}\n")
+}
+
+priv fn aot_rt_emit_import_table(mut b: std.text.Builder, imports: [AotImportBinding]) {
+    b.push_line("pub static AOT_IMPORTS: &[AotImportEntry] = &[")
+    for imp in imports {
+        let rp = imp.rust_path ?? ""
+        b.push_line("    AotImportEntry { iat_rva: 0x${sc_hex_u32(imp.iat_rva, 8u64, true)}, dll: ${sc_fmt_rust_debug_str(imp.canonical_dll)}, symbol: ${sc_fmt_rust_debug_str(imp.symbol)}, rust_path: ${sc_fmt_rust_debug_str(rp)} },")
+    }
+    b.push_line("];\n")
+    b.push_line("#[inline(always)]\nunsafe fn call_iat(iat_rva: u32, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {")
+    b.push_line("    call_iat_args(iat_rva, rcx, rdx, r8, r9, 0, 0, 4)")
+    b.push_line("}\n")
+    b.push_line("#[inline(always)]\nunsafe fn call_iat_args(iat_rva: u32, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64, stack_base: u64, arity: u8) -> u64 {")
+    b.push_line("    let slot_va = image_base().wrapping_add(iat_rva as u64);")
+    b.push_line("    let target = rd64(slot_va);")
+    b.push_line("    call_indirect_args(target, rcx, rdx, r8, r9, rsp, stack_base, arity)")
+    b.push_line("}\n")
+}
+
+priv fn aot_rt_emit_function_directory(
+    mut b: std.text.Builder,
+    functions: [AotFunctionMeta],
+    sections: [pe_image.Section],
+    callback_roots: [AotCallbackRoot],
+    eh_continuations: [u32],
+    uses_rdtscp: bool,
+) {
+    b.push_line("pub fn set_image_base(base: u64) {")
+    b.push_line("    IMAGE_BASE.store(base, core::sync::atomic::Ordering::Relaxed);")
+    if uses_rdtscp {
+        b.push_line("    #[cfg(target_arch = \"aarch64\")]\n    if HOST_TSC_READER.get().is_none() { let _ = aot_tsc::has_ecv(); }")
+    }
+    b.push_line("}\n")
+
+    b.push_line("pub static AOT_FUNCTIONS: &[AotFunctionEntry] = &[")
+    for f in functions {
+        let full_str = if f.fallback_instructions == 0u64 { "true" } else { "false" }
+        b.push_line("    AotFunctionEntry { begin_rva: 0x${sc_hex_u32(f.begin_rva, 8u64, true)}, end_rva: 0x${sc_hex_u32(f.end_rva, 8u64, true)}, name: ${sc_fmt_rust_debug_str(f.rust_ident)}, func: ${f.rust_ident}, fully_lowered: $full_str },")
+    }
+    b.push_line("];\n")
+
+    b.push_line("pub static AOT_EXPORTS: &[AotExportEntry] = &[")
+    for f in functions {
+        for exp in f.export_names {
+            b.push_line("    AotExportEntry { name: ${sc_fmt_rust_debug_str(exp)}, rva: 0x${sc_hex_u32(f.begin_rva, 8u64, true)}, func: ${f.rust_ident} },")
+        }
+    }
+    b.push_line("];\n")
+
+    b.push_line("pub static AOT_SECTIONS: &[AotSectionEntry] = &[")
+    for s in sections {
+        b.push_line("    AotSectionEntry { name: ${sc_fmt_rust_debug_str(s.name)}, rva: 0x${sc_hex_u32(s.rva, 8u64, true)}, virtual_size: 0x${sc_hex_u32(s.mem_size(), 8u64, true)}, characteristics: 0x${sc_hex_u32(s.characteristics, 8u64, true)} },")
+    }
+    b.push_line("];\n")
+
+    b.push_line("pub static AOT_CALLBACK_ROOTS: &[AotCallbackRootEntry] = &[")
+    for cb in callback_roots {
+        let eh_str = if cb.is_eh_continuation { "true" } else { "false" }
+        b.push_line("    AotCallbackRootEntry { rva: 0x${sc_hex_u32(cb.rva, 8u64, true)}, kind: ${sc_fmt_rust_debug_str(cb.kind)}, is_eh_continuation: $eh_str },")
+    }
+    b.push_line("];\n")
+
+    b.push_line("pub static AOT_EH_CONTINUATIONS: &[u32] = &[")
+    for rva in eh_continuations {
+        b.push_line("    0x${sc_hex_u32(rva, 8u64, true)},")
+    }
+    b.push_line("];\n")
+    b.push_str(AOT_RUST_DIR_TAIL)
+}

@@ -11,7 +11,7 @@ pub const CLI_VERSION: str = "0.1.0"
 
 /// Canonical subcommands currently wired in standalone Blood `port-factory`
 /// (excluding meta-commands `help` and `--version`).
-pub const PORTED_COMMANDS: [str; 87] = [
+pub const PORTED_COMMANDS: [str; 91] = [
     "doctor",
     "win32-sync",
     "win32-audit",
@@ -34,6 +34,8 @@ pub const PORTED_COMMANDS: [str; 87] = [
     "runtime-audit",
     "app-audit",
     "isa-coverage",
+    "aot",
+    "aot-crate",
     "aot-coverage",
     "aot-prewarm",
     "aot-sweep",
@@ -98,6 +100,8 @@ pub const PORTED_COMMANDS: [str; 87] = [
     "launcher",
     "launcher-app",
     "knobs",
+    "scaffold-op",
+    "scaffold-dll",
     "status",
 ]
 
@@ -106,12 +110,7 @@ pub const PARTIAL_MODE_COMMANDS: [str; 0] = []
 
 /// Canonical recognized subcommands still unimplemented in standalone Blood
 /// `port-factory` (each exits `2` with an explicit reason from `unimplemented_reason`).
-pub const UNIMPLEMENTED_COMMANDS: [str; 4] = [
-    "aot",
-    "aot-crate",
-    "scaffold-op",
-    "scaffold-dll",
-]
+pub const UNIMPLEMENTED_COMMANDS: [str; 0] = []
 
 /// Global options accepted before or after any subcommand.
 @derive(Eq, Show)
@@ -243,6 +242,10 @@ pub enum Command {
     Bench { args: BenchArgs }
     Launcher { args: LauncherArgs }
     LauncherApp { args: LauncherAppArgs }
+    Aot { args: AotRustArgs }
+    AotCrate { args: AotCrateArgs }
+    ScaffoldOp { args: ScaffoldOpArgs }
+    ScaffoldDll { args: ScaffoldDllArgs }
     Unimplemented { command: str, reason: str }
 }
 
@@ -348,14 +351,8 @@ pub fn canonical_command_name(cmd: str) -> str {
 /// Return the honest, specific reason when `canonical` is a recognized
 /// `crates/port-factory` subcommand whose backend or CLI handler is not yet
 /// implemented in standalone Blood `port-factory`.
-pub fn unimplemented_reason(canonical: str) -> Option<str> {
-    match canonical {
-        "aot" => .Some("requires prototype x86-64-to-Rust static AOT compiler (not ported to Blood)")
-        "aot-crate" => .Some("requires embeddable Rust AOT crate generator (not ported to Blood)")
-        "scaffold-op" => .Some("requires Rust OpRecord and AOT lowering codegen templates")
-        "scaffold-dll" => .Some("requires Rust Win32 DLL builtin codegen templates")
-        _ => .None
-    }
+pub fn unimplemented_reason(_canonical: str) -> Option<str> {
+    .None
 }
 
 /// Format the honest error message for an unimplemented subcommand.
@@ -453,6 +450,10 @@ pub fn format_help(topic: Option<str>) -> str {
             "sdk-install-update" => "usage: port-factory sdk-install-update <ARCHIVE.tar.gz> --sha256 <HEX> [--dest <DIR>] [--json [--pretty]]\n\nVerify SHA-256 of a Runtime SDK .tar.gz archive, extract safely via ustar, stage atomically, and swap into place.\n"
             "install-msc" => "usage: port-factory install-msc <PKG> [--dest <DIR>] [--json [--pretty]]\n\nVerify Apple signature and extract an optional Apple Metal Shader Converter .pkg via pkgutil.\n"
             "optimize-assets" => "usage: port-factory optimize-assets <SRC_DIR> [--dry-run | --apply] [--out <DIR> | --in-place] [--manifest <TOML>] [--profile high|compact|lossless|balanced|full] [--hevc-videos | --no-hevc-videos] [--video-max-height N] [--video-bitrate-kbps N] [--max-tex-dim N] [--strip-unused-dlls | --no-strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--force] [--json [--pretty]]\n\nOptimize game payload storage (VideoToolbox KB2v Bink2 transcoding, DDS mip-cap rewriting, unused DLL/locale/DLC pruning). Defaults to safe --dry-run preview. Aliases: storage-opt, opt-assets.\n"
+            "aot" => "usage: port-factory aot <PE_FILE> [--out PATH.rs | -o PATH.rs] [--max-fns N] [--no-win64-attr] [--repo DIR] [--json [--pretty]]\n\nCompile a PE32+ x86-64 binary into a standalone AOT Rust source module with TSO memory helpers, Win32 IAT bindings, callback-root discovery, and basic-block lowering.\n  --out, -o PATH.rs   Write generated Rust source to PATH.rs (default: report only)\n  --max-fns N         Limit emitted functions to N (0 = unlimited)\n  --no-win64-attr     Omit #[cfg_attr(feature = \"win64-abi\", ...)] attributes\n"
+            "aot-crate" => "usage: port-factory aot-crate <PE_FILE> --out <DIR> [--name CRATE] [--repo DIR] [--json [--pretty]]\n\nGenerate a standalone, zero-dependency embeddable Rust crate (Cargo.toml, src/lib.rs, src/sections.bin) from a PE32+ binary with init_embedded_module() and bind_iat_slot().\n  --out, -o DIR       Destination directory for the generated crate\n  --name CRATE        Override Cargo package name (default: aot-<stem>)\n"
+            "scaffold-op" => "usage: port-factory scaffold-op <MNEMONIC> [--category CAT] [--arm64 PATTERN] [--from-pe PE_FILE] [--json [--pretty]]\n\nGenerate ready-to-paste OpRecord and aot/lower.rs Rust scaffolding for an x86-64 mnemonic, or scan a PE32+ binary (--from-pe) for unmapped instructions.\n  --category CAT      Op category (default: GP_ALU)\n  --arm64 PATTERN     ARM64 instruction pattern comment\n  --from-pe PE_FILE   Scan PE32+ executable sections and scaffold top 3 unmapped mnemonics\n"
+            "scaffold-dll" => "usage: port-factory scaffold-dll <DLL_NAME> [PE_FILES...] [--write] [--repo DIR] [--json [--pretty]]\n\nGenerate a crates/win32-rt/src/misc/<stem>.rs builtin DLL module from a target DLL's exports and/or consumer PEs' unresolved imports (preview by default).\n  --write             Write crates/win32-rt/src/misc/<stem>.rs and register `pub mod <stem>;` in misc/mod.rs\n"
             "bench" => "usage: port-factory bench [--mode aot|jit|interp] [--pe <FILE.exe>] [--runner <BIN>] [--only <NAME>...] [--iters N] [--tolerance F] [--baseline <FILE>] [--out <FILE> | --no-out] [--update-baseline] [--no-compare] [--json [--pretty]]\n\nBuild/run Windows x64 guest benchmark workloads via port-runner and compare against a baseline JSON. Alias: benchmark.\n"
             _ => "port-factory: no help available for '$raw'\n\n${format_help(.None)}"
         }
@@ -493,6 +494,8 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  runtime-audit <path...> [--only STR]  Static x86-64 runtime hazard audit (RWX, TLS, MXCSR, atomics)")
     b.push_line("  app-audit <path...>                   Inspect PE subsystem, IPC/UI/net/GPU imports & x86-audit summary")
     b.push_line("  isa-coverage <path...> [--tsv]        Per-binary static ISA coverage (x86-decode-ext)")
+    b.push_line("  aot <pe> [--out PATH.rs] [--max-fns]  Compile PE32+ binary into a standalone AOT Rust module")
+    b.push_line("  aot-crate <pe> --out DIR [--name N]   Generate zero-dependency embeddable AOT Rust crate")
     b.push_line("  aot-coverage <pe> --aot <file.aot>    Measure .pdata function coverage against a v5-v9 .aot cache")
     b.push_line("  aot-prewarm <pe|--manifest M> [..]    Offline-prewarm PE32+/manifest into v9 .aot (+ --aot-pcmap/--verify)")
     b.push_line("  aot-sweep [--aot-dir D] [--max-gb N]  Evict stale/LRU .aot cache files (defaults: 4 GiB, 30 days)")
@@ -557,6 +560,8 @@ pub fn format_help(topic: Option<str>) -> str {
     b.push_line("  bench [--mode aot|jit|interp] [opts]  Run guest x64 benchmark via port-runner & compare baseline")
     b.push_line("  launcher [--port PORT] [--no-open]    Start loopback-only (127.0.0.1) read-only HTTP status/UI server")
     b.push_line("  launcher-app [--out PATH.app]         Build, stage, and sign ASPF.app via scripts/build_aspf_app.sh")
+    b.push_line("  scaffold-op <mn> [--from-pe PE]       Generate OpRecord + aot/lower.rs Rust scaffold (or scan PE)")
+    b.push_line("  scaffold-dll <dll> [pe...] [--write]  Generate crates/win32-rt/src/misc/<stem>.rs DLL scaffold")
     b.push_line("  knobs [--filter <q>]                  Show resolved runtime knob registry")
     b.push_line("  status                                Show honest local workspace, catalog & subsystem status")
     b.push_line("")
@@ -889,6 +894,10 @@ pub fn parse_args(raw_args: [str]) -> ParsedCli fails { ParseError } {
         "bench" => parse_bench(rest, eoo, cmd_hints)?
         "launcher" => parse_launcher(rest, eoo, cmd_hints)?
         "launcher-app" => parse_launcher_app(rest, eoo, cmd_hints)?
+        "aot" => parse_aot(rest, eoo, cmd_hints)?
+        "aot-crate" => parse_aot_crate(rest, eoo, cmd_hints)?
+        "scaffold-op" => parse_scaffold_op(rest, eoo, cmd_hints)?
+        "scaffold-dll" => parse_scaffold_dll(rest, eoo, cmd_hints)?
         _ => {
             fail make_parse_err(cmd_hints, "unknown subcommand '$raw_cmd' (run with --help to see available commands)")
         }
