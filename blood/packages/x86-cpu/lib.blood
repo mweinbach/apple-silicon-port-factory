@@ -146,6 +146,8 @@ pub struct Cpu {
     pub df: bool
     /// Width of the last write per GPR (`8` or `16` for partial writes; `64` or `0` for full).
     pub last_bits: [u8; 16]
+    /// Auxiliary carry flag (bit 4 of `RFLAGS`, carry/borrow out of bit 3).
+    pub af: bool
     pub jx: JitScratch
 }
 
@@ -198,6 +200,7 @@ pub const OFF_OF: u64 = 0x28Bu64
 pub const OFF_PFV: u64 = 0x28Cu64
 pub const OFF_DF: u64 = 0x28Du64
 pub const OFF_LAST_BITS: u64 = 0x28Eu64
+pub const OFF_AF: u64 = 0x29Eu64
 pub const OFF_JX: u64 = 0x2A0u64
 
 // Convenience offsets from `&Cpu` into `Cpu.jx` (mirroring `jit.rs`).
@@ -252,6 +255,7 @@ pub fn Cpu.new() -> Cpu {
         pfv: 1u8
         df: false
         last_bits: [64u8; 16]
+        af: false
         jx: JitScratch.new()
     }
 }
@@ -295,16 +299,18 @@ pub fn Cpu.rflags(cpu: Cpu) -> u32 {
     RFLAGS_FIXED_MASK
         | bit_u32(cpu.cf, 0u32)
         | bit_u32(cpu.pf(), 2u32)
+        | bit_u32(cpu.af, 4u32)
         | bit_u32(cpu.zf, 6u32)
         | bit_u32(cpu.sf, 7u32)
         | bit_u32(cpu.df, 10u32)
         | bit_u32(cpu.of, 11u32)
 }
 
-/// Unpack architectural `RFLAGS` bits (`CF`, `PF`, `ZF`, `SF`, `DF`, `OF`) into `cpu`.
+/// Unpack architectural `RFLAGS` bits (`CF`, `PF`, `AF`, `ZF`, `SF`, `DF`, `OF`) into `cpu`.
 pub fn Cpu.set_rflags(mut cpu: Cpu, flags: u32) {
     cpu.cf = (flags & 1u32) != 0u32
     cpu.set_pf(((flags >> 2) & 1u32) != 0u32)
+    cpu.af = ((flags >> 4) & 1u32) != 0u32
     cpu.zf = ((flags >> 6) & 1u32) != 0u32
     cpu.sf = ((flags >> 7) & 1u32) != 0u32
     cpu.df = ((flags >> 10) & 1u32) != 0u32
@@ -407,17 +413,19 @@ priv fn width_sign_bit(bits: u32) -> u64 {
 }
 
 /// Update flags for logical operations (`AND`/`OR`/`XOR`/`TEST`) at width `bits` (`8/16/32/64`).
+/// Clears `AF` deterministically (Intel SDM leaves `AF` undefined for logical ops).
 pub fn Cpu.update_flags_logic(mut cpu: Cpu, res: u64, bits: u32) {
     let r = res & width_mask(bits)
     let sign_bit = width_sign_bit(bits)
     cpu.cf = false
     cpu.of = false
+    cpu.af = false
     cpu.zf = r == 0u64
     cpu.sf = (r & sign_bit) != 0u64
     cpu.pfv = (r & 0xFFu64).to_u8()
 }
 
-/// Compute wrapping `a + b` at width `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
+/// Compute wrapping `a + b` at width `bits`, update `CF`/`AF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
 @overflow(wrap)
 pub fn Cpu.update_flags_add(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
     let mask = width_mask(bits)
@@ -426,6 +434,7 @@ pub fn Cpu.update_flags_add(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
     let sign_bit = width_sign_bit(bits)
     let res = (ua + ub) & mask
     cpu.cf = res < ua
+    cpu.af = ((ua ^ ub ^ res) & 0x10u64) != 0u64
     cpu.zf = res == 0u64
     cpu.sf = (res & sign_bit) != 0u64
     cpu.of = ((ua ^ res) & (ub ^ res) & sign_bit) != 0u64
@@ -433,7 +442,7 @@ pub fn Cpu.update_flags_add(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
     res
 }
 
-/// Compute wrapping `a - b` at width `bits`, update `CF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
+/// Compute wrapping `a - b` at width `bits`, update `CF`/`AF`/`ZF`/`SF`/`OF`/`pfv`, and return the masked result.
 @overflow(wrap)
 pub fn Cpu.update_flags_sub(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
     let mask = width_mask(bits)
@@ -442,6 +451,7 @@ pub fn Cpu.update_flags_sub(mut cpu: Cpu, a: u64, b: u64, bits: u32) -> u64 {
     let sign_bit = width_sign_bit(bits)
     let res = (ua - ub) & mask
     cpu.cf = ua < ub
+    cpu.af = ((ua ^ ub ^ res) & 0x10u64) != 0u64
     cpu.zf = res == 0u64
     cpu.sf = (res & sign_bit) != 0u64
     cpu.of = ((ua ^ ub) & (ua ^ res) & sign_bit) != 0u64

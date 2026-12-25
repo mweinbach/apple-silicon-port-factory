@@ -407,6 +407,7 @@ enum {
 enum {
     ASPF_SCALAR_CFG_TSO         = 1u << 0,
     ASPF_SCALAR_CFG_ALLOW_LINKS = 1u << 1,
+    ASPF_SCALAR_CFG_AF          = 1u << 7,
 };
 
 enum {

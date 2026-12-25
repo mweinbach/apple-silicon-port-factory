@@ -876,8 +876,10 @@ priv fn lower_lahf(mut em: Emitter) -> LowerStep {
     emit_flag_to_reg(mut em, F_PF, R_T1)
     emit_flag_to_reg(mut em, F_ZF, R_T2)
     emit_flag_to_reg(mut em, F_SF, R_T3)
+    emit_flag_to_reg(mut em, F_AF, R_T4)
     emit_logic_imm(mut em, false, 1u32, R_T0, R_T0, 2u64, R_TMP)
     em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T1, 0u32, 2u32)
+    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T4, 0u32, 4u32)
     em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T2, 0u32, 6u32)
     em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T3, 0u32, 7u32)
     emit_store_gpr(mut em, .AH, R_T0)
@@ -885,7 +887,7 @@ priv fn lower_lahf(mut em: Emitter) -> LowerStep {
 }
 
 priv fn lower_sahf(mut em: Emitter) -> LowerStep {
-    let mask = F_SF | F_ZF | F_PF | F_CF
+    let mask = F_SF | F_ZF | F_AF | F_PF | F_CF
     let live = em.cur_live_out & mask
     let cpu_r = em.cpu_reg()
     if live != 0u8 {
@@ -898,6 +900,10 @@ priv fn lower_sahf(mut em: Emitter) -> LowerStep {
             em.a.ubfx(R_T1, R_T0, 2u32, 1u32)
             emit_logic_imm(mut em, false, 2u32, R_T1, R_T1, 1u64, R_TMP)
             em.a.str(8u32, R_T1, cpu_r, O_PFV)
+        }
+        if (live & F_AF) != 0u8 {
+            em.a.ubfx(R_T1, R_T0, 4u32, 1u32)
+            em.a.str(8u32, R_T1, cpu_r, O_AF)
         }
         if (live & F_ZF) != 0u8 {
             em.a.ubfx(R_T1, R_T0, 6u32, 1u32)
@@ -924,6 +930,8 @@ priv fn lower_pushf(mut em: Emitter, is_64: bool) -> LowerStep {
     em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 0u32)
     emit_flag_to_reg(mut em, F_PF, R_T1)
     em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 2u32)
+    emit_flag_to_reg(mut em, F_AF, R_T1)
+    em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 4u32)
     emit_flag_to_reg(mut em, F_ZF, R_T1)
     em.a.logic_rr(true, 1u32, R_T0, R_T0, R_T1, 0u32, 6u32)
     emit_flag_to_reg(mut em, F_SF, R_T1)
@@ -948,7 +956,7 @@ priv fn lower_popf(mut em: Emitter, is_64: bool) -> LowerStep {
     em.a.addsub_ri(.W64, .Add, .No, R_T2, R_ADDR, bytes, .Lsl0)
     emit_store_gpr64_idx(mut em, rsp_idx, R_T2)
     let cpu_r = em.cpu_reg()
-    // Match `x86_cpu.Cpu.set_rflags`: unpacks CF, PF, ZF, SF, DF, OF (TF/IF unmodeled).
+    // Match `x86_cpu.Cpu.set_rflags`: unpacks CF, PF, AF, ZF, SF, DF, OF (TF/IF unmodeled).
     em.a.ubfx(R_T1, R_T0, 10u32, 1u32)
     em.a.str(8u32, R_T1, cpu_r, O_DF)
     let live = em.cur_live_out
@@ -960,6 +968,10 @@ priv fn lower_popf(mut em: Emitter, is_64: bool) -> LowerStep {
         em.a.ubfx(R_T1, R_T0, 2u32, 1u32)
         emit_logic_imm(mut em, false, 2u32, R_T1, R_T1, 1u64, R_TMP)
         em.a.str(8u32, R_T1, cpu_r, O_PFV)
+    }
+    if (live & F_AF) != 0u8 {
+        em.a.ubfx(R_T1, R_T0, 4u32, 1u32)
+        em.a.str(8u32, R_T1, cpu_r, O_AF)
     }
     if (live & F_ZF) != 0u8 {
         em.a.ubfx(R_T1, R_T0, 6u32, 1u32)
@@ -1105,10 +1117,12 @@ priv fn lower_cmps_scas(
         em.a.cset(R_TMP, a64_encode.VS)
         em.a.str(8u32, R_TMP, cpu_r, O_OF)
         em.a.str(8u32, R_T2, cpu_r, O_PFV)
+        emit_store_af_rr(mut em, R_T0, R_T1, R_T2, F_ALL)
         em.a.bind(skip_zero)
         em.flags = FlagState { src: .None, host: 0u8, mem: F_ALL }
     } else {
         record_add_sub_flags(mut em, .Sub, R_T2, false, em.cur_live_out)
+        emit_store_af_rr(mut em, R_T0, R_T1, R_T2, em.cur_live_out)
     }
     .Continue
 }

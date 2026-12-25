@@ -1000,10 +1000,11 @@ priv fn compile_atomic_batch_loop_with_trace(
     em.a.addsub_ri(crw, .Sub, .Yes, R_T3, R_T5, 1u32, .Lsl0)
     emit_store_gpr(mut em, plan.cnt_reg, R_T3)
     em.a.str(8u32, R_T3, em.cpu_reg(), O_PFV)
+    emit_store_af_imm(mut em, R_T5, 1u64, R_T3, F_ALL)
     em.flags = if plan.cnt_is_dec {
-        FlagState { src: .IncDec, host: F_ZF | F_SF | F_OF, mem: F_CF | F_PF }
+        FlagState { src: .IncDec, host: F_ZF | F_SF | F_OF, mem: F_CF | F_PF | F_AF }
     } else {
-        FlagState { src: .Sub, host: F_NZCV, mem: F_PF }
+        FlagState { src: .Sub, host: F_NZCV, mem: F_PF | F_AF }
     }
     let snap = em.flags
     emit_debit_batch_k(mut em, is_pinned, n32, R_T2, R_TMP, R_TMP2)
@@ -1269,10 +1270,11 @@ priv fn compile_arith_series_loop_with_trace(
         em.a.addsub_ri(rw, .Sub, .Yes, R_T3, R_T5, 1u32, .Lsl0)
         emit_store_gpr(mut em, plan.cnt_reg, R_T3)
         em.a.str(8u32, R_T3, em.cpu_reg(), O_PFV)
+        emit_store_af_imm(mut em, R_T5, 1u64, R_T3, F_ALL)
         snap = if plan.cnt_is_dec {
-            FlagState { src: .IncDec, host: F_ZF | F_SF | F_OF, mem: F_CF | F_PF }
+            FlagState { src: .IncDec, host: F_ZF | F_SF | F_OF, mem: F_CF | F_PF | F_AF }
         } else {
-            FlagState { src: .Sub, host: F_NZCV, mem: F_PF }
+            FlagState { src: .Sub, host: F_NZCV, mem: F_PF | F_AF }
         }
         exit_cc = a64_encode.EQ
     } else {
@@ -1286,9 +1288,10 @@ priv fn compile_arith_series_loop_with_trace(
         } else {
             em.a.mov_imm(is_64, R_T5, plan.bound_imm)
         }
-        em.a.addsub_rr(rw, .Sub, .Yes, R_TMP, R_T3, R_T5, 0u32) // cmp new_iv, bound
-        em.a.str(8u32, R_TMP, em.cpu_reg(), O_PFV)
-        snap = FlagState { src: .Sub, host: F_NZCV, mem: F_PF }
+        em.a.addsub_rr(rw, .Sub, .Yes, R_T1, R_T3, R_T5, 0u32) // cmp new_iv, bound
+        em.a.str(8u32, R_T1, em.cpu_reg(), O_PFV)
+        emit_store_af_rr(mut em, R_T3, R_T5, R_T1, F_ALL)
+        snap = FlagState { src: .Sub, host: F_NZCV, mem: F_PF | F_AF }
         exit_cc = sub_cond_code(plan.cc) ^ 1u32
     }
     emit_debit_batch_k(mut em, is_pinned, n32, R_T2, R_TMP, R_TMP2)

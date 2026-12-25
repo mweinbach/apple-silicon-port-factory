@@ -1538,7 +1538,7 @@ priv fn is_cpu_flag_store(w: u32) -> bool {
     let is_strw = (w & 0xFFC0_0000u32) == 0xB900_0000u32
     let imm12 = (w >> 10) & 0xFFFu32
     if is_strb {
-        imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF || imm12 == O_PFV
+        imm12 == O_CF || imm12 == O_ZF || imm12 == O_SF || imm12 == O_OF || imm12 == O_PFV || imm12 == O_AF
     } else if is_strw {
         imm12 * 4u32 == O_PFV
     } else {
@@ -2493,8 +2493,8 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
     let b1_tuned = compile_block(b1.view_of(), tuned)?
     let s1_def = compile_stats(b1_def)
     let s1_tuned = compile_stats(b1_tuned)
-    assert s1_def.total_words < 45u64
-    assert s1_tuned.total_words < 43u64
+    assert s1_def.total_words < 49u64
+    assert s1_tuned.total_words < 47u64
     assert s1_tuned.flag_loads == 0u64
     // `bcond_count == 2`: `b.eq` in body + `b.ge` in `chain_check`.
     assert s1_tuned.bcond_count == 2u64
@@ -2535,8 +2535,8 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
         0xC3u8,
     ], 0x1000u64)?
     let s2 = compile_stats(compile_block(b2.view_of(), tuned)?)
-    assert s2.total_words <= 46u64
-    assert s2.flag_stores == 5u64
+    assert s2.total_words <= 47u64
+    assert s2.flag_stores == 6u64
 
     // 3. `test rax, rax; je +0x10` & `cmp rax, 0; jne +0x10`:
     //    With `exit_live = 0`, fuse directly to `cbz`/`cbnz` with 0 flag stores and 0 `tst`/`subs`.
@@ -2544,8 +2544,8 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
     let b4 = x86_decode_mini.decode_all([0x48u8, 0x83u8, 0xF8u8, 0x00u8, 0x75u8, 0x10u8], 0x1000u64)?
     let s3_live = compile_stats(compile_block(b3.view_of(), tuned)?)
     let s4_live = compile_stats(compile_block(b4.view_of(), tuned)?)
-    assert s3_live.total_words < 37u64 && s3_live.flag_loads == 0u64
-    assert s4_live.total_words < 39u64 && s4_live.flag_loads == 0u64
+    assert s3_live.total_words < 39u64 && s3_live.flag_loads == 0u64
+    assert s4_live.total_words < 40u64 && s4_live.flag_loads == 0u64
 
     let .Compiled(b3_dead) = (compile_block_outcome_with_live_out(b3.view_of(), tuned, 0u8)?) else {
         assert false
@@ -2569,17 +2569,17 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
         0x48u8, 0x39u8, 0xD1u8,
         0x7Cu8, 0xF0u8,
     ], 0x1000u64)?
-    assert compile_stats(compile_block(b5.view_of(), tuned)?).total_words <= 44u64
+    assert compile_stats(compile_block(b5.view_of(), tuned)?).total_words <= 48u64
 
     // 5. `add rax, rbx; adc rdx, rcx; ret` (was 50 words): zero flag stores before `adcs`, 0 flag loads.
     let b6 = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0x48u8, 0x11u8, 0xCAu8, 0xC3u8], 0x1000u64)?
     let s6 = compile_stats(compile_block(b6.view_of(), tuned)?)
-    assert s6.total_words <= 40u64 && s6.flag_loads == 0u64 && s6.flag_stores == 5u64
+    assert s6.total_words <= 44u64 && s6.flag_loads == 0u64 && s6.flag_stores == 6u64
 
     // 6. `ucomisd xmm0, xmm1; ja +0x10` (was 56 words): zero flag loads, direct `b.gt`.
     let b7 = x86_decode_mini.decode_all([0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8, 0x77u8, 0x10u8], 0x1000u64)?
     let s7 = compile_stats(compile_block(b7.view_of(), tuned)?)
-    assert s7.total_words < 56u64 && s7.flag_loads == 0u64 && s7.bcond_count == 2u64
+    assert s7.total_words < 58u64 && s7.flag_loads == 0u64 && s7.bcond_count == 2u64
 
     // 7. `cmp rax, rbx; cmove rax, [rcx]; cmovne rdx, rsi; ret` (was 49 words branching):
     //    now branchless `csel` with zero flag loads (48 words with `exit_live = 0x1F`, 39 with `0`).
@@ -2591,7 +2591,7 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
     ], 0x1000u64)?
     let b8_blk = compile_block(b8.view_of(), tuned)?
     let s8 = compile_stats(b8_blk)
-    assert s8.total_words < 49u64 && s8.flag_loads == 0u64 && s8.bcond_count == 1u64
+    assert s8.total_words < 53u64 && s8.flag_loads == 0u64 && s8.bcond_count == 1u64
     let csel_cnt: u64 = 0u64
     for w in b8_blk.aot_words {
         if (w & 0x7FE0_0C00u32) == 0x1A80_0000u32 { csel_cnt += 1u64 }
@@ -2602,7 +2602,7 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
     let b9 = x86_decode_mini.decode_all([0x48u8, 0x6Bu8, 0xC3u8, 0x07u8, 0x48u8, 0x01u8, 0xC8u8, 0xC3u8], 0x1000u64)?
     let b9_blk = compile_block(b9.view_of(), tuned)?
     let s9 = compile_stats(b9_blk)
-    assert s9.total_words <= 39u64 && s9.flag_stores == 5u64
+    assert s9.total_words <= 43u64 && s9.flag_stores == 6u64
     for w in b9_blk.aot_words {
         assert (w & 0xFFE0_FC00u32) != 0x9B40_7C00u32 // no `smulh` when OF/CF are dead
     }
@@ -2624,18 +2624,18 @@ test "phase 1c compile stats dead flag elim and zero jcc fusion" {
         assert false
         return
     }
-    assert compile_stats(t_blk).flag_stores == 5u64
+    assert compile_stats(t_blk).flag_stores == 6u64
     let cap1 = tuned
     cap1.max_insns = 1u32
     let .Compiled(c_blk) = (compile_block_outcome_with_live_out(b1.view_of(), cap1, 0u8)?) else {
         assert false
         return
     }
-    assert c_blk.insn_count == 1u32 && compile_stats(c_blk).flag_stores == 5u64
+    assert c_blk.insn_count == 1u32 && compile_stats(c_blk).flag_stores == 6u64
 
-    // 11. `ret` keeps all 5 flags live in `compile_block` (never dropped at `ret`).
+    // 11. `ret` keeps all 6 status flags (incl. AF) live in `compile_block` (never dropped at `ret`).
     let ret_ins = x86_decode_mini.decode_all([0x48u8, 0x01u8, 0xD8u8, 0xC3u8], 0x1000u64)?
-    assert compile_stats(compile_block(ret_ins.view_of(), tuned)?).flag_stores == 5u64
+    assert compile_stats(compile_block(ret_ins.view_of(), tuned)?).flag_stores == 6u64
 }
 
 priv fn mk_ext_insn(
@@ -3584,13 +3584,13 @@ test "phase 1d pinned options stub bank abi and sample word counts" {
     let u5_all = compile_words_stub(s5, 0x5400u64, tuned, FLAG_ALL)?.block.aot_words.len()
     let p5_all = s5_p.block.aot_words.len()
     assert p1_all < u1_all && p1_0 < u1_0
-    assert p1_all <= 20u64 && p1_0 <= 11u64
+    assert p1_all <= 24u64 && p1_0 <= 11u64
     assert p2_all < u2_all && p2_0 < u2_0
-    assert p2_all <= 16u64 && p2_0 <= 8u64
+    assert p2_all <= 17u64 && p2_0 <= 8u64
     // Portable (`cpu_feats == 0`) FP block includes the 3-word `mrs fpcr` AFP fallback plus once-per-block `zmm_hi_dirty` guard (up to 38 words on 48-bit VM addresses).
     assert p3_all < u3_all && p3_all <= 38u64
     assert p4_all < u4_all && p4_0 < u4_0
-    assert p4_all <= 16u64 && p4_0 <= 7u64
+    assert p4_all <= 20u64 && p4_0 <= 7u64
     let pin_afp5 = pin
     pin_afp5.cpu_feats = port_guest_mem.CPU_FEAT_AFP
     assert compile_words_stub(s5, 0x5400u64, pin_afp5, FLAG_ALL)?.block.aot_words.len() <= 15u64

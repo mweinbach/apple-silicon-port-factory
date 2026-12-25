@@ -1,0 +1,654 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Auxiliary carry flag (`AF`, `RFLAGS` bit 4 = `0x10`) exhaustive and cross-engine
+/// parity tests across `x86_interp`, `x86_exec.FastBlockCache` (scalar ARM64 off/on),
+/// `x86_jit` (unpinned/pinned), and `x86_aot_cache` (unpinned/pinned, `opt_region`
+/// off/on), plus liveness-gating verification ensuring dead `AF` emits zero `strb`
+/// stores to `x86_cpu.OFF_AF` (`0x29E`).
+namespace x86_verify
+
+priv const AF_SENTINEL: u64 = 0xDEAD_BEEF_AF00_0000u64
+priv const AF_UNPINNED_CPU_REG: u32 = 28u32
+priv const AF_PINNED_CPU_REG: u32 = 15u32
+
+@overflow(wrap)
+priv fn af_expected_sub32_flags(a: u64, b: u64) -> u32 {
+    let ua = a & 0xFFFF_FFFFu64
+    let ub = b & 0xFFFF_FFFFu64
+    let res = (ua - ub) & 0xFFFF_FFFFu64
+    let f: u32 = 0u32
+    if ua < ub { f |= RFLAG_CF }
+    let p = res & 0xFFu64
+    p ^= p >> 4
+    p ^= p >> 2
+    p ^= p >> 1
+    if (p & 1u64) == 0u64 { f |= RFLAG_PF }
+    if ((ua ^ ub ^ res) & 0x10u64) != 0u64 { f |= RFLAG_AF }
+    if res == 0u64 { f |= RFLAG_ZF }
+    if (res & 0x8000_0000u64) != 0u64 { f |= RFLAG_SF }
+    if (((ua ^ ub) & (ua ^ res)) & 0x8000_0000u64) != 0u64 { f |= RFLAG_OF }
+    f
+}
+
+@overflow(wrap)
+priv fn af_check_probe_post(
+    tag: str,
+    a: u64,
+    b: u64,
+    cpu: x86_cpu.Cpu,
+) -> u64 needs { std.r#test.Asserts } {
+    let exp_rf = af_expected_sub32_flags(a, b)
+    let exp_rax = exp_rf.to_u64()
+    let exp_rdx: u64 = if a == b { 1u64 } else { 2u64 }
+    let exp_r8 = (a - b) & 0xFFFF_FFFFu64
+    // After `and eax, 0x8d5`, `eax` is `exp_rf` (subset of `0x8D5`): `CF/OF/SF/AF = 0`.
+    let and_res = exp_rf & 0x8D5u32
+    let exp_post_rf: u32 = 0u32
+    if and_res == 0u32 { exp_post_rf |= RFLAG_ZF }
+    let ap = and_res & 0xFFu32
+    ap ^= ap >> 4
+    ap ^= ap >> 2
+    ap ^= ap >> 1
+    if (ap & 1u32) == 0u32 { exp_post_rf |= RFLAG_PF }
+
+    if a == 230u64 && b == 152u64 && (cpu.gpr[x86_cpu.GPR_RAX] != 0x14u64 || cpu.gpr[x86_cpu.GPR_RDX] != 2u64 || cpu.gpr[x86_cpu.GPR_R8] != 78u64) {
+        std.r#test.assert_msg(false, "$tag 230-152: rax=${hex_u64(cpu.gpr[x86_cpu.GPR_RAX])} rdx=${cpu.gpr[x86_cpu.GPR_RDX]} r8=${cpu.gpr[x86_cpu.GPR_R8]}")
+    }
+    if cpu.gpr[x86_cpu.GPR_RAX] != exp_rax {
+        std.r#test.assert_msg(false, "$tag ($a-$b): rax exp=${hex_u64(exp_rax)} act=${hex_u64(cpu.gpr[x86_cpu.GPR_RAX])}")
+    }
+    if cpu.gpr[x86_cpu.GPR_RDX] != exp_rdx {
+        std.r#test.assert_msg(false, "$tag ($a-$b): rdx exp=$exp_rdx act=${cpu.gpr[x86_cpu.GPR_RDX]}")
+    }
+    if cpu.gpr[x86_cpu.GPR_R8] != exp_r8 {
+        std.r#test.assert_msg(false, "$tag ($a-$b): r8 exp=${hex_u64(exp_r8)} act=${hex_u64(cpu.gpr[x86_cpu.GPR_R8])}")
+    }
+    let post_rf = cpu.rflags() & RFLAGS_OSZAPC
+    if post_rf != exp_post_rf || cpu.af {
+        std.r#test.assert_msg(false, "$tag ($a-$b): post rflags exp=${hex_u32(exp_post_rf)} act=${hex_u32(post_rf)} af=${cpu.af}")
+    }
+    if (cpu.gpr[x86_cpu.GPR_RAX] & RFLAG_AF.to_u64()) != 0u64 { 1u64 } else { 0u64 }
+}
+
+priv fn af_count_strb_off(words: [u32], cpu_reg: u32, off: u32) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        let is_strb = (w & 0xFFC0_0000u32) == 0x3900_0000u32
+        let rn = (w >> 5) & 0x1Fu32
+        let imm12 = (w >> 10) & 0xFFFu32
+        if is_strb && rn == cpu_reg && imm12 == off {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn af_run_and_compare_all(
+    tag: str,
+    code: [u8],
+    init_cpu: x86_cpu.Cpu,
+    scratch_init: [u8],
+    scratch_regs: u16,
+    step_limit: u64,
+    code_pg: u64,
+    scratch_pg: u64,
+    stack_pg: u64,
+    ps: u64,
+    mut arena: x86_exec.JitArena,
+    has_jit: bool,
+) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_exec.ExecError, x86_jit.JitError, x86_aot_cache.AotCacheError } {
+    port_guest_mem.fill(code_pg, 0xCCu8, ps)?
+    port_guest_mem.write_from(code_pg, code)?
+    let rsp_init = stack_pg + ps - 0x200u64
+    let ctx = x86_interp.InterpCtx.default()
+    ctx.return_sentinel = AF_SENTINEL
+
+    // Reference: `x86_interp`.
+    port_guest_mem.zero(scratch_pg, 256u64)?
+    if !scratch_init.is_empty() {
+        port_guest_mem.write_from(scratch_pg, scratch_init)?
+    }
+    port_guest_mem.wr_u64(rsp_init, AF_SENTINEL)?
+    let icpu = clone_cpu(init_cpu)
+    icpu.rip = code_pg
+    icpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+    for r in 0u64..16u64 {
+        if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+            icpu.gpr[r] = scratch_pg + icpu.gpr[r]
+        }
+    }
+    let ist = run_interp_with(mut icpu, ctx, step_limit) { _ => false }?
+    if ist.stop != .Returned {
+        std.r#test.assert_msg(false, "$tag[interp]: expected Returned, got ${std.text.show(ist.stop)}")
+    }
+    let imem: [u8; 64] = [0u8; 64]
+    port_guest_mem.read_into(scratch_pg, mut imem)?
+    let irf = icpu.rflags() & RFLAGS_OSZAPC
+
+    // `FastBlockCache` with ARM64 scalar table OFF and ON.
+    let hooks = x86_exec.HookRegistry.new()
+    for scalar_on in [false, true] {
+        port_guest_mem.zero(scratch_pg, 256u64)?
+        if !scratch_init.is_empty() {
+            port_guest_mem.write_from(scratch_pg, scratch_init)?
+        }
+        port_guest_mem.wr_u64(rsp_init, AF_SENTINEL)?
+        let fcpu = clone_cpu(init_cpu)
+        fcpu.rip = code_pg
+        fcpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+        for r in 0u64..16u64 {
+            if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+                fcpu.gpr[r] = scratch_pg + fcpu.gpr[r]
+            }
+        }
+        let bc = x86_exec.FastBlockCache.new()
+        bc.enable_interp_arm64(scalar_on)
+        let fdc = x86_exec.DecodeCache.new()
+        let out = bc.run_burst(mut fcpu, ctx, step_limit, hooks, mut fdc)
+        let .Stopped { stop: fstop, .. } = out else {
+            std.r#test.assert_msg(false, "$tag[fast,scalar=$scalar_on]: unexpected burst output")
+            return
+        }
+        let frf = fcpu.rflags() & RFLAGS_OSZAPC
+        let fmem: [u8; 64] = [0u8; 64]
+        port_guest_mem.read_into(scratch_pg, mut fmem)?
+        if fstop != .Returned || fcpu.rip != icpu.rip || fcpu.gpr != icpu.gpr || frf != irf || fcpu.af != icpu.af || fmem != imem {
+            std.r#test.assert_msg(
+                false,
+                "$tag[fast,scalar=$scalar_on]: rf exp=${hex_u32(irf)}(af=${icpu.af}) act=${hex_u32(frf)}(af=${fcpu.af}) rip_ok=${fcpu.rip == icpu.rip} gpr_ok=${fcpu.gpr == icpu.gpr} mem_ok=${fmem == imem}",
+            )
+        }
+    }
+
+    if !has_jit {
+        return
+    }
+
+    // `x86_jit` live loop (unpinned + pinned).
+    for pinned in [false, true] {
+        port_guest_mem.zero(scratch_pg, 256u64)?
+        if !scratch_init.is_empty() {
+            port_guest_mem.write_from(scratch_pg, scratch_init)?
+        }
+        port_guest_mem.wr_u64(rsp_init, AF_SENTINEL)?
+        let jcpu = clone_cpu(init_cpu)
+        jcpu.rip = code_pg
+        jcpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+        for r in 0u64..16u64 {
+            if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+                jcpu.gpr[r] = scratch_pg + jcpu.gpr[r]
+            }
+        }
+        let cfg = x86_jit.JitRunConfig.default()
+        cfg.opts = or_make_opts(pinned, false, false, false)
+        let jdc = x86_exec.DecodeCache.new()
+        let jcache = x86_jit.JitCache.with_chaining(true)
+        let jr = x86_jit.run_jit_loop_with(mut jcpu, ctx, step_limit, cfg, mut jdc, mut arena, mut jcache) { _ => false }?
+        let jrf = jcpu.rflags() & RFLAGS_OSZAPC
+        let jmem: [u8; 64] = [0u8; 64]
+        port_guest_mem.read_into(scratch_pg, mut jmem)?
+        if jr.stop != .Returned || jcpu.rip != icpu.rip || jcpu.gpr != icpu.gpr || jrf != irf || jcpu.af != icpu.af || jmem != imem {
+            std.r#test.assert_msg(
+                false,
+                "$tag[jit,pin=$pinned]: rf exp=${hex_u32(irf)}(af=${icpu.af}) act=${hex_u32(jrf)}(af=${jcpu.af}) rip_ok=${jcpu.rip == icpu.rip} gpr_ok=${jcpu.gpr == icpu.gpr} mem_ok=${jmem == imem}",
+            )
+        }
+    }
+
+    // `x86_aot_cache` (unpinned/pinned x `opt_region` false/true).
+    let roots: [u64; 1] = [code_pg]
+    for pinned in [false, true] {
+        for opt_on in [false, true] {
+            let po = x86_aot_cache.PrewarmOptions.default()
+            po.jit = or_make_opts(pinned, opt_on, false, false)
+            let pre = x86_aot_cache.prewarm_code("af", code, code_pg, roots, po)?
+            let loaded = x86_aot_cache.load_bytes(
+                pre.bytes.view_of(),
+                x86_aot_cache.StubBindings.empty(),
+                x86_aot_cache.LoaderOptions.default(),
+            )?
+            defer { let _ = try loaded.destroy() }
+            port_guest_mem.zero(scratch_pg, 256u64)?
+            if !scratch_init.is_empty() {
+                port_guest_mem.write_from(scratch_pg, scratch_init)?
+            }
+            port_guest_mem.wr_u64(rsp_init, AF_SENTINEL)?
+            let acpu = clone_cpu(init_cpu)
+            acpu.rip = code_pg
+            acpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+            for r in 0u64..16u64 {
+                if (scratch_regs & (1u16 << r.to_u16())) != 0u16 {
+                    acpu.gpr[r] = scratch_pg + acpu.gpr[r]
+                }
+            }
+            let adc = x86_exec.DecodeCache.new()
+            let ar = loaded.run_with_interp(mut acpu, ctx, step_limit, mut adc)?
+            let arf = acpu.rflags() & RFLAGS_OSZAPC
+            let amem: [u8; 64] = [0u8; 64]
+            port_guest_mem.read_into(scratch_pg, mut amem)?
+            if ar.stop != .Returned || acpu.rip != icpu.rip || acpu.gpr != icpu.gpr || arf != irf || acpu.af != icpu.af || amem != imem {
+                std.r#test.assert_msg(
+                    false,
+                    "$tag[aot,pin=$pinned,opt=$opt_on]: rf exp=${hex_u32(irf)}(af=${icpu.af}) act=${hex_u32(arf)}(af=${acpu.af}) rip_ok=${acpu.rip == icpu.rip} gpr_ok=${acpu.gpr == icpu.gpr} mem_ok=${amem == imem}",
+                )
+            }
+        }
+    }
+}
+
+test "af layout constants and FlagMask default vs without_af" {
+    assert x86_cpu.OFF_AF == 0x29Eu64
+    assert x86_cpu.OFF_JX == 0x2A0u64
+    assert x86_jit.FLAG_AF == 0x20u8
+    assert x86_jit.FLAG_ALL == 0x3Fu8
+    assert FlagMask.default().bits == 0x8D5u32
+    assert (FlagMask.default().bits & RFLAG_AF) == RFLAG_AF
+    assert FlagMask.default().without_af().bits == 0x8C5u32
+
+    let c0 = x86_cpu.Cpu.new()
+    let c1 = x86_cpu.Cpu.new()
+    c1.af = true
+    assert (c1.rflags() & RFLAG_AF) == RFLAG_AF
+    let s0 = CpuSnapshot.from_cpu(c0, .Returned, 1u64)
+    let s1 = CpuSnapshot.from_cpu(c1, .Returned, 1u64)
+    assert diff_snapshots(s0, s1, FlagMask.default()).len() == 1u64
+    assert diff_snapshots(s0, s1, FlagMask.default().without_af()).is_empty()
+}
+
+test "af exhaustive 65536 byte-pair sub pushfq across interp fast scalar jit and aot" {
+    // Exact `docs/INTERPRETER_LOOPS.md` probe (plus `ret`):
+    //   sub r8d, r9d; jne different; mov edx, 1; jmp capture;
+    //   different: mov edx, 2; jmp capture;
+    //   capture: pushfq; pop rax; and eax, 0x8d5; ret
+    let probe: [u8; 27] = [
+        0x45u8, 0x29u8, 0xC8u8,
+        0x75u8, 0x07u8,
+        0xBAu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0xEBu8, 0x07u8,
+        0xBAu8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+        0xEBu8, 0x00u8,
+        0x9Cu8,
+        0x58u8,
+        0x25u8, 0xD5u8, 0x08u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ]
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let has_jit = or_require_jit()
+        let ps = port_guest_mem.page_size()
+        let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, ps)
+            let _ = try port_guest_mem.vm_free(stack_pg, ps)
+        }
+        port_guest_mem.fill(code_pg, 0xCCu8, ps)?
+        port_guest_mem.write_from(code_pg, probe)?
+        let rsp_init = stack_pg + ps - 0x200u64
+        port_guest_mem.wr_u64(rsp_init, AF_SENTINEL)?
+        let ctx = x86_interp.InterpCtx.default()
+        ctx.return_sentinel = AF_SENTINEL
+        let base = x86_cpu.Cpu.new()
+
+        // 1. Direct `x86_interp`.
+        let cnt_interp: u64 = 0u64
+        for a in 0u64..256u64 {
+            for b in 0u64..256u64 {
+                let cpu = base.clone()
+                cpu.rip = code_pg
+                cpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+                cpu.gpr[x86_cpu.GPR_R8] = a
+                cpu.gpr[x86_cpu.GPR_R9] = b
+                cpu.af = ((a + b) & 1u64) != 0u64
+                let st = run_interp_with(mut cpu, ctx, 64u64) { _ => false }?
+                if st.stop != .Returned { std.r#test.assert_msg(false, "interp stop") }
+                cnt_interp += af_check_probe_post("interp", a, b, cpu)
+            }
+        }
+        assert cnt_interp == 30_720u64
+
+        // 2. `FastBlockCache` (scalar ARM64 off and on).
+        let hooks = x86_exec.HookRegistry.new()
+        for scalar_on in [false, true] {
+            let bc = x86_exec.FastBlockCache.new()
+            bc.enable_interp_arm64(scalar_on)
+            let dc = x86_exec.DecodeCache.new()
+            let cnt: u64 = 0u64
+            let tag = if scalar_on { "fast_scalar" } else { "fast_off" }
+            for a in 0u64..256u64 {
+                for b in 0u64..256u64 {
+                    let cpu = base.clone()
+                    cpu.rip = code_pg
+                    cpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+                    cpu.gpr[x86_cpu.GPR_R8] = a
+                    cpu.gpr[x86_cpu.GPR_R9] = b
+                    cpu.af = ((a + b) & 1u64) != 0u64
+                    let out = bc.run_burst(mut cpu, ctx, 64u64, hooks, mut dc)
+                    let .Stopped { stop: fstop, .. } = out else {
+                        std.r#test.assert_msg(false, "$tag burst failed")
+                        return
+                    }
+                    if fstop != .Returned { std.r#test.assert_msg(false, "$tag stop") }
+                    cnt += af_check_probe_post(tag, a, b, cpu)
+                }
+            }
+            assert cnt == 30_720u64
+            if scalar_on {
+                assert bc.interp_scalar_stats().table_steps >= 65_536u64
+            }
+        }
+
+        if !has_jit {
+            return
+        }
+
+        // 3. `x86_jit` live loop (unpinned + pinned, compiled once and reused).
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        defer { let _ = try arena.destroy() }
+        for pinned in [false, true] {
+            let cfg = x86_jit.JitRunConfig.default()
+            cfg.opts = or_make_opts(pinned, false, false, false)
+            let jdc = x86_exec.DecodeCache.new()
+            let jcache = x86_jit.JitCache.with_chaining(true)
+            let cnt: u64 = 0u64
+            let jit_insns: u64 = 0u64
+            let interp_insns: u64 = 0u64
+            let tag = if pinned { "jit_pin" } else { "jit_unpin" }
+            for a in 0u64..256u64 {
+                for b in 0u64..256u64 {
+                    let cpu = base.clone()
+                    cpu.rip = code_pg
+                    cpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+                    cpu.gpr[x86_cpu.GPR_R8] = a
+                    cpu.gpr[x86_cpu.GPR_R9] = b
+                    cpu.af = ((a + b) & 1u64) != 0u64
+                    let jr = x86_jit.run_jit_loop_with(mut cpu, ctx, 64u64, cfg, mut jdc, mut arena, mut jcache) { _ => false }?
+                    if jr.stop != .Returned { std.r#test.assert_msg(false, "$tag stop") }
+                    jit_insns += jr.jit_insns
+                    interp_insns += jr.interp_insns
+                    cnt += af_check_probe_post(tag, a, b, cpu)
+                }
+            }
+            assert cnt == 30_720u64
+            assert jit_insns >= 65_536u64 * 6u64
+            assert interp_insns == 0u64
+        }
+
+        // 4. `x86_aot_cache` (unpinned/pinned x `opt_region` false/true, prewarmed once).
+        let roots: [u64; 1] = [code_pg]
+        for pinned in [false, true] {
+            for opt_on in [false, true] {
+                let po = x86_aot_cache.PrewarmOptions.default()
+                po.jit = or_make_opts(pinned, opt_on, false, false)
+                let pre = x86_aot_cache.prewarm_code("af_probe", probe, code_pg, roots, po)?
+                let loaded = x86_aot_cache.load_bytes(
+                    pre.bytes.view_of(),
+                    x86_aot_cache.StubBindings.empty(),
+                    x86_aot_cache.LoaderOptions.default(),
+                )?
+                defer { let _ = try loaded.destroy() }
+                let adc = x86_exec.DecodeCache.new()
+                let cnt: u64 = 0u64
+                let aot_insns: u64 = 0u64
+                let interp_insns: u64 = 0u64
+                let tag = "aot_pin${pinned}_opt${opt_on}"
+                for a in 0u64..256u64 {
+                    for b in 0u64..256u64 {
+                        let cpu = base.clone()
+                        cpu.rip = code_pg
+                        cpu.gpr[x86_cpu.GPR_RSP] = rsp_init
+                        cpu.gpr[x86_cpu.GPR_R8] = a
+                        cpu.gpr[x86_cpu.GPR_R9] = b
+                        cpu.af = ((a + b) & 1u64) != 0u64
+                        let ar = loaded.run_with_interp(mut cpu, ctx, 64u64, mut adc)?
+                        if ar.stop != .Returned { std.r#test.assert_msg(false, "$tag stop") }
+                        aot_insns += ar.aot_insns
+                        interp_insns += ar.interp_insns
+                        cnt += af_check_probe_post(tag, a, b, cpu)
+                    }
+                }
+                assert cnt == 30_720u64
+                assert aot_insns >= 65_536u64 * 6u64
+                assert interp_insns == 0u64
+            }
+        }
+    }
+}
+
+test "af parity across alu widths atomics strings lahf sahf pushfq logic shifts bmi and loops" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let has_jit = or_require_jit()
+        let ps = port_guest_mem.page_size()
+        let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let scratch_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, ps)
+            let _ = try port_guest_mem.vm_free(scratch_pg, ps)
+            let _ = try port_guest_mem.vm_free(stack_pg, ps)
+        }
+        let arena = x86_exec.JitArena.new(4u64 * 1024u64 * 1024u64)?
+        defer { let _ = try arena.destroy() }
+        let empty: [u8; 0] = []
+        let rdi_bit: u16 = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let rsi_bit: u16 = 1u16 << x86_cpu.GPR_RSI.to_u16()
+
+        // Direct `sub r8d, r9d; ret` with 230 - 152 -> 0x14.
+        let c230 = x86_cpu.Cpu.new()
+        c230.gpr[x86_cpu.GPR_R8] = 230u64
+        c230.gpr[x86_cpu.GPR_R9] = 152u64
+        af_run_and_compare_all("sub_230_152", [0x45u8, 0x29u8, 0xC8u8, 0xC3u8], c230, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+        // Operand pairs covering nibble carry/no-carry, borrow/no-borrow, carry-in boundary, zero, and 0xF/0x10 edges.
+        let pairs: [(u64, u64); 6] = [
+            (0x00u64, 0x00u64),
+            (0x0Fu64, 0x00u64),
+            (0x0Fu64, 0x01u64),
+            (0x10u64, 0x01u64),
+            (0xE6u64, 0x98u64),
+            (0x7F08u64, 0x0007u64),
+        ]
+        for (a, b) in pairs {
+            for init_af in [false, true] {
+                for init_cf in [false, true] {
+                    let c = x86_cpu.Cpu.new()
+                    c.gpr[x86_cpu.GPR_RAX] = a
+                    c.gpr[x86_cpu.GPR_RCX] = b
+                    c.gpr[x86_cpu.GPR_RDX] = 0x15u64
+                    c.af = init_af
+                    c.cf = init_cf
+                    c.zf = init_af
+                    c.sf = init_cf
+                    c.of = init_af != init_cf
+                    c.set_pf(init_af)
+                    let s = "${a}_${b}_af${init_af}_cf${init_cf}"
+                    af_run_and_compare_all("add8_$s", [0x00u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("add16_$s", [0x66u8, 0x01u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("add32_$s", [0x01u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("add64_$s", [0x48u8, 0x01u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sub8_$s", [0x28u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sub16_$s", [0x66u8, 0x29u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sub32_$s", [0x29u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sub64_$s", [0x48u8, 0x29u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("adc8_$s", [0x10u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("adc16_$s", [0x66u8, 0x11u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("adc32_$s", [0x11u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("adc64_$s", [0x48u8, 0x11u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sbb8_$s", [0x18u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sbb16_$s", [0x66u8, 0x19u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sbb32_$s", [0x19u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("sbb64_$s", [0x48u8, 0x19u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("cmp8_$s", [0x38u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("cmp16_$s", [0x66u8, 0x39u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("cmp32_$s", [0x39u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("cmp64_$s", [0x48u8, 0x39u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("inc8_$s", [0xFEu8, 0xC0u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("inc16_$s", [0x66u8, 0xFFu8, 0xC0u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("inc32_$s", [0xFFu8, 0xC0u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("inc64_$s", [0x48u8, 0xFFu8, 0xC0u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("dec8_$s", [0xFEu8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("dec16_$s", [0x66u8, 0xFFu8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("dec32_$s", [0xFFu8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("dec64_$s", [0x48u8, 0xFFu8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("neg8_$s", [0xF6u8, 0xD8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("neg16_$s", [0x66u8, 0xF7u8, 0xD8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("neg32_$s", [0xF7u8, 0xD8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                    af_run_and_compare_all("neg64_$s", [0x48u8, 0xF7u8, 0xD8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+                }
+            }
+        }
+
+        // Immediates (`0`, `1`, `0x10`), memory operands, atomics, `LAHF`/`SAHF`/`PUSHFQ`/`POPFQ`.
+        for init_af in [false, true] {
+            let c = x86_cpu.Cpu.new()
+            c.gpr[x86_cpu.GPR_RAX] = 0x0Fu64
+            c.gpr[x86_cpu.GPR_RCX] = 0x01u64
+            c.gpr[x86_cpu.GPR_RDX] = 0x22u64
+            c.af = init_af
+            c.cf = !init_af
+            c.zf = false
+            c.sf = true
+            c.set_pf(true)
+            let s = "af$init_af"
+            af_run_and_compare_all("add_imm0_$s", [0x83u8, 0xC0u8, 0x00u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("add_imm1_$s", [0x83u8, 0xC0u8, 0x01u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("add_imm10_$s", [0x83u8, 0xC0u8, 0x10u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("sub_imm0_$s", [0x83u8, 0xE8u8, 0x00u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("xadd_r_$s", [0x0Fu8, 0xC1u8, 0xC8u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("cmpxchg_r_ne_$s", [0x0Fu8, 0xB1u8, 0xD1u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let cm_eq = clone_cpu(c)
+            cm_eq.gpr[x86_cpu.GPR_RCX] = 0x0Fu64
+            af_run_and_compare_all("cmpxchg_r_eq_$s", [0x0Fu8, 0xB1u8, 0xD1u8, 0xC3u8], cm_eq, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+            let mem_init: [u8; 8] = [0x98u8, 0x00u8, 0x00u8, 0x00u8, 0xE6u8, 0x00u8, 0x00u8, 0x00u8]
+            let cm = clone_cpu(c)
+            cm.gpr[x86_cpu.GPR_RAX] = 0xE6u64
+            cm.gpr[x86_cpu.GPR_RCX] = 0x09u64
+            cm.gpr[x86_cpu.GPR_RDI] = 0u64
+            af_run_and_compare_all("add_rm_$s", [0x03u8, 0x07u8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("add_mr_$s", [0x01u8, 0x0Fu8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("sub_rm_$s", [0x2Bu8, 0x07u8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("sub8_mr_$s", [0x28u8, 0x0Fu8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("cmp_mr_$s", [0x39u8, 0x0Fu8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("cmp_rm_$s", [0x3Bu8, 0x07u8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("xadd_m_$s", [0x0Fu8, 0xC1u8, 0x0Fu8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("cmpxchg_m_ne_$s", [0x0Fu8, 0xB1u8, 0x17u8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let cm_meq = clone_cpu(cm)
+            cm_meq.gpr[x86_cpu.GPR_RAX] = 0x98u64
+            af_run_and_compare_all("cmpxchg_m_eq_$s", [0x0Fu8, 0xB1u8, 0x17u8, 0xC3u8], cm_meq, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("lock_add_$s", [0xF0u8, 0x01u8, 0x0Fu8, 0xC3u8], cm, mem_init, rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("lock_inc_$s", [0xF0u8, 0xFFu8, 0x07u8, 0xC3u8], cm, [0x0Fu8, 0x00u8, 0x00u8, 0x00u8], rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("lock_neg_$s", [0xF0u8, 0xF7u8, 0x1Fu8, 0xC3u8], cm, [0x01u8, 0x00u8, 0x00u8, 0x00u8], rdi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+            // `CMPSB` / `SCASB` (including `RCX == 0` preserving `AF`).
+            let smem: [u8; 8] = [0xAAu8, 0xE6u8, 0x00u8, 0x00u8, 0xAAu8, 0x98u8, 0x00u8, 0x00u8]
+            let cs = clone_cpu(c)
+            cs.gpr[x86_cpu.GPR_RSI] = 1u64
+            cs.gpr[x86_cpu.GPR_RDI] = 5u64
+            cs.gpr[x86_cpu.GPR_RAX] = 0xE6u64
+            af_run_and_compare_all("cmpsb_$s", [0xA6u8, 0xC3u8], cs, smem, rdi_bit | rsi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("scasb_$s", [0xAEu8, 0xC3u8], cs, smem, rdi_bit | rsi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let cs_rep = clone_cpu(cs)
+            cs_rep.gpr[x86_cpu.GPR_RSI] = 0u64
+            cs_rep.gpr[x86_cpu.GPR_RDI] = 4u64
+            cs_rep.gpr[x86_cpu.GPR_RCX] = 2u64
+            af_run_and_compare_all("repe_cmpsb_$s", [0xF3u8, 0xA6u8, 0xC3u8], cs_rep, smem, rdi_bit | rsi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            cs_rep.gpr[x86_cpu.GPR_RCX] = 0u64
+            af_run_and_compare_all("repe_cmpsb_z_$s", [0xF3u8, 0xA6u8, 0xC3u8], cs_rep, smem, rdi_bit | rsi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            cs_rep.gpr[x86_cpu.GPR_RCX] = 2u64
+            af_run_and_compare_all("repne_scasb_$s", [0xF2u8, 0xAEu8, 0xC3u8], cs_rep, smem, rdi_bit | rsi_bit, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+            // `LAHF` / `SAHF` / `PUSHFQ` / `POPFQ`.
+            af_run_and_compare_all("lahf_$s", [0x9Fu8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("add_lahf_$s", [0x01u8, 0xC8u8, 0x9Fu8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let csahf = clone_cpu(c)
+            csahf.gpr[x86_cpu.GPR_RAX] = if init_af { 0x0000u64 } else { 0x1500u64 }
+            af_run_and_compare_all("sahf_$s", [0x9Eu8, 0xC3u8], csahf, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("sahf_pushfq_$s", [0x9Eu8, 0x9Cu8, 0x58u8, 0xC3u8], csahf, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("pushfq_$s", [0x9Cu8, 0x58u8, 0xC3u8], c, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let cpop = clone_cpu(c)
+            cpop.gpr[x86_cpu.GPR_RAX] = if init_af { 0x0002u64 } else { 0x0016u64 }
+            af_run_and_compare_all("popfq_$s", [0x50u8, 0x9Du8, 0xC3u8], cpop, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+            // Logic, shifts, rotates, multiply, bit-ops, SIMD compares, BMI1.
+            let cl = clone_cpu(c)
+            cl.gpr[x86_cpu.GPR_RAX] = 0x1234_00F5u64
+            cl.gpr[x86_cpu.GPR_RCX] = 0x0000_0004u64
+            cl.gpr[x86_cpu.GPR_RDX] = 0x0000_0804u64
+            cl.xmm_set(0u8, 0x3FF0_0000_0000_0000u64, 0u64)
+            cl.xmm_set(1u8, 0x4000_0000_0000_0000u64, 0u64)
+            af_run_and_compare_all("and32_$s", [0x21u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("or32_$s", [0x09u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("xor32_$s", [0x31u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("test32_$s", [0x85u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("and8_$s", [0x20u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("shl_nz_$s", [0xD3u8, 0xE0u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("shr_nz_$s", [0xD3u8, 0xE8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("sar_nz_$s", [0xD3u8, 0xF8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("shld_nz_$s", [0x0Fu8, 0xA5u8, 0xD0u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            let cl0 = clone_cpu(cl)
+            cl0.gpr[x86_cpu.GPR_RCX] = 0u64
+            af_run_and_compare_all("shl_z_$s", [0xD3u8, 0xE0u8, 0xC3u8], cl0, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("shld_z_$s", [0x0Fu8, 0xA5u8, 0xD0u8, 0xC3u8], cl0, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("rol1_$s", [0xD1u8, 0xC0u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("imul_$s", [0x0Fu8, 0xAFu8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("and_imul_$s", [0x21u8, 0xC8u8, 0x0Fu8, 0xAFu8, 0xC2u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("popcnt_$s", [0xF3u8, 0x0Fu8, 0xB8u8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("ucomisd_$s", [0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("ptest_$s", [0x66u8, 0x0Fu8, 0x38u8, 0x17u8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("andn_$s", [0xC4u8, 0xE2u8, 0x70u8, 0xF2u8, 0xC2u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("blsi_$s", [0xC4u8, 0xE2u8, 0x78u8, 0xF3u8, 0xD9u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("bextr_$s", [0xC4u8, 0xE2u8, 0x68u8, 0xF7u8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("bt_$s", [0x0Fu8, 0xA3u8, 0xC8u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("bsf_$s", [0x0Fu8, 0xBCu8, 0xC1u8, 0xC3u8], cl, empty, 0u16, 32u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+
+            // Counted loops (covers `opt_loops` arith-series and batched `lock add`).
+            let clp = x86_cpu.Cpu.new()
+            clp.gpr[x86_cpu.GPR_RAX] = 0u64
+            clp.gpr[x86_cpu.GPR_RCX] = 20u64
+            clp.gpr[x86_cpu.GPR_RDI] = 0u64
+            clp.af = init_af
+            af_run_and_compare_all("loop_dec_$s", [0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xFBu8, 0xC3u8], clp, empty, 0u16, 256u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("loop_arith_$s", [0x83u8, 0xC0u8, 0x03u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF8u8, 0xC3u8], clp, empty, 0u16, 256u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("loop_up_$s", [0x83u8, 0xC0u8, 0x01u8, 0x39u8, 0xC8u8, 0x75u8, 0xF9u8, 0xC3u8], clp, empty, 0u16, 256u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("loop_lock_$s", [0xF0u8, 0x83u8, 0x07u8, 0x01u8, 0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xF7u8, 0xC3u8], clp, [0u8; 4], rdi_bit, 256u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+            af_run_and_compare_all("loop_dec_cmp_$s", [0x48u8, 0xFFu8, 0xC9u8, 0x48u8, 0x83u8, 0xF9u8, 0x0Fu8, 0x75u8, 0xF7u8, 0xC3u8], clp, empty, 0u16, 256u64, code_pg, scratch_pg, stack_pg, ps, mut arena, has_jit)?
+        }
+    }
+}
+
+test "af jit liveness emits zero strb to OFF_AF when AF is dead" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+        // `add rax, rcx; sub rax, rdx; ret`
+        let code: [u8; 7] = [0x48u8, 0x01u8, 0xC8u8, 0x48u8, 0x29u8, 0xD0u8, 0xC3u8]
+        port_guest_mem.write_from(pg, code)?
+        let dc = x86_exec.DecodeCache.new()
+        let insns = x86_jit.decode_guest_block(pg, 3u32, 16u32, mut dc)?
+        let off_af = x86_cpu.OFF_AF.to_u32()
+        let no_af = x86_jit.FLAG_ALL ^ x86_jit.FLAG_AF
+
+        for pinned in [false, true] {
+            let opts = if pinned { x86_jit.JitOptions.new_pinned() } else { x86_jit.JitOptions.default() }
+            let cpu_reg = if pinned { AF_PINNED_CPU_REG } else { AF_UNPINNED_CPU_REG }
+            let .Compiled(b_all) = move x86_jit.compile_block_outcome_with_live_out(insns.view_of(), opts, x86_jit.FLAG_ALL)? else {
+                std.r#test.assert_msg(false, "compile all failed")
+                return
+            }
+            let .Compiled(b_no_af) = move x86_jit.compile_block_outcome_with_live_out(insns.view_of(), opts, no_af)? else {
+                std.r#test.assert_msg(false, "compile no_af failed")
+                return
+            }
+            let .Compiled(b_dead) = move x86_jit.compile_block_outcome_with_live_out(insns.view_of(), opts, 0u8)? else {
+                std.r#test.assert_msg(false, "compile dead failed")
+                return
+            }
+            // Only the final `sub` may store `AF` under `FLAG_ALL`; zero when `AF` is dead.
+            assert af_count_strb_off(b_all.aot_words.view_of(), cpu_reg, off_af) == 1u64
+            assert af_count_strb_off(b_no_af.aot_words.view_of(), cpu_reg, off_af) == 0u64
+            assert af_count_strb_off(b_dead.aot_words.view_of(), cpu_reg, off_af) == 0u64
+            // Strict code-size overhead is zero when `AF` is not live-out.
+            assert b_no_af.aot_words.len() < b_all.aot_words.len()
+        }
+    }
+}

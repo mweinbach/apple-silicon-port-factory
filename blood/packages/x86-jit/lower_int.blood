@@ -438,6 +438,7 @@ priv fn lower_add_sub(
     let op0 = ins.op(0u8)
     let op1 = ins.op(1u8)
     let need_pf = (live_out & F_PF) != 0u8
+    let need_af = (live_out & F_AF) != 0u8
     let aop: a64_encode.AddSubOp = if is_sub { .Sub } else { .Add }
     let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
 
@@ -446,7 +447,11 @@ priv fn lower_add_sub(
         let d_hr = hg(d_idx)
         let sf: a64_encode.SetFlags = if live_out != 0u8 { .Yes } else { .No }
         let fsrc: FlagSrc = if is_sub { .Sub } else { .Add }
-        let dst = if write_dst { d_hr } else if need_pf { R_T2 } else { R_ZR }
+        let dst = if write_dst { d_hr } else if need_pf || need_af { R_T2 } else { R_ZR }
+        let af_xor_saved = false
+        let af_is_imm = false
+        let af_imm: u64 = 0u64
+        let af_rhs: u32 = R_T1
         if op1.kind == .Imm {
             let imm_val = eval_imm(op1, bits)
             if imm_val == 0u64 {
@@ -463,6 +468,16 @@ priv fn lower_add_sub(
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
                 return .Continue
             }
+            af_is_imm = true
+            af_imm = imm_val
+            if need_af && write_dst {
+                if (imm_val & 0x10u64) != 0u64 {
+                    emit_logic_imm(mut em, false, 2u32, R_T3, d_hr, 0x10u64, R_TMP3)
+                } else {
+                    em.a.mov_rr(false, R_T3, d_hr)
+                }
+                af_xor_saved = true
+            }
             if imm_val < 4096u64 {
                 em.a.addsub_ri(rw, aop, sf, dst, d_hr, imm_val.to_u32(), .Lsl0)
             } else {
@@ -474,16 +489,30 @@ priv fn lower_add_sub(
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
                 return .Continue
             }
-            em.a.addsub_rr(rw, aop, sf, dst, d_hr, hg(op1.reg.index()), 0u32)
+            let rhs = hg(op1.reg.index())
+            af_rhs = rhs
+            if need_af && write_dst {
+                em.a.logic_rr(false, 2u32, R_T3, d_hr, rhs, 0u32, 0u32)
+                af_xor_saved = true
+            }
+            em.a.addsub_rr(rw, aop, sf, dst, d_hr, rhs, 0u32)
         } else if op1.kind == .Mem {
             emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T1)
             if !write_dst && live_out == 0u8 {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
                 return .Continue
             }
+            if need_af && write_dst {
+                em.a.logic_rr(false, 2u32, R_T3, d_hr, R_T1, 0u32, 0u32)
+                af_xor_saved = true
+            }
             em.a.addsub_rr(rw, aop, sf, dst, d_hr, R_T1, 0u32)
         } else {
             emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
+            if need_af && write_dst {
+                em.a.logic_rr(false, 2u32, R_T3, d_hr, R_T1, 0u32, 0u32)
+                af_xor_saved = true
+            }
             em.a.addsub_rr(rw, aop, sf, dst, d_hr, R_T1, 0u32)
         }
         if write_dst {
@@ -491,6 +520,13 @@ priv fn lower_add_sub(
         }
         if live_out != 0u8 {
             record_add_sub_flags(mut em, fsrc, dst, false, live_out)
+            if af_xor_saved {
+                emit_store_af_from_xor(mut em, R_T3, dst)
+            } else if af_is_imm {
+                emit_store_af_imm(mut em, d_hr, af_imm, dst, live_out)
+            } else {
+                emit_store_af_rr(mut em, d_hr, af_rhs, dst, live_out)
+            }
         } else {
             em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         }
@@ -546,24 +582,26 @@ priv fn lower_add_sub(
         let imm_val = eval_imm(op1, bits)
         if imm_val < 4096u64 {
             emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
-            let need_res = write_dst || need_pf
+            let need_res = write_dst || need_pf || need_af
             let dst = if need_res { R_T2 } else { R_ZR }
             em.a.addsub_ri(rw, aop, .Yes, dst, R_T0, imm_val.to_u32(), .Lsl0)
             if write_dst {
                 store_op0_reuse_addr(mut em, ins, bits, R_T2)
             }
             record_add_sub_flags(mut em, if is_sub { .Sub } else { .Add }, R_T2, false, live_out)
+            emit_store_af_imm(mut em, R_T0, imm_val, R_T2, live_out)
             return .Continue
         }
     }
 
     emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
-    emit_add_sub_compute(mut em, bits, is_sub, R_T0, R_T1, R_T2, write_dst || need_pf)
+    emit_add_sub_compute(mut em, bits, is_sub, R_T0, R_T1, R_T2, write_dst || need_pf || need_af)
     if write_dst {
         store_op0_reuse_addr(mut em, ins, bits, R_T2)
     }
     record_add_sub_flags(mut em, if is_sub { .Sub } else { .Add }, R_T2, false, live_out)
+    emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
     .Continue
 }
 
@@ -611,6 +649,7 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
             em.a.lsr_i(false, R_T2, R_T5, sh)
             store_op0_reuse_addr(mut em, ins, bits, R_T2)
             record_add_sub_flags(mut em, if is_sbb { .Sub } else { .Add }, R_T2, false, live_out)
+            emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
             return .Continue
         }
         if !is_sbb {
@@ -634,6 +673,7 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
         }
         let src: FlagSrc = if is_sbb { .Sub } else { .Add }
         em.flags = FlagState { src, host: F_CF | F_SF | F_OF, mem }
+        emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
         if (live_out & F_ZF) != 0u8 {
             // `ZF` is not exact in `NZCV` after shifted 8/16-bit `adcs`/`sbcs`.
             flush_and_clobber_nzcv(mut em, live_out & (F_CF | F_SF | F_OF))
@@ -654,6 +694,7 @@ priv fn lower_adc_sbb(mut em: Emitter, ins: x86_ir.DecodedInsn, is_sbb: bool) ->
         store_op0_reuse_addr(mut em, ins, bits, R_T2)
         if live_out != 0u8 {
             record_add_sub_flags(mut em, if is_sbb { .Sub } else { .Add }, R_T2, false, live_out)
+            emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
         } else {
             em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         }
@@ -730,7 +771,7 @@ priv fn lower_logic(
                 } else {
                     0u8
                 }
-                em.flags = FlagState { src: .Logic, host: F_NZCV, mem }
+                em.flags = FlagState { src: .Logic, host: F_NZCV | F_AF, mem }
                 return .Continue
             }
             if need_res {
@@ -787,7 +828,7 @@ priv fn lower_logic(
         } else {
             0u8
         }
-        em.flags = FlagState { src: .Logic, host: F_NZCV, mem }
+        em.flags = FlagState { src: .Logic, host: F_NZCV | F_AF, mem }
         return .Continue
     }
 
@@ -813,7 +854,7 @@ priv fn lower_inc_dec(mut em: Emitter, ins: x86_ir.DecodedInsn, is_dec: bool) ->
         return .Bailout(.UnsupportedWidth { bits })
     }
     let live_out = em.cur_live_out
-    let need_new = live_out & (F_SZP | F_OF)
+    let need_new = live_out & (F_SZP | F_OF | F_AF)
     let aop: a64_encode.AddSubOp = if is_dec { .Sub } else { .Add }
     let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
     if em.opts.pin_regs && bits >= 32u32 && ins.op(0u8).kind == .Reg {
@@ -830,9 +871,13 @@ priv fn lower_inc_dec(mut em: Emitter, ins: x86_ir.DecodedInsn, is_dec: bool) ->
             return .Continue
         }
         flush_flags(mut em, live_out & F_CF)
+        if (live_out & F_AF) != 0u8 {
+            em.a.mov_rr(false, R_T3, d_hr)
+        }
         em.a.addsub_ri(rw, aop, .Yes, d_hr, d_hr, 1u32, .Lsl0)
         emit_store_last_bits_if_tracked(mut em, d_idx, bits.to_u16(), false)
         record_add_sub_flags(mut em, .IncDec, d_hr, true, live_out)
+        emit_store_af_imm(mut em, R_T3, 1u64, d_hr, live_out)
         return .Continue
     }
     emit_read_int_op(mut em, ins, 0u8, bits, R_T0)
@@ -856,6 +901,7 @@ priv fn lower_inc_dec(mut em: Emitter, ins: x86_ir.DecodedInsn, is_dec: bool) ->
     }
     store_op0_reuse_addr(mut em, ins, bits, R_T2)
     record_add_sub_flags(mut em, .IncDec, R_T2, true, live_out)
+    emit_store_af_imm(mut em, R_T0, 1u64, R_T2, live_out)
     .Continue
 }
 
@@ -875,10 +921,14 @@ priv fn lower_neg(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         let d_hr = hg(d_idx)
         let live_out = em.cur_live_out
         let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
+        if (live_out & F_AF) != 0u8 {
+            em.a.mov_rr(false, R_T3, d_hr)
+        }
         em.a.addsub_rr(rw, .Sub, if live_out != 0u8 { .Yes } else { .No }, d_hr, R_ZR, d_hr, 0u32)
         emit_store_last_bits_if_tracked(mut em, d_idx, bits.to_u16(), false)
         if live_out != 0u8 {
             record_add_sub_flags(mut em, .Sub, d_hr, false, live_out)
+            emit_store_af_imm(mut em, R_T3, 0u64, d_hr, live_out)
         } else {
             em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         }
@@ -900,6 +950,7 @@ priv fn lower_neg(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     }
     store_op0_reuse_addr(mut em, ins, bits, R_T2)
     record_add_sub_flags(mut em, .Sub, R_T2, false, live_out)
+    emit_store_af_imm(mut em, R_T1, 0u64, R_T2, live_out)
     .Continue
 }
 
@@ -981,8 +1032,8 @@ priv fn lower_imul(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         }
         return .Continue
     }
-    // `CF = OF = overflowed`; `ZF`/`SF`/`PFV` remain untouched (flush before `subs`).
-    flush_and_clobber_nzcv(mut em, live_out & F_SZP)
+    // `CF = OF = overflowed`; `ZF`/`SF`/`PFV`/`AF` remain untouched (flush before `subs`).
+    flush_and_clobber_nzcv(mut em, live_out & clear_f(F_ALL, F_CF | F_OF))
     match bits {
         16u32 => {
             emit_sext32(mut em, R_T0, 16u32)

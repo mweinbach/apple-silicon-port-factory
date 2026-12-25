@@ -28,6 +28,7 @@ test "interp scalar C-ABI sizes and bailout guard opcodes" {
             toks[1] = pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8)
             let st = InterpScalarState {
                 budget: 10u64
+                cfg_flags: SCALAR_CFG_AF
                 cf: 1u8
                 zf: 0u8
                 sf: 1u8
@@ -40,6 +41,7 @@ test "interp scalar C-ABI sizes and bailout guard opcodes" {
             assert st.steps == 0u64
             assert st.budget == 10u64
             assert st.cf == 1u8 && st.zf == 0u8 && st.sf == 1u8 && st.of == 1u8 && st.pfv == 0x3Cu8
+            assert (st.cfg_flags & SCALAR_CFG_AF) == SCALAR_CFG_AF
             assert regs == r_snap
             assert lb == lb_snap
         }
@@ -257,5 +259,34 @@ test "interp hw_tso runtime gate refuses when fault guard armed and restores cle
         let s0 = interp_hw_tso_stats()
         assert s0.entered == s0.restored
         assert s0.probe_bits == bits
+    }
+}
+
+test "interp scalar tracks AF bit 8 across sub32 230-152 and preserves cfg bits" {
+    provide { GuestMemSys } {
+        let regs: [u64; 16] = [0u64; 16]
+        let lb: [u8; 16] = [64u8; 16]
+        let aux: [u64; 1] = [0u64]
+        let links: [InterpScalarLink; 1] = [InterpScalarLink {}]
+        // `sub32 r8d, r9d` (`230 - 152 = 78 = 0x4E`, PF=1, AF=1 -> 0x14).
+        let toks: [u16; 2] = [
+            pack_scalar_tok(SCALAR_OP_ALU_RR_BASE + 11u8, 8u8, 9u8),
+            pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8),
+        ]
+        regs[8] = 230u64
+        regs[9] = 152u64
+        let st = InterpScalarState { budget: 4u64, cfg_flags: SCALAR_CFG_TSO }
+        interp_arm64_scalar_run(mut st, mut regs, mut lb, toks, aux, links)?
+        assert st.exit_kind == SCALAR_EXIT_END && regs[8] == 78u64
+        assert st.cfg_flags == (SCALAR_CFG_TSO | SCALAR_CFG_AF)
+
+        // `and32 r8d, r8d` clears AF while preserving TSO bit.
+        let tand: [u16; 2] = [
+            pack_scalar_tok(SCALAR_OP_ALU_RR_BASE + 12u8, 8u8, 8u8),
+            pack_scalar_tok(SCALAR_OP_END, 0u8, 0u8),
+        ]
+        let st2 = InterpScalarState { budget: 4u64, cfg_flags: st.cfg_flags }
+        interp_arm64_scalar_run(mut st2, mut regs, mut lb, tand, aux, links)?
+        assert st2.cfg_flags == SCALAR_CFG_TSO
     }
 }

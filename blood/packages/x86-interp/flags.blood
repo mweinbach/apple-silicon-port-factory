@@ -1,8 +1,7 @@
 /// Width masks, sign extension, flag updates, and mnemonic-to-condition-code mapping.
 ///
-/// Matches `x86_cpu.Cpu` (and `crates/x86-runtime/src/emu/cpu.rs`), which stores `CF`, `ZF`,
-/// `SF`, `OF`, lazy `PF` (`pfv`), and `DF`. Architectural `AF` (bit 4 of `RFLAGS`) is not
-/// stored in `x86_cpu.Cpu` and reads as `0` in `rflags()` and `LAHF`.
+/// Matches `x86_cpu.Cpu`, which stores `CF`, `ZF`, `SF`, `OF`, `AF` (bit 4 of `RFLAGS`),
+/// lazy `PF` (`pfv`), and `DF`.
 namespace x86_interp
 
 /// Bitmask covering the low `bits` bits (`0` -> `0`, `>= 64` -> `std.u64.MAX`).
@@ -63,6 +62,7 @@ pub fn update_flags_adc(mut cpu: x86_cpu.Cpu, a: u64, b: u64, carry_in: bool, bi
         cout = full > mask
     }
     cpu.cf = cout
+    cpu.af = compute_af(ua, ub, res)
     cpu.of = ((ua ^ res) & (ub ^ res) & sign_bit) != 0u64
     cpu.zf = res == 0u64
     cpu.sf = (res & sign_bit) != 0u64
@@ -90,6 +90,7 @@ pub fn update_flags_sbb(mut cpu: x86_cpu.Cpu, a: u64, b: u64, borrow_in: bool, b
         bout = ua < (ub + bin)
     }
     cpu.cf = bout
+    cpu.af = compute_af(ua, ub, res)
     cpu.of = ((ua ^ ub) & (ua ^ res) & sign_bit) != 0u64
     cpu.zf = res == 0u64
     cpu.sf = (res & sign_bit) != 0u64
@@ -103,6 +104,7 @@ priv fn set_flags_szp(mut cpu: x86_cpu.Cpu, res: u64, bits: u32, cf: bool, of: b
     let r = res & width_mask(bits)
     cpu.cf = cf
     cpu.of = of
+    cpu.af = false
     cpu.zf = r == 0u64
     cpu.sf = (r & width_sign_bit(bits)) != 0u64
     cpu.pfv = (r & 0xFFu64).to_u8()

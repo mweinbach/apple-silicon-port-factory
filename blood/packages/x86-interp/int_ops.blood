@@ -771,14 +771,16 @@ priv fn exec_int_detail(
         .Lahf => {
             let sf = if cpu.sf { 1u64 << 7 } else { 0u64 }
             let zf = if cpu.zf { 1u64 << 6 } else { 0u64 }
+            let af = if cpu.af { 1u64 << 4 } else { 0u64 }
             let pf = if cpu.pf() { 1u64 << 2 } else { 0u64 }
             let cf = if cpu.cf { 1u64 } else { 0u64 }
-            cpu.write_gpr(.AH, sf | zf | pf | 2u64 | cf)
+            cpu.write_gpr(.AH, sf | zf | af | pf | 2u64 | cf)
         }
         .Sahf => {
             let ah = cpu.read_gpr(.AH)
             cpu.sf = (ah & 0x80u64) != 0u64
             cpu.zf = (ah & 0x40u64) != 0u64
+            cpu.af = (ah & 0x10u64) != 0u64
             cpu.set_pf((ah & 0x04u64) != 0u64)
             cpu.cf = (ah & 0x01u64) != 0u64
         }
@@ -1375,6 +1377,7 @@ priv fn exec_int_detail(
             cpu.cf = false
             cpu.sf = false
             cpu.of = false
+            cpu.af = false
             cpu.set_pf(false)
             write_op(mut cpu, insn, 0, bits, res, next_ip, ctx)?
         }
@@ -1413,13 +1416,14 @@ priv fn exec_int_detail(
             }
             // Backed by the OS CSPRNG (`arc4random_buf` on Darwin/BSD). `write_gpr`
             // preserves the upper 48 bits on 16-bit writes and zero-extends 32-bit writes
-            // to 64 bits. Per Intel SDM, `CF = 1` and `OF/SF/ZF/PF = 0` (`AF` unmodeled).
+            // to 64 bits. Per Intel SDM, `CF = 1` and `OF/SF/ZF/AF/PF = 0`.
             let val = port_guest_mem.random_u64() & width_mask(bits.to_u32())
             cpu.write_gpr(op0.reg, val)
             cpu.cf = true
             cpu.of = false
             cpu.sf = false
             cpu.zf = false
+            cpu.af = false
             cpu.set_pf(false)
         }
         .Cpuid => cpu.cpuid(ctx.features, ctx.topo, ctx.apic_id)
@@ -1452,11 +1456,12 @@ priv fn exec_int_detail(
             cpu.write_gpr(op0.reg, ctx.tsc_aux.to_u64())
         }
         .Xtest => {
-            // Never inside an RTM transactional region: `ZF = 1`, `CF=OF=SF=PF=0`.
+            // Never inside an RTM transactional region: `ZF = 1`, `CF=OF=SF=AF=PF=0`.
             cpu.zf = true
             cpu.cf = false
             cpu.of = false
             cpu.sf = false
+            cpu.af = false
             cpu.set_pf(false)
         }
         .Sgdt => {

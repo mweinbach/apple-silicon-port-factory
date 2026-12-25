@@ -375,7 +375,7 @@ Lop_jcc_cc:
     b.eq Lexit_taken
     b    Ltry_link_taken
 
-.macro DEF_ALU_RM_F name, r, ldfn, ins, is_sub, is_log
+.macro DEF_ALU_RM_F name, r, ldfn, ins, is_sub, is_log, is_arith
 \name:
     ubfx w5, w4, #8, #4
     lsr w6, w4, #12
@@ -384,6 +384,9 @@ Lop_jcc_cc:
     add x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+.if \is_arith
+    eor  w2, w0, w1
+.endif
     \ins \r\()0, \r\()0, \r\()1
 .if \is_log
     tst  \r\()0, \r\()0
@@ -393,21 +396,24 @@ Lop_jcc_cc:
     eor  x28, x28, #0x20000000
 .endif
     bfxil x28, x0, #0, #8
+.if \is_arith
+    S_SET_AF w28, w2, w0
+.endif
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
 .endm
 
-DEF_ALU_RM_F Lop_add32_rm, w, Lld32, adds, 0, 0
-DEF_ALU_RM_F Lop_add64_rm, x, Lld64, adds, 0, 0
-DEF_ALU_RM_F Lop_sub32_rm, w, Lld32, subs, 1, 0
-DEF_ALU_RM_F Lop_sub64_rm, x, Lld64, subs, 1, 0
-DEF_ALU_RM_F Lop_and32_rm, w, Lld32, ands, 0, 0
-DEF_ALU_RM_F Lop_and64_rm, x, Lld64, ands, 0, 0
-DEF_ALU_RM_F Lop_or32_rm,  w, Lld32, orr,  0, 1
-DEF_ALU_RM_F Lop_or64_rm,  x, Lld64, orr,  0, 1
-DEF_ALU_RM_F Lop_xor32_rm, w, Lld32, eor,  0, 1
-DEF_ALU_RM_F Lop_xor64_rm, x, Lld64, eor,  0, 1
+DEF_ALU_RM_F Lop_add32_rm, w, Lld32, adds, 0, 0, 1
+DEF_ALU_RM_F Lop_add64_rm, x, Lld64, adds, 0, 0, 1
+DEF_ALU_RM_F Lop_sub32_rm, w, Lld32, subs, 1, 0, 1
+DEF_ALU_RM_F Lop_sub64_rm, x, Lld64, subs, 1, 0, 1
+DEF_ALU_RM_F Lop_and32_rm, w, Lld32, ands, 0, 0, 0
+DEF_ALU_RM_F Lop_and64_rm, x, Lld64, ands, 0, 0, 0
+DEF_ALU_RM_F Lop_or32_rm,  w, Lld32, orr,  0, 1, 0
+DEF_ALU_RM_F Lop_or64_rm,  x, Lld64, orr,  0, 1, 0
+DEF_ALU_RM_F Lop_xor32_rm, w, Lld32, eor,  0, 1, 0
+DEF_ALU_RM_F Lop_xor64_rm, x, Lld64, eor,  0, 1, 0
 
 .macro DEF_ALU_MR_F name, r, ldfn, stfn, ins, is_sub
 \name:
@@ -418,12 +424,14 @@ DEF_ALU_RM_F Lop_xor64_rm, x, Lld64, eor,  0, 1
     add x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w1, w0
     \ins \r\()1, \r\()1, \r\()0
     mrs  x13, nzcv
 .if \is_sub
     eor  x13, x13, #0x20000000
 .endif
     bfxil x13, x1, #0, #8
+    S_SET_AF w13, w2, w1
     bl   \stfn                      // write before committing flags
     mov  x28, x13
     SDISPATCH_1
@@ -443,6 +451,7 @@ DEF_ALU_MR_F Lop_sub64_mr, x, Lld64, Lst64, subs, 1
     add x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
     lsl  w0, w0, #\sh
     lsl w1, w1, #\sh
     \ins w0, w0, w1
@@ -452,6 +461,7 @@ DEF_ALU_MR_F Lop_sub64_mr, x, Lld64, Lst64, subs, 1
 .endif
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
     bl   \stfn
     SDISPATCH_1
 .endm
@@ -536,6 +546,9 @@ Lfused2_jcc:
     ldr x12, [x22], #8
     ldr  x0, [x19, x5, lsl #3]
     ldr x1, [x19, x6, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
     lsl  w0, w0, #\sh
     lsl w1, w1, #\sh
 .if \is_test
@@ -548,6 +561,9 @@ Lfused2_jcc:
 .endif
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     b    Lfused2_jcc
 .endm
 
@@ -559,6 +575,9 @@ Lfused2_jcc:
     ldr x12, [x22], #8
     ldr  x0, [x19, x5, lsl #3]
     ldr x1, [x19, x6, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
 .if \is_test
     ands \r\()0, \r\()0, \r\()1
     mrs x28, nzcv
@@ -568,6 +587,9 @@ Lfused2_jcc:
     eor x28, x28, #0x20000000
 .endif
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     b    Lfused2_jcc
 .endm
 
@@ -578,6 +600,9 @@ Lfused2_jcc:
     ldr  w1, [x22], #8
     ldr x12, [x22], #8
     ldr  x0, [x19, x5, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
     lsl  w0, w0, #\sh
     lsl w1, w1, #\sh
 .if \is_test
@@ -590,6 +615,9 @@ Lfused2_jcc:
 .endif
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     b    Lfused2_jcc
 .endm
 
@@ -600,6 +628,9 @@ Lfused2_jcc:
     ldr  \r\()1, [x22], #8
     ldr x12, [x22], #8
     ldr  x0, [x19, x5, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
 .if \is_test
     ands \r\()0, \r\()0, \r\()1
     mrs x28, nzcv
@@ -609,6 +640,9 @@ Lfused2_jcc:
     eor x28, x28, #0x20000000
 .endif
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     b    Lfused2_jcc
 .endm
 
@@ -623,6 +657,7 @@ Lfused2_jcc:
     add x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
     lsl  w0, w0, #\sh
     lsl w1, w1, #\sh
     subs w0, w0, w1
@@ -630,6 +665,7 @@ Lfused2_jcc:
     eor x28, x28, #0x20000000
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
     b    Lfused2_jcc
 .endm
 
@@ -644,10 +680,12 @@ Lfused2_jcc:
     add x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
     subs \r\()0, \r\()0, \r\()1
     mrs x28, nzcv
     eor x28, x28, #0x20000000
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
     b    Lfused2_jcc
 .endm
 
@@ -805,7 +843,9 @@ Lop_ld_m8_cmp_ri_jcc:
     mrs x28, nzcv
     eor x28, x28, #0x20000000
     bfxil x28, x0, #0, #8
-2:  and  w7, w7, #15
+2:  eor  w2, w1, w8
+    S_SET_AF w28, w2, w0
+    and  w7, w7, #15
     b    Lfused3_jcc
 
 Lop_mov_rm_sib:

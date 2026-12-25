@@ -2003,6 +2003,7 @@ test "write_cpu_raw and read_cpu_raw_into exact round trip and clean ymm_hi" {
         cpu.of = true
         cpu.pfv = 0x06u8
         cpu.df = true
+        cpu.af = true
         cpu.jx.budget = -77i64
         cpu.jx.target = 0x11u64
         cpu.jx.table = 0x22u64
@@ -2042,7 +2043,8 @@ test "write_cpu_raw and read_cpu_raw_into exact round trip and clean ymm_hi" {
         assert rd_u8(raw + x86_cpu.OFF_CF)? == 1u8
         assert rd_u8(raw + x86_cpu.OFF_ZF)? == 0u8
         assert rd_u8(raw + x86_cpu.OFF_DF)? == 1u8
-        assert rd_u16(raw + 0x29Eu64)? == 0u16
+        assert rd_u8(raw + x86_cpu.OFF_AF)? == 1u8
+        assert rd_u8(raw + 0x29Fu64)? == 0u8
         assert rd_u32(raw + x86_cpu.OFF_MXCSR)? == 0x9FC0u32
         assert rd_u32(raw + 0x374u64)? == 0u32
         assert rd_u16(raw + x86_cpu.OFF_YMM_DIRTY)? == 0x8001u16
@@ -2068,10 +2070,15 @@ test "write_cpu_raw and read_cpu_raw_into exact round trip and clean ymm_hi" {
         assert dst.ymm_hi == [0u64; 32]
         assert dst == cpu
 
-        // Non-0/1 raw flag byte normalizes to `true`.
+        // Non-0/1 raw flag byte normalizes to `true`, and `af = false` round-trips cleanly.
         wr_u8(raw + x86_cpu.OFF_ZF, 0xFEu8)?
+        wr_u8(raw + x86_cpu.OFF_AF, 0x80u8)?
         read_cpu_raw_into(raw, mut dst)?
-        assert dst.zf
+        assert dst.zf && dst.af
+        cpu.af = false
+        write_cpu_raw(raw, cpu)?
+        assert rd_u8(raw + x86_cpu.OFF_AF)? == 0u8 && rd_u8(raw + 0x29Fu64)? == 0u8
+        assert !read_cpu_raw(raw)?.af
     }
 }
 
@@ -2321,6 +2328,7 @@ priv fn clone_cpu_for_diff(c: x86_cpu.Cpu) -> x86_cpu.Cpu {
     out.of = c.of
     out.pfv = c.pfv
     out.df = c.df
+    out.af = c.af
     out.jx.mxcsr = c.jx.mxcsr
     out.jx.teb = c.jx.teb
     out
@@ -2334,6 +2342,7 @@ priv fn assert_cpu_identical(a: x86_cpu.Cpu, b: x86_cpu.Cpu) {
     assert a.of == b.of
     assert a.pfv == b.pfv
     assert a.df == b.df
+    assert a.af == b.af
     assert a.rflags() == b.rflags()
     assert a.jx.mxcsr == b.jx.mxcsr
     assert a.jx.teb == b.jx.teb

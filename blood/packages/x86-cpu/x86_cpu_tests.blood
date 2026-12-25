@@ -54,7 +54,8 @@ priv struct CpuNoPad {
     pfv: u8
     df: bool
     last_bits: [u8; 16]
-    pad_flags: [u8; 2]
+    af: bool
+    pad_flags: u8
     jx: JitScratchNoPad
     pad_tail: u64
 }
@@ -97,6 +98,7 @@ test "cpu jit scratch and x87 c abi layout and offsets" {
     assert OFF_CF == 0x288u64 && OFF_ZF == 0x289u64 && OFF_SF == 0x28Au64
     assert OFF_OF == 0x28Bu64 && OFF_PFV == 0x28Cu64 && OFF_DF == 0x28Du64
     assert OFF_LAST_BITS == 0x28Eu64
+    assert OFF_AF == 0x29Eu64
     assert OFF_JX == 0x2A0u64 && (OFF_JX & 7u64) == 0u64
     assert OFF_MXCSR == 0x32Cu64 && (OFF_MXCSR & 3u64) == 0u64
     assert OFF_HOST_FPCR == 0x330u64 && (OFF_HOST_FPCR & 7u64) == 0u64
@@ -143,25 +145,28 @@ test "lazy parity and rflags round trip" {
     cpu.set_pf(false)
     assert !cpu.pf()
 
-    // Exhaustive 6-flag rflags round-trip.
-    for mask in 0u32..64u32 {
+    // Exhaustive 7-flag rflags round-trip (including AF bit 4).
+    for mask in 0u32..128u32 {
         let cf = (mask & 1u32) != 0u32
         let pf = (mask & 2u32) != 0u32
         let zf = (mask & 4u32) != 0u32
         let sf = (mask & 8u32) != 0u32
         let df = (mask & 16u32) != 0u32
         let of = (mask & 32u32) != 0u32
+        let af = (mask & 64u32) != 0u32
         cpu.cf = cf
         cpu.set_pf(pf)
+        cpu.af = af
         cpu.zf = zf
         cpu.sf = sf
         cpu.df = df
         cpu.of = of
         let rf = cpu.rflags()
         assert (rf & 0x202u32) == 0x202u32
+        assert ((rf & 0x10u32) != 0u32) == af
         let other = Cpu.new()
         other.set_rflags(rf | 0xFFFF_F000u32)
-        assert other.cf == cf && other.pf() == pf && other.zf == zf
+        assert other.cf == cf && other.pf() == pf && other.af == af && other.zf == zf
         assert other.sf == sf && other.df == df && other.of == of
         assert other.rflags() == rf
     }

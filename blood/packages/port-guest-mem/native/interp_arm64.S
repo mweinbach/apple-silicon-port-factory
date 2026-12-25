@@ -135,7 +135,7 @@ _aspf_interp_arm64_run:
 //   x25 = last_bits (uint8_t[16])
 //   x26 = cur_slot (bits 31:0) | link_gen (bits 63:32)
 //   x27 = cur_op_idx (bits 15:0) | cfg_flags (bits 23:16: bit 16=tso, bit 17=links)
-//   x28 = packed x86 flags: pfv[7:0], OF[28], CF[29], ZF[30], SF[31]
+//   x28 = packed x86 flags: pfv[7:0], AF[8], OF[28], CF[29], ZF[30], SF[31]
 //   x15 = constant 64 (for 1-insn `strb w15, [x25, x5]`)
 //
 // Stack frame (160 bytes = 0xA0, 16-byte aligned):
@@ -201,6 +201,13 @@ _aspf_interp_arm64_run:
     .rept 15
         nop
     .endr
+.endm
+
+// Insert `AF = ((a ^ b ^ res) >> 4) & 1` into bit 8 of `dst_w` (`xor_w` holds `a ^ b`).
+.macro S_SET_AF dst_w, xor_w, res_w
+    eor  \xor_w, \xor_w, \res_w
+    lsr  \xor_w, \xor_w, #4
+    bfi  \dst_w, \xor_w, #8, #1
 .endm
 
 .macro S_ADD_RR_SLOT r, wr_str
@@ -388,8 +395,10 @@ _aspf_interp_arm64_scalar_run:
     ldrb w11, [x0, #0x39]           // cfg_flags
     bfi  x27, x11, #16, #8
 
-    // Pack (pfv, of, cf, zf, sf) into x28.
+    // Pack (pfv, af, of, cf, zf, sf) into x28 (`w11` still holds `cfg_flags`, bit 7 = AF).
     ldrb w28, [x0, #0x3E]
+    lsr  w11, w11, #7
+    bfi  w28, w11, #8, #1
     ldrb w11, [x0, #0x3D]
     bfi  w28, w11, #28, #1
     ldrb w11, [x0, #0x3A]
@@ -457,12 +466,12 @@ Lscalar_tbl:
     SSLOT_J Lop_and16_rr            // 0x17
     SSLOT_J Lop_or16_rr             // 0x18
     SSLOT_J Lop_xor16_rr            // 0x19
-    S_ADD_RR_SLOT w, "str x0, [x19, x5, lsl #3]" // 0x1A ADD32_RR (inline)
+    SSLOT_J Lop_add32_rr            // 0x1A ADD32_RR
     SSLOT_J Lop_sub32_rr            // 0x1B
     S_AND_RR_SLOT w                 // 0x1C AND32_RR (inline)
     SSLOT_J Lop_or32_rr             // 0x1D
     SSLOT_J Lop_xor32_rr            // 0x1E
-    S_ADD_RR_SLOT x, "str x0, [x19, x5, lsl #3]" // 0x1F ADD64_RR (inline)
+    SSLOT_J Lop_add64_rr            // 0x1F ADD64_RR
     SSLOT_J Lop_sub64_rr            // 0x20
     S_AND_RR_SLOT x                 // 0x21 AND64_RR (inline)
     SSLOT_J Lop_or64_rr             // 0x22
@@ -479,12 +488,12 @@ Lscalar_tbl:
     SSLOT_J Lop_and16_ri            // 0x2B
     SSLOT_J Lop_or16_ri             // 0x2C
     SSLOT_J Lop_xor16_ri            // 0x2D
-    S_ADD_RI_SLOT w, "str x0, [x19, x5, lsl #3]" // 0x2E ADD32_RI (inline)
+    SSLOT_J Lop_add32_ri            // 0x2E ADD32_RI
     SSLOT_J Lop_sub32_ri            // 0x2F
     S_AND_RI_SLOT w                 // 0x30 AND32_RI (inline)
     SSLOT_J Lop_or32_ri             // 0x31
     SSLOT_J Lop_xor32_ri            // 0x32
-    S_ADD_RI_SLOT x, "str x0, [x19, x5, lsl #3]" // 0x33 ADD64_RI (inline)
+    SSLOT_J Lop_add64_ri            // 0x33 ADD64_RI
     SSLOT_J Lop_sub64_ri            // 0x34
     S_AND_RI_SLOT x                 // 0x35 AND64_RI (inline)
     SSLOT_J Lop_or64_ri             // 0x36
@@ -541,12 +550,12 @@ Lscalar_tbl:
     // --- Group 5: CMP & TEST RR / RI / RM 8/16/32/64 (0x58..0x6F) ---
     SSLOT_J Lop_cmp8_rr             // 0x58
     SSLOT_J Lop_cmp16_rr            // 0x59
-    S_CMP_RR_SLOT w                 // 0x5A CMP32_RR (inline)
-    S_CMP_RR_SLOT x                 // 0x5B CMP64_RR (inline)
+    SSLOT_J Lop_cmp32_rr            // 0x5A CMP32_RR
+    SSLOT_J Lop_cmp64_rr            // 0x5B CMP64_RR
     SSLOT_J Lop_cmp8_ri             // 0x5C
     SSLOT_J Lop_cmp16_ri            // 0x5D
-    S_CMP_RI_SLOT w                 // 0x5E CMP32_RI (inline)
-    S_CMP_RI_SLOT x                 // 0x5F CMP64_RI (inline)
+    SSLOT_J Lop_cmp32_ri            // 0x5E CMP32_RI
+    SSLOT_J Lop_cmp64_ri            // 0x5F CMP64_RI
     SSLOT_J Lop_test8_rr            // 0x60
     SSLOT_J Lop_test16_rr           // 0x61
     S_TEST_RR_SLOT w                // 0x62 TEST32_RR (inline)
@@ -975,8 +984,12 @@ Lexit_common:
     strb w13, [x0, #0x38]           // exit_kind
     strb w14, [x0, #0x3F]           // exit_op
 
-    // Unpack x28 back into (cf, zf, sf, of, pfv).
+    // Unpack x28 back into (cf, zf, sf, of, pfv) and `cfg_flags` bit 7 (AF).
     strb w28, [x0, #0x3E]
+    ldrb w9, [x0, #0x39]
+    ubfx w10, w28, #8, #1
+    bfi  w9, w10, #7, #1
+    strb w9, [x0, #0x39]
     ubfx w9, w28, #28, #1
     strb w9, [x0, #0x3D]
     ubfx w9, w28, #29, #1

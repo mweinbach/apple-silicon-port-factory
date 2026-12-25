@@ -197,8 +197,9 @@ priv fn lower_cmpxchg(
             let dst_hr = hg(op0.reg.index())
             let src_hr = hg(op1.reg.index())
             if live_out != 0u8 {
-                emit_add_sub_compute(mut em, bits, true, acc_hr, dst_hr, R_T3, (live_out & F_PF) != 0u8)
+                emit_add_sub_compute(mut em, bits, true, acc_hr, dst_hr, R_T3, (live_out & (F_PF | F_AF)) != 0u8)
                 record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+                emit_store_af_rr(mut em, acc_hr, dst_hr, R_T3, live_out)
             } else {
                 emit_add_sub_compute(mut em, bits, true, acc_hr, dst_hr, R_T3, false)
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
@@ -229,8 +230,9 @@ priv fn lower_cmpxchg(
         emit_load_gpr(mut em, acc, R_T2)     // expected
         emit_load_gpr(mut em, op0.reg, R_T0) // dst
         if live_out != 0u8 {
-            emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & F_PF) != 0u8)
+            emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & (F_PF | F_AF)) != 0u8)
             record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+            emit_store_af_rr(mut em, R_T2, R_T0, R_T3, live_out)
             let mismatch = em.a.bcond(a64_encode.NE)
             emit_store_gpr(mut em, op0.reg, R_T1)
             let done = em.a.b()
@@ -269,7 +271,9 @@ priv fn lower_cmpxchg(
         em.a.mov_rr(bits == 64u32, R_T0, acc_r)
         em.a.casal(bits, R_T0, src_r, addr_r)
         if live_out != 0u8 {
-            emit_add_sub_compute(mut em, bits, true, acc_r, R_T0, R_T3, (live_out & F_PF) != 0u8)
+            emit_add_sub_compute(mut em, bits, true, acc_r, R_T0, R_T3, (live_out & (F_PF | F_AF)) != 0u8)
+            record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+            emit_store_af_rr(mut em, acc_r, R_T0, R_T3, live_out)
         } else if bits >= 32u32 {
             em.a.addsub_rr(if bits == 64u32 { .W64 } else { .W32 }, .Sub, .Yes, R_ZR, acc_r, R_T0, 0u32)
         } else if em.opts.pin_regs {
@@ -305,9 +309,7 @@ priv fn lower_cmpxchg(
             emit_store_gpr(mut em, acc, R_T0)
             em.a.bind(matched)
         }
-        if live_out != 0u8 {
-            record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
-        } else {
+        if live_out == 0u8 {
             em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
         }
         return .Continue
@@ -323,8 +325,9 @@ priv fn lower_cmpxchg(
         em.a.dmb_ish()
     }
     if live_out != 0u8 {
-        emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & F_PF) != 0u8)
+        emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & (F_PF | F_AF)) != 0u8)
         record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+        emit_store_af_rr(mut em, R_T2, R_T0, R_T3, live_out)
         let matched = em.a.bcond(a64_encode.EQ)
         emit_store_gpr(mut em, acc, R_T0)
         em.a.bind(matched)
@@ -369,8 +372,9 @@ priv fn lower_xadd(
         emit_load_gpr(mut em, op1.reg, R_T1) // b
         let live_out = em.cur_live_out
         if live_out != 0u8 {
-            emit_add_sub_compute(mut em, bits, false, R_T0, R_T1, R_T2, (live_out & F_PF) != 0u8)
+            emit_add_sub_compute(mut em, bits, false, R_T0, R_T1, R_T2, true)
             record_add_sub_flags(mut em, .Add, R_T2, false, live_out)
+            emit_store_af_rr(mut em, R_T0, R_T1, R_T2, live_out)
         } else {
             em.a.addsub_rr(if bits == 64u32 { .W64 } else { .W32 }, .Add, .No, R_T2, R_T0, R_T1, 0u32)
             em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
@@ -395,8 +399,9 @@ priv fn lower_xadd(
     }
     let live_out = em.cur_live_out
     if live_out != 0u8 {
-        emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
+        emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & (F_PF | F_AF)) != 0u8)
         record_add_sub_flags(mut em, .Add, R_T2, false, live_out)
+        emit_store_af_rr(mut em, R_T0, src_r, R_T2, live_out)
     } else {
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
     }
@@ -443,8 +448,9 @@ priv fn lower_lock_alu_bin(
             em.a.ldaddal(bits, src_r, R_T0, addr_r)
             emit_atomic_amo_fence(mut em, R_T0)
             if live_out != 0u8 {
-                emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
+                emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & (F_PF | F_AF)) != 0u8)
                 record_add_sub_flags(mut em, .Add, R_T2, false, live_out)
+                emit_store_af_rr(mut em, R_T0, src_r, R_T2, live_out)
             } else {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
             }
@@ -454,8 +460,9 @@ priv fn lower_lock_alu_bin(
             em.a.ldaddal(bits, R_T2, R_T0, addr_r)
             emit_atomic_amo_fence(mut em, R_T0)
             if live_out != 0u8 {
-                emit_add_sub_compute(mut em, bits, true, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
+                emit_add_sub_compute(mut em, bits, true, R_T0, src_r, R_T2, (live_out & (F_PF | F_AF)) != 0u8)
                 record_add_sub_flags(mut em, .Sub, R_T2, false, live_out)
+                emit_store_af_rr(mut em, R_T0, src_r, R_T2, live_out)
             } else {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
             }
@@ -475,7 +482,7 @@ priv fn lower_lock_alu_bin(
                 } else {
                     0u8
                 }
-                em.flags = FlagState { src: .Logic, host: F_NZCV, mem }
+                em.flags = FlagState { src: .Logic, host: F_NZCV | F_AF, mem }
             } else {
                 if (live_out & F_SZP) != 0u8 {
                     em.a.logic_rr(x, 0u32, R_T2, R_T0, src_r, 0u32, 0u32)
@@ -530,19 +537,20 @@ priv fn lower_lock_inc_dec(
     em.a.ldaddal(bits, R_T2, R_T0, addr_r)
     emit_atomic_amo_fence(mut em, R_T0)
     let live_out = em.cur_live_out
-    let need_new = live_out & (F_SZP | F_OF)
+    let need_new = live_out & (F_SZP | F_OF | F_AF)
     if need_new != 0u8 {
         // `INC`/`DEC` preserve `CF`: flush live `CF` after the atomic completes
         // (preserving `NZCV` across the guard) before `adds`/`subs` clobbers `NZCV`.
         flush_flags(mut em, live_out & F_CF)
         if bits >= 32u32 {
-            let dst = if (live_out & F_PF) != 0u8 { R_T2 } else { R_ZR }
+            let dst = if (live_out & (F_PF | F_AF)) != 0u8 { R_T2 } else { R_ZR }
             em.a.addsub_ri(if x { .W64 } else { .W32 }, if is_dec { .Sub } else { .Add }, .Yes, dst, R_T0, 1u32, .Lsl0)
         } else {
             em.a.movz(true, R_T1, 1u32, 0u32)
-            emit_add_sub_compute(mut em, bits, is_dec, R_T0, R_T1, R_T2, (live_out & F_PF) != 0u8)
+            emit_add_sub_compute(mut em, bits, is_dec, R_T0, R_T1, R_T2, (live_out & (F_PF | F_AF)) != 0u8)
         }
         record_add_sub_flags(mut em, .IncDec, R_T2, true, live_out)
+        emit_store_af_imm(mut em, R_T0, 1u64, R_T2, live_out)
     } else {
         em.flags.host = em.flags.host & F_CF
         em.flags.mem = em.flags.mem & F_CF
@@ -580,8 +588,9 @@ priv fn lower_lock_neg(
     let live_out = em.cur_live_out
     if live_out != 0u8 {
         em.a.movz(true, R_T2, 0u32, 0u32)
-        emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T1, (live_out & F_PF) != 0u8)
+        emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T1, (live_out & (F_PF | F_AF)) != 0u8)
         record_add_sub_flags(mut em, .Sub, R_T1, false, live_out)
+        emit_store_af_imm(mut em, R_T0, 0u64, R_T1, live_out)
     } else {
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
     }

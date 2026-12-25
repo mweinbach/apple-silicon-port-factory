@@ -161,6 +161,7 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
     ldr  x1, [x19, x6, lsl #3]
 .endif
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
     lsl  w0, w0, #24
     lsl  w1, w1, #24
     \ins w0, w0, w1
@@ -170,6 +171,7 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
 .endif
     lsr  w0, w0, #24
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
     bl   Lst_r8
     SDISPATCH_1
 .endm
@@ -184,6 +186,7 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
     ldr  x1, [x19, x6, lsl #3]
 .endif
     ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
     lsl  w0, w0, #16
     lsl  w1, w1, #16
     \ins w0, w0, w1
@@ -193,6 +196,7 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
 .endif
     lsr  w0, w0, #16
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
     bl   Lst_r16
     SDISPATCH_1
 .endm
@@ -226,6 +230,9 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
     ldr  x1, [x19, x6, lsl #3]
 .endif
     ldr  x0, [x19, x5, lsl #3]
+.if !\is_log
+    eor  w2, w0, w1
+.endif
     \ins \r\()0, \r\()0, \r\()1
 .if \is_log
     tst  \r\()0, \r\()0
@@ -235,6 +242,9 @@ DEF_TRY_LINK Ltry_link_fall,  16, Lexit_fall
     eor  x28, x28, #0x20000000
 .endif
     bfxil x28, x0, #0, #8
+.if !\is_log
+    S_SET_AF w28, w2, w0
+.endif
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
@@ -250,9 +260,11 @@ DEF_ALU_W16    Lop_sub16_rr, 0, subs, 1
 DEF_LOG_NARROW Lop_and16_rr, 0, 16, Lst_r16, and
 DEF_LOG_NARROW Lop_or16_rr,  0, 16, Lst_r16, orr
 DEF_LOG_NARROW Lop_xor16_rr, 0, 16, Lst_r16, eor
+DEF_ALU_FULL   Lop_add32_rr, 0, w, adds, 0, 0
 DEF_ALU_FULL   Lop_sub32_rr, 0, w, subs, 1, 0
 DEF_ALU_FULL   Lop_or32_rr,  0, w, orr,  0, 1
 DEF_ALU_FULL   Lop_xor32_rr, 0, w, eor,  0, 1
+DEF_ALU_FULL   Lop_add64_rr, 0, x, adds, 0, 0
 DEF_ALU_FULL   Lop_sub64_rr, 0, x, subs, 1, 0
 DEF_ALU_FULL   Lop_or64_rr,  0, x, orr,  0, 1
 DEF_ALU_FULL   Lop_xor64_rr, 0, x, eor,  0, 1
@@ -267,9 +279,11 @@ DEF_ALU_W16    Lop_sub16_ri, 1, subs, 1
 DEF_LOG_NARROW Lop_and16_ri, 1, 16, Lst_r16, and
 DEF_LOG_NARROW Lop_or16_ri,  1, 16, Lst_r16, orr
 DEF_LOG_NARROW Lop_xor16_ri, 1, 16, Lst_r16, eor
+DEF_ALU_FULL   Lop_add32_ri, 1, w, adds, 0, 0
 DEF_ALU_FULL   Lop_sub32_ri, 1, w, subs, 1, 0
 DEF_ALU_FULL   Lop_or32_ri,  1, w, orr,  0, 1
 DEF_ALU_FULL   Lop_xor32_ri, 1, w, eor,  0, 1
+DEF_ALU_FULL   Lop_add64_ri, 1, x, adds, 0, 0
 DEF_ALU_FULL   Lop_sub64_ri, 1, x, subs, 1, 0
 DEF_ALU_FULL   Lop_or64_ri,  1, x, orr,  0, 1
 DEF_ALU_FULL   Lop_xor64_ri, 1, x, eor,  0, 1
@@ -299,6 +313,8 @@ Ladc_narrow:
     bfi  w28, w7, #29, #1
     bfi  w28, w8, #28, #1
     bfxil x28, x3, #0, #8
+    eor  w2, w0, w1
+    S_SET_AF w28, w2, w3
     mov  w0, w3
     cmp  w13, #8
     b.eq 1f
@@ -328,6 +344,8 @@ Lsbb_narrow:
     bfi  w28, w8, #29, #1
     bfi  w28, w9, #28, #1
     bfxil x28, x3, #0, #8
+    eor  w2, w0, w1
+    S_SET_AF w28, w2, w3
     mov  w0, w3
     cmp  w13, #8
     b.eq 1f
@@ -362,6 +380,7 @@ Lsbb_narrow:
     lsr  w6, w4, #12
     ldr  x1, [x19, x6, lsl #3]
 .endif
+    eor  w3, w0, w1
 .if \is_sbb
     eor  x2, x28, #0x20000000
     msr  nzcv, x2
@@ -374,6 +393,7 @@ Lsbb_narrow:
     mrs  x28, nzcv
 .endif
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
@@ -403,6 +423,7 @@ DEF_ADCSBB_F Lop_sbb64_ri, 1, x, 1
 \name:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     lsl  w0, w0, #\sh
     mov  w1, #\one
     ubfx w2, w28, #29, #1
@@ -411,6 +432,7 @@ DEF_ADCSBB_F Lop_sbb64_ri, 1, x, 1
     bfi  w28, w2, #29, #1
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     bl   \stfn
     SDISPATCH_1
 .endm
@@ -419,11 +441,13 @@ DEF_ADCSBB_F Lop_sbb64_ri, 1, x, 1
 \name:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     ubfx w2, w28, #29, #1
     \ins \r\()0, \r\()0, #1
     mrs  x28, nzcv
     bfi  w28, w2, #29, #1
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
@@ -441,34 +465,40 @@ DEF_INCDEC_F Lop_dec64_r, x, subs
 Lop_neg8_r:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     lsl  w0, w0, #24
     subs w0, wzr, w0
     mrs  x28, nzcv
     eor  x28, x28, #0x20000000
     lsr  w0, w0, #24
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     bl   Lst_r8
     SDISPATCH_1
 
 Lop_neg16_r:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     lsl  w0, w0, #16
     subs w0, wzr, w0
     mrs  x28, nzcv
     eor  x28, x28, #0x20000000
     lsr  w0, w0, #16
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     bl   Lst_r16
     SDISPATCH_1
 
 Lop_neg32_r:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     subs w0, wzr, w0
     mrs  x28, nzcv
     eor  x28, x28, #0x20000000
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
@@ -476,10 +506,12 @@ Lop_neg32_r:
 Lop_neg64_r:
     ubfx w5, w4, #8, #4
     ldr  x0, [x19, x5, lsl #3]
+    mov  w3, w0
     subs x0, xzr, x0
     mrs  x28, nzcv
     eor  x28, x28, #0x20000000
     bfxil x28, x0, #0, #8
+    S_SET_AF w28, w3, w0
     str  x0, [x19, x5, lsl #3]
     strb w15, [x25, x5]
     SDISPATCH_1
@@ -517,6 +549,9 @@ Lop_not16_r:
     bl   \ldfn
 .endif
     ldr  x0, [x19, x5, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
     lsl  w0, w0, #\sh
     lsl  w1, w1, #\sh
 .if \is_test
@@ -529,6 +564,9 @@ Lop_not16_r:
 .endif
     lsr  w0, w0, #\sh
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     SDISPATCH_1
 .endm
 
@@ -541,6 +579,9 @@ Lop_not16_r:
     add  x10, x10, x0
     bl   \ldfn
     ldr  x0, [x19, x5, lsl #3]
+.if !\is_test
+    eor  w2, w0, w1
+.endif
 .if \is_test
     ands \r\()0, \r\()0, \r\()1
     mrs  x28, nzcv
@@ -550,8 +591,35 @@ Lop_not16_r:
     eor  x28, x28, #0x20000000
 .endif
     bfxil x28, x0, #0, #8
+.if !\is_test
+    S_SET_AF w28, w2, w0
+.endif
     SDISPATCH_1
 .endm
+
+.macro DEF_CMP_F name, is_imm, r
+\name:
+    ubfx w5, w4, #8, #4
+.if \is_imm
+    ldr  \r\()1, [x22], #8
+.else
+    lsr  w6, w4, #12
+    ldr  x1, [x19, x6, lsl #3]
+.endif
+    ldr  x0, [x19, x5, lsl #3]
+    eor  w2, w0, w1
+    subs \r\()0, \r\()0, \r\()1
+    mrs  x28, nzcv
+    eor  x28, x28, #0x20000000
+    bfxil x28, x0, #0, #8
+    S_SET_AF w28, w2, w0
+    SDISPATCH_1
+.endm
+
+DEF_CMP_F        Lop_cmp32_rr,  0, w
+DEF_CMP_F        Lop_cmp64_rr,  0, x
+DEF_CMP_F        Lop_cmp32_ri,  1, w
+DEF_CMP_F        Lop_cmp64_ri,  1, x
 
 DEF_CMPTEST_N    Lop_cmp8_rr,   0, 24, 0, Lld8
 DEF_CMPTEST_N    Lop_cmp16_rr,  0, 16, 0, Lld16

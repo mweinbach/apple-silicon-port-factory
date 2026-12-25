@@ -1587,19 +1587,19 @@ priv fn lower_bmi_andn(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         return .Bailout(r)
     }
     let live_out = em.cur_live_out
-    flush_flags(mut em, live_out & F_PF)
-    let keep_pf = em.flags.mem & F_PF
+    flush_flags(mut em, live_out & (F_PF | F_AF))
+    let keep_pf_af = em.flags.mem & (F_PF | F_AF)
     emit_load_gpr(mut em, s1, R_T0)
     emit_read_int_op(mut em, ins, 2u8, bits, R_T1)
     let rw: a64_encode.RegWidth = if bits == 64u32 { .W64 } else { .W32 }
     if (live_out & F_NZCV) != 0u8 {
         em.a.bics_rr(rw, .Yes, R_T2, R_T1, R_T0)
         emit_store_gpr(mut em, dst, R_T2)
-        em.flags = FlagState { src: .Logic, host: F_NZCV, mem: keep_pf }
+        em.flags = FlagState { src: .Logic, host: F_NZCV, mem: keep_pf_af }
     } else {
         em.a.bics_rr(rw, .No, R_T2, R_T1, R_T0)
         emit_store_gpr(mut em, dst, R_T2)
-        em.flags = FlagState { src: .None, host: 0u8, mem: keep_pf }
+        em.flags = FlagState { src: .None, host: 0u8, mem: keep_pf_af }
     }
     .Continue
 }
@@ -1616,8 +1616,8 @@ priv fn lower_bmi_bls(mut em: Emitter, ins: x86_ir.DecodedInsn, mode: u8) -> Low
         return .Bailout(r)
     }
     let live_out = em.cur_live_out
-    flush_flags(mut em, live_out & F_PF)
-    let keep_pf = em.flags.mem & F_PF
+    flush_flags(mut em, live_out & (F_PF | F_AF))
+    let keep_pf = em.flags.mem & (F_PF | F_AF)
     let is_64 = bits == 64u32
     let rw: a64_encode.RegWidth = if is_64 { .W64 } else { .W32 }
     emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
@@ -1721,6 +1721,7 @@ priv fn lower_bmi_bextr(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     if (live_out & F_CF) != 0u8 { em.a.str(8u32, R_ZR, cpu_r, O_CF) }
     if (live_out & F_OF) != 0u8 { em.a.str(8u32, R_ZR, cpu_r, O_OF) }
     if (live_out & F_SF) != 0u8 { em.a.str(8u32, R_ZR, cpu_r, O_SF) }
+    if (live_out & F_AF) != 0u8 { em.a.str(8u32, R_ZR, cpu_r, O_AF) }
     if (live_out & F_PF) != 0u8 {
         em.a.movz(false, R_TMP, 1u32, 0u32)
         em.a.str(8u32, R_TMP, cpu_r, O_PFV)
@@ -1745,8 +1746,8 @@ priv fn lower_bmi_bzhi(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
         .Err(e) => return .Bailout(e)
     }
     let live_out = em.cur_live_out
-    flush_flags(mut em, live_out & F_PF)
-    let keep_pf = em.flags.mem & F_PF
+    flush_flags(mut em, live_out & (F_PF | F_AF))
+    let keep_pf = em.flags.mem & (F_PF | F_AF)
     let is_64 = bits == 64u32
     let rw: a64_encode.RegWidth = if is_64 { .W64 } else { .W32 }
     emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
