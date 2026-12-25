@@ -960,6 +960,213 @@ pub fn sh_get_file_info_w(
     sh_get_file_info_common(psfi, cb_file_info)
 }
 
+priv const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010
+priv const SHGFI_ICON: u32 = 0x0000_0100
+priv const SHGFI_DISPLAYNAME: u32 = 0x0000_0200
+priv const SHGFI_TYPENAME: u32 = 0x0000_0400
+priv const SHGFI_ATTRIBUTES: u32 = 0x0000_0800
+priv const SHGFI_ICONLOCATION: u32 = 0x0000_1000
+priv const SHGFI_SYSICONINDEX: u32 = 0x0000_4000
+priv const SHGFI_PIDL: u32 = 0x0000_0008
+priv const SHFILEINFOA_MIN_SIZE: u64 = 356
+priv const SHFILEINFOW_MIN_SIZE: u64 = 696
+priv const DEFAULT_SHELL32_ICON_PATH: str = "C:\\Windows\\System32\\shell32.dll"
+
+/// Parse the `IconLocation` string and `IconIndex` from an MS-SHLLINK binary
+/// shortcut buffer (sections 2.1, 2.2, 2.3, 2.4).
+priv fn parse_shllink_icon(data: [u8]) -> Option<(str, i32)> {
+    let n = data.len()
+    if n < 0x4Cu64 { return .None }
+    if std.bytes.load_u32_le(data, 0u64) != 0x4Cu32 { return .None }
+    let clsid_ok = std.bytes.load_u32_le(data, 4u64) == 0x0002_1401u32
+        && std.bytes.load_u16_le(data, 8u64) == 0u16
+        && std.bytes.load_u16_le(data, 10u64) == 0u16
+        && data[12u64] == 0xC0u8 && data[19u64] == 0x46u8
+    if !clsid_ok { return .None }
+    let flags = std.bytes.load_u32_le(data, 20u64)
+    let icon_index = std.bytes.load_u32_le(data, 56u64).cast_signed()
+    let pos: u64 = 0x4Cu64
+    // Optional LinkTargetIDList (bit 0).
+    if (flags & 0x01u32) != 0u32 {
+        if pos + 2u64 > n { return .None }
+        let idl_sz = std.bytes.load_u16_le(data, pos).to_u64()
+        let .Some(next) = checked_add64(pos + 2u64, idl_sz) else { return .None }
+        if next > n { return .None }
+        pos = next
+    }
+    // Optional LinkInfo (bit 1).
+    if (flags & 0x02u32) != 0u32 {
+        if pos + 4u64 > n { return .None }
+        let li_sz = std.bytes.load_u32_le(data, pos).to_u64()
+        if li_sz < 4u64 { return .None }
+        let .Some(next) = checked_add64(pos, li_sz) else { return .None }
+        if next > n { return .None }
+        pos = next
+    }
+    if (flags & 0x40u32) == 0u32 {
+        return .None
+    }
+    let is_unicode = (flags & 0x80u32) != 0u32
+    let char_bytes: u64 = if is_unicode { 2u64 } else { 1u64 }
+    let bits: [u32; 5] = [0x04u32, 0x08u32, 0x10u32, 0x20u32, 0x40u32]
+    for b in bits {
+        if (flags & b) == 0u32 { continue }
+        if pos + 2u64 > n { return .None }
+        let cch = std.bytes.load_u16_le(data, pos).to_u64()
+        let .Some(span) = checked_mul64(cch, char_bytes) else { return .None }
+        let .Some(start) = checked_add64(pos, 2u64) else { return .None }
+        let .Some(end) = checked_add64(start, span) else { return .None }
+        if end > n { return .None }
+        if b == 0x40u32 {
+            let text = if is_unicode {
+                (try win32_rt_base.utf16le_to_utf8(data[start..end])).ok() ?? ""
+            } else {
+                std.text.from_utf8_lossy(data[start..end])
+            }
+            return .Some((move text, icon_index))
+        }
+        pos = end
+    }
+    .None
+}
+
+priv fn expand_shell_icon_env(raw: str) -> str {
+    let up = to_ascii_upper_str(raw)
+    if up.starts_with("%SYSTEMROOT%\\SYSTEM32\\") && raw.len() >= 22u64 {
+        let out = "C:\\Windows\\System32\\"
+        out.push(raw[22u64..raw.len()])
+        return out
+    }
+    if up.starts_with("%SYSTEMROOT%\\") && raw.len() >= 13u64 {
+        let out = "C:\\Windows\\"
+        out.push(raw[13u64..raw.len()])
+        return out
+    }
+    if up.starts_with("%WINDIR%\\") && raw.len() >= 9u64 {
+        let out = "C:\\Windows\\"
+        out.push(raw[9u64..raw.len()])
+        return out
+    }
+    raw.clone()
+}
+
+priv fn write_shfi_name(psfi: u64, off: u64, cap: u64, text: str, wide: bool) needs { win32_rt_base.GuestIo } {
+    if wide {
+        let enc = win32_rt_base.utf8_to_utf16le(text)
+        let units = std.num.min(enc.len() / 2u64, cap - 1u64)
+        if units > 0u64 {
+            let _ = guest_write_bytes(psfi + off, enc.slice(0u64, units * 2u64).view_of())
+        }
+        let _ = guest_wr_u16(psfi + off + units * 2u64, 0u16)
+    } else {
+        let raw = std.bytes.of_str(text)
+        let n = std.num.min(raw.len(), cap - 1u64)
+        if n > 0u64 {
+            let _ = guest_write_bytes(psfi + off, raw.slice(0u64, n).view_of())
+        }
+        let _ = guest_wr_u8(psfi + off + n, 0u8)
+    }
+}
+
+priv fn sh_get_file_info_impl(
+    state: ComShellState,
+    psz_path: u64,
+    dw_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    u_flags: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, std.sys.Fs } {
+    let min_sz = if wide { SHFILEINFOW_MIN_SIZE } else { SHFILEINFOA_MIN_SIZE }
+    if psfi == 0 || cb_file_info.to_u64() < min_sz {
+        return sh_get_file_info_common(psfi, cb_file_info)
+    }
+    let _ = guest_zero(psfi, min_sz)
+    if state.destroyed || psz_path == 0 || (u_flags & SHGFI_PIDL) != 0u32 {
+        return 0
+    }
+    // Icon handle / system-image-list creation requires user32 HICON/HIMAGELIST integration.
+    if (u_flags & (SHGFI_ICON | SHGFI_SYSICONINDEX)) != 0u32 {
+        return 0
+    }
+    let path_opt: Option<str> = if wide {
+        if guest_read_wstr_units(psz_path, MAX_GUEST_WSTR_UNITS) is .Some(us) {
+            let buf = std.bytes.Bytes.with_capacity(us.len() * 2u64)
+            for u in us { buf.push_u16_le(u) }
+            (try win32_rt_base.utf16le_to_utf8(buf.view_of())).ok()
+        } else {
+            .None
+        }
+    } else if guest_read_cstr_raw(psz_path, MAX_GUEST_CSTR_BYTES) is .Some(bs) {
+        .Some(std.text.from_utf8_lossy(bs.view_of()))
+    } else {
+        .None
+    }
+    let .Some(win_path) = path_opt else { return 0 }
+    if (u_flags & SHGFI_ICONLOCATION) != 0u32 {
+        if (u_flags & SHGFI_USEFILEATTRIBUTES) != 0u32 {
+            let _ = guest_wr_u32(psfi + 8, 0u32)
+            write_shfi_name(psfi, 16, MAX_PATH, DEFAULT_SHELL32_ICON_PATH, wide)
+            return 1
+        }
+        let up = to_ascii_upper_str(win_path)
+        if up.ends_with(".LNK") {
+            if (try state.vfs.resolve(win_path)) is .Ok(host_path) {
+                if (try std.sys.Fs.read(host_path)) is .Ok(bytes) {
+                    if parse_shllink_icon(bytes.view_of()) is .Some((loc, idx)) {
+                        let expanded = expand_shell_icon_env(loc)
+                        let _ = guest_wr_u32(psfi + 8, idx.cast_unsigned())
+                        write_shfi_name(psfi, 16, MAX_PATH, expanded, wide)
+                        return 1
+                    }
+                }
+            }
+        }
+        if (try state.vfs.resolve(win_path)) is .Ok(host_path) {
+            if (try std.sys.Fs.stat(host_path)) is .Ok(_) {
+                let _ = guest_wr_u32(psfi + 8, 0u32)
+                write_shfi_name(psfi, 16, MAX_PATH, DEFAULT_SHELL32_ICON_PATH, wide)
+                return 1
+            }
+        }
+        return 0
+    }
+    if (u_flags & (SHGFI_DISPLAYNAME | SHGFI_TYPENAME | SHGFI_ATTRIBUTES)) != 0u32 {
+        let _ = dw_attrs
+        if (u_flags & SHGFI_DISPLAYNAME) != 0u32 {
+            write_shfi_name(psfi, 16, MAX_PATH, win_path, wide)
+        }
+        return 1
+    }
+    0
+}
+
+/// Stateful `SHGetFileInfoA` supporting `SHGFI_ICONLOCATION` (including `.lnk`
+/// MS-SHLLINK `IconLocation` resolution) and `SHGFI_USEFILEATTRIBUTES`.
+pub fn sh_get_file_info_a_with_state(
+    state: ComShellState,
+    psz_path: u64,
+    dw_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    u_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, std.sys.Fs } {
+    sh_get_file_info_impl(state, psz_path, dw_attrs, psfi, cb_file_info, u_flags, false)
+}
+
+/// Stateful `SHGetFileInfoW` supporting `SHGFI_ICONLOCATION` (including `.lnk`
+/// MS-SHLLINK `IconLocation` resolution) and `SHGFI_USEFILEATTRIBUTES`.
+pub fn sh_get_file_info_w_with_state(
+    state: ComShellState,
+    psz_path: u64,
+    dw_attrs: u32,
+    psfi: u64,
+    cb_file_info: u32,
+    u_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, std.sys.Fs } {
+    sh_get_file_info_impl(state, psz_path, dw_attrs, psfi, cb_file_info, u_flags, true)
+}
+
 /// `SHSetDefaultProperties(hwnd, psi, dwFileOpFlags, pfops)` — honest `E_NOTIMPL`.
 pub fn sh_set_default_properties(
     _hwnd: u64,

@@ -158,8 +158,331 @@ priv fn alloc_legacy_locale_pair(mut st: MsvcrtExtState, version: u16) -> Option
     .Some((loc_va, mb_va))
 }
 
-priv fn is_supported_c_locale_name(name: str) -> bool {
-    name == "C" || name == "POSIX" || name == ""
+priv struct ParsedLocaleInfo {
+    is_c: bool
+    cp: u32
+    lcid: u32
+    bcp47: str
+    crt_name: str
+    decimal_comma: bool
+}
+
+priv fn c_parsed_locale() -> ParsedLocaleInfo {
+    ParsedLocaleInfo {
+        is_c: true
+        cp: 0u32
+        lcid: 0u32
+        bcp47: "C"
+        crt_name: "C"
+        decimal_comma: false
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+priv fn parse_legacy_locale_name(raw_name: str) -> Option<ParsedLocaleInfo> {
+    let trimmed = raw_name.trim()
+    let lc = ascii_lower_str(trimmed)
+    if lc == "c" || lc == "posix" {
+        return .Some(c_parsed_locale())
+    }
+    if lc.is_empty() {
+        return .Some(ParsedLocaleInfo {
+            is_c: false
+            cp: 1252u32
+            lcid: 0x0409u32
+            bcp47: "en-US"
+            crt_name: "English_United States.1252"
+            decimal_comma: false
+        })
+    }
+    if lc.starts_with(".") {
+        let tag = lc[1u64..lc.len()].clone()
+        let cp: u32 = if tag == "utf8" || tag == "utf-8" {
+            65001u32
+        } else if tag == "1252" {
+            1252u32
+        } else if tag == "932" {
+            932u32
+        } else if tag == "936" {
+            936u32
+        } else if tag == "949" {
+            949u32
+        } else if tag == "950" {
+            950u32
+        } else {
+            let p: Option<u64> = (try std.num.parse_u64(tag)).ok()
+            let .Some(n) = p else { return .None }
+            if n == 0u64 || n > 65535u64 { return .None }
+            n.to_u32()
+        }
+        return .Some(ParsedLocaleInfo {
+            is_c: false
+            cp
+            lcid: 0x0409u32
+            bcp47: "en-US"
+            crt_name: "English_United States.$tag"
+            decimal_comma: false
+        })
+    }
+    let norm = lc.replace("-", "_")
+    let base = norm.clone()
+    let explicit_cp: Option<u32> = .None
+    if (try norm.find(".")) is .Ok(dot) {
+        let suf = norm[dot + 1u64..norm.len()].clone()
+        base = norm[0u64..dot].clone()
+        if suf == "utf8" || suf == "utf_8" || suf == "utf-8" {
+            explicit_cp = .Some(65001u32)
+        } else {
+            let parsed_cp: Option<u64> = try std.num.parse_u64(suf)
+            if parsed_cp is .Some(n) && n <= 65535u64 {
+                explicit_cp = .Some(n.to_u32())
+            } else {
+                return .None
+            }
+        }
+    }
+    match base {
+        "japanese_japan" | "japanese" | "jpn" | "ja" | "ja_jp" => {
+            let cp = explicit_cp ?? 932u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0411u32, bcp47: "ja-JP", crt_name: "Japanese_Japan.$cp", decimal_comma: false })
+        }
+        "german_germany" | "german" | "deu" | "ger" | "de" | "de_de" => {
+            let cp = explicit_cp ?? 1252u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0407u32, bcp47: "de-DE", crt_name: "German_Germany.$cp", decimal_comma: true })
+        }
+        "french_france" | "french" | "fra" | "fre" | "fr" | "fr_fr" => {
+            let cp = explicit_cp ?? 1252u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x040Cu32, bcp47: "fr-FR", crt_name: "French_France.$cp", decimal_comma: true })
+        }
+        "english_united states" | "english" | "enu" | "en" | "en_us" => {
+            let cp = explicit_cp ?? 1252u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0409u32, bcp47: "en-US", crt_name: "English_United States.$cp", decimal_comma: false })
+        }
+        "english_united kingdom" | "eng" | "en_gb" => {
+            let cp = explicit_cp ?? 1252u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0809u32, bcp47: "en-GB", crt_name: "English_United Kingdom.$cp", decimal_comma: false })
+        }
+        "chinese_china" | "chinese_simplified" | "chinese" | "chs" | "zh" | "zh_cn" => {
+            let cp = explicit_cp ?? 936u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0804u32, bcp47: "zh-CN", crt_name: "Chinese_China.$cp", decimal_comma: false })
+        }
+        "korean_korea" | "korean" | "kor" | "ko" | "ko_kr" => {
+            let cp = explicit_cp ?? 949u32
+            .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0x0412u32, bcp47: "ko-KR", crt_name: "Korean_Korea.$cp", decimal_comma: false })
+        }
+        "c" | "posix" => {
+            let cp = explicit_cp ?? 0u32
+            if cp == 0u32 {
+                .Some(c_parsed_locale())
+            } else {
+                .Some(ParsedLocaleInfo { is_c: false, cp, lcid: 0u32, bcp47: "en-US", crt_name: "C.$cp", decimal_comma: false })
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn dbcs_lead_byte(cp: u32, b: u8) -> bool {
+    match cp {
+        932u32 => (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8)
+        936u32 | 949u32 | 950u32 => b >= 0x81u8 && b <= 0xFEu8
+        _ => false
+    }
+}
+
+priv fn dbcs_trail_byte(cp: u32, b: u8) -> bool {
+    match cp {
+        932u32 => (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0x80u8 && b <= 0xFCu8)
+        936u32 => b >= 0x40u8 && b <= 0xFEu8
+        949u32 => b >= 0x41u8 && b <= 0xFEu8
+        950u32 => (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0xA1u8 && b <= 0xFEu8)
+        _ => false
+    }
+}
+
+priv fn cp_mb_max(cp: u32) -> i32 {
+    if cp == 65001u32 { return 4 }
+    if cp == 932u32 || cp == 936u32 || cp == 949u32 || cp == 950u32 { return 2 }
+    1
+}
+
+priv fn alloc_arena_cstr(mut st: MsvcrtExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    let p = arena_alloc(mut st, raw.len() + 1u64, 1u64)
+    if p != 0u64 { let _ = g_write_cstr(p, s) }
+    p
+}
+
+priv fn alloc_arena_wstr(mut st: MsvcrtExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = arena_alloc(mut st, raw.len(), 2u64)
+    if p != 0u64 { let _ = g_write_bytes(p, raw.view_of()) }
+    p
+}
+
+priv fn alloc_cp_ctype1(mut st: MsvcrtExtState, cp: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cp == 0u32 || cp == 65001u32 { return st.cxx.ctype_base_va }
+    let base = arena_alloc(mut st, 257u64 * 2u64, 2u64)
+    if base == 0u64 { return st.cxx.ctype_base_va }
+    let _ = g_wr_u16(base, 0u16)
+    for i in 0u64..256u64 {
+        let b = i.to_u8()
+        let m: u16 = if i < 128u64 {
+            g_rd_u16(st.cxx.ctype_base_va + (i + 1u64) * 2u64) ?? 0u16
+        } else if dbcs_lead_byte(cp, b) {
+            CT_LEADBYTE
+        } else if cp == 1252u32 {
+            if (b >= 0xC0u8 && b <= 0xDEu8 && b != 0xD7u8) { CT_ALPHA | CT_UPPER }
+            else if (b >= 0xDFu8 && b != 0xF7u8) { CT_ALPHA | CT_LOWER }
+            else if b == 0xA0u8 { CT_SPACE }
+            else { CT_PUNCT }
+        } else {
+            0u16
+        }
+        let _ = g_wr_u16(base + (i + 1u64) * 2u64, m)
+    }
+    base
+}
+
+priv fn alloc_case_maps(mut st: MsvcrtExtState, cp: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let lo = arena_alloc(mut st, 257u64, 1u64)
+    let hi = arena_alloc(mut st, 257u64, 1u64)
+    if lo != 0u64 && hi != 0u64 {
+        let _ = g_wr_u8(lo, 0u8)
+        let _ = g_wr_u8(hi, 0u8)
+        for i in 0u64..256u64 {
+            let b = i.to_u8()
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 }
+                else if cp == 1252u32 && b >= 0xC0u8 && b <= 0xDEu8 && b != 0xD7u8 { b + 32u8 }
+                else { b }
+            let ub = if b >= 97u8 && b <= 122u8 { b - 32u8 }
+                else if cp == 1252u32 && b >= 0xE0u8 && b <= 0xFEu8 && b != 0xF7u8 { b - 32u8 }
+                else { b }
+            let _ = g_wr_u8(lo + 1u64 + i, lb)
+            let _ = g_wr_u8(hi + 1u64 + i, ub)
+        }
+        return (lo + 1u64, hi + 1u64)
+    }
+    (0u64, 0u64)
+}
+
+priv fn fill_mbcinfo_for_cp(mb_va: u64, cp: u32, lcid: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = g_wr_i32(mb_va + 0u64, 1) // refs
+    let _ = g_wr_u32(mb_va + 4u64, cp)
+    let is_dbcs = cp_mb_max(cp) == 2
+    let _ = g_wr_i32(mb_va + 8u64, if is_dbcs { 1 } else { 0 })
+    let _ = g_wr_u32(mb_va + 12u64, lcid)
+    if cp == 932u32 {
+        let _ = g_wr_u16(mb_va + 16u64, 0x8260u16)
+        let _ = g_wr_u16(mb_va + 18u64, 0x8279u16)
+        let _ = g_wr_u16(mb_va + 20u64, 0x0021u16)
+    }
+    let _ = g_wr_u8(mb_va + 28u64, 0u8)
+    for i in 0u64..256u64 {
+        let b = i.to_u8()
+        let fl: u8 = if dbcs_trail_byte(cp, b) { 0x08u8 } else { 0u8 }
+        if dbcs_lead_byte(cp, b) {
+            fl = fl | 0x04u8
+        } else if i < 128u64 {
+            if b >= 65u8 && b <= 90u8 { fl = fl | 0x10u8 }
+            if b >= 97u8 && b <= 122u8 { fl = fl | 0x20u8 }
+        }
+        if cp == 932u32 {
+            if b >= 0xA1u8 && b <= 0xA5u8 { fl = fl | 0x02u8 }
+            if b >= 0xA6u8 && b <= 0xDFu8 { fl = fl | 0x01u8 }
+        }
+        let _ = g_wr_u8(mb_va + 29u64 + i, fl)
+        let mapped = if b >= 65u8 && b <= 90u8 { b + 32u8 }
+            else if b >= 97u8 && b <= 122u8 { b - 32u8 }
+            else if cp == 1252u32 && b >= 0xC0u8 && b <= 0xDEu8 && b != 0xD7u8 { b + 32u8 }
+            else if cp == 1252u32 && b >= 0xE0u8 && b <= 0xFEu8 && b != 0xF7u8 { b - 32u8 }
+            else { 0u8 }
+        let _ = g_wr_u8(mb_va + 285u64 + i, mapped)
+    }
+}
+
+priv fn alloc_legacy_locale_pair_for(
+    mut st: MsvcrtExtState,
+    version: u16,
+    category: i32,
+    info: ParsedLocaleInfo,
+) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else { return .None }
+    let ref_one_va = arena_alloc(mut st, 4u64, 4u64)
+    if ref_one_va != 0u64 { let _ = g_wr_i32(ref_one_va, 1) }
+    // Ensure all 6 categories have a valid `refs` pointer, and reset baseline to C.
+    let _ = g_wr_u32(loc_va + 4u64, 0u32)
+    let _ = g_wr_u32(loc_va + 8u64, 0u32)
+    let _ = g_wr_i32(loc_va + 268u64, 1)
+    for i in 0u64..6u64 {
+        let _ = g_wr_u32(loc_va + 12u64 + i * 4u64, 0u32)
+        let id_va = loc_va + 36u64 + i * 6u64
+        let _ = g_wr_u16(id_va + 0u64, 0u16)
+        let _ = g_wr_u16(id_va + 2u64, 0u16)
+        let _ = g_wr_u16(id_va + 4u64, 0u16)
+        let cat_va = loc_va + 72u64 + i * 32u64
+        let _ = g_wr_u64(cat_va + 0u64, st.cxx.c_locale_str_va)
+        let _ = g_wr_u64(cat_va + 8u64, st.cxx.c_locale_wstr_va)
+        let _ = g_wr_u64(cat_va + 16u64, ref_one_va)
+        let _ = g_wr_u64(cat_va + 24u64, ref_one_va)
+        let _ = g_wr_u64(loc_va + 352u64 + i * 8u64, st.cxx.c_locale_wstr_va)
+    }
+    let apply_ctype = !info.is_c && (category == 0 || category == 2)
+    let apply_collate = !info.is_c && (category == 0 || category == 1)
+    let apply_numeric = !info.is_c && (category == 0 || category == 4)
+    if !info.is_c {
+        let name_a = alloc_arena_cstr(mut st, info.crt_name)
+        let name_w = alloc_arena_wstr(mut st, info.crt_name)
+        let bcp_w = alloc_arena_wstr(mut st, info.bcp47)
+        let lo_cat: u64 = if category == 0 { 0u64 } else { category.to_u64() }
+        let hi_cat: u64 = if category == 0 { 6u64 } else { category.to_u64() + 1u64 }
+        for i in lo_cat..hi_cat {
+            let _ = g_wr_u32(loc_va + 12u64 + i * 4u64, info.lcid)
+            let id_va = loc_va + 36u64 + i * 6u64
+            let _ = g_wr_u16(id_va + 4u64, (info.cp & 0xFFFFu32).to_u16())
+            let cat_va = loc_va + 72u64 + i * 32u64
+            let _ = g_wr_u64(cat_va + 0u64, name_a)
+            let _ = g_wr_u64(cat_va + 8u64, name_w)
+            let _ = g_wr_u64(loc_va + 352u64 + i * 8u64, bcp_w)
+        }
+    }
+    let eff_cp = if apply_ctype { info.cp } else { 0u32 }
+    let eff_col_cp = if apply_collate { info.cp } else { 0u32 }
+    let _ = g_wr_u32(loc_va + 4u64, eff_cp)
+    let _ = g_wr_u32(loc_va + 8u64, eff_col_cp)
+    let _ = g_wr_i32(loc_va + 264u64, if eff_cp == 0u32 { 1 } else { 0 })
+    let _ = g_wr_i32(loc_va + 268u64, if eff_cp == 0u32 { 1 } else { cp_mb_max(eff_cp) })
+    let ct1 = alloc_cp_ctype1(mut st, eff_cp)
+    let _ = g_wr_u64(loc_va + 312u64, ct1)
+    let _ = g_wr_u64(loc_va + 320u64, ct1 + 2u64)
+    let (lo_map, hi_map) = alloc_case_maps(mut st, eff_cp)
+    let _ = g_wr_u64(loc_va + 328u64, lo_map)
+    let _ = g_wr_u64(loc_va + 336u64, hi_map)
+    if apply_numeric && info.decimal_comma {
+        let lc_va = arena_alloc(mut st, 160u64, 8u64)
+        let comma_va = alloc_arena_cstr(mut st, ",")
+        if lc_va != 0u64 && comma_va != 0u64 {
+            if st.lconv_va != 0u64 {
+                let _ = win32_crt.crt_memcpy(lc_va, st.lconv_va, 160u64)
+            }
+            let _ = g_wr_u64(lc_va + 0u64, comma_va)
+            let _ = g_wr_u64(loc_va + 296u64, lc_va)
+        }
+    }
+    fill_mbcinfo_for_cp(mb_va, eff_cp, if eff_cp != 0u32 { info.lcid } else { 0u32 })
+    .Some((loc_va, mb_va))
 }
 
 priv fn op_create_locale(
@@ -180,11 +503,11 @@ priv fn op_create_locale(
     } else {
         g_read_cstr_lossy(name_va, 256u64) ?? "__bad__"
     }
-    if !is_supported_c_locale_name(name) {
+    let .Some(info) = parse_legacy_locale_name(name) else {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EINVAL)
         return res_u64(0u64)
     }
-    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair(mut st, version) else {
+    let .Some((loc_va, mb_va)) = alloc_legacy_locale_pair_for(mut st, version, category, info) else {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.ENOMEM)
         return res_u64(0u64)
     }

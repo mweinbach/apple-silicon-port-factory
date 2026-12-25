@@ -376,6 +376,70 @@ priv fn ascii_ctype_mask(c: u32) -> u16 {
     m
 }
 
+priv const CT_ALPHA_RAW: u16 = 0x0100u16
+
+priv fn wctype_bmp_mask(c: u16) -> u16 {
+    if c < 0x80u16 {
+        let m = ascii_ctype_mask(c.to_u32())
+        if (m & (CT_UPPER | CT_LOWER)) != 0u16 { m = m | CT_ALPHA_RAW }
+        // MSVC `_wctype` clears `_BLANK` on `'\t'` (tab is `_SPACE | _CONTROL`).
+        if c == 0x09u16 { m = m & (CT_BLANK ^ 0xFFFFu16) }
+        return m
+    }
+    if c == 0x85u16 { return CT_CONTROL | CT_SPACE }
+    if c <= 0x9Fu16 { return CT_CONTROL }
+    if c == 0xA0u16 { return CT_SPACE }
+    if c == 0xAAu16 || c == 0xB5u16 || c == 0xBAu16 { return CT_PUNCT | CT_LOWER | CT_ALPHA_RAW }
+    if c == 0xADu16 { return CT_PUNCT | CT_CONTROL }
+    if c == 0xB2u16 || c == 0xB3u16 || c == 0xB9u16 { return CT_PUNCT | CT_DIGIT }
+    if c == 0xD7u16 || c == 0xF7u16 { return CT_PUNCT }
+    if c >= 0xC0u16 && c <= 0xDEu16 { return CT_ALPHA_RAW | CT_UPPER }
+    if c >= 0xDFu16 && c <= 0xFFu16 { return CT_ALPHA_RAW | CT_LOWER }
+    if c == 0xFFFFu16 { return 0u16 }
+    if c == 0x3000u16 || (c >= 0x2000u16 && c <= 0x200Au16) || c == 0x1680u16 || c == 0x2028u16 || c == 0x2029u16 || c == 0x202Fu16 || c == 0x205Fu16 {
+        return if c == 0x3000u16 { CT_SPACE | CT_BLANK } else { CT_SPACE }
+    }
+    if (c >= 0x0391u16 && c <= 0x03A1u16) || (c >= 0x03A3u16 && c <= 0x03ABu16) || (c >= 0x0400u16 && c <= 0x042Fu16) {
+        return CT_ALPHA_RAW | CT_UPPER
+    }
+    if (c >= 0x03B1u16 && c <= 0x03CBu16) || (c >= 0x0430u16 && c <= 0x045Fu16) {
+        return CT_ALPHA_RAW | CT_LOWER
+    }
+    if (c >= 0x3041u16 && c <= 0x3096u16) || (c >= 0x30A1u16 && c <= 0x30FAu16) || (c >= 0x4E00u16 && c <= 0x9FFFu16) || (c >= 0xAC00u16 && c <= 0xD7A3u16) {
+        return CT_ALPHA_RAW
+    }
+    0u16
+}
+
+/// MSVC `is_wctype(wint_t c, wctype_t desc)` returning exact `CT_*` bits with
+/// high 48 bits already masked by the caller (`arg_u16`).
+pub fn ucrt_is_wctype(c: u16, mask: u16) -> i32 {
+    (wctype_bmp_mask(c) & mask).to_u32().cast_signed()
+}
+
+priv fn alloc_cp_pctype_table(mut state: UcrtSysState, cp: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cp == 0u32 {
+        return ensure_pctype_table(mut state)
+    }
+    let .Some(base) = state.arena.alloc(257u64 * 2u64, 8u64) else { return ensure_pctype_table(mut state) }
+    let _ = wr_u16(base, 0u16)
+    for b in 0u32..256u32 {
+        let m: u16 = if b < 0x80u32 {
+            ascii_ctype_mask(b)
+        } else if cp == 65001u32 {
+            if b >= 0xC2u32 && b <= 0xF4u32 { 0x8000u16 } else { 0u16 }
+        } else if cp_max_char_size(cp) == 2i32 && dbcs_is_lead(cp, b.to_u8()) {
+            0x8000u16 // _LEADBYTE
+        } else if cp == 1252u32 {
+            wctype_bmp_mask(b.to_u16())
+        } else {
+            0u16
+        }
+        let _ = wr_u16(base + (b.to_u64() + 1u64) * 2u64, m)
+    }
+    base + 2u64
+}
+
 priv fn ensure_pctype_table(mut state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.c_pctype_va != 0u64 { return state.c_pctype_va }
     let .Some(base) = state.arena.alloc(257u64 * 2u64, 8u64) else { return 0u64 }
@@ -411,6 +475,20 @@ priv fn alloc_mbcinfo(mut state: UcrtSysState, cp: u32) -> u64 needs { port_gues
     let _ = wr_i32(va, 1i32)
     let _ = wr_u32(va + 4u64, cp)
     let _ = wr_i32(va + 8u64, if cp != 0u32 && cp_max_char_size(cp) == 2i32 { 1i32 } else { 0i32 })
+    let lcid: u32 = match cp {
+        932u32 => 0x0411u32
+        936u32 => 0x0804u32
+        949u32 => 0x0412u32
+        950u32 => 0x0404u32
+        1252u32 => 0x0409u32
+        _ => 0u32
+    }
+    let _ = wr_u32(va + 12u64, lcid)
+    if cp == 932u32 {
+        let _ = wr_u16(va + 16u64, 0x8260u16)
+        let _ = wr_u16(va + 18u64, 0x8279u16)
+        let _ = wr_u16(va + 20u64, 0x0021u16)
+    }
     fill_mbctype_table(va + MBCINFO_MBCTYPE_OFF, cp)
     for b in 0u32..256u32 {
         let mapped = if b >= 0x41u32 && b <= 0x5Au32 {
@@ -477,7 +555,7 @@ pub fn ucrt_wcreate_locale(
     if !apply_locale_str(mut cats, cat, raw) { return 0u64 }
     let ctype = cats[1]
     let mbcs_cp = ctype.cp
-    let pctype = ensure_pctype_table(mut state)
+    let pctype = if ctype.is_c { ensure_pctype_table(mut state) } else { alloc_cp_pctype_table(mut state, ctype.cp) }
     let .Some(locinfo_va) = state.arena.alloc(LOCALE_PUBLIC_SIZE, 8u64) else { return 0u64 }
     let _ = wr_u64(locinfo_va, pctype)
     let _ = wr_i32(locinfo_va + 8u64, if ctype.is_c { 1i32 } else { cp_max_char_size(ctype.cp) })

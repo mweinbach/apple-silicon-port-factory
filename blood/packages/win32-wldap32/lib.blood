@@ -46,17 +46,53 @@ pub const LDAP_HANDLE_PAYLOAD_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF
 pub const LDAP_PORT: u32 = 389
 pub const LDAP_SSL_PORT: u32 = 636
 
-/// LDAP protocol versions.
+/// Win64 `LDAP` session struct size and documented field offsets.
+pub const LDAP_STRUCT_SIZE: u64 = 184
+pub const LDAP_OFF_HOST: u64 = 88
+pub const LDAP_OFF_VERSION: u64 = 96
+pub const LDAP_OFF_DEREF: u64 = 104
+pub const LDAP_OFF_TIMELIMIT: u64 = 108
+pub const LDAP_OFF_SIZELIMIT: u64 = 112
+pub const LDAP_OFF_ERRNO: u64 = 116
+pub const LDAP_OFF_MSGID: u64 = 136
+
+/// LDAP protocol versions and API info constants.
 pub const LDAP_VERSION1: u32 = 1
 pub const LDAP_VERSION2: u32 = 2
 pub const LDAP_VERSION3: u32 = 3
+pub const LDAP_VERSION_MAX: u32 = 3
+pub const LAPI_MAJOR_VER1: u32 = 1
+pub const LAPI_MINOR_VER1: u32 = 1
+pub const LDAP_API_INFO_VERSION: u32 = 1
+pub const LDAP_API_VERSION: u32 = 2004
+pub const LDAP_VENDOR_NAME: str = "Microsoft Corporation."
+pub const LDAP_VENDOR_VERSION: u32 = 510
+pub const LDAP_VLVINFO_VERSION: i32 = 1
+
+/// WinLDAP bind authentication method constants.
+pub const LDAP_AUTH_SIMPLE: u32 = 0x80
+pub const LDAP_AUTH_SASL: u32 = 0x83
+pub const LDAP_AUTH_OTHERKIND: u32 = 0x86
+pub const LDAP_AUTH_NEGOTIATE: u32 = 0x0486
+pub const LDAP_AUTH_NTLM: u32 = 0x1086
+
+/// WinLDAP `LDAPMod` operation constants.
+pub const LDAP_MOD_ADD: u32 = 0
+pub const LDAP_MOD_DELETE: u32 = 1
+pub const LDAP_MOD_REPLACE: u32 = 2
+pub const LDAP_MOD_BVALUES: u32 = 0x80
 
 /// WinLDAP boolean option sentinels (`LDAP_OPT_OFF` / `LDAP_OPT_ON`).
 pub const LDAP_OPT_OFF: u32 = 0
 pub const LDAP_OPT_ON: u32 = 1
 
-/// RFC 2696 paged-results control OID.
+/// Standard LDAP control and extended-operation OIDs (RFC 2696, 2891, 4511).
 pub const LDAP_PAGED_RESULT_OID: str = "1.2.840.113556.1.4.319"
+pub const LDAP_SERVER_SORT_OID: str = "1.2.840.113556.1.4.473"
+pub const LDAP_SERVER_RESP_SORT_OID: str = "1.2.840.113556.1.4.474"
+pub const LDAP_CONTROL_VLVREQUEST: str = "2.16.840.1.113730.3.4.9"
+pub const LDAP_CONTROL_VLVRESPONSE: str = "2.16.840.1.113730.3.4.10"
+pub const LDAP_START_TLS_OID: str = "1.3.6.1.4.1.1466.20037"
 
 /// Win64 `struct berval` layout (`ULONG bv_len` at `+0`, `PCHAR bv_val` at `+8`).
 pub const BERVAL_SIZE: u64 = 16
@@ -213,6 +249,7 @@ pub const ERROR_DS_CANT_MOD_OBJ_CLASS: u32 = 8215
 // Documented WinLDAP session option identifiers (`LDAP_OPT_*`)
 // ---------------------------------------------------------------------------
 
+pub const LDAP_OPT_API_INFO: u32 = 0x00
 pub const LDAP_OPT_DESC: u32 = 0x01
 pub const LDAP_OPT_DEREF: u32 = 0x02
 pub const LDAP_OPT_SIZELIMIT: u32 = 0x03
@@ -262,9 +299,12 @@ priv const MAX_ARRAY_ELEMS: u64 = 65_536
 /// Internal per-session state stored inside `win32_rt_base.HandleTable`.
 priv struct LdapSession {
     host: str
+    host_va_a: u64
+    host_va_w: u64
     port: u32
     ssl: bool
     last_error: u32
+    msgid: u32
     u32_opts: Map<u32, u32>
     u64_opts: Map<u32, u64>
     str_opts: Map<u32, str>
@@ -303,6 +343,15 @@ priv fn clone_str_map(src: Map<u32, str>) -> Map<u32, str> {
 /// Owned, global-free `wldap32.dll` runtime state for one guest instance.
 pub struct WldapState {
     priv handles: win32_rt_base.HandleTable<LdapSession>
+    /// Maps live guest-allocated 184-byte `LDAP*` VAs to raw `HandleTable` keys.
+    priv session_vas: Map<u64, u64>
+    /// Live opaque instance handles allocated by `ldap_startup`.
+    priv startup_handles: Set<u64>
+    priv next_startup_id: u64
+    /// Maps live `LDAPSearch*` cursor VAs to their owning `LDAP*` VA.
+    priv paged_searches: Map<u64, u64>
+    /// Maps live `BerElement*` VAs to their encoded/decoded buffer state.
+    priv bers: Map<u64, BerBuf>
     priv default_u32_opts: Map<u32, u32>
     priv default_u64_opts: Map<u32, u64>
     priv default_str_opts: Map<u32, str>
@@ -320,7 +369,7 @@ pub struct WldapState {
 /// Construct a fresh `WldapState` with default WinLDAP option values.
 pub fn WldapState.new() -> WldapState {
     let def32: Map<u32, u32> = Map.new()
-    def32.insert(LDAP_OPT_PROTOCOL_VERSION, LDAP_VERSION2)
+    def32.insert(LDAP_OPT_PROTOCOL_VERSION, LDAP_VERSION3)
     def32.insert(LDAP_OPT_REFERRALS, LDAP_OPT_ON)
     def32.insert(LDAP_OPT_REFERRAL_HOP_LIMIT, 32u32)
     def32.insert(LDAP_OPT_AUTO_RECONNECT, LDAP_OPT_ON)
@@ -330,6 +379,11 @@ pub fn WldapState.new() -> WldapState {
     def32.insert(LDAP_OPT_PING_LIMIT, 4u32)
     WldapState {
         handles: win32_rt_base.HandleTable.with_capacity(16)
+        session_vas: Map.new()
+        startup_handles: Set.new()
+        next_startup_id: 1u64
+        paged_searches: Map.new()
+        bers: Map.new()
         default_u32_opts: move def32
         default_u64_opts: Map.new()
         default_str_opts: Map.new()
@@ -364,13 +418,13 @@ pub fn WldapState.is_destroyed(st: WldapState) -> bool {
 
 /// Return the target port configured on a live `LDAP*` session handle.
 pub fn WldapState.session_port(st: WldapState, ld: u64) -> Option<u32> {
-    let .Some(raw) = decode_ldap_handle(ld) else { return .None }
+    let .Some(raw) = resolve_live_raw(st, ld) else { return .None }
     if st.handles.get(raw) is .Some(s) { .Some(s.port) } else { .None }
 }
 
 /// Return whether TLS/SSL was enabled on a live `LDAP*` session handle.
 pub fn WldapState.session_is_ssl(st: WldapState, ld: u64) -> Option<bool> {
-    let .Some(raw) = decode_ldap_handle(ld) else { return .None }
+    let .Some(raw) = resolve_live_raw(st, ld) else { return .None }
     if st.handles.get(raw) is .Some(s) { .Some(s.ssl) } else { .None }
 }
 
@@ -399,6 +453,9 @@ priv fn resolve_live_raw(st: WldapState, ld: u64) -> Option<u64> {
     if st.destroyed {
         return .None
     }
+    if st.session_vas.get_cloned(ld) is .Some(raw) {
+        return if st.handles.is_live(raw) { .Some(raw) } else { .None }
+    }
     let .Some(raw) = decode_ldap_handle(ld) else { return .None }
     if st.handles.is_live(raw) { .Some(raw) } else { .None }
 }
@@ -413,6 +470,24 @@ priv fn set_session_error(mut st: WldapState, ld: u64, code: u32) -> u32 {
     code
 }
 
+priv fn sync_ld_errno(st: WldapState, ld: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.session_vas.get_cloned(ld) is .Some(raw) {
+        if st.handles.get(raw) is .Some(s) {
+            let _ = guest_wr_u32(ld + LDAP_OFF_ERRNO, s.last_error)
+        }
+    }
+}
+
+priv fn set_session_error_mem(
+    mut st: WldapState,
+    ld: u64,
+    code: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let c = set_session_error(mut st, ld, code)
+    sync_ld_errno(st, ld)
+    c
+}
+
 /// Invalidate all open handles, clear cached error strings, and unmap the
 /// lazily created `GuestHeap`. Safe to call repeatedly.
 pub fn WldapState.destroy(mut st: WldapState) needs { port_guest_mem.GuestMemSys } {
@@ -421,6 +496,10 @@ pub fn WldapState.destroy(mut st: WldapState) needs { port_guest_mem.GuestMemSys
     }
     st.destroyed = true
     st.handles = win32_rt_base.HandleTable.new()
+    st.session_vas.clear()
+    st.startup_handles.clear()
+    st.paged_searches.clear()
+    st.bers.clear()
     st.allocs.clear()
     st.err_str_a.clear()
     st.err_str_w.clear()
@@ -445,6 +524,24 @@ priv fn valid_guest_span(addr: u64, len: u64) -> bool {
     if len == 0u64 { return true }
     if addr == 0u64 { return false }
     checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if a == 0u64 || b == 0u64 || alen == 0u64 || blen == 0u64 { return false }
+    let .Some(ae) = checked_add64(a, alen) else { return true }
+    let .Some(be) = checked_add64(b, blen) else { return true }
+    a < be && b < ae
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 1u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !valid_guest_span(addr, 1u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, val)
+    true
 }
 
 priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
@@ -542,6 +639,14 @@ priv fn heap_alloc_str(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let enc = encode_text_z(text, wide)
     heap_alloc_copy(mut st, enc.view_of(), track)
+}
+
+priv fn heap_free_raw(mut st: WldapState, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    if st.heap.try_pop() is .Some(h) {
+        let _ = (try h.free(ptr)).is_ok()
+        put_heap(mut st, move h)
+    }
 }
 
 priv fn heap_free_tracked(mut st: WldapState, ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {

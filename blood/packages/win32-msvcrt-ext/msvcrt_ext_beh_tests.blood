@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Behavioral unit tests for `win32_msvcrt_ext`: `_recalloc_crt` opcode,
+/// PTD FLS slot `0` skip, `remainder`/`remquo` `EDOM`, legacy Bessel `_yn`
+/// name & args, `lctime` packed wide snapshot, `legacy_locale` layout,
+/// `scan_legacy` (`%p`, `%hhd`, secure rollback, `_snscanf`, locale decimal),
+/// and `_get_wenviron` `errno_t` return.
+namespace win32_msvcrt_ext
+
+priv fn put_a_ext(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, s.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + s.len(), 0u8)
+}
+
+priv fn read_errno_ext(mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(win32_crt.crt_errno(mut crt)).cast_signed()
+}
+
+priv layer FlsZeroFirstHost(flag_va: u64): MsvcrtExtHost needs { port_guest_mem.GuestMemSys } {
+    fn current_thread_id() -> u32 { 7u32 }
+    fn get_last_error() -> Option<u32> { .None }
+    fn set_last_error(_code: u32) -> bool { false }
+    fn sleep_ms(_ms: u32) {}
+    fn now_unix_millis() -> i64 { 0i64 }
+    fn tz_offset_seconds() -> i32 { 0 }
+    fn is_dst() -> bool { false }
+    fn fma3_available() -> bool { true }
+    fn sse2_available() -> bool { true }
+    fn numa_highest_node() -> Option<u32> { .Some(0u32) }
+    fn get_show_window_mode() -> i32 { SW_SHOWDEFAULT }
+    fn clear_unhandled_exception_filter() {}
+    fn unhandled_exception_filter(_ep_va: u64) -> i32 { 1 }
+    fn output_debug_w(_text_va: u64) {}
+    fn encode_pointer(_ptr: u64) -> Option<u64> { .None }
+    fn fls_alloc() -> Option<u32> {
+        let cur = port_guest_mem.GuestMemSys.rd_u8(flag_va)
+        if cur == 0u8 {
+            port_guest_mem.GuestMemSys.wr_u8(flag_va, 1u8)
+            .Some(0u32)
+        } else {
+            .Some(3u32)
+        }
+    }
+    fn fls_get(_slot: u32) -> Option<u64> { .None }
+    fn fls_set(_slot: u32, _val: u64) -> bool { true }
+    fn fs_open(_p: u64, _w: bool, _f: i32, _s: i32, _m: i32) -> Result<i32, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_fopen(_p: u64, _m: u64, _w: bool, _s: i32) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_freopen(_p: u64, _m: u64, _st: u64, _w: bool) -> Result<u64, i32> { .Err(win32_crt.ENOSYS) }
+    fn fs_commit(_fd: i32) -> i32 { -win32_crt.ENOSYS }
+    fn fs_setmode(_fd: i32, _mode: i32) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_isatty(_fd: i32) -> bool { false }
+    fn fs_access(_p: u64, _w: bool, _m: i32) -> i32 { win32_crt.ENOSYS }
+    fn fs_chdir(_p: u64, _w: bool) -> i32 { win32_crt.ENOSYS }
+    fn fs_pclose(_st: u64) -> Result<i32, i32> { .Err(win32_crt.EBADF) }
+    fn fs_file_exists(_path: str) -> bool { false }
+    fn fs_setmaxstdio(_limit: i32) -> Option<i32> { .None }
+    fn console_read_line(_w: bool, _m: u64) -> Option<Vec<u8>> { .None }
+    fn console_write(_b: [u8]) -> Option<bool> { .None }
+    fn stdin_read_line(_m: u64) -> Option<Vec<u8>> { .None }
+    fn spawn_process(_m: i32, _n: str, _a: [str], _he: bool, _e: [str], _p: bool) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn spawn_thread(_e: u64, _a: u64, _s: u32, _su: bool) -> Result<(u64, u32), u32> { .Err(50u32) }
+    fn close_handle(_h: u64) -> bool { true }
+    fn wait_handle(_h: u64, _t: u32) -> u32 { 0u32 }
+    fn thread_exit_code(_h: u64) -> Option<u32> { .None }
+    fn capture_previous_context(_o: u64) -> bool { false }
+    fn capture_callstack(_o: u64, _s: u32, _c: u32) -> u16 { 0u16 }
+    fn nls_get_string_type_w(_i: u32, _s: u64, _c: i32, _o: u64) -> i32 { 0 }
+    fn nls_lc_map_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn nls_enum_system_locales_ex(_c: u64, _f: u32, _p: u64) -> i32 { 0 }
+    fn nls_get_date_format_ex(_l: u64, _f: u32, _st: u64, _fm: u64, _o: u64, _c: i32) -> i32 { 0 }
+    fn nls_compare_string_ex(_l: u64, _f: u32, _a: u64, _al: i32, _b: u64, _bl: i32) -> i32 { 0 }
+    fn nls_lc_map_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0 }
+    fn undname(_m: str, _f: u32) -> Option<str> { .None }
+    fn random_u32() -> Option<u32> { .Some(1u32) }
+    fn etw_register_vc10() -> Result<u64, u32> { .Err(50u32) }
+    fn etw_unregister_vc10(_h: u64) -> u32 { 0u32 }
+    fn etw_trace_vc10(_g: u64, _l: u8, _o: i32) {}
+    fn schedule_chore(_p: u64, _t: u64, _pl: u64) -> bool { false }
+    fn task_context() -> u64 { 1u64 }
+    fn task_scheduler() -> u64 { 1u64 }
+    fn call_guest5(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+    fn set_terminate_handler(_h: u64) -> Option<u64> { .None }
+    fn set_unexpected_handler(_h: u64) -> Option<u64> { .None }
+    fn set_se_translator(_h: u64) -> Option<u64> { .None }
+    fn get_mxcsr() -> Option<u32> { .None }
+    fn set_mxcsr(_v: u32) -> bool { false }
+    fn get_env(_n: str) -> Option<str> { .None }
+    fn set_env(_n: str, _v: str) -> Option<i32> { .None }
+    fn unset_env(_n: str) -> Option<i32> { .None }
+    fn wide_ctype1(_wc: u16) -> Option<u16> { .None }
+}
+
+test "msvcrt_ext recalloc_crt remainder lctime locale scan_legacy and get_wenviron" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        win32_crt.CrtCallbackRunner.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        StubHost,
+    } {
+        let st = MsvcrtExtState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+        let page = alloc_page()?
+        defer {
+            free_page(page)
+            crt.destroy()
+            st.destroy()
+        }
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_exports(mut reg, st)
+        let _ = register_versioned_overrides_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)?
+
+        // 1. _recalloc_crt preserves existing bytes and zero-fills growth
+        let va_calloc = resolve_fn(reg, MSVCR80_DLL, "_calloc_crt")
+        let va_recalloc = resolve_fn(reg, MSVCR80_DLL, "_recalloc_crt")
+        let p = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_calloc, args2(4u64, 1u64), xmm0()), "_calloc_crt")
+        check(p != 0u64, "calloc non-null")
+        port_guest_mem.GuestMemSys.wr_u8(p, 0x41u8)
+        port_guest_mem.GuestMemSys.wr_u8(p + 3u64, 0x44u8)
+        let p2 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_recalloc, args3(p, 8u64, 1u64), xmm0()), "_recalloc_crt")
+        check(p2 != 0u64, "recalloc non-null")
+        check(port_guest_mem.GuestMemSys.rd_u8(p2) == 0x41u8, "recalloc keeps byte 0")
+        check(port_guest_mem.GuestMemSys.rd_u8(p2 + 3u64) == 0x44u8, "recalloc keeps byte 3")
+        check(port_guest_mem.GuestMemSys.rd_u8(p2 + 7u64) == 0u8, "recalloc zeroes growth")
+
+        // 2. remainder / remquo set EDOM on y == 0 or inf x
+        let va_rem = resolve_fn(reg, MSVCR120_DLL, "remainder")
+        let _ = win32_crt.crt_set_errno(mut crt, 0i32)
+        let _ = dispatch_va_with_crt_and_host(
+            mut st,
+            mut crt,
+            DISPATCH_BASE,
+            DISPATCH_STRIDE,
+            va_rem,
+            args0(),
+            win32_crt.Win64XmmArgs.new((1.0f64).to_bits(), (0.0f64).to_bits(), 0u64, 0u64),
+        )
+        check(read_errno_ext(mut crt) == win32_crt.EDOM, "remainder(1, 0) sets EDOM")
+        let va_remq = resolve_fn(reg, MSVCR120_DLL, "remquo")
+        let q_va = page + 16u64
+        let _ = win32_crt.crt_set_errno(mut crt, 0i32)
+        let _ = dispatch_va_with_crt_and_host(
+            mut st,
+            mut crt,
+            DISPATCH_BASE,
+            DISPATCH_STRIDE,
+            va_remq,
+            args3(0u64, 0u64, q_va),
+            win32_crt.Win64XmmArgs.new(0x7FF0_0000_0000_0000u64, (2.0f64).to_bits(), 0u64, 0u64),
+        )
+        check(read_errno_ext(mut crt) == win32_crt.EDOM, "remquo(inf, 2) sets EDOM")
+
+        // 3. legacy_locale Japanese_Japan.932 & German_Germany.1252
+        let va_cloc = resolve_fn(reg, MSVCR80_DLL, "_create_locale")
+        let s_ja = page + 64u64
+        let s_de = page + 128u64
+        put_a_ext(s_ja, "Japanese_Japan.932")
+        put_a_ext(s_de, "German_Germany.1252")
+        let ja = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_cloc, args2(0u64, s_ja), xmm0()), "create ja")
+        check(ja != 0u64, "ja locale created")
+        let ja_info = port_guest_mem.GuestMemSys.rd_u64(ja)
+        let ja_mb = port_guest_mem.GuestMemSys.rd_u64(ja + 8u64)
+        check(port_guest_mem.GuestMemSys.rd_u32(ja_info + 4u64) == 932u32, "ja cp 932")
+        check(port_guest_mem.GuestMemSys.rd_u32(ja_mb + 12u64) == 0x0411u32, "ja mb lcid")
+        let de = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_cloc, args2(0u64, s_de), xmm0()), "create de")
+        check(de != 0u64, "de locale created")
+
+        // 4. _Gettnames packs wide strings immediately inside the returned block
+        let va_tn = resolve_fn(reg, MSVCRT_DLL, "_Gettnames")
+        let tn = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_tn, args0(), xmm0()), "_Gettnames")
+        check(tn != 0u64, "tn non-null")
+        let first_a = port_guest_mem.GuestMemSys.rd_u64(tn)
+        let first_w = port_guest_mem.GuestMemSys.rd_u64(tn + 360u64)
+        check(first_a > tn && first_w > first_a && first_w < tn + 4096u64, "packed wide inside snapshot")
+
+        // 5. scan_legacy: _snscanf count, %p on "0xab", de-DE %lf comma
+        let va_sn = resolve_fn(reg, MSVCRT_DLL, "_snscanf")
+        let inp = page + 256u64
+        let fmt = page + 300u64
+        let out_p = page + 360u64
+        let out_n = page + 368u64
+        let stk = page + 512u64
+        put_a_ext(inp, "0xab")
+        put_a_ext(fmt, "%p%n")
+        port_guest_mem.GuestMemSys.wr_u64(stk, out_n)
+        let sc = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_sn, win32_crt.Win64Args.from_regs(inp, 4u64, fmt, out_p, stk), xmm0()), "_snscanf %p")
+        check(sc == 1u64, "scanf matched 1")
+        check(port_guest_mem.GuestMemSys.rd_u64(out_p) == 0u64, "%p stops at x")
+        check(port_guest_mem.GuestMemSys.rd_u32(out_n) == 1u32, "%p consumed 1 char")
+
+        let va_snl = resolve_fn(reg, MSVCR80_DLL, "_snscanf_l")
+        let inp_d = page + 400u64
+        let fmt_d = page + 420u64
+        let out_d = page + 440u64
+        put_a_ext(inp_d, "3,5")
+        put_a_ext(fmt_d, "%lf")
+        port_guest_mem.GuestMemSys.wr_u64(stk, out_d)
+        let sc2 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_snl, win32_crt.Win64Args.from_regs(inp_d, 3u64, fmt_d, de, stk), xmm0()), "_snscanf_l de")
+        check(sc2 == 1u64, "scanf de matched 1")
+        check(f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(out_d)) == 3.5f64, "de comma decimal")
+
+        // 6. _get_wenviron returns errno_t 0 on valid out pointer and EINVAL on NULL
+        let va_gw = resolve_fn(reg, MSVCRT_DLL, "_get_wenviron")
+        let env_out = page + 600u64
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_gw, args1(env_out), xmm0()), "_get_wenviron") == 0u64, "get_wenviron ok")
+        check(expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_gw, args1(0u64), xmm0()), "_get_wenviron null") == win32_crt.EINVAL.to_u64(), "get_wenviron EINVAL")
+    }
+}
+
+test "msvcrt_ext host_fls_alloc skips slot zero" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_page()?
+        defer { free_page(page) }
+        port_guest_mem.GuestMemSys.wr_u8(page, 0u8)
+        provide {
+            win32_crt.CrtAllocator.GuestHeap,
+            win32_crt.CrtStdio.Buffered,
+            win32_crt.CrtCallbackRunner.Unavailable,
+            x86_eh.GuestDispatch.Unavailable,
+            FlsZeroFirstHost(page),
+        } {
+            let st = MsvcrtExtState.new()?
+            defer { st.destroy() }
+            let s = host_fls_alloc(mut st)
+            check(s == 3u32, "expected slot 3 after skipping 0, got $s")
+        }
+    }
+}

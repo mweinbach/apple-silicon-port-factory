@@ -158,6 +158,13 @@ pub struct ComShellState {
     priv version_blocks: Map<u64, u64>
     /// Explicit process AppUserModelID stored by `SetCurrentProcessExplicitAppUserModelID`.
     priv app_user_model_id: Option<Vec<u16>>
+    /// Shared 14-entry `IStream` COM vtable on `PROT_RW` `heap` memory (`0` until lazily created).
+    priv istream_vtbl_va: u64
+    priv next_stream_backing_id: u64
+    priv stream_backings: Map<u64, StreamBacking>
+    priv streams: Map<u64, StreamObject>
+    /// Tracks logical sizes of detached (`fDeleteOnRelease == FALSE`) heap-backed `HGLOBAL`s.
+    priv stream_heap_sizes: Map<u64, u64>
     priv destroyed: bool
 }
 
@@ -188,6 +195,11 @@ pub fn ComShellState.new(
         rng_handles: win32_rt_base.HandleTable.with_capacity(16)
         version_blocks: Map.new()
         app_user_model_id: .None
+        istream_vtbl_va: 0
+        next_stream_backing_id: 1
+        stream_backings: Map.new()
+        streams: Map.new()
+        stream_heap_sizes: Map.new()
         destroyed: false
     }
 }
@@ -251,6 +263,10 @@ pub fn ComShellState.destroy(mut state: ComShellState) needs { port_guest_mem.Gu
     state.rng_handles = win32_rt_base.HandleTable.new()
     state.version_blocks.clear()
     state.app_user_model_id = .None
+    state.istream_vtbl_va = 0
+    state.stream_backings.clear()
+    state.streams.clear()
+    state.stream_heap_sizes.clear()
     if (try state.heap.destroy()) is .Err(e) {
         set_last_error(e.win32_code())
     }

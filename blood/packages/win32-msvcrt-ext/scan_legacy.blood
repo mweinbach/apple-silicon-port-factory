@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/msvcrt/scan.rs and Wine 12.0-rc2
+// dlls/msvcrt/scanf.c and scanf.h.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000, 2003 Uwe Bonnes, 2000 Jon Griffiths, 2002 Daniel Gudbjartsson.
+
+/// Legacy pre-UCRT / VC120 `scanf` engine:
+/// - `%p` / `%P` parse raw hexadecimal digits WITHOUT stripping `0x` / `0X`.
+/// - In pre-80 CRTs, `hh` length prefix is ignored (writes 32-bit `int`).
+/// - Honors `_snscanf` / `_snwscanf` unit-count limits (full 64-bit `size_t`).
+/// - Honors secure (`_s`) buffer-capacity arguments (including partial write
+///   and `dst[0] = 0` rollback on `%Nc` overflow).
+/// - Honors locale `lconv->decimal_point` (e.g. `','` for `de-DE`).
+/// - Reads `FILE*` streams through `win32_crt.crt_fgetc`/`crt_fgetwc` with
+///   `ungetc`/`ungetwc` pushback so `ungetwc` + `fwscanf` / `wscanf_s` work.
+namespace win32_msvcrt_ext
+
+@derive(Copy)
+priv struct ScanSource {
+    from_stream: bool
+    wide: bool
+    buf_va: u64
+    buf_limit: u64
+    pos: u64
+    fp_va: u64
+    consumed: u64
+    has_peek: bool
+    peek_ch: i32
+    eof: bool
+}
+
+priv fn scan_src_buf(buf_va: u64, limit: u64, wide: bool) -> ScanSource {
+    ScanSource {
+        from_stream: false
+        wide
+        buf_va
+        buf_limit: limit
+        pos: 0u64
+        fp_va: 0u64
+        consumed: 0u64
+        has_peek: false
+        peek_ch: -1
+        eof: false
+    }
+}
+
+priv fn scan_src_stream(fp_va: u64, wide: bool) -> ScanSource {
+    ScanSource {
+        from_stream: true
+        wide
+        buf_va: 0u64
+        buf_limit: 0u64
+        pos: 0u64
+        fp_va
+        consumed: 0u64
+        has_peek: false
+        peek_ch: -1
+        eof: false
+    }
+}
+
+priv fn scan_getc(mut src: ScanSource, mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src.has_peek {
+        src.has_peek = false
+        if src.peek_ch < 0 {
+            src.eof = true
+            return -1
+        }
+        src.consumed = src.consumed + 1u64
+        return src.peek_ch
+    }
+    if src.from_stream {
+        let ch: i32 = if src.wide {
+            let wc = win32_crt.crt_fgetwc(mut crt, src.fp_va)
+            if wc == 0xFFFFu16 { -1 } else { wc.to_u32().cast_signed() }
+        } else {
+            win32_crt.crt_fgetc(mut crt, src.fp_va)
+        }
+        if ch < 0 {
+            src.eof = true
+            return -1
+        }
+        src.consumed = src.consumed + 1u64
+        return ch
+    }
+    if src.pos >= src.buf_limit {
+        src.eof = true
+        return -1
+    }
+    let ch: i32 = if src.wide {
+        let u = g_rd_u16(src.buf_va + src.pos * 2u64) ?? 0u16
+        if u == 0u16 { -1 } else { u.to_u32().cast_signed() }
+    } else {
+        let b = g_rd_u8(src.buf_va + src.pos) ?? 0u8
+        if b == 0u8 { -1 } else { b.to_u32().cast_signed() }
+    }
+    if ch < 0 {
+        src.eof = true
+        return -1
+    }
+    src.pos = src.pos + 1u64
+    src.consumed = src.consumed + 1u64
+    ch
+}
+
+priv fn scan_ungetc(mut src: ScanSource, mut crt: win32_crt.CrtState, ch: i32) needs { port_guest_mem.GuestMemSys } {
+    if ch < 0 { return }
+    if src.consumed > 0u64 { src.consumed = src.consumed - 1u64 }
+    if src.from_stream {
+        if src.wide {
+            let _ = win32_crt.crt_ungetwc(mut crt, (ch & 0xFFFF).cast_unsigned().to_u16(), src.fp_va)
+        } else {
+            let _ = win32_crt.crt_ungetc(mut crt, ch & 0xFF, src.fp_va)
+        }
+        return
+    }
+    if src.pos > 0u64 { src.pos = src.pos - 1u64 }
+}
+
+priv fn scan_is_space(ch: i32) -> bool {
+    ch == 32 || (ch >= 9 && ch <= 13)
+}
+
+priv fn scan_digit_val(ch: i32) -> i32 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    -1
+}
+
+priv fn scan_next_arg(va_ptr: u64, mut va_idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let v = g_rd_u64(va_ptr + va_idx * 8u64) ?? 0u64
+    va_idx = va_idx + 1u64
+    v
+}
+
+priv fn scan_locale_decimal(loc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0u64 { return 46 }
+    let locinfo = g_rd_u64(loc_va) ?? 0u64
+    if locinfo == 0u64 { return 46 }
+    let lconv = g_rd_u64(locinfo + 296u64) ?? 0u64
+    if lconv == 0u64 { return 46 }
+    let dp = g_rd_u64(lconv) ?? 0u64
+    if dp == 0u64 { return 46 }
+    let b = g_rd_u8(dp) ?? 46u8
+    if b == 0u8 { 46 } else { b.to_u32().cast_signed() }
+}
+
+priv fn scan_write_int(dst: u64, val: u64, size_bytes: u8) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return }
+    match size_bytes {
+        1u8 => { let _ = g_wr_u8(dst, (val & 0xFFu64).to_u8()) }
+        2u8 => { let _ = g_wr_u16(dst, (val & 0xFFFFu64).to_u16()) }
+        8u8 => { let _ = g_wr_u64(dst, val) }
+        _ => { let _ = g_wr_u32(dst, (val & 0xFFFF_FFFFu64).to_u32()) }
+    }
+}
+
+priv fn scan_legacy_run(
+    mut crt: win32_crt.CrtState,
+    mut src: ScanSource,
+    fmt: [u16],
+    va_ptr: u64,
+    loc_va: u64,
+    wide: bool,
+    secure: bool,
+    pre80: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let dec_pt = scan_locale_decimal(loc_va)
+    let flen = fmt.len()
+    let fi = 0u64
+    let va_idx = 0u64
+    let assigned = 0
+    while fi < flen {
+        let fc = fmt[fi].to_u32().cast_signed()
+        if scan_is_space(fc) {
+            while fi < flen && scan_is_space(fmt[fi].to_u32().cast_signed()) { fi = fi + 1u64 }
+            loop {
+                let c = scan_getc(mut src, mut crt)
+                if c < 0 { break }
+                if !scan_is_space(c) {
+                    scan_ungetc(mut src, mut crt, c)
+                    break
+                }
+            }
+            continue
+        }
+        if fc != 37 { // '%'
+            let c = scan_getc(mut src, mut crt)
+            if c < 0 { return if assigned == 0 { -1 } else { assigned } }
+            if c != fc {
+                scan_ungetc(mut src, mut crt, c)
+                return assigned
+            }
+            fi = fi + 1u64
+            continue
+        }
+        fi = fi + 1u64
+        if fi >= flen { break }
+        if fmt[fi] == 37u16 {
+            let c = scan_getc(mut src, mut crt)
+            if c < 0 { return if assigned == 0 { -1 } else { assigned } }
+            if c != 37 {
+                scan_ungetc(mut src, mut crt, c)
+                return assigned
+            }
+            fi = fi + 1u64
+            continue
+        }
+        let suppress = false
+        if fmt[fi] == 42u16 { // '*'
+            suppress = true
+            fi = fi + 1u64
+        }
+        let has_width = false
+        let width: u64 = 0u64
+        while fi < flen && fmt[fi] >= 48u16 && fmt[fi] <= 57u16 {
+            has_width = true
+            width = width * 10u64 + (fmt[fi] - 48u16).to_u64()
+            fi = fi + 1u64
+        }
+        // Length modifiers.
+        let int_sz: u8 = 4u8
+        let mod_w: i32 = 0 // -1=h, +1=l/w
+        let is_double = false
+        if fi < flen {
+            let m0 = fmt[fi]
+            if m0 == 104u16 { // 'h'
+                fi = fi + 1u64
+                if fi < flen && fmt[fi] == 104u16 {
+                    fi = fi + 1u64
+                    // Pre-80 MSVC ignores `hh` and writes a 32-bit `int`.
+                    int_sz = if pre80 { 4u8 } else { 1u8 }
+                } else {
+                    int_sz = 2u8
+                    mod_w = -1
+                }
+            } else if m0 == 108u16 { // 'l'
+                fi = fi + 1u64
+                if fi < flen && fmt[fi] == 108u16 {
+                    fi = fi + 1u64
+                    int_sz = 8u8
+                } else {
+                    int_sz = 4u8
+                    is_double = true
+                    mod_w = 1
+                }
+            } else if m0 == 76u16 { // 'L'
+                fi = fi + 1u64
+                is_double = true
+            } else if m0 == 119u16 { // 'w'
+                fi = fi + 1u64
+                mod_w = 1
+            } else if m0 == 122u16 || m0 == 116u16 || m0 == 106u16 { // z/t/j
+                fi = fi + 1u64
+                int_sz = 8u8
+            } else if m0 == 73u16 { // 'I', 'I32', 'I64'
+                fi = fi + 1u64
+                if fi + 1u64 < flen && fmt[fi] == 54u16 && fmt[fi + 1u64] == 52u16 {
+                    fi = fi + 2u64
+                    int_sz = 8u8
+                } else if fi + 1u64 < flen && fmt[fi] == 51u16 && fmt[fi + 1u64] == 50u16 {
+                    fi = fi + 2u64
+                    int_sz = 4u8
+                } else {
+                    int_sz = 8u8
+                }
+            }
+        }
+        if fi >= flen { break }
+        let spec = fmt[fi]
+        fi = fi + 1u64
+
+        if spec == 110u16 { // 'n'
+            if !suppress {
+                let dst = scan_next_arg(va_ptr, mut va_idx)
+                scan_write_int(dst, src.consumed, int_sz)
+            }
+            continue
+        }
+
+        if spec == 99u16 || spec == 67u16 { // 'c' / 'C'
+            let out_wide = if mod_w > 0 { true } else if mod_w < 0 { false } else if spec == 67u16 { !wide } else { wide }
+            let need = if has_width { width } else { 1u64 }
+            let dst = if suppress { 0u64 } else { scan_next_arg(va_ptr, mut va_idx) }
+            let cap = if !suppress && secure { scan_next_arg(va_ptr, mut va_idx) & 0xFFFF_FFFFu64 } else { std.u64.MAX }
+            let first = scan_getc(mut src, mut crt)
+            if first < 0 { return if assigned == 0 { -1 } else { assigned } }
+            let cur = first
+            let got = 0u64
+            let overflow = false
+            while got < need {
+                if !suppress {
+                    if got >= cap {
+                        overflow = true
+                        break
+                    }
+                    if out_wide {
+                        let _ = g_wr_u16(dst + got * 2u64, (cur & 0xFFFF).cast_unsigned().to_u16())
+                    } else {
+                        let _ = g_wr_u8(dst + got, (cur & 0xFF).cast_unsigned().to_u8())
+                    }
+                }
+                got = got + 1u64
+                if got < need {
+                    cur = scan_getc(mut src, mut crt)
+                    if cur < 0 { break }
+                }
+            }
+            if overflow {
+                if dst != 0u64 && cap > 0u64 {
+                    if out_wide { let _ = g_wr_u16(dst, 0u16) } else { let _ = g_wr_u8(dst, 0u8) }
+                }
+                return assigned
+            }
+            if got < need { return if assigned == 0 { -1 } else { assigned } }
+            if !suppress { assigned = assigned + 1 }
+            continue
+        }
+
+        // Skip leading whitespace for numeric and %s/%S conversions.
+        loop {
+            let c = scan_getc(mut src, mut crt)
+            if c < 0 { return if assigned == 0 { -1 } else { assigned } }
+            if !scan_is_space(c) {
+                scan_ungetc(mut src, mut crt, c)
+                break
+            }
+        }
+
+        let max_chars = if has_width { width } else { std.u64.MAX }
+        if max_chars == 0u64 { return assigned }
+
+        if spec == 115u16 || spec == 83u16 { // 's' / 'S'
+            let out_wide = if mod_w > 0 { true } else if mod_w < 0 { false } else if spec == 83u16 { !wide } else { wide }
+            let dst = if suppress { 0u64 } else { scan_next_arg(va_ptr, mut va_idx) }
+            let cap = if !suppress && secure { scan_next_arg(va_ptr, mut va_idx) & 0xFFFF_FFFFu64 } else { std.u64.MAX }
+            let got = 0u64
+            let overflow = false
+            while got < max_chars {
+                let c = scan_getc(mut src, mut crt)
+                if c < 0 { break }
+                if scan_is_space(c) {
+                    scan_ungetc(mut src, mut crt, c)
+                    break
+                }
+                if !suppress {
+                    if got + 1u64 >= cap {
+                        overflow = true
+                        break
+                    }
+                    if out_wide {
+                        let _ = g_wr_u16(dst + got * 2u64, (c & 0xFFFF).cast_unsigned().to_u16())
+                    } else {
+                        let _ = g_wr_u8(dst + got, (c & 0xFF).cast_unsigned().to_u8())
+                    }
+                }
+                got = got + 1u64
+            }
+            if overflow {
+                if dst != 0u64 && cap > 0u64 {
+                    if out_wide { let _ = g_wr_u16(dst, 0u16) } else { let _ = g_wr_u8(dst, 0u8) }
+                }
+                return assigned
+            }
+            if got == 0u64 { return assigned }
+            if !suppress && dst != 0u64 {
+                if out_wide { let _ = g_wr_u16(dst + got * 2u64, 0u16) } else { let _ = g_wr_u8(dst + got, 0u8) }
+            }
+            if !suppress { assigned = assigned + 1 }
+            continue
+        }
+
+        if spec == 100u16 || spec == 105u16 || spec == 117u16 || spec == 111u16
+            || spec == 120u16 || spec == 88u16 || spec == 112u16 || spec == 80u16
+        {
+            let is_ptr = spec == 112u16 || spec == 80u16
+            let base: i32 = match spec {
+                100u16 | 117u16 => 10
+                111u16 => 8
+                120u16 | 88u16 | 112u16 | 80u16 => 16
+                _ => 0
+            }
+            let used = 0u64
+            let neg = false
+            let c0 = scan_getc(mut src, mut crt)
+            if c0 < 0 { return if assigned == 0 { -1 } else { assigned } }
+            if !is_ptr && (c0 == 43 || c0 == 45) {
+                neg = c0 == 45
+                used = 1u64
+            } else {
+                scan_ungetc(mut src, mut crt, c0)
+            }
+            let acc: u64 = 0u64
+            let digits = 0u64
+            if used < max_chars {
+                let c1 = scan_getc(mut src, mut crt)
+                if c1 == 48 && !is_ptr && (base == 0 || base == 16) {
+                    used = used + 1u64
+                    digits = 1u64
+                    if used < max_chars {
+                        let c2 = scan_getc(mut src, mut crt)
+                        if (c2 == 120 || c2 == 88) && (base == 0 || base == 16) {
+                            base = 16
+                            used = used + 1u64
+                        } else {
+                            if base == 0 { base = 8 }
+                            scan_ungetc(mut src, mut crt, c2)
+                        }
+                    } else if base == 0 {
+                        base = 8
+                    }
+                } else {
+                    if base == 0 { base = 10 }
+                    scan_ungetc(mut src, mut crt, c1)
+                }
+            }
+            if base == 0 { base = 10 }
+            let bu = base.cast_unsigned().to_u64()
+            while used < max_chars {
+                let c = scan_getc(mut src, mut crt)
+                if c < 0 { break }
+                let dv = scan_digit_val(c)
+                if dv < 0 || dv >= base {
+                    scan_ungetc(mut src, mut crt, c)
+                    break
+                }
+                acc = std.u64.wrapping_add(std.u64.wrapping_mul(acc, bu), dv.cast_unsigned().to_u64())
+                digits = digits + 1u64
+                used = used + 1u64
+            }
+            if digits == 0u64 { return assigned }
+            let final_v = if neg { std.u64.wrapping_sub(0u64, acc) } else { acc }
+            if !suppress {
+                let dst = scan_next_arg(va_ptr, mut va_idx)
+                scan_write_int(dst, final_v, if is_ptr { 8u8 } else { int_sz })
+                assigned = assigned + 1
+            }
+            continue
+        }
+
+        if spec == 102u16 || spec == 101u16 || spec == 103u16 || spec == 69u16 || spec == 71u16 {
+            let token = std.bytes.Bytes.new()
+            let used = 0u64
+            let seen_digit = false
+            let seen_dot = false
+            let seen_exp = false
+            while used < max_chars {
+                let c = scan_getc(mut src, mut crt)
+                if c < 0 { break }
+                if (c == 43 || c == 45) && used == 0u64 {
+                    token.push_byte(c.cast_unsigned().to_u8())
+                    used = used + 1u64
+                } else if c >= 48 && c <= 57 {
+                    seen_digit = true
+                    token.push_byte(c.cast_unsigned().to_u8())
+                    used = used + 1u64
+                } else if c == dec_pt && !seen_dot && !seen_exp {
+                    seen_dot = true
+                    token.push_byte(46u8)
+                    used = used + 1u64
+                } else if (c == 101 || c == 69) && seen_digit && !seen_exp {
+                    seen_exp = true
+                    token.push_byte(101u8)
+                    used = used + 1u64
+                    if used < max_chars {
+                        let sgn = scan_getc(mut src, mut crt)
+                        if sgn == 43 || sgn == 45 {
+                            token.push_byte(sgn.cast_unsigned().to_u8())
+                            used = used + 1u64
+                        } else {
+                            scan_ungetc(mut src, mut crt, sgn)
+                        }
+                    }
+                } else {
+                    scan_ungetc(mut src, mut crt, c)
+                    break
+                }
+            }
+            if !seen_digit { return assigned }
+            let ts = (try token.to_str()).ok() ?? ""
+            let .Ok(fv) = try std.num.parse_f64(ts) else { return assigned }
+            if !suppress {
+                let dst = scan_next_arg(va_ptr, mut va_idx)
+                if dst != 0u64 {
+                    if is_double {
+                        let _ = g_wr_f64(dst, fv)
+                    } else {
+                        let _ = g_wr_u32(dst, std.f32.to_bits(fv.to_f32()))
+                    }
+                }
+                assigned = assigned + 1
+            }
+            continue
+        }
+
+        // Unsupported/unrecognized conversion specifier stops scanning cleanly.
+        break
+    }
+    assigned
+}

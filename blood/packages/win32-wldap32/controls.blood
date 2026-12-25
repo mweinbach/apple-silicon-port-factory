@@ -1,0 +1,452 @@
+/// Clean-room MIT/Apache-2.0 RFC 2891 server-side sort controls and Virtual
+/// List View (VLV) control BER encode/decode for `win32_wldap32`.
+namespace win32_wldap32
+
+priv enum FindControl {
+    NotFound
+    Malformed
+    Found(Vec<u8>)
+}
+
+priv fn read_berval_bytes(bv_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if bv_va == 0u64 {
+        return .Some(Vec.new())
+    }
+    let .Some(blen) = guest_rd_u32(bv_va + BERVAL_OFF_LEN) else { return .None }
+    let .Some(bptr) = guest_rd_u64(bv_va + BERVAL_OFF_VAL) else { return .None }
+    let n = blen.to_u64()
+    if n > MAX_COOKIE_BYTES || (n > 0u64 && !valid_guest_span(bptr, n)) {
+        return .None
+    }
+    if n == 0u64 {
+        return .Some(Vec.new())
+    }
+    let out = Vec.zeroed_u8(n)
+    port_guest_mem.GuestMemSys.read_into(bptr, mut out.view_of_mut(), n)
+    .Some(move out)
+}
+
+priv fn alloc_berval_tracked(
+    mut st: WldapState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let bv_va = heap_alloc_bytes(mut st, BERVAL_SIZE, true)
+    let data_va = if data.is_empty() { 0u64 } else { heap_alloc_copy(mut st, data, true) }
+    if bv_va == 0u64 || (!data.is_empty() && data_va == 0u64) {
+        let _ = heap_free_tracked(mut st, data_va)
+        let _ = heap_free_tracked(mut st, bv_va)
+        return 0u64
+    }
+    let _ = guest_wr_u32(bv_va + BERVAL_OFF_LEN, data.len().to_u32())
+    let _ = guest_wr_u64(bv_va + BERVAL_OFF_VAL, data_va)
+    bv_va
+}
+
+priv fn find_control_ber(
+    controls_va: u64,
+    target_oid: str,
+    wide: bool,
+) -> FindControl needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..MAX_ARRAY_ELEMS {
+        let .Some(off) = checked_mul64(i, 8u64) else { break }
+        let .Some(slot_va) = checked_add64(controls_va, off) else { break }
+        let .Some(ctl_va) = guest_rd_u64(slot_va) else { return .Malformed }
+        if ctl_va == 0u64 { break }
+        let .Some(oid_va) = guest_rd_u64(ctl_va + LDAP_CONTROL_OFF_OID) else { return .Malformed }
+        if oid_va == 0u64 { continue }
+        let .Some(oid) = read_guest_zstr(oid_va, wide) else { continue }
+        if oid != target_oid { continue }
+        let .Some(raw) = read_berval_bytes(ctl_va + LDAP_CONTROL_OFF_VALUE) else { return .Malformed }
+        return .Found(move raw)
+    }
+    .NotFound
+}
+
+priv fn wrap_ber_seq(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    out.push_byte(tag)
+    push_ber_len(mut out, body.len())
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_ber_tagged_octets(mut out: std.bytes.Bytes, tag: u8, data: [u8]) {
+    out.push_byte(tag)
+    push_ber_len(mut out, data.len())
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+}
+
+priv fn fill_inline_control(
+    mut st: WldapState,
+    ctl_va: u64,
+    oid: str,
+    ber: [u8],
+    is_critical: u8,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if ctl_va == 0u64 || !valid_guest_span(ctl_va, LDAP_CONTROL_SIZE) {
+        return LDAP_PARAM_ERROR
+    }
+    let oid_va = heap_alloc_str(mut st, oid, wide, true)
+    let val_va = heap_alloc_copy(mut st, ber, true)
+    if oid_va == 0u64 || val_va == 0u64 {
+        let _ = heap_free_tracked(mut st, oid_va)
+        let _ = heap_free_tracked(mut st, val_va)
+        return LDAP_NO_MEMORY
+    }
+    let _ = guest_wr_u64(ctl_va + LDAP_CONTROL_OFF_OID, oid_va)
+    let _ = guest_wr_u32(ctl_va + LDAP_CONTROL_OFF_VALUE_LEN, ber.len().to_u32())
+    let _ = guest_wr_u64(ctl_va + LDAP_CONTROL_OFF_VALUE_PTR, val_va)
+    let _ = guest_wr_u8(ctl_va + LDAP_CONTROL_OFF_CRITICAL, if is_critical != 0u8 { 1u8 } else { 0u8 })
+    LDAP_SUCCESS
+}
+
+priv fn alloc_and_store_control(
+    mut st: WldapState,
+    oid: str,
+    ber: [u8],
+    is_critical: u8,
+    out_ctl_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_ctl_va == 0u64 {
+        return LDAP_PARAM_ERROR
+    }
+    let ctl_va = heap_alloc_bytes(mut st, LDAP_CONTROL_SIZE, true)
+    if ctl_va == 0u64 {
+        return LDAP_NO_MEMORY
+    }
+    let rc = fill_inline_control(mut st, ctl_va, oid, ber, is_critical, wide)
+    if rc != LDAP_SUCCESS {
+        let _ = heap_free_tracked(mut st, ctl_va)
+        return rc
+    }
+    if !guest_wr_u64(out_ctl_va, ctl_va) {
+        let _ = ldap_control_free(mut st, ctl_va)
+        return LDAP_PARAM_ERROR
+    }
+    LDAP_SUCCESS
+}
+
+priv fn encode_sort_keys_ber(
+    keys_va: u64,
+    wide: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if keys_va == 0u64 {
+        return .None
+    }
+    let items = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    for i in 0u64..MAX_ARRAY_ELEMS {
+        let .Some(off) = checked_mul64(i, 8u64) else { return .None }
+        let .Some(slot_va) = checked_add64(keys_va, off) else { return .None }
+        let .Some(key_va) = guest_rd_u64(slot_va) else { return .None }
+        if key_va == 0u64 { break }
+        let .Some(attr_va) = guest_rd_u64(key_va) else { return .None }
+        let .Some(rule_va) = guest_rd_u64(key_va + 8u64) else { return .None }
+        let .Some(rev) = guest_rd_u8(key_va + 16u64) else { return .None }
+        if attr_va == 0u64 { return .None }
+        let .Some(attr) = read_guest_zstr(attr_va, wide) else { return .None }
+        if attr.is_empty() { return .None }
+        let entry = std.bytes.Bytes.new()
+        let attr_bytes = std.bytes.of_str(attr)
+        push_ber_tagged_octets(mut entry, 0x04u8, attr_bytes.view_of())
+        if rule_va != 0u64 {
+            let .Some(rule) = read_guest_zstr(rule_va, wide) else { return .None }
+            if !rule.is_empty() {
+                let rb = std.bytes.of_str(rule)
+                push_ber_tagged_octets(mut entry, 0x80u8, rb.view_of())
+            }
+        }
+        if rev != 0u8 {
+            entry.push_byte(0x81u8)
+            entry.push_byte(1u8)
+            entry.push_byte(0xFFu8)
+        }
+        let wrapped = wrap_ber_seq(0x30u8, entry.view_of())
+        items.push_bytes(wrapped.view_of())
+        count += 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    .Some(wrap_ber_seq(0x30u8, items.view_of()))
+}
+
+/// `ldap_create_sort_control{,A,W}(ld, SortKeys, IsCritical, Control)`.
+pub fn ldap_create_sort_control(
+    mut st: WldapState,
+    ld: u64,
+    keys_va: u64,
+    is_critical: u8,
+    out_ctl_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || out_ctl_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(ber) = encode_sort_keys_ber(keys_va, wide) else {
+        let _ = guest_wr_u64(out_ctl_va, 0u64)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let rc = alloc_and_store_control(mut st, LDAP_SERVER_SORT_OID, ber.view_of(), is_critical, out_ctl_va, wide)
+    set_session_error_mem(mut st, ld, rc)
+}
+
+/// `ldap_encode_sort_control{A,W}(ld, SortKeys, Control, Criticality)`.
+pub fn ldap_encode_sort_control(
+    mut st: WldapState,
+    ld: u64,
+    keys_va: u64,
+    ctl_va: u64,
+    is_critical: u8,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || ctl_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(ber) = encode_sort_keys_ber(keys_va, wide) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let rc = fill_inline_control(mut st, ctl_va, LDAP_SERVER_SORT_OID, ber.view_of(), is_critical, wide)
+    set_session_error_mem(mut st, ld, rc)
+}
+
+/// `ldap_parse_sort_control{,A,W}(ld, Control, Result, Attribute)`.
+pub fn ldap_parse_sort_control(
+    mut st: WldapState,
+    ld: u64,
+    controls_va: u64,
+    result_out_va: u64,
+    attr_out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || controls_va == 0u64 || result_out_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let buf = match find_control_ber(controls_va, LDAP_SERVER_RESP_SORT_OID, wide) {
+        .NotFound => return set_session_error_mem(mut st, ld, LDAP_CONTROL_NOT_FOUND)
+        .Malformed => return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        .Found(v) => move v
+    }
+    let s = buf.view_of()
+    if s.is_empty() || s[0u64] != 0x30u8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some((seq_len, p1)) = read_ber_len(s, 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    if p1 + seq_len > s.len() || p1 >= p1 + seq_len || s[p1] != 0x0Au8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let seq_end = p1 + seq_len
+    let .Some((elen, p2)) = read_ber_len(s, p1 + 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some(res_i) = read_ber_sint(s, p2, elen) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let p3 = p2 + elen
+    let attr_bytes: Option<Vec<u8>> = if p3 < seq_end {
+        if s[p3] != 0x80u8 {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        let .Some((alen, p4)) = read_ber_len(s, p3 + 1u64) else {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        if p4 + alen > seq_end {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        let av: Vec<u8> = Vec.with_capacity(alen)
+        for k in 0u64..alen { av.push(s[p4 + k]) }
+        .Some(move av)
+    } else {
+        .None
+    }
+    let attr_va: u64 = if attr_out_va != 0u64 {
+        match attr_bytes {
+            .Some(av) => {
+                let text = std.text.from_utf8_lossy(av.view_of())
+                let p = heap_alloc_str(mut st, text, wide, true)
+                if p == 0u64 {
+                    return set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+                }
+                p
+            }
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    if !guest_wr_u32(result_out_va, res_i.cast_unsigned()) {
+        let _ = heap_free_tracked(mut st, attr_va)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if attr_out_va != 0u64 && !guest_wr_u64(attr_out_va, attr_va) {
+        let _ = heap_free_tracked(mut st, attr_va)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SUCCESS)
+}
+
+/// `ldap_create_vlv_control{A,W}(ld, Vlvinfo, IsCritical, Control)`.
+pub fn ldap_create_vlv_control(
+    mut st: WldapState,
+    ld: u64,
+    info_va: u64,
+    is_critical: u8,
+    out_ctl_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || info_va == 0u64 || out_ctl_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(ver_u) = guest_rd_u32(info_va) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if ver_u.cast_signed() != LDAP_VLVINFO_VERSION {
+        let _ = guest_wr_u64(out_ctl_va, 0u64)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(before) = guest_rd_u32(info_va + 4u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(after) = guest_rd_u32(info_va + 8u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(offset) = guest_rd_u32(info_va + 12u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(count) = guest_rd_u32(info_va + 16u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(attr_va) = guest_rd_u64(info_va + 24u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(ctx_va) = guest_rd_u64(info_va + 32u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let body = std.bytes.Bytes.new()
+    push_ber_uint(mut body, before)
+    push_ber_uint(mut body, after)
+    if attr_va != 0u64 {
+        let .Some(av) = read_berval_bytes(attr_va) else {
+            return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        }
+        push_ber_tagged_octets(mut body, 0x81u8, av.view_of())
+    } else {
+        let by_off = std.bytes.Bytes.new()
+        push_ber_uint(mut by_off, offset)
+        push_ber_uint(mut by_off, count)
+        let wrapped = wrap_ber_seq(0xA0u8, by_off.view_of())
+        body.push_bytes(wrapped.view_of())
+    }
+    if ctx_va != 0u64 {
+        let .Some(cv) = read_berval_bytes(ctx_va) else {
+            return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        }
+        push_ber_tagged_octets(mut body, 0x04u8, cv.view_of())
+    }
+    let ber = wrap_ber_seq(0x30u8, body.view_of())
+    let rc = alloc_and_store_control(mut st, LDAP_CONTROL_VLVREQUEST, ber.view_of(), is_critical, out_ctl_va, wide)
+    set_session_error_mem(mut st, ld, rc)
+}
+
+/// `ldap_parse_vlv_control{A,W}(ld, Control, TargetPos, ListCount, Context, ErrCode)`.
+pub fn ldap_parse_vlv_control(
+    mut st: WldapState,
+    ld: u64,
+    controls_va: u64,
+    pos_out_va: u64,
+    count_out_va: u64,
+    ctx_out_va: u64,
+    err_out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || controls_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let buf = match find_control_ber(controls_va, LDAP_CONTROL_VLVRESPONSE, wide) {
+        .NotFound => return set_session_error_mem(mut st, ld, LDAP_CONTROL_NOT_FOUND)
+        .Malformed => return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        .Found(v) => move v
+    }
+    let s = buf.view_of()
+    if s.is_empty() || s[0u64] != 0x30u8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some((seq_len, p1)) = read_ber_len(s, 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let seq_end = p1 + seq_len
+    if seq_end > s.len() || p1 >= seq_end || s[p1] != 0x02u8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some((l1, p2)) = read_ber_len(s, p1 + 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some(pos_i) = read_ber_sint(s, p2, l1) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let p3 = p2 + l1
+    if p3 >= seq_end || s[p3] != 0x02u8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some((l2, p4)) = read_ber_len(s, p3 + 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some(cnt_i) = read_ber_sint(s, p4, l2) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let p5 = p4 + l2
+    if p5 >= seq_end || s[p5] != 0x0Au8 {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some((l3, p6)) = read_ber_len(s, p5 + 1u64) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let .Some(err_i) = read_ber_sint(s, p6, l3) else {
+        return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+    }
+    let p7 = p6 + l3
+    let ctx_bytes: Option<Vec<u8>> = if p7 < seq_end {
+        if s[p7] != 0x04u8 {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        let .Some((l4, p8)) = read_ber_len(s, p7 + 1u64) else {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        if p8 + l4 > seq_end {
+            return set_session_error_mem(mut st, ld, LDAP_DECODING_ERROR)
+        }
+        let cv: Vec<u8> = Vec.with_capacity(l4)
+        for k in 0u64..l4 { cv.push(s[p8 + k]) }
+        .Some(move cv)
+    } else {
+        .None
+    }
+    if ctx_out_va != 0u64 {
+        let bv_va: u64 = match ctx_bytes {
+            .Some(cv) => {
+                let p = alloc_berval_tracked(mut st, cv.view_of())
+                if p == 0u64 {
+                    return set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+                }
+                p
+            }
+            .None => 0u64
+        }
+        if !guest_wr_u64(ctx_out_va, bv_va) {
+            ber_bvfree(mut st, bv_va)
+            return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        }
+    }
+    if pos_out_va != 0u64 { let _ = guest_wr_u32(pos_out_va, pos_i.cast_unsigned()) }
+    if count_out_va != 0u64 { let _ = guest_wr_u32(count_out_va, cnt_i.cast_unsigned()) }
+    if err_out_va != 0u64 { let _ = guest_wr_u32(err_out_va, err_i.cast_unsigned()) }
+    set_session_error_mem(mut st, ld, LDAP_SUCCESS)
+}

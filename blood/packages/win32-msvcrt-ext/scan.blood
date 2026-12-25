@@ -68,6 +68,27 @@ priv fn op_scan(
         }
         materialize_va(st, a, idx, slots)
     }
+    let fmt_str = if wide {
+        g_read_wstr_lossy(fmt_va, 65536u64) ?? ""
+    } else {
+        g_read_cstr_lossy(fmt_va, 65536u64) ?? ""
+    }
+    let fmt_has_scanset = fmt_str.contains("%[") || fmt_str.contains("%*[")
+    if !fmt_has_scanset && (src_kind == 0u32 || src_kind == 1u32 || src_kind == 2u32 || src_kind == 3u32) {
+        let fmt_u16: Vec<u16> = Vec.new()
+        let enc = win32_rt_base.utf8_to_utf16le(fmt_str)
+        let uc = enc.len() / 2u64
+        for i in 0u64..uc {
+            fmt_u16.push(std.bytes.load_u16_le(enc.view_of(), i * 2u64))
+        }
+        let src = if src_kind == 0u32 || src_kind == 1u32 {
+            scan_src_buf(buf_va, buf_count, wide)
+        } else {
+            scan_src_stream(fp_va, wide)
+        }
+        return res_i32(scan_legacy_run(mut crt, mut src, fmt_u16.view_of(), va_ptr, loc_va, wide, secure, pre80))
+    }
+
     let opts = 0u64
     if wide { opts = opts | win32_crt.CRT_SCANF_LEGACY_WIDE_SPECIFIERS }
     if secure { opts = opts | win32_crt.CRT_SCANF_SECURECRT }

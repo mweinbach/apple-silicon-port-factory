@@ -58,7 +58,7 @@ priv fn invoke_matherr(
     let handled = false
     let retval = proposed
     if handler != 0u64 && buf != 0u64 {
-        let name_va = if name_idx < 12u64 { st.cxx.math_names_va[name_idx] } else { st.cxx.str_empty }
+        let name_va = if name_idx < 14u64 { st.cxx.math_names_va[name_idx] } else { st.cxx.str_empty }
         let _ = g_wr_i32(buf + 0u64, kind)
         let _ = g_wr_u32(buf + 4u64, 0u32)
         let _ = g_wr_u64(buf + 8u64, name_va)
@@ -542,8 +542,14 @@ priv fn op_math_scalb(
     let is_f32 = (flags & 1u32) != 0u32
     let x = if is_f32 { xmm.f32(0u64).to_f64() } else { xmm.f64(0u64) }
     let r = pure_scalbn(mut crt, x, power)
+    if is_f32 {
+        let rf = r.to_f32()
+        let r_chk = if std.f32.is_infinite(rf) { rf.to_f64() } else { r }
+        let out = math_range(mut st, mut crt, cs, x, power.to_f64(), 7u64, r_chk, x != 0.0 && rf == 0.0f32)
+        return res_f32(out.to_f32())
+    }
     let out = math_range(mut st, mut crt, cs, x, power.to_f64(), 7u64, r, x != 0.0 && r == 0.0)
-    if is_f32 { res_f32(out.to_f32()) } else { res_f64(out) }
+    res_f64(out)
 }
 
 priv fn eval_bessel(
@@ -556,19 +562,21 @@ priv fn eval_bessel(
     x: f64,
     name_idx: u64,
 ) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, MsvcrtExtHost } {
+    let ea1 = if has_order { n.to_f64() } else { x }
+    let ea2 = if has_order { x } else { 0.0 }
     if std.f64.is_nan(x) {
         host_set_mxcsr(mut st, host_get_mxcsr(st) | 1u32)
         let q = std.f64.from_bits(std.f64.to_bits(x) | (1u64 << 51))
-        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, x, 0.0, q)
+        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, ea1, ea2, q)
     }
     if second_kind && x < 0.0 {
         host_set_mxcsr(mut st, host_get_mxcsr(st) | 1u32)
-        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, x, 0.0, f64_inf())
+        return invoke_matherr(st, mut crt, cs, ME_DOMAIN, name_idx, ea1, ea2, f64_inf())
     }
     if second_kind && x == 0.0 {
         host_set_mxcsr(mut st, host_get_mxcsr(st) | 4u32)
         let flip = has_order && n < 0 && (n & 1) != 0
-        return invoke_matherr(st, mut crt, cs, ME_SING, name_idx, x, 0.0, if flip { f64_inf() } else { f64_ninf() })
+        return invoke_matherr(st, mut crt, cs, ME_SING, name_idx, ea1, ea2, if flip { f64_inf() } else { f64_ninf() })
     }
     let r = if !second_kind {
         if has_order { bessel_jn(n, x) } else if n == 0 { bessel_j0(x) } else { bessel_j1(x) }
@@ -577,7 +585,7 @@ priv fn eval_bessel(
     }
     if std.f64.is_infinite(r) {
         host_set_mxcsr(mut st, host_get_mxcsr(st) | 0x28u32)
-        return invoke_matherr(st, mut crt, cs, ME_OVERFLOW, name_idx, x, 0.0, r)
+        return invoke_matherr(st, mut crt, cs, ME_OVERFLOW, name_idx, ea1, ea2, r)
     }
     r
 }
@@ -593,7 +601,7 @@ priv fn op_math_bessel(
     let x = xmm.f64(0u64)
     let second = k >= 2u32
     let n = if (k & 1u32) != 0u32 { 1 } else { 0 }
-    let ni = if k == 0u32 { 8u64 } else if k == 1u32 { 9u64 } else { 11u64 }
+    let ni = if k == 0u32 { 8u64 } else if k == 1u32 { 9u64 } else if k == 2u32 { 11u64 } else { 12u64 }
     res_f64(eval_bessel(mut st, mut crt, cs, second, false, n, x, ni))
 }
 
@@ -607,7 +615,7 @@ priv fn op_math_bessel_n(
     let cs = (flags >> 4).to_u64()
     let second = (flags & 1u32) != 0u32
     let x = xmm.f64(1u64)
-    res_f64(eval_bessel(mut st, mut crt, cs, second, true, n, x, 10u64))
+    res_f64(eval_bessel(mut st, mut crt, cs, second, true, n, x, if second { 13u64 } else { 10u64 }))
 }
 
 priv fn op_math_remainder(
@@ -618,7 +626,7 @@ priv fn op_math_remainder(
     if is_f32 {
         let x = xmm.f32(0u64)
         let y = xmm.f32(1u64)
-        if std.f32.is_nan(x) || std.f32.is_nan(y) {
+        if std.f32.is_nan(x) || std.f32.is_nan(y) || std.f32.is_infinite(x) || y == 0.0f32 {
             let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
             return res_f32(f32_nan())
         }
@@ -626,7 +634,7 @@ priv fn op_math_remainder(
     }
     let x = xmm.f64(0u64)
     let y = xmm.f64(1u64)
-    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_infinite(x) || y == 0.0 {
         let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
         return res_f64(f64_nan())
     }
@@ -723,6 +731,9 @@ priv fn op_remquo(
     if is_f32 {
         let x = xmm.f32(0u64)
         let y = xmm.f32(1u64)
+        if !std.f32.is_nan(x) && !std.f32.is_nan(y) && (std.f32.is_infinite(x) || y == 0.0f32) {
+            let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+        }
         let r = pure_remainder(mut crt, x.to_f64(), y.to_f64()).to_f32()
         if quo_va != 0u64 {
             let _ = g_wr_i32(quo_va, quotient_bits(x.to_f64(), y.to_f64(), r.to_f64()))
@@ -731,6 +742,9 @@ priv fn op_remquo(
     }
     let x = xmm.f64(0u64)
     let y = xmm.f64(1u64)
+    if !std.f64.is_nan(x) && !std.f64.is_nan(y) && (std.f64.is_infinite(x) || y == 0.0) {
+        let _ = win32_crt.crt_set_errno(mut crt, win32_crt.EDOM)
+    }
     let r = pure_remainder(mut crt, x, y)
     if quo_va != 0u64 {
         let _ = g_wr_i32(quo_va, quotient_bits(x, y, r))

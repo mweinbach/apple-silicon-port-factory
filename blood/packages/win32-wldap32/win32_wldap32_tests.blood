@@ -116,8 +116,8 @@ test "wldap32 session init options connect error mapping err2string and unbind" 
             return
         }
         assert ld != 0u64
-        assert is_tagged_ldap_handle(ld)
-        assert (ld >> 56) == LDAP_HANDLE_TAG_BYTE.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(ld + LDAP_OFF_VERSION) == LDAP_VERSION3
+        assert is_tagged_ldap_handle(LDAP_HANDLE_TAG | win32_rt_base.HANDLE_BASE)
         assert st.open_handle_count() == 1u64
         assert st.session_port(ld) == .Some(LDAP_PORT)
         assert st.session_is_ssl(ld) == .Some(false)
@@ -139,13 +139,13 @@ test "wldap32 session init options connect error mapping err2string and unbind" 
         assert dispatch_by_name(mut st, "ldap_get_optionW", ld, LDAP_OPT_REFERRALS.to_u64(), ver_out, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
         assert port_guest_mem.GuestMemSys.rd_u32(ver_out) == LDAP_OPT_OFF
 
-        // Host name retrieved as tracked wide string and freed via ldap_memfreeW
+        // Host name retrieved as borrowed wide string (not tracked in live_alloc_count)
         let host_out_ptr = scratch + 128u64
         assert dispatch_by_name(mut st, "ldap_get_optionW", ld, LDAP_OPT_HOST_NAME.to_u64(), host_out_ptr, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
         let got_host_va = port_guest_mem.GuestMemSys.rd_u64(host_out_ptr)
         assert got_host_va != 0u64
         assert (try win32_rt_base.read_wstr_u16(got_host_va, 128u64)).ok() == .Some("dir.example.invalid")
-        assert st.live_alloc_count() == 1u64
+        assert st.live_alloc_count() == 0u64
         let _ = dispatch_by_name(mut st, "ldap_memfreeW", got_host_va, 0u64, 0u64, 0u64, 0u64)
         assert st.live_alloc_count() == 0u64
 
@@ -259,11 +259,13 @@ test "wldap32 page control roundtrip sslinit utf8 helpers and dispatch_va" {
         assert dispatch_by_name(mut st, "cldap_openA", host_va, 389u64, 0u64, 0u64, 0u64) == .Some(0u64)
         assert st.last_error_code() == LDAP_SERVER_DOWN
 
-        // ldap_start_tls_sW fails honestly with LDAP_NOT_SUPPORTED
+        // ldap_start_tls_sW on an already-SSL session returns LDAP_UNWILLING_TO_PERFORM
+        // and leaves output slots untouched.
         let srv_rc = scratch + 300u64
         let srv_msg = scratch + 308u64
-        assert dispatch_by_name(mut st, "ldap_start_tls_sW", ld, srv_rc, srv_msg, 0u64, 0u64) == .Some(LDAP_NOT_SUPPORTED.to_u64())
-        assert port_guest_mem.GuestMemSys.rd_u64(srv_msg) == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(srv_msg, 0xABCDu64)
+        assert dispatch_by_name(mut st, "ldap_start_tls_sW", ld, srv_rc, srv_msg, 0u64, 0u64) == .Some(LDAP_UNWILLING_TO_PERFORM.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u64(srv_msg) == 0xABCDu64
 
         // LdapUTF8ToUnicode / LdapUnicodeToUTF8 round-trip
         let u8_src = scratch + 400u64

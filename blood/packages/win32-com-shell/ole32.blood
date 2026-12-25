@@ -70,6 +70,7 @@ pub const VT_LPWSTR: u16 = 31
 pub const VT_FILETIME: u16 = 64
 pub const VT_BLOB: u16 = 65
 pub const VT_CLSID: u16 = 72
+pub const VT_VECTOR: u16 = 0x1000
 
 /// COM concurrency/apartment model assigned to an initialized thread.
 @derive(Copy, Eq, Show)
@@ -741,6 +742,14 @@ pub fn prop_variant_clear(
     mut state: ComShellState,
     pvar: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    prop_variant_clear_depth(mut state, pvar, 0u32)
+}
+
+priv fn prop_variant_clear_depth(
+    mut state: ComShellState,
+    pvar: u64,
+    depth: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pvar == 0 || !is_valid_guest_span(pvar, PROPVARIANT_SIZE) {
         return E_INVALIDARG
     }
@@ -750,6 +759,64 @@ pub fn prop_variant_clear(
     if (vt & VT_BYREF) != 0 {
         let _ = guest_zero(pvar, PROPVARIANT_SIZE)
         return S_OK
+    }
+    if (vt & VT_VECTOR) != 0 {
+        let elem_vt = vt & (VT_VECTOR ^ 0xFFFFu16)
+        let count = (guest_rd_u32(pvar + VARIANT_OFF_DATA) ?? 0u32).to_u64()
+        let elems_va = guest_rd_u64(pvar + 16) ?? 0u64
+        if count > 16_777_216u64 || (count > 0 && elems_va == 0) {
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return STG_E_INVALIDPARAMETER
+        }
+        if elem_vt == VT_LPSTR || elem_vt == VT_LPWSTR {
+            for i in 0u64..count {
+                if checked_add64(elems_va, i * 8) is .Some(slot) {
+                    co_task_mem_free(mut state, guest_rd_u64(slot) ?? 0u64)
+                }
+            }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_BSTR {
+            for i in 0u64..count {
+                if checked_add64(elems_va, i * 8) is .Some(slot) {
+                    sys_free_string(mut state, guest_rd_u64(slot) ?? 0u64)
+                }
+            }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_VARIANT {
+            if depth < 16u32 {
+                for i in 0u64..count {
+                    if checked_add64(elems_va, i * PROPVARIANT_SIZE) is .Some(slot) {
+                        let _ = prop_variant_clear_depth(mut state, slot, depth + 1u32)
+                    }
+                }
+            }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_BLOB {
+            for i in 0u64..count {
+                if checked_add64(elems_va, i * 16 + 8) is .Some(slot) {
+                    co_task_mem_free(mut state, guest_rd_u64(slot) ?? 0u64)
+                }
+            }
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        if elem_vt == VT_CLSID || is_scalar_propvar_vt(elem_vt) {
+            co_task_mem_free(mut state, elems_va)
+            let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+            return S_OK
+        }
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return STG_E_INVALIDPARAMETER
     }
     if is_scalar_propvar_vt(vt) {
         let _ = guest_zero(pvar, PROPVARIANT_SIZE)

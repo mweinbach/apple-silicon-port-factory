@@ -1,0 +1,699 @@
+/// Clean-room MIT/Apache-2.0 local WinLDAP operation validation: paged search
+/// cursors, RFC 4515 filter checking, search/compare/update parameter checks,
+/// DN/UFN formatting, bind/SASL/TLS/extended-op validation, and result helpers.
+/// Never fabricates a live network connection, bind, or directory result.
+namespace win32_wldap32
+
+priv const MAX_FILTER_DEPTH: u32 = 64
+
+priv fn session_protocol_version(st: WldapState, ld: u64) -> u32 {
+    if resolve_live_raw(st, ld) is .Some(raw) {
+        if st.handles.get(raw) is .Some(s) {
+            return s.u32_opts.get_cloned(LDAP_OPT_PROTOCOL_VERSION) ?? LDAP_VERSION3
+        }
+    }
+    LDAP_VERSION3
+}
+
+priv fn session_ssl_flag(st: WldapState, ld: u64) -> bool {
+    if resolve_live_raw(st, ld) is .Some(raw) {
+        if st.handles.get(raw) is .Some(s) {
+            return s.ssl
+        }
+    }
+    false
+}
+
+priv fn has_critical_control(ctls_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ctls_va == 0u64 { return false }
+    for i in 0u64..MAX_ARRAY_ELEMS {
+        let .Some(off) = checked_mul64(i, 8u64) else { break }
+        let .Some(slot_va) = checked_add64(ctls_va, off) else { break }
+        let .Some(ctl_va) = guest_rd_u64(slot_va) else { break }
+        if ctl_va == 0u64 { break }
+        if guest_rd_u8(ctl_va + LDAP_CONTROL_OFF_CRITICAL) is .Some(crit) {
+            if crit != 0u8 { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Paged search cursors (`ldap_search_init_page` / `ldap_get_next_page*`)
+// ---------------------------------------------------------------------------
+
+pub fn ldap_search_init_page(
+    mut st: WldapState,
+    ld: u64,
+    filter_va: u64,
+    timelimit: u32,
+    sizelimit: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || timelimit >= 0x8000_0000u32 || sizelimit >= 0x8000_0000u32 {
+        let _ = set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        return 0u64
+    }
+    if filter_va != 0u64 {
+        let .Some(f) = read_guest_zstr(filter_va, wide) else {
+            let _ = set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+            return 0u64
+        }
+        if !f.is_empty() && !is_valid_ldap_filter(f) {
+            let _ = set_session_error_mem(mut st, ld, LDAP_FILTER_ERROR)
+            return 0u64
+        }
+    }
+    let cursor = heap_alloc_bytes(mut st, 16u64, false)
+    if cursor == 0u64 {
+        let _ = set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+        return 0u64
+    }
+    st.paged_searches.insert(cursor, ld)
+    let _ = set_session_error_mem(mut st, ld, LDAP_SUCCESS)
+    cursor
+}
+
+priv fn owns_paged_search(st: WldapState, ld: u64, handle: u64) -> bool {
+    if handle == 0u64 || resolve_live_raw(st, ld).is_none() { return false }
+    st.paged_searches.get_cloned(handle) == .Some(ld)
+}
+
+pub fn ldap_get_next_page(
+    mut st: WldapState,
+    ld: u64,
+    handle: u64,
+    page_size: u32,
+    _count_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !owns_paged_search(st, ld, handle) || page_size >= 0x8000_0000u32 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+}
+
+pub fn ldap_get_next_page_s(
+    mut st: WldapState,
+    ld: u64,
+    handle: u64,
+    page_size: u32,
+    _count_out_va: u64,
+    res_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !owns_paged_search(st, ld, handle) || page_size >= 0x8000_0000u32 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if res_out_va != 0u64 {
+        let _ = guest_wr_u64(res_out_va, 0u64)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+}
+
+pub fn ldap_get_paged_count(
+    mut st: WldapState,
+    ld: u64,
+    handle: u64,
+    count_out_va: u64,
+    res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !owns_paged_search(st, ld, handle) || res_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if count_out_va != 0u64 {
+        let _ = guest_wr_u32(count_out_va, 0u32)
+    }
+    set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+}
+
+pub fn ldap_search_abandon_page(
+    mut st: WldapState,
+    ld: u64,
+    handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !owns_paged_search(st, ld, handle) {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let _ = st.paged_searches.remove(handle)
+    heap_free_raw(mut st, handle)
+    set_session_error_mem(mut st, ld, LDAP_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4515 LDAP filter validation
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn is_valid_attr_bytes(s: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    if !is_ascii_alpha(s[lo]) && !is_ascii_digit(s[lo]) { return false }
+    for i in lo..hi {
+        let b = s[i]
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 0x2Du8 && b != 0x2Eu8 && b != 0x3Bu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_attr_name(name: str) -> bool {
+    let raw = std.bytes.of_str(name)
+    is_valid_attr_bytes(raw.view_of(), 0u64, raw.len())
+}
+
+priv fn is_valid_filter_val(s: [u8], lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        let b = s[i]
+        if b == 0u8 || b == 0x28u8 || b == 0x29u8 { return false }
+        if b == 0x5Cu8 { // '\\'
+            if i + 2u64 >= hi || !is_ascii_hex(s[i + 1u64]) || !is_ascii_hex(s[i + 2u64]) {
+                return false
+            }
+            i += 3u64
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn is_valid_extensible_lhs(s: [u8], lo: u64, hi: u64) -> bool {
+    // [attr][:dn][:oid] — at least one of `attr` or `oid` must be present.
+    let first_colon = lo
+    while first_colon < hi && s[first_colon] != 0x3Au8 {
+        first_colon += 1u64
+    }
+    let has_attr = first_colon > lo
+    if has_attr && !is_valid_attr_bytes(s, lo, first_colon) {
+        return false
+    }
+    let cur = first_colon
+    let has_oid = false
+    if cur < hi && s[cur] == 0x3Au8 {
+        let seg_start = cur + 1u64
+        let seg_end = seg_start
+        while seg_end < hi && s[seg_end] != 0x3Au8 { seg_end += 1u64 }
+        let is_dn = (seg_end - seg_start == 2u64)
+            && (s[seg_start] == 0x64u8 || s[seg_start] == 0x44u8)
+            && (s[seg_start + 1u64] == 0x6Eu8 || s[seg_start + 1u64] == 0x4Eu8)
+        if is_dn {
+            cur = seg_end
+            if cur < hi && s[cur] == 0x3Au8 {
+                let oid_start = cur + 1u64
+                if oid_start >= hi || !is_valid_attr_bytes(s, oid_start, hi) { return false }
+                has_oid = true
+            }
+        } else {
+            if seg_end != hi || seg_start >= hi || !is_valid_attr_bytes(s, seg_start, hi) {
+                return false
+            }
+            has_oid = true
+        }
+    }
+    has_attr || has_oid
+}
+
+priv fn parse_filter_item(s: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let eq = lo
+    while eq < hi && s[eq] != 0x3Du8 { eq += 1u64 }
+    if eq >= hi || eq == lo { return false }
+    let prev = s[eq - 1u8.to_u64()]
+    if prev == 0x3Au8 { // ':='
+        return is_valid_extensible_lhs(s, lo, eq - 1u64) && is_valid_filter_val(s, eq + 1u64, hi)
+    }
+    let lhs_end = if prev == 0x7Eu8 || prev == 0x3Eu8 || prev == 0x3Cu8 {
+        eq - 1u64
+    } else {
+        eq
+    }
+    is_valid_attr_bytes(s, lo, lhs_end) && is_valid_filter_val(s, eq + 1u64, hi)
+}
+
+priv fn parse_filter_at(s: [u8], pos: u64, depth: u32) -> Option<u64> {
+    if depth > MAX_FILTER_DEPTH || pos >= s.len() || s[pos] != 0x28u8 {
+        return .None
+    }
+    let cur = pos + 1u64
+    if cur >= s.len() { return .None }
+    let head = s[cur]
+    if head == 0x26u8 || head == 0x7Cu8 { // '&' or '|'
+        cur += 1u64
+        let count: u64 = 0u64
+        while cur < s.len() && s[cur] == 0x28u8 {
+            let .Some(nxt) = parse_filter_at(s, cur, depth + 1u32) else { return .None }
+            cur = nxt
+            count += 1u64
+        }
+        if count == 0u64 || cur >= s.len() || s[cur] != 0x29u8 { return .None }
+        return .Some(cur + 1u64)
+    }
+    if head == 0x21u8 { // '!'
+        let .Some(nxt) = parse_filter_at(s, cur + 1u64, depth + 1u32) else { return .None }
+        if nxt >= s.len() || s[nxt] != 0x29u8 { return .None }
+        return .Some(nxt + 1u64)
+    }
+    let end = cur
+    while end < s.len() && s[end] != 0x29u8 { end += 1u64 }
+    if end >= s.len() || !parse_filter_item(s, cur, end) { return .None }
+    .Some(end + 1u64)
+}
+
+priv fn is_valid_ldap_filter(filter: str) -> bool {
+    let raw = std.bytes.of_str(filter)
+    let s = raw.view_of()
+    if s.is_empty() { return true }
+    if s[0u64] != 0x28u8 {
+        return parse_filter_item(s, 0u64, s.len())
+    }
+    parse_filter_at(s, 0u64, 0u32) == .Some(s.len())
+}
+
+pub fn ldap_check_filter(
+    mut st: WldapState,
+    ld: u64,
+    filter_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if filter_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_SUCCESS)
+    }
+    let .Some(f) = read_guest_zstr(filter_va, wide) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let rc = if is_valid_ldap_filter(f) { LDAP_SUCCESS } else { LDAP_FILTER_ERROR }
+    set_session_error_mem(mut st, ld, rc)
+}
+
+priv fn check_filter_arg(filter_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if filter_va == 0u64 { return LDAP_SUCCESS }
+    let .Some(f) = read_guest_zstr(filter_va, wide) else { return LDAP_PARAM_ERROR }
+    if is_valid_ldap_filter(f) { LDAP_SUCCESS } else { LDAP_FILTER_ERROR }
+}
+
+priv fn ldap_search_op(
+    mut st: WldapState,
+    ld: u64,
+    filter_va: u64,
+    client_ctls_va: u64,
+    check_limits: bool,
+    timelimit: u32,
+    sizelimit: u32,
+    res_out_va: u64,
+    wide: bool,
+    is_sync: bool,
+    is_ext: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if is_sync && res_out_va != 0u64 {
+        let _ = guest_wr_u64(res_out_va, 0u64)
+    }
+    let code: u32 = if resolve_live_raw(st, ld).is_none() {
+        LDAP_PARAM_ERROR
+    } else if check_limits && (timelimit >= 0x8000_0000u32 || sizelimit >= 0x8000_0000u32) {
+        LDAP_PARAM_ERROR
+    } else {
+        let fc = check_filter_arg(filter_va, wide)
+        if fc != LDAP_SUCCESS {
+            fc
+        } else if has_critical_control(client_ctls_va) {
+            LDAP_NOT_SUPPORTED
+        } else {
+            LDAP_SERVER_DOWN
+        }
+    }
+    let _ = set_session_error_mem(mut st, ld, code)
+    if !is_sync && !is_ext { LDAP_MSG_ERROR } else { code }
+}
+
+// ---------------------------------------------------------------------------
+// Compare, result, and DN/UFN helpers
+// ---------------------------------------------------------------------------
+
+priv fn ldap_compare_op(
+    mut st: WldapState,
+    ld: u64,
+    attr_va: u64,
+    bvalue_va: u64,
+    is_sync: bool,
+    is_ext: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let code: u32 = if resolve_live_raw(st, ld).is_none() {
+        LDAP_PARAM_ERROR
+    } else if bvalue_va != 0u64 && read_berval_bytes(bvalue_va).is_none() {
+        LDAP_PARAM_ERROR
+    } else if attr_va == 0u64 {
+        if is_ext { LDAP_NO_MEMORY } else { LDAP_UNDEFINED_TYPE }
+    } else {
+        LDAP_SERVER_DOWN
+    }
+    let _ = set_session_error_mem(mut st, ld, code)
+    if !is_sync && !is_ext { LDAP_MSG_ERROR } else { code }
+}
+
+pub fn ldap_parse_result_op(
+    mut st: WldapState,
+    ld: u64,
+    res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if res_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_NO_RESULTS_RETURNED)
+    }
+    set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+}
+
+pub fn ldap_result2error_op(
+    mut st: WldapState,
+    ld: u64,
+    res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() {
+        let _ = set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        return LDAP_MSG_ERROR
+    }
+    if res_va == 0u64 {
+        let _ = set_session_error_mem(mut st, ld, LDAP_NO_RESULTS_RETURNED)
+        return LDAP_MSG_ERROR
+    }
+    let _ = set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    LDAP_MSG_ERROR
+}
+
+pub fn ldap_ufn2dn_op(
+    mut st: WldapState,
+    ufn_va: u64,
+    out_dn_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || out_dn_va == 0u64 {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let .Some(text) = read_guest_zstr(ufn_va, wide) else {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let ptr = heap_alloc_str(mut st, text, wide, true)
+    if ptr == 0u64 {
+        st.last_error = LDAP_NO_MEMORY
+        return LDAP_NO_MEMORY
+    }
+    if !guest_wr_u64(out_dn_va, ptr) {
+        let _ = heap_free_tracked(mut st, ptr)
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    st.last_error = LDAP_SUCCESS
+    LDAP_SUCCESS
+}
+
+priv fn is_dc_prefix(part: str) -> bool {
+    if part.len() < 3u64 { return false }
+    let b0 = part.byte(0u64)
+    let b1 = part.byte(1u64)
+    let b2 = part.byte(2u64)
+    (b0 == 0x64u8 || b0 == 0x44u8) && (b1 == 0x63u8 || b1 == 0x43u8) && b2 == 0x3Du8
+}
+
+pub fn ldap_dn2ufn_op(
+    mut st: WldapState,
+    dn_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || dn_va == 0u64 {
+        st.last_error = LDAP_PARAM_ERROR
+        return 0u64
+    }
+    let .Some(dn) = read_guest_zstr(dn_va, wide) else {
+        st.last_error = LDAP_PARAM_ERROR
+        return 0u64
+    }
+    let parts = dn.split(",")
+    let out = std.bytes.Bytes.new()
+    let prev_was_dc = false
+    let first = true
+    for raw_part in parts {
+        let part = raw_part.trim()
+        if part.is_empty() { continue }
+        let is_dc = is_dc_prefix(part)
+        let val: str = if is_dc {
+            part[3u64..part.len()].trim()
+        } else {
+            let eq = (try part.find("=")).ok()
+            match eq {
+                .Some(idx) => part[idx + 1u64..part.len()].trim()
+                .None => part
+            }
+        }
+        if !first {
+            if is_dc && prev_was_dc {
+                out.push_str(".")
+            } else {
+                out.push_str(", ")
+            }
+        }
+        out.push_str(val)
+        prev_was_dc = is_dc
+        first = false
+    }
+    let formatted = std.text.from_utf8_lossy(out.view_of())
+    let ptr = heap_alloc_str(mut st, formatted, wide, true)
+    st.last_error = if ptr != 0u64 { LDAP_SUCCESS } else { LDAP_NO_MEMORY }
+    ptr
+}
+
+// ---------------------------------------------------------------------------
+// Bind, SASL, StartTLS, and extended operations
+// ---------------------------------------------------------------------------
+
+pub fn ldap_bind_op(
+    mut st: WldapState,
+    ld: u64,
+    method: u32,
+    is_sync: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() {
+        let _ = set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+        return if is_sync { LDAP_PARAM_ERROR } else { LDAP_MSG_ERROR }
+    }
+    if method != LDAP_AUTH_SIMPLE && method != LDAP_AUTH_SASL {
+        if is_sync {
+            return set_session_error_mem(mut st, ld, LDAP_AUTH_METHOD_NOT_SUPPORTED)
+        }
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let _ = set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+    if is_sync { LDAP_SERVER_DOWN } else { LDAP_MSG_ERROR }
+}
+
+pub fn ldap_sasl_bind_op(
+    mut st: WldapState,
+    ld: u64,
+    dn_va: u64,
+    mech_va: u64,
+    cred_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none()
+        || dn_va == 0u64 || mech_va == 0u64 || cred_va == 0u64 || out_va == 0u64
+    {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if session_protocol_version(st, ld) < LDAP_VERSION3 {
+        return set_session_error_mem(mut st, ld, LDAP_NOT_SUPPORTED)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+}
+
+priv fn is_valid_oid(oid: str) -> bool {
+    if oid.is_empty() { return false }
+    if !is_ascii_digit(oid.byte(0u64)) || !is_ascii_digit(oid.byte(oid.len() - 1u64)) {
+        return false
+    }
+    let prev_dot = false
+    for i in 0u64..oid.len() {
+        let b = oid.byte(i)
+        if b == 0x2Eu8 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if is_ascii_digit(b) {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ldap_extended_op(
+    mut st: WldapState,
+    ld: u64,
+    oid_va: u64,
+    retoid_va: u64,
+    retdata_va: u64,
+    wide: bool,
+    is_sync: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || oid_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    let .Some(oid) = read_guest_zstr(oid_va, wide) else {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if !is_valid_oid(oid) {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if is_sync && spans_overlap(retoid_va, 8u64, retdata_va, 8u64) {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if oid == LDAP_START_TLS_OID || session_protocol_version(st, ld) < LDAP_VERSION3 {
+        return set_session_error_mem(mut st, ld, LDAP_NOT_SUPPORTED)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+}
+
+pub fn ldap_start_tls_op(
+    mut st: WldapState,
+    ld: u64,
+    server_rc_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || spans_overlap(server_rc_va, 4u64, result_va, 8u64) {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if session_ssl_flag(st, ld) {
+        return set_session_error_mem(mut st, ld, LDAP_UNWILLING_TO_PERFORM)
+    }
+    set_session_error_mem(mut st, ld, LDAP_NOT_SUPPORTED)
+}
+
+// ---------------------------------------------------------------------------
+// Directory update validation (`add`, `modify`, `delete`, `modrdn`, `rename`)
+// ---------------------------------------------------------------------------
+
+priv fn validate_mods(mods_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if mods_va == 0u64 { return LDAP_PARAM_ERROR }
+    for i in 0u64..MAX_ARRAY_ELEMS {
+        let .Some(off) = checked_mul64(i, 8u64) else { return LDAP_PARAM_ERROR }
+        let .Some(slot_va) = checked_add64(mods_va, off) else { return LDAP_PARAM_ERROR }
+        let .Some(mod_va) = guest_rd_u64(slot_va) else { return LDAP_PARAM_ERROR }
+        if mod_va == 0u64 { break }
+        let .Some(mod_op) = guest_rd_u32(mod_va) else { return LDAP_PARAM_ERROR }
+        let .Some(type_va) = guest_rd_u64(mod_va + 8u64) else { return LDAP_PARAM_ERROR }
+        let .Some(vals_va) = guest_rd_u64(mod_va + 16u64) else { return LDAP_PARAM_ERROR }
+        if type_va == 0u64 { return LDAP_UNDEFINED_TYPE }
+        let .Some(attr) = read_guest_zstr(type_va, wide) else { return LDAP_UNDEFINED_TYPE }
+        if !is_valid_attr_name(attr) { return LDAP_UNDEFINED_TYPE }
+        let base_op = mod_op & 0x7Fu32
+        let is_bval = (mod_op & LDAP_MOD_BVALUES) != 0u32
+        if base_op == LDAP_MOD_REPLACE && vals_va == 0u64 {
+            return LDAP_PARAM_ERROR
+        }
+        if vals_va != 0u64 {
+            let vcount: u64 = 0u64
+            for j in 0u64..MAX_ARRAY_ELEMS {
+                let .Some(voff) = checked_mul64(j, 8u64) else { return LDAP_PARAM_ERROR }
+                let .Some(vslot) = checked_add64(vals_va, voff) else { return LDAP_PARAM_ERROR }
+                let .Some(item_va) = guest_rd_u64(vslot) else { return LDAP_PARAM_ERROR }
+                if item_va == 0u64 { break }
+                if is_bval && read_berval_bytes(item_va).is_none() {
+                    return LDAP_PARAM_ERROR
+                }
+                vcount += 1u64
+            }
+            if base_op == LDAP_MOD_REPLACE && vcount == 0u64 {
+                return LDAP_PARAM_ERROR
+            }
+        }
+    }
+    LDAP_SUCCESS
+}
+
+priv fn ldap_mods_op(
+    mut st: WldapState,
+    ld: u64,
+    mods_va: u64,
+    client_ctls_va: u64,
+    wide: bool,
+    is_sync: bool,
+    is_ext: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let code: u32 = if resolve_live_raw(st, ld).is_none() {
+        LDAP_PARAM_ERROR
+    } else {
+        let mc = validate_mods(mods_va, wide)
+        if mc != LDAP_SUCCESS {
+            mc
+        } else if has_critical_control(client_ctls_va) {
+            LDAP_NOT_SUPPORTED
+        } else {
+            LDAP_SERVER_DOWN
+        }
+    }
+    let _ = set_session_error_mem(mut st, ld, code)
+    if !is_sync && !is_ext { LDAP_MSG_ERROR } else { code }
+}
+
+priv fn ldap_delete_op(
+    mut st: WldapState,
+    ld: u64,
+    client_ctls_va: u64,
+    is_sync: bool,
+    is_ext: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let code: u32 = if resolve_live_raw(st, ld).is_none() {
+        LDAP_PARAM_ERROR
+    } else if has_critical_control(client_ctls_va) {
+        LDAP_NOT_SUPPORTED
+    } else {
+        LDAP_SERVER_DOWN
+    }
+    let _ = set_session_error_mem(mut st, ld, code)
+    if !is_sync && !is_ext { LDAP_MSG_ERROR } else { code }
+}
+
+pub fn ldap_modrdn_op(
+    mut st: WldapState,
+    ld: u64,
+    newrdn_va: u64,
+    is_sync: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let code: u32 = if resolve_live_raw(st, ld).is_none() || newrdn_va == 0u64 {
+        LDAP_PARAM_ERROR
+    } else {
+        LDAP_SERVER_DOWN
+    }
+    let _ = set_session_error_mem(mut st, ld, code)
+    if !is_sync { LDAP_MSG_ERROR } else { code }
+}
+
+pub fn ldap_rename_ext_op(
+    mut st: WldapState,
+    ld: u64,
+    newrdn_va: u64,
+    client_ctls_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if resolve_live_raw(st, ld).is_none() || newrdn_va == 0u64 {
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if has_critical_control(client_ctls_va) || session_protocol_version(st, ld) < LDAP_VERSION3 {
+        return set_session_error_mem(mut st, ld, LDAP_NOT_SUPPORTED)
+    }
+    set_session_error_mem(mut st, ld, LDAP_SERVER_DOWN)
+}

@@ -1,0 +1,758 @@
+/// Clean-room MIT/Apache-2.0 `CreateStreamOnHGlobal`, `GetHGlobalFromStream`,
+/// and 14-slot `IStream` / `ISequentialStream` COM vtable implementation.
+///
+/// All COM objects and the shared 14-entry vtable live on `PROT_RW` guest
+/// memory allocated from `ComShellState.heap` (never on executable pages).
+/// Vtable method entries are synthetic dispatch tokens inside `win32_com_shell`'s
+/// `0xFFFF_5707_....` band at `ISTREAM_VTHUNK_BASE` (`+0x1000`), keeping the
+/// existing `0..COM_SHELL_UNIQUE_EXPORT_COUNT` EAT range untouched.
+namespace win32_com_shell
+
+/// Base synthetic Win64 VA for the 14 `IStream` COM vtable method thunks
+/// (inside `port-runner`'s `BAND_COM_SHELL_BASE = 0xFFFF_5707_0000_0000`).
+pub const ISTREAM_VTHUNK_BASE: u64 = 0xFFFF_5707_0000_1000
+/// Byte stride between adjacent `IStream` vtable thunks.
+pub const ISTREAM_VTHUNK_STRIDE: u64 = 16
+/// Number of vtable slots in `IStream` (`IUnknown` 3 + `ISequentialStream` 2 + `IStream` 9).
+pub const ISTREAM_VTHUNK_COUNT: u32 = 14
+/// Exclusive upper bound of the `IStream` synthetic vtable thunk range.
+pub const ISTREAM_VTHUNK_END: u64 =
+    ISTREAM_VTHUNK_BASE + (ISTREAM_VTHUNK_COUNT.to_u64() * ISTREAM_VTHUNK_STRIDE)
+/// First internal dispatch ID mapped to `IStream` vtable slot 0 (`QueryInterface`).
+/// Disjoint from `0..COM_SHELL_UNIQUE_EXPORT_COUNT` (`154`).
+pub const ISTREAM_VTHUNK_ID_BASE: u32 = 256
+
+/// Canonical `IID_ISequentialStream` (`{0C733A30-2A1C-11CE-ADE5-00AA0044773D}`).
+pub const IID_ISEQUENTIAL_STREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0C73_3A30u32
+    data2: 0x2A1Cu16
+    data3: 0x11CEu16
+    data4: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D]
+}
+
+/// Canonical `IID_IStream` (`{0000000C-0000-0000-C000-000000000046}`).
+pub const IID_ISTREAM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_000Cu32
+    data2: 0u16
+    data3: 0u16
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// Structured-storage `HRESULT` codes (`winerror.h`).
+pub const STG_E_INVALIDFUNCTION: i32 = -0x7FFC_FFFF // 0x8003_0001
+pub const STG_E_INVALIDPOINTER: i32 = -0x7FFC_FFF7  // 0x8003_0009
+pub const STG_E_SEEKERROR: i32 = -0x7FFC_FFE7       // 0x8003_0019
+pub const STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90      // 0x8003_0070
+pub const STG_E_INVALIDFLAG: i32 = -0x7FFC_FF01     // 0x8003_00FF
+
+/// `STREAM_SEEK` origin values (`objidlbase.h`).
+pub const STREAM_SEEK_SET: u32 = 0
+pub const STREAM_SEEK_CUR: u32 = 1
+pub const STREAM_SEEK_END: u32 = 2
+
+/// `STGTY_STREAM` (`2`) and `STGM_READWRITE` (`2`) (`objidlbase.h`).
+pub const STGTY_STREAM: u32 = 2
+pub const STGM_READWRITE: u32 = 2
+
+/// `STATFLAG_*` values (`wtypes.h`).
+pub const STATFLAG_DEFAULT: u32 = 0
+pub const STATFLAG_NONAME: u32 = 1
+pub const STATFLAG_NOOPEN: u32 = 2
+
+/// Win64 `STATSTG` byte size (`80` bytes).
+pub const STATSTG_SIZE: u64 = 80
+/// Win32 `GlobalAlloc` / `GlobalReAlloc` flags.
+pub const GMEM_MOVEABLE: u32 = 0x0002
+pub const GMEM_ZEROINIT: u32 = 0x0040
+
+priv const ISTREAM_OBJ_SIZE: u64 = 16
+priv const ISTREAM_VTBL_BYTES: u64 = 14 * 8
+priv const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024
+priv const STREAM_COPY_CHUNK: u64 = 4096
+
+/// Decoupled Win32 `Global*` memory bridge allowing `CreateStreamOnHGlobal`
+/// and `GetHGlobalFromStream` to interoperate transparently with `kernel32`'s
+/// `GlobalAlloc` / `GlobalReAlloc` / `GlobalLock` / `GlobalUnlock` / `GlobalSize`
+/// / `GlobalFree` handles in `port-runner` and tests.
+///
+/// The default `GlobalMemHook.HeapOnly` layer returns `.None` / `false`, causing
+/// `hGlobal == 0` streams to back directly onto `ComShellState.heap` (`PROT_RW`).
+pub service GlobalMemHook default GlobalMemHook.HeapOnly {
+    fn global_alloc(flags: u32, bytes: u64) -> Option<u64>
+    fn global_realloc(hmem: u64, bytes: u64, flags: u32) -> Option<u64>
+    fn global_lock(hmem: u64) -> Option<u64>
+    fn global_unlock(hmem: u64) -> bool
+    fn global_size(hmem: u64) -> Option<u64>
+    fn global_free(hmem: u64) -> bool
+}
+
+/// Fallback layer with no external `kernel32` `Global*` allocator wired.
+pub layer GlobalMemHook.HeapOnly: GlobalMemHook {
+    fn global_alloc(_flags: u32, _bytes: u64) -> Option<u64> { .None }
+    fn global_realloc(_hmem: u64, _bytes: u64, _flags: u32) -> Option<u64> { .None }
+    fn global_lock(_hmem: u64) -> Option<u64> { .None }
+    fn global_unlock(_hmem: u64) -> bool { false }
+    fn global_size(_hmem: u64) -> Option<u64> { .None }
+    fn global_free(_hmem: u64) -> bool { false }
+}
+
+/// Shared backing buffer shared by an `IStream` and all clones created via `Clone`.
+@derive(Copy, Eq, Show)
+priv struct StreamBacking {
+    hglobal: u64
+    from_hook: bool
+    delete_on_release: bool
+    size: u64
+    cap: u64
+    owners: u64
+}
+
+/// Per-interface `IStream` instance (independent seek cursor and refcount).
+@derive(Copy, Eq, Show)
+priv struct StreamObject {
+    backing_id: u64
+    refcount: u32
+    pos: u64
+}
+
+/// Return `true` iff `va` is one of the 14 aligned `IStream` vtable thunk VAs.
+pub fn is_istream_vthunk_va(va: u64) -> bool {
+    istream_vthunk_slot_from_va(va).is_some()
+}
+
+/// Decode an `IStream` vtable thunk VA into its 0-based slot index (`0..14`).
+pub fn istream_vthunk_slot_from_va(va: u64) -> Option<u32> {
+    if va < ISTREAM_VTHUNK_BASE || va >= ISTREAM_VTHUNK_END {
+        return .None
+    }
+    let off = va - ISTREAM_VTHUNK_BASE
+    if (off % ISTREAM_VTHUNK_STRIDE) != 0 {
+        return .None
+    }
+    .Some((off / ISTREAM_VTHUNK_STRIDE).to_u32())
+}
+
+/// Return the synthetic VA for `IStream` vtable slot `slot` (`0..14`).
+pub fn istream_vthunk_va(slot: u32) -> Option<u64> {
+    if slot >= ISTREAM_VTHUNK_COUNT {
+        return .None
+    }
+    .Some(ISTREAM_VTHUNK_BASE + slot.to_u64() * ISTREAM_VTHUNK_STRIDE)
+}
+
+/// Return the number of currently live `IStream` COM objects owned by `state`.
+pub fn ComShellState.live_istream_count(state: ComShellState) -> u64 {
+    state.streams.len()
+}
+
+priv fn ensure_istream_vtbl(
+    mut state: ComShellState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if state.istream_vtbl_va != 0 {
+        return .Some(state.istream_vtbl_va)
+    }
+    let vtbl = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, ISTREAM_VTBL_BYTES)).ok() ?? 0
+    if vtbl == 0 {
+        return .None
+    }
+    for i in 0u32..ISTREAM_VTHUNK_COUNT {
+        let thunk = ISTREAM_VTHUNK_BASE + i.to_u64() * ISTREAM_VTHUNK_STRIDE
+        if !guest_wr_u64(vtbl + i.to_u64() * 8, thunk) {
+            let _ = (try state.heap.free(vtbl)).is_ok()
+            return .None
+        }
+    }
+    state.istream_vtbl_va = vtbl
+    .Some(vtbl)
+}
+
+priv fn lock_backing_ptr(b: StreamBacking) -> Option<u64> needs { GlobalMemHook } {
+    if b.hglobal == 0 {
+        return .None
+    }
+    if b.from_hook {
+        GlobalMemHook.global_lock(b.hglobal)
+    } else {
+        .Some(b.hglobal)
+    }
+}
+
+priv fn unlock_backing_ptr(b: StreamBacking) needs { GlobalMemHook } {
+    if b.from_hook && b.hglobal != 0 {
+        let _ = GlobalMemHook.global_unlock(b.hglobal)
+    }
+}
+
+priv fn resize_backing(
+    mut state: ComShellState,
+    backing_id: u64,
+    new_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    if new_size > MAX_STREAM_BYTES {
+        return STG_E_MEDIUMFULL
+    }
+    let .Some(b) = state.stream_backings.get_cloned(backing_id) else {
+        return E_FAIL
+    }
+    let old_size = b.size
+    if b.from_hook {
+        if new_size != old_size {
+            let flags = GMEM_MOVEABLE | (if new_size > old_size { GMEM_ZEROINIT } else { 0u32 })
+            let .Some(nh) = GlobalMemHook.global_realloc(b.hglobal, new_size, flags) else {
+                return STG_E_MEDIUMFULL
+            }
+            b.hglobal = nh
+            if new_size > old_size {
+                if GlobalMemHook.global_lock(nh) is .Some(base) {
+                    if checked_add64(base, old_size) is .Some(gap_va) {
+                        let _ = guest_zero(gap_va, new_size - old_size)
+                    }
+                    let _ = GlobalMemHook.global_unlock(nh)
+                }
+            }
+        }
+        b.size = new_size
+        state.stream_backings.insert(backing_id, b)
+        return S_OK
+    }
+    // `ComShellState.heap` backing (keep pointer non-null for `GetHGlobalFromStream`).
+    if new_size > b.cap {
+        let grow = if b.cap == 0 { 64u64 } else { b.cap }
+        let target_cap = new_size
+        if grow < MAX_STREAM_BYTES && grow * 2 > target_cap {
+            target_cap = std.num.min(grow * 2, MAX_STREAM_BYTES)
+        }
+        let nb = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, target_cap)).ok() ?? 0
+        if nb == 0 {
+            return STG_E_MEDIUMFULL
+        }
+        if old_size > 0 && b.hglobal != 0 {
+            let ok = copy_guest_spans(nb, b.hglobal, old_size)
+            if !ok {
+                let _ = (try state.heap.free(nb)).is_ok()
+                return STG_E_MEDIUMFULL
+            }
+        }
+        if b.hglobal != 0 {
+            let _ = (try state.heap.free(b.hglobal)).is_ok()
+        }
+        b.hglobal = nb
+        b.cap = target_cap
+    } else if new_size > old_size && b.hglobal != 0 {
+        if checked_add64(b.hglobal, old_size) is .Some(gap_va) {
+            let _ = guest_zero(gap_va, new_size - old_size)
+        }
+    }
+    b.size = new_size
+    state.stream_backings.insert(backing_id, b)
+    S_OK
+}
+
+priv fn copy_guest_spans(dst: u64, src: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    if len == 0 {
+        return true
+    }
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0
+    while done < len {
+        let step = std.num.min(len - done, STREAM_COPY_CHUNK)
+        let .Some(s_va) = checked_add64(src, done) else { return false }
+        let .Some(d_va) = checked_add64(dst, done) else { return false }
+        if !guest_read_bytes(s_va, mut chunk[0u64..step]) {
+            return false
+        }
+        if !guest_write_bytes(d_va, chunk[0u64..step]) {
+            return false
+        }
+        done += step
+    }
+    true
+}
+
+priv fn alloc_stream_object(
+    mut state: ComShellState,
+    backing_id: u64,
+    pos: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let .Some(vtbl) = ensure_istream_vtbl(mut state) else { return .None }
+    let obj_va = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, ISTREAM_OBJ_SIZE)).ok() ?? 0
+    if obj_va == 0 {
+        return .None
+    }
+    if !guest_wr_u64(obj_va, vtbl) || !guest_wr_u64(obj_va + 8, backing_id) {
+        let _ = (try state.heap.free(obj_va)).is_ok()
+        return .None
+    }
+    state.streams.insert(obj_va, StreamObject { backing_id, refcount: 1u32, pos })
+    .Some(obj_va)
+}
+
+/// `CreateStreamOnHGlobal(hGlobal, fDeleteOnRelease, ppstm)` using the active
+/// `GlobalMemHook` layer (falling back to `ComShellState.heap` when `hGlobal == 0`
+/// and no `GlobalMemHook` allocator is wired).
+pub fn create_stream_on_hglobal_with_global(
+    mut state: ComShellState,
+    h_global: u64,
+    f_delete_on_release: i32,
+    ppstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    if ppstm == 0 || !guest_wr_u64(ppstm, 0u64) {
+        return E_POINTER
+    }
+    if state.destroyed {
+        return E_OUTOFMEMORY
+    }
+    let del = f_delete_on_release != 0
+    let backing = StreamBacking {
+        hglobal: 0
+        from_hook: false
+        delete_on_release: del
+        size: 0
+        cap: 0
+        owners: 1
+    }
+    let allocated_here = false
+    if h_global == 0 {
+        if GlobalMemHook.global_alloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 0u64) is .Some(h) && h != 0 {
+            backing.hglobal = h
+            backing.from_hook = true
+            backing.size = 0
+            allocated_here = true
+        } else {
+            let init_cap: u64 = 16
+            let buf = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, init_cap)).ok() ?? 0
+            if buf == 0 {
+                return E_OUTOFMEMORY
+            }
+            backing.hglobal = buf
+            backing.from_hook = false
+            backing.size = 0
+            backing.cap = init_cap
+            allocated_here = true
+        }
+    } else if GlobalMemHook.global_size(h_global) is .Some(sz) {
+        if sz > MAX_STREAM_BYTES {
+            return E_OUTOFMEMORY
+        }
+        backing.hglobal = h_global
+        backing.from_hook = true
+        backing.size = sz
+    } else if state.stream_heap_sizes.get_cloned(h_global) is .Some(sz) {
+        backing.hglobal = h_global
+        backing.from_hook = false
+        backing.size = sz
+        backing.cap = sz
+    } else {
+        return E_INVALIDARG
+    }
+
+    let bid = state.next_stream_backing_id
+    state.next_stream_backing_id = bid + 1
+    let .Some(obj_va) = alloc_stream_object(mut state, bid, 0u64) else {
+        if allocated_here {
+            if backing.from_hook {
+                let _ = GlobalMemHook.global_free(backing.hglobal)
+            } else {
+                let _ = (try state.heap.free(backing.hglobal)).is_ok()
+            }
+        }
+        return E_OUTOFMEMORY
+    }
+    state.stream_backings.insert(bid, backing)
+    let _ = guest_wr_u64(ppstm, obj_va)
+    S_OK
+}
+
+/// Same as `create_stream_on_hglobal_with_global`, using `GlobalMemHook.HeapOnly`.
+pub fn create_stream_on_hglobal_with_io(
+    mut state: ComShellState,
+    h_global: u64,
+    f_delete_on_release: i32,
+    ppstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { GlobalMemHook.HeapOnly } {
+        create_stream_on_hglobal_with_global(mut state, h_global, f_delete_on_release, ppstm)
+    }
+}
+
+/// `GetHGlobalFromStream(pstm, phglobal)` for `IStream` objects created by `state`.
+pub fn get_hglobal_from_stream(
+    state: ComShellState,
+    pstm: u64,
+    phglobal: u64,
+) -> i32 needs { win32_rt_base.GuestIo } {
+    if phglobal == 0 {
+        return E_INVALIDARG
+    }
+    if !guest_wr_u64(phglobal, 0u64) {
+        return E_INVALIDARG
+    }
+    if state.destroyed || pstm == 0 {
+        return E_INVALIDARG
+    }
+    let .Some(obj) = state.streams.get_cloned(pstm) else {
+        return E_INVALIDARG
+    }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u64(phglobal, b.hglobal)
+    S_OK
+}
+
+priv fn istream_query_interface(
+    mut state: ComShellState,
+    this_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { win32_rt_base.GuestIo } {
+    if ppv == 0 || !guest_wr_u64(ppv, 0u64) {
+        return E_POINTER
+    }
+    let .Some(obj) = state.streams.get_cloned(this_va) else {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid) else {
+        return E_INVALIDARG
+    }
+    if iid == IID_IUNKNOWN || iid == IID_ISEQUENTIAL_STREAM || iid == IID_ISTREAM {
+        if obj.refcount < std.u32.MAX {
+            obj.refcount = obj.refcount + 1u32
+        }
+        state.streams.insert(this_va, obj)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn istream_add_ref(mut state: ComShellState, this_va: u64) -> u32 {
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX {
+        obj.refcount = obj.refcount + 1u32
+    }
+    state.streams.insert(this_va, obj)
+    obj.refcount
+}
+
+priv fn istream_release(
+    mut state: ComShellState,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GlobalMemHook } {
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount = obj.refcount - 1u32
+        state.streams.insert(this_va, obj)
+        return obj.refcount
+    }
+    let _ = state.streams.remove(this_va)
+    let _ = (try state.heap.free(this_va)).is_ok()
+    if state.stream_backings.get_cloned(obj.backing_id) is .Some(b) {
+        if b.owners > 1u64 {
+            let next_b = b
+            next_b.owners = next_b.owners - 1u64
+            state.stream_backings.insert(obj.backing_id, next_b)
+        } else {
+            let _ = state.stream_backings.remove(obj.backing_id)
+            if b.delete_on_release && b.hglobal != 0 {
+                if b.from_hook {
+                    let _ = GlobalMemHook.global_free(b.hglobal)
+                } else {
+                    let _ = state.stream_heap_sizes.remove(b.hglobal)
+                    let _ = (try state.heap.free(b.hglobal)).is_ok()
+                }
+            } else if !b.delete_on_release && !b.from_hook && b.hglobal != 0 {
+                // Retain logical size so a caller can reopen a heap-backed handle.
+                state.stream_heap_sizes.insert(b.hglobal, b.size)
+            }
+        }
+    }
+    0u32
+}
+
+priv fn istream_read(
+    mut state: ComShellState,
+    this_va: u64,
+    pv: u64,
+    cb: u32,
+    pcb_read: u64,
+) -> i32 needs { win32_rt_base.GuestIo, GlobalMemHook } {
+    if pcb_read != 0 {
+        let _ = guest_wr_u32(pcb_read, 0u32)
+    }
+    if pv == 0 && cb > 0u32 {
+        return STG_E_INVALIDPOINTER
+    }
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    let want = cb.to_u64()
+    if want == 0 {
+        return S_OK
+    }
+    let avail = if obj.pos >= b.size { 0u64 } else { b.size - obj.pos }
+    let to_read = std.num.min(want, avail)
+    if to_read > 0 {
+        let .Some(base) = lock_backing_ptr(b) else { return E_FAIL }
+        let src_ok = if checked_add64(base, obj.pos) is .Some(src_va) {
+            copy_guest_spans(pv, src_va, to_read)
+        } else {
+            false
+        }
+        unlock_backing_ptr(b)
+        if !src_ok {
+            return STG_E_INVALIDPOINTER
+        }
+        obj.pos = obj.pos + to_read
+        state.streams.insert(this_va, obj)
+    }
+    if pcb_read != 0 {
+        let _ = guest_wr_u32(pcb_read, to_read.to_u32())
+    }
+    if to_read == want { S_OK } else { S_FALSE }
+}
+
+priv fn istream_write(
+    mut state: ComShellState,
+    this_va: u64,
+    pv: u64,
+    cb: u32,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    if pcb_written != 0 {
+        let _ = guest_wr_u32(pcb_written, 0u32)
+    }
+    if pv == 0 && cb > 0u32 {
+        return STG_E_INVALIDPOINTER
+    }
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(b0) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    let want = cb.to_u64()
+    if want == 0 {
+        return S_OK
+    }
+    let .Some(end_pos) = checked_add64(obj.pos, want) else { return STG_E_MEDIUMFULL }
+    if end_pos > MAX_STREAM_BYTES {
+        return STG_E_MEDIUMFULL
+    }
+    if end_pos > b0.size {
+        let rhr = resize_backing(mut state, obj.backing_id, end_pos)
+        if rhr != S_OK {
+            return rhr
+        }
+    }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    let .Some(base) = lock_backing_ptr(b) else { return E_FAIL }
+    let dst_ok = if checked_add64(base, obj.pos) is .Some(dst_va) {
+        copy_guest_spans(dst_va, pv, want)
+    } else {
+        false
+    }
+    unlock_backing_ptr(b)
+    if !dst_ok {
+        return STG_E_INVALIDPOINTER
+    }
+    obj.pos = end_pos
+    state.streams.insert(this_va, obj)
+    if pcb_written != 0 {
+        let _ = guest_wr_u32(pcb_written, cb)
+    }
+    S_OK
+}
+
+priv fn istream_seek(
+    mut state: ComShellState,
+    this_va: u64,
+    dlib_move: i64,
+    origin: u32,
+    plib_new_pos: u64,
+) -> i32 needs { win32_rt_base.GuestIo } {
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    let base: u64 = match origin {
+        STREAM_SEEK_SET => 0u64
+        STREAM_SEEK_CUR => obj.pos
+        STREAM_SEEK_END => b.size
+        _ => return STG_E_INVALIDFUNCTION
+    }
+    let next_opt: Option<u64> = if dlib_move >= 0i64 {
+        checked_add64(base, dlib_move.cast_unsigned())
+    } else {
+        let mag = std.u64.wrapping_sub(0u64, dlib_move.cast_unsigned())
+        if mag > base { .None } else { .Some(base - mag) }
+    }
+    let .Some(next) = next_opt else { return STG_E_SEEKERROR }
+    obj.pos = next
+    state.streams.insert(this_va, obj)
+    if plib_new_pos != 0 {
+        if !guest_wr_u64(plib_new_pos, next) {
+            return STG_E_INVALIDPOINTER
+        }
+    }
+    S_OK
+}
+
+priv fn istream_set_size(
+    mut state: ComShellState,
+    this_va: u64,
+    new_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    resize_backing(mut state, obj.backing_id, new_size)
+}
+
+priv fn istream_copy_to(
+    mut state: ComShellState,
+    this_va: u64,
+    pstm_dest: u64,
+    cb: u64,
+    pcb_read: u64,
+    pcb_written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    if pcb_read != 0 { let _ = guest_wr_u64(pcb_read, 0u64) }
+    if pcb_written != 0 { let _ = guest_wr_u64(pcb_written, 0u64) }
+    if pstm_dest == 0 {
+        return STG_E_INVALIDPOINTER
+    }
+    let .Some(src_obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(src_b) = state.stream_backings.get_cloned(src_obj.backing_id) else { return E_FAIL }
+    let .Some(dst_obj) = state.streams.get_cloned(pstm_dest) else { return E_NOTIMPL }
+    let avail = if src_obj.pos >= src_b.size { 0u64 } else { src_b.size - src_obj.pos }
+    let to_copy = std.num.min(cb, avail)
+    if to_copy == 0 {
+        return S_OK
+    }
+    if to_copy > MAX_STREAM_BYTES {
+        return STG_E_MEDIUMFULL
+    }
+    // Snapshot source bytes first so self-copy and cloned-stream overlap are safe.
+    let buf = Vec.with_capacity(to_copy)
+    for _ in 0u64..to_copy { buf.push(0u8) }
+    let .Some(sbase) = lock_backing_ptr(src_b) else { return E_FAIL }
+    let rok = if checked_add64(sbase, src_obj.pos) is .Some(sva) {
+        guest_read_bytes(sva, mut buf.view_of_mut())
+    } else {
+        false
+    }
+    unlock_backing_ptr(src_b)
+    if !rok {
+        return STG_E_INVALIDPOINTER
+    }
+    let .Some(dst_end) = checked_add64(dst_obj.pos, to_copy) else { return STG_E_MEDIUMFULL }
+    let .Some(dst_b0) = state.stream_backings.get_cloned(dst_obj.backing_id) else { return E_FAIL }
+    if dst_end > dst_b0.size {
+        let rhr = resize_backing(mut state, dst_obj.backing_id, dst_end)
+        if rhr != S_OK { return rhr }
+    }
+    let .Some(dst_b) = state.stream_backings.get_cloned(dst_obj.backing_id) else { return E_FAIL }
+    let .Some(dbase) = lock_backing_ptr(dst_b) else { return E_FAIL }
+    let wok = if checked_add64(dbase, dst_obj.pos) is .Some(dva) {
+        guest_write_bytes(dva, buf.view_of())
+    } else {
+        false
+    }
+    unlock_backing_ptr(dst_b)
+    if !wok {
+        return STG_E_INVALIDPOINTER
+    }
+    let cur_src = state.streams.get_cloned(this_va) ?? src_obj
+    cur_src.pos = cur_src.pos + to_copy
+    state.streams.insert(this_va, cur_src)
+    if pstm_dest != this_va {
+        let cur_dst = state.streams.get_cloned(pstm_dest) ?? dst_obj
+        cur_dst.pos = dst_end
+        state.streams.insert(pstm_dest, cur_dst)
+    }
+    if pcb_read != 0 { let _ = guest_wr_u64(pcb_read, to_copy) }
+    if pcb_written != 0 { let _ = guest_wr_u64(pcb_written, to_copy) }
+    S_OK
+}
+
+priv fn istream_stat(
+    state: ComShellState,
+    this_va: u64,
+    pstatstg: u64,
+    grf_stat_flag: u32,
+) -> i32 needs { win32_rt_base.GuestIo } {
+    if pstatstg == 0 {
+        return STG_E_INVALIDPOINTER
+    }
+    if grf_stat_flag != STATFLAG_DEFAULT && grf_stat_flag != STATFLAG_NONAME && grf_stat_flag != STATFLAG_NOOPEN {
+        return STG_E_INVALIDFLAG
+    }
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    if !guest_zero(pstatstg, STATSTG_SIZE) {
+        return STG_E_INVALIDPOINTER
+    }
+    let _ = guest_wr_u32(pstatstg + 8, STGTY_STREAM)
+    let _ = guest_wr_u64(pstatstg + 16, b.size)
+    let _ = guest_wr_u32(pstatstg + 48, STGM_READWRITE)
+    S_OK
+}
+
+priv fn istream_clone(
+    mut state: ComShellState,
+    this_va: u64,
+    ppstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if ppstm == 0 || !guest_wr_u64(ppstm, 0u64) {
+        return STG_E_INVALIDPOINTER
+    }
+    let .Some(obj) = state.streams.get_cloned(this_va) else { return E_INVALIDARG }
+    let .Some(b) = state.stream_backings.get_cloned(obj.backing_id) else { return E_FAIL }
+    let .Some(new_va) = alloc_stream_object(mut state, obj.backing_id, obj.pos) else {
+        return E_OUTOFMEMORY
+    }
+    b.owners = b.owners + 1
+    state.stream_backings.insert(obj.backing_id, b)
+    let _ = guest_wr_u64(ppstm, new_va)
+    S_OK
+}
+
+/// Dispatch one of the 14 `IStream` vtable methods (`slot` in `0..14`) using
+/// the active `GuestIo` and `GlobalMemHook` layers.
+pub fn dispatch_istream_slot_with_io_and_global(
+    mut state: ComShellState,
+    slot: u32,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    let this_va = args.arg(0)
+    match slot {
+        0u32 => .Return(hresult_to_u32(istream_query_interface(mut state, this_va, args.arg(1), args.arg(2))))
+        1u32 => .Return(istream_add_ref(mut state, this_va))
+        2u32 => .Return(istream_release(mut state, this_va))
+        3u32 => .Return(hresult_to_u32(istream_read(mut state, this_va, args.arg(1), args.u32(2), args.arg(3))))
+        4u32 => .Return(hresult_to_u32(istream_write(mut state, this_va, args.arg(1), args.u32(2), args.arg(3))))
+        5u32 => .Return(hresult_to_u32(istream_seek(mut state, this_va, args.arg(1).cast_signed(), args.u32(2), args.arg(3))))
+        6u32 => .Return(hresult_to_u32(istream_set_size(mut state, this_va, args.arg(1))))
+        7u32 => .Return(hresult_to_u32(istream_copy_to(mut state, this_va, args.arg(1), args.arg(2), args.arg(3), args.arg(4))))
+        8u32 => .Return(hresult_to_u32(S_OK)) // Commit
+        9u32 => .Return(hresult_to_u32(S_OK)) // Revert
+        10u32 => .Return(hresult_to_u32(STG_E_INVALIDFUNCTION)) // LockRegion
+        11u32 => .Return(hresult_to_u32(STG_E_INVALIDFUNCTION)) // UnlockRegion
+        12u32 => .Return(hresult_to_u32(istream_stat(state, this_va, args.arg(1), args.u32(2))))
+        13u32 => .Return(hresult_to_u32(istream_clone(mut state, this_va, args.arg(1))))
+        _ => .Unimplemented
+    }
+}
+
+/// Dispatch an `IStream` synthetic vtable thunk VA using `GuestIo` and `GlobalMemHook`.
+pub fn dispatch_istream_va_with_io_and_global(
+    mut state: ComShellState,
+    va: u64,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    let .Some(slot) = istream_vthunk_slot_from_va(va) else { return .Unimplemented }
+    dispatch_istream_slot_with_io_and_global(mut state, slot, args)
+}
+
+/// Dispatch an `IStream` synthetic vtable thunk VA using `GuestIo` and `GlobalMemHook.HeapOnly`.
+pub fn dispatch_istream_va_with_io(
+    mut state: ComShellState,
+    va: u64,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { GlobalMemHook.HeapOnly } {
+        dispatch_istream_va_with_io_and_global(mut state, va, args)
+    }
+}

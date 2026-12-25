@@ -1,0 +1,408 @@
+/// Clean-room MIT/Apache-2.0 lightweight `BerElement` codec (`ber_alloc_t`,
+/// `ber_init`, `ber_printf`, `ber_scanf`, `ber_flatten`, `ber_peek_tag`,
+/// `ber_skip_tag`, `ber_bvdup`, `ber_free`) per RFC 4511 / ITU-T X.690 BER.
+namespace win32_wldap32
+
+priv const BER_TAG_BOOLEAN: u8 = 0x01u8
+priv const BER_TAG_INTEGER: u8 = 0x02u8
+priv const BER_TAG_OCTET_STRING: u8 = 0x04u8
+priv const BER_TAG_NULL: u8 = 0x05u8
+priv const BER_TAG_ENUMERATED: u8 = 0x0Au8
+priv const BER_TAG_SEQUENCE: u8 = 0x30u8
+priv const BER_TAG_SET: u8 = 0x31u8
+
+priv struct BerBuf {
+    data: Vec<u8>
+    pos: u64
+    /// Stack of open constructed-element byte frames during `ber_printf`
+    /// (`(tag, start_index_in_data)`).
+    open_frames: Vec<(u8, u64)>
+}
+
+priv fn push_ber_sint(mut out: std.bytes.Bytes, tag: u8, val: i32) {
+    out.push_byte(tag)
+    let u = val.cast_unsigned()
+    let b0 = ((u >> 24) & 0xFFu32).to_u8()
+    let b1 = ((u >> 16) & 0xFFu32).to_u8()
+    let b2 = ((u >> 8) & 0xFFu32).to_u8()
+    let b3 = (u & 0xFFu32).to_u8()
+    let bytes: [u8; 4] = [b0, b1, b2, b3]
+    let start: u64 = 0u64
+    while start < 3u64 {
+        let cur = bytes[start]
+        let nxt = bytes[start + 1u64]
+        if (cur == 0x00u8 && (nxt & 0x80u8) == 0u8) || (cur == 0xFFu8 && (nxt & 0x80u8) != 0u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    out.push_byte((4u64 - start).to_u8())
+    for i in start..4u64 {
+        out.push_byte(bytes[i])
+    }
+}
+
+priv fn read_ber_sint(buf: [u8], pos: u64, len: u64) -> Option<i32> {
+    if len == 0u64 || len > 4u64 || pos + len > buf.len() {
+        return .None
+    }
+    let neg = (buf[pos] & 0x80u8) != 0u8
+    let acc: u32 = if neg { 0xFFFF_FFFFu32 } else { 0u32 }
+    for i in 0u64..len {
+        acc = (acc << 8) | buf[pos + i].to_u32()
+    }
+    .Some(acc.cast_signed())
+}
+
+/// `ber_alloc_t(options)` (ordinal 304).
+pub fn ber_alloc_t(
+    mut st: WldapState,
+    _options: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let va = heap_alloc_bytes(mut st, 16u64, false)
+    if va == 0u64 { return 0u64 }
+    st.bers.insert(va, BerBuf { data: Vec.new(), pos: 0u64, open_frames: Vec.new() })
+    va
+}
+
+/// `ber_init(pBerVal)` (ordinal 300).
+pub fn ber_init(
+    mut st: WldapState,
+    bv_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || bv_va == 0u64 { return 0u64 }
+    let .Some(len32) = guest_rd_u32(bv_va + BERVAL_OFF_LEN) else { return 0u64 }
+    let .Some(ptr) = guest_rd_u64(bv_va + BERVAL_OFF_VAL) else { return 0u64 }
+    let n = len32.to_u64()
+    if n > MAX_COOKIE_BYTES || (n > 0u64 && !valid_guest_span(ptr, n)) { return 0u64 }
+    let data = Vec.zeroed_u8(n)
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(ptr, mut data.view_of_mut(), n)
+    }
+    let va = heap_alloc_bytes(mut st, 16u64, false)
+    if va == 0u64 { return 0u64 }
+    st.bers.insert(va, BerBuf { data: move data, pos: 0u64, open_frames: Vec.new() })
+    va
+}
+
+/// `ber_bvdup(pBerVal)` (ordinal 303).
+pub fn ber_bvdup(
+    mut st: WldapState,
+    bv_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || bv_va == 0u64 { return 0u64 }
+    let .Some(len32) = guest_rd_u32(bv_va + BERVAL_OFF_LEN) else { return 0u64 }
+    let .Some(ptr) = guest_rd_u64(bv_va + BERVAL_OFF_VAL) else { return 0u64 }
+    let n = len32.to_u64()
+    if n > MAX_COOKIE_BYTES || (n > 0u64 && !valid_guest_span(ptr, n)) { return 0u64 }
+    let data_va = if n == 0u64 { 0u64 } else {
+        let tmp = Vec.zeroed_u8(n)
+        port_guest_mem.GuestMemSys.read_into(ptr, mut tmp.view_of_mut(), n)
+        heap_alloc_copy(mut st, tmp.view_of(), true)
+    }
+    let out_va = heap_alloc_bytes(mut st, BERVAL_SIZE, true)
+    if out_va == 0u64 || (n > 0u64 && data_va == 0u64) {
+        let _ = heap_free_tracked(mut st, data_va)
+        let _ = heap_free_tracked(mut st, out_va)
+        return 0u64
+    }
+    let _ = guest_wr_u32(out_va + BERVAL_OFF_LEN, len32)
+    let _ = guest_wr_u64(out_va + BERVAL_OFF_VAL, data_va)
+    out_va
+}
+
+/// `ber_flatten(pBerElement, pBerVal)` (ordinal 309).
+pub fn ber_flatten(
+    mut st: WldapState,
+    ber_va: u64,
+    out_bv_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_bv_va == 0u64 || ber_va == 0u64 { return LBER_ERROR }
+    let .Some(buf) = st.bers.remove(ber_va) else { return LBER_ERROR }
+    if !buf.open_frames.is_empty() {
+        st.bers.insert(ber_va, move buf)
+        return LBER_ERROR
+    }
+    let n = buf.data.len()
+    let data_va = if n == 0u64 { 0u64 } else { heap_alloc_copy(mut st, buf.data.view_of(), true) }
+    st.bers.insert(ber_va, move buf)
+    let bv_va = heap_alloc_bytes(mut st, BERVAL_SIZE, true)
+    if bv_va == 0u64 || (n > 0u64 && data_va == 0u64) {
+        let _ = heap_free_tracked(mut st, data_va)
+        let _ = heap_free_tracked(mut st, bv_va)
+        return LBER_ERROR
+    }
+    let _ = guest_wr_u32(bv_va + BERVAL_OFF_LEN, n.to_u32())
+    let _ = guest_wr_u64(bv_va + BERVAL_OFF_VAL, data_va)
+    if !guest_wr_u64(out_bv_va, bv_va) {
+        let _ = heap_free_tracked(mut st, data_va)
+        let _ = heap_free_tracked(mut st, bv_va)
+        return LBER_ERROR
+    }
+    0u32
+}
+
+/// `ber_peek_tag(pBerElement, pLen)` (ordinal 306).
+pub fn ber_peek_tag(
+    st: WldapState,
+    ber_va: u64,
+    len_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf) = st.bers.get_view(ber_va) else { return LBER_ERROR }
+    let p = buf.pos
+    if p >= buf.data.len() { return LBER_DEFAULT }
+    let tag = buf.data[p].to_u32()
+    let .Some((elen, _)) = read_ber_len(buf.data.view_of(), p + 1u64) else { return LBER_ERROR }
+    if len_out_va != 0u64 { let _ = guest_wr_u32(len_out_va, elen.to_u32()) }
+    tag
+}
+
+/// `ber_skip_tag(pBerElement, pLen)` (ordinal 305).
+pub fn ber_skip_tag(
+    mut st: WldapState,
+    ber_va: u64,
+    len_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(buf) = st.bers.remove(ber_va) else { return LBER_ERROR }
+    let p = buf.pos
+    if p >= buf.data.len() {
+        st.bers.insert(ber_va, move buf)
+        return LBER_DEFAULT
+    }
+    let tag = buf.data[p].to_u32()
+    let .Some((elen, p_val)) = read_ber_len(buf.data.view_of(), p + 1u64) else {
+        st.bers.insert(ber_va, move buf)
+        return LBER_ERROR
+    }
+    buf.pos = p_val
+    st.bers.insert(ber_va, move buf)
+    if len_out_va != 0u64 { let _ = guest_wr_u32(len_out_va, elen.to_u32()) }
+    tag
+}
+
+priv fn ber_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for b in src { dst.push(b) }
+}
+
+/// `ber_printf(pBerElement, fmt, ...)` (ordinal 310).
+pub fn ber_printf(
+    mut st: WldapState,
+    args: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let ber_va = args.arg(0u64)
+    let fmt_va = args.arg(1u64)
+    if ber_va == 0u64 || fmt_va == 0u64 { return LBER_ERROR }
+    let .Some(fmt) = read_guest_zstr(fmt_va, false) else { return LBER_ERROR }
+    let .Some(buf) = st.bers.remove(ber_va) else { return LBER_ERROR }
+    let arg_i: u64 = 2u64
+    let pending_tag: Option<u8> = .None
+    let ok = for i in 0u64..fmt.len() {
+        let ch = fmt.byte(i)
+        if ch == 0x74u8 { // 't'
+            pending_tag = .Some(args.u8(arg_i))
+            arg_i += 1u64
+        } else if ch == 0x7Bu8 || ch == 0x5Bu8 { // '{' or '['
+            let tag = pending_tag ?? (if ch == 0x7Bu8 { BER_TAG_SEQUENCE } else { BER_TAG_SET })
+            pending_tag = .None
+            buf.open_frames.push((tag, buf.data.len()))
+        } else if ch == 0x7Du8 || ch == 0x5Du8 { // '}' or ']'
+            let .Some((tag, start)) = buf.open_frames.try_pop() else {
+                break false
+            }
+            let payload_len = buf.data.len() - start
+            // WinLDAP `ber_printf` reserves a 4-byte definite long-form length
+            // (`0x84 <u32_be>`) for constructed SEQUENCE/SET frames.
+            let wrapped = std.bytes.Bytes.with_capacity(6u64 + payload_len)
+            wrapped.push_byte(tag)
+            wrapped.push_byte(0x84u8)
+            wrapped.push_u32_be(payload_len.to_u32())
+            for k in start..buf.data.len() { wrapped.push_byte(buf.data[k]) }
+            let next_data: Vec<u8> = Vec.with_capacity(start + wrapped.len())
+            for k in 0u64..start { next_data.push(buf.data[k]) }
+            ber_append_bytes(mut next_data, wrapped.view_of())
+            buf.data = move next_data
+        } else if ch == 0x69u8 || ch == 0x65u8 { // 'i' or 'e'
+            let tag = pending_tag ?? (if ch == 0x69u8 { BER_TAG_INTEGER } else { BER_TAG_ENUMERATED })
+            pending_tag = .None
+            let v = args.i32(arg_i)
+            arg_i += 1u64
+            let tmp = std.bytes.Bytes.with_capacity(8u64)
+            push_ber_sint(mut tmp, tag, v)
+            ber_append_bytes(mut buf.data, tmp.view_of())
+        } else if ch == 0x62u8 { // 'b'
+            let tag = pending_tag ?? BER_TAG_BOOLEAN
+            pending_tag = .None
+            let v = args.i32(arg_i)
+            arg_i += 1u64
+            buf.data.push(tag)
+            buf.data.push(1u8)
+            buf.data.push(if v != 0i32 { 0xFFu8 } else { 0u8 })
+        } else if ch == 0x6Eu8 { // 'n'
+            let tag = pending_tag ?? BER_TAG_NULL
+            pending_tag = .None
+            buf.data.push(tag)
+            buf.data.push(0u8)
+        } else if ch == 0x73u8 { // 's'
+            let tag = pending_tag ?? BER_TAG_OCTET_STRING
+            pending_tag = .None
+            let sva = args.arg(arg_i)
+            arg_i += 1u64
+            let .Some(s) = read_guest_zstr(sva, false) else {
+                break false
+            }
+            let raw = std.bytes.of_str(s)
+            let tmp = std.bytes.Bytes.with_capacity(6u64 + raw.len())
+            tmp.push_byte(tag)
+            push_ber_len(mut tmp, raw.len())
+            if !raw.is_empty() { tmp.push_bytes(raw.view_of()) }
+            ber_append_bytes(mut buf.data, tmp.view_of())
+        } else if ch == 0x6Fu8 { // 'o' (ptr, len)
+            let tag = pending_tag ?? BER_TAG_OCTET_STRING
+            pending_tag = .None
+            let pva = args.arg(arg_i)
+            let n = args.u32(arg_i + 1u64).to_u64()
+            arg_i += 2u64
+            if n > MAX_COOKIE_BYTES || (n > 0u64 && !valid_guest_span(pva, n)) {
+                break false
+            }
+            let tmp = std.bytes.Bytes.with_capacity(6u64 + n)
+            tmp.push_byte(tag)
+            push_ber_len(mut tmp, n)
+            if n > 0u64 {
+                let slice = Vec.zeroed_u8(n)
+                port_guest_mem.GuestMemSys.read_into(pva, mut slice.view_of_mut(), n)
+                tmp.push_bytes(slice.view_of())
+            }
+            ber_append_bytes(mut buf.data, tmp.view_of())
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    st.bers.insert(ber_va, move buf)
+    if ok { 0u32 } else { LBER_ERROR }
+}
+
+/// `ber_scanf(pBerElement, fmt, ...)` (ordinal 311).
+/// Rejects aliased `a` output pointer slots atomically and rolls back `pos`
+/// and any allocations on failure (zeroing each `a` slot written in the call).
+pub fn ber_scanf(
+    mut st: WldapState,
+    args: Win64Args,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let ber_va = args.arg(0u64)
+    let fmt_va = args.arg(1u64)
+    if ber_va == 0u64 || fmt_va == 0u64 { return LBER_ERROR }
+    let .Some(fmt) = read_guest_zstr(fmt_va, false) else { return LBER_ERROR }
+    let .Some(buf) = st.bers.remove(ber_va) else { return LBER_ERROR }
+    let saved_pos = buf.pos
+    // Reject duplicate non-null output pointer addresses (e.g. `ber_scanf(r, "aa}", &a, &a)`).
+    let seen_ptrs: Set<u64> = Set.new()
+    let alloc_ptrs: Vec<(u64, u64)> = Vec.new() // (slot_va, allocated_str_va)
+    let arg_i: u64 = 2u64
+    let ok = for i in 0u64..fmt.len() {
+        let ch = fmt.byte(i)
+        if ch == 0x7Bu8 || ch == 0x5Bu8 { // '{' or '['
+            let want = if ch == 0x7Bu8 { BER_TAG_SEQUENCE } else { BER_TAG_SET }
+            if buf.pos >= buf.data.len() || buf.data[buf.pos] != want {
+                break false
+            }
+            let .Some((_, pval)) = read_ber_len(buf.data.view_of(), buf.pos + 1u64) else {
+                break false
+            }
+            buf.pos = pval
+        } else if ch == 0x7Du8 || ch == 0x5Du8 || ch == 0x6Eu8 { // '}', ']', 'n'
+            if ch == 0x6Eu8 {
+                if buf.pos + 2u64 > buf.data.len() || buf.data[buf.pos] != BER_TAG_NULL || buf.data[buf.pos + 1u64] != 0u8 {
+                    break false
+                }
+                buf.pos += 2u64
+            }
+        } else if ch == 0x69u8 || ch == 0x65u8 || ch == 0x62u8 { // 'i', 'e', 'b'
+            let dst = args.arg(arg_i)
+            arg_i += 1u64
+            if dst == 0u64 || !seen_ptrs.insert(dst) || buf.pos >= buf.data.len() {
+                break false
+            }
+            let .Some((elen, pval)) = read_ber_len(buf.data.view_of(), buf.pos + 1u64) else {
+                break false
+            }
+            let v: i32 = if ch == 0x62u8 {
+                if elen != 1u64 || pval >= buf.data.len() {
+                    break false
+                }
+                if buf.data[pval] != 0u8 { 1i32 } else { 0i32 }
+            } else {
+                let .Some(sv) = read_ber_sint(buf.data.view_of(), pval, elen) else {
+                    break false
+                }
+                sv
+            }
+            let _ = guest_wr_u32(dst, v.cast_unsigned())
+            buf.pos = pval + elen
+        } else if ch == 0x61u8 { // 'a' (allocated C-string out)
+            let slot = args.arg(arg_i)
+            arg_i += 1u64
+            if slot == 0u64 || !seen_ptrs.insert(slot) || buf.pos >= buf.data.len() {
+                break false
+            }
+            let .Some((elen, pval)) = read_ber_len(buf.data.view_of(), buf.pos + 1u64) else {
+                break false
+            }
+            if pval + elen > buf.data.len() {
+                break false
+            }
+            let raw = Vec.with_capacity(elen + 1u64)
+            for k in 0u64..elen { raw.push(buf.data[pval + k]) }
+            raw.push(0u8)
+            let p = heap_alloc_copy(mut st, raw.view_of(), true)
+            if p == 0u64 {
+                break false
+            }
+            let _ = guest_wr_u64(slot, p)
+            alloc_ptrs.push((slot, p))
+            buf.pos = pval + elen
+        } else if ch == 0x78u8 { // 'x' (skip element)
+            if buf.pos >= buf.data.len() {
+                break false
+            }
+            let .Some((elen, pval)) = read_ber_len(buf.data.view_of(), buf.pos + 1u64) else {
+                break false
+            }
+            if pval + elen > buf.data.len() {
+                break false
+            }
+            buf.pos = pval + elen
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if !ok {
+        for pair in alloc_ptrs {
+            let _ = guest_wr_u64(pair.0, 0u64)
+            let _ = heap_free_tracked(mut st, pair.1)
+        }
+        buf.pos = saved_pos
+        st.bers.insert(ber_va, move buf)
+        return LBER_ERROR
+    } else {
+        true
+    }
+    st.bers.insert(ber_va, move buf)
+    0u32
+}
+
+/// Destroy a tracked `BerElement` handle.
+priv fn ber_release_handle(mut st: WldapState, ber_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.bers.remove(ber_va).is_some() {
+        if st.heap.try_pop() is .Some(h) {
+            let _ = (try h.free(ber_va)).is_ok()
+            put_heap(mut st, move h)
+        }
+    }
+}

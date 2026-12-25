@@ -1,0 +1,243 @@
+/// Behavioral unit tests for `win32_wldap32`: alias VA identity, startup/cleanup,
+/// LDAP struct mirroring & options, sort/VLV/page controls, paged search cursors,
+/// RFC 4515 filter validation, BER codec (incl. 20 args & aliased rollback),
+/// DN/UFN formatting, bind/TLS/extended-op and update validation.
+namespace win32_wldap32
+
+test "wldap32 alias exports share canonical ANSI VA across name and ordinal" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+    let pairs: [(str, str)] = [
+        ("ldap_open", "ldap_openA"),
+        ("cldap_open", "cldap_openA"),
+        ("ldap_sslinit", "ldap_sslinitA"),
+        ("ldap_get_option", "ldap_get_optionA"),
+        ("ldap_set_option", "ldap_set_optionA"),
+        ("ldap_create_page_control", "ldap_create_page_controlA"),
+        ("ldap_search_init_page", "ldap_search_init_pageA"),
+        ("ldap_search", "ldap_searchA"),
+        ("ldap_bind", "ldap_bindA"),
+        ("ldap_bind_s", "ldap_bind_sA"),
+        ("ldap_extended_operation", "ldap_extended_operationA"),
+        ("ldap_add", "ldap_addA"),
+        ("ldap_rename_ext_s", "ldap_rename_ext_sA"),
+    ]
+    for p in pairs {
+        let a = try reg.resolve_name(DLL_NAME, p.0)
+        let b = try reg.resolve_name(DLL_NAME, p.1)
+        assert a.is_ok() && a == b
+    }
+    let ord_open = try reg.resolve_ordinal(DLL_NAME, 25u16)
+    let ord_open_a = try reg.resolve_ordinal(DLL_NAME, 169u16)
+    assert ord_open == ord_open_a
+    let ords = export_ordinals()
+    let id_25: u32 = 999u32
+    let id_169: u32 = 998u32
+    for e in ords {
+        if e.ordinal == 25u16 { id_25 = e.id }
+        if e.ordinal == 169u16 { id_169 = e.id }
+    }
+    assert id_25 == id_169
+}
+
+test "wldap32 startup cleanup options and struct mirroring" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+        let st = WldapState.new()
+        defer { st.destroy() }
+
+        let ver = scratch + 1u64
+        let out1 = scratch + 15u64
+        let out2 = scratch + 32u64
+        port_guest_mem.GuestMemSys.wr_u32(ver, 12u32)
+        port_guest_mem.GuestMemSys.wr_u32(ver + 4u64, LAPI_MAJOR_VER1 + 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(ver + 8u64, LAPI_MINOR_VER1)
+        port_guest_mem.GuestMemSys.wr_u64(out1, 0x99u64)
+        assert dispatch_by_name(mut st, "ldap_startup", ver, out1, 0u64, 0u64, 0u64) == .Some(LDAP_OPERATIONS_ERROR.to_u64())
+        assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u32(ver + 4u64, LAPI_MAJOR_VER1)
+        assert dispatch_by_name(mut st, "ldap_startup", ver, out1, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "ldap_startup", ver, out2, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        let h1 = port_guest_mem.GuestMemSys.rd_u64(out1)
+        let h2 = port_guest_mem.GuestMemSys.rd_u64(out2)
+        assert h1 != 0u64 && h2 != 0u64 && h1 != h2
+        assert dispatch_by_name(mut st, "ldap_cleanup", h1 ^ (1u64 << 40), 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+        assert dispatch_by_name(mut st, "ldap_cleanup", h1, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert dispatch_by_name(mut st, "ldap_cleanup", h1, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+        assert dispatch_by_name(mut st, "ldap_cleanup", h2, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+
+        let ld = ldap_init_a(mut st, 0u64, LDAP_PORT)
+        assert ld != 0u64
+        let slot = scratch + 65u64
+        let wname = scratch + 128u64
+        put_w(wname, "server.invalid:1389")
+        port_guest_mem.GuestMemSys.wr_u64(slot, wname)
+        assert ldap_set_option(mut st, ld, LDAP_OPT_HOST_NAME, slot, true) == LDAP_SUCCESS
+        assert ldap_get_option(mut st, ld, LDAP_OPT_HOST_NAME, slot, false) == LDAP_SUCCESS
+        let copied = port_guest_mem.GuestMemSys.rd_u64(slot)
+        assert copied != 0u64 && copied == port_guest_mem.GuestMemSys.rd_u64(ld + LDAP_OFF_HOST)
+        assert (try win32_rt_base.read_cstr_u8(copied, 64u64)).ok() == .Some("server.invalid:1389")
+        assert ldap_set_option(mut st, ld, LDAP_OPT_SSL, LDAP_OPT_ON.to_u64(), false) == LDAP_NOT_SUPPORTED
+
+        let info = scratch + 256u64
+        port_guest_mem.GuestMemSys.wr_u32(info, LDAP_API_INFO_VERSION)
+        assert ldap_get_option(mut st, ld, LDAP_OPT_API_INFO, info, true) == LDAP_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(info + 4u64) == LDAP_API_VERSION
+        assert port_guest_mem.GuestMemSys.rd_u32(info + 8u64) == LDAP_VERSION_MAX
+        let vptr = port_guest_mem.GuestMemSys.rd_u64(info + 24u64)
+        assert (try win32_rt_base.read_wstr_u16(vptr, 64u64)).ok() == .Some(LDAP_VENDOR_NAME)
+        ldap_memfree(mut st, vptr)
+        assert ldap_unbind_mem(mut st, ld) == LDAP_SUCCESS
+    }
+}
+
+test "wldap32 sort vlv controls paged cursors filters ber and validation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (scratch, slen) = try { alloc_page()? } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, slen)).is_ok() }
+        let st = WldapState.new()
+        defer { st.destroy() }
+
+        let ld = ldap_open_local(mut st, 0u64, 0u32)
+        let ld2 = ldap_init_a(mut st, 0u64, 0u32)
+        assert ld != 0u64 && ld2 != 0u64
+        let hptr = port_guest_mem.GuestMemSys.rd_u64(ld + LDAP_OFF_HOST)
+        assert (try win32_rt_base.read_cstr_u8(hptr, 32u64)).ok() == .Some("localhost")
+
+        // Sort control encode & inline encode
+        let attr_cn = scratch + 16u64
+        put_a(attr_cn, "cn")
+        let key = scratch + 32u64
+        port_guest_mem.GuestMemSys.wr_u64(key, attr_cn)
+        port_guest_mem.GuestMemSys.wr_u64(key + 8u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u8(key + 16u64, 1u8)
+        let keys = scratch + 64u64
+        port_guest_mem.GuestMemSys.wr_u64(keys, key)
+        port_guest_mem.GuestMemSys.wr_u64(keys + 8u64, 0u64)
+        let inline_ctl = scratch + 96u64
+        assert ldap_encode_sort_control(mut st, ld, keys, inline_ctl, 0u8, false) == LDAP_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(inline_ctl + LDAP_CONTROL_OFF_VALUE_LEN) == 11u32
+        let vp = port_guest_mem.GuestMemSys.rd_u64(inline_ctl + LDAP_CONTROL_OFF_VALUE_PTR)
+        assert port_guest_mem.GuestMemSys.rd_u8(vp + 10u64) == 0xFFu8
+        ldap_memfree(mut st, port_guest_mem.GuestMemSys.rd_u64(inline_ctl))
+        ldap_memfree(mut st, vp)
+
+        // VLV control create with attrvalue
+        let cbytes = scratch + 160u64
+        let cdata = [0x61u8, 0x00u8, 0xFFu8]
+        port_guest_mem.GuestMemSys.write_from(cbytes, cdata, 3u64)
+        let cbv = scratch + 176u64
+        port_guest_mem.GuestMemSys.wr_u32(cbv, 3u32)
+        port_guest_mem.GuestMemSys.wr_u64(cbv + 8u64, cbytes)
+        let vinfo = scratch + 208u64
+        port_guest_mem.GuestMemSys.wr_u32(vinfo, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(vinfo + 4u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(vinfo + 8u64, 2u32)
+        port_guest_mem.GuestMemSys.wr_u64(vinfo + 24u64, cbv)
+        let out_ctl = scratch + 272u64
+        assert ldap_create_vlv_control(mut st, ld, vinfo, 1u8, out_ctl, true) == LDAP_SUCCESS
+        let vctl = port_guest_mem.GuestMemSys.rd_u64(out_ctl)
+        assert port_guest_mem.GuestMemSys.rd_u32(vctl + LDAP_CONTROL_OFF_VALUE_LEN) == 13u32
+        assert ldap_control_free(mut st, vctl) == LDAP_SUCCESS
+
+        // Page control rejects negative/high-bit size
+        port_guest_mem.GuestMemSys.wr_u64(out_ctl, 0x77u64)
+        assert ldap_create_page_control(mut st, ld, 0x8000_0000u32, 0u64, 0u8, out_ctl, false) == LDAP_PARAM_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u64(out_ctl) == 0u64
+
+        // Paged search cursors
+        let cur = ldap_search_init_page(mut st, ld, 0u64, 7u32, 41u32, false)
+        assert cur != 0u64
+        assert ldap_search_init_page(mut st, ld, 0u64, 1u32, 0xFFFF_FFFFu32, false) == 0u64
+        let cnt = scratch + 301u64
+        port_guest_mem.GuestMemSys.wr_u32(cnt, 0x5A5A_5A5Au32)
+        assert ldap_get_paged_count(mut st, ld, cur, cnt, 0u64) == LDAP_PARAM_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt) == 0x5A5A_5A5Au32
+        assert ldap_get_paged_count(mut st, ld, cur, cnt, cur) == LDAP_PARAM_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u32(cnt) == 0u32
+        assert ldap_search_abandon_page(mut st, ld2, cur) == LDAP_PARAM_ERROR
+        assert ldap_search_abandon_page(mut st, ld, cur) == LDAP_SUCCESS
+        assert ldap_search_abandon_page(mut st, ld, cur) == LDAP_PARAM_ERROR
+
+        // Filter & DN/UFN
+        assert is_valid_ldap_filter("(&(cn:dn:1.2.3:=\\00A)(sn=x*\\2A))")
+        assert !is_valid_ldap_filter("(:dn:=A)")
+        assert !is_valid_ldap_filter("(cn=\\zz)")
+        let dn_va = scratch + 320u64
+        put_w(dn_va, "cn=Lee,dc=example,dc=invalid")
+        let ufn_va = ldap_dn2ufn_op(mut st, dn_va, true)
+        assert (try win32_rt_base.read_wstr_u16(ufn_va, 64u64)).ok() == .Some("Lee, example.invalid")
+        ldap_memfree(mut st, ufn_va)
+
+        // BER 18 args (16 ints + 2 strings) = 62 bytes with 0x84 length header + aliased rollback
+        let writer = ber_alloc_t(mut st, 1i32)
+        let fmt_va = scratch + 400u64
+        let sab = scratch + 440u64
+        let scd = scratch + 448u64
+        put_a(fmt_va, "{iiiiiiiiiiiiiiiiss}")
+        put_a(sab, "ab")
+        put_a(scd, "cd")
+        let stk = scratch + 512u64
+        for i in 2u64..16u64 {
+            port_guest_mem.GuestMemSys.wr_u64(stk + (i - 2u64) * 8u64, i)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(stk + 14u64 * 8u64, sab)
+        port_guest_mem.GuestMemSys.wr_u64(stk + 15u64 * 8u64, scd)
+        let pargs = Win64Args { rcx: writer, rdx: fmt_va, r8: 0u64, r9: 1u64, stack_args_va: stk }
+        assert ber_printf(mut st, pargs) == 0u32
+        let flat_out = scratch + 700u64
+        assert ber_flatten(mut st, writer, flat_out) == 0u32
+        let flat_bv = port_guest_mem.GuestMemSys.rd_u64(flat_out)
+        assert port_guest_mem.GuestMemSys.rd_u32(flat_bv) == 62u32
+        ber_free(mut st, writer, 1i32)
+        let reader = ber_init(mut st, flat_bv)
+        ber_bvfree(mut st, flat_bv)
+        let fmt_s1 = scratch + 720u64
+        let fmt_s2 = scratch + 760u64
+        put_a(fmt_s1, "{iiiiiiiiiiiiiiii")
+        put_a(fmt_s2, "aa}")
+        let ints = scratch + 800u64
+        for i in 2u64..16u64 {
+            port_guest_mem.GuestMemSys.wr_u64(stk + (i - 2u64) * 8u64, ints + i * 4u64)
+        }
+        let sargs1 = Win64Args { rcx: reader, rdx: fmt_s1, r8: ints, r9: ints + 4u64, stack_args_va: stk }
+        assert ber_scanf(mut st, sargs1) == 0u32
+        for i in 0u64..16u64 {
+            assert port_guest_mem.GuestMemSys.rd_u32(ints + i * 4u64) == i.to_u32()
+        }
+        let pa = scratch + 900u64
+        let pb = scratch + 908u64
+        let sargs_dup = Win64Args { rcx: reader, rdx: fmt_s2, r8: pa, r9: pa, stack_args_va: 0u64 }
+        assert ber_scanf(mut st, sargs_dup) == LBER_ERROR
+        assert port_guest_mem.GuestMemSys.rd_u64(pa) == 0u64
+        let sargs_ok = Win64Args { rcx: reader, rdx: fmt_s2, r8: pa, r9: pb, stack_args_va: 0u64 }
+        assert ber_scanf(mut st, sargs_ok) == 0u32
+        let sa_va = port_guest_mem.GuestMemSys.rd_u64(pa)
+        let sb_va = port_guest_mem.GuestMemSys.rd_u64(pb)
+        assert (try win32_rt_base.read_cstr_u8(sa_va, 16u64)).ok() == .Some("ab")
+        assert (try win32_rt_base.read_cstr_u8(sb_va, 16u64)).ok() == .Some("cd")
+        ldap_memfree(mut st, sa_va)
+        ldap_memfree(mut st, sb_va)
+        ber_free(mut st, reader, 1i32)
+        assert ber_peek_tag(st, reader, 0u64) == LBER_ERROR
+
+        // Bind / extended / start_tls overlap / mods validation
+        assert ldap_bind_op(mut st, ld, LDAP_AUTH_NEGOTIATE, false) == LDAP_PARAM_ERROR
+        assert ldap_bind_op(mut st, ld, LDAP_AUTH_NEGOTIATE, true) == LDAP_AUTH_METHOD_NOT_SUPPORTED
+        assert ldap_start_tls_op(mut st, ld, pa, pa) == LDAP_PARAM_ERROR
+        assert ldap_unbind_mem(mut st, ld) == LDAP_SUCCESS
+        assert ldap_unbind_mem(mut st, ld2) == LDAP_SUCCESS
+    }
+}

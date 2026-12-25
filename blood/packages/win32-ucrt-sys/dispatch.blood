@@ -168,6 +168,7 @@ priv fn dispatch_band_1(
     x: win32_crt.Win64XmmArgs,
 ) -> UcrtSysDispatchResult needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     win32_crt.CrtAllocator,
     x86_eh.GuestDispatch,
     UcrtSysHost,
@@ -190,12 +191,12 @@ priv fn dispatch_band_1(
         131u64 => res_i32(ucrt_ftime_s(mut state, mut crt, a.rcx, true)) // _ftime64_s
         132u64 => res_u64(ucrt_fullpath(mut crt, a.rcx, a.rdx, a.r8, false)) // _fullpath
         133u64 => res_i32(ucrt_get_fma3_enable(state)) // _get_FMA3_enable
-        134u64 => res_i32(ucrt_get_daylight(mut state, mut crt, a.rcx)) // _get_daylight
-        135u64 => res_i32(ucrt_get_dstbias(mut state, mut crt, a.rcx)) // _get_dstbias
+        134u64 => res_i32(ucrt_get_daylight_with_io(mut state, mut crt, a.rcx)) // _get_daylight
+        135u64 => res_i32(ucrt_get_dstbias_with_io(mut state, mut crt, a.rcx)) // _get_dstbias
         136u64 => res_i32(ucrt_get_pgmptr(mut state, mut crt, a.rcx, false)) // _get_pgmptr
         137u64 => res_u64(ucrt_get_terminate(state)) // _get_terminate
-        138u64 => res_i32(ucrt_get_timezone(mut state, mut crt, a.rcx)) // _get_timezone
-        139u64 => res_i32(ucrt_get_tzname(mut state, mut crt, a.rcx, a.rdx, a.r8, arg_i32(a.r9))) // _get_tzname
+        138u64 => res_i32(ucrt_get_timezone_with_io(mut state, mut crt, a.rcx)) // _get_timezone
+        139u64 => res_i32(ucrt_get_tzname_with_io(mut state, mut crt, a.rcx, a.rdx, a.r8, arg_i32(a.r9))) // _get_tzname
         140u64 => res_u64(ucrt_get_unexpected(state)) // _get_unexpected
         141u64 => res_i32(ucrt_get_pgmptr(mut state, mut crt, a.rcx, true)) // _get_wpgmptr
         142u64 => res_i32(ucrt_getch(mut crt)) // _getch
@@ -258,20 +259,20 @@ priv fn dispatch_band_1(
         199u64 => res_i32(ucrt_mbs_pos_l(state, mut crt, a.rcx, a.rdx, 0u64, true)) // _ismbstrail
         200u64 => res_i32(ucrt_mbs_pos_l(state, mut crt, a.rcx, a.rdx, a.r8, true)) // _ismbstrail_l
         201u64 => res_i32(if std.f32.is_nan(x.f32(0u64)) { 1i32 } else { 0i32 }) // _isnanf
-        202u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_ALPHA | CT_DIGIT)) // _iswalnum_l
-        203u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_ALPHA)) // _iswalpha_l
-        204u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_BLANK)) // _iswblank_l
-        205u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_CONTROL)) // _iswcntrl_l
+        202u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_ALPHA | CT_DIGIT)) // _iswalnum_l
+        203u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_ALPHA)) // _iswalpha_l
+        204u64 => res_i32(if arg_u16(a.rcx) == 0x09u16 || ucrt_is_wctype(arg_u16(a.rcx), CT_BLANK) != 0i32 { 1i32 } else { 0i32 }) // _iswblank_l
+        205u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_CONTROL)) // _iswcntrl_l
         206u64 => res_i32(ucrt_iswcsym(arg_u16(a.rcx))) // _iswcsym_l
         207u64 => res_i32(ucrt_iswcsymf(arg_u16(a.rcx))) // _iswcsymf_l
-        208u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_DIGIT)) // _iswdigit_l
-        209u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_GRAPH)) // _iswgraph_l
-        210u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_LOWER)) // _iswlower_l
-        211u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_PRINT)) // _iswprint_l
-        212u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_PUNCT)) // _iswpunct_l
-        213u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_SPACE)) // _iswspace_l
-        214u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_UPPER)) // _iswupper_l
-        215u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), CT_HEX)) // _iswxdigit_l
+        208u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_DIGIT)) // _iswdigit_l
+        209u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_GRAPH)) // _iswgraph_l
+        210u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_LOWER)) // _iswlower_l
+        211u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_PRINT)) // _iswprint_l
+        212u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_PUNCT)) // _iswpunct_l
+        213u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_SPACE)) // _iswspace_l
+        214u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_UPPER)) // _iswupper_l
+        215u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), CT_HEX)) // _iswxdigit_l
         216u64 => res_f64(ucrt_bessel(mut state, mut crt, 0u8, 0i32, x.f64(0u64))) // _j0
         217u64 => res_f64(ucrt_bessel(mut state, mut crt, 1u8, 0i32, x.f64(0u64))) // _j1
         218u64 => res_f64(ucrt_bessel(mut state, mut crt, 2u8, arg_i32(a.rcx), x.f64(1u64))) // _jn
@@ -390,7 +391,7 @@ priv fn dispatch_band_2(
         304u64 => res_i32(ucrt_strdatetime_s(mut state, mut crt, a.rcx, a.rdx, true, false)) // _strdate_s
         305u64 => res_u64(ucrt_strerror_prefixed(mut state, mut crt, a.rcx)) // _strerror
         306u64 => res_i32(ucrt_strerror_s_prefixed(mut crt, a.rcx, a.rdx, a.r8)) // _strerror_s
-        307u64 => res_u64(ucrt_strftime_common(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false)) // _strftime_l
+        307u64 => res_u64(ucrt_strftime_common_with_io(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), false)) // _strftime_l
         308u64 => res_i32(ucrt_narrow_coll_l(state, mut crt, a.rcx, a.rdx, .None, true, a.r8)) // _stricoll_l
         309u64 => res_i32(ucrt_narrow_coll_l(state, mut crt, a.rcx, a.rdx, .Some(a.r8), false, a.r9)) // _strncoll_l
         310u64 => res_i32(ucrt_narrow_coll_l(state, mut crt, a.rcx, a.rdx, .Some(a.r8), true, a.r9)) // _strnicoll_l
@@ -409,7 +410,7 @@ priv fn dispatch_band_2(
         323u64 => res_i32(ucrt_wide_coll_l(state, mut crt, a.rcx, a.rdx, .None, false, a.r8)) // _wcscoll_l
         324u64 => res_u64(ucrt_wcserror(mut state, arg_i32(a.rcx))) // _wcserror
         325u64 => res_i32(ucrt_wcserror_s(mut crt, a.rcx, a.rdx, arg_i32(a.r8))) // _wcserror_s
-        326u64 => res_u64(ucrt_strftime_common(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true)) // _wcsftime_l
+        326u64 => res_u64(ucrt_strftime_common_with_io(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true)) // _wcsftime_l
         327u64 => res_i32(ucrt_wide_coll_l(state, mut crt, a.rcx, a.rdx, .None, true, a.r8)) // _wcsicoll_l
         328u64 => res_i32(ucrt_wide_coll_l(state, mut crt, a.rcx, a.rdx, .Some(a.r8), false, a.r9)) // _wcsncoll_l
         329u64 => res_i32(ucrt_wide_coll_l(state, mut crt, a.rcx, a.rdx, .Some(a.r8), true, a.r9)) // _wcsnicoll_l
@@ -595,6 +596,7 @@ priv fn dispatch_band_4(
     x: win32_crt.Win64XmmArgs,
 ) -> UcrtSysDispatchResult needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
@@ -616,7 +618,7 @@ priv fn dispatch_band_4(
         494u64 => res_f32(std.f32.hypot(x.f32(0u64), x.f32(1u64))) // hypotf
         495u64 => res_i32(ucrt_ilogb(x.f64(0u64))) // ilogb
         496u64 => res_i32(ucrt_ilogb(x.f64(0u64))) // ilogbl
-        497u64 => res_i32(win32_crt.crt_wctype_test(arg_u16(a.rcx), arg_u16(a.rdx))) // is_wctype
+        497u64 => res_i32(ucrt_is_wctype(arg_u16(a.rcx), arg_u16(a.rdx))) // is_wctype
         498u64 => res_i32(ucrt_isleadbyte_l(state, arg_i32(a.rcx), 0u64)) // isleadbyte
         499u64 => res_i32(if std.f64.is_nan(x.f64(0u64)) { 1i32 } else { 0i32 }) // isnan
         500u64 => res_f32(ucrt_ldexpf(mut crt, x.f32(0u64), arg_i32(a.rdx))) // ldexpf
@@ -677,7 +679,7 @@ priv fn dispatch_band_4(
         555u64 => res_u32(ucrt_towctrans(arg_u16(a.rcx), arg_u16(a.rdx)).to_u32()) // towctrans
         556u64 => res_f64(std.f64.trunc(x.f64(0u64))) // truncl
         557u64 => res_outcome(ucrt_unexpected(state, mut crt)) // unexpected
-        558u64 => res_u64(ucrt_strftime_common(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, 0u64, true)) // wcsftime
+        558u64 => res_u64(ucrt_strftime_common_with_io(mut state, mut crt, a.rcx, a.rdx, a.r8, a.r9, 0u64, true)) // wcsftime
         559u64 => res_u32(ucrt_wctrans(a.rcx).to_u32()) // wctrans
         560u64 => res_u32(ucrt_wctype(a.rcx).to_u32()) // wctype
         _ => dispatch_unimplemented()

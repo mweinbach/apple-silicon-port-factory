@@ -44,7 +44,18 @@ priv fn fls_slot_key(tid: u32, slot: u32) -> u64 {
 
 priv fn host_fls_alloc(mut st: MsvcrtExtState) -> u32 needs { MsvcrtExtHost } {
     if MsvcrtExtHost.fls_alloc() is .Some(idx) {
+        if idx == 0u32 {
+            // MSVC CRT callers require `__get_flsindex()` / `__get_tlsindex()` to be non-zero
+            // (Windows reserves FLS slot 0 for the process CRT/thread-init callback).
+            if MsvcrtExtHost.fls_alloc() is .Some(next) {
+                return next
+            }
+            return win32_abi_core.TLS_OUT_OF_INDEXES
+        }
         return idx
+    }
+    if st.next_fls_slot == 0u32 {
+        st.next_fls_slot = 1u32
     }
     let idx = st.next_fls_slot
     if idx == win32_abi_core.TLS_OUT_OF_INDEXES {

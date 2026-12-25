@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Behavioral unit tests for `win32_ucrt_sys`: `ucrt_is_wctype` BMP/Latin-1/tab
+/// flags, `ucrt_findclose` sentinel validation, `ucrt_wcreate_locale` codepage
+/// `pctype` & `mbcinfo` layout, and `EFAULT` on denied cross-page outputs in
+/// `ucrt_get_daylight` / `ucrt_get_dstbias` / `ucrt_get_tzname` / `ucrt_strftime_common`.
+namespace win32_ucrt_sys
+
+test "ucrt_is_wctype matches MSVC _wctype bitmasks across ASCII Latin-1 and BMP" {
+    assert ucrt_is_wctype(0x0000u16, 0xFFFFu16) == 0x20i32
+    assert ucrt_is_wctype(0x0009u16, 0xFFFFu16) == 0x28i32 // tab clears _BLANK
+    assert ucrt_is_wctype(0x000Au16, 0xFFFFu16) == 0x28i32
+    assert ucrt_is_wctype(0x0020u16, 0xFFFFu16) == 0x48i32
+    assert ucrt_is_wctype(0x0021u16, 0xFFFFu16) == 0x10i32
+    assert ucrt_is_wctype(0x0035u16, 0xFFFFu16) == 0x84i32
+    assert ucrt_is_wctype(0x0041u16, 0xFFFFu16) == 0x181i32 // 'A'
+    assert ucrt_is_wctype(0x007Au16, 0xFFFFu16) == 0x102i32 // 'z'
+    assert ucrt_is_wctype(0x0085u16, 0xFFFFu16) == 0x28i32
+    assert ucrt_is_wctype(0x00A0u16, 0xFFFFu16) == 0x08i32
+    assert ucrt_is_wctype(0x00AAu16, 0xFFFFu16) == 0x112i32
+    assert ucrt_is_wctype(0x00ADu16, 0xFFFFu16) == 0x30i32
+    assert ucrt_is_wctype(0x00B2u16, 0xFFFFu16) == 0x14i32
+    assert ucrt_is_wctype(0x00D7u16, 0xFFFFu16) == 0x10i32
+    assert ucrt_is_wctype(0x00E4u16, 0xFFFFu16) == 0x102i32
+    assert ucrt_is_wctype(0x00FFu16, 0xFFFFu16) == 0x102i32
+    assert ucrt_is_wctype(0x03A9u16, 0xFFFFu16) == 0x101i32
+    assert ucrt_is_wctype(0x3000u16, 0xFFFFu16) == 0x48i32
+    assert ucrt_is_wctype(0x3042u16, 0xFFFFu16) == 0x100i32
+    assert ucrt_is_wctype(0xFFFFu16, 0xFFFFu16) == 0i32
+}
+
+test "ucrt_findclose rejects zero and INVALID_HANDLE_VALUE with ENOENT" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer { crt.destroy() }
+        assert ucrt_findclose(mut crt, 0u64) == -1i32
+        assert get_errno(mut crt) == ENOENT
+        let _ = win32_crt.crt_set_errno(mut crt, 0i32)
+        assert ucrt_findclose(mut crt, (-1i64).cast_unsigned()) == -1i32
+        assert get_errno(mut crt) == ENOENT
+    }
+}
+
+test "ucrt_wcreate_locale populates CP932 CP1252 and UTF8 pctype tables and mbcinfo" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let sys = UcrtSysState.new()?
+        let page = t_alloc(4096u64)
+        defer {
+            t_free(page, 4096u64)
+            sys.destroy()
+        }
+
+        let s_ja = page + 16u64
+        let s_de = page + 64u64
+        let s_utf = page + 112u64
+        t_put_wstr(s_ja, "ja-JP")
+        t_put_wstr(s_de, "de-DE")
+        t_put_wstr(s_utf, ".UTF8")
+
+        let ja = ucrt_wcreate_locale(mut sys, 2i32, s_ja)
+        assert ja != 0u64
+        let ja_info = port_guest_mem.GuestMemSys.rd_u64(ja)
+        let ja_mb = port_guest_mem.GuestMemSys.rd_u64(ja + 8u64)
+        let ja_pctype = port_guest_mem.GuestMemSys.rd_u64(ja_info)
+        assert (port_guest_mem.GuestMemSys.rd_u16(ja_pctype + 0x82u64 * 2u64) & 0x8000u16) != 0u16
+        assert port_guest_mem.GuestMemSys.rd_u32(ja_mb + 12u64) == 0x0411u32
+        assert port_guest_mem.GuestMemSys.rd_u16(ja_mb + 16u64) == 0x8260u16
+        assert port_guest_mem.GuestMemSys.rd_u16(ja_mb + 18u64) == 0x8279u16
+        assert port_guest_mem.GuestMemSys.rd_u16(ja_mb + 20u64) == 0x0021u16
+
+        let de = ucrt_wcreate_locale(mut sys, 0i32, s_de)
+        assert de != 0u64
+        let de_info = port_guest_mem.GuestMemSys.rd_u64(de)
+        let de_pctype = port_guest_mem.GuestMemSys.rd_u64(de_info)
+        assert port_guest_mem.GuestMemSys.rd_u16(de_pctype - 2u64) == 0u16
+        assert (port_guest_mem.GuestMemSys.rd_u16(de_pctype + 0xE4u64 * 2u64) & 0x0100u16) != 0u16
+
+        let utf = ucrt_wcreate_locale(mut sys, 0i32, s_utf)
+        assert utf != 0u64
+        let utf_info = port_guest_mem.GuestMemSys.rd_u64(utf)
+        let utf_pctype = port_guest_mem.GuestMemSys.rd_u64(utf_info)
+        for v in 128u64..256u64 {
+            let want: u16 = if v >= 0xC2u64 && v <= 0xF4u64 { 0x8000u16 } else { 0u16 }
+            assert port_guest_mem.GuestMemSys.rd_u16(utf_pctype + v * 2u64) == want
+        }
+    }
+}
+
+test "ucrt tz and strftime helpers return EFAULT across denied 4 KiB subpage" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let span = std.num.max(port_guest_mem.page_size(), SUBPAGE_HOST_LEN)
+        let block = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let crt = win32_crt.CrtState.default_state()?
+        let sys = UcrtSysState.new()?
+        let aux = t_alloc(4096u64)
+        defer {
+            t_free(aux, 4096u64)
+            sys.destroy()
+            crt.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(block, span)).is_ok()
+        }
+        let edge = block + SUBPAGE_DENY_LO
+        let len_va = aux + 16u64
+        let fmt_va = aux + 64u64
+        let tm_va = aux + 128u64
+        t_put_cstr(fmt_va, "%Y")
+        for i in 0u64..36u64 {
+            port_guest_mem.GuestMemSys.wr_u8(tm_va + i, 0u8)
+        }
+        provide { MockSubpageIoUcrt(block, backing, true) } {
+            assert ucrt_get_timezone_with_io(mut sys, mut crt, edge - 3u64) == EFAULT
+            assert ucrt_get_daylight_with_io(mut sys, mut crt, edge - 3u64) == EFAULT
+            assert ucrt_get_dstbias_with_io(mut sys, mut crt, edge - 3u64) == EFAULT
+            assert ucrt_get_tzname_with_io(mut sys, mut crt, len_va, edge - 3u64, 8u64, 0i32) == EFAULT
+            assert ucrt_get_tzname_with_io(mut sys, mut crt, len_va, edge - 4u64, 8u64, 0i32) == 0i32
+            let _ = win32_crt.crt_set_errno(mut crt, 0i32)
+            assert ucrt_strftime_common_with_io(mut sys, mut crt, edge - 4u64, 16u64, fmt_va, tm_va, 0u64, false) == 0u64
+            assert get_errno(mut crt) == EFAULT
+            assert ucrt_strftime_common_with_io(mut sys, mut crt, edge - 5u64, 16u64, fmt_va, tm_va, 0u64, false) == 4u64
+        }
+    }
+}

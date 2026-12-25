@@ -9,6 +9,70 @@ namespace win32_wldap32
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
+priv fn init_session_str(
+    mut st: WldapState,
+    host: str,
+    port_arg: u32,
+    ssl: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let port = if port_arg != 0u32 {
+        port_arg
+    } else if ssl {
+        LDAP_SSL_PORT
+    } else {
+        LDAP_PORT
+    }
+    let ld_va = heap_alloc_bytes(mut st, LDAP_STRUCT_SIZE, false)
+    let host_va_a = heap_alloc_str(mut st, host, false, false)
+    if ld_va == 0u64 || host_va_a == 0u64 {
+        heap_free_raw(mut st, host_va_a)
+        heap_free_raw(mut st, ld_va)
+        st.last_error = LDAP_NO_MEMORY
+        return 0u64
+    }
+    let u32_opts = clone_u32_map(st.default_u32_opts)
+    u32_opts.insert(LDAP_OPT_SSL, if ssl { LDAP_OPT_ON } else { LDAP_OPT_OFF })
+    let ver = u32_opts.get_cloned(LDAP_OPT_PROTOCOL_VERSION) ?? LDAP_VERSION3
+    let deref = u32_opts.get_cloned(LDAP_OPT_DEREF) ?? 0u32
+    let tlim = u32_opts.get_cloned(LDAP_OPT_TIMELIMIT) ?? 0u32
+    let slim = u32_opts.get_cloned(LDAP_OPT_SIZELIMIT) ?? 0u32
+    let u64_opts = clone_u64_map(st.default_u64_opts)
+    let str_opts = clone_str_map(st.default_str_opts)
+    let session = LdapSession {
+        host: host.clone()
+        host_va_a
+        host_va_w: 0u64
+        port
+        ssl
+        last_error: LDAP_SUCCESS
+        msgid: 0u32
+        u32_opts: move u32_opts
+        u64_opts: move u64_opts
+        str_opts: move str_opts
+    }
+    let res = try st.handles.insert(.Other, move session)
+    match res {
+        .Ok(raw) => {
+            let _ = guest_wr_u64(ld_va + LDAP_OFF_HOST, host_va_a)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_VERSION, ver)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_DEREF, deref)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_TIMELIMIT, tlim)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_SIZELIMIT, slim)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_ERRNO, LDAP_SUCCESS)
+            let _ = guest_wr_u32(ld_va + LDAP_OFF_MSGID, 0u32)
+            st.session_vas.insert(ld_va, raw)
+            st.last_error = LDAP_SUCCESS
+            ld_va
+        }
+        .Err(_) => {
+            heap_free_raw(mut st, host_va_a)
+            heap_free_raw(mut st, ld_va)
+            st.last_error = LDAP_NO_MEMORY
+            0u64
+        }
+    }
+}
+
 priv fn init_session(
     mut st: WldapState,
     host_va: u64,
@@ -24,37 +88,7 @@ priv fn init_session(
         st.last_error = LDAP_PARAM_ERROR
         return 0u64
     }
-    let port = if port_arg != 0u32 {
-        port_arg
-    } else if ssl {
-        LDAP_SSL_PORT
-    } else {
-        LDAP_PORT
-    }
-    let u32_opts = clone_u32_map(st.default_u32_opts)
-    u32_opts.insert(LDAP_OPT_SSL, if ssl { LDAP_OPT_ON } else { LDAP_OPT_OFF })
-    let u64_opts = clone_u64_map(st.default_u64_opts)
-    let str_opts = clone_str_map(st.default_str_opts)
-    let session = LdapSession {
-        host
-        port
-        ssl
-        last_error: LDAP_SUCCESS
-        u32_opts: move u32_opts
-        u64_opts: move u64_opts
-        str_opts: move str_opts
-    }
-    let res = try st.handles.insert(.Other, move session)
-    match res {
-        .Ok(raw) => {
-            st.last_error = LDAP_SUCCESS
-            encode_ldap_handle(raw)
-        }
-        .Err(_) => {
-            st.last_error = LDAP_NO_MEMORY
-            0u64
-        }
-    }
+    init_session_str(mut st, host, port_arg, ssl)
 }
 
 /// `ldap_init` / `ldap_initA` (deferred connection; allocates tagged session handle).
@@ -103,13 +137,74 @@ pub fn ldap_open_offline(mut st: WldapState) -> u64 {
     0u64
 }
 
+/// `ldap_open{,A,W}` / `cldap_open{,A,W}` — with `NULL` host allocates a
+/// deferred local `LDAP` session targeting `"localhost"` without faking a TCP
+/// connection; with a non-null remote host returns `NULL` + `LDAP_SERVER_DOWN`.
+pub fn ldap_open_local(
+    mut st: WldapState,
+    host_va: u64,
+    port: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        st.last_error = LDAP_LOCAL_ERROR
+        return 0u64
+    }
+    if host_va == 0u64 {
+        return init_session_str(mut st, "localhost", port, false)
+    }
+    ldap_open_offline(mut st)
+}
+
 /// `ldap_unbind` / `ldap_unbind_s` — closes a live `LDAP*` session handle.
 pub fn ldap_unbind(mut st: WldapState, ld: u64) -> u32 {
     let .Some(raw) = resolve_live_raw(st, ld) else {
         st.last_error = LDAP_PARAM_ERROR
         return LDAP_PARAM_ERROR
     }
+    let _ = st.session_vas.remove(ld)
+    let drop_pages: Vec<u64> = Vec.new()
+    for k in st.paged_searches.keys_view() {
+        if st.paged_searches.get_cloned(k) == .Some(ld) {
+            drop_pages.push(k)
+        }
+    }
+    for k in drop_pages {
+        let _ = st.paged_searches.remove(k)
+    }
     let _ = (try st.handles.close(raw)).is_ok()
+    st.last_error = LDAP_SUCCESS
+    LDAP_SUCCESS
+}
+
+/// `ldap_unbind` / `ldap_unbind_s` releasing guest `LDAP` & borrowed host buffers.
+pub fn ldap_unbind_mem(mut st: WldapState, ld: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = resolve_live_raw(st, ld) else {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let is_va = st.session_vas.remove(ld).is_some()
+    let host_a: u64 = 0u64
+    let host_w: u64 = 0u64
+    if st.handles.get(raw) is .Some(s) {
+        host_a = s.host_va_a
+        host_w = s.host_va_w
+    }
+    let drop_pages: Vec<u64> = Vec.new()
+    for k in st.paged_searches.keys_view() {
+        if st.paged_searches.get_cloned(k) == .Some(ld) {
+            drop_pages.push(k)
+        }
+    }
+    for k in drop_pages {
+        let _ = st.paged_searches.remove(k)
+        heap_free_raw(mut st, k)
+    }
+    let _ = (try st.handles.close(raw)).is_ok()
+    heap_free_raw(mut st, host_a)
+    heap_free_raw(mut st, host_w)
+    if is_va {
+        heap_free_raw(mut st, ld)
+    }
     st.last_error = LDAP_SUCCESS
     LDAP_SUCCESS
 }
@@ -139,6 +234,60 @@ pub fn ldap_cleanup(mut st: WldapState) -> u32 {
     LDAP_SUCCESS
 }
 
+/// `ldap_startup(version, Instance)` validating `LDAP_VERSION_INFO` and issuing
+/// a distinct opaque instance handle tracked until `ldap_cleanup_ex`.
+pub fn ldap_startup_ex(
+    mut st: WldapState,
+    version_va: u64,
+    instance_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        st.last_error = LDAP_LOCAL_ERROR
+        return LDAP_LOCAL_ERROR
+    }
+    if version_va == 0u64 || instance_out_va == 0u64 {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let .Some(lv_size) = guest_rd_u32(version_va) else {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let .Some(lv_major) = guest_rd_u32(version_va + 4u64) else {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    if guest_rd_u32(version_va + 8u64).is_none() {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    if lv_size != 12u32 || lv_major > LAPI_MAJOR_VER1 {
+        let _ = guest_wr_u64(instance_out_va, 0u64)
+        st.last_error = LDAP_OPERATIONS_ERROR
+        return LDAP_OPERATIONS_ERROR
+    }
+    let id = st.next_startup_id
+    st.next_startup_id += 1u64
+    let handle = LDAP_HANDLE_TAG | (id & LDAP_HANDLE_PAYLOAD_MASK)
+    if !guest_wr_u64(instance_out_va, handle) {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    let _ = st.startup_handles.insert(handle)
+    st.last_error = LDAP_SUCCESS
+    LDAP_SUCCESS
+}
+
+/// `ldap_cleanup(hInstance)` validating and removing a live startup handle.
+pub fn ldap_cleanup_ex(mut st: WldapState, instance: u64) -> u32 {
+    if st.destroyed || instance == 0u64 || !st.startup_handles.remove(instance) {
+        st.last_error = LDAP_PARAM_ERROR
+        return LDAP_PARAM_ERROR
+    }
+    st.last_error = LDAP_SUCCESS
+    LDAP_SUCCESS
+}
+
 // ---------------------------------------------------------------------------
 // Options (`ldap_set_option{,A,W}` / `ldap_get_option{,A,W}`)
 // ---------------------------------------------------------------------------
@@ -151,11 +300,13 @@ priv enum OptKind {
     Str
     ReadOnlyDesc
     ReadOnlyHostReachable
+    ReadOnlyApiInfo
     Unknown
 }
 
 priv fn classify_opt(option: u32) -> OptKind {
     match option {
+        LDAP_OPT_API_INFO => .ReadOnlyApiInfo
         LDAP_OPT_DEREF
         | LDAP_OPT_SIZELIMIT
         | LDAP_OPT_TIMELIMIT
@@ -242,6 +393,19 @@ pub fn ldap_set_option(
                             s.last_error = val
                         }
                     }
+                    if st.session_vas.contains(ld) {
+                        if option == LDAP_OPT_PROTOCOL_VERSION {
+                            let _ = guest_wr_u32(ld + LDAP_OFF_VERSION, val)
+                        } else if option == LDAP_OPT_DEREF {
+                            let _ = guest_wr_u32(ld + LDAP_OFF_DEREF, val)
+                        } else if option == LDAP_OPT_TIMELIMIT {
+                            let _ = guest_wr_u32(ld + LDAP_OFF_TIMELIMIT, val)
+                        } else if option == LDAP_OPT_SIZELIMIT {
+                            let _ = guest_wr_u32(ld + LDAP_OFF_SIZELIMIT, val)
+                        } else if option == LDAP_OPT_ERROR_NUMBER {
+                            let _ = guest_wr_u32(ld + LDAP_OFF_ERRNO, val)
+                        }
+                    }
                 }
                 .None => st.default_u32_opts.insert(option, val)
             }
@@ -255,9 +419,18 @@ pub fn ldap_set_option(
                 invalue_va.to_u32()
             } else {
                 let .Some(v) = guest_rd_u32(invalue_va) else {
-                    return set_session_error(mut st, ld, LDAP_PARAM_ERROR)
+                    return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
                 }
                 v
+            }
+            if option == LDAP_OPT_SSL && val != 0u32 {
+                let already_ssl = match raw_opt {
+                    .Some(raw) => if st.handles.get(raw) is .Some(s) { s.ssl } else { false }
+                    .None => false
+                }
+                if !already_ssl {
+                    return set_session_error_mem(mut st, ld, LDAP_NOT_SUPPORTED)
+                }
             }
             match raw_opt {
                 .Some(raw) => {
@@ -286,15 +459,43 @@ pub fn ldap_set_option(
             LDAP_SUCCESS
         }
         .Str => {
-            let .Some(text) = read_guest_zstr(invalue_va, wide) else {
-                return set_session_error(mut st, ld, LDAP_PARAM_ERROR)
+            let src_va: u64 = if option == LDAP_OPT_HOST_NAME {
+                if invalue_va == 0u64 {
+                    return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+                }
+                let .Some(p) = guest_rd_u64(invalue_va) else {
+                    return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+                }
+                p
+            } else {
+                invalue_va
+            }
+            let .Some(text) = read_guest_zstr(src_va, wide) else {
+                return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
             }
             match raw_opt {
                 .Some(raw) => {
-                    let _ = st.handles.get_mut(raw) { mut s =>
-                        if option == LDAP_OPT_HOST_NAME {
+                    if option == LDAP_OPT_HOST_NAME {
+                        let new_a = heap_alloc_str(mut st, text, false, false)
+                        if new_a == 0u64 {
+                            return set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+                        }
+                        let old_a: u64 = 0u64
+                        let old_w: u64 = 0u64
+                        let _ = st.handles.get_mut(raw) { mut s =>
+                            old_a = s.host_va_a
+                            old_w = s.host_va_w
                             s.host = text.clone()
-                        } else {
+                            s.host_va_a = new_a
+                            s.host_va_w = 0u64
+                        }
+                        heap_free_raw(mut st, old_a)
+                        heap_free_raw(mut st, old_w)
+                        if st.session_vas.contains(ld) {
+                            let _ = guest_wr_u64(ld + LDAP_OFF_HOST, new_a)
+                        }
+                    } else {
+                        let _ = st.handles.get_mut(raw) { mut s =>
                             s.str_opts.insert(option, text.clone())
                         }
                     }
@@ -304,8 +505,9 @@ pub fn ldap_set_option(
             st.last_error = LDAP_SUCCESS
             LDAP_SUCCESS
         }
+        .ReadOnlyApiInfo => set_session_error_mem(mut st, ld, LDAP_UNWILLING_TO_PERFORM)
         .ReadOnlyDesc | .ReadOnlyHostReachable | .Unknown => {
-            set_session_error(mut st, ld, LDAP_PARAM_ERROR)
+            set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
         }
     }
 }
@@ -381,6 +583,33 @@ pub fn ldap_get_option(
             LDAP_SUCCESS
         }
         .Str => {
+            if option == LDAP_OPT_HOST_NAME {
+                if raw_opt is .Some(raw) {
+                    let borrowed: u64 = 0u64
+                    let host_copy: str = ""
+                    if st.handles.get(raw) is .Some(s) {
+                        borrowed = if wide { s.host_va_w } else { s.host_va_a }
+                        host_copy = s.host.clone()
+                    } else {
+                        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+                    }
+                    if borrowed == 0u64 && wide {
+                        let nw = heap_alloc_str(mut st, host_copy, true, false)
+                        if nw == 0u64 {
+                            return set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+                        }
+                        let _ = st.handles.get_mut(raw) { mut s =>
+                            s.host_va_w = nw
+                        }
+                        borrowed = nw
+                    }
+                    if !guest_wr_u64(outvalue_va, borrowed) {
+                        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+                    }
+                    st.last_error = LDAP_SUCCESS
+                    return LDAP_SUCCESS
+                }
+            }
             let text_opt: Option<str> = match raw_opt {
                 .Some(raw) => {
                     if st.handles.get(raw) is .Some(s) {
@@ -413,6 +642,25 @@ pub fn ldap_get_option(
                 let _ = heap_free_tracked(mut st, ptr)
                 return set_session_error(mut st, ld, LDAP_PARAM_ERROR)
             }
+            st.last_error = LDAP_SUCCESS
+            LDAP_SUCCESS
+        }
+        .ReadOnlyApiInfo => {
+            let .Some(info_ver) = guest_rd_u32(outvalue_va) else {
+                return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+            }
+            if info_ver != LDAP_API_INFO_VERSION || !valid_guest_span(outvalue_va, 40u64) {
+                return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+            }
+            let vendor_va = heap_alloc_str(mut st, LDAP_VENDOR_NAME, wide, true)
+            if vendor_va == 0u64 {
+                return set_session_error_mem(mut st, ld, LDAP_NO_MEMORY)
+            }
+            let _ = guest_wr_u32(outvalue_va + 4u64, LDAP_API_VERSION)
+            let _ = guest_wr_u32(outvalue_va + 8u64, LDAP_VERSION_MAX)
+            let _ = guest_wr_u64(outvalue_va + 16u64, 0u64)
+            let _ = guest_wr_u64(outvalue_va + 24u64, vendor_va)
+            let _ = guest_wr_u32(outvalue_va + 32u64, LDAP_VENDOR_VERSION)
             st.last_error = LDAP_SUCCESS
             LDAP_SUCCESS
         }
@@ -557,7 +805,11 @@ pub fn ldap_create_page_control(
     wide: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if resolve_live_raw(st, ld).is_none() || out_control_va == 0u64 {
-        return set_session_error(mut st, ld, LDAP_PARAM_ERROR)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
+    }
+    if page_size >= 0x8000_0000u32 {
+        let _ = guest_wr_u64(out_control_va, 0u64)
+        return set_session_error_mem(mut st, ld, LDAP_PARAM_ERROR)
     }
     let cookie: Vec<u8> = Vec.new()
     if cookie_va != 0u64 {
@@ -780,6 +1032,7 @@ pub fn ldap_msgfree(mut st: WldapState, res_va: u64) -> u32 needs { port_guest_m
 
 /// `ber_free` (ordinal 301).
 pub fn ber_free(mut st: WldapState, ber_va: u64, _fbuf: i32) needs { port_guest_mem.GuestMemSys } {
+    ber_release_handle(mut st, ber_va)
     let _ = heap_free_tracked(mut st, ber_va)
 }
 

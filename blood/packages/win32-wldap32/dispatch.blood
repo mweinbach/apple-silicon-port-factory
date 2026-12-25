@@ -336,13 +336,28 @@ pub fn export_entries() -> Vec<WldapExportEntry> {
     out
 }
 
-/// Return all 245 fixed ordinal mappings in ascending ordinal order.
+/// Map an unsuffixed ANSI alias slot `id` (e.g. `ldap_open`) to its canonical
+/// `*A` slot (`ldap_openA`) when one exists, so both exports share one thunk VA.
+pub fn canonical_alias_id(id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT {
+        return id
+    }
+    let name = WLDAP32_EXPORT_NAMES[idx]
+    if name.ends_with("A") || name.ends_with("W") {
+        return id
+    }
+    export_id_by_name("${name}A") ?? id
+}
+
+/// Return all 245 fixed ordinal mappings in ascending ordinal order, with
+/// unsuffixed ANSI aliases pointing at their canonical `*A` slot `id`.
 pub fn export_ordinals() -> Vec<WldapOrdinalEntry> {
     let out: Vec<WldapOrdinalEntry> = Vec.with_capacity(EXPORT_COUNT)
     for i in 0u64..EXPORT_COUNT {
         out.push(WldapOrdinalEntry {
             ordinal: WLDAP32_EXPORT_ORDINALS[i]
-            id: i.to_u32()
+            id: canonical_alias_id(i.to_u32())
             name: WLDAP32_EXPORT_NAMES[i]
         })
     }
@@ -429,17 +444,19 @@ pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
 }
 
 /// Register all 245 `wldap32.dll` exports (both name and fixed ordinal) at
-/// `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+/// `DISPATCH_BASE + canonical_alias_id(id) * DISPATCH_STRIDE`.
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
     for i in 0u64..EXPORT_COUNT {
-        let va = DISPATCH_BASE + i * DISPATCH_STRIDE
+        let canon = canonical_alias_id(i.to_u32()).to_u64()
+        let va = DISPATCH_BASE + canon * DISPATCH_STRIDE
         reg.register_export(DLL_NAME, .Name(WLDAP32_EXPORT_NAMES[i]), .FnPtr(va))
         reg.register_export(DLL_NAME, .Ordinal(WLDAP32_EXPORT_ORDINALS[i]), .FnPtr(va))
     }
 }
 
 /// Register all 245 `wldap32.dll` exports (both name and fixed ordinal) at
-/// `base + id * stride`, validating the entire range before mutating `reg`.
+/// `base + canonical_alias_id(id) * stride`, validating the entire range before
+/// mutating `reg`.
 pub fn register_exports_at(
     mut reg: win32_abi_core.DllRegistry,
     base: u64,
@@ -458,7 +475,8 @@ pub fn register_exports_at(
         std.Overflow { .. } => fail .AddressOverflow
     }
     for i in 0u64..EXPORT_COUNT {
-        let va = base + i * stride
+        let canon = canonical_alias_id(i.to_u32()).to_u64()
+        let va = base + canon * stride
         reg.register_export(DLL_NAME, .Name(WLDAP32_EXPORT_NAMES[i]), .FnPtr(va))
         reg.register_export(DLL_NAME, .Ordinal(WLDAP32_EXPORT_ORDINALS[i]), .FnPtr(va))
     }
@@ -480,7 +498,7 @@ pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) 
     Win64Args { rcx, rdx, r8, r9, stack_args_va: stack_va }
 }
 
-priv fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     match index {
         0u64 => a.rcx
         1u64 => a.rdx
@@ -497,15 +515,15 @@ priv fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gu
     }
 }
 
-priv fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
     (a.arg(index) & 0xFFu64).to_u8()
 }
 
-priv fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     (a.arg(index) & LOW_U32_MASK).to_u32()
 }
 
-priv fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
     a.u32(index).cast_signed()
 }
 
@@ -518,63 +536,155 @@ pub fn dispatch_by_id(
     if id.to_u64() >= EXPORT_COUNT {
         return .None
     }
-    let rax: u64 = match id {
-        0u32 | 33u32 | 34u32 | 36u32 | 37u32 | 38u32 | 41u32 | 49u32 | 52u32 | 53u32 | 54u32 | 55u32 | 57u32 | 58u32 | 61u32 | 62u32 | 63u32 | 72u32 | 73u32 | 74u32 | 75u32 | 76u32 | 98u32 | 99u32 | 100u32 | 101u32 | 102u32 | 142u32 | 143u32 | 144u32 | 145u32 | 146u32 | 149u32 | 150u32 | 153u32 | 154u32 | 175u32 | 176u32 | 177u32 | 204u32 | 205u32 | 231u32 | 233u32 | 243u32 | 244u32 => fail_net_code(mut st, args.arg(0u64)).to_u64()
-        1u32 | 8u32 | 9u32 | 12u32 | 13u32 | 31u32 | 32u32 | 45u32 | 48u32 | 50u32 | 56u32 | 59u32 | 60u32 | 64u32 | 65u32 | 93u32 | 94u32 | 137u32 | 138u32 | 147u32 | 148u32 | 151u32 | 152u32 | 178u32 | 179u32 | 202u32 | 203u32 => fail_net_msgid(mut st, args.arg(0u64)).to_u64()
+    let a0 = args.arg(0u64)
+    let rax: u64 = if id < 120u32 {
+        dispatch_low(mut st, id, args)
+    } else {
+        dispatch_high(mut st, id, args)
+    }
+    sync_ld_errno(st, a0)
+    .Some(rax)
+}
+
+priv fn dispatch_low(
+    mut st: WldapState,
+    id: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match id {
+        0u32 | 49u32 => fail_net_code(mut st, args.arg(0u64)).to_u64()
+        48u32 => fail_net_msgid(mut st, args.arg(0u64)).to_u64()
         2u32 => ldap_get_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), true).to_u64()
-        3u32 | 35u32 => ldap_unbind(mut st, args.arg(0u64)).to_u64()
+        3u32 | 35u32 => ldap_unbind_mem(mut st, args.arg(0u64)).to_u64()
         4u32 => ldap_set_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), true).to_u64()
         5u32 => ldap_get_last_error(st).to_u64()
-        6u32 | 14u32 | 17u32 | 44u32 | 158u32 | 159u32 => ldap_open_offline(mut st)
+        6u32 | 14u32 | 17u32 | 44u32 => ldap_open_local(mut st, args.arg(0u64), args.u32(1u64))
         7u32 => ldap_map_error_to_win32(args.u32(0u64)).to_u64()
-        10u32 => set_session_error(mut st, args.arg(0u64), LDAP_PARAM_ERROR).to_u64()
+        10u32 => ldap_result2error_op(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
         11u32 | 106u32 => ldap_err2string(mut st, args.u32(0u64), false)
-        15u32 | 16u32 | 19u32 | 22u32 | 23u32 | 24u32 | 117u32 | 121u32 | 122u32 | 128u32 | 129u32 | 130u32 | 131u32 | 155u32 | 156u32 | 157u32 | 193u32 | 194u32 | 195u32 => fail_ptr(mut st, args.arg(0u64), LDAP_PARAM_ERROR)
+        15u32 | 16u32 | 19u32 | 22u32 | 23u32 | 24u32 | 117u32 => fail_ptr(mut st, args.arg(0u64), LDAP_PARAM_ERROR)
         18u32 => ldap_utf8_to_unicode(args.arg(0u64), args.i32(1u64), args.arg(2u64), args.i32(3u64)).to_i64().cast_unsigned()
-        20u32 | 28u32 | 103u32 | 110u32 | 111u32 | 216u32 | 217u32 | 220u32 | 221u32 | 229u32 => fail_ptr(mut st, 0u64, LDAP_NOT_SUPPORTED)
+        20u32 => ldap_dn2ufn_op(mut st, args.arg(0u64), false)
+        103u32 => ldap_dn2ufn_op(mut st, args.arg(0u64), true)
+        28u32 | 110u32 | 111u32 => fail_ptr(mut st, 0u64, LDAP_NOT_SUPPORTED)
         21u32 | 115u32 | 116u32 => fail_first_attribute(mut st, args.arg(0u64), args.arg(2u64))
         25u32 | 84u32 => count_entries_or_refs(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
         26u32 | 66u32 | 85u32 | 86u32 => ldap_count_ptr_array(args.arg(0u64)).to_u64()
-        27u32 | 212u32 | 213u32 => ldap_value_free(mut st, args.arg(0u64)).to_u64()
+        27u32 => ldap_value_free(mut st, args.arg(0u64)).to_u64()
         29u32 => fail_result(mut st, args.arg(0u64), args.arg(4u64)).to_u64()
         30u32 => ldap_msgfree(mut st, args.arg(0u64)).to_u64()
-        39u32 | 196u32 | 197u32 => fail_search_s(mut st, args.arg(0u64), args.arg(6u64)).to_u64()
-        40u32 | 198u32 | 199u32 => fail_search_s(mut st, args.arg(0u64), args.arg(7u64)).to_u64()
+        1u32 | 12u32 | 45u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, false, false, false).to_u64()
+        31u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, true, false, false).to_u64()
+        33u32 | 37u32 | 55u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, false, true, false).to_u64()
+        58u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, true, true, false).to_u64()
+        46u32 | 47u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), false, false, true).to_u64()
+        51u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), true, false, true).to_u64()
+        52u32 | 53u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), false, true, true).to_u64()
+        54u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), true, true, true).to_u64()
+        9u32 | 93u32 | 94u32 => ldap_delete_op(mut st, args.arg(0u64), 0u64, false, false).to_u64()
+        36u32 | 101u32 | 102u32 => ldap_delete_op(mut st, args.arg(0u64), 0u64, true, false).to_u64()
+        95u32 | 96u32 | 97u32 => ldap_delete_op(mut st, args.arg(0u64), args.arg(3u64), false, true).to_u64()
+        98u32 | 99u32 | 100u32 => ldap_delete_op(mut st, args.arg(0u64), args.arg(3u64), true, true).to_u64()
+        13u32 | 56u32 => ldap_modrdn_op(mut st, args.arg(0u64), args.arg(2u64), false).to_u64()
+        38u32 | 57u32 => ldap_modrdn_op(mut st, args.arg(0u64), args.arg(2u64), true).to_u64()
+        32u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, 0u64, false, false, false).to_u64()
+        39u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(6u64), false, true, false).to_u64()
+        40u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(7u64), false, true, false).to_u64()
+        50u32 | 59u32 | 60u32 => ldap_bind_op(mut st, args.arg(0u64), args.u32(3u64), false).to_u64()
+        34u32 | 61u32 | 62u32 => ldap_bind_op(mut st, args.arg(0u64), args.u32(3u64), true).to_u64()
+        63u32 => set_session_error_mem(mut st, args.arg(0u64), LDAP_PARAM_ERROR).to_u64()
+        8u32 | 64u32 | 65u32 => ldap_compare_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, false, false).to_u64()
+        41u32 | 75u32 | 76u32 => ldap_compare_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, true, false).to_u64()
+        67u32 | 69u32 | 70u32 => ldap_compare_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), false, true).to_u64()
+        72u32 | 73u32 | 74u32 => ldap_compare_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), true, true).to_u64()
         42u32 => ldap_unicode_to_utf8(args.arg(0u64), args.i32(1u64), args.arg(2u64), args.i32(3u64)).to_i64().cast_unsigned()
         43u32 => {
             ber_bvfree(mut st, args.arg(0u64))
             0u64
         }
-        46u32 | 47u32 | 51u32 | 112u32 | 113u32 | 114u32 | 139u32 | 140u32 | 141u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(5u64)).to_u64()
-        67u32 | 69u32 | 70u32 | 172u32 | 173u32 | 174u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(7u64)).to_u64()
         68u32 => ldap_value_free_len(mut st, args.arg(0u64)).to_u64()
-        71u32 | 187u32 | 188u32 => 0u64
+        71u32 => 0u64
         77u32 => ldap_connect(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
         78u32 | 79u32 | 80u32 => ldap_control_free(mut st, args.arg(0u64)).to_u64()
-        81u32 | 82u32 | 83u32 | 118u32 | 119u32 | 120u32 => ldap_controls_free(mut st, args.arg(0u64)).to_u64()
+        81u32 | 82u32 | 83u32 | 118u32 | 119u32 => ldap_controls_free(mut st, args.arg(0u64)).to_u64()
         87u32 | 88u32 => ldap_create_page_control(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u8(3u64), args.arg(4u64), false).to_u64()
         89u32 => ldap_create_page_control(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u8(3u64), args.arg(4u64), true).to_u64()
-        95u32 | 96u32 | 97u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(4u64)).to_u64()
+        90u32 | 91u32 => ldap_create_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.u8(2u64), args.arg(3u64), false).to_u64()
+        92u32 => ldap_create_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.u8(2u64), args.arg(3u64), true).to_u64()
+        104u32 => ldap_encode_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u8(3u64), false).to_u64()
+        105u32 => ldap_encode_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u8(3u64), true).to_u64()
         107u32 => ldap_err2string(mut st, args.u32(0u64), true)
-        108u32 | 109u32 | 186u32 | 209u32 | 210u32 | 211u32 => fail_unsupported_code(mut st, 0u64).to_u64()
-        123u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(3u64)).to_u64()
-        124u32 => fail_search_s(mut st, args.arg(0u64), args.arg(5u64)).to_u64()
+        108u32 | 109u32 => fail_unsupported_code(mut st, 0u64).to_u64()
+        112u32 | 113u32 => ldap_extended_op(mut st, args.arg(0u64), args.arg(1u64), 0u64, 0u64, false, false).to_u64()
+        114u32 => ldap_extended_op(mut st, args.arg(0u64), args.arg(1u64), 0u64, 0u64, true, false).to_u64()
+        _ => fail_unsupported_code(mut st, args.arg(0u64)).to_u64()
+    }
+}
+
+priv fn dispatch_high(
+    mut st: WldapState,
+    id: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match id {
+        120u32 => ldap_controls_free(mut st, args.arg(0u64)).to_u64()
+        121u32 | 122u32 | 128u32 | 129u32 | 130u32 | 131u32 | 155u32 | 156u32 | 157u32 => fail_ptr(mut st, args.arg(0u64), LDAP_PARAM_ERROR)
+        123u32 => ldap_get_next_page(mut st, args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64)).to_u64()
+        124u32 => ldap_get_next_page_s(mut st, args.arg(0u64), args.arg(1u64), args.u32(3u64), args.arg(4u64), args.arg(5u64)).to_u64()
         125u32 | 126u32 => ldap_get_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), false).to_u64()
+        127u32 => ldap_get_paged_count(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64)).to_u64()
         132u32 | 133u32 => ldap_init_a(mut st, args.arg(0u64), args.u32(1u64))
         134u32 => ldap_init_w(mut st, args.arg(0u64), args.u32(1u64))
         135u32 | 136u32 | 189u32 => {
             ldap_memfree(mut st, args.arg(0u64))
             0u64
         }
+        137u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, false, false, false).to_u64()
+        138u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, true, false, false).to_u64()
+        139u32 | 140u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), false, false, true).to_u64()
+        141u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), true, false, true).to_u64()
+        142u32 | 143u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), false, true, true).to_u64()
+        144u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(4u64), true, true, true).to_u64()
+        145u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, false, true, false).to_u64()
+        146u32 => ldap_mods_op(mut st, args.arg(0u64), args.arg(2u64), 0u64, true, true, false).to_u64()
+        147u32 | 148u32 | 151u32 | 152u32 => ldap_modrdn_op(mut st, args.arg(0u64), args.arg(2u64), false).to_u64()
+        149u32 | 150u32 | 153u32 | 154u32 => ldap_modrdn_op(mut st, args.arg(0u64), args.arg(2u64), true).to_u64()
+        158u32 | 159u32 => ldap_open_local(mut st, args.arg(0u64), args.u32(1u64))
         160u32 | 161u32 => ldap_parse_page_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), false).to_u64()
         162u32 => ldap_parse_page_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), true).to_u64()
-        181u32 | 182u32 | 183u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(10u64)).to_u64()
-        184u32 | 185u32 | 192u32 => fail_search_s(mut st, args.arg(0u64), args.arg(10u64)).to_u64()
-        190u32 => ldap_startup(mut st, args.arg(0u64)).to_u64()
-        191u32 => ldap_cleanup(mut st).to_u64()
+        166u32 | 167u32 | 168u32 => ldap_parse_result_op(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        169u32 | 170u32 => ldap_parse_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), false).to_u64()
+        171u32 => ldap_parse_sort_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), true).to_u64()
+        172u32 | 173u32 | 174u32 | 175u32 | 176u32 | 177u32 => ldap_rename_ext_op(mut st, args.arg(0u64), args.arg(2u64), args.arg(6u64)).to_u64()
+        178u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, 0u64, false, false, false).to_u64()
+        179u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, 0u64, true, false, false).to_u64()
+        180u32 => ldap_search_abandon_page(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        181u32 | 182u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), args.arg(7u64), true, args.u32(8u64), args.u32(9u64), 0u64, false, false, true).to_u64()
+        183u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), args.arg(7u64), true, args.u32(8u64), args.u32(9u64), 0u64, true, false, true).to_u64()
+        184u32 | 185u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), args.arg(7u64), true, 0u32, args.u32(9u64), args.arg(10u64), false, true, true).to_u64()
+        192u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), args.arg(7u64), true, 0u32, args.u32(9u64), args.arg(10u64), true, true, true).to_u64()
+        186u32 => fail_unsupported_code(mut st, 0u64).to_u64()
+        187u32 | 188u32 => 0u64
+        190u32 => ldap_startup_ex(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        191u32 => ldap_cleanup_ex(mut st, args.arg(0u64)).to_u64()
+        193u32 | 194u32 => ldap_search_init_page(mut st, args.arg(0u64), args.arg(3u64), args.u32(8u64), args.u32(9u64), false)
+        195u32 => ldap_search_init_page(mut st, args.arg(0u64), args.arg(3u64), args.u32(8u64), args.u32(9u64), true)
+        196u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(6u64), false, true, false).to_u64()
+        197u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(6u64), true, true, false).to_u64()
+        198u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(7u64), false, true, false).to_u64()
+        199u32 => ldap_search_op(mut st, args.arg(0u64), args.arg(3u64), 0u64, false, 0u32, 0u32, args.arg(7u64), true, true, false).to_u64()
         200u32 | 201u32 => ldap_set_option(mut st, args.arg(0u64), args.u32(1u64), args.arg(2u64), false).to_u64()
+        202u32 | 203u32 => fail_net_msgid(mut st, args.arg(0u64)).to_u64()
+        204u32 | 205u32 => fail_net_code(mut st, args.arg(0u64)).to_u64()
         206u32 | 207u32 => ldap_sslinit_a(mut st, args.arg(0u64), args.u32(1u64), args.i32(2u64))
         208u32 => ldap_sslinit_w(mut st, args.arg(0u64), args.u32(1u64), args.i32(2u64))
+        209u32 | 210u32 => ldap_ufn2dn_op(mut st, args.arg(0u64), args.arg(1u64), false).to_u64()
+        211u32 => ldap_ufn2dn_op(mut st, args.arg(0u64), args.arg(1u64), true).to_u64()
+        212u32 | 213u32 => ldap_value_free(mut st, args.arg(0u64)).to_u64()
+        214u32 => ldap_check_filter(mut st, args.arg(0u64), args.arg(1u64), false).to_u64()
+        215u32 => ldap_check_filter(mut st, args.arg(0u64), args.arg(1u64), true).to_u64()
+        216u32 => ldap_dn2ufn_op(mut st, args.arg(0u64), false)
+        217u32 => ber_init(mut st, args.arg(0u64))
         218u32 => {
             ber_free(mut st, args.arg(0u64), args.i32(1u64))
             0u64
@@ -583,16 +693,29 @@ pub fn dispatch_by_id(
             ber_bvecfree(mut st, args.arg(0u64))
             0u64
         }
-        222u32 | 223u32 | 224u32 | 225u32 | 226u32 | 227u32 | 228u32 => {
+        220u32 => ber_bvdup(mut st, args.arg(0u64))
+        221u32 => ber_alloc_t(mut st, args.i32(0u64))
+        222u32 => ber_skip_tag(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        223u32 => ber_peek_tag(st, args.arg(0u64), args.arg(1u64)).to_u64()
+        224u32 | 225u32 => {
             st.last_error = LDAP_NOT_SUPPORTED
             LBER_ERROR.to_u64()
         }
-        230u32 | 232u32 => fail_ext_msgid(mut st, args.arg(0u64), args.arg(6u64)).to_u64()
-        240u32 | 241u32 => fail_start_tls(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64)).to_u64()
-        242u32 => fail_ptr(mut st, args.arg(0u64), LDAP_NOT_SUPPORTED)
+        226u32 => ber_flatten(mut st, args.arg(0u64), args.arg(1u64)).to_u64()
+        227u32 => ber_printf(mut st, args).to_u64()
+        228u32 => ber_scanf(mut st, args).to_u64()
+        229u32 => 0u64
+        230u32 | 231u32 | 232u32 | 233u32 => ldap_sasl_bind_op(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.arg(6u64)).to_u64()
+        236u32 => ldap_create_vlv_control(mut st, args.arg(0u64), args.arg(1u64), args.u8(2u64), args.arg(3u64), true).to_u64()
+        237u32 => ldap_create_vlv_control(mut st, args.arg(0u64), args.arg(1u64), args.u8(2u64), args.arg(3u64), false).to_u64()
+        238u32 => ldap_parse_vlv_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.arg(4u64), args.arg(5u64), true).to_u64()
+        239u32 => ldap_parse_vlv_control(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.arg(4u64), args.arg(5u64), false).to_u64()
+        240u32 | 241u32 => ldap_start_tls_op(mut st, args.arg(0u64), args.arg(1u64), args.arg(2u64)).to_u64()
+        242u32 => 0u64
+        243u32 => ldap_extended_op(mut st, args.arg(0u64), args.arg(1u64), args.arg(5u64), args.arg(6u64), true, true).to_u64()
+        244u32 => ldap_extended_op(mut st, args.arg(0u64), args.arg(1u64), args.arg(5u64), args.arg(6u64), false, true).to_u64()
         _ => fail_unsupported_code(mut st, args.arg(0u64)).to_u64()
     }
-    .Some(rax)
 }
 
 /// Dispatch a `wldap32.dll` export by its default `DISPATCH_BASE` synthetic VA.

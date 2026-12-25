@@ -1,0 +1,235 @@
+/// Clean-room MIT/Apache-2.0 unit tests for `CreateStreamOnHGlobal`,
+/// `GetHGlobalFromStream`, 14-slot `IStream` vtable dispatch, `GlobalMemHook`,
+/// `PropVariantClear(VT_VECTOR | ...)`, and `SHGetFileInfo{A,W}` icon locations.
+namespace win32_com_shell
+
+priv fn test_alloc_rw(size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    alloc_scratch(size)
+}
+
+priv fn test_free_rw(va: u64, size: u64) needs { port_guest_mem.GuestMemSys } {
+    free_scratch(va, size)
+}
+
+priv fn call_vtbl_slot(
+    mut state: ComShellState,
+    obj_va: u64,
+    slot: u32,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    rsp: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, GlobalMemHook } {
+    let vtbl = guest_rd_u64(obj_va) ?? 0u64
+    let thunk = guest_rd_u64(vtbl + slot.to_u64() * 8u64) ?? 0u64
+    assert is_istream_vthunk_va(thunk)
+    assert thunk == (istream_vthunk_va(slot) ?? 0u64)
+    let args = Win64Args.from_host_call(obj_va, a1, a2, a3, rsp)
+    match dispatch_istream_va_with_io_and_global(mut state, thunk, args) {
+        .Return(v) => v
+        .Return64(v) => (v & 0xFFFF_FFFFu64).to_u32()
+        _ => 0xDEAD_BEEFu32
+    }
+}
+
+test "IStream CreateStreamOnHGlobal round-trip, seek, resize, clone, copy, stat, GetHGlobal" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_rt_base.GuestIo.Direct,
+        GlobalMemHook.HeapOnly,
+        BcryptRngSys,
+        ComRegistry.Empty,
+        std.sys.MemFs,
+    } {
+        let state = ComShellState.with_drive_c("C:\\")?
+        let sc = test_alloc_rw(8192u64)
+        assert sc != 0u64
+        defer {
+            test_free_rw(sc, 8192u64)
+            state.destroy()
+        }
+        // Unaligned +1 out-pointers everywhere.
+        let ppstm = sc + 1u64
+        let rsp = sc + 4096u64
+        let pcb = sc + 33u64
+        let ppos = sc + 49u64
+        let pstat = sc + 65u64
+        let phg = sc + 161u64
+        let pclone = sc + 177u64
+        let ppstm2 = sc + 193u64
+        let piid = sc + 209u64
+        let ppv = sc + 241u64
+        let wbuf = sc + 512u64
+        let rbuf = sc + 1024u64
+
+        // Null ppstm returns E_POINTER.
+        assert create_stream_on_hglobal_with_global(mut state, 0u64, 1i32, 0u64) == E_POINTER
+        // Create via dispatch (using default GlobalMemHook.HeapOnly).
+        assert dispatch_com_shell_with_io(
+            mut state,
+            "CreateStreamOnHGlobal",
+            Win64Args.from_host_call(0u64, 1u64, ppstm, 0u64, rsp),
+        ) == .Return(S_OK.cast_unsigned())
+        let stm = guest_rd_u64(ppstm) ?? 0u64
+        assert stm != 0u64 && state.live_istream_count() == 1u64
+
+        // QueryInterface for IUnknown, ISequentialStream, IStream, and unknown IID.
+        assert guest_write_guid(piid, IID_IUNKNOWN)
+        assert call_vtbl_slot(mut state, stm, 0u32, piid, ppv, 0u64, rsp) == 0u32
+        assert guest_rd_u64(ppv) == .Some(stm)
+        assert guest_write_guid(piid, IID_ISEQUENTIAL_STREAM)
+        assert call_vtbl_slot(mut state, stm, 0u32, piid, ppv, 0u64, rsp) == 0u32
+        assert guest_write_guid(piid, IID_ISTREAM)
+        assert call_vtbl_slot(mut state, stm, 0u32, piid, ppv, 0u64, rsp) == 0u32
+        assert guest_write_guid(piid, IID_ICLASS_FACTORY)
+        assert call_vtbl_slot(mut state, stm, 0u32, piid, ppv, 0u64, rsp) == E_NOINTERFACE.cast_unsigned()
+        assert guest_rd_u64(ppv) == .Some(0u64)
+        // Release the 3 extra refs (back to 1).
+        assert call_vtbl_slot(mut state, stm, 2u32, 0u64, 0u64, 0u64, rsp) == 3u32
+        assert call_vtbl_slot(mut state, stm, 2u32, 0u64, 0u64, 0u64, rsp) == 2u32
+        assert call_vtbl_slot(mut state, stm, 2u32, 0u64, 0u64, 0u64, rsp) == 1u32
+
+        // Write 5 bytes "Hello".
+        let hello: [u8; 5] = [0x48u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+        assert guest_write_bytes(wbuf, hello)
+        assert call_vtbl_slot(mut state, stm, 4u32, wbuf, 5u64, pcb, rsp) == 0u32
+        assert guest_rd_u32(pcb) == .Some(5u32)
+
+        // Seek past EOF (+3 -> pos 8), write 1 byte '!' -> size 9 with zero gap at [5..8).
+        assert call_vtbl_slot(mut state, stm, 5u32, 3u64, STREAM_SEEK_CUR.to_u64(), ppos, rsp) == 0u32
+        assert guest_rd_u64(ppos) == .Some(8u64)
+        assert guest_wr_u8(wbuf, 0x21u8)
+        assert call_vtbl_slot(mut state, stm, 4u32, wbuf, 1u64, pcb, rsp) == 0u32
+
+        // Negative seek fails with STG_E_SEEKERROR and keeps pos == 9.
+        assert call_vtbl_slot(mut state, stm, 5u32, (-20i64).cast_unsigned(), STREAM_SEEK_CUR.to_u64(), ppos, rsp)
+            == STG_E_SEEKERROR.cast_unsigned()
+        assert call_vtbl_slot(mut state, stm, 5u32, 0u64, STREAM_SEEK_CUR.to_u64(), ppos, rsp) == 0u32
+        assert guest_rd_u64(ppos) == .Some(9u64)
+
+        // Stat reports STGTY_STREAM, cbSize = 9, STGM_READWRITE.
+        assert call_vtbl_slot(mut state, stm, 12u32, pstat, STATFLAG_NONAME.to_u64(), 0u64, rsp) == 0u32
+        assert guest_rd_u32(pstat + 8u64) == .Some(STGTY_STREAM)
+        assert guest_rd_u64(pstat + 16u64) == .Some(9u64)
+        assert guest_rd_u32(pstat + 48u64) == .Some(STGM_READWRITE)
+
+        // Commit/Revert -> S_OK; LockRegion/UnlockRegion -> STG_E_INVALIDFUNCTION.
+        assert call_vtbl_slot(mut state, stm, 8u32, 0u64, 0u64, 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 9u32, 0u64, 0u64, 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 10u32, 0u64, 1u64, 1u64, rsp) == STG_E_INVALIDFUNCTION.cast_unsigned()
+        assert call_vtbl_slot(mut state, stm, 11u32, 0u64, 1u64, 1u64, rsp) == STG_E_INVALIDFUNCTION.cast_unsigned()
+
+        // Seek back to 0 and read 16 bytes -> S_FALSE, pcb == 9, verify gap zeros.
+        assert call_vtbl_slot(mut state, stm, 5u32, 0u64, STREAM_SEEK_SET.to_u64(), ppos, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 3u32, rbuf, 16u64, pcb, rsp) == S_FALSE.cast_unsigned()
+        assert guest_rd_u32(pcb) == .Some(9u32)
+        assert guest_rd_u8(rbuf) == .Some(0x48u8)
+        assert guest_rd_u8(rbuf + 5u64) == .Some(0u8)
+        assert guest_rd_u8(rbuf + 8u64) == .Some(0x21u8)
+
+        // SetSize shrink to 5, then Clone at pos 2 (independent cursor, shared backing).
+        assert call_vtbl_slot(mut state, stm, 6u32, 5u64, 0u64, 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 5u32, 2u64, STREAM_SEEK_SET.to_u64(), 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 13u32, pclone, 0u64, 0u64, rsp) == 0u32
+        let cln = guest_rd_u64(pclone) ?? 0u64
+        assert cln != 0u64 && cln != stm && state.live_istream_count() == 2u64
+        assert call_vtbl_slot(mut state, cln, 3u32, rbuf, 3u64, pcb, rsp) == 0u32
+        assert guest_rd_u32(pcb) == .Some(3u32) && guest_rd_u8(rbuf) == .Some(0x6Cu8)
+        // Original stream stays at pos 2.
+        assert call_vtbl_slot(mut state, stm, 5u32, 0u64, STREAM_SEEK_CUR.to_u64(), ppos, rsp) == 0u32
+        assert guest_rd_u64(ppos) == .Some(2u64)
+
+        // CopyTo a second stream (remaining 3 bytes "llo").
+        assert create_stream_on_hglobal_with_global(mut state, 0u64, 0i32, ppstm2) == S_OK
+        let stm2 = guest_rd_u64(ppstm2) ?? 0u64
+        let pread64 = sc + 273u64
+        let pwr64 = sc + 289u64
+        assert guest_wr_u64(rsp + 0x20u64, pwr64)
+        assert call_vtbl_slot(mut state, stm, 7u32, stm2, 10u64, pread64, rsp) == 0u32
+        assert guest_rd_u64(pread64) == .Some(3u64) && guest_rd_u64(pwr64) == .Some(3u64)
+
+        // GetHGlobalFromStream matches across clone & detached stm2 survives Release.
+        let phg_c = sc + 305u64
+        assert get_hglobal_from_stream(state, stm, phg) == S_OK
+        assert get_hglobal_from_stream(state, cln, phg_c) == S_OK
+        assert guest_rd_u64(phg) == guest_rd_u64(phg_c) && (guest_rd_u64(phg) ?? 0u64) != 0u64
+        assert get_hglobal_from_stream(state, stm2, phg) == S_OK
+        let hg2 = guest_rd_u64(phg) ?? 0u64
+        assert hg2 != 0u64
+        assert call_vtbl_slot(mut state, cln, 2u32, 0u64, 0u64, 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm, 2u32, 0u64, 0u64, 0u64, rsp) == 0u32
+        assert call_vtbl_slot(mut state, stm2, 2u32, 0u64, 0u64, 0u64, rsp) == 0u32
+        assert state.live_istream_count() == 0u64
+        assert guest_rd_u8(hg2) == .Some(0x6Cu8)
+    }
+}
+
+test "PropVariantClear VT_VECTOR and SHGetFileInfoW icon location" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_rt_base.GuestIo.Direct,
+        BcryptRngSys,
+        ComRegistry.Empty,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("com_shell_beh_")?
+        defer { tmp.close_quiet() }
+        let state = ComShellState.with_drive_c(tmp.path())?
+        let sc = test_alloc_rw(8192u64)
+        assert sc != 0u64
+        defer {
+            test_free_rw(sc, 8192u64)
+            state.destroy()
+        }
+
+        // Unaligned VT_VECTOR | VT_LPWSTR with sentinel bytes 0x5A around 24B PROPVARIANT.
+        assert guest_wr_u8(sc, 0x5Au8)
+        assert guest_wr_u8(sc + 25u64, 0x5Au8)
+        let pv = sc + 1u64
+        let arr = co_task_mem_alloc(mut state, 16u64)
+        let s0 = co_task_mem_alloc(mut state, 4u64)
+        let s1 = co_task_mem_alloc(mut state, 4u64)
+        assert guest_wr_u64(arr, s0) && guest_wr_u64(arr + 8u64, s1)
+        assert guest_wr_u16(pv, VT_VECTOR | VT_LPWSTR)
+        assert guest_wr_u32(pv + 8u64, 2u32)
+        assert guest_wr_u64(pv + 16u64, arr)
+        assert prop_variant_clear(mut state, pv) == S_OK
+        assert guest_rd_u16(pv) == .Some(0u16)
+        assert guest_rd_u8(sc) == .Some(0x5Au8) && guest_rd_u8(sc + 25u64) == .Some(0x5Au8)
+
+        // Build minimal MS-SHLLINK fixture with IconIndex = -4 and %SystemRoot%\system32\shell32.dll.
+        let lnk = std.bytes.Bytes.new()
+        lnk.push_u32_le(0x4Cu32)
+        lnk.push_u32_le(0x0002_1401u32)
+        lnk.push_u16_le(0u16)
+        lnk.push_u16_le(0u16)
+        lnk.push_byte(0xC0u8)
+        for _ in 0u64..6u64 { lnk.push_byte(0u8) }
+        lnk.push_byte(0x46u8)
+        lnk.push_u32_le(0xC1u32) // HasLinkTargetIDList | HasIconLocation | IsUnicode
+        for _ in 24u64..56u64 { lnk.push_byte(0u8) }
+        lnk.push_u32_le((-4i32).cast_unsigned())
+        for _ in 60u64..0x4Cu64 { lnk.push_byte(0u8) }
+        lnk.push_u16_le(2u16) // IDList size
+        lnk.push_u16_le(0u16) // terminal
+        let loc_w = win32_rt_base.utf8_to_utf16le("%SystemRoot%\\system32\\shell32.dll")
+        lnk.push_u16_le((loc_w.len() / 2u64).to_u16())
+        lnk.push_bytes(loc_w.view_of())
+        std.sys.Fs.write(std.path.join(tmp.path(), "sample.lnk"), std.bytes.Bytes.into_vec(move lnk))?
+
+        let path_va = sc + 128u64
+        let shfi_va = sc + 512u64
+        let pw = win32_rt_base.utf8_to_utf16le_z("C:\\sample.lnk")
+        assert guest_write_bytes(path_va, pw.view_of())
+        assert sh_get_file_info_w_with_state(state, path_va, 0x80u32, shfi_va, 696u32, 0x1010u32) == 1u64
+        assert guest_rd_u32(shfi_va + 8u64) == .Some(0u32)
+        assert sh_get_file_info_w_with_state(state, path_va, 0u32, shfi_va, 696u32, 0x1000u32) == 1u64
+        assert guest_rd_u32(shfi_va + 8u64) == .Some((-4i32).cast_unsigned())
+        let got_units = guest_read_wstr_units(shfi_va + 16u64, 260u64) ?? Vec.new()
+        let got_b = std.bytes.Bytes.new()
+        for u in got_units { got_b.push_u16_le(u) }
+        let got_s = (try win32_rt_base.utf16le_to_utf8(got_b.view_of())).ok() ?? ""
+        assert got_s == "C:\\Windows\\System32\\shell32.dll"
+    }
+}
