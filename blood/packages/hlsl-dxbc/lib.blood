@@ -1,0 +1,352 @@
+/// Clean-room MIT/Apache-2.0 pure-Blood HLSL compiler targeting SM 4.0 / 4.1 /
+/// 5.0 DXBC (`SHDR`/`SHEX`, `ISG1`/`OSG1`/`PSG1`, `RDEF`, optional `RTS0`)
+/// with retail MD5 signing (via `dxbc_core`), plus standalone `rootsig_1_0` /
+/// `rootsig_1_1` compilation and shader module/linker support.
+///
+/// Covers VS, PS, GS, HS, DS, and CS shaders within the supported SM 4/5 HLSL
+/// subset with zero external compiler tooling and `caps: []` on both macOS and
+/// iOS. Syntax and semantic errors return `HlslError.Diagnostic` (preserving
+/// `#line` guest filenames); profiles or constructs outside the subset return
+/// `HlslError.Unsupported` honestly so callers never receive malformed DXBC.
+namespace hlsl_dxbc
+
+// ---------------------------------------------------------------------------
+// `D3DCOMPILE_*` flags (`<d3dcompiler.h>`)
+// ---------------------------------------------------------------------------
+
+pub const D3DCOMPILE_DEBUG: u32 = 1u32 << 0
+pub const D3DCOMPILE_SKIP_VALIDATION: u32 = 1u32 << 1
+pub const D3DCOMPILE_SKIP_OPTIMIZATION: u32 = 1u32 << 2
+pub const D3DCOMPILE_PACK_MATRIX_ROW_MAJOR: u32 = 1u32 << 3
+pub const D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR: u32 = 1u32 << 4
+pub const D3DCOMPILE_PARTIAL_PRECISION: u32 = 1u32 << 5
+pub const D3DCOMPILE_AVOID_FLOW_CONTROL: u32 = 1u32 << 9
+pub const D3DCOMPILE_PREFER_FLOW_CONTROL: u32 = 1u32 << 10
+pub const D3DCOMPILE_ENABLE_STRICTNESS: u32 = 1u32 << 11
+pub const D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY: u32 = 1u32 << 12
+pub const D3DCOMPILE_IEEE_STRICTNESS: u32 = 1u32 << 13
+pub const D3DCOMPILE_OPTIMIZATION_LEVEL0: u32 = 1u32 << 14
+pub const D3DCOMPILE_OPTIMIZATION_LEVEL2: u32 = (1u32 << 14) | (1u32 << 15)
+pub const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1u32 << 15
+pub const D3DCOMPILE_WARNINGS_ARE_ERRORS: u32 = 1u32 << 18
+pub const D3DCOMPILE_RESOURCES_MAY_ALIAS: u32 = 1u32 << 19
+pub const D3DCOMPILE_ALL_RESOURCES_BOUND: u32 = 1u32 << 21
+
+// ---------------------------------------------------------------------------
+// Diagnostics & compile outcome
+// ---------------------------------------------------------------------------
+
+/// Interned source location (index into the per-unit filename table).
+@derive(Copy, Eq, Hash, Show)
+priv struct Span {
+    file_id: u32
+    line: u32
+    col: u32
+}
+
+priv fn intern_file(mut files: Vec<str>, name: str) -> u32 {
+    for i in 0u64..files.len() {
+        if files[i] == name {
+            return i.to_u32()
+        }
+    }
+    let id = files.len().to_u32()
+    files.push(name.clone())
+    id
+}
+
+priv fn span_file(files: [str], sp: Span) -> str {
+    let idx = sp.file_id.to_u64()
+    if idx < files.len() {
+        files[idx].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn span_fmt(files: [str], sp: Span, msg: str) -> str {
+    let f = span_file(files, sp)
+    if f.is_empty() {
+        "(${sp.line}:${sp.col}): error: $msg"
+    } else {
+        "$f(${sp.line},${sp.col}): error: $msg"
+    }
+}
+
+/// Typed compiler failure distinguishing syntax/semantic errors from constructs
+/// outside the native SM 4/5 HLSL subset.
+@derive(Eq)
+pub enum HlslError {
+    Diagnostic { message: str }
+    Unsupported { message: str }
+}
+
+pub fn HlslError.is_unsupported(e: HlslError) -> bool {
+    e is .Unsupported { .. }
+}
+
+pub fn HlslError.message(e: HlslError) -> str {
+    match e {
+        .Diagnostic { message } => message.clone()
+        .Unsupported { message } => "unsupported by native HLSL compiler: $message"
+    }
+}
+
+impl std.Show for HlslError {
+    fn show(x: HlslError, mut s: str) {
+        s.push(x.message())
+    }
+}
+
+priv fn err_diag(files: [str], sp: Span, msg: str) -> HlslError {
+    .Diagnostic { message: span_fmt(files, sp, msg) }
+}
+
+priv fn err_unsupported(files: [str], sp: Span, msg: str) -> HlslError {
+    let f = span_file(files, sp)
+    .Unsupported { message: "$msg (at $f:${sp.line})" }
+}
+
+/// Result of a successful HLSL or standalone root-signature compilation.
+@derive(Eq)
+pub struct CompileOutcome {
+    pub bytecode: Vec<u8>
+    pub warnings: str
+}
+
+// ---------------------------------------------------------------------------
+// Shader stage & target profile
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Stage {
+    Pixel
+    Vertex
+    Geometry
+    Hull
+    Domain
+    Compute
+}
+
+pub fn Stage.program_type(s: Stage) -> u32 {
+    match s {
+        .Pixel => 0u32
+        .Vertex => 1u32
+        .Geometry => 2u32
+        .Hull => 3u32
+        .Domain => 4u32
+        .Compute => 5u32
+    }
+}
+
+pub fn Stage.rdef_target_hi(s: Stage) -> u16 {
+    match s {
+        .Pixel => 0xFFFFu16
+        .Vertex => 0xFFFEu16
+        .Geometry => 0x4753u16
+        .Hull => 0x4853u16
+        .Domain => 0x4453u16
+        .Compute => 0x4353u16
+    }
+}
+
+pub fn Stage.short_name(s: Stage) -> str {
+    match s {
+        .Pixel => "ps"
+        .Vertex => "vs"
+        .Geometry => "gs"
+        .Hull => "hs"
+        .Domain => "ds"
+        .Compute => "cs"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Profile {
+    pub stage: Stage
+    pub major: u8
+    pub minor: u8
+}
+
+pub fn Profile.parse(target: str) -> Profile fails { HlslError } {
+    let t = ascii_lower(target.trim())
+    let parts = t.split("_")
+    if parts.len() != 3u64 {
+        fail .Unsupported { message: "shader target '$target'" }
+    }
+    let maj_opt: Option<u8> = try std.num.parse_u8(parts[1])
+    let .Some(maj) = maj_opt else {
+        fail .Unsupported { message: "shader target '$target'" }
+    }
+    let min_opt: Option<u8> = try std.num.parse_u8(parts[2])
+    let .Some(min) = min_opt else {
+        fail .Unsupported { message: "shader target '$target'" }
+    }
+    let stage: Stage = match parts[0] {
+        "ps" => .Pixel
+        "vs" => .Vertex
+        "gs" => .Geometry
+        "hs" => .Hull
+        "ds" => .Domain
+        "cs" => .Compute
+        "lib" | "rootsig" | "ms" | "as" | "fx" | "tx" => {
+            fail .Unsupported { message: "shader profile '$target' is outside the native SM 4/5 HLSL subset" }
+        }
+        _ => {
+            fail .Diagnostic { message: "error: unknown shader target '$target'" }
+        }
+    }
+    let ok_sm = (maj == 4u8 && min == 0u8)
+        || (maj == 4u8 && min == 1u8)
+        || (maj == 5u8 && min == 0u8)
+    if !ok_sm {
+        fail .Unsupported { message: "shader model '$target' (native compiler emits SM 4.0/4.1/5.0)" }
+    }
+    if (stage == .Hull || stage == .Domain) && !(maj == 5u8 && min == 0u8) {
+        fail .Diagnostic { message: "error: hull and domain shaders require SM 5.0 (got '$target')" }
+    }
+    Profile { stage, major: maj, minor: min }
+}
+
+/// Optional trailing line appended before preprocessing when `target` is
+/// `rootsig_1_0` or `rootsig_1_1` so `entrypoint` expands as a preprocessor macro.
+pub fn rootsig_sentinel_suffix(target: str, entrypoint: str) -> Option<str> {
+    let t = ascii_lower(target.trim())
+    if (t == "rootsig_1_0" || t == "rootsig_1_1") && !entrypoint.is_empty() {
+        .Some("$ROOTSIG_SENTINEL_BEGIN $entrypoint $ROOTSIG_SENTINEL_END")
+    } else {
+        .None
+    }
+}
+
+/// Compile preprocessed HLSL `source` into a retail-signed SM 4/5 DXBC
+/// container (or standalone `RTS0` DXBC container for `rootsig_1_0`/`1_1`).
+pub fn compile(
+    source: str,
+    source_name: str,
+    entrypoint: str,
+    target: str,
+    flags1: u32,
+) -> CompileOutcome fails { HlslError } {
+    let tnorm = ascii_lower(target.trim())
+    if tnorm == "rootsig_1_0" || tnorm == "rootsig_1_1" {
+        let ver: dxbc_core.RootSignatureVersion = if tnorm == "rootsig_1_0" { .V1_0 } else { .V1_1 }
+        let bytecode = compile_standalone_rootsig(source, source_name, entrypoint, ver)?
+        return CompileOutcome { bytecode: move bytecode, warnings: "" }
+    }
+    let profile = Profile.parse(target)?
+    let row_major = (flags1 & D3DCOMPILE_PACK_MATRIX_ROW_MAJOR) != 0u32
+        && (flags1 & D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR) == 0u32
+    let stream = tokenize(source, source_name)?
+    let md = parse_tokens(move stream)?
+    let bytecode = compile_module(move md, entrypoint, profile, flags1, row_major)?
+    CompileOutcome { bytecode: move bytecode, warnings: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Shared pure ASCII, string, and numeric helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(ascii_lower_byte(raw[i]))
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(ascii_upper_byte(raw[i]))
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+}
+
+priv fn slice_str_lossy(raw: [u8], a: u64, b: u64) -> str {
+    if b <= a || a >= raw.len() {
+        return ""
+    }
+    let hi = if b > raw.len() { raw.len() } else { b }
+    std.text.from_utf8_lossy(raw[a..hi])
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_valid_ident(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.is_empty() || raw.len() > 255u64 {
+        return false
+    }
+    if !is_ident_start(raw[0]) {
+        return false
+    }
+    for i in 1u64..raw.len() {
+        if !is_ident_cont(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    (try std.text.strip_prefix(s, prefix)).ok()
+}
+
+priv fn strip_suffix_opt(s: str, suffix: str) -> Option<str> {
+    (try std.text.strip_suffix(s, suffix)).ok()
+}
+
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 0u32 } else { (a - 1u32) / b + 1u32 }
+}
+
+priv fn align_up_16_u32(a: u32) -> u32 {
+    let rem = a % 16u32
+    if rem == 0u32 { a } else { a + (16u32 - rem) }
+}
+
+priv fn min_u8(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn bool_bits(b: bool) -> u32 {
+    if b { std.u32.MAX } else { 0u32 }
+}
+
+priv fn mask_for(n: u8) -> u8 {
+    let c = min_u8(n, 4u8)
+    ((1u32 << c.to_u32()) - 1u32).to_u8()
+}

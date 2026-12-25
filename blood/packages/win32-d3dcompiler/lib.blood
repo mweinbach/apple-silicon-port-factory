@@ -55,8 +55,14 @@ pub const COM_FUNCTION_BASE_INDEX: u64 = 0x190
 pub const COM_FUNCTION12_BASE_INDEX: u64 = 0x1A0
 /// Starting token index for `ID3D11FunctionParameterReflection` vtable methods.
 pub const COM_PARAMETER_BASE_INDEX: u64 = 0x1B0
+/// Starting token index for `ID3D11Module` vtable methods.
+pub const COM_MODULE_BASE_INDEX: u64 = 0x1C0
+/// Starting token index for `ID3D11ModuleInstance` vtable methods.
+pub const COM_MODULE_INSTANCE_BASE_INDEX: u64 = 0x1D0
+/// Starting token index for `ID3D11Linker` vtable methods.
+pub const COM_LINKER_BASE_INDEX: u64 = 0x1E0
 /// Exclusive upper bound token index across all export and COM method slots.
-pub const COM_DISPATCH_END_INDEX: u64 = COM_PARAMETER_BASE_INDEX + PARAMETER_VTABLE_SLOTS
+pub const COM_DISPATCH_END_INDEX: u64 = COM_LINKER_BASE_INDEX + LINKER_VTABLE_SLOTS
 
 /// Exact `<d3dcommon.h>` vtable slot count for `ID3DBlob` (`ID3D10Blob : IUnknown`).
 pub const BLOB_VTABLE_SLOTS: u64 = 5
@@ -76,6 +82,12 @@ pub const LIBRARY_VTABLE_SLOTS: u64 = 5
 pub const FUNCTION_VTABLE_SLOTS: u64 = 7
 /// Exact `<d3d11shader.h>` vtable slot count for `ID3D11FunctionParameterReflection` (no `IUnknown`, `0..=0`).
 pub const PARAMETER_VTABLE_SLOTS: u64 = 1
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11Module : IUnknown` (`0..=3`).
+pub const MODULE_VTABLE_SLOTS: u64 = 4
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11ModuleInstance : IUnknown` (`0..=12`).
+pub const MODULE_INSTANCE_VTABLE_SLOTS: u64 = 13
+/// Exact `<d3d11shader.h>` vtable slot count for `ID3D11Linker : IUnknown` (`0..=5`).
+pub const LINKER_VTABLE_SLOTS: u64 = 6
 
 /// Upper bound on a single blob or shader bytecode input (256 MiB, matching `shader_tools`).
 pub const MAX_BLOB_BYTES: u64 = 268_435_456
@@ -102,7 +114,10 @@ priv const VTABLE_OFF_PARAMETER: u64 = 0x380
 priv const SENTINEL_OFF_TYPE: u64 = 0x3A0
 priv const SENTINEL_OFF_FUNCTION: u64 = 0x3B0
 priv const SENTINEL_OFF_PARAMETER: u64 = 0x3C0
-priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x400
+priv const VTABLE_OFF_MODULE: u64 = 0x3E0
+priv const VTABLE_OFF_MODULE_INSTANCE: u64 = 0x400
+priv const VTABLE_OFF_LINKER: u64 = 0x480
+priv const VTABLE_PAGE_MIN_BYTES: u64 = 0x500
 priv const STATIC_SENTINEL_COUNT: u64 = 5
 
 priv const KIND_BLOB: u64 = 1
@@ -114,6 +129,9 @@ priv const KIND_REFLECTION12: u64 = 6
 priv const KIND_LIBRARY: u64 = 7
 priv const KIND_FUNCTION: u64 = 8
 priv const KIND_PARAMETER: u64 = 9
+priv const KIND_MODULE: u64 = 10
+priv const KIND_MODULE_INSTANCE: u64 = 11
+priv const KIND_LINKER: u64 = 12
 priv const SENTINEL_TAG_CBUFFER: u64 = 0xFFFF_FFFF_03FF_FFFF
 priv const SENTINEL_TAG_VARIABLE: u64 = 0xFFFF_FFFF_04FF_FFFF
 priv const SENTINEL_TAG_TYPE: u64 = 0xFFFF_FFFF_05FF_FFFF
@@ -260,6 +278,24 @@ pub const IID_ID3D11FunctionParameterReflection: port_bytes.Guid = port_bytes.Gu
     data4: [0x98, 0x2E, 0x1A, 0x65, 0xD0, 0x8C, 0xC4, 0x62]
 }
 
+/// `IID_ID3D11Module` (`{CAC701EE-80FC-4122-8242-10B39C8CEC34}`).
+pub const IID_ID3D11Module: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCAC7_01EE, data2: 0x80FC, data3: 0x4122
+    data4: [0x82, 0x42, 0x10, 0xB3, 0x9C, 0x8C, 0xEC, 0x34]
+}
+
+/// `IID_ID3D11ModuleInstance` (`{469E07F7-045A-48D5-AA12-68A478CDF75D}`).
+pub const IID_ID3D11ModuleInstance: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x469E_07F7, data2: 0x045A, data3: 0x48D5
+    data4: [0xAA, 0x12, 0x68, 0xA4, 0x78, 0xCD, 0xF7, 0x5D]
+}
+
+/// `IID_ID3D11Linker` (`{59A6CD0E-E10D-4C1F-88C0-63ABA1DAF30E}`).
+pub const IID_ID3D11Linker: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x59A6_CD0E, data2: 0xE10D, data3: 0x4C1F
+    data4: [0x88, 0xC0, 0x63, 0xAB, 0xA1, 0xDA, 0xF3, 0x0E]
+}
+
 // ---------------------------------------------------------------------------
 // Errors and public handle / vtable descriptors
 // ---------------------------------------------------------------------------
@@ -324,6 +360,9 @@ pub enum ComInterface {
     FunctionReflection
     FunctionReflection12
     ParameterReflection
+    Module
+    ModuleInstance
+    Linker
 }
 
 /// Return the exact `<d3dcommon.h>` / `<d3d11shader.h>` / `<d3d12shader.h>` vtable slot count for `iface`.
@@ -339,6 +378,9 @@ pub fn ComInterface.slot_count(iface: ComInterface) -> u64 {
         .FunctionReflection => FUNCTION_VTABLE_SLOTS
         .FunctionReflection12 => FUNCTION_VTABLE_SLOTS
         .ParameterReflection => PARAMETER_VTABLE_SLOTS
+        .Module => MODULE_VTABLE_SLOTS
+        .ModuleInstance => MODULE_INSTANCE_VTABLE_SLOTS
+        .Linker => LINKER_VTABLE_SLOTS
     }
 }
 
@@ -355,6 +397,9 @@ pub fn ComInterface.base_index(iface: ComInterface) -> u64 {
         .FunctionReflection => COM_FUNCTION_BASE_INDEX
         .FunctionReflection12 => COM_FUNCTION12_BASE_INDEX
         .ParameterReflection => COM_PARAMETER_BASE_INDEX
+        .Module => COM_MODULE_BASE_INDEX
+        .ModuleInstance => COM_MODULE_INSTANCE_BASE_INDEX
+        .Linker => COM_LINKER_BASE_INDEX
     }
 }
 
@@ -407,6 +452,15 @@ pub fn decode_com_method_va(base: u64, stride: u64, va: u64) -> Option<(ComInter
     }
     if idx >= COM_PARAMETER_BASE_INDEX && idx < COM_PARAMETER_BASE_INDEX + PARAMETER_VTABLE_SLOTS {
         return .Some((.ParameterReflection, idx - COM_PARAMETER_BASE_INDEX))
+    }
+    if idx >= COM_MODULE_BASE_INDEX && idx < COM_MODULE_BASE_INDEX + MODULE_VTABLE_SLOTS {
+        return .Some((.Module, idx - COM_MODULE_BASE_INDEX))
+    }
+    if idx >= COM_MODULE_INSTANCE_BASE_INDEX && idx < COM_MODULE_INSTANCE_BASE_INDEX + MODULE_INSTANCE_VTABLE_SLOTS {
+        return .Some((.ModuleInstance, idx - COM_MODULE_INSTANCE_BASE_INDEX))
+    }
+    if idx >= COM_LINKER_BASE_INDEX && idx < COM_LINKER_BASE_INDEX + LINKER_VTABLE_SLOTS {
+        return .Some((.Linker, idx - COM_LINKER_BASE_INDEX))
     }
     .None
 }
@@ -493,6 +547,9 @@ priv enum ObjectRef {
     Library { slot: u32, generation: u32, is_d3d12: bool }
     Function { lib_slot: u32, lib_gen: u32, func_idx: u32, is_d3d12: bool }
     Parameter { lib_slot: u32, lib_gen: u32, func_idx: u32, param_idx: i32 }
+    Module { slot: u32, generation: u32 }
+    ModuleInstance { slot: u32, generation: u32 }
+    Linker { slot: u32, generation: u32 }
     InvalidConstantBuffer
     InvalidVariable
     InvalidType
@@ -517,10 +574,19 @@ pub struct D3DCompilerState {
     priv free_reflections: Vec<u32>
     priv libraries: Vec<LibrarySlot>
     priv free_libraries: Vec<u32>
+    priv modules: Vec<ModuleSlot>
+    priv free_modules: Vec<u32>
+    priv module_instances: Vec<ModuleInstanceSlot>
+    priv free_module_instances: Vec<u32>
+    priv linkers: Vec<LinkerSlot>
+    priv free_linkers: Vec<u32>
     priv objects: Map<u64, ObjectRef>
     priv live_blobs: u64
     priv live_reflections: u64
     priv live_libraries: u64
+    priv live_modules: u64
+    priv live_module_instances: u64
+    priv live_linkers: u64
     priv vfs: Option<win32_rt_base.Vfs>
     priv destroyed: bool
 }
@@ -573,6 +639,9 @@ pub fn D3DCompilerState.with_dispatch_base(
         write_vtable_entries(vtable_va + VTABLE_OFF_FUNCTION, dispatch_base, dispatch_stride, .FunctionReflection)?
         write_vtable_entries(vtable_va + VTABLE_OFF_FUNCTION12, dispatch_base, dispatch_stride, .FunctionReflection12)?
         write_vtable_entries(vtable_va + VTABLE_OFF_PARAMETER, dispatch_base, dispatch_stride, .ParameterReflection)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_MODULE, dispatch_base, dispatch_stride, .Module)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_MODULE_INSTANCE, dispatch_base, dispatch_stride, .ModuleInstance)?
+        write_vtable_entries(vtable_va + VTABLE_OFF_LINKER, dispatch_base, dispatch_stride, .Linker)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER, vtable_va + VTABLE_OFF_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_CBUFFER + 8, SENTINEL_TAG_CBUFFER)?
         port_guest_mem.wr_u64(vtable_va + SENTINEL_OFF_VARIABLE, vtable_va + VTABLE_OFF_VARIABLE)?
@@ -620,10 +689,19 @@ pub fn D3DCompilerState.with_dispatch_base(
         free_reflections: Vec.new()
         libraries: Vec.new()
         free_libraries: Vec.new()
+        modules: Vec.new()
+        free_modules: Vec.new()
+        module_instances: Vec.new()
+        free_module_instances: Vec.new()
+        linkers: Vec.new()
+        free_linkers: Vec.new()
         objects: move objects
         live_blobs: 0
         live_reflections: 0
         live_libraries: 0
+        live_modules: 0
+        live_module_instances: 0
+        live_linkers: 0
         vfs: .None
         destroyed: false
     }
@@ -669,6 +747,9 @@ pub fn D3DCompilerState.vtable_va(state: D3DCompilerState, iface: ComInterface) 
         .FunctionReflection => VTABLE_OFF_FUNCTION
         .FunctionReflection12 => VTABLE_OFF_FUNCTION12
         .ParameterReflection => VTABLE_OFF_PARAMETER
+        .Module => VTABLE_OFF_MODULE
+        .ModuleInstance => VTABLE_OFF_MODULE_INSTANCE
+        .Linker => VTABLE_OFF_LINKER
     }
     state.vtable_page_va + off
 }
@@ -795,9 +876,18 @@ pub fn D3DCompilerState.destroy(mut state: D3DCompilerState) needs { port_guest_
     state.free_reflections.clear()
     state.libraries.clear()
     state.free_libraries.clear()
+    state.modules.clear()
+    state.free_modules.clear()
+    state.module_instances.clear()
+    state.free_module_instances.clear()
+    state.linkers.clear()
+    state.free_linkers.clear()
     state.live_blobs = 0
     state.live_reflections = 0
     state.live_libraries = 0
+    state.live_modules = 0
+    state.live_module_instances = 0
+    state.live_linkers = 0
     state.vfs = .None
     let _ = (try state.heap.destroy()).is_ok()
     if state.vtable_page_va != 0 && state.vtable_page_len != 0 {
@@ -812,40 +902,7 @@ pub fn D3DCompilerState.destroy(mut state: D3DCompilerState) needs { port_guest_
 // Internal generational slot allocation & cleanup helpers
 // ---------------------------------------------------------------------------
 
-priv fn encode_header_tag(kind: u64, slot_idx: u32, generation: u32) -> u64 {
-    (generation.to_u64() << 32) | ((kind & 0xFF) << 24) | (slot_idx.to_u64() & 0x00FF_FFFF)
-}
-
-priv fn alloc_com_header(
-    mut state: D3DCompilerState,
-    iface: ComInterface,
-    tag: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    let vtbl = state.vtable_va(iface)
-    if vtbl == 0 {
-        return .None
-    }
-    let .Ok(hdr_va) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, COM_HEADER_SIZE) else {
-        return .None
-    }
-    if !guest_wr_u64(hdr_va, vtbl) || !guest_wr_u64(hdr_va + 8, tag) {
-        let _ = (try state.heap.free(hdr_va)).is_ok()
-        return .None
-    }
-    .Some(hdr_va)
-}
-
-priv fn poison_and_free_header(
-    mut state: D3DCompilerState,
-    hdr_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
-    if hdr_va == 0 {
-        return
-    }
-    let _ = guest_wr_u64(hdr_va, 0)
-    let _ = guest_wr_u64(hdr_va + 8, 0)
-    let _ = (try state.heap.free(hdr_va)).is_ok()
-}
+// `encode_header_tag`, `alloc_com_header`, and `poison_and_free_header` live in `guest_mem.blood`.
 
 priv fn alloc_blob_slot_index(mut state: D3DCompilerState) -> Option<(u32, u32)> {
     if state.free_blobs.try_pop() is .Some(reused) {
@@ -1407,113 +1464,4 @@ pub fn blob_get_buffer_size(state: D3DCompilerState, this_va: u64) -> u64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal checked arithmetic and unaligned-safe guest-memory helpers
-// ---------------------------------------------------------------------------
-
-priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
-    (try port_bytes.checked_add_u64(a, b)).ok()
-}
-
-priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
-    (try port_bytes.checked_mul_u64(a, b)).ok()
-}
-
-priv fn low_u32(v: u64) -> u32 {
-    (v & 0xFFFF_FFFFu64).to_u32()
-}
-
-priv fn hresult_to_rax(hr: i32) -> u64 {
-    hr.cast_unsigned().to_u64()
-}
-
-/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and does not wrap `u64`.
-priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
-    if len == 0 {
-        return true
-    }
-    if addr == 0 {
-        return false
-    }
-    checked_add64(addr, len - 1).is_some()
-}
-
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
-}
-
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
-}
-
-priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, val)
-    true
-}
-
-priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, val)
-    true
-}
-
-priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    let n = src.len()
-    if !is_valid_guest_span(addr, n) { return false }
-    if n > 0 {
-        port_guest_mem.GuestMemSys.write_from(addr, src, n)
-    }
-    true
-}
-
-priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, len) { return false }
-    if len > 0 {
-        port_guest_mem.GuestMemSys.zero(addr, len)
-    }
-    true
-}
-
-priv fn guest_read_vec(
-    addr: u64,
-    len: u64,
-    max_len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len > max_len || !is_valid_guest_span(addr, len) {
-        return .None
-    }
-    if len == 0 {
-        return .Some(Vec.new())
-    }
-    let buf = Vec.zeroed_u8(len)
-    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
-    .Some(move buf)
-}
-
-priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0 || !is_valid_guest_span(addr, 16) {
-        return .None
-    }
-    let raw: [u8; 16] = [0u8; 16]
-    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16)
-    .Some(port_bytes.Guid.from_le_bytes(raw))
-}
-
-/// Zero a nullable 64-bit output pointer slot if non-null and non-wrapping.
-priv fn zero_opt_out_ptr(pp_va: u64) needs { port_guest_mem.GuestMemSys } {
-    if pp_va != 0 && is_valid_guest_span(pp_va, 8) {
-        port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
-    }
-}
-
-/// Validate and zero a required 64-bit output pointer slot (`*pp_va = 0`).
-priv fn init_req_out_ptr(pp_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if pp_va == 0 || !is_valid_guest_span(pp_va, 8) {
-        return false
-    }
-    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
-    true
-}
+// Guest-memory and checked-arithmetic helpers live in `guest_mem.blood`.

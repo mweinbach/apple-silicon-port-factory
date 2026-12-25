@@ -1,0 +1,448 @@
+/// HLSL lexer with `#line` filename/line tracking and `#pragma` skipping.
+namespace hlsl_dxbc
+
+priv const MAX_LEX_TOKENS: u64 = 524_288u64
+
+@derive(Eq)
+priv enum TokKind {
+    Ident(str)
+    Int(i64)
+    Uint(u64)
+    Float(u64) // IEEE-754 f64 bits for exact Eq/Copy semantics
+    Str(str)
+    Bool(bool)
+    // Punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    Colon
+    Question
+    // Operators
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Bang
+    Eq
+    Lt
+    Gt
+    PlusPlus
+    MinusMinus
+    AndAnd
+    OrOr
+    EqEq
+    BangEq
+    LtEq
+    GtEq
+    Shl
+    Shr
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    Eof
+}
+
+priv struct Token {
+    kind: TokKind
+    span: Span
+}
+
+priv struct TokenStream {
+    tokens: Vec<Token>
+    files: Vec<str>
+}
+
+priv fn tok_is_simple(k: TokKind, want: TokKind) -> bool {
+    k == want
+}
+
+priv fn parse_line_directive(rest: str, mut files: Vec<str>, cur_file_id: u32, cur_line: u32) -> (u32, u32) {
+    let trimmed = rest.trim()
+    let raw: [u8] = trimmed
+    let n = raw.len()
+    let p: u64 = 0u64
+    while p < n && !std.text.is_ascii_space(raw[p]) {
+        p += 1u64
+    }
+    let next_line = cur_line
+    if p > 0u64 {
+        let num_str = slice_str_lossy(raw, 0u64, p)
+        let v_opt: Option<u32> = try std.num.parse_u32(num_str)
+        if v_opt is .Some(v) {
+            next_line = v
+        }
+    }
+    while p < n && std.text.is_ascii_space(raw[p]) {
+        p += 1u64
+    }
+    let next_file_id = cur_file_id
+    if p + 1u64 < n && raw[p] == '"' && raw[n - 1u64] == '"' {
+        let inner = raw[p + 1u64..n - 1u64]
+        let out = std.bytes.Bytes.with_capacity(inner.len())
+        let j: u64 = 0u64
+        while j < inner.len() {
+            let c = inner[j]
+            if c == '\\' && j + 1u64 < inner.len() {
+                let esc = inner[j + 1u64]
+                if esc == '\\' || esc == '"' {
+                    out.push_byte(esc)
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(esc)
+                }
+                j += 2u64
+            } else {
+                out.push_byte(c)
+                j += 1u64
+            }
+        }
+        let fname = std.text.from_utf8_lossy(out.view_of())
+        next_file_id = intern_file(mut files, fname)
+    }
+    (next_file_id, next_line)
+}
+
+priv fn push_tok(mut out: Vec<Token>, files: [str], sp: Span, move kind: TokKind) fails { HlslError } {
+    if out.len() >= MAX_LEX_TOKENS {
+        fail err_diag(files, sp, "shader exceeds maximum token count")
+    }
+    out.push(Token { kind: move kind, span: sp })
+}
+
+priv fn tokenize(src: str, initial_file: str) -> TokenStream fails { HlslError } {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let files: Vec<str> = []
+    let file_id = intern_file(mut files, initial_file)
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let line_start = true
+    let out: Vec<Token> = []
+
+    while i < n {
+        let b = bytes[i]
+        if b == '\n' {
+            i += 1u64
+            line = line.saturating_add(1u32)
+            col = 1u32
+            line_start = true
+            continue
+        }
+        if b == '\r' {
+            if i + 1u64 < n && bytes[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            line = line.saturating_add(1u32)
+            col = 1u32
+            line_start = true
+            continue
+        }
+        if b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8 {
+            i += 1u64
+            col = col.saturating_add(1u32)
+            continue
+        }
+        if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+            while i < n && bytes[i] != '\n' {
+                i += 1u64
+                col = col.saturating_add(1u32)
+            }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            i += 2u64
+            col = col.saturating_add(2u32)
+            while i + 1u64 < n && !(bytes[i] == '*' && bytes[i + 1u64] == '/') {
+                if bytes[i] == '\n' {
+                    line = line.saturating_add(1u32)
+                    col = 1u32
+                } else {
+                    col = col.saturating_add(1u32)
+                }
+                i += 1u64
+            }
+            i = if i + 2u64 < n { i + 2u64 } else { n }
+            col = col.saturating_add(2u32)
+            continue
+        }
+        if b == '#' && line_start {
+            let start = i + 1u64
+            while i < n && bytes[i] != '\n' && bytes[i] != '\r' {
+                i += 1u64
+            }
+            let dir = slice_str_lossy(bytes, start, i).trim()
+            if strip_prefix_opt(dir, "line") is .Some(rest) {
+                let rr: [u8] = rest
+                if rr.is_empty() || std.text.is_ascii_space(rr[0]) {
+                    let (nf, nl) = parse_line_directive(rest, mut files, file_id, line)
+                    file_id = nf
+                    // Subtract 1 because the trailing newline will increment `line`.
+                    line = nl.saturating_sub(1u32)
+                }
+            } else if dir.starts_with("pragma") || dir.is_empty() {
+                // Skip compiler pragmas after preprocessing.
+            } else {
+                let sp = Span { file_id, line, col }
+                fail err_unsupported(files.view_of(), sp, "directive '#$dir'")
+            }
+            col = 1u32
+            continue
+        }
+        line_start = false
+        let sp = Span { file_id, line, col }
+
+        if b == '"' {
+            i += 1u64
+            col = col.saturating_add(1u32)
+            let sbuf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = bytes[i]
+                if c == '\n' || c == '\r' {
+                    break
+                }
+                i += 1u64
+                col = col.saturating_add(1u32)
+                if c == '"' {
+                    closed = true
+                    break
+                }
+                if c == '\\' && i < n {
+                    let esc = bytes[i]
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                    let mapped: u8 = match esc {
+                        'n' => '\n'
+                        'r' => '\r'
+                        't' => '\t'
+                        '\\' => '\\'
+                        '"' => '"'
+                        _ => esc
+                    }
+                    sbuf.push_byte(mapped)
+                } else {
+                    sbuf.push_byte(c)
+                }
+            }
+            if !closed {
+                fail err_diag(files.view_of(), sp, "unterminated string literal")
+            }
+            let text = std.text.from_utf8_lossy(sbuf.view_of())
+            push_tok(mut out, files.view_of(), sp, .Str(move text))?
+            continue
+        }
+
+        if is_ident_start(b) {
+            let start = i
+            while i < n && is_ident_cont(bytes[i]) {
+                i += 1u64
+                col = col.saturating_add(1u32)
+            }
+            let ident = slice_str_lossy(bytes, start, i)
+            let kind: TokKind = if ident == "true" {
+                .Bool(true)
+            } else if ident == "false" {
+                .Bool(false)
+            } else {
+                .Ident(move ident)
+            }
+            push_tok(mut out, files.view_of(), sp, move kind)?
+            continue
+        }
+
+        let is_dot_digit = b == '.' && i + 1u64 < n && std.text.is_ascii_digit(bytes[i + 1u64])
+        if std.text.is_ascii_digit(b) || is_dot_digit {
+            let start = i
+            if b == '0' && i + 1u64 < n && (bytes[i + 1u64] == 'x' || bytes[i + 1u64] == 'X') {
+                i += 2u64
+                col = col.saturating_add(2u32)
+                let hex_start = i
+                while i < n && is_ascii_hex(bytes[i]) {
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                }
+                let hex_end = i
+                if hex_end == hex_start {
+                    fail err_diag(files.view_of(), sp, "invalid hexadecimal literal")
+                }
+                let unsigned = false
+                while i < n && (bytes[i] == 'u' || bytes[i] == 'U' || bytes[i] == 'l' || bytes[i] == 'L') {
+                    if bytes[i] == 'u' || bytes[i] == 'U' {
+                        unsigned = true
+                    }
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                }
+                let hex_str = slice_str_lossy(bytes, hex_start, hex_end)
+                let raw_opt: Option<u64> = try std.num.parse_u64_radix(hex_str, 16u8)
+                let .Some(raw_val) = raw_opt else {
+                    fail err_diag(files.view_of(), sp, "hexadecimal literal overflow")
+                }
+                let kind: TokKind = if unsigned || raw_val > std.i32.MAX.to_u64() {
+                    .Uint(raw_val)
+                } else {
+                    .Int(raw_val.cast_signed())
+                }
+                push_tok(mut out, files.view_of(), sp, move kind)?
+                continue
+            }
+            let is_float = false
+            while i < n && std.text.is_ascii_digit(bytes[i]) {
+                i += 1u64
+                col = col.saturating_add(1u32)
+            }
+            if i < n && bytes[i] == '.' {
+                is_float = true
+                i += 1u64
+                col = col.saturating_add(1u32)
+                while i < n && std.text.is_ascii_digit(bytes[i]) {
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                }
+            }
+            if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+                is_float = true
+                i += 1u64
+                col = col.saturating_add(1u32)
+                if i < n && (bytes[i] == '+' || bytes[i] == '-') {
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                }
+                let exp_start = i
+                while i < n && std.text.is_ascii_digit(bytes[i]) {
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                }
+                if i == exp_start {
+                    fail err_diag(files.view_of(), sp, "invalid floating-point exponent")
+                }
+            }
+            let num_end = i
+            let unsigned = false
+            while i < n {
+                let sf = bytes[i]
+                if sf == 'f' || sf == 'F' || sf == 'h' || sf == 'H' {
+                    is_float = true
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                } else if sf == 'u' || sf == 'U' {
+                    unsigned = true
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                } else if sf == 'l' || sf == 'L' {
+                    i += 1u64
+                    col = col.saturating_add(1u32)
+                } else {
+                    break
+                }
+            }
+            let text = slice_str_lossy(bytes, start, num_end)
+            let kind: TokKind = if is_float {
+                let .Ok(fv) = try std.num.parse_f64(text) else {
+                    fail err_diag(files.view_of(), sp, "invalid float literal '$text'")
+                }
+                .Float(std.f64.to_bits(fv))
+            } else if text.starts_with("0") && num_end - start > 1u64 {
+                let oct = slice_str_lossy(bytes, start + 1u64, num_end)
+                let ov_opt: Option<u64> = try std.num.parse_u64_radix(oct, 8u8)
+                let .Some(ov) = ov_opt else {
+                    fail err_diag(files.view_of(), sp, "invalid octal literal '$text'")
+                }
+                if unsigned || ov > std.i32.MAX.to_u64() { .Uint(ov) } else { .Int(ov.cast_signed()) }
+            } else {
+                let dv_opt: Option<u64> = try std.num.parse_u64(text)
+                let .Some(dv) = dv_opt else {
+                    fail err_diag(files.view_of(), sp, "invalid integer literal '$text'")
+                }
+                if unsigned || dv > std.i32.MAX.to_u64() { .Uint(dv) } else { .Int(dv.cast_signed()) }
+            }
+            push_tok(mut out, files.view_of(), sp, move kind)?
+            continue
+        }
+
+        let b1: u8 = if i + 1u64 < n { bytes[i + 1u64] } else { 0u8 }
+        let b2: u8 = if i + 2u64 < n { bytes[i + 2u64] } else { 0u8 }
+        let (kind, tlen) = match_punct(b, b1, b2)
+        if tlen == 0u64 {
+            let ch_str = slice_str_lossy(bytes, i, i + 1u64)
+            fail err_diag(files.view_of(), sp, "unexpected character '$ch_str'")
+        }
+        i += tlen
+        col = col.saturating_add(tlen.to_u32())
+        push_tok(mut out, files.view_of(), sp, move kind)?
+    }
+
+    out.push(Token { kind: .Eof, span: Span { file_id, line, col } })
+    TokenStream { tokens: move out, files: move files }
+}
+
+priv fn match_punct(b: u8, b1: u8, b2: u8) -> (TokKind, u64) {
+    if b == '<' && b1 == '<' && b2 == '=' { return (.ShlEq, 3u64) }
+    if b == '>' && b1 == '>' && b2 == '=' { return (.ShrEq, 3u64) }
+    if b == '+' && b1 == '+' { return (.PlusPlus, 2u64) }
+    if b == '-' && b1 == '-' { return (.MinusMinus, 2u64) }
+    if b == '&' && b1 == '&' { return (.AndAnd, 2u64) }
+    if b == '|' && b1 == '|' { return (.OrOr, 2u64) }
+    if b == '=' && b1 == '=' { return (.EqEq, 2u64) }
+    if b == '!' && b1 == '=' { return (.BangEq, 2u64) }
+    if b == '<' && b1 == '=' { return (.LtEq, 2u64) }
+    if b == '>' && b1 == '=' { return (.GtEq, 2u64) }
+    if b == '<' && b1 == '<' { return (.Shl, 2u64) }
+    if b == '>' && b1 == '>' { return (.Shr, 2u64) }
+    if b == '+' && b1 == '=' { return (.PlusEq, 2u64) }
+    if b == '-' && b1 == '=' { return (.MinusEq, 2u64) }
+    if b == '*' && b1 == '=' { return (.StarEq, 2u64) }
+    if b == '/' && b1 == '=' { return (.SlashEq, 2u64) }
+    if b == '%' && b1 == '=' { return (.PercentEq, 2u64) }
+    if b == '&' && b1 == '=' { return (.AmpEq, 2u64) }
+    if b == '|' && b1 == '=' { return (.PipeEq, 2u64) }
+    if b == '^' && b1 == '=' { return (.CaretEq, 2u64) }
+    match b {
+        '(' => (.LParen, 1u64)
+        ')' => (.RParen, 1u64)
+        '{' => (.LBrace, 1u64)
+        '}' => (.RBrace, 1u64)
+        '[' => (.LBracket, 1u64)
+        ']' => (.RBracket, 1u64)
+        ';' => (.Semi, 1u64)
+        ',' => (.Comma, 1u64)
+        '.' => (.Dot, 1u64)
+        ':' => (.Colon, 1u64)
+        '?' => (.Question, 1u64)
+        '+' => (.Plus, 1u64)
+        '-' => (.Minus, 1u64)
+        '*' => (.Star, 1u64)
+        '/' => (.Slash, 1u64)
+        '%' => (.Percent, 1u64)
+        '&' => (.Amp, 1u64)
+        '|' => (.Pipe, 1u64)
+        '^' => (.Caret, 1u64)
+        '~' => (.Tilde, 1u64)
+        '!' => (.Bang, 1u64)
+        '=' => (.Eq, 1u64)
+        '<' => (.Lt, 1u64)
+        '>' => (.Gt, 1u64)
+        _ => (.Eof, 0u64)
+    }
+}

@@ -1,0 +1,1095 @@
+/// Geometry (`gs_4_0`/`4_1`/`5_0`), hull (`hs_5_0`), and domain (`ds_5_0`)
+/// entry lowering plus dynamic local-array indexing analysis.
+namespace hlsl_dxbc
+
+@derive(Copy, Default)
+priv struct GsMeta {
+    input_prim: u32 = 0u32
+    output_topo: u32 = 0u32
+    max_verts: u32 = 0u32
+    instances: Option<u32> = .None
+}
+
+@derive(Copy, Default)
+priv struct TessMeta {
+    domain: u32 = 0u32
+    in_cp: u32 = 0u32
+    out_cp: u32 = 0u32
+    partitioning: u32 = 0u32
+    output_prim: u32 = 0u32
+    max_tessfactor: Option<f32> = .None
+}
+
+priv fn contains_array(env: TypeEnv, ty: u32) -> bool {
+    match env_kind(env, ty) {
+        .Array { .. } => true
+        .Struct(id) => {
+            let fc = env.structs[id.to_u64()].fields.len()
+            for i in 0u64..fc {
+                let fty = env.structs[id.to_u64()].fields[i].ty
+                if contains_array(env, fty) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_simple_const_int(md: Module, eid: u32, consts: Map<str, (Scalar, u32)>) -> bool {
+    match md.exprs[eid.to_u64()].kind {
+        .Int(_) | .Uint(_) => true
+        .Ident(n) => consts.contains(n)
+        .Unary { op, sub } => {
+            if op is .Plus | .Neg {
+                is_simple_const_int(md, sub, consts)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn root_ident(md: Module, start_eid: u32) -> Option<str> {
+    let cur = start_eid
+    for _ in 0u32..4096u32 {
+        match md.exprs[cur.to_u64()].kind {
+            .Ident(n) => return .Some(n.clone())
+            .Member { obj, .. } => cur = obj
+            .Index { obj, .. } => cur = obj
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn scan_dyn_expr(md: Module, eid: u32, consts: Map<str, (Scalar, u32)>, mut out: Set<str>) {
+    match md.exprs[eid.to_u64()].kind {
+        .Index { obj, index } => {
+            if !is_simple_const_int(md, index, consts) {
+                if root_ident(md, obj) is .Some(name) {
+                    let _ = out.insert(move name)
+                }
+            }
+            scan_dyn_expr(md, obj, consts, mut out)
+            scan_dyn_expr(md, index, consts, mut out)
+        }
+        .InitList(items) => {
+            for x in items {
+                scan_dyn_expr(md, x, consts, mut out)
+            }
+        }
+        .Unary { sub, .. } => scan_dyn_expr(md, sub, consts, mut out)
+        .Cast { sub, .. } => scan_dyn_expr(md, sub, consts, mut out)
+        .Member { obj, .. } => scan_dyn_expr(md, obj, consts, mut out)
+        .Binary { lhs, rhs, .. } => {
+            scan_dyn_expr(md, lhs, consts, mut out)
+            scan_dyn_expr(md, rhs, consts, mut out)
+        }
+        .Assign { lhs, rhs, .. } => {
+            scan_dyn_expr(md, lhs, consts, mut out)
+            scan_dyn_expr(md, rhs, consts, mut out)
+        }
+        .Ternary { cond, then_e, else_e } => {
+            scan_dyn_expr(md, cond, consts, mut out)
+            scan_dyn_expr(md, then_e, consts, mut out)
+            scan_dyn_expr(md, else_e, consts, mut out)
+        }
+        .Call { args, .. } => {
+            for x in args {
+                scan_dyn_expr(md, x, consts, mut out)
+            }
+        }
+        .Method { obj, args, .. } => {
+            scan_dyn_expr(md, obj, consts, mut out)
+            for x in args {
+                scan_dyn_expr(md, x, consts, mut out)
+            }
+        }
+        .Int(_) | .Uint(_) | .Float(_) | .Bool(_) | .Str(_) | .Ident(_) => {}
+    }
+}
+
+priv fn scan_dyn_stmt(md: Module, sid: u32, consts: Map<str, (Scalar, u32)>, mut out: Set<str>) {
+    match md.stmts[sid.to_u64()] {
+        .Empty | .Break(_) | .Continue(_) | .Discard(_) => {}
+        .Block(b) => collect_dyn_indexed_names(md, b.view_of(), consts, mut out)
+        .Vars(vs) => {
+            for did in vs {
+                if md.var_decls[did.to_u64()].init is .Some(init_id) {
+                    scan_dyn_expr(md, init_id, consts, mut out)
+                }
+            }
+        }
+        .Expr(e) => scan_dyn_expr(md, e, consts, mut out)
+        .Return { value, .. } => {
+            if value is .Some(e) {
+                scan_dyn_expr(md, e, consts, mut out)
+            }
+        }
+        .If { cond, then_br, else_br, .. } => {
+            scan_dyn_expr(md, cond, consts, mut out)
+            scan_dyn_stmt(md, then_br, consts, mut out)
+            if else_br is .Some(eb) {
+                scan_dyn_stmt(md, eb, consts, mut out)
+            }
+        }
+        .While { cond, body, .. } => {
+            scan_dyn_expr(md, cond, consts, mut out)
+            scan_dyn_stmt(md, body, consts, mut out)
+        }
+        .DoWhile { body, cond, .. } => {
+            scan_dyn_expr(md, cond, consts, mut out)
+            scan_dyn_stmt(md, body, consts, mut out)
+        }
+        .For { init, cond, step, body, .. } => {
+            if init is .Some(i) {
+                scan_dyn_stmt(md, i, consts, mut out)
+            }
+            if cond is .Some(c) {
+                scan_dyn_expr(md, c, consts, mut out)
+            }
+            if step is .Some(st) {
+                scan_dyn_expr(md, st, consts, mut out)
+            }
+            scan_dyn_stmt(md, body, consts, mut out)
+        }
+        .Switch { expr, cases, .. } => {
+            scan_dyn_expr(md, expr, consts, mut out)
+            for ci in 0u64..cases.len() {
+                collect_dyn_indexed_names(md, cases[ci].stmts.view_of(), consts, mut out)
+            }
+        }
+    }
+}
+
+priv fn collect_dyn_indexed_names(
+    md: Module,
+    stmts: [u32],
+    consts: Map<str, (Scalar, u32)>,
+    mut out: Set<str>,
+) {
+    for sid in stmts {
+        scan_dyn_stmt(md, sid, consts, mut out)
+    }
+}
+
+priv fn attr_str_lit(md: Module, name: str, args: [u32], sp: Span) -> str fails { HlslError } {
+    if args.len() == 1u64 {
+        let eid = args[0]
+        if md.exprs[eid.to_u64()].kind is .Str(s) {
+            return s.clone()
+        }
+    }
+    fail err_diag(md.files.view_of(), sp, "[$name] expects a string literal")
+}
+
+priv fn parse_tess_domain(files: [str], s: str, sp: Span) -> u32 fails { HlslError } {
+    match ascii_lower(s) {
+        "isoline" => 1u32
+        "tri" => 2u32
+        "quad" => 3u32
+        _ => fail err_diag(files, sp, "unknown tessellation domain '$s'")
+    }
+}
+
+priv fn gs_prim_vertices(prim: u32) -> u32 {
+    match prim {
+        1u32 => 1u32
+        2u32 => 2u32
+        3u32 => 3u32
+        6u32 => 4u32
+        7u32 => 6u32
+        _ => 0u32
+    }
+}
+
+priv fn patch_sysval(files: [str], up: str, domain: u32, sidx: u32, sp: Span) -> u32 fails { HlslError } {
+    if up == "SV_TESSFACTOR" {
+        if domain == 3u32 { return 11u32 }
+        if domain == 2u32 { return 13u32 }
+        if domain == 1u32 {
+            if sidx < 2u32 { return 16u32 - sidx }
+            fail err_diag(files, sp, "isoline supports at most 2 SV_TessFactor values")
+        }
+        fail err_unsupported(files, sp, "patch-constant semantic '$up'")
+    }
+    if up == "SV_INSIDETESSFACTOR" {
+        if domain == 3u32 { return 12u32 }
+        if domain == 2u32 { return 14u32 }
+        fail err_unsupported(files, sp, "patch-constant semantic '$up'")
+    }
+    if up.starts_with("SV_") {
+        fail err_unsupported(files, sp, "patch-constant semantic '$up'")
+    }
+    0u32
+}
+
+priv struct IndexedLeaf {
+    reg_off: u32
+    sname: str
+    sidx: u32
+    sysval: u32
+    scalar: Scalar
+    mask: u8
+}
+
+priv enum StageCopy {
+    ScalarSys { kind: u32, dst_temp: u32 }
+    DomainLoc { mask: u8, dst_temp: u32 }
+    Indexed {
+        kind: u32
+        count: u32
+        elem_slots: u32
+        dst_xslot: Option<u32>
+        dst_reg: u32
+        leaves: Vec<(u32, u32, u8)>
+    }
+    PatchConst { vpc_reg: u32, mask: u8, dst_xslot: Option<u32>, dst_reg: u32 }
+}
+
+priv fn flatten_indexed_leaves(
+    l: Lowerer,
+    ty: u32,
+    base_off: u32,
+    sem: Option<str>,
+    sp: Span,
+    mut out: Vec<IndexedLeaf>,
+) fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Struct(id) => {
+            let fc = l.env.structs[id.to_u64()].fields.len()
+            for fi in 0u64..fc {
+                let fty = l.env.structs[id.to_u64()].fields[fi].ty
+                let foff = l.env.structs[id.to_u64()].fields[fi].reg_offset
+                let fsem = l.env.structs[id.to_u64()].fields[fi].semantic.clone()
+                flatten_indexed_leaves(l, fty, base_off + foff, fsem, sp, mut out)?
+            }
+        }
+        .Scalar(s) => {
+            push_indexed_leaf(l, base_off, sem, s, 1u8, sp, mut out)?
+        }
+        .Vec { scalar, lanes } => {
+            push_indexed_leaf(l, base_off, sem, scalar, lanes, sp, mut out)?
+        }
+        _ => fail l_unsup(l, sp, "array or matrix in control-point/primitive input")
+    }
+}
+
+priv fn push_indexed_leaf(
+    l: Lowerer,
+    base_off: u32,
+    sem: Option<str>,
+    s: Scalar,
+    lanes: u8,
+    sp: Span,
+    mut out: Vec<IndexedLeaf>,
+) fails { HlslError } {
+    let .Some(raw) = sem else {
+        fail l_diag(l, sp, "stage input requires a semantic")
+    }
+    let (sname, sidx) = split_semantic(raw)
+    let up = ascii_upper(sname)
+    let (sysval, scalar): (u32, Scalar) = match up {
+        "SV_POSITION" => (1u32, .Float)
+        "SV_RENDERTARGETARRAYINDEX" => (4u32, .Uint)
+        "SV_VIEWPORTARRAYINDEX" => (5u32, .Uint)
+        _ => {
+            if up.starts_with("SV_") {
+                fail l_unsup(l, sp, "stage input semantic '$raw'")
+            }
+            (0u32, s)
+        }
+    }
+    out.push(IndexedLeaf {
+        reg_off: base_off
+        sname: move sname
+        sidx
+        sysval
+        scalar
+        mask: mask_for(lanes)
+    })
+}
+
+priv fn alloc_stage_storage(
+    mut l: Lowerer,
+    name: str,
+    ty: u32,
+    sp: Span,
+) -> (Option<u32>, u32, Symbol) fails { HlslError } {
+    let slots = type_reg_slots(l.env, ty)
+    if !name.is_empty() && l.dyn_locals.contains(name) && contains_array(l.env, ty) {
+        let xslot = alloc_xtemp(mut l, slots, sp)?
+        (.Some(xslot), 0u32, .IdxLocal { slot: xslot, ty })
+    } else {
+        let reg = alloc_temps(mut l, slots)
+        zero_temps(mut l, reg, slots)
+        (.None, reg, .Local { reg, ty })
+    }
+}
+
+priv fn emit_stage_copies(mut l: Lowerer, copies: [StageCopy]) {
+    for ci in 0u64..copies.len() {
+        match copies[ci] {
+            .ScalarSys { kind, dst_temp } => {
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst_temp, 1u8), opnd_sys0_scalar(kind)], NO_EX)
+            }
+            .DomainLoc { mask, dst_temp } => {
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst_temp, mask), opnd_sys0_swiz(REG_VDOMAIN, SWIZ_XYZW)], NO_EX)
+            }
+            .Indexed { kind, count, elem_slots, dst_xslot, dst_reg, leaves } => {
+                for cp in 0u32..count {
+                    for li in 0u64..leaves.len() {
+                        let (reg_off, vr, mask) = leaves[li]
+                        let dst = match dst_xslot {
+                            .Some(xs) => opnd_xtemp_dst(xs, cp * elem_slots + reg_off, mask, .None)
+                            .None => opnd_tmp_dst(dst_reg + cp * elem_slots + reg_off, mask)
+                        }
+                        cb_emit(mut l.code, OP_MOV, 0u32, [dst, opnd_reg2_swiz(kind, cp, vr, SWIZ_XYZW)], NO_EX)
+                    }
+                }
+            }
+            .PatchConst { vpc_reg, mask, dst_xslot, dst_reg } => {
+                let dst = match dst_xslot {
+                    .Some(xs) => opnd_xtemp_dst(xs, dst_reg, mask, .None)
+                    .None => opnd_tmp_dst(dst_reg, mask)
+                }
+                cb_emit(mut l.code, OP_MOV, 0u32, [dst, opnd_reg_swiz(REG_VPC, vpc_reg, SWIZ_XYZW, .None)], NO_EX)
+            }
+        }
+    }
+}
+
+priv fn find_sig_reg(rows: [SigRow], sname: str, sidx: u32) -> Option<u32> {
+    let want = ascii_upper(sname)
+    for i in 0u64..rows.len() {
+        if rows[i].semantic_index == sidx && ascii_upper(rows[i].semantic_name) == want {
+            return .Some(rows[i].register)
+        }
+    }
+    .None
+}
+
+priv fn has_indexed_in_decl(decls: [InputDecl], reg_kind: u32, reg_idx: u32, count: u32) -> bool {
+    for d in decls {
+        if d.reg_kind == reg_kind && d.reg_idx == reg_idx && d.dim0 == .Some(count) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bind_indexed_input(
+    mut l: Lowerer,
+    reg_kind: u32,
+    count: u32,
+    elem: u32,
+    param_name: str,
+    sem: Option<str>,
+    is_gs: bool,
+    use_vocp_sig: bool,
+    sp: Span,
+    mut copies: Vec<StageCopy>,
+) fails { HlslError } {
+    let leaves: Vec<IndexedLeaf> = []
+    flatten_indexed_leaves(l, elem, 0u32, sem, sp, mut leaves)?
+    let arr_ty = env_array(mut l.env, elem, count)
+    let (xslot, reg, sym) = alloc_stage_storage(mut l, param_name, arr_ty, sp)?
+    let mapped: Vec<(u32, u32, u8)> = Vec.with_capacity(leaves.len())
+    let populate = !use_vocp_sig && l.sig_inputs.is_empty()
+    for li in 0u64..leaves.len() {
+        let leaf_sname = leaves[li].sname.clone()
+        let leaf_sidx = leaves[li].sidx
+        let leaf_sysval = leaves[li].sysval
+        let leaf_scalar = leaves[li].scalar
+        let leaf_mask = leaves[li].mask
+        let leaf_off = leaves[li].reg_off
+        let vr: u32 = if populate {
+            let r = l.next_in_reg
+            l.next_in_reg += 1u32
+            l.sig_inputs.push(SigRow {
+                semantic_name: leaf_sname.clone()
+                semantic_index: leaf_sidx
+                system_value: leaf_sysval
+                component_type: scalar_sig_component(leaf_scalar)
+                register: r
+                mask: leaf_mask
+                rw_mask: leaf_mask
+            })
+            r
+        } else {
+            let found = if use_vocp_sig {
+                find_sig_reg(l.sig_outputs.view_of(), leaf_sname, leaf_sidx)
+            } else {
+                find_sig_reg(l.sig_inputs.view_of(), leaf_sname, leaf_sidx)
+            }
+            let .Some(r) = found else {
+                fail l_diag(l, sp, "patch input $leaf_sname$leaf_sidx does not match stage signature")
+            }
+            r
+        }
+        let dcl_op = if is_gs && leaf_sysval != 0u32 { OP_DCL_INPUT_SIV } else { OP_DCL_INPUT }
+        let sysval_opt: Option<u32> = if is_gs && leaf_sysval != 0u32 { .Some(leaf_sysval) } else { .None }
+        if !has_indexed_in_decl(l.in_decls.view_of(), reg_kind, vr, count) {
+            l.in_decls.push(InputDecl {
+                reg_kind
+                reg_idx: vr
+                dim0: .Some(count)
+                mask: leaf_mask
+                dcl_op
+                dcl_flags: 0u32
+                sysval: sysval_opt
+                scalar_sys: .None
+                dst_temp: 0u32
+            })
+        }
+        mapped.push((leaf_off, vr, leaf_mask))
+    }
+    copies.push(.Indexed {
+        kind: reg_kind
+        count
+        elem_slots: type_reg_slots(l.env, elem)
+        dst_xslot: xslot
+        dst_reg: reg
+        leaves: move mapped
+    })
+    if !param_name.is_empty() {
+        insert_local(mut l, param_name, sym)
+    }
+}
+
+priv fn bind_patch_sig(
+    mut l: Lowerer,
+    ty: u32,
+    base_off: u32,
+    xslot: Option<u32>,
+    sem: Option<str>,
+    idx_off: u32,
+    domain: u32,
+    is_input: bool,
+    sp: Span,
+    mut copies: Vec<StageCopy>,
+) fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Struct(id) => {
+            let fc = l.env.structs[id.to_u64()].fields.len()
+            for fi in 0u64..fc {
+                let fty = l.env.structs[id.to_u64()].fields[fi].ty
+                let foff = l.env.structs[id.to_u64()].fields[fi].reg_offset
+                let fsem = l.env.structs[id.to_u64()].fields[fi].semantic.clone()
+                bind_patch_sig(mut l, fty, base_off + foff, xslot, fsem, 0u32, domain, is_input, sp, mut copies)?
+            }
+        }
+        .Array { elem, count } => {
+            let er = type_reg_slots(l.env, elem)
+            for i in 0u32..count {
+                bind_patch_sig(mut l, elem, base_off + i * er, xslot, sem, idx_off + i, domain, is_input, sp, mut copies)?
+            }
+        }
+        .Scalar(s) => {
+            push_patch_sig_leaf(mut l, base_off, xslot, sem, idx_off, domain, is_input, s, 1u8, sp, mut copies)?
+        }
+        .Vec { scalar, lanes } => {
+            push_patch_sig_leaf(mut l, base_off, xslot, sem, idx_off, domain, is_input, scalar, lanes, sp, mut copies)?
+        }
+        _ => fail l_unsup(l, sp, "matrix in patch-constant signature")
+    }
+}
+
+priv fn push_patch_sig_leaf(
+    mut l: Lowerer,
+    base_off: u32,
+    xslot: Option<u32>,
+    sem: Option<str>,
+    idx_off: u32,
+    domain: u32,
+    is_input: bool,
+    s: Scalar,
+    lanes: u8,
+    sp: Span,
+    mut copies: Vec<StageCopy>,
+) fails { HlslError } {
+    let .Some(raw) = sem else {
+        fail l_diag(l, sp, "patch-constant member requires a semantic")
+    }
+    let (sname, base_idx) = split_semantic(raw)
+    let sidx = base_idx + idx_off
+    let up = ascii_upper(sname)
+    let sysval = patch_sysval(l.md.files.view_of(), up, domain, sidx, sp)?
+    let mask = mask_for(lanes)
+    let r = l.next_pc_reg
+    l.next_pc_reg += 1u32
+    for row_i in 0u64..l.sig_patch_constants.len() {
+        if l.sig_patch_constants[row_i].register == r && (l.sig_patch_constants[row_i].mask & mask) != 0u8 {
+            fail l_diag(l, sp, "duplicate patch-constant semantic '$raw'")
+        }
+    }
+    l.sig_patch_constants.push(SigRow {
+        semantic_name: move sname
+        semantic_index: sidx
+        system_value: sysval
+        component_type: scalar_sig_component(s)
+        register: r
+        mask
+        rw_mask: if is_input { mask } else { 0u8 }
+    })
+    if is_input {
+        l.in_decls.push(InputDecl {
+            reg_kind: REG_VPC
+            reg_idx: r
+            dim0: .None
+            mask
+            dcl_op: OP_DCL_INPUT
+            dcl_flags: 0u32
+            sysval: .None
+            scalar_sys: .None
+            dst_temp: 0u32
+        })
+        copies.push(.PatchConst { vpc_reg: r, mask, dst_xslot: xslot, dst_reg: base_off })
+    } else {
+        l.out_decls.push(OutputDecl {
+            reg_idx: r
+            mask
+            dcl_op: if sysval != 0u32 { OP_DCL_OUTPUT_SIV } else { OP_DCL_OUTPUT }
+            sysval: if sysval != 0u32 { .Some(sysval) } else { .None }
+        })
+    }
+}
+
+priv fn bind_scalar_sys_param(
+    mut l: Lowerer,
+    kind: u32,
+    pname: str,
+    mut copies: Vec<StageCopy>,
+) {
+    let reg = alloc_temp(mut l)
+    l.in_decls.push(InputDecl {
+        reg_kind: kind
+        reg_idx: 0u32
+        dim0: .None
+        mask: 1u8
+        dcl_op: OP_DCL_INPUT
+        dcl_flags: 0u32
+        sysval: .None
+        scalar_sys: .Some(kind)
+        dst_temp: reg
+    })
+    copies.push(.ScalarSys { kind, dst_temp: reg })
+    if !pname.is_empty() {
+        insert_local(mut l, pname, .Local { reg, ty: TY_UINT })
+    }
+}
+
+priv fn lower_geometry_entry(mut l: Lowerer, fid: u32) fails { HlslError } {
+    let fi = fid.to_u64()
+    let fspan = l.md.funcs[fi].span
+    let max_verts_opt: Option<u32> = .None
+    let instances_opt: Option<u32> = .None
+    let attr_count = l.md.funcs[fi].attrs.len()
+    for ai in 0u64..attr_count {
+        let aname = ascii_lower(l.md.funcs[fi].attrs[ai].name)
+        let aspan = l.md.funcs[fi].attrs[ai].span
+        let aargs = l.md.funcs[fi].attrs[ai].args.clone()
+        if aname == "maxvertexcount" {
+            if aargs.len() != 1u64 {
+                fail l_diag(l, aspan, "[maxvertexcount] expects 1 integer")
+            }
+            let n = eval_const_i64(mut l, aargs[0])?
+            if n < 1i64 || n > 1024i64 {
+                fail l_diag(l, aspan, "[maxvertexcount] must be 1..1024")
+            }
+            max_verts_opt = .Some(n.to_u32())
+        } else if aname == "instance" {
+            if l.profile.major < 5u8 {
+                fail l_diag(l, aspan, "[instance] requires gs_5_0")
+            }
+            if aargs.len() != 1u64 {
+                fail l_diag(l, aspan, "[instance] expects 1 integer")
+            }
+            let k = eval_const_i64(mut l, aargs[0])?
+            if k < 1i64 || k > 32i64 {
+                fail l_diag(l, aspan, "[instance] must be 1..32")
+            }
+            instances_opt = .Some(k.to_u32())
+        } else if aname == "rootsignature" {
+            parse_embedded_rootsig(mut l, aargs.view_of(), aspan)?
+        }
+    }
+    let .Some(max_verts) = max_verts_opt else {
+        fail l_diag(l, fspan, "geometry shader requires [maxvertexcount(N)]")
+    }
+    let ret_spec = l.md.funcs[fi].ret
+    if resolve_spec(mut l, ret_spec)? != TY_VOID {
+        fail l_diag(l, fspan, "geometry shader must return void")
+    }
+    let .Some(body_ref) = l.md.funcs[fi].body else {
+        fail l_diag(l, fspan, "geometry shader entry point has no body")
+    }
+    let body = body_ref.clone()
+    l.dyn_locals = Set.new()
+    let fn_dyn: Set<str> = Set.new()
+    collect_dyn_indexed_names(l.md, body.view_of(), l.const_scalars, mut fn_dyn)
+    l.dyn_locals = move fn_dyn
+    push_scope(mut l)
+
+    let copies: Vec<StageCopy> = []
+    let input_prim_opt: Option<u32> = .None
+    let output_topo_opt: Option<u32> = .None
+    let stream_elem_opt: Option<(u32, Span)> = .None
+    let pcount = l.md.funcs[fi].params.len()
+    for pi in 0u64..pcount {
+        let p_ty_spec = l.md.funcs[fi].params[pi].ty
+        let p_dims = l.md.funcs[fi].params[pi].dims.clone()
+        let p_dir = l.md.funcs[fi].params[pi].dir
+        let p_gs_prim = l.md.funcs[fi].params[pi].gs_prim
+        let p_name = l.md.funcs[fi].params[pi].name.clone()
+        let p_span = l.md.funcs[fi].params[pi].span
+        let sem = find_semantic(l.md.funcs[fi].params[pi].bindings.view_of())
+        let pty = resolve_with_dims(mut l, p_ty_spec, p_dims.view_of())?
+        if p_gs_prim is .Some(prim) {
+            let want = gs_prim_vertices(prim)
+            let .Array { elem, count } = env_kind(l.env, pty) else {
+                fail l_diag(l, p_span, "geometry primitive input must be an array")
+            }
+            if count != want {
+                fail l_diag(l, p_span, "primitive expects $want vertices, got $count")
+            }
+            if input_prim_opt.is_some() {
+                fail l_diag(l, p_span, "duplicate geometry primitive input")
+            }
+            input_prim_opt = .Some(prim)
+            bind_indexed_input(mut l, REG_INPUT, count, elem, p_name, sem, true, false, p_span, mut copies)?
+        } else if env_kind(l.env, pty) is .Resource(.Stream { topo, elem }) {
+            if !(p_dir is .InOut | .Out) {
+                fail l_diag(l, p_span, "geometry stream parameter must be inout")
+            }
+            if output_topo_opt.is_some() {
+                fail l_unsup(l, p_span, "multiple geometry output streams")
+            }
+            output_topo_opt = .Some(topo)
+            stream_elem_opt = .Some((elem, p_span))
+            if !p_name.is_empty() {
+                insert_local(mut l, p_name, .Stream { elem })
+            }
+        } else if sem is .Some(raw) {
+            let (sn, _) = split_semantic(raw)
+            let up = ascii_upper(sn)
+            let kind: u32 = if up == "SV_PRIMITIVEID" {
+                REG_PRIM_ID
+            } else if up == "SV_GSINSTANCEID" {
+                if instances_opt.is_none() {
+                    fail l_diag(l, p_span, "SV_GSInstanceID requires [instance(K)]")
+                }
+                REG_GS_INST_ID
+            } else {
+                fail l_diag(l, p_span, "unsupported geometry input semantic '$raw'")
+            }
+            bind_scalar_sys_param(mut l, kind, p_name, mut copies)
+        } else {
+            fail l_diag(l, p_span, "unsupported geometry shader parameter")
+        }
+    }
+    let .Some(input_prim) = input_prim_opt else {
+        fail l_diag(l, fspan, "geometry shader missing primitive input")
+    }
+    let .Some(output_topo) = output_topo_opt else {
+        fail l_diag(l, fspan, "geometry shader missing output stream")
+    }
+    let .Some((selem, sspan)) = stream_elem_opt else {
+        fail l_diag(l, fspan, "geometry shader missing output stream")
+    }
+    declare_entry_output(mut l, selem, .None, sspan)?
+    l.gs = .Some(GsMeta { input_prim, output_topo, max_verts, instances: instances_opt })
+    emit_stage_copies(mut l, copies.view_of())
+    let empty_outs: Vec<EntryOutput> = []
+    run_entry_body(mut l, body.view_of(), TY_VOID, 0u32, empty_outs.view_of(), fspan)?
+    pop_scope(mut l)
+}
+
+priv fn lower_hull_entry(mut l: Lowerer, fid: u32) fails { HlslError } {
+    let fi = fid.to_u64()
+    let fspan = l.md.funcs[fi].span
+    let domain_opt: Option<u32> = .None
+    let part_opt: Option<u32> = .None
+    let out_prim_opt: Option<u32> = .None
+    let out_cp_opt: Option<u32> = .None
+    let pcf_opt: Option<(str, Span)> = .None
+    let max_tf_opt: Option<f32> = .None
+
+    let attr_count = l.md.funcs[fi].attrs.len()
+    for ai in 0u64..attr_count {
+        let raw_name = l.md.funcs[fi].attrs[ai].name.clone()
+        let aname = ascii_lower(raw_name)
+        let aspan = l.md.funcs[fi].attrs[ai].span
+        let aargs = l.md.funcs[fi].attrs[ai].args.clone()
+        if aname == "domain" {
+            let s = attr_str_lit(l.md, raw_name, aargs.view_of(), aspan)?
+            domain_opt = .Some(parse_tess_domain(l.md.files.view_of(), s, aspan)?)
+        } else if aname == "partitioning" {
+            let s = attr_str_lit(l.md, raw_name, aargs.view_of(), aspan)?
+            let pv: u32 = match ascii_lower(s) {
+                "integer" => 1u32
+                "pow2" => 2u32
+                "fractional_odd" => 3u32
+                "fractional_even" => 4u32
+                _ => fail l_diag(l, aspan, "unknown partitioning '$s'")
+            }
+            part_opt = .Some(pv)
+        } else if aname == "outputtopology" {
+            let s = attr_str_lit(l.md, raw_name, aargs.view_of(), aspan)?
+            let tv: u32 = match ascii_lower(s) {
+                "point" => 1u32
+                "line" => 2u32
+                "triangle_cw" => 3u32
+                "triangle_ccw" => 4u32
+                _ => fail l_diag(l, aspan, "unknown outputtopology '$s'")
+            }
+            out_prim_opt = .Some(tv)
+        } else if aname == "outputcontrolpoints" {
+            if aargs.len() != 1u64 {
+                fail l_diag(l, aspan, "[outputcontrolpoints] expects 1 integer")
+            }
+            let n = eval_const_i64(mut l, aargs[0])?
+            if n < 1i64 || n > 32i64 {
+                fail l_diag(l, aspan, "[outputcontrolpoints] must be 1..32")
+            }
+            out_cp_opt = .Some(n.to_u32())
+        } else if aname == "patchconstantfunc" {
+            let s = attr_str_lit(l.md, raw_name, aargs.view_of(), aspan)?
+            pcf_opt = .Some((move s, aspan))
+        } else if aname == "maxtessfactor" {
+            if aargs.len() != 1u64 {
+                fail l_diag(l, aspan, "[maxtessfactor] expects 1 float")
+            }
+            let bits = eval_const_scalar(mut l, aargs[0], .Float)?
+            let v = std.f32.from_bits(bits)
+            if !(v >= 1.0f32 && v <= 64.0f32) {
+                fail l_diag(l, aspan, "[maxtessfactor] must be in [1, 64]")
+            }
+            max_tf_opt = .Some(v)
+        } else if aname == "rootsignature" {
+            parse_embedded_rootsig(mut l, aargs.view_of(), aspan)?
+        }
+    }
+    let .Some(domain) = domain_opt else {
+        fail l_diag(l, fspan, "hull shader requires [domain(...)]")
+    }
+    let .Some(partitioning) = part_opt else {
+        fail l_diag(l, fspan, "hull shader requires [partitioning(...)]")
+    }
+    let .Some(output_prim) = out_prim_opt else {
+        fail l_diag(l, fspan, "hull shader requires [outputtopology(...)]")
+    }
+    let .Some(out_cp) = out_cp_opt else {
+        fail l_diag(l, fspan, "hull shader requires [outputcontrolpoints(N)]")
+    }
+    let .Some((pcf_name, pcf_span)) = pcf_opt else {
+        fail l_diag(l, fspan, "hull shader requires [patchconstantfunc(...)]")
+    }
+    let pcf_fid_opt: Option<u32> = .None
+    for cand in l.func_indices {
+        if l.md.funcs[cand.to_u64()].name == pcf_name {
+            pcf_fid_opt = .Some(cand)
+            break
+        }
+    }
+    let .Some(pcf_fid) = pcf_fid_opt else {
+        fail l_diag(l, pcf_span, "patchconstantfunc '$pcf_name' not found")
+    }
+    let pfi = pcf_fid.to_u64()
+
+    let in_cp_opt: Option<u32> = .None
+    let phases = code_buf_new()
+
+    // Phase 1: hs_control_point_phase
+    reset_phase(mut l)
+    let .Some(cp_body_ref) = l.md.funcs[fi].body else {
+        fail l_diag(l, fspan, "hull shader entry point has no body")
+    }
+    let cp_body = cp_body_ref.clone()
+    let cp_dyn: Set<str> = Set.new()
+    collect_dyn_indexed_names(l.md, cp_body.view_of(), l.const_scalars, mut cp_dyn)
+    l.dyn_locals = move cp_dyn
+    push_scope(mut l)
+    let copies: Vec<StageCopy> = []
+    let pcount = l.md.funcs[fi].params.len()
+    for pi in 0u64..pcount {
+        let p_ty_spec = l.md.funcs[fi].params[pi].ty
+        let p_dims = l.md.funcs[fi].params[pi].dims.clone()
+        let p_name = l.md.funcs[fi].params[pi].name.clone()
+        let p_span = l.md.funcs[fi].params[pi].span
+        let sem = find_semantic(l.md.funcs[fi].params[pi].bindings.view_of())
+        let pty = resolve_with_dims(mut l, p_ty_spec, p_dims.view_of())?
+        if env_kind(l.env, pty) is .Resource(.InputPatch { elem, count }) {
+            if in_cp_opt is .Some(prev) {
+                if prev != count {
+                    fail l_diag(l, p_span, "conflicting InputPatch control point count")
+                }
+            }
+            in_cp_opt = .Some(count)
+            bind_indexed_input(mut l, REG_VICP, count, elem, p_name, sem, false, false, p_span, mut copies)?
+        } else if sem is .Some(raw) {
+            let (sn, _) = split_semantic(raw)
+            let kind: u32 = match ascii_upper(sn) {
+                "SV_OUTPUTCONTROLPOINTID" => REG_OUT_CP_ID
+                "SV_PRIMITIVEID" => REG_PRIM_ID
+                _ => fail l_diag(l, p_span, "unsupported hull input semantic '$raw'")
+            }
+            bind_scalar_sys_param(mut l, kind, p_name, mut copies)
+        } else {
+            fail l_diag(l, p_span, "unsupported hull control-point parameter")
+        }
+    }
+    let cp_ret_spec = l.md.funcs[fi].ret
+    let cp_ret_ty = resolve_spec(mut l, cp_ret_spec)?
+    let cp_ret_reg: u32 = if cp_ret_ty != TY_VOID {
+        let slots = type_reg_slots(l.env, cp_ret_ty)
+        let r = alloc_temps(mut l, slots)
+        zero_temps(mut l, r, slots)
+        r
+    } else {
+        0u32
+    }
+    let cp_ret_sem = find_semantic(l.md.funcs[fi].ret_bindings.view_of())
+    let cp_outs: Vec<EntryOutput> = []
+    if cp_ret_ty != TY_VOID {
+        declare_entry_output(mut l, cp_ret_ty, cp_ret_sem.clone(), fspan)?
+        cp_outs.push(EntryOutput { reg: cp_ret_reg, ty: cp_ret_ty, semantic: move cp_ret_sem, span: fspan })
+    }
+    emit_stage_copies(mut l, copies.view_of())
+    run_entry_body(mut l, cp_body.view_of(), cp_ret_ty, cp_ret_reg, cp_outs.view_of(), fspan)?
+    pop_scope(mut l)
+    cb_emit(mut phases, OP_HS_CP_PHASE, 0u32, NO_OPS, NO_EX)
+    append_phase_words(l, mut phases)?
+
+    // Phase 2: hs_fork_phase (patch constant function)
+    reset_phase(mut l)
+    let pcf_fn_span = l.md.funcs[pfi].span
+    let .Some(pcf_body_ref) = l.md.funcs[pfi].body else {
+        fail l_diag(l, pcf_fn_span, "patchconstantfunc '$pcf_name' has no body")
+    }
+    let pcf_body = pcf_body_ref.clone()
+    let pcf_dyn: Set<str> = Set.new()
+    collect_dyn_indexed_names(l.md, pcf_body.view_of(), l.const_scalars, mut pcf_dyn)
+    l.dyn_locals = move pcf_dyn
+    push_scope(mut l)
+    let pcf_copies: Vec<StageCopy> = []
+    let pcf_pcount = l.md.funcs[pfi].params.len()
+    for pi in 0u64..pcf_pcount {
+        let p_ty_spec = l.md.funcs[pfi].params[pi].ty
+        let p_dims = l.md.funcs[pfi].params[pi].dims.clone()
+        let p_name = l.md.funcs[pfi].params[pi].name.clone()
+        let p_span = l.md.funcs[pfi].params[pi].span
+        let sem = find_semantic(l.md.funcs[pfi].params[pi].bindings.view_of())
+        let pty = resolve_with_dims(mut l, p_ty_spec, p_dims.view_of())?
+        match env_kind(l.env, pty) {
+            .Resource(.InputPatch { elem, count }) => {
+                if in_cp_opt is .Some(prev) {
+                    if prev != count {
+                        fail l_diag(l, p_span, "conflicting InputPatch control point count in patchconstantfunc")
+                    }
+                }
+                in_cp_opt = .Some(count)
+                bind_indexed_input(mut l, REG_VICP, count, elem, p_name, sem, false, false, p_span, mut pcf_copies)?
+            }
+            .Resource(.OutputPatch { elem, count }) => {
+                if count != out_cp {
+                    fail l_diag(l, p_span, "OutputPatch count disagrees with [outputcontrolpoints]")
+                }
+                bind_indexed_input(mut l, REG_VOCP, count, elem, p_name, sem, false, true, p_span, mut pcf_copies)?
+            }
+            _ => {
+                if sem is .Some(raw) {
+                    let (sn, _) = split_semantic(raw)
+                    if ascii_upper(sn) != "SV_PRIMITIVEID" {
+                        fail l_diag(l, p_span, "unsupported patchconstantfunc semantic '$raw'")
+                    }
+                    bind_scalar_sys_param(mut l, REG_PRIM_ID, p_name, mut pcf_copies)
+                } else {
+                    fail l_diag(l, p_span, "unsupported patchconstantfunc parameter")
+                }
+            }
+        }
+    }
+    let pcf_ret_spec = l.md.funcs[pfi].ret
+    let pcf_ret_ty = resolve_spec(mut l, pcf_ret_spec)?
+    if pcf_ret_ty == TY_VOID {
+        fail l_diag(l, pcf_fn_span, "patchconstantfunc must return patch-constant struct")
+    }
+    let pcf_slots = type_reg_slots(l.env, pcf_ret_ty)
+    let pcf_ret_reg = alloc_temps(mut l, pcf_slots)
+    zero_temps(mut l, pcf_ret_reg, pcf_slots)
+    let pcf_ret_sem = find_semantic(l.md.funcs[pfi].ret_bindings.view_of())
+    let dummy_copies: Vec<StageCopy> = []
+    bind_patch_sig(mut l, pcf_ret_ty, 0u32, .None, pcf_ret_sem.clone(), 0u32, domain, false, pcf_fn_span, mut dummy_copies)?
+    let pcf_outs: Vec<EntryOutput> = [EntryOutput { reg: pcf_ret_reg, ty: pcf_ret_ty, semantic: move pcf_ret_sem, span: pcf_fn_span }]
+    emit_stage_copies(mut l, pcf_copies.view_of())
+    run_entry_body(mut l, pcf_body.view_of(), pcf_ret_ty, pcf_ret_reg, pcf_outs.view_of(), pcf_fn_span)?
+    pop_scope(mut l)
+    cb_emit(mut phases, OP_HS_FORK_PHASE, 0u32, NO_OPS, NO_EX)
+    append_phase_words(l, mut phases)?
+
+    let .Some(in_cp) = in_cp_opt else {
+        fail l_diag(l, fspan, "hull shader requires an InputPatch<T, N> parameter")
+    }
+    l.tess = .Some(TessMeta { domain, in_cp, out_cp, partitioning, output_prim, max_tessfactor: max_tf_opt })
+    l.code = move phases
+}
+
+priv fn lower_domain_entry(mut l: Lowerer, fid: u32) fails { HlslError } {
+    let fi = fid.to_u64()
+    let fspan = l.md.funcs[fi].span
+    let domain_opt: Option<u32> = .None
+    let attr_count = l.md.funcs[fi].attrs.len()
+    for ai in 0u64..attr_count {
+        let raw_name = l.md.funcs[fi].attrs[ai].name.clone()
+        let aname = ascii_lower(raw_name)
+        let aspan = l.md.funcs[fi].attrs[ai].span
+        let aargs = l.md.funcs[fi].attrs[ai].args.clone()
+        if aname == "domain" {
+            let s = attr_str_lit(l.md, raw_name, aargs.view_of(), aspan)?
+            domain_opt = .Some(parse_tess_domain(l.md.files.view_of(), s, aspan)?)
+        } else if aname == "rootsignature" {
+            parse_embedded_rootsig(mut l, aargs.view_of(), aspan)?
+        }
+    }
+    let .Some(domain) = domain_opt else {
+        fail l_diag(l, fspan, "domain shader requires [domain(...)]")
+    }
+    let .Some(body_ref) = l.md.funcs[fi].body else {
+        fail l_diag(l, fspan, "domain shader entry point has no body")
+    }
+    let body = body_ref.clone()
+    let fn_dyn: Set<str> = Set.new()
+    collect_dyn_indexed_names(l.md, body.view_of(), l.const_scalars, mut fn_dyn)
+    l.dyn_locals = move fn_dyn
+    push_scope(mut l)
+
+    let copies: Vec<StageCopy> = []
+    let in_cp_opt: Option<u32> = .None
+    let out_params: Vec<EntryOutput> = []
+    let pcount = l.md.funcs[fi].params.len()
+    for pi in 0u64..pcount {
+        let p_ty_spec = l.md.funcs[fi].params[pi].ty
+        let p_dims = l.md.funcs[fi].params[pi].dims.clone()
+        let p_dir = l.md.funcs[fi].params[pi].dir
+        let p_name = l.md.funcs[fi].params[pi].name.clone()
+        let p_span = l.md.funcs[fi].params[pi].span
+        let sem = find_semantic(l.md.funcs[fi].params[pi].bindings.view_of())
+        let pty = resolve_with_dims(mut l, p_ty_spec, p_dims.view_of())?
+        if p_dir == .Out {
+            let slots = type_reg_slots(l.env, pty)
+            let reg = alloc_temps(mut l, slots)
+            zero_temps(mut l, reg, slots)
+            out_params.push(EntryOutput { reg, ty: pty, semantic: move sem, span: p_span })
+            if !p_name.is_empty() {
+                insert_local(mut l, p_name, .Local { reg, ty: pty })
+            }
+            continue
+        }
+        if env_kind(l.env, pty) is .Resource(.OutputPatch { elem, count }) {
+            if in_cp_opt.is_some() {
+                fail l_diag(l, p_span, "duplicate OutputPatch parameter in domain shader")
+            }
+            in_cp_opt = .Some(count)
+            bind_indexed_input(mut l, REG_VICP, count, elem, p_name, sem, false, false, p_span, mut copies)?
+        } else if sem is .Some(raw) {
+            let (sn, _) = split_semantic(raw)
+            let up = ascii_upper(sn)
+            if up == "SV_DOMAINLOCATION" {
+                let mask: u8 = if domain == 2u32 { 7u8 } else { 3u8 }
+                let lanes: u8 = if domain == 2u32 { 3u8 } else { 2u8 }
+                let reg = alloc_temp(mut l)
+                zero_temps(mut l, reg, 1u32)
+                l.in_decls.push(InputDecl {
+                    reg_kind: REG_VDOMAIN
+                    reg_idx: 0u32
+                    dim0: .None
+                    mask
+                    dcl_op: OP_DCL_INPUT
+                    dcl_flags: 0u32
+                    sysval: .None
+                    scalar_sys: .None
+                    dst_temp: reg
+                })
+                copies.push(.DomainLoc { mask, dst_temp: reg })
+                if !p_name.is_empty() {
+                    let vty = env_vec(mut l.env, .Float, lanes)
+                    insert_local(mut l, p_name, .Local { reg, ty: vty })
+                }
+            } else if up == "SV_PRIMITIVEID" {
+                bind_scalar_sys_param(mut l, REG_PRIM_ID, p_name, mut copies)
+            } else {
+                let (xslot, reg, sym) = alloc_stage_storage(mut l, p_name, pty, p_span)?
+                bind_patch_sig(mut l, pty, reg, xslot, .Some(move raw), 0u32, domain, true, p_span, mut copies)?
+                if !p_name.is_empty() {
+                    insert_local(mut l, p_name, sym)
+                }
+            }
+        } else {
+            let (xslot, reg, sym) = alloc_stage_storage(mut l, p_name, pty, p_span)?
+            bind_patch_sig(mut l, pty, reg, xslot, .None, 0u32, domain, true, p_span, mut copies)?
+            if !p_name.is_empty() {
+                insert_local(mut l, p_name, sym)
+            }
+        }
+    }
+    let .Some(in_cp) = in_cp_opt else {
+        fail l_diag(l, fspan, "domain shader requires an OutputPatch<T, N> parameter")
+    }
+    l.tess = .Some(TessMeta { domain, in_cp })
+    let ret_spec = l.md.funcs[fi].ret
+    let ret_ty = resolve_spec(mut l, ret_spec)?
+    let ret_reg: u32 = if ret_ty != TY_VOID {
+        let slots = type_reg_slots(l.env, ret_ty)
+        let r = alloc_temps(mut l, slots)
+        zero_temps(mut l, r, slots)
+        r
+    } else {
+        0u32
+    }
+    let ret_sem = find_semantic(l.md.funcs[fi].ret_bindings.view_of())
+    let outs: Vec<EntryOutput> = []
+    if ret_ty != TY_VOID {
+        outs.push(EntryOutput { reg: ret_reg, ty: ret_ty, semantic: move ret_sem, span: fspan })
+    }
+    for oi in 0u64..out_params.len() {
+        let eo_reg = out_params[oi].reg
+        let eo_ty = out_params[oi].ty
+        let eo_sem = out_params[oi].semantic.clone()
+        let eo_sp = out_params[oi].span
+        outs.push(EntryOutput { reg: eo_reg, ty: eo_ty, semantic: move eo_sem, span: eo_sp })
+    }
+    l.entry_out_params = move out_params
+    for oi in 0u64..outs.len() {
+        let eo_ty = outs[oi].ty
+        let eo_sem = outs[oi].semantic.clone()
+        let eo_sp = outs[oi].span
+        declare_entry_output(mut l, eo_ty, eo_sem, eo_sp)?
+    }
+    emit_stage_copies(mut l, copies.view_of())
+    run_entry_body(mut l, body.view_of(), ret_ty, ret_reg, outs.view_of(), fspan)?
+    pop_scope(mut l)
+}
+
+priv fn reset_phase(mut l: Lowerer) {
+    l.next_temp = 0u32
+    l.xtemps.clear()
+    l.in_decls.clear()
+    l.out_decls.clear()
+    l.entry_out_params.clear()
+    l.dyn_locals = Set.new()
+    l.code = code_buf_new()
+}
+
+priv fn append_phase_words(l: Lowerer, mut out: CodeBuf) fails { HlslError } {
+    if l.next_temp > 4096u32 {
+        fail .Diagnostic { message: "error: hull phase uses ${l.next_temp} temps (max 4096)" }
+    }
+    emit_io_and_temp_decls(l, mut out)
+    for w in l.code.words {
+        out.words.push(w)
+    }
+}

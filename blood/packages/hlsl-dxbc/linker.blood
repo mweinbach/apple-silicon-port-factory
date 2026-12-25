@@ -1,0 +1,1045 @@
+/// Clean-room MIT/Apache-2.0 shader module loader, resource-slot rebinder, and
+/// linker backing `D3DLoadModule` (`ID3D11Module` / `ID3D11ModuleInstance`) and
+/// `D3DCreateLinker` (`ID3D11Linker`) per the Windows SDK `<d3d11shader.h>` ABI.
+///
+/// Supports:
+/// - Retail-signed SM 4.0 / 4.1 / 5.0 `SHDR`/`SHEX` DXBC shader modules, with
+///   real slot-index rewriting across both the `SHDR`/`SHEX` token stream and
+///   the `RDEF` resource-binding table (including cyclic swaps).
+/// - SM 5.0 `LIBH`/`LIBF` DXBC shader library containers (selecting an entry by
+///   `FDES` name and applying slot rebindings).
+/// - Loading and metadata/binding validation for `DXIL`+`RDAT` SM 6.x library
+///   modules, returning an honest `LinkError.Unsupported` when actual DXIL
+///   bitcode linking or rebinding is requested (requires external DXC).
+namespace hlsl_dxbc
+
+pub const MAX_MODULE_BYTES: u64 = 67_108_864u64
+pub const MAX_LINK_LIBRARIES: u64 = 64u64
+pub const MAX_CLIP_PLANES: u64 = 6u64
+pub const MAX_CLIP_CBUFFER_SLOT: u32 = 14u32
+pub const MAX_CLIP_CBUFFER_ENTRY: u32 = 4096u32
+
+pub const RES_CLASS_SRV: u8 = 0u8
+pub const RES_CLASS_UAV: u8 = 1u8
+pub const RES_CLASS_CBV: u8 = 2u8
+pub const RES_CLASS_SAMPLER: u8 = 3u8
+
+priv const FOURCC_LIBH: port_bytes.FourCc = port_bytes.FourCc { bytes: b"LIBH" }
+priv const FOURCC_LIBF: port_bytes.FourCc = port_bytes.FourCc { bytes: b"LIBF" }
+priv const FOURCC_FDES: port_bytes.FourCc = port_bytes.FourCc { bytes: b"FDES" }
+priv const FOURCC_RD11: port_bytes.FourCc = port_bytes.FourCc { bytes: b"RD11" }
+
+/// Result status for `ID3D11ModuleInstance::Bind*` methods.
+@derive(Copy, Eq, Show)
+pub enum BindStatus {
+    /// Binding recorded (`S_OK`).
+    Ok
+    /// No declared resource matched the requested slot range or name (`S_FALSE`).
+    NotFound
+    /// Invalid argument (`E_INVALIDARG`).
+    InvalidArg
+    /// Out-of-range slot, unaligned/unsupported offset, or conflicting binding (`E_FAIL`).
+    Failed
+}
+
+/// Errors returned by module loading and linking.
+@derive(Eq, Show)
+pub enum LinkError {
+    InvalidArg { message: str }
+    Diagnostic { message: str }
+    Unsupported { message: str }
+}
+
+pub fn LinkError.is_unsupported(e: LinkError) -> bool {
+    e is .Unsupported { .. }
+}
+
+pub fn LinkError.is_invalid_arg(e: LinkError) -> bool {
+    e is .InvalidArg { .. }
+}
+
+pub fn LinkError.message(e: LinkError) -> str {
+    match e {
+        .InvalidArg { message } => message.clone()
+        .Diagnostic { message } => message.clone()
+        .Unsupported { message } => "unsupported by native shader linker: $message"
+    }
+}
+
+priv fn class_slot_limit(cls: u8) -> u64 {
+    match cls {
+        RES_CLASS_SRV => 128u64
+        RES_CLASS_UAV => 64u64
+        RES_CLASS_CBV => 14u64
+        RES_CLASS_SAMPLER => 16u64
+        _ => 0u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Sm45
+    LibF
+    Dxil
+}
+
+priv struct DeclaredRes {
+    name: str
+    cls: u8
+    bind_point: u32
+    bind_count: u32
+}
+
+priv struct ModuleEntry {
+    name: str
+    stage: Option<Stage>
+    major: u8
+    minor: u8
+    data_offset: u64
+    data_len: u64
+    resources: Vec<DeclaredRes>
+}
+
+/// Parsed, validated DXBC shader or library module (`ID3D11Module` payload).
+pub struct ShaderModule {
+    priv bytecode: Vec<u8>
+    priv kind: ModuleKind
+    priv entries: Vec<ModuleEntry>
+}
+
+@derive(Copy, Eq)
+priv struct SlotRemap {
+    cls: u8
+    src: u32
+    dst: u32
+}
+
+/// Instantiated module holding an independent copy of module metadata/bytecode
+/// plus accumulated resource-slot rebindings (`ID3D11ModuleInstance` payload).
+pub struct ModuleInstance {
+    priv module_data: ShaderModule
+    priv ns: Option<str>
+    priv remaps: Vec<SlotRemap>
+}
+
+priv fn clone_declared_res(r: DeclaredRes) -> DeclaredRes {
+    DeclaredRes {
+        name: r.name.clone()
+        cls: r.cls
+        bind_point: r.bind_point
+        bind_count: r.bind_count
+    }
+}
+
+priv fn clone_module_entry(e: ModuleEntry) -> ModuleEntry {
+    let rs: Vec<DeclaredRes> = Vec.with_capacity(e.resources.len())
+    for i in 0u64..e.resources.len() {
+        rs.push(clone_declared_res(e.resources[i]))
+    }
+    ModuleEntry {
+        name: e.name.clone()
+        stage: e.stage
+        major: e.major
+        minor: e.minor
+        data_offset: e.data_offset
+        data_len: e.data_len
+        resources: move rs
+    }
+}
+
+priv fn clone_shader_module(m: ShaderModule) -> ShaderModule {
+    let bytes = m.bytecode.clone()
+    let es: Vec<ModuleEntry> = Vec.with_capacity(m.entries.len())
+    for i in 0u64..m.entries.len() {
+        es.push(clone_module_entry(m.entries[i]))
+    }
+    ShaderModule { bytecode: move bytes, kind: m.kind, entries: move es }
+}
+
+priv fn program_kind_to_stage(k: dxbc_core.ProgramKind) -> Option<Stage> {
+    match k {
+        .Pixel => .Some(.Pixel)
+        .Vertex => .Some(.Vertex)
+        .Geometry => .Some(.Geometry)
+        .Hull => .Some(.Hull)
+        .Domain => .Some(.Domain)
+        .Compute => .Some(.Compute)
+        _ => .None
+    }
+}
+
+priv fn read_cstr_at(buf: [u8], off: u64) -> str {
+    if off >= buf.len() {
+        return ""
+    }
+    let nul = std.bytes.find_byte(buf, off, buf.len(), 0u8)
+    slice_str_lossy(buf, off, nul)
+}
+
+priv fn rdef_type_to_class(ty: u32) -> Option<u8> {
+    match ty {
+        0u32 | 1u32 => .Some(RES_CLASS_CBV) // CBUFFER, TBUFFER
+        2u32 | 5u32 | 7u32 => .Some(RES_CLASS_SRV) // TEXTURE, STRUCTURED, BYTEADDRESS
+        3u32 => .Some(RES_CLASS_SAMPLER) // SAMPLER
+        4u32 | 6u32 | 8u32 | 9u32 | 10u32 | 11u32 => .Some(RES_CLASS_UAV) // UAV variants
+        _ => .None
+    }
+}
+
+priv fn rdef_rb_table(rdef: [u8]) -> Option<(u64, u64, u64)> {
+    if rdef.len() < 28u64 {
+        return .None
+    }
+    let rb_count = std.bytes.load_u32_le(rdef, 8u64).to_u64()
+    let rb_off = std.bytes.load_u32_le(rdef, 12u64).to_u64()
+    let rb_stride: u64 = 32u64
+    if rdef.len() >= 60u64 {
+        if (try port_bytes.read_fourcc(rdef, 28u64)) is .Ok(tag) && tag == FOURCC_RD11 {
+            let s = std.bytes.load_u32_le(rdef, 40u64).to_u64()
+            if s >= 32u64 {
+                rb_stride = s
+            }
+        }
+    }
+    if rb_count == 0u64 {
+        return .Some((0u64, rb_off, rb_stride))
+    }
+    let .Ok(total) = try port_bytes.checked_mul_u64(rb_count, rb_stride) else { return .None }
+    let .Ok(_) = try port_bytes.checked_range(rb_off, total, rdef.len()) else { return .None }
+    .Some((rb_count, rb_off, rb_stride))
+}
+
+priv fn parse_rdef_resources(rdef: [u8], mut out: Vec<DeclaredRes>) {
+    let .Some((rb_count, rb_off, rb_stride)) = rdef_rb_table(rdef) else { return }
+    for i in 0u64..rb_count {
+        let o = rb_off + i * rb_stride
+        let name_off = std.bytes.load_u32_le(rdef, o).to_u64()
+        let ty = std.bytes.load_u32_le(rdef, o + 4u64)
+        let bp = std.bytes.load_u32_le(rdef, o + 20u64)
+        let bc_raw = std.bytes.load_u32_le(rdef, o + 24u64)
+        let bc = if bc_raw == 0u32 { 1u32 } else { bc_raw }
+        if rdef_type_to_class(ty) is .Some(cls) {
+            out.push(DeclaredRes {
+                name: read_cstr_at(rdef, name_off)
+                cls
+                bind_point: bp
+                bind_count: bc
+            })
+        }
+    }
+}
+
+priv fn has_res_slot(rs: [DeclaredRes], cls: u8, slot: u32) -> bool {
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        if r.cls == cls && slot >= r.bind_point && slot.to_u64() < r.bind_point.to_u64() + r.bind_count.to_u64() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_sm45_entry(
+    bytes: [u8],
+    name: str,
+    data_offset: u64,
+    data_len: u64,
+) -> ModuleEntry fails { LinkError } {
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        fail .InvalidArg { message: "invalid embedded DXBC container" }
+    }
+    let .Some(info) = c.program() else {
+        fail .InvalidArg { message: "missing SM 4/5 program header" }
+    }
+    if info.major == 5u8 && info.minor == 1u8 {
+        fail .Unsupported { message: "SM 5.1 shader module linking" }
+    }
+    let ok_sm = (info.major == 4u8 && (info.minor == 0u8 || info.minor == 1u8))
+        || (info.major == 5u8 && info.minor == 0u8)
+    if !ok_sm {
+        fail .Unsupported { message: "shader model ${info.major}.${info.minor} module" }
+    }
+    let stage = program_kind_to_stage(info.kind)
+    let rs: Vec<DeclaredRes> = []
+    if c.part(dxbc_core.FOURCC_RDEF) is .Some(rdef) {
+        parse_rdef_resources(rdef, mut rs)
+    }
+    if (try c.legacy_declarations()) is .Ok(decls) {
+        for dr in decls.resources {
+            let cls_opt: Option<u8> = match dr.res_type {
+                1u32 => .Some(RES_CLASS_SAMPLER)
+                2u32 => .Some(RES_CLASS_CBV)
+                3u32 | 4u32 | 5u32 => .Some(RES_CLASS_SRV)
+                6u32 | 7u32 | 8u32 | 9u32 => .Some(RES_CLASS_UAV)
+                _ => .None
+            }
+            if cls_opt is .Some(cls) && !has_res_slot(rs.view_of(), cls, dr.lower_bound) {
+                let count = if dr.upper_bound >= dr.lower_bound && dr.upper_bound != std.u32.MAX {
+                    dr.upper_bound - dr.lower_bound + 1u32
+                } else {
+                    1u32
+                }
+                rs.push(DeclaredRes { name: "", cls, bind_point: dr.lower_bound, bind_count: count })
+            }
+        }
+    }
+    let eff_name = if !name.is_empty() {
+        name.clone()
+    } else if c.psv_entry_point() is .Some(ep) {
+        move ep
+    } else {
+        ""
+    }
+    ModuleEntry {
+        name: move eff_name
+        stage
+        major: info.major
+        minor: info.minor
+        data_offset
+        data_len
+        resources: move rs
+    }
+}
+
+priv fn parse_rdat_named_resources(rdat: [u8], mut out: Vec<DeclaredRes>) {
+    if rdat.len() < 8u64 {
+        return
+    }
+    let part_count = std.num.min(std.bytes.load_u32_le(rdat, 4u64).to_u64(), 64u64)
+    let str_off: u64 = 0u64
+    let str_len: u64 = 0u64
+    let res_off: u64 = 0u64
+    let res_len: u64 = 0u64
+    for i in 0u64..part_count {
+        if 8u64 + (i + 1u64) * 4u64 > rdat.len() { return }
+        let off = std.bytes.load_u32_le(rdat, 8u64 + i * 4u64).to_u64()
+        if off + 8u64 > rdat.len() { return }
+        let kind = std.bytes.load_u32_le(rdat, off)
+        let sz = std.bytes.load_u32_le(rdat, off + 4u64).to_u64()
+        let .Ok(_) = try port_bytes.checked_range(off + 8u64, sz, rdat.len()) else { return }
+        if kind == 1u32 {
+            str_off = off + 8u64
+            str_len = sz
+        } else if kind == 3u32 {
+            res_off = off + 8u64
+            res_len = sz
+        }
+    }
+    if res_len < 8u64 {
+        return
+    }
+    let tbl = rdat[res_off..res_off + res_len]
+    let strings = rdat[str_off..str_off + str_len]
+    let count = std.bytes.load_u32_le(tbl, 0u64).to_u64()
+    let stride = std.bytes.load_u32_le(tbl, 4u64).to_u64()
+    if stride < 24u64 || count > (tbl.len() - 8u64) / stride {
+        return
+    }
+    for i in 0u64..count {
+        let o = 8u64 + i * stride
+        let cls_raw = std.bytes.load_u32_le(tbl, o)
+        if cls_raw > 3u32 {
+            continue
+        }
+        let name_off = std.bytes.load_u32_le(tbl, o + 8u64).to_u64()
+        let lb = std.bytes.load_u32_le(tbl, o + 16u64)
+        let ub = std.bytes.load_u32_le(tbl, o + 20u64)
+        let bc = if ub >= lb && ub != std.u32.MAX { ub - lb + 1u32 } else { 1u32 }
+        out.push(DeclaredRes {
+            name: read_cstr_at(strings, name_off)
+            cls: cls_raw.to_u8()
+            bind_point: lb
+            bind_count: bc
+        })
+    }
+}
+
+/// Parse and strictly verify a DXBC shader module container (including retail MD5).
+pub fn ShaderModule.parse(bytes: [u8]) -> ShaderModule fails { LinkError } {
+    if bytes.len() < 32u64 || bytes.len() > MAX_MODULE_BYTES {
+        fail .InvalidArg { message: "module bytecode length out of range" }
+    }
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        fail .InvalidArg { message: "invalid DXBC container" }
+    }
+    if c.total_size != bytes.len() {
+        fail .InvalidArg { message: "DXBC container size mismatch" }
+    }
+    if (try c.validate_strict()).is_err() {
+        fail .InvalidArg { message: "DXBC container failed strict validation" }
+    }
+    if !dxbc_core.verify_checksum(bytes) {
+        fail .InvalidArg { message: "DXBC container retail MD5 checksum mismatch" }
+    }
+
+    let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+
+    if c.part(dxbc_core.FOURCC_DXIL).is_some() {
+        let shared_res: Vec<DeclaredRes> = []
+        if c.part(dxbc_core.FOURCC_RDAT) is .Some(rdat) {
+            parse_rdat_named_resources(rdat, mut shared_res)
+        }
+        let lib_fns = c.library_functions()
+        let entries: Vec<ModuleEntry> = []
+        for lf in lib_fns {
+            let fname = if !lf.unmangled_name.is_empty() { lf.unmangled_name.clone() } else { lf.name.clone() }
+            let maj = ((lf.min_shader_target >> 4) & 0xFu32).to_u8()
+            let min = (lf.min_shader_target & 0xFu32).to_u8()
+            let rs: Vec<DeclaredRes> = []
+            for ri in 0u64..shared_res.len() {
+                rs.push(clone_declared_res(shared_res[ri]))
+            }
+            entries.push(ModuleEntry {
+                name: move fname
+                stage: program_kind_to_stage(lf.kind)
+                major: if maj == 0u8 { 6u8 } else { maj }
+                minor: min
+                data_offset: 0u64
+                data_len: bytes.len()
+                resources: move rs
+            })
+        }
+        if entries.is_empty() {
+            let ep = c.psv_entry_point() ?? ""
+            entries.push(ModuleEntry {
+                name: move ep
+                stage: if c.program() is .Some(p) { program_kind_to_stage(p.kind) } else { .None }
+                major: if c.program() is .Some(p) { p.major } else { 6u8 }
+                minor: if c.program() is .Some(p) { p.minor } else { 0u8 }
+                data_offset: 0u64
+                data_len: bytes.len()
+                resources: move shared_res
+            })
+        }
+        return ShaderModule { bytecode: move copy, kind: .Dxil, entries: move entries }
+    }
+
+    if c.part(FOURCC_LIBH).is_some() || c.count_parts(FOURCC_LIBF) > 0u64 {
+        let entries: Vec<ModuleEntry> = []
+        let libf_idx: u64 = 0u64
+        for part in c.parts {
+            if part.fourcc != FOURCC_LIBF {
+                continue
+            }
+            let payload = c.part_data(part)
+            let .Ok(fc) = try dxbc_core.Container.parse(payload) else {
+                fail .InvalidArg { message: "LIBF chunk is not an embedded DXBC container" }
+            }
+            let fname = if fc.part(FOURCC_FDES) is .Some(fdes) && fdes.len() >= 4u64 {
+                read_cstr_at(fdes, std.bytes.load_u32_le(fdes, 0u64).to_u64())
+            } else {
+                "func_$libf_idx"
+            }
+            if fc.is_sm4_bytecode() {
+                let entry = parse_sm45_entry(payload, fname, part.data_offset, part.data_len)?
+                entries.push(move entry)
+            } else {
+                let rs: Vec<DeclaredRes> = []
+                if fc.part(dxbc_core.FOURCC_RDEF) is .Some(rdef) {
+                    parse_rdef_resources(rdef, mut rs)
+                }
+                entries.push(ModuleEntry {
+                    name: move fname
+                    stage: .None
+                    major: 5u8
+                    minor: 0u8
+                    data_offset: part.data_offset
+                    data_len: part.data_len
+                    resources: move rs
+                })
+            }
+            libf_idx += 1u64
+        }
+        return ShaderModule { bytecode: move copy, kind: .LibF, entries: move entries }
+    }
+
+    if c.is_sm4_bytecode() {
+        let entry = parse_sm45_entry(bytes, "", 0u64, bytes.len())?
+        let entries: Vec<ModuleEntry> = [move entry]
+        return ShaderModule { bytecode: move copy, kind: .Sm45, entries: move entries }
+    }
+
+    fail .InvalidArg { message: "DXBC container contains no shader bytecode or library chunks" }
+}
+
+pub fn ShaderModule.kind(m: ShaderModule) -> ModuleKind {
+    m.kind
+}
+
+/// Create an independent `ModuleInstance` with optional namespace qualifier.
+pub fn ShaderModule.create_instance(
+    m: ShaderModule,
+    ns: Option<str>,
+) -> ModuleInstance fails { LinkError } {
+    if ns is .Some(s) && s.len() > 255u64 {
+        fail .InvalidArg { message: "module instance namespace exceeds 255 bytes" }
+    }
+    ModuleInstance {
+        module_data: clone_shader_module(m)
+        ns: ns.clone()
+        remaps: []
+    }
+}
+
+pub fn ModuleInstance.clone_instance(mi: ModuleInstance) -> ModuleInstance {
+    let rs: Vec<SlotRemap> = Vec.with_capacity(mi.remaps.len())
+    for r in mi.remaps {
+        rs.push(r)
+    }
+    ModuleInstance {
+        module_data: clone_shader_module(mi.module_data)
+        ns: mi.ns.clone()
+        remaps: move rs
+    }
+}
+
+priv fn collect_matching_slots(mi: ModuleInstance, cls: u8, src_slot: u32, count: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let lo = src_slot.to_u64()
+    let hi = lo + count.to_u64()
+    for ei in 0u64..mi.module_data.entries.len() {
+        let rc = mi.module_data.entries[ei].resources.len()
+        for ri in 0u64..rc {
+            let r = mi.module_data.entries[ei].resources[ri]
+            if r.cls != cls {
+                continue
+            }
+            let rlo = r.bind_point.to_u64()
+            let rhi = rlo + r.bind_count.to_u64()
+            let alo = if lo > rlo { lo } else { rlo }
+            let ahi = if hi < rhi { hi } else { rhi }
+            if alo < ahi {
+                for s in alo..ahi {
+                    let su = s.to_u32()
+                    if !out.contains(su) {
+                        out.push(su)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn commit_remaps(mut mi: ModuleInstance, cls: u8, pairs: [(u32, u32)]) -> BindStatus {
+    // Validate against existing remaps and against pairs themselves (atomic).
+    for pi in 0u64..pairs.len() {
+        let (src, dst) = pairs[pi]
+        for existing in mi.remaps {
+            if existing.cls != cls {
+                continue
+            }
+            if existing.src == src && existing.dst != dst {
+                return .Failed
+            }
+            if existing.dst == dst && existing.src != src {
+                return .Failed
+            }
+        }
+        for pj in 0u64..pi {
+            let (psrc, pdst) = pairs[pj]
+            if (psrc == src && pdst != dst) || (pdst == dst && psrc != src) {
+                return .Failed
+            }
+        }
+    }
+    for (src, dst) in pairs {
+        let exists = for existing in mi.remaps {
+            if existing.cls == cls && existing.src == src && existing.dst == dst {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            mi.remaps.push(SlotRemap { cls, src, dst })
+        }
+    }
+    .Ok
+}
+
+/// Bind a contiguous range of resource slots `[src_slot, src_slot + count)` to `[dst_slot, ...)`.
+pub fn ModuleInstance.bind_range(
+    mut mi: ModuleInstance,
+    cls: u8,
+    src_slot: u32,
+    dst_slot: u32,
+    count: u32,
+) -> BindStatus {
+    let limit = class_slot_limit(cls)
+    if limit == 0u64 {
+        return .InvalidArg
+    }
+    if count == 0u32 {
+        return .NotFound
+    }
+    if src_slot.to_u64() + count.to_u64() > limit || dst_slot.to_u64() + count.to_u64() > limit {
+        return .Failed
+    }
+    let matched = collect_matching_slots(mi, cls, src_slot, count)
+    if matched.is_empty() {
+        return .NotFound
+    }
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(matched.len())
+    for s in matched {
+        let d = dst_slot + (s - src_slot)
+        pairs.push((s, d))
+    }
+    commit_remaps(mut mi, cls, pairs.view_of())
+}
+
+/// Bind a named resource of class `cls` to `[dst_slot, dst_slot + count)`.
+pub fn ModuleInstance.bind_by_name(
+    mut mi: ModuleInstance,
+    cls: u8,
+    name: str,
+    dst_slot: u32,
+    count: u32,
+) -> BindStatus {
+    let limit = class_slot_limit(cls)
+    if limit == 0u64 {
+        return .InvalidArg
+    }
+    if name.is_empty() || count == 0u32 || dst_slot.to_u64() + count.to_u64() > limit {
+        return .Failed
+    }
+    let found_bp: Option<(u32, u32)> = .None
+    for ei in 0u64..mi.module_data.entries.len() {
+        let rc = mi.module_data.entries[ei].resources.len()
+        for ri in 0u64..rc {
+            let r = mi.module_data.entries[ei].resources[ri]
+            if r.cls == cls && r.name == name {
+                found_bp = .Some((r.bind_point, r.bind_count))
+                break
+            }
+        }
+        if found_bp.is_some() { break }
+    }
+    let .Some((bp, bc)) = found_bp else {
+        return .NotFound
+    }
+    if count > bc {
+        return .Failed
+    }
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(count.to_u64())
+    for i in 0u32..count {
+        pairs.push((bp + i, dst_slot + i))
+    }
+    commit_remaps(mut mi, cls, pairs.view_of())
+}
+
+/// `ID3D11ModuleInstance::BindConstantBuffer`.
+pub fn ModuleInstance.bind_constant_buffer(
+    mut mi: ModuleInstance,
+    src_slot: u32,
+    dst_slot: u32,
+    cb_dst_offset: u32,
+) -> BindStatus {
+    if (cb_dst_offset % 16u32) != 0u32 || cb_dst_offset != 0u32 {
+        return .Failed
+    }
+    mi.bind_range(RES_CLASS_CBV, src_slot, dst_slot, 1u32)
+}
+
+/// `ID3D11ModuleInstance::BindConstantBufferByName`.
+pub fn ModuleInstance.bind_constant_buffer_by_name(
+    mut mi: ModuleInstance,
+    name: str,
+    dst_slot: u32,
+    cb_dst_offset: u32,
+) -> BindStatus {
+    if (cb_dst_offset % 16u32) != 0u32 || cb_dst_offset != 0u32 {
+        return .Failed
+    }
+    mi.bind_by_name(RES_CLASS_CBV, name, dst_slot, 1u32)
+}
+
+/// `ID3D11ModuleInstance::BindResourceAsUnorderedAccessView` (honest failure: cross-class rewrite unsupported).
+pub fn ModuleInstance.bind_resource_as_uav(
+    _mi: ModuleInstance,
+    _src_srv_slot: u32,
+    _dst_uav_slot: u32,
+    _count: u32,
+) -> BindStatus {
+    .Failed
+}
+
+/// `ID3D11ModuleInstance::BindResourceAsUnorderedAccessViewByName` (honest failure).
+pub fn ModuleInstance.bind_resource_as_uav_by_name(
+    _mi: ModuleInstance,
+    _name: str,
+    _dst_uav_slot: u32,
+    _count: u32,
+) -> BindStatus {
+    .Failed
+}
+
+priv fn lookup_remap(remaps: [SlotRemap], cls: u8, src: u32) -> u32 {
+    for r in remaps {
+        if r.cls == cls && r.src == src {
+            return r.dst
+        }
+    }
+    src
+}
+
+priv fn check_effective_conflicts(resources: [DeclaredRes], remaps: [SlotRemap]) fails { LinkError } {
+    for i in 0u64..resources.len() {
+        let ri = resources[i]
+        for si in 0u32..ri.bind_count {
+            let di = lookup_remap(remaps, ri.cls, ri.bind_point + si)
+            if di.to_u64() >= class_slot_limit(ri.cls) {
+                fail .Diagnostic { message: "error: remapped resource slot $di exceeds class limit" }
+            }
+            for j in 0u64..i {
+                let rj = resources[j]
+                if rj.cls != ri.cls {
+                    continue
+                }
+                for sj in 0u32..rj.bind_count {
+                    let dj = lookup_remap(remaps, rj.cls, rj.bind_point + sj)
+                    if di == dj && ri.bind_point + si != rj.bind_point + sj {
+                        fail .Diagnostic { message: "error: conflicting resource bindings mapped to slot $di" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn op_type_to_class(op_type: u32) -> Option<u8> {
+    match op_type {
+        REG_RESOURCE => .Some(RES_CLASS_SRV)
+        REG_UAV => .Some(RES_CLASS_UAV)
+        REG_CB => .Some(RES_CLASS_CBV)
+        REG_SAMPLER => .Some(RES_CLASS_SAMPLER)
+        _ => .None
+    }
+}
+
+priv fn rewrite_operand(
+    mut words: Vec<u32>,
+    start: u64,
+    end: u64,
+    remaps: [SlotRemap],
+    depth: u32,
+) -> u64 fails { LinkError } {
+    if depth > 4u32 || start >= end {
+        fail .Diagnostic { message: "error: malformed SM 4/5 operand stream" }
+    }
+    let otok = words[start]
+    let p = start + 1u64
+    let num_comps = otok & 0x3u32
+    let op_type = (otok >> 12) & 0xFFu32
+    let index_dim = (otok >> 20) & 0x3u32
+    let ext = (otok & 0x8000_0000u32) != 0u32
+    while ext {
+        if p >= end {
+            fail .Diagnostic { message: "error: truncated extended operand token" }
+        }
+        ext = (words[p] & 0x8000_0000u32) != 0u32
+        p += 1u64
+    }
+    if op_type == REG_IMM32 {
+        let extra: u64 = if num_comps == 1u32 { 1u64 } else if num_comps == 2u32 { 4u64 } else { 0u64 }
+        if p + extra > end {
+            fail .Diagnostic { message: "error: truncated immediate32 operand" }
+        }
+        return p + extra
+    }
+    if op_type == REG_IMM64 {
+        let extra: u64 = if num_comps == 1u32 { 2u64 } else if num_comps == 2u32 { 4u64 } else { 0u64 }
+        if p + extra > end {
+            fail .Diagnostic { message: "error: truncated immediate64 operand" }
+        }
+        return p + extra
+    }
+    let res_cls = op_type_to_class(op_type)
+    for dim in 0u32..index_dim {
+        let repr = (otok >> (22u32 + dim * 3u32)) & 0x7u32
+        if repr == 0u32 {
+            // IMMEDIATE32
+            if p >= end { fail .Diagnostic { message: "error: truncated operand index" } }
+            if dim == 0u32 && res_cls is .Some(cls) {
+                words[p] = lookup_remap(remaps, cls, words[p])
+            }
+            p += 1u64
+        } else if repr == 1u32 {
+            // IMMEDIATE64
+            if p + 2u64 > end { fail .Diagnostic { message: "error: truncated 64-bit operand index" } }
+            if dim == 0u32 && res_cls.is_some() {
+                fail .Unsupported { message: "64-bit resource register index" }
+            }
+            p += 2u64
+        } else if repr == 2u32 {
+            // RELATIVE
+            if dim == 0u32 && res_cls.is_some() && !remaps.is_empty() {
+                fail .Unsupported { message: "dynamically indexed resource slot rebinding" }
+            }
+            p = rewrite_operand(mut words, p, end, remaps, depth + 1u32)?
+        } else if repr == 3u32 {
+            // IMMEDIATE32_PLUS_RELATIVE
+            if p >= end { fail .Diagnostic { message: "error: truncated relative operand index" } }
+            if dim == 0u32 && res_cls.is_some() && !remaps.is_empty() {
+                fail .Unsupported { message: "dynamically indexed resource slot rebinding" }
+            }
+            p += 1u64
+            p = rewrite_operand(mut words, p, end, remaps, depth + 1u32)?
+        } else if repr == 4u32 {
+            // IMMEDIATE64_PLUS_RELATIVE
+            if p + 2u64 > end { fail .Diagnostic { message: "error: truncated 64-bit relative operand index" } }
+            if dim == 0u32 && res_cls.is_some() && !remaps.is_empty() {
+                fail .Unsupported { message: "dynamically indexed resource slot rebinding" }
+            }
+            p += 2u64
+            p = rewrite_operand(mut words, p, end, remaps, depth + 1u32)?
+        } else {
+            fail .Diagnostic { message: "error: unknown operand index representation $repr" }
+        }
+    }
+    p
+}
+
+priv fn rewrite_shex(shex: [u8], remaps: [SlotRemap]) -> Vec<u8> fails { LinkError } {
+    if shex.len() < 8u64 || (shex.len() % 4u64) != 0u64 {
+        fail .Diagnostic { message: "error: invalid SHDR/SHEX chunk length" }
+    }
+    let word_count = shex.len() / 4u64
+    let words: Vec<u32> = Vec.with_capacity(word_count)
+    for i in 0u64..word_count {
+        words.push(std.bytes.load_u32_le(shex, i * 4u64))
+    }
+    if words[1] != word_count.to_u32() {
+        fail .Diagnostic { message: "error: SHDR/SHEX declared length mismatch" }
+    }
+    let i: u64 = 2u64
+    while i < word_count {
+        let tok = words[i]
+        let opc = tok & 0x7FFu32
+        if opc == OP_CUSTOMDATA {
+            if i + 1u64 >= word_count {
+                fail .Diagnostic { message: "error: truncated customdata block" }
+            }
+            let len = words[i + 1u64].to_u64()
+            if len < 2u64 || i + len > word_count {
+                fail .Diagnostic { message: "error: invalid customdata length" }
+            }
+            i += len
+            continue
+        }
+        let len = ((tok >> 24) & 0x7Fu32).to_u64()
+        if len == 0u64 || i + len > word_count {
+            fail .Diagnostic { message: "error: invalid instruction length at word $i" }
+        }
+        let end = i + len
+        let p = i + 1u64
+        let ext = (tok & 0x8000_0000u32) != 0u32
+        while ext {
+            if p >= end {
+                fail .Diagnostic { message: "error: truncated extended opcode token" }
+            }
+            ext = (words[p] & 0x8000_0000u32) != 0u32
+            p += 1u64
+        }
+        // Reject unspecialized function-table / interface linkage opcodes honestly.
+        if opc == 120u32 || opc == 144u32 || opc == 145u32 || opc == 146u32 {
+            fail .Unsupported { message: "interface / cross-module function linkage opcode $opc" }
+        }
+        if !remaps.is_empty() {
+            let is_res_dcl = opc == OP_DCL_RESOURCE
+                || opc == OP_DCL_CB
+                || opc == OP_DCL_SAMPLER
+                || opc == OP_DCL_UAV_TYPED
+                || opc == OP_DCL_UAV_RAW
+                || opc == OP_DCL_UAV_STRUCTURED
+                || opc == OP_DCL_RESOURCE_RAW
+                || opc == OP_DCL_RESOURCE_STRUCTURED
+            let skip_dcl = (opc >= 91u32 && opc <= 106u32)
+                || (opc >= 113u32 && opc <= 116u32)
+                || opc == 143u32
+                || (opc >= 147u32 && opc <= 155u32)
+                || opc == OP_DCL_TGSM_RAW
+                || opc == OP_DCL_TGSM_STRUCTURED
+                || opc == OP_DCL_GS_INSTANCES
+            if is_res_dcl {
+                let _ = rewrite_operand(mut words, p, end, remaps, 0u32)?
+            } else if !skip_dcl {
+                let cur = p
+                while cur < end {
+                    cur = rewrite_operand(mut words, cur, end, remaps, 0u32)?
+                }
+            }
+        }
+        i = end
+    }
+    let out = std.bytes.Bytes.with_capacity(shex.len())
+    for w in words {
+        out.push_u32_le(w)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rewrite_rdef(rdef: [u8], remaps: [SlotRemap]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rdef.len())
+    out.push_bytes(rdef)
+    if remaps.is_empty() {
+        return out
+    }
+    let .Some((rb_count, rb_off, rb_stride)) = rdef_rb_table(rdef) else {
+        return out
+    }
+    for i in 0u64..rb_count {
+        let o = rb_off + i * rb_stride
+        let ty = std.bytes.load_u32_le(rdef, o + 4u64)
+        let bp = std.bytes.load_u32_le(rdef, o + 20u64)
+        if rdef_type_to_class(ty) is .Some(cls) {
+            let new_bp = lookup_remap(remaps, cls, bp)
+            patch_u32_le(mut out, o + 20u64, new_bp)
+        }
+    }
+    out
+}
+
+priv fn has_external_calls(shex: [u8]) -> bool {
+    if shex.len() < 8u64 || (shex.len() % 4u64) != 0u64 {
+        return false
+    }
+    let wc = shex.len() / 4u64
+    let i: u64 = 2u64
+    while i < wc {
+        let tok = std.bytes.load_u32_le(shex, i * 4u64)
+        let opc = tok & 0x7FFu32
+        if opc == OP_CUSTOMDATA {
+            if i + 1u64 >= wc { return false }
+            let len = std.bytes.load_u32_le(shex, (i + 1u64) * 4u64).to_u64()
+            if len < 2u64 || i + len > wc { return false }
+            i += len
+            continue
+        }
+        // call (4), callc (5), fcall (120), dcl_function_body (144), dcl_function_table (145), dcl_interface (146)
+        if opc == 4u32 || opc == 5u32 || opc == 120u32 || opc == 144u32 || opc == 145u32 || opc == 146u32 {
+            return true
+        }
+        let len = ((tok >> 24) & 0x7Fu32).to_u64()
+        if len == 0u64 || i + len > wc { return false }
+        i += len
+    }
+    false
+}
+
+/// Link `entry` at `entry_name` for `target_name`, rewriting rebound SM 4/5
+/// resource slots and returning a retail-MD5-signed DXBC container.
+pub fn link_module_instance(
+    entry: ModuleInstance,
+    entry_name: str,
+    target_name: str,
+    flags: u32,
+    libs: [ModuleInstance],
+    clip_planes: [(u32, u32)],
+) -> Vec<u8> fails { LinkError } {
+    if flags != 0u32 {
+        fail .InvalidArg { message: "ID3D11Linker::Link flags must be 0" }
+    }
+    if !is_valid_ident(entry_name) {
+        fail .Diagnostic { message: "error: invalid entry point identifier '$entry_name'" }
+    }
+    let profile = match (try Profile.parse(target_name)) {
+        .Ok(p) => p
+        .Err(.Unsupported { message }) => fail .Unsupported { message: move message }
+        .Err(.Diagnostic { message }) => fail .Diagnostic { message: move message }
+    }
+    if !clip_planes.is_empty() {
+        fail .Unsupported { message: "AddClipPlaneFromCBuffer emission" }
+    }
+    for li in 0u64..libs.len() {
+        if libs[li].module_data.kind == .Dxil {
+            fail .Unsupported { message: "linking DXIL library modules requires external DXC" }
+        }
+    }
+
+    if entry.module_data.kind == .Dxil {
+        let found = for ei in 0u64..entry.module_data.entries.len() {
+            if entry.module_data.entries[ei].name == entry_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail .Diagnostic { message: "error: entry point '$entry_name' not found in DXIL module" }
+        }
+        fail .Unsupported { message: "linking DXIL modules requires external DXC" }
+    }
+
+    let chosen_idx: Option<u64> = .None
+    if entry.module_data.kind == .LibF {
+        for ei in 0u64..entry.module_data.entries.len() {
+            if entry.module_data.entries[ei].name == entry_name {
+                if chosen_idx.is_some() {
+                    fail .Diagnostic { message: "error: ambiguous entry point '$entry_name' in library" }
+                }
+                chosen_idx = .Some(ei)
+            }
+        }
+    } else if !entry.module_data.entries.is_empty() {
+        let ename = entry.module_data.entries[0].name
+        if !ename.is_empty() && ename != entry_name {
+            fail .Diagnostic { message: "error: entry point '$entry_name' does not match module entry '$ename'" }
+        }
+        chosen_idx = .Some(0u64)
+    }
+    let .Some(ei) = chosen_idx else {
+        fail .Diagnostic { message: "error: entry point '$entry_name' not found in module" }
+    }
+    let e = entry.module_data.entries[ei]
+    let .Some(estage) = e.stage else {
+        fail .Unsupported { message: "library function '$entry_name' is not a standalone shader stage" }
+    }
+    if estage != profile.stage {
+        fail .Diagnostic { message: "error: module stage '${estage.short_name()}' does not match target '$target_name'" }
+    }
+    if e.major != profile.major || e.minor != profile.minor {
+        fail .Diagnostic { message: "error: module shader model ${e.major}_${e.minor} does not match target '$target_name'" }
+    }
+    check_effective_conflicts(e.resources.view_of(), entry.remaps.view_of())?
+
+    let raw = entry.module_data.bytecode[e.data_offset..e.data_offset + e.data_len]
+    let .Ok(c) = try dxbc_core.Container.parse(raw) else {
+        fail .Diagnostic { message: "error: failed to re-parse module DXBC container" }
+    }
+    if !libs.is_empty() {
+        if c.part(dxbc_core.FOURCC_SHEX) is .Some(shex) && has_external_calls(shex) {
+            fail .Unsupported { message: "cross-module SM 4/5 function linking" }
+        }
+        if c.part(dxbc_core.FOURCC_SHDR) is .Some(shdr) && has_external_calls(shdr) {
+            fail .Unsupported { message: "cross-module SM 4/5 function linking" }
+        }
+    }
+
+    let b = dxbc_core.ContainerBuilder.new()
+    for part in c.parts {
+        if part.fourcc == FOURCC_FDES {
+            continue
+        }
+        let payload = c.part_data(part)
+        if part.fourcc == dxbc_core.FOURCC_SHEX || part.fourcc == dxbc_core.FOURCC_SHDR {
+            let rewritten = rewrite_shex(payload, entry.remaps.view_of())?
+            let _ = try { b.push(part.fourcc, rewritten.view_of())? } catch {
+                _ => fail .Diagnostic { message: "error: failed to append shader chunk" }
+            }
+        } else if part.fourcc == dxbc_core.FOURCC_RDEF {
+            let rewritten = rewrite_rdef(payload, entry.remaps.view_of())
+            let _ = try { b.push(part.fourcc, rewritten.view_of())? } catch {
+                _ => fail .Diagnostic { message: "error: failed to append RDEF chunk" }
+            }
+        } else {
+            let _ = try { b.push(part.fourcc, payload)? } catch {
+                _ => fail .Diagnostic { message: "error: failed to append DXBC chunk" }
+            }
+        }
+    }
+    try { b.finish()? } catch {
+        _ => fail .Diagnostic { message: "error: failed to finalize linked DXBC container" }
+    }
+}

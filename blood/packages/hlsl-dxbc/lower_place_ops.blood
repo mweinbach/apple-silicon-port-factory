@@ -1,0 +1,1164 @@
+/// Lvalue place resolution, loads/stores, unary/binary/ternary/assign
+/// operators, numeric conversions, and vector/matrix constructors.
+namespace hlsl_dxbc
+
+priv fn lower_place(mut l: Lowerer, eid: u32) -> Place fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let kind_copy = l.md.exprs[eid.to_u64()].kind.clone()
+    match kind_copy {
+        .Ident(name) => {
+            let .Some(sym) = lookup_sym(l, name) else {
+                fail l_diag(l, sp, "undeclared identifier '$name'")
+            }
+            match sym {
+                .Local { reg, ty } => .Temp { reg, ty, swiz: .None }
+                .IdxLocal { slot, ty } => .IdxTemp { slot, base: 0u32, rel: .None, ty, swiz: .None }
+                .Stream { .. } => fail l_diag(l, sp, "stream cannot be used as a value")
+                .CbVar { cb_idx, var_idx } => {
+                    let voff = l.cbs[cb_idx.to_u64()].vars[var_idx.to_u64()].offset
+                    let vty = l.cbs[cb_idx.to_u64()].vars[var_idx.to_u64()].ty
+                    let vrm = l.cbs[cb_idx.to_u64()].vars[var_idx.to_u64()].row_major
+                    .Cb {
+                        cb_idx
+                        var_idx
+                        vec_base: voff / 16u32
+                        lane_off: ((voff % 16u32) / 4u32).to_u8()
+                        rel: .None
+                        ty: vty
+                        row_major: vrm
+                        swiz: .None
+                    }
+                }
+                .Resource(i) => .Resource(i)
+                .Shared(i) => {
+                    let sh = l.shared[i.to_u64()]
+                    .Shared { tgsm: sh.id, byte_off_const: 0u32, byte_off_reg: .None, ty: sh.ty, swiz: .None }
+                }
+                .Const(.Icb { base, ty }) => .Icb { base, rel: .None, ty, swiz: .None }
+                .Const(.Scalar { .. }) => fail l_diag(l, sp, "scalar constant is not addressable")
+            }
+        }
+        .Member { obj, name } => {
+            let base = lower_place(mut l, obj)?
+            let bty = place_ty(mut l, base)
+            if env_kind(l.env, bty) is .Struct(sid) {
+                let found: Option<(u32, u32)> = .None
+                let fcount = l.env.structs[sid.to_u64()].fields.len()
+                for fi in 0u64..fcount {
+                    if l.env.structs[sid.to_u64()].fields[fi].name == name {
+                        found = .Some((
+                            l.env.structs[sid.to_u64()].fields[fi].reg_offset,
+                            l.env.structs[sid.to_u64()].fields[fi].ty,
+                        ))
+                        break
+                    }
+                }
+                let .Some((fro, fty)) = found else {
+                    fail l_diag(l, sp, "unknown field '$name'")
+                }
+                return match base {
+                    .Temp { reg, .. } => .Temp { reg: reg + fro, ty: fty, swiz: .None }
+                    .IdxTemp { slot, base: b, rel, .. } => .IdxTemp { slot, base: b + fro, rel, ty: fty, swiz: .None }
+                    .Cb { cb_idx, var_idx, vec_base, rel, row_major, .. } => {
+                        let off: u32 = 0u32
+                        for fi in 0u64..fcount {
+                            let sfty = l.env.structs[sid.to_u64()].fields[fi].ty
+                            let sfrm = l.env.structs[sid.to_u64()].fields[fi].row_major ?? row_major
+                            off = align_cb(l.env, off, sfty, sfrm)
+                            if l.env.structs[sid.to_u64()].fields[fi].name == name {
+                                return .Cb {
+                                    cb_idx
+                                    var_idx
+                                    vec_base: vec_base + off / 16u32
+                                    lane_off: ((off % 16u32) / 4u32).to_u8()
+                                    rel
+                                    ty: fty
+                                    row_major: sfrm
+                                    swiz: .None
+                                }
+                            }
+                            off += type_cb_size(l.env, sfty, sfrm)
+                        }
+                        fail l_diag(l, sp, "unknown field '$name'")
+                    }
+                    .Icb { base: b, rel, .. } => .Icb { base: b + fro, rel, ty: fty, swiz: .None }
+                    .Buf { res_idx, elem_reg, byte_off, .. } => {
+                        let foff = struct_tight_field_offset(l.env, sid, name)
+                        .Buf { res_idx, elem_reg, byte_off: byte_off + foff, ty: fty, swiz: .None }
+                    }
+                    .Shared { tgsm, byte_off_const, byte_off_reg, .. } => {
+                        let foff = struct_tight_field_offset(l.env, sid, name)
+                        .Shared { tgsm, byte_off_const: byte_off_const + foff, byte_off_reg, ty: fty, swiz: .None }
+                    }
+                    _ => fail l_diag(l, sp, "cannot access field here")
+                }
+            }
+            if type_scalar(l.env, bty) is .Some(s) {
+                if !type_is_sv(l.env, bty) {
+                    fail l_diag(l, sp, "cannot swizzle '.$name'")
+                }
+                let n = type_lanes(l.env, bty) ?? 1u8
+                let sw = parse_swizzle(l.md.files.view_of(), name, n, sp)?
+                let new_ty = env_vec(mut l.env, s, sw.len)
+                return match base {
+                    .Temp { reg, swiz, .. } => .Temp { reg, ty: new_ty, swiz: .Some(swiz_compose(swiz, sw)) }
+                    .IdxTemp { slot, base: b, rel, swiz, .. } => .IdxTemp { slot, base: b, rel, ty: new_ty, swiz: .Some(swiz_compose(swiz, sw)) }
+                    .Cb { cb_idx, var_idx, vec_base, lane_off, rel, row_major, swiz, .. } => {
+                        .Cb { cb_idx, var_idx, vec_base, lane_off, rel, ty: new_ty, row_major, swiz: .Some(swiz_compose(swiz, sw)) }
+                    }
+                    .Icb { base: b, rel, swiz, .. } => .Icb { base: b, rel, ty: new_ty, swiz: .Some(swiz_compose(swiz, sw)) }
+                    .Buf { res_idx, elem_reg, byte_off, swiz, .. } => {
+                        if swiz.is_some() { fail l_diag(l, sp, "nested buffer swizzle not supported") }
+                        .Buf { res_idx, elem_reg, byte_off, ty: new_ty, swiz: .Some(sw) }
+                    }
+                    .Typed { res_idx, coord_reg, swiz, .. } => {
+                        .Typed { res_idx, coord_reg, ty: new_ty, swiz: .Some(swiz_compose(swiz, sw)) }
+                    }
+                    .Shared { tgsm, byte_off_const, byte_off_reg, swiz, .. } => {
+                        if swiz.is_some() { fail l_diag(l, sp, "nested shared swizzle not supported") }
+                        .Shared { tgsm, byte_off_const, byte_off_reg, ty: new_ty, swiz: .Some(sw) }
+                    }
+                    .Resource(_) => fail l_diag(l, sp, "cannot swizzle resource")
+                }
+            }
+            fail l_diag(l, sp, "cannot access member '.$name'")
+        }
+        .Index { obj, index } => {
+            let base = lower_place(mut l, obj)?
+            let idx_const = (try eval_const_i64(mut l, index)).ok()
+            match base {
+                .Resource(ri) => {
+                    let kind = l.resources[ri.to_u64()].kind
+                    match kind {
+                        .StructuredBuffer { elem } | .RwStructuredBuffer { elem } => {
+                            let iv = lower_as(mut l, index, TY_UINT, sp)?
+                            .Buf { res_idx: ri, elem_reg: iv.reg, byte_off: 0u32, ty: elem, swiz: .None }
+                        }
+                        .Buffer { elem, comps } | .RwBuffer { elem, comps } => {
+                            let iv = lower_as(mut l, index, TY_INT, sp)?
+                            let ety = env_vec(mut l.env, elem, comps)
+                            .Typed { res_idx: ri, coord_reg: iv.reg, ty: ety, swiz: .None }
+                        }
+                        .Texture2D { elem, comps } | .RwTexture2D { elem, comps } => {
+                            let i2 = env_vec(mut l.env, .Int, 2u8)
+                            let iv = lower_as(mut l, index, i2, sp)?
+                            let ety = env_vec(mut l.env, elem, comps)
+                            .Typed { res_idx: ri, coord_reg: iv.reg, ty: ety, swiz: .None }
+                        }
+                        .Texture2DArray { elem, comps } | .RwTexture2DArray { elem, comps } => {
+                            let i3 = env_vec(mut l.env, .Int, 3u8)
+                            let iv = lower_as(mut l, index, i3, sp)?
+                            let ety = env_vec(mut l.env, elem, comps)
+                            .Typed { res_idx: ri, coord_reg: iv.reg, ty: ety, swiz: .None }
+                        }
+                        _ => fail l_diag(l, sp, "this resource cannot be indexed with []")
+                    }
+                }
+                .Temp { reg, ty, swiz } => match env_kind(l.env, ty) {
+                    .Array { elem, count } => {
+                        let .Some(k) = idx_const else {
+                            fail l_unsup(l, sp, "dynamic indexing of non-const local array")
+                        }
+                        let i = clamp_i64(k, 0i64, (count - 1u32).to_i64()).to_u32()
+                        .Temp { reg: reg + i * type_reg_slots(l.env, elem), ty: elem, swiz: .None }
+                    }
+                    .Mat { scalar, rows, cols } => {
+                        let .Some(k) = idx_const else { fail l_diag(l, sp, "non-constant matrix row index") }
+                        let row = clamp_i64(k, 0i64, (rows - 1u8).to_i64()).to_u32()
+                        let rty = env_vec(mut l.env, scalar, cols)
+                        .Temp { reg: reg + row, ty: rty, swiz: .None }
+                    }
+                    .Vec { scalar, lanes } => {
+                        let .Some(k) = idx_const else { fail l_diag(l, sp, "non-constant vector index") }
+                        let lane = clamp_i64(k, 0i64, (lanes - 1u8).to_i64()).to_u8()
+                        let eff: u8 = match swiz {
+                            .Some(sw) => sw.lanes[lane.to_u64()]
+                            .None => lane
+                        }
+                        .Temp { reg, ty: scalar_type_id(scalar), swiz: .Some(swiz_1(eff)) }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index this variable")
+                }
+                .IdxTemp { slot, base: b, rel, ty, swiz } => match env_kind(l.env, ty) {
+                    .Array { elem, .. } => {
+                        let stride = type_reg_slots(l.env, elem)
+                        if idx_const is .Some(k) {
+                            let ku = i64_to_u32_bits(k)
+                            .IdxTemp { slot, base: b.wrapping_add(ku.wrapping_mul(stride)), rel, ty: elem, swiz: .None }
+                        } else {
+                            let iv = lower_as(mut l, index, TY_UINT, sp)?
+                            let new_rel = add_scaled_index(mut l, rel, iv.reg, stride)
+                            .IdxTemp { slot, base: b, rel: .Some(new_rel), ty: elem, swiz: .None }
+                        }
+                    }
+                    .Mat { scalar, cols, .. } => {
+                        let rty = env_vec(mut l.env, scalar, cols)
+                        if idx_const is .Some(k) {
+                            let ku = i64_to_u32_bits(k)
+                            .IdxTemp { slot, base: b.wrapping_add(ku), rel, ty: rty, swiz: .None }
+                        } else {
+                            let iv = lower_as(mut l, index, TY_UINT, sp)?
+                            let new_rel = add_scaled_index(mut l, rel, iv.reg, 1u32)
+                            .IdxTemp { slot, base: b, rel: .Some(new_rel), ty: rty, swiz: .None }
+                        }
+                    }
+                    .Vec { scalar, lanes } => {
+                        let .Some(k) = idx_const else { fail l_diag(l, sp, "non-constant vector index") }
+                        let lane = clamp_i64(k, 0i64, (lanes - 1u8).to_i64()).to_u8()
+                        let eff: u8 = match swiz {
+                            .Some(sw) => sw.lanes[lane.to_u64()]
+                            .None => lane
+                        }
+                        .IdxTemp { slot, base: b, rel, ty: scalar_type_id(scalar), swiz: .Some(swiz_1(eff)) }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index this variable")
+                }
+                .Cb { cb_idx, var_idx, vec_base, rel, ty, row_major, .. } => match env_kind(l.env, ty) {
+                    .Array { elem, .. } => {
+                        let raw_sv = div_ceil_u32(type_cb_size(l.env, elem, row_major), 16u32)
+                        let stride_vecs = if raw_sv == 0u32 { 1u32 } else { raw_sv }
+                        if idx_const is .Some(k) {
+                            let ku = i64_to_u32_bits(k)
+                            .Cb { cb_idx, var_idx, vec_base: vec_base.wrapping_add(ku.wrapping_mul(stride_vecs)), lane_off: 0u8, rel, ty: elem, row_major, swiz: .None }
+                        } else {
+                            let iv = lower_as(mut l, index, TY_INT, sp)?
+                            let new_rel = add_scaled_index(mut l, rel, iv.reg, stride_vecs)
+                            .Cb { cb_idx, var_idx, vec_base, lane_off: 0u8, rel: .Some(new_rel), ty: elem, row_major, swiz: .None }
+                        }
+                    }
+                    .Mat { scalar, cols, .. } => {
+                        if !row_major {
+                            fail l_diag(l, sp, "cannot index cbuffer field directly")
+                        }
+                        let .Some(k) = idx_const else { fail l_diag(l, sp, "dynamic matrix index") }
+                        let rty = env_vec(mut l.env, scalar, cols)
+                        .Cb { cb_idx, var_idx, vec_base: vec_base.wrapping_add(i64_to_u32_bits(k)), lane_off: 0u8, rel, ty: rty, row_major, swiz: .None }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index cbuffer field directly")
+                }
+                .Icb { base: b, rel, ty, .. } => match env_kind(l.env, ty) {
+                    .Array { elem, .. } => {
+                        let stride = type_reg_slots(l.env, elem)
+                        if idx_const is .Some(k) {
+                            let ku = i64_to_u32_bits(k)
+                            .Icb { base: b.wrapping_add(ku.wrapping_mul(stride)), rel, ty: elem, swiz: .None }
+                        } else {
+                            let iv = lower_as(mut l, index, TY_INT, sp)?
+                            let new_rel = add_scaled_index(mut l, rel, iv.reg, stride)
+                            .Icb { base: b, rel: .Some(new_rel), ty: elem, swiz: .None }
+                        }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index constant buffer value directly")
+                }
+                .Buf { res_idx, elem_reg, byte_off, ty, .. } => match env_kind(l.env, ty) {
+                    .Array { elem, .. } => {
+                        let .Some(k) = idx_const else {
+                            fail l_unsup(l, sp, "dynamic indexing of array inside structured buffer")
+                        }
+                        let ku = i64_to_u32_bits(k)
+                        .Buf { res_idx, elem_reg, byte_off: byte_off.wrapping_add(ku.wrapping_mul(type_tight_bytes(l.env, elem))), ty: elem, swiz: .None }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index structured buffer element directly")
+                }
+                .Shared { tgsm, byte_off_const, byte_off_reg, ty, .. } => match env_kind(l.env, ty) {
+                    .Array { elem, .. } => {
+                        let es = type_tight_bytes(l.env, elem)
+                        if idx_const is .Some(k) {
+                            let ku = i64_to_u32_bits(k)
+                            .Shared { tgsm, byte_off_const: byte_off_const.wrapping_add(ku.wrapping_mul(es)), byte_off_reg, ty: elem, swiz: .None }
+                        } else {
+                            let iv = lower_as(mut l, index, TY_UINT, sp)?
+                            let new_rel = add_scaled_index(mut l, byte_off_reg, iv.reg, es)
+                            .Shared { tgsm, byte_off_const, byte_off_reg: .Some(new_rel), ty: elem, swiz: .None }
+                        }
+                    }
+                    _ => fail l_diag(l, sp, "cannot index groupshared value directly")
+                }
+                .Typed { .. } => fail l_diag(l, sp, "cannot index typed element directly")
+            }
+        }
+        _ => fail l_diag(l, sp, "expression is not an lvalue")
+    }
+}
+
+priv fn add_scaled_index(mut l: Lowerer, prev: Option<u32>, idx_reg: u32, stride: u32) -> u32 {
+    let scaled: u32 = if stride == 1u32 {
+        idx_reg
+    } else {
+        let t = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_IMUL, 0u32, [opnd_null(), opnd_tmp_dst(t, 1u8), opnd_tmp_src(idx_reg, SWIZ_XXXX), opnd_imm1(stride)], NO_EX)
+        t
+    }
+    match prev {
+        .None => scaled
+        .Some(p) => {
+            let t = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_IADD, 0u32, [opnd_tmp_dst(t, 1u8), opnd_tmp_src(p, SWIZ_XXXX), opnd_tmp_src(scaled, SWIZ_XXXX)], NO_EX)
+            t
+        }
+    }
+}
+
+priv fn shared_byte_addr(mut l: Lowerer, c: u32, r: Option<u32>) -> u32 {
+    match r {
+        .None => imm_u32(mut l, c)
+        .Some(reg) => {
+            if c == 0u32 {
+                reg
+            } else {
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_IADD, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(reg, SWIZ_XXXX), opnd_imm1(c)], NO_EX)
+                d
+            }
+        }
+    }
+}
+
+priv fn load_place(mut l: Lowerer, p: Place, sp: Span) -> Val fails { HlslError } {
+    match p {
+        .Temp { reg, ty, swiz } => {
+            if swiz is .Some(sw) {
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, mask_for(sw.len)), opnd_tmp_src(reg, swiz_to_arr(sw))], NO_EX)
+                val_new(d, ty)
+            } else {
+                val_new(reg, ty)
+            }
+        }
+        .IdxTemp { slot, base, rel, ty, swiz } => {
+            let rel_opt: Option<(u32, u8)> = match rel { .Some(r) => .Some((r, 0u8)), .None => .None }
+            let slots = type_reg_slots(l.env, ty)
+            let dst = alloc_temps(mut l, slots)
+            if swiz is .Some(sw) {
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst, mask_for(sw.len)), opnd_xtemp_swiz(slot, base, swiz_to_arr(sw), rel_opt)], NO_EX)
+            } else {
+                for i in 0u32..slots {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i, 15u8), opnd_xtemp_swiz(slot, base + i, SWIZ_XYZW, rel_opt)], NO_EX)
+                }
+            }
+            val_new(dst, ty)
+        }
+        .Cb { cb_idx, var_idx, vec_base, lane_off, rel, ty, row_major, swiz } => {
+            l.cbs[cb_idx.to_u64()].used = true
+            l.cbs[cb_idx.to_u64()].vars[var_idx.to_u64()].used = true
+            if rel.is_some() {
+                l.cbs[cb_idx.to_u64()].dynamic = true
+            }
+            let slot = l.cbs[cb_idx.to_u64()].slot
+            let rel_opt: Option<(u32, u8)> = match rel { .Some(r) => .Some((r, 0u8)), .None => .None }
+            let dst = alloc_temps(mut l, type_reg_slots(l.env, ty))
+            if swiz is .Some(sw) {
+                let adj: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+                for i in 0u64..sw.len.to_u64() {
+                    adj[i] = lane_off + sw.lanes[i]
+                }
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst, mask_for(sw.len)), opnd_cb_swiz(slot, vec_base, adj, rel_opt, .None)], NO_EX)
+            } else {
+                load_cb_into(mut l, slot, vec_base, lane_off, rel_opt, ty, row_major, dst)
+            }
+            val_new(dst, ty)
+        }
+        .Icb { base, rel, ty, swiz } => {
+            let rel_opt: Option<(u32, u8)> = match rel { .Some(r) => .Some((r, 0u8)), .None => .None }
+            let slots = type_reg_slots(l.env, ty)
+            let dst = alloc_temps(mut l, slots)
+            if swiz is .Some(sw) {
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst, mask_for(sw.len)), opnd_icb_swiz(base, swiz_to_arr(sw), rel_opt)], NO_EX)
+            } else {
+                for i in 0u32..slots {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i, 15u8), opnd_icb_swiz(base + i, SWIZ_XYZW, rel_opt)], NO_EX)
+                }
+            }
+            val_new(dst, ty)
+        }
+        .Buf { res_idx, elem_reg, byte_off, ty, swiz } => {
+            l.resources[res_idx.to_u64()].used = true
+            let slot = l.resources[res_idx.to_u64()].slot
+            let rf = if res_is_uav(l.resources[res_idx.to_u64()].kind) { REG_UAV } else { REG_RESOURCE }
+            if swiz is .Some(sw) {
+                let d = alloc_temp(mut l)
+                let s = type_scalar(l.env, ty) ?? .Float
+                for i in 0u8..sw.len {
+                    let lane = sw.lanes[i.to_u64()]
+                    let tmp = alloc_temp(mut l)
+                    let off_r = imm_u32(mut l, byte_off + lane.to_u32() * 4u32)
+                    cb_emit(mut l.code, OP_LD_STRUCTURED, 0u32, [opnd_tmp_dst(tmp, 1u8), opnd_tmp_src(elem_reg, SWIZ_XXXX), opnd_tmp_src(off_r, SWIZ_XXXX), opnd_reg_swiz(rf, slot, SWIZ_XYZW, .None)], NO_EX)
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, (1u32 << i.to_u32()).to_u8()), opnd_tmp_src(tmp, SWIZ_XXXX)], NO_EX)
+                }
+                let dty = env_vec(mut l.env, s, sw.len)
+                val_new(d, dty)
+            } else {
+                load_structured_val(mut l, rf, slot, elem_reg, byte_off, ty)
+            }
+        }
+        .Typed { res_idx, coord_reg, ty, swiz } => {
+            l.resources[res_idx.to_u64()].used = true
+            let slot = l.resources[res_idx.to_u64()].slot
+            let kind = l.resources[res_idx.to_u64()].kind
+            let (rf, opc): (u32, u32) = match kind {
+                .Buffer { .. } | .Texture2D { .. } | .Texture2DArray { .. } => (REG_RESOURCE, OP_LD)
+                _ => (REG_UAV, OP_LD_UAV_TYPED)
+            }
+            let full_coord: u32 = if kind is .Texture2D { .. } | .Texture2DArray { .. } {
+                let c = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(c, 7u8), opnd_tmp_src(coord_reg, SWIZ_XYZW)], NO_EX)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(c, 8u8), opnd_imm1(0u32)], NO_EX)
+                c
+            } else {
+                coord_reg
+            }
+            let raw = alloc_temp(mut l)
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(raw, 15u8), opnd_tmp_src(full_coord, SWIZ_XYZW), opnd_reg_swiz(rf, slot, SWIZ_XYZW, .None)], NO_EX)
+            if swiz is .Some(sw) {
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, mask_for(sw.len)), opnd_tmp_src(raw, swiz_to_arr(sw))], NO_EX)
+                val_new(d, ty)
+            } else {
+                val_new(raw, ty)
+            }
+        }
+        .Shared { tgsm, byte_off_const, byte_off_reg, ty, swiz } => {
+            if swiz is .Some(sw) {
+                let d = alloc_temp(mut l)
+                for i in 0u8..sw.len {
+                    let lane = sw.lanes[i.to_u64()]
+                    let off_r = shared_byte_addr(mut l, byte_off_const + lane.to_u32() * 4u32, byte_off_reg)
+                    let tmp = alloc_temp(mut l)
+                    cb_emit(mut l.code, OP_LD_RAW, 0u32, [opnd_tmp_dst(tmp, 1u8), opnd_tmp_src(off_r, SWIZ_XXXX), opnd_reg_swiz(REG_TGSM, tgsm, SWIZ_XYZW, .None)], NO_EX)
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, (1u32 << i.to_u32()).to_u8()), opnd_tmp_src(tmp, SWIZ_XXXX)], NO_EX)
+                }
+                val_new(d, ty)
+            } else {
+                let dst = alloc_temps(mut l, type_reg_slots(l.env, ty))
+                let leaves: Vec<TightLeaf> = []
+                type_flatten_tight(l.env, ty, 0u32, 0u32, mut leaves)
+                for lf in leaves {
+                    let addr = shared_byte_addr(mut l, byte_off_const + lf.byte_off, byte_off_reg)
+                    cb_emit(mut l.code, OP_LD_RAW, 0u32, [opnd_tmp_dst(dst + lf.reg_off, mask_for(lf.lanes)), opnd_tmp_src(addr, SWIZ_XXXX), opnd_reg_swiz(REG_TGSM, tgsm, SWIZ_XYZW, .None)], NO_EX)
+                }
+                val_new(dst, ty)
+            }
+        }
+        .Resource(_) => fail l_diag(l, sp, "resource cannot be used as a value")
+    }
+}
+
+priv fn load_cb_into(
+    mut l: Lowerer,
+    slot: u32,
+    vec_base: u32,
+    lane_off: u8,
+    rel: Option<(u32, u8)>,
+    ty: u32,
+    row_major: bool,
+    dst: u32,
+) {
+    match env_kind(l.env, ty) {
+        .Scalar(_) => {
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst, 1u8), opnd_cb_swiz(slot, vec_base, swiz_splat(lane_off), rel, .None)], NO_EX)
+        }
+        .Vec { lanes, .. } => {
+            let sw: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            for i in 0u8..lanes {
+                sw[i.to_u64()] = lane_off + i
+            }
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst, mask_for(lanes)), opnd_cb_swiz(slot, vec_base, sw, rel, .None)], NO_EX)
+        }
+        .Mat { rows, cols, .. } => {
+            if row_major {
+                for ri in 0u32..rows.to_u32() {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + ri, mask_for(cols)), opnd_cb_swiz(slot, vec_base + ri, SWIZ_XYZW, rel, .None)], NO_EX)
+                }
+            } else {
+                for ci in 0u8..cols {
+                    for ri in 0u8..rows {
+                        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + ri.to_u32(), (1u32 << ci.to_u32()).to_u8()), opnd_cb_swiz(slot, vec_base + ci.to_u32(), swiz_splat(ri), rel, .None)], NO_EX)
+                    }
+                }
+            }
+        }
+        .Array { elem, count } => {
+            let raw_sv = div_ceil_u32(type_cb_size(l.env, elem, row_major), 16u32)
+            let sv = if raw_sv == 0u32 { 1u32 } else { raw_sv }
+            let er = type_reg_slots(l.env, elem)
+            for i in 0u32..count {
+                load_cb_into(mut l, slot, vec_base + i * sv, 0u8, rel, elem, row_major, dst + i * er)
+            }
+        }
+        .Struct(sid) => {
+            let fcount = l.env.structs[sid.to_u64()].fields.len()
+            let off: u32 = 0u32
+            for fi in 0u64..fcount {
+                let fty = l.env.structs[sid.to_u64()].fields[fi].ty
+                let fro = l.env.structs[sid.to_u64()].fields[fi].reg_offset
+                let frm = l.env.structs[sid.to_u64()].fields[fi].row_major ?? row_major
+                off = align_cb(l.env, off, fty, frm)
+                load_cb_into(mut l, slot, vec_base + off / 16u32, ((off % 16u32) / 4u32).to_u8(), rel, fty, frm, dst + fro)
+                off += type_cb_size(l.env, fty, frm)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn load_structured_val(mut l: Lowerer, rf: u32, slot: u32, elem_reg: u32, base_off: u32, ty: u32) -> Val {
+    let dst = alloc_temps(mut l, type_reg_slots(l.env, ty))
+    let leaves: Vec<TightLeaf> = []
+    type_flatten_tight(l.env, ty, base_off, 0u32, mut leaves)
+    for lf in leaves {
+        let off_r = imm_u32(mut l, lf.byte_off)
+        cb_emit(mut l.code, OP_LD_STRUCTURED, 0u32, [opnd_tmp_dst(dst + lf.reg_off, mask_for(lf.lanes)), opnd_tmp_src(elem_reg, SWIZ_XXXX), opnd_tmp_src(off_r, SWIZ_XXXX), opnd_reg_swiz(rf, slot, SWIZ_XYZW, .None)], NO_EX)
+    }
+    val_new(dst, ty)
+}
+
+priv fn store_structured_val(mut l: Lowerer, slot: u32, elem_reg: u32, base_off: u32, val: Val) {
+    let leaves: Vec<TightLeaf> = []
+    type_flatten_tight(l.env, val.ty, base_off, 0u32, mut leaves)
+    for lf in leaves {
+        let off_r = imm_u32(mut l, lf.byte_off)
+        cb_emit(mut l.code, OP_STORE_STRUCTURED, 0u32, [opnd_reg_mask(REG_UAV, slot, mask_for(lf.lanes)), opnd_tmp_src(elem_reg, SWIZ_XXXX), opnd_tmp_src(off_r, SWIZ_XXXX), opnd_tmp_src(val.reg + lf.reg_off, SWIZ_XYZW)], NO_EX)
+    }
+}
+
+priv fn store_place(mut l: Lowerer, p: Place, val: Val, sp: Span) fails { HlslError } {
+    let pty = place_ty(mut l, p)
+    let cv = convert_val(mut l, val, pty, sp)?
+    match p {
+        .Temp { reg, swiz, .. } => {
+            if swiz is .Some(sw) {
+                check_write_swizzle(l.md.files.view_of(), sw, sp)?
+                for i in 0u8..sw.len {
+                    let dst_lane = sw.lanes[i.to_u64()]
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(reg, (1u32 << dst_lane.to_u32()).to_u8()), opnd_tmp_src(cv.reg, swiz_splat(i))], NO_EX)
+                }
+            } else {
+                copy_temps(mut l, reg, cv.reg, type_reg_slots(l.env, pty))
+            }
+        }
+        .IdxTemp { slot, base, rel, swiz, .. } => {
+            let rel_opt: Option<(u32, u8)> = match rel { .Some(r) => .Some((r, 0u8)), .None => .None }
+            if swiz is .Some(sw) {
+                check_write_swizzle(l.md.files.view_of(), sw, sp)?
+                for i in 0u8..sw.len {
+                    let dst_lane = sw.lanes[i.to_u64()]
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_xtemp_dst(slot, base, (1u32 << dst_lane.to_u32()).to_u8(), rel_opt), opnd_tmp_src(cv.reg, swiz_splat(i))], NO_EX)
+                }
+            } else {
+                for i in 0u32..type_reg_slots(l.env, pty) {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_xtemp_dst(slot, base + i, 15u8, rel_opt), opnd_tmp_src(cv.reg + i, SWIZ_XYZW)], NO_EX)
+                }
+            }
+        }
+        .Buf { res_idx, elem_reg, byte_off, swiz, .. } => {
+            if !res_is_uav(l.resources[res_idx.to_u64()].kind) {
+                fail l_diag(l, sp, "cannot assign to read-only StructuredBuffer")
+            }
+            l.resources[res_idx.to_u64()].used = true
+            let slot = l.resources[res_idx.to_u64()].slot
+            if swiz is .Some(sw) {
+                check_write_swizzle(l.md.files.view_of(), sw, sp)?
+                for i in 0u8..sw.len {
+                    let dst_lane = sw.lanes[i.to_u64()]
+                    let off_r = imm_u32(mut l, byte_off + dst_lane.to_u32() * 4u32)
+                    cb_emit(mut l.code, OP_STORE_STRUCTURED, 0u32, [opnd_reg_mask(REG_UAV, slot, 1u8), opnd_tmp_src(elem_reg, SWIZ_XXXX), opnd_tmp_src(off_r, SWIZ_XXXX), opnd_tmp_src(cv.reg, swiz_splat(i))], NO_EX)
+                }
+            } else {
+                store_structured_val(mut l, slot, elem_reg, byte_off, cv)
+            }
+        }
+        .Typed { res_idx, coord_reg, swiz, .. } => {
+            if !res_is_uav(l.resources[res_idx.to_u64()].kind) {
+                fail l_diag(l, sp, "cannot assign to read-only texture/buffer")
+            }
+            l.resources[res_idx.to_u64()].used = true
+            let slot = l.resources[res_idx.to_u64()].slot
+            let out_reg = alloc_temp(mut l)
+            if swiz is .Some(sw) {
+                check_write_swizzle(l.md.files.view_of(), sw, sp)?
+                cb_emit(mut l.code, OP_LD_UAV_TYPED, 0u32, [opnd_tmp_dst(out_reg, 15u8), opnd_tmp_src(coord_reg, SWIZ_XYZW), opnd_reg_swiz(REG_UAV, slot, SWIZ_XYZW, .None)], NO_EX)
+                for i in 0u8..sw.len {
+                    let dst_lane = sw.lanes[i.to_u64()]
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(out_reg, (1u32 << dst_lane.to_u32()).to_u8()), opnd_tmp_src(cv.reg, swiz_splat(i))], NO_EX)
+                }
+            } else {
+                let n = type_lanes(l.env, pty) ?? 4u8
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(out_reg, 15u8), opnd_imm1(0u32)], NO_EX)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(out_reg, mask_for(n)), opnd_tmp_src(cv.reg, SWIZ_XYZW)], NO_EX)
+            }
+            cb_emit(mut l.code, OP_STORE_UAV_TYPED, 0u32, [opnd_reg_mask(REG_UAV, slot, 15u8), opnd_tmp_src(coord_reg, SWIZ_XYZW), opnd_tmp_src(out_reg, SWIZ_XYZW)], NO_EX)
+        }
+        .Shared { tgsm, byte_off_const, byte_off_reg, swiz, .. } => {
+            if swiz is .Some(sw) {
+                check_write_swizzle(l.md.files.view_of(), sw, sp)?
+                for i in 0u8..sw.len {
+                    let dst_lane = sw.lanes[i.to_u64()]
+                    let addr = shared_byte_addr(mut l, byte_off_const + dst_lane.to_u32() * 4u32, byte_off_reg)
+                    cb_emit(mut l.code, OP_STORE_RAW, 0u32, [opnd_reg_mask(REG_TGSM, tgsm, 1u8), opnd_tmp_src(addr, SWIZ_XXXX), opnd_tmp_src(cv.reg, swiz_splat(i))], NO_EX)
+                }
+            } else {
+                let leaves: Vec<TightLeaf> = []
+                type_flatten_tight(l.env, cv.ty, 0u32, 0u32, mut leaves)
+                for lf in leaves {
+                    let addr = shared_byte_addr(mut l, byte_off_const + lf.byte_off, byte_off_reg)
+                    cb_emit(mut l.code, OP_STORE_RAW, 0u32, [opnd_reg_mask(REG_TGSM, tgsm, mask_for(lf.lanes)), opnd_tmp_src(addr, SWIZ_XXXX), opnd_tmp_src(cv.reg + lf.reg_off, SWIZ_XYZW)], NO_EX)
+                }
+            }
+        }
+        .Cb { .. } | .Icb { .. } => fail l_diag(l, sp, "cannot assign to constant buffer or static const")
+        .Resource(_) => fail l_diag(l, sp, "cannot assign to resource")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unary, binary, assign, ternary, conversions, constructors
+// ---------------------------------------------------------------------------
+
+priv fn lower_unary(mut l: Lowerer, uop: UnOp, sub: u32, sp: Span) -> Val fails { HlslError } {
+    if uop is .PreInc | .PreDec | .PostInc | .PostDec {
+        let p = lower_place(mut l, sub)?
+        let old = load_place(mut l, p, sp)?
+        if type_reg_slots(l.env, old.ty) != 1u32 {
+            fail l_diag(l, sp, "++/-- requires scalar or vector operand")
+        }
+        let old_copy = alloc_temp(mut l)
+        copy_temps(mut l, old_copy, old.reg, 1u32)
+        let .Some(s) = type_scalar(l.env, old.ty) else {
+            fail l_diag(l, sp, "++/-- requires numeric operand")
+        }
+        let one_r = if s == .Float { imm_f32(mut l, 1.0f32) } else { imm_u32(mut l, 1u32) }
+        let one = val_new(one_r, scalar_type_id(s))
+        let bop: BinOp = if uop == .PreInc || uop == .PostInc { .Add } else { .Sub }
+        let next = lower_bin_vals(mut l, bop, old, one, sp)?
+        store_place(mut l, p, next, sp)?
+        return if uop == .PreInc || uop == .PreDec { next } else { val_new(old_copy, old.ty) }
+    }
+    let v = lower_expr(mut l, sub)?
+    if uop == .Plus {
+        return v
+    }
+    let (s, n): (Scalar, u8) = match env_kind(l.env, v.ty) {
+        .Scalar(s) => (s, 1u8)
+        .Vec { scalar, lanes } => (scalar, lanes)
+        .Mat { scalar, rows, cols } => {
+            if uop != .Neg { fail l_diag(l, sp, "invalid unary operand") }
+            let dst = alloc_temps(mut l, rows.to_u32())
+            for i in 0u32..rows.to_u32() {
+                let row = negate_reg(mut l, v.reg + i, scalar, cols)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i, mask_for(cols)), opnd_tmp_src(row, SWIZ_XYZW)], NO_EX)
+            }
+            return val_new(dst, v.ty)
+        }
+        _ => fail l_diag(l, sp, "invalid unary operand")
+    }
+    match uop {
+        .Neg => val_new(negate_reg(mut l, v.reg, s, n), v.ty)
+        .Not => {
+            let out = alloc_temp(mut l)
+            let opc = if s == .Float { OP_EQ } else { OP_IEQ }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(out, mask_for(n)), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            let bty = env_vec(mut l.env, .Bool, n)
+            val_new(out, bty)
+        }
+        .BitNot => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "invalid unary operand type") }
+            let out = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_NOT, 0u32, [opnd_tmp_dst(out, mask_for(n)), opnd_tmp_src(v.reg, SWIZ_XYZW)], NO_EX)
+            val_new(out, v.ty)
+        }
+        _ => fail l_diag(l, sp, "invalid unary operand type")
+    }
+}
+
+priv fn negate_reg(mut l: Lowerer, src: u32, s: Scalar, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    if s == .Float {
+        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_mod(src, SWIZ_XYZW, .Neg)], NO_EX)
+    } else {
+        cb_emit(mut l.code, OP_INEG, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(src, SWIZ_XYZW)], NO_EX)
+    }
+    d
+}
+
+priv fn lower_bin_vals(mut l: Lowerer, bop: BinOp, a: Val, b: Val, sp: Span) -> Val fails { HlslError } {
+    let ak = env_kind(l.env, a.ty)
+    let bk = env_kind(l.env, b.ty)
+    if (ak is .Mat { .. }) || (bk is .Mat { .. }) {
+        let .Some(sa) = type_scalar(l.env, a.ty) else { fail l_diag(l, sp, "invalid matrix binary operation") }
+        let .Some(sb) = type_scalar(l.env, b.ty) else { fail l_diag(l, sp, "invalid matrix binary operation") }
+        let s = promote_scalar(sa, sb)
+        let (r, c): (u8, u8) = match ak {
+            .Mat { rows: r1, cols: c1, .. } => match bk {
+                .Mat { rows: r2, cols: c2, .. } => {
+                    if r1 != r2 || c1 != c2 { fail l_diag(l, sp, "incompatible matrix dimensions") }
+                    (r1, c1)
+                }
+                .Scalar(_) => (r1, c1)
+                _ => fail l_diag(l, sp, "incompatible matrix dimensions")
+            }
+            .Scalar(_) => match bk {
+                .Mat { rows: r2, cols: c2, .. } => (r2, c2)
+                _ => fail l_diag(l, sp, "incompatible matrix dimensions")
+            }
+            _ => fail l_diag(l, sp, "incompatible matrix dimensions")
+        }
+        let mty = env_mat(mut l.env, s, r, c)
+        let am = convert_val(mut l, a, mty, sp)?
+        let bm = convert_val(mut l, b, mty, sp)?
+        let dst = alloc_temps(mut l, r.to_u32())
+        let out_s = s
+        for i in 0u32..r.to_u32() {
+            let rv = lower_bin_sv(mut l, bop, am.reg + i, bm.reg + i, s, c, sp)?
+            out_s = type_scalar(l.env, rv.ty) ?? s
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i, mask_for(c)), opnd_tmp_src(rv.reg, SWIZ_XYZW)], NO_EX)
+        }
+        let omty = env_mat(mut l.env, out_s, r, c)
+        return val_new(dst, omty)
+    }
+    let .Some(sa) = type_scalar(l.env, a.ty) else { fail l_diag(l, sp, "binary operator requires numeric operands") }
+    let .Some(sb) = type_scalar(l.env, b.ty) else { fail l_diag(l, sp, "binary operator requires numeric operands") }
+    let .Some(na) = type_lanes(l.env, a.ty) else { fail l_diag(l, sp, "binary operator requires scalar or vector operands") }
+    let .Some(nb) = type_lanes(l.env, b.ty) else { fail l_diag(l, sp, "binary operator requires scalar or vector operands") }
+    if na != nb && na != 1u8 && nb != 1u8 {
+        fail l_diag(l, sp, "vector width mismatch ($na vs $nb)")
+    }
+    let n = max_u8(na, nb)
+    if bop == .LogAnd || bop == .LogOr {
+        let bty = env_vec(mut l.env, .Bool, n)
+        let ba = convert_val(mut l, a, bty, sp)?
+        let bb = convert_val(mut l, b, bty, sp)?
+        let d = alloc_temp(mut l)
+        let opc = if bop == .LogAnd { OP_AND } else { OP_OR }
+        cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(ba.reg, SWIZ_XYZW), opnd_tmp_src(bb.reg, SWIZ_XYZW)], NO_EX)
+        return val_new(d, bty)
+    }
+    let is_shift = bop == .Shl || bop == .Shr
+    let s = if is_shift { sa } else { promote_scalar(sa, sb) }
+    let aty = env_vec(mut l.env, s, n)
+    let bty = env_vec(mut l.env, if is_shift { .Uint } else { s }, n)
+    let va = convert_val(mut l, a, aty, sp)?
+    let vb = convert_val(mut l, b, bty, sp)?
+    lower_bin_sv(mut l, bop, va.reg, vb.reg, s, n, sp)?
+}
+
+priv fn lower_bin_sv(mut l: Lowerer, bop: BinOp, a: u32, b: u32, s: Scalar, n: u8, sp: Span) -> Val fails { HlslError } {
+    let m = mask_for(n)
+    let d = alloc_temp(mut l)
+    let bty = env_vec(mut l.env, .Bool, n)
+    match bop {
+        .Add => {
+            let opc = if s == .Float { OP_ADD } else { OP_IADD }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .Sub => {
+            if s == .Float {
+                cb_emit(mut l.code, OP_ADD, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_mod(b, SWIZ_XYZW, .Neg)], NO_EX)
+            } else {
+                let nb = negate_reg(mut l, b, s, n)
+                cb_emit(mut l.code, OP_IADD, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(nb, SWIZ_XYZW)], NO_EX)
+            }
+        }
+        .Mul => {
+            if s == .Float {
+                cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            } else {
+                let opc = if s == .Int { OP_IMUL } else { OP_UMUL }
+                cb_emit(mut l.code, opc, 0u32, [opnd_null(), opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            }
+        }
+        .Div => match s {
+            .Float => cb_emit(mut l.code, OP_DIV, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            .Uint | .Bool => cb_emit(mut l.code, OP_UDIV, 0u32, [opnd_tmp_dst(d, m), opnd_null(), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            .Int => {
+                let r = signed_div_rem(mut l, a, b, n, false)
+                let ity = env_vec(mut l.env, .Int, n)
+                return val_new(r, ity)
+            }
+        }
+        .Rem => match s {
+            .Float => {
+                let q = alloc_temp(mut l)
+                let tq = alloc_temp(mut l)
+                let prod = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_DIV, 0u32, [opnd_tmp_dst(q, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+                cb_emit(mut l.code, OP_ROUND_Z, 0u32, [opnd_tmp_dst(tq, m), opnd_tmp_src(q, SWIZ_XYZW)], NO_EX)
+                cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(prod, m), opnd_tmp_src(tq, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+                cb_emit(mut l.code, OP_ADD, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_mod(prod, SWIZ_XYZW, .Neg)], NO_EX)
+            }
+            .Uint | .Bool => cb_emit(mut l.code, OP_UDIV, 0u32, [opnd_null(), opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            .Int => {
+                let r = signed_div_rem(mut l, a, b, n, true)
+                let ity = env_vec(mut l.env, .Int, n)
+                return val_new(r, ity)
+            }
+        }
+        .BitAnd => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "operator not valid for operand types") }
+            cb_emit(mut l.code, OP_AND, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .BitOr => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "operator not valid for operand types") }
+            cb_emit(mut l.code, OP_OR, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .BitXor => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "operator not valid for operand types") }
+            cb_emit(mut l.code, OP_XOR, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .Shl => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "operator not valid for operand types") }
+            cb_emit(mut l.code, OP_ISHL, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .Shr => {
+            if !scalar_is_int(s) { fail l_diag(l, sp, "operator not valid for operand types") }
+            let opc = if s == .Int { OP_ISHR } else { OP_USHR }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        }
+        .Eq => {
+            let opc = if s == .Float { OP_EQ } else { OP_IEQ }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        .Ne => {
+            let opc = if s == .Float { OP_NE } else { OP_INE }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        .Lt => {
+            let opc = match s { .Float => OP_LT, .Int => OP_ILT, _ => OP_ULT }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        .Gt => {
+            let opc = match s { .Float => OP_LT, .Int => OP_ILT, _ => OP_ULT }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(b, SWIZ_XYZW), opnd_tmp_src(a, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        .Ge => {
+            let opc = match s { .Float => OP_GE, .Int => OP_IGE, _ => OP_UGE }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        .Le => {
+            let opc = match s { .Float => OP_GE, .Int => OP_IGE, _ => OP_UGE }
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(b, SWIZ_XYZW), opnd_tmp_src(a, SWIZ_XYZW)], NO_EX)
+            return val_new(d, bty)
+        }
+        _ => fail l_diag(l, sp, "operator not valid for operand types")
+    }
+    let out_ty = env_vec(mut l.env, s, n)
+    val_new(d, out_ty)
+}
+
+priv fn signed_div_rem(mut l: Lowerer, a: u32, b: u32, n: u8, rem: bool) -> u32 {
+    let m = mask_for(n)
+    let sa = alloc_temp(mut l)
+    let sb = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_ILT, 0u32, [opnd_tmp_dst(sa, m), opnd_tmp_src(a, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    cb_emit(mut l.code, OP_ILT, 0u32, [opnd_tmp_dst(sb, m), opnd_tmp_src(b, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    let na = negate_reg(mut l, a, .Int, n)
+    let nb = negate_reg(mut l, b, .Int, n)
+    let ua = alloc_temp(mut l)
+    let ub = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(ua, m), opnd_tmp_src(sa, SWIZ_XYZW), opnd_tmp_src(na, SWIZ_XYZW), opnd_tmp_src(a, SWIZ_XYZW)], NO_EX)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(ub, m), opnd_tmp_src(sb, SWIZ_XYZW), opnd_tmp_src(nb, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+    let q = alloc_temp(mut l)
+    if rem {
+        cb_emit(mut l.code, OP_UDIV, 0u32, [opnd_null(), opnd_tmp_dst(q, m), opnd_tmp_src(ua, SWIZ_XYZW), opnd_tmp_src(ub, SWIZ_XYZW)], NO_EX)
+        let nq = negate_reg(mut l, q, .Int, n)
+        let d = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(sa, SWIZ_XYZW), opnd_tmp_src(nq, SWIZ_XYZW), opnd_tmp_src(q, SWIZ_XYZW)], NO_EX)
+        d
+    } else {
+        cb_emit(mut l.code, OP_UDIV, 0u32, [opnd_tmp_dst(q, m), opnd_null(), opnd_tmp_src(ua, SWIZ_XYZW), opnd_tmp_src(ub, SWIZ_XYZW)], NO_EX)
+        let neg_sign = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_XOR, 0u32, [opnd_tmp_dst(neg_sign, m), opnd_tmp_src(sa, SWIZ_XYZW), opnd_tmp_src(sb, SWIZ_XYZW)], NO_EX)
+        let nq = negate_reg(mut l, q, .Int, n)
+        let d = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(neg_sign, SWIZ_XYZW), opnd_tmp_src(nq, SWIZ_XYZW), opnd_tmp_src(q, SWIZ_XYZW)], NO_EX)
+        d
+    }
+}
+
+priv fn lower_assign(mut l: Lowerer, aop: AssignOp, lhs: u32, rhs: u32, sp: Span) -> Val fails { HlslError } {
+    let p = lower_place(mut l, lhs)?
+    let rv = lower_expr(mut l, rhs)?
+    let final_v: Val = if aop == .Set {
+        rv
+    } else {
+        let cur = load_place(mut l, p, sp)?
+        let bop: BinOp = match aop {
+            .Add => .Add
+            .Sub => .Sub
+            .Mul => .Mul
+            .Div => .Div
+            .Rem => .Rem
+            .BitAnd => .BitAnd
+            .BitOr => .BitOr
+            .BitXor => .BitXor
+            .Shl => .Shl
+            .Shr => .Shr
+            .Set => .Add
+        }
+        lower_bin_vals(mut l, bop, cur, rv, sp)?
+    }
+    let pty = place_ty(mut l, p)
+    let cv = convert_val(mut l, final_v, pty, sp)?
+    store_place(mut l, p, cv, sp)?
+    cv
+}
+
+priv fn lower_ternary(mut l: Lowerer, c: u32, t: u32, f: u32, sp: Span) -> Val fails { HlslError } {
+    let cv = lower_expr(mut l, c)?
+    let tv = lower_expr(mut l, t)?
+    let fv = lower_expr(mut l, f)?
+    if tv.ty == fv.ty && !type_is_numeric(l.env, tv.ty) {
+        let cond_r = convert_val(mut l, cv, TY_BOOL, sp)?.reg
+        let slots = type_reg_slots(l.env, tv.ty)
+        let d = alloc_temps(mut l, slots)
+        cb_emit(mut l.code, OP_IF, OP_FLAG_TEST_NZ, [opnd_tmp_sel1(cond_r, 0u8)], NO_EX)
+        copy_temps(mut l, d, tv.reg, slots)
+        cb_emit(mut l.code, OP_ELSE, 0u32, NO_OPS, NO_EX)
+        copy_temps(mut l, d, fv.reg, slots)
+        cb_emit(mut l.code, OP_ENDIF, 0u32, NO_OPS, NO_EX)
+        return val_new(d, tv.ty)
+    }
+    let .Some(st) = type_scalar(l.env, tv.ty) else { fail l_diag(l, sp, "incompatible ternary branch types") }
+    let .Some(sf) = type_scalar(l.env, fv.ty) else { fail l_diag(l, sp, "incompatible ternary branch types") }
+    let s = promote_scalar(st, sf)
+    let nc = type_lanes(l.env, cv.ty) ?? 1u8
+    let nt = type_lanes(l.env, tv.ty) ?? 1u8
+    let nf = type_lanes(l.env, fv.ty) ?? 1u8
+    let n = max_u8(max_u8(nc, nt), nf)
+    let ty = env_vec(mut l.env, s, n)
+    let bty = env_vec(mut l.env, .Bool, n)
+    let bc = convert_val(mut l, cv, bty, sp)?
+    let bt = convert_val(mut l, tv, ty, sp)?
+    let bf = convert_val(mut l, fv, ty, sp)?
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(bc.reg, SWIZ_XYZW), opnd_tmp_src(bt.reg, SWIZ_XYZW), opnd_tmp_src(bf.reg, SWIZ_XYZW)], NO_EX)
+    val_new(d, ty)
+}
+
+priv fn lower_as(mut l: Lowerer, eid: u32, dst: u32, sp: Span) -> Val fails { HlslError } {
+    let v = lower_expr(mut l, eid)?
+    convert_val(mut l, v, dst, sp)?
+}
+
+priv fn convert_val(mut l: Lowerer, v: Val, dst: u32, sp: Span) -> Val fails { HlslError } {
+    if v.ty == dst {
+        return v
+    }
+    let sk = env_kind(l.env, v.ty)
+    let dk = env_kind(l.env, dst)
+    match sk {
+        .Scalar(ss) => match dk {
+            .Scalar(ds) => val_new(convert_scalar_reg(mut l, v.reg, ss, ds, 1u8), dst)
+            .Vec { scalar: ds, lanes: n } => {
+                let splat = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(splat, mask_for(n)), opnd_tmp_src(v.reg, SWIZ_XXXX)], NO_EX)
+                val_new(convert_scalar_reg(mut l, splat, ss, ds, n), dst)
+            }
+            .Mat { scalar: ds, rows: r, cols: c } => {
+                let rty = env_vec(mut l.env, ds, c)
+                let row = convert_val(mut l, val_new(v.reg, scalar_type_id(ss)), rty, sp)?
+                let d = alloc_temps(mut l, r.to_u32())
+                for i in 0u32..r.to_u32() {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d + i, mask_for(c)), opnd_tmp_src(row.reg, SWIZ_XYZW)], NO_EX)
+                }
+                val_new(d, dst)
+            }
+            _ => fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+        }
+        .Vec { scalar: ss, lanes: ns } => match dk {
+            .Vec { scalar: ds, lanes: nd } => {
+                if ns < nd {
+                    fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+                }
+                val_new(convert_scalar_reg(mut l, v.reg, ss, ds, nd), dst)
+            }
+            .Scalar(ds) => val_new(convert_scalar_reg(mut l, v.reg, ss, ds, 1u8), dst)
+            _ => fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+        }
+        .Mat { scalar: ss, rows: sr, cols: sc } => match dk {
+            .Mat { scalar: ds, rows: dr, cols: dc } => {
+                if sr < dr || sc < dc {
+                    fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+                }
+                let d = alloc_temps(mut l, dr.to_u32())
+                for i in 0u32..dr.to_u32() {
+                    let row = convert_scalar_reg(mut l, v.reg + i, ss, ds, dc)
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d + i, mask_for(dc)), opnd_tmp_src(row, SWIZ_XYZW)], NO_EX)
+                }
+                val_new(d, dst)
+            }
+            _ => fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+        }
+        _ => fail l_diag(l, sp, "cannot convert ${type_label(l.env, v.ty)} to ${type_label(l.env, dst)}")
+    }
+}
+
+priv fn convert_scalar_reg(mut l: Lowerer, src: u32, ss: Scalar, ds: Scalar, n: u8) -> u32 {
+    if ss == ds || (ss == .Int && ds == .Uint) || (ss == .Uint && ds == .Int) {
+        return src
+    }
+    let m = mask_for(n)
+    let d = alloc_temp(mut l)
+    match ss {
+        .Int => match ds {
+            .Float => cb_emit(mut l.code, OP_ITOF, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW)], NO_EX)
+            .Bool => cb_emit(mut l.code, OP_INE, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            _ => {}
+        }
+        .Uint => match ds {
+            .Float => cb_emit(mut l.code, OP_UTOF, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW)], NO_EX)
+            .Bool => cb_emit(mut l.code, OP_INE, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            _ => {}
+        }
+        .Float => match ds {
+            .Int => cb_emit(mut l.code, OP_FTOI, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW)], NO_EX)
+            .Uint => cb_emit(mut l.code, OP_FTOU, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW)], NO_EX)
+            .Bool => cb_emit(mut l.code, OP_NE, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            _ => {}
+        }
+        .Bool => match ds {
+            .Int | .Uint => cb_emit(mut l.code, OP_AND, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW), opnd_imm1(1u32)], NO_EX)
+            .Float => cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(src, SWIZ_XYZW), opnd_imm1(std.f32.to_bits(1.0f32)), opnd_imm1(0u32)], NO_EX)
+            _ => {}
+        }
+    }
+    d
+}
+
+priv fn lower_constructor(mut l: Lowerer, ty: u32, args: [u32], sp: Span) -> Val fails { HlslError } {
+    let .Some(ds) = type_scalar(l.env, ty) else {
+        fail l_diag(l, sp, "expected numeric constructor type")
+    }
+    if args.len() == 1u64 {
+        let v = lower_expr(mut l, args[0])?
+        if env_kind(l.env, v.ty) is .Scalar(_) {
+            return convert_val(mut l, v, ty, sp)?
+        }
+        if type_scalar_count(l.env, v.ty) == type_scalar_count(l.env, ty)
+            && (env_kind(l.env, ty) is .Vec { .. })
+            && type_is_sv(l.env, v.ty)
+        {
+            return convert_val(mut l, v, ty, sp)?
+        }
+    }
+    let want = type_scalar_count(l.env, ty).to_u64()
+    let scalars: Vec<(u32, u8)> = Vec.with_capacity(want)
+    for a in args {
+        let asp = l.md.exprs[a.to_u64()].span
+        let v = lower_expr(mut l, a)?
+        let .Some(vs) = type_scalar(l.env, v.ty) else {
+            fail l_diag(l, asp, "constructor argument must be numeric")
+        }
+        match env_kind(l.env, v.ty) {
+            .Scalar(_) => {
+                let r = convert_scalar_reg(mut l, v.reg, vs, ds, 1u8)
+                scalars.push((r, 0u8))
+            }
+            .Vec { lanes: n, .. } => {
+                let r = convert_scalar_reg(mut l, v.reg, vs, ds, n)
+                for ln in 0u8..n {
+                    scalars.push((r, ln))
+                }
+            }
+            .Mat { rows: r, cols: c, .. } => {
+                for ri in 0u32..r.to_u32() {
+                    let rr = convert_scalar_reg(mut l, v.reg + ri, vs, ds, c)
+                    for ln in 0u8..c {
+                        scalars.push((rr, ln))
+                    }
+                }
+            }
+            _ => fail l_diag(l, asp, "constructor argument must be numeric")
+        }
+    }
+    if scalars.len() != want {
+        fail l_diag(l, sp, "constructor expects $want scalar(s), got ${scalars.len()}")
+    }
+    match env_kind(l.env, ty) {
+        .Scalar(_) => {
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(scalars[0].0, swiz_splat(scalars[0].1))], NO_EX)
+            val_new(d, ty)
+        }
+        .Vec { lanes: n, .. } => {
+            let d = alloc_temp(mut l)
+            for i in 0u8..n {
+                let (sr, sl) = scalars[i.to_u64()]
+                cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, (1u32 << i.to_u32()).to_u8()), opnd_tmp_src(sr, swiz_splat(sl))], NO_EX)
+            }
+            val_new(d, ty)
+        }
+        .Mat { rows: r, cols: c, .. } => {
+            let d = alloc_temps(mut l, r.to_u32())
+            let k: u64 = 0u64
+            for ri in 0u32..r.to_u32() {
+                for ci in 0u8..c {
+                    let (sr, sl) = scalars[k]
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d + ri, (1u32 << ci.to_u32()).to_u8()), opnd_tmp_src(sr, swiz_splat(sl))], NO_EX)
+                    k += 1u64
+                }
+            }
+            val_new(d, ty)
+        }
+        _ => fail l_diag(l, sp, "expected numeric constructor type")
+    }
+}
+
+priv fn parse_swizzle(files: [str], name: str, width: u8, sp: Span) -> Swiz fails { HlslError } {
+    let raw: [u8] = name
+    if raw.is_empty() || raw.len() > 4u64 {
+        fail err_diag(files, sp, "invalid swizzle '.$name'")
+    }
+    let is_xyzw = false
+    let is_rgba = false
+    let lanes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let lane: u8 = match b {
+            'x' => { is_xyzw = true; 0u8 }
+            'y' => { is_xyzw = true; 1u8 }
+            'z' => { is_xyzw = true; 2u8 }
+            'w' => { is_xyzw = true; 3u8 }
+            'r' => { is_rgba = true; 0u8 }
+            'g' => { is_rgba = true; 1u8 }
+            'b' => { is_rgba = true; 2u8 }
+            'a' => { is_rgba = true; 3u8 }
+            _ => fail err_diag(files, sp, "invalid swizzle component in '.$name'")
+        }
+        if lane >= width {
+            fail err_diag(files, sp, "swizzle '.$name' out of range for width $width")
+        }
+        lanes[i] = lane
+    }
+    if is_xyzw && is_rgba {
+        fail err_diag(files, sp, "cannot mix xyzw and rgba in swizzle '.$name'")
+    }
+    Swiz { len: raw.len().to_u8(), lanes }
+}
+
+priv fn check_write_swizzle(files: [str], sw: Swiz, sp: Span) fails { HlslError } {
+    let seen: u8 = 0u8
+    for i in 0u64..sw.len.to_u64() {
+        let bit = (1u32 << sw.lanes[i].to_u32()).to_u8()
+        if (seen & bit) != 0u8 {
+            fail err_diag(files, sp, "duplicate component in write mask")
+        }
+        seen |= bit
+    }
+}
+
+priv fn struct_tight_field_offset(env: TypeEnv, sid: u32, name: str) -> u32 {
+    let off: u32 = 0u32
+    let fcount = env.structs[sid.to_u64()].fields.len()
+    for fi in 0u64..fcount {
+        if env.structs[sid.to_u64()].fields[fi].name == name {
+            return off
+        }
+        off += type_tight_bytes(env, env.structs[sid.to_u64()].fields[fi].ty)
+    }
+    0u32
+}

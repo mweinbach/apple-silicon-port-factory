@@ -1,0 +1,602 @@
+/// `D3DCompile`, `D3DCompile2`, and `D3DCompileFromFile` entry points wired to
+/// `shader_tools` preprocessing (`#define` macros + `IncludeHook` / `FileIoHook`)
+/// and the pure-Blood `hlsl_dxbc` SM 4/5 DXBC compiler.
+namespace win32_d3dcompiler
+
+priv fn write_opt_error_blob(
+    mut state: D3DCompilerState,
+    pp_error_msgs: u64,
+    msg: str,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_error_msgs != 0 && !msg.is_empty() && is_valid_guest_span(pp_error_msgs, 8) {
+        let _ = return_cstr_blob(mut state, msg, pp_error_msgs)
+    }
+}
+
+priv fn join_relative_include(parent_file: str, file_name: str) -> Option<str> {
+    if parent_file.is_empty() || file_name.is_empty() {
+        return .None
+    }
+    let fb: [u8] = file_name
+    if fb[0] == '/' || fb[0] == '\\' {
+        return .None
+    }
+    if fb.len() >= 2u64 && fb[1] == ':' {
+        return .None
+    }
+    let pb: [u8] = parent_file
+    let sep_opt: Option<u64> = .None
+    for i in 0u64..pb.len() {
+        if pb[i] == '\\' || pb[i] == '/' {
+            sep_opt = .Some(i)
+        }
+    }
+    let .Some(sep) = sep_opt else { return .None }
+    let out = std.bytes.Bytes.with_capacity(sep + 1u64 + fb.len())
+    out.push_bytes(pb[0..sep + 1u64])
+    out.push_bytes(fb)
+    (try std.bytes.Bytes.into_str(move out)).ok()
+}
+
+/// Internal sentinel returned only by `MapFileIoHook` to request loading an
+/// uncached file from `Vfs` + `std.sys.Fs` outside the `provide` block so
+/// `win32_d3dcompiler` remains strictly `caps: []`.
+priv const HR_INCLUDE_DEFER: i32 = -0x7FFF_1234
+priv const DEFER_INCLUDE_PREFIX: str = "defer-include:"
+priv const MAX_VFS_INCLUDE_ROUNDS: u64 = 128u64
+
+priv layer MapFileIoHook(cache: Map<str, Result<Vec<u8>, i32>>): FileIoHook {
+    fn read_file(path: str) -> Result<Vec<u8>, i32> {
+        match cache.get_view(path) {
+            .Some(.Ok(bytes)) => .Ok(bytes.clone())
+            .Some(.Err(hr)) => .Err(hr)
+            .None => .Err(HR_INCLUDE_DEFER)
+        }
+    }
+    fn write_file(_path: str, _data: [u8], _overwrite: bool) -> i32 {
+        E_NOTIMPL
+    }
+}
+
+priv fn extract_defer_path(msg: str) -> Option<str> {
+    let .Ok(idx) = try msg.find(DEFER_INCLUDE_PREFIX) else { return .None }
+    let start = idx + DEFER_INCLUDE_PREFIX.len()
+    let raw: [u8] = msg
+    if start >= raw.len() {
+        return .None
+    }
+    .Some(msg[start..raw.len()].clone())
+}
+
+priv fn read_vfs_file_entry(
+    mut vfs: win32_rt_base.Vfs,
+    win_path: str,
+) -> Result<Vec<u8>, i32> needs { std.sys.Fs } {
+    let host_path = match (try vfs.resolve_case_insensitive_cached(win_path)) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(win32_abi_core.hresult_from_win32(e.win32_code()))
+    }
+    let bytes = match (try std.sys.Fs.read(host_path)) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(map_io_err_hr(e))
+    }
+    if bytes.len() > MAX_BLOB_BYTES {
+        return .Err(E_OUTOFMEMORY)
+    }
+    .Ok(move bytes)
+}
+
+priv fn compile_hlsl_core(
+    mut state: D3DCompilerState,
+    src_bytes: [u8],
+    source_name: str,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    let (hr, msg) = compile_hlsl_inner(
+        mut state, src_bytes, source_name, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code,
+    )
+    if !msg.is_empty() {
+        write_opt_error_blob(mut state, pp_error_msgs, msg)
+    }
+    hr
+}
+
+priv fn compile_hlsl_inner(
+    mut state: D3DCompilerState,
+    src_bytes: [u8],
+    source_name: str,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    _flags2: u32,
+    pp_code: u64,
+) -> (i32, str) needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    if state.destroyed {
+        return (E_FAIL, "")
+    }
+    if target_va == 0 {
+        return (E_INVALIDARG, "")
+    }
+    let .Ok(target) = try win32_rt_base.read_cstr_u8(target_va, MAX_REFLECT_NAME_BYTES) else {
+        return (E_INVALIDARG, "")
+    }
+    if target.is_empty() {
+        return (E_INVALIDARG, "")
+    }
+    let entrypoint: str = if entrypoint_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(entrypoint_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return (E_INVALIDARG, "")
+        }
+    } else {
+        "main"
+    }
+    let defines = match read_guest_defines(defines_va) {
+        .Ok(d) => move d
+        .Err(hr) => return (hr, "")
+    }
+
+    // Trim a single trailing NUL byte if the caller passed `sizeof(literal)`.
+    let raw_len = if src_bytes.len() > 0 && src_bytes[src_bytes.len() - 1] == 0u8 {
+        src_bytes.len() - 1
+    } else {
+        src_bytes.len()
+    }
+    let source = try { std.text.from_utf8_slice(src_bytes[0..raw_len])? } catch {
+        std.Malformed { .. } => return (E_INVALIDARG, "")
+    }
+    let src_for_pp: str = match hlsl_dxbc.rootsig_sentinel_suffix(target, entrypoint) {
+        .Some(suffix) => "$source\n$suffix\n"
+        .None => source.clone()
+    }
+    let pp_res = provide { GuestIncludeResolver(include_va) } {
+        try shader_tools.preprocess_hlsl_with_resolver(src_for_pp, source_name, defines.view_of())
+    }
+    let preprocessed = match pp_res {
+        .Ok(t) => move t
+        .Err(err) => {
+            let hr = match err {
+                .Unsupported { .. } => E_NOTIMPL
+                _ => E_FAIL
+            }
+            return (hr, err.message())
+        }
+    }
+    let outcome = match (try hlsl_dxbc.compile(preprocessed, source_name, entrypoint, target, flags1)) {
+        .Ok(o) => move o
+        .Err(err) => {
+            return (if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }, err.message())
+        }
+    }
+    let hr = return_blob_vec(mut state, outcome.bytecode.view_of(), pp_code)
+    if hr == S_OK {
+        (S_OK, move outcome.warnings)
+    } else {
+        (hr, "")
+    }
+}
+
+/// `D3DCompile` with active `FileIoHook` and `IncludeHook` services.
+pub fn d3d_compile_with_hooks(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src_bytes = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let source_name: str = if source_name_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(source_name_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    compile_hlsl_core(
+        mut state,
+        src_bytes.view_of(),
+        source_name,
+        defines_va,
+        include_va,
+        entrypoint_va,
+        target_va,
+        flags1,
+        flags2,
+        pp_code,
+        pp_error_msgs,
+    )
+}
+
+/// `D3DCompile` without external file/include hooks.
+pub fn d3d_compile_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+        d3d_compile_with_hooks(
+            mut state, src_va, src_size, source_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+        )
+    }
+}
+
+/// `D3DCompile` backed by `state`'s attached `Vfs` and `std.sys.Fs` for
+/// `D3D_COMPILE_STANDARD_FILE_INCLUDE`.
+pub fn d3d_compile_fs(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(vfs) = std.mem.take(mut state.vfs) else {
+        return d3d_compile_ex(
+            mut state, src_va, src_size, source_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+        )
+    }
+    let cache: Map<str, Result<Vec<u8>, i32>> = Map.new()
+    let hr = run_compile_with_vfs_cache(
+        mut state, mut vfs, mut cache, src_va, src_size, source_name_va, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, 0u32, 0u64, 0u64, pp_code, pp_error_msgs, false,
+    )
+    state.vfs = .Some(move vfs)
+    hr
+}
+
+priv fn run_compile_bytes_with_vfs_cache(
+    mut state: D3DCompilerState,
+    mut vfs: win32_rt_base.Vfs,
+    mut cache: Map<str, Result<Vec<u8>, i32>>,
+    src_bytes: [u8],
+    source_name: str,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    for _ in 0u64..MAX_VFS_INCLUDE_ROUNDS {
+        zero_opt_out_ptr(pp_code)
+        let (hr, msg) = provide { MapFileIoHook(cache), IncludeHook.Unavailable } {
+            compile_hlsl_inner(
+                mut state, src_bytes, source_name, defines_va, include_va,
+                entrypoint_va, target_va, flags1, flags2, pp_code,
+            )
+        }
+        if hr == E_NOTIMPL && include_va == D3D_COMPILE_STANDARD_FILE_INCLUDE {
+            if extract_defer_path(msg) is .Some(missing) && !cache.contains(missing) {
+                let loaded = read_vfs_file_entry(mut vfs, missing)
+                cache.insert(missing.clone(), move loaded)
+                continue
+            }
+        }
+        if !msg.is_empty() {
+            write_opt_error_blob(mut state, pp_error_msgs, msg)
+        }
+        return hr
+    }
+    write_opt_error_blob(mut state, pp_error_msgs, "error: include resolution limit exceeded")
+    E_FAIL
+}
+
+priv fn run_compile_with_vfs_cache(
+    mut state: D3DCompilerState,
+    mut vfs: win32_rt_base.Vfs,
+    mut cache: Map<str, Result<Vec<u8>, i32>>,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    _secondary_flags: u32,
+    secondary_data_va: u64,
+    secondary_data_size: u64,
+    pp_code: u64,
+    pp_error_msgs: u64,
+    is_compile2: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if is_compile2 && secondary_data_size > 0 && (secondary_data_va == 0 || !is_valid_guest_span(secondary_data_va, secondary_data_size)) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src_bytes = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let source_name: str = if source_name_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(source_name_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    run_compile_bytes_with_vfs_cache(
+        mut state, mut vfs, mut cache, src_bytes.view_of(), source_name, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+    )
+}
+
+/// `D3DCompile2` with active `FileIoHook` and `IncludeHook` services.
+pub fn d3d_compile2_with_hooks(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    _secondary_flags: u32,
+    secondary_data_va: u64,
+    secondary_data_size: u64,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    if secondary_data_size > 0 && (secondary_data_va == 0 || !is_valid_guest_span(secondary_data_va, secondary_data_size)) {
+        zero_opt_out_ptr(pp_code)
+        zero_opt_out_ptr(pp_error_msgs)
+        return E_INVALIDARG
+    }
+    d3d_compile_with_hooks(
+        mut state, src_va, src_size, source_name_va, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+    )
+}
+
+/// `D3DCompile2` without external file/include hooks.
+pub fn d3d_compile2_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    secondary_flags: u32,
+    secondary_data_va: u64,
+    secondary_data_size: u64,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+        d3d_compile2_with_hooks(
+            mut state, src_va, src_size, source_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2,
+            secondary_flags, secondary_data_va, secondary_data_size, pp_code, pp_error_msgs,
+        )
+    }
+}
+
+/// `D3DCompile2` backed by `state`'s attached `Vfs` and `std.sys.Fs`.
+pub fn d3d_compile2_fs(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    source_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    secondary_flags: u32,
+    secondary_data_va: u64,
+    secondary_data_size: u64,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(vfs) = std.mem.take(mut state.vfs) else {
+        return d3d_compile2_ex(
+            mut state, src_va, src_size, source_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2,
+            secondary_flags, secondary_data_va, secondary_data_size, pp_code, pp_error_msgs,
+        )
+    }
+    let cache: Map<str, Result<Vec<u8>, i32>> = Map.new()
+    let hr = run_compile_with_vfs_cache(
+        mut state, mut vfs, mut cache, src_va, src_size, source_name_va, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2,
+        secondary_flags, secondary_data_va, secondary_data_size, pp_code, pp_error_msgs, true,
+    )
+    state.vfs = .Some(move vfs)
+    hr
+}
+
+/// `D3DCompileFromFile` with active `FileIoHook` and `IncludeHook` services.
+pub fn d3d_compile_from_file_with_hooks(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, FileIoHook, IncludeHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if file_name_va == 0 {
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        return E_INVALIDARG
+    }
+    let bytes = match FileIoHook.read_file(win_path) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    if bytes.is_empty() {
+        return E_INVALIDARG
+    }
+    if bytes.len() > MAX_BLOB_BYTES {
+        return E_OUTOFMEMORY
+    }
+    compile_hlsl_core(
+        mut state,
+        bytes.view_of(),
+        win_path,
+        defines_va,
+        include_va,
+        entrypoint_va,
+        target_va,
+        flags1,
+        flags2,
+        pp_code,
+        pp_error_msgs,
+    )
+}
+
+/// `D3DCompileFromFile` without file/include hooks (returns `E_INVALIDARG` on
+/// null arguments, else `E_NOTIMPL` from `FileIoHook.Unavailable`).
+pub fn d3d_compile_from_file_ex(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { FileIoHook.Unavailable, IncludeHook.Unavailable } {
+        d3d_compile_from_file_with_hooks(
+            mut state, file_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+        )
+    }
+}
+
+/// `D3DCompileFromFile` backed by `state`'s attached `Vfs` and `std.sys.Fs`.
+pub fn d3d_compile_from_file_fs(
+    mut state: D3DCompilerState,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    entrypoint_va: u64,
+    target_va: u64,
+    flags1: u32,
+    flags2: u32,
+    pp_code: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_code) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(vfs) = std.mem.take(mut state.vfs) else {
+        return d3d_compile_from_file_ex(
+            mut state, file_name_va, defines_va, include_va,
+            entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+        )
+    }
+    if file_name_va == 0 {
+        state.vfs = .Some(move vfs)
+        return E_INVALIDARG
+    }
+    let .Ok(win_path) = try win32_rt_base.read_wstr_u16(file_name_va, MAX_GUEST_PATH_UNITS) else {
+        state.vfs = .Some(move vfs)
+        return E_INVALIDARG
+    }
+    if win_path.is_empty() {
+        state.vfs = .Some(move vfs)
+        return E_INVALIDARG
+    }
+    let bytes = match read_vfs_file_entry(mut vfs, win_path) {
+        .Ok(b) => move b
+        .Err(hr) => {
+            state.vfs = .Some(move vfs)
+            return hr
+        }
+    }
+    if bytes.is_empty() {
+        state.vfs = .Some(move vfs)
+        return E_INVALIDARG
+    }
+    let cache: Map<str, Result<Vec<u8>, i32>> = Map.new()
+    let hr = run_compile_bytes_with_vfs_cache(
+        mut state, mut vfs, mut cache, bytes.view_of(), win_path, defines_va, include_va,
+        entrypoint_va, target_va, flags1, flags2, pp_code, pp_error_msgs,
+    )
+    state.vfs = .Some(move vfs)
+    hr
+}

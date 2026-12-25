@@ -506,7 +506,24 @@ priv layer GuestIncludeResolver(include_va: u64): shader_tools.HlslIncludeResolv
             fail .Unsupported { message: "cannot open include file '$file_name': pInclude is NULL" }
         }
         let res = if include_va == D3D_COMPILE_STANDARD_FILE_INCLUDE {
-            FileIoHook.read_file(file_name)
+            let rel_opt: Option<str> = if !is_system { join_relative_include(parent_file, file_name) } else { .None }
+            let chosen: Result<Vec<u8>, i32> = if rel_opt is .Some(rel_path) {
+                match FileIoHook.read_file(rel_path) {
+                    .Ok(b) => .Ok(move b)
+                    .Err(hr) => {
+                        if hr == HR_INCLUDE_DEFER {
+                            fail .Unsupported { message: "defer-include:$rel_path" }
+                        }
+                        FileIoHook.read_file(file_name)
+                    }
+                }
+            } else {
+                FileIoHook.read_file(file_name)
+            }
+            if chosen is .Err(hr) && hr == HR_INCLUDE_DEFER {
+                fail .Unsupported { message: "defer-include:$file_name" }
+            }
+            move chosen
         } else {
             let inc_ty = if is_system { D3D_INCLUDE_SYSTEM } else { D3D_INCLUDE_LOCAL }
             IncludeHook.open(include_va, inc_ty, file_name, parent_file)

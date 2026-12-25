@@ -930,32 +930,32 @@ test "unimplemented exports return E_NOTIMPL and zero all output pointers" {
         assert dispatch_export(mut state, "D3DReflectLibrary", Win64Args.from_host_call(0, 0, 0, out0, 0)) == bad
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
 
-        // D3DCompile (args 9, 10 -> [rsp+0x48], [rsp+0x50])
+        // D3DCompile (args 9, 10 -> [rsp+0x48], [rsp+0x50]; implemented: null src -> E_INVALIDARG)
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 5 * 8, out0)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 6 * 8, out1)
-        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == bad
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
         assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
         // Safe even when rsp == 0.
-        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, 0)) == want
+        assert dispatch_export(mut state, "D3DCompile", Win64Args.from_host_call(0, 0, 0, 0, 0)) == bad
 
-        // D3DCompile2 (args 12, 13 -> [rsp+0x60], [rsp+0x68])
+        // D3DCompile2 (args 12, 13 -> [rsp+0x60], [rsp+0x68]; implemented: null src -> E_INVALIDARG)
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 8 * 8, out0)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 9 * 8, out1)
-        assert dispatch_export(mut state, "D3DCompile2", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert dispatch_export(mut state, "D3DCompile2", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == bad
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
         assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
 
-        // D3DCompileFromFile (args 7, 8)
+        // D3DCompileFromFile (args 7, 8; implemented: null path -> E_INVALIDARG)
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(out1, POISON_U64)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 3 * 8, out0)
         port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 4 * 8, out1)
-        assert dispatch_export(mut state, "D3DCompileFromFile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == want
+        assert dispatch_export(mut state, "D3DCompileFromFile", Win64Args.from_host_call(0, 0, 0, 0, rsp)) == bad
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
         assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
 
@@ -990,11 +990,13 @@ test "unimplemented exports return E_NOTIMPL and zero all output pointers" {
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
         assert dispatch_export(mut state, "D3DWriteBlobToFile", Win64Args.from_host_call(0, 0, 0, 0, 0)) == want
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
-        assert dispatch_export(mut state, "D3DLoadModule", Win64Args.from_host_call(0, 0, out0, 0, 0)) == want
+        assert dispatch_export(mut state, "D3DLoadModule", Win64Args.from_host_call(0, 0, out0, 0, 0)) == bad
         assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert dispatch_export(mut state, "D3DCreateLinker", Win64Args.from_host_call(0, 0, 0, 0, 0)) == bad
         port_guest_mem.GuestMemSys.wr_u64(out0, POISON_U64)
-        assert dispatch_export(mut state, "D3DCreateLinker", Win64Args.from_host_call(out0, 0, 0, 0, 0)) == want
-        assert port_guest_mem.GuestMemSys.rd_u64(out0) == 0u64
+        assert dispatch_export(mut state, "D3DCreateLinker", Win64Args.from_host_call(out0, 0, 0, 0, 0)) == .Some(hresult_to_rax(S_OK))
+        let lnk_va = port_guest_mem.GuestMemSys.rd_u64(out0)
+        assert lnk_va != 0u64 && linker_release(mut state, lnk_va) == 0u32
 
         assert dispatch_export(mut state, "NoSuchExport", Win64Args.from_host_call(0, 0, 0, 0, 0)).is_none()
         assert dispatch_token(mut state, DISPATCH_BASE + 1, Win64Args.from_host_call(0, 0, 0, 0, 0)).is_none()
@@ -1366,161 +1368,4 @@ test "d3d12 reflection legacy iids nested types sentinels stats and library refl
     }
 }
 
-test "preprocess disassemble trace offsets file io debug helpers and 6 new exports" {
-    provide { port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/drive_c")?
-        let vfs = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new("/drive_c", "C:\\", .None))?
-        let state = D3DCompilerState.with_vfs(move vfs)?
-        defer state.destroy()
-        let (scratch, scratch_len) = alloc_scratch(2)?
-        defer free_scratch(scratch, scratch_len)
-
-        // D3DPreprocess via dispatch_token_with_hooks with D3D_SHADER_MACRO + custom & standard includes.
-        let src = "#include \"cb.hlsli\"\nint x = M + CB_INC;\n"
-        let src_va = scratch + 0x000
-        let sr: [u8] = src
-        port_guest_mem.GuestMemSys.write_from(src_va, sr, sr.len())
-        let mname = scratch + 0x100
-        let mval = scratch + 0x110
-        write_cstr(mname, "M")
-        write_cstr(mval, "10")
-        let defs_va = scratch + 0x140
-        port_guest_mem.GuestMemSys.wr_u64(defs_va + 0, mname)
-        port_guest_mem.GuestMemSys.wr_u64(defs_va + 8, mval)
-        port_guest_mem.GuestMemSys.wr_u64(defs_va + 16, 0)
-        port_guest_mem.GuestMemSys.wr_u64(defs_va + 24, 0)
-        let pp_code = scratch + 0x180
-        let pp_err = scratch + 0x188
-        let rsp = scratch + 0x200
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0x1234u64)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, pp_code)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, pp_err)
-        let .Some(pp_tok) = export_token(EXP_D3D_PREPROCESS) else { return }
-        let hr_pp = provide { TestFileHook, TestIncludeHook } {
-            dispatch_token_with_hooks(mut state, pp_tok, Win64Args.from_host_call(src_va, sr.len(), 0, defs_va, rsp))
-        }
-        assert hr_pp == .Some(hresult_to_rax(S_OK))
-        let cb_va = port_guest_mem.GuestMemSys.rd_u64(pp_code)
-        assert read_cstr(blob_get_buffer_pointer(state, cb_va))?.contains("int x = 10 + 55;")
-        assert blob_release(mut state, cb_va) == 0u32
-        // Standard file include (D3D_COMPILE_STANDARD_FILE_INCLUDE) via FileIoHook.
-        let std_src = "#include \"inc.hlsli\"\nint y = HOOK_INC;\n"
-        let std_bytes: [u8] = std_src
-        port_guest_mem.GuestMemSys.write_from(src_va, std_bytes, std_bytes.len())
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, D3D_COMPILE_STANDARD_FILE_INCLUDE)
-        let hr_std = provide { TestFileHook, TestIncludeHook } {
-            dispatch_token_with_hooks(mut state, pp_tok, Win64Args.from_host_call(src_va, std_bytes.len(), 0, 0, rsp))
-        }
-        assert hr_std == .Some(hresult_to_rax(S_OK))
-        let sb_va = port_guest_mem.GuestMemSys.rd_u64(pp_code)
-        assert read_cstr(blob_get_buffer_pointer(state, sb_va))?.contains("int y = 99;")
-        assert blob_release(mut state, sb_va) == 0u32
-        // Restore custom include source for fallback check.
-        port_guest_mem.GuestMemSys.write_from(src_va, sr, sr.len())
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 0x1234u64)
-        // Without IncludeHook, active custom #include returns E_NOTIMPL and populates ppErrorMsgs.
-        assert dispatch_token(mut state, pp_tok, Win64Args.from_host_call(src_va, sr.len(), 0, defs_va, rsp))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        let err_b = port_guest_mem.GuestMemSys.rd_u64(pp_err)
-        assert err_b != 0 && blob_release(mut state, err_b) == 0u32
-
-        // D3DDisassemble & D3DDisassembleRegion & D3DGetTraceInstructionOffsets.
-        let cs = build_sample_cs5(8u32, 1u32, 1u32)?
-        port_guest_mem.GuestMemSys.write_from(src_va, cs.view_of(), cs.len())
-        let pp_dis = scratch + 0x300
-        let p_fin = scratch + 0x308
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, pp_dis)
-        let .Some(dis_tok) = export_token(EXP_D3D_DISASSEMBLE) else { return }
-        assert dispatch_token(mut state, dis_tok, Win64Args.from_host_call(src_va, cs.len(), 0, 0, rsp))
-            == .Some(hresult_to_rax(S_OK))
-        let db = port_guest_mem.GuestMemSys.rd_u64(pp_dis)
-        let asm = read_cstr(blob_get_buffer_pointer(state, db))?
-        assert asm.contains("cs_5_0") && asm.contains("dcl_thread_group 8, 1, 1") && asm.contains("ret")
-        assert blob_release(mut state, db) == 0u32
-
-        let offs_va = scratch + 0x320
-        let tot_va = scratch + 0x340
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 4)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, offs_va)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, tot_va)
-        let .Some(off_tok) = export_token(EXP_D3D_GET_TRACE_INSTRUCTION_OFFSETS) else { return }
-        assert dispatch_token(mut state, off_tok, Win64Args.from_host_call(src_va, cs.len(), 1, 0, rsp))
-            == .Some(hresult_to_rax(S_OK))
-        assert port_guest_mem.GuestMemSys.rd_u64(tot_va) == 2u64
-        assert port_guest_mem.GuestMemSys.rd_u64(offs_va) == 8u64
-        assert port_guest_mem.GuestMemSys.rd_u64(offs_va + 8) == 24u64
-
-        // D3DDisassembleRegion starting at ret (offset 24, 1 instruction -> finish 28).
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20, 24)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28, 1)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x30, p_fin)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x38, pp_dis)
-        let .Some(reg_tok) = export_token(EXP_D3D_DISASSEMBLE_REGION) else { return }
-        assert dispatch_token(mut state, reg_tok, Win64Args.from_host_call(src_va, cs.len(), 0x20u64, 0, rsp))
-            == .Some(hresult_to_rax(S_OK))
-        let rb = port_guest_mem.GuestMemSys.rd_u64(pp_dis)
-        let rasm = read_cstr(blob_get_buffer_pointer(state, rb))?
-        assert rasm.contains("ret") && !rasm.contains("cs_5_0")
-        assert port_guest_mem.GuestMemSys.rd_u64(p_fin) == 28u64
-        assert blob_release(mut state, rb) == 0u32
-
-        // D3DWriteBlobToFile / D3DReadFileToBlob via Vfs + MemFs.
-        let path_va = scratch + 0x400
-        write_wstr(path_va, "C:\\shader.cso")
-        assert d3d_create_blob(mut state, 4, pp_code) == S_OK
-        let b_in = port_guest_mem.GuestMemSys.rd_u64(pp_code)
-        port_guest_mem.GuestMemSys.write_from(blob_get_buffer_pointer(state, b_in), b"DXBC", 4)
-        let .Some(wr_tok) = export_token(EXP_D3D_WRITE_BLOB_TO_FILE) else { return }
-        let .Some(rd_tok) = export_token(EXP_D3D_READ_FILE_TO_BLOB) else { return }
-        assert dispatch_token_fs(mut state, wr_tok, Win64Args.from_host_call(b_in, path_va, 0, 0, 0))
-            == .Some(hresult_to_rax(S_OK))
-        assert dispatch_token_fs(mut state, wr_tok, Win64Args.from_host_call(b_in, path_va, 0, 0, 0))
-            == .Some(hresult_to_rax(HRESULT_ERROR_FILE_EXISTS))
-        assert dispatch_token_fs(mut state, wr_tok, Win64Args.from_host_call(b_in, path_va, 1, 0, 0))
-            == .Some(hresult_to_rax(S_OK))
-        assert dispatch_token_fs(mut state, rd_tok, Win64Args.from_host_call(path_va, pp_dis, 0, 0, 0))
-            == .Some(hresult_to_rax(S_OK))
-        let b_out = port_guest_mem.GuestMemSys.rd_u64(pp_dis)
-        assert std.bytes.eq(read_bytes(blob_get_buffer_pointer(state, b_out), 4).view_of(), b"DXBC")
-        assert blob_release(mut state, b_out) == 0u32
-
-        // D3DReadFileToBlob / D3DWriteBlobToFile via FileIoHook (dispatch_token_with_hooks).
-        let inc_path_va = scratch + 0x440
-        write_wstr(inc_path_va, "C:\\inc.hlsli")
-        let hr_rd_h = provide { TestFileHook, TestIncludeHook } {
-            dispatch_token_with_hooks(mut state, rd_tok, Win64Args.from_host_call(inc_path_va, pp_dis, 0, 0, 0))
-        }
-        assert hr_rd_h == .Some(hresult_to_rax(S_OK))
-        let hb = port_guest_mem.GuestMemSys.rd_u64(pp_dis)
-        let hb_len = blob_get_buffer_size(state, hb)
-        assert std.text.from_utf8(read_bytes(blob_get_buffer_pointer(state, hb), hb_len))?.contains("HOOK_INC")
-        assert blob_release(mut state, hb) == 0u32
-        write_wstr(inc_path_va, "C:\\exists.bin")
-        assert provide { TestFileHook, TestIncludeHook } {
-            dispatch_token_with_hooks(mut state, wr_tok, Win64Args.from_host_call(b_in, inc_path_va, 0, 0, 0))
-        } == .Some(hresult_to_rax(HRESULT_ERROR_FILE_EXISTS))
-        assert provide { TestFileHook, TestIncludeHook } {
-            dispatch_token_with_hooks(mut state, wr_tok, Win64Args.from_host_call(b_in, inc_path_va, 1, 0, 0))
-        } == .Some(hresult_to_rax(S_OK))
-        assert blob_release(mut state, b_in) == 0u32
-
-        // DebugSetMute, D3DReturnFailure1, and 3 honest E_NOTIMPL new exports.
-        assert dispatch_export(mut state, "DebugSetMute", Win64Args.from_host_call(0, 0, 0, 0, 0)) == .Some(0u64)
-        assert dispatch_export(mut state, "D3DReturnFailure1", Win64Args.from_host_call(0, 0, hresult_to_rax(E_FAIL), 0, 0))
-            == .Some(hresult_to_rax(E_FAIL))
-        port_guest_mem.GuestMemSys.wr_u64(pp_dis, POISON_U64)
-        assert dispatch_export(mut state, "D3DDisassemble10Effect", Win64Args.from_host_call(0, 0, pp_dis, 0, 0))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == 0u64
-        port_guest_mem.GuestMemSys.wr_u64(pp_dis, POISON_U64)
-        assert dispatch_export(mut state, "D3DCreateFunctionLinkingGraph", Win64Args.from_host_call(0, pp_dis, 0, 0, 0))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == 0u64
-        port_guest_mem.GuestMemSys.wr_u64(pp_dis, POISON_U64)
-        port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20 + 2 * 8, pp_dis)
-        assert dispatch_export(mut state, "D3DDisassemble11Trace", Win64Args.from_host_call(0, 0, 0, 0, rsp))
-            == .Some(hresult_to_rax(E_NOTIMPL))
-        assert port_guest_mem.GuestMemSys.rd_u64(pp_dis) == 0u64
-        assert state.live_object_count() == 0 && state.heap_stats().live_blocks == 0
-    }
-}
+// Additional preprocess/compile/linker tests live in `compile_linker_tests.blood`.

@@ -1,0 +1,803 @@
+/// HLSL resource methods, `GetDimensions`, `Interlocked*`, matrix `mul`,
+/// `dot`, lane reductions, `atan`/`atan2`, and shared arithmetic/broadcast helpers.
+namespace hlsl_dxbc
+
+priv fn lower_resource_method(
+    mut l: Lowerer,
+    res_idx: u32,
+    name: str,
+    args: [u32],
+    sp: Span,
+) -> Val fails { HlslError } {
+    let ri = res_idx.to_u64()
+    let kind = l.resources[ri].kind
+    let slot = l.resources[ri].slot
+    let stride = l.resources[ri].stride
+    l.resources[ri].used = true
+
+    if name == "GetDimensions" {
+        lower_get_dimensions(mut l, kind, slot, stride, args, sp)?
+        return val_void()
+    }
+    if name == "GatherCmpGreen" || name == "GatherCmpBlue" || name == "GatherCmpAlpha"
+        || name == "CalculateLevelOfDetail" || name == "CalculateLevelOfDetailUnclamped"
+    {
+        fail l_unsup(l, sp, "resource method '$name'")
+    }
+
+    match kind {
+        .RwStructuredBuffer { elem } => {
+            if name == "IncrementCounter" || name == "DecrementCounter" {
+                expect_argc(l, name, args, 0u64, sp)?
+                if !(l.profile.stage is .Compute | .Vertex | .Pixel) {
+                    fail l_unsup(l, sp, "UAV counter in linked pre-raster stage")
+                }
+                l.resources[ri].used_counter = true
+                l.resources[ri].has_opc = true
+                let opc = if name == "IncrementCounter" { OP_IMM_ATOMIC_ALLOC } else { OP_IMM_ATOMIC_CONSUME }
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, 1u8), opnd_reg_none(REG_UAV, slot)], NO_EX)
+                return val_new(d, TY_UINT)
+            }
+            if name == "Load" {
+                expect_argc(l, name, args, 1u64, sp)?
+                let idx = lower_as(mut l, args[0], TY_INT, sp)?
+                return load_structured_val(mut l, REG_UAV, slot, idx.reg, 0u32, elem)
+            }
+            fail l_unsup(l, sp, "method '$name' on resource")
+        }
+        .StructuredBuffer { elem } => {
+            if name == "Load" {
+                expect_argc(l, name, args, 1u64, sp)?
+                let idx = lower_as(mut l, args[0], TY_INT, sp)?
+                return load_structured_val(mut l, REG_RESOURCE, slot, idx.reg, 0u32, elem)
+            }
+            fail l_unsup(l, sp, "method '$name' on resource")
+        }
+        .AppendStructuredBuffer { elem } => {
+            if name == "Append" {
+                expect_argc(l, name, args, 1u64, sp)?
+                if !(l.profile.stage is .Compute | .Vertex | .Pixel) {
+                    fail l_unsup(l, sp, "AppendStructuredBuffer in linked pre-raster stage")
+                }
+                l.resources[ri].used_counter = true
+                let raw_v = lower_expr(mut l, args[0])?
+                let val = convert_val(mut l, raw_v, elem, sp)?
+                let idx = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_IMM_ATOMIC_ALLOC, 0u32, [opnd_tmp_dst(idx, 1u8), opnd_reg_none(REG_UAV, slot)], NO_EX)
+                store_structured_val(mut l, slot, idx, 0u32, val)
+                return val_void()
+            }
+            fail l_unsup(l, sp, "method '$name' on resource")
+        }
+        .ConsumeStructuredBuffer { elem } => {
+            if name == "Consume" {
+                expect_argc(l, name, args, 0u64, sp)?
+                if !(l.profile.stage is .Compute | .Vertex | .Pixel) {
+                    fail l_unsup(l, sp, "ConsumeStructuredBuffer in linked pre-raster stage")
+                }
+                l.resources[ri].used_counter = true
+                let idx = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_IMM_ATOMIC_CONSUME, 0u32, [opnd_tmp_dst(idx, 1u8), opnd_reg_none(REG_UAV, slot)], NO_EX)
+                return load_structured_val(mut l, REG_UAV, slot, idx, 0u32, elem)
+            }
+            fail l_unsup(l, sp, "method '$name' on resource")
+        }
+        .ByteAddressBuffer => lower_raw_buf_method(mut l, false, slot, name, args, sp)?
+        .RwByteAddressBuffer => lower_raw_buf_method(mut l, true, slot, name, args, sp)?
+        .Buffer { elem, comps } => {
+            if name != "Load" { fail l_unsup(l, sp, "method '$name' on resource") }
+            expect_argc(l, name, args, 1u64, sp)?
+            let idx = lower_as(mut l, args[0], TY_INT, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LD, 0u32, [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(idx.reg, SWIZ_XYZW), opnd_reg_swiz(REG_RESOURCE, slot, SWIZ_XYZW, .None)], NO_EX)
+            val_new(d, env_vec(mut l.env, elem, comps))
+        }
+        .RwBuffer { elem, comps } => {
+            if name != "Load" { fail l_unsup(l, sp, "method '$name' on resource") }
+            expect_argc(l, name, args, 1u64, sp)?
+            let idx = lower_as(mut l, args[0], TY_INT, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LD_UAV_TYPED, 0u32, [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(idx.reg, SWIZ_XYZW), opnd_reg_swiz(REG_UAV, slot, SWIZ_XYZW, .None)], NO_EX)
+            val_new(d, env_vec(mut l.env, elem, comps))
+        }
+        .RwTexture2D { elem, comps } => lower_rw_tex_load(mut l, false, slot, elem, comps, name, args, sp)?
+        .RwTexture2DArray { elem, comps } => lower_rw_tex_load(mut l, true, slot, elem, comps, name, args, sp)?
+        .Texture2D { elem, comps } => lower_srv_tex_method(mut l, 2u8, 2u8, false, false, slot, elem, comps, name, args, sp)?
+        .Texture2DArray { elem, comps } => lower_srv_tex_method(mut l, 3u8, 2u8, false, true, slot, elem, comps, name, args, sp)?
+        .TextureCube { elem, comps } => lower_srv_tex_method(mut l, 3u8, 3u8, true, false, slot, elem, comps, name, args, sp)?
+        _ => fail l_unsup(l, sp, "method '$name' on resource")
+    }
+}
+
+priv fn lower_raw_buf_method(
+    mut l: Lowerer,
+    is_uav: bool,
+    slot: u32,
+    name: str,
+    args: [u32],
+    sp: Span,
+) -> Val fails { HlslError } {
+    if name == "Load" || name == "Load2" || name == "Load3" || name == "Load4" {
+        expect_argc(l, name, args, 1u64, sp)?
+        let n: u8 = match name { "Load" => 1u8, "Load2" => 2u8, "Load3" => 3u8, _ => 4u8 }
+        let addr = lower_as(mut l, args[0], TY_UINT, sp)?
+        let rf = if is_uav { REG_UAV } else { REG_RESOURCE }
+        let d = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_LD_RAW, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(addr.reg, SWIZ_XYZW), opnd_reg_swiz(rf, slot, SWIZ_XYZW, .None)], NO_EX)
+        return val_new(d, env_vec(mut l.env, .Uint, n))
+    }
+    if is_uav && (name == "Store" || name == "Store2" || name == "Store3" || name == "Store4") {
+        expect_argc(l, name, args, 2u64, sp)?
+        let n: u8 = match name { "Store" => 1u8, "Store2" => 2u8, "Store3" => 3u8, _ => 4u8 }
+        let addr = lower_as(mut l, args[0], TY_UINT, sp)?
+        let vty = env_vec(mut l.env, .Uint, n)
+        let val = lower_as(mut l, args[1], vty, sp)?
+        cb_emit(mut l.code, OP_STORE_RAW, 0u32, [opnd_reg_mask(REG_UAV, slot, mask_for(n)), opnd_tmp_src(addr.reg, SWIZ_XYZW), opnd_tmp_src(val.reg, SWIZ_XYZW)], NO_EX)
+        return val_void()
+    }
+    if is_uav {
+        match name {
+            "InterlockedAdd" | "InterlockedAnd" | "InterlockedOr" | "InterlockedXor"
+            | "InterlockedMin" | "InterlockedMax" | "InterlockedExchange"
+            | "InterlockedCompareStore" | "InterlockedCompareExchange" => {
+                let (min_a, max_a): (u64, u64) = match name {
+                    "InterlockedExchange" | "InterlockedCompareStore" => (3u64, 3u64)
+                    "InterlockedCompareExchange" => (4u64, 4u64)
+                    _ => (2u64, 3u64)
+                }
+                if args.len() < min_a || args.len() > max_a {
+                    fail l_diag(l, sp, "RWByteAddressBuffer.$name expects $min_a..=$max_a argument(s)")
+                }
+                let addr = lower_as(mut l, args[0], TY_UINT, sp)?
+                emit_interlocked(mut l, name, opnd_reg_none(REG_UAV, slot), addr.reg, .Uint, args[1..args.len()], sp)?
+                return val_void()
+            }
+            _ => {}
+        }
+    }
+    fail l_unsup(l, sp, "method '$name' on resource")
+}
+
+priv fn lower_rw_tex_load(
+    mut l: Lowerer,
+    is_array: bool,
+    slot: u32,
+    elem: Scalar,
+    comps: u8,
+    name: str,
+    args: [u32],
+    sp: Span,
+) -> Val fails { HlslError } {
+    if name != "Load" {
+        fail l_unsup(l, sp, "method '$name' on resource")
+    }
+    expect_argc(l, name, args, 1u64, sp)?
+    let lty = env_vec(mut l.env, .Int, if is_array { 3u8 } else { 2u8 })
+    let loc = lower_as(mut l, args[0], lty, sp)?
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_LD_UAV_TYPED, 0u32, [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(loc.reg, SWIZ_XYZW), opnd_reg_swiz(REG_UAV, slot, SWIZ_XYZW, .None)], NO_EX)
+    val_new(d, env_vec(mut l.env, elem, comps))
+}
+
+priv fn lower_srv_tex_method(
+    mut l: Lowerer,
+    uv_dim: u8,
+    grad_dim: u8,
+    is_cube: bool,
+    is_array: bool,
+    slot: u32,
+    elem: Scalar,
+    comps: u8,
+    name: str,
+    args: [u32],
+    sp: Span,
+) -> Val fails { HlslError } {
+    if name == "Load" && !is_cube {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail l_diag(l, sp, "Load expects 1 or 2 arguments")
+        }
+        let lty = env_vec(mut l.env, .Int, if is_array { 4u8 } else { 3u8 })
+        let loc = lower_as(mut l, args[0], lty, sp)?
+        // native_dxbc `ld` reads mip from lane w (.w). Texture2D passes mip in .z.
+        let loc_swiz: [u8; 4] = if is_array { SWIZ_XYZW } else { [0u8, 1u8, 2u8, 2u8] }
+        let off: Option<[i32; 2]> = if args.len() == 2u64 { .Some(eval_const_int2(mut l, args[1])?) } else { .None }
+        let d = alloc_temp(mut l)
+        let ops: [Opnd; 3] = [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(loc.reg, loc_swiz), opnd_reg_swiz(REG_RESOURCE, slot, SWIZ_XYZW, .None)]
+        emit_with_opt_offset(mut l, OP_LD, 0u32, off, ops)
+        return val_new(d, env_vec(mut l.env, elem, comps))
+    }
+    match name {
+        "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad"
+        | "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha" => {
+            if elem != .Float {
+                fail l_unsup(l, sp, "sampling non-float texture")
+            }
+            if args.len() < 2u64 {
+                fail l_diag(l, sp, "$name requires sampler and coordinate")
+            }
+            let sam_slot = expect_sampler_arg(mut l, args[0], false)?
+            let uv_ty = env_vec(mut l.env, .Float, uv_dim)
+            let uv = lower_as(mut l, args[1], uv_ty, sp)?
+            let d = alloc_temp(mut l)
+            let tex_op = opnd_reg_swiz(REG_RESOURCE, slot, SWIZ_XYZW, .None)
+            let sam_op = opnd_reg_none(REG_SAMPLER, sam_slot)
+            if name == "Sample" {
+                if args.len() > 3u64 {
+                    fail l_unsup(l, sp, "Sample with clamp/status argument")
+                }
+                if l.profile.stage != .Pixel {
+                    fail l_unsup(l, sp, "Sample with implicit LOD outside pixel shader")
+                }
+                let off: Option<[i32; 2]> = if args.len() == 3u64 {
+                    if is_cube { fail l_diag(l, sp, "TextureCube.Sample does not accept offset") }
+                    .Some(eval_const_int2(mut l, args[2])?)
+                } else {
+                    .None
+                }
+                let ops: [Opnd; 4] = [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_op]
+                emit_with_opt_offset(mut l, OP_SAMPLE, 0u32, off, ops)
+                return val_new(d, env_vec(mut l.env, elem, comps))
+            }
+            if name == "SampleLevel" || name == "SampleBias" {
+                if args.len() < 3u64 || args.len() > 4u64 {
+                    fail l_diag(l, sp, "$name expects 3 or 4 arguments")
+                }
+                if name == "SampleBias" && l.profile.stage != .Pixel {
+                    fail l_unsup(l, sp, "SampleBias outside pixel shader")
+                }
+                let lod = lower_as(mut l, args[2], TY_FLOAT, sp)?
+                let off: Option<[i32; 2]> = if args.len() == 4u64 {
+                    if is_cube { fail l_diag(l, sp, "TextureCube does not accept offset") }
+                    .Some(eval_const_int2(mut l, args[3])?)
+                } else {
+                    .None
+                }
+                let opc = if name == "SampleLevel" { OP_SAMPLE_L } else { OP_SAMPLE_B }
+                let ops: [Opnd; 5] = [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_op, opnd_tmp_src(lod.reg, SWIZ_XXXX)]
+                emit_with_opt_offset(mut l, opc, 0u32, off, ops)
+                return val_new(d, env_vec(mut l.env, elem, comps))
+            }
+            if name == "SampleGrad" {
+                if args.len() < 4u64 || args.len() > 5u64 {
+                    fail l_diag(l, sp, "SampleGrad expects 4 or 5 arguments")
+                }
+                let gty = env_vec(mut l.env, .Float, grad_dim)
+                let ddx = lower_as(mut l, args[2], gty, sp)?
+                let ddy = lower_as(mut l, args[3], gty, sp)?
+                let off: Option<[i32; 2]> = if args.len() == 5u64 {
+                    if is_cube { fail l_diag(l, sp, "TextureCube does not accept offset") }
+                    .Some(eval_const_int2(mut l, args[4])?)
+                } else {
+                    .None
+                }
+                let ops: [Opnd; 6] = [opnd_tmp_dst(d, mask_for(comps)), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_op, opnd_tmp_src(ddx.reg, SWIZ_XYZW), opnd_tmp_src(ddy.reg, SWIZ_XYZW)]
+                emit_with_opt_offset(mut l, OP_SAMPLE_D, 0u32, off, ops)
+                return val_new(d, env_vec(mut l.env, elem, comps))
+            }
+            // Gather*
+            let ch: u8 = match name {
+                "GatherGreen" => 1u8
+                "GatherBlue" => 2u8
+                "GatherAlpha" => 3u8
+                _ => 0u8
+            }
+            if args.len() > 3u64 {
+                fail l_unsup(l, sp, "$name with >3 arguments")
+            }
+            let sam_ch = opnd_reg_sel1(REG_SAMPLER, sam_slot, ch)
+            if args.len() == 3u64 {
+                if is_cube { fail l_diag(l, sp, "TextureCube.Gather does not accept offset") }
+                if (try eval_const_int2(mut l, args[2])) is .Ok(off) {
+                    let ops: [Opnd; 4] = [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_ch]
+                    emit_with_opt_offset(mut l, OP_GATHER4, 0u32, .Some(off), ops)
+                } else {
+                    let i2 = env_vec(mut l.env, .Int, 2u8)
+                    let off_v = lower_as(mut l, args[2], i2, sp)?
+                    cb_emit(mut l.code, OP_GATHER4_PO, 0u32, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), opnd_tmp_src(off_v.reg, SWIZ_XYZW), tex_op, sam_ch], NO_EX)
+                }
+            } else {
+                cb_emit(mut l.code, OP_GATHER4, 0u32, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_ch], NO_EX)
+            }
+            val_new(d, env_vec(mut l.env, elem, 4u8))
+        }
+        "SampleCmp" | "SampleCmpLevelZero" | "GatherCmp" | "GatherCmpRed" => {
+            if elem != .Float {
+                fail l_unsup(l, sp, "comparison sampling non-float texture")
+            }
+            if args.len() < 3u64 || args.len() > 4u64 {
+                fail l_diag(l, sp, "$name expects 3 or 4 arguments")
+            }
+            if name == "SampleCmp" && l.profile.stage != .Pixel {
+                fail l_unsup(l, sp, "SampleCmp with implicit LOD outside pixel shader")
+            }
+            let sam_slot = expect_sampler_arg(mut l, args[0], true)?
+            let uv_ty = env_vec(mut l.env, .Float, uv_dim)
+            let uv = lower_as(mut l, args[1], uv_ty, sp)?
+            let cmp = lower_as(mut l, args[2], TY_FLOAT, sp)?
+            let d = alloc_temp(mut l)
+            let tex_op = opnd_reg_swiz(REG_RESOURCE, slot, SWIZ_XYZW, .None)
+            let cmp_op = opnd_tmp_src(cmp.reg, SWIZ_XXXX)
+            if name == "SampleCmp" || name == "SampleCmpLevelZero" {
+                let off: Option<[i32; 2]> = if args.len() == 4u64 {
+                    if is_cube { fail l_diag(l, sp, "TextureCube does not accept offset") }
+                    .Some(eval_const_int2(mut l, args[3])?)
+                } else {
+                    .None
+                }
+                let opc = if name == "SampleCmp" { OP_SAMPLE_C } else { OP_SAMPLE_C_LZ }
+                let sam_op = opnd_reg_none(REG_SAMPLER, sam_slot)
+                let ops: [Opnd; 5] = [opnd_tmp_dst(d, 1u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_op, cmp_op]
+                emit_with_opt_offset(mut l, opc, 0u32, off, ops)
+                return val_new(d, TY_FLOAT)
+            }
+            let sam_ch = opnd_reg_sel1(REG_SAMPLER, sam_slot, 0u8)
+            if args.len() == 4u64 {
+                if is_cube { fail l_diag(l, sp, "TextureCube.GatherCmp does not accept offset") }
+                if (try eval_const_int2(mut l, args[3])) is .Ok(off) {
+                    let ops: [Opnd; 5] = [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_ch, cmp_op]
+                    emit_with_opt_offset(mut l, OP_GATHER4_C, 0u32, .Some(off), ops)
+                } else {
+                    let i2 = env_vec(mut l.env, .Int, 2u8)
+                    let off_v = lower_as(mut l, args[3], i2, sp)?
+                    cb_emit(mut l.code, OP_GATHER4_PO_C, 0u32, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), opnd_tmp_src(off_v.reg, SWIZ_XYZW), tex_op, sam_ch, cmp_op], NO_EX)
+                }
+            } else {
+                cb_emit(mut l.code, OP_GATHER4_C, 0u32, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(uv.reg, SWIZ_XYZW), tex_op, sam_ch, cmp_op], NO_EX)
+            }
+            val_new(d, env_vec(mut l.env, .Float, 4u8))
+        }
+        _ => fail l_unsup(l, sp, "method '$name' on resource")
+    }
+}
+
+priv fn write_dim_out(mut l: Lowerer, eid: u32, src_reg: u32, lane: u8, s: Scalar, sp: Span) fails { HlslError } {
+    let p = lower_place(mut l, eid)?
+    let tmp = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(tmp, 1u8), opnd_tmp_src(src_reg, swiz_splat(lane))], NO_EX)
+    store_place(mut l, p, val_new(tmp, scalar_type_id(s)), sp)?
+}
+
+priv fn lower_get_dimensions(
+    mut l: Lowerer,
+    kind: ResKind,
+    slot: u32,
+    stride: u32,
+    args: [u32],
+    sp: Span,
+) fails { HlslError } {
+    let is_uav = res_is_uav(kind)
+    let rf = if is_uav { REG_UAV } else { REG_RESOURCE }
+    let h = opnd_reg_swiz(rf, slot, SWIZ_XYZW, .None)
+    match kind {
+        .StructuredBuffer { .. }
+        | .RwStructuredBuffer { .. }
+        | .AppendStructuredBuffer { .. }
+        | .ConsumeStructuredBuffer { .. } => {
+            expect_argc(l, "GetDimensions", args, 2u64, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_BUFINFO, 0u32, [opnd_tmp_dst(d, 1u8), h], NO_EX)
+            write_dim_out(mut l, args[0], d, 0u8, .Uint, sp)?
+            let sr = imm_u32(mut l, stride)
+            write_dim_out(mut l, args[1], sr, 0u8, .Uint, sp)?
+        }
+        .ByteAddressBuffer
+        | .RwByteAddressBuffer
+        | .Buffer { .. }
+        | .RwBuffer { .. } => {
+            expect_argc(l, "GetDimensions", args, 1u64, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_BUFINFO, 0u32, [opnd_tmp_dst(d, 1u8), h], NO_EX)
+            write_dim_out(mut l, args[0], d, 0u8, .Uint, sp)?
+        }
+        .Texture2D { .. } | .RwTexture2D { .. } | .TextureCube { .. } => {
+            let (mip_r, out_off, has_mips): (u32, u64, bool) = if args.len() == 2u64 {
+                (imm_u32(mut l, 0u32), 0u64, false)
+            } else if args.len() == 4u64 && !is_uav {
+                let mv = lower_as(mut l, args[0], TY_UINT, sp)?
+                (mv.reg, 1u64, true)
+            } else {
+                fail l_diag(l, sp, "invalid GetDimensions argument count")
+            }
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_RESINFO, 2u32 << 11, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(mip_r, SWIZ_XYZW), h], NO_EX)
+            write_dim_out(mut l, args[out_off], d, 0u8, .Uint, sp)?
+            write_dim_out(mut l, args[out_off + 1u64], d, 1u8, .Uint, sp)?
+            if has_mips {
+                write_dim_out(mut l, args[out_off + 2u64], d, 3u8, .Uint, sp)?
+            }
+        }
+        .Texture2DArray { .. } | .RwTexture2DArray { .. } => {
+            let (mip_r, out_off, has_mips): (u32, u64, bool) = if args.len() == 3u64 {
+                (imm_u32(mut l, 0u32), 0u64, false)
+            } else if args.len() == 5u64 && !is_uav {
+                let mv = lower_as(mut l, args[0], TY_UINT, sp)?
+                (mv.reg, 1u64, true)
+            } else {
+                fail l_diag(l, sp, "invalid GetDimensions argument count")
+            }
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_RESINFO, 2u32 << 11, [opnd_tmp_dst(d, 15u8), opnd_tmp_src(mip_r, SWIZ_XYZW), h], NO_EX)
+            write_dim_out(mut l, args[out_off], d, 0u8, .Uint, sp)?
+            write_dim_out(mut l, args[out_off + 1u64], d, 1u8, .Uint, sp)?
+            write_dim_out(mut l, args[out_off + 2u64], d, 2u8, .Uint, sp)?
+            if has_mips {
+                write_dim_out(mut l, args[out_off + 3u64], d, 3u8, .Uint, sp)?
+            }
+        }
+        .Sampler | .SamplerComparison => fail l_diag(l, sp, "Sampler has no GetDimensions")
+        .Stream { .. } | .InputPatch { .. } | .OutputPatch { .. } => {
+            fail l_diag(l, sp, "GetDimensions is not valid on stream or patch")
+        }
+    }
+}
+
+priv fn emit_interlocked(
+    mut l: Lowerer,
+    name: str,
+    handle: Opnd,
+    coord_r: u32,
+    s: Scalar,
+    rest: [u32],
+    sp: Span,
+) fails { HlslError } {
+    let is_cmp = name == "InterlockedCompareStore" || name == "InterlockedCompareExchange"
+    let sty = scalar_type_id(s)
+    let cmp_v: Option<Val> = if is_cmp { .Some(lower_as(mut l, rest[0], sty, sp)?) } else { .None }
+    let val_idx: u64 = if is_cmp { 1u64 } else { 0u64 }
+    let val_v = lower_as(mut l, rest[val_idx], sty, sp)?
+    let orig_idx = val_idx + 1u64
+    let orig: Option<Place> = if orig_idx < rest.len() { .Some(lower_place(mut l, rest[orig_idx])?) } else { .None }
+    let has_orig = orig.is_some()
+    let signed = s == .Int
+    let opc: u32 = if !has_orig {
+        match name {
+            "InterlockedAnd" => OP_ATOMIC_AND
+            "InterlockedOr" => OP_ATOMIC_OR
+            "InterlockedXor" => OP_ATOMIC_XOR
+            "InterlockedCompareStore" => OP_ATOMIC_CMP_STORE
+            "InterlockedAdd" => OP_ATOMIC_IADD
+            "InterlockedMax" => if signed { OP_ATOMIC_IMAX } else { OP_ATOMIC_UMAX }
+            "InterlockedMin" => if signed { OP_ATOMIC_IMIN } else { OP_ATOMIC_UMIN }
+            _ => fail l_diag(l, sp, "invalid atomic intrinsic '$name'")
+        }
+    } else {
+        match name {
+            "InterlockedAdd" => OP_IMM_ATOMIC_IADD
+            "InterlockedAnd" => OP_IMM_ATOMIC_AND
+            "InterlockedOr" => OP_IMM_ATOMIC_OR
+            "InterlockedXor" => OP_IMM_ATOMIC_XOR
+            "InterlockedExchange" => OP_IMM_ATOMIC_EXCH
+            "InterlockedCompareExchange" => OP_IMM_ATOMIC_CMP_EXCH
+            "InterlockedMax" => if signed { OP_IMM_ATOMIC_IMAX } else { OP_IMM_ATOMIC_UMAX }
+            "InterlockedMin" => if signed { OP_IMM_ATOMIC_IMIN } else { OP_IMM_ATOMIC_UMIN }
+            _ => fail l_diag(l, sp, "invalid atomic intrinsic '$name'")
+        }
+    }
+    let ops: Vec<Opnd> = Vec.with_capacity(5u64)
+    let orig_r: Option<u32> = if has_orig {
+        let r = alloc_temp(mut l)
+        ops.push(opnd_tmp_dst(r, 1u8))
+        .Some(r)
+    } else {
+        .None
+    }
+    ops.push(handle)
+    ops.push(opnd_tmp_src(coord_r, SWIZ_XYZW))
+    if cmp_v is .Some(cv) {
+        ops.push(opnd_tmp_src(cv.reg, SWIZ_XYZW))
+    }
+    ops.push(opnd_tmp_src(val_v.reg, SWIZ_XYZW))
+    cb_emit(mut l.code, opc, 0u32, ops.view_of(), NO_EX)
+    if orig is .Some(pl) && orig_r is .Some(r) {
+        store_place(mut l, pl, val_new(r, sty), sp)?
+    }
+}
+
+priv fn emit_with_opt_offset(mut l: Lowerer, opc: u32, flags: u32, off: Option<[i32; 2]>, ops: [Opnd]) {
+    if off is .Some(xy) {
+        cb_emit_ext_offset(mut l.code, opc, flags, [xy[0], xy[1], 0i32], ops)
+    } else {
+        cb_emit(mut l.code, opc, flags, ops, NO_EX)
+    }
+}
+
+priv fn expect_sampler_arg(mut l: Lowerer, eid: u32, comparison: bool) -> u32 fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let p = lower_place(mut l, eid)?
+    if p is .Resource(idx) {
+        let ri = idx.to_u64()
+        let ok = if comparison {
+            l.resources[ri].kind is .SamplerComparison
+        } else {
+            l.resources[ri].kind is .Sampler
+        }
+        if ok {
+            l.resources[ri].used = true
+            return l.resources[ri].slot
+        }
+    }
+    fail l_diag(l, sp, if comparison { "expected SamplerComparisonState argument" } else { "expected SamplerState argument" })
+}
+
+priv fn lower_mul(mut l: Lowerer, a: Val, b: Val, sp: Span) -> Val fails { HlslError } {
+    let .Some(sa) = type_scalar(l.env, a.ty) else {
+        fail l_diag(l, sp, "mul requires numeric operands")
+    }
+    let .Some(sb) = type_scalar(l.env, b.ty) else {
+        fail l_diag(l, sp, "mul requires numeric operands")
+    }
+    let s = promote_scalar(sa, sb)
+    let ak = env_kind(l.env, a.ty)
+    let bk = env_kind(l.env, b.ty)
+    if ak is .Scalar(_) || bk is .Scalar(_) {
+        return lower_bin_vals(mut l, .Mul, a, b, sp)?
+    }
+    if ak is .Vec { lanes: na, .. } && bk is .Vec { lanes: nb, .. } && na == nb {
+        let vty = env_vec(mut l.env, s, na)
+        let av = convert_val(mut l, a, vty, sp)?
+        let bv = convert_val(mut l, b, vty, sp)?
+        let d = emit_dot(mut l, av.reg, bv.reg, s, na)
+        return val_new(d, scalar_type_id(s))
+    }
+    if ak is .Mat { rows: r, cols: c, .. } && bk is .Vec { lanes: n, .. } && c == n {
+        let mty = env_mat(mut l.env, s, r, c)
+        let vty = env_vec(mut l.env, s, c)
+        let av = convert_val(mut l, a, mty, sp)?
+        let bv = convert_val(mut l, b, vty, sp)?
+        let d = alloc_temp(mut l)
+        for i in 0u8..r {
+            let dp = emit_dot(mut l, av.reg + i.to_u32(), bv.reg, s, c)
+            let im = (1u32 << i.to_u32()).to_u8()
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, im), opnd_tmp_src(dp, SWIZ_XXXX)], NO_EX)
+        }
+        return val_new(d, env_vec(mut l.env, s, r))
+    }
+    if ak is .Vec { lanes: n, .. } && bk is .Mat { rows: r, cols: c, .. } && n == r {
+        let vty = env_vec(mut l.env, s, r)
+        let mty = env_mat(mut l.env, s, r, c)
+        let av = convert_val(mut l, a, vty, sp)?
+        let bv = convert_val(mut l, b, mty, sp)?
+        let d = vec_mat_row(mut l, av.reg, bv.reg, r, c, s)
+        return val_new(d, env_vec(mut l.env, s, c))
+    }
+    if ak is .Mat { rows: r, cols: k1, .. } && bk is .Mat { rows: k2, cols: c, .. } && k1 == k2 {
+        let mty_a = env_mat(mut l.env, s, r, k1)
+        let mty_b = env_mat(mut l.env, s, k1, c)
+        let av = convert_val(mut l, a, mty_a, sp)?
+        let bv = convert_val(mut l, b, mty_b, sp)?
+        let dst = alloc_temps(mut l, r.to_u32())
+        let cm = mask_for(c)
+        for i in 0u8..r {
+            let row = vec_mat_row(mut l, av.reg + i.to_u32(), bv.reg, k1, c, s)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i.to_u32(), cm), opnd_tmp_src(row, SWIZ_XYZW)], NO_EX)
+        }
+        return val_new(dst, env_mat(mut l.env, s, r, c))
+    }
+    fail l_diag(l, sp, "incompatible dimensions for mul()")
+}
+
+priv fn vec_mat_row(mut l: Lowerer, v_reg: u32, m_reg: u32, r: u8, c: u8, s: Scalar) -> u32 {
+    let m = mask_for(c)
+    let acc = alloc_temp(mut l)
+    if s == .Float {
+        cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(acc, m), opnd_tmp_src(v_reg, SWIZ_XXXX), opnd_tmp_src(m_reg, SWIZ_XYZW)], NO_EX)
+        for i in 1u8..r {
+            cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(acc, m), opnd_tmp_src(v_reg, swiz_splat(i)), opnd_tmp_src(m_reg + i.to_u32(), SWIZ_XYZW), opnd_tmp_src(acc, SWIZ_XYZW)], NO_EX)
+        }
+    } else {
+        let mad = if s == .Int { OP_IMAD } else { OP_UMAD }
+        cb_emit(mut l.code, OP_IMUL, 0u32, [opnd_null(), opnd_tmp_dst(acc, m), opnd_tmp_src(v_reg, SWIZ_XXXX), opnd_tmp_src(m_reg, SWIZ_XYZW)], NO_EX)
+        for i in 1u8..r {
+            cb_emit(mut l.code, mad, 0u32, [opnd_tmp_dst(acc, m), opnd_tmp_src(v_reg, swiz_splat(i)), opnd_tmp_src(m_reg + i.to_u32(), SWIZ_XYZW), opnd_tmp_src(acc, SWIZ_XYZW)], NO_EX)
+        }
+    }
+    acc
+}
+
+priv fn emit_dot(mut l: Lowerer, a: u32, b: u32, s: Scalar, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    if s == .Float {
+        let opc: u32 = match n {
+            1u8 => OP_MUL
+            2u8 => OP_DP2
+            3u8 => OP_DP3
+            _ => OP_DP4
+        }
+        cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+    } else {
+        let p = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_IMUL, 0u32, [opnd_null(), opnd_tmp_dst(p, mask_for(n)), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+        let sum = reduce_lanes(mut l, p, n, OP_IADD)
+        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(sum, SWIZ_XYZW)], NO_EX)
+    }
+    d
+}
+
+priv fn reduce_lanes(mut l: Lowerer, src: u32, n: u8, opc: u32) -> u32 {
+    if n <= 1u8 {
+        return src
+    }
+    let acc = alloc_temp(mut l)
+    cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(acc, 1u8), opnd_tmp_src(src, SWIZ_XXXX), opnd_tmp_src(src, [1u8, 1u8, 1u8, 1u8])], NO_EX)
+    for lane in 2u8..n {
+        let next = alloc_temp(mut l)
+        cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(next, 1u8), opnd_tmp_src(acc, SWIZ_XXXX), opnd_tmp_src(src, swiz_splat(lane))], NO_EX)
+        acc = next
+    }
+    acc
+}
+
+priv fn emit_fun(mut l: Lowerer, opc: u32, a: u32, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(a, SWIZ_XYZW)], NO_EX)
+    d
+}
+
+priv fn emit_fbin(mut l: Lowerer, opc: u32, a: u32, b: u32, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_src(b, SWIZ_XYZW)], NO_EX)
+    d
+}
+
+priv fn emit_fsub(mut l: Lowerer, a: u32, b: u32, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_ADD, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(a, SWIZ_XYZW), opnd_tmp_mod(b, SWIZ_XYZW, .Neg)], NO_EX)
+    d
+}
+
+priv fn emit_fneg(mut l: Lowerer, a: u32, n: u8) -> u32 {
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_mod(a, SWIZ_XYZW, .Neg)], NO_EX)
+    d
+}
+
+/// Minimax polynomial `atan(x)` accurate to ~1e-6 across all finite floats.
+priv fn emit_atan(mut l: Lowerer, x: u32, n: u8) -> u32 {
+    let m = mask_for(n)
+    let ax = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(ax, m), opnd_tmp_mod(x, SWIZ_XYZW, .Abs)], NO_EX)
+    let gt1 = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(gt1, m), opnd_imm1(F32_BITS_ONE), opnd_tmp_src(ax, SWIZ_XYZW)], NO_EX)
+    let inv = emit_fun(mut l, OP_RCP, ax, n)
+    let t = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(t, m), opnd_tmp_src(gt1, SWIZ_XYZW), opnd_tmp_src(inv, SWIZ_XYZW), opnd_tmp_src(ax, SWIZ_XYZW)], NO_EX)
+    let t2 = emit_fbin(mut l, OP_MUL, t, t, n)
+    let p = imm_f32(mut l, 0.0028662257f32)
+    let coeffs: [f32; 8] = [
+        -0.016165737f32, 0.042909614f32, -0.07528964f32, 0.10656264f32,
+        -0.142089f32, 0.1999355f32, -0.33333147f32, 1.0f32,
+    ]
+    for c in coeffs {
+        let np = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(np, m), opnd_tmp_src(p, SWIZ_XYZW), opnd_tmp_src(t2, SWIZ_XYZW), opnd_imm1(std.f32.to_bits(c))], NO_EX)
+        p = np
+    }
+    let r = emit_fbin(mut l, OP_MUL, p, t, n)
+    let hpi = imm_f32(mut l, HLSL_PI * 0.5f32)
+    let fold = emit_fsub(mut l, hpi, r, n)
+    let mag = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(mag, m), opnd_tmp_src(gt1, SWIZ_XYZW), opnd_tmp_src(fold, SWIZ_XYZW), opnd_tmp_src(r, SWIZ_XYZW)], NO_EX)
+    let neg = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(neg, m), opnd_tmp_src(x, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(neg, SWIZ_XYZW), opnd_tmp_mod(mag, SWIZ_XYZW, .Neg), opnd_tmp_src(mag, SWIZ_XYZW)], NO_EX)
+    d
+}
+
+priv fn emit_atan2(mut l: Lowerer, y: u32, x: u32, n: u8) -> u32 {
+    let m = mask_for(n)
+    let ratio = emit_fbin(mut l, OP_DIV, y, x, n)
+    let base = emit_atan(mut l, ratio, n)
+    let x_pos = alloc_temp(mut l)
+    let x_neg = alloc_temp(mut l)
+    let y_ge0 = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(x_pos, m), opnd_imm1(0u32), opnd_tmp_src(x, SWIZ_XYZW)], NO_EX)
+    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(x_neg, m), opnd_tmp_src(x, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    cb_emit(mut l.code, OP_GE, 0u32, [opnd_tmp_dst(y_ge0, m), opnd_tmp_src(y, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    let pi_adj = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(pi_adj, m), opnd_tmp_src(y_ge0, SWIZ_XYZW), opnd_imm1(std.f32.to_bits(HLSL_PI)), opnd_imm1(std.f32.to_bits(-HLSL_PI))], NO_EX)
+    let neg_res = emit_fbin(mut l, OP_ADD, base, pi_adj, n)
+    let y_nz = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_NE, 0u32, [opnd_tmp_dst(y_nz, m), opnd_tmp_src(y, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    let half_pi = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(half_pi, m), opnd_tmp_src(y_ge0, SWIZ_XYZW), opnd_imm1(std.f32.to_bits(HLSL_PI * 0.5f32)), opnd_imm1(std.f32.to_bits(-HLSL_PI * 0.5f32))], NO_EX)
+    let zero_res = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(zero_res, m), opnd_tmp_src(y_nz, SWIZ_XYZW), opnd_tmp_src(half_pi, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+    let t = alloc_temp(mut l)
+    let d = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(t, m), opnd_tmp_src(x_neg, SWIZ_XYZW), opnd_tmp_src(neg_res, SWIZ_XYZW), opnd_tmp_src(zero_res, SWIZ_XYZW)], NO_EX)
+    cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(x_pos, SWIZ_XYZW), opnd_tmp_src(base, SWIZ_XYZW), opnd_tmp_src(t, SWIZ_XYZW)], NO_EX)
+    d
+}
+
+priv fn expect_argc(l: Lowerer, name: str, args: [u32], want: u64, sp: Span) fails { HlslError } {
+    if args.len() != want {
+        fail l_diag(l, sp, "$name expects $want argument(s), got ${args.len()}")
+    }
+}
+
+priv fn expect_num_sv(l: Lowerer, ty: u32, name: str, sp: Span) -> (Scalar, u8) fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Scalar(s) => (s, 1u8)
+        .Vec { scalar, lanes } => (scalar, lanes)
+        _ => fail l_diag(l, sp, "$name requires scalar or vector operand")
+    }
+}
+
+priv fn to_float_type(mut l: Lowerer, ty: u32, sp: Span) -> u32 fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Scalar(_) => TY_FLOAT
+        .Vec { lanes, .. } => env_vec(mut l.env, .Float, lanes)
+        _ => fail l_diag(l, sp, "expected scalar or vector float operand")
+    }
+}
+
+priv fn lower_float_sv(mut l: Lowerer, eid: u32, sp: Span) -> (Val, u8) fails { HlslError } {
+    let v = lower_expr(mut l, eid)?
+    as_float_sv(mut l, v, sp)?
+}
+
+priv fn as_float_sv(mut l: Lowerer, v: Val, sp: Span) -> (Val, u8) fails { HlslError } {
+    let ty = to_float_type(mut l, v.ty, sp)?
+    let n = type_lanes(l.env, ty) ?? 1u8
+    let fv = convert_val(mut l, v, ty, sp)?
+    (fv, n)
+}
+
+priv fn broadcast_width(l: Lowerer, widths: [u8], sp: Span) -> u8 fails { HlslError } {
+    let out: u8 = 1u8
+    for w in widths {
+        if w != 1u8 && out != 1u8 && w != out {
+            fail l_diag(l, sp, "vector width mismatch ($out vs $w)")
+        }
+        out = max_u8(out, w)
+    }
+    out
+}
+
+priv fn binary_num_sv(mut l: Lowerer, ea: u32, eb: u32, sp: Span) -> (Val, Val, Scalar, u8) fails { HlslError } {
+    let a = lower_expr(mut l, ea)?
+    let b = lower_expr(mut l, eb)?
+    let (sa, na) = expect_num_sv(l, a.ty, "intrinsic", sp)?
+    let (sb, nb) = expect_num_sv(l, b.ty, "intrinsic", sp)?
+    let s = promote_scalar(sa, sb)
+    let n = broadcast_width(l, [na, nb], sp)?
+    let ty = env_vec(mut l.env, s, n)
+    (convert_val(mut l, a, ty, sp)?, convert_val(mut l, b, ty, sp)?, s, n)
+}
+
+priv fn binary_float_sv(mut l: Lowerer, ea: u32, eb: u32, sp: Span) -> (Val, Val, u8) fails { HlslError } {
+    let a = lower_expr(mut l, ea)?
+    let b = lower_expr(mut l, eb)?
+    let (_, na) = expect_num_sv(l, a.ty, "intrinsic", sp)?
+    let (_, nb) = expect_num_sv(l, b.ty, "intrinsic", sp)?
+    let n = broadcast_width(l, [na, nb], sp)?
+    let ty = env_vec(mut l.env, .Float, n)
+    (convert_val(mut l, a, ty, sp)?, convert_val(mut l, b, ty, sp)?, n)
+}
+
+priv fn ternary_num_sv(mut l: Lowerer, ea: u32, eb: u32, ec: u32, sp: Span) -> (Val, Val, Val, Scalar, u8) fails { HlslError } {
+    let a = lower_expr(mut l, ea)?
+    let b = lower_expr(mut l, eb)?
+    let c = lower_expr(mut l, ec)?
+    let (sa, na) = expect_num_sv(l, a.ty, "intrinsic", sp)?
+    let (sb, nb) = expect_num_sv(l, b.ty, "intrinsic", sp)?
+    let (sc, nc) = expect_num_sv(l, c.ty, "intrinsic", sp)?
+    let s = promote_scalar(promote_scalar(sa, sb), sc)
+    let n = broadcast_width(l, [na, nb, nc], sp)?
+    let ty = env_vec(mut l.env, s, n)
+    (convert_val(mut l, a, ty, sp)?, convert_val(mut l, b, ty, sp)?, convert_val(mut l, c, ty, sp)?, s, n)
+}
+
+priv fn ternary_float_sv(mut l: Lowerer, ea: u32, eb: u32, ec: u32, sp: Span) -> (Val, Val, Val, u8) fails { HlslError } {
+    let a = lower_expr(mut l, ea)?
+    let b = lower_expr(mut l, eb)?
+    let c = lower_expr(mut l, ec)?
+    let (_, na) = expect_num_sv(l, a.ty, "intrinsic", sp)?
+    let (_, nb) = expect_num_sv(l, b.ty, "intrinsic", sp)?
+    let (_, nc) = expect_num_sv(l, c.ty, "intrinsic", sp)?
+    let n = broadcast_width(l, [na, nb, nc], sp)?
+    let ty = env_vec(mut l.env, .Float, n)
+    (convert_val(mut l, a, ty, sp)?, convert_val(mut l, b, ty, sp)?, convert_val(mut l, c, ty, sp)?, n)
+}

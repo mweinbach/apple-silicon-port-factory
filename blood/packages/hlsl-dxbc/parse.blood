@@ -1,0 +1,1078 @@
+/// Recursive-descent HLSL parser with operator-precedence expressions and
+/// bounded nesting depth, populating a flat-arena `Module`.
+namespace hlsl_dxbc
+
+priv const MAX_PARSE_DEPTH: u32 = 256u32
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+    type_names: Set<str>
+    md: Module
+    depth: u32
+}
+
+priv fn parse_tokens(move stream: TokenStream) -> Module fails { HlslError } {
+    let p = Parser {
+        tokens: move stream.tokens
+        pos: 0u64
+        type_names: builtin_type_names()
+        md: module_new(move stream.files)
+        depth: 0u32
+    }
+    while !p_at(p, .Eof) {
+        if p_eat(mut p, .Semi) {
+            continue
+        }
+        parse_item(mut p)?
+    }
+    p.md
+}
+
+priv fn builtin_type_names() -> Set<str> {
+    let s: Set<str> = Set.new()
+    let bases: [str; 52] = [
+        "void", "bool", "int", "uint", "dword", "float", "half", "double", "string",
+        "min16float", "min10float", "min16int", "min12int", "min16uint", "snorm", "unorm",
+        "matrix", "vector", "Texture1D", "Texture1DArray", "Texture2D", "Texture2DArray",
+        "Texture3D", "TextureCube", "TextureCubeArray", "Texture2DMS", "Texture2DMSArray",
+        "Buffer", "StructuredBuffer", "ByteAddressBuffer", "RWBuffer", "RWTexture1D",
+        "RWTexture1DArray", "RWTexture2D", "RWTexture2DArray", "RWTexture3D",
+        "RWStructuredBuffer", "RWByteAddressBuffer", "AppendStructuredBuffer",
+        "ConsumeStructuredBuffer", "SamplerState", "SamplerComparisonState", "sampler",
+        "sampler1D", "sampler2D", "sampler3D", "samplerCUBE",
+        "PointStream", "LineStream", "TriangleStream", "InputPatch", "OutputPatch",
+    ]
+    for base in bases {
+        let _ = s.insert(base.clone())
+    }
+    let scalars: [str; 10] = [
+        "bool", "int", "uint", "dword", "float", "half", "double",
+        "min16float", "min16int", "min16uint",
+    ]
+    for sc in scalars {
+        for n in 1u32..5u32 {
+            let _ = s.insert("$sc$n")
+            for m in 1u32..5u32 {
+                let _ = s.insert("$sc${n}x$m")
+            }
+        }
+    }
+    s
+}
+
+priv fn is_qualifier(name: str) -> bool {
+    match name {
+        "static"
+        | "const"
+        | "extern"
+        | "uniform"
+        | "groupshared"
+        | "shared"
+        | "precise"
+        | "volatile"
+        | "globallycoherent"
+        | "row_major"
+        | "column_major"
+        | "linear"
+        | "centroid"
+        | "nointerpolation"
+        | "noperspective"
+        | "sample"
+        | "snorm"
+        | "unorm"
+        | "inline" => true
+        _ => false
+    }
+}
+
+priv fn is_template_type(name: str) -> bool {
+    match name {
+        "vector"
+        | "matrix"
+        | "Texture1D"
+        | "Texture1DArray"
+        | "Texture2D"
+        | "Texture2DArray"
+        | "Texture3D"
+        | "TextureCube"
+        | "TextureCubeArray"
+        | "Texture2DMS"
+        | "Texture2DMSArray"
+        | "Buffer"
+        | "StructuredBuffer"
+        | "RWBuffer"
+        | "RWTexture1D"
+        | "RWTexture1DArray"
+        | "RWTexture2D"
+        | "RWTexture2DArray"
+        | "RWTexture3D"
+        | "RWStructuredBuffer"
+        | "AppendStructuredBuffer"
+        | "ConsumeStructuredBuffer"
+        | "PointStream"
+        | "LineStream"
+        | "TriangleStream"
+        | "InputPatch"
+        | "OutputPatch" => true
+        _ => false
+    }
+}
+
+priv fn p_idx(p: Parser) -> u64 {
+    let last = p.tokens.len() - 1u64
+    if p.pos < last { p.pos } else { last }
+}
+
+priv fn p_span(p: Parser) -> Span {
+    p.tokens[p_idx(p)].span
+}
+
+priv fn p_bump(mut p: Parser) {
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+}
+
+priv fn p_at(p: Parser, k: TokKind) -> bool {
+    tok_is_simple(p.tokens[p_idx(p)].kind, k)
+}
+
+priv fn p_at_ident(p: Parser) -> bool {
+    p.tokens[p_idx(p)].kind is .Ident(_)
+}
+
+priv fn p_at_kw(p: Parser, kw: str) -> bool {
+    match p.tokens[p_idx(p)].kind {
+        .Ident(s) => s == kw
+        _ => false
+    }
+}
+
+priv fn p_eat(mut p: Parser, k: TokKind) -> bool {
+    if p_at(p, k) {
+        p_bump(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_eat_kw(mut p: Parser, kw: str) -> bool {
+    if p_at_kw(p, kw) {
+        p_bump(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_expect(mut p: Parser, k: TokKind, what: str) fails { HlslError } {
+    if !p_eat(mut p, k) {
+        fail err_diag(p.md.files.view_of(), p_span(p), "expected $what")
+    }
+}
+
+priv fn p_expect_ident(mut p: Parser, what: str) -> (str, Span) fails { HlslError } {
+    let idx = p_idx(p)
+    let sp = p.tokens[idx].span
+    let name: Option<str> = match p.tokens[idx].kind {
+        .Ident(s) => .Some(s.clone())
+        _ => .None
+    }
+    let .Some(out) = name else {
+        fail err_diag(p.md.files.view_of(), sp, "expected $what")
+    }
+    p_bump(mut p)
+    (move out, sp)
+}
+
+priv fn p_enter(mut p: Parser, sp: Span) fails { HlslError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail err_diag(p.md.files.view_of(), sp, "expression or statement nesting depth exceeded")
+    }
+    p.depth += 1u32
+}
+
+priv fn parse_attrs(mut p: Parser) -> Vec<Attr> fails { HlslError } {
+    let attrs: Vec<Attr> = []
+    while p_eat(mut p, .LBracket) {
+        let sp = p_span(p)
+        let (name, _) = p_expect_ident(mut p, "attribute name")?
+        let args: Vec<u32> = []
+        if p_eat(mut p, .LParen) {
+            if !p_at(p, .RParen) {
+                loop {
+                    args.push(parse_assign(mut p)?)
+                    if !p_eat(mut p, .Comma) {
+                        break
+                    }
+                }
+            }
+            p_expect(mut p, .RParen, "')'")?
+        }
+        p_expect(mut p, .RBracket, "']'")?
+        attrs.push(Attr { name: move name, args: move args, span: sp })
+    }
+    attrs
+}
+
+priv fn parse_qualifiers(mut p: Parser) -> Qualifiers fails { HlslError } {
+    let q = Qualifiers {}
+    loop {
+        let kw_opt: Option<str> = match p.tokens[p_idx(p)].kind {
+            .Ident(s) => if is_qualifier(s) { .Some(s.clone()) } else { .None }
+            _ => .None
+        }
+        let .Some(kw) = kw_opt else { break }
+        match kw {
+            "static" => q.is_static = true
+            "const" => q.is_const = true
+            "uniform" => q.is_uniform = true
+            "groupshared" => q.is_groupshared = true
+            "row_major" => q.row_major = .Some(true)
+            "column_major" => q.row_major = .Some(false)
+            "nointerpolation" => q.interp.nointerpolation = true
+            "noperspective" => q.interp.noperspective = true
+            "centroid" => q.interp.centroid = true
+            "sample" => q.interp.sample = true
+            "globallycoherent" => {
+                fail err_unsupported(p.md.files.view_of(), p_span(p), "globallycoherent qualifier")
+            }
+            _ => {}
+        }
+        p_bump(mut p)
+    }
+    q
+}
+
+priv fn p_is_type_start(p: Parser) -> bool {
+    match p.tokens[p_idx(p)].kind {
+        .Ident(s) => is_qualifier(s) || p.type_names.contains(s) || s == "struct"
+        _ => false
+    }
+}
+
+priv fn parse_type(mut p: Parser) -> u32 fails { HlslError } {
+    let sp0 = p_span(p)
+    p_enter(mut p, sp0)?
+    let quals = parse_qualifiers(mut p)?
+    let sp = p_span(p)
+    let _ = p_eat_kw(mut p, "struct")
+    let (name, _) = p_expect_ident(mut p, "type name")?
+    let args: Vec<TypeArg> = []
+    if is_template_type(name) && p_eat(mut p, .Lt) {
+        loop {
+            let int_opt: Option<i64> = match p.tokens[p_idx(p)].kind {
+                .Int(v) => .Some(v)
+                _ => .None
+            }
+            if int_opt is .Some(v) {
+                if v <= 0i64 || v > 32i64 {
+                    p.depth -= 1u32
+                    fail err_diag(p.md.files.view_of(), p_span(p), "invalid template dimension")
+                }
+                p_bump(mut p)
+                args.push(.Int(v.to_u32()))
+            } else {
+                let tid = parse_type(mut p)?
+                args.push(.Type(tid))
+            }
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        p_expect(mut p, .Gt, "'>'")?
+    }
+    p.depth -= 1u32
+    mod_add_type_spec(mut p.md, TypeSpec { name: move name, args: move args, quals, span: sp })
+}
+
+priv fn parse_dims(mut p: Parser) -> Vec<Option<u32>> fails { HlslError } {
+    let dims: Vec<Option<u32>> = []
+    while p_eat(mut p, .LBracket) {
+        if p_eat(mut p, .RBracket) {
+            dims.push(.None)
+        } else {
+            let e = parse_expr(mut p)?
+            p_expect(mut p, .RBracket, "']'")?
+            dims.push(.Some(e))
+        }
+    }
+    dims
+}
+
+priv fn parse_bindings(mut p: Parser) -> Vec<Binding> fails { HlslError } {
+    let out: Vec<Binding> = []
+    while p_eat(mut p, .Colon) {
+        let sp = p_span(p)
+        let (kw, _) = p_expect_ident(mut p, "semantic or register binding")?
+        if std.text.eq_ignore_ascii_case(kw, "register") && p_eat(mut p, .LParen) {
+            let (reg, rspan) = p_expect_ident(mut p, "register slot")?
+            let rb: [u8] = reg
+            if rb.len() < 2u64 {
+                fail err_diag(p.md.files.view_of(), rspan, "invalid register '$reg'")
+            }
+            let prefix = ascii_lower_byte(rb[0])
+            let num_str = slice_str_lossy(rb, 1u64, rb.len())
+            let idx_opt: Option<u32> = try std.num.parse_u32(num_str)
+            let .Some(index) = idx_opt else {
+                fail err_diag(p.md.files.view_of(), rspan, "invalid register '$reg'")
+            }
+            if !(prefix == 'b' || prefix == 't' || prefix == 'u' || prefix == 's' || prefix == 'c') {
+                fail err_diag(p.md.files.view_of(), rspan, "invalid register '$reg'")
+            }
+            let space: u32 = 0u32
+            if p_eat(mut p, .Comma) {
+                let (sp_ident, sspan) = p_expect_ident(mut p, "register space")?
+                let sp_tail: Option<str> = match strip_prefix_opt(sp_ident, "space") {
+                    .Some(t) => .Some(move t)
+                    .None => strip_prefix_opt(sp_ident, "SPACE")
+                }
+                let .Some(tail) = sp_tail else {
+                    fail err_diag(p.md.files.view_of(), sspan, "invalid space '$sp_ident'")
+                }
+                let sv_opt: Option<u32> = try std.num.parse_u32(tail)
+                let .Some(sv) = sv_opt else {
+                    fail err_diag(p.md.files.view_of(), sspan, "invalid space '$sp_ident'")
+                }
+                space = sv
+            }
+            p_expect(mut p, .RParen, "')'")?
+            out.push(Binding { kind: .Register { prefix, index, space }, span: sp })
+        } else if std.text.eq_ignore_ascii_case(kw, "packoffset") && p_eat(mut p, .LParen) {
+            let (reg, rspan) = p_expect_ident(mut p, "packoffset register")?
+            let r_tail: Option<str> = match strip_prefix_opt(reg, "c") {
+                .Some(t) => .Some(move t)
+                .None => strip_prefix_opt(reg, "C")
+            }
+            let .Some(tail) = r_tail else {
+                fail err_diag(p.md.files.view_of(), rspan, "invalid packoffset '$reg'")
+            }
+            let idx_opt: Option<u32> = try std.num.parse_u32(tail)
+            let .Some(index) = idx_opt else {
+                fail err_diag(p.md.files.view_of(), rspan, "invalid packoffset '$reg'")
+            }
+            let comp: u8 = 0u8
+            if p_eat(mut p, .Dot) {
+                let (c, cspan) = p_expect_ident(mut p, "packoffset component")?
+                let cb: [u8] = c
+                let ch: u8 = if cb.is_empty() { 0u8 } else { cb[0] }
+                comp = match ch {
+                    'x' | 'r' => 0u8
+                    'y' | 'g' => 1u8
+                    'z' | 'b' => 2u8
+                    'w' | 'a' => 3u8
+                    _ => fail err_diag(p.md.files.view_of(), cspan, "invalid packoffset component '$c'")
+                }
+            }
+            p_expect(mut p, .RParen, "')'")?
+            out.push(Binding { kind: .PackOffset { reg: index, comp }, span: sp })
+        } else {
+            out.push(Binding { kind: .Semantic(move kw), span: sp })
+        }
+    }
+    out
+}
+
+priv fn parse_fields(mut p: Parser) -> Vec<StructField> fails { HlslError } {
+    let fields: Vec<StructField> = []
+    p_expect(mut p, .LBrace, "'{'")?
+    while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+        if p_eat(mut p, .Semi) {
+            continue
+        }
+        let ty = parse_type(mut p)?
+        loop {
+            let (name, sp) = p_expect_ident(mut p, "field name")?
+            let dims = parse_dims(mut p)?
+            let bindings = parse_bindings(mut p)?
+            fields.push(StructField { ty, name: move name, dims: move dims, bindings: move bindings, span: sp })
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        p_expect(mut p, .Semi, "';'")?
+    }
+    p_expect(mut p, .RBrace, "'}'")?
+    fields
+}
+
+priv fn parse_item(mut p: Parser) fails { HlslError } {
+    let attrs = parse_attrs(mut p)?
+    if attrs.is_empty() && p_eat_kw(mut p, "typedef") {
+        let ty = parse_type(mut p)?
+        loop {
+            let (name, _) = p_expect_ident(mut p, "typedef name")?
+            let dims = parse_dims(mut p)?
+            let _ = p.type_names.insert(name.clone())
+            let id = p.md.typedefs.len().to_u32()
+            p.md.typedefs.push(TypedefDef { name: move name, ty, dims: move dims })
+            p.md.items.push(.Typedef(id))
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        p_expect(mut p, .Semi, "';'")?
+        return
+    }
+    if attrs.is_empty() && p_eat_kw(mut p, "struct") {
+        let sp = p_span(p)
+        let (name, _) = p_expect_ident(mut p, "struct name")?
+        if p_at(p, .Colon) {
+            fail err_unsupported(p.md.files.view_of(), p_span(p), "struct inheritance")
+        }
+        let fields = parse_fields(mut p)?
+        let _ = p.type_names.insert(name.clone())
+        let sid = p.md.structs.len().to_u32()
+        p.md.structs.push(StructDef { name: name.clone(), fields: move fields, span: sp })
+        p.md.items.push(.Struct(sid))
+        if !p_eat(mut p, .Semi) {
+            let ty_id = mod_add_type_spec(mut p.md, TypeSpec { name: move name, args: [], quals: Qualifiers {}, span: sp })
+            let decls = parse_declarators(mut p, ty_id)?
+            for did in decls {
+                p.md.items.push(.Global(did))
+            }
+        }
+        return
+    }
+    if attrs.is_empty() && (p_at_kw(p, "cbuffer") || p_at_kw(p, "tbuffer")) {
+        let is_tbuf = p_at_kw(p, "tbuffer")
+        let sp = p_span(p)
+        p_bump(mut p)
+        if is_tbuf {
+            fail err_unsupported(p.md.files.view_of(), sp, "tbuffer")
+        }
+        let name: str = if p_at_ident(p) {
+            let (n, _) = p_expect_ident(mut p, "cbuffer name")?
+            move n
+        } else {
+            "$$Globals"
+        }
+        let bindings = parse_bindings(mut p)?
+        let fields = parse_fields(mut p)?
+        let _ = p_eat(mut p, .Semi)
+        let cid = p.md.cbuffers.len().to_u32()
+        p.md.cbuffers.push(CBufferDef { name: move name, bindings: move bindings, fields: move fields, span: sp })
+        p.md.items.push(.CBuffer(cid))
+        return
+    }
+    if attrs.is_empty() && (p_at_kw(p, "interface") || p_at_kw(p, "class") || p_at_kw(p, "namespace") || p_at_kw(p, "template")) {
+        let sp = p_span(p)
+        let (kw, _) = p_expect_ident(mut p, "keyword")?
+        fail err_unsupported(p.md.files.view_of(), sp, "HLSL '$kw'")
+    }
+
+    let ty = parse_type(mut p)?
+    let (name, sp) = p_expect_ident(mut p, "declaration name")?
+    if p_eat(mut p, .LParen) {
+        let params: Vec<Param> = []
+        if !p_at(p, .RParen) {
+            loop {
+                if params.is_empty() && p_at_kw(p, "void") {
+                    let save = p.pos
+                    p_bump(mut p)
+                    if p_at(p, .RParen) {
+                        break
+                    }
+                    p.pos = save
+                }
+                let dir: ParamDir = .In
+                let gs_prim: Option<u32> = .None
+                let pre_uniform = false
+                loop {
+                    if p_eat_kw(mut p, "inout") {
+                        dir = .InOut
+                    } else if p_eat_kw(mut p, "out") {
+                        dir = .Out
+                    } else if p_eat_kw(mut p, "in") {
+                        dir = .In
+                    } else if p_eat_kw(mut p, "uniform") {
+                        pre_uniform = true
+                    } else if p_eat_kw(mut p, "point") {
+                        gs_prim = .Some(1u32)
+                    } else if p_eat_kw(mut p, "line") {
+                        gs_prim = .Some(2u32)
+                    } else if p_eat_kw(mut p, "triangle") {
+                        gs_prim = .Some(3u32)
+                    } else if p_eat_kw(mut p, "lineadj") {
+                        gs_prim = .Some(6u32)
+                    } else if p_eat_kw(mut p, "triangleadj") {
+                        gs_prim = .Some(7u32)
+                    } else {
+                        break
+                    }
+                }
+                let pty = parse_type(mut p)?
+                if pre_uniform {
+                    p.md.type_specs[pty.to_u64()].quals.is_uniform = true
+                }
+                let pspan = p_span(p)
+                let pname: str = if p_at_ident(p) {
+                    let (pn, _) = p_expect_ident(mut p, "parameter name")?
+                    move pn
+                } else {
+                    ""
+                }
+                let dims = parse_dims(mut p)?
+                let bindings = parse_bindings(mut p)?
+                let default_expr: Option<u32> = if p_eat(mut p, .Eq) {
+                    .Some(parse_assign(mut p)?)
+                } else {
+                    .None
+                }
+                params.push(Param {
+                    dir
+                    gs_prim
+                    ty: pty
+                    name: move pname
+                    dims: move dims
+                    bindings: move bindings
+                    default_expr
+                    span: pspan
+                })
+                if !p_eat(mut p, .Comma) {
+                    break
+                }
+            }
+        }
+        p_expect(mut p, .RParen, "')'")?
+        let ret_bindings = parse_bindings(mut p)?
+        let body: Option<Vec<u32>> = if p_eat(mut p, .Semi) {
+            .None
+        } else {
+            .Some(parse_block(mut p)?)
+        }
+        let fid = p.md.funcs.len().to_u32()
+        p.md.funcs.push(FuncDef {
+            attrs: move attrs
+            ret: ty
+            name: move name
+            params: move params
+            ret_bindings: move ret_bindings
+            body: move body
+            span: sp
+        })
+        p.md.items.push(.Function(fid))
+        return
+    }
+
+    if !attrs.is_empty() {
+        fail err_diag(p.md.files.view_of(), attrs[0].span, "unexpected attribute on variable")
+    }
+    let decls = parse_declarators_after_first(mut p, ty, move name, sp)?
+    for did in decls {
+        p.md.items.push(.Global(did))
+    }
+}
+
+priv fn parse_declarators(mut p: Parser, ty: u32) -> Vec<u32> fails { HlslError } {
+    let (name, sp) = p_expect_ident(mut p, "variable name")?
+    parse_declarators_after_first(mut p, ty, move name, sp)?
+}
+
+priv fn parse_declarators_after_first(
+    mut p: Parser,
+    ty: u32,
+    move first_name: str,
+    first_span: Span,
+) -> Vec<u32> fails { HlslError } {
+    let out: Vec<u32> = []
+    let cur_name = move first_name
+    let cur_span = first_span
+    loop {
+        let dims = parse_dims(mut p)?
+        let bindings = parse_bindings(mut p)?
+        let init: Option<u32> = if p_eat(mut p, .Eq) {
+            .Some(parse_init(mut p)?)
+        } else {
+            .None
+        }
+        let did = mod_add_var_decl(mut p.md, VarDecl {
+            ty
+            name: move cur_name
+            dims: move dims
+            bindings: move bindings
+            init
+            span: cur_span
+        })
+        out.push(did)
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+        let (nn, ns) = p_expect_ident(mut p, "variable name")?
+        cur_name = move nn
+        cur_span = ns
+    }
+    p_expect(mut p, .Semi, "';'")?
+    out
+}
+
+priv fn parse_init(mut p: Parser) -> u32 fails { HlslError } {
+    if p_at(p, .LBrace) {
+        let sp = p_span(p)
+        p_enter(mut p, sp)?
+        p_bump(mut p)
+        let elems: Vec<u32> = []
+        while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+            elems.push(parse_init(mut p)?)
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        p_expect(mut p, .RBrace, "'}'")?
+        p.depth -= 1u32
+        mod_add_expr(mut p.md, Expr { kind: .InitList(move elems), span: sp })
+    } else {
+        parse_assign(mut p)?
+    }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<u32> fails { HlslError } {
+    let sp = p_span(p)
+    p_enter(mut p, sp)?
+    p_expect(mut p, .LBrace, "'{'")?
+    let stmts: Vec<u32> = []
+    while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+        stmts.push(parse_stmt(mut p)?)
+    }
+    p_expect(mut p, .RBrace, "'}'")?
+    p.depth -= 1u32
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> u32 fails { HlslError } {
+    let sp0 = p_span(p)
+    p_enter(mut p, sp0)?
+    let _ = parse_attrs(mut p)?
+    if p_eat(mut p, .Semi) {
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Empty)
+    }
+    if p_at(p, .LBrace) {
+        let stmts = parse_block(mut p)?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Block(move stmts))
+    }
+    if p_eat_kw(mut p, "if") {
+        let sp = p_span(p)
+        p_expect(mut p, .LParen, "'('")?
+        let cond = parse_expr(mut p)?
+        p_expect(mut p, .RParen, "')'")?
+        let then_br = parse_stmt(mut p)?
+        let else_br: Option<u32> = if p_eat_kw(mut p, "else") {
+            .Some(parse_stmt(mut p)?)
+        } else {
+            .None
+        }
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .If { cond, then_br, else_br, span: sp })
+    }
+    if p_eat_kw(mut p, "while") {
+        let sp = p_span(p)
+        p_expect(mut p, .LParen, "'('")?
+        let cond = parse_expr(mut p)?
+        p_expect(mut p, .RParen, "')'")?
+        let body = parse_stmt(mut p)?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .While { cond, body, span: sp })
+    }
+    if p_eat_kw(mut p, "do") {
+        let sp = p_span(p)
+        let body = parse_stmt(mut p)?
+        if !p_eat_kw(mut p, "while") {
+            p.depth -= 1u32
+            fail err_diag(p.md.files.view_of(), p_span(p), "expected 'while' after 'do' body")
+        }
+        p_expect(mut p, .LParen, "'('")?
+        let cond = parse_expr(mut p)?
+        p_expect(mut p, .RParen, "')'")?
+        p_expect(mut p, .Semi, "';'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .DoWhile { body, cond, span: sp })
+    }
+    if p_eat_kw(mut p, "for") {
+        let sp = p_span(p)
+        p_expect(mut p, .LParen, "'('")?
+        let init: Option<u32> = if p_eat(mut p, .Semi) {
+            .None
+        } else if looks_like_var_decl(p) {
+            let ty = parse_type(mut p)?
+            let decls = parse_declarators(mut p, ty)?
+            .Some(mod_add_stmt(mut p.md, .Vars(move decls)))
+        } else {
+            let e = parse_expr(mut p)?
+            p_expect(mut p, .Semi, "';'")?
+            .Some(mod_add_stmt(mut p.md, .Expr(e)))
+        }
+        let cond: Option<u32> = if p_at(p, .Semi) { .None } else { .Some(parse_expr(mut p)?) }
+        p_expect(mut p, .Semi, "';'")?
+        let step: Option<u32> = if p_at(p, .RParen) { .None } else { .Some(parse_expr(mut p)?) }
+        p_expect(mut p, .RParen, "')'")?
+        let body = parse_stmt(mut p)?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .For { init, cond, step, body, span: sp })
+    }
+    if p_eat_kw(mut p, "switch") {
+        let sp = p_span(p)
+        p_expect(mut p, .LParen, "'('")?
+        let expr = parse_expr(mut p)?
+        p_expect(mut p, .RParen, "')'")?
+        p_expect(mut p, .LBrace, "'{'")?
+        let cases: Vec<SwitchCase> = []
+        while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+            let cspan = p_span(p)
+            let label: Option<u32> = if p_eat_kw(mut p, "case") {
+                let le = parse_ternary(mut p)?
+                p_expect(mut p, .Colon, "':'")?
+                .Some(le)
+            } else if p_eat_kw(mut p, "default") {
+                p_expect(mut p, .Colon, "':'")?
+                .None
+            } else {
+                p.depth -= 1u32
+                fail err_diag(p.md.files.view_of(), cspan, "expected 'case' or 'default' in switch")
+            }
+            let stmts: Vec<u32> = []
+            while !p_at(p, .RBrace) && !p_at(p, .Eof) && !p_at_kw(p, "case") && !p_at_kw(p, "default") {
+                stmts.push(parse_stmt(mut p)?)
+            }
+            cases.push(SwitchCase { label, stmts: move stmts, span: cspan })
+        }
+        p_expect(mut p, .RBrace, "'}'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Switch { expr, cases: move cases, span: sp })
+    }
+    if p_eat_kw(mut p, "break") {
+        let sp = p_span(p)
+        p_expect(mut p, .Semi, "';'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Break(sp))
+    }
+    if p_eat_kw(mut p, "continue") {
+        let sp = p_span(p)
+        p_expect(mut p, .Semi, "';'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Continue(sp))
+    }
+    if p_eat_kw(mut p, "discard") {
+        let sp = p_span(p)
+        p_expect(mut p, .Semi, "';'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Discard(sp))
+    }
+    if p_eat_kw(mut p, "return") {
+        let sp = p_span(p)
+        let value: Option<u32> = if p_at(p, .Semi) { .None } else { .Some(parse_expr(mut p)?) }
+        p_expect(mut p, .Semi, "';'")?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Return { value, span: sp })
+    }
+    if looks_like_var_decl(p) {
+        let ty = parse_type(mut p)?
+        let decls = parse_declarators(mut p, ty)?
+        p.depth -= 1u32
+        return mod_add_stmt(mut p.md, .Vars(move decls))
+    }
+    let e = parse_expr(mut p)?
+    p_expect(mut p, .Semi, "';'")?
+    p.depth -= 1u32
+    mod_add_stmt(mut p.md, .Expr(e))
+}
+
+priv fn skip_template_args(tokens: [Token], start: u64) -> u64 {
+    let i = start
+    if i >= tokens.len() || tokens[i].kind != .Lt {
+        return i
+    }
+    let depth: i32 = 1i32
+    i += 1u64
+    while i < tokens.len() && depth > 0i32 {
+        match tokens[i].kind {
+            .Lt => depth += 1i32
+            .Gt => depth -= 1i32
+            _ => {}
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn looks_like_var_decl(p: Parser) -> bool {
+    if !p_is_type_start(p) {
+        return false
+    }
+    let toks = p.tokens.view_of()
+    let i = p.pos
+    while i < toks.len() {
+        let adv = match toks[i].kind {
+            .Ident(s) => is_qualifier(s) || s == "struct"
+            _ => false
+        }
+        if !adv { break }
+        i += 1u64
+    }
+    if i >= toks.len() { return false }
+    let (ok, is_tmpl) = match toks[i].kind {
+        .Ident(name) => (p.type_names.contains(name), is_template_type(name))
+        _ => (false, false)
+    }
+    if !ok { return false }
+    i += 1u64
+    if is_tmpl {
+        i = skip_template_args(toks, i)
+    }
+    i < toks.len() && (toks[i].kind is .Ident(_))
+}
+
+priv fn parse_expr(mut p: Parser) -> u32 fails { HlslError } {
+    let e = parse_assign(mut p)?
+    while p_eat(mut p, .Comma) {
+        let sp = p.md.exprs[e.to_u64()].span
+        let r = parse_assign(mut p)?
+        e = mod_add_expr(mut p.md, Expr { kind: .Binary { op: .Comma, lhs: e, rhs: r }, span: sp })
+    }
+    e
+}
+
+priv fn parse_assign(mut p: Parser) -> u32 fails { HlslError } {
+    let lhs = parse_ternary(mut p)?
+    let op_opt: Option<AssignOp> = match p.tokens[p_idx(p)].kind {
+        .Eq => .Some(.Set)
+        .PlusEq => .Some(.Add)
+        .MinusEq => .Some(.Sub)
+        .StarEq => .Some(.Mul)
+        .SlashEq => .Some(.Div)
+        .PercentEq => .Some(.Rem)
+        .AmpEq => .Some(.BitAnd)
+        .PipeEq => .Some(.BitOr)
+        .CaretEq => .Some(.BitXor)
+        .ShlEq => .Some(.Shl)
+        .ShrEq => .Some(.Shr)
+        _ => .None
+    }
+    let .Some(op) = op_opt else { return lhs }
+    let sp = p_span(p)
+    p_bump(mut p)
+    let rhs = parse_assign(mut p)?
+    mod_add_expr(mut p.md, Expr { kind: .Assign { op, lhs, rhs }, span: sp })
+}
+
+priv fn parse_ternary(mut p: Parser) -> u32 fails { HlslError } {
+    let cond = parse_bin(mut p, 1u8)?
+    if p_eat(mut p, .Question) {
+        let sp = p.md.exprs[cond.to_u64()].span
+        let then_e = parse_expr(mut p)?
+        p_expect(mut p, .Colon, "':'")?
+        let else_e = parse_ternary(mut p)?
+        return mod_add_expr(mut p.md, Expr { kind: .Ternary { cond, then_e, else_e }, span: sp })
+    }
+    cond
+}
+
+priv fn bin_prec(k: TokKind) -> Option<(u8, BinOp)> {
+    match k {
+        .OrOr => .Some((1u8, .LogOr))
+        .AndAnd => .Some((2u8, .LogAnd))
+        .Pipe => .Some((3u8, .BitOr))
+        .Caret => .Some((4u8, .BitXor))
+        .Amp => .Some((5u8, .BitAnd))
+        .EqEq => .Some((6u8, .Eq))
+        .BangEq => .Some((6u8, .Ne))
+        .Lt => .Some((7u8, .Lt))
+        .LtEq => .Some((7u8, .Le))
+        .Gt => .Some((7u8, .Gt))
+        .GtEq => .Some((7u8, .Ge))
+        .Shl => .Some((8u8, .Shl))
+        .Shr => .Some((8u8, .Shr))
+        .Plus => .Some((9u8, .Add))
+        .Minus => .Some((9u8, .Sub))
+        .Star => .Some((10u8, .Mul))
+        .Slash => .Some((10u8, .Div))
+        .Percent => .Some((10u8, .Rem))
+        _ => .None
+    }
+}
+
+priv fn parse_bin(mut p: Parser, min_prec: u8) -> u32 fails { HlslError } {
+    let lhs = parse_unary(mut p)?
+    loop {
+        let .Some((prec, op)) = bin_prec(p.tokens[p_idx(p)].kind) else { break }
+        if prec < min_prec {
+            break
+        }
+        let sp = p_span(p)
+        p_bump(mut p)
+        let rhs = parse_bin(mut p, prec + 1u8)?
+        lhs = mod_add_expr(mut p.md, Expr { kind: .Binary { op, lhs, rhs }, span: sp })
+    }
+    lhs
+}
+
+priv fn parse_unary(mut p: Parser) -> u32 fails { HlslError } {
+    let sp = p_span(p)
+    p_enter(mut p, sp)?
+    let un_opt: Option<UnOp> = match p.tokens[p_idx(p)].kind {
+        .Plus => .Some(.Plus)
+        .Minus => .Some(.Neg)
+        .Bang => .Some(.Not)
+        .Tilde => .Some(.BitNot)
+        .PlusPlus => .Some(.PreInc)
+        .MinusMinus => .Some(.PreDec)
+        _ => .None
+    }
+    if un_opt is .Some(op) {
+        p_bump(mut p)
+        let sub = parse_unary(mut p)?
+        p.depth -= 1u32
+        return mod_add_expr(mut p.md, Expr { kind: .Unary { op, sub }, span: sp })
+    }
+    if p_at(p, .LParen) && try_looks_like_cast(p) {
+        let save_pos = p.pos
+        let save_specs = p.md.type_specs.len()
+        let save_exprs = p.md.exprs.len()
+        let save_depth = p.depth
+        p_bump(mut p)
+        if (try parse_type(mut p)) is .Ok(ty) {
+            if p_eat(mut p, .RParen) {
+                if (try parse_unary(mut p)) is .Ok(sub) {
+                    p.depth -= 1u32
+                    return mod_add_expr(mut p.md, Expr { kind: .Cast { ty, sub }, span: sp })
+                }
+            }
+        }
+        p.pos = save_pos
+        p.depth = save_depth
+        p.md.type_specs.truncate(save_specs)
+        p.md.exprs.truncate(save_exprs)
+    }
+    let e = parse_postfix(mut p)?
+    p.depth -= 1u32
+    e
+}
+
+priv fn try_looks_like_cast(p: Parser) -> bool {
+    let toks = p.tokens.view_of()
+    let i = p.pos + 1u64
+    while i < toks.len() {
+        let adv = match toks[i].kind {
+            .Ident(s) => is_qualifier(s) || s == "struct"
+            _ => false
+        }
+        if !adv { break }
+        i += 1u64
+    }
+    if i >= toks.len() { return false }
+    let (ok, is_tmpl) = match toks[i].kind {
+        .Ident(name) => (p.type_names.contains(name), is_template_type(name))
+        _ => (false, false)
+    }
+    if !ok { return false }
+    i += 1u64
+    if is_tmpl {
+        i = skip_template_args(toks, i)
+    }
+    if i >= toks.len() || toks[i].kind != .RParen {
+        return false
+    }
+    if i + 1u64 >= toks.len() {
+        return false
+    }
+    !(toks[i + 1u64].kind is .Semi | .RParen | .RBracket | .Comma | .Eof)
+}
+
+priv fn parse_postfix(mut p: Parser) -> u32 fails { HlslError } {
+    let e = parse_primary(mut p)?
+    loop {
+        let sp = p_span(p)
+        if p_eat(mut p, .Dot) {
+            let (name, _) = p_expect_ident(mut p, "member or method name")?
+            if p_eat(mut p, .LParen) {
+                let args = parse_arg_list(mut p)?
+                e = mod_add_expr(mut p.md, Expr { kind: .Method { obj: e, name: move name, args: move args }, span: sp })
+            } else {
+                e = mod_add_expr(mut p.md, Expr { kind: .Member { obj: e, name: move name }, span: sp })
+            }
+        } else if p_eat(mut p, .LBracket) {
+            let index = parse_expr(mut p)?
+            p_expect(mut p, .RBracket, "']'")?
+            e = mod_add_expr(mut p.md, Expr { kind: .Index { obj: e, index }, span: sp })
+        } else if p_eat(mut p, .PlusPlus) {
+            e = mod_add_expr(mut p.md, Expr { kind: .Unary { op: .PostInc, sub: e }, span: sp })
+        } else if p_eat(mut p, .MinusMinus) {
+            e = mod_add_expr(mut p.md, Expr { kind: .Unary { op: .PostDec, sub: e }, span: sp })
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn parse_arg_list(mut p: Parser) -> Vec<u32> fails { HlslError } {
+    let args: Vec<u32> = []
+    if !p_at(p, .RParen) {
+        loop {
+            args.push(parse_assign(mut p)?)
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+    }
+    p_expect(mut p, .RParen, "')'")?
+    args
+}
+
+priv fn parse_primary(mut p: Parser) -> u32 fails { HlslError } {
+    let idx = p_idx(p)
+    let sp = p.tokens[idx].span
+    let kind_copy = p.tokens[idx].kind.clone()
+    match kind_copy {
+        .Int(v) => {
+            p_bump(mut p)
+            mod_add_expr(mut p.md, Expr { kind: .Int(v), span: sp })
+        }
+        .Uint(v) => {
+            p_bump(mut p)
+            mod_add_expr(mut p.md, Expr { kind: .Uint(v), span: sp })
+        }
+        .Float(v) => {
+            p_bump(mut p)
+            mod_add_expr(mut p.md, Expr { kind: .Float(v), span: sp })
+        }
+        .Bool(v) => {
+            p_bump(mut p)
+            mod_add_expr(mut p.md, Expr { kind: .Bool(v), span: sp })
+        }
+        .Str(first) => {
+            let s = first.clone()
+            p_bump(mut p)
+            loop {
+                let next_opt: Option<str> = match p.tokens[p_idx(p)].kind {
+                    .Str(ns) => .Some(ns.clone())
+                    _ => .None
+                }
+                let .Some(ns) = next_opt else { break }
+                s.push(ns)
+                p_bump(mut p)
+            }
+            mod_add_expr(mut p.md, Expr { kind: .Str(move s), span: sp })
+        }
+        .Ident(s) => {
+            let name = s.clone()
+            p_bump(mut p)
+            if p_eat(mut p, .LParen) {
+                let args = parse_arg_list(mut p)?
+                mod_add_expr(mut p.md, Expr { kind: .Call { callee: move name, args: move args }, span: sp })
+            } else {
+                mod_add_expr(mut p.md, Expr { kind: .Ident(move name), span: sp })
+            }
+        }
+        .LParen => {
+            p_bump(mut p)
+            let e = parse_expr(mut p)?
+            p_expect(mut p, .RParen, "')'")?
+            e
+        }
+        _ => fail err_diag(p.md.files.view_of(), sp, "expected expression")
+    }
+}

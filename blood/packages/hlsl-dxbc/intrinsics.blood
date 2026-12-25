@@ -1,0 +1,690 @@
+/// HLSL built-in intrinsic lowering (barriers, atomics, bitcasts, reductions,
+/// matrix operations, math, trig, and geometric intrinsics) onto SM 4/5 DXBC.
+namespace hlsl_dxbc
+
+priv const HLSL_PI: f32 = 3.141592653589793f32
+priv const HLSL_LOG2_E: f32 = 1.4426950408889634f32
+priv const HLSL_LN_2: f32 = 0.6931471805599453f32
+priv const HLSL_LOG10_2: f32 = 0.3010299956639812f32
+priv const F32_BITS_ONE: u32 = 0x3F80_0000u32
+priv const F32_BITS_INF: u32 = 0x7F80_0000u32
+
+priv fn lower_intrinsic(
+    mut l: Lowerer,
+    name: str,
+    args: [u32],
+    sp: Span,
+) -> Option<Val> fails { HlslError } {
+    // Group/device barriers & atomics & special intrinsics
+    match name {
+        "GroupMemoryBarrier"
+        | "GroupMemoryBarrierWithGroupSync"
+        | "DeviceMemoryBarrier"
+        | "DeviceMemoryBarrierWithGroupSync"
+        | "AllMemoryBarrier"
+        | "AllMemoryBarrierWithGroupSync" => {
+            expect_argc(l, name, args, 0u64, sp)?
+            if l.profile.stage != .Compute {
+                fail l_diag(l, sp, "$name requires a compute shader")
+            }
+            let flags: u32 = match name {
+                "GroupMemoryBarrier" => 0x1000u32
+                "GroupMemoryBarrierWithGroupSync" => 0x1800u32
+                "DeviceMemoryBarrier" => 0x4000u32
+                "DeviceMemoryBarrierWithGroupSync" => 0x4800u32
+                "AllMemoryBarrier" => 0x5000u32
+                _ => 0x5800u32
+            }
+            cb_emit(mut l.code, OP_SYNC, flags, NO_OPS, NO_EX)
+            return .Some(val_void())
+        }
+        "InterlockedAdd" | "InterlockedAnd" | "InterlockedOr" | "InterlockedXor"
+        | "InterlockedMin" | "InterlockedMax" | "InterlockedExchange"
+        | "InterlockedCompareStore" | "InterlockedCompareExchange" => {
+            lower_interlocked_intrinsic(mut l, name, args, sp)?
+            return .Some(val_void())
+        }
+        "EvaluateAttributeAtCentroid" | "EvaluateAttributeAtSample"
+        | "EvaluateAttributeSnapped" | "Process2DQuadTessFactorsAvg" | "ProcessTriTessFactorsAvg"
+        | "WaveGetLaneIndex" | "WaveGetLaneCount" | "WaveActiveSum" | "WaveActiveAllTrue"
+        | "WaveActiveAnyTrue" | "WaveReadLaneFirst" | "WaveReadLaneAt" | "QuadReadLaneAt" => {
+            fail l_unsup(l, sp, "intrinsic '$name'")
+        }
+        "sincos" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let x = lower_expr(mut l, args[0])?
+            let pl_s = lower_place(mut l, args[1])?
+            let pl_c = lower_place(mut l, args[2])?
+            let fty = to_float_type(mut l, x.ty, sp)?
+            let n = type_lanes(l.env, fty) ?? 1u8
+            let xv = convert_val(mut l, x, fty, sp)?
+            let sr = alloc_temp(mut l)
+            let cr = alloc_temp(mut l)
+            let m = mask_for(n)
+            cb_emit(mut l.code, OP_SINCOS, 0u32, [opnd_tmp_dst(sr, m), opnd_tmp_dst(cr, m), opnd_tmp_src(xv.reg, SWIZ_XYZW)], NO_EX)
+            store_place(mut l, pl_s, val_new(sr, fty), sp)?
+            store_place(mut l, pl_c, val_new(cr, fty), sp)?
+            return .Some(val_void())
+        }
+        "clip" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            if l.profile.stage != .Pixel {
+                fail l_diag(l, sp, "clip() is only valid in a pixel shader")
+            }
+            let x = lower_expr(mut l, args[0])?
+            let fty = to_float_type(mut l, x.ty, sp)?
+            let n = type_lanes(l.env, fty) ?? 1u8
+            let xv = convert_val(mut l, x, fty, sp)?
+            let lt = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(lt, mask_for(n)), opnd_tmp_src(xv.reg, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            let any_r = reduce_lanes(mut l, lt, n, OP_OR)
+            cb_emit(mut l.code, OP_DISCARD, OP_FLAG_TEST_NZ, [opnd_tmp_sel1(any_r, 0u8)], NO_EX)
+            return .Some(val_void())
+        }
+        _ => {}
+    }
+
+    // Bitcasts
+    if name == "asfloat" || name == "asint" || name == "asuint" {
+        if name == "asuint" && args.len() == 3u64 {
+            fail l_unsup(l, sp, "asuint(double, out uint, out uint)")
+        }
+        expect_argc(l, name, args, 1u64, sp)?
+        let v = lower_expr(mut l, args[0])?
+        let dst_s: Scalar = if name == "asfloat" { .Float } else if name == "asint" { .Int } else { .Uint }
+        let dst_ty = match env_kind(l.env, v.ty) {
+            .Scalar(_) => scalar_type_id(dst_s)
+            .Vec { lanes, .. } => env_vec(mut l.env, dst_s, lanes)
+            .Mat { rows, cols, .. } => env_mat(mut l.env, dst_s, rows, cols)
+            _ => fail l_diag(l, sp, "$name requires a numeric operand")
+        }
+        return .Some(val_new(v.reg, dst_ty))
+    }
+
+    // Reductions
+    if name == "any" || name == "all" {
+        expect_argc(l, name, args, 1u64, sp)?
+        let v = lower_expr(mut l, args[0])?
+        let opc = if name == "any" { OP_OR } else { OP_AND }
+        let r: u32 = match env_kind(l.env, v.ty) {
+            .Scalar(_) | .Vec { .. } => {
+                let n = type_lanes(l.env, v.ty) ?? 1u8
+                let bty = env_vec(mut l.env, .Bool, n)
+                let bv = convert_val(mut l, v, bty, sp)?
+                reduce_lanes(mut l, bv.reg, n, opc)
+            }
+            .Mat { scalar, rows, cols } => {
+                let acc: u32 = 0u32
+                let has_acc = false
+                let row_ty = env_vec(mut l.env, scalar, cols)
+                let bty = env_vec(mut l.env, .Bool, cols)
+                for row in 0u32..rows.to_u32() {
+                    let rv = val_new(v.reg + row, row_ty)
+                    let bv = convert_val(mut l, rv, bty, sp)?
+                    let rr = reduce_lanes(mut l, bv.reg, cols, opc)
+                    if !has_acc {
+                        acc = rr
+                        has_acc = true
+                    } else {
+                        let d = alloc_temp(mut l)
+                        cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(acc, SWIZ_XYZW), opnd_tmp_src(rr, SWIZ_XYZW)], NO_EX)
+                        acc = d
+                    }
+                }
+                acc
+            }
+            _ => fail l_diag(l, sp, "$name requires a numeric operand")
+        }
+        return .Some(val_new(r, TY_BOOL))
+    }
+
+    // Matrix transpose & mul
+    if name == "transpose" {
+        expect_argc(l, name, args, 1u64, sp)?
+        let v = lower_expr(mut l, args[0])?
+        let .Mat { scalar, rows, cols } = env_kind(l.env, v.ty) else {
+            fail l_diag(l, sp, "transpose requires a matrix")
+        }
+        let dst = alloc_temps(mut l, cols.to_u32())
+        for i in 0u8..rows {
+            let im = (1u32 << i.to_u32()).to_u8()
+            for j in 0u8..cols {
+                cb_emit(
+                    mut l.code,
+                    OP_MOV,
+                    0u32,
+                    [opnd_tmp_dst(dst + j.to_u32(), im), opnd_tmp_src(v.reg + i.to_u32(), swiz_splat(j))],
+                    NO_EX,
+                )
+            }
+        }
+        let rty = if cols == 1u8 { env_vec(mut l.env, scalar, rows) } else { env_mat(mut l.env, scalar, cols, rows) }
+        return .Some(val_new(dst, rty))
+    }
+    if name == "mul" {
+        expect_argc(l, name, args, 2u64, sp)?
+        let a = lower_expr(mut l, args[0])?
+        let b = lower_expr(mut l, args[1])?
+        return .Some(lower_mul(mut l, a, b, sp)?)
+    }
+
+    // Unary / binary / ternary math & geometry intrinsics
+    match name {
+        "abs" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let v = lower_expr(mut l, args[0])?
+            let (s, n) = expect_num_sv(l, v.ty, name, sp)?
+            let d = alloc_temp(mut l)
+            let m = mask_for(n)
+            match s {
+                .Float => cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_mod(v.reg, SWIZ_XYZW, .Abs)], NO_EX)
+                .Int => {
+                    let neg = alloc_temp(mut l)
+                    cb_emit(mut l.code, OP_INEG, 0u32, [opnd_tmp_dst(neg, m), opnd_tmp_src(v.reg, SWIZ_XYZW)], NO_EX)
+                    cb_emit(mut l.code, OP_IMAX, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_tmp_src(neg, SWIZ_XYZW)], NO_EX)
+                }
+                .Uint | .Bool => {
+                    let uty = env_vec(mut l.env, .Uint, n)
+                    return .Some(convert_val(mut l, v, uty, sp)?)
+                }
+            }
+            .Some(val_new(d, v.ty))
+        }
+        "saturate" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let v = lower_expr(mut l, args[0])?
+            let (fv, n) = as_float_sv(mut l, v, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, OP_FLAG_SAT, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, fv.ty))
+        }
+        "floor" | "ceil" | "round" | "trunc" | "frac" | "sqrt" | "rsqrt" | "rcp" | "exp2" | "log2"
+        | "ddx" | "ddy" | "ddx_coarse" | "ddy_coarse" | "ddx_fine" | "ddy_fine" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let is_deriv = name == "ddx" || name == "ddy"
+                || name == "ddx_coarse" || name == "ddy_coarse"
+                || name == "ddx_fine" || name == "ddy_fine"
+            if is_deriv && l.profile.stage != .Pixel {
+                fail l_diag(l, sp, "$name requires a pixel shader")
+            }
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let opc: u32 = match name {
+                "floor" => OP_ROUND_NI
+                "ceil" => OP_ROUND_PI
+                "round" => OP_ROUND_NE
+                "trunc" => OP_ROUND_Z
+                "frac" => OP_FRC
+                "sqrt" => OP_SQRT
+                "rsqrt" => OP_RSQ
+                "rcp" => OP_RCP
+                "exp2" => OP_EXP
+                "log2" => OP_LOG
+                "ddx" => OP_DDX
+                "ddy" => OP_DDY
+                "ddx_coarse" => OP_DERIV_RTX_COARSE
+                "ddy_coarse" => OP_DERIV_RTY_COARSE
+                "ddx_fine" => OP_DERIV_RTX_FINE
+                _ => OP_DERIV_RTY_FINE
+            }
+            let d = emit_fun(mut l, opc, fv.reg, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "exp" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let k = imm_f32(mut l, HLSL_LOG2_E)
+            let t = emit_fbin(mut l, OP_MUL, fv.reg, k, n)
+            let d = emit_fun(mut l, OP_EXP, t, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "log" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let t = emit_fun(mut l, OP_LOG, fv.reg, n)
+            let k = imm_f32(mut l, HLSL_LN_2)
+            let d = emit_fbin(mut l, OP_MUL, t, k, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "log10" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let t = emit_fun(mut l, OP_LOG, fv.reg, n)
+            let k = imm_f32(mut l, HLSL_LOG10_2)
+            let d = emit_fbin(mut l, OP_MUL, t, k, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "sin" | "cos" | "tan" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let m = mask_for(n)
+            if name == "sin" {
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_SINCOS, 0u32, [opnd_tmp_dst(d, m), opnd_null(), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+                .Some(val_new(d, fv.ty))
+            } else if name == "cos" {
+                let d = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_SINCOS, 0u32, [opnd_null(), opnd_tmp_dst(d, m), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+                .Some(val_new(d, fv.ty))
+            } else {
+                let s = alloc_temp(mut l)
+                let c = alloc_temp(mut l)
+                cb_emit(mut l.code, OP_SINCOS, 0u32, [opnd_tmp_dst(s, m), opnd_tmp_dst(c, m), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+                let d = emit_fbin(mut l, OP_DIV, s, c, n)
+                .Some(val_new(d, fv.ty))
+            }
+        }
+        "sinh" | "cosh" | "tanh" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let k = imm_f32(mut l, HLSL_LOG2_E)
+            let pk = emit_fbin(mut l, OP_MUL, fv.reg, k, n)
+            let ep = emit_fun(mut l, OP_EXP, pk, n)
+            let neg = emit_fneg(mut l, fv.reg, n)
+            let nk = emit_fbin(mut l, OP_MUL, neg, k, n)
+            let em = emit_fun(mut l, OP_EXP, nk, n)
+            let half = imm_f32(mut l, 0.5f32)
+            let sum = emit_fbin(mut l, OP_ADD, ep, em, n)
+            let diff = emit_fsub(mut l, ep, em, n)
+            let d = if name == "sinh" {
+                emit_fbin(mut l, OP_MUL, diff, half, n)
+            } else if name == "cosh" {
+                emit_fbin(mut l, OP_MUL, sum, half, n)
+            } else {
+                emit_fbin(mut l, OP_DIV, diff, sum, n)
+            }
+            .Some(val_new(d, fv.ty))
+        }
+        "asin" | "acos" | "atan" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let d = if name == "atan" {
+                emit_atan(mut l, fv.reg, n)
+            } else {
+                let x2 = emit_fbin(mut l, OP_MUL, fv.reg, fv.reg, n)
+                let one = imm_f32(mut l, 1.0f32)
+                let zero = imm_f32(mut l, 0.0f32)
+                let sub = emit_fsub(mut l, one, x2, n)
+                let omx2 = emit_fbin(mut l, OP_MAX, sub, zero, n)
+                let sq = emit_fun(mut l, OP_SQRT, omx2, n)
+                if name == "asin" {
+                    emit_atan2(mut l, fv.reg, sq, n)
+                } else {
+                    emit_atan2(mut l, sq, fv.reg, n)
+                }
+            }
+            .Some(val_new(d, fv.ty))
+        }
+        "atan2" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (y, x, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let d = emit_atan2(mut l, y.reg, x.reg, n)
+            .Some(val_new(d, y.ty))
+        }
+        "degrees" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let k = imm_f32(mut l, 180.0f32 / HLSL_PI)
+            let d = emit_fbin(mut l, OP_MUL, fv.reg, k, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "radians" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let k = imm_f32(mut l, HLSL_PI / 180.0f32)
+            let d = emit_fbin(mut l, OP_MUL, fv.reg, k, n)
+            .Some(val_new(d, fv.ty))
+        }
+        "sign" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let v = lower_expr(mut l, args[0])?
+            let (s, n) = expect_num_sv(l, v.ty, name, sp)?
+            let m = mask_for(n)
+            let pos = alloc_temp(mut l)
+            let neg = alloc_temp(mut l)
+            match s {
+                .Float => {
+                    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(pos, m), opnd_imm1(0u32), opnd_tmp_src(v.reg, SWIZ_XYZW)], NO_EX)
+                    cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(neg, m), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+                }
+                .Int => {
+                    cb_emit(mut l.code, OP_ILT, 0u32, [opnd_tmp_dst(pos, m), opnd_imm1(0u32), opnd_tmp_src(v.reg, SWIZ_XYZW)], NO_EX)
+                    cb_emit(mut l.code, OP_ILT, 0u32, [opnd_tmp_dst(neg, m), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+                }
+                .Uint | .Bool => {
+                    cb_emit(mut l.code, OP_INE, 0u32, [opnd_tmp_dst(pos, m), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(neg, m), opnd_imm1(0u32)], NO_EX)
+                }
+            }
+            let t = alloc_temp(mut l)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(t, m), opnd_tmp_src(pos, SWIZ_XYZW), opnd_imm1(1u32), opnd_imm1(0u32)], NO_EX)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(neg, SWIZ_XYZW), opnd_imm1(std.u32.MAX), opnd_tmp_src(t, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, env_vec(mut l.env, .Int, n)))
+        }
+        "isnan" | "isinf" | "isfinite" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (fv, n) = lower_float_sv(mut l, args[0], sp)?
+            let m = mask_for(n)
+            let d = alloc_temp(mut l)
+            if name == "isnan" {
+                cb_emit(mut l.code, OP_NE, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(fv.reg, SWIZ_XYZW), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+            } else if name == "isinf" {
+                cb_emit(mut l.code, OP_EQ, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_mod(fv.reg, SWIZ_XYZW, .Abs), opnd_imm1(F32_BITS_INF)], NO_EX)
+            } else {
+                cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_mod(fv.reg, SWIZ_XYZW, .Abs), opnd_imm1(F32_BITS_INF)], NO_EX)
+            }
+            .Some(val_new(d, env_vec(mut l.env, .Bool, n)))
+        }
+        "f32tof16" | "f16tof32" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let v = lower_expr(mut l, args[0])?
+            let (_, n) = expect_num_sv(l, v.ty, name, sp)?
+            let d = alloc_temp(mut l)
+            if name == "f32tof16" {
+                let fty = env_vec(mut l.env, .Float, n)
+                let fv = convert_val(mut l, v, fty, sp)?
+                cb_emit(mut l.code, OP_F32TOF16, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(fv.reg, SWIZ_XYZW)], NO_EX)
+                .Some(val_new(d, env_vec(mut l.env, .Uint, n)))
+            } else {
+                let uty = env_vec(mut l.env, .Uint, n)
+                let uv = convert_val(mut l, v, uty, sp)?
+                cb_emit(mut l.code, OP_F16TOF32, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(uv.reg, SWIZ_XYZW)], NO_EX)
+                .Some(val_new(d, env_vec(mut l.env, .Float, n)))
+            }
+        }
+        "countbits" | "reversebits" | "firstbitlow" | "firstbithigh" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let v = lower_expr(mut l, args[0])?
+            let (s, n) = expect_num_sv(l, v.ty, name, sp)?
+            let opc: u32 = match name {
+                "countbits" => OP_COUNTBITS
+                "reversebits" => OP_BFREV
+                "firstbitlow" => OP_FIRSTBIT_LO
+                _ => if s == .Int { OP_FIRSTBIT_SHI } else { OP_FIRSTBIT_HI }
+            }
+            let target_s: Scalar = if name == "firstbithigh" && s == .Int { .Int } else { .Uint }
+            let ity = env_vec(mut l.env, target_s, n)
+            let iv = convert_val(mut l, v, ity, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(iv.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, env_vec(mut l.env, .Uint, n)))
+        }
+        "min" | "max" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (a, b, s, n) = binary_num_sv(mut l, args[0], args[1], sp)?
+            let is_min = name == "min"
+            let opc: u32 = if is_min {
+                match s { .Float => OP_MIN, .Int => OP_IMIN, _ => OP_UMIN }
+            } else {
+                match s { .Float => OP_MAX, .Int => OP_IMAX, _ => OP_UMAX }
+            }
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(a.reg, SWIZ_XYZW), opnd_tmp_src(b.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, a.ty))
+        }
+        "clamp" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (x, lo, hi, s, n) = ternary_num_sv(mut l, args[0], args[1], args[2], sp)?
+            let (min_op, max_op): (u32, u32) = match s {
+                .Float => (OP_MIN, OP_MAX)
+                .Int => (OP_IMIN, OP_IMAX)
+                _ => (OP_UMIN, OP_UMAX)
+            }
+            let t = alloc_temp(mut l)
+            let d = alloc_temp(mut l)
+            let m = mask_for(n)
+            cb_emit(mut l.code, max_op, 0u32, [opnd_tmp_dst(t, m), opnd_tmp_src(x.reg, SWIZ_XYZW), opnd_tmp_src(lo.reg, SWIZ_XYZW)], NO_EX)
+            cb_emit(mut l.code, min_op, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(t, SWIZ_XYZW), opnd_tmp_src(hi.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, x.ty))
+        }
+        "lerp" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (a, b, t, n) = ternary_float_sv(mut l, args[0], args[1], args[2], sp)?
+            let diff = emit_fsub(mut l, b.reg, a.reg, n)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(t.reg, SWIZ_XYZW), opnd_tmp_src(diff, SWIZ_XYZW), opnd_tmp_src(a.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, a.ty))
+        }
+        "mad" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (a, b, c, s, n) = ternary_num_sv(mut l, args[0], args[1], args[2], sp)?
+            let opc: u32 = match s { .Float => OP_MAD, .Int => OP_IMAD, _ => OP_UMAD }
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, opc, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(a.reg, SWIZ_XYZW), opnd_tmp_src(b.reg, SWIZ_XYZW), opnd_tmp_src(c.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, a.ty))
+        }
+        "pow" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (x, y, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let lg = emit_fun(mut l, OP_LOG, x.reg, n)
+            let p = emit_fbin(mut l, OP_MUL, lg, y.reg, n)
+            let d = emit_fun(mut l, OP_EXP, p, n)
+            .Some(val_new(d, x.ty))
+        }
+        "ldexp" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (x, e, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let p = emit_fun(mut l, OP_EXP, e.reg, n)
+            let d = emit_fbin(mut l, OP_MUL, x.reg, p, n)
+            .Some(val_new(d, x.ty))
+        }
+        "fmod" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (x, y, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let div = emit_fbin(mut l, OP_DIV, x.reg, y.reg, n)
+            let q = emit_fun(mut l, OP_ROUND_Z, div, n)
+            let qy = emit_fbin(mut l, OP_MUL, q, y.reg, n)
+            let d = emit_fsub(mut l, x.reg, qy, n)
+            .Some(val_new(d, x.ty))
+        }
+        "step" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (y, x, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let m = mask_for(n)
+            let cmp = alloc_temp(mut l)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_GE, 0u32, [opnd_tmp_dst(cmp, m), opnd_tmp_src(x.reg, SWIZ_XYZW), opnd_tmp_src(y.reg, SWIZ_XYZW)], NO_EX)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(cmp, SWIZ_XYZW), opnd_imm1(F32_BITS_ONE), opnd_imm1(0u32)], NO_EX)
+            .Some(val_new(d, x.ty))
+        }
+        "smoothstep" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (lo, hi, x, n) = ternary_float_sv(mut l, args[0], args[1], args[2], sp)?
+            let num = emit_fsub(mut l, x.reg, lo.reg, n)
+            let den = emit_fsub(mut l, hi.reg, lo.reg, n)
+            let t = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_DIV, OP_FLAG_SAT, [opnd_tmp_dst(t, mask_for(n)), opnd_tmp_src(num, SWIZ_XYZW), opnd_tmp_src(den, SWIZ_XYZW)], NO_EX)
+            let t2 = emit_fbin(mut l, OP_MUL, t, t, n)
+            let two = imm_f32(mut l, 2.0f32)
+            let three = imm_f32(mut l, 3.0f32)
+            let two_t = emit_fbin(mut l, OP_MUL, two, t, n)
+            let three_m = emit_fsub(mut l, three, two_t, n)
+            let d = emit_fbin(mut l, OP_MUL, t2, three_m, n)
+            .Some(val_new(d, x.ty))
+        }
+        "dot" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (a, b, s, n) = binary_num_sv(mut l, args[0], args[1], sp)?
+            let d = emit_dot(mut l, a.reg, b.reg, s, n)
+            .Some(val_new(d, scalar_type_id(s)))
+        }
+        "length" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (v, n) = lower_float_sv(mut l, args[0], sp)?
+            let dd = emit_dot(mut l, v.reg, v.reg, .Float, n)
+            let d = emit_fun(mut l, OP_SQRT, dd, 1u8)
+            .Some(val_new(d, TY_FLOAT))
+        }
+        "distance" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (a, b, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let diff = emit_fsub(mut l, a.reg, b.reg, n)
+            let dd = emit_dot(mut l, diff, diff, .Float, n)
+            let d = emit_fun(mut l, OP_SQRT, dd, 1u8)
+            .Some(val_new(d, TY_FLOAT))
+        }
+        "normalize" => {
+            expect_argc(l, name, args, 1u64, sp)?
+            let (v, n) = lower_float_sv(mut l, args[0], sp)?
+            let dd = emit_dot(mut l, v.reg, v.reg, .Float, n)
+            let inv = emit_fun(mut l, OP_RSQ, dd, 1u8)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(v.reg, SWIZ_XYZW), opnd_tmp_src(inv, SWIZ_XXXX)], NO_EX)
+            .Some(val_new(d, v.ty))
+        }
+        "cross" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let f3 = env_vec(mut l.env, .Float, 3u8)
+            let a = lower_as(mut l, args[0], f3, sp)?
+            let b = lower_as(mut l, args[1], f3, sp)?
+            let t = alloc_temp(mut l)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(t, 7u8), opnd_tmp_src(a.reg, [1u8, 2u8, 0u8, 0u8]), opnd_tmp_src(b.reg, [2u8, 0u8, 1u8, 0u8])], NO_EX)
+            cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(d, 7u8), opnd_tmp_mod(a.reg, [2u8, 0u8, 1u8, 0u8], .Neg), opnd_tmp_src(b.reg, [1u8, 2u8, 0u8, 0u8]), opnd_tmp_src(t, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, f3))
+        }
+        "reflect" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let (i, nrm, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let dd = emit_dot(mut l, nrm.reg, i.reg, .Float, n)
+            let m2 = imm_f32(mut l, -2.0f32)
+            let k = emit_fbin(mut l, OP_MUL, m2, dd, 1u8)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(nrm.reg, SWIZ_XYZW), opnd_tmp_src(k, SWIZ_XXXX), opnd_tmp_src(i.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, i.ty))
+        }
+        "refract" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (i, nrm, n) = binary_float_sv(mut l, args[0], args[1], sp)?
+            let eta = lower_as(mut l, args[2], TY_FLOAT, sp)?
+            let ndoti = emit_dot(mut l, nrm.reg, i.reg, .Float, n)
+            let eta2 = emit_fbin(mut l, OP_MUL, eta.reg, eta.reg, 1u8)
+            let one = imm_f32(mut l, 1.0f32)
+            let zero = imm_f32(mut l, 0.0f32)
+            let nd2 = emit_fbin(mut l, OP_MUL, ndoti, ndoti, 1u8)
+            let om = emit_fsub(mut l, one, nd2, 1u8)
+            let e2om = emit_fbin(mut l, OP_MUL, eta2, om, 1u8)
+            let k = emit_fsub(mut l, one, e2om, 1u8)
+            let kpos = emit_fbin(mut l, OP_MAX, k, zero, 1u8)
+            let sq = emit_fun(mut l, OP_SQRT, kpos, 1u8)
+            let en = emit_fbin(mut l, OP_MUL, eta.reg, ndoti, 1u8)
+            let c = emit_fbin(mut l, OP_ADD, en, sq, 1u8)
+            let m = mask_for(n)
+            let t = alloc_temp(mut l)
+            let r = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(t, m), opnd_tmp_src(eta.reg, SWIZ_XXXX), opnd_tmp_src(i.reg, SWIZ_XYZW)], NO_EX)
+            cb_emit(mut l.code, OP_MAD, 0u32, [opnd_tmp_dst(r, m), opnd_tmp_mod(c, SWIZ_XXXX, .Neg), opnd_tmp_src(nrm.reg, SWIZ_XYZW), opnd_tmp_src(t, SWIZ_XYZW)], NO_EX)
+            let neg = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(neg, 1u8), opnd_tmp_src(k, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, m), opnd_tmp_src(neg, SWIZ_XXXX), opnd_imm1(0u32), opnd_tmp_src(r, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, i.ty))
+        }
+        "faceforward" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let (nrm, i, ng, n) = ternary_float_sv(mut l, args[0], args[1], args[2], sp)?
+            let dd = emit_dot(mut l, i.reg, ng.reg, .Float, n)
+            let cmp = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(cmp, 1u8), opnd_tmp_src(dd, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(d, mask_for(n)), opnd_tmp_src(cmp, SWIZ_XXXX), opnd_tmp_src(nrm.reg, SWIZ_XYZW), opnd_tmp_mod(nrm.reg, SWIZ_XYZW, .Neg)], NO_EX)
+            .Some(val_new(d, nrm.ty))
+        }
+        "dst" => {
+            expect_argc(l, name, args, 2u64, sp)?
+            let f4 = env_vec(mut l.env, .Float, 4u8)
+            let a = lower_as(mut l, args[0], f4, sp)?
+            let b = lower_as(mut l, args[1], f4, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 1u8), opnd_imm1(F32_BITS_ONE)], NO_EX)
+            cb_emit(mut l.code, OP_MUL, 0u32, [opnd_tmp_dst(d, 2u8), opnd_tmp_src(a.reg, SWIZ_XYZW), opnd_tmp_src(b.reg, SWIZ_XYZW)], NO_EX)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 4u8), opnd_tmp_src(a.reg, SWIZ_XYZW)], NO_EX)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 8u8), opnd_tmp_src(b.reg, SWIZ_XYZW)], NO_EX)
+            .Some(val_new(d, f4))
+        }
+        "lit" => {
+            expect_argc(l, name, args, 3u64, sp)?
+            let nl = lower_as(mut l, args[0], TY_FLOAT, sp)?
+            let nh = lower_as(mut l, args[1], TY_FLOAT, sp)?
+            let mexp = lower_as(mut l, args[2], TY_FLOAT, sp)?
+            let zero = imm_f32(mut l, 0.0f32)
+            let diff = emit_fbin(mut l, OP_MAX, nl.reg, zero, 1u8)
+            let nhp = emit_fbin(mut l, OP_MAX, nh.reg, zero, 1u8)
+            let lg = emit_fun(mut l, OP_LOG, nhp, 1u8)
+            let lge = emit_fbin(mut l, OP_MUL, lg, mexp.reg, 1u8)
+            let p = emit_fun(mut l, OP_EXP, lge, 1u8)
+            let nl_pos = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_LT, 0u32, [opnd_tmp_dst(nl_pos, 1u8), opnd_imm1(0u32), opnd_tmp_src(nl.reg, SWIZ_XYZW)], NO_EX)
+            let spec = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(spec, 1u8), opnd_tmp_src(nl_pos, SWIZ_XYZW), opnd_tmp_src(p, SWIZ_XYZW), opnd_imm1(0u32)], NO_EX)
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 9u8), opnd_imm1(F32_BITS_ONE)], NO_EX)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 2u8), opnd_tmp_src(diff, SWIZ_XXXX)], NO_EX)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 4u8), opnd_tmp_src(spec, SWIZ_XXXX)], NO_EX)
+            .Some(val_new(d, env_vec(mut l.env, .Float, 4u8)))
+        }
+        _ => .None
+    }
+}
+
+priv fn lower_interlocked_intrinsic(
+    mut l: Lowerer,
+    name: str,
+    args: [u32],
+    sp: Span,
+) fails { HlslError } {
+    let (min_a, max_a): (u64, u64) = match name {
+        "InterlockedExchange" | "InterlockedCompareStore" => (3u64, 3u64)
+        "InterlockedCompareExchange" => (4u64, 4u64)
+        _ => (2u64, 3u64)
+    }
+    if args.len() < min_a || args.len() > max_a {
+        fail l_diag(l, sp, "$name expects $min_a..=$max_a argument(s)")
+    }
+    let place = lower_place(mut l, args[0])?
+    let (handle, coord_r, s): (Opnd, u32, Scalar) = match place {
+        .Shared { tgsm, byte_off_const, byte_off_reg, ty, swiz } => {
+            let lane: u32 = match swiz {
+                .None => 0u32
+                .Some(sw) => {
+                    if sw.len != 1u8 { fail l_diag(l, sp, "$name requires a scalar target") }
+                    sw.lanes[0].to_u32()
+                }
+            }
+            let sc: Scalar = match env_kind(l.env, ty) {
+                .Scalar(.Int) => .Int
+                .Scalar(.Uint) => .Uint
+                _ => fail l_diag(l, sp, "$name requires a scalar int/uint target")
+            }
+            let off_r = shared_byte_addr(mut l, byte_off_const + lane * 4u32, byte_off_reg)
+            (opnd_reg_none(REG_TGSM, tgsm), off_r, sc)
+        }
+        .Buf { res_idx, elem_reg, byte_off, ty, swiz } => {
+            let ri = res_idx.to_u64()
+            if !res_is_uav(l.resources[ri].kind) {
+                fail l_diag(l, sp, "$name requires a writable UAV target")
+            }
+            let lane: u32 = match swiz {
+                .None => 0u32
+                .Some(sw) => {
+                    if sw.len != 1u8 { fail l_diag(l, sp, "$name requires a scalar target") }
+                    sw.lanes[0].to_u32()
+                }
+            }
+            let sc: Scalar = match env_kind(l.env, ty) {
+                .Scalar(.Int) => .Int
+                .Scalar(.Uint) => .Uint
+                _ => fail l_diag(l, sp, "$name requires a scalar int/uint target")
+            }
+            l.resources[ri].used = true
+            let slot = l.resources[ri].slot
+            let cr = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(cr, 1u8), opnd_tmp_src(elem_reg, SWIZ_XXXX)], NO_EX)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(cr, 2u8), opnd_imm1(byte_off + lane * 4u32)], NO_EX)
+            (opnd_reg_none(REG_UAV, slot), cr, sc)
+        }
+        .Typed { .. } => fail l_unsup(l, sp, "typed/texture $name")
+        _ => fail l_diag(l, sp, "$name requires a groupshared or RWStructuredBuffer target")
+    }
+    emit_interlocked(mut l, name, handle, coord_r, s, args[1..args.len()], sp)?
+}

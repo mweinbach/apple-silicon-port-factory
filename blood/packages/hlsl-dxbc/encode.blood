@@ -1,0 +1,817 @@
+/// SM 4/5 DXBC binary encoding: `SHDR`/`SHEX` opcodes and instruction stream,
+/// `ISG1`/`OSG1`/`PSG1` signatures, `RD11` `RDEF` reflection chunk, and
+/// retail-signed DXBC container construction via `dxbc_core.ContainerBuilder`.
+namespace hlsl_dxbc
+
+// ---------------------------------------------------------------------------
+// SM 4/5 Operand register kinds (`D3D12TokenizedProgramFormat.hpp`)
+// ---------------------------------------------------------------------------
+
+priv const REG_TEMP: u32 = 0u32
+priv const REG_INPUT: u32 = 1u32
+priv const REG_OUTPUT: u32 = 2u32
+priv const REG_INDEXABLE_TEMP: u32 = 3u32
+priv const REG_IMM32: u32 = 4u32
+priv const REG_IMM64: u32 = 5u32
+priv const REG_SAMPLER: u32 = 6u32
+priv const REG_RESOURCE: u32 = 7u32
+priv const REG_CB: u32 = 8u32
+priv const REG_ICB: u32 = 9u32
+priv const REG_PRIM_ID: u32 = 11u32
+priv const REG_DEPTH: u32 = 12u32
+priv const REG_NULL: u32 = 13u32
+priv const REG_OUT_CP_ID: u32 = 22u32
+priv const REG_VICP: u32 = 25u32
+priv const REG_VOCP: u32 = 26u32
+priv const REG_VPC: u32 = 27u32
+priv const REG_VDOMAIN: u32 = 28u32
+priv const REG_UAV: u32 = 30u32
+priv const REG_TGSM: u32 = 31u32
+priv const REG_DISPATCH_ID: u32 = 32u32
+priv const REG_GROUP_ID: u32 = 33u32
+priv const REG_THREAD_ID: u32 = 34u32
+priv const REG_FLAT_ID: u32 = 36u32
+priv const REG_GS_INST_ID: u32 = 37u32
+
+// ---------------------------------------------------------------------------
+// SM 4/5 Opcodes and flags
+// ---------------------------------------------------------------------------
+
+priv const OP_ADD: u32 = 0u32
+priv const OP_AND: u32 = 1u32
+priv const OP_BREAK: u32 = 2u32
+priv const OP_BREAKC: u32 = 3u32
+priv const OP_CASE: u32 = 6u32
+priv const OP_CONTINUE: u32 = 7u32
+priv const OP_CUT: u32 = 9u32
+priv const OP_DEFAULT: u32 = 10u32
+priv const OP_DDX: u32 = 11u32
+priv const OP_DDY: u32 = 12u32
+priv const OP_DISCARD: u32 = 13u32
+priv const OP_DIV: u32 = 14u32
+priv const OP_DP2: u32 = 15u32
+priv const OP_DP3: u32 = 16u32
+priv const OP_DP4: u32 = 17u32
+priv const OP_ELSE: u32 = 18u32
+priv const OP_EMIT: u32 = 19u32
+priv const OP_ENDIF: u32 = 21u32
+priv const OP_ENDLOOP: u32 = 22u32
+priv const OP_ENDSWITCH: u32 = 23u32
+priv const OP_EQ: u32 = 24u32
+priv const OP_EXP: u32 = 25u32
+priv const OP_FRC: u32 = 26u32
+priv const OP_FTOI: u32 = 27u32
+priv const OP_FTOU: u32 = 28u32
+priv const OP_GE: u32 = 29u32
+priv const OP_IADD: u32 = 30u32
+priv const OP_IF: u32 = 31u32
+priv const OP_IEQ: u32 = 32u32
+priv const OP_IGE: u32 = 33u32
+priv const OP_ILT: u32 = 34u32
+priv const OP_IMAD: u32 = 35u32
+priv const OP_IMAX: u32 = 36u32
+priv const OP_IMIN: u32 = 37u32
+priv const OP_IMUL: u32 = 38u32
+priv const OP_INE: u32 = 39u32
+priv const OP_INEG: u32 = 40u32
+priv const OP_ISHL: u32 = 41u32
+priv const OP_ISHR: u32 = 42u32
+priv const OP_ITOF: u32 = 43u32
+priv const OP_LD: u32 = 45u32
+priv const OP_LOG: u32 = 47u32
+priv const OP_LOOP: u32 = 48u32
+priv const OP_LT: u32 = 49u32
+priv const OP_MAD: u32 = 50u32
+priv const OP_MIN: u32 = 51u32
+priv const OP_MAX: u32 = 52u32
+priv const OP_CUSTOMDATA: u32 = 53u32
+priv const OP_MOV: u32 = 54u32
+priv const OP_MOVC: u32 = 55u32
+priv const OP_MUL: u32 = 56u32
+priv const OP_NE: u32 = 57u32
+priv const OP_NOT: u32 = 59u32
+priv const OP_OR: u32 = 60u32
+priv const OP_RESINFO: u32 = 61u32
+priv const OP_RET: u32 = 62u32
+priv const OP_ROUND_NE: u32 = 64u32
+priv const OP_ROUND_NI: u32 = 65u32
+priv const OP_ROUND_PI: u32 = 66u32
+priv const OP_ROUND_Z: u32 = 67u32
+priv const OP_RSQ: u32 = 68u32
+priv const OP_SAMPLE: u32 = 69u32
+priv const OP_SAMPLE_C: u32 = 70u32
+priv const OP_SAMPLE_C_LZ: u32 = 71u32
+priv const OP_SAMPLE_L: u32 = 72u32
+priv const OP_SAMPLE_D: u32 = 73u32
+priv const OP_SAMPLE_B: u32 = 74u32
+priv const OP_SQRT: u32 = 75u32
+priv const OP_SWITCH: u32 = 76u32
+priv const OP_SINCOS: u32 = 77u32
+priv const OP_UDIV: u32 = 78u32
+priv const OP_ULT: u32 = 79u32
+priv const OP_UGE: u32 = 80u32
+priv const OP_UMUL: u32 = 81u32
+priv const OP_UMAD: u32 = 82u32
+priv const OP_UMAX: u32 = 83u32
+priv const OP_UMIN: u32 = 84u32
+priv const OP_USHR: u32 = 85u32
+priv const OP_UTOF: u32 = 86u32
+priv const OP_XOR: u32 = 87u32
+priv const OP_DCL_RESOURCE: u32 = 88u32
+priv const OP_DCL_CB: u32 = 89u32
+priv const OP_DCL_SAMPLER: u32 = 90u32
+priv const OP_DCL_GS_OUTPUT_TOPO: u32 = 92u32
+priv const OP_DCL_GS_INPUT_PRIM: u32 = 93u32
+priv const OP_DCL_MAX_OUT: u32 = 94u32
+priv const OP_DCL_INPUT: u32 = 95u32
+priv const OP_DCL_INPUT_SGV: u32 = 96u32
+priv const OP_DCL_INPUT_SIV: u32 = 97u32
+priv const OP_DCL_INPUT_PS: u32 = 98u32
+priv const OP_DCL_INPUT_PS_SGV: u32 = 99u32
+priv const OP_DCL_INPUT_PS_SIV: u32 = 100u32
+priv const OP_DCL_OUTPUT: u32 = 101u32
+priv const OP_DCL_OUTPUT_SIV: u32 = 103u32
+priv const OP_DCL_TEMPS: u32 = 104u32
+priv const OP_DCL_INDEXABLE_TEMP: u32 = 105u32
+priv const OP_DCL_GLOBAL_FLAGS: u32 = 106u32
+priv const OP_GATHER4: u32 = 109u32
+priv const OP_HS_DECLS: u32 = 113u32
+priv const OP_HS_CP_PHASE: u32 = 114u32
+priv const OP_HS_FORK_PHASE: u32 = 115u32
+priv const OP_BUFINFO: u32 = 121u32
+priv const OP_DERIV_RTX_COARSE: u32 = 122u32
+priv const OP_DERIV_RTX_FINE: u32 = 123u32
+priv const OP_DERIV_RTY_COARSE: u32 = 124u32
+priv const OP_DERIV_RTY_FINE: u32 = 125u32
+priv const OP_GATHER4_C: u32 = 126u32
+priv const OP_GATHER4_PO: u32 = 127u32
+priv const OP_GATHER4_PO_C: u32 = 128u32
+priv const OP_RCP: u32 = 129u32
+priv const OP_F32TOF16: u32 = 130u32
+priv const OP_F16TOF32: u32 = 131u32
+priv const OP_COUNTBITS: u32 = 134u32
+priv const OP_FIRSTBIT_HI: u32 = 135u32
+priv const OP_FIRSTBIT_LO: u32 = 136u32
+priv const OP_FIRSTBIT_SHI: u32 = 137u32
+priv const OP_BFREV: u32 = 141u32
+priv const OP_DCL_IN_CP_COUNT: u32 = 147u32
+priv const OP_DCL_OUT_CP_COUNT: u32 = 148u32
+priv const OP_DCL_TESS_DOMAIN: u32 = 149u32
+priv const OP_DCL_TESS_PARTITIONING: u32 = 150u32
+priv const OP_DCL_TESS_OUT_PRIM: u32 = 151u32
+priv const OP_DCL_HS_MAX_TESSFACTOR: u32 = 152u32
+priv const OP_DCL_THREAD_GROUP: u32 = 155u32
+priv const OP_DCL_UAV_TYPED: u32 = 156u32
+priv const OP_DCL_UAV_RAW: u32 = 157u32
+priv const OP_DCL_UAV_STRUCTURED: u32 = 158u32
+priv const OP_DCL_TGSM_RAW: u32 = 159u32
+priv const OP_DCL_TGSM_STRUCTURED: u32 = 160u32
+priv const OP_DCL_RESOURCE_RAW: u32 = 161u32
+priv const OP_DCL_RESOURCE_STRUCTURED: u32 = 162u32
+priv const OP_LD_UAV_TYPED: u32 = 163u32
+priv const OP_STORE_UAV_TYPED: u32 = 164u32
+priv const OP_LD_RAW: u32 = 165u32
+priv const OP_STORE_RAW: u32 = 166u32
+priv const OP_LD_STRUCTURED: u32 = 167u32
+priv const OP_STORE_STRUCTURED: u32 = 168u32
+priv const OP_ATOMIC_AND: u32 = 169u32
+priv const OP_ATOMIC_OR: u32 = 170u32
+priv const OP_ATOMIC_XOR: u32 = 171u32
+priv const OP_ATOMIC_CMP_STORE: u32 = 172u32
+priv const OP_ATOMIC_IADD: u32 = 173u32
+priv const OP_ATOMIC_IMAX: u32 = 174u32
+priv const OP_ATOMIC_IMIN: u32 = 175u32
+priv const OP_ATOMIC_UMAX: u32 = 176u32
+priv const OP_ATOMIC_UMIN: u32 = 177u32
+priv const OP_IMM_ATOMIC_ALLOC: u32 = 178u32
+priv const OP_IMM_ATOMIC_CONSUME: u32 = 179u32
+priv const OP_IMM_ATOMIC_IADD: u32 = 180u32
+priv const OP_IMM_ATOMIC_AND: u32 = 181u32
+priv const OP_IMM_ATOMIC_OR: u32 = 182u32
+priv const OP_IMM_ATOMIC_XOR: u32 = 183u32
+priv const OP_IMM_ATOMIC_EXCH: u32 = 184u32
+priv const OP_IMM_ATOMIC_CMP_EXCH: u32 = 185u32
+priv const OP_IMM_ATOMIC_IMAX: u32 = 186u32
+priv const OP_IMM_ATOMIC_IMIN: u32 = 187u32
+priv const OP_IMM_ATOMIC_UMAX: u32 = 188u32
+priv const OP_IMM_ATOMIC_UMIN: u32 = 189u32
+priv const OP_SYNC: u32 = 190u32
+priv const OP_DCL_GS_INSTANCES: u32 = 206u32
+
+priv const OP_FLAG_SAT: u32 = 1u32 << 13
+priv const OP_FLAG_TEST_NZ: u32 = 1u32 << 18
+priv const OP_FLAG_OPC_COUNTER: u32 = 0x0080_0000u32
+
+priv const SWIZ_XYZW: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+priv const SWIZ_XXXX: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+
+priv fn swiz_splat(lane: u8) -> [u8; 4] {
+    [lane, lane, lane, lane]
+}
+
+@derive(Copy, Eq)
+priv enum OpMod {
+    None
+    Neg
+    Abs
+}
+
+priv fn op_token_base(kind: u32, sel: u32, dims: u32, repr0: u32, repr1: u32, ext: bool) -> u32 {
+    let eb: u32 = if ext { 1u32 } else { 0u32 }
+    sel | (kind << 12) | (dims << 20) | (repr0 << 22) | (repr1 << 25) | (eb << 31)
+}
+
+priv fn swiz_bits(s: [u8; 4]) -> u32 {
+    2u32
+        | (1u32 << 2)
+        | (s[0].to_u32() << 4)
+        | (s[1].to_u32() << 6)
+        | (s[2].to_u32() << 8)
+        | (s[3].to_u32() << 10)
+}
+
+priv fn mask_bits(m: u8) -> u32 {
+    2u32 | ((m & 15u8).to_u32() << 4)
+}
+
+priv fn select1_bits(lane: u8) -> u32 {
+    2u32 | (2u32 << 2) | ((lane & 3u8).to_u32() << 4)
+}
+
+/// Inline encoded SM 4/5 operand (at most 6 `u32` words).
+@derive(Copy)
+priv struct Opnd {
+    len: u8
+    words: [u32; 6]
+}
+
+priv fn opnd_push(mut o: Opnd, w: u32) {
+    o.words[o.len.to_u64()] = w
+    o.len += 1u8
+}
+
+priv fn opnd_1(w0: u32) -> Opnd {
+    Opnd { len: 1u8, words: [w0, 0u32, 0u32, 0u32, 0u32, 0u32] }
+}
+
+priv fn opnd_2(w0: u32, w1: u32) -> Opnd {
+    Opnd { len: 2u8, words: [w0, w1, 0u32, 0u32, 0u32, 0u32] }
+}
+
+priv fn opnd_3(w0: u32, w1: u32, w2: u32) -> Opnd {
+    Opnd { len: 3u8, words: [w0, w1, w2, 0u32, 0u32, 0u32] }
+}
+
+priv fn opnd_push_mod(mut o: Opnd, m: OpMod) {
+    match m {
+        .None => {}
+        .Neg => opnd_push(mut o, 1u32 | (1u32 << 6))
+        .Abs => opnd_push(mut o, 1u32 | (2u32 << 6))
+    }
+}
+
+priv fn opnd_push_rel(mut o: Opnd, tr: u32, tl: u8) {
+    opnd_push(mut o, op_token_base(REG_TEMP, select1_bits(tl), 1u32, 0u32, 0u32, false))
+    opnd_push(mut o, tr)
+}
+
+priv fn opnd_null() -> Opnd {
+    opnd_1(op_token_base(REG_NULL, 0u32, 0u32, 0u32, 0u32, false))
+}
+
+priv fn opnd_depth_scalar() -> Opnd {
+    opnd_1(op_token_base(REG_DEPTH, 1u32, 0u32, 0u32, 0u32, false))
+}
+
+priv fn opnd_sys0_scalar(kind: u32) -> Opnd {
+    opnd_1(op_token_base(kind, 1u32, 0u32, 0u32, 0u32, false))
+}
+
+priv fn opnd_reg2_mask(kind: u32, idx0: u32, idx1: u32, mask: u8) -> Opnd {
+    opnd_3(op_token_base(kind, mask_bits(mask), 2u32, 0u32, 0u32, false), idx0, idx1)
+}
+
+priv fn opnd_reg2_swiz(kind: u32, idx0: u32, idx1: u32, swiz: [u8; 4]) -> Opnd {
+    opnd_3(op_token_base(kind, swiz_bits(swiz), 2u32, 0u32, 0u32, false), idx0, idx1)
+}
+
+priv fn opnd_xtemp_dst(slot: u32, base: u32, mask: u8, rel: Option<(u32, u8)>) -> Opnd {
+    let repr1: u32 = if rel.is_some() { 3u32 } else { 0u32 }
+    let o = opnd_3(op_token_base(REG_INDEXABLE_TEMP, mask_bits(mask), 2u32, 0u32, repr1, false), slot, base)
+    if rel is .Some((tr, tl)) {
+        opnd_push_rel(mut o, tr, tl)
+    }
+    o
+}
+
+priv fn opnd_xtemp_swiz(slot: u32, base: u32, swiz: [u8; 4], rel: Option<(u32, u8)>) -> Opnd {
+    let repr1: u32 = if rel.is_some() { 3u32 } else { 0u32 }
+    let o = opnd_3(op_token_base(REG_INDEXABLE_TEMP, swiz_bits(swiz), 2u32, 0u32, repr1, false), slot, base)
+    if rel is .Some((tr, tl)) {
+        opnd_push_rel(mut o, tr, tl)
+    }
+    o
+}
+
+priv fn opnd_sys0_mask(kind: u32, mask: u8) -> Opnd {
+    opnd_1(op_token_base(kind, mask_bits(mask), 0u32, 0u32, 0u32, false))
+}
+
+priv fn opnd_sys0_swiz(kind: u32, swiz: [u8; 4]) -> Opnd {
+    opnd_1(op_token_base(kind, swiz_bits(swiz), 0u32, 0u32, 0u32, false))
+}
+
+priv fn opnd_reg_none(kind: u32, idx: u32) -> Opnd {
+    opnd_2(op_token_base(kind, 0u32, 1u32, 0u32, 0u32, false), idx)
+}
+
+priv fn opnd_reg_mask(kind: u32, idx: u32, mask: u8) -> Opnd {
+    opnd_2(op_token_base(kind, mask_bits(mask), 1u32, 0u32, 0u32, false), idx)
+}
+
+priv fn opnd_reg_swiz(kind: u32, idx: u32, swiz: [u8; 4], m: OpMod) -> Opnd {
+    let o = opnd_1(op_token_base(kind, swiz_bits(swiz), 1u32, 0u32, 0u32, m != .None))
+    opnd_push_mod(mut o, m)
+    opnd_push(mut o, idx)
+    o
+}
+
+priv fn opnd_reg_sel1(kind: u32, idx: u32, lane: u8) -> Opnd {
+    opnd_2(op_token_base(kind, select1_bits(lane), 1u32, 0u32, 0u32, false), idx)
+}
+
+priv fn opnd_cb_decl(slot: u32, vectors: u32) -> Opnd {
+    opnd_3(op_token_base(REG_CB, 0u32, 2u32, 0u32, 0u32, false), slot, vectors)
+}
+
+priv fn opnd_cb_swiz(slot: u32, vec_idx: u32, swiz: [u8; 4], rel: Option<(u32, u8)>, m: OpMod) -> Opnd {
+    let repr1: u32 = if rel.is_some() { 3u32 } else { 0u32 }
+    let o = opnd_1(op_token_base(REG_CB, swiz_bits(swiz), 2u32, 0u32, repr1, m != .None))
+    opnd_push_mod(mut o, m)
+    opnd_push(mut o, slot)
+    opnd_push(mut o, vec_idx)
+    if rel is .Some((tr, tl)) {
+        opnd_push_rel(mut o, tr, tl)
+    }
+    o
+}
+
+priv fn opnd_icb_swiz(base: u32, swiz: [u8; 4], rel: Option<(u32, u8)>) -> Opnd {
+    let repr0: u32 = if rel.is_some() { 3u32 } else { 0u32 }
+    let o = opnd_2(op_token_base(REG_ICB, swiz_bits(swiz), 1u32, repr0, 0u32, false), base)
+    if rel is .Some((tr, tl)) {
+        opnd_push_rel(mut o, tr, tl)
+    }
+    o
+}
+
+priv fn opnd_imm1(v: u32) -> Opnd {
+    opnd_2(op_token_base(REG_IMM32, 1u32, 0u32, 0u32, 0u32, false), v)
+}
+
+priv fn opnd_tmp_dst(r: u32, mask: u8) -> Opnd {
+    opnd_reg_mask(REG_TEMP, r, mask)
+}
+
+priv fn opnd_tmp_src(r: u32, swiz: [u8; 4]) -> Opnd {
+    opnd_reg_swiz(REG_TEMP, r, swiz, .None)
+}
+
+priv fn opnd_tmp_mod(r: u32, swiz: [u8; 4], m: OpMod) -> Opnd {
+    opnd_reg_swiz(REG_TEMP, r, swiz, m)
+}
+
+priv fn opnd_tmp_sel1(r: u32, lane: u8) -> Opnd {
+    opnd_reg_sel1(REG_TEMP, r, lane)
+}
+
+priv struct CodeBuf {
+    words: Vec<u32>
+    last_opcode: u32
+}
+
+priv fn code_buf_new() -> CodeBuf {
+    CodeBuf { words: [], last_opcode: std.u32.MAX }
+}
+
+priv fn cb_emit(mut cb: CodeBuf, opcode: u32, flags: u32, ops: [Opnd], extra: [u32]) {
+    let total: u64 = 1u64 + extra.len()
+    for o in ops {
+        total += o.len.to_u64()
+    }
+    cb.last_opcode = opcode & 0x7FFu32
+    cb.words.push((opcode & 0x7FFu32) | (flags & 0x00FF_F800u32) | (total.to_u32() << 24))
+    for o in ops {
+        for i in 0u64..o.len.to_u64() {
+            cb.words.push(o.words[i])
+        }
+    }
+    for w in extra {
+        cb.words.push(w)
+    }
+}
+
+priv fn cb_emit_ext_offset(mut cb: CodeBuf, opcode: u32, flags: u32, off: [i32; 3], ops: [Opnd]) {
+    let total: u64 = 2u64
+    for o in ops {
+        total += o.len.to_u64()
+    }
+    cb.last_opcode = opcode & 0x7FFu32
+    cb.words.push((opcode & 0x7FFu32) | (flags & 0x00FF_F800u32) | (total.to_u32() << 24) | (1u32 << 31))
+    let ox = (off[0].cast_unsigned() & 0xFu32) << 9
+    let oy = (off[1].cast_unsigned() & 0xFu32) << 13
+    let oz = (off[2].cast_unsigned() & 0xFu32) << 17
+    cb.words.push(1u32 | ox | oy | oz)
+    for o in ops {
+        for i in 0u64..o.len.to_u64() {
+            cb.words.push(o.words[i])
+        }
+    }
+}
+
+priv fn cb_emit_icb(mut cb: CodeBuf, data: [[u32; 4]]) {
+    if data.is_empty() {
+        return
+    }
+    let total = 2u64 + data.len() * 4u64
+    // opcode 53 = customdata, class 3 = immediate constant buffer
+    cb.words.push(OP_CUSTOMDATA | (3u32 << 11))
+    cb.words.push(total.to_u32())
+    for v in data {
+        cb.words.push(v[0])
+        cb.words.push(v[1])
+        cb.words.push(v[2])
+        cb.words.push(v[3])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signatures (`ISG1`/`OSG1`/`PSG1`), `RDEF`, retail-signed DXBC container
+// ---------------------------------------------------------------------------
+
+priv struct SigRow {
+    semantic_name: str
+    semantic_index: u32
+    system_value: u32
+    component_type: u32
+    register: u32
+    mask: u8
+    rw_mask: u8
+}
+
+priv fn push_cstr_padded(mut buf: Vec<u8>, s: str) -> u32 {
+    let off = buf.len().to_u32()
+    let raw: [u8] = s
+    buf.push_bytes(raw)
+    buf.push(0u8)
+    while (buf.len() % 4u64) != 0u64 {
+        buf.push(0u8)
+    }
+    off
+}
+
+priv fn push_zeros(mut buf: Vec<u8>, count: u64) {
+    for _ in 0u64..count {
+        buf.push(0u8)
+    }
+}
+
+priv fn patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn build_sig1(rows: [SigRow]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push_u32_le(rows.len().to_u32())
+    buf.push_u32_le(8u32)
+    let str_base = 8u64 + rows.len() * 32u64
+    let strs: Vec<u8> = []
+    for r in rows {
+        let name_off = (str_base + strs.len()).to_u32()
+        let raw: [u8] = r.semantic_name
+        strs.push_bytes(raw)
+        strs.push(0u8)
+        while (strs.len() % 4u64) != 0u64 {
+            strs.push(0u8)
+        }
+        buf.push_u32_le(0u32) // stream
+        buf.push_u32_le(name_off)
+        buf.push_u32_le(r.semantic_index)
+        buf.push_u32_le(r.system_value)
+        buf.push_u32_le(r.component_type)
+        buf.push_u32_le(r.register)
+        buf.push(r.mask)
+        buf.push(r.rw_mask)
+        buf.push_u16_le(0u16)
+        buf.push_u32_le(0u32) // min_precision
+    }
+    buf.push_bytes(strs.view_of())
+    buf
+}
+
+priv struct CbVarMeta {
+    name: str
+    offset: u32
+    size: u32
+    ty: u32
+    row_major: bool
+    used: bool
+}
+
+priv struct CbMeta {
+    name: str
+    slot: u32
+    vectors: u32
+    vars: Vec<CbVarMeta>
+}
+
+priv struct ResMeta {
+    name: str
+    slot: u32
+    kind: ResKind
+    used_counter: bool
+    has_opc: bool
+    stride: u32
+}
+
+priv fn write_rdef_type(mut buf: Vec<u8>, ty: u32, row_major: bool, env: TypeEnv, sm5: bool) -> u32 {
+    let type_stride: u64 = if sm5 { 36u64 } else { 16u64 }
+    let (inner, elements): (u32, u16) = match env_kind(env, ty) {
+        .Array { elem, count } => (elem, (count & 0xFFFFu32).to_u16())
+        _ => (ty, 0u16)
+    }
+    let class: u16 = 0u16
+    let var_type: u16 = 0u16
+    let rows: u16 = 0u16
+    let cols: u16 = 0u16
+    let name_str: str = ""
+    let members: Vec<(u32, u32, u32)> = []
+    match env_kind(env, inner) {
+        .Scalar(s) => {
+            var_type = scalar_rdef_var_type(s)
+            rows = 1u16
+            cols = 1u16
+        }
+        .Vec { scalar, lanes } => {
+            class = 1u16
+            var_type = scalar_rdef_var_type(scalar)
+            rows = 1u16
+            cols = lanes.to_u16()
+        }
+        .Mat { scalar, rows: r, cols: c } => {
+            class = if row_major { 2u16 } else { 3u16 }
+            var_type = scalar_rdef_var_type(scalar)
+            rows = r.to_u16()
+            cols = c.to_u16()
+        }
+        .Struct(sid) => {
+            let st_name = env.structs[sid.to_u64()].name.clone()
+            let fcount = env.structs[sid.to_u64()].fields.len()
+            let off: u32 = 0u32
+            for fi in 0u64..fcount {
+                let fname = env.structs[sid.to_u64()].fields[fi].name.clone()
+                let fty = env.structs[sid.to_u64()].fields[fi].ty
+                let frm = env.structs[sid.to_u64()].fields[fi].row_major ?? row_major
+                off = align_cb(env, off, fty, frm)
+                let mt = write_rdef_type(mut buf, fty, frm, env, sm5)
+                let mn = push_cstr_padded(mut buf, fname)
+                members.push((mn, mt, off))
+                off += type_cb_size(env, fty, frm)
+            }
+            class = 5u16
+            rows = 1u16
+            let dwords = div_ceil_u32(off, 4u32)
+            cols = if dwords > std.u16.MAX.to_u32() { std.u16.MAX } else { dwords.to_u16() }
+            name_str = move st_name
+        }
+        _ => {}
+    }
+    let mem_off: u32 = if members.is_empty() {
+        0u32
+    } else {
+        let o = buf.len().to_u32()
+        for (mn, mt, mo) in members {
+            buf.push_u32_le(mn)
+            buf.push_u32_le(mt)
+            buf.push_u32_le(mo)
+        }
+        o
+    }
+    let name_off: u32 = if sm5 && !name_str.is_empty() {
+        push_cstr_padded(mut buf, name_str)
+    } else {
+        0u32
+    }
+    let off = buf.len().to_u32()
+    buf.push_u16_le(class)
+    buf.push_u16_le(var_type)
+    buf.push_u16_le(rows)
+    buf.push_u16_le(cols)
+    buf.push_u16_le(elements)
+    buf.push_u16_le(members.len().to_u16())
+    buf.push_u32_le(mem_off)
+    if type_stride == 36u64 {
+        push_zeros(mut buf, 16u64)
+        buf.push_u32_le(name_off)
+    }
+    off
+}
+
+priv fn write_rb_entry(
+    mut buf: Vec<u8>,
+    rb_off: u64,
+    rb_idx: u64,
+    name: str,
+    it: u32,
+    rt: u32,
+    dim: u32,
+    samples: u32,
+    bp: u32,
+    uflags: u32,
+) {
+    let noff = push_cstr_padded(mut buf, name)
+    let o = rb_off + rb_idx * 32u64
+    patch_u32_le(mut buf, o, noff)
+    patch_u32_le(mut buf, o + 4u64, it)
+    patch_u32_le(mut buf, o + 8u64, rt)
+    patch_u32_le(mut buf, o + 12u64, dim)
+    patch_u32_le(mut buf, o + 16u64, samples)
+    patch_u32_le(mut buf, o + 20u64, bp)
+    patch_u32_le(mut buf, o + 24u64, 1u32)
+    patch_u32_le(mut buf, o + 28u64, uflags)
+}
+
+priv fn comp_flags(comps: u8) -> u32 {
+    match comps {
+        2u8 => 0x4u32
+        3u8 => 0x8u32
+        4u8 => 0xCu32
+        _ => 0u32
+    }
+}
+
+priv fn build_rdef(
+    profile: Profile,
+    flags1: u32,
+    cbs: [CbMeta],
+    resources: [ResMeta],
+    env: TypeEnv,
+) -> Vec<u8> {
+    let sm5 = profile.major >= 5u8
+    let hdr_size: u64 = if sm5 { 60u64 } else { 28u64 }
+    let var_stride: u64 = if sm5 { 40u64 } else { 24u64 }
+    let type_stride: u64 = if sm5 { 36u64 } else { 16u64 }
+    let buf: Vec<u8> = []
+    push_zeros(mut buf, hdr_size)
+
+    let rb_count = cbs.len() + resources.len()
+    let rb_off: u64 = if rb_count == 0u64 { 0u64 } else { buf.len() }
+    push_zeros(mut buf, rb_count * 32u64)
+
+    let cb_off: u64 = if cbs.is_empty() { 0u64 } else { buf.len() }
+    push_zeros(mut buf, cbs.len() * 24u64)
+
+    let rb_idx: u64 = 0u64
+    for ci in 0u64..cbs.len() {
+        let cb = cbs[ci]
+        write_rb_entry(mut buf, rb_off, rb_idx, cb.name, 0u32, 0u32, 0u32, 0u32, cb.slot, 0u32)
+        rb_idx += 1u64
+        let vcount = cb.vars.len()
+        let var_off: u64 = if vcount == 0u64 { 0u64 } else { buf.len() }
+        push_zeros(mut buf, vcount * var_stride)
+        for vi in 0u64..vcount {
+            let v = cb.vars[vi]
+            let vn = push_cstr_padded(mut buf, v.name)
+            let vt = write_rdef_type(mut buf, v.ty, v.row_major, env, sm5)
+            let vo = var_off + vi * var_stride
+            patch_u32_le(mut buf, vo, vn)
+            patch_u32_le(mut buf, vo + 4u64, v.offset)
+            patch_u32_le(mut buf, vo + 8u64, v.size)
+            patch_u32_le(mut buf, vo + 12u64, if v.used { 2u32 } else { 0u32 })
+            patch_u32_le(mut buf, vo + 16u64, vt)
+            patch_u32_le(mut buf, vo + 20u64, 0u32)
+            if var_stride == 40u64 {
+                patch_u32_le(mut buf, vo + 24u64, std.u32.MAX)
+                patch_u32_le(mut buf, vo + 32u64, std.u32.MAX)
+            }
+        }
+        let cn = push_cstr_padded(mut buf, cb.name)
+        let co = cb_off + ci * 24u64
+        patch_u32_le(mut buf, co, cn)
+        patch_u32_le(mut buf, co + 4u64, vcount.to_u32())
+        patch_u32_le(mut buf, co + 8u64, var_off.to_u32())
+        patch_u32_le(mut buf, co + 12u64, cb.vectors * 16u32)
+        patch_u32_le(mut buf, co + 16u64, 0u32)
+        patch_u32_le(mut buf, co + 20u64, 0u32)
+    }
+
+    for r in resources {
+        let info: Option<(u32, u32, u32, u32, u32)> = match r.kind {
+            .Sampler => .Some((3u32, 0u32, 0u32, 0u32, 0u32))
+            .SamplerComparison => .Some((3u32, 0u32, 0u32, 0u32, 2u32))
+            .Stream { .. } | .InputPatch { .. } | .OutputPatch { .. } => .None
+            .Buffer { elem, comps } => .Some((2u32, scalar_rdef_return_type(elem), 1u32, std.u32.MAX, comp_flags(comps)))
+            .Texture2D { elem, comps } => .Some((2u32, scalar_rdef_return_type(elem), 4u32, std.u32.MAX, comp_flags(comps)))
+            .Texture2DArray { elem, comps } => .Some((2u32, scalar_rdef_return_type(elem), 5u32, std.u32.MAX, comp_flags(comps)))
+            .TextureCube { elem, comps } => .Some((2u32, scalar_rdef_return_type(elem), 9u32, std.u32.MAX, comp_flags(comps)))
+            .StructuredBuffer { .. } => .Some((5u32, 7u32, 1u32, r.stride, 0u32))
+            .ByteAddressBuffer => .Some((7u32, 7u32, 11u32, 0u32, 0u32))
+            .RwBuffer { elem, comps } => .Some((4u32, scalar_rdef_return_type(elem), 1u32, 0u32, comp_flags(comps)))
+            .RwTexture2D { elem, comps } => .Some((4u32, scalar_rdef_return_type(elem), 4u32, 0u32, comp_flags(comps)))
+            .RwTexture2DArray { elem, comps } => .Some((4u32, scalar_rdef_return_type(elem), 5u32, 0u32, comp_flags(comps)))
+            .RwStructuredBuffer { .. } => .Some((
+                if r.used_counter || r.has_opc { 11u32 } else { 6u32 },
+                7u32,
+                1u32,
+                r.stride,
+                0u32,
+            ))
+            .AppendStructuredBuffer { .. } => .Some((9u32, 7u32, 1u32, r.stride, 0u32))
+            .ConsumeStructuredBuffer { .. } => .Some((10u32, 7u32, 1u32, r.stride, 0u32))
+            .RwByteAddressBuffer => .Some((8u32, 7u32, 11u32, 0u32, 0u32))
+        }
+        if info is .Some((it, rt, dim, samples, uf)) {
+            write_rb_entry(mut buf, rb_off, rb_idx, r.name, it, rt, dim, samples, r.slot, uf)
+            rb_idx += 1u64
+        }
+    }
+
+    let creator = push_cstr_padded(mut buf, "ASPF Native HLSL Compiler")
+    let target_raw = (profile.stage.rdef_target_hi().to_u32() << 16)
+        | (profile.major.to_u32() << 8)
+        | profile.minor.to_u32()
+    patch_u32_le(mut buf, 0u64, cbs.len().to_u32())
+    patch_u32_le(mut buf, 4u64, cb_off.to_u32())
+    patch_u32_le(mut buf, 8u64, rb_idx.to_u32())
+    patch_u32_le(mut buf, 12u64, rb_off.to_u32())
+    patch_u32_le(mut buf, 16u64, target_raw)
+    patch_u32_le(mut buf, 20u64, flags1)
+    patch_u32_le(mut buf, 24u64, creator)
+    if sm5 {
+        buf[28u64] = 'R'
+        buf[29u64] = 'D'
+        buf[30u64] = '1'
+        buf[31u64] = '1'
+        patch_u32_le(mut buf, 32u64, 60u32)
+        patch_u32_le(mut buf, 36u64, 24u32)
+        patch_u32_le(mut buf, 40u64, 32u32)
+        patch_u32_le(mut buf, 44u64, var_stride.to_u32())
+        patch_u32_le(mut buf, 48u64, type_stride.to_u32())
+        patch_u32_le(mut buf, 52u64, 12u32)
+        patch_u32_le(mut buf, 56u64, 0u32)
+    }
+    buf
+}
+
+priv fn finalize_dxbc(
+    profile: Profile,
+    flags1: u32,
+    inputs: [SigRow],
+    outputs: [SigRow],
+    patch_constants: [SigRow],
+    rts0: Option<[u8]>,
+    cbs: [CbMeta],
+    resources: [ResMeta],
+    env: TypeEnv,
+    header_words: [u32],
+    body_words: [u32],
+) -> Vec<u8> fails { HlslError } {
+    let version = (profile.stage.program_type() << 16)
+        | (profile.major.to_u32() << 4)
+        | profile.minor.to_u32()
+    let total_words = 2u64 + header_words.len() + body_words.len()
+    let prog = std.bytes.Bytes.with_capacity(total_words * 4u64)
+    prog.push_u32_le(version)
+    prog.push_u32_le(total_words.to_u32())
+    for w in header_words {
+        prog.push_u32_le(w)
+    }
+    for w in body_words {
+        prog.push_u32_le(w)
+    }
+    let fourcc = if profile.major >= 5u8 { dxbc_core.FOURCC_SHEX } else { dxbc_core.FOURCC_SHDR }
+    let rdef = build_rdef(profile, flags1, cbs, resources, env)
+    let empty_sig: Vec<SigRow> = []
+    let isg1 = build_sig1(if profile.stage == .Compute { empty_sig.view_of() } else { inputs })
+    let osg1 = build_sig1(if profile.stage == .Compute { empty_sig.view_of() } else { outputs })
+    let builder = dxbc_core.ContainerBuilder.new()
+    try {
+        builder.push(dxbc_core.FOURCC_RDEF, rdef.view_of())?
+        builder.push(dxbc_core.FOURCC_ISG1, isg1.view_of())?
+        builder.push(dxbc_core.FOURCC_OSG1, osg1.view_of())?
+        if profile.stage == .Hull || profile.stage == .Domain {
+            let psg1 = build_sig1(patch_constants)
+            builder.push(dxbc_core.FOURCC_PSG1, psg1.view_of())?
+        }
+        if rts0 is .Some(rb) {
+            builder.push(dxbc_core.FOURCC_RTS0, rb)?
+        }
+        builder.push(fourcc, prog.view_of())?
+        builder.finish()?
+    } catch {
+        e => fail .Diagnostic { message: "error: failed to build signed DXBC container: ${e.message()}" }
+    }
+}

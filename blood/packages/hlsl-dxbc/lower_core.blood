@@ -1,0 +1,1001 @@
+/// Core state, symbol tables, module collection, and constant-expression
+/// evaluation for the AST-to-SM4/5 DXBC lowerer.
+namespace hlsl_dxbc
+
+priv const NO_OPS: [Opnd; 0] = []
+priv const NO_EX: [u32; 0] = []
+
+/// Compact inline swizzle (1..=4 lane indices).
+@derive(Copy, Eq)
+priv struct Swiz {
+    len: u8
+    lanes: [u8; 4]
+}
+
+priv fn swiz_to_arr(sw: Swiz) -> [u8; 4] {
+    sw.lanes
+}
+
+priv fn swiz_1(lane: u8) -> Swiz {
+    Swiz { len: 1u8, lanes: [lane, 0u8, 0u8, 0u8] }
+}
+
+priv fn swiz_compose(prev: Option<Swiz>, sw: Swiz) -> Swiz {
+    let .Some(p) = prev else { return sw }
+    let lanes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..sw.len.to_u64() {
+        lanes[i] = p.lanes[sw.lanes[i].to_u64()]
+    }
+    Swiz { len: sw.len, lanes }
+}
+
+@derive(Copy, Eq)
+priv struct Val {
+    reg: u32
+    ty: u32
+}
+
+priv fn val_new(reg: u32, ty: u32) -> Val {
+    Val { reg, ty }
+}
+
+priv fn val_void() -> Val {
+    Val { reg: 0u32, ty: TY_VOID }
+}
+
+@derive(Copy, Eq)
+priv enum Place {
+    Temp { reg: u32, ty: u32, swiz: Option<Swiz> }
+    IdxTemp { slot: u32, base: u32, rel: Option<u32>, ty: u32, swiz: Option<Swiz> }
+    Cb { cb_idx: u32, var_idx: u32, vec_base: u32, lane_off: u8, rel: Option<u32>, ty: u32, row_major: bool, swiz: Option<Swiz> }
+    Icb { base: u32, rel: Option<u32>, ty: u32, swiz: Option<Swiz> }
+    Buf { res_idx: u32, elem_reg: u32, byte_off: u32, ty: u32, swiz: Option<Swiz> }
+    Typed { res_idx: u32, coord_reg: u32, ty: u32, swiz: Option<Swiz> }
+    Shared { tgsm: u32, byte_off_const: u32, byte_off_reg: Option<u32>, ty: u32, swiz: Option<Swiz> }
+    Resource(u32)
+}
+
+priv fn place_ty(mut l: Lowerer, p: Place) -> u32 {
+    match p {
+        .Temp { ty, .. } => ty
+        .IdxTemp { ty, .. } => ty
+        .Cb { ty, .. } => ty
+        .Icb { ty, .. } => ty
+        .Buf { ty, .. } => ty
+        .Typed { ty, .. } => ty
+        .Shared { ty, .. } => ty
+        .Resource(i) => env_intern(mut l.env, .Resource(l.resources[i.to_u64()].kind))
+    }
+}
+
+priv struct CbInfo {
+    name: str
+    slot: u32
+    vectors: u32
+    dynamic: bool
+    used: bool
+    vars: Vec<CbVarMeta>
+}
+
+priv struct ResInfo {
+    name: str
+    slot: u32
+    kind: ResKind
+    stride: u32
+    used: bool
+    used_counter: bool
+    has_opc: bool
+}
+
+@derive(Copy)
+priv struct SharedInfo {
+    id: u32
+    bytes: u32
+    ty: u32
+}
+
+@derive(Copy, Eq)
+priv enum ConstVal {
+    Scalar { scalar: Scalar, bits: u32 }
+    Icb { base: u32, ty: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum Symbol {
+    Local { reg: u32, ty: u32 }
+    IdxLocal { slot: u32, ty: u32 }
+    Stream { elem: u32 }
+    CbVar { cb_idx: u32, var_idx: u32 }
+    Resource(u32)
+    Shared(u32)
+    Const(ConstVal)
+}
+
+@derive(Copy)
+priv struct InputDecl {
+    reg_kind: u32
+    reg_idx: u32
+    dim0: Option<u32>
+    mask: u8
+    dcl_op: u32
+    dcl_flags: u32
+    sysval: Option<u32>
+    scalar_sys: Option<u32>
+    dst_temp: u32
+}
+
+@derive(Copy)
+priv struct OutputDecl {
+    reg_idx: u32 // std.u32.MAX for SV_Depth
+    mask: u8
+    dcl_op: u32
+    sysval: Option<u32>
+}
+
+@derive(Copy)
+priv enum CtrlKind {
+    Loop { step: Option<u32>, do_cond: Option<u32> }
+    Switch
+    CallLoop
+}
+
+@derive(Copy)
+priv struct CallFrame {
+    ret_ty: u32
+    ret_reg: u32
+    wrapped: bool
+    ret_flag: Option<u32>
+    loop_depth_at_entry: u64
+}
+
+@derive(Copy)
+priv struct EntryOutSpec {
+    reg: u32
+    ty: u32
+    // -1 means use func.ret_bindings; >= 0 indexes func.params[param_idx].bindings
+    param_idx: i32
+    func_idx: u32
+    span: Span
+}
+
+priv struct EntryOutput {
+    reg: u32
+    ty: u32
+    semantic: Option<str>
+    span: Span
+}
+
+priv struct Lowerer {
+    profile: Profile
+    default_row_major: bool
+    md: Module
+    env: TypeEnv
+    cbs: Vec<CbInfo>
+    resources: Vec<ResInfo>
+    shared: Vec<SharedInfo>
+    shared_bytes: u32
+    func_indices: Vec<u32>
+    icb_data: Vec<[u32; 4]>
+    scopes: Vec<Map<str, Symbol>>
+    const_scalars: Map<str, (Scalar, u32)>
+    code: CodeBuf
+    next_temp: u32
+    xtemps: Vec<(u32, u32)>
+    dyn_locals: Set<str>
+    sig_inputs: Vec<SigRow>
+    sig_outputs: Vec<SigRow>
+    sig_patch_constants: Vec<SigRow>
+    in_decls: Vec<InputDecl>
+    out_decls: Vec<OutputDecl>
+    used_cs_sys: Set<u32>
+    next_in_reg: u32
+    next_out_reg: u32
+    next_pc_reg: u32
+    early_depth: bool
+    thread_group: Option<[u32; 3]>
+    gs: Option<GsMeta>
+    tess: Option<TessMeta>
+    embedded_rts0: Option<Vec<u8>>
+    entry_out_params: Vec<EntryOutput>
+    ctrl_stack: Vec<CtrlKind>
+    call_stack: Vec<u32>
+    call_frames: Vec<CallFrame>
+    last_stmt_exited: bool
+}
+
+priv fn compile_module(
+    move md: Module,
+    entrypoint: str,
+    profile: Profile,
+    flags1: u32,
+    default_row_major: bool,
+) -> Vec<u8> fails { HlslError } {
+    let init_scopes: Vec<Map<str, Symbol>> = []
+    init_scopes.push(Map.new())
+    let l = Lowerer {
+        profile
+        default_row_major
+        md: move md
+        env: type_env_new()
+        cbs: []
+        resources: []
+        shared: []
+        shared_bytes: 0u32
+        func_indices: []
+        icb_data: []
+        scopes: move init_scopes
+        const_scalars: Map.new()
+        code: code_buf_new()
+        next_temp: 0u32
+        xtemps: []
+        dyn_locals: Set.new()
+        sig_inputs: []
+        sig_outputs: []
+        sig_patch_constants: []
+        in_decls: []
+        out_decls: []
+        used_cs_sys: Set.new()
+        next_in_reg: 0u32
+        next_out_reg: 0u32
+        next_pc_reg: 0u32
+        early_depth: false
+        thread_group: .None
+        gs: .None
+        tess: .None
+        embedded_rts0: .None
+        entry_out_params: []
+        ctrl_stack: []
+        call_stack: []
+        call_frames: []
+        last_stmt_exited: false
+    }
+    collect_module(mut l)?
+    lower_entry(mut l, entrypoint)?
+    finish_lower(l, flags1)?
+}
+
+// ---------------------------------------------------------------------------
+// Temps, scopes, and diagnostics
+// ---------------------------------------------------------------------------
+
+priv fn l_diag(l: Lowerer, sp: Span, msg: str) -> HlslError {
+    err_diag(l.md.files.view_of(), sp, msg)
+}
+
+priv fn l_unsup(l: Lowerer, sp: Span, msg: str) -> HlslError {
+    err_unsupported(l.md.files.view_of(), sp, msg)
+}
+
+priv fn alloc_temp(mut l: Lowerer) -> u32 {
+    let r = l.next_temp
+    l.next_temp += 1u32
+    r
+}
+
+priv fn alloc_temps(mut l: Lowerer, count: u32) -> u32 {
+    let r = l.next_temp
+    l.next_temp += count
+    r
+}
+
+priv fn imm_u32(mut l: Lowerer, v: u32) -> u32 {
+    let r = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(r, 15u8), opnd_imm1(v)], NO_EX)
+    r
+}
+
+priv fn imm_f32(mut l: Lowerer, v: f32) -> u32 {
+    imm_u32(mut l, std.f32.to_bits(v))
+}
+
+priv fn alloc_xtemp(mut l: Lowerer, raw_count: u32, sp: Span) -> u32 fails { HlslError } {
+    let count = if raw_count == 0u32 { 1u32 } else { raw_count }
+    let used: u32 = 0u32
+    for (c, _) in l.xtemps {
+        used = used.saturating_add(c)
+    }
+    if count > 4096u32.saturating_sub(used) || l.xtemps.len() >= 4096u64 {
+        fail l_diag(l, sp, "indexable temporary array exceeds 4096 vectors")
+    }
+    let slot = l.xtemps.len().to_u32()
+    l.xtemps.push((count, 4u32))
+    slot
+}
+
+priv fn zero_temps(mut l: Lowerer, base: u32, count: u32) {
+    for i in 0u32..count {
+        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(base + i, 15u8), opnd_imm1(0u32)], NO_EX)
+    }
+}
+
+priv fn copy_temps(mut l: Lowerer, dst: u32, src: u32, count: u32) {
+    for i in 0u32..count {
+        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(dst + i, 15u8), opnd_tmp_src(src + i, SWIZ_XYZW)], NO_EX)
+    }
+}
+
+priv fn lookup_sym(l: Lowerer, name: str) -> Option<Symbol> {
+    let i = l.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if l.scopes[i].lookup(name) is .Some(sym) {
+            return .Some(sym)
+        }
+    }
+    .None
+}
+
+priv fn insert_local(mut l: Lowerer, name: str, sym: Symbol) {
+    let last = l.scopes.len() - 1u64
+    l.scopes[last].insert(name.clone(), sym)
+}
+
+priv fn push_scope(mut l: Lowerer) {
+    l.scopes.push(Map.new())
+}
+
+priv fn pop_scope(mut l: Lowerer) {
+    let n = l.scopes.len()
+    if n > 1u64 {
+        l.scopes.truncate(n - 1u64)
+    }
+}
+
+priv fn resolve_spec(mut l: Lowerer, spec_id: u32) -> u32 fails { HlslError } {
+    env_resolve_spec(mut l.env, l.md.type_specs.view_of(), l.md.files.view_of(), spec_id)?
+}
+
+priv fn resolve_with_dims(mut l: Lowerer, spec_id: u32, dims: [Option<u32>]) -> u32 fails { HlslError } {
+    let ty = resolve_spec(mut l, spec_id)?
+    let sp = l.md.type_specs[spec_id.to_u64()].span
+    let i = dims.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(expr_id) = dims[i] else {
+            fail l_diag(l, sp, "unsized array dimension requires an initializer")
+        }
+        let n = eval_const_i64(mut l, expr_id)?
+        if n < 1i64 || n > 4096i64 {
+            let esp = l.md.exprs[expr_id.to_u64()].span
+            fail l_diag(l, esp, "invalid array dimension $n")
+        }
+        ty = env_array(mut l.env, ty, n.to_u32())
+    }
+    ty
+}
+
+priv fn find_register(files: [str], bindings: [Binding], want: u8) -> Option<u32> fails { HlslError } {
+    for b in bindings {
+        if b.kind is .Register { prefix, index, space } {
+            if space != 0u32 {
+                fail err_unsupported(files, b.span, "register space$space (SM 5.1+)")
+            }
+            if prefix == want || (want == 'b' && prefix == 'c') {
+                return .Some(index)
+            }
+            let ps = slice_str_lossy([prefix], 0u64, 1u64)
+            let ws = slice_str_lossy([want], 0u64, 1u64)
+            fail err_diag(files, b.span, "unexpected register prefix '$ps' (expected '$ws')")
+        }
+    }
+    .None
+}
+
+priv fn find_packoffset(bindings: [Binding]) -> Option<(u32, u8)> {
+    for b in bindings {
+        if b.kind is .PackOffset { reg, comp } {
+            return .Some((reg, comp))
+        }
+    }
+    .None
+}
+
+priv fn find_semantic(bindings: [Binding]) -> Option<str> {
+    for b in bindings {
+        if b.kind is .Semantic(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn next_free_cb_slot(l: Lowerer) -> u32 {
+    for s in 0u32..14u32 {
+        let taken = for cb in l.cbs {
+            if cb.slot == s {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken { return s }
+    }
+    14u32
+}
+
+priv fn next_free_res_slot(l: Lowerer, prefix: u8) -> u32 {
+    for s in 0u32..128u32 {
+        let taken = for r in l.resources {
+            if res_reg_prefix(r.kind) == prefix && r.slot == s {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken { return s }
+    }
+    128u32
+}
+
+// ---------------------------------------------------------------------------
+// Module collection
+// ---------------------------------------------------------------------------
+
+priv fn collect_module(mut l: Lowerer) fails { HlslError } {
+    let pending_globals: Vec<u32> = []
+    let pending_cb_auto: Vec<u32> = []
+    let pending_res_auto: Vec<u32> = []
+    let item_count = l.md.items.len()
+
+    for ii in 0u64..item_count {
+        let iref = l.md.items[ii]
+        match iref {
+            .Typedef(tid) => {
+                let name = l.md.typedefs[tid.to_u64()].name.clone()
+                let spec_id = l.md.typedefs[tid.to_u64()].ty
+                let dims = l.md.typedefs[tid.to_u64()].dims.clone()
+                let resolved = resolve_with_dims(mut l, spec_id, dims.view_of())?
+                l.env.typedefs.insert(move name, resolved)
+            }
+            .Struct(sid) => {
+                let sname = l.md.structs[sid.to_u64()].name.clone()
+                let sspan = l.md.structs[sid.to_u64()].span
+                if l.env.struct_ids.contains(sname) {
+                    fail l_diag(l, sspan, "redefinition of struct '$sname'")
+                }
+                let fcount = l.md.structs[sid.to_u64()].fields.len()
+                let fields: Vec<StructFieldInfo> = []
+                let reg_offset: u32 = 0u32
+                for fi in 0u64..fcount {
+                    let fspec = l.md.structs[sid.to_u64()].fields[fi].ty
+                    let fname = l.md.structs[sid.to_u64()].fields[fi].name.clone()
+                    let fspan = l.md.structs[sid.to_u64()].fields[fi].span
+                    let fdims = l.md.structs[sid.to_u64()].fields[fi].dims.clone()
+                    let fsem = find_semantic(l.md.structs[sid.to_u64()].fields[fi].bindings.view_of())
+                    let fquals = l.md.type_specs[fspec.to_u64()].quals
+                    let fty = resolve_with_dims(mut l, fspec, fdims.view_of())?
+                    let slots = type_reg_slots(l.env, fty)
+                    if type_is_resource(l.env, fty) {
+                        fail l_unsup(l, fspan, "resource inside struct")
+                    }
+                    fields.push(StructFieldInfo {
+                        name: move fname
+                        ty: fty
+                        semantic: move fsem
+                        interp: fquals.interp
+                        row_major: fquals.row_major
+                        reg_offset
+                    })
+                    reg_offset += slots
+                }
+                let id = l.env.structs.len().to_u32()
+                l.env.structs.push(StructInfo { name: sname.clone(), fields: move fields })
+                l.env.struct_ids.insert(move sname, id)
+            }
+            .CBuffer(cid) => {
+                let cname = l.md.cbuffers[cid.to_u64()].name.clone()
+                let cspan = l.md.cbuffers[cid.to_u64()].span
+                let explicit = find_register(l.md.files.view_of(), l.md.cbuffers[cid.to_u64()].bindings.view_of(), 'b')?
+                let cb_idx = l.cbs.len().to_u32()
+                let fcount = l.md.cbuffers[cid.to_u64()].fields.len()
+                let vars: Vec<CbVarMeta> = []
+                let off: u32 = 0u32
+                let max_end: u32 = 0u32
+                for fi in 0u64..fcount {
+                    let fspec = l.md.cbuffers[cid.to_u64()].fields[fi].ty
+                    let fname = l.md.cbuffers[cid.to_u64()].fields[fi].name.clone()
+                    let fdims = l.md.cbuffers[cid.to_u64()].fields[fi].dims.clone()
+                    let fpo = find_packoffset(l.md.cbuffers[cid.to_u64()].fields[fi].bindings.view_of())
+                    let fquals = l.md.type_specs[fspec.to_u64()].quals
+                    let fty = resolve_with_dims(mut l, fspec, fdims.view_of())?
+                    let rm = fquals.row_major ?? l.default_row_major
+                    if fpo is .Some((reg, comp)) {
+                        off = reg * 16u32 + comp.to_u32() * 4u32
+                    } else {
+                        off = align_cb(l.env, off, fty, rm)
+                    }
+                    let sz = type_cb_size(l.env, fty, rm)
+                    let var_idx = vars.len().to_u32()
+                    vars.push(CbVarMeta { name: fname.clone(), offset: off, size: sz, ty: fty, row_major: rm, used: false })
+                    insert_local(mut l, fname, .CbVar { cb_idx, var_idx })
+                    off += sz
+                    max_end = max_u32(max_end, off)
+                }
+                let raw_vecs = div_ceil_u32(max_end, 16u32)
+                let vectors = if raw_vecs == 0u32 { 1u32 } else { raw_vecs }
+                if vectors > 4096u32 {
+                    fail l_diag(l, cspan, "cbuffer '$cname' exceeds 4096 vectors")
+                }
+                let slot = explicit ?? std.u32.MAX
+                l.cbs.push(CbInfo { name: move cname, slot, vectors, dynamic: false, used: false, vars: move vars })
+                if explicit.is_none() {
+                    pending_cb_auto.push(cb_idx)
+                }
+            }
+            .Global(did) => {
+                let vspec = l.md.var_decls[did.to_u64()].ty
+                let vname = l.md.var_decls[did.to_u64()].name.clone()
+                let vspan = l.md.var_decls[did.to_u64()].span
+                let vinit = l.md.var_decls[did.to_u64()].init
+                let vdims = l.md.var_decls[did.to_u64()].dims.clone()
+                let vquals = l.md.type_specs[vspec.to_u64()].quals
+                if vquals.is_groupshared {
+                    if l.profile.stage != .Compute {
+                        fail l_diag(l, vspan, "groupshared requires a compute shader")
+                    }
+                    let ty = resolve_with_dims(mut l, vspec, vdims.view_of())?
+                    let bytes = type_tight_bytes(l.env, ty)
+                    if bytes == 0u32 || l.shared_bytes.saturating_add(bytes) > 32768u32 {
+                        fail l_diag(l, vspan, "groupshared storage exceeds 32768 bytes")
+                    }
+                    let id = l.shared.len().to_u32()
+                    l.shared.push(SharedInfo { id, bytes, ty })
+                    l.shared_bytes += bytes
+                    insert_local(mut l, vname, .Shared(id))
+                } else if vquals.is_static {
+                    let ty = resolve_var_decl_type(mut l, did)?
+                    register_const(mut l, vname, ty, vinit, vspan)?
+                } else {
+                    let base = resolve_spec(mut l, vspec)?
+                    if env_kind(l.env, base) is .Resource(kind) {
+                        if !vdims.is_empty() {
+                            fail l_unsup(l, vspan, "resource array")
+                        }
+                        let prefix = res_reg_prefix(kind)
+                        if prefix == 0u8 {
+                            fail l_diag(l, vspan, "stream or patch type must be a function parameter")
+                        }
+                        let explicit = find_register(l.md.files.view_of(), l.md.var_decls[did.to_u64()].bindings.view_of(), prefix)?
+                        let stride: u32 = match kind {
+                            .StructuredBuffer { elem } => type_tight_bytes(l.env, elem)
+                            .RwStructuredBuffer { elem } => type_tight_bytes(l.env, elem)
+                            .AppendStructuredBuffer { elem } => type_tight_bytes(l.env, elem)
+                            .ConsumeStructuredBuffer { elem } => type_tight_bytes(l.env, elem)
+                            _ => 0u32
+                        }
+                        let idx = l.resources.len().to_u32()
+                        l.resources.push(ResInfo {
+                            name: vname.clone()
+                            slot: explicit ?? std.u32.MAX
+                            kind
+                            stride
+                            used: false
+                            used_counter: false
+                            has_opc: false
+                        })
+                        if explicit.is_none() {
+                            pending_res_auto.push(idx)
+                        }
+                        insert_local(mut l, vname, .Resource(idx))
+                    } else if vquals.is_const && vinit.is_some() && !vquals.is_uniform {
+                        let ty = resolve_var_decl_type(mut l, did)?
+                        register_const(mut l, vname, ty, vinit, vspan)?
+                    } else {
+                        pending_globals.push(did)
+                    }
+                }
+            }
+            .Function(fid) => {
+                if l.md.funcs[fid.to_u64()].body.is_some() {
+                    l.func_indices.push(fid)
+                }
+            }
+        }
+    }
+
+    if !pending_globals.is_empty() {
+        let cb_idx = l.cbs.len().to_u32()
+        let vars: Vec<CbVarMeta> = []
+        let off: u32 = 0u32
+        let max_end: u32 = 0u32
+        for did in pending_globals {
+            let vspec = l.md.var_decls[did.to_u64()].ty
+            let vname = l.md.var_decls[did.to_u64()].name.clone()
+            let vdims = l.md.var_decls[did.to_u64()].dims.clone()
+            let vpo = find_packoffset(l.md.var_decls[did.to_u64()].bindings.view_of())
+            let vquals = l.md.type_specs[vspec.to_u64()].quals
+            let ty = resolve_with_dims(mut l, vspec, vdims.view_of())?
+            let rm = vquals.row_major ?? l.default_row_major
+            if vpo is .Some((reg, comp)) {
+                off = reg * 16u32 + comp.to_u32() * 4u32
+            } else {
+                off = align_cb(l.env, off, ty, rm)
+            }
+            let sz = type_cb_size(l.env, ty, rm)
+            let var_idx = vars.len().to_u32()
+            vars.push(CbVarMeta { name: vname.clone(), offset: off, size: sz, ty, row_major: rm, used: false })
+            insert_local(mut l, vname, .CbVar { cb_idx, var_idx })
+            off += sz
+            max_end = max_u32(max_end, off)
+        }
+        let raw_vecs = div_ceil_u32(max_end, 16u32)
+        let vectors = if raw_vecs == 0u32 { 1u32 } else { raw_vecs }
+        l.cbs.push(CbInfo { name: "$$Globals", slot: std.u32.MAX, vectors, dynamic: false, used: false, vars: move vars })
+        pending_cb_auto.push(cb_idx)
+    }
+
+    for idx in pending_cb_auto {
+        let slot = next_free_cb_slot(l)
+        l.cbs[idx.to_u64()].slot = slot
+    }
+    for idx in pending_res_auto {
+        let pfx = res_reg_prefix(l.resources[idx.to_u64()].kind)
+        let slot = next_free_res_slot(l, pfx)
+        l.resources[idx.to_u64()].slot = slot
+    }
+}
+
+priv fn resolve_var_decl_type(mut l: Lowerer, did: u32) -> u32 fails { HlslError } {
+    let vspec = l.md.var_decls[did.to_u64()].ty
+    let vspan = l.md.var_decls[did.to_u64()].span
+    let vinit = l.md.var_decls[did.to_u64()].init
+    let vdims = l.md.var_decls[did.to_u64()].dims.clone()
+    let base = resolve_spec(mut l, vspec)?
+    if vdims.len() == 1u64 && vdims[0].is_none() {
+        if vinit is .Some(eid) {
+            if l.md.exprs[eid.to_u64()].kind is .InitList(elems) {
+                if elems.is_empty() {
+                    fail l_diag(l, vspan, "empty unsized array initializer")
+                }
+                return env_array(mut l.env, base, elems.len().to_u32())
+            }
+        }
+    }
+    let i = vdims.len()
+    while i > 0u64 {
+        i -= 1u64
+        let .Some(eid) = vdims[i] else {
+            fail l_diag(l, vspan, "unsized array requires initializer list")
+        }
+        let n = eval_const_i64(mut l, eid)?
+        if n < 1i64 || n > 4096i64 {
+            fail l_diag(l, l.md.exprs[eid.to_u64()].span, "invalid array size")
+        }
+        base = env_array(mut l.env, base, n.to_u32())
+    }
+    base
+}
+
+priv fn register_const(mut l: Lowerer, name: str, ty: u32, init: Option<u32>, sp: Span) fails { HlslError } {
+    if env_kind(l.env, ty) is .Scalar(s) {
+        let bits: u32 = if init is .Some(eid) {
+            eval_const_scalar(mut l, eid, s)?
+        } else {
+            0u32
+        }
+        l.const_scalars.insert(name.clone(), (s, bits))
+        insert_local(mut l, name, .Const(.Scalar { scalar: s, bits }))
+        return
+    }
+    let rows_needed = type_reg_slots(l.env, ty).to_u64()
+    let rows: Vec<[u32; 4]> = Vec.with_capacity(rows_needed)
+    for _ in 0u64..rows_needed {
+        rows.push([0u32, 0u32, 0u32, 0u32])
+    }
+    if init is .Some(eid) {
+        let flat: Vec<(Scalar, u32)> = []
+        eval_const_flat(mut l, eid, mut flat)?
+        let pos: u64 = 0u64
+        pack_const_into(l.env, l.md.files.view_of(), ty, flat.view_of(), mut pos, mut rows, 0u64, sp)?
+    }
+    let base = l.icb_data.len().to_u32()
+    for row in rows {
+        l.icb_data.push(row)
+    }
+    insert_local(mut l, name, .Const(.Icb { base, ty }))
+}
+
+priv fn eval_const_flat(mut l: Lowerer, eid: u32, mut out: Vec<(Scalar, u32)>) fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    if l.md.exprs[eid.to_u64()].kind is .InitList(items) {
+        let ids = items.clone()
+        for it in ids {
+            eval_const_flat(mut l, it, mut out)?
+        }
+        return
+    }
+    if l.md.exprs[eid.to_u64()].kind is .Call { callee, args } {
+        let cname = callee.clone()
+        let arg_ids = args.clone()
+        if parse_builtin_numeric(mut l.env, cname) is .Some(target) {
+            let .Some(ts) = type_scalar(l.env, target) else {
+                fail l_diag(l, sp, "expected numeric constructor")
+            }
+            let want = type_scalar_count(l.env, target).to_u64()
+            let tmp: Vec<(Scalar, u32)> = []
+            for a in arg_ids {
+                eval_const_flat(mut l, a, mut tmp)?
+            }
+            if tmp.len() == 1u64 && want > 1u64 {
+                let b = cast_const_bits(tmp[0].0, tmp[0].1, ts)
+                for _ in 0u64..want {
+                    out.push((ts, b))
+                }
+            } else if tmp.len() == want {
+                for (s, b) in tmp {
+                    out.push((ts, cast_const_bits(s, b, ts)))
+                }
+            } else {
+                fail l_diag(l, sp, "constant constructor lane count mismatch")
+            }
+            return
+        }
+    }
+    let (s, b) = eval_const_any(mut l, eid)?
+    out.push((s, b))
+}
+
+priv fn pack_const_into(
+    env: TypeEnv,
+    files: [str],
+    ty: u32,
+    flat: [(Scalar, u32)],
+    mut pos: u64,
+    mut rows: Vec<[u32; 4]>,
+    base_row: u64,
+    sp: Span,
+) fails { HlslError } {
+    match env_kind(env, ty) {
+        .Scalar(s) => {
+            if pos >= flat.len() { fail err_diag(files, sp, "too few constant initializer values") }
+            let (fs, fb) = flat[pos]
+            pos += 1u64
+            rows[base_row][0] = cast_const_bits(fs, fb, s)
+        }
+        .Vec { scalar, lanes } => {
+            for i in 0u64..lanes.to_u64() {
+                if pos >= flat.len() { fail err_diag(files, sp, "too few constant initializer values") }
+                let (fs, fb) = flat[pos]
+                pos += 1u64
+                rows[base_row][i] = cast_const_bits(fs, fb, scalar)
+            }
+        }
+        .Mat { scalar, rows: mr, cols: mc } => {
+            for ri in 0u64..mr.to_u64() {
+                for ci in 0u64..mc.to_u64() {
+                    if pos >= flat.len() { fail err_diag(files, sp, "too few constant initializer values") }
+                    let (fs, fb) = flat[pos]
+                    pos += 1u64
+                    rows[base_row + ri][ci] = cast_const_bits(fs, fb, scalar)
+                }
+            }
+        }
+        .Array { elem, count } => {
+            let er = type_reg_slots(env, elem).to_u64()
+            for i in 0u64..count.to_u64() {
+                pack_const_into(env, files, elem, flat, mut pos, mut rows, base_row + i * er, sp)?
+            }
+        }
+        .Struct(sid) => {
+            let fcount = env.structs[sid.to_u64()].fields.len()
+            for fi in 0u64..fcount {
+                let fty = env.structs[sid.to_u64()].fields[fi].ty
+                let fro = env.structs[sid.to_u64()].fields[fi].reg_offset.to_u64()
+                pack_const_into(env, files, fty, flat, mut pos, mut rows, base_row + fro, sp)?
+            }
+        }
+        _ => fail err_unsupported(files, sp, "constant initializer for this type")
+    }
+}
+
+@overflow(wrap)
+priv fn i64_to_u32_bits(v: i64) -> u32 {
+    v.to_i32().cast_unsigned()
+}
+
+priv fn u64_to_u32_bits(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+@overflow(wrap)
+priv fn u32_shl_wrap(a: u32, b: u32) -> u32 {
+    a << (b & 31u32)
+}
+
+@overflow(wrap)
+priv fn u32_shr_wrap(a: u32, b: u32) -> u32 {
+    a >> (b & 31u32)
+}
+
+@overflow(wrap)
+priv fn i32_shr_wrap(a: i32, b: u32) -> u32 {
+    (a >> (b & 31u32).cast_signed()).cast_unsigned()
+}
+
+priv fn i32_div_wrap(a: u32, b: u32) -> u32 {
+    let sa = a.cast_signed()
+    let sb = b.cast_signed()
+    if sa == std.i32.MIN && sb == -1i32 {
+        std.i32.MIN.cast_unsigned()
+    } else {
+        (sa / sb).cast_unsigned()
+    }
+}
+
+priv fn i32_rem_wrap(a: u32, b: u32) -> u32 {
+    let sa = a.cast_signed()
+    let sb = b.cast_signed()
+    if sa == std.i32.MIN && sb == -1i32 {
+        0u32
+    } else {
+        (sa % sb).cast_unsigned()
+    }
+}
+
+priv fn eval_const_any(mut l: Lowerer, eid: u32) -> (Scalar, u32) fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let kind_copy = l.md.exprs[eid.to_u64()].kind.clone()
+    match kind_copy {
+        .Int(v) => (.Int, i64_to_u32_bits(v))
+        .Uint(v) => (.Uint, u64_to_u32_bits(v))
+        .Float(bits) => (.Float, std.f32.to_bits(std.f64.from_bits(bits).to_f32()))
+        .Bool(v) => (.Bool, bool_bits(v))
+        .Ident(n) => {
+            let .Some(pair) = l.const_scalars.lookup(n) else {
+                fail l_diag(l, sp, "'$n' is not a constant expression")
+            }
+            pair
+        }
+        .Cast { ty: spec_id, sub } => {
+            let t = resolve_spec(mut l, spec_id)?
+            let .Scalar(s) = env_kind(l.env, t) else {
+                fail l_diag(l, sp, "expected scalar constant cast")
+            }
+            let (ss, sb) = eval_const_any(mut l, sub)?
+            (s, cast_const_bits(ss, sb, s))
+        }
+        .Unary { op: uop, sub } => {
+            let (s, b) = eval_const_any(mut l, sub)?
+            match uop {
+                .Plus => (s, b)
+                .Neg => {
+                    if s == .Float {
+                        (.Float, std.f32.to_bits(-std.f32.from_bits(b)))
+                    } else {
+                        (s, 0u32.wrapping_sub(b))
+                    }
+                }
+                .Not => (.Bool, if cast_const_bits(s, b, .Bool) == 0u32 { std.u32.MAX } else { 0u32 })
+                .BitNot => {
+                    if !scalar_is_int(s) { fail l_diag(l, sp, "not a constant expression") }
+                    (s, b ^ std.u32.MAX)
+                }
+                _ => fail l_diag(l, sp, "not a constant expression")
+            }
+        }
+        .Binary { op: bop, lhs, rhs } => {
+            let (sa, ba) = eval_const_any(mut l, lhs)?
+            let (sb, bb) = eval_const_any(mut l, rhs)?
+            let s = promote_scalar(sa, sb)
+            let a = cast_const_bits(sa, ba, s)
+            let b = cast_const_bits(sb, bb, s)
+            if s == .Float {
+                let fa = std.f32.from_bits(a)
+                let fb = std.f32.from_bits(b)
+                return match bop {
+                    .Add => (.Float, std.f32.to_bits(fa + fb))
+                    .Sub => (.Float, std.f32.to_bits(fa - fb))
+                    .Mul => (.Float, std.f32.to_bits(fa * fb))
+                    .Div => (.Float, std.f32.to_bits(fa / fb))
+                    .Eq => (.Bool, bool_bits(fa == fb))
+                    .Ne => (.Bool, bool_bits(fa != fb))
+                    .Lt => (.Bool, bool_bits(fa < fb))
+                    .Le => (.Bool, bool_bits(fa <= fb))
+                    .Gt => (.Bool, bool_bits(fa > fb))
+                    .Ge => (.Bool, bool_bits(fa >= fb))
+                    _ => fail l_diag(l, sp, "invalid float constant operator")
+                }
+            }
+            match bop {
+                .Add => (s, a.wrapping_add(b))
+                .Sub => (s, a.wrapping_sub(b))
+                .Mul => (s, a.wrapping_mul(b))
+                .Div => {
+                    if b == 0u32 { fail l_diag(l, sp, "division by zero in constant expression") }
+                    (s, if s == .Int { i32_div_wrap(a, b) } else { a / b })
+                }
+                .Rem => {
+                    if b == 0u32 { fail l_diag(l, sp, "modulo by zero in constant expression") }
+                    (s, if s == .Int { i32_rem_wrap(a, b) } else { a % b })
+                }
+                .BitAnd => (s, a & b)
+                .BitOr => (s, a | b)
+                .BitXor => (s, a ^ b)
+                .Shl => (s, u32_shl_wrap(a, b))
+                .Shr => (s, if s == .Int { i32_shr_wrap(a.cast_signed(), b) } else { u32_shr_wrap(a, b) })
+                .LogAnd => (.Bool, bool_bits(a != 0u32 && b != 0u32))
+                .LogOr => (.Bool, bool_bits(a != 0u32 || b != 0u32))
+                .Eq => (.Bool, bool_bits(a == b))
+                .Ne => (.Bool, bool_bits(a != b))
+                .Lt => (.Bool, bool_bits(if s == .Int { a.cast_signed() < b.cast_signed() } else { a < b }))
+                .Le => (.Bool, bool_bits(if s == .Int { a.cast_signed() <= b.cast_signed() } else { a <= b }))
+                .Gt => (.Bool, bool_bits(if s == .Int { a.cast_signed() > b.cast_signed() } else { a > b }))
+                .Ge => (.Bool, bool_bits(if s == .Int { a.cast_signed() >= b.cast_signed() } else { a >= b }))
+                _ => fail l_diag(l, sp, "invalid constant expression")
+            }
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let (sc, bc) = eval_const_any(mut l, cond)?
+            if cast_const_bits(sc, bc, .Bool) != 0u32 {
+                eval_const_any(mut l, then_e)?
+            } else {
+                eval_const_any(mut l, else_e)?
+            }
+        }
+        _ => fail l_diag(l, sp, "expected constant expression")
+    }
+}
+
+priv fn eval_const_scalar(mut l: Lowerer, eid: u32, target: Scalar) -> u32 fails { HlslError } {
+    let (s, b) = eval_const_any(mut l, eid)?
+    cast_const_bits(s, b, target)
+}
+
+priv fn eval_const_i64(mut l: Lowerer, eid: u32) -> i64 fails { HlslError } {
+    let (s, b) = eval_const_any(mut l, eid)?
+    match s {
+        .Int => b.cast_signed().to_i64()
+        .Uint => b.to_i64()
+        .Bool => if b != 0u32 { 1i64 } else { 0i64 }
+        .Float => std.f32.from_bits(b).to_i64()
+    }
+}
+
+priv fn eval_const_int2(mut l: Lowerer, eid: u32) -> [i32; 2] fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let flat: Vec<(Scalar, u32)> = []
+    eval_const_flat(mut l, eid, mut flat)?
+    if flat.len() != 2u64 {
+        fail l_diag(l, sp, "texel offset must be a constant int2")
+    }
+    let x = cast_const_bits(flat[0].0, flat[0].1, .Int).cast_signed()
+    let y = cast_const_bits(flat[1].0, flat[1].1, .Int).cast_signed()
+    if x < -8i32 || x > 7i32 || y < -8i32 || y > 7i32 {
+        fail l_diag(l, sp, "texel offset must be in [-8, 7]")
+    }
+    [x, y]
+}
+
+priv fn cast_const_bits(from_s: Scalar, bits: u32, to_s: Scalar) -> u32 {
+    if from_s == to_s {
+        return bits
+    }
+    match from_s {
+        .Int => match to_s {
+            .Uint => bits
+            .Float => std.f32.to_bits(bits.cast_signed().to_f32())
+            .Bool => bool_bits(bits != 0u32)
+            .Int => bits
+        }
+        .Uint => match to_s {
+            .Int => bits
+            .Float => std.f32.to_bits(bits.to_f32())
+            .Bool => bool_bits(bits != 0u32)
+            .Uint => bits
+        }
+        .Float => {
+            let fv = std.f32.from_bits(bits)
+            match to_s {
+                .Int => std.f32.to_i32_sat(fv).cast_unsigned()
+                .Uint => std.f32.to_u32_sat(fv)
+                .Bool => bool_bits(fv != 0.0f32)
+                .Float => bits
+            }
+        }
+        .Bool => match to_s {
+            .Int | .Uint => if bits != 0u32 { 1u32 } else { 0u32 }
+            .Float => if bits != 0u32 { std.f32.to_bits(1.0f32) } else { 0u32 }
+            .Bool => bits
+        }
+    }
+}

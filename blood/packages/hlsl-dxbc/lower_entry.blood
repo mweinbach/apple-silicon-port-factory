@@ -1,0 +1,618 @@
+/// Entry-point lowering (VS/PS/CS plus dispatch to GS/HS/DS), shader signature
+/// declaration, input/output marshaling, declaration header emission, and final
+/// DXBC container assembly.
+namespace hlsl_dxbc
+
+priv fn parse_embedded_rootsig(mut l: Lowerer, attr_args: [u32], sp: Span) fails { HlslError } {
+    if attr_args.len() != 1u64 {
+        fail l_diag(l, sp, "[RootSignature] expects 1 string literal")
+    }
+    let eid = attr_args[0]
+    let text_opt: Option<str> = match l.md.exprs[eid.to_u64()].kind {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+    let .Some(text) = text_opt else {
+        fail l_diag(l, sp, "[RootSignature] expects a string literal")
+    }
+    let desc = parse_root_signature(text, .V1_1, l.md.files.view_of(), sp)?
+    let rts0 = try { desc.to_rts0()? } catch {
+        e => fail l_diag(l, sp, "failed to serialize root signature: ${e.message()}")
+    }
+    l.embedded_rts0 = .Some(move rts0)
+}
+
+priv fn run_entry_body(
+    mut l: Lowerer,
+    body: [u32],
+    ret_ty: u32,
+    ret_reg: u32,
+    entry_outputs: [EntryOutput],
+    sp: Span,
+) fails { HlslError } {
+    let stmts_exited = false
+    l.call_frames.push(CallFrame {
+        ret_ty
+        ret_reg
+        wrapped: false
+        ret_flag: .None
+        loop_depth_at_entry: 0u64
+    })
+    for sid in body {
+        lower_stmt(mut l, sid)?
+        stmts_exited = l.last_stmt_exited
+    }
+    let _ = l.call_frames.try_pop()
+    if !stmts_exited {
+        if ret_ty != TY_VOID && !matches_last_ret(l.md, body) {
+            fail l_diag(l, sp, "not all control paths return a value")
+        }
+        emit_entry_epilogue(mut l, entry_outputs)
+    } else if l.code.last_opcode != OP_RET {
+        cb_emit(mut l.code, OP_RET, 0u32, NO_OPS, NO_EX)
+    }
+}
+
+priv fn lower_entry(mut l: Lowerer, entrypoint: str) fails { HlslError } {
+    let found_fid: Option<u32> = .None
+    for fid in l.func_indices {
+        if l.md.funcs[fid.to_u64()].name == entrypoint {
+            found_fid = .Some(fid)
+            break
+        }
+    }
+    let .Some(fid) = found_fid else {
+        fail .Diagnostic { message: "error: entrypoint '$entrypoint' not found" }
+    }
+    match l.profile.stage {
+        .Geometry => {
+            lower_geometry_entry(mut l, fid)?
+            return
+        }
+        .Hull => {
+            lower_hull_entry(mut l, fid)?
+            return
+        }
+        .Domain => {
+            lower_domain_entry(mut l, fid)?
+            return
+        }
+        .Vertex | .Pixel | .Compute => {}
+    }
+
+    let fspan = l.md.funcs[fid.to_u64()].span
+    let attr_count = l.md.funcs[fid.to_u64()].attrs.len()
+    for ai in 0u64..attr_count {
+        let aname = l.md.funcs[fid.to_u64()].attrs[ai].name.clone()
+        let aspan = l.md.funcs[fid.to_u64()].attrs[ai].span
+        let aargs = l.md.funcs[fid.to_u64()].attrs[ai].args.clone()
+        if std.text.eq_ignore_ascii_case(aname, "numthreads") {
+            if aargs.len() != 3u64 {
+                fail l_diag(l, aspan, "numthreads expects 3 integer arguments")
+            }
+            let xi = eval_const_i64(mut l, aargs[0])?
+            let yi = eval_const_i64(mut l, aargs[1])?
+            let zi = eval_const_i64(mut l, aargs[2])?
+            if xi <= 0i64 || yi <= 0i64 || zi <= 0i64 || zi > 64i64 || xi > 1024i64 || yi > 1024i64 {
+                fail l_diag(l, aspan, "invalid [numthreads] dimensions")
+            }
+            let x = xi.to_u32()
+            let y = yi.to_u32()
+            let z = zi.to_u32()
+            if x.saturating_mul(y).saturating_mul(z) > 1024u32 {
+                fail l_diag(l, aspan, "invalid [numthreads] dimensions")
+            }
+            l.thread_group = .Some([x, y, z])
+        } else if std.text.eq_ignore_ascii_case(aname, "earlydepthstencil") {
+            if l.profile.stage != .Pixel {
+                fail l_diag(l, aspan, "[earlydepthstencil] is only valid on a pixel shader")
+            }
+            l.early_depth = true
+        } else if std.text.eq_ignore_ascii_case(aname, "RootSignature") {
+            parse_embedded_rootsig(mut l, aargs.view_of(), aspan)?
+        }
+    }
+    if l.profile.stage == .Compute && l.thread_group.is_none() {
+        fail l_diag(l, fspan, "compute entrypoint requires [numthreads(x, y, z)]")
+    }
+
+    let .Some(body) = l.md.funcs[fid.to_u64()].body.clone() else {
+        fail l_diag(l, fspan, "entrypoint '$entrypoint' has no body")
+    }
+    l.dyn_locals.clear()
+    collect_dyn_indexed_names(l.md, body.view_of(), l.const_scalars, mut l.dyn_locals)
+    push_scope(mut l)
+
+    let out_params: Vec<EntryOutput> = []
+    let pcount = l.md.funcs[fid.to_u64()].params.len()
+    for pi in 0u64..pcount {
+        let pspec = l.md.funcs[fid.to_u64()].params[pi].ty
+        let pdir = l.md.funcs[fid.to_u64()].params[pi].dir
+        let pname = l.md.funcs[fid.to_u64()].params[pi].name.clone()
+        let pspan = l.md.funcs[fid.to_u64()].params[pi].span
+        let pdims = l.md.funcs[fid.to_u64()].params[pi].dims.clone()
+        let sem = find_semantic(l.md.funcs[fid.to_u64()].params[pi].bindings.view_of())
+        let pquals = l.md.type_specs[pspec.to_u64()].quals
+        let pty = resolve_with_dims(mut l, pspec, pdims.view_of())?
+        let slots = type_reg_slots(l.env, pty)
+        let reg = alloc_temps(mut l, slots)
+        zero_temps(mut l, reg, slots)
+        if pdir == .In || pdir == .InOut {
+            if pquals.is_uniform {
+                fail l_unsup(l, pspan, "uniform entrypoint parameter")
+            }
+            bind_entry_input(mut l, pty, reg, sem, pquals.interp, pspan)?
+        }
+        if pdir == .Out || pdir == .InOut {
+            out_params.push(EntryOutput { reg, ty: pty, semantic: move sem, span: pspan })
+        }
+        if !pname.is_empty() {
+            insert_local(mut l, pname, .Local { reg, ty: pty })
+        }
+    }
+    l.entry_out_params = move out_params
+
+    let ret_spec = l.md.funcs[fid.to_u64()].ret
+    let ret_ty = resolve_spec(mut l, ret_spec)?
+    let ret_reg: u32 = if ret_ty != TY_VOID {
+        let slots = type_reg_slots(l.env, ret_ty)
+        let r = alloc_temps(mut l, slots)
+        zero_temps(mut l, r, slots)
+        r
+    } else {
+        0u32
+    }
+    let ret_sem = find_semantic(l.md.funcs[fid.to_u64()].ret_bindings.view_of())
+    let entry_outputs: Vec<EntryOutput> = []
+    if ret_ty != TY_VOID {
+        entry_outputs.push(EntryOutput { reg: ret_reg, ty: ret_ty, semantic: move ret_sem, span: fspan })
+    }
+    for eo in l.entry_out_params {
+        entry_outputs.push(EntryOutput { reg: eo.reg, ty: eo.ty, semantic: eo.semantic.clone(), span: eo.span })
+    }
+    for eo in entry_outputs {
+        declare_entry_output(mut l, eo.ty, eo.semantic, eo.span)?
+    }
+
+    // Copy inputs into entry parameter temps before running body.
+    let dcount = l.in_decls.len()
+    for di in 0u64..dcount {
+        let d = l.in_decls[di]
+        let src: Opnd = if d.scalar_sys is .Some(k) {
+            opnd_sys0_scalar(k)
+        } else if d.reg_kind == REG_INPUT {
+            opnd_reg_swiz(REG_INPUT, d.reg_idx, SWIZ_XYZW, .None)
+        } else {
+            opnd_sys0_swiz(d.reg_kind, SWIZ_XYZW)
+        }
+        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d.dst_temp, d.mask), src], NO_EX)
+    }
+
+    run_entry_body(mut l, body.view_of(), ret_ty, ret_reg, entry_outputs.view_of(), fspan)?
+    pop_scope(mut l)
+}
+
+priv fn bind_entry_input(
+    mut l: Lowerer,
+    ty: u32,
+    reg: u32,
+    sem: Option<str>,
+    interp: Interp,
+    sp: Span,
+) fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Struct(sid) => {
+            let fcount = l.env.structs[sid.to_u64()].fields.len()
+            let def_interp = Interp {}
+            for fi in 0u64..fcount {
+                let fty = l.env.structs[sid.to_u64()].fields[fi].ty
+                let fro = l.env.structs[sid.to_u64()].fields[fi].reg_offset
+                let fsem = l.env.structs[sid.to_u64()].fields[fi].semantic.clone()
+                let finterp = l.env.structs[sid.to_u64()].fields[fi].interp
+                let eff = if finterp != def_interp { finterp } else { interp }
+                bind_entry_input(mut l, fty, reg + fro, fsem, eff, sp)?
+            }
+        }
+        .Scalar(s) | .Vec { scalar: s, .. } => {
+            let n = type_lanes(l.env, ty) ?? 1u8
+            let mask = mask_for(n)
+            let .Some(raw) = sem else {
+                fail l_diag(l, sp, "entrypoint input requires a semantic")
+            }
+            let (sname, sidx) = split_semantic(raw)
+            let up = ascii_upper(sname)
+            if l.profile.stage == .Compute {
+                let (rk, dcl_mask, scalar_sys): (u32, u8, bool) = match up {
+                    "SV_DISPATCHTHREADID" => (REG_DISPATCH_ID, 7u8, false)
+                    "SV_GROUPID" => (REG_GROUP_ID, 7u8, false)
+                    "SV_GROUPTHREADID" => (REG_THREAD_ID, 7u8, false)
+                    "SV_GROUPINDEX" => (REG_FLAT_ID, 1u8, true)
+                    _ => fail l_diag(l, sp, "unsupported compute input semantic '$raw'")
+                }
+                if l.used_cs_sys.insert(rk) {
+                    l.in_decls.push(InputDecl {
+                        reg_kind: rk
+                        reg_idx: 0u32
+                        dim0: .None
+                        mask: mask & dcl_mask
+                        dcl_op: OP_DCL_INPUT
+                        dcl_flags: 0u32
+                        sysval: .None
+                        scalar_sys: if scalar_sys { .Some(rk) } else { .None }
+                        dst_temp: reg
+                    })
+                    return
+                }
+                fail l_diag(l, sp, "duplicate compute input semantic '$raw'")
+            }
+            let vreg = l.next_in_reg
+            l.next_in_reg += 1u32
+            let is_ps = l.profile.stage == .Pixel
+            let (sysval, dcl_op, dcl_flags, comp_s): (u32, u32, u32, Scalar) = if !is_ps {
+                match up {
+                    "SV_VERTEXID" => (6u32, OP_DCL_INPUT_SGV, 0u32, .Uint)
+                    "SV_INSTANCEID" => (8u32, OP_DCL_INPUT_SGV, 0u32, .Uint)
+                    _ => {
+                        if up.starts_with("SV_") {
+                            fail l_unsup(l, sp, "vertex input semantic '$raw'")
+                        }
+                        (0u32, OP_DCL_INPUT, 0u32, s)
+                    }
+                }
+            } else {
+                match up {
+                    "SV_POSITION" => (1u32, OP_DCL_INPUT_PS_SIV, 4u32 << 11, .Float)
+                    "SV_RENDERTARGETARRAYINDEX" => (4u32, OP_DCL_INPUT_PS_SIV, 1u32 << 11, .Uint)
+                    "SV_VIEWPORTARRAYINDEX" => (5u32, OP_DCL_INPUT_PS_SIV, 1u32 << 11, .Uint)
+                    "SV_PRIMITIVEID" => (7u32, OP_DCL_INPUT_PS_SGV, 1u32 << 11, .Uint)
+                    "SV_ISFRONTFACE" => (9u32, OP_DCL_INPUT_PS_SGV, 1u32 << 11, .Uint)
+                    "SV_SAMPLEINDEX" => (10u32, OP_DCL_INPUT_PS_SGV, 1u32 << 11, .Uint)
+                    "SV_COVERAGE" | "SV_INNERCOVERAGE" | "SV_BARYCENTRICS" => {
+                        fail l_unsup(l, sp, "pixel input semantic '$raw'")
+                    }
+                    _ => {
+                        if up.starts_with("SV_") {
+                            fail l_unsup(l, sp, "pixel input semantic '$raw'")
+                        }
+                        (0u32, OP_DCL_INPUT_PS, interp_mode(interp, s == .Float) << 11, s)
+                    }
+                }
+            }
+            l.sig_inputs.push(SigRow {
+                semantic_name: move sname
+                semantic_index: sidx
+                system_value: sysval
+                component_type: scalar_sig_component(comp_s)
+                register: vreg
+                mask
+                rw_mask: mask
+            })
+            l.in_decls.push(InputDecl {
+                reg_kind: REG_INPUT
+                reg_idx: vreg
+                dim0: .None
+                mask
+                dcl_op
+                dcl_flags
+                sysval: if sysval != 0u32 { .Some(sysval) } else { .None }
+                scalar_sys: .None
+                dst_temp: reg
+            })
+        }
+        _ => fail l_unsup(l, sp, "array or matrix in shader signature")
+    }
+}
+
+priv fn declare_entry_output(mut l: Lowerer, ty: u32, sem: Option<str>, sp: Span) fails { HlslError } {
+    match env_kind(l.env, ty) {
+        .Struct(sid) => {
+            let fcount = l.env.structs[sid.to_u64()].fields.len()
+            for fi in 0u64..fcount {
+                let fty = l.env.structs[sid.to_u64()].fields[fi].ty
+                let fsem = l.env.structs[sid.to_u64()].fields[fi].semantic.clone()
+                declare_entry_output(mut l, fty, fsem, sp)?
+            }
+        }
+        .Scalar(s) | .Vec { scalar: s, .. } => {
+            if l.profile.stage == .Compute {
+                fail l_diag(l, sp, "compute entrypoint must return void")
+            }
+            let n = type_lanes(l.env, ty) ?? 1u8
+            let mask = mask_for(n)
+            let .Some(raw) = sem else {
+                fail l_diag(l, sp, "entrypoint output requires a semantic")
+            }
+            let (sname, sidx) = split_semantic(raw)
+            let up = ascii_upper(sname)
+            let is_ps = l.profile.stage == .Pixel
+            let (oreg, sysval, dcl_op, trailing_sv, comp_s): (u32, u32, u32, Option<u32>, Scalar) = if !is_ps {
+                match up {
+                    "SV_POSITION" => {
+                        let r = l.next_out_reg
+                        l.next_out_reg += 1u32
+                        (r, 1u32, OP_DCL_OUTPUT_SIV, .Some(1u32), .Float)
+                    }
+                    "SV_RENDERTARGETARRAYINDEX" => {
+                        let r = l.next_out_reg
+                        l.next_out_reg += 1u32
+                        (r, 4u32, OP_DCL_OUTPUT_SIV, .Some(4u32), .Uint)
+                    }
+                    "SV_VIEWPORTARRAYINDEX" => {
+                        let r = l.next_out_reg
+                        l.next_out_reg += 1u32
+                        (r, 5u32, OP_DCL_OUTPUT_SIV, .Some(5u32), .Uint)
+                    }
+                    _ => {
+                        if up.starts_with("SV_") {
+                            fail l_unsup(l, sp, "vertex output semantic '$raw'")
+                        }
+                        let r = l.next_out_reg
+                        l.next_out_reg += 1u32
+                        (r, 0u32, OP_DCL_OUTPUT, .None, s)
+                    }
+                }
+            } else {
+                match up {
+                    "SV_TARGET" => {
+                        if sidx >= 8u32 {
+                            fail l_diag(l, sp, "SV_Target index must be 0..7")
+                        }
+                        // native_dxbc requires SV_TargetN to occupy oN.
+                        (sidx, 64u32, OP_DCL_OUTPUT, .None, s)
+                    }
+                    "SV_DEPTH" => (std.u32.MAX, 65u32, OP_DCL_OUTPUT, .None, .Float)
+                    "SV_DEPTHGREATEREQUAL" | "SV_DEPTHLESSEQUAL" | "SV_COVERAGE" | "SV_STENCILREF" => {
+                        fail l_unsup(l, sp, "pixel output semantic '$raw'")
+                    }
+                    _ => fail l_diag(l, sp, "invalid pixel output semantic '$raw'")
+                }
+            }
+            for row in l.sig_outputs {
+                if row.register == oreg && (row.mask & mask) != 0u8 {
+                    fail l_diag(l, sp, "duplicate output semantic '$raw'")
+                }
+            }
+            l.sig_outputs.push(SigRow {
+                semantic_name: move sname
+                semantic_index: sidx
+                system_value: sysval
+                component_type: scalar_sig_component(comp_s)
+                register: oreg
+                mask
+                rw_mask: 0u8
+            })
+            l.out_decls.push(OutputDecl { reg_idx: oreg, mask, dcl_op, sysval: trailing_sv })
+        }
+        _ => fail l_unsup(l, sp, "array or matrix in shader output signature")
+    }
+}
+
+priv fn copy_outputs_flat(mut l: Lowerer, ty: u32, reg: u32, mut idx: u64) {
+    match env_kind(l.env, ty) {
+        .Struct(sid) => {
+            let fcount = l.env.structs[sid.to_u64()].fields.len()
+            for fi in 0u64..fcount {
+                let fty = l.env.structs[sid.to_u64()].fields[fi].ty
+                let fro = l.env.structs[sid.to_u64()].fields[fi].reg_offset
+                copy_outputs_flat(mut l, fty, reg + fro, mut idx)
+            }
+        }
+        .Array { elem, count } => {
+            let er = type_reg_slots(l.env, elem)
+            for i in 0u32..count {
+                copy_outputs_flat(mut l, elem, reg + i * er, mut idx)
+            }
+        }
+        .Scalar(_) | .Vec { .. } => {
+            let o = l.out_decls[idx]
+            idx += 1u64
+            let dst: Opnd = if o.reg_idx == std.u32.MAX {
+                opnd_depth_scalar()
+            } else {
+                opnd_reg_mask(REG_OUTPUT, o.reg_idx, o.mask)
+            }
+            cb_emit(mut l.code, OP_MOV, 0u32, [dst, opnd_tmp_src(reg, SWIZ_XYZW)], NO_EX)
+        }
+        _ => {}
+    }
+}
+
+priv fn emit_entry_epilogue(mut l: Lowerer, outputs: [EntryOutput]) {
+    let idx: u64 = 0u64
+    for eo in outputs {
+        copy_outputs_flat(mut l, eo.ty, eo.reg, mut idx)
+    }
+    cb_emit(mut l.code, OP_RET, 0u32, NO_OPS, NO_EX)
+}
+
+priv fn emit_io_and_temp_decls(l: Lowerer, mut hdr: CodeBuf) {
+    for d in l.in_decls {
+        let opnd: Opnd = if d.scalar_sys is .Some(k) {
+            opnd_sys0_scalar(k)
+        } else if d.dim0 is .Some(d0) {
+            opnd_reg2_mask(d.reg_kind, d0, d.reg_idx, d.mask)
+        } else if d.reg_kind == REG_INPUT || d.reg_kind == REG_VPC {
+            opnd_reg_mask(d.reg_kind, d.reg_idx, d.mask)
+        } else {
+            opnd_sys0_mask(d.reg_kind, d.mask)
+        }
+        if d.sysval is .Some(sv) {
+            cb_emit(mut hdr, d.dcl_op, d.dcl_flags, [opnd], [sv])
+        } else {
+            cb_emit(mut hdr, d.dcl_op, d.dcl_flags, [opnd], NO_EX)
+        }
+    }
+    for o in l.out_decls {
+        let opnd: Opnd = if o.reg_idx == std.u32.MAX {
+            opnd_depth_scalar()
+        } else {
+            opnd_reg_mask(REG_OUTPUT, o.reg_idx, o.mask)
+        }
+        if o.sysval is .Some(sv) {
+            cb_emit(mut hdr, o.dcl_op, 0u32, [opnd], [sv])
+        } else {
+            cb_emit(mut hdr, o.dcl_op, 0u32, [opnd], NO_EX)
+        }
+    }
+    if l.next_temp > 0u32 {
+        cb_emit(mut hdr, OP_DCL_TEMPS, 0u32, NO_OPS, [l.next_temp])
+    }
+    for slot in 0u64..l.xtemps.len() {
+        let (count, comps) = l.xtemps[slot]
+        cb_emit(mut hdr, OP_DCL_INDEXABLE_TEMP, 0u32, NO_OPS, [slot.to_u32(), count, comps])
+    }
+}
+
+priv fn finish_lower(l: Lowerer, flags1: u32) -> Vec<u8> fails { HlslError } {
+    if l.next_temp > 4096u32 {
+        fail .Diagnostic { message: "error: shader uses ${l.next_temp} temps (max 4096)" }
+    }
+    let hdr = code_buf_new()
+    if l.profile.stage == .Hull {
+        cb_emit(mut hdr, OP_HS_DECLS, 0u32, NO_OPS, NO_EX)
+    }
+    let gflags: u32 = 0u32
+    if l.early_depth {
+        gflags |= 0x2000u32
+    }
+    let any_raw_struct = for r in l.resources {
+        if r.used {
+            let is_rs = r.kind is .StructuredBuffer { .. }
+                | .ByteAddressBuffer
+                | .RwStructuredBuffer { .. }
+                | .AppendStructuredBuffer { .. }
+                | .ConsumeStructuredBuffer { .. }
+                | .RwByteAddressBuffer
+            if is_rs {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if any_raw_struct {
+        gflags |= 0x4000u32
+    }
+    if gflags != 0u32 {
+        cb_emit(mut hdr, OP_DCL_GLOBAL_FLAGS, gflags, NO_OPS, NO_EX)
+    }
+    if !l.icb_data.is_empty() {
+        if l.icb_data.len() > 4096u64 {
+            fail .Diagnostic { message: "error: static constant buffer exceeds 4096 vectors" }
+        }
+        cb_emit_icb(mut hdr, l.icb_data.view_of())
+    }
+    let cb_metas: Vec<CbMeta> = []
+    for cb in l.cbs {
+        if !cb.used {
+            continue
+        }
+        let dcl_f = if cb.dynamic { 0x800u32 } else { 0u32 }
+        cb_emit(mut hdr, OP_DCL_CB, dcl_f, [opnd_cb_decl(cb.slot, cb.vectors)], NO_EX)
+        cb_metas.push(CbMeta { name: cb.name.clone(), slot: cb.slot, vectors: cb.vectors, vars: cb.vars.clone() })
+    }
+    let res_metas: Vec<ResMeta> = []
+    for r in l.resources {
+        if !r.used {
+            continue
+        }
+        match r.kind {
+            .Sampler | .SamplerComparison => {
+                cb_emit(mut hdr, OP_DCL_SAMPLER, 0u32, [opnd_reg_none(REG_SAMPLER, r.slot)], NO_EX)
+            }
+            .Stream { .. } | .InputPatch { .. } | .OutputPatch { .. } => continue
+            .Buffer { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE, 1u32 << 11, [opnd_reg_none(REG_RESOURCE, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .Texture2D { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE, 3u32 << 11, [opnd_reg_none(REG_RESOURCE, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .TextureCube { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE, 6u32 << 11, [opnd_reg_none(REG_RESOURCE, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .Texture2DArray { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE, 8u32 << 11, [opnd_reg_none(REG_RESOURCE, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .ByteAddressBuffer => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE_RAW, 0u32, [opnd_reg_none(REG_RESOURCE, r.slot)], NO_EX)
+            }
+            .StructuredBuffer { .. } => {
+                cb_emit(mut hdr, OP_DCL_RESOURCE_STRUCTURED, 0u32, [opnd_reg_none(REG_RESOURCE, r.slot)], [r.stride])
+            }
+            .RwBuffer { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_UAV_TYPED, 1u32 << 11, [opnd_reg_none(REG_UAV, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .RwTexture2D { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_UAV_TYPED, 3u32 << 11, [opnd_reg_none(REG_UAV, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .RwTexture2DArray { elem, .. } => {
+                cb_emit(mut hdr, OP_DCL_UAV_TYPED, 8u32 << 11, [opnd_reg_none(REG_UAV, r.slot)], [scalar_res_return_word(elem)])
+            }
+            .RwByteAddressBuffer => {
+                cb_emit(mut hdr, OP_DCL_UAV_RAW, 0u32, [opnd_reg_none(REG_UAV, r.slot)], NO_EX)
+            }
+            .RwStructuredBuffer { .. }
+            | .AppendStructuredBuffer { .. }
+            | .ConsumeStructuredBuffer { .. } => {
+                let flags = if r.has_opc || r.used_counter { OP_FLAG_OPC_COUNTER } else { 0u32 }
+                cb_emit(mut hdr, OP_DCL_UAV_STRUCTURED, flags, [opnd_reg_none(REG_UAV, r.slot)], [r.stride])
+            }
+        }
+        res_metas.push(ResMeta {
+            name: r.name.clone()
+            slot: r.slot
+            kind: r.kind
+            used_counter: r.used_counter
+            has_opc: r.has_opc
+            stride: r.stride
+        })
+    }
+    for sh in l.shared {
+        cb_emit(mut hdr, OP_DCL_TGSM_RAW, 0u32, [opnd_reg_none(REG_TGSM, sh.id)], [sh.bytes])
+    }
+    if l.gs is .Some(gs) {
+        cb_emit(mut hdr, OP_DCL_GS_INPUT_PRIM, gs.input_prim << 11, NO_OPS, NO_EX)
+        cb_emit(mut hdr, OP_DCL_GS_OUTPUT_TOPO, gs.output_topo << 11, NO_OPS, NO_EX)
+        cb_emit(mut hdr, OP_DCL_MAX_OUT, 0u32, NO_OPS, [gs.max_verts])
+        if gs.instances is .Some(k) {
+            cb_emit(mut hdr, OP_DCL_GS_INSTANCES, 0u32, NO_OPS, [k])
+        }
+    }
+    if l.tess is .Some(t) {
+        cb_emit(mut hdr, OP_DCL_IN_CP_COUNT, t.in_cp << 11, NO_OPS, NO_EX)
+        if l.profile.stage == .Hull {
+            cb_emit(mut hdr, OP_DCL_OUT_CP_COUNT, t.out_cp << 11, NO_OPS, NO_EX)
+        }
+        cb_emit(mut hdr, OP_DCL_TESS_DOMAIN, t.domain << 11, NO_OPS, NO_EX)
+        if l.profile.stage == .Hull {
+            cb_emit(mut hdr, OP_DCL_TESS_PARTITIONING, t.partitioning << 11, NO_OPS, NO_EX)
+            cb_emit(mut hdr, OP_DCL_TESS_OUT_PRIM, t.output_prim << 11, NO_OPS, NO_EX)
+            if t.max_tessfactor is .Some(mf) {
+                cb_emit(mut hdr, OP_DCL_HS_MAX_TESSFACTOR, 0u32, NO_OPS, [std.f32.to_bits(mf)])
+            }
+        }
+    }
+    if l.profile.stage != .Hull {
+        emit_io_and_temp_decls(l, mut hdr)
+    }
+    if l.thread_group is .Some(tg) {
+        cb_emit(mut hdr, OP_DCL_THREAD_GROUP, 0u32, NO_OPS, [tg[0], tg[1], tg[2]])
+    }
+    let rts0_opt: Option<[u8]> = match l.embedded_rts0 {
+        .Some(rb) => .Some(rb.view_of())
+        .None => .None
+    }
+    finalize_dxbc(
+        l.profile,
+        flags1,
+        l.sig_inputs.view_of(),
+        l.sig_outputs.view_of(),
+        l.sig_patch_constants.view_of(),
+        rts0_opt,
+        cb_metas.view_of(),
+        res_metas.view_of(),
+        l.env,
+        hdr.words.view_of(),
+        l.code.words.view_of(),
+    )?
+}

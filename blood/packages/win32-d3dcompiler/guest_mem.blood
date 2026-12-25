@@ -1,0 +1,144 @@
+/// Internal checked arithmetic and unaligned-safe guest-memory helpers for `win32_d3dcompiler`.
+namespace win32_d3dcompiler
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Return `true` iff `[addr, addr + len)` is non-null (when `len > 0`) and does not wrap `u64`.
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if addr == 0 {
+        return false
+    }
+    checked_add64(addr, len - 1).is_some()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, val)
+    true
+}
+
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, val)
+    true
+}
+
+priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+priv fn guest_read_vec(
+    addr: u64,
+    len: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len > max_len || !is_valid_guest_span(addr, len) {
+        return .None
+    }
+    if len == 0 {
+        return .Some(Vec.new())
+    }
+    let buf = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.view_of_mut(), len)
+    .Some(move buf)
+}
+
+priv fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || !is_valid_guest_span(addr, 16) {
+        return .None
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    port_guest_mem.GuestMemSys.read_into(addr, mut raw, 16)
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+/// Zero a nullable 64-bit output pointer slot if non-null and non-wrapping.
+priv fn zero_opt_out_ptr(pp_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if pp_va != 0 && is_valid_guest_span(pp_va, 8) {
+        port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
+    }
+}
+
+/// Validate and zero a required 64-bit output pointer slot (`*pp_va = 0`).
+priv fn init_req_out_ptr(pp_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0 || !is_valid_guest_span(pp_va, 8) {
+        return false
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0)
+    true
+}
+
+priv fn encode_header_tag(kind: u64, slot_idx: u32, generation: u32) -> u64 {
+    (generation.to_u64() << 32) | ((kind & 0xFF) << 24) | (slot_idx.to_u64() & 0x00FF_FFFF)
+}
+
+priv fn alloc_com_header(
+    mut state: D3DCompilerState,
+    iface: ComInterface,
+    tag: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vtbl = state.vtable_va(iface)
+    if vtbl == 0 {
+        return .None
+    }
+    let .Ok(hdr_va) = try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, COM_HEADER_SIZE) else {
+        return .None
+    }
+    if !guest_wr_u64(hdr_va, vtbl) || !guest_wr_u64(hdr_va + 8, tag) {
+        let _ = (try state.heap.free(hdr_va)).is_ok()
+        return .None
+    }
+    .Some(hdr_va)
+}
+
+priv fn poison_and_free_header(
+    mut state: D3DCompilerState,
+    hdr_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if hdr_va == 0 {
+        return
+    }
+    let _ = guest_wr_u64(hdr_va, 0)
+    let _ = guest_wr_u64(hdr_va + 8, 0)
+    let _ = (try state.heap.free(hdr_va)).is_ok()
+}

@@ -1,0 +1,291 @@
+/// Flat-arena HLSL AST for SM 4/5 shader compilation.
+///
+/// All `TypeSpec`, `Expr`, `Stmt`, and top-level item nodes live in dense `Vec`
+/// arenas inside `Module` addressed by `u32` indices, avoiding recursive enums.
+namespace hlsl_dxbc
+
+priv const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Hash, Default)
+priv struct Interp {
+    nointerpolation: bool = false
+    noperspective: bool = false
+    centroid: bool = false
+    sample: bool = false
+}
+
+priv fn interp_mode(it: Interp, is_float: bool) -> u32 {
+    if !is_float || it.nointerpolation {
+        return 1u32
+    }
+    if it.sample {
+        if it.noperspective { 7u32 } else { 6u32 }
+    } else if it.noperspective {
+        if it.centroid { 5u32 } else { 4u32 }
+    } else if it.centroid {
+        3u32
+    } else {
+        2u32
+    }
+}
+
+@derive(Copy, Eq, Hash, Default)
+priv struct Qualifiers {
+    is_static: bool = false
+    is_const: bool = false
+    is_uniform: bool = false
+    is_groupshared: bool = false
+    row_major: Option<bool> = .None
+    interp: Interp = Interp {}
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ParamDir {
+    In
+    Out
+    InOut
+}
+
+@derive(Copy, Eq)
+priv enum TypeArg {
+    Type(u32) // index into Module.type_specs
+    Int(u32)
+}
+
+priv struct TypeSpec {
+    name: str
+    args: Vec<TypeArg>
+    quals: Qualifiers
+    span: Span
+}
+
+priv enum BindingKind {
+    Semantic(str)
+    Register { prefix: u8, index: u32, space: u32 }
+    PackOffset { reg: u32, comp: u8 }
+}
+
+priv struct Binding {
+    kind: BindingKind
+    span: Span
+}
+
+priv struct StructField {
+    ty: u32 // TypeSpec index
+    name: str
+    dims: Vec<Option<u32>> // optional Expr index
+    bindings: Vec<Binding>
+    span: Span
+}
+
+priv struct StructDef {
+    name: str
+    fields: Vec<StructField>
+    span: Span
+}
+
+priv struct CBufferDef {
+    name: str
+    bindings: Vec<Binding>
+    fields: Vec<StructField>
+    span: Span
+}
+
+priv struct VarDecl {
+    ty: u32 // TypeSpec index
+    name: str
+    dims: Vec<Option<u32>>
+    bindings: Vec<Binding>
+    init: Option<u32> // optional Expr index
+    span: Span
+}
+
+priv struct TypedefDef {
+    name: str
+    ty: u32
+    dims: Vec<Option<u32>>
+}
+
+priv struct Attr {
+    name: str
+    args: Vec<u32> // Expr indices
+    span: Span
+}
+
+priv struct Param {
+    dir: ParamDir
+    gs_prim: Option<u32>
+    ty: u32 // TypeSpec index
+    name: str
+    dims: Vec<Option<u32>>
+    bindings: Vec<Binding>
+    default_expr: Option<u32>
+    span: Span
+}
+
+priv struct FuncDef {
+    attrs: Vec<Attr>
+    ret: u32 // TypeSpec index
+    name: str
+    params: Vec<Param>
+    ret_bindings: Vec<Binding>
+    body: Option<Vec<u32>> // Stmt indices
+    span: Span
+}
+
+@derive(Copy, Eq)
+priv enum ItemRef {
+    Struct(u32)
+    CBuffer(u32)
+    Global(u32)
+    Function(u32)
+    Typedef(u32)
+}
+
+priv struct SwitchCase {
+    label: Option<u32> // Expr index
+    stmts: Vec<u32>    // Stmt indices
+    span: Span
+}
+
+priv enum Stmt {
+    Block(Vec<u32>)
+    Vars(Vec<u32>) // indices into Module.var_decls
+    Expr(u32)
+    If { cond: u32, then_br: u32, else_br: Option<u32>, span: Span }
+    While { cond: u32, body: u32, span: Span }
+    DoWhile { body: u32, cond: u32, span: Span }
+    For { init: Option<u32>, cond: Option<u32>, step: Option<u32>, body: u32, span: Span }
+    Switch { expr: u32, cases: Vec<SwitchCase>, span: Span }
+    Break(Span)
+    Continue(Span)
+    Return { value: Option<u32>, span: Span }
+    Discard(Span)
+    Empty
+}
+
+@derive(Copy, Eq, Hash)
+priv enum UnOp {
+    Plus
+    Neg
+    Not
+    BitNot
+    PreInc
+    PreDec
+    PostInc
+    PostDec
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    LogAnd
+    LogOr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Comma
+}
+
+@derive(Copy, Eq, Hash)
+priv enum AssignOp {
+    Set
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+}
+
+priv enum ExprKind {
+    Int(i64)
+    Uint(u64)
+    Float(u64) // IEEE-754 f64 bits
+    Bool(bool)
+    Str(str)
+    Ident(str)
+    InitList(Vec<u32>)
+    Unary { op: UnOp, sub: u32 }
+    Binary { op: BinOp, lhs: u32, rhs: u32 }
+    Assign { op: AssignOp, lhs: u32, rhs: u32 }
+    Ternary { cond: u32, then_e: u32, else_e: u32 }
+    Cast { ty: u32, sub: u32 }
+    Call { callee: str, args: Vec<u32> }
+    Method { obj: u32, name: str, args: Vec<u32> }
+    Member { obj: u32, name: str }
+    Index { obj: u32, index: u32 }
+}
+
+priv struct Expr {
+    kind: ExprKind
+    span: Span
+}
+
+priv struct Module {
+    files: Vec<str>
+    items: Vec<ItemRef>
+    type_specs: Vec<TypeSpec>
+    var_decls: Vec<VarDecl>
+    structs: Vec<StructDef>
+    cbuffers: Vec<CBufferDef>
+    typedefs: Vec<TypedefDef>
+    funcs: Vec<FuncDef>
+    exprs: Vec<Expr>
+    stmts: Vec<Stmt>
+}
+
+priv fn module_new(move files: Vec<str>) -> Module {
+    Module {
+        files: move files
+        items: []
+        type_specs: []
+        var_decls: []
+        structs: []
+        cbuffers: []
+        typedefs: []
+        funcs: []
+        exprs: []
+        stmts: []
+    }
+}
+
+priv fn mod_add_type_spec(mut md: Module, move ts: TypeSpec) -> u32 {
+    let id = md.type_specs.len().to_u32()
+    md.type_specs.push(move ts)
+    id
+}
+
+priv fn mod_add_var_decl(mut md: Module, move vd: VarDecl) -> u32 {
+    let id = md.var_decls.len().to_u32()
+    md.var_decls.push(move vd)
+    id
+}
+
+priv fn mod_add_expr(mut md: Module, move e: Expr) -> u32 {
+    let id = md.exprs.len().to_u32()
+    md.exprs.push(move e)
+    id
+}
+
+priv fn mod_add_stmt(mut md: Module, move s: Stmt) -> u32 {
+    let id = md.stmts.len().to_u32()
+    md.stmts.push(move s)
+    id
+}

@@ -1,0 +1,695 @@
+/// Clean-room MIT/Apache-2.0 Win64 COM objects for `D3DLoadModule`
+/// (`ID3D11Module`, `ID3D11ModuleInstance`) and `D3DCreateLinker`
+/// (`ID3D11Linker`), backed by `hlsl_dxbc`.
+namespace win32_d3dcompiler
+
+// `ID3D11Module` vtable slot indices (`<d3d11shader.h>`)
+pub const MODULE_SLOT_QUERY_INTERFACE: u64 = 0
+pub const MODULE_SLOT_ADD_REF: u64 = 1
+pub const MODULE_SLOT_RELEASE: u64 = 2
+pub const MODULE_SLOT_CREATE_INSTANCE: u64 = 3
+
+// `ID3D11ModuleInstance` vtable slot indices (`<d3d11shader.h>`)
+pub const MI_SLOT_QUERY_INTERFACE: u64 = 0
+pub const MI_SLOT_ADD_REF: u64 = 1
+pub const MI_SLOT_RELEASE: u64 = 2
+pub const MI_SLOT_BIND_CONSTANT_BUFFER: u64 = 3
+pub const MI_SLOT_BIND_CONSTANT_BUFFER_BY_NAME: u64 = 4
+pub const MI_SLOT_BIND_RESOURCE: u64 = 5
+pub const MI_SLOT_BIND_RESOURCE_BY_NAME: u64 = 6
+pub const MI_SLOT_BIND_SAMPLER: u64 = 7
+pub const MI_SLOT_BIND_SAMPLER_BY_NAME: u64 = 8
+pub const MI_SLOT_BIND_UAV: u64 = 9
+pub const MI_SLOT_BIND_UAV_BY_NAME: u64 = 10
+pub const MI_SLOT_BIND_RESOURCE_AS_UAV: u64 = 11
+pub const MI_SLOT_BIND_RESOURCE_AS_UAV_BY_NAME: u64 = 12
+
+// `ID3D11Linker` vtable slot indices (`<d3d11shader.h>`)
+pub const LINKER_SLOT_QUERY_INTERFACE: u64 = 0
+pub const LINKER_SLOT_ADD_REF: u64 = 1
+pub const LINKER_SLOT_RELEASE: u64 = 2
+pub const LINKER_SLOT_LINK: u64 = 3
+pub const LINKER_SLOT_USE_LIBRARY: u64 = 4
+pub const LINKER_SLOT_ADD_CLIP_PLANE_FROM_CBUFFER: u64 = 5
+
+priv struct ModuleObj {
+    header_va: u64
+    refcount: u32
+    module_data: hlsl_dxbc.ShaderModule
+}
+
+priv struct ModuleSlot {
+    generation: u32
+    entry: Option<ModuleObj>
+}
+
+priv struct ModuleInstanceObj {
+    header_va: u64
+    refcount: u32
+    instance: hlsl_dxbc.ModuleInstance
+}
+
+priv struct ModuleInstanceSlot {
+    generation: u32
+    entry: Option<ModuleInstanceObj>
+}
+
+priv struct LinkerObj {
+    header_va: u64
+    refcount: u32
+    /// Retained `(slot, generation, header_va)` handles to `ID3D11ModuleInstance` objects.
+    libraries: Vec<(u32, u32, u64)>
+    clip_planes: Vec<(u32, u32)>
+}
+
+priv struct LinkerSlot {
+    generation: u32
+    entry: Option<LinkerObj>
+}
+
+priv fn map_bind_status(st: hlsl_dxbc.BindStatus) -> i32 {
+    match st {
+        .Ok => S_OK
+        .NotFound => S_FALSE
+        .InvalidArg => E_INVALIDARG
+        .Failed => E_FAIL
+    }
+}
+
+priv fn map_link_err_hr(err: hlsl_dxbc.LinkError) -> i32 {
+    if err.is_invalid_arg() {
+        E_INVALIDARG
+    } else if err.is_unsupported() {
+        E_NOTIMPL
+    } else {
+        E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generational slot helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_module_slot(mut state: D3DCompilerState) -> Option<(u32, u32)> {
+    if state.free_modules.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.modules.replace(idx, ModuleSlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.modules.replace(idx, ModuleSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.modules.len()
+    if idx >= MAX_COM_SLOTS { return .None }
+    state.modules.push(ModuleSlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_module_slot(mut state: D3DCompilerState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.modules.len() { return }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.modules.replace(idx, ModuleSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse { state.free_modules.push(slot_idx) }
+}
+
+priv fn take_module(mut state: D3DCompilerState, this_va: u64) -> Option<(u32, u32, ModuleObj)> {
+    if state.destroyed || this_va == 0 { return .None }
+    let .Some(.Module { slot, generation }) = state.objects.lookup(this_va) else { return .None }
+    let idx = slot.to_u64()
+    if idx >= state.modules.len() { return .None }
+    let .Some(peek) = state.modules.get_view(idx) else { return .None }
+    if peek.generation != generation || peek.entry.is_none() { return .None }
+    let .Ok(s) = try state.modules.replace(idx, ModuleSlot { generation, entry: .None }) else { return .None }
+    let .Some(obj) = s.entry else { return .None }
+    if obj.header_va != this_va {
+        put_module(mut state, slot, generation, move obj)
+        return .None
+    }
+    .Some((slot, generation, move obj))
+}
+
+priv fn put_module(mut state: D3DCompilerState, slot_idx: u32, gen: u32, move obj: ModuleObj) {
+    let _ = (try state.modules.replace(slot_idx.to_u64(), ModuleSlot { generation: gen, entry: .Some(move obj) })).is_ok()
+}
+
+priv fn alloc_mi_slot(mut state: D3DCompilerState) -> Option<(u32, u32)> {
+    if state.free_module_instances.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.module_instances.replace(idx, ModuleInstanceSlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.module_instances.replace(idx, ModuleInstanceSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.module_instances.len()
+    if idx >= MAX_COM_SLOTS { return .None }
+    state.module_instances.push(ModuleInstanceSlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_mi_slot(mut state: D3DCompilerState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.module_instances.len() { return }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.module_instances.replace(idx, ModuleInstanceSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse { state.free_module_instances.push(slot_idx) }
+}
+
+priv fn take_mi(mut state: D3DCompilerState, this_va: u64) -> Option<(u32, u32, ModuleInstanceObj)> {
+    if state.destroyed || this_va == 0 { return .None }
+    let .Some(.ModuleInstance { slot, generation }) = state.objects.lookup(this_va) else { return .None }
+    let idx = slot.to_u64()
+    if idx >= state.module_instances.len() { return .None }
+    let .Some(peek) = state.module_instances.get_view(idx) else { return .None }
+    if peek.generation != generation || peek.entry.is_none() { return .None }
+    let .Ok(s) = try state.module_instances.replace(idx, ModuleInstanceSlot { generation, entry: .None }) else { return .None }
+    let .Some(obj) = s.entry else { return .None }
+    if obj.header_va != this_va {
+        put_mi(mut state, slot, generation, move obj)
+        return .None
+    }
+    .Some((slot, generation, move obj))
+}
+
+priv fn put_mi(mut state: D3DCompilerState, slot_idx: u32, gen: u32, move obj: ModuleInstanceObj) {
+    let _ = (try state.module_instances.replace(
+        slot_idx.to_u64(),
+        ModuleInstanceSlot { generation: gen, entry: .Some(move obj) },
+    )).is_ok()
+}
+
+priv fn alloc_linker_slot(mut state: D3DCompilerState) -> Option<(u32, u32)> {
+    if state.free_linkers.try_pop() is .Some(reused) {
+        let idx = reused.to_u64()
+        let .Ok(prev) = try state.linkers.replace(idx, LinkerSlot { generation: 0, entry: .None }) else {
+            return .None
+        }
+        let gen = prev.generation
+        let _ = (try state.linkers.replace(idx, LinkerSlot { generation: gen, entry: .None })).is_ok()
+        return .Some((reused, gen))
+    }
+    let idx = state.linkers.len()
+    if idx >= MAX_COM_SLOTS { return .None }
+    state.linkers.push(LinkerSlot { generation: 0, entry: .None })
+    .Some((idx.to_u32(), 0u32))
+}
+
+priv fn recycle_linker_slot(mut state: D3DCompilerState, slot_idx: u32, old_gen: u32) {
+    let idx = slot_idx.to_u64()
+    if idx >= state.linkers.len() { return }
+    let can_reuse = old_gen < std.u32.MAX
+    let next_gen = if can_reuse { old_gen + 1 } else { std.u32.MAX }
+    let _ = (try state.linkers.replace(idx, LinkerSlot { generation: next_gen, entry: .None })).is_ok()
+    if can_reuse { state.free_linkers.push(slot_idx) }
+}
+
+priv fn take_linker(mut state: D3DCompilerState, this_va: u64) -> Option<(u32, u32, LinkerObj)> {
+    if state.destroyed || this_va == 0 { return .None }
+    let .Some(.Linker { slot, generation }) = state.objects.lookup(this_va) else { return .None }
+    let idx = slot.to_u64()
+    if idx >= state.linkers.len() { return .None }
+    let .Some(peek) = state.linkers.get_view(idx) else { return .None }
+    if peek.generation != generation || peek.entry.is_none() { return .None }
+    let .Ok(s) = try state.linkers.replace(idx, LinkerSlot { generation, entry: .None }) else { return .None }
+    let .Some(obj) = s.entry else { return .None }
+    if obj.header_va != this_va {
+        put_linker(mut state, slot, generation, move obj)
+        return .None
+    }
+    .Some((slot, generation, move obj))
+}
+
+priv fn put_linker(mut state: D3DCompilerState, slot_idx: u32, gen: u32, move obj: LinkerObj) {
+    let _ = (try state.linkers.replace(slot_idx.to_u64(), LinkerSlot { generation: gen, entry: .Some(move obj) })).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Exported entry points (`D3DLoadModule`, `D3DCreateLinker`)
+// ---------------------------------------------------------------------------
+
+/// `D3DLoadModule(pSrcData, cbSrcDataSize, ppModule)`.
+pub fn d3d_load_module_ex(
+    mut state: D3DCompilerState,
+    src_va: u64,
+    src_size: u64,
+    pp_module: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_module) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let src = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    let parsed = match (try hlsl_dxbc.ShaderModule.parse(src.view_of())) {
+        .Ok(m) => move m
+        .Err(e) => return map_link_err_hr(e)
+    }
+    let .Some((slot_idx, gen)) = alloc_module_slot(mut state) else {
+        return E_OUTOFMEMORY
+    }
+    let tag = encode_header_tag(KIND_MODULE, slot_idx, gen)
+    let .Some(hdr_va) = alloc_com_header(mut state, .Module, tag) else {
+        recycle_module_slot(mut state, slot_idx, gen)
+        return E_OUTOFMEMORY
+    }
+    put_module(mut state, slot_idx, gen, ModuleObj { header_va: hdr_va, refcount: 1u32, module_data: move parsed })
+    state.objects.insert(hdr_va, .Module { slot: slot_idx, generation: gen })
+    state.live_modules += 1u64
+    let _ = guest_wr_u64(pp_module, hdr_va)
+    S_OK
+}
+
+/// `D3DCreateLinker(ppLinker)`.
+pub fn d3d_create_linker_ex(
+    mut state: D3DCompilerState,
+    pp_linker: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_linker) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some((slot_idx, gen)) = alloc_linker_slot(mut state) else {
+        return E_OUTOFMEMORY
+    }
+    let tag = encode_header_tag(KIND_LINKER, slot_idx, gen)
+    let .Some(hdr_va) = alloc_com_header(mut state, .Linker, tag) else {
+        recycle_linker_slot(mut state, slot_idx, gen)
+        return E_OUTOFMEMORY
+    }
+    put_linker(mut state, slot_idx, gen, LinkerObj {
+        header_va: hdr_va
+        refcount: 1u32
+        libraries: []
+        clip_planes: []
+    })
+    state.objects.insert(hdr_va, .Linker { slot: slot_idx, generation: gen })
+    state.live_linkers += 1u64
+    let _ = guest_wr_u64(pp_linker, hdr_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `ID3D11Module` COM methods
+// ---------------------------------------------------------------------------
+
+pub fn module_query_interface(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 || !is_valid_guest_span(ppv_va, 8) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0)
+    let .Some((slot, gen, obj)) = take_module(mut state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        put_module(mut state, slot, gen, move obj)
+        return E_POINTER
+    }
+    if iid != IID_IUnknown && iid != IID_ID3D11Module {
+        put_module(mut state, slot, gen, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refcount == std.u32.MAX {
+        put_module(mut state, slot, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.refcount += 1u32
+    put_module(mut state, slot, gen, move obj)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+pub fn module_add_ref(mut state: D3DCompilerState, this_va: u64) -> u32 {
+    let .Some((slot, gen, obj)) = take_module(mut state, this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+    let rc = obj.refcount
+    put_module(mut state, slot, gen, move obj)
+    rc
+}
+
+pub fn module_release(mut state: D3DCompilerState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot, gen, obj)) = take_module(mut state, this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        put_module(mut state, slot, gen, move obj)
+        return rem
+    }
+    let hdr_va = obj.header_va
+    let _ = state.objects.remove(hdr_va)
+    poison_and_free_header(mut state, hdr_va)
+    recycle_module_slot(mut state, slot, gen)
+    state.live_modules -= 1u64
+    0u32
+}
+
+pub fn module_create_instance(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    ns_va: u64,
+    pp_instance: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_instance) { return E_INVALIDARG }
+    let ns_opt: Option<str> = if ns_va != 0 {
+        match (try win32_rt_base.read_cstr_u8(ns_va, MAX_REFLECT_NAME_BYTES)) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        .None
+    }
+    let .Some((slot, gen, obj)) = take_module(mut state, this_va) else { return E_INVALIDARG }
+    let inst_res = try obj.module_data.create_instance(ns_opt)
+    put_module(mut state, slot, gen, move obj)
+    let inst = match inst_res {
+        .Ok(i) => move i
+        .Err(e) => return map_link_err_hr(e)
+    }
+    let .Some((mi_slot, mi_gen)) = alloc_mi_slot(mut state) else { return E_OUTOFMEMORY }
+    let tag = encode_header_tag(KIND_MODULE_INSTANCE, mi_slot, mi_gen)
+    let .Some(hdr_va) = alloc_com_header(mut state, .ModuleInstance, tag) else {
+        recycle_mi_slot(mut state, mi_slot, mi_gen)
+        return E_OUTOFMEMORY
+    }
+    put_mi(mut state, mi_slot, mi_gen, ModuleInstanceObj { header_va: hdr_va, refcount: 1u32, instance: move inst })
+    state.objects.insert(hdr_va, .ModuleInstance { slot: mi_slot, generation: mi_gen })
+    state.live_module_instances += 1u64
+    let _ = guest_wr_u64(pp_instance, hdr_va)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `ID3D11ModuleInstance` COM methods
+// ---------------------------------------------------------------------------
+
+pub fn mi_query_interface(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 || !is_valid_guest_span(ppv_va, 8) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0)
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        put_mi(mut state, slot, gen, move obj)
+        return E_POINTER
+    }
+    if iid != IID_IUnknown && iid != IID_ID3D11ModuleInstance {
+        put_mi(mut state, slot, gen, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refcount == std.u32.MAX {
+        put_mi(mut state, slot, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.refcount += 1u32
+    put_mi(mut state, slot, gen, move obj)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+pub fn mi_add_ref(mut state: D3DCompilerState, this_va: u64) -> u32 {
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+    let rc = obj.refcount
+    put_mi(mut state, slot, gen, move obj)
+    rc
+}
+
+pub fn mi_release(mut state: D3DCompilerState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        put_mi(mut state, slot, gen, move obj)
+        return rem
+    }
+    let hdr_va = obj.header_va
+    let _ = state.objects.remove(hdr_va)
+    poison_and_free_header(mut state, hdr_va)
+    recycle_mi_slot(mut state, slot, gen)
+    state.live_module_instances -= 1u64
+    0u32
+}
+
+priv fn mi_read_name(name_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 { return .None }
+    (try win32_rt_base.read_cstr_u8(name_va, MAX_REFLECT_NAME_BYTES)).ok()
+}
+
+pub fn mi_bind_constant_buffer(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    src_slot: u32,
+    dst_slot: u32,
+    cb_dst_offset: u32,
+) -> i32 {
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_constant_buffer(src_slot, dst_slot, cb_dst_offset)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+pub fn mi_bind_constant_buffer_by_name(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    name_va: u64,
+    dst_slot: u32,
+    cb_dst_offset: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = mi_read_name(name_va) else { return E_INVALIDARG }
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_constant_buffer_by_name(name, dst_slot, cb_dst_offset)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+pub fn mi_bind_range(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    cls: u8,
+    src_slot: u32,
+    dst_slot: u32,
+    count: u32,
+) -> i32 {
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_range(cls, src_slot, dst_slot, count)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+pub fn mi_bind_by_name(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    cls: u8,
+    name_va: u64,
+    dst_slot: u32,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = mi_read_name(name_va) else { return E_INVALIDARG }
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_by_name(cls, name, dst_slot, count)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+pub fn mi_bind_resource_as_uav(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    src_srv_slot: u32,
+    dst_uav_slot: u32,
+    count: u32,
+) -> i32 {
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_resource_as_uav(src_srv_slot, dst_uav_slot, count)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+pub fn mi_bind_resource_as_uav_by_name(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    name_va: u64,
+    dst_uav_slot: u32,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = mi_read_name(name_va) else { return E_INVALIDARG }
+    let .Some((slot, gen, obj)) = take_mi(mut state, this_va) else { return E_INVALIDARG }
+    let st = obj.instance.bind_resource_as_uav_by_name(name, dst_uav_slot, count)
+    put_mi(mut state, slot, gen, move obj)
+    map_bind_status(st)
+}
+
+// ---------------------------------------------------------------------------
+// `ID3D11Linker` COM methods
+// ---------------------------------------------------------------------------
+
+pub fn linker_query_interface(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0 || !is_valid_guest_span(ppv_va, 8) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0)
+    let .Some((slot, gen, obj)) = take_linker(mut state, this_va) else { return E_INVALIDARG }
+    let .Some(iid) = guest_read_guid(riid_va) else {
+        put_linker(mut state, slot, gen, move obj)
+        return E_POINTER
+    }
+    if iid != IID_IUnknown && iid != IID_ID3D11Linker {
+        put_linker(mut state, slot, gen, move obj)
+        return E_NOINTERFACE
+    }
+    if obj.refcount == std.u32.MAX {
+        put_linker(mut state, slot, gen, move obj)
+        return E_OUTOFMEMORY
+    }
+    obj.refcount += 1u32
+    put_linker(mut state, slot, gen, move obj)
+    let _ = guest_wr_u64(ppv_va, this_va)
+    S_OK
+}
+
+pub fn linker_add_ref(mut state: D3DCompilerState, this_va: u64) -> u32 {
+    let .Some((slot, gen, obj)) = take_linker(mut state, this_va) else { return 0u32 }
+    if obj.refcount < std.u32.MAX { obj.refcount += 1u32 }
+    let rc = obj.refcount
+    put_linker(mut state, slot, gen, move obj)
+    rc
+}
+
+pub fn linker_release(mut state: D3DCompilerState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((slot, gen, obj)) = take_linker(mut state, this_va) else { return 0u32 }
+    if obj.refcount > 1u32 {
+        obj.refcount -= 1u32
+        let rem = obj.refcount
+        put_linker(mut state, slot, gen, move obj)
+        return rem
+    }
+    let hdr_va = obj.header_va
+    let retained = obj.libraries.clone()
+    let _ = state.objects.remove(hdr_va)
+    poison_and_free_header(mut state, hdr_va)
+    recycle_linker_slot(mut state, slot, gen)
+    state.live_linkers -= 1u64
+    for (_, _, mi_va) in retained {
+        let _ = mi_release(mut state, mi_va)
+    }
+    0u32
+}
+
+pub fn linker_use_library(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    lib_mi_va: u64,
+) -> i32 {
+    let .Some(.ModuleInstance { slot: mi_slot, generation: mi_gen }) = state.objects.lookup(lib_mi_va) else {
+        return E_INVALIDARG
+    }
+    let .Some((slot, gen, obj)) = take_linker(mut state, this_va) else { return E_INVALIDARG }
+    for (ls, lg, _) in obj.libraries {
+        if ls == mi_slot && lg == mi_gen {
+            put_linker(mut state, slot, gen, move obj)
+            return E_FAIL
+        }
+    }
+    if obj.libraries.len() >= hlsl_dxbc.MAX_LINK_LIBRARIES {
+        put_linker(mut state, slot, gen, move obj)
+        return E_FAIL
+    }
+    if mi_add_ref(mut state, lib_mi_va) == 0u32 {
+        put_linker(mut state, slot, gen, move obj)
+        return E_INVALIDARG
+    }
+    obj.libraries.push((mi_slot, mi_gen, lib_mi_va))
+    put_linker(mut state, slot, gen, move obj)
+    S_OK
+}
+
+pub fn linker_add_clip_plane_from_cbuffer(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    cb_slot: u32,
+    cb_entry: u32,
+) -> i32 {
+    if cb_slot >= hlsl_dxbc.MAX_CLIP_CBUFFER_SLOT || cb_entry >= hlsl_dxbc.MAX_CLIP_CBUFFER_ENTRY {
+        return E_INVALIDARG
+    }
+    let .Some((slot, gen, obj)) = take_linker(mut state, this_va) else { return E_INVALIDARG }
+    if obj.clip_planes.len() >= hlsl_dxbc.MAX_CLIP_PLANES {
+        put_linker(mut state, slot, gen, move obj)
+        return E_FAIL
+    }
+    for (cs, ce) in obj.clip_planes {
+        if cs == cb_slot && ce == cb_entry {
+            put_linker(mut state, slot, gen, move obj)
+            return E_FAIL
+        }
+    }
+    obj.clip_planes.push((cb_slot, cb_entry))
+    put_linker(mut state, slot, gen, move obj)
+    S_OK
+}
+
+pub fn linker_link(
+    mut state: D3DCompilerState,
+    this_va: u64,
+    entry_va: u64,
+    entry_name_va: u64,
+    target_name_va: u64,
+    flags: u32,
+    pp_shader_blob: u64,
+    pp_error_buffer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    zero_opt_out_ptr(pp_error_buffer)
+    if !init_req_out_ptr(pp_shader_blob) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    let .Some(entry_name) = mi_read_name(entry_name_va) else { return E_INVALIDARG }
+    let .Some(target_name) = mi_read_name(target_name_va) else { return E_INVALIDARG }
+    let .Some((l_slot, l_gen, l_obj)) = take_linker(mut state, this_va) else { return E_INVALIDARG }
+    let lib_handles = l_obj.libraries.clone()
+    let clips = l_obj.clip_planes.clone()
+    put_linker(mut state, l_slot, l_gen, move l_obj)
+
+    let .Some((e_slot, e_gen, e_obj)) = take_mi(mut state, entry_va) else { return E_INVALIDARG }
+    let entry_inst = e_obj.instance.clone_instance()
+    put_mi(mut state, e_slot, e_gen, move e_obj)
+
+    let libs: Vec<hlsl_dxbc.ModuleInstance> = Vec.with_capacity(lib_handles.len())
+    for (_, _, lib_va) in lib_handles {
+        let .Some((ms, mg, mobj)) = take_mi(mut state, lib_va) else {
+            write_opt_error_blob(mut state, pp_error_buffer, "error: registered library instance is no longer valid")
+            return E_FAIL
+        }
+        libs.push(mobj.instance.clone_instance())
+        put_mi(mut state, ms, mg, move mobj)
+    }
+
+    let linked = match (try hlsl_dxbc.link_module_instance(
+        entry_inst, entry_name, target_name, flags, libs.view_of(), clips.view_of(),
+    )) {
+        .Ok(b) => move b
+        .Err(err) => {
+            write_opt_error_blob(mut state, pp_error_buffer, err.message())
+            return map_link_err_hr(err)
+        }
+    }
+    return_blob_vec(mut state, linked.view_of(), pp_shader_blob)
+}

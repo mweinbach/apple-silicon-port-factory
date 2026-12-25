@@ -1,0 +1,762 @@
+/// Statement, top-level expression dispatch, rvalue postfix, and inlined
+/// user-function call lowering.
+namespace hlsl_dxbc
+
+priv fn lower_stmt(mut l: Lowerer, stmt_id: u32) fails { HlslError } {
+    l.last_stmt_exited = false
+    let stmt_copy = l.md.stmts[stmt_id.to_u64()].clone()
+    match stmt_copy {
+        .Empty => {}
+        .Block(stmts) => {
+            push_scope(mut l)
+            for s in stmts {
+                lower_stmt(mut l, s)?
+                if l.last_stmt_exited {
+                    break
+                }
+            }
+            pop_scope(mut l)
+        }
+        .Vars(decls) => {
+            for did in decls {
+                let vspec = l.md.var_decls[did.to_u64()].ty
+                let vname = l.md.var_decls[did.to_u64()].name.clone()
+                let vspan = l.md.var_decls[did.to_u64()].span
+                let vinit = l.md.var_decls[did.to_u64()].init
+                let vquals = l.md.type_specs[vspec.to_u64()].quals
+                let ty = resolve_var_decl_type(mut l, did)?
+                if vquals.is_static && vquals.is_const {
+                    register_const(mut l, vname, ty, vinit, vspan)?
+                    continue
+                }
+                let slots = type_reg_slots(l.env, ty)
+                if l.dyn_locals.contains(vname) && contains_array(l.env, ty) {
+                    let slot = alloc_xtemp(mut l, slots, vspan)?
+                    if vinit is .Some(init_id) {
+                        let tmp = alloc_temps(mut l, slots)
+                        zero_temps(mut l, tmp, slots)
+                        init_temp(mut l, ty, tmp, init_id, vspan)?
+                        for i in 0u32..slots {
+                            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_xtemp_dst(slot, i, 15u8, .None), opnd_tmp_src(tmp + i, SWIZ_XYZW)], NO_EX)
+                        }
+                    } else if slots <= 64u32 {
+                        for i in 0u32..slots {
+                            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_xtemp_dst(slot, i, 15u8, .None), opnd_imm1(0u32)], NO_EX)
+                        }
+                    }
+                    insert_local(mut l, vname, .IdxLocal { slot, ty })
+                } else {
+                    let reg = alloc_temps(mut l, slots)
+                    zero_temps(mut l, reg, slots)
+                    if vinit is .Some(init_id) {
+                        init_temp(mut l, ty, reg, init_id, vspan)?
+                    }
+                    insert_local(mut l, vname, .Local { reg, ty })
+                }
+            }
+        }
+        .Expr(eid) => {
+            let _ = lower_expr(mut l, eid)?
+        }
+        .If { cond, then_br, else_br, span } => {
+            let c = lower_bool_scalar(mut l, cond, span)?
+            cb_emit(mut l.code, OP_IF, OP_FLAG_TEST_NZ, [opnd_tmp_sel1(c, 0u8)], NO_EX)
+            lower_stmt(mut l, then_br)?
+            let then_exit = l.last_stmt_exited
+            let else_exit: bool = if else_br is .Some(eb) {
+                cb_emit(mut l.code, OP_ELSE, 0u32, NO_OPS, NO_EX)
+                lower_stmt(mut l, eb)?
+                l.last_stmt_exited
+            } else {
+                false
+            }
+            cb_emit(mut l.code, OP_ENDIF, 0u32, NO_OPS, NO_EX)
+            l.last_stmt_exited = then_exit && else_exit
+        }
+        .While { cond, body, span } => {
+            cb_emit(mut l.code, OP_LOOP, 0u32, NO_OPS, NO_EX)
+            l.ctrl_stack.push(.Loop { step: .None, do_cond: .None })
+            let c = lower_bool_scalar(mut l, cond, span)?
+            cb_emit(mut l.code, OP_BREAKC, 0u32, [opnd_tmp_sel1(c, 0u8)], NO_EX)
+            lower_stmt(mut l, body)?
+            let _ = l.ctrl_stack.try_pop()
+            cb_emit(mut l.code, OP_ENDLOOP, 0u32, NO_OPS, NO_EX)
+            emit_propagate_ret_flag(mut l)
+            l.last_stmt_exited = false
+        }
+        .DoWhile { body, cond, span } => {
+            cb_emit(mut l.code, OP_LOOP, 0u32, NO_OPS, NO_EX)
+            l.ctrl_stack.push(.Loop { step: .None, do_cond: .Some(cond) })
+            lower_stmt(mut l, body)?
+            let c = lower_bool_scalar(mut l, cond, span)?
+            cb_emit(mut l.code, OP_BREAKC, 0u32, [opnd_tmp_sel1(c, 0u8)], NO_EX)
+            let _ = l.ctrl_stack.try_pop()
+            cb_emit(mut l.code, OP_ENDLOOP, 0u32, NO_OPS, NO_EX)
+            emit_propagate_ret_flag(mut l)
+            l.last_stmt_exited = false
+        }
+        .For { init, cond, step, body, span } => {
+            push_scope(mut l)
+            if init is .Some(init_sid) {
+                lower_stmt(mut l, init_sid)?
+            }
+            cb_emit(mut l.code, OP_LOOP, 0u32, NO_OPS, NO_EX)
+            l.ctrl_stack.push(.Loop { step, do_cond: .None })
+            if cond is .Some(cid) {
+                let b = lower_bool_scalar(mut l, cid, span)?
+                cb_emit(mut l.code, OP_BREAKC, 0u32, [opnd_tmp_sel1(b, 0u8)], NO_EX)
+            }
+            lower_stmt(mut l, body)?
+            if !l.last_stmt_exited {
+                if step is .Some(ste) {
+                    let _ = lower_expr(mut l, ste)?
+                }
+            }
+            let _ = l.ctrl_stack.try_pop()
+            cb_emit(mut l.code, OP_ENDLOOP, 0u32, NO_OPS, NO_EX)
+            pop_scope(mut l)
+            emit_propagate_ret_flag(mut l)
+            l.last_stmt_exited = false
+        }
+        .Switch { expr, cases, span } => {
+            let v = lower_as(mut l, expr, TY_INT, span)?
+            cb_emit(mut l.code, OP_SWITCH, 0u32, [opnd_tmp_sel1(v.reg, 0u8)], NO_EX)
+            l.ctrl_stack.push(.Switch)
+            let seen_vals: Set<u32> = Set.new()
+            let seen_default = false
+            let ccount = cases.len()
+            for ci in 0u64..ccount {
+                let cspan = cases[ci].span
+                if cases[ci].label is .Some(le) {
+                    let val = i64_to_u32_bits(eval_const_i64(mut l, le)?)
+                    if !seen_vals.insert(val) {
+                        fail l_diag(l, cspan, "duplicate switch case label")
+                    }
+                    cb_emit(mut l.code, OP_CASE, 0u32, [opnd_imm1(val)], NO_EX)
+                } else {
+                    if seen_default {
+                        fail l_diag(l, cspan, "duplicate default label")
+                    }
+                    seen_default = true
+                    cb_emit(mut l.code, OP_DEFAULT, 0u32, NO_OPS, NO_EX)
+                }
+                if cases[ci].stmts.is_empty() {
+                    continue
+                }
+                let exited = false
+                let ended_with_jump = false
+                for s in cases[ci].stmts {
+                    lower_stmt(mut l, s)?
+                    exited = l.last_stmt_exited
+                    ended_with_jump = l.md.stmts[s.to_u64()] is .Break(_) | .Continue(_) | .Return { .. }
+                    if exited {
+                        break
+                    }
+                }
+                if ci + 1u64 < ccount {
+                    if !exited {
+                        fail l_diag(l, cspan, "switch case fallthrough is not allowed in HLSL")
+                    }
+                    if !ended_with_jump {
+                        cb_emit(mut l.code, OP_BREAK, 0u32, NO_OPS, NO_EX)
+                    }
+                }
+            }
+            let _ = l.ctrl_stack.try_pop()
+            cb_emit(mut l.code, OP_ENDSWITCH, 0u32, NO_OPS, NO_EX)
+            emit_propagate_ret_flag(mut l)
+            l.last_stmt_exited = false
+        }
+        .Break(sp) => {
+            let ok = for k in l.ctrl_stack {
+                if k is .Loop { .. } | .Switch {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok {
+                fail l_diag(l, sp, "break outside loop or switch")
+            }
+            cb_emit(mut l.code, OP_BREAK, 0u32, NO_OPS, NO_EX)
+            l.last_stmt_exited = true
+        }
+        .Continue(sp) => {
+            let target: Option<(Option<u32>, Option<u32>)> = .None
+            let i = l.ctrl_stack.len()
+            while i > 0u64 {
+                i -= 1u64
+                if l.ctrl_stack[i] is .Loop { step, do_cond } {
+                    target = .Some((step, do_cond))
+                    break
+                }
+            }
+            let .Some((step, do_cond)) = target else {
+                fail l_diag(l, sp, "continue outside loop")
+            }
+            if step is .Some(st) {
+                let _ = lower_expr(mut l, st)?
+            }
+            if do_cond is .Some(dc) {
+                let c = lower_bool_scalar(mut l, dc, sp)?
+                cb_emit(mut l.code, OP_BREAKC, 0u32, [opnd_tmp_sel1(c, 0u8)], NO_EX)
+            }
+            cb_emit(mut l.code, OP_CONTINUE, 0u32, NO_OPS, NO_EX)
+            l.last_stmt_exited = true
+        }
+        .Discard(sp) => {
+            if l.profile.stage != .Pixel {
+                fail l_diag(l, sp, "discard is only valid in a pixel shader")
+            }
+            cb_emit(mut l.code, OP_DISCARD, OP_FLAG_TEST_NZ, [opnd_imm1(1u32)], NO_EX)
+            l.last_stmt_exited = false
+        }
+        .Return { value, span } => {
+            let is_entry = l.call_frames.len() == 1u64
+            let frame = l.call_frames[l.call_frames.len() - 1u64]
+            let is_void = frame.ret_ty == TY_VOID
+            match value {
+                .None => {
+                    if !is_void {
+                        fail l_diag(l, span, "non-void function must return a value")
+                    }
+                }
+                .Some(eid) => {
+                    if is_void {
+                        fail l_diag(l, span, "void function cannot return a value")
+                    }
+                    let v = lower_expr(mut l, eid)?
+                    let cv = convert_val(mut l, v, frame.ret_ty, span)?
+                    let slots = type_reg_slots(l.env, frame.ret_ty)
+                    copy_temps(mut l, frame.ret_reg, cv.reg, slots)
+                }
+            }
+            if is_entry {
+                let idx: u64 = 0u64
+                if !is_void {
+                    copy_outputs_flat(mut l, frame.ret_ty, frame.ret_reg, mut idx)
+                }
+                let ocount = l.entry_out_params.len()
+                for oi in 0u64..ocount {
+                    let oreg = l.entry_out_params[oi].reg
+                    let oty = l.entry_out_params[oi].ty
+                    copy_outputs_flat(mut l, oty, oreg, mut idx)
+                }
+                cb_emit(mut l.code, OP_RET, 0u32, NO_OPS, NO_EX)
+            } else if frame.wrapped {
+                if frame.ret_flag is .Some(rf) {
+                    if l.ctrl_stack.len() > frame.loop_depth_at_entry + 1u64 {
+                        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(rf, 1u8), opnd_imm1(1u32)], NO_EX)
+                    }
+                }
+                cb_emit(mut l.code, OP_BREAK, 0u32, NO_OPS, NO_EX)
+            }
+            l.last_stmt_exited = true
+        }
+    }
+}
+
+priv fn emit_propagate_ret_flag(mut l: Lowerer) {
+    if l.call_frames.is_empty() {
+        return
+    }
+    let f = l.call_frames[l.call_frames.len() - 1u64]
+    if f.ret_flag is .Some(rf) {
+        if l.ctrl_stack.len() > f.loop_depth_at_entry {
+            cb_emit(mut l.code, OP_BREAKC, OP_FLAG_TEST_NZ, [opnd_tmp_sel1(rf, 0u8)], NO_EX)
+        }
+    }
+}
+
+priv fn init_temp(mut l: Lowerer, ty: u32, reg: u32, init_id: u32, sp: Span) fails { HlslError } {
+    if l.md.exprs[init_id.to_u64()].kind is .InitList(raw_elems) {
+        let elems = raw_elems.clone()
+        match env_kind(l.env, ty) {
+            .Array { elem: elem_ty, count } => {
+                let er = type_reg_slots(l.env, elem_ty)
+                let lim = if elems.len() < count.to_u64() { elems.len() } else { count.to_u64() }
+                for i in 0u64..lim {
+                    init_temp(mut l, elem_ty, reg + i.to_u32() * er, elems[i], sp)?
+                }
+                return
+            }
+            .Struct(sid) => {
+                let fcount = l.env.structs[sid.to_u64()].fields.len()
+                let lim = if elems.len() < fcount { elems.len() } else { fcount }
+                for i in 0u64..lim {
+                    let fty = l.env.structs[sid.to_u64()].fields[i].ty
+                    let fro = l.env.structs[sid.to_u64()].fields[i].reg_offset
+                    init_temp(mut l, fty, reg + fro, elems[i], sp)?
+                }
+                return
+            }
+            _ => {}
+        }
+        let v = lower_constructor(mut l, ty, elems.view_of(), sp)?
+        copy_temps(mut l, reg, v.reg, type_reg_slots(l.env, ty))
+        return
+    }
+    let v = lower_expr(mut l, init_id)?
+    let cv = convert_val(mut l, v, ty, sp)?
+    copy_temps(mut l, reg, cv.reg, type_reg_slots(l.env, ty))
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn lower_bool_scalar(mut l: Lowerer, eid: u32, sp: Span) -> u32 fails { HlslError } {
+    let v = lower_expr(mut l, eid)?
+    if type_lanes(l.env, v.ty) != .Some(1u8) {
+        fail l_diag(l, sp, "condition must be a scalar")
+    }
+    let b = convert_val(mut l, v, TY_BOOL, sp)?
+    b.reg
+}
+
+priv fn lower_expr(mut l: Lowerer, eid: u32) -> Val fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let kind_copy = l.md.exprs[eid.to_u64()].kind.clone()
+    match kind_copy {
+        .Int(v) => val_new(imm_u32(mut l, i64_to_u32_bits(v)), TY_INT)
+        .Uint(v) => val_new(imm_u32(mut l, u64_to_u32_bits(v)), TY_UINT)
+        .Float(bits) => val_new(imm_f32(mut l, std.f64.from_bits(bits).to_f32()), TY_FLOAT)
+        .Bool(v) => val_new(imm_u32(mut l, bool_bits(v)), TY_BOOL)
+        .Str(_) => fail l_unsup(l, sp, "string literal expression")
+        .InitList(_) => fail l_diag(l, sp, "unexpected initializer list")
+        .Ident(name) => {
+            if lookup_sym(l, name) is .Some(.Const(.Scalar { scalar, bits })) {
+                return val_new(imm_u32(mut l, bits), scalar_type_id(scalar))
+            }
+            let p = lower_place(mut l, eid)?
+            load_place(mut l, p, sp)?
+        }
+        .Member { .. } | .Index { .. } => {
+            let save_words = l.code.words.len()
+            let save_op = l.code.last_opcode
+            let save_temps = l.next_temp
+            match (try lower_place(mut l, eid)) {
+                .Ok(p) => load_place(mut l, p, sp)?
+                .Err(_) => {
+                    l.code.words.truncate(save_words)
+                    l.code.last_opcode = save_op
+                    l.next_temp = save_temps
+                    lower_rvalue_postfix(mut l, eid)?
+                }
+            }
+        }
+        .Unary { op: uop, sub } => lower_unary(mut l, uop, sub, sp)?
+        .Binary { op: bop, lhs, rhs } => {
+            if bop == .Comma {
+                let _ = lower_expr(mut l, lhs)?
+                return lower_expr(mut l, rhs)?
+            }
+            let va = lower_expr(mut l, lhs)?
+            let vb = lower_expr(mut l, rhs)?
+            lower_bin_vals(mut l, bop, va, vb, sp)?
+        }
+        .Assign { op: aop, lhs, rhs } => lower_assign(mut l, aop, lhs, rhs, sp)?
+        .Ternary { cond, then_e, else_e } => lower_ternary(mut l, cond, then_e, else_e, sp)?
+        .Cast { ty: spec_id, sub } => {
+            let dst_ty = resolve_spec(mut l, spec_id)?
+            if env_kind(l.env, dst_ty) is .Struct(_) | .Array { .. } {
+                if (try eval_const_any(mut l, sub)) is .Ok((_, 0u32)) {
+                    let slots = type_reg_slots(l.env, dst_ty)
+                    let r = alloc_temps(mut l, slots)
+                    zero_temps(mut l, r, slots)
+                    return val_new(r, dst_ty)
+                }
+            }
+            let v = lower_expr(mut l, sub)?
+            convert_val(mut l, v, dst_ty, sp)?
+        }
+        .Call { callee, args } => {
+            let ctor_ty: Option<u32> = match parse_builtin_numeric(mut l.env, callee) {
+                .Some(t) => .Some(t)
+                .None => l.env.typedefs.lookup(callee)
+            }
+            if ctor_ty is .Some(ty) {
+                return lower_constructor(mut l, ty, args.view_of(), sp)?
+            }
+            if lower_intrinsic(mut l, callee, args.view_of(), sp)? is .Some(v) {
+                return v
+            }
+            lower_user_call(mut l, callee, args.view_of(), sp)?
+        }
+        .Method { obj, name, args } => {
+            if l.md.exprs[obj.to_u64()].kind is .Ident(vname) {
+                let vn = vname.clone()
+                if lookup_sym(l, vn) is .Some(.Stream { elem }) {
+                    if name == "Append" {
+                        if args.len() != 1u64 {
+                            fail l_diag(l, sp, "Append expects 1 argument")
+                        }
+                        let v = lower_as(mut l, args[0], elem, sp)?
+                        let idx: u64 = 0u64
+                        copy_outputs_flat(mut l, elem, v.reg, mut idx)
+                        cb_emit(mut l.code, OP_EMIT, 0u32, NO_OPS, NO_EX)
+                        return val_void()
+                    }
+                    if name == "RestartStrip" {
+                        if !args.is_empty() {
+                            fail l_diag(l, sp, "RestartStrip expects 0 arguments")
+                        }
+                        cb_emit(mut l.code, OP_CUT, 0u32, NO_OPS, NO_EX)
+                        return val_void()
+                    }
+                    fail l_diag(l, sp, "unknown stream method '.$name()'")
+                }
+            }
+            let save_words = l.code.words.len()
+            let save_op = l.code.last_opcode
+            let save_temps = l.next_temp
+            if (try lower_place(mut l, obj)) is .Ok(.Resource(ri)) {
+                return lower_resource_method(mut l, ri, name, args.view_of(), sp)?
+            }
+            l.code.words.truncate(save_words)
+            l.code.last_opcode = save_op
+            l.next_temp = save_temps
+            fail l_unsup(l, sp, "method call '.$name()'")
+        }
+    }
+}
+
+priv fn lower_rvalue_postfix(mut l: Lowerer, eid: u32) -> Val fails { HlslError } {
+    let sp = l.md.exprs[eid.to_u64()].span
+    let kind_copy = l.md.exprs[eid.to_u64()].kind.clone()
+    match kind_copy {
+        .Member { obj, name } => {
+            let v = lower_expr(mut l, obj)?
+            extract_member_val(mut l, v, name, sp)?
+        }
+        .Index { obj, index } => {
+            let v = lower_expr(mut l, obj)?
+            let idx_const = (try eval_const_i64(mut l, index)).ok()
+            match env_kind(l.env, v.ty) {
+                .Vec { scalar, lanes } => {
+                    if idx_const is .Some(k) {
+                        let lane = clamp_i64(k, 0i64, (lanes - 1u8).to_i64()).to_u8()
+                        let d = alloc_temp(mut l)
+                        cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, 1u8), opnd_tmp_src(v.reg, swiz_splat(lane))], NO_EX)
+                        val_new(d, scalar_type_id(scalar))
+                    } else {
+                        let iv = lower_as(mut l, index, TY_UINT, sp)?
+                        val_new(dynamic_vec_extract(mut l, v.reg, lanes, iv.reg), scalar_type_id(scalar))
+                    }
+                }
+                .Mat { scalar, rows, cols } => {
+                    if idx_const is .Some(k) {
+                        let row = clamp_i64(k, 0i64, (rows - 1u8).to_i64()).to_u32()
+                        let rty = env_vec(mut l.env, scalar, cols)
+                        val_new(v.reg + row, rty)
+                    } else {
+                        let iv = lower_as(mut l, index, TY_UINT, sp)?
+                        let rty = env_vec(mut l.env, scalar, cols)
+                        val_new(dynamic_mat_row_extract(mut l, v.reg, rows, cols, iv.reg), rty)
+                    }
+                }
+                .Array { elem, count } => {
+                    let .Some(k) = idx_const else {
+                        fail l_unsup(l, sp, "dynamic indexing of non-const array value")
+                    }
+                    let i = clamp_i64(k, 0i64, (count - 1u32).to_i64()).to_u32()
+                    val_new(v.reg + i * type_reg_slots(l.env, elem), elem)
+                }
+                _ => fail l_diag(l, sp, "cannot index this type")
+            }
+        }
+        _ => fail l_diag(l, sp, "unexpected postfix expression")
+    }
+}
+
+priv fn extract_member_val(mut l: Lowerer, v: Val, name: str, sp: Span) -> Val fails { HlslError } {
+    match env_kind(l.env, v.ty) {
+        .Struct(sid) => {
+            let fcount = l.env.structs[sid.to_u64()].fields.len()
+            for fi in 0u64..fcount {
+                if l.env.structs[sid.to_u64()].fields[fi].name == name {
+                    let fro = l.env.structs[sid.to_u64()].fields[fi].reg_offset
+                    let fty = l.env.structs[sid.to_u64()].fields[fi].ty
+                    return val_new(v.reg + fro, fty)
+                }
+            }
+            fail l_diag(l, sp, "unknown struct field '$name'")
+        }
+        .Scalar(s) | .Vec { scalar: s, .. } => {
+            let n = type_lanes(l.env, v.ty) ?? 1u8
+            let sw = parse_swizzle(l.md.files.view_of(), name, n, sp)?
+            let d = alloc_temp(mut l)
+            cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(d, mask_for(sw.len)), opnd_tmp_src(v.reg, swiz_to_arr(sw))], NO_EX)
+            let dty = env_vec(mut l.env, s, sw.len)
+            val_new(d, dty)
+        }
+        _ => fail l_diag(l, sp, "cannot access member '.$name'")
+    }
+}
+
+priv fn dynamic_vec_extract(mut l: Lowerer, vec_reg: u32, n: u8, idx_reg: u32) -> u32 {
+    let acc = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(acc, 1u8), opnd_tmp_src(vec_reg, SWIZ_XXXX)], NO_EX)
+    for lane in 1u8..n {
+        let cmp = alloc_temp(mut l)
+        let next = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_IEQ, 0u32, [opnd_tmp_dst(cmp, 1u8), opnd_tmp_src(idx_reg, SWIZ_XXXX), opnd_imm1(lane.to_u32())], NO_EX)
+        cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(next, 1u8), opnd_tmp_src(cmp, SWIZ_XXXX), opnd_tmp_src(vec_reg, swiz_splat(lane)), opnd_tmp_src(acc, SWIZ_XXXX)], NO_EX)
+        acc = next
+    }
+    acc
+}
+
+priv fn dynamic_mat_row_extract(mut l: Lowerer, mat_reg: u32, r: u8, c: u8, idx_reg: u32) -> u32 {
+    let m = mask_for(c)
+    let acc = alloc_temp(mut l)
+    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_tmp_dst(acc, m), opnd_tmp_src(mat_reg, SWIZ_XYZW)], NO_EX)
+    for row in 1u8..r {
+        let cmp = alloc_temp(mut l)
+        let next = alloc_temp(mut l)
+        cb_emit(mut l.code, OP_IEQ, 0u32, [opnd_tmp_dst(cmp, 1u8), opnd_tmp_src(idx_reg, SWIZ_XXXX), opnd_imm1(row.to_u32())], NO_EX)
+        cb_emit(mut l.code, OP_MOVC, 0u32, [opnd_tmp_dst(next, m), opnd_tmp_src(cmp, SWIZ_XXXX), opnd_tmp_src(mat_reg + row.to_u32(), SWIZ_XYZW), opnd_tmp_src(acc, SWIZ_XYZW)], NO_EX)
+        acc = next
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Inlined user-function calls
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Writeback {
+    place: Place
+    preg: u32
+    pty: u32
+    span: Span
+}
+
+priv fn lower_user_call(mut l: Lowerer, name: str, args: [u32], sp: Span) -> Val fails { HlslError } {
+    let best: Option<u32> = .None
+    for i in 0u64..l.func_indices.len() {
+        let fid = l.func_indices[i]
+        if l.md.funcs[fid.to_u64()].name != name {
+            continue
+        }
+        let plen = l.md.funcs[fid.to_u64()].params.len()
+        let min_args: u64 = 0u64
+        while min_args < plen && l.md.funcs[fid.to_u64()].params[min_args].default_expr.is_none() {
+            min_args += 1u64
+        }
+        if args.len() >= min_args && args.len() <= plen {
+            best = .Some(fid)
+            if args.len() == plen {
+                break
+            }
+        }
+    }
+    let .Some(fid) = best else {
+        fail l_diag(l, sp, "unknown function '$name'")
+    }
+    for active in l.call_stack {
+        if active == fid {
+            fail l_unsup(l, sp, "recursive call to '$name'")
+        }
+    }
+    let .Some(body) = l.md.funcs[fid.to_u64()].body.clone() else {
+        fail l_diag(l, sp, "function '$name' has no body")
+    }
+    let fn_dyn: Set<str> = Set.new()
+    collect_dyn_indexed_names(l.md, body.view_of(), l.const_scalars, mut fn_dyn)
+
+    let bound_params: Vec<(str, Symbol)> = []
+    let writebacks: Vec<Writeback> = []
+    let pcount = l.md.funcs[fid.to_u64()].params.len()
+    for pi in 0u64..pcount {
+        let pspec = l.md.funcs[fid.to_u64()].params[pi].ty
+        let pdir = l.md.funcs[fid.to_u64()].params[pi].dir
+        let pname = l.md.funcs[fid.to_u64()].params[pi].name.clone()
+        let pspan = l.md.funcs[fid.to_u64()].params[pi].span
+        let pdims = l.md.funcs[fid.to_u64()].params[pi].dims.clone()
+        let pdef = l.md.funcs[fid.to_u64()].params[pi].default_expr
+        let pty = resolve_with_dims(mut l, pspec, pdims.view_of())?
+        let arg_eid: u32 = if pi < args.len() {
+            args[pi]
+        } else {
+            let .Some(d) = pdef else { fail l_diag(l, sp, "missing argument for '$name'") }
+            d
+        }
+        let arg_span = l.md.exprs[arg_eid.to_u64()].span
+        let handled_res = false
+        match env_kind(l.env, pty) {
+            .Resource(.Stream { elem, .. }) => {
+                let ok_stream = if l.md.exprs[arg_eid.to_u64()].kind is .Ident(vn) {
+                    let vn_c = vn.clone()
+                    lookup_sym(l, vn_c) is .Some(.Stream { .. })
+                } else {
+                    false
+                }
+                if !ok_stream {
+                    fail l_diag(l, arg_span, "expected stream argument")
+                }
+                if !pname.is_empty() {
+                    bound_params.push((pname.clone(), .Stream { elem }))
+                }
+                handled_res = true
+            }
+            .Resource(.InputPatch { elem, count }) | .Resource(.OutputPatch { elem, count }) => {
+                pty = env_array(mut l.env, elem, count)
+            }
+            .Resource(_) => {
+                let pl = lower_place(mut l, arg_eid)?
+                let .Resource(ri) = pl else {
+                    fail l_diag(l, arg_span, "expected resource argument")
+                }
+                if !pname.is_empty() {
+                    bound_params.push((pname.clone(), .Resource(ri)))
+                }
+                handled_res = true
+            }
+            _ => {}
+        }
+        if handled_res {
+            continue
+        }
+        let slots = type_reg_slots(l.env, pty)
+        let preg = alloc_temps(mut l, slots)
+        zero_temps(mut l, preg, slots)
+        if pdir == .Out || pdir == .InOut {
+            let pl = lower_place(mut l, arg_eid)?
+            if pdir == .InOut {
+                let v = load_place(mut l, pl, arg_span)?
+                let cv = convert_val(mut l, v, pty, arg_span)?
+                copy_temps(mut l, preg, cv.reg, slots)
+            }
+            writebacks.push(Writeback { place: pl, preg, pty, span: arg_span })
+        } else {
+            let v = lower_expr(mut l, arg_eid)?
+            let cv = convert_val(mut l, v, pty, arg_span)?
+            copy_temps(mut l, preg, cv.reg, slots)
+        }
+        if !pname.is_empty() {
+            if pdir == .In && fn_dyn.contains(pname) && contains_array(l.env, pty) {
+                let xslot = alloc_xtemp(mut l, slots, pspan)?
+                for i in 0u32..slots {
+                    cb_emit(mut l.code, OP_MOV, 0u32, [opnd_xtemp_dst(xslot, i, 15u8, .None), opnd_tmp_src(preg + i, SWIZ_XYZW)], NO_EX)
+                }
+                bound_params.push((pname.clone(), .IdxLocal { slot: xslot, ty: pty }))
+            } else {
+                bound_params.push((pname.clone(), .Local { reg: preg, ty: pty }))
+            }
+        }
+    }
+
+    let ret_spec = l.md.funcs[fid.to_u64()].ret
+    let ret_ty = resolve_spec(mut l, ret_spec)?
+    let ret_reg: u32 = if ret_ty != TY_VOID {
+        let slots = type_reg_slots(l.env, ret_ty)
+        let r = alloc_temps(mut l, slots)
+        zero_temps(mut l, r, slots)
+        r
+    } else {
+        0u32
+    }
+    let (ret_count, ret_in_loop) = count_returns(l.md, body.view_of(), false)
+    let wrapped = ret_count > 1u64 || ret_in_loop || (ret_count == 1u64 && !matches_last_ret(l.md, body.view_of()))
+    let ret_flag: Option<u32> = if ret_in_loop { .Some(imm_u32(mut l, 0u32)) } else { .None }
+
+    // Functions see only globals (scope 0) plus their own parameters.
+    let saved_scopes = std.mem.replace(mut l.scopes, [])
+    let saved_dyn = std.mem.replace(mut l.dyn_locals, move fn_dyn)
+    l.scopes.push(saved_scopes[0].clone())
+    let param_scope: Map<str, Symbol> = Map.new()
+    for (pn, ps) in bound_params {
+        param_scope.insert(pn.clone(), ps)
+    }
+    l.scopes.push(move param_scope)
+    l.call_stack.push(fid)
+    let saved_ctrl_len = l.ctrl_stack.len()
+    l.call_frames.push(CallFrame {
+        ret_ty
+        ret_reg
+        wrapped
+        ret_flag
+        loop_depth_at_entry: saved_ctrl_len
+    })
+    if wrapped {
+        cb_emit(mut l.code, OP_LOOP, 0u32, NO_OPS, NO_EX)
+        l.ctrl_stack.push(.CallLoop)
+    }
+    let exited = false
+    for s in body {
+        lower_stmt(mut l, s)?
+        exited = l.last_stmt_exited
+        if exited {
+            break
+        }
+    }
+    if wrapped {
+        if !exited {
+            cb_emit(mut l.code, OP_BREAK, 0u32, NO_OPS, NO_EX)
+        }
+        let _ = l.ctrl_stack.try_pop()
+        cb_emit(mut l.code, OP_ENDLOOP, 0u32, NO_OPS, NO_EX)
+    }
+    let _ = l.call_frames.try_pop()
+    let _ = l.call_stack.try_pop()
+    l.dyn_locals = move saved_dyn
+    l.scopes = move saved_scopes
+
+    for wb in writebacks {
+        store_place(mut l, wb.place, val_new(wb.preg, wb.pty), wb.span)?
+    }
+    l.last_stmt_exited = false
+    val_new(ret_reg, ret_ty)
+}
+
+priv fn matches_last_ret(md: Module, stmts: [u32]) -> bool {
+    if stmts.is_empty() {
+        return false
+    }
+    let last = stmts[stmts.len() - 1u64]
+    md.stmts[last.to_u64()] is .Return { .. }
+}
+
+priv fn count_returns(md: Module, stmts: [u32], in_loop: bool) -> (u64, bool) {
+    let count: u64 = 0u64
+    let any_loop = false
+    for sid in stmts {
+        match md.stmts[sid.to_u64()] {
+            .Return { .. } => {
+                count += 1u64
+                if in_loop { any_loop = true }
+            }
+            .Block(b) => {
+                let (c, al) = count_returns(md, b.view_of(), in_loop)
+                count += c
+                if al { any_loop = true }
+            }
+            .If { then_br, else_br, .. } => {
+                let (c1, l1) = count_returns(md, [then_br], in_loop)
+                count += c1
+                if l1 { any_loop = true }
+                if else_br is .Some(eb) {
+                    let (c2, l2) = count_returns(md, [eb], in_loop)
+                    count += c2
+                    if l2 { any_loop = true }
+                }
+            }
+            .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } => {
+                let (c, al) = count_returns(md, [body], true)
+                count += c
+                if al { any_loop = true }
+            }
+            .Switch { cases, .. } => {
+                for ca in cases {
+                    let (c, al) = count_returns(md, ca.stmts.view_of(), true)
+                    count += c
+                    if al { any_loop = true }
+                }
+            }
+            _ => {}
+        }
+    }
+    (count, any_loop)
+}

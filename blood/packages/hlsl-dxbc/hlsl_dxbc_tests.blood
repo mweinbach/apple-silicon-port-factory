@@ -1,0 +1,308 @@
+/// Unit and round-trip tests for `hlsl_dxbc` verifying retail DXBC MD5
+/// signatures, strict container parsing (`dxbc_core`), SM 4/5 -> MSL
+/// translation (`native_dxbc`), standalone and embedded root signatures,
+/// `#line` diagnostics, honest unsupported rejections, and module linking.
+namespace hlsl_dxbc
+
+@derive(Show)
+priv enum TestErr {
+    Msg(str)
+}
+
+priv fn fail_msg(msg: str) -> TestErr {
+    TestErr.Msg(msg.clone())
+}
+
+priv fn verify_dxbc_and_translate_profile(
+    bytes: [u8],
+    expected_stage: shader_types.ShaderStage,
+    profile: shader_types.Profile,
+    emu: bool,
+) -> native_dxbc.Translation fails { TestErr } {
+    assert dxbc_core.verify_checksum(bytes)
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        fail fail_msg("Container.parse failed")
+    }
+    if (try c.validate_strict()).is_err() {
+        fail fail_msg("Container.validate_strict failed")
+    }
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = emu
+    let req = native_dxbc.CompileRequest.new(bytes, .None, opts)
+    req.expected_stage = .Some(expected_stage)
+    match (try native_dxbc.translate_with_profile(req, profile, false)) {
+        .Ok(tr) => move tr
+        .Err(e) => fail fail_msg("native_dxbc.translate failed: ${e.message()}")
+    }
+}
+
+priv fn assert_compiles_vs_ps_cs(
+    src: str,
+    entry: str,
+    target: str,
+    flags: u32,
+    stage: shader_types.ShaderStage,
+) -> Vec<u8> fails { TestErr } {
+    let outcome = match (try compile(src, "test.hlsl", entry, target, flags)) {
+        .Ok(o) => move o
+        .Err(e) => fail fail_msg("compile($entry, $target) failed: ${e.message()}")
+    }
+    let _ = verify_dxbc_and_translate_profile(outcome.bytecode.view_of(), stage, .Strict, false)?
+    outcome.bytecode
+}
+
+priv fn assert_compiles_compat(
+    src: str,
+    entry: str,
+    target: str,
+    flags: u32,
+    stage: shader_types.ShaderStage,
+) -> Vec<u8> fails { TestErr } {
+    let outcome = match (try compile(src, "test.hlsl", entry, target, flags)) {
+        .Ok(o) => move o
+        .Err(e) => fail fail_msg("compile($entry, $target) failed: ${e.message()}")
+    }
+    let _ = verify_dxbc_and_translate_profile(outcome.bytecode.view_of(), stage, .Compat, false)?
+    outcome.bytecode
+}
+
+priv fn assert_dxbc_valid_only(
+    src: str,
+    entry: str,
+    target: str,
+    flags: u32,
+) -> Vec<u8> fails { TestErr } {
+    let outcome = match (try compile(src, "test.hlsl", entry, target, flags)) {
+        .Ok(o) => move o
+        .Err(e) => fail fail_msg("compile($entry, $target) failed: ${e.message()}")
+    }
+    assert dxbc_core.verify_checksum(outcome.bytecode.view_of())
+    let .Ok(c) = try dxbc_core.Container.parse(outcome.bytecode.view_of()) else {
+        fail fail_msg("Container.parse failed")
+    }
+    assert (try c.validate_strict()).is_ok()
+    outcome.bytecode
+}
+
+test "compile d3d10_compile_shader_readback VS and PS and verify round-trip" {
+    let src = "cbuffer Params : register(b2) { float4 tint; };\nfloat4 VS(float4 p : POSITION) : SV_Position { return p; }\nfloat4 PS() : SV_Target { return tint; }\n"
+    let vs = assert_compiles_vs_ps_cs(src, "VS", "vs_4_0", 0u32, .Vertex)?
+    let ps = assert_compiles_vs_ps_cs(src, "PS", "ps_4_0", 0u32, .Fragment)?
+    let vc = dxbc_core.Container.parse(vs.view_of())?
+    assert vc.part(dxbc_core.FOURCC_SHDR).is_some()
+    assert vc.part(dxbc_core.FOURCC_ISG1).is_some()
+    assert vc.part(dxbc_core.FOURCC_OSG1).is_some()
+    assert vc.part(dxbc_core.FOURCC_RDEF).is_some()
+    let pc = dxbc_core.Container.parse(ps.view_of())?
+    let .Some(rbs) = pc.resource_bindings() else { fail fail_msg("missing resource bindings") }
+    assert rbs.len() == 1u64
+    assert rbs[0].range_type == 2u32 // CBV
+    assert rbs[0].lower_bound == 2u32
+}
+
+test "compile textured PS with cbuffer, sampler, comparison sampler, and control flow" {
+    let src = "cbuffer Frame : register(b0) { float4x4 mvp; float4 tint; float bias; };\nTexture2D<float4> albedo : register(t0);\nTexture2D<float> shadowMap : register(t1);\nSamplerState samp : register(s0);\nSamplerComparisonState cmpSamp : register(s1);\nstruct PSIn { float4 pos : SV_Position; float2 uv : TEXCOORD0; float3 shadowUv : TEXCOORD1; };\nfloat3 helper(float3 c, inout float k) {\n    if (k <= 0.0) { return c * 0.5; }\n    k = saturate(k);\n    return c * k;\n}\nfloat4 PSMain(PSIn i) : SV_Target0 {\n    float4 tex = albedo.Sample(samp, i.uv);\n    float sh = shadowMap.SampleCmpLevelZero(cmpSamp, i.shadowUv.xy, i.shadowUv.z);\n    float4 g = albedo.GatherRed(samp, i.uv);\n    float k = bias;\n    float3 rgb = helper(tex.rgb * tint.rgb + g.rgb * 0.01, k);\n    clip(tex.a - 0.1);\n    return float4(rgb * sh, tex.a);\n}\n"
+    let ps = assert_compiles_compat(src, "PSMain", "ps_5_0", 0u32, .Fragment)?
+    let c = dxbc_core.Container.parse(ps.view_of())?
+    assert c.part(dxbc_core.FOURCC_SHEX).is_some()
+    let .Some(rbs) = c.resource_bindings() else { fail fail_msg("missing bindings") }
+    assert rbs.len() == 5u64
+}
+
+test "compile VS with row_major and column_major matrices and static const ICB" {
+    let src = "cbuffer Xform : register(b0) { float4x4 m; };\nstatic const float4 kOff[2] = { float4(1, 0, 0, 0), float4(0, 1, 0, 0) };\nstruct VSIn { float3 pos : POSITION; uint vid : SV_VertexID; };\nstruct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\nVSOut main(VSIn v) {\n    VSOut o;\n    float4 p = mul(m, float4(v.pos, 1.0)) + kOff[v.vid & 1u];\n    o.pos = p;\n    o.uv = v.pos.xy;\n    return o;\n}\n"
+    let _ = assert_compiles_vs_ps_cs(src, "main", "vs_5_0", 0u32, .Vertex)?
+    let _ = assert_compiles_vs_ps_cs(src, "main", "vs_5_0", D3DCOMPILE_PACK_MATRIX_ROW_MAJOR, .Vertex)?
+}
+
+test "compile CS with groupshared, atomics, structured/raw buffers, counters, and dynamic local array" {
+    let src = "StructuredBuffer<uint> srcBuf : register(t0);\nRWStructuredBuffer<uint> dstBuf : register(u0);\nByteAddressBuffer rawIn : register(t1);\nRWByteAddressBuffer rawOut : register(u1);\nAppendStructuredBuffer<uint> appBuf : register(u2);\nConsumeStructuredBuffer<uint> conBuf : register(u3);\ngroupshared uint gsSum[8];\n[numthreads(8, 1, 1)]\nvoid CSMain(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {\n    uint lut[4] = { 3u, 5u, 7u, 11u };\n    gsSum[gtid.x] = srcBuf[tid.x] + lut[tid.x & 3u];\n    GroupMemoryBarrierWithGroupSync();\n    uint prev = 0u;\n    InterlockedAdd(gsSum[0], 1u, prev);\n    uint rawv = rawIn.Load(tid.x * 4u);\n    rawOut.Store(tid.x * 4u, rawv ^ prev);\n    uint idx = dstBuf.IncrementCounter();\n    uint popped = conBuf.Consume();\n    appBuf.Append(popped + idx);\n    uint cnt = 0u, stride = 0u;\n    dstBuf.GetDimensions(cnt, stride);\n    switch (gi & 1u) {\n        case 0u: dstBuf[tid.x] = gsSum[0] + stride; break;\n        default: dstBuf[tid.x] = cnt; break;\n    }\n}\n"
+    let cs = assert_compiles_vs_ps_cs(src, "CSMain", "cs_5_0", 0u32, .Compute)?
+    let c = dxbc_core.Container.parse(cs.view_of())?
+    let decls = c.legacy_declarations()?
+    assert decls.threadgroup_size == .Some([8u32, 1u32, 1u32])
+}
+
+test "compile PS with SV_Depth, math intrinsics, and loop/ternary" {
+    let src = "struct Out { float4 col : SV_Target; float depth : SV_Depth; };\nOut main(float4 p : SV_Position) {\n    Out o;\n    float a = atan2(p.y, p.x) + asin(clamp(p.z, -1.0, 1.0)) + acos(0.5);\n    float b = sinh(0.2) + cosh(0.2) + tanh(0.2) + log10(2.0) + exp(0.1) + log(1.5);\n    float3 n = normalize(cross(float3(1, 0, 0), float3(0, 1, 0)));\n    float3 r = reflect(float3(0, -1, 0), n);\n    float s = smoothstep(0.0, 1.0, frac(a + b));\n    float4 lt = lit(0.5, 0.8, 4.0);\n    uint bits = countbits(reversebits(firstbitlow(0x10u)));\n    o.col = float4(r * s, lt.y + float(bits) * 0.01);\n    o.depth = p.z > 0.5 ? 0.5 : p.z;\n    return o;\n}\n"
+    let _ = assert_compiles_vs_ps_cs(src, "main", "ps_5_0", 0u32, .Fragment)?
+}
+
+test "compile GS, HS, and DS SM 5.0 stages and verify DXBC container" {
+    let gs_src = "struct V { float4 pos : SV_Position; };\n[maxvertexcount(3)]\nvoid GSMain(triangle V inp[3], inout TriangleStream<V> tri) {\n    for (uint i = 0u; i < 3u; i++) { tri.Append(inp[i]); }\n    tri.RestartStrip();\n}\n"
+    let gs = assert_dxbc_valid_only(gs_src, "GSMain", "gs_5_0", 0u32)?
+    let gc = dxbc_core.Container.parse(gs.view_of())?
+    let _ = gc.legacy_declarations()?
+    assert gc.part(dxbc_core.FOURCC_ISG1).is_some() && gc.part(dxbc_core.FOURCC_OSG1).is_some()
+    let gopts = shader_types.CompileOptions.default()
+    gopts.geometry_tessellation_emulation = true
+    let gres = try native_dxbc.translate(native_dxbc.CompileRequest.new(gs.view_of(), .None, gopts))
+    assert !(gres is .Err(.Invalid(_)))
+
+    let hs_src = "struct CP { float4 pos : POSITION; };\nstruct PC { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };\nPC PCF(InputPatch<CP, 3> p) {\n    PC o; o.edge[0] = 1.0; o.edge[1] = 1.0; o.edge[2] = 1.0; o.inside = 1.0; return o;\n}\n[domain(\"tri\")][partitioning(\"integer\")][outputtopology(\"triangle_cw\")][outputcontrolpoints(3)][patchconstantfunc(\"PCF\")][maxtessfactor(16.0)]\nCP HSMain(InputPatch<CP, 3> p, uint i : SV_OutputControlPointID) { return p[i]; }\n"
+    let hs = assert_dxbc_valid_only(hs_src, "HSMain", "hs_5_0", 0u32)?
+    let hc = dxbc_core.Container.parse(hs.view_of())?
+    let _ = hc.legacy_declarations()?
+    assert hc.part(dxbc_core.FOURCC_PSG1).is_some()
+    let hopts = shader_types.CompileOptions.default()
+    hopts.geometry_tessellation_emulation = true
+    let hres = try native_dxbc.translate(native_dxbc.CompileRequest.new(hs.view_of(), .None, hopts))
+    assert !(hres is .Err(.Invalid(_)))
+
+    let ds_src = "struct CP { float4 pos : POSITION; };\nstruct PC { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };\n[domain(\"tri\")]\nfloat4 DSMain(PC pc, float3 uvw : SV_DomainLocation, const OutputPatch<CP, 3> p) : SV_Position {\n    return p[0].pos * uvw.x + p[1].pos * uvw.y + p[2].pos * uvw.z;\n}\n"
+    let ds = assert_dxbc_valid_only(ds_src, "DSMain", "ds_5_0", 0u32)?
+    let dc = dxbc_core.Container.parse(ds.view_of())?
+    let _ = dc.legacy_declarations()?
+    assert dc.part(dxbc_core.FOURCC_PSG1).is_some() && dc.part(dxbc_core.FOURCC_OSG1).is_some()
+    let dopts = shader_types.CompileOptions.default()
+    dopts.geometry_tessellation_emulation = true
+    let dres = try native_dxbc.translate(native_dxbc.CompileRequest.new(ds.view_of(), .None, dopts))
+    assert !(dres is .Err(.Invalid(_)))
+}
+
+test "compile standalone rootsig_1_0 and rootsig_1_1 and embedded RootSignature" {
+    let rs_text = "$ROOTSIG_SENTINEL_BEGIN \"RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(num32BitConstants=4, b0), CBV(b1), DescriptorTable(SRV(t0, numDescriptors=2, flags=DATA_STATIC)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP)\" $ROOTSIG_SENTINEL_END\n"
+    let out11 = match (try compile(rs_text, "rs.hlsl", "RS", "rootsig_1_1", 0u32)) {
+        .Ok(o) => move o
+        .Err(e) => fail fail_msg("rootsig_1_1 failed: ${e.message()}")
+    }
+    assert dxbc_core.verify_checksum(out11.bytecode.view_of())
+    let c11 = dxbc_core.Container.parse(out11.bytecode.view_of())?
+    assert c11.part(dxbc_core.FOURCC_RTS0).is_some()
+    let desc = dxbc_core.RootSignatureDesc.from_blob(out11.bytecode.view_of())?
+    assert desc.parameters.len() == 3u64
+    assert desc.static_samplers.len() == 1u64
+
+    let rs10_text = "$ROOTSIG_SENTINEL_BEGIN \"CBV(b0), StaticSampler(s0)\" $ROOTSIG_SENTINEL_END\n"
+    let out10 = match (try compile(rs10_text, "rs.hlsl", "RS", "rootsig_1_0", 0u32)) {
+        .Ok(o) => move o
+        .Err(e) => fail fail_msg("rootsig_1_0 failed: ${e.message()}")
+    }
+    assert dxbc_core.verify_checksum(out10.bytecode.view_of())
+
+    let emb_src = "cbuffer C : register(b0) { float4 v; };\n[RootSignature(\"CBV(b0)\")]\nfloat4 main() : SV_Target { return v; }\n"
+    let emb = assert_compiles_vs_ps_cs(emb_src, "main", "ps_5_0", 0u32, .Fragment)?
+    let ec = dxbc_core.Container.parse(emb.view_of())?
+    assert ec.part(dxbc_core.FOURCC_RTS0).is_some()
+
+    assert rootsig_sentinel_suffix("rootsig_1_1", "MyRS").is_some()
+    assert rootsig_sentinel_suffix("ps_5_0", "main").is_none()
+}
+
+test "line directives diagnostics and honest unsupported rejections" {
+    let bad = "#line 42 \"C:\\\\shaders\\\\bad.hlsl\"\nfloat4 main() : SV_Target { return @; }\n"
+    match (try compile(bad, "orig.hlsl", "main", "ps_5_0", 0u32)) {
+        .Err(e) => {
+            assert !e.is_unsupported()
+            let msg = e.message()
+            assert msg.contains("C:\\shaders\\bad.hlsl(42,")
+        }
+        .Ok(_) => assert false
+    }
+
+    let unsupported_targets: [str; 6] = ["cs_6_0", "lib_6_3", "ps_3_0", "cs_5_1", "fx_4_0", "ms_6_5"]
+    for t in unsupported_targets {
+        match (try compile("void main() {}", "t.hlsl", "main", t, 0u32)) {
+            .Err(e) => assert e.is_unsupported()
+            .Ok(_) => fail fail_msg("expected unsupported for target $t")
+        }
+    }
+
+    match (try compile("double x; float4 main() : SV_Target { return 0; }", "d.hlsl", "main", "ps_5_0", 0u32)) {
+        .Err(e) => assert e.is_unsupported()
+        .Ok(_) => assert false
+    }
+    match (try compile("int f(int n) { return f(n - 1); } float4 main() : SV_Target { return f(2); }", "r.hlsl", "main", "ps_5_0", 0u32)) {
+        .Err(e) => assert e.is_unsupported()
+        .Ok(_) => assert false
+    }
+}
+
+test "shader module load, slot rebinding, swap, conflict check, and link round-trip" {
+    let src = "cbuffer A : register(b0) { float4 a; };\ncbuffer B : register(b1) { float4 b; };\nTexture2D<float4> tex : register(t0);\nSamplerState samp : register(s0);\nfloat4 PS(float2 uv : TEXCOORD0) : SV_Target { return a + b + tex.Sample(samp, uv); }\n"
+    let ps = assert_compiles_compat(src, "PS", "ps_5_0", 0u32, .Fragment)?
+
+    let m = ShaderModule.parse(ps.view_of())?
+    assert m.kind() == .Sm45
+
+    // Cyclic swap b0 <-> b1 and move t0 -> t5, s0 -> s3.
+    let mi = m.create_instance(.None)?
+    assert mi.bind_constant_buffer(0u32, 1u32, 0u32) == .Ok
+    assert mi.bind_constant_buffer(1u32, 0u32, 0u32) == .Ok
+    assert mi.bind_by_name(RES_CLASS_SRV, "tex", 5u32, 1u32) == .Ok
+    assert mi.bind_by_name(RES_CLASS_SAMPLER, "samp", 3u32, 1u32) == .Ok
+    assert mi.bind_constant_buffer(9u32, 2u32, 0u32) == .NotFound
+    assert mi.bind_by_name(RES_CLASS_SRV, "missing", 1u32, 1u32) == .NotFound
+    assert mi.bind_constant_buffer(0u32, 1u32, 16u32) == .Failed // non-zero cbDstOffset
+    assert mi.bind_resource_as_uav(0u32, 0u32, 1u32) == .Failed
+
+    let empty_libs: [ModuleInstance; 0] = []
+    let empty_clips: [(u32, u32); 0] = []
+    let linked = link_module_instance(mi, "PS", "ps_5_0", 0u32, empty_libs, empty_clips)?
+    let tr = verify_dxbc_and_translate_profile(linked.view_of(), .Fragment, .Compat, false)?
+    let saw_t5 = false
+    let saw_s3 = false
+    for b in tr.bindings {
+        if b.class == .Srv && b.register == 5u32 { saw_t5 = true }
+        if b.class == .Sampler && b.register == 3u32 { saw_s3 = true }
+    }
+    assert saw_t5 && saw_s3
+
+    // Corrupt MD5 checksum must be rejected.
+    let bad = ps.clone()
+    bad[4] = bad[4] ^ 0xFFu8
+    assert (try ShaderModule.parse(bad.view_of())).is_err()
+
+    // Unresolved slot conflict (b0 -> b1 without moving b1) must fail at link time.
+    let mi2 = m.create_instance(.None)?
+    assert mi2.bind_constant_buffer(0u32, 1u32, 0u32) == .Ok
+    assert (try link_module_instance(mi2, "PS", "ps_5_0", 0u32, empty_libs, empty_clips)).is_err()
+
+    // Stage mismatch, non-zero flags, and clip planes must fail cleanly.
+    assert (try link_module_instance(mi, "PS", "vs_5_0", 0u32, empty_libs, empty_clips)).is_err()
+    assert (try link_module_instance(mi, "PS", "ps_5_0", 1u32, empty_libs, empty_clips)) is .Err(.InvalidArg { .. })
+    assert (try link_module_instance(mi, "PS", "ps_5_0", 0u32, empty_libs, [(0u32, 0u32)])) is .Err(.Unsupported { .. })
+
+    // LIBH/LIBF embedded module linking by FDES entry name.
+    let libh = Vec.zeroed_u8(16)
+    let fdes = Vec.zeroed_u8(16)
+    let _ = try port_bytes.write_u32_le(mut fdes, 0u64, 4u32)
+    fdes[4] = 'S'
+    fdes[5] = 'h'
+    fdes[6] = 'a'
+    fdes[7] = 'd'
+    fdes[8] = 'e'
+    let pc = dxbc_core.Container.parse(ps.view_of())?
+    let fb = dxbc_core.ContainerBuilder.new()
+    fb.push(FOURCC_FDES, fdes.view_of())?
+    for part in pc.parts {
+        fb.push(part.fourcc, pc.part_data(part))?
+    }
+    let libf = fb.finish()?
+    let lb = dxbc_core.ContainerBuilder.new()
+    lb.push(FOURCC_LIBH, libh.view_of())?
+    lb.push(FOURCC_LIBF, libf.view_of())?
+    let lib_dxbc = lb.finish()?
+    let lm = ShaderModule.parse(lib_dxbc.view_of())?
+    assert lm.kind() == .LibF
+    let lmi = lm.create_instance(.None)?
+    assert lmi.bind_by_name(RES_CLASS_CBV, "A", 4u32, 1u32) == .Ok
+    let lib_linked = link_module_instance(lmi, "Shade", "ps_5_0", 0u32, empty_libs, empty_clips)?
+    let _ = verify_dxbc_and_translate_profile(lib_linked.view_of(), .Fragment, .Compat, false)?
+    assert (try link_module_instance(lmi, "Missing", "ps_5_0", 0u32, empty_libs, empty_clips)).is_err()
+
+    // DXIL container returns honest Unsupported on Link.
+    let fake_dxil = Vec.zeroed_u8(24)
+    let _ = try port_bytes.write_u32_le(mut fake_dxil, 0u64, (6u32 << 16) | 0x63u32)
+    fake_dxil[8] = 'D'
+    fake_dxil[9] = 'X'
+    fake_dxil[10] = 'I'
+    fake_dxil[11] = 'L'
+    let db = dxbc_core.ContainerBuilder.new()
+    db.push(dxbc_core.FOURCC_DXIL, fake_dxil.view_of())?
+    let dxil_dxbc = db.finish()?
+    let dm = ShaderModule.parse(dxil_dxbc.view_of())?
+    assert dm.kind() == .Dxil
+    let dmi = dm.create_instance(.None)?
+    assert (try link_module_instance(dmi, "main", "ps_6_0", 0u32, empty_libs, empty_clips)) is .Err(.Unsupported { .. })
+}
