@@ -189,7 +189,12 @@ priv layer WaveWinStorageCHost(
     fn stop_registry_watcher(_watcher_id: u64) {}
 
     // 4. `shcore` / `ole32` / `shlwapi`
-    fn library_policy_enabled() -> bool { false }
+    fn library_policy_enabled() -> bool {
+        match ws_shcore_policy_get_value(WS_GSLOT_WINSTORAGE_C, WS_POLID_DEFAULT_LIBRARIES_LOC, 520u32) {
+            .Some((hr, raw)) => hr >= 0i32 && raw.len() >= 2u64
+            .None => false
+        }
+    }
 
     fn co_create_instance(clsid: port_bytes.Guid, punk_outer: u64, clsctx: u32, iid: port_bytes.Guid) -> Result<u64, i32> {
         match ws_co_create_raw(clsid.data1, clsid.data2, clsid.data3, clsid.data4, punk_outer, clsctx, iid.data1, iid.data2, iid.data3, iid.data4) {
@@ -427,17 +432,32 @@ priv layer WaveWinStorageCHost(
     fn get_file_attributes(path: [u16]) -> Result<u32, u32> { ws_get_file_attrs_u16(path) }
     fn create_directory_w(path: [u16]) -> u32 { ws_create_dir_u16(path) }
 
-    // Transactional pinned-fd VFS slot hooks lack `WaveHost` v2 primitives; fail closed.
-    fn vfs_slot_open_dest(_path: str) -> Result<(u64, bool), u32> { .Err(WS_ERR_ACCESS_DENIED) }
-    fn vfs_slot_read_source(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(WS_ERR_FILE_NOT_FOUND) }
-    fn vfs_slot_write_temp(_slot_id: u64, _prefix: str, _data: [u8]) -> Result<u64, u32> { .Err(WS_ERR_ACCESS_DENIED) }
-    fn vfs_slot_install_new(_slot_id: u64, _temp_id: u64) -> Result<u64, u32> { .Err(WS_ERR_ACCESS_DENIED) }
-    fn vfs_slot_capture_begin(_path: str) -> Result<u64, u32> { .Err(WS_ERR_ACCESS_DENIED) }
-    fn vfs_slot_capture_end(_capture_id: u64) -> Result<u64, u32> { .Err(WS_ERR_FILE_NOT_FOUND) }
-    fn vfs_slot_read_pinned(_slot_id: u64, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(WS_ERR_FILE_NOT_FOUND) }
-    fn vfs_slot_remove(_slot_id: u64) -> u32 { WS_ERR_ACCESS_DENIED }
-    fn vfs_slot_drop(_slot_id: u64) {}
-    fn vfs_temp_drop(_temp_id: u64) {}
+    // VFS staging slots backed by `WAVE_OP_SHARED_HANDLE_*` (`0x7401..0x7403`)
+    // and `WaveHost` VFS ops (non-destructive `MoveFileExW` install, rollback
+    // via `DeleteFileW`). Note: `dirfd`/`O_NOFOLLOW` TOCTOU pinning awaits kernel
+    // `lstat`/`openat` primitives in `WaveHost` v2.
+    fn vfs_slot_open_dest(path: str) -> Result<(u64, bool), u32> { ws_slot_open_dest(path) }
+    fn vfs_slot_read_source(path: str, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        match ws_get_file_attrs(path) {
+            .Ok(at) => if (at & (WS_ATTR_DIR | WS_ATTR_REPARSE)) != 0u32 { return .Err(WS_ERR_ACCESS_DENIED) }
+            .Err(e) => return .Err(e)
+        }
+        ws_read_file_all(path, max_bytes)
+    }
+    fn vfs_slot_write_temp(slot_id: u64, prefix: str, data: [u8]) -> Result<u64, u32> {
+        ws_slot_write_temp(slot_id, prefix, data)
+    }
+    fn vfs_slot_install_new(slot_id: u64, temp_id: u64) -> Result<u64, u32> {
+        ws_slot_install_new(slot_id, temp_id)
+    }
+    fn vfs_slot_capture_begin(path: str) -> Result<u64, u32> { ws_slot_capture_begin(path) }
+    fn vfs_slot_capture_end(capture_id: u64) -> Result<u64, u32> { ws_slot_capture_end(capture_id) }
+    fn vfs_slot_read_pinned(slot_id: u64, max_bytes: u64) -> Result<Vec<u8>, u32> {
+        ws_slot_read_pinned(slot_id, max_bytes)
+    }
+    fn vfs_slot_remove(slot_id: u64) -> u32 { ws_slot_remove(slot_id) }
+    fn vfs_slot_drop(slot_id: u64) { ws_shared_path_remove(WS_SHARED_KIND_SLOT, slot_id) }
+    fn vfs_temp_drop(temp_id: u64) { ws_temp_drop(temp_id) }
 
     // 7. `user32` & modal confirmation / resources
     fn register_clipboard_format_w(name: str) -> u16 {

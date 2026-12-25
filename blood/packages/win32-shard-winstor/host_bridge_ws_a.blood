@@ -408,7 +408,22 @@ priv layer WaveWinstorageAHost(
         }
     }
 
-    fn shcore_get_policy_string(_polid: port_bytes.Guid) -> win32_winstorage_a.HostUnitsResult { .Unavailable }
+    fn shcore_get_policy_string(polid: port_bytes.Guid) -> win32_winstorage_a.HostUnitsResult {
+        match ws_shcore_policy_get_value(WS_GSLOT_WINSTORAGE_A, polid, 520u32) {
+            .None => .Unavailable
+            .Some((hr, raw)) => {
+                if hr < 0i32 { return .Err(hr) }
+                let pairs = std.num.min(raw.len() / 2u64, 260u64)
+                let out: Vec<u16> = Vec.with_capacity(pairs)
+                for i in 0u64..pairs {
+                    let u = raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)
+                    if u == 0u16 { break }
+                    out.push(u)
+                }
+                .Ok(move out)
+            }
+        }
+    }
 
     fn xmllite_create_reader(iid: port_bytes.Guid) -> win32_winstorage_a.HostI32PtrResult {
         let iva = ws_stage_guid(iid)
@@ -671,9 +686,16 @@ priv layer WaveWinstorageAHost(
 
     fn vfs_expand_env(val: Vec<u16>) -> Option<Vec<u16>> { ws_expand_env_u16(val.view_of()) }
 
-    // Symlink-free `openat`/`O_NOFOLLOW` staging has no `WaveHost` v2 primitive; fail closed.
-    fn vfs_verify_no_dir_symlinks(_dir: str, _writable_target: bool) -> win32_winstorage_a.HostU32Result { .Unavailable }
-    fn vfs_ensure_trusted_dir_chain(_dir: str) -> win32_winstorage_a.HostU32Result { .Unavailable }
+    // Prefix-checked over `WaveHost` v2 VFS (`0x0701`/`0x0706`); OS-level
+    // `lstat`/`O_NOFOLLOW` detection activates once `win32-kernel32` surfaces `REPARSE_POINT`.
+    fn vfs_verify_no_dir_symlinks(dir: str, writable_target: bool) -> win32_winstorage_a.HostU32Result {
+        .Handled(ws_verify_no_dir_symlinks(dir, writable_target))
+    }
+    fn vfs_ensure_trusted_dir_chain(dir: str) -> win32_winstorage_a.HostU32Result {
+        let pv = ws_verify_no_dir_symlinks(dir, true)
+        if pv != WS_ERR_SUCCESS { return .Handled(pv) }
+        .Handled(ws_create_dir_all(dir))
+    }
 
     fn vfs_find_files(pattern: str, limit: u64) -> win32_winstorage_a.HostFindResult {
         match ws_find_files(pattern, limit) {
@@ -690,10 +712,14 @@ priv layer WaveWinstorageAHost(
         }
     }
 
-    fn vfs_stage_exists(_path: str) -> win32_winstorage_a.HostU32Result { .Unavailable }
-    fn vfs_stage_read_and_mtime(_path: str, _max_bytes: u64) -> win32_winstorage_a.HostStagedReadResult { .Unavailable }
-    fn vfs_stage_install(_path: str, _bytes: [u8]) -> win32_winstorage_a.HostStagedInstallResult { .Unavailable }
-    fn vfs_stage_remove(_path: str) -> u32 { WS_ERR_NOT_SUPPORTED }
+    fn vfs_stage_exists(path: str) -> win32_winstorage_a.HostU32Result { .Handled(ws_stage_exists(path)) }
+    fn vfs_stage_read_and_mtime(path: str, max_bytes: u64) -> win32_winstorage_a.HostStagedReadResult {
+        ws_stage_read_and_mtime(path, max_bytes)
+    }
+    fn vfs_stage_install(path: str, bytes: [u8]) -> win32_winstorage_a.HostStagedInstallResult {
+        ws_stage_install(path, bytes)
+    }
+    fn vfs_stage_remove(path: str) -> u32 { ws_stage_remove(path) }
 
     // Modal error dialog
     fn dialog_validate_owner(hwnd: u64) -> u32 { ws_validate_owner(hwnd) }

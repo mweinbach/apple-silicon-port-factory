@@ -271,7 +271,7 @@ priv layer WaveShell32BHost: win32_shell32_b.Shell32BHost needs {
     fn real_drive_type(drive: i32, ok_to_hit_net: bool) -> i32 {
         wb_i32(wb_exp2("shell32.dll", "RealDriveType", wb_i32_u64(drive), wb_bool_u64(ok_to_hit_net), 1u64))
     }
-    fn drive_for_volume(_volume_root: str) -> Option<str> { .None }
+    fn drive_for_volume(volume_root: str) -> Option<str> { wbc_drive_for_volume(volume_root) }
     fn she_get_dir_w(drive: u32) -> win32_shell32_b.HostStrResult {
         let .Some(sc) = wb_scratch_alloc(1024u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
         defer wb_scratch_free(sc)
@@ -331,7 +331,11 @@ priv layer WaveShell32BHost: win32_shell32_b.Shell32BHost needs {
         let a = wb_get_file_attrs_w(guest_path)
         if a == WB_INVALID_FILE_ATTRIBUTES { .Err(wb_last_err()) } else { .Ok((a & 0x10u32) != 0u32) }
     }
-    fn vfs_same_host_parent(_src_guest: str, _dst_guest: str) -> Option<bool> { .None }
+    fn vfs_same_host_parent(src_guest: str, dst_guest: str) -> Option<bool> {
+        let .Some(hs) = wb_vfs_resolve(src_guest, 0u64).1 else { return .None }
+        let .Some(hd) = wb_vfs_resolve(dst_guest, 0u64).1 else { return .None }
+        .Some(wbc_host_parent(hs) == wbc_host_parent(hd))
+    }
     fn vfs_ensure_redirect_dir(guest_path: str, _flags: u32) -> Result<Vec<str>, i32> {
         let .Some(sc) = wb_alloc_wstr_z(guest_path) else { return .Err(WB_E_OUTOFMEMORY) }
         defer wb_scratch_free(sc)
@@ -343,8 +347,20 @@ priv layer WaveShell32BHost: win32_shell32_b.Shell32BHost needs {
         if opt.is_some() { .Ok(()) } else { .Err(wb_hr_from_win32(err)) }
     }
     fn vfs_valid_mutation_path(guest_path: str) -> bool { wb_vfs_resolve(guest_path, 0u64).1.is_some() }
-    fn vfs_same_local_mount(_a: str, _b: str) -> Result<bool, i32> { .Err(wb_hr_from_win32(WB_ERR_ACCESS_DENIED)) }
-    fn next_change_id() -> u32 { 0u32 }
+    fn vfs_same_local_mount(a: str, b: str) -> Result<bool, i32> {
+        let (ea, oa) = wb_vfs_resolve(a, 0u64)
+        if oa.is_none() { return .Err(wb_hr_from_win32(ea)) }
+        let (eb, ob) = wb_vfs_resolve(b, 0u64)
+        if ob.is_none() { return .Err(wb_hr_from_win32(eb)) }
+        if a.len() < 2u64 || b.len() < 2u64 || a.byte(1u64) != 58u8 || b.byte(1u64) != 58u8 {
+            return .Ok(false)
+        }
+        let da = wbc_ascii_upper(a.byte(0u64))
+        let db = wbc_ascii_upper(b.byte(0u64))
+        if da != db || da < 65u8 || da > 90u8 { return .Ok(false) }
+        .Ok(wb_get_drive_type_w(wbc_drive_letter_str((da - 65u8).to_u64(), true)) == 3u32)
+    }
+    fn next_change_id() -> u32 { wbc_next_change_id() }
 
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn is_window_visible(hwnd: u64) -> bool { wb_exp1("user32.dll", "IsWindowVisible", hwnd, 0u64) != 0u64 }
@@ -367,7 +383,10 @@ priv layer WaveShell32BHost: win32_shell32_b.Shell32BHost needs {
     fn destroy_window(hwnd: u64) -> bool { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, hwnd, 0u64) != 0u64 }
     fn is_native_control(_hwnd: u64) -> bool { false }
     fn find_window_w(class_name: str) -> u64 { wb_find_window_ex_w(0u64, 0u64, class_name) }
-    fn children_matching_class(_parent: u64, _class_name_ci: str) -> Vec<u64> { [] }
+    fn children_matching_class(parent: u64, class_name_ci: str) -> Vec<u64> {
+        if parent == 0u64 || class_name_ci.is_empty() { return [] }
+        wbc_enum_windows(parent, .Some(class_name_ci.clone()))
+    }
     fn create_window_ex_w(
         ex_style: u32, class_name: str, title: str, style: u32,
         x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64,
@@ -383,7 +402,9 @@ priv layer WaveShell32BHost: win32_shell32_b.Shell32BHost needs {
         .Some((atom, port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64), atom.to_u64()))
     }
     fn comctl_register_class_name_w(_name: str) -> bool { false }
-    fn register_alias_class_from(_src_name: str, _dst_name: str) -> Option<(u16, u64)> { .None }
+    fn register_alias_class_from(src_name: str, dst_name: str) -> Option<(u16, u64)> {
+        wbc_register_alias_class(src_name, dst_name)
+    }
     fn register_simple_class_w(name: str, style: u32, wndproc_va: u64) -> u16 {
         let raw = wb_wbytes_z(name)
         let .Some(sc) = wb_scratch_alloc(72u64 + raw.len()) else { return 0u16 }

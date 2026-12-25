@@ -422,8 +422,16 @@ priv layer WaveCombaseBHost(
 
     fn empty_attributes_view() -> u64 { 0u64 }
 
-    fn create_buffer_copy(_capacity: u32, _bytes: [u8], _copy_back_id: u64) -> (i32, u64) {
-        (WB_CO_E_NOT_SUPPORTED, 0u64)
+    fn create_buffer_copy(capacity: u32, bytes: [u8], copy_back_id: u64) -> (i32, u64) {
+        // `windows.storage.dll` `Buffer` does not expose a copy-back hook for
+        // `RoGetBufferMarshaler` replicas; only standalone (`copy_back_id == 0`)
+        // copies can be allocated without leaking `buf_copy_backs`.
+        if copy_back_id != 0u64 { return (WB_CO_E_NOT_SUPPORTED, 0u64) }
+        match wb_storage_create_buffer(WB_GSLOT_COMBASE_B, capacity, bytes) {
+            .Some(.Ok(va)) => (WB_S_OK, va)
+            .Some(.Err(hr)) => (hr, 0u64)
+            .None => (WB_CO_E_NOT_SUPPORTED, 0u64)
+        }
     }
 
     // RPC / NDR bridges
@@ -445,7 +453,9 @@ priv layer WaveCombaseBHost(
         }
     }
 
-    fn ndr_find_interface(_pfi_list: u64, _riid: u64) -> bool { false }
+    fn ndr_find_interface(pfi_list: u64, riid: u64) -> bool {
+        wb_ndr_find_interface(pfi_list, riid)
+    }
 
     fn ndr_server_initialize(rpc_msg: u64, stub_msg: u64, stub_desc: u64) -> Result<(), u32> {
         let args: [u64; 3] = [rpc_msg, stub_msg, stub_desc]

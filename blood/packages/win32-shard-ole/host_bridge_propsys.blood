@@ -151,6 +151,112 @@ priv fn psb_wr_pkey(va: u64, key: win32_propsys_b.PropertyKey) needs { port_gues
     port_guest_mem.GuestMemSys.wr_u32(va + 16u64, key.pid)
 }
 
+priv const PSB_TYPE_E_ELEMENTNOTFOUND: i32 = -0x7FFD_7FD5i32
+
+priv fn psb_open_enum_list(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    key: win32_propsys_b.PropertyKey,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let dr = psb_get_propdesc_by_key(sh, key, win32_propsys_b.IID_IPROPERTY_DESCRIPTION)
+    if dr.hr < 0i32 || dr.ptr == 0u64 {
+        return .Err(if dr.hr < 0i32 { dr.hr } else { WOLE_E_FAIL })
+    }
+    defer wole_com_release(sh, dr.ptr)
+    let sc = wole_scratch_alloc(24u64)
+    if sc == 0u64 { return .Err(WOLE_E_OUTOFMEMORY) }
+    defer wole_scratch_free(sc)
+    wole_wr_pb_guid(sc, win32_propsys_core.IID_IPROPERTYENUMTYPELIST)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    // `IPropertyDescription::GetEnumTypeList` is vtable slot 20 (`VT_DESC_GET_ENUM_TYPES - VT_DESC_QI`).
+    let a: [u64; 2] = [sc, sc + 16u64]
+    let .Some(hr_u) = wole_call_com_slot(sh, dr.ptr, 20u64, a) else { return .Err(WOLE_E_NOTIMPL) }
+    let hr = wole_i32(hr_u)
+    let list_va = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    if hr < 0i32 || list_va == 0u64 {
+        return .Err(if hr < 0i32 { hr } else { WOLE_E_FAIL })
+    }
+    .Ok(list_va)
+}
+
+priv fn psb_canonical_enum_has_text(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    key: win32_propsys_b.PropertyKey,
+    units: [u16],
+) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let list_va = match psb_open_enum_list(sh, key) {
+        .Ok(v) => v
+        .Err(PSB_TYPE_E_ELEMENTNOTFOUND) => return .Ok(false)
+        .Err(hr) => return .Err(hr)
+    }
+    defer wole_com_release(sh, list_va)
+    let sc = wole_scratch_alloc(40u64)
+    if sc == 0u64 { return .Err(WOLE_E_OUTOFMEMORY) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    let .Some(ch_u) = wole_call_com_slot(sh, list_va, 3u64, [sc]) else { return .Err(WOLE_E_NOTIMPL) }
+    let ch = wole_i32(ch_u)
+    if ch < 0i32 { return .Err(ch) }
+    let count = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc).to_u64(), 4096u64)
+    if count == 0u64 { return .Ok(false) }
+    let want_va = wole_stage_wunits(units)
+    if want_va == 0u64 { return .Err(WOLE_E_OUTOFMEMORY) }
+    defer wole_scratch_free(want_va)
+    wole_wr_pb_guid(sc + 8u64, win32_propsys_core.IID_IPROPERTYENUMTYPE)
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+        let ga: [u64; 3] = [i, sc + 8u64, sc + 24u64]
+        let .Some(ah_u) = wole_call_com_slot(sh, list_va, 4u64, ga) else { return .Err(WOLE_E_NOTIMPL) }
+        let item_va = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        if wole_i32(ah_u) < 0i32 || item_va == 0u64 { continue }
+        port_guest_mem.GuestMemSys.wr_u64(sc + 32u64, 0u64)
+        let dt_u = wole_call_com_slot(sh, item_va, 7u64, [sc + 32u64])
+        let psz = port_guest_mem.GuestMemSys.rd_u64(sc + 32u64)
+        wole_com_release(sh, item_va)
+        if dt_u is .Some(d) && wole_i32(d) >= 0i32 && psz != 0u64 {
+            let ca: [u64; 6] = [0x007Fu64, 1u64, psz, std.u64.MAX, want_va, units.len()]
+            let eq = wole_op_i32(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 1u64, ca, 0i32) == 2i32
+            let _ = wole_cotask_free(psz)
+            if eq { return .Ok(true) }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn psb_canonical_enum_has_pv(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    key: win32_propsys_b.PropertyKey,
+    pv_va: u64,
+) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let list_va = match psb_open_enum_list(sh, key) {
+        .Ok(v) => v
+        .Err(PSB_TYPE_E_ELEMENTNOTFOUND) => return .Ok(false)
+        .Err(hr) => return .Err(hr)
+    }
+    defer wole_com_release(sh, list_va)
+    let sc = wole_scratch_alloc(8u64)
+    if sc == 0u64 { return .Err(WOLE_E_OUTOFMEMORY) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    let .Some(fh_u) = wole_call_com_slot(sh, list_va, 6u64, [pv_va, sc]) else { return .Err(WOLE_E_NOTIMPL) }
+    let fh = wole_i32(fh_u)
+    if fh >= 0i32 {
+        .Ok(true)
+    } else if fh == PSB_TYPE_E_ELEMENTNOTFOUND {
+        .Ok(false)
+    } else {
+        .Err(fh)
+    }
+}
+
 priv fn psb_get_propdesc_by_key(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     key: win32_propsys_b.PropertyKey,
@@ -706,10 +812,10 @@ priv layer WavePropsysBHost(
             .None => .Err(WOLE_E_NOTIMPL)
         }
     }
-    fn canonical_enum_has_text(_key: win32_propsys_b.PropertyKey, _units: [u16]) -> Result<bool, i32> {
-        .Err(WOLE_E_NOTIMPL)
+    fn canonical_enum_has_text(key: win32_propsys_b.PropertyKey, units: [u16]) -> Result<bool, i32> {
+        psb_canonical_enum_has_text(sh, key, units)
     }
-    fn canonical_enum_has_pv(_key: win32_propsys_b.PropertyKey, _pv_va: u64) -> Result<bool, i32> {
-        .Err(WOLE_E_NOTIMPL)
+    fn canonical_enum_has_pv(key: win32_propsys_b.PropertyKey, pv_va: u64) -> Result<bool, i32> {
+        psb_canonical_enum_has_pv(sh, key, pv_va)
     }
 }

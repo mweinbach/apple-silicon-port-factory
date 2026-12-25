@@ -325,6 +325,11 @@ priv layer WaveShlwapiAHost: win32_shlwapi_a.ShlwapiAHost needs {
         if ptr == 0u64 { return [] }
         wb_read_bytes(ptr, cnt)
     }
+    // `SHCreatePropertyBagOnMemory` (`shlwapi.dll` `#477`) lives in sibling
+    // `win32-shlwapi-b` (`0x09`). Wrapping a `0x09` bag inside a `0x08`
+    // `SavedBagEntry` causes `SHPropertyBag_ReadLONG` (`0x09`) -> `0x08` -> `0x09`
+    // `BUSY re-entrant` (and a destroy-order trap in `wshell_destroy`). Return
+    // `.None` so `SavedBagEntry` stays on its built-in in-memory `values` map.
     fn create_memory_property_bag() -> Option<u64> { .None }
     fn sh_get_file_info_w(path_va: u64, attrs: u32, info_va: u64, size: u32, flags: u32) -> Option<u32> {
         let a: [u64; 5] = [path_va, attrs.to_u64(), info_va, size.to_u64(), flags.to_u64()]
@@ -572,8 +577,22 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
         wb_exp_r0("user32.dll", sym, a, 0u64)
     }
 
-    fn enum_child_windows(_parent: u64) -> Vec<u64> { [] }
-    fn top_level_thread_windows(_tid: u32) -> Vec<u64> { [] }
+    fn enum_child_windows(parent: u64) -> Vec<u64> {
+        if parent == 0u64 { return [] }
+        wbc_enum_windows(parent, .None)
+    }
+    fn top_level_thread_windows(tid: u32) -> Vec<u64> {
+        let desk = wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 4u64, 0u64)
+        let all = wbc_enum_windows(desk, .None)
+        if tid == 0u32 { return move all }
+        let out: Vec<u64> = []
+        for i in 0u64..all.len() {
+            let h = all[i]
+            let wtid = wb_u32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, h, 0u64, 0u64))
+            if wtid == tid { out.push(h) }
+        }
+        move out
+    }
     fn set_edit_autocomplete(_edit: u64, _cb_va: u64, _enable: bool, _flags: u32) -> bool { false }
     fn edit_get_text(edit: u64) -> Option<Vec<u16>> { wb_get_window_text_units(edit, 65536u64) }
     fn edit_accepts_insert(_edit: u64, _extra: [u16]) -> bool { false }
@@ -890,7 +909,14 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
     }
 
     fn stopwatch_mode() -> u32 { 0u32 }
-    fn stopwatch_trace(_msg: str) {}
+    fn stopwatch_trace(msg: str) {
+        if msg.is_empty() { return }
+        let raw = std.bytes.of_str(msg)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOG_TRACE)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
     fn stopwatch_flush() {}
     fn get_cwd() -> Option<str> { wb_get_cwd() }
 
@@ -907,8 +933,10 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
     }
 
     fn check_ini_file_path(path: str, _writable: bool) -> u32 { wb_vfs_resolve(path, 0u64).0 }
-    fn stage_save_begin(_dest_path: str) -> win32_shlwapi_b.StageResult { .Err { hresult: WB_E_NOTIMPL } }
-    fn stage_save_commit(_token: u64, _replace: bool) -> u32 { WB_ERR_CALL_NOT_IMPLEMENTED }
-    fn stage_save_abort(_token: u64) {}
-    fn gdip_convert_file(_from_z_va: u64, _to_z_va: u64, _encoder_clsid: [u8; 16]) -> i32 { WB_E_NOTIMPL }
+    fn stage_save_begin(dest_path: str) -> win32_shlwapi_b.StageResult { wbc_stage_save_begin(dest_path) }
+    fn stage_save_commit(token: u64, replace: bool) -> u32 { wbc_stage_save_commit(token, replace) }
+    fn stage_save_abort(token: u64) { wbc_stage_save_abort(token) }
+    fn gdip_convert_file(from_z_va: u64, to_z_va: u64, encoder_clsid: [u8; 16]) -> i32 {
+        wbc_gdip_convert_file(from_z_va, to_z_va, encoder_clsid)
+    }
 }

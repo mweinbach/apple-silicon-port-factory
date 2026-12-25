@@ -162,6 +162,7 @@ priv fn wb_rpc_b_status(
 
 priv layer WaveRpcrt4CoreHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    emit_raise: bool,
 ): win32_rpcrt4_core.Rpcrt4CoreHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -205,11 +206,12 @@ priv layer WaveRpcrt4CoreHost(
         }
     }
 
-    // Deliberately defer SEH delivery to `dispatch_body_rpcrt4_core`, which
-    // returns `WaveCallReply.raise_exception` after releasing `SLOT_RPCRT4_CORE`.
-    // Calling `WAVE_OP_RAISE_EXCEPTION` here would dispatch on a fresh `Cpu.new()`
-    // with `rip == 0` while `SLOT_RPCRT4_CORE` is still leased.
-    fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
+    // Record a deferred `pending_raise` via `WAVE_OP_RAISE_EXCEPTION` (`0x1402`)
+    // when invoked at top-level dispatch (`emit_raise == true`). Caught in-shard
+    // sibling calls (`wb_rpc_core_call`) pass `false` so no raise leaks.
+    fn raise_exception(_entry_va: u64, _name: str, code: u32) {
+        if emit_raise { wb_raise_exception(code) }
+    }
 
     fn resolve_rpcrt4_export(name: str) -> Option<u64> {
         let pe_va = wb_rpcrt4_pe_export_va(name)
@@ -421,7 +423,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn binding_discard(handle: u64) {
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) is .Claimed { lease, value } {
                 if !value.is_empty() {
@@ -446,7 +448,7 @@ priv layer WaveRpcrt4CoreHost(
             server
             object: wb_lohi_to_bytes(object.lo, object.hi)
         }
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
@@ -525,7 +527,7 @@ priv layer WaveRpcrt4CoreHost(
 
     // Sibling managers, NDR, ss, async & transport bridge
     fn managers_interfaces() -> Result<Vec<win32_rpcrt4_core.IfIdKey>, i32> {
-        let raw_res: Result<Vec<[u8; 20]>, i32> = provide { WaveRpcrt4BHost(sh.share()) } {
+        let raw_res: Result<Vec<[u8; 20]>, i32> = provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                     .Claimed { lease, value } => {
@@ -557,7 +559,7 @@ priv layer WaveRpcrt4CoreHost(
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 28u64, op)
         let if_b = wb_ifid_to_bytes(iface)
         let obj_b = wb_lohi_to_bytes(obj.lo, obj.hi)
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
@@ -673,7 +675,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_begin(state_va: u64, signal_id: u64) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
@@ -689,7 +691,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_deliver_ok(state_va: u64, reply_id: u64) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
@@ -708,7 +710,7 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_deliver_err(state_va: u64, code: i32) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share()) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
@@ -875,6 +877,7 @@ priv layer WaveRpcrt4CoreHost(
 
 priv layer WaveRpcrt4BHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    emit_raise: bool,
 ): win32_rpcrt4_b.Rpcrt4BHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -898,9 +901,10 @@ priv layer WaveRpcrt4BHost(
         wb_call_guest(fp, args) ?? 0u64
     }
 
-    // Deliberately defer SEH delivery to `dispatch_body_rpcrt4_b` (see
-    // `WaveRpcrt4CoreHost.raise_exception`).
-    fn raise_exception(_code: i32, _export_name: str) {}
+    // Record a deferred `pending_raise` via `0x1402` only on top-level dispatch.
+    fn raise_exception(code: i32, _export_name: str) {
+        if emit_raise { wb_raise_exception(code.cast_unsigned()) }
+    }
 
     fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) ?? 0u64 }
     fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
@@ -921,7 +925,9 @@ priv layer WaveRpcrt4BHost(
 
     fn builtin_thunk(dll: str, name: str) -> Option<u64> { wb_resolve_dll(dll, name) }
     fn module_path(hmodule: u64) -> Option<str> { wb_module_path(hmodule) }
-    fn resolve_user_marshal_builtin(_addr: u64) -> Option<(str, str)> { .None }
+    fn resolve_user_marshal_builtin(addr: u64) -> Option<(str, str)> {
+        wb_resolve_user_marshal_builtin(addr)
+    }
 
     fn current_pid() -> u32 { wb_current_pid() }
     fn current_thread_id() -> u64 { wb_current_tid().to_u64() }
@@ -1027,7 +1033,7 @@ priv layer WaveRpcrt4BHost(
 
     fn current_call_info() -> Option<win32_rpcrt4_b.CurrentCallInfo> {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {
@@ -1137,7 +1143,7 @@ priv layer WaveRpcrt4BHost(
     fn server_leave(permit: u64, replied: bool) {
         if permit == 0u64 { return }
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
@@ -1165,7 +1171,7 @@ priv layer WaveRpcrt4BHost(
             signal_id: info.signal_id
         }
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {
@@ -1190,7 +1196,7 @@ priv layer WaveRpcrt4BHost(
     fn call_pop(frame_id: u64) {
         if frame_id == 0u64 { return }
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
@@ -1245,7 +1251,7 @@ priv layer WaveRpcrt4BHost(
             .None
         }
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
@@ -1259,7 +1265,7 @@ priv layer WaveRpcrt4BHost(
 
     fn context_association_drop(assoc_id: u64) {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
@@ -1368,7 +1374,7 @@ priv layer WaveRpcrt4BHost(
 
     fn complete_async_client_reply(reply_id: u64, reply_va: u64) -> i32 {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share()) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {

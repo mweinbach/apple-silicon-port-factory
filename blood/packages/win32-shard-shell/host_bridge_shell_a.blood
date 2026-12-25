@@ -111,8 +111,8 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
             (false, 0u32, if e == 0u32 { WB_ERR_INVALID_HANDLE } else { e })
         }
     }
-    fn create_process_w(_e: str, _c: str, _d: str, _t: Option<str>, _s: u16, _f: u32) -> win32_shell32_core.HostProcessHandles {
-        win32_shell32_core.HostProcessHandles { ok: false, win32_error: WB_ERR_NOT_SUPPORTED }
+    fn create_process_w(e: str, c: str, d: str, t: Option<str>, s: u16, f: u32) -> win32_shell32_core.HostProcessHandles {
+        wbc_create_process_w(e, c, d, t, s, f)
     }
     fn close_handle(handle: u64) { let _ = wb_close_handle(handle) }
 
@@ -135,7 +135,7 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
     }
     fn logical_drives() -> u32 { wb_u32(wb_exp0("kernel32.dll", "GetLogicalDrives", 0u64)) }
     fn drive_type(root_win: str) -> u32 { wb_get_drive_type_w(root_win) }
-    fn drive_for_volume(_volume_root: str) -> Option<str> { .None }
+    fn drive_for_volume(volume_root: str) -> Option<str> { wbc_drive_for_volume(volume_root) }
     fn volume_first_mount_path(volume_name: str) -> win32_shell32_core.HostStringResult {
         let raw = wb_wbytes_z(volume_name)
         let o1 = wb_align8(raw.len())
@@ -173,7 +173,7 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         let st = wb_u32(wb_fwd3(port_wave_abi.WAVE_OP_NET_WNET_RPC, 0u64, sc.va, sc.va + o1 + 8u64, sc.va + o1, 2250u64))
         if st == 0u32 { (0u32, wb_read_wstr_z(sc.va + o1 + 8u64, 512u64)) } else { (st, "") }
     }
-    fn list_mounts() -> Vec<(str, str)> { [] }
+    fn list_mounts() -> Vec<(str, str)> { wbc_list_mounts() }
     fn check_local_mount(win_path: str, _for_output: bool) -> win32_shell32_core.HostMountCheck {
         let (err, opt) = wb_vfs_resolve(win_path, 0u64)
         match opt {
@@ -386,14 +386,18 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
         let a: [u64; 6] = [flags.to_u64(), factory_va, sources_va, count.to_u64(), iid_va, out_va]
         wb_i32(wb_exp_r0("propsys.dll", "PSCreateDelayedMultiplexPropertyStore", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
     }
-    fn property_list_reg_name(_fmtid: [u8; 16], _pid: u32) -> Option<str> { .None }
+    fn property_list_reg_name(fmtid: [u8; 16], pid: u32) -> Option<str> {
+        wbc_property_list_reg_name(fmtid, pid)
+    }
     fn ps_get_property_desc_list_from_string(list_text: str, iid_va: u64, out_va: u64) -> i32 {
         let .Some(sc) = wb_alloc_wstr_z(list_text) else { return WB_E_OUTOFMEMORY }
         defer wb_scratch_free(sc)
         wb_i32(wb_exp3("propsys.dll", "PSGetPropertyDescriptionListFromString", sc.va, iid_va, out_va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
     }
     fn is_library_file(_w: str) -> bool { false }
-    fn localized_display_name(_w: str) -> Option<str> { .None }
+    fn localized_display_name(w: str) -> Option<str> {
+        provide { WaveShell32CHost } { win32_shell32_c.localized_display_name(w) }
+    }
     fn redirect_csidl(_c: i32, _t: u64, _f: u32, _s: str) -> win32_shell32_core.HostRedirectResult { win32_shell32_core.HostRedirectResult {} }
     fn redirect_create_default(_b: str, _s: str, _c: u32) -> win32_shell32_core.HostRedirectResult {
         win32_shell32_core.HostRedirectResult { hr: WB_E_NOTIMPL }

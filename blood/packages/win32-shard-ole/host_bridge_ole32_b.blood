@@ -70,10 +70,13 @@ priv layer WaveOle32BHost(
     fn global_free(hmem: u64) { let _ = wole_global_free(hmem) }
     fn sys_alloc_string_len(units_va: u64, len: u32) -> u64 { wole_bstr_alloc_len(units_va, len) ?? 0u64 }
     fn sys_free_string(bstr: u64) { let _ = wole_bstr_free(bstr) }
-    // `win32-ole32-b` stores `state.pending_exception` before calling here, and
+    // `WAVE_OP_RAISE_EXCEPTION` (`0x1402`) records a deferred `pending_raise`
+    // on `RunnerThreadLocal` without touching a blank `Cpu.new()`, and
     // `dispatch.blood` emits `WaveCallReply.raise_exception` after releasing
-    // `SLOT_OLE32_B` so SEH unwinds on the real guest CPU (not a blank `Cpu.new()`).
-    fn raise_exception(_code: u32, _va: u64, _symbol: str) {}
+    // `SLOT_OLE32_B` (which takes precedence while draining `pending_raise`).
+    fn raise_exception(code: u32, _va: u64, _symbol: str) {
+        wole_raise_exception(code)
+    }
 
     fn call_guest8(
         fn_va: u64,

@@ -224,7 +224,14 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
     fn flush_file_buffers(handle: u64) -> u32 {
         if wb_fwd1(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 9u64, handle, 0u64) != 0u64 { 0u32 } else { wb_last_err() }
     }
-    fn clear_delete_on_close(_handle: u64) {}
+    fn clear_delete_on_close(handle: u64) {
+        if handle == 0u64 || handle == WB_INVALID_HANDLE_VALUE { return }
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u8(sc.va + 16u64, 0u8)
+        let a: [u64; 5] = [handle, sc.va, sc.va + 16u64, 1u64, 13u64]
+        let _ = wb_fwd_r0(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 15u64, a, 0u64)
+    }
     fn get_file_attributes_w(path: str) -> u32 { wb_get_file_attrs_w(path) }
     fn sh_create_directory_ex_w(hwnd: u64, path: str) -> u32 {
         let .Some(sc) = wb_alloc_wstr_z(path) else { return WB_ERR_NOT_ENOUGH_MEMORY }
@@ -300,8 +307,8 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
         let a: [u64; 5] = [sc.va, 0u64, 0u64, 0u64, 0u64]
         let _ = wb_fwd_r0(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, a, 0u64)
     }
-    fn alloc_subscription_handle(_sub_id: u32) -> u64 { 0u64 }
-    fn is_subscription_handle_alive(_handle: u64) -> bool { false }
+    fn alloc_subscription_handle(sub_id: u32) -> u64 { wbc_alloc_sub_handle(sub_id) }
+    fn is_subscription_handle_alive(handle: u64) -> bool { wbc_is_sub_handle_alive(handle) }
     fn sh_create_thread_with_handle(proc_va: u64, data_va: u64, flags: u32, cb_va: u64, out_handle_va: u64) -> Option<i32> {
         let a: [u64; 5] = [proc_va, data_va, flags.to_u64(), cb_va, out_handle_va]
         match wb_exp("shcore.dll", "SHCreateThreadWithHandle", a) { .Some(r) => .Some(wb_i32(r.r0)), .None => .None }
@@ -344,7 +351,7 @@ priv layer WaveShcoreExtHost: win32_shcore_ext.ShcoreExtHost needs {
         let d = wb_u32(wb_fwd1(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 6u64, hwnd, 96u64))
         if d == 0u32 { 96u32 } else { d }
     }
-    fn guest_monitors() -> Vec<win32_shcore_ext.MonitorInfo> { [] }
+    fn guest_monitors() -> Vec<win32_shcore_ext.MonitorInfo> { wbc_guest_monitors() }
     fn query_primary_dpi_scale_rel() -> win32_shcore_ext.DpiScaleRel fails { win32_shcore_ext.Win32Error } {
         fail .Code(WB_ERR_NOT_SUPPORTED)
     }

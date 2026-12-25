@@ -267,8 +267,8 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         }
         move out
     }
-    fn open_recycle_bin_entries(_letter: u8, _sid: str) -> Result<Option<Vec<win32_shell32_c.RecycleBinEntry>>, i32> {
-        .Ok(.None)
+    fn open_recycle_bin_entries(letter: u8, sid: str) -> Result<Option<Vec<win32_shell32_c.RecycleBinEntry>>, i32> {
+        wbc_open_recycle_bin_entries(letter, sid)
     }
     fn get_private_profile_section(section: str, filename: str, max_units: u32) -> Result<Vec<u16>, u32> {
         let rs = wb_wbytes_z(section)
@@ -317,7 +317,9 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         let .Some(raw) = wb_default_user_sid() else { return .None }
         wb_format_sid_bytes(raw.view_of())
     }
-    fn parse_ini_section_bytes(_bytes: [u8], _section: str) -> Option<str> { .None }
+    fn parse_ini_section_bytes(bytes: [u8], section: str) -> Option<str> {
+        wbc_parse_ini_section_bytes(bytes, section)
+    }
 
     fn reg_open_key(root: u64, sub: Option<str>, access: u32) -> Result<u64, u32> {
         let (st, hk) = wb_reg_open_w(root, sub, access)
@@ -534,10 +536,33 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         if st != 0u32 { return .Err(st) }
         .Ok((wb_read_bytes(sc.va, 48u64), port_guest_mem.GuestMemSys.rd_u16(sc.va + 48u64), port_guest_mem.GuestMemSys.rd_u8(sc.va + 50u64)))
     }
-    fn dde_init_service(_cb_va: u64, _flags: u32) -> Result<u32, u32> { .Err(0x4005u32) }
-    fn dde_uninit(_id: u32) -> bool { false }
-    fn dde_query_string(_id: u32, _hsz: u64) -> Option<str> { .None }
-    fn dde_create_data(_id: u32, _data: [u8], _item: u64, _fmt: u32) -> u64 { 0u64 }
+    fn dde_init_service(cb_va: u64, flags: u32) -> Result<u32, u32> {
+        let .Some(sc) = wb_scratch_alloc(4u64) else { return .Err(0x4005u32) }
+        defer wb_scratch_free(sc)
+        let a: [u64; 4] = [sc.va, cb_va, flags.to_u64(), 0u64]
+        match wb_exp("user32.dll", "DdeInitializeW", a) {
+            .Some(r) => {
+                let rc = wb_u32(r.r0)
+                if rc == 0u32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va)) } else { .Err(rc) }
+            }
+            .None => .Err(0x4005u32)
+        }
+    }
+    fn dde_uninit(id: u32) -> bool { wb_u32(wb_exp1("user32.dll", "DdeUninitialize", id.to_u64(), 0u64)) != 0u32 }
+    fn dde_query_string(id: u32, hsz: u64) -> Option<str> {
+        let .Some(sc) = wb_scratch_alloc(1024u64) else { return .None }
+        defer wb_scratch_free(sc)
+        let a: [u64; 5] = [id.to_u64(), hsz, sc.va, 512u64, 1200u64]
+        let n = wb_u32(wb_exp_r0("user32.dll", "DdeQueryStringW", a, 0u64)).to_u64()
+        if n > 0u64 { .Some(wb_read_wstr_z(sc.va, std.num.min(n + 1u64, 512u64))) } else { .None }
+    }
+    fn dde_create_data(id: u32, data: [u8], item: u64, fmt: u32) -> u64 {
+        let .Some(sc) = wb_scratch_alloc(std.num.max(data.len(), 1u64)) else { return 0u64 }
+        defer wb_scratch_free(sc)
+        if !data.is_empty() { let _ = wb_stage_bytes(sc.va, data) }
+        let a: [u64; 7] = [id.to_u64(), if data.is_empty() { 0u64 } else { sc.va }, data.len(), 0u64, item, fmt.to_u64(), 0u64]
+        wb_exp_r0("user32.dll", "DdeCreateDataHandle", a, 0u64)
+    }
     fn spooler_snapshot() -> Option<win32_shell32_c.SpoolerSnapshot> { .None }
     fn private_extract_icons_w(
         file: str, index: i32, cx: i32, cy: i32, want_icons: bool, want_ids: bool, count: u32, flags: u32,
@@ -607,8 +632,8 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         wb_exp_r0("user32.dll", "CopyImage", a, 0u64)
     }
     fn destroy_icon(h: u64) { let _ = wb_exp1("user32.dll", "DestroyIcon", h, 0u64) }
-    fn icon_dimensions(_h: u64, _icon_only: bool) -> Option<(u32, u32)> { .None }
-    fn icon_frame(_h: u64) -> Option<win32_shell32_c.HostIconFrame> { .None }
+    fn icon_dimensions(h: u64, icon_only: bool) -> Option<(u32, u32)> { wbc_icon_dimensions(h, icon_only) }
+    fn icon_frame(h: u64) -> Option<win32_shell32_c.HostIconFrame> { wbc_icon_frame(h) }
     fn imagelist_create(w: i32, h: i32, flags: u32, initial: i32, grow: i32) -> u64 {
         let a: [u64; 5] = [wb_i32_u64(w), wb_i32_u64(h), flags.to_u64(), wb_i32_u64(initial), wb_i32_u64(grow)]
         wb_exp_r0("comctl32.dll", "ImageList_Create", a, 0u64)

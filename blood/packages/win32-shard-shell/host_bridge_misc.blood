@@ -180,7 +180,12 @@ priv layer WaveApphelpExtHost: win32_apphelp_ext.ApphelpExtHost needs {
         let .Some((va, sz)) = wb_find_resource_span(hmodule, block_id.to_u64(), 6u64) else { return .None }
         .Some(win32_apphelp_ext.HostResourceSpan { va, size: sz.to_u64() })
     }
-    fn launch_pcaui(_expected_exe: str, _cmdline: str) -> bool { false }
+    fn launch_pcaui(expected_exe: str, cmdline: str) -> bool {
+        let res = wbc_create_process_w(expected_exe, cmdline, "", .None, 1u16, 0u32)
+        if res.process != 0u64 { let _ = wb_close_handle(res.process) }
+        if res.thread != 0u64 { let _ = wb_close_handle(res.thread) }
+        res.ok
+    }
     fn reg_key_exists(root: u64, subkey: str) -> bool {
         let (st, hk) = wb_reg_open_w(root, .Some(subkey.clone()), 0x20019u32)
         if st == 0u32 {
@@ -282,7 +287,11 @@ priv layer WaveUrlmonHlinkHost: win32_urlmon_hlink_ext.UrlmonHlinkHost needs {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_is_accessible(addr, len, write) }
     fn is_valid_com_method(addr: u64) -> bool { wb_is_valid_cb(addr) }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_guest(fn_va, args) }
-    fn lookup_browser_override(_ordinal: u16) -> Option<u64> { .None }
+    fn lookup_browser_override(ordinal: u16) -> Option<u64> {
+        if ordinal == 0u16 { return .None }
+        let .Some((va, kind, slot)) = wbc_peer_probe("urlmon.dll", "", ordinal) else { return .None }
+        if va != 0u64 && kind == 1u64 && slot != WBC_GSLOT_URLMON { .Some(va) } else { .None }
+    }
 
     fn co_task_mem_alloc(bytes: u64) -> u64 { wb_cotask_alloc(bytes) ?? 0u64 }
     fn co_task_mem_free(ptr: u64) -> bool { wb_cotask_free(ptr) }

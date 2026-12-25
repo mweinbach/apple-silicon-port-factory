@@ -303,7 +303,12 @@ priv layer WaveWinrt1Host(
         if hr < 0i32 { .Handled(.Err(hr)) } else { .Handled(.Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0))) }
     }
 
-    fn create_buffer(_capacity: u32, _initial: [u8]) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> { .Unavailable }
+    fn create_buffer(capacity: u32, initial: [u8]) -> win32_t3_winrt_1.HostResult<Result<u64, i32>> {
+        match wb_storage_create_buffer(WB_GSLOT_WINRT_1, capacity, initial) {
+            .Some(r) => .Handled(r)
+            .None => .Unavailable
+        }
+    }
 
     fn read_buffer(buffer_va: u64) -> win32_t3_winrt_1.HostResult<Result<Vec<u8>, i32>> {
         let timeout = wb_claim_timeout(SLOT_T3_WINRT_1, SLOT_COMBASE_B)
@@ -369,7 +374,12 @@ priv layer WaveWinrt2Host(
 
     fn delete_hstring(hs: u64) -> bool { wb_hstring_delete(hs) == .Some(WB_S_OK) }
     fn hstring_to_str(hs: u64) -> Option<str> { wb_hstring_read(hs) }
-    fn create_buffer(_capacity: u32, _initial: [u8]) -> u64 { 0u64 }
+    fn create_buffer(capacity: u32, initial: [u8]) -> u64 {
+        match wb_storage_create_buffer(WB_GSLOT_WINRT_2, capacity, initial) {
+            .Some(.Ok(va)) => va
+            _ => 0u64
+        }
+    }
 
     fn set_restricted_error_info(info_va: u64) -> i32 {
         let args: [u64; 1] = [info_va]
@@ -509,7 +519,7 @@ priv layer WaveWinrt3Host(
         wb_read_wstr(sc.0, 16u64)
     }
 
-    fn geo_id_for_region_code(_code: str) -> Option<i32> { .None }
+    fn geo_id_for_region_code(code: str) -> Option<i32> { wb_geo_id_for_region_code(code) }
 
     fn get_geo_info(geo_id: i32, field: u32) -> Option<str> {
         let .Some(sc) = wb_scratch_alloc(512u64) else { return .None }
@@ -739,24 +749,41 @@ priv layer WaveWinrt3Host(
         win32_t3_winrt_3.HostU32WsaResult { handled: true, wsa_err: 0i32, count: wb_u32_lo(rc_u) }
     }
 
-    fn storage_create_buffer(_data: [u8]) -> win32_t3_winrt_3.HostHresultU64 {
-        win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_E_NOTIMPL, value: 0u64 }
+    fn storage_create_buffer(data: [u8]) -> win32_t3_winrt_3.HostHresultU64 {
+        if data.len() > std.u32.MAX.to_u64() {
+            return win32_t3_winrt_3.HostHresultU64 { handled: true, hr: WB_E_OUTOFMEMORY, value: 0u64 }
+        }
+        match wb_storage_create_buffer(WB_GSLOT_WINRT_3, data.len().to_u32(), data) {
+            .Some(.Ok(value)) => win32_t3_winrt_3.HostHresultU64 { handled: true, hr: WB_S_OK, value }
+            .Some(.Err(hr)) => win32_t3_winrt_3.HostHresultU64 { handled: true, hr, value: 0u64 }
+            .None => win32_t3_winrt_3.HostHresultU64 { handled: false, hr: WB_E_NOTIMPL, value: 0u64 }
+        }
     }
 
-    fn storage_buffer_info(_buf_va: u64) -> win32_t3_winrt_3.HostBufferInfoResult {
-        win32_t3_winrt_3.HostBufferInfoResult { handled: false, hr: WB_E_NOTIMPL, capacity: 0u32, length: 0u32 }
+    fn storage_buffer_info(buf_va: u64) -> win32_t3_winrt_3.HostBufferInfoResult {
+        wb_storage_buffer_info_raw(buf_va)
     }
 
-    fn storage_buffer_read(_buf_va: u64, _max_len: u64) -> win32_t3_winrt_3.HostBufferBytesResult {
-        win32_t3_winrt_3.HostBufferBytesResult { handled: false, hr: WB_E_NOTIMPL, bytes: [] }
+    fn storage_buffer_read(buf_va: u64, max_len: u64) -> win32_t3_winrt_3.HostBufferBytesResult {
+        wb_storage_buffer_read_raw(buf_va, max_len)
     }
 
-    fn storage_buffer_write(_buf_va: u64, _data: [u8], _new_len: u32) -> win32_t3_winrt_3.HostHresult {
-        win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+    fn storage_buffer_write(buf_va: u64, data: [u8], new_len: u32) -> win32_t3_winrt_3.HostHresult {
+        if buf_va == 0u64 || wb_com_slot_in_band(buf_va, 8u64, WB_BAND_WINRT_3) {
+            return win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+        }
+        win32_t3_winrt_3.HostHresult { handled: true, hr: wb_storage_buffer_write_raw(buf_va, data, new_len) }
     }
 
-    fn storage_buffer_add_ref(_buf_va: u64) -> win32_t3_winrt_3.HostHresult {
-        win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+    fn storage_buffer_add_ref(buf_va: u64) -> win32_t3_winrt_3.HostHresult {
+        if buf_va == 0u64 || wb_com_slot_in_band(buf_va, 1u64, WB_BAND_WINRT_3) {
+            return win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+        }
+        let no_args: [u64; 0] = []
+        match wb_call_com_slot(buf_va, 1u64, no_args) {
+            .Some(_) => win32_t3_winrt_3.HostHresult { handled: true, hr: WB_S_OK }
+            .None => win32_t3_winrt_3.HostHresult { handled: false, hr: WB_E_NOTIMPL }
+        }
     }
 
     fn enumerate_host_interfaces() -> Option<Vec<win32_t3_winrt_3.HostIfAddr>> { .None }
