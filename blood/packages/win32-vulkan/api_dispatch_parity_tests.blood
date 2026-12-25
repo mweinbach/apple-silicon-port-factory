@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused Win64 null/invalid-argument parity tests for `vkEnumerateInstanceVersion`
+/// and core device creation/query entry points (`VK_ERROR_INITIALIZATION_FAILED`).
+namespace win32_vulkan
+
+test "enumerate instance version and null device dispatch return VK_ERROR_INITIALIZATION_FAILED" {
+    provide { port_guest_mem.GuestMemSys, vulkan_resources.GpuSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(1u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let fn_ver = vk_get_instance_proc_addr(st, 0u64, "vkEnumerateInstanceVersion")
+        assert fn_ver != 0u64
+        assert api_enumerate_instance_version(0u64) == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert api_enumerate_instance_version(std.u64.MAX) == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert vk_res4(mut st, fn_ver, 0u64, 0u64, 0u64, 0u64) == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert vk_res4(mut st, fn_ver, std.u64.MAX - 2u64, 0u64, 0u64, 0u64)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+
+        let p_ver = base + 3u64
+        assert vk_res4(mut st, fn_ver, p_ver, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        assert port_guest_mem.GuestMemSys.rd_u32(p_ver) == vulkan_types.VK_API_VERSION_1_3
+
+        // Unaligned 8-byte output with 0xA5 guard bytes for vkCreateBuffer/vkAllocateMemory.
+        let guard_va = base + 32u64
+        for i in 0u64..10u64 {
+            port_guest_mem.GuestMemSys.wr_u8(guard_va + i, 0xA5u8)
+        }
+        let out_va = guard_va + 1u64
+        assert api_create_buffer(mut st, 0u64, 0u64, 0u64, out_va)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u8(guard_va) == 0xA5u8
+        assert port_guest_mem.GuestMemSys.rd_u8(guard_va + 9u64) == 0xA5u8
+        assert api_create_buffer(mut st, 0u64, 0u64, 0u64, 0u64)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+
+        port_guest_mem.GuestMemSys.wr_u64(out_va, std.u64.MAX)
+        assert api_allocate_memory(mut st, 0u64, 0u64, 0u64, out_va)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0u64
+        assert api_allocate_memory(mut st, 0u64, 0u64, 0u64, 0u64)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+
+        // vkMapMemory and vkGetPipelineCacheData leave caller output slots untouched on failure.
+        let mapped_va = base + 65u64
+        port_guest_mem.GuestMemSys.wr_u64(mapped_va, guard_va)
+        assert api_map_memory(mut st, 0u64, 1u64, 0u64, std.u64.MAX, 0u32, mapped_va)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert port_guest_mem.GuestMemSys.rd_u64(mapped_va) == guard_va
+
+        let size_va = base + 97u64
+        port_guest_mem.GuestMemSys.wr_u64(size_va, 0x1_0000_0003u64)
+        assert api_get_pipeline_cache_data(mut st, 0u64, 1u64, size_va, 0u64)
+            == vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        assert port_guest_mem.GuestMemSys.rd_u64(size_va) == 0x1_0000_0003u64
+    }
+}

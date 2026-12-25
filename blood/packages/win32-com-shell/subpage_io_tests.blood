@@ -262,3 +262,134 @@ test "version APIs honor GuestIo across 4 KiB subpages without partial writes" {
         }
     }
 }
+
+test "version info uses 2*base+4 FE2X layout UTF-16 surrogates NULL subblock and preserves pointer" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        BcryptRngSys,
+        ComRegistry.Empty,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+    } {
+        let tls = save_tls()
+        let tmp = std.r#test.TempDir.with_prefix("win32_com_shell_fe2x_")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+
+        // Construct a VS_VERSIONINFO whose FileDescription holds BMP CJK + surrogate pair + NUL.
+        let ffi = std.bytes.Bytes.zeroed(52)
+        ffi.put_u32_le(0, VS_FFI_SIGNATURE)
+        ffi.put_u32_le(4, 0x0001_0000)
+        let desc_u16 = std.bytes.Bytes.new()
+        for u in [0x5317u16, 0x90E8u16, 0x0020u16, 0xD834u16, 0xDD1Eu16, 0x0000u16] {
+            desc_u16.push_u16_le(u)
+        }
+        let desc = build_ver_node("FileDescription", 1u16, 6u16, desc_u16.view_of(), [])
+        let tbl = build_ver_node("040904b0", 1u16, 0u16, [], desc.view_of())
+        let sfi = build_ver_node("StringFileInfo", 1u16, 0u16, [], tbl.view_of())
+        let ver_blob = build_ver_node("VS_VERSION_INFO", 0u16, 52u16, ffi.view_of(), sfi.view_of())
+        let base_size = ver_blob.len()
+        let pe = build_pe64_with_rsrc(.Some(ver_blob.clone()), .None)
+        std.sys.Fs.write(std.path.join(root, "u.dll"), pe)?
+
+        let state = ComShellState.with_drive_c(root)?
+        let span = std.num.max(port_guest_mem.page_size(), SUBPAGE_HOST_LEN)
+        let page = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_RW, false)?
+        let aux = port_guest_mem.vm_alloc(0, span, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(aux, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(page, span)).is_ok()
+            state.destroy()
+            restore_tls(tls)
+        }
+        for i in 0u64..SUBPAGE_HOST_LEN {
+            port_guest_mem.GuestMemSys.wr_u8(backing + i, 0xADu8)
+        }
+
+        let path_va = aux + 1
+        let sub_desc_a = aux + 257
+        let sub_desc_w = aux + 513
+        let sub_abs_a = aux + 769
+        let sub_sfi_a = aux + 833
+        raw_put_wstr(path_va, "C:\\u.dll")
+        raw_put_cstr(sub_desc_a, "\\StringFileInfo\\040904b0\\filedescription")
+        raw_put_wstr(sub_desc_w, "\\StringFileInfo\\040904b0\\FileDescription")
+        raw_put_cstr(sub_abs_a, "\\Absent")
+        raw_put_cstr(sub_sfi_a, "\\StringFileInfo")
+
+        let saved_va = page + 1
+        let na_va = page + 13
+        let nw_va = page + 21
+        let a_va = page + 33
+        let w_va = page + 45
+        let record_va = page + 65
+
+        provide { MockSubpageIoCs(page, backing, true) } {
+            let sz = get_file_version_info_size_w(state, path_va, saved_va)
+            assert sz.to_u64() == 2 * base_size + 4
+            assert get_file_version_info_size_ex_w(state, FILE_VER_GET_NEUTRAL, path_va, 0) == sz
+            assert get_file_version_info_ex_w(mut state, FILE_VER_GET_NEUTRAL, path_va, 0, sz, record_va) == 1
+            assert get_file_version_info_w(mut state, path_va, 0, sz, record_va) == 1
+            assert ver_query_value_w(record_va, 0, w_va, nw_va) == 1
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 21) == 52u32
+            assert ver_query_value_a(state, record_va, sub_desc_a, a_va, na_va) == 1
+            assert ver_query_value_w(record_va, sub_desc_w, w_va, nw_va) == 1
+            assert ver_query_value_a(state, record_va, sub_sfi_a, page + 4092, na_va) == 0
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 13) == 12u32
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 21) == 6u32
+
+            let before_a = port_guest_mem.GuestMemSys.rd_u64(backing + 33)
+            assert before_a >= record_va + base_size + 4
+            assert before_a + 12 <= record_va + sz.to_u64()
+            assert ver_query_value_a(state, record_va, sub_abs_a, a_va, na_va) == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 33) == before_a
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 13) == 0u32
+            assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_TYPE_NOT_FOUND
+
+            // VerQueryValueA rejects FE2X marker straddling into denied subpage 1 with ERROR_NOACCESS.
+            let edge_off = 4096u64 - base_size - 2u64
+            port_guest_mem.write_from(backing + edge_off, ver_blob.view_of())?
+            assert ver_query_value_a(state, page + edge_off, sub_desc_a, a_va, na_va) == 0
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 33) == before_a
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOACCESS
+
+            // Raw untrailered copy returns ERROR_RESOURCE_TYPE_NOT_FOUND on VerQueryValueA.
+            let raw_off = 1024u64
+            port_guest_mem.write_from(backing + raw_off, ver_blob.view_of())?
+            assert ver_query_value_a(state, page + raw_off, sub_desc_a, a_va, na_va) == 0
+            assert win32_rt_base.tls_get_last_error() == ERROR_RESOURCE_TYPE_NOT_FOUND
+        }
+
+        // Verify marker, UTF-8/UTF-16 payload bytes, and surrounding 0xAD guards.
+        let m_off = 65u64 + base_size
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + m_off + 0) == 0x46u8 // 'F'
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + m_off + 1) == 0x45u8 // 'E'
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + m_off + 2) == 0x32u8 // '2'
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + m_off + 3) == 0x58u8 // 'X'
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 65 + 2 * base_size + 4) == 0xADu8
+        let a_off = port_guest_mem.GuestMemSys.rd_u64(backing + 33) - page
+        let expected: [u8; 12] = [0xE5, 0x8C, 0x97, 0xE9, 0x83, 0xA8, 0x20, 0xF0, 0x9D, 0x84, 0x9E, 0x00]
+        for i in 0u64..12u64 {
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + a_off + i) == expected[i]
+        }
+
+        // Heavy 3-byte UTF-8 expansion beyond raw_len expands the returned size instead of truncating.
+        let big_u16 = std.bytes.Bytes.new()
+        for _ in 0u64..600u64 {
+            big_u16.push_u16_le(0x5317u16)
+        }
+        big_u16.push_u16_le(0u16)
+        let big_desc = build_ver_node("K", 1u16, 601u16, big_u16.view_of(), [])
+        let big_tbl = build_ver_node("040904b0", 1u16, 0u16, [], big_desc.view_of())
+        let big_sfi = build_ver_node("StringFileInfo", 1u16, 0u16, [], big_tbl.view_of())
+        let big_root = build_ver_node("VS_VERSION_INFO", 0u16, 52u16, ffi.view_of(), big_sfi.view_of())
+        let .Some(big_packed) = pack_version_block(big_root.view_of()) else {
+            assert false
+            return
+        }
+        assert big_packed.len() == big_root.len() + 4 + (600 * 3 + 1)
+    }
+}

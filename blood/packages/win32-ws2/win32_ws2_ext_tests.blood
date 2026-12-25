@@ -701,3 +701,52 @@ test "kqueue WSAEventSelect wakes events without poll_event_select and destroys 
         assert !st.has_active_reactor()
     }
 }
+
+test "ioctlsocket and transmit_file return WSAENOTSOCK before WSAStartup preserving argp" {
+    provide { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler.Noop, Ws2IocpHook.Noop, Ws2FileReadHook.Unavailable } {
+        let page = port_guest_mem.vm_alloc(0, 16_384, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 16_384)).is_ok() }
+        port_guest_mem.zero(page, 16_384)?
+        win32_rt_base.tls_set_teb(page)
+        defer { win32_rt_base.tls_set_teb(0) }
+        win32_rt_base.tls_set_last_error(0)
+
+        let st = Ws2State.new()
+        defer st.destroy()
+        let argp_va = page + 0x101u64 // unaligned
+        port_guest_mem.GuestMemSys.wr_u8(argp_va - 1u64, 0x5Au8)
+        port_guest_mem.GuestMemSys.wr_u32(argp_va, 0xAABB_CCDDu32)
+        port_guest_mem.GuestMemSys.wr_u8(argp_va + 4u64, 0xA5u8)
+
+        assert st.ioctlsocket(INVALID_SOCKET, FIONREAD, argp_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOTSOCK
+        assert port_guest_mem.GuestMemSys.rd_u32(argp_va) == 0xAABB_CCDDu32
+        assert port_guest_mem.GuestMemSys.rd_u8(argp_va - 1u64) == 0x5Au8
+        assert port_guest_mem.GuestMemSys.rd_u8(argp_va + 4u64) == 0xA5u8
+
+        assert st.ioctlsocket(0x10000_0004u64, FIONBIO, argp_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOTSOCK
+        assert port_guest_mem.GuestMemSys.rd_u32(argp_va) == 0xAABB_CCDDu32
+
+        assert st.ioctlsocket(INVALID_SOCKET, FIONREAD, 0u64) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOTSOCK
+
+        assert st.wsa_transmit_file(INVALID_SOCKET, 0u64, 0u32, 0u32, 0u64, 0u64, 0u32) == win32_abi_core.FALSE
+        assert wsa_get_last_error() == WSAENOTSOCK
+
+        // socket/closesocket/WSACleanup still report WSANOTINITIALISED before WSAStartup.
+        assert st.socket(AF_INET.to_i32(), SOCK_DGRAM, IPPROTO_UDP) == INVALID_SOCKET
+        assert wsa_get_last_error() == WSANOTINITIALISED
+        assert st.closesocket(0x10000_0004u64) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSANOTINITIALISED
+        assert st.wsa_cleanup() == SOCKET_ERROR
+        assert wsa_get_last_error() == WSANOTINITIALISED
+
+        // After WSAStartup + WSACleanup, ioctlsocket still reports WSAENOTSOCK for invalid sockets.
+        assert st.wsa_startup(WINSOCK_VERSION_2_2, page + 0x200u64) == 0
+        assert st.wsa_cleanup() == 0
+        assert st.ioctlsocket(INVALID_SOCKET, FIONREAD, argp_va) == SOCKET_ERROR
+        assert wsa_get_last_error() == WSAENOTSOCK
+        assert port_guest_mem.GuestMemSys.rd_u32(argp_va) == 0xAABB_CCDDu32
+    }
+}

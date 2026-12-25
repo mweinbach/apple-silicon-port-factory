@@ -24,7 +24,13 @@ pub fn api_allocate_memory(
     p_memory: u64,
 ) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
-        if !guest_range_ok(p_memory, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        if !guest_range_ok(p_memory, 8u64) {
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
+        if device == vulkan_types.VK_NULL_HANDLE || p_alloc_info == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(p_memory, 0u64)
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
         let p_next = check_struct_header(p_alloc_info, 32u64, vulkan_types.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO)?
         reject_deferred_pnext(p_next)?
         let info = vulkan_types.VkMemoryAllocateInfo {
@@ -64,7 +70,13 @@ pub fn api_map_memory(
     pp_data: u64,
 ) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
-        if !guest_range_ok(pp_data, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        if device == vulkan_types.VK_NULL_HANDLE
+            || !guest_range_ok(pp_data, 8u64)
+            || memory == vulkan_types.VK_NULL_HANDLE
+            || size == 0u64
+        {
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_map_memory(mut de.dev, vulkan_types.VkDeviceMemory { raw: memory }, offset, size, flags)
         checkin_device(mut st, device, move de)
@@ -211,7 +223,13 @@ pub fn api_create_buffer(
     p_buffer: u64,
 ) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
-        if !guest_range_ok(p_buffer, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        if !guest_range_ok(p_buffer, 8u64) {
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
+        if device == vulkan_types.VK_NULL_HANDLE || p_info == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(p_buffer, 0u64)
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
         let info = read_buffer_create_info(p_info)?
         let de = checkout_device(mut st, device)?
         let res = try vulkan_resources.vk_create_buffer(mut de.dev, info)
@@ -1513,7 +1531,12 @@ pub fn api_get_pipeline_cache_data(
     p_data: u64,
 ) -> i32 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
     ok_or_vk_dev(try {
-        if !guest_range_ok(p_data_size, 8u64) { fail vulkan_types.VkError.InvalidArgument }
+        if device == vulkan_types.VK_NULL_HANDLE
+            || !guest_range_ok(p_data_size, 8u64)
+            || cache == vulkan_types.VK_NULL_HANDLE
+        {
+            return vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+        }
         let de = checkout_device(mut st, device)?
         let res: Result<Vec<u8>, vulkan_types.VkError> = try {
             let _ = de.pipeline.pipeline_caches.validate(cache)?

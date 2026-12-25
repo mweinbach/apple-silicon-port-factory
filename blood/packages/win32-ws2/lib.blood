@@ -239,20 +239,22 @@ priv fn fail_errno(err: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys }
     fail_wsa(Ws2Sys.errno_to_wsa(err))
 }
 
+priv fn lookup_live_socket(st: Ws2State, sock: u64) -> Option<SocketInfo> needs { port_guest_mem.GuestMemSys } {
+    if st.is_initialized() && sock != 0 && sock != INVALID_SOCKET {
+        if st.sockets.get_cloned(sock) is .Some(info) {
+            return .Some(info)
+        }
+    }
+    wsa_set_last_error(WSAENOTSOCK)
+    .None
+}
+
 priv fn require_socket(st: Ws2State, sock: u64) -> Option<SocketInfo> needs { port_guest_mem.GuestMemSys } {
     if !st.is_initialized() {
         wsa_set_last_error(WSANOTINITIALISED)
         return .None
     }
-    if sock == 0 || sock == INVALID_SOCKET {
-        wsa_set_last_error(WSAENOTSOCK)
-        return .None
-    }
-    let .Some(info) = st.sockets.get_cloned(sock) else {
-        wsa_set_last_error(WSAENOTSOCK)
-        return .None
-    }
-    .Some(info)
+    lookup_live_socket(st, sock)
 }
 
 priv fn signal_wsa_or_host_event(st: Ws2State, h_event: u64) needs { port_guest_mem.GuestMemSys, EventSignaler } {
