@@ -1,0 +1,1196 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_wave
+
+// Semantically exact Wave64-on-32-lane-SIMDgroup MSL 4.0 lowering helpers for
+// compute shaders whose DXIL `[WaveSize(min[, max])]` excludes 32 and admits
+// 64. Strictly pure (`caps: []`), zero FFI, 100% game-agnostic.
+//
+// Two execution modes for compute Wave64 shaders:
+//   1. `FastPath`: zero wave/quad ops, or `Quad*`-only ops (`122`, `123`,
+//      `222`). Each 2x2 quad sits inside a single 32-lane hardware simdgroup,
+//      so zero extra `threadgroup` scratch and zero extra barriers are emitted.
+//   2. `EmulatedPaired`: lane queries (`111`, `112` — zero barriers, zero
+//      scratch) and cross-32-lane collectives (`110`, `113..=121`, `135`,
+//      `136`) lowered by pairing adjacent 32-lane simdgroups (`sg & ~1u` and
+//      `sg | 1u`) through `threadgroup` scratch arrays with a two-barrier
+//      protocol (`threadgroup_barrier(mem_flags::mem_threadgroup)`).
+//
+// Lane mapping:
+//   lane64  = ((sg & 1u) << 5u) | lane32   (0..=63)
+//   base_sg = sg & ~1u
+//   partner = sg ^ 1u
+//
+// Because `threadgroup_barrier` requires every thread in the threadgroup to
+// arrive, every cross-32-lane collective is gated on `cfg.uniform_cf == true`
+// (fail-closed default `false`). Non-compute stages, non-multiple-of-64 or
+// oversized (`> 1024`) threadgroups, TGSM totals exceeding `32768` bytes, and
+// partitioned wave ops (`165..=167`) fail closed with `WaveError.Unsupported`.
+//
+// MSL forbids `threadgroup` local variable declarations inside non-kernel
+// helpers. Callers emit `wave64_scratch_declarations` directly in the `kernel`
+// entry function (and, when forwarding to a helper function, pass
+// `wave64_scratch_parameters` / `wave64_scratch_arguments`).
+
+/// Maximum compute threadgroup size in threads on Metal / D3D12 (`1024`).
+pub const WAVE64_MAX_THREADS: u32 = 1024
+
+/// Maximum number of 32-lane hardware simdgroups per threadgroup (`1024 / 32`).
+pub const WAVE64_MAX_SIMDGROUPS: u32 = 32
+
+/// Maximum threadgroup shared memory budget in bytes (`32 KiB`).
+pub const WAVE64_MAX_TGSM_BYTES: u64 = 32768
+
+// --- MSL 4.0 paired-simdgroup helper snippets (emitted on demand) ---
+
+priv const WAVE64_IS_FIRST_MSL: str = r#"inline bool pf_w64_is_first_lane(uint sg, threadgroup uint* act) {
+    bool first = simd_is_first();
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (first) {
+        act[sg] = act32;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    bool res = ((sg & 1u) == 0u) ? first : (act[base] == 0u && first);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv const WAVE64_BALLOT_MSL: str = r#"inline uint4 pf_w64_ballot(bool cond, uint sg, uint num_sg, threadgroup uint* val) {
+    uint m32 = pf_wave_ballot_u32(cond, 32u);
+    if (simd_is_first()) {
+        val[sg] = m32;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    uint m_lo = ((sg & 1u) == 0u) ? m32 : val[base];
+    uint m_hi = ((sg & 1u) != 0u) ? m32 : ((base + 1u < num_sg) ? val[base + 1u] : 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return uint4(m_lo, m_hi, 0u, 0u);
+}
+"#
+
+priv const WAVE64_BIT_COUNT_MSL: str = r#"inline uint pf_w64_all_bit_count(bool cond, uint sg, uint num_sg, threadgroup uint* val) {
+    uint4 b = pf_w64_ballot(cond, sg, num_sg, val);
+    return popcount(b.x) + popcount(b.y);
+}
+inline uint pf_w64_prefix_bit_count(bool cond, uint lane32, uint sg, uint num_sg, threadgroup uint* val) {
+    uint4 b = pf_w64_ballot(cond, sg, num_sg, val);
+    uint below = (1u << lane32) - 1u;
+    return ((sg & 1u) == 0u) ? popcount(b.x & below) : (popcount(b.x) + popcount(b.y & below));
+}
+"#
+
+priv const WAVE64_VOTE_MSL: str = r#"inline bool pf_w64_vote(bool cond, bool is_all, uint sg, uint num_sg, threadgroup uint* val) {
+    bool local_v = is_all ? simd_all(cond) : simd_any(cond);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) {
+        val[sg] = (uint(act32 != 0u) << 1u) | uint(local_v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    bool res = local_v;
+    if (partner < num_sg) {
+        uint p = val[partner];
+        if ((p & 2u) != 0u) {
+            bool pv = (p & 1u) != 0u;
+            res = is_all ? (local_v && pv) : (local_v || pv);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv const WAVE64_ALL_EQUAL_INT_MSL: str = r#"inline bool pf_w64_all_equal_u32(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint first = simd_broadcast_first(x);
+    bool eq = simd_all(x == first);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) {
+        val[sg] = first;
+        act[sg] = (uint(act32 != 0u) << 1u) | uint(eq);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    bool res = eq;
+    if (partner < num_sg) {
+        uint p_meta = act[partner];
+        if ((p_meta & 2u) != 0u) {
+            res = eq && ((p_meta & 1u) != 0u) && (first == val[partner]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+// Emitted inside `#pragma METAL fp math_mode(safe)` when `fast_math` is enabled.
+// Matches DXIL semantics: `NaN != NaN` yields `false`, `-0.0 == +0.0` is `true`.
+priv const WAVE64_ALL_EQUAL_FP_MSL: str = r#"inline bool pf_w64_all_equal_f32(float x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    float first = simd_broadcast_first(x);
+    bool eq = simd_all(!isnan(x) && !isnan(first) && (x == first));
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) {
+        val[sg] = as_type<uint>(first);
+        act[sg] = (uint(act32 != 0u) << 1u) | uint(eq);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    bool res = eq;
+    if (partner < num_sg) {
+        uint p_meta = act[partner];
+        if ((p_meta & 2u) != 0u) {
+            float p_first = as_type<float>(val[partner]);
+            res = eq && ((p_meta & 1u) != 0u) && !isnan(first) && !isnan(p_first) && (first == p_first);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline bool pf_w64_all_equal_f16(half x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    half first = simd_broadcast_first(x);
+    bool eq = simd_all(!isnan(x) && !isnan(first) && (x == first));
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) {
+        val[sg] = uint(as_type<ushort>(first));
+        act[sg] = (uint(act32 != 0u) << 1u) | uint(eq);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    bool res = eq;
+    if (partner < num_sg) {
+        uint p_meta = act[partner];
+        if ((p_meta & 2u) != 0u) {
+            half p_first = as_type<half>(ushort(val[partner]));
+            res = eq && ((p_meta & 1u) != 0u) && !isnan(first) && !isnan(p_first) && (first == p_first);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv const WAVE64_READ_LANE_FIRST_MSL: str = r#"inline uint pf_w64_read_lane_first_u32(uint x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    uint first = simd_broadcast_first(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) {
+        val[sg] = first;
+        act[sg] = act32;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    uint res = ((sg & 1u) != 0u && act[base] != 0u) ? val[base] : first;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+// Out-of-bounds (`src >= 64u`) or inactive source lanes redirect to the calling
+// lane, matching the 32-lane `pf_wave_clamp_lane` contract and preventing
+// uninitialized or out-of-bounds `threadgroup` reads.
+priv const WAVE64_READ_LANE_AT_MSL: str = r#"inline uint pf_w64_read_lane_at_u32(uint x, uint src, uint lane32, uint sg, uint num_sg, threadgroup uint* shuf, threadgroup uint* act) {
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    uint base = sg & ~1u;
+    uint self = sg * 32u + lane32;
+    shuf[self] = x;
+    if (simd_is_first()) {
+        act[sg] = act32;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint idx = self;
+    if (src < 64u) {
+        uint src_sg = base + (src >> 5u);
+        if (src_sg < num_sg && (act[src_sg] & (1u << (src & 31u))) != 0u) {
+            idx = src_sg * 32u + (src & 31u);
+        }
+    }
+    uint res = shuf[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+// Signed `Sum` and `Product` reduce on `uint` (wrapping) and bitcast back to
+// `int` at the call site, avoiding signed overflow UB and matching 32-lane mode.
+priv const WAVE64_ACTIVE_INT_MSL: str = r#"inline uint pf_w64_usum(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_sum(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? (h + val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_uprod(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_product(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? (h * val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_umin(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_min(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? min(h, val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_umax(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_max(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? max(h, val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline int pf_w64_imin(int x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    int h = simd_min(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = as_type<uint>(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    int res = (partner < num_sg && act[partner] != 0u) ? min(h, as_type<int>(val[partner])) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline int pf_w64_imax(int x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    int h = simd_max(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = as_type<uint>(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    int res = (partner < num_sg && act[partner] != 0u) ? max(h, as_type<int>(val[partner])) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv const WAVE64_ACTIVE_FP_MSL: str = r#"inline float pf_w64_fsum(float x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    float h = simd_sum(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = as_type<uint>(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    float res = h;
+    if (partner < num_sg && act[partner] != 0u) {
+        float p = as_type<float>(val[partner]);
+        res = ((sg & 1u) == 0u) ? (h + p) : (p + h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline float pf_w64_fprod(float x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    float h = simd_product(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = as_type<uint>(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    float res = h;
+    if (partner < num_sg && act[partner] != 0u) {
+        float p = as_type<float>(val[partner]);
+        res = ((sg & 1u) == 0u) ? (h * p) : (p * h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline half pf_w64_fsum(half x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    half h = simd_sum(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = uint(as_type<ushort>(h)); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    half res = h;
+    if (partner < num_sg && act[partner] != 0u) {
+        half p = as_type<half>(ushort(val[partner]));
+        res = ((sg & 1u) == 0u) ? (h + p) : (p + h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline half pf_w64_fprod(half x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    half h = simd_product(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = uint(as_type<ushort>(h)); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    half res = h;
+    if (partner < num_sg && act[partner] != 0u) {
+        half p = as_type<half>(ushort(val[partner]));
+        res = ((sg & 1u) == 0u) ? (h * p) : (p * h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+// NaN-ignoring sortable-key min/max across paired simdgroups, matching
+// `WAVE_FP_EXTREME_MSL`: `-0` sorts before `+0`, infinities survive, NaNs sit
+// outside the numeric range, and an all-NaN wave decodes back to NaN.
+priv const WAVE64_ACTIVE_FP_EXTREME_MSL: str = r#"inline float pf_w64_fmin(float x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint bits = as_type<uint>(x);
+    uint key = bits ^ ((bits >> 31) != 0u ? ~0u : 0x80000000u);
+    uint h = simd_min((bits & 0x7fffffffu) > 0x7f800000u ? ~0u : key);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint best = (partner < num_sg && act[partner] != 0u) ? min(h, val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u));
+}
+inline float pf_w64_fmax(float x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint bits = as_type<uint>(x);
+    uint key = bits ^ ((bits >> 31) != 0u ? ~0u : 0x80000000u);
+    uint h = simd_max((bits & 0x7fffffffu) > 0x7f800000u ? 0u : key);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint best = (partner < num_sg && act[partner] != 0u) ? max(h, val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u));
+}
+inline half pf_w64_fmin(half x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    ushort bits = as_type<ushort>(x);
+    ushort key = ushort(bits ^ ((bits >> 15) != 0u ? 0xffffu : 0x8000u));
+    ushort h = simd_min((bits & 0x7fffu) > 0x7c00u ? ushort(0xffffu) : key);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = uint(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    ushort best = (partner < num_sg && act[partner] != 0u) ? min(h, ushort(val[partner])) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return as_type<half>(ushort(best ^ ((best >> 15) != 0u ? 0x8000u : 0xffffu)));
+}
+inline half pf_w64_fmax(half x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    ushort bits = as_type<ushort>(x);
+    ushort key = ushort(bits ^ ((bits >> 15) != 0u ? 0xffffu : 0x8000u));
+    ushort h = simd_max((bits & 0x7fffu) > 0x7c00u ? ushort(0u) : key);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = uint(h); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    ushort best = (partner < num_sg && act[partner] != 0u) ? max(h, ushort(val[partner])) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return as_type<half>(ushort(best ^ ((best >> 15) != 0u ? 0x8000u : 0xffffu)));
+}
+"#
+
+priv const WAVE64_ACTIVE_BIT_MSL: str = r#"inline uint pf_w64_band(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_and(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? (h & val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_bor(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_or(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? (h | val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_bxor(uint x, uint sg, uint num_sg, threadgroup uint* val, threadgroup uint* act) {
+    uint h = simd_xor(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = h; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = sg ^ 1u;
+    uint res = (partner < num_sg && act[partner] != 0u) ? (h ^ val[partner]) : h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv const WAVE64_PREFIX_INT_MSL: str = r#"inline uint pf_w64_prefix_usum(uint x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    uint tot = simd_sum(x);
+    uint pre = simd_prefix_exclusive_sum(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = tot; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    uint res = ((sg & 1u) != 0u && act[base] != 0u) ? (val[base] + pre) : pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline uint pf_w64_prefix_uprod(uint x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    uint tot = simd_product(x);
+    uint pre = simd_prefix_exclusive_product(x);
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (simd_is_first()) { val[sg] = tot; act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    uint res = ((sg & 1u) != 0u && act[base] != 0u) ? (val[base] * pre) : pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+// Emitted inside `#pragma METAL fp math_mode(safe)` when `fast_math` is enabled.
+// Preserves DXIL's `+0.0` empty prefix on the first active lane of the wave and
+// avoids adding `+0.0` into the first active lane of the high half (preserving `-0.0`).
+priv const WAVE64_PREFIX_FP_MSL: str = r#"inline float pf_w64_prefix_fsum(float x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    float tot = simd_sum(x);
+    float pre = simd_prefix_exclusive_sum(x);
+    bool first = simd_is_first();
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (first) { val[sg] = as_type<uint>(tot); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    float res = first ? 0.0f : pre;
+    if ((sg & 1u) != 0u && act[base] != 0u) {
+        float lo_tot = as_type<float>(val[base]);
+        res = first ? lo_tot : (lo_tot + pre);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline float pf_w64_prefix_fprod(float x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    float tot = simd_product(x);
+    float pre = simd_prefix_exclusive_product(x);
+    bool first = simd_is_first();
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (first) { val[sg] = as_type<uint>(tot); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    float res = first ? 1.0f : pre;
+    if ((sg & 1u) != 0u && act[base] != 0u) {
+        float lo_tot = as_type<float>(val[base]);
+        res = first ? lo_tot : (lo_tot * pre);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline half pf_w64_prefix_fsum(half x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    half tot = simd_sum(x);
+    half pre = simd_prefix_exclusive_sum(x);
+    bool first = simd_is_first();
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (first) { val[sg] = uint(as_type<ushort>(tot)); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    half res = first ? half(0.0h) : pre;
+    if ((sg & 1u) != 0u && act[base] != 0u) {
+        half lo_tot = as_type<half>(ushort(val[base]));
+        res = first ? lo_tot : (lo_tot + pre);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+inline half pf_w64_prefix_fprod(half x, uint sg, threadgroup uint* val, threadgroup uint* act) {
+    half tot = simd_product(x);
+    half pre = simd_prefix_exclusive_product(x);
+    bool first = simd_is_first();
+    uint act32 = pf_wave_ballot_u32(true, 32u);
+    if (first) { val[sg] = uint(as_type<ushort>(tot)); act[sg] = act32; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = sg & ~1u;
+    half res = first ? half(1.0h) : pre;
+    if ((sg & 1u) != 0u && act[base] != 0u) {
+        half lo_tot = as_type<half>(ushort(val[base]));
+        res = first ? lo_tot : (lo_tot * pre);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+"#
+
+priv fn emit_wave64_preamble_tail(
+    mut out: std.bytes.Bytes,
+    flags: StageInputFlags,
+    emit_w64_ballot: bool,
+) {
+    if flags.needs_wave64_is_first_helper {
+        out.push_str(WAVE64_IS_FIRST_MSL)
+    }
+    if emit_w64_ballot {
+        out.push_str(WAVE64_BALLOT_MSL)
+    }
+    if flags.needs_wave64_bit_count_helper {
+        out.push_str(WAVE64_BIT_COUNT_MSL)
+    }
+    if flags.needs_wave64_vote_helper {
+        out.push_str(WAVE64_VOTE_MSL)
+    }
+    if flags.needs_wave64_all_equal_int_helper {
+        out.push_str(WAVE64_ALL_EQUAL_INT_MSL)
+    }
+    if flags.needs_wave64_read_lane_first_helper {
+        out.push_str(WAVE64_READ_LANE_FIRST_MSL)
+    }
+    if flags.needs_wave64_read_lane_at_helper {
+        out.push_str(WAVE64_READ_LANE_AT_MSL)
+    }
+    if flags.needs_wave64_active_int_helper {
+        out.push_str(WAVE64_ACTIVE_INT_MSL)
+    }
+    if flags.needs_wave64_active_fp_helper {
+        out.push_str(WAVE64_ACTIVE_FP_MSL)
+    }
+    if flags.needs_wave64_active_bit_helper {
+        out.push_str(WAVE64_ACTIVE_BIT_MSL)
+    }
+    if flags.needs_wave64_prefix_int_helper {
+        out.push_str(WAVE64_PREFIX_INT_MSL)
+    }
+}
+
+// --- Opcode classifiers & planning ---
+
+/// Return `true` iff `opcode` is a 2x2 quad intrinsic (`122`, `123`, or `222`).
+pub fn is_quad_opcode(opcode: u32) -> bool {
+    opcode == OP_QUAD_READ_LANE_AT || opcode == OP_QUAD_OP || opcode == OP_QUAD_VOTE
+}
+
+/// Return `true` iff `opcode` is a zero-barrier Wave64 lane query (`111` or `112`).
+pub fn is_wave64_lane_query_opcode(opcode: u32) -> bool {
+    opcode == OP_WAVE_GET_LANE_INDEX || opcode == OP_WAVE_GET_LANE_COUNT
+}
+
+/// Return `true` iff `opcode` requires cross-32-lane paired-simdgroup
+/// synchronization (and therefore group-uniform control flow) under Wave64.
+pub fn is_wave64_collective_opcode(opcode: u32) -> bool {
+    opcode == OP_WAVE_IS_FIRST_LANE
+        || (opcode >= OP_WAVE_ANY_TRUE && opcode <= OP_WAVE_PREFIX_OP)
+        || opcode == OP_WAVE_ALL_BIT_COUNT
+        || opcode == OP_WAVE_PREFIX_BIT_COUNT
+        || (opcode >= OP_WAVE_MATCH && opcode <= OP_WAVE_MULTI_PREFIX_BIT_COUNT)
+}
+
+/// Return `true` iff `opcode` is lowered under Wave64-on-SIMD32 compute mode.
+/// Partitioned wave ops (`165..=167`) and pixel-only `IsHelperLane` (`221`)
+/// return `false`.
+pub fn is_wave64_supported_opcode(opcode: u32) -> bool {
+    (opcode >= OP_WAVE_IS_FIRST_LANE && opcode <= OP_QUAD_OP)
+        || opcode == OP_WAVE_ALL_BIT_COUNT
+        || opcode == OP_WAVE_PREFIX_BIT_COUNT
+        || opcode == OP_QUAD_VOTE
+}
+
+/// Return the effective wave group width for a parsed DXIL `WaveSize` range:
+/// `64` when the range excludes `32` and admits `64`, `32` otherwise.
+pub fn wave_group_width_for_size(size: Option<(u32, u32)>) -> u32 {
+    if size is .Some((min_w, max_w)) {
+        let admits_32 = min_w <= APPLE_SIMDGROUP_WIDTH && APPLE_SIMDGROUP_WIDTH <= max_w
+        let admits_64 = min_w <= WAVE64_GROUP_WIDTH && WAVE64_GROUP_WIDTH <= max_w
+        if !admits_32 && admits_64 {
+            return WAVE64_GROUP_WIDTH
+        }
+    }
+    APPLE_SIMDGROUP_WIDTH
+}
+
+/// Lowering mode selected for a shader's DXIL `WaveSize` constraint.
+@derive(Copy, Eq, Hash, Show)
+pub enum Wave64Mode {
+    /// Target admits 32-lane hardware simdgroups; no Wave64 emulation needed.
+    Native32
+    /// Compute `WaveSize(64)` with zero wave/quad ops or `Quad*`-only ops;
+    /// zero extra `threadgroup` scratch and zero extra barriers.
+    FastPath
+    /// Compute `WaveSize(64)` with lane queries (`111`/`112`) and/or
+    /// cross-32-lane collectives lowered via paired 32-lane simdgroups.
+    EmulatedPaired
+}
+
+/// Summary of wave/quad opcodes observed across a shader for Wave64 planning.
+@derive(Copy, Eq, Show)
+pub struct Wave64Usage {
+    pub has_quad: bool = false
+    pub has_lane_query: bool = false
+    pub has_val_collective: bool = false
+    pub has_act_collective: bool = false
+    pub has_read_lane_at: bool = false
+    pub has_unsupported_op: bool = false
+    pub all_collectives_uniform_cf: bool = true
+}
+
+/// Return an empty `Wave64Usage` with no observed wave/quad ops.
+pub fn Wave64Usage.none() -> Wave64Usage {
+    Wave64Usage {}
+}
+
+/// Record a single DXIL opcode and whether its block is group-uniform.
+pub fn Wave64Usage.record_opcode(mut u: Wave64Usage, opcode: u32, in_uniform_cf: bool) {
+    match opcode {
+        122 | 123 | 222 => u.has_quad = true
+        111 | 112 => u.has_lane_query = true
+        110 => {
+            u.has_act_collective = true
+            if !in_uniform_cf {
+                u.all_collectives_uniform_cf = false
+            }
+        }
+        113 | 114 | 116 | 135 | 136 => {
+            u.has_val_collective = true
+            if !in_uniform_cf {
+                u.all_collectives_uniform_cf = false
+            }
+        }
+        115 | 118 | 119 | 120 | 121 => {
+            u.has_val_collective = true
+            u.has_act_collective = true
+            if !in_uniform_cf {
+                u.all_collectives_uniform_cf = false
+            }
+        }
+        117 => {
+            u.has_act_collective = true
+            u.has_read_lane_at = true
+            if !in_uniform_cf {
+                u.all_collectives_uniform_cf = false
+            }
+        }
+        165 | 166 | 167 | 221 => u.has_unsupported_op = true
+        _ => {}
+    }
+}
+
+/// Return `true` iff any barrier-backed cross-32-lane collective was recorded.
+pub fn Wave64Usage.has_collective(u: Wave64Usage) -> bool {
+    u.has_val_collective || u.has_act_collective || u.has_read_lane_at
+}
+
+/// Validated Wave64 lowering plan and `threadgroup` scratch requirement.
+@derive(Copy, Eq, Show)
+pub struct Wave64Plan {
+    pub mode: Wave64Mode
+    pub group_width: u32
+    pub total_threads: u32
+    pub num_simdgroups: u32
+    pub needs_val_scratch: bool
+    pub needs_act_scratch: bool
+    pub needs_shuf_scratch: bool
+    pub scratch_bytes: u64
+}
+
+/// Validate `numthreads` for Wave64 compute emulation (non-zero, `<= 1024`,
+/// exact multiple of `64`) and return the total thread count.
+pub fn validate_wave64_threads(threads: [u32; 3]) -> u32 fails { WaveError } {
+    let x = threads[0].to_u64()
+    let y = threads[1].to_u64()
+    let z = threads[2].to_u64()
+    let max_t = WAVE64_MAX_THREADS.to_u64()
+    if x == 0u64 || y == 0u64 || z == 0u64 {
+        fail .Unsupported(
+            "Wave64 compute emulation requires explicit non-zero numthreads, got [${threads[0]}, ${threads[1]}, ${threads[2]}]",
+        )
+    }
+    if x > max_t || y > max_t || z > max_t {
+        fail .Unsupported(
+            "Wave64 compute numthreads [${threads[0]}, ${threads[1]}, ${threads[2]}] exceeds maximum $WAVE64_MAX_THREADS",
+        )
+    }
+    let total = x * y * z
+    if total > max_t {
+        fail .Unsupported(
+            "Wave64 compute numthreads [${threads[0]}, ${threads[1]}, ${threads[2]}] ($total) exceeds maximum $WAVE64_MAX_THREADS",
+        )
+    }
+    if (total % WAVE64_GROUP_WIDTH.to_u64()) != 0u64 {
+        fail .Unsupported(
+            "Wave64 compute numthreads [${threads[0]}, ${threads[1]}, ${threads[2]}] ($total) is not a multiple of $WAVE64_GROUP_WIDTH",
+        )
+    }
+    total.to_u32()
+}
+
+/// Validate a Wave64 `WaveConfig` (compute stage + valid multiple-of-64 `threads`).
+pub fn validate_wave64_config(cfg: WaveConfig) fails { WaveError } {
+    if cfg.lane_width != WAVE64_GROUP_WIDTH {
+        fail .Invalid("expected Wave64 lane width $WAVE64_GROUP_WIDTH, got ${cfg.lane_width}")
+    }
+    if cfg.stage == .Invalid {
+        fail .Invalid("invalid shader stage for Wave64 configuration")
+    }
+    if cfg.stage != .Compute {
+        fail .Unsupported(
+            "Wave64 emulation is only supported in Compute shaders, got ${cfg.stage.as_str()}",
+        )
+    }
+    let _ = validate_wave64_threads(cfg.threads)?
+}
+
+priv fn compute_scratch_bytes(
+    total_threads: u32,
+    needs_val: bool,
+    needs_act: bool,
+    needs_shuf: bool,
+) -> u64 {
+    let num_sg = (total_threads / APPLE_SIMDGROUP_WIDTH).to_u64()
+    let bytes: u64 = 0u64
+    if needs_val {
+        bytes += num_sg * 4u64
+    }
+    if needs_act {
+        bytes += num_sg * 4u64
+    }
+    if needs_shuf {
+        bytes += total_threads.to_u64() * 4u64
+    }
+    bytes
+}
+
+/// Validate `stage`, `ctx`, `threads`, `usage`, and `existing_tgsm_bytes`,
+/// returning the Wave64 execution plan (or failing `.Unsupported` / `.Invalid`).
+pub fn plan_wave64(
+    stage: shader_types.ShaderStage,
+    ctx: dxil_parse.WaveContext,
+    threads: [u32; 3],
+    usage: Wave64Usage,
+    existing_tgsm_bytes: u64,
+) -> Wave64Plan fails { WaveError } {
+    if stage == .Invalid {
+        fail .Invalid("invalid shader stage for Wave64 planning")
+    }
+    if ctx.size is .Some((min_w, max_w)) {
+        validate_wave_size_range(min_w, max_w)?
+        let admits_32 = min_w <= APPLE_SIMDGROUP_WIDTH && APPLE_SIMDGROUP_WIDTH <= max_w
+        if !admits_32 {
+            let admits_64 = min_w <= WAVE64_GROUP_WIDTH && WAVE64_GROUP_WIDTH <= max_w
+            if !admits_64 {
+                fail .Unsupported(
+                    "DXIL WaveSize range $min_w..=$max_w excludes $APPLE_SIMDGROUP_WIDTH-lane and $WAVE64_GROUP_WIDTH-lane targets",
+                )
+            }
+            if stage != .Compute {
+                fail .Unsupported(
+                    "Wave64 is only supported in Compute shaders, got ${stage.as_str()}",
+                )
+            }
+            let total_threads = validate_wave64_threads(threads)?
+            let num_simdgroups = total_threads / APPLE_SIMDGROUP_WIDTH
+            if usage.has_unsupported_op {
+                fail .Unsupported(
+                    "Wave64 emulation does not support partitioned wave ops (165-167) or pixel-only IsHelperLane (221)",
+                )
+            }
+            let has_col = usage.has_collective()
+            if has_col && !usage.all_collectives_uniform_cf {
+                fail .Unsupported("Wave64 cross-lane wave ops require group-uniform control flow")
+            }
+            if !has_col && !usage.has_lane_query {
+                return Wave64Plan {
+                    mode: .FastPath
+                    group_width: WAVE64_GROUP_WIDTH
+                    total_threads
+                    num_simdgroups
+                    needs_val_scratch: false
+                    needs_act_scratch: false
+                    needs_shuf_scratch: false
+                    scratch_bytes: 0u64
+                }
+            }
+            let needs_val = usage.has_val_collective
+            let needs_act = usage.has_act_collective || usage.has_read_lane_at
+            let needs_shuf = usage.has_read_lane_at
+            let scratch_bytes = compute_scratch_bytes(total_threads, needs_val, needs_act, needs_shuf)
+            let combined = std.u64.saturating_add(existing_tgsm_bytes, scratch_bytes)
+            if combined > WAVE64_MAX_TGSM_BYTES {
+                fail .Unsupported(
+                    "Wave64 threadgroup scratch ($scratch_bytes B) plus existing TGSM ($existing_tgsm_bytes B) exceeds $WAVE64_MAX_TGSM_BYTES B",
+                )
+            }
+            return Wave64Plan {
+                mode: .EmulatedPaired
+                group_width: WAVE64_GROUP_WIDTH
+                total_threads
+                num_simdgroups
+                needs_val_scratch: needs_val
+                needs_act_scratch: needs_act
+                needs_shuf_scratch: needs_shuf
+                scratch_bytes
+            }
+        }
+    }
+    Wave64Plan {
+        mode: .Native32
+        group_width: APPLE_SIMDGROUP_WIDTH
+        total_threads: 0u32
+        num_simdgroups: 0u32
+        needs_val_scratch: false
+        needs_act_scratch: false
+        needs_shuf_scratch: false
+        scratch_bytes: 0u64
+    }
+}
+
+// --- Kernel-scope `threadgroup` scratch emission & budget helpers ---
+
+/// Return the exact Wave64 `threadgroup` scratch size in bytes required by `flags`.
+pub fn wave64_scratch_bytes(flags: StageInputFlags, threads: [u32; 3]) -> u64 fails { WaveError } {
+    if !flags.has_wave64_scratch() {
+        return 0u64
+    }
+    let total = validate_wave64_threads(threads)?
+    compute_scratch_bytes(
+        total,
+        flags.needs_wave64_val_scratch,
+        flags.needs_wave64_act_scratch,
+        flags.needs_wave64_shuf_scratch,
+    )
+}
+
+/// Verify `existing_tgsm_bytes + wave64_scratch_bytes(flags, threads) <= 32768`
+/// and return the combined byte total.
+pub fn check_wave64_tgsm_budget(
+    existing_tgsm_bytes: u64,
+    flags: StageInputFlags,
+    threads: [u32; 3],
+) -> u64 fails { WaveError } {
+    let scratch = wave64_scratch_bytes(flags, threads)?
+    let combined = std.u64.saturating_add(existing_tgsm_bytes, scratch)
+    if combined > WAVE64_MAX_TGSM_BYTES {
+        fail .Unsupported(
+            "Wave64 threadgroup scratch ($scratch B) plus existing TGSM ($existing_tgsm_bytes B) exceeds $WAVE64_MAX_TGSM_BYTES B",
+        )
+    }
+    combined
+}
+
+/// Emit `threadgroup` scratch array declarations to place at the top of a
+/// `kernel` entry function (MSL forbids `threadgroup` locals in non-kernel helpers).
+pub fn wave64_scratch_declarations(flags: StageInputFlags, threads: [u32; 3]) -> str fails { WaveError } {
+    if !flags.has_wave64_scratch() {
+        return ""
+    }
+    let total = validate_wave64_threads(threads)?
+    let num_sg = total / APPLE_SIMDGROUP_WIDTH
+    let out: str = ""
+    if flags.needs_wave64_val_scratch {
+        out.push("  threadgroup uint $MSL_WAVE64_VAL_SCRATCH[$num_sg];\n")
+    }
+    if flags.needs_wave64_act_scratch {
+        out.push("  threadgroup uint $MSL_WAVE64_ACT_SCRATCH[$num_sg];\n")
+    }
+    if flags.needs_wave64_shuf_scratch {
+        out.push("  threadgroup uint $MSL_WAVE64_SHUF_SCRATCH[$total];\n")
+    }
+    out
+}
+
+/// Return pointer parameters for forwarding `kernel`-declared Wave64
+/// `threadgroup` scratch arrays into a non-kernel helper body.
+pub fn wave64_scratch_parameters(flags: StageInputFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.needs_wave64_val_scratch {
+        out.push("threadgroup uint* $MSL_WAVE64_VAL_SCRATCH")
+    }
+    if flags.needs_wave64_act_scratch {
+        out.push("threadgroup uint* $MSL_WAVE64_ACT_SCRATCH")
+    }
+    if flags.needs_wave64_shuf_scratch {
+        out.push("threadgroup uint* $MSL_WAVE64_SHUF_SCRATCH")
+    }
+    out
+}
+
+/// Return argument identifiers matching `wave64_scratch_parameters(flags)`.
+pub fn wave64_scratch_arguments(flags: StageInputFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if flags.needs_wave64_val_scratch {
+        out.push(MSL_WAVE64_VAL_SCRATCH.clone())
+    }
+    if flags.needs_wave64_act_scratch {
+        out.push(MSL_WAVE64_ACT_SCRATCH.clone())
+    }
+    if flags.needs_wave64_shuf_scratch {
+        out.push(MSL_WAVE64_SHUF_SCRATCH.clone())
+    }
+    out
+}
+
+// --- Paired-simdgroup Wave64 op lowering ---
+
+priv fn require_wave64_uniform_cf(cfg: WaveConfig, opcode: u32) fails { WaveError } {
+    if !cfg.uniform_cf {
+        fail .Unsupported(
+            "Wave64 cross-lane opcode $opcode requires group-uniform control flow",
+        )
+    }
+}
+
+priv fn pack_scalar_to_u32(value: str, ty: ScalarType) -> str fails { WaveError } {
+    match ty {
+        .Bool => "uint($value)"
+        .I32 | .U32 | .F32 => "as_type<uint>($value)"
+        .F16 => "uint(as_type<ushort>(half($value)))"
+        .F64 => fail .Unsupported("Wave64 does not support f64 operands in MSL 4.0")
+    }
+}
+
+priv fn unpack_u32_to_scalar(call: str, ty: ScalarType) -> str fails { WaveError } {
+    match ty {
+        .Bool => "bool($call)"
+        .I32 => "as_type<int>($call)"
+        .U32 => call.clone()
+        .F32 => "as_type<float>($call)"
+        .F16 => "as_type<half>(ushort($call))"
+        .F64 => fail .Unsupported("Wave64 does not support f64 operands in MSL 4.0")
+    }
+}
+
+priv fn lower_wave64_op(
+    cfg: WaveConfig,
+    op: WaveOp,
+    mut local: StageInputFlags,
+) -> (str, WaveValueType) fails { WaveError } {
+    let sg = MSL_SIMD_INDEX_PARAM
+    let nsg = MSL_SIMD_COUNT_PARAM
+    let lane = MSL_LANE_INDEX_PARAM
+    let val = MSL_WAVE64_VAL_SCRATCH
+    let act = MSL_WAVE64_ACT_SCRATCH
+    let shuf = MSL_WAVE64_SHUF_SCRATCH
+
+    match op {
+        .GetLaneCount => ("${WAVE64_GROUP_WIDTH}u", .Scalar(.U32))
+        .GetLaneIndex => {
+            local.needs_simd_index = true
+            local.needs_lane_index = true
+            ("((($sg & 1u) << 5u) | $lane)", .Scalar(.U32))
+        }
+        .IsFirstLane => {
+            require_wave64_uniform_cf(cfg, OP_WAVE_IS_FIRST_LANE)?
+            local.needs_simd_index = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_is_first_helper = true
+            ("pf_w64_is_first_lane($sg, $act)", .Scalar(.Bool))
+        }
+        .AnyTrue { cond } => {
+            require_expr(cond, "waveAnyTrue condition")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ANY_TRUE)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_vote_helper = true
+            ("pf_w64_vote($cond, false, $sg, $nsg, $val)", .Scalar(.Bool))
+        }
+        .AllTrue { cond } => {
+            require_expr(cond, "waveAllTrue condition")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ALL_TRUE)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_vote_helper = true
+            ("pf_w64_vote($cond, true, $sg, $nsg, $val)", .Scalar(.Bool))
+        }
+        .ActiveAllEqual { value, ty } => {
+            require_expr(value, "waveActiveAllEqual value")?
+            reject_f64(ty, "waveActiveAllEqual")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ACTIVE_ALL_EQUAL)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            let call: str = match ty {
+                .Bool => {
+                    local.needs_wave64_all_equal_int_helper = true
+                    "pf_w64_all_equal_u32(uint($value), $sg, $nsg, $val, $act)"
+                }
+                .I32 | .U32 => {
+                    local.needs_wave64_all_equal_int_helper = true
+                    "pf_w64_all_equal_u32(as_type<uint>($value), $sg, $nsg, $val, $act)"
+                }
+                .F32 => {
+                    local.needs_wave64_all_equal_fp_helper = true
+                    "pf_w64_all_equal_f32(float($value), $sg, $nsg, $val, $act)"
+                }
+                .F16 => {
+                    local.needs_wave64_all_equal_fp_helper = true
+                    "pf_w64_all_equal_f16(half($value), $sg, $nsg, $val, $act)"
+                }
+                .F64 => fail .Unsupported("waveActiveAllEqual does not support f64 operands in MSL 4.0")
+            }
+            (call, .Scalar(.Bool))
+        }
+        .ActiveBallot { cond } => {
+            require_expr(cond, "waveActiveBallot condition")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ACTIVE_BALLOT)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_ballot_helper = true
+            ("pf_w64_ballot($cond, $sg, $nsg, $val)", .Uint4)
+        }
+        .AllBitCount { cond } => {
+            require_expr(cond, "waveAllBitCount condition")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ALL_BIT_COUNT)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_ballot_helper = true
+            local.needs_wave64_bit_count_helper = true
+            ("pf_w64_all_bit_count($cond, $sg, $nsg, $val)", .Scalar(.U32))
+        }
+        .PrefixBitCount { cond } => {
+            require_expr(cond, "wavePrefixBitCount condition")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_PREFIX_BIT_COUNT)?
+            local.needs_lane_index = true
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_ballot_helper = true
+            local.needs_wave64_bit_count_helper = true
+            ("pf_w64_prefix_bit_count($cond, $lane, $sg, $nsg, $val)", .Scalar(.U32))
+        }
+        .ReadLaneFirst { value, ty } => {
+            require_expr(value, "waveReadLaneFirst value")?
+            reject_f64(ty, "waveReadLaneFirst")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_READ_LANE_FIRST)?
+            local.needs_simd_index = true
+            local.needs_wave64_val_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_read_lane_first_helper = true
+            let packed = pack_scalar_to_u32(value, ty)?
+            let call = "pf_w64_read_lane_first_u32($packed, $sg, $val, $act)"
+            (unpack_u32_to_scalar(call, ty)?, .Scalar(ty))
+        }
+        .ReadLaneAt { value, lane: src, ty } => {
+            require_expr(value, "waveReadLaneAt value")?
+            require_expr(src, "waveReadLaneAt lane")?
+            reject_f64(ty, "waveReadLaneAt")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_READ_LANE_AT)?
+            local.needs_lane_index = true
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_shuf_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_read_lane_at_helper = true
+            let packed = pack_scalar_to_u32(value, ty)?
+            let call = "pf_w64_read_lane_at_u32($packed, uint($src), $lane, $sg, $nsg, $shuf, $act)"
+            (unpack_u32_to_scalar(call, ty)?, .Scalar(ty))
+        }
+        .ActiveOp { value, ty, op: rop, sign } => {
+            require_expr(value, "waveActiveOp value")?
+            let (is_fp, is_uint) = check_arith_type(ty, sign, "waveActiveOp")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_ACTIVE_OP)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            if is_fp {
+                let cast = if ty == .F16 { "half($value)" } else { "float($value)" }
+                match rop {
+                    .Sum | .Product => {
+                        local.needs_wave64_active_fp_helper = true
+                        let fn_name = if rop == .Sum { "pf_w64_fsum" } else { "pf_w64_fprod" }
+                        ("$fn_name($cast, $sg, $nsg, $val, $act)", .Scalar(ty))
+                    }
+                    .Min | .Max => {
+                        local.needs_wave64_active_fp_extreme_helper = true
+                        let fn_name = if rop == .Min { "pf_w64_fmin" } else { "pf_w64_fmax" }
+                        ("$fn_name($cast, $sg, $nsg, $val, $act)", .Scalar(ty))
+                    }
+                }
+            } else {
+                local.needs_wave64_active_int_helper = true
+                if is_uint {
+                    let fn_name: str = match rop {
+                        .Sum => "pf_w64_usum"
+                        .Product => "pf_w64_uprod"
+                        .Min => "pf_w64_umin"
+                        .Max => "pf_w64_umax"
+                    }
+                    ("$fn_name(as_type<uint>($value), $sg, $nsg, $val, $act)", .Scalar(.U32))
+                } else {
+                    let expr: str = match rop {
+                        .Sum => "as_type<int>(pf_w64_usum(as_type<uint>($value), $sg, $nsg, $val, $act))"
+                        .Product => "as_type<int>(pf_w64_uprod(as_type<uint>($value), $sg, $nsg, $val, $act))"
+                        .Min => "pf_w64_imin(as_type<int>($value), $sg, $nsg, $val, $act)"
+                        .Max => "pf_w64_imax(as_type<int>($value), $sg, $nsg, $val, $act)"
+                    }
+                    (expr, .Scalar(.I32))
+                }
+            }
+        }
+        .ActiveBit { value, ty, op: bop } => {
+            require_expr(value, "waveActiveBit value")?
+            let is_signed: bool = match ty {
+                .I32 => true
+                .U32 => false
+                .F64 => fail .Unsupported("waveActiveBit does not support f64 operands in MSL 4.0")
+                _ => fail .Invalid("waveActiveBit requires an integer (i32/u32) operand")
+            }
+            require_wave64_uniform_cf(cfg, OP_WAVE_ACTIVE_BIT)?
+            local.needs_simd_index = true
+            local.needs_simd_count = true
+            local.needs_wave64_val_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            local.needs_wave64_active_bit_helper = true
+            let fn_name: str = match bop {
+                .And => "pf_w64_band"
+                .Or => "pf_w64_bor"
+                .Xor => "pf_w64_bxor"
+            }
+            let call = "$fn_name(as_type<uint>($value), $sg, $nsg, $val, $act)"
+            if is_signed {
+                ("as_type<int>($call)", .Scalar(.I32))
+            } else {
+                (call, .Scalar(.U32))
+            }
+        }
+        .PrefixOp { value, ty, op: pop, sign } => {
+            require_expr(value, "wavePrefixOp value")?
+            if pop == .Min {
+                fail .Unsupported("wavePrefixOp Min is not defined in DXIL")
+            }
+            if pop == .Max {
+                fail .Unsupported("wavePrefixOp Max is not defined in DXIL")
+            }
+            let (is_fp, is_uint) = check_arith_type(ty, sign, "wavePrefixOp")?
+            require_wave64_uniform_cf(cfg, OP_WAVE_PREFIX_OP)?
+            local.needs_simd_index = true
+            local.needs_wave64_val_scratch = true
+            local.needs_wave64_act_scratch = true
+            local.needs_simdgroup_ballot_helper = true
+            if is_fp {
+                local.needs_wave64_prefix_fp_helper = true
+                let cast = if ty == .F16 { "half($value)" } else { "float($value)" }
+                let fn_name = if pop == .Sum { "pf_w64_prefix_fsum" } else { "pf_w64_prefix_fprod" }
+                ("$fn_name($cast, $sg, $val, $act)", .Scalar(ty))
+            } else {
+                local.needs_wave64_prefix_int_helper = true
+                let fn_name = if pop == .Sum { "pf_w64_prefix_usum" } else { "pf_w64_prefix_uprod" }
+                let call = "$fn_name(as_type<uint>($value), $sg, $val, $act)"
+                if is_uint {
+                    (call, .Scalar(.U32))
+                } else {
+                    ("as_type<int>($call)", .Scalar(.I32))
+                }
+            }
+        }
+        .Match { .. } => fail .Unsupported("waveMatch is not yet supported in Wave64 emulation")
+        .MultiPrefixOp { .. } => fail .Unsupported("waveMultiPrefixOp is not yet supported in Wave64 emulation")
+        .MultiPrefixBitCount { .. } => fail .Unsupported("waveMultiPrefixBitCount is not yet supported in Wave64 emulation")
+        .IsHelperLane => fail .Invalid("IsHelperLane needs a pixel shader of SM 6.6 or newer")
+        .QuadReadLaneAt { .. } | .QuadOp { .. } | .QuadVote { .. } => {
+            fail .Invalid("quad ops lower through intra-simdgroup path before Wave64 dispatch")
+        }
+    }
+}

@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests, semantic edge-case checks, and live `xcrun -sdk macosx metal
+/// -std=metal4.0` compilation checks for Wave64-on-SIMD32 lowering in `dxil_wave`.
+namespace dxil_wave
+
+test "wave64 opcode classifiers and group width selection" {
+    assert WAVE64_GROUP_WIDTH == 64u32
+    assert WAVE64_MAX_THREADS == 1024u32
+    assert WAVE64_MAX_SIMDGROUPS == 32u32
+    assert WAVE64_MAX_TGSM_BYTES == 32768u64
+
+    assert wave_group_width_for_size(.None) == 32u32
+    assert wave_group_width_for_size(.Some((16u32, 32u32))) == 32u32
+    assert wave_group_width_for_size(.Some((32u32, 32u32))) == 32u32
+    assert wave_group_width_for_size(.Some((32u32, 64u32))) == 32u32
+    assert wave_group_width_for_size(.Some((16u32, 64u32))) == 32u32
+    assert wave_group_width_for_size(.Some((64u32, 64u32))) == 64u32
+    assert wave_group_width_for_size(.Some((64u32, 128u32))) == 64u32
+    assert wave_group_width_for_size(.Some((128u32, 128u32))) == 32u32
+    assert wave_group_width_for_size(.Some((16u32, 16u32))) == 32u32
+
+    assert is_quad_opcode(OP_QUAD_READ_LANE_AT)
+    assert is_quad_opcode(OP_QUAD_OP)
+    assert is_quad_opcode(OP_QUAD_VOTE)
+    assert !is_quad_opcode(OP_WAVE_ACTIVE_OP)
+
+    assert is_wave64_lane_query_opcode(OP_WAVE_GET_LANE_INDEX)
+    assert is_wave64_lane_query_opcode(OP_WAVE_GET_LANE_COUNT)
+    assert !is_wave64_lane_query_opcode(OP_WAVE_IS_FIRST_LANE)
+
+    assert !is_wave64_collective_opcode(OP_WAVE_GET_LANE_INDEX)
+    assert !is_wave64_collective_opcode(OP_WAVE_GET_LANE_COUNT)
+    assert !is_wave64_collective_opcode(OP_QUAD_OP)
+    assert !is_wave64_collective_opcode(OP_QUAD_READ_LANE_AT)
+    assert !is_wave64_collective_opcode(OP_QUAD_VOTE)
+    assert !is_wave64_collective_opcode(OP_IS_HELPER_LANE)
+    assert is_wave64_collective_opcode(OP_WAVE_IS_FIRST_LANE)
+    assert is_wave64_collective_opcode(OP_WAVE_ACTIVE_OP)
+    assert is_wave64_collective_opcode(OP_WAVE_ACTIVE_BALLOT)
+    assert is_wave64_collective_opcode(OP_WAVE_READ_LANE_AT)
+    assert is_wave64_collective_opcode(OP_WAVE_MATCH)
+
+    assert is_wave64_supported_opcode(OP_WAVE_IS_FIRST_LANE)
+    assert is_wave64_supported_opcode(OP_WAVE_PREFIX_BIT_COUNT)
+    assert is_wave64_supported_opcode(OP_QUAD_OP)
+    assert is_wave64_supported_opcode(OP_QUAD_VOTE)
+    assert !is_wave64_supported_opcode(OP_WAVE_MATCH)
+    assert !is_wave64_supported_opcode(OP_WAVE_MULTI_PREFIX_OP)
+    assert !is_wave64_supported_opcode(OP_WAVE_MULTI_PREFIX_BIT_COUNT)
+    assert !is_wave64_supported_opcode(OP_IS_HELPER_LANE)
+}
+
+test "wave64 planning covers native32 fast path and paired emulation" {
+    let ctx_none = dxil_parse.WaveContext.empty()
+    let ctx_32_64 = dxil_parse.WaveContext { profile: .None, size: .Some((32u32, 64u32)), declared: true }
+    let ctx_64 = dxil_parse.WaveContext { profile: .None, size: .Some((64u32, 64u32)), declared: true }
+    let ctx_64_128 = dxil_parse.WaveContext { profile: .None, size: .Some((64u32, 128u32)), declared: true }
+
+    // Ranges admitting 32 stay on native 32-lane simdgroups.
+    let p_nat = plan_wave64(.Compute, ctx_none, [32u32, 1u32, 1u32], Wave64Usage.none(), 0u64)?
+    assert p_nat.mode == .Native32 && p_nat.group_width == 32u32 && p_nat.scratch_bytes == 0u64
+    let p_nat2 = plan_wave64(.Fragment, ctx_32_64, [0u32, 0u32, 0u32], Wave64Usage.none(), 0u64)?
+    assert p_nat2.mode == .Native32 && p_nat2.group_width == 32u32
+
+    // Fast path: zero wave/quad ops across all valid multiple-of-64 shapes.
+    let shapes: [[u32; 3]; 7] = [
+        [8u32, 8u32, 1u32],
+        [64u32, 1u32, 1u32],
+        [16u32, 4u32, 1u32],
+        [4u32, 4u32, 4u32],
+        [256u32, 1u32, 1u32],
+        [32u32, 8u32, 1u32],
+        [1024u32, 1u32, 1u32],
+    ]
+    for nt in shapes {
+        let p = plan_wave64(.Compute, ctx_64, nt, Wave64Usage.none(), 0u64)?
+        assert p.mode == .FastPath && p.group_width == 64u32
+        assert !p.needs_val_scratch && !p.needs_act_scratch && !p.needs_shuf_scratch
+        assert p.scratch_bytes == 0u64
+    }
+
+    // Fast path: quadOp-only even in divergent control flow, and (64, 128) range.
+    let u_quad = Wave64Usage.none()
+    u_quad.record_opcode(OP_QUAD_OP, false)
+    u_quad.record_opcode(OP_QUAD_READ_LANE_AT, false)
+    u_quad.record_opcode(OP_QUAD_VOTE, false)
+    let p_quad = plan_wave64(.Compute, ctx_64_128, [256u32, 1u32, 1u32], u_quad, 16384u64)?
+    assert p_quad.mode == .FastPath && p_quad.scratch_bytes == 0u64 && p_quad.num_simdgroups == 8u32
+
+    // Lane queries only: emulated width 64 with zero TGSM scratch, allowed in divergent CF.
+    let u_query = Wave64Usage.none()
+    u_query.record_opcode(OP_WAVE_GET_LANE_COUNT, false)
+    u_query.record_opcode(OP_WAVE_GET_LANE_INDEX, false)
+    let p_query = plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_query, 32768u64)?
+    assert p_query.mode == .EmulatedPaired && p_query.group_width == 64u32 && p_query.scratch_bytes == 0u64
+
+    // Ballot-only needs val scratch (4 B/sg) only.
+    let u_bal = Wave64Usage.none()
+    u_bal.record_opcode(OP_WAVE_ACTIVE_BALLOT, true)
+    let p_bal = plan_wave64(.Compute, ctx_64, [256u32, 1u32, 1u32], u_bal, 0u64)?
+    assert p_bal.mode == .EmulatedPaired && p_bal.needs_val_scratch && !p_bal.needs_act_scratch && !p_bal.needs_shuf_scratch
+    assert p_bal.scratch_bytes == 32u64
+
+    // IsFirstLane-only needs act scratch (4 B/sg) only.
+    let u_first = Wave64Usage.none()
+    u_first.record_opcode(OP_WAVE_IS_FIRST_LANE, true)
+    let p_first = plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_first, 0u64)?
+    assert p_first.mode == .EmulatedPaired && !p_first.needs_val_scratch && p_first.needs_act_scratch && !p_first.needs_shuf_scratch
+    assert p_first.scratch_bytes == 8u64
+
+    // ActiveOp (UMin/USum) + IsFirstLane + GetLaneCount on (64, 1, 1): 8 B + 8 B = 16 B.
+    let u_red = Wave64Usage.none()
+    u_red.record_opcode(OP_WAVE_ACTIVE_OP, true)
+    u_red.record_opcode(OP_WAVE_GET_LANE_COUNT, true)
+    u_red.record_opcode(OP_WAVE_IS_FIRST_LANE, true)
+    let p_red = plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_red, 32752u64)?
+    assert p_red.mode == .EmulatedPaired && p_red.needs_val_scratch && p_red.needs_act_scratch && !p_red.needs_shuf_scratch
+    assert p_red.scratch_bytes == 16u64
+
+    // ReadLaneAt + ActiveOp on max (1024, 1, 1): 128 + 128 + 4096 = 4352 B.
+    u_red.record_opcode(OP_WAVE_READ_LANE_AT, true)
+    let p_max = plan_wave64(.Compute, ctx_64, [1024u32, 1u32, 1u32], u_red, 32768u64 - 4352u64)?
+    assert p_max.mode == .EmulatedPaired && p_max.needs_shuf_scratch && p_max.scratch_bytes == 4352u64
+}
+
+test "wave64 rejects non-cs non-multiple-of-64 divergent cf overflow and unsupported ops" {
+    let ctx_64 = dxil_parse.WaveContext { profile: .None, size: .Some((64u32, 64u32)), declared: true }
+    let ctx_16 = dxil_parse.WaveContext { profile: .None, size: .Some((16u32, 16u32)), declared: true }
+    let ctx_128 = dxil_parse.WaveContext { profile: .None, size: .Some((128u32, 128u32)), declared: true }
+    let ctx_bad = dxil_parse.WaveContext { profile: .None, size: .Some((48u32, 64u32)), declared: true }
+    let flags = StageInputFlags.none()
+
+    // Non-CS stages.
+    let bad_stages: [shader_types.ShaderStage; 8] = [
+        .Vertex, .Fragment, .Geometry, .Hull, .Domain, .Mesh, .Amplification, .RayGeneration,
+    ]
+    for st in bad_stages {
+        assert_unsupported(try plan_wave64(st, ctx_64, [64u32, 1u32, 1u32], Wave64Usage.none(), 0u64), "plan non-cs")
+        let cfg = WaveConfig { stage: st, lane_width: 64u32, threads: [64u32, 1u32, 1u32], uniform_cf: true }
+        assert_unsupported(try validate_wave64_config(cfg), "cfg non-cs")
+        assert_unsupported(try lower_wave_op(cfg, .GetLaneCount, mut flags), "lower non-cs")
+    }
+    assert_invalid(try plan_wave64(.Invalid, ctx_64, [64u32, 1u32, 1u32], Wave64Usage.none(), 0u64), "invalid stage")
+
+    // WaveSize ranges excluding both 32 and 64, or malformed.
+    assert_unsupported(try plan_wave64(.Compute, ctx_16, [64u32, 1u32, 1u32], Wave64Usage.none(), 0u64), "WaveSize 16")
+    assert_unsupported(try plan_wave64(.Compute, ctx_128, [64u32, 1u32, 1u32], Wave64Usage.none(), 0u64), "WaveSize 128")
+    assert_invalid(try plan_wave64(.Compute, ctx_bad, [64u32, 1u32, 1u32], Wave64Usage.none(), 0u64), "WaveSize 48..64")
+    // Default 32-lane validate_wave_context gate stays closed until Wave 2 wiring.
+    assert_unsupported(try validate_wave_context(ctx_64, WaveConfig.for_stage(.Compute)), "32-lane rejects WaveSize 64")
+    validate_wave_context(ctx_64, WaveConfig.for_wave64([64u32, 1u32, 1u32], 6u8, false))?
+
+    // Non-multiple-of-64, zero, and oversized numthreads.
+    let bad_threads: [[u32; 3]; 10] = [
+        [0u32, 0u32, 0u32],
+        [64u32, 0u32, 1u32],
+        [32u32, 1u32, 1u32],
+        [48u32, 1u32, 1u32],
+        [65u32, 1u32, 1u32],
+        [96u32, 1u32, 1u32],
+        [8u32, 4u32, 1u32],
+        [1088u32, 1u32, 1u32],
+        [32u32, 64u32, 1u32],
+        [65536u32, 65536u32, 64u32],
+    ]
+    for nt in bad_threads {
+        assert_unsupported(try plan_wave64(.Compute, ctx_64, nt, Wave64Usage.none(), 0u64), "plan bad threads")
+        assert_unsupported(try validate_wave64_threads(nt), "validate bad threads")
+    }
+
+    // Non-uniform CF rejected for every Wave64 collective opcode (and default `uniform_cf == false`).
+    let collectives: [u32; 12] = [110u32, 113u32, 114u32, 115u32, 116u32, 117u32, 118u32, 119u32, 120u32, 121u32, 135u32, 136u32]
+    for op in collectives {
+        let u = Wave64Usage.none()
+        u.record_opcode(op, false)
+        assert_unsupported(try plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u, 0u64), "divergent collective $op")
+    }
+    let div_cfg = WaveConfig.for_wave64([64u32, 1u32, 1u32], 8u8, false)
+    assert_unsupported(try lower_wave_op(div_cfg, .IsFirstLane, mut flags), "div isFirstLane")
+    assert_unsupported(try lower_wave_op(div_cfg, .AnyTrue { cond: "c" }, mut flags), "div anyTrue")
+    assert_unsupported(try lower_wave_op(div_cfg, .AllTrue { cond: "c" }, mut flags), "div allTrue")
+    assert_unsupported(try lower_wave_op(div_cfg, .ActiveAllEqual { value: "x", ty: .U32 }, mut flags), "div allEqual")
+    assert_unsupported(try lower_wave_op(div_cfg, .ActiveBallot { cond: "c" }, mut flags), "div ballot")
+    assert_unsupported(try lower_wave_op(div_cfg, .AllBitCount { cond: "c" }, mut flags), "div bitCount")
+    assert_unsupported(try lower_wave_op(div_cfg, .PrefixBitCount { cond: "c" }, mut flags), "div prefixBitCount")
+    assert_unsupported(try lower_wave_op(div_cfg, .ReadLaneFirst { value: "x", ty: .U32 }, mut flags), "div readLaneFirst")
+    assert_unsupported(try lower_wave_op(div_cfg, .ReadLaneAt { value: "x", lane: "l", ty: .U32 }, mut flags), "div readLaneAt")
+    assert_unsupported(try lower_wave_op(div_cfg, .ActiveOp { value: "x", ty: .U32, op: .Min, sign: .Unsigned }, mut flags), "div activeOp")
+    assert_unsupported(try lower_wave_op(div_cfg, .ActiveBit { value: "x", ty: .U32, op: .Xor }, mut flags), "div activeBit")
+    assert_unsupported(try lower_wave_op(div_cfg, .PrefixOp { value: "x", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags), "div prefixOp")
+
+    // Zero-barrier ops still succeed when `uniform_cf == false`.
+    let q_flags = StageInputFlags.none()
+    assert lower_wave_op(div_cfg, .GetLaneCount, mut q_flags)?.expr == "64u"
+    assert lower_wave_op(div_cfg, .GetLaneIndex, mut q_flags)?.expr == "(((pf_simd & 1u) << 5u) | pf_lane_idx)"
+    assert lower_wave_op(div_cfg, .QuadOp { value: "f", ty: .F32, dir: .ReadAcrossX }, mut q_flags)?.expr
+        == "as_type<float>(simd_shuffle(as_type<uint>(f), pf_quad_clamp_lane_simd((pf_lane_idx & 3u) ^ 1u, pf_lane_idx)))"
+    assert !q_flags.has_wave64_scratch()
+
+    // Unsupported partitioned wave ops and pixel-only IsHelperLane on Wave64.
+    let uni_cfg = WaveConfig.for_wave64([64u32, 1u32, 1u32], 8u8, true)
+    assert_unsupported(try lower_wave_op(uni_cfg, .Match { value: "x", ty: .U32 }, mut flags), "w64 waveMatch")
+    assert_unsupported(try lower_wave_op(uni_cfg, .MultiPrefixOp { value: "x", mask_lo: "a", mask_hi: "b", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags), "w64 multiPrefix")
+    assert_unsupported(try lower_wave_op(uni_cfg, .MultiPrefixBitCount { cond: "c", mask_lo: "a", mask_hi: "b" }, mut flags), "w64 multiPrefixBitCount")
+    assert_invalid(try lower_wave_op(uni_cfg, .IsHelperLane, mut flags), "w64 isHelperLane")
+    assert_unsupported(try lower_wave_op(uni_cfg, .PrefixOp { value: "x", ty: .U32, op: .Min, sign: .Unsigned }, mut flags), "w64 prefix Min")
+    assert_unsupported(try lower_wave_op(uni_cfg, .ActiveOp { value: "d", ty: .F64, op: .Sum, sign: .Signed }, mut flags), "w64 f64 activeOp")
+    assert_unsupported(try lower_wave_op(uni_cfg, .ReadLaneAt { value: "d", lane: "0u", ty: .F64 }, mut flags), "w64 f64 readLaneAt")
+    assert_unsupported(try lower_wave_op(uni_cfg, .ReadLaneFirst { value: "d", ty: .F64 }, mut flags), "w64 f64 readLaneFirst")
+
+    let u_match = Wave64Usage.none()
+    u_match.record_opcode(OP_WAVE_MATCH, true)
+    assert_unsupported(try plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_match, 0u64), "plan w64 match")
+
+    // 32-lane floating WaveMatch gate stays closed (`match.dxil` untouched).
+    assert_unsupported(try lower_wave_op(WaveConfig.for_stage(.Compute), .Match { value: "f", ty: .F32 }, mut flags), "32-lane f32 waveMatch")
+
+    // TGSM budget overflow (including saturating addition against `u64::MAX`).
+    let u_red = Wave64Usage.none()
+    u_red.record_opcode(OP_WAVE_ACTIVE_OP, true)
+    assert_unsupported(try plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_red, 32753u64), "plan tgsm overflow")
+    assert_unsupported(try plan_wave64(.Compute, ctx_64, [64u32, 1u32, 1u32], u_red, std.u64.MAX), "plan tgsm u64 max")
+    let f_red = StageInputFlags.none()
+    let _ = lower_wave_op(uni_cfg, .ActiveOp { value: "x", ty: .U32, op: .Min, sign: .Unsigned }, mut f_red)?
+    assert wave64_scratch_bytes(f_red, [64u32, 1u32, 1u32])? == 16u64
+    assert check_wave64_tgsm_budget(32752u64, f_red, [64u32, 1u32, 1u32])? == 32768u64
+    assert_unsupported(try check_wave64_tgsm_budget(32753u64, f_red, [64u32, 1u32, 1u32]), "budget overflow")
+    assert_unsupported(try check_wave64_tgsm_budget(std.u64.MAX, f_red, [64u32, 1u32, 1u32]), "budget u64 max")
+
+    // `validate_wave64_config` rejects non-64 widths and invalid stages.
+    assert_invalid(try validate_wave64_config(WaveConfig.for_stage(.Compute)), "cfg width 32")
+    assert_invalid(try validate_wave64_config(WaveConfig { stage: .Invalid, lane_width: 64u32 }), "cfg invalid stage")
+}
+
+test "wave64 lowering expressions minimal preamble and scratch helpers" {
+    let cfg = WaveConfig.for_wave64([64u32, 1u32, 1u32], 6u8, true)
+    assert cfg.is_wave64() && cfg.group_width() == 64u32
+
+    // Minimal shader: UMin + USum + GetLaneCount + IsFirstLane (no shuffle scratch).
+    let f_min = StageInputFlags.none()
+    let umin = lower_wave_op(cfg, .ActiveOp { value: "c", ty: .U32, op: .Min, sign: .Unsigned }, mut f_min)?
+    assert umin.expr == "pf_w64_umin(as_type<uint>(c), pf_simd, pf_num_sg, pf_w64_val, pf_w64_act)"
+    assert umin.result_type == .Scalar(.U32) && !umin.needs_helper_guard
+    let usum = lower_wave_op(cfg, .ActiveOp { value: "c", ty: .U32, op: .Sum, sign: .Unsigned }, mut f_min)?
+    assert usum.expr == "pf_w64_usum(as_type<uint>(c), pf_simd, pf_num_sg, pf_w64_val, pf_w64_act)"
+    let lcnt = lower_wave_op(cfg, .GetLaneCount, mut f_min)?
+    assert lcnt.expr == "64u" && lcnt.result_type == .Scalar(.U32)
+    let first = lower_wave_op(cfg, .IsFirstLane, mut f_min)?
+    assert first.expr == "pf_w64_is_first_lane(pf_simd, pf_w64_act)" && first.result_type == .Scalar(.Bool)
+
+    assert f_min.needs_wave64_val_scratch && f_min.needs_wave64_act_scratch && !f_min.needs_wave64_shuf_scratch
+    assert f_min.needs_simd_index && f_min.needs_simd_count && !f_min.needs_lane_index && !f_min.needs_lane_count
+    let decls = wave64_scratch_declarations(f_min, [64u32, 1u32, 1u32])?
+    assert decls.contains("threadgroup uint pf_w64_val[2];")
+    assert decls.contains("threadgroup uint pf_w64_act[2];")
+    assert !decls.contains("pf_w64_shuf")
+    let sparams = wave64_scratch_parameters(f_min)
+    let sargs = wave64_scratch_arguments(f_min)
+    assert sparams.len() == 2u64 && sargs.len() == 2u64
+    assert sparams[0] == "threadgroup uint* pf_w64_val" && sargs[0] == "pf_w64_val"
+    assert sparams[1] == "threadgroup uint* pf_w64_act" && sargs[1] == "pf_w64_act"
+
+    let pre = emit_preamble(f_min, false)?
+    assert pre.contains("pf_wave_ballot_u32")
+    assert pre.contains("pf_w64_is_first_lane")
+    assert pre.contains("pf_w64_umin")
+    assert pre.contains("pf_w64_usum")
+    assert !pre.contains("pf_w64_ballot")
+    assert !pre.contains("pf_w64_read_lane_at_u32")
+
+    // Ballot, bit counts, votes, allEqual (FP safe ordering), ReadLaneFirst, ReadLaneAt, PrefixOp.
+    let f_fp = StageInputFlags.none()
+    let ae = lower_wave_op(cfg, .ActiveAllEqual { value: "fv", ty: .F32 }, mut f_fp)?
+    assert ae.expr == "pf_w64_all_equal_f32(float(fv), pf_simd, pf_num_sg, pf_w64_val, pf_w64_act)"
+    let fp_pre = emit_preamble(f_fp, true)?
+    let pos_ballot = fp_pre.find("pf_wave_ballot_u32")?
+    let pos_safe = fp_pre.find("math_mode(safe)")?
+    let pos_ae = fp_pre.find("pf_w64_all_equal_f32")?
+    let pos_fast = fp_pre.find("math_mode(fast)")?
+    assert pos_ballot < pos_safe && pos_safe < pos_ae && pos_ae < pos_fast
+    let f_fp2 = StageInputFlags.none()
+    let _ = lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Min, sign: .Signed }, mut f_fp2)?
+    let _ = lower_wave_op(cfg, .PrefixOp { value: "fv", ty: .F32, op: .Sum, sign: .Signed }, mut f_fp2)?
+    let fp2_pre = emit_preamble(f_fp2, true)?
+    let p2_safe = fp2_pre.find("math_mode(safe)")?
+    let p2_fast = fp2_pre.find("math_mode(fast)")?
+    assert p2_safe < fp2_pre.find("pf_w64_fmin")? && fp2_pre.find("pf_w64_fmin")? < p2_fast
+    assert p2_safe < fp2_pre.find("pf_w64_prefix_fsum")? && fp2_pre.find("pf_w64_prefix_fsum")? < p2_fast
+    // Manual bit-count flag alone still pulls in `pf_wave_ballot_u32` and `pf_w64_ballot`.
+    let f_manual = StageInputFlags { needs_wave64_bit_count_helper: true }
+    let m_pre = emit_preamble(f_manual, false)?
+    assert m_pre.find("pf_wave_ballot_u32")? < m_pre.find("pf_w64_ballot")?
+    assert m_pre.find("pf_w64_ballot")? < m_pre.find("pf_w64_all_bit_count")?
+
+    let f_bal = StageInputFlags.none()
+    let pbc = lower_wave_op(cfg, .PrefixBitCount { cond: "p" }, mut f_bal)?
+    assert pbc.expr == "pf_w64_prefix_bit_count(p, pf_lane_idx, pf_simd, pf_num_sg, pf_w64_val)"
+    assert f_bal.needs_lane_index && f_bal.needs_simd_index && f_bal.needs_simd_count
+    assert f_bal.needs_wave64_val_scratch && !f_bal.needs_wave64_act_scratch
+    let bal_pre = emit_preamble(f_bal, false)?
+    assert bal_pre.find("pf_w64_ballot")? < bal_pre.find("pf_w64_prefix_bit_count")?
+
+    let f_rla = StageInputFlags.none()
+    let rla = lower_wave_op(cfg, .ReadLaneAt { value: "hv", lane: "src", ty: .F16 }, mut f_rla)?
+    assert rla.expr == "as_type<half>(ushort(pf_w64_read_lane_at_u32(uint(as_type<ushort>(half(hv))), uint(src), pf_lane_idx, pf_simd, pf_num_sg, pf_w64_shuf, pf_w64_act)))"
+    assert !f_rla.needs_wave64_val_scratch && f_rla.needs_wave64_act_scratch && f_rla.needs_wave64_shuf_scratch
+    assert wave64_scratch_declarations(f_rla, [64u32, 1u32, 1u32])?.contains("threadgroup uint pf_w64_shuf[64];")
+
+    // Fast path emits empty scratch declarations and stage parameters remain untouched.
+    assert wave64_scratch_declarations(StageInputFlags.none(), [64u32, 1u32, 1u32])?.is_empty()
+    assert wave64_scratch_bytes(StageInputFlags.none(), [32u32, 1u32, 1u32])? == 0u64
+
+    // `StageInputFlags.merge` propagates Wave64 system-input, scratch, and helper flags.
+    let merged = StageInputFlags.none()
+    merged.merge(f_min)
+    merged.merge(f_rla)
+    assert merged.needs_simd_index && merged.needs_simd_count && merged.needs_lane_index
+    assert merged.needs_wave64_val_scratch && merged.needs_wave64_act_scratch && merged.needs_wave64_shuf_scratch
+    assert merged.needs_wave64_active_int_helper && merged.needs_wave64_read_lane_at_helper
+}
+
+test "wave64 paired lane 0..63 bijection and reduction arithmetic" {
+    // Verify `lane64 = ((sg & 1) << 5) | lane32` maps each paired simdgroup
+    // bijectively onto `0..=63` and preserves linear threadgroup index order
+    // across a 128-thread (2-wave, 4-simdgroup) threadgroup.
+    let vals: Vec<u32> = Vec.with_capacity(64u64)
+    for i in 0u32..64u32 {
+        vals.push(100u32 + (63u32 - i))
+    }
+    let seen: [u32; 64] = [0u32; 64]
+    for sg in 0u32..4u32 {
+        let wave_id = sg >> 1u32
+        let base_sg = sg & 0xffff_fffeu32
+        let partner = sg ^ 1u32
+        assert base_sg == wave_id * 2u32
+        assert (partner & 0xffff_fffeu32) == base_sg && partner != sg
+        for lane32 in 0u32..32u32 {
+            let lane64 = ((sg & 1u32) << 5u32) | lane32
+            assert lane64 < 64u32
+            assert wave_id * 64u32 + lane64 == sg * 32u32 + lane32
+            // Every 4-lane quad remains strictly inside a single 32-lane simdgroup.
+            assert (lane64 >> 2u32) == ((sg & 1u32) * 8u32) + (lane32 >> 2u32)
+            if wave_id == 0u32 {
+                seen[lane64.to_u64()] += 1u32
+            }
+        }
+    }
+    for i in 0u64..64u64 {
+        assert seen[i] == 1u32
+    }
+
+    // Verify paired-half UMin, USum, IsFirstLane, and PrefixBitCount match exact 64-lane results.
+    let lo_min = std.u32.MAX
+    let hi_min = std.u32.MAX
+    let lo_sum = 0u32
+    let hi_sum = 0u32
+    let m_lo = 0u32
+    let m_hi = 0u32
+    for l in 0u32..32u32 {
+        let vl = vals[l.to_u64()]
+        let vh = vals[(l + 32u32).to_u64()]
+        lo_min = std.num.min(lo_min, vl)
+        hi_min = std.num.min(hi_min, vh)
+        lo_sum += vl
+        hi_sum += vh
+        if (l % 3u32) == 0u32 {
+            m_lo |= 1u32 << l
+        }
+        if ((l + 32u32) % 3u32) == 0u32 {
+            m_hi |= 1u32 << l
+        }
+    }
+    assert lo_min == 132u32 && hi_min == 100u32 && std.num.min(lo_min, hi_min) == 100u32
+    // Sum of 100..=163 = 64 * (100 + 163) / 2 = 8416.
+    assert lo_sum + hi_sum == 8416u32
+    let running = 0u32
+    for l in 0u32..64u32 {
+        let sg = l >> 5u32
+        let lane32 = l & 31u32
+        let below = (1u32 << lane32) - 1u32
+        let pbc = if (sg & 1u32) == 0u32 {
+            (m_lo & below).popcount()
+        } else {
+            m_lo.popcount() + (m_hi & below).popcount()
+        }
+        assert pbc == running
+        let is_first = if (sg & 1u32) == 0u32 { lane32 == 0u32 } else { false }
+        assert is_first == (l == 0u32)
+        if (l % 3u32) == 0u32 {
+            running += 1u32
+        }
+    }
+    assert running == m_lo.popcount() + m_hi.popcount()
+
+    // Verify sortable-key FP min/max encoding handles -0.0 < +0.0, infinities,
+    // NaN skipping across halves, and all-NaN sentinel decode.
+    let f32_samples: [u32; 5] = [0x7fc0_0000u32, 0x8000_0000u32, 0x0000_0000u32, 0xff80_0000u32, 0x7f80_0000u32]
+    let min_lo = 0xffff_ffffu32
+    let max_lo = 0u32
+    for bits in f32_samples {
+        let is_nan = (bits & 0x7fff_ffffu32) > 0x7f80_0000u32
+        let key = bits ^ (if (bits >> 31u32) != 0u32 { 0xffff_ffffu32 } else { 0x8000_0000u32 })
+        let k_min = if is_nan { 0xffff_ffffu32 } else { key }
+        let k_max = if is_nan { 0u32 } else { key }
+        min_lo = std.num.min(min_lo, k_min)
+        max_lo = std.num.max(max_lo, k_max)
+    }
+    let dec_min = min_lo ^ (if (min_lo >> 31u32) != 0u32 { 0x8000_0000u32 } else { 0xffff_ffffu32 })
+    let dec_max = max_lo ^ (if (max_lo >> 31u32) != 0u32 { 0x8000_0000u32 } else { 0xffff_ffffu32 })
+    assert dec_min == 0xff80_0000u32 && dec_max == 0x7f80_0000u32
+    // -0.0 (0x80000000) sorts strictly before +0.0 (0x00000000).
+    let k_neg0 = 0x8000_0000u32 ^ 0xffff_ffffu32
+    let k_pos0 = 0x0000_0000u32 ^ 0x8000_0000u32
+    assert k_neg0 < k_pos0
+    // All-NaN decodes back to quiet NaN (`(bits & 0x7fffffff) > 0x7f800000`).
+    let nan_min_dec = 0xffff_ffffu32 ^ 0x8000_0000u32
+    let nan_max_dec = 0u32 ^ 0xffff_ffffu32
+    assert (nan_min_dec & 0x7fff_ffffu32) > 0x7f80_0000u32
+    assert (nan_max_dec & 0x7fff_ffffu32) > 0x7f80_0000u32
+}
+
+priv fn push_unique_param(mut params: Vec<str>, item: str) {
+    if !params.contains(item) {
+        params.push(item.clone())
+    }
+}
+
+priv fn build_wave64_all_ops_body(
+    cfg: WaveConfig,
+    mut flags: StageInputFlags,
+) -> std.bytes.Bytes fails { WaveError } {
+    let body = std.bytes.Bytes.new()
+    push_line(mut body, "  bool cond = (ui[0] & 1u) != 0u;")
+    push_line(mut body, "  bool c2 = (ui[1] & 1u) != 0u;")
+    push_line(mut body, "  uint lane = ui[0] & 63u;")
+    push_line(mut body, "  float fv = f[0]; half hv = h[0]; int sv = si[0]; uint uv = ui[0];")
+    push_line(mut body, "  uint acc = 0u;")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .IsFirstLane, mut flags)?.expr});")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .GetLaneIndex, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .GetLaneCount, mut flags)?.expr};")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .AnyTrue { cond: "cond" }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .AllTrue { cond: "c2" }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "fv", ty: .F32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "hv", ty: .F16 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "sv", ty: .I32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "uv", ty: .U32 }, mut flags)?.expr});")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ActiveAllEqual { value: "cond", ty: .Bool }, mut flags)?.expr});")
+    push_line(mut body, "  uint4 bal = ${lower_wave_op(cfg, .ActiveBallot { cond: "cond" }, mut flags)?.expr};")
+    push_line(mut body, "  acc += bal.x + bal.y + bal.z + bal.w;")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .AllBitCount { cond: "cond" }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .PrefixBitCount { cond: "cond" }, mut flags)?.expr};")
+
+    push_line(mut body, "  f[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "fv", lane: "lane", ty: .F32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "fv", ty: .F32 }, mut flags)?.expr};")
+    push_line(mut body, "  h[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "hv", lane: "lane", ty: .F16 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "hv", ty: .F16 }, mut flags)?.expr};")
+    push_line(mut body, "  si[1] = ${lower_wave_op(cfg, .ReadLaneAt { value: "sv", lane: "lane", ty: .I32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "sv", ty: .I32 }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .ReadLaneAt { value: "uv", lane: "lane", ty: .U32 }, mut flags)?.expr} + ${lower_wave_op(cfg, .ReadLaneFirst { value: "uv", ty: .U32 }, mut flags)?.expr};")
+    push_line(mut body, "  acc += uint(${lower_wave_op(cfg, .ReadLaneAt { value: "cond", lane: "lane", ty: .Bool }, mut flags)?.expr}) + uint(${lower_wave_op(cfg, .ReadLaneFirst { value: "cond", ty: .Bool }, mut flags)?.expr});")
+
+    push_line(mut body, "  f[2] = ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "fv", ty: .F32, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  h[2] = ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "hv", ty: .F16, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  si[2] = ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Product, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Min, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "sv", ty: .I32, op: .Max, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Min, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .ActiveOp { value: "uv", ty: .U32, op: .Max, sign: .Unsigned }, mut flags)?.expr};")
+    push_line(mut body, "  si[3] = (${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .And }, mut flags)?.expr}) | ((${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .Or }, mut flags)?.expr}) ^ (${lower_wave_op(cfg, .ActiveBit { value: "sv", ty: .I32, op: .Xor }, mut flags)?.expr}));")
+    push_line(mut body, "  acc += (${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .And }, mut flags)?.expr}) | ((${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .Or }, mut flags)?.expr}) ^ (${lower_wave_op(cfg, .ActiveBit { value: "uv", ty: .U32, op: .Xor }, mut flags)?.expr}));")
+    push_line(mut body, "  f[3] = ${lower_wave_op(cfg, .PrefixOp { value: "fv", ty: .F32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "fv", ty: .F32, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  h[3] = ${lower_wave_op(cfg, .PrefixOp { value: "hv", ty: .F16, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "hv", ty: .F16, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  si[4] = ${lower_wave_op(cfg, .PrefixOp { value: "sv", ty: .I32, op: .Sum, sign: .Signed }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "sv", ty: .I32, op: .Product, sign: .Signed }, mut flags)?.expr};")
+    push_line(mut body, "  acc += ${lower_wave_op(cfg, .PrefixOp { value: "uv", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr} + ${lower_wave_op(cfg, .PrefixOp { value: "uv", ty: .U32, op: .Product, sign: .Unsigned }, mut flags)?.expr};")
+    push_line(mut body, "  ui[2] = acc;")
+    body
+}
+
+priv fn build_wave64_compute_kernel(threads: [u32; 3], fast_math: bool) -> str fails { WaveError } {
+    let total = validate_wave64_threads(threads)?
+    let cfg = WaveConfig.for_wave64(threads, 8u8, true)
+    let flags = StageInputFlags.none()
+    let body = build_wave64_all_ops_body(cfg, mut flags)?
+    let params: Vec<str> = [
+        "device uint* ui [[buffer(0)]]",
+        "device int* si [[buffer(1)]]",
+        "device float* f [[buffer(2)]]",
+        "device half* h [[buffer(3)]]",
+    ]
+    for sp in stage_input_parameters(flags) {
+        push_unique_param(mut params, sp)
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    if fast_math {
+        push_line(mut out, "#pragma METAL fp math_mode(fast)")
+    } else {
+        push_line(mut out, "#pragma METAL fp math_mode(safe)")
+        push_line(mut out, "#pragma clang fp contract(off)")
+    }
+    out.push_str(emit_preamble(flags, fast_math)?)
+    push_line(mut out, "[[max_total_threads_per_threadgroup($total)]]")
+    push_line(mut out, "kernel void k_wave64(${join_comma(params)}) {")
+    out.push_str(wave64_scratch_declarations(flags, threads)?)
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave64_wrapper_kernel() -> str fails { WaveError } {
+    let threads: [u32; 3] = [128u32, 1u32, 1u32]
+    let cfg = WaveConfig.for_wave64(threads, 6u8, true)
+    let flags = StageInputFlags.none()
+    let body = build_wave64_all_ops_body(cfg, mut flags)?
+    let helper_params: Vec<str> = [
+        "device uint* ui",
+        "device int* si",
+        "device float* f",
+        "device half* h",
+        "uint $MSL_LANE_INDEX_PARAM",
+        "uint $MSL_SIMD_INDEX_PARAM",
+        "uint $MSL_SIMD_COUNT_PARAM",
+    ]
+    for sp in wave64_scratch_parameters(flags) {
+        helper_params.push(sp.clone())
+    }
+    let call_args: Vec<str> = [
+        "ui", "si", "f", "h",
+        MSL_LANE_INDEX_PARAM.clone(),
+        MSL_SIMD_INDEX_PARAM.clone(),
+        MSL_SIMD_COUNT_PARAM.clone(),
+    ]
+    for sa in wave64_scratch_arguments(flags) {
+        call_args.push(sa.clone())
+    }
+    let kparams: Vec<str> = [
+        "device uint* ui [[buffer(0)]]",
+        "device int* si [[buffer(1)]]",
+        "device float* f [[buffer(2)]]",
+        "device half* h [[buffer(3)]]",
+    ]
+    for sp in stage_input_parameters(flags) {
+        push_unique_param(mut kparams, sp)
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "inline void pf_compute_body(${join_comma(helper_params)}) {")
+    out.push_bytes(body.view_of())
+    push_line(mut out, "}")
+    push_line(mut out, "[[max_total_threads_per_threadgroup(128)]]")
+    push_line(mut out, "kernel void k_wave64_wrap(${join_comma(kparams)}) {")
+    out.push_str(wave64_scratch_declarations(flags, threads)?)
+    push_line(mut out, "  pf_compute_body(${join_comma(call_args)});")
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave64_quad_fast_path_kernel() -> str fails { WaveError } {
+    let threads: [u32; 3] = [256u32, 1u32, 1u32]
+    let cfg = WaveConfig.for_wave64(threads, 7u8, false)
+    let layout = compute_quad_layout(.Compute, 7u8, threads, ComputeWaveUsage { has_wave: true, has_quad: true })
+    let flags = StageInputFlags.none()
+    let ids = emit_compute_entry_ids(layout, ComputeEntryIdNeeds { grid: true, local: true, index: true }, mut flags)
+    let qf = lower_wave_op(cfg, .QuadOp { value: "f[local_index]", ty: .F32, dir: .ReadAcrossX }, mut flags)?.expr
+    let qh = lower_wave_op(cfg, .QuadOp { value: "h[local_index]", ty: .F16, dir: .ReadAcrossDiagonal }, mut flags)?.expr
+    let qr = lower_wave_op(cfg, .QuadReadLaneAt { value: "f[local_index]", lane: "2u", lane_const: .Some(2u32), ty: .F32 }, mut flags)?.expr
+    let qv = lower_wave_op(cfg, .QuadVote { cond: "f[local_index] > 0.0f", all: false }, mut flags)?.expr
+    if flags.has_wave64_scratch() {
+        fail .Invalid("quad-only Wave64 fast path must not request TGSM scratch")
+    }
+    let params: Vec<str> = [
+        "device float* f [[buffer(0)]]",
+        "device half* h [[buffer(1)]]",
+        "uint3 group [[threadgroup_position_in_grid]]",
+    ]
+    if !ids.is_empty() {
+        push_unique_param(mut params, compute_quad_parameter(layout))
+    }
+    for sp in stage_input_parameters(flags) {
+        push_unique_param(mut params, sp)
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "[[max_total_threads_per_threadgroup(256)]]")
+    push_line(mut out, "kernel void k_wave64_quad(${join_comma(params)}) {")
+    out.push_str(ids)
+    push_line(mut out, "  f[local_index] = ($qf) + ($qr) + float($qv) + float(tid.x);")
+    push_line(mut out, "  h[local_index] = $qh;")
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave64_umin_usum_kernel() -> str fails { WaveError } {
+    let threads: [u32; 3] = [64u32, 1u32, 1u32]
+    let cfg = WaveConfig.for_wave64(threads, 6u8, true)
+    let flags = StageInputFlags.none()
+    let umin = lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Min, sign: .Unsigned }, mut flags)?.expr
+    let usum = lower_wave_op(cfg, .ActiveOp { value: "v", ty: .U32, op: .Sum, sign: .Unsigned }, mut flags)?.expr
+    let lcnt = lower_wave_op(cfg, .GetLaneCount, mut flags)?.expr
+    let first = lower_wave_op(cfg, .IsFirstLane, mut flags)?.expr
+    let params: Vec<str> = [
+        "device uint* data [[buffer(0)]]",
+        "uint local_index [[thread_index_in_threadgroup]]",
+    ]
+    for sp in stage_input_parameters(flags) {
+        push_unique_param(mut params, sp)
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "[[max_total_threads_per_threadgroup(64)]]")
+    push_line(mut out, "kernel void k_wave64_min_sum(${join_comma(params)}) {")
+    out.push_str(wave64_scratch_declarations(flags, threads)?)
+    push_line(mut out, "  uint v = data[local_index];")
+    push_line(mut out, "  uint mn = $umin;")
+    push_line(mut out, "  uint sm = $usum;")
+    push_line(mut out, "  uint lc = $lcnt;")
+    push_line(mut out, "  if ($first) { data[0] = mn; data[1] = sm; data[2] = lc; }")
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+priv fn build_wave64_remapped_combined_kernel() -> str fails { WaveError } {
+    // Combines `compute_quad_layout` entry-ID remapping with Wave64 collectives,
+    // verifying `pf_simd` deduplication and `pf_lane_cnt` (32) vs `GetLaneCount` (64u).
+    let threads: [u32; 3] = [8u32, 8u32, 1u32]
+    let cfg = WaveConfig.for_wave64(threads, 6u8, true)
+    let usage = ComputeWaveUsage { has_wave: true, has_quad: true, has_non_quad_non_count: true }
+    let layout = compute_quad_layout(.Compute, 6u8, threads, usage)
+    let flags = StageInputFlags.none()
+    let ids = emit_compute_entry_ids(layout, ComputeEntryIdNeeds { index: true, local: true }, mut flags)
+    let li = lower_wave_op(cfg, .GetLaneIndex, mut flags)?.expr
+    let lc = lower_wave_op(cfg, .GetLaneCount, mut flags)?.expr
+    let qx = lower_wave_op(cfg, .QuadOp { value: "v", ty: .U32, dir: .ReadAcrossX }, mut flags)?.expr
+    let mn = lower_wave_op(cfg, .ActiveOp { value: "qx", ty: .U32, op: .Min, sign: .Unsigned }, mut flags)?.expr
+    let params: Vec<str> = ["device uint* data [[buffer(0)]]"]
+    if !ids.is_empty() {
+        push_unique_param(mut params, compute_quad_parameter(layout))
+    }
+    for sp in stage_input_parameters(flags) {
+        push_unique_param(mut params, sp)
+    }
+    let out = std.bytes.Bytes.new()
+    push_line(mut out, "#include <metal_stdlib>")
+    push_line(mut out, "using namespace metal;")
+    out.push_str(emit_preamble(flags, false)?)
+    push_line(mut out, "[[max_total_threads_per_threadgroup(64)]]")
+    push_line(mut out, "kernel void k_wave64_remap(${join_comma(params)}) {")
+    out.push_str(ids)
+    out.push_str(wave64_scratch_declarations(flags, threads)?)
+    push_line(mut out, "  uint v = data[local_index] + local_id.x;")
+    push_line(mut out, "  uint qx = $qx;")
+    push_line(mut out, "  data[$li] = ($mn) + ($lc);")
+    push_line(mut out, "}")
+    finish_str(move out)?
+}
+
+test "live metal4 compilation of wave64 paired-simdgroup and fast-path kernels" {
+    let kernels: Vec<(str, str)> = [
+        ("wave64_all_ops_safe", build_wave64_compute_kernel([64u32, 1u32, 1u32], false)?),
+        ("wave64_all_ops_fast", build_wave64_compute_kernel([256u32, 1u32, 1u32], true)?),
+        ("wave64_all_ops_max1024", build_wave64_compute_kernel([1024u32, 1u32, 1u32], false)?),
+        ("wave64_kernel_wrapper", build_wave64_wrapper_kernel()?),
+        ("wave64_quad_fast_path", build_wave64_quad_fast_path_kernel()?),
+        ("wave64_umin_usum", build_wave64_umin_usum_kernel()?),
+        ("wave64_remapped_combined", build_wave64_remapped_combined_kernel()?),
+    ]
+    assert kernels.len() == 7u64
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let require_metal = match std.sys.Env.var_non_empty("DXIL_WAVE_REQUIRE_METAL") {
+            .Some(v) => v == "1"
+            .None => false
+        }
+        let ok = match find_metal_compiler() {
+            .None => {
+                if require_metal {
+                    std.r#test.fail_msg("DXIL_WAVE_REQUIRE_METAL=1 but xcrun -sdk macosx metal is unavailable")
+                    false
+                } else {
+                    true
+                }
+            }
+            .Some(path) => {
+                assert !path.is_empty()
+                let compiled: u64 = 0u64
+                std.r#test.with_temp_dir("dxil-wave64-metal-") { dir =>
+                    for entry in kernels {
+                        let (pass, stderr) = compile_msl_file(dir, entry.0, entry.1)?
+                        if !pass {
+                            std.r#test.fail_msg("metal4.0 compile failed for ${entry.0}: $stderr")
+                        }
+                        compiled += 1u64
+                    }
+                    // Confirm MSL forbids `threadgroup` locals inside non-kernel helpers.
+                    let bad_tg = "#include <metal_stdlib>\nusing namespace metal;\ninline uint bad_helper() { threadgroup uint s[2]; s[0] = 1u; return s[0]; }\nkernel void k_bad(device uint* o [[buffer(0)]]) { o[0] = bad_helper(); }\n"
+                    let (bad_ok, _) = compile_msl_file(dir, "neg_helper_tgsm", bad_tg)?
+                    assert !bad_ok
+                }?
+                compiled == 7u64
+            }
+        }
+        assert ok
+    }
+}

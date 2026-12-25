@@ -12,6 +12,9 @@ namespace dxil_wave
 /// Hardware simdgroup (wave) width on Apple Silicon GPUs.
 pub const APPLE_SIMDGROUP_WIDTH: u32 = 32
 
+/// Emulated logical wave group width for Wave64-on-SIMD32 compute lowering.
+pub const WAVE64_GROUP_WIDTH: u32 = 64
+
 /// Minimum valid DXIL `WaveSize` attribute value (power of two in `4..=128`).
 pub const DXIL_MIN_WAVE_SIZE: u32 = 4
 
@@ -90,6 +93,10 @@ pub const MSL_LANE_COUNT_PARAM: str = "pf_lane_cnt"
 pub const MSL_QUAD_LANE_PARAM: str = "pf_q_lane"
 pub const MSL_QUAD_INDEX_PARAM: str = "pf_quad"
 pub const MSL_SIMD_INDEX_PARAM: str = "pf_simd"
+pub const MSL_SIMD_COUNT_PARAM: str = "pf_num_sg"
+pub const MSL_WAVE64_VAL_SCRATCH: str = "pf_w64_val"
+pub const MSL_WAVE64_ACT_SCRATCH: str = "pf_w64_act"
+pub const MSL_WAVE64_SHUF_SCRATCH: str = "pf_w64_shuf"
 
 // --- Typed error ---
 
@@ -387,6 +394,11 @@ pub struct StageInputFlags {
     pub needs_lane_index: bool = false
     pub needs_lane_count: bool = false
     pub needs_quad_lane_index: bool = false
+    pub needs_simd_index: bool = false
+    pub needs_simd_count: bool = false
+    pub needs_wave64_val_scratch: bool = false
+    pub needs_wave64_act_scratch: bool = false
+    pub needs_wave64_shuf_scratch: bool = false
     pub needs_simdgroup_ballot_helper: bool = false
     pub needs_all_equal_helper: bool = false
     pub needs_all_equal_fp_safe: bool = false
@@ -400,6 +412,20 @@ pub struct StageInputFlags {
     pub needs_wave_multi_prefix_u32_helper: bool = false
     pub needs_wave_multi_prefix_fp_helper: bool = false
     pub needs_wave_multi_prefix_bit_count_helper: bool = false
+    pub needs_wave64_is_first_helper: bool = false
+    pub needs_wave64_ballot_helper: bool = false
+    pub needs_wave64_bit_count_helper: bool = false
+    pub needs_wave64_vote_helper: bool = false
+    pub needs_wave64_all_equal_int_helper: bool = false
+    pub needs_wave64_all_equal_fp_helper: bool = false
+    pub needs_wave64_read_lane_first_helper: bool = false
+    pub needs_wave64_read_lane_at_helper: bool = false
+    pub needs_wave64_active_int_helper: bool = false
+    pub needs_wave64_active_fp_helper: bool = false
+    pub needs_wave64_active_fp_extreme_helper: bool = false
+    pub needs_wave64_active_bit_helper: bool = false
+    pub needs_wave64_prefix_int_helper: bool = false
+    pub needs_wave64_prefix_fp_helper: bool = false
     pub needs_tex_layer_helper: bool = false
     pub needs_tex_dims_1d: bool = false
     pub needs_tex_dims_1d_array: bool = false
@@ -427,6 +453,11 @@ pub fn StageInputFlags.merge(mut f: StageInputFlags, other: StageInputFlags) {
     f.needs_lane_index = f.needs_lane_index || other.needs_lane_index
     f.needs_lane_count = f.needs_lane_count || other.needs_lane_count
     f.needs_quad_lane_index = f.needs_quad_lane_index || other.needs_quad_lane_index
+    f.needs_simd_index = f.needs_simd_index || other.needs_simd_index
+    f.needs_simd_count = f.needs_simd_count || other.needs_simd_count
+    f.needs_wave64_val_scratch = f.needs_wave64_val_scratch || other.needs_wave64_val_scratch
+    f.needs_wave64_act_scratch = f.needs_wave64_act_scratch || other.needs_wave64_act_scratch
+    f.needs_wave64_shuf_scratch = f.needs_wave64_shuf_scratch || other.needs_wave64_shuf_scratch
     f.needs_simdgroup_ballot_helper = f.needs_simdgroup_ballot_helper || other.needs_simdgroup_ballot_helper
     f.needs_all_equal_helper = f.needs_all_equal_helper || other.needs_all_equal_helper
     f.needs_all_equal_fp_safe = f.needs_all_equal_fp_safe || other.needs_all_equal_fp_safe
@@ -440,6 +471,20 @@ pub fn StageInputFlags.merge(mut f: StageInputFlags, other: StageInputFlags) {
     f.needs_wave_multi_prefix_u32_helper = f.needs_wave_multi_prefix_u32_helper || other.needs_wave_multi_prefix_u32_helper
     f.needs_wave_multi_prefix_fp_helper = f.needs_wave_multi_prefix_fp_helper || other.needs_wave_multi_prefix_fp_helper
     f.needs_wave_multi_prefix_bit_count_helper = f.needs_wave_multi_prefix_bit_count_helper || other.needs_wave_multi_prefix_bit_count_helper
+    f.needs_wave64_is_first_helper = f.needs_wave64_is_first_helper || other.needs_wave64_is_first_helper
+    f.needs_wave64_ballot_helper = f.needs_wave64_ballot_helper || other.needs_wave64_ballot_helper
+    f.needs_wave64_bit_count_helper = f.needs_wave64_bit_count_helper || other.needs_wave64_bit_count_helper
+    f.needs_wave64_vote_helper = f.needs_wave64_vote_helper || other.needs_wave64_vote_helper
+    f.needs_wave64_all_equal_int_helper = f.needs_wave64_all_equal_int_helper || other.needs_wave64_all_equal_int_helper
+    f.needs_wave64_all_equal_fp_helper = f.needs_wave64_all_equal_fp_helper || other.needs_wave64_all_equal_fp_helper
+    f.needs_wave64_read_lane_first_helper = f.needs_wave64_read_lane_first_helper || other.needs_wave64_read_lane_first_helper
+    f.needs_wave64_read_lane_at_helper = f.needs_wave64_read_lane_at_helper || other.needs_wave64_read_lane_at_helper
+    f.needs_wave64_active_int_helper = f.needs_wave64_active_int_helper || other.needs_wave64_active_int_helper
+    f.needs_wave64_active_fp_helper = f.needs_wave64_active_fp_helper || other.needs_wave64_active_fp_helper
+    f.needs_wave64_active_fp_extreme_helper = f.needs_wave64_active_fp_extreme_helper || other.needs_wave64_active_fp_extreme_helper
+    f.needs_wave64_active_bit_helper = f.needs_wave64_active_bit_helper || other.needs_wave64_active_bit_helper
+    f.needs_wave64_prefix_int_helper = f.needs_wave64_prefix_int_helper || other.needs_wave64_prefix_int_helper
+    f.needs_wave64_prefix_fp_helper = f.needs_wave64_prefix_fp_helper || other.needs_wave64_prefix_fp_helper
     f.needs_tex_layer_helper = f.needs_tex_layer_helper || other.needs_tex_layer_helper
     f.needs_tex_dims_1d = f.needs_tex_dims_1d || other.needs_tex_dims_1d
     f.needs_tex_dims_1d_array = f.needs_tex_dims_1d_array || other.needs_tex_dims_1d_array
@@ -471,7 +516,18 @@ pub fn stage_input_parameters(flags: StageInputFlags) -> Vec<str> {
     if flags.needs_quad_lane_index {
         out.push("uint $MSL_QUAD_LANE_PARAM [[thread_index_in_quadgroup]]")
     }
+    if flags.needs_simd_index {
+        out.push("uint $MSL_SIMD_INDEX_PARAM [[simdgroup_index_in_threadgroup]]")
+    }
+    if flags.needs_simd_count {
+        out.push("uint $MSL_SIMD_COUNT_PARAM [[simdgroups_per_threadgroup]]")
+    }
     out
+}
+
+/// Return `true` iff any Wave64 `threadgroup` scratch buffer is required.
+pub fn StageInputFlags.has_wave64_scratch(f: StageInputFlags) -> bool {
+    f.needs_wave64_val_scratch || f.needs_wave64_act_scratch || f.needs_wave64_shuf_scratch
 }
 
 /// Return `true` iff any helper with NaN/signed-zero FP sensitivity is enabled.
@@ -480,6 +536,9 @@ pub fn StageInputFlags.has_fp_sensitive_helpers(f: StageInputFlags) -> bool {
         || f.needs_fp_extreme_helper
         || f.needs_prefix_sum_fp_helper
         || f.needs_wave_multi_prefix_fp_helper
+        || f.needs_wave64_all_equal_fp_helper
+        || f.needs_wave64_active_fp_extreme_helper
+        || f.needs_wave64_prefix_fp_helper
         || f.needs_tex_layer_helper
 }
 
@@ -490,6 +549,26 @@ pub fn StageInputFlags.has_fp_sensitive_helpers(f: StageInputFlags) -> bool {
 /// matching `dxil_emit/preamble.blood`.
 pub fn emit_preamble(flags: StageInputFlags, fast_math: bool) -> str fails { WaveError } {
     let out = std.bytes.Bytes.new()
+    let emit_w64_ballot = flags.needs_wave64_ballot_helper || flags.needs_wave64_bit_count_helper
+    let emit_ballot = flags.needs_simdgroup_ballot_helper
+        || emit_w64_ballot
+        || flags.needs_wave64_is_first_helper
+        || flags.needs_wave64_vote_helper
+        || flags.needs_wave64_all_equal_int_helper
+        || flags.needs_wave64_all_equal_fp_helper
+        || flags.needs_wave64_read_lane_first_helper
+        || flags.needs_wave64_read_lane_at_helper
+        || flags.needs_wave64_active_int_helper
+        || flags.needs_wave64_active_fp_helper
+        || flags.needs_wave64_active_fp_extreme_helper
+        || flags.needs_wave64_active_bit_helper
+        || flags.needs_wave64_prefix_int_helper
+        || flags.needs_wave64_prefix_fp_helper
+    // Emit integer/vote ballot helper before the FP-safe block so FP-sensitive
+    // Wave64 helpers can query the active-lane mask via `pf_wave_ballot_u32`.
+    if emit_ballot {
+        out.push_str(WAVE_BALLOT_MSL)
+    }
     let guard_fp = fast_math && flags.has_fp_sensitive_helpers()
     if guard_fp {
         out.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n")
@@ -506,14 +585,20 @@ pub fn emit_preamble(flags: StageInputFlags, fast_math: bool) -> str fails { Wav
     if flags.needs_wave_multi_prefix_fp_helper {
         out.push_str(WAVE_MULTI_PREFIX_FP_MSL)
     }
+    if flags.needs_wave64_all_equal_fp_helper {
+        out.push_str(WAVE64_ALL_EQUAL_FP_MSL)
+    }
+    if flags.needs_wave64_active_fp_extreme_helper {
+        out.push_str(WAVE64_ACTIVE_FP_EXTREME_MSL)
+    }
+    if flags.needs_wave64_prefix_fp_helper {
+        out.push_str(WAVE64_PREFIX_FP_MSL)
+    }
     if flags.needs_tex_layer_helper {
         out.push_str(TEX_LAYER_MSL)
     }
     if guard_fp {
         out.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n")
-    }
-    if flags.needs_simdgroup_ballot_helper {
-        out.push_str(WAVE_BALLOT_MSL)
     }
     if flags.needs_all_equal_helper {
         out.push_str(WAVE_ALL_EQUAL_INT_MSL)
@@ -539,6 +624,7 @@ pub fn emit_preamble(flags: StageInputFlags, fast_math: bool) -> str fails { Wav
     if flags.needs_wave_multi_prefix_bit_count_helper {
         out.push_str(WAVE_MULTI_PREFIX_BIT_COUNT_MSL)
     }
+    emit_wave64_preamble_tail(mut out, flags, emit_w64_ballot)
     if flags.needs_tex_dims_1d {
         out.push_str(TEX_DIMS_1D_MSL)
     }

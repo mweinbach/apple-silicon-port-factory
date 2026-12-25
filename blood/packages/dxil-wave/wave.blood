@@ -373,12 +373,13 @@ pub fn QuadDir.xor_mask(d: QuadDir) -> u32 {
     }
 }
 
-/// Stage, threadgroup geometry, shader model minor, and hardware wave-width
+/// Stage, threadgroup geometry, shader model minor, and wave-width
 /// configuration passed to wave/quad lowering.
 @derive(Copy, Eq, Show)
 pub struct WaveConfig {
     pub stage: shader_types.ShaderStage
-    /// Target simdgroup lane width (`<= 32` for Apple Silicon).
+    /// Target logical wave width (`<= 32` native on Apple Silicon, or `64`
+    /// for compute paired-simdgroup emulation in `wave64.blood`).
     pub lane_width: u32 = APPLE_SIMDGROUP_WIDTH
     /// Whether DXIL `WaveOpsIncludeHelperLanes` is requested (unsupported on Metal).
     pub include_helper_lanes: bool = false
@@ -386,6 +387,9 @@ pub struct WaveConfig {
     pub threads: [u32; 3] = [0u32, 0u32, 0u32]
     /// DXIL SM 6.x minor version (e.g. `5`..=`8`).
     pub sm_minor: u8 = 8u8
+    /// Whether the current basic block is proved group-uniform. Required for
+    /// barrier-backed Wave64 cross-lane collectives (fail-closed default `false`).
+    pub uniform_cf: bool = false
 }
 
 /// Construct a default 32-lane `WaveConfig` for `stage`.
@@ -396,6 +400,7 @@ pub fn WaveConfig.for_stage(stage: shader_types.ShaderStage) -> WaveConfig {
         include_helper_lanes: false
         threads: [0u32, 0u32, 0u32]
         sm_minor: 8u8
+        uniform_cf: false
     }
 }
 
@@ -411,7 +416,34 @@ pub fn WaveConfig.for_shader(
         include_helper_lanes: false
         threads
         sm_minor
+        uniform_cf: false
     }
+}
+
+/// Construct a 64-lane compute `WaveConfig` for paired-simdgroup emulation.
+pub fn WaveConfig.for_wave64(
+    threads: [u32; 3],
+    sm_minor: u8,
+    uniform_cf: bool,
+) -> WaveConfig {
+    WaveConfig {
+        stage: .Compute
+        lane_width: WAVE64_GROUP_WIDTH
+        include_helper_lanes: false
+        threads
+        sm_minor
+        uniform_cf
+    }
+}
+
+/// Return `true` iff `cfg` targets Wave64-on-SIMD32 lowering.
+pub fn WaveConfig.is_wave64(cfg: WaveConfig) -> bool {
+    cfg.lane_width == WAVE64_GROUP_WIDTH
+}
+
+/// Return the effective logical wave group width for `cfg` (`32` native or `64` emulated).
+pub fn WaveConfig.group_width(cfg: WaveConfig) -> u32 {
+    cfg.lane_width
 }
 
 /// Compute/group-stage quad-remapping decision matching `wave/quad.rs`.
@@ -667,27 +699,40 @@ pub struct LoweredWave {
     pub needs_helper_guard: bool
 }
 
-/// Validate a parsed `dxil_parse.WaveContext` against `cfg.lane_width`.
+/// Validate a parsed `dxil_parse.WaveContext` against `cfg`.
 /// Ensures an explicit DXIL `[WaveSize(min[, max])]` range is well-formed and
-/// admits `cfg.lane_width` (32 on Apple Silicon).
+/// admits `cfg.lane_width` (`32` native, or `64` on compute shaders with a
+/// valid non-zero multiple-of-64 threadgroup size).
 pub fn validate_wave_context(ctx: dxil_parse.WaveContext, cfg: WaveConfig) fails { WaveError } {
-    validate_lane_width(cfg.lane_width)?
+    validate_wave_config(cfg)?
     if ctx.size is .Some((min_w, max_w)) {
-        if min_w < DXIL_MIN_WAVE_SIZE
-            || min_w > DXIL_MAX_WAVE_SIZE
-            || !is_pow2_u32(min_w)
-            || max_w < min_w
-            || max_w > DXIL_MAX_WAVE_SIZE
-            || !is_pow2_u32(max_w)
-        {
-            fail .Invalid("malformed DXIL WaveSize range ($min_w, $max_w)")
-        }
+        validate_wave_size_range(min_w, max_w)?
         if cfg.lane_width < min_w || cfg.lane_width > max_w {
             fail .Unsupported(
                 "DXIL WaveSize range $min_w..=$max_w excludes target lane width ${cfg.lane_width}",
             )
         }
     }
+}
+
+priv fn validate_wave_size_range(min_w: u32, max_w: u32) fails { WaveError } {
+    if min_w < DXIL_MIN_WAVE_SIZE
+        || min_w > DXIL_MAX_WAVE_SIZE
+        || !is_pow2_u32(min_w)
+        || max_w < min_w
+        || max_w > DXIL_MAX_WAVE_SIZE
+        || !is_pow2_u32(max_w)
+    {
+        fail .Invalid("malformed DXIL WaveSize range ($min_w, $max_w)")
+    }
+}
+
+priv fn validate_wave_config(cfg: WaveConfig) fails { WaveError } {
+    if cfg.lane_width == WAVE64_GROUP_WIDTH {
+        validate_wave64_config(cfg)?
+        return
+    }
+    validate_lane_width(cfg.lane_width)?
 }
 
 priv fn validate_lane_width(lane_width: u32) fails { WaveError } {
@@ -787,14 +832,25 @@ pub fn lower_wave_op(
     mut flags: StageInputFlags,
 ) -> LoweredWave fails { WaveError } {
     let opcode = op.opcode()
-    let is_quad = opcode == OP_QUAD_READ_LANE_AT || opcode == OP_QUAD_OP || opcode == OP_QUAD_VOTE
-    validate_lane_width(cfg.lane_width)?
+    let is_quad = is_quad_opcode(opcode)
+    validate_wave_config(cfg)?
     validate_wave_stage(cfg.stage, opcode, is_quad)?
     if cfg.include_helper_lanes && cfg.stage == .Fragment && !is_quad && opcode != OP_IS_HELPER_LANE {
         fail .Unsupported("WaveOpsIncludeHelperLanes is not supported on MSL 4.0")
     }
 
     let local = StageInputFlags.none()
+    if cfg.is_wave64() && !is_quad {
+        let (expr, rty) = lower_wave64_op(cfg, op, mut local)?
+        flags.merge(local)
+        return LoweredWave {
+            opcode
+            expr
+            result_type: rty
+            flags: local
+            needs_helper_guard: false
+        }
+    }
     let helper_guard = cfg.stage == .Fragment
         && !is_quad
         && opcode != OP_WAVE_GET_LANE_INDEX
