@@ -968,6 +968,7 @@ def render_dispatch_blood(shard: dict) -> str:
             raise ValueError(f"unknown outcome_kind {ok!r}")
         lines.extend(["}", ""])
 
+        unleased = bool(p.get("unleased_hook", False))
         # Slot claim/lazy-init/release wrapper
         pkg_needs = [
             "    port_guest_mem.GuestMemSys,",
@@ -983,6 +984,18 @@ def render_dispatch_blood(shard: dict) -> str:
                 ") -> DispatchSlotOutcome needs {",
                 *pkg_needs,
                 "} {",
+            ]
+        )
+        if unleased:
+            lines.extend(
+                [
+                    f"    if try_bridge_unleased_{sh}(sh, req) is .Some(reply) {{",
+                    "        return .Replied(move reply)",
+                    "    }",
+                ]
+            )
+        lines.extend(
+            [
                 "    sh.with { tbl =>",
                 f"        match tbl.claim<Vec<{mod}.{st}>>({sc}, 0u64) {{",
                 "            .Claimed { lease, value } => {",
@@ -1103,6 +1116,20 @@ def render_host_bridge_stub(shard: dict) -> str:
         ]
         if p.get("needs_guest_io", False):
             br_needs.append("    win32_rt_base.GuestIo,")
+        if p.get("unleased_hook", False):
+            lines.extend(
+                [
+                    f"priv fn try_bridge_unleased_{sh}(",
+                    "    _sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,",
+                    "    _req: port_wave_abi.WaveCallReq,",
+                    ") -> Option<port_wave_abi.WaveCallReply> needs {",
+                    *br_needs,
+                    "} {",
+                    "    .None",
+                    "}",
+                    "",
+                ]
+            )
         lines.extend(
             [
                 f"priv fn bridge_{sh}(",

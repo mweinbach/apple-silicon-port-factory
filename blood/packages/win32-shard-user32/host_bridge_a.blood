@@ -237,6 +237,15 @@ priv layer WaveComctl32ExtHost(
     fn is_interactive() -> bool { wb_is_interactive() }
     fn has_modal_driver() -> bool { false }
     fn dialog_box_indirect_param(hinst: u64, tmpl_va: u64, parent: u64, dlg_proc: u64, init_param: u64, unicode: bool) -> i64 {
+        // `DialogBoxIndirectParam{W,A}` (`0x2A`) cannot re-enter a dialog proc
+        // whose slot (e.g. `SLOT_COMCTL32_EXT` `0x02` `CB_SLOT_SHEET_DLGPROC`)
+        // is already claimed on this thread, and would hang forever in
+        // `GetMessageW` waiting for `EndDialog`.
+        if wb_slot_owned_here(sh, dlg_proc) {
+            win32_rt_base.tls_set_last_error(1459u32)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, 1459u64)
+            return -1i64
+        }
         let a: [u64; 5] = [hinst, tmpl_va, parent, dlg_proc, init_param]
         let sym = if unicode { "DialogBoxIndirectParamW" } else { "DialogBoxIndirectParamA" }
         (wb_call(sh, "user32.dll", sym, a) ?? std.u64.MAX).cast_signed()

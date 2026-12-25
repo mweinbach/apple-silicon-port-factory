@@ -72,6 +72,584 @@ priv layer WaveMiddleware2Host: win32_t3_middleware_2.Middleware2Host needs {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Unleased `libprotobuf.dll` callback-invoking exports (`0x9F`)
+// ---------------------------------------------------------------------------
+//
+// `MessageLite` serialize/parse entry points and `Arena` teardown invoke guest
+// C++ virtual methods / destructors (`ByteSizeLong`, `_InternalSerialize`,
+// `_InternalParse`, `GetCachedSize`, etc.) that call back into `libprotobuf.dll`
+// (`ArenaStringPtr::Get`, `CachedSize::Get`, `WireFormatLite::*`, ...). Running
+// those entry points before claiming `SLOT_T3_MIDDLEWARE_2` keeps the slot
+// unheld across `ws_call_raw_va` and briefly claims it only for `st.proto`
+// table updates (never across a guest call).
+
+@overflow(wrap)
+priv fn ws_wrap_add(a: u64, b: u64) -> u64 { a + b }
+
+priv fn ws_proto_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u64 { return .None }
+    let buf = Vec.zeroed_u8(len)
+    let ok = provide { port_wave_abi.WaveGuestIo } {
+        win32_rt_base.GuestIo.read_into(addr, mut buf.view_of_mut())
+    }
+    if ok { .Some(move buf) } else { .None }
+}
+
+priv fn ws_proto_wr_bytes(addr: u64, src: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if src.is_empty() { return true }
+    if addr == 0u64 { return false }
+    provide { port_wave_abi.WaveGuestIo } {
+        win32_rt_base.GuestIo.write_from(addr, src)
+    }
+}
+
+priv fn ws_proto_zero(addr: u64, len: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if len == 0u64 || addr == 0u64 { return }
+    let z = Vec.zeroed_u8(len)
+    let _ = ws_proto_wr_bytes(addr, z.view_of())
+}
+
+priv fn ws_proto_rd_u8(addr: u64) -> Option<u8> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b: [u8; 1] = [0u8; 1]
+    let ok = provide { port_wave_abi.WaveGuestIo } { win32_rt_base.GuestIo.read_into(addr, mut b) }
+    if ok { .Some(b[0]) } else { .None }
+}
+
+priv fn ws_proto_rd_u64(addr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b: [u8; 8] = [0u8; 8]
+    let ok = provide { port_wave_abi.WaveGuestIo } { win32_rt_base.GuestIo.read_into(addr, mut b) }
+    if !ok { return .None }
+    let v = b[0].to_u64()
+        | (b[1].to_u64() << 8u64)
+        | (b[2].to_u64() << 16u64)
+        | (b[3].to_u64() << 24u64)
+        | (b[4].to_u64() << 32u64)
+        | (b[5].to_u64() << 40u64)
+        | (b[6].to_u64() << 48u64)
+        | (b[7].to_u64() << 56u64)
+    .Some(v)
+}
+
+priv fn ws_proto_wr_u8(addr: u64, v: u8) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b: [u8; 1] = [v]
+    let _ = ws_proto_wr_bytes(addr, b)
+}
+
+priv fn ws_proto_wr_i32(addr: u64, v: i32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let u = v.cast_unsigned()
+    let b: [u8; 4] = [
+        (u & 0xFFu32).to_u8(),
+        ((u >> 8u32) & 0xFFu32).to_u8(),
+        ((u >> 16u32) & 0xFFu32).to_u8(),
+        ((u >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    let _ = ws_proto_wr_bytes(addr, b)
+}
+
+priv fn ws_proto_wr_u64(addr: u64, v: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    let _ = ws_proto_wr_bytes(addr, b)
+}
+
+priv fn ws_proto_vtable_slot(this_va: u64, slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if this_va == 0u64 { return .None }
+    let vptr = ws_proto_rd_u64(this_va) ?? 0u64
+    if vptr == 0u64 { return .None }
+    let fn_ptr = ws_proto_rd_u64(ws_wrap_add(vptr, slot * 8u64)) ?? 0u64
+    if fn_ptr == 0u64 { .None } else { .Some(fn_ptr) }
+}
+
+priv fn ws_proto_is_default_clear(fn_ptr: u64) -> bool {
+    fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_CLEAR)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_DISCARD_UNKNOWN_FIELDS)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_19)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_20)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_21)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_22)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_23)
+        || fn_ptr == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_RESERVED_24)
+}
+
+priv fn ws_proto_call_clear(this_va: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(fp) = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_CLEAR) else { return }
+    if ws_proto_is_default_clear(fp) { return }
+    let a: [u64; 1] = [this_va]
+    let _ = ws_call_raw_va(fp, a)
+}
+
+priv fn ws_proto_call_is_init(this_va: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(fp) = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_IS_INITIALIZED) else {
+        return true
+    }
+    if fp == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_IS_INITIALIZED) { return true }
+    let a: [u64; 1] = [this_va]
+    if ws_call_raw_va(fp, a) is .Some(r) { (r & 0xFFu64) != 0u64 } else { false }
+}
+
+priv fn ws_proto_call_byte_size(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(fp) = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_BYTE_SIZE_LONG) else {
+        return 0u64
+    }
+    if fp == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_BYTE_SIZE_LONG)
+        || fp == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_SPACE_USED_LONG)
+    {
+        return 0u64
+    }
+    let a: [u64; 1] = [this_va]
+    ws_call_raw_va(fp, a) ?? 0u64
+}
+
+priv fn ws_proto_call_cached_size(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(fp) = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_GET_CACHED_SIZE) else {
+        return 0i32
+    }
+    if fp == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_GET_CACHED_SIZE) { return 0i32 }
+    let a: [u64; 1] = [this_va]
+    ws_i32(ws_call_raw_va(fp, a) ?? 0u64)
+}
+
+priv fn ws_proto_call_internal_serialize(
+    this_va: u64,
+    target_va: u64,
+    stream_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let fp = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_INTERNAL_SERIALIZE)?
+    if fp == win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSG_INTERNAL_SERIALIZE) {
+        return .Some(target_va)
+    }
+    let a: [u64; 3] = [this_va, target_va, stream_va]
+    ws_call_raw_va(fp, a)
+}
+
+priv fn ws_proto_call_internal_parse(
+    this_va: u64,
+    ptr_va: u64,
+    ctx_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let fp = ws_proto_vtable_slot(this_va, win32_t3_middleware_2.PROTO_VTABLE_SLOT_INTERNAL_PARSE)?
+    let a: [u64; 3] = [this_va, ptr_va, ctx_va]
+    ws_call_raw_va(fp, a)
+}
+
+priv fn ws_proto_init_flat_out(eps_va: u64, target_va: u64, known_size: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    ws_proto_zero(eps_va, win32_t3_middleware_2.PROTO_EPS_OUT_SIZE)
+    let slop = win32_t3_middleware_2.PROTO_EPS_SLOP_BYTES
+    let end_va = if target_va == 0u64 || known_size == 0u64 {
+        0u64
+    } else if known_size >= slop {
+        ws_wrap_add(target_va, known_size - slop)
+    } else {
+        ws_wrap_add(target_va, known_size)
+    }
+    ws_proto_wr_u64(ws_wrap_add(eps_va, win32_t3_middleware_2.PROTO_EPS_OUT_OFF_END), end_va)
+}
+
+priv fn ws_proto_remove_eps_slop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    eps_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() { let _ = value[0].proto.eps_slop.remove(eps_va) }
+                tbl.release<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => {}
+        }
+    }
+}
+
+priv fn ws_proto_str_data_len(s_va: u64) -> (u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if s_va == 0u64 { return (0u64, 0u64) }
+    let len = ws_proto_rd_u64(ws_wrap_add(s_va, win32_t3_middleware_2.PROTO_STR_OFF_SIZE)) ?? 0u64
+    let cap = ws_proto_rd_u64(ws_wrap_add(s_va, win32_t3_middleware_2.PROTO_STR_OFF_CAP)) ?? 0u64
+    let data = if cap >= 16u64 { ws_proto_rd_u64(s_va) ?? 0u64 } else { s_va }
+    (data, len)
+}
+
+priv fn ws_proto_str_clear(dst_va: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dst_va == 0u64 { return }
+    let cap = ws_proto_rd_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_CAP)) ?? 0u64
+    ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_SIZE), 0u64)
+    if cap >= 16u64 {
+        let hp = ws_proto_rd_u64(dst_va) ?? 0u64
+        if hp != 0u64 { ws_proto_wr_u8(hp, 0u8) }
+    } else {
+        ws_proto_wr_u8(dst_va, 0u8)
+    }
+}
+
+priv fn ws_proto_str_assign(dst_va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dst_va == 0u64 { return }
+    let len = src.len()
+    let cap = ws_proto_rd_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_CAP)) ?? 0u64
+    let old_heap = if cap >= 16u64 { ws_proto_rd_u64(dst_va) ?? 0u64 } else { 0u64 }
+    if cap >= 16u64 && old_heap != 0u64 && cap >= len {
+        let _ = ws_proto_wr_bytes(old_heap, src)
+        ws_proto_wr_u8(ws_wrap_add(old_heap, len), 0u8)
+        ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_SIZE), len)
+        return
+    }
+    if len <= 15u64 {
+        ws_proto_zero(dst_va, 16u64)
+        let _ = ws_proto_wr_bytes(dst_va, src)
+        ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_SIZE), len)
+        ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_CAP), 15u64)
+        if old_heap != 0u64 { let _ = ws_heap_free(0u64, 0u32, old_heap) }
+        return
+    }
+    let new_cap = len | 15u64
+    let .Ok(alloc_len) = (try std.u64.checked_add(new_cap, 1u64)) else { return }
+    let new_heap = ws_heap_alloc(0u64, 0u32, alloc_len) ?? 0u64
+    if new_heap == 0u64 { return }
+    let _ = ws_proto_wr_bytes(new_heap, src)
+    ws_proto_wr_u8(ws_wrap_add(new_heap, len), 0u8)
+    if old_heap != 0u64 { let _ = ws_heap_free(0u64, 0u32, old_heap) }
+    ws_proto_zero(dst_va, 16u64)
+    ws_proto_wr_u64(dst_va, new_heap)
+    ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_SIZE), len)
+    ws_proto_wr_u64(ws_wrap_add(dst_va, win32_t3_middleware_2.PROTO_STR_OFF_CAP), new_cap)
+}
+
+priv fn ws_proto_serialize_cached_to_array(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_va: u64,
+    target_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if this_va == 0u64 || target_va == 0u64 { return target_va }
+    let cached = ws_proto_call_cached_size(this_va)
+    let known = if cached > 0i32 { cached.cast_unsigned().to_u64() } else { ws_proto_call_byte_size(this_va) }
+    let eps_va = ws_heap_alloc(0u64, 0x08u32, win32_t3_middleware_2.PROTO_EPS_OUT_SIZE) ?? 0u64
+    if eps_va == 0u64 { return target_va }
+    ws_proto_init_flat_out(eps_va, target_va, known)
+    let res = ws_proto_call_internal_serialize(this_va, target_va, eps_va)
+    ws_proto_remove_eps_slop(sh, eps_va)
+    let _ = ws_heap_free(0u64, 0u32, eps_va)
+    if res is .Some(end_ptr) && end_ptr != 0u64 { end_ptr } else { target_va }
+}
+
+priv fn ws_proto_serialize_to_vec(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_va: u64,
+    check_init: bool,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if this_va == 0u64 { return .None }
+    if check_init && !ws_proto_call_is_init(this_va) { return .None }
+    let byte_size = ws_proto_call_byte_size(this_va)
+    if byte_size > 0x7FFF_FFFFu64 { return .None }
+    if byte_size == 0u64 { return .Some([]) }
+    let .Ok(buf_len) = (try std.u64.checked_add(byte_size, win32_t3_middleware_2.PROTO_EPS_SLOP_BYTES)) else { return .None }
+    let buf_va = ws_heap_alloc(0u64, 0x08u32, buf_len) ?? 0u64
+    if buf_va == 0u64 { return .None }
+    defer { let _ = ws_heap_free(0u64, 0u32, buf_va) }
+    let eps_va = ws_heap_alloc(0u64, 0x08u32, win32_t3_middleware_2.PROTO_EPS_OUT_SIZE) ?? 0u64
+    if eps_va == 0u64 { return .None }
+    defer { let _ = ws_heap_free(0u64, 0u32, eps_va) }
+    ws_proto_init_flat_out(eps_va, buf_va, byte_size)
+    let res = ws_proto_call_internal_serialize(this_va, buf_va, eps_va)
+    let had_err = ws_proto_rd_u8(ws_wrap_add(eps_va, win32_t3_middleware_2.PROTO_EPS_OUT_OFF_HAD_ERROR)) ?? 1u8
+    ws_proto_remove_eps_slop(sh, eps_va)
+    let .Some(end_ptr) = res else { return .None }
+    if end_ptr == 0u64 || had_err != 0u8 || end_ptr < buf_va || (end_ptr - buf_va) > byte_size {
+        return .None
+    }
+    ws_proto_rd_bytes(buf_va, end_ptr - buf_va)
+}
+
+priv fn ws_proto_serialize_to_array(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_va: u64,
+    data_va: u64,
+    size: i32,
+    check_init: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if this_va == 0u64 || size < 0i32 || (size > 0i32 && data_va == 0u64) { return 0u64 }
+    if check_init && !ws_proto_call_is_init(this_va) { return 0u64 }
+    let cap = size.cast_unsigned().to_u64()
+    let byte_size = ws_proto_call_byte_size(this_va)
+    if byte_size > cap { return 0u64 }
+    if byte_size == 0u64 { return 1u64 }
+    let eps_va = ws_heap_alloc(0u64, 0x08u32, win32_t3_middleware_2.PROTO_EPS_OUT_SIZE) ?? 0u64
+    if eps_va == 0u64 { return 0u64 }
+    defer { let _ = ws_heap_free(0u64, 0u32, eps_va) }
+    ws_proto_init_flat_out(eps_va, data_va, cap)
+    let res = ws_proto_call_internal_serialize(this_va, data_va, eps_va)
+    let had_err = ws_proto_rd_u8(ws_wrap_add(eps_va, win32_t3_middleware_2.PROTO_EPS_OUT_OFF_HAD_ERROR)) ?? 1u8
+    ws_proto_remove_eps_slop(sh, eps_va)
+    let .Some(end_ptr) = res else { return 0u64 }
+    if end_ptr == 0u64 || had_err != 0u8 || end_ptr < data_va || (end_ptr - data_va) > cap { 0u64 } else { 1u64 }
+}
+
+priv fn ws_proto_serialize_to_string(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_va: u64,
+    out_va: u64,
+    check_init: bool,
+    append: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if out_va == 0u64 { return 0u64 }
+    if !append { ws_proto_str_clear(out_va) }
+    let .Some(bytes) = ws_proto_serialize_to_vec(sh, this_va, check_init) else { return 0u64 }
+    if !append {
+        ws_proto_str_assign(out_va, bytes.view_of())
+    } else if !bytes.is_empty() {
+        let (old_ptr, old_len) = ws_proto_str_data_len(out_va)
+        let combined: Vec<u8> = if old_len > 0u64 && old_ptr != 0u64 {
+            let .Some(b) = ws_proto_rd_bytes(old_ptr, old_len) else { return 1u64 }
+            move b
+        } else {
+            []
+        }
+        combined.push_bytes(bytes.view_of())
+        ws_proto_str_assign(out_va, combined.view_of())
+    }
+    1u64
+}
+
+priv fn ws_proto_dispatch_done(
+    mut st: win32_t3_middleware_2.Middleware2State,
+    ctx_va: u64,
+    slot_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a = win32_t3_middleware_2.Win64Args.from_host_call_xmm(ctx_va, slot_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let dr = provide { WaveMiddleware2Host } {
+        win32_t3_middleware_2.proto_dispatch_export(mut st, 34u64, a)
+    }
+    (dr.rax & 0xFFu64) != 0u64
+}
+
+priv fn ws_proto_parse_from_array(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_va: u64,
+    data_va: u64,
+    size: i32,
+    check_init: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if this_va == 0u64 || size < 0i32 || (size > 0i32 && data_va == 0u64) { return 0u64 }
+    ws_proto_call_clear(this_va)
+    if size == 0i32 {
+        return if !check_init || ws_proto_call_is_init(this_va) { 1u64 } else { 0u64 }
+    }
+    let sz = size.cast_unsigned().to_u64()
+    let in_sz = win32_t3_middleware_2.PROTO_EPS_IN_SIZE
+    let ctx_va = ws_heap_alloc(0u64, 0x08u32, in_sz + 8u64) ?? 0u64
+    if ctx_va == 0u64 { return 0u64 }
+    defer { let _ = ws_heap_free(0u64, 0u32, ctx_va) }
+    ws_proto_zero(ctx_va, in_sz + 8u64)
+    let patch_ptr = ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_BUFFER)
+    ws_proto_wr_i32(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_DEPTH), win32_t3_middleware_2.PROTO_MAX_GROUP_DEPTH_I32)
+    let slop = win32_t3_middleware_2.PROTO_EPS_SLOP_BYTES
+    let start_ptr = if sz > slop {
+        let tail_va = ws_wrap_add(data_va, sz - slop)
+        if ws_proto_rd_bytes(tail_va, slop) is .Some(t) { let _ = ws_proto_wr_bytes(patch_ptr, t.view_of()) }
+        ws_proto_wr_u64(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_BUFFER_END), tail_va)
+        ws_proto_wr_i32(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_LIMIT), win32_t3_middleware_2.PROTO_EPS_SLOP_BYTES_I32)
+        ws_proto_wr_u64(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_LIMIT_END), tail_va)
+        ws_proto_wr_u64(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_NEXT_CHUNK), patch_ptr)
+        ws_proto_wr_i32(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_SIZE), win32_t3_middleware_2.PROTO_EPS_SLOP_BYTES_I32)
+        data_va
+    } else {
+        if sz > 0u64 && ws_proto_rd_bytes(data_va, sz) is .Some(t) { let _ = ws_proto_wr_bytes(patch_ptr, t.view_of()) }
+        let buf_end = ws_wrap_add(patch_ptr, sz)
+        ws_proto_wr_u64(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_BUFFER_END), buf_end)
+        ws_proto_wr_u64(ws_wrap_add(ctx_va, win32_t3_middleware_2.PROTO_EPS_IN_OFF_LIMIT_END), buf_end)
+        patch_ptr
+    }
+    let .Some(end_ptr) = ws_proto_call_internal_parse(this_va, start_ptr, ctx_va) else { return 0u64 }
+    if end_ptr == 0u64 { return 0u64 }
+    let slot_va = ws_wrap_add(ctx_va, in_sz)
+    ws_proto_wr_u64(slot_va, end_ptr)
+    let done_ok = sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_t3_middleware_2.Middleware2State.new()) }
+                let ok = ws_proto_dispatch_done(mut value[0], ctx_va, slot_va)
+                tbl.release<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if !done_ok || (ws_proto_rd_u64(slot_va) ?? 0u64) == 0u64 { return 0u64 }
+    if check_init && !ws_proto_call_is_init(this_va) { 0u64 } else { 1u64 }
+}
+
+priv enum WsArenaTake {
+    Taken(win32_t3_middleware_2.ProtoArenaState)
+    Empty
+    Fallback
+}
+
+priv fn ws_proto_arena_destroy(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    arena_va: u64,
+    ret_bytes: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if arena_va == 0u64 { return .Some(0u64) }
+    let taken = sh.with { tbl =>
+        match tbl.claim<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if value.is_empty() {
+                    WsArenaTake.Empty
+                } else {
+                    match value[0].proto.arenas.remove(arena_va) {
+                        .Some(a) => WsArenaTake.Taken(move a)
+                        .None => WsArenaTake.Empty
+                    }
+                }
+                tbl.release<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, move lease, move value)
+                move res
+            }
+            .Reentrant | .Contended | .Invalid => WsArenaTake.Fallback
+        }
+    }
+    let astate = match move taken {
+        .Taken(a) => move a
+        .Empty => return .Some(0u64)
+        .Fallback => return .None
+    }
+    let freed_bytes = astate.total_bytes
+    let str_dtor = win32_t3_middleware_2.proto_vt(win32_t3_middleware_2.VT_PROTO_MSVC_STRING_DTOR)
+    let ci = astate.cleanups.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let c = astate.cleanups[ci]
+        if c.dtor != 0u64 && c.object != 0u64 {
+            if c.dtor == str_dtor {
+                let cap = ws_proto_rd_u64(ws_wrap_add(c.object, win32_t3_middleware_2.PROTO_STR_OFF_CAP)) ?? 0u64
+                if cap >= 16u64 {
+                    let hp = ws_proto_rd_u64(c.object) ?? 0u64
+                    if hp != 0u64 { let _ = ws_heap_free(0u64, 0u32, hp) }
+                }
+            } else {
+                let a: [u64; 1] = [c.object]
+                let _ = ws_call_raw_va(c.dtor, a)
+            }
+        }
+    }
+    let aligned: Vec<u64> = []
+    for al in astate.allocs {
+        if al.ptr != 0u64 {
+            if al.aligned {
+                aligned.push(al.ptr)
+            } else {
+                let _ = ws_heap_free(0u64, 0u32, al.ptr)
+            }
+        }
+    }
+    if !aligned.is_empty() {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, 0u64) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        for p in aligned { let _ = win32_t3_middleware_2.mw_free(mut value[0], p) }
+                    }
+                    tbl.release<Vec<win32_t3_middleware_2.Middleware2State>>(SLOT_T3_MIDDLEWARE_2, move lease, move value)
+                }
+                .Reentrant | .Contended | .Invalid => {}
+            }
+        }
+    }
+    .Some(if ret_bytes { freed_bytes } else { 0u64 })
+}
+
+priv fn try_bridge_unleased_t3_middleware_2(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_t3_middleware_2.DISPATCH_BASE
+    let stride = win32_t3_middleware_2.DISPATCH_STRIDE
+    if req.va < base || ((req.va - base) % stride) != 0u64 { return .None }
+    let id = (req.va - base) / stride
+    let pbase = win32_t3_middleware_2.PROTOBUF_ID_BASE
+    if id < pbase || id >= pbase + win32_t3_middleware_2.PROTOBUF_FN_COUNT { return .None }
+    let lid = id - pbase
+    let raw_tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+    let skip = sh.with { tbl => tbl.is_destroying() || tbl.owner_tid(SLOT_T3_MIDDLEWARE_2) == self_tid }
+    if skip { return .None }
+    let rax: u64 = match lid {
+        12u64 => ws_proto_arena_destroy(sh, req.rcx, false)?
+        20u64 => ws_proto_serialize_to_string(sh, req.rcx, req.rdx, true, true)
+        97u64 => ws_proto_parse_from_array(sh, req.rcx, req.rdx, ws_i32(req.r8), true)
+        98u64 => {
+            if req.rdx == 0u64 { 0u64 } else {
+                let (p, n) = ws_proto_str_data_len(req.rdx)
+                if n > 0x7FFF_FFFFu64 { 0u64 } else { ws_proto_parse_from_array(sh, req.rcx, p, n.to_i32(), true) }
+            }
+        }
+        99u64 | 100u64 => {
+            if req.rdx == 0u64 { 0u64 } else {
+                let p = ws_proto_rd_u64(req.rdx) ?? 0u64
+                let n = ws_proto_rd_u64(ws_wrap_add(req.rdx, 8u64)) ?? 0u64
+                if n > 0x7FFF_FFFFu64 { 0u64 } else { ws_proto_parse_from_array(sh, req.rcx, p, n.to_i32(), true) }
+            }
+        }
+        101u64 => ws_proto_parse_from_array(sh, req.rcx, req.rdx, ws_i32(req.r8), false)
+        102u64 => {
+            if req.rdx == 0u64 { 0u64 } else {
+                let (p, n) = ws_proto_str_data_len(req.rdx)
+                if n > 0x7FFF_FFFFu64 { 0u64 } else { ws_proto_parse_from_array(sh, req.rcx, p, n.to_i32(), false) }
+            }
+        }
+        108u64 => ws_proto_arena_destroy(sh, req.rcx, true)?
+        111u64 => ws_proto_serialize_to_array(sh, req.rcx, req.rdx, ws_i32(req.r8), false)
+        112u64 => ws_proto_serialize_to_string(sh, req.rcx, req.rdx, false, false)
+        113u64 => ws_proto_serialize_to_array(sh, req.rcx, req.rdx, ws_i32(req.r8), true)
+        114u64 => ws_proto_serialize_to_string(sh, req.rcx, req.rdx, true, false)
+        115u64 => ws_proto_serialize_cached_to_array(sh, req.rcx, req.rdx)
+        _ => return .None
+    }
+    .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+}
+
+// ---------------------------------------------------------------------------
 // 2. `win32_t3_dev_stor_1.DevStor1Host`
 // ---------------------------------------------------------------------------
 

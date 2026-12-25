@@ -32,6 +32,41 @@ priv fn bridge_inetcomm_ext(
     }
 }
 
+priv fn try_bridge_unleased_mapi32_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    // When `SLOT_MAPI32_CORE` (`0x7A`) is already held on this thread (e.g.
+    // `HrAddColumns` -> guest `IMAPITable::QueryColumns` -> `MAPIAllocateBuffer`),
+    // return `MAPI_E_NOT_ENOUGH_MEMORY` (`0x8007_000E`) and zero `*lppBuffer`
+    // instead of returning `BUSY` (`0`, which `SUCCEEDED()` treats as `S_OK`).
+    let base = win32_mapi32_core.DISPATCH_BASE
+    let stride = win32_mapi32_core.DISPATCH_STRIDE
+    if req.va < base || ((req.va - base) % stride) != 0u64 { return .None }
+    let id = (req.va - base) / stride
+    let lpp_buf = if id == 91u64 || id == 92u64 {
+        req.rdx
+    } else if id == 93u64 || id == 94u64 {
+        req.r8
+    } else {
+        return .None
+    }
+    let raw_tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
+    let owned = sh.with { tbl => !tbl.is_destroying() && tbl.owner_tid(SLOT_MAPI32_CORE) == self_tid }
+    if !owned { return .None }
+    if lpp_buf != 0u64 && wb_probe(lpp_buf, 8u64, true) {
+        let zeros: [u8; 8] = [0u8; 8]
+        provide { port_wave_abi.WaveGuestIo } {
+            let _ = win32_rt_base.GuestIo.write_from(lpp_buf, zeros)
+        }
+    }
+    .Some(port_wave_abi.WaveCallReply.continue_rax(WB_E_OUTOFMEMORY.cast_unsigned().to_u64()))
+}
+
 priv fn bridge_mapi32_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_mapi32_core.Mapi32CoreState,
