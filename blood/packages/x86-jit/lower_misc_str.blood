@@ -166,7 +166,8 @@ priv fn try_lower_misc_int(
             emit_bail_br(mut em, em.a.b(), ins.ip, done_count)
             .Some(.Continue)
         }
-        .Cpuid | .Xgetbv | .Rdrand | .Rdseed
+        .Xgetbv => .Some(lower_xgetbv(mut em, ins, done_count))
+        .Cpuid | .Rdrand | .Rdseed
         | .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64
         | .Xsave | .Xsave64 | .Xsavec | .Xsavec64
         | .Xsaveopt | .Xsaveopt64 | .Xrstor | .Xrstor64 => {
@@ -1220,10 +1221,10 @@ pub const SYS_OP_X87_FNSTENV: u64 = 0x110u64
 pub const SYS_OP_X87_FRSTOR: u64 = 0x111u64
 pub const SYS_OP_X87_FNSAVE: u64 = 0x112u64
 
-/// Return `true` iff `mn` is one of the 16 legacy system/xstate trampoline mnemonics.
+/// Return `true` iff `mn` is one of the 15 legacy system/xstate trampoline mnemonics.
 priv fn is_sys_helper_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     match mn {
-        .Cpuid | .Xgetbv | .Rdrand | .Rdseed
+        .Cpuid | .Rdrand | .Rdseed
         | .Fxsave | .Fxsave64 | .Fxrstor | .Fxrstor64
         | .Xsave | .Xsave64 | .Xsavec | .Xsavec64
         | .Xsaveopt | .Xsaveopt64 | .Xrstor | .Xrstor64 => true
@@ -1349,6 +1350,32 @@ priv fn emit_invoke_avx512_helper(mut em: Emitter, at_rip: u64, done_count: u32)
     em.zmm_seen_evex = true
 }
 
+/// Inline `xgetbv` (matching `crates/x86-runtime/src/emu/jit/more.rs:364` and
+/// `x86_interp/int_ops.blood:1426`): when `ecx == 0`, returns `eax = CPUID_XCR0 (7)`,
+/// `edx = 0` (zero-extending bits 63:32, preserving `NZCV`); otherwise bails cleanly
+/// to `x86_interp` at `ins.ip` so `#GP(0)` is raised.
+priv fn lower_xgetbv(
+    mut em: Emitter,
+    ins: x86_ir.DecodedInsn,
+    done_count: u32,
+) -> LowerStep {
+    if ins.op_count != 0u8 {
+        return .Bailout(.UnsupportedOperand)
+    }
+    let ecx_r: u32 = if em.opts.pin_regs {
+        hg(x86_cpu.GPR_RCX.to_u8())
+    } else {
+        emit_load_gpr(mut em, .ECX, R_T0)
+        R_T0
+    }
+    emit_bail_br(mut em, em.a.cbnz(false, ecx_r), ins.ip, done_count)
+    em.a.movz(false, R_T0, x86_cpu.CPUID_XCR0, 0u32)
+    em.a.movz(false, R_T1, 0u32, 0u32)
+    emit_store_gpr(mut em, .EAX, R_T0)
+    emit_store_gpr(mut em, .EDX, R_T1)
+    .Continue
+}
+
 priv fn lower_sys_or_xstate(
     mut em: Emitter,
     ins: x86_ir.DecodedInsn,
@@ -1358,11 +1385,6 @@ priv fn lower_sys_or_xstate(
         .Cpuid => {
             if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
             emit_invoke_sys_helper(mut em, SYS_OP_CPUID, false, false, true, false, ins.ip, done_count)
-            .Continue
-        }
-        .Xgetbv => {
-            if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
-            emit_invoke_sys_helper(mut em, SYS_OP_XGETBV, false, false, true, false, ins.ip, done_count)
             .Continue
         }
         .Rdrand | .Rdseed => {

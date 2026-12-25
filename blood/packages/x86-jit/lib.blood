@@ -208,8 +208,12 @@ pub struct JitOptions {
     /// while `tso` remains `true` for general memory operands.
     pub stack_tso: bool = true
     /// Inclusive lower bound of an optional read-only guest address range
-    /// `[ro_base, ro_end)`. When `ro_base < ro_end`, RIP-relative loads that fall
-    /// completely inside `[ro_base, ro_end)` emit plain `ldr` without TSO ordering.
+    /// `[ro_base, ro_end)` in the **same address space as `DecodedInsn.ip`**
+    /// (i.e. `base_va + rdata_rva` when `insns` are decoded at loaded/preferred `base_va`,
+    /// NOT raw module-relative RVAs unless `base_va == 0`). When `ro_base < ro_end`,
+    /// RIP-relative loads whose `next_ip + disp` falls completely inside
+    /// `[ro_base, ro_end)` emit plain `ldr` without TSO ordering and qualify for
+    /// loop-invariant RO hoisting and `compile_block_outcome_with_ro` folding.
     pub ro_base: u64 = 0u64
     /// Exclusive upper bound of the optional read-only guest address range.
     pub ro_end: u64 = 0u64
@@ -1664,14 +1668,14 @@ pub fn can_lower_mnemonic(mn: x86_ir.Mnemonic) -> bool {
         | .Vshufps | .Vsqrtpd | .Vsqrtps | .Vsqrtsd | .Vsqrtss | .Vstmxcsr | .Vsubpd | .Vsubps
         | .Vsubsd | .Vsubss | .Vtestpd | .Vtestps | .Vucomisd | .Vucomiss | .Vunpckhpd | .Vunpckhps
         | .Vunpcklpd | .Vunpcklps | .Vxorpd | .Vxorps | .Vzeroall | .Vzeroupper | .Wait | .Xadd
-        | .Xchg | .Xend | .Xlatb | .Xor | .Xorpd | .Xorps => true
+        | .Xchg | .Xend | .Xgetbv | .Xlatb | .Xor | .Xorpd | .Xorps => true
         _ => false
     }
 }
 
 /// Return `true` iff `mn` is lowered via the zero-reloc host helper trampoline
 /// (`Cpu.jx.sys_helpers`, cleanly bailing to `x86_interp` when unattached) rather
-/// than an inline ARM64/NEON fast path (`16` legacy system/xstate + `21` rare x87 = `37`).
+/// than an inline ARM64/NEON fast path (`15` legacy system/xstate + `20` rare x87 = `35`).
 pub fn is_helper_trampoline_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     is_sys_helper_mnemonic(mn) || is_x87_helper_mnemonic(mn)
 }

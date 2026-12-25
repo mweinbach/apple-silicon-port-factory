@@ -10,7 +10,7 @@
 ///   or an MMX op), `ST(i)` slots are addressed at compile-time constant offsets and
 ///   intermediate writes to `X87State.top` / `SW[13:11]` are deferred until an exit,
 ///   deferred bailout, helper call, `fnstsw`/`fstsw`, or `fnclex`/`fclex`.
-/// - **76 inline ARM64 mnemonics:**
+/// - **77 inline ARM64 mnemonics:**
 ///   - NOPs (4): `fnop`, `fndisi`, `fneni`, `fnsetpm`.
 ///   - Control/status/stack/sign/classify (15): `fninit`, `finit`, `fnclex`, `fclex`,
 ///     `fldcw`, `fnstcw`, `fstcw`, `fnstsw`, `fstsw`, `fincstp`, `fdecstp`, `ffree`,
@@ -19,16 +19,16 @@
 ///     (exact 80-bit significands honoring `CW.RC`).
 ///   - Loads/stores/int conversions (8): `fld`, `fst`, `fstp`, `fstpnce`, `fild`,
 ///     `fist`, `fistp`, `fisttp` (stores commit to memory before mutating `X87State`).
-///   - Arithmetic & sqrt (19): `fadd{,p}`, `fsub{,p,r,rp}`, `fmul{,p}`, `fdiv{,p,r,rp}`,
-///     `fiadd`, `fisub{,r}`, `fimul`, `fidiv{,r}`, `fsqrt` (native `f64` with saved/
+///   - Arithmetic, sqrt & round (20): `fadd{,p}`, `fsub{,p,r,rp}`, `fmul{,p}`, `fdiv{,p,r,rp}`,
+///     `fiadd`, `fisub{,r}`, `fimul`, `fidiv{,r}`, `fsqrt`, `frndint` (native `f64` with saved/
 ///     restored `FPCR`, exact `SW.PE`/`SW.C1` for `CW.PC == 53`, exact-result fast
 ///     path for `CW.PC == 64`, clean bailout on 80-bit edge/subnormal/Inf/NaN/24-bit/
 ///     inexact-64-bit/stack fault).
 ///   - Compares & `fcmov*` (21): `fcom{,p,pp}`, `fucom{,p,pp}`, `ficom{,p}`, `ftst`,
 ///     `fcomi{,p}`, `fucomi{,p}`, `fcmov{b,be,e,nb,nbe,ne,nu,u}`.
-/// - **21 helper-trampoline mnemonics** (routed through `Cpu.jx.sys_helpers` when
+/// - **20 helper-trampoline mnemonics** (routed through `Cpu.jx.sys_helpers` when
 ///   non-zero, or clean `emit_bail_br` to `x86_interp` when `0`): `f2xm1`, `fcos`,
-///   `fsin`, `fsincos`, `fptan`, `fpatan`, `fprem`, `fprem1`, `frndint`, `fscale`,
+///   `fsin`, `fsincos`, `fptan`, `fpatan`, `fprem`, `fprem1`, `fscale`,
 ///   `fxtract`, `fyl2x`, `fyl2xp1`, `fbld`, `fbstp`, `fldenv`, `fnstenv`, `fstenv`,
 ///   `frstor`, `fnsave`, `fsave`.
 namespace x86_jit
@@ -79,12 +79,12 @@ priv fn is_jit_x87_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     }
 }
 
-/// Return `true` iff `mn` is one of the 21 rare x87 mnemonics dispatched through
+/// Return `true` iff `mn` is one of the 20 rare x87 mnemonics dispatched through
 /// `Cpu.jx.sys_helpers` (or clean `Bailout` when unattached).
 priv fn is_x87_helper_mnemonic(mn: x86_ir.Mnemonic) -> bool {
     match mn {
         .F2xm1 | .Fcos | .Fsin | .Fsincos | .Fptan | .Fpatan | .Fprem | .Fprem1
-        | .Frndint | .Fscale | .Fxtract | .Fyl2x | .Fyl2xp1 | .Fbld | .Fbstp
+        | .Fscale | .Fxtract | .Fyl2x | .Fyl2xp1 | .Fbld | .Fbstp
         | .Fldenv | .Fnstenv | .Fstenv | .Frstor | .Fnsave | .Fsave => true
         _ => false
     }
@@ -539,6 +539,7 @@ priv fn try_lower_x87(
         .Fdivrp => .Some(lower_x87_binop(mut em, ins, X87_OP_DIVR, true, false, done_count))
         .Fidivr => .Some(lower_x87_binop(mut em, ins, X87_OP_DIVR, false, true, done_count))
         .Fsqrt => .Some(lower_x87_fsqrt(mut em, ins, done_count))
+        .Frndint => .Some(lower_x87_frndint(mut em, ins, done_count))
         .Fcom => .Some(lower_x87_cmp(mut em, ins, 0u8, false, done_count))
         .Fcomp => .Some(lower_x87_cmp(mut em, ins, 1u8, false, done_count))
         .Fcompp => .Some(lower_x87_cmp(mut em, ins, 2u8, false, done_count))
@@ -1284,6 +1285,55 @@ priv fn lower_x87_fsqrt(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u3
     emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_T2, R_T3, R_T4, ins.ip, done_count)
     em.a.fmov_gf(true, V_T0, R_T2)
     emit_x87_exec_f64_and_commit(mut em, 6u8, false, ins.ip, done_count)
+    .Continue
+}
+
+/// Inline `frndint` fast path (cf. `crates/x86-runtime/src/emu/jit/x87.rs:1475`,
+/// matching `x86_x87_sse/f80.blood:964` `SW.PE` and `SW.C1` exactly): converts exact
+/// finite `f64`-representable `ST(0)` (bailing on empty/subnormal/unnormal/Inf/NaN/
+/// non-zero low 11 significand bits/out-of-range or unmasked `CW.PM == 0`), dispatches
+/// `frintn`/`frintm`/`frintp`/`frintz` directly from `CW.RC` without touching `FPCR`,
+/// and sets `PE = (|r| != |v|)`, `C1 = (|r| > |v|)` (since sign is preserved).
+priv fn lower_x87_frndint(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> LowerStep {
+    if ins.op_count != 0u8 { return .Bailout(.UnsupportedOperand) }
+    emit_load_x87_ptr_or_bail(mut em, R_ADDR, ins.ip, done_count)
+    flush_and_clobber_nzcv(mut em, F_ALL)
+    emit_x87_slot(mut em, R_ADDR, 0u8, R_T2, R_T5)
+    emit_x87_check_valid(mut em, R_ADDR, R_T5, false, R_T3, ins.ip, done_count)
+    em.a.ldr(16u32, R_TMP, R_ADDR, O_X87_CW)
+    emit_bail_br(mut em, em.a.tbz(R_TMP, 5u32), ins.ip, done_count)
+    em.a.ldr(64u32, R_T0, R_T2, 0u32)
+    em.a.ldr(16u32, R_T1, R_T2, 8u32)
+    emit_f80_to_f64_exact_or_bail(mut em, R_T0, R_T1, R_TMP3, R_T3, R_T4, ins.ip, done_count)
+    em.a.fmov_gf(true, V_T0, R_TMP3)
+    em.a.ubfm(false, R_T3, R_TMP, 10u32, 11u32)
+    let done: Vec<u64> = []
+    for rm in 0u8..3u8 {
+        if rm != 0u8 {
+            em.a.addsub_ri(.W32, .Sub, .No, R_T4, R_T3, rm.to_u32(), .Lsl0)
+        }
+        let next = em.a.cbnz(false, if rm == 0u8 { R_T3 } else { R_T4 })
+        em.a.s_frint(true, rm, V_T1, V_T0)
+        done.push(em.a.b())
+        em.a.bind(next)
+    }
+    em.a.s_frint(true, 3u8, V_T1, V_T0)
+    for d in done { em.a.bind(d) }
+    em.a.fmov_fg(true, R_TMP2, V_T1)
+    em.a.lsl_i(true, R_T3, R_TMP3, 1u32)
+    em.a.lsl_i(true, R_T4, R_TMP2, 1u32)
+    em.a.addsub_rr(.W64, .Sub, .Yes, R_ZR, R_T4, R_T3, 0u32)
+    em.a.movz(false, R_T5, 0u32, 0u32)
+    em.a.movz(false, R_T3, X87_SW_PE, 0u32)
+    em.a.csel(false, R_T5, R_T3, R_T5, a64_encode.NE)
+    em.a.movz(false, R_T3, X87_SW_PE | X87_SW_C1, 0u32)
+    em.a.csel(false, R_T5, R_T3, R_T5, a64_encode.HI)
+    emit_f64_to_f80_or_bail(mut em, R_TMP2, R_T0, R_T1, R_T3, R_T4, R_TMP, ins.ip, done_count)
+    emit_x87_store_slot(mut em, R_T2, R_T0, R_T1)
+    em.a.ldr(16u32, R_T0, R_ADDR, O_X87_SW)
+    emit_logic_imm(mut em, false, 0u32, R_T0, R_T0, 0xFFFF_FFFFu64 ^ X87_SW_C1.to_u64(), R_T3)
+    em.a.logic_rr(false, 1u32, R_T0, R_T0, R_T5, 0u32, 0u32)
+    em.a.str(16u32, R_T0, R_ADDR, O_X87_SW)
     .Continue
 }
 

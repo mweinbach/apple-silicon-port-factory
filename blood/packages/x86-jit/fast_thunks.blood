@@ -44,7 +44,7 @@ pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 pub const FAST_THUNK_COUNT: u32 = 30u32
 
 /// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
-/// (past `PinnedStubBank`'s 241 words = `964` B).
+/// (past `PinnedStubBank`, bounded to `<= 256` words = `1024` B).
 pub const STATIC_FAST_THUNK_BANK_OFF: u32 = 1024u32
 
 /// Exclusive end byte offset inside bank 0 for the static PIC fast-thunk table
@@ -75,6 +75,17 @@ priv const CS_OFF_OWNER: u32 = 0x10u32
 priv const SRW_EXCL_BIT: u64 = 0x8000_0000_0000_0000u64
 priv const SRW_EXCL_OR_WAIT: u64 = 0xC000_0000_0000_0000u64
 priv const SRW_READER_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+
+// Exact unsigned 64-bit Granlund-Montgomery reciprocal for `n / 24_000` (24 MHz -> 1 kHz):
+// `m = ceil(2^78 / 24_000) = 0xAEC3_3E1F_6715_29A5 < 2^64`, `e = m * 24_000 - 2^78`,
+// `floor((u64::MAX - 23_999) / 24_000) * e + m * 23_999 < 2^78` (margin > 3.78e18),
+// so `umulh(n, m) >> 14 == n / 24_000` for every `n` in `0..=u64::MAX`.
+priv const APPLE_TICK_DIV_24K_MAGIC: u64 = 0xAEC3_3E1F_6715_29A5u64
+priv const APPLE_TICK_DIV_24K_SHIFT: u32 = 14u32
+
+// Bail every 64th `SwitchToThread`/`NtYieldExecution` call, matching Rust
+// `crates/x86-runtime/src/emu/jit/stubs.rs:966-975` and `translate.rs:2653-2660`.
+priv const SWITCH_YIELD_BAIL_MASK: u64 = 63u64
 
 /// Win32 leaf API kind eligible for a zero-spill inline pinned fast thunk.
 @repr(u8)
@@ -389,12 +400,12 @@ priv fn emit_fast_thunk_impl(
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
             bails.push(a.bcond(a64_encode.NE))
             ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
-            a.movz(true, 2u32, 24_000u32, 0u32)
+            a.mov_imm(true, 2u32, APPLE_TICK_DIV_24K_MAGIC)
+            a.umulh(1u32, 1u32, 2u32)
             if kind == .GetTickCount {
-                a.udiv(true, 1u32, 1u32, 2u32)
-                a.mov_rr(false, FT_RAX, 1u32)
+                a.ubfx(FT_RAX, 1u32, APPLE_TICK_DIV_24K_SHIFT, 32u32)
             } else {
-                a.udiv(true, FT_RAX, 1u32, 2u32)
+                a.lsr_i(true, FT_RAX, 1u32, APPLE_TICK_DIV_24K_SHIFT)
             }
             ft_emit_return(mut a, ret_ras)
         }
@@ -571,7 +582,7 @@ priv fn emit_fast_thunk_impl(
             a.ldr(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
             a.addsub_ri(.W32, .Add, .No, 1u32, 1u32, 1u32, .Lsl0)
             a.str(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
-            stub_and_imm64(mut a, 2u32, 1u32, 63u64)
+            stub_and_imm64(mut a, 2u32, 1u32, SWITCH_YIELD_BAIL_MASK)
             bails.push(a.cbz(false, 2u32))
             a.dmb_ish()
             a.yield_hint()
@@ -666,6 +677,12 @@ pub fn emit_fast_thunk_into(
 /// chain slot that skips setting `x0`. Returns an empty `Vec` if `bank` is
 /// invalid or the emitted table overflows `STATIC_FAST_THUNK_BANK_OFF..EXT_STUB_BANK_OFF`.
 pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
+    emit_static_fast_thunk_table_words_with_feats(bank, 0u32)
+}
+
+/// Like `emit_static_fast_thunk_table_words`, forwarding `cpu_feats` (e.g.
+/// `port_guest_mem.CPU_FEAT_ECV` so `QPC`/`GetTickCount*` emit `dsb ishld; mrs cntvctss_el0`).
+pub fn emit_static_fast_thunk_table_words_with_feats(bank: PinnedStubBank, cpu_feats: u32) -> Vec<u32> {
     if !bank.is_valid()
         || (bank.base & 3u64) != 0u64
         || bank.byte_len() > STATIC_FAST_THUNK_BANK_OFF.to_u64()
@@ -692,7 +709,7 @@ pub fn emit_static_fast_thunk_table_words(bank: PinnedStubBank) -> Vec<u32> {
             return []
         }
         offs[i.to_u64()] = off_bytes.to_u32()
-        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, 0u32, true, mut shared_bails)
+        let emitted = emit_fast_thunk_impl(mut a, 0u64, kind, bank, cpu_feats, true, mut shared_bails)
         if emitted == 0u32 || a.overflow() {
             return []
         }

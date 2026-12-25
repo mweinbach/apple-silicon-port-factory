@@ -294,7 +294,7 @@ priv fn insn_region_candidate_ok(ins: x86_ir.DecodedInsn) -> bool {
     match ins.mnemonic {
         .Invalid | .Int3 | .Ud2 | .Hlt | .Syscall | .Cpuid | .Rdtsc | .Rdtscp
         | .Div | .Idiv | .Ldmxcsr | .Stmxcsr | .Cmpxchg8b | .Cmpxchg16b
-        | .Xend | .Enter | .Xlatb | .Rcl | .Rcr
+        | .Xend | .Xgetbv | .Enter | .Xlatb | .Rcl | .Rcr
         | .Maskmovdqu | .Vmaskmovdqu | .Vmaskmovps | .Vmaskmovpd | .Vpmaskmovd | .Vpmaskmovq
         | .Vgatherdps | .Vgatherdpd | .Vgatherqps | .Vgatherqpd
         | .Vpgatherdd | .Vpgatherdq | .Vpgatherqd | .Vpgatherqq
@@ -4025,10 +4025,14 @@ priv fn rd_le_u64_slice(bytes: [u8], off: u64, nbytes: u64) -> u64 {
 }
 
 /// Additive block compiler that folds RIP-relative `mov r32/r64, [rip+disp]` loads
-/// strictly inside `[opts.ro_base, opts.ro_end)` using immutable ARM64 `ldr_lit`
-/// tail-pool entries (64-bit) or `mov_imm` (32-bit / small 64-bit) backed by `ro_bytes`.
-/// Delegates directly to `compile_block_outcome_with_live_out` when `ro_bytes` is empty
-/// or does not cover `[opts.ro_base, opts.ro_end)`.
+/// strictly inside `[opts.ro_base, opts.ro_end)` using immutable PC-relative ARM64
+/// `ldr_lit` tail-pool entries (64-bit) or `mov_imm` (32-bit / small 64-bit) backed
+/// by `ro_bytes` (exact `opts.ro_end - opts.ro_base` post-relocation bytes; `[ro_base,
+/// ro_end)` must be in the same address space as `insns[i].ip`, e.g. `base_va + rva`,
+/// and must exclude writable/IAT/unrelocated slots). Note: `ldr_lit` offsets are
+/// host-PIC across shifted code bases, while non-folded RIP-relative accesses remain
+/// bound to `base_va`. Delegates directly to `compile_block_outcome_with_live_out`
+/// when `ro_bytes` is empty or does not cover `[opts.ro_base, opts.ro_end)`.
 pub fn compile_block_outcome_with_ro(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
@@ -4098,7 +4102,10 @@ pub fn compile_block_outcome_with_ro(
             let bw = dst.bit_width().to_u32()
             let nb = (bw / 8u32).to_u64()
             let m = ins.op(1u8).mem
-            if (bw == 32u32 || bw == 64u32) && is_ro_rip_mem(opts, m, ins.addr_size_bits, ins.next_ip(), nb) {
+            if (bw == 32u32 || bw == 64u32)
+                && validate_mem(ins, m, false).is_none()
+                && is_ro_rip_mem(opts, m, ins.addr_size_bits, ins.next_ip(), nb)
+            {
                 let va = if m.base == .EIP || ins.addr_size_bits == 32u8 {
                     std.u64.wrapping_add(ins.next_ip(), m.disp.cast_unsigned()) & 0xFFFF_FFFFu64
                 } else {
@@ -4112,7 +4119,7 @@ pub fn compile_block_outcome_with_ro(
                     em.a.mov_imm(bw == 64u32, target_r, val)
                 }
                 if opts.pin_regs {
-                    emit_store_last_bits_if_tracked(mut em, dst.index(), 64u16, false)
+                    emit_store_last_bits_if_tracked(mut em, dst.index(), bw.to_u16(), false)
                 } else {
                     emit_store_gpr(mut em, dst, target_r)
                 }
@@ -4128,6 +4135,7 @@ pub fn compile_block_outcome_with_ro(
             i += 1u64
             continue
         }
+        em.cur_live_in = live[i]
         em.cur_live_out = live[i + 1u64]
         match lower_one_insn(mut em, ins, count, expected_rip) {
             .Continue => {
