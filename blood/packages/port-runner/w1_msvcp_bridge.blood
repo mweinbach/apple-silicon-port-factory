@@ -781,12 +781,39 @@ priv fn try_dispatch_w1_legacy_thunk_unlocked(
     h: RunnerHandle,
     va: u64,
     rcx: u64,
+    rdx: u64,
+    r8: u64,
 ) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let dbase = win32_msvcp_legacy.DISPATCH_BASE
+    if va == dbase + 144u64 * BAND_STRIDE {
+        let rc = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.schedule_chore(rcx)
+        }
+        return .Some(.Continue { rax: rc.cast_unsigned().to_u64() })
+    }
+    if va == dbase + 145u64 * BAND_STRIDE {
+        let rc = provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.reschedule_chore(rcx)
+        }
+        return .Some(.Continue { rax: rc.cast_unsigned().to_u64() })
+    }
+    if va == dbase + 146u64 * BAND_STRIDE {
+        provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.release_chore(rcx)
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
     let base = win32_msvcp_legacy.THUNK_BASE
     if va < base || va >= win32_msvcp_legacy.THUNK_END || ((va - base) % BAND_STRIDE) != 0u64 {
         return .None
     }
     let tid = ((va - base) / BAND_STRIDE).to_u32()
+    if tid == win32_msvcp_legacy.THUNK_CHORE_WORK_CB {
+        provide { RunnerMsvcpLegacyHost(share_runner_handle(h)) } {
+            win32_msvcp_legacy.chore_work_callback(rcx, rdx, r8)
+        }
+        return .Some(.Continue { rax: 0u64 })
+    }
     if w1_legacy_thunk_atexit_ver(tid) is .Some(ver) {
         while true {
             let st = match take_w1_legacy_state(h) {
@@ -911,7 +938,7 @@ priv fn dispatch_w1_msvcp_legacy(
     x0: u64, x1: u64, x2: u64, x3: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    if try_dispatch_w1_legacy_thunk_unlocked(h, va, rcx) is .Some(act) {
+    if try_dispatch_w1_legacy_thunk_unlocked(h, va, rcx, rdx, r8) is .Some(act) {
         return act
     }
     let st = match take_w1_legacy_state(h) {

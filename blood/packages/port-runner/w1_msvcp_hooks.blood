@@ -10,6 +10,23 @@ namespace port_runner
 
 priv const W1_ERR_CALL_NOT_IMPL: u32 = 120u32
 
+priv fn w1_fs_io_err(e: std.sys.IoError) -> u32 {
+    match e.kind {
+        .NotFound => win32_abi_core.ERROR_FILE_NOT_FOUND
+        .Denied => win32_abi_core.ERROR_ACCESS_DENIED
+        .Exists => win32_abi_core.ERROR_ALREADY_EXISTS
+        .NotDir => win32_abi_core.ERROR_PATH_NOT_FOUND
+        .IsDir => win32_abi_core.ERROR_ACCESS_DENIED
+        .Invalid => win32_abi_core.ERROR_INVALID_PARAMETER
+        .NotEmpty => 145u32
+        .TimedOut => win32_abi_core.ERROR_TIMEOUT
+        .BrokenPipe => win32_abi_core.ERROR_BROKEN_PIPE
+        .UnexpectedEof => win32_abi_core.ERROR_HANDLE_EOF
+        .WouldBlock => win32_abi_core.ERROR_IO_PENDING
+        .Other { .. } => 31u32
+    }
+}
+
 priv fn w1_call_guest8_opt(
     h: RunnerHandle,
     fn_va: u64,
@@ -463,7 +480,7 @@ priv layer RunnerMsvcpLegacyHost(
     fn get_errno() -> i32 { w1_crt_get_errno(h) }
     fn set_errno(err: i32) { set_runner_errno(h, err) }
     fn raise_fp_except(_flags: u32) {}
-    fn invalid_parameter() {}
+    fn invalid_parameter() { invoke_runner_invalid_param_noinfo(h) }
     fn decimal_point() -> u8 { '.' }
     fn spawn_thread(entry_va: u64, arg: u64) -> Option<(u64, u32)> {
         if entry_va == 0u64 { return .None }
@@ -517,9 +534,41 @@ priv layer RunnerMsvcpLegacyHost(
         let _ = win32_kernel32.initialize_critical_section_ex(cs_va, spin_count, flags)
         true
     }
-    fn create_tp_work(_cb_va: u64, _ctx_va: u64) -> u64 { 0u64 }
-    fn submit_tp_work(_work: u64) -> bool { false }
-    fn close_tp_work(_work: u64) {}
+    fn create_tp_work(cb_va: u64, ctx_va: u64) -> u64 {
+        if cb_va == 0u64 { return 0u64 }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return 0u64 }
+        let work = win32_kernel32.create_threadpool_work(mut k32, cb_va, ctx_va, 0u64)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        work
+    }
+    fn submit_tp_work(work: u64) -> bool {
+        if work == 0u64 { return false }
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return false }
+        let item = win32_kernel32.peek_work_item_for_async(k32, work)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        let .Some((cb, ctx, group)) = item else { return false }
+        with_meta(h) { mut m =>
+            inc_inflight(mut m.tp_work_inflight, work)
+            inc_inflight(mut m.tp_group_inflight, group)
+        }
+        if !runner_try_send_spawn(h, .TpWork { cb, ctx, pwk: work, group }) {
+            with_meta(h) { mut m =>
+                dec_inflight(mut m.tp_work_inflight, work)
+                dec_inflight(mut m.tp_group_inflight, group)
+            }
+            return false
+        }
+        true
+    }
+    fn close_tp_work(work: u64) {
+        if work == 0u64 { return }
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            provide { RunnerGuestCallbackRunner(h) } {
+                win32_kernel32.close_threadpool_work(mut k32, work)
+            }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        }
+    }
     fn lockit_lock(_kind: i32) {}
     fn lockit_unlock(_kind: i32) {}
     fn local_iana_zone() -> Option<str> { .Some("UTC") }
@@ -534,8 +583,28 @@ priv layer RunnerMsvcpLegacyHost(
     fn compare_string_w(_l: u32, _f: u32, _s1: u64, _n1: i32, _s2: u64, _n2: i32) -> i32 { 0i32 }
     fn lcmap_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
     fn lcid_to_locale_name(_lcid: u32) -> Option<Vec<u16>> { .None }
-    fn create_locale_vc10(_page: u32) -> u64 { 0u64 }
-    fn free_locale_vc10(_locale_va: u64) {}
+    fn create_locale_vc10(page: u32) -> u64 {
+        let spec = if page == 0u32 { "C" } else { ".$page" }
+        let n = spec.len()
+        let buf = win32_crt.CrtAllocator.alloc(n + 1u64, true)
+        if buf == 0u64 { return 0u64 }
+        defer { let _ = win32_crt.CrtAllocator.free(buf) }
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u8(buf + i, spec.byte(i))
+        }
+        port_guest_mem.GuestMemSys.wr_u8(buf + n, 0u8)
+        let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else { return 0u64 }
+        let loc = win32_crt.crt_create_locale(mut crt, win32_crt.CRT_LC_ALL, buf)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        loc
+    }
+    fn free_locale_vc10(locale_va: u64) {
+        if locale_va == 0u64 { return }
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+            win32_crt.crt_free_locale(mut crt, locale_va)
+            put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        }
+    }
     fn xtime_get_ticks() -> i64 { std.i64.div_floor(w1_now_unix_ns(), 100i64) }
     fn flush_standard(_version: u32, _wide: bool) {
         let _ = win32_crt.CrtStdio.flush(win32_crt.STREAM_STDOUT)
@@ -597,7 +666,37 @@ priv layer RunnerMsvcpFsHost(
     }
 
     fn get_hard_link_count(_path: [u16]) -> win32_msvcp_legacy.FsResult<u64> { .Err(W1_ERR_CALL_NOT_IMPL) }
-    fn get_file_identity(_path: [u16], _backup_semantics: bool) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsFileId> { .Err(W1_ERR_CALL_NOT_IMPL) }
+    fn get_file_identity(path: [u16], backup_semantics: bool) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsFileId> {
+        let raw = std.bytes.Bytes.with_capacity(path.len() * 2u64)
+        for i in 0u64..path.len() {
+            if path[i] == 0u16 { return .Err(87u32) }
+            raw.push_u16_le(path[i])
+        }
+        let .Ok(win_path) = try win32_rt_base.utf16le_to_utf8(raw.view_of()) else { return .Err(87u32) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+        let res_host = try nt.vfs.resolve_case_insensitive(win_path)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let host_path = match move res_host {
+            .Ok(hp) => move hp
+            .Err(e) => return .Err(e.win32_code())
+        }
+        let target_path = match (try std.sys.Fs.resolve(host_path)) {
+            .Ok(rp) => move rp
+            .Err(e) => return .Err(w1_fs_io_err(e))
+        }
+        let st = match (try std.sys.Fs.stat(target_path)) {
+            .Ok(s) => s
+            .Err(e) => return .Err(w1_fs_io_err(e))
+        }
+        if !backup_semantics && st.kind == .Dir {
+            return .Err(5u32)
+        }
+        .Ok(win32_msvcp_legacy.FsFileId {
+            volume_serial: (st.dev & 0xFFFF_FFFFu64).to_u32()
+            index_high: (st.inode >> 32u32).to_u32()
+            index_low: (st.inode & 0xFFFF_FFFFu64).to_u32()
+        })
+    }
 
     fn get_last_write_time_ft(path: [u16]) -> win32_msvcp_legacy.FsResult<u64> {
         with_crt_files(h) { mut tbl =>

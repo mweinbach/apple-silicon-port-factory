@@ -65,29 +65,30 @@ pub fn device_make_resident(
             }
         }
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = S_OK
-    for i in 0u64..res_ids.len() {
-        if (try d3d12_extras.make_resident_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = S_OK
+        for i in 0u64..res_ids.len() {
+            if (try d3d12_extras.make_resident_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    for i in 0u64..heap_ids.len() {
-        if (try d3d12_extras.make_resident_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+        for i in 0u64..heap_ids.len() {
+            if (try d3d12_extras.make_resident_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    for i in 0u64..dh_ids.len() {
-        if (try d3d12_extras.make_resident_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+        for i in 0u64..dh_ids.len() {
+            if (try d3d12_extras.make_resident_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    if hr == S_OK {
-        if (try be.dev.commit_residency()) is .Err(e) {
-            hr = e.to_hresult()
+        if hr == S_OK {
+            if (try be.dev.commit_residency()) is .Err(e) {
+                hr = e.to_hresult()
+            }
         }
-    }
-    put_backend(mut st, move be)
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -122,29 +123,30 @@ pub fn device_evict(
             }
         }
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = S_OK
-    for i in 0u64..res_ids.len() {
-        if (try d3d12_extras.evict_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = S_OK
+        for i in 0u64..res_ids.len() {
+            if (try d3d12_extras.evict_resource(be.dev, res_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    for i in 0u64..heap_ids.len() {
-        if (try d3d12_extras.evict_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+        for i in 0u64..heap_ids.len() {
+            if (try d3d12_extras.evict_heap(be.dev, heap_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    for i in 0u64..dh_ids.len() {
-        if (try d3d12_extras.evict_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
-            hr = e.to_hresult()
+        for i in 0u64..dh_ids.len() {
+            if (try d3d12_extras.evict_desc_heap(be.dev, dh_ids[i])) is .Err(e) && hr == S_OK {
+                hr = e.to_hresult()
+            }
         }
-    }
-    if hr == S_OK {
-        if (try be.dev.commit_residency()) is .Err(e) {
-            hr = e.to_hresult()
+        if hr == S_OK {
+            if (try be.dev.commit_residency()) is .Err(e) {
+                hr = e.to_hresult()
+            }
         }
-    }
-    put_backend(mut st, move be)
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -219,12 +221,13 @@ pub fn device_enqueue_make_resident(
         return hr
     }
     if fence_opt is .Some(fid) {
-        let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-        let shr = match (try be.dev.fence_signal_cpu(fid, fence_value)) {
-            .Ok(_) => S_OK
-            .Err(e) => e.to_hresult()
-        }
-        put_backend(mut st, move be)
+        let .Some(shr) = with_backend_mut(mut st.backend, { mut be =>
+            let shr = match (try be.dev.fence_signal_cpu(fid, fence_value)) {
+                .Ok(_) => S_OK
+                .Err(e) => e.to_hresult()
+            }
+            shr
+        }) else { return DXGI_ERROR_DEVICE_REMOVED }
         return shr
     }
     S_OK
@@ -236,7 +239,7 @@ pub fn D3d12ComState.is_resource_resident(
     res_va: u64,
 ) -> bool needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(rid) = st.resource_id(res_va) else { return false }
-    match st.backend {
+    match st.backend.get_view(0) {
         .Some(be) => (try d3d12_extras.is_resource_resident(be.dev, rid)).ok() ?? false
         .None => false
     }
@@ -252,16 +255,13 @@ priv fn finish_mesh_pso_id(
     dh: ComHandle,
     riid_va: u64,
     pp_va: u64,
-    move be: D3d12Backend,
     mid: d3d12_pipeline.MeshPsoId,
     rs_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va == 0 {
-        let _ = be.psos.release_mesh_pso(mid)
-        put_backend(mut st, move be)
+        let _ = with_backend_mut(mut st.backend, { mut be => be.psos.release_mesh_pso(mid) })
         return S_FALSE
     }
-    put_backend(mut st, move be)
     let root_signature_va = retain_pso_root_sig(mut st, rs_va)
     com_finish_create(mut st, this_va, dh, .MeshPso(MeshPsoData { id: mid, root_signature_va }), riid_va, pp_va)
 }
@@ -320,16 +320,14 @@ priv fn read_guest_exports(
 }
 
 priv fn lookup_root_sig_desc_from_state(
-    mut st: D3d12ComState,
+    st: D3d12ComState,
     rs_va: u64,
 ) -> Result<dxbc_core.RootSignatureDesc, u32> needs { port_guest_mem.GuestMemSys } {
     if !st.is_live_kind(rs_va, .RootSig) {
         return .Err(E_INVALIDARG)
     }
-    let .Some(be) = take_backend(mut st) else { return .Err(DXGI_ERROR_DEVICE_REMOVED) }
-    let res = lookup_root_sig_desc_opt(st, be.psos, rs_va)
-    put_backend(mut st, move be)
-    match move res {
+    let .Some(be) = st.backend.get_view(0) else { return .Err(DXGI_ERROR_DEVICE_REMOVED) }
+    match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
         .Ok(.Some(d)) => .Ok(move d)
         .Ok(.None) => .Err(E_INVALIDARG)
         .Err(hr) => .Err(hr)
@@ -374,7 +372,7 @@ priv fn parse_state_object_desc(
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
                 let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
                 if rs_va != 0 {
-                    let rs_desc = match lookup_root_sig_desc_from_state(mut st, rs_va) {
+                    let rs_desc = match lookup_root_sig_desc_from_state(st, rs_va) {
                         .Ok(d) => move d
                         .Err(hr) => return .Err(hr)
                     }
@@ -387,7 +385,7 @@ priv fn parse_state_object_desc(
                 if !guest_range_ok(pdesc, 8) { return .Err(E_INVALIDARG) }
                 let rs_va = port_guest_mem.GuestMemSys.rd_u64(pdesc)
                 if rs_va != 0 {
-                    let rs_desc = match lookup_root_sig_desc_from_state(mut st, rs_va) {
+                    let rs_desc = match lookup_root_sig_desc_from_state(st, rs_va) {
                         .Ok(d) => move d
                         .Err(hr) => return .Err(hr)
                     }
@@ -559,9 +557,8 @@ fn destroy_state_object_with_state(
     move so: d3d12_extras.StateObject,
 ) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let tmp = move so
-    if take_backend(mut st) is .Some(be) {
+    if st.backend.get_view(0) is .Some(be) {
         tmp.destroy_with_device(be.dev)
-        put_backend(mut st, move be)
     } else {
         tmp.destroy()
     }
@@ -628,9 +625,10 @@ pub fn device_create_state_object(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let so_res = try d3d12_extras.create_state_object_live(be.dev, desc)
-    put_backend(mut st, move be)
+    let .Some(so_res) = with_backend_mut(mut st.backend, { mut be =>
+        let so_res = try d3d12_extras.create_state_object_live(be.dev, desc)
+        so_res
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     let so = match move so_res {
         .Ok(s) => move s
         .Err(e) => {
@@ -682,26 +680,27 @@ pub fn device_add_to_state_object(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let .Some(bentry) = com_take_entry(mut st, bh) else {
-        put_backend(mut st, move be)
-        return E_INVALIDARG
-    }
-    let built: Result<d3d12_extras.StateObject, u32> = match bentry.payload {
-        .StateObject(sd) => match (try d3d12_extras.add_to_state_object_live(be.dev, sd.so, additions)) {
-            .Ok(s) => .Ok(move s)
-            .Err(e) => {
-                st.last_error_msg = e.message()
-                .Err(e.to_hresult())
+    if st.backend.is_empty() { return DXGI_ERROR_DEVICE_REMOVED }
+    let .Some(bentry) = com_take_entry(mut st, bh) else { return E_INVALIDARG }
+    let .Some(built): Option<Result<d3d12_extras.StateObject, (u32, str)>> = with_backend_mut(mut st.backend, { mut be =>
+        match bentry.payload {
+            .StateObject(sd) => match (try d3d12_extras.add_to_state_object_live(be.dev, sd.so, additions)) {
+                .Ok(s) => Result.Ok(move s)
+                .Err(e) => Result.Err((e.to_hresult(), e.message()))
             }
+            _ => Result.Err((E_INVALIDARG, ""))
         }
-        _ => .Err(E_INVALIDARG)
+    }) else {
+        com_put_entry(mut st, bh, move bentry)
+        return DXGI_ERROR_DEVICE_REMOVED
     }
     com_put_entry(mut st, bh, move bentry)
-    put_backend(mut st, move be)
     let so = match move built {
         .Ok(s) => move s
-        .Err(hr) => return hr
+        .Err((hr, msg)) => {
+            if !msg.is_empty() { st.last_error_msg = move msg }
+            return hr
+        }
     }
     let (obj_type, num_subobjects, num_hit_groups, num_exports) = if st.trace_enabled {
         (
@@ -914,7 +913,7 @@ pub fn device_get_raytracing_as_prebuild_info(
         return
     }
     let .Some(inputs) = read_rt_build_inputs(desc_va) else { return }
-    let res = match st.backend {
+    let res = match st.backend.get_view(0) {
         .Some(be) => try d3d12_extras.get_as_prebuild_info(be.dev, inputs)
         .None => return
     }
@@ -968,11 +967,12 @@ priv fn cmdlist_build_rt_as(
         })
     }
     let desc = d3d12_extras.RaytracingBuildDesc { dest_va, inputs: move inputs, source_va, scratch_va }
-    let .Some(be) = take_backend(mut st) else { return 0 }
     let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
-    let res = try d3d12_extras.build_as(mut be.cmd, be.dev, cl.id, mut reg, desc, post.view_of())
+    let res_opt = with_backend_mut(mut st.backend, { mut be =>
+        try d3d12_extras.build_as(mut be.cmd, be.dev, cl.id, mut reg, desc, post.view_of())
+    })
     st.rt_accels = move reg
-    put_backend(mut st, move be)
+    let .Some(res) = res_opt else { return 0 }
     if st.trace_enabled {
         trace_emit_build_rt_as(mut st, this_va, desc_va, np, post_va)
     }
@@ -1010,9 +1010,12 @@ priv fn cmdlist_emit_rt_as_postbuild_info(
         dest_va: port_guest_mem.GuestMemSys.rd_u64(desc_va)
         info_type: port_guest_mem.GuestMemSys.rd_u32(desc_va + 8)
     }
-    let .Some(be) = take_backend(mut st) else { return 0 }
-    let res = try d3d12_extras.emit_as_postbuild_info(mut be.cmd, be.dev, cl.id, st.rt_accels, desc, srcs.view_of())
-    put_backend(mut st, move be)
+    let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
+    let res_opt = with_backend_mut(mut st.backend, { mut be =>
+        try d3d12_extras.emit_as_postbuild_info(mut be.cmd, be.dev, cl.id, reg, desc, srcs.view_of())
+    })
+    st.rt_accels = move reg
+    let .Some(res) = res_opt else { return 0 }
     if st.trace_enabled {
         trace_emit_rt_postbuild_info(mut st, this_va, desc.dest_va, desc.info_type, srcs_va, ns)
     }
@@ -1028,11 +1031,12 @@ priv fn cmdlist_copy_rt_as(
     mode: u32,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
-    let .Some(be) = take_backend(mut st) else { return 0 }
     let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
-    let res = try d3d12_extras.copy_as(mut be.cmd, be.dev, cl.id, mut reg, dest_va, source_va, mode)
+    let res_opt = with_backend_mut(mut st.backend, { mut be =>
+        try d3d12_extras.copy_as(mut be.cmd, be.dev, cl.id, mut reg, dest_va, source_va, mode)
+    })
     st.rt_accels = move reg
-    put_backend(mut st, move be)
+    let .Some(res) = res_opt else { return 0 }
     if st.trace_enabled {
         trace_emit_call(mut st, .CopyRaytracingAccelerationStructure {
             list: this_va, dest: dest_va, source: source_va, mode,
@@ -1069,9 +1073,10 @@ priv fn cmdlist_set_pipeline_state1(
             }
         }
     }
-    let .Some(be) = take_backend(mut st) else { return 0 }
-    let res = try be.cmd.set_pipeline_state1(cl.id, so_id)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.set_pipeline_state1(cl.id, so_id)
+        res
+    }) else { return 0 }
     if st.trace_enabled {
         trace_emit_call(mut st, .SetPipelineState1 { list: this_va, state_object: so_va })
     }
@@ -1154,31 +1159,34 @@ priv fn cmdlist_dispatch_rays(
     if (try desc.validate()) is .Err(e) {
         return finish_void_extras(mut st, h, .Err(e))
     }
-    let .Some(be) = take_backend(mut st) else { return 0 }
-    let so_id = (try be.cmd.active_state_object_id(cl.id)).ok() ?? 0u64
+    let .Some(so_id) = with_backend_mut(mut st.backend, { mut be =>
+        (try be.cmd.active_state_object_id(cl.id)).ok() ?? 0u64
+    }) else { return 0 }
     if so_id == 0u64 {
-        put_backend(mut st, move be)
         latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
         return 0
     }
     let .Some(sh) = find_state_object_handle_by_id(st, so_id) else {
-        put_backend(mut st, move be)
         latch_cmdlist_error(mut st, h, DXGI_ERROR_INVALID_CALL)
         return 0
     }
-    let .Some(sentry) = com_take_entry(mut st, sh) else {
-        put_backend(mut st, move be)
+    let .Some(sentry) = com_take_entry(mut st, sh) else { return 0 }
+    let reg = std.mem.replace(mut st.rt_accels, d3d12_extras.RtAccelRegistry.new())
+    let res_opt: Option<Result<(), d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
+        let tlas_va = resolve_tlas_va_for_dispatch_rays(be, cl.id, reg)
+        match sentry.payload {
+            .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_with_registry(
+                mut be.cmd, be.dev, cl.id, sd.so, desc, reg, tlas_va,
+            )
+            _ => Result.Err(d3d12_extras.ExtrasError.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
+        }
+    })
+    st.rt_accels = move reg
+    let .Some(res) = res_opt else {
+        com_put_entry(mut st, sh, move sentry)
         return 0
     }
-    let tlas_va = resolve_tlas_va_for_dispatch_rays(be, cl.id, st.rt_accels)
-    let res: Result<(), d3d12_extras.ExtrasError> = match sentry.payload {
-        .StateObject(sd) => try d3d12_extras.dispatch_rays_state_object_with_registry(
-            mut be.cmd, be.dev, cl.id, sd.so, desc, st.rt_accels, tlas_va,
-        )
-        _ => .Err(.InvalidCall { message: "active pipeline state 1 is not a StateObject" })
-    }
     com_put_entry(mut st, sh, move sentry)
-    put_backend(mut st, move be)
     if st.trace_enabled {
         trace_emit_dispatch_rays(mut st, this_va, desc_va, desc.width, desc.height, desc.depth)
     }
@@ -1194,9 +1202,10 @@ priv fn cmdlist_dispatch_mesh(
     z: u32,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return 0 }
-    let .Some(be) = take_backend(mut st) else { return 0 }
-    let res = try be.cmd.dispatch_mesh_live(be.dev, be.psos, cl.id, x, y, z)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.dispatch_mesh_live(be.dev, be.psos, cl.id, x, y, z)
+        res
+    }) else { return 0 }
     if st.trace_enabled {
         trace_emit_call(mut st, .DispatchMesh { list: this_va, x, y, z })
     }

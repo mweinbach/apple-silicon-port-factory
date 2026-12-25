@@ -9,6 +9,7 @@ priv struct W1DataEntry {
     name: str
     va: u64
     size: u64
+    overwrite: bool = false
 }
 
 /// Immutable guest-slab `META_THUNK` `[lo, hi)` ranges for the 4 Wave W1
@@ -55,6 +56,8 @@ priv struct W1InitBundle {
     meta: W1MetaRanges
     legacy_ver_end: u64
     data_entries: Vec<W1DataEntry>
+    msvcp_data_overrides: Vec<(str, str, u64)>
+    msvcp_locale_slots: Vec<(u8, u64, u64, u64, u64)>
 }
 
 priv fn empty_w1_init_bundle() -> W1InitBundle {
@@ -72,6 +75,8 @@ priv fn empty_w1_init_bundle() -> W1InitBundle {
         meta: empty_w1_meta_ranges()
         legacy_ver_end: win32_msvcp_legacy.VERSIONED_BASE
         data_entries: []
+        msvcp_data_overrides: []
+        msvcp_locale_slots: []
     }
 }
 
@@ -87,6 +92,8 @@ priv fn destroy_w1_init_bundle(mut b: W1InitBundle) needs { port_guest_mem.Guest
     if std.mem.take(mut b.ucrt_sys) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.ucrt_io) is .Some(st) { st.destroy() }
     b.data_entries.clear()
+    b.msvcp_data_overrides.clear()
+    b.msvcp_locale_slots.clear()
 }
 
 /// Heap-boxed `LazyCell` slots for all 11 stateful Wave W1 packages.
@@ -102,6 +109,8 @@ priv struct W1States {
     facets: LazyCell<win32_msvcp_facets.MsvcpFacetsState>
     legacy: LazyCell<win32_msvcp_legacy.MsvcpLegacyState>
     tables: LazyCell<win32_msvcp_tables.MsvcpTablesState>
+    msvcp_data_overrides: Vec<(str, str, u64)>
+    msvcp_locale_slots: Vec<(u8, u64, u64, u64, u64)>
 }
 
 priv fn opt_to_lazy_slot<T: std.Portable + std.Storable>(move opt: Option<T>) -> LazySlot<T> {
@@ -116,6 +125,7 @@ priv fn new_w1_states(move b: W1InitBundle) -> W1States {
         ucrt_io, ucrt_sys, crtdll, msvcrt_ext, concrt,
         streams, locale, facets, legacy, tables,
         meta: _, legacy_ver_end: _, data_entries: _,
+        msvcp_data_overrides, msvcp_locale_slots,
     } = b
     W1States {
         unicows: new_lazy_cell(.Uninit)
@@ -129,6 +139,8 @@ priv fn new_w1_states(move b: W1InitBundle) -> W1States {
         facets: new_lazy_cell(opt_to_lazy_slot(move facets))
         legacy: new_lazy_cell(opt_to_lazy_slot(move legacy))
         tables: new_lazy_cell(opt_to_lazy_slot(move tables))
+        msvcp_data_overrides: move msvcp_data_overrides
+        msvcp_locale_slots: move msvcp_locale_slots
     }
 }
 
@@ -152,6 +164,7 @@ priv fn close_w1_states(move w: W1States) {
     let W1States {
         unicows, crtdll, ucrt_io, ucrt_sys, msvcrt_ext, concrt,
         streams, locale, facets, legacy, tables,
+        msvcp_data_overrides: _, msvcp_locale_slots: _,
     } = w
     close_lazy_cell(move tables)
     close_lazy_cell(move legacy)

@@ -82,9 +82,10 @@ pub fn queue_execute_command_lists(
         if st.trace_enabled {
             trace_emit_execute_command_lists(mut st, this_va, lists_va, n)
         }
-        let .Some(be) = take_backend(mut st) else { return }
-        let res = try be.cmd.execute_command_lists(mut be.dev, q.id, small[0u64..n])
-        put_backend(mut st, move be)
+        let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+            let res = try be.cmd.execute_command_lists(mut be.dev, q.id, small[0u64..n])
+            res
+        }) else { return }
         record_cmd_void(mut st, res)
         return
     }
@@ -109,9 +110,10 @@ pub fn queue_execute_command_lists(
     if st.trace_enabled {
         trace_emit_execute_command_lists(mut st, this_va, lists_va, n)
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.execute_command_lists(mut be.dev, q.id, ids.view_of())
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.execute_command_lists(mut be.dev, q.id, ids.view_of())
+        res
+    }) else { return }
     record_cmd_void(mut st, res)
 }
 
@@ -124,12 +126,13 @@ pub fn queue_signal(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.cmd.queue_signal(be.dev, q.id, f.id, value)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.cmd.queue_signal(be.dev, q.id, f.id, value)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     if hr == S_OK {
         st.fence_poll.reset(fence_va)
     }
@@ -148,12 +151,13 @@ pub fn queue_wait(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(q) = lookup_queue(st, this_va) else { return E_INVALIDARG }
     let .Some(f) = lookup_fence(st, fence_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.cmd.queue_wait(be.dev, q.id, f.id, value)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.cmd.queue_wait(be.dev, q.id, f.id, value)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     if st.trace_enabled && hr == S_OK {
         trace_emit_call(mut st, .QueueWait { queue: this_va, fence: fence_va, value })
     }
@@ -169,7 +173,7 @@ pub fn queue_get_timestamp_frequency(
     if lookup_queue(st, this_va).is_none() || out_va == 0 {
         return E_INVALIDARG
     }
-    let gpu_freq: u64 = match st.backend {
+    let gpu_freq: u64 = match st.backend.get_view(0) {
         .Some(be) => (try d3d12_extras.timestamp_frequency(be.dev)).ok() ?? 0u64
         .None => 0u64
     }
@@ -211,7 +215,7 @@ pub fn queue_get_clock_calibration_live(
     if lookup_queue(st, this_va).is_none() || gpu_va == 0 || cpu_va == 0 {
         return E_INVALIDARG
     }
-    let res = match st.backend {
+    let res = match st.backend.get_view(0) {
         .Some(be) => try d3d12_extras.device_sample_timestamps(be.dev)
         .None => return DXGI_ERROR_DEVICE_REMOVED
     }
@@ -273,12 +277,13 @@ pub fn allocator_reset(
     this_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     let .Some(aid) = resolve_allocator_id(st, this_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.cmd.reset_command_allocator(be.dev, aid)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -309,21 +314,23 @@ pub fn resource_map(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_data_va)
     let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let res = try be.dev.map_resource(r.id, subresource)
-    let track_size: u64 = if st.trace_enabled && subresource == 0u32 && res.is_ok() {
-        match (try be.dev.get_resource(r.id)) {
-            .Ok(rv) => if rv.desc().is_buffer() && rv.heap_properties().heap_type != d3d12_types.HEAP_TYPE_READBACK {
-                rv.desc().width
-            } else {
-                0u64
+    let trace_on = st.trace_enabled
+    let .Some((res, track_size)) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.map_resource(r.id, subresource)
+        let track_size: u64 = if trace_on && subresource == 0u32 && res.is_ok() {
+            match (try be.dev.get_resource(r.id)) {
+                .Ok(rv) => if rv.desc().is_buffer() && rv.heap_properties().heap_type != d3d12_types.HEAP_TYPE_READBACK {
+                    rv.desc().width
+                } else {
+                    0u64
+                }
+                .Err(_) => 0u64
             }
-            .Err(_) => 0u64
+        } else {
+            0u64
         }
-    } else {
-        0u64
-    }
-    put_backend(mut st, move be)
+        (res, track_size)
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     match res {
         .Ok(ptr) => {
             if track_size != 0u64 && ptr != 0u64 {
@@ -346,23 +353,25 @@ pub fn resource_unmap(
     written_range_va: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     let .Some(r) = lookup_resource(st, this_va) else { return }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.unmap_resource(r.id, subresource)
-    let (cpu_ptr, width, is_writable_buf, map_count_after): (u64, u64, bool, u32) =
-        if st.trace_enabled && subresource == 0u32 && res.is_ok() {
-            match (try be.dev.get_resource(r.id)) {
-                .Ok(rv) => (
-                    rv.cpu_ptr() ?? 0u64,
-                    rv.desc().width,
-                    rv.desc().is_buffer() && rv.heap_properties().heap_type != d3d12_types.HEAP_TYPE_READBACK,
-                    rv.map_count(subresource),
-                )
-                .Err(_) => (0u64, 0u64, false, 0u32)
+    let trace_on = st.trace_enabled
+    let .Some((res, cpu_ptr, width, is_writable_buf, map_count_after)) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.unmap_resource(r.id, subresource)
+        let (cpu_ptr, width, is_writable_buf, map_count_after): (u64, u64, bool, u32) =
+            if trace_on && subresource == 0u32 && res.is_ok() {
+                match (try be.dev.get_resource(r.id)) {
+                    .Ok(rv) => (
+                        rv.cpu_ptr() ?? 0u64,
+                        rv.desc().width,
+                        rv.desc().is_buffer() && rv.heap_properties().heap_type != d3d12_types.HEAP_TYPE_READBACK,
+                        rv.map_count(subresource),
+                    )
+                    .Err(_) => (0u64, 0u64, false, 0u32)
+                }
+            } else {
+                (0u64, 0u64, false, 0u32)
             }
-        } else {
-            (0u64, 0u64, false, 0u32)
-        }
-    put_backend(mut st, move be)
+        (res, cpu_ptr, width, is_writable_buf, map_count_after)
+    }) else { return }
     if st.trace_enabled && subresource == 0u32 && res.is_ok() {
         if is_writable_buf && cpu_ptr != 0u64 && width > 0u64 {
             if written_range_va != 0u64 && guest_range_ok(written_range_va, 16u64) {
@@ -390,7 +399,7 @@ pub fn resource_get_desc(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if ret_va != 0 {
         let d = if lookup_resource(st, this_va) is .Some(r) {
-            match st.backend {
+            match st.backend.get_view(0) {
                 .Some(be) => match (try be.dev.get_resource(r.id)) {
                     .Ok(rv) => rv.desc()
                     .Err(_) => d3d12_types.ResourceDesc.default()
@@ -424,7 +433,7 @@ pub fn resource_get_gpu_virtual_address(
     this_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let .Some(r) = lookup_resource(st, this_va) else { return 0 }
-    match st.backend {
+    match st.backend.get_view(0) {
         .Some(be) => match (try be.dev.get_resource(r.id)) {
             .Ok(rv) => rv.gpu_virtual_address()
             .Err(_) => 0
@@ -532,38 +541,23 @@ pub fn resource_write_to_subresource(
         let .Some(b) = read_box(box_va) else { return E_INVALIDARG }
         .Some(b)
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let desc = match (try be.dev.get_resource(r.id)) {
-        .Ok(rv) => rv.desc()
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let desc = match (try be.dev.get_resource(r.id)) {
+            .Ok(rv) => rv.desc()
+            .Err(e) => return e.to_hresult()
         }
-    }
-    let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, src_row_pitch.to_u64(), src_depth_pitch.to_u64()) {
-        .Ok(v) => v
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return hr
+        let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, src_row_pitch.to_u64(), src_depth_pitch.to_u64()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
         }
-    }
-    if byte_len == 0 {
-        put_backend(mut st, move be)
-        return S_OK
-    }
-    if src_va == 0 {
-        put_backend(mut st, move be)
-        return E_POINTER
-    }
-    let .Some(buf) = read_guest_bytes(src_va, byte_len) else {
-        put_backend(mut st, move be)
-        return E_INVALIDARG
-    }
-    let hr = match (try be.dev.write_subresource(r.id, subresource, box_opt, buf.view_of(), bpr, dp)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+        if byte_len == 0 { return S_OK }
+        if src_va == 0 { return E_POINTER }
+        let .Some(buf) = read_guest_bytes(src_va, byte_len) else { return E_INVALIDARG }
+        match (try be.dev.write_subresource(r.id, subresource, box_opt, buf.view_of(), bpr, dp)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -584,35 +578,23 @@ pub fn resource_read_from_subresource(
         let .Some(b) = read_box(box_va) else { return E_INVALIDARG }
         .Some(b)
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let desc = match (try be.dev.get_resource(r.id)) {
-        .Ok(rv) => rv.desc()
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let desc = match (try be.dev.get_resource(r.id)) {
+            .Ok(rv) => rv.desc()
+            .Err(e) => return e.to_hresult()
         }
-    }
-    let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, dst_row_pitch.to_u64(), dst_depth_pitch.to_u64()) {
-        .Ok(v) => v
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return hr
+        let (byte_len, bpr, dp) = match compute_subresource_byte_len(desc, subresource, box_opt, dst_row_pitch.to_u64(), dst_depth_pitch.to_u64()) {
+            .Ok(v) => v
+            .Err(hr) => return hr
         }
-    }
-    if byte_len == 0 {
-        put_backend(mut st, move be)
-        return S_OK
-    }
-    if dst_va == 0 {
-        put_backend(mut st, move be)
-        return E_POINTER
-    }
-    let buf = Vec.zeroed_u8(byte_len)
-    let hr = match (try be.dev.read_subresource(r.id, subresource, box_opt, mut buf.view_of_mut(), bpr, dp)) {
-        .Ok(_) => if write_guest_bytes(dst_va, buf.view_of()) { S_OK } else { E_INVALIDARG }
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+        if byte_len == 0 { return S_OK }
+        if dst_va == 0 { return E_POINTER }
+        let buf = Vec.zeroed_u8(byte_len)
+        match (try be.dev.read_subresource(r.id, subresource, box_opt, mut buf.view_of_mut(), bpr, dp)) {
+            .Ok(_) => if write_guest_bytes(dst_va, buf.view_of()) { S_OK } else { E_INVALIDARG }
+            .Err(e) => e.to_hresult()
+        }
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -624,7 +606,7 @@ pub fn resource_get_heap_properties(
     flags_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(r) = lookup_resource(st, this_va) else { return E_INVALIDARG }
-    let props = match st.backend {
+    let props = match st.backend.get_view(0) {
         .Some(be) => match (try be.dev.get_resource(r.id)) {
             .Ok(rv) => rv.heap_properties()
             .Err(e) => return e.to_hresult()
@@ -688,7 +670,7 @@ pub fn heap_get_desc(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if ret_va != 0 {
         let d = if resolve_heap_id(st, this_va) is .Some(hid) {
-            match st.backend {
+            match st.backend.get_view(0) {
                 .Some(be) => match (try be.dev.get_heap(hid)) {
                     .Ok(hv) => hv.desc()
                     .Err(_) => d3d12_types.HeapDesc.default()
@@ -742,7 +724,7 @@ pub fn desc_heap_get_cpu_start(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if ret_va != 0 {
         let ptr = if lookup_desc_heap(st, this_va) is .Some(dh) {
-            match st.backend {
+            match st.backend.get_view(0) {
                 .Some(be) => match (try be.dev.get_desc_heap(dh.id)) {
                     .Ok(hv) => hv.cpu_descriptor_handle_for_heap_start().ptr
                     .Err(_) => 0
@@ -765,7 +747,7 @@ pub fn desc_heap_get_gpu_start(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if ret_va != 0 {
         let ptr = if lookup_desc_heap(st, this_va) is .Some(dh) {
-            match st.backend {
+            match st.backend.get_view(0) {
                 .Some(be) => match (try be.dev.get_desc_heap(dh.id)) {
                     .Ok(hv) => hv.gpu_descriptor_handle_for_heap_start().ptr
                     .Err(_) => 0
@@ -967,7 +949,7 @@ priv fn read_fence_completed(
     st: D3d12ComState,
     fid: d3d12_resources.FenceId,
 ) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
-    match st.backend {
+    match st.backend.get_view(0) {
         .Some(be) => match (try be.dev.fence_completed_value(fid)) {
             .Ok(val) => val
             .Err(_) => std.u64.MAX
@@ -1070,12 +1052,13 @@ pub fn fence_set_event_on_completion(
     if event_handle != 0 {
         return E_NOTIMPL
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.dev.fence_wait_forever(f.id, value)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.dev.fence_wait_forever(f.id, value)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -1087,12 +1070,13 @@ pub fn fence_signal(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     st.fence_poll.reset(this_va)
     let .Some(f) = lookup_fence(st, this_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.dev.fence_signal_cpu(f.id, value)) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     if st.trace_enabled && hr == S_OK {
         trace_emit_call(mut st, .FenceSignal { fence: this_va, value })
     }

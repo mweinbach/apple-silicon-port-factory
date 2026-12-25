@@ -794,6 +794,22 @@ priv fn create_and_register_w1(
         let _ = win32_msvcp_streams.register_all_exports(mut reg, mut st)
         for d in st.data_exports() {
             push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+            if d.va != 0u64 {
+                b.msvcp_data_overrides.push((d.dll.clone(), d.name.clone(), d.va))
+            }
+        }
+        for d in st.standard_stream_exports() {
+            if d.va != 0u64 {
+                reg.register_export(d.dll.clone(), .Name(d.name.clone()), .DataPtr(d.va))
+                b.data_entries.push(W1DataEntry {
+                    dll: d.dll.clone()
+                    name: d.name.clone()
+                    va: d.va
+                    size: d.size
+                    overwrite: true
+                })
+                b.msvcp_data_overrides.push((d.dll.clone(), d.name.clone(), d.va))
+            }
         }
         b.streams = .Some(move st)
     } else {
@@ -803,6 +819,14 @@ priv fn create_and_register_w1(
         let _ = win32_msvcp_locale.register_exports(mut reg, st)
         for d in win32_msvcp_locale.locale_data_exports(st) {
             push_w1_data(mut b.data_entries, d.dll.clone(), d.name.clone(), d.va, d.size)
+            if d.va != 0u64 {
+                b.msvcp_data_overrides.push((d.dll.clone(), d.name.clone(), d.va))
+            }
+        }
+        let loc_vers: [u8; 7] = [60u8, 80u8, 90u8, 100u8, 110u8, 120u8, 140u8]
+        for v in loc_vers {
+            let (c, cl, gl, vt) = win32_msvcp_locale.MsvcpLocaleState.locale_runtime_slots(st, v)
+            b.msvcp_locale_slots.push((v, c, cl, gl, vt))
         }
         b.locale = .Some(move st)
     } else {
@@ -988,12 +1012,42 @@ priv fn append_w1_mapper_exports(
     }
     merge_dll_batch(mut lists, mut fn_batch, false)
 
-    // 8. All Wave W1 `DataPtr` exports (preserve existing core DataPtrs; guard 32-bit RVA span).
+    // 8. All Wave W1 `DataPtr` exports (preserve existing core DataPtrs; overwrite standard streams;
+    // guard 32-bit RVA span).
     let data_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    let std_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
     for d in data_entries {
         if d.va != 0u64 && data_va_fits_placement_arena(pa_range, d.va, d.size) {
-            stage_batch_export(mut data_batch, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
+            if d.overwrite {
+                stage_batch_export(mut std_batch, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
+            } else {
+                stage_batch_export(mut data_batch, d.dll, port_builtin_pe.ImageExport.data(d.name, d.va))
+            }
         }
     }
     merge_dll_batch(mut lists, mut data_batch, false)
+    merge_dll_batch(mut lists, mut std_batch, true)
+}
+
+priv fn apply_w1_msvcp_overrides(
+    mut msvcp: win32_msvcp.MsvcpState,
+    data_overrides: [(str, str, u64)],
+    locale_slots: [(u8, u64, u64, u64, u64)],
+) {
+    for row in data_overrides {
+        let _ = msvcp.set_meta_data_override(row.0, row.1, row.2)
+    }
+    for sl in locale_slots {
+        msvcp.set_locale_runtime_slots(sl.0, sl.1, sl.2, sl.3, sl.4)
+    }
+}
+
+priv fn init_w1_standard_streams(h: RunnerHandle) needs { RunnerHostServices, RunnerBaseLayers } {
+    let st_opt = std.sync.Shared.with(h.inner) { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.streams) }
+    if move st_opt is .Some(.Some(st)) {
+        provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
+            st.init_standard_streams()
+        }
+        put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.streams, sg_h) }
+    }
 }

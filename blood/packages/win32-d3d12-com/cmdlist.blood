@@ -152,15 +152,16 @@ priv fn cmdlist_begin_or_end_query(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return 0
     }
-    let .Some(be) = take_backend(mut st) else {
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = match op {
+            .End => try qh.end_live(mut be.cmd, be.dev, cl.id, qtype, index)
+            .Begin => try qh.begin_live(mut be.cmd, be.dev, cl.id, qtype, index)
+        }
+        res
+    }) else {
         put_query_heap(mut st, qh_h, move qh)
         return 0
     }
-    let res = match op {
-        .End => try qh.end_live(mut be.cmd, be.dev, cl.id, qtype, index)
-        .Begin => try qh.begin_live(mut be.cmd, be.dev, cl.id, qtype, index)
-    }
-    put_backend(mut st, move be)
     put_query_heap(mut st, qh_h, move qh)
     if st.trace_enabled {
         match op {
@@ -194,14 +195,15 @@ priv fn cmdlist_resolve_query_data(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return 0
     }
-    let .Some(be) = take_backend(mut st) else {
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try qh.resolve_live(
+            mut be.cmd, be.dev, cl.id, qtype, start_index, num_queries, dst_id, aligned_dst_offset,
+        )
+        res
+    }) else {
         put_query_heap(mut st, qh_h, move qh)
         return 0
     }
-    let res = try qh.resolve_live(
-        mut be.cmd, be.dev, cl.id, qtype, start_index, num_queries, dst_id, aligned_dst_offset,
-    )
-    put_backend(mut st, move be)
     put_query_heap(mut st, qh_h, move qh)
     if st.trace_enabled {
         trace_emit_call(mut st, .ResolveQueryData {
@@ -244,7 +246,7 @@ priv fn cmdlist_execute_indirect(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return 0
     }
-    let .Some(be) = take_backend(mut st) else {
+    if st.backend.is_empty() {
         com_put_entry(mut st, sig_h, move sig_entry)
         return 0
     }
@@ -252,17 +254,22 @@ priv fn cmdlist_execute_indirect(
         .Some(p) => move p
         .None => d3d12_extras.IndirectIcbPool.new()
     }
-    let res: Result<(), d3d12_extras.ExtrasError> = match sig_entry.payload {
-        .CommandSignature(sig) => match (try d3d12_extras.execute_indirect_cmd_with_icb(
-            mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
-        )) {
-            .Ok(_) => .Ok(())
-            .Err(e) => .Err(e)
+    let res_opt: Option<Result<(), d3d12_extras.ExtrasError>> = with_backend_mut(mut st.backend, { mut be =>
+        match sig_entry.payload {
+            .CommandSignature(sig) => match (try d3d12_extras.execute_indirect_cmd_with_icb(
+                mut pool, mut be.cmd, be.dev, be.psos, cl.id, sig, max_count, arg_id, arg_offset, cnt_opt,
+            )) {
+                .Ok(_) => Result.Ok(())
+                .Err(e) => Result.Err(e)
+            }
+            _ => Result.Err(d3d12_extras.ExtrasError.InvalidArg { message: "object is not an ID3D12CommandSignature" })
         }
-        _ => .Err(.InvalidArg { message: "object is not an ID3D12CommandSignature" })
-    }
+    })
     st.icb_pool = .Some(move pool)
-    put_backend(mut st, move be)
+    let .Some(res) = res_opt else {
+        com_put_entry(mut st, sig_h, move sig_entry)
+        return 0
+    }
     com_put_entry(mut st, sig_h, move sig_entry)
     if st.trace_enabled {
         trace_emit_call(mut st, .ExecuteIndirect {
@@ -299,9 +306,10 @@ pub fn cmdlist_close(
     if !cl.is_open {
         return DXGI_ERROR_INVALID_CALL
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let res = try be.cmd.close_command_list(be.dev, cl.id)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.close_command_list(be.dev, cl.id)
+        res
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     let next = cl
     next.is_open = false
     let hr: u32 = match move res {
@@ -332,9 +340,10 @@ pub fn cmdlist_reset(
     let .Some((h, cl)) = lookup_cmdlist(st, this_va) else { return E_INVALIDARG }
     let .Some(alloc_id) = resolve_allocator_id(st, alloc_va) else { return E_INVALIDARG }
     let .Some(pso_id) = resolve_pso_id(st, pso_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let res = try be.cmd.reset_command_list(be.dev, cl.id, alloc_id, pso_id)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.reset_command_list(be.dev, cl.id, alloc_id, pso_id)
+        res
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     match move res {
         .Ok(_) => {
             update_cmdlist_data(mut st, h, CmdListData {
@@ -365,9 +374,10 @@ pub fn cmdlist_clear_state(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.clear_state(be.dev, cl.id, pso_id)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.clear_state(be.dev, cl.id, pso_id)
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_call(mut st, .ClearState { list: this_va, pso: pso_va }) }
     let _ = finish_void_cmd(mut st, h, res)
 }
@@ -417,9 +427,10 @@ priv fn cmdlist_copy_buffer_region(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.copy_buffer_region(be.dev, cl.id, dst_id, dst_off, src_id, src_off, num_bytes)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.copy_buffer_region(be.dev, cl.id, dst_id, dst_off, src_id, src_off, num_bytes)
+        res
+    }) else { return }
     if st.trace_enabled {
         trace_emit_call(mut st, .CopyBufferRegion {
             list: this_va, dst: dst_va, dst_offset: dst_off, src: src_va, src_offset: src_off, size: num_bytes,
@@ -456,9 +467,10 @@ priv fn cmdlist_copy_texture_region(
         }
         .Some(b)
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.copy_texture_region(be.dev, cl.id, dst, dst_x, dst_y, dst_z, src, box_opt)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.copy_texture_region(be.dev, cl.id, dst, dst_x, dst_y, dst_z, src, box_opt)
+        res
+    }) else { return }
     if st.trace_enabled {
         trace_emit_copy_texture_region(mut st, this_va, dst_loc_va, dst_x, dst_y, dst_z, src_loc_va, src_box_va)
     }
@@ -480,9 +492,10 @@ priv fn cmdlist_copy_resource(
         latch_cmdlist_error(mut st, h, E_INVALIDARG)
         return
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.copy_resource(be.dev, cl.id, dst_id, src_id)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.copy_resource(be.dev, cl.id, dst_id, src_id)
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_call(mut st, .CopyResource { list: this_va, dst: dst_va, src: src_va }) }
     let _ = finish_void_cmd(mut st, h, res)
 }
@@ -548,9 +561,10 @@ priv fn cmdlist_resource_barrier(
             }
             small[i] = b
         }
-        let .Some(be) = take_backend(mut st) else { return }
-        let res = try be.cmd.resource_barrier(mut be.dev, cl.id, small[0u64..n])
-        put_backend(mut st, move be)
+        let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+            let res = try be.cmd.resource_barrier(mut be.dev, cl.id, small[0u64..n])
+            res
+        }) else { return }
         if st.trace_enabled { trace_emit_resource_barrier(mut st, this_va, barriers_va, n) }
         let _ = finish_void_cmd(mut st, h, res)
         return
@@ -567,9 +581,10 @@ priv fn cmdlist_resource_barrier(
         }
         out.push(b)
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.resource_barrier(mut be.dev, cl.id, out.view_of())
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.resource_barrier(mut be.dev, cl.id, out.view_of())
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_resource_barrier(mut st, this_va, barriers_va, n) }
     let _ = finish_void_cmd(mut st, h, res)
 }
@@ -599,9 +614,10 @@ priv fn cmdlist_set_descriptor_heaps(
         }
         ids[i] = dh.id
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.set_descriptor_heaps(be.dev, cl.id, ids[0u64..n])
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.set_descriptor_heaps(be.dev, cl.id, ids[0u64..n])
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_set_descriptor_heaps(mut st, this_va, heaps_va, n) }
     let _ = finish_void_cmd(mut st, h, res)
 }
@@ -633,13 +649,14 @@ priv fn cmdlist_set_root_32bit_constants(
             }
             small[i] = port_guest_mem.GuestMemSys.rd_u32(ea)
         }
-        let .Some(be) = take_backend(mut st) else { return }
-        let res = if is_compute {
-            try be.cmd.set_compute_root_32bit_constants(cl.id, param, small[0u64..n], dest_offset)
-        } else {
-            try be.cmd.set_graphics_root_32bit_constants(cl.id, param, small[0u64..n], dest_offset)
-        }
-        put_backend(mut st, move be)
+        let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+            let res = if is_compute {
+                try be.cmd.set_compute_root_32bit_constants(cl.id, param, small[0u64..n], dest_offset)
+            } else {
+                try be.cmd.set_graphics_root_32bit_constants(cl.id, param, small[0u64..n], dest_offset)
+            }
+            res
+        }) else { return }
         if st.trace_enabled { trace_emit_root_constants_raw(mut st, this_va, is_compute, param, dest_offset, src_va, n) }
         let _ = finish_void_cmd(mut st, h, res)
         return
@@ -652,13 +669,14 @@ priv fn cmdlist_set_root_32bit_constants(
         }
         vals.push(port_guest_mem.GuestMemSys.rd_u32(ea))
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = if is_compute {
-        try be.cmd.set_compute_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
-    } else {
-        try be.cmd.set_graphics_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
-    }
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = if is_compute {
+            try be.cmd.set_compute_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
+        } else {
+            try be.cmd.set_graphics_root_32bit_constants(cl.id, param, vals.view_of(), dest_offset)
+        }
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_root_constants_raw(mut st, this_va, is_compute, param, dest_offset, src_va, n) }
     let _ = finish_void_cmd(mut st, h, res)
 }
@@ -718,9 +736,10 @@ priv fn cmdlist_om_set_render_targets(
         }
         .Some(d3d12_resources.CpuDescriptorHandle { ptr })
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.cmd.om_set_render_targets(be.dev, cl.id, rtvs[0u64..n], dsv_opt)
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.cmd.om_set_render_targets(be.dev, cl.id, rtvs[0u64..n], dsv_opt)
+        res
+    }) else { return }
     if st.trace_enabled {
         let dsv_ptr = match dsv_opt { .Some(d) => d.ptr, .None => 0u64 }
         trace_emit_om_set_render_targets(mut st, this_va, rtvs[0u64..n], dsv_ptr)
@@ -761,11 +780,12 @@ priv fn dispatch_cmdlist_slots(
         }
         12 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.draw_instanced_direct(
-                be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4),
-            )
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.draw_instanced_direct(
+                    be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4),
+                )
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .DrawInstanced {
                     list: args.rcx, vertex_count: args.u32(1), instance_count: args.u32(2),
@@ -776,11 +796,12 @@ priv fn dispatch_cmdlist_slots(
         }
         13 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.draw_indexed_instanced_direct(
-                be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4).to_i32(), args.u32(5),
-            )
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.draw_indexed_instanced_direct(
+                    be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3), args.u32(4).to_i32(), args.u32(5),
+                )
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .DrawIndexedInstanced {
                     list: args.rcx, index_count: args.u32(1), instance_count: args.u32(2),
@@ -791,9 +812,10 @@ priv fn dispatch_cmdlist_slots(
         }
         14 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.dispatch_direct(be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.dispatch_direct(be.dev, be.psos, cl.id, args.u32(1), args.u32(2), args.u32(3))
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .Dispatch { list: args.rcx, x: args.u32(1), y: args.u32(2), z: args.u32(3) })
             }
@@ -824,9 +846,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.resolve_subresource_live(be.dev, cl.id, dst_id, args.u32(2), src_id, args.u32(4), args.u32(5))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.resolve_subresource_live(be.dev, cl.id, dst_id, args.u32(2), src_id, args.u32(4), args.u32(5))
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .ResolveSubresource {
                     list: args.rcx, dst: args.rdx, dst_sub: args.u32(2), src: args.r9,
@@ -837,9 +860,10 @@ priv fn dispatch_cmdlist_slots(
         }
         20 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.ia_set_primitive_topology(cl.id, args.u32(1))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.ia_set_primitive_topology(cl.id, args.u32(1))
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_call(mut st, .IASetPrimitiveTopology { list: args.rcx, topology: args.u32(1) }) }
             finish_void_cmd(mut st, h, res)
         }
@@ -865,9 +889,10 @@ priv fn dispatch_cmdlist_slots(
                 }
                 vps[i] = vp
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.rs_set_viewports(cl.id, vps[0u64..n])
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.rs_set_viewports(cl.id, vps[0u64..n])
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_viewports(mut st, args.rcx, va, n) }
             finish_void_cmd(mut st, h, res)
         }
@@ -883,9 +908,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.rs_set_scissor_rects(cl.id, rects[0u64..n])
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.rs_set_scissor_rects(cl.id, rects[0u64..n])
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_scissors(mut st, args.rcx, args.r8, n) }
             finish_void_cmd(mut st, h, res)
         }
@@ -900,17 +926,19 @@ priv fn dispatch_cmdlist_slots(
                 }
                 f
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.om_set_blend_factor(cl.id, factor)
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.om_set_blend_factor(cl.id, factor)
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_call(mut st, .OMSetBlendFactor { list: args.rcx, factor }) }
             finish_void_cmd(mut st, h, res)
         }
         24 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.om_set_stencil_ref(cl.id, args.u32(1))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.om_set_stencil_ref(cl.id, args.u32(1))
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_call(mut st, .OMSetStencilRef { list: args.rcx, stencil_ref: args.u32(1) }) }
             finish_void_cmd(mut st, h, res)
         }
@@ -921,9 +949,10 @@ priv fn dispatch_cmdlist_slots(
                 return 0
             }
             if resolve_mesh_pso_id(st, args.rdx) is .Some(mid) {
-                let .Some(be) = take_backend(mut st) else { return 0 }
-                let res = try be.cmd.set_pipeline_state_mesh(cl.id, mid)
-                put_backend(mut st, move be)
+                let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                    let res = try be.cmd.set_pipeline_state_mesh(cl.id, mid)
+                    res
+                }) else { return 0 }
                 if st.trace_enabled { trace_emit_call(mut st, .SetPipelineState { list: args.rcx, pso: args.rdx }) }
                 return finish_void_cmd(mut st, h, res)
             }
@@ -931,13 +960,14 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res: Result<(), d3d12_cmdlist.CmdError> = match pso_id {
-                .Graphics(gid) => try be.cmd.set_pipeline_state_graphics(cl.id, gid)
-                .Compute(cid) => try be.cmd.set_pipeline_state_compute(cl.id, cid)
-                .None => .Err(.InvalidArg { message: "null pipeline state" })
-            }
-            put_backend(mut st, move be)
+            let .Some(res): Option<Result<(), d3d12_cmdlist.CmdError>> = with_backend_mut(mut st.backend, { mut be =>
+                let res: Result<(), d3d12_cmdlist.CmdError> = match pso_id {
+                    .Graphics(gid) => try be.cmd.set_pipeline_state_graphics(cl.id, gid)
+                    .Compute(cid) => try be.cmd.set_pipeline_state_compute(cl.id, cid)
+                    .None => .Err(.InvalidArg { message: "null pipeline state" })
+                }
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_call(mut st, .SetPipelineState { list: args.rcx, pso: args.rdx }) }
             finish_void_cmd(mut st, h, res)
         }
@@ -956,13 +986,14 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = if slot == 29 {
-                try be.cmd.set_compute_root_signature(be.psos, cl.id, rs_id)
-            } else {
-                try be.cmd.set_graphics_root_signature(be.psos, cl.id, rs_id)
-            }
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = if slot == 29 {
+                    try be.cmd.set_compute_root_signature(be.psos, cl.id, rs_id)
+                } else {
+                    try be.cmd.set_graphics_root_signature(be.psos, cl.id, rs_id)
+                }
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 if slot == 29 {
                     trace_emit_call(mut st, .SetComputeRootSignature { list: args.rcx, root_signature: args.rdx })
@@ -975,13 +1006,14 @@ priv fn dispatch_cmdlist_slots(
         31 | 32 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
             let gpu_h = d3d12_resources.GpuDescriptorHandle { ptr: args.r8 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = if slot == 31 {
-                try be.cmd.set_compute_root_descriptor_table(cl.id, args.u32(1), gpu_h)
-            } else {
-                try be.cmd.set_graphics_root_descriptor_table(cl.id, args.u32(1), gpu_h)
-            }
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = if slot == 31 {
+                    try be.cmd.set_compute_root_descriptor_table(cl.id, args.u32(1), gpu_h)
+                } else {
+                    try be.cmd.set_graphics_root_descriptor_table(cl.id, args.u32(1), gpu_h)
+                }
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .SetRootDescriptorTable {
                     list: args.rcx, compute: slot == 31, param: args.u32(1), gpu_handle: args.r8,
@@ -991,13 +1023,14 @@ priv fn dispatch_cmdlist_slots(
         }
         33 | 34 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = if slot == 33 {
-                try be.cmd.set_compute_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
-            } else {
-                try be.cmd.set_graphics_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
-            }
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = if slot == 33 {
+                    try be.cmd.set_compute_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
+                } else {
+                    try be.cmd.set_graphics_root_32bit_constant(cl.id, args.u32(1), args.u32(2), args.u32(3))
+                }
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_root_constant_one(mut st, args.rcx, slot == 33, args.u32(1), args.u32(2), args.u32(3))
             }
@@ -1009,16 +1042,17 @@ priv fn dispatch_cmdlist_slots(
         }
         37 | 38 | 39 | 40 | 41 | 42 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = match slot {
-                37 => try be.cmd.set_compute_root_cbv(cl.id, args.u32(1), args.r8)
-                38 => try be.cmd.set_graphics_root_cbv(cl.id, args.u32(1), args.r8)
-                39 => try be.cmd.set_compute_root_srv(cl.id, args.u32(1), args.r8)
-                40 => try be.cmd.set_graphics_root_srv(cl.id, args.u32(1), args.r8)
-                41 => try be.cmd.set_compute_root_uav(cl.id, args.u32(1), args.r8)
-                _ => try be.cmd.set_graphics_root_uav(cl.id, args.u32(1), args.r8)
-            }
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = match slot {
+                    37 => try be.cmd.set_compute_root_cbv(cl.id, args.u32(1), args.r8)
+                    38 => try be.cmd.set_graphics_root_cbv(cl.id, args.u32(1), args.r8)
+                    39 => try be.cmd.set_compute_root_srv(cl.id, args.u32(1), args.r8)
+                    40 => try be.cmd.set_graphics_root_srv(cl.id, args.u32(1), args.r8)
+                    41 => try be.cmd.set_compute_root_uav(cl.id, args.u32(1), args.r8)
+                    _ => try be.cmd.set_graphics_root_uav(cl.id, args.u32(1), args.r8)
+                }
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 let kind: u8 = if slot <= 38 { 0u8 } else if slot <= 40 { 1u8 } else { 2u8 }
                 trace_emit_call(mut st, .SetRootView {
@@ -1038,9 +1072,10 @@ priv fn dispatch_cmdlist_slots(
                 }
                 .Some(v)
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.ia_set_index_buffer(cl.id, view_opt)
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.ia_set_index_buffer(cl.id, view_opt)
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_index_buffer(mut st, args.rcx, args.rdx) }
             finish_void_cmd(mut st, h, res)
         }
@@ -1067,9 +1102,10 @@ priv fn dispatch_cmdlist_slots(
                     views[i] = v
                 }
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.ia_set_vertex_buffers(cl.id, start, views[0u64..n])
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.ia_set_vertex_buffers(cl.id, start, views[0u64..n])
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_vertex_buffers(mut st, args.rcx, start, va, n) }
             finish_void_cmd(mut st, h, res)
         }
@@ -1093,9 +1129,10 @@ priv fn dispatch_cmdlist_slots(
                     latch_cmdlist_error(mut st, h, E_INVALIDARG)
                     return 0
                 }
-                let .Some(be) = take_backend(mut st) else { return 0 }
-                let res = try be.cmd.clear_depth_stencil_view(be.dev, cl.id, dsv, flags, depth, stencil, small[0u64..nr])
-                put_backend(mut st, move be)
+                let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                    let res = try be.cmd.clear_depth_stencil_view(be.dev, cl.id, dsv, flags, depth, stencil, small[0u64..nr])
+                    res
+                }) else { return 0 }
                 if st.trace_enabled { trace_emit_clear_dsv(mut st, args.rcx, args.rdx, flags, depth, stencil, rva, nr) }
                 return finish_void_cmd(mut st, h, res)
             }
@@ -1103,9 +1140,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.clear_depth_stencil_view(be.dev, cl.id, dsv, flags, depth, stencil, rects.view_of())
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.clear_depth_stencil_view(be.dev, cl.id, dsv, flags, depth, stencil, rects.view_of())
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_clear_dsv(mut st, args.rcx, args.rdx, flags, depth, stencil, rva, nr) }
             finish_void_cmd(mut st, h, res)
         }
@@ -1124,9 +1162,10 @@ priv fn dispatch_cmdlist_slots(
                     latch_cmdlist_error(mut st, h, E_INVALIDARG)
                     return 0
                 }
-                let .Some(be) = take_backend(mut st) else { return 0 }
-                let res = try be.cmd.clear_render_target_view(be.dev, cl.id, rtv, color, small[0u64..nr])
-                put_backend(mut st, move be)
+                let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                    let res = try be.cmd.clear_render_target_view(be.dev, cl.id, rtv, color, small[0u64..nr])
+                    res
+                }) else { return 0 }
                 if st.trace_enabled { trace_emit_clear_rtv(mut st, args.rcx, args.rdx, color, rva, nr) }
                 return finish_void_cmd(mut st, h, res)
             }
@@ -1134,9 +1173,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.clear_render_target_view(be.dev, cl.id, rtv, color, rects.view_of())
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.clear_render_target_view(be.dev, cl.id, rtv, color, rects.view_of())
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_clear_rtv(mut st, args.rcx, args.rdx, color, rva, nr) }
             finish_void_cmd(mut st, h, res)
         }
@@ -1165,31 +1205,34 @@ priv fn dispatch_cmdlist_slots(
                 }
                 large_r = move rects
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
+            if st.backend.is_empty() { return 0 }
             let res: Result<(), d3d12_cmdlist.CmdError> = if slot == 49 {
                 let .Some(vals) = read_u32_array4(vals_va) else {
-                    put_backend(mut st, move be)
                     latch_cmdlist_error(mut st, h, E_INVALIDARG)
                     return 0
                 }
-                if nr <= INLINE_CMD_CAP {
-                    try be.cmd.clear_uav_uint(be.dev, cl.id, gpu_h, cpu_h, rid, vals, small_r[0u64..nr])
-                } else {
-                    try be.cmd.clear_uav_uint(be.dev, cl.id, gpu_h, cpu_h, rid, vals, large_r.view_of())
-                }
+                let .Some(r) = with_backend_mut(mut st.backend, { mut be =>
+                    if nr <= INLINE_CMD_CAP {
+                        try be.cmd.clear_uav_uint(be.dev, cl.id, gpu_h, cpu_h, rid, vals, small_r[0u64..nr])
+                    } else {
+                        try be.cmd.clear_uav_uint(be.dev, cl.id, gpu_h, cpu_h, rid, vals, large_r.view_of())
+                    }
+                }) else { return 0 }
+                r
             } else {
                 let .Some(vals) = read_f32_array4(vals_va) else {
-                    put_backend(mut st, move be)
                     latch_cmdlist_error(mut st, h, E_INVALIDARG)
                     return 0
                 }
-                if nr <= INLINE_CMD_CAP {
-                    try be.cmd.clear_uav_float(be.dev, cl.id, gpu_h, cpu_h, rid, vals, small_r[0u64..nr])
-                } else {
-                    try be.cmd.clear_uav_float(be.dev, cl.id, gpu_h, cpu_h, rid, vals, large_r.view_of())
-                }
+                let .Some(r) = with_backend_mut(mut st.backend, { mut be =>
+                    if nr <= INLINE_CMD_CAP {
+                        try be.cmd.clear_uav_float(be.dev, cl.id, gpu_h, cpu_h, rid, vals, small_r[0u64..nr])
+                    } else {
+                        try be.cmd.clear_uav_float(be.dev, cl.id, gpu_h, cpu_h, rid, vals, large_r.view_of())
+                    }
+                }) else { return 0 }
+                r
             }
-            put_backend(mut st, move be)
             if st.trace_enabled {
                 if slot == 49 {
                     trace_emit_clear_uav_uint(mut st, args.rcx, args.rdx, args.r8, args.r9, vals_va, rva, nr)
@@ -1206,9 +1249,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.discard_resource(be.dev, cl.id, rid)
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.discard_resource(be.dev, cl.id, rid)
+                res
+            }) else { return 0 }
             if st.trace_enabled { trace_emit_discard_resource(mut st, args.rcx, args.rdx, args.r8) }
             finish_void_cmd(mut st, h, res)
         }
@@ -1223,9 +1267,10 @@ priv fn dispatch_cmdlist_slots(
                 latch_cmdlist_error(mut st, h, E_INVALIDARG)
                 return 0
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.set_predication(be.dev, cl.id, buf_opt, args.r8, args.u32(3))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.set_predication(be.dev, cl.id, buf_opt, args.r8, args.u32(3))
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .SetPredication {
                     list: args.rcx, buffer: args.rdx, aligned_offset: args.r8, operation: args.u32(3),
@@ -1246,11 +1291,12 @@ priv fn dispatch_cmdlist_slots(
         // Extended ID3D12GraphicsCommandList1..8 slots (60..=81)
         62 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.om_set_depth_bounds(
-                cl.id, std.f32.from_bits(args.xmm1), std.f32.from_bits(args.xmm2),
-            )
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.om_set_depth_bounds(
+                    cl.id, std.f32.from_bits(args.xmm1), std.f32.from_bits(args.xmm2),
+                )
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .OMSetDepthBounds {
                     list: args.rcx, min: std.f32.from_bits(args.xmm1), max: std.f32.from_bits(args.xmm2),
@@ -1288,9 +1334,10 @@ priv fn dispatch_cmdlist_slots(
                     y: yi.to_f32() / 16.0f32 + 0.5f32
                 }
             }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.set_sample_positions(cl.id, pos[0u64..total])
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.set_sample_positions(cl.id, pos[0u64..total])
+                res
+            }) else { return 0 }
             finish_void_cmd(mut st, h, res)
         }
         72 => cmdlist_build_rt_as(mut st, args.rcx, args.rdx, args.u32(2), args.r9)
@@ -1301,9 +1348,10 @@ priv fn dispatch_cmdlist_slots(
         79 => cmdlist_dispatch_mesh(mut st, args.rcx, args.u32(1), args.u32(2), args.u32(3))
         81 => {
             let .Some((h, cl)) = lookup_cmdlist(st, args.rcx) else { return 0 }
-            let .Some(be) = take_backend(mut st) else { return 0 }
-            let res = try be.cmd.om_set_front_and_back_stencil_ref(cl.id, args.u32(1), args.u32(2))
-            put_backend(mut st, move be)
+            let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+                let res = try be.cmd.om_set_front_and_back_stencil_ref(cl.id, args.u32(1), args.u32(2))
+                res
+            }) else { return 0 }
             if st.trace_enabled {
                 trace_emit_call(mut st, .OMSetFrontAndBackStencilRef {
                     list: args.rcx, front: args.u32(1), back: args.u32(2),

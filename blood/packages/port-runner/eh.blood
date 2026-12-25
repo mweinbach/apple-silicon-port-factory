@@ -1120,9 +1120,22 @@ priv fn runner_cxx_consolidate_cb_with_bridge(
     }
 }
 
-priv fn eh_inc_processing_throw(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+priv fn eh_try_inc_processing_throw(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys } {
     if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let _ = win32_crt.crt_cxx_inc_processing_throw(mut crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        return true
+    }
+    false
+}
+
+priv fn eh_inc_processing_throw(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    let _ = eh_try_inc_processing_throw(h)
+}
+
+priv fn eh_dec_processing_throw(h: RunnerHandle) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let _ = win32_crt.crt_cxx_dec_processing_throw(mut crt)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
     }
 }
@@ -1174,6 +1187,21 @@ priv fn runner_cxx_frame_handler(
     let ti_va: u64 = if exc.number_parameters >= 3u32 { exc.information[2] } else { 0u64 }
     let (active_obj, active_ti, active_base, crt_base) = eh_peek_active_and_base(h, ti_va)
     let fallback_base = eh_resolve_module_base_for_addr(h, ti_va, crt_base)
+    let is_seh_unwind = (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32
+        && exc.code != win32_abi_core.CXX_EXCEPTION
+        && exc.code != win32_crt.STATUS_LONGJMP_U32
+    if is_seh_unwind && exc.code == win32_crt.STATUS_UNWIND_CONSOLIDATE_U32 && exc.number_parameters >= 2u32 {
+        let orig_va = exc.information[1]
+        if orig_va != 0u64 && ((try port_guest_mem.rd_u32(orig_va)).ok() ?? 0u32) == win32_abi_core.CXX_EXCEPTION {
+            is_seh_unwind = false
+        }
+    }
+    let bumped_throw = if is_seh_unwind { eh_try_inc_processing_throw(h) } else { false }
+    defer {
+        if bumped_throw {
+            eh_dec_processing_throw(h)
+        }
+    }
     let action = if is_fh4 {
         win32_crt.crt_cxx_frame_handler4_stateless_with_active(
             exc_rec_va,

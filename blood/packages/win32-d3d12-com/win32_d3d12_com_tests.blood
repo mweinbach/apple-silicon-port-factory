@@ -482,7 +482,7 @@ test "live gpu com device queries feature support and qi lifecycle" {
         assert port_guest_mem.GuestMemSys.rd_u64(out2) == 0
 
         assert call_vtbl(mut st, dev, 2, 0, 0, 0, rsp) == 0
-        assert st.live_objects == 0 && st.backend.is_none()
+        assert st.live_objects == 0 && st.backend.is_empty()
     }
 }
 
@@ -1054,16 +1054,15 @@ test "live gpu com wrap external swapchain resource preserves identity and owner
         let out_va = base + 0x320
         let dev = create_test_device(mut st, base, rsp)
 
-        let .Some(be) = std.mem.replace(mut st.backend, .None) else { assert false; return }
         let sc_desc = d3d12_resources.SwapchainDesc {
             width: 64
             height: 64
             format: 28
             buffer_count: 2
         }
-        let sc_id = be.dev.create_swapchain(.None, sc_desc)?
-        let bb0 = be.dev.swapchain_get_buffer(sc_id, 0)?
-        st.backend = .Some(move be)
+        assert !st.backend.is_empty()
+        let sc_id = st.backend[0].dev.create_swapchain(.None, sc_desc)?
+        let bb0 = st.backend[0].dev.swapchain_get_buffer(sc_id, 0)?
 
         let va1 = st.wrap_external_resource(bb0, d3d12_resources.STATE_COMMON)
         let va2 = st.wrap_external_resource(bb0, d3d12_resources.STATE_COMMON)
@@ -1081,10 +1080,9 @@ test "live gpu com wrap external swapchain resource preserves identity and owner
         assert call_vtbl(mut st, va1, 2, 0, 0, 0, rsp) == 0
 
         // Underlying swapchain buffer must still be alive after COM Release.
-        let .Some(be2) = std.mem.replace(mut st.backend, .None) else { assert false; return }
-        assert (try be2.dev.get_resource(bb0)).is_ok()
-        be2.dev.destroy_swapchain(sc_id)?
-        st.backend = .Some(move be2)
+        assert !st.backend.is_empty()
+        assert (try st.backend[0].dev.get_resource(bb0)).is_ok()
+        st.backend[0].dev.destroy_swapchain(sc_id)?
     }
 }
 
@@ -1310,12 +1308,11 @@ test "live gpu com list8 stencil ref barriers over 16 and multi-range CopyDescri
         let _ = write_guest_u32(s_sizes + 4, 2u32)
         set_stack_args(rsp, [2, s_starts, s_sizes, 0])
         let _ = call_vtbl(mut st, dev, 23, 4, d_starts, 0, rsp)
-        let .Some(be) = std.mem.replace(mut st.backend, .None) else { assert false; return }
+        assert !st.backend.is_empty()
         for k in 0u64..4u64 {
-            let e = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: dst0 + k * 2u64 * inc })?
+            let e = st.backend[0].dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: dst0 + k * 2u64 * inc })?
             assert e.gpu_va == 0x2000u64 * (k + 1u64)
         }
-        st.backend = .Some(move be)
     }
 }
 
@@ -1631,15 +1628,13 @@ test "live gpu com dxr state object prebuild info rt as and dispatch mesh" {
 
         // DispatchMesh live with wrapped MeshPso (and QI for ID3D12PipelineState1 + slot 9).
         let msrc = "#include <metal_stdlib>\nusing namespace metal;\nstruct VOut { float4 pos [[position]]; };\nusing TriMesh = metal::mesh<VOut, void, 3, 1, metal::topology::triangle>;\n[[mesh]] void c_ms(TriMesh m) { m.set_primitive_count(0); }\n"
-        let mid_opt: Option<d3d12_pipeline.MeshPsoId> = match take_backend(mut st) {
-            .Some(be) => {
-                let r = (try be.psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
-                    mesh: .Msl { source: msrc, entry: "c_ms" }
-                    mesh_threads: [1u32, 1u32, 1u32]
-                })).ok()
-                put_backend(mut st, move be)
-                r
-            }
+        let mid_opt: Option<d3d12_pipeline.MeshPsoId> = match with_backend_mut(mut st.backend, { mut be =>
+            (try be.psos.create_mesh_pso(d3d12_pipeline.MeshPipelineDesc {
+                mesh: .Msl { source: msrc.clone(), entry: "c_ms" }
+                mesh_threads: [1u32, 1u32, 1u32]
+            })).ok()
+        }) {
+            .Some(r) => r
             .None => .None
         }
         let .Some(mid) = mid_opt else { fail port_guest_mem.MemError.InvalidArgument }

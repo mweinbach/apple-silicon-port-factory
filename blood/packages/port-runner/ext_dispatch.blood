@@ -290,7 +290,7 @@ priv fn open_shared_d3d12_com_state(sdk_version_va: u64) -> Option<win32_d3d12_c
         }
     }
     let cmd = d3d12_cmdlist.CmdRuntime.new()
-    st.backend = .Some(win32_d3d12_com.D3d12Backend {
+    st.backend.push(win32_d3d12_com.D3d12Backend {
         dev: move dev
         psos: move psos
         cmd: move cmd
@@ -306,7 +306,7 @@ priv fn open_shared_d3d12_com_state(sdk_version_va: u64) -> Option<win32_d3d12_c
 }
 
 priv enum D3d12InPlaceOutcome {
-    Done { res: Option<u64>, err_msg: str }
+    Done { res: Option<u64>, err_msg: str, has_icb: bool }
     Uninit
     Busy
     Wait
@@ -324,6 +324,7 @@ priv fn try_dispatch_d3d12_va_once(
             if inner.val[0].trace_has_pending_flush() {
                 let _ = (try inner.val[0].flush_trace_pending()).is_ok()
             }
+            let has_icb = inner.val[0].icb_pool.is_some()
             let is_err = res is .Some(v) && v >= 0x8000_0000u64 && v <= 0xFFFF_FFFFu64
             let err_msg = if trace && is_err && !inner.val[0].last_error_msg.is_empty() {
                 let m = inner.val[0].last_error_msg.clone()
@@ -332,7 +333,7 @@ priv fn try_dispatch_d3d12_va_once(
             } else {
                 ""
             }
-            return .Done { res, err_msg }
+            return .Done { res, err_msg, has_icb }
         }
         if inner.state == LAZY_UNINIT {
             return .Uninit
@@ -352,7 +353,7 @@ priv fn dispatch_d3d12_va_inplace(
     va: u64,
     args: win32_d3d12_com.Win64Args,
     trace: bool,
-) -> Option<(Option<u64>, str)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> Option<(Option<u64>, str, bool)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs } {
     let spins: u32 = 0u32
     loop {
         let seen_epoch = if spins >= 24u32 {
@@ -364,7 +365,7 @@ priv fn dispatch_d3d12_va_inplace(
             try_dispatch_d3d12_va_once(ex_h.d3d12, va, args, trace)
         }
         match move out {
-            .Done { res, err_msg } => return .Some((res, move err_msg))
+            .Done { res, err_msg, has_icb } => return .Some((res, move err_msg, has_icb))
             .Uninit => {
                 let .Some(st) = take_or_init_d3d12_com(h, ext) else { return .None }
                 put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
@@ -423,17 +424,17 @@ priv fn take_or_init_d3d12_com(
 priv fn try_prepare_fence_poll_once(
     cell: view LazyCell<win32_d3d12_com.D3d12ComState>,
     this_va: u64,
-) -> Option<(u8, u64, u64)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+) -> Option<(u8, u64, u64, bool)> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     std.sync.Shared.with_mutex(cell.mu) { mut inner =>
         if inner.state == LAZY_READY && !inner.val.is_empty() {
             let p = win32_d3d12_com.prepare_fence_poll(mut inner.val[0], this_va)
-            .Some((0u8, p.value, p.pause_ns))
+            .Some((0u8, p.value, p.pause_ns, inner.val[0].icb_pool.is_some()))
         } else if inner.state == LAZY_UNINIT {
-            .Some((1u8, 0u64, 0u64))
+            .Some((1u8, 0u64, 0u64, false))
         } else {
             let raw_tid = port_guest_mem.thr_self_id()
             let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
-            if inner.owner == self_tid { .Some((2u8, 0u64, 0u64)) } else { .None }
+            if inner.owner == self_tid { .Some((2u8, 0u64, 0u64, false)) } else { .None }
         }
     }
 }
@@ -454,13 +455,16 @@ priv fn dispatch_d3d12_fence_get_completed_backoff(
             try_prepare_fence_poll_once(ex_h.d3d12, this_va)
         }
         match prep_opt {
-            .Some((0u8, val, pause_ns)) => {
+            .Some((0u8, val, pause_ns, has_icb)) => {
+                if has_icb {
+                    try_reclaim_d3d12_icb_pool(h, ext, this_va, val)
+                }
                 if pause_ns > 0u64 {
                     win32_d3d12_com.pause_tight_poll(pause_ns)
                 }
                 return .Some(val)
             }
-            .Some((1u8, _, _)) => {
+            .Some((1u8, _, _, _)) => {
                 let .Some(st) = take_or_init_d3d12_com(h, ext) else { return .None }
                 put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
                 spins = 0u32
@@ -915,7 +919,7 @@ priv fn dispatch_d3d12_create_pso_unlocked(
         }
         .Stream => win32_d3d12_com.device_prepare_stream_pso_async(mut st, this_va, desc_va, riid_va, pp_va)
     }
-    let mtl_dev = match st.backend {
+    let mtl_dev = match st.backend.get_view(0) {
         .Some(be) => match (try be.dev.mtl_device()) {
             .Ok(m) => m.retain()
             .Err(_) => port_metal4.Device.null()
@@ -1187,38 +1191,46 @@ priv fn dispatch_d3d12_set_event_on_completion(
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         return .Continue { rax: win32_d3d12_com.E_INVALIDARG.to_u64() }
     }
-    let .Some(be) = std.mem.replace(mut st.backend, .None) else {
+    let .Some(done_res) = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+        try be.dev.fence_completed_value(fid)
+    }) else {
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         return .Continue { rax: win32_d3d12_com.DXGI_ERROR_DEVICE_REMOVED.to_u64() }
     }
-    let already_done = match (try be.dev.fence_completed_value(fid)) {
+    let already_done = match done_res {
         .Ok(cur) => cur >= value
         .Err(e) => {
             let hr = e.to_hresult()
-            st.backend = .Some(move be)
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
             return .Continue { rax: hr.to_u64() }
         }
     }
+    let has_icb = st.icb_pool.is_some()
     if already_done {
-        st.backend = .Some(move be)
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        if has_icb {
+            try_reclaim_d3d12_icb_pool(h, ext, fence_va, value)
+        }
         if event_handle != 0u64 {
             signal_nt_event(h, event_handle)
         }
         return .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
     }
     if event_handle == 0u64 {
-        let waiter_opt = match (try be.dev.fence_set_event_on_completion(fid, value)) {
+        let .Some(w_res) = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+            try be.dev.fence_set_event_on_completion(fid, value)
+        }) else {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            return .Continue { rax: win32_d3d12_com.DXGI_ERROR_DEVICE_REMOVED.to_u64() }
+        }
+        let waiter_opt = match move w_res {
             .Ok(w) => move w
             .Err(e) => {
                 let hr = e.to_hresult()
-                st.backend = .Some(move be)
                 put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
                 return .Continue { rax: hr.to_u64() }
             }
         }
-        st.backend = .Some(move be)
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         if move waiter_opt is .Some(w) {
             let done = false
@@ -1237,19 +1249,26 @@ priv fn dispatch_d3d12_set_event_on_completion(
             }
             w.close()
         }
+        if has_icb {
+            try_reclaim_d3d12_icb_pool(h, ext, fence_va, value)
+        }
         return .Continue { rax: win32_d3d12_com.S_OK.to_u64() }
     }
-    let arm_res = try {
-        let f = be.dev.get_fence(fid)?
-        let ev = f.shared_event().share()
-        errdefer {
-            let ce = ev
-            metal_core.sync.SharedEvent.close(move ce)
+    let .Some(arm_res) = win32_d3d12_com.with_backend_mut(mut st.backend, { mut be =>
+        try {
+            let f = be.dev.get_fence(fid)?
+            let ev = f.shared_event().share()
+            errdefer {
+                let ce = ev
+                metal_core.sync.SharedEvent.close(move ce)
+            }
+            f.set_event_on_completion_sem(value, wake_sem)?
+            ev
         }
-        f.set_event_on_completion_sem(value, wake_sem)?
-        ev
+    }) else {
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return .Continue { rax: win32_d3d12_com.DXGI_ERROR_DEVICE_REMOVED.to_u64() }
     }
-    st.backend = .Some(move be)
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     let ev = match arm_res {
         .Ok(e) => e
@@ -1436,7 +1455,7 @@ priv fn collect_fast_leaf_histogram(h: RunnerHandle) -> Vec<(str, u64)> {
 
 priv fn format_d3d12_summary_line(inner: LazyInner<win32_d3d12_com.D3d12ComState>) -> str {
     if inner.state == LAZY_READY && !inner.val.is_empty() {
-        match inner.val[0].backend {
+        match inner.val[0].backend.get_view(0) {
             .Some(be) => {
                 let ds = be.dev.stats()
                 let cs = be.cmd.stats()
@@ -1873,6 +1892,29 @@ priv layer RunnerMsvcpHostHooks(
     }
 }
 
+priv layer RunnerMsvcpHostHooks6(
+    move h: RunnerHandle,
+): win32_msvcp.MsvcpHostHooks6 needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn call_guest6(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+    ) -> u64 fails { win32_msvcp.CallbackError } {
+        if fn_va == 0u64 { fail .Unavailable }
+        let args: [u64; 6] = [a0, a1, a2, a3, a4, a5]
+        match invoke_guest_callback_args(h, fn_va, args) {
+            .Ok(v) => v
+            .Err(_) => fail .Unavailable
+        }
+    }
+}
+
 priv layer RunnerMsvcpThreadSpawnHook(
     move h: RunnerHandle,
 ): win32_msvcp.ThreadSpawnHook needs { RunnerHostServices, RunnerBaseLayers } {
@@ -2195,10 +2237,18 @@ priv fn dispatch_ext_msvcp(
                 std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.msvcp) }
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp init failed" })
             }
+            let (ovr_data, ovr_slots) = std.sync.Shared.with(h.inner) { ri_h =>
+                let od: Vec<(str, str, u64)> = Vec.with_capacity(ri_h.ext.w1.msvcp_data_overrides.len())
+                for row in ri_h.ext.w1.msvcp_data_overrides {
+                    od.push((row.0.clone(), row.1.clone(), row.2))
+                }
+                (move od, ri_h.ext.w1.msvcp_locale_slots.clone())
+            }
+            apply_w1_msvcp_overrides(mut s, ovr_data.view_of(), ovr_slots.view_of())
             move s
         }
         .Busy => {
-            if win32_msvcp.try_dispatch_msvcp_stateless(va, rcx, rdx, r8) is .Some(v) {
+            if win32_msvcp.try_dispatch_msvcp_stateless4(va, rcx, rdx, r8, r9) is .Some(v) {
                 return .Continue { rax: v }
             }
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp" })
@@ -2219,13 +2269,17 @@ priv fn dispatch_ext_msvcp(
     frame.xmm[4] = xf2_lo
     frame.xmm[5] = xf2_hi
     let stack_args_va = std.u64.wrapping_add(rsp, 0x20u64)
+    // Note: `st` stays mutably borrowed for the duration of `dispatch_msvcp_any_frame_with_hooks6`,
+    // so `h.ext.msvcp` remains `.Busy` across `call_guest`/`call_guest6` (re-entrant calls hit
+    // `try_dispatch_msvcp_stateless4` above).
     let out_opt = provide {
         RunnerMsvcpCallbackRunner(share_runner_handle(h)),
         RunnerMsvcpHostHooks(share_runner_handle(h)),
+        RunnerMsvcpHostHooks6(share_runner_handle(h)),
         RunnerMsvcpThreadSpawnHook(share_runner_handle(h)),
         win32_msvcp.TaskSpawnHook.Inline,
     } {
-        win32_msvcp.dispatch_msvcp_any_frame(mut st, va, mut frame, stack_args_va)
+        win32_msvcp.dispatch_msvcp_any_frame_with_hooks6(mut st, va, mut frame, stack_args_va)
     }
     let pending_exc: Option<win32_msvcp.MsvcpPendingException> = if out_opt is .Some(.Throw { .. }) {
         win32_msvcp.take_pending_exception(mut st)
@@ -3011,7 +3065,7 @@ priv fn reacquire_dxgi_d3d12(
             return .None
         }
     }
-    let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
+    let .Some(be) = (try d3d12_st.backend.pop()).ok() else {
         put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         put_ext_lazy_with(ext, move dxgi_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
         return .None
@@ -3126,7 +3180,7 @@ priv fn dispatch_ext_dxgi(
         }
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi/d3d12 shared Metal 4 device unavailable" })
     }
-    let .Some(be) = std.mem.replace(mut d3d12_st.backend, .None) else {
+    let .Some(be) = (try d3d12_st.backend.pop()).ok() else {
         put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         match move dxgi_ready {
             .Some(s) => put_ext_lazy_with(ext, move s) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
@@ -3144,7 +3198,7 @@ priv fn dispatch_ext_dxgi(
                 d3d12_st.adapter_luid_override = adapter.adapter_luid
             }
             let .Ok(state) = try win32_dxgi.DxgiState.new(move adapter) else {
-                d3d12_st.backend = .Some(move be)
+                d3d12_st.backend.push(move be)
                 put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
                 std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dxgi) }
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "dxgi state init failed" })
@@ -3189,7 +3243,7 @@ priv fn dispatch_ext_dxgi(
         }
     }
     if move prep_opt is .Some(prep) {
-        d3d12_st.backend = .Some(move be)
+        d3d12_st.backend.push(move be)
         put_ext_lazy_with(ext, move d3d12_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         put_ext_lazy_with(ext, move dxgi_st) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
         let ad_res = try d3d12_cmdlist.acquire_prepared_drawable(prep)
@@ -3279,6 +3333,7 @@ priv fn dispatch_ext_dxgi(
     let resizes = dxgi_st.drain_pending_resizes()
     let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
     close_d3d12_com_box(move d3d12_box)
+    let d3d12_has_icb = false
     if move back_st_opt is .Some(back_st) {
         for dv in dev_addrefs {
             let _ = win32_d3d12_com.com_add_ref(mut back_st, dv)
@@ -3287,7 +3342,8 @@ priv fn dispatch_ext_dxgi(
         if back_st.trace_has_pending_flush() {
             let _ = (try back_st.flush_trace_pending()).is_ok()
         }
-        back_st.backend = .Some(move be)
+        d3d12_has_icb = back_st.icb_pool.is_some()
+        back_st.backend.push(move be)
         put_ext_lazy_with(ext, move back_st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
     } else {
         be.cmd.destroy()
@@ -3339,6 +3395,9 @@ priv fn dispatch_ext_dxgi(
         }
     }
     if (va == sc_present_va || va == sc_present1_va) && res is .Some(0u64) {
+        if d3d12_has_icb {
+            try_reclaim_d3d12_icb_pool(h, ext, 0u64, 0u64)
+        }
         if record_runner_present(h, .D3d12, 0u64, 0u32, 0u32, (rdx & 0xFFFF_FFFFu64).to_u32()) is .Some((c, reason)) {
             return .Stop(.Exit { code: c.to_u32(), reason })
         }
@@ -3409,8 +3468,11 @@ priv fn dispatch_ext_d3d12(
         low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
     )
     let trace = meta_trace_gpu(h)
-    let .Some((res, err_msg)) = dispatch_d3d12_va_inplace(h, ext, va, args, trace) else {
+    let .Some((res, err_msg, has_icb)) = dispatch_d3d12_va_inplace(h, ext, va, args, trace) else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d12 state init failed" })
+    }
+    if has_icb {
+        note_d3d12_icb_call(h, ext, va, rcx, rdx, r8, res)
     }
     if va == win32_d3d12_com.com_slot_va(.Fence, 10u64) {
         wake_fence_watcher(h)

@@ -67,28 +67,39 @@ pub fn device_adopt_mesh_pso(
         pso.close()
         return E_INVALIDARG
     }
-    let .Some(be) = take_backend(mut st) else {
+    if st.backend.is_empty() {
         if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
         pso.close()
         return DXGI_ERROR_DEVICE_REMOVED
     }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        pso.close()
-        put_backend(mut st, move be)
-        if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-        return rem
-    }
-    let mid = match (try be.psos.adopt_mesh_pso(key, move pso)) {
-        .Ok(id) => id
-        .Err(e) => {
-            st.last_error_msg = e.message()
-            put_backend(mut st, move be)
-            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-            return e.to_hresult()
+    let pso_slot: Option<d3d12_pipeline.MeshPipeline> = .Some(move pso)
+    let adopt_res: Option<Result<d3d12_pipeline.MeshPsoId, (u32, str)>> = with_backend_mut(mut st.backend, { mut be =>
+        match std.mem.take(mut pso_slot) {
+            .Some(p) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK {
+                    p.close()
+                    Result.Err((rem, ""))
+                } else {
+                    match (try be.psos.adopt_mesh_pso(key, move p)) {
+                        .Ok(id) => Result.Ok(id)
+                        .Err(e) => Result.Err((e.to_hresult(), e.message()))
+                    }
+                }
+            }
+            .None => Result.Err((E_FAIL, ""))
         }
+    })
+    let mid = match move adopt_res {
+        .Some(.Ok(id)) => id
+        .Some(.Err((hr, msg))) => {
+            if !msg.is_empty() { st.last_error_msg = move msg }
+            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
+            return hr
+        }
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid, rs_va)
+    let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, mid, rs_va)
     if st.trace_enabled {
         trace_finish_pending_graphics_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
     }
@@ -109,35 +120,43 @@ pub fn device_prepare_mesh_pso(
 ) -> PreparedMeshOutcome needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return .Done(E_INVALIDARG) }
-    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return .Done(rem)
-    }
     let mdesc = move desc
     if rs_va != 0u64 && mdesc.root_signature.is_none() {
-        match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-            .Ok(d) => mdesc.root_signature = move d
-            .Err(hr) => {
-                put_backend(mut st, move be)
-                return .Done(hr)
+        let rsd = match st.backend.get_view(0) {
+            .Some(be) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK { return .Done(rem) }
+                match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                    .Ok(d) => move d
+                    .Err(hr) => return .Done(hr)
+                }
             }
+            .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
         }
+        mdesc.root_signature = move rsd
+    } else {
+        let .Some(be) = st.backend.get_view(0) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return .Done(rem) }
     }
-    match (try be.psos.prepare_mesh_pso(move mdesc)) {
+    let mdesc_slot: Option<d3d12_pipeline.MeshPipelineDesc> = .Some(move mdesc)
+    let .Some(prep_res) = with_backend_mut(mut st.backend, { mut be =>
+        match std.mem.take(mut mdesc_slot) {
+            .Some(md) => try be.psos.prepare_mesh_pso(move md)
+            .None => Result.Err(d3d12_pipeline.PipelineError.InvalidArgument { message: "missing mesh desc" })
+        }
+    }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    match move prep_res {
         .Ok(.Hit(mid)) => {
-            let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid, rs_va)
+            let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, mid, rs_va)
             .Done(hr)
         }
         .Ok(.CompileMesh { key, desc: out_desc }) => {
-            put_backend(mut st, move be)
             store_pending_pso_rs(mut st, PsoPendingKey { key, pp_va }, rs_va)
             .CompileMesh { key, desc: move out_desc }
         }
         .Err(e) => {
             st.last_error_msg = e.message()
-            put_backend(mut st, move be)
             .Done(e.to_hresult())
         }
     }
@@ -159,13 +178,15 @@ priv fn finish_prepared_mesh_pso(
         if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
         return E_INVALIDARG
     }
-    let .Some(be) = take_backend(mut st) else {
+    let .Some(mres) = with_backend_mut(mut st.backend, { mut be =>
+        try be.psos.create_mesh_pso(desc)
+    }) else {
         if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
         return DXGI_ERROR_DEVICE_REMOVED
     }
-    match (try be.psos.create_mesh_pso(desc)) {
+    match mres {
         .Ok(mid) => {
-            let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid, rs_va)
+            let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, mid, rs_va)
             if st.trace_enabled {
                 trace_finish_pending_graphics_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
             }
@@ -173,7 +194,6 @@ priv fn finish_prepared_mesh_pso(
         }
         .Err(e) => {
             st.last_error_msg = e.message()
-            put_backend(mut st, move be)
             if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
             e.to_hresult()
         }
@@ -341,28 +361,30 @@ pub fn device_prepare_stream_pso_async(
     }
 
     if move cs is .Some(cs_src) {
-        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-        let rem = check_device_alive_or_removed(be)
-        if rem != S_OK {
-            put_backend(mut st, move be)
-            return .Done(rem)
-        }
-        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-            .Ok(d) => move d
-            .Err(hr) => {
-                put_backend(mut st, move be)
-                return .Done(hr)
+        let (rs_desc, support_icb) = match st.backend.get_view(0) {
+            .Some(be) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK { return .Done(rem) }
+                let rsd = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                    .Ok(d) => move d
+                    .Err(hr) => return .Done(hr)
+                }
+                (move rsd, pso_support_icb(be.dev))
             }
+            .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
         }
         let pso_desc = d3d12_pipeline.ComputePipelineDesc {
             shader: move cs_src
             root_signature: move rs_desc
-            support_icb: pso_support_icb(be.dev)
+            support_icb
         }
         let key = pso_desc.cache_key()
-        return match (try be.psos.try_retain_compute_pso(key)) {
+        let .Some(hit_res) = with_backend_mut(mut st.backend, { mut be =>
+            try be.psos.try_retain_compute_pso(key)
+        }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+        return match hit_res {
             .Ok(.Some(cid)) => {
-                let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid, rs_va)
+                let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, cid, rs_va)
                 if st.trace_enabled && hr == S_OK {
                     let pso_va = trace_created_va(hr, pp_va)
                     if pso_va != 0u64 {
@@ -376,7 +398,6 @@ pub fn device_prepare_stream_pso_async(
                 .Done(hr)
             }
             .Ok(.None) => {
-                put_backend(mut st, move be)
                 let pk = PsoPendingKey { key, pp_va }
                 store_pending_pso_rs(mut st, pk, rs_va)
                 if st.trace_enabled {
@@ -390,7 +411,6 @@ pub fn device_prepare_stream_pso_async(
             }
             .Err(e) => {
                 st.last_error_msg = e.message()
-                put_backend(mut st, move be)
                 .Done(e.to_hresult())
             }
         }
@@ -401,18 +421,17 @@ pub fn device_prepare_stream_pso_async(
     }
     if amp.is_some() || ms.is_some() {
         let .Some(ms_src) = move ms else { return .Done(E_INVALIDARG) }
-        let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-        let rem = check_device_alive_or_removed(be)
-        if rem != S_OK {
-            put_backend(mut st, move be)
-            return .Done(rem)
-        }
-        let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-            .Ok(d) => move d
-            .Err(hr) => {
-                put_backend(mut st, move be)
-                return .Done(hr)
+        let (rs_desc, support_icb) = match st.backend.get_view(0) {
+            .Some(be) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK { return .Done(rem) }
+                let rsd = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                    .Ok(d) => move d
+                    .Err(hr) => return .Done(hr)
+                }
+                (move rsd, pso_support_icb(be.dev))
             }
+            .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
         }
         let trace_rtvs: Vec<u32> = if st.trace_enabled { rtv_formats.clone() } else { [] }
         let mdesc = d3d12_pipeline.MeshPipelineDesc {
@@ -428,11 +447,18 @@ pub fn device_prepare_stream_pso_async(
             dsv_format
             topology_type
             sample_count
-            support_icb: pso_support_icb(be.dev)
+            support_icb
         }
-        return match (try be.psos.prepare_mesh_pso(move mdesc)) {
+        let mdesc_slot: Option<d3d12_pipeline.MeshPipelineDesc> = .Some(move mdesc)
+        let .Some(mprep_res) = with_backend_mut(mut st.backend, { mut be =>
+            match std.mem.take(mut mdesc_slot) {
+                .Some(md) => try be.psos.prepare_mesh_pso(move md)
+                .None => Result.Err(d3d12_pipeline.PipelineError.InvalidArgument { message: "missing mesh desc" })
+            }
+        }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+        return match move mprep_res {
             .Ok(.Hit(mid)) => {
-                let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, mid, rs_va)
+                let hr = finish_mesh_pso_id(mut st, this_va, dh, riid_va, pp_va, mid, rs_va)
                 if st.trace_enabled && hr == S_OK {
                     let pso_va = trace_created_va(hr, pp_va)
                     if pso_va != 0u64 {
@@ -446,7 +472,6 @@ pub fn device_prepare_stream_pso_async(
                 .Done(hr)
             }
             .Ok(.CompileMesh { key, desc: out_desc }) => {
-                put_backend(mut st, move be)
                 let pk = PsoPendingKey { key, pp_va }
                 store_pending_pso_rs(mut st, pk, rs_va)
                 if st.trace_enabled {
@@ -460,24 +485,22 @@ pub fn device_prepare_stream_pso_async(
             }
             .Err(e) => {
                 st.last_error_msg = e.message()
-                put_backend(mut st, move be)
                 .Done(e.to_hresult())
             }
         }
     }
     let .Some(vs_src) = move vs else { return .Done(E_INVALIDARG) }
-    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return .Done(rem)
-    }
-    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-        .Ok(d) => move d
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return .Done(hr)
+    let (rs_desc, support_icb) = match st.backend.get_view(0) {
+        .Some(be) => {
+            let rem = check_device_alive_or_removed(be)
+            if rem != S_OK { return .Done(rem) }
+            let rsd = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                .Ok(d) => move d
+                .Err(hr) => return .Done(hr)
+            }
+            (move rsd, pso_support_icb(be.dev))
         }
+        .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
     }
     let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
         vs: move vs_src
@@ -497,12 +520,15 @@ pub fn device_prepare_stream_pso_async(
         topology_type
         strip_cut_value
         sample_count
-        support_icb: pso_support_icb(be.dev)
+        support_icb
     }
     let key = pso_desc.cache_key()
-    match (try be.psos.try_retain_graphics_pso(key)) {
+    let .Some(ghit_res) = with_backend_mut(mut st.backend, { mut be =>
+        try be.psos.try_retain_graphics_pso(key)
+    }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    match ghit_res {
         .Ok(.Some(gid)) => {
-            let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid, rs_va)
+            let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, gid, rs_va)
             if st.trace_enabled && hr == S_OK {
                 let pso_va = trace_created_va(hr, pp_va)
                 if pso_va != 0u64 {
@@ -516,7 +542,6 @@ pub fn device_prepare_stream_pso_async(
             .Done(hr)
         }
         .Ok(.None) => {
-            put_backend(mut st, move be)
             let pk = PsoPendingKey { key, pp_va }
             store_pending_pso_rs(mut st, pk, rs_va)
             if st.trace_enabled {
@@ -530,7 +555,6 @@ pub fn device_prepare_stream_pso_async(
         }
         .Err(e) => {
             st.last_error_msg = e.message()
-            put_backend(mut st, move be)
             .Done(e.to_hresult())
         }
     }

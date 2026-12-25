@@ -449,24 +449,15 @@ test "pipeline state 1 get root signature and compute pso trace" {
         let prep = device_prepare_compute_pso(mut st, dev, desc_va, iid_va, out3_va)
         let pso3: u64 = match move prep {
             .CompileCompute { key, desc } => {
-                let .Some(be) = take_backend(mut st) else { assert false; return }
-                let m = match (try be.dev.mtl_device()) {
-                    .Ok(mdev) => mdev
-                    .Err(_) => {
-                        put_backend(mut st, move be)
-                        assert false
-                        return
+                let .Some(.Ok(built)) = with_backend_mut(mut st.backend, { mut be =>
+                    match (try be.dev.mtl_device()) {
+                        .Ok(m) => match (try d3d12_pipeline.ComputePipeline.create_on_device(m, desc)) {
+                            .Ok(p) => Result.Ok(move p)
+                            .Err(_) => Result.Err(())
+                        }
+                        .Err(_) => Result.Err(())
                     }
-                }
-                let built = match (try d3d12_pipeline.ComputePipeline.create_on_device(m, desc)) {
-                    .Ok(p) => move p
-                    .Err(_) => {
-                        put_backend(mut st, move be)
-                        assert false
-                        return
-                    }
-                }
-                put_backend(mut st, move be)
+                }) else { assert false; return }
                 assert device_adopt_compute_pso(mut st, dev, iid_va, out3_va, key, move built) == S_OK
                 port_guest_mem.GuestMemSys.rd_u64(out3_va)
             }

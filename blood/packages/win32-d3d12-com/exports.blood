@@ -424,7 +424,7 @@ pub fn d3d12_create_device(
     // Reuse active singleton device when still live.
     if st.device_va != 0 {
         if st.resolve_handle(st.device_va) is .Some(dh) && dh == st.device_handle {
-            let removed = match st.backend {
+            let removed = match st.backend.get_view(0) {
                 .Some(be) => be.dev.device_removed_reason()
                 .None => DXGI_ERROR_DEVICE_REMOVED
             }
@@ -454,7 +454,7 @@ pub fn d3d12_create_device(
     }
 
     let created_backend = false
-    if st.backend.is_none() {
+    if st.backend.is_empty() {
         let dev = match (try d3d12_resources.D3d12Device.open()) {
             .Ok(d) => move d
             .Err(_) => return DXGI_ERROR_UNSUPPORTED
@@ -480,12 +480,12 @@ pub fn d3d12_create_device(
             derive_adapter_luid(dev)
         }
         let caps = default_device_caps()
-        st.backend = .Some(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
+        st.backend.push(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
         st.external_backend = false
         st.refresh_device_caps()
         created_backend = true
     } else {
-        let r = match st.backend {
+        let r = match st.backend.get_view(0) {
             .Some(be) => be.dev.device_removed_reason()
             .None => S_OK
         }

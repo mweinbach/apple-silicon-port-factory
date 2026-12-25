@@ -738,7 +738,10 @@ pub struct D3d12ComState {
     pub trace_enabled: bool = false
     /// Active binary trace recorder (`None` when `trace_enabled == false`).
     pub trace: Option<D3d12TraceRecorder> = .None
-    pub backend: Option<D3d12Backend>
+    /// 0-or-1-element heap-backed slot holding the active `D3d12Backend` so hot
+    /// paths borrow `backend[0]` in place via `with_backend_mut` without moving
+    /// the ~2.8 KiB struct.
+    pub backend: Vec<D3d12Backend>
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +1031,7 @@ pub fn D3d12ComState.new_at(
         layers: LayerRegistry.new()
         trace_enabled: false
         trace: .None
-        backend: .None
+        backend: []
     }
 }
 
@@ -1043,7 +1046,7 @@ pub fn D3d12ComState.new_with_backend(
     let st = D3d12ComState.new()?
     let luid = if adapter_luid == 0 { derive_adapter_luid(dev) } else { adapter_luid }
     let caps = d3d12_extras.device_caps_from_core(dev)
-    st.backend = .Some(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
+    st.backend.push(D3d12Backend { dev: move dev, psos: move psos, cmd: move cmd, adapter_luid: luid, caps })
     st.external_backend = true
     st
 }
@@ -1063,13 +1066,19 @@ pub fn D3d12ComState.refresh_device_caps(
     mut st: D3d12ComState,
 ) needs { d3d12_resources.GpuSys } {
     if st.caps_overridden { return }
-    let .Some(be) = take_backend(mut st) else { return }
-    if probe_device_caps(be.dev) is .Some((gc, _)) {
-        be.caps = gc.to_d3d12_caps_with_dxr(st.dxr_enabled)
+    let dxr = st.dxr_enabled
+    let probed = with_backend_mut(mut st.backend, { mut be =>
+        if probe_device_caps(be.dev) is .Some((gc, _)) {
+            be.caps = gc.to_d3d12_caps_with_dxr(dxr)
+            Option.Some(gc)
+        } else {
+            Option.None
+        }
+    })
+    if probed is .Some(.Some(gc)) {
         st.gpu_caps = .Some(gc)
         st.caps_probed = true
     }
-    put_backend(mut st, move be)
 }
 
 /// Enable or disable advertising hardware DXR (`D3D12_RAYTRACING_TIER_1_1`)
@@ -1078,23 +1087,23 @@ pub fn D3d12ComState.refresh_device_caps(
 pub fn D3d12ComState.set_dxr_enabled(mut st: D3d12ComState, enabled: bool) {
     st.dxr_enabled = enabled
     if st.caps_overridden { return }
-    let .Some(be) = take_backend(mut st) else { return }
-    if st.gpu_caps is .Some(gc) {
-        be.caps = gc.to_d3d12_caps_with_dxr(enabled)
-    } else {
-        be.caps.raytracing_tier = d3d12_extras.device_caps_from_core_with_dxr(be.dev, enabled).raytracing_tier
-    }
-    put_backend(mut st, move be)
+    let gpu_caps = st.gpu_caps
+    let _ = with_backend_mut(mut st.backend, { mut be =>
+        if gpu_caps is .Some(gc) {
+            be.caps = gc.to_d3d12_caps_with_dxr(enabled)
+        } else {
+            be.caps.raytracing_tier = d3d12_extras.device_caps_from_core_with_dxr(be.dev, enabled).raytracing_tier
+        }
+    })
 }
 
 /// Explicitly override `DeviceCaps` (e.g. for deterministic unit tests);
 /// disables automatic overwriting by `refresh_device_caps`.
 pub fn D3d12ComState.set_device_caps(mut st: D3d12ComState, caps: d3d12_types.DeviceCaps) {
     st.caps_overridden = true
-    if take_backend(mut st) is .Some(be) {
+    let _ = with_backend_mut(mut st.backend, { mut be =>
         be.caps = caps
-        put_backend(mut st, move be)
-    }
+    })
 }
 
 /// Return the last probed `GpuDeviceCaps`, if any.
@@ -1105,12 +1114,8 @@ pub fn D3d12ComState.gpu_caps(st: D3d12ComState) -> Option<d3d12_extras.GpuDevic
 /// Override the `LUID` returned by `ID3D12Device::GetAdapterLuid` when non-zero.
 pub fn D3d12ComState.set_adapter_luid(mut st: D3d12ComState, luid: u64) {
     st.adapter_luid_override = luid
-    if std.mem.replace(mut st.backend, .None) is .Some(be) {
-        let next = move be
-        if luid != 0 {
-            next.adapter_luid = luid
-        }
-        st.backend = .Some(move next)
+    if luid != 0 && !st.backend.is_empty() {
+        st.backend[0].adapter_luid = luid
     }
 }
 
@@ -1147,12 +1152,18 @@ priv fn derive_adapter_luid(dev: d3d12_resources.D3d12Device) -> u64 {
     }
 }
 
-priv fn take_backend(mut st: D3d12ComState) -> Option<D3d12Backend> {
-    std.mem.replace(mut st.backend, .None)
+/// Run `f` with an exclusive in-place borrow of the active `D3d12Backend`
+/// (element `0` of `backend`) without moving the ~2.8 KiB struct.
+pub fn with_backend_mut<R: ?Discard>(
+    mut backend: Vec<D3d12Backend>,
+    f: (mut D3d12Backend) -> R from { f },
+) -> Option<R> {
+    if backend.is_empty() { return .None }
+    .Some(f(mut backend[0]))
 }
 
-priv fn put_backend(mut st: D3d12ComState, move be: D3d12Backend) {
-    st.backend = .Some(move be)
+priv fn take_backend(mut st: D3d12ComState) -> Option<D3d12Backend> {
+    (try st.backend.pop()).ok()
 }
 
 priv fn destroy_backend(move be: D3d12Backend) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
@@ -1563,29 +1574,25 @@ priv fn com_finalize_payload(
             }
         }
         .Queue(q) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_cmd_cleanup(try be.cmd.destroy_command_queue(q.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .Allocator(a) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_cmd_cleanup(try be.cmd.destroy_command_allocator(a.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .CmdList(cl) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .Resource(r) => {
             if r.owned {
-                if take_backend(mut st) is .Some(be) {
+                let _ = with_backend_mut(mut st.backend, { mut be =>
                     ignore_res_cleanup(try be.dev.destroy_resource(r.id))
-                    put_backend(mut st, move be)
-                }
+                })
             } else {
                 let key = r.id.to_raw()
                 if st.external_res_va.lookup(key) is .Some(va) && va == guest_va {
@@ -1594,52 +1601,44 @@ priv fn com_finalize_payload(
             }
         }
         .Heap(hp) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_res_cleanup(try be.dev.destroy_heap(hp.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .DescHeap(dh) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_res_cleanup(try be.dev.destroy_descriptor_heap(dh.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .Fence(f) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 ignore_res_cleanup(try be.dev.destroy_fence(f.id))
-                put_backend(mut st, move be)
-            }
+            })
         }
         .GraphicsPso(p) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 let _ = be.psos.release_graphics_pso(p.id)
-                put_backend(mut st, move be)
-            }
+            })
         }
         .ComputePso(p) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 let _ = be.psos.release_compute_pso(p.id)
-                put_backend(mut st, move be)
-            }
+            })
         }
         .MeshPso(p) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 let _ = be.psos.release_mesh_pso(p.id)
-                put_backend(mut st, move be)
-            }
+            })
         }
         .RootSig(rs) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 let _ = be.psos.release_root_signature(rs.id)
-                put_backend(mut st, move be)
-            }
+            })
         }
         .QueryHeap(qh) => {
-            if take_backend(mut st) is .Some(be) {
+            let _ = with_backend_mut(mut st.backend, { mut be =>
                 qh.destroy(mut be.dev)
-                put_backend(mut st, move be)
-            }
+            })
         }
         .StateObject(sd) => {
             let tmp = move sd
@@ -2058,7 +2057,7 @@ priv fn apply_debug_label(
     if res_id.is_none() && heap_id.is_none() {
         return
     }
-    if st.backend is .Some(be) {
+    if st.backend.get_view(0) is .Some(be) {
         if res_id is .Some(rid) {
             try {
                 be.dev.get_resource(rid)?.set_label(label)?

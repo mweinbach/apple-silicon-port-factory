@@ -1133,6 +1133,7 @@ priv struct SharedMeta {
     hdc_to_hwnd: Map<u64, u64>
     d3d12_trace_path: Option<str>
     d3d12_behaviors: Option<str>
+    icb_tracker: IcbReclaimTracker = IcbReclaimTracker {}
     dpapi_keychain: bool
     pending_audio_notifies: Vec<PendingAudioNotify>
     last_pso_tick_secs: u64
@@ -5361,6 +5362,22 @@ priv fn dispatch_crt_exec_onexit_table(
     .Continue { rax: rc.cast_unsigned().to_u64() }
 }
 
+priv fn invoke_runner_invalid_param_noinfo(
+    h: RunnerHandle,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let handler: u64 = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let fn_va = win32_crt.active_invalid_param_handler(crt)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+        fn_va
+    } else {
+        0u64
+    }
+    if handler != 0u64 {
+        let a: [u64; 5] = [0u64; 5]
+        let _ = invoke_guest_callback_args(h, handler, a).is_ok()
+    }
+}
+
 priv fn dispatch_crt_call_body(
     h: RunnerHandle,
     id: u32,
@@ -5387,6 +5404,12 @@ priv fn dispatch_crt_call_body(
             let _ = invoke_guest_callback_args(h, handler, a).is_ok()
         }
         return .Continue { rax: 0u64 }
+    }
+    if id == win32_crt.EXP_STD_TYPE_INFO_NAME {
+        let name_va = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+            win32_ucrt_sys.ucrt_std_type_info_name(args.rcx, args.rdx)
+        }
+        return .Continue { rax: name_va }
     }
     if id == win32_crt.EXP_INITTERM {
         win32_crt.crt_initterm(args.rcx, args.rdx)
@@ -5463,6 +5486,8 @@ priv fn dispatch_crt_call_body(
     }
     if id == win32_crt.EXP_RAND_S {
         if args.rcx == 0u64 {
+            set_runner_errno(h, win32_crt.EINVAL)
+            invoke_runner_invalid_param_noinfo(h)
             return .Continue { rax: win32_crt.EINVAL.cast_unsigned().to_u64() }
         }
         let buf: [u8; 4] = [0u8; 4]
@@ -8734,7 +8759,18 @@ priv fn run_guest_call_jit(
                                 low_u32_bits(cpu.xmm_get(3u8).0),
                             )
                             match dispatch_d3d12_va_inplace(h, ext_v[0], target_va, d3d_args, false) {
-                                .Some((.Some(rv), _)) => {
+                                .Some((.Some(rv), _, has_icb)) => {
+                                    if has_icb {
+                                        note_d3d12_icb_call(
+                                            h,
+                                            ext_v[0],
+                                            target_va,
+                                            d3d_args.rcx,
+                                            d3d_args.rdx,
+                                            d3d_args.r8,
+                                            .Some(rv),
+                                        )
+                                    }
                                     if target_va == d3d_fence_sig {
                                         wake_fence_watcher(h)
                                     }
@@ -9933,6 +9969,7 @@ priv fn execute_mapped_guest(
     let cpu = x86_cpu.Cpu.new()
     cpu.write_gpr(.RSP, stack_base)
     cpu.jx.teb = teb_va
+    init_w1_standard_streams(handle)
 
     // 1. Run `mapper.init_plan()` (TLS callbacks & `DllMain(DLL_PROCESS_ATTACH)`).
     let init_stop = run_pending_init_entries(handle, mut cpu)
@@ -10686,6 +10723,10 @@ priv fn run_config_inner(
         eff_cpus,
     )
     defer destroy_w1_init_bundle(mut w1_bundle)
+    if std.mem.take(mut msvcp_opt) is .Some(ms) {
+        apply_w1_msvcp_overrides(mut ms, w1_bundle.msvcp_data_overrides.view_of(), w1_bundle.msvcp_locale_slots.view_of())
+        msvcp_opt = .Some(move ms)
+    }
     let w2_bundle = empty_w2_init_bundle()
     defer destroy_w2_init_bundle(mut w2_bundle)
     init_and_register_w_direct(pa_range, mut mapper.registry, mut w2_bundle)

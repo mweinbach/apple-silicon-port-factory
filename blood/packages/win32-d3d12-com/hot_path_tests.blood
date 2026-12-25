@@ -294,7 +294,7 @@ test "live gpu direct copy descriptors and draw dispatch parity with trace" {
         }
         let gkey = gdesc.cache_key()
         let ckey = cdesc.cache_key()
-        let built_pair: Option<(d3d12_pipeline.GraphicsPipeline, d3d12_pipeline.ComputePipeline)> = match st.backend {
+        let built_pair: Option<(d3d12_pipeline.GraphicsPipeline, d3d12_pipeline.ComputePipeline)> = match st.backend.get_view(0) {
             .Some(be) => {
                 let mtl = be.dev.mtl_device()?
                 let gp = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl, gdesc)?
@@ -370,27 +370,30 @@ test "live gpu direct copy descriptors and draw dispatch parity with trace" {
         let .Some(stage_dh) = lookup_desc_heap(st, stage_h) else { fail port_guest_mem.MemError.InvalidArgument }
         let .Some(dir_dh) = lookup_desc_heap(st, sv_dir_h) else { fail port_guest_mem.MemError.InvalidArgument }
         let .Some(ref_dh) = lookup_desc_heap(st, sv_ref_h) else { fail port_guest_mem.MemError.InvalidArgument }
-        let .Some(be) = take_backend(mut st) else { fail port_guest_mem.MemError.InvalidArgument }
-        be.dev.copy_descriptors_simple(
-            4u32,
-            d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu },
-            d3d12_resources.CpuDescriptorHandle { ptr: stage_cpu },
-            0u32,
-        )?
-        be.dev.copy_descriptors_by_id(2u32, ref_dh.id, 4u32, stage_dh.id, 2u32, 0u32)?
-        be.dev.copy_descriptors_by_id(1u32, ref_dh.id, 6u32, stage_dh.id, 0u32, 0u32)?
-        for i in 0u64..7u64 {
-            let e_dir = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_dir_cpu + inc * i })?
-            let e_ref = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu + inc * i })?
-            assert e_dir == e_ref
-        }
-        let d_meta2 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(2u32)
-        let r_meta2 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(2u32)
-        assert d_meta2.is_some() && d_meta2 == r_meta2
-        let d_meta4 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(4u32)
-        let r_meta4 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(4u32)
-        assert d_meta4.is_some() && d_meta4 == r_meta4
-        put_backend(mut st, move be)
+        let .Some(copy_ok) = with_backend_mut(mut st.backend, { mut be =>
+            try {
+                be.dev.copy_descriptors_simple(
+                    4u32,
+                    d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu },
+                    d3d12_resources.CpuDescriptorHandle { ptr: stage_cpu },
+                    0u32,
+                )?
+                be.dev.copy_descriptors_by_id(2u32, ref_dh.id, 4u32, stage_dh.id, 2u32, 0u32)?
+                be.dev.copy_descriptors_by_id(1u32, ref_dh.id, 6u32, stage_dh.id, 0u32, 0u32)?
+                for i in 0u64..7u64 {
+                    let e_dir = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_dir_cpu + inc * i })?
+                    let e_ref = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: sv_ref_cpu + inc * i })?
+                    assert e_dir == e_ref
+                }
+                let d_meta2 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(2u32)
+                let r_meta2 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(2u32)
+                assert d_meta2.is_some() && d_meta2 == r_meta2
+                let d_meta4 = be.dev.get_desc_heap(dir_dh.id)?.uav_metadata(4u32)
+                let r_meta4 = be.dev.get_desc_heap(ref_dh.id)?.uav_metadata(4u32)
+                assert d_meta4.is_some() && d_meta4 == r_meta4
+            }
+        }) else { fail port_guest_mem.MemError.InvalidArgument }
+        copy_ok?
 
         // 3. DrawInstanced (12), DrawIndexedInstanced (13), Dispatch (14) with dirty root args.
         let rtv_arr = base + 0x1900
@@ -505,7 +508,7 @@ test "live gpu async mesh pso prepare compile adopt cache hit and trace" {
             .Done(_) => fail port_guest_mem.MemError.InvalidArgument
         }
         assert st.pending_pso_rs.len() == 1u64
-        let built_opt: Option<d3d12_pipeline.MeshPipeline> = match st.backend {
+        let built_opt: Option<d3d12_pipeline.MeshPipeline> = match st.backend.get_view(0) {
             .Some(be) => {
                 let mtl = be.dev.mtl_device()?
                 .Some(d3d12_pipeline.MeshPipeline.create_on_device(mtl, mdesc)?)
@@ -537,7 +540,7 @@ test "live gpu async mesh pso prepare compile adopt cache hit and trace" {
         )
         assert prep2 is .Done(hr) && hr == S_OK
         assert port_guest_mem.GuestMemSys.rd_u64(out2_va) != 0u64
-        let (cnt_after, hits_after) = match st.backend {
+        let (cnt_after, hits_after) = match st.backend.get_view(0) {
             .Some(be) => (be.psos.mesh_pso_count(), be.psos.mesh_pso_hits())
             .None => (0u64, 0u64)
         }
@@ -593,7 +596,7 @@ test "live gpu async mesh pso prepare compile adopt cache hit and trace" {
             .CompileMesh { key, desc } => (key, move desc)
             _ => fail port_guest_mem.MemError.InvalidArgument
         }
-        let sbuilt: Option<d3d12_pipeline.MeshPipeline> = match st.backend {
+        let sbuilt: Option<d3d12_pipeline.MeshPipeline> = match st.backend.get_view(0) {
             .Some(be) => {
                 let mtl = be.dev.mtl_device()?
                 .Some(d3d12_pipeline.MeshPipeline.create_on_device(mtl, sdesc2)?)
@@ -1155,7 +1158,7 @@ test "dxr state object live subobjects associations tlas_va release and 32 vb sl
         let (assoc_n, compiled, has_rt) = match st.slots[so_h.index().to_u64()].entry {
             .Some(e) => match e.payload {
                 .StateObject(sd) => {
-                    let rt_ok = match st.backend {
+                    let rt_ok = match st.backend.get_view(0) {
                         .Some(be) => (try d3d12_extras.device_supports_raytracing(be.dev)).ok() ?? false
                         .None => false
                     }
@@ -1210,7 +1213,7 @@ test "dxr state object live subobjects associations tlas_va release and 32 vb sl
             let _ = call_vtbl(mut st, cl, 72, bd, 0u64, 0u64, rsp)
             let _ = call_vtbl(mut st, cl, 29, global_rs_va, 0u64, 0u64, rsp)
             let _ = call_vtbl(mut st, cl, 39, 0u64, tlas_va, 0u64, rsp)
-            let resolved = match (lookup_cmdlist(st, cl), st.backend) {
+            let resolved = match (lookup_cmdlist(st, cl), st.backend.get_view(0)) {
                 (.Some((_, cld)), .Some(be)) => resolve_tlas_va_for_dispatch_rays(be, cld.id, st.rt_accels)
                 _ => 0u64
             }
@@ -1240,9 +1243,9 @@ test "dxr state object live subobjects associations tlas_va release and 32 vb sl
         assert iid_id3d12_pipeline_state().write_guest(iid_va)
         assert call_vtbl(mut st, dev, 11, cdesc_va, iid_va, out_va, rsp) == S_OK.to_u64()
         let cpso_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
-        let want_icb = match st.backend { .Some(be) => pso_support_icb(be.dev), .None => false }
+        let want_icb = match st.backend.get_view(0) { .Some(be) => pso_support_icb(be.dev), .None => false }
         let got_icb = if st.resolve_handle(cpso_va) is .Some(ch) && st.slots[ch.index().to_u64()].entry is .Some(ce) {
-            match (ce.payload, st.backend) {
+            match (ce.payload, st.backend.get_view(0)) {
                 (.ComputePso(cp), .Some(be)) => be.psos.compute_pso_supports_icb(cp.id)
                 _ => false
             }

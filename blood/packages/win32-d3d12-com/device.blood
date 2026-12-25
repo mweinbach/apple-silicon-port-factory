@@ -194,19 +194,38 @@ priv fn read_depth_stencil_desc(addr: u64) -> d3d12_pipeline.D3dDepthStencilDesc
     }
 }
 
+priv fn resolve_root_sig_id_opt(
+    st: D3d12ComState,
+    rs_va: u64,
+) -> Result<Option<d3d12_pipeline.RootSigId>, u32> needs { port_guest_mem.GuestMemSys } {
+    if rs_va == 0 {
+        return .Ok(.None)
+    }
+    let .Some(rs_id) = resolve_root_sig_id(st, rs_va) else { return .Err(E_INVALIDARG) }
+    .Ok(.Some(rs_id))
+}
+
+priv fn lookup_root_sig_desc_by_id(
+    psos: d3d12_pipeline.PipelineStore,
+    rs_id_opt: Option<d3d12_pipeline.RootSigId>,
+) -> Result<Option<dxbc_core.RootSignatureDesc>, u32> {
+    let .Some(rs_id) = rs_id_opt else { return .Ok(.None) }
+    match psos.with_root_signature(rs_id, { rs => rs.desc.clone() }) {
+        .Some(d) => .Ok(.Some(move d))
+        .None => .Err(E_INVALIDARG)
+    }
+}
+
 priv fn lookup_root_sig_desc_opt(
     st: D3d12ComState,
     psos: d3d12_pipeline.PipelineStore,
     rs_va: u64,
 ) -> Result<Option<dxbc_core.RootSignatureDesc>, u32> needs { port_guest_mem.GuestMemSys } {
-    if rs_va == 0 {
-        return .Ok(.None)
+    let rs_id_opt = match resolve_root_sig_id_opt(st, rs_va) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
     }
-    let .Some(rs_id) = resolve_root_sig_id(st, rs_va) else { return .Err(E_INVALIDARG) }
-    match psos.with_root_signature(rs_id, { rs => rs.desc.clone() }) {
-        .Some(d) => .Ok(.Some(move d))
-        .None => .Err(E_INVALIDARG)
-    }
+    lookup_root_sig_desc_by_id(psos, rs_id_opt)
 }
 
 fn pso_support_icb(dev: d3d12_resources.D3d12Device) -> bool {
@@ -236,26 +255,23 @@ pub fn device_create_command_queue(
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
     let .Some(desc) = read_command_queue_desc(desc_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let res = try be.cmd.create_command_queue(be.dev, desc, "D3D12CommandQueue")
-    let qid = match res {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let qid = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let qid = match (try be.cmd.create_command_queue(be.dev, desc, "D3D12CommandQueue")) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_cmd_cleanup(try be.cmd.destroy_command_queue(qid))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(qid)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_cmd_cleanup(try be.cmd.destroy_command_queue(qid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Queue(QueueData { id: qid, desc }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -276,26 +292,23 @@ pub fn device_create_command_allocator(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let res = try be.cmd.create_command_allocator_raw(be.dev, list_type)
-    let aid = match res {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let aid = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let aid = match (try be.cmd.create_command_allocator_raw(be.dev, list_type)) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_cmd_cleanup(try be.cmd.destroy_command_allocator(aid))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(aid)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_cmd_cleanup(try be.cmd.destroy_command_allocator(aid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Allocator(AllocatorData { id: aid, list_type }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -336,16 +349,13 @@ priv fn finish_compute_pso_id(
     dh: ComHandle,
     riid_va: u64,
     pp_va: u64,
-    move be: D3d12Backend,
     cid: d3d12_pipeline.ComputePsoId,
     rs_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va == 0 {
-        let _ = be.psos.release_compute_pso(cid)
-        put_backend(mut st, move be)
+        let _ = with_backend_mut(mut st.backend, { mut be => be.psos.release_compute_pso(cid) })
         return S_FALSE
     }
-    put_backend(mut st, move be)
     let root_signature_va = retain_pso_root_sig(mut st, rs_va)
     com_finish_create(mut st, this_va, dh, .ComputePso(ComputePsoData { id: cid, root_signature_va }), riid_va, pp_va)
 }
@@ -356,16 +366,13 @@ priv fn finish_graphics_pso_id(
     dh: ComHandle,
     riid_va: u64,
     pp_va: u64,
-    move be: D3d12Backend,
     gid: d3d12_pipeline.GraphicsPsoId,
     rs_va: u64,
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     if pp_va == 0 {
-        let _ = be.psos.release_graphics_pso(gid)
-        put_backend(mut st, move be)
+        let _ = with_backend_mut(mut st.backend, { mut be => be.psos.release_graphics_pso(gid) })
         return S_FALSE
     }
-    put_backend(mut st, move be)
     let root_signature_va = retain_pso_root_sig(mut st, rs_va)
     com_finish_create(mut st, this_va, dh, .GraphicsPso(GraphicsPsoData { id: gid, root_signature_va }), riid_va, pp_va)
 }
@@ -386,28 +393,39 @@ pub fn device_adopt_compute_pso(
         pso.close()
         return E_INVALIDARG
     }
-    let .Some(be) = take_backend(mut st) else {
+    if st.backend.is_empty() {
         if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
         pso.close()
         return DXGI_ERROR_DEVICE_REMOVED
     }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        pso.close()
-        put_backend(mut st, move be)
-        if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-        return rem
-    }
-    let cid = match (try be.psos.adopt_compute_pso(key, move pso)) {
-        .Ok(id) => id
-        .Err(e) => {
-            st.last_error_msg = e.message()
-            put_backend(mut st, move be)
-            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-            return e.to_hresult()
+    let pso_slot: Option<d3d12_pipeline.ComputePipeline> = .Some(move pso)
+    let adopt_res: Option<Result<d3d12_pipeline.ComputePsoId, (u32, str)>> = with_backend_mut(mut st.backend, { mut be =>
+        match std.mem.take(mut pso_slot) {
+            .Some(p) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK {
+                    p.close()
+                    Result.Err((rem, ""))
+                } else {
+                    match (try be.psos.adopt_compute_pso(key, move p)) {
+                        .Ok(id) => Result.Ok(id)
+                        .Err(e) => Result.Err((e.to_hresult(), e.message()))
+                    }
+                }
+            }
+            .None => Result.Err((E_FAIL, ""))
         }
+    })
+    let cid = match move adopt_res {
+        .Some(.Ok(id)) => id
+        .Some(.Err((hr, msg))) => {
+            if !msg.is_empty() { st.last_error_msg = move msg }
+            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
+            return hr
+        }
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid, rs_va)
+    let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, cid, rs_va)
     if st.trace_enabled {
         trace_finish_pending_compute_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
     }
@@ -430,28 +448,39 @@ pub fn device_adopt_graphics_pso(
         pso.close()
         return E_INVALIDARG
     }
-    let .Some(be) = take_backend(mut st) else {
+    if st.backend.is_empty() {
         if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
         pso.close()
         return DXGI_ERROR_DEVICE_REMOVED
     }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        pso.close()
-        put_backend(mut st, move be)
-        if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-        return rem
-    }
-    let gid = match (try be.psos.adopt_graphics_pso(key, move pso)) {
-        .Ok(id) => id
-        .Err(e) => {
-            st.last_error_msg = e.message()
-            put_backend(mut st, move be)
-            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
-            return e.to_hresult()
+    let pso_slot: Option<d3d12_pipeline.GraphicsPipeline> = .Some(move pso)
+    let adopt_res: Option<Result<d3d12_pipeline.GraphicsPsoId, (u32, str)>> = with_backend_mut(mut st.backend, { mut be =>
+        match std.mem.take(mut pso_slot) {
+            .Some(p) => {
+                let rem = check_device_alive_or_removed(be)
+                if rem != S_OK {
+                    p.close()
+                    Result.Err((rem, ""))
+                } else {
+                    match (try be.psos.adopt_graphics_pso(key, move p)) {
+                        .Ok(id) => Result.Ok(id)
+                        .Err(e) => Result.Err((e.to_hresult(), e.message()))
+                    }
+                }
+            }
+            .None => Result.Err((E_FAIL, ""))
         }
+    })
+    let gid = match move adopt_res {
+        .Some(.Ok(id)) => id
+        .Some(.Err((hr, msg))) => {
+            if !msg.is_empty() { st.last_error_msg = move msg }
+            if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
+            return hr
+        }
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid, rs_va)
+    let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, gid, rs_va)
     if st.trace_enabled {
         trace_finish_pending_graphics_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
     }
@@ -538,18 +567,17 @@ pub fn device_prepare_graphics_pso(
     let raw_sc = port_guest_mem.GuestMemSys.rd_u32(desc_va + 616)
     let sample_count = if raw_sc == 0 { 1u32 } else { raw_sc }
 
-    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return .Done(rem)
-    }
-    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-        .Ok(d) => move d
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return .Done(hr)
+    let (rs_desc, support_icb) = match st.backend.get_view(0) {
+        .Some(be) => {
+            let rem = check_device_alive_or_removed(be)
+            if rem != S_OK { return .Done(rem) }
+            let rsd = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                .Ok(d) => move d
+                .Err(hr) => return .Done(hr)
+            }
+            (move rsd, pso_support_icb(be.dev))
         }
+        .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
     }
     let pso_desc = d3d12_pipeline.GraphicsPipelineDesc {
         vs: move vs
@@ -569,12 +597,15 @@ pub fn device_prepare_graphics_pso(
         topology_type
         strip_cut_value
         sample_count
-        support_icb: pso_support_icb(be.dev)
+        support_icb
     }
     let key = pso_desc.cache_key()
-    match (try be.psos.try_retain_graphics_pso(key)) {
+    let .Some(hit_res) = with_backend_mut(mut st.backend, { mut be =>
+        try be.psos.try_retain_graphics_pso(key)
+    }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    match hit_res {
         .Ok(.Some(gid)) => {
-            let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid, rs_va)
+            let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, gid, rs_va)
             if st.trace_enabled && hr == S_OK {
                 let pso_va = trace_created_va(hr, pp_va)
                 if pso_va != 0u64 {
@@ -588,7 +619,6 @@ pub fn device_prepare_graphics_pso(
             .Done(hr)
         }
         .Ok(.None) => {
-            put_backend(mut st, move be)
             let pk = PsoPendingKey { key, pp_va }
             store_pending_pso_rs(mut st, pk, rs_va)
             if st.trace_enabled {
@@ -602,7 +632,6 @@ pub fn device_prepare_graphics_pso(
         }
         .Err(e) => {
             st.last_error_msg = e.message()
-            put_backend(mut st, move be)
             .Done(e.to_hresult())
         }
     }
@@ -625,13 +654,15 @@ priv fn finish_prepared_pso(
                 if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                 return E_INVALIDARG
             }
-            let .Some(be) = take_backend(mut st) else {
+            let .Some(cres) = with_backend_mut(mut st.backend, { mut be =>
+                try be.psos.create_compute_pso(desc)
+            }) else {
                 if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                 return DXGI_ERROR_DEVICE_REMOVED
             }
-            match (try be.psos.create_compute_pso(desc)) {
+            match cres {
                 .Ok(cid) => {
-                    let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid, rs_va)
+                    let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, cid, rs_va)
                     if st.trace_enabled {
                         trace_finish_pending_compute_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
                     }
@@ -639,7 +670,6 @@ priv fn finish_prepared_pso(
                 }
                 .Err(e) => {
                     st.last_error_msg = e.message()
-                    put_backend(mut st, move be)
                     if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                     e.to_hresult()
                 }
@@ -652,13 +682,15 @@ priv fn finish_prepared_pso(
                 if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                 return E_INVALIDARG
             }
-            let .Some(be) = take_backend(mut st) else {
+            let .Some(gres) = with_backend_mut(mut st.backend, { mut be =>
+                try be.psos.create_graphics_pso(desc)
+            }) else {
                 if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                 return DXGI_ERROR_DEVICE_REMOVED
             }
-            match (try be.psos.create_graphics_pso(desc)) {
+            match gres {
                 .Ok(gid) => {
-                    let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, gid, rs_va)
+                    let hr = finish_graphics_pso_id(mut st, this_va, dh, riid_va, pp_va, gid, rs_va)
                     if st.trace_enabled {
                         trace_finish_pending_graphics_pso(mut st, this_va, pk, trace_created_va(hr, pp_va))
                     }
@@ -666,7 +698,6 @@ priv fn finish_prepared_pso(
                 }
                 .Err(e) => {
                     st.last_error_msg = e.message()
-                    put_backend(mut st, move be)
                     if st.trace_enabled { trace_drop_pending_pso(mut st, pk) }
                     e.to_hresult()
                 }
@@ -706,28 +737,30 @@ pub fn device_prepare_compute_pso(
         .Ok(.None) => return .Done(E_INVALIDARG)
         .Err(hr) => return .Done(hr)
     }
-    let .Some(be) = take_backend(mut st) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return .Done(rem)
-    }
-    let rs_desc = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
-        .Ok(d) => move d
-        .Err(hr) => {
-            put_backend(mut st, move be)
-            return .Done(hr)
+    let (rs_desc, support_icb) = match st.backend.get_view(0) {
+        .Some(be) => {
+            let rem = check_device_alive_or_removed(be)
+            if rem != S_OK { return .Done(rem) }
+            let rsd = match lookup_root_sig_desc_opt(st, be.psos, rs_va) {
+                .Ok(d) => move d
+                .Err(hr) => return .Done(hr)
+            }
+            (move rsd, pso_support_icb(be.dev))
         }
+        .None => return .Done(DXGI_ERROR_DEVICE_REMOVED)
     }
     let pso_desc = d3d12_pipeline.ComputePipelineDesc {
         shader: move cs
         root_signature: move rs_desc
-        support_icb: pso_support_icb(be.dev)
+        support_icb
     }
     let key = pso_desc.cache_key()
-    match (try be.psos.try_retain_compute_pso(key)) {
+    let .Some(hit_res) = with_backend_mut(mut st.backend, { mut be =>
+        try be.psos.try_retain_compute_pso(key)
+    }) else { return .Done(DXGI_ERROR_DEVICE_REMOVED) }
+    match hit_res {
         .Ok(.Some(cid)) => {
-            let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, move be, cid, rs_va)
+            let hr = finish_compute_pso_id(mut st, this_va, dh, riid_va, pp_va, cid, rs_va)
             if st.trace_enabled && hr == S_OK {
                 let pso_va = trace_created_va(hr, pp_va)
                 if pso_va != 0u64 {
@@ -742,7 +775,6 @@ pub fn device_prepare_compute_pso(
             .Done(hr)
         }
         .Ok(.None) => {
-            put_backend(mut st, move be)
             let pk = PsoPendingKey { key, pp_va }
             store_pending_pso_rs(mut st, pk, rs_va)
             if st.trace_enabled {
@@ -757,7 +789,6 @@ pub fn device_prepare_compute_pso(
         }
         .Err(e) => {
             st.last_error_msg = e.message()
-            put_backend(mut st, move be)
             .Done(e.to_hresult())
         }
     }
@@ -794,25 +825,23 @@ pub fn device_create_command_list(
     }
     let .Some(alloc_id) = resolve_allocator_id(st, alloc_va) else { return E_INVALIDARG }
     let .Some(pso_id) = resolve_pso_id(st, init_pso_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let cl_id = match (try be.cmd.create_command_list(be.dev, list_type, alloc_id, pso_id)) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let cl_id = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let cl_id = match (try be.cmd.create_command_list(be.dev, list_type, alloc_id, pso_id)) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl_id))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(cl_id)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl_id))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let data = CmdListData {
         id: cl_id
         list_type: raw_type
@@ -853,25 +882,23 @@ pub fn device_create_command_list1(
         .Ok(t) => t
         .Err(e) => return e.to_hresult()
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let cl_id = match (try be.cmd.create_command_list_closed(be.dev, list_type)) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let cl_id = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let cl_id = match (try be.cmd.create_command_list_closed(be.dev, list_type)) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl_id))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(cl_id)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_cmd_cleanup(try be.cmd.destroy_command_list(cl_id))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let data = CmdListData {
         id: cl_id
         list_type: raw_type
@@ -909,7 +936,7 @@ pub fn device_check_feature_support(
         return E_INVALIDARG
     }
     let .Some(buf) = read_guest_bytes(data_va, sz) else { return E_INVALIDARG }
-    let caps = match st.backend {
+    let caps = match st.backend.get_view(0) {
         .Some(be) => be.caps
         .None => return DXGI_ERROR_DEVICE_REMOVED
     }
@@ -968,36 +995,35 @@ pub fn device_create_descriptor_heap(
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
     let .Some(desc) = read_descriptor_heap_desc(desc_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let id = match (try be.dev.create_descriptor_heap(desc, "D3D12DescriptorHeap")) {
-        .Ok(h) => h
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let trace_on = st.trace_enabled
+    let (id, cpu_start, gpu_start) = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let id = match (try be.dev.create_descriptor_heap(desc, "D3D12DescriptorHeap")) {
+            .Ok(h) => h
+            .Err(e) => return Result.Err(e.to_hresult())
         }
-    }
-    if pp_va == 0 {
-        ignore_res_cleanup(try be.dev.destroy_descriptor_heap(id))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    let (cpu_start, gpu_start): (u64, u64) = if st.trace_enabled {
-        match (try be.dev.get_desc_heap(id)) {
-            .Ok(hv) => (
-                hv.cpu_descriptor_handle_for_heap_start().ptr,
-                hv.gpu_descriptor_handle_for_heap_start().ptr,
-            )
-            .Err(_) => (0u64, 0u64)
+        if pp_va == 0 {
+            ignore_res_cleanup(try be.dev.destroy_descriptor_heap(id))
+            return Result.Err(S_FALSE)
         }
-    } else {
-        (0u64, 0u64)
+        let (cpu_start, gpu_start): (u64, u64) = if trace_on {
+            match (try be.dev.get_desc_heap(id)) {
+                .Ok(hv) => (
+                    hv.cpu_descriptor_handle_for_heap_start().ptr,
+                    hv.gpu_descriptor_handle_for_heap_start().ptr,
+                )
+                .Err(_) => (0u64, 0u64)
+            }
+        } else {
+            (0u64, 0u64)
+        }
+        Result.Ok((id, cpu_start, gpu_start))
+    }) {
+        .Some(.Ok(v)) => v
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .DescHeap(DescHeapData { id, desc }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1039,25 +1065,23 @@ pub fn device_create_root_signature(
         return E_INVALIDARG
     }
     let .Some(bytes) = read_guest_bytes(blob_va, blob_len) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let rsid = match (try be.psos.create_root_signature_from_blob(bytes.view_of())) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let rsid = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let rsid = match (try be.psos.create_root_signature_from_blob(bytes.view_of())) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            let _ = be.psos.release_root_signature(rsid)
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(rsid)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        let _ = be.psos.release_root_signature(rsid)
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .RootSig(RootSigData { id: rsid }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1087,9 +1111,10 @@ pub fn device_create_cbv(
         let .Some(d) = read_cbv_desc(desc_va) else { return }
         .Some(d)
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_cbv(desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_cbv(desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled {
         let (buffer_location, size) = if desc_va != 0u64 {
             (port_guest_mem.GuestMemSys.rd_u64(desc_va), port_guest_mem.GuestMemSys.rd_u32(desc_va + 8u64))
@@ -1122,9 +1147,10 @@ pub fn device_create_srv(
             .Err(_) => return
         }
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_srv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_srv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_srv(mut st, res_va, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }
@@ -1152,9 +1178,10 @@ pub fn device_create_uav(
             .Err(_) => return
         }
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_uav(res_opt, ctr_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_uav(res_opt, ctr_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_uav(mut st, res_va, counter_va, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }
@@ -1180,9 +1207,10 @@ pub fn device_create_rtv(
             .Err(_) => return
         }
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_rtv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_rtv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_rtv(mut st, res_va, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }
@@ -1208,9 +1236,10 @@ pub fn device_create_dsv(
             .Err(_) => return
         }
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_dsv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_dsv(res_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_dsv(mut st, res_va, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }
@@ -1226,9 +1255,10 @@ pub fn device_create_sampler(
         return
     }
     let .Some(desc) = read_sampler_desc(desc_va) else { return }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.create_sampler(desc, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.create_sampler(desc, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
+        res
+    }) else { return }
     if st.trace_enabled { trace_emit_sampler(mut st, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }
@@ -1277,110 +1307,113 @@ pub fn device_copy_descriptors(
     if st.trace_enabled {
         trace_emit_copy_descriptors(mut st, n_dst, dst_starts_va, dst_sizes_va, n_src, src_starts_va, src_sizes_va, heap_type)
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let di: u64 = 0
-    let doff: u64 = 0
-    let dlen: u64 = match read_range_size(dst_sizes_va, 0) {
-        .Some(v) => v.to_u64()
-        .None => {
-            put_backend(mut st, move be)
-            return
+    let void_errs: Vec<u32> = []
+    let _ = with_backend_mut(mut st.backend, { mut be =>
+        let di: u64 = 0
+        let doff: u64 = 0
+        let dlen: u64 = match read_range_size(dst_sizes_va, 0) {
+            .Some(v) => v.to_u64()
+            .None => return
         }
-    }
-    let dst_base = port_guest_mem.GuestMemSys.rd_u64(dst_starts_va)
-    let src_span = d3d12_resources.CpuHeapSpan.empty()
-    let dst_span = d3d12_resources.CpuHeapSpan.empty()
-    let stop = false
-    for si in 0u64..n_src {
-        if stop { break }
-        let .Some(srem_u32) = read_range_size(src_sizes_va, si) else { break }
-        let srem = srem_u32.to_u64()
-        if srem == 0 { continue }
-        let .Some(sa_ptr) = checked_elem_addr(src_starts_va, si, 8) else { break }
-        let src_base = port_guest_mem.GuestMemSys.rd_u64(sa_ptr)
-        let soff: u64 = 0
-        while srem > 0 {
-            while di < n_dst && doff >= dlen {
-                di += 1
-                doff = 0
-                if di < n_dst {
-                    let .Some(dl) = read_range_size(dst_sizes_va, di) else {
-                        stop = true
-                        break
-                    }
-                    dlen = dl.to_u64()
-                    let .Some(da_ptr) = checked_elem_addr(dst_starts_va, di, 8) else {
-                        stop = true
-                        break
-                    }
-                    dst_base = port_guest_mem.GuestMemSys.rd_u64(da_ptr)
-                }
-            }
-            if stop || di >= n_dst {
-                stop = true
-                break
-            }
-            let chunk = std.num.min(srem, dlen - doff)
-            let .Some(s_addr) = checked_elem_addr(src_base, soff, inc) else {
-                stop = true
-                break
-            }
-            let .Some(d_addr) = checked_elem_addr(dst_base, doff, inc) else {
-                stop = true
-                break
-            }
-            let s_idx_opt = src_span.resolve(s_addr)
-            let s_idx = match s_idx_opt {
-                .Some(idx) => idx
-                .None => match (try be.dev.resolve_cpu_heap_span(
-                    d3d12_resources.CpuDescriptorHandle { ptr: s_addr }, heap_type,
-                )) {
-                    .Ok((sp, idx)) => {
-                        src_span = sp
-                        idx
-                    }
-                    .Err(e) => {
-                        note_void_hr(mut st, e.to_hresult())
-                        soff += chunk
-                        doff += chunk
-                        srem -= chunk
-                        continue
+        let dst_base = port_guest_mem.GuestMemSys.rd_u64(dst_starts_va)
+        let src_span = d3d12_resources.CpuHeapSpan.empty()
+        let dst_span = d3d12_resources.CpuHeapSpan.empty()
+        let stop = false
+        for si in 0u64..n_src {
+            if stop { break }
+            let .Some(srem_u32) = read_range_size(src_sizes_va, si) else { break }
+            let srem = srem_u32.to_u64()
+            if srem == 0 { continue }
+            let .Some(sa_ptr) = checked_elem_addr(src_starts_va, si, 8) else { break }
+            let src_base = port_guest_mem.GuestMemSys.rd_u64(sa_ptr)
+            let soff: u64 = 0
+            while srem > 0 {
+                while di < n_dst && doff >= dlen {
+                    di += 1
+                    doff = 0
+                    if di < n_dst {
+                        let .Some(dl) = read_range_size(dst_sizes_va, di) else {
+                            stop = true
+                            break
+                        }
+                        dlen = dl.to_u64()
+                        let .Some(da_ptr) = checked_elem_addr(dst_starts_va, di, 8) else {
+                            stop = true
+                            break
+                        }
+                        dst_base = port_guest_mem.GuestMemSys.rd_u64(da_ptr)
                     }
                 }
-            }
-            let d_idx_opt = dst_span.resolve(d_addr)
-            let d_idx = match d_idx_opt {
-                .Some(idx) => idx
-                .None => match (try be.dev.resolve_cpu_heap_span(
-                    d3d12_resources.CpuDescriptorHandle { ptr: d_addr }, heap_type,
-                )) {
-                    .Ok((sp, idx)) => {
-                        dst_span = sp
-                        idx
-                    }
-                    .Err(e) => {
-                        note_void_hr(mut st, e.to_hresult())
-                        soff += chunk
-                        doff += chunk
-                        srem -= chunk
-                        continue
+                if stop || di >= n_dst {
+                    stop = true
+                    break
+                }
+                let chunk = std.num.min(srem, dlen - doff)
+                let .Some(s_addr) = checked_elem_addr(src_base, soff, inc) else {
+                    stop = true
+                    break
+                }
+                let .Some(d_addr) = checked_elem_addr(dst_base, doff, inc) else {
+                    stop = true
+                    break
+                }
+                let s_idx_opt = src_span.resolve(s_addr)
+                let s_idx = match s_idx_opt {
+                    .Some(idx) => idx
+                    .None => match (try be.dev.resolve_cpu_heap_span(
+                        d3d12_resources.CpuDescriptorHandle { ptr: s_addr }, heap_type,
+                    )) {
+                        .Ok((sp, idx)) => {
+                            src_span = sp
+                            idx
+                        }
+                        .Err(e) => {
+                            void_errs.push(e.to_hresult())
+                            soff += chunk
+                            doff += chunk
+                            srem -= chunk
+                            continue
+                        }
                     }
                 }
+                let d_idx_opt = dst_span.resolve(d_addr)
+                let d_idx = match d_idx_opt {
+                    .Some(idx) => idx
+                    .None => match (try be.dev.resolve_cpu_heap_span(
+                        d3d12_resources.CpuDescriptorHandle { ptr: d_addr }, heap_type,
+                    )) {
+                        .Ok((sp, idx)) => {
+                            dst_span = sp
+                            idx
+                        }
+                        .Err(e) => {
+                            void_errs.push(e.to_hresult())
+                            soff += chunk
+                            doff += chunk
+                            srem -= chunk
+                            continue
+                        }
+                    }
+                }
+                if (try be.dev.copy_descriptors_by_id_direct(
+                    chunk.to_u32(),
+                    dst_span.id,
+                    d_idx,
+                    src_span.id,
+                    s_idx,
+                    heap_type,
+                )) is .Err(e) {
+                    void_errs.push(e.to_hresult())
+                }
+                soff += chunk
+                doff += chunk
+                srem -= chunk
             }
-            record_res_void(mut st, try be.dev.copy_descriptors_by_id_direct(
-                chunk.to_u32(),
-                dst_span.id,
-                d_idx,
-                src_span.id,
-                s_idx,
-                heap_type,
-            ))
-            soff += chunk
-            doff += chunk
-            srem -= chunk
         }
+    })
+    for hr in void_errs {
+        note_void_hr(mut st, hr)
     }
-    put_backend(mut st, move be)
 }
 
 /// `ID3D12Device::CopyDescriptorsSimple` (slot 24).
@@ -1395,14 +1428,15 @@ pub fn device_copy_descriptors_simple(
     if resolve_device(st, this_va).is_none() || num == 0 || dest_ptr == 0 || src_ptr == 0 {
         return
     }
-    let .Some(be) = take_backend(mut st) else { return }
-    let res = try be.dev.copy_descriptors_simple_direct(
-        num,
-        d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr },
-        d3d12_resources.CpuDescriptorHandle { ptr: src_ptr },
-        heap_type,
-    )
-    put_backend(mut st, move be)
+    let .Some(res) = with_backend_mut(mut st.backend, { mut be =>
+        let res = try be.dev.copy_descriptors_simple_direct(
+            num,
+            d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr },
+            d3d12_resources.CpuDescriptorHandle { ptr: src_ptr },
+            heap_type,
+        )
+        res
+    }) else { return }
     if st.trace_enabled {
         trace_emit_call(mut st, .CopyDescriptorsSimple { count: num, dest: dest_ptr, src: src_ptr, heap_type })
     }
@@ -1436,7 +1470,7 @@ priv fn compute_alloc_info_common(
         let .Some(d) = read_resource_desc(da) else { return invalid }
         descs.push(d)
     }
-    let res = match st.backend {
+    let res = match st.backend.get_view(0) {
         .Some(be) => try be.dev.get_resource_allocation_info_batch(descs.view_of())
         .None => return invalid
     }
@@ -1543,30 +1577,29 @@ pub fn device_create_committed_resource(
         let .Some(cv) = read_clear_value(clear_va) else { return E_INVALIDARG }
         .Some(cv)
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let rid = match (try be.dev.create_committed_resource(props, heap_flags, desc, initial_state, clear_opt, "")) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let trace_on = st.trace_enabled
+    let (rid, gpu_va) = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let rid = match (try be.dev.create_committed_resource(props, heap_flags, desc, initial_state, clear_opt, "")) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_res_cleanup(try be.dev.destroy_resource(rid))
+            return Result.Err(S_FALSE)
+        }
+        let gpu_va: u64 = if trace_on {
+            match (try be.dev.get_resource(rid)) { .Ok(rv) => rv.gpu_virtual_address(), .Err(_) => 0u64 }
+        } else {
+            0u64
+        }
+        Result.Ok((rid, gpu_va))
+    }) {
+        .Some(.Ok(v)) => v
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_res_cleanup(try be.dev.destroy_resource(rid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    let gpu_va: u64 = if st.trace_enabled {
-        match (try be.dev.get_resource(rid)) { .Ok(rv) => rv.gpu_virtual_address(), .Err(_) => 0u64 }
-    } else {
-        0u64
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Resource(ResourceData { id: rid, heap_flags, initial_state, owned: true }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1591,25 +1624,23 @@ pub fn device_create_heap(
     if desc.alignment == 0 {
         desc.alignment = d3d12_resources.DEFAULT_ALIGNMENT
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let hid = match (try be.dev.create_heap(desc, "")) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let hid = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let hid = match (try be.dev.create_heap(desc, "")) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_res_cleanup(try be.dev.destroy_heap(hid))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(hid)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_res_cleanup(try be.dev.destroy_heap(hid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Heap(HeapData { id: hid }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1642,37 +1673,33 @@ pub fn device_create_placed_resource(
         let .Some(cv) = read_clear_value(clear_va) else { return E_INVALIDARG }
         .Some(cv)
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let heap_flags = match (try be.dev.get_heap(heap_id)) {
-        .Ok(h) => h.desc().flags
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let trace_on = st.trace_enabled
+    let (heap_flags, rid, gpu_va) = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let heap_flags = match (try be.dev.get_heap(heap_id)) {
+            .Ok(h) => h.desc().flags
+            .Err(e) => return Result.Err(e.to_hresult())
         }
-    }
-    let rid = match (try be.dev.create_placed_resource(heap_id, heap_offset, desc, initial_state, clear_opt, "")) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+        let rid = match (try be.dev.create_placed_resource(heap_id, heap_offset, desc, initial_state, clear_opt, "")) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_res_cleanup(try be.dev.destroy_resource(rid))
+            return Result.Err(S_FALSE)
+        }
+        let gpu_va: u64 = if trace_on {
+            match (try be.dev.get_resource(rid)) { .Ok(rv) => rv.gpu_virtual_address(), .Err(_) => 0u64 }
+        } else {
+            0u64
+        }
+        Result.Ok((heap_flags, rid, gpu_va))
+    }) {
+        .Some(.Ok(v)) => v
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_res_cleanup(try be.dev.destroy_resource(rid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    let gpu_va: u64 = if st.trace_enabled {
-        match (try be.dev.get_resource(rid)) { .Ok(rv) => rv.gpu_virtual_address(), .Err(_) => 0u64 }
-    } else {
-        0u64
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Resource(ResourceData { id: rid, heap_flags, initial_state, owned: true }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1721,12 +1748,13 @@ pub fn device_commit_residency_batch(
     if !validate_pageable_array(st, num_objects, objs_va) {
         return E_INVALIDARG
     }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let hr = match (try be.dev.commit_residency()) {
-        .Ok(_) => S_OK
-        .Err(e) => e.to_hresult()
-    }
-    put_backend(mut st, move be)
+    let .Some(hr) = with_backend_mut(mut st.backend, { mut be =>
+        let hr = match (try be.dev.commit_residency()) {
+            .Ok(_) => S_OK
+            .Err(e) => e.to_hresult()
+        }
+        hr
+    }) else { return DXGI_ERROR_DEVICE_REMOVED }
     hr
 }
 
@@ -1741,25 +1769,23 @@ pub fn device_create_fence(
 ) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
     zero_out_ptr(pp_va)
     let .Some(dh) = resolve_device(st, this_va) else { return E_INVALIDARG }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let fid = match (try be.dev.create_fence(initial_value, flags)) {
-        .Ok(id) => id
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let fid = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let fid = match (try be.dev.create_fence(initial_value, flags)) {
+            .Ok(id) => id
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            ignore_res_cleanup(try be.dev.destroy_fence(fid))
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(fid)
+    }) {
+        .Some(.Ok(id)) => id
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        ignore_res_cleanup(try be.dev.destroy_fence(fid))
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .Fence(FenceData { id: fid, flags }), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1779,7 +1805,7 @@ pub fn device_get_device_removed_reason(
     if resolve_device(st, this_va).is_none() {
         return E_INVALIDARG
     }
-    match st.backend {
+    match st.backend.get_view(0) {
         .Some(be) => check_device_alive_or_removed(be)
         .None => DXGI_ERROR_DEVICE_REMOVED
     }
@@ -1880,25 +1906,23 @@ pub fn device_create_query_heap(
         .Err(e) => return e.to_hresult()
     }
     let desc = d3d12_extras.QueryHeapDesc { heap_type, count, node_mask }
-    let .Some(be) = take_backend(mut st) else { return DXGI_ERROR_DEVICE_REMOVED }
-    let rem = check_device_alive_or_removed(be)
-    if rem != S_OK {
-        put_backend(mut st, move be)
-        return rem
-    }
-    let qh = match (try d3d12_extras.QueryHeap.create(mut be.dev, desc, "")) {
-        .Ok(h) => move h
-        .Err(e) => {
-            put_backend(mut st, move be)
-            return e.to_hresult()
+    let qh = match with_backend_mut(mut st.backend, { mut be =>
+        let rem = check_device_alive_or_removed(be)
+        if rem != S_OK { return Result.Err(rem) }
+        let qh = match (try d3d12_extras.QueryHeap.create(mut be.dev, desc, "")) {
+            .Ok(h) => move h
+            .Err(e) => return Result.Err(e.to_hresult())
         }
+        if pp_va == 0 {
+            qh.destroy(mut be.dev)
+            return Result.Err(S_FALSE)
+        }
+        Result.Ok(move qh)
+    }) {
+        .Some(.Ok(h)) => move h
+        .Some(.Err(hr)) => return hr
+        .None => return DXGI_ERROR_DEVICE_REMOVED
     }
-    if pp_va == 0 {
-        qh.destroy(mut be.dev)
-        put_backend(mut st, move be)
-        return S_FALSE
-    }
-    put_backend(mut st, move be)
     let hr = com_finish_create(mut st, this_va, dh, .QueryHeap(move qh), riid_va, pp_va)
     if st.trace_enabled && hr == S_OK {
         let obj = trace_created_va(hr, pp_va)
@@ -1954,7 +1978,7 @@ pub fn device_create_command_signature(
         let .Some(rid) = resolve_root_sig_id(st, rs_va) else { return E_INVALIDARG }
         .Some(rid)
     }
-    let sig = match st.backend {
+    let sig = match st.backend.get_view(0) {
         .Some(be) => {
             let rem = check_device_alive_or_removed(be)
             if rem != S_OK {
@@ -2130,7 +2154,7 @@ pub fn device_get_resource_allocation_info2(
         }
         descs.push(d)
     }
-    let res = match st.backend {
+    let res = match st.backend.get_view(0) {
         .Some(be) => try be.dev.get_resource_allocation_info_batch(descs.view_of())
         .None => {
             let _ = write_alloc_info(ret_va, invalid.0, invalid.1)
@@ -2177,7 +2201,7 @@ pub fn device_get_adapter_luid(
         let luid: u64 = if resolve_device(st, this_va).is_none() {
             0
         } else {
-            match st.backend {
+            match st.backend.get_view(0) {
                 .Some(be) => be.adapter_luid
                 .None => 0
             }
@@ -2209,7 +2233,7 @@ priv fn dispatch_device_slots(
         ).to_u64()
         13 => {
             if !st.caps_probed && !st.caps_overridden {
-                let should_probe = match st.backend {
+                let should_probe = match st.backend.get_view(0) {
                     .Some(be) => be.caps == default_device_caps()
                         || be.caps == d3d12_extras.device_caps_from_core_with_dxr(be.dev, st.dxr_enabled)
                     .None => false

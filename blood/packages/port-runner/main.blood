@@ -1,7 +1,7 @@
 /// Executable entry point for the standalone native ARM64 Blood M1 `port-runner`.
 namespace port_runner
 
-priv layer StdioOutputSink: OutputSink needs { std.sys.Stdio } {
+pub layer StdioOutputSink: OutputSink needs { std.sys.Stdio } {
     fn write_stdout(bytes: [u8]) {
         if bytes.is_empty() { return }
         let _ = (try std.sys.Stdio.write_out(bytes)).is_ok()
@@ -15,6 +15,41 @@ priv layer StdioOutputSink: OutputSink needs { std.sys.Stdio } {
 priv layer RunnerFastExitLive: RunnerFastExit needs { std.sys.ProcSys } {
     fn exit_now(code: u8) {
         std.sys.ProcSys._exit(code.to_i32())
+    }
+}
+
+priv layer RunnerFastExitNoop: RunnerFastExit {
+    fn exit_now(_code: u8) {}
+}
+
+priv fn run_host_body(
+    args: [str],
+    allow_reexec: bool,
+    allow_fast_exit: bool,
+) -> (u8, str) needs { RunnerHostServices, std.sys.Env, std.tasks.Tasks, RunnerFastExit, port_metal4.Metal4Ffi } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let activity_tok = port_metal4.begin_latency_critical_activity()
+    defer port_metal4.end_activity(activity_tok)
+    let env = RunnerEnv.from_host()
+    env.allow_base_reexec = allow_reexec
+    env.allow_fast_timeout_exit = allow_fast_exit
+    env.net_online = match read_opt_env("PORT_NET_OFFLINE") {
+        .Some(v) => !(parse_env_bool(v) ?? false)
+        .None => true
+    }
+    apply_host_bundle_defaults(mut env)
+    let out = run_args_streaming(args, env)
+    (out.exit_code, out.stop_reason)
+}
+
+/// Run the universal runner inside an embedded host (such as `port-ios-host`)
+/// with an explicit argument list, without `execve` base re-exec or hard `_exit`.
+pub fn run_embedded_args(
+    args: [str],
+) -> (u8, str) needs { RunnerHostServices, std.sys.Env, std.tasks.Tasks, port_metal4.Metal4Ffi } {
+    provide { RunnerFastExitNoop } {
+        run_host_body(args, false, false)
     }
 }
 
@@ -50,20 +85,8 @@ pub fn main() -> u8 {
         RunnerFastExitLive,
         StdioOutputSink,
     } {
-        let pool = port_metal4.pool_push()
-        defer port_metal4.pool_pop(pool)
-        let activity_tok = port_metal4.begin_latency_critical_activity()
-        defer port_metal4.end_activity(activity_tok)
         let args = std.os.args()
-        let env = RunnerEnv.from_host()
-        env.allow_base_reexec = true
-        env.allow_fast_timeout_exit = true
-        env.net_online = match read_opt_env("PORT_NET_OFFLINE") {
-            .Some(v) => !(parse_env_bool(v) ?? false)
-            .None => true
-        }
-        apply_host_bundle_defaults(mut env)
-        let out = run_args_streaming(args.view_of(), env)
-        out.exit_code
+        let (code, _) = run_host_body(args.view_of(), true, true)
+        code
     }
 }

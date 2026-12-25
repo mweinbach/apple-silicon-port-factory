@@ -252,13 +252,13 @@ priv fn destroy_ext_cold_inner(
         match move dxgi_opt {
             .Some(dxgi_st) => match move d3d12_opt {
                 .Some(d3d12_st) => {
-                    if std.mem.replace(mut d3d12_st.backend, .None) is .Some(be) {
+                    if (try d3d12_st.backend.pop()).ok() is .Some(be) {
                         if has_upscalers {
                             e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
                             has_upscalers = false
                         }
                         dxgi_st.destroy_with_device(mut be.dev)
-                        d3d12_st.backend = .Some(move be)
+                        d3d12_st.backend.push(move be)
                     } else {
                         dxgi_st.destroy()
                     }
@@ -269,10 +269,10 @@ priv fn destroy_ext_cold_inner(
             }
             .None => if move d3d12_opt is .Some(d3d12_st) {
                 if has_upscalers {
-                    if std.mem.replace(mut d3d12_st.backend, .None) is .Some(be) {
+                    if (try d3d12_st.backend.pop()).ok() is .Some(be) {
                         e.upscalers.with { mut u => destroy_upscaler_table(mut u, mut be.dev) }
                         has_upscalers = false
-                        d3d12_st.backend = .Some(move be)
+                        d3d12_st.backend.push(move be)
                     }
                 }
                 let _ = (try d3d12_st.close_trace()).is_ok()

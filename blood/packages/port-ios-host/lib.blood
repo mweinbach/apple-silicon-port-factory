@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Thin C-ABI `@export` facade matching `ios/PortHost/PortHost-Bridging-Header.h`.
+///
+/// Live bindings:
+/// - `port_ios_abi_version` -> `1`
+/// - `port_ios_has_frame` -> `metal_core.lifecycle.has_frame()`
+/// - `port_ios_set_active` -> `metal_core.lifecycle.set_active(active)`
+/// - `port_ios_drain_gpu` -> `metal_core.lifecycle.drain()`
+/// - `port_ios_set_audio_active` -> `win32_audio.CoreAudioSys.set_session_active(active)`
+/// - `port_ios_request_exit` -> `metal_core.lifecycle.request_shutdown()`
+/// - `port_ios_start_background` -> detached OS thread invoking `port_runner.run_embedded_args`
+/// - `port_ios_error` / `port_ios_log_path` -> process-lifetime borrowed C strings
+///
+/// Honest no-ops (Blood leaf packages do not yet expose UIKit surface/input,
+/// virtual slot-0 gamepad override, rumble callback, or global memory-warning
+/// hooks, and Blood `port-runner` consumes v7 descriptors registered via
+/// `port_static_aot_register_desc` rather than legacy v6 tables):
+/// - `port_ios_attach_surface`, `port_ios_resize_surface`, `port_ios_detach_surface`
+/// - `port_ios_touch_event`, `port_ios_mouse_button`, `port_ios_scroll_wheel`
+/// - `port_ios_key_event`, `port_ios_text_input`, `port_ios_keyboard_state`
+/// - `port_ios_gamepad_state`, `port_ios_set_rumble_callback`, `port_ios_tick`
+/// - `port_ios_memory_warning`, `port_ios_register_static_aot`
+///
+/// Note on static AOT symbols (`_port_static_aot_register_desc` and
+/// `_port_static_aot_host_xfer`): those are already defined with external
+/// visibility in `port-guest-mem` (`guest_mem.c` / `arm64_trampoline.S`). In
+/// `blood 0.0.21`, `--emit staticlib` localizes non-`@export` C/asm symbols
+/// inside `prelink.o`, and `_port_static_aot_host_xfer` preserves `x0..x7` and
+/// `q0..q7` via tail-branching so it cannot be re-expressed as a normal Blood
+/// `@export` function without colliding or clobbering registers; re-exporting
+/// those two symbols requires `blood 0.0.22+` linker-keep support or an
+/// archive-level symbol globalize step when linking `.aot.o` modules.
+namespace port_ios_host
+
+priv const PORT_IOS_ABI_VERSION: u32 = 1u32
+priv const BOOT_THREAD_STACK_BYTES: u64 = 8_388_608u64
+priv const CFG_BUF_CAP: u64 = 4096u64
+
+extern service IosHostShim {
+    fn try_begin_start() -> i32 = "aspf_ios_try_begin_start"
+    fn clear_started() = "aspf_ios_clear_started"
+    fn set_error(@ptr buf: [u8], len: u64) = "aspf_ios_set_error"
+    fn get_error() -> std.ffi.Ptr<u8> = "aspf_ios_get_error"
+    fn get_log_path() -> std.ffi.Ptr<u8> = "aspf_ios_get_log_path"
+    fn clone_cfg(cfg_raw: u64) -> u64 = "aspf_ios_clone_cfg"
+    fn cfg_field(pack_raw: u64, field_idx: u32, @ptr mut out: [u8], cap: u64) -> i64 = "aspf_ios_cfg_field"
+    fn free_cfg(pack_raw: u64) = "aspf_ios_free_cfg"
+    @c_symbol("port_ios_boot_entry") fn boot_entry() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+priv fn read_cfg_opt(pack_raw: u64, field_idx: u32) -> Option<str> needs { IosHostShim } {
+    let buf = Vec.zeroed_u8(CFG_BUF_CAP)
+    let n = IosHostShim.cfg_field(pack_raw, field_idx, mut buf, CFG_BUF_CAP)
+    if n <= 0i64 {
+        return .None
+    }
+    let slice = buf[0u64..n.cast_unsigned()]
+    match (try std.text.from_utf8_slice(slice)) {
+        .Ok(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn record_error(msg: str) needs { IosHostShim } {
+    let bytes = std.bytes.of_str(msg)
+    if !bytes.is_empty() {
+        IosHostShim.set_error(bytes.view_of(), bytes.len())
+    }
+}
+
+@c_fn("port_ios_boot_entry")
+priv fn boot_entry(pack_raw: u64) {
+    provide {
+        IosHostShim,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        port_wave_abi.WaveHostSys,
+        port_runner.RunnerSyms,
+        port_runner.WaveShardFfi,
+        port_runner.StdioOutputSink,
+    } {
+        defer IosHostShim.clear_started()
+        let argv: Vec<str> = []
+        if read_cfg_opt(pack_raw, 2u32) is .Some(manifest) {
+            argv.push("--manifest")
+            argv.push(move manifest)
+        }
+        if read_cfg_opt(pack_raw, 0u32) is .Some(game_dir) {
+            argv.push("--game-dir")
+            argv.push(move game_dir)
+        }
+        if read_cfg_opt(pack_raw, 1u32) is .Some(exe_name) {
+            argv.push("--exe")
+            argv.push(move exe_name)
+        }
+        if read_cfg_opt(pack_raw, 3u32) is .Some(drive_c) {
+            argv.push("--drive-c")
+            argv.push(move drive_c)
+        }
+        IosHostShim.free_cfg(pack_raw)
+        let (code, reason) = port_runner.run_embedded_args(argv.view_of())
+        if code != 0u8 {
+            if reason.is_empty() {
+                record_error("port-runner exited with code $code")
+            } else {
+                record_error(reason)
+            }
+        }
+    }
+}
+
+/// Facade ABI version exported for host sanity checks.
+@export("port_ios_abi_version")
+pub fn port_ios_abi_version() -> u32 {
+    PORT_IOS_ABI_VERSION
+}
+
+/// Start the embedded Blood runner on a detached OS thread.
+/// Returns `0` if started, `-1` if already started, or `-2` if spawning failed.
+@export("port_ios_start_background")
+pub fn port_ios_start_background(cfg_raw: u64) -> i32 {
+    provide { IosHostShim, port_guest_mem.GuestMemSys } {
+        if IosHostShim.try_begin_start() == 0i32 {
+            return -1i32
+        }
+        let pack_raw = IosHostShim.clone_cfg(cfg_raw)
+        if pack_raw == 0u64 {
+            IosHostShim.clear_started()
+            record_error("port-ios-host: failed to allocate boot config")
+            return -2i32
+        }
+        let handle = 0u64
+        let rc = port_guest_mem.GuestMemSys.thr_spawn(
+            mut handle,
+            BOOT_THREAD_STACK_BYTES,
+            1i32,
+            IosHostShim.boot_entry(),
+            pack_raw,
+        )
+        if rc != 0i32 {
+            IosHostShim.free_cfg(pack_raw)
+            IosHostShim.clear_started()
+            record_error("port-ios-host: failed to spawn boot thread (rc=$rc)")
+            return -2i32
+        }
+        0i32
+    }
+}
+
+/// Borrowed boot log path for the lifetime of the process (`NULL` until configured).
+@export("port_ios_log_path")
+pub fn port_ios_log_path() -> std.ffi.Ptr<u8> {
+    provide { IosHostShim } { IosHostShim.get_log_path() }
+}
+
+/// Borrowed fatal error string for the lifetime of the process (`NULL` if none).
+@export("port_ios_error")
+pub fn port_ios_error() -> std.ffi.Ptr<u8> {
+    provide { IosHostShim } { IosHostShim.get_error() }
+}
+
+/// True once `metal_core.lifecycle.presented()` has recorded a frame.
+@export("port_ios_has_frame")
+pub fn port_ios_has_frame() -> bool {
+    provide { port_guest_mem.GuestMemSys } { metal_core.lifecycle.has_frame() }
+}
+
+/// Transition the Metal 4 foreground/background submission gate.
+@export("port_ios_set_active")
+pub fn port_ios_set_active(active: bool) {
+    provide { port_guest_mem.GuestMemSys } { metal_core.lifecycle.set_active(active) }
+}
+
+/// Wait up to `metal_core.lifecycle.DEFAULT_DRAIN_TIMEOUT_MS` for in-flight GPU work.
+@export("port_ios_drain_gpu")
+pub fn port_ios_drain_gpu() {
+    provide { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+        let _ = metal_core.lifecycle.drain()
+    }
+}
+
+/// Activate or deactivate the CoreAudio / AVAudioSession output bridge.
+@export("port_ios_set_audio_active")
+pub fn port_ios_set_audio_active(active: bool) {
+    provide { win32_audio.CoreAudioSys } {
+        let _ = win32_audio.CoreAudioSys.set_session_active(active)
+    }
+}
+
+/// Signal the Metal 4 lifecycle gate to shut down and wake blocked submitters.
+@export("port_ios_request_exit")
+pub fn port_ios_request_exit(_code: u32) {
+    provide { port_guest_mem.GuestMemSys } { metal_core.lifecycle.request_shutdown() }
+}
+
+/// Honest no-op until `win32-window` exposes a UIKit host surface attachment hook.
+@export("port_ios_attach_surface")
+pub fn port_ios_attach_surface(_metal_layer: u64, _width_px: u32, _height_px: u32, _scale: f64) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit host surface resize hook.
+@export("port_ios_resize_surface")
+pub fn port_ios_resize_surface(_width_px: u32, _height_px: u32, _scale: f64) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit host surface detach hook.
+@export("port_ios_detach_surface")
+pub fn port_ios_detach_surface() {}
+
+/// Honest no-op until `win32-window` exposes a UIKit touch forwarding hook.
+@export("port_ios_touch_event")
+pub fn port_ios_touch_event(_phase: u32, _x_px: f32, _y_px: f32) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit mouse-button forwarding hook.
+@export("port_ios_mouse_button")
+pub fn port_ios_mouse_button(_button: u32, _down: bool, _x_px: f32, _y_px: f32) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit scroll-wheel forwarding hook.
+@export("port_ios_scroll_wheel")
+pub fn port_ios_scroll_wheel(_x_px: f32, _y_px: f32, _delta_y: i32, _delta_x: i32) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit key-event forwarding hook.
+@export("port_ios_key_event")
+priv fn port_ios_key_event(_mac_keycode: u16, _down: bool, _repeat: bool, _utf16_char: u16) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit text-input forwarding hook.
+@export("port_ios_text_input")
+pub fn port_ios_text_input(_utf8_text: u64) {}
+
+/// Honest no-op until `win32-window` exposes a UIKit keyboard-state hook.
+@export("port_ios_keyboard_state")
+priv fn port_ios_keyboard_state(_hardware_connected: bool, _software_visible: bool, _software_height_px: u32) {}
+
+/// Honest no-op until `win32-input` exposes a virtual slot-0 gamepad override hook.
+@export("port_ios_gamepad_state")
+pub fn port_ios_gamepad_state(
+    _connected: bool,
+    _buttons: u16,
+    _left_trigger: u8,
+    _right_trigger: u8,
+    _thumb_lx: i16,
+    _thumb_ly: i16,
+    _thumb_rx: i16,
+    _thumb_ry: i16,
+) {}
+
+/// Honest no-op until `win32-input` exposes a slot-0 rumble callback hook.
+@export("port_ios_set_rumble_callback")
+pub fn port_ios_set_rumble_callback(_cb: u64) {}
+
+/// Honest no-op until `win32-input` exposes a main-thread GameController poll tick.
+@export("port_ios_tick")
+pub fn port_ios_tick() {}
+
+/// Honest no-op until `port-metal4` / `win32-d3d12-com` expose a global memory-warning hook.
+@export("port_ios_memory_warning")
+pub fn port_ios_memory_warning() {}
+
+/// Honest no-op: Blood `port-runner` consumes v7 descriptors registered via
+/// `port_static_aot_register_desc` (`StaticAotModuleDescV7`).
+@export("port_ios_register_static_aot")
+pub fn port_ios_register_static_aot(_module_name: u64, _code_base: u64, _entries: u64, _entry_count: u64) {}

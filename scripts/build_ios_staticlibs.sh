@@ -22,6 +22,7 @@ FOR_GAME_MANIFEST=""
 SHARD_SET=""
 OUT_DIR="$REPO_ROOT/out/ios-staticlibs"
 OPT_LEVEL=""
+LTO_MODE=""
 PROFILE="--release"
 TARGET_TRIPLE="ios-arm64"
 MINOS="17.0"
@@ -75,6 +76,7 @@ Options:
   --out-dir <dir>         Output directory (default: out/ios-staticlibs).
   --opt <s|z|2|3>         Optimization level passed to `blood build --opt`
                           (also accepts `0` or `1`).
+  --lto <off|thin|full>   LTO mode passed to `blood build --lto`.
   --release | --dev       Build profile for `blood build` (default: --release).
   --target <triple>       Blood target triple (default: ios-arm64).
   --minos <ver>           iOS min version for C stubs (default: 17.0).
@@ -111,6 +113,13 @@ validate_opt() {
     case "$1" in
         0|1|2|3|s|z) ;;
         *) echo "error: invalid --opt '$1' (expected s, z, 2, 3, 0, or 1)" >&2; exit 2 ;;
+    esac
+}
+
+validate_lto() {
+    case "$1" in
+        off|thin|full) ;;
+        *) echo "error: invalid --lto '$1' (expected off, thin, or full)" >&2; exit 2 ;;
     esac
 }
 
@@ -193,6 +202,17 @@ while [ $# -gt 0 ]; do
         --opt=*)
             OPT_LEVEL="${1#--opt=}"
             validate_opt "$OPT_LEVEL"
+            shift
+            ;;
+        --lto)
+            [ $# -ge 2 ] || { echo "error: --lto requires a value" >&2; exit 2; }
+            LTO_MODE="$2"
+            validate_lto "$LTO_MODE"
+            shift 2
+            ;;
+        --lto=*)
+            LTO_MODE="${1#--lto=}"
+            validate_lto "$LTO_MODE"
             shift
             ;;
         --release)
@@ -923,7 +943,7 @@ while stack:
             all_libs.add(lib)
     stack.extend(info["deps"])
 
-if core_pkg == "port-runner":
+if core_pkg in ("port-runner", "port-ios-host"):
     # Swift `ios/PortHost` UIKit/AVFAudio host frameworks plus CoreText for `win32-d2d`.
     all_fw.add("CoreText")
     all_fw.add("UIKit")
@@ -972,6 +992,9 @@ PY
         cmd=("$BLOOD" build "packages/${CORE_PKG}" --emit staticlib --rt-prefix "$core_pfx" --target "$TARGET_TRIPLE" "$PROFILE")
         if [ -n "$OPT_LEVEL" ]; then
             cmd+=(--opt "$OPT_LEVEL")
+        fi
+        if [ -n "$LTO_MODE" ]; then
+            cmd+=(--lto "$LTO_MODE")
         fi
         cmd+=(-o "$out_a")
         echo "[build_ios_staticlibs] build core ${CORE_PKG} (${core_pfx}, ${TARGET_TRIPLE}, ${PROFILE#--}) -> lib${core_ident}_ios.a" >&2
