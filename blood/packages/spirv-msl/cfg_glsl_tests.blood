@@ -1,0 +1,516 @@
+/// Unit tests for structured loop-exit conditional latches, RPO state-machine CFG
+/// fallback (unstructured `OpBranchConditional`, cyclic/irreducible `OpBranch`,
+/// `OpPhi` swap cycles, dead blocks, cross-block `OpAccessChain` index hoisting),
+/// and the extended `GLSL.std.450` instruction set (hyperbolics, `Modf`/`ModfStruct`,
+/// `Frexp`/`FrexpStruct`, `Ldexp`, snorm/unorm pack/unpack, `FaceForward`,
+/// `InterpolateAt{Centroid,Sample,Offset}`, plus honest rejection of `IMix` and
+/// `PackDouble2x32`/`UnpackDouble2x32`).
+namespace spirv_msl
+
+priv struct CfgSpv {
+    words: Vec<u32>
+}
+
+priv fn CfgSpv.new(version: u32) -> CfgSpv {
+    CfgSpv { words: [spirv_decode.SPIRV_MAGIC_LE, version, 0x0008_0001u32, 1u32, 0u32] }
+}
+
+priv fn CfgSpv.id(mut b: CfgSpv) -> u32 {
+    let next = b.words[3]
+    b.words[3] = next + 1u32
+    next
+}
+
+priv fn CfgSpv.inst(mut b: CfgSpv, op: u32, operands: [u32]) {
+    let wc = (operands.len() + 1).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..operands.len() { b.words.push(operands[i]) }
+}
+
+priv fn CfgSpv.inst_str(mut b: CfgSpv, op: u32, prefix: [u32], text: str, suffix: [u32]) {
+    let bytes: [u8] = text
+    let str_words = (bytes.len() / 4) + 1
+    let wc = (1 + prefix.len() + str_words + suffix.len()).to_u16()
+    b.words.push(spirv_decode.Op.word(wc, op))
+    for i in 0u64..prefix.len() { b.words.push(prefix[i]) }
+    for wi in 0u64..str_words {
+        let base = wi * 4
+        let b0: u32 = if base < bytes.len() { bytes[base].to_u32() } else { 0u32 }
+        let b1: u32 = if base + 1 < bytes.len() { bytes[base + 1].to_u32() } else { 0u32 }
+        let b2: u32 = if base + 2 < bytes.len() { bytes[base + 2].to_u32() } else { 0u32 }
+        let b3: u32 = if base + 3 < bytes.len() { bytes[base + 3].to_u32() } else { 0u32 }
+        b.words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    for i in 0u64..suffix.len() { b.words.push(suffix[i]) }
+}
+
+priv fn CfgSpv.finish(move b: CfgSpv) -> Vec<u32> {
+    b.words
+}
+
+/// Structured loop-body conditional exit `(continue_target, merge)` without
+/// `OpSelectionMerge` (matches `NRD.dll:.rdata@0x5ac20` block `%385`).
+priv fn build_loop_body_cond_latch_shader() -> Vec<u32> {
+    let b = CfgSpv.new(0x0001_0600u32)
+    let tv = b.id()
+    let tf = b.id()
+    let ti = b.id()
+    let tb = b.id()
+    let c0 = b.id()
+    let c1 = b.id()
+    let c4 = b.id()
+    let t_rta = b.id()
+    let t_buf = b.id()
+    let p_buf = b.id()
+    let p_i = b.id()
+    let v_out = b.id()
+    let fm = b.id()
+    let l_entry = b.id()
+    let l_hdr = b.id()
+    let l_body = b.id()
+    let l_cont = b.id()
+    let l_merge = b.id()
+    let phi_i = b.id()
+    let phi_acc = b.id()
+    let cond = b.id()
+    let next_i = b.id()
+    let next_acc = b.id()
+    let ptr = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [fm, spirv_decode.ExecutionMode.LOCAL_SIZE, 1, 1, 1])
+    b.inst(spirv_decode.Op.DECORATE, [t_rta, spirv_decode.Decoration.ARRAY_STRIDE, 4])
+    b.inst(spirv_decode.Op.DECORATE, [t_buf, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_buf, 0, spirv_decode.Decoration.OFFSET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_out, spirv_decode.Decoration.BINDING, 0])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_BOOL, [tb])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c1, 1])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c4, 4])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta, ti])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_buf, t_rta])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_buf, spirv_decode.StorageClass.STORAGE_BUFFER, t_buf])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_i, spirv_decode.StorageClass.STORAGE_BUFFER, ti])
+    b.inst(spirv_decode.Op.VARIABLE, [p_buf, v_out, spirv_decode.StorageClass.STORAGE_BUFFER])
+
+    b.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [l_entry])
+    b.inst(spirv_decode.Op.BRANCH, [l_hdr])
+    b.inst(spirv_decode.Op.LABEL, [l_hdr])
+    b.inst(spirv_decode.Op.PHI, [ti, phi_i, c0, l_entry, next_i, l_cont])
+    b.inst(spirv_decode.Op.PHI, [ti, phi_acc, c0, l_entry, next_acc, l_cont])
+    b.inst(SpvOp.LOOP_MERGE, [l_merge, l_cont, 0])
+    b.inst(spirv_decode.Op.BRANCH, [l_body])
+    b.inst(spirv_decode.Op.LABEL, [l_body])
+    b.inst(spirv_decode.Op.I_ADD, [ti, next_acc, phi_acc, phi_i])
+    b.inst(spirv_decode.Op.S_LESS_THAN, [tb, cond, phi_i, c4])
+    // Bare OpBranchConditional targeting (continue_target, merge) without OpSelectionMerge.
+    b.inst(SpvOp.BRANCH_CONDITIONAL, [cond, l_cont, l_merge])
+    b.inst(spirv_decode.Op.LABEL, [l_cont])
+    b.inst(spirv_decode.Op.I_ADD, [ti, next_i, phi_i, c1])
+    b.inst(spirv_decode.Op.BRANCH, [l_hdr])
+    b.inst(spirv_decode.Op.LABEL, [l_merge])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_i, ptr, v_out, c0, c0])
+    b.inst(spirv_decode.Op.STORE, [ptr, next_acc])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+/// Irreducible two-entry loop with `OpPhi`, cross-block `OpAccessChain` index
+/// defined in entry block, and an unreachable dead block.
+priv fn build_irreducible_cfg_shader() -> Vec<u32> {
+    let b = CfgSpv.new(0x0001_0300u32)
+    let tv = b.id()
+    let tf = b.id()
+    let ti = b.id()
+    let tb = b.id()
+    let c0 = b.id()
+    let c1 = b.id()
+    let c3 = b.id()
+    let t_rta = b.id()
+    let t_buf = b.id()
+    let p_buf = b.id()
+    let p_i = b.id()
+    let v_buf = b.id()
+    let fm = b.id()
+    let l0 = b.id()
+    let la = b.id()
+    let lb = b.id()
+    let lx = b.id()
+    let l_dead = b.id()
+    let p_idx = b.id()
+    let init_ptr = b.id()
+    let init_v = b.id()
+    let go_a = b.id()
+    let out_ptr = b.id()
+    let phi_a = b.id()
+    let a_dec = b.id()
+    let a_done = b.id()
+    let phi_b = b.id()
+    let b_dec = b.id()
+    let b_done = b.id()
+    let phi_x = b.id()
+    let dead_v = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [fm, spirv_decode.ExecutionMode.LOCAL_SIZE, 1, 1, 1])
+    b.inst(spirv_decode.Op.DECORATE, [t_rta, spirv_decode.Decoration.ARRAY_STRIDE, 4])
+    b.inst(spirv_decode.Op.DECORATE, [t_buf, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_buf, 0, spirv_decode.Decoration.OFFSET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_buf, spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_buf, spirv_decode.Decoration.BINDING, 0])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_BOOL, [tb])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c1, 1])
+    b.inst(spirv_decode.Op.CONSTANT, [ti, c3, 3])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta, ti])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_buf, t_rta])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_buf, spirv_decode.StorageClass.STORAGE_BUFFER, t_buf])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_i, spirv_decode.StorageClass.STORAGE_BUFFER, ti])
+    b.inst(spirv_decode.Op.VARIABLE, [p_buf, v_buf, spirv_decode.StorageClass.STORAGE_BUFFER])
+
+    b.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [l0])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_i, init_ptr, v_buf, c0, c0])
+    b.inst(spirv_decode.Op.LOAD, [ti, init_v, init_ptr])
+    // Index used only by `out_ptr` in l0, while `out_ptr` is stored in lx (tests hoisting).
+    b.inst(spirv_decode.Op.I_ADD, [ti, p_idx, c0, c1])
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_i, out_ptr, v_buf, c0, p_idx])
+    b.inst(spirv_decode.Op.S_LESS_THAN, [tb, go_a, init_v, c3])
+    b.inst(SpvOp.BRANCH_CONDITIONAL, [go_a, la, lb])
+
+    // Unreachable block should be ignored without unused-var warnings.
+    b.inst(spirv_decode.Op.LABEL, [l_dead])
+    b.inst(spirv_decode.Op.I_ADD, [ti, dead_v, c1, c3])
+    b.inst(spirv_decode.Op.BRANCH, [lx])
+
+    b.inst(spirv_decode.Op.LABEL, [la])
+    b.inst(spirv_decode.Op.PHI, [ti, phi_a, init_v, l0, b_dec, lb])
+    b.inst(spirv_decode.Op.I_ADD, [ti, a_dec, phi_a, c1])
+    b.inst(SpvOp.S_GREATER_THAN_EQUAL, [tb, a_done, a_dec, c3])
+    b.inst(SpvOp.BRANCH_CONDITIONAL, [a_done, lx, lb])
+
+    b.inst(spirv_decode.Op.LABEL, [lb])
+    b.inst(spirv_decode.Op.PHI, [ti, phi_b, init_v, l0, a_dec, la])
+    b.inst(spirv_decode.Op.I_ADD, [ti, b_dec, phi_b, c1])
+    b.inst(SpvOp.S_GREATER_THAN_EQUAL, [tb, b_done, b_dec, c3])
+    b.inst(SpvOp.BRANCH_CONDITIONAL, [b_done, lx, la])
+
+    b.inst(spirv_decode.Op.LABEL, [lx])
+    b.inst(spirv_decode.Op.PHI, [ti, phi_x, a_dec, la, b_dec, lb, dead_v, l_dead])
+    b.inst(spirv_decode.Op.STORE, [out_ptr, phi_x])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+/// Compute shader exercising hyperbolics (19..24), `Modf`/`ModfStruct`,
+/// `Frexp`/`FrexpStruct` (signed & unsigned), `Ldexp`, snorm/unorm pack/unpack
+/// (54..57, 60..61, 63..64), and scalar + vector `FaceForward` (70).
+priv fn build_glsl_ext_math_pack_shader() -> Vec<u32> {
+    let b = CfgSpv.new(0x0001_0300u32)
+    let ext = b.id()
+    let tv = b.id()
+    let tf = b.id()
+    let tf32 = b.id()
+    let tv2 = b.id()
+    let tv4 = b.id()
+    let ti32 = b.id()
+    let tu32 = b.id()
+    let tiv2 = b.id()
+    let tuv2 = b.id()
+    let ts_modf = b.id()
+    let ts_frexp = b.id()
+    let pf_v4 = b.id()
+    let pf_iv2 = b.id()
+    let t_rta = b.id()
+    let t_buf = b.id()
+    let p_buf = b.id()
+    let p_sb_v4 = b.id()
+    let v_buf = b.id()
+    let c0 = b.id()
+    let c1 = b.id()
+    let cf05 = b.id()
+    let fm = b.id()
+    let lbl = b.id()
+    let lv_i = b.id()
+    let lv_e = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst_str(spirv_decode.Op.EXT_INST_IMPORT, [ext], "GLSL.std.450", [])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [fm, spirv_decode.ExecutionMode.LOCAL_SIZE, 1, 1, 1])
+    b.inst(spirv_decode.Op.DECORATE, [t_rta, spirv_decode.Decoration.ARRAY_STRIDE, 16])
+    b.inst(spirv_decode.Op.DECORATE, [t_buf, spirv_decode.Decoration.BLOCK])
+    b.inst(spirv_decode.Op.MEMBER_DECORATE, [t_buf, 0, spirv_decode.Decoration.OFFSET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_buf, spirv_decode.Decoration.DESCRIPTOR_SET, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_buf, spirv_decode.Decoration.BINDING, 0])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [tf32, 32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv2, tf32, 2])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv4, tf32, 4])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti32, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_INT, [tu32, 32, 0])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tiv2, ti32, 2])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tuv2, tu32, 2])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [ts_modf, tv4, tv4])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [ts_frexp, tv2, tuv2])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [pf_v4, spirv_decode.StorageClass.FUNCTION, tv4])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [pf_iv2, spirv_decode.StorageClass.FUNCTION, tiv2])
+    b.inst(spirv_decode.Op.TYPE_RUNTIME_ARRAY, [t_rta, tv4])
+    b.inst(spirv_decode.Op.TYPE_STRUCT, [t_buf, t_rta])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_buf, spirv_decode.StorageClass.STORAGE_BUFFER, t_buf])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_sb_v4, spirv_decode.StorageClass.STORAGE_BUFFER, tv4])
+    b.inst(spirv_decode.Op.VARIABLE, [p_buf, v_buf, spirv_decode.StorageClass.STORAGE_BUFFER])
+    b.inst(spirv_decode.Op.CONSTANT, [tu32, c0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [tu32, c1, 1])
+    b.inst(spirv_decode.Op.CONSTANT, [tf32, cf05, f32_bits(0.5)])
+
+    b.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [lbl])
+    b.inst(spirv_decode.Op.VARIABLE, [pf_v4, lv_i, spirv_decode.StorageClass.FUNCTION])
+    b.inst(spirv_decode.Op.VARIABLE, [pf_iv2, lv_e, spirv_decode.StorageClass.FUNCTION])
+
+    let p0 = b.id()
+    let x4 = b.id()
+    b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_v4, p0, v_buf, c0, c0])
+    b.inst(spirv_decode.Op.LOAD, [tv4, x4, p0])
+
+    let x2 = b.id()
+    b.inst(SpvOp.VECTOR_SHUFFLE, [tv2, x2, x4, x4, 0, 1])
+
+    let r_sinh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_sinh, ext, GlslOp.SINH, x4])
+    let r_cosh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_cosh, ext, GlslOp.COSH, r_sinh])
+    let r_tanh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_tanh, ext, GlslOp.TANH, r_cosh])
+    let r_asinh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_asinh, ext, GlslOp.ASINH, r_tanh])
+    let r_acosh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_acosh, ext, GlslOp.ACOSH, r_asinh])
+    let r_atanh = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_atanh, ext, GlslOp.ATANH, r_acosh])
+
+    let r_mf = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, r_mf, ext, GlslOp.MODF, r_atanh, lv_i])
+    let r_mfs = b.id(); b.inst(spirv_decode.Op.EXT_INST, [ts_modf, r_mfs, ext, GlslOp.MODF_STRUCT, r_mf])
+    let mfs_0 = b.id(); b.inst(spirv_decode.Op.COMPOSITE_EXTRACT, [tv4, mfs_0, r_mfs, 0])
+    let mf_iv = b.id(); b.inst(spirv_decode.Op.LOAD, [tv4, mf_iv, lv_i])
+
+    let r_fx = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, r_fx, ext, GlslOp.FREXP, x2, lv_e])
+    let fx_ev = b.id(); b.inst(spirv_decode.Op.LOAD, [tiv2, fx_ev, lv_e])
+    let r_ld1 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, r_ld1, ext, GlslOp.LDEXP, r_fx, fx_ev])
+
+    let r_fxs = b.id(); b.inst(spirv_decode.Op.EXT_INST, [ts_frexp, r_fxs, ext, GlslOp.FREXP_STRUCT, r_ld1])
+    let fxs_m = b.id(); b.inst(spirv_decode.Op.COMPOSITE_EXTRACT, [tv2, fxs_m, r_fxs, 0])
+    let fxs_e = b.id(); b.inst(spirv_decode.Op.COMPOSITE_EXTRACT, [tuv2, fxs_e, r_fxs, 1])
+    let r_ld2 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, r_ld2, ext, GlslOp.LDEXP, fxs_m, fxs_e])
+
+    let ps4 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [ti32, ps4, ext, GlslOp.PACK_SNORM_4X8, x4])
+    let pu4 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tu32, pu4, ext, GlslOp.PACK_UNORM_4X8, x4])
+    let ps2 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [ti32, ps2, ext, GlslOp.PACK_SNORM_2X16, r_ld2])
+    let pu2 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tu32, pu2, ext, GlslOp.PACK_UNORM_2X16, r_ld2])
+    let us4 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, us4, ext, GlslOp.UNPACK_SNORM_4X8, ps4])
+    let uu4 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv4, uu4, ext, GlslOp.UNPACK_UNORM_4X8, pu4])
+    let us2 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, us2, ext, GlslOp.UNPACK_SNORM_2X16, ps2])
+    let uu2 = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, uu2, ext, GlslOp.UNPACK_UNORM_2X16, pu2])
+
+    let ff_s = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tf32, ff_s, ext, GlslOp.FACE_FORWARD, cf05, cf05, cf05])
+    let ff_v = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, ff_v, ext, GlslOp.FACE_FORWARD, us2, uu2, x2])
+    let ff_pair = b.id(); b.inst(spirv_decode.Op.COMPOSITE_CONSTRUCT, [tv4, ff_pair, ff_s, ff_s, ff_v])
+
+    let s1 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv4, s1, mfs_0, mf_iv])
+    let s2 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv4, s2, us4, uu4])
+    let s3 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv4, s3, s1, s2])
+    let s4 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv4, s4, s3, ff_pair])
+    let p1 = b.id(); b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_sb_v4, p1, v_buf, c0, c1])
+    b.inst(spirv_decode.Op.STORE, [p1, s4])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+/// Fragment shader exercising `InterpolateAt{Centroid,Sample,Offset}`, normal load
+/// of the same `interpolant`, component `OpAccessChain` into an interpolant,
+/// `NoPerspective`, and `Sample`-qualified default load (`spv_sample_id`).
+priv fn build_interpolate_at_fragment_shader() -> Vec<u32> {
+    let b = CfgSpv.new(0x0001_0300u32)
+    let ext = b.id()
+    let tv = b.id()
+    let tf = b.id()
+    let tf32 = b.id()
+    let tv2 = b.id()
+    let tv4 = b.id()
+    let ti32 = b.id()
+    let tu32 = b.id()
+    let p_in_v2 = b.id()
+    let p_in_f32 = b.id()
+    let p_out_v4 = b.id()
+    let v_uv = b.id()
+    let v_w = b.id()
+    let v_col = b.id()
+    let ci0 = b.id()
+    let cu1 = b.id()
+    let cf025 = b.id()
+    let cv_off = b.id()
+    let fm = b.id()
+    let lbl = b.id()
+
+    b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+    b.inst(spirv_decode.Op.CAPABILITY, [SpvCap.INTERPOLATION_FUNCTION])
+    b.inst_str(spirv_decode.Op.EXT_INST_IMPORT, [ext], "GLSL.std.450", [])
+    b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+    b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.FRAGMENT, fm], "main", [v_uv, v_w, v_col])
+    b.inst(spirv_decode.Op.EXECUTION_MODE, [fm, SpvExecMode.ORIGIN_UPPER_LEFT])
+    b.inst(spirv_decode.Op.DECORATE, [v_uv, spirv_decode.Decoration.LOCATION, 0])
+    b.inst(spirv_decode.Op.DECORATE, [v_w, spirv_decode.Decoration.LOCATION, 1])
+    b.inst(spirv_decode.Op.DECORATE, [v_w, spirv_decode.Decoration.NO_PERSPECTIVE])
+    b.inst(spirv_decode.Op.DECORATE, [v_w, spirv_decode.Decoration.SAMPLE])
+    b.inst(spirv_decode.Op.DECORATE, [v_col, spirv_decode.Decoration.LOCATION, 0])
+
+    b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+    b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+    b.inst(spirv_decode.Op.TYPE_FLOAT, [tf32, 32])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv2, tf32, 2])
+    b.inst(spirv_decode.Op.TYPE_VECTOR, [tv4, tf32, 4])
+    b.inst(spirv_decode.Op.TYPE_INT, [ti32, 32, 1])
+    b.inst(spirv_decode.Op.TYPE_INT, [tu32, 32, 0])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_v2, spirv_decode.StorageClass.INPUT, tv2])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_in_f32, spirv_decode.StorageClass.INPUT, tf32])
+    b.inst(spirv_decode.Op.TYPE_POINTER, [p_out_v4, spirv_decode.StorageClass.OUTPUT, tv4])
+    b.inst(spirv_decode.Op.VARIABLE, [p_in_v2, v_uv, spirv_decode.StorageClass.INPUT])
+    b.inst(spirv_decode.Op.VARIABLE, [p_in_f32, v_w, spirv_decode.StorageClass.INPUT])
+    b.inst(spirv_decode.Op.VARIABLE, [p_out_v4, v_col, spirv_decode.StorageClass.OUTPUT])
+    b.inst(spirv_decode.Op.CONSTANT, [ti32, ci0, 0])
+    b.inst(spirv_decode.Op.CONSTANT, [tu32, cu1, 1])
+    b.inst(spirv_decode.Op.CONSTANT, [tf32, cf025, f32_bits(0.25)])
+    b.inst(spirv_decode.Op.CONSTANT_COMPOSITE, [tv2, cv_off, cf025, cf025])
+
+    b.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+    b.inst(spirv_decode.Op.LABEL, [lbl])
+    let uv_center = b.id(); b.inst(spirv_decode.Op.LOAD, [tv2, uv_center, v_uv])
+    let uv_cent = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, uv_cent, ext, GlslOp.INTERPOLATE_AT_CENTROID, v_uv])
+    let uv_smp = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tv2, uv_smp, ext, GlslOp.INTERPOLATE_AT_SAMPLE, v_uv, ci0])
+    let p_uv_y = b.id(); b.inst(spirv_decode.Op.ACCESS_CHAIN, [p_in_f32, p_uv_y, v_uv, cu1])
+    let uv_y_off = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tf32, uv_y_off, ext, GlslOp.INTERPOLATE_AT_OFFSET, p_uv_y, cv_off])
+    let w_def = b.id(); b.inst(spirv_decode.Op.LOAD, [tf32, w_def, v_w])
+    let w_cent = b.id(); b.inst(spirv_decode.Op.EXT_INST, [tf32, w_cent, ext, GlslOp.INTERPOLATE_AT_CENTROID, v_w])
+    let sum1 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv2, sum1, uv_center, uv_cent])
+    let sum2 = b.id(); b.inst(spirv_decode.Op.F_ADD, [tv2, sum2, sum1, uv_smp])
+    let w_sum = b.id(); b.inst(spirv_decode.Op.F_ADD, [tf32, w_sum, w_def, w_cent])
+    let out4 = b.id(); b.inst(spirv_decode.Op.COMPOSITE_CONSTRUCT, [tv4, out4, sum2, uv_y_off, w_sum])
+    b.inst(spirv_decode.Op.STORE, [v_col, out4])
+    b.inst(spirv_decode.Op.RETURN, [])
+    b.inst(spirv_decode.Op.FUNCTION_END, [])
+    b.finish()
+}
+
+test "loop body conditional latch stays structured and irreducible CFG uses state machine" {
+    let tr_loop = translate(build_loop_body_cond_latch_shader(), TranslateOptions.default())?
+    assert tr_loop.msl.contains("for (;;)")
+    assert tr_loop.msl.contains("do {")
+    assert !tr_loop.msl.contains("switch (spv_pc)")
+
+    let tr_irr = translate(build_irreducible_cfg_shader(), TranslateOptions.default())?
+    assert tr_irr.msl.contains("switch (spv_pc)")
+    assert !tr_irr.msl.contains("goto ")
+}
+
+test "extended GLSL.std.450 math, pack/unpack, and interpolant queries lower cleanly" {
+    let tr_m = translate(build_glsl_ext_math_pack_shader(), TranslateOptions.default())?
+    assert tr_m.msl.contains("sinh(")
+    assert tr_m.msl.contains("cosh(")
+    assert tr_m.msl.contains("tanh(")
+    assert tr_m.msl.contains("asinh(")
+    assert tr_m.msl.contains("acosh(")
+    assert tr_m.msl.contains("atanh(")
+    assert tr_m.msl.contains("modf(")
+    assert tr_m.msl.contains("frexp(")
+    assert tr_m.msl.contains("ldexp(")
+    assert tr_m.msl.contains("pack_float_to_snorm4x8(")
+    assert tr_m.msl.contains("pack_float_to_unorm4x8(")
+    assert tr_m.msl.contains("pack_float_to_snorm2x16(")
+    assert tr_m.msl.contains("pack_float_to_unorm2x16(")
+    assert tr_m.msl.contains("unpack_snorm4x8_to_float(")
+    assert tr_m.msl.contains("unpack_unorm4x8_to_float(")
+    assert tr_m.msl.contains("unpack_snorm2x16_to_float(")
+    assert tr_m.msl.contains("unpack_unorm2x16_to_float(")
+    assert tr_m.msl.contains("spv_faceforward_s(")
+    assert tr_m.msl.contains("faceforward(")
+
+    let tr_i = translate(build_interpolate_at_fragment_shader(), TranslateOptions.default())?
+    assert tr_i.msl.contains("interpolant<float2, interpolation::perspective> in_0 [[user(loc0)]];")
+    assert tr_i.msl.contains("interpolant<float, interpolation::no_perspective> in_1 [[user(loc1)]];")
+    assert tr_i.msl.contains("[[sample_id]]")
+    assert tr_i.msl.contains("interpolate_at_center()")
+    assert tr_i.msl.contains("interpolate_at_centroid()")
+    assert tr_i.msl.contains("interpolate_at_sample(")
+    assert tr_i.msl.contains("interpolate_at_offset(")
+    assert tr_i.msl.contains("+ float2(0.5f)).y")
+    assert tr_i.msl.contains("interpolate_at_sample(spv_sample_id)")
+}
+
+test "IMix and f64 double-pack GLSL.std.450 ops remain honestly rejected" {
+    let bad_ops: [u32; 3] = [GlslOp.I_MIX, GlslOp.PACK_DOUBLE_2X32, GlslOp.UNPACK_DOUBLE_2X32]
+    for eop in bad_ops {
+        let b = CfgSpv.new(0x0001_0300u32)
+        let ext = b.id()
+        let tv = b.id()
+        let tf = b.id()
+        let tu = b.id()
+        let c0 = b.id()
+        let fm = b.id()
+        let lbl = b.id()
+        let r = b.id()
+        b.inst(spirv_decode.Op.CAPABILITY, [spirv_decode.Capability.SHADER])
+        b.inst_str(spirv_decode.Op.EXT_INST_IMPORT, [ext], "GLSL.std.450", [])
+        b.inst(spirv_decode.Op.MEMORY_MODEL, [spirv_decode.AddressingModel.LOGICAL, spirv_decode.MemoryModel.GLSL450])
+        b.inst_str(spirv_decode.Op.ENTRY_POINT, [spirv_decode.ExecutionModel.GL_COMPUTE, fm], "main", [])
+        b.inst(spirv_decode.Op.TYPE_VOID, [tv])
+        b.inst(spirv_decode.Op.TYPE_FUNCTION, [tf, tv])
+        b.inst(spirv_decode.Op.TYPE_INT, [tu, 32, 0])
+        b.inst(spirv_decode.Op.CONSTANT, [tu, c0, 0])
+        b.inst(spirv_decode.Op.FUNCTION, [tv, fm, 0, tf])
+        b.inst(spirv_decode.Op.LABEL, [lbl])
+        b.inst(spirv_decode.Op.EXT_INST, [tu, r, ext, eop, c0, c0, c0])
+        b.inst(spirv_decode.Op.RETURN, [])
+        b.inst(spirv_decode.Op.FUNCTION_END, [])
+        assert_unsupported(try translate(b.finish(), TranslateOptions.default()))
+    }
+}
+
+test "live xcrun metal -std=metal4.0 compiles new CFG and GLSL.std.450 shaders" {
+    provide { std.sys.Host } {
+        if !probe_xcrun_metal() {
+            if std.sys.Env.var("SPIRV_MSL_REQUIRE_METAL") == .Some("1") {
+                std.r#test.fail_msg("SPIRV_MSL_REQUIRE_METAL=1 set, but xcrun metal is unavailable")
+            }
+            return
+        }
+        let cases: [(str, Vec<u32>); 4] = [
+            ("loop_body_cond_latch", build_loop_body_cond_latch_shader()),
+            ("irreducible_cfg", build_irreducible_cfg_shader()),
+            ("glsl_ext_math_pack", build_glsl_ext_math_pack_shader()),
+            ("interpolate_at_frag", build_interpolate_at_fragment_shader()),
+        ]
+        for i in 0u64..4u64 {
+            let (label, words) = cases[i]
+            let tr = translate(words, TranslateOptions.default())?
+            match compile_msl4(label, tr.msl) {
+                .Ok(()) => {}
+                .Err(msg) => std.r#test.fail_msg(msg)
+            }
+        }
+    }
+}

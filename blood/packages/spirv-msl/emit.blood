@@ -25,6 +25,8 @@ priv struct PtrExpr {
     is_desc_array_elem: bool
     last_struct_id: u32
     last_member_idx: u32
+    interp_default: u8 = 0u8
+    interp_suffix: str = ""
 }
 
 /// Paired texture + sampler expression representing an `OpTypeSampledImage` SSA value.
@@ -76,6 +78,7 @@ priv struct StageField {
     is_helper_invocation: bool
     subgroup_mask_kind: u8
     debug_name: str
+    interp_default: u8 = 0u8
 }
 
 /// Enclosing loop / switch target state for structured CFG lowering.
@@ -125,6 +128,7 @@ priv struct FuncEmitState {
     loop_uses_brk: Set<u64>
     loop_uses_cont: Set<u64>
     loop_uses_do: Set<u64>
+    hit_unstructured_cfg: bool
     tmp_counter: u64
     body: str
 }
@@ -155,6 +159,9 @@ priv struct EmitCtx {
     needs_sg_lane: bool
     needs_sg_size: bool
     needs_frag_coord: bool
+    needs_sample_id: bool
+    interpolant_vars: Set<u32>
+    interpolant_members: Set<u64>
     uses_ray_query: bool
     push_constant_size: u32
 }
@@ -1026,8 +1033,11 @@ priv fn plan_resources_and_io(
                         } else if !seen_out_locs.insert(lkey) {
                             fail err_invalid("duplicate stage output Location $loc")
                         }
-                        let msl_ty = format_msl_type(m, ctx.regs, mty)?
-                        let interp = interp_attrs_member(m, mty, mdopt)
+                        let base_msl_ty = format_msl_type(m, ctx.regs, mty)?
+                        let base_interp = interp_attrs_member(m, mty, mdopt)
+                        let md_val: Option<Decorations> = match mdopt { .Some(di) => .Some(m.member_decos[di]), .None => .None }
+                        let is_ip = is_input && ctx.interpolant_members.contains(pack_pair(g.id, mi.to_u32()))
+                        let (msl_ty, interp, ip_def) = maybe_wrap_interpolant(m, ctx.stage, is_input, mty, base_msl_ty, base_interp, md_val, is_ip, mut ctx.needs_sample_id)?
                         let (fname, attr) = location_field_spec(ctx.stage, is_input, loc, interp, .None)
                         let sf = StageField {
                             var_id: g.id
@@ -1045,6 +1055,7 @@ priv fn plan_resources_and_io(
                             is_helper_invocation: false
                             subgroup_mask_kind: 0u8
                             debug_name: mname.clone()
+                            interp_default: ip_def
                         }
                         if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
                         let sfi = ctx.stage_fields.len()
@@ -1105,8 +1116,11 @@ priv fn plan_resources_and_io(
                     } else if !seen_out_locs.insert(lkey) {
                         fail err_invalid("duplicate stage output Location $loc")
                     }
-                    let msl_ty = format_msl_type(m, ctx.regs, pt)?
-                    let interp = interp_attrs(m, pt, dopt)
+                    let base_msl_ty = format_msl_type(m, ctx.regs, pt)?
+                    let base_interp = interp_attrs(m, pt, dopt)
+                    let d_val: Option<Decorations> = match dopt { .Some(di) => .Some(m.decos[di]), .None => .None }
+                    let is_ip = is_input && ctx.interpolant_vars.contains(g.id)
+                    let (msl_ty, interp, ip_def) = maybe_wrap_interpolant(m, ctx.stage, is_input, pt, base_msl_ty, base_interp, d_val, is_ip, mut ctx.needs_sample_id)?
                     let (fname, attr) = location_field_spec(ctx.stage, is_input, loc, interp, dual_idx)
                     let sf = StageField {
                         var_id: g.id
@@ -1124,6 +1138,7 @@ priv fn plan_resources_and_io(
                         is_helper_invocation: false
                         subgroup_mask_kind: 0u8
                         debug_name: dname.clone()
+                        interp_default: ip_def
                     }
                     if is_input { ctx.has_stage_in = true } else { ctx.has_stage_out = true }
                     let sfi = ctx.stage_fields.len()
@@ -1433,6 +1448,7 @@ priv fn seed_function_ptrs(m: SpvModule, ctx: EmitCtx, fi: u64, is_entry: bool, 
                 is_desc_array_elem: false
                 last_struct_id: 0u32
                 last_member_idx: 0u32
+                interp_default: sf.interp_default
             })
         } else if g.storage_class == spirv_decode.StorageClass.INPUT
             || g.storage_class == spirv_decode.StorageClass.OUTPUT
@@ -1862,6 +1878,7 @@ priv fn emit_region(
     let indent = make_indent(level)
     while cur != stop_lbl {
         if !fs.emitted_blocks.insert(cur) {
+            fs.hit_unstructured_cfg = true
             fail err_unsupported(spirv_decode.Op.BRANCH, "unstructured or cyclic CFG re-entering block %$cur")
         }
         let .Some(bi) = map_get_u64(m.funcs[fi].block_idx, cur) else {
@@ -1976,69 +1993,33 @@ priv fn emit_region(
             let cond_e = val_expr(m, ctx, fs, tw[1], top)?
             let t_lbl = tw[2]
             let f_lbl = tw[3]
-            // Valid without OpSelectionMerge as a loop continue-block latch (`header` vs `merge`).
-            if lctx.has_loop
-                && ((t_lbl == lctx.header && f_lbl == lctx.merge)
-                    || (f_lbl == lctx.header && t_lbl == lctx.merge))
-            {
+            // Valid without OpSelectionMerge when both targets are already-scoped structured
+            // edges (e.g. loop continue-block latch `header` vs `merge`, or loop-body exit
+            // `continue_target` vs `merge`).
+            if is_structured_target(t_lbl, stop_lbl, lctx) && is_structured_target(f_lbl, stop_lbl, lctx) {
+                if t_lbl == stop_lbl && count_phi_copies(m, fi, cur, t_lbl) == 0 {
+                    fs.body.push("${indent}if (!($cond_e)) {\n")
+                    let _ = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                    fs.body.push("${indent}}\n")
+                    return true
+                }
+                if f_lbl == stop_lbl && count_phi_copies(m, fi, cur, f_lbl) == 0 {
+                    fs.body.push("${indent}if ($cond_e) {\n")
+                    let _ = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                    fs.body.push("${indent}}\n")
+                    return true
+                }
                 fs.body.push("${indent}if ($cond_e) {\n")
-                let _ = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                let ft = emit_edge(m, mut ctx, mut fs, fi, cur, t_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
                 fs.body.push("${indent}} else {\n")
-                let _ = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
+                let ff = emit_edge(m, mut ctx, mut fs, fi, cur, f_lbl, stop_lbl, lctx, level + 1u32, depth + 1u32)?
                 fs.body.push("${indent}}\n")
-                return false
+                return ft || ff
             }
+            fs.hit_unstructured_cfg = true
             fail err_unsupported(top, "unstructured OpBranchConditional without OpSelectionMerge in block %$cur")
         }
-        if top == spirv_decode.Op.RETURN {
-            if fs.is_entry {
-                emit_entry_return(ctx, mut fs, indent)
-            } else {
-                fs.body.push("${indent}return;\n")
-            }
-            return false
-        }
-        if top == SpvOp.RETURN_VALUE {
-            let rv = val_expr(m, ctx, fs, tw[1], top)?
-            fs.body.push("${indent}return $rv;\n")
-            return false
-        }
-        if top == SpvOp.KILL || top == SpvOp.TERMINATE_INVOCATION {
-            if ctx.stage != .Fragment {
-                fail err_unsupported(top, "OpKill/OpTerminateInvocation is only valid in fragment shaders")
-            }
-            fs.body.push("${indent}discard_fragment();\n")
-            if fs.is_entry {
-                if ctx.has_stage_out {
-                    fs.body.push("${indent}return spv_out;\n")
-                } else {
-                    fs.body.push("${indent}return;\n")
-                }
-            } else {
-                let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
-                if m.types[rti].kind is .Void {
-                    fs.body.push("${indent}return;\n")
-                } else {
-                    let z = fmt_zero_value(m, ctx.regs, m.funcs[fi].ret_ty)?
-                    fs.body.push("${indent}return $z;\n")
-                }
-            }
-            return false
-        }
-        if top == SpvOp.UNREACHABLE {
-            if !fs.is_entry {
-                let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
-                if m.types[rti].kind is .Void {
-                    fs.body.push("${indent}return;\n")
-                } else {
-                    let z = fmt_zero_value(m, ctx.regs, m.funcs[fi].ret_ty)?
-                    fs.body.push("${indent}return $z;\n")
-                }
-            } else if ctx.has_stage_out {
-                fs.body.push("${indent}return spv_out;\n")
-            } else {
-                fs.body.push("${indent}return;\n")
-            }
+        if emit_exit_terminator(m, ctx, mut fs, fi, top, tw, indent)? {
             return false
         }
         fail err_unsupported(top, "unsupported block terminator op $top")
@@ -2360,27 +2341,7 @@ priv fn emit_function(
 ) fails { SpirvMslError } {
     let fid = m.funcs[fi].id
     let (pre, used, pre_decls) = analyze_func_uses(m, fi)
-    let fs = FuncEmitState {
-        func_id: fid
-        is_entry
-        predeclared: pre
-        used_ids: used
-        ptrs: []
-        ptr_idx: Map.new()
-        sampled_imgs: []
-        sampled_img_idx: Map.new()
-        image_exprs: Map.new()
-        image_is_depth: Set.new()
-        aliases: Map.new()
-        emitted_blocks: Set.new()
-        switch_set_brk: Set.new()
-        switch_set_cont: Set.new()
-        loop_uses_brk: Set.new()
-        loop_uses_cont: Set.new()
-        loop_uses_do: Set.new()
-        tmp_counter: 0u64
-        body: ""
-    }
+    let fs = new_func_emit_state(fid, is_entry, move pre, move used)
     seed_function_ptrs(m, ctx, fi, is_entry, mut fs)?
 
     if is_entry {
@@ -2445,6 +2406,11 @@ priv fn emit_function(
         if ctx.needs_frag_coord && emitted_builtins.insert("spv_frag_coord") {
             if !first { out.push(", ") }
             out.push("float4 spv_frag_coord [[position]]")
+            first = false
+        }
+        if ctx.needs_sample_id && emitted_builtins.insert("spv_sample_id") {
+            if !first { out.push(", ") }
+            out.push("uint spv_sample_id [[sample_id]]")
             first = false
         }
         // Descriptor-set resources and push constants.
@@ -2569,6 +2535,11 @@ priv fn emit_function(
         if ctx.needs_frag_coord {
             if !first { out.push(", ") }
             out.push("float4 spv_frag_coord")
+            first = false
+        }
+        if ctx.needs_sample_id {
+            if !first { out.push(", ") }
+            out.push("uint spv_sample_id")
         }
         out.push(") {\n")
     }
@@ -2602,19 +2573,40 @@ priv fn emit_function(
         }
     }
 
-    // Pre-declared OpPhi and cross-block SSA values
-    for i in 0u64..pre_decls.len() {
-        let (id, ty) = pre_decls[i]
-        let mt = format_msl_type(m, ctx.regs, ty)?
-        out.push("    $mt v_$id{};\n")
-        if !fs.used_ids.contains(id) {
-            out.push("    (void)v_$id;\n")
-        }
-    }
-
+    // Pre-declared OpPhi and cross-block SSA values, plus CFG emission (falling back to
+    // the flat RPO state machine when structured lowering hits unstructured or cyclic flow).
     if !m.funcs[fi].blocks.is_empty() {
+        let saved_helpers = ctx.helpers
+        let saved_buf_sizes = ctx.uses_buffer_sizes
+        let saved_sg_lane = ctx.needs_sg_lane
+        let saved_sg_size = ctx.needs_sg_size
+        let saved_frag_coord = ctx.needs_frag_coord
+        let saved_sample_id = ctx.needs_sample_id
+        let saved_rq = ctx.uses_ray_query
         let entry_lbl = m.funcs[fi].blocks[0].label
-        let _ = emit_region(m, mut ctx, mut fs, fi, entry_lbl, 0u32, LoopCtx.empty(), 1u32, 0u32)?
+        match (try emit_region(m, mut ctx, mut fs, fi, entry_lbl, 0u32, LoopCtx.empty(), 1u32, 0u32)) {
+            .Ok(_) => emit_pre_decls(m, ctx.regs, pre_decls, fs.used_ids, mut out)?
+            .Err(err) => {
+                if !fs.hit_unstructured_cfg {
+                    fail err
+                }
+                ctx.helpers = saved_helpers
+                ctx.uses_buffer_sizes = saved_buf_sizes
+                ctx.needs_sg_lane = saved_sg_lane
+                ctx.needs_sg_size = saved_sg_size
+                ctx.needs_frag_coord = saved_frag_coord
+                ctx.needs_sample_id = saved_sample_id
+                ctx.uses_ray_query = saved_rq
+                let kept_used = std.mem.replace(mut fs.used_ids, Set.new())
+                let (rpo, all_pre, all_decls) = prepare_state_machine_cfg(m, fi)?
+                fs = new_func_emit_state(fid, is_entry, move all_pre, move kept_used)
+                seed_function_ptrs(m, ctx, fi, is_entry, mut fs)?
+                emit_pre_decls(m, ctx.regs, all_decls, fs.used_ids, mut out)?
+                emit_state_machine_cfg(m, mut ctx, mut fs, fi, rpo.view_of())?
+            }
+        }
+    } else {
+        emit_pre_decls(m, ctx.regs, pre_decls, fs.used_ids, mut out)?
     }
     out.push(fs.body)
     out.push("}\n\n")
@@ -2763,6 +2755,7 @@ priv fn emit_module(
     let regs = build_type_registry(m)?
     let cg = build_call_graph(m, ep_idx)?
     let reqs = scan_entry_requirements(m, cg, ep_fi)
+    let (ip_vars, ip_members) = collect_interpolant_targets(m, cg, ep_fi)
 
     // Copy call-graph global sets into EmitCtx so emit_ops can forward arguments.
     let fn_g_idx: Map<u32, u64> = Map.new()
@@ -2805,6 +2798,9 @@ priv fn emit_module(
         needs_sg_lane: reqs.needs_sg_lane
         needs_sg_size: reqs.needs_sg_size
         needs_frag_coord: false
+        needs_sample_id: false
+        interpolant_vars: move ip_vars
+        interpolant_members: move ip_members
         uses_ray_query: reqs.uses_ray_query
         push_constant_size: 0u32
     }

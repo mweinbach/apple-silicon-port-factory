@@ -1,0 +1,523 @@
+/// Additional `GLSL.std.450` extended instruction lowering (hyperbolics,
+/// `Modf`/`ModfStruct`, `Frexp`/`FrexpStruct`, `Ldexp`, snorm/unorm pack and
+/// unpack, `FaceForward`, `InterpolateAt{Centroid,Sample,Offset}` via MSL
+/// `interpolant<T, ...>`), plus shared pointer-store and interpolant-target
+/// pre-scan helpers.
+namespace spirv_msl
+
+priv fn float_shape(m: SpvModule, tid: u32) -> Option<(u32, u32)> fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Float { width } => .Some((width, 1u32))
+        .Vector { elem, count } => {
+            let ei = get_type_idx(m, elem)?
+            match m.types[ei].kind {
+                .Float { width } => .Some((width, count))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Emit `static inline` helpers for the extended `GLSL.std.450` ops.
+priv fn emit_glsl_ext_helpers(h: HelperFlags, mut out: str) {
+    if h.need_faceforward_scalar {
+        out.push("template<typename T>\n")
+        out.push("static inline T spv_faceforward_s(T n, T i, T nref) {\n")
+        out.push("    return ((nref * i) < T(0.0f)) ? n : (-n);\n")
+        out.push("}\n\n")
+    }
+}
+
+/// Emit a validated store of MSL expression `v` through `p`, handling packed
+/// vectors and row-major matrices uniformly for `OpStore`, `Modf`, and `Frexp`.
+priv fn emit_ptr_store_val(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    ptr_id: u32,
+    p: PtrExpr,
+    v: str,
+    op: u32,
+) fails { SpirvMslError } {
+    if is_ray_query_type(m, p.pointee_ty) {
+        fail err_unsupported(op, "store to OpTypeRayQueryKHR is not allowed")
+    }
+    if p.read_only {
+        fail err_invalid("store to read-only pointer %$ptr_id")
+    }
+    if p.is_stage_struct {
+        fail err_unsupported(op, "whole-struct store to stage interface block %${p.root_var}")
+    }
+    if p.is_packed {
+        let pti = get_type_idx(m, p.pointee_ty)?
+        let pty = match m.types[pti].kind {
+            .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
+            _ => format_msl_type(m, ctx.regs, p.pointee_ty)?
+        }
+        fs.body.push("${indent}${p.expr} = $pty($v);\n")
+    } else if p.is_row_major {
+        if p.rm_col is .Some(col_e) {
+            let rows = vec_count_of(m, p.pointee_ty)?
+            for r in 0u32..rows {
+                fs.body.push("${indent}${p.expr}[$r][$col_e] = $v.${lane_char(r)};\n")
+            }
+        } else {
+            fs.body.push("${indent}${p.expr} = transpose($v);\n")
+        }
+    } else {
+        fs.body.push("${indent}${p.expr} = $v;\n")
+    }
+}
+
+/// Pre-scan `ep_fi` and reachable helper functions for `InterpolateAt*` targets
+/// and mark the backing fragment `Input` variable or interface-block member so
+/// `StageIn` declares it with `metal::interpolant<T, ...>`.
+priv fn collect_interpolant_targets_in_func(
+    m: SpvModule,
+    fi: u64,
+    mut vars: Set<u32>,
+    mut members: Set<u64>,
+) {
+    let ac_base: Map<u32, u32> = Map.new()
+    let ac_first: Map<u32, u32> = Map.new()
+    let interp_ptrs: Vec<u32> = []
+    let f = m.funcs[fi]
+    for bi in 0u64..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let op = inst.op
+            let w = inst.words
+            if (op == spirv_decode.Op.ACCESS_CHAIN || op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN)
+                && w.len() >= 4
+            {
+                ac_base.insert(w[2], w[3])
+                if w.len() >= 5 {
+                    if (try const_u32_val(m, w[4])).ok() is .Some(idx) {
+                        ac_first.insert(w[2], idx)
+                    }
+                }
+            } else if op == spirv_decode.Op.EXT_INST && w.len() >= 6 && m.glsl_ext_ids.contains(w[3]) {
+                let eop = w[4]
+                if eop == GlslOp.INTERPOLATE_AT_CENTROID
+                    || eop == GlslOp.INTERPOLATE_AT_SAMPLE
+                    || eop == GlslOp.INTERPOLATE_AT_OFFSET
+                {
+                    interp_ptrs.push(w[5])
+                }
+            }
+        }
+    }
+    for pi in 0u64..interp_ptrs.len() {
+        let cur = interp_ptrs[pi]
+        let last_idx: Option<u32> = .None
+        let hops: u32 = 0u32
+        while hops < 64u32 {
+            let .Some(base) = map_get_u32(ac_base, cur) else { break }
+            last_idx = map_get_u32(ac_first, cur)
+            cur = base
+            hops += 1u32
+        }
+        let .Some(gi) = map_get_u64(m.global_idx, cur) else { continue }
+        let g = m.globals[gi]
+        if g.storage_class != spirv_decode.StorageClass.INPUT { continue }
+        let .Ok(pt) = (try pointee_type_of(m, g.ptr_ty)) else { continue }
+        let .Some(pti) = map_get_u64(m.type_idx, pt) else { continue }
+        if m.types[pti].kind is .Struct { .. } {
+            if last_idx is .Some(mi) {
+                let _ = members.insert(pack_pair(g.id, mi))
+            }
+        } else {
+            let _ = vars.insert(g.id)
+        }
+    }
+}
+
+priv fn collect_interpolant_targets(
+    m: SpvModule,
+    cg: CallGraph,
+    ep_fi: u64,
+) -> (Set<u32>, Set<u64>) {
+    let vars: Set<u32> = Set.new()
+    let members: Set<u64> = Set.new()
+    collect_interpolant_targets_in_func(m, ep_fi, mut vars, mut members)
+    for hi in 0u64..cg.helpers.len() {
+        collect_interpolant_targets_in_func(m, cg.helpers[hi], mut vars, mut members)
+    }
+    (vars, members)
+}
+
+/// If `is_marked` is set for a fragment input, wrap its MSL type in
+/// `interpolant<T, interpolation::...>` and return `(msl_type, interp_attr, default_mode)`.
+priv fn maybe_wrap_interpolant(
+    m: SpvModule,
+    stage: shader_types.ShaderStage,
+    is_input: bool,
+    spv_ty: u32,
+    msl_ty: str,
+    interp: str,
+    d: Option<Decorations>,
+    is_marked: bool,
+    mut needs_sample_id: bool,
+) -> (str, str, u8) fails { SpirvMslError } {
+    if !is_marked {
+        return (msl_ty.clone(), interp.clone(), 0u8)
+    }
+    if stage != .Fragment || !is_input {
+        fail err_unsupported(spirv_decode.Op.EXT_INST, "InterpolateAt* is only valid on fragment stage inputs")
+    }
+    let .Some((fw, _)) = float_shape(m, spv_ty)? else {
+        fail err_unsupported(spirv_decode.Op.EXT_INST, "InterpolateAt* requires a float scalar or vector fragment input")
+    }
+    if fw != 16u32 && fw != 32u32 {
+        fail err_unsupported(spirv_decode.Op.EXT_INST, "InterpolateAt* requires 16-bit or 32-bit float input")
+    }
+    let is_flat = match d { .Some(dv) => dv.flat, .None => false }
+    if is_flat {
+        fail err_invalid("InterpolateAt* cannot target a Flat-decorated fragment input")
+    }
+    let no_persp = match d { .Some(dv) => dv.no_perspective, .None => false }
+    let is_centroid = match d { .Some(dv) => dv.centroid, .None => false }
+    let is_sample = match d { .Some(dv) => dv.sample, .None => false }
+    let mode = if no_persp { "no_perspective" } else { "perspective" }
+    let def_mode: u8 = if is_sample {
+        needs_sample_id = true
+        3u8
+    } else if is_centroid {
+        2u8
+    } else {
+        1u8
+    }
+    ("interpolant<$msl_ty, interpolation::$mode>", "", def_mode)
+}
+
+priv fn interp_default_method(mode: u8) -> str {
+    if mode == 2u8 {
+        "interpolate_at_centroid()"
+    } else if mode == 3u8 {
+        "interpolate_at_sample(spv_sample_id)"
+    } else {
+        "interpolate_at_center()"
+    }
+}
+
+priv fn struct_pair_members(m: SpvModule, tid: u32, name: str) -> (u32, u32) fails { SpirvMslError } {
+    let ti = get_type_idx(m, tid)?
+    match m.types[ti].kind {
+        .Struct { members } if members.len() == 2 => (members[0], members[1])
+        _ => fail err_invalid("$name result type must be a 2-member struct")
+    }
+}
+
+/// Lower statement-form `GLSL.std.450` ops that write through a pointer out-param
+/// or return a 2-field struct (`Modf`, `ModfStruct`, `Frexp`, `FrexpStruct`).
+/// Returns `true` if handled.
+priv fn try_lower_glsl_ext_stmt(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    indent: str,
+    w: [u32],
+) -> bool fails { SpirvMslError } {
+    let op = spirv_decode.Op.EXT_INST
+    let res_ty = w[1]
+    let res_id = w[2]
+    let eop = w[4]
+
+    if eop == GlslOp.MODF {
+        req_exact(w, 7, op)?
+        let x_id = check_id(m.bound, w[5], op)?
+        let i_ptr_id = check_id(m.bound, w[6], op)?
+        let .Some((rw, rc)) = float_shape(m, res_ty)? else {
+            fail err_invalid("Modf requires a float scalar or vector type")
+        }
+        let p = get_ptr(m, fs, i_ptr_id, op)?
+        if float_shape(m, p.pointee_ty)? != .Some((rw, rc)) {
+            fail err_invalid("Modf integer-part pointer must match result float type")
+        }
+        let seq = fs.tmp_counter
+        fs.tmp_counter += 1
+        let mt = format_msl_type(m, ctx.regs, res_ty)?
+        let x_e = val_expr(m, ctx, fs, x_id, op)?
+        fs.body.push("${indent}$mt spv_modf_i_$seq{};\n")
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "modf($x_e, spv_modf_i_$seq)", false)?
+        emit_ptr_store_val(m, ctx, mut fs, indent, i_ptr_id, p, "spv_modf_i_$seq", op)?
+        return true
+    }
+
+    if eop == GlslOp.MODF_STRUCT {
+        req_exact(w, 6, op)?
+        let x_id = check_id(m.bound, w[5], op)?
+        let (m0, m1) = struct_pair_members(m, res_ty, "ModfStruct")?
+        let .Some((rw, rc)) = float_shape(m, m0)? else {
+            fail err_invalid("ModfStruct member 0 must be float scalar or vector")
+        }
+        if float_shape(m, m1)? != .Some((rw, rc)) {
+            fail err_invalid("ModfStruct member 1 must match member 0 float type")
+        }
+        let seq = fs.tmp_counter
+        fs.tmp_counter += 1
+        let f_mt = format_msl_type(m, ctx.regs, m0)?
+        let s_mt = format_msl_type(m, ctx.regs, res_ty)?
+        let x_e = val_expr(m, ctx, fs, x_id, op)?
+        fs.body.push("${indent}$f_mt spv_modf_i_$seq{};\n")
+        fs.body.push("${indent}const $f_mt spv_modf_f_$seq = modf($x_e, spv_modf_i_$seq);\n")
+        fs.body.push("${indent}$s_mt spv_modf_r_$seq{};\n")
+        fs.body.push("${indent}spv_modf_r_$seq.m_0 = spv_modf_f_$seq;\n")
+        fs.body.push("${indent}spv_modf_r_$seq.m_1 = spv_modf_i_$seq;\n")
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "spv_modf_r_$seq", false)?
+        return true
+    }
+
+    if eop == GlslOp.FREXP {
+        req_exact(w, 7, op)?
+        let x_id = check_id(m.bound, w[5], op)?
+        let e_ptr_id = check_id(m.bound, w[6], op)?
+        let .Some((_, rc)) = float_shape(m, res_ty)? else {
+            fail err_invalid("Frexp requires a float scalar or vector type")
+        }
+        let p = get_ptr(m, fs, e_ptr_id, op)?
+        let .Some((ew, es, ec)) = int_shape(m, p.pointee_ty)? else {
+            fail err_invalid("Frexp exponent pointer must be a 32-bit integer type")
+        }
+        if ew != 32u32 || ec != rc {
+            fail err_invalid("Frexp exponent pointer must be 32-bit integer matching component count")
+        }
+        let seq = fs.tmp_counter
+        fs.tmp_counter += 1
+        let int_mt = format_int_shape(32u32, true, ec)
+        let x_e = val_expr(m, ctx, fs, x_id, op)?
+        fs.body.push("${indent}$int_mt spv_frexp_e_$seq{};\n")
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "frexp($x_e, spv_frexp_e_$seq)", false)?
+        let store_e = if es {
+            "spv_frexp_e_$seq"
+        } else {
+            "as_type<${format_int_shape(32u32, false, ec)}>(spv_frexp_e_$seq)"
+        }
+        emit_ptr_store_val(m, ctx, mut fs, indent, e_ptr_id, p, store_e, op)?
+        return true
+    }
+
+    if eop == GlslOp.FREXP_STRUCT {
+        req_exact(w, 6, op)?
+        let x_id = check_id(m.bound, w[5], op)?
+        let (m0, m1) = struct_pair_members(m, res_ty, "FrexpStruct")?
+        let .Some((_, rc)) = float_shape(m, m0)? else {
+            fail err_invalid("FrexpStruct member 0 must be float scalar or vector")
+        }
+        let .Some((ew, es, ec)) = int_shape(m, m1)? else {
+            fail err_invalid("FrexpStruct member 1 must be 32-bit integer")
+        }
+        if ew != 32u32 || ec != rc {
+            fail err_invalid("FrexpStruct member 1 must be 32-bit integer matching component count")
+        }
+        let seq = fs.tmp_counter
+        fs.tmp_counter += 1
+        let f_mt = format_msl_type(m, ctx.regs, m0)?
+        let int_mt = format_int_shape(32u32, true, ec)
+        let s_mt = format_msl_type(m, ctx.regs, res_ty)?
+        let x_e = val_expr(m, ctx, fs, x_id, op)?
+        let exp_e = if es {
+            "spv_frexp_e_$seq"
+        } else {
+            "as_type<${format_int_shape(32u32, false, ec)}>(spv_frexp_e_$seq)"
+        }
+        fs.body.push("${indent}$int_mt spv_frexp_e_$seq{};\n")
+        fs.body.push("${indent}const $f_mt spv_frexp_m_$seq = frexp($x_e, spv_frexp_e_$seq);\n")
+        fs.body.push("${indent}$s_mt spv_frexp_r_$seq{};\n")
+        fs.body.push("${indent}spv_frexp_r_$seq.m_0 = spv_frexp_m_$seq;\n")
+        fs.body.push("${indent}spv_frexp_r_$seq.m_1 = $exp_e;\n")
+        emit_def(m, ctx, mut fs, indent, res_id, res_ty, "spv_frexp_r_$seq", false)?
+        return true
+    }
+
+    false
+}
+
+priv fn pack_wrap_result(m: SpvModule, res_ty: u32, packed: str) -> str fails { SpirvMslError } {
+    match int_shape(m, res_ty)? {
+        .Some((32u32, true, 1u32)) => "as_type<int>($packed)"
+        .Some((32u32, false, 1u32)) => packed.clone()
+        _ => fail err_invalid("pack instruction requires 32-bit scalar integer result")
+    }
+}
+
+priv fn require_interp_ptr(
+    m: SpvModule,
+    ctx: EmitCtx,
+    fs: FuncEmitState,
+    ptr_word: u32,
+    op: u32,
+) -> PtrExpr fails { SpirvMslError } {
+    if ctx.stage != .Fragment {
+        fail err_unsupported(op, "InterpolateAt* is only valid in fragment shaders")
+    }
+    let ptr_id = check_id(m.bound, ptr_word, op)?
+    let p = get_ptr(m, fs, ptr_id, op)?
+    if p.interp_default == 0u8 {
+        fail err_unsupported(op, "InterpolateAt* requires a direct non-flat fragment stage input variable")
+    }
+    p
+}
+
+/// Lower the remaining expression-form `GLSL.std.450` ops not in `emit_ops.blood`.
+priv fn lower_glsl_ext_extra(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    fs: FuncEmitState,
+    w: [u32],
+) -> str fails { SpirvMslError } {
+    let op = spirv_decode.Op.EXT_INST
+    let res_ty = w[1]
+    let eop = w[4]
+
+    // Hyperbolic trig (19..=24)
+    if eop == GlslOp.SINH { req_exact(w, 6, op)?; return "sinh(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.COSH { req_exact(w, 6, op)?; return "cosh(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.TANH { req_exact(w, 6, op)?; return "tanh(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ASINH { req_exact(w, 6, op)?; return "asinh(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ACOSH { req_exact(w, 6, op)?; return "acosh(${val_expr(m, ctx, fs, w[5], op)?})" }
+    if eop == GlslOp.ATANH { req_exact(w, 6, op)?; return "atanh(${val_expr(m, ctx, fs, w[5], op)?})" }
+
+    // IMix (47) is reserved/removed in Khronos GLSL.std.450 (use OpSelect).
+    if eop == GlslOp.I_MIX {
+        fail err_unsupported(op, "GLSL.std.450 IMix (47) is reserved in SPIR-V; use OpSelect")
+    }
+
+    // Ldexp (53)
+    if eop == GlslOp.LDEXP {
+        req_exact(w, 7, op)?
+        let .Some((_, rc)) = float_shape(m, res_ty)? else {
+            fail err_invalid("Ldexp requires a float scalar or vector result")
+        }
+        let x_e = val_expr(m, ctx, fs, w[5], op)?
+        let exp_ty = val_type_of(m, w[6], op)?
+        let .Some((ew, _, ec)) = int_shape(m, exp_ty)? else {
+            fail err_invalid("Ldexp exponent must be a 32-bit integer")
+        }
+        if ew != 32u32 || ec != rc {
+            fail err_invalid("Ldexp exponent must be a 32-bit integer matching component count")
+        }
+        let exp_e = coerce_int_sign(m, val_expr(m, ctx, fs, w[6], op)?, exp_ty, 32u32, true)?
+        return "ldexp($x_e, $exp_e)"
+    }
+
+    // Pack / unpack (54..=57, 60..=61, 63..=64); f64 double-pack (59, 65) rejected honestly.
+    if eop == GlslOp.PACK_SNORM_4X8 {
+        req_exact(w, 6, op)?
+        if float_shape(m, val_type_of(m, w[5], op)?)? != .Some((32u32, 4u32)) {
+            fail err_invalid("PackSnorm4x8 requires float4 operand")
+        }
+        return pack_wrap_result(m, res_ty, "pack_float_to_snorm4x8(${val_expr(m, ctx, fs, w[5], op)?})")?
+    }
+    if eop == GlslOp.PACK_UNORM_4X8 {
+        req_exact(w, 6, op)?
+        if float_shape(m, val_type_of(m, w[5], op)?)? != .Some((32u32, 4u32)) {
+            fail err_invalid("PackUnorm4x8 requires float4 operand")
+        }
+        return pack_wrap_result(m, res_ty, "pack_float_to_unorm4x8(${val_expr(m, ctx, fs, w[5], op)?})")?
+    }
+    if eop == GlslOp.PACK_SNORM_2X16 {
+        req_exact(w, 6, op)?
+        if float_shape(m, val_type_of(m, w[5], op)?)? != .Some((32u32, 2u32)) {
+            fail err_invalid("PackSnorm2x16 requires float2 operand")
+        }
+        return pack_wrap_result(m, res_ty, "pack_float_to_snorm2x16(${val_expr(m, ctx, fs, w[5], op)?})")?
+    }
+    if eop == GlslOp.PACK_UNORM_2X16 {
+        req_exact(w, 6, op)?
+        if float_shape(m, val_type_of(m, w[5], op)?)? != .Some((32u32, 2u32)) {
+            fail err_invalid("PackUnorm2x16 requires float2 operand")
+        }
+        return pack_wrap_result(m, res_ty, "pack_float_to_unorm2x16(${val_expr(m, ctx, fs, w[5], op)?})")?
+    }
+    if eop == GlslOp.PACK_DOUBLE_2X32 {
+        fail err_unsupported(op, "GLSL.std.450 PackDouble2x32 requires Float64 (unsupported in MSL)")
+    }
+    if eop == GlslOp.UNPACK_SNORM_2X16 {
+        req_exact(w, 6, op)?
+        let a_ty = val_type_of(m, w[5], op)?
+        if int_shape(m, a_ty)? is .Some((32u32, _, 1u32)) && float_shape(m, res_ty)? == .Some((32u32, 2u32)) {
+            let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, a_ty, 32u32, false)?
+            return "unpack_snorm2x16_to_float($a)"
+        }
+        fail err_invalid("UnpackSnorm2x16 requires 32-bit scalar int operand and float2 result")
+    }
+    if eop == GlslOp.UNPACK_UNORM_2X16 {
+        req_exact(w, 6, op)?
+        let a_ty = val_type_of(m, w[5], op)?
+        if int_shape(m, a_ty)? is .Some((32u32, _, 1u32)) && float_shape(m, res_ty)? == .Some((32u32, 2u32)) {
+            let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, a_ty, 32u32, false)?
+            return "unpack_unorm2x16_to_float($a)"
+        }
+        fail err_invalid("UnpackUnorm2x16 requires 32-bit scalar int operand and float2 result")
+    }
+    if eop == GlslOp.UNPACK_SNORM_4X8 {
+        req_exact(w, 6, op)?
+        let a_ty = val_type_of(m, w[5], op)?
+        if int_shape(m, a_ty)? is .Some((32u32, _, 1u32)) && float_shape(m, res_ty)? == .Some((32u32, 4u32)) {
+            let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, a_ty, 32u32, false)?
+            return "unpack_snorm4x8_to_float($a)"
+        }
+        fail err_invalid("UnpackSnorm4x8 requires 32-bit scalar int operand and float4 result")
+    }
+    if eop == GlslOp.UNPACK_UNORM_4X8 {
+        req_exact(w, 6, op)?
+        let a_ty = val_type_of(m, w[5], op)?
+        if int_shape(m, a_ty)? is .Some((32u32, _, 1u32)) && float_shape(m, res_ty)? == .Some((32u32, 4u32)) {
+            let a = coerce_int_sign(m, val_expr(m, ctx, fs, w[5], op)?, a_ty, 32u32, false)?
+            return "unpack_unorm4x8_to_float($a)"
+        }
+        fail err_invalid("UnpackUnorm4x8 requires 32-bit scalar int operand and float4 result")
+    }
+    if eop == GlslOp.UNPACK_DOUBLE_2X32 {
+        fail err_unsupported(op, "GLSL.std.450 UnpackDouble2x32 requires Float64 (unsupported in MSL)")
+    }
+
+    // FaceForward (70)
+    if eop == GlslOp.FACE_FORWARD {
+        req_exact(w, 8, op)?
+        let n = val_expr(m, ctx, fs, w[5], op)?
+        let i = val_expr(m, ctx, fs, w[6], op)?
+        let nref = val_expr(m, ctx, fs, w[7], op)?
+        let cnt = vec_count_of(m, res_ty)?
+        if cnt == 1u32 {
+            ctx.helpers.need_faceforward_scalar = true
+            return "spv_faceforward_s($n, $i, $nref)"
+        }
+        return "faceforward($n, $i, $nref)"
+    }
+
+    // Fragment interpolant pull-model queries (76..=78)
+    if eop == GlslOp.INTERPOLATE_AT_CENTROID {
+        req_exact(w, 6, op)?
+        let p = require_interp_ptr(m, ctx, fs, w[5], op)?
+        return "${p.expr}.interpolate_at_centroid()${p.interp_suffix}"
+    }
+    if eop == GlslOp.INTERPOLATE_AT_SAMPLE {
+        req_exact(w, 7, op)?
+        let p = require_interp_ptr(m, ctx, fs, w[5], op)?
+        let smp_ty = val_type_of(m, w[6], op)?
+        let .Some((32u32, _, 1u32)) = int_shape(m, smp_ty)? else {
+            fail err_invalid("InterpolateAtSample sample index must be a 32-bit scalar integer")
+        }
+        let smp_e = coerce_int_sign(m, val_expr(m, ctx, fs, w[6], op)?, smp_ty, 32u32, false)?
+        return "${p.expr}.interpolate_at_sample($smp_e)${p.interp_suffix}"
+    }
+    if eop == GlslOp.INTERPOLATE_AT_OFFSET {
+        req_exact(w, 7, op)?
+        let p = require_interp_ptr(m, ctx, fs, w[5], op)?
+        if float_shape(m, val_type_of(m, w[6], op)?)? != .Some((32u32, 2u32)) {
+            fail err_invalid("InterpolateAtOffset offset must be a float2")
+        }
+        // SPIR-V offset is relative to pixel center [-0.5, 0.5]; MSL is relative to
+        // top-left corner [0.0, 1.0) with OriginUpperLeft (+Y down).
+        let off_e = val_expr(m, ctx, fs, w[6], op)?
+        return "${p.expr}.interpolate_at_offset(($off_e) + float2(0.5f))${p.interp_suffix}"
+    }
+
+    fail err_unsupported(op, "unsupported GLSL.std.450 instruction $eop")
+}

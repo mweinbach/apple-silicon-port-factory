@@ -173,6 +173,8 @@ priv fn clone_ptr(p: PtrExpr) -> PtrExpr {
         is_desc_array_elem: p.is_desc_array_elem
         last_struct_id: p.last_struct_id
         last_member_idx: p.last_member_idx
+        interp_default: p.interp_default
+        interp_suffix: p.interp_suffix.clone()
     }
 }
 
@@ -286,7 +288,9 @@ priv fn lower_inst(
         if p.is_stage_struct {
             fail err_unsupported(op, "whole-struct OpLoad of stage interface block %${p.root_var}")
         }
-        let expr = if p.is_packed {
+        let expr = if p.interp_default != 0u8 {
+            "${p.expr}.${interp_default_method(p.interp_default)}${p.interp_suffix}"
+        } else if p.is_packed {
             "${format_msl_type(m, ctx.regs, res_ty)?}(${p.expr})"
         } else if p.is_row_major {
             if p.rm_col is .Some(col_e) {
@@ -319,35 +323,8 @@ priv fn lower_inst(
         let val_id = check_id(m.bound, w[2], op)?
         validate_memory_access(w, 3, op)?
         let p = get_ptr(m, fs, ptr_id, op)?
-        if is_ray_query_type(m, p.pointee_ty) {
-            fail err_unsupported(op, "OpStore to OpTypeRayQueryKHR is not allowed")
-        }
-        if p.read_only {
-            fail err_invalid("OpStore to read-only pointer %$ptr_id")
-        }
-        if p.is_stage_struct {
-            fail err_unsupported(op, "whole-struct OpStore to stage interface block %${p.root_var}")
-        }
         let v = val_expr(m, ctx, fs, val_id, op)?
-        if p.is_packed {
-            let pti = get_type_idx(m, p.pointee_ty)?
-            let pty = match m.types[pti].kind {
-                .Vector { elem, count } => vec_msl_name(m, elem, count, true)?
-                _ => format_msl_type(m, ctx.regs, p.pointee_ty)?
-            }
-            fs.body.push("${indent}${p.expr} = $pty($v);\n")
-        } else if p.is_row_major {
-            if p.rm_col is .Some(col_e) {
-                let rows = vec_count_of(m, p.pointee_ty)?
-                for r in 0u32..rows {
-                    fs.body.push("${indent}${p.expr}[$r][$col_e] = $v.${lane_char(r)};\n")
-                }
-            } else {
-                fs.body.push("${indent}${p.expr} = transpose($v);\n")
-            }
-        } else {
-            fs.body.push("${indent}${p.expr} = $v;\n")
-        }
+        emit_ptr_store_val(m, ctx, mut fs, indent, ptr_id, p, v, op)?
         return
     }
 
@@ -398,6 +375,8 @@ priv fn lower_inst(
                         cur.is_stage_struct = false
                         cur.read_only = sf.read_only
                         cur.builtin_cast = sf.builtin_cast.clone()
+                        cur.interp_default = sf.interp_default
+                        cur.interp_suffix = ""
                     } else {
                         let packed = false
                         let rm = false
@@ -469,10 +448,17 @@ priv fn lower_inst(
                         cur.expr.push("[$ie][$col_e]")
                         cur.is_row_major = false
                         cur.rm_col = .None
-                    } else if (try const_u32_val(m, idx_id)).ok() is .Some(ci) && ci < 4u32 {
-                        cur.expr.push(".${lane_char(ci)}")
                     } else {
-                        cur.expr.push("[$ie]")
+                        let suffix = if (try const_u32_val(m, idx_id)).ok() is .Some(ci) && ci < 4u32 {
+                            ".${lane_char(ci)}"
+                        } else {
+                            "[$ie]"
+                        }
+                        if cur.interp_default != 0u8 {
+                            cur.interp_suffix.push(suffix)
+                        } else {
+                            cur.expr.push(suffix)
+                        }
                     }
                     cur.pointee_ty = elem
                     cur.is_packed = false
@@ -720,6 +706,11 @@ priv fn lower_inst(
         if ctx.needs_frag_coord {
             if !first { call.push(", ") }
             call.push("spv_frag_coord")
+            first = false
+        }
+        if ctx.needs_sample_id {
+            if !first { call.push(", ") }
+            call.push("spv_sample_id")
         }
         call.push(")")
         let rti = get_type_idx(m, res_ty)?
@@ -910,6 +901,9 @@ priv fn lower_inst(
         }
         if !m.glsl_ext_ids.contains(set_id) {
             fail err_unsupported(op, "unsupported OpExtInst set %$set_id")
+        }
+        if try_lower_glsl_ext_stmt(m, ctx, mut fs, indent, w)? {
+            return
         }
         let expr = lower_glsl_ext(m, mut ctx, fs, w)?
         emit_def(m, ctx, mut fs, indent, w[2], w[1], expr, false)?
@@ -2042,5 +2036,5 @@ priv fn lower_glsl_ext(
         return "refract($i, $n, $eta)"
     }
 
-    fail err_unsupported(op, "unsupported GLSL.std.450 instruction $eop")
+    lower_glsl_ext_extra(m, mut ctx, fs, w)?
 }

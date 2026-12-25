@@ -953,7 +953,7 @@ test "translate extended compute shader atomics barrier switch spec constant" {
     assert res.msl.contains("as_type<uint>(half2(")
     assert res.msl.contains("float2(as_type<half2>(")
     assert res.msl.contains("switch (")
-    assert SUPPORTED_GLSL_STD_450_COUNT == 55u32
+    assert SUPPORTED_GLSL_STD_450_COUNT == 78u32
 }
 
 test "translate parallel phi swap uses temporaries" {
@@ -1214,7 +1214,7 @@ test "reject recursive call and unsupported glsl ext inst" {
     assert_unsupported(try translate(b3.finish(), TranslateOptions.default()))
 }
 
-test "reject unstructured branch without selection merge" {
+test "lower unstructured branch without selection merge via state machine" {
     let b = SpvBuilder.new(0x0001_0300u32)
     let tv = b.id()
     let tf = b.id()
@@ -1239,7 +1239,8 @@ test "reject unstructured branch without selection merge" {
     b.inst(spirv_decode.Op.LABEL, [l2])
     b.inst(spirv_decode.Op.RETURN, [])
     b.inst(spirv_decode.Op.FUNCTION_END, [])
-    assert_unsupported(try translate(b.finish(), TranslateOptions.default()))
+    let res = translate(b.finish(), TranslateOptions.default())?
+    assert res.msl.contains("switch (spv_pc)")
 }
 
 /// Shader 7: Combined SampledImage, explicit Lod/Grad, Dref, Fetch, Read/Write, QuerySize,

@@ -1,0 +1,230 @@
+/// Unit tests for SM 5.0 `swapc` (opcode 0x8e) and integer-texture `gather4` /
+/// `gather4_po` (opcodes 0x6d / 0x7f) in `native_dxbc`.
+namespace native_dxbc
+
+// `dcl_resource_texture2d (ret_type) t0`:
+// dim=3 (texture2d) -> bits 11..15 = 3 << 11 = 0x1800; opcode 88 = 0x58.
+// ret_type word: 0x3333 = sint, 0x4444 = uint, 0x5555 = float.
+priv fn dcl_tex_words(dim: u32, ret_word: u32, reg: u32) -> [u32; 4] {
+    [0x0400_0058u32 | (dim << 11), 0x0010_7000u32, reg, ret_word]
+}
+
+priv fn make_swapc_cs(swapc_words: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let body: Vec<u32> = [
+        // dcl_uav_raw u0
+        0x0300_009du32, 0x0011_e000u32, 0u32,
+        // dcl_temps 5
+        0x0200_0068u32, 5u32,
+        // dcl_thread_group 1, 1, 1
+        0x0400_009bu32, 1u32, 1u32, 1u32,
+        // mov r0.xyzw, l(1, 0, 1, 0)
+        0x0800_0036u32, 0x0010_00f2u32, 0u32, 0x0000_4002u32, 1u32, 0u32, 1u32, 0u32,
+        // mov r1.xyzw, l(10, 20, 30, 40)
+        0x0800_0036u32, 0x0010_00f2u32, 1u32, 0x0000_4002u32, 10u32, 20u32, 30u32, 40u32,
+        // mov r2.xyzw, l(50, 60, 70, 80)
+        0x0800_0036u32, 0x0010_00f2u32, 2u32, 0x0000_4002u32, 50u32, 60u32, 70u32, 80u32,
+        // mov r3.xyzw, l(0, 0, 0, 0)
+        0x0800_0036u32, 0x0010_00f2u32, 3u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32,
+        // mov r4.xyzw, l(0, 0, 0, 0)
+        0x0800_0036u32, 0x0010_00f2u32, 4u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    push_words(mut body, swapc_words)
+    // iadd r3.xyzw, r3.xyzw, r4.xyzw
+    push_words(mut body, [0x0700_001eu32, 0x0010_00f2u32, 3u32, 0x0010_0e46u32, 3u32, 0x0010_0e46u32, 4u32])
+    // store_raw u0.xyzw, l(0), r3.xyzw
+    push_words(mut body, [0x0700_00a6u32, 0x0011_e0f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_0e46u32, 3u32])
+    // ret
+    body.push(0x0100_003eu32)
+    make_shader(0x50050u32, [], [], body)?
+}
+
+test "swapc lowers conditional swap polarity, aliasing, and null destinations" {
+    let rs = table_uav_root()
+    // swapc r3.xy, r4.xy, r0.xyzw, r1.xyzw, r2.xyzw
+    let basic: [u32; 11] = [
+        0x0b00_008eu32,
+        0x0010_0032u32, 3u32,
+        0x0010_0032u32, 4u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let t = run_strict(make_swapc_cs(basic)?, .Some(rs.clone()))?
+    // dst0 gets (a != 0) ? c : b; dst1 gets (a != 0) ? b : c.
+    assert t.msl.contains("select(b, c, a != 0u)")
+    assert t.msl.contains("select(c, b, a != 0u)")
+
+    // swapc r3.xy, r4.xy, r3.xyzw, r4.xyzw, r3.xyzw (in-place src/dst aliasing)
+    let aliased: [u32; 11] = [
+        0x0b00_008eu32,
+        0x0010_0032u32, 3u32,
+        0x0010_0032u32, 4u32,
+        0x0010_0e46u32, 3u32,
+        0x0010_0e46u32, 4u32,
+        0x0010_0e46u32, 3u32,
+    ]
+    let ta = run_strict(make_swapc_cs(aliased)?, .Some(rs.clone()))?
+    assert ta.msl.contains("const auto a = r3;")
+    assert ta.msl.contains("const auto b = r4;")
+    assert ta.msl.contains("const auto c = r3;")
+    assert ta.msl.contains("r3.xy = (as_type<uint4>(select(b, c, a != 0u))).xy;")
+    assert ta.msl.contains("r4.xy = (as_type<uint4>(select(c, b, a != 0u))).xy;")
+
+    // Null first dest: swapc null, r4.xy, r0, r1, r2
+    let null0: [u32; 10] = [
+        0x0a00_008eu32,
+        0x0000_d000u32,
+        0x0010_0032u32, 4u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let tn0 = run_strict(make_swapc_cs(null0)?, .Some(rs.clone()))?
+    assert !tn0.msl.contains("select(b, c, a != 0u)")
+    assert tn0.msl.contains("select(c, b, a != 0u)")
+
+    // Null second dest: swapc r3.xy, null, r0, r1, r2
+    let null1: [u32; 10] = [
+        0x0a00_008eu32,
+        0x0010_0032u32, 3u32,
+        0x0000_d000u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let tn1 = run_strict(make_swapc_cs(null1)?, .Some(rs.clone()))?
+    assert tn1.msl.contains("select(b, c, a != 0u)")
+    assert !tn1.msl.contains("select(c, b, a != 0u)")
+
+    // Both destinations null -> Invalid.
+    let null_both: [u32; 9] = [
+        0x0900_008eu32,
+        0x0000_d000u32,
+        0x0000_d000u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let .Err(eb) = run_strict(make_swapc_cs(null_both)?, .Some(rs.clone())) else { assert false; return }
+    assert !eb.is_unsupported()
+
+    // Overlapping destinations -> Invalid.
+    let overlap: [u32; 11] = [
+        0x0b00_008eu32,
+        0x0010_0032u32, 3u32,
+        0x0010_0062u32, 3u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let .Err(eo) = run_strict(make_swapc_cs(overlap)?, .Some(rs.clone())) else { assert false; return }
+    assert !eo.is_unsupported()
+
+    // Saturate modifier on swapc (FLAG_SAT = 0x2000) -> Invalid.
+    let sat: [u32; 11] = [
+        0x0b00_208eu32,
+        0x0010_0032u32, 3u32,
+        0x0010_0032u32, 4u32,
+        0x0010_0e46u32, 0u32,
+        0x0010_0e46u32, 1u32,
+        0x0010_0e46u32, 2u32,
+    ]
+    let .Err(es) = run_strict(make_swapc_cs(sat)?, .Some(rs)) else { assert false; return }
+    assert !es.is_unsupported()
+}
+
+priv fn make_int_tex_cs(dim: u32, ret_word: u32, sample_words: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let body: Vec<u32> = [
+        // dcl_sampler s0, mode_default
+        0x0300_005au32, 0x0010_6000u32, 0u32,
+    ]
+    push_words(mut body, dcl_tex_words(dim, ret_word, 0u32))
+    push_words(mut body, [
+        // dcl_uav_raw u0
+        0x0300_009du32, 0x0011_e000u32, 0u32,
+        // dcl_temps 2
+        0x0200_0068u32, 2u32,
+        // dcl_thread_group 1, 1, 1
+        0x0400_009bu32, 1u32, 1u32, 1u32,
+        // mov r1.xyzw, l(0, 0, 0, 0)
+        0x0800_0036u32, 0x0010_00f2u32, 1u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0u32,
+    ])
+    push_words(mut body, sample_words)
+    // store_raw u0.xyzw, l(0), r0.xyzw
+    push_words(mut body, [0x0700_00a6u32, 0x0011_e0f2u32, 0u32, 0x0000_4001u32, 0u32, 0x0010_0e46u32, 0u32])
+    body.push(0x0100_003eu32)
+    make_shader(0x50050u32, [], [], body)?
+}
+
+test "gather4 and gather4_po support uint and int textures while sample_l stays rejected" {
+    let rs = compute_root()
+    // gather4 r0.xyzw, r1.xyxx, t0.xyzw, s0.x
+    let g4_x: [u32; 9] = [
+        0x0900_006du32,
+        0x0010_00f2u32, 0u32,
+        0x0010_0046u32, 1u32,
+        0x0010_7e46u32, 0u32,
+        0x0010_600au32, 0u32,
+    ]
+    // Texture2D<uint> (strict and compat)
+    let tu = run_strict(make_int_tex_cs(3u32, 0x4444u32, g4_x)?, .Some(rs.clone()))?
+    assert tu.msl.contains("texture2d<uint, access::sample> tex;")
+    assert tu.msl.contains("tex.gather(state, uv.xy, int2(0, 0), component::x)")
+    assert tu.msl.contains("uint4(tex.read(")
+    let tuc = run_profile(make_int_tex_cs(3u32, 0x4444u32, g4_x)?, .Some(rs.clone()), .Compat)?
+    assert tuc.msl.contains("as_type<uint4>(tex.gather(state, uv.xy, int2(0, 0), component::x))")
+
+    // Texture2D<int> with sampler channel .y (0x0010_601a)
+    let g4_y: [u32; 9] = [
+        0x0900_006du32,
+        0x0010_00f2u32, 0u32,
+        0x0010_0046u32, 1u32,
+        0x0010_7e46u32, 0u32,
+        0x0010_601au32, 0u32,
+    ]
+    let ti = run_strict(make_int_tex_cs(3u32, 0x3333u32, g4_y)?, .Some(rs.clone()))?
+    assert ti.msl.contains("texture2d<int, access::sample> tex;")
+    assert ti.msl.contains("tex.gather(state, uv.xy, int2(0, 0), component::y)")
+
+    // Texture2DArray<uint> (dim = 8) and TextureCube<uint> (dim = 6)
+    let g4_xyz: [u32; 9] = [
+        0x0900_006du32,
+        0x0010_00f2u32, 0u32,
+        0x0010_0246u32, 1u32,
+        0x0010_7e46u32, 0u32,
+        0x0010_600au32, 0u32,
+    ]
+    let ta = run_strict(make_int_tex_cs(8u32, 0x4444u32, g4_xyz)?, .Some(rs.clone()))?
+    assert ta.msl.contains("texture2d_array<uint, access::sample> tex;")
+    assert ta.msl.contains("tex.gather(state, uv.xy,")
+
+    let tc = run_strict(make_int_tex_cs(6u32, 0x4444u32, g4_xyz)?, .Some(rs.clone()))?
+    assert tc.msl.contains("texturecube<uint, access::sample> tex;")
+    assert tc.msl.contains("tex.gather(state, uv.xyz, component::x)")
+
+    // gather4_po (0x7f = 127) on Texture2D<uint> with proven-in-range constant offset (0, 0)
+    let g4_po: [u32; 11] = [
+        0x0b00_007fu32,
+        0x0010_00f2u32, 0u32,
+        0x0010_0046u32, 1u32,
+        0x0010_0046u32, 1u32,
+        0x0010_7e46u32, 0u32,
+        0x0010_600au32, 0u32,
+    ]
+    let tpo = run_strict(make_int_tex_cs(3u32, 0x4444u32, g4_po)?, .Some(rs.clone()))?
+    assert tpo.optimizations.proven_gather_offsets == 1
+    assert tpo.msl.contains("tex.gather(state, uv.xy,")
+
+    // sample_l (0x48 = 72) on Texture2D<uint> remains honestly unsupported.
+    let sl_u: [u32; 11] = [
+        0x0b00_0048u32,
+        0x0010_00f2u32, 0u32,
+        0x0010_0046u32, 1u32,
+        0x0010_7e46u32, 0u32,
+        0x0010_6000u32, 0u32,
+        0x0000_4001u32, 0u32,
+    ]
+    let .Err(esl) = run_strict(make_int_tex_cs(3u32, 0x4444u32, sl_u)?, .Some(rs)) else { assert false; return }
+    assert esl.is_unsupported()
+    assert esl.message().contains("sampling Resource.Texture2D")
+}

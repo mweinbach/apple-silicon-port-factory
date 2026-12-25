@@ -1,0 +1,362 @@
+/// Structured CFG target helpers, exit-terminator emission, and deterministic
+/// RPO state-machine (`for (;;) { switch (spv_pc) { ... } }`) fallback for
+/// unstructured `OpBranchConditional`, cyclic/re-entering `OpBranch`, and
+/// irreducible SPIR-V control flow (zero `goto`).
+namespace spirv_msl
+
+/// True iff `lbl` is an already-scoped structured control-flow target in the
+/// current `emit_region` invocation (stopping merge, switch merge, loop merge,
+/// loop continue target, or loop header latch from inside a continue block).
+priv fn is_structured_target(lbl: u32, stop_lbl: u32, lctx: LoopCtx) -> bool {
+    lbl == stop_lbl
+        || (lctx.in_switch && lbl == lctx.switch_merge)
+        || (lctx.has_loop && lbl == lctx.merge)
+        || (lctx.has_loop && !lctx.in_continue_block && lbl == lctx.continue_target)
+        || (lctx.has_loop && lctx.in_continue_block && lbl == lctx.header)
+}
+
+/// Emit `OpReturn`, `OpReturnValue`, `OpKill`, `OpTerminateInvocation`, or
+/// `OpUnreachable`. Returns `true` if `top` was handled as an exit terminator.
+priv fn emit_exit_terminator(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    top: u32,
+    tw: [u32],
+    indent: str,
+) -> bool fails { SpirvMslError } {
+    if top == spirv_decode.Op.RETURN {
+        if fs.is_entry {
+            emit_entry_return(ctx, mut fs, indent)
+        } else {
+            fs.body.push("${indent}return;\n")
+        }
+        return true
+    }
+    if top == SpvOp.RETURN_VALUE {
+        let rv = val_expr(m, ctx, fs, tw[1], top)?
+        fs.body.push("${indent}return $rv;\n")
+        return true
+    }
+    if top == SpvOp.KILL || top == SpvOp.TERMINATE_INVOCATION {
+        if ctx.stage != .Fragment {
+            fail err_unsupported(top, "OpKill/OpTerminateInvocation is only valid in fragment shaders")
+        }
+        fs.body.push("${indent}discard_fragment();\n")
+        emit_unreachable_return(m, ctx, mut fs, fi, indent)?
+        return true
+    }
+    if top == SpvOp.UNREACHABLE {
+        emit_unreachable_return(m, ctx, mut fs, fi, indent)?
+        return true
+    }
+    false
+}
+
+/// Emit a syntactically valid fallback `return` for `OpUnreachable`, after
+/// `discard_fragment()`, or inside a state-machine `default:` arm.
+priv fn emit_unreachable_return(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    indent: str,
+) fails { SpirvMslError } {
+    if !fs.is_entry {
+        let rti = get_type_idx(m, m.funcs[fi].ret_ty)?
+        if m.types[rti].kind is .Void {
+            fs.body.push("${indent}return;\n")
+        } else {
+            let z = fmt_zero_value(m, ctx.regs, m.funcs[fi].ret_ty)?
+            fs.body.push("${indent}return $z;\n")
+        }
+    } else if ctx.has_stage_out {
+        fs.body.push("${indent}return spv_out;\n")
+    } else {
+        fs.body.push("${indent}return;\n")
+    }
+}
+
+/// Emit function-scope pre-declarations for `OpPhi` and hoisted SSA values.
+priv fn emit_pre_decls(
+    m: SpvModule,
+    regs: TypeRegistry,
+    decls: [(u32, u32)],
+    used_ids: Set<u32>,
+    mut out: str,
+) fails { SpirvMslError } {
+    for i in 0u64..decls.len() {
+        let (id, ty) = decls[i]
+        let mt = format_msl_type(m, regs, ty)?
+        out.push("    $mt v_$id{};\n")
+        if !used_ids.contains(id) {
+            out.push("    (void)v_$id;\n")
+        }
+    }
+}
+
+/// Construct a fresh `FuncEmitState` for structured or state-machine emission.
+priv fn new_func_emit_state(
+    func_id: u32,
+    is_entry: bool,
+    move predeclared: Set<u32>,
+    move used_ids: Set<u32>,
+) -> FuncEmitState {
+    FuncEmitState {
+        func_id
+        is_entry
+        predeclared
+        used_ids
+        ptrs: []
+        ptr_idx: Map.new()
+        sampled_imgs: []
+        sampled_img_idx: Map.new()
+        image_exprs: Map.new()
+        image_is_depth: Set.new()
+        aliases: Map.new()
+        emitted_blocks: Set.new()
+        switch_set_brk: Set.new()
+        switch_set_cont: Set.new()
+        loop_uses_brk: Set.new()
+        loop_uses_cont: Set.new()
+        loop_uses_do: Set.new()
+        hit_unstructured_cfg: false
+        tmp_counter: 0u64
+        body: ""
+    }
+}
+
+priv fn collect_block_succs(m: SpvModule, fi: u64, bi: u64) -> Vec<u32> fails { SpirvMslError } {
+    let top = m.funcs[fi].blocks[bi].term.op
+    let tw = copy_words(m.funcs[fi].blocks[bi].term.words)
+    let out: Vec<u32> = []
+    if top == spirv_decode.Op.BRANCH {
+        if tw.len() >= 2 { out.push(tw[1]) }
+    } else if top == SpvOp.BRANCH_CONDITIONAL {
+        if tw.len() >= 4 {
+            out.push(tw[2])
+            if tw[3] != tw[2] { out.push(tw[3]) }
+        }
+    } else if top == SpvOp.SWITCH && tw.len() >= 3 {
+        let sel_ty = val_type_of(m, tw[1], SpvOp.SWITCH)?
+        let lit_words: u64 = match int_shape(m, sel_ty)? {
+            .Some((64u32, _, _)) => 2u64
+            _ => 1u64
+        }
+        let step = lit_words + 1u64
+        let seen: Set<u32> = Set.new()
+        let def_lbl = tw[2]
+        let _ = seen.insert(def_lbl)
+        out.push(def_lbl)
+        let si: u64 = 3
+        while si + lit_words < tw.len() {
+            let tgt = tw[si + lit_words]
+            if seen.insert(tgt) {
+                out.push(tgt)
+            }
+            si += step
+        }
+    }
+    out
+}
+
+/// Compute reachable basic blocks in reverse post-order (iterative DFS) and
+/// collect every value-declarable SSA definition across those blocks so all
+/// symbolic `OpAccessChain` and image-array indices remain in scope across
+/// `switch (spv_pc)` cases.
+priv fn prepare_state_machine_cfg(
+    m: SpvModule,
+    fi: u64,
+) -> (Vec<u64>, Set<u32>, Vec<(u32, u32)>) fails { SpirvMslError } {
+    let visited: Set<u64> = Set.new()
+    let stack_bi: Vec<u64> = [0u64]
+    let stack_cur: Vec<u64> = [0u64]
+    let stack_succs: Vec<Vec<u32>> = [collect_block_succs(m, fi, 0u64)?]
+    let _ = visited.insert(0u64)
+    let post: Vec<u64> = []
+    while !stack_bi.is_empty() {
+        let top = stack_bi.len() - 1
+        let cur = stack_cur[top]
+        if cur < stack_succs[top].len() {
+            let tgt_lbl = stack_succs[top][cur]
+            stack_cur[top] = cur + 1
+            let .Some(tbi) = map_get_u64(m.funcs[fi].block_idx, tgt_lbl) else {
+                fail err_invalid("unknown basic block %$tgt_lbl")
+            }
+            if visited.insert(tbi) {
+                stack_bi.push(tbi)
+                stack_cur.push(0u64)
+                stack_succs.push(collect_block_succs(m, fi, tbi)?)
+            }
+        } else {
+            let bi = match (try stack_bi.pop()) {
+                .Ok(v) => v
+                .Err(_) => fail err_invalid("CFG traversal stack underflow")
+            }
+            match (try stack_cur.pop()) {
+                .Ok(_) => {}
+                .Err(_) => fail err_invalid("CFG traversal stack underflow")
+            }
+            match (try stack_succs.pop()) {
+                .Ok(_) => {}
+                .Err(_) => fail err_invalid("CFG traversal stack underflow")
+            }
+            post.push(bi)
+        }
+    }
+    post.reverse()
+    let all_pre: Set<u32> = Set.new()
+    let all_decls: Vec<(u32, u32)> = []
+    for ri in 0u64..post.len() {
+        let blk = m.funcs[fi].blocks[post[ri]]
+        for pi in 0u64..blk.phis.len() {
+            let ph = blk.phis[pi]
+            if is_value_declarable_type(m, ph.ty) && all_pre.insert(ph.id) {
+                all_decls.push((ph.id, ph.ty))
+            }
+        }
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            let is_ac = inst.op == spirv_decode.Op.ACCESS_CHAIN
+                || inst.op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN
+                || inst.op == SpvOp.PTR_ACCESS_CHAIN
+                || inst.op == SpvOp.IN_BOUNDS_PTR_ACCESS_CHAIN
+            if block_inst_has_result(inst.op) && inst.words.len() >= 3 && !is_ac {
+                let id = inst.words[2]
+                let ty = inst.words[1]
+                if is_value_declarable_type(m, ty) && all_pre.insert(id) {
+                    all_decls.push((id, ty))
+                }
+            }
+        }
+    }
+    (post, all_pre, all_decls)
+}
+
+priv fn emit_sm_transition(
+    m: SpvModule,
+    ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    from_lbl: u32,
+    to_lbl: u32,
+    lbl_to_state: Map<u32, u32>,
+    indent: str,
+) fails { SpirvMslError } {
+    emit_phi_copies(m, ctx, mut fs, fi, from_lbl, to_lbl, indent)?
+    let .Some(st) = map_get_u32(lbl_to_state, to_lbl) else {
+        fail err_invalid("unknown basic block %$to_lbl")
+    }
+    fs.body.push("${indent}spv_pc = ${st}u;\n")
+}
+
+/// Emit a function body as a single flat `for (;;) { switch (spv_pc) { ... } }`
+/// state machine in reverse post-order so every dominator runs before its users.
+priv fn emit_state_machine_cfg(
+    m: SpvModule,
+    mut ctx: EmitCtx,
+    mut fs: FuncEmitState,
+    fi: u64,
+    rpo: [u64],
+) fails { SpirvMslError } {
+    let lbl_to_state: Map<u32, u32> = Map.new()
+    for ri in 0u64..rpo.len() {
+        let lbl = m.funcs[fi].blocks[rpo[ri]].label
+        lbl_to_state.insert(lbl, ri.to_u32())
+    }
+    fs.body.push("    uint spv_pc = 0u;\n")
+    fs.body.push("    for (;;) {\n")
+    fs.body.push("        switch (spv_pc) {\n")
+    let body_ind = "                "
+    let br_ind = "                    "
+    for ri in 0u64..rpo.len() {
+        let bi = rpo[ri]
+        let cur = m.funcs[fi].blocks[bi].label
+        fs.body.push("            case ${ri}u: {\n")
+        let inst_count = m.funcs[fi].blocks[bi].insts.len()
+        for ii in 0u64..inst_count {
+            lower_inst(m, mut ctx, mut fs, body_ind, m.funcs[fi].blocks[bi].insts[ii])?
+        }
+        let top = m.funcs[fi].blocks[bi].term.op
+        let tw = copy_words(m.funcs[fi].blocks[bi].term.words)
+        if top == spirv_decode.Op.BRANCH {
+            emit_sm_transition(m, ctx, mut fs, fi, cur, tw[1], lbl_to_state, body_ind)?
+            fs.body.push("${body_ind}break;\n")
+        } else if top == SpvOp.BRANCH_CONDITIONAL {
+            let cond_e = val_expr(m, ctx, fs, tw[1], top)?
+            let t_lbl = tw[2]
+            let f_lbl = tw[3]
+            if t_lbl == f_lbl {
+                fs.body.push("${body_ind}(void)($cond_e);\n")
+                emit_sm_transition(m, ctx, mut fs, fi, cur, t_lbl, lbl_to_state, body_ind)?
+            } else {
+                fs.body.push("${body_ind}if ($cond_e) {\n")
+                emit_sm_transition(m, ctx, mut fs, fi, cur, t_lbl, lbl_to_state, br_ind)?
+                fs.body.push("${body_ind}} else {\n")
+                emit_sm_transition(m, ctx, mut fs, fi, cur, f_lbl, lbl_to_state, br_ind)?
+                fs.body.push("${body_ind}}\n")
+            }
+            fs.body.push("${body_ind}break;\n")
+        } else if top == SpvOp.SWITCH {
+            let sel_id = tw[1]
+            let def_lbl = tw[2]
+            let sel_ty = val_type_of(m, sel_id, SpvOp.SWITCH)?
+            let sel_e = val_expr(m, ctx, fs, sel_id, SpvOp.SWITCH)?
+            let lit_words: u64 = match int_shape(m, sel_ty)? {
+                .Some((64u32, _, _)) => 2u64
+                _ => 1u64
+            }
+            let step = lit_words + 1u64
+            let targets: Vec<u32> = []
+            let target_lits: Vec<Vec<str>> = []
+            let target_map: Map<u32, u64> = Map.new()
+            let si: u64 = 3
+            while si < tw.len() {
+                let lit = fmt_switch_literal(m, sel_ty, tw, si, lit_words)?
+                let tgt = tw[si + lit_words]
+                if map_get_u64(target_map, tgt) is .Some(idx) {
+                    target_lits[idx].push(lit)
+                } else {
+                    let idx = targets.len()
+                    targets.push(tgt)
+                    target_lits.push([lit])
+                    target_map.insert(tgt, idx)
+                }
+                si += step
+            }
+            fs.body.push("${body_ind}switch ($sel_e) {\n")
+            let def_handled = false
+            for ti in 0u64..targets.len() {
+                let tgt = targets[ti]
+                for li in 0u64..target_lits[ti].len() {
+                    fs.body.push("${br_ind}case ${target_lits[ti][li]}:\n")
+                }
+                if tgt == def_lbl {
+                    fs.body.push("${br_ind}default:\n")
+                    def_handled = true
+                }
+                fs.body.push("${br_ind}{\n")
+                emit_sm_transition(m, ctx, mut fs, fi, cur, tgt, lbl_to_state, "                        ")?
+                fs.body.push("                        break;\n")
+                fs.body.push("${br_ind}}\n")
+            }
+            if !def_handled {
+                fs.body.push("${br_ind}default: {\n")
+                emit_sm_transition(m, ctx, mut fs, fi, cur, def_lbl, lbl_to_state, "                        ")?
+                fs.body.push("                        break;\n")
+                fs.body.push("${br_ind}}\n")
+            }
+            fs.body.push("${body_ind}}\n")
+            fs.body.push("${body_ind}break;\n")
+        } else if !emit_exit_terminator(m, ctx, mut fs, fi, top, tw, body_ind)? {
+            fail err_unsupported(top, "unsupported block terminator op $top")
+        }
+        fs.body.push("            }\n")
+    }
+    fs.body.push("            default: {\n")
+    emit_unreachable_return(m, ctx, mut fs, fi, body_ind)?
+    fs.body.push("            }\n")
+    fs.body.push("        }\n")
+    fs.body.push("    }\n")
+}

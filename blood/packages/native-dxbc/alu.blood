@@ -55,6 +55,7 @@ priv enum Alu {
     Max
     Mov
     Movc
+    Swapc
     Mul
     Ne
     Not
@@ -165,6 +166,7 @@ priv fn alu_decode(opcode: u32) -> Option<Alu> {
         139u32 => .Some(.Ibfe)
         140u32 => .Some(.Bfi)
         141u32 => .Some(.Reverse)
+        142u32 => .Some(.Swapc)
         _ => .None
     }
 }
@@ -176,7 +178,7 @@ priv fn alu_arity(op: Alu) -> u8 {
             | .Sqrt | .SinCos | .Utof | .CoarseX | .FineX | .CoarseY | .FineY
             | .Rcp | .F32to16 | .F16to32 | .CountBits | .FirstHi | .FirstLo
             | .FirstSignedHi | .Reverse => 1u8
-        .Imad | .Mad | .Movc | .Umad | .Ubfe | .Ibfe => 3u8
+        .Imad | .Mad | .Movc | .Swapc | .Umad | .Ubfe | .Ibfe => 3u8
         .Bfi => 4u8
         _ => 2u8
     }
@@ -241,6 +243,7 @@ priv fn alu_expression(op: Alu) -> str {
         .Max => "fmax(a, b)"
         .Mov => "a"
         .Movc => "select(c, b, a != 0u)"
+        .Swapc => "select(b, c, a != 0u)"
         .Mul => "a * b"
         .Ne => "pf_mask(a != b)"
         .Not => "~a"
@@ -285,12 +288,13 @@ priv fn alu_second(op: Alu) -> Option<str> {
         .Imul | .Umul => .Some("as_type<uint4>(a) * as_type<uint4>(b)")
         .SinCos => .Some("cos(a)")
         .Udiv => .Some("select(a % max(b, 1u), uint4(~0u), b == 0u)")
+        .Swapc => .Some("select(c, b, a != 0u)")
         _ => .None
     }
 }
 
 priv fn alu_move_bits(op: Alu, operand: u64) -> bool {
-    op == .Mov || (op == .Movc && operand > 0)
+    op == .Mov || ((op == .Movc || op == .Swapc) && operand > 0)
 }
 
 priv fn alu_read_mask(op: Alu, written: u8) -> u8 {

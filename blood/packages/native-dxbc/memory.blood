@@ -333,7 +333,10 @@ priv fn decode_memory(
             fail .Invalid(bad_msg)
         }
         let is_float_tex = resource is .Texture2D(.Float) | .Texture2DArray(.Float) | .TextureCube(.Float)
-        if !is_float_tex {
+        // Non-comparison `gather4` (0x6d) and `gather4_po` (0x7f) accept float, int, and uint
+        // textures in D3D11 and lower directly to `texture*::gather` in MSL.
+        let is_non_cmp_gather = op == 109u32 || op == 127u32
+        if !is_float_tex && !is_non_cmp_gather {
             fail .Unsupported("sampling ${std.text.show(resource)}")
         }
         if (op == 69u32 || op == 70u32 || op == 74u32) && p.stage != .Fragment {
