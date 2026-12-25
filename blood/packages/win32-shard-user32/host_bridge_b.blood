@@ -343,7 +343,56 @@ priv layer WaveUser32BHost(
         if w <= 0i32 || out_h <= 0i32 { .None } else { .Some((w.to_u32(), out_h.to_u32())) }
     }
     fn set_thread_queue_merge_setting(tid: u32, flags: u32) -> i32 {
-        wb_lo32_i(wb_call2(sh, "win32u.dll", "NtUserSetThreadQueueMergeSetting", tid.to_u64(), flags.to_u64()) ?? 0u64)
+        // `win32u.dll!NtUserSetThreadQueueMergeSetting` (`wwin32u` slot `0x51`)
+        // calls back into `user32.dll!GetThreadDesktop` (`wuser32` slot `0x27`)
+        // whenever `target != current_tid`, and leaves `.SetThreadQueueMerge`
+        // unwired. Validate here and update sibling `SLOT_USER32_D` directly.
+        if (flags & 0xFFFF_FFFEu32) != 0u32 {
+            win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, WB_ERR_INVALID_PARAMETER.to_u64())
+            return 0i32
+        }
+        let cur = match wb_pid_tid() { .Some((_, t, _)) => t, .None => 0u32 }
+        let target = if tid == 0u32 { cur } else { tid }
+        if target == 0u32 {
+            win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, WB_ERR_INVALID_PARAMETER.to_u64())
+            return 0i32
+        }
+        if target != cur {
+            let saved_err = win32_rt_base.tls_get_last_error()
+            let alive = wb_is_thread_alive(target) == .Some(true)
+            win32_rt_base.tls_set_last_error(saved_err)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, saved_err.to_u64())
+            if !alive {
+                win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+                let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, WB_ERR_INVALID_PARAMETER.to_u64())
+                return 0i32
+            }
+        }
+        let disable = (flags & 1u32) != 0u32
+        let updated = sh.with { tbl =>
+            match tbl.claim<Vec<win32_user32_d.User32DState>>(SLOT_USER32_D, 0u64) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_user32_d.User32DState.new()) }
+                    if disable {
+                        let _ = value[0u64].groups.no_merge.insert(target)
+                    } else {
+                        let _ = value[0u64].groups.no_merge.remove(target)
+                    }
+                    tbl.release<Vec<win32_user32_d.User32DState>>(SLOT_USER32_D, move lease, move value)
+                    true
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        if updated {
+            1i32
+        } else {
+            win32_rt_base.tls_set_last_error(50u32)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, 50u64)
+            0i32
+        }
     }
     fn set_process_mousewheel_routing_mode(mode: u32) -> i32 {
         wb_lo32_i(wb_call1(sh, "win32u.dll", "NtUserSetProcessMousewheelRoutingMode", mode.to_u64()) ?? 0u64)
@@ -352,6 +401,14 @@ priv layer WaveUser32BHost(
 
     // Dialog & default procedures (8)
     fn run_modal_dialog(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64 {
+        // `DialogBoxIndirectParamW` (`0x2A`) cannot re-enter a dialog proc whose
+        // slot (e.g. `SLOT_USER32_B` `0x27`) is already claimed on this thread,
+        // and would hang forever in `GetMessageW` waiting for `EndDialog`.
+        if wb_slot_owned_here(sh, proc_va) {
+            win32_rt_base.tls_set_last_error(1459u32)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, 1459u64)
+            return -1i64
+        }
         if template.is_empty() || template.len() > WB_MAX_IO { return 0i64 }
         let .Some(sc) = wb_scratch_alloc(template.len()) else { return 0i64 }
         defer wb_scratch_free(sc)

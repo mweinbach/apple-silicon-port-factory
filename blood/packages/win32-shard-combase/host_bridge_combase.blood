@@ -381,15 +381,15 @@ priv layer WaveCombaseCoreHost(
     }
 
     fn ole32_ro_get_activation_factory(
-        hstr: u64,
-        iid_va: u64,
-        out_va: u64,
+        _hstr: u64,
+        _iid_va: u64,
+        _out_va: u64,
     ) -> win32_combase_core.HostI32Result {
-        let args: [u64; 3] = [hstr, iid_va, out_va]
-        match wb_dispatch_dll("ole32.dll", "RoGetActivationFactory", args) {
-            .Some(v) => .Handled(wb_i32_lo(v))
-            .None => .Unavailable
-        }
+        // `win32-ole32-core`'s `winrt_factories` map is never populated at runtime,
+        // so `ole32.dll!RoGetActivationFactory` (`wole` slot `0x0D`) delegates back
+        // into `combase.dll!RoGetActivationFactory` (`wcombase` slot `0x16`), where
+        // `wole`'s busy check cannot observe `SLOT_COMBASE_CORE` and triggers `exit 125`.
+        .Unavailable
     }
 
     fn report_unhandled_error(info_va: u64, hr: i32) -> win32_combase_core.HostI32Result {

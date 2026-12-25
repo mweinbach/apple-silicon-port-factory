@@ -18,6 +18,27 @@ priv const WB_RPC_INVALID_ASYNC_HANDLE: i32 = 1914i32
 priv const WB_RPC_INVALID_ASYNC_CALL: i32 = 1915i32
 priv const WB_HR_CO_OBJNOTCONNECTED: i32 = -0x7FFB_FE03i32
 
+priv fn wb_rpcrt4_pe_export_va(name: str) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() { return 0u64 }
+    let mod_bytes = std.bytes.of_str("rpcrt4.dll")
+    let mreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+    mreq.subop = 4u64
+    let mrep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let saved_err = wb_get_last_error()
+    defer wb_set_last_error(saved_err)
+    let mrc = port_wave_abi.host_call_bufs(mut mreq, mut mrep, mod_bytes.view_of(), mut empty)
+    if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 || mrep.r2 == 0u64 { return 0u64 }
+    let .Some(sc) = wb_scratch_alloc(name.len() + 8u64) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    if !wb_stage_cstr(sc.0, sc.1, name) { return 0u64 }
+    let args: [u64; 2] = [mrep.r0, sc.0]
+    wb_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, args) ?? 0u64
+}
+
 // ---------------------------------------------------------------------------
 // RpcAuthInfo shared-handle serialization (`WAVE_OP_SHARED_HANDLE_*`, slot 7)
 // ---------------------------------------------------------------------------
@@ -191,6 +212,8 @@ priv layer WaveRpcrt4CoreHost(
     fn raise_exception(_entry_va: u64, _name: str, _code: u32) {}
 
     fn resolve_rpcrt4_export(name: str) -> Option<u64> {
+        let pe_va = wb_rpcrt4_pe_export_va(name)
+        if pe_va != 0u64 { return .Some(pe_va) }
         wb_resolve_dll("rpcrt4.dll", name)
     }
 

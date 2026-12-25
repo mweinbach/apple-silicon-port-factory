@@ -22,7 +22,10 @@ priv layer WaveGdi32AHost(
     fn external_dc_current_object(hdc: u64, obj_type: u32) -> u64 {
         wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
     } // live
-    fn external_dc_hwnd(hdc: u64) -> u64 { wb_call("user32.dll", "WindowFromDC", [hdc]) ?? 0u64 } // live
+    // `user32.dll!WindowFromDC` (`win32-user32-b` slot `0x27`) only calls
+    // `WaveUser32BHost.window_from_dc`, which unconditionally returns `0u64`.
+    // Return `0u64` directly to avoid `0x27 -> 0x04 -> 0x27` slot re-entrancy.
+    fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 } // fallback
     fn external_dc_is_outer(hdc: u64) -> bool {
         let ty = wb_uga_obj_type(hdc)
         ty == 3u32 || ty == 10u32
@@ -71,7 +74,7 @@ priv layer WaveGdi32AHost(
         .Some(win32_gdi32_a.GdiPoint { x: p.0, y: p.1 })
     } // live
     fn window_shape_rects(_hwnd: u64) -> Option<Vec<win32_gdi32_a.GdiRect>> { .None } // fallback
-    fn window_from_dc(hdc: u64) -> u64 { wb_call("user32.dll", "WindowFromDC", [hdc]) ?? 0u64 } // live
+    fn window_from_dc(_hdc: u64) -> u64 { 0u64 } // fallback
     fn invalidate_rect(hwnd: u64, rect: Option<win32_gdi32_a.GdiRect>, erase: bool) -> bool {
         let r_opt: Option<WbRect> = if rect is .Some(r) {
             .Some(WbRect { l: r.left, t: r.top, r: r.right, b: r.bottom })

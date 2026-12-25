@@ -378,6 +378,13 @@ priv layer WaveUser32CHost(
     fn get_dlg_item(dlg: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, dlg, wb_i32(id)) ?? 0u64 }
     fn end_dialog(dlg: u64, result: i64) { let _ = wb_call2(sh, "user32.dll", "EndDialog", dlg, result.cast_unsigned()) }
     fn run_modal_dialog(template_va: u64, _template_len: u64, owner: u64, dlgproc: u64, param: i64) -> i64 {
+        // Avoid hanging `GetMessageW` in `DialogBoxIndirectParamW` (`0x2A`) when
+        // `dlgproc` targets a slot already claimed on this thread (e.g. `0x28`).
+        if wb_slot_owned_here(sh, dlgproc) {
+            win32_rt_base.tls_set_last_error(1459u32)
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, 1459u64)
+            return -1i64
+        }
         let a: [u64; 5] = [0u64, template_va, owner, dlgproc, param.cast_unsigned()]
         (wb_call(sh, "user32.dll", "DialogBoxIndirectParamW", a) ?? std.u64.MAX).cast_signed()
     }

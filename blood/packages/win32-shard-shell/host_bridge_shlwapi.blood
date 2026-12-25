@@ -641,7 +641,27 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
             .SafeArrayAccessData => wb_fwd_r0(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 4u64, all[0u64..2u64], e_ni)
             .SafeArrayUnaccessData => wb_fwd_r0(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 5u64, all[0u64..1u64], e_ni)
             .CreateFormatEnumerator => wb_exp_r0("urlmon.dll", "CreateFormatEnumerator", all[0u64..3u64], e_ni)
-            .RegisterFormatEnumerator => wb_exp_r0("urlmon.dll", "RegisterFormatEnumerator", all[0u64..3u64], e_ni)
+            .RegisterFormatEnumerator => {
+                // Invoke `IBindCtx::RegisterObjectParam` (slot 9) with `L"_EnumFORMATETC_"`
+                // directly instead of entering `urlmon.dll!RegisterFormatEnumerator` (`0x8A`),
+                // so `IBindCtx` can `AddRef`/`Release` a `0x8A` enumerator without re-entering `0x8A`.
+                if a0 == 0u64 || a1 == 0u64 {
+                    WB_E_INVALIDARG.cast_unsigned().to_u64()
+                } else {
+                    match wb_scratch_alloc(36u64) {
+                        .Some(sc) => {
+                            defer wb_scratch_free(sc)
+                            if wb_stage_wstr(sc.va, "_EnumFORMATETC_").is_some() {
+                                let ca: [u64; 2] = [sc.va, a1]
+                                wb_call_com_slot(a0, 9u32, ca) ?? e_ni
+                            } else {
+                                WB_E_OUTOFMEMORY.cast_unsigned().to_u64()
+                            }
+                        }
+                        .None => WB_E_OUTOFMEMORY.cast_unsigned().to_u64()
+                    }
+                }
+            }
             .CoIsInitialized => 0u64
         }
     }

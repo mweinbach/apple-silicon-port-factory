@@ -1950,3 +1950,23 @@ test "resolve_export returns cached WineStub trap thunks for names, ordinals, an
         }
     }
 }
+
+test "create_process_env initializes FastPebLock and LoaderLock as unlocked critical sections" {
+    provide { port_guest_mem.GuestMemSys } {
+        let m = ImageMapper.default()?
+        defer { let _ = try m.unload_all() }
+        let peb = m.peb_va()
+        let fast_lock = port_guest_mem.rd_u64(peb + win32_abi_core.PEB_FAST_PEB_LOCK)?
+        let loader_lock = port_guest_mem.rd_u64(peb + win32_abi_core.PEB_LOADER_LOCK)?
+        assert fast_lock != 0 && loader_lock != 0 && fast_lock != loader_lock
+        assert (fast_lock & 15) == 0 && (loader_lock & 15) == 0
+        for lock_va in [fast_lock, loader_lock] {
+            assert port_guest_mem.rd_u64(lock_va + 0x00)? == 0 // DebugInfo
+            assert port_guest_mem.rd_u32(lock_va + 0x08)? == 0xFFFF_FFFFu32 // LockCount (-1)
+            assert port_guest_mem.rd_u32(lock_va + 0x0C)? == 0u32 // RecursionCount
+            assert port_guest_mem.rd_u64(lock_va + 0x10)? == 0 // OwningThread
+            assert port_guest_mem.rd_u64(lock_va + 0x18)? == 0 // LockSemaphore
+            assert port_guest_mem.rd_u64(lock_va + 0x20)? == 0 // SpinCount
+        }
+    }
+}

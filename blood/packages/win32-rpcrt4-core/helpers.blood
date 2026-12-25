@@ -591,24 +591,61 @@ priv fn resolve_own_export(name: str, slot_id: u32) -> u64 needs { Rpcrt4CoreHos
     Rpcrt4CoreHost.resolve_rpcrt4_export(name) ?? fallback
 }
 
-priv fn matches_own_export(target: u64, name: str, slot_id: u32) -> bool needs { Rpcrt4CoreHost } {
+priv fn unwrap_iat_jmp(target: u64) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
+    if target < 0x10000u64 || target >= 0xFFFF_0000_0000_0000u64 { return 0u64 }
+    if !Rpcrt4CoreHost.has_process_heap() || !Rpcrt4CoreHost.valid_callback(target) { return 0u64 }
+    if Rpcrt4CoreHost.check_memory(target, 6u64, false) != .Some(true) { return 0u64 }
+    let .Ok(b0) = try port_guest_mem.probe_ld8(target) else { return 0u64 }
+    let .Ok(b1) = try port_guest_mem.probe_ld8(target + 1u64) else { return 0u64 }
+    if b0 != 0xFFu8 || b1 != 0x25u8 { return 0u64 }
+    let .Ok(disp_u) = try port_guest_mem.probe_ld32(target + 2u64) else { return 0u64 }
+    let disp = disp_u.cast_signed().to_i64()
+    let .Some(next_rip) = chk_add(target, 6u64) else { return 0u64 }
+    let slot_va = if disp >= 0i64 {
+        chk_add(next_rip, disp.cast_unsigned()) ?? 0u64
+    } else {
+        chk_sub(next_rip, (0i64 - disp).cast_unsigned()) ?? 0u64
+    }
+    if slot_va == 0u64 || Rpcrt4CoreHost.check_memory(slot_va, 8u64, false) != .Some(true) {
+        return 0u64
+    }
+    (try port_guest_mem.probe_ld64(slot_va)).ok() ?? 0u64
+}
+
+priv fn matches_own_export(
+    target: u64,
+    name: str,
+    slot_id: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     if target == 0u64 { return false }
     let local_va = DISPATCH_BASE + slot_id.to_u64() * DISPATCH_STRIDE
     if target == local_va { return true }
-    if Rpcrt4CoreHost.resolve_rpcrt4_export(name) is .Some(resolved) {
-        return target == resolved
-    }
+    let resolved_opt = Rpcrt4CoreHost.resolve_rpcrt4_export(name)
+    if resolved_opt is .Some(resolved) && target == resolved { return true }
+    let unwrapped = unwrap_iat_jmp(target)
+    if unwrapped == 0u64 { return false }
+    if unwrapped == local_va { return true }
+    if resolved_opt is .Some(resolved) && unwrapped == resolved { return true }
     false
 }
 
-priv fn matches_named_export(target: u64, name: str, local_slot: Option<u32>) -> bool needs { Rpcrt4CoreHost } {
+priv fn matches_named_export(
+    target: u64,
+    name: str,
+    local_slot: Option<u32>,
+) -> bool needs { port_guest_mem.GuestMemSys, Rpcrt4CoreHost } {
     if target == 0u64 { return false }
     if local_slot is .Some(sid) {
         if target == DISPATCH_BASE + sid.to_u64() * DISPATCH_STRIDE { return true }
     }
-    if Rpcrt4CoreHost.resolve_rpcrt4_export(name) is .Some(resolved) {
-        return target == resolved
+    let resolved_opt = Rpcrt4CoreHost.resolve_rpcrt4_export(name)
+    if resolved_opt is .Some(resolved) && target == resolved { return true }
+    let unwrapped = unwrap_iat_jmp(target)
+    if unwrapped == 0u64 { return false }
+    if local_slot is .Some(sid) {
+        if unwrapped == DISPATCH_BASE + sid.to_u64() * DISPATCH_STRIDE { return true }
     }
+    if resolved_opt is .Some(resolved) && unwrapped == resolved { return true }
     false
 }
 
