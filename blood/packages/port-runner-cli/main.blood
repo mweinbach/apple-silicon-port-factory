@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// macOS-only `.Process` CLI wrapper installing the Tier-1 `.metallib` stage
+/// compiler worker and `0x0908` `WAVE_OP_PROCESS_CREATE` hook before delegating
+/// to `port_runner.run_cli_main()`.
+namespace port_runner_cli
+
+priv const MAX_STAGE_MSL_BYTES: u64 = 64u64 << 20
+priv const MAX_STAGE_PATH_BYTES: u64 = 4096u64
+priv const MAX_SPAWN_REQ_BYTES: u64 = 64u64 << 10
+priv const MAX_SPAWN_ENV_PAIRS: u32 = 4096u32
+
+priv const WIN32_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const WIN32_ERR_ACCESS_DENIED: u32 = 5u32
+priv const WIN32_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const WIN32_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const WIN32_ERR_BAD_EXE_FORMAT: u32 = 193u32
+
+@derive(Copy)
+priv struct SpawnSeqState {
+    next_handle_id: u64
+}
+
+priv shareable extern service CliSyms {
+    @c_symbol("aspf_cli_spawn_process")
+    fn spawn_process() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+
+    @c_symbol("aspf_cli_stage_worker")
+    fn stage_worker() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+priv fn read_raw_bytes(ptr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if ptr == 0u64 { return .None }
+    let out = Vec.zeroed_u8(len)
+    for i in 0u64..len {
+        out[i] = port_guest_mem.GuestMemSys.rd_u8(ptr + i)
+    }
+    .Some(move out)
+}
+
+priv fn contains_nul(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn is_shader_cache_only_env() -> bool needs { std.sys.Env } {
+    shader_types.BackendKind.from_env_values(
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND),
+        std.sys.Env.var(shader_types.ENV_SHADER_BACKEND_LEGACY),
+    ) == .Some(.CacheOnly)
+}
+
+priv fn compile_options_for_stage(
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+) -> shader_tools.CompileOptions {
+    let (std_ver, min_os): (shader_tools.MetalStd, str) = match lang_version {
+        0x40001u32 => (.Metal4_1, "27.0")
+        0x40000u32 => (.Metal4_0, "26.0")
+        0x30002u32 => (.Metal3_2, "15.0")
+        0x30001u32 => (.Metal3_1, "14.0")
+        _ => if lang_version >= 0x40001u32 { (.Metal4_1, "27.0") } else { (.Metal4_0, "26.0") }
+    }
+    shader_tools.CompileOptions {
+        sdk: .MacOs
+        std: std_ver
+        min_os_version: min_os
+        fast_math: math_mode == port_metal4.MATH_MODE_FAST
+        preserve_invariance: true
+        rtz_fp_conversion: round_to_zero && std_ver == .Metal4_1
+    }
+}
+
+priv fn compile_one_stage_req(
+    mut tc_cache: Option<Option<shader_tools.MetalToolchain>>,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if is_shader_cache_only_env() {
+        return 0i32
+    }
+    if msl_source.is_empty() || msl_source.len() > MAX_STAGE_MSL_BYTES {
+        return 0i32
+    }
+    if out_path.is_empty() || out_path.len() > MAX_STAGE_PATH_BYTES || out_path.starts_with("-") {
+        return 0i32
+    }
+    if contains_nul(std.bytes.of_str(out_path).view_of()) {
+        return 0i32
+    }
+    let tc_opt: Option<shader_tools.MetalToolchain> = match tc_cache {
+        .Some(cached) => cached.clone()
+        .None => {
+            let discovered = (try shader_tools.discover_metal_toolchain()).ok()
+            tc_cache = .Some(discovered.clone())
+            discovered
+        }
+    }
+    let .Some(tc) = tc_opt else { return 0i32 }
+    let msl_bytes = std.bytes.of_str(msl_source)
+    let opts = compile_options_for_stage(lang_version, math_mode, round_to_zero)
+    let .Ok(metallib) = try shader_tools.compile_msl_to_metallib(tc, msl_bytes.view_of(), opts, std.sys.temp_dir()) else {
+        return 0i32
+    }
+    if (try std.path.parent(out_path)) is .Ok(parent) && !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+            return 0i32
+        }
+    }
+    if (try std.sys.Fs.write_atomic(out_path, metallib.view_of())).is_ok() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+@c_fn("aspf_cli_stage_worker")
+priv fn cli_stage_worker_entry(ch_box: u64) {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let tc_cache: Option<Option<shader_tools.MetalToolchain>> = .None
+        metal_core.pipeline.run_boxed_stage_compiler_ch(ch_box) { msl, lang, math_mode, rtz, out_path =>
+            compile_one_stage_req(mut tc_cache, msl, lang, math_mode, rtz, out_path)
+        }
+    }
+}
+
+priv fn rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > buf.len() { return .None }
+    .Some(
+        buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn rd_lp_utf8(buf: [u8], mut off: u64) -> Option<str> {
+    let .Some(n_u32) = rd_u32_le(buf, off) else { return .None }
+    let n = n_u32.to_u64()
+    let start = off + 4u64
+    if n > buf.len() || start + n > buf.len() { return .None }
+    let slice = buf[start..(start + n)]
+    off = start + n
+    (try std.text.from_utf8_slice(slice)).ok()
+}
+
+priv fn parse_win32_cmdline(cmdline: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = cmdline.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = cmdline.byte(i)
+            if b != 32u8 && b != 9u8 { break }
+            i += 1u64
+        }
+        if i >= n { break }
+        let cur = std.bytes.Bytes.new()
+        let in_quotes = false
+        while i < n {
+            let b = cmdline.byte(i)
+            if !in_quotes && (b == 32u8 || b == 9u8) {
+                break
+            }
+            if b == 92u8 {
+                let bs: u64 = 0u64
+                while i < n && cmdline.byte(i) == 92u8 {
+                    bs += 1u64
+                    i += 1u64
+                }
+                if i < n && cmdline.byte(i) == 34u8 {
+                    for _ in 0u64..(bs / 2u64) { cur.push_byte(92u8) }
+                    if (bs & 1u64) == 1u64 {
+                        cur.push_byte(34u8)
+                    } else {
+                        in_quotes = !in_quotes
+                    }
+                    i += 1u64
+                } else {
+                    for _ in 0u64..bs { cur.push_byte(92u8) }
+                }
+            } else if b == 34u8 {
+                if in_quotes && i + 1u64 < n && cmdline.byte(i + 1u64) == 34u8 {
+                    cur.push_byte(34u8)
+                    i += 2u64
+                } else {
+                    in_quotes = !in_quotes
+                    i += 1u64
+                }
+            } else {
+                cur.push_byte(b)
+                i += 1u64
+            }
+        }
+        let .Ok(tok) = try cur.to_str() else { continue }
+        out.push(move tok)
+    }
+    move out
+}
+
+priv fn has_unsafe_path_bytes(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ascii_ext3(prog: str, e1: u8, e2: u8, e3: u8) -> bool {
+    let n = prog.len()
+    if n < 4u64 { return false }
+    prog.byte(n - 4u64) == 46u8
+        && ascii_lower_byte(prog.byte(n - 3u64)) == e1
+        && ascii_lower_byte(prog.byte(n - 2u64)) == e2
+        && ascii_lower_byte(prog.byte(n - 1u64)) == e3
+}
+
+priv fn is_windows_only_program(prog: str) -> bool {
+    if prog.contains("\\") { return true }
+    if prog.len() >= 2u64 && prog.byte(1u64) == 58u8 {
+        let c = prog.byte(0u64)
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            return true
+        }
+    }
+    ends_with_ascii_ext3(prog, 101u8, 120u8, 101u8)
+        || ends_with_ascii_ext3(prog, 98u8, 97u8, 116u8)
+        || ends_with_ascii_ext3(prog, 99u8, 109u8, 100u8)
+}
+
+priv fn alloc_spawn_handle_id(ctx: u64) -> u64 {
+    if metal_core.clone_shared_box<std.sync.Mutex<SpawnSeqState>>(ctx) is .Some(st) {
+        let id = std.sync.Shared.with_mutex(st) { mut s =>
+            let cur = s.next_handle_id
+            s.next_handle_id = cur + 1u64
+            cur
+        }
+        std.sync.Shared.release_mutex(move st)
+        return id
+    }
+    1u64
+}
+
+priv fn fail_spawn_rep(rep_ptr: u64, werr: u32, rc: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    rep.win32_err = werr
+    let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+    rc
+}
+
+@c_fn("aspf_cli_spawn_process")
+priv fn cli_spawn_process_cb(
+    ctx: u64,
+    op: u32,
+    req_ptr: u64,
+    rep_ptr: u64,
+) -> i32 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        port_guest_mem.GuestMemSys,
+    } {
+        if op != port_wave_abi.WAVE_OP_PROCESS_CREATE || req_ptr == 0u64 || rep_ptr == 0u64 {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let .Some(req) = port_wave_abi.read_host_req(req_ptr) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        if req.subop != 0u64 {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+        }
+        let in_len = req.in_len.to_u64()
+        if in_len == 0u64 || in_len > MAX_SPAWN_REQ_BYTES || req.in_ptr == 0u64 {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let .Some(buf) = read_raw_bytes(req.in_ptr, in_len) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let off: u64 = 0u64
+        let .Some(exe_win) = rd_lp_utf8(buf.view_of(), mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let .Some(cmdline) = rd_lp_utf8(buf.view_of(), mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let .Some(cwd) = rd_lp_utf8(buf.view_of(), mut off) else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if rd_u32_le(buf.view_of(), off).is_none() || rd_u32_le(buf.view_of(), off + 4u64).is_none() {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        off += 8u64
+        let env_list: Option<Vec<str>> = if off + 8u64 <= buf.len() {
+            let has_env = rd_u32_le(buf.view_of(), off) ?? 0u32
+            let cnt = rd_u32_le(buf.view_of(), off + 4u64) ?? 0u32
+            off += 8u64
+            if has_env != 0u32 {
+                if cnt > MAX_SPAWN_ENV_PAIRS {
+                    return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+                }
+                let pairs: Vec<str> = Vec.with_capacity(cnt.to_u64())
+                for _ in 0u32..cnt {
+                    let .Some(k) = rd_lp_utf8(buf.view_of(), mut off) else {
+                        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+                    }
+                    let .Some(v) = rd_lp_utf8(buf.view_of(), mut off) else {
+                        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+                    }
+                    if has_unsafe_path_bytes(k) || k.contains("=") || k.is_empty() || contains_nul(std.bytes.of_str(v).view_of()) {
+                        return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+                    }
+                    pairs.push("$k=$v")
+                }
+                .Some(move pairs)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+
+        let parsed_args = parse_win32_cmdline(cmdline)
+        let (program, first_arg_idx): (str, u64) = if !exe_win.trim().is_empty() {
+            let skip = if !parsed_args.is_empty() { 1u64 } else { 0u64 }
+            (exe_win.trim(), skip)
+        } else if !parsed_args.is_empty() {
+            (parsed_args[0].clone(), 1u64)
+        } else {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if program.is_empty() || has_unsafe_path_bytes(program) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        if is_windows_only_program(program) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+        }
+        if !cwd.is_empty() && (has_unsafe_path_bytes(cwd) || cwd.contains("\\")) {
+            return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+        }
+        let cmd = std.sys.command(program)
+        for ai in first_arg_idx..parsed_args.len() {
+            if contains_nul(std.bytes.of_str(parsed_args[ai]).view_of()) {
+                return fail_spawn_rep(rep_ptr, WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+            }
+            std.sys.arg(mut cmd, parsed_args[ai])
+        }
+        if !cwd.is_empty() {
+            std.sys.in_dir(mut cmd, cwd)
+        }
+        if move env_list is .Some(ev) {
+            cmd.env = .Some(move ev)
+        }
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(_) => {
+                let hid = alloc_spawn_handle_id(ctx)
+                let synth_pid = 0x4000u64 + (hid & 0xFFFFu64)
+                let rep = port_wave_abi.WaveHostRep.zero()
+                rep.r0 = hid
+                rep.r2 = synth_pid
+                rep.r3 = synth_pid + 1u64
+                let _ = port_wave_abi.write_host_rep(rep_ptr, rep)
+                port_wave_abi.WAVE_HOST_OK
+            }
+            .Err(err) => {
+                let (werr, rc): (u32, i32) = match err.kind {
+                    .NotFound => (WIN32_ERR_FILE_NOT_FOUND, port_wave_abi.WAVE_HOST_NOT_FOUND)
+                    .Denied => (WIN32_ERR_ACCESS_DENIED, port_wave_abi.WAVE_HOST_ACCESS_DENIED)
+                    .Invalid => (WIN32_ERR_INVALID_PARAMETER, port_wave_abi.WAVE_HOST_INVALID_ARG)
+                    _ => (WIN32_ERR_BAD_EXE_FORMAT, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
+                }
+                fail_spawn_rep(rep_ptr, werr, rc)
+            }
+        }
+    }
+}
+
+/// Install macOS `.Process` hooks and run `port_runner.run_cli_main()`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        std.sys.ProcSys,
+        std.sys.SystemProcess,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        port_wave_abi.WaveHostSys,
+        port_runner.RunnerSyms,
+        port_runner.WaveShardFfi,
+        port_runner.StdioOutputSink,
+        CliSyms,
+    } {
+        let seq_state = std.sync.Shared.new_mutex(SpawnSeqState { next_handle_id: 1u64 })
+        let spawn_ctx: u64 = match std.hot.try_box_new_shared<std.sync.Shared<std.sync.Mutex<SpawnSeqState>>>(move seq_state) {
+            .Ok(h) => h
+            .Err(unconsumed) => {
+                std.sync.Shared.release_mutex(move unconsumed)
+                0u64
+            }
+        }
+        port_runner.wave_host_set_process_spawner_cfn(.Some(CliSyms.spawn_process()), spawn_ctx)
+        defer {
+            port_runner.wave_host_set_process_spawner_cfn(.None, 0u64)
+            if spawn_ctx != 0u64 {
+                if std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<SpawnSeqState>>>(spawn_ctx) is .Some(s) {
+                    std.sync.Shared.release_mutex(move s)
+                }
+            }
+        }
+
+        let (sc_tx_opt, sc_box, sc_thr_opt): (
+            Option<std.sync.Sink<metal_core.pipeline.StageCompileReq>>,
+            u64,
+            Option<port_guest_mem.ThreadHandle>,
+        ) = if !is_shader_cache_only_env() {
+            let sc_ch: std.sync.Channel<metal_core.pipeline.StageCompileReq> = std.sync.Channel.new(0u64)
+            let sc_tx = sc_ch.sink()
+            let ch_box = metal_core.pipeline.box_stage_compiler_ch(move sc_ch)
+            let sink_box = metal_core.pipeline.box_stage_compiler_sink(std.sync.Sink.share(sc_tx))
+            if ch_box != 0u64 && sink_box != 0u64 {
+                match (try port_guest_mem.thr_spawn(0u64, false, CliSyms.stage_worker(), ch_box)) {
+                    .Ok(th) => {
+                        metal_core.pipeline.set_global_stage_compiler_box(sink_box)
+                        (.Some(move sc_tx), sink_box, .Some(th))
+                    }
+                    .Err(_) => {
+                        metal_core.pipeline.unbox_stage_compiler_ch(ch_box)
+                        metal_core.pipeline.unbox_stage_compiler_sink(sink_box)
+                        std.sync.Sink.close(sc_tx)
+                        std.sync.Sink.release(move sc_tx)
+                        (.None, 0u64, .None)
+                    }
+                }
+            } else {
+                metal_core.pipeline.unbox_stage_compiler_ch(ch_box)
+                metal_core.pipeline.unbox_stage_compiler_sink(sink_box)
+                std.sync.Sink.close(sc_tx)
+                std.sync.Sink.release(move sc_tx)
+                (.None, 0u64, .None)
+            }
+        } else {
+            (.None, 0u64, .None)
+        }
+        let code = port_runner.run_cli_main()
+        metal_core.pipeline.set_global_stage_compiler_box(0u64)
+        if move sc_tx_opt is .Some(tx) {
+            std.sync.Sink.close(tx)
+            std.sync.Sink.release(move tx)
+        }
+        metal_core.pipeline.unbox_stage_compiler_sink(sc_box)
+        if sc_thr_opt is .Some(th) {
+            let _ = (try port_guest_mem.thr_join(th)).is_ok()
+        }
+        code
+    }
+}

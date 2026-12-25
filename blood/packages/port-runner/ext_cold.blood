@@ -25,6 +25,7 @@ priv struct ExtColdStates {
     wldap32: LazyCell<win32_wldap32.WldapState>
     steam: LazyCell<win32_steam.SteamState>
     eos: LazyCell<win32_eos.EosState>
+    pspc: LazyCell<win32_pspc.PspcState>
     dbghelp: LazyCell<win32_dbghelp_imm.DbgImmState>
     setupapi: LazyCell<win32_setupapi.SetupApiState>
     system_misc: LazyCell<win32_system_misc.SystemMiscState>
@@ -70,6 +71,7 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
         wldap32: new_lazy_cell(.Uninit)
         steam: new_lazy_cell(.Uninit)
         eos: new_lazy_cell(.Uninit)
+        pspc: new_lazy_cell(.Uninit)
         dbghelp: new_lazy_cell(.Uninit)
         setupapi: new_lazy_cell(.Uninit)
         system_misc: new_lazy_cell(.Uninit)
@@ -103,7 +105,7 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
 
 priv fn close_ext_cold_states(move c: ExtColdStates) {
     let ExtColdStates {
-        msi, bcrypt, crypt32, crypt_extra, cabinet, net, wldap32, steam, eos,
+        msi, bcrypt, crypt32, crypt_extra, cabinet, net, wldap32, steam, eos, pspc,
         dbghelp, setupapi, system_misc, d2d, mf, d3dcompiler, bink2, d3dx,
         gpu_vendor, gdiplus, media_extra, input, dsound, dxgi, d3d12, d3d11,
         d3d10, vulkan, d3d9, opengl32, upscalers, stage_cache,
@@ -132,6 +134,7 @@ priv fn close_ext_cold_states(move c: ExtColdStates) {
     close_lazy_cell(move system_misc)
     close_lazy_cell(move setupapi)
     close_lazy_cell(move dbghelp)
+    close_lazy_cell(move pspc)
     close_lazy_cell(move eos)
     close_lazy_cell(move steam)
     close_lazy_cell(move wldap32)
@@ -232,6 +235,7 @@ priv fn destroy_ext_cold_states(
     win32_crypt32.Crypt32AppleFfi,
     win32_steam.SteamBridgeSys,
     bink2_vt.VideoToolbox,
+    win32_vulkan.MoltenVkSys,
     std.sys.Fs,
 } {
     std.sync.Shared.with(ext.inner) { e => destroy_ext_cold_inner(e, is_timeout) }
@@ -247,11 +251,12 @@ priv fn destroy_ext_cold_inner(
     win32_crypt32.Crypt32AppleFfi,
     win32_steam.SteamBridgeSys,
     bink2_vt.VideoToolbox,
+    win32_vulkan.MoltenVkSys,
     std.sys.Fs,
 } {
     if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
-        if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy_with_mvk() }
     if take_lazy_opt(e.d3d10) is .Some(d10_st) {
         if take_lazy_opt(e.d3d11) is .Some(d11_st) {
             d10_st.destroy_with_d3d11(mut d11_st)
@@ -321,6 +326,7 @@ priv fn destroy_ext_cold_inner(
         if take_lazy_opt(e.system_misc) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.setupapi) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.dbghelp) is .Some(st) { st.destroy() }
+        if take_lazy_opt(e.pspc) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.eos) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.steam) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.wldap32) is .Some(st) { st.destroy() }

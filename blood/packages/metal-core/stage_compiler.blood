@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure-Blood, `.Process`-free channel hook for offline Tier-1 MSL -> `.metallib`
+/// stage compilation. A macOS host (`port-runner-cli`) runs a `.Process`-capable
+/// worker reading `StageCompileReq` items and publishes the boxed `Sink` handle
+/// via `set_global_stage_compiler_box` inside existing `SLOT_PIPELINE`.
+namespace metal_core.pipeline
+
+/// Request sent to an optional offline Tier-1 `.metallib` compiler worker.
+/// Reply values: `1` if a valid `.metallib` was atomically written to `out_path`,
+/// `0` to fall through to in-process compilation.
+pub linear struct StageCompileReq {
+    pub msl_source: str
+    pub lang_version: u32
+    pub math_mode: i32
+    pub round_to_zero: bool
+    pub out_path: str
+    pub reply: std.sync.Sink<i32>
+}
+
+/// Close and release the linear reply sink inside `req`.
+pub fn drop_stage_compile_req(move req: StageCompileReq) {
+    let StageCompileReq {
+        msl_source: _,
+        lang_version: _,
+        math_mode: _,
+        round_to_zero: _,
+        out_path: _,
+        reply,
+    } = req
+    std.sync.Sink.close(reply)
+    std.sync.Sink.release(move reply)
+}
+
+/// Send `code` on `req.reply` and consume `reply`.
+pub fn reply_stage_compile_req(move reply: std.sync.Sink<i32>, code: i32) {
+    let _ = reply.send(code)
+    std.sync.Sink.close(reply)
+    std.sync.Sink.release(move reply)
+}
+
+/// Unpack a linear `StageCompileReq`, invoke `handler`, and send its result back.
+pub fn serve_stage_compile_req(
+    move req: StageCompileReq,
+    handler: (str, u32, i32, bool, str) -> i32 from { handler },
+) {
+    let StageCompileReq {
+        msl_source,
+        lang_version,
+        math_mode,
+        round_to_zero,
+        out_path,
+        reply,
+    } = req
+    let code = handler(msl_source, lang_version, math_mode, round_to_zero, out_path)
+    reply_stage_compile_req(move reply, code)
+}
+
+/// Close and drain a `StageCompileReq` channel, releasing every queued request.
+pub fn close_and_drop_stage_ch(move ch: std.sync.Channel<StageCompileReq>) {
+    std.sync.Channel.close_drain(move ch) { move r => drop_stage_compile_req(move r) }
+}
+
+/// Box a `StageCompileReq` channel for handoff to a dedicated OS worker thread (`0` on failure).
+pub fn box_stage_compiler_ch(move ch: std.sync.Channel<StageCompileReq>) -> u64 {
+    let mu = std.sync.Mutex.new(move ch)
+    match std.hot.try_box_new_shared<std.sync.Mutex<std.sync.Channel<StageCompileReq>>>(move mu) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            let c = std.sync.Mutex.into_inner(move unconsumed)
+            close_and_drop_stage_ch(move c)
+            0u64
+        }
+    }
+}
+
+/// Discard a boxed `StageCompileReq` channel if thread spawn failed.
+pub fn unbox_stage_compiler_ch(raw: u64) {
+    if raw == 0u64 { return }
+    if std.hot.try_box_into_inner<std.sync.Mutex<std.sync.Channel<StageCompileReq>>>(raw) is .Some(mu) {
+        let c = std.sync.Mutex.into_inner(move mu)
+        close_and_drop_stage_ch(move c)
+    }
+}
+
+/// Unbox `ch_box`, serve every `StageCompileReq` until the channel closes, and
+/// release the channel on exit.
+pub fn run_boxed_stage_compiler_ch(
+    ch_box: u64,
+    handler: (str, u32, i32, bool, str) -> i32 from { handler },
+) {
+    if ch_box == 0u64 { return }
+    let .Some(mu) = std.hot.try_box_into_inner<std.sync.Mutex<std.sync.Channel<StageCompileReq>>>(ch_box) else {
+        return
+    }
+    let ch = std.sync.Mutex.into_inner(move mu)
+    loop {
+        let req = match (try ch.recv()) {
+            .Ok(r) => move r
+            .Err(_) => break
+        }
+        serve_stage_compile_req(move req, handler)
+    }
+    close_and_drop_stage_ch(move ch)
+}
+
+/// Box a `StageCompileReq` sink inside a `std.hot` shared handle (`0` on failure).
+pub fn box_stage_compiler_sink(move tx: std.sync.Sink<StageCompileReq>) -> u64 {
+    let mu = std.sync.Mutex.new(move tx)
+    match std.hot.try_box_new_shared<std.sync.Mutex<std.sync.Sink<StageCompileReq>>>(move mu) {
+        .Ok(h) => h
+        .Err(unconsumed) => {
+            let s = std.sync.Mutex.into_inner(move unconsumed)
+            std.sync.Sink.close(s)
+            std.sync.Sink.release(move s)
+            0u64
+        }
+    }
+}
+
+/// Remove, close, and release a boxed `StageCompileReq` sink handle.
+pub fn unbox_stage_compiler_sink(raw: u64) {
+    if raw == 0u64 { return }
+    if std.hot.try_box_into_inner<std.sync.Mutex<std.sync.Sink<StageCompileReq>>>(raw) is .Some(mu) {
+        let s = std.sync.Mutex.into_inner(move mu)
+        std.sync.Sink.close(s)
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn clone_stage_compiler_sink(raw: u64) -> Option<std.sync.Sink<StageCompileReq>> {
+    if raw == 0u64 { return .None }
+    let key = std.hot.box_key<std.sync.Mutex<std.sync.Sink<StageCompileReq>>>()
+    loop {
+        match std.hot.try_box_lease(raw, key) {
+            .Claimed { value } => {
+                let (lease, cell) = value
+                let cloned = cell.with { inner => std.sync.Sink.share(inner) }
+                std.hot.box_restore(move lease, move cell)
+                return .Some(move cloned)
+            }
+            .Busy => {}
+            .Invalid => return .None
+        }
+    }
+}
+
+/// Synchronously ask the boxed Tier-1 compiler worker to compile `msl_source`
+/// to `out_path`. Returns `1` on success or `0` to fall through (zero `needs`).
+pub fn try_compile_stage_metallib_via_box(
+    sink_box: u64,
+    msl_source: str,
+    lang_version: u32,
+    math_mode: i32,
+    round_to_zero: bool,
+    out_path: str,
+) -> i32 {
+    if sink_box == 0u64 || msl_source.is_empty() || out_path.is_empty() {
+        return 0i32
+    }
+    let .Some(tx) = clone_stage_compiler_sink(sink_box) else { return 0i32 }
+    defer std.sync.Sink.release(move tx)
+    let rch: std.sync.Channel<i32> = std.sync.Channel.new(1u64)
+    let rtx = rch.sink()
+    let req = StageCompileReq {
+        msl_source: msl_source.clone()
+        lang_version
+        math_mode
+        round_to_zero
+        out_path: out_path.clone()
+        reply: move rtx
+    }
+    match tx.send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_stage_compile_req(move item)
+            std.sync.Channel.close(rch)
+            std.sync.Channel.release(move rch)
+            return 0i32
+        }
+    }
+    let code = (try rch.recv()).ok() ?? 0i32
+    std.sync.Channel.close(rch)
+    std.sync.Channel.release(move rch)
+    code
+}

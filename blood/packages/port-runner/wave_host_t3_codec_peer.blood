@@ -62,6 +62,42 @@ priv fn wave_push_png_chunk(
     out.push_u32_be(crc)
 }
 
+priv fn encode_rgba8_png(
+    w: u32,
+    h: u32,
+    rgba: [u8],
+) -> Option<Vec<u8>> needs { port_zlib.Zlib } {
+    if w == 0u32 || h == 0u32 || w > WAVE_MAX_IMAGE_DIM || h > WAVE_MAX_IMAGE_DIM { return .None }
+    let row = w.to_u64() * 4u64
+    let expected = row * h.to_u64()
+    if rgba.len() < expected { return .None }
+    let scan = std.bytes.Bytes.with_capacity((row + 1u64) * h.to_u64())
+    for y in 0u64..h.to_u64() {
+        scan.push_byte(0u8) // Filter: None
+        let ro = y * row
+        scan.push_bytes(rgba[ro..(ro + row)])
+    }
+    let scan_v = std.bytes.Bytes.into_vec(move scan)
+    let .Ok(zdata) = try port_zlib.compress2(scan_v.view_of(), 6i32) else { return .None }
+    let png = std.bytes.Bytes.with_capacity(64u64 + zdata.len())
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    png.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8) // bit depth
+    ihdr.push_byte(6u8) // RGBA
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_v = std.bytes.Bytes.into_vec(move ihdr)
+    wave_push_png_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr_v.view_of())
+    wave_push_png_chunk(mut png, [73u8, 68u8, 65u8, 84u8], zdata.view_of())
+    let empty_c: [u8; 0] = []
+    wave_push_png_chunk(mut png, [73u8, 69u8, 78u8, 68u8], empty_c)
+    .Some(std.bytes.Bytes.into_vec(move png))
+}
+
 priv fn wave_convert_rows(
     src: [u8], w: u32, h: u32, src_stride: u32, src_fmt: win32_d2d.WicPixelFormat,
     dst_fmt: win32_d2d.WicPixelFormat,
@@ -363,34 +399,9 @@ priv fn wave_op_dstorage_codec_fast(
             let .Some(rgba) = wave_convert_rows(src.view_of(), w, h, sstride, sf, .Rgba32) else {
                 return port_wave_abi.WAVE_HOST_INVALID_ARG
             }
-            let row = w.to_u64() * 4u64
-            let scan = std.bytes.Bytes.with_capacity((row + 1u64) * h.to_u64())
-            for y in 0u64..h.to_u64() {
-                scan.push_byte(0u8) // Filter: None
-                let ro = y * row
-                scan.push_bytes(rgba.view_of()[ro..(ro + row)])
-            }
-            let scan_v = std.bytes.Bytes.into_vec(move scan)
-            let .Ok(zdata) = try port_zlib.compress2(scan_v.view_of(), 6i32) else {
+            let .Some(raw) = encode_rgba8_png(w, h, rgba.view_of()) else {
                 return port_wave_abi.WAVE_HOST_INVALID_ARG
             }
-            let png = std.bytes.Bytes.with_capacity(64u64 + zdata.len())
-            let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
-            png.push_bytes(sig)
-            let ihdr = std.bytes.Bytes.with_capacity(13u64)
-            ihdr.push_u32_be(w)
-            ihdr.push_u32_be(h)
-            ihdr.push_byte(8u8) // bit depth
-            ihdr.push_byte(6u8) // RGBA
-            ihdr.push_byte(0u8)
-            ihdr.push_byte(0u8)
-            ihdr.push_byte(0u8)
-            let ihdr_v = std.bytes.Bytes.into_vec(move ihdr)
-            wave_push_png_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr_v.view_of())
-            wave_push_png_chunk(mut png, [73u8, 68u8, 65u8, 84u8], zdata.view_of())
-            let empty_c: [u8; 0] = []
-            wave_push_png_chunk(mut png, [73u8, 69u8, 78u8, 68u8], empty_c)
-            let raw = std.bytes.Bytes.into_vec(move png)
             rep.r0 = raw.len()
             wave_write_host_bytes(req, mut rep, raw.view_of())
         }

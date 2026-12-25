@@ -3302,6 +3302,7 @@ struct PipelineGlobalsInner {
     stage_rw_dir: Option<str>
     stage_fallback_dir: Option<str>
     compile_concurrency: Option<u64>
+    stage_compiler_box: u64
 }
 
 struct PipelineGlobalsCore {
@@ -3323,6 +3324,7 @@ priv fn pipeline_globals() -> Shared<PipelineGlobalsCore> needs { port_guest_mem
                 stage_rw_dir: .None
                 stage_fallback_dir: .None
                 compile_concurrency: .None
+                stage_compiler_box: 0u64
             })
         }) },
         { move s => Shared.release_with(move s) { move g =>
@@ -3377,6 +3379,26 @@ pub fn global_compile_concurrency() -> Option<u64> needs { port_guest_mem.GuestM
     let .Some(g) = metal_core.clone_shared_box<PipelineGlobalsCore>(raw) else { return .None }
     defer drop_globals(move g)
     Shared.with(g) { core => Shared.with_mutex(core.state) { mut inn => inn.compile_concurrency } }
+}
+
+/// Set (or clear with `0`) the process-wide boxed `StageCompileReq` sink handle
+/// stored inside `SLOT_PIPELINE` (zero new `port-guest-mem` global slots).
+pub fn set_global_stage_compiler_box(box_raw: u64) needs { port_guest_mem.GuestMemSys } {
+    if box_raw == 0u64 && port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_PIPELINE) == 0u64 {
+        return
+    }
+    if (try pipeline_globals()) is .Ok(g) {
+        Shared.with(g) { core => Shared.with_mutex(core.state) { mut inn => inn.stage_compiler_box = box_raw } }
+        drop_globals(move g)
+    }
+}
+
+/// Read the process-wide boxed `StageCompileReq` sink handle (`0` when unset).
+pub fn global_stage_compiler_box() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = port_guest_mem.GuestMemSys.global_load(metal_core.SLOT_PIPELINE)
+    let .Some(g) = metal_core.clone_shared_box<PipelineGlobalsCore>(raw) else { return 0u64 }
+    defer drop_globals(move g)
+    Shared.with(g) { core => Shared.with_mutex(core.state) { mut inn => inn.stage_compiler_box } }
 }
 
 /// Register an optional atomic counter slot incremented after iOS mid-frame PSO

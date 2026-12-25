@@ -53,6 +53,22 @@ pub fn run_embedded_args(
     }
 }
 
+/// Run the full CLI host body (`std.os.args()`, base re-exec, and fast exit)
+/// from a caller-provided service root (such as `port_runner_cli.main`).
+pub fn run_cli_main() -> u8 needs {
+    RunnerHostServices,
+    std.sys.Env,
+    std.tasks.Tasks,
+    std.sys.ProcSys,
+    port_metal4.Metal4Ffi,
+} {
+    provide { RunnerFastExitLive } {
+        let args = std.os.args()
+        let (code, _) = run_host_body(args.view_of(), true, true)
+        code
+    }
+}
+
 /// Wire host capabilities and all required FFI/callback `extern service`s,
 /// parse CLI arguments, run the guest PE32+, flush output, and return exit code.
 pub fn main() -> u8 {
@@ -79,14 +95,13 @@ pub fn main() -> u8 {
         win32_input.InputMacosFfi,
         bink2_vt.VideoToolbox,
         win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
         port_wave_abi.WaveHostSys,
         RunnerSyms,
         WaveShardFfi,
-        RunnerFastExitLive,
         StdioOutputSink,
     } {
-        let args = std.os.args()
-        let (code, _) = run_host_body(args.view_of(), true, true)
-        code
+        run_cli_main()
     }
 }

@@ -202,6 +202,11 @@ priv fn resolve_ext_dispatch_va(va: u64) -> Option<DispatchTarget> {
                 return .Some(.OpenGl32(va))
             }
         }
+        0xFFFF_5053_5000_0000u64 => {
+            if in_aligned_range(va, win32_pspc.DISPATCH_BASE, win32_pspc.DISPATCH_END, win32_pspc.DISPATCH_STRIDE) {
+                return .Some(.Pspc(va))
+            }
+        }
         0xFFFF_5345_5400_0000u64 => {
             if in_aligned_range(va, win32_setupapi.DISPATCH_BASE, win32_setupapi.DISPATCH_END, s) {
                 return .Some(.SetupApi(va))
@@ -453,6 +458,12 @@ priv fn ext_dispatch_target_label(target: DispatchTarget) -> str {
                 return "${win32_eos.DLL_NAME}!${win32_eos.EOS_EXPORT_NAMES[i]}"
             }
             fmt_pkg_va(win32_eos.DLL_NAME, va)
+        }
+        .Pspc(va) => {
+            if band_slot(va, win32_pspc.DISPATCH_BASE, win32_pspc.PSPC_EXPORT_COUNT) is .Some(i) {
+                return "${win32_pspc.DLL_NAME}!${win32_pspc.PSPC_EXPORT_NAMES[i]}"
+            }
+            fmt_pkg_va(win32_pspc.DLL_NAME, va)
         }
         .D3d10(va) => {
             if band_slot(va, win32_d3d10.DISPATCH_BASE, win32_d3d10.EXPORT_COUNT) is .Some(i) {

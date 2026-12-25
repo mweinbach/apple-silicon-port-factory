@@ -227,18 +227,323 @@ priv fn apply_live_ctl_actions(
     }
 }
 
-priv fn record_runner_present(
+priv const W1_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000u64
+priv const W1_FILETIME_MAX_DELTA_100NS: u64 = 92_233_720_368_547_758u64
+
+priv fn w1_filetime_to_unix_ns(filetime: u64) -> Option<i64> {
+    if filetime >= W1_EPOCH_DIFF_100NS {
+        let delta = filetime - W1_EPOCH_DIFF_100NS
+        if delta > W1_FILETIME_MAX_DELTA_100NS { return .None }
+        .Some(delta.cast_signed() * 100i64)
+    } else {
+        let neg = W1_EPOCH_DIFF_100NS - filetime
+        if neg > W1_FILETIME_MAX_DELTA_100NS { return .None }
+        .Some(-(neg.cast_signed() * 100i64))
+    }
+}
+
+priv fn convert_dxgi_pixels_to_rgba8(
+    raw: [u8],
+    w: u32,
+    h: u32,
+    row_pitch: u64,
+    dxgi_fmt: u32,
+) -> Option<Vec<u8>> {
+    if w == 0u32 || h == 0u32 || w > WAVE_MAX_IMAGE_DIM || h > WAVE_MAX_IMAGE_DIM { return .None }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let row_bytes = wu * 4u64
+    let pitch = if row_pitch == 0u64 { row_bytes } else { row_pitch }
+    if pitch < row_bytes { return .None }
+    let needed = (hu - 1u64) * pitch + row_bytes
+    if raw.len() < needed { return .None }
+    let is_rgba = dxgi_fmt == 27u32 || dxgi_fmt == 28u32 || dxgi_fmt == 29u32
+        || dxgi_fmt == 30u32 || dxgi_fmt == 31u32 || dxgi_fmt == 32u32
+    let is_bgra = dxgi_fmt == 87u32 || dxgi_fmt == 90u32 || dxgi_fmt == 91u32
+    let is_bgrx = dxgi_fmt == 88u32 || dxgi_fmt == 92u32 || dxgi_fmt == 93u32
+    let is_r10g10b10a2 = dxgi_fmt == 23u32 || dxgi_fmt == 24u32 || dxgi_fmt == 25u32
+    if !is_rgba && !is_bgra && !is_bgrx && !is_r10g10b10a2 { return .None }
+    let out = Vec.zeroed_u8(row_bytes * hu)
+    for y in 0u64..hu {
+        let srow = y * pitch
+        let drow = y * row_bytes
+        for x in 0u64..wu {
+            let si = srow + x * 4u64
+            let di = drow + x * 4u64
+            let b0 = raw[si]
+            let b1 = raw[si + 1u64]
+            let b2 = raw[si + 2u64]
+            let b3 = raw[si + 3u64]
+            if is_rgba {
+                out[di] = b0
+                out[di + 1u64] = b1
+                out[di + 2u64] = b2
+                out[di + 3u64] = b3
+            } else if is_bgra {
+                out[di] = b2
+                out[di + 1u64] = b1
+                out[di + 2u64] = b0
+                out[di + 3u64] = b3
+            } else if is_bgrx {
+                out[di] = b2
+                out[di + 1u64] = b1
+                out[di + 2u64] = b0
+                out[di + 3u64] = 255u8
+            } else {
+                let word = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
+                let r10 = word & 0x3FFu32
+                let g10 = (word >> 10u32) & 0x3FFu32
+                let b10 = (word >> 20u32) & 0x3FFu32
+                let a2 = (word >> 30u32) & 0x3u32
+                out[di] = (r10 >> 2u32).to_u8()
+                out[di + 1u64] = (g10 >> 2u32).to_u8()
+                out[di + 2u64] = (b10 >> 2u32).to_u8()
+                out[di + 3u64] = (a2 * 85u32).to_u8()
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn set_runner_capture_status(h: RunnerHandle, status: str) {
+    with_diag(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(ds) {
+            ds.pipeline.live_ctl.capture.last_status = status.clone()
+            ds.pipeline.live_ctl.capture.state_seq = std.u64.saturating_add(ds.pipeline.live_ctl.capture.state_seq, 1u64)
+            slot = .Some(move ds)
+        }
+    }
+}
+
+priv fn record_runner_capture_failed(h: RunnerHandle) {
+    set_runner_capture_status(h, "error")
+}
+
+priv fn write_runner_capture_png(
+    h: RunnerHandle,
+    cap_path: str,
+    w: u32,
+    h_px: u32,
+    rgba: [u8],
+) -> bool needs { std.sys.Fs, port_zlib.Zlib } {
+    if cap_path.is_empty() {
+        record_runner_capture_failed(h)
+        return false
+    }
+    let .Some(png) = encode_rgba8_png(w, h_px, rgba) else {
+        record_runner_capture_failed(h)
+        return false
+    }
+    if (try std.path.parent(cap_path)) is .Ok(parent) && !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() {
+            record_runner_capture_failed(h)
+            return false
+        }
+    }
+    let ok = (try std.sys.Fs.write_atomic(cap_path, png.view_of())).is_ok()
+    set_runner_capture_status(h, if ok { "ok" } else { "error" })
+    ok
+}
+
+priv fn capture_d3d11_swapchain_png(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    sc_id: d3d12_resources.SwapchainId,
+    cap_path: str,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs } {
+    let .Some(d11) = try_take_ready_d3d11(ext) else {
+        record_runner_capture_failed(h)
+        return
+    }
+    let captured: Option<(u32, u32, u64, u32, Vec<u8>)> = if !d11.destroyed && d11.cmd_open {
+        let info_opt: Option<(u32, u32, u32, u32, u32)> = match (try d11.dev.get_swapchain(sc_id)) {
+            .Ok(sc) => .Some((sc.width(), sc.height(), sc.format(), sc.buffer_count(), sc.current_back_buffer_index()))
+            .Err(_) => .None
+        }
+        match info_opt {
+            .Some((w, ht, fmt, cnt, cur)) if w > 0u32 && ht > 0u32 && cnt > 0u32 => {
+                let prev_idx = if cur == 0u32 { cnt - 1u32 } else { cur - 1u32 }
+                let res_opt: Option<(d3d12_resources.ResourceId, d3d12_types.ResourceDesc)> =
+                    match (try d11.dev.swapchain_get_buffer(sc_id, prev_idx)) {
+                        .Ok(bid) => match (try d11.dev.get_resource(bid)) {
+                            .Ok(r) => .Some((bid, r.desc()))
+                            .Err(_) => .None
+                        }
+                        .Err(_) => .None
+                    }
+                match res_opt {
+                    .Some((bid, desc)) => match (try d3d12_resources.get_copyable_footprints(desc, 0u32, 1u32, 0u64)) {
+                        .Ok((fps, total)) if !fps.is_empty() && total > 0u64 => {
+                            let fp = fps[0]
+                            let pitch = fp.footprint.row_pitch.to_u64()
+                            match (try d11.dev.create_committed_resource(
+                                d3d12_resources.heap_props_readback(),
+                                0u32,
+                                d3d12_resources.buffer_desc(total, 0u32),
+                                d3d12_resources.STATE_COPY_DEST,
+                                .None,
+                                "runner-capture-rb",
+                            )) {
+                                .Ok(rb) => {
+                                    let dst_loc = d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp.footprint)
+                                    let src_loc = d3d12_cmdlist.TextureCopyLocation.subresource(bid, 0u32)
+                                    let out_opt: Option<(u32, u32, u64, u32, Vec<u8>)> =
+                                        if (try d11.rt.copy_texture_region(d11.dev, d11.cmdlist_id, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)).is_ok() {
+                                            d11.has_pending_cmds = true
+                                            d11.flush_cmds(true)
+                                            let buf = Vec.zeroed_u8(total)
+                                            if (try d11.dev.read_buffer(rb, 0u64, mut buf)).is_ok() {
+                                                .Some((w, ht, pitch, fmt, move buf))
+                                            } else {
+                                                .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                    let _ = (try d11.dev.destroy_resource(rb)).is_ok()
+                                    move out_opt
+                                }
+                                .Err(_) => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    put_ext_lazy_with(ext, move d11) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
+    match move captured {
+        .Some((w, ht, pitch, fmt, raw)) => {
+            if convert_dxgi_pixels_to_rgba8(raw.view_of(), w, ht, pitch, fmt) is .Some(rgba) {
+                let _ = write_runner_capture_png(h, cap_path, w, ht, rgba.view_of())
+            } else {
+                record_runner_capture_failed(h)
+            }
+        }
+        .None => record_runner_capture_failed(h)
+    }
+}
+
+priv fn capture_d3d12_swapchain_png(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    sc_id: d3d12_resources.SwapchainId,
+    qid: d3d12_cmdlist.QueueId,
+    cap_path: str,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs } {
+    let .Some(d12) = take_or_init_d3d12_com(h, ext) else {
+        record_runner_capture_failed(h)
+        return
+    }
+    let captured: Option<(u32, u32, u64, u32, Vec<u8>)> = if (try d12.backend.pop()).ok() is .Some(be) {
+        let info_opt: Option<(u32, u32, u32, u32, u32)> = match (try be.dev.get_swapchain(sc_id)) {
+            .Ok(sc) => .Some((sc.width(), sc.height(), sc.format(), sc.buffer_count(), sc.current_back_buffer_index()))
+            .Err(_) => .None
+        }
+        let res_cap: Option<(u32, u32, u64, u32, Vec<u8>)> = match info_opt {
+            .Some((w, ht, fmt, cnt, cur)) if w > 0u32 && ht > 0u32 && cnt > 0u32 => {
+                let prev_idx = if cur == 0u32 { cnt - 1u32 } else { cur - 1u32 }
+                let buf_opt: Option<(d3d12_resources.ResourceId, d3d12_types.ResourceDesc)> =
+                    match (try be.dev.swapchain_get_buffer(sc_id, prev_idx)) {
+                        .Ok(bid) => match (try be.dev.get_resource(bid)) {
+                            .Ok(r) => .Some((bid, r.desc()))
+                            .Err(_) => .None
+                        }
+                        .Err(_) => .None
+                    }
+                match buf_opt {
+                    .Some((bid, desc)) => match (try d3d12_resources.get_copyable_footprints(desc, 0u32, 1u32, 0u64)) {
+                        .Ok((fps, total)) if !fps.is_empty() && total > 0u64 => {
+                            let fp = fps[0]
+                            let pitch = fp.footprint.row_pitch.to_u64()
+                            match (try be.dev.create_committed_resource(
+                                d3d12_resources.heap_props_readback(),
+                                0u32,
+                                d3d12_resources.buffer_desc(total, 0u32),
+                                d3d12_resources.STATE_COPY_DEST,
+                                .None,
+                                "runner-capture-rb",
+                            )) {
+                                .Ok(rb) => {
+                                    let out_opt: Option<(u32, u32, u64, u32, Vec<u8>)> =
+                                        match (try be.cmd.create_command_allocator(be.dev, .Direct)) {
+                                            .Ok(alloc) => {
+                                                let inner_opt: Option<(u32, u32, u64, u32, Vec<u8>)> = match (try be.cmd.create_command_list(be.dev, .Direct, alloc, d3d12_cmdlist.PsoId.None)) {
+                                                    .Ok(cl) => {
+                                                        let dst_loc = d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp.footprint)
+                                                        let src_loc = d3d12_cmdlist.TextureCopyLocation.subresource(bid, 0u32)
+                                                        let ok = (try be.cmd.copy_texture_region(be.dev, cl, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)).is_ok()
+                                                            && (try be.cmd.close_command_list(be.dev, cl)).is_ok()
+                                                            && (try be.cmd.execute_command_lists(mut be.dev, qid, [cl])).is_ok()
+                                                            && (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+                                                        let read_opt: Option<(u32, u32, u64, u32, Vec<u8>)> = if ok {
+                                                            let buf = Vec.zeroed_u8(total)
+                                                            if (try be.dev.read_buffer(rb, 0u64, mut buf)).is_ok() {
+                                                                .Some((w, ht, pitch, fmt, move buf))
+                                                            } else {
+                                                                .None
+                                                            }
+                                                        } else {
+                                                            .None
+                                                        }
+                                                        let _ = (try be.cmd.destroy_command_list(cl)).is_ok()
+                                                        move read_opt
+                                                    }
+                                                    .Err(_) => .None
+                                                }
+                                                let _ = (try be.cmd.destroy_command_allocator(alloc)).is_ok()
+                                                move inner_opt
+                                            }
+                                            .Err(_) => .None
+                                        }
+                                    let _ = (try be.dev.destroy_resource(rb)).is_ok()
+                                    move out_opt
+                                }
+                                .Err(_) => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    .None => .None
+                }
+            }
+            _ => .None
+        }
+        d12.backend.push(move be)
+        move res_cap
+    } else {
+        .None
+    }
+    put_ext_lazy_with(ext, move d12) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    match move captured {
+        .Some((w, ht, pitch, fmt, raw)) => {
+            if convert_dxgi_pixels_to_rgba8(raw.view_of(), w, ht, pitch, fmt) is .Some(rgba) {
+                let _ = write_runner_capture_png(h, cap_path, w, ht, rgba.view_of())
+            } else {
+                record_runner_capture_failed(h)
+            }
+        }
+        .None => record_runner_capture_failed(h)
+    }
+}
+
+priv fn record_runner_present_ex(
     h: RunnerHandle,
     api: port_loader_diag.PresentApi,
     hwnd: u64,
     width: u32,
     height: u32,
     sync_interval: u32,
-) -> Option<(u8, str)> needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+) -> (Option<(u8, str)>, Option<str>) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    let (exit_opt, actions): (Option<(u8, str)>, Vec<port_loader_diag.LiveCtlAction>) =
+    let (exit_opt, cap_opt, actions): (Option<(u8, str)>, Option<str>, Vec<port_loader_diag.LiveCtlAction>) =
         with_diag(h) { mut slot =>
-            let .Some(ds) = std.mem.take(mut slot) else { return (.None, []) }
+            let .Some(ds) = std.mem.take(mut slot) else { return (.None, .None, []) }
             let ev = port_loader_diag.PresentEvent {
                 api
                 hwnd
@@ -257,13 +562,26 @@ priv fn record_runner_present(
             } else {
                 .None
             }
+            let cap = move out.capture_path
             slot = .Some(move ds)
-            (ex, move out.actions)
+            (ex, move cap, move out.actions)
         }
     apply_live_ctl_actions(h, hwnd, actions.view_of())
     if exit_opt.is_some() {
         mark_process_exiting(h)
     }
+    (exit_opt, move cap_opt)
+}
+
+priv fn record_runner_present(
+    h: RunnerHandle,
+    api: port_loader_diag.PresentApi,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    sync_interval: u32,
+) -> Option<(u8, str)> needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+    let (exit_opt, _) = record_runner_present_ex(h, api, hwnd, width, height, sync_interval)
     exit_opt
 }
 

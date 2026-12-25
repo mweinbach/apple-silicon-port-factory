@@ -51,6 +51,10 @@ pub struct RunnerEnv {
     pub pso_cache_fallback: Option<str> = .None
     pub shader_cache_root: Option<str> = .None
     pub shader_cache_fallback: Option<str> = .None
+    pub shader_backend: Option<str> = .None
+    pub shader_backend_legacy: Option<str> = .None
+    pub dxc_config: shader_tools.DxcConfig = shader_tools.DxcConfig {}
+    pub vulkan_env: Vec<(str, str)> = []
     pub pso_max_compiles: Option<str> = .None
     pub mtl_shader_validation: Option<str> = .None
     pub net_online: bool = false
@@ -202,6 +206,12 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .Some(v) => parse_env_bool(v)
         .None => .None
     }
+    let vulkan_env: Vec<(str, str)> = []
+    if read_opt_env("PORT_VULKAN_BACKEND") is .Some(v) { vulkan_env.push(("PORT_VULKAN_BACKEND", move v)) }
+    if read_opt_env("PORT_VULKAN_DYLIB") is .Some(v) { vulkan_env.push(("PORT_VULKAN_DYLIB", move v)) }
+    if read_opt_env("MOLTENVK_DYLIB") is .Some(v) { vulkan_env.push(("MOLTENVK_DYLIB", move v)) }
+    if read_opt_env("PORT_MOLTENVK_DYLIB") is .Some(v) { vulkan_env.push(("PORT_MOLTENVK_DYLIB", move v)) }
+    if read_opt_env("VULKAN_SDK") is .Some(v) { vulkan_env.push(("VULKAN_SDK", move v)) }
     RunnerEnv {
         translator_home: read_opt_env("TRANSLATOR_HOME")
         legacy_drive_c: read_opt_env("AW2_DRIVE_C")
@@ -248,6 +258,10 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         pso_cache_fallback
         shader_cache_root
         shader_cache_fallback
+        shader_backend: read_opt_env("PORT_SHADER_BACKEND")
+        shader_backend_legacy: read_opt_env("AW2_SHADER_BACKEND")
+        dxc_config: shader_tools.resolve_dxc_config_env()
+        vulkan_env
         pso_max_compiles: read_opt_env("PORT_MAX_PSO_COMPILES")
         mtl_shader_validation: read_opt_env("MTL_SHADER_VALIDATION")
         net_online: false
@@ -334,40 +348,68 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
     }
 }
 
-/// Detect whether the current executable lives inside a macOS `.app` bundle
-/// (`<App>.app/Contents/MacOS/<exec>`) via the OS executable path and return
-/// the canonical `<App>.app/Contents` path when `Resources` or `Info.plist` exists.
-pub fn detect_bundle_contents_from_arg0() -> Option<str> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
-    let .Some(exe_raw) = port_guest_mem.current_exe_path() else { return .None }
+/// Return the bundle resources root for `bundle_contents`:
+/// `<App>.app/Contents/Resources` for nested macOS bundles, or `<App>.app`
+/// itself for flat iOS bundles.
+pub fn bundle_resources_dir(bundle_contents: str) -> str {
+    if path_basename(bundle_contents) == "Contents" {
+        std.path.join(bundle_contents, "Resources")
+    } else {
+        bundle_contents.clone()
+    }
+}
+
+/// Detect whether `exe_raw` lives inside either a nested macOS `.app` bundle
+/// (`<App>.app/Contents/MacOS/<exec>`, returning `<App>.app/Contents`) or a
+/// flat iOS `.app` bundle (`<App>.app/<exec>`, returning `<App>.app`).
+pub fn detect_bundle_contents_for_exe_path(exe_raw: str) -> Option<str> needs { std.sys.Fs } {
     if exe_raw.is_empty() { return .None }
     let resolved = match (try std.sys.Fs.resolve(exe_raw)) {
         .Ok(r) => r
         .Err(_) => std.path.normalize(exe_raw)
     }
-    let .Ok(macos_dir) = try std.path.parent(resolved) else { return .None }
-    if path_basename(macos_dir) != "MacOS" {
-        return .None
+    let .Ok(exe_dir) = try std.path.parent(resolved) else { return .None }
+    let exe_dir_name = path_basename(exe_dir)
+    if exe_dir_name == "MacOS" {
+        if (try std.path.parent(exe_dir)) is .Ok(contents) && path_basename(contents) == "Contents" {
+            let plist = std.path.join(contents, "Info.plist")
+            let res_dir = std.path.join(contents, "Resources")
+            let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
+            let has_res = (try std.sys.Fs.lstat(res_dir)) is .Ok(st) && st.kind == .Dir
+            if has_plist || has_res {
+                return .Some(contents)
+            }
+        }
     }
-    let .Ok(contents) = try std.path.parent(macos_dir) else { return .None }
-    if path_basename(contents) != "Contents" {
-        return .None
+    if exe_dir_name.len() > 4u64 && exe_dir_name.ends_with(".app") {
+        let plist = std.path.join(exe_dir, "Info.plist")
+        let game_dir = std.path.join(exe_dir, "Game")
+        let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
+        let has_game = (try std.sys.Fs.lstat(game_dir)) is .Ok(st) && st.kind == .Dir
+        if has_plist || has_game {
+            return .Some(exe_dir)
+        }
     }
-    let plist = std.path.join(contents, "Info.plist")
-    let res_dir = std.path.join(contents, "Resources")
-    let has_plist = (try std.sys.Fs.lstat(plist)) is .Ok(st) && st.kind == .File
-    let has_res = (try std.sys.Fs.lstat(res_dir)) is .Ok(st) && st.kind == .Dir
-    if has_plist || has_res {
-        .Some(contents)
-    } else {
-        .None
-    }
+    .None
+}
+
+/// Detect whether the current executable lives inside a macOS or flat iOS `.app`
+/// bundle via the OS executable path and return `<App>.app/Contents` (macOS) or
+/// `<App>.app` (iOS).
+pub fn detect_bundle_contents_from_arg0() -> Option<str> needs { std.sys.Fs, port_guest_mem.GuestMemSys } {
+    let .Some(exe_raw) = port_guest_mem.current_exe_path() else { return .None }
+    detect_bundle_contents_for_exe_path(exe_raw)
 }
 
 /// Populate container-isolated mutable paths and read-only bundle fallback paths
-/// onto `env` when launched from inside a macOS `.app` bundle.
+/// onto `env` when launched from inside a macOS or flat iOS `.app` bundle.
 pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.sys.Fs, port_guest_mem.GuestMemSys } {
     let .Some(contents) = detect_bundle_contents_from_arg0() else { return }
     env.bundle_contents = .Some(contents.clone())
+    let res_root = bundle_resources_dir(contents)
+    let is_flat_bundle = path_basename(contents) != "Contents"
+    let had_aot_fb = env.aot_fallback_dir.is_some()
+    let had_pso_fb = env.pso_cache_fallback.is_some()
     let plist_path = std.path.join(contents, "Info.plist")
     let xml_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(plist_path)?)
@@ -402,18 +444,25 @@ pub fn apply_host_bundle_defaults(mut env: RunnerEnv) needs { std.sys.Env, std.s
             env.pso_cache_fallback = .Some(v.clone())
         }
     }
+    if is_flat_bundle {
+        if !had_aot_fb && env.aot_fallback_dir.is_some() {
+            env.aot_fallback_dir = .Some(std.path.join(res_root, "AotCache"))
+        }
+        if !had_pso_fb && env.pso_cache_fallback.is_some() {
+            env.pso_cache_fallback = .Some(std.path.join(res_root, "ShaderCache"))
+        }
+    }
     if env.pso_cache_fallback.is_none() {
-        let bundled_sc = std.path.join(contents, "Resources/ShaderCache")
+        let bundled_sc = std.path.join(res_root, "ShaderCache")
         if (try std.sys.Fs.lstat(bundled_sc)) is .Ok(st) && st.kind == .Dir {
             env.pso_cache_fallback = .Some(move bundled_sc)
         }
     }
     if env.repo_root.is_none() {
-        let res_dir = std.path.join(contents, "Resources")
-        let bundled_fwd = std.path.join(res_dir, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL)
-        let bundled_wine = std.path.join(res_dir, win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
+        let bundled_fwd = std.path.join(res_root, win32_rt_base.DEFAULT_VERSIONED_FORWARDS_REL)
+        let bundled_wine = std.path.join(res_root, win32_rt_base.DEFAULT_WINE_EXPORTS_REL)
         if (std.sys.Fs.exists(bundled_fwd) ?? false) || (std.sys.Fs.exists(bundled_wine) ?? false) {
-            env.repo_root = .Some(move res_dir)
+            env.repo_root = .Some(res_root.clone())
         }
     }
     // Static-AOT bundles omit `com.apple.security.cs.allow-jit`; default to
@@ -797,6 +846,8 @@ priv fn run_args(
     win32_input.InputMacosFfi,
     bink2_vt.VideoToolbox,
     win32_d2d.DWriteAppleFfi,
+    shader_tools.DxcDylibSys,
+    win32_vulkan.MoltenVkSys,
 } {
     let cap = OutputCapture.new()
     defer cap.close()

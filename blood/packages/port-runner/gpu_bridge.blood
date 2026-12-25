@@ -745,55 +745,65 @@ priv fn dispatch_ext_d3d10(
 
 priv layer RunnerD3d9PresentHook(
     move h: RunnerHandle,
-): win32_d3d9.D3d9PresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+): win32_d3d9.D3d9PresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs, std.sys.Clock } {
     defer close_runner_handle(move h)
 
     fn present(hwnd: u64, bgra_pixels: [u8], w: u32, ht: u32) -> bool {
         let windowed = with_meta(h) { mut m => m.windowed }
-        if !windowed {
-            let _ = record_runner_present(h, .D3d9, hwnd, w, ht, 1u32)
-            return false
-        }
-        let layer_ptr = if hwnd != 0u64 {
-            let lp = lookup_host_window_layer(h, hwnd)
-            if lp != 0u64 { lp } else { first_host_window_layer(h) }
-        } else {
-            first_host_window_layer(h)
-        }
-        let ok = if layer_ptr != 0u64 {
-            sm13_metal.present_to_layer(layer_ptr, bgra_pixels, w, ht, 1u32)
+        let ok = if windowed {
+            let layer_ptr = if hwnd != 0u64 {
+                let lp = lookup_host_window_layer(h, hwnd)
+                if lp != 0u64 { lp } else { first_host_window_layer(h) }
+            } else {
+                first_host_window_layer(h)
+            }
+            if layer_ptr != 0u64 {
+                sm13_metal.present_to_layer(layer_ptr, bgra_pixels, w, ht, 1u32)
+            } else {
+                false
+            }
         } else {
             false
         }
-        let _ = record_runner_present(h, .D3d9, hwnd, w, ht, 1u32)
+        let (_, cap_opt) = record_runner_present_ex(h, .D3d9, hwnd, w, ht, 1u32)
+        if cap_opt is .Some(cap_path) {
+            if convert_dxgi_pixels_to_rgba8(bgra_pixels, w, ht, w.to_u64() * 4u64, 87u32) is .Some(rgba) {
+                let _ = write_runner_capture_png(h, cap_path, w, ht, rgba.view_of())
+            } else {
+                record_runner_capture_failed(h)
+            }
+        }
         ok
     }
 }
 
 priv layer RunnerWglPresentHook(
     move h: RunnerHandle,
-): win32_opengl32.WglPresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
+): win32_opengl32.WglPresentHook needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, port_zlib.Zlib, std.sys.Fs, std.sys.Clock } {
     defer close_runner_handle(move h)
 
     fn present(hdc: u64, rgba_pixels: [u8], width: u32, height: u32) -> bool {
         let hwnd = lookup_hdc_hwnd(h, hdc)
         let windowed = with_meta(h) { mut m => m.windowed }
-        if !windowed {
-            let _ = record_runner_present(h, .OpenGl, hwnd, width, height, 1u32)
-            return false
-        }
-        let layer_ptr = if hwnd != 0u64 {
-            let lp = lookup_host_window_layer(h, hwnd)
-            if lp != 0u64 { lp } else { first_host_window_layer(h) }
-        } else {
-            first_host_window_layer(h)
-        }
-        let ok = if layer_ptr != 0u64 {
-            win32_opengl32.present_rgba_to_layer(layer_ptr, rgba_pixels, width, height, 1i32)
+        let ok = if windowed {
+            let layer_ptr = if hwnd != 0u64 {
+                let lp = lookup_host_window_layer(h, hwnd)
+                if lp != 0u64 { lp } else { first_host_window_layer(h) }
+            } else {
+                first_host_window_layer(h)
+            }
+            if layer_ptr != 0u64 {
+                win32_opengl32.present_rgba_to_layer(layer_ptr, rgba_pixels, width, height, 1i32)
+            } else {
+                false
+            }
         } else {
             false
         }
-        let _ = record_runner_present(h, .OpenGl, hwnd, width, height, 1u32)
+        let (_, cap_opt) = record_runner_present_ex(h, .OpenGl, hwnd, width, height, 1u32)
+        if cap_opt is .Some(cap_path) {
+            let _ = write_runner_capture_png(h, cap_path, width, height, rgba_pixels)
+        }
         ok
     }
 }

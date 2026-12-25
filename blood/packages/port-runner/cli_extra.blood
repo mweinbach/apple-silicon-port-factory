@@ -76,6 +76,15 @@ priv fn parse_extra_cli_flag(
             cfg.prewarm_shaders = true
             1u64
         }
+        "--prewarm-jobs" | "--jobs" => {
+            let raw = next_arg(args, i, tok)?
+            cfg.prewarm_jobs = .Some(parse_positive_u64(raw, tok)?)
+            2u64
+        }
+        "--verify-pso-cache" => {
+            cfg.verify_pso_cache = true
+            1u64
+        }
         "--pso-manifest" => {
             cfg.pso_manifest = .Some(next_arg(args, i, "--pso-manifest")?)
             2u64
@@ -350,30 +359,177 @@ priv fn run_list_exports(pe_path: str, pe_bytes: [u8], as_json: bool) -> RunOutp
     RunOutput.with_code(EXIT_OK, "list-exports")
 }
 
+priv const EXIT_VERIFY_MISS: u8 = 4u8
+
+priv fn build_prewarm_env_snapshot(env: RunnerEnv) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    if env.home is .Some(v) { vars.push(("HOME", v.clone())) }
+    if env.pso_cache_root is .Some(v) { vars.push(("PORT_PSO_CACHE", v.clone())) }
+    if env.pso_cache_fallback is .Some(v) { vars.push(("PORT_PSO_CACHE_FALLBACK", v.clone())) }
+    if env.shader_cache_root is .Some(v) { vars.push(("PORT_SHADER_CACHE", v.clone())) }
+    if env.shader_cache_fallback is .Some(v) { vars.push(("PORT_SHADER_CACHE_FALLBACK", v.clone())) }
+    if env.shader_backend is .Some(v) { vars.push(("PORT_SHADER_BACKEND", v.clone())) }
+    if env.shader_backend_legacy is .Some(v) { vars.push(("AW2_SHADER_BACKEND", v.clone())) }
+    if env.pso_max_compiles is .Some(v) { vars.push(("PORT_MAX_PSO_COMPILES", v.clone())) }
+    if env.mtl_shader_validation is .Some(v) { vars.push(("MTL_SHADER_VALIDATION", v.clone())) }
+    vars
+}
+
+priv fn push_json_str_opt(mut out: str, val: Option<str>) {
+    match val {
+        .Some(s) => push_json_escaped(mut out, s)
+        .None => out.push("null")
+    }
+}
+
+priv fn emit_prewarm_json_error(code: u8, msg: str) needs { OutputSink } {
+    let out: str = "{\"ok\":false,\"tool\":\"port-runner\",\"exit_code\":"
+    std.text.push_u64(mut out, code.to_u64())
+    out.push(",\"data\":null,\"error\":")
+    push_json_escaped(mut out, msg)
+    out.push("}\n")
+    emit_stdout(out)
+}
+
+priv fn emit_prewarm_json_report(
+    rep: d3d12_pipeline.PrewarmReport,
+    verify: bool,
+    passed: bool,
+    code: u8,
+) needs { OutputSink } {
+    let ok = code == EXIT_OK
+    let out: str = "{\"ok\":"
+    out.push(if ok { "true" } else { "false" })
+    out.push(",\"tool\":\"port-runner\",\"exit_code\":")
+    std.text.push_u64(mut out, code.to_u64())
+    out.push(",\"data\":{\"manifest_dir\":")
+    push_json_escaped(mut out, rep.manifest_dir)
+    out.push(",\"archive_dir\":")
+    push_json_escaped(mut out, rep.archive_dir)
+    out.push(",\"archive_path\":")
+    push_json_str_opt(mut out, rep.archive_path)
+    out.push(",\"total_entries\":")
+    std.text.push_u64(mut out, rep.total_entries)
+    out.push(",\"unique_entries\":")
+    std.text.push_u64(mut out, rep.unique_entries)
+    out.push(",\"compiled\":")
+    std.text.push_u64(mut out, rep.compiled)
+    out.push(",\"cache_hits\":")
+    std.text.push_u64(mut out, rep.cache_hits)
+    out.push(",\"skipped\":")
+    std.text.push_u64(mut out, rep.skipped)
+    out.push(",\"failed\":")
+    std.text.push_u64(mut out, rep.failed)
+    out.push(",\"clean_tail\":")
+    out.push(if rep.clean_tail { "true" } else { "false" })
+    out.push(",\"errors\":[")
+    for i in 0u64..rep.errors.len() {
+        if i > 0u64 { out.push(",") }
+        push_json_escaped(mut out, rep.errors[i])
+    }
+    out.push("]")
+    if verify {
+        let checked = if rep.unique_entries >= rep.skipped { rep.unique_entries - rep.skipped } else { 0u64 }
+        out.push(",\"verify\":{\"passed\":")
+        out.push(if passed { "true" } else { "false" })
+        out.push(",\"checked\":")
+        std.text.push_u64(mut out, checked)
+        out.push(",\"cache_hits\":")
+        std.text.push_u64(mut out, rep.cache_hits)
+        out.push(",\"compiled\":")
+        std.text.push_u64(mut out, rep.compiled)
+        out.push(",\"skipped\":")
+        std.text.push_u64(mut out, rep.skipped)
+        out.push(",\"failed\":")
+        std.text.push_u64(mut out, rep.failed)
+        out.push(",\"clean_tail\":")
+        out.push(if rep.clean_tail { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("},\"error\":")
+    if ok {
+        out.push("null")
+    } else if verify {
+        push_json_escaped(mut out, "pso cache verification failed")
+    } else {
+        push_json_escaped(mut out, "one or more shader prewarm entries failed")
+    }
+    out.push("}\n")
+    emit_stdout(out)
+}
+
 priv fn run_prewarm_shaders(
     pso_manifest_path: Option<str>,
+    env: RunnerEnv,
+    jobs: u64,
+    verify: bool,
+    as_json: bool,
     verbose: bool,
-) -> RunOutput needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+) -> RunOutput needs { port_metal4.Metal4Ffi, std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+    let flag = if verify { "--verify-pso-cache" } else { "--prewarm-shaders" }
     let .Some(mp) = pso_manifest_path else {
-        emit_stderr_line("error: --prewarm-shaders requires --pso-manifest <path> or PORT_PSO_MANIFEST")
+        let msg = "$flag requires --pso-manifest <path> or PORT_PSO_MANIFEST"
+        if as_json { emit_prewarm_json_error(EXIT_USAGE, msg) } else { emit_stderr_line("error: $msg") }
         return RunOutput.with_code(EXIT_USAGE, "missing --pso-manifest")
     }
-    let exists = (try std.sys.Fs.lstat(mp)).is_ok()
-    if !exists {
-        emit_stderr_line("error: --pso-manifest path not found: '$mp'")
+    if (try std.sys.Fs.lstat(mp)).is_err() {
+        let msg = "--pso-manifest path not found: '$mp'"
+        if as_json { emit_prewarm_json_error(EXIT_ERROR, msg) } else { emit_stderr_line("error: $msg") }
         return RunOutput.with_code(EXIT_ERROR, "missing pso manifest")
     }
-    log_verbose(verbose, "[shaders] inspected --pso-manifest '$mp'")
-    match (try d3d12_pipeline.set_recipe_path(.Some(mp.clone()))) {
-        .Ok(_) => {
-            d3d12_pipeline.set_recipe_writer(.None)
-            emit_stderr_line("error: --prewarm-shaders live offline Metal 4 archive compilation is not yet implemented in Blood d3d12-pipeline (manifest '$mp' verified readable and recipe writer opened cleanly)")
-        }
-        .Err(e) => {
-            emit_stderr_line("error: --prewarm-shaders failed to open recipe manifest '$mp': ${e.message()}")
+    let eff_jobs = if jobs == 0u64 { 1u64 } else { jobs }
+    let opts = d3d12_pipeline.PrewarmOptions {
+        archive_dir: env.pso_cache_root.clone()
+        stage_cache_dir: env.shader_cache_root.clone()
+        fallback_dir: env.pso_cache_fallback.clone()
+        jobs: eff_jobs
+        skip_existing: !verify
+        mark_prewarmed: !verify
+    }
+    log_verbose(verbose, "[shaders] $flag manifest='$mp' jobs=$eff_jobs")
+    let snap = build_prewarm_env_snapshot(env)
+    let res: Result<d3d12_pipeline.PrewarmReport, d3d12_pipeline.PipelineError> = provide { SteamSnapshotEnv(move snap) } {
+        if verify {
+            metal_core.pipeline.run_archive_only { =>
+                (try d3d12_pipeline.prewarm_manifest_to_archive(port_metal4.Device.null(), mp, opts))
+            }
+        } else {
+            (try d3d12_pipeline.prewarm_manifest_to_archive(port_metal4.Device.null(), mp, opts))
         }
     }
-    RunOutput.with_code(EXIT_ERROR, "prewarm-shaders unimplemented")
+    match move res {
+        .Ok(rep) => {
+            if verify {
+                let passed = rep.failed == 0u64 && rep.compiled == 0u64 && rep.clean_tail
+                let code = if passed { EXIT_OK } else { EXIT_VERIFY_MISS }
+                if as_json {
+                    emit_prewarm_json_report(rep, true, passed, code)
+                } else {
+                    emit_stdout("verify-pso-cache: passed=$passed unique=${rep.unique_entries} hits=${rep.cache_hits} compiled=${rep.compiled} skipped=${rep.skipped} failed=${rep.failed}\n")
+                }
+                for err in rep.errors {
+                    emit_stderr_line("[shaders] verify error: $err")
+                }
+                RunOutput.with_code(code, if passed { "verify-pso-cache" } else { "verify-pso-cache miss" })
+            } else {
+                let code = if rep.failed == 0u64 { EXIT_OK } else { EXIT_ERROR }
+                if as_json {
+                    emit_prewarm_json_report(rep, false, code == EXIT_OK, code)
+                } else {
+                    emit_stdout("prewarm-shaders: unique=${rep.unique_entries} compiled=${rep.compiled} hits=${rep.cache_hits} skipped=${rep.skipped} failed=${rep.failed}\n")
+                }
+                for err in rep.errors {
+                    emit_stderr_line("[shaders] prewarm error: $err")
+                }
+                RunOutput.with_code(code, if code == EXIT_OK { "prewarm-shaders" } else { "prewarm-shaders error" })
+            }
+        }
+        .Err(e) => {
+            let msg = "$flag failed: ${e.message()}"
+            if as_json { emit_prewarm_json_error(EXIT_ERROR, msg) } else { emit_stderr_line("error: $msg") }
+            RunOutput.with_code(EXIT_ERROR, "prewarm-shaders error")
+        }
+    }
 }
 
 priv fn parse_guest_u64_arg(raw: str) -> u64 {

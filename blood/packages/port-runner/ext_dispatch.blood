@@ -593,6 +593,11 @@ priv fn ensure_runner_pso_cache(
         .Some(r) if !r.is_empty() && r != "0" => .Some(move r)
         _ => .None
     }
+    std.sync.Shared.with(ext.inner) { ex =>
+        std.sync.Shared.with_mutex(ex.stage_cache) { mut sc =>
+            d3d12_pipeline.apply_global_stage_cache_config(mut sc)
+        }
+    }
     if eff_root.is_none() && fb_opt.is_none() {
         return .None
     }
@@ -992,9 +997,20 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                             mtl_dev, cache, ex.stage_cache, desc,
                         )
                     }
-                    .None => try {
-                        let p = d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)?
-                        (move p, d3d12_pipeline.PsoBuildStats.zero())
+                    .None => match (try port_metal4.Compiler.new(mtl_dev)) {
+                        .Ok(comp) => {
+                            defer port_metal4.release(comp.handle())
+                            let empty_arcs: [port_metal4.Archive; 0] = []
+                            std.sync.Shared.with(ext.inner) { ex =>
+                                try d3d12_pipeline.ComputePipeline.create_v2_cached(
+                                    mtl_dev, comp, empty_arcs, port_metal4.PipelineSerializer.null(), ex.stage_cache, desc,
+                                )
+                            }
+                        }
+                        .Err(_) => try {
+                            let p = d3d12_pipeline.ComputePipeline.create_on_device(mtl_dev, desc)?
+                            (move p, d3d12_pipeline.PsoBuildStats.zero())
+                        }
                     }
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
@@ -1048,9 +1064,20 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                             mtl_dev, cache, ex.stage_cache, .None, desc,
                         )
                     }
-                    .None => try {
-                        let p = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)?
-                        (move p, d3d12_pipeline.PsoBuildStats.zero())
+                    .None => match (try port_metal4.Compiler.new(mtl_dev)) {
+                        .Ok(comp) => {
+                            defer port_metal4.release(comp.handle())
+                            let empty_arcs: [port_metal4.Archive; 0] = []
+                            std.sync.Shared.with(ext.inner) { ex =>
+                                try d3d12_pipeline.GraphicsPipeline.create_v2_cached(
+                                    mtl_dev, comp, empty_arcs, port_metal4.PipelineSerializer.null(), ex.stage_cache, desc,
+                                )
+                            }
+                        }
+                        .Err(_) => try {
+                            let p = d3d12_pipeline.GraphicsPipeline.create_on_device(mtl_dev, desc)?
+                            (move p, d3d12_pipeline.PsoBuildStats.zero())
+                        }
                     }
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
@@ -1108,9 +1135,20 @@ priv fn dispatch_d3d12_create_pso_unlocked(
                             mtl_dev, cache, ex.stage_cache, .None, desc,
                         )
                     }
-                    .None => try {
-                        let p = d3d12_pipeline.MeshPipeline.create_on_device(mtl_dev, desc)?
-                        (move p, d3d12_pipeline.PsoBuildStats.zero())
+                    .None => match (try port_metal4.Compiler.new(mtl_dev)) {
+                        .Ok(comp) => {
+                            defer port_metal4.release(comp.handle())
+                            let empty_arcs: [port_metal4.Archive; 0] = []
+                            std.sync.Shared.with(ext.inner) { ex =>
+                                try d3d12_pipeline.MeshPipeline.create_v4_cached(
+                                    mtl_dev, comp, empty_arcs, port_metal4.PipelineSerializer.null(), ex.stage_cache, .None, desc,
+                                )
+                            }
+                        }
+                        .Err(_) => try {
+                            let p = d3d12_pipeline.MeshPipeline.create_on_device(mtl_dev, desc)?
+                            (move p, d3d12_pipeline.PsoBuildStats.zero())
+                        }
                     }
                 }
                 if trace { comp_ms = (std.sys.Clock.now() - t0) / 1_000_000u64 }
@@ -2951,6 +2989,7 @@ priv fn dispatch_ext_core_sys(
             finish_opt_u64(h, target, res)
         }
         .Eos(va) => dispatch_ext_eos(h, ext, target, va, rcx, rdx, r8, r9, rsp)
+        .Pspc(va) => dispatch_ext_pspc(h, ext, target, va, rcx, rdx, r8, r9, rsp)
         .DbghelpImm(va) => {
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.dbghelp) }) {
                 .Ready(s) => move s
@@ -3112,11 +3151,22 @@ priv fn dispatch_ext_media_input(
                 .Busy => return reentrant_busy_action(h, "win32-d3dcompiler")
             }
             let args = win32_d3dcompiler.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            let res = provide {
-                RunnerFileIoHook(share_runner_handle(h)),
-                RunnerIncludeHook(share_runner_handle(h)),
-            } {
-                win32_d3dcompiler.dispatch_token_with_hooks(mut st, va, args)
+            let dxc_cfg = with_meta(h) { mut m => m.dxc_config.clone() }
+            let res = match dxc_cfg.dylib_path {
+                .Some(p) if dxc_cfg.policy != .NativeOnly => provide {
+                    RunnerFileIoHook(share_runner_handle(h)),
+                    RunnerIncludeHook(share_runner_handle(h)),
+                    win32_d3dcompiler.DxcDylibCompileHook(p, dxc_cfg.policy),
+                } {
+                    win32_d3dcompiler.dispatch_token_with_dxc(mut st, va, args)
+                }
+                _ => provide {
+                    RunnerFileIoHook(share_runner_handle(h)),
+                    RunnerIncludeHook(share_runner_handle(h)),
+                    win32_d3dcompiler.DxcCompileHook.Unavailable,
+                } {
+                    win32_d3dcompiler.dispatch_token_with_dxc(mut st, va, args)
+                }
             }
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3dcompiler, sg_h) }
             finish_opt_u64(h, target, res)
@@ -3380,13 +3430,22 @@ priv fn dispatch_ext_dxgi(
                 let is_d11_present = (va == win32_dxgi.com_slot_va(.SwapChain, 8u64)
                     || va == win32_dxgi.com_slot_va(.SwapChain, 22u64))
                     && d11_res is .Some(0u64)
-                let d11_present_hwnd: u64 = if is_d11_present {
-                    match d11.swapchain_queue_and_hwnd(rcx) {
-                        .Some((_, hw)) => hw
-                        .None => 0u64
+                    && ((r8 & 0xFFFF_FFFFu64).to_u32() & d3d12_resources.DXGI_PRESENT_TEST) == 0u32
+                let d11_present_hwnd: u64 = 0u64
+                let d11_present_sc_id: Option<d3d12_resources.SwapchainId> = .None
+                let d11_present_w: u32 = 0u32
+                let d11_present_h: u32 = 0u32
+                if is_d11_present {
+                    if d11.swapchain_queue_and_hwnd(rcx) is .Some((_, hw)) {
+                        d11_present_hwnd = hw
                     }
-                } else {
-                    0u64
+                    if d11.swapchain_id(rcx) is .Some(sc_id) {
+                        d11_present_sc_id = .Some(sc_id)
+                        if (try d11.dev.get_swapchain(sc_id)) is .Ok(sc) {
+                            d11_present_w = sc.width()
+                            d11_present_h = sc.height()
+                        }
+                    }
                 }
                 let d11_evs = d11.drain_pending_dxgi_events()
                 put_ext_lazy_with(ext, move d11) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
@@ -3394,8 +3453,17 @@ priv fn dispatch_ext_dxgi(
                     signal_nt_event(h, evh)
                 }
                 if is_d11_present {
-                    let (pw, ph) = lookup_host_window_size(h, d11_present_hwnd)
-                    if record_runner_present(h, .D3d11, d11_present_hwnd, pw, ph, (rdx & 0xFFFF_FFFFu64).to_u32()) is .Some((c, reason)) {
+                    let (ww, wh) = lookup_host_window_size(h, d11_present_hwnd)
+                    let pw = if d11_present_w != 0u32 { d11_present_w } else { ww }
+                    let ph = if d11_present_h != 0u32 { d11_present_h } else { wh }
+                    let (exit_opt, cap_opt) = record_runner_present_ex(h, .D3d11, d11_present_hwnd, pw, ph, (rdx & 0xFFFF_FFFFu64).to_u32())
+                    if cap_opt is .Some(cap_path) {
+                        match d11_present_sc_id {
+                            .Some(sc_id) => capture_d3d11_swapchain_png(h, ext, sc_id, cap_path)
+                            .None => record_runner_capture_failed(h)
+                        }
+                    }
+                    if exit_opt is .Some((c, reason)) {
                         return .Stop(.Exit { code: c.to_u32(), reason })
                     }
                 }
@@ -3569,10 +3637,35 @@ priv fn dispatch_ext_dxgi(
     let waitables = dxgi_st.drain_pending_waitables()
     let waitable_closes = dxgi_st.drain_pending_waitable_closes()
     let resizes = dxgi_st.drain_pending_resizes()
+    let is_d12_present = (va == sc_present_va || va == sc_present1_va)
+        && res is .Some(0u64)
+        && ((r8 & 0xFFFF_FFFFu64).to_u32() & d3d12_resources.DXGI_PRESENT_TEST) == 0u32
+    let d12_present_sc_id: Option<d3d12_resources.SwapchainId> = .None
+    let d12_present_q_va: u64 = 0u64
+    let d12_present_hwnd: u64 = 0u64
+    let d12_present_w: u32 = 0u32
+    let d12_present_h: u32 = 0u32
+    if is_d12_present {
+        if dxgi_st.swapchain_id(rcx) is .Some(sc_id) {
+            d12_present_sc_id = .Some(sc_id)
+            if (try be.dev.get_swapchain(sc_id)) is .Ok(sc) {
+                d12_present_w = sc.width()
+                d12_present_h = sc.height()
+            }
+        }
+        if dxgi_st.swapchain_queue_and_hwnd(rcx) is .Some((q_va, hw)) {
+            d12_present_q_va = q_va
+            d12_present_hwnd = hw
+        }
+    }
     let back_st_opt = std.sync.Shared.with_mutex(d3d12_box) { mut slot => std.mem.take(mut slot) }
     close_d3d12_com_box(move d3d12_box)
     let d3d12_has_icb = false
+    let d12_present_qid: Option<d3d12_cmdlist.QueueId> = .None
     if move back_st_opt is .Some(back_st) {
+        if is_d12_present && d12_present_q_va != 0u64 {
+            d12_present_qid = back_st.queue_id(d12_present_q_va)
+        }
         for dv in dev_addrefs {
             let _ = win32_d3d12_com.com_add_ref(mut back_st, dv)
         }
@@ -3632,11 +3725,22 @@ priv fn dispatch_ext_dxgi(
             log_gpu_err_once(h, "dxgi#$off", v, cpu.rip, "rdx=${win32_abi_core.format_hex_u64(rdx)} r8=${win32_abi_core.format_hex_u64(r8)}")
         }
     }
-    if (va == sc_present_va || va == sc_present1_va) && res is .Some(0u64) {
+    if is_d12_present {
         if d3d12_has_icb {
             try_reclaim_d3d12_icb_pool(h, ext, 0u64, 0u64)
         }
-        if record_runner_present(h, .D3d12, 0u64, 0u32, 0u32, (rdx & 0xFFFF_FFFFu64).to_u32()) is .Some((c, reason)) {
+        let (ww, wh) = lookup_host_window_size(h, d12_present_hwnd)
+        let pw = if d12_present_w != 0u32 { d12_present_w } else { ww }
+        let ph = if d12_present_h != 0u32 { d12_present_h } else { wh }
+        let (exit_opt, cap_opt) = record_runner_present_ex(h, .D3d12, d12_present_hwnd, pw, ph, (rdx & 0xFFFF_FFFFu64).to_u32())
+        if cap_opt is .Some(cap_path) {
+            if d12_present_sc_id is .Some(sc_id) && d12_present_qid is .Some(qid) {
+                capture_d3d12_swapchain_png(h, ext, sc_id, qid, cap_path)
+            } else {
+                record_runner_capture_failed(h)
+            }
+        }
+        if exit_opt is .Some((c, reason)) {
             return .Stop(.Exit { code: c.to_u32(), reason })
         }
     }
@@ -3868,7 +3972,7 @@ priv fn try_dispatch_vulkan_once(
     std.sync.Shared.with_mutex(cell.mu) { mut inner =>
         if inner.state == LAZY_READY && !inner.val.is_empty() {
             let r = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
-                win32_vulkan.dispatch_va(mut inner.val[0], va, vk_args)
+                win32_vulkan.dispatch_va_with_mvk(mut inner.val[0], va, vk_args)
             }
             .Some(r)
         } else {
@@ -3906,7 +4010,9 @@ priv fn dispatch_ext_vulkan(
         }
         if fast_vk is .Some(res) {
             if va == win32_vulkan.DISPATCH_BASE + 115u64 * BAND_STRIDE && res is .Some(0u64) {
-                if record_runner_present(h, .Vulkan, 0u64, 0u32, 0u32, 0u32) is .Some((c, reason)) {
+                let (exit_opt, cap_opt) = record_runner_present_ex(h, .Vulkan, 0u64, 0u32, 0u32, 0u32)
+                if cap_opt.is_some() { record_runner_capture_failed(h) }
+                if exit_opt is .Some((c, reason)) {
                     return .Stop(.Exit { code: c.to_u32(), reason })
                 }
             }
@@ -3915,10 +4021,19 @@ priv fn dispatch_ext_vulkan(
     }
     let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.vulkan) }) {
         .Ready(s) => move s
-        .Init => win32_vulkan.VulkanBridgeState.new()
+        .Init => {
+            let vk_env = with_meta(h) { mut m => m.vulkan_env.clone() }
+            match (provide { SteamSnapshotEnv(move vk_env) } { (try win32_vulkan.VulkanBridgeState.from_env()) }) {
+                .Ok(s) => move s
+                .Err(e) => {
+                    std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.vulkan) }
+                    return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "vulkan backend init failed: ${std.text.show(e)}" })
+                }
+            }
+        }
         .Busy => return reentrant_busy_action(h, "win32-vulkan")
     }
-    if va == vk_wait_fences_va {
+    if st.is_native() && va == vk_wait_fences_va {
         let fcount = (rdx & 0xFFFF_FFFFu64).to_u32().to_u64()
         if fcount > 0u64 && fcount <= 256u64 && r8 != 0u64 {
             let fraw: Vec<u64> = Vec.with_capacity(fcount)
@@ -3953,7 +4068,7 @@ priv fn dispatch_ext_vulkan(
                 }
             }
         }
-    } else if va == vk_queue_wait_idle_va || va == vk_device_wait_idle_va {
+    } else if st.is_native() && (va == vk_queue_wait_idle_va || va == vk_device_wait_idle_va) {
         let iw_res = if va == vk_queue_wait_idle_va {
             try win32_vulkan.take_queue_wait_idle_target(mut st, rcx)
         } else {
@@ -3982,11 +4097,13 @@ priv fn dispatch_ext_vulkan(
         low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
     )
     let res = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
-        win32_vulkan.dispatch_va(mut st, va, args)
+        win32_vulkan.dispatch_va_with_mvk(mut st, va, args)
     }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.vulkan, sg_h) }
     if va == win32_vulkan.DISPATCH_BASE + 115u64 * BAND_STRIDE && res is .Some(0u64) {
-        if record_runner_present(h, .Vulkan, 0u64, 0u32, 0u32, 0u32) is .Some((c, reason)) {
+        let (exit_opt, cap_opt) = record_runner_present_ex(h, .Vulkan, 0u64, 0u32, 0u32, 0u32)
+        if cap_opt.is_some() { record_runner_capture_failed(h) }
+        if exit_opt is .Some((c, reason)) {
             return .Stop(.Exit { code: c.to_u32(), reason })
         }
     }

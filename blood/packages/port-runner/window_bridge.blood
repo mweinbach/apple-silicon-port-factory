@@ -90,12 +90,16 @@ priv fn lookup_host_window_size(h: RunnerHandle, hwnd: u64) -> (u32, u32) {
     }
 }
 
-priv fn record_headless_window_size(h: RunnerHandle, hwnd: u64, w: u32, ht: u32) {
+priv fn record_headless_window_size(h: RunnerHandle, hwnd: u64, w: u32, ht: u32) needs { RunnerSyms } {
     if hwnd == 0u64 || w == 0u32 || ht == 0u32 { return }
-    with_meta(h) { mut m =>
-        if !m.windowed {
+    let vk_layer_opt: Option<port_metal4.MetalLayer> = with_meta(h) { mut m =>
+        if !m.host_windows.contains(hwnd) {
             m.host_window_sizes.insert(hwnd, (w, ht))
         }
+        m.headless_vulkan_layers.lookup(hwnd)
+    }
+    if vk_layer_opt is .Some(layer) {
+        RunnerSyms.set_layer_size(layer.handle().bits(), w.to_f64(), ht.to_f64())
     }
 }
 
@@ -346,20 +350,24 @@ priv fn maybe_create_host_window_a(
 priv fn maybe_destroy_host_window(
     h: RunnerHandle,
     hwnd: u64,
-) needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+) needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, win32_window.WindowAppkitFfi } {
     if hwnd == 0u64 { return }
-    let (raw_opt, pump_active) = with_meta(h) { mut m =>
+    let (raw_opt, pump_active, vk_layer_opt) = with_meta(h) { mut m =>
+        let vk_l = m.headless_vulkan_layers.remove(hwnd)
         if !m.windowed {
             let _ = m.host_window_sizes.remove(hwnd)
-            return (Option<u64>.None, false)
+            return (Option<u64>.None, false, vk_l)
         }
         if m.host_windows.remove(hwnd) is .Some(r) {
             let _ = m.win_to_hwnd.remove(r)
             let _ = m.host_window_layers.remove(hwnd)
             let _ = m.host_window_sizes.remove(hwnd)
-            return (.Some(r), m.win_pump_active)
+            return (.Some(r), m.win_pump_active, vk_l)
         }
-        (.None, m.win_pump_active)
+        (.None, m.win_pump_active, vk_l)
+    }
+    if vk_layer_opt is .Some(vl) {
+        port_metal4.release(vl.handle())
     }
     if raw_opt is .Some(raw) {
         if win32_window.is_main_thread() {
@@ -394,18 +402,31 @@ priv fn maybe_resize_host_window(
 
 priv fn destroy_all_host_windows(
     h: RunnerHandle,
-) needs { win32_window.WindowAppkitFfi } {
-    let raws: Vec<u64> = with_meta(h) { mut m =>
+) needs { port_metal4.Metal4Ffi, win32_window.WindowAppkitFfi } {
+    let (raws, vk_layers): (Vec<u64>, Vec<port_metal4.MetalLayer>) = with_meta(h) { mut m =>
         m.host_window_layers = Map.new()
         m.host_window_sizes = Map.new()
-        if m.host_windows.is_empty() { return [] }
-        let out: Vec<u64> = []
-        for k in m.win_to_hwnd.keys_view() {
-            out.push(k)
+        let vks: Vec<port_metal4.MetalLayer> = []
+        if !m.headless_vulkan_layers.is_empty() {
+            for k in m.headless_vulkan_layers.keys_view() {
+                if m.headless_vulkan_layers.lookup(k) is .Some(l) {
+                    vks.push(l)
+                }
+            }
+            m.headless_vulkan_layers = Map.new()
         }
-        m.host_windows = Map.new()
-        m.win_to_hwnd = Map.new()
-        out
+        let out: Vec<u64> = []
+        if !m.host_windows.is_empty() {
+            for k in m.win_to_hwnd.keys_view() {
+                out.push(k)
+            }
+            m.host_windows = Map.new()
+            m.win_to_hwnd = Map.new()
+        }
+        (move out, move vks)
+    }
+    for vl in vk_layers {
+        port_metal4.release(vl.handle())
     }
     if raws.is_empty() { return }
     for raw in raws {
@@ -537,15 +558,41 @@ priv layer RunnerDxgiSurfaceHook(
 }
 
 /// Vulkan `VK_KHR_win32_surface` hook supplying the cached unretained
-/// `CAMetalLayer *` and backing extent from `win32_window` when windowed
-/// (returns `0` / `(0, 0)` while headless).
+/// `CAMetalLayer *` and backing extent from `win32_window` when windowed, or a
+/// runner-owned offscreen `CAMetalLayer *` sized to the client rect when headless.
 priv layer RunnerVulkanSurfaceHook(
     move h: RunnerHandle,
-): win32_vulkan.Win32SurfaceHook {
+): win32_vulkan.Win32SurfaceHook needs { port_metal4.Metal4Ffi, RunnerSyms } {
     defer close_runner_handle(move h)
 
     fn metal_layer_for_hwnd(hwnd: u64) -> u64 {
-        lookup_host_window_layer(h, hwnd)
+        let existing = lookup_host_window_layer(h, hwnd)
+        if existing != 0u64 { return existing }
+        if hwnd == 0u64 { return 0u64 }
+        let (sw, sh) = lookup_host_window_size(h, hwnd)
+        if with_meta(h, { mut m => m.headless_vulkan_layers.lookup(hwnd) }) is .Some(cached) {
+            if sw > 0u32 && sh > 0u32 {
+                RunnerSyms.set_layer_size(cached.handle().bits(), sw.to_f64(), sh.to_f64())
+            }
+            return cached.handle().bits()
+        }
+        let .Ok(layer) = try port_metal4.MetalLayer.new() else { return 0u64 }
+        let (chosen, kept): (port_metal4.MetalLayer, bool) = with_meta(h) { mut m =>
+            if m.headless_vulkan_layers.lookup(hwnd) is .Some(prev) {
+                (prev, false)
+            } else {
+                m.headless_vulkan_layers.insert(hwnd, layer)
+                (layer, true)
+            }
+        }
+        if !kept {
+            port_metal4.release(layer.handle())
+        }
+        let raw = chosen.handle().bits()
+        if sw > 0u32 && sh > 0u32 {
+            RunnerSyms.set_layer_size(raw, sw.to_f64(), sh.to_f64())
+        }
+        raw
     }
 
     fn window_extent(hwnd: u64) -> (u32, u32) {

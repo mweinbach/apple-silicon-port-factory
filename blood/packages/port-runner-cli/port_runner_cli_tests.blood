@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `port-runner-cli` argument parsing, safety checks, stage
+/// compile options, `cache-only` guard, and `0x0908` process spawner callback.
+namespace port_runner_cli
+
+test "parse_win32_cmdline handles quotes and escapes" {
+    let args = parse_win32_cmdline("prog.exe \"hello world\" a\\\"b c\\\\ \"d e\"")
+    assert args.len() == 5u64
+    assert args[0] == "prog.exe"
+    assert args[1] == "hello world"
+    assert args[2] == "a\"b"
+    assert args[3] == "c\\\\"
+    assert args[4] == "d e"
+}
+
+test "is_windows_only_program filters drive paths backslashes and exe" {
+    assert is_windows_only_program("C:\\Windows\\System32\\cmd.exe")
+    assert is_windows_only_program("foo.exe")
+    assert is_windows_only_program("foo.Exe")
+    assert is_windows_only_program("run.BAT")
+    assert !is_windows_only_program("/usr/bin/true")
+    assert !is_windows_only_program("/bin/echo")
+    assert !is_windows_only_program("€€")
+}
+
+test "compile_options_for_stage maps metal version math and rtz" {
+    let o40 = compile_options_for_stage(0x40000u32, port_metal4.MATH_MODE_SAFE, true)
+    assert o40.std == .Metal4_0 && o40.min_os_version == "26.0" && !o40.fast_math && !o40.rtz_fp_conversion
+    let o41 = compile_options_for_stage(0x40001u32, port_metal4.MATH_MODE_FAST, true)
+    assert o41.std == .Metal4_1 && o41.min_os_version == "27.0" && o41.fast_math && o41.rtz_fp_conversion
+}
+
+priv layer CacheOnlyTestEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == shader_types.ENV_SHADER_BACKEND { .Some("cache-only") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == shader_types.ENV_SHADER_BACKEND {
+            let b = std.bytes.Bytes.new()
+            b.push_str("cache-only")
+            .Some(move b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "stage compiler respects cache-only and installs hooks cleanly" {
+    provide { CliSyms, port_wave_abi.WaveHostSys, port_guest_mem.GuestMemSys, std.sys.MemFs, CacheOnlyTestEnv, std.sys.SystemProcess } {
+        let tc_cache: Option<Option<shader_tools.MetalToolchain>> = .None
+        let rc = compile_one_stage_req(
+            mut tc_cache, "kernel void k() {}", 0x40000u32, 0i32, false, "/tmp/should_not_exist.metallib",
+        )
+        assert rc == 0i32
+        assert tc_cache.is_none()
+        assert !(std.sys.Fs.exists("/tmp/should_not_exist.metallib") ?? false)
+
+        let sc_ch: std.sync.Channel<metal_core.pipeline.StageCompileReq> = std.sync.Channel.new(0u64)
+        let sc_tx = sc_ch.sink()
+        let sc_box = metal_core.pipeline.box_stage_compiler_sink(std.sync.Sink.share(sc_tx))
+        assert sc_box != 0u64
+        metal_core.pipeline.set_global_stage_compiler_box(sc_box)
+        assert metal_core.pipeline.global_stage_compiler_box() == sc_box
+        metal_core.pipeline.set_global_stage_compiler_box(0u64)
+        assert metal_core.pipeline.global_stage_compiler_box() == 0u64
+        metal_core.pipeline.unbox_stage_compiler_sink(sc_box)
+        std.sync.Sink.close(sc_tx)
+        std.sync.Sink.release(move sc_tx)
+        metal_core.pipeline.close_and_drop_stage_ch(move sc_ch)
+
+        assert !port_wave_abi.proc_spawn_has_cb()
+        port_runner.wave_host_set_process_spawner_cfn(.Some(CliSyms.spawn_process()), 0u64)
+        defer port_runner.wave_host_set_process_spawner_cfn(.None, 0u64)
+        assert port_wave_abi.proc_spawn_has_cb()
+    }
+}

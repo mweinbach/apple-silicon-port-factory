@@ -966,6 +966,33 @@ priv fn dispatch_ext_eos(
     finish_opt_u64(h, target, res)
 }
 
+priv fn dispatch_ext_pspc(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.pspc) }) {
+        .Ready(s) => move s
+        .Init => {
+            let s = win32_pspc.PspcState.new()
+            let (win_active, trace_on) = with_meta(h) { mut m => (m.windowed, m.trace_gpu) }
+            s.set_has_window(win_active)
+            s.set_trace_hooks(trace_on)
+            move s
+        }
+        .Busy => return reentrant_busy_action(h, "win32-pspc")
+    }
+    let res = win32_pspc.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.pspc, sg_h) }
+    finish_opt_u64(h, target, res)
+}
+
 priv fn dispatch_ext_bink2(
     h: RunnerHandle,
     ext: ExtHandle,

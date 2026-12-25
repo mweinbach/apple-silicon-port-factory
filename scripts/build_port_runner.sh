@@ -375,7 +375,7 @@ if ! printf '%s' "$SHARD_JOBS" | grep -qE '^[1-9][0-9]*$'; then
 fi
 
 if [ "$TARGET" = "ios-arm64" ] && [ "$SHARDS_ONLY" -eq 0 ]; then
-    echo "error: --target ios-arm64 requires --shards-only (port_runner.main executable links on macos-arm64)" >&2
+    echo "error: --target ios-arm64 requires --shards-only (port_runner_cli.main executable links on macos-arm64)" >&2
     exit 2
 fi
 
@@ -710,7 +710,7 @@ cmd=("$BLOOD")
 if [ "${#GLOBAL_FLAGS[@]}" -gt 0 ]; then
     cmd+=("${GLOBAL_FLAGS[@]}")
 fi
-cmd+=(build port_runner.main "$PROFILE")
+cmd+=(build port_runner_cli.main "$PROFILE")
 if [ -n "$OPT_LEVEL" ]; then
     cmd+=(--opt "$OPT_LEVEL")
 fi
@@ -726,7 +726,7 @@ fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
     cmd+=("${EXTRA_ARGS[@]}")
 fi
-echo "[build_port_runner] building port_runner.main (${PROFILE#--})" >&2
+echo "[build_port_runner] building port_runner_cli.main (${PROFILE#--})" >&2
 t0="$(now_ms)"
 if [ -n "$DB_DIR" ]; then
     BLOOD_DB="$DB_DIR" "${cmd[@]}"
@@ -738,5 +738,5 @@ if [ -n "$OUT_PATH" ] && [ -f "$OUT_PATH" ]; then
     bytes="$(wc -c < "$OUT_PATH" | tr -d '[:space:]')"
     echo "[build_port_runner] built ${OUT_PATH} (${bytes} bytes) in $(fmt_elapsed "$((t1 - t0))")" >&2
 else
-    echo "[build_port_runner] built port_runner.main in $(fmt_elapsed "$((t1 - t0))")" >&2
+    echo "[build_port_runner] built port_runner_cli.main in $(fmt_elapsed "$((t1 - t0))")" >&2
 fi

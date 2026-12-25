@@ -715,7 +715,30 @@ priv layer RunnerMsvcpFsHost(
         }
     }
 
-    fn set_last_write_time_ft(_path: [u16], _filetime: u64) -> win32_msvcp_legacy.FsResult<u64> { .Err(W1_ERR_CALL_NOT_IMPL) }
+    fn set_last_write_time_ft(path: [u16], filetime: u64) -> win32_msvcp_legacy.FsResult<u64> {
+        let .Some(ns) = w1_filetime_to_unix_ns(filetime) else { return .Err(87u32) }
+        let raw = std.bytes.Bytes.with_capacity(path.len() * 2u64)
+        for i in 0u64..path.len() {
+            if path[i] == 0u16 { return .Err(87u32) }
+            raw.push_u16_le(path[i])
+        }
+        let .Ok(win_path) = try win32_rt_base.utf16le_to_utf8(raw.view_of()) else { return .Err(87u32) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+        let res_host = try nt.vfs.resolve_case_insensitive(win_path)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let host_path = match move res_host {
+            .Ok(hp) => move hp
+            .Err(e) => return .Err(e.win32_code())
+        }
+        let target_path = match (try std.sys.Fs.resolve(host_path)) {
+            .Ok(rp) => move rp
+            .Err(e) => return .Err(w1_fs_io_err(e))
+        }
+        match (try std.sys.Fs.set_times(target_path, .Omit, .At { value: std.time.Timestamp { ns } })) {
+            .Ok(()) => .Ok(filetime)
+            .Err(e) => .Err(w1_fs_io_err(e))
+        }
+    }
 
     fn get_current_directory() -> win32_msvcp_legacy.FsResult<Vec<u16>> {
         with_crt_files(h) { mut tbl =>
