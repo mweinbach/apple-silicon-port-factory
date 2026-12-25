@@ -484,6 +484,7 @@ pub struct Resource {
     pub globally_coherent: bool
     pub counter: bool
     pub name: str
+    pub atomic64: bool = false
 }
 
 /// Wave metadata parsed from `!dx.entryPoints` (port of `wave::Context`).
@@ -824,6 +825,23 @@ pub fn Shader.defined(ir: Shader, id: u64) fails { DxilParseError } {
         .Result | .Bits(_) | .Zero | .Address { .. } => {}
         _ => fail .Invalid("expected executable operand %$id")
     }
+}
+
+/// Return `true` iff `id` is referenced by any instruction or terminator operand in `ir`.
+pub fn value_has_any_use(ir: Shader, id: u64) -> bool {
+    for blk in ir.blocks {
+        for inst in blk.code {
+            for arg in inst.args {
+                if arg == id {
+                    return true
+                }
+            }
+        }
+        if blk.exit.operand() == .Some(id) {
+            return true
+        }
+    }
+    false
 }
 
 /// Return `true` iff `id` is in bounds and holds `Data.Undef`.

@@ -690,13 +690,20 @@ test "native 16-bit layout, f16 textures, msad, amd ags, and atomic64 resource p
         return
     }
     assert ags_msg.contains("AMD AGS")
-    let .Err(.Unsupported(a64_msg)) = try md.resource(ir, .Uav, 14u64) else {
+    let ok_a64 = md.resource(ir, .Uav, 14u64)?
+    assert ok_a64.kind == .Texture2d { component: 5u32 } && ok_a64.atomic64
+    let ok_tex = md.resource(ir, .Uav, 15u64)?
+    assert ok_tex.kind == .Texture2d { component: 5u32 } && !ok_tex.atomic64
+    // Non-U32 / raw UAV with property tag 3 = 1 remains rejected.
+    ir.values.push(Value { ty: UINT, data: .Bits(4u64) })       // %8 = 4 (I32)
+    md.nodes.push(StreamRecord { code: MD_VALUE, data: [0u64, 8u64] }) // 16: %8
+    md.nodes.push(StreamRecord { code: MD_NODE, data: [1u64, 16u64, 6u64, 2u64] }) // 17: {0, 4, 3, 1}
+    md.nodes.push(StreamRecord { code: MD_NODE, data: [1u64, 0u64, 9u64, 1u64, 1u64, 2u64, 7u64, 4u64, 4u64, 4u64, 17u64] }) // 18
+    let .Err(.Unsupported(a64_msg)) = try md.resource(ir, .Uav, 18u64) else {
         assert false
         return
     }
     assert a64_msg.contains("AtomicInt64OnTypedResource")
-    let ok_tex = md.resource(ir, .Uav, 15u64)?
-    assert ok_tex.kind == .Texture2d { component: 5u32 }
 
     // native_half.dxil vs legacy min_float.dxil.
     provide { std.sys.SystemFs } {

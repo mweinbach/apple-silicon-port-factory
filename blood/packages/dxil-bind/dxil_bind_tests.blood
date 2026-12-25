@@ -771,10 +771,18 @@ test "excluded stages and features fail honestly with Unsupported" {
     rov.shader_flags = SHADER_FLAG_RASTER_ORDER
     assert (try plan_shader(rov, .None, opts)).is_err()
 
-    // 64-bit UAV atomic flag rejected.
+    // 64-bit UAV atomic flags rejected without a tagged atomic64 UAV (and shared/heap always rejected).
     let a64 = make_cs(6u8, [1u32, 1u32, 1u32])
     a64.shader_flags = SHADER_FLAG_ATOMIC_INT64_TYPED
     assert (try plan_shader(a64, .None, opts)) is .Err(.Unsupported(m)) && m.contains("64-bit")
+    for bad_flag in [SHADER_FLAG_ATOMIC_INT64_SHARED, SHADER_FLAG_ATOMIC_INT64_HEAP] {
+        let bf = make_cs(6u8, [1u32, 1u32, 1u32])
+        bf.shader_flags = bad_flag
+        let ru = make_resource(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Texture2d { component: 5u32 }, "u0")
+        ru.atomic64 = true
+        bf.resources.push(ru)
+        assert (try check_excluded_features(bf)) is .Err(.Unsupported(_))
+    }
 
     // Acceleration structure SRV is accepted with a covering root signature on SM 6.6
     // and rejected without a root signature or on SM < 6.5.
@@ -1038,4 +1046,56 @@ priv fn check_u64_profile_ok() -> bool {
         exit: .Return
     }
     (try check_u64_profile(sh, .Some(0u64), 0u64)).is_ok()
+}
+
+test "atomic64 typed texture accepts non-fetching UMax and rejects fetching, cmpxchg, or 32-bit mix" {
+    let opts = shader_types.CompileOptions.default()
+    let sh = make_cs(6u8, [8u32, 8u32, 1u32])
+    sh.shader_flags = SHADER_FLAG_ATOMIC_INT64_TYPED | (1u64 << 20)
+    let u = make_resource(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Texture2d { component: 5u32 }, "u0")
+    u.atomic64 = true
+    sh.resources.push(u)
+    let f_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let f_at = push_val(mut sh, .Other, .Function("dx.op.atomicBinOp.i64"))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u7 = push_val(mut sh, dxil_parse.UINT, .Bits(7u64))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let bf = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let v64 = push_val(mut sh, dxil_parse.ULONG, .Bits(42u64))
+    let hu = push_val(mut sh, .Handle, .Result)
+    let res = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let l0 = loc0(0)
+    let l1 = loc0(1)
+    sh.blocks[0] = dxil_parse.Block {
+        code: [
+            dxil_parse.Inst { loc: l0, result: .Some(hu), op: .Dx { opcode: 57u32, callee: f_ch }, args: [b1, u0, u0, bf] }
+            dxil_parse.Inst { loc: l1, result: .Some(res), op: .Dx { opcode: 78u32, callee: f_at }, args: [hu, u7, u0, u0, uu, v64] }
+        ]
+        exit: .Return
+    }
+    let rs = covering_root_signature(sh, 0u32)?
+    let plan = plan_shader(sh, .Some(rs.clone()), opts)?
+    assert plan.access.len() == 1u64 && plan.access[0].atomic64 && plan.access[0].atomic
+
+    // atomicCompareExchange.i64 (79) rejected.
+    let cx = sh.clone()
+    let f_cx = push_val(mut cx, .Other, .Function("dx.op.atomicCompareExchange.i64"))
+    cx.blocks[0].code[1] = dxil_parse.Inst { loc: l1, result: .Some(res), op: .Dx { opcode: 79u32, callee: f_cx }, args: [hu, u0, u0, uu, v64, v64] }
+    assert (try plan_shader(cx, .Some(rs.clone()), opts)) is .Err(.Unsupported(_))
+
+    // 32-bit atomicBinOp on atomic64 texture rejected.
+    let mix = sh.clone()
+    let f_at32 = push_val(mut mix, .Other, .Function("dx.op.atomicBinOp.i32"))
+    let r32 = push_val(mut mix, dxil_parse.UINT, .Result)
+    mix.blocks[0].code[1] = dxil_parse.Inst { loc: l1, result: .Some(r32), op: .Dx { opcode: 78u32, callee: f_at32 }, args: [hu, u7, u0, u0, uu, u0] }
+    assert (try plan_shader(mix, .Some(rs), opts)) is .Err(.Unsupported(_))
+
+    // textureLoad on atomic64 texture rejected.
+    let tl = sh.clone()
+    let f_tl = push_val(mut tl, .Other, .Function("dx.op.textureLoad.i32"))
+    let rt = push_val(mut tl, .Resource(.U32), .Result)
+    tl.blocks[0].code[1] = dxil_parse.Inst { loc: l1, result: .Some(rt), op: .Dx { opcode: 66u32, callee: f_tl }, args: [hu, uu, u0, u0, uu, uu, uu, uu] }
+    let rs_tl = covering_root_signature(tl, 0u32)?
+    assert (try plan_shader(tl, .Some(rs_tl), opts)) is .Err(.Unsupported(_))
 }

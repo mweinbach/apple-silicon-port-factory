@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_opt
+
+// Focused unit tests for counted-loop private-alloca initialization and
+// read-only non-coherent `textureLoad` convergence.
+
+priv fn build_loop_init_shader(bound: u32, step: u32, words: u32, with_or_one: bool, early_exit: bool) -> (dxil_parse.Shader, u64) {
+    let sh = base_compute(1u32, 1u32, 1u32)
+    sh.native_16bit = true
+    sh.shader_flags = 1u64 << 23
+    let ptr_ty = dxil_parse.Ty.Pointer { space: 0u32, scalar: .Some(.MinFloat) }
+    let slot = add_res(mut sh, ptr_ty)
+    let _ = sh.half_allocas.insert(slot)
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let c_step = add_u32(mut sh, step)
+    let c_bound = add_u32(mut sh, bound)
+    let h0 = add_val(mut sh, dxil_parse.MIN_FLOAT, .Zero)
+    let iv = add_res(mut sh, dxil_parse.UINT)
+    let p0 = add_res(mut sh, ptr_ty)
+    let iv1 = add_res(mut sh, dxil_parse.UINT)
+    let p1 = add_res(mut sh, ptr_ty)
+    let next = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    let brk_cond = add_res(mut sh, dxil_parse.BOOL)
+    let p_last = add_res(mut sh, ptr_ty)
+    let ld = add_res(mut sh, dxil_parse.MIN_FLOAT)
+
+    // bb0: alloca -> bb1
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(0u64, 0u64, .Some(slot), .Memory(.Alloca { words }), [])]
+        exit: .Jump(1u64)
+    })
+    let latch_blk: u64 = if early_exit { 2u64 } else { 1u64 }
+    let exit_blk: u64 = if early_exit { 3u64 } else { 2u64 }
+    if early_exit {
+        // bb1: hdr with early exit to bb3
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(1u64, 0u64, .Some(iv), .Phi([0u64, 2u64]), [c0, next])
+                mk_inst(1u64, 1u64, .Some(brk_cond), .Compare { predicate: 32u32, flags: 0u32 }, [iv, c0])
+            ]
+            exit: .Branch { cond: brk_cond, yes: exit_blk, no: latch_blk }
+        })
+        let lcode: Vec<dxil_parse.Inst> = [
+            mk_inst(2u64, 0u64, .Some(p0), .Memory(.Offset { bytes: 0u32, strides: [2u32] }), [slot, iv])
+            mk_inst(2u64, 1u64, .None, .Memory(.Store), [p0, h0])
+        ]
+        if with_or_one {
+            lcode.push(mk_inst(2u64, 2u64, .Some(iv1), .Binary { code: 11u32, flags: 0u32 }, [iv, c1]))
+            lcode.push(mk_inst(2u64, 3u64, .Some(p1), .Memory(.Offset { bytes: 0u32, strides: [2u32] }), [slot, iv1]))
+            lcode.push(mk_inst(2u64, 4u64, .None, .Memory(.Store), [p1, h0]))
+        }
+        lcode.push(mk_inst(2u64, 5u64, .Some(next), .Binary { code: 0u32, flags: 0u32 }, [iv, c_step]))
+        lcode.push(mk_inst(2u64, 6u64, .Some(cond), .Compare { predicate: 40u32, flags: 0u32 }, [next, c_bound]))
+        sh.blocks.push(dxil_parse.Block {
+            code: move lcode
+            exit: .Branch { cond, yes: 1u64, no: exit_blk }
+        })
+    } else {
+        let code: Vec<dxil_parse.Inst> = [
+            mk_inst(1u64, 0u64, .Some(iv), .Phi([0u64, 1u64]), [c0, next])
+            mk_inst(1u64, 1u64, .Some(p0), .Memory(.Offset { bytes: 0u32, strides: [2u32] }), [slot, iv])
+            mk_inst(1u64, 2u64, .None, .Memory(.Store), [p0, h0])
+        ]
+        if with_or_one {
+            code.push(mk_inst(1u64, 3u64, .Some(iv1), .Binary { code: 11u32, flags: 0u32 }, [iv, c1]))
+            code.push(mk_inst(1u64, 4u64, .Some(p1), .Memory(.Offset { bytes: 0u32, strides: [2u32] }), [slot, iv1]))
+            code.push(mk_inst(1u64, 5u64, .None, .Memory(.Store), [p1, h0]))
+        }
+        code.push(mk_inst(1u64, 6u64, .Some(next), .Binary { code: 0u32, flags: 0u32 }, [iv, c_step]))
+        code.push(mk_inst(1u64, 7u64, .Some(cond), .Compare { predicate: 40u32, flags: 0u32 }, [next, c_bound]))
+        sh.blocks.push(dxil_parse.Block {
+            code: move code
+            exit: .Branch { cond, yes: 1u64, no: exit_blk }
+        })
+    }
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(exit_blk, 0u64, .Some(p_last), .Memory(.Offset { bytes: (words - 1u32) * 2u32, strides: [] }), [slot])
+            mk_inst(exit_blk, 1u64, .Some(ld), .Memory(.Load), [p_last])
+        ]
+        exit: .Return
+    })
+    (move sh, slot)
+}
+
+test "check_private_initialized accepts counted-loop full init and rejects partial or early-exit" {
+    // 6-element f16 alloca filled with step 2 writing iv and (iv | 1) over {0,2,4} -> accepted.
+    let (sh_ok, slot_ok) = build_loop_init_shader(6u32, 2u32, 6u32, true, false)
+    let (p_ok, _, _) = plan_strict(sh_ok)?
+    assert (try check_private_initialized(sh_ok, p_ok, [slot_ok])).is_ok()
+
+    // Partial init: bound 4 writes only {0,1,2,3} of 6 -> rejected.
+    let (sh_part, slot_part) = build_loop_init_shader(4u32, 2u32, 6u32, true, false)
+    let (p_part, _, _) = plan_strict(sh_part)?
+    assert (try check_private_initialized(sh_part, p_part, [slot_part])) is .Err(.Unsupported(_))
+
+    // Stride-2 without (iv | 1) writes only even slots {0,2,4} -> rejected.
+    let (sh_even, slot_even) = build_loop_init_shader(6u32, 2u32, 6u32, false, false)
+    let (p_even, _, _) = plan_strict(sh_even)?
+    assert (try check_private_initialized(sh_even, p_even, [slot_even])) is .Err(.Unsupported(_))
+
+    // Early exit skips full initialization -> rejected.
+    let (sh_early, slot_early) = build_loop_init_shader(6u32, 2u32, 6u32, true, true)
+    let (p_early, _, _) = plan_strict(sh_early)?
+    assert (try check_private_initialized(sh_early, p_early, [slot_early])) is .Err(.Unsupported(_))
+}
+
+priv fn build_texload_sync_shader(write_before: bool, coherent_u1: bool, write_u1_after: bool, varying_coord: bool) -> dxil_parse.Shader {
+    let sh = base_compute(64u32, 1u32, 1u32)
+    sh.resources.push(dxil_parse.Resource {
+        class: .Uav
+        id: 0u32
+        space: 0u32
+        register: 0u32
+        upper: .Some(0u32)
+        kind: .Texture2d { component: 5u32 }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "u0"
+    })
+    sh.resources.push(dxil_parse.Resource {
+        class: .Uav
+        id: 1u32
+        space: 0u32
+        register: 1u32
+        upper: .Some(1u32)
+        kind: .Texture2d { component: 5u32 }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: coherent_u1
+        counter: false
+        name: "u1"
+    })
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tl = add_fn(mut sh, "dx.op.textureLoad.i32")
+    let fn_ts = add_fn(mut sh, "dx.op.textureStore.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let fn_tid = add_fn(mut sh, "dx.op.threadId.i32")
+    let c0 = add_u32(mut sh, 0u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let m15 = add_u8(mut sh, 15u8)
+    let uu = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let loaded = add_res(mut sh, .Resource(.U32))
+    let lx = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    let hu0 = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    let hu1 = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 1u32, 1u32)
+    let cx = if varying_coord {
+        b0.push(mk_inst(0u64, b0.len(), .Some(tid), .Dx { opcode: 93u32, callee: fn_tid }, [c0]))
+        tid
+    } else {
+        c1
+    }
+    if write_before {
+        b0.push(mk_inst(0u64, b0.len(), .None, .Dx { opcode: 67u32, callee: fn_ts }, [hu0, c0, c0, uu, c0, c0, c0, c0, m15]))
+    }
+    b0.push(mk_inst(0u64, b0.len(), .Some(loaded), .Dx { opcode: 66u32, callee: fn_tl }, [hu1, uu, cx, c0, uu, uu, uu, uu]))
+    b0.push(mk_inst(0u64, b0.len(), .Some(lx), .Extract(0u32), [loaded]))
+    b0.push(mk_inst(0u64, b0.len(), .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [lx, c0]))
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+
+    let dst_u = if write_u1_after { hu1 } else { hu0 }
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(1u64, 0u64, .None, .Dx { opcode: 67u32, callee: fn_ts }, [dst_u, c0, c0, uu, c0, c0, c0, c0, m15])]
+        exit: .Jump(3u64)
+    })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(2u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            mk_inst(2u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+        ]
+        exit: .Jump(3u64)
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    sh
+}
+
+test "convergence accepts read-only non-coherent uav textureLoad and rejects aliasing write" {
+    // Read-only non-coherent u1 at constant coords, u0 written only after branch -> uniform & ok.
+    let ok = build_texload_sync_shader(false, false, false, false)
+    let (p_ok, _, _) = plan_strict(ok)?
+    assert (try check_convergence(ok, p_ok)).is_ok()
+
+    // Write to u0 before textureLoad(u1) may alias -> rejected.
+    let wb = build_texload_sync_shader(true, false, false, false)
+    let (p_wb, _, _) = plan_strict(wb)?
+    assert (try check_convergence(wb, p_wb)) is .Err(.Unsupported(_))
+
+    // Globally coherent u1 -> rejected.
+    let gc = build_texload_sync_shader(false, true, false, false)
+    let (p_gc, _, _) = plan_strict(gc)?
+    assert (try check_convergence(gc, p_gc)) is .Err(.Unsupported(_))
+
+    // u1 itself is written later (not read-only) -> rejected.
+    let wu = build_texload_sync_shader(false, false, true, false)
+    let (p_wu, _, _) = plan_strict(wu)?
+    assert (try check_convergence(wu, p_wu)) is .Err(.Unsupported(_))
+
+    // Varying threadId coordinate -> rejected.
+    let vc = build_texload_sync_shader(false, false, false, true)
+    let (p_vc, _, _) = plan_strict(vc)?
+    assert (try check_convergence(vc, p_vc)) is .Err(.Unsupported(_))
+}

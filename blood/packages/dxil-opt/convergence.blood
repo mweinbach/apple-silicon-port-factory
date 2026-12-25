@@ -334,6 +334,66 @@ priv fn masked_rendezvous(
     .None
 }
 
+priv fn is_resource_write_inst(inst: dxil_parse.Inst) -> bool {
+    let .Dx { opcode, callee: _ } = inst.op else { return false }
+    opcode == 67u32
+        || opcode == 69u32
+        || opcode == 70u32
+        || opcode == 78u32
+        || opcode == 79u32
+        || opcode == 140u32
+        || (opcode >= 157u32 && opcode <= 159u32)
+        || (opcode >= 174u32 && opcode <= 177u32)
+        || opcode >= 246u32
+}
+
+priv fn any_resource_write_reaches(
+    ir: dxil_parse.Shader,
+    pred: [Vec<u64>],
+    start_b: u64,
+    inst_idx: u64,
+) -> bool {
+    let start_code = ir.blocks[start_b].code
+    for k in 0u64..inst_idx {
+        if is_resource_write_inst(start_code[k]) {
+            return true
+        }
+    }
+    let seen = make_bool_vec(ir.blocks.len(), false)
+    let stack: Vec<u64> = pred[start_b].clone()
+    while !stack.is_empty() {
+        let .Ok(p) = try stack.pop() else { break }
+        if p >= seen.len() || seen[p] {
+            continue
+        }
+        seen[p] = true
+        for inst in ir.blocks[p].code {
+            if is_resource_write_inst(inst) {
+                return true
+            }
+        }
+        for pp in pred[p] {
+            stack.push(pp)
+        }
+    }
+    false
+}
+
+priv fn has_aliasing_uav_writer(access: [dxil_bind.ResourceAccess], r: dxil_bind.ResourceAccess) -> bool {
+    for other in access {
+        if other.class != .Uav || (!other.write && !other.atomic) {
+            continue
+        }
+        if other.space == r.space && other.register == r.register {
+            match (r.binding, other.binding) {
+                (.Heap { index: a }, .Heap { index: b }) if a != b => {}
+                _ => return true
+            }
+        }
+    }
+    false
+}
+
 priv fn build_conv_analysis(
     ir: dxil_parse.Shader,
     plan_opt: Option<dxil_bind.BindingPlan>,
@@ -373,7 +433,9 @@ priv fn build_conv_analysis(
         sources.push(.Varying)
     }
     for b in order {
-        for inst in ir.blocks[b].code {
+        let code = ir.blocks[b].code
+        for inst_idx in 0u64..code.len() {
+            let inst = code[inst_idx]
             let .Some(id) = inst.result else { continue }
             if id >= sources.len() {
                 continue
@@ -400,6 +462,33 @@ priv fn build_conv_analysis(
                         || (opcode >= 216u32 && opcode <= 218u32)
                     {
                         true
+                    } else if opcode == 66u32 && !inst.args.is_empty() {
+                        match plan_opt {
+                            .Some(p) => {
+                                match p.handles.get_cloned(inst.args[0]) {
+                                    .Some(idx) if idx < p.access.len() => {
+                                        let r = p.access[idx]
+                                        let ro_single = r.kind.texture_component().is_some()
+                                            && !r.globally_coherent
+                                            && !r.raster_ordered
+                                            && !r.nonuniform
+                                            && !r.write
+                                            && !r.atomic
+                                            && r.count == .Some(1u32)
+                                            && r.index_value.is_none()
+                                        if ro_single {
+                                            r.class == .Srv
+                                                || (!has_aliasing_uav_writer(p.access, r)
+                                                    && !any_resource_write_reaches(ir, pred, b, inst_idx))
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false
+                                }
+                            }
+                            .None => false
+                        }
                     } else if (opcode == 68u32 || opcode == 139u32)
                         && has_readonly_buffers
                         && !inst.args.is_empty()

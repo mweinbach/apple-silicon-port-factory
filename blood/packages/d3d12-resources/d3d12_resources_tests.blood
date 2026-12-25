@@ -1085,3 +1085,43 @@ test "descriptor binary search resolve zero-uav and nonzero-uav copies" {
         dev.destroy_swapchain(sc)?
     }
 }
+
+test "uav textures on atomic-capable 32/64-bit formats set ShaderAtomic usage" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let uav_deny_srv = uav_flag | d3d12_types.RESOURCE_FLAG_DENY_SHADER_RESOURCE
+        let want_bits = port_metal4.TEXTURE_USAGE_SHADER_READ
+            | port_metal4.TEXTURE_USAGE_SHADER_WRITE
+            | TEXTURE_USAGE_SHADER_ATOMIC
+        // R32G32_UINT (17), R32_UINT (42), R32_SINT (43) with UAV get ShaderAtomic + ShaderRead.
+        for fmt in [17u32, 42u32, 43u32] {
+            for fl in [uav_flag, uav_deny_srv] {
+                let rid = dev.create_committed_resource(
+                    heap_props_default(), HEAP_FLAG_NONE,
+                    texture_2d_desc(fmt, 8u32, 8u32, 1u16, 1u16, 1u32, fl),
+                    STATE_UNORDERED_ACCESS, .None, "uav-atomic-$fmt-$fl",
+                )?
+                assert (dev.get_resource(rid)?.mtl_usage() & want_bits) == want_bits
+            }
+        }
+        // RGBA16F (10), R32G32_TYPELESS (15), R32G32_SINT (18), R32_TYPELESS (39) must NOT set ShaderAtomic
+        // (Metal API validation restricts ShaderAtomic to R32Uint, R32Sint, and RG32Uint).
+        for fmt in [10u32, 15u32, 18u32, 39u32] {
+            let r_other = dev.create_committed_resource(
+                heap_props_default(), HEAP_FLAG_NONE,
+                texture_2d_desc(fmt, 8u32, 8u32, 1u16, 1u16, 1u32, uav_flag),
+                STATE_UNORDERED_ACCESS, .None, "uav-nonatomic-$fmt",
+            )?
+            assert (dev.get_resource(r_other)?.mtl_usage() & TEXTURE_USAGE_SHADER_ATOMIC) == 0u32
+        }
+        // Non-UAV R32G32_UINT must NOT set ShaderAtomic.
+        let r_srv = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            texture_2d_desc(17u32, 8u32, 8u32, 1u16, 1u16, 1u32, 0u32),
+            STATE_COMMON, .None, "srv-rg32u",
+        )?
+        assert (dev.get_resource(r_srv)?.mtl_usage() & TEXTURE_USAGE_SHADER_ATOMIC) == 0u32
+    }
+}

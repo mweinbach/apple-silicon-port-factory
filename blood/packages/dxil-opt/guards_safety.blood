@@ -5,6 +5,8 @@ namespace dxil_opt
 // bounded private-alloca initialization verification (`guards/initialized.rs`).
 
 priv const SAFETY_WORK_BUDGET: u64 = 16_000_000u64
+priv const MAX_LOOP_INIT_TRIPS: u64 = 64u64
+priv const MAX_LOOP_INIT_DEPTH: u64 = 16u64
 
 // --- Shared-memory published flag store guards (`guards/shared.rs`) ---
 
@@ -716,9 +718,360 @@ priv fn compute_static_offsets(ir: dxil_parse.Shader) -> Vec<Option<u32>> fails 
     known
 }
 
+priv fn eval_icmp_u32(pred: u32, a: u32, b: u32) -> Option<bool> {
+    match pred {
+        32 => .Some(a == b)
+        33 => .Some(a != b)
+        34 => .Some(a > b)
+        35 => .Some(a >= b)
+        36 => .Some(a < b)
+        37 => .Some(a <= b)
+        38 => .Some(std.u32.cast_signed(a) > std.u32.cast_signed(b))
+        39 => .Some(std.u32.cast_signed(a) >= std.u32.cast_signed(b))
+        40 => .Some(std.u32.cast_signed(a) < std.u32.cast_signed(b))
+        41 => .Some(std.u32.cast_signed(a) <= std.u32.cast_signed(b))
+        _ => .None
+    }
+}
+
+priv fn eval_u32_with_iv(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    iv_id: u64,
+    iv_val: u32,
+    id: u64,
+    depth: u64,
+) -> Option<u32> {
+    if depth > MAX_LOOP_INIT_DEPTH || id >= ir.values.len() || ir.values[id].ty != dxil_parse.UINT {
+        return .None
+    }
+    if id == iv_id {
+        return .Some(iv_val)
+    }
+    if const_bits_u32(ir.values, id) is .Some(c) {
+        return .Some(c)
+    }
+    let .Some((db, di)) = defs[id] else { return .None }
+    let inst = ir.blocks[db].code[di]
+    let .Binary { code, flags: _ } = inst.op else { return .None }
+    if inst.args.len() != 2u64 {
+        return .None
+    }
+    let lhs = eval_u32_with_iv(ir, defs, iv_id, iv_val, inst.args[0], depth + 1u64)?
+    let rhs = eval_u32_with_iv(ir, defs, iv_id, iv_val, inst.args[1], depth + 1u64)?
+    match code {
+        0 => checked_add_u32_opt(lhs, rhs)
+        1 => if lhs >= rhs { .Some(lhs - rhs) } else { .None }
+        2 => checked_mul_u32_opt(lhs, rhs)
+        7 => if rhs < 32u32 { .Some(lhs << rhs) } else { .None }
+        8 => if rhs < 32u32 { .Some(lhs >> rhs) } else { .None }
+        10 => .Some(lhs & rhs)
+        11 => .Some(lhs | rhs)
+        12 => .Some(lhs ^ rhs)
+        _ => .None
+    }
+}
+
+priv fn eval_ptr_offset_with_iv(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    base: u64,
+    iv_id: u64,
+    iv_val: u32,
+    id: u64,
+    depth: u64,
+) -> Option<u32> {
+    if depth > MAX_LOOP_INIT_DEPTH || id >= ir.values.len() {
+        return .None
+    }
+    if id == base {
+        return .Some(0u32)
+    }
+    if ir.values[id].data is .Address { base: ab, bytes } && ab == base {
+        return .Some(bytes)
+    }
+    let .Some((db, di)) = defs[id] else { return .None }
+    let inst = ir.blocks[db].code[di]
+    match inst.op {
+        .Memory(.Bitcast) if !inst.args.is_empty() => {
+            eval_ptr_offset_with_iv(ir, defs, base, iv_id, iv_val, inst.args[0], depth + 1u64)
+        }
+        .Memory(.Offset { bytes, strides }) if !inst.args.is_empty() => {
+            let base_off = eval_ptr_offset_with_iv(ir, defs, base, iv_id, iv_val, inst.args[0], depth + 1u64)?
+            let acc = checked_add_u32_opt(base_off, bytes)?
+            let n_steps = std.num.min(strides.len(), inst.args.len() - 1u64)
+            for k in 0u64..n_steps {
+                let idx = eval_u32_with_iv(ir, defs, iv_id, iv_val, inst.args[k + 1u64], depth + 1u64)?
+                let delta = checked_mul_u32_opt(strides[k], idx)?
+                acc = checked_add_u32_opt(acc, delta)?
+            }
+            .Some(acc)
+        }
+        _ => .None
+    }
+}
+
+priv fn counted_loop_iv_values(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    dom: [Option<u64>],
+    hdr: u64,
+    latch: u64,
+    continue_on_true: bool,
+    members: Set<u64>,
+) -> Option<(u64, Vec<u32>)> {
+    let .Branch { cond, yes: _, no: _ } = ir.blocks[latch].exit else { return .None }
+    if cond >= defs.len() {
+        return .None
+    }
+    let .Some((cb, ci)) = defs[cond] else { return .None }
+    let cmp = ir.blocks[cb].code[ci]
+    let .Compare { predicate, flags: _ } = cmp.op else { return .None }
+    if predicate < 32u32 || predicate > 41u32 || cmp.args.len() != 2u64 {
+        return .None
+    }
+    let cl = cmp.args[0]
+    let cr = cmp.args[1]
+    if cl >= ir.values.len() || cr >= ir.values.len()
+        || ir.values[cl].ty != dxil_parse.UINT
+        || ir.values[cr].ty != dxil_parse.UINT
+    {
+        return .None
+    }
+    let signed_cmp = predicate >= 38u32
+
+    for inst in ir.blocks[hdr].code {
+        let .Phi(from) = inst.op else { break }
+        let .Some(iv_id) = inst.result else { continue }
+        if iv_id >= ir.values.len() || ir.values[iv_id].ty != dxil_parse.UINT || from.len() != inst.args.len() {
+            continue
+        }
+        let init_opt: Option<u32> = .None
+        let next_opt: Option<u64> = .None
+        let phi_ok = for k in 0u64..from.len() {
+            let p = from[k]
+            let arg = inst.args[k]
+            if p == latch {
+                if next_opt.is_some() {
+                    break false
+                }
+                next_opt = .Some(arg)
+            } else if p < dom.len() && dom[p].is_some() {
+                if members.contains(p) {
+                    break false
+                }
+                let .Some(c) = const_bits_u32(ir.values, arg) else {
+                    break false
+                }
+                if init_opt is .Some(prev) && prev != c {
+                    break false
+                }
+                init_opt = .Some(c)
+            }
+        } else {
+            true
+        }
+        if !phi_ok {
+            continue
+        }
+        let .Some(init) = init_opt else { continue }
+        let .Some(next_id) = next_opt else { continue }
+        if next_id >= defs.len() {
+            continue
+        }
+        let .Some((nb, ni)) = defs[next_id] else { continue }
+        let step_inst = ir.blocks[nb].code[ni]
+        let .Binary { code: 0u32, flags: _ } = step_inst.op else { continue }
+        if step_inst.args.len() != 2u64 {
+            continue
+        }
+        let step_opt: Option<u32> = if step_inst.args[0] == iv_id {
+            const_bits_u32(ir.values, step_inst.args[1])
+        } else if step_inst.args[1] == iv_id {
+            const_bits_u32(ir.values, step_inst.args[0])
+        } else {
+            .None
+        }
+        let .Some(step) = step_opt else { continue }
+        if step == 0u32 || step >= 0x8000_0000u32 {
+            continue
+        }
+        let lhs_is_iv = cl == iv_id
+        let lhs_is_next = cl == next_id
+        let rhs_is_iv = cr == iv_id
+        let rhs_is_next = cr == next_id
+        let bound_opt: Option<u32> = if (lhs_is_iv || lhs_is_next) && !rhs_is_iv && !rhs_is_next {
+            const_bits_u32(ir.values, cr)
+        } else if (rhs_is_iv || rhs_is_next) && !lhs_is_iv && !lhs_is_next {
+            const_bits_u32(ir.values, cl)
+        } else {
+            .None
+        }
+        let .Some(bound) = bound_opt else { continue }
+
+        let iv_vals: Vec<u32> = []
+        let cur = init
+        let terminated = false
+        for _ in 0u64..MAX_LOOP_INIT_TRIPS {
+            iv_vals.push(cur)
+            let .Some(next) = checked_add_u32_opt(cur, step) else { break }
+            if signed_cmp && std.u32.cast_signed(cur) > std.u32.cast_signed(next) {
+                break
+            }
+            let lv = if lhs_is_iv { cur } else if lhs_is_next { next } else { bound }
+            let rv = if rhs_is_iv { cur } else if rhs_is_next { next } else { bound }
+            let .Some(cmp_res) = eval_icmp_u32(predicate, lv, rv) else { break }
+            let stays = if continue_on_true { cmp_res } else { !cmp_res }
+            if !stays {
+                terminated = true
+                break
+            }
+            cur = next
+        }
+        if terminated && !iv_vals.is_empty() {
+            return .Some((iv_id, move iv_vals))
+        }
+    }
+    .None
+}
+
+priv fn collect_full_init_loop_edges(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    base: u64,
+    words: u32,
+    unit: u32,
+    dom: [Option<u64>],
+    pred: [Vec<u64>],
+    loops: Map<u64, Set<u64>>,
+    defs: [Option<(u64, u64)>],
+) -> Set<(u64, u64)> {
+    let edges: Set<(u64, u64)> = Set.new()
+    if words == 0u32 {
+        return edges
+    }
+    let alloca_blk: Option<u64> = if base < defs.len() {
+        match defs[base] {
+            .Some((ab, _)) => .Some(ab)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    for hdr in loops.keys_view() {
+        let .Some(members_v) = loops.get_view(hdr) else { continue }
+        let members: Set<u64> = Set.new()
+        for m in members_v.items_view() {
+            let _ = members.insert(m)
+        }
+        if alloca_blk is .Some(ab) && members.contains(ab) {
+            continue
+        }
+        let latch_opt: Option<u64> = .None
+        let latch_count: u64 = 0u64
+        for p in pred[hdr] {
+            if members.contains(p) {
+                latch_opt = .Some(p)
+                latch_count += 1u64
+            }
+        }
+        let .Some(latch) = latch_opt else { continue }
+        if latch_count != 1u64 || latch >= dom.len() || dom[latch].is_none() {
+            continue
+        }
+        let .Branch { cond: _, yes, no } = ir.blocks[latch].exit else { continue }
+        if yes == no {
+            continue
+        }
+        let (exit_blk, continue_on_true): (u64, bool) = if yes == hdr && !members.contains(no) {
+            (no, true)
+        } else if no == hdr && !members.contains(yes) {
+            (yes, false)
+        } else {
+            continue
+        }
+        let shape_ok = true
+        for m in members.items_view() {
+            if m != latch {
+                if ir.blocks[m].exit is .Return {
+                    shape_ok = false
+                    break
+                }
+                for t in ir.blocks[m].exit.targets() {
+                    if !members.contains(t) {
+                        shape_ok = false
+                        break
+                    }
+                }
+                if !shape_ok {
+                    break
+                }
+            }
+            for inst in ir.blocks[m].code {
+                if inst.op is .Memory(.Lifetime)
+                    && inst.args.len() >= 2u64
+                    && plan.memory.origin_of(inst.args[1]) == .Some(base)
+                {
+                    shape_ok = false
+                    break
+                }
+            }
+            if !shape_ok {
+                break
+            }
+        }
+        if !shape_ok {
+            continue
+        }
+        let .Some((iv_id, iv_vals)) = counted_loop_iv_values(
+            ir, defs, dom, hdr, latch, continue_on_true, members,
+        ) else {
+            continue
+        }
+        let loop_written: Set<u32> = Set.new()
+        for m in members.items_view() {
+            if !dxil_parse.cfg_dominates(dom, m, latch) {
+                continue
+            }
+            for inst in ir.blocks[m].code {
+                if !(inst.op is .Memory(.Store))
+                    || inst.args.len() < 2u64
+                    || plan.memory.origin_of(inst.args[0]) != .Some(base)
+                {
+                    continue
+                }
+                let val_id = inst.args[1]
+                if val_id >= ir.values.len() {
+                    continue
+                }
+                let vty = ir.values[val_id].ty
+                if vty == dxil_parse.BYTE
+                    || vty == dxil_parse.BOOL
+                    || (unit == 4u32 && (vty == dxil_parse.USHORT || (ir.native_16bit && vty == dxil_parse.MIN_FLOAT)))
+                {
+                    continue
+                }
+                for iv_val in iv_vals {
+                    if eval_ptr_offset_with_iv(ir, defs, base, iv_id, iv_val, inst.args[0], 0u64) is .Some(off)
+                        && (off % unit) == 0u32
+                        && (off / unit) < words
+                    {
+                        let _ = loop_written.insert(off / unit)
+                    }
+                }
+            }
+        }
+        if loop_written.len() == words.to_u64() {
+            let _ = edges.insert((latch, exit_blk))
+        }
+    }
+    edges
+}
+
 /// Prove that every storage allocation in `bases` is either an immutable AS0
 /// global or a private alloca whose words are completely initialized via static
-/// word-aligned stores before any reachable load (bounded worklist).
+/// word-aligned stores (or a bounded constant-trip single-exit counted loop)
+/// before any reachable load (bounded worklist).
 /// Rejects AS3 TGSM / non-private allocations and partially initialized reads.
 pub fn check_private_initialized(
     shader: dxil_parse.Shader,
@@ -730,6 +1083,28 @@ pub fn check_private_initialized(
     }
     let fixed = compute_static_offsets(shader)?
     let n_blocks = shader.blocks.len()
+    let order = match (try dxil_parse.cfg_order(shader.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(shader.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let loops_opt = dxil_parse.cfg_natural_loops(shader.blocks, order, pred)
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(shader.values.len())
+    for _ in 0u64..shader.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..n_blocks {
+        let code = shader.blocks[b].code
+        for i in 0u64..code.len() {
+            if code[i].result is .Some(id) && id < defs.len() {
+                defs[id] = .Some((b, i))
+            }
+        }
+    }
     let budget: u64 = SAFETY_WORK_BUDGET
 
     for base in bases {
@@ -744,6 +1119,12 @@ pub fn check_private_initialized(
             .Err(e) => fail OptError.from_bind(e)
         }
         let unit: u32 = if plan.memory.half_allocs.contains(base) { 2u32 } else { 4u32 }
+        let full_edges: Set<(u64, u64)> = match loops_opt {
+            .Some(lm) if !lm.is_empty() => {
+                collect_full_init_loop_edges(shader, plan, base, words, unit, dom, pred, lm, defs)
+            }
+            _ => Set.new()
+        }
         let seen = make_bool_vec(n_blocks * 2u64, false)
         let work: Vec<(u64, bool)> = [(0u64, false)]
         while !work.is_empty() {
@@ -797,7 +1178,7 @@ pub fn check_private_initialized(
                 }
             }
             for tgt in targets {
-                work.push((tgt, full))
+                work.push((tgt, full || full_edges.contains((b, tgt))))
             }
         }
     }

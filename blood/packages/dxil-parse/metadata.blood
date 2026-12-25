@@ -23,6 +23,8 @@ priv const RASTER_ORDER_FEATURE: u64 = 1u64 << 12
 priv const RASTER_ORDER_ANNOTATION: u32 = 1u32 << 13
 priv const MSAD_SHADER_FLAG: u64 = 1u64 << 7
 priv const MSAD_FEATURE_FLAG: u64 = 1u64 << 6
+priv const ATOMIC_INT64_TYPED_SHADER_FLAG: u64 = 1u64 << 27
+priv const ATOMIC_INT64_TYPED_FEATURE: u64 = 1u64 << 22
 /// Reserved DX12 register space used by AMD AGS vendor shader intrinsics (`space2147420894`).
 priv const AMD_AGS_SHADER_EXT_SPACE: u32 = 0x7FFF_0ADEu32
 
@@ -513,8 +515,20 @@ pub fn Metadata.resource(
             _ => fail .Unsupported("resource kind $shape")
         }
     }
+    let atomic64 = false
     if props.remove(3u32) is .Some(a64_md) {
-        if m.uint(ir, a64_md)? != 0u32 {
+        atomic64 = m.uint(ir, a64_md)? != 0u32
+    }
+    if atomic64 {
+        let shape_ok = match kind {
+            .Texture1d { .. }
+            | .Texture1dArray { .. }
+            | .Texture2d { .. }
+            | .Texture2dArray { .. }
+            | .Texture3d { .. } => true
+            _ => false
+        }
+        if class != .Uav || raster_ordered || !shape_ok || kind.texture_component() != .Some(5u32) {
             fail .Unsupported("64-bit atomic use on typed resource (AtomicInt64OnTypedResource)")
         }
     }
@@ -538,6 +552,7 @@ pub fn Metadata.resource(
         raster_ordered
         globally_coherent
         counter
+        atomic64
     }
 }
 
@@ -694,6 +709,9 @@ pub fn Metadata.entry(
         if profile.kind == .Compute {
             known |= PRECISION_FLAGS
         }
+        if profile.minor >= 6u8 {
+            known |= ATOMIC_INT64_TYPED_SHADER_FLAG
+        }
         let resource_heap = profile.minor >= 6u8 && (flags & (1u64 << 30)) != 0u64
         if profile.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {
             known |= 1u64 << 25
@@ -779,6 +797,9 @@ pub fn check_container(c: dxbc_core.Container, ir: Shader) fails { DxilParseErro
     }
     let known: u64 = 0x808u64 | MSAD_FEATURE_FLAG | features | WAVE_FEATURE | ARRAYS_FEATURES | U64_FEATURE
     if c.program() is .Some(p) {
+        if p.minor >= 6u8 {
+            known |= ATOMIC_INT64_TYPED_FEATURE
+        }
         let resource_heap = p.minor >= 6u8 && (c.feature_flags() & (1u64 << 25)) != 0u64
         if p.minor >= 5u8 && (ray_query_has_scene(ir) || resource_heap) {
             known |= 1u64 << 20

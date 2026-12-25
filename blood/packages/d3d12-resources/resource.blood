@@ -25,6 +25,9 @@ pub const MAX_TEXTURE_3D_DIM: u64 = 2048
 pub const MAX_TEXTURE_ARRAY_SIZE: u32 = 2048
 /// Apple Silicon `MTLTextureTypeTextureBuffer` maximum texel count (`2^28`).
 pub const MAX_TEXTURE_BUFFER_WIDTH: u64 = 1u64 << 28
+/// `MTLTextureUsageShaderAtomic` (`MTLTexture.h`, `0x20`), kept local to avoid
+/// editing unowned `port-metal4/consts.blood`.
+priv const TEXTURE_USAGE_SHADER_ATOMIC: u32 = 32u32
 
 // `D3D12_RESOURCE_STATES`
 pub const STATE_COMMON: u32 = 0x0
@@ -463,6 +466,9 @@ priv fn build_texture_descriptor(
     }
     if allow_uav {
         usage |= port_metal4.TEXTURE_USAGE_SHADER_WRITE
+        if samples == 1 && is_atomic_mtl_pixel_format(fmt) {
+            usage |= port_metal4.TEXTURE_USAGE_SHADER_READ | TEXTURE_USAGE_SHADER_ATOMIC
+        }
     }
     let (s1, _) = d3d12_types.format_support(desc.format)
     let castable = (s1 & d3d12_types.SUPPORT1_CAST_WITHIN_BIT_LAYOUT) != 0
@@ -485,6 +491,13 @@ priv fn build_texture_descriptor(
         has_swizzle: 0
     }
     (td, fmt)
+}
+
+priv fn is_atomic_mtl_pixel_format(mtl_fmt: u32) -> bool {
+    // Metal restricts `MTLTextureUsageShaderAtomic` strictly to these three formats.
+    mtl_fmt is d3d12_types.PIXEL_FORMAT_R32_UINT
+        | d3d12_types.PIXEL_FORMAT_R32_SINT
+        | d3d12_types.PIXEL_FORMAT_RG32_UINT
 }
 
 priv fn query_resource_allocation_info(

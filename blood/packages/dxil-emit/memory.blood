@@ -805,9 +805,7 @@ priv fn emit_interlocked(
     op: u32,
     mut st: EmitState,
 ) fails { EmitError } {
-    if inst.result is .Some(rid) && shader_ty(shader, rid)? == dxil_parse.ULONG {
-        fail .Unsupported("excluded feature: 64-bit UAV atomics")
-    }
+    let is_u64 = inst.result is .Some(rid) && shader_ty(shader, rid)? == dxil_parse.ULONG
     let info = try {
         dxil_bind.decode_interlocked(shader, inst, op)?
     } catch {
@@ -816,6 +814,33 @@ priv fn emit_interlocked(
     let ridx = lookup_resource_idx(plan, inst.args[0])?
     let r = plan.access[ridx]
     let is_local = is_local_resource(st, ridx)
+    if is_u64 {
+        if op != 78u32
+            || !r.atomic64
+            || r.kind.texture_component().is_none()
+            || (info.op != .UMin && info.op != .UMax)
+            || shader_ty(shader, info.new_value)? != dxil_parse.ULONG
+        {
+            fail .Unsupported("excluded feature: 64-bit UAV atomics")
+        }
+        let .Some(rid) = inst.result else {
+            fail .Invalid("missing atomic instruction result")
+        }
+        if dxil_parse.value_has_any_use(shader, rid) {
+            fail .Unsupported("excluded feature: fetching 64-bit typed texture atomic")
+        }
+        if r.globally_coherent {
+            out.push_str(DEVICE_FENCE_MSL)
+        }
+        emit_texture_atomic(mut out, shader, r, is_local, st, info, .None)?
+        if r.globally_coherent {
+            out.push_str(DEVICE_FENCE_MSL)
+        }
+        return
+    }
+    if r.atomic64 {
+        fail .Unsupported("32-bit atomic on 64-bit atomic texture")
+    }
     let dest = atomic_dest(inst, hints)?
     if r.globally_coherent {
         out.push_str(DEVICE_FENCE_MSL)

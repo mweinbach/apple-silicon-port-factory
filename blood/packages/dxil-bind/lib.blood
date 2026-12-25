@@ -825,6 +825,22 @@ pub fn shader_has_raster_order(shader: dxil_parse.Shader) -> bool {
     false
 }
 
+priv fn is_supported_atomic64_tex_op(
+    shader: dxil_parse.Shader,
+    inst: dxil_parse.Inst,
+    has_atomic64_uav: bool,
+) -> bool {
+    if !has_atomic64_uav || !(inst.op is .Dx { opcode: 78u32, callee: _ }) || inst.args.len() != 6u64 {
+        return false
+    }
+    let .Some(rid) = inst.result else { return false }
+    if rid >= shader.values.len() || shader.values[rid].ty != dxil_parse.ULONG {
+        return false
+    }
+    let .Ok(op_code) = try shader.uint(inst.args[1]) else { return false }
+    (op_code == 6u32 || op_code == 7u32) && !dxil_parse.value_has_any_use(shader, rid)
+}
+
 /// Reject deferred DXIL features (DXR raytracing library ops, SM 6.9 SER/DXR 1.2,
 /// unsupported wave/quad ops or contexts, non-pixel `raster_order`, 64-bit
 /// UAV/shared atomics, work-graph node intrinsics) honestly with `.Unsupported`.
@@ -840,10 +856,17 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
         || shader.wave.declared
         || shader.wave.size.is_some()
     let has_wave_op = false
-    let atomic64_mask = SHADER_FLAG_ATOMIC_INT64_TYPED
-        | SHADER_FLAG_ATOMIC_INT64_SHARED
-        | SHADER_FLAG_ATOMIC_INT64_HEAP
-    if (flags & atomic64_mask) != 0u64 {
+    let has_atomic64_uav = for r in shader.resources {
+        if r.class == .Uav && r.atomic64 {
+            break true
+        }
+    } else {
+        false
+    }
+    let atomic64_mask = SHADER_FLAG_ATOMIC_INT64_SHARED | SHADER_FLAG_ATOMIC_INT64_HEAP
+    if (flags & atomic64_mask) != 0u64
+        || ((flags & SHADER_FLAG_ATOMIC_INT64_TYPED) != 0u64 && !has_atomic64_uav)
+    {
         fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
     }
     for r in shader.resources {
@@ -896,7 +919,9 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
             }
             if opcode == 78u32 || opcode == 79u32 {
                 if inst.result is .Some(rid) && rid < shader.values.len() && shader.values[rid].ty == dxil_parse.ULONG {
-                    fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+                    if !is_supported_atomic64_tex_op(shader, inst, has_atomic64_uav) {
+                        fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
+                    }
                 }
             }
             if callee_name_opt(shader, callee) is .Some(name) {
@@ -909,7 +934,10 @@ pub fn check_excluded_features(shader: dxil_parse.Shader) fails { BindError } {
                 {
                     fail .Unsupported("excluded feature: raytracing / ray_query")
                 }
-                if name == "dx.op.atomicBinOp.i64" || name == "dx.op.atomicCompareExchange.i64" {
+                if name == "dx.op.atomicCompareExchange.i64"
+                    || (name == "dx.op.atomicBinOp.i64"
+                        && !is_supported_atomic64_tex_op(shader, inst, has_atomic64_uav))
+                {
                     fail .Unsupported("excluded feature: 64-bit UAV/shared atomics")
                 }
             }
@@ -1098,6 +1126,11 @@ pub fn plan_shader_with_profile(
         false
     }
     if has_raster_order {
+        for r in built.access {
+            if r.atomic64 {
+                fail .Unsupported("64-bit atomic texture cannot share a raster-ordered stage")
+            }
+        }
         check_raster_order_stage(shader, built.access, config.ordered_routing)?
     }
 

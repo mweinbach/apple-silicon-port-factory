@@ -69,7 +69,12 @@ priv fn tex_descriptor_type_for(
     } else {
         "read"
     }
-    let (_, comp) = tex_component_for(r.kind, native_half)?
+    let comp: str = if r.atomic64 {
+        "ulong"
+    } else {
+        let (_, c) = tex_component_for(r.kind, native_half)?
+        c
+    }
     let coh = if r.globally_coherent { ", memory_coherence_device" } else { "" }
     "PFTexture<${sh.metal}<$comp, access::$access$coh>>"
 }
@@ -234,6 +239,23 @@ priv fn emit_texture_atomic(
     info: dxil_bind.InterlockedInfo,
     dest: Option<u64>,
 ) fails { EmitError } {
+    if r.atomic64 {
+        if info.compare.is_some() || (info.op != .UMin && info.op != .UMax) {
+            fail .Unsupported("64-bit typed texture atomic only supports UMin/UMax")
+        }
+        if dest.is_some() {
+            fail .Unsupported("fetching 64-bit typed texture atomic is unsupported on Metal")
+        }
+        let fn_name = if info.op == .UMin { "atomic_min" } else { "atomic_max" }
+        let coords: Vec<u64> = [info.coordinates[0], info.coordinates[1], info.coordinates[2]]
+        let args = begin_atomic_texture(mut out, shader, r, is_local, st, coords)?
+        let new_val = value_str(shader, info.new_value)?
+        out.push_str("      if (pf_in_range) {\n")
+        out.push_str("        ulong4 pf_desired($new_val, 0ul, 0ul, 0ul);\n")
+        out.push_str("        t.tex.$fn_name($args, pf_desired);\n")
+        out.push_str("      }\n    }\n  }\n")
+        return
+    }
     let elem: str = match r.kind.texture_component() {
         .Some(4) => "int"
         .Some(5) => "uint"
@@ -277,6 +299,9 @@ priv fn emit_atomic_texture_load_store(
     st: EmitState,
     op: u32,
 ) fails { EmitError } {
+    if r.atomic64 {
+        fail .Unsupported("64-bit atomic texture does not support atomic load/store")
+    }
     let elem: str = match r.kind.texture_component() {
         .Some(4) => "int"
         .Some(5) => "uint"
@@ -447,6 +472,9 @@ priv fn emit_texture_op(
     let ridx = lookup_resource_idx(plan, a[0])?
     let r = plan.access[ridx]
     let is_local = is_local_resource(st, ridx)
+    if r.atomic64 && op != 72u32 {
+        fail .Unsupported("64-bit atomic texture only supports non-fetching UMin/UMax and GetDimensions")
+    }
     if r.atomic && (op == 66u32 || op == 67u32) {
         emit_atomic_texture_load_store(mut out, shader, inst, r, is_local, st, op)?
         return

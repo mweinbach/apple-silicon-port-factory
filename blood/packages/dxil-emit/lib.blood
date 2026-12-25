@@ -653,12 +653,16 @@ priv fn emit_common_body_in_scope(
                 push_indented(mut out, decl, 1u64)
             } else if inst.result is .Some(id) {
                 let ty = shader_ty(shader, id)?
+                let is_discarded_u64_atomic = inst.op is .Dx { opcode: 78u32, callee: _ }
+                    && ty == dxil_parse.ULONG
+                    && !dxil_parse.value_has_any_use(shader, id)
                 let skip_decl = ty == .Handle
                     || ty == .Void
                     || ty == .Binding
                     || ty == .Properties
                     || ty == .Other
                     || hints.discarded_atomics.contains(id)
+                    || is_discarded_u64_atomic
                 if !skip_decl {
                     let mty = msl_type_for(ty, st.native_half)?
                     if inst.op is .Phi(_) && unobserved_phis.contains(id) {

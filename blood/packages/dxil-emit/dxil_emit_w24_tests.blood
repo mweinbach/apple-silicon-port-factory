@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_emit
+
+// Focused unit tests for non-fetching 64-bit typed texture UMin/UMax atomics.
+
+priv fn build_atomic64_tex_shader(op_code: u32, use_result: bool, tag_atomic64: bool) -> dxil_parse.Shader {
+    let sh = make_cs(6u8, [8u32, 8u32, 1u32])
+    sh.shader_flags = (1u64 << 27) | (1u64 << 20)
+    let u = make_res(.Uav, 0u32, 0u32, 0u32, .Some(0u32), .Texture2d { component: 5u32 }, "u0")
+    u.atomic64 = tag_atomic64
+    sh.resources.push(u)
+    let f_ch = push_val(mut sh, .Other, .Function("dx.op.createHandle"))
+    let f_at = push_val(mut sh, .Other, .Function("dx.op.atomicBinOp.i64"))
+    let b1 = push_val(mut sh, dxil_parse.BYTE, .Bits(1u64))
+    let u0 = push_val(mut sh, dxil_parse.UINT, .Zero)
+    let u_op = push_val(mut sh, dxil_parse.UINT, .Bits(op_code.to_u64()))
+    let uu = push_val(mut sh, dxil_parse.UINT, .Undef)
+    let bf = push_val(mut sh, dxil_parse.BOOL, .Zero)
+    let v64 = push_val(mut sh, dxil_parse.ULONG, .Bits(0x0123_4567_89AB_CDEFu64))
+    let hu = push_val(mut sh, .Handle, .Result)
+    let res = push_val(mut sh, dxil_parse.ULONG, .Result)
+    let code: Vec<dxil_parse.Inst> = [
+        inst_of(0, 0, .Some(hu), .Dx { opcode: 57u32, callee: f_ch }, [b1, u0, u0, bf])
+        inst_of(0, 1, .Some(res), .Dx { opcode: 78u32, callee: f_at }, [hu, u_op, u0, u0, uu, v64])
+    ]
+    if use_result {
+        let tr = push_val(mut sh, dxil_parse.UINT, .Result)
+        code.push(inst_of(0, 2, .Some(tr), .Cast(0u32), [res]))
+    }
+    sh.blocks = [dxil_parse.Block { code: move code, exit: .Return }]
+    sh
+}
+
+test "emits non-fetching 64-bit typed texture UMin and UMax and rejects fetching or other ops" {
+    // UMax (7), uses == 0, OptHints.empty() (unopt path) -> accepted and omits result assignment.
+    let em_max = plan_and_emit(build_atomic64_tex_shader(7u32, false, true), dxil_bind.OptHints.empty())?
+    assert em_max.msl.contains("PFTexture<texture2d<ulong, access::read_write>>")
+    assert em_max.msl.contains("t.tex.atomic_max(pf_pos.xy, pf_desired);")
+    assert !em_max.msl.contains("atomic_fetch_")
+
+    // UMin (6), uses == 0 -> accepted.
+    let em_min = plan_and_emit(build_atomic64_tex_shader(6u32, false, true), dxil_bind.OptHints.empty())?
+    assert em_min.msl.contains("t.tex.atomic_min(pf_pos.xy, pf_desired);")
+
+    // Fetching UMax (uses > 0) -> rejected.
+    let sh_fetch = build_atomic64_tex_shader(7u32, true, true)
+    let rs_f = dxil_bind.covering_root_signature(sh_fetch, 0u32)?
+    assert (try dxil_bind.plan_shader(sh_fetch, .Some(rs_f), shader_types.CompileOptions.default()))
+        is .Err(.Unsupported(_))
+
+    // Non-UMin/UMax op (Add = 0) -> rejected.
+    let sh_add = build_atomic64_tex_shader(0u32, false, true)
+    let rs_a = dxil_bind.covering_root_signature(sh_add, 0u32)?
+    assert (try dxil_bind.plan_shader(sh_add, .Some(rs_a), shader_types.CompileOptions.default()))
+        is .Err(.Unsupported(_))
+
+    // Untagged texture UAV -> rejected.
+    let sh_untag = build_atomic64_tex_shader(7u32, false, false)
+    let rs_u = dxil_bind.covering_root_signature(sh_untag, 0u32)?
+    assert (try dxil_bind.plan_shader(sh_untag, .Some(rs_u), shader_types.CompileOptions.default()))
+        is .Err(.Unsupported(_))
+}
