@@ -680,7 +680,7 @@ pub fn rt_build_flags_to_mtl_usage(flags: u32) -> u32 fails { ExtrasError } {
     u
 }
 
-priv fn resolve_d3d_va_remaining(dev: d3d12_resources.D3d12Device, va: u64) -> u64 {
+fn resolve_d3d_va_remaining(dev: d3d12_resources.D3d12Device, va: u64) -> u64 {
     if va == 0u64 { return 0u64 }
     let hits = dev.resolve_buffer_va(va)
     if hits.is_empty() { return 0u64 }
@@ -704,87 +704,17 @@ pub fn get_raytracing_prebuild_info_live(
     dev: d3d12_resources.D3d12Device,
     inputs: RaytracingBuildInputs,
 ) -> RaytracingPrebuildInfo needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
-    inputs.validate(false)?
-    let usage = rt_build_flags_to_mtl_usage(inputs.flags())?
-    let sizes = match inputs {
-        .TopLevel { instance_count, .. } => {
-            let inst = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, instance_count)
-            query_acceleration_structure_sizes(dev, usage, [], .Some(inst))?
-        }
-        .BottomLevel { geometries, .. } => {
-            if geometries.is_empty() {
-                fail .InvalidArg { message: "Metal 4 bottom-level acceleration structure requires at least one geometry descriptor" }
-            }
-            let out: Vec<port_metal4.AccelGeometryDesc> = Vec.with_capacity(geometries.len())
-            for i in 0u64..geometries.len() {
-                match geometries[i] {
-                    .Triangles { flags, desc } => {
-                        let .Some(vfmt) = d3d12_types.vertex_format(desc.vertex_format) else {
-                            fail .InvalidArg { message: "unsupported DXR triangle vertex format ${desc.vertex_format}" }
-                        }
-                        let prim_count = if desc.index_format != 0u32 {
-                            desc.index_count / 3u32
-                        } else {
-                            desc.vertex_count / 3u32
-                        }
-                        let itype = if desc.index_format == 57u32 {
-                            port_metal4.INDEX_TYPE_UINT16
-                        } else {
-                            port_metal4.INDEX_TYPE_UINT32
-                        }
-                        let gflags: u32 = 0u32
-                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
-                        if (flags & RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT) == 0u32 {
-                            gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
-                        }
-                        let g = port_metal4.AccelGeometryDesc.triangles(
-                            0u64, 0u64, desc.vertex_buffer_stride, prim_count,
-                        )
-                        g.flags = gflags
-                        g.vertex_format = vfmt
-                        g.index_type = itype
-                        g.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
-                        if desc.vertex_buffer_start != 0u64 {
-                            let vlen = resolve_d3d_va_remaining(dev, desc.vertex_buffer_start)
-                            if vlen > 0u64 {
-                                g.data_addr = desc.vertex_buffer_start
-                                g.data_len = vlen
-                            }
-                        }
-                        out.push(g)
-                    }
-                    .Aabbs { flags, desc } => {
-                        if desc.aabb_count > std.u32.MAX.to_u64() {
-                            fail .Overflow { message: "DXR AABB count exceeds u32" }
-                        }
-                        let gflags: u32 = 0u32
-                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
-                        let g = port_metal4.AccelGeometryDesc.bounding_boxes(
-                            0u64, 0u64, desc.stride, desc.aabb_count.to_u32(),
-                        )
-                        g.flags = gflags
-                        out.push(g)
-                    }
-                }
-            }
-            query_acceleration_structure_sizes(dev, usage, out.view_of(), .None)?
-        }
-    }
-    RaytracingPrebuildInfo {
-        result_data_max_size_in_bytes: sizes.acceleration_structure_size
-        scratch_data_size_in_bytes: sizes.build_scratch_size
-        update_scratch_data_size_in_bytes: sizes.refit_scratch_size
-    }
+    rt_get_prebuild_info_impl(dev, inputs)?
 }
 
 /// Owned `MTLAccelerationStructure` wrapper (non-`Copy`). Call `.destroy(dev)`
 /// (if created via `create`) or `.release()` (if created via `create_on_mtl_device`)
 /// idempotently.
 pub struct AccelerationStructure {
-    priv mtl: port_metal4.AccelerationStructure
-    priv resident_on_device: bool
-    priv last_destroy_error: Option<str>
-    priv destroyed: bool
+    mtl: port_metal4.AccelerationStructure
+    resident_on_device: bool
+    last_destroy_error: Option<str>
+    destroyed: bool
 }
 
 /// Allocate an `AccelerationStructure` on `dev` and stage it into `dev`'s residency set.
@@ -3018,10 +2948,14 @@ pub const RT_SHADER_KIND_HIT_GROUP: u32 = 7
 
 pub const RT_AS_COPY_MODE_CLONE: u32 = 0
 pub const RT_AS_COPY_MODE_COMPACT: u32 = 1
+pub const RT_AS_COPY_MODE_VISUALIZATION_DECODE: u32 = 2
+pub const RT_AS_COPY_MODE_SERIALIZE: u32 = 3
+pub const RT_AS_COPY_MODE_DESERIALIZE: u32 = 4
 
 pub const RT_POSTBUILD_INFO_COMPACTED_SIZE: u32 = 0
 pub const RT_POSTBUILD_INFO_TOOLS_VISUALIZATION: u32 = 1
 pub const RT_POSTBUILD_INFO_SERIALIZATION: u32 = 2
+pub const RT_POSTBUILD_INFO_SERIALIZED_SIZE: u32 = 2
 pub const RT_POSTBUILD_INFO_CURRENT_SIZE: u32 = 3
 
 /// `D3D12_EXPORT_DESC` (non-`Copy`).
@@ -3063,6 +2997,41 @@ pub struct PipelineConfigSubobject {
     pub flags: u32 = 0
 }
 
+/// Target of a DXR subobject-to-exports association (`D3D12_STATE_SUBOBJECT_TYPE` 7 or 8).
+@derive(Eq, Show)
+pub enum SubobjectAssociationTarget {
+    /// Type 7 (`SUBOBJECT_TO_EXPORTS_ASSOCIATION`): 0-based index into `pSubobjects`.
+    SubobjectIndex(u32)
+    /// Type 8 (`DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION`): name of a subobject inside a DXIL library.
+    DxilSubobjectName(str)
+}
+
+/// `D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION` / `D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION`.
+@derive(Eq, Show)
+pub struct SubobjectAssociation {
+    pub target: SubobjectAssociationTarget
+    /// Empty means default association (applies to exports lacking an explicit association).
+    pub exports: Vec<str> = []
+}
+
+/// `D3D12_LOCAL_ROOT_SIGNATURE` subobject carried inside a `StateObjectDesc`.
+@derive(Eq, Show)
+pub struct LocalRootSignatureSubobject {
+    /// 0-based index into the caller's `pSubobjects` array, or `std.u32.MAX`.
+    pub subobject_index: u32 = std.u32.MAX
+    /// Optional DXIL subobject name (matched by `SubobjectAssociationTarget.DxilSubobjectName`).
+    pub name: str = ""
+    pub root_signature: dxbc_core.RootSignatureDesc
+}
+
+/// Provenance record linking an inherited export back to `StateObjectDesc.inherited_libraries`.
+@derive(Eq, Show)
+pub struct InheritedExportSource {
+    pub export_name: str
+    pub target_name: str
+    pub library_index: u64
+}
+
 /// Parsed `D3D12_STATE_OBJECT_DESC` (non-`Copy`).
 pub struct StateObjectDesc {
     pub object_type: u32 = STATE_OBJECT_TYPE_RAYTRACING_PIPELINE
@@ -3075,6 +3044,11 @@ pub struct StateObjectDesc {
     pub shader_config: Option<ShaderConfigSubobject> = .None
     pub pipeline_config: Option<PipelineConfigSubobject> = .None
     pub inherited_exports: Vec<ShaderExportEntry> = []
+    pub associations: Vec<SubobjectAssociation> = []
+    pub global_root_sig: Option<dxbc_core.RootSignatureDesc> = .None
+    pub local_root_sigs: Vec<LocalRootSignatureSubobject> = []
+    pub inherited_libraries: Vec<Vec<u8>> = []
+    pub inherited_export_sources: Vec<InheritedExportSource> = []
 }
 
 /// Resolved shader or hit-group export inside a `StateObject` (non-`Copy`).
@@ -3106,19 +3080,23 @@ pub struct CompiledRtPipeline {
 
 /// Validated DXR 1.0/1.1 `ID3D12StateObject` backing store (non-`Copy`).
 pub struct StateObject {
-    priv object_type: u32
-    priv state_object_flags: u32
-    priv node_mask: u32
-    priv has_global_root_sig: bool
-    priv max_payload_size: u32
-    priv max_attribute_size: u32
-    priv max_trace_recursion_depth: u32
-    priv pipeline_flags: u32
-    priv pipeline_stack_size: u64
-    priv custom_stack_size: bool
-    priv exports: Vec<ShaderExportEntry>
-    priv export_index: Map<str, u64>
-    priv compiled: Option<CompiledRtPipeline>
+    object_type: u32
+    state_object_flags: u32
+    node_mask: u32
+    has_global_root_sig: bool
+    max_payload_size: u32
+    max_attribute_size: u32
+    max_trace_recursion_depth: u32
+    pipeline_flags: u32
+    pipeline_stack_size: u64
+    custom_stack_size: bool
+    exports: Vec<ShaderExportEntry>
+    export_index: Map<str, u64>
+    compiled: Option<CompiledRtPipeline>
+    source: RtStateSource
+    lowered: Option<LoweredRtProgram>
+    compile_error: Option<str>
+    rt_link: Option<RtLinkedTables>
 }
 
 priv fn program_kind_to_rt_kind(k: dxbc_core.ProgramKind) -> u32 {
@@ -3228,6 +3206,28 @@ pub fn merge_collection_into_desc(mut desc: StateObjectDesc, coll: StateObject) 
     if coll.object_type != STATE_OBJECT_TYPE_COLLECTION {
         fail .InvalidArg { message: "EXISTING_COLLECTION subobject must reference a COLLECTION state object" }
     }
+    let lib_base = desc.inherited_libraries.len()
+    for i in 0u64..coll.source.lib_bytecodes.len() {
+        desc.inherited_libraries.push(coll.source.lib_bytecodes[i].clone())
+    }
+    for i in 0u64..coll.source.export_sources.len() {
+        let es = coll.source.export_sources[i]
+        desc.inherited_export_sources.push(InheritedExportSource {
+            export_name: es.export_name.clone()
+            target_name: es.target_name.clone()
+            library_index: lib_base + es.lib_index
+        })
+    }
+    if desc.global_root_sig.is_none() && coll.source.global_root_sig is .Some(grs) {
+        desc.global_root_sig = .Some(grs.clone())
+        desc.has_global_root_sig = true
+    }
+    for i in 0u64..coll.source.local_root_sigs.len() {
+        desc.local_root_sigs.push(clone_local_rs_subobject(coll.source.local_root_sigs[i]))
+    }
+    for i in 0u64..coll.source.associations.len() {
+        desc.associations.push(clone_subobject_assoc(coll.source.associations[i]))
+    }
     for i in 0u64..coll.exports.len() {
         let e = coll.exports[i]
         desc.inherited_exports.push(ShaderExportEntry {
@@ -3294,6 +3294,19 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
 
     let exports: Vec<ShaderExportEntry> = []
     let index: Map<str, u64> = Map.new()
+    let lib_bytecodes: Vec<Vec<u8>> = Vec.with_capacity(desc.inherited_libraries.len() + desc.libraries.len())
+    let export_sources: Vec<RtExportSource> = []
+    for i in 0u64..desc.inherited_libraries.len() {
+        lib_bytecodes.push(desc.inherited_libraries[i].clone())
+    }
+    for i in 0u64..desc.inherited_export_sources.len() {
+        let es = desc.inherited_export_sources[i]
+        export_sources.push(RtExportSource {
+            export_name: es.export_name.clone()
+            target_name: es.target_name.clone()
+            lib_index: es.library_index
+        })
+    }
 
     for i in 0u64..desc.inherited_exports.len() {
         let ie = desc.inherited_exports[i]
@@ -3314,6 +3327,8 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
         if lib.bytecode.is_empty() {
             fail .InvalidArg { message: "DXIL library subobject $i has empty bytecode" }
         }
+        let lib_idx = lib_bytecodes.len()
+        lib_bytecodes.push(lib.bytecode.clone())
         let kh = shader_types.KeyHasher.new("d3d12-dxr/dxil-lib/v1")
         kh.bytes(lib.bytecode.view_of())
         let lib_hash = kh.finish()
@@ -3328,6 +3343,11 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
                 let kind = program_kind_to_rt_kind(lf.kind)
                 let id = compute_shader_identifier("d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", ename, kind, lib_hash)
                 let ss = default_shader_stack_size(kind, std.num.max(max_payload, lf.payload_size), std.num.max(max_attr, lf.attribute_size))
+                export_sources.push(RtExportSource {
+                    export_name: ename.clone()
+                    target_name: ename.clone()
+                    lib_index: lib_idx
+                })
                 insert_state_object_export(mut exports, mut index, ShaderExportEntry {
                     name: ename
                     kind
@@ -3352,6 +3372,11 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
                 }
                 let id = compute_shader_identifier("d3d12-dxr/shader-id/lo/v1", "d3d12-dxr/shader-id/hi/v1", ed.name, kind, lib_hash)
                 let ss = default_shader_stack_size(kind, ep, ea)
+                export_sources.push(RtExportSource {
+                    export_name: ed.name.clone()
+                    target_name: lookup_name
+                    lib_index: lib_idx
+                })
                 insert_state_object_export(mut exports, mut index, ShaderExportEntry {
                     name: ed.name.clone()
                     kind
@@ -3394,12 +3419,39 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
         })?
     }
 
+    let lrs_copy: Vec<LocalRootSignatureSubobject> = Vec.with_capacity(desc.local_root_sigs.len())
+    for i in 0u64..desc.local_root_sigs.len() {
+        lrs_copy.push(clone_local_rs_subobject(desc.local_root_sigs[i]))
+    }
+    let assoc_copy: Vec<SubobjectAssociation> = Vec.with_capacity(desc.associations.len())
+    for i in 0u64..desc.associations.len() {
+        assoc_copy.push(clone_subobject_assoc(desc.associations[i]))
+    }
+    let source = RtStateSource {
+        lib_bytecodes
+        export_sources
+        global_root_sig: match desc.global_root_sig {
+            .Some(rs) => .Some(rs.clone())
+            .None => .None
+        }
+        local_root_sigs: lrs_copy
+        associations: assoc_copy
+    }
+    let lowered: Option<LoweredRtProgram> = .None
+    let compile_error: Option<str> = .None
+    if desc.object_type == STATE_OBJECT_TYPE_RAYTRACING_PIPELINE && !source.lib_bytecodes.is_empty() {
+        match rt_try_lower_state_object(source, exports.view_of(), max_payload, max_attr) {
+            .Ok(prog_opt) => { lowered = move prog_opt }
+            .Err(msg) => { compile_error = .Some(msg) }
+        }
+    }
+
     let pstack = compute_default_pipeline_stack_size(exports.view_of(), max_rec)
     StateObject {
         object_type: desc.object_type
         state_object_flags: desc.state_object_flags
         node_mask: desc.node_mask
-        has_global_root_sig: desc.has_global_root_sig
+        has_global_root_sig: desc.has_global_root_sig || desc.global_root_sig.is_some()
         max_payload_size: max_payload
         max_attribute_size: max_attr
         max_trace_recursion_depth: max_rec
@@ -3409,6 +3461,10 @@ pub fn create_state_object(desc: StateObjectDesc) -> StateObject fails { ExtrasE
         exports
         export_index: index
         compiled: .None
+        source
+        lowered
+        compile_error
+        rt_link: .None
     }
 }
 
@@ -3446,6 +3502,48 @@ pub fn add_to_state_object(base: StateObject, additions: StateObjectDesc) -> Sta
             })
         }
         inherited_exports: []
+    }
+    for i in 0u64..base.source.lib_bytecodes.len() {
+        combined.inherited_libraries.push(base.source.lib_bytecodes[i].clone())
+    }
+    for i in 0u64..base.source.export_sources.len() {
+        let es = base.source.export_sources[i]
+        combined.inherited_export_sources.push(InheritedExportSource {
+            export_name: es.export_name.clone()
+            target_name: es.target_name.clone()
+            library_index: es.lib_index
+        })
+    }
+    let add_lib_base = combined.inherited_libraries.len()
+    for i in 0u64..additions.inherited_libraries.len() {
+        combined.inherited_libraries.push(additions.inherited_libraries[i].clone())
+    }
+    for i in 0u64..additions.inherited_export_sources.len() {
+        let es = additions.inherited_export_sources[i]
+        combined.inherited_export_sources.push(InheritedExportSource {
+            export_name: es.export_name.clone()
+            target_name: es.target_name.clone()
+            library_index: add_lib_base + es.library_index
+        })
+    }
+    combined.global_root_sig = match additions.global_root_sig {
+        .Some(rs) => .Some(rs.clone())
+        .None => match base.source.global_root_sig {
+            .Some(rs) => .Some(rs.clone())
+            .None => .None
+        }
+    }
+    for i in 0u64..base.source.local_root_sigs.len() {
+        combined.local_root_sigs.push(clone_local_rs_subobject(base.source.local_root_sigs[i]))
+    }
+    for i in 0u64..additions.local_root_sigs.len() {
+        combined.local_root_sigs.push(clone_local_rs_subobject(additions.local_root_sigs[i]))
+    }
+    for i in 0u64..base.source.associations.len() {
+        combined.associations.push(clone_subobject_assoc(base.source.associations[i]))
+    }
+    for i in 0u64..additions.associations.len() {
+        combined.associations.push(clone_subobject_assoc(additions.associations[i]))
     }
     for i in 0u64..base.exports.len() {
         let e = base.exports[i]
@@ -3546,6 +3644,53 @@ pub fn StateObject.program_identifier(so: StateObject, program_name: str) -> [u8
     zero
 }
 
+/// Validate, lower, and compile a DXR 1.0/1.1 `StateObject` on `dev`.
+/// Calls `StateObject.compile_pipeline` (which invokes `attach_compiled_pipeline`)
+/// when the state object's DXIL libraries are supported; unsupported or placeholder
+/// bytecode leaves the returned object cleanly uncompiled with `compile_error()`.
+pub fn create_state_object_live(
+    dev: d3d12_resources.D3d12Device,
+    desc: StateObjectDesc,
+) -> StateObject needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let so = create_state_object(desc)?
+    if so.object_type == STATE_OBJECT_TYPE_RAYTRACING_PIPELINE && so.lowered.is_some() {
+        let _ = so.compile_pipeline(dev)?
+    }
+    so
+}
+
+/// `ID3D12Device7::AddToStateObject` with live Metal 4 relinking when supported.
+pub fn add_to_state_object_live(
+    dev: d3d12_resources.D3d12Device,
+    base: StateObject,
+    additions: StateObjectDesc,
+) -> StateObject needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let so = add_to_state_object(base, additions)?
+    if so.object_type == STATE_OBJECT_TYPE_RAYTRACING_PIPELINE && so.lowered.is_some() {
+        let _ = so.compile_pipeline(dev)?
+    }
+    so
+}
+
+/// Compile and attach the lowered Metal 4 DXR pipeline + VFT/IFT tables for `so`.
+/// Returns `true` when attached, or `false` with `compile_error()` populated.
+pub fn StateObject.compile_pipeline(
+    mut so: StateObject,
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    rt_compile_state_object_impl(mut so, dev)?
+}
+
+pub fn StateObject.compile_error(so: StateObject) -> Option<str> {
+    match so.compile_error {
+        .Some(msg) => .Some(msg.clone())
+        .None => .None
+    }
+}
+
+pub fn StateObject.has_lowered_program(so: StateObject) -> bool { so.lowered.is_some() }
+pub fn StateObject.association_count(so: StateObject) -> u64 { so.source.associations.len() }
+
 pub fn StateObject.attach_compiled_pipeline(
     mut so: StateObject,
     pipe: CompiledRtPipeline,
@@ -3554,6 +3699,10 @@ pub fn StateObject.attach_compiled_pipeline(
         if !old.pso.is_null() { port_metal4.release(old.pso.handle()) }
         if !old.vft.is_null() { port_metal4.release(old.vft.handle()) }
         if !old.ift.is_null() { port_metal4.release(old.ift.handle()) }
+    }
+    if std.mem.replace(mut so.rt_link, .None) is .Some(old_link) {
+        let tmp = move old_link
+        tmp.release_handles_no_dev()
     }
     let retained = CompiledRtPipeline {
         pso: if pipe.pso.is_null() { port_metal4.ComputePipeline.null() } else { pipe.pso.retain() }
@@ -3571,7 +3720,22 @@ pub fn StateObject.attach_compiled_pipeline(
 
 pub fn StateObject.has_compiled_pipeline(so: StateObject) -> bool { so.compiled.is_some() }
 
+pub fn StateObject.destroy_with_device(
+    mut so: StateObject,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if std.mem.replace(mut so.rt_link, .None) is .Some(old_link) {
+        let tmp = move old_link
+        tmp.release_handles(dev)
+    }
+    so.destroy()
+}
+
 pub fn StateObject.destroy(mut so: StateObject) needs { port_metal4.Metal4Ffi } {
+    if std.mem.replace(mut so.rt_link, .None) is .Some(old_link) {
+        let tmp = move old_link
+        tmp.release_handles_no_dev()
+    }
     if so.compiled is .Some(old) {
         if !old.pso.is_null() { port_metal4.release(old.pso.handle()) }
         if !old.vft.is_null() { port_metal4.release(old.vft.handle()) }
@@ -3588,13 +3752,38 @@ pub struct RtPostbuildInfoDesc {
 }
 
 /// Side-table mapping D3D12 256-byte-aligned AS destination GPU VAs to live
-/// Metal 4 `AccelerationStructure` objects (non-`Copy`).
+/// Metal 4 `AccelerationStructure` objects, utility compute kernels, lazy dummy
+/// resident BLAS, compacted-size slots, and same-session serialized snapshots.
 pub struct RtAccelRegistry {
-    priv entries: Map<u64, AccelerationStructure>
+    entries: Map<u64, RtAccelEntry>
+    serialized: Map<u64, RtSerializedEntry>
+    serialized_va_to_token: Map<u64, u64>
+    retired: Vec<AccelerationStructure>
+    null_blas: Option<AccelerationStructure>
+    compacted_buf: port_metal4.Buffer
+    next_slot: u32
+    free_slots: Vec<u32>
+    kernels: RtKernelCache
+    session_id: u64
+    next_serial_token: u64
+    last_destroy_error: Option<str>
 }
 
 pub fn RtAccelRegistry.new() -> RtAccelRegistry {
-    RtAccelRegistry { entries: Map.new() }
+    RtAccelRegistry {
+        entries: Map.new()
+        serialized: Map.new()
+        serialized_va_to_token: Map.new()
+        retired: []
+        null_blas: .None
+        compacted_buf: port_metal4.Buffer.null()
+        next_slot: 0u32
+        free_slots: []
+        kernels: RtKernelCache.empty()
+        session_id: 0u64
+        next_serial_token: 1u64
+        last_destroy_error: .None
+    }
 }
 
 pub fn RtAccelRegistry.len(reg: RtAccelRegistry) -> u64 { reg.entries.len() }
@@ -3602,7 +3791,18 @@ pub fn RtAccelRegistry.contains(reg: RtAccelRegistry, dest_va: u64) -> bool { re
 
 pub fn RtAccelRegistry.get_mtl(reg: RtAccelRegistry, dest_va: u64) -> Option<port_metal4.AccelerationStructure> {
     match reg.entries.get_view(dest_va) {
-        .Some(a) => if a.is_destroyed() { .None } else { .Some(a.mtl()) }
+        .Some(e) => {
+            if e.is_empty_blas {
+                match reg.null_blas {
+                    .Some(nb) => if nb.is_destroyed() { .None } else { .Some(nb.mtl()) }
+                    .None => .None
+                }
+            } else if e.accel.is_destroyed() {
+                .None
+            } else {
+                .Some(e.accel.mtl())
+            }
+        }
         .None => .None
     }
 }
@@ -3610,7 +3810,7 @@ pub fn RtAccelRegistry.get_mtl(reg: RtAccelRegistry, dest_va: u64) -> Option<por
 pub fn RtAccelRegistry.get_gpu_resource_id(
     reg: RtAccelRegistry, dest_va: u64,
 ) -> u64 needs { port_metal4.Metal4Ffi } {
-    match reg.entries.get_view(dest_va) {
+    match reg.get_mtl(dest_va) {
         .Some(a) => a.gpu_resource_id()
         .None => 0u64
     }
@@ -3622,30 +3822,41 @@ pub fn RtAccelRegistry.destroy(
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
     let kv = reg.entries.keys_view()
     let keys: Vec<u64> = Vec.with_capacity(kv.len())
-    for i in 0u64..kv.len() {
-        keys.push(kv[i])
-    }
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
     for i in 0u64..keys.len() {
-        if reg.entries.remove(keys[i]) is .Some(a) {
-            a.destroy(dev)
+        if reg.entries.remove(keys[i]) is .Some(e) {
+            if !e.is_empty_blas { e.accel.destroy(dev) }
         }
     }
-}
-
-priv fn pack_metal_indirect_instance(
-    d: RaytracingInstanceDesc,
-    blas_res_id: u64,
-) -> [u8; 72] {
-    let out: [u8; 72] = [0u8; 72]
-    for i in 0u64..12u64 {
-        std.bytes.store_u32_le_slice(mut out, i * 4u64, std.f32.to_bits(d.transform[i]))
+    let skv = reg.serialized.keys_view()
+    let skeys: Vec<u64> = Vec.with_capacity(skv.len())
+    for i in 0u64..skv.len() { skeys.push(skv[i]) }
+    for i in 0u64..skeys.len() {
+        if reg.serialized.remove(skeys[i]) is .Some(s) {
+            if !s.is_empty_blas { s.accel.destroy(dev) }
+        }
     }
-    std.bytes.store_u32_le_slice(mut out, 48u64, d.flags().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 52u64, d.instance_mask().to_u32())
-    std.bytes.store_u32_le_slice(mut out, 56u64, d.contribution())
-    std.bytes.store_u32_le_slice(mut out, 60u64, d.instance_id())
-    std.bytes.store_u64_le_slice(mut out, 64u64, blas_res_id)
-    out
+    reg.serialized_va_to_token = Map.new()
+    while (try reg.retired.pop()) is .Ok(a) {
+        a.destroy(dev)
+    }
+    if std.mem.replace(mut reg.null_blas, .None) is .Some(nb) {
+        let tmp = move nb
+        tmp.destroy(dev)
+    }
+    if !reg.compacted_buf.is_null() {
+        if !dev.is_destroyed() {
+            match (try dev.remove_resident(reg.compacted_buf.handle())) {
+                .Ok(_) => {}
+                .Err(e) => { reg.last_destroy_error = .Some(e.message()) }
+            }
+        }
+        port_metal4.release(reg.compacted_buf.handle())
+        reg.compacted_buf = port_metal4.Buffer.null()
+    }
+    reg.kernels.destroy()
+    reg.free_slots = []
+    reg.next_slot = 0u32
 }
 
 /// Alias for `get_raytracing_prebuild_info_live` querying real Metal 4 AS sizes.
@@ -3656,8 +3867,11 @@ pub fn get_as_prebuild_info(
     get_raytracing_prebuild_info_live(dev, inputs)?
 }
 
-/// Live DXR `BuildRaytracingAccelerationStructure` routed through `CmdRuntime.build_rt_as`
-/// and tracked in `reg` by `desc.dest_va`.
+/// Live DXR `BuildRaytracingAccelerationStructure` routed through `CmdRuntime.build_rt_as`,
+/// writing the 64-byte `IRRaytracingAccelerationStructureGPUHeader` (+ per-instance
+/// contributions for TLAS) at `desc.dest_va`, converting TLAS instances (`UPLOAD` or
+/// `DEFAULT` heap, contiguous or `ARRAY_OF_POINTERS`) on the GPU with a lazy dummy
+/// resident BLAS for null/inactive instances, and tracking live AS objects in `reg`.
 pub fn build_as(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -3666,171 +3880,11 @@ pub fn build_as(
     desc: RaytracingBuildDesc,
     postbuild: [RtPostbuildInfoDesc],
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
-    desc.validate()?
-    let pre = get_raytracing_prebuild_info_live(dev, desc.inputs)?
-    let usage = rt_build_flags_to_mtl_usage(desc.inputs.flags())?
-    let is_update = (desc.inputs.flags() & RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32
-    let need_scratch = if is_update { pre.update_scratch_data_size_in_bytes } else { pre.scratch_data_size_in_bytes }
-    let scratch_rem = resolve_d3d_va_remaining(dev, desc.scratch_va)
-    if scratch_rem < need_scratch {
-        fail .OutOfBounds {
-            message: "AS scratch buffer remaining ($scratch_rem B) < required ($need_scratch B)"
-        }
-    }
-    let keep: Vec<port_metal4.MtlHandle> = []
-    let scratch_hits = dev.resolve_buffer_va(desc.scratch_va)
-    if !scratch_hits.is_empty() {
-        if (try dev.get_resource(scratch_hits[0].resource)) is .Ok(r) {
-            if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
-        }
-    }
-    let geoms: Vec<port_metal4.AccelGeometryDesc> = []
-    let inst_opt: Option<port_metal4.AccelInstanceDesc> = .None
-    match desc.inputs {
-        .TopLevel { instance_count, instance_descs_va, array_of_pointers, .. } => {
-            if instance_count == 0u32 {
-                inst_opt = .Some(port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, 0u32))
-            } else {
-                if array_of_pointers {
-                    fail .Unsupported { message: "TLAS ARRAY_OF_POINTERS instance layout is not yet supported" }
-                }
-                let ihits = dev.resolve_buffer_va(instance_descs_va)
-                if ihits.is_empty() {
-                    fail .InvalidArg { message: "TLAS instance_descs_va does not resolve to a live buffer" }
-                }
-                let ih = ihits[0]
-                let ioff = instance_descs_va - ih.start
-                let in_bytes = checked_mul_u64(instance_count.to_u64(), RT_INSTANCE_DESC_SIZE, "TLAS input bytes")?
-                let (iwidth, icpu) = try {
-                    let r = dev.get_resource(ih.resource)?
-                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
-                    (r.desc().width, r.is_cpu_accessible())
-                } catch { e => fail err_from_resource(e) }
-                let _ = checked_range_u64(ioff, in_bytes, iwidth, "TLAS instance_descs")?
-                if !icpu {
-                    fail .Unsupported { message: "TLAS build from non-CPU-accessible instance buffer is not yet supported" }
-                }
-                let raw_in = make_zero_vec(in_bytes)
-                try { dev.read_buffer(ih.resource, ioff, mut raw_in)? } catch { e => fail err_from_resource(e) }
-                let out_bytes = checked_mul_u64(instance_count.to_u64(), RT_METAL_INSTANCE_STRIDE, "TLAS Metal instance bytes")?
-                let staged: Vec<u8> = Vec.with_capacity(out_bytes)
-                for idx in 0u64..instance_count.to_u64() {
-                    let d = RaytracingInstanceDesc.unpack(raw_in.view_of(), idx * RT_INSTANCE_DESC_SIZE)?
-                    d.validate()?
-                    let blas_id = if d.acceleration_structure == 0u64 {
-                        0u64
-                    } else {
-                        let gid = reg.get_gpu_resource_id(d.acceleration_structure)
-                        if gid == 0u64 { d.acceleration_structure } else { gid }
-                    }
-                    let packed = pack_metal_indirect_instance(d, blas_id)
-                    for b in 0u64..RT_METAL_INSTANCE_STRIDE {
-                        staged.push(packed[b])
-                    }
-                }
-                let gpu_va = try { rt.stage_upload_bytes(dev, cmd_id, staged.view_of(), 16u64)? } catch {
-                    e => fail err_from_cmd(e)
-                }
-                let idesc = port_metal4.AccelInstanceDesc.indirect(gpu_va, out_bytes, instance_count)
-                idesc.instance_stride = RT_METAL_INSTANCE_STRIDE
-                idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
-                inst_opt = .Some(idesc)
-            }
-        }
-        .BottomLevel { geometries, .. } => {
-            for i in 0u64..geometries.len() {
-                match geometries[i] {
-                    .Triangles { flags, desc: td } => {
-                        let .Some(vfmt) = d3d12_types.vertex_format(td.vertex_format) else {
-                            fail .InvalidArg { message: "unsupported DXR vertex format ${td.vertex_format}" }
-                        }
-                        let prim_count = if td.index_format != 0u32 { td.index_count / 3u32 } else { td.vertex_count / 3u32 }
-                        let itype = if td.index_format == 57u32 { port_metal4.INDEX_TYPE_UINT16 } else { port_metal4.INDEX_TYPE_UINT32 }
-                        let gflags: u32 = 0u32
-                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
-                        if (flags & RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT) == 0u32 {
-                            gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
-                        }
-                        let vlen = resolve_d3d_va_remaining(dev, td.vertex_buffer_start)
-                        let g = port_metal4.AccelGeometryDesc.triangles(
-                            td.vertex_buffer_start, vlen, td.vertex_buffer_stride, prim_count,
-                        )
-                        g.flags = gflags
-                        g.vertex_format = vfmt
-                        g.index_type = itype
-                        g.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
-                        if td.vertex_buffer_start != 0u64 {
-                            let vh = dev.resolve_buffer_va(td.vertex_buffer_start)
-                            if !vh.is_empty() {
-                                if (try dev.get_resource(vh[0].resource)) is .Ok(r) {
-                                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
-                                }
-                            }
-                        }
-                        if td.index_format != 0u32 && td.index_buffer != 0u64 {
-                            g.index_addr = td.index_buffer
-                            g.index_len = resolve_d3d_va_remaining(dev, td.index_buffer)
-                            let ih = dev.resolve_buffer_va(td.index_buffer)
-                            if !ih.is_empty() {
-                                if (try dev.get_resource(ih[0].resource)) is .Ok(r) {
-                                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
-                                }
-                            }
-                        }
-                        if td.transform_3x4 != 0u64 {
-                            g.transform_addr = td.transform_3x4
-                            g.transform_len = resolve_d3d_va_remaining(dev, td.transform_3x4)
-                        }
-                        geoms.push(g)
-                    }
-                    .Aabbs { flags, desc: ad } => {
-                        let alen = resolve_d3d_va_remaining(dev, ad.start)
-                        let g = port_metal4.AccelGeometryDesc.bounding_boxes(ad.start, alen, ad.stride, ad.aabb_count.to_u32())
-                        if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { g.flags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
-                        geoms.push(g)
-                    }
-                }
-            }
-        }
-    }
-
-    let need_size = std.num.max(pre.result_data_max_size_in_bytes, 256u64)
-    let src_mtl = if is_update {
-        let .Some(sm) = reg.get_mtl(desc.source_va) else {
-            fail .InvalidArg { message: "AS update source_va does not refer to a built acceleration structure" }
-        }
-        sm
-    } else {
-        port_metal4.AccelerationStructure.null()
-    }
-    let reuse_ok = match reg.entries.get_view(desc.dest_va) {
-        .Some(a) => !a.is_destroyed() && a.size() >= need_size
-        .None => false
-    }
-    if !reuse_ok {
-        let created = AccelerationStructure.create(dev, need_size, "d3d12-dxr-as")?
-        if reg.entries.remove(desc.dest_va) is .Some(old) {
-            old.destroy(dev)
-        }
-        reg.entries.insert(desc.dest_va, move created)
-        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
-    }
-    let .Some(dst_mtl) = reg.get_mtl(desc.dest_va) else {
-        fail .Failed { message: "failed to retrieve destination acceleration structure" }
-    }
-    try {
-        rt.build_rt_as(
-            dev, cmd_id, dst_mtl, src_mtl, usage, geoms.view_of(), inst_opt,
-            desc.scratch_va, need_scratch, is_update, 0u32, keep.view_of(),
-        )?
-    } catch { e => fail err_from_cmd(e) }
-
-    for i in 0u64..postbuild.len() {
-        emit_as_postbuild_info(mut rt, dev, cmd_id, reg, postbuild[i], [desc.dest_va])?
-    }
+    rt_build_as_impl(mut rt, dev, cmd_id, mut reg, desc, postbuild)?
 }
 
-/// Live DXR `CopyRaytracingAccelerationStructure` (`CLONE` or `COMPACT`).
+/// Live DXR `CopyRaytracingAccelerationStructure` (`CLONE`, `COMPACT`, same-session
+/// `SERIALIZE` / `DESERIALIZE`, and honest `.Unsupported` for `VISUALIZATION_DECODE`).
 pub fn copy_as(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -3840,40 +3894,11 @@ pub fn copy_as(
     source_va: u64,
     mode: u32,
 ) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
-    if dest_va == 0u64 || (dest_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
-        fail .InvalidArg { message: "copy_as dest_va must be non-zero and 256-byte aligned" }
-    }
-    if source_va == 0u64 || (source_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
-        fail .InvalidArg { message: "copy_as source_va must be non-zero and 256-byte aligned" }
-    }
-    if mode != RT_AS_COPY_MODE_CLONE && mode != RT_AS_COPY_MODE_COMPACT {
-        fail .Unsupported { message: "unsupported D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE $mode" }
-    }
-    let (src_mtl, src_size) = match reg.entries.get_view(source_va) {
-        .Some(a) if !a.is_destroyed() => (a.mtl(), a.size())
-        _ => fail .InvalidArg { message: "copy_as source_va does not refer to a built acceleration structure" }
-    }
-    let dst_size = std.num.max(src_size, 256u64)
-    let reuse_ok = match reg.entries.get_view(dest_va) {
-        .Some(a) => !a.is_destroyed() && a.size() >= dst_size
-        .None => false
-    }
-    if !reuse_ok {
-        let created = AccelerationStructure.create(dev, dst_size, "d3d12-dxr-as-copy")?
-        if reg.entries.remove(dest_va) is .Some(old) {
-            old.destroy(dev)
-        }
-        reg.entries.insert(dest_va, move created)
-        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
-    }
-    let .Some(dst_mtl) = reg.get_mtl(dest_va) else {
-        fail .Failed { message: "failed to retrieve destination acceleration structure" }
-    }
-    let compact = mode == RT_AS_COPY_MODE_COMPACT
-    try { rt.copy_rt_as(dev, cmd_id, src_mtl, dst_mtl, compact, [])? } catch { e => fail err_from_cmd(e) }
+    rt_copy_as_impl(mut rt, dev, cmd_id, mut reg, dest_va, source_va, mode)?
 }
 
-/// Live DXR `EmitRaytracingAccelerationStructurePostbuildInfo`.
+/// Live DXR `EmitRaytracingAccelerationStructurePostbuildInfo` (`COMPACTED_SIZE`,
+/// `TOOLS_VISUALIZATION`, `SERIALIZATION`, `CURRENT_SIZE`).
 pub fn emit_as_postbuild_info(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -3882,32 +3907,15 @@ pub fn emit_as_postbuild_info(
     desc: RtPostbuildInfoDesc,
     source_vas: [u64],
 ) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
-    if source_vas.is_empty() { return }
-    if desc.info_type != RT_POSTBUILD_INFO_COMPACTED_SIZE {
-        fail .Unsupported { message: "only D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE is supported (got ${desc.info_type})" }
-    }
-    if desc.dest_va == 0u64 || (desc.dest_va & 7u64) != 0u64 {
-        fail .InvalidArg { message: "postbuild info dest_va must be non-zero and 8-byte aligned" }
-    }
-    let need = checked_mul_u64(source_vas.len(), 8u64, "postbuild info output bytes")?
-    let rem = resolve_d3d_va_remaining(dev, desc.dest_va)
-    if rem < need {
-        fail .OutOfBounds { message: "postbuild info destination remaining ($rem B) < required ($need B)" }
-    }
-    for i in 0u64..source_vas.len() {
-        let .Some(src_mtl) = reg.get_mtl(source_vas[i]) else {
-            fail .InvalidArg { message: "postbuild info source_vas[$i] does not refer to a built acceleration structure" }
-        }
-        let dst_va = desc.dest_va + i * 8u64
-        try { rt.emit_rt_as_postbuild_info(dev, cmd_id, src_mtl, dst_va, 8u64, [])? } catch {
-            e => fail err_from_cmd(e)
-        }
-    }
+    rt_emit_postbuild_info_impl(mut rt, dev, cmd_id, reg, desc, source_vas)?
 }
 
 /// Dispatch rays for a validated `StateObject` onto `cmd_id`.
-/// When `so` has a compiled Metal 4 pipeline attached, executes `CmdRuntime.dispatch_rays_live`;
-/// zero-sized grids return cleanly after validation; otherwise fails honestly with `.Unsupported`.
+/// When `so` has a compiled DXIL pipeline (`create_state_object_live` / `compile_pipeline`),
+/// parses & resolves the SBT tables (CPU-accessible `UPLOAD` or GPU `DEFAULT` heap),
+/// binds local root arguments and VFT/IFT tables, and dispatches via `dispatch_rays_live`.
+/// Zero-sized grids return cleanly after validation; uncompiled state objects fail
+/// honestly with `.Unsupported`.
 pub fn dispatch_rays_state_object(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -3921,9 +3929,23 @@ pub fn dispatch_rays_state_object(
         return
     }
     let .Some(cp) = so.compiled else {
+        if so.compile_error is .Some(msg) {
+            fail .Unsupported {
+                message: "DispatchRays requires a compiled raytracing pipeline ($msg)"
+            }
+        }
+        if so.lowered.is_some() {
+            fail .Unsupported {
+                message: "DispatchRays requires compiling the StateObject via create_state_object_live or StateObject.compile_pipeline"
+            }
+        }
         fail .Unsupported {
             message: "DispatchRays requires a compiled raytracing pipeline attached to the active StateObject"
         }
+    }
+    if so.rt_link is .Some(link) {
+        rt_dispatch_rays_linked(mut rt, dev, cmd_id, so, cp, link, desc, accel)?
+        return
     }
     let dr = port_metal4.DispatchRaysDesc {
         accel

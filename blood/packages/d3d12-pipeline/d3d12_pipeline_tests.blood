@@ -668,7 +668,30 @@ test "root signature slot plan validation and argument packing" {
         parameters: []
         static_samplers: []
     }
-    assert (try SlotPlan.from_desc(local_rs)) is .Err(.NotImplemented { .. })
+    let local_plan = SlotPlan.from_desc(local_rs)?
+    assert local_plan.is_local()
+    assert (local_plan.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0
+    assert (try SlotPlan.from_desc(dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE | dxbc_core.RS_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+        parameters: []
+        static_samplers: []
+    })) is .Err(.RootSignature { .. })
+    assert (try SlotPlan.from_desc(dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE | dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        parameters: []
+        static_samplers: []
+    })) is .Err(.RootSignature { .. })
+    assert (try SlotPlan.from_desc(dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: [dxbc_core.RootParameter {
+            visibility: VISIBILITY_PIXEL
+            kind: .Constants { shader_register: 0, register_space: 0, num_32bit_values: 1 }
+        }]
+        static_samplers: []
+    })) is .Err(.RootSignature { .. })
 }
 
 test "static sampler min max reduction and non normalized validation" {

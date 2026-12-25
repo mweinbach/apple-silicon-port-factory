@@ -437,6 +437,9 @@ struct PfRayContext {
     uint hit_group_index;
     uint trace_depth;
     uint call_depth;
+    constant uint* global_root;
+    constant ulong* global_resources;
+    constant ulong* global_samplers;
 };
 
 struct PfShaderRecord {
@@ -486,6 +489,26 @@ struct PfShaderBindingTable {
     constant ulong* global_resources [[id(19)]];
     constant ulong* global_samplers [[id(20)]];
 };
+
+static_assert(sizeof(PfShaderRecord) == 24
+    && __builtin_offsetof(PfShaderRecord, local_root_data) == 16,
+    "PfShaderRecord ABI");
+static_assert(sizeof(PfHitGroupRecord) == 32
+    && __builtin_offsetof(PfHitGroupRecord, local_root_data) == 16
+    && __builtin_offsetof(PfHitGroupRecord, local_root_bytes) == 24,
+    "PfHitGroupRecord ABI");
+static_assert(sizeof(PfShaderBindingTable) == 152
+    && __builtin_offsetof(PfShaderBindingTable, raygen_records) == 56
+    && __builtin_offsetof(PfShaderBindingTable, miss_records) == 72
+    && __builtin_offsetof(PfShaderBindingTable, hit_group_records) == 88
+    && __builtin_offsetof(PfShaderBindingTable, callable_records) == 104
+    && __builtin_offsetof(PfShaderBindingTable, max_trace_depth) == 116
+    && __builtin_offsetof(PfShaderBindingTable, max_call_depth) == 120
+    && __builtin_offsetof(PfShaderBindingTable, pipeline_flags) == 124
+    && __builtin_offsetof(PfShaderBindingTable, global_root) == 128
+    && __builtin_offsetof(PfShaderBindingTable, global_resources) == 136
+    && __builtin_offsetof(PfShaderBindingTable, global_samplers) == 144,
+    "PfShaderBindingTable ABI");
 
 // Compute the DXR hit-group SBT index:
 //   InstanceContributionToHitGroupIndex
@@ -570,6 +593,9 @@ inline void pf_rt_call_shader(
     child.local_root = rec.local_root_data;
     child.local_root_bytes = rec.local_root_bytes;
     child.sbt = sbt;
+    child.global_root = ctx.global_root;
+    child.global_resources = ctx.global_resources;
+    child.global_samplers = ctx.global_samplers;
     child.trace_depth = ctx.trace_depth;
     child.call_depth = ctx.call_depth + 1u;
     sbt->callable_table[rec.function_index](child);
@@ -615,6 +641,9 @@ inline void pf_rt_trace_ray(
     best.payload = payload;
     best.payload_bytes = payload_bytes;
     best.sbt = sbt;
+    best.global_root = ctx.global_root;
+    best.global_resources = ctx.global_resources;
+    best.global_samplers = ctx.global_samplers;
     best.trace_depth = ctx.trace_depth + 1u;
     best.call_depth = ctx.call_depth;
 
@@ -642,6 +671,9 @@ inline void pf_rt_trace_ray(
         cand.payload = payload;
         cand.payload_bytes = payload_bytes;
         cand.sbt = sbt;
+        cand.global_root = ctx.global_root;
+        cand.global_resources = ctx.global_resources;
+        cand.global_samplers = ctx.global_samplers;
         cand.trace_depth = best.trace_depth;
         cand.call_depth = ctx.call_depth;
         cand.hit_group_index = pf_rt_hit_group_index(
@@ -1172,6 +1204,52 @@ pub fn lower_create_handle_for_lib_indexed(
     validate_msl_expr(resource_expr, "createHandleForLib resource")?
     validate_msl_expr(index_expr, "createHandleForLib index")?
     "(${resource_expr.trim()}[uint(${index_expr.trim()})])"
+}
+
+/// Function-constant index carrying the low 32 bits of the runtime SBT slot VA.
+pub const PF_RT_SBT_SLOT_LO_FC: u32 = 250u32
+/// Function-constant index carrying the high 32 bits of the runtime SBT slot VA.
+pub const PF_RT_SBT_SLOT_HI_FC: u32 = 251u32
+
+/// Emit the compute `DispatchRays` entry kernel matching the runtime D3D12
+/// argument-table ABI (`buffer(0)` = resource heap, `buffer(1)` = sampler heap,
+/// `buffer(2)` = global root argument buffer, `buffer(sbt_buffer_index)` =
+/// optional `PfShaderBindingTable*`, with `function_constant(250/251)` runtime
+/// SBT slot VA checked first when specialized to a non-zero GPU address).
+pub fn emit_dispatch_rays_kernel_runtime(kernel_name: str, sbt_buffer_index: u32) -> str fails { RayError } {
+    validate_msl_ident(kernel_name, "dispatch kernel name")?
+    if sbt_buffer_index < 3u32 {
+        fail .Invalid("runtime DispatchRays SBT buffer index ($sbt_buffer_index) collides with global ABI slots 0..=2")
+    }
+    let out: str = "constant uint pf_rt_sbt_slot_lo [[function_constant($PF_RT_SBT_SLOT_LO_FC)]];\n"
+    out.push("constant uint pf_rt_sbt_slot_hi [[function_constant($PF_RT_SBT_SLOT_HI_FC)]];\n")
+    out.push("kernel void $kernel_name(\n")
+    out.push("    constant ulong* pf_res_heap [[buffer(0)]],\n")
+    out.push("    constant ulong* pf_smp_heap [[buffer(1)]],\n")
+    out.push("    constant uint* pf_global_root [[buffer(2)]],\n")
+    out.push("    constant PfShaderBindingTable* sbt_arg [[buffer($sbt_buffer_index)]],\n")
+    out.push("    metal::uint3 tid [[thread_position_in_grid]],\n")
+    out.push("    metal::uint3 dims [[threads_per_grid]]) {\n")
+    out.push("    constant PfShaderBindingTable* sbt = sbt_arg;\n")
+    out.push("    if (is_function_constant_defined(pf_rt_sbt_slot_lo) && is_function_constant_defined(pf_rt_sbt_slot_hi)) {\n")
+    out.push("        ulong slot_va = ulong(pf_rt_sbt_slot_lo) | (ulong(pf_rt_sbt_slot_hi) << 32ul);\n")
+    out.push("        if (slot_va != 0ul) sbt = reinterpret_cast<constant PfShaderBindingTable*>(slot_va);\n")
+    out.push("    }\n")
+    out.push("    if (sbt == nullptr || sbt->raygen_count == 0u || sbt->raygen_records == nullptr) return;\n")
+    out.push("    PfShaderRecord rec = sbt->raygen_records[0];\n")
+    out.push("    if (rec.function_index == PF_SBT_NULL_INDEX) return;\n")
+    out.push("    PfRayContext ctx = {};\n")
+    out.push("    ctx.dispatch_idx = tid;\n")
+    out.push("    ctx.dispatch_dims = dims;\n")
+    out.push("    ctx.local_root = rec.local_root_data;\n")
+    out.push("    ctx.local_root_bytes = rec.local_root_bytes;\n")
+    out.push("    ctx.sbt = sbt;\n")
+    out.push("    ctx.global_root = sbt->global_root != nullptr ? sbt->global_root : pf_global_root;\n")
+    out.push("    ctx.global_resources = sbt->global_resources != nullptr ? sbt->global_resources : pf_res_heap;\n")
+    out.push("    ctx.global_samplers = sbt->global_samplers != nullptr ? sbt->global_samplers : pf_smp_heap;\n")
+    out.push("    sbt->raygen_table[rec.function_index](ctx);\n")
+    out.push("}")
+    out
 }
 
 /// Emit the compute `DispatchRays` entry kernel invoking raygen record 0 with

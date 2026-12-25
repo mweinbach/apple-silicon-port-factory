@@ -1,0 +1,1164 @@
+/// DXR 1.0/1.1 `StateObject` DXIL library lowering (`dxil_parse -> dxil_bind ->
+/// dxil_emit -> dxil_ray`), Metal 4 static-linked pipeline + VFT/IFT compilation,
+/// and `DispatchRays` Shader Binding Table (SBT) parsing/resolution (both CPU-
+/// accessible `UPLOAD` SBTs and GPU-resident `DEFAULT`-heap SBTs).
+namespace d3d12_extras
+
+/// Byte size of `PfShaderRecord` in `dxil_ray` (`RAY_TRACE_BODY_MSL`).
+const RT_PF_SHADER_RECORD_SIZE: u64 = 24u64
+/// Byte size of `PfHitGroupRecord` in `dxil_ray` (`RAY_TRACE_BODY_MSL`).
+const RT_PF_HIT_GROUP_RECORD_SIZE: u64 = 32u64
+/// Byte size of `PfShaderBindingTable` in `dxil_ray` (`RAY_TRACE_BODY_MSL`).
+const RT_PF_SBT_HEADER_SIZE: u64 = 152u64
+/// Sentinel null function index matching `dxil_ray.PF_SBT_NULL_INDEX`.
+const RT_NULL_FN_INDEX: u32 = dxil_ray.PF_SBT_NULL_INDEX
+
+/// 32-byte shader identifier key (4 little-endian `u64` words, `Copy`).
+@derive(Copy, Eq, Hash, Show)
+struct RtShaderIdKey {
+    w0: u64
+    w1: u64
+    w2: u64
+    w3: u64
+}
+
+fn RtShaderIdKey.from_bytes(b: [u8; 32]) -> RtShaderIdKey {
+    RtShaderIdKey {
+        w0: std.bytes.load_u64_le(b, 0u64)
+        w1: std.bytes.load_u64_le(b, 8u64)
+        w2: std.bytes.load_u64_le(b, 16u64)
+        w3: std.bytes.load_u64_le(b, 24u64)
+    }
+}
+
+fn RtShaderIdKey.from_slice(b: [u8], off: u64) -> RtShaderIdKey {
+    RtShaderIdKey {
+        w0: std.bytes.load_u64_le(b, off)
+        w1: std.bytes.load_u64_le(b, off + 8u64)
+        w2: std.bytes.load_u64_le(b, off + 16u64)
+        w3: std.bytes.load_u64_le(b, off + 24u64)
+    }
+}
+
+fn RtShaderIdKey.is_zero(k: RtShaderIdKey) -> bool {
+    (k.w0 | k.w1 | k.w2 | k.w3) == 0u64
+}
+
+/// Source provenance for a single shader export inside a `StateObject`.
+@derive(Eq, Show)
+struct RtExportSource {
+    export_name: str
+    target_name: str
+    lib_index: u64
+}
+
+/// Retained raw DXIL libraries, associations, and root signatures allowing
+/// `merge_collection_into_desc` and `add_to_state_object` to re-lower cleanly.
+struct RtStateSource {
+    lib_bytecodes: Vec<Vec<u8>>
+    export_sources: Vec<RtExportSource>
+    global_root_sig: Option<dxbc_core.RootSignatureDesc>
+    local_root_sigs: Vec<LocalRootSignatureSubobject>
+    associations: Vec<SubobjectAssociation>
+}
+
+fn RtStateSource.empty() -> RtStateSource {
+    RtStateSource {
+        lib_bytecodes: []
+        export_sources: []
+        global_root_sig: .None
+        local_root_sigs: []
+        associations: []
+    }
+}
+
+fn clone_subobject_assoc(a: SubobjectAssociation) -> SubobjectAssociation {
+    let target = match a.target {
+        .SubobjectIndex(idx) => SubobjectAssociationTarget.SubobjectIndex(idx)
+        .DxilSubobjectName(name) => SubobjectAssociationTarget.DxilSubobjectName(name.clone())
+    }
+    let exps: Vec<str> = Vec.with_capacity(a.exports.len())
+    for i in 0u64..a.exports.len() {
+        exps.push(a.exports[i].clone())
+    }
+    SubobjectAssociation { target, exports: exps }
+}
+
+fn clone_local_rs_subobject(l: LocalRootSignatureSubobject) -> LocalRootSignatureSubobject {
+    LocalRootSignatureSubobject {
+        subobject_index: l.subobject_index
+        name: l.name.clone()
+        root_signature: l.root_signature.clone()
+    }
+}
+
+/// One lowered ray-tracing stage export produced by `dxil_emit.emit_ray_exports`.
+@derive(Eq, Show)
+struct LoweredRtExport {
+    export_name: str
+    msl_name: str
+    ift_name: str
+    stage: shader_types.ShaderStage
+    stage_slot: u32
+    local_root_bytes: u32
+}
+
+/// Pure-Blood lowered MSL 4.0 program attached to a `StateObject` prior to Metal compilation.
+@derive(Eq, Show)
+struct LoweredRtProgram {
+    msl: str
+    dispatch_entry: str
+    exports: Vec<LoweredRtExport>
+    stage_counts: [u32; 6]
+}
+
+/// Resolved shader-ID dispatch target stored in `RtLinkedTables`.
+@derive(Copy, Eq, Hash, Show)
+struct RtResolvedIdEntry {
+    kind: u32
+    fn0: u32
+    fn1: u32
+    fn2: u32
+    req_local_bytes: u32
+}
+
+/// Live Metal 4 VFT/IFT tables, runtime SBT slot buffer, and shader-ID lookup
+/// maps created by `StateObject.compile_pipeline`.
+struct RtLinkedTables {
+    lib: port_metal4.Library
+    rg_vft: port_metal4.VisibleFunctionTable
+    ms_vft: port_metal4.VisibleFunctionTable
+    ch_vft: port_metal4.VisibleFunctionTable
+    ah_vft: port_metal4.VisibleFunctionTable
+    is_vft: port_metal4.VisibleFunctionTable
+    cs_vft: port_metal4.VisibleFunctionTable
+    ift: port_metal4.IntersectionFunctionTable
+    rg_vft_id: u64
+    ms_vft_id: u64
+    ch_vft_id: u64
+    ah_vft_id: u64
+    is_vft_id: u64
+    cs_vft_id: u64
+    ift_id: u64
+    sbt_slot_buf: port_metal4.Buffer
+    sbt_slot_va: u64
+    kernels: RtKernelCache
+    id_to_entry: Map<RtShaderIdKey, RtResolvedIdEntry>
+    id_table_bytes: Vec<u8>
+    id_table_count: u32
+    last_destroy_error: Option<str>
+}
+
+priv fn remove_resident_if_non_null(
+    dev: d3d12_resources.D3d12Device,
+    h: port_metal4.MtlHandle,
+    mut last_err: Option<str>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !h.is_null() {
+        match (try dev.remove_resident(h)) {
+            .Ok(_) => {}
+            .Err(e) => { last_err = .Some(e.message()) }
+        }
+    }
+}
+
+fn RtLinkedTables.empty() -> RtLinkedTables {
+    RtLinkedTables {
+        lib: port_metal4.Library.null()
+        rg_vft: port_metal4.VisibleFunctionTable.null()
+        ms_vft: port_metal4.VisibleFunctionTable.null()
+        ch_vft: port_metal4.VisibleFunctionTable.null()
+        ah_vft: port_metal4.VisibleFunctionTable.null()
+        is_vft: port_metal4.VisibleFunctionTable.null()
+        cs_vft: port_metal4.VisibleFunctionTable.null()
+        ift: port_metal4.IntersectionFunctionTable.null()
+        rg_vft_id: 0u64
+        ms_vft_id: 0u64
+        ch_vft_id: 0u64
+        ah_vft_id: 0u64
+        is_vft_id: 0u64
+        cs_vft_id: 0u64
+        ift_id: 0u64
+        sbt_slot_buf: port_metal4.Buffer.null()
+        sbt_slot_va: 0u64
+        kernels: RtKernelCache.empty()
+        id_to_entry: Map.new()
+        id_table_bytes: []
+        id_table_count: 0u32
+        last_destroy_error: .None
+    }
+}
+
+fn RtLinkedTables.release_handles(
+    mut l: RtLinkedTables,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !dev.is_destroyed() {
+        remove_resident_if_non_null(dev, l.rg_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.ms_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.ch_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.ah_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.is_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.cs_vft.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.ift.handle(), mut l.last_destroy_error)
+        remove_resident_if_non_null(dev, l.sbt_slot_buf.handle(), mut l.last_destroy_error)
+        match (try dev.commit_residency()) {
+            .Ok(_) => {}
+            .Err(e) => { l.last_destroy_error = .Some(e.message()) }
+        }
+    }
+    l.release_handles_no_dev()
+}
+
+fn RtLinkedTables.release_handles_no_dev(
+    mut l: RtLinkedTables,
+) needs { port_metal4.Metal4Ffi } {
+    l.kernels.destroy()
+    if !l.sbt_slot_buf.is_null() { port_metal4.release(l.sbt_slot_buf.handle()) }
+    if !l.ift.is_null() { port_metal4.release(l.ift.handle()) }
+    if !l.cs_vft.is_null() { port_metal4.release(l.cs_vft.handle()) }
+    if !l.is_vft.is_null() { port_metal4.release(l.is_vft.handle()) }
+    if !l.ah_vft.is_null() { port_metal4.release(l.ah_vft.handle()) }
+    if !l.ch_vft.is_null() { port_metal4.release(l.ch_vft.handle()) }
+    if !l.ms_vft.is_null() { port_metal4.release(l.ms_vft.handle()) }
+    if !l.rg_vft.is_null() { port_metal4.release(l.rg_vft.handle()) }
+    if !l.lib.is_null() { port_metal4.release(l.lib.handle()) }
+    l.sbt_slot_buf = port_metal4.Buffer.null()
+    l.ift = port_metal4.IntersectionFunctionTable.null()
+    l.cs_vft = port_metal4.VisibleFunctionTable.null()
+    l.is_vft = port_metal4.VisibleFunctionTable.null()
+    l.ah_vft = port_metal4.VisibleFunctionTable.null()
+    l.ch_vft = port_metal4.VisibleFunctionTable.null()
+    l.ms_vft = port_metal4.VisibleFunctionTable.null()
+    l.rg_vft = port_metal4.VisibleFunctionTable.null()
+    l.lib = port_metal4.Library.null()
+}
+
+priv fn stage_bucket_index(s: shader_types.ShaderStage) -> Option<u64> {
+    match s {
+        .RayGeneration => .Some(0u64)
+        .Miss => .Some(1u64)
+        .ClosestHit => .Some(2u64)
+        .AnyHit => .Some(3u64)
+        .Intersection => .Some(4u64)
+        .Callable => .Some(5u64)
+        _ => .None
+    }
+}
+
+priv fn is_dxbc_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 32u64
+        && bytes[0] == 'D'
+        && bytes[1] == 'X'
+        && bytes[2] == 'B'
+        && bytes[3] == 'C'
+}
+
+priv fn resolve_local_rs_map(
+    src: RtStateSource,
+) -> Result<(Option<u64>, Map<str, u64>, Vec<u32>), str> {
+    let sizes: Vec<u32> = Vec.with_capacity(src.local_root_sigs.len())
+    let by_index: Map<u32, u64> = Map.new()
+    let by_name: Map<str, u64> = Map.new()
+    let referenced: Vec<bool> = Vec.with_capacity(src.local_root_sigs.len())
+    for i in 0u64..src.local_root_sigs.len() {
+        let l = src.local_root_sigs[i]
+        let layout = match (try dxil_bind.validate_local_root_signature(l.root_signature)) {
+            .Ok(lay) => lay
+            .Err(e) => return .Err("local root signature $i: ${e.message()}")
+        }
+        sizes.push(layout.size)
+        referenced.push(false)
+        if l.subobject_index != std.u32.MAX {
+            by_index.insert(l.subobject_index, i)
+        }
+        if !l.name.is_empty() {
+            by_name.insert(l.name.clone(), i)
+        }
+    }
+    let default_idx: Option<u64> = .None
+    let per_export: Map<str, u64> = Map.new()
+    for i in 0u64..src.associations.len() {
+        let a = src.associations[i]
+        let target_idx: Option<u64> = match a.target {
+            .SubobjectIndex(idx) => by_index.lookup(idx)
+            .DxilSubobjectName(name) => by_name.lookup(name)
+        }
+        let .Some(li) = target_idx else { continue }
+        referenced[li] = true
+        if a.exports.is_empty() {
+            if default_idx is .Some(prev) && prev != li {
+                if src.local_root_sigs[prev].root_signature != src.local_root_sigs[li].root_signature {
+                    return .Err("conflicting default local root signature associations")
+                }
+            }
+            default_idx = .Some(li)
+        } else {
+            for j in 0u64..a.exports.len() {
+                let ename = a.exports[j]
+                if per_export.lookup(ename) is .Some(prev) && prev != li {
+                    if src.local_root_sigs[prev].root_signature != src.local_root_sigs[li].root_signature {
+                        return .Err("conflicting local root signature associations for export '$ename'")
+                    }
+                }
+                per_export.insert(ename.clone(), li)
+            }
+        }
+    }
+    if default_idx.is_none() {
+        let unassoc_count: u64 = 0u64
+        let sole_idx: u64 = 0u64
+        for i in 0u64..referenced.len() {
+            if !referenced[i] {
+                unassoc_count += 1u64
+                sole_idx = i
+            }
+        }
+        if unassoc_count == 1u64 {
+            default_idx = .Some(sole_idx)
+        } else if unassoc_count > 1u64 {
+            return .Err("multiple unassociated local root signatures in state object")
+        }
+    }
+    .Ok((default_idx, per_export, sizes))
+}
+
+priv fn find_decoded_export_index(lib: dxil_parse.DecodedLibrary, target: str) -> Option<u64> {
+    for i in 0u64..lib.exports.len() {
+        let f = lib.exports[i].func
+        if f.unmangled_name == target || f.name == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn covering_exports_root_signature(
+    exports: [dxil_parse.LibraryExport],
+) -> Option<dxbc_core.RootSignatureDesc> {
+    let bindings: Vec<dxbc_core.CoveringBinding> = []
+    let seen: Set<(u32, u32, u32)> = Set.new()
+    for i in 0u64..exports.len() {
+        for r in exports[i].ir.resources {
+            if !seen.insert((r.class.to_raw(), r.space, r.register)) {
+                continue
+            }
+            let count: u32 = match r.upper {
+                .None => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                .Some(hi) => {
+                    if hi >= r.register {
+                        match (try port_bytes.checked_add_u32(hi - r.register, 1u32)) {
+                            .Ok(n) => n
+                            .Err(_) => dxbc_core.DESCRIPTOR_RANGE_UNBOUNDED
+                        }
+                    } else {
+                        1u32
+                    }
+                }
+            }
+            bindings.push(dxbc_core.CoveringBinding {
+                range_type: r.class
+                space: r.space
+                base_register: r.register
+                count
+            })
+        }
+    }
+    if bindings.is_empty() {
+        return .None
+    }
+    .Some(dxbc_core.RootSignatureDesc.covering_bindings(bindings))
+}
+
+priv fn rt_filter_referenced_resources(
+    move exp: dxil_parse.LibraryExport,
+) -> dxil_parse.LibraryExport {
+    exp
+}
+
+/// Attempt pure-Blood DXIL lowering for a `RAYTRACING_PIPELINE` state object.
+/// Returns `.Ok(.Some(prog))` on success, `.Ok(.None)` when there are no DXIL
+/// libraries, or `.Err(reason)` when bytecode is malformed/placeholder or uses
+/// an unsupported DXR construct (kept honest in `StateObject.compile_error`).
+fn rt_try_lower_state_object(
+    src: RtStateSource,
+    exports: [ShaderExportEntry],
+    max_payload: u32,
+    max_attr: u32,
+) -> Result<Option<LoweredRtProgram>, str> {
+    if src.lib_bytecodes.is_empty() || src.export_sources.is_empty() {
+        return .Ok(.None)
+    }
+    let decoded: Vec<dxil_parse.DecodedLibrary> = Vec.with_capacity(src.lib_bytecodes.len())
+    let eff_global: Option<dxbc_core.RootSignatureDesc> = match src.global_root_sig {
+        .Some(rs) => {
+            if (rs.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+                return .Err("global root signature cannot carry RS_LOCAL_ROOT_SIGNATURE (0x80)")
+            }
+            .Some(rs.clone())
+        }
+        .None => .None
+    }
+    let saw_embedded = false
+    for i in 0u64..src.lib_bytecodes.len() {
+        let bc = src.lib_bytecodes[i].view_of()
+        if !is_dxbc_magic(bc) {
+            return .Err("DXIL library $i is not a DXBC container (${bc.len()} bytes)")
+        }
+        let dl = match (try dxil_parse.parse_library_container(bc)) {
+            .Ok(d) => move d
+            .Err(e) => return .Err("DXIL library $i parse failed: ${e.message()}")
+        }
+        if dl.profile.major != 6u8 || dl.profile.minor < 3u8 || dl.profile.minor > 8u8 {
+            return .Err("DXIL library $i profile ${dl.profile.profile()} is outside supported lib_6_3..lib_6_8")
+        }
+        if dl.embedded_root is .Some(emb) {
+            if (emb.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0u32 {
+                return .Err("DXIL library $i embedded global root signature carries RS_LOCAL_ROOT_SIGNATURE")
+            }
+            if eff_global is .Some(prev) {
+                if saw_embedded && prev != emb {
+                    return .Err("conflicting embedded global root signatures across DXIL libraries")
+                }
+            } else {
+                eff_global = .Some(emb.clone())
+                saw_embedded = true
+            }
+        }
+        decoded.push(move dl)
+    }
+
+    let (default_lrs, per_export_lrs, lrs_sizes) = match resolve_local_rs_map(src) {
+        .Ok(triple) => triple
+        .Err(msg) => return .Err(msg)
+    }
+
+    // Validate hit-group local root signature consistency and propagate hit-group
+    // associations to constituent shaders if they lack an explicit association.
+    let eff_export_lrs: Map<str, u64> = Map.new()
+    for k in per_export_lrs.keys_view() {
+        if per_export_lrs.lookup(k) is .Some(v) {
+            eff_export_lrs.insert(k.clone(), v)
+        }
+    }
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        if e.kind != RT_SHADER_KIND_HIT_GROUP { continue }
+        let chosen: Option<u64> = .None
+        let names: [str; 4] = [e.name.clone(), e.closest_hit.clone(), e.any_hit.clone(), e.intersection.clone()]
+        for j in 0u64..4u64 {
+            let nm = names[j]
+            if nm.is_empty() { continue }
+            if per_export_lrs.lookup(nm) is .Some(li) {
+                if chosen is .Some(prev) && prev != li {
+                    if src.local_root_sigs[prev].root_signature != src.local_root_sigs[li].root_signature {
+                        return .Err("incompatible local root signature associations for hit group '${e.name}'")
+                    }
+                }
+                chosen = .Some(li)
+            }
+        }
+        if chosen is .Some(li) {
+            for j in 1u64..4u64 {
+                let nm = names[j]
+                if !nm.is_empty() && !eff_export_lrs.contains(nm) {
+                    eff_export_lrs.insert(nm.clone(), li)
+                }
+            }
+        }
+    }
+
+    let sel_exports: Vec<dxil_parse.LibraryExport> = []
+    let sel_names: Vec<str> = []
+    let sel_lrs_idx: Vec<Option<u64>> = []
+    for i in 0u64..src.export_sources.len() {
+        let es = src.export_sources[i]
+        if es.lib_index >= decoded.len() {
+            return .Err("export '${es.export_name}' references missing library index ${es.lib_index}")
+        }
+        let .Some(eidx) = find_decoded_export_index(decoded[es.lib_index], es.target_name) else {
+            return .Err("export '${es.export_name}' (target '${es.target_name}') not found in DXIL library ${es.lib_index}")
+        }
+        let le = decoded[es.lib_index].exports[eidx].clone()
+        le.func.unmangled_name = es.export_name.clone()
+        let lidx: Option<u64> = match eff_export_lrs.lookup(es.export_name) {
+            .Some(v) => .Some(v)
+            .None => match eff_export_lrs.lookup(es.target_name) {
+                .Some(v) => .Some(v)
+                .None => default_lrs
+            }
+        }
+        sel_exports.push(rt_filter_referenced_resources(move le))
+        sel_names.push(es.export_name.clone())
+        sel_lrs_idx.push(lidx)
+    }
+
+    if eff_global.is_none() {
+        eff_global = covering_exports_root_signature(sel_exports.view_of())
+    }
+
+    let plans: Vec<dxil_bind.RayExportPlan> = Vec.with_capacity(sel_exports.len())
+    let has_raygen = false
+    for i in 0u64..sel_exports.len() {
+        let le = sel_exports[i]
+        let lrs_opt: Option<dxbc_core.RootSignatureDesc> = match sel_lrs_idx[i] {
+            .Some(li) => .Some(src.local_root_sigs[li].root_signature.clone())
+            .None => .None
+        }
+        let rp = match (try dxil_bind.plan_library_export(le, eff_global, lrs_opt, max_payload, max_attr)) {
+            .Ok(p) => move p
+            .Err(e) => return .Err("export '${sel_names[i]}' binding failed: ${e.message()}")
+        }
+        if rp.ray_stage == .RayGeneration {
+            has_raygen = true
+        }
+        plans.push(move rp)
+    }
+    if !has_raygen {
+        return .Err("raytracing pipeline state object requires at least one RayGeneration export")
+    }
+
+    let emitted = match (try dxil_emit.emit_ray_exports(sel_exports.view_of(), plans.view_of(), dxil_emit.default_config())) {
+        .Ok(em) => move em
+        .Err(e) => return .Err("DXIL ray emission failed: ${e.message()}")
+    }
+    let stage_counts: [u32; 6] = [0u32; 6]
+    let lowered_exports: Vec<LoweredRtExport> = Vec.with_capacity(sel_names.len())
+    for i in 0u64..sel_names.len() {
+        let st = emitted.export_stages[i]
+        let .Some(bi) = stage_bucket_index(st) else {
+            return .Err("non-ray stage emitted for export '${sel_names[i]}'")
+        }
+        let slot = stage_counts[bi]
+        stage_counts[bi] = slot + 1u32
+        let ift_name: str = if i < emitted.ift_entry_names.len() {
+            emitted.ift_entry_names[i].clone()
+        } else {
+            ""
+        }
+        let lbytes: u32 = match sel_lrs_idx[i] {
+            .Some(li) => lrs_sizes[li]
+            .None => 0u32
+        }
+        lowered_exports.push(LoweredRtExport {
+            export_name: sel_names[i].clone()
+            msl_name: emitted.entry_names[i].clone()
+            ift_name
+            stage: st
+            stage_slot: slot
+            local_root_bytes: lbytes
+        })
+    }
+    .Ok(.Some(LoweredRtProgram {
+        msl: emitted.msl
+        dispatch_entry: emitted.dispatch_entry
+        exports: lowered_exports
+        stage_counts
+    }))
+}
+
+priv fn make_stage_vft(
+    dev: d3d12_resources.D3d12Device,
+    pso: port_metal4.ComputePipeline,
+    count: u32,
+    label: str,
+) -> (port_metal4.VisibleFunctionTable, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if count == 0u32 {
+        return (port_metal4.VisibleFunctionTable.null(), 0u64)
+    }
+    let vft = try { port_metal4.VisibleFunctionTable.new(pso, count, label)? } catch {
+        e => fail err_from_metal(e)
+    }
+    if (try dev.add_resident(vft.handle())) is .Err(e) {
+        port_metal4.release(vft.handle())
+        fail err_from_resource(e)
+    }
+    let gid = vft.gpu_resource_id()
+    (vft, gid)
+}
+
+priv fn populate_vft_entry(
+    pso: port_metal4.ComputePipeline,
+    vft: port_metal4.VisibleFunctionTable,
+    msl_name: str,
+    slot: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let fh = compute_function_handle_by_name(pso, msl_name)?
+    defer fh.destroy()
+    try { vft.set_function(fh.mtl(), slot)? } catch { e => fail err_from_metal(e) }
+}
+
+priv fn find_lowered_export(
+    prog: LoweredRtProgram,
+    name: str,
+) -> Option<(shader_types.ShaderStage, u32, u32)> {
+    for i in 0u64..prog.exports.len() {
+        let e = prog.exports[i]
+        if e.export_name == name {
+            return .Some((e.stage, e.stage_slot, e.local_root_bytes))
+        }
+    }
+    .None
+}
+
+priv fn build_shader_id_lookup(
+    exports: [ShaderExportEntry],
+    prog: LoweredRtProgram,
+) -> Result<(Map<RtShaderIdKey, RtResolvedIdEntry>, Vec<u8>, u32), str> {
+    let map: Map<RtShaderIdKey, RtResolvedIdEntry> = Map.new()
+    let buf = std.bytes.Bytes.with_capacity(exports.len() * RT_SBT_ID_ENTRY_SIZE)
+    let count: u32 = 0u32
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        let key = RtShaderIdKey.from_bytes(e.identifier)
+        if e.kind == RT_SHADER_KIND_RAYGEN
+            || e.kind == RT_SHADER_KIND_MISS
+            || e.kind == RT_SHADER_KIND_CALLABLE
+        {
+            let .Some((_, slot, lbytes)) = find_lowered_export(prog, e.name) else { continue }
+            let entry = RtResolvedIdEntry {
+                kind: e.kind
+                fn0: slot
+                fn1: RT_NULL_FN_INDEX
+                fn2: RT_NULL_FN_INDEX
+                req_local_bytes: lbytes
+            }
+            map.insert(key, entry)
+            buf.push_u64_le(key.w0)
+            buf.push_u64_le(key.w1)
+            buf.push_u64_le(key.w2)
+            buf.push_u64_le(key.w3)
+            buf.push_u32_le(entry.fn0)
+            buf.push_u32_le(entry.fn1)
+            buf.push_u32_le(entry.fn2)
+            buf.push_u32_le((entry.kind & 0xFFu32) | (entry.req_local_bytes << 8))
+            count += 1u32
+        } else if e.kind == RT_SHADER_KIND_HIT_GROUP {
+            let ch_slot = RT_NULL_FN_INDEX
+            let ah_slot = RT_NULL_FN_INDEX
+            let is_slot = RT_NULL_FN_INDEX
+            let req_local: u32 = 0u32
+            if !e.closest_hit.is_empty() {
+                let .Some((st, slot, lb)) = find_lowered_export(prog, e.closest_hit) else {
+                    return .Err("hit group '${e.name}' references missing ClosestHit '${e.closest_hit}'")
+                }
+                if st != .ClosestHit {
+                    return .Err("hit group '${e.name}' ClosestHit '${e.closest_hit}' has wrong stage")
+                }
+                ch_slot = slot
+                req_local = std.num.max(req_local, lb)
+            }
+            if !e.any_hit.is_empty() {
+                let .Some((st, slot, lb)) = find_lowered_export(prog, e.any_hit) else {
+                    return .Err("hit group '${e.name}' references missing AnyHit '${e.any_hit}'")
+                }
+                if st != .AnyHit {
+                    return .Err("hit group '${e.name}' AnyHit '${e.any_hit}' has wrong stage")
+                }
+                ah_slot = slot
+                req_local = std.num.max(req_local, lb)
+            }
+            if !e.intersection.is_empty() {
+                let .Some((st, slot, lb)) = find_lowered_export(prog, e.intersection) else {
+                    return .Err("hit group '${e.name}' references missing Intersection '${e.intersection}'")
+                }
+                if st != .Intersection {
+                    return .Err("hit group '${e.name}' Intersection '${e.intersection}' has wrong stage")
+                }
+                is_slot = slot
+                req_local = std.num.max(req_local, lb)
+            }
+            let entry = RtResolvedIdEntry {
+                kind: RT_SHADER_KIND_HIT_GROUP
+                fn0: ch_slot
+                fn1: ah_slot
+                fn2: is_slot
+                req_local_bytes: req_local
+            }
+            map.insert(key, entry)
+            buf.push_u64_le(key.w0)
+            buf.push_u64_le(key.w1)
+            buf.push_u64_le(key.w2)
+            buf.push_u64_le(key.w3)
+            buf.push_u32_le(entry.fn0)
+            buf.push_u32_le(entry.fn1)
+            buf.push_u32_le(entry.fn2)
+            buf.push_u32_le((entry.kind & 0xFFu32) | (entry.req_local_bytes << 8))
+            count += 1u32
+        }
+    }
+    .Ok((move map, std.bytes.Bytes.into_vec(move buf), count))
+}
+
+/// Compile `so.lowered` into a live Metal 4 static-linked `ComputePipeline` +
+/// per-stage `VisibleFunctionTable`s + `IntersectionFunctionTable` and attach it
+/// via `StateObject.attach_compiled_pipeline`. Returns `true` when compiled, or
+/// `false` with `so.compile_error` populated when unsupported/unlowered.
+fn rt_compile_state_object_impl(
+    mut so: StateObject,
+    dev: d3d12_resources.D3d12Device,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if so.object_type != STATE_OBJECT_TYPE_RAYTRACING_PIPELINE {
+        return false
+    }
+    let .Some(prog_ref) = so.lowered else {
+        return false
+    }
+    let prog = LoweredRtProgram {
+        msl: prog_ref.msl.clone()
+        dispatch_entry: prog_ref.dispatch_entry.clone()
+        exports: prog_ref.exports.clone()
+        stage_counts: prog_ref.stage_counts
+    }
+    let (id_map, id_bytes, id_count) = match build_shader_id_lookup(so.exports.view_of(), prog) {
+        .Ok(triple) => triple
+        .Err(msg) => {
+            so.compile_error = .Some(msg)
+            return false
+        }
+    }
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    if !mtl.supports_raytracing() {
+        so.compile_error = .Some("device does not support Metal ray tracing")
+        return false
+    }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let link = RtLinkedTables.empty()
+    let committed = false
+    defer {
+        if !committed {
+            link.release_handles(dev)
+        }
+    }
+    let lib = match (try comp.library_from_source("d3d12-rt-state", prog.msl, lang, port_metal4.MATH_MODE_SAFE, false)) {
+        .Ok(l) => l
+        .Err(e) => {
+            so.compile_error = .Some("Metal 4 DXR library compile failed: ${err_from_metal(e).message()}")
+            return false
+        }
+    }
+    link.lib = lib
+
+    let sbt_slot_buf = try {
+        port_metal4.Buffer.new(mtl, 256u64, port_metal4.RESOURCE_STORAGE_PRIVATE, "pf-rt-sbt-slot")?
+    } catch { e => fail err_from_metal(e) }
+    link.sbt_slot_buf = sbt_slot_buf
+    link.sbt_slot_va = sbt_slot_buf.gpu_address()
+    try { dev.add_resident(sbt_slot_buf.handle())? } catch { e => fail err_from_resource(e) }
+
+    let fc = FunctionConstants.create()?
+    defer fc.destroy()
+    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_LO_FC, (link.sbt_slot_va & 0xFFFF_FFFFu64).to_u32())?
+    fc.set_u32(dxil_ray.PF_RT_SBT_SLOT_HI_FC, (link.sbt_slot_va >> 32).to_u32())?
+    let kfd = FunctionDescriptor.specialized(lib, prog.dispatch_entry, "pf_dispatch_rays_live", .Some(fc))?
+    defer kfd.destroy()
+
+    let linked_fds: Vec<FunctionDescriptor> = []
+    defer {
+        for i in 0u64..linked_fds.len() {
+            let fd = linked_fds[i]
+            fd.destroy()
+        }
+    }
+    for i in 0u64..prog.exports.len() {
+        let e = prog.exports[i]
+        linked_fds.push(FunctionDescriptor.library(lib, e.msl_name)?)
+        if !e.ift_name.is_empty() {
+            linked_fds.push(FunctionDescriptor.library(lib, e.ift_name)?)
+        }
+    }
+    let link_desc = StaticLinking.create(linked_fds.view_of(), [])?
+    defer link_desc.destroy()
+
+    let pso = match (try create_compute_pipeline_v4(
+        comp, [], port_metal4.PipelineSerializer.null(), kfd, .Some(link_desc),
+        port_metal4.ComputePipelineOpts.defaults(), "pf-rt-pso",
+    )) {
+        .Ok(p) => p
+        .Err(e) => {
+            so.compile_error = .Some("Metal 4 DXR PSO link failed: ${e.message()}")
+            return false
+        }
+    }
+    defer port_metal4.release(pso.handle())
+
+    let (rg_vft, rg_id) = make_stage_vft(dev, pso, prog.stage_counts[0], "pf-rt-vft-rg")?
+    link.rg_vft = rg_vft
+    link.rg_vft_id = rg_id
+    let (ms_vft, ms_id) = make_stage_vft(dev, pso, prog.stage_counts[1], "pf-rt-vft-ms")?
+    link.ms_vft = ms_vft
+    link.ms_vft_id = ms_id
+    let (ch_vft, ch_id) = make_stage_vft(dev, pso, prog.stage_counts[2], "pf-rt-vft-ch")?
+    link.ch_vft = ch_vft
+    link.ch_vft_id = ch_id
+    let (ah_vft, ah_id) = make_stage_vft(dev, pso, prog.stage_counts[3], "pf-rt-vft-ah")?
+    link.ah_vft = ah_vft
+    link.ah_vft_id = ah_id
+    let (is_vft, is_id) = make_stage_vft(dev, pso, prog.stage_counts[4], "pf-rt-vft-is")?
+    link.is_vft = is_vft
+    link.is_vft_id = is_id
+    let (cs_vft, cs_id) = make_stage_vft(dev, pso, prog.stage_counts[5], "pf-rt-vft-cs")?
+    link.cs_vft = cs_vft
+    link.cs_vft_id = cs_id
+    if prog.stage_counts[4] > 0u32 {
+        let t = try { port_metal4.IntersectionFunctionTable.new(pso, prog.stage_counts[4], "pf-rt-ift")? } catch {
+            e => fail err_from_metal(e)
+        }
+        link.ift = t
+        try { dev.add_resident(t.handle())? } catch { e => fail err_from_resource(e) }
+        link.ift_id = t.gpu_resource_id()
+    }
+
+    for i in 0u64..prog.exports.len() {
+        let e = prog.exports[i]
+        match e.stage {
+            .RayGeneration => populate_vft_entry(pso, link.rg_vft, e.msl_name, e.stage_slot)?
+            .Miss => populate_vft_entry(pso, link.ms_vft, e.msl_name, e.stage_slot)?
+            .ClosestHit => populate_vft_entry(pso, link.ch_vft, e.msl_name, e.stage_slot)?
+            .AnyHit => populate_vft_entry(pso, link.ah_vft, e.msl_name, e.stage_slot)?
+            .Intersection => {
+                populate_vft_entry(pso, link.is_vft, e.msl_name, e.stage_slot)?
+                if !e.ift_name.is_empty() && !link.ift.is_null() {
+                    let ifh = compute_function_handle_by_name(pso, e.ift_name)?
+                    defer ifh.destroy()
+                    try { link.ift.set_function(ifh.mtl(), e.stage_slot)? } catch { er => fail err_from_metal(er) }
+                }
+            }
+            .Callable => populate_vft_entry(pso, link.cs_vft, e.msl_name, e.stage_slot)?
+            _ => {}
+        }
+    }
+
+    link.kernels.ensure(mtl)?
+    try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+
+    link.id_to_entry = move id_map
+    link.id_table_bytes = move id_bytes
+    link.id_table_count = id_count
+    so.attach_compiled_pipeline(CompiledRtPipeline {
+        pso
+        vft: link.rg_vft
+        ift: link.ift
+        accel_index: 4u32
+        vft_index: 5u32
+        ift_index: 6u32
+        tg_x: 1u32
+        tg_y: 1u32
+        tg_z: 1u32
+    })
+    committed = true
+    so.rt_link = .Some(std.mem.replace(mut link, RtLinkedTables.empty()))
+    so.compile_error = .None
+    true
+}
+
+@derive(Copy, Eq)
+priv struct PendingGpuSbtResolve {
+    params_va: u64
+    count: u32
+}
+
+priv fn resolve_sbt_range(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    link: RtLinkedTables,
+    label: str,
+    start_va: u64,
+    size_bytes: u64,
+    stride_bytes: u64,
+    expect_kind: u32,
+    is_hit_group: bool,
+    allow_null_id: bool,
+    mut id_table_va: u64,
+    mut pending_gpu: Vec<PendingGpuSbtResolve>,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) -> (u64, u32) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if size_bytes == 0u64 {
+        return (0u64, 0u32)
+    }
+    let rec_stride = if stride_bytes == 0u64 { size_bytes } else { stride_bytes }
+    let count_u64 = if stride_bytes == 0u64 { 1u64 } else { size_bytes / stride_bytes }
+    if count_u64 == 0u64 {
+        return (0u64, 0u32)
+    }
+    if count_u64 > std.u32.MAX.to_u64() {
+        fail .Overflow { message: "$label SBT record count overflows u32" }
+    }
+    if rec_stride > 4096u64 {
+        fail .InvalidArg { message: "$label SBT stride ($rec_stride) exceeds 4096-byte DXR limit" }
+    }
+    let hits = dev.resolve_buffer_va(start_va)
+    if hits.is_empty() {
+        fail .InvalidArg { message: "$label SBT start_address does not resolve to a live buffer" }
+    }
+    let hit = hits[0]
+    let off = start_va - hit.start
+    let (width, is_cpu) = try {
+        let r = dev.get_resource(hit.resource)?
+        if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+        (r.desc().width, r.is_cpu_accessible())
+    } catch { e => fail err_from_resource(e) }
+    let _ = checked_range_u64(off, size_bytes, width, label)?
+
+    let count = count_u64.to_u32()
+    let local_bytes_u32 = if rec_stride > RT_SHADER_IDENTIFIER_SIZE {
+        (rec_stride - RT_SHADER_IDENTIFIER_SIZE).to_u32()
+    } else {
+        0u32
+    }
+    if is_cpu {
+        let raw = make_zero_vec(size_bytes)
+        try { dev.read_buffer(hit.resource, off, mut raw)? } catch { e => fail err_from_resource(e) }
+        let out_stride = if is_hit_group { RT_PF_HIT_GROUP_RECORD_SIZE } else { RT_PF_SHADER_RECORD_SIZE }
+        let out = std.bytes.Bytes.with_capacity(count_u64 * out_stride)
+        for i in 0u64..count_u64 {
+            let rec_off = i * rec_stride
+            let rec_va = start_va + rec_off
+            let local_va = if local_bytes_u32 > 0u32 { rec_va + RT_SHADER_IDENTIFIER_SIZE } else { 0u64 }
+            let key = RtShaderIdKey.from_slice(raw.view_of(), rec_off)
+            if key.is_zero() {
+                if !allow_null_id {
+                    fail .InvalidArg { message: "$label SBT record $i has a null shader identifier" }
+                }
+                if is_hit_group {
+                    out.push_u32_le(RT_NULL_FN_INDEX)
+                    out.push_u32_le(RT_NULL_FN_INDEX)
+                    out.push_u32_le(RT_NULL_FN_INDEX)
+                    out.push_u32_le(0u32)
+                    out.push_u64_le(0u64)
+                    out.push_u32_le(0u32)
+                    out.push_u32_le(0u32)
+                } else {
+                    out.push_u32_le(RT_NULL_FN_INDEX)
+                    out.push_u32_le(0u32)
+                    out.push_u32_le(0u32)
+                    out.push_u32_le(0u32)
+                    out.push_u64_le(0u64)
+                }
+                continue
+            }
+            let .Some(ent) = link.id_to_entry.lookup(key) else {
+                fail .InvalidArg { message: "$label SBT record $i contains an unknown shader identifier" }
+            }
+            if ent.kind != expect_kind {
+                fail .InvalidArg {
+                    message: "$label SBT record $i shader identifier kind (${ent.kind}) does not match expected kind ($expect_kind)"
+                }
+            }
+            if local_bytes_u32 < ent.req_local_bytes {
+                fail .InvalidArg {
+                    message: "$label SBT record $i local root data ($local_bytes_u32 B) < required (${ent.req_local_bytes} B)"
+                }
+            }
+            if is_hit_group {
+                out.push_u32_le(ent.fn0)
+                out.push_u32_le(ent.fn1)
+                out.push_u32_le(ent.fn2)
+                out.push_u32_le(0u32)
+                out.push_u64_le(local_va)
+                out.push_u32_le(local_bytes_u32)
+                out.push_u32_le(0u32)
+            } else {
+                out.push_u32_le(ent.fn0)
+                out.push_u32_le(0u32)
+                out.push_u32_le(local_bytes_u32)
+                out.push_u32_le(0u32)
+                out.push_u64_le(local_va)
+            }
+        }
+        let staged = std.bytes.Bytes.into_vec(move out)
+        let va = try { rt.stage_upload_bytes(dev, cmd_id, staged.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        return (va, count)
+    }
+
+    // Non-CPU-accessible (`DEFAULT`-heap) SBT: resolve 32-byte shader IDs on the GPU.
+    if id_table_va == 0u64 && !link.id_table_bytes.is_empty() {
+        id_table_va = try { rt.stage_upload_bytes(dev, cmd_id, link.id_table_bytes.view_of(), 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+    }
+    let out_stride = if is_hit_group { RT_PF_HIT_GROUP_RECORD_SIZE } else { RT_PF_SHADER_RECORD_SIZE }
+    let out_zeros = make_zero_vec(count_u64 * out_stride)
+    let dst_va = try { rt.stage_upload_bytes(dev, cmd_id, out_zeros.view_of(), 16u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    let pbuf: [u8; 48] = [0u8; 48]
+    std.bytes.store_u64_le_slice(mut pbuf, 0u64, start_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 8u64, dst_va)
+    std.bytes.store_u64_le_slice(mut pbuf, 16u64, id_table_va)
+    std.bytes.store_u32_le_slice(mut pbuf, 24u64, count)
+    std.bytes.store_u32_le_slice(mut pbuf, 28u64, if stride_bytes == 0u64 { 0u32 } else { stride_bytes.to_u32() })
+    std.bytes.store_u32_le_slice(mut pbuf, 32u64, rec_stride.to_u32())
+    std.bytes.store_u32_le_slice(mut pbuf, 36u64, link.id_table_count)
+    std.bytes.store_u32_le_slice(mut pbuf, 40u64, expect_kind)
+    std.bytes.store_u32_le_slice(mut pbuf, 44u64, if is_hit_group { 1u32 } else { 0u32 })
+    let pva = try { rt.stage_upload_bytes(dev, cmd_id, pbuf, 16u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    pending_gpu.push(PendingGpuSbtResolve { params_va: pva, count })
+    (dst_va, count)
+}
+
+priv fn dispatch_rays_tg_size(
+    width: u32,
+    height: u32,
+    depth: u32,
+    exec_width: u64,
+    max_tg: u64,
+) -> (u32, u32, u32) {
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    let d = std.num.max(depth, 1u32)
+    let cap = std.num.min(std.num.max(max_tg, 1u64), std.u32.MAX.to_u64()).to_u32()
+    let simd = std.num.min(std.num.max(exec_width, 1u64).to_u32(), cap)
+    if h == 1u32 && d == 1u32 {
+        return (std.num.min(w, simd), 1u32, 1u32)
+    }
+    if h == 1u32 {
+        let tx = std.num.min(w, simd)
+        let tz = std.num.min(std.num.min(d, std.num.max(cap / tx, 1u32)), 4u32)
+        return (tx, 1u32, tz)
+    }
+    let tx = std.num.min(w, 8u32)
+    let ty = std.num.min(h, std.num.max(cap / tx, 1u32))
+    ty = std.num.min(ty, 8u32)
+    while tx * ty < simd && tx * ty * 2u32 <= cap && (tx < w || ty < h) {
+        if w >= h && tx < w {
+            tx = std.num.min(tx * 2u32, w)
+        } else if ty < h {
+            ty = std.num.min(ty * 2u32, h)
+        } else {
+            break
+        }
+    }
+    (tx, ty, 1u32)
+}
+
+fn rt_dispatch_rays_linked(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    so: StateObject,
+    cp: CompiledRtPipeline,
+    link: RtLinkedTables,
+    desc: DispatchRaysDesc,
+    accel: port_metal4.AccelerationStructure,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let keep: Vec<port_metal4.MtlHandle> = [cp.pso.handle(), link.sbt_slot_buf.handle()]
+    if !link.rg_vft.is_null() { keep.push(link.rg_vft.handle()) }
+    if !link.ms_vft.is_null() { keep.push(link.ms_vft.handle()) }
+    if !link.ch_vft.is_null() { keep.push(link.ch_vft.handle()) }
+    if !link.ah_vft.is_null() { keep.push(link.ah_vft.handle()) }
+    if !link.is_vft.is_null() { keep.push(link.is_vft.handle()) }
+    if !link.cs_vft.is_null() { keep.push(link.cs_vft.handle()) }
+    if !link.ift.is_null() { keep.push(link.ift.handle()) }
+    if !accel.is_null() { keep.push(accel.handle()) }
+    link.kernels.push_keep(mut keep)
+
+    let id_table_va: u64 = 0u64
+    let pending_gpu: Vec<PendingGpuSbtResolve> = []
+    let (rg_va, rg_cnt) = resolve_sbt_range(
+        mut rt, dev, cmd_id, link, "ray_generation",
+        desc.ray_generation.start_address, desc.ray_generation.size_in_bytes, 0u64,
+        RT_SHADER_KIND_RAYGEN, false, false, mut id_table_va, mut pending_gpu, mut keep,
+    )?
+    let (ms_va, ms_cnt) = resolve_sbt_range(
+        mut rt, dev, cmd_id, link, "miss_shader_table",
+        desc.miss_shader_table.start_address, desc.miss_shader_table.size_in_bytes,
+        desc.miss_shader_table.stride_in_bytes,
+        RT_SHADER_KIND_MISS, false, true, mut id_table_va, mut pending_gpu, mut keep,
+    )?
+    let (hg_va, hg_cnt) = resolve_sbt_range(
+        mut rt, dev, cmd_id, link, "hit_group_table",
+        desc.hit_group_table.start_address, desc.hit_group_table.size_in_bytes,
+        desc.hit_group_table.stride_in_bytes,
+        RT_SHADER_KIND_HIT_GROUP, true, true, mut id_table_va, mut pending_gpu, mut keep,
+    )?
+    let (cs_va, cs_cnt) = resolve_sbt_range(
+        mut rt, dev, cmd_id, link, "callable_shader_table",
+        desc.callable_shader_table.start_address, desc.callable_shader_table.size_in_bytes,
+        desc.callable_shader_table.stride_in_bytes,
+        RT_SHADER_KIND_CALLABLE, false, true, mut id_table_va, mut pending_gpu, mut keep,
+    )?
+
+    let sbt_buf: [u8; 152] = [0u8; 152]
+    std.bytes.store_u64_le_slice(mut sbt_buf, 0u64, link.rg_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 8u64, link.ms_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 16u64, link.ch_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 24u64, link.ah_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 32u64, link.is_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 40u64, link.cs_vft_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 48u64, link.ift_id)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 56u64, rg_va)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 64u64, rg_cnt)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 72u64, ms_va)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 80u64, ms_cnt)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 88u64, hg_va)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 96u64, hg_cnt)
+    std.bytes.store_u64_le_slice(mut sbt_buf, 104u64, cs_va)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 112u64, cs_cnt)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 116u64, so.max_trace_recursion_depth)
+    let call_depth = std.num.min(std.num.max(so.max_trace_recursion_depth, 1u32), 4u32)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 120u64, call_depth)
+    std.bytes.store_u32_le_slice(mut sbt_buf, 124u64, so.pipeline_flags)
+    // `global_root` (128), `global_resources` (136), `global_samplers` (144) stay 0:
+    // `pf_dispatch_rays` reads them directly from `buffer(2)`, `buffer(0)`, `buffer(1)`
+    // flushed by `CmdRuntime.dispatch_rays_live`.
+    let staged_sbt_va = try { rt.stage_upload_bytes(dev, cmd_id, sbt_buf, 256u64)? } catch {
+        e => fail err_from_cmd(e)
+    }
+    let copy_pva = rt_stage_copy_params(
+        mut rt, dev, cmd_id, link.sbt_slot_va, staged_sbt_va, (RT_PF_SBT_HEADER_SIZE / 4u64).to_u32(),
+    )?
+
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    for i in 0u64..pending_gpu.len() {
+        dispatch_rt_kernel_on_enc(
+            ce, link.kernels.arg_table, link.kernels.resolve_sbt_pso,
+            pending_gpu[i].params_va, pending_gpu[i].count,
+        )
+    }
+    port_metal4.encoder_barrier_after_queue_stages(
+        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
+    )
+    port_metal4.encoder_barrier_after_encoder_stages(
+        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
+    )
+    rt_encode_copy_dwords_on_enc(ce, link.kernels, copy_pva, (RT_PF_SBT_HEADER_SIZE / 4u64).to_u32())
+    port_metal4.encoder_barrier_after_encoder_stages(
+        ce.handle(), port_metal4.STAGE_DISPATCH, port_metal4.STAGE_DISPATCH, port_metal4.VISIBILITY_DEVICE,
+    )
+    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+
+    let (tg_x, tg_y, tg_z) = dispatch_rays_tg_size(
+        desc.width, desc.height, desc.depth,
+        cp.pso.thread_execution_width(), cp.pso.max_threads_per_threadgroup(),
+    )
+    let dr = port_metal4.DispatchRaysDesc {
+        accel
+        vft: port_metal4.VisibleFunctionTable.null()
+        ift: port_metal4.IntersectionFunctionTable.null()
+        accel_index: if accel.is_null() { std.u32.MAX } else { 4u32 }
+        vft_index: std.u32.MAX
+        ift_index: std.u32.MAX
+        width: desc.width
+        height: desc.height
+        depth: desc.depth
+        tg_x
+        tg_y
+        tg_z
+        _pad: 0u32
+    }
+    try {
+        rt.dispatch_rays_live(dev, cmd_id, cp.pso, port_metal4.ArgumentTable.null(), dr, keep.view_of())?
+    } catch { e => fail err_from_cmd(e) }
+}

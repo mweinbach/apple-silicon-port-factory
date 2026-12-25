@@ -977,6 +977,57 @@ test "typed buffer descriptors, UavOrdering, barriers, precision, and DispatchUs
     assert !check_u64_profile_ok()
 }
 
+test "validate_local_root_signature accepts 0x80 and rejects invalid combinations" {
+    let ok = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: [
+            dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .Constants { shader_register: 0u32, register_space: 1u32, num_32bit_values: 2u32 }
+            },
+            dxbc_core.RootParameter {
+                visibility: 0u32
+                kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 1u32, flags: 0u32 })
+            },
+        ]
+        static_samplers: []
+    }
+    let layout = validate_local_root_signature(ok)?
+    assert layout.flags == dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+    assert layout.size == 16u32
+
+    let missing = dxbc_core.RootSignatureDesc { version: .V1_1, flags: 0u32, parameters: [], static_samplers: [] }
+    assert (try validate_local_root_signature(missing)) is .Err(.Invalid(_))
+
+    let combined = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE | dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        parameters: []
+        static_samplers: []
+    }
+    assert (try validate_local_root_signature(combined)) is .Err(.Invalid(_))
+
+    let bad_vis = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: [dxbc_core.RootParameter {
+            visibility: 5u32
+            kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 1u32 }
+        }]
+        static_samplers: []
+    }
+    assert (try validate_local_root_signature(bad_vis)) is .Err(.Invalid(_))
+
+    let with_ss = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: []
+        static_samplers: [dxbc_core.StaticSampler.default()]
+    }
+    assert (try validate_local_root_signature(with_ss)) is .Err(.Unsupported(_))
+}
+
 priv fn check_u64_profile_ok() -> bool {
     let sh = make_cs(6u8, [1u32, 1u32, 1u32])
     let a = push_val(mut sh, dxil_parse.ULONG, .Bits(1u64))

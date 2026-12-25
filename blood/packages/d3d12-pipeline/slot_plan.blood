@@ -238,10 +238,14 @@ priv fn root_desc_range_type(k: dxbc_core.RootDescriptorKind) -> dxbc_core.Descr
 }
 
 /// Validate `desc` against D3D12 root-signature rules (DWORD budget, visibility,
-/// range-type homogeneity, unbounded-append legality, overflow, and register overlap).
+/// range-type homogeneity, unbounded-append legality, overflow, local root
+/// signature constraints, and register overlap).
 pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, u32) fails { PipelineError } {
-    if (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0 {
-        fail .NotImplemented { message: "local root signatures (DXR) are not implemented" }
+    let is_local = (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0
+    if is_local && desc.flags != dxbc_core.RS_LOCAL_ROOT_SIGNATURE {
+        fail .RootSignature {
+            message: "RS_LOCAL_ROOT_SIGNATURE (0x80) cannot be combined with other root signature flags (got ${desc.flags})"
+        }
     }
     if desc.parameters.len() > MAX_ROOT_SIGNATURE_DWORDS.to_u64() {
         fail .RootSignature {
@@ -255,6 +259,11 @@ pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, 
         let p = desc.parameters[i]
         if !visibility_valid(p.visibility) {
             fail .RootSignature { message: "parameter $i has invalid visibility ${p.visibility}" }
+        }
+        if is_local && p.visibility != VISIBILITY_ALL {
+            fail .RootSignature {
+                message: "local root signature parameter $i must use VISIBILITY_ALL (got ${p.visibility})"
+            }
         }
         match p.kind {
             .Constants { shader_register, register_space, num_32bit_values } => {
@@ -382,6 +391,11 @@ pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, 
         if !visibility_valid(s.visibility) {
             fail .RootSignature { message: "static sampler $i has invalid visibility ${s.visibility}" }
         }
+        if is_local && s.visibility != VISIBILITY_ALL {
+            fail .RootSignature {
+                message: "local root signature static sampler $i must use VISIBILITY_ALL (got ${s.visibility})"
+            }
+        }
         push_checked_interval(
             mut intervals,
             RegInterval {
@@ -397,6 +411,11 @@ pub fn validate_root_signature_desc(desc: dxbc_core.RootSignatureDesc) -> (u32, 
     (cost, const_bytes)
 }
 
+/// Return `true` iff `plan` carries `RS_LOCAL_ROOT_SIGNATURE` (`0x80`).
+pub fn SlotPlan.is_local(plan: SlotPlan) -> bool {
+    (plan.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0
+}
+
 /// Build a `SlotPlan` from a validated `dxbc_core.RootSignatureDesc` and its
 /// `dxbc_core.RootSignatureLayout`.
 pub fn SlotPlan.from_layout(
@@ -407,6 +426,11 @@ pub fn SlotPlan.from_layout(
         fail .RootSignature { message: "root signature layout parameter count mismatch" }
     }
     let (cost, const_bytes) = validate_root_signature_desc(desc)?
+    if (desc.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) != 0 && layout.size > 4064u32 {
+        fail .RootSignature {
+            message: "local root signature layout size ${layout.size} exceeds 4064-byte SBT record payload limit"
+        }
+    }
     let params: Vec<SlotParamEntry> = Vec.with_capacity(layout.parameters.len())
     let table_ranges: Vec<SlotRangeBinding> = []
     let ops: Vec<SlotOp> = []

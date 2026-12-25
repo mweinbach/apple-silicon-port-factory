@@ -1,0 +1,1329 @@
+/// Live DXR acceleration-structure GPU compute kernels, 64-byte
+/// `IRRaytracingAccelerationStructureGPUHeader` emission, GPU TLAS instance
+/// conversion (`UPLOAD` & `DEFAULT` heaps + `ARRAY_OF_POINTERS` + lazy dummy
+/// resident BLAS), copy modes (`CLONE`, `COMPACT`, same-session `SERIALIZE` /
+/// `DESERIALIZE`, honest unsupported `VISUALIZATION_DECODE`), and postbuild
+/// info (`COMPACTED_SIZE`, `TOOLS_VISUALIZATION`, `SERIALIZATION`, `CURRENT_SIZE`).
+namespace d3d12_extras
+
+/// 64-byte magic prefix for same-session serialized AS headers (`"ASPFDXR1"`).
+const RT_SERIALIZED_MAGIC_LO: u64 = 0x3152_5844_4650_5341u64
+/// Number of 8-byte Metal compacted-size slots in `RtAccelRegistry`'s shared buffer.
+const RT_COMPACTED_SLOT_COUNT: u32 = 8192u32
+/// 64-byte header prefix for serialized AS blobs (`D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER` + session token).
+const RT_SERIALIZED_HEADER_SIZE: u64 = 64u64
+/// Byte size of one `PfSbtIdEntry` passed to `pf_rt_resolve_sbt`.
+const RT_SBT_ID_ENTRY_SIZE: u64 = 48u64
+
+const RT_AS_KERNELS_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct PfAsHeader {
+    ulong asid;
+    ulong contributions;
+    ulong pad[6];
+};
+struct PfD3dInstance {
+    float m[12];
+    uint id_mask;
+    uint contribution_flags;
+    ulong blas;
+};
+struct PfMtlInstance {
+    float m[12];
+    uint options;
+    uint mask;
+    uint ift;
+    uint user_id;
+    ulong asid;
+};
+struct PfConvertParams {
+    ulong src;
+    ulong dst;
+    ulong header;
+    ulong tlas_asid;
+    ulong null_asid;
+    uint count;
+    uint pointers;
+    uint write_header;
+    uint pad;
+};
+struct PfWriteParams {
+    ulong dst;
+    uint count;
+    uint pad;
+    ulong values[8];
+};
+struct PfCopyParams {
+    ulong dst;
+    ulong src;
+    uint words;
+    uint pad;
+};
+struct PfSbtIdEntry {
+    ulong id0;
+    ulong id1;
+    ulong id2;
+    ulong id3;
+    uint fn0;
+    uint fn1;
+    uint fn2;
+    uint kind_req;
+};
+struct PfResolveSbtParams {
+    ulong src_va;
+    ulong dst_va;
+    ulong id_table_va;
+    uint count;
+    uint stride;
+    uint record_size;
+    uint num_ids;
+    uint expect_kind;
+    uint is_hit_group;
+};
+struct PfOutShaderRecord {
+    uint function_index;
+    uint flags;
+    uint local_root_bytes;
+    uint reserved;
+    ulong local_root_data;
+};
+struct PfOutHitGroupRecord {
+    uint closest_hit_index;
+    uint any_hit_index;
+    uint intersection_index;
+    uint flags;
+    ulong local_root_data;
+    uint local_root_bytes;
+    uint reserved;
+};
+
+static_assert(sizeof(PfAsHeader) == 64, "PfAsHeader ABI");
+static_assert(sizeof(PfD3dInstance) == 64, "PfD3dInstance ABI");
+static_assert(sizeof(PfMtlInstance) == 72, "PfMtlInstance ABI");
+static_assert(sizeof(PfConvertParams) == 56, "PfConvertParams ABI");
+static_assert(sizeof(PfWriteParams) == 80, "PfWriteParams ABI");
+static_assert(sizeof(PfCopyParams) == 24, "PfCopyParams ABI");
+static_assert(sizeof(PfSbtIdEntry) == 48, "PfSbtIdEntry ABI");
+static_assert(sizeof(PfResolveSbtParams) == 48, "PfResolveSbtParams ABI");
+static_assert(sizeof(PfOutShaderRecord) == 24, "PfOutShaderRecord ABI");
+static_assert(sizeof(PfOutHitGroupRecord) == 32, "PfOutHitGroupRecord ABI");
+
+constant uint PF_NULL_FN = 0xFFFFFFFFu;
+
+kernel void pf_rt_instances(
+    constant PfConvertParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i == 0u && p.write_header != 0u && p.header != 0ul) {
+        device PfAsHeader* h = reinterpret_cast<device PfAsHeader*>(p.header);
+        h->asid = p.tlas_asid;
+        h->contributions = p.header + 64ul;
+        for (uint k = 0u; k < 6u; ++k) h->pad[k] = 0ul;
+    }
+    if (i >= p.count) return;
+    device PfMtlInstance& d = reinterpret_cast<device PfMtlInstance*>(p.dst)[i];
+    ulong sa = p.pointers != 0u
+        ? reinterpret_cast<const device ulong*>(p.src)[i]
+        : p.src + ulong(i) * 64ul;
+    ulong blas = 0ul;
+    uint id_mask = 0u;
+    uint contribution_flags = 0u;
+    if (sa != 0ul) {
+        const device PfD3dInstance& s = *reinterpret_cast<const device PfD3dInstance*>(sa);
+        for (uint k = 0u; k < 12u; ++k) d.m[k] = s.m[k];
+        blas = s.blas;
+        id_mask = s.id_mask;
+        contribution_flags = s.contribution_flags;
+    } else {
+        for (uint k = 0u; k < 12u; ++k) d.m[k] = 0.0f;
+    }
+    ulong asid = blas != 0ul ? reinterpret_cast<const device PfAsHeader*>(blas)->asid : 0ul;
+    bool active = asid != 0ul;
+    d.options = (contribution_flags >> 24) & 0xFu;
+    d.mask = active ? (id_mask >> 24) : 0u;
+    d.ift = 0u;
+    d.user_id = id_mask & 0xFFFFFFu;
+    d.asid = active ? asid : p.null_asid;
+    if (p.write_header != 0u && p.header != 0ul) {
+        device uint* contributions = reinterpret_cast<device uint*>(p.header + 64ul);
+        contributions[i] = active ? (contribution_flags & 0xFFFFFFu) : 0u;
+    }
+}
+
+kernel void pf_rt_write(
+    constant PfWriteParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i < p.count) {
+        reinterpret_cast<device ulong*>(p.dst)[i] = p.values[i];
+    }
+}
+
+kernel void pf_rt_copy(
+    constant PfCopyParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i < p.words) {
+        reinterpret_cast<device uint*>(p.dst)[i] = reinterpret_cast<const device uint*>(p.src)[i];
+    }
+}
+
+kernel void pf_rt_resolve_sbt(
+    constant PfResolveSbtParams& p [[buffer(0)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= p.count) return;
+    ulong rec_va = p.src_va + ulong(i) * ulong(p.stride);
+    const device ulong* idp = reinterpret_cast<const device ulong*>(rec_va);
+    ulong w0 = idp[0];
+    ulong w1 = idp[1];
+    ulong w2 = idp[2];
+    ulong w3 = idp[3];
+    uint fn0 = PF_NULL_FN;
+    uint fn1 = PF_NULL_FN;
+    uint fn2 = PF_NULL_FN;
+    uint local_bytes = p.record_size > 32u ? (p.record_size - 32u) : 0u;
+    if ((w0 | w1 | w2 | w3) != 0ul && p.id_table_va != 0ul) {
+        const device PfSbtIdEntry* tbl = reinterpret_cast<const device PfSbtIdEntry*>(p.id_table_va);
+        for (uint k = 0u; k < p.num_ids; ++k) {
+            uint kind = tbl[k].kind_req & 0xFFu;
+            uint req = tbl[k].kind_req >> 8;
+            if (kind == p.expect_kind && local_bytes >= req
+                && tbl[k].id0 == w0 && tbl[k].id1 == w1
+                && tbl[k].id2 == w2 && tbl[k].id3 == w3) {
+                fn0 = tbl[k].fn0;
+                fn1 = tbl[k].fn1;
+                fn2 = tbl[k].fn2;
+                break;
+            }
+        }
+    }
+    ulong local_va = local_bytes > 0u ? (rec_va + 32ul) : 0ul;
+    if (p.is_hit_group != 0u) {
+        device PfOutHitGroupRecord& out = reinterpret_cast<device PfOutHitGroupRecord*>(p.dst_va)[i];
+        out.closest_hit_index = fn0;
+        out.any_hit_index = fn1;
+        out.intersection_index = fn2;
+        out.flags = 0u;
+        out.local_root_data = local_va;
+        out.local_root_bytes = local_bytes;
+        out.reserved = 0u;
+    } else {
+        device PfOutShaderRecord& out = reinterpret_cast<device PfOutShaderRecord*>(p.dst_va)[i];
+        out.function_index = fn0;
+        out.flags = 0u;
+        out.local_root_bytes = local_bytes;
+        out.reserved = 0u;
+        out.local_root_data = local_va;
+    }
+}
+"#
+
+/// Lazily compiled Metal 4 utility compute kernels for DXR AS & SBT operations.
+@derive(Copy, Eq)
+struct RtKernelCache {
+    lib: port_metal4.Library
+    instances_pso: port_metal4.ComputePipeline
+    write_pso: port_metal4.ComputePipeline
+    copy_pso: port_metal4.ComputePipeline
+    resolve_sbt_pso: port_metal4.ComputePipeline
+    arg_table: port_metal4.ArgumentTable
+}
+
+fn RtKernelCache.empty() -> RtKernelCache {
+    RtKernelCache {
+        lib: port_metal4.Library.null()
+        instances_pso: port_metal4.ComputePipeline.null()
+        write_pso: port_metal4.ComputePipeline.null()
+        copy_pso: port_metal4.ComputePipeline.null()
+        resolve_sbt_pso: port_metal4.ComputePipeline.null()
+        arg_table: port_metal4.ArgumentTable.null()
+    }
+}
+
+fn RtKernelCache.is_ready(k: RtKernelCache) -> bool {
+    !k.write_pso.is_null() && !k.arg_table.is_null()
+}
+
+fn RtKernelCache.ensure(
+    mut k: RtKernelCache,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if k.is_ready() { return }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(comp.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        port_metal4.Library.from_source(mtl, RT_AS_KERNELS_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    let inst_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_instances", opts, "pf-rt-instances",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(inst_pso.handle())
+    let wr_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_write", opts, "pf-rt-write",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(wr_pso.handle())
+    let cp_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_copy", opts, "pf-rt-copy",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(cp_pso.handle())
+    let rs_pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            comp, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "pf_rt_resolve_sbt", opts, "pf-rt-resolve-sbt",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(rs_pso.handle())
+    let tbl = try { port_metal4.ArgumentTable.new(mtl, 1u32, 0u32, 0u32, true)? } catch {
+        e => fail err_from_metal(e)
+    }
+    k.lib = lib
+    k.instances_pso = inst_pso
+    k.write_pso = wr_pso
+    k.copy_pso = cp_pso
+    k.resolve_sbt_pso = rs_pso
+    k.arg_table = tbl
+}
+
+fn RtKernelCache.destroy(mut k: RtKernelCache) needs { port_metal4.Metal4Ffi } {
+    if !k.arg_table.is_null() { port_metal4.release(k.arg_table.handle()) }
+    if !k.resolve_sbt_pso.is_null() { port_metal4.release(k.resolve_sbt_pso.handle()) }
+    if !k.copy_pso.is_null() { port_metal4.release(k.copy_pso.handle()) }
+    if !k.write_pso.is_null() { port_metal4.release(k.write_pso.handle()) }
+    if !k.instances_pso.is_null() { port_metal4.release(k.instances_pso.handle()) }
+    if !k.lib.is_null() { port_metal4.release(k.lib.handle()) }
+    k = RtKernelCache.empty()
+}
+
+fn RtKernelCache.push_keep(k: RtKernelCache, mut keep: Vec<port_metal4.MtlHandle>) {
+    if !k.arg_table.is_null() { keep.push(k.arg_table.handle()) }
+    if !k.instances_pso.is_null() { keep.push(k.instances_pso.handle()) }
+    if !k.write_pso.is_null() { keep.push(k.write_pso.handle()) }
+    if !k.copy_pso.is_null() { keep.push(k.copy_pso.handle()) }
+    if !k.resolve_sbt_pso.is_null() { keep.push(k.resolve_sbt_pso.handle()) }
+}
+
+priv fn dispatch_rt_kernel_on_enc(
+    ce: port_metal4.ComputeEncoder,
+    tbl: port_metal4.ArgumentTable,
+    pso: port_metal4.ComputePipeline,
+    params_va: u64,
+    threads: u32,
+) needs { port_metal4.Metal4Ffi } {
+    let n = std.num.max(threads, 1u32)
+    let tg = std.num.min(n, 64u32)
+    tbl.set_address(params_va, 0u32)
+    ce.set_pso(pso)
+    ce.set_arg_table(tbl)
+    ce.dispatch_threads(n, 1u32, 1u32, tg, 1u32, 1u32)
+}
+
+fn rt_encode_write_qwords(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    k: RtKernelCache,
+    dst_va: u64,
+    values: [u64],
+    extra_keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if values.is_empty() { return }
+    if !k.is_ready() {
+        fail .InvalidCall { message: "RT utility kernels are not initialized" }
+    }
+    if (dst_va & 7u64) != 0u64 {
+        fail .InvalidArg { message: "rt write destination VA must be 8-byte aligned" }
+    }
+    let off: u64 = 0u64
+    let param_vas: Vec<u64> = []
+    let counts: Vec<u32> = []
+    while off < values.len() {
+        let cnt = std.num.min(values.len() - off, 8u64)
+        let buf: [u8; 80] = [0u8; 80]
+        std.bytes.store_u64_le_slice(mut buf, 0u64, dst_va + off * 8u64)
+        std.bytes.store_u32_le_slice(mut buf, 8u64, cnt.to_u32())
+        for j in 0u64..cnt {
+            std.bytes.store_u64_le_slice(mut buf, 16u64 + j * 8u64, values[off + j])
+        }
+        let pva = try { rt.stage_upload_bytes(dev, cmd_id, buf, 16u64)? } catch {
+            e => fail err_from_cmd(e)
+        }
+        param_vas.push(pva)
+        counts.push(cnt.to_u32())
+        off += cnt
+    }
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    for i in 0u64..param_vas.len() {
+        dispatch_rt_kernel_on_enc(ce, k.arg_table, k.write_pso, param_vas[i], counts[i])
+    }
+    let keep: Vec<port_metal4.MtlHandle> = [k.write_pso.handle(), k.arg_table.handle()]
+    for i in 0u64..extra_keep.len() {
+        keep.push(extra_keep[i])
+    }
+    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+}
+
+fn rt_encode_copy_dwords_on_enc(
+    ce: port_metal4.ComputeEncoder,
+    k: RtKernelCache,
+    params_va: u64,
+    words: u32,
+) needs { port_metal4.Metal4Ffi } {
+    if words == 0u32 { return }
+    dispatch_rt_kernel_on_enc(ce, k.arg_table, k.copy_pso, params_va, words)
+}
+
+fn rt_stage_copy_params(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    dst_va: u64,
+    src_va: u64,
+    words: u32,
+) -> u64 needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let buf: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, dst_va)
+    std.bytes.store_u64_le_slice(mut buf, 8u64, src_va)
+    std.bytes.store_u32_le_slice(mut buf, 16u64, words)
+    try { rt.stage_upload_bytes(dev, cmd_id, buf, 16u64)? } catch { e => fail err_from_cmd(e) }
+}
+
+fn rt_encode_copy_dwords(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    k: RtKernelCache,
+    dst_va: u64,
+    src_va: u64,
+    words: u32,
+    extra_keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if words == 0u32 { return }
+    if !k.is_ready() {
+        fail .InvalidCall { message: "RT utility kernels are not initialized" }
+    }
+    let pva = rt_stage_copy_params(mut rt, dev, cmd_id, dst_va, src_va, words)?
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    rt_encode_copy_dwords_on_enc(ce, k, pva, words)
+    let keep: Vec<port_metal4.MtlHandle> = [k.copy_pso.handle(), k.arg_table.handle()]
+    for i in 0u64..extra_keep.len() {
+        keep.push(extra_keep[i])
+    }
+    try { rt.finish_ext_compute_encoder(cmd_id, keep.view_of())? } catch { e => fail err_from_cmd(e) }
+}
+
+/// 8 qwords forming `IRRaytracingAccelerationStructureGPUHeader` (64 bytes):
+/// `{ resource_id, header_va + 64, 0, 0, 0, 0, 0, 0 }`.
+pub fn rt_header_qwords(resource_id: u64, header_va: u64) -> [u64; 8] {
+    [resource_id, header_va + RT_HEADER_SIZE, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+/// Byte size reported for `SERIALIZATION` postbuild info (64-byte header prefix
+/// plus `4 * instance_count` contribution dwords, aligned up to 256 bytes).
+pub fn rt_serialized_as_size(instance_count: u32) -> u64 fails { ExtrasError } {
+    let contrib = checked_mul_u64(instance_count.to_u64(), 4u64, "RT serialized contribution bytes")?
+    let raw = checked_add_u64(RT_SERIALIZED_HEADER_SIZE, contrib, "RT serialized AS bytes")?
+    align_up_u64(raw, RT_AS_BYTE_ALIGNMENT, "RT serialized AS alignment")?
+}
+
+/// One live acceleration structure entry tracked by `RtAccelRegistry`.
+struct RtAccelEntry {
+    accel: AccelerationStructure
+    is_top: bool
+    instance_count: u32
+    reported_size: u64
+    metal_size: u64
+    compacted_slot: Option<u32>
+    is_empty_blas: bool
+}
+
+/// Same-session serialized snapshot retained by `RtAccelRegistry`.
+struct RtSerializedEntry {
+    accel: AccelerationStructure
+    is_top: bool
+    instance_count: u32
+    reported_size: u64
+    metal_size: u64
+    is_empty_blas: bool
+}
+
+priv fn build_null_blas_sync(
+    dev: d3d12_resources.D3d12Device,
+) -> AccelerationStructure needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    if !mtl.supports_raytracing() {
+        fail .Unsupported { message: "device does not support ray tracing" }
+    }
+    let zeros: [u8; 64] = [0u8; 64]
+    let vb = try {
+        port_metal4.Buffer.new_with_bytes(mtl, zeros, port_metal4.RESOURCE_STORAGE_SHARED, "pf-rt-null-blas-vb")?
+    } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(vb.handle())
+    let g_arr: [port_metal4.AccelGeometryDesc; 1] = [
+        port_metal4.AccelGeometryDesc.triangles(vb.gpu_address(), 36u64, 12u64, 1u32),
+    ]
+    let sizes = try { mtl.acceleration_structure_sizes(port_metal4.AS_USAGE_NONE, g_arr, .None)? } catch {
+        e => fail err_from_metal(e)
+    }
+    let as_sz = std.num.max(sizes.acceleration_structure_size, 256u64)
+    let scr_sz = std.num.max(sizes.build_scratch_size, 256u64)
+    let accel = AccelerationStructure.create(dev, as_sz, "pf-rt-null-blas")?
+    errdefer accel.destroy(dev)
+    let scratch = try {
+        port_metal4.Buffer.new(mtl, scr_sz, port_metal4.RESOURCE_STORAGE_PRIVATE, "pf-rt-null-blas-scratch")?
+    } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(scratch.handle())
+
+    let rset = try { port_metal4.ResidencySet.new(mtl, 4u32, "pf-rt-null-blas-rs")? } catch {
+        e => fail err_from_metal(e)
+    }
+    defer port_metal4.release(rset.handle())
+    rset.add(vb.handle())
+    rset.add(scratch.handle())
+    rset.add(accel.handle())
+    rset.commit()
+
+    let q = try { port_metal4.CommandQueue.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(q.handle())
+    let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal(e) }
+    defer port_metal4.release(cb.handle())
+    cb.begin(alloc)
+    cb.use_residency(rset)
+    let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+    let bres = try build_acceleration_structure(
+        ce, accel, port_metal4.AS_USAGE_NONE, g_arr, .None, scratch.gpu_address(), scr_sz,
+    )
+    ce.end()
+    port_metal4.release(ce.handle())
+    cb.end()
+    bres?
+    try { q.commit_sync([cb])? } catch { e => fail err_from_metal(e) }
+    try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+    accel
+}
+
+priv fn reg_ensure_infra(
+    mut reg: RtAccelRegistry,
+    dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let mtl = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
+    reg.kernels.ensure(mtl)?
+    if reg.compacted_buf.is_null() {
+        let len = RT_COMPACTED_SLOT_COUNT.to_u64() * 8u64
+        let buf = try {
+            port_metal4.Buffer.new(mtl, len, port_metal4.RESOURCE_STORAGE_SHARED, "pf-rt-compacted-slots")?
+        } catch { e => fail err_from_metal(e) }
+        if (try dev.add_resident(buf.handle())) is .Err(e) {
+            port_metal4.release(buf.handle())
+            fail err_from_resource(e)
+        }
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        reg.compacted_buf = buf
+        if reg.session_id == 0u64 {
+            reg.session_id = buf.gpu_address() ^ 0x5A17_D3D1_2000_0001u64
+            if reg.session_id == 0u64 { reg.session_id = 1u64 }
+        }
+    }
+}
+
+priv fn reg_ensure_null_blas(
+    mut reg: RtAccelRegistry,
+    dev: d3d12_resources.D3d12Device,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if reg.null_blas is .Some(a) && !a.is_destroyed() {
+        return a.gpu_resource_id()
+    }
+    let built = build_null_blas_sync(dev)?
+    let gid = built.gpu_resource_id()
+    reg.null_blas = .Some(move built)
+    gid
+}
+
+priv fn reg_alloc_slot(mut reg: RtAccelRegistry) -> Option<u32> {
+    if (try reg.free_slots.pop()) is .Ok(s) {
+        return .Some(s)
+    }
+    if reg.next_slot < RT_COMPACTED_SLOT_COUNT {
+        let s = reg.next_slot
+        reg.next_slot += 1u32
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn reg_read_compacted_size(reg: RtAccelRegistry, slot_opt: Option<u32>) -> Option<u64> needs { port_metal4.Metal4Ffi } {
+    let .Some(slot) = slot_opt else { return .None }
+    if reg.compacted_buf.is_null() { return .None }
+    let raw: [u8; 8] = [0u8; 8]
+    if (try reg.compacted_buf.read(slot.to_u64() * 8u64, mut raw)).is_err() {
+        return .None
+    }
+    let v = std.bytes.load_u64_le(raw, 0u64)
+    if v == 0u64 { .None } else { .Some(v) }
+}
+
+priv fn rt_push_va_buffer(
+    dev: d3d12_resources.D3d12Device,
+    va: u64,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) {
+    if va == 0u64 { return }
+    let hits = dev.resolve_buffer_va(va)
+    if !hits.is_empty() {
+        if (try dev.get_resource(hits[0].resource)) is .Ok(r) {
+            if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+        }
+    }
+}
+
+priv fn rt_is_empty_blas(inputs: RaytracingBuildInputs) -> bool {
+    match inputs {
+        .TopLevel { .. } => false
+        .BottomLevel { geometries, .. } => {
+            if geometries.is_empty() { return true }
+            for i in 0u64..geometries.len() {
+                match geometries[i] {
+                    .Triangles { desc, .. } => {
+                        let tris = if desc.index_format != 0u32 { desc.index_count / 3u32 } else { desc.vertex_count / 3u32 }
+                        if tris > 0u32 { return false }
+                    }
+                    .Aabbs { desc, .. } => {
+                        if desc.aabb_count > 0u64 { return false }
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn rt_build_metal_geometries(
+    dev: d3d12_resources.D3d12Device,
+    geometries: [RaytracingGeometry],
+    with_buffers: bool,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) -> Vec<port_metal4.AccelGeometryDesc> fails { ExtrasError } {
+    let out: Vec<port_metal4.AccelGeometryDesc> = Vec.with_capacity(geometries.len())
+    for i in 0u64..geometries.len() {
+        match geometries[i] {
+            .Triangles { flags, desc } => {
+                let .Some(vfmt) = d3d12_types.vertex_format(desc.vertex_format) else {
+                    fail .InvalidArg { message: "unsupported DXR triangle vertex format ${desc.vertex_format}" }
+                }
+                let prim_count = if desc.index_format != 0u32 {
+                    desc.index_count / 3u32
+                } else {
+                    desc.vertex_count / 3u32
+                }
+                let itype = if desc.index_format == 57u32 {
+                    port_metal4.INDEX_TYPE_UINT16
+                } else {
+                    port_metal4.INDEX_TYPE_UINT32
+                }
+                let gflags: u32 = 0u32
+                if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                if (flags & RT_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT) == 0u32 {
+                    gflags |= port_metal4.AS_GEOM_FLAG_ALLOW_DUPLICATE_INTERSECTION
+                }
+                let g = port_metal4.AccelGeometryDesc.triangles(
+                    0u64, 0u64, desc.vertex_buffer_stride, prim_count,
+                )
+                g.flags = gflags
+                g.vertex_format = vfmt
+                g.index_type = itype
+                g.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                if desc.vertex_buffer_start != 0u64 {
+                    let vlen = resolve_d3d_va_remaining(dev, desc.vertex_buffer_start)
+                    if with_buffers || vlen > 0u64 {
+                        g.data_addr = desc.vertex_buffer_start
+                        g.data_len = vlen
+                    }
+                    if with_buffers {
+                        rt_push_va_buffer(dev, desc.vertex_buffer_start, mut keep)
+                    }
+                }
+                if with_buffers && desc.index_format != 0u32 && desc.index_buffer != 0u64 {
+                    g.index_addr = desc.index_buffer
+                    g.index_len = resolve_d3d_va_remaining(dev, desc.index_buffer)
+                    rt_push_va_buffer(dev, desc.index_buffer, mut keep)
+                }
+                if with_buffers && desc.transform_3x4 != 0u64 {
+                    g.transform_addr = desc.transform_3x4
+                    g.transform_len = resolve_d3d_va_remaining(dev, desc.transform_3x4)
+                    rt_push_va_buffer(dev, desc.transform_3x4, mut keep)
+                }
+                out.push(g)
+            }
+            .Aabbs { flags, desc } => {
+                if desc.aabb_count > std.u32.MAX.to_u64() {
+                    fail .Overflow { message: "DXR AABB count exceeds u32" }
+                }
+                let gflags: u32 = 0u32
+                if (flags & RT_GEOMETRY_FLAG_OPAQUE) != 0u32 { gflags |= port_metal4.AS_GEOM_FLAG_OPAQUE }
+                let g = if with_buffers {
+                    let alen = resolve_d3d_va_remaining(dev, desc.start)
+                    rt_push_va_buffer(dev, desc.start, mut keep)
+                    port_metal4.AccelGeometryDesc.bounding_boxes(desc.start, alen, desc.stride, desc.aabb_count.to_u32())
+                } else {
+                    port_metal4.AccelGeometryDesc.bounding_boxes(0u64, 0u64, desc.stride, desc.aabb_count.to_u32())
+                }
+                g.flags = gflags
+                out.push(g)
+            }
+        }
+    }
+    out
+}
+
+priv fn rt_query_metal_sizes(
+    dev: d3d12_resources.D3d12Device,
+    inputs: RaytracingBuildInputs,
+) -> (u32, port_metal4.AccelerationStructureSizes) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    let usage = rt_build_flags_to_mtl_usage(inputs.flags())?
+    let sizes = match inputs {
+        .TopLevel { instance_count, .. } => {
+            let inst = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, instance_count)
+            inst.instance_stride = RT_METAL_INSTANCE_STRIDE
+            inst.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+            query_acceleration_structure_sizes(dev, usage, [], .Some(inst))?
+        }
+        .BottomLevel { geometries, .. } => {
+            let dummy_keep: Vec<port_metal4.MtlHandle> = []
+            let geoms = rt_build_metal_geometries(dev, geometries.view_of(), false, mut dummy_keep)?
+            query_acceleration_structure_sizes(dev, usage, geoms.view_of(), .None)?
+        }
+    }
+    (usage, sizes)
+}
+
+fn rt_get_prebuild_info_impl(
+    dev: d3d12_resources.D3d12Device,
+    inputs: RaytracingBuildInputs,
+) -> RaytracingPrebuildInfo needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    inputs.validate(false)?
+    if rt_is_empty_blas(inputs) {
+        let _ = rt_build_flags_to_mtl_usage(inputs.flags())?
+        return RaytracingPrebuildInfo {
+            result_data_max_size_in_bytes: RT_AS_BYTE_ALIGNMENT
+            scratch_data_size_in_bytes: RT_AS_BYTE_ALIGNMENT
+            update_scratch_data_size_in_bytes: RT_AS_BYTE_ALIGNMENT
+        }
+    }
+    let (_, sizes) = rt_query_metal_sizes(dev, inputs)?
+    let (n, inst_area): (u32, u64) = match inputs {
+        .TopLevel { instance_count, .. } => (instance_count, rt_metal_instance_scratch_bytes(instance_count)?)
+        .BottomLevel { .. } => (0u32, 0u64)
+    }
+    let header_sz = rt_result_header_size(n)?
+    let result_sz = align_up_u64(
+        std.num.max(std.num.max(sizes.acceleration_structure_size, header_sz), RT_AS_BYTE_ALIGNMENT),
+        RT_AS_BYTE_ALIGNMENT,
+        "RT result size",
+    )?
+    let build_raw = std.num.max(sizes.build_scratch_size, sizes.refit_scratch_size)
+    let build_scr = std.num.max(align_up_u64(build_raw, RT_AS_BYTE_ALIGNMENT, "RT build scratch")?, RT_AS_BYTE_ALIGNMENT)
+    let refit_scr = std.num.max(align_up_u64(sizes.refit_scratch_size, RT_AS_BYTE_ALIGNMENT, "RT refit scratch")?, RT_AS_BYTE_ALIGNMENT)
+    RaytracingPrebuildInfo {
+        result_data_max_size_in_bytes: result_sz
+        scratch_data_size_in_bytes: checked_add_u64(inst_area, build_scr, "RT scratch total")?
+        update_scratch_data_size_in_bytes: checked_add_u64(inst_area, refit_scr, "RT refit scratch total")?
+    }
+}
+
+priv fn rt_check_dest_buffer(
+    dev: d3d12_resources.D3d12Device,
+    dest_va: u64,
+    need_bytes: u64,
+    label: str,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) -> bool fails { ExtrasError } {
+    let hits = dev.resolve_buffer_va(dest_va)
+    if hits.is_empty() {
+        return false
+    }
+    let rem = hits[0].end - dest_va
+    if rem < need_bytes {
+        fail .OutOfBounds { message: "$label buffer remaining ($rem B) < required ($need_bytes B)" }
+    }
+    if (try dev.get_resource(hits[0].resource)) is .Ok(r) {
+        if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+    }
+    true
+}
+
+priv fn reg_ensure_as_entry(
+    mut reg: RtAccelRegistry,
+    dev: d3d12_resources.D3d12Device,
+    dest_va: u64,
+    need_metal_size: u64,
+    is_top: bool,
+    instance_count: u32,
+    reported_size: u64,
+    label: str,
+) -> (port_metal4.AccelerationStructure, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let sz = std.num.max(need_metal_size, RT_AS_BYTE_ALIGNMENT)
+    let reuse_ok = match reg.entries.get_view(dest_va) {
+        .Some(e) => !e.is_empty_blas && !e.accel.is_destroyed() && e.metal_size >= sz
+        .None => false
+    }
+    if reuse_ok {
+        if reg.entries.remove(dest_va) is .Some(old) {
+            let mtl_as = old.accel.mtl()
+            let gid = old.accel.gpu_resource_id()
+            reg.entries.insert(dest_va, RtAccelEntry {
+                accel: move old.accel
+                is_top
+                instance_count
+                reported_size
+                metal_size: old.metal_size
+                compacted_slot: old.compacted_slot
+                is_empty_blas: false
+            })
+            return (mtl_as, gid)
+        }
+    }
+    let created = AccelerationStructure.create(dev, sz, label)?
+    let mtl_as = created.mtl()
+    let gid = created.gpu_resource_id()
+    let actual_sz = std.num.max(created.size(), sz)
+    let slot: Option<u32> = .None
+    if reg.entries.remove(dest_va) is .Some(old) {
+        slot = old.compacted_slot
+        if !old.is_empty_blas {
+            reg.retired.push(move old.accel)
+        }
+    }
+    if slot.is_none() {
+        slot = reg_alloc_slot(mut reg)
+    }
+    reg.entries.insert(dest_va, RtAccelEntry {
+        accel: move created
+        is_top
+        instance_count
+        reported_size
+        metal_size: actual_sz
+        compacted_slot: slot
+        is_empty_blas: false
+    })
+    try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+    (mtl_as, gid)
+}
+
+fn rt_build_as_impl(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    desc: RaytracingBuildDesc,
+    postbuild: [RtPostbuildInfoDesc],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    desc.validate()?
+    reg_ensure_infra(mut reg, dev)?
+
+    let (is_top, inst_count): (bool, u32) = match desc.inputs {
+        .TopLevel { instance_count, .. } => (true, instance_count)
+        .BottomLevel { .. } => (false, 0u32)
+    }
+    let reported_size = rt_result_header_size(inst_count)?
+    let keep: Vec<port_metal4.MtlHandle> = []
+    let dest_has_buf = rt_check_dest_buffer(dev, desc.dest_va, reported_size, "AS destination", mut keep)?
+
+    if rt_is_empty_blas(desc.inputs) {
+        let null_id = reg_ensure_null_blas(mut reg, dev)?
+        if reg.entries.remove(desc.dest_va) is .Some(old) {
+            if old.compacted_slot is .Some(s) { reg.free_slots.push(s) }
+            if !old.is_empty_blas { reg.retired.push(move old.accel) }
+        }
+        reg.entries.insert(desc.dest_va, RtAccelEntry {
+            accel: AccelerationStructure {
+                mtl: port_metal4.AccelerationStructure.null()
+                resident_on_device: false
+                last_destroy_error: .None
+                destroyed: true
+            }
+            is_top: false
+            instance_count: 0u32
+            reported_size: RT_AS_BYTE_ALIGNMENT
+            metal_size: 0u64
+            compacted_slot: .None
+            is_empty_blas: true
+        })
+        if dest_has_buf {
+            let hdr = rt_header_qwords(null_id, desc.dest_va)
+            rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, desc.dest_va, hdr, keep.view_of())?
+        }
+        for i in 0u64..postbuild.len() {
+            rt_emit_postbuild_info_impl(mut rt, dev, cmd_id, reg, postbuild[i], [desc.dest_va])?
+        }
+        return
+    }
+
+    let pre = rt_get_prebuild_info_impl(dev, desc.inputs)?
+    let (usage, metal_sizes) = rt_query_metal_sizes(dev, desc.inputs)?
+    let is_update = (desc.inputs.flags() & RT_BUILD_FLAG_PERFORM_UPDATE) != 0u32
+    let need_scratch = if is_update { pre.update_scratch_data_size_in_bytes } else { pre.scratch_data_size_in_bytes }
+    let scratch_rem = resolve_d3d_va_remaining(dev, desc.scratch_va)
+    if scratch_rem < need_scratch {
+        fail .OutOfBounds {
+            message: "AS scratch buffer remaining ($scratch_rem B) < required ($need_scratch B)"
+        }
+    }
+    rt_push_va_buffer(dev, desc.scratch_va, mut keep)
+
+    let inst_area = if is_top { rt_metal_instance_scratch_bytes(inst_count)? } else { 0u64 }
+    let metal_scratch_va = desc.scratch_va + inst_area
+    let metal_scratch_len = need_scratch - inst_area
+
+    let (src_mtl, src_metal_size): (port_metal4.AccelerationStructure, u64) = if is_update {
+        match reg.entries.get_view(desc.source_va) {
+            .Some(e) if !e.is_empty_blas && !e.accel.is_destroyed() => (e.accel.mtl(), e.metal_size)
+            _ => fail .InvalidArg { message: "AS update source_va does not refer to a built acceleration structure" }
+        }
+    } else {
+        (port_metal4.AccelerationStructure.null(), 0u64)
+    }
+    let need_metal_size = if is_update {
+        std.num.max(src_metal_size, metal_sizes.acceleration_structure_size)
+    } else {
+        metal_sizes.acceleration_structure_size
+    }
+
+    let geoms: Vec<port_metal4.AccelGeometryDesc> = []
+    let inst_opt: Option<port_metal4.AccelInstanceDesc> = .None
+    let tlas_src_va: u64 = 0u64
+    let tlas_pointers: bool = false
+    match desc.inputs {
+        .TopLevel { instance_count, instance_descs_va, array_of_pointers, .. } => {
+            tlas_src_va = instance_descs_va
+            tlas_pointers = array_of_pointers
+            if instance_count == 0u32 {
+                let idesc = port_metal4.AccelInstanceDesc.indirect(0u64, 0u64, 0u32)
+                idesc.instance_stride = RT_METAL_INSTANCE_STRIDE
+                idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                inst_opt = .Some(idesc)
+            } else {
+                let ihits = dev.resolve_buffer_va(instance_descs_va)
+                if ihits.is_empty() {
+                    fail .InvalidArg { message: "TLAS instance_descs_va does not resolve to a live buffer" }
+                }
+                let ih = ihits[0]
+                let ioff = instance_descs_va - ih.start
+                let elem_sz = if array_of_pointers { 8u64 } else { RT_INSTANCE_DESC_SIZE }
+                let in_bytes = checked_mul_u64(instance_count.to_u64(), elem_sz, "TLAS input bytes")?
+                let (iwidth, icpu) = try {
+                    let r = dev.get_resource(ih.resource)?
+                    if r.mtl_buffer() is .Some(b) { keep.push(b.handle()) }
+                    (r.desc().width, r.is_cpu_accessible())
+                } catch { e => fail err_from_resource(e) }
+                let _ = checked_range_u64(ioff, in_bytes, iwidth, "TLAS instance_descs")?
+                if array_of_pointers && icpu {
+                    let ptrs_raw = make_zero_vec(in_bytes)
+                    try { dev.read_buffer(ih.resource, ioff, mut ptrs_raw)? } catch { e => fail err_from_resource(e) }
+                    for idx in 0u64..instance_count.to_u64() {
+                        let p = std.bytes.load_u64_le(ptrs_raw.view_of(), idx * 8u64)
+                        if p != 0u64 {
+                            rt_push_va_buffer(dev, p, mut keep)
+                        }
+                    }
+                }
+                let out_bytes = checked_mul_u64(instance_count.to_u64(), RT_METAL_INSTANCE_STRIDE, "TLAS Metal instance bytes")?
+                let idesc = port_metal4.AccelInstanceDesc.indirect(desc.scratch_va, out_bytes, instance_count)
+                idesc.instance_stride = RT_METAL_INSTANCE_STRIDE
+                idesc.matrix_layout = port_metal4.MATRIX_LAYOUT_ROW_MAJOR
+                inst_opt = .Some(idesc)
+            }
+        }
+        .BottomLevel { geometries, .. } => {
+            geoms = rt_build_metal_geometries(dev, geometries.view_of(), true, mut keep)?
+        }
+    }
+
+    let (dst_mtl, dst_id) = reg_ensure_as_entry(
+        mut reg, dev, desc.dest_va, need_metal_size, is_top, inst_count, reported_size, "d3d12-dxr-as",
+    )?
+
+    if is_top {
+        let null_id = reg_ensure_null_blas(mut reg, dev)?
+        let pbuf: [u8; 56] = [0u8; 56]
+        std.bytes.store_u64_le_slice(mut pbuf, 0u64, tlas_src_va)
+        std.bytes.store_u64_le_slice(mut pbuf, 8u64, if inst_count > 0u32 { desc.scratch_va } else { 0u64 })
+        std.bytes.store_u64_le_slice(mut pbuf, 16u64, if dest_has_buf { desc.dest_va } else { 0u64 })
+        std.bytes.store_u64_le_slice(mut pbuf, 24u64, dst_id)
+        std.bytes.store_u64_le_slice(mut pbuf, 32u64, null_id)
+        std.bytes.store_u32_le_slice(mut pbuf, 40u32.to_u64(), inst_count)
+        std.bytes.store_u32_le_slice(mut pbuf, 44u64, if tlas_pointers { 1u32 } else { 0u32 })
+        std.bytes.store_u32_le_slice(mut pbuf, 48u64, if dest_has_buf { 1u32 } else { 0u32 })
+        if inst_count > 0u32 || dest_has_buf {
+            let pva = try { rt.stage_upload_bytes(dev, cmd_id, pbuf, 16u64)? } catch {
+                e => fail err_from_cmd(e)
+            }
+            let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+            dispatch_rt_kernel_on_enc(ce, reg.kernels.arg_table, reg.kernels.instances_pso, pva, inst_count)
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(),
+                port_metal4.STAGE_DISPATCH,
+                port_metal4.STAGE_ACCELERATION_STRUCTURE,
+                port_metal4.VISIBILITY_DEVICE,
+            )
+            let kkeep: Vec<port_metal4.MtlHandle> = [reg.kernels.instances_pso.handle(), reg.kernels.arg_table.handle()]
+            for i in 0u64..keep.len() { kkeep.push(keep[i]) }
+            try { rt.finish_ext_compute_encoder(cmd_id, kkeep.view_of())? } catch { e => fail err_from_cmd(e) }
+        }
+    } else if dest_has_buf {
+        let hdr = rt_header_qwords(dst_id, desc.dest_va)
+        rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, desc.dest_va, hdr, keep.view_of())?
+    }
+
+    try {
+        rt.build_rt_as(
+            dev, cmd_id, dst_mtl, src_mtl, usage, geoms.view_of(), inst_opt,
+            metal_scratch_va, metal_scratch_len, is_update, 0u32, keep.view_of(),
+        )?
+    } catch { e => fail err_from_cmd(e) }
+
+    for i in 0u64..postbuild.len() {
+        rt_emit_postbuild_info_impl(mut rt, dev, cmd_id, reg, postbuild[i], [desc.dest_va])?
+    }
+}
+
+priv fn rt_copy_as_serialize(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    dest_va: u64,
+    source_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let (src_mtl, src_size, is_top, inst_count, reported_size, is_empty) = match reg.entries.get_view(source_va) {
+        .Some(e) => (
+            if e.is_empty_blas || e.accel.is_destroyed() { port_metal4.AccelerationStructure.null() } else { e.accel.mtl() },
+            e.metal_size, e.is_top, e.instance_count, e.reported_size, e.is_empty_blas,
+        )
+        .None => fail .InvalidArg { message: "copy_as SERIALIZE source_va does not refer to a built acceleration structure" }
+    }
+    let ser_size = rt_serialized_as_size(inst_count)?
+    let keep: Vec<port_metal4.MtlHandle> = []
+    let dest_has_buf = rt_check_dest_buffer(dev, dest_va, ser_size, "AS serialize destination", mut keep)?
+    rt_push_va_buffer(dev, source_va, mut keep)
+
+    let snap_accel = if is_empty {
+        AccelerationStructure {
+            mtl: port_metal4.AccelerationStructure.null()
+            resident_on_device: false
+            last_destroy_error: .None
+            destroyed: true
+        }
+    } else {
+        let clone_sz = std.num.max(src_size, RT_AS_BYTE_ALIGNMENT)
+        let cloned = AccelerationStructure.create(dev, clone_sz, "pf-rt-serialized-as")?
+        try { dev.commit_residency()? } catch { e => fail err_from_resource(e) }
+        try { rt.copy_rt_as(dev, cmd_id, src_mtl, cloned.mtl(), false, keep.view_of())? } catch {
+            e => {
+                cloned.destroy(dev)
+                fail err_from_cmd(e)
+            }
+        }
+        cloned
+    }
+    let token = reg.next_serial_token
+    reg.next_serial_token += 1u64
+    if reg.serialized_va_to_token.lookup(dest_va) is .Some(old_tok) {
+        if reg.serialized.remove(old_tok) is .Some(old_s) && !old_s.is_empty_blas {
+            reg.retired.push(move old_s.accel)
+        }
+    }
+    reg.serialized.insert(token, RtSerializedEntry {
+        accel: move snap_accel
+        is_top
+        instance_count: inst_count
+        reported_size
+        metal_size: src_size
+        is_empty_blas: is_empty
+    })
+    reg.serialized_va_to_token.insert(dest_va, token)
+    if dest_has_buf {
+        let meta = inst_count.to_u64() | (if is_top { 1u64 << 32 } else { 0u64 })
+        let hdr: [u64; 8] = [
+            RT_SERIALIZED_MAGIC_LO,
+            reg.session_id,
+            ser_size,
+            reported_size,
+            0u64,
+            token,
+            meta,
+            0u64,
+        ]
+        rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, dest_va, hdr, keep.view_of())?
+        if is_top && inst_count > 0u32 && !dev.resolve_buffer_va(source_va).is_empty() {
+            rt_encode_copy_dwords(
+                mut rt, dev, cmd_id, reg.kernels,
+                dest_va + RT_SERIALIZED_HEADER_SIZE, source_va + RT_HEADER_SIZE, inst_count, keep.view_of(),
+            )?
+        }
+    }
+}
+
+priv fn rt_copy_as_deserialize(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    dest_va: u64,
+    source_va: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    let tok_opt = reg.serialized_va_to_token.lookup(source_va)
+    if tok_opt.is_none() {
+        let shits = dev.resolve_buffer_va(source_va)
+        if !shits.is_empty() && (shits[0].end - source_va) >= RT_SERIALIZED_HEADER_SIZE {
+            let soff = source_va - shits[0].start
+            if (try dev.get_resource(shits[0].resource)) is .Ok(r) && r.is_cpu_accessible() {
+                let raw: [u8; 64] = [0u8; 64]
+                if (try dev.read_buffer(shits[0].resource, soff, mut raw)).is_ok() {
+                    let m0 = std.bytes.load_u64_le(raw, 0u64)
+                    let m1 = std.bytes.load_u64_le(raw, 8u64)
+                    if m0 == RT_SERIALIZED_MAGIC_LO && m1 == reg.session_id && reg.session_id != 0u64 {
+                        tok_opt = .Some(std.bytes.load_u64_le(raw, 40u64))
+                    }
+                }
+            }
+        }
+    }
+    let .Some(tok) = tok_opt else {
+        fail .Unsupported {
+            message: "DESERIALIZE requires a same-session serialized acceleration structure (Metal 4 has no portable AS byte-stream serialization)"
+        }
+    }
+    let (src_mtl, src_size, is_top, inst_count, reported_size, is_empty) = match reg.serialized.get_view(tok) {
+        .Some(s) => (
+            if s.is_empty_blas || s.accel.is_destroyed() { port_metal4.AccelerationStructure.null() } else { s.accel.mtl() },
+            s.metal_size, s.is_top, s.instance_count, s.reported_size, s.is_empty_blas,
+        )
+        .None => fail .Unsupported {
+            message: "DESERIALIZE requires a same-session serialized acceleration structure (unknown or evicted snapshot token)"
+        }
+    }
+    let keep: Vec<port_metal4.MtlHandle> = []
+    let dest_has_buf = rt_check_dest_buffer(dev, dest_va, reported_size, "AS deserialize destination", mut keep)?
+    rt_push_va_buffer(dev, source_va, mut keep)
+
+    if is_empty {
+        let null_id = reg_ensure_null_blas(mut reg, dev)?
+        if reg.entries.remove(dest_va) is .Some(old) {
+            if old.compacted_slot is .Some(s) { reg.free_slots.push(s) }
+            if !old.is_empty_blas { reg.retired.push(move old.accel) }
+        }
+        reg.entries.insert(dest_va, RtAccelEntry {
+            accel: AccelerationStructure {
+                mtl: port_metal4.AccelerationStructure.null()
+                resident_on_device: false
+                last_destroy_error: .None
+                destroyed: true
+            }
+            is_top: false
+            instance_count: 0u32
+            reported_size: RT_AS_BYTE_ALIGNMENT
+            metal_size: 0u64
+            compacted_slot: .None
+            is_empty_blas: true
+        })
+        if dest_has_buf {
+            rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, dest_va, rt_header_qwords(null_id, dest_va), keep.view_of())?
+        }
+        return
+    }
+    let (dst_mtl, dst_id) = reg_ensure_as_entry(
+        mut reg, dev, dest_va, src_size, is_top, inst_count, reported_size, "d3d12-dxr-as-deser",
+    )?
+    try { rt.copy_rt_as(dev, cmd_id, src_mtl, dst_mtl, false, keep.view_of())? } catch {
+        e => fail err_from_cmd(e)
+    }
+    if dest_has_buf {
+        rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, dest_va, rt_header_qwords(dst_id, dest_va), keep.view_of())?
+        if is_top && inst_count > 0u32 && !dev.resolve_buffer_va(source_va).is_empty() {
+            rt_encode_copy_dwords(
+                mut rt, dev, cmd_id, reg.kernels,
+                dest_va + RT_HEADER_SIZE, source_va + RT_SERIALIZED_HEADER_SIZE, inst_count, keep.view_of(),
+            )?
+        }
+    }
+}
+
+fn rt_copy_as_impl(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    mut reg: RtAccelRegistry,
+    dest_va: u64,
+    source_va: u64,
+    mode: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtrasError } {
+    if dest_va == 0u64 || (dest_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "copy_as dest_va must be non-zero and 256-byte aligned" }
+    }
+    if source_va == 0u64 || (source_va % RT_AS_BYTE_ALIGNMENT) != 0u64 {
+        fail .InvalidArg { message: "copy_as source_va must be non-zero and 256-byte aligned" }
+    }
+    reg_ensure_infra(mut reg, dev)?
+    if mode == RT_AS_COPY_MODE_VISUALIZATION_DECODE {
+        fail .Unsupported {
+            message: "AS copy mode VISUALIZATION_DECODE_FOR_TOOLS (2) is unsupported (Metal 4 has no acceleration-structure geometry decode API)"
+        }
+    }
+    if mode == RT_AS_COPY_MODE_SERIALIZE {
+        rt_copy_as_serialize(mut rt, dev, cmd_id, mut reg, dest_va, source_va)?
+        return
+    }
+    if mode == RT_AS_COPY_MODE_DESERIALIZE {
+        rt_copy_as_deserialize(mut rt, dev, cmd_id, mut reg, dest_va, source_va)?
+        return
+    }
+    if mode != RT_AS_COPY_MODE_CLONE && mode != RT_AS_COPY_MODE_COMPACT {
+        fail .InvalidArg { message: "unknown D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE $mode" }
+    }
+    let (src_mtl, src_size, is_top, inst_count, reported_size, is_empty, cslot) = match reg.entries.get_view(source_va) {
+        .Some(e) => (
+            if e.is_empty_blas || e.accel.is_destroyed() { port_metal4.AccelerationStructure.null() } else { e.accel.mtl() },
+            e.metal_size, e.is_top, e.instance_count, e.reported_size, e.is_empty_blas, e.compacted_slot,
+        )
+        .None => fail .InvalidArg { message: "copy_as source_va does not refer to a built acceleration structure" }
+    }
+    let keep: Vec<port_metal4.MtlHandle> = []
+    let dest_has_buf = rt_check_dest_buffer(dev, dest_va, reported_size, "AS copy destination", mut keep)?
+    rt_push_va_buffer(dev, source_va, mut keep)
+
+    if is_empty {
+        let null_id = reg_ensure_null_blas(mut reg, dev)?
+        if reg.entries.remove(dest_va) is .Some(old) {
+            if old.compacted_slot is .Some(s) { reg.free_slots.push(s) }
+            if !old.is_empty_blas { reg.retired.push(move old.accel) }
+        }
+        reg.entries.insert(dest_va, RtAccelEntry {
+            accel: AccelerationStructure {
+                mtl: port_metal4.AccelerationStructure.null()
+                resident_on_device: false
+                last_destroy_error: .None
+                destroyed: true
+            }
+            is_top: false
+            instance_count: 0u32
+            reported_size: RT_AS_BYTE_ALIGNMENT
+            metal_size: 0u64
+            compacted_slot: .None
+            is_empty_blas: true
+        })
+        if dest_has_buf {
+            rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, dest_va, rt_header_qwords(null_id, dest_va), keep.view_of())?
+        }
+        return
+    }
+    let compacted_opt: Option<u64> = if mode == RT_AS_COPY_MODE_COMPACT {
+        reg_read_compacted_size(reg, cslot)
+    } else {
+        .None
+    }
+    let (dst_size, compact) = match compacted_opt {
+        .Some(csz) => (std.num.max(csz, RT_AS_BYTE_ALIGNMENT), true)
+        .None => (std.num.max(src_size, RT_AS_BYTE_ALIGNMENT), false)
+    }
+    let (dst_mtl, dst_id) = reg_ensure_as_entry(
+        mut reg, dev, dest_va, dst_size, is_top, inst_count, reported_size, "d3d12-dxr-as-copy",
+    )?
+    try { rt.copy_rt_as(dev, cmd_id, src_mtl, dst_mtl, compact, keep.view_of())? } catch {
+        e => fail err_from_cmd(e)
+    }
+    if dest_has_buf {
+        rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, dest_va, rt_header_qwords(dst_id, dest_va), keep.view_of())?
+        if is_top && inst_count > 0u32 && !dev.resolve_buffer_va(source_va).is_empty() {
+            rt_encode_copy_dwords(
+                mut rt, dev, cmd_id, reg.kernels,
+                dest_va + RT_HEADER_SIZE, source_va + RT_HEADER_SIZE, inst_count, keep.view_of(),
+            )?
+        }
+    }
+}
+
+fn rt_emit_postbuild_info_impl(
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    reg: RtAccelRegistry,
+    desc: RtPostbuildInfoDesc,
+    source_vas: [u64],
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    if source_vas.is_empty() { return }
+    let elem_bytes: u64 = match desc.info_type {
+        RT_POSTBUILD_INFO_COMPACTED_SIZE
+        | RT_POSTBUILD_INFO_TOOLS_VISUALIZATION
+        | RT_POSTBUILD_INFO_CURRENT_SIZE => 8u64
+        RT_POSTBUILD_INFO_SERIALIZATION => 16u64
+        other => fail .InvalidArg {
+            message: "unknown D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE $other"
+        }
+    }
+    if desc.dest_va == 0u64 || (desc.dest_va & 7u64) != 0u64 {
+        fail .InvalidArg { message: "postbuild info dest_va must be non-zero and 8-byte aligned" }
+    }
+    let need = checked_mul_u64(source_vas.len(), elem_bytes, "postbuild info output bytes")?
+    let rem = resolve_d3d_va_remaining(dev, desc.dest_va)
+    if rem < need {
+        fail .OutOfBounds { message: "postbuild info destination remaining ($rem B) < required ($need B)" }
+    }
+    let keep: Vec<port_metal4.MtlHandle> = []
+    rt_push_va_buffer(dev, desc.dest_va, mut keep)
+
+    let values: Vec<u64> = Vec.with_capacity(source_vas.len() * (elem_bytes / 8u64))
+    let zeros8: [u8; 8] = [0u8; 8]
+    for i in 0u64..source_vas.len() {
+        let sva = source_vas[i]
+        let (src_mtl, inst_count, reported, is_empty, cslot) = match reg.entries.get_view(sva) {
+            .Some(e) => (
+                if e.is_empty_blas || e.accel.is_destroyed() { port_metal4.AccelerationStructure.null() } else { e.accel.mtl() },
+                e.instance_count, e.reported_size, e.is_empty_blas, e.compacted_slot,
+            )
+            .None => fail .InvalidArg { message: "postbuild info source_vas[$i] does not refer to a built acceleration structure" }
+        }
+        match desc.info_type {
+            RT_POSTBUILD_INFO_COMPACTED_SIZE => {
+                values.push(reported)
+                if !is_empty && !src_mtl.is_null() && !reg.compacted_buf.is_null() {
+                    if cslot is .Some(slot) {
+                        let soff = slot.to_u64() * 8u64
+                        try { reg.compacted_buf.write(soff, zeros8)? } catch { e => fail err_from_metal(e) }
+                        let slot_va = reg.compacted_buf.gpu_address() + soff
+                        try {
+                            rt.emit_rt_as_postbuild_info(
+                                dev, cmd_id, src_mtl, slot_va, 8u64, [reg.compacted_buf.handle()],
+                            )?
+                        } catch { e => fail err_from_cmd(e) }
+                    }
+                }
+            }
+            RT_POSTBUILD_INFO_CURRENT_SIZE | RT_POSTBUILD_INFO_TOOLS_VISUALIZATION => {
+                values.push(reported)
+            }
+            RT_POSTBUILD_INFO_SERIALIZATION => {
+                let ser_sz = rt_serialized_as_size(inst_count)?
+                values.push(ser_sz)
+                values.push(0u64)
+            }
+            _ => {}
+        }
+    }
+    rt_encode_write_qwords(mut rt, dev, cmd_id, reg.kernels, desc.dest_va, values.view_of(), keep.view_of())?
+}

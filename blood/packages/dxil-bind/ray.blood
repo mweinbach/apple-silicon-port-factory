@@ -130,17 +130,43 @@ pub fn covering_library_root_signature(
     dxbc_core.RootSignatureDesc.covering_bindings(bindings)
 }
 
-priv fn compute_local_root_layout(
+/// Validate a DXR `RS_LOCAL_ROOT_SIGNATURE` (`0x80`) descriptor and compute its
+/// SBT record payload layout (max 4064 bytes = 4096 - 32-byte shader ID).
+/// Rejects missing/combined flags, non-`ALL` stage visibility, and static samplers.
+pub fn validate_local_root_signature(
     rs: dxbc_core.RootSignatureDesc,
 ) -> dxbc_core.RootSignatureLayout fails { BindError } {
-    for p in rs.parameters {
+    if (rs.flags & dxbc_core.RS_LOCAL_ROOT_SIGNATURE) == 0u32 {
+        fail .Invalid("local root signature requires RS_LOCAL_ROOT_SIGNATURE (0x80)")
+    }
+    if rs.flags != dxbc_core.RS_LOCAL_ROOT_SIGNATURE {
+        fail .Invalid("RS_LOCAL_ROOT_SIGNATURE (0x80) cannot be combined with other flags")
+    }
+    if !rs.static_samplers.is_empty() {
+        fail .Unsupported("local root signature static samplers are not supported")
+    }
+    for i in 0u64..rs.parameters.len() {
+        let p = rs.parameters[i]
+        if p.visibility != 0u32 {
+            fail .Invalid("local root signature parameter $i must use VISIBILITY_ALL")
+        }
         if p.kind is .DescriptorTable(ranges) {
             check_descriptor_table(ranges)?
         }
     }
-    try { dxbc_core.RootSignatureLayout.compute(rs)? } catch {
+    let layout = try { dxbc_core.RootSignatureLayout.compute(rs)? } catch {
         e => fail BindError.from_dxbc(e)
     }
+    if layout.size > 4064u32 {
+        fail .Invalid("local root signature exceeds 4064-byte SBT record payload")
+    }
+    layout
+}
+
+priv fn compute_local_root_layout(
+    rs: dxbc_core.RootSignatureDesc,
+) -> dxbc_core.RootSignatureLayout fails { BindError } {
+    validate_local_root_signature(rs)?
 }
 
 /// Plan resource bindings (global + optional local root signature), handles
