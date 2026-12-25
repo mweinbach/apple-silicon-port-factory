@@ -36,9 +36,9 @@ priv fn init_fault() -> port_wave_abi.WaveCallReply {
 priv fn dispatch_body_ntdll_core(
     mut st: win32_ntdll_core.NtdllCoreState,
     req: port_wave_abi.WaveCallReq,
-) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_ntdll_core.NtdllCoreHost } {
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys, win32_ntdll_core.NtdllCoreHost, win32_rt_base.GuestIo } {
     let a = win32_ntdll_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
-    reply_opt_u64(win32_ntdll_core.dispatch_token_with_host(mut st, req.va, a))
+    reply_opt_u64(win32_ntdll_core.dispatch_token_with_host_io(mut st, req.va, a))
 }
 
 priv fn dispatch_pkg_ntdll_core(
@@ -47,6 +47,7 @@ priv fn dispatch_pkg_ntdll_core(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_ntdll_core.NtdllCoreState>>(SLOT_NTDLL_CORE, 0u64) {
@@ -346,6 +347,7 @@ priv fn dispatch_by_slot(
 ) -> DispatchSlotOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     match slot_of(req.va) {
         0x1Cu64 => dispatch_pkg_ntdll_core(sh, req)
