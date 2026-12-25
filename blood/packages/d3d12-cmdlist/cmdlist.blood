@@ -5343,16 +5343,27 @@ pub fn CmdRuntime.dispatch_rays_live_with_sbt(
             let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
             let tbl = if arg_table.is_null() {
                 let ct = cl.cs_arg_table
-                d3d12_pipeline.bind_descriptor_heaps(ct, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
+                let res_va = cl.state.cbv_srv_uav_heap_va
+                let smp_va = cl.state.sampler_heap_va
                 if cl.state.compute_root.slot_plan.is_some()
                     && (cl.state.compute_root.dirty || cl.state.compute_root_va == 0u64)
                 {
                     let va = upload_compute_root_args(mut rt.scratch, mut cl)?
                     cl.state.compute_root_va = va
                 }
-                if cl.state.compute_root_va != 0u64 {
-                    d3d12_pipeline.bind_argument_buffer(ct, cl.state.compute_root_va)
+                let root_va = cl.state.compute_root_va
+                // Bind a resident zeroed scratch slot for any omitted heap/root
+                // buffer so Metal API validation does not reject null ABI slots
+                // `buffer(0..=2)` on `pf_dispatch_rays` without mutating `cl.state`.
+                if res_va == 0u64 || smp_va == 0u64 || root_va == 0u64 {
+                    let zeros: [u8; 256] = [0u8; 256]
+                    let dummy_va = alloc_cmd_upload(mut rt.scratch, mut cl, zeros, 16u64)?
+                    if res_va == 0u64 { res_va = dummy_va }
+                    if smp_va == 0u64 { smp_va = dummy_va }
+                    if root_va == 0u64 { root_va = dummy_va }
                 }
+                d3d12_pipeline.bind_descriptor_heaps(ct, res_va, smp_va)
+                d3d12_pipeline.bind_argument_buffer(ct, root_va)
                 ct
             } else {
                 retain_aux_once(mut cl, arg_table.handle())

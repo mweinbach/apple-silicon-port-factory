@@ -741,7 +741,7 @@ test "_ldsign, asctime, wcscat_s, and vcruntime140 exception/type_info exports" 
             let .Return64(ha) = dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_HASH, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) else { assert false; return }
             let .Return64(hb) = dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_HASH, Win64Args.from_regs(ti_b, 0, 0, 0, 0)) else { assert false; return }
             assert ha != 0 && ha != hb
-            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) == .Return64(ti_a + 8)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(ti_a, 0, 0, 0, 0)) == .Return64(0u64)
             assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(0, 0, 0, 0, 0)) == .Return(0u32)
             assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(std.u64.MAX, 0, 0, 0, 0)) == .Return(0u32)
 
@@ -749,6 +749,7 @@ test "_ldsign, asctime, wcscat_s, and vcruntime140 exception/type_info exports" 
             let slist = page + 0x480
             let _ = guest_write_u64(slist, 0u64)
             let _ = guest_write_u64(slist + 8, 0u64)
+            assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_NAME, Win64Args.from_regs(ti_a, slist, 0, 0, 0)) == .Return64(ti_a + 8)
             assert dispatch_crt_by_id(mut state, EXP_STD_TYPE_INFO_DESTROY_LIST, Win64Args.from_regs(slist, 0, 0, 0, 0)) == .Return(0u32)
             assert guest_read_u64(slist) == .Some(0u64) && guest_read_u64(slist + 8) == .Some(0u64)
 
@@ -785,6 +786,136 @@ test "_ldsign, asctime, wcscat_s, and vcruntime140 exception/type_info exports" 
             // `_purecall` and `__std_terminate` exit cleanly with abort status 3.
             assert dispatch_crt_by_id(mut state, EXP_PURECALL, Win64Args {}) == .ExitProcess(CRT_ABORT_EXIT_CODE)
             assert dispatch_crt_by_id(mut state, EXP_STD_TERMINATE, Win64Args {}) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+        }
+    }
+}
+
+priv layer TypeInfoSubpageIo(deny_start: u64, deny_end: u64, ro_start: u64, ro_end: u64): win32_rt_base.GuestIo
+    needs { port_guest_mem.GuestMemSys }
+{
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        if len == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        if addr < deny_end && end > deny_start { return false }
+        if write && addr < ro_end && end > ro_start { return false }
+        win32_rt_base.direct_probe_span(addr, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let len = dst.len()
+        if len == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        if addr < deny_end && end > deny_start { return false }
+        win32_rt_base.direct_read_into(addr, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let len = src.len()
+        if len == 0u64 { return true }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        if (addr < deny_end && end > deny_start) || (addr < ro_end && end > ro_start) { return false }
+        win32_rt_base.direct_write_from(addr, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if unit_bytes != 1u64 || addr < 0x10000u64 || max_units == 0u64 { return .None }
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            if cur >= deny_start && cur < deny_end { return .None }
+            let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
+            if b == 0u8 { return .Some(move out) }
+            out.push(b)
+            let .Some(next) = checked_add64(cur, 1u64) else { return .None }
+            cur = next
+        }
+        .None
+    }
+}
+
+test "crt_std_type_info_name probes page boundaries readonly cache and GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let base = port_guest_mem.vm_alloc(0, ps * 3u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_protect(base, ps * 3u64, port_guest_mem.PROT_RW)).is_ok()
+            let _ = (try port_guest_mem.vm_free(base, ps * 3u64)).is_ok()
+        }
+        let boundary = base + ps
+        let rw_page = base + ps * 2u64
+        let slist = rw_page + 0x40u64
+        let _ = guest_write_u64(slist, 0u64)
+        let _ = guest_write_u64(slist + 8u64, 0u64)
+
+        // Second page is `PROT_NONE`. Standalone `win32-crt` tests do not install
+        // a SIGBUS fixup handler, so faulting reads/writes on `boundary`/`PROT_READ`
+        // are exercised via `TypeInfoSubpageIo` while `GuestIo.Direct` verifies
+        // non-faulting boundary-flush, guard-address, and cached-RO paths directly.
+        let cache = boundary - 12u64
+        let _ = guest_write_u64(cache, 0u64)
+        let _ = guest_write_bytes(cache + 8u64, b".HHH")
+        port_guest_mem.vm_protect(boundary, ps, port_guest_mem.PROT_NONE)?
+        provide { TypeInfoSubpageIo(boundary, boundary + ps, 0u64, 0u64) } {
+            assert crt_std_type_info_name_with_io(cache, slist) == 0u64
+            assert crt_std_type_info_name_with_io(boundary, slist) == 0u64
+            assert guest_read_u64(slist) == .Some(0u64)
+        }
+
+        // NUL-terminated ".H\0" fitting flush against `boundary` succeeds via `GuestIo.Direct`
+        // without reading into `PROT_NONE`.
+        let flush = boundary - 11u64
+        let _ = guest_write_u64(flush, 0u64)
+        let _ = guest_write_bytes(flush + 8u64, b".H\0")
+        assert crt_std_type_info_name(flush, slist) == flush + 8u64
+        assert crt_std_type_info_name(flush, 0u64) == 0u64
+        assert crt_std_type_info_name(flush, std.u64.MAX) == 0u64
+
+        // Read-only page: pre-cached (aligned and unaligned) succeeds via `GuestIo.Direct`
+        // even with null root; uncached descriptor or read-only `root_va` returns 0.
+        let sentinel = rw_page + 0x200u64
+        let odd_cached = base + 33u64
+        let fresh = base + 80u64
+        let ro_slist = base + 0x100u64
+        let _ = guest_write_u64(cache, sentinel)
+        let _ = guest_write_u64(odd_cached, sentinel)
+        let _ = guest_write_u64(fresh, 0u64)
+        let _ = guest_write_bytes(fresh + 8u64, b".H\0")
+        let _ = guest_write_u64(ro_slist, 0u64)
+        let _ = guest_write_u64(ro_slist + 8u64, 0u64)
+        let rw_fresh = rw_page + 0x80u64
+        let _ = guest_write_u64(rw_fresh, 0u64)
+        let _ = guest_write_bytes(rw_fresh + 8u64, b".H\0")
+        port_guest_mem.vm_protect(base, ps, port_guest_mem.PROT_READ)?
+        assert crt_std_type_info_name(cache, 0u64) == sentinel
+        assert crt_std_type_info_name(odd_cached, slist) == sentinel
+        provide { TypeInfoSubpageIo(boundary, boundary + ps, base, base + ps) } {
+            assert crt_std_type_info_name_with_io(cache, 0u64) == sentinel
+            assert crt_std_type_info_name_with_io(odd_cached, slist) == sentinel
+            assert crt_std_type_info_name_with_io(fresh, slist) == 0u64
+            assert crt_std_type_info_name_with_io(rw_fresh, ro_slist) == 0u64
+        }
+
+        // Null, low, and wrapping addresses return 0.
+        assert crt_std_type_info_name(0u64, slist) == 0u64
+        assert crt_std_type_info_name(0x100u64, slist) == 0u64
+        assert crt_std_type_info_name(std.u64.MAX - 4u64, slist) == 0u64
+
+        // `crt_std_type_info_name_with_io` honors 4 KiB subpage denials on a host-RW page.
+        let sub_deny = rw_page + 0x1000u64
+        let sub_ro = rw_page + 0x2000u64
+        let sub_desc = sub_deny - 12u64
+        let _ = guest_write_u64(sub_desc, 0u64)
+        let _ = guest_write_bytes(sub_desc + 8u64, b".HHH")
+        let _ = guest_write_u64(sub_ro, 0u64)
+        let _ = guest_write_bytes(sub_ro + 8u64, b".H\0")
+        let sub_ro_cached = sub_ro + 32u64
+        let _ = guest_write_u64(sub_ro_cached, sentinel)
+        provide { TypeInfoSubpageIo(sub_deny, sub_deny + 0x1000u64, sub_ro, sub_ro + 0x1000u64) } {
+            assert crt_std_type_info_name_with_io(sub_desc, slist) == 0u64
+            let _ = guest_write_bytes(sub_desc + 8u64, b".H\0")
+            assert crt_std_type_info_name_with_io(sub_desc, slist) == sub_desc + 8u64
+            assert crt_std_type_info_name_with_io(sub_ro, slist) == 0u64
+            assert crt_std_type_info_name_with_io(sub_ro_cached, 0u64) == sentinel
         }
     }
 }

@@ -2020,11 +2020,40 @@ pub fn crt_std_type_info_hash(data_va: u64) -> u64 needs { port_guest_mem.GuestM
     h
 }
 
-/// MSVC `vcruntime140!__std_type_info_name(data, root_node)`.
-/// Returns cached `_UndecoratedName` (`+0`) when non-null, otherwise `_DecoratedName` (`+8`).
-pub fn crt_std_type_info_name(data_va: u64, _root_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if data_va == 0 { return 0u64 }
-    let .Some(dec) = checked_add64(data_va, 8) else { return 0u64 }
-    let undec = guest_read_u64(data_va) ?? 0u64
-    if undec != 0u64 { undec } else { dec }
+/// MSVC `vcruntime140!__std_type_info_name(data, root_node)` routed through
+/// the active `win32_rt_base.GuestIo` layer.
+///
+/// Reads `_UndecoratedName` (`+0`, 8 bytes) fault-safely and returns it when
+/// non-null (including on read-only descriptors and when `root_va == 0`).
+/// Otherwise validates that `data_va` (`8` bytes) and `root_va` (`16` bytes)
+/// are non-null, non-wrapping, and writable, and that `_DecoratedName` (`+8`)
+/// holds a readable NUL-terminated byte string within `MAX_STR_SCAN` before
+/// returning `data_va + 8` (note: full MSVC demangling and `SLIST_HEADER`
+/// caching live in `win32_ucrt_sys`, which depends on `win32_crt`).
+pub fn crt_std_type_info_name_with_io(
+    data_va: u64,
+    root_va: u64,
+) -> u64 needs { win32_rt_base.GuestIo } {
+    if data_va == 0u64 { return 0u64 }
+    let .Some(dec) = checked_add64(data_va, 8u64) else { return 0u64 }
+    let cached_buf: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.GuestIo.read_into(data_va, mut cached_buf) { return 0u64 }
+    let undec = std.bytes.load_u64_le(cached_buf, 0u64)
+    if undec != 0u64 { return undec }
+    if root_va == 0u64 || checked_add64(root_va, 16u64).is_none() { return 0u64 }
+    if !win32_rt_base.GuestIo.probe(data_va, 8u64, true)
+        || !win32_rt_base.GuestIo.probe(root_va, 16u64, true)
+    {
+        return 0u64
+    }
+    if win32_rt_base.GuestIo.read_cstr_z(dec, 1u64, MAX_STR_SCAN).is_none() { return 0u64 }
+    dec
+}
+
+/// MSVC `vcruntime140!__std_type_info_name(data, root_node)` using
+/// `win32_rt_base.GuestIo.Direct` (delegates to `crt_std_type_info_name_with_io`).
+pub fn crt_std_type_info_name(data_va: u64, root_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        crt_std_type_info_name_with_io(data_va, root_va)
+    }
 }

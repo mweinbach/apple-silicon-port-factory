@@ -652,3 +652,48 @@ test "owns device or dxgi object cross api create swapchain present prep and gen
         assert st.last_error == S_OK
     }
 }
+
+test "idxgi device offer and reclaim resources accept null list and high priority" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x1000u64
+        let (dev, _, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        let out_va = mem + 0x100u64
+        let iid_va = mem + 0x140u64
+        let disc_va = mem + 0x181u64 // unaligned odd address
+
+        let _ = iid_idxgi_device3().write_guest(iid_va)
+        assert call_com(mut st, dev, 0u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let ddev = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // OfferResources(1, NULL, DXGI_OFFER_RESOURCE_PRIORITY_HIGH = 3) -> S_OK.
+        assert call_com(mut st, ddev, 14u64, 1u64, 0u64, 3u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, ddev, 14u64, 2u64, 0u64, 2u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, ddev, 14u64, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+
+        // ReclaimResources(1, NULL, &discarded) -> S_OK, zeroes discarded without touching neighbors.
+        port_guest_mem.GuestMemSys.wr_u8(disc_va - 1u64, 0xA5u8)
+        port_guest_mem.GuestMemSys.wr_u32(disc_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(disc_va + 4u64, 0xDEAD_BEEFu32)
+        assert call_com(mut st, ddev, 15u64, 1u64, 0u64, disc_va, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u8(disc_va - 1u64) == 0xA5u8
+        assert port_guest_mem.GuestMemSys.rd_u32(disc_va) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(disc_va + 4u64) == 0xDEAD_BEEFu32
+
+        // Multi-element and NULL pDiscarded with NULL ppResources.
+        port_guest_mem.GuestMemSys.wr_u32(disc_va, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(disc_va + 4u64, 1u32)
+        assert call_com(mut st, ddev, 15u64, 2u64, 0u64, disc_va, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(disc_va) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(disc_va + 4u64) == 0u32
+        assert call_com(mut st, ddev, 15u64, 1u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+
+        // Invalid interface pointer stays E_INVALIDARG.
+        assert dxgi_device_offer_resources(st, 0u64, 1u32, 0u64, 3u32) == E_INVALIDARG
+        assert dxgi_device_reclaim_resources(st, 0u64, 1u32, 0u64, disc_va) == E_INVALIDARG
+    }
+}
