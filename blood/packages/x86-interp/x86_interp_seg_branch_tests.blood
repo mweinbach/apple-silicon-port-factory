@@ -1,0 +1,505 @@
+/// Unit tests for segment-register `MOV`/`PUSH`/`POP` (`0x8C`/`0x8E`, `0x0F A0/A1/A8/A9`)
+/// and 16-bit / indirect far `CALL`/`JMP` (`rel16`, `rm16`, `m16:{16,32,64}`) in 64-bit mode.
+namespace x86_interp
+
+priv fn with_opsz(move insn: x86_ir.DecodedInsn, bits: u16) -> x86_ir.DecodedInsn {
+    let out = insn
+    out.op_size_bits = bits
+    out
+}
+
+priv fn mk_call_jmp(ip: u64, len: u8, mn: x86_ir.Mnemonic, op0: x86_ir.Operand, op_size_bits: u16) -> x86_ir.DecodedInsn {
+    let ins = mk_insn(ip, len, mn, 1u8, op0, x86_ir.Operand.none(), x86_ir.Operand.none())
+    ins.op_size_bits = op_size_bits
+    ins
+}
+
+test "mov from segment registers covers 16 32 64 gpr and unaligned 2-byte memory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let ctx_tso = InterpCtx.default()
+        let ctx_plain = InterpCtx.default()
+        ctx_plain.tso = false
+        let cpu = x86_cpu.Cpu.new()
+        cpu.cf = true
+        cpu.zf = false
+        cpu.sf = true
+        cpu.of = true
+        cpu.set_pf(true)
+        let saved_rf = cpu.rflags()
+
+        // All 6 canonical Windows x64 user-mode selectors.
+        let segs: [x86_ir.Reg; 6] = [.CS, .DS, .ES, .SS, .FS, .GS]
+        let expected: [u64; 6] = [0x0033u64, 0x002Bu64, 0x002Bu64, 0x002Bu64, 0x0053u64, 0x002Bu64]
+        for i in 0u64..6u64 {
+            // `mov r16, Sreg` preserves upper 48 bits and sets `last_bits = 16`.
+            cpu.write_gpr(.RAX, 0xDEAD_BEEF_CAFE_BABEu64)
+            assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.AX), op_r(segs[i])), 16u16), ctx_tso)? == .Step
+            assert cpu.read_gpr(.RAX) == (0xDEAD_BEEF_CAFE_0000u64 | expected[i])
+            assert cpu.last_bits[x86_cpu.GPR_RAX] == 16u8
+            assert cpu.rip == TEST_BASE_IP + 3u64
+
+            // `mov r32, Sreg` zero-extends to 64 bits.
+            cpu.write_gpr(.R9, 0xFFFF_FFFF_FFFF_FFFFu64)
+            assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.R9D), op_r(segs[i])), 32u16), ctx_tso)? == .Step
+            assert cpu.read_gpr(.R9) == expected[i]
+            assert cpu.last_bits[x86_cpu.GPR_R9] == 64u8
+
+            // `mov r64, Sreg` zero-extends to 64 bits.
+            cpu.write_gpr(.R10, 0x1122_3344_5566_7788u64)
+            assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.R10), op_r(segs[i])), 64u16), ctx_tso)? == .Step
+            assert cpu.read_gpr(.R10) == expected[i]
+        }
+        assert cpu.rflags() == saved_rf
+
+        // `mov m16, Sreg` always writes exactly 2 bytes at unaligned offsets even when op_size_bits is 32/64.
+        let slot = base + 0x103u64
+        port_guest_mem.wr_u64(slot, 0xAA55_AA55_AA55_AA55u64)?
+        cpu.write_gpr(.RDI, slot)
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_mb(.RDI, 2u8), op_r(.FS)), 16u16), ctx_tso)? == .Step
+        assert port_guest_mem.rd_u16(slot)? == 0x0053u16
+        assert port_guest_mem.rd_u16(slot + 2u64)? == 0xAA55u16
+        assert port_guest_mem.rd_u32(slot + 4u64)? == 0xAA55_AA55u32
+
+        let slot2 = base + 0x115u64
+        port_guest_mem.wr_u64(slot2, 0x7777_7777_7777_7777u64)?
+        cpu.write_gpr(.RDI, slot2)
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_mb(.RDI, 4u8), op_r(.CS)), 32u16), ctx_plain)? == .Step
+        assert port_guest_mem.rd_u16(slot2)? == 0x0033u16
+        assert port_guest_mem.rd_u16(slot2 + 2u64)? == 0x7777u16
+
+        let slot3 = base + 0x127u64
+        port_guest_mem.wr_u64(slot3, 0x9999_9999_9999_9999u64)?
+        cpu.write_gpr(.RDI, slot3)
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_mb(.RDI, 8u8), op_r(.GS)), 64u16), ctx_tso)? == .Step
+        assert port_guest_mem.rd_u16(slot3)? == 0x002Bu16
+        assert port_guest_mem.rd_u16(slot3 + 2u64)? == 0x9999u16
+        assert port_guest_mem.rd_u32(slot3 + 4u64)? == 0x9999_9999u32
+
+        // Segment-overridden memory destination (`mov gs:[0x21], fs`).
+        let gs_ctx = InterpCtx.with_segments(base + 0x200u64, base + 0x300u64)
+        port_guest_mem.wr_u64(base + 0x221u64, 0xCCCC_CCCC_CCCC_CCCCu64)?
+        assert step(mut cpu, mk2(.Mov, op_segd(.GS, 0x21i64, 2u8), op_r(.FS)), gs_ctx)? == .Step
+        assert port_guest_mem.rd_u16(base + 0x221u64)? == 0x0053u16
+        assert port_guest_mem.rd_u16(base + 0x223u64)? == 0xCCCCu16
+
+        // Null destination address fails and preserves faulting RIP.
+        cpu.write_gpr(.RBX, 0u64)
+        let bad_ip = 0x55_1000u64
+        let bad = mk_insn(bad_ip, 2u8, .Mov, 2u8, op_mb(.RBX, 2u8), op_r(.DS), x86_ir.Operand.none())
+        assert (try step_detail(mut cpu, bad, ctx_tso)).is_err()
+        assert cpu.rip == bad_ip
+
+        free_scratch(base, len)?
+    }
+}
+
+test "mov to segment registers rejects cs preserves bases and accepts non-cs loads" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let gs_base = base + 0x400u64
+        let fs_base = base + 0x500u64
+        let teb_base = base + 0x600u64
+        let ctx = InterpCtx.with_segments(gs_base, fs_base)
+        port_guest_mem.wr_u64(gs_base + 0x30u64, 0x1111_2222_3333_4444u64)?
+        port_guest_mem.wr_u64(fs_base + 0x18u64, 0x5555_6666_7777_8888u64)?
+        port_guest_mem.wr_u16(base + 0x43u64, 0x002Bu16)?
+        port_guest_mem.wr_u16(base + 0x45u64, 0x0000u16)?
+
+        let cpu = x86_cpu.Cpu.new()
+        cpu.jx.teb = teb_base
+        cpu.write_gpr(.RAX, 0xFFFF_FFFF_0000_002Bu64)
+        cpu.write_gpr(.RCX, 0u64)
+        cpu.write_gpr(.RBX, base + 0x43u64)
+
+        // `mov Sreg, r16/r32/r64` and `mov Sreg, m16` (unaligned) including null `ss` (matches Rust).
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.DS), op_r(.AX)), 16u16), ctx)? == .Step
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.ES), op_r(.EAX)), 32u16), ctx)? == .Step
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.SS), op_r(.CX)), 16u16), ctx)? == .Step
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.FS), op_r(.RAX)), 64u16), ctx)? == .Step
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.GS), op_mb(.RBX, 2u8)), 64u16), ctx)? == .Step
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.SS), op_mbd(.RBX, 2i64, 2u8)), 32u16), ctx)? == .Step
+        // `mov Sreg, m16` at the very last 2 bytes of the page proves only 2 bytes are read.
+        let page_tail = base + len - 2u64
+        port_guest_mem.wr_u16(page_tail, 0x0053u16)?
+        cpu.write_gpr(.RBX, page_tail)
+        assert step_detail(mut cpu, with_opsz(mk2(.Mov, op_r(.FS), op_mb(.RBX, 8u8)), 64u16), ctx)? == .Step
+
+        // `teb`, `gs_base`, and `fs_base` stay intact.
+        assert cpu.jx.teb == teb_base
+        assert step(mut cpu, mk2(.Mov, op_r(.R8), op_segd(.GS, 0x30i64, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.R8) == 0x1111_2222_3333_4444u64
+        assert step(mut cpu, mk2(.Mov, op_r(.R9), op_segd(.FS, 0x18i64, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.R9) == 0x5555_6666_7777_8888u64
+
+        // `mov cs, ...` raises `#UD` (`Ud2`) before dereferencing memory.
+        cpu.write_gpr(.RDX, 0u64)
+        let cs_reg = mk_insn(0x60_1000u64, 2u8, .Mov, 2u8, op_r(.CS), op_r(.AX), x86_ir.Operand.none())
+        let cs_stop = step_detail(mut cpu, cs_reg, ctx)?
+        assert cs_stop == .Ud2 { rip: 0x60_1000u64 }
+        assert cs_stop.exception_status() == .Some(win32_abi_core.STATUS_ILLEGAL_INSTRUCTION)
+        assert cpu.rip == 0x60_1000u64
+        assert step(mut cpu, cs_reg, ctx)? == .Ud2 { rip: 0x60_1000u64 }
+        let cs_mem0 = mk_insn(0x60_1010u64, 2u8, .Mov, 2u8, op_r(.CS), op_mb(.RDX, 2u8), x86_ir.Operand.none())
+        assert step_detail(mut cpu, cs_mem0, ctx)? == .Ud2 { rip: 0x60_1010u64 }
+        let cs_r64 = mk_insn(0x60_1020u64, 3u8, .Mov, 2u8, op_r(.CS), op_r(.RAX), x86_ir.Operand.none())
+        assert step_detail(mut cpu, cs_r64, ctx)? == .Ud2 { rip: 0x60_1020u64 }
+
+        // Null memory source for non-CS fails with MemError and keeps faulting RIP.
+        let ds_mem0 = mk_insn(0x60_1030u64, 2u8, .Mov, 2u8, op_r(.DS), op_mb(.RDX, 2u8), x86_ir.Operand.none())
+        assert (try step_detail(mut cpu, ds_mem0, ctx)).is_err()
+        assert cpu.rip == 0x60_1030u64
+
+        // Invalid segment `mov` / `movnti` / control-register forms stay `.Unimplemented`.
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.AL), op_r(.DS)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.DS), op_r(.AL)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.DS), op_r(.ES)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.DS), op_i16(0x2Bu16)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.XMM0), op_r(.DS)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Mov, op_r(.CR0), op_r(.RAX)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+        assert step_detail(mut cpu, mk2(.Movnti, op_mb(.RBX, 2u8), op_r(.DS)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Movnti }
+        assert step_detail(mut cpu, mk1(.Mov, op_r(.DS)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Mov }
+
+        free_scratch(base, len)?
+    }
+}
+
+test "push and pop fs gs across 16 and 64 bit widths and unaligned stack" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let ctx = InterpCtx.with_segments(base + 0x200u64, base + 0x280u64)
+        let ctx_plain = InterpCtx.with_segments(base + 0x200u64, base + 0x280u64)
+        ctx_plain.tso = false
+        let cpu = x86_cpu.Cpu.new()
+        cpu.jx.teb = base + 0x300u64
+        port_guest_mem.wr_u64(base + 0x208u64, 0xCAFE_BABE_1234_5678u64)?
+        let saved_rf = cpu.rflags()
+
+        // Odd/unaligned stack top.
+        let stk = base + 0x803u64
+        for off in 0u64..4u64 {
+            port_guest_mem.wr_u64(stk - (off + 1u64) * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)?
+        }
+        cpu.write_gpr(.RSP, stk)
+
+        // `pushw fs` decrements RSP by 2 and leaves adjacent bytes untouched.
+        assert step_detail(mut cpu, with_opsz(mk1(.Push, op_r(.FS)), 16u16), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 2u64
+        assert port_guest_mem.rd_u16(stk - 2u64)? == 0x0053u16
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0xFFFFu16
+        assert port_guest_mem.rd_u32(stk - 8u64)? == 0xFFFF_FFFFu32
+
+        // `pushw gs` (plain/non-TSO) decrements RSP by 2.
+        assert step_detail(mut cpu, with_opsz(mk1(.Push, op_r(.GS)), 16u16), ctx_plain)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0x002Bu16
+
+        // `pushq fs` (`op_size_bits = 64`) decrements RSP by 8 and zero-extends selector to 64 bits.
+        assert step_detail(mut cpu, with_opsz(mk1(.Push, op_r(.FS)), 64u16), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 12u64
+        assert port_guest_mem.rd_u64(stk - 12u64)? == 0x0000_0000_0000_0053u64
+
+        // `pushq gs` (`op_size_bits = 0` defaults to 64 even though `Reg.GS.bit_width() == 16`).
+        assert step_detail(mut cpu, mk1(.Push, op_r(.GS)), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 20u64
+        assert port_guest_mem.rd_u64(stk - 20u64)? == 0x0000_0000_0000_002Bu64
+
+        // `popq gs`, `popq fs`, `popw gs`, `popw fs` restore RSP and keep `teb`/bases intact.
+        assert step_detail(mut cpu, mk1(.Pop, op_r(.GS)), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 12u64
+        assert step_detail(mut cpu, with_opsz(mk1(.Pop, op_r(.FS)), 64u16), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+        assert step_detail(mut cpu, with_opsz(mk1(.Pop, op_r(.GS)), 16u16), ctx_plain)? == .Step
+        assert cpu.read_gpr(.RSP) == stk - 2u64
+        assert step_detail(mut cpu, with_opsz(mk1(.Pop, op_r(.FS)), 16u16), ctx)? == .Step
+        assert cpu.read_gpr(.RSP) == stk
+        assert cpu.jx.teb == base + 0x300u64
+        assert cpu.rflags() == saved_rf
+        assert step(mut cpu, mk2(.Mov, op_r(.RAX), op_segd(.GS, 8i64, 8u8)), ctx)? == .Step
+        assert cpu.read_gpr(.RAX) == 0xCAFE_BABE_1234_5678u64
+
+        // Round-trip `pushq fs; pop r11` and `pushw gs; pop cx`.
+        cpu.write_gpr(.R11, 0xAAAA_BBBB_CCCC_DDDDu64)
+        assert step(mut cpu, with_opsz(mk1(.Push, op_r(.FS)), 64u16), ctx)? == .Step
+        assert step(mut cpu, with_opsz(mk1(.Pop, op_r(.R11)), 64u16), ctx)? == .Step
+        assert cpu.read_gpr(.R11) == 0x0053u64
+        cpu.write_gpr(.RCX, 0x1234_5678_9ABC_0000u64)
+        assert step(mut cpu, with_opsz(mk1(.Push, op_r(.GS)), 16u16), ctx)? == .Step
+        assert step(mut cpu, with_opsz(mk1(.Pop, op_r(.CX)), 16u16), ctx)? == .Step
+        assert cpu.read_gpr(.RCX) == 0x1234_5678_9ABC_002Bu64
+
+        // `push`/`pop` of `ES`/`CS`/`SS`/`DS` raise `#UD` without touching `RSP`.
+        let invalid_segs: [x86_ir.Reg; 4] = [.ES, .CS, .SS, .DS]
+        for s in invalid_segs {
+            assert step_detail(mut cpu, with_opsz(mk1(.Push, op_r(s)), 64u16), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+            assert step_detail(mut cpu, with_opsz(mk1(.Pop, op_r(s)), 64u16), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+            assert cpu.read_gpr(.RSP) == stk
+        }
+        assert step_detail(mut cpu, mk1(.Push, op_r(.XMM0)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Push }
+        assert step_detail(mut cpu, mk1(.Pop, op_r(.CR0)), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Pop }
+
+        // Stack faults preserve RSP and faulting RIP.
+        cpu.write_gpr(.RSP, 2u64)
+        let bad_pw = mk_insn(0x70_1000u64, 3u8, .Push, 1u8, op_r(.FS), x86_ir.Operand.none(), x86_ir.Operand.none())
+        bad_pw.op_size_bits = 16u16
+        assert (try step_detail(mut cpu, bad_pw, ctx)).is_err()
+        assert cpu.read_gpr(.RSP) == 2u64 && cpu.rip == 0x70_1000u64
+
+        cpu.write_gpr(.RSP, 0u64)
+        let bad_pop = mk_insn(0x70_1010u64, 2u8, .Pop, 1u8, op_r(.GS), x86_ir.Operand.none(), x86_ir.Operand.none())
+        bad_pop.op_size_bits = 64u16
+        assert (try step_detail(mut cpu, bad_pop, ctx)).is_err()
+        assert cpu.read_gpr(.RSP) == 0u64 && cpu.rip == 0x70_1010u64
+
+        free_scratch(base, len)?
+    }
+}
+
+test "near 16-bit call and jmp truncate ip and push 2-byte return offset" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        let stk = base + 0x901u64
+        port_guest_mem.wr_u64(stk - 8u64, 0xAAAA_AAAA_AAAA_AAAAu64)?
+        cpu.write_gpr(.RSP, stk)
+
+        // `Call_rel16` via `op_size_bits = 16` truncates target to 16 bits and pushes `next_ip & 0xFFFF`.
+        let call_r16 = mk_call_jmp(0x40_1230u64, 4u8, .Call, x86_ir.Operand.near_branch(0x40_5678u64, 16u16), 16u16)
+        assert branch_target(cpu, call_r16, 0u8, 0x40_1234u64, ctx)? == 0x5678u64
+        assert step_detail(mut cpu, call_r16, ctx)? == .Step
+        assert cpu.rip == 0x0000_0000_0000_5678u64
+        assert cpu.read_gpr(.RSP) == stk - 2u64
+        assert port_guest_mem.rd_u16(stk - 2u64)? == 0x1234u16
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0xAAAAu16
+        assert port_guest_mem.rd_u32(stk - 8u64)? == 0xAAAA_AAAAu32
+
+        // `Call_rel16` via `width_bits = 16` with `op_size_bits = 0` also triggers 16-bit semantics.
+        let call_r16_w = mk_call_jmp(0x99_2000u64, 4u8, .Call, x86_ir.Operand.near_branch(0x99_0042u64, 16u16), 0u16)
+        assert step_detail(mut cpu, call_r16_w, ctx)? == .Step
+        assert cpu.rip == 0x0042u64
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0x2004u16
+
+        // `Call_rel16` to a host target stops with `HostCall` and leaves `RSP` unchanged.
+        let host_call16 = mk_call_jmp(0x40_3000u64, 4u8, .Call, x86_ir.Operand.near_branch(0x40_7777u64, 16u16), 16u16)
+        let hc = step_detail_with(mut cpu, host_call16, ctx) { va => va == 0x7777u64 }?
+        assert hc == .HostCall { target_va: 0x7777u64, return_rip: 0x40_3004u64 }
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+
+        // `Call_rm16` (reg): `AX` zero-extends target to 64 bits and pushes 2 bytes.
+        cpu.write_gpr(.RAX, 0xDEAD_BEEF_1234_ABCDu64)
+        let call_ax = mk_call_jmp(0x10_0100u64, 3u8, .Call, op_r(.AX), 16u16)
+        assert step_detail(mut cpu, call_ax, ctx)? == .Step
+        assert cpu.rip == 0xABCDu64
+        assert cpu.read_gpr(.RSP) == stk - 6u64
+        assert port_guest_mem.rd_u16(stk - 6u64)? == 0x0103u16
+
+        // `Call_rm16` (reg) with 64-bit reg variant + `op_size_bits = 16`.
+        cpu.write_gpr(.R8, 0x5555_6666_7777_1357u64)
+        let call_r8w = mk_call_jmp(0x10_0200u64, 4u8, .Call, op_r(.R8), 16u16)
+        assert step_detail(mut cpu, call_r8w, ctx)? == .Step
+        assert cpu.rip == 0x1357u64
+        assert cpu.read_gpr(.RSP) == stk - 8u64
+
+        // `Call_rm16` (mem) at unaligned offset and at the last 2 bytes of the mapped page.
+        let m16_unaligned = base + 0x505u64
+        port_guest_mem.wr_u64(m16_unaligned, 0xFFFF_EEEE_DDDD_2468u64)?
+        cpu.write_gpr(.RBX, m16_unaligned)
+        let call_m16 = mk_call_jmp(0x10_0300u64, 3u8, .Call, op_mb(.RBX, 2u8), 0u16)
+        assert step_detail(mut cpu, call_m16, ctx)? == .Step
+        assert cpu.rip == 0x2468u64
+        assert cpu.read_gpr(.RSP) == stk - 10u64
+        assert port_guest_mem.rd_u16(stk - 10u64)? == 0x0303u16
+
+        let tail = base + len - 2u64
+        port_guest_mem.wr_u16(tail, 0x3579u16)?
+        cpu.write_gpr(.RBX, tail)
+        let jmp_m16 = mk_call_jmp(0x10_0400u64, 3u8, .Jmp, op_mb(.RBX, 2u8), 16u16)
+        assert branch_target(cpu, jmp_m16, 0u8, 0x10_0403u64, ctx)? == 0x3579u64
+        assert step_detail(mut cpu, jmp_m16, ctx)? == .Step
+        assert cpu.rip == 0x3579u64
+        assert cpu.read_gpr(.RSP) == stk - 10u64
+
+        // `call sp` reads pre-decrement `SP` before subtracting 2.
+        let sp_before = cpu.read_gpr(.RSP)
+        let call_sp = mk_call_jmp(0x10_0500u64, 3u8, .Call, op_r(.SP), 16u16)
+        assert step_detail(mut cpu, call_sp, ctx)? == .Step
+        assert cpu.rip == (sp_before & 0xFFFFu64)
+        assert cpu.read_gpr(.RSP) == sp_before - 2u64
+
+        // `Jmp_rm16` (reg) and `Jmp_rel16` truncate target without touching `RSP`.
+        let rsp_now = cpu.read_gpr(.RSP)
+        cpu.write_gpr(.RCX, 0xFEDC_BA98_7654_8888u64)
+        assert step_detail(mut cpu, mk_call_jmp(0x10_0600u64, 3u8, .Jmp, op_r(.CX), 0u16), ctx)? == .Step
+        assert cpu.rip == 0x8888u64 && cpu.read_gpr(.RSP) == rsp_now
+        let jmp_r16 = mk_call_jmp(0x10_0700u64, 4u8, .Jmp, x86_ir.Operand.near_branch(0x77_0999u64, 16u16), 16u16)
+        assert step_detail(mut cpu, jmp_r16, ctx)? == .Step
+        assert cpu.rip == 0x0999u64 && cpu.read_gpr(.RSP) == rsp_now
+
+        // `call word ptr [rsp]` reads pre-decrement `[RSP]` before pushing 2 bytes; `RSP = 2` faults cleanly.
+        port_guest_mem.wr_u16(rsp_now, 0x6789u16)?
+        assert step_detail(mut cpu, mk_call_jmp(0x10_0800u64, 4u8, .Call, op_mb(.RSP, 2u8), 16u16), ctx)? == .Step
+        assert cpu.rip == 0x6789u64 && cpu.read_gpr(.RSP) == rsp_now - 2u64
+        assert port_guest_mem.rd_u16(rsp_now - 2u64)? == 0x0804u16
+        cpu.write_gpr(.RSP, 2u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x10_0900u64, 3u8, .Call, op_r(.AX), 16u16), ctx)) == .Err(.NullAddress)
+        assert cpu.read_gpr(.RSP) == 2u64 && cpu.rip == 0x10_0900u64
+
+        free_scratch(base, len)?
+    }
+}
+
+test "far call and jmp m16 16 32 64 validate cs push selector then offset and reject faults" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch()?
+        let gs_base = base + 0x300u64
+        let ctx = InterpCtx.with_segments(gs_base, 0u64)
+        let cpu = x86_cpu.Cpu.new()
+        let cs = win32_abi_core.DEFAULT_USER_CS
+        let stk = base + 0xA03u64
+
+        // `Call_m1616` (4 bytes at unaligned offset): [u16 off][u16 sel], op_size_bits = 16.
+        for off in 0u64..4u64 {
+            port_guest_mem.wr_u64(stk - (off + 1u64) * 8u64, 0xDEAD_DEAD_DEAD_DEADu64)?
+        }
+        let p16 = base + 0x101u64
+        port_guest_mem.wr_u16(p16, 0x4321u16)?
+        port_guest_mem.wr_u16(p16 + 2u64, cs)?
+        cpu.write_gpr(.RAX, p16)
+        cpu.write_gpr(.RSP, stk)
+        let cf16 = mk_call_jmp(0x1234_5678_9ABC_0100u64, 3u8, .Call, op_mb(.RAX, 4u8), 16u16)
+        assert branch_target(cpu, cf16, 0u8, 0x1234_5678_9ABC_0103u64, ctx)? == 0x4321u64
+        assert step_detail(mut cpu, cf16, ctx)? == .Step
+        assert cpu.rip == 0x4321u64
+        assert cpu.read_gpr(.RSP) == stk - 4u64
+        assert port_guest_mem.rd_u16(stk - 2u64)? == cs
+        assert port_guest_mem.rd_u16(stk - 4u64)? == 0x0103u16
+        assert port_guest_mem.rd_u32(stk - 8u64)? == 0xDEAD_DEADu32
+
+        // `Call_m1632` (6 bytes at unaligned offset): [u32 off][u16 sel], op_size_bits = 32.
+        let p32 = base + 0x113u64
+        port_guest_mem.wr_u32(p32, 0x89AB_CDEFu32)?
+        port_guest_mem.wr_u16(p32 + 4u64, cs)?
+        cpu.write_gpr(.RAX, p32)
+        cpu.write_gpr(.RSP, stk)
+        let cf32 = mk_call_jmp(0x1234_5678_9ABC_0200u64, 2u8, .Call, op_mb(.RAX, 6u8), 32u16)
+        assert branch_target(cpu, cf32, 0u8, 0x1234_5678_9ABC_0202u64, ctx)? == 0x0000_0000_89AB_CDEFu64
+        assert step_detail(mut cpu, cf32, ctx)? == .Step
+        assert cpu.rip == 0x0000_0000_89AB_CDEFu64
+        assert cpu.read_gpr(.RSP) == stk - 8u64
+        assert port_guest_mem.rd_u32(stk - 4u64)? == cs.to_u32()
+        assert port_guest_mem.rd_u32(stk - 8u64)? == 0x9ABC_0202u32
+
+        // `Call_m1664` (10 bytes at unaligned offset): [u64 off][u16 sel], op_size_bits = 64.
+        let p64 = base + 0x125u64
+        port_guest_mem.wr_u64(p64, 0x0000_7FF6_1122_3344u64)?
+        port_guest_mem.wr_u16(p64 + 8u64, cs)?
+        cpu.write_gpr(.RAX, p64)
+        cpu.write_gpr(.RSP, stk)
+        let cf64 = mk_call_jmp(0x0000_7FF6_9988_7760u64, 3u8, .Call, op_mb(.RAX, 10u8), 64u16)
+        assert step_detail(mut cpu, cf64, ctx)? == .Step
+        assert cpu.rip == 0x0000_7FF6_1122_3344u64
+        assert cpu.read_gpr(.RSP) == stk - 16u64
+        assert port_guest_mem.rd_u64(stk - 8u64)? == cs.to_u64()
+        assert port_guest_mem.rd_u64(stk - 16u64)? == 0x0000_7FF6_9988_7763u64
+
+        // `Jmp_m16{16,32,64}` update RIP and leave RSP untouched (including `gs:` override & `width_bits` fallback).
+        cpu.write_gpr(.RSP, stk)
+        cpu.write_gpr(.RBX, p16)
+        assert step_detail(mut cpu, mk_call_jmp(0x2000u64, 3u8, .Jmp, op_mb(.RBX, 4u8), 16u16), ctx)? == .Step
+        assert cpu.rip == 0x4321u64 && cpu.read_gpr(.RSP) == stk
+
+        port_guest_mem.wr_u32(gs_base + 0x17u64, 0x0040_BEEFu32)?
+        port_guest_mem.wr_u16(gs_base + 0x1Bu64, cs)?
+        let op_gs48 = op_segd(.GS, 0x17i64, 0u8)
+        op_gs48.width_bits = 48u16
+        assert step_detail(mut cpu, mk_call_jmp(0x2010u64, 4u8, .Jmp, op_gs48, 0u16), ctx)? == .Step
+        assert cpu.rip == 0x0040_BEEFu64 && cpu.read_gpr(.RSP) == stk
+
+        // Non-host `Jmp_m1664` and `Call_m1664` reading its far pointer from `[rsp]`.
+        cpu.write_gpr(.RBX, p64)
+        cpu.write_gpr(.RSP, stk)
+        assert step_detail(mut cpu, mk_call_jmp(0x2018u64, 3u8, .Jmp, op_mb(.RBX, 10u8), 64u16), ctx)? == .Step
+        assert cpu.rip == 0x0000_7FF6_1122_3344u64 && cpu.read_gpr(.RSP) == stk
+        port_guest_mem.wr_u64(stk, 0x0000_7FF6_AAAA_BBBBu64)?
+        port_guest_mem.wr_u16(stk + 8u64, cs)?
+        assert step_detail(mut cpu, mk_call_jmp(0x201Cu64, 4u8, .Call, op_mb(.RSP, 10u8), 64u16), ctx)? == .Step
+        assert cpu.rip == 0x0000_7FF6_AAAA_BBBBu64 && cpu.read_gpr(.RSP) == stk - 16u64
+        assert port_guest_mem.rd_u64(stk - 8u64)? == cs.to_u64()
+        assert port_guest_mem.rd_u64(stk - 16u64)? == 0x2020u64
+
+        cpu.write_gpr(.RSP, stk)
+        let host_va = 0x0000_7FF6_1122_3344u64
+        port_guest_mem.wr_u64(stk, 0x5555_4444_3333_2222u64)?
+        let tail_stop = step_detail_with(mut cpu, mk_call_jmp(0x2020u64, 3u8, .Jmp, op_mb(.RBX, 10u8), 64u16), ctx) { va => va == host_va }?
+        assert tail_stop == .HostCall { target_va: host_va, return_rip: 0x5555_4444_3333_2222u64 }
+        assert cpu.read_gpr(.RSP) == stk + 8u64
+
+        // Host-target interception on far `call` leaves `RSP` untouched.
+        cpu.write_gpr(.RSP, stk)
+        let hc_far = step_detail_with(mut cpu, mk_call_jmp(0x2030u64, 3u8, .Call, op_mb(.RBX, 10u8), 64u16), ctx) { va => va == host_va }?
+        assert hc_far == .HostCall { target_va: host_va, return_rip: 0x2033u64 }
+        assert cpu.read_gpr(.RSP) == stk
+
+        // Null CS selector (`0x0000`, `0x0003`) -> `.GeneralProtection` (legacy `step` fails `MemError.Fault`), stack untouched.
+        port_guest_mem.wr_u64(stk - 8u64, 0x1111_1111_1111_1111u64)?
+        port_guest_mem.wr_u16(p16 + 2u64, 0x0000u16)?
+        cpu.write_gpr(.RAX, p16)
+        let bad_null = mk_call_jmp(0x3000u64, 3u8, .Call, op_mb(.RAX, 4u8), 16u16)
+        assert step_detail(mut cpu, bad_null, ctx)? == .GeneralProtection { rip: 0x3000u64 }
+        assert (try step(mut cpu, bad_null, ctx)) == .Err(.Fault)
+        assert cpu.rip == 0x3000u64 && cpu.read_gpr(.RSP) == stk
+        assert port_guest_mem.rd_u64(stk - 8u64)? == 0x1111_1111_1111_1111u64
+
+        port_guest_mem.wr_u16(p32 + 4u64, 0x0003u16)?
+        cpu.write_gpr(.RAX, p32)
+        assert step_detail(mut cpu, mk_call_jmp(0x3010u64, 2u8, .Jmp, op_mb(.RAX, 6u8), 32u16), ctx)? == .GeneralProtection { rip: 0x3010u64 }
+
+        // Cross-mode / non-matching CS selector (`0x0023`, `0x0030`) -> `.Unimplemented`, stack untouched.
+        port_guest_mem.wr_u16(p64 + 8u64, 0x0023u16)?
+        cpu.write_gpr(.RAX, p64)
+        let bad_compat = mk_call_jmp(0x3020u64, 3u8, .Call, op_mb(.RAX, 10u8), 64u16)
+        assert step_detail(mut cpu, bad_compat, ctx)? == .Unimplemented { rip: 0x3020u64, mnemonic: .Call }
+        assert step(mut cpu, bad_compat, ctx)? == .Unimplemented { rip: 0x3020u64, mnemonic: .Call }
+        assert cpu.rip == 0x3020u64 && cpu.read_gpr(.RSP) == stk
+
+        port_guest_mem.wr_u16(p64 + 8u64, 0x0030u16)?
+        assert step_detail(mut cpu, mk_call_jmp(0x3030u64, 3u8, .Jmp, op_mb(.RAX, 10u8), 64u16), ctx)? == .Unimplemented { rip: 0x3030u64, mnemonic: .Jmp }
+
+        // Direct `.FarBranch` is `#UD` in 64-bit mode; invalid operand forms stay `.Unimplemented`.
+        assert step_detail(mut cpu, mk_call_jmp(0x3040u64, 5u8, .Call, x86_ir.Operand.far_branch(cs, 0x1000u64, 32u16), 32u16), ctx)? == .Ud2 { rip: 0x3040u64 }
+        assert step_detail(mut cpu, mk0(.Call), ctx)? == .Unimplemented { rip: TEST_BASE_IP, mnemonic: .Call }
+        assert step_detail(mut cpu, mk_call_jmp(0x3050u64, 2u8, .Call, op_r(.EAX), 32u16), ctx)? == .Unimplemented { rip: 0x3050u64, mnemonic: .Call }
+        assert step_detail(mut cpu, mk_call_jmp(0x3060u64, 2u8, .Jmp, op_r(.FS), 16u16), ctx)? == .Unimplemented { rip: 0x3060u64, mnemonic: .Jmp }
+        assert step_detail(mut cpu, mk_call_jmp(0x3070u64, 2u8, .Jmp, op_mb(.RAX, 3u8), 0u16), ctx)? == .Unimplemented { rip: 0x3070u64, mnemonic: .Jmp }
+        assert step_detail(mut cpu, mk_call_jmp(0x3074u64, 2u8, .Jmp, op_mb(.RAX, 0u8), 32u16), ctx)? == .Unimplemented { rip: 0x3074u64, mnemonic: .Jmp }
+        // Public `exec_int` exposes the same segment `mov` success and `mov cs` `#UD` stop.
+        assert exec_int(mut cpu, mk2(.Mov, op_r(.EAX), op_r(.CS)), 0x3078u64, 0x307Au64, ctx)? == .Some(.Step)
+        assert cpu.read_gpr(.RAX) == cs.to_u64() && cpu.rip == 0x307Au64
+        assert exec_int(mut cpu, mk2(.Mov, op_r(.CS), op_r(.AX)), 0x307Au64, 0x307Cu64, ctx)? == .Some(.Ud2 { rip: 0x307Au64 })
+
+        // Null and wrapping far pointer addresses fail cleanly without modifying RIP/RSP.
+        cpu.write_gpr(.RAX, 0u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x3080u64, 3u8, .Jmp, op_mb(.RAX, 10u8), 64u16), ctx)) == .Err(.NullAddress)
+        assert cpu.rip == 0x3080u64
+        cpu.write_gpr(.RAX, std.u64.MAX - 2u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x3090u64, 3u8, .Jmp, op_mb(.RAX, 4u8), 16u16), ctx)) == .Err(.Fault)
+        assert cpu.rip == 0x3090u64
+        cpu.write_gpr(.RAX, std.u64.MAX - 8u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x30A0u64, 3u8, .Jmp, op_mb(.RAX, 10u8), 64u16), ctx)) == .Err(.Fault)
+        assert cpu.rip == 0x30A0u64
+
+        // Far `call` stack faults preserve RSP and RIP.
+        port_guest_mem.wr_u16(p64 + 8u64, cs)?
+        cpu.write_gpr(.RAX, p64)
+        cpu.write_gpr(.RSP, 16u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x30B0u64, 3u8, .Call, op_mb(.RAX, 10u8), 64u16), ctx)) == .Err(.NullAddress)
+        assert cpu.read_gpr(.RSP) == 16u64 && cpu.rip == 0x30B0u64
+        cpu.write_gpr(.RSP, 4u64)
+        assert (try step_detail(mut cpu, mk_call_jmp(0x30C0u64, 3u8, .Call, op_mb(.RAX, 10u8), 64u16), ctx)) == .Err(.Fault)
+        assert cpu.read_gpr(.RSP) == 4u64 && cpu.rip == 0x30C0u64
+
+        free_scratch(base, len)?
+    }
+}

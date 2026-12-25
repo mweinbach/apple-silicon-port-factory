@@ -333,21 +333,8 @@ priv fn step_core_detail(
             cpu.rip = next_ip
             return .Some(.Syscall { next_rip: next_ip })
         }
-        .Call => {
-            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
-            if is_host_target(target) {
-                cpu.rip = next_ip
-                return .Some(.HostCall { target_va: target, return_rip: next_ip })
-            }
-            let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - 8u64
-            write_mem(new_rsp, 64u32, next_ip, ctx.tso)?
-            cpu.write_gpr(.RSP, new_rsp)
-            cpu.rip = target
-            return .Some(.Step)
-        }
-        .Jmp => {
-            let target = branch_target(cpu, insn, 0, next_ip, ctx)?
-            return .Some(handle_tail_target_detail(mut cpu, target, ctx, is_host_target)?)
+        .Call | .Jmp => {
+            return .Some(exec_call_or_jmp(mut cpu, insn, cur_ip, next_ip, ctx, is_host_target)?)
         }
         .Ret => {
             let rsp = cpu.gpr[x86_cpu.GPR_RSP]

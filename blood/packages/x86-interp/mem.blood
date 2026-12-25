@@ -350,7 +350,8 @@ pub fn op_addr(
     eff_addr(cpu, insn.op(index).mem, insn.addr_size_bits, next_ip, ctx)
 }
 
-/// Resolve a `call`/`jmp`/`jcc` target operand (direct `NearBranch` or indirect reg/mem).
+/// Resolve a `call`/`jmp`/`jcc` target operand (direct `NearBranch`, indirect near
+/// 16/64-bit reg/mem, or the offset portion of an indirect far `m16:{16,32,64}` pointer).
 pub fn branch_target(
     cpu: x86_cpu.Cpu,
     insn: x86_ir.DecodedInsn,
@@ -359,9 +360,16 @@ pub fn branch_target(
     ctx: InterpCtx,
 ) -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let op = insn.op(index)
+    let far_bits = far_mem_offset_bits(op)
+    if far_bits != 0u32 {
+        let addr = eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ctx)
+        return read_mem(addr, far_bits, ctx.tso)? & width_mask(far_bits)
+    }
+    let bits = near_branch_bits(insn, index)
     match op.kind {
-        .NearBranch | .Imm => op.imm
-        _ => read_op(cpu, insn, index, 64u32, next_ip, ctx)?
+        .NearBranch | .Imm => op.imm & width_mask(bits)
+        .FarBranch => op.imm & width_mask(if op.width_bits != 0u16 { op.width_bits.to_u32() } else { 64u32 })
+        _ => read_op(cpu, insn, index, bits, next_ip, ctx)?
     }
 }
 

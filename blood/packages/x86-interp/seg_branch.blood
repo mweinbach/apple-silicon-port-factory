@@ -1,0 +1,322 @@
+/// Segment-register `MOV`/`PUSH`/`POP` and 16-bit / far `CALL`/`JMP` execution
+/// helpers for 64-bit mode (Intel SDM Vol. 2A/2B).
+///
+/// `x86_cpu.Cpu` (`0x390` bytes, ABI-matched to `crates/x86-runtime/src/emu/cpu.rs`)
+/// contains no mutable segment-selector fields. Reads return the canonical Windows x64
+/// user-mode selectors (`CS = 0x0033`, `DS = ES = SS = GS = 0x002B`, `FS = 0x0053`,
+/// matching `win32_abi_core.DEFAULT_USER_CS`, `DEFAULT_USER_SS`, `x86_eh.DEFAULT_USER_FS`,
+/// and `crates/x86-runtime/src/emu/eh.rs`). Loads into `ES`/`SS`/`DS`/`FS`/`GS` match
+/// Rust's `Cpu::set_reg` no-op semantics after performing the architectural memory/stack
+/// read and `RSP` update, leaving `ctx.fs_base`, `ctx.gs_base`, and `cpu.jx.teb` intact;
+/// loading `CS` or pushing/popping `ES`/`CS`/`SS`/`DS` raises `#UD` (`StepStop.Ud2`).
+namespace x86_interp
+
+// Canonical Windows x64 ring-3 `FS` selector (`KGDT64_R3_CMTEB | 3`), matching `x86_eh`.
+priv const DEFAULT_USER_FS: u16 = 0x0053u16
+
+// Return the canonical Windows x64 user-mode selector for architectural segment register `seg`.
+priv fn default_seg_selector(seg: x86_ir.Reg) -> u16 {
+    match seg {
+        .CS => win32_abi_core.DEFAULT_USER_CS
+        .FS => DEFAULT_USER_FS
+        .ES | .SS | .DS | .GS => win32_abi_core.DEFAULT_USER_SS
+        _ => 0u16
+    }
+}
+
+/// Execute `PUSH FS` / `PUSH GS` (`0F A0` / `0F A8`, 16-bit with `0x66`, 64-bit default).
+/// Rejects `ES`/`CS`/`SS`/`DS` with `.Ud2` (`#UD` in 64-bit mode) and returns `.None`
+/// for non-segment registers.
+@overflow(wrap)
+priv fn exec_push_seg(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_seg() {
+        return .None
+    }
+    if op0.reg != .FS && op0.reg != .GS {
+        cpu.rip = cur_ip
+        return .Some(.Ud2 { rip: cur_ip })
+    }
+    // `Reg.{FS,GS}.bit_width()` is always 16, so select 16 vs 64 from `op_size_bits`.
+    let bits = if insn.op_size_bits == 16u16 { 16u32 } else { 64u32 }
+    let sel = default_seg_selector(op0.reg).to_u64()
+    let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - (bits / 8u32).to_u64()
+    write_mem(new_rsp, bits, sel, ctx.tso)?
+    cpu.write_gpr(.RSP, new_rsp)
+    cpu.rip = next_ip
+    .Some(.Step)
+}
+
+/// Execute `POP FS` / `POP GS` (`0F A1` / `0F A9`, 16-bit with `0x66`, 64-bit default).
+/// Reads 2 or 8 bytes, advances `RSP`, and preserves `ctx.fs_base`/`ctx.gs_base`/`cpu.jx.teb`.
+/// Rejects `ES`/`CS`/`SS`/`DS` with `.Ud2` (`#UD` in 64-bit mode) and returns `.None`
+/// for non-segment registers.
+@overflow(wrap)
+priv fn exec_pop_seg(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let op0 = insn.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_seg() {
+        return .None
+    }
+    if op0.reg != .FS && op0.reg != .GS {
+        cpu.rip = cur_ip
+        return .Some(.Ud2 { rip: cur_ip })
+    }
+    let bits = if insn.op_size_bits == 16u16 { 16u32 } else { 64u32 }
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    let _ = read_mem(rsp, bits, ctx.tso)?
+    cpu.write_gpr(.RSP, rsp + (bits / 8u32).to_u64())
+    cpu.rip = next_ip
+    .Some(.Step)
+}
+
+/// Execute `MOV r16/r32/r64/m16, Sreg` (`0x8C /r`) and `MOV Sreg, r16/r32/r64/m16`
+/// (`0x8E /r`). Returns `.None` for non-segment operands (e.g. `CR*`/`DR*`) or invalid
+/// operand combinations, and `.Some(.Ud2 { rip: cur_ip })` when loading `CS`.
+priv fn exec_mov_seg(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+) -> Option<StepStop> needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    if insn.op_count < 2u8 {
+        return .None
+    }
+    let op0 = insn.op(0u8)
+    let op1 = insn.op(1u8)
+    if op1.kind == .Reg && op1.reg.is_seg() {
+        let sel = default_seg_selector(op1.reg).to_u64()
+        if op0.kind == .Reg && op0.reg.is_gpr() {
+            let rw = op0.reg.bit_width()
+            if rw != 16u16 && rw != 32u16 && rw != 64u16 {
+                return .None
+            }
+            // `write_gpr` preserves bits 63:16 for `r16` and zero-extends `r32`/`r64`.
+            cpu.write_gpr(op0.reg, sel)
+            cpu.rip = next_ip
+            return .Some(.Step)
+        }
+        if op0.kind == .Mem {
+            // `0x8C /r` always performs a 2-byte memory store regardless of operand size.
+            let addr = op_addr(cpu, insn, 0u8, next_ip, ctx)
+            write_mem(addr, 16u32, sel, ctx.tso)?
+            cpu.rip = next_ip
+            return .Some(.Step)
+        }
+        return .None
+    }
+    if op0.kind == .Reg && op0.reg.is_seg() {
+        let valid_reg = op1.kind == .Reg && op1.reg.is_gpr() && op1.reg.bit_width() >= 16u16
+        if !valid_reg && op1.kind != .Mem {
+            return .None
+        }
+        if op0.reg == .CS {
+            cpu.rip = cur_ip
+            return .Some(.Ud2 { rip: cur_ip })
+        }
+        if op1.kind == .Mem {
+            // `0x8E /r` always reads 2 bytes from memory regardless of operand size.
+            let addr = op_addr(cpu, insn, 1u8, next_ip, ctx)
+            let _ = read_mem(addr, 16u32, ctx.tso)?
+        } else {
+            let _ = cpu.read_gpr(op1.reg) & 0xFFFFu64
+        }
+        cpu.rip = next_ip
+        return .Some(.Step)
+    }
+    .None
+}
+
+/// Return the offset width in bits (`16`, `32`, or `64`) when `op` is an indirect far
+/// pointer memory operand `m16:{16,32,64}` (`4`, `6`, or `10` bytes, matching the
+/// `LSS`/`LFS`/`LGS` encoding in `x86_decode_ext`), or `0` otherwise.
+priv fn far_mem_offset_bits(op: x86_ir.Operand) -> u32 {
+    if op.kind != .Mem {
+        return 0u32
+    }
+    let sz: u16 = if op.mem.size_bytes != 0u8 {
+        op.mem.size_bytes.to_u16()
+    } else if (op.width_bits & 7u16) == 0u16 {
+        op.width_bits >> 3
+    } else {
+        0u16
+    }
+    match sz {
+        4u16 => 16u32
+        6u16 => 32u32
+        10u16 => 64u32
+        _ => 0u32
+    }
+}
+
+/// Return the near-branch operand width (`16` or `64` bits) in 64-bit mode.
+priv fn near_branch_bits(insn: x86_ir.DecodedInsn, index: u8) -> u32 {
+    let op = insn.op(index)
+    if insn.op_size_bits == 16u16 {
+        return 16u32
+    }
+    match op.kind {
+        .NearBranch | .Imm => if op.width_bits == 16u16 { 16u32 } else { 64u32 }
+        .Reg => if op.reg.bit_width() == 16u16 { 16u32 } else { 64u32 }
+        .Mem => if op.mem.size_bytes == 2u8 || (op.mem.size_bytes == 0u8 && op.width_bits == 16u16) {
+            16u32
+        } else {
+            64u32
+        }
+        _ => 64u32
+    }
+}
+
+/// Read an unaligned far pointer `m16:{16,32,64}` from `addr`: little-endian offset of
+/// width `off_bits` at `addr` followed immediately by the 2-byte segment selector.
+@overflow(wrap)
+priv fn read_far_ptr(
+    addr: u64,
+    off_bits: u32,
+    tso: bool,
+) -> (u64, u16) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let off_bytes = (off_bits / 8u32).to_u64()
+    if addr == 0u64 {
+        fail .NullAddress
+    }
+    if addr > std.u64.MAX - (off_bytes + 1u64) {
+        fail .Fault
+    }
+    let offset = read_mem(addr, off_bits, tso)? & width_mask(off_bits)
+    let selector = read_mem(addr + off_bytes, 16u32, tso)?.to_u16()
+    (offset, selector)
+}
+
+@overflow(wrap)
+priv fn exec_far_call_or_jmp(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    far_bits: u32,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let mn = insn.mnemonic
+    let off_bytes = (far_bits / 8u32).to_u64()
+    let addr = op_addr(cpu, insn, 0u8, next_ip, ctx)
+    let (offset, selector) = read_far_ptr(addr, far_bits, ctx.tso)?
+    if (selector & 0xFFFCu16) == 0u16 {
+        cpu.rip = cur_ip
+        return .GeneralProtection { rip: cur_ip }
+    }
+    if selector != win32_abi_core.DEFAULT_USER_CS {
+        // Cross-mode or non-64-bit `CS` transitions (e.g. `0x23` compat mode) are unsupported.
+        cpu.rip = cur_ip
+        return .Unimplemented { rip: cur_ip, mnemonic: mn }
+    }
+    if mn == .Call {
+        if is_host_target(offset) {
+            cpu.rip = next_ip
+            return .HostCall { target_va: offset, return_rip: next_ip }
+        }
+        let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        let rsp_cs = rsp - off_bytes
+        let rsp_ip = rsp_cs - off_bytes
+        if rsp == 0u64 || rsp_cs == 0u64 || rsp_ip == 0u64 {
+            fail .NullAddress
+        }
+        let max_start = std.u64.MAX - (off_bytes - 1u64)
+        if rsp_cs > max_start || rsp_ip > max_start {
+            fail .Fault
+        }
+        // Intel SDM 64-bit far `CALL`: push zero-padded `CS`, then truncated/full `RIP`.
+        let cs = win32_abi_core.DEFAULT_USER_CS.to_u64()
+        write_mem(rsp_cs, far_bits, cs, ctx.tso)?
+        write_mem(rsp_ip, far_bits, next_ip & width_mask(far_bits), ctx.tso)?
+        cpu.write_gpr(.RSP, rsp_ip)
+        cpu.rip = offset
+        return .Step
+    }
+    handle_tail_target_detail(mut cpu, offset, ctx, is_host_target)?
+}
+
+/// Execute near (16- or 64-bit) and indirect far (`m16:{16,32,64}`) `CALL`/`JMP`.
+@overflow(wrap)
+priv fn exec_call_or_jmp(
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    cur_ip: u64,
+    next_ip: u64,
+    ctx: InterpCtx,
+    is_host_target: u64 -> bool,
+) -> StepStop needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let mn = insn.mnemonic
+    if insn.op_count == 0u8 {
+        cpu.rip = cur_ip
+        return .Unimplemented { rip: cur_ip, mnemonic: mn }
+    }
+    let op = insn.op(0u8)
+    let far_bits = far_mem_offset_bits(op)
+    if far_bits != 0u32 {
+        return exec_far_call_or_jmp(mut cpu, insn, cur_ip, next_ip, far_bits, ctx, is_host_target)?
+    }
+    match op.kind {
+        .FarBranch => {
+            // Direct far `CALL`/`JMP ptr16:*` (`0x9A`/`0xEA`) is `#UD` in 64-bit mode.
+            cpu.rip = cur_ip
+            return .Ud2 { rip: cur_ip }
+        }
+        .NearBranch | .Imm => {}
+        .Reg => {
+            let rw = op.reg.bit_width()
+            if !op.reg.is_gpr() || (rw != 16u16 && rw != 64u16) {
+                cpu.rip = cur_ip
+                return .Unimplemented { rip: cur_ip, mnemonic: mn }
+            }
+        }
+        .Mem => {
+            let sb = op.mem.size_bytes
+            if sb != 0u8 && sb != 2u8 && sb != 8u8 {
+                cpu.rip = cur_ip
+                return .Unimplemented { rip: cur_ip, mnemonic: mn }
+            }
+            if sb == 0u8 && op.width_bits != 0u16 && op.width_bits != 16u16 && op.width_bits != 64u16 {
+                cpu.rip = cur_ip
+                return .Unimplemented { rip: cur_ip, mnemonic: mn }
+            }
+            if sb == 0u8 && op.width_bits == 0u16 && insn.op_size_bits != 0u16
+                && insn.op_size_bits != 16u16 && insn.op_size_bits != 64u16
+            {
+                cpu.rip = cur_ip
+                return .Unimplemented { rip: cur_ip, mnemonic: mn }
+            }
+        }
+        .None => {
+            cpu.rip = cur_ip
+            return .Unimplemented { rip: cur_ip, mnemonic: mn }
+        }
+    }
+    let target = branch_target(cpu, insn, 0u8, next_ip, ctx)?
+    if mn == .Call {
+        if is_host_target(target) {
+            cpu.rip = next_ip
+            return .HostCall { target_va: target, return_rip: next_ip }
+        }
+        let bits = near_branch_bits(insn, 0u8)
+        let push_bytes = (bits / 8u32).to_u64()
+        let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - push_bytes
+        write_mem(new_rsp, bits, next_ip & width_mask(bits), ctx.tso)?
+        cpu.write_gpr(.RSP, new_rsp)
+        cpu.rip = target
+        return .Step
+    }
+    handle_tail_target_detail(mut cpu, target, ctx, is_host_target)?
+}

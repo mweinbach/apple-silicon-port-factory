@@ -847,22 +847,22 @@ priv fn exec_int_detail(
             cpu.write_gpr(.AL, v)
         }
         .Push => {
-            let bits = if insn.op_size_bits == 16u16 || op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
             let op0 = insn.op(0)
             if op0.kind == .Reg && !op0.reg.is_gpr() {
-                return .None
+                return exec_push_seg(mut cpu, insn, cur_ip, next_ip, ctx)?
             }
+            let bits = if insn.op_size_bits == 16u16 || op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
             let v = read_op(cpu, insn, 0, bits, next_ip, ctx)?
             let new_rsp = cpu.gpr[x86_cpu.GPR_RSP] - (bits / 8u32).to_u64()
             write_mem(new_rsp, bits, v, ctx.tso)?
             cpu.write_gpr(.RSP, new_rsp)
         }
         .Pop => {
-            let bits = if op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
             let op0 = insn.op(0)
             if op0.kind == .Reg && !op0.reg.is_gpr() {
-                return .None
+                return exec_pop_seg(mut cpu, insn, cur_ip, next_ip, ctx)?
             }
+            let bits = if op_bits(insn, 0) == 16u32 { 16u32 } else { 64u32 }
             let rsp = cpu.gpr[x86_cpu.GPR_RSP]
             let v = read_mem(rsp, bits, ctx.tso)?
             cpu.write_gpr(.RSP, rsp + (bits / 8u32).to_u64())
@@ -881,7 +881,7 @@ priv fn exec_int_detail(
             let op0 = insn.op(0)
             let op1 = insn.op(1)
             if (op0.kind == .Reg && !op0.reg.is_gpr()) || (op1.kind == .Reg && !op1.reg.is_gpr()) {
-                return .None
+                return if mn == .Mov { exec_mov_seg(mut cpu, insn, cur_ip, next_ip, ctx)? } else { .None }
             }
             let bits = op_bits(insn, 0)
             let v = read_op(cpu, insn, 1, bits, next_ip, ctx)?
