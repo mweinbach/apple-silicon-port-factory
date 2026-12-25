@@ -8,7 +8,7 @@
 /// `ndfapi`, `netutils`, `tapi32`, `wsnmp32`).
 namespace win32_t3_net_ras_2
 
-@derive(Copy, Default, Eq)
+@derive(Default, Eq)
 priv struct MockCfg {
     pub tid: u32 = 100u32
     pub valid_cb: u64 = 0x0000_0000_4400_1000u64
@@ -25,11 +25,37 @@ priv struct MockCfg {
     pub hwnd_tok: u64 = 7u64
     pub valid_event: u64 = 0x3000u64
     pub has_dlg_res: bool = false
+    pub sim_base: u64 = 0u64
+    pub sim_rw_len: u64 = 0u64
+    pub sim_back: u64 = 0u64
 }
 
-priv layer MockHost(cfg: MockCfg): NetRas2Host {
+priv fn sim_map(cfg: MockCfg, addr: u64, len: u64) -> Option<u64> {
+    if cfg.sim_base == 0u64 { return .Some(addr) }
+    if addr < cfg.sim_base || addr >= cfg.sim_base + 0x2000u64 { return .Some(addr) }
+    let off = addr - cfg.sim_base
+    if off > cfg.sim_rw_len || len > cfg.sim_rw_len - off { return .None }
+    .Some(cfg.sim_back + off)
+}
+
+priv layer MockHost(move cfg: MockCfg): NetRas2Host needs { port_guest_mem.GuestMemSys } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        is_valid_guest_span(addr, len)
+        if !is_valid_guest_span(addr, len) { return false }
+        sim_map(cfg, addr, len).is_some()
+    }
+    fn read_guest(addr: u64, mut dst: [u8]) -> bool {
+        let n = dst.len()
+        if n == 0u64 { return true }
+        if !is_valid_guest_span(addr, n) { return false }
+        let .Some(real) = sim_map(cfg, addr, n) else { return false }
+        (try port_guest_mem.read_into(real, mut dst)).is_ok()
+    }
+    fn write_guest(addr: u64, src: [u8]) -> bool {
+        let n = src.len()
+        if n == 0u64 { return true }
+        if !is_valid_guest_span(addr, n) { return false }
+        let .Some(real) = sim_map(cfg, addr, n) else { return false }
+        (try port_guest_mem.write_from(real, src)).is_ok()
     }
     fn is_valid_callback(addr: u64) -> bool {
         addr != 0u64 && addr == cfg.valid_cb
@@ -662,5 +688,37 @@ test "register_mpr_replacements registers and dispatches 13 mpr exports opt-in" 
         }
         st.destroy()
         assert dispatch_va(mut st, MPR_REPL_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "netutils NetpIsRemote uses host read_guest/write_guest across subpage boundary" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        let back = t_alloc(mut st, 0x1000u64)
+        let flag = t_alloc(mut st, 4u64)
+        let out = t_alloc(mut st, 64u64)
+        let sim_base: u64 = 0x0000_0000_2000_0000u64
+        let guard = sim_base + 0x1000u64
+        // Unterminated "host" right before simulated guard page.
+        wr_u16(back + 0xFF8u64, 104u16)
+        wr_u16(back + 0xFFAu64, 111u16)
+        wr_u16(back + 0xFFCu64, 115u16)
+        wr_u16(back + 0xFFEu64, 116u16)
+        provide { MockHost(MockCfg { sim_base, sim_rw_len: 0x1000u64, sim_back: back }) } {
+            wr_u32(flag, 0x7777_7777u32)
+            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", guard - 8u64, flag, out, 32u64, [0u64]) == ERR_NOACCESS.to_u64()
+            assert rd_u32(flag) == 0x7777_7777u32
+            // Empty L"" at guard - 2 succeeds without crossing guard.
+            wr_u16(back + 0xFFEu64, 0u16)
+            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", guard - 2u64, flag, out, 32u64, [0u64]) == 0u64
+            assert rd_u32(flag) == 0u32
+            // Output writes via write_guest at guard - 4 and guard - 12 succeed; guard - 10 fails.
+            let abc = t_wstr(mut st, "abc")
+            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", abc, flag, guard - 10u64, 16u64, [0u64]) == ERR_NOACCESS.to_u64()
+            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", abc, guard - 4u64, guard - 16u64, 16u64, [0u64]) == 0u64
+            assert rd_u32(back + 0xFFCu64) == 0xFFFF_FFFFu32
+            assert read_wide_z(back + 0xFF0u64, 16u64) == r"\\abc"
+        }
+        st.destroy()
     }
 }

@@ -436,16 +436,16 @@ priv fn nu_list_traverse(
     if reserved != 0u64 || flags != 0u32 || !accessible(list_va, 8u64, true) {
         return 0u64
     }
-    let cur = rd_u64(list_va)
-    if cur == 0u64 || !accessible(cur, 2u64, false) { return 0u64 }
-    if rd_u16(cur) == 0u16 { return 0u64 }
+    let .Some(cur) = safe_rd_u64(list_va) else { return 0u64 }
+    if cur == 0u64 { return 0u64 }
+    if (safe_rd_u16(cur) ?? 0u16) == 0u16 { return 0u64 }
     let len: u64 = 0u64
     while len < DEFAULT_MAX_STR_LEN {
         let .Some(p) = checked_add64(cur, len * 2u64) else { return 0u64 }
-        if !accessible(p, 2u64, false) { return 0u64 }
-        if rd_u16(p) == 0u16 {
+        let .Some(u) = safe_rd_u16(p) else { return 0u64 }
+        if u == 0u16 {
             let .Some(nxt) = checked_add64(cur, (len + 1u64) * 2u64) else { return 0u64 }
-            wr_u64(list_va, nxt)
+            if !safe_wr_u64(list_va, nxt) { return 0u64 }
             return cur
         }
         len += 1u64
@@ -532,8 +532,7 @@ priv fn nu_list_canonicalize(
     type_cap: u32,
     flags: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
-    if !accessible(count_va, 4u64, true) { return ERR_INVALID_PARAMETER }
-    wr_u32(count_va, 0u32)
+    if !safe_wr_u32(count_va, 0u32) { return ERR_INVALID_PARAMETER }
     if source_va == 0u64 || (flags & ~(NU_NAME_LM2 | 0xFFFu32)) != 0u32 {
         return ERR_INVALID_PARAMETER
     }
@@ -600,13 +599,19 @@ priv fn nu_list_canonicalize(
     if kinds.len() > 0u64 && !accessible_units(types_va, kinds.len(), 4u64, true) {
         return ERR_INVALID_PARAMETER
     }
+    let out_raw = std.bytes.Bytes.with_capacity(output.len() * 2u64)
     for i in 0u64..output.len() {
-        wr_u16(out_va + i * 2u64, output[i])
+        out_raw.push_u16_le(output[i])
     }
-    for i in 0u64..kinds.len() {
-        wr_u32(types_va + i * 4u64, kinds[i])
+    if !safe_wr_bytes(out_va, out_raw.view_of()) { return ERR_INVALID_PARAMETER }
+    if kinds.len() > 0u64 {
+        let k_raw = std.bytes.Bytes.with_capacity(kinds.len() * 4u64)
+        for i in 0u64..kinds.len() {
+            k_raw.push_u32_le(kinds[i])
+        }
+        if !safe_wr_bytes(types_va, k_raw.view_of()) { return ERR_INVALID_PARAMETER }
     }
-    wr_u32(count_va, total)
+    if !safe_wr_u32(count_va, total) { return ERR_INVALID_PARAMETER }
     ERR_SUCCESS
 }
 
@@ -619,25 +624,27 @@ priv fn nu_is_remote_write_outputs(
 ) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
     if !accessible(local_or_remote_va, 4u64, true) { return ERR_NOACCESS }
     if canon_va == 0u64 {
-        wr_u32(local_or_remote_va, result_flag)
+        if !safe_wr_u32(local_or_remote_va, result_flag) { return ERR_NOACCESS }
         return ERR_SUCCESS
     }
     let needed_units = canon_bare.len() + 3u64
     if canon_len.to_u64() < needed_units {
-        wr_u32(local_or_remote_va, result_flag)
+        if !safe_wr_u32(local_or_remote_va, result_flag) { return ERR_NOACCESS }
         return ERR_INVALID_PARAMETER
     }
     let .Some(out_bytes) = checked_mul64(needed_units, 2u64) else {
         return ERR_INVALID_PARAMETER
     }
     if !accessible(canon_va, out_bytes, true) { return ERR_NOACCESS }
-    wr_u32(local_or_remote_va, result_flag)
-    wr_u16(canon_va, U16_BSLASH)
-    wr_u16(canon_va + 2u64, U16_BSLASH)
+    let out_raw = std.bytes.Bytes.with_capacity(out_bytes)
+    out_raw.push_u16_le(U16_BSLASH)
+    out_raw.push_u16_le(U16_BSLASH)
     for i in 0u64..canon_bare.len() {
-        wr_u16(canon_va + (2u64 + i) * 2u64, canon_bare[i])
+        out_raw.push_u16_le(canon_bare[i])
     }
-    wr_u16(canon_va + (2u64 + canon_bare.len()) * 2u64, 0u16)
+    out_raw.push_u16_le(0u16)
+    if !safe_wr_bytes(canon_va, out_raw.view_of()) { return ERR_NOACCESS }
+    if !safe_wr_u32(local_or_remote_va, result_flag) { return ERR_NOACCESS }
     ERR_SUCCESS
 }
 
@@ -666,8 +673,7 @@ priv fn nu_is_remote(
     }
     let .Some(raw_units) = move raw_opt else {
         if canon_va == 0u64 || (flags & 1u32) == 0u32 {
-            if !accessible(local_or_remote_va, 4u64, true) { return ERR_NOACCESS }
-            wr_u32(local_or_remote_va, 0u32)
+            if !safe_wr_u32(local_or_remote_va, 0u32) { return ERR_NOACCESS }
             return ERR_SUCCESS
         }
         let loc = nu_local_computer_units()

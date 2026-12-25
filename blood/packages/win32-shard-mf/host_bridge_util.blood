@@ -549,6 +549,21 @@ priv fn wmf_mf_op_hr_ptr(
     .Some((wmf_i32_lo(r0), port_guest_mem.GuestMemSys.rd_u64(sc.0)))
 }
 
+/// `MFCreateAttributes(IMFAttributes **ppMFAttributes, UINT32 cInitialSize)`
+/// receives the output pointer first, unlike `MFCreateMemoryBuffer`.
+priv fn wmf_mf_create_attributes(
+    initial_size: u32,
+) -> Option<(i32, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(64u64) else { return .Some((WMF_E_OUTOFMEMORY, 0u64)) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let args: [u64; 2] = [sc.0, initial_size.to_u64()]
+    let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_MF_MEDIA_OP, 2u64, args) else {
+        return .None
+    }
+    .Some((wmf_i32_lo(r0), port_guest_mem.GuestMemSys.rd_u64(sc.0)))
+}
+
 // ---------------------------------------------------------------------------
 // Allocators, BSTR, VARIANT/PROPVARIANT, COM, GIT, Shared handles
 // ---------------------------------------------------------------------------

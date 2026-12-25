@@ -41,6 +41,9 @@ priv struct MockState {
     dhcp_cb_status: u64
     dhcp_cb_ctx: u64
     dhcp_cb_calls: u32
+    sim_base: u64
+    sim_rw_len: u64
+    sim_back: u64
 }
 
 priv fn mock_state_new() -> MockState {
@@ -68,6 +71,9 @@ priv fn mock_state_new() -> MockState {
         dhcp_cb_status: 99u64
         dhcp_cb_ctx: 0u64
         dhcp_cb_calls: 0u32
+        sim_base: 0u64
+        sim_rw_len: 0u64
+        sim_back: 0u64
     }
 }
 
@@ -81,11 +87,37 @@ priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockState>>) {
     std.sync.Shared.release_mutex(move m)
 }
 
-priv layer MockDnsHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): DnsapiExtHost {
+priv fn mock_sim_map(shared: std.sync.Shared<std.sync.Mutex<MockState>>, addr: u64, len: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(shared) { mut s =>
+        if s.sim_base == 0u64 || addr < s.sim_base || addr >= s.sim_base + 0x2000u64 {
+            return .Some(addr)
+        }
+        let off = addr - s.sim_base
+        if off > s.sim_rw_len || len > s.sim_rw_len - off { return .None }
+        .Some(s.sim_back + off)
+    }
+}
+
+priv layer MockDnsHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): DnsapiExtHost needs { port_guest_mem.GuestMemSys } {
     defer release_mock(move shared)
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
-        guest_span_ok(addr, len)
+        if !guest_span_ok(addr, len) { return false }
+        mock_sim_map(shared, addr, len).is_some()
+    }
+    fn read_guest(addr: u64, mut dst: [u8]) -> bool {
+        let n = dst.len()
+        if n == 0u64 { return true }
+        if !guest_span_ok(addr, n) { return false }
+        let .Some(real) = mock_sim_map(shared, addr, n) else { return false }
+        (try port_guest_mem.read_into(real, mut dst)).is_ok()
+    }
+    fn write_guest(addr: u64, src: [u8]) -> bool {
+        let n = src.len()
+        if n == 0u64 { return true }
+        if !guest_span_ok(addr, n) { return false }
+        let .Some(real) = mock_sim_map(shared, addr, n) else { return false }
+        (try port_guest_mem.write_from(real, src)).is_ok()
     }
     fn valid_callback(fn_va: u64) -> bool {
         std.sync.Shared.with_mutex(shared) { mut s => s.valid_cbs.contains(fn_va) }
@@ -768,5 +800,37 @@ test "fail-closed Unavailable host rejects registry/scm writes and unverified ca
         assert get_last_err() == DNS_ERROR_NO_DNS_SERVERS
         let _ = (try h.destroy()).is_ok()
         st.destroy()
+    }
+}
+
+test "dnsapi policy reads wide strings through host read_guest across subpage boundary" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let .Ok(back) = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 0x1000u64)) else { assert false; return }
+        let sim_base: u64 = 0x0000_0000_2200_0000u64
+        let guard = sim_base + 0x1000u64
+        // Unterminated L"AB" right before simulated PAGE_NOACCESS page.
+        let _ = guest_wr_u16(back + 0xFFCu64, 65u16)
+        let _ = guest_wr_u16(back + 0xFFEu64, 66u16)
+        let ms = mock_state_new()
+        ms.sim_base = sim_base
+        ms.sim_rw_len = 0x1000u64
+        ms.sim_back = back
+        let shared = std.sync.Shared.new_mutex(move ms)
+        let layer_ref = shared.share()
+        provide { MockDnsHost(move layer_ref) } {
+            set_last_err(0u32)
+            assert dns_is_dynamic_registration_enabled(guard - 4u64) == 0u32
+            assert get_last_err() == ERR_INVALID_PARAMETER
+            // Terminated L"A" right before guard (4 bytes) succeeds via read_guest.
+            let _ = guest_wr_u16(back + 0xFFEu64, 0u16)
+            assert dns_is_dynamic_registration_enabled(guard - 4u64) == 1u32
+            // DnsQueryConfig writes through write_guest at guard - 4.
+            let _ = guest_wr_u32(back + 0xFF8u64, 4u32)
+            assert query_config_dword(DNS_CONFIG_ADDRESS_REGISTRATION_MAX_COUNT, 0u64, guard - 4u64, guard - 8u64) == ERR_SUCCESS
+            assert (guest_rd_u32(back + 0xFFCu64) ?? 0u32) == 1u32
+        }
+        std.sync.Shared.release_mutex(move shared)
+        let _ = (try h.destroy()).is_ok()
     }
 }

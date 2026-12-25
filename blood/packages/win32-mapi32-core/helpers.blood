@@ -1012,13 +1012,40 @@ priv fn com_call_release(mut state: Mapi32CoreState, obj: u64) -> u32 needs { po
     low_u32(r)
 }
 
+priv fn is_host_builtin_alloc_va(
+    fn_va: u64,
+    name_plain: str,
+    name_stdcall: str,
+) -> bool needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
+    if fn_va <= 0xFFFFu64 || fn_va >= 0xFFFF_0000_0000_0000u64 { return false }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let matched = false
+    let dlls: [str; 2] = ["mapi32.dll", "mapistub.dll"]
+    for i in 0u64..2u64 {
+        if Mapi32CoreHost.get_loaded_module(dlls[i]) is .Some(hmod)
+            && Mapi32CoreHost.is_valid_provider_proc(hmod, fn_va)
+        {
+            if Mapi32CoreHost.get_provider_proc(hmod, .Some(name_plain.clone()), 0u16) == .Some(fn_va)
+                || Mapi32CoreHost.get_provider_proc(hmod, .Some(name_stdcall.clone()), 0u16) == .Some(fn_va)
+            {
+                matched = true
+                break
+            }
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved_err)
+    matched
+}
+
 priv fn call_alloc_buf_cb(
     mut state: Mapi32CoreState,
     fn_va: u64,
     cb: u32,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
     if fn_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
-    if is_builtin_alloc_buf(state, fn_va) {
+    if is_builtin_alloc_buf(state, fn_va)
+        || is_host_builtin_alloc_va(fn_va, "MAPIAllocateBuffer", "MAPIAllocateBuffer@8")
+    {
         return mapi_alloc_buf_inner(mut state, cb)
     }
     let out_va = scratch_alloc(mut state, 8u64)
@@ -1040,7 +1067,9 @@ priv fn call_alloc_more_cb(
     orig: u64,
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
     if fn_va == 0u64 { return .Err(MAPI_E_INVALID_PARAMETER) }
-    if is_builtin_alloc_more(state, fn_va) {
+    if is_builtin_alloc_more(state, fn_va)
+        || is_host_builtin_alloc_va(fn_va, "MAPIAllocateMore", "MAPIAllocateMore@12")
+    {
         return mapi_alloc_more_inner(mut state, cb, orig)
     }
     let out_va = scratch_alloc(mut state, 8u64)
@@ -1061,7 +1090,9 @@ priv fn call_free_buf_cb(
     buf_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost } {
     if fn_va == 0u64 || buf_va == 0u64 { return 0u32 }
-    if is_builtin_free_buf(state, fn_va) {
+    if is_builtin_free_buf(state, fn_va)
+        || is_host_builtin_alloc_va(fn_va, "MAPIFreeBuffer", "MAPIFreeBuffer@4")
+    {
         return mapi_free_buf_inner(mut state, buf_va)
     }
     let .Some(rv) = invoke_fn8(mut state, fn_va, buf_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else { return 0u32 }

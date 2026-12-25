@@ -124,6 +124,57 @@ pub fn accessible_units(addr: u64, count: u64, unit: u64, write: bool) -> bool n
     accessible(addr, total, write)
 }
 
+priv fn safe_rd_u8(addr: u64) -> Option<u8> needs { NetRas2Host } {
+    if addr == 0u64 || checked_add64(addr, 1u64).is_none() { return .None }
+    let b: [u8; 1] = [0u8; 1]
+    if !NetRas2Host.read_guest(addr, mut b) { return .None }
+    .Some(b[0])
+}
+
+priv fn safe_rd_u16(addr: u64) -> Option<u16> needs { NetRas2Host } {
+    if addr == 0u64 || checked_add64(addr, 2u64).is_none() { return .None }
+    let b: [u8; 2] = [0u8; 2]
+    if !NetRas2Host.read_guest(addr, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
+}
+
+priv fn safe_rd_u64(addr: u64) -> Option<u64> needs { NetRas2Host } {
+    if addr == 0u64 || checked_add64(addr, 8u64).is_none() { return .None }
+    let b: [u8; 8] = [0u8; 8]
+    if !NetRas2Host.read_guest(addr, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
+}
+
+priv fn safe_wr_bytes(addr: u64, src: [u8]) -> bool needs { NetRas2Host } {
+    if src.is_empty() { return true }
+    if addr == 0u64 || checked_add64(addr, src.len()).is_none() { return false }
+    NetRas2Host.write_guest(addr, src)
+}
+
+priv fn safe_wr_u32(addr: u64, v: u32) -> bool needs { NetRas2Host } {
+    let b: [u8; 4] = [
+        (v & 0xFFu32).to_u8()
+        ((v >> 8u32) & 0xFFu32).to_u8()
+        ((v >> 16u32) & 0xFFu32).to_u8()
+        ((v >> 24u32) & 0xFFu32).to_u8()
+    ]
+    safe_wr_bytes(addr, b)
+}
+
+priv fn safe_wr_u64(addr: u64, v: u64) -> bool needs { NetRas2Host } {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8()
+        ((v >> 8u64) & 0xFFu64).to_u8()
+        ((v >> 16u64) & 0xFFu64).to_u8()
+        ((v >> 24u64) & 0xFFu64).to_u8()
+        ((v >> 32u64) & 0xFFu64).to_u8()
+        ((v >> 40u64) & 0xFFu64).to_u8()
+        ((v >> 48u64) & 0xFFu64).to_u8()
+        ((v >> 56u64) & 0xFFu64).to_u8()
+    ]
+    safe_wr_bytes(addr, b)
+}
+
 pub fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
     port_guest_mem.GuestMemSys.rd_u8(addr)
 }
@@ -179,8 +230,8 @@ pub fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
 }
 
 pub fn wr_null_ptr(addr: u64) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
-    if addr != 0u64 && accessible(addr, 8u64, true) {
-        wr_u64(addr, 0u64)
+    if addr != 0u64 {
+        let _ = safe_wr_u64(addr, 0u64)
     }
 }
 
@@ -249,8 +300,7 @@ pub fn read_term_ansi_bytes(
     let out: Vec<u8> = []
     for i in 0u64..max_bytes {
         let .Some(p) = checked_add64(addr, i) else { return .Err(ERR_INVALID_ADDRESS) }
-        if !accessible(p, 1u64, false) { return .Err(ERR_INVALID_ADDRESS) }
-        let b = rd_u8(p)
+        let .Some(b) = safe_rd_u8(p) else { return .Err(ERR_INVALID_ADDRESS) }
         if b == 0u8 { return .Ok(move out) }
         out.push(b)
     }
@@ -269,8 +319,7 @@ pub fn read_term_wide_units(
     for i in 0u64..max_units {
         let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERR_NOACCESS) }
         let .Some(p) = checked_add64(addr, off) else { return .Err(ERR_NOACCESS) }
-        if !accessible(p, 2u64, false) { return .Err(ERR_NOACCESS) }
-        let u = rd_u16(p)
+        let .Some(u) = safe_rd_u16(p) else { return .Err(ERR_NOACCESS) }
         if u == 0u16 { return .Ok(move out) }
         out.push(u)
     }
@@ -302,8 +351,7 @@ pub fn read_ansi_z(
     let out: Vec<u8> = []
     for i in 0u64..max_bytes {
         let .Some(p) = checked_add64(addr, i) else { break }
-        if !accessible(p, 1u64, false) { break }
-        let b = rd_u8(p)
+        let .Some(b) = safe_rd_u8(p) else { break }
         if b == 0u8 { break }
         out.push(b)
     }
@@ -320,8 +368,7 @@ pub fn read_wide_z(
     for i in 0u64..max_units {
         let .Some(off) = checked_mul64(i, 2u64) else { break }
         let .Some(p) = checked_add64(addr, off) else { break }
-        if !accessible(p, 2u64, false) { break }
-        let u = rd_u16(p)
+        let .Some(u) = safe_rd_u16(p) else { break }
         if u == 0u16 { break }
         out.push(u)
     }
@@ -337,8 +384,7 @@ pub fn read_wide_units_z(
     for i in 0u64..max_units {
         let .Some(off) = checked_mul64(i, 2u64) else { break }
         let .Some(p) = checked_add64(addr, off) else { break }
-        if !accessible(p, 2u64, false) { break }
-        let u = rd_u16(p)
+        let .Some(u) = safe_rd_u16(p) else { break }
         if u == 0u16 { break }
         out.push(u)
     }
@@ -390,10 +436,12 @@ pub fn write_ansi_trunc(
     if !accessible(dst, cap, true) { return }
     let max_n = cap - 1u64
     let n = min_u64(s.len(), max_n)
+    let buf = std.bytes.Bytes.with_capacity(n + 1u64)
     for i in 0u64..n {
-        wr_u8(dst + i, s.byte(i))
+        buf.push_byte(s.byte(i))
     }
-    wr_u8(dst + n, 0u8)
+    buf.push_byte(0u8)
+    let _ = safe_wr_bytes(dst, buf.view_of())
 }
 
 pub fn write_wide_trunc(
@@ -407,10 +455,12 @@ pub fn write_wide_trunc(
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let max_n = cap - 1u64
     let n = min_u64(units.len(), max_n)
+    let buf = std.bytes.Bytes.with_capacity((n + 1u64) * 2u64)
     for i in 0u64..n {
-        wr_u16(dst + i * 2u64, units[i])
+        buf.push_u16_le(units[i])
     }
-    wr_u16(dst + n * 2u64, 0u16)
+    buf.push_u16_le(0u16)
+    let _ = safe_wr_bytes(dst, buf.view_of())
 }
 
 // ---------------------------------------------------------------------------

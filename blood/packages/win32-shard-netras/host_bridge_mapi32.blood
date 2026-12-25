@@ -466,6 +466,62 @@ priv fn mb_run_resolve_name(
     }
 }
 
+priv fn mb_loaded_module(name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 0] = []
+    let nb = std.bytes.of_str(name)
+    let (r, _) = wb_op_buf(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 4u64, a, nb.view_of(), 0u64, 0u64)?
+    if r.r0 == 0u64 { .None } else { .Some(r.r0) }
+}
+
+priv fn mb_match_proc_va(
+    hmod: u64,
+    fn_va: u64,
+    sc_va: u64,
+    sc_len: u64,
+    name: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_stage_cstr(sc_va, sc_len, name).is_none() { return false }
+    let a: [u64; 2] = [hmod, sc_va]
+    if wb_op(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, a) is .Some(r) {
+        r.r0 == fn_va
+    } else {
+        false
+    }
+}
+
+priv fn mb_classify_alloc_thunk(fn_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if fn_va <= 0xFFFFu64 || fn_va >= 0xFFFF_0000_0000_0000u64 { return win32_mapi32_ext.BUILTIN_ALLOC_NONE }
+    let qa: [u64; 1] = [fn_va]
+    let .Some(mr) = wb_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 5u64, qa) else {
+        return win32_mapi32_ext.BUILTIN_ALLOC_NONE
+    }
+    if mr.r0 == 0u64 || mr.r2 == 0u64 { return win32_mapi32_ext.BUILTIN_ALLOC_NONE }
+    let hmod = mr.r0
+    if mb_loaded_module("mapi32.dll") != .Some(hmod) && mb_loaded_module("mapistub.dll") != .Some(hmod) {
+        return win32_mapi32_ext.BUILTIN_ALLOC_NONE
+    }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_err)
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return win32_mapi32_ext.BUILTIN_ALLOC_NONE }
+    defer wb_scratch_free(sc)
+    if mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIAllocateBuffer")
+        || mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIAllocateBuffer@8")
+    {
+        return win32_mapi32_ext.BUILTIN_ALLOC_BUFFER
+    }
+    if mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIAllocateMore")
+        || mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIAllocateMore@12")
+    {
+        return win32_mapi32_ext.BUILTIN_ALLOC_MORE
+    }
+    if mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIFreeBuffer")
+        || mb_match_proc_va(hmod, fn_va, sc.0, sc.1, "MAPIFreeBuffer@4")
+    {
+        return win32_mapi32_ext.BUILTIN_ALLOC_FREE
+    }
+    win32_mapi32_ext.BUILTIN_ALLOC_NONE
+}
+
 priv layer WaveMapi32ExtHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_mapi32_ext.Mapi32ExtHost needs {
@@ -495,7 +551,7 @@ priv layer WaveMapi32ExtHost(
     fn classify_builtin_alloc(fn_va: u64) -> u32 {
         let base = win32_mapi32_core.DISPATCH_BASE
         let stride = win32_mapi32_core.DISPATCH_STRIDE
-        if fn_va < base || ((fn_va - base) % stride) != 0u64 { return win32_mapi32_ext.BUILTIN_ALLOC_NONE }
+        if fn_va < base || ((fn_va - base) % stride) != 0u64 { return mb_classify_alloc_thunk(fn_va) }
         let id_u = (fn_va - base) / stride
         if id_u > std.u32.MAX.to_u64() { return win32_mapi32_ext.BUILTIN_ALLOC_NONE }
         let id = id_u.to_u32()

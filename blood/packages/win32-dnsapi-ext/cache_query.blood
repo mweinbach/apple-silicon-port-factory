@@ -677,12 +677,11 @@ pub fn parse_resolv_conf() -> ResolvConfig needs { DnsapiExtHost } {
 priv fn write_config_str_w(s: str, buffer: u64, len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(s)
     let needed = low_u32(bytes.len())
-    let avail = guest_rd_u32(len_va) ?? 0u32
-    let _ = guest_wr_u32(len_va, needed)
+    let avail = host_rd_u32(len_va) ?? 0u32
+    let _ = host_wr_u32(len_va, needed)
     if buffer == 0u64 { return ERR_SUCCESS }
     if avail < needed { return ERR_MORE_DATA }
-    if !guest_ok(buffer, bytes.len(), true) { return ERR_INVALID_PARAMETER }
-    let _ = guest_wr_bytes(buffer, bytes.view_of())
+    if !host_wr_bytes(buffer, bytes.view_of()) { return ERR_INVALID_PARAMETER }
     ERR_SUCCESS
 }
 
@@ -690,12 +689,11 @@ priv fn write_config_str_a(s: str, buffer: u64, len_va: u64) -> u32 needs { port
     let raw = std.bytes.of_str(s)
     raw.push(0u8)
     let needed = low_u32(raw.len())
-    let avail = guest_rd_u32(len_va) ?? 0u32
-    let _ = guest_wr_u32(len_va, needed)
+    let avail = host_rd_u32(len_va) ?? 0u32
+    let _ = host_wr_u32(len_va, needed)
     if buffer == 0u64 { return ERR_SUCCESS }
     if avail < needed { return ERR_MORE_DATA }
-    if !guest_ok(buffer, raw.len(), true) { return ERR_INVALID_PARAMETER }
-    let _ = guest_wr_bytes(buffer, raw.view_of())
+    if !host_wr_bytes(buffer, raw.view_of()) { return ERR_INVALID_PARAMETER }
     ERR_SUCCESS
 }
 
@@ -731,20 +729,25 @@ priv fn write_dns_addr_array(
     if entries.is_empty() { return DNS_ERROR_NO_DNS_SERVERS }
     let needed_u64 = DNS_ADDR_ARRAY_HEADER_SIZE + entries.len() * DNS_ADDR_SIZE
     let needed = low_u32(needed_u64)
-    let avail = guest_rd_u32(len_va) ?? 0u32
-    let _ = guest_wr_u32(len_va, needed)
+    let avail = host_rd_u32(len_va) ?? 0u32
+    let _ = host_wr_u32(len_va, needed)
     if buffer == 0u64 { return ERR_SUCCESS }
     if avail < needed { return ERR_MORE_DATA }
     if !guest_ok(buffer, needed_u64, true) { return ERR_INVALID_PARAMETER }
-    let _ = guest_zero_bytes(buffer, needed_u64)
-    let _ = guest_wr_u32(buffer + 0u64, low_u32(entries.len()))
-    let _ = guest_wr_u32(buffer + 4u64, low_u32(entries.len()))
-    let _ = guest_wr_u16(buffer + 12u64, family_filter)
+    let hdr = std.bytes.Bytes.with_capacity(needed_u64)
+    hdr.push_u32_le(low_u32(entries.len()))
+    hdr.push_u32_le(low_u32(entries.len()))
+    hdr.push_u32_le(0u32)
+    hdr.push_u16_le(family_filter)
+    while hdr.len() < DNS_ADDR_ARRAY_HEADER_SIZE {
+        hdr.push_byte(0u8)
+    }
     for i in 0u64..entries.len() {
         if entries.get_view(i) is .Some(e) {
-            let _ = guest_wr_bytes(buffer + DNS_ADDR_ARRAY_HEADER_SIZE + i * DNS_ADDR_SIZE, e.view_of())
+            hdr.push_bytes(e.view_of())
         }
     }
+    if !host_wr_bytes(buffer, hdr.view_of()) { return ERR_INVALID_PARAMETER }
     ERR_SUCCESS
 }
 
@@ -783,15 +786,17 @@ pub fn dns_query_config(
         if cfg.servers_v4.is_empty() { return DNS_ERROR_NO_DNS_SERVERS }
         let needed_u64 = 4u64 + cfg.servers_v4.len() * 4u64
         let needed = low_u32(needed_u64)
-        let avail = guest_rd_u32(len_va) ?? 0u32
-        let _ = guest_wr_u32(len_va, needed)
+        let avail = host_rd_u32(len_va) ?? 0u32
+        let _ = host_wr_u32(len_va, needed)
         if buffer == 0u64 { return ERR_SUCCESS }
         if avail < needed { return ERR_MORE_DATA }
         if !guest_ok(buffer, needed_u64, true) { return ERR_INVALID_PARAMETER }
-        let _ = guest_wr_u32(buffer, low_u32(cfg.servers_v4.len()))
+        let out_b = std.bytes.Bytes.with_capacity(needed_u64)
+        out_b.push_u32_le(low_u32(cfg.servers_v4.len()))
         for i in 0u64..cfg.servers_v4.len() {
-            let _ = guest_wr_u32(buffer + 4u64 + i * 4u64, ipv4_octets_to_nbo(cfg.servers_v4[i]))
+            out_b.push_u32_le(ipv4_octets_to_nbo(cfg.servers_v4[i]))
         }
+        if !host_wr_bytes(buffer, out_b.view_of()) { return ERR_INVALID_PARAMETER }
         return ERR_SUCCESS
     }
     if config == DNS_CONFIG_DNS_SERVERS_UNSPEC {
@@ -812,12 +817,11 @@ pub fn dns_query_config(
         }
         out.push_u16_le(0u16)
         let needed = low_u32(out.len())
-        let avail = guest_rd_u32(len_va) ?? 0u32
-        let _ = guest_wr_u32(len_va, needed)
+        let avail = host_rd_u32(len_va) ?? 0u32
+        let _ = host_wr_u32(len_va, needed)
         if buffer == 0u64 { return ERR_SUCCESS }
         if avail < needed { return ERR_MORE_DATA }
-        if !guest_ok(buffer, out.len(), true) { return ERR_INVALID_PARAMETER }
-        let _ = guest_wr_bytes(buffer, out.view_of())
+        if !host_wr_bytes(buffer, out.view_of()) { return ERR_INVALID_PARAMETER }
         return ERR_SUCCESS
     }
     ERR_INVALID_PARAMETER
