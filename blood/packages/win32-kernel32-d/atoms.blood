@@ -32,7 +32,7 @@ priv fn atom_units_key(units: [u16]) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
-priv fn atom_table_lookup(mut table: AtomTable, units: [u16], add: bool) -> Result<u16, u32> {
+priv fn validate_or_parse_int_atom(units: [u16]) -> Result<Option<u16>, u32> {
     if units.len() == 0u64 || units.len() > MAX_ATOM_LEN {
         return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
     }
@@ -56,8 +56,17 @@ priv fn atom_table_lookup(mut table: AtomTable, units: [u16], add: bool) -> Resu
             if num == 0u32 {
                 return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
             }
-            return .Ok(num.to_u16())
+            return .Ok(.Some(num.to_u16()))
         }
+    }
+    .Ok(.None)
+}
+
+priv fn atom_table_lookup(mut table: AtomTable, units: [u16], add: bool) -> Result<u16, u32> {
+    match validate_or_parse_int_atom(units) {
+        .Ok(.Some(ia)) => return .Ok(ia)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
     }
     let key = atom_units_key(units)
     if table.by_name.lookup(key.clone()) is .Some(existing) {
@@ -165,8 +174,15 @@ priv fn op_atom_arg(
         let s = std.text.from_utf8_lossy(raw.view_of())
         win32_rt_base.utf8_to_utf16_units(s)
     }
-    let res = if global {
-        atom_table_lookup(mut st.global_atoms, units.view_of(), add)
+    let res: Result<u16, u32> = if global {
+        match validate_or_parse_int_atom(units.view_of()) {
+            .Ok(.Some(ia)) => .Ok(ia)
+            .Err(e) => .Err(e)
+            .Ok(.None) => match Kernel32DHost.global_atom_lookup(units.view_of(), add) {
+                .Some(host_res) => host_res
+                .None => atom_table_lookup(mut st.global_atoms, units.view_of(), add)
+            }
+        }
     } else {
         atom_table_lookup(mut st.local_atoms, units.view_of(), add)
     }
@@ -179,9 +195,13 @@ priv fn op_atom_arg(
     }
 }
 
-priv fn op_delete_atom(mut st: Kernel32DState, atom: u16, global: bool) -> u16 needs { port_guest_mem.GuestMemSys } {
-    let res = if global {
-        atom_table_delete(mut st.global_atoms, atom)
+priv fn op_delete_atom(mut st: Kernel32DState, atom: u16, global: bool) -> u16 needs { port_guest_mem.GuestMemSys, Kernel32DHost } {
+    if atom < FIRST_STRING_ATOM { return 0u16 }
+    let res: Result<(), u32> = if global {
+        match Kernel32DHost.global_atom_delete(atom) {
+            .Some(host_res) => host_res
+            .None => atom_table_delete(mut st.global_atoms, atom)
+        }
     } else {
         atom_table_delete(mut st.local_atoms, atom)
     }
@@ -211,8 +231,12 @@ priv fn op_atom_name(
     let units = if atom < FIRST_STRING_ATOM {
         win32_rt_base.utf8_to_utf16_units("#$atom")
     } else {
-        let found = if global {
-            atom_table_get_info(st.global_atoms, atom)
+        let found: Option<(Vec<u16>, u32)> = if global {
+            match Kernel32DHost.global_atom_info(atom) {
+                .Found { units: hu, refs } => .Some((move hu, refs))
+                .Missing => .None
+                .Unavail => atom_table_get_info(st.global_atoms, atom)
+            }
         } else {
             atom_table_get_info(st.local_atoms, atom)
         }

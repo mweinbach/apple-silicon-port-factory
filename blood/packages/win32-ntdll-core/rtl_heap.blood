@@ -183,7 +183,17 @@ priv fn publish_tp_obj(out: u64, obj: u64, err: u32) -> (i32, bool) needs { port
     (STATUS_SUCCESS, false)
 }
 
+priv fn tp_callback_valid(callback: u64) -> bool needs { NtdllCoreHost } {
+    if callback < 0x10000u64 { return false }
+    if NtdllCoreHost.has_guest_dispatcher() {
+        return NtdllCoreHost.is_valid_guest_callback(callback)
+    }
+    true
+}
+
 pub fn tp_alloc_pool(out: u64, reserved: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     if !mem_writable(out, 8u64) { return STATUS_INVALID_PARAMETER }
     let res = NtdllCoreHost.tp_create_pool(reserved)
     let pub_r = publish_tp_obj(out, res.0, res.1)
@@ -199,7 +209,9 @@ pub fn tp_set_pool_min_threads(pool: u64, minimum: u32) -> i32 needs { port_gues
 }
 
 pub fn tp_alloc_io_completion(out: u64, handle: u64, callback: u64, context: u64, env: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
-    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !tp_callback_valid(callback) { return STATUS_INVALID_PARAMETER }
     let fst = check_completion_file(handle)
     if fst != STATUS_SUCCESS { return fst }
     let est = validate_tp_env(env)
@@ -212,7 +224,9 @@ pub fn tp_alloc_io_completion(out: u64, handle: u64, callback: u64, context: u64
 }
 
 pub fn tp_alloc_work(out: u64, callback: u64, context: u64, env: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
-    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !tp_callback_valid(callback) { return STATUS_INVALID_PARAMETER }
     let est = validate_tp_env(env)
     if est != STATUS_SUCCESS { return est }
     if !mem_writable(out, 8u64) { return STATUS_INVALID_PARAMETER }
@@ -223,7 +237,9 @@ pub fn tp_alloc_work(out: u64, callback: u64, context: u64, env: u64) -> i32 nee
 }
 
 pub fn tp_simple_try_post(callback: u64, context: u64, env: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
-    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !tp_callback_valid(callback) { return STATUS_INVALID_PARAMETER }
     let est = validate_tp_env(env)
     if est != STATUS_SUCCESS { return est }
     let res = NtdllCoreHost.tp_try_submit_simple(callback, context, env)
@@ -231,7 +247,9 @@ pub fn tp_simple_try_post(callback: u64, context: u64, env: u64) -> i32 needs { 
 }
 
 pub fn tp_alloc_timer(out: u64, callback: u64, context: u64, env: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
-    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !tp_callback_valid(callback) { return STATUS_INVALID_PARAMETER }
     let est = validate_tp_env(env)
     if est != STATUS_SUCCESS { return est }
     if !mem_writable(out, 8u64) { return STATUS_INVALID_PARAMETER }
@@ -242,12 +260,16 @@ pub fn tp_alloc_timer(out: u64, callback: u64, context: u64, env: u64) -> i32 ne
 }
 
 pub fn tp_set_timer_ex(timer: u64, due_va: u64, period: u32, window: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let .Ok(due) = checked_timeout(due_va) else { return 0i32 }
     NtdllCoreHost.tp_set_timer_ex(timer, due.0, due.1, period, window)
 }
 
 pub fn tp_alloc_wait(out: u64, callback: u64, context: u64, env: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
-    if callback == 0u64 { return STATUS_INVALID_PARAMETER }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !tp_callback_valid(callback) { return STATUS_INVALID_PARAMETER }
     let est = validate_tp_env(env)
     if est != STATUS_SUCCESS { return est }
     if !mem_writable(out, 8u64) { return STATUS_INVALID_PARAMETER }

@@ -89,6 +89,8 @@ pub fn rtl_console_multi_byte_to_unicode_n(
     bytes: u32,
     special_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
     if special_va == 0u64 || (dst_va == 0u64 && capacity != 0u32) || (src_va == 0u64 && bytes != 0u32) {
         return STATUS_INVALID_PARAMETER
     }
@@ -108,8 +110,7 @@ pub fn rtl_console_multi_byte_to_unicode_n(
     } else {
         let .Some(raw) = rd_bytes_checked(src_va, bytes.to_u64()) else { return STATUS_ACCESS_VIOLATION }
         match try NtdllCHost.mb_to_unicode_n(raw.view_of(), capacity) {
-            .Ok((units, rc)) => {
-                if rc != STATUS_SUCCESS { return rc }
+            .Ok((units, _full_bytes)) => {
                 let raw_out = u16_slice_to_le_bytes(units.view_of())
                 if !wr_bytes_checked(dst_va, raw_out.view_of()) { return STATUS_ACCESS_VIOLATION }
                 (units.len() * 2u64).to_u32()
@@ -146,6 +147,8 @@ pub fn rtl_unicode_string_to_counted_oem_string(
     src_va: u64,
     allocate: u8,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
     if dst_va == 0u64 || src_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !probe_read(src_va, 16u64)
         || !probe_write(dst_va, 16u64)
@@ -201,11 +204,7 @@ pub fn rtl_unicode_string_to_counted_oem_string(
             return STATUS_ACCESS_VIOLATION
         }
         match try NtdllCHost.unicode_to_oem_n(units.view_of(), need.to_u32()) {
-            .Ok((out_b, rc)) => {
-                if rc != STATUS_SUCCESS {
-                    if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
-                    return rc
-                }
+            .Ok((out_b, _full_bytes)) => {
                 if !wr_bytes_checked(output_va, out_b.view_of()) {
                     if allocate != 0u8 { let _ = heap_free_bytes(mut st, output_va) }
                     return STATUS_ACCESS_VIOLATION

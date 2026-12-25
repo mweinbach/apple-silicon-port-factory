@@ -145,6 +145,21 @@ pub fn nt_query_system_information(
             }
             STATUS_SUCCESS
         }
+        SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, SYSTEM_TIME_ADJUSTMENT_INFORMATION_SIZE.to_u32())
+            if len64 < SYSTEM_TIME_ADJUSTMENT_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let buf: [u8; 12] = [0u8; 12]
+            std.bytes.store_u32_le_slice(mut buf, 0, 156_250u32)
+            std.bytes.store_u32_le_slice(mut buf, 4, 156_250u32)
+            std.bytes.store_u32_le_slice(mut buf, 8, 1u32)
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS => {
             let needed = ncpus.to_u64() * SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE
             guest_write_opt_u32(ret_len_va, needed.to_u32())
@@ -192,8 +207,9 @@ priv fn write_kernel_user_times(
 }
 
 /// `NtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength)`.
-/// Supports `ProcessTimes` (`4`) and `ProcessCommandLineInformation` (`60`) on
-/// `CURRENT_PROCESS_HANDLE`.
+/// Supports `ProcessBasicInformation` (`0`), `ProcessTimes` (`4`), and
+/// `ProcessCommandLineInformation` (`60`) on `CURRENT_PROCESS_HANDLE` or a
+/// duplicated/opened current-process handle.
 pub fn nt_query_information_process(
     state: NtdllState,
     process_handle: u64,
@@ -207,7 +223,85 @@ pub fn nt_query_information_process(
     }
     let len64 = length.to_u64()
     match info_class {
+        PROCESS_BASIC_INFORMATION_CLASS => {
+            guest_write_opt_u32(ret_len_va, PROCESS_BASIC_INFORMATION_SIZE.to_u32())
+            if len64 < PROCESS_BASIC_INFORMATION_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let teb_va = win32_rt_base.tls_get_teb()
+            let peb_va = if teb_va != 0 {
+                guest_read_u64(teb_va + win32_abi_core.TEB_PEB) ?? 0u64
+            } else {
+                0u64
+            }
+            let ncpus = state.config.processor_count
+            let affinity = if ncpus == 0u32 {
+                1u64
+            } else if ncpus >= 64u32 {
+                std.u64.MAX
+            } else {
+                (1u64 << ncpus.to_u64()) - 1u64
+            }
+            let pid = match lookup_extra_object(state, process_handle) {
+                .Some(.Process(p)) => p
+                _ => current_pid_u32(state)
+            }
+            let buf: [u8; 48] = [0u8; 48]
+            std.bytes.store_u32_le_slice(mut buf, 0, 0x0000_0103u32) // STILL_ACTIVE
+            std.bytes.store_u64_le_slice(mut buf, 8, peb_va)
+            std.bytes.store_u64_le_slice(mut buf, 16, affinity)
+            std.bytes.store_u32_le_slice(mut buf, 24, 8u32) // BasePriority (NORMAL)
+            std.bytes.store_u64_le_slice(mut buf, 32, pid.to_u64())
+            if !guest_write_bytes(info_va, buf) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
+        PROCESS_VM_COUNTERS_CLASS => {
+            let want: u64 = if len64 >= 104u64 {
+                104u64
+            } else if len64 >= 96u64 {
+                96u64
+            } else {
+                88u64
+            }
+            guest_write_opt_u32(ret_len_va, want.to_u32())
+            if len64 < 88u64 {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let committed = std.num.max(state.vm.committed_bytes(), GUEST_PAGE_SIZE)
+            let peak = std.num.max(state.vm.peak_committed_bytes(), committed)
+            let buf: [u8; 104] = [0u8; 104]
+            std.bytes.store_u64_le_slice(mut buf, 0, peak) // PeakVirtualSize
+            std.bytes.store_u64_le_slice(mut buf, 8, committed) // VirtualSize
+            std.bytes.store_u64_le_slice(mut buf, 24, peak) // PeakWorkingSetSize
+            std.bytes.store_u64_le_slice(mut buf, 32, committed) // WorkingSetSize
+            std.bytes.store_u64_le_slice(mut buf, 72, committed) // PagefileUsage
+            std.bytes.store_u64_le_slice(mut buf, 80, peak) // PeakPagefileUsage
+            if want >= 96u64 {
+                std.bytes.store_u64_le_slice(mut buf, 88, committed) // PrivateUsage
+            }
+            if want >= 104u64 {
+                std.bytes.store_u64_le_slice(mut buf, 96, committed) // PrivateWorkingSetSize
+            }
+            if !guest_write_bytes(info_va, buf[0..want]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
         PROCESS_TIMES_CLASS => write_kernel_user_times(state, info_va, len64, ret_len_va)
+        PROCESS_EXECUTE_FLAGS_CLASS => {
+            guest_write_opt_u32(ret_len_va, 4u32)
+            if len64 != 4u64 {
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if !guest_write_u32(info_va, 0x0Du32) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            STATUS_SUCCESS
+        }
         PROCESS_COMMAND_LINE_INFORMATION_CLASS => {
             let raw_utf16 = win32_rt_base.utf8_to_utf16le_z(state.config.command_line)
             let max_bytes = std.num.min(raw_utf16.len(), 0xFFFE)
@@ -773,7 +867,8 @@ pub fn nt_open_process(
     }
     let .Some(uniq_proc) = guest_read_u64(client_id_va) else { return STATUS_ACCESS_VIOLATION }
     let .Some(uniq_thr) = guest_read_u64(client_id_va + 8u64) else { return STATUS_ACCESS_VIOLATION }
-    if uniq_proc != state.config.pid.to_u64() || uniq_thr != 0u64 {
+    let cur_pid = current_pid_u32(state)
+    if uniq_proc != cur_pid.to_u64() || uniq_thr != 0u64 {
         return STATUS_INVALID_CID
     }
     let flags = match oa_opt {
@@ -781,7 +876,7 @@ pub fn nt_open_process(
         .None => 0u32
     }
     let h = try {
-        insert_extra_object(mut state, flags, 0u64, 0u32, .Process(state.config.pid))?
+        insert_extra_object(mut state, flags, 0u64, 0u32, .Process(cur_pid))?
     } catch {
         e => return map_handle_err(e)
     }

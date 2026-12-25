@@ -1055,18 +1055,30 @@ priv fn resolve_ci_cached(
     }
 }
 
+priv fn file_attrs_from_lstat(host: str, meta: std.sys.Stat) -> u32 needs { std.sys.Fs } {
+    if meta.kind is .Symlink {
+        if (try std.sys.Fs.resolve(host)) is .Ok(resolved) {
+            if (try std.sys.Fs.lstat(resolved)) is .Ok(target) && (target.kind is .Dir) {
+                return win32_ntdll.FILE_ATTRIBUTE_DIRECTORY | win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT
+            }
+        }
+        return win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    file_attrs_from_stat(meta)
+}
+
 priv fn get_file_attributes_host(
     host: str,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
-        std.sys.Fs.stat(host)?
+        std.sys.Fs.lstat(host)?
     } catch {
         e => {
             set_last_error_raw(map_io_error(e))
             return INVALID_FILE_ATTRIBUTES
         }
     }
-    file_attrs_from_stat(meta)
+    file_attrs_from_lstat(host, meta)
 }
 
 /// `GetFileAttributesA(lpFileName)`.
@@ -1122,17 +1134,17 @@ priv fn get_file_attributes_ex_host(
     info_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
-        std.sys.Fs.stat(host)?
+        std.sys.Fs.lstat(host)?
     } catch {
         e => {
             set_last_error_raw(map_io_error(e))
             return 0
         }
     }
-    let attrs = file_attrs_from_stat(meta)
+    let attrs = file_attrs_from_lstat(host, meta)
     let mtime = win32_ntdll.timestamp_to_filetime(meta.modified)
     let ctime = if meta.changed.ns != 0 { win32_ntdll.timestamp_to_filetime(meta.changed) } else { mtime }
-    let size = if meta.kind is .Dir { 0u64 } else { meta.len }
+    let size = if (meta.kind is .Dir) || (meta.kind is .Symlink) { 0u64 } else { meta.len }
     let buf: [u8; 36] = [0u8; 36]
     std.bytes.store_u32_le_slice(mut buf, 0, attrs)
     std.bytes.store_u64_le_slice(mut buf, 4, ctime)

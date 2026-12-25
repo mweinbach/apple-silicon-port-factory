@@ -277,5 +277,61 @@ test "p1 behavioral FlushFileBuffers read-only and SetFileAttributesW fchmod" {
         assert (get_file_attributes_w(nt, path_va) & win32_ntdll.FILE_ATTRIBUTE_READONLY) != 0u32
         assert set_file_attributes_w(nt, path_va, win32_ntdll.FILE_ATTRIBUTE_NORMAL) == 1u32
         assert (get_file_attributes_w(nt, path_va) & win32_ntdll.FILE_ATTRIBUTE_READONLY) == 0u32
+        assert (get_file_attributes_w(nt, path_va) & win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT) == 0u32
+
+        // File and directory symlinks surface FILE_ATTRIBUTE_REPARSE_POINT (0x400) via lstat.
+        let target_file = std.path.join(tmp.path(), "probe.txt")
+        std.sys.Fs.write(target_file, std.bytes.of_str("hello"))?
+        let link_file = std.path.join(tmp.path(), "probe_link.txt")
+        std.sys.Fs.symlink(target_file, link_file)?
+        let sub_dir = std.path.join(tmp.path(), "sub")
+        std.sys.Fs.create_dir(sub_dir)?
+        let link_dir = std.path.join(tmp.path(), "sub_link")
+        std.sys.Fs.symlink(sub_dir, link_dir)?
+
+        let lf_va = buf + 0x100u64
+        let ld_va = buf + 0x200u64
+        let ex_va = buf + 0x300u64
+        write_wstr(lf_va, "C:\\probe_link.txt")
+        write_wstr(ld_va, "C:\\sub_link")
+        assert get_file_attributes_w(nt, lf_va) == win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT
+        assert get_file_attributes_w_cached(mut nt, lf_va) == win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT
+        assert get_file_attributes_w(nt, ld_va)
+            == (win32_ntdll.FILE_ATTRIBUTE_DIRECTORY | win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT)
+        assert get_file_attributes_ex_w(nt, lf_va, GET_FILE_EX_INFO_STANDARD, ex_va) == 1u32
+        assert (guest_read_u32(ex_va) ?? 0u32) == win32_ntdll.FILE_ATTRIBUTE_REPARSE_POINT
+        assert (guest_read_u32(ex_va + 28u64) ?? 1u32) == 0u32
+        assert (guest_read_u32(ex_va + 32u64) ?? 1u32) == 0u32
+
+        // GetFileInformationByHandle reports matching volume/inode across DuplicateHandle aliases,
+        // and CreateFileW opens NUL against /dev/null.
+        let orig = create_file_w(
+            mut state, mut nt, path_va, win32_ntdll.GENERIC_READ, 7u32, 0u64, OPEN_EXISTING, 0u32, 0u64,
+        )
+        assert orig != INVALID_HANDLE_VALUE
+        let dup_out = buf + 0x380u64
+        assert duplicate_handle(
+            mut nt, win32_abi_core.CURRENT_PROCESS_HANDLE, orig,
+            win32_abi_core.CURRENT_PROCESS_HANDLE, dup_out, 0u32, 0u32, 2u32,
+        ) == 1u32
+        let dup = guest_read_u64(dup_out) ?? 0u64
+        assert dup != 0u64 && dup != orig
+        let fi1 = buf + 0x400u64
+        let fi2 = buf + 0x480u64
+        assert get_file_information_by_handle(mut state, nt, orig, fi1) == 1u32
+        assert get_file_information_by_handle(mut state, nt, dup, fi2) == 1u32
+        assert (guest_read_u32(fi1 + 28u64) ?? 0u32) == (guest_read_u32(fi2 + 28u64) ?? 1u32)
+        assert (guest_read_u32(fi1 + 44u64) ?? 0u32) == (guest_read_u32(fi2 + 44u64) ?? 1u32)
+        assert (guest_read_u32(fi1 + 48u64) ?? 0u32) == (guest_read_u32(fi2 + 48u64) ?? 1u32)
+        assert close_handle(mut nt, dup) == 1u32
+        assert close_handle(mut nt, orig) == 1u32
+
+        let nul_va = buf + 0x500u64
+        write_wstr(nul_va, "NUL")
+        let hn = create_file_w(
+            mut state, mut nt, nul_va, win32_ntdll.GENERIC_READ, 7u32, 0u64, OPEN_EXISTING, 0u32, 0u64,
+        )
+        assert hn != INVALID_HANDLE_VALUE
+        assert close_handle(mut nt, hn) == 1u32
     }
 }

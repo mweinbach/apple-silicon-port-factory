@@ -607,11 +607,17 @@ priv fn wb_vm_free(
 priv fn wb_pid_tid() -> (u32, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GET_PID_TID)
     let rep = port_wave_abi.WaveHostRep.zero()
-    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
-        (wb_u32_lo(rep.r0), wb_u32_lo(rep.r1))
-    } else {
-        (1u32, 1u32)
+    let ok = port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
+    let pid = if ok { wb_u32_lo(rep.r0) } else { 1u32 }
+    let tid = if ok { wb_u32_lo(rep.r1) } else { 1u32 }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if (try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)) is .Ok(raw_pid) {
+            let low = wb_u32_lo(raw_pid)
+            if low != 0u32 { pid = low }
+        }
     }
+    (pid, tid)
 }
 
 priv fn wb_mono_ns() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

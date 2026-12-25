@@ -289,7 +289,7 @@ pub fn nt_duplicate_object(
         }
         if target_process != 0 && target_handle_va != 0 {
             let extra = if source_handle == CURRENT_PROCESS_HANDLE {
-                ExtraKernelObject.Process(state.config.pid)
+                ExtraKernelObject.Process(current_pid_u32(state))
             } else {
                 ExtraKernelObject.Thread(current_tid_u64())
             }
@@ -342,6 +342,26 @@ pub fn nt_duplicate_object(
 }
 
 /// Resolve `OBJECT_ATTRIBUTES` into `(normalized_win_path, host_path)`.
+priv fn ascii_eq_ci_io(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn is_null_device_path(s: str) -> bool {
+    ascii_eq_ci_io(s, "nul")
+        || ascii_eq_ci_io(s, "\\\\.\\nul")
+        || ascii_eq_ci_io(s, "\\\\?\\nul")
+        || ascii_eq_ci_io(s, "\\??\\nul")
+        || ascii_eq_ci_io(s, "\\device\\null")
+}
+
 priv fn resolve_file_object_path(
     mut state: NtdllState,
     oa: ObjectAttributes,
@@ -383,6 +403,9 @@ priv fn resolve_file_object_path(
             joined
         }
     } else {
+        if is_null_device_path(raw_name) {
+            return .Ok(("\\\\.\\NUL", "/dev/null"))
+        }
         raw_name
     }
     let norm_win = try { state.vfs.normalize(combined)? } catch { e => return .Err(map_vfs_err(e)) }

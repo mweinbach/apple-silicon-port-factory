@@ -291,6 +291,7 @@ pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400
 
 pub const FILE_DIRECTORY_INFORMATION_CLASS: u32 = 1
 pub const FILE_FULL_DIR_INFORMATION_CLASS: u32 = 2
@@ -349,18 +350,23 @@ pub const SYSTEM_BASIC_INFORMATION_CLASS: u32 = 0
 pub const SYSTEM_PROCESSOR_INFORMATION_CLASS: u32 = 1
 pub const SYSTEM_PERFORMANCE_INFORMATION_CLASS: u32 = 2
 pub const SYSTEM_TIME_OF_DAY_INFORMATION_CLASS: u32 = 3
+pub const SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS: u32 = 28
 pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_CLASS: u32 = 73
 
 pub const SYSTEM_BASIC_INFORMATION_SIZE: u64 = 64
 pub const SYSTEM_PROCESSOR_INFORMATION_SIZE: u64 = 12
 pub const SYSTEM_PERFORMANCE_INFORMATION_SIZE: u64 = 312
 pub const SYSTEM_TIME_OF_DAY_INFORMATION_SIZE: u64 = 48
+pub const SYSTEM_TIME_ADJUSTMENT_INFORMATION_SIZE: u64 = 12
 pub const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_SIZE: u64 = 32
 
+pub const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0
+pub const PROCESS_VM_COUNTERS_CLASS: u32 = 3
 pub const PROCESS_TIMES_CLASS: u32 = 4
 pub const PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS: u32 = 12
 pub const PROCESS_PRIORITY_CLASS_INFO: u32 = 18
 pub const PROCESS_AFFINITY_MASK_CLASS: u32 = 21
+pub const PROCESS_EXECUTE_FLAGS_CLASS: u32 = 34
 pub const PROCESS_COMMAND_LINE_INFORMATION_CLASS: u32 = 60
 pub const THREAD_TIMES_CLASS: u32 = 1
 pub const THREAD_PRIORITY_CLASS: u32 = 2
@@ -370,6 +376,7 @@ pub const THREAD_IDEAL_PROCESSOR_CLASS: u32 = 13
 pub const THREAD_GROUP_INFORMATION_CLASS: u32 = 30
 pub const THREAD_NAME_INFORMATION_CLASS: u32 = 38
 
+pub const PROCESS_BASIC_INFORMATION_SIZE: u64 = 48
 pub const KERNEL_USER_TIMES_SIZE: u64 = 32
 pub const GROUP_AFFINITY_SIZE: u64 = 16
 
@@ -747,10 +754,15 @@ priv fn insert_extra_object(
 ) -> u64 fails { win32_rt_base.HandleError } {
     let id = state.next_extra_id
     state.next_extra_id += 1u64
+    let kind: win32_rt_base.HandleKind = match extra {
+        .SectionMapped(_) => .Section
+        .Process(_) => .Process
+        .Thread(_) => .Thread
+    }
     state.extra_objects.insert(id, extra)
     let sec = SectionObject { max_size, page_protect, extra_id: id }
     try {
-        state.handles.insert_with_flags(.Other, flags, .Section(sec))?
+        state.handles.insert_with_flags(kind, flags, .Section(sec))?
     } catch {
         e => {
             let _ = state.extra_objects.remove(id)
@@ -911,6 +923,21 @@ priv fn close_raw_fd_best_effort(raw_fd: i32) -> bool needs { std.sys.Fs } {
     if raw_fd < 0 { return false }
     let fd = std.os.from_raw(raw_fd)
     (try std.sys.Fs.close(move fd)).is_ok()
+}
+
+/// Read the calling process's PID from `TEB.ClientId.UniqueProcess` when present,
+/// falling back to `state.config.pid`.
+priv fn current_pid_u32(state: NtdllState) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0 {
+        if guest_read_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(pid) {
+            let low = (pid & 0xFFFF_FFFF).to_u32()
+            if low != 0u32 {
+                return low
+            }
+        }
+    }
+    state.config.pid
 }
 
 /// Read the calling thread's OS thread ID, normalized to a non-zero value distinct from `u64.MAX`.

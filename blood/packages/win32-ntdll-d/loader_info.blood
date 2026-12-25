@@ -181,6 +181,20 @@ pub fn ldr_disable_thread_callouts_for_dll(
     if !NtdllDHost.loader_is_module_live(module) { return STATUS_DLL_NOT_FOUND }
     let saved = get_last_error()
     let disabled = NtdllDHost.loader_disable_thread_calls(module)
+    if disabled {
+        let entries = NtdllDHost.loader_loaded_module_entries()
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            if e.base == module && e.ldr_entry_va != 0u64 {
+                let flags_va = e.ldr_entry_va + 0x68u64
+                if guest_writable(flags_va, 4u64) {
+                    let cur = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+                    port_guest_mem.GuestMemSys.wr_u32(flags_va, cur | 0x0004_0000u32)
+                }
+                break
+            }
+        }
+    }
     set_last_error(saved)
     if disabled { STATUS_SUCCESS } else { STATUS_DLL_NOT_FOUND }
 }

@@ -250,13 +250,24 @@ pub fn rtl_query_process_lock_information(mut st: NtdllCState, buf_va: u64) -> u
     debug_buffer_publish(mut st, buf_va, owner.generation, NtdllCHost.process_id().to_u64(), PDI_LOCKS, out.view_of())
 }
 
+priv fn debug_current_pid() -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let low = (rd_u64_raw(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS) & 0xFFFF_FFFFu64).to_u32()
+        if low != 0u32 { return low }
+    }
+    NtdllCHost.process_id()
+}
+
 pub fn rtl_query_process_debug_information(
     mut st: NtdllCState,
     process_id: u64,
     flags: u32,
     buf_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
-    if process_id != NtdllCHost.process_id().to_u64() { return STATUS_INVALID_CID }
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
+    if process_id != debug_current_pid().to_u64() { return STATUS_INVALID_CID }
     if flags == PDI_BACKTRACES { return NtdllCHost.query_backtraces(buf_va) }
     if flags == PDI_HEAPS { return rtl_query_process_heap_information(mut st, buf_va) }
     if flags == PDI_LOCKS { return rtl_query_process_lock_information(mut st, buf_va) }

@@ -2077,6 +2077,36 @@ test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2,
         ) == STATUS_SUCCESS
         let dup_thr = guest_read_u64(out_t) ?? 0
         assert dup_thr != 0 && dup_thr != CURRENT_THREAD_HANDLE
+        assert state.handles.kind_of(dup_proc) == .Some(.Process)
+        assert state.handles.kind_of(dup_thr) == .Some(.Thread)
+        let pbi_va = scratch + 0x100
+        let pbi_ret_va = scratch + 0x200
+        assert nt_query_information_process(state, dup_proc, PROCESS_BASIC_INFORMATION_CLASS, pbi_va, 47u32, pbi_ret_va)
+            == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(pbi_ret_va) ?? 0u32) == 48u32
+        assert nt_query_information_process(state, dup_proc, PROCESS_BASIC_INFORMATION_CLASS, pbi_va, 48u32, pbi_ret_va)
+            == STATUS_SUCCESS
+        assert (guest_read_u32(pbi_va) ?? 0u32) == 0x0000_0103u32
+        assert (guest_read_u64(pbi_va + 32u64) ?? 0u64) == state.config.pid.to_u64()
+        assert nt_query_information_process(state, dup_proc, PROCESS_EXECUTE_FLAGS_CLASS, pbi_va, 8u32, pbi_ret_va)
+            == STATUS_INFO_LENGTH_MISMATCH
+        assert nt_query_information_process(state, dup_proc, PROCESS_EXECUTE_FLAGS_CLASS, pbi_va, 4u32, pbi_ret_va)
+            == STATUS_SUCCESS
+        assert (guest_read_u32(pbi_va) ?? 0u32) == 0x0Du32
+        assert nt_query_information_process(state, dup_proc, PROCESS_VM_COUNTERS_CLASS, pbi_va, 87u32, pbi_ret_va)
+            == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(pbi_ret_va) ?? 0u32) == 88u32
+        assert nt_query_information_process(state, dup_proc, PROCESS_VM_COUNTERS_CLASS, pbi_va, 96u32, pbi_ret_va)
+            == STATUS_SUCCESS
+        assert (guest_read_u32(pbi_ret_va) ?? 0u32) == 96u32
+        assert (guest_read_u64(pbi_va + 8u64) ?? 0u64) >= GUEST_PAGE_SIZE
+        assert nt_query_system_information(state, SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS, pbi_va, 11u32, pbi_ret_va)
+            == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(pbi_ret_va) ?? 0u32) == 12u32
+        assert nt_query_system_information(state, SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS, pbi_va, 12u32, pbi_ret_va)
+            == STATUS_SUCCESS
+        assert (guest_read_u32(pbi_va) ?? 0u32) == 156_250u32
+        assert (guest_read_u32(pbi_va + 8u64) ?? 0u32) == 1u32
         assert dispatch_ntdll(mut state, "ZwClose", Win64Args.from_host_call(dup_thr, 0, 0, 0, 0)) == .Return(0u32)
         assert dispatch_ntdll(mut state, "ZwClose", Win64Args.from_host_call(dup_thr, 0, 0, 0, 0))
             == .Return(status_to_u32(STATUS_INVALID_HANDLE))
@@ -2099,6 +2129,7 @@ test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2,
         let _ = guest_write_u64(cid_va, state.config.pid.to_u64())
         assert nt_open_process(mut state, out_p, 0, 0, cid_va) == STATUS_SUCCESS
         let opened_p = guest_read_u64(out_p) ?? 0
+        assert state.handles.kind_of(opened_p) == .Some(.Process)
         let tok_va = scratch + 0x40
         assert nt_open_process_token(state, opened_p, 0, tok_va) == STATUS_SUCCESS
         assert (guest_read_u64(tok_va) ?? 0) == CURRENT_PROCESS_TOKEN
@@ -2127,6 +2158,7 @@ test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2,
         ) == STATUS_SUCCESS
         let sec_h = guest_read_u64(sec_h_va) ?? 0
         assert sec_h != 0
+        assert state.handles.kind_of(sec_h) == .Some(.Section)
         let sec_dup_va = scratch + 0x70
         assert nt_duplicate_object(
             mut state, CURRENT_PROCESS_HANDLE, sec_h, CURRENT_PROCESS_HANDLE, sec_dup_va, 0, 0, DUPLICATE_SAME_ACCESS,

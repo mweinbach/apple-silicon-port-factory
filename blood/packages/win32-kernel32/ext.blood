@@ -257,11 +257,11 @@ priv fn find_first_with_dir_host(
         let ctime: u64 = 0u64
         let mtime: u64 = 0u64
         let size: u64 = 0u64
-        if (try std.sys.Fs.stat(full_host)) is .Ok(meta) {
-            attrs = file_attrs_from_stat(meta)
+        if (try std.sys.Fs.lstat(full_host)) is .Ok(meta) {
+            attrs = file_attrs_from_lstat(full_host, meta)
             mtime = win32_ntdll.timestamp_to_filetime(meta.modified)
             ctime = if meta.changed.ns != 0 { win32_ntdll.timestamp_to_filetime(meta.changed) } else { mtime }
-            size = if meta.kind is .Dir { 0u64 } else { meta.len }
+            size = if (meta.kind is .Dir) || (meta.kind is .Symlink) { 0u64 } else { meta.len }
         }
         matches.push(FindEntry { name: move nm, attrs, ctime, atime: mtime, mtime, size })
     }
@@ -760,17 +760,35 @@ pub fn get_file_information_by_handle(
     let attrs = guest_read_u32(basic + 32) ?? 0u32
     let eof = guest_read_u64(stdi + 8) ?? 0u64
     let links = guest_read_u32(stdi + 16) ?? 1u32
+    let vol_serial: u32 = 1u32
+    let file_index: u64 = h_file
+    if nt.handles.get(h_file) is .Some(.File(f)) && f.raw_fd >= 0i32 {
+        let fd = std.os.from_raw(f.raw_fd)
+        let st_res = try std.sys.Fs.stat_fd(fd)
+        let _ = std.os.into_raw(move fd)
+        if st_res is .Ok(meta) {
+            let dev_lo = (meta.dev & 0xFFFF_FFFFu64).to_u32()
+            if dev_lo != 0u32 { vol_serial = dev_lo }
+            file_index = if meta.inode != 0u64 {
+                meta.inode
+            } else {
+                f.raw_fd.to_u64() + 1u64
+            }
+        } else {
+            file_index = f.raw_fd.to_u64() + 1u64
+        }
+    }
     let buf: [u8; 52] = [0u8; 52]
     std.bytes.store_u32_le_slice(mut buf, 0, attrs)
     std.bytes.store_u64_le_slice(mut buf, 4, ctime)
     std.bytes.store_u64_le_slice(mut buf, 12, atime)
     std.bytes.store_u64_le_slice(mut buf, 20, mtime)
-    std.bytes.store_u32_le_slice(mut buf, 28, 1u32) // dwVolumeSerialNumber
+    std.bytes.store_u32_le_slice(mut buf, 28, vol_serial)
     std.bytes.store_u32_le_slice(mut buf, 32, ((eof >> 32) & 0xFFFF_FFFFu64).to_u32())
     std.bytes.store_u32_le_slice(mut buf, 36, (eof & 0xFFFF_FFFFu64).to_u32())
     std.bytes.store_u32_le_slice(mut buf, 40, links)
-    std.bytes.store_u32_le_slice(mut buf, 44, ((h_file >> 32) & 0xFFFF_FFFFu64).to_u32())
-    std.bytes.store_u32_le_slice(mut buf, 48, (h_file & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 44, ((file_index >> 32) & 0xFFFF_FFFFu64).to_u32())
+    std.bytes.store_u32_le_slice(mut buf, 48, (file_index & 0xFFFF_FFFFu64).to_u32())
     if !guest_write_bytes(out_va, buf) {
         set_last_error_raw(ERROR_NOACCESS)
         return 0

@@ -306,7 +306,12 @@ priv fn copy_transfer(
             let should_remove = !opts.keep_partial
                 && (created || (started && e.code == ERROR_REQUEST_ABORTED))
             if should_remove {
-                let _ = (try Kernel32BHost.remove_pinned_file(dst_c.handle)).is_ok()
+                if (try Kernel32BHost.remove_pinned_file(dst_c.handle)) is .Err(rm_e) {
+                    let _ = Kernel32BHost.close_handle(dst_c.handle)
+                    if rm_e.code == ERROR_NOT_SUPPORTED && created {
+                        let _ = (try Kernel32BHost.delete_file(destination)).is_ok()
+                    }
+                }
             } else {
                 let _ = Kernel32BHost.close_handle(dst_c.handle)
             }
