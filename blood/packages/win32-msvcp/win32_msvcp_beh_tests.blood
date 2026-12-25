@@ -217,6 +217,17 @@ test "mtx_timedlock matches MSVC STL mtx_do_lock deadline contract" {
         assert mtx_timedlock(mut st, mtx, xt_zero) == THRD_TIMEDOUT
         assert mtx_timedlock(mut st, mtx, xt_far) == THRD_TIMEDOUT
         assert mtx_unlock(mut st, mtx) == THRD_SUCCESS
+        // When another TID holds `entry.lock`, a far-future deadline must return
+        // `THRD_TIMEDOUT` promptly rather than deadlocking under `&mut MsvcpState`.
+        if st.mutexes.get_cloned(mtx) is .Some(entry) {
+            let other_tid = current_tid() + 9999u64
+            let _ = entry.lock.try_acquire_as(other_tid)
+            assert mtx_timedlock(mut st, mtx, xt_far) == THRD_TIMEDOUT
+            assert mtx_current_owns(st, mtx) == 0
+            let _ = (try entry.lock.release_as(other_tid)).is_ok()
+        } else {
+            assert false
+        }
         mtx_destroy_in_situ(mut st, mtx)
 
         mtx_init_in_situ(mut st, rmtx, MTX_TIMED | MTX_RECURSIVE)
@@ -522,12 +533,39 @@ test "task collections VC100 layout VC110 token cancel and async cleanup" {
             assert call_reg_fn(mut st, reg, "concrt140.dll", tc_cancel, tc, 0, 0, 0, 0, 0).0 == .Return(0)
             assert call_reg_fn(mut st, reg, "concrt140.dll", tc_rw, tc, ch2, 0, 0, 0, 0).0 == .Return(2u64)
             assert (guest_read_u64(ch2 + 24u64) ?? 0u64) == thunk_vtable_token(TVT_CHORE_WRAPPER)
-            assert (guest_read_u32(tc + 36u64) ?? 1u32) == 0u32
+            assert (guest_read_u32(tc + 36u64) ?? 0u32) == COLL_INIT_FINISHED
             assert (guest_read_u64(ctrl + 56u64) ?? 0u64) == 1u64
             assert (guest_read_u64(ctrl + 64u64) ?? 0u64) == 1u64
             assert (guest_read_u64(ctrl + 72u64) ?? 0u64) == 1u64
             assert (guest_read_u64(ctrl + 80u64) ?? 0u64) == outer
             assert call_reg_fn(mut st, reg, "concrt140.dll", tc_isc, tc, 0, 0, 0, 0, 0).0 == .Return(0u64)
+
+            // VC10 192-byte `_TaskCollection` forwarded to `concrt140.dll`: must use
+            // progress offset 16 and never dereference or overwrite bytes [192..232).
+            let vc10_base = page + 1536u64
+            for i in 0u64..234u64 {
+                let _ = guest_write_u8(vc10_base + i, 0x5Du8)
+            }
+            let vc10_tc = vc10_base + 1u64
+            let _ = guest_zero(vc10_tc, 192u64)
+            let _ = guest_write_u32(vc10_tc + 8u64, UNSTRUCTURED_INIT_FLAGS)
+            let _ = guest_write_u32(vc10_tc + 28u64, COLL_INIT_FINISHED)
+            let _ = guest_write_u32(vc10_tc + 120u64, 2u32)
+            let _ = guest_write_u64(vc10_tc + 144u64, vc10_tc)
+            let ch3 = page + 1920u64
+            let _ = guest_zero(ch3, 64u64)
+            let _ = guest_write_u64(ch3 + 8u64, BEH_FN_CHORE_RUN)
+            let tc_dtor = "??1_TaskCollection@details@Concurrency@@QEAA@XZ"
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_isc, vc10_tc, 0, 0, 0, 0, 0).0 == .Return(0u64)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_cancel, vc10_tc, 0, 0, 0, 0, 0).0 == .Return(0)
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_rw, vc10_tc, ch3, 0, 0, 0, 0).0 == .Return(2u64)
+            assert (guest_read_u32(vc10_tc + 28u64) ?? 0u32) == COLL_INIT_FINISHED
+            assert (guest_read_u64(ctrl + 72u64) ?? 0u64) == 1u64
+            assert call_reg_fn(mut st, reg, "concrt140.dll", tc_dtor, vc10_tc, 0, 0, 0, 0, 0).0 == .Return(0)
+            assert (guest_read_u8(vc10_base) ?? 0u8) == 0x5Du8
+            for i in 192u64..233u64 {
+                assert (guest_read_u8(vc10_tc + i) ?? 0u8) == 0x5Du8
+            }
         }
     }
 }

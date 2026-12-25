@@ -200,6 +200,17 @@ test "msvcrt_ext recalloc_crt remainder lctime locale scan_legacy and get_wenvir
         let sc2 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_snl, win32_crt.Win64Args.from_regs(inp_d, 3u64, fmt_d, de, stk), xmm0()), "_snscanf_l de")
         check(sc2 == 1u64, "scanf de matched 1")
         check(f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(out_d)) == 3.5f64, "de comma decimal")
+        // 16-byte `win32_crt` locale handle (not owned by `msvcrt_ext`) must not read +296.
+        let crt_de_name = page + 460u64
+        put_a_ext(crt_de_name, "de-DE")
+        let crt_de = win32_crt.crt_create_locale(mut crt, win32_crt.CRT_LC_NUMERIC, crt_de_name)
+        check(crt_de != 0u64, "crt de-DE created")
+        port_guest_mem.GuestMemSys.wr_u64(out_d, 0u64)
+        let sc3 = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_snl, win32_crt.Win64Args.from_regs(inp_d, 3u64, fmt_d, crt_de, stk), xmm0()), "_snscanf_l crt de")
+        check(sc3 == 1u64 && f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(out_d)) == 3.5f64, "crt de comma decimal")
+        win32_crt.crt_free_locale(mut crt, crt_de)
+        let sc_bad = expect_rax(dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, va_snl, win32_crt.Win64Args.from_regs(inp_d, 3u64, fmt_d, 0x3020_1000_0000_0000u64, stk), xmm0()), "_snscanf_l bad loc")
+        check(sc_bad == 1u64 && f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(out_d)) == 3.0f64, "bad loc falls back to dot")
 
         // 6. _get_wenviron returns errno_t 0 on valid out pointer and EINVAL on NULL
         let va_gw = resolve_fn(reg, MSVCRT_DLL, "_get_wenviron")

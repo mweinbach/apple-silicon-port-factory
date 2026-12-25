@@ -134,15 +134,38 @@ priv fn scan_next_arg(va_ptr: u64, mut va_idx: u64) -> u64 needs { port_guest_me
     v
 }
 
-priv fn scan_locale_decimal(loc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv const SCAN_USER_VA_LIMIT: u64 = 0x0000_8000_0000_0000u64
+
+priv fn scan_probe_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr < 0x10000u64 || addr > SCAN_USER_VA_LIMIT - 8u64 { return .None }
+    let buf: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.direct_read_into(addr, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+priv fn scan_probe_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr < 0x10000u64 || addr >= SCAN_USER_VA_LIMIT { return .None }
+    let buf: [u8; 1] = [0u8; 1]
+    if !win32_rt_base.direct_read_into(addr, mut buf) { return .None }
+    .Some(buf[0])
+}
+
+priv fn scan_locale_decimal(
+    st: MsvcrtExtState,
+    crt: win32_crt.CrtState,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     if loc_va == 0u64 { return 46 }
-    let locinfo = g_rd_u64(loc_va) ?? 0u64
-    if locinfo == 0u64 { return 46 }
-    let lconv = g_rd_u64(locinfo + 296u64) ?? 0u64
-    if lconv == 0u64 { return 46 }
-    let dp = g_rd_u64(lconv) ?? 0u64
-    if dp == 0u64 { return 46 }
-    let b = g_rd_u8(dp) ?? 46u8
+    if !st.owned_locales.contains(loc_va) {
+        if win32_crt.crt_locale_decimal_point(crt, loc_va) is .Some(dp) {
+            return if dp == 0u8 { 46 } else { dp.to_u32().cast_signed() }
+        }
+    }
+    let .Some(locinfo) = scan_probe_rd_u64(loc_va) else { return 46 }
+    let .Some(lconv_slot) = checked_add64(locinfo, 296u64) else { return 46 }
+    let .Some(lconv) = scan_probe_rd_u64(lconv_slot) else { return 46 }
+    let .Some(dp) = scan_probe_rd_u64(lconv) else { return 46 }
+    let .Some(b) = scan_probe_rd_u8(dp) else { return 46 }
     if b == 0u8 { 46 } else { b.to_u32().cast_signed() }
 }
 
@@ -157,6 +180,7 @@ priv fn scan_write_int(dst: u64, val: u64, size_bytes: u8) needs { port_guest_me
 }
 
 priv fn scan_legacy_run(
+    st: MsvcrtExtState,
     mut crt: win32_crt.CrtState,
     mut src: ScanSource,
     fmt: [u16],
@@ -166,7 +190,7 @@ priv fn scan_legacy_run(
     secure: bool,
     pre80: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let dec_pt = scan_locale_decimal(loc_va)
+    let dec_pt = scan_locale_decimal(st, crt, loc_va)
     let flen = fmt.len()
     let fi = 0u64
     let va_idx = 0u64

@@ -198,6 +198,7 @@ pub struct CrtState {
     priv c_locinfo_va: u64
     priv c_mbcinfo_va: u64
     priv locale_handles: Set<u64>
+    priv locale_decimal_points: Map<u64, u8>
     priv free_locale_handles: Vec<u64>
     priv raw_args: Vec<str>
     priv raw_env: Vec<str>
@@ -475,6 +476,7 @@ pub fn CrtState.new(
         c_locinfo_va: 0
         c_mbcinfo_va: 0
         locale_handles: Set.new()
+        locale_decimal_points: Map.new()
         free_locale_handles: Vec.new()
         raw_args: move config.args
         raw_env: move config.env
@@ -732,6 +734,7 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.c_locinfo_va = 0
     s.c_mbcinfo_va = 0
     s.locale_handles.clear()
+    s.locale_decimal_points.clear()
     s.free_locale_handles.clear()
     s.fd_modes.clear()
     s.cp_pctype_cache.clear()
@@ -1554,7 +1557,11 @@ pub fn crt_create_locale(
     let .Some(spec) = parse_locale_spec(raw.view_of()) else {
         return 0
     }
-    alloc_locale_handle_for(mut state, spec)
+    let h = alloc_locale_handle_for(mut state, spec)
+    if h != 0u64 {
+        record_locale_decimal_point(mut state, h, category, spec)
+    }
+    h
 }
 
 /// MSVC / UCRT `_get_current_locale() -> _locale_t`.
@@ -1563,7 +1570,12 @@ pub fn crt_create_locale(
 pub fn crt_get_current_locale(
     mut state: CrtState,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    alloc_locale_handle_for(mut state, active_locale_spec(state))
+    let spec = active_locale_spec(state)
+    let h = alloc_locale_handle_for(mut state, spec)
+    if h != 0u64 {
+        record_locale_decimal_point(mut state, h, CRT_LC_ALL, spec)
+    }
+    h
 }
 
 /// MSVC / UCRT `_free_locale(locale)`. Null or unknown pointers are no-ops;
@@ -1574,6 +1586,7 @@ pub fn crt_free_locale(
 ) needs { port_guest_mem.GuestMemSys } {
     if state.destroyed || locale_va == 0 { return }
     if state.locale_handles.remove(locale_va) {
+        let _ = state.locale_decimal_points.remove(locale_va)
         let _ = guest_write_u64(locale_va + 0, 0)
         let _ = guest_write_u64(locale_va + 8, 0)
         state.free_locale_handles.push(locale_va)

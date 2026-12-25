@@ -270,6 +270,31 @@ priv fn alloc_locale_handle_for(
     handle_va
 }
 
+priv fn record_locale_decimal_point(
+    mut state: CrtState,
+    handle_va: u64,
+    category: i32,
+    spec: LocaleSpec,
+) {
+    let dp: u8 = if (category == CRT_LC_ALL || category == CRT_LC_NUMERIC) && spec.lcid == 0x0407u32 {
+        44u8
+    } else {
+        46u8
+    }
+    state.locale_decimal_points.insert(handle_va, dp)
+}
+
+/// Return the ASCII decimal-point byte recorded for a `_locale_t` handle owned
+/// by `state` (`','` for German `LC_NUMERIC`/`LC_ALL`, `'.'` otherwise), or
+/// `.None` if `locale_va` is not owned by `state`.
+pub fn crt_locale_decimal_point(state: CrtState, locale_va: u64) -> Option<u8> {
+    if state.destroyed || locale_va == 0u64 { return .None }
+    if state.locale_decimal_points.lookup(locale_va) is .Some(dp) { return .Some(dp) }
+    if state.locale_handles.contains(locale_va) { return .Some(46u8) }
+    if state.c_locale_va != 0u64 && locale_va == state.c_locale_va { return .Some(46u8) }
+    .None
+}
+
 priv fn active_locale_spec(state: CrtState) -> LocaleSpec {
     LocaleSpec {
         cp: state.active_lc_cp

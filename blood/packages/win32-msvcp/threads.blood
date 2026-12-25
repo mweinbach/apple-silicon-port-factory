@@ -653,7 +653,13 @@ pub fn mtx_timedlock(
         .Timeout => {}
     }
     let rem_hns = std.i64.saturating_sub(target_hns, now_hns).cast_unsigned()
-    let (dl, freq) = make_deadline_hns(rem_hns)
+    // `MsvcpState` is borrowed exclusively for the duration of this call, so a
+    // sibling thread holding `entry.lock` cannot enter `mtx_unlock` on the same
+    // state cell until we return; cap the bounded wait to 50 ms (500,000 * 100ns)
+    // to prevent an unbounded deadlock on far-future deadlines like `INT64_MAX`.
+    let max_state_wait_hns: u64 = 500_000u64
+    let wait_hns = if rem_hns > max_state_wait_hns { max_state_wait_hns } else { rem_hns }
+    let (dl, freq) = make_deadline_hns(wait_hns)
     let spin: u32 = 0
     let flag_opt: Option<std.sync.WaitFlag> = .None
     defer close_wait_flag(mut flag_opt)

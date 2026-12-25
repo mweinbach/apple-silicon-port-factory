@@ -312,6 +312,30 @@ pub fn locale_time_is_c(state: UcrtSysState, loc_va: u64) -> bool needs { port_g
     state.global_cats[4].is_c
 }
 
+priv fn locale_time_is_c_with_io(state: UcrtSysState, loc_va: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if loc_va == 0u64 {
+        let tid = current_tid()
+        if state.thread_cats.get_view(tid) is .Some(cats) { return .Some(cats[4].is_c) }
+        return .Some(state.global_cats[4].is_c)
+    }
+    let .Some(p0) = probe_rd_u64(loc_va) else { return .None }
+    let .Some(p1) = probe_rd_u64(loc_va + 8u64) else { return .None }
+    if state.locale_handles.get_view(loc_va) is .Some(snap) {
+        if snap.locinfo_va == p0 && snap.mbcinfo_va == p1 {
+            return .Some(snap.cats[4].is_c)
+        }
+    }
+    let keys = state.locale_handles.keys_view()
+    for i in 0u64..keys.len() {
+        if state.locale_handles.get_view(keys[i]) is .Some(snap) {
+            if snap.locinfo_va == p0 && snap.mbcinfo_va == p1 {
+                return .Some(snap.cats[4].is_c)
+            }
+        }
+    }
+    .Some(true)
+}
+
 priv fn active_ctype_cp(state: UcrtSysState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if loc_va != 0u64 {
         if lookup_snapshot(state, loc_va) is .Some(s) {

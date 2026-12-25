@@ -41,40 +41,42 @@ pub struct GuestTm {
     pub isdst: i32 = 0i32
 }
 
-priv fn rd_tm(va: u64) -> Option<GuestTm> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_tm(va: u64) -> Option<GuestTm> needs { win32_rt_base.GuestIo } {
     if !span_ok(va, TM_BYTES) { return .None }
+    let raw: [u8; 36] = [0u8; 36]
+    if !win32_rt_base.GuestIo.read_into(va, mut raw) { return .None }
     .Some(GuestTm {
-        sec: rd_i32(va) ?? 0i32
-        min: rd_i32(va + 4u64) ?? 0i32
-        hour: rd_i32(va + 8u64) ?? 0i32
-        mday: rd_i32(va + 12u64) ?? 0i32
-        mon: rd_i32(va + 16u64) ?? 0i32
-        year: rd_i32(va + 20u64) ?? 0i32
-        wday: rd_i32(va + 24u64) ?? 0i32
-        yday: rd_i32(va + 28u64) ?? 0i32
-        isdst: rd_i32(va + 32u64) ?? 0i32
+        sec: std.bytes.load_u32_le(raw, 0u64).cast_signed()
+        min: std.bytes.load_u32_le(raw, 4u64).cast_signed()
+        hour: std.bytes.load_u32_le(raw, 8u64).cast_signed()
+        mday: std.bytes.load_u32_le(raw, 12u64).cast_signed()
+        mon: std.bytes.load_u32_le(raw, 16u64).cast_signed()
+        year: std.bytes.load_u32_le(raw, 20u64).cast_signed()
+        wday: std.bytes.load_u32_le(raw, 24u64).cast_signed()
+        yday: std.bytes.load_u32_le(raw, 28u64).cast_signed()
+        isdst: std.bytes.load_u32_le(raw, 32u64).cast_signed()
     })
 }
 
-priv fn wr_tm(va: u64, tm: GuestTm) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_tm(va: u64, tm: GuestTm) -> bool needs { win32_rt_base.GuestIo } {
     if !span_ok(va, TM_BYTES) { return false }
-    let _ = wr_i32(va, tm.sec)
-    let _ = wr_i32(va + 4u64, tm.min)
-    let _ = wr_i32(va + 8u64, tm.hour)
-    let _ = wr_i32(va + 12u64, tm.mday)
-    let _ = wr_i32(va + 16u64, tm.mon)
-    let _ = wr_i32(va + 20u64, tm.year)
-    let _ = wr_i32(va + 24u64, tm.wday)
-    let _ = wr_i32(va + 28u64, tm.yday)
-    let _ = wr_i32(va + 32u64, tm.isdst)
-    true
+    let raw: [u8; 36] = [0u8; 36]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, tm.sec.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 4u64, tm.min.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 8u64, tm.hour.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 12u64, tm.mday.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 16u64, tm.mon.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 20u64, tm.year.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 24u64, tm.wday.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 28u64, tm.yday.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 32u64, tm.isdst.cast_unsigned())
+    win32_rt_base.GuestIo.write_from(va, raw)
 }
 
-priv fn fill_tm_invalid(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn fill_tm_invalid(va: u64) needs { win32_rt_base.GuestIo } {
     if span_ok(va, TM_BYTES) {
-        for i in 0u64..9u64 {
-            let _ = wr_i32(va + i * 4u64, -1i32)
-        }
+        let raw: [u8; 36] = [0xFFu8; 36]
+        let _ = win32_rt_base.GuestIo.write_from(va, raw)
     }
 }
 
@@ -633,7 +635,7 @@ priv fn calendar_secs_s(
     out_va: u64,
     secs_opt: Option<i64>,
     local: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if out_va == 0u64 {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
@@ -663,32 +665,40 @@ priv fn calendar_secs_s(
     EINVAL
 }
 
-pub fn ucrt_calendar32_s(
+pub fn ucrt_calendar32_s_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     out_va: u64,
     t_va: u64,
     local: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     let secs_opt: Option<i64> = if t_va == 0u64 {
         .None
-    } else if rd_i32(t_va) is .Some(v) {
-        .Some(v.to_i64())
+    } else if probe_rd_u32(t_va) is .Some(v) {
+        .Some(v.cast_signed().to_i64())
     } else {
         .None
     }
     calendar_secs_s(mut state, mut crt, out_va, secs_opt, local)
 }
 
-pub fn ucrt_calendar32(
+pub fn ucrt_calendar32_s(mut state: UcrtSysState, mut crt: win32_crt.CrtState, out_va: u64, t_va: u64, local: bool) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_calendar32_s_with_io(mut state, mut crt, out_va, t_va, local) }
+}
+
+pub fn ucrt_calendar32_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     t_va: u64,
     local: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     let out = ensure_tm_buf(mut state)
     if out == 0u64 { return 0u64 }
-    if ucrt_calendar32_s(mut state, mut crt, out, t_va, local) == 0i32 { out } else { 0u64 }
+    if ucrt_calendar32_s_with_io(mut state, mut crt, out, t_va, local) == 0i32 { out } else { 0u64 }
+}
+
+pub fn ucrt_calendar32(mut state: UcrtSysState, mut crt: win32_crt.CrtState, t_va: u64, local: bool) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_calendar32_with_io(mut state, mut crt, t_va, local) }
 }
 
 priv fn fit_i32(n: i64) -> Option<i64> {
@@ -735,12 +745,12 @@ priv fn normalize_time32(
     .Some(secs.cast_unsigned().to_u32().cast_signed())
 }
 
-pub fn ucrt_make_time32(
+pub fn ucrt_make_time32_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     tm_va: u64,
     utc: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if tm_va == 0u64 {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
@@ -750,8 +760,15 @@ pub fn ucrt_make_time32(
         set_errno(mut crt, EFAULT)
         return -1i32
     }
+    if !probe_span_writable(tm_va, TM_BYTES) {
+        set_errno(mut crt, EFAULT)
+        return -1i32
+    }
     let res = normalize_time32(mut state, mut crt, mut tm, utc)
-    let _ = wr_tm(tm_va, tm)
+    if !wr_tm(tm_va, tm) {
+        set_errno(mut crt, EFAULT)
+        return -1i32
+    }
     match res {
         .Some(v) => v
         .None => {
@@ -761,11 +778,15 @@ pub fn ucrt_make_time32(
     }
 }
 
-pub fn ucrt_getsystime(
+pub fn ucrt_make_time32(mut state: UcrtSysState, mut crt: win32_crt.CrtState, tm_va: u64, utc: bool) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_make_time32_with_io(mut state, mut crt, tm_va, utc) }
+}
+
+pub fn ucrt_getsystime_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     tm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if tm_va == 0u64 {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
@@ -781,15 +802,19 @@ pub fn ucrt_getsystime(
     clk.subsec_nsec / 1_000_000u32
 }
 
+pub fn ucrt_getsystime(mut state: UcrtSysState, mut crt: win32_crt.CrtState, tm_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_getsystime_with_io(mut state, mut crt, tm_va) }
+}
+
 @overflow(wrap)
-pub fn ucrt_setsystime(
+pub fn ucrt_setsystime_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     tm_va: u64,
     ms: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if tm_va == 0u64 { return win32_abi_core.ERROR_INVALID_PARAMETER }
-    let _ = ucrt_make_time32(mut state, mut crt, tm_va, false)
+    let _ = ucrt_make_time32_with_io(mut state, mut crt, tm_va, false)
     let .Some(tm) = rd_tm(tm_va) else {
         win32_rt_base.tls_set_last_error(WIN32_ERR_NOACCESS)
         return WIN32_ERR_NOACCESS
@@ -805,6 +830,10 @@ pub fn ucrt_setsystime(
     )
     if rc != 0u32 { win32_rt_base.tls_set_last_error(rc) }
     rc
+}
+
+pub fn ucrt_setsystime(mut state: UcrtSysState, mut crt: win32_crt.CrtState, tm_va: u64, ms: u32) -> u32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_setsystime_with_io(mut state, mut crt, tm_va, ms) }
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +853,16 @@ priv fn wr_ascii_units(out_va: u64, bytes: [u8], wide: bool) needs { port_guest_
         for i in 0u64..bytes.len() {
             let _ = wr_u16(out_va + i * 2u64, bytes[i].to_u16())
         }
+    }
+}
+
+priv fn probe_wr_ascii_units(out_va: u64, bytes: [u8], wide: bool) needs { win32_rt_base.GuestIo } {
+    if !wide {
+        let _ = probe_wr_bytes(out_va, bytes)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+        for i in 0u64..bytes.len() { b.push_u16_le(bytes[i].to_u16()) }
+        let _ = probe_wr_bytes(out_va, b.view_of())
     }
 }
 
@@ -892,12 +931,12 @@ priv fn ucrt_asctime_into(
     tm_va: u64,
     wide: bool,
     secure: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    if out_va != 0u64 && size != 0u64 { wr_nul_unit(out_va, wide) }
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch } {
+    if out_va != 0u64 && size != 0u64 { probe_wr_nul_unit(out_va, wide) }
     if out_va != 0u64 && size >= 26u64 {
         if rd_tm(tm_va) is .Some(tm) {
             if format_asctime_bytes(tm) is .Some(text) {
-                wr_ascii_units(out_va, text.view_of(), wide)
+                probe_wr_ascii_units(out_va, text.view_of(), wide)
                 return 0i32
             }
         }
@@ -907,22 +946,26 @@ priv fn ucrt_asctime_into(
     EINVAL
 }
 
-pub fn ucrt_wasctime(
+pub fn ucrt_wasctime_with_io(
     mut state: UcrtSysState,
     mut crt: win32_crt.CrtState,
     tm_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch } {
     let out = ensure_asc_buf(mut state, true)
     if out == 0u64 { return 0u64 }
     if ucrt_asctime_into(mut crt, out, 26u64, tm_va, true, false) == 0i32 { out } else { 0u64 }
 }
 
-priv fn read_time_arg(t_va: u64, is64: bool) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+pub fn ucrt_wasctime(mut state: UcrtSysState, mut crt: win32_crt.CrtState, tm_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_wasctime_with_io(mut state, mut crt, tm_va) }
+}
+
+priv fn read_time_arg(t_va: u64, is64: bool) -> Option<i64> needs { win32_rt_base.GuestIo } {
     if t_va == 0u64 { return .None }
     if is64 {
-        if rd_u64(t_va) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+        if probe_rd_u64(t_va) is .Some(v) { .Some(v.cast_signed()) } else { .None }
     } else {
-        if rd_i32(t_va) is .Some(v) { .Some(v.to_i64()) } else { .None }
+        if probe_rd_u32(t_va) is .Some(v) { .Some(v.cast_signed().to_i64()) } else { .None }
     }
 }
 
@@ -934,13 +977,13 @@ priv fn ucrt_ctime_s(
     t_va: u64,
     is64: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if out_va == 0u64 || size == 0u64 {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
         return EINVAL
     }
-    wr_nul_unit(out_va, wide)
+    probe_wr_nul_unit(out_va, wide)
     let .Some(secs) = read_time_arg(t_va, is64) else {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
@@ -964,7 +1007,7 @@ priv fn ucrt_ctime_s(
         notify_invalid_param(crt)
         return EINVAL
     }
-    wr_ascii_units(out_va, text.view_of(), wide)
+    probe_wr_ascii_units(out_va, text.view_of(), wide)
     0i32
 }
 
@@ -974,7 +1017,7 @@ priv fn ucrt_ctime(
     t_va: u64,
     is64: bool,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     let tm_buf = ensure_tm_buf(mut state)
     if tm_buf == 0u64 { return 0u64 }
     let secs_opt = read_time_arg(t_va, is64)
@@ -991,25 +1034,25 @@ priv fn ucrt_strdatetime_s(
     size: u64,
     is_date: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if out_va == 0u64 || size == 0u64 {
         set_errno(mut crt, EINVAL)
         notify_invalid_param(crt)
         return EINVAL
     }
     if size < 9u64 {
-        wr_nul_unit(out_va, wide)
+        probe_wr_nul_unit(out_va, wide)
         set_errno(mut crt, ERANGE)
         notify_invalid_param(crt)
         return ERANGE
     }
     let .Some(clk) = UcrtSysHost.now_unix_clock() else {
-        wr_nul_unit(out_va, wide)
+        probe_wr_nul_unit(out_va, wide)
         set_errno(mut crt, ENOSYS)
         return ENOSYS
     }
     let .Some(loc) = local_tm_for(mut state, mut crt, clk.unix_sec) else {
-        wr_nul_unit(out_va, wide)
+        probe_wr_nul_unit(out_va, wide)
         set_errno(mut crt, EINVAL)
         return EINVAL
     }
@@ -1028,7 +1071,7 @@ priv fn ucrt_strdatetime_s(
         push_pad2(mut b, loc.0.sec)
     }
     b.push_byte(0u8)
-    wr_ascii_units(out_va, b.view_of(), wide)
+    probe_wr_ascii_units(out_va, b.view_of(), wide)
     0i32
 }
 
@@ -1038,7 +1081,7 @@ priv fn ucrt_strdatetime(
     out_va: u64,
     is_date: bool,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, x86_eh.GuestDispatch, UcrtSysHost } {
     if ucrt_strdatetime_s(mut state, mut crt, out_va, 9u64, is_date, wide) == 0i32 { out_va } else { 0u64 }
 }
 
@@ -1305,13 +1348,17 @@ pub fn ucrt_strftime_common_with_io(
         set_errno(mut crt, EFAULT)
         return 0u64
     }
-    let fmt_opt = if wide { read_wstr_lossy(fmt_va, MAX_STR_SCAN) } else { read_cstr_lossy(fmt_va, MAX_STR_SCAN) }
+    let fmt_opt = if wide { probe_read_wstr_lossy(fmt_va, MAX_STR_SCAN) } else { probe_read_cstr_lossy(fmt_va, MAX_STR_SCAN) }
     let .Some(fmt) = fmt_opt else {
         probe_wr_nul_unit(buf_va, wide)
         set_errno(mut crt, EFAULT)
         return 0u64
     }
-    let is_c = locale_time_is_c(state, loc_va)
+    let .Some(is_c) = locale_time_is_c_with_io(state, loc_va) else {
+        probe_wr_nul_unit(buf_va, wide)
+        set_errno(mut crt, EFAULT)
+        return 0u64
+    }
     let limit = std.num.min((max_units - 1u64) * 4u64, MAX_TIME_FMT_BYTES)
     let rendered = match render_strftime(mut state, mut crt, fmt, tm, is_c, limit) {
         .Ok(s) => move s

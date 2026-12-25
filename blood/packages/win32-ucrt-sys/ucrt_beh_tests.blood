@@ -133,6 +133,23 @@ test "ucrt tz and strftime helpers return EFAULT across denied 4 KiB subpage" {
             assert ucrt_strftime_common_with_io(mut sys, mut crt, edge - 4u64, 16u64, fmt_va, tm_va, 0u64, false) == 0u64
             assert get_errno(mut crt) == EFAULT
             assert ucrt_strftime_common_with_io(mut sys, mut crt, edge - 5u64, 16u64, fmt_va, tm_va, 0u64, false) == 4u64
+            // `tm_va` and `fmt_va` on readable subpage 0 of the PROT_NONE 16 KiB host page, plus straddle EFAULT.
+            port_guest_mem.GuestMemSys.wr_u32(backing + 1u64 + 12u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(backing + 1u64 + 20u64, 70u32)
+            port_guest_mem.GuestMemSys.wr_u32(backing + SUBPAGE_DENY_LO - 36u64 + 12u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(backing + SUBPAGE_DENY_LO - 36u64 + 20u64, 70u32)
+            port_guest_mem.GuestMemSys.wr_u8(backing + 101u64, 0x25u8)
+            port_guest_mem.GuestMemSys.wr_u8(backing + 102u64, 0x59u8)
+            port_guest_mem.GuestMemSys.wr_u8(backing + 103u64, 0u8)
+            assert ucrt_make_time32_with_io(mut sys, mut crt, edge - 36u64, true) == 0i32
+            assert ucrt_make_time32_with_io(mut sys, mut crt, edge - 35u64, true) == -1i32 && get_errno(mut crt) == EFAULT
+            assert ucrt_strftime_common_with_io(mut sys, mut crt, edge - 5u64, 16u64, block + 101u64, block + 1u64, 0u64, false) == 4u64
+            assert ucrt_strftime_common_with_io(mut sys, mut crt, aux + 256u64, 16u64, fmt_va, edge - 35u64, 0u64, false) == 0u64 && get_errno(mut crt) == EFAULT
+            // `ucrt_spawn_vec` straddling `argv` into denied subpage 1 returns -1 with EFAULT.
+            port_guest_mem.GuestMemSys.wr_u8(backing + SUBPAGE_DENY_LO - 2u64, 0x3Au8)
+            port_guest_mem.GuestMemSys.wr_u8(backing + SUBPAGE_DENY_LO - 1u64, 0u8)
+            let sp = ucrt_spawn_vec(mut crt, P_WAIT, edge - 2u64, edge - 3u64, 0u64, false, true)
+            assert sp == .Return64((-1i64).cast_unsigned()) && get_errno(mut crt) == EFAULT
         }
     }
 }

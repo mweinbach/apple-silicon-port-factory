@@ -35,14 +35,14 @@ pub fn ucrt_sleep(ms: u32) needs { UcrtSysHost } {
     UcrtSysHost.sleep_ms(if ms == 0u32 { 1u32 } else { ms })
 }
 
-pub fn ucrt_loaddll(
+pub fn ucrt_loaddll_with_io(
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, UcrtSysHost } {
     if name_va == 0u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return 0u64
     }
-    let .Some(name) = read_cstr_lossy(name_va, MAX_PROC_UNITS) else {
+    let .Some(name) = probe_read_cstr_lossy(name_va, MAX_PROC_UNITS) else {
         win32_rt_base.tls_set_last_error(WIN32_ERR_NOACCESS)
         return 0u64
     }
@@ -57,6 +57,12 @@ pub fn ucrt_loaddll(
             0u64
         }
     }
+}
+
+pub fn ucrt_loaddll(
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_loaddll_with_io(name_va) }
 }
 
 pub fn ucrt_unloaddll(
@@ -79,14 +85,14 @@ pub fn ucrt_unloaddll(
     }
 }
 
-pub fn ucrt_getdllprocaddr(
+pub fn ucrt_getdllprocaddr_with_io(
     dll: u64,
     name_va: u64,
     ordinal: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, UcrtSysHost } {
     let name_opt: Option<str> = if name_va != 0u64 {
         if ordinal != -1i32 { return 0u64 }
-        let .Some(n) = read_cstr_lossy(name_va, MAX_PROC_UNITS) else { return 0u64 }
+        let .Some(n) = probe_read_cstr_lossy(name_va, MAX_PROC_UNITS) else { return 0u64 }
         .Some(move n)
     } else if ordinal >= 0i32 && ordinal <= 0xFFFFi32 {
         .None
@@ -107,31 +113,39 @@ pub fn ucrt_getdllprocaddr(
     }
 }
 
-pub fn ucrt_cwait(
+pub fn ucrt_getdllprocaddr(
+    dll: u64,
+    name_va: u64,
+    ordinal: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_getdllprocaddr_with_io(dll, name_va, ordinal) }
+}
+
+pub fn ucrt_cwait_with_io(
     mut crt: win32_crt.CrtState,
     status_va: u64,
     handle: u64,
     _action: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, UcrtSysHost } {
     if handle == 0u64 || handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
-        if status_va != 0u64 { let _ = wr_i32(status_va, -1i32) }
+        if status_va != 0u64 { let _ = probe_wr_u32(status_va, (-1i32).cast_unsigned()) }
         let _ = win32_crt.crt_set_doserrno(mut crt, win32_abi_core.ERROR_INVALID_HANDLE)
         set_errno(mut crt, ECHILD)
         return (-1i64).cast_unsigned()
     }
     match try UcrtSysHost.wait_child_process(handle) {
         .Ok(code) => {
-            if status_va != 0u64 { let _ = wr_u32(status_va, code) }
+            if status_va != 0u64 { let _ = probe_wr_u32(status_va, code) }
             handle
         }
         .Err(HostError.Win32 { code }) => {
-            if status_va != 0u64 { let _ = wr_i32(status_va, -1i32) }
+            if status_va != 0u64 { let _ = probe_wr_u32(status_va, (-1i32).cast_unsigned()) }
             let _ = win32_crt.crt_set_doserrno(mut crt, code)
             set_errno(mut crt, ECHILD)
             (-1i64).cast_unsigned()
         }
         .Err(_) => {
-            if status_va != 0u64 { let _ = wr_i32(status_va, -1i32) }
+            if status_va != 0u64 { let _ = probe_wr_u32(status_va, (-1i32).cast_unsigned()) }
             let _ = win32_crt.crt_set_doserrno(mut crt, win32_abi_core.ERROR_INVALID_HANDLE)
             set_errno(mut crt, ECHILD)
             (-1i64).cast_unsigned()
@@ -139,12 +153,21 @@ pub fn ucrt_cwait(
     }
 }
 
-pub fn read_strict_proc_str(addr: u64, wide: bool, cap_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+pub fn ucrt_cwait(
+    mut crt: win32_crt.CrtState,
+    status_va: u64,
+    handle: u64,
+    action: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_cwait_with_io(mut crt, status_va, handle, action) }
+}
+
+pub fn read_strict_proc_str_with_io(addr: u64, wide: bool, cap_units: u64) -> Result<str, i32> needs { win32_rt_base.GuestIo } {
     if cap_units == 0u64 { return .Err(E2BIG) }
     if wide {
-        read_wstr_strict(addr, cap_units)
+        probe_read_wstr_strict(addr, cap_units)
     } else {
-        let s = match read_cstr_strict(addr, cap_units * 3u64) {
+        let s = match probe_read_cstr_strict(addr, cap_units * 3u64) {
             .Ok(v) => move v
             .Err(e) => return .Err(e)
         }
@@ -155,18 +178,22 @@ pub fn read_strict_proc_str(addr: u64, wide: bool, cap_units: u64) -> Result<str
     }
 }
 
+pub fn read_strict_proc_str(addr: u64, wide: bool, cap_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } { read_strict_proc_str_with_io(addr, wide, cap_units) }
+}
+
 priv fn pack_str_vec(
     vec_va: u64,
     wide: bool,
     is_env: bool,
-) -> Result<(Vec<str>, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(Vec<str>, u64), i32> needs { win32_rt_base.GuestIo } {
     if vec_va == 0u64 { return .Err(EINVAL) }
     let items: Vec<str> = Vec.new()
     let used_units: u64 = 0u64
     for i in 0u64..(MAX_PROC_UNITS + 1u64) {
         let .Some(off) = checked_mul64(i, 8u64) else { return .Err(EFAULT) }
         let .Some(slot_va) = checked_add64(vec_va, off) else { return .Err(EFAULT) }
-        let .Some(item_va) = rd_u64(slot_va) else { return .Err(EFAULT) }
+        let .Some(item_va) = probe_rd_u64(slot_va) else { return .Err(EFAULT) }
         if item_va == 0u64 {
             if !is_env && items.is_empty() {
                 return .Err(EINVAL)
@@ -178,7 +205,7 @@ priv fn pack_str_vec(
             return .Err(E2BIG)
         }
         let cap = MAX_PROC_UNITS - used_units - reserve
-        let part = match read_strict_proc_str(item_va, wide, cap) {
+        let part = match read_strict_proc_str_with_io(item_va, wide, cap) {
             .Ok(s) => move s
             .Err(e) => return .Err(e)
         }
@@ -191,30 +218,43 @@ priv fn pack_str_vec(
     .Err(E2BIG)
 }
 
+priv fn probe_win64_arg(args: win32_crt.Win64Args, idx: u64) -> Result<u64, i32> needs { win32_rt_base.GuestIo } {
+    if idx == 0u64 { return .Ok(args.rcx) }
+    if idx == 1u64 { return .Ok(args.rdx) }
+    if idx == 2u64 { return .Ok(args.r8) }
+    if idx == 3u64 { return .Ok(args.r9) }
+    if args.stack_args_va == 0u64 { return .Err(E2BIG) }
+    let .Some(off) = checked_mul64(idx - 4u64, 8u64) else { return .Err(EFAULT) }
+    let .Some(slot_va) = checked_add64(args.stack_args_va, off) else { return .Err(EFAULT) }
+    match probe_rd_u64(slot_va) {
+        .Some(v) => .Ok(v)
+        .None => .Err(EFAULT)
+    }
+}
+
 priv fn pack_varargs(
     args: win32_crt.Win64Args,
     start_idx: u64,
     wide: bool,
     has_env: bool,
-) -> Result<(Vec<str>, u64), i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(Vec<str>, u64), i32> needs { win32_rt_base.GuestIo } {
     let items: Vec<str> = Vec.new()
     let used_units: u64 = 0u64
     for i in 0u64..(MAX_PROC_UNITS + 1u64) {
         let idx = start_idx + i
-        if idx >= 4u64 && args.stack_args_va == 0u64 {
-            return .Err(E2BIG)
+        let item_va = match probe_win64_arg(args, idx) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
         }
-        let item_va = args.arg(idx)
         if item_va == 0u64 {
             if items.is_empty() {
                 return .Err(EINVAL)
             }
             let envp = if has_env {
-                let eidx = idx + 1u64
-                if eidx >= 4u64 && args.stack_args_va == 0u64 {
-                    return .Err(E2BIG)
+                match probe_win64_arg(args, idx + 1u64) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
                 }
-                args.arg(eidx)
             } else {
                 0u64
             }
@@ -224,7 +264,7 @@ priv fn pack_varargs(
             return .Err(E2BIG)
         }
         let cap = MAX_PROC_UNITS - used_units
-        let part = match read_strict_proc_str(item_va, wide, cap) {
+        let part = match read_strict_proc_str_with_io(item_va, wide, cap) {
             .Ok(s) => move s
             .Err(e) => return .Err(e)
         }
@@ -247,6 +287,7 @@ priv fn run_spawn_checked(
     use_path: bool,
 ) -> win32_crt.CrtCallOutcome needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
@@ -259,7 +300,7 @@ priv fn run_spawn_checked(
         notify_invalid_param(crt)
         return .Return64((-1i64).cast_unsigned())
     }
-    let file = match read_strict_proc_str(name_va, wide, MAX_PROC_UNITS) {
+    let file = match read_strict_proc_str_with_io(name_va, wide, MAX_PROC_UNITS) {
         .Ok(s) => {
             if s.is_empty() {
                 set_errno(mut crt, EINVAL)
@@ -306,6 +347,7 @@ priv fn ucrt_spawn_vec(
     use_path: bool,
 ) -> win32_crt.CrtCallOutcome needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
@@ -339,6 +381,7 @@ priv fn ucrt_spawn_list(
     has_env: bool,
 ) -> win32_crt.CrtCallOutcome needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
     x86_eh.GuestDispatch,
     UcrtSysHost,
 } {
@@ -366,16 +409,16 @@ priv fn ucrt_spawn_list(
 }
 
 /// Shared implementation of UCRT `system` and `_wsystem`.
-pub fn ucrt_run_system(
+pub fn ucrt_run_system_with_io(
     mut crt: win32_crt.CrtState,
     cmd_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, UcrtSysHost } {
     UcrtSysHost.flush_all_streams()
     if cmd_va == 0u64 {
         return if UcrtSysHost.has_command_interpreter() { 1i32 } else { 0i32 }
     }
-    let text = match read_strict_proc_str(cmd_va, wide, MAX_PROC_UNITS) {
+    let text = match read_strict_proc_str_with_io(cmd_va, wide, MAX_PROC_UNITS) {
         .Ok(s) => move s
         .Err(e) => {
             set_errno(mut crt, e)
@@ -389,4 +432,12 @@ pub fn ucrt_run_system(
             -1i32
         }
     }
+}
+
+pub fn ucrt_run_system(
+    mut crt: win32_crt.CrtState,
+    cmd_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    provide { win32_rt_base.GuestIo.Direct } { ucrt_run_system_with_io(mut crt, cmd_va, wide) }
 }

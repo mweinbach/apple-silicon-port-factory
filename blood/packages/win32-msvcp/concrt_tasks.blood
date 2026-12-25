@@ -38,6 +38,7 @@ pub layer TaskSpawnHook.Inline: TaskSpawnHook needs { MsvcpHostHooks } {
 priv const STRUCTURED_COLL_SIZE: u64 = 56
 priv const STRUCTURED_COLL_SIZE_VC100: u64 = 48
 priv const UNSTRUCTURED_COLL_SIZE: u64 = 232
+priv const UNSTRUCTURED_COLL_SIZE_VC100: u64 = 192
 priv const STRUCTURED_INIT_FLAGS: u32 = 0x1FFF_FFFFu32
 priv const UNSTRUCTURED_INIT_FLAGS: u32 = 0x0FFF_FFFFu32
 priv const COLL_INIT_FINISHED: u32 = 0x8000_0000u32
@@ -56,6 +57,7 @@ priv struct TaskCollectionEntry {
     chores: Vec<u64>
     canceling: bool
     unstructured: bool
+    vc10: bool
 }
 
 priv struct ConcrtQueueEntry {
@@ -101,12 +103,30 @@ priv fn coll_ensure_context(mut state: MsvcpState) -> u64 {
     state.meta.ctx_obj
 }
 
-priv fn coll_progress_off(ver: u8, unstructured: bool) -> u64 {
-    if !unstructured && ver == 100u8 { 16u64 } else { 24u64 }
+priv fn coll_effective_ver(
+    state: MsvcpState,
+    this_va: u64,
+    unstructured: bool,
+    ver: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if !unstructured || ver == 100u8 || this_va == 0 { return ver }
+    if state.concrt.task_collections.get_view(this_va) is .Some(e) {
+        return if e.vc10 { 100u8 } else { ver }
+    }
+    if (guest_read_u64(this_va + 144) ?? 0) == this_va
+        && (guest_read_u64(this_va + 168) ?? 0) != this_va
+    {
+        return 100u8
+    }
+    ver
 }
 
-priv fn coll_has_token(ver: u8, unstructured: bool) -> bool {
-    unstructured || ver >= 110u8
+priv fn coll_progress_off(ver: u8, _unstructured: bool) -> u64 {
+    if ver == 100u8 { 16u64 } else { 24u64 }
+}
+
+priv fn coll_has_token(ver: u8, _unstructured: bool) -> bool {
+    ver >= 110u8
 }
 
 priv fn coll_token_is_canceled(this_va: u64, ver: u8, unstructured: bool) -> bool needs { port_guest_mem.GuestMemSys } {
@@ -126,7 +146,7 @@ priv fn coll_ctor(
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if this_va == 0 { return 0 }
     let sz = if unstructured {
-        UNSTRUCTURED_COLL_SIZE
+        if ver == 100u8 { UNSTRUCTURED_COLL_SIZE_VC100 } else { UNSTRUCTURED_COLL_SIZE }
     } else if ver == 100u8 {
         STRUCTURED_COLL_SIZE_VC100
     } else {
@@ -152,12 +172,18 @@ priv fn coll_ctor(
     let _ = guest_write_i32(this_va + poff + 8, 0)
     let _ = guest_write_u32(this_va + poff + 12, COLL_INIT_FINISHED)
     if unstructured {
-        let _ = guest_write_u64(this_va + 168, this_va)
+        if ver == 100u8 {
+            let _ = guest_write_u32(this_va + 120, 2u32)
+            let _ = guest_write_u64(this_va + 144, this_va)
+        } else {
+            let _ = guest_write_u64(this_va + 168, this_va)
+        }
     }
     state.concrt.task_collections.insert(this_va, TaskCollectionEntry {
         chores: Vec.new()
         canceling: false
         unstructured
+        vc10: ver == 100u8
     })
     this_va
 }
@@ -182,7 +208,8 @@ priv fn coll_schedule(
             0,
         )
     }
-    let poff = coll_progress_off(ver, unstructured)
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let poff = coll_progress_off(eff_ver, unstructured)
     if (guest_read_u64(this_va + poff) ?? 0) == 0 {
         let ctx = coll_ensure_context(mut state)
         let _ = guest_write_u64(this_va + poff, ctx)
@@ -193,7 +220,7 @@ priv fn coll_schedule(
     let _ = guest_write_i32(this_va + poff + 8, cur_count + 1)
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
-        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured, vc10: eff_ver == 100u8 }
     }
     entry.chores.push(chore_va)
     state.concrt.task_collections.insert(this_va, move entry)
@@ -204,6 +231,7 @@ priv fn coll_finish_async_chore(
     mut state: MsvcpState,
     this_va: u64,
     chore_va: u64,
+    vc10: bool,
 ) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if (guest_read_u8(chore_va + 32) ?? 0u8) != 0u8 {
         let vt = guest_read_u64(chore_va) ?? 0
@@ -212,6 +240,7 @@ priv fn coll_finish_async_chore(
             let _ = invoke_guest_or_thunk(mut state, del_fn, chore_va, 1u64, 0, 0)
         }
     }
+    if vc10 { return }
     let notify = guest_read_u64(this_va + 216) ?? 0
     let outer = guest_read_u64(this_va + 224) ?? 0
     if notify != 0 && outer != 0 {
@@ -241,19 +270,21 @@ priv fn coll_run_and_wait(
             )
         }
     }
-    let poff = coll_progress_off(ver, unstructured)
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let vc10 = eff_ver == 100u8
+    let poff = coll_progress_off(eff_ver, unstructured)
     if (guest_read_u64(this_va + poff) ?? 0) == 0 {
         let ctx = coll_ensure_context(mut state)
         let _ = guest_write_u64(this_va + poff, ctx)
     }
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
-        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured, vc10 }
     }
     let exc_word = guest_read_u64(this_va + poff + 16) ?? 0
     let was_canceling = entry.canceling
         || (exc_word & COLL_EXC_CANCELED_BIT) != 0u64
-        || coll_token_is_canceled(this_va, ver, unstructured)
+        || coll_token_is_canceled(this_va, eff_ver, unstructured)
     if inline_chore != 0 {
         let _ = guest_write_u64(inline_chore + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
         if !was_canceling {
@@ -263,7 +294,7 @@ priv fn coll_run_and_wait(
         }
         let _ = guest_write_u64(inline_chore + 16, 0)
         if unstructured {
-            coll_finish_async_chore(mut state, this_va, inline_chore)
+            coll_finish_async_chore(mut state, this_va, inline_chore, vc10)
         }
     }
     for i in 0u64..entry.chores.len() {
@@ -275,14 +306,14 @@ priv fn coll_run_and_wait(
             }
             let _ = guest_write_u64(c + 16, 0)
             if unstructured {
-                coll_finish_async_chore(mut state, this_va, c)
+                coll_finish_async_chore(mut state, this_va, c, vc10)
             }
         }
     }
     let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
     let _ = guest_write_u32(this_va + 8, flags)
     let _ = guest_write_i32(this_va + poff + 8, 0)
-    let _ = guest_write_u32(this_va + poff + 12, 0u32)
+    let _ = guest_write_u32(this_va + poff + 12, if unstructured { COLL_INIT_FINISHED } else { 0u32 })
     if unstructured {
         let _ = guest_write_u64(this_va + poff + 16, exc_word & (std.u64.MAX ^ COLL_EXC_CANCELED_BIT))
     } else if was_canceling {
@@ -292,6 +323,7 @@ priv fn coll_run_and_wait(
         chores: Vec.new()
         canceling: false
         unstructured
+        vc10
     })
     .Return(if was_canceling { TASK_STATUS_CANCELED } else { TASK_STATUS_COMPLETED })
 }
@@ -303,14 +335,15 @@ priv fn coll_cancel(
     ver: u8,
 ) needs { port_guest_mem.GuestMemSys } {
     if this_va == 0 { return }
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
     let entry = match state.concrt.task_collections.remove(this_va) {
         .Some(e) => move e
-        .None => TaskCollectionEntry { chores: Vec.new(), canceling: true, unstructured }
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: true, unstructured, vc10: eff_ver == 100u8 }
     }
     entry.canceling = true
     state.concrt.task_collections.insert(this_va, move entry)
     if !unstructured {
-        let poff = coll_progress_off(ver, unstructured)
+        let poff = coll_progress_off(eff_ver, unstructured)
         let exc_word = guest_read_u64(this_va + poff + 16) ?? 0
         let _ = guest_write_u64(this_va + poff + 16, exc_word | COLL_EXC_CANCELED_BIT)
     }
@@ -326,11 +359,12 @@ priv fn coll_is_canceling(
     if state.concrt.task_collections.get_view(this_va) is .Some(e) && e.canceling {
         return true
     }
-    let poff = coll_progress_off(ver, unstructured)
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let poff = coll_progress_off(eff_ver, unstructured)
     if ((guest_read_u64(this_va + poff + 16) ?? 0) & COLL_EXC_CANCELED_BIT) != 0u64 {
         return true
     }
-    coll_token_is_canceled(this_va, ver, unstructured)
+    coll_token_is_canceled(this_va, eff_ver, unstructured)
 }
 
 priv fn coll_dtor(
@@ -340,7 +374,8 @@ priv fn coll_dtor(
     ver: u8,
 ) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
     if this_va == 0 { return .Return(0) }
-    let poff = coll_progress_off(ver, unstructured)
+    let eff_ver = coll_effective_ver(state, this_va, unstructured, ver)
+    let poff = coll_progress_off(eff_ver, unstructured)
     let count = guest_read_i32(this_va + poff + 8) ?? 0
     let pending = count > 0
     if state.concrt.task_collections.remove(this_va) is .Some(entry) {
