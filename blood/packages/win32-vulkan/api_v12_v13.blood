@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Win64 ABI wrappers for Vulkan 1.2/1.3 entry points added in slots `243..255`:
+/// - `vkCmdDrawIndirectCount`, `vkCmdDrawIndexedIndirectCount` (+ `KHR`/`AMD`)
+/// - `vkCreatePrivateDataSlot`, `vkDestroyPrivateDataSlot`, `vkSetPrivateData`,
+///   `vkGetPrivateData` (+ `EXT`)
+/// - `vkGetBufferOpaqueCaptureAddress` (+ `KHR`/`EXT`)
+/// - `vkGetDeviceImageSparseMemoryRequirements` (+ `KHR`)
+/// - `vkCmdPushDescriptorSetWithTemplateKHR` (+ `vkCmdPushDescriptorSetWithTemplate`)
+///
+/// All guest memory reads and writes use unaligned `port_guest_mem` helpers.
+/// Zero direct GPU-backend or Objective-C imports.
+namespace win32_vulkan
+
+/// First appended slot index for the Vulkan 1.2/1.3 batch (`243..255`).
+priv const FIRST_V12_V13_SLOT: u64 = 243u64
+
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES` (Vulkan 1.3).
+pub const STYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: u32 = 1_000_295_000u32
+/// `VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO` (Vulkan 1.3).
+pub const STYPE_DEVICE_PRIVATE_DATA_CREATE_INFO: u32 = 1_000_295_001u32
+/// `VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO` (Vulkan 1.3).
+pub const STYPE_PRIVATE_DATA_SLOT_CREATE_INFO: u32 = 1_000_295_002u32
+
+// ---------------------------------------------------------------------------
+// Shared descriptor-update-template expansion helper
+// ---------------------------------------------------------------------------
+
+/// Expand `entries` from unaligned Win64 guest memory `p_data` into typed
+/// `DescriptorWrite` records targeting `dst_set` (`0` for push descriptors).
+priv fn expand_template_entries_guest(
+    entries: [vulkan_types.VkDescriptorUpdateTemplateEntry],
+    dst_set: u64,
+    p_data: u64,
+) -> Vec<vulkan_resources.DescriptorWrite> needs { port_guest_mem.GuestMemSys } fails { vulkan_types.VkError } {
+    let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let cnt = e.descriptor_count.to_u64()
+        if cnt > 0u64 && p_data == 0u64 {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let base = if cnt > 0u64 {
+            guest_elem_va(p_data, 1u64, e.offset)?
+        } else {
+            0u64
+        }
+        let bufs: Vec<vulkan_types.VkDescriptorBufferInfo> = []
+        let imgs: Vec<vulkan_types.VkDescriptorImageInfo> = []
+        let tbvs: Vec<vulkan_types.VkBufferView> = []
+        if dt_is_buffer_ext(e.descriptor_type) {
+            for j in 0u64..cnt {
+                let va = guest_elem_va(base, j, e.stride)?
+                if !guest_range_ok(va, 24u64) { fail vulkan_types.VkError.InvalidArgument }
+                bufs.push(vulkan_types.VkDescriptorBufferInfo {
+                    buffer: port_guest_mem.GuestMemSys.rd_u64(va)
+                    offset: port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+                    range: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                })
+            }
+        } else if dt_is_image_ext(e.descriptor_type) {
+            for j in 0u64..cnt {
+                let va = guest_elem_va(base, j, e.stride)?
+                if !guest_range_ok(va, 24u64) { fail vulkan_types.VkError.InvalidArgument }
+                imgs.push(vulkan_types.VkDescriptorImageInfo {
+                    sampler: port_guest_mem.GuestMemSys.rd_u64(va)
+                    image_view: port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+                    image_layout: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+                })
+            }
+        } else if dt_is_texel_ext(e.descriptor_type) {
+            for j in 0u64..cnt {
+                let va = guest_elem_va(base, j, e.stride)?
+                tbvs.push(vulkan_types.VkBufferView { raw: rd_u64_checked(va)? })
+            }
+        }
+        writes.push(vulkan_resources.DescriptorWrite {
+            dst_set: vulkan_types.VkDescriptorSet { raw: dst_set }
+            dst_binding: e.dst_binding
+            dst_array_element: e.dst_array_element
+            descriptor_type: e.descriptor_type
+            buffers: move bufs
+            images: move imgs
+            texel_buffer_views: move tbvs
+        })
+    }
+    writes
+}
+
+// ---------------------------------------------------------------------------
+// `vkCmdDraw{,Indexed}IndirectCount` (+ `KHR` / `AMD`)
+// ---------------------------------------------------------------------------
+
+/// `vkCmdDrawIndirectCount` / `KHR` / `AMD`.
+pub fn api_cmd_draw_indirect_count(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    buffer: u64,
+    offset: u64,
+    count_buffer: u64,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb_ext(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_ext.vk_cmd_draw_indirect_count(
+            mut de.ext, de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkBuffer { raw: buffer }, offset,
+            vulkan_types.VkBuffer { raw: count_buffer }, count_offset,
+            max_draw_count, stride,
+        )
+        checkin_device(mut st, cref.device, move de)
+        let _ = map_ext_err(move res)?
+    }).ok()
+}
+
+/// `vkCmdDrawIndexedIndirectCount` / `KHR` / `AMD`.
+pub fn api_cmd_draw_indexed_indirect_count(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    buffer: u64,
+    offset: u64,
+    count_buffer: u64,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+) {
+    let _ = (try {
+        let cref = resolve_cb_ext(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res = try vulkan_ext.vk_cmd_draw_indexed_indirect_count(
+            mut de.ext, de.pipeline, de.dev, cref.backend_cb,
+            vulkan_types.VkBuffer { raw: buffer }, offset,
+            vulkan_types.VkBuffer { raw: count_buffer }, count_offset,
+            max_draw_count, stride,
+        )
+        checkin_device(mut st, cref.device, move de)
+        let _ = map_ext_err(move res)?
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `vk{Create,Destroy,Set,Get}PrivateData*` (+ `EXT`)
+// ---------------------------------------------------------------------------
+
+/// `vkCreatePrivateDataSlot(device, pCreateInfo, pAllocator, pPrivateDataSlot)`.
+pub fn api_create_private_data_slot(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    _p_allocator: u64,
+    p_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ok_or_vk_ext(try {
+        if !guest_range_ok(p_out, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let pn = check_struct_header(p_info, 24u64, STYPE_PRIVATE_DATA_SLOT_CREATE_INFO)?
+        reject_deferred_pnext(pn)?
+        let flags = port_guest_mem.GuestMemSys.rd_u32(p_info + 16u64)
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_create_private_data_slot(mut de.dev, flags)
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_out, res?.raw)?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+/// `vkDestroyPrivateDataSlot(device, privateDataSlot, pAllocator)`.
+pub fn api_destroy_private_data_slot(
+    mut st: VulkanBridgeState,
+    device: u64,
+    slot: u64,
+    _p_allocator: u64,
+) {
+    if slot == vulkan_types.VK_NULL_HANDLE {
+        return
+    }
+    let .Ok(de) = (try checkout_device(mut st, device)) else {
+        return
+    }
+    let _ = (try vulkan_resources.vk_destroy_private_data_slot(
+        mut de.dev, vulkan_resources.VkPrivateDataSlot { raw: slot },
+    )).ok()
+    checkin_device(mut st, device, move de)
+}
+
+/// `vkSetPrivateData(device, objectType, objectHandle, privateDataSlot, data)`.
+pub fn api_set_private_data(
+    mut st: VulkanBridgeState,
+    device: u64,
+    object_type: u32,
+    object_handle: u64,
+    slot: u64,
+    data: u64,
+) -> i32 {
+    ok_or_vk_ext(try {
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_set_private_data(
+            mut de.dev, object_type, object_handle,
+            vulkan_resources.VkPrivateDataSlot { raw: slot }, data,
+        )
+        checkin_device(mut st, device, move de)
+        res?
+        vulkan_types.VK_SUCCESS
+    })
+}
+
+/// `vkGetPrivateData(device, objectType, objectHandle, privateDataSlot, pData)`.
+pub fn api_get_private_data(
+    mut st: VulkanBridgeState,
+    device: u64,
+    object_type: u32,
+    object_handle: u64,
+    slot: u64,
+    p_data: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if !guest_range_ok(p_data, 8u64) {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_private_data(
+            de.dev, object_type, object_handle,
+            vulkan_resources.VkPrivateDataSlot { raw: slot },
+        )
+        checkin_device(mut st, device, move de)
+        wr_u64_checked(p_data, res?)?
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `vkGetBufferOpaqueCaptureAddress` & `vkGetDeviceImageSparseMemoryRequirements`
+// ---------------------------------------------------------------------------
+
+/// `vkGetBufferOpaqueCaptureAddress(device, pInfo)` (+ `KHR` / `EXT`).
+pub fn api_get_buffer_opaque_capture_address(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match (try {
+        let pn = check_struct_header(p_info, 24u64, STYPE_BUFFER_DEVICE_ADDRESS_INFO)?
+        reject_deferred_pnext(pn)?
+        let info = vulkan_types.VkBufferDeviceAddressInfo {
+            buffer: port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        }
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_buffer_opaque_capture_address(de.dev, info)
+        checkin_device(mut st, device, move de)
+        res?
+    }) {
+        .Ok(addr) => addr
+        .Err(_) => 0u64
+    }
+}
+
+/// `vkGetDeviceImageSparseMemoryRequirements(device, pInfo, pCount, pReqs2)` (+ `KHR`).
+pub fn api_get_device_image_sparse_memory_requirements(
+    mut st: VulkanBridgeState,
+    device: u64,
+    p_info: u64,
+    p_count: u64,
+    p_reqs2: u64,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        let pn = check_struct_header(p_info, 32u64, STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS)?
+        reject_deferred_pnext(pn)?
+        let p_ci = port_guest_mem.GuestMemSys.rd_u64(p_info + 16u64)
+        let ci = read_image_create_info(p_ci)?
+        let de = checkout_device(mut st, device)?
+        let res = try vulkan_resources.vk_get_device_image_sparse_memory_requirements(de.dev, ci)
+        checkin_device(mut st, device, move de)
+        let reqs = res?
+        let (to_write, _) = write_two_call_header(p_count, p_reqs2, reqs.len(), 64u64)?
+        for i in 0u64..to_write {
+            let va = p_reqs2 + i * 64u64
+            let _ = check_struct_header(va, 64u64, STYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2)?
+            write_sparse_image_mem_req(va + 16u64, reqs[i])?
+        }
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// `vkCmdPushDescriptorSetWithTemplateKHR`
+// ---------------------------------------------------------------------------
+
+/// `vkCmdPushDescriptorSetWithTemplateKHR(commandBuffer, template, layout, set, pData)`.
+pub fn api_cmd_push_descriptor_set_with_template_khr(
+    mut st: VulkanBridgeState,
+    cb_raw: u64,
+    tmpl: u64,
+    layout: u64,
+    set_idx: u32,
+    p_data: u64,
+) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let _ = (try {
+        if tmpl == vulkan_types.VK_NULL_HANDLE {
+            fail vulkan_types.VkError.InvalidArgument
+        }
+        let cref = resolve_cb_ext(st, cb_raw)?
+        let de = checkout_device(mut st, cref.device)?
+        let res: Result<(), vulkan_types.VkError> = try {
+            let (entries, ttype): (Vec<vulkan_types.VkDescriptorUpdateTemplateEntry>, u32) = {
+                let obj = de.dev.update_templates.get_checked_view(tmpl)?
+                let copied: Vec<vulkan_types.VkDescriptorUpdateTemplateEntry> = Vec.with_capacity(obj.entries.len())
+                for i in 0u64..obj.entries.len() { copied.push(obj.entries[i]) }
+                (move copied, obj.template_type)
+            }
+            if ttype != vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR {
+                fail vulkan_types.VkError.InvalidArgument
+            }
+            let writes = expand_template_entries_guest(entries, 0u64, p_data)?
+            let push_res = try vulkan_ext.vk_cmd_push_descriptor_set_with_template_khr(
+                mut de.ext, mut de.pipeline, mut de.dev, cref.backend_cb,
+                vulkan_types.VkDescriptorUpdateTemplate { raw: tmpl },
+                vulkan_types.VkPipelineLayout { raw: layout },
+                set_idx, writes,
+            )
+            let _ = map_ext_err(move push_res)?
+        }
+        checkin_device(mut st, cref.device, move de)
+        res?
+    }).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch helper for appended slots `243..255` (keeps all `match`es <= 128)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_v12_v13_slot(
+    mut st: VulkanBridgeState,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    match slot {
+        243 => {
+            api_cmd_draw_indirect_count(
+                mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4), a.u32(5), a.u32(6),
+            )
+            0u64
+        }
+        244 => {
+            api_cmd_draw_indexed_indirect_count(
+                mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4), a.u32(5), a.u32(6),
+            )
+            0u64
+        }
+        245 => vk_ret(api_create_private_data_slot(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        246 => { api_destroy_private_data_slot(mut st, a.rcx, a.rdx, a.r8); 0u64 }
+        247 => vk_ret(api_set_private_data(mut st, a.rcx, a.u32(1), a.r8, a.r9, a.arg(4)))
+        248 => { api_get_private_data(mut st, a.rcx, a.u32(1), a.r8, a.r9, a.arg(4)); 0u64 }
+        249 | 250 => api_get_buffer_opaque_capture_address(mut st, a.rcx, a.rdx)
+        251 | 252 => {
+            api_get_device_image_sparse_memory_requirements(mut st, a.rcx, a.rdx, a.r8, a.r9)
+            0u64
+        }
+        253 | 254 => {
+            api_cmd_push_descriptor_set_with_template_khr(
+                mut st, a.rcx, a.rdx, a.r8, a.u32(3), a.arg(4),
+            )
+            0u64
+        }
+        _ => vk_ret(vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT)
+    }
+}

@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Live Metal 4 GPU and validation tests for `vkCmdDraw{,Indexed}IndirectCount`,
+/// `vkCmdPushDescriptorSetWithTemplateKHR`, retired `SEL_CB_INSERT_DEBUG_SIGNPOST`,
+/// and multi-visibility-buffer render-pass splitting (`SEL_RENDER_PASS_MULTI_VIS_BUF`).
+namespace vulkan_ext
+
+priv fn remaining_has_selector(sel: str) -> bool {
+    for i in 0u64..REMAINING_PORT_METAL4_SELECTORS.len() {
+        if REMAINING_PORT_METAL4_SELECTORS[i].selector == sel {
+            return true
+        }
+    }
+    false
+}
+
+priv fn make_solid_green_pipeline(
+    mut pstate: vulkan_pipeline.VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+) -> (vulkan_types.VkShaderModule, vulkan_types.VkPipelineLayout, vulkan_types.VkPipeline) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator } fails { ExtError } {
+    let msl = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 ind_vs(uint vid [[vertex_id]]) {
+    const float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(p[vid % 3u], 0.0, 1.0);
+}
+fragment float4 ind_fs() { return float4(0.0, 1.0, 0.0, 1.0); }
+"""
+    let sm = try { vulkan_pipeline.vk_create_shader_module(mut pstate, dev, .Msl(msl))? } catch { e => fail .Vk(e) }
+    let pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0, [], [])? } catch { e => fail .Vk(e) }
+    let gpos = try {
+        vulkan_pipeline.vk_create_graphics_pipelines(
+            mut pstate, dev, vulkan_types.VkPipelineCache { raw: 0 },
+            [vulkan_pipeline.GraphicsPipelineCreateInfo {
+                stages: [
+                    vulkan_pipeline.ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_VERTEX_BIT, module: sm, entry: "ind_vs",
+                    },
+                    vulkan_pipeline.ShaderStageCreateInfo {
+                        stage: vulkan_types.VK_SHADER_STAGE_FRAGMENT_BIT, module: sm, entry: "ind_fs",
+                    },
+                ]
+                color_blend: vulkan_pipeline.ColorBlendState {
+                    attachments: [vulkan_pipeline.color_blend_attachment_opaque()]
+                }
+                dynamic_states: [
+                    vulkan_types.VK_DYNAMIC_STATE_VIEWPORT,
+                    vulkan_types.VK_DYNAMIC_STATE_SCISSOR,
+                ]
+                layout: pl
+                rendering: .Some(vulkan_pipeline.PipelineRenderingInfo {
+                    color_attachment_formats: [vulkan_types.VK_FORMAT_R8G8B8A8_UNORM]
+                })
+            }],
+        )?
+    } catch { e => fail .Vk(e) }
+    (sm, pl, gpos[0])
+}
+
+test "remaining selector catalog retired count and indirect effective max math" {
+    assert MISSING_PORT_METAL4_SELECTORS.len() == 21u64
+    assert REMAINING_PORT_METAL4_SELECTORS.len() == 3u64
+    assert missing_port_metal4_selectors_v3().len() == 3u64
+    assert missing_port_metal4_selectors_v4().len() == 3u64
+
+    assert !remaining_has_selector(SEL_CB_INSERT_DEBUG_SIGNPOST)
+    assert !remaining_has_selector(SEL_RENDER_PASS_MULTI_VIS_BUF)
+    assert remaining_has_selector(SEL_COUNTER_SET_STATISTICS)
+    assert remaining_has_selector(SEL_TRANSFORM_FEEDBACK_QUERY)
+    assert remaining_has_selector(SEL_WRITE_AS_SERIALIZED_SIZE)
+
+    assert compute_indirect_count_effective_max(64u64, 0u64, 0u32, 16u32, 16u64) == 0u32
+    assert compute_indirect_count_effective_max(64u64, 64u64, 4u32, 16u32, 16u64) == 0u32
+    assert compute_indirect_count_effective_max(12u64, 0u64, 1u32, 16u32, 16u64) == 0u32
+    assert compute_indirect_count_effective_max(16u64, 0u64, 1u32, 0u32, 16u64) == 1u32
+    assert compute_indirect_count_effective_max(48u64, 0u64, 1000u32, 16u32, 16u64) == 3u32
+    assert compute_indirect_count_effective_max(80u64, 0u64, 10u32, 32u32, 16u64) == 3u32
+    assert compute_indirect_count_effective_max(60u64, 0u64, 10u32, 20u32, 20u64) == 3u32
+    assert compute_indirect_count_effective_max(64u64, 0u64, 4u32, 12u32, 16u64) == 0u32
+
+    // Proc registry includes indirect-count aliases and push-descriptor-with-template.
+    assert vk_get_ext_proc_name("vkCmdDrawIndirectCount") == .Some(.CmdDrawIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdDrawIndirectCountKHR") == .Some(.CmdDrawIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdDrawIndirectCountAMD") == .Some(.CmdDrawIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdDrawIndexedIndirectCount") == .Some(.CmdDrawIndexedIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdDrawIndexedIndirectCountKHR") == .Some(.CmdDrawIndexedIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdDrawIndexedIndirectCountAMD") == .Some(.CmdDrawIndexedIndirectCount)
+    assert vk_get_ext_proc_name("vkCmdPushDescriptorSetWithTemplateKHR") == .Some(.CmdPushDescriptorSetWithTemplateKhr)
+    let fake_dev = vulkan_types.VkDevice { raw: 1u64 }
+    assert vk_get_device_proc_name_ext(fake_dev, [], "vkCmdPushDescriptorSetWithTemplateKHR").is_none()
+    assert vk_get_device_proc_name_ext(fake_dev, ["VK_KHR_push_descriptor"], "vkCmdPushDescriptorSetWithTemplateKHR").is_some()
+}
+
+test "live gpu multi vis buffer split debug signpost and serialization deferred" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let queue = try { dev.get_queue(0, 0)? } catch { e => fail ExtError.Vk(e) }
+
+        // AS serialization size remains honestly deferred (no AS serialize/deserialize).
+        assert_unsupported(
+            try vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+                query_type: .AccelerationStructureSerializationSize, query_count: 1u32,
+            }),
+            SEL_WRITE_AS_SERIALIZED_SIZE,
+        )
+
+        let cpool = try {
+            vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {
+                flags: vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1u32
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cb = cbs[0]
+
+        let (sm, pl, gfx_pso) = make_solid_green_pipeline(mut pstate, mut dev)?
+        let rt_usage = vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        let (rt_img, _rt_mem, rt_view) = try {
+            alloc_img_2d(
+                mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 4u32, 4u32,
+                rt_usage, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, vulkan_types.VK_SAMPLE_COUNT_1_BIT,
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        let (rb_buf, _rb_mem) = try {
+            alloc_host_buf(mut dev, 64u64, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+
+        let q0 = MAX_VIS_CHUNK_ENTRIES - 1u32
+        let q1 = MAX_VIS_CHUNK_ENTRIES
+        let big_qp = vk_create_query_pool(mut ext, dev, QueryPoolCreateInfo {
+            query_type: .Occlusion, query_count: MAX_VIS_CHUNK_ENTRIES + 2u32,
+        })?
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        // Outside-encoder debug signpost uses `cb_insert_debug_signpost_emulated` (incl. empty fallback).
+        vk_cmd_insert_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "outside-cb" })?
+        vk_cmd_insert_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "" })?
+        vk_cmd_reset_query_pool(mut ext, pstate, dev, cb, big_qp, q0, 2u32)?
+
+        let rinfo = vulkan_pipeline.RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 4u32, height: 4u32 } }
+            layer_count: 1u32
+            color_attachments: [vulkan_pipeline.RenderingAttachmentInfo {
+                image_view: rt_view
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                clear_value: vulkan_pipeline.ClearValue.color_f32(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+            }]
+        }
+        vk_cmd_begin_rendering(mut ext, mut pstate, dev, cb, rinfo)?
+        vk_cmd_begin_debug_utils_label_ext(mut ext, pstate, dev, cb, DebugUtilsLabel { label_name: "cross-split" })?
+        try {
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pso)?
+            vulkan_pipeline.vk_cmd_set_viewport(mut pstate, cb, 0u32, [vulkan_types.VkViewport {
+                width: 4.0f32, height: 4.0f32, max_depth: 1.0f32,
+            }])?
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0u32, [vulkan_types.VkRect2D {
+                offset: vulkan_types.VkOffset2D { x: 0i32, y: 0i32 }
+                extent: vulkan_types.VkExtent2D { width: 1u32, height: 1u32 }
+            }])?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_begin_query(mut ext, pstate, dev, cb, big_qp, q0, 0u32)?
+        try { vulkan_pipeline.vk_cmd_draw(mut pstate, cb, 3u32, 1u32, 0u32, 0u32)? } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_end_query(mut ext, pstate, dev, cb, big_qp, q0)?
+
+        // Cross into chunk 1 inside the same render pass -> splits with LOAD_ACTION_LOAD.
+        try {
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0u32, [vulkan_types.VkRect2D {
+                offset: vulkan_types.VkOffset2D { x: 2i32, y: 0i32 }
+                extent: vulkan_types.VkExtent2D { width: 1u32, height: 1u32 }
+            }])?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_begin_query(mut ext, pstate, dev, cb, big_qp, q1, 0u32)?
+        try { vulkan_pipeline.vk_cmd_draw(mut pstate, cb, 3u32, 1u32, 0u32, 0u32)? } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_end_query(mut ext, pstate, dev, cb, big_qp, q1)?
+
+        vk_cmd_end_debug_utils_label_ext(mut ext, pstate, dev, cb)?
+        vk_cmd_end_rendering(mut ext, mut pstate, dev, cb)?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, rt_img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_buf, [color_copy_2d(4u32, 4u32)],
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+
+        let pixels: [u8; 64] = [0u8; 64]
+        try { vulkan_resources.vk_read_buffer(dev, rb_buf, 0u64, mut pixels)? } catch { e => fail ExtError.Vk(e) }
+        // (0,0) survived the LOAD_ACTION_LOAD split; (1,0) stayed red clear; (2,0) drew in chunk 1.
+        assert px(pixels, 4u64, 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+        assert px(pixels, 4u64, 1u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+        assert px(pixels, 4u64, 2u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+
+        let qres: [u8; 16] = [0u8; 16]
+        let qr = vk_get_query_pool_results(
+            ext, dev, big_qp, q0, 2u32, mut qres, 8u64,
+            vulkan_types.VK_QUERY_RESULT_64_BIT | vulkan_types.VK_QUERY_RESULT_WAIT_BIT,
+        )?
+        assert qr.raw == vulkan_types.VK_SUCCESS
+        assert std.bytes.load_u64_le(qres, 0u64) >= 1u64
+        assert std.bytes.load_u64_le(qres, 8u64) >= 1u64
+
+        vk_destroy_query_pool(mut ext, dev, big_qp)?
+        let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut pstate, dev, gfx_pso)).ok()
+        let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut pstate, dev, sm)).ok()
+        let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut dev, pl)).ok()
+        ext.destroy()
+        pstate.destroy()
+        dev.destroy()
+    }
+}
+
+test "live gpu draw indirect count private buffer and push descriptor template" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let dev = try { vulkan_resources.VulkanDevice.open_default()? } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let queue = try { dev.get_queue(0, 0)? } catch { e => fail ExtError.Vk(e) }
+
+        let cpool = try {
+            vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {
+                flags: vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1u32
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cb = cbs[0]
+
+        let (sm, pl, gfx_pso) = make_solid_green_pipeline(mut pstate, mut dev)?
+        let rt_usage = vulkan_types.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vulkan_types.VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+        let (rt_img, _rt_mem, rt_view) = try {
+            alloc_img_2d(
+                mut dev, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM, 2u32, 2u32,
+                rt_usage, vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT, vulkan_types.VK_SAMPLE_COUNT_1_BIT,
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        let (rb_buf, _rb_mem) = try {
+            alloc_host_buf(mut dev, 16u64, vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+        let (ind_buf, _ind_mem) = try {
+            alloc_host_buf(mut dev, 64u64, vulkan_types.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+        let (idx_ind_buf, _idx_ind_mem) = try {
+            alloc_host_buf(mut dev, 64u64, vulkan_types.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+        let (idx_buf, _idx_mem) = try {
+            alloc_host_buf(mut dev, 16u64, vulkan_types.VK_BUFFER_USAGE_INDEX_BUFFER_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+
+        // Private (device-local, non-host-visible) count buffer populated via GPU fill!
+        let priv_cnt = try {
+            let b = vulkan_resources.vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+                size: 16u64
+                usage: vulkan_types.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | vulkan_types.VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            })?
+            let req = vulkan_resources.vk_get_buffer_memory_requirements(dev, b)?
+            let m = vulkan_resources.vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+                allocation_size: req.size
+                memory_type_index: vulkan_resources.MEM_TYPE_PRIVATE
+            })?
+            vulkan_resources.vk_bind_buffer_memory(mut dev, b, m, 0u64)?
+            b
+        } catch { e => fail ExtError.Vk(e) }
+
+        // Write 1 draw command (3 verts, 1 instance) + indexed command (3 indices, 1 instance).
+        let draw_cmd: [u8; 16] = [0u8; 16]
+        std.bytes.store_u32_le_slice(mut draw_cmd, 0u64, 3u32)
+        std.bytes.store_u32_le_slice(mut draw_cmd, 4u64, 1u32)
+        let idraw_cmd: [u8; 20] = [0u8; 20]
+        std.bytes.store_u32_le_slice(mut idraw_cmd, 0u64, 3u32)
+        std.bytes.store_u32_le_slice(mut idraw_cmd, 4u64, 1u32)
+        let idxs: [u8; 6] = [0u8, 0u8, 1u8, 0u8, 2u8, 0u8]
+        try {
+            vulkan_resources.vk_write_buffer(dev, ind_buf, 0u64, draw_cmd)?
+            vulkan_resources.vk_write_buffer(dev, idx_ind_buf, 0u64, idraw_cmd)?
+            vulkan_resources.vk_write_buffer(dev, idx_buf, 0u64, idxs)?
+        } catch { e => fail ExtError.Vk(e) }
+
+        // Pass 1: count = 0 in private buffer -> draw is clamped, target stays red.
+        let rinfo = vulkan_pipeline.RenderingInfo {
+            render_area: vulkan_types.VkRect2D { extent: vulkan_types.VkExtent2D { width: 2u32, height: 2u32 } }
+            layer_count: 1u32
+            color_attachments: [vulkan_pipeline.RenderingAttachmentInfo {
+                image_view: rt_view
+                load_op: vulkan_types.VK_ATTACHMENT_LOAD_OP_CLEAR
+                store_op: vulkan_types.VK_ATTACHMENT_STORE_OP_STORE
+                clear_value: vulkan_pipeline.ClearValue.color_f32(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+            }]
+        }
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        // Outside render pass fails.
+        assert_vk_err(
+            try vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 0u64, priv_cnt, 0u64, 1u32, 16u32),
+            .InvalidArgument,
+        )
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, priv_cnt, 0u64, 4u64, 0u32)?
+        vk_cmd_begin_rendering(mut ext, mut pstate, dev, cb, clone_rendering_info(rinfo))?
+        // Alignment and stride validation inside render pass.
+        assert_vk_err(
+            try vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 2u64, priv_cnt, 0u64, 1u32, 16u32),
+            .InvalidAlignment,
+        )
+        assert_vk_err(
+            try vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 0u64, priv_cnt, 2u64, 1u32, 16u32),
+            .InvalidAlignment,
+        )
+        assert_vk_err(
+            try vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 0u64, priv_cnt, 0u64, 2u32, 12u32),
+            .InvalidArgument,
+        )
+        assert_vk_err(
+            try vk_cmd_draw_indexed_indirect_count(mut ext, pstate, dev, cb, idx_ind_buf, 0u64, priv_cnt, 0u64, 2u32, 16u32),
+            .InvalidArgument,
+        )
+        try {
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pso)?
+            vulkan_pipeline.vk_cmd_set_viewport(mut pstate, cb, 0u32, [vulkan_types.VkViewport {
+                width: 2.0f32, height: 2.0f32, max_depth: 1.0f32,
+            }])?
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0u32, [vulkan_types.VkRect2D {
+                extent: vulkan_types.VkExtent2D { width: 2u32, height: 2u32 }
+            }])?
+        } catch { e => fail ExtError.Vk(e) }
+        // max_draw_count > buffer capacity is valid per Vulkan spec (clamped to fitting slots).
+        vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 0u64, priv_cnt, 0u64, 100u32, 16u32)?
+        vk_cmd_end_rendering(mut ext, mut pstate, dev, cb)?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, rt_img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_buf, [color_copy_2d(2u32, 2u32)],
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        let p0: [u8; 16] = [0u8; 16]
+        try { vulkan_resources.vk_read_buffer(dev, rb_buf, 0u64, mut p0)? } catch { e => fail ExtError.Vk(e) }
+        assert px(p0, 2u64, 0u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+
+        // Pass 2: count = 1 in private buffer -> non-indexed draw executes, target turns green.
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, priv_cnt, 0u64, 4u64, 1u32)?
+        vk_cmd_begin_rendering(mut ext, mut pstate, dev, cb, clone_rendering_info(rinfo))?
+        try {
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pso)?
+            vulkan_pipeline.vk_cmd_set_viewport(mut pstate, cb, 0u32, [vulkan_types.VkViewport {
+                width: 2.0f32, height: 2.0f32, max_depth: 1.0f32,
+            }])?
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0u32, [vulkan_types.VkRect2D {
+                extent: vulkan_types.VkExtent2D { width: 2u32, height: 2u32 }
+            }])?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_draw_indirect_count(mut ext, pstate, dev, cb, ind_buf, 0u64, priv_cnt, 0u64, 4u32, 16u32)?
+        vk_cmd_end_rendering(mut ext, mut pstate, dev, cb)?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, rt_img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_buf, [color_copy_2d(2u32, 2u32)],
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        let p1: [u8; 16] = [0u8; 16]
+        try { vulkan_resources.vk_read_buffer(dev, rb_buf, 0u64, mut p1)? } catch { e => fail ExtError.Vk(e) }
+        assert px(p1, 2u64, 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+
+        // Pass 3: count = 1 in private buffer -> indexed draw executes, target turns green.
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_fill_buffer(ext, mut pstate, dev, cb, priv_cnt, 0u64, 4u64, 1u32)?
+        vk_cmd_begin_rendering(mut ext, mut pstate, dev, cb, clone_rendering_info(rinfo))?
+        try {
+            vulkan_pipeline.vk_cmd_bind_pipeline(mut pstate, cb, vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_pso)?
+            vulkan_pipeline.vk_cmd_set_viewport(mut pstate, cb, 0u32, [vulkan_types.VkViewport {
+                width: 2.0f32, height: 2.0f32, max_depth: 1.0f32,
+            }])?
+            vulkan_pipeline.vk_cmd_set_scissor(mut pstate, cb, 0u32, [vulkan_types.VkRect2D {
+                extent: vulkan_types.VkExtent2D { width: 2u32, height: 2u32 }
+            }])?
+            vulkan_pipeline.vk_cmd_bind_index_buffer(mut pstate, dev, cb, idx_buf, 0u64, vulkan_types.VK_INDEX_TYPE_UINT16)?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_cmd_draw_indexed_indirect_count(mut ext, pstate, dev, cb, idx_ind_buf, 0u64, priv_cnt, 0u64, 4u32, 20u32)?
+        vk_cmd_end_rendering(mut ext, mut pstate, dev, cb)?
+        try {
+            vulkan_pipeline.vk_cmd_copy_image_to_buffer(
+                mut pstate, dev, cb, rt_img, vulkan_types.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                rb_buf, [color_copy_2d(2u32, 2u32)],
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        submit_ext_and_wait(mut ext, mut pstate, mut dev, queue, cb)?
+        let p2: [u8; 16] = [0u8; 16]
+        try { vulkan_resources.vk_read_buffer(dev, rb_buf, 0u64, mut p2)? } catch { e => fail ExtError.Vk(e) }
+        assert px(p2, 2u64, 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+
+        // Push descriptor with template: rejects non-push template type, accepts push template.
+        let push_dsl = vk_create_descriptor_set_layout_ext(
+            mut ext, mut dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            [vulkan_resources.LayoutBindingSpec {
+                binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }],
+        )?
+        let push_pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0u32, [push_dsl], [])? } catch { e => fail ExtError.Vk(e) }
+        let (ssbo, _ssbo_mem) = try { alloc_host_buf(mut dev, 64u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)? } catch { e => fail ExtError.Vk(e) }
+        let tmpl_ds = try {
+            vulkan_resources.vk_create_descriptor_update_template(mut dev, vulkan_resources.DescriptorUpdateTemplateCreateInfo {
+                template_type: vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET
+                descriptor_set_layout: push_dsl
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let tmpl_push = try {
+            vulkan_resources.vk_create_descriptor_update_template(mut dev, vulkan_resources.DescriptorUpdateTemplateCreateInfo {
+                template_type: vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR
+                pipeline_bind_point: vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE
+                pipeline_layout: push_pl
+                set: 0u32
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        let writes: Vec<vulkan_resources.DescriptorWrite> = [
+            vulkan_resources.DescriptorWrite {
+                dst_binding: 0u32
+                dst_array_element: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                buffers: [vulkan_types.VkDescriptorBufferInfo { buffer: ssbo.raw, offset: 0u64, range: 64u64 }]
+            }
+        ]
+        assert_vk_err(
+            try vk_cmd_push_descriptor_set_with_template_khr(mut ext, mut pstate, mut dev, cb, tmpl_ds, push_pl, 0u32, writes),
+            .InvalidArgument,
+        )
+        vk_cmd_push_descriptor_set_with_template_khr(mut ext, mut pstate, mut dev, cb, tmpl_push, push_pl, 0u32, writes)?
+        assert ext.live_object_counts().push_descriptor_pools >= 1u64
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+
+        let _ = (try vulkan_resources.vk_destroy_descriptor_update_template(mut dev, tmpl_ds)).ok()
+        let _ = (try vulkan_resources.vk_destroy_descriptor_update_template(mut dev, tmpl_push)).ok()
+        let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut dev, push_pl)).ok()
+        let _ = (try vk_destroy_descriptor_set_layout_ext(mut ext, mut dev, push_dsl)).ok()
+        let _ = (try vulkan_pipeline.vk_destroy_pipeline(mut pstate, dev, gfx_pso)).ok()
+        let _ = (try vulkan_pipeline.vk_destroy_shader_module(mut pstate, dev, sm)).ok()
+        let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut dev, pl)).ok()
+        ext.destroy_with_device(mut dev)?
+        pstate.destroy()
+        dev.destroy()
+    }
+}

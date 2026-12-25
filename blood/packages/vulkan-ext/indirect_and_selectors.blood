@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Vulkan 1.2/1.3 `vkCmdDrawIndirectCount` / `vkCmdDrawIndexedIndirectCount`
+/// (with GPU compute clamping so `STORAGE_MODE_PRIVATE` and GPU-written count
+/// buffers work identically to host-visible count buffers),
+/// `vkCmdPushDescriptorSetWithTemplateKHR`, and helpers retiring
+/// `SEL_CB_INSERT_DEBUG_SIGNPOST` and `SEL_RENDER_PASS_MULTI_VIS_BUF`.
+namespace vulkan_ext
+
+/// `sizeof(VkDrawIndirectCommand)` == `sizeof(MTLDrawPrimitivesIndirectArguments)`.
+pub const DRAW_INDIRECT_CMD_BYTES: u64 = 16u64
+/// `sizeof(VkDrawIndexedIndirectCommand)` == `sizeof(MTLDrawIndexedPrimitivesIndirectArguments)`.
+pub const DRAW_INDEXED_INDIRECT_CMD_BYTES: u64 = 20u64
+
+/// Emulate `-[MTL4CommandBuffer insertDebugSignpost:]` outside any active
+/// encoder by emitting a matched zero-length debug group (`push` + `pop`).
+pub fn cb_insert_debug_signpost_emulated(
+    cb: port_metal4.CommandBuffer,
+    label: str,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let safe = non_empty_label(label, "vk-debug-signpost")
+    try { cb.push_debug_group(safe)? } catch { e => fail .Metal(e) }
+    cb.pop_debug_group()
+}
+
+/// Compute the maximum number of indirect draw commands that fit inside
+/// `buffer[offset..buf_size]` at `stride` without exceeding `max_draw_count`.
+/// Matches Vulkan's rule that `buffer` only needs to cover `min(count, maxDrawCount)`.
+pub fn compute_indirect_count_effective_max(
+    buf_size: u64,
+    offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+    elem_size: u64,
+) -> u32 {
+    if max_draw_count == 0u32 || offset >= buf_size || elem_size == 0u64 {
+        return 0u32
+    }
+    let avail = buf_size - offset
+    if avail < elem_size {
+        return 0u32
+    }
+    if max_draw_count == 1u32 || stride == 0u32 {
+        return 1u32
+    }
+    let eff_stride = stride.to_u64()
+    if eff_stride < elem_size {
+        return 0u32
+    }
+    let fitting = 1u64 + (avail - elem_size) / eff_stride
+    std.num.min(max_draw_count.to_u64(), fitting).to_u32()
+}
+
+priv fn validate_draw_indirect_count(
+    ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    count_buffer: vulkan_types.VkBuffer,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+    elem_size: u32,
+) -> u64 fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (cb_st, in_rp, cmd_len) = {
+        let obj = try { pstate.command_buffers.get_checked_view(cb.raw)? } catch { e => fail .Vk(e) }
+        (obj.state, obj.in_render_pass, obj.commands.len())
+    }
+    if cb_st != .Recording || !in_rp {
+        fail .Vk(.InvalidArgument)
+    }
+    if (offset % 4u64) != 0u64 || (count_offset % 4u64) != 0u64 {
+        fail .Vk(.InvalidAlignment)
+    }
+    if max_draw_count > 1u32 {
+        if stride < elem_size {
+            fail .Vk(.InvalidArgument)
+        }
+        if (stride % 4u32) != 0u32 {
+            fail .Vk(.InvalidAlignment)
+        }
+    }
+    {
+        let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+        if b.mtl.is_none() || offset > b.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    {
+        let cb_obj = try { dev.buffers.get_checked_view(count_buffer.raw)? } catch { e => fail .Vk(e) }
+        if cb_obj.mtl.is_none() || checked_add_u64(count_offset, 4u64)? > cb_obj.size {
+            fail .Vk(.InvalidArgument)
+        }
+    }
+    cmd_len
+}
+
+/// Record `vkCmdDrawIndirectCount` (`KHR` / `AMD`) inside an active render pass
+/// or dynamic rendering block. At `vk_end_command_buffer_ext`, a GPU compute
+/// pass clamps commands `[count..effective_max)` to zero-instance no-ops before
+/// the subpass encoder opens (supporting both shared and private count buffers).
+pub fn vk_cmd_draw_indirect_count(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    count_buffer: vulkan_types.VkBuffer,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+) fails { ExtError } {
+    let cmd_len = validate_draw_indirect_count(
+        ext, pstate, dev, cb, buffer, offset, count_buffer, count_offset,
+        max_draw_count, stride, DRAW_INDIRECT_CMD_BYTES.to_u32(),
+    )?
+    if max_draw_count == 0u32 {
+        return
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .DrawIndirectCount {
+            buffer, offset, count_buffer, count_offset, max_draw_count, stride,
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// Record `vkCmdDrawIndexedIndirectCount` (`KHR` / `AMD`) inside an active
+/// render pass or dynamic rendering block.
+pub fn vk_cmd_draw_indexed_indirect_count(
+    mut ext: VulkanExtState,
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    count_buffer: vulkan_types.VkBuffer,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+) fails { ExtError } {
+    let cmd_len = validate_draw_indirect_count(
+        ext, pstate, dev, cb, buffer, offset, count_buffer, count_offset,
+        max_draw_count, stride, DRAW_INDEXED_INDIRECT_CMD_BYTES.to_u32(),
+    )?
+    if max_draw_count == 0u32 {
+        return
+    }
+    let st = take_or_init_cb_state(mut ext, cb.raw, cmd_len)
+    st.last_cmd_len = cmd_len
+    st.cmds.push(AnchoredExtCmd {
+        at_index: cmd_len
+        cmd: .DrawIndexedIndirectCount {
+            buffer, offset, count_buffer, count_offset, max_draw_count, stride,
+        }
+    })
+    ext.cb_states.insert(cb.raw, move st)
+}
+
+/// `vkCmdPushDescriptorSetWithTemplateKHR`: validate `template` is a
+/// `VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR` template and
+/// forward the expanded `writes` to `vk_cmd_push_descriptor_set_khr` using the
+/// template's recorded `pipeline_bind_point`.
+pub fn vk_cmd_push_descriptor_set_with_template_khr(
+    mut ext: VulkanExtState,
+    mut pstate: vulkan_pipeline.VulkanPipelineState,
+    mut dev: vulkan_resources.VulkanDevice,
+    cb: vulkan_types.VkCommandBuffer,
+    template: vulkan_types.VkDescriptorUpdateTemplate,
+    layout: vulkan_types.VkPipelineLayout,
+    set: u32,
+    writes: [vulkan_resources.DescriptorWrite],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ensure_state_device(ext, dev)?
+    ensure_pipeline_device(pstate, dev)?
+    let (ttype, bind_point): (u32, u32) = {
+        let obj = try { dev.update_templates.get_checked_view(template.raw)? } catch {
+            e => fail .Vk(e)
+        }
+        (obj.template_type, obj.pipeline_bind_point)
+    }
+    if ttype != vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR {
+        fail .Vk(.InvalidArgument)
+    }
+    vk_cmd_push_descriptor_set_khr(
+        mut ext, mut pstate, mut dev, cb, bind_point, layout, set, writes,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// GPU indirect-count clamping & multi-visibility-buffer render-pass splitting
+// ---------------------------------------------------------------------------
+
+priv fn ensure_clamp_indirect_pso(
+    mut ext: VulkanExtState,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    if !ext.util_cache.clamp_indirect_pso.is_null() {
+        return ext.util_cache.clamp_indirect_pso
+    }
+    let lib = ensure_ext_util_library(mut ext)?
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            ext.compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "vk_ext_clamp_draw_indirect",
+            port_metal4.ComputePipelineOpts.defaults(), "vk-ext-clamp-indirect",
+        )?
+    } catch {
+        e => fail .Metal(e)
+    }
+    ext.util_cache.clamp_indirect_pso = pso
+    pso
+}
+
+priv fn alloc_uninit_staging_va(
+    mut ctx: ExtLowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+    byte_len: u64,
+    align: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let need = std.num.max(byte_len, 16u64)
+    if need > dev.mtl.dev.max_buffer_length() {
+        fail .Vk(vulkan_resources.err_out_of_device_memory())
+    }
+    let eff_align = std.num.max(align, 16u64)
+    let fits = if ctx.stage_cur_buf.is_some() {
+        let off = try { vulkan_resources.align_up_u64(ctx.stage_cur_pos, eff_align)? } catch {
+            e => fail .Vk(e)
+        }
+        checked_add_u64(off, need)? <= ctx.stage_cur_cap
+    } else {
+        false
+    }
+    if !fits {
+        let cap = std.num.max(need, EXT_STAGING_CHUNK_MIN_BYTES)
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let buf = try { port_metal4.Buffer.new(dev.mtl.dev, cap, opts, "vk-ext-indirect-scratch")? } catch {
+            e => fail .Metal(e)
+        }
+        dev.mtl.add_resident(buf.handle())
+        ctx.staging_buffers.push(buf)
+        ctx.stage_cur_buf = .Some(buf)
+        ctx.stage_cur_pos = 0u64
+        ctx.stage_cur_cap = buf.length()
+    }
+    let .Some(buf) = ctx.stage_cur_buf else {
+        fail .Vk(vulkan_resources.err_out_of_device_memory())
+    }
+    let off = try { vulkan_resources.align_up_u64(ctx.stage_cur_pos, eff_align)? } catch {
+        e => fail .Vk(e)
+    }
+    ctx.stage_cur_pos = checked_add_u64(off, need)?
+    checked_add_u64(buf.gpu_address(), off)?
+}
+
+priv fn dispatch_clamp_one_indirect(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: ExtLowerCtx,
+    ext_idx: u64,
+    buffer: vulkan_types.VkBuffer,
+    offset: u64,
+    count_buffer: vulkan_types.VkBuffer,
+    count_offset: u64,
+    max_draw_count: u32,
+    stride: u32,
+    elem_size: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    let (ibuf, src_va, buf_size) = {
+        let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
+        let .Some(mb) = b.mtl else { fail .Vk(.InvalidArgument) }
+        (mb, checked_add_u64(b.gpu_address, offset)?, b.size)
+    }
+    let (cbuf, cnt_va) = {
+        let cb_obj = try { dev.buffers.get_checked_view(count_buffer.raw)? } catch { e => fail .Vk(e) }
+        let .Some(mb) = cb_obj.mtl else { fail .Vk(.InvalidArgument) }
+        if checked_add_u64(count_offset, 4u64)? > cb_obj.size {
+            fail .Vk(.InvalidArgument)
+        }
+        (mb, checked_add_u64(cb_obj.gpu_address, count_offset)?)
+    }
+    let eff_max = compute_indirect_count_effective_max(
+        buf_size, offset, max_draw_count, stride, elem_size,
+    )
+    if eff_max == 0u32 {
+        ctx.clamped_indirect.insert(ext_idx, (0u64, 0u32))
+        return
+    }
+    let scratch_bytes = checked_mul_u64(eff_max.to_u64(), elem_size)?
+    let dst_va = alloc_uninit_staging_va(mut ctx, dev, scratch_bytes, 16u64)?
+    let elem_dwords = (elem_size / 4u64).to_u32()
+    let stride_dwords = if stride >= elem_size.to_u32() { stride / 4u32 } else { elem_dwords }
+    let params: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut params, 0, eff_max)
+    std.bytes.store_u32_le_slice(mut params, 4, stride_dwords)
+    std.bytes.store_u32_le_slice(mut params, 8, elem_dwords)
+    std.bytes.store_u32_le_slice(mut params, 12, 0u32)
+    let (_, _, p_va) = ext_ctx_stage_bytes(mut ctx, dev, params, 16u64)?
+    let pso = ensure_clamp_indirect_pso(mut ext)?
+    let tflags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    let tbl = try {
+        port_metal4.ArgumentTable.new_v2(dev.mtl.dev, 4, 0, 0, tflags, "vk-ext-clamp-indirect-argtbl")?
+    } catch {
+        e => fail .Metal(e)
+    }
+    ctx.keep_alive.push(port_metal4.retain(ibuf.handle()))
+    ctx.keep_alive.push(port_metal4.retain(cbuf.handle()))
+    ctx.keep_alive.push(port_metal4.retain(pso.handle()))
+    ctx.keep_alive.push(tbl.handle())
+    tbl.set_address(src_va, 0)
+    tbl.set_address(cnt_va, 1)
+    tbl.set_address(dst_va, 2)
+    tbl.set_address(p_va, 3)
+    let ce = ext_ctx_ensure_compute(mut ctx)?
+    ce.set_pso(pso)
+    ce.set_arg_table(tbl)
+    let wg = EXT_UTIL_WORKGROUP_SIZE.to_u64()
+    let groups = ((eff_max.to_u64() + wg - 1u64) / wg).to_u32()
+    ce.dispatch_threadgroups(groups, 1, 1, EXT_UTIL_WORKGROUP_SIZE, 1, 1)
+    ctx.compute_dirty = true
+    ctx.comp_state_dirty = true
+    ctx.clamped_indirect.insert(ext_idx, (dst_va, eff_max))
+}
+
+/// Pre-dispatch GPU clamp compute passes for every `Draw{,Indexed}IndirectCount`
+/// command in `(begin_idx, end_idx]` immediately before opening the subpass encoder.
+/// Valid Vulkan forbids synchronizing `DRAW_INDIRECT` inside a single subpass, so
+/// hoisting clamping avoids splitting the render pass (preserving `MEMORYLESS` targets).
+priv fn prepare_subpass_indirect_clamps(
+    mut ext: VulkanExtState,
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: ExtLowerCtx,
+    ext_cmds: [AnchoredExtCmd],
+    begin_idx: u64,
+    end_idx: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    for i in 0u64..ext_cmds.len() {
+        let ac = ext_cmds[i]
+        if ac.at_index > begin_idx && ac.at_index <= end_idx {
+            match ac.cmd {
+                .DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_draw_count, stride } => {
+                    dispatch_clamp_one_indirect(
+                        mut ext, dev, mut ctx, i, buffer, offset,
+                        count_buffer, count_offset, max_draw_count, stride,
+                        DRAW_INDIRECT_CMD_BYTES,
+                    )?
+                }
+                .DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, max_draw_count, stride } => {
+                    dispatch_clamp_one_indirect(
+                        mut ext, dev, mut ctx, i, buffer, offset,
+                        count_buffer, count_offset, max_draw_count, stride,
+                        DRAW_INDEXED_INDIRECT_CMD_BYTES,
+                    )?
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn find_matching_subpass_end(cmds: [vulkan_pipeline.Cmd], begin_idx: u64) -> u64 {
+    let i = begin_idx + 1u64
+    while i < cmds.len() {
+        match cmds[i] {
+            .NextSubpass | .EndRenderPass | .EndRendering => return i
+            _ => {}
+        }
+        i += 1u64
+    }
+    cmds.len()
+}
+
+/// Collect the ordered sequence of consecutive distinct visibility-result buffer
+/// handles referenced by `.BeginQuery` commands in `(begin_idx, end_idx]`, along
+/// with the first buffer (or null if the subpass contains no occlusion queries).
+priv fn collect_subpass_vis_segments(
+    ext: VulkanExtState,
+    ext_cmds: [AnchoredExtCmd],
+    begin_idx: u64,
+    end_idx: u64,
+) -> (port_metal4.Buffer, Vec<u64>) fails { ExtError } {
+    let first = port_metal4.Buffer.null()
+    let segs: Vec<u64> = []
+    for i in 0u64..ext_cmds.len() {
+        let ac = ext_cmds[i]
+        if ac.at_index > begin_idx && ac.at_index <= end_idx {
+            if ac.cmd is .BeginQuery { pool, query, .. } {
+                let qp = try { ext.query_pools.get_checked_view(pool.raw)? } catch { e => fail .Vk(e) }
+                let idx = query / MAX_VIS_CHUNK_ENTRIES
+                let buf = qp.vis_chunks[idx.to_u64()]
+                let bits = buf.handle().bits()
+                if first.is_null() {
+                    first = buf
+                }
+                if segs.is_empty() || segs[segs.len() - 1u64] != bits {
+                    segs.push(bits)
+                }
+            }
+        }
+    }
+    (first, move segs)
+}
+
+priv fn clone_rendering_info(info: vulkan_pipeline.RenderingInfo) -> vulkan_pipeline.RenderingInfo {
+    let cols: Vec<vulkan_pipeline.RenderingAttachmentInfo> = Vec.with_capacity(info.color_attachments.len())
+    for i in 0u64..info.color_attachments.len() {
+        cols.push(info.color_attachments[i])
+    }
+    vulkan_pipeline.RenderingInfo {
+        flags: info.flags
+        render_area: info.render_area
+        layer_count: info.layer_count
+        view_mask: info.view_mask
+        color_attachments: move cols
+        depth_attachment: info.depth_attachment
+        stencil_attachment: info.stencil_attachment
+    }
+}
+
+/// Close the active render encoder and reopen it with `LOAD_ACTION_LOAD` and
+/// `req_buf` as its `visibilityResultBuffer`, preserving any open encoder-scoped
+/// debug groups and deferring MSAA resolves until the final split segment.
+priv fn ext_split_render_pass_for_vis_buf(
+    pstate: vulkan_pipeline.VulkanPipelineState,
+    dev: vulkan_resources.VulkanDevice,
+    mut ctx: ExtLowerCtx,
+    req_buf: port_metal4.Buffer,
+) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ctx.active_pass_vis_seg_idx += 1u64
+    let has_more = (ctx.active_pass_vis_seg_idx + 1u64) < ctx.active_pass_vis_segments.len()
+    let dyn_copy: Option<vulkan_pipeline.RenderingInfo> = match ctx.active_dyn_info {
+        .Some(info) => .Some(clone_rendering_info(info))
+        .None => .None
+    }
+    match move dyn_copy {
+        .Some(info) => {
+            ext_open_dynamic_rendering_opts(dev, mut ctx, info, req_buf, true, has_more)?
+        }
+        .None => {
+            let rp_h = ctx.active_rp
+            let fb_h = ctx.active_fb
+            let sp_idx = ctx.active_subpass
+            let area = ctx.active_render_area
+            let cvs = ctx.active_clear_values.clone()
+            ext_open_render_pass_subpass_opts(
+                pstate, mut ctx, rp_h, fb_h, sp_idx, area, cvs, req_buf, true, has_more,
+            )?
+        }
+    }
+    ctx.active_vis_buf_bits = if req_buf.is_null() { 0u64 } else { req_buf.handle().bits() }
+    if ctx.render_enc is .Some(re) {
+        for i in 0u64..ctx.enc_debug_labels.len() {
+            try { port_metal4.encoder_push_debug_group(re.handle(), ctx.enc_debug_labels[i])? } catch {
+                e => fail .Metal(e)
+            }
+        }
+        ctx.enc_debug_depth = ctx.enc_debug_labels.len().to_u32()
+    }
+}
+
+priv fn reset_active_pass_split_state(mut ctx: ExtLowerCtx) {
+    ctx.active_dyn_info = .None
+    ctx.active_vis_buf_bits = 0u64
+    ctx.active_pass_vis_segments = []
+    ctx.active_pass_vis_seg_idx = 0u64
+    ctx.enc_debug_labels = []
+}

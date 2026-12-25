@@ -284,6 +284,35 @@ fragment int4 vk_ext_resolve_fs_2da_i(vk_ext_resolve_vs_out in [[stage_in]],
                      clamp(dc.y - p.dst_y + p.src_y, 0, h - 1));
     return tex.read(sc, p.layer, 0u);
 }
+
+struct vk_ext_clamp_indirect_params {
+    uint max_draws;
+    uint stride_dwords;
+    uint elem_dwords;
+    uint _pad;
+};
+
+kernel void vk_ext_clamp_draw_indirect(device const uint* src [[buffer(0)]],
+                                       device const uint* count_buf [[buffer(1)]],
+                                       device uint* dst [[buffer(2)]],
+                                       constant vk_ext_clamp_indirect_params& p [[buffer(3)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.max_draws) {
+        return;
+    }
+    uint active = min(count_buf[0], p.max_draws);
+    ulong out_base = (ulong)gid * (ulong)p.elem_dwords;
+    if (gid < active) {
+        ulong in_base = (ulong)gid * (ulong)p.stride_dwords;
+        for (uint w = 0u; w < p.elem_dwords; ++w) {
+            dst[out_base + (ulong)w] = src[in_base + (ulong)w];
+        }
+    } else {
+        for (uint w = 0u; w < p.elem_dwords; ++w) {
+            dst[out_base + (ulong)w] = 0u;
+        }
+    }
+}
 """
 
 priv fn release_util_pipeline_cache(move uc: UtilPipelineCache) needs { port_metal4.Metal4Ffi } {
@@ -304,6 +333,9 @@ priv fn release_util_pipeline_cache(move uc: UtilPipelineCache) needs { port_met
     }
     if !uc.fill_u32_pso.is_null() {
         port_metal4.release(uc.fill_u32_pso.handle())
+    }
+    if !uc.clamp_indirect_pso.is_null() {
+        port_metal4.release(uc.clamp_indirect_pso.handle())
     }
     if !uc.depth_write_dss.is_null() {
         port_metal4.release(uc.depth_write_dss.handle())
@@ -1545,11 +1577,18 @@ priv struct ExtLowerCtx {
     ts_wait_fence: port_metal4.Fence
     cb_debug_depth: u32
     enc_debug_depth: u32
+    enc_debug_labels: Vec<str>
     active_rp: vulkan_types.VkRenderPass
     active_fb: vulkan_types.VkFramebuffer
     active_subpass: u32
     active_render_area: vulkan_types.VkRect2D
     active_clear_values: Vec<vulkan_pipeline.ClearValue>
+    active_dyn_info: Option<vulkan_pipeline.RenderingInfo>
+    active_vis_buf_bits: u64
+    active_pass_vis_segments: Vec<u64>
+    active_pass_vis_seg_idx: u64
+    cur_ext_idx: u64
+    clamped_indirect: Map<u64, (u64, u32)>
     gfx_pipeline: Option<vulkan_types.VkPipeline>
     comp_pipeline: Option<vulkan_types.VkPipeline>
     gfx_sets: Map<u32, vulkan_pipeline.BoundDescriptorSet>
@@ -1629,11 +1668,18 @@ priv fn ExtLowerCtx.new(
         ts_wait_fence: port_metal4.Fence.null()
         cb_debug_depth: 0
         enc_debug_depth: 0
+        enc_debug_labels: []
         active_rp: vulkan_types.VkRenderPass { raw: 0 }
         active_fb: vulkan_types.VkFramebuffer { raw: 0 }
         active_subpass: 0
         active_render_area: vulkan_types.VkRect2D {}
         active_clear_values: []
+        active_dyn_info: .None
+        active_vis_buf_bits: 0u64
+        active_pass_vis_segments: []
+        active_pass_vis_seg_idx: 0u64
+        cur_ext_idx: 0u64
+        clamped_indirect: Map.new()
         gfx_pipeline: .None
         comp_pipeline: .None
         gfx_sets: Map.new()
@@ -1662,6 +1708,21 @@ priv fn ExtLowerCtx.new(
         gfx_state_dirty: true
         comp_state_dirty: true
     }
+}
+
+priv fn ext_ctx_stage_bytes(
+    mut ctx: ExtLowerCtx,
+    dev: vulkan_resources.VulkanDevice,
+    bytes: [u8],
+    align: u64,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { ExtError } {
+    ctx.stage_bytes(dev, bytes, align)?
+}
+
+priv fn ext_ctx_ensure_compute(
+    mut ctx: ExtLowerCtx,
+) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    ctx.ensure_compute_for_op()?
 }
 
 priv fn ExtLowerCtx.stage_bytes(
@@ -1857,43 +1918,6 @@ priv fn release_ext_lower_ctx_on_error(
     }
 }
 
-priv fn find_matching_render_end(cmds: [vulkan_pipeline.Cmd], begin_idx: u64) -> u64 {
-    let i = begin_idx + 1
-    while i < cmds.len() {
-        match cmds[i] {
-            .EndRenderPass | .EndRendering => return i
-            _ => {}
-        }
-        i += 1
-    }
-    cmds.len()
-}
-
-priv fn find_pass_visibility_buffer(
-    ext: VulkanExtState,
-    ext_cmds: [AnchoredExtCmd],
-    begin_idx: u64,
-    end_idx: u64,
-) -> port_metal4.Buffer fails { ExtError } {
-    let chosen = port_metal4.Buffer.null()
-    for i in 0u64..ext_cmds.len() {
-        let ac = ext_cmds[i]
-        if ac.at_index > begin_idx && ac.at_index <= end_idx {
-            if ac.cmd is .BeginQuery { pool, query, .. } {
-                let qp = try { ext.query_pools.get_checked_view(pool.raw)? } catch { e => fail .Vk(e) }
-                let idx = query / MAX_VIS_CHUNK_ENTRIES
-                let buf = qp.vis_chunks[idx.to_u64()]
-                if chosen.is_null() {
-                    chosen = buf
-                } else if chosen.handle().bits() != buf.handle().bits() {
-                    fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
-                }
-            }
-        }
-    }
-    chosen
-}
-
 priv fn ext_resolve_store_action(vk_store: u32, storage_mode: u32, has_resolve: bool) -> u32 {
     let base = vulkan_types.vk_store_op(vk_store)
     let want_store = base == port_metal4.STORE_ACTION_STORE
@@ -1911,12 +1935,15 @@ priv fn ext_resolve_store_action(vk_store: u32, storage_mode: u32, has_resolve: 
     }
 }
 
-priv fn ext_open_dynamic_rendering(
+priv fn ext_open_dynamic_rendering_opts(
     dev: vulkan_resources.VulkanDevice,
     mut ctx: ExtLowerCtx,
     info: vulkan_pipeline.RenderingInfo,
     vis_buf: port_metal4.Buffer,
+    is_resume: bool,
+    has_more_splits: bool,
 ) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let splitting = is_resume || has_more_splits
     ctx.close_active_encoders()?
     let colors: Vec<port_metal4.RenderPassColorDescV2> = Vec.with_capacity(info.color_attachments.len())
     let rt_w = info.render_area.offset.x.to_u32() + info.render_area.extent.width
@@ -1931,19 +1958,23 @@ priv fn ext_open_dynamic_rendering(
         }
         let iv = try { dev.image_views.get_checked_view(ca.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
+        if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
+            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+        }
         let mip_ext = vulkan_types.vk_mip_extent(img.extent, iv.base_mip)
         rt_w = mip_ext.width
         rt_h = mip_ext.height
         ctx.keep_alive.push(port_metal4.retain(iv.texture.handle()))
-        let res_tex = if ca.resolve_mode != vulkan_pipeline.VK_RESOLVE_MODE_NONE {
+        let res_tex = if !has_more_splits && ca.resolve_mode != vulkan_pipeline.VK_RESOLVE_MODE_NONE {
             let riv = try { dev.image_views.get_checked_view(ca.resolve_image_view.raw)? } catch { e => fail .Vk(e) }
             ctx.keep_alive.push(port_metal4.retain(riv.texture.handle()))
             riv.texture
         } else {
             port_metal4.Texture.null()
         }
-        let load_act = vulkan_types.vk_load_op(ca.load_op)
-        let store_act = ext_resolve_store_action(ca.store_op, img.storage_mode, !res_tex.is_null())
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(ca.load_op) }
+        let eff_store_op = if has_more_splits { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ca.store_op }
+        let store_act = ext_resolve_store_action(eff_store_op, img.storage_mode, !res_tex.is_null())
         let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match ca.clear_value {
                 .Color(cc) => vulkan_pipeline.clear_color_to_f64(cc, iv.format)
@@ -1975,12 +2006,16 @@ priv fn ext_open_dynamic_rendering(
     if info.depth_attachment is .Some(da) && da.image_view.raw != vulkan_types.VK_NULL_HANDLE {
         let iv = try { dev.image_views.get_checked_view(da.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
+        if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
+            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+        }
         let mip_ext = vulkan_types.vk_mip_extent(img.extent, iv.base_mip)
         rt_w = mip_ext.width
         rt_h = mip_ext.height
         ctx.keep_alive.push(port_metal4.retain(iv.texture.handle()))
-        let load_act = vulkan_types.vk_load_op(da.load_op)
-        let store_act = ext_resolve_store_action(da.store_op, img.storage_mode, false)
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(da.load_op) }
+        let eff_store_op = if has_more_splits { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { da.store_op }
+        let store_act = ext_resolve_store_action(eff_store_op, img.storage_mode, false)
         let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match da.clear_value {
                 .DepthStencil { depth, .. } => depth.to_f64()
@@ -2009,9 +2044,13 @@ priv fn ext_open_dynamic_rendering(
     if info.stencil_attachment is .Some(sa) && sa.image_view.raw != vulkan_types.VK_NULL_HANDLE {
         let iv = try { dev.image_views.get_checked_view(sa.image_view.raw)? } catch { e => fail .Vk(e) }
         let img = try { dev.images.get_checked_view(iv.image.raw)? } catch { e => fail .Vk(e) }
+        if splitting && img.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
+            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+        }
         ctx.keep_alive.push(port_metal4.retain(iv.texture.handle()))
-        let load_act = vulkan_types.vk_load_op(sa.load_op)
-        let store_act = ext_resolve_store_action(sa.store_op, img.storage_mode, false)
+        let load_act = if is_resume { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(sa.load_op) }
+        let eff_store_op = if has_more_splits { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { sa.store_op }
+        let store_act = ext_resolve_store_action(eff_store_op, img.storage_mode, false)
         let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR {
             match sa.clear_value {
                 .DepthStencil { stencil, .. } => stencil
@@ -2044,10 +2083,10 @@ priv fn ext_open_dynamic_rendering(
     if info.layer_count > 1 {
         rp_desc.render_target_array_length = info.layer_count
     }
-    if (info.flags & vulkan_pipeline.VK_RENDERING_SUSPENDING_BIT) != 0 {
+    if !has_more_splits && (info.flags & vulkan_pipeline.VK_RENDERING_SUSPENDING_BIT) != 0 {
         rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_SUSPENDING
     }
-    if (info.flags & vulkan_pipeline.VK_RENDERING_RESUMING_BIT) != 0 {
+    if !is_resume && (info.flags & vulkan_pipeline.VK_RENDERING_RESUMING_BIT) != 0 {
         rp_desc.encoder_options |= port_metal4.RENDER_ENC_OPT_RESUMING
     }
     if !vis_buf.is_null() {
@@ -2079,7 +2118,7 @@ priv fn ext_open_dynamic_rendering(
     ctx.gfx_state_dirty = true
 }
 
-priv fn ext_open_render_pass_subpass(
+priv fn ext_open_render_pass_subpass_opts(
     pstate: vulkan_pipeline.VulkanPipelineState,
     mut ctx: ExtLowerCtx,
     rp_h: vulkan_types.VkRenderPass,
@@ -2088,7 +2127,10 @@ priv fn ext_open_render_pass_subpass(
     render_area: vulkan_types.VkRect2D,
     clear_values: [vulkan_pipeline.ClearValue],
     vis_buf: port_metal4.Buffer,
+    is_resume: bool,
+    has_more_splits: bool,
 ) needs { port_metal4.Metal4Ffi } fails { ExtError } {
+    let splitting = is_resume || has_more_splits
     ctx.close_active_encoders()?
     let rp = try { pstate.render_passes.get_checked_view(rp_h.raw)? } catch { e => fail .Vk(e) }
     let fb = try { pstate.framebuffers.get_checked_view(fb_h.raw)? } catch { e => fail .Vk(e) }
@@ -2104,18 +2146,21 @@ priv fn ext_open_render_pass_subpass(
         }
         let ad = rp.attachments[att_idx.to_u64()]
         let fba = fb.attachments[att_idx.to_u64()]
+        if splitting && fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
+            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+        }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(att_idx, subpass_idx)
         let after_use = rp.used_after(att_idx, subpass_idx)
-        let load_act = if first_use { vulkan_types.vk_load_op(ad.load_op) } else { port_metal4.LOAD_ACTION_LOAD }
-        let res_tex = if ci < sp.resolve_attachments.len() && sp.resolve_attachments[ci] != vulkan_types.VK_ATTACHMENT_UNUSED {
+        let load_act = if is_resume || !first_use { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(ad.load_op) }
+        let res_tex = if !has_more_splits && ci < sp.resolve_attachments.len() && sp.resolve_attachments[ci] != vulkan_types.VK_ATTACHMENT_UNUSED {
             let r_fba = fb.attachments[sp.resolve_attachments[ci].to_u64()]
             ctx.keep_alive.push(port_metal4.retain(r_fba.texture.handle()))
             r_fba.texture
         } else {
             port_metal4.Texture.null()
         }
-        let eff_store = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+        let eff_store = if has_more_splits || after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
         let store_act = ext_resolve_store_action(eff_store, fba.storage_mode, !res_tex.is_null())
         let (cr, cg, cb_v, ca_v): (f64, f64, f64, f64) = if load_act == port_metal4.LOAD_ACTION_CLEAR && att_idx.to_u64() < clear_values.len() {
             match clear_values[att_idx.to_u64()] {
@@ -2149,12 +2194,15 @@ priv fn ext_open_render_pass_subpass(
     if sp.depth_stencil_attachment is .Some(ds_idx) {
         let ad = rp.attachments[ds_idx.to_u64()]
         let fba = fb.attachments[ds_idx.to_u64()]
+        if splitting && fba.storage_mode == port_metal4.STORAGE_MODE_MEMORYLESS {
+            fail .UnsupportedBridge(SEL_RENDER_PASS_MULTI_VIS_BUF)
+        }
         ctx.keep_alive.push(port_metal4.retain(fba.texture.handle()))
         let first_use = rp.is_first_use(ds_idx, subpass_idx)
         let after_use = rp.used_after(ds_idx, subpass_idx)
         if vulkan_types.vk_is_depth_format(ad.format) {
-            let load_act = if first_use { vulkan_types.vk_load_op(ad.load_op) } else { port_metal4.LOAD_ACTION_LOAD }
-            let eff_store = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
+            let load_act = if is_resume || !first_use { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(ad.load_op) }
+            let eff_store = if has_more_splits || after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.store_op }
             let store_act = ext_resolve_store_action(eff_store, fba.storage_mode, false)
             let cd = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
                 match clear_values[ds_idx.to_u64()] {
@@ -2181,8 +2229,8 @@ priv fn ext_open_render_pass_subpass(
             })
         }
         if vulkan_types.vk_is_stencil_format(ad.format) {
-            let load_act = if first_use { vulkan_types.vk_load_op(ad.stencil_load_op) } else { port_metal4.LOAD_ACTION_LOAD }
-            let eff_store = if after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.stencil_store_op }
+            let load_act = if is_resume || !first_use { port_metal4.LOAD_ACTION_LOAD } else { vulkan_types.vk_load_op(ad.stencil_load_op) }
+            let eff_store = if has_more_splits || after_use { vulkan_types.VK_ATTACHMENT_STORE_OP_STORE } else { ad.stencil_store_op }
             let store_act = ext_resolve_store_action(eff_store, fba.storage_mode, false)
             let cs = if load_act == port_metal4.LOAD_ACTION_CLEAR && ds_idx.to_u64() < clear_values.len() {
                 match clear_values[ds_idx.to_u64()] {
@@ -2453,15 +2501,20 @@ priv fn ext_encode_ext_cmd(
             ctx.compute_dirty = true
         }
         .BeginQuery { pool, query, flags } => {
-            if ctx.render_enc is .Some(re) {
-                let local = query % MAX_VIS_CHUNK_ENTRIES
-                let mode = if (flags & vulkan_types.VK_QUERY_CONTROL_PRECISE_BIT) != 0 {
-                    port_metal4.VISIBILITY_MODE_COUNTING
-                } else {
-                    port_metal4.VISIBILITY_MODE_BOOLEAN
+            if ctx.render_enc.is_some() {
+                let slot = vk_query_pool_occlusion_chunk(ext, dev, pool, query)?
+                let req_buf = slot.buffer
+                if req_buf.handle().bits() != ctx.active_vis_buf_bits {
+                    ext_split_render_pass_for_vis_buf(pstate, dev, mut ctx, req_buf)?
                 }
-                let _ = try { ext.query_pools.validate(pool.raw)? } catch { e => fail .Vk(e) }
-                re.set_visibility_mode(mode, local.to_u64() * 8)
+                if ctx.render_enc is .Some(re) {
+                    let mode = if (flags & vulkan_types.VK_QUERY_CONTROL_PRECISE_BIT) != 0 {
+                        port_metal4.VISIBILITY_MODE_COUNTING
+                    } else {
+                        port_metal4.VISIBILITY_MODE_BOOLEAN
+                    }
+                    re.set_visibility_mode(mode, slot.byte_offset)
+                }
             }
         }
         .EndQuery { pool, query } => {
@@ -2666,6 +2719,42 @@ priv fn ext_encode_ext_cmd(
                 }
             }
         }
+        .DrawIndirectCount { .. } => {
+            let .Some((dst_va, eff_max)) = ctx.clamped_indirect.lookup(ctx.cur_ext_idx) else {
+                fail .Vk(.InvalidArgument)
+            }
+            if eff_max == 0u32 { return }
+            let .Some(re) = ctx.render_enc else { fail .Vk(.InvalidArgument) }
+            let (should_draw, prim) = ext_prepare_graphics_draw(pstate, dev, mut ctx, re)?
+            if should_draw {
+                for di in 0u32..eff_max {
+                    let va = checked_add_u64(dst_va, checked_mul_u64(di.to_u64(), DRAW_INDIRECT_CMD_BYTES)?)?
+                    try { re.draw_primitives_indirect(prim, va)? } catch { e => fail .Metal(e) }
+                }
+            }
+        }
+        .DrawIndexedIndirectCount { .. } => {
+            let .Some((dst_va, eff_max)) = ctx.clamped_indirect.lookup(ctx.cur_ext_idx) else {
+                fail .Vk(.InvalidArgument)
+            }
+            if eff_max == 0u32 { return }
+            let .Some(re) = ctx.render_enc else { fail .Vk(.InvalidArgument) }
+            let .Some((idx_va, idx_rem, idx_type)) = ctx.index_buffer else { fail .Vk(.InvalidArgument) }
+            let mtl_idx = if idx_type == vulkan_types.VK_INDEX_TYPE_UINT16 {
+                port_metal4.INDEX_TYPE_UINT16
+            } else {
+                port_metal4.INDEX_TYPE_UINT32
+            }
+            let (should_draw, prim) = ext_prepare_graphics_draw(pstate, dev, mut ctx, re)?
+            if should_draw {
+                for di in 0u32..eff_max {
+                    let va = checked_add_u64(dst_va, checked_mul_u64(di.to_u64(), DRAW_INDEXED_INDIRECT_CMD_BYTES)?)?
+                    try {
+                        re.draw_indexed_primitives_indirect(prim, mtl_idx, idx_va, idx_rem, va)?
+                    } catch { e => fail .Metal(e) }
+                }
+            }
+        }
         .DispatchIndirect { buffer, offset } => {
             let (dbuf, va) = {
                 let b = try { dev.buffers.get_checked_view(buffer.raw)? } catch { e => fail .Vk(e) }
@@ -2828,6 +2917,7 @@ priv fn ext_encode_ext_cmd(
             let safe = non_empty_label(label, "vk-debug-group")
             if ctx.render_enc is .Some(re) {
                 try { port_metal4.encoder_push_debug_group(re.handle(), safe)? } catch { e => fail .Metal(e) }
+                ctx.enc_debug_labels.push(safe)
                 ctx.enc_debug_depth += 1
             } else {
                 ctx.close_compute_encoder()
@@ -2840,6 +2930,7 @@ priv fn ext_encode_ext_cmd(
                 if ctx.render_enc is .Some(re) {
                     port_metal4.encoder_pop_debug_group(re.handle())
                 }
+                let _ = (try ctx.enc_debug_labels.pop()).ok()
                 ctx.enc_debug_depth -= 1
             } else if ctx.cb_debug_depth > 0 {
                 ctx.close_compute_encoder()
@@ -2854,9 +2945,7 @@ priv fn ext_encode_ext_cmd(
             } else if ctx.compute_enc is .Some(ce) {
                 try { port_metal4.encoder_insert_debug_signpost(ce.handle(), safe)? } catch { e => fail .Metal(e) }
             } else {
-                // `port_metal4::cb_insert_debug_signpost` is absent; emit a matched zero-length group.
-                try { ctx.cb.push_debug_group(safe)? } catch { e => fail .Metal(e) }
-                ctx.cb.pop_debug_group()
+                cb_insert_debug_signpost_emulated(ctx.cb, safe)?
             }
         }
         .TraceRays { pipeline, width, height, depth } => {
@@ -3366,10 +3455,16 @@ priv fn ext_encode_core_cmd(
             let cvs: Vec<vulkan_pipeline.ClearValue> = Vec.with_capacity(clear_values.len())
             for i in 0u64..clear_values.len() { cvs.push(clear_values[i]) }
             ctx.active_clear_values = move cvs
-            let end_idx = find_matching_render_end(all_cmds, cmd_idx)
-            let vis_buf = find_pass_visibility_buffer(ext, ext_cmds, cmd_idx, end_idx)?
-            ext_open_render_pass_subpass(
-                pstate, mut ctx, render_pass, framebuffer, 0, render_area, clear_values, vis_buf,
+            let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
+            prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
+            let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
+            let has_more = vis_segs.len() > 1u64
+            reset_active_pass_split_state(mut ctx)
+            ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
+            ctx.active_pass_vis_segments = move vis_segs
+            ext_open_render_pass_subpass_opts(
+                pstate, mut ctx, render_pass, framebuffer, 0, render_area, clear_values,
+                vis_buf, false, has_more,
             )?
         }
         .NextSubpass => {
@@ -3379,17 +3474,31 @@ priv fn ext_encode_core_cmd(
             let fb_h = ctx.active_fb
             let area = ctx.active_render_area
             let cvs = ctx.active_clear_values.clone()
-            let end_idx = find_matching_render_end(all_cmds, cmd_idx)
-            let vis_buf = find_pass_visibility_buffer(ext, ext_cmds, cmd_idx, end_idx)?
-            ext_open_render_pass_subpass(pstate, mut ctx, rp_h, fb_h, next_sp, area, cvs, vis_buf)?
+            let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
+            prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
+            let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
+            let has_more = vis_segs.len() > 1u64
+            reset_active_pass_split_state(mut ctx)
+            ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
+            ctx.active_pass_vis_segments = move vis_segs
+            ext_open_render_pass_subpass_opts(
+                pstate, mut ctx, rp_h, fb_h, next_sp, area, cvs, vis_buf, false, has_more,
+            )?
         }
         .EndRenderPass | .EndRendering => {
             ctx.close_render_encoder()?
+            reset_active_pass_split_state(mut ctx)
         }
         .BeginRendering { info } => {
-            let end_idx = find_matching_render_end(all_cmds, cmd_idx)
-            let vis_buf = find_pass_visibility_buffer(ext, ext_cmds, cmd_idx, end_idx)?
-            ext_open_dynamic_rendering(dev, mut ctx, info, vis_buf)?
+            let end_idx = find_matching_subpass_end(all_cmds, cmd_idx)
+            prepare_subpass_indirect_clamps(mut ext, dev, mut ctx, ext_cmds, cmd_idx, end_idx)?
+            let (vis_buf, vis_segs) = collect_subpass_vis_segments(ext, ext_cmds, cmd_idx, end_idx)?
+            let has_more = vis_segs.len() > 1u64
+            reset_active_pass_split_state(mut ctx)
+            ctx.active_dyn_info = .Some(clone_rendering_info(info))
+            ctx.active_vis_buf_bits = if vis_buf.is_null() { 0u64 } else { vis_buf.handle().bits() }
+            ctx.active_pass_vis_segments = move vis_segs
+            ext_open_dynamic_rendering_opts(dev, mut ctx, info, vis_buf, false, has_more)?
         }
         .BindPipeline { bind_point, pipeline } => {
             if bind_point == vulkan_types.VK_PIPELINE_BIND_POINT_GRAPHICS {
@@ -4100,6 +4209,7 @@ pub fn vk_end_command_buffer_ext(
     let ext_cursor: u64 = 0
     for ci in 0u64..cmds.len() {
         while ext_cursor < ext_cmds.len() && ext_cmds[ext_cursor].at_index <= ci {
+            ctx.cur_ext_idx = ext_cursor
             if (try ext_encode_ext_cmd(mut ext, pstate, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
                 release_ext_lower_ctx_on_error(dev.mtl, move ctx)
                 st.finalized = true
@@ -4118,6 +4228,7 @@ pub fn vk_end_command_buffer_ext(
         }
     }
     while ext_cursor < ext_cmds.len() {
+        ctx.cur_ext_idx = ext_cursor
         if (try ext_encode_ext_cmd(mut ext, pstate, dev, mut ctx, ext_cmds[ext_cursor].cmd)) is .Err(e) {
             release_ext_lower_ctx_on_error(dev.mtl, move ctx)
             st.finalized = true
@@ -4620,6 +4731,8 @@ pub enum ExtProcId {
     CmdResolveImage
     CmdDrawIndirect
     CmdDrawIndexedIndirect
+    CmdDrawIndirectCount
+    CmdDrawIndexedIndirectCount
     CmdDispatchIndirect
     GetAccelerationStructureBuildSizesKhr
     CreateAccelerationStructureKhr
@@ -4629,6 +4742,7 @@ pub enum ExtProcId {
     CmdCopyAccelerationStructureKhr
     CmdWriteAccelerationStructuresPropertiesKhr
     CmdPushDescriptorSetKhr
+    CmdPushDescriptorSetWithTemplateKhr
     CmdSetViewportWithCount
     CmdSetViewportWithCountExt
     CmdSetScissorWithCount
@@ -4679,17 +4793,28 @@ pub const VULKAN_EXT_V3_PROC_NAMES: [str; 12] = [
     "vkCmdWriteAccelerationStructuresPropertiesKHR",
 ]
 
-/// Return all genuinely backed `vulkan_ext` entrypoint names (19 baseline + 12 v3 = 31).
+/// Additional 3 entrypoints newly backed on `port_metal4` v4 (Vulkan 1.2/1.3).
+pub const VULKAN_EXT_V4_PROC_NAMES: [str; 3] = [
+    "vkCmdDrawIndirectCount",
+    "vkCmdDrawIndexedIndirectCount",
+    "vkCmdPushDescriptorSetWithTemplateKHR",
+]
+
+/// Return all genuinely backed `vulkan_ext` entrypoint names (19 baseline + 12 v3 + 3 v4 = 34).
 /// Full SBT RT pipeline entrypoints (`vkCreateRayTracingPipelinesKHR`,
 /// `vkGetRayTracingShaderGroupHandlesKHR`, `vkCmdTraceRaysKHR`) and
 /// `vkCmdDrawMeshTasksEXT` remain strictly excluded.
 pub fn ext_proc_names() -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(VULKAN_EXT_PROC_NAMES.len() + VULKAN_EXT_V3_PROC_NAMES.len())
+    let total = VULKAN_EXT_PROC_NAMES.len() + VULKAN_EXT_V3_PROC_NAMES.len() + VULKAN_EXT_V4_PROC_NAMES.len()
+    let out: Vec<str> = Vec.with_capacity(total)
     for i in 0u64..VULKAN_EXT_PROC_NAMES.len() {
         out.push(VULKAN_EXT_PROC_NAMES[i].clone())
     }
     for i in 0u64..VULKAN_EXT_V3_PROC_NAMES.len() {
         out.push(VULKAN_EXT_V3_PROC_NAMES[i].clone())
+    }
+    for i in 0u64..VULKAN_EXT_V4_PROC_NAMES.len() {
+        out.push(VULKAN_EXT_V4_PROC_NAMES[i].clone())
     }
     out
 }
@@ -4711,6 +4836,11 @@ pub fn vk_get_ext_proc_name(name: str) -> Option<ExtProcId> {
         "vkCmdResolveImage" => .Some(.CmdResolveImage)
         "vkCmdDrawIndirect" => .Some(.CmdDrawIndirect)
         "vkCmdDrawIndexedIndirect" => .Some(.CmdDrawIndexedIndirect)
+        "vkCmdDrawIndirectCount" | "vkCmdDrawIndirectCountKHR" | "vkCmdDrawIndirectCountAMD" =>
+            .Some(.CmdDrawIndirectCount)
+        "vkCmdDrawIndexedIndirectCount"
+            | "vkCmdDrawIndexedIndirectCountKHR"
+            | "vkCmdDrawIndexedIndirectCountAMD" => .Some(.CmdDrawIndexedIndirectCount)
         "vkCmdDispatchIndirect" => .Some(.CmdDispatchIndirect)
         "vkGetAccelerationStructureBuildSizesKHR" => .Some(.GetAccelerationStructureBuildSizesKhr)
         "vkCreateAccelerationStructureKHR" => .Some(.CreateAccelerationStructureKhr)
@@ -4720,6 +4850,8 @@ pub fn vk_get_ext_proc_name(name: str) -> Option<ExtProcId> {
         "vkCmdCopyAccelerationStructureKHR" => .Some(.CmdCopyAccelerationStructureKhr)
         "vkCmdWriteAccelerationStructuresPropertiesKHR" => .Some(.CmdWriteAccelerationStructuresPropertiesKhr)
         "vkCmdPushDescriptorSetKHR" => .Some(.CmdPushDescriptorSetKhr)
+        "vkCmdPushDescriptorSetWithTemplateKHR" | "vkCmdPushDescriptorSetWithTemplate" =>
+            .Some(.CmdPushDescriptorSetWithTemplateKhr)
         "vkCmdSetViewportWithCount" => .Some(.CmdSetViewportWithCount)
         "vkCmdSetViewportWithCountEXT" => .Some(.CmdSetViewportWithCountExt)
         "vkCmdSetScissorWithCount" => .Some(.CmdSetScissorWithCount)
@@ -4744,7 +4876,8 @@ priv fn ext_name_enabled(enabled: [str], needle: str) -> bool {
 priv fn ext_proc_required_device_ext(id: ExtProcId) -> Option<str> {
     match id {
         .ResetQueryPoolExt => .Some("VK_EXT_host_query_reset")
-        .CmdPushDescriptorSetKhr => .Some("VK_KHR_push_descriptor")
+        .CmdPushDescriptorSetKhr | .CmdPushDescriptorSetWithTemplateKhr =>
+            .Some("VK_KHR_push_descriptor")
         .GetAccelerationStructureBuildSizesKhr
             | .CreateAccelerationStructureKhr
             | .DestroyAccelerationStructureKhr

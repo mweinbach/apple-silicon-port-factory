@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Unit tests for Vulkan 1.2/1.3 `PrivateDataSlot`,
+/// `vk_get_buffer_opaque_capture_address`, and
+/// `vk_get_device_image_sparse_memory_requirements`.
+namespace vulkan_resources
+
+test "private data slot lifecycle isolation and purge on destroy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = VulkanDevice.open_default()?
+        defer dev.destroy()
+
+        assert vk_private_data_slot_count(dev) == 0u64
+        assert vk_private_data_entry_count(dev) == 0u64
+
+        // Null handle destroy is a valid no-op; non-zero flags rejected.
+        vk_destroy_private_data_slot(mut dev, VkPrivateDataSlot.null())?
+        assert VkPrivateDataSlot.null().is_null()
+        assert (try vk_create_private_data_slot(mut dev, 1u32)) is .Err(.InvalidArgument)
+
+        let s1 = vk_create_private_data_slot(mut dev, 0u32)?
+        let s2 = vk_create_private_data_slot(mut dev, 0u32)?
+        assert !s1.is_null() && !s2.is_null() && s1.raw != s2.raw
+        assert vulkan_types.handle_tag(s1.raw) == HANDLE_TAG_PRIVATE_DATA_SLOT
+        assert vk_private_data_slot_count(dev) == 2u64
+
+        // Default unset reads return 0.
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s1)? == 0u64
+        assert vk_get_private_data(dev, 0u32, 0x1001u64, s1)? == 0u64
+        assert vk_get_private_data(dev, 9u32, 0u64, s1)? == 0u64
+
+        // Reject unknown object type or null object handle on set.
+        assert (try vk_set_private_data(mut dev, 0u32, 0x1001u64, s1, 42u64)) is .Err(.InvalidArgument)
+        assert (try vk_set_private_data(mut dev, 9u32, 0u64, s1, 42u64)) is .Err(.NullHandle)
+        assert (try vk_set_private_data(mut dev, 9u32, 0x1001u64, VkPrivateDataSlot.null(), 42u64)).is_err()
+
+        // Distinct (slot, objectType, objectHandle) keys are isolated.
+        vk_set_private_data(mut dev, 9u32, 0x1001u64, s1, 0xAAAAu64)?
+        vk_set_private_data(mut dev, 10u32, 0x1001u64, s1, 0xBBBBu64)?
+        vk_set_private_data(mut dev, 9u32, 0x1002u64, s1, 0xCCCCu64)?
+        vk_set_private_data(mut dev, 9u32, 0x1001u64, s2, 0xDDDDu64)?
+        assert vk_private_data_entry_count(dev) == 4u64
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s1)? == 0xAAAAu64
+        assert vk_get_private_data(dev, 10u32, 0x1001u64, s1)? == 0xBBBBu64
+        assert vk_get_private_data(dev, 9u32, 0x1002u64, s1)? == 0xCCCCu64
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s2)? == 0xDDDDu64
+
+        // Overwrite and clear via 0.
+        vk_set_private_data(mut dev, 9u32, 0x1001u64, s1, 0x1234_5678_9ABC_DEF0u64)?
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s1)? == 0x1234_5678_9ABC_DEF0u64
+        vk_set_private_data(mut dev, 9u32, 0x1002u64, s1, 0u64)?
+        assert vk_get_private_data(dev, 9u32, 0x1002u64, s1)? == 0u64
+        assert vk_private_data_entry_count(dev) == 3u64
+
+        // Destroying s1 purges only s1's entries and leaves s2 untouched.
+        vk_destroy_private_data_slot(mut dev, s1)?
+        assert vk_private_data_slot_count(dev) == 1u64
+        assert vk_private_data_entry_count(dev) == 1u64
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s2)? == 0xDDDDu64
+        assert (try vk_get_private_data(dev, 9u32, 0x1001u64, s1)) is .Err(.StaleHandle)
+        assert (try vk_set_private_data(mut dev, 9u32, 0x1001u64, s1, 1u64)) is .Err(.StaleHandle)
+        assert (try vk_destroy_private_data_slot(mut dev, s1)) is .Err(.StaleHandle)
+
+        // Recreated slot does not inherit stale data.
+        let s3 = vk_create_private_data_slot(mut dev, 0u32)?
+        assert s3.raw != s1.raw
+        assert vk_get_private_data(dev, 9u32, 0x1001u64, s3)? == 0u64
+
+        vk_destroy_private_data_slot(mut dev, s2)?
+        vk_destroy_private_data_slot(mut dev, s3)?
+        assert vk_private_data_slot_count(dev) == 0u64
+        assert vk_private_data_entry_count(dev) == 0u64
+    }
+}
+
+test "buffer opaque capture address and device image sparse memory requirements" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = VulkanDevice.open_default()?
+        defer dev.destroy()
+
+        // Invalid/null buffer handles fail.
+        assert (try vk_get_buffer_opaque_capture_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: 0u64 })).is_err()
+        assert (try vk_get_buffer_opaque_capture_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: 0xDEADu64 })).is_err()
+
+        // Unbound BDA buffer returns 0.
+        let b_bda = vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+            size: 256u64
+            usage: vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | vulkan_types.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+        })?
+        assert vk_get_buffer_opaque_capture_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: b_bda.raw })? == 0u64
+
+        let req_bda = vk_get_buffer_memory_requirements(dev, b_bda)?
+        let mem_bda = vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+            allocation_size: req_bda.size
+            memory_type_index: MEM_TYPE_HOST_COHERENT
+        })?
+        vk_bind_buffer_memory(mut dev, b_bda, mem_bda, 0u64)?
+        let bda = vk_get_buffer_device_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: b_bda.raw })?
+        let oca = vk_get_buffer_opaque_capture_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: b_bda.raw })?
+        assert bda != 0u64
+        assert oca == bda
+
+        // Bound buffer without SHADER_DEVICE_ADDRESS_BIT returns 0 (not an error).
+        let b_plain = vk_create_buffer(mut dev, vulkan_types.VkBufferCreateInfo {
+            size: 256u64
+            usage: vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        })?
+        let req_p = vk_get_buffer_memory_requirements(dev, b_plain)?
+        let mem_p = vk_allocate_memory(mut dev, vulkan_types.VkMemoryAllocateInfo {
+            allocation_size: req_p.size
+            memory_type_index: MEM_TYPE_HOST_COHERENT
+        })?
+        vk_bind_buffer_memory(mut dev, b_plain, mem_p, 0u64)?
+        assert vk_get_buffer_opaque_capture_address(dev, vulkan_types.VkBufferDeviceAddressInfo { buffer: b_plain.raw })? == 0u64
+
+        // Non-sparse image yields empty requirements.
+        let non_sparse = vulkan_types.VkImageCreateInfo {
+            image_type: vulkan_types.VK_IMAGE_TYPE_2D
+            format: vulkan_types.VK_FORMAT_R8G8B8A8_UNORM
+            extent: vulkan_types.VkExtent3D { width: 256u32, height: 256u32, depth: 1u32 }
+            mip_levels: 4u32
+            array_layers: 1u32
+            samples: vulkan_types.VK_SAMPLE_COUNT_1_BIT
+            tiling: vulkan_types.VK_IMAGE_TILING_OPTIMAL
+            usage: vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT
+        }
+        assert vk_get_device_image_sparse_memory_requirements(dev, non_sparse)?.is_empty()
+
+        // Zero extent fails honestly.
+        let bad_ext = non_sparse
+        bad_ext.extent.width = 0u32
+        assert (try vk_get_device_image_sparse_memory_requirements(dev, bad_ext)) is .Err(.InvalidArgument)
+
+        // Sparse 2D, 3D, and 1D images report default 64 KiB page tile granularities.
+        let sparse_2d = non_sparse
+        sparse_2d.flags = vulkan_types.VK_IMAGE_CREATE_SPARSE_BINDING_BIT
+            | vulkan_types.VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT
+        let r2 = vk_get_device_image_sparse_memory_requirements(dev, sparse_2d)?
+        assert r2.len() == 1u64
+        assert r2[0].format_properties.aspect_mask == vulkan_types.VK_IMAGE_ASPECT_COLOR_BIT
+        assert r2[0].format_properties.image_granularity.width == 128u32
+        assert r2[0].format_properties.image_granularity.height == 128u32
+        assert r2[0].format_properties.image_granularity.depth == 1u32
+        assert r2[0].image_mip_tail_first_lod == 4u32
+        assert r2[0].image_mip_tail_size == 65536u64
+
+        let sparse_3d = sparse_2d
+        sparse_3d.image_type = vulkan_types.VK_IMAGE_TYPE_3D
+        sparse_3d.extent = vulkan_types.VkExtent3D { width: 32u32, height: 32u32, depth: 32u32 }
+        let r3 = vk_get_device_image_sparse_memory_requirements(dev, sparse_3d)?
+        assert r3.len() == 1u64
+        assert r3[0].format_properties.image_granularity.width == 16u32
+        assert r3[0].format_properties.image_granularity.height == 16u32
+        assert r3[0].format_properties.image_granularity.depth == 16u32
+
+        let sparse_1d = sparse_2d
+        sparse_1d.image_type = vulkan_types.VK_IMAGE_TYPE_1D
+        sparse_1d.extent = vulkan_types.VkExtent3D { width: 128u32, height: 1u32, depth: 1u32 }
+        let r1 = vk_get_device_image_sparse_memory_requirements(dev, sparse_1d)?
+        assert r1.len() == 1u64
+        assert r1[0].format_properties.image_granularity.width == 16384u32
+        assert r1[0].format_properties.image_granularity.height == 1u32
+
+        vk_destroy_buffer(mut dev, b_plain)?
+        vk_destroy_buffer(mut dev, b_bda)?
+        vk_free_memory(mut dev, mem_p)?
+        vk_free_memory(mut dev, mem_bda)?
+    }
+}

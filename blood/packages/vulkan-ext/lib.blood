@@ -89,10 +89,10 @@ pub struct BridgeSelectorGap {
 
 /// Historical v2 catalog of missing `port_metal4` selectors (kept at fixed length
 /// 21 for ABI/type compatibility). See `REMAINING_PORT_METAL4_SELECTORS` and
-/// `missing_port_metal4_selectors_v3()` for the current 5 remaining gaps after
-/// `port_metal4` v3 landed (16 of 21 are now backed; note `SEL_RT_PIPELINE_DISPATCH`
-/// is compute-dispatch-backed via `MTL4ArgumentTable.setResource` + `dispatchThreads`
-/// because Metal 4 has no native SBT/`dispatchRays:` selector).
+/// `missing_port_metal4_selectors_v3()` for the current 3 remaining gaps after
+/// `port_metal4` v3/v4 landed and `vulkan_ext` emulated `SEL_CB_INSERT_DEBUG_SIGNPOST`
+/// (matched push/pop debug group) and `SEL_RENDER_PASS_MULTI_VIS_BUF` (render-pass
+/// split with `LOAD_ACTION_LOAD` across 32,768-entry visibility chunks).
 pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
     BridgeSelectorGap {
         selector: SEL_CB_INSERT_DEBUG_SIGNPOST
@@ -201,23 +201,22 @@ pub const MISSING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 21] = [
     },
 ]
 
-/// Current remaining `port_metal4` gaps after `port_metal4` v4 (`5` entries).
+/// Current remaining `port_metal4` gaps after `port_metal4` v4 (`3` entries).
 ///
-/// Note: `port_metal4` v4 additionally landed `FunctionConstants`,
-/// `FunctionDescriptor.{library,specialized}`, `StaticLinkingDescriptor`,
-/// `{Compute,Render,MeshRender}Pipeline.new_v4`, `function_handle_by_{name,binary}`,
-/// `VisibleFunctionTable.set_function`, `IntersectionFunctionTable.{set_function,set_buffer,set_visible_function_table,set_opaque_curve}`,
-/// `RenderEncoder.set_object_threadgroup_memory_length`,
-/// `{Render,Compute}Encoder.execute_commands_indirect`,
-/// `ComputeEncoder.dispatch_threads_indirect`, `{Texture,Buffer}.new_sparse`,
-/// `CommandQueue.{update,copy}_{texture,buffer}_mappings`, and `Device.sample_timestamps`.
-/// None of the 5 items below have native selectors in `MacOSX27.3.sdk` / `port_metal4` v4.
-pub const REMAINING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 5] = [
-    BridgeSelectorGap {
-        selector: SEL_CB_INSERT_DEBUG_SIGNPOST
-        metal_api: "-[MTL4CommandBuffer insertDebugSignpost:] (outside-encoder labels emulate via push/pop debug group)"
-        vulkan_ops: "vkCmdInsertDebugUtilsLabelEXT (outside an active encoder)"
-    },
+/// Retired from the prior 5-entry catalog:
+/// - `SEL_CB_INSERT_DEBUG_SIGNPOST` — emulated via `cb_insert_debug_signpost_emulated`
+///   (matched zero-length `push_debug_group` + `pop_debug_group`).
+/// - `SEL_RENDER_PASS_MULTI_VIS_BUF` — emulated via `ext_split_render_pass_for_vis_buf`
+///   (splits render passes with `LOAD_ACTION_LOAD` and deferred MSAA resolve when
+///   occlusion queries cross 32,768-entry visibility chunks or distinct query pools;
+///   only `STORAGE_MODE_MEMORYLESS` attachments still fail closed on a split).
+///
+/// Kept honestly listed (no native selector in `MacOSX27.3.sdk` / `port_metal4` v4):
+/// - `SEL_COUNTER_SET_STATISTICS` (true Metal 4 SDK limit: `Invalid` & `Timestamp` only).
+/// - `SEL_TRANSFORM_FEEDBACK_QUERY` (true Metal 4 limit: no native XFB counters).
+/// - `SEL_WRITE_AS_SERIALIZED_SIZE` (deferred until paired with `SERIALIZE`/`DESERIALIZE`
+///   in `vkCmdCopyAccelerationStructure{To,From}MemoryKHR`).
+pub const REMAINING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 3] = [
     BridgeSelectorGap {
         selector: SEL_COUNTER_SET_STATISTICS
         metal_api: "MTL4CounterHeapType only defines Invalid and Timestamp (no pipeline statistics)"
@@ -232,11 +231,6 @@ pub const REMAINING_PORT_METAL4_SELECTORS: [BridgeSelectorGap; 5] = [
         selector: SEL_WRITE_AS_SERIALIZED_SIZE
         metal_api: "No native Metal 4 bridge selector for AS serialization size"
         vulkan_ops: "vkCreateQueryPool(VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR)"
-    },
-    BridgeSelectorGap {
-        selector: SEL_RENDER_PASS_MULTI_VIS_BUF
-        metal_api: "MTL4RenderPassDescriptor supports a single visibilityResultBuffer per pass"
-        vulkan_ops: "Multiple occlusion queries spanning >32768-entry chunks in one render pass"
     },
 ]
 
@@ -434,6 +428,22 @@ pub enum ExtCmd {
         draw_count: u32
         stride: u32
     }
+    DrawIndirectCount {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+        count_buffer: vulkan_types.VkBuffer
+        count_offset: u64
+        max_draw_count: u32
+        stride: u32
+    }
+    DrawIndexedIndirectCount {
+        buffer: vulkan_types.VkBuffer
+        offset: u64
+        count_buffer: vulkan_types.VkBuffer
+        count_offset: u64
+        max_draw_count: u32
+        stride: u32
+    }
     DispatchIndirect {
         buffer: vulkan_types.VkBuffer
         offset: u64
@@ -513,6 +523,7 @@ pub struct UtilPipelineCache {
     pub library: port_metal4.Library
     pub copy_query_pso: port_metal4.ComputePipeline
     pub fill_u32_pso: port_metal4.ComputePipeline
+    pub clamp_indirect_pso: port_metal4.ComputePipeline
     pub blit_pipelines: Map<u64, port_metal4.RenderPipeline>
     pub resolve_pipelines: Map<u64, port_metal4.RenderPipeline>
     pub depth_write_dss: port_metal4.DepthStencilState
@@ -523,6 +534,7 @@ pub fn UtilPipelineCache.empty() -> UtilPipelineCache {
         library: port_metal4.Library.null()
         copy_query_pso: port_metal4.ComputePipeline.null()
         fill_u32_pso: port_metal4.ComputePipeline.null()
+        clamp_indirect_pso: port_metal4.ComputePipeline.null()
         blit_pipelines: Map.new()
         resolve_pipelines: Map.new()
         depth_write_dss: port_metal4.DepthStencilState.null()

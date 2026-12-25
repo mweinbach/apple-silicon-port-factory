@@ -656,57 +656,7 @@ pub fn api_update_descriptor_set_with_template(
             if ttype != vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET {
                 fail vulkan_types.VkError.InvalidArgument
             }
-            let writes: Vec<vulkan_resources.DescriptorWrite> = Vec.with_capacity(entries.len())
-            for i in 0u64..entries.len() {
-                let e = entries[i]
-                let cnt = e.descriptor_count.to_u64()
-                if cnt > 0u64 && p_data == 0u64 {
-                    fail vulkan_types.VkError.InvalidArgument
-                }
-                let base = if cnt > 0u64 {
-                    guest_elem_va(p_data, 1u64, e.offset)?
-                } else {
-                    0u64
-                }
-                let bufs: Vec<vulkan_types.VkDescriptorBufferInfo> = []
-                let imgs: Vec<vulkan_types.VkDescriptorImageInfo> = []
-                let tbvs: Vec<vulkan_types.VkBufferView> = []
-                if dt_is_buffer_ext(e.descriptor_type) {
-                    for j in 0u64..cnt {
-                        let va = guest_elem_va(base, j, e.stride)?
-                        if !guest_range_ok(va, 24u64) { fail vulkan_types.VkError.InvalidArgument }
-                        bufs.push(vulkan_types.VkDescriptorBufferInfo {
-                            buffer: port_guest_mem.GuestMemSys.rd_u64(va)
-                            offset: port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
-                            range: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
-                        })
-                    }
-                } else if dt_is_image_ext(e.descriptor_type) {
-                    for j in 0u64..cnt {
-                        let va = guest_elem_va(base, j, e.stride)?
-                        if !guest_range_ok(va, 24u64) { fail vulkan_types.VkError.InvalidArgument }
-                        imgs.push(vulkan_types.VkDescriptorImageInfo {
-                            sampler: port_guest_mem.GuestMemSys.rd_u64(va)
-                            image_view: port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
-                            image_layout: port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
-                        })
-                    }
-                } else if dt_is_texel_ext(e.descriptor_type) {
-                    for j in 0u64..cnt {
-                        let va = guest_elem_va(base, j, e.stride)?
-                        tbvs.push(vulkan_types.VkBufferView { raw: rd_u64_checked(va)? })
-                    }
-                }
-                writes.push(vulkan_resources.DescriptorWrite {
-                    dst_set: vulkan_types.VkDescriptorSet { raw: dst_set }
-                    dst_binding: e.dst_binding
-                    dst_array_element: e.dst_array_element
-                    descriptor_type: e.descriptor_type
-                    buffers: move bufs
-                    images: move imgs
-                    texel_buffer_views: move tbvs
-                })
-            }
+            let writes = expand_template_entries_guest(entries, dst_set, p_data)?
             vulkan_resources.vk_update_descriptor_sets(mut de.dev, writes, [])?
         }
         checkin_device(mut st, device, move de)

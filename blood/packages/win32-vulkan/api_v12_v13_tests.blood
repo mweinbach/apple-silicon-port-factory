@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+/// Win64 ABI tests for Vulkan 1.2/1.3 core & extension entry points in slots
+/// `243..255`: `PrivateDataSlot` (+ `EXT`), `vkGetBufferOpaqueCaptureAddress`
+/// (+ `KHR`/`EXT`), `vkGetDeviceImageSparseMemoryRequirements` (+ `KHR`),
+/// `vkCmdDraw{,Indexed}IndirectCount` (+ `KHR`/`AMD`),
+/// `vkCmdPushDescriptorSetWithTemplateKHR`, and `VK_KHR_ray_query` gating.
+namespace win32_vulkan
+
+priv fn bump_new_v12(base: u64, len: u64, force_odd: bool) -> GuestBump {
+    GuestBump {
+        rsp: base + 0x100u64
+        cursor: base + 0x400u64
+        limit: base + len
+        force_odd
+    }
+}
+
+priv fn bump_alloc_v12(mut g: GuestBump, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if size == 0u64 { 1u64 } else { size }
+    let addr = g.cursor
+    if g.force_odd {
+        if (addr & 1u64) == 0u64 {
+            addr = addr + 1u64
+        }
+    } else {
+        let rem = addr & 7u64
+        if rem != 0u64 {
+            addr = addr + (8u64 - rem)
+        }
+    }
+    let next = addr + sz
+    if next > g.limit {
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.zero(addr, sz)
+    g.cursor = next
+    addr
+}
+
+test "v12 v13 proc resolution aliases gating and ray query honesty" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(4u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = bump_new_v12(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, [])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+
+        // Device extension enumeration must NOT advertise VK_KHR_ray_query.
+        let p_cnt = bump_alloc_v12(mut g, 4u64)
+        assert vk_res4(mut st, export_va(17u64), pd, 0u64, p_cnt, 0u64) == vulkan_types.VK_SUCCESS
+        let ext_n = port_guest_mem.GuestMemSys.rd_u32(p_cnt).to_u64()
+        let p_exts = bump_alloc_v12(mut g, ext_n * 260u64)
+        assert vk_res4(mut st, export_va(17u64), pd, 0u64, p_cnt, p_exts) == vulkan_types.VK_SUCCESS
+        for i in 0u64..ext_n {
+            let nm = match (try rd_cstr_checked(p_exts + i * 260u64)) {
+                .Ok(s) => s
+                .Err(_) => ""
+            }
+            assert nm != "VK_KHR_ray_query"
+        }
+
+        // vkGetPhysicalDeviceFeatures2: privateData = TRUE, rayQuery = FALSE.
+        let p_rq = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_rq, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_rq + 16u64, vulkan_types.VK_TRUE)
+        let p_pd = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_pd, STYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES)
+        port_guest_mem.GuestMemSys.wr_u64(p_pd + 8u64, p_rq)
+        let p_f2 = bump_alloc_v12(mut g, 240u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_f2, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+        port_guest_mem.GuestMemSys.wr_u64(p_f2 + 8u64, p_pd)
+        let _ = call4(mut st, export_va(10u64), pd, p_f2, 0u64, 0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_pd + 16u64) == vulkan_types.VK_TRUE
+        assert port_guest_mem.GuestMemSys.rd_u32(p_rq + 16u64) == vulkan_types.VK_FALSE
+
+        // vkCreateDevice rejects rayQuery = VK_TRUE with VK_ERROR_FEATURE_NOT_PRESENT.
+        let p_prio = bump_alloc_v12(mut g, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_prio, 0x3F80_0000u32)
+        let p_qci = bump_alloc_v12(mut g, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_qci, vulkan_types.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_qci + 24u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_qci + 32u64, p_prio)
+        let p_rq_req = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_rq_req, vulkan_types.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_rq_req + 16u64, vulkan_types.VK_TRUE)
+        let p_dci = bump_alloc_v12(mut g, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dci, vulkan_types.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_dci + 8u64, p_rq_req)
+        port_guest_mem.GuestMemSys.wr_u32(p_dci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dci + 24u64, p_qci)
+        let p_dev_out = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, export_va(18u64), pd, p_dci, 0u64, p_dev_out) == vulkan_types.VK_ERROR_FEATURE_NOT_PRESENT
+
+        // Device without VK_KHR_push_descriptor gates push-descriptor-with-template.
+        let (rc_d0, dev0) = create_device_guest(mut st, mut g, inst, pd, [])
+        assert rc_d0 == vulkan_types.VK_SUCCESS
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdPushDescriptorSetWithTemplateKHR") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdPushDescriptorSetWithTemplate") == 0u64
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndirectCount") == export_va(243u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndirectCountKHR") == export_va(243u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndirectCountAMD") == export_va(243u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndexedIndirectCount") == export_va(244u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndexedIndirectCountKHR") == export_va(244u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCmdDrawIndexedIndirectCountAMD") == export_va(244u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkCreatePrivateDataSlotEXT") == export_va(245u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkDestroyPrivateDataSlotEXT") == export_va(246u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkSetPrivateDataEXT") == export_va(247u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetPrivateDataEXT") == export_va(248u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetBufferOpaqueCaptureAddress") == export_va(249u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetBufferOpaqueCaptureAddressEXT") == export_va(249u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetBufferOpaqueCaptureAddressKHR") == export_va(250u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetDeviceImageSparseMemoryRequirements") == export_va(251u64)
+        assert vk_get_device_proc_addr(st, dev0, "vkGetDeviceImageSparseMemoryRequirementsKHR") == export_va(252u64)
+
+        // Device with VK_KHR_push_descriptor unlocks push-descriptor-with-template.
+        let (rc_d1, dev1) = create_device_guest(mut st, mut g, inst, pd, ["VK_KHR_push_descriptor"])
+        assert rc_d1 == vulkan_types.VK_SUCCESS
+        assert vk_get_device_proc_addr(st, dev1, "vkCmdPushDescriptorSetWithTemplateKHR") == export_va(253u64)
+        assert vk_get_device_proc_addr(st, dev1, "vkCmdPushDescriptorSetWithTemplate") == export_va(254u64)
+        assert vk_get_instance_proc_addr(st, inst, "vkCmdPushDescriptorSetWithTemplateKHR") == export_va(253u64)
+        assert vk_get_instance_proc_addr(st, 0u64, "vkCreatePrivateDataSlot") == 0u64
+        assert vk_get_instance_proc_addr(st, inst, "vkCreatePrivateDataSlot") == export_va(245u64)
+
+        // DllRegistry holds all 12 new exports at expected VAs and port-runner hardcoded slots stayed fixed.
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        assert reg.resolve_name(VULKAN_DLL, "vkDeviceWaitIdle")? == .FnPtr(export_va(28u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkQueueWaitIdle")? == .FnPtr(export_va(30u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkWaitForFences")? == .FnPtr(export_va(78u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkQueuePresentKHR")? == .FnPtr(export_va(115u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkCmdDrawIndirectCount")? == .FnPtr(export_va(243u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkCmdPushDescriptorSetWithTemplateKHR")? == .FnPtr(export_va(253u64))
+        assert reg.resolve_name(VULKAN_DLL, "vkCmdPushDescriptorSetWithTemplate")? == .FnPtr(export_va(254u64))
+    }
+}
+
+test "v12 v13 win64 guest dispatch private data capture addr sparse indirect template" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless } {
+        let (base, len) = alloc_scratch(4u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = bump_new_v12(base, len, true)
+        let st = VulkanBridgeState.new()
+        defer st.destroy()
+
+        let (rc_i, inst) = create_instance_guest(mut st, mut g, [])
+        assert rc_i == vulkan_types.VK_SUCCESS
+        let pd = pick_first_pd_guest(mut st, mut g, inst)
+        let (rc_d, dev) = create_device_guest(mut st, mut g, inst, pd, ["VK_KHR_push_descriptor"])
+        assert rc_d == vulkan_types.VK_SUCCESS
+
+        let p_mp = bump_alloc_v12(mut g, 520u64)
+        let _ = call4(mut st, export_va(11u64), pd, p_mp, 0u64, 0u64)
+
+        // 1. PrivateDataSlot + EXT aliases (unaligned guest addresses).
+        let p_sci = bump_alloc_v12(mut g, 24u64)
+        let p_slot = bump_alloc_v12(mut g, 8u64)
+        let p_val = bump_alloc_v12(mut g, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sci, STYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePrivateDataSlot"), dev, p_sci, 0u64, p_slot) != vulkan_types.VK_SUCCESS
+        port_guest_mem.GuestMemSys.wr_u32(p_sci, STYPE_PRIVATE_DATA_SLOT_CREATE_INFO)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreatePrivateDataSlot"), dev, p_sci, 0u64, p_slot) == vulkan_types.VK_SUCCESS
+        let slot = port_guest_mem.GuestMemSys.rd_u64(p_slot)
+        assert slot != 0u64
+        assert vk_res_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkSetPrivateDataEXT"), dev, 9u64, 0x7777u64, slot, [0xCAFE_BABE_1234_5678u64]) == vulkan_types.VK_SUCCESS
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetPrivateData"), dev, 9u64, 0x7777u64, slot, [p_val])
+        assert port_guest_mem.GuestMemSys.rd_u64(p_val) == 0xCAFE_BABE_1234_5678u64
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkGetPrivateDataEXT"), dev, 10u64, 0x7777u64, slot, [p_val])
+        assert port_guest_mem.GuestMemSys.rd_u64(p_val) == 0u64
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkDestroyPrivateDataSlotEXT"), dev, slot, 0u64, 0u64)
+
+        // 2. vkGetBufferOpaqueCaptureAddress (+ KHR / EXT).
+        let (buf_bda, _) = create_host_buffer_guest(
+            mut st, mut g, dev, p_mp, 128u64,
+            vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | vulkan_types.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                | vulkan_types.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        )
+        let (buf_plain, _) = create_host_buffer_guest(
+            mut st, mut g, dev, p_mp, 128u64,
+            vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vulkan_types.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        )
+        let p_bai = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_bai, STYPE_BUFFER_DEVICE_ADDRESS_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_bai + 16u64, buf_bda)
+        let bda = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferDeviceAddress"), dev, p_bai, 0u64, 0u64)
+        assert bda != 0u64
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferOpaqueCaptureAddress"), dev, p_bai, 0u64, 0u64) == bda
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferOpaqueCaptureAddressKHR"), dev, p_bai, 0u64, 0u64) == bda
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferOpaqueCaptureAddressEXT"), dev, p_bai, 0u64, 0u64) == bda
+        port_guest_mem.GuestMemSys.wr_u64(p_bai + 16u64, buf_plain)
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferOpaqueCaptureAddress"), dev, p_bai, 0u64, 0u64) == 0u64
+        assert call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetBufferOpaqueCaptureAddressKHR"), dev, p_bai, 0u64, 0u64) == 0u64
+
+        // 3. vkGetDeviceImageSparseMemoryRequirements (+ KHR).
+        let p_ici = bump_alloc_v12(mut g, 88u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici, vulkan_types.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 20u64, vulkan_types.VK_IMAGE_TYPE_2D)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 24u64, vulkan_types.VK_FORMAT_R8G8B8A8_UNORM)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 28u64, 256u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 32u64, 256u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 36u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 40u64, 3u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 44u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 48u64, vulkan_types.VK_SAMPLE_COUNT_1_BIT)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 52u64, vulkan_types.VK_IMAGE_TILING_OPTIMAL)
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 56u64, vulkan_types.VK_IMAGE_USAGE_SAMPLED_BIT)
+        let p_dimr = bump_alloc_v12(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dimr, STYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS)
+        port_guest_mem.GuestMemSys.wr_u64(p_dimr + 16u64, p_ici)
+        let p_scnt = bump_alloc_v12(mut g, 4u64)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceImageSparseMemoryRequirements"), dev, p_dimr, p_scnt, 0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_scnt) == 0u32
+        port_guest_mem.GuestMemSys.wr_u32(p_ici + 16u64, vulkan_types.VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceImageSparseMemoryRequirementsKHR"), dev, p_dimr, p_scnt, 0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_scnt) == 1u32
+        let p_sreq = bump_alloc_v12(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_sreq, STYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2)
+        let _ = call4(mut st, vk_get_device_proc_addr(st, dev, "vkGetDeviceImageSparseMemoryRequirements"), dev, p_dimr, p_scnt, p_sreq)
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sreq + 20u64) == 128u32
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sreq + 24u64) == 128u32
+        assert port_guest_mem.GuestMemSys.rd_u32(p_sreq + 36u64) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u64(p_sreq + 40u64) == 65536u64
+
+        // 4. vkCmdPushDescriptorSetWithTemplateKHR (+ core alias) & vkCmdDraw{,Indexed}IndirectCount.
+        let p_cpci = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_cpci + 16u64, vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+        let p_cp = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, export_va(102u64), dev, p_cpci, 0u64, p_cp) == vulkan_types.VK_SUCCESS
+        let cp = port_guest_mem.GuestMemSys.rd_u64(p_cp)
+        let p_cbai = bump_alloc_v12(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u64(p_cbai + 16u64, cp)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbai + 28u64, 1u32)
+        let p_cb = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, export_va(105u64), dev, p_cbai, p_cb, 0u64) == vulkan_types.VK_SUCCESS
+        let cb = port_guest_mem.GuestMemSys.rd_u64(p_cb)
+
+        let p_b = bump_alloc_v12(mut g, 24u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 4u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_b + 12u64, vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT)
+        let p_dslci = bump_alloc_v12(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 16u64, vulkan_ext.VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_dslci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_dslci + 24u64, p_b)
+        let p_dsl = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, export_va(64u64), dev, p_dslci, 0u64, p_dsl) == vulkan_types.VK_SUCCESS
+        let p_plci = bump_alloc_v12(mut g, 48u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci, vulkan_types.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_plci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_plci + 24u64, p_dsl)
+        let p_pl = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, export_va(66u64), dev, p_plci, 0u64, p_pl) == vulkan_types.VK_SUCCESS
+        let pl = port_guest_mem.GuestMemSys.rd_u64(p_pl)
+
+        let p_te = bump_alloc_v12(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_te + 8u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_te + 12u64, vulkan_types.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(p_te + 16u64, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_te + 24u64, 24u64)
+        let p_tci = bump_alloc_v12(mut g, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci, vulkan_types.VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 20u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 24u64, p_te)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 32u64, vulkan_resources.VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR)
+        port_guest_mem.GuestMemSys.wr_u32(p_tci + 48u64, vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE)
+        port_guest_mem.GuestMemSys.wr_u64(p_tci + 56u64, pl)
+        let p_tmpl = bump_alloc_v12(mut g, 8u64)
+        assert vk_res4(mut st, vk_get_device_proc_addr(st, dev, "vkCreateDescriptorUpdateTemplate"), dev, p_tci, 0u64, p_tmpl) == vulkan_types.VK_SUCCESS
+        let tmpl = port_guest_mem.GuestMemSys.rd_u64(p_tmpl)
+
+        let p_data = bump_alloc_v12(mut g, 48u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_data + 16u64, buf_bda)
+        port_guest_mem.GuestMemSys.wr_u64(p_data + 32u64, 128u64)
+        let p_cbi = bump_alloc_v12(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_cbi, vulkan_types.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        assert vk_res4(mut st, export_va(107u64), cb, p_cbi, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdPushDescriptorSetWithTemplateKHR"), cb, tmpl, pl, 0u64, [p_data])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdPushDescriptorSetWithTemplate"), cb, tmpl, pl, 0u64, [p_data])
+        let pushed_pools = match st.devices.get_view(dev) {
+            .Some(.Some(de)) => de.ext.live_object_counts().push_descriptor_pools
+            _ => 0u64
+        }
+        assert pushed_pools >= 1u64
+
+        let p_ri = bump_alloc_v12(mut g, 72u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ri, vulkan_types.VK_STRUCTURE_TYPE_RENDERING_INFO)
+        port_guest_mem.GuestMemSys.wr_u32(p_ri + 28u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ri + 32u64, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_ri + 36u64, 1u32)
+        let _ = call4(mut st, export_va(119u64), cb, p_ri, 0u64, 0u64)
+        // Dispatch max_draw_count = 0 through core/KHR/AMD aliases without faulting.
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndirectCount"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 16u64])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndirectCountKHR"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 16u64])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndirectCountAMD"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 16u64])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndexedIndirectCount"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 20u64])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndexedIndirectCountKHR"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 20u64])
+        let _ = call_stack(mut st, g.rsp, vk_get_device_proc_addr(st, dev, "vkCmdDrawIndexedIndirectCountAMD"), cb, buf_bda, 0u64, buf_plain, [0u64, 0u64, 20u64])
+        let _ = call4(mut st, export_va(120u64), cb, 0u64, 0u64, 0u64)
+        assert vk_res4(mut st, export_va(108u64), cb, 0u64, 0u64, 0u64) == vulkan_types.VK_SUCCESS
+    }
+}
