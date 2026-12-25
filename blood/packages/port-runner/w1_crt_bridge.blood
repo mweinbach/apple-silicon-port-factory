@@ -427,6 +427,13 @@ priv fn dispatch_w1_msvcrt_ext(
     if win32_msvcrt_ext.override_op_flags_from_va(
         mut st, win32_msvcrt_ext.DISPATCH_BASE, win32_msvcrt_ext.DISPATCH_STRIDE, va,
     ) is .Some((op, flags)) {
+        if op == win32_msvcrt_ext.OP_ONEXIT {
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
+            if rcx != 0u64 {
+                with_meta(h) { mut m => m.crt_atexit.push(rcx) }
+            }
+            return .Continue { rax: rcx }
+        }
         if msvcrt_ext_managed_stream_crt_id(h, op, flags, rcx, rdx, r8) is .Some(crt_id) {
             put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
             let fs_args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)

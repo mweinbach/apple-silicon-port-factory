@@ -228,6 +228,7 @@ priv struct ThreadLocalState {
     last_race_retry_rip: std.sync.Atomic<u64>
     last_race_retry_addr: std.sync.Atomic<u64>
     crt_errno_va: std.sync.Atomic<u64>
+    com_apt_syncing: std.sync.Atomic<u32>
     jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
     thunk_cache: std.sync.Mutex<Map<u64, u64>>
     pending_raise: std.sync.Mutex<Option<PendingWaveRaise>>
@@ -258,6 +259,7 @@ priv fn new_thread_local_state(
         last_race_retry_rip: std.sync.Atomic.new(0u64)
         last_race_retry_addr: std.sync.Atomic.new(0u64)
         crt_errno_va: std.sync.Atomic.new(0u64)
+        com_apt_syncing: std.sync.Atomic.new(0u32)
         jit_slot: std.sync.Mutex.new([])
         thunk_cache: std.sync.Mutex.new(Map.new())
         pending_raise: std.sync.Mutex.new(.None)
@@ -269,7 +271,7 @@ priv fn close_thread_local_state(move st: ThreadLocalState) {
     let ThreadLocalState {
         teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
         active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _, wave_ctx: _,
-        last_race_retry_rip: _, last_race_retry_addr: _, crt_errno_va: _,
+        last_race_retry_rip: _, last_race_retry_addr: _, crt_errno_va: _, com_apt_syncing: _,
         jit_slot, thunk_cache, pending_raise,
     } = st
     let _ = std.sync.Mutex.into_inner(move pending_raise)
@@ -369,6 +371,8 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn take_pending_raise() -> Option<PendingWaveRaise>
     fn get_crt_errno_va() -> u64
     fn set_crt_errno_va(va: u64)
+    fn is_com_apt_syncing() -> bool
+    fn set_com_apt_syncing(v: bool)
 }
 
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
@@ -388,6 +392,8 @@ priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn take_pending_raise() -> Option<PendingWaveRaise> { .None }
     fn get_crt_errno_va() -> u64 { 0u64 }
     fn set_crt_errno_va(_va: u64) {}
+    fn is_com_apt_syncing() -> bool { false }
+    fn set_com_apt_syncing(_v: bool) {}
 }
 
 priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal {
@@ -473,6 +479,14 @@ priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal 
 
     fn set_crt_errno_va(va: u64) {
         std.sync.Shared.with(st.inner) { s => s.crt_errno_va.store(va, .Release) }
+    }
+
+    fn is_com_apt_syncing() -> bool {
+        std.sync.Shared.with(st.inner) { s => s.com_apt_syncing.load(.Acquire) != 0u32 }
+    }
+
+    fn set_com_apt_syncing(v: bool) {
+        std.sync.Shared.with(st.inner) { s => s.com_apt_syncing.store(if v { 1u32 } else { 0u32 }, .Release) }
     }
 }
 
@@ -1200,6 +1214,11 @@ priv struct SharedMeta {
     call_export: Option<str>
     call_export_args: Vec<str>
     exe_base: u64
+    sspi_ctx_bufs: Set<u64> = Set.new()
+    pinned_dll_fds: Map<u64, i32> = Map.new()
+    next_pin_id: u64 = 1u64
+    file_map_sizes: Map<u64, u64> = Map.new()
+    loaded_dll_host_paths: Map<u64, str> = Map.new()
 }
 
 priv struct RunnerFastThunkCfg {
@@ -1347,6 +1366,7 @@ priv struct RunnerInner {
     code_inv: std.sync.Mutex<CodeInvRing>
     code_inv_seq: std.sync.Atomic<u64>
     tls_alloc_mask_lo: std.sync.Atomic<u64>
+    pinned_tls_mask_lo: std.sync.Atomic<u64>
     spawn_tx: std.sync.Sink<SpawnMsg>
 }
 
@@ -1404,6 +1424,7 @@ priv fn new_runner_handle(
         code_inv: std.sync.Mutex.new(new_code_inv_ring(init_code_gen))
         code_inv_seq: std.sync.Atomic.new(0u64)
         tls_alloc_mask_lo: std.sync.Atomic.new(0u64)
+        pinned_tls_mask_lo: std.sync.Atomic.new(0u64)
         spawn_tx: move spawn_tx
     }
     RunnerHandle { inner: std.sync.Shared.new(move inner) }
@@ -1418,7 +1439,7 @@ priv fn close_runner_inner(move r: RunnerInner) {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
         jit_engines, aot_table, aot_rt, mapper, meta, call_counts, next_call_shard: _, atomics: _,
         cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
-        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, spawn_tx,
+        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, pinned_tls_mask_lo: _, spawn_tx,
     } = r
     let _ = std.sync.Mutex.into_inner(move code_inv)
     std.sync.Sink.release(move spawn_tx)
@@ -1574,6 +1595,14 @@ priv fn destroy_runner_state(
     std.sync.Shared.with(h.inner) { ri => destroy_ext_states(ri.ext) }
     // 1c. Unmap VFS-backed CRT `_iobuf` slabs and scratch pages before `nt.destroy()`.
     destroy_crt_files(h)
+    with_meta(h) { mut meta =>
+        let fds = std.mem.replace(mut meta.pinned_dll_fds, Map.new())
+        for pid_k in fds.keys_view() {
+            if fds.lookup(pid_k) is .Some(raw_fd) && raw_fd >= 0i32 {
+                let _ = (try port_guest_mem.fd_close(raw_fd)).is_ok()
+            }
+        }
+    }
     destroy_all_host_windows(h)
     // 2. ComShell, Registry, UserGdiAdvapi, Winmm, CRT, Kernel32.
     with_com_slot(h) { mut slot =>
@@ -3409,9 +3438,18 @@ priv fn run_pending_init_entries(
             }
         }
     }
+    let saw_dll_main = false
     for ent in entries {
         if ent.entry_va == 0u64 {
             continue
+        }
+        if saw_dll_main && !(ent.kind is .DllMain) {
+            saw_dll_main = false
+            let _ = deliver_pending_apcs(h)
+            let ps_apc = meta_get_pending(h)
+            if !(ps_apc is .None) {
+                return .Some(ps_apc)
+            }
         }
         if meta_is_verbose(h) {
             emit_stderr_line("init_entry: ${symbolize_addr(h, ent.entry_va)} base=${win32_abi_core.format_hex_u64(ent.base)}")
@@ -3427,6 +3465,7 @@ priv fn run_pending_init_entries(
                     })
                 }
                 if ent.kind is .DllMain {
+                    saw_dll_main = true
                     if ent.reason == x86_exec.DLL_PROCESS_ATTACH {
                         maybe_apply_v8_jitless(h, mut cpu, ent.module_index, ent.base)
                     }
@@ -3780,6 +3819,9 @@ priv layer RunnerLoaderHooks(
             install_pspc_hooks_for_module(h, info.0, verbose || trace_gpu)
         }
         if !info.4 {
+            if explicit_host is .Some(hp) {
+                with_meta(h) { mut m => m.loaded_dll_host_paths.insert(info.0, hp.clone()) }
+            }
             load_aot_for_runner_modules(h, prev_mod_count, verbose, false)
             attach_tls_to_all_live_threads(h)
             let skip_dll_main = (flags & (
@@ -3881,6 +3923,7 @@ priv layer RunnerLoaderHooks(
         // when `ref_count` transitions `1 -> 0` while keeping the mapping alive in
         // `ImageMapper` and `nt_state.vm` (never double-freeing or dangling `by_name`).
         if info.4 {
+            with_meta(h) { mut m => let _ = m.loaded_dll_host_paths.remove(info.0) }
             if info.5 != 0u64 {
                 let _ = invoke_guest_callback(h, info.5, info.0, x86_exec.DLL_PROCESS_DETACH.to_u64(), 0u64, 0u64).is_ok()
             }
@@ -4999,7 +5042,22 @@ priv fn dispatch_kernel32_call_body(
             invalidate_sync_cache(h)
         }
         match dup_res {
-            .Handled(v) => return .Continue { rax: v.to_u64() }
+            .Handled(v) => {
+                if v != 0u32 && win32_kernel32.is_file_mapping_handle(args.arg(1u64)) {
+                    let src_h = args.arg(1u64)
+                    let dst_va = args.arg(3u64)
+                    let close_src = (args.u32(6u64) & 1u32) != 0u32
+                    let dst_h = if dst_va != 0u64 { (try port_guest_mem.rd_u64(dst_va)).ok() ?? 0u64 } else { 0u64 }
+                    with_meta(h) { mut m =>
+                        let sz_opt = m.file_map_sizes.lookup(src_h)
+                        if close_src { let _ = m.file_map_sizes.remove(src_h) }
+                        if dst_h != 0u64 && sz_opt is .Some(sz) {
+                            m.file_map_sizes.insert(dst_h, sz)
+                        }
+                    }
+                }
+                return .Continue { rax: v.to_u64() }
+            }
             .ExternalSource { source_handle, target_handle_va, close_source, .. } => {
                 if src_is_cur && dst_is_cur && is_thread_handle(source_handle) {
                     if duplicate_guest_thread_handle(h, source_handle, close_source) is .Some(dup_h) {
@@ -5070,6 +5128,9 @@ priv fn dispatch_kernel32_call_body(
                 }
                 let ok = win32_kernel32.close_k32_handle(mut k32, hobj).to_u64()
                 put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                if ok != 0u64 && win32_kernel32.is_file_mapping_handle(hobj) {
+                    with_meta(h) { mut m => let _ = m.file_map_sizes.remove(hobj) }
+                }
                 return .Continue { rax: ok }
             }
             closed_nt = true
@@ -5118,6 +5179,18 @@ priv fn dispatch_kernel32_call_body(
     }
 
     // 4. General `kernel32` dispatch (takes `k32` then `nt` in canonical lock order).
+    if id == win32_kernel32.EXP_TLS_FREE && args.rcx < 64u64 {
+        let pinned = std.sync.Shared.with(h.inner) { ri => ri.pinned_tls_mask_lo.load(.Acquire) }
+        if (pinned & (1u64 << args.rcx)) != 0u64 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: 0u64 }
+        }
+    }
+    let saved_local_free_le: u32 = if id == win32_kernel32.EXP_LOCAL_FREE {
+        win32_rt_base.tls_get_last_error()
+    } else {
+        0u32
+    }
     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
         let name = win32_kernel32.export_name_by_id(id) ?? "#$id"
         return reentrant_busy_action(h, "kernel32!$name")
@@ -5128,7 +5201,13 @@ priv fn dispatch_kernel32_call_body(
         return reentrant_busy_action(h, "kernel32!$name")
     }
     let is_proc_heap = args.rcx != 0u64 && args.rcx == nt.process_heap_handle()
-    let outcome = win32_kernel32.dispatch_kernel32_by_id(mut k32, mut nt, id, args)
+    let outcome = provide {
+        win32_kernel32.IocpExternalHandleHook.None,
+        RunnerProcessSpawner.Unavailable,
+        WaveK32ProcessSpawnHook,
+    } {
+        win32_kernel32.dispatch_kernel32_by_id_with_hooks(mut k32, mut nt, id, args)
+    }
     if id == win32_kernel32.EXP_TLS_ALLOC {
         if outcome is .Return64(idx) && idx < 64u64 {
             let bit = 1u64 << idx
@@ -5149,6 +5228,15 @@ priv fn dispatch_kernel32_call_body(
         if outcome is .Return64(ok) && ok != 0u64 {
             bump_vfs_gen(h)
         }
+    } else if id == win32_kernel32.EXP_CREATE_FILE_MAPPING_A
+        || id == win32_kernel32.EXP_CREATE_FILE_MAPPING_W
+    {
+        if outcome is .Return64(hv) && hv != 0u64 && win32_kernel32.is_file_mapping_handle(hv) {
+            let req_sz = (args.u32(3u64).to_u64() << 32u32) | args.u32(4u64).to_u64()
+            if req_sz > 0u64 {
+                with_meta(h) { mut m => m.file_map_sizes.insert(hv, req_sz) }
+            }
+        }
     }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
@@ -5157,6 +5245,7 @@ priv fn dispatch_kernel32_call_body(
     } else if id == win32_kernel32.EXP_LOCAL_FREE && args.rcx != 0u64 {
         if outcome is .Return64(ret) && ret == args.rcx {
             if ExtDispatch.free_crypt_extra(args.rcx) {
+                win32_rt_base.tls_set_last_error(saved_local_free_le)
                 outcome = .Return64(0u64)
             }
         }
@@ -5261,17 +5350,11 @@ priv fn acquire_guest_lock_unlocked(
 priv fn drain_crt_atexit(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerBaseLayers, win32_crt.CrtCallbackRunner } {
-    let already = with_meta(h) { mut m =>
-        let was = m.crt_atexit_ran
-        m.crt_atexit_ran = true
-        was
-    }
-    if already {
-        return
-    }
-    loop {
-        let next = with_meta(h) { mut m => m.crt_atexit.try_pop() }
-        let .Some(fn_va) = next else { break }
+    let batch = with_meta(h) { mut m => std.mem.replace(mut m.crt_atexit, []) }
+    let idx = batch.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let fn_va = batch[idx]
         if fn_va != 0u64 {
             let _ = (try win32_crt.CrtCallbackRunner.call_void(fn_va)).is_ok()
         }
@@ -5553,15 +5636,23 @@ priv fn dispatch_crt_call_body(
         return .Continue { rax: 0u64 }
     }
     if id == win32_crt.EXP_C_EXIT {
-        with_meta(h) { mut m =>
-            m.crt_atexit_ran = true
-            m.crt_atexit.clear()
-        }
         return .Continue { rax: 0u64 }
     }
     if id == win32_crt.EXP_EXIT {
         let code = args.i32(0u64).cast_unsigned()
-        drain_crt_atexit(h)
+        let already = with_meta(h) { mut m =>
+            let was = m.crt_atexit_ran
+            m.crt_atexit_ran = true
+            was
+        }
+        if !already {
+            drain_crt_atexit(h)
+            for _ in 0u32..4u32 {
+                let empty = with_meta(h) { mut m => m.crt_atexit.is_empty() }
+                if empty { break }
+                drain_crt_atexit(h)
+            }
+        }
         mark_process_exiting(h)
         return .Stop(.Exit { code, reason: "exit($code)" })
     }
@@ -5572,6 +5663,11 @@ priv fn dispatch_crt_call_body(
         return .Stop(.ThreadExit { code: 0u32 })
     }
     if id == win32_crt.EXP_BEGINTHREADEX {
+        if args.r8 == 0u64 {
+            set_runner_errno(h, win32_crt.EINVAL)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Continue { rax: 0u64 }
+        }
         let req = win32_kernel32.SpawnThreadRequest {
             security_attrs_va: args.rcx
             stack_size: args.u32(1u64).to_u64()
@@ -5583,6 +5679,11 @@ priv fn dispatch_crt_call_body(
         return .Continue { rax: spawn_guest_thread_opt_pin(h, req, true) }
     }
     if id == win32_crt.EXP_BEGINTHREAD {
+        if args.rcx == 0u64 {
+            set_runner_errno(h, win32_crt.EINVAL)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Continue { rax: std.u64.MAX }
+        }
         let req = win32_kernel32.SpawnThreadRequest {
             security_attrs_va: 0u64
             stack_size: args.u32(1u64).to_u64()
@@ -6870,6 +6971,8 @@ priv fn dispatch_host_call(
                                 .Ok(hr_raw) => .Continue { rax: hr_raw }
                                 .Err(_) => hr_ret(win32_abi_core.E_FAIL)
                             }
+                        } else if try_shard_dll_get_class_object(h, rcx, clsid, u32_lo(rdx), r9, ppv) is .Some(hr_raw) {
+                            .Continue { rax: hr_raw }
                         } else {
                             hr_ret(win32_abi_core.REGDB_E_CLASSNOTREG)
                         }
@@ -6944,13 +7047,27 @@ priv fn dispatch_host_call(
                     let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
                         return reentrant_busy_action(h, "com-shell")
                     }
+                    let init_ops: Vec<ComShellDeferredOp> = []
+                    let hook_q = std.sync.Shared.new_mutex(move init_ops)
                     let outcome = provide {
                         RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))),
                         RunnerGlobalMemHook(share_runner_handle(h)),
+                        RunnerComShellHooks(std.sync.Shared.share(hook_q)),
                     } {
-                        win32_com_shell.dispatch_com_shell_by_id_with_io_and_global(mut cs, id, cs_args)
+                        win32_com_shell.dispatch_com_shell_by_id_with_hooks(mut cs, id, cs_args)
                     }
                     put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+                    let deferred_ops = std.sync.Shared.with_mutex(hook_q) { mut v => std.mem.replace(mut v, []) }
+                    std.sync.Shared.release_mutex(move hook_q)
+                    drain_com_shell_deferred(h, deferred_ops)
+                    if id == win32_com_shell.EXP_CO_CREATE_INSTANCE {
+                        if outcome is .Return(hr) && hr == win32_abi_core.REGDB_E_CLASSNOTREG.cast_unsigned() {
+                            let ppv = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+                            if try_shard_co_create_instance(h, rcx, rdx, u32_lo(r8), r9, ppv) is .Some(hr_raw) {
+                                outcome = .Return64(hr_raw)
+                            }
+                        }
+                    }
                     match outcome {
                         .Return(v) => .Continue { rax: v.to_u64() }
                         .Return64(v) => .Continue { rax: v }
@@ -10339,7 +10456,8 @@ priv fn execute_mapped_guest(
     cpu.jx.teb = teb_va
     init_w1_standard_streams(handle)
 
-    // 1. Run `mapper.init_plan()` (TLS callbacks & `DllMain(DLL_PROCESS_ATTACH)`).
+    // 1. Run `mapper.init_plan()` (TLS callbacks & `DllMain(DLL_PROCESS_ATTACH)`),
+    //    then deliver any APCs queued during initialization before entering the image.
     let init_stop = run_pending_init_entries(handle, mut cpu)
     if init_stop is .Some(ps) {
         return match ps {
@@ -10347,6 +10465,16 @@ priv fn execute_mapped_guest(
             .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
             .Fault { exit_code, reason } => (exit_code, reason)
             _ => (EXIT_FAULT, "unexpected init unwind")
+        }
+    }
+    let _ = deliver_pending_apcs(handle)
+    let apc_stop = meta_get_pending(handle)
+    if !(apc_stop is .None) {
+        return match apc_stop {
+            .Exit { code, reason } => (win32_exit_to_u8(code), reason)
+            .ThreadExit { code } => (win32_exit_to_u8(code), "ExitThread($code)")
+            .Fault { exit_code, reason } => (exit_code, reason)
+            _ => (EXIT_FAULT, "unexpected apc unwind")
         }
     }
     // 2. Run `--call-export` (if set) or `mapper.exe_entry_va()`.
@@ -11065,12 +11193,24 @@ priv fn run_config_inner(
         }
     }
 
+    // Instantiate domain staticlib shards before registering fallback ext bands
+    // so overlap skips are gated on non-empty shard export tables rather than
+    // non-zero handles (preserving fallback exports in minimal/pruned builds).
+    let w2_bundle = empty_w2_init_bundle()
+    defer destroy_w2_init_bundle(mut w2_bundle)
+    if !create_w45_shards(pa_range, mut w2_bundle) {
+        let _ = (try mapper.unload_all()).is_ok()
+        emit_stderr_line("error: failed to initialize domain staticlib shards")
+        return RunOutput.with_code(EXIT_ERROR, "wave shard init error")
+    }
+    let ext_skip = ext_band_skip_flags_from_mask(w2_bundle.shard_loaded_mask)
+
     // Populate `DllRegistry`: concrete builtin bands + MSVCP + Wave W1 + Wave W2
     // first, then `versioned_forwards.tsv` and `wine12_exports.tsv` stubs so
     // `contains_direct` guards in W2 packages preserve concrete exports without
     // being shadowed by fallback `.WineStub` rows.
-    let reg_summary = match (try register_builtin_bands_full(
-        mut mapper.registry, fmode_va, byte_reverse_va, crt_data.view_of(), sdk_version_va,
+    let reg_summary = match (try register_builtin_bands_full_with_skip(
+        mut mapper.registry, fmode_va, byte_reverse_va, crt_data.view_of(), sdk_version_va, ext_skip,
     )) {
         .Ok(s) => move s
         .Err(e) => {
@@ -11097,8 +11237,6 @@ priv fn run_config_inner(
         apply_w1_msvcp_overrides(mut ms, w1_bundle.msvcp_data_overrides.view_of(), w1_bundle.msvcp_locale_slots.view_of())
         msvcp_opt = .Some(move ms)
     }
-    let w2_bundle = empty_w2_init_bundle()
-    defer destroy_w2_init_bundle(mut w2_bundle)
     init_and_register_w_direct(pa_range, mut mapper.registry, mut w2_bundle)
     if !init_and_register_w45(pa_range, mut mapper.registry, mut w2_bundle) {
         let _ = (try mapper.unload_all()).is_ok()
@@ -11147,8 +11285,8 @@ priv fn run_config_inner(
             }
         }
     }
-    let builtin_lists = build_builtin_export_lists(
-        fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(),
+    let builtin_lists = build_builtin_export_lists_with_skip(
+        fmode_va, byte_reverse_va, crt_data.view_of(), msvcp_data.view_of(), sdk_version_va, msvcp_opt.is_some(), ext_skip,
     )
     append_w1_mapper_exports(mut builtin_lists, mapper.registry, w1_bundle.data_entries.view_of(), pa_range)
     append_w_direct_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.direct_data_entries.view_of(), pa_range)
@@ -11177,21 +11315,9 @@ priv fn run_config_inner(
     let boot_ns = std.sys.Clock.now()
     let _ = (try mapper.update_kuser_times(0u64, win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()))).is_ok()
 
-    let pspc_plan: Option<port_loader_diag.PspcMountPlan> = if !offline_aot_mode {
-        if target_opt is .Some(t) {
-            maybe_setup_pspc_sdk(t.manifest, game_dir, drive_c, verbose)
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
     let search_dirs: Vec<str> = [exe_dir.clone()]
     if game_dir != exe_dir {
         search_dirs.push(game_dir.clone())
-    }
-    if pspc_plan is .Some(pp) {
-        search_dirs.push(pp.host_version_dir.clone())
     }
     search_dirs.push(drive_c.clone())
 
@@ -11203,6 +11329,24 @@ priv fn run_config_inner(
             let _ = (try mapper.unload_all()).is_ok()
             emit_stderr_line("error: failed to map '$pe_path': ${e.to_string()}")
             return RunOutput.with_code(EXIT_ERROR, "load_exe error")
+        }
+    }
+    // Mount optional PSPC SDK after `load_exe` so staging does not perturb the
+    // main executable's preferred virtual base on cold boot.
+    let pspc_plan: Option<port_loader_diag.PspcMountPlan> = if !offline_aot_mode {
+        if target_opt is .Some(t) {
+            maybe_setup_pspc_sdk(t.manifest, game_dir, drive_c, verbose)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if pspc_plan is .Some(pp) {
+        let tail = (try search_dirs.pop()).ok()
+        search_dirs.push(pp.host_version_dir.clone())
+        if tail is .Some(dc) {
+            search_dirs.push(move dc)
         }
     }
     // Ensure core builtins exist in PEB LDR even when not imported directly by the exe.

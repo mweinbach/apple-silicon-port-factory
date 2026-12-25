@@ -15,9 +15,56 @@ priv fn wave_op_com(
 ) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
     match req.op {
         port_wave_abi.WAVE_OP_CO_APARTMENT_OP => match req.subop {
-            0u64 => wave_call_export_op(h, "ole32.dll", "CoInitializeEx", req, mut rep)
-            1u64 => wave_call_export_op(h, "ole32.dll", "CoInitialize", req, mut rep)
-            2u64 => wave_call_export_op(h, "ole32.dll", "CoUninitialize", req, mut rep)
+            0u64 | 1u64 => {
+                // When called back from `sync_combase_apartment`, return `NOT_SUPPORTED`
+                // so `win32-combase-core` applies `set_proxy_apartment` directly without recursion.
+                if RunnerThreadLocal.is_com_apt_syncing() {
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+                let sym = if req.subop == 0u64 { "CoInitializeEx" } else { "CoInitialize" }
+                let in_cb = wave_in_combase_shard()
+                if in_cb {
+                    RunnerThreadLocal.set_com_apt_syncing(true)
+                    let rc = wave_call_export_op(h, "ole32.dll", sym, req, mut rep)
+                    RunnerThreadLocal.set_com_apt_syncing(false)
+                    return rc
+                }
+                wave_call_export_op(h, "ole32.dll", sym, req, mut rep)
+            }
+            2u64 => {
+                if RunnerThreadLocal.is_com_apt_syncing() {
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+                if !wave_in_combase_shard() {
+                    return wave_call_export_op(h, "ole32.dll", "CoUninitialize", req, mut rep)
+                }
+                let tid = win32_kernel32.get_current_thread_id().to_u64()
+                let was_inited = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(com) {
+                    let b = com.apartment_for_thread(tid).is_some()
+                    put_slot_with(h, SLOT_COM, move com) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+                    b
+                } else {
+                    false
+                }
+                RunnerThreadLocal.set_com_apt_syncing(true)
+                let rc = wave_call_export_op(h, "ole32.dll", "CoUninitialize", req, mut rep)
+                RunnerThreadLocal.set_com_apt_syncing(false)
+                if was_inited {
+                    let now_inited = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) }) is .Some(com) {
+                        let b = com.apartment_for_thread(tid).is_some()
+                        put_slot_with(h, SLOT_COM, move com) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+                        b
+                    } else {
+                        true
+                    }
+                    if !now_inited {
+                        // Caller is `wcombase` (`ro_uninitialize`): signal it to drop its
+                        // local `thread_apts` entry too.
+                        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                    }
+                }
+                rc
+            }
             3u64 => {
                 let tid = win32_kernel32.get_current_thread_id().to_u64()
                 let .Some(com) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {

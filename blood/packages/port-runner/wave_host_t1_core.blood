@@ -28,6 +28,86 @@ priv fn wave_op_vm_flush_icache(
     port_wave_abi.WAVE_HOST_OK
 }
 
+priv const WAVE_SEC_COMMIT_ATTR: u32 = 0x0800_0000u32
+priv const WAVE_STATUS_INVALID_INFO_CLASS: u64 = 0xC000_0003u64
+priv const WAVE_STATUS_INFO_LENGTH_MISMATCH: u64 = 0xC000_0004u64
+priv const WAVE_STATUS_ACCESS_VIOLATION: u64 = 0xC000_0005u64
+priv const WAVE_STATUS_INVALID_HANDLE: u64 = 0xC000_0008u64
+priv const WAVE_STATUS_OBJECT_TYPE_MISMATCH: u64 = 0xC000_0024u64
+
+priv fn wave_query_section_info(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(args) = wave_collect_op_args(req, 5u32) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if args.len() < 4u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let sec_h = args[0]
+    let info_class = u32_lo(args[1])
+    let info_va = args[2]
+    let info_len = args[3]
+    let ret_len_va: u64 = if args.len() >= 5u64 { args[4] } else { 0u64 }
+    if info_class != 0u32 {
+        rep.r0 = WAVE_STATUS_INVALID_INFO_CLASS
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if info_len < 24u64 {
+        if ret_len_va != 0u64 && runner_subpage_probe(h, ret_len_va, 8u64, true) {
+            port_guest_mem.GuestMemSys.wr_u64(ret_len_va, 24u64)
+        }
+        rep.r0 = WAVE_STATUS_INFO_LENGTH_MISMATCH
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    if info_va == 0u64 || !runner_subpage_probe(h, info_va, 24u64, true) {
+        rep.r0 = WAVE_STATUS_ACCESS_VIOLATION
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let (status, max_size): (u64, u64) = if win32_kernel32.is_file_mapping_handle(sec_h) {
+        match with_meta(h, { m => m.file_map_sizes.lookup(sec_h) }) {
+            .Some(sz) => (0u64, sz)
+            .None => (WAVE_STATUS_INVALID_HANDLE, 0u64)
+        }
+    } else {
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        }
+        let res: (u64, u64) = if !nt.handles.contains_kind(sec_h, .Section) {
+            if nt.handles.kind_of(sec_h).is_some() {
+                (WAVE_STATUS_OBJECT_TYPE_MISMATCH, 0u64)
+            } else {
+                (WAVE_STATUS_INVALID_HANDLE, 0u64)
+            }
+        } else if nt.handles.get(sec_h) is .Some(.Section(sec)) {
+            (0u64, sec.max_size)
+        } else {
+            (WAVE_STATUS_INVALID_HANDLE, 0u64)
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        res
+    }
+    if status != 0u64 {
+        rep.r0 = status
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 0u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 8u64, WAVE_SEC_COMMIT_ATTR)
+    port_guest_mem.GuestMemSys.wr_u32(info_va + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 16u64, max_size)
+    if ret_len_va != 0u64 {
+        if !runner_subpage_probe(h, ret_len_va, 8u64, true) {
+            rep.r0 = WAVE_STATUS_ACCESS_VIOLATION
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        port_guest_mem.GuestMemSys.wr_u64(ret_len_va, 24u64)
+    }
+    rep.r0 = 0u64
+    port_wave_abi.WAVE_HOST_OK
+}
+
 priv fn wave_op_section(
     h: RunnerHandle,
     req: port_wave_abi.WaveHostReq,
@@ -38,7 +118,7 @@ priv fn wave_op_section(
             0u64 => wave_call_export_op(h, "kernel32.dll", "CreateFileMappingW", req, mut rep)
             1u64 => wave_call_export_op(h, "kernel32.dll", "CreateFileMappingA", req, mut rep)
             2u64 => wave_call_export_op(h, "kernel32.dll", "OpenFileMappingW", req, mut rep)
-            3u64 => wave_call_export_op(h, "kernel32.dll", "OpenFileMappingA", req, mut rep)
+            3u64 => wave_query_section_info(h, req, mut rep)
             4u64 => wave_call_export_op(h, "ntdll.dll", "NtCreateSection", req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }

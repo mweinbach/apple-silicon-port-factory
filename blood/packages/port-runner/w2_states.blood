@@ -29,6 +29,7 @@ priv struct W2InitBundle {
     crypto_sec_2: Option<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>
     crypto_sec_3: Option<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>
     shard_handles: [u64; 19]
+    shard_loaded_mask: u32
     shard_exports: Vec<CachedShardExports>
     direct_data_entries: Vec<W2DataEntry>
 }
@@ -39,6 +40,7 @@ priv fn empty_w2_init_bundle() -> W2InitBundle {
         crypto_sec_2: .None
         crypto_sec_3: .None
         shard_handles: [0u64; 19]
+        shard_loaded_mask: 0u32
         shard_exports: []
         direct_data_entries: []
     }
@@ -54,6 +56,7 @@ priv fn destroy_w2_init_bundle(
 } {
     let sh = b.shard_handles
     b.shard_handles = [0u64; 19]
+    b.shard_loaded_mask = 0u32
     destroy_w45_handles(sh)
     b.shard_exports.clear()
     if std.mem.take(mut b.crypto_sec_3) is .Some(st) { st.destroy() }
@@ -101,6 +104,7 @@ priv fn new_atomic_u64_19(init: [u64; 19]) -> [std.sync.Atomic<u64>; 19] {
 /// callback frames (zero leaf W2-W5 types).
 priv struct ShardHandleTable {
     handles: [std.sync.Atomic<u64>; 19]
+    loaded_mask: std.sync.Atomic<u32>
     direct_tbl_h: std.sync.Atomic<u64>
     has_output: std.sync.Atomic<u32>
     out_cap: std.sync.Mutex<OutputCapture>
@@ -112,7 +116,7 @@ priv linear struct ShardTableHandle {
 }
 
 priv fn close_shard_handle_table(move t: ShardHandleTable) {
-    let ShardHandleTable { handles: _, direct_tbl_h: _, has_output: _, out_cap } = t
+    let ShardHandleTable { handles: _, loaded_mask: _, direct_tbl_h: _, has_output: _, out_cap } = t
     close_output_capture_mutex(move out_cap)
 }
 
@@ -133,6 +137,17 @@ priv fn close_shard_table_mutex(move m: std.sync.Mutex<ShardTableHandle>) {
 priv fn shard_table_handle(s: ShardTableHandle, sid: u8) -> u64 {
     if sid >= WSHARD_COUNT { return 0u64 }
     std.sync.Shared.with(s.inner) { t => t.handles[sid.to_u64()].load(.Acquire) }
+}
+
+/// True iff shard `sid` has a live handle AND exported at least one record
+/// (`cached[sid].recs.len() > 0`), distinguishing real shards from C-stubbed
+/// `minimal` shards whose `<pfx>_create()` returns `1` with `0` exports.
+priv fn shard_table_is_loaded(s: ShardTableHandle, sid: u8) -> bool {
+    if sid >= WSHARD_COUNT { return false }
+    std.sync.Shared.with(s.inner) { t =>
+        let mask = t.loaded_mask.load(.Acquire)
+        (mask & (1u32 << sid.to_u32())) != 0u32 && t.handles[sid.to_u64()].load(.Acquire) != 0u64
+    }
 }
 
 priv fn shard_table_direct_handle(s: ShardTableHandle) -> u64 {
@@ -187,10 +202,13 @@ priv fn create_shard_table_from_bundle(
         return .None
     }
     let sh = b.shard_handles
+    let lmask = b.shard_loaded_mask
     b.shard_handles = [0u64; 19]
+    b.shard_loaded_mask = 0u32
     b.shard_exports.clear()
     let tbl = ShardHandleTable {
         handles: new_atomic_u64_19(sh)
+        loaded_mask: std.sync.Atomic.new(lmask)
         direct_tbl_h: std.sync.Atomic.new(direct_h)
         has_output: std.sync.Atomic.new(0u32)
         out_cap: std.sync.Mutex.new(new_output_capture())
@@ -215,6 +233,7 @@ priv fn destroy_all_shard_table(
     }
     let handles: [u64; 19] = [0u64; 19]
     std.sync.Shared.with(s.inner) { t =>
+        t.loaded_mask.store(0u32, .Release)
         for i in 0u64..19u64 {
             handles[i] = t.handles[i].swap(0u64, .AcqRel)
         }

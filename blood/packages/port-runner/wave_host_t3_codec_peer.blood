@@ -471,36 +471,50 @@ priv fn wave_wdir_slot_for_pkg_slot(pkg_slot: u64) -> Option<u64> {
 priv fn wave_peer_stack_push(
     dh: u64,
     tid: u64,
+    caller_slot: u64,
     slot: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
-    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return (port_wave_abi.WAVE_HOST_UNAVAILABLE, false) }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return (port_wave_abi.WAVE_HOST_UNAVAILABLE, false) }
     defer port_wave_abi.shared_table_release(move sh)
     sh.with { tbl =>
         if wave_wdir_slot_for_pkg_slot(slot) is .Some(ws) {
             if tbl.owner_tid(ws) == tid {
-                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                return (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false)
             }
         }
         match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
             .Claimed { lease, value } => {
                 let busy = false
+                let caller_present = false
                 let stk = value.peer_call_stack.remove(tid) ?? []
                 for s in stk.view_of() {
                     if s == slot {
                         busy = true
                         break
                     }
+                    if caller_slot != 0u64 && s == caller_slot {
+                        caller_present = true
+                    }
                 }
+                let pushed_caller = false
                 if !busy {
+                    if caller_slot != 0u64 && !caller_present {
+                        stk.push(caller_slot)
+                        pushed_caller = true
+                    }
                     stk.push(slot)
                 }
                 value.peer_call_stack.insert(tid, move stk)
                 tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
-                if busy { port_wave_abi.WAVE_HOST_BUSY_REENTRANT } else { port_wave_abi.WAVE_HOST_OK }
+                if busy {
+                    (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false)
+                } else {
+                    (port_wave_abi.WAVE_HOST_OK, pushed_caller)
+                }
             }
-            .Reentrant | .Contended => port_wave_abi.WAVE_HOST_BUSY_REENTRANT
-            .Invalid => port_wave_abi.WAVE_HOST_UNAVAILABLE
+            .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false)
+            .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false)
         }
     }
 }
@@ -508,6 +522,8 @@ priv fn wave_peer_stack_push(
 priv fn wave_peer_stack_pop(
     dh: u64,
     tid: u64,
+    caller_slot: u64,
+    pushed_caller: bool,
     slot: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     if dh == 0u64 { return }
@@ -517,6 +533,9 @@ priv fn wave_peer_stack_pop(
         if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
             if value.peer_call_stack.remove(tid) is .Some(stk) {
                 if !stk.is_empty() && stk[stk.len() - 1u64] == slot {
+                    let _ = (try stk.pop()).is_ok()
+                }
+                if pushed_caller && caller_slot != 0u64 && !stk.is_empty() && stk[stk.len() - 1u64] == caller_slot {
                     let _ = (try stk.pop()).is_ok()
                 }
                 if !stk.is_empty() {
@@ -569,7 +588,7 @@ priv fn wave_op_shard_peer_entry(
             let (sid_u, loaded): (u64, u64) = if pkg_slot != 0u64 {
                 match wave_shard_for_slot(pkg_slot) {
                     .Some(sid) => {
-                        let ok = if shard_table_handle(ctx.shards, sid) != 0u64 { 1u64 } else { 0u64 }
+                        let ok = if shard_table_is_loaded(ctx.shards, sid) { 1u64 } else { 0u64 }
                         (sid.to_u64(), ok)
                     }
                     .None => (0xFFu64, 1u64)
@@ -588,8 +607,7 @@ priv fn wave_op_shard_peer_entry(
                 return port_wave_abi.WAVE_HOST_INVALID_ARG
             }
             let sid = req.a0.to_u8()
-            let sh_h = shard_table_handle(ctx.shards, sid)
-            rep.r0 = if sh_h != 0u64 { 1u64 } else { 0u64 }
+            rep.r0 = if shard_table_is_loaded(ctx.shards, sid) { 1u64 } else { 0u64 }
             rep.r1 = sid.to_u64()
             if req.out_ptr != 0u64 || req.out_cap > 0u32 {
                 return wave_write_host_str(req, mut rep, w45_shard_name(sid))
@@ -732,11 +750,11 @@ priv fn wave_op_shard_peer_entry(
                 }
                 let raw_tid = port_guest_mem.GuestMemSys.thr_self_id()
                 let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
-                let prc = wave_peer_stack_push(dh, self_tid, target_slot)
+                let (prc, pushed_caller) = wave_peer_stack_push(dh, self_tid, caller_slot, target_slot)
                 if prc != port_wave_abi.WAVE_HOST_OK {
                     return prc
                 }
-                defer wave_peer_stack_pop(dh, self_tid, target_slot)
+                defer wave_peer_stack_pop(dh, self_tid, caller_slot, pushed_caller, target_slot)
                 let fwd_req = req
                 fwd_req.in_ptr = 0u64
                 fwd_req.in_len = 0u32

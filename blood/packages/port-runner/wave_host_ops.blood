@@ -817,7 +817,16 @@ priv fn dispatch_wave_host_op(
         | port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT
         | port_wave_abi.WAVE_OP_RAISE_EXCEPTION => run_with_wave_base_layers(ctx, req, mut rep)
         port_wave_abi.WAVE_OP_GET_PID_TID => {
-            let pid = with_meta(h) { mut m => m.guest_pid }
+            let teb_va = win32_rt_base.tls_get_teb()
+            let teb_pid: u32 = if teb_va != 0u64 {
+                match (try port_guest_mem.probe_ld64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)) {
+                    .Ok(v) => u32_lo(v)
+                    .Err(_) => 0u32
+                }
+            } else {
+                0u32
+            }
+            let pid = if teb_pid != 0u32 { teb_pid } else { with_meta(h) { mut m => m.guest_pid } }
             let tid = win32_kernel32.get_current_thread_id()
             let os_tid = port_guest_mem.thr_self_id()
             let f = thread_local_frame(ctx.tl)

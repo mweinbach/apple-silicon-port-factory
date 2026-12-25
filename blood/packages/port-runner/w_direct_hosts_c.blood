@@ -256,10 +256,72 @@ priv layer RunnerCryptoSec1Host(
     }
 
     fn expand_env_strings(raw: str) -> Option<str> { wdh_expand_env(h, raw) }
-    fn resolve_and_pin_guest_dll(_expanded: str) -> win32_t3_crypto_sec_1.HostPinnedDll {
-        win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+    fn resolve_and_pin_guest_dll(expanded: str) -> win32_t3_crypto_sec_1.HostPinnedDll {
+        if expanded.is_empty() || (!expanded.contains("\\") && !expanded.contains("/")) {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        if expanded.starts_with("\\\\") && !expanded.starts_with("\\\\?\\") {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        let res_hp = try nt.vfs.resolve_case_insensitive(expanded)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let .Ok(host_path) = move res_hp else {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        let .Ok(lst) = try std.sys.Fs.lstat(host_path) else {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        if lst.kind != .File {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        let .Ok(fd) = try std.sys.Fs.open(host_path, .Read) else {
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+        }
+        let st = match (try std.sys.Fs.stat_fd(fd)) {
+            .Ok(s) => s
+            .Err(_) => {
+                let _ = (try std.sys.Fs.close(move fd)).is_ok()
+                return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+            }
+        }
+        let max_pe = 16u64 * 1024u64 * 1024u64
+        if st.kind != .File || st.dev != lst.dev || st.inode != lst.inode || st.len > max_pe {
+            let _ = (try std.sys.Fs.close(move fd)).is_ok()
+            return win32_t3_crypto_sec_1.HostPinnedDll.fail(if st.len > max_pe { 193u32 } else { WDH_ERR_MOD_NOT_FOUND })
+        }
+        let raw_bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, max_pe)) {
+            .Ok(b) => std.bytes.Bytes.into_vec(move b)
+            .Err(_) => {
+                let _ = (try std.sys.Fs.close(move fd)).is_ok()
+                return win32_t3_crypto_sec_1.HostPinnedDll.fail(WDH_ERR_MOD_NOT_FOUND)
+            }
+        }
+        let raw_fd = std.os.into_raw(move fd)
+        let pin_id = with_meta(h) { mut m =>
+            let id = m.next_pin_id
+            m.next_pin_id = id + 1u64
+            m.pinned_dll_fds.insert(id, raw_fd)
+            id
+        }
+        win32_t3_crypto_sec_1.HostPinnedDll {
+            ok: true
+            err: 0u32
+            pin_id
+            disk_path: expanded.clone()
+            dev: st.dev
+            ino: st.inode
+            bytes: move raw_bytes
+        }
     }
-    fn unpin_guest_dll(_pin_id: u64) {}
+    fn unpin_guest_dll(pin_id: u64) {
+        if pin_id == 0u64 { return }
+        if with_meta(h, { mut m => m.pinned_dll_fds.remove(pin_id) }) is .Some(raw_fd) {
+            let _ = (try port_guest_mem.fd_close(raw_fd)).is_ok()
+        }
+    }
 
     fn get_module_handle_w(name: str) -> u64 {
         if name.is_empty() {
@@ -325,7 +387,31 @@ priv layer RunnerCryptoSec1Host(
             false
         }
     }
-    fn module_matches_identity(_hmod: u64, _dev: u64, _ino: u64) -> bool { false }
+    fn module_matches_identity(hmod: u64, dev: u64, ino: u64) -> bool {
+        if hmod == 0u64 { return false }
+        let host_opt: Option<str> = with_meta(h, { m => m.loaded_dll_host_paths.get_cloned(hmod) })
+        if move host_opt is .Some(hp) {
+            let .Ok(st) = try std.sys.Fs.stat(hp) else { return false }
+            return st.dev == dev && st.inode == ino
+        }
+        let full_opt: Option<str> = with_mapper(h) { mut slot =>
+            if slot is .Some(m) {
+                if m.module_by_base(hmod) is .Some(lm) && !lm.is_builtin && lm.ref_count > 0u32 {
+                    return .Some(lm.full_path.clone())
+                }
+            }
+            .None
+        }
+        let .Some(full_path) = move full_opt else { return false }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return false
+        }
+        let res_hp = try nt.vfs.resolve_case_insensitive(full_path)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let .Ok(host_path) = move res_hp else { return false }
+        let .Ok(st) = try std.sys.Fs.stat(host_path) else { return false }
+        st.dev == dev && st.inode == ino
+    }
     fn is_same_image_callback(hmod: u64, proc_va: u64) -> bool {
         hmod != 0u64 && win32_kernel32.ModuleInfoHooks.module_from_address(proc_va) == .Some(hmod)
     }

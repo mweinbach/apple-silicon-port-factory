@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 3 `port-runner/` fixes: AOT unbounded block cap,
+/// `ExtBandSkipFlags` minimal-profile fallback preservation, `shard_table_is_loaded`,
+/// `wave_peer_stack_push` 2-hop cycle detection, `RunnerComShellHooks` queueing,
+/// `RunnerThreadLocal.com_apt_syncing`, shard class-factory mapping, and CRT
+/// spawn-hook helpers.
+namespace port_runner
+
+test "w23_aot_cap_and_skip_flags_preserve_minimal_exports" {
+    assert AOT_UNBOUNDED_MAX_BLOCKS == 16_000_000u64
+
+    let none = ext_band_skip_flags_from_mask(0u32)
+    assert !none.skip_wer && !none.skip_winspool && !none.skip_mpr
+        && !none.skip_msxml6 && !none.skip_avifil32 && !none.skip_comctl32
+
+    let leg = ext_band_skip_flags_legacy()
+    assert leg.skip_wer && leg.skip_winspool && leg.skip_mpr
+        && leg.skip_msxml6 && leg.skip_avifil32 && !leg.skip_comctl32
+
+    let mask_all = (1u32 << WSHARD_SID_DIAG.to_u32())
+        | (1u32 << WSHARD_SID_GDI_D2D.to_u32())
+        | (1u32 << WSHARD_SID_NETRAS.to_u32())
+        | (1u32 << WSHARD_SID_WINSTOR.to_u32())
+        | (1u32 << WSHARD_SID_CODECS.to_u32())
+        | (1u32 << WSHARD_SID_USER32.to_u32())
+    let all = ext_band_skip_flags_from_mask(mask_all)
+    assert all.skip_wer && all.skip_winspool && all.skip_mpr
+        && all.skip_msxml6 && all.skip_avifil32 && all.skip_comctl32
+
+    let reg_min = win32_abi_core.DllRegistry.new()
+    register_ext_builtin_bands_with_skip(mut reg_min, 0u64, 0u64, none)?
+    let reg_full = win32_abi_core.DllRegistry.new()
+    register_ext_builtin_bands_with_skip(mut reg_full, 0u64, 0u64, leg)?
+    assert reg_min.builtin_count() == reg_full.builtin_count() + 40u64
+
+    let empty_md: [win32_msvcp.MsvcpDataExport; 0] = []
+    let lists_min: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    append_ext_mapper_exports_with_skip(mut lists_min, 0u64, empty_md, 0u64, false, none)
+    let lists_full: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    append_ext_mapper_exports_with_skip(mut lists_full, 0u64, empty_md, 0u64, false, leg)
+    let min_n: u64 = 0u64
+    for k in lists_min.keys_view() {
+        if lists_min.get_view(k) is .Some(v) { min_n += v.len() }
+    }
+    let full_n: u64 = 0u64
+    for k in lists_full.keys_view() {
+        if lists_full.get_view(k) is .Some(v) { full_n += v.len() }
+    }
+    assert min_n == full_n + 40u64
+}
+
+test "w23_shard_table_is_loaded_and_peer_stack_cycle" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_bcrypt.BcryptAppleFfi,
+        port_zlib.Zlib,
+    } {
+        let b = empty_w2_init_bundle()
+        b.shard_handles[2] = 1u64
+        b.shard_handles[4] = 1u64
+        b.shard_loaded_mask = 1u32 << 4u32
+        let .Some(st) = create_shard_table_from_bundle(mut b) else {
+            assert false
+            return
+        }
+        defer {
+            let dh = std.sync.Shared.with(st.inner) { t => t.direct_tbl_h.swap(0u64, .AcqRel) }
+            if dh != 0u64 { destroy_w_direct_pkg_table(dh) }
+            close_shard_table(move st)
+        }
+        // Handle 1 (C-stubbed minimal shard) with mask bit 0 must report unloaded.
+        assert !shard_table_is_loaded(st, 2u8)
+        assert shard_table_is_loaded(st, 4u8)
+        assert !shard_table_is_loaded(st, 0u8)
+        assert !shard_table_is_loaded(st, 19u8)
+
+        let dh = shard_table_direct_handle(st)
+        let tid = 0x5555u64
+        // A (0x10) -> B (0x20) pushes caller A alongside B.
+        let (rc1, pc1) = wave_peer_stack_push(dh, tid, 0x10u64, 0x20u64)
+        assert rc1 == port_wave_abi.WAVE_HOST_OK && pc1
+        // 2-hop cycle B (0x20) -> A (0x10) must fail with BUSY_REENTRANT.
+        let (rc_cyc, pc_cyc) = wave_peer_stack_push(dh, tid, 0x20u64, 0x10u64)
+        assert rc_cyc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT && !pc_cyc
+        // Non-cyclic B (0x20) -> C (0x30) succeeds without re-pushing B.
+        let (rc2, pc2) = wave_peer_stack_push(dh, tid, 0x20u64, 0x30u64)
+        assert rc2 == port_wave_abi.WAVE_HOST_OK && !pc2
+        // C -> A still blocked; C -> B still blocked.
+        assert wave_peer_stack_push(dh, tid, 0x30u64, 0x10u64).0 == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        assert wave_peer_stack_push(dh, tid, 0x30u64, 0x20u64).0 == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        // Pop C, then pop B and A; stack must be clean for reuse.
+        wave_peer_stack_pop(dh, tid, 0x20u64, pc2, 0x30u64)
+        wave_peer_stack_pop(dh, tid, 0x10u64, pc1, 0x20u64)
+        let (rc3, pc3) = wave_peer_stack_push(dh, tid, 0x20u64, 0x10u64)
+        assert rc3 == port_wave_abi.WAVE_HOST_OK && pc3
+        wave_peer_stack_pop(dh, tid, 0x20u64, pc3, 0x10u64)
+    }
+}
+
+test "w23_com_shell_hooks_queue_and_tls_sync_flag" {
+    let init_ops: Vec<ComShellDeferredOp> = []
+    let q = std.sync.Shared.new_mutex(move init_ops)
+    provide { RunnerComShellHooks(std.sync.Shared.share(q)) } {
+        win32_com_shell.ComShellHooks.on_apartment_changed(7u64, true, true)
+        assert !win32_com_shell.ComShellHooks.release_unknown(0u64)
+        assert win32_com_shell.ComShellHooks.release_unknown(0x1000u64)
+        assert !win32_com_shell.ComShellHooks.delete_gdi_object(0u64)
+        assert win32_com_shell.ComShellHooks.delete_gdi_object(0x2000u64)
+        assert win32_com_shell.ComShellHooks.delete_metafile(0x3000u64)
+        assert win32_com_shell.ComShellHooks.delete_enh_metafile(0x4000u64)
+        win32_com_shell.ComShellHooks.on_apartment_changed(7u64, false, false)
+    }
+    let ops = std.sync.Shared.with_mutex(q) { mut v => std.mem.replace(mut v, []) }
+    std.sync.Shared.release_mutex(move q)
+    assert ops.len() == 6u64
+    assert ops[0] == .ApartmentChanged { tid: 7u64, initialized: true, is_mta: true }
+    assert ops[1] == .ReleaseUnknown(0x1000u64)
+    assert ops[2] == .DeleteGdiObject(0x2000u64)
+    assert ops[3] == .DeleteMetafile(0x3000u64)
+    assert ops[4] == .DeleteEnhMetafile(0x4000u64)
+    assert ops[5] == .ApartmentChanged { tid: 7u64, initialized: false, is_mta: false }
+
+    assert shard_class_factory_export(COM_CLSID_STD_GIT) == .Some(("ole32.dll", "Ole32DllGetClassObject"))
+    assert shard_class_factory_export(COM_CLSID_SHELL_LINK) == .Some(("shell32.dll", "DllGetClassObject"))
+    assert shard_class_factory_export(COM_CLSID_SHELL_ITEM) == .Some(("shell32.dll", "DllGetClassObject"))
+    let zero_guid = port_bytes.Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+    assert shard_class_factory_export(zero_guid) == .None
+
+    let tl = new_thread_local_state(0u64, 0x1000u64, 0x2000u64, false, 0u64)
+    provide { RunnerThreadLocalLive(move tl) } {
+        assert !RunnerThreadLocal.is_com_apt_syncing()
+        RunnerThreadLocal.set_com_apt_syncing(true)
+        assert RunnerThreadLocal.is_com_apt_syncing()
+        RunnerThreadLocal.set_com_apt_syncing(false)
+        assert !RunnerThreadLocal.is_com_apt_syncing()
+    }
+
+    provide { port_wave_abi.WaveHostSys } {
+        assert !port_wave_abi.proc_spawn_has_cb()
+        assert w1_spawn_via_hook("cmd.exe", "cmd.exe /c echo hi", .None).is_err()
+        let lines: [str; 3] = ["FOO=bar=baz", "=skip", "EMPTY="]
+        let pairs = w1_split_env_pairs(lines)
+        assert pairs.len() == 2u64
+        assert pairs[0].0 == "FOO" && pairs[0].1 == "bar=baz"
+        assert pairs[1].0 == "EMPTY" && pairs[1].1 == ""
+        let argv: [str; 3] = ["a", "b", "c"]
+        assert w1_join_argv(argv) == "a b c"
+    }
+}

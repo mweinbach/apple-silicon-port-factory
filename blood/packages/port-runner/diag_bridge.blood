@@ -773,12 +773,12 @@ priv fn finalize_and_write_diag_reports_mode(
     let now = std.sys.Clock.now()
     let boot = std.sync.Shared.with(h.inner) { ri => ri.atomics.boot_ns }
     let elapsed_ms = if now >= boot { (now - boot) / 1_000_000u64 } else { 0u64 }
-    let (sm, tb) = if nonblocking {
+    let (sm, sb, sbytes, tb) = if nonblocking {
         std.sync.Shared.with(h.inner) { ri =>
-            ri.aot_rt.try_with { mut rt => (rt.static_mods, rt.total_blocks) } ?? (0u64, 0u64)
+            ri.aot_rt.try_with { mut rt => (rt.static_mods, rt.static_blocks, rt.static_bytes, rt.total_blocks) } ?? (0u64, 0u64, 0u64, 0u64)
         }
     } else {
-        with_aot_rt(h) { mut rt => (rt.static_mods, rt.total_blocks) }
+        with_aot_rt(h) { mut rt => (rt.static_mods, rt.static_blocks, rt.static_bytes, rt.total_blocks) }
     }
     let (pso_ok, pso_err) = std.sync.Shared.with(h.inner) { ri =>
         (ri.atomics.gpu_pso_ok.load(.Acquire), ri.atomics.gpu_pso_err.load(.Acquire))
@@ -813,6 +813,8 @@ priv fn finalize_and_write_diag_reports_mode(
         rep.aot_blocks_loaded = tb
         rep.aot_active = tb > 0u64
         rep.static_aot_modules = sm
+        rep.static_aot_blocks = sb
+        rep.static_aot_bytes = sbytes
         rep.pso_compiled = pso_ok + extra_pso_compiled
         rep.pso_failures = pso_err
         rep.pso_cache_hits = pso_mem_hits

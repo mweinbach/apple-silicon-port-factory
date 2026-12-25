@@ -26,9 +26,18 @@ priv layer RunnerBcryptSspiExtHost(
 
     fn context_buffer_alloc(size: u64, zero: bool) -> Option<u64> {
         let p = wdh_heap_alloc(h, size, zero)
-        if p == 0u64 { .None } else { .Some(p) }
+        if p == 0u64 {
+            .None
+        } else {
+            with_meta(h) { mut m => let _ = m.sspi_ctx_bufs.insert(p) }
+            .Some(p)
+        }
     }
-    fn context_buffer_free(ptr: u64) -> bool { wdh_heap_free(h, ptr) }
+    fn context_buffer_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        with_meta(h) { mut m => let _ = m.sspi_ctx_bufs.remove(ptr) }
+        wdh_heap_free(h, ptr)
+    }
 
     fn local_alloc(size: u64, zero: bool) -> Option<u64> {
         let p = wdh_local_alloc(h, if zero { 0x40u32 } else { 0u32 }, size)
@@ -58,7 +67,17 @@ priv layer RunnerBcryptSspiExtHost(
     fn guest_tls_alloc() -> Option<u32> {
         let empty: [u64; 0] = []
         let idx = u32_lo(wdh_call_u64(h, "kernel32.dll", "TlsAlloc", empty) ?? 0xFFFF_FFFFu64)
-        if idx == 0xFFFF_FFFFu32 { .None } else { .Some(idx) }
+        if idx == 0xFFFF_FFFFu32 { return .None }
+        if idx >= 64u32 {
+            let fa: [u64; 1] = [idx.to_u64()]
+            let _ = wdh_call_u64(h, "kernel32.dll", "TlsFree", fa)
+            return .None
+        }
+        let bit = 1u64 << idx.to_u64()
+        std.sync.Shared.with(h.inner) { ri =>
+            let _ = ri.pinned_tls_mask_lo.fetch_or(bit, .AcqRel)
+        }
+        .Some(idx)
     }
     fn guest_tls_get(slot: u32) -> Option<u64> {
         let a: [u64; 1] = [slot.to_u64()]

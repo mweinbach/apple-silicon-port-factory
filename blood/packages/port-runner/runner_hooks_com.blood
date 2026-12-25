@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Deferred `ComShellHooks` adapter and unlocked shard `DllGetClassObject`
+/// fallback for `win32-com-shell` dispatch (`SLOT_COM` is always released before
+/// draining deferred COM/GDI/apartment side effects or calling into shards).
+namespace port_runner
+
+@derive(Copy, Eq, Show)
+priv enum ComShellDeferredOp {
+    ApartmentChanged { tid: u64, initialized: bool, is_mta: bool }
+    ReleaseUnknown(u64)
+    DeleteGdiObject(u64)
+    DeleteMetafile(u64)
+    DeleteEnhMetafile(u64)
+}
+
+priv fn release_com_shell_queue(
+    move q: std.sync.Shared<std.sync.Mutex<Vec<ComShellDeferredOp>>>,
+) {
+    std.sync.Shared.release_mutex(move q)
+}
+
+/// Queue `ComShellHooks` callbacks while `SLOT_COM` is held so `drain_com_shell_deferred`
+/// can execute them immediately after releasing `SLOT_COM` without re-entrancy.
+priv layer RunnerComShellHooks(
+    move q: std.sync.Shared<std.sync.Mutex<Vec<ComShellDeferredOp>>>,
+): win32_com_shell.ComShellHooks {
+    defer release_com_shell_queue(move q)
+
+    fn on_apartment_changed(tid: u64, initialized: bool, is_mta: bool) {
+        std.sync.Shared.with_mutex(q) { mut ops =>
+            ops.push(.ApartmentChanged { tid, initialized, is_mta })
+        }
+    }
+
+    fn release_unknown(unk_va: u64) -> bool {
+        if unk_va == 0u64 { return false }
+        std.sync.Shared.with_mutex(q) { mut ops => ops.push(.ReleaseUnknown(unk_va)) }
+        true
+    }
+
+    fn delete_gdi_object(hgdi: u64) -> bool {
+        if hgdi == 0u64 { return false }
+        std.sync.Shared.with_mutex(q) { mut ops => ops.push(.DeleteGdiObject(hgdi)) }
+        true
+    }
+
+    fn delete_metafile(hmf: u64) -> bool {
+        if hmf == 0u64 { return false }
+        std.sync.Shared.with_mutex(q) { mut ops => ops.push(.DeleteMetafile(hmf)) }
+        true
+    }
+
+    fn delete_enh_metafile(hemf: u64) -> bool {
+        if hemf == 0u64 { return false }
+        std.sync.Shared.with_mutex(q) { mut ops => ops.push(.DeleteEnhMetafile(hemf)) }
+        true
+    }
+}
+
+priv fn wave_in_combase_shard() -> bool needs { port_wave_abi.WaveHostSys } {
+    let slot = WSHARD_COMBASE.to_u32()
+    let was_zero = port_wave_abi.depth_enter(slot)
+    let _ = port_wave_abi.depth_leave(slot)
+    !was_zero
+}
+
+priv fn sync_combase_apartment(
+    h: RunnerHandle,
+    initialized: bool,
+    is_mta: bool,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if RunnerThreadLocal.is_com_apt_syncing() || wave_in_combase_shard() {
+        return
+    }
+    let exp_name = if initialized { "RoInitialize" } else { "RoUninitialize" }
+    let has_export = wave_resolve_export_va(h, "combase.dll", exp_name).is_some()
+    if !has_export {
+        return
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    RunnerThreadLocal.set_com_apt_syncing(true)
+    defer {
+        RunnerThreadLocal.set_com_apt_syncing(false)
+        win32_rt_base.tls_set_last_error(saved_le)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if initialized {
+        let a: [u64; 1] = [if is_mta { 1u64 } else { 0u64 }]
+        let _ = wave_call_export(h, "combase.dll", "RoInitialize", a, mut rep)
+    } else {
+        let empty: [u64; 0] = []
+        let _ = wave_call_export(h, "combase.dll", "RoUninitialize", empty, mut rep)
+    }
+}
+
+/// Drain all `ComShellHooks` callbacks queued during `dispatch_com_shell_by_id_with_hooks`.
+/// Caller MUST have already released `SLOT_COM`.
+priv fn drain_com_shell_deferred(
+    h: RunnerHandle,
+    ops: Vec<ComShellDeferredOp>,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if ops.is_empty() { return }
+    for op in ops {
+        match op {
+            .ApartmentChanged { tid: _, initialized, is_mta } => {
+                sync_combase_apartment(h, initialized, is_mta)
+            }
+            .ReleaseUnknown(unk_va) => {
+                let _ = call_guest_com_method(h, unk_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+            }
+            .DeleteGdiObject(hgdi) => {
+                let a: [u64; 1] = [hgdi]
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let _ = wave_call_export(h, "gdi32.dll", "DeleteObject", a, mut rep)
+            }
+            .DeleteMetafile(hmf) => {
+                let a: [u64; 1] = [hmf]
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let _ = wave_call_export(h, "gdi32.dll", "DeleteMetaFile", a, mut rep)
+            }
+            .DeleteEnhMetafile(hemf) => {
+                let a: [u64; 1] = [hemf]
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let _ = wave_call_export(h, "gdi32.dll", "DeleteEnhMetaFile", a, mut rep)
+            }
+        }
+    }
+}
+
+priv const COM_STD_OLE_D4: [u8; 8] = [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+priv const COM_CLSID_STD_GIT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0323u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_MANUAL_RESET_EVENT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_032Cu32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_INPROC_FTM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_033Au32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_SHELL_LINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_1401u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_SHELL_ITEM: port_bytes.Guid = port_bytes.Guid { data1: 0x9AC9_FBE1u32, data2: 0xE0A2u16, data3: 0x4AD6u16, data4: [0xB4u8, 0xEEu8, 0xE2u8, 0x12u8, 0x01u8, 0x3Eu8, 0xA9u8, 0x17u8] }
+priv const COM_CLSID_COMPUTER: port_bytes.Guid = port_bytes.Guid { data1: 0x20D0_4FE0u32, data2: 0x3AEAu16, data3: 0x1069u16, data4: [0xA2u8, 0xD8u8, 0x08u8, 0x00u8, 0x2Bu8, 0x30u8, 0x30u8, 0x9Du8] }
+priv const COM_CLSID_FS_FOLDER: port_bytes.Guid = port_bytes.Guid { data1: 0xF336_4BA0u32, data2: 0x65B9u16, data3: 0x11CEu16, data4: [0xA9u8, 0xBAu8, 0x00u8, 0xAAu8, 0x00u8, 0x4Au8, 0xE8u8, 0x37u8] }
+priv const COM_CLSID_ASSOCIATIONS: port_bytes.Guid = port_bytes.Guid { data1: 0xA070_34FDu32, data2: 0x6CAAu16, data3: 0x4954u16, data4: [0xACu8, 0x3Fu8, 0x97u8, 0xA2u8, 0x72u8, 0x16u8, 0xF9u8, 0x8Au8] }
+priv const COM_CLSID_ASSOC_REG: port_bytes.Guid = port_bytes.Guid { data1: 0x5912_09C7u32, data2: 0x767Bu16, data3: 0x42B2u16, data4: [0x9Fu8, 0xBAu8, 0x44u8, 0xEEu8, 0x46u8, 0x15u8, 0xF2u8, 0xC7u8] }
+
+priv const COM_CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEF // 0x80040111
+
+priv fn shard_class_factory_export(clsid: port_bytes.Guid) -> Option<(str, str)> {
+    if clsid == COM_CLSID_STD_GIT
+        || clsid == COM_CLSID_MANUAL_RESET_EVENT
+        || clsid == COM_CLSID_INPROC_FTM
+    {
+        return .Some(("ole32.dll", "Ole32DllGetClassObject"))
+    }
+    if clsid == COM_CLSID_SHELL_LINK
+        || clsid == COM_CLSID_SHELL_ITEM
+        || clsid == COM_CLSID_COMPUTER
+        || clsid == COM_CLSID_FS_FOLDER
+        || clsid == COM_CLSID_ASSOCIATIONS
+        || clsid == COM_CLSID_ASSOC_REG
+    {
+        return .Some(("shell32.dll", "DllGetClassObject"))
+    }
+    .None
+}
+
+/// Resolve a known in-process CLSID via its loaded domain shard's `DllGetClassObject`.
+/// Caller MUST have already verified `CO_E_NOTINITIALIZED` and released `SLOT_COM`.
+priv fn try_shard_dll_get_class_object(
+    h: RunnerHandle,
+    clsid_va: u64,
+    clsid: port_bytes.Guid,
+    clsctx: u32,
+    iid_va: u64,
+    ppv: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if (clsctx & win32_com_shell.CLSCTX_INPROC_SERVER) == 0u32 {
+        return .None
+    }
+    let .Some((dll, sym)) = shard_class_factory_export(clsid) else { return .None }
+    let a: [u64; 3] = [clsid_va, iid_va, ppv]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, dll, sym, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .None
+    }
+    let hr = u32_lo(rep.r0).cast_signed()
+    if hr == COM_CLASS_E_CLASSNOTAVAILABLE {
+        return .None
+    }
+    .Some(rep.r0 & 0xFFFF_FFFFu64)
+}
+
+/// Instantiate a known in-process CLSID via its loaded domain shard's `DllGetClassObject`
+/// + `IClassFactory::CreateInstance`. Caller MUST have already validated args,
+/// verified `CO_E_NOTINITIALIZED`, and released `SLOT_COM`.
+priv fn try_shard_co_create_instance(
+    h: RunnerHandle,
+    clsid_va: u64,
+    outer_va: u64,
+    clsctx: u32,
+    iid_va: u64,
+    ppv: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if (clsctx & win32_com_shell.CLSCTX_INPROC_SERVER) == 0u32 || ppv == 0u64 {
+        return .None
+    }
+    let .Some(clsid) = read_guest_guid_va(clsid_va) else { return .None }
+    let .Some((dll, sym)) = shard_class_factory_export(clsid) else { return .None }
+    let .Some(page) = acquire_burst_page(h) else {
+        return .Some(win32_abi_core.E_OUTOFMEMORY.cast_unsigned().to_u64())
+    }
+    defer release_burst_page(h, page)
+    let iid_bytes = win32_com_shell.IID_ICLASS_FACTORY.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(page.0, iid_bytes, 16u64)
+    port_guest_mem.GuestMemSys.wr_u64(page.0 + 16u64, 0u64)
+    let a: [u64; 3] = [clsid_va, page.0, page.0 + 16u64]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, dll, sym, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .None
+    }
+    let hr_cf = u32_lo(rep.r0).cast_signed()
+    if hr_cf < 0i32 {
+        if hr_cf == COM_CLASS_E_CLASSNOTAVAILABLE { return .None }
+        return .Some(rep.r0 & 0xFFFF_FFFFu64)
+    }
+    let cf_va = port_guest_mem.GuestMemSys.rd_u64(page.0 + 16u64)
+    if cf_va == 0u64 {
+        return .Some(win32_abi_core.E_NOINTERFACE.cast_unsigned().to_u64())
+    }
+    let ci_res = call_guest_com_method(h, cf_va, 3u64, outer_va, iid_va, ppv)
+    let _ = call_guest_com_method(h, cf_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+    match ci_res {
+        .Ok(hr_ci) => .Some(hr_ci & 0xFFFF_FFFFu64)
+        .Err(_) => .Some(win32_abi_core.E_FAIL.cast_unsigned().to_u64())
+    }
+}

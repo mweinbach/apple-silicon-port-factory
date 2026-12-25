@@ -662,6 +662,10 @@ test "WaveHost v2 Tier-0 MVP ops, nested clone, tls3 sync, and unsupported -6" {
         assert rc_ci == port_wave_abi.WAVE_HOST_OK && rep_ci.r0 == 1u64
         let (rc_pt, rep_pt) = wave_test_call_op(port_wave_abi.WAVE_OP_GET_PID_TID, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert rc_pt == port_wave_abi.WAVE_HOST_OK && rep_pt.r3 == 1u64
+        assert (try port_guest_mem.wr_u64(teb_page + win32_abi_core.TEB_CLIENT_ID_PROCESS, 4096u64)).is_ok()
+        let (rc_pt2, rep_pt2) = wave_test_call_op(port_wave_abi.WAVE_OP_GET_PID_TID, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert rc_pt2 == port_wave_abi.WAVE_HOST_OK && rep_pt2.r0 == 4096u64
+        assert (try port_guest_mem.wr_u64(teb_page + win32_abi_core.TEB_CLIENT_ID_PROCESS, 0u64)).is_ok()
 
         let key_bytes: [u8; 12] = [100u8, 101u8, 109u8, 111u8, 46u8, 100u8, 108u8, 108u8, 0u8, 70u8, 111u8, 111u8]
         let rreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT)
@@ -845,8 +849,9 @@ test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv imp
         assert impl_dangling == 0u64
         assert ord_total == 4_402u64
         assert ord_missing == 0u64
-        // 4 documented distinct-VA ordinals (comctl32#414 v5 sentinel, win32u#2521, xinput1_{3,4}#100).
-        assert ord_distinct_va == 4u64
+        // 2 documented distinct-VA ordinals (comctl32#414 v5 sentinel, win32u#2521;
+        // `e29d5a181` unified `xinput1_{3,4}#100` with `XInputGetStateEx`).
+        assert ord_distinct_va == 2u64
 
         // Verify zero duplicate ordinals and zero `#`-prefixed names across all synthesized PE EATs.
         let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), sdk_pg.va(), true)

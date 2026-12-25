@@ -9,7 +9,7 @@ namespace port_runner
 
 /// Total `.aot` file ceiling (2048 MiB, code + metadata tables).
 priv const AOT_STORE_MAX_BYTES: u64 = x86_aot_cache.DEFAULT_MAX_AOT_BYTES
-priv const AOT_UNBOUNDED_MAX_BLOCKS: u64 = 4_000_000u64
+priv const AOT_UNBOUNDED_MAX_BLOCKS: u64 = 16_000_000u64
 /// Code-only host ceiling (1024 MiB), kept separate from `AOT_STORE_MAX_BYTES`.
 priv const AOT_DEFAULT_MAX_HOST_BYTES: u64 = x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES
 
@@ -116,7 +116,7 @@ priv fn should_skip_aot_prewarm_module(
 }
 
 /// Build `x86_aot_cache.PrewarmOptions` tuned for `port-runner`.
-/// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`4_000_000`).
+/// `max_blocks == 0` selects `AOT_UNBOUNDED_MAX_BLOCKS` (`16_000_000`).
 /// Leaves `ro_base`/`ro_end` at `(0, 0)` so keys stay 100% compatible with
 /// `port-factory`'s shared `runner_aot_jit_opts()`.
 priv fn runner_prewarm_opts(
@@ -702,6 +702,8 @@ priv struct AotRuntime {
     bg: Option<x86_aot_cache.AotBgTracker>
     last_bg_tick_secs: u64
     static_mods: u64
+    static_blocks: u64
+    static_bytes: u64
     disk_mods: u64
     total_blocks: u64
     ext_stub_bank_base: u64
@@ -751,6 +753,8 @@ priv fn new_aot_runtime(
         bg: move bg
         last_bg_tick_secs: 0u64
         static_mods: 0u64
+        static_blocks: 0u64
+        static_bytes: 0u64
         disk_mods: 0u64
         total_blocks: 0u64
         ext_stub_bank_base: 0u64
@@ -1473,6 +1477,8 @@ priv fn load_aot_for_runner_modules(
                         rt.static_clones.push(move cl)
                     }
                     rt.static_mods += 1u64
+                    rt.static_blocks += added
+                    rt.static_bytes += parsed.code_len
                     rt.total_blocks += added
                 }
                 let _ = std.sync.Mutex.into_inner(move clone_box)

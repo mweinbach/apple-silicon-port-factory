@@ -515,6 +515,20 @@ priv fn register_builtin_bands_full(
     crt_data: [win32_crt.CrtDataExport],
     sdk_version_va: u64,
 ) -> RegistryInitSummary fails { BandRegisterError } {
+    register_builtin_bands_full_with_skip(
+        mut reg, fmode_va, byte_reverse_table_va, crt_data, sdk_version_va,
+        ext_band_skip_flags_legacy(),
+    )?
+}
+
+priv fn register_builtin_bands_full_with_skip(
+    mut reg: win32_abi_core.DllRegistry,
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    sdk_version_va: u64,
+    skip: ExtBandSkipFlags,
+) -> RegistryInitSummary fails { BandRegisterError } {
     let ntdll_count = win32_ntdll.register_exports_table(mut reg, BAND_NTDLL_BASE, BAND_STRIDE)
     if ntdll_count != win32_ntdll.NTDLL_EXPORT_COUNT.to_u64() {
         fail BandRegisterError { message: "failed to register win32-ntdll exports" }
@@ -572,7 +586,7 @@ priv fn register_builtin_bands_full(
     } catch {
         e => fail BandRegisterError { message: "failed to register win32-com-shell: $e" }
     }
-    register_ext_builtin_bands(mut reg, byte_reverse_table_va, sdk_version_va)?
+    register_ext_builtin_bands_with_skip(mut reg, byte_reverse_table_va, sdk_version_va, skip)?
     RegistryInitSummary {
         ntdll_count
         kernel32_count
@@ -1036,6 +1050,21 @@ priv fn build_builtin_export_lists(
     sdk_version_va: u64,
     include_msvcp_legacy: bool,
 ) -> Map<str, Vec<port_builtin_pe.ImageExport>> {
+    build_builtin_export_lists_with_skip(
+        fmode_va, byte_reverse_table_va, crt_data, msvcp_data, sdk_version_va, include_msvcp_legacy,
+        ext_band_skip_flags_legacy(),
+    )
+}
+
+priv fn build_builtin_export_lists_with_skip(
+    fmode_va: u64,
+    byte_reverse_table_va: u64,
+    crt_data: [win32_crt.CrtDataExport],
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
+    skip: ExtBandSkipFlags,
+) -> Map<str, Vec<port_builtin_pe.ImageExport>> {
     let lists: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
 
     // 1. ntdll.dll (plus `Zw*` aliases mirroring `Nt*` entries)
@@ -1174,7 +1203,7 @@ priv fn build_builtin_export_lists(
     }
 
     // 9..39. Extended Win32 packages
-    append_ext_mapper_exports(mut lists, byte_reverse_table_va, msvcp_data, sdk_version_va, include_msvcp_legacy)
+    append_ext_mapper_exports_with_skip(mut lists, byte_reverse_table_va, msvcp_data, sdk_version_va, include_msvcp_legacy, skip)
     lists
 }
 

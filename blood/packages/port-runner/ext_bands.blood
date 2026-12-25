@@ -515,6 +515,15 @@ priv fn register_ext_builtin_bands(
     byte_reverse_table_va: u64,
     sdk_version_va: u64,
 ) fails { BandRegisterError } {
+    register_ext_builtin_bands_with_skip(mut reg, byte_reverse_table_va, sdk_version_va, ext_band_skip_flags_legacy())?
+}
+
+priv fn register_ext_builtin_bands_with_skip(
+    mut reg: win32_abi_core.DllRegistry,
+    byte_reverse_table_va: u64,
+    sdk_version_va: u64,
+    skip: ExtBandSkipFlags,
+) fails { BandRegisterError } {
     // 9. win32-bcrypt (MUST run after win32-com-shell to overwrite bcrypt/bcryptprimitives)
     let _ = win32_bcrypt.register_exports(mut reg)
     // 10. win32-shell-misc
@@ -584,10 +593,14 @@ priv fn register_ext_builtin_bands(
     let _ = win32_dbghelp_imm.register_exports(mut reg)
     // 19. win32-setupapi (setupapi + cfgmgr32)
     win32_setupapi.register_exports(mut reg)
-    // 20. win32-system-misc (retire wer/winspool/mpr overlaps to domain shards wdiag/wgdid2d/wnetras)
+    // 20. win32-system-misc (retire wer/winspool/mpr overlaps only when owning shards exported records)
     win32_system_misc.register_exports_with_options(
         mut reg,
-        win32_system_misc.RegisterOptions { skip_wer: true, skip_winspool: true, skip_mpr: true },
+        win32_system_misc.RegisterOptions {
+            skip_wer: skip.skip_wer
+            skip_winspool: skip.skip_winspool
+            skip_mpr: skip.skip_mpr
+        },
     )
     // 21. win32-d2d (d2d1 + dwrite + windowscodecs)
     win32_d2d.register_exports(mut reg)
@@ -604,10 +617,14 @@ priv fn register_ext_builtin_bands(
     win32_gpu_vendor.register_extra_vendor_dlls(mut reg)
     // 27. win32-gdiplus (gdiplus + dcomp + dxva2 + ddraw)
     win32_gdiplus.register_exports(mut reg)
-    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32 overlaps owned by wwinstor/wcodecs)
+    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32 overlaps only when owning shards exported records)
     win32_media_extra.register_exports_with_options(
         mut reg,
-        win32_media_extra.RegisterOptions { skip_xapofx: true, skip_msxml6: true, skip_avifil32: true },
+        win32_media_extra.RegisterOptions {
+            skip_xapofx: true
+            skip_msxml6: skip.skip_msxml6
+            skip_avifil32: skip.skip_avifil32
+        },
     )
     reg.register_export(
         win32_media_extra.XAPOFX1_5_DLL,
@@ -682,6 +699,20 @@ priv fn append_ext_mapper_exports(
     msvcp_data: [win32_msvcp.MsvcpDataExport],
     sdk_version_va: u64,
     include_msvcp_legacy: bool,
+) {
+    append_ext_mapper_exports_with_skip(
+        mut lists, byte_reverse_table_va, msvcp_data, sdk_version_va, include_msvcp_legacy,
+        ext_band_skip_flags_legacy(),
+    )
+}
+
+priv fn append_ext_mapper_exports_with_skip(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    byte_reverse_table_va: u64,
+    msvcp_data: [win32_msvcp.MsvcpDataExport],
+    sdk_version_va: u64,
+    include_msvcp_legacy: bool,
+    skip: ExtBandSkipFlags,
 ) {
     let s = BAND_STRIDE
 
@@ -839,8 +870,12 @@ priv fn append_ext_mapper_exports(
     let _ = append_named_slice(mut lists, "setupapi.dll", win32_setupapi.SETUPAPI_EXPORT_NAMES, win32_setupapi.DISPATCH_BASE, 0u64, s)
     let _ = append_named_slice(mut lists, "cfgmgr32.dll", win32_setupapi.CFGMGR32_EXPORT_NAMES, win32_setupapi.DISPATCH_BASE, win32_setupapi.CFGMGR32_FIRST_INDEX, s)
 
-    // 20. win32-system-misc (skip wer/winspool/mpr overlaps retired to domain shards)
-    let sm_opts = win32_system_misc.RegisterOptions { skip_wer: true, skip_winspool: true, skip_mpr: true }
+    // 20. win32-system-misc (skip wer/winspool/mpr overlaps only when owning shards exported records)
+    let sm_opts = win32_system_misc.RegisterOptions {
+        skip_wer: skip.skip_wer
+        skip_winspool: skip.skip_winspool
+        skip_mpr: skip.skip_mpr
+    }
     for i in 0u64..win32_system_misc.EXPORT_COUNT {
         if win32_system_misc.is_export_skipped(i, sm_opts) { continue }
         let .Some(dll) = win32_system_misc.dll_name_for_index(i) else { continue }
@@ -919,8 +954,12 @@ priv fn append_ext_mapper_exports(
     gp_idx = append_named_slice(mut lists, "dxva2.dll", win32_gdiplus.DXVA2_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
     let _ = append_named_slice(mut lists, "ddraw.dll", win32_gdiplus.DDRAW_EXPORT_NAMES, win32_gdiplus.DISPATCH_BASE, gp_idx, s)
 
-    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32 overlaps retired to domain shards)
-    let me_opts = win32_media_extra.RegisterOptions { skip_xapofx: true, skip_msxml6: true, skip_avifil32: true }
+    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32 overlaps only when owning shards exported records)
+    let me_opts = win32_media_extra.RegisterOptions {
+        skip_xapofx: true
+        skip_msxml6: skip.skip_msxml6
+        skip_avifil32: skip.skip_avifil32
+    }
     for i in 0u64..win32_media_extra.EXPORT_COUNT {
         if win32_media_extra.is_export_skipped(i, me_opts) {
             continue

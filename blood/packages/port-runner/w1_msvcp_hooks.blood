@@ -665,7 +665,32 @@ priv layer RunnerMsvcpFsHost(
         }
     }
 
-    fn get_hard_link_count(_path: [u16]) -> win32_msvcp_legacy.FsResult<u64> { .Err(W1_ERR_CALL_NOT_IMPL) }
+    fn get_hard_link_count(path: [u16]) -> win32_msvcp_legacy.FsResult<u64> {
+        let raw = std.bytes.Bytes.with_capacity(path.len() * 2u64)
+        for i in 0u64..path.len() {
+            let u = path[i]
+            if u == 0u16 { return .Err(87u32) }
+            if u == 42u16 || u == 63u16 { return .Err(123u32) }
+            raw.push_u16_le(u)
+        }
+        let .Ok(win_path) = try win32_rt_base.utf16le_to_utf8(raw.view_of()) else { return .Err(87u32) }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+        let res_host = try nt.vfs.resolve_case_insensitive(win_path)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        let host_path = match move res_host {
+            .Ok(hp) => move hp
+            .Err(e) => return .Err(e.win32_code())
+        }
+        let target_path = match (try std.sys.Fs.resolve(host_path)) {
+            .Ok(rp) => move rp
+            .Err(e) => return .Err(w1_fs_io_err(e))
+        }
+        let st = match (try std.sys.Fs.stat(target_path)) {
+            .Ok(s) => s
+            .Err(e) => return .Err(w1_fs_io_err(e))
+        }
+        if st.nlink == 0u64 { .Err(W1_ERR_CALL_NOT_IMPL) } else { .Ok(st.nlink) }
+    }
     fn get_file_identity(path: [u16], backup_semantics: bool) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsFileId> {
         let raw = std.bytes.Bytes.with_capacity(path.len() * 2u64)
         for i in 0u64..path.len() {

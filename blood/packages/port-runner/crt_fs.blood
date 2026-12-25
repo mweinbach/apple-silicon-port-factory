@@ -26,6 +26,9 @@ priv const CRT_SCRATCH_PATH_CAP: u64 = 0x1FFCu64
 priv const CRT_MAX_IO_CHUNK: u64 = 1u64 << 30
 priv const CRT_MAX_FD_DUP2: i32 = 16384i32
 
+priv const CRT_IOB_OFF_BUFSIZ: u64 = 0x24u64
+priv const CRT_IOBUF_IONBF: u32 = 0x0004u32
+
 // Win32 file constants.
 priv const W32_INVALID_HANDLE: u64 = std.u64.MAX
 priv const W32_GENERIC_READ: u32 = 0x8000_0000u32
@@ -78,6 +81,7 @@ priv struct CrtOpenFile {
     writable: bool
     append: bool
     refcount: u32
+    mode: i32 = win32_crt.CRT_O_BINARY
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +103,7 @@ priv struct CrtFileTable {
     free_iobs: Vec<u64>
     iob_slabs: Vec<(u64, u64)>
     scratch_va: u64
+    std_modes: [i32; 3] = [win32_crt.CRT_O_TEXT, win32_crt.CRT_O_TEXT, win32_crt.CRT_O_TEXT]
 }
 
 priv fn new_crt_file_table() -> CrtFileTable {
@@ -253,6 +258,44 @@ priv fn win32_err_to_errno(err: u32) -> i32 {
 
 priv fn last_win32_errno() -> i32 needs { port_guest_mem.GuestMemSys } {
     win32_err_to_errno(win32_rt_base.tls_get_last_error())
+}
+
+priv fn set_runner_errno_dos(h: RunnerHandle, code: i32, dos: u32) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
+        let _ = win32_crt.crt_set_errno(mut crt, code)
+        let _ = win32_crt.crt_set_doserrno(mut crt, dos)
+        put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
+    }
+}
+
+priv fn crt_fd_setmode(h: RunnerHandle, fd: i32, mode: i32) -> Result<i32, i32> {
+    let ok_mode = mode == win32_crt.CRT_O_TEXT
+        || mode == win32_crt.CRT_O_BINARY
+        || mode == win32_crt.CRT_O_WTEXT
+        || mode == win32_crt.CRT_O_U16TEXT
+        || mode == win32_crt.CRT_O_U8TEXT
+    if !ok_mode { return .Err(win32_crt.EINVAL) }
+    if fd < 0i32 { return .Err(win32_crt.EBADF) }
+    let stored = if mode == win32_crt.CRT_O_U16TEXT || mode == win32_crt.CRT_O_U8TEXT {
+        win32_crt.CRT_O_WTEXT
+    } else {
+        mode
+    }
+    with_crt_files(h) { mut tbl =>
+        if fd <= 2i32 {
+            let idx = fd.to_u64()
+            let prev = tbl.std_modes[idx]
+            tbl.std_modes[idx] = stored
+            return .Ok(prev)
+        }
+        let .Some(oid) = tbl.fds.lookup(fd) else { return .Err(win32_crt.EBADF) }
+        let .Some(of) = tbl.opens.lookup(oid) else { return .Err(win32_crt.EBADF) }
+        let prev = of.mode
+        let nof = of
+        nof.mode = stored
+        tbl.opens.insert(oid, nof)
+        .Ok(prev)
+    }
 }
 
 priv fn set_runner_errno(h: RunnerHandle, code: i32) needs { port_guest_mem.GuestMemSys } {
@@ -926,6 +969,7 @@ priv fn try_dispatch_crt_fs(
         }
         if !ok {
             set_runner_errno(h, win32_crt.EBADF)
+            invoke_runner_invalid_param_noinfo(h)
             return .Some(rax_i32(-1i32))
         }
         return .Some(0u64)
@@ -1016,12 +1060,14 @@ priv fn try_dispatch_crt_fs_path(
     if id == win32_crt.EXP_WACCESS || id == win32_crt.EXP_ACCESS {
         let mode = args.i32(1u64)
         if (mode & 6i32) != mode {
-            set_runner_errno(h, win32_crt.EINVAL)
+            set_runner_errno_dos(h, win32_crt.EINVAL, 0u32)
+            invoke_runner_invalid_param_noinfo(h)
             return .Some(rax_i32(-1i32))
         }
         let enc: PathEncoding = if id == win32_crt.EXP_WACCESS { .Wide } else { .Narrow }
         let .Some(path) = read_guest_path_str(args.rcx, enc) else {
-            set_runner_errno(h, win32_crt.EINVAL)
+            set_runner_errno_dos(h, win32_crt.EINVAL, 0u32)
+            invoke_runner_invalid_param_noinfo(h)
             return .Some(rax_i32(-1i32))
         }
         let (rc, err) = with_crt_files(h) { mut tbl =>
@@ -1042,6 +1088,11 @@ priv fn try_dispatch_crt_fs_path(
         return .Some(rax_i32(rc))
     }
     if id == win32_crt.EXP_WCHDIR {
+        if args.rcx == 0u64 {
+            set_runner_errno_dos(h, win32_crt.EINVAL, 0u32)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Some(rax_i32(-1i32))
+        }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
@@ -1107,6 +1158,11 @@ priv fn try_dispatch_crt_fs_path(
         return .Some(dst)
     }
     if id == win32_crt.EXP_WMKDIR {
+        if args.rcx == 0u64 {
+            set_runner_errno_dos(h, win32_crt.EINVAL, 0u32)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Some(rax_i32(-1i32))
+        }
         let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
             set_runner_errno(h, win32_crt.EIO)
             return .Some(rax_i32(-1i32))
@@ -1163,19 +1219,26 @@ priv fn try_dispatch_crt_fs_path(
             set_runner_errno(h, win32_crt.EINVAL)
             return .Some(rax_i32(-1i32))
         }
-        let (rc, err) = with_crt_files(h) { mut tbl =>
+        let (rc, err, werr) = with_crt_files(h) { mut tbl =>
             let scratch = ensure_crt_scratch(mut tbl)
-            if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM) }
+            if scratch == 0u64 { return (-1i32, win32_crt.ENOMEM, 8u32) }
             if !stage_wstr(scratch + CRT_SCRATCH_P1, src) || !stage_wstr(scratch + CRT_SCRATCH_P2, dst) {
-                return (-1i32, win32_crt.EINVAL)
+                return (-1i32, win32_crt.EINVAL, 87u32)
             }
-            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return (-1i32, win32_crt.EIO, 0u32) }
             let ok = win32_kernel32.move_file_ex_w_cached(mut nt, scratch + CRT_SCRATCH_P1, scratch + CRT_SCRATCH_P2, 0u32)
-            let e = if ok == 0u32 { last_win32_errno() } else { 0i32 }
+            let raw_e = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            let e = if ok != 0u32 {
+                0i32
+            } else if raw_e == 80u32 || raw_e == 183u32 {
+                win32_crt.EACCES
+            } else {
+                win32_err_to_errno(raw_e)
+            }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
-            if ok == 0u32 { (-1i32, e) } else { (0i32, 0i32) }
+            if ok == 0u32 { (-1i32, e, raw_e) } else { (0i32, 0i32, 0u32) }
         }
-        if rc < 0i32 { set_runner_errno(h, err) }
+        if rc < 0i32 { set_runner_errno_dos(h, err, werr) }
         return .Some(rax_i32(rc))
     }
 
@@ -1247,9 +1310,49 @@ priv fn try_dispatch_crt_fs_stream(
         if fp == 0u64 || !is_managed_stream(h, fp) { return .None }
         return .Some(0u64)
     }
-    if id == win32_crt.EXP_SETVBUF || id == win32_crt.EXP_SETBUF
-        || id == win32_crt.EXP_LOCK_FILE || id == win32_crt.EXP_UNLOCK_FILE
-    {
+    if id == win32_crt.EXP_SETBUF {
+        let fp = args.rcx
+        if !is_managed_stream(h, fp) { return .None }
+        let buf = args.rdx
+        let flag = port_guest_mem.GuestMemSys.rd_u32(fp + win32_crt.IOB_OFF_FLAG)
+        if buf == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag | CRT_IOBUF_IONBF)
+        } else {
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag & (std.u32.MAX ^ CRT_IOBUF_IONBF))
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_BASE, buf)
+            port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, buf)
+            port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, 512u32)
+        }
+        port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+        return .Some(0u64)
+    }
+    if id == win32_crt.EXP_SETVBUF {
+        let fp = args.rcx
+        if !is_managed_stream(h, fp) { return .None }
+        let buf = args.rdx
+        let mode = args.i32(2u64)
+        let size = args.r9
+        if mode != 0i32 && mode != 4i32 && mode != 64i32 {
+            set_runner_errno(h, win32_crt.EINVAL)
+            invoke_runner_invalid_param_noinfo(h)
+            return .Some(rax_i32(-1i32))
+        }
+        let flag = port_guest_mem.GuestMemSys.rd_u32(fp + win32_crt.IOB_OFF_FLAG)
+        if mode == 4i32 {
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag | CRT_IOBUF_IONBF)
+        } else {
+            port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_FLAG, flag & (std.u32.MAX ^ CRT_IOBUF_IONBF))
+            if buf != 0u64 && size > 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_BASE, buf)
+                port_guest_mem.GuestMemSys.wr_u64(fp + win32_crt.IOB_OFF_PTR, buf)
+                let cap32 = if size > 0x7FFF_FFFFu64 { 0x7FFF_FFFFu32 } else { size.to_u32() }
+                port_guest_mem.GuestMemSys.wr_u32(fp + CRT_IOB_OFF_BUFSIZ, cap32)
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u32(fp + win32_crt.IOB_OFF_CNT, 0u32)
+        return .Some(0u64)
+    }
+    if id == win32_crt.EXP_LOCK_FILE || id == win32_crt.EXP_UNLOCK_FILE {
         if !is_managed_stream(h, args.rcx) { return .None }
         return .Some(0u64)
     }

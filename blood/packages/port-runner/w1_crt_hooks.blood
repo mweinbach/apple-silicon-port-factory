@@ -1118,8 +1118,27 @@ priv layer RunnerUcrtSysHost(
         }
     }
     fn wait_child_process(_handle: u64) -> u32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    // `port-runner` intentionally omits `.Process`; fail closed honestly.
-    fn spawn_process(_m: i32, _f: str, _c: str, _e: Option<Vec<str>>, _u: bool) -> win32_ucrt_sys.HostSpawnResult fails { win32_ucrt_sys.HostError } { fail .Unsupported }
+    fn spawn_process(mode: i32, file: str, command: str, env_block: Option<Vec<str>>, _use_path: bool) -> win32_ucrt_sys.HostSpawnResult fails { win32_ucrt_sys.HostError } {
+        let pairs_opt: Option<Vec<(str, str)>> = match env_block {
+            .Some(lines) => .Some(w1_split_env_pairs(lines.view_of()))
+            .None => .None
+        }
+        match w1_spawn_via_hook(file, command, move pairs_opt) {
+            .Ok(info) => {
+                if mode == win32_ucrt_sys.P_OVERLAY {
+                    .OverlayExit(0u32)
+                } else if mode == win32_ucrt_sys.P_NOWAIT || mode == win32_ucrt_sys.P_NOWAITO {
+                    .Value(info.host_handle_id.cast_signed())
+                } else {
+                    .Value(0i64)
+                }
+            }
+            .Err(code) => {
+                if code == 50u32 { fail .Unsupported }
+                fail .Win32 { code }
+            }
+        }
+    }
     fn has_command_interpreter() -> bool { false }
     fn system_command(_command: str) -> i32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
     fn console_getch() -> i32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
@@ -1156,6 +1175,53 @@ priv fn w1_read_find_entry(out: u64) -> win32_ucrt_sys.HostFindEntry needs { por
         write_sec: mtime
         size: (sz_hi << 32u32) | sz_lo
         name
+    }
+}
+
+priv fn w1_split_env_pairs(lines: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in lines {
+        if (try line.find("=")) is .Ok(eq) && eq > 0u64 {
+            out.push((line[0u64..eq].clone(), line[(eq + 1u64)..line.len()].clone()))
+        }
+    }
+    move out
+}
+
+priv fn w1_join_argv(argv: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..argv.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(argv[i])
+    }
+    move out
+}
+
+/// Forward CRT `_spawn*`/`_exec*` through `WaveK32ProcessSpawnHook` (keeps
+/// `port-runner` `.Process`-free; returns `ERROR_NOT_SUPPORTED` (`50`) when
+/// no host spawner callback is installed).
+priv fn w1_spawn_via_hook(
+    file: str,
+    cmdline: str,
+    move env_block: Option<Vec<(str, str)>>,
+) -> Result<win32_kernel32.ChildProcessInfo, u32> needs { port_wave_abi.WaveHostSys } {
+    if !port_wave_abi.proc_spawn_has_cb() {
+        return .Err(50u32)
+    }
+    let req = win32_kernel32.ProcessSpawnRequest {
+        exe_win: file.clone()
+        cmdline: cmdline.clone()
+        cwd: .None
+        flags: 0u32
+        inherit_handles: false
+        env_block: move env_block
+    }
+    let res = provide { RunnerProcessSpawner.Unavailable, WaveK32ProcessSpawnHook } {
+        win32_kernel32.ProcessSpawnHook.spawn(req)
+    }
+    match res {
+        .Ok(info) => .Ok(info)
+        .Err(we) => .Err(if we.code == 0u32 { 50u32 } else { we.code })
     }
 }
 
@@ -1228,7 +1294,7 @@ priv layer RunnerMsvcrtExtHost(
         if fd >= 0i32 && fd <= 2i32 { return 0i32 }
         with_crt_files(ctx.h) { tbl => if tbl.fds.contains(fd) { 0i32 } else { win32_crt.EBADF } }
     }
-    fn fs_setmode(_fd: i32, _mode: i32) -> Result<i32, i32> { .Ok(win32_msvcrt_ext.O_BINARY) }
+    fn fs_setmode(fd: i32, mode: i32) -> Result<i32, i32> { crt_fd_setmode(ctx.h, fd, mode) }
     fn fs_isatty(fd: i32) -> bool { fd >= 0i32 && fd <= 2i32 }
     fn fs_access(path_va: u64, wide: bool, mode: i32) -> i32 {
         let .Some(p) = w1_read_guest_cstr_opt(path_va, wide) else { return win32_crt.EINVAL }
@@ -1255,7 +1321,24 @@ priv layer RunnerMsvcrtExtHost(
         .Some(true)
     }
     fn stdin_read_line(_max_chars: u64) -> Option<Vec<u8>> { .None }
-    fn spawn_process(_m: i32, _n: str, _a: [str], _he: bool, _ep: [str], _up: bool) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    fn spawn_process(mode: i32, name: str, argv: [str], has_env: bool, envp: [str], _use_path: bool) -> Result<i64, i32> {
+        let cmdline = w1_join_argv(argv)
+        let pairs_opt: Option<Vec<(str, str)>> = if has_env { .Some(w1_split_env_pairs(envp)) } else { .None }
+        match w1_spawn_via_hook(name, cmdline, move pairs_opt) {
+            .Ok(info) => {
+                if mode == win32_ucrt_sys.P_NOWAIT || mode == win32_ucrt_sys.P_NOWAITO {
+                    .Ok(info.host_handle_id.cast_signed())
+                } else {
+                    .Ok(0i64)
+                }
+            }
+            .Err(code) => {
+                if code == 50u32 { .Err(win32_crt.ENOSYS) }
+                else if code == 193u32 { .Err(8i32) }
+                else { .Err(win32_err_to_errno(code)) }
+            }
+        }
+    }
     // `SLOT_CRT` is held across `RunnerMsvcrtExtHost`; keep `spawn_thread` honest
     // so newly spawned worker startup cannot contend on `SLOT_CRT`.
     fn spawn_thread(_entry_va: u64, _arg_va: u64, _stack_size: u32, _suspended: bool) -> Result<(u64, u32), u32> { .Err(win32_msvcrt_ext.ERROR_NOT_SUPPORTED) }

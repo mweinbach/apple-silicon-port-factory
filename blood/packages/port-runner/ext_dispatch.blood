@@ -234,16 +234,21 @@ priv fn try_free_crypt_extra_local(
     va: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
     if va == 0u64 { return false }
-    let .Some(st) = std.sync.Shared.with(ext.inner, { ex_h => take_lazy_if_ready(ex_h.crypt_extra) }) else {
-        return false
+    if std.sync.Shared.with(ext.inner, { ex_h => take_lazy_if_ready(ex_h.crypt_extra) }) is .Some(st) {
+        let freed = if win32_crypt_extra.is_local_buffer(st, va) {
+            win32_crypt_extra.dpapi_local_free(mut st, va)
+        } else {
+            false
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.crypt_extra, sg_h) }
+        if freed { return true }
     }
-    let freed = if win32_crypt_extra.is_local_buffer(st, va) {
-        win32_crypt_extra.dpapi_local_free(mut st, va)
-    } else {
-        false
+    if std.sync.Shared.with(ext.inner, { ex_h => take_lazy_if_ready(ex_h.crypt32) }) is .Some(c32) {
+        let freed = c32.local_free(va)
+        put_ext_lazy_with(ext, move c32) { ex_h, sg_h => put_lazy_staged(ex_h.crypt32, sg_h) }
+        return freed
     }
-    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.crypt_extra, sg_h) }
-    freed
+    false
 }
 
 priv fn take_lazy_opt<T: std.Portable + std.Storable>(
@@ -2884,6 +2889,16 @@ priv fn dispatch_ext_core_crypto(
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.crypt_extra, sg_h) }
             if move c32_opt is .Some(c32) {
                 put_ext_lazy_with(ext, move c32) { ex_h, sg_h => put_lazy_staged(ex_h.crypt32, sg_h) }
+            }
+            if rcx != 0u64
+                && res == .Some(win32_crypt_extra.status_to_rax(win32_crypt_extra.SEC_E_UNSUPPORTED_FUNCTION))
+                && (win32_crypt_extra.export_va(win32_crypt_extra.SECUR32_DLL, "FreeContextBuffer") == .Some(va)
+                    || win32_crypt_extra.export_va("sspicli.dll", "FreeContextBuffer") == .Some(va))
+            {
+                if with_meta(h, { mut m => m.sspi_ctx_bufs.remove(rcx) }) {
+                    let _ = wdh_heap_free(h, rcx)
+                    res = .Some(0u64)
+                }
             }
             finish_opt_u64(h, target, res)
         }

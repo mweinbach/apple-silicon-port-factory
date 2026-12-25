@@ -530,15 +530,54 @@ priv fn create_w45_shard_above_arena(
     .Some((second, move c2))
 }
 
+priv const WSHARD_SID_USER32: u8 = 2u8
+priv const WSHARD_SID_GDI_D2D: u8 = 4u8
+priv const WSHARD_SID_WINSTOR: u8 = 8u8
+priv const WSHARD_SID_CODECS: u8 = 10u8
+priv const WSHARD_SID_NETRAS: u8 = 14u8
+priv const WSHARD_SID_DIAG: u8 = 17u8
+
+/// Direct-band overlap skip flags gated on `cached[sid].recs.len() > 0` so
+/// C-stubbed `minimal` / pruned shards (`create() == 1`, `export_count() == 0`)
+/// never drop direct builtin exports.
+@derive(Copy, Eq, Show)
+priv struct ExtBandSkipFlags {
+    skip_wer: bool = false
+    skip_winspool: bool = false
+    skip_mpr: bool = false
+    skip_msxml6: bool = false
+    skip_avifil32: bool = false
+    skip_comctl32: bool = false
+}
+
+priv fn ext_band_skip_flags_from_mask(mask: u32) -> ExtBandSkipFlags {
+    ExtBandSkipFlags {
+        skip_wer: (mask & (1u32 << WSHARD_SID_DIAG.to_u32())) != 0u32
+        skip_winspool: (mask & (1u32 << WSHARD_SID_GDI_D2D.to_u32())) != 0u32
+        skip_mpr: (mask & (1u32 << WSHARD_SID_NETRAS.to_u32())) != 0u32
+        skip_msxml6: (mask & (1u32 << WSHARD_SID_WINSTOR.to_u32())) != 0u32
+        skip_avifil32: (mask & (1u32 << WSHARD_SID_CODECS.to_u32())) != 0u32
+        skip_comctl32: (mask & (1u32 << WSHARD_SID_USER32.to_u32())) != 0u32
+    }
+}
+
+priv fn ext_band_skip_flags_legacy() -> ExtBandSkipFlags {
+    ExtBandSkipFlags {
+        skip_wer: true
+        skip_winspool: true
+        skip_mpr: true
+        skip_msxml6: true
+        skip_avifil32: true
+        skip_comctl32: false
+    }
+}
+
 /// Create all 19 domain staticlib shards (above `pa_range`), install the
 /// `WaveHost` v2 callback + shared subpage-flag & atomic-stripe pointers,
-/// fetch each shard's exports in a single batched pass, register every
-/// exported `.FnPtr`, `.DataPtr`, and `.Forward` into `reg` in
-/// `WSHARD_REG_ORDER`, backfill the 53 companion ordinals, and cache the
-/// exports in `b` for `append_w45_mapper_exports`.
-priv fn init_and_register_w45(
+/// fetch each shard's exports in a single batched pass, and populate
+/// `b.shard_handles`, `b.shard_loaded_mask`, and `b.shard_exports`.
+priv fn create_w45_shards(
     pa_range: Option<(u64, u64)>,
-    mut reg: win32_abi_core.DllRegistry,
     mut b: W2InitBundle,
 ) -> bool needs {
     port_guest_mem.GuestMemSys,
@@ -547,6 +586,9 @@ priv fn init_and_register_w45(
     WaveShardFfi,
     OutputSink,
 } {
+    if b.shard_exports.len() == 19u64 {
+        return true
+    }
     let plugged = false
     let plugs: Vec<(u64, u64)> = []
     defer release_vm_plugs(mut plugs)
@@ -556,6 +598,7 @@ priv fn init_and_register_w45(
     let st_ptr = port_guest_mem.atomic_stripes_ptr()
 
     let handles: [u64; 19] = [0u64; 19]
+    let loaded_mask: u32 = 0u32
     let cached: Vec<CachedShardExports> = Vec.with_capacity(19u64)
     for _ in 0u64..19u64 {
         cached.push(empty_cached_shard_exports())
@@ -569,20 +612,65 @@ priv fn init_and_register_w45(
             return false
         }
         handles[sid_u64] = h
+        if !ce.recs.is_empty() {
+            loaded_mask = loaded_mask | (1u32 << sid_u64.to_u32())
+        }
         cached[sid_u64] = move ce
     }
+    b.shard_handles = handles
+    b.shard_loaded_mask = loaded_mask
+    b.shard_exports = move cached
+    true
+}
 
+priv fn apply_wuser32_comctl32_overrides(
+    mut reg: win32_abi_core.DllRegistry,
+    ce: CachedShardExports,
+) {
+    let str_view = ce.strs.view_of()
+    for rec in ce.recs {
+        let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
+        if dec.kind != port_wave_abi.WAVE_EXPORT_KIND_FN_PTR { continue }
+        if !std.text.eq_ignore_ascii_case(dec.dll, "comctl32.dll") { continue }
+        if dec.name is .Some(nm) {
+            reg.register_export("comctl32.dll", .Name(nm.clone()), .FnPtr(dec.va))
+        }
+        if dec.ordinal is .Some(ord) && ord != 0u16 {
+            reg.register_export("comctl32.dll", .Ordinal(ord), .FnPtr(dec.va))
+        }
+    }
+}
+
+priv fn init_and_register_w45(
+    pa_range: Option<(u64, u64)>,
+    mut reg: win32_abi_core.DllRegistry,
+    mut b: W2InitBundle,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    RunnerSyms,
+    WaveShardFfi,
+    OutputSink,
+} {
+    if !create_w45_shards(pa_range, mut b) {
+        return false
+    }
     // Register in canonical dependency order from `win32_shards.json`.
     for sid in WSHARD_REG_ORDER {
-        let ce = cached[sid.to_u64()]
+        let ce = b.shard_exports[sid.to_u64()]
         let str_view = ce.strs.view_of()
         for rec in ce.recs {
             let _ = port_wave_abi.apply_export_rec(mut reg, rec, str_view)
         }
     }
+    // Let `wuser32` win ONLY for exact `comctl32.dll` `.FnPtr` exports it currently
+    // provides (preserving `minimal` and any direct exports until `register_v5_overrides`
+    // is enabled in `win32-shard-user32`).
+    let u32_idx = WSHARD_SID_USER32.to_u64()
+    if u32_idx < b.shard_exports.len() && !b.shard_exports[u32_idx].recs.is_empty() {
+        apply_wuser32_comctl32_overrides(mut reg, b.shard_exports[u32_idx])
+    }
     backfill_w45_companion_ordinals(mut reg)
-    b.shard_handles = handles
-    b.shard_exports = move cached
     true
 }
 
@@ -661,6 +749,41 @@ priv fn append_w45_mapper_exports(
     merge_dll_batch_dedup_ords(mut lists, mut fn_batch)
     merge_dll_batch_dedup_ords(mut lists, mut data_batch)
     merge_dll_batch_dedup_ords(mut lists, mut fwd_batch)
+    // Mirror exact `wuser32` `comctl32.dll` `.FnPtr` overrides into the synthetic PE EAT.
+    let u32_idx = WSHARD_SID_USER32.to_u64()
+    if u32_idx < cached.len() && !cached[u32_idx].recs.is_empty() {
+        let cc_canon = port_manifest.dll_map.canonical_dll("comctl32.dll")
+        if lists.remove(cc_canon.clone()) is .Some(exps) {
+            let by_name: Map<str, u64> = Map.new()
+            let str_view = cached[u32_idx].strs.view_of()
+            for rec in cached[u32_idx].recs {
+                let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
+                if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR
+                    && std.text.eq_ignore_ascii_case(dec.dll, "comctl32.dll")
+                {
+                    if dec.name is .Some(nm) {
+                        by_name.insert(nm.clone(), dec.va)
+                    }
+                }
+            }
+            if !by_name.is_empty() {
+                for ei in 0u64..exps.len() {
+                    if exps[ei].name is .Some(nm) {
+                        if by_name.lookup(nm) is .Some(new_va) {
+                            let cur = exps[ei].clone()
+                            let owned_nm = nm.clone()
+                            if cur.ordinals.is_empty() {
+                                exps[ei] = port_builtin_pe.ImageExport.code(owned_nm, new_va)
+                            } else {
+                                exps[ei] = port_builtin_pe.ImageExport.code_with_ordinals(.Some(owned_nm), cur.ordinals, new_va)
+                            }
+                        }
+                    }
+                }
+            }
+            lists.insert(cc_canon, move exps)
+        }
+    }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }
 
@@ -742,8 +865,6 @@ priv fn w45_fault_action(code: u32, move reason: str) -> DispatchAction {
     .Stop(.Fault { exit_code, reason: move reason })
 }
 
-priv const W45_EXCEPTION_STUB_DELAY_LOAD: u32 = 0x8000_0100u32
-
 priv fn w45_raise4(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -795,10 +916,11 @@ priv fn apply_w2_outcome_at(
         return .Stop(move pending)
     }
     match oc {
-        .Raise { code, flags, nargs, a0, a1 } => w2_raise_exception(h, mut cpu, code, flags, nargs, a0, a1)
+        .Raise { code, flags, nargs, a0, a1 } => {
+            w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, 0u64, 0u64, raw_target_va)
+        }
         .Raise4 { code, flags, nargs, a0, a1, a2, a3 } => {
-            let addr_ov = if code == W45_EXCEPTION_STUB_DELAY_LOAD { raw_target_va } else { 0u64 }
-            w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3, addr_ov)
+            w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3, raw_target_va)
         }
         .ExitProcess { code, label } => w2_exit_process(h, code, label)
         .ExitThread(code) => w2_exit_thread(code)
@@ -809,7 +931,7 @@ priv fn apply_w2_outcome_at(
         other => {
             if deferred_raise is .Some(pr) {
                 return provide { RunnerGuestDispatch(h) } {
-                    dispatch_guest_exception(h, mut cpu, pr.code, pr.flags, pr.nargs, pr.args)
+                    dispatch_guest_exception_at(h, mut cpu, pr.code, pr.flags, pr.nargs, pr.args, raw_target_va)
                 }
             }
             match other {
