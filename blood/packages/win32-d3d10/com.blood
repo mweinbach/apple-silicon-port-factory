@@ -36,6 +36,7 @@ pub const DXGI_DEVICE_VTABLE_SLOTS: u64 = 14
 pub const DXGI_RESOURCE_VTABLE_SLOTS: u64 = 14
 pub const DXGI_SURFACE_VTABLE_SLOTS: u64 = 14
 pub const DXGI_SWAPCHAIN_VTABLE_SLOTS: u64 = 41
+pub const STATE_BLOCK_VTABLE_SLOTS: u64 = 7
 
 /// First token index for D3D10 COM interfaces (leaving `0..35` exports and
 /// `0x100..0x105` `ID3D10Blob` tokens unchanged for backward compatibility).
@@ -66,12 +67,14 @@ pub const COM_DXGI_DEV_BASE_INDEX: u64 = COM_MULTITHREAD_BASE_INDEX + MULTITHREA
 pub const COM_DXGI_RES_BASE_INDEX: u64 = COM_DXGI_DEV_BASE_INDEX + DXGI_DEVICE_VTABLE_SLOTS
 pub const COM_DXGI_SURF_BASE_INDEX: u64 = COM_DXGI_RES_BASE_INDEX + DXGI_RESOURCE_VTABLE_SLOTS
 pub const COM_DXGI_SC_BASE_INDEX: u64 = COM_DXGI_SURF_BASE_INDEX + DXGI_SURFACE_VTABLE_SLOTS
-pub const COM_RUNTIME_END_INDEX: u64 = COM_DXGI_SC_BASE_INDEX + DXGI_SWAPCHAIN_VTABLE_SLOTS
+pub const COM_STATE_BLOCK_BASE_INDEX: u64 = COM_DXGI_SC_BASE_INDEX + DXGI_SWAPCHAIN_VTABLE_SLOTS
+pub const COM_RUNTIME_END_INDEX: u64 = COM_STATE_BLOCK_BASE_INDEX + STATE_BLOCK_VTABLE_SLOTS
 
 /// Byte offset inside `static_page_va` where D3D10 runtime vtables begin.
 priv const VTABLE_OFF_RUNTIME: u64 = 0x100
 priv const RUNTIME_TOTAL_SLOTS: u64 = COM_RUNTIME_END_INDEX - COM_DEVICE_BASE_INDEX
-/// `0x100 + 483 * 8 = 0x1018` bytes; allocate at least 8 KiB before page align.
+/// `0x100 + (490 + 18) * 8 = 0x10E0` bytes plus sentinels at `0x1800..0x1830`;
+/// allocate at least 8 KiB before page align.
 priv const STATIC_PAGE_MIN_BYTES_V2: u64 = 0x2000
 
 /// Direct3D 10 / 10.1 COM object classes managed by `D3d10State`.
@@ -104,6 +107,7 @@ pub enum ComKind {
     DxgiResource
     DxgiSurface
     DxgiSwapChain
+    StateBlock
 }
 
 pub fn ComKind.vtable_slots(kind: ComKind) -> u64 {
@@ -122,6 +126,7 @@ pub fn ComKind.vtable_slots(kind: ComKind) -> u64 {
         .DxgiResource => DXGI_RESOURCE_VTABLE_SLOTS
         .DxgiSurface => DXGI_SURFACE_VTABLE_SLOTS
         .DxgiSwapChain => DXGI_SWAPCHAIN_VTABLE_SLOTS
+        .StateBlock => STATE_BLOCK_VTABLE_SLOTS
     }
 }
 
@@ -154,6 +159,7 @@ pub fn ComKind.base_index(kind: ComKind) -> u64 {
         .DxgiResource => COM_DXGI_RES_BASE_INDEX
         .DxgiSurface => COM_DXGI_SURF_BASE_INDEX
         .DxgiSwapChain => COM_DXGI_SC_BASE_INDEX
+        .StateBlock => COM_STATE_BLOCK_BASE_INDEX
     }
 }
 
@@ -213,7 +219,8 @@ pub fn decode_com_method_va(base: u64, stride: u64, va: u64) -> Option<(ComKind,
     if idx < COM_DXGI_RES_BASE_INDEX { return .Some((.DxgiDevice, idx - COM_DXGI_DEV_BASE_INDEX)) }
     if idx < COM_DXGI_SURF_BASE_INDEX { return .Some((.DxgiResource, idx - COM_DXGI_RES_BASE_INDEX)) }
     if idx < COM_DXGI_SC_BASE_INDEX { return .Some((.DxgiSurface, idx - COM_DXGI_SURF_BASE_INDEX)) }
-    .Some((.DxgiSwapChain, idx - COM_DXGI_SC_BASE_INDEX))
+    if idx < COM_STATE_BLOCK_BASE_INDEX { return .Some((.DxgiSwapChain, idx - COM_DXGI_SC_BASE_INDEX)) }
+    .Some((.StateBlock, idx - COM_STATE_BLOCK_BASE_INDEX))
 }
 
 /// Populate all D3D10 runtime vtables inside `page_va` before sealing `PROT_READ`.
@@ -316,6 +323,7 @@ priv struct ChildData {
 priv enum ComPayload {
     Device(D3d10DeviceData)
     Child(ChildData)
+    StateBlock(StateBlockData)
 }
 
 priv struct ComEntry {
@@ -725,6 +733,9 @@ priv fn finalize_com_entry(
                 queue.push(cd.owner_res_va)
             }
         }
+        .StateBlock(sb) => {
+            push_state_block_refs(sb, mut queue)
+        }
     }
 }
 
@@ -802,6 +813,7 @@ priv fn same_ptr_iid_ok(kind: ComKind, iid: port_bytes.Guid) -> bool {
         .DxgiSwapChain => iid == iid_idxgi_object() || iid == iid_idxgi_device_sub_object()
             || iid == iid_idxgi_swap_chain() || iid == iid_idxgi_swap_chain1()
             || iid == iid_idxgi_swap_chain2() || iid == iid_idxgi_swap_chain3() || iid == iid_idxgi_swap_chain4()
+        .StateBlock => iid == iid_id3d10_state_block()
     }
 }
 
@@ -927,6 +939,14 @@ priv fn com_query_interface_inner(
         let .Some((d11_dev, _, _, _)) = resolve_device_pair(state, this_va) else { return E_INVALIDARG }
         return com_qi_device(mut state, mut d11, this_va, kind, d11_dev, iid, ppv_va)
     }
+    if kind == .StateBlock {
+        if same_ptr_iid_ok(kind, iid) {
+            let _ = com_add_ref_inner(mut state, this_va)
+            let _ = guest_wr_u64(ppv_va, this_va)
+            return S_OK
+        }
+        return E_NOINTERFACE
+    }
     let .Some((_, cd)) = resolve_child(state, this_va) else { return E_INVALIDARG }
     if kind.is_resource() {
         return com_qi_resource(mut state, mut d11, this_va, kind, cd, iid, ppv_va)
@@ -1047,6 +1067,7 @@ priv fn release_all_com_with_d3d11(
                         children.push(cd.d11_va)
                     }
                 }
+                .StateBlock(_) => {}
             }
         }
     }

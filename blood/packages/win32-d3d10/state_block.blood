@@ -1,0 +1,585 @@
+/// Clean-room MIT/Apache-2.0 `D3D10CreateStateBlock` and `ID3D10StateBlock`
+/// COM implementation matching the public Windows SDK `<d3d10effect.h>` ABI
+/// (7 vtable slots, `0..=6`, inheriting `IUnknown`):
+/// - `0`: `QueryInterface`
+/// - `1`: `AddRef`
+/// - `2`: `Release`
+/// - `3`: `Capture() -> HRESULT`
+/// - `4`: `Apply() -> HRESULT`
+/// - `5`: `ReleaseAllDeviceObjects() -> HRESULT`
+/// - `6`: `GetDevice(ID3D10Device **ppDevice) -> HRESULT`
+///
+/// The state block retains strong COM references on its owning `ID3D10Device`
+/// (released on final `Release`) and on every currently captured pipeline
+/// object (released on re-capture, `ReleaseAllDeviceObjects`, or final
+/// `Release`). The 8 `D3D10StateBlockMask*` helpers live in `api.blood`.
+namespace win32_d3d10
+
+pub const SB_SLOT_QUERY_INTERFACE: u64 = 0
+pub const SB_SLOT_ADD_REF: u64 = 1
+pub const SB_SLOT_RELEASE: u64 = 2
+pub const SB_SLOT_CAPTURE: u64 = 3
+pub const SB_SLOT_APPLY: u64 = 4
+pub const SB_SLOT_RELEASE_ALL_DEVICE_OBJECTS: u64 = 5
+pub const SB_SLOT_GET_DEVICE: u64 = 6
+
+/// Byte offsets inside the 76-byte `D3D10_STATE_BLOCK_MASK` (`<d3d10effect.h>`).
+priv const SBM_VS: u64 = 0
+priv const SBM_VS_SAMPLERS: u64 = 1
+priv const SBM_VS_SRVS: u64 = 3
+priv const SBM_VS_CBS: u64 = 19
+priv const SBM_GS: u64 = 21
+priv const SBM_GS_SAMPLERS: u64 = 22
+priv const SBM_GS_SRVS: u64 = 24
+priv const SBM_GS_CBS: u64 = 40
+priv const SBM_PS: u64 = 42
+priv const SBM_PS_SAMPLERS: u64 = 43
+priv const SBM_PS_SRVS: u64 = 45
+priv const SBM_PS_CBS: u64 = 61
+priv const SBM_IA_VBS: u64 = 63
+priv const SBM_IA_IB: u64 = 65
+priv const SBM_IA_IL: u64 = 66
+priv const SBM_IA_TOPO: u64 = 67
+priv const SBM_OM_RTVS: u64 = 68
+priv const SBM_OM_DSS: u64 = 69
+priv const SBM_OM_BLEND: u64 = 70
+priv const SBM_RS_VIEWPORTS: u64 = 71
+priv const SBM_RS_SCISSORS: u64 = 72
+priv const SBM_RS_STATE: u64 = 73
+priv const SBM_PREDICATION: u64 = 75
+
+priv struct StateBlockData {
+    device_va: u64
+    mask: [u8; 76]
+    saved: D3d10Bindings
+}
+
+priv fn sb_bit(mask: [u8; 76], off: u64, bit: u64) -> bool {
+    let b = mask[off + (bit >> 3)]
+    (b & (1u64 << (bit & 7u64).to_u32()).to_u8()) != 0u8
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_vp_vec(src: [D3d10Viewport]) -> Vec<D3d10Viewport> {
+    let out: Vec<D3d10Viewport> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_rect_vec(src: [D3d10Rect]) -> Vec<D3d10Rect> {
+    let out: Vec<D3d10Rect> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_d3d10_bindings(b: D3d10Bindings) -> D3d10Bindings {
+    D3d10Bindings {
+        vs: b.vs
+        vs_cbs: clone_u64_vec(b.vs_cbs.view_of())
+        vs_srvs: clone_u64_vec(b.vs_srvs.view_of())
+        vs_samplers: clone_u64_vec(b.vs_samplers.view_of())
+        gs: b.gs
+        gs_cbs: clone_u64_vec(b.gs_cbs.view_of())
+        gs_srvs: clone_u64_vec(b.gs_srvs.view_of())
+        gs_samplers: clone_u64_vec(b.gs_samplers.view_of())
+        ps: b.ps
+        ps_cbs: clone_u64_vec(b.ps_cbs.view_of())
+        ps_srvs: clone_u64_vec(b.ps_srvs.view_of())
+        ps_samplers: clone_u64_vec(b.ps_samplers.view_of())
+        ia_il: b.ia_il
+        ia_vbs: clone_u64_vec(b.ia_vbs.view_of())
+        ia_vb_strides: clone_u32_vec(b.ia_vb_strides.view_of())
+        ia_vb_offsets: clone_u32_vec(b.ia_vb_offsets.view_of())
+        ia_ib: b.ia_ib
+        ia_ib_format: b.ia_ib_format
+        ia_ib_offset: b.ia_ib_offset
+        ia_topology: b.ia_topology
+        om_rtvs: clone_u64_vec(b.om_rtvs.view_of())
+        om_dsv: b.om_dsv
+        om_blend: b.om_blend
+        om_blend_factor: b.om_blend_factor
+        om_sample_mask: b.om_sample_mask
+        om_dss: b.om_dss
+        om_stencil_ref: b.om_stencil_ref
+        rs_state: b.rs_state
+        rs_viewports: clone_vp_vec(b.rs_viewports.view_of())
+        rs_scissors: clone_rect_vec(b.rs_scissors.view_of())
+        predicate: b.predicate
+        predicate_value: b.predicate_value
+    }
+}
+
+priv fn push_nonzero(v: u64, mut out: Vec<u64>) {
+    if v != 0u64 {
+        out.push(v)
+    }
+}
+
+priv fn push_nonzero_slice(xs: [u64], mut out: Vec<u64>) {
+    for i in 0u64..xs.len() {
+        if xs[i] != 0u64 {
+            out.push(xs[i])
+        }
+    }
+}
+
+priv fn take_nonzero_vec(mut xs: Vec<u64>, mut out: Vec<u64>) {
+    for i in 0u64..xs.len() {
+        let v = xs[i]
+        if v != 0u64 {
+            xs[i] = 0u64
+            out.push(v)
+        }
+    }
+}
+
+priv fn collect_bindings_objects(b: D3d10Bindings, mut out: Vec<u64>) {
+    push_nonzero(b.vs, mut out)
+    push_nonzero_slice(b.vs_cbs.view_of(), mut out)
+    push_nonzero_slice(b.vs_srvs.view_of(), mut out)
+    push_nonzero_slice(b.vs_samplers.view_of(), mut out)
+    push_nonzero(b.gs, mut out)
+    push_nonzero_slice(b.gs_cbs.view_of(), mut out)
+    push_nonzero_slice(b.gs_srvs.view_of(), mut out)
+    push_nonzero_slice(b.gs_samplers.view_of(), mut out)
+    push_nonzero(b.ps, mut out)
+    push_nonzero_slice(b.ps_cbs.view_of(), mut out)
+    push_nonzero_slice(b.ps_srvs.view_of(), mut out)
+    push_nonzero_slice(b.ps_samplers.view_of(), mut out)
+    push_nonzero(b.ia_il, mut out)
+    push_nonzero_slice(b.ia_vbs.view_of(), mut out)
+    push_nonzero(b.ia_ib, mut out)
+    push_nonzero_slice(b.om_rtvs.view_of(), mut out)
+    push_nonzero(b.om_dsv, mut out)
+    push_nonzero(b.om_blend, mut out)
+    push_nonzero(b.om_dss, mut out)
+    push_nonzero(b.rs_state, mut out)
+    push_nonzero(b.predicate, mut out)
+}
+
+priv fn clear_bindings_objects(mut b: D3d10Bindings, mut out: Vec<u64>) {
+    push_nonzero(b.vs, mut out); b.vs = 0u64
+    take_nonzero_vec(mut b.vs_cbs, mut out)
+    take_nonzero_vec(mut b.vs_srvs, mut out)
+    take_nonzero_vec(mut b.vs_samplers, mut out)
+    push_nonzero(b.gs, mut out); b.gs = 0u64
+    take_nonzero_vec(mut b.gs_cbs, mut out)
+    take_nonzero_vec(mut b.gs_srvs, mut out)
+    take_nonzero_vec(mut b.gs_samplers, mut out)
+    push_nonzero(b.ps, mut out); b.ps = 0u64
+    take_nonzero_vec(mut b.ps_cbs, mut out)
+    take_nonzero_vec(mut b.ps_srvs, mut out)
+    take_nonzero_vec(mut b.ps_samplers, mut out)
+    push_nonzero(b.ia_il, mut out); b.ia_il = 0u64
+    take_nonzero_vec(mut b.ia_vbs, mut out)
+    push_nonzero(b.ia_ib, mut out); b.ia_ib = 0u64
+    take_nonzero_vec(mut b.om_rtvs, mut out)
+    push_nonzero(b.om_dsv, mut out); b.om_dsv = 0u64
+    push_nonzero(b.om_blend, mut out); b.om_blend = 0u64
+    push_nonzero(b.om_dss, mut out); b.om_dss = 0u64
+    push_nonzero(b.rs_state, mut out); b.rs_state = 0u64
+    push_nonzero(b.predicate, mut out); b.predicate = 0u64
+}
+
+priv fn push_state_block_refs(sb: StateBlockData, mut queue: Vec<u64>) {
+    collect_bindings_objects(sb.saved, mut queue)
+    push_nonzero(sb.device_va, mut queue)
+}
+
+priv fn copy_masked_slots(
+    src: [u64],
+    mut dst: Vec<u64>,
+    mask: [u8; 76],
+    off: u64,
+    count: u64,
+    mut out_refs: Vec<u64>,
+) {
+    for i in 0u64..count {
+        if sb_bit(mask, off, i) {
+            let v = src[i]
+            dst[i] = v
+            push_nonzero(v, mut out_refs)
+        }
+    }
+}
+
+priv fn capture_masked_bindings(
+    src: D3d10Bindings,
+    mask: [u8; 76],
+    mut new_refs: Vec<u64>,
+) -> D3d10Bindings {
+    let cap = new_d3d10_bindings()
+    if mask[SBM_VS] != 0u8 { cap.vs = src.vs; push_nonzero(src.vs, mut new_refs) }
+    copy_masked_slots(src.vs_cbs.view_of(), mut cap.vs_cbs, mask, SBM_VS_CBS, D3D10_CB_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.vs_srvs.view_of(), mut cap.vs_srvs, mask, SBM_VS_SRVS, D3D10_SRV_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.vs_samplers.view_of(), mut cap.vs_samplers, mask, SBM_VS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, mut new_refs)
+    if mask[SBM_GS] != 0u8 { cap.gs = src.gs; push_nonzero(src.gs, mut new_refs) }
+    copy_masked_slots(src.gs_cbs.view_of(), mut cap.gs_cbs, mask, SBM_GS_CBS, D3D10_CB_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.gs_srvs.view_of(), mut cap.gs_srvs, mask, SBM_GS_SRVS, D3D10_SRV_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.gs_samplers.view_of(), mut cap.gs_samplers, mask, SBM_GS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, mut new_refs)
+    if mask[SBM_PS] != 0u8 { cap.ps = src.ps; push_nonzero(src.ps, mut new_refs) }
+    copy_masked_slots(src.ps_cbs.view_of(), mut cap.ps_cbs, mask, SBM_PS_CBS, D3D10_CB_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.ps_srvs.view_of(), mut cap.ps_srvs, mask, SBM_PS_SRVS, D3D10_SRV_SLOT_COUNT, mut new_refs)
+    copy_masked_slots(src.ps_samplers.view_of(), mut cap.ps_samplers, mask, SBM_PS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, mut new_refs)
+    if mask[SBM_IA_IL] != 0u8 { cap.ia_il = src.ia_il; push_nonzero(src.ia_il, mut new_refs) }
+    for i in 0u64..D3D10_IA_VB_SLOT_COUNT {
+        if sb_bit(mask, SBM_IA_VBS, i) {
+            cap.ia_vbs[i] = src.ia_vbs[i]
+            cap.ia_vb_strides[i] = src.ia_vb_strides[i]
+            cap.ia_vb_offsets[i] = src.ia_vb_offsets[i]
+            push_nonzero(src.ia_vbs[i], mut new_refs)
+        }
+    }
+    if mask[SBM_IA_IB] != 0u8 {
+        cap.ia_ib = src.ia_ib
+        cap.ia_ib_format = src.ia_ib_format
+        cap.ia_ib_offset = src.ia_ib_offset
+        push_nonzero(src.ia_ib, mut new_refs)
+    }
+    if mask[SBM_IA_TOPO] != 0u8 {
+        cap.ia_topology = src.ia_topology
+    }
+    if mask[SBM_OM_RTVS] != 0u8 {
+        for i in 0u64..D3D10_RTV_SLOT_COUNT {
+            cap.om_rtvs[i] = src.om_rtvs[i]
+            push_nonzero(src.om_rtvs[i], mut new_refs)
+        }
+        cap.om_dsv = src.om_dsv
+        push_nonzero(src.om_dsv, mut new_refs)
+    }
+    if mask[SBM_OM_BLEND] != 0u8 {
+        cap.om_blend = src.om_blend
+        cap.om_blend_factor = src.om_blend_factor
+        cap.om_sample_mask = src.om_sample_mask
+        push_nonzero(src.om_blend, mut new_refs)
+    }
+    if mask[SBM_OM_DSS] != 0u8 {
+        cap.om_dss = src.om_dss
+        cap.om_stencil_ref = src.om_stencil_ref
+        push_nonzero(src.om_dss, mut new_refs)
+    }
+    if mask[SBM_RS_STATE] != 0u8 {
+        cap.rs_state = src.rs_state
+        push_nonzero(src.rs_state, mut new_refs)
+    }
+    if mask[SBM_RS_VIEWPORTS] != 0u8 {
+        cap.rs_viewports = clone_vp_vec(src.rs_viewports.view_of())
+    }
+    if mask[SBM_RS_SCISSORS] != 0u8 {
+        cap.rs_scissors = clone_rect_vec(src.rs_scissors.view_of())
+    }
+    if mask[SBM_PREDICATION] != 0u8 {
+        cap.predicate = src.predicate
+        cap.predicate_value = src.predicate_value
+        push_nonzero(src.predicate, mut new_refs)
+    }
+    cap
+}
+
+priv fn apply_masked_stage_array(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    d11_ctx: u64,
+    tmp_va: u64,
+    stage: u32,
+    kind_code: u32,
+    mask: [u8; 76],
+    off: u64,
+    count: u64,
+    vals: [u64],
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    for i in 0u64..count {
+        if sb_bit(mask, off, i) {
+            port_guest_mem.GuestMemSys.wr_u64(tmp_va, vals[i])
+            dev_set_stage_array(mut d10, mut d11, dev_va, d11_ctx, stage, kind_code, i.to_u32(), 1u32, tmp_va)
+        }
+    }
+}
+
+priv fn sb_bind_call(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    dev_va: u64,
+    d11_ctx: u64,
+    is_10_1: bool,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let a = win32_d3d11.Win64Args.from_host_call(dev_va, rdx, r8, r9, 0u64)
+    let _ = dispatch_device_bind_draw(mut d10, mut d11, dev_va, d11_ctx, is_10_1, slot, a)
+}
+
+/// `D3D10CreateStateBlock(pDevice, pStateBlockMask, ppStateBlock) -> HRESULT`.
+pub fn d3d10_create_state_block(
+    mut d10: D3d10State,
+    d11: win32_d3d11.D3d11State,
+    device_va: u64,
+    mask_va: u64,
+    pp_state_block: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_state_block) {
+        return E_INVALIDARG
+    }
+    if d10.destroyed || d11.destroyed {
+        return DXGI_ERROR_DEVICE_REMOVED
+    }
+    if device_va == 0u64 || mask_va == 0u64 || !is_valid_guest_span(mask_va, D3D10_STATE_BLOCK_MASK_SIZE) {
+        return E_INVALIDARG
+    }
+    if resolve_device_pair(d10, device_va).is_none() {
+        return E_INVALIDARG
+    }
+    let mask: [u8; 76] = [0u8; 76]
+    port_guest_mem.GuestMemSys.read_into(mask_va, mut mask, D3D10_STATE_BLOCK_MASK_SIZE)
+    let data = StateBlockData { device_va, mask, saved: new_d3d10_bindings() }
+    let .Some(sb_va) = alloc_com_object(mut d10, .StateBlock, .StateBlock(move data)) else {
+        return E_OUTOFMEMORY
+    }
+    let _ = com_add_ref_inner(mut d10, device_va)
+    let _ = guest_wr_u64(pp_state_block, sb_va)
+    S_OK
+}
+
+priv fn sb_capture(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    this_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(sb_id) = resolve_com_id(d10, this_va) else { return E_INVALIDARG }
+    let .Some(sb_entry) = com_take(mut d10, sb_id) else { return E_INVALIDARG }
+    let (dev_va, mask): (u64, [u8; 76]) = match sb_entry.payload {
+        .StateBlock(sb) => (sb.device_va, sb.mask)
+        _ => {
+            com_put(mut d10, sb_id, move sb_entry)
+            return E_INVALIDARG
+        }
+    }
+    com_put(mut d10, sb_id, move sb_entry)
+
+    let .Some(dev_id) = resolve_com_id(d10, dev_va) else { return E_FAIL }
+    let .Some(dev_entry) = com_take(mut d10, dev_id) else { return E_FAIL }
+    let new_refs: Vec<u64> = []
+    let cap: D3d10Bindings = match dev_entry.payload {
+        .Device(dd) => capture_masked_bindings(dd.bindings, mask, mut new_refs)
+        _ => {
+            com_put(mut d10, dev_id, move dev_entry)
+            return E_FAIL
+        }
+    }
+    com_put(mut d10, dev_id, move dev_entry)
+
+    for i in 0u64..new_refs.len() {
+        let _ = com_add_ref_inner(mut d10, new_refs[i])
+    }
+
+    let old_refs: Vec<u64> = []
+    let .Some(sb_entry2) = com_take(mut d10, sb_id) else {
+        for i in 0u64..new_refs.len() {
+            let _ = com_release_inner(mut d10, mut d11, new_refs[i])
+        }
+        return E_FAIL
+    }
+    match move sb_entry2.payload {
+        .StateBlock(sb) => {
+            let prev = std.mem.replace(mut sb.saved, move cap)
+            collect_bindings_objects(prev, mut old_refs)
+            sb_entry2.payload = .StateBlock(move sb)
+        }
+        other => {
+            sb_entry2.payload = move other
+        }
+    }
+    com_put(mut d10, sb_id, move sb_entry2)
+
+    for i in 0u64..old_refs.len() {
+        let _ = com_release_inner(mut d10, mut d11, old_refs[i])
+    }
+    S_OK
+}
+
+priv fn sb_apply(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    this_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(sb_id) = resolve_com_id(d10, this_va) else { return E_INVALIDARG }
+    let .Some(sb_entry) = com_take(mut d10, sb_id) else { return E_INVALIDARG }
+    let (dev_va, mask, saved): (u64, [u8; 76], D3d10Bindings) = match sb_entry.payload {
+        .StateBlock(sb) => (sb.device_va, sb.mask, clone_d3d10_bindings(sb.saved))
+        _ => {
+            com_put(mut d10, sb_id, move sb_entry)
+            return E_INVALIDARG
+        }
+    }
+    com_put(mut d10, sb_id, move sb_entry)
+
+    let .Some((_, d11_ctx, _, is_10_1)) = resolve_device_pair(d10, dev_va) else { return E_FAIL }
+    let .Some(scr) = ensure_scratch(mut d10) else { return E_OUTOFMEMORY }
+    let tmp = scr + SCR_SB_TMP
+
+    if mask[SBM_VS] != 0u8 { dev_set_shader(mut d10, mut d11, dev_va, d11_ctx, 0u32, saved.vs) }
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 0u32, 0u32, mask, SBM_VS_CBS, D3D10_CB_SLOT_COUNT, saved.vs_cbs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 0u32, 1u32, mask, SBM_VS_SRVS, D3D10_SRV_SLOT_COUNT, saved.vs_srvs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 0u32, 2u32, mask, SBM_VS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, saved.vs_samplers.view_of())
+
+    if mask[SBM_GS] != 0u8 { dev_set_shader(mut d10, mut d11, dev_va, d11_ctx, 3u32, saved.gs) }
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 3u32, 0u32, mask, SBM_GS_CBS, D3D10_CB_SLOT_COUNT, saved.gs_cbs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 3u32, 1u32, mask, SBM_GS_SRVS, D3D10_SRV_SLOT_COUNT, saved.gs_srvs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 3u32, 2u32, mask, SBM_GS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, saved.gs_samplers.view_of())
+
+    if mask[SBM_PS] != 0u8 { dev_set_shader(mut d10, mut d11, dev_va, d11_ctx, 1u32, saved.ps) }
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 1u32, 0u32, mask, SBM_PS_CBS, D3D10_CB_SLOT_COUNT, saved.ps_cbs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 1u32, 1u32, mask, SBM_PS_SRVS, D3D10_SRV_SLOT_COUNT, saved.ps_srvs.view_of())
+    apply_masked_stage_array(mut d10, mut d11, dev_va, d11_ctx, tmp, 1u32, 2u32, mask, SBM_PS_SAMPLERS, D3D10_SAMPLER_SLOT_COUNT, saved.ps_samplers.view_of())
+
+    if mask[SBM_IA_IL] != 0u8 {
+        sb_bind_call(mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_IA_SET_INPUT_LAYOUT, saved.ia_il, 0u64, 0u64)
+    }
+    for i in 0u64..D3D10_IA_VB_SLOT_COUNT {
+        if sb_bit(mask, SBM_IA_VBS, i) {
+            port_guest_mem.GuestMemSys.wr_u64(tmp, saved.ia_vbs[i])
+            port_guest_mem.GuestMemSys.wr_u32(tmp + 8u64, saved.ia_vb_strides[i])
+            port_guest_mem.GuestMemSys.wr_u32(tmp + 12u64, saved.ia_vb_offsets[i])
+            dev_ia_set_vertex_buffers(
+                mut d10, mut d11, dev_va, d11_ctx, is_10_1, i.to_u32(), 1u32, tmp, tmp + 8u64, tmp + 12u64,
+            )
+        }
+    }
+    if mask[SBM_IA_IB] != 0u8 {
+        sb_bind_call(
+            mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_IA_SET_INDEX_BUFFER,
+            saved.ia_ib, saved.ia_ib_format.to_u64(), saved.ia_ib_offset.to_u64(),
+        )
+    }
+    if mask[SBM_IA_TOPO] != 0u8 {
+        sb_bind_call(
+            mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_IA_SET_PRIMITIVE_TOPOLOGY,
+            saved.ia_topology.to_u64(), 0u64, 0u64,
+        )
+    }
+    if mask[SBM_OM_RTVS] != 0u8 {
+        for i in 0u64..D3D10_RTV_SLOT_COUNT {
+            port_guest_mem.GuestMemSys.wr_u64(tmp + i * 8u64, saved.om_rtvs[i])
+        }
+        dev_om_set_render_targets(mut d10, mut d11, dev_va, d11_ctx, D3D10_RTV_SLOT_COUNT.to_u32(), tmp, saved.om_dsv)
+    }
+    if mask[SBM_OM_BLEND] != 0u8 {
+        for i in 0u64..4u64 {
+            port_guest_mem.GuestMemSys.wr_u32(tmp + i * 4u64, saved.om_blend_factor[i])
+        }
+        sb_bind_call(
+            mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_OM_SET_BLEND_STATE,
+            saved.om_blend, tmp, saved.om_sample_mask.to_u64(),
+        )
+    }
+    if mask[SBM_OM_DSS] != 0u8 {
+        sb_bind_call(
+            mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_OM_SET_DEPTH_STENCIL_STATE,
+            saved.om_dss, saved.om_stencil_ref.to_u64(), 0u64,
+        )
+    }
+    if mask[SBM_RS_STATE] != 0u8 {
+        sb_bind_call(mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_RS_SET_STATE, saved.rs_state, 0u64, 0u64)
+    }
+    if mask[SBM_RS_VIEWPORTS] != 0u8 {
+        let n = saved.rs_viewports.len()
+        for i in 0u64..n {
+            let _ = write_d10_viewport(saved.rs_viewports[i], tmp + i * D3D10_VIEWPORT_SIZE)
+        }
+        dev_rs_set_viewports(mut d10, mut d11, dev_va, d11_ctx, n.to_u32(), if n > 0u64 { tmp } else { 0u64 })
+    }
+    if mask[SBM_RS_SCISSORS] != 0u8 {
+        let n = saved.rs_scissors.len()
+        for i in 0u64..n {
+            let _ = write_d10_rect(saved.rs_scissors[i], tmp + i * D3D10_RECT_SIZE)
+        }
+        dev_rs_set_scissors(mut d10, mut d11, dev_va, d11_ctx, n.to_u32(), if n > 0u64 { tmp } else { 0u64 })
+    }
+    if mask[SBM_PREDICATION] != 0u8 {
+        sb_bind_call(
+            mut d10, mut d11, dev_va, d11_ctx, is_10_1, DEV10_SET_PREDICATION,
+            saved.predicate, saved.predicate_value.to_u64(), 0u64,
+        )
+    }
+    S_OK
+}
+
+priv fn sb_release_all_device_objects(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    this_va: u64,
+) -> i32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let .Some(sb_id) = resolve_com_id(d10, this_va) else { return E_INVALIDARG }
+    let .Some(sb_entry) = com_take(mut d10, sb_id) else { return E_INVALIDARG }
+    let old_refs: Vec<u64> = []
+    match move sb_entry.payload {
+        .StateBlock(sb) => {
+            clear_bindings_objects(mut sb.saved, mut old_refs)
+            sb_entry.payload = .StateBlock(move sb)
+        }
+        other => {
+            sb_entry.payload = move other
+            com_put(mut d10, sb_id, move sb_entry)
+            return E_INVALIDARG
+        }
+    }
+    com_put(mut d10, sb_id, move sb_entry)
+    for i in 0u64..old_refs.len() {
+        let _ = com_release_inner(mut d10, mut d11, old_refs[i])
+    }
+    S_OK
+}
+
+priv fn sb_get_device(
+    mut d10: D3d10State,
+    this_va: u64,
+    pp_device: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !init_req_out_ptr(pp_device) {
+        return E_INVALIDARG
+    }
+    let .Some(sb_id) = resolve_com_id(d10, this_va) else { return E_INVALIDARG }
+    let dev_va: u64 = if d10.com_slots[sb_id.slot.to_u64()].entry is .Some(e) && e.payload is .StateBlock(sb) {
+        sb.device_va
+    } else {
+        return E_INVALIDARG
+    }
+    if dev_va == 0u64 || resolve_com_id(d10, dev_va).is_none() {
+        return E_FAIL
+    }
+    let _ = com_add_ref_inner(mut d10, dev_va)
+    let _ = guest_wr_u64(pp_device, dev_va)
+    S_OK
+}
+
+priv fn dispatch_state_block_slot(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    slot: u64,
+    a: win32_d3d11.Win64Args,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    if slot < 3u64 {
+        return dispatch_iunknown_slot(mut d10, mut d11, slot, a)
+    }
+    match slot {
+        SB_SLOT_CAPTURE => hresult_to_rax(sb_capture(mut d10, mut d11, a.rcx))
+        SB_SLOT_APPLY => hresult_to_rax(sb_apply(mut d10, mut d11, a.rcx))
+        SB_SLOT_RELEASE_ALL_DEVICE_OBJECTS => hresult_to_rax(sb_release_all_device_objects(mut d10, mut d11, a.rcx))
+        SB_SLOT_GET_DEVICE => hresult_to_rax(sb_get_device(mut d10, a.rcx, a.rdx))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}

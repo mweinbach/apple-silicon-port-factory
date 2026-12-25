@@ -100,6 +100,31 @@ priv fn pp_escape_string_literal(text: str) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
 }
 
+priv fn pp_unescape_string_literal(raw: [u8], a: u64, b: u64) -> str fails { ToolError } {
+    if b <= a {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        let c = raw[i]
+        if c == '\\' && i + 1u64 < b {
+            let esc = raw[i + 1u64]
+            if esc == '\\' || esc == '"' {
+                out.push_byte(esc)
+            } else {
+                out.push_byte('\\')
+                out.push_byte(esc)
+            }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    pp_bytes_to_str(move out)?
+}
+
 priv fn pp_push_checked(mut out: std.bytes.Bytes, text: [u8], file: str, line: u64) fails { ToolError } {
     if out.len() + text.len() > PP_MAX_OUTPUT_BYTES {
         fail pp_err(file, line, "preprocessed output exceeds 32 MiB limit")
@@ -1271,7 +1296,7 @@ priv fn pp_process_unit(
                     if end_q < p + 2u64 || er[end_q - 1u64] != '"' {
                         fail pp_err(state.cur_file, state.cur_line, "unterminated filename in #line")
                     }
-                    state.cur_file = pp_slice_str(er, p + 1u64, end_q - 1u64)?
+                    state.cur_file = pp_unescape_string_literal(er, p + 1u64, end_q - 1u64)?
                 }
                 pp_emit_line_marker(mut state, new_line, state.cur_file.clone())?
                 state.cur_line = new_line

@@ -35,7 +35,7 @@ pub const COM_BLOB_BASE_INDEX: u64 = 0x100
 /// Exact `<d3dcommon.h>` vtable slot count for `ID3D10Blob : IUnknown`.
 pub const BLOB_VTABLE_SLOTS: u64 = 5
 /// Exclusive upper bound token index across all exports and COM method slots.
-pub const COM_DISPATCH_END_INDEX: u64 = COM_RUNTIME_END_INDEX
+pub const COM_DISPATCH_END_INDEX: u64 = COM_REFL_END_INDEX
 /// Exclusive upper bound of the default synthetic dispatch band.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (COM_DISPATCH_END_INDEX * DISPATCH_STRIDE)
 
@@ -236,6 +236,10 @@ pub struct D3d10State {
     priv free_blobs: Vec<u32>
     priv objects: Map<u64, BlobRef>
     priv live_blobs: u64
+    priv refl_slots: Vec<ReflSlot>
+    priv refl_free: Vec<u32>
+    priv refl_objects: Map<u64, ReflObjRef>
+    priv live_reflections: u64
     priv scratch_va: u64
     priv scratch_len: u64
     priv com_arenas: Vec<ComArena>
@@ -290,6 +294,7 @@ pub fn D3d10State.with_dispatch_base(
             port_guest_mem.wr_u64(page_va + VTABLE_OFF_BLOB + slot * 8u64, token)?
         }
         populate_runtime_vtables(page_va, dispatch_base, dispatch_stride)?
+        populate_reflect_vtables_and_sentinels(page_va, dispatch_base, dispatch_stride)?
     }
     if init_res is .Err(e) {
         let _ = (try port_guest_mem.vm_free(page_va, page_len)).is_ok()
@@ -310,6 +315,9 @@ pub fn D3d10State.with_dispatch_base(
         }
     }
 
+    let refl_objects: Map<u64, ReflObjRef> = Map.new()
+    init_reflect_sentinels(page_va, mut refl_objects)
+
     D3d10State {
         dispatch_base
         dispatch_stride
@@ -321,6 +329,10 @@ pub fn D3d10State.with_dispatch_base(
         free_blobs: Vec.new()
         objects: Map.new()
         live_blobs: 0u64
+        refl_slots: Vec.new()
+        refl_free: Vec.new()
+        refl_objects: move refl_objects
+        live_reflections: 0u64
         scratch_va: 0u64
         scratch_len: 0u64
         com_arenas: Vec.new()
@@ -358,6 +370,11 @@ pub fn D3d10State.live_blob_count(state: D3d10State) -> u64 {
     state.live_blobs
 }
 
+/// Return the number of currently live `ID3D10ShaderReflection` instances.
+pub fn D3d10State.live_reflection_count(state: D3d10State) -> u64 {
+    state.live_reflections
+}
+
 /// Return `true` after `D3d10State.destroy()` has run.
 pub fn D3d10State.is_destroyed(state: D3d10State) -> bool {
     state.destroyed
@@ -382,9 +399,12 @@ pub fn D3d10State.com_vtable_va(state: D3d10State, kind: ComKind) -> u64 {
     runtime_vtable_va(state, kind)
 }
 
-/// Return `true` iff `obj_va` is a live D3D10 runtime COM object or `ID3D10Blob`.
+/// Return `true` iff `obj_va` is a live D3D10 runtime COM object, reflection
+/// object/sentinel, or `ID3D10Blob`.
 pub fn D3d10State.owns_d3d10_object(state: D3d10State, obj_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    resolve_com_id(state, obj_va).is_some() || resolve_blob(state, obj_va).is_some()
+    resolve_com_id(state, obj_va).is_some()
+        || resolve_blob(state, obj_va).is_some()
+        || (!state.destroyed && state.refl_objects.contains(obj_va))
 }
 
 /// Return the backing `ID3D11Device` VA for a live `ID3D10Device` / `ID3D10Device1`
@@ -459,6 +479,10 @@ pub fn D3d10State.destroy(mut state: D3d10State) needs { port_guest_mem.GuestMem
     state.blobs.clear()
     state.free_blobs.clear()
     state.live_blobs = 0u64
+    state.refl_objects.clear()
+    state.refl_slots.clear()
+    state.refl_free.clear()
+    state.live_reflections = 0u64
     let _ = (try state.heap.destroy()).is_ok()
     if state.static_page_va != 0u64 && state.static_page_len != 0u64 {
         let _ = (try port_guest_mem.vm_free(state.static_page_va, state.static_page_len)).is_ok()
@@ -702,6 +726,14 @@ priv fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.G
     if !is_valid_guest_span(addr, n) { return false }
     if n > 0u64 {
         port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+priv fn guest_zero(addr: u64, n: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.zero(addr, n)
     }
     true
 }

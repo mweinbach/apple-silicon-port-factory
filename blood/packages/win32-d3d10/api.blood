@@ -15,6 +15,44 @@ priv const MAX_NAME_BYTES: u64 = 4096
 /// `D3D_DISASM_ENABLE_COLOR_CODE` (`1`).
 priv const D3D_DISASM_ENABLE_COLOR_CODE: u32 = 1
 
+/// `D3D10_INCLUDE_TYPE` constants (`<d3d10shader.h>`).
+pub const D3D10_INCLUDE_LOCAL: u32 = 0
+pub const D3D10_INCLUDE_SYSTEM: u32 = 1
+
+/// Optional guest `ID3D10Include::Open` callback hook for `D3D10CompileShader`
+/// and `D3D10PreprocessShader`.
+pub service IncludeHook default IncludeHook.Unavailable {
+    fn open(include_va: u64, include_type: u32, file_name: str, parent_file: str) -> Result<Vec<u8>, i32>
+}
+
+/// Default fail-closed `IncludeHook` returning `E_NOTIMPL`.
+pub layer IncludeHook.Unavailable: IncludeHook {
+    fn open(_include_va: u64, _include_type: u32, _file_name: str, _parent_file: str) -> Result<Vec<u8>, i32> {
+        .Err(E_NOTIMPL)
+    }
+}
+
+priv layer GuestIncludeResolver(include_va: u64): shader_tools.HlslIncludeResolver needs { IncludeHook } {
+    fn resolve(is_system: bool, file_name: str, parent_file: str) -> str fails { shader_tools.ToolError } {
+        if include_va == 0u64 {
+            fail .Unsupported { message: "cannot open include file '$file_name': pInclude is NULL" }
+        }
+        let inc_ty = if is_system { D3D10_INCLUDE_SYSTEM } else { D3D10_INCLUDE_LOCAL }
+        let bytes = match IncludeHook.open(include_va, inc_ty, file_name, parent_file) {
+            .Ok(b) => move b
+            .Err(hr) => {
+                if hr == E_NOTIMPL {
+                    fail .Unsupported { message: "cannot open include file '$file_name': include handler unavailable" }
+                }
+                fail .NotFound { message: "cannot open include file '$file_name'" }
+            }
+        }
+        try { std.text.from_utf8(bytes)? } catch {
+            std.Malformed { .. } => fail .InvalidInput { message: "include file '$file_name' is not valid UTF-8" }
+        }
+    }
+}
+
 /// `D3D10_DEVICE_STATE_TYPES` (`<d3d10effect.h>`).
 pub const D3D10_DST_SO_BUFFERS: u32 = 1
 pub const D3D10_DST_OM_RENDER_TARGETS: u32 = 2
@@ -209,17 +247,41 @@ pub fn d3d10_get_shader_debug_info(
     get_blob_part_impl(mut state, src_va, src_size, .DebugInfo, pp_out)
 }
 
-/// `D3D10PreprocessShader(pSrcData, SrcDataSize, pFileName, pDefines, pInclude, ppShaderText, ppErrorMsgs)`.
-pub fn d3d10_preprocess_shader(
+priv fn read_hlsl_source_utf8(src_va: u64, src_size: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    let src_bytes = match read_required_src(src_va, src_size) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    let n = src_bytes.len()
+    if n > 0u64 && src_bytes[n - 1u64] == 0u8 {
+        let _ = src_bytes.try_pop()
+    }
+    try { .Ok(std.text.from_utf8(src_bytes)?) } catch {
+        std.Malformed { .. } => .Err(E_INVALIDARG)
+    }
+}
+
+priv fn write_opt_error_blob(
+    mut state: D3d10State,
+    pp_error_msgs: u64,
+    msg: str,
+) needs { port_guest_mem.GuestMemSys } {
+    if pp_error_msgs != 0u64 && !msg.is_empty() && is_valid_guest_span(pp_error_msgs, 8u64) {
+        let _ = return_cstr_blob(mut state, msg, pp_error_msgs)
+    }
+}
+
+/// `D3D10PreprocessShader` with an active `IncludeHook` service.
+pub fn d3d10_preprocess_shader_with_include(
     mut state: D3d10State,
     src_va: u64,
     src_size: u64,
     file_name_va: u64,
     defines_va: u64,
-    _include_va: u64,
+    include_va: u64,
     pp_shader_text: u64,
     pp_error_msgs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IncludeHook } {
     zero_opt_out_ptr(pp_error_msgs)
     if !init_req_out_ptr(pp_shader_text) {
         return E_INVALIDARG
@@ -227,16 +289,9 @@ pub fn d3d10_preprocess_shader(
     if state.destroyed {
         return E_FAIL
     }
-    let src_bytes = match read_required_src(src_va, src_size) {
-        .Ok(b) => move b
+    let source = match read_hlsl_source_utf8(src_va, src_size) {
+        .Ok(s) => move s
         .Err(hr) => return hr
-    }
-    let n = src_bytes.len()
-    if n > 0u64 && src_bytes[n - 1u64] == 0u8 {
-        let _ = src_bytes.try_pop()
-    }
-    let source = try { std.text.from_utf8(src_bytes)? } catch {
-        std.Malformed { .. } => return E_INVALIDARG
     }
     let file_name: str = if file_name_va != 0u64 {
         match (try win32_rt_base.read_cstr_u8(file_name_va, MAX_NAME_BYTES)) {
@@ -250,17 +305,142 @@ pub fn d3d10_preprocess_shader(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    match (try shader_tools.preprocess_hlsl(source, file_name, defines.view_of())) {
+    let pp_res = provide { GuestIncludeResolver(include_va) } {
+        try shader_tools.preprocess_hlsl_with_resolver(source, file_name, defines.view_of())
+    }
+    match pp_res {
         .Ok(text) => return_cstr_blob(mut state, text, pp_shader_text)
         .Err(err) => {
-            if pp_error_msgs != 0u64 && is_valid_guest_span(pp_error_msgs, 8u64) {
-                let _ = return_cstr_blob(mut state, err.message(), pp_error_msgs)
-            }
+            write_opt_error_blob(mut state, pp_error_msgs, err.message())
             match err {
                 .Unsupported { .. } => E_NOTIMPL
                 _ => E_FAIL
             }
         }
+    }
+}
+
+/// `D3D10PreprocessShader(pSrcData, SrcDataSize, pFileName, pDefines, pInclude, ppShaderText, ppErrorMsgs)`.
+pub fn d3d10_preprocess_shader(
+    mut state: D3d10State,
+    src_va: u64,
+    src_size: u64,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    pp_shader_text: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { IncludeHook.Unavailable } {
+        d3d10_preprocess_shader_with_include(
+            mut state, src_va, src_size, file_name_va, defines_va, include_va, pp_shader_text, pp_error_msgs,
+        )
+    }
+}
+
+/// `D3D10CompileShader` (`<d3d10shader.h>`, 10 args) with an active `IncludeHook` service.
+///
+/// Preprocesses macros and `#include` directives via `shader_tools`, compiles
+/// via pure-Blood `hlsl_dxbc`, and returns a retail-signed DXBC `ID3D10Blob`
+/// on success or a NUL-terminated diagnostic `ID3D10Blob` on failure.
+pub fn d3d10_compile_shader_with_include(
+    mut state: D3d10State,
+    src_va: u64,
+    src_size: u64,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    function_name_va: u64,
+    profile_va: u64,
+    flags: u32,
+    pp_shader: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IncludeHook } {
+    zero_opt_out_ptr(pp_error_msgs)
+    if !init_req_out_ptr(pp_shader) {
+        return E_INVALIDARG
+    }
+    if state.destroyed {
+        return E_FAIL
+    }
+    if function_name_va == 0u64 || profile_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let source = match read_hlsl_source_utf8(src_va, src_size) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let file_name: str = if file_name_va != 0u64 {
+        match (try win32_rt_base.read_cstr_u8(file_name_va, MAX_NAME_BYTES)) {
+            .Ok(s) => move s
+            .Err(_) => return E_INVALIDARG
+        }
+    } else {
+        ""
+    }
+    let .Ok(entrypoint) = try win32_rt_base.read_cstr_u8(function_name_va, MAX_NAME_BYTES) else {
+        return E_INVALIDARG
+    }
+    let .Ok(profile) = try win32_rt_base.read_cstr_u8(profile_va, MAX_NAME_BYTES) else {
+        return E_INVALIDARG
+    }
+    if entrypoint.is_empty() || profile.is_empty() {
+        return E_INVALIDARG
+    }
+    let defines = match read_guest_defines(defines_va) {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let src_for_pp: str = match hlsl_dxbc.rootsig_sentinel_suffix(profile, entrypoint) {
+        .Some(suffix) => "$source\n$suffix\n"
+        .None => source.clone()
+    }
+    let pp_res = provide { GuestIncludeResolver(include_va) } {
+        try shader_tools.preprocess_hlsl_with_resolver(src_for_pp, file_name, defines.view_of())
+    }
+    let preprocessed = match pp_res {
+        .Ok(t) => move t
+        .Err(err) => {
+            write_opt_error_blob(mut state, pp_error_msgs, err.message())
+            return match err {
+                .Unsupported { .. } => E_NOTIMPL
+                _ => E_FAIL
+            }
+        }
+    }
+    let outcome = match (try hlsl_dxbc.compile(preprocessed, file_name, entrypoint, profile, flags)) {
+        .Ok(o) => move o
+        .Err(err) => {
+            write_opt_error_blob(mut state, pp_error_msgs, err.message())
+            return if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }
+        }
+    }
+    let hr = return_blob_vec(mut state, outcome.bytecode.view_of(), pp_shader)
+    if hr == S_OK && !outcome.warnings.is_empty() {
+        write_opt_error_blob(mut state, pp_error_msgs, outcome.warnings)
+    }
+    hr
+}
+
+/// `D3D10CompileShader(pSrcData, SrcDataSize, pFileName, pDefines, pInclude, pFunctionName, pProfile, Flags, ppShader, ppErrorMsgs)`.
+pub fn d3d10_compile_shader(
+    mut state: D3d10State,
+    src_va: u64,
+    src_size: u64,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    function_name_va: u64,
+    profile_va: u64,
+    flags: u32,
+    pp_shader: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { IncludeHook.Unavailable } {
+        d3d10_compile_shader_with_include(
+            mut state, src_va, src_size, file_name_va, defines_va, include_va,
+            function_name_va, profile_va, flags, pp_shader, pp_error_msgs,
+        )
     }
 }
 
