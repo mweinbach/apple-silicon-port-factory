@@ -1002,3 +1002,35 @@ test "dispatch registration stack args and state destroy" {
         port_guest_mem.vm_free(buf, len)?
     }
 }
+
+test "unmapped low guest pointers fail safely in guest helpers and SymLoadModuleEx" {
+    provide { port_guest_mem.GuestMemSys, DbgModuleHook.Empty } {
+        let state = DbgImmState.new()?
+        let (buf, len) = alloc_scratch()?
+        let bad = 0x1000u64
+        assert guest_rd_u8(bad).is_none()
+        assert guest_rd_u16(bad).is_none()
+        assert guest_rd_u32(bad).is_none()
+        assert guest_rd_u64(bad).is_none()
+        assert !guest_wr_u8(bad, 1u8)
+        assert !guest_wr_u32(bad, 1u32)
+        assert !guest_zero(bad, 16)
+        assert image_nt_header(bad) == 0
+        assert undecorate_symbol_name(bad, buf, 64u32, 0u32) == 0u32
+        assert undecorate_symbol_name_w(bad, buf, 64u32, 0u32) == 0u32
+        put_a(buf, "foo")
+        assert undecorate_symbol_name(buf, bad, 64u32, 0u32) == 0u32
+        put_w(buf + 64, "foo")
+        assert undecorate_symbol_name_w(buf + 64, bad, 64u32, 0u32) == 0u32
+
+        let proc = 0x51001u64
+        assert sym_initialize(mut state, proc, 0, WIN32_FALSE) == WIN32_TRUE
+        assert sym_load_module_ex(mut state, proc, 0, 0, 0, bad, 0u32, 0, 0u32) == bad
+        assert sym_get_search_path(state, proc, bad, 64u32) == WIN32_FALSE
+        assert sym_get_search_path_w(state, proc, bad, 64u32) == WIN32_FALSE
+        assert sym_cleanup(mut state, proc) == WIN32_TRUE
+
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}

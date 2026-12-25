@@ -414,54 +414,72 @@ pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1).is_some()
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if addr <= 0xFFFF || addr >= 0xFFFF_0000_0000_0000 { return false }
+    let .Some(last) = checked_add64(addr, len - 1) else { return false }
+    if last >= 0xFFFF_0000_0000_0000 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000
+        let .Some(next) = checked_add64(page_base, 0x1000) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Read a byte from raw guest address `addr` (unaligned-safe).
 pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+    if addr <= 0xFFFF || addr >= 0xFFFF_0000_0000_0000 { return .None }
+    (try port_guest_mem.probe_ld8(addr)).ok()
 }
 
 /// Read a little-endian `u16` from unaligned raw guest address `addr`.
 pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2) { return .None }
+    if !probe_guest_span(addr, 2, false) { return .None }
     .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
 }
 
 /// Read a little-endian `u32` from unaligned raw guest address `addr`.
 pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4) { return .None }
+    if !probe_guest_span(addr, 4, false) { return .None }
     .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
 }
 
 /// Read a little-endian `u64` from unaligned raw guest address `addr`.
 pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8) { return .None }
+    if !probe_guest_span(addr, 8, false) { return .None }
     .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
 }
 
 /// Write a byte to raw guest address `addr` (unaligned-safe).
 pub fn guest_wr_u8(addr: u64, val: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0 { return false }
+    if !probe_guest_span(addr, 1, true) { return false }
     port_guest_mem.GuestMemSys.wr_u8(addr, val)
     true
 }
 
 /// Write a little-endian `u16` to unaligned raw guest address `addr`.
 pub fn guest_wr_u16(addr: u64, val: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2) { return false }
+    if !probe_guest_span(addr, 2, true) { return false }
     port_guest_mem.GuestMemSys.wr_u16(addr, val)
     true
 }
 
 /// Write a little-endian `u32` to unaligned raw guest address `addr`.
 pub fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4) { return false }
+    if !probe_guest_span(addr, 4, true) { return false }
     port_guest_mem.GuestMemSys.wr_u32(addr, val)
     true
 }
 
 /// Write a little-endian `u64` to unaligned raw guest address `addr`.
 pub fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8) { return false }
+    if !probe_guest_span(addr, 8, true) { return false }
     port_guest_mem.GuestMemSys.wr_u64(addr, val)
     true
 }
@@ -469,7 +487,7 @@ pub fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMem
 /// Read `dst.len()` bytes from unaligned raw guest address `addr`.
 pub fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
     let n = dst.len()
-    if !is_valid_guest_span(addr, n) { return false }
+    if !probe_guest_span(addr, n, false) { return false }
     if n > 0 {
         port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
     }
@@ -479,7 +497,7 @@ pub fn guest_read_bytes(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem
 /// Write `src` to unaligned raw guest address `addr`.
 pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
     let n = src.len()
-    if !is_valid_guest_span(addr, n) { return false }
+    if !probe_guest_span(addr, n, true) { return false }
     if n > 0 {
         port_guest_mem.GuestMemSys.write_from(addr, src, n)
     }
@@ -488,7 +506,7 @@ pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.Gu
 
 /// Zero `len` bytes at raw guest address `addr`.
 pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, len) { return false }
+    if !probe_guest_span(addr, len, true) { return false }
     if len > 0 {
         port_guest_mem.GuestMemSys.zero(addr, len)
     }
@@ -496,13 +514,42 @@ pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSy
 }
 
 priv fn read_guest_cstr(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0 { return .None }
-    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+    if addr <= 0xFFFF || addr >= 0xFFFF_0000_0000_0000 { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .None }
+        let .Some(b) = guest_rd_u8(cur) else { return .None }
+        if b == 0u8 {
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+        out.push_byte(b)
+    }
+    .None
 }
 
 priv fn read_guest_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0 { return .None }
-    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+    if addr <= 0xFFFF || addr >= 0xFFFF_0000_0000_0000 { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..max_units {
+        let .Some(off) = checked_mul64(i, 2) else { return .None }
+        let .Some(cur) = checked_add64(addr, off) else { return .None }
+        let .Some(u) = guest_rd_u16(cur) else { return .None }
+        if u == 0u16 {
+            return (try win32_rt_base.utf16le_to_utf8_lossy(out.view_of())).ok()
+        }
+        out.push_u16_le(u)
+    }
+    .None
+}
+
+priv fn probe_trunc_write_bytes(addr: u64, cap_units: u64, text: str, wide: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if cap_units == 0 { return true }
+    let units = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
+    let take = if units < cap_units - 1 { units } else { cap_units - 1 }
+    let total_units = take + 1
+    let opt_bytes: Option<u64> = if wide { checked_mul64(total_units, 2) } else { .Some(total_units) }
+    let .Some(nbytes) = opt_bytes else { return false }
+    probe_guest_span(addr, nbytes, true)
 }
 
 priv fn alloc_guest_bytes(

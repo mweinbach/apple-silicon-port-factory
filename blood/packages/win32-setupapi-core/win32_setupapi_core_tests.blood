@@ -683,3 +683,29 @@ test "text71 paths75 txt98 and fixture host driver scanning" {
     state.destroy()
     }
 }
+
+test "unmapped low guest pointers are rejected by probed helpers and SetupApiCoreHost.Unavailable" {
+    provide { port_guest_mem.GuestMemSys, SetupApiCoreHost.Unavailable } {
+        let state = SetupApiCoreState.new()
+        let sc = alloc_test_buf(256u64)
+        let bad = 0x1000u64
+        assert !probe_guest_span(bad, 2u64, false)
+        assert !probe_guest_span(bad, 4u64, true)
+        assert guest_read_u16(bad).is_none()
+        assert !guest_write_u32(bad, 1u32)
+        assert guest_read_bytes_vec(bad, 8u64).is_none()
+
+        set_err(ERROR_SUCCESS)
+        assert api_inf_is_from_oem_location(bad, 1i32) == WIN32_FALSE
+        assert get_err() == ERROR_INVALID_PARAMETER
+        assert api_p_setup_get_os_loader_drive_and_path(1i32, sc.0, 64u32, bad) == ERROR_INVALID_PARAMETER
+        assert api_p_setup_get_os_loader_drive_and_path(1i32, bad, 16u32, sc.0) == ERROR_INVALID_PARAMETER
+        assert api_p_setup_get_version_datum(bad, sc.0) == 0u64
+        assert api_p_setup_get_version_datum(sc.0, bad) == 0u64
+        assert guest_read_str(bad, false).is_none()
+        assert guest_read_str(bad, true).is_none()
+
+        free_test_buf(sc)
+        state.destroy()
+    }
+}

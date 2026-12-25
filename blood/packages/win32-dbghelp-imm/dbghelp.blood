@@ -1104,7 +1104,10 @@ pub fn sym_get_module_info_64(
         set_last_error(ERROR_MOD_NOT_FOUND)
         return WIN32_FALSE
     }
-    let _ = guest_zero(info_va, sz.to_u64())
+    if !guest_zero(info_va, sz.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
     let _ = guest_wr_u32(info_va + 0x000, sz)
     let _ = guest_wr_u64(info_va + 0x008, m.base)
     let _ = guest_wr_u32(info_va + 0x010, m.size)
@@ -1158,7 +1161,10 @@ pub fn sym_get_module_info_w64(
         set_last_error(ERROR_MOD_NOT_FOUND)
         return WIN32_FALSE
     }
-    let _ = guest_zero(info_va, sz.to_u64())
+    if !guest_zero(info_va, sz.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
     let _ = guest_wr_u32(info_va + 0x000, sz)
     let _ = guest_wr_u64(info_va + 0x008, m.base)
     let _ = guest_wr_u32(info_va + 0x010, m.size)
@@ -1236,7 +1242,13 @@ pub fn sym_get_search_path(
         set_last_error(ERROR_INSUFFICIENT_BUFFER)
         return WIN32_FALSE
     }
-    match (try win32_rt_base.write_cstr_u8(buf_va, buf_len.to_u64(), state.sessions[sidx].search_path)) {
+    let sp = state.sessions[sidx].search_path
+    let need = sp.len() + 1
+    if need <= buf_len.to_u64() && !probe_guest_span(buf_va, need, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_cstr_u8(buf_va, buf_len.to_u64(), sp)) {
         .Ok(_) => {
             set_last_error(ERROR_SUCCESS)
             WIN32_TRUE
@@ -1267,7 +1279,13 @@ pub fn sym_get_search_path_w(
         set_last_error(ERROR_INSUFFICIENT_BUFFER)
         return WIN32_FALSE
     }
-    match (try win32_rt_base.write_wstr_u16(buf_va, buf_len.to_u64(), state.sessions[sidx].search_path)) {
+    let sp = state.sessions[sidx].search_path
+    let need = win32_rt_base.utf16_code_unit_len(sp) + 1
+    if need <= buf_len.to_u64() && !probe_guest_span(buf_va, need * 2, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match (try win32_rt_base.write_wstr_u16(buf_va, buf_len.to_u64(), sp)) {
         .Ok(_) => {
             set_last_error(ERROR_SUCCESS)
             WIN32_TRUE
@@ -1398,6 +1416,9 @@ priv fn write_symbol_info(
     let name_len_written: u32 = 0u32
     if max_name_len > 0u32 {
         let name_va = sym_va + SYMBOL_INFO_NAME_OFFSET
+        if !probe_trunc_write_bytes(name_va, max_name_len.to_u64(), display_name, wide) {
+            return false
+        }
         let written: u64 = if wide {
             match (try win32_rt_base.write_wstr_u16_trunc(name_va, max_name_len.to_u64(), display_name)) {
                 .Ok(out) => out.written
@@ -1522,6 +1543,10 @@ pub fn sym_get_sym_from_addr_64(
     let _ = guest_wr_u32(sym_va + 0x14, sym.flags)
     if max_len > 0u32 {
         let name_va = sym_va + IMAGEHLP_SYMBOL64_NAME_OFFSET
+        if !probe_trunc_write_bytes(name_va, max_len.to_u64(), display_name, false) {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
         if (try win32_rt_base.write_cstr_u8_trunc(name_va, max_len.to_u64(), display_name)).is_err() {
             set_last_error(ERROR_INVALID_PARAMETER)
             return WIN32_FALSE
@@ -2072,6 +2097,10 @@ pub fn undecorate_symbol_name(
         return 0u32
     }
     let decoded = undecorate_msvc_name(input, flags)
+    if !probe_trunc_write_bytes(output_va, max_len.to_u64(), decoded, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
     match (try win32_rt_base.write_cstr_u8_trunc(output_va, max_len.to_u64(), decoded)) {
         .Ok(out) => {
             set_last_error(ERROR_SUCCESS)
@@ -2100,6 +2129,10 @@ pub fn undecorate_symbol_name_w(
         return 0u32
     }
     let decoded = undecorate_msvc_name(input, flags)
+    if !probe_trunc_write_bytes(output_va, max_len.to_u64(), decoded, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
     match (try win32_rt_base.write_wstr_u16_trunc(output_va, max_len.to_u64(), decoded)) {
         .Ok(out) => {
             set_last_error(ERROR_SUCCESS)

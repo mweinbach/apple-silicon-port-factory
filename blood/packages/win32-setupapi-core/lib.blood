@@ -516,6 +516,24 @@ pub fn checked_va_span(base: u64, len: u64) -> bool {
     (try port_bytes.checked_add_u64(base, len)).is_ok()
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Ok(last) = (try port_bytes.checked_add_u64(addr, len - 1u64)) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Ok(next) = (try port_bytes.checked_add_u64(page_base, 0x1000u64)) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SetupApiCoreHost } {
     if len == 0u64 { return true }
     if !checked_va_span(addr, len) { return false }
@@ -524,13 +542,13 @@ pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SetupApi
 
 pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
     if dst.len() == 0u64 { return true }
-    if !checked_va_span(va, dst.len()) { return false }
+    if !probe_guest_span(va, dst.len(), false) { return false }
     (try port_guest_mem.read_into(va, mut dst)).is_ok()
 }
 
 pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
     if src.len() == 0u64 { return true }
-    if !checked_va_span(va, src.len()) { return false }
+    if !probe_guest_span(va, src.len(), true) { return false }
     (try port_guest_mem.write_from(va, src)).is_ok()
 }
 
@@ -572,7 +590,7 @@ pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemS
 
 pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     if len == 0u64 { return .Some(Vec.new()) }
-    if !checked_va_span(va, len) { return .None }
+    if !probe_guest_span(va, len, false) { return .None }
     let out = Vec.with_capacity(len)
     for _ in 0u64..len { out.push(0u8) }
     if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() {
@@ -583,18 +601,25 @@ pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { port_g
 
 pub fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
     if va == 0u64 { return .None }
-    if !mem_accessible(va, if wide { 2u64 } else { 1u64 }, false) { return .None }
     if wide {
-        match (try win32_rt_base.read_wstr_u16_lossy(va, MAX_GUEST_STR_LEN)) {
-            .Ok(s) => .Some(s)
-            .Err(_) => .None
-        }
-    } else {
-        match (try win32_rt_base.read_cstr_u8_lossy(va, MAX_GUEST_STR_LEN)) {
-            .Ok(s) => .Some(s)
-            .Err(_) => .None
-        }
+        let .Some(units) = guest_read_wide_units(va, MAX_GUEST_STR_LEN) else { return .None }
+        return .Some(wide_units_to_str(units.view_of()))
     }
+    let out = std.bytes.Bytes.new()
+    let last_page = std.u64.MAX
+    for i in 0u64..MAX_GUEST_STR_LEN {
+        let .Ok(addr) = (try port_bytes.checked_add_u64(va, i)) else { return .None }
+        let page = addr >> 12u64
+        if page != last_page {
+            if !mem_accessible(addr, 1u64, false) { return .None }
+            last_page = page
+        }
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .None }
+        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { return .None }
+        if b == 0u8 { return .Some(std.text.from_utf8_lossy(out.view_of())) }
+        out.push_byte(b)
+    }
+    .None
 }
 
 pub fn guest_read_str_nonempty(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
@@ -610,8 +635,9 @@ pub fn guest_read_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs 
     for i in 0u64..max_units {
         let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .None }
         let .Ok(addr) = (try port_bytes.checked_add_u64(va, off)) else { return .None }
+        let .Ok(hi) = (try port_bytes.checked_add_u64(addr, 1u64)) else { return .None }
         let page = addr >> 12u64
-        if page != last_page || ((addr + 1u64) >> 12u64) != page {
+        if page != last_page || (hi >> 12u64) != page {
             if !mem_accessible(addr, 2u64, false) { return .None }
             last_page = page
         }

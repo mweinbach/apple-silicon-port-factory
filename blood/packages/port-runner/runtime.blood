@@ -9101,6 +9101,126 @@ priv fn try_emulate_subpage_fault(
     .Resumed
 }
 
+priv fn fetch_insn_bytes_probed(
+    h: RunnerHandle,
+    rip: u64,
+    mut buf: [u8; 15],
+    ps: u64,
+    fault_addr: u64,
+) -> u64 needs { RunnerHostServices } {
+    let have: u64 = 0u64
+    while have < 15u64 {
+        let .Ok(va) = (try port_bytes.checked_add_u64(rip, have)) else { break }
+        if va <= 0xFFFFu64 || va >= 0xFFFF_0000_0000_0000u64 { break }
+        let .Ok(b) = (try port_guest_mem.probe_ld8(va)) else { break }
+        buf[have] = b
+        have += 1u64
+    }
+    if have == 0u64 {
+        return fetch_insn_bytes_subpage(h, rip, mut buf, ps, fault_addr, true)
+    }
+    have
+}
+
+/// Emulate a single read-only guest instruction targeting the architectural
+/// `KUSER_SHARED_DATA` page (`0x7FFE_0000..0x7FFE_1000`) against the runner's
+/// shadow page (`ri.atomics.kuser_va`) when Apple Silicon `__PAGEZERO` prevents
+/// mapping `0x7FFE_0000` directly. Writes, `LOCK`/RMW atomics, executes, and
+/// reads straddling outside `[0x7FFE_0000, 0x7FFE_1000)` return `false` so the
+/// caller reports `EXCEPTION_ACCESS_VIOLATION` (`0xC0000005`).
+priv fn try_emulate_kuser_read(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    ps: u64,
+    cpu_count: u32,
+) -> bool needs { RunnerHostServices } {
+    let kbase = win32_abi_core.KUSER_SHARED_DATA_VA
+    let kend = kbase + win32_abi_core.KUSER_SHARED_DATA_SIZE
+    if fault.fault_addr < kbase || fault.fault_addr >= kend {
+        return false
+    }
+    if is_write || fault.access_kind != .Read {
+        return false
+    }
+    let (kuser_va, kuser_is_direct) = std.sync.Shared.with(h.inner) { ri =>
+        (ri.atomics.kuser_va, ri.atomics.kuser_is_direct)
+    }
+    if kuser_va == 0u64 || kuser_is_direct {
+        return false
+    }
+    let buf: [u8; 15] = [0u8; 15]
+    let have = fetch_insn_bytes_probed(h, cpu.rip, mut buf, ps, fault.fault_addr)
+    if have == 0u64 {
+        return false
+    }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0..have], cpu.rip) else {
+        return false
+    }
+    if (insn.flags & (x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE | x86_ir.InsnFlags.LOCK)) != 0u32 {
+        return false
+    }
+    match insn.mnemonic {
+        .Lea | .Push | .Pop | .Call | .Ret | .Retf | .Enter | .Leave
+        | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq => return false
+        _ => {}
+    }
+    let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
+    ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
+    ictx.tso = true
+    let next_ip = cpu.rip + insn.len.to_u64()
+    let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+    let mem_count: u64 = 0u64
+    let mem_idx: u64 = 0u64
+    let mem_ea: u64 = 0u64
+    let mem_sz: u64 = 0u64
+    let found = false
+    for i in 0u64..n_ops {
+        if insn.ops[i].kind == .Mem {
+            mem_count += 1u64
+            let op = insn.ops[i]
+            let sz: u64 = if op.mem.size_bytes > 0u8 {
+                op.mem.size_bytes.to_u64()
+            } else if op.width_bits > 0u16 {
+                (op.width_bits.to_u64() + 7u64) / 8u64
+            } else {
+                8u64
+            }
+            let ea = x86_interp.eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+            if ea <= fault.fault_addr && fault.fault_addr - ea < sz {
+                mem_idx = i
+                mem_ea = ea
+                mem_sz = sz
+                found = true
+            }
+        }
+    }
+    if !found || mem_count != 1u64 || mem_sz == 0u64 || mem_sz > 64u64 {
+        return false
+    }
+    if mem_ea < kbase || mem_sz > kend - mem_ea {
+        return false
+    }
+    if insn_writes_mem_operand(insn, mem_idx) {
+        return false
+    }
+    maybe_refresh_kuser_throttled(h)
+    let alias_ea = kuser_va + (mem_ea - kbase)
+    let alias_insn = insn
+    alias_insn.addr_size_bits = 64u8
+    alias_insn.ops[mem_idx].mem.base = .None
+    alias_insn.ops[mem_idx].mem.index = .None
+    alias_insn.ops[mem_idx].mem.scale = 0u8
+    alias_insn.ops[mem_idx].mem.seg = .None
+    alias_insn.ops[mem_idx].mem.disp = alias_ea.cast_signed()
+    let step_res = try x86_interp.step_detail_with(mut cpu, alias_insn, ictx) { _ => false }
+    step_res is .Ok(.Step)
+}
+
 /// Route a caught synchronous hardware fault through `win32_ntdll.handle_access_fault`
 /// (`MEM_WRITE_WATCH` resume, `PAGE_GUARD`, subpage alias emulation) and Win64
 /// SEH/VEH dispatch. Returns `.None` when execution should resume at `cpu.rip`,
@@ -9129,6 +9249,11 @@ priv fn handle_guest_hw_fault(
     }
     set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
     if (fault.sig == port_signals.SIGSEGV || fault.sig == port_signals.SIGBUS) && fault.fault_addr != 0u64 {
+        if try_emulate_kuser_read(h, mut cpu, fault, is_write, teb, sentinel, ps, burst_cpu_count) {
+            extra_steps += 1u64
+            consec_faults = 0u32
+            return .None
+        }
         let vm_res: win32_ntdll.FaultResolution = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
             let r = win32_ntdll.handle_access_fault(mut nt.vm, fault.fault_addr, is_write)
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }

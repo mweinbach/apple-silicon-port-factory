@@ -5931,6 +5931,31 @@ test "wave W4-W5 staticlib shard wiring: 4 shards, 619 DLLs, probe bounds, DataP
         assert lr_out is .Continue(0u64)
         assert win32_rt_base.tls_get_last_error() == 998u32
 
+        // Cross-shard guard-page recovery for FindFirstUrlCacheEntryA (PROT_NONE -> ERROR_INVALID_PARAMETER = 87).
+        let .FnPtr(ff_cache_va) = mapper.registry.resolve_name("wininet.dll", "FindFirstUrlCacheEntryA")? else {
+            assert false
+            return
+        }
+        let ff_out = dispatch_wave_shard_handle(
+            WSHARD_4, w2.wave4, ff_cache_va,
+            guard_va, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+        assert ff_out is .Continue(0u64)
+        assert win32_rt_base.tls_get_last_error() == 87u32
+
+        // Direct-package PROT_NONE guard recovery for setupapi!InfIsFromOemLocation and dbghelp!SymLoadModuleEx.
+        provide { win32_setupapi_core.SetupApiCoreHost.Unavailable } {
+            assert win32_setupapi_core.api_inf_is_from_oem_location(guard_va, 1i32) == 0i32
+            assert win32_rt_base.tls_get_last_error() == 87u32
+        }
+        let dbg_st = win32_dbghelp_imm.DbgImmState.new()?
+        defer dbg_st.destroy()
+        provide { win32_dbghelp_imm.DbgModuleHook.Empty } {
+            assert win32_dbghelp_imm.sym_initialize(mut dbg_st, 0x51u64, 0u64, 0i32) == 1i32
+            assert win32_dbghelp_imm.sym_load_module_ex(mut dbg_st, 0x51u64, 0u64, 0u64, 0u64, guard_va, 0u32, 0u64, 0u32) == guard_va
+        }
+
         // Reverse-order destroy invalidates all 4 handles and double-destroy is a safe no-op.
         let h4 = w2.wave4
         let h5a = w2.wave5a
@@ -5945,5 +5970,95 @@ test "wave W4-W5 staticlib shard wiring: 4 shards, 619 DLLs, probe bounds, DataP
         assert !w45_contains_va(WSHARD_5A, h5a, msctf_vt)
         assert !w45_contains_va(WSHARD_5C, h5c, atl_va)
         destroy_w45_handles(h4, h5a, h5b, h5c)
+    }
+}
+
+test "KUSER_SHARED_DATA shadow reads succeed and writes/RMW/straddle/exec fault in JIT and interp" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        Wave4Ffi,
+        Wave5aFfi,
+        Wave5bFfi,
+        Wave5cFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-kuser-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let drive_c = std.path.join(tmp.path(), "drive_c")
+
+        // Reads 0x7FFE02E4 (u32 == 0), 0x7FFE0338 (u64 == 0), 0x7FFE026C (NtMajorVersion == 10),
+        // 0x7FFE0004 (TickCountMultiplier == 0x0FA00000), 0x7FFE0330 (Cookie != 0),
+        // 0x7FFE0320 (TickCount via SIB disp32), and 0x7FFE02E4 (via SIB disp32), then ExitProcess(ecx).
+        let rd_code: Vec<u8> = [
+            0x48u8, 0x83u8, 0xECu8, 0x28u8,                                     // sub rsp, 0x28
+            0xB8u8, 0xE4u8, 0x02u8, 0xFEu8, 0x7Fu8,                             // mov eax, 0x7FFE02E4
+            0x8Bu8, 0x08u8,                                                     // mov ecx, [rax]
+            0xB8u8, 0x38u8, 0x03u8, 0xFEu8, 0x7Fu8,                             // mov eax, 0x7FFE0338
+            0x48u8, 0x0Bu8, 0x08u8,                                             // or rcx, [rax]
+            0x44u8, 0x8Bu8, 0x04u8, 0x25u8, 0xE4u8, 0x02u8, 0xFEu8, 0x7Fu8,     // mov r8d, [0x7FFE02E4]
+            0x4Cu8, 0x09u8, 0xC1u8,                                             // or rcx, r8
+            0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x20u8, 0x03u8, 0xFEu8, 0x7Fu8,     // mov rax, [0x7FFE0320]
+            0xB8u8, 0x6Cu8, 0x02u8, 0xFEu8, 0x7Fu8,                             // mov eax, 0x7FFE026C
+            0x03u8, 0x08u8,                                                     // add ecx, [rax]
+            0xB8u8, 0x04u8, 0x00u8, 0xFEu8, 0x7Fu8,                             // mov eax, 0x7FFE0004
+            0x81u8, 0x38u8, 0x00u8, 0x00u8, 0xA0u8, 0x0Fu8,                     // cmp dword ptr [rax], 0x0FA00000
+            0x0Fu8, 0x95u8, 0xC2u8,                                             // setne dl
+            0x00u8, 0xD1u8,                                                     // add cl, dl
+            0xB8u8, 0x30u8, 0x03u8, 0xFEu8, 0x7Fu8,                             // mov eax, 0x7FFE0330
+            0x83u8, 0x38u8, 0x00u8,                                             // cmp dword ptr [rax], 0
+            0x0Fu8, 0x94u8, 0xC2u8,                                             // sete dl
+            0x00u8, 0xD1u8,                                                     // add cl, dl
+        ]
+        let next_rva = 0x1000u32 + rd_code.len().to_u32() + 6u32
+        rd_code.push(0xFFu8)
+        rd_code.push(0x15u8)
+        push_u32_le(mut rd_code, TEST_IAT_RVA - next_rva)
+        rd_code.push(0xCCu8)
+        let k32_syms: Vec<str> = ["ExitProcess"]
+        let (rd_pe, _) = build_synthetic_pe(rd_code.view_of(), [("kernel32.dll", move k32_syms)], [])
+        let rd_path = std.path.join(tmp.path(), "kuser_read.exe")
+        std.sys.Fs.write(rd_path, rd_pe)?
+        let r_jit = run_args(["--pe", rd_path.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+        assert r_jit.exit_code == 10u8
+        let r_int = run_args(["--pe", rd_path, "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
+        assert r_int.exit_code == 10u8
+
+        // Reject writes, non-atomic RMW, LOCK RMW, cross-end straddle reads, and execute faults.
+        let bad_cases: Vec<(str, Vec<u8>)> = [
+            ("wr.exe", [0xB8u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8, 0xC7u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]),
+            ("rmw.exe", [0xB8u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8, 0x83u8, 0x00u8, 0x01u8, 0xC3u8]),
+            ("lock.exe", [0xB8u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8, 0xF0u8, 0x0Fu8, 0xC1u8, 0x00u8, 0xC3u8]),
+            ("straddle.exe", [0xB8u8, 0xFCu8, 0x0Fu8, 0xFEu8, 0x7Fu8, 0x48u8, 0x8Bu8, 0x00u8, 0xC3u8]),
+            ("exec.exe", [0xB8u8, 0x00u8, 0x00u8, 0xFEu8, 0x7Fu8, 0xFFu8, 0xE0u8]),
+        ]
+        for (fname, code) in bad_cases {
+            let (pe, _) = build_synthetic_pe(code.view_of(), [], [])
+            let fp = std.path.join(tmp.path(), fname)
+            std.sys.Fs.write(fp, pe)?
+            let oj = run_args(["--pe", fp.clone(), "--drive-c", drive_c.clone(), "--jit"], RunnerEnv {})
+            assert oj.exit_code == EXIT_FAULT
+            assert oj.stderr.contains("0xc0000005")
+            let oi = run_args(["--pe", fp, "--drive-c", drive_c.clone(), "--no-jit"], RunnerEnv {})
+            assert oi.exit_code == EXIT_FAULT
+            assert oi.stderr.contains("0xc0000005")
+        }
     }
 }

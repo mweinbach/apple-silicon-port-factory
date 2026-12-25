@@ -639,3 +639,26 @@ test "upload webdav ftp and gopher plus loopback transport" {
         }
     }
 }
+
+test "unmapped low guest pointers fail safely in guest_rd_u8 and FindFirstUrlCacheEntryA" {
+    provide { port_guest_mem.GuestMemSys, WininetExtHost.Unavailable } {
+        let st = WininetExtState.new()?
+        defer st.destroy()
+        let buf = t_alloc()
+        defer t_free(buf)
+        let bad = 0x1000u64
+        assert guest_rd_u8(bad).is_none()
+        assert guest_rd_u16(bad).is_none()
+        assert guest_rd_u32(bad).is_none()
+        assert guest_rd_u64(bad).is_none()
+        assert !guest_wr_u8(bad, 1u8)
+        assert !guest_wr_u32(bad, 1u32)
+        assert guest_read_vec(bad, 8u64).is_none()
+        assert guest_rd_systemtime(bad).is_none()
+
+        set_last_error(ERROR_SUCCESS)
+        assert t_call(mut st, "FindFirstUrlCacheEntryA", t_a3(bad, buf, buf + 256u64)) == 0u64
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        assert t_call(mut st, "InternetTimeToSystemTimeA", t_a2(bad, buf)) == 0u64
+    }
+}
