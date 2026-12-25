@@ -3603,6 +3603,44 @@ priv fn bump_module_ref_count(mut lm: port_mapper.LoadedModule) {
     }
 }
 
+priv fn map_guest_dll_with_static_hint(
+    h: RunnerHandle,
+    base_name: str,
+    win_dir: str,
+    data: [u8],
+    dirs: [str],
+) -> Result<(u64, u32, str, str, bool), str> needs { RunnerHostServices, std.sys.Fs } {
+    let (aot_on, aot_pol) = with_aot_rt(h) { mut rt => (rt.enabled, rt.load_policy) }
+    let hint_base: Option<u64> = if aot_on { find_static_aot_forced_base(base_name, data, aot_pol) } else { .None }
+    let norm_key = pe_image.normalize_dll_name(base_name)
+    with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+        let win_full = join_win_dir_file(win_dir, base_name)
+        let prev_sm = m.config.strict_missing_modules
+        let seeded_hint = false
+        if hint_base is .Some(hb) && m.config.forced_bases.get_cloned_str(norm_key).is_none() {
+            m.config.forced_bases.insert(norm_key.clone(), hb)
+            seeded_hint = true
+        }
+        m.config.strict_missing_modules = true
+        let out = try {
+            let idx = m.load_dll(base_name, win_full, data) { dep =>
+                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs, dep) }
+            }?
+            let lm = m.modules()[idx]
+            .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
+        } catch {
+            e => .Err(e.to_string())
+        }
+        if seeded_hint {
+            let _ = m.config.forced_bases.remove(norm_key)
+        }
+        m.config.strict_missing_modules = prev_sm
+        slot = .Some(move m)
+        out
+    }
+}
+
 priv layer RunnerLoaderHooks(
     h: RunnerHandle,
 ): win32_ntdll.LoaderHooks needs { RunnerHostServices, RunnerBaseLayers, std.sys.Fs } {
@@ -3717,24 +3755,7 @@ priv layer RunnerLoaderHooks(
                                 .Err(perr) => .Err(perr)
                                 .Ok(.None) => .Err(berr)
                                 .Ok(.Some((data, is_pspc))) => {
-                                    let mapped = with_mapper(h) { mut slot =>
-                                        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
-                                        let win_full = join_win_dir_file(win_dir, base_name)
-                                        let prev_sm = m.config.strict_missing_modules
-                                        m.config.strict_missing_modules = true
-                                        let out = try {
-                                            let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
-                                                if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
-                                            }?
-                                            let lm = m.modules()[idx]
-                                            .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
-                                        } catch {
-                                            e => .Err(e.to_string())
-                                        }
-                                        m.config.strict_missing_modules = prev_sm
-                                        slot = .Some(move m)
-                                        out
-                                    }
+                                    let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
                                     if mapped.is_ok() && is_pspc { pspc_verified = true }
                                     mapped
                                 }
@@ -3748,24 +3769,7 @@ priv layer RunnerLoaderHooks(
                     .Err(perr) => .Err(perr)
                     .Ok(.None) => .Err("not found")
                     .Ok(.Some((data, is_pspc))) => {
-                        let mapped = with_mapper(h) { mut slot =>
-                            let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
-                            let win_full = join_win_dir_file(win_dir, base_name)
-                            let prev_sm = m.config.strict_missing_modules
-                            m.config.strict_missing_modules = true
-                            let out = try {
-                                let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
-                                    if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
-                                }?
-                                let lm = m.modules()[idx]
-                                .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
-                            } catch {
-                                e => .Err(e.to_string())
-                            }
-                            m.config.strict_missing_modules = prev_sm
-                            slot = .Some(move m)
-                            out
-                        }
+                        let mapped = map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
                         if mapped.is_ok() && is_pspc { pspc_verified = true }
                         mapped
                     }
@@ -3782,26 +3786,11 @@ priv layer RunnerLoaderHooks(
                     .Ok(.None) => (.None, false)
                 }
                 let had_disk_bytes = bytes_opt.is_some()
-                let mapped = with_mapper(h) { mut slot =>
-                    let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
-                    let res: Result<(u64, u32, str, str, bool), str> = match bytes_opt {
-                        .Some(data) => {
-                            let win_full = join_win_dir_file(win_dir, base_name)
-                            let prev_sm = m.config.strict_missing_modules
-                            m.config.strict_missing_modules = true
-                            let out = try {
-                                let idx = m.load_dll(base_name, win_full, data.view_of()) { dep =>
-                                    if has_path_sep_or_colon(dep) { .None } else { read_guest_dll_bytes(dirs.view_of(), dep) }
-                                }?
-                                let lm = m.modules()[idx]
-                                .Ok((lm.base, lm.size_of_image, lm.full_path.clone(), lm.name.clone(), lm.is_builtin))
-                            } catch {
-                                e => .Err(e.to_string())
-                            }
-                            m.config.strict_missing_modules = prev_sm
-                            out
-                        }
-                        .None => match builtin_fallback {
+                let mapped: Result<(u64, u32, str, str, bool), str> = match move bytes_opt {
+                    .Some(data) => map_guest_dll_with_static_hint(h, base_name, win_dir, data.view_of(), dirs.view_of())
+                    .None => with_mapper(h) { mut slot =>
+                        let .Some(m) = std.mem.take(mut slot) else { return .Err("mapper unavailable") }
+                        let res: Result<(u64, u32, str, str, bool), str> = match builtin_fallback {
                             .Some(target) => try {
                                 let idx = m.load_builtin(target)?
                                 let lm = m.modules()[idx]
@@ -3811,9 +3800,9 @@ priv layer RunnerLoaderHooks(
                             }
                             .None => .Err("not found")
                         }
+                        slot = .Some(move m)
+                        res
                     }
-                    slot = .Some(move m)
-                    res
                 }
                 if had_disk_bytes && mapped.is_ok() && is_pspc { pspc_verified = true }
                 mapped
@@ -3837,7 +3826,7 @@ priv layer RunnerLoaderHooks(
             if explicit_host is .Some(hp) {
                 with_meta(h) { mut m => m.loaded_dll_host_paths.insert(info.0, hp.clone()) }
             }
-            load_aot_for_runner_modules(h, prev_mod_count, verbose, false)
+            load_aot_for_runner_modules(h, prev_mod_count, verbose || trace_gpu, false)
             attach_tls_to_all_live_threads(h)
             let skip_dll_main = (flags & (
                 DONT_RESOLVE_DLL_REFERENCES

@@ -202,3 +202,80 @@ test "w23_gdi_fallback_hook_vk_pixel_convert_and_tls_flag" {
     assert GDI32A_INTERNAL_DELETE_DC_VA == 0xFFFF_4000_0401_0000u64
     assert resolve_dispatch_va(GDI32A_INTERNAL_DELETE_DC_VA) == .Some(.WShard(WSHARD_WIN32U, GDI32A_INTERNAL_DELETE_DC_VA))
 }
+
+test "w23_static_aot_forced_base_hint" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = port_guest_mem.vm_alloc(0u64, 0x1000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x1000u64)).is_ok() }
+        let desc = page
+        let name_va = page + 0x200u64
+        let raw_name: [u8] = b"SampleDyn64.dll\x00"
+        for i in 0u64..raw_name.len() {
+            port_guest_mem.GuestMemSys.wr_u8(name_va + i, raw_name[i])
+        }
+        let rebased: u64 = 0x94_2000_0000u64
+        port_guest_mem.GuestMemSys.zero(desc, factory_bundle.STATIC_AOT_DESC_SIZE)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_MAGIC, factory_bundle.STATIC_AOT_DESC_MAGIC)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_BASE, rebased)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_SIZE, 0x3000u64)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, 0xDEAD_0000_0000u64)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_ENTRIES, page + 0x300u64)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_MODULE_NAME, name_va)
+
+        let hdr = pe_image.Headers {
+            machine: pe_image.consts.IMAGE_FILE_MACHINE_AMD64
+            characteristics: 0x2022u16
+            image_base: 0x1_8000_0000u64
+            entry_rva: 0x1000u32
+            section_alignment: 0x1000u32
+            file_alignment: 0x200u32
+            size_of_image: 0x3000u32
+            size_of_headers: 0x200u32
+            subsystem: 3u16
+            dll_characteristics: 0u16
+            stack_reserve: 0u64
+            stack_commit: 0u64
+            heap_reserve: 0u64
+            heap_commit: 0u64
+            major_os_version: 6u16
+            minor_os_version: 0u16
+            data_dirs: [pe_image.DataDirectory { rva: 0u32, size: 0u32 }; 16]
+        }
+
+        assert match_static_aot_desc_base(0u64, "sampledyn64.dll", hdr, false).is_none()
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false) == .Some(rebased)
+        assert match_static_aot_desc_base(desc, "other.dll", hdr, false).is_none()
+
+        hdr.size_of_image = 0x4000u32
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+        hdr.size_of_image = 0x3000u32
+
+        // IMAGE_FILE_RELOCS_STRIPPED (0x0001) rejects a different base and accepts an exact base.
+        hdr.characteristics = 0x2023u16
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+        hdr.image_base = rebased
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false) == .Some(rebased)
+        hdr.characteristics = 0x2022u16
+        hdr.image_base = 0x1_8000_0000u64
+
+        // LSE2-gated descriptor requires want_lse2 = true.
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, 1u64 << aot_format.KNOB_BIT_LSE2_TRAP)
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, true) == .Some(rebased)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, 0u64)
+
+        // Non-zero GOT count, zero blocks, or v6 descriptor rejected.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_GOT_COUNT, 1u32)
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_GOT_COUNT, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 0u32)
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION_V6)
+        assert match_static_aot_desc_base(desc, "sampledyn64.dll", hdr, false).is_none()
+
+        assert find_static_aot_forced_base("sampledyn64.dll", b"not-pe", AotLoadPolicy {}).is_none()
+    }
+}

@@ -399,3 +399,80 @@ test "single-exe prune-plan and ios-bundle --plan, required_shards redaction, an
         assert picked[1u64].ends_with("/CustomExtra64.dll")
     }
 }
+
+test "extra static AOT placement uses deterministic mapped base, applies DIR64 relocs, and matches Mapped key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+        let rdata = std.bytes.Bytes.zeroed(0x200u64)
+        let rs = rdata.slice_mut(0u64, 0x200u64)
+        let pref: u64 = 0x1_8000_0000u64
+        // DIR64 pointer at .rdata+0 (RVA 0x2000) and single-entry .reloc block at RVA 0x2100.
+        port_bytes.write_u64_le(mut rs, 0u64, pref + 0x2000u64)?
+        port_bytes.write_u32_le(mut rs, 0x100u64, 0x2000u32)?
+        port_bytes.write_u32_le(mut rs, 0x104u64, 12u32)?
+        port_bytes.write_u16_le(mut rs, 0x108u64, 0xA000u16)?
+        let raw_vec = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", rdata.view_of())?
+        let raw_buf = std.bytes.Bytes.with_capacity(raw_vec.len())
+        raw_buf.push_bytes(raw_vec.view_of())
+        let img = raw_buf.slice_mut(0u64, raw_vec.len())
+        // Characteristics |= IMAGE_FILE_DLL (0x2000), ImageBase = 0x1_8000_0000, BaseReloc dir = 0x2100/12.
+        port_bytes.write_u16_le(mut img, 0x80u64 + 22u64, 0x2022u16)?
+        port_bytes.write_u64_le(mut img, 0x98u64 + 24u64, pref)?
+        port_bytes.write_u32_le(mut img, 0x98u64 + 112u64 + 5u64 * 8u64, 0x2100u32)?
+        port_bytes.write_u32_le(mut img, 0x98u64 + 112u64 + 5u64 * 8u64 + 4u64, 12u32)?
+        let raw = std.bytes.Bytes.into_vec(move raw_buf)
+
+        let pe = pe_image.Pe.parse(raw.view_of())?
+        let want_slot0 = 0x90_0000_0000u64 + (extra_static_aot_fnv1a_lower("sampledyn64.dll") % 8192u64) * 0x0100_0000u64
+        let chosen0 = choose_extra_static_aot_base(pe, "sampledyn64.dll", [])
+        assert chosen0 != pref && chosen0 >= 0x90_0000_0000u64 && chosen0 < 0xF0_0000_0000u64
+        assert chosen0 == want_slot0
+        let chosen1 = choose_extra_static_aot_base(pe, "sampledyn64.dll", [(want_slot0, want_slot0 + 0x4000u64)])
+        assert chosen1 == want_slot0 + 0x0100_0000u64
+
+        let .Some(mapped) = map_pe_for_static_aot(raw.view_of(), pe, chosen0) else { assert false; return }
+        assert mapped.len() == pe.headers.size_of_image.to_u64()
+        let pe_m = pe_image.Pe.parse_mapped(mapped.view_of())?
+        assert pe_m.headers.image_base == chosen0
+        assert port_bytes.read_u64_le(mapped.view_of(), 0x2000u64)? == chosen0 + 0x2000u64
+
+        let aot_flags = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: true }
+        let jit_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
+        let want_key = x86_aot_cache.module_key_for_pe(pe_m, .Some(chosen0), jit_opts, .Base, 0u64, .None)
+        let file_key = x86_aot_cache.module_key_for_pe(pe, .None, jit_opts, .Base, 0u64, .None)
+        assert want_key.knobs != file_key.knobs && want_key.image_hash != file_key.image_hash
+
+        // Confirm `emit_extra_static_aot_dlls` embeds `want_key` (not `.File` / `.None`) into `.aot.o`.
+        let tmp = std.r#test.TempDir.with_prefix("pf-extra-saot-")?
+        let root = tmp.path().clone()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let extra_dir = std.path.join(root, "extra")
+        let scratch = std.path.join(root, "scratch")
+        std.sys.Fs.make_dir_all(extra_dir)?
+        std.sys.Fs.make_dir_all(scratch)?
+        write_bin(std.path.join(extra_dir, "SampleDyn64.dll"), raw)?
+        let cnt = emit_extra_static_aot_dlls(
+            "bundle-app", .None, .Some(extra_dir), port_manifest.manifest.GameManifest.new(),
+            "app.exe", scratch, .Some(1024u64), .Some(1u32), aot_flags,
+        )?
+        assert cnt == 1u64
+        let obj = std.sys.Fs.read(std.path.join(scratch, "extra_SampleDyn64_dll.aot.o"))?
+        let found_desc = false
+        let off: u64 = 0u64
+        while off + factory_bundle.STATIC_AOT_DESC_SIZE <= obj.len() {
+            if port_bytes.read_u32_le(obj.view_of(), off)? == factory_bundle.STATIC_AOT_DESC_MAGIC
+                && port_bytes.read_u32_le(obj.view_of(), off + 4u64)? == factory_bundle.STATIC_AOT_DESC_VERSION
+            {
+                let dh = factory_bundle.read_static_aot_desc(obj[off..(off + factory_bundle.STATIC_AOT_DESC_SIZE)])?
+                assert dh.image_base == chosen0
+                assert dh.image_size == want_key.image_size
+                assert dh.knobs == want_key.knobs
+                assert dh.image_hash == want_key.image_hash
+                assert dh.codegen_hash_lo == want_key.codegen_hash
+                found_desc = true
+                break
+            }
+            off += 4u64
+        }
+        assert found_desc
+    }
+}

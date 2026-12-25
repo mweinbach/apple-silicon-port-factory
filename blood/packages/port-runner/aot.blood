@@ -1155,6 +1155,106 @@ priv fn try_read_static_aot_desc_blocks_ex(
     })
 }
 
+/// Return `desc`'s compiled `image_base` when it is a valid, policy-compatible
+/// static AOT v7 descriptor matching `mod_name_norm` and `hdr.size_of_image`
+/// (respecting `IMAGE_FILE_RELOCS_STRIPPED` and LSE2 gating).
+priv fn match_static_aot_desc_base(
+    desc: u64,
+    mod_name_norm: str,
+    hdr: pe_image.Headers,
+    want_lse2: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if desc == 0u64 { return .None }
+    let magic = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_MAGIC)
+    let version = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_VERSION)
+    if magic != factory_bundle.STATIC_AOT_DESC_MAGIC || version != factory_bundle.STATIC_AOT_DESC_VERSION {
+        return .None
+    }
+    let img_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_BASE)
+    let img_size = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_SIZE)
+    let knobs = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_KNOBS)
+    let code_base = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_CODE_BASE)
+    let entries = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_ENTRIES)
+    let nblocks = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_EMITTED_BLOCKS)
+    let got_count = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_GOT_COUNT)
+    if img_base == 0u64
+        || img_size != hdr.size_of_image.to_u64()
+        || code_base == 0u64
+        || entries == 0u64
+        || nblocks == 0u32
+        || got_count != 0u32
+    {
+        return .None
+    }
+    if hdr.relocs_stripped() && img_base != hdr.image_base {
+        return .None
+    }
+    if aot_format.knob_bit_set(knobs, aot_format.KNOB_BIT_LSE2_TRAP) && !want_lse2 {
+        return .None
+    }
+    let name_ptr = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_MODULE_NAME)
+    if name_ptr == 0u64 { return .None }
+    let .Ok(raw_name) = try x86_exec.rd_cstr_bounded(name_ptr, x86_aot_cache.MAX_MODULE_NAME_BYTES + 1u64) else {
+        return .None
+    }
+    if x86_aot_cache.normalize_module_name(path_basename(raw_name)) != mod_name_norm {
+        return .None
+    }
+    .Some(img_base)
+}
+
+/// Probe registered static AOT descriptors for a preferred mapping base matching
+/// a dynamically loaded guest DLL's name, size, and `policy` (non-binding hint;
+/// full hash/knobs/codegen verification still runs in `try_read_static_aot_desc_blocks_ex`).
+priv fn find_static_aot_forced_base(
+    mod_name: str,
+    pe_bytes: [u8],
+    policy: AotLoadPolicy,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if policy.pin_ymm_hi { return .None }
+    let count = port_guest_mem.static_aot_count()
+    if count == 0u32 { return .None }
+    let .Ok(pe) = try pe_image.Pe.parse(pe_bytes) else { return .None }
+    let want_name = x86_aot_cache.normalize_module_name(path_basename(mod_name))
+    let want_lse2 = policy.can_use_lse2 && (policy.jit_lse2 || policy.aot_lse2)
+    let i: u32 = 0u32
+    while i < count {
+        let desc = port_guest_mem.static_aot_get(i)
+        i += 1u32
+        if match_static_aot_desc_base(desc, want_name, pe.headers, want_lse2) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn log_static_aot_name_mismatches(
+    mod_name_norm: str,
+    want_base: u64,
+    want_size: u64,
+) needs { port_guest_mem.GuestMemSys, OutputSink } {
+    let count = port_guest_mem.static_aot_count()
+    let i: u32 = 0u32
+    while i < count {
+        let desc = port_guest_mem.static_aot_get(i)
+        i += 1u32
+        if desc == 0u64 { continue }
+        let magic = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_MAGIC)
+        let version = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_VERSION)
+        if magic != factory_bundle.STATIC_AOT_DESC_MAGIC || version != factory_bundle.STATIC_AOT_DESC_VERSION { continue }
+        let name_ptr = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_MODULE_NAME)
+        if name_ptr == 0u64 { continue }
+        let .Ok(raw_name) = try x86_exec.rd_cstr_bounded(name_ptr, x86_aot_cache.MAX_MODULE_NAME_BYTES + 1u64) else { continue }
+        if x86_aot_cache.normalize_module_name(path_basename(raw_name)) != mod_name_norm { continue }
+        let db = win32_abi_core.format_hex_u64(port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_BASE))
+        let wb = win32_abi_core.format_hex_u64(want_base)
+        let ds = win32_abi_core.format_hex_u64(port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_IMAGE_SIZE))
+        let ws = win32_abi_core.format_hex_u64(want_size)
+        let dk = win32_abi_core.format_hex_u64(port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_KNOBS))
+        emit_stderr_line("[aot] static descriptor mismatch for $mod_name_norm: desc_base=$db want_base=$wb desc_size=$ds want_size=$ws desc_knobs=$dk")
+    }
+}
+
 priv fn try_collect_static_aot_blocks(
     mod_name_norm: str,
     key: aot_format.AotKey,
@@ -1487,6 +1587,8 @@ priv fn load_aot_for_runner_modules(
             } else if move clone_opt is .Some(cl) {
                 let _ = (try cl.destroy()).is_ok()
             }
+        } else if verbose {
+            log_static_aot_name_mismatches(mod_name, mod_base, mod_size)
         }
 
         if !disk_enabled {

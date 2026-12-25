@@ -239,21 +239,78 @@ priv fn alnum_lower_stem(s: str) -> str {
     b.finish()
 }
 
-/// Precompile additional non-overridden x86-64 DLLs (e.g. dynamic `LoadLibrary`
-/// targets omitted from `port-runner`'s static import closure) into `scratch`
-/// as relocatable `.aot.o` objects when `--include-all-game-dlls` or
-/// `--extra-dlls-dir` is passed with `--static-aot`.
+@overflow(wrap)
+priv fn extra_static_aot_fnv1a_lower(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        h = (h ^ (if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }).to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h
+}
+
+priv fn extra_base_available(cand: u64, len: u64, occupied: [(u64, u64)]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let end = std.u64.saturating_add(cand, len)
+    for r in occupied { if cand < r.1 && r.0 < end { return false } }
+    let .Ok(p) = try port_guest_mem.vm_alloc(cand, len, port_guest_mem.PROT_RW, false) else { return false }
+    let _ = (try port_guest_mem.vm_free(p, len)).is_ok()
+    p == cand
+}
+
+/// Match `port_mapper`'s deterministic DLL placement (`preferred`, then `[0x90_0000_0000, 0xF0_0000_0000)` FNV-1a slots).
+priv fn choose_extra_static_aot_base(pe: pe_image.Pe, norm_name: str, occupied: [(u64, u64)]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let mapped_sz = port_bytes.align_up_u64(pe.headers.size_of_image.to_u64(), ps) ?? pe.headers.size_of_image.to_u64()
+    let pref = pe.headers.image_base
+    if pref != 0u64 && port_bytes.is_aligned_u64(pref, ps) && extra_base_available(pref, mapped_sz, occupied) { return pref }
+    if pe.headers.relocs_stripped() || mapped_sz >= 0x60_0000_0000u64 { return pref }
+    let step = port_bytes.align_up_u64(mapped_sz, 0x0100_0000u64) ?? 0x0100_0000u64
+    let base_cand = 0x90_0000_0000u64 + (extra_static_aot_fnv1a_lower(norm_name) % 8192u64) * 0x0100_0000u64
+    for probe in 0u64..32u64 {
+        let cand = std.u64.saturating_add(base_cand, std.u64.saturating_mul(probe, step))
+        if cand >= 0xF0_0000_0000u64 || mapped_sz > 0xF0_0000_0000u64 - cand { break }
+        if extra_base_available(cand, mapped_sz, occupied) { return cand }
+    }
+    pref
+}
+
+/// Lay out a file-backed PE32+ image in `.Mapped` virtual RVA form and relocate for `target_base`.
+priv fn map_pe_for_static_aot(bytes: [u8], pe: pe_image.Pe, target_base: u64) -> Option<Vec<u8>> {
+    let img_sz = pe.headers.size_of_image.to_u64()
+    if img_sz == 0u64 || img_sz > MAX_X86_PE_BYTES { return .None }
+    let buf = std.bytes.Bytes.zeroed(img_sz)
+    let img = buf.slice_mut(0u64, img_sz)
+    let hdr_len = std.num.min(pe.headers.size_of_headers.to_u64(), std.num.min(bytes.len(), img_sz))
+    if hdr_len > 0u64 && (try port_bytes.write_bytes(mut img, 0u64, bytes[0u64..hdr_len])).is_err() { return .None }
+    for s in pe.sections {
+        let dst = s.rva.to_u64()
+        let msz = s.mem_size().to_u64()
+        if dst >= img_sz { if s.raw_size > 0u32 || msz > 0u64 { return .None }; continue }
+        let roff = s.raw_offset.to_u64()
+        let avail = if roff < bytes.len() { bytes.len() - roff } else { 0u64 }
+        let n = std.num.min(s.raw_size.to_u64(), std.num.min(std.num.min(msz, img_sz - dst), avail))
+        if n > 0u64 && (try port_bytes.write_bytes(mut img, dst, bytes[roff..(roff + n)])).is_err() { return .None }
+    }
+    let delta = std.u64.wrapping_sub(target_base, pe.headers.image_base)
+    if delta != 0u64 {
+        let .Ok(relocs) = try pe.relocations() else { return .None }
+        if (try pe_image.apply_relocations(mut img, relocs.view_of(), delta.cast_signed())).is_err() { return .None }
+        if img_sz >= 0x40u64 {
+            let .Ok(lfanew) = try port_bytes.read_u32_le(img, 0x3Cu64) else { return .None }
+            let ib_off = lfanew.to_u64() + 48u64
+            if ib_off <= img_sz && img_sz - ib_off >= 8u64 && (try port_bytes.write_u64_le(mut img, ib_off, target_base)).is_err() { return .None }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Precompile additional non-overridden x86-64 DLLs into `scratch` as `.aot.o`
+/// objects when `--include-all-game-dlls` or `--extra-dlls-dir` is passed.
 priv fn emit_extra_static_aot_dlls(
-    cmd_label: str,
-    game_scan_root: Option<str>,
-    extra_dlls_dir: Option<str>,
-    manifest: port_manifest.manifest.GameManifest,
-    exe_rel: str,
-    scratch: str,
-    aot_max_blocks: Option<u64>,
-    aot_threads: Option<u32>,
-    aot_flags: x86_aot_cache.RunnerAotFlags,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { CmdError } {
+    cmd_label: str, game_scan_root: Option<str>, extra_dlls_dir: Option<str>,
+    manifest: port_manifest.manifest.GameManifest, exe_rel: str, scratch: str,
+    aot_max_blocks: Option<u64>, aot_threads: Option<u32>, aot_flags: x86_aot_cache.RunnerAotFlags,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
     let emitted_stems: Set<str> = Set.new()
     let skip_lower: Set<str> = Set.new()
     let _ = skip_lower.insert(port_manifest.to_ascii_lower(base_file_name(exe_rel)))
@@ -271,8 +328,11 @@ priv fn emit_extra_static_aot_dlls(
 
     let jit_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(aot_flags)
     let cg128 = x86_aot_cache.compute_codegen_hash_128(jit_opts, 0u64)
-    let eff_threads = aot_threads ?? x86_aot_cache.default_prewarm_threads()
+    let eff_threads = x86_aot_cache.clamp_prewarm_threads(aot_threads ?? x86_aot_cache.default_prewarm_threads())
     let max_blocks = effective_bundle_aot_max_blocks(aot_max_blocks)
+    let emit_cpu_feats = port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_ECV
+    let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let occupied: Vec<(u64, u64)> = []
     let extra_count: u64 = 0u64
 
     for dll_path in candidates {
@@ -281,31 +341,31 @@ priv fn emit_extra_static_aot_dlls(
         let key = alnum_lower_stem(norm_name)
         if !emitted_stems.insert(move key) { continue }
         let .Ok(bytes) = try shader_cache.read_regular_bytes(dll_path, MAX_X86_PE_BYTES) else { continue }
-        if (try pe_image.Pe.parse(bytes.view_of())).is_err() { continue }
+        let .Ok(pe) = try pe_image.Pe.parse(bytes.view_of()) else { continue }
+        let target_base = choose_extra_static_aot_base(pe, norm_name, occupied.view_of())
+        let .Some(mapped) = map_pe_for_static_aot(bytes.view_of(), pe, target_base) else { continue }
         let pre_opts = x86_aot_cache.PrewarmOptions.default()
         pre_opts.jit = jit_opts
-        if max_blocks > 0u64 { pre_opts.max_blocks = max_blocks }
+        pre_opts.max_blocks = if max_blocks > 0u64 { max_blocks } else { 16_000_000u64 }
+        pre_opts.max_host_code_bytes = std.num.min(x86_aot_cache.DEFAULT_MAX_AOT_CODE_BYTES, aot_format.MAX_CODE)
+        pre_opts.threads = eff_threads
         let no_roots: [u64; 0] = []
         let pw_res = if eff_threads > 1u32 {
-            try x86_aot_cache.prewarm_pe_bytes_parallel(norm_name, bytes.view_of(), .File, .None, no_roots, pre_opts)
+            try x86_aot_cache.prewarm_pe_bytes_parallel(norm_name, mapped.view_of(), .Mapped, .Some(target_base), no_roots, pre_opts)
         } else {
-            try x86_aot_cache.prewarm_pe_bytes(norm_name, bytes.view_of(), .File, .None, no_roots, pre_opts)
+            try x86_aot_cache.prewarm_pe_bytes(norm_name, mapped.view_of(), .Mapped, .Some(target_base), no_roots, pre_opts)
         }
         let .Ok(res) = move pw_res else { continue }
         if res.stats.blocks_compiled == 0u64 { continue }
-        let emit_opts = factory_bundle.StaticAotEmitOptions {
-            platform: .MacOs
-            chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
-            codegen_hash_hi: cg128[1]
-        }
-        let (obj_bytes, _) = try {
-            factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)?
-        } catch {
+        let emit_opts = factory_bundle.StaticAotEmitOptions { platform: .MacOs, chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET, codegen_hash_hi: cg128[1], cpu_feats: emit_cpu_feats }
+        let (obj_bytes, _) = try { factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)? } catch {
             e => fail runtime_error("$cmd_label: emitting extra static AOT '$base': ${e.to_string()}")
         }
         let stem = sanitize_dylib_stem(base)
         let out_obj = std.path.join(scratch, "extra_$stem.aot.o")
         write_output_file_nofollow(out_obj, obj_bytes.view_of())?
+        let span = port_bytes.align_up_u64(pe.headers.size_of_image.to_u64(), ps) ?? pe.headers.size_of_image.to_u64()
+        occupied.push((target_base, std.u64.saturating_add(target_base, span)))
         extra_count += 1u64
     }
     extra_count
