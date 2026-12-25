@@ -391,18 +391,13 @@ pub fn jit_opts_with_ro_rva(
     out
 }
 
-/// Return `true` iff `prewarm` / `verify_pending` will invoke
-/// `x86_jit.compile_block_outcome_with_ro` for immutable `ldr_lit` / `mov_imm` folding.
-/// `x86_jit` currently exposes `ro_bytes` only on the non-stub, non-pinned, non-region
-/// `compile_block_outcome_with_ro` entry point; `jit_opts.{ro_base, ro_end}` TSO elision
-/// and loop-invariant RO hoisting still apply across all modes (including pinned/stubs/opt).
+/// Return `true` iff `prewarm` / `verify_pending` will pass `ro_bytes` to `x86_jit` for
+/// immutable `ldr_lit` / `mov_imm` folding (active across all modes — default, `use_stubs`,
+/// `pin_regs`, and `opt_region` — whenever `ro_bytes` covers `[ro_base, ro_end)`).
 pub fn ro_bytes_folding_active(jit_opts: x86_jit.JitOptions, ro_bytes_len: u64) -> bool {
     ro_bytes_len > 0u64
         && jit_opts.ro_base < jit_opts.ro_end
         && ro_bytes_len == jit_opts.ro_end - jit_opts.ro_base
-        && !jit_opts.use_stubs
-        && !jit_opts.pin_regs
-        && !jit_opts.opt_region
 }
 
 /// Compute a deterministic 64-bit domain-separated digest of `ro_bytes` (`0` when empty).

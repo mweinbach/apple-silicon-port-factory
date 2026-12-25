@@ -1429,8 +1429,9 @@ priv fn can_relocate_split(
             } else if !in_hot && tgt_b < main_b {
                 if !fits_adr_imm21(imm_b - delta_b) { return false }
             }
-        } else if in_hot && (w & 0x3B00_0000u32) == 0x1800_0000u32 {
-            // Never split a PC-relative `ldr` literal away from its tail literal pool.
+        } else if (w & 0x3B00_0000u32) == 0x1800_0000u32 {
+            // Never split a block with a PC-relative `ldr` literal referencing a tail literal
+            // pool (prevents shifting the pool or mis-rewriting pool data words as code).
             let imm = sign_extend_u32((w >> 5u32) & 0x0007_FFFFu32, 19u32)
             let tgt = ii + imm
             if tgt >= main_i && tgt < wlen_i { return false }
@@ -2506,21 +2507,23 @@ priv fn compile_block_with_opt_ro(
     stub_opts: x86_jit.StubCompileOptions,
     ro_bytes: [u8],
 ) -> x86_jit.CompileStubOutcome fails { x86_jit.JitError } {
-    // `x86_jit` currently exposes `ro_bytes` folding only on `compile_block_outcome_with_ro`
-    // (which omits `StubCompileOptions` and `opt_region`). Once `x86_jit` adds a stub-aware
-    // `ro_bytes` entry point, thread it here so pinned/stubs/opt blocks also fold `ldr_lit`.
     if ro_bytes_folding_active(jit, ro_bytes.len()) {
-        match move x86_jit.compile_block_outcome_with_ro(insns, jit, exit_live, ro_bytes)? {
-            .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
-            .Compiled(blk) => .Compiled(x86_jit.CompiledStubBlock {
-                block: move blk
-                stub_sites: []
-                is_guarded_indirect_call: false
-                bail_kinds: []
-            })
-        }
+        x86_jit.compile_block_outcome_with_stubs_and_ro(insns, jit, exit_live, stub_opts, ro_bytes)?
     } else {
         x86_jit.compile_block_outcome_with_stubs(insns, jit, exit_live, stub_opts)?
+    }
+}
+
+priv fn compile_region_with_opt_ro(
+    reg: x86_jit.Region,
+    jit: x86_jit.JitOptions,
+    stub_opts: x86_jit.StubCompileOptions,
+    ro_bytes: [u8],
+) -> x86_jit.CompileRegionOutcome fails { x86_jit.JitError } {
+    if ro_bytes_folding_active(jit, ro_bytes.len()) {
+        x86_jit.compile_region_outcome_with_stats_and_ro(reg, jit, stub_opts, ro_bytes)?
+    } else {
+        x86_jit.compile_region_outcome_with_stats(reg, jit, stub_opts)?
     }
 }
 
@@ -2690,7 +2693,7 @@ priv fn compile_one_item(
             exit_live,
         )
         refine_region_side_exit_liveness(data, spans, pdata, cfg, cur_root, skip_hook_vas, mut reg)
-        try x86_jit.compile_region_outcome_with_stats(reg, blk_jit, stub_opts)
+        try compile_region_with_opt_ro(reg, blk_jit, stub_opts, ro_bytes)
     } else {
         match move (try compile_block_with_opt_ro(insns.view_of(), blk_jit, exit_live, stub_opts, ro_bytes)) {
             .Err(e) => .Err(e)
@@ -3271,7 +3274,7 @@ priv fn recompile_block_for_verify(
             exit_live,
         )
         refine_region_side_exit_liveness(data, spans, pdata, eff_cfg, cur_root, skip_hook_vas, mut reg)
-        match move (try x86_jit.compile_region_outcome_with_stats(reg, eff_cfg.jit, stub_opts)) {
+        match move (try compile_region_with_opt_ro(reg, eff_cfg.jit, stub_opts, ro_bytes)) {
             .Ok(.Compiled(cr)) => .Some((move cr.stub_block.block, move cr.stub_block.stub_sites))
             _ => .None
         }

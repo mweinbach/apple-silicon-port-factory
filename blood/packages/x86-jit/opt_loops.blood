@@ -552,6 +552,18 @@ priv fn compile_counted_loop_with_trace(
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
 ) -> Option<CompiledRegion> {
+    compile_counted_loop_with_trace_ro(insns, plan, opts, exit_live_flags, stub_opts, mut trace, [])
+}
+
+priv fn compile_counted_loop_with_trace_ro(
+    insns: [x86_ir.DecodedInsn],
+    plan: CountedLoopPlan,
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+) -> Option<CompiledRegion> {
     let n = plan.insn_count.to_u64()
     if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || n > opts.max_insns.to_u64() {
         return .None
@@ -576,6 +588,7 @@ priv fn compile_counted_loop_with_trace(
 
     let em = emitter_new(entry_rip, opts)
     em.stub_opts = stub_opts
+    em.ro_folds = collect_ro_folds_insns(insns[0u64..n], opts, ro_bytes)
     let is_pinned = opts.pin_regs
     if is_pinned {
         let (uses_xmm, _) = prescan_pinned_block(insns[0u64..n], n32)

@@ -897,6 +897,16 @@ priv fn compile_block_outcome_impl(
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
 ) -> CompileStubOutcome fails { JitError } {
+    compile_block_outcome_impl_ro(insns, opts, exit_live_flags, stub_opts, [])?
+}
+
+priv fn compile_block_outcome_impl_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+) -> CompileStubOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -904,9 +914,10 @@ priv fn compile_block_outcome_impl(
         fail .EmptyBlock
     }
     if opts.opt_region {
-        return compile_single_block_opt_entry(insns, opts, exit_live_flags, stub_opts)?
+        return compile_single_block_opt_entry_ro(insns, opts, exit_live_flags, stub_opts, ro_bytes)?
     }
 
+    let ro_folds = collect_ro_folds_insns(insns, opts, ro_bytes)
     let exit_mask = exit_live_flags & F_ALL
     let slice_len = insns.len()
     loop {
@@ -926,6 +937,9 @@ priv fn compile_block_outcome_impl(
         )
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
+        if !ro_folds.is_empty() {
+            em.ro_folds = ro_folds.clone()
+        }
         if opts.pin_regs {
             emit_pinned_prologue_with_zmm(mut em, uses_xmm, !opts.budget_light || has_backedge, hoist_zmm)
         } else {

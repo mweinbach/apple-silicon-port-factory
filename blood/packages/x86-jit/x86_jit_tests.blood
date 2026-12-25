@@ -3932,41 +3932,17 @@ test "phase 1d pinned execution lazy xmm ymm vzeroupper chaining budget and lse2
     }
 }
 
-test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 30 kinds near and far" {
+test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 39 kinds near and far" {
     let bank_base = 0x1_0000_0000u64
     let bank = PinnedStubBank.from_offsets(bank_base, emit_pinned_stub_bank_words(bank_base)?.offs)
-    let kinds: [FastThunkKind; 30] = [
-        .GetCurrentThreadId,
-        .GetCurrentProcessId,
-        .GetLastError,
-        .SetLastError,
-        .TlsGetValue,
-        .TlsSetValue,
-        .QueryPerformanceCounter,
-        .QueryPerformanceFrequency,
-        .GetTickCount64,
-        .EnterCriticalSection,
-        .LeaveCriticalSection,
-        .TryEnterCriticalSection,
-        .AcquireSRWLockExclusive,
-        .TryAcquireSRWLockExclusive,
-        .ReleaseSRWLockExclusive,
-        .AcquireSRWLockShared,
-        .TryAcquireSRWLockShared,
-        .ReleaseSRWLockShared,
-        .SwitchToThread,
-        .RtlEnterCriticalSection,
-        .RtlLeaveCriticalSection,
-        .NtYieldExecution,
-        .GetTickCount,
-        .Ceil,
-        .Ceilf,
-        .Isnan,
-        .Floorf,
-        .Fmaxf,
-        .Fminf,
-        .Roundf,
-    ]
+    let kinds: Vec<FastThunkKind> = Vec.with_capacity(FAST_THUNK_COUNT.to_u64())
+    for i in 0u32..FAST_THUNK_COUNT {
+        let .Some(k) = FastThunkKind.from_index(i) else {
+            assert false
+            return
+        }
+        kinds.push(k)
+    }
     for vbase in [bank_base + 0x1000u64, 0x4000_0000_0000u64] {
         for feats in [0u32, port_guest_mem.CPU_FEAT_ECV] {
             for k in kinds {
@@ -3980,7 +3956,7 @@ test "emit_fast_thunk_into fits within FAST_THUNK_MAX_WORDS for all 30 kinds nea
 }
 
 test "emit_static_fast_thunk_table_words fits bank 0 and is position independent" {
-    assert FAST_THUNK_COUNT == 30u32
+    assert FAST_THUNK_COUNT == 39u32
     assert STATIC_FAST_THUNK_BANK_OFF == 1024u32
     assert STATIC_FAST_THUNK_END_OFF == 4080u32
     assert STATIC_FAST_THUNK_MAGIC == 0x5446_5041u32
@@ -4014,19 +3990,26 @@ test "emit_static_fast_thunk_table_words fits bank 0 and is position independent
     assert words_a[0u64] == STATIC_FAST_THUNK_MAGIC
     assert words_a[1u64] == FAST_THUNK_COUNT
 
-    let min_off = STATIC_FAST_THUNK_BANK_OFF + 128u32
+    let min_off = STATIC_FAST_THUNK_BANK_OFF + (2u32 + FAST_THUNK_COUNT) * 4u32
     let prev: u32 = 0u32
     for i in 0u64..FAST_THUNK_COUNT.to_u64() {
         let off = words_a[2u64 + i]
         assert (off & 3u32) == 0u32
-        assert off >= min_off && off < STATIC_FAST_THUNK_END_OFF
+        assert off >= min_off && off < EXT_STUB_BANK_OFF
         assert off.to_u64() < end_off
-        if i == 0u64 {
+        let .Some(k) = FastThunkKind.from_index(i.to_u32()) else {
+            assert false
+            return
+        }
+        if fast_thunk_pic_alias(k) is .Some(canon) {
+            assert off == words_a[2u64 + canon.to_index().to_u64()]
+        } else if i == 0u64 {
             assert off == min_off
+            prev = off
         } else {
             assert off > prev
+            prev = off
         }
-        prev = off
     }
 }
 

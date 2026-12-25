@@ -247,7 +247,10 @@ pub fn classify_region_term(insns: [x86_ir.DecodedInsn], count: u64) -> RegionTe
     if last.mnemonic == .Jmp {
         if last.op_count == 1u8 {
             let op0 = last.op(0u8)
-            if op0.kind == .NearBranch || op0.kind == .Imm {
+            if (op0.kind == .NearBranch || op0.kind == .Imm)
+                && last.op_size_bits != 16u16
+                && op0.width_bits != 16u16
+            {
                 return .Jump { target: op0.imm }
             }
         }
@@ -256,7 +259,10 @@ pub fn classify_region_term(insns: [x86_ir.DecodedInsn], count: u64) -> RegionTe
     if last.mnemonic == .Call {
         if last.op_count == 1u8 && nxt > last.ip {
             let op0 = last.op(0u8)
-            if op0.kind == .NearBranch || op0.kind == .Imm {
+            if (op0.kind == .NearBranch || op0.kind == .Imm)
+                && last.op_size_bits != 16u16
+                && op0.width_bits != 16u16
+            {
                 return .Call { target: op0.imm, ret_rip: nxt }
             }
         }
@@ -2535,12 +2541,24 @@ priv fn compile_single_block_opt_with_trace(
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
 ) -> CompileRegionOutcome fails { JitError } {
+    compile_single_block_opt_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut trace, [])?
+}
+
+priv fn compile_single_block_opt_with_trace_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
     if insns.is_empty() {
         fail .EmptyBlock
     }
+    let ro_folds = collect_ro_folds_insns(insns, opts, ro_bytes)
     let exit_mask = exit_live_flags & F_ALL
     let slice_len = insns.len()
     loop {
@@ -2549,6 +2567,9 @@ priv fn compile_single_block_opt_with_trace(
         let live = compute_block_liveness(cur_slice, opts, exit_mask)
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
+        if !ro_folds.is_empty() {
+            em.ro_folds = ro_folds.clone()
+        }
         if opts.pin_regs {
             let (uses_xmm, has_backedge) = prescan_pinned_block(cur_slice, opts.max_insns)
             emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
@@ -2813,6 +2834,17 @@ priv fn compile_single_block_opt_entry_with_trace(
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
 ) -> CompileStubOutcome fails { JitError } {
+    compile_single_block_opt_entry_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut trace, [])?
+}
+
+priv fn compile_single_block_opt_entry_with_trace_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+) -> CompileStubOutcome fails { JitError } {
     let single_len = find_single_block_len(insns, opts.max_insns)
     if single_len >= 2u64 && single_len <= OPT_LOOP_MAX_INSNS {
         let single_slice = insns[0u64..single_len]
@@ -2827,26 +2859,27 @@ priv fn compile_single_block_opt_entry_with_trace(
             }
         }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop_with_trace(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace) is .Some(cr) {
+            if move compile_counted_loop_with_trace_ro(single_slice, plan, opts, exit_live_flags, stub_opts, mut trace, ro_bytes) is .Some(cr) {
                 return .Compiled(move cr.stub_block)
             }
         }
     }
-    match move compile_single_block_opt_with_trace(insns, opts, exit_live_flags, stub_opts, mut trace)? {
+    match move compile_single_block_opt_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut trace, ro_bytes)? {
         .Compiled(cr) => .Compiled(move cr.stub_block)
         .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
     }
 }
 
-/// Entry hook invoked by `compile_block_outcome_impl` when `opts.opt_region == true`.
-priv fn compile_single_block_opt_entry(
+/// Entry hook invoked by `compile_block_outcome_impl_ro` when `opts.opt_region == true`.
+priv fn compile_single_block_opt_entry_ro(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
     exit_live_flags: u8,
     stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
 ) -> CompileStubOutcome fails { JitError } {
     let no_trace = pc_trace_log_disabled()
-    compile_single_block_opt_entry_with_trace(insns, opts, exit_live_flags, stub_opts, mut no_trace)?
+    compile_single_block_opt_entry_with_trace_ro(insns, opts, exit_live_flags, stub_opts, mut no_trace, ro_bytes)?
 }
 
 priv fn find_next_live_block(
@@ -2873,6 +2906,16 @@ priv fn try_compile_multi_block_region_with_trace(
     opts: JitOptions,
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
+) -> Option<CompiledRegion> {
+    try_compile_multi_block_region_with_trace_ro(reg, opts, stub_opts, mut trace, [])
+}
+
+priv fn try_compile_multi_block_region_with_trace_ro(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
 ) -> Option<CompiledRegion> {
     let nb = reg.blocks.len()
     if nb == 0u64 || nb > OPT_REGION_MAX_BLOCKS {
@@ -3049,6 +3092,7 @@ priv fn try_compile_multi_block_region_with_trace(
     // 4. Emit prologue and initialize per-block forward dataflow join slots.
     let em = emitter_new(entry_rip, opts)
     em.stub_opts = stub_opts
+    em.ro_folds = collect_ro_folds_region(reg, opts, ro_bytes)
     if opts.pin_regs {
         let uses_xmm = region_uses_xmm(reg)
         let has_backedge = region_has_backedge(reg)
@@ -3741,6 +3785,16 @@ priv fn compile_region_outcome_with_trace(
     stub_opts: StubCompileOptions,
     mut trace: PcTraceLog,
 ) -> CompileRegionOutcome fails { JitError } {
+    compile_region_outcome_with_trace_ro(reg, opts, stub_opts, mut trace, [])?
+}
+
+priv fn compile_region_outcome_with_trace_ro(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    mut trace: PcTraceLog,
+    ro_bytes: [u8],
+) -> CompileRegionOutcome fails { JitError } {
     if opts.max_insns == 0u32 || opts.max_words == 0u64 {
         fail .InvalidOptions
     }
@@ -3750,7 +3804,7 @@ priv fn compile_region_outcome_with_trace(
     let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
     if !opts.opt_region {
         let entry = reg.blocks[0u64].insns.view_of()
-        return match move compile_block_outcome_impl(entry, opts, reg.exit_live_flags, eff_stub)? {
+        return match move compile_block_outcome_impl_ro(entry, opts, reg.exit_live_flags, eff_stub, ro_bytes)? {
             .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
             .Compiled(sb) => {
                 let ec = sb.block.insn_count
@@ -3773,23 +3827,24 @@ priv fn compile_region_outcome_with_trace(
             }
         }
         if detect_counted_loop(single_slice, opts) is .Some(plan) {
-            if move compile_counted_loop_with_trace(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace) is .Some(cr) {
+            if move compile_counted_loop_with_trace_ro(single_slice, plan, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes) is .Some(cr) {
                 return .Compiled(move cr)
             }
         }
     }
     if reg.blocks.len() == 1u64 && reg.leaf_callees.is_empty() {
-        return compile_single_block_opt_with_trace(entry, opts, reg.exit_live_flags, eff_stub, mut trace)?
+        return compile_single_block_opt_with_trace_ro(entry, opts, reg.exit_live_flags, eff_stub, mut trace, ro_bytes)?
     }
-    if move try_compile_multi_block_region_with_trace(reg, opts, eff_stub, mut trace) is .Some(cr) {
+    if move try_compile_multi_block_region_with_trace_ro(reg, opts, eff_stub, mut trace, ro_bytes) is .Some(cr) {
         return .Compiled(move cr)
     }
-    compile_single_block_opt_with_trace(
+    compile_single_block_opt_with_trace_ro(
         reg.blocks[0u64].insns.view_of(),
         opts,
         reg.exit_live_flags,
         eff_stub,
         mut trace,
+        ro_bytes,
     )?
 }
 
@@ -4016,14 +4071,6 @@ priv fn try_lower_paired_stack_mov(
     true
 }
 
-priv fn rd_le_u64_slice(bytes: [u8], off: u64, nbytes: u64) -> u64 {
-    let v: u64 = 0u64
-    for i in 0u64..nbytes {
-        v |= bytes[off + i].to_u64() << (i * 8u64).to_u32()
-    }
-    v
-}
-
 /// Additive block compiler that folds RIP-relative `mov r32/r64, [rip+disp]` loads
 /// strictly inside `[opts.ro_base, opts.ro_end)` using immutable PC-relative ARM64
 /// `ldr_lit` tail-pool entries (64-bit) or `mov_imm` (32-bit / small 64-bit) backed
@@ -4031,149 +4078,22 @@ priv fn rd_le_u64_slice(bytes: [u8], off: u64, nbytes: u64) -> u64 {
 /// ro_end)` must be in the same address space as `insns[i].ip`, e.g. `base_va + rva`,
 /// and must exclude writable/IAT/unrelocated slots). Note: `ldr_lit` offsets are
 /// host-PIC across shifted code bases, while non-folded RIP-relative accesses remain
-/// bound to `base_va`. Delegates directly to `compile_block_outcome_with_live_out`
-/// when `ro_bytes` is empty or does not cover `[opts.ro_base, opts.ro_end)`.
+/// bound to `base_va`. Delegates through `compile_block_outcome_with_stubs_and_ro`
+/// (preserving all `JitOptions` including `pin_regs` and `opt_region`).
 pub fn compile_block_outcome_with_ro(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
     exit_live_flags: u8,
     ro_bytes: [u8],
 ) -> CompileOutcome fails { JitError } {
-    if opts.ro_base >= opts.ro_end || ro_bytes.len() != opts.ro_end - opts.ro_base {
-        return compile_block_outcome_with_live_out(insns, opts, exit_live_flags)?
+    match move compile_block_outcome_with_stubs_and_ro(
+        insns,
+        opts,
+        exit_live_flags,
+        StubCompileOptions.default(),
+        ro_bytes,
+    )? {
+        .Bailout { at_rip, reason } => .Bailout { at_rip, reason }
+        .Compiled(sb) => .Compiled(move sb.block)
     }
-    if opts.max_insns == 0u32 || opts.max_words == 0u64 {
-        fail .InvalidOptions
-    }
-    if insns.is_empty() {
-        fail .EmptyBlock
-    }
-    // Check if any instruction in the block is a foldable RO RIP-relative `mov`.
-    let has_ro_mov = for ins in insns {
-        if ins.mnemonic == .Mov && ins.op_count == 2u8
-            && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem
-            && ins.op(0u8).reg.is_gpr()
-        {
-            let bw = ins.op(0u8).reg.bit_width().to_u32()
-            if (bw == 32u32 || bw == 64u32)
-                && is_ro_rip_mem(opts, ins.op(1u8).mem, ins.addr_size_bits, ins.next_ip(), (bw / 8u32).to_u64())
-            {
-                break true
-            }
-        }
-    } else {
-        false
-    }
-    if !has_ro_mov {
-        return compile_block_outcome_with_live_out(insns, opts, exit_live_flags)?
-    }
-    let exit_mask = exit_live_flags & F_ALL
-    let entry_rip = insns[0u64].ip
-    let live = compute_block_liveness(insns, opts, exit_mask)
-    let em = emitter_new(entry_rip, opts)
-    if opts.pin_regs {
-        let (uses_xmm, has_backedge) = prescan_pinned_block(insns, opts.max_insns)
-        emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
-    } else {
-        emit_prologue(mut em)
-    }
-    let count: u32 = 0u32
-    let guest_bytes: u32 = 0u32
-    let expected_rip = entry_rip
-    let terminated = false
-    let exit_reason: BlockExitReason = .Fallthrough
-    let next_rip = entry_rip
-    let branch_target: u64 = 0u64
-    let i: u64 = 0u64
-    while i < insns.len() && count < opts.max_insns {
-        let ins = insns[i]
-        let ilen = ins.len.to_u32()
-        if guest_bytes > std.u32.MAX - ilen {
-            break
-        }
-        let folded = false
-        if (count == 0u32 || ins.ip == expected_rip)
-            && check_insn_common(ins).is_none() && !ins.is_lock()
-            && ins.mnemonic == .Mov && ins.op_count == 2u8
-            && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem
-            && ins.op(0u8).reg.is_gpr()
-        {
-            let dst = ins.op(0u8).reg
-            let bw = dst.bit_width().to_u32()
-            let nb = (bw / 8u32).to_u64()
-            let m = ins.op(1u8).mem
-            if (bw == 32u32 || bw == 64u32)
-                && validate_mem(ins, m, false).is_none()
-                && is_ro_rip_mem(opts, m, ins.addr_size_bits, ins.next_ip(), nb)
-            {
-                let va = if m.base == .EIP || ins.addr_size_bits == 32u8 {
-                    std.u64.wrapping_add(ins.next_ip(), m.disp.cast_unsigned()) & 0xFFFF_FFFFu64
-                } else {
-                    std.u64.wrapping_add(ins.next_ip(), m.disp.cast_unsigned())
-                }
-                let val = rd_le_u64_slice(ro_bytes, va - opts.ro_base, nb)
-                let target_r = if opts.pin_regs { hg(dst.index()) } else { R_T0 }
-                if bw == 64u32 && mov_imm_words(val, true) >= 3u32 {
-                    emit_ldr_lit_u64(mut em, target_r, val)
-                } else {
-                    em.a.mov_imm(bw == 64u32, target_r, val)
-                }
-                if opts.pin_regs {
-                    emit_store_last_bits_if_tracked(mut em, dst.index(), bw.to_u16(), false)
-                } else {
-                    emit_store_gpr(mut em, dst, target_r)
-                }
-                folded = true
-            }
-        }
-        if folded {
-            count += 1u32
-            guest_bytes += ilen
-            let nxt = ins.next_ip()
-            expected_rip = nxt
-            if nxt <= ins.ip { break }
-            i += 1u64
-            continue
-        }
-        em.cur_live_in = live[i]
-        em.cur_live_out = live[i + 1u64]
-        match lower_one_insn(mut em, ins, count, expected_rip) {
-            .Continue => {
-                count += 1u32
-                guest_bytes += ilen
-                let nxt = ins.next_ip()
-                expected_rip = nxt
-                if nxt <= ins.ip { break }
-            }
-            .Terminated { exit_reason: er, next_rip: nr, branch_target: bt } => {
-                count += 1u32
-                guest_bytes += ilen
-                terminated = true
-                exit_reason = er
-                next_rip = nr
-                branch_target = bt
-                break
-            }
-            .Bailout(reason) => {
-                if count == 0u32 {
-                    return .Bailout { at_rip: ins.ip, reason }
-                }
-                break
-            }
-        }
-        i += 1u64
-    }
-    if count == 0u32 {
-        return .Bailout { at_rip: entry_rip, reason: .InvalidInstruction }
-    }
-    if !terminated {
-        let final_live = if i < insns.len() { F_ALL } else { live[count.to_u64()] }
-        flush_flags(mut em, exit_mask | final_live)
-        emit_sub_budget(mut em, count)
-        emit_static_exit(mut em, expected_rip, .Fallthrough, .Fallthrough)
-        next_rip = expected_rip
-    }
-    emit_epilogue_and_patch(mut em, count)
-    let meta = em.finish_block(guest_bytes, count, exit_reason, next_rip, branch_target)?
-    .Compiled(move meta.block)
 }

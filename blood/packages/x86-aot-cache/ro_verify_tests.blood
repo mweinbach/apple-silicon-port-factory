@@ -101,8 +101,8 @@ test "PrewarmOptions ro_base ro_end ro_bytes propagate to AotKey and x86_jit" {
     assert res_fa.key.knobs != res_ro.key.knobs
     assert res_fa.key.knobs != res_fb.key.knobs
 
-    // On pinned `runner_aot_jit_opts()`, `ro_base`/`ro_end` propagates for TSO elision while
-    // `ro_bytes_folding_active` stays `false` (until `x86_jit` adds a stub-aware `ro_bytes` path).
+    // On pinned `runner_aot_jit_opts()`, `ro_bytes` folding is now active (stub-aware
+    // `ldr_lit` + `knobs` digest mixing alongside `ro_base`/`ro_end` TSO elision).
     let pin_plain_po = PrewarmOptions.default()
     pin_plain_po.jit = runner_aot_jit_opts()
     let pin_plain = prewarm_code("ro_pin", code, base, no_roots, pin_plain_po)?
@@ -113,10 +113,11 @@ test "PrewarmOptions ro_base ro_end ro_bytes propagate to AotKey and x86_jit" {
     pin_ro_po.ro_bytes = ro_a.clone()
     let pin_ro = prewarm_code("ro_pin", code, base, no_roots, pin_ro_po)?
     let pin_jit = jit_opts_with_ro_rva(runner_aot_jit_opts(), base, 0x100u64, 0x140u64)?
-    assert !ro_bytes_folding_active(pin_jit, ro_a.len())
+    assert ro_bytes_folding_active(pin_jit, ro_a.len())
     assert aot_format.knob_bit_set(pin_ro.key.knobs, aot_format.KNOB_BIT_RO_PLAIN)
     assert pin_ro.key.codegen_hash != pin_plain.key.codegen_hash
     assert rv_count_tso_loads(pin_ro.image.code.view_of()) == 0u64
+    assert rv_count_ldr_lit64(pin_ro.image.code.view_of()) >= 1u64
 }
 
 test "verify_pending seed helpers produce deterministic or randomized non-zero seeds" {
@@ -259,5 +260,123 @@ test "verify_pending verifies ro_bytes folding and shifted-base reload with zero
         assert l_pe2.stats().blocks_verified == pe_pre2.stats.blocks_compiled
         assert l_pe2.stats().verify_mismatches == 0u64
         assert l_pe2.stats().verify_pending_cleared
+    }
+}
+
+test "production AOT use_stubs pin_regs opt_region ro_bytes ldr_lit shifted-base and loader cpu_feats" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        if !x86_exec.jit_available() || !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("x86_aot_prod_ro_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AotStore.new(std.path.join(tmp.path(), "cache"))?
+        let base: u64 = 0x1_4000_0000u64
+        // `mov rax, [rip+0x109]` (len 7 -> base+0x110); `cmp rcx, 0; je +3; mov eax, 7; ret; ret`
+        let code: [u8; 20] = [
+            0x48u8, 0x8Bu8, 0x05u8, 0x09u8, 0x01u8, 0x00u8, 0x00u8,
+            0x48u8, 0x83u8, 0xF9u8, 0x00u8,
+            0x74u8, 0x06u8,
+            0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8,
+            0xC3u8,
+        ]
+        let want64: u64 = 0x1122_3344_5566_7788u64
+        let ro_a = rv_make_ro_data(want64)?
+        let ro_b = rv_make_ro_data(0x8877_6655_4433_2211u64)?
+        let no_roots: [u64; 0] = []
+
+        let po = PrewarmOptions.default()
+        po.jit = runner_aot_jit_opts_with_flags(RunnerAotFlags { lse2_tso: false, opt_region: true })
+        assert po.jit.use_stubs && po.jit.pin_regs && po.jit.opt_region
+        po.ro_base = 0x100u64
+        po.ro_end = 0x140u64
+        po.ro_bytes = ro_a.clone()
+        let eff_jit = jit_opts_with_ro_rva(po.jit, base, 0x100u64, 0x140u64)?
+        assert ro_bytes_folding_active(eff_jit, ro_a.len())
+
+        let pre = prewarm_code("prod_ro", code, base, no_roots, po)?
+        assert pre.stats.blocks_compiled >= 1u64
+        assert rv_count_ldr_lit64(pre.image.code.view_of()) >= 1u64
+        // `is_valid_split_boundary` / `can_relocate_split` must keep blocks with `ldr_lit` unsplit.
+        assert pre.image.blocks[0u64].main == pre.image.blocks[0u64].words
+
+        // `can_relocate_split` rejects both hot and cold `ldr_lit` referencing the tail pool.
+        let empty_sites: [x86_jit.StubPatchSite; 0] = []
+        let cold_lit: [u32; 6] = [
+            0xD65F_03C0u32, 0xD503_201Fu32,
+            0x5800_0040u32, 0xD65F_03C0u32,
+            0x17FF_FFFFu32, 0x0000_0000u32,
+        ]
+        assert !can_relocate_split(cold_lit, empty_sites, 2u64, 6u64, 16i64)
+
+        let raw = aot_format.encode("prod_ro", pre.key, pre.image, aot_format.FLAG_VERIFY_PENDING)?
+        let p = store.save_raw("prod_ro", pre.key, raw.view_of())?
+        let lo = LoaderOptions.default()
+        lo.force_far_links = true
+        lo.cpu_feats = port_guest_mem.CPU_FEAT_ECV
+        let vo = VerifyPendingOptions {
+            sample_seed: 7u64
+            clear_if_clean: false
+            jit: .Some(po.jit)
+            ro_base: 0x100u64
+            ro_end: 0x140u64
+            ro_bytes: ro_a.clone()
+        }
+        let rep = verify_aot_shifted_base_reload(
+            p,
+            code,
+            base,
+            StubBindings.empty(),
+            StubBindings.empty(),
+            lo,
+            vo,
+        )?
+        assert rep.first_region_base != rep.second_region_base
+        assert rep.mismatches == 0u64
+        assert rep.blocks_verified == pre.stats.blocks_compiled
+        assert rep.blocks_compared == pre.stats.blocks_compiled
+
+        // Wrong `ro_bytes` fails `verify_pending` identically under `opt_region=true`.
+        let vo_bad = VerifyPendingOptions {
+            sample_seed: 7u64
+            clear_if_clean: false
+            jit: .Some(po.jit)
+            ro_base: 0x100u64
+            ro_end: 0x140u64
+            ro_bytes: move ro_b
+        }
+        let lo_bad = LoaderOptions.default()
+        assert (try store.load_file_zero_copy_verified(p, code, base, StubBindings.empty(), lo_bad, vo_bad)) is .Err(.VerifyMismatch { .. })
+
+        // Load twice at distinct bases, verify `LoaderOptions.cpu_feats = CPU_FEAT_ECV` stamped
+        // the ECV `APFT` variant, and execute the folded block (note: `base+0x110` is NOT mapped!).
+        let lo_ecv = LoaderOptions.default()
+        lo_ecv.cpu_feats = port_guest_mem.CPU_FEAT_ECV
+        let loaded = load_bytes(pre.bytes.view_of(), StubBindings.empty(), lo_ecv)?
+        defer { let _ = try loaded.destroy() }
+        let sb_ref = x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        let pb_ref = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb_ref.offs)
+        let ft_ecv = x86_jit.emit_static_fast_thunk_table_words_with_feats(pb_ref, port_guest_mem.CPU_FEAT_ECV)
+        let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
+        for wi in 0u64..ft_ecv.len() {
+            assert port_guest_mem.rd_u32(loaded.region_base() + ft_off + wi * 4u64)? == ft_ecv[wi]
+        }
+
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+        }
+        let sentinel: u64 = 0xDEAD_BEEF_4444_0000u64
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cpu = x86_cpu.Cpu.new()
+        cpu.rip = base
+        cpu.write_gpr(.RSP, rsp_top)
+        cpu.gpr[x86_cpu.GPR_RCX] = 0u64
+        let res = loaded.exec_block_with_buf(base, cpu_pg, mut cpu, 64u64)?
+        assert res.raw_x0 == sentinel
+        assert cpu.gpr[x86_cpu.GPR_RAX] == want64
     }
 }

@@ -84,14 +84,27 @@ test "static aot aligns __saot_code to 4096 B and stamps ExtPinnedStubBank in ba
     assert (s2.offset.to_u64() & 4095u64) == 0u64
 
     let code_off = s2.offset.to_u64()
-    // APFT header reports all 30 fast thunks and stays strictly before `EXT_STUB_BANK_OFF` (3456).
+    // APFT header reports all 39 fast thunks and stays strictly before `EXT_STUB_BANK_OFF` (3456).
     let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
-    let ft_words = x86_jit.emit_static_fast_thunk_table_words(
-        x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb.offs),
-    )
+    let ft_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb.offs)
+    let ft_words = x86_jit.emit_static_fast_thunk_table_words(ft_bank)
     assert ft_off + ft_words.len() * 4u64 <= ext_off
     assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off)? == x86_jit.STATIC_FAST_THUNK_MAGIC
-    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 4u64)? == 30u32
+    assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 4u64)? == x86_jit.FAST_THUNK_COUNT
+
+    // Forwarding `cpu_feats = CPU_FEAT_ECV` stamps the equal-length ECV `APFT` variant.
+    let (eobj, _) = emit_static_aot_object("ext_ecv.dll", key, img, StaticAotEmitOptions {
+        platform: .MacOs
+        cpu_feats: port_guest_mem.CPU_FEAT_ECV
+    })?
+    let einfo = inspect_macho(eobj.view_of())?
+    let ecode_off = einfo.sections[1].offset.to_u64()
+    let ft_ecv = x86_jit.emit_static_fast_thunk_table_words_with_feats(ft_bank, port_guest_mem.CPU_FEAT_ECV)
+    assert ft_ecv.len() == ft_words.len() && ft_ecv != ft_words
+    assert ft_off + ft_ecv.len() * 4u64 <= ext_off
+    for wi in 0u64..ft_ecv.len() {
+        assert port_bytes.read_u32_le(eobj.view_of(), ecode_off + ft_off + wi * 4u64)? == ft_ecv[wi]
+    }
 
     // Every word of `ExtPinnedStubBank` matches `emit_ext_pinned_stub_bank_words(0)` (including
     // `words[0]`, `words[1]`, and `enter_ymm` probed by `probe_ext_stub_bank_rw`).

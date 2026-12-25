@@ -1,0 +1,348 @@
+/// Phase 1 JIT glue tests covering:
+/// 1. Expanded 39-entry `APFT` fast-thunk table (aliases + 5 pure leaves), alias sharing,
+///    `STUB_CTX_OFF_FAST_PTR_COOKIE`, `CPU_FEAT_ECV` live execution, and bailouts.
+/// 2. Production-mode `ro_bytes` folding (`use_stubs`, `pin_regs`, `opt_region`) across
+///    single-block, multi-block, and leaf-callee compilation.
+/// 3. Segment-register / 16-bit / far-branch bailout guards (`66 E8`/`66 E9`/`66 FF /2,/4`/
+///    `0xFF /3,/5`/`0x8C`/`0x8E`/`0x0F A0..A9`).
+namespace x86_jit
+
+priv fn p1g_has_ldr_lit64(words: [u32]) -> bool {
+    for w in words {
+        if (w & 0xFF00_0000u32) == 0x5800_0000u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p1g_make_tramp(
+    mut arena: x86_exec.JitArena,
+    guest_va: u64,
+    ft_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError } {
+    arena.build_a64(8u64) { mut a =>
+        a.mov_imm(true, 0u32, guest_va)
+        a.b_to(ft_va)
+    }?
+}
+
+test "p1 apft expanded 39-entry fast thunks aliases ecv and bailouts" {
+    provide { port_guest_mem.GuestMemSys } {
+        let base_a: u64 = 0x1_0000_0000u64
+        let sb = emit_pinned_stub_bank_words(base_a)?
+        assert sb.words.len() == 251u64
+        let pb_ref = PinnedStubBank.from_offsets(base_a, sb.offs)
+        let ft_std = emit_static_fast_thunk_table_words(pb_ref)
+        let ft_ecv = emit_static_fast_thunk_table_words_with_feats(pb_ref, port_guest_mem.CPU_FEAT_ECV)
+        assert !ft_std.is_empty() && ft_std.len() == ft_ecv.len() && ft_std != ft_ecv
+        let ft_bytes = ft_std.len() * 4u64
+        let ft_end = STATIC_FAST_THUNK_BANK_OFF.to_u64() + ft_bytes
+        std.r#test.assert_msg(
+            ft_end <= EXT_STUB_BANK_OFF.to_u64(),
+            "APFT overflow: ${ft_std.len()} words ($ft_bytes B), end=$ft_end > $EXT_STUB_BANK_OFF",
+        )
+        // Verify exact 0-byte alias offset sharing inside `APFT`.
+        assert ft_std[2u64 + FastThunkKind.RtlQueryPerformanceCounter.to_index().to_u64()]
+            == ft_std[2u64 + FastThunkKind.QueryPerformanceCounter.to_index().to_u64()]
+        assert ft_std[2u64 + FastThunkKind.ThrdYield.to_index().to_u64()]
+            == ft_std[2u64 + FastThunkKind.SwitchToThread.to_index().to_u64()]
+        assert ft_std[2u64 + FastThunkKind.ThrdId.to_index().to_u64()]
+            == ft_std[2u64 + FastThunkKind.GetCurrentThreadId.to_index().to_u64()]
+        assert ft_std[2u64 + FastThunkKind.TimeGetTime.to_index().to_u64()]
+            == ft_std[2u64 + FastThunkKind.GetTickCount.to_index().to_u64()]
+        assert ft_std[2u64 + FastThunkKind.DecodePointer.to_index().to_u64()]
+            == ft_std[2u64 + FastThunkKind.EncodePointer.to_index().to_u64()]
+
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let (data_pg, data_len) = alloc_rw_page()?
+        let (teb_pg, teb_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(64u64 * 1024u64)?
+        let rt = StubRuntime.new(StubRuntimeConfig { enable_ic: false, enable_ras: false, jit_sets: 0u64 })?
+        defer {
+            rt.destroy()
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+            let _ = try port_guest_mem.vm_free(data_pg, data_len)
+            let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
+        }
+        port_guest_mem.zero(teb_pg, teb_len)?
+        port_guest_mem.zero(data_pg, data_len)?
+        port_guest_mem.wr_u64(teb_pg + 0x48u64, 0x1234u64)?
+
+        let host_feats = port_guest_mem.cpu_features()
+        let use_ecv = (host_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32
+        let use_ft = if use_ecv { ft_ecv.view_of() } else { ft_std.view_of() }
+        let ft_off_w = (STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+        let bank0 = arena.build_a64(1024u64) { mut a =>
+            for wi in 0u64..1024u64 {
+                if wi < sb.words.len() {
+                    a.emit(sb.words[wi])
+                } else if wi >= ft_off_w && wi < ft_off_w + use_ft.len() {
+                    a.emit(use_ft[wi - ft_off_w])
+                } else {
+                    a.emit(A64_NOP)
+                }
+            }
+        }?
+        let pb = PinnedStubBank.from_offsets(bank0, sb.offs)
+        rt.bind_pinned_bank(pb)
+        let rsp_top = (stack_pg + stack_len - 0x80u64) & (std.u64.MAX ^ 15u64)
+        let sentinel: u64 = 0xDEAD_0000_0000_BEEFu64
+
+        // `GetCurrentProcess` -> -1.
+        let t_proc = p1g_make_tramp(mut arena, 0x1001u64, read_static_fast_thunk_addr(bank0, .GetCurrentProcess))?
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cp = x86_cpu.Cpu.new()
+        cp.write_gpr(.RSP, rsp_top)
+        cp.jx.table = rt.ctx_addr()
+        let rp = exec_block_pinned_with_buf(pb.enter(), t_proc, cpu_pg, mut cp, 32u64)?
+        assert rp.next_rip == sentinel && cp.gpr[x86_cpu.GPR_RAX] == std.u64.MAX
+
+        // `GetCurrentProcessorNumber` -> 0.
+        let t_cpu = p1g_make_tramp(mut arena, 0x1002u64, read_static_fast_thunk_addr(bank0, .GetCurrentProcessorNumber))?
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cc = x86_cpu.Cpu.new()
+        cc.write_gpr(.RSP, rsp_top)
+        cc.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_1234_5678u64
+        cc.jx.table = rt.ctx_addr()
+        let rc = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
+        assert rc.next_rip == sentinel && cc.gpr[x86_cpu.GPR_RAX] == 0u64
+
+        // `EncodePointer` / `DecodePointer`: bail when `table == 0` or `cookie == 0`, XOR when set.
+        let gva_enc: u64 = 0x1003u64
+        let gva_dec: u64 = 0x1004u64
+        let t_enc = p1g_make_tramp(mut arena, gva_enc, read_static_fast_thunk_addr(bank0, .EncodePointer))?
+        let t_dec = p1g_make_tramp(mut arena, gva_dec, read_static_fast_thunk_addr(bank0, .DecodePointer))?
+        for has_ctx in [false, true] {
+            port_guest_mem.wr_u64(rsp_top, sentinel)?
+            let ce = x86_cpu.Cpu.new()
+            ce.write_gpr(.RSP, rsp_top)
+            ce.gpr[x86_cpu.GPR_RAX] = 0x5555u64
+            ce.gpr[x86_cpu.GPR_RCX] = 0x1_2345_6789u64
+            ce.jx.table = if has_ctx { rt.ctx_addr() } else { 0u64 }
+            let re = exec_block_pinned_with_buf(pb.enter(), t_enc, cpu_pg, mut ce, 32u64)?
+            assert re.next_rip == gva_enc && ce.jx.target == BlockExitReason.Call.to_u64()
+            assert ce.gpr[x86_cpu.GPR_RAX] == 0x5555u64 && ce.read_gpr(.RSP) == rsp_top
+        }
+        let cookie: u64 = 0xA1B2_C3D5_9E37_79B1u64
+        rt.set_fast_pointer_cookie(cookie)
+        let raw_ptr: u64 = 0x0000_7FF6_1234_5678u64
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let ce1 = x86_cpu.Cpu.new()
+        ce1.write_gpr(.RSP, rsp_top)
+        ce1.gpr[x86_cpu.GPR_RCX] = raw_ptr
+        ce1.jx.table = rt.ctx_addr()
+        let re1 = exec_block_pinned_with_buf(pb.enter(), t_enc, cpu_pg, mut ce1, 32u64)?
+        assert re1.next_rip == sentinel && ce1.gpr[x86_cpu.GPR_RAX] == (raw_ptr ^ cookie)
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cd1 = x86_cpu.Cpu.new()
+        cd1.write_gpr(.RSP, rsp_top)
+        cd1.gpr[x86_cpu.GPR_RCX] = raw_ptr ^ cookie
+        cd1.jx.table = rt.ctx_addr()
+        let rd1 = exec_block_pinned_with_buf(pb.enter(), t_dec, cpu_pg, mut cd1, 32u64)?
+        assert rd1.next_rip == sentinel && cd1.gpr[x86_cpu.GPR_RAX] == raw_ptr
+
+        // `Tolower`: exact for `0..=127` (including dirty upper 32 bits), bails on `> 127` / `EOF`.
+        let gva_tl: u64 = 0x1005u64
+        let t_tl = p1g_make_tramp(mut arena, gva_tl, read_static_fast_thunk_addr(bank0, .Tolower))?
+        for ch in 0u64..128u64 {
+            port_guest_mem.wr_u64(rsp_top, sentinel)?
+            let ct = x86_cpu.Cpu.new()
+            ct.write_gpr(.RSP, rsp_top)
+            ct.gpr[x86_cpu.GPR_RCX] = 0xDEAD_0000_0000_0000u64 | ch
+            ct.jx.table = rt.ctx_addr()
+            let rt_res = exec_block_pinned_with_buf(pb.enter(), t_tl, cpu_pg, mut ct, 32u64)?
+            let want = if ch >= 65u64 && ch <= 90u64 { ch + 32u64 } else { ch }
+            assert rt_res.next_rip == sentinel && ct.gpr[x86_cpu.GPR_RAX] == want
+        }
+        for bad in [128u64, 255u64, 0xFFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64] {
+            port_guest_mem.wr_u64(rsp_top, sentinel)?
+            let ct = x86_cpu.Cpu.new()
+            ct.write_gpr(.RSP, rsp_top)
+            ct.gpr[x86_cpu.GPR_RCX] = bad
+            ct.jx.table = rt.ctx_addr()
+            let rt_res = exec_block_pinned_with_buf(pb.enter(), t_tl, cpu_pg, mut ct, 32u64)?
+            assert rt_res.next_rip == gva_tl && ct.jx.target == BlockExitReason.Call.to_u64()
+        }
+
+        // Aliases + `CPU_FEAT_ECV` live counter execution (`RtlQueryPerformanceCounter`,
+        // `TimeGetTime`, `GetTickCount64`, `ThrdId`, `ThrdYield`).
+        let t_qpc = p1g_make_tramp(mut arena, 0x1006u64, read_static_fast_thunk_addr(bank0, .RtlQueryPerformanceCounter))?
+        let t_tgt = p1g_make_tramp(mut arena, 0x1007u64, read_static_fast_thunk_addr(bank0, .TimeGetTime))?
+        let t_t64 = p1g_make_tramp(mut arena, 0x1008u64, read_static_fast_thunk_addr(bank0, .GetTickCount64))?
+        let t_tid = p1g_make_tramp(mut arena, 0x1009u64, read_static_fast_thunk_addr(bank0, .ThrdId))?
+        let t_yld = p1g_make_tramp(mut arena, 0x100Au64, read_static_fast_thunk_addr(bank0, .ThrdYield))?
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cq = x86_cpu.Cpu.new()
+        cq.write_gpr(.RSP, rsp_top)
+        cq.gpr[x86_cpu.GPR_RCX] = data_pg
+        cq.jx.table = rt.ctx_addr()
+        let rq = exec_block_pinned_with_buf(pb.enter(), t_qpc, cpu_pg, mut cq, 32u64)?
+        assert rq.next_rip == sentinel && cq.gpr[x86_cpu.GPR_RAX] == 1u64
+        assert port_guest_mem.rd_u64(data_pg)? > 0u64
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cg32 = x86_cpu.Cpu.new()
+        cg32.write_gpr(.RSP, rsp_top)
+        cg32.jx.table = rt.ctx_addr()
+        let rg32 = exec_block_pinned_with_buf(pb.enter(), t_tgt, cpu_pg, mut cg32, 32u64)?
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cg64 = x86_cpu.Cpu.new()
+        cg64.write_gpr(.RSP, rsp_top)
+        cg64.jx.table = rt.ctx_addr()
+        let rg64 = exec_block_pinned_with_buf(pb.enter(), t_t64, cpu_pg, mut cg64, 32u64)?
+        if port_guest_mem.cntfrq() == APPLE_TSC_CNTFRQ_HZ {
+            assert rg32.next_rip == sentinel && rg64.next_rip == sentinel
+            let d = std.u64.wrapping_sub(cg64.gpr[x86_cpu.GPR_RAX], cg32.gpr[x86_cpu.GPR_RAX]) & 0xFFFF_FFFFu64
+            assert d < 5_000u64
+        }
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let ci = x86_cpu.Cpu.new()
+        ci.write_gpr(.RSP, rsp_top)
+        ci.jx.teb = teb_pg
+        ci.jx.table = rt.ctx_addr()
+        let ri = exec_block_pinned_with_buf(pb.enter(), t_tid, cpu_pg, mut ci, 32u64)?
+        assert ri.next_rip == sentinel && ci.gpr[x86_cpu.GPR_RAX] == 0x1234u64
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        let cy = x86_cpu.Cpu.new()
+        cy.write_gpr(.RSP, rsp_top)
+        cy.jx.table = rt.ctx_addr()
+        let ry = exec_block_pinned_with_buf(pb.enter(), t_yld, cpu_pg, mut cy, 32u64)?
+        assert ry.next_rip == sentinel && cy.gpr[x86_cpu.GPR_RAX] == 1u64
+    }
+}
+
+test "p1 compile_block and compile_region with_ro fold ldr_lit under use_stubs pin_regs opt_region" {
+    let base: u64 = 0x1_4000_1000u64
+    // `mov rax, [rip+0x10]` (next=base+7, va=base+0x17); `mov ebx, [rip+0x18]` (next=base+13, va=base+0x25); `ret`
+    let code: [u8; 14] = [0x48u8, 0x8Bu8, 0x05u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x8Bu8, 0x1Du8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]
+    let ro: Vec<u8> = Vec.filled(0x40u64, 0u8)
+    let want64: u64 = 0xF1E2_D3C4_B5A6_9788u64
+    let want32: u32 = 0x0BAD_F00Du32
+    p0_wr_u64_le(mut ro, 0x17u64, want64)
+    p0_wr_u32_le(mut ro, 0x25u64, want32)
+    let insns = x86_decode_mini.decode_all(code, base)?
+
+    let opts = JitOptions.new_pinned()
+    opts.opt_region = true
+    opts.ro_base = base
+    opts.ro_end = base + 0x40u64
+    let sopts = StubCompileOptions { mode: .Direct, guard_indirect_call: true, enable_ic: true, enable_ras: true }
+
+    let .Compiled(sb) = compile_block_outcome_with_stubs_and_ro(insns.view_of(), opts, FLAG_ALL, sopts, ro.view_of())? else {
+        assert false
+        return
+    }
+    assert p1g_has_ldr_lit64(sb.block.aot_words.view_of())
+    assert !sb.stub_sites.is_empty()
+
+    let reg = Region {
+        entry_rip: base
+        blocks: [RegionBlock { entry_rip: base, insns: x86_decode_mini.decode_all(code, base)?, exit_live_flags: FLAG_ALL }]
+        leaf_callees: []
+        total_insns: 3u64
+        cloned_insns: 0u64
+        pdata_end: base + 0x100u64
+        exit_live_flags: FLAG_ALL
+    }
+    let .Compiled(cr) = compile_region_outcome_with_stats_and_ro(reg, opts, sopts, ro.view_of())? else {
+        assert false
+        return
+    }
+    assert p1g_has_ldr_lit64(cr.stub_block.block.aot_words.view_of())
+    assert cr.stub_block.block.aot_words == sb.block.aot_words
+
+    // Empty/mismatched `ro_bytes` matches plain `compile_block_outcome_with_stubs` verbatim.
+    let empty_ro: [u8; 0] = []
+    let .Compiled(plain_sb) = compile_block_outcome_with_stubs(insns.view_of(), opts, FLAG_ALL, sopts)? else {
+        assert false
+        return
+    }
+    let .Compiled(empty_sb) = compile_block_outcome_with_stubs_and_ro(insns.view_of(), opts, FLAG_ALL, sopts, empty_ro)? else {
+        assert false
+        return
+    }
+    assert plain_sb.block.aot_words == empty_sb.block.aot_words
+    assert !p1g_has_ldr_lit64(plain_sb.block.aot_words.view_of())
+}
+
+test "p1 seg-reg 16-bit and far branch bailout guards in lower_cf and opt_region" {
+    let ip: u64 = 0x1_4000_2000u64
+    let opts = JitOptions.new_pinned()
+    let opts_reg = JitOptions.new_pinned()
+    opts_reg.opt_region = true
+    let sopts = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+
+    // 1. `66 E8` (`CALL rel16`) and `66 E9` (`JMP rel16`) with `op_size_bits=16` or `width_bits=16`.
+    for pair in [(x86_ir.Mnemonic.Call, 16u16, 64u16), (.Call, 64u16, 16u16), (.Jmp, 16u16, 64u16), (.Jmp, 64u16, 16u16)] {
+        let ins = x86_ir.DecodedInsn.invalid(ip)
+        ins.len = 4u8
+        ins.mnemonic = pair.0
+        ins.op_count = 1u8
+        ins.op_size_bits = pair.1
+        ins.flow = if pair.0 == .Call { .Call } else { .UnconditionalBranch }
+        ins.ops[0u64] = x86_ir.Operand.near_branch(0x2010u64, pair.2)
+        let i_arr = [move ins]
+        assert classify_region_term(i_arr, 1u64) == .Other
+        assert compile_block_outcome(i_arr, opts)? is .Bailout { reason: .UnsupportedBranchTarget, .. }
+        assert compile_block_outcome_with_stubs(i_arr, opts_reg, FLAG_ALL, sopts)? is .Bailout { reason: .UnsupportedBranchTarget, .. }
+    }
+
+    // 2. `66 FF /2,/4` (`r16` and `m16`) and `FF /3,/5` (`m16:16`, `m16:32`, `m16:64`).
+    for mn in [x86_ir.Mnemonic.Call, .Jmp] {
+        let ir16 = x86_ir.DecodedInsn.invalid(ip)
+        ir16.len = 3u8
+        ir16.mnemonic = mn
+        ir16.op_count = 1u8
+        ir16.op_size_bits = 16u16
+        ir16.flow = if mn == .Call { .IndirectCall } else { .IndirectBranch }
+        ir16.ops[0u64] = x86_ir.Operand.reg(.AX)
+        let ir_arr = [move ir16]
+        assert classify_region_term(ir_arr, 1u64) == .Other
+        assert compile_block_outcome(ir_arr, opts)? is .Bailout { reason: .UnsupportedBranchTarget, .. }
+
+        for sz in [2u8, 4u8, 6u8, 10u8] {
+            let im = x86_decode_mini.decode([0x48u8, 0xFFu8, 0x10u8], ip)?
+            im.mnemonic = mn
+            im.op_size_bits = sz.to_u16() * 8u16
+            im.ops[0u64].mem.size_bytes = sz
+            im.ops[0u64].width_bits = sz.to_u16() * 8u16
+            assert compile_block_outcome([im], opts)? is .Bailout { reason: .UnsupportedWidth { .. }, .. }
+        }
+    }
+
+    // 3. `0x8C`/`0x8E` (`MOV r16, FS` / `MOV FS, r16`) and `0x0F A0/A1/A8/A9` (`PUSH`/`POP` `FS`/`GS`).
+    let m_from = x86_ir.DecodedInsn.invalid(ip)
+    m_from.len = 2u8
+    m_from.mnemonic = .Mov
+    m_from.op_count = 2u8
+    m_from.op_size_bits = 16u16
+    m_from.flow = .Next
+    m_from.ops[0u64] = x86_ir.Operand.reg(.AX)
+    m_from.ops[1u64] = x86_ir.Operand.reg(.FS)
+    let m_to = clone_decoded_insn(m_from)
+    m_to.ops[0u64] = x86_ir.Operand.reg(.FS)
+    m_to.ops[1u64] = x86_ir.Operand.reg(.AX)
+    assert compile_block_outcome([move m_from], opts)? is .Bailout { reason: .UnsupportedOperand, .. }
+    assert compile_block_outcome([move m_to], opts)? is .Bailout { reason: .UnsupportedOperand, .. }
+
+    for sp in [(x86_ir.Mnemonic.Push, x86_ir.Reg.FS), (.Pop, .FS), (.Push, .GS), (.Pop, .GS)] {
+        let iseg = x86_ir.DecodedInsn.invalid(ip)
+        iseg.len = 2u8
+        iseg.mnemonic = sp.0
+        iseg.op_count = 1u8
+        iseg.op_size_bits = 64u16
+        iseg.flow = .Next
+        iseg.ops[0u64] = x86_ir.Operand.reg(sp.1)
+        assert compile_block_outcome([iseg], opts)? is .Bailout { reason: .UnsupportedOperand, .. }
+    }
+}

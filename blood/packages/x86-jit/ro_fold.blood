@@ -1,0 +1,193 @@
+/// Additive read-only RIP-relative load folding (`ro_bytes` -> `ldr_lit` / `mov_imm`)
+/// shared across baseline, stub-aware, register-pinned, and `opt_region` / counted-loop
+/// compilation.
+///
+/// # Contract
+///
+/// - `[opts.ro_base, opts.ro_end)` must lie in the same address space as `DecodedInsn.ip`
+///   (e.g. `base_va + ro_rva`), cover strictly immutable post-relocation bytes (excluding
+///   writable sections, `.idata`/IAT, and runtime-patched slots), and satisfy
+///   `ro_bytes.len() == opts.ro_end - opts.ro_base`.
+/// - When `opts.ro_base >= opts.ro_end` or `ro_bytes.len() != opts.ro_end - opts.ro_base`,
+///   no entries are collected (`em.ro_folds` stays empty with zero allocation) and the
+///   underlying compiler runs unchanged.
+/// - Emitted 64-bit `ldr_lit` loads reference the block's immutable tail literal pool
+///   via signed 19-bit PC-relative word offsets and stay host-PIC across shifted bases.
+namespace x86_jit
+
+/// One pre-extracted immutable scalar load inside `[opts.ro_base, opts.ro_end)`.
+@derive(Copy, Eq)
+priv struct RoFoldEnt {
+    va: u64
+    val: u64
+    bytes: u8
+}
+
+@overflow(wrap)
+priv fn ro_rip_addr(m: x86_ir.MemOp, addr_size_bits: u8, next_ip: u64) -> u64 {
+    if m.base == .EIP || addr_size_bits == 32u8 {
+        (next_ip + m.disp.cast_unsigned()) & 0xFFFF_FFFFu64
+    } else {
+        next_ip + m.disp.cast_unsigned()
+    }
+}
+
+priv fn ro_read_le_u64(bytes: [u8], off: u64, nbytes: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..nbytes {
+        v |= bytes[off + i].to_u64() << (i * 8u64).to_u32()
+    }
+    v
+}
+
+priv fn ro_bytes_valid(opts: JitOptions, ro_bytes: [u8]) -> bool {
+    !ro_bytes.is_empty() && opts.ro_base < opts.ro_end && ro_bytes.len() == opts.ro_end - opts.ro_base
+}
+
+priv fn push_ro_fold_unique(mut out: Vec<RoFoldEnt>, va: u64, val: u64, bytes: u8) {
+    for ent in out {
+        if ent.va == va && ent.bytes == bytes {
+            return
+        }
+    }
+    out.push(RoFoldEnt { va, val, bytes })
+}
+
+priv fn collect_ro_folds_into(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    ro_bytes: [u8],
+    mut out: Vec<RoFoldEnt>,
+) {
+    if !ro_bytes_valid(opts, ro_bytes) {
+        return
+    }
+    for ins in insns {
+        if ins.mnemonic == .Mov
+            && ins.op_count == 2u8
+            && ins.op(0u8).kind == .Reg
+            && ins.op(1u8).kind == .Mem
+            && ins.op(0u8).reg.is_gpr()
+            && check_insn_common(ins).is_none()
+            && !ins.is_lock()
+        {
+            let bw = ins.op(0u8).reg.bit_width().to_u32()
+            if bw == 32u32 || bw == 64u32 {
+                let nb = (bw / 8u32).to_u64()
+                let m = ins.op(1u8).mem
+                let nxt = ins.next_ip()
+                if validate_mem(ins, m, false).is_none()
+                    && is_ro_rip_mem(opts, m, ins.addr_size_bits, nxt, nb)
+                {
+                    let va = ro_rip_addr(m, ins.addr_size_bits, nxt)
+                    let val = ro_read_le_u64(ro_bytes, va - opts.ro_base, nb)
+                    push_ro_fold_unique(mut out, va, val, nb.to_u8())
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_ro_folds_insns(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    ro_bytes: [u8],
+) -> Vec<RoFoldEnt> {
+    let out: Vec<RoFoldEnt> = []
+    collect_ro_folds_into(insns, opts, ro_bytes, mut out)
+    out
+}
+
+priv fn collect_ro_folds_region(
+    reg: Region,
+    opts: JitOptions,
+    ro_bytes: [u8],
+) -> Vec<RoFoldEnt> {
+    let out: Vec<RoFoldEnt> = []
+    if !ro_bytes_valid(opts, ro_bytes) {
+        return out
+    }
+    for blk in reg.blocks {
+        collect_ro_folds_into(blk.insns.view_of(), opts, ro_bytes, mut out)
+    }
+    for leaf in reg.leaf_callees {
+        collect_ro_folds_into(leaf.insns.view_of(), opts, ro_bytes, mut out)
+    }
+    out
+}
+
+priv fn lookup_ro_fold(folds: [RoFoldEnt], va: u64, bytes: u8) -> Option<u64> {
+    for ent in folds {
+        if ent.va == va && ent.bytes == bytes {
+            return .Some(ent.val)
+        }
+    }
+    .None
+}
+
+/// If `mov dst, [rip+disp]` (`bits` 32 or 64) matches a pre-collected immutable RO entry,
+/// emit `ldr_lit` (64-bit values needing `>= 3` `mov_imm` words) or `mov_imm`, update
+/// `last_bits` / unpinned `Cpu`, and return `true`.
+priv fn try_emit_ro_fold_mov(
+    mut em: Emitter,
+    dst: x86_ir.Reg,
+    m: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+) -> bool {
+    if em.ro_folds.is_empty() || (bits != 32u32 && bits != 64u32) {
+        return false
+    }
+    let nb = (bits / 8u32).to_u64()
+    if !is_ro_rip_mem(em.opts, m, addr_size_bits, next_ip, nb) {
+        return false
+    }
+    let va = ro_rip_addr(m, addr_size_bits, next_ip)
+    let .Some(val) = lookup_ro_fold(em.ro_folds.view_of(), va, nb.to_u8()) else {
+        return false
+    }
+    let target_r = if em.opts.pin_regs { hg(dst.index()) } else { R_T0 }
+    if bits == 64u32 && mov_imm_words(val, true) >= 3u32 {
+        emit_ldr_lit_u64(mut em, target_r, val)
+    } else {
+        em.a.mov_imm(bits == 64u32, target_r, val)
+    }
+    if em.opts.pin_regs {
+        emit_store_last_bits_if_tracked(mut em, dst.index(), bits.to_u16(), false)
+    } else {
+        emit_store_gpr(mut em, dst, target_r)
+    }
+    true
+}
+
+/// Like `compile_block_outcome_with_stubs`, additionally folding RIP-relative
+/// `mov r32/r64, [rip+disp]` loads strictly inside `[opts.ro_base, opts.ro_end)` using
+/// immutable PC-relative `ldr_lit` tail-pool entries (or `mov_imm`) backed by `ro_bytes`.
+/// Supports all `JitOptions` combinations (`use_stubs`, `pin_regs`, and `opt_region`).
+/// Delegates identically to `compile_block_outcome_with_stubs` when `ro_bytes` does not
+/// cover `[opts.ro_base, opts.ro_end)`.
+pub fn compile_block_outcome_with_stubs_and_ro(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+) -> CompileStubOutcome fails { JitError } {
+    let eff_stub = if opts.use_stubs { stub_opts } else { StubCompileOptions.default() }
+    compile_block_outcome_impl_ro(insns, opts, exit_live_flags, eff_stub, ro_bytes)?
+}
+
+/// Like `compile_region_outcome_with_stats`, additionally folding RIP-relative
+/// `mov r32/r64, [rip+disp]` loads strictly inside `[opts.ro_base, opts.ro_end)` across
+/// single-block `opt_region`, counted loops, multi-block DAG merges, and inlined leaf
+/// callees (as well as baseline fallback when `opts.opt_region == false`).
+pub fn compile_region_outcome_with_stats_and_ro(
+    reg: Region,
+    opts: JitOptions,
+    stub_opts: StubCompileOptions,
+    ro_bytes: [u8],
+) -> CompileRegionOutcome fails { JitError } {
+    let no_trace = pc_trace_log_disabled()
+    compile_region_outcome_with_trace_ro(reg, opts, stub_opts, mut no_trace, ro_bytes)?
+}

@@ -495,7 +495,7 @@ priv fn patch_static_links_and_islands(
     counts
 }
 
-/// Stamp bank 0's PIC 30-entry `APFT` fast-thunk table at `STATIC_FAST_THUNK_BANK_OFF`
+/// Stamp bank 0's PIC 39-entry `APFT` fast-thunk table at `STATIC_FAST_THUNK_BANK_OFF`
 /// (`1024`) and additive `ExtPinnedStubBank` at `EXT_STUB_BANK_OFF` (`3456..4080`),
 /// verifying zero overlap with the primary `PinnedStubBank` and the `4080` `host_xfer`
 /// veneer slot (matching `x86_aot_cache/loader.blood`).
@@ -503,6 +503,7 @@ priv fn stamp_pinned_bank0_tables(
     module_name: str,
     auto_stub_words_len: u64,
     auto_stub_offs: x86_jit.StubBankOffsets,
+    cpu_feats: u32,
     veneer_bank_word: u64,
     bank_w: u64,
     mut code_buf: Vec<u32>,
@@ -518,9 +519,7 @@ priv fn stamp_pinned_bank0_tables(
     let ext_off_w = ext_off_b / 4u64
     let ext_end_w = ext_end_b / 4u64
     let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, auto_stub_offs)
-    // TODO(cpu_feats): switch to `x86_jit.emit_static_fast_thunk_table_words_with_feats`
-    // once `p0-x86-jit-stub` lands (keeps `fa7af2ea2` `cpu_feats = 0` compatibility).
-    let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
+    let ft_words = x86_jit.emit_static_fast_thunk_table_words_with_feats(pinned_bank, cpu_feats)
     if ft_words.is_empty()
         || auto_stub_words_len > ft_off_w
         || ft_off_w + ft_words.len() > ext_off_w

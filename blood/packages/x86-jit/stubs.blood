@@ -147,6 +147,10 @@ pub const STUB_CTX_OFF_STUB_SYS_HELPER: u64 = 0x138u64
 pub const STUB_CTX_OFF_STUB_HOST_XFER: u64 = 0x140u64
 pub const STUB_CTX_OFF_STUB_ENTER_YMM: u64 = 0x148u64
 pub const STUB_CTX_EXT_BYTES: u64 = 0x150u64
+/// Process-local 64-bit pointer-encoding cookie used by inline `EncodePointer`/`DecodePointer`
+/// fast thunks (`ptr ^ cookie`, matching `win32_kernel32.{encode,decode}_pointer`).
+/// `0` means unset and cleanly bails to host (since `Kernel32State.pointer_cookie` is always non-zero).
+pub const STUB_CTX_OFF_FAST_PTR_COOKIE: u64 = 0x150u64
 
 /// `ProbeTab` packed-metadata flag bit marking a register-pinned AOT block (must match `x86_jit_exec.PROBE_META_FLAG_PINNED`).
 priv const STUB_PROBE_META_PINNED_BIT: u32 = 51u32
@@ -712,6 +716,15 @@ pub fn StubRuntime.set_fast_tls_mask(rt: StubRuntime, mask: u64) needs { port_gu
         return
     }
     port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_TLS_MASK, mask)
+}
+
+/// Set the process-local 64-bit XOR cookie read by inline `EncodePointer`/`DecodePointer`
+/// fast thunks (`0` disables inline execution and bails cleanly to the host handler).
+pub fn StubRuntime.set_fast_pointer_cookie(rt: StubRuntime, cookie: u64) needs { port_guest_mem.GuestMemSys } {
+    if !rt.is_allocated() {
+        return
+    }
+    port_guest_mem.GuestMemSys.wr_u64(rt.base + STUB_CTX_OFF_FAST_PTR_COOKIE, cookie)
 }
 
 /// Record whether the host runtime supports ARMv8.7 `FEAT_AFP` (`FPCR.AH`/`FIZ`)

@@ -113,6 +113,10 @@ pub struct LoaderOptions {
     /// Deterministic sampling seed passed to `should_sample_verify` when `verify_sample`
     /// is active.
     pub sample_seed: u64 = 0u64
+    /// Optional host ARM64 CPU feature mask (e.g. `port_guest_mem.CPU_FEAT_ECV`) forwarded
+    /// to `x86_jit.emit_static_fast_thunk_table_words_with_feats` when stamping bank 0's
+    /// `APFT` table on pinned images (`0` emits portable `isb; mrs cntvct_el0`).
+    pub cpu_feats: u32 = 0u32
 }
 
 /// Default loader options for images produced by `prewarm` (`x86_jit` chained-entry ABI).
@@ -128,6 +132,7 @@ pub fn LoaderOptions.default() -> LoaderOptions {
         force_far_links: false
         verify_sample: false
         sample_seed: 0u64
+        cpu_feats: 0u32
     }
 }
 
@@ -144,6 +149,7 @@ pub fn LoaderOptions.raw() -> LoaderOptions {
         force_far_links: false
         verify_sample: false
         sample_seed: 0u64
+        cpu_feats: 0u32
     }
 }
 
@@ -1283,7 +1289,7 @@ priv fn load_image_impl(
         let ft_off_w = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64() / aot_format.CODE_WORD_BYTES
         let ft_end_w = x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64() / aot_format.CODE_WORD_BYTES
         let pinned_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb_img.offs)
-        let ft_words = x86_jit.emit_static_fast_thunk_table_words(pinned_bank)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words_with_feats(pinned_bank, opts.cpu_feats)
         if ft_words.is_empty()
             || sb_img.words.len() > ft_off_w
             || ft_off_w + ft_words.len() > ft_end_w
@@ -1415,7 +1421,7 @@ priv fn load_image_impl(
         // Populate the entire region inside one scoped W^X write window (`defer` restores RX +
         // invalidates icache + issues `dsb_isb()` even on error).
         x86_exec.with_writable(region_base, total_bytes) { =>
-            // 1. Write each bank's stub page (real 241/149-word stub bank or trap words) and
+            // 1. Write each bank's stub page (real 251/149-word stub bank or trap words) and
             //    bulk-copy its translated ARM64 code directly after `AOT_STUBS_BYTES`.
             for bi in 0u64..bank_count {
                 let bbase = bank_bases[bi]

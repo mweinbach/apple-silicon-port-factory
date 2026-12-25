@@ -41,7 +41,7 @@ namespace x86_jit
 pub const FAST_THUNK_MAX_WORDS: u64 = 64u64
 
 /// Total number of `FastThunkKind` variants in the static PIC fast-thunk table.
-pub const FAST_THUNK_COUNT: u32 = 30u32
+pub const FAST_THUNK_COUNT: u32 = 39u32
 
 /// Byte offset inside bank 0 (`4096` B) where the static PIC fast-thunk table begins
 /// (past `PinnedStubBank`, bounded to `<= 256` words = `1024` B).
@@ -121,9 +121,23 @@ pub enum FastThunkKind {
     Fmaxf
     Fminf
     Roundf
+    /// `ntdll!RtlQueryPerformanceCounter` (aliases `QueryPerformanceCounter` codegen).
+    RtlQueryPerformanceCounter
+    /// `msvcp140!_Thrd_yield` (aliases `SwitchToThread` codegen; `RAX` is volatile in Win64).
+    ThrdYield
+    /// `msvcp140!_Thrd_id` (aliases `GetCurrentThreadId` codegen; reads `TEB.ClientId.UniqueThread`).
+    ThrdId
+    /// `winmm!timeGetTime` (aliases `GetTickCount` codegen, monotonic 32-bit ms from `cntvct`, matching Rust `FAST_KIND_TIME_MS`).
+    TimeGetTime
+    GetCurrentProcess
+    GetCurrentProcessorNumber
+    EncodePointer
+    /// `kernel32!DecodePointer` (aliases `EncodePointer` codegen: symmetric `ptr ^ cookie`).
+    DecodePointer
+    Tolower
 }
 
-/// Return the dense table index (`0..30`) for `k` in the static PIC fast-thunk table.
+/// Return the dense table index (`0..FAST_THUNK_COUNT`) for `k` in the static PIC fast-thunk table.
 pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
     match k {
         .GetCurrentThreadId => 0u32
@@ -156,10 +170,19 @@ pub fn FastThunkKind.to_index(k: FastThunkKind) -> u32 {
         .Fmaxf => 27u32
         .Fminf => 28u32
         .Roundf => 29u32
+        .RtlQueryPerformanceCounter => 30u32
+        .ThrdYield => 31u32
+        .ThrdId => 32u32
+        .TimeGetTime => 33u32
+        .GetCurrentProcess => 34u32
+        .GetCurrentProcessorNumber => 35u32
+        .EncodePointer => 36u32
+        .DecodePointer => 37u32
+        .Tolower => 38u32
     }
 }
 
-/// Map a dense table index (`0..30`) back to its `FastThunkKind`.
+/// Map a dense table index (`0..FAST_THUNK_COUNT`) back to its `FastThunkKind`.
 pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
     match i {
         0u32 => .Some(.GetCurrentThreadId)
@@ -192,6 +215,28 @@ pub fn FastThunkKind.from_index(i: u32) -> Option<FastThunkKind> {
         27u32 => .Some(.Fmaxf)
         28u32 => .Some(.Fminf)
         29u32 => .Some(.Roundf)
+        30u32 => .Some(.RtlQueryPerformanceCounter)
+        31u32 => .Some(.ThrdYield)
+        32u32 => .Some(.ThrdId)
+        33u32 => .Some(.TimeGetTime)
+        34u32 => .Some(.GetCurrentProcess)
+        35u32 => .Some(.GetCurrentProcessorNumber)
+        36u32 => .Some(.EncodePointer)
+        37u32 => .Some(.DecodePointer)
+        38u32 => .Some(.Tolower)
+        _ => .None
+    }
+}
+
+/// Return the earlier canonical `FastThunkKind` whose PIC codegen `k` shares verbatim
+/// in the `APFT` table (spending zero extra body bytes for identical-ABI aliases).
+priv fn fast_thunk_pic_alias(k: FastThunkKind) -> Option<FastThunkKind> {
+    match k {
+        .RtlQueryPerformanceCounter => .Some(.QueryPerformanceCounter)
+        .ThrdYield => .Some(.SwitchToThread)
+        .ThrdId => .Some(.GetCurrentThreadId)
+        .TimeGetTime => .Some(.GetTickCount)
+        .DecodePointer => .Some(.EncodePointer)
         _ => .None
     }
 }
@@ -289,14 +334,14 @@ priv fn emit_fast_thunk_impl(
     }
     if pic {
         // Indirect dispatch (`probe_only` / `lookup_rip` / `lookup_call`) passes
-        // `guest_va` in `x0`. None of the 30 arms below, `stub_and_imm64`, or
+        // `guest_va` in `x0`. None of the arms below, `stub_and_imm64`, or
         // `ft_jump_stub` writes `x16`, so `x16` stays live until the bail tail
         // (and for fault recovery if popping `[RSP]` traps).
         a.mov_rr(true, 16u32, 0u32)
     }
 
     match kind {
-        .GetCurrentThreadId => {
+        .GetCurrentThreadId | .ThrdId => {
             a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
             bails.push(a.cbz(true, 0u32))
             a.ldr(64u32, 1u32, 0u32, TEB_OFF_TID)
@@ -371,7 +416,7 @@ priv fn emit_fast_thunk_impl(
             a.movz(false, FT_RAX, 1u32, 0u32)
             ft_emit_return(mut a, ret_ras)
         }
-        .QueryPerformanceCounter => {
+        .QueryPerformanceCounter | .RtlQueryPerformanceCounter => {
             bails.push(a.cbz(true, FT_RCX))
             ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
             a.str(64u32, 1u32, FT_RCX, 0u32)
@@ -394,7 +439,7 @@ priv fn emit_fast_thunk_impl(
             a.movz(false, FT_RAX, 1u32, 0u32)
             ft_emit_return(mut a, ret_ras)
         }
-        .GetTickCount64 | .GetTickCount => {
+        .GetTickCount64 | .GetTickCount | .TimeGetTime => {
             a.mrs_cntfrq(1u32)
             a.mov_imm(true, 2u32, APPLE_TSC_CNTFRQ_HZ)
             a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 1u32, 2u32, 0u32)
@@ -402,7 +447,7 @@ priv fn emit_fast_thunk_impl(
             ft_emit_cntvct_ordered(mut a, 1u32, cpu_feats)
             a.mov_imm(true, 2u32, APPLE_TICK_DIV_24K_MAGIC)
             a.umulh(1u32, 1u32, 2u32)
-            if kind == .GetTickCount {
+            if kind == .GetTickCount || kind == .TimeGetTime {
                 a.ubfx(FT_RAX, 1u32, APPLE_TICK_DIV_24K_SHIFT, 32u32)
             } else {
                 a.lsr_i(true, FT_RAX, 1u32, APPLE_TICK_DIV_24K_SHIFT)
@@ -578,7 +623,7 @@ priv fn emit_fast_thunk_impl(
             a.patch(back, retry)
             ft_emit_return(mut a, ret_ras)
         }
-        .SwitchToThread | .NtYieldExecution => {
+        .SwitchToThread | .NtYieldExecution | .ThrdYield => {
             a.ldr(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
             a.addsub_ri(.W32, .Add, .No, 1u32, 1u32, 1u32, .Lsl0)
             a.str(32u32, 1u32, PINNED_CPU_REG, O_SWITCH_YIELD_CTR)
@@ -636,6 +681,38 @@ priv fn emit_fast_thunk_impl(
             a.bind(done)
             ft_emit_return(mut a, ret_ras)
         }
+        .GetCurrentProcess => {
+            // `CURRENT_PROCESS_HANDLE = -1` (`0xFFFF_FFFF_FFFF_FFFF`).
+            a.movn(true, FT_RAX, 0u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .GetCurrentProcessorNumber => {
+            // Matches `win32_kernel32.get_current_processor_number` and
+            // `win32_ntdll.nt_get_current_processor_number` (logical processor 0 in group 0).
+            a.movz(false, FT_RAX, 0u32, 0u32)
+            ft_emit_return(mut a, ret_ras)
+        }
+        .EncodePointer | .DecodePointer => {
+            // Matches `win32_kernel32.{encode,decode}_pointer` (`ptr ^ state.pointer_cookie`).
+            // `Kernel32State.pointer_cookie` is always non-zero; `0` means unset -> bail to host.
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TABLE)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 1u32, 0u32, STUB_CTX_OFF_FAST_PTR_COOKIE.to_u32())
+            bails.push(a.cbz(true, 1u32))
+            a.logic_rr(true, 2u32, FT_RAX, FT_RCX, 1u32, 0u32, 0u32) // eor x19, x20, x1
+            ft_emit_return(mut a, ret_ras)
+        }
+        .Tolower => {
+            // Matches `win32_crt.crt_tolower` for 7-bit ASCII `0..=127`; unsigned `> 127`
+            // (including `EOF = -1` and non-ASCII/locale-sensitive bytes) bails to host.
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, FT_RCX, 127u32, .Lsl0)
+            bails.push(a.bcond(a64_encode.HI))
+            a.addsub_ri(.W32, .Sub, .No, 1u32, FT_RCX, 65u32, .Lsl0)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 1u32, 25u32, .Lsl0)
+            a.addsub_ri(.W32, .Add, .No, 2u32, FT_RCX, 32u32, .Lsl0)
+            a.csel(false, FT_RAX, 2u32, FT_RCX, a64_encode.LS)
+            ft_emit_return(mut a, ret_ras)
+        }
     }
 
     if !bails.is_empty() {
@@ -665,13 +742,14 @@ pub fn emit_fast_thunk_into(
     emit_fast_thunk_impl(mut a, guest_va, kind, bank, cpu_feats, false, mut unused_bails)
 }
 
-/// Assemble the position-independent 30-entry fast-thunk table anchored at
+/// Assemble the position-independent 39-entry fast-thunk table anchored at
 /// `bank.base + STATIC_FAST_THUNK_BANK_OFF` with portable `cpu_feats = 0`.
 ///
-/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[29]]`
-/// (32 `u32` words) followed immediately by the 30 PIC thunk bodies and a single
-/// shared 3-word PIC bail tail, where each `off[i]` is a 4-byte-aligned byte offset
-/// from `bank.base` in `[1152, EXT_STUB_BANK_OFF)` (`3456`).
+/// Layout: `[STATIC_FAST_THUNK_MAGIC, FAST_THUNK_COUNT, off[0], ..., off[38]]`
+/// (41 `u32` words) followed immediately by the distinct PIC thunk bodies (aliases
+/// reuse their canonical entry's `off[i]`) and a single shared 3-word PIC bail tail,
+/// where each `off[i]` is a 4-byte-aligned byte offset from `bank.base` in
+/// `[1188, EXT_STUB_BANK_OFF)` (`3456`).
 /// Each thunk expects `x0 = guest_va` on entry (as supplied by `probe_only`,
 /// `lookup_rip`, and `lookup_call`) and must never be targeted by a direct `B`
 /// chain slot that skips setting `x0`. Returns an empty `Vec` if `bank` is
@@ -695,11 +773,19 @@ pub fn emit_static_fast_thunk_table_words_with_feats(bank: PinnedStubBank, cpu_f
     for _ in 0u32..STATIC_FAST_THUNK_HEADER_WORDS {
         a.emit(0u32)
     }
-    let offs: [u32; 30] = [0u32; 30]
+    let offs: [u32; 39] = [0u32; 39]
     let shared_bails: Vec<u64> = []
     for i in 0u32..FAST_THUNK_COUNT {
         let .Some(kind) = FastThunkKind.from_index(i) else {
             return []
+        }
+        if fast_thunk_pic_alias(kind) is .Some(canon) {
+            let ci = canon.to_index()
+            if ci >= i || offs[ci.to_u64()] == 0u32 {
+                return []
+            }
+            offs[i.to_u64()] = offs[ci.to_u64()]
+            continue
         }
         let off_bytes = STATIC_FAST_THUNK_BANK_OFF.to_u64() + a.pos() * 4u64
         if off_bytes < STATIC_FAST_THUNK_MIN_OFF.to_u64()

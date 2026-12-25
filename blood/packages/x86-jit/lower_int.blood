@@ -92,6 +92,9 @@ priv fn lower_mov(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
                     em.a.mov_rr(bits == 64u32, d_hr, s_hr)
                 }
             } else if op1.kind == .Mem {
+                if try_emit_ro_fold_mov(mut em, op0.reg, op1.mem, ins.addr_size_bits, ins.next_ip(), bits) {
+                    return .Continue
+                }
                 emit_load_mem_op(mut em, op1.mem, ins.addr_size_bits, ins.next_ip(), bits, d_hr)
             } else if op1.kind == .Imm {
                 em.a.mov_imm(bits == 64u32, d_hr, eval_imm(op1, bits))
@@ -105,6 +108,11 @@ priv fn lower_mov(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
             emit_store_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, hg(op1.reg.index()))
             return .Continue
         }
+    }
+    if op0.kind == .Reg && op1.kind == .Mem
+        && try_emit_ro_fold_mov(mut em, op0.reg, op1.mem, ins.addr_size_bits, ins.next_ip(), bits)
+    {
+        return .Continue
     }
     emit_read_int_op(mut em, ins, 1u8, bits, R_T0)
     emit_write_int_op(mut em, ins, 0u8, bits, R_T0)

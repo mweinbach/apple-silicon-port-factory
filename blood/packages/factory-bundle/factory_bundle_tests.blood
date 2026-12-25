@@ -1218,7 +1218,7 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
         assert false
         return
     }
-    assert sb.words.len() == 241u64
+    assert sb.words.len() == 251u64
 
     let stubs = aot_format.AotStubOffs.absent()
     stubs.offsets[aot_format.STUB_ENTER] = sb.offs.enter
@@ -1291,7 +1291,7 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     // Auto-selected `chain_entry_offset = 0` for pinned: site 4100 -> 4112 (+3 words = 0x1400_0003).
     let code_off = info.sections[1].offset.to_u64()
     assert port_bytes.read_u32_le(obj.view_of(), code_off + 4100u64)? == 0x1400_0003u32
-    // Real non-NOP 241-word `PinnedStubBank` stamped into BOTH bank 0 and bank 1.
+    // Real non-NOP 251-word `PinnedStubBank` stamped into BOTH bank 0 and bank 1.
     assert sb.words[0u64] != aot_format.ARM64_NOP
     for wi in 0u64..sb.words.len() {
         assert port_bytes.read_u32_le(obj.view_of(), code_off + wi * 4u64)? == sb.words[wi]
@@ -1299,7 +1299,7 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     }
     // 3-word `x16` GOT veneer stamped at `STATIC_AOT_HOST_XFER_VENEER_BANK_OFF` in both banks.
     let voff = STATIC_AOT_HOST_XFER_VENEER_BANK_OFF.to_u64()
-    // PIC 19-entry fast-thunk table stamped at bank 0 `+1024` only (not bank 1), ending `<= 4080`.
+    // PIC 39-entry fast-thunk table stamped at bank 0 `+1024` only (not bank 1), ending `<= 3456`.
     let ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64()
     let expected_ft = x86_jit.emit_static_fast_thunk_table_words(
         x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb.offs),
@@ -1311,13 +1311,16 @@ test "static aot v7 pinned stub bank got veneer chain offset auto zero and clang
     for wi in 0u64..expected_ft.len() {
         assert port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + wi * 4u64)? == expected_ft[wi]
     }
+    let min_ft_off = x86_jit.STATIC_FAST_THUNK_BANK_OFF + (2u32 + x86_jit.FAST_THUNK_COUNT) * 4u32
     let prev_ft_off: u32 = 0u32
     for fi in 0u64..x86_jit.FAST_THUNK_COUNT.to_u64() {
         let entry_off = port_bytes.read_u32_le(obj.view_of(), code_off + ft_off + 8u64 + fi * 4u64)?
         assert (entry_off & 3u32) == 0u32
-        assert entry_off >= 1108u32 && entry_off < x86_jit.STATIC_FAST_THUNK_END_OFF
-        assert fi == 0u64 || entry_off > prev_ft_off
-        prev_ft_off = entry_off
+        assert entry_off >= min_ft_off && entry_off < x86_jit.EXT_STUB_BANK_OFF
+        if fi < 30u64 || fi == 34u64 || fi == 35u64 || fi == 36u64 || fi == 38u64 {
+            assert fi == 0u64 || entry_off > prev_ft_off
+            prev_ft_off = entry_off
+        }
     }
     assert port_bytes.read_u32_le(obj.view_of(), code_off + bank1_off + ft_off)? == aot_format.ARM64_NOP
     for bo in [0u64, bank1_off] {
