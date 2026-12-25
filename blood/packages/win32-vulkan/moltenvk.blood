@@ -97,6 +97,27 @@ pub struct MoltenVkShaderMetadataV1 {
     pub argument_buffers: bool
 }
 
+/// Snapshot of the most recent successful `vkQueuePresentKHR` (`VK_SUCCESS` or
+/// `VK_SUBOPTIMAL_KHR`) dispatched through the MoltenVK backend, exposing the
+/// opaque host `CAMetalLayer *` pointer, `HWND`, swapchain extent/format/usage,
+/// and presented `VkImage` handle for host-side capture hooks without coupling
+/// `win32_vulkan` to `port_metal4` or Objective-C.
+@derive(Default, Eq, Show)
+pub struct MoltenVkLastPresent {
+    pub device: u64 = 0
+    pub queue: u64 = 0
+    pub swapchain: u64 = 0
+    pub surface: u64 = 0
+    pub hwnd: u64 = 0
+    pub layer: u64 = 0
+    pub image: u64 = 0
+    pub image_index: u32 = 0
+    pub format: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub usage: u32 = 0
+}
+
 /// Instance-level extension capabilities probed from a loaded ICD.
 @derive(Copy, Default, Eq, Show)
 pub struct MoltenVkInstanceCaps {
@@ -294,6 +315,40 @@ pub shareable extern service MoltenVkSys {
         argument_buffers: u32,
         mut out_vk_result: i32,
     ) -> i32 = "aspf_mvk_set_shader_metadata_v1"
+
+    fn create_shader_module_raw(
+        create_fn_ptr: u64,
+        device: u64,
+        @ptr words: [u32],
+        code_size_bytes: u64,
+        mut out_module: u64,
+    ) -> i32 = "aspf_mvk_create_shader_module"
+
+    fn create_compute_pipelines_raw(
+        create_fn_ptr: u64,
+        device: u64,
+        pipeline_cache: u64,
+        count: u32,
+        guest_infos_va: u64,
+        @ptr patches_flat7: [u64],
+        patch_count: u64,
+        @ptr blob_bytes: [u8],
+        blob_len: u64,
+        @ptr mut out_pipelines: [u64],
+    ) -> i32 = "aspf_mvk_create_compute_pipelines"
+
+    fn create_graphics_pipelines_raw(
+        create_fn_ptr: u64,
+        device: u64,
+        pipeline_cache: u64,
+        count: u32,
+        guest_infos_va: u64,
+        @ptr patches_flat7: [u64],
+        patch_count: u64,
+        @ptr blob_bytes: [u8],
+        blob_len: u64,
+        @ptr mut out_pipelines: [u64],
+    ) -> i32 = "aspf_mvk_create_graphics_pipelines"
 }
 
 priv fn ascii_lower_str(s: str) -> str {

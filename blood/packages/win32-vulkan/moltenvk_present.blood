@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Lightweight surface/swapchain metadata tracking for the MoltenVK bridge,
+/// populating `MoltenVkLastPresent` on `vkQueuePresentKHR` so callers (such as
+/// `port-runner` screenshot capture) can query the last presented `CAMetalLayer *`,
+/// `HWND`, extent, format, usage, and `VkImage` without adding `port-metal4` or
+/// Objective-C dependencies to `win32-vulkan`.
+namespace win32_vulkan
+
+@derive(Copy, Eq, Show)
+priv struct MvkSurfaceMeta {
+    pub instance: u64
+    pub hwnd: u64
+    pub layer: u64
+}
+
+priv struct MvkSwapchainMeta {
+    pub device: u64
+    pub surface: u64
+    pub format: u32
+    pub width: u32
+    pub height: u32
+    pub usage: u32
+    pub images: Vec<u64>
+}
+
+priv fn mvk_record_swapchain_created(
+    mut mvk: MoltenVkState,
+    device: u64,
+    ci_va: u64,
+    swapchain: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if swapchain == 0u64 || !guest_range_ok(ci_va, 60u64) { return }
+    let .Ok(surface) = try rd_u64_checked(ci_va + 24u64) else { return }
+    let .Ok(format) = try rd_u32_checked(ci_va + 36u64) else { return }
+    let .Ok(width) = try rd_u32_checked(ci_va + 44u64) else { return }
+    let .Ok(height) = try rd_u32_checked(ci_va + 48u64) else { return }
+    let .Ok(usage) = try rd_u32_checked(ci_va + 56u64) else { return }
+    mvk.swapchains.insert(swapchain, MvkSwapchainMeta {
+        device, surface, format, width, height, usage, images: []
+    })
+}
+
+priv fn mvk_record_swapchain_images(
+    mut mvk: MoltenVkState,
+    swapchain: u64,
+    count_va: u64,
+    images_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if swapchain == 0u64 || count_va == 0u64 || images_va == 0u64 { return }
+    let .Ok(cnt) = try rd_u32_checked(count_va) else { return }
+    let .Ok(imgs) = try rd_u64_array(images_va, cnt) else { return }
+    if mvk.swapchains.remove(swapchain) is .Some(sc) {
+        sc.images = move imgs
+        mvk.swapchains.insert(swapchain, move sc)
+    }
+}
+
+priv fn mvk_drop_device_swapchains(mut mvk: MoltenVkState, device: u64) {
+    let keys = mvk.swapchains.keys_view()
+    let drop_keys: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        if mvk.swapchains.get_view(keys[i]) is .Some(sc) && sc.device == device {
+            drop_keys.push(keys[i])
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = mvk.swapchains.remove(drop_keys[i])
+    }
+    if mvk.last_present is .Some(lp) && lp.device == device {
+        mvk.last_present = .None
+    }
+}
+
+priv fn mvk_drop_instance_surfaces(mut mvk: MoltenVkState, instance: u64) {
+    let keys = mvk.surfaces.keys_view()
+    let drop_keys: Vec<u64> = []
+    for i in 0u64..keys.len() {
+        if mvk.surfaces.lookup(keys[i]) is .Some(sm) && sm.instance == instance {
+            drop_keys.push(keys[i])
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = mvk.surfaces.remove(drop_keys[i])
+    }
+}
+
+priv fn mvk_record_present(
+    mut mvk: MoltenVkState,
+    queue: u64,
+    present_info_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if present_info_va == 0u64 || !guest_range_ok(present_info_va, 56u64) { return }
+    let .Ok(sc_cnt) = try rd_u32_checked(present_info_va + 32u64) else { return }
+    if sc_cnt == 0u32 { return }
+    let .Ok(p_scs) = try rd_u64_checked(present_info_va + 40u64) else { return }
+    let .Ok(p_idxs) = try rd_u64_checked(present_info_va + 48u64) else { return }
+    let .Ok(swapchain) = try rd_u64_checked(p_scs) else { return }
+    let .Ok(image_index) = try rd_u32_checked(p_idxs) else { return }
+    let .Some(sc) = mvk.swapchains.get_view(swapchain) else { return }
+    let img = if image_index.to_u64() < sc.images.len() { sc.images[image_index.to_u64()] } else { 0u64 }
+    let (hwnd, layer) = match mvk.surfaces.lookup(sc.surface) {
+        .Some(sm) => (sm.hwnd, sm.layer)
+        .None => (0u64, 0u64)
+    }
+    mvk.last_present = .Some(MoltenVkLastPresent {
+        device: sc.device
+        queue
+        swapchain
+        surface: sc.surface
+        hwnd
+        layer
+        image: img
+        image_index
+        format: sc.format
+        width: sc.width
+        height: sc.height
+        usage: sc.usage
+    })
+}

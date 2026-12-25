@@ -1,0 +1,974 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and env-gated live MoltenVK integration tests for `PORT_VULKAN_SHADER_MODE`,
+/// SPIR-V optimization/cleanup, strict `mixed-msl` admission/lowering, shadow
+/// module cleanup, required-mode `-13` batch rejection, `cache-only` guards,
+/// and `VulkanBridgeState.moltenvk_last_present`.
+namespace win32_vulkan
+
+priv layer TestMvkEnv(move vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for i in 0u64..vars.len() {
+            if vars[i].0 == name { return .Some(vars[i].1.clone()) }
+        }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for i in 0u64..vars.len() {
+            if vars[i].0 == name {
+                let b = std.bytes.Bytes.new()
+                b.push_str(vars[i].1)
+                return .Some(move b)
+            }
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+// Project-owned SPIR-V 1.0 vertex fixture (mirrors crates/port-loader/tests/vulkan_e2e.rs).
+priv const TEST_VERT_SPV: [u32; 166] = [
+    0x07230203u32, 0x00010000u32, 0x00000000u32, 0x00000025u32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0003000Eu32,
+    0x00000000u32, 0x00000001u32, 0x0007000Fu32, 0x00000000u32, 0x00000003u32, 0x6E69616Du32, 0x00000000u32, 0x00000009u32,
+    0x0000000Du32, 0x00050048u32, 0x00000007u32, 0x00000000u32, 0x0000000Bu32, 0x00000000u32, 0x00030047u32, 0x00000007u32,
+    0x00000002u32, 0x00040047u32, 0x0000000Du32, 0x0000000Bu32, 0x0000002Au32, 0x00020013u32, 0x00000001u32, 0x00030021u32,
+    0x00000002u32, 0x00000001u32, 0x00030016u32, 0x00000005u32, 0x00000020u32, 0x00040017u32, 0x00000006u32, 0x00000005u32,
+    0x00000004u32, 0x0003001Eu32, 0x00000007u32, 0x00000006u32, 0x00040020u32, 0x00000008u32, 0x00000003u32, 0x00000007u32,
+    0x0004003Bu32, 0x00000008u32, 0x00000009u32, 0x00000003u32, 0x00040015u32, 0x0000000Au32, 0x00000020u32, 0x00000001u32,
+    0x0004002Bu32, 0x0000000Au32, 0x0000000Bu32, 0x00000000u32, 0x00040020u32, 0x0000000Cu32, 0x00000001u32, 0x0000000Au32,
+    0x0004003Bu32, 0x0000000Cu32, 0x0000000Du32, 0x00000001u32, 0x00040015u32, 0x0000000Eu32, 0x00000020u32, 0x00000000u32,
+    0x0004002Bu32, 0x0000000Eu32, 0x0000000Fu32, 0x00000003u32, 0x0004001Cu32, 0x00000010u32, 0x00000006u32, 0x0000000Fu32,
+    0x0004002Bu32, 0x00000005u32, 0x00000011u32, 0xBF19999Au32, 0x0004002Bu32, 0x00000005u32, 0x00000012u32, 0x3F19999Au32,
+    0x0004002Bu32, 0x00000005u32, 0x00000013u32, 0x00000000u32, 0x0004002Bu32, 0x00000005u32, 0x00000014u32, 0x3F800000u32,
+    0x0007002Cu32, 0x00000006u32, 0x00000015u32, 0x00000011u32, 0x00000011u32, 0x00000013u32, 0x00000014u32, 0x0007002Cu32,
+    0x00000006u32, 0x00000016u32, 0x00000012u32, 0x00000011u32, 0x00000013u32, 0x00000014u32, 0x0007002Cu32, 0x00000006u32,
+    0x00000017u32, 0x00000013u32, 0x00000012u32, 0x00000013u32, 0x00000014u32, 0x0006002Cu32, 0x00000010u32, 0x00000018u32,
+    0x00000015u32, 0x00000016u32, 0x00000017u32, 0x00040020u32, 0x00000019u32, 0x00000007u32, 0x00000010u32, 0x00040020u32,
+    0x0000001Au32, 0x00000007u32, 0x00000006u32, 0x00040020u32, 0x0000001Bu32, 0x00000003u32, 0x00000006u32,
+    0x0004002Bu32, 0x0000000Eu32, 0x00000021u32, 0x00000004u32, 0x00050036u32,
+    0x00000001u32, 0x00000003u32, 0x00000000u32, 0x00000002u32, 0x000200F8u32, 0x00000004u32, 0x0004003Bu32, 0x00000019u32,
+    0x0000001Cu32, 0x00000007u32, 0x0003003Eu32, 0x0000001Cu32, 0x00000018u32, 0x0004003Du32, 0x0000000Au32, 0x0000001Du32,
+    0x0000000Du32, 0x0004007Cu32, 0x0000000Eu32, 0x00000022u32, 0x0000001Du32, 0x00050084u32, 0x0000000Eu32, 0x00000023u32,
+    0x00000022u32, 0x00000021u32,
+]
+
+// Project-owned SPIR-V 1.3 fragment fixture with SpecId 3, dead OpBitwiseXor, and OpNop
+// (mirrors crates/dxil-metal/tests/fixtures/vulkan_fragment.rs).
+priv const TEST_FRAG_SPV: [u32; 174] = [
+    0x07230203u32, 0x00010300u32, 0x000d000au32, 0x0000001au32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000bu32,
+    0x00000001u32, 0x4c534c47u32, 0x6474732eu32, 0x3035342eu32, 0x00000000u32, 0x0003000eu32, 0x00000000u32, 0x00000001u32,
+    0x0006000fu32, 0x00000004u32, 0x00000004u32, 0x6e69616du32, 0x00000000u32, 0x0000000du32, 0x00030010u32, 0x00000004u32,
+    0x00000007u32, 0x00030003u32, 0x00000002u32, 0x000001c2u32, 0x000a0004u32, 0x475f4c47u32, 0x4c474f4fu32, 0x70635f45u32,
+    0x74735f70u32, 0x5f656c79u32, 0x656e696cu32, 0x7269645fu32, 0x69746365u32, 0x00006576u32, 0x00080004u32, 0x475f4c47u32,
+    0x4c474f4fu32, 0x6e695f45u32, 0x64756c63u32, 0x69645f65u32, 0x74636572u32, 0x00657669u32, 0x00040005u32, 0x00000004u32,
+    0x6e69616du32, 0x00000000u32, 0x00030005u32, 0x00000008u32, 0x00000063u32, 0x00030005u32, 0x00000009u32, 0x00646572u32,
+    0x00040005u32, 0x0000000du32, 0x6f6c6f63u32, 0x00000072u32, 0x00040047u32, 0x00000009u32, 0x00000001u32, 0x00000003u32,
+    0x00040047u32, 0x0000000du32, 0x0000001eu32, 0x00000000u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32,
+    0x00000002u32, 0x00040015u32, 0x00000006u32, 0x00000020u32, 0x00000000u32, 0x00040020u32, 0x00000007u32, 0x00000007u32,
+    0x00000006u32, 0x00040032u32, 0x00000006u32, 0x00000009u32, 0x00000000u32, 0x00030016u32, 0x0000000au32, 0x00000020u32,
+    0x00040017u32, 0x0000000bu32, 0x0000000au32, 0x00000004u32, 0x00040020u32, 0x0000000cu32, 0x00000003u32, 0x0000000bu32,
+    0x0004003bu32, 0x0000000cu32, 0x0000000du32, 0x00000003u32, 0x0004002bu32, 0x00000006u32, 0x0000000fu32, 0x00000004u32,
+    0x0004002bu32, 0x0000000au32, 0x00000012u32, 0x3f000000u32, 0x0004002bu32, 0x00000006u32, 0x00000014u32, 0x00000001u32,
+    0x0004002bu32, 0x0000000au32, 0x00000017u32, 0x3f800000u32, 0x00050036u32, 0x00000002u32, 0x00000004u32, 0x00000000u32,
+    0x00000003u32, 0x000200f8u32, 0x00000005u32, 0x0004003bu32, 0x00000007u32, 0x00000008u32, 0x00000007u32, 0x0003003eu32,
+    0x00000008u32, 0x00000009u32, 0x0004003du32, 0x00000006u32, 0x0000000eu32, 0x00000008u32, 0x00050086u32, 0x00000006u32,
+    0x00000010u32, 0x0000000eu32, 0x0000000fu32, 0x00040070u32, 0x0000000au32, 0x00000011u32, 0x00000010u32, 0x0004003du32,
+    0x00000006u32, 0x00000013u32, 0x00000008u32, 0x000500c7u32, 0x00000006u32, 0x00000015u32, 0x00000013u32, 0x00000014u32,
+    0x00040070u32, 0x0000000au32, 0x00000016u32, 0x00000015u32, 0x00070050u32, 0x0000000bu32, 0x00000018u32, 0x00000011u32,
+    0x00000012u32, 0x00000016u32, 0x00000017u32, 0x0003003eu32, 0x0000000du32, 0x00000018u32, 0x000500c6u32, 0x00000006u32,
+    0x00000019u32, 0x0000000eu32, 0x00000013u32, 0x00010000u32, 0x000100fdu32, 0x00010038u32,
+]
+
+priv fn test_vert_spv_full() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(190u64)
+    for i in 0u64..166u64 { out.push(TEST_VERT_SPV[i]) }
+    let tail: [u32; 24] = [
+        0x00050086u32, 0x0000000Eu32, 0x00000024u32, 0x00000023u32, 0x00000021u32,
+        0x00050041u32, 0x0000001Au32, 0x0000001Eu32, 0x0000001Cu32, 0x00000024u32,
+        0x0004003Du32, 0x00000006u32, 0x0000001Fu32, 0x0000001Eu32, 0x00050041u32,
+        0x0000001Bu32, 0x00000020u32, 0x00000009u32, 0x0000000Bu32, 0x0003003Eu32,
+        0x00000020u32, 0x0000001Fu32, 0x000100FDu32, 0x00010038u32,
+    ]
+    for i in 0u64..24u64 { out.push(tail[i]) }
+    out
+}
+
+// Project-owned SPIR-V 1.3 compute fixture (mirrors crates/dxil-metal/tests/fixtures/vulkan_compute.rs).
+priv fn test_compute_spv() -> Vec<u32> {
+    let raw: [u32; 312] = [
+        0x07230203u32, 0x00010300u32, 0x000d000au32, 0x0000003du32, 0x00000000u32, 0x00020011u32, 0x00000001u32, 0x0006000bu32,
+        0x00000001u32, 0x4c534c47u32, 0x6474732eu32, 0x3035342eu32, 0x00000000u32, 0x0003000eu32, 0x00000000u32, 0x00000001u32,
+        0x0006000fu32, 0x00000005u32, 0x00000004u32, 0x6e69616du32, 0x00000000u32, 0x0000000bu32, 0x00060010u32, 0x00000004u32,
+        0x00000011u32, 0x00000004u32, 0x00000002u32, 0x00000001u32, 0x00040047u32, 0x0000000bu32, 0x0000000bu32, 0x0000001cu32,
+        0x00040047u32, 0x00000018u32, 0x00000006u32, 0x00000004u32, 0x00040048u32, 0x00000019u32, 0x00000000u32, 0x00000018u32,
+        0x00050048u32, 0x00000019u32, 0x00000000u32, 0x00000023u32, 0x00000000u32, 0x00030047u32, 0x00000019u32, 0x00000002u32,
+        0x00040047u32, 0x0000001bu32, 0x00000022u32, 0x00000000u32, 0x00040047u32, 0x0000001bu32, 0x00000021u32, 0x00000003u32,
+        0x00040047u32, 0x00000022u32, 0x00000006u32, 0x00000004u32, 0x00050048u32, 0x00000023u32, 0x00000000u32, 0x00000023u32,
+        0x00000000u32, 0x00030047u32, 0x00000023u32, 0x00000002u32, 0x00040047u32, 0x00000025u32, 0x00000022u32, 0x00000000u32,
+        0x00040047u32, 0x00000025u32, 0x00000021u32, 0x00000007u32, 0x00050048u32, 0x00000031u32, 0x00000000u32, 0x00000023u32,
+        0x00000000u32, 0x00030047u32, 0x00000031u32, 0x00000002u32, 0x00040047u32, 0x00000037u32, 0x00000001u32, 0x0000000bu32,
+        0x00040047u32, 0x0000003cu32, 0x0000000bu32, 0x00000019u32, 0x00020013u32, 0x00000002u32, 0x00030021u32, 0x00000003u32,
+        0x00000002u32, 0x00040015u32, 0x00000006u32, 0x00000020u32, 0x00000000u32, 0x00040017u32, 0x00000009u32, 0x00000006u32,
+        0x00000003u32, 0x00040020u32, 0x0000000au32, 0x00000001u32, 0x00000009u32, 0x0004003bu32, 0x0000000au32, 0x0000000bu32,
+        0x00000001u32, 0x0004002bu32, 0x00000006u32, 0x0000000cu32, 0x00000001u32, 0x00040020u32, 0x0000000du32, 0x00000001u32,
+        0x00000006u32, 0x0004002bu32, 0x00000006u32, 0x00000010u32, 0x00000008u32, 0x0004002bu32, 0x00000006u32, 0x00000012u32,
+        0x00000000u32, 0x0004002bu32, 0x00000006u32, 0x00000017u32, 0x00000040u32, 0x0004001cu32, 0x00000018u32, 0x00000006u32,
+        0x00000017u32, 0x0003001eu32, 0x00000019u32, 0x00000018u32, 0x00040020u32, 0x0000001au32, 0x0000000cu32, 0x00000019u32,
+        0x0004003bu32, 0x0000001au32, 0x0000001bu32, 0x0000000cu32, 0x00040015u32, 0x0000001cu32, 0x00000020u32, 0x00000001u32,
+        0x0004002bu32, 0x0000001cu32, 0x0000001du32, 0x00000000u32, 0x00040020u32, 0x0000001fu32, 0x0000000cu32, 0x00000006u32,
+        0x0004001cu32, 0x00000022u32, 0x00000006u32, 0x00000017u32, 0x0003001eu32, 0x00000023u32, 0x00000022u32, 0x00040020u32,
+        0x00000024u32, 0x0000000cu32, 0x00000023u32, 0x0004003bu32, 0x00000024u32, 0x00000025u32, 0x0000000cu32, 0x0004002bu32,
+        0x00000006u32, 0x0000002au32, 0x00000010u32, 0x0004002bu32, 0x00000006u32, 0x0000002eu32, 0x00000004u32, 0x0003001eu32,
+        0x00000031u32, 0x00000006u32, 0x00040020u32, 0x00000032u32, 0x00000009u32, 0x00000031u32, 0x0004003bu32, 0x00000032u32,
+        0x00000033u32, 0x00000009u32, 0x00040020u32, 0x00000034u32, 0x00000009u32, 0x00000006u32, 0x00040032u32, 0x00000006u32,
+        0x00000037u32, 0x00000007u32, 0x0004002bu32, 0x00000006u32, 0x0000003bu32, 0x00000002u32, 0x0006002cu32, 0x00000009u32,
+        0x0000003cu32, 0x0000002eu32, 0x0000003bu32, 0x0000000cu32, 0x00050036u32, 0x00000002u32, 0x00000004u32, 0x00000000u32,
+        0x00000003u32, 0x000200f8u32, 0x00000005u32, 0x00050041u32, 0x0000000du32, 0x0000000eu32, 0x0000000bu32, 0x0000000cu32,
+        0x0004003du32, 0x00000006u32, 0x0000000fu32, 0x0000000eu32, 0x00050084u32, 0x00000006u32, 0x00000011u32, 0x0000000fu32,
+        0x00000010u32, 0x00050041u32, 0x0000000du32, 0x00000013u32, 0x0000000bu32, 0x00000012u32, 0x0004003du32, 0x00000006u32,
+        0x00000014u32, 0x00000013u32, 0x00050080u32, 0x00000006u32, 0x00000015u32, 0x00000011u32, 0x00000014u32, 0x00060041u32,
+        0x0000001fu32, 0x00000020u32, 0x0000001bu32, 0x0000001du32, 0x00000015u32, 0x0004003du32, 0x00000006u32, 0x00000021u32,
+        0x00000020u32, 0x00050086u32, 0x00000006u32, 0x00000028u32, 0x00000021u32, 0x00000010u32, 0x00050089u32, 0x00000006u32,
+        0x0000002bu32, 0x00000021u32, 0x0000002au32, 0x000500c6u32, 0x00000006u32, 0x0000002cu32, 0x00000028u32, 0x0000002bu32,
+        0x00050084u32, 0x00000006u32, 0x0000002fu32, 0x00000015u32, 0x0000002eu32, 0x000500c6u32, 0x00000006u32, 0x00000030u32,
+        0x0000002cu32, 0x0000002fu32, 0x00050041u32, 0x00000034u32, 0x00000035u32, 0x00000033u32, 0x0000001du32, 0x0004003du32,
+        0x00000006u32, 0x00000036u32, 0x00000035u32, 0x00050080u32, 0x00000006u32, 0x00000038u32, 0x00000036u32, 0x00000037u32,
+        0x000500c6u32, 0x00000006u32, 0x00000039u32, 0x00000030u32, 0x00000038u32, 0x00060041u32, 0x0000001fu32, 0x0000003au32,
+        0x00000025u32, 0x0000001du32, 0x00000015u32, 0x0003003eu32, 0x0000003au32, 0x00000039u32, 0x000100fdu32, 0x00010038u32,
+    ]
+    let out: Vec<u32> = Vec.with_capacity(312u64)
+    for i in 0u64..312u64 { out.push(raw[i]) }
+    out
+}
+
+// Minimal clean-room SPIR-V compute shader containing OpTypeRuntimeArray (rejected by mixed-msl).
+priv fn test_runtime_array_compute_spv() -> Vec<u32> {
+    let raw: [u32; 42] = [
+        0x07230203u32, 0x00010300u32, 0u32, 8u32, 0u32,
+        spirv_decode.Op.word(2u16, spirv_decode.Op.CAPABILITY), 1u32,
+        spirv_decode.Op.word(3u16, spirv_decode.Op.MEMORY_MODEL), 0u32, 1u32,
+        spirv_decode.Op.word(5u16, spirv_decode.Op.ENTRY_POINT), 5u32, 4u32, 0x6e69616du32, 0u32,
+        spirv_decode.Op.word(6u16, spirv_decode.Op.EXECUTION_MODE), 4u32, 17u32, 4u32, 1u32, 1u32,
+        spirv_decode.Op.word(2u16, spirv_decode.Op.TYPE_VOID), 1u32,
+        spirv_decode.Op.word(3u16, spirv_decode.Op.TYPE_FUNCTION), 2u32, 1u32,
+        spirv_decode.Op.word(4u16, spirv_decode.Op.TYPE_INT), 6u32, 32u32, 0u32,
+        spirv_decode.Op.word(3u16, spirv_decode.Op.TYPE_RUNTIME_ARRAY), 7u32, 6u32,
+        spirv_decode.Op.word(5u16, spirv_decode.Op.FUNCTION), 1u32, 4u32, 0u32, 2u32,
+        spirv_decode.Op.word(2u16, spirv_decode.Op.LABEL), 5u32,
+        spirv_decode.Op.word(1u16, spirv_decode.Op.RETURN),
+        spirv_decode.Op.word(1u16, spirv_decode.Op.FUNCTION_END),
+    ]
+    let out: Vec<u32> = Vec.with_capacity(42u64)
+    for i in 0u64..42u64 { out.push(raw[i]) }
+    out
+}
+
+priv fn mvk_write_words(mut g: MvkBump, words: [u32]) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let sz = words.len() * 4u64
+    let addr = mvk_alloc(mut g, sz)
+    for i in 0u64..words.len() {
+        port_guest_mem.GuestMemSys.wr_u32(addr + i * 4u64, words[i])
+    }
+    (addr, sz)
+}
+
+@overflow(wrap)
+priv fn mvk_test_expected_word(i: u32, x: u32, salt: u32, bias: u32) -> u32 {
+    (x / 8u32) ^ (x % 16u32) ^ (i * 4u32) ^ (salt + bias)
+}
+
+@overflow(wrap)
+priv fn mvk_test_seed_word(i: u32) -> u32 {
+    0xf0000007u32 ^ (i * 0x9e3779b9u32)
+}
+
+test "PORT_VULKAN_SHADER_MODE parsing, cache-only policy, and hidden procs" {
+    let off_none = parse_vulkan_shader_policy(.None, true, .None)
+    assert off_none.mode == .Off && off_none.is_passthrough() && !off_none.required
+    assert !off_none.tracks_modules() && !off_none.tracks_layouts() && !off_none.is_replay()
+    assert parse_vulkan_shader_policy(.Some(""), true, .None).is_passthrough()
+    assert parse_vulkan_shader_policy(.Some("off"), true, .None).is_passthrough()
+    assert parse_vulkan_shader_policy(.Some("passthrough"), true, .None).is_passthrough()
+
+    let spv = parse_vulkan_shader_policy(.Some("spirv"), false, .None)
+    assert spv.mode == .Spirv && spv.target == .Ok(.Some(.Spirv)) && !spv.required
+    assert spv.tracks_modules() && !spv.tracks_layouts()
+    let spv_co = parse_vulkan_shader_policy(.Some("spirv"), true, .None)
+    assert spv_co.target is .Err(.Unsupported { .. }) && !spv_co.required && !spv_co.tracks_modules()
+
+    let spv_req = parse_vulkan_shader_policy(.Some("spirv-required"), false, .None)
+    assert spv_req.mode == .SpirvRequired && spv_req.required && spv_req.tracks_modules() && !spv_req.tracks_layouts()
+    let spv_req_co = parse_vulkan_shader_policy(.Some("spirv-required"), true, .None)
+    assert spv_req_co.target is .Err(.Unsupported { .. }) && spv_req_co.required
+
+    let mix = parse_vulkan_shader_policy(.Some("mixed-msl"), false, .None)
+    assert mix.mode == .MixedMsl && !mix.required && mix.tracks_modules() && mix.tracks_layouts()
+    assert parse_vulkan_shader_policy(.Some("mixed-msl"), true, .None).target is .Err(.Unsupported { .. })
+
+    let mix_req = parse_vulkan_shader_policy(.Some("mixed-msl-required"), false, .None)
+    assert mix_req.mode == .MixedMslRequired && mix_req.required && mix_req.tracks_layouts()
+
+    let dir = parse_vulkan_shader_policy(.Some("direct-msl"), false, .None)
+    assert dir.mode == .DirectMsl && !dir.required && dir.is_whole() && dir.tracks_layouts()
+
+    let dir_req = parse_vulkan_shader_policy(.Some("direct-msl-required"), false, .None)
+    assert dir_req.mode == .DirectMslRequired && dir_req.required && dir_req.is_whole()
+
+    let cap = parse_vulkan_shader_policy(.Some("capture"), false, .Some(" /tmp/store "))
+    assert cap.mode == .Capture && cap.required && cap.is_whole() && cap.store_dir == .Some("/tmp/store")
+    assert parse_vulkan_shader_policy(.Some("capture"), true, .None).target is .Err(.Unsupported { .. })
+
+    let co = parse_vulkan_shader_policy(.Some("cache-only"), true, .Some("/tmp/lib"))
+    assert co.mode == .CacheOnly && co.required && co.is_replay() && co.tracks_layouts()
+    assert co.store_dir == .Some("/tmp/lib")
+
+    // Unknown strings (including non-mode names like "direct-vertex-probe" and uppercase) fail closed.
+    let bad1 = parse_vulkan_shader_policy(.Some("msl"), false, .None)
+    assert bad1.target is .Err(.Invalid { .. }) && bad1.required && !bad1.is_passthrough()
+    let bad2 = parse_vulkan_shader_policy(.Some("direct-vertex-probe"), false, .None)
+    assert bad2.target is .Err(.Invalid { .. }) && bad2.required
+    let bad3 = parse_vulkan_shader_policy(.Some("SPIRV"), false, .None)
+    assert bad3.target is .Err(.Invalid { .. }) && bad3.required
+
+    // Environment reader combines PORT_VULKAN_SHADER_MODE, PORT_VULKAN_SHADER_STORE, PORT_SHADER_BACKEND.
+    let env_p = provide { TestMvkEnv([
+        ("PORT_VULKAN_SHADER_MODE", "spirv-required"),
+        ("PORT_SHADER_BACKEND", "cache-only"),
+        ("PORT_VULKAN_SHADER_STORE", "/var/empty"),
+    ]) } { VulkanShaderPolicy.from_env() }
+    assert env_p.mode == .SpirvRequired && env_p.required && env_p.target is .Err(.Unsupported { .. })
+    assert env_p.store_dir == .Some("/var/empty")
+
+    let env_def = provide { TestMvkEnv([]) } { VulkanShaderPolicy.from_env() }
+    assert env_def.is_passthrough() && env_def.mode == .Off
+
+    // Hidden proc gating applies strictly in cache-only replay.
+    assert !mvk_hidden_proc("vkCreateRayTracingPipelinesKHR", mix_req)
+    assert !mvk_hidden_proc("portSetShaderMetadataMVK1", spv_req)
+    assert mvk_hidden_proc("vkCreateRayTracingPipelinesKHR", co)
+    assert mvk_hidden_proc("vkCreateShadersEXT", co)
+    assert mvk_hidden_proc("portSetShaderMetadataMVK1", co)
+    assert mvk_hidden_proc("vk_icdGetInstanceProcAddr", co)
+    assert !mvk_hidden_proc("vkCreateGraphicsPipelines", co)
+}
+
+test "SPIR-V optimizer, cleanup, mixed-msl compiler, and rejection rules" {
+    let vert = test_vert_spv_full()
+    let .Ok((vert_opt, vert_rw)) = mvk_optimize_spirv(vert.view_of(), .Vertex, "main") else {
+        assert false
+        return
+    }
+    assert vert_rw == 2u64
+    assert vert_opt.len() > vert.len()
+    assert mvk_optimize_spirv(vert.view_of(), .Vertex, "missing") is .Err(.Invalid { .. })
+
+    let .Ok((frag_opt, frag_rw)) = mvk_optimize_spirv(TEST_FRAG_SPV, .Fragment, "main") else {
+        assert false
+        return
+    }
+    assert frag_rw == 2u64
+    let (_, nops, dead) = mvk_cleanup_spirv(frag_opt.view_of())
+    assert nops == 1u64 && dead == 1u64
+
+    let .Ok(frag_msl) = mvk_compile_mixed_msl(TEST_FRAG_SPV, .Fragment, "main", mvk_mixed_layout_empty(), [(3u32, 4u32)]) else {
+        assert false
+        return
+    }
+    assert frag_msl.words[0] == MVK_MSL_SOURCE_MAGIC
+    assert frag_msl.metal_entry == "main0"
+    assert frag_msl.workgroup.is_none()
+    assert frag_msl.rewrites == 2u64 && frag_msl.removed_nops == 1u64 && frag_msl.removed_dead == 1u64
+    assert (frag_msl.words[frag_msl.words.len() - 1u64] >> 24) == 0u32
+
+    let comp = test_compute_spv()
+    let .Ok((_, comp_rw)) = mvk_optimize_spirv(comp.view_of(), .Compute, "main") else {
+        assert false
+        return
+    }
+    assert comp_rw == 4u64
+    let layout = MvkMixedLayout {
+        buffers: [
+            MvkBufferSlot { set: 0u32, binding: 3u32, kind: .Storage },
+            MvkBufferSlot { set: 0u32, binding: 7u32, kind: .Storage },
+        ]
+        push_bytes: 4u32
+    }
+    let .Ok(comp_msl) = mvk_compile_mixed_msl(comp.view_of(), .Compute, "main", layout, [(11u32, 0x80000123u32)]) else {
+        assert false
+        return
+    }
+    assert comp_msl.words[0] == MVK_MSL_SOURCE_MAGIC
+    assert comp_msl.workgroup == .Some([4u32, 2u32, 1u32])
+    assert comp_msl.rewrites == 4u64
+
+    // Runtime-array compute shader (as in particle_integrate.comp.spv) passes SPIR-V opt
+    // but is strictly rejected by mixed-msl!
+    let rta = test_runtime_array_compute_spv()
+    assert mvk_optimize_spirv(rta.view_of(), .Compute, "main") is .Ok(_)
+    assert mvk_compile_mixed_msl(rta.view_of(), .Compute, "main", mvk_mixed_layout_empty(), []) is .Err(.Unsupported { .. })
+
+    // Duplicate SpecId and vertex stage in mixed-msl are rejected.
+    assert mvk_compile_mixed_msl(TEST_FRAG_SPV, .Fragment, "main", mvk_mixed_layout_empty(), [(3u32, 1u32), (3u32, 2u32)])
+        is .Err(.Invalid { .. })
+    assert mvk_compile_mixed_msl(vert.view_of(), .Vertex, "main", mvk_mixed_layout_empty(), [])
+        is .Err(.Unsupported { .. })
+
+    // Source envelope rejects empty and embedded NUL.
+    assert mvk_pack_msl_source_envelope("") is .Err(.Compiler { .. })
+    let .Ok(env) = mvk_pack_msl_source_envelope("ab") else { assert false; return }
+    assert env.len() == 2u64 && env[0] == MVK_MSL_SOURCE_MAGIC && env[1] == 0x0000_6261u32
+}
+
+test "tracked handle ambiguity, required batch zeroing, and last_present snapshot" {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+        let tbl: Map<u64, Map<u64, MvkTrackedSlot<u32>>> = Map.new()
+        tracked_insert(mut tbl, 1u64, 42u64, .Ok(10u32))
+        tracked_insert(mut tbl, 2u64, 42u64, .Ok(20u32))
+        tracked_insert(mut tbl, 1u64, 42u64, .Ok(30u32))
+        let .Some(d1) = tbl.get_view(1u64) else { assert false; return }
+        let .Some(s1) = d1.get_view(42u64) else { assert false; return }
+        assert s1.value is .Err(.Unsupported { .. })
+        tracked_remove(mut tbl, 1u64, 42u64)
+        let .Some(d1b) = tbl.get_view(1u64) else { assert false; return }
+        assert d1b.contains(42u64)
+        tracked_remove(mut tbl, 1u64, 42u64)
+        assert tbl.get_view(1u64).is_none()
+        let .Some(d2) = tbl.get_view(2u64) else { assert false; return }
+        assert d2.contains(42u64)
+
+        let (base, len) = alloc_scratch(1u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = mvk_bump_new(base, len)
+
+        let mvk = MoltenVkState {
+            driver: MoltenVkDriver { raw_handle: 0u64, loaded_path: "synthetic" }
+            caps: MoltenVkInstanceCaps {}
+            global_procs: Map.new()
+            instances: Map.new()
+            physical_owners: Map.new()
+            devices: Map.new()
+            queue_owners: Map.new()
+            cmd_owners: Map.new()
+            shaders: mvk_shader_state_default_off()
+            surfaces: Map.new()
+            swapchains: Map.new()
+            last_present: .None
+        }
+        mvk.shaders.policy = parse_vulkan_shader_policy(.Some("bogus-mode"), false, .None)
+        mvk.surfaces.insert(0x55u64, MvkSurfaceMeta { instance: 1u64, hwnd: 0x111u64, layer: 0x222u64 })
+        mvk.swapchains.insert(0x66u64, MvkSwapchainMeta {
+            device: 0x10u64, surface: 0x55u64, format: 44u32, width: 640u32, height: 480u32, usage: 0x11u32,
+            images: [0xA0u64, 0xA1u64],
+        })
+        let p_sc = mvk_alloc(mut g, 8u64)
+        let p_ix = mvk_alloc(mut g, 4u64)
+        let p_pi = mvk_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(p_sc, 0x66u64)
+        port_guest_mem.GuestMemSys.wr_u32(p_ix, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(p_pi + 32u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(p_pi + 40u64, p_sc)
+        port_guest_mem.GuestMemSys.wr_u64(p_pi + 48u64, p_ix)
+        mvk_record_present(mut mvk, 0x20u64, p_pi)
+        let .Some(lp) = mvk.last_present else { assert false; return }
+        assert lp.hwnd == 0x111u64 && lp.layer == 0x222u64 && lp.image == 0xA1u64
+        assert lp.width == 640u32 && lp.height == 480u32 && lp.format == 44u32 && lp.usage == 0x11u32
+
+        // Invalid policy fails closed with VK_ERROR_UNKNOWN (-13) and zeros every output handle.
+        let infos = mvk_alloc(mut g, 288u64)
+        let outs = mvk_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(outs, 0xDEADu64)
+        port_guest_mem.GuestMemSys.wr_u64(outs + 8u64, 0xBEEFu64)
+        let rc = mvk_handle_create_pipelines(mut mvk, 0x1234u64, true, 0x10u64, 0u64, 2u32, infos, outs)
+        assert rc == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+        assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(outs + 8u64) == 0u64
+
+        // Device descriptor-access checks (robustBufferAccess, pNext chains).
+        let dci = mvk_alloc(mut g, 72u64)
+        assert mvk_parse_device_descriptor_access(dci, false) is .Ok(_)
+        let feat = mvk_alloc(mut g, 4u64); port_guest_mem.GuestMemSys.wr_u32(feat, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(dci + 64u64, feat)
+        assert mvk_parse_device_descriptor_access(dci, false) is .Err(.Unsupported { .. })
+        port_guest_mem.GuestMemSys.wr_u64(dci + 64u64, 0u64)
+        let dyn_r = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u32(dyn_r, 1_000_044_003u32)
+        port_guest_mem.GuestMemSys.wr_u64(dci + 8u64, dyn_r)
+        assert mvk_parse_device_descriptor_access(dci, true) is .Ok(_)
+        assert mvk_parse_device_descriptor_access(dci, false) is .Err(.Unsupported { .. })
+        let unk = mvk_alloc(mut g, 16u64)
+        port_guest_mem.GuestMemSys.wr_u64(dci + 8u64, unk)
+        assert mvk_parse_device_descriptor_access(dci, false) is .Err(.Unsupported { .. })
+
+        // Specialization edge cases: unaligned offset, duplicate SpecId, truncated size, width != 4.
+        let sdata = mvk_alloc(mut g, 8u64)
+        port_guest_mem.GuestMemSys.wr_u32(sdata + 1u64, 0x89AB_CDEFu32)
+        let sent = mvk_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(sent, 42u32); port_guest_mem.GuestMemSys.wr_u32(sent + 4u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(sent + 8u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u32(sent + 16u64, 42u32); port_guest_mem.GuestMemSys.wr_u32(sent + 20u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(sent + 24u64, 4u64)
+        let sinfo = mvk_alloc(mut g, 32u64)
+        port_guest_mem.GuestMemSys.wr_u32(sinfo, 1u32); port_guest_mem.GuestMemSys.wr_u64(sinfo + 8u64, sent)
+        port_guest_mem.GuestMemSys.wr_u64(sinfo + 16u64, 5u64); port_guest_mem.GuestMemSys.wr_u64(sinfo + 24u64, sdata)
+        let .Ok(sv) = mvk_read_specialization(sinfo) else { assert false; return }
+        assert sv.len() == 1u64 && sv[0].0 == 42u32 && sv[0].1 == 0x89AB_CDEFu32
+        port_guest_mem.GuestMemSys.wr_u32(sinfo, 2u32)
+        assert mvk_read_specialization(sinfo) is .Err(.Invalid { .. })
+        port_guest_mem.GuestMemSys.wr_u32(sinfo, 1u32); port_guest_mem.GuestMemSys.wr_u64(sinfo + 16u64, 4u64)
+        assert mvk_read_specialization(sinfo) is .Err(.Invalid { .. })
+        port_guest_mem.GuestMemSys.wr_u64(sent + 8u64, 2u64)
+        assert mvk_read_specialization(sinfo) is .Err(.Unsupported { .. })
+
+        // Constant vec4<f32> fragment shader: normal floats pass; NaN/subnormal/-0.0 rejected.
+        let cfrag: [u32; 74] = [
+            0x07230203u32, 0x00010000u32, 0u32, 14u32, 0u32,
+            0x00020011u32, 1u32,
+            0x0003000Eu32, 0u32, 1u32,
+            0x0006000Fu32, 4u32, 4u32, 0x6E69616Du32, 0u32, 9u32,
+            0x00030010u32, 4u32, 7u32,
+            0x00040047u32, 9u32, 30u32, 0u32,
+            0x00020013u32, 2u32,
+            0x00030021u32, 3u32, 2u32,
+            0x00030016u32, 6u32, 32u32,
+            0x00040017u32, 7u32, 6u32, 4u32,
+            0x00040020u32, 8u32, 3u32, 7u32,
+            0x0004003Bu32, 8u32, 9u32, 3u32,
+            0x0004002Bu32, 6u32, 10u32, 0x3F2AAAABu32,
+            0x0004002Bu32, 6u32, 11u32, 0x3DF0F0F5u32,
+            0x0004002Bu32, 6u32, 12u32, 0x3F800000u32,
+            0x0007002Cu32, 7u32, 13u32, 10u32, 11u32, 11u32, 12u32,
+            0x00050036u32, 2u32, 4u32, 0u32, 3u32,
+            0x000200F8u32, 5u32,
+            0x0003003Eu32, 9u32, 13u32,
+            0x000100FDu32, 0x00010038u32,
+        ]
+        assert mvk_compile_mixed_msl(cfrag, .Fragment, "main", mvk_mixed_layout_empty(), []) is .Ok(_)
+        assert msl_check_f32_literal(.Some(6u32), 6u32, 0x0000_0000u32) is .Ok(_)
+        assert msl_check_f32_literal(.Some(6u32), 6u32, 0x8000_0000u32) is .Err(.Unsupported { .. })
+        assert msl_check_f32_literal(.Some(6u32), 6u32, 0x0000_0001u32) is .Err(.Unsupported { .. })
+        assert msl_check_f32_literal(.Some(6u32), 6u32, 0x7FC0_0000u32) is .Err(.Unsupported { .. })
+    }
+}
+
+priv fn test_live_mvk_setup_device(
+    mut st: VulkanBridgeState,
+    mut g: MvkBump,
+) -> (u64, u64, u64, u64, u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    let ci = mvk_alloc(mut g, 64u64)
+    port_guest_mem.GuestMemSys.wr_u32(ci, 1u32)
+    let p_inst = mvk_alloc(mut g, 8u64)
+    assert dispatch_va_with_mvk(mut st, export_va(4u64), Win64Args.from_host_call(ci, 0u64, p_inst, 0u64, 0u64)) == .Some(0u64)
+    let inst = port_guest_mem.GuestMemSys.rd_u64(p_inst)
+    let p_pdc = mvk_alloc(mut g, 4u64)
+    assert dispatch_va_with_mvk(mut st, export_va(6u64), Win64Args.from_host_call(inst, p_pdc, 0u64, 0u64, 0u64)) == .Some(0u64)
+    let pd_cnt = port_guest_mem.GuestMemSys.rd_u32(p_pdc).to_u64()
+    let p_pds = mvk_alloc(mut g, pd_cnt * 8u64)
+    assert dispatch_va_with_mvk(mut st, export_va(6u64), Win64Args.from_host_call(inst, p_pdc, p_pds, 0u64, 0u64)) == .Some(0u64)
+    let pd = port_guest_mem.GuestMemSys.rd_u64(p_pds)
+    let p_prio = mvk_alloc(mut g, 4u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_prio, 0x3F80_0000u32)
+    let qci = mvk_alloc(mut g, 40u64)
+    port_guest_mem.GuestMemSys.wr_u32(qci, 2u32)
+    port_guest_mem.GuestMemSys.wr_u32(qci + 24u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(qci + 32u64, p_prio)
+    let dci = mvk_alloc(mut g, 72u64)
+    port_guest_mem.GuestMemSys.wr_u32(dci, 3u32)
+    port_guest_mem.GuestMemSys.wr_u32(dci + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(dci + 24u64, qci)
+    let p_dev = mvk_alloc(mut g, 8u64)
+    assert dispatch_va_with_mvk(mut st, export_va(18u64), Win64Args.from_host_call(pd, dci, 0u64, p_dev, 0u64)) == .Some(0u64)
+    let dev = port_guest_mem.GuestMemSys.rd_u64(p_dev)
+    let p_q = mvk_alloc(mut g, 8u64)
+    let _ = dispatch_va_with_mvk(mut st, export_va(29u64), Win64Args.from_host_call(dev, 0u64, 0u64, p_q, 0u64))
+    let q = port_guest_mem.GuestMemSys.rd_u64(p_q)
+    // Simple 1-attachment BGRA8_UNORM render pass + empty pipeline layout.
+    let att = mvk_alloc(mut g, 36u64)
+    port_guest_mem.GuestMemSys.wr_u32(att + 4u64, 44u32)
+    port_guest_mem.GuestMemSys.wr_u32(att + 8u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(att + 32u64, 2u32)
+    let cref = mvk_alloc(mut g, 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(cref + 4u32.to_u64(), 2u32)
+    let sub = mvk_alloc(mut g, 72u64)
+    port_guest_mem.GuestMemSys.wr_u32(sub + 24u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(sub + 32u64, cref)
+    let rpci = mvk_alloc(mut g, 64u64)
+    port_guest_mem.GuestMemSys.wr_u32(rpci, 38u32)
+    port_guest_mem.GuestMemSys.wr_u32(rpci + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(rpci + 24u64, att)
+    port_guest_mem.GuestMemSys.wr_u32(rpci + 32u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(rpci + 40u64, sub)
+    let p_rp = mvk_alloc(mut g, 8u64)
+    assert dispatch_va_with_mvk(mut st, export_va(95u64), Win64Args.from_host_call(dev, rpci, 0u64, p_rp, 0u64)) == .Some(0u64)
+    let rp = port_guest_mem.GuestMemSys.rd_u64(p_rp)
+    let plci = mvk_alloc(mut g, 48u64)
+    port_guest_mem.GuestMemSys.wr_u32(plci, 30u32)
+    let p_pl = mvk_alloc(mut g, 8u64)
+    assert dispatch_va_with_mvk(mut st, export_va(66u64), Win64Args.from_host_call(dev, plci, 0u64, p_pl, 0u64)) == .Some(0u64)
+    let pl = port_guest_mem.GuestMemSys.rd_u64(p_pl)
+    (inst, pd, dev, q, rp, pl)
+}
+
+priv fn test_live_create_module(
+    mut st: VulkanBridgeState,
+    mut g: MvkBump,
+    dev: u64,
+    words: [u32],
+) -> (u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    let (ptr, sz) = mvk_write_words(mut g, words)
+    let ci = mvk_alloc(mut g, 40u64)
+    port_guest_mem.GuestMemSys.wr_u32(ci, 16u32)
+    port_guest_mem.GuestMemSys.wr_u64(ci + 24u64, sz)
+    port_guest_mem.GuestMemSys.wr_u64(ci + 32u64, ptr)
+    let p_m = mvk_alloc(mut g, 8u64)
+    let rc = dispatch_va_with_mvk(mut st, export_va(89u64), Win64Args.from_host_call(dev, ci, 0u64, p_m, 0u64)) ?? 99u64
+    (rc, port_guest_mem.GuestMemSys.rd_u64(p_m))
+}
+
+priv fn test_live_build_gpci(
+    mut g: MvkBump,
+    vert_m: u64,
+    frag_m: u64,
+    rp: u64,
+    pl: u64,
+    spec_va: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let s_main = mvk_cstr(mut g, "main")
+    let stages = mvk_alloc(mut g, 96u64)
+    port_guest_mem.GuestMemSys.wr_u32(stages, 18u32)
+    port_guest_mem.GuestMemSys.wr_u32(stages + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u64(stages + 24u64, vert_m)
+    port_guest_mem.GuestMemSys.wr_u64(stages + 32u64, s_main)
+    port_guest_mem.GuestMemSys.wr_u32(stages + 48u64, 18u32)
+    port_guest_mem.GuestMemSys.wr_u32(stages + 68u64, 0x10u32)
+    port_guest_mem.GuestMemSys.wr_u64(stages + 72u64, frag_m)
+    port_guest_mem.GuestMemSys.wr_u64(stages + 80u64, s_main)
+    port_guest_mem.GuestMemSys.wr_u64(stages + 88u64, spec_va)
+    let vi = mvk_alloc(mut g, 48u64); port_guest_mem.GuestMemSys.wr_u32(vi, 19u32)
+    let ia = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(ia, 20u32); port_guest_mem.GuestMemSys.wr_u32(ia + 20u64, 3u32)
+    let vp = mvk_alloc(mut g, 48u64); port_guest_mem.GuestMemSys.wr_u32(vp, 22u32); port_guest_mem.GuestMemSys.wr_u32(vp + 20u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(vp + 32u64, 1u32)
+    let rs = mvk_alloc(mut g, 64u64); port_guest_mem.GuestMemSys.wr_u32(rs, 23u32); port_guest_mem.GuestMemSys.wr_u32(rs + 60u64, 0x3F80_0000u32)
+    let ms = mvk_alloc(mut g, 64u64); port_guest_mem.GuestMemSys.wr_u32(ms, 24u32); port_guest_mem.GuestMemSys.wr_u32(ms + 20u64, 1u32)
+    let cba = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(cba + 28u64, 0xFu32)
+    let cb = mvk_alloc(mut g, 56u64); port_guest_mem.GuestMemSys.wr_u32(cb, 26u32); port_guest_mem.GuestMemSys.wr_u32(cb + 28u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cb + 32u64, cba)
+    let dstates = mvk_alloc(mut g, 8u64); port_guest_mem.GuestMemSys.wr_u32(dstates + 4u64, 1u32)
+    let ds = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(ds, 27u32); port_guest_mem.GuestMemSys.wr_u32(ds + 20u64, 2u32); port_guest_mem.GuestMemSys.wr_u64(ds + 24u64, dstates)
+    let gpci = mvk_alloc(mut g, 144u64)
+    port_guest_mem.GuestMemSys.wr_u32(gpci, 28u32)
+    port_guest_mem.GuestMemSys.wr_u32(gpci + 20u64, 2u32)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 24u64, stages)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 32u64, vi)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 40u64, ia)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 56u64, vp)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 64u64, rs)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 72u64, ms)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 88u64, cb)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 96u64, ds)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 104u64, pl)
+    port_guest_mem.GuestMemSys.wr_u64(gpci + 112u64, rp)
+    port_guest_mem.GuestMemSys.wr_u32(gpci + 136u64, 0xFFFF_FFFFu32)
+    (gpci, stages)
+}
+
+priv fn test_live_call_create_pipes(
+    mut st: VulkanBridgeState,
+    mut g: MvkBump,
+    slot: u64,
+    dev: u64,
+    count: u32,
+    infos: u64,
+    alloc_ptr: u64,
+    outs: u64,
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    let rsp = mvk_alloc(mut g, 64u64)
+    port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, alloc_ptr)
+    port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, outs)
+    dispatch_va_with_mvk(mut st, export_va(slot), Win64Args.from_host_call(dev, 0u64, count.to_u64(), infos, rsp)) ?? 99u64
+}
+
+test "env-gated live MoltenVK PORT_VULKAN_SHADER_MODE graphics and compute admission" {
+    let dylib_opt = provide { std.sys.SystemEnv } { opt_trimmed_non_empty(std.sys.Env.var("PORT_VULKAN_DYLIB")) }
+    assert resolve_vulkan_backend(.None, dylib_opt) == match dylib_opt {
+        .Some(p) => .MoltenVk { dylib_path: .Some(p.clone()) }
+        .None => .Native
+    }
+    let .Some(dylib) = dylib_opt else { return }
+    let vert = test_vert_spv_full()
+    let comp = test_compute_spv()
+    let rta = test_runtime_array_compute_spv()
+    let modes: [(str, bool)] = [
+        ("off", false),
+        ("spirv-required", false),
+        ("mixed-msl", false),
+        ("mixed-msl-required", false),
+        ("spirv", true),
+        ("spirv-required", true),
+        ("direct-msl", false),
+        ("direct-msl-required", false),
+        ("capture", false),
+        ("cache-only", false),
+    ]
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+        for mi in 0u64..modes.len() {
+            let smode = modes[mi].0
+            let cache_only = modes[mi].1
+            let vars: Vec<(str, str)> = [
+                ("PORT_VULKAN_BACKEND", "moltenvk"),
+                ("PORT_VULKAN_DYLIB", dylib.clone()),
+                ("PORT_VULKAN_SHADER_MODE", smode.clone()),
+            ]
+            if cache_only { vars.push(("PORT_SHADER_BACKEND", "cache-only")) }
+            let st = provide { TestMvkEnv(move vars) } { VulkanBridgeState.from_env()? }
+            defer st.destroy_with_mvk()
+            assert st.is_moltenvk()
+            let (base, len) = alloc_scratch(16u64)
+            assert base != 0u64
+            defer free_scratch(base, len)
+            let g = mvk_bump_new(base, len)
+            let (inst, _, dev, _, rp, pl) = test_live_mvk_setup_device(mut st, mut g)
+
+            if smode == "cache-only" {
+                assert vk_get_device_proc_addr_with_mvk(st, dev, "vkCreateRayTracingPipelinesKHR") == 0u64
+                let msl_probe = mvk_pack_msl_source_envelope("#include <metal_stdlib>\n")
+                let .Ok(mw) = msl_probe else { assert false; return }
+                let (rc_bad_m, bad_mh) = test_live_create_module(mut st, mut g, dev, mw.view_of())
+                assert rc_bad_m == vk_ret(vulkan_types.VK_ERROR_UNKNOWN) && bad_mh == 0u64
+                let pcci = mvk_alloc(mut g, 40u64)
+                port_guest_mem.GuestMemSys.wr_u32(pcci, 17u32)
+                port_guest_mem.GuestMemSys.wr_u64(pcci + 24u64, 16u64)
+                let p_pc = mvk_alloc(mut g, 8u64)
+                port_guest_mem.GuestMemSys.wr_u64(p_pc, 0xCAFEu64)
+                assert dispatch_va_with_mvk(mut st, export_va(91u64), Win64Args.from_host_call(dev, pcci, 0u64, p_pc, 0u64))
+                    == .Some(vk_ret(vulkan_types.VK_ERROR_UNKNOWN))
+                assert port_guest_mem.GuestMemSys.rd_u64(p_pc) == 0u64
+            }
+
+            let (rc_v, vm) = test_live_create_module(mut st, mut g, dev, vert.view_of())
+            let (rc_f, fm) = test_live_create_module(mut st, mut g, dev, TEST_FRAG_SPV)
+            let (rc_c, cm) = test_live_create_module(mut st, mut g, dev, comp.view_of())
+            let (rc_r, rm) = test_live_create_module(mut st, mut g, dev, rta.view_of())
+            assert rc_v == 0u64 && rc_f == 0u64 && rc_c == 0u64 && rc_r == 0u64
+
+            let red_val = mvk_alloc(mut g, 4u64); port_guest_mem.GuestMemSys.wr_u32(red_val, 4u32)
+            let se = mvk_alloc(mut g, 16u64); port_guest_mem.GuestMemSys.wr_u32(se, 3u32); port_guest_mem.GuestMemSys.wr_u64(se + 8u64, 4u64)
+            let si = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(si, 1u32); port_guest_mem.GuestMemSys.wr_u64(si + 8u64, se); port_guest_mem.GuestMemSys.wr_u64(si + 16u64, 4u64); port_guest_mem.GuestMemSys.wr_u64(si + 24u64, red_val)
+            let (gpci, stages) = test_live_build_gpci(mut g, vm, fm, rp, pl, si)
+
+            // 2-element graphics batch: [valid, DISABLE_OPTIMIZATION_BIT=1].
+            let batch = mvk_alloc(mut g, 288u64)
+            let tmp_bytes = try rd_bytes_checked(gpci, 144u64)
+            if tmp_bytes is .Ok(tb) {
+                let _ = (try wr_bytes_checked(batch, tb.view_of())).ok()
+                let _ = (try wr_bytes_checked(batch + 144u64, tb.view_of())).ok()
+            }
+            port_guest_mem.GuestMemSys.wr_u32(batch + 144u64 + 16u64, 1u32)
+            let outs = mvk_alloc(mut g, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
+            port_guest_mem.GuestMemSys.wr_u64(outs + 8u64, std.u64.MAX)
+            let rc_ctrl = test_live_call_create_pipes(mut st, mut g, 100u64, dev, 2u32, batch, 0xDEADu64, outs)
+            let is_req = smode == "spirv-required" || smode == "mixed-msl-required"
+                || smode == "direct-msl-required" || smode == "capture" || smode == "cache-only"
+            if is_req {
+                assert rc_ctrl == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+                assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(outs + 8u64) == 0u64
+            } else {
+                assert rc_ctrl == 0u64
+                let p0 = port_guest_mem.GuestMemSys.rd_u64(outs)
+                let p1 = port_guest_mem.GuestMemSys.rd_u64(outs + 8u64)
+                assert p0 != 0u64 && p1 != 0u64
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, p0, 0u64, 0u64, 0u64))
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, p1, 0u64, 0u64, 0u64))
+            }
+
+            // Single valid graphics pipeline.
+            port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
+            let rc_gfx = test_live_call_create_pipes(mut st, mut g, 100u64, dev, 1u32, gpci, 0u64, outs)
+            let abi = st.moltenvk_driver_abi()?
+            let verified = abi.is_verified_version()
+            let whole_req = smode == "direct-msl-required" || smode == "capture" || smode == "cache-only"
+            if (cache_only && is_req) || whole_req || (!verified && smode == "mixed-msl-required") {
+                assert rc_gfx == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+                assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+            } else {
+                assert rc_gfx == 0u64
+                let pg = port_guest_mem.GuestMemSys.rd_u64(outs)
+                assert pg != 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(stages + 24u64) == vm
+                assert port_guest_mem.GuestMemSys.rd_u64(stages + 72u64) == fm
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, pg, 0u64, 0u64, 0u64))
+            }
+
+            // Compute: runtime-array shader rejected in mixed-msl-required, accepted in spirv-required.
+            let c_main = mvk_cstr(mut g, "main")
+            let rci = mvk_alloc(mut g, 96u64)
+            port_guest_mem.GuestMemSys.wr_u32(rci, 29u32)
+            port_guest_mem.GuestMemSys.wr_u32(rci + 24u64, 18u32)
+            port_guest_mem.GuestMemSys.wr_u32(rci + 44u64, 0x20u32)
+            port_guest_mem.GuestMemSys.wr_u64(rci + 48u64, rm)
+            port_guest_mem.GuestMemSys.wr_u64(rci + 56u64, c_main)
+            port_guest_mem.GuestMemSys.wr_u64(rci + 72u64, pl)
+            port_guest_mem.GuestMemSys.wr_u32(rci + 88u64, 0xFFFF_FFFFu32)
+            port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
+            let rc_rta = test_live_call_create_pipes(mut st, mut g, 99u64, dev, 1u32, rci, 0u64, outs)
+            if smode == "mixed-msl-required" || whole_req || (cache_only && is_req) {
+                assert rc_rta == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+                assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+            } else if rc_rta == 0u64 {
+                let pr = port_guest_mem.GuestMemSys.rd_u64(outs)
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, pr, 0u64, 0u64, 0u64))
+            }
+
+            // Compute: TEST_COMPUTE_SPV with descriptor set layout (destroyed early) + push constant + odd-offset SpecId 11.
+            let binds = mvk_alloc(mut g, 48u64)
+            port_guest_mem.GuestMemSys.wr_u32(binds, 7u32); port_guest_mem.GuestMemSys.wr_u32(binds + 4u64, 7u32); port_guest_mem.GuestMemSys.wr_u32(binds + 8u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(binds + 12u64, 32u32)
+            port_guest_mem.GuestMemSys.wr_u32(binds + 24u64, 3u32); port_guest_mem.GuestMemSys.wr_u32(binds + 28u64, 7u32); port_guest_mem.GuestMemSys.wr_u32(binds + 32u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(binds + 36u64, 32u32)
+            let dsl_ci = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(dsl_ci, 32u32); port_guest_mem.GuestMemSys.wr_u32(dsl_ci + 20u64, 2u32); port_guest_mem.GuestMemSys.wr_u64(dsl_ci + 24u64, binds)
+            let p_dsl = mvk_alloc(mut g, 8u64)
+            assert dispatch_va_with_mvk(mut st, export_va(64u64), Win64Args.from_host_call(dev, dsl_ci, 0u64, p_dsl, 0u64)) == .Some(0u64)
+            let dsl = port_guest_mem.GuestMemSys.rd_u64(p_dsl)
+            let push = mvk_alloc(mut g, 12u64); port_guest_mem.GuestMemSys.wr_u32(push, 32u32); port_guest_mem.GuestMemSys.wr_u32(push + 8u64, 4u32)
+            let cpl_ci = mvk_alloc(mut g, 48u64); port_guest_mem.GuestMemSys.wr_u32(cpl_ci, 30u32); port_guest_mem.GuestMemSys.wr_u32(cpl_ci + 20u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cpl_ci + 24u64, p_dsl); port_guest_mem.GuestMemSys.wr_u32(cpl_ci + 32u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cpl_ci + 40u64, push)
+            let p_cpl = mvk_alloc(mut g, 8u64)
+            assert dispatch_va_with_mvk(mut st, export_va(66u64), Win64Args.from_host_call(dev, cpl_ci, 0u64, p_cpl, 0u64)) == .Some(0u64)
+            let cpl = port_guest_mem.GuestMemSys.rd_u64(p_cpl)
+            let _ = dispatch_va_with_mvk(mut st, export_va(65u64), Win64Args.from_host_call(dev, dsl, 0u64, 0u64, 0u64))
+            let sbytes = mvk_alloc(mut g, 8u64); port_guest_mem.GuestMemSys.wr_u32(sbytes + 1u64, 0x80000123u32)
+            let cse = mvk_alloc(mut g, 16u64); port_guest_mem.GuestMemSys.wr_u32(cse, 11u32); port_guest_mem.GuestMemSys.wr_u32(cse + 4u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cse + 8u64, 4u64)
+            let csi = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(csi, 1u32); port_guest_mem.GuestMemSys.wr_u64(csi + 8u64, cse); port_guest_mem.GuestMemSys.wr_u64(csi + 16u64, 5u64); port_guest_mem.GuestMemSys.wr_u64(csi + 24u64, sbytes)
+            let cbatch = mvk_alloc(mut g, 192u64)
+            for k in 0u64..2u64 {
+                let off = cbatch + k * 96u64
+                port_guest_mem.GuestMemSys.wr_u32(off, 29u32)
+                port_guest_mem.GuestMemSys.wr_u32(off + 16u64, if k == 0u64 { 2u32 } else { 4u32 })
+                port_guest_mem.GuestMemSys.wr_u32(off + 24u64, 18u32)
+                port_guest_mem.GuestMemSys.wr_u32(off + 44u64, 0x20u32)
+                port_guest_mem.GuestMemSys.wr_u64(off + 48u64, cm)
+                port_guest_mem.GuestMemSys.wr_u64(off + 56u64, c_main)
+                if k == 1u64 { port_guest_mem.GuestMemSys.wr_u64(off + 64u64, csi) }
+                port_guest_mem.GuestMemSys.wr_u64(off + 72u64, cpl)
+                port_guest_mem.GuestMemSys.wr_u32(off + 88u64, if k == 0u64 { 0xFFFF_FFFFu32 } else { 0u32 })
+            }
+            port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
+            port_guest_mem.GuestMemSys.wr_u64(outs + 8u64, std.u64.MAX)
+            let rc_comp = test_live_call_create_pipes(mut st, mut g, 99u64, dev, 2u32, cbatch, 0xDEADu64, outs)
+            let comp_rej = (cache_only && is_req) || whole_req
+                || (smode == "mixed-msl-required" && (!verified || abi.argument_buffers))
+            if comp_rej {
+                assert rc_comp == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+                assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+                assert port_guest_mem.GuestMemSys.rd_u64(outs + 8u64) == 0u64
+            } else {
+                assert rc_comp == 0u64
+                let cp0 = port_guest_mem.GuestMemSys.rd_u64(outs)
+                let cp1 = port_guest_mem.GuestMemSys.rd_u64(outs + 8u64)
+                assert cp0 != 0u64 && cp1 != 0u64
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, cp0, 0u64, 0u64, 0u64))
+                let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, cp1, 0u64, 0u64, 0u64))
+            }
+
+            // Direct-vertex probe in default `.Off` passthrough: module accepted, pipeline returns -3.
+            if smode == "off" && verified {
+                let probe_src = "#include <metal_stdlib>\nusing namespace metal;\nstruct Out { float4 position [[position]]; };\nvertex Out probe() { return Out{float4(0, 0, 0, 1)}; }\n"
+                let .Ok(pw) = mvk_pack_msl_source_envelope(probe_src) else { assert false; return }
+                let (rc_pm, pm) = test_live_create_module(mut st, mut g, dev, pw.view_of())
+                assert rc_pm == 0u64 && pm != 0u64
+                let s_probe = mvk_cstr(mut g, "probe")
+                port_guest_mem.GuestMemSys.wr_u64(stages + 24u64, pm)
+                port_guest_mem.GuestMemSys.wr_u64(stages + 32u64, s_probe)
+                port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
+                let rc_pp = test_live_call_create_pipes(mut st, mut g, 100u64, dev, 1u32, gpci, 0u64, outs)
+                assert rc_pp == vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED)
+                assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
+                let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, pm, 0u64, 0u64, 0u64))
+            }
+
+            let _ = dispatch_va_with_mvk(mut st, export_va(67u64), Win64Args.from_host_call(dev, cpl, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(67u64), Win64Args.from_host_call(dev, pl, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, rm, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, cm, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, fm, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, vm, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(96u64), Win64Args.from_host_call(dev, rp, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(27u64), Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64))
+            let _ = dispatch_va_with_mvk(mut st, export_va(5u64), Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, 0u64))
+        }
+    }
+}
+
+test "env-gated live MoltenVK mixed-msl compute GPU dispatch readback" {
+    let dylib_opt = provide { std.sys.SystemEnv } { opt_trimmed_non_empty(std.sys.Env.var("PORT_VULKAN_DYLIB")) }
+    assert resolve_vulkan_backend(.None, dylib_opt) == match dylib_opt {
+        .Some(p) => .MoltenVk { dylib_path: .Some(p.clone()) }
+        .None => .Native
+    }
+    let .Some(dylib) = dylib_opt else { return }
+    let comp = test_compute_spv()
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+        let vars: Vec<(str, str)> = [
+            ("PORT_VULKAN_BACKEND", "moltenvk"),
+            ("PORT_VULKAN_DYLIB", dylib.clone()),
+            ("PORT_VULKAN_SHADER_MODE", "mixed-msl-required"),
+        ]
+        let st = provide { TestMvkEnv(move vars) } { VulkanBridgeState.from_env()? }
+        defer st.destroy_with_mvk()
+        let abi = st.moltenvk_driver_abi()?
+        if !abi.is_verified_version() || abi.argument_buffers {
+            return
+        }
+        let (base, len) = alloc_scratch(16u64)
+        assert base != 0u64
+        defer free_scratch(base, len)
+        let g = mvk_bump_new(base, len)
+        let (inst, pd, dev, q, rp, pl) = test_live_mvk_setup_device(mut st, mut g)
+
+        // Create 768-byte host-visible coherent storage buffer.
+        let bci = mvk_alloc(mut g, 56u64)
+        port_guest_mem.GuestMemSys.wr_u32(bci, 12u32)
+        port_guest_mem.GuestMemSys.wr_u64(bci + 24u64, 768u64)
+        port_guest_mem.GuestMemSys.wr_u32(bci + 32u64, 0x30u32)
+        let p_buf = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(42u64), Win64Args.from_host_call(dev, bci, 0u64, p_buf, 0u64)) == .Some(0u64)
+        let buf = port_guest_mem.GuestMemSys.rd_u64(p_buf)
+        let mreq = mvk_alloc(mut g, 24u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(44u64), Win64Args.from_host_call(dev, buf, mreq, 0u64, 0u64))
+        let msz = port_guest_mem.GuestMemSys.rd_u64(mreq)
+        let mtbits = port_guest_mem.GuestMemSys.rd_u32(mreq + 16u64)
+        let mprops = mvk_alloc(mut g, 520u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(11u64), Win64Args.from_host_call(pd, mprops, 0u64, 0u64, 0u64))
+        let mtcnt = port_guest_mem.GuestMemSys.rd_u32(mprops)
+        let mtype: u32 = 0u32
+        for ti in 0u32..mtcnt {
+            if ((mtbits >> ti) & 1u32) != 0u32
+                && (port_guest_mem.GuestMemSys.rd_u32(mprops + 4u64 + ti.to_u64() * 8u64) & 6u32) == 6u32
+            {
+                mtype = ti
+                break
+            }
+        }
+        let mai = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(mai, 5u32); port_guest_mem.GuestMemSys.wr_u64(mai + 16u64, msz); port_guest_mem.GuestMemSys.wr_u32(mai + 24u64, mtype)
+        let p_mem = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(33u64), Win64Args.from_host_call(dev, mai, 0u64, p_mem, 0u64)) == .Some(0u64)
+        let mem = port_guest_mem.GuestMemSys.rd_u64(p_mem)
+        assert dispatch_va_with_mvk(mut st, export_va(47u64), Win64Args.from_host_call(dev, buf, mem, 0u64, 0u64)) == .Some(0u64)
+        let p_data = mvk_alloc(mut g, 8u64)
+        let rsp_map = mvk_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_map + 0x20u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_map + 0x28u64, p_data)
+        assert dispatch_va_with_mvk(mut st, export_va(35u64), Win64Args.from_host_call(dev, mem, 0u64, 768u64, rsp_map)) == .Some(0u64)
+        let data = port_guest_mem.GuestMemSys.rd_u64(p_data)
+
+        // Command pool + buffer + fence + compute module.
+        let cpci = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u32(cpci, 39u32); port_guest_mem.GuestMemSys.wr_u32(cpci + 16u64, 2u32)
+        let p_cp = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(102u64), Win64Args.from_host_call(dev, cpci, 0u64, p_cp, 0u64)) == .Some(0u64)
+        let cp = port_guest_mem.GuestMemSys.rd_u64(p_cp)
+        let cbai = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(cbai, 40u32); port_guest_mem.GuestMemSys.wr_u64(cbai + 16u64, cp); port_guest_mem.GuestMemSys.wr_u32(cbai + 28u64, 1u32)
+        let p_cb = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(105u64), Win64Args.from_host_call(dev, cbai, p_cb, 0u64, 0u64)) == .Some(0u64)
+        let cb = port_guest_mem.GuestMemSys.rd_u64(p_cb)
+        let fci = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u32(fci, 8u32)
+        let p_f = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(74u64), Win64Args.from_host_call(dev, fci, 0u64, p_f, 0u64)) == .Some(0u64)
+        let fence = port_guest_mem.GuestMemSys.rd_u64(p_f)
+        let (rc_cm, cm) = test_live_create_module(mut st, mut g, dev, comp.view_of())
+        assert rc_cm == 0u64
+        let c_main = mvk_cstr(mut g, "main")
+
+        // Test variant 1 (unused low binding 1 shifts slots 3 and 7!) + SpecId 11 override.
+        let binds = mvk_alloc(mut g, 72u64)
+        let bnums: [u32; 3] = [7u32, 3u32, 1u32]
+        for bi in 0u64..3u64 {
+            let bo = binds + bi * 24u64
+            port_guest_mem.GuestMemSys.wr_u32(bo, bnums[bi])
+            port_guest_mem.GuestMemSys.wr_u32(bo + 4u64, 7u32)
+            port_guest_mem.GuestMemSys.wr_u32(bo + 8u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(bo + 12u64, 32u32)
+        }
+        let dsl_ci = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(dsl_ci, 32u32); port_guest_mem.GuestMemSys.wr_u32(dsl_ci + 20u64, 3u32); port_guest_mem.GuestMemSys.wr_u64(dsl_ci + 24u64, binds)
+        let p_dsl = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(64u64), Win64Args.from_host_call(dev, dsl_ci, 0u64, p_dsl, 0u64)) == .Some(0u64)
+        let dsl = port_guest_mem.GuestMemSys.rd_u64(p_dsl)
+        let push = mvk_alloc(mut g, 12u64); port_guest_mem.GuestMemSys.wr_u32(push, 32u32); port_guest_mem.GuestMemSys.wr_u32(push + 8u64, 4u32)
+        let cpl_ci = mvk_alloc(mut g, 48u64); port_guest_mem.GuestMemSys.wr_u32(cpl_ci, 30u32); port_guest_mem.GuestMemSys.wr_u32(cpl_ci + 20u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cpl_ci + 24u64, p_dsl); port_guest_mem.GuestMemSys.wr_u32(cpl_ci + 32u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cpl_ci + 40u64, push)
+        let p_cpl = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(66u64), Win64Args.from_host_call(dev, cpl_ci, 0u64, p_cpl, 0u64)) == .Some(0u64)
+        let cpl = port_guest_mem.GuestMemSys.rd_u64(p_cpl)
+        let psize = mvk_alloc(mut g, 8u64); port_guest_mem.GuestMemSys.wr_u32(psize, 7u32); port_guest_mem.GuestMemSys.wr_u32(psize + 4u64, 3u32)
+        let dp_ci = mvk_alloc(mut g, 40u64); port_guest_mem.GuestMemSys.wr_u32(dp_ci, 33u32); port_guest_mem.GuestMemSys.wr_u32(dp_ci + 20u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(dp_ci + 24u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(dp_ci + 32u64, psize)
+        let p_dp = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(68u64), Win64Args.from_host_call(dev, dp_ci, 0u64, p_dp, 0u64)) == .Some(0u64)
+        let dp = port_guest_mem.GuestMemSys.rd_u64(p_dp)
+        let ds_ai = mvk_alloc(mut g, 40u64); port_guest_mem.GuestMemSys.wr_u32(ds_ai, 34u32); port_guest_mem.GuestMemSys.wr_u64(ds_ai + 16u64, dp); port_guest_mem.GuestMemSys.wr_u32(ds_ai + 24u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(ds_ai + 32u64, p_dsl)
+        let p_ds = mvk_alloc(mut g, 8u64)
+        assert dispatch_va_with_mvk(mut st, export_va(71u64), Win64Args.from_host_call(dev, ds_ai, p_ds, 0u64, 0u64)) == .Some(0u64)
+        let dset = port_guest_mem.GuestMemSys.rd_u64(p_ds)
+        let _ = dispatch_va_with_mvk(mut st, export_va(65u64), Win64Args.from_host_call(dev, dsl, 0u64, 0u64, 0u64))
+
+        let bias: u32 = 0x80000124u32
+        let salt: u32 = 0xff101019u32
+        let sbytes = mvk_alloc(mut g, 8u64); port_guest_mem.GuestMemSys.wr_u32(sbytes + 1u64, bias)
+        let cse = mvk_alloc(mut g, 16u64); port_guest_mem.GuestMemSys.wr_u32(cse, 11u32); port_guest_mem.GuestMemSys.wr_u32(cse + 4u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(cse + 8u64, 4u64)
+        let csi = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(csi, 1u32); port_guest_mem.GuestMemSys.wr_u64(csi + 8u64, cse); port_guest_mem.GuestMemSys.wr_u64(csi + 16u64, 5u64); port_guest_mem.GuestMemSys.wr_u64(csi + 24u64, sbytes)
+        let cci = mvk_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u32(cci, 29u32); port_guest_mem.GuestMemSys.wr_u32(cci + 24u64, 18u32); port_guest_mem.GuestMemSys.wr_u32(cci + 44u64, 0x20u32); port_guest_mem.GuestMemSys.wr_u64(cci + 48u64, cm); port_guest_mem.GuestMemSys.wr_u64(cci + 56u64, c_main); port_guest_mem.GuestMemSys.wr_u64(cci + 64u64, csi); port_guest_mem.GuestMemSys.wr_u64(cci + 72u64, cpl); port_guest_mem.GuestMemSys.wr_u32(cci + 88u64, 0xFFFF_FFFFu32)
+        let p_pipe = mvk_alloc(mut g, 8u64)
+        assert test_live_call_create_pipes(mut st, mut g, 99u64, dev, 1u32, cci, 0u64, p_pipe) == 0u64
+        let pipe = port_guest_mem.GuestMemSys.rd_u64(p_pipe)
+
+        for i in 0u32..128u32 { port_guest_mem.GuestMemSys.wr_u32(data + i.to_u64() * 4u64, mvk_test_seed_word(i)) }
+        for i in 128u32..192u32 { port_guest_mem.GuestMemSys.wr_u32(data + i.to_u64() * 4u64, 0xdeadbeefu32) }
+        let bi_dst = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u64(bi_dst, buf); port_guest_mem.GuestMemSys.wr_u64(bi_dst + 8u64, 512u64); port_guest_mem.GuestMemSys.wr_u64(bi_dst + 16u64, 256u64)
+        let bi_src = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u64(bi_src, buf); port_guest_mem.GuestMemSys.wr_u64(bi_src + 8u64, 256u64); port_guest_mem.GuestMemSys.wr_u64(bi_src + 16u64, 256u64)
+        let ws = mvk_alloc(mut g, 128u64)
+        port_guest_mem.GuestMemSys.wr_u32(ws, 35u32); port_guest_mem.GuestMemSys.wr_u64(ws + 16u64, dset); port_guest_mem.GuestMemSys.wr_u32(ws + 24u64, 7u32); port_guest_mem.GuestMemSys.wr_u32(ws + 32u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(ws + 36u64, 7u32); port_guest_mem.GuestMemSys.wr_u64(ws + 48u64, bi_dst)
+        port_guest_mem.GuestMemSys.wr_u32(ws + 64u64, 35u32); port_guest_mem.GuestMemSys.wr_u64(ws + 80u64, dset); port_guest_mem.GuestMemSys.wr_u32(ws + 88u64, 3u32); port_guest_mem.GuestMemSys.wr_u32(ws + 96u64, 1u32); port_guest_mem.GuestMemSys.wr_u32(ws + 100u64, 7u32); port_guest_mem.GuestMemSys.wr_u64(ws + 112u64, bi_src)
+        let rsp_up = mvk_alloc(mut g, 64u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(73u64), Win64Args.from_host_call(dev, 2u64, ws, 0u64, rsp_up))
+
+        let cbbi = mvk_alloc(mut g, 32u64); port_guest_mem.GuestMemSys.wr_u32(cbbi, 42u32); port_guest_mem.GuestMemSys.wr_u32(cbbi + 16u64, 1u32)
+        assert dispatch_va_with_mvk(mut st, export_va(107u64), Win64Args.from_host_call(cb, cbbi, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let _ = dispatch_va_with_mvk(mut st, export_va(121u64), Win64Args.from_host_call(cb, 1u64, pipe, 0u64, 0u64))
+        let rsp_b = mvk_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_b + 0x20u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_b + 0x28u64, p_ds)
+        let _ = dispatch_va_with_mvk(mut st, export_va(122u64), Win64Args.from_host_call(cb, 1u64, cpl, 0u64, rsp_b))
+        let p_salt = mvk_alloc(mut g, 4u64); port_guest_mem.GuestMemSys.wr_u32(p_salt, salt)
+        let rsp_pc = mvk_alloc(mut g, 64u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_pc + 0x20u64, 4u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_pc + 0x28u64, p_salt)
+        let _ = dispatch_va_with_mvk(mut st, export_va(123u64), Win64Args.from_host_call(cb, cpl, 32u64, 0u64, rsp_pc))
+        let _ = dispatch_va_with_mvk(mut st, export_va(135u64), Win64Args.from_host_call(cb, 2u64, 2u64, 1u64, 0u64))
+        let mb = mvk_alloc(mut g, 24u64); port_guest_mem.GuestMemSys.wr_u32(mb, 46u32); port_guest_mem.GuestMemSys.wr_u32(mb + 16u64, 0x40u32); port_guest_mem.GuestMemSys.wr_u32(mb + 20u64, 0x2000u32)
+        let rsp_bar = mvk_alloc(mut g, 96u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_bar + 0x20u64, 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(rsp_bar + 0x28u64, mb)
+        let _ = dispatch_va_with_mvk(mut st, export_va(145u64), Win64Args.from_host_call(cb, 0x800u64, 0x4000u64, 0u64, rsp_bar))
+        assert dispatch_va_with_mvk(mut st, export_va(108u64), Win64Args.from_host_call(cb, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        let sub = mvk_alloc(mut g, 72u64); port_guest_mem.GuestMemSys.wr_u32(sub, 4u32); port_guest_mem.GuestMemSys.wr_u32(sub + 40u64, 1u32); port_guest_mem.GuestMemSys.wr_u64(sub + 48u64, p_cb)
+        assert dispatch_va_with_mvk(mut st, export_va(31u64), Win64Args.from_host_call(q, 1u64, sub, fence, 0u64)) == .Some(0u64)
+        let rsp_wf = mvk_alloc(mut g, 64u64); port_guest_mem.GuestMemSys.wr_u64(rsp_wf + 0x20u64, std.u64.MAX)
+        assert dispatch_va_with_mvk(mut st, export_va(78u64), Win64Args.from_host_call(dev, 1u64, p_f, 1u64, rsp_wf)) == .Some(0u64)
+
+        for i in 0u32..32u32 {
+            let x = mvk_test_seed_word(64u32 + i)
+            let want = mvk_test_expected_word(i, x, salt, bias)
+            let got = port_guest_mem.GuestMemSys.rd_u32(data + (128u32 + i).to_u64() * 4u64)
+            assert got == want
+        }
+        assert port_guest_mem.GuestMemSys.rd_u32(data + 160u64 * 4u64) == 0xdeadbeefu32
+
+        let _ = dispatch_va_with_mvk(mut st, export_va(101u64), Win64Args.from_host_call(dev, pipe, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(69u64), Win64Args.from_host_call(dev, dp, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(67u64), Win64Args.from_host_call(dev, cpl, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(90u64), Win64Args.from_host_call(dev, cm, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(75u64), Win64Args.from_host_call(dev, fence, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(103u64), Win64Args.from_host_call(dev, cp, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(37u64), Win64Args.from_host_call(dev, mem, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(43u64), Win64Args.from_host_call(dev, buf, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(34u64), Win64Args.from_host_call(dev, mem, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(67u64), Win64Args.from_host_call(dev, pl, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(96u64), Win64Args.from_host_call(dev, rp, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(27u64), Win64Args.from_host_call(dev, 0u64, 0u64, 0u64, 0u64))
+        let _ = dispatch_va_with_mvk(mut st, export_va(5u64), Win64Args.from_host_call(inst, 0u64, 0u64, 0u64, 0u64))
+    }
+}

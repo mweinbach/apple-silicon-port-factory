@@ -350,6 +350,10 @@ priv struct MoltenVkState {
     pub devices: Map<u64, MvkDeviceEntry>
     pub queue_owners: Map<u64, u64>
     pub cmd_owners: Map<u64, MvkCmdBufOwner>
+    pub shaders: MvkShaderState
+    pub surfaces: Map<u64, MvkSurfaceMeta>
+    pub swapchains: Map<u64, MvkSwapchainMeta>
+    pub last_present: Option<MoltenVkLastPresent>
 }
 
 priv fn MoltenVkState.new(move driver: MoltenVkDriver) -> MoltenVkState needs { MoltenVkSys } {
@@ -363,6 +367,10 @@ priv fn MoltenVkState.new(move driver: MoltenVkDriver) -> MoltenVkState needs { 
         devices: Map.new()
         queue_owners: Map.new()
         cmd_owners: Map.new()
+        shaders: mvk_shader_state_default_off()
+        surfaces: Map.new()
+        swapchains: Map.new()
+        last_present: .None
     }
 }
 
@@ -570,10 +578,55 @@ pub fn VulkanBridgeState.new_with_backend(
     VulkanBridgeState.new_at_with_backend(DISPATCH_BASE, backend)?
 }
 
-/// Create a `VulkanBridgeState` at `DISPATCH_BASE` honoring `PORT_VULKAN_BACKEND`
-/// and `PORT_VULKAN_DYLIB`. Defaults to native `vulkan-metal`.
+/// Create a `VulkanBridgeState` at `DISPATCH_BASE` honoring `PORT_VULKAN_BACKEND`,
+/// `PORT_VULKAN_DYLIB`, `PORT_VULKAN_SHADER_MODE`, `PORT_VULKAN_SHADER_STORE`, and
+/// `PORT_SHADER_BACKEND`. Defaults to native `vulkan-metal` and shader mode `.Off`.
 pub fn VulkanBridgeState.from_env() -> VulkanBridgeState needs { std.sys.Env, MoltenVkSys } fails { MoltenVkError } {
-    VulkanBridgeState.new_with_backend(resolve_vulkan_backend_env())?
+    let st = VulkanBridgeState.new_with_backend(resolve_vulkan_backend_env())?
+    let policy = VulkanShaderPolicy.from_env()
+    st.set_moltenvk_shader_policy(move policy)
+    st
+}
+
+/// Configure the active `PORT_VULKAN_SHADER_MODE` policy on an attached MoltenVK
+/// bridge state (no-op on native/disabled backends).
+pub fn VulkanBridgeState.set_moltenvk_shader_policy(
+    mut st: VulkanBridgeState,
+    move policy: VulkanShaderPolicy,
+) {
+    if std.mem.take(mut st.mvk) is .Some(mvk) {
+        mvk.shaders.policy = move policy
+        st.mvk = .Some(move mvk)
+    }
+}
+
+/// Return a snapshot of the active MoltenVK shader policy (`.Off` when non-MoltenVK).
+pub fn VulkanBridgeState.moltenvk_shader_policy(st: VulkanBridgeState) -> VulkanShaderPolicy {
+    match st.mvk {
+        .Some(m) => mvk_clone_policy(m.shaders.policy)
+        .None => VulkanShaderPolicy.default_off()
+    }
+}
+
+/// Return the parsed `VulkanShaderMode` variant (`.Off` when non-MoltenVK or default).
+pub fn VulkanBridgeState.moltenvk_shader_mode(st: VulkanBridgeState) -> VulkanShaderMode {
+    match st.mvk {
+        .Some(m) => m.shaders.policy.mode
+        .None => .Off
+    }
+}
+
+/// Return the most recent successful MoltenVK `vkQueuePresentKHR` metadata
+/// (`CAMetalLayer *`, `HWND`, swapchain extent/format/usage, and `VkImage`),
+/// or `.None` before any present or on non-MoltenVK backends.
+pub fn VulkanBridgeState.moltenvk_last_present(st: VulkanBridgeState) -> Option<MoltenVkLastPresent> {
+    match st.mvk {
+        .Some(m) => match m.last_present {
+            .Some(lp) => .Some(lp.clone())
+            .None => .None
+        }
+        .None => .None
+    }
 }
 
 /// Return the active `VulkanBackend` of `st`.
@@ -672,6 +725,7 @@ priv fn mvk_lookup_instance_proc(
     instance: u64,
     name: str,
 ) -> u64 needs { MoltenVkSys } {
+    if mvk_hidden_proc(name, mvk.shaders.policy) { return 0u64 }
     let .Some(slot) = proc_slot_by_name(name) else { return 0u64 }
     let va = dispatch_base + slot * DISPATCH_STRIDE
     if slot == 0u64 {
@@ -706,7 +760,7 @@ priv fn mvk_lookup_device_proc(
     device: u64,
     name: str,
 ) -> u64 needs { MoltenVkSys } {
-    if device == 0u64 { return 0u64 }
+    if device == 0u64 || mvk_hidden_proc(name, mvk.shaders.policy) { return 0u64 }
     let .Some(slot) = proc_slot_by_name(name) else { return 0u64 }
     if slot < FIRST_DEVICE_SLOT || slot_is_instance_only(slot) {
         return 0u64
@@ -809,6 +863,8 @@ priv fn mvk_handle_create_instance(
             gdpa_fallback_fn: gdpa_fb
             procs: Map.new()
         })
+        let has_ls = str_vec_contains(req_exts.view_of(), "VK_EXT_layer_settings")
+        mvk_shaders_on_instance_created(mut mvk.shaders, mvk.driver, out_inst, has_ls)
     }
     vk_ret(rc)
 }
@@ -816,6 +872,8 @@ priv fn mvk_handle_create_instance(
 priv fn mvk_handle_destroy_instance(mut mvk: MoltenVkState, instance: u64) needs { MoltenVkSys } {
     if instance == 0u64 { return }
     let .Some(ie) = mvk.instances.remove(instance) else { return }
+    mvk_shaders_on_instance_destroyed(mut mvk.shaders, instance)
+    mvk_drop_instance_surfaces(mut mvk, instance)
     let pds = mvk.physical_owners.keys_view()
     let drop_pds: Vec<u64> = []
     for i in 0u64..pds.len() {
@@ -849,7 +907,7 @@ priv fn mvk_format_win32_surface_marker(
 }
 
 priv fn mvk_handle_create_win32_surface(
-    mvk: MoltenVkState,
+    mut mvk: MoltenVkState,
     instance: u64,
     ci_va: u64,
     out_surf_va: u64,
@@ -894,6 +952,9 @@ priv fn mvk_handle_create_win32_surface(
         (vulkan_types.VK_ERROR_EXTENSION_NOT_PRESENT, "")
     }
     let _ = (try wr_u64_checked(out_surf_va, out_surf)).ok()
+    if rc == vulkan_types.VK_SUCCESS && out_surf != 0u64 {
+        mvk.surfaces.insert(out_surf, MvkSurfaceMeta { instance, hwnd, layer })
+    }
     if !entry_name.is_empty() {
         let line = mvk_format_win32_surface_marker(hwnd, layer, entry_name, rc, out_surf)
         let raw: [u8] = line
@@ -950,6 +1011,7 @@ priv fn mvk_handle_create_device(
             gdpa_fn
             procs: Map.new()
         })
+        mvk_shaders_on_device_created(mut mvk.shaders, out_dev, ci_va)
     }
     vk_ret(rc)
 }
@@ -957,6 +1019,8 @@ priv fn mvk_handle_create_device(
 priv fn mvk_handle_destroy_device(mut mvk: MoltenVkState, device: u64) needs { MoltenVkSys } {
     if device == 0u64 { return }
     let .Some(de) = mvk.devices.remove(device) else { return }
+    mvk_shaders_on_device_destroyed(mut mvk.shaders, device)
+    mvk_drop_device_swapchains(mut mvk, device)
     let qkeys = mvk.queue_owners.keys_view()
     let drop_q: Vec<u64> = []
     for i in 0u64..qkeys.len() {
@@ -1060,13 +1124,14 @@ priv fn mvk_dispatch_slot(
         4 => return mvk_handle_create_instance(mut mvk, a.rcx, a.r8)
         5 => { mvk_handle_destroy_instance(mut mvk, a.rcx); return 0u64 }
         18 => return mvk_handle_create_device(mut mvk, a.rcx, a.rdx, a.r9)
-        20 => return mvk_handle_create_win32_surface(mvk, a.rcx, a.rdx, a.r9)
+        20 => return mvk_handle_create_win32_surface(mut mvk, a.rcx, a.rdx, a.r9)
         21 => {
             let .Some(inst) = mvk.physical_owners.lookup(a.rcx) else { return 0u64 }
             let .Some(ie) = mvk.instances.get_view(inst) else { return 0u64 }
             return if ie.win32_surface_enabled { 1u64 } else { 0u64 }
         }
         22 => {
+            if a.rdx != 0u64 { let _ = mvk.surfaces.remove(a.rdx) }
             if mvk.instances.get_view(a.rcx) is .Some(ie) {
                 if ie.destroy_surface_fn != 0u64 {
                     MoltenVkSys.call_void(ie.destroy_surface_fn, 3u32, a.rcx, a.rdx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -1124,7 +1189,28 @@ priv fn mvk_dispatch_slot(
     let v6 = if argc > 6u32 { a.arg(6) } else { 0u64 }
     let v7 = if argc > 7u32 { a.arg(7) } else { 0u64 }
 
-    // Pre-call owner-table cleanup for command-pool destroy and command-buffer free.
+    // Shader-mode interception (`PORT_VULKAN_SHADER_MODE`) — skipped in default `.Off`.
+    if !mvk.shaders.policy.is_passthrough() {
+        if slot == 99u64 || slot == 100u64 {
+            return mvk_handle_create_pipelines(mut mvk, fn_ptr, slot == 100u64, a.rcx, a.rdx, a.u32(2), a.r9, a.arg(5))
+        }
+        if slot == 89u64 && mvk.shaders.policy.is_replay() {
+            return mvk_handle_create_shader_module_replay(mut mvk, fn_ptr, a.rcx, a.rdx, a.r9)
+        }
+        if slot == 91u64 && mvk.shaders.policy.is_replay() && !mvk_is_empty_pipeline_cache(a.rdx) {
+            if a.r9 != 0u64 && guest_range_ok(a.r9, 8u64) { let _ = (try wr_u64_checked(a.r9, 0u64)).ok() }
+            mvk_log_shader_line("PORT_VK_SHADER cache-only rejected pipeline cache initial data or chain\n")
+            return vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
+        }
+    }
+
+    // Pre-call owner-table cleanup for command-pool destroy, command-buffer free,
+    // tracked shader/layout/render-pass destroys, and swapchain destroy.
+    if slot == 65u64 || slot == 67u64 || slot == 90u64 || slot == 96u64 {
+        mvk_shaders_on_object_destroyed(mut mvk.shaders, slot, v0, v1)
+    } else if slot == 111u64 && v1 != 0u64 {
+        let _ = mvk.swapchains.remove(v1)
+    }
     if slot == 103u64 && v1 != 0u64 {
         let ckeys = mvk.cmd_owners.keys_view()
         let drop_c: Vec<u64> = []
@@ -1203,6 +1289,22 @@ priv fn mvk_dispatch_slot(
                 }
             }
         }
+    } else if (slot == 64u64 || slot == 66u64 || slot == 89u64 || slot == 95u64 || slot == 164u64)
+        && out_ret == 0u64 && v1 != 0u64 && v3 != 0u64
+    {
+        if (try rd_u64_checked(v3)) is .Ok(h) && h != 0u64 {
+            mvk_shaders_on_object_created(mut mvk.shaders, slot, v0, h, v1)
+        }
+    } else if slot == 110u64 && out_ret == 0u64 && v1 != 0u64 && v3 != 0u64 {
+        if (try rd_u64_checked(v3)) is .Ok(sc) && sc != 0u64 {
+            mvk_record_swapchain_created(mut mvk, v0, v1, sc)
+        }
+    } else if slot == 112u64 && rc_ok {
+        mvk_record_swapchain_images(mut mvk, v1, v2, v3)
+    } else if slot == 115u64
+        && (out_ret == 0u64 || out_ret == vulkan_types.VK_SUBOPTIMAL_KHR.cast_unsigned().to_u64())
+    {
+        mvk_record_present(mut mvk, v0, v1)
     }
     out_ret
 }

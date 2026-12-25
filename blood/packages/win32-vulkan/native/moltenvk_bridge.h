@@ -181,4 +181,45 @@ int32_t aspf_mvk_set_shader_metadata_v1(
     uint32_t argument_buffers,
     int32_t *out_vk_result);
 
+/* Host-side shadow shader-module and single-call patched pipeline-batch helpers.
+ * Each patch row in patches_flat7 has 7 uint64_t values:
+ *   [pipeline_index, stage_index, flags, new_module, name_off, words_off, words_bytes]
+ * where flags bits are:
+ *   1 = replace stage.module with new_module
+ *   2 = replace stage.pName with NUL-terminated string at blob_bytes + name_off
+ *   4 = replace stage.pNext with inline VkShaderModuleCreateInfo copied from
+ *       blob_bytes[words_off .. words_off + words_bytes]
+ *   8 = clear stage.pNext and stage.pSpecializationInfo to NULL
+ */
+int32_t aspf_mvk_create_shader_module(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    const uint32_t *words,
+    uint64_t code_size_bytes,
+    uint64_t *out_module);
+
+int32_t aspf_mvk_create_compute_pipelines(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    uint64_t pipeline_cache,
+    uint32_t count,
+    uint64_t guest_infos_va,
+    const uint64_t *patches_flat7,
+    uint64_t patch_count,
+    const uint8_t *blob_bytes,
+    uint64_t blob_len,
+    uint64_t *out_pipelines);
+
+int32_t aspf_mvk_create_graphics_pipelines(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    uint64_t pipeline_cache,
+    uint32_t count,
+    uint64_t guest_infos_va,
+    const uint64_t *patches_flat7,
+    uint64_t patch_count,
+    const uint8_t *blob_bytes,
+    uint64_t blob_len,
+    uint64_t *out_pipelines);
+
 #endif /* ASPF_MOLTENVK_BRIDGE_H */

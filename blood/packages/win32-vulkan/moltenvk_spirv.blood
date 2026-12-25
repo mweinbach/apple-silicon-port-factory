@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Pure SPIR-V framing/optimization/cleanup and MoltenVK 1.4 mixed-MSL
+/// validation/lowering helpers matching Rust
+/// `crates/dxil-metal/src/vulkan_shader.rs` and `vulkan_shader/msl.rs`.
+///
+/// Zero GPU-backend, Metal, Objective-C, filesystem, or host-tool dependencies.
+namespace win32_vulkan
+
+/// `MVKMSLSPIRVHeader` magic word for direct MSL source envelopes in MoltenVK 1.4.
+pub const MVK_MSL_SOURCE_MAGIC: u32 = 0x1996_0412u32
+
+/// `MVKMSLSPIRVHeader` magic word for precompiled Metal library envelopes.
+pub const MVK_MSL_COMPILED_MAGIC: u32 = 0x1998_1215u32
+
+priv const MVK_MSL_VERSION_3_1: u32 = 0x0003_0001u32
+priv const MVK_OP_VECTOR_SHUFFLE: u32 = 79u32
+priv const MVK_OP_CONVERT_STOF: u32 = 111u32
+priv const MVK_OP_CONVERT_UTOF: u32 = 112u32
+priv const MVK_OP_UDIV: u32 = 134u32
+priv const MVK_OP_UMOD: u32 = 137u32
+priv const MVK_OP_LOGICAL_OR: u32 = 166u32
+priv const MVK_OP_LOGICAL_AND: u32 = 167u32
+priv const MVK_OP_LOGICAL_NOT: u32 = 168u32
+priv const MVK_OP_UGREATER_THAN: u32 = 172u32
+priv const MVK_OP_UGREATER_THAN_EQ: u32 = 174u32
+priv const MVK_OP_ULESS_THAN: u32 = 176u32
+priv const MVK_OP_ULESS_THAN_EQ: u32 = 178u32
+priv const MVK_OP_SHIFT_LEFT_LOGICAL: u32 = 196u32
+priv const MVK_OP_BITWISE_OR: u32 = 197u32
+priv const MVK_OP_BITWISE_AND: u32 = 199u32
+priv const MVK_OP_NOT: u32 = 200u32
+priv const MVK_OP_GRAPH_ENTRY_POINT_ARM: u32 = 5131u32
+priv const MVK_EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7u32
+priv const MVK_BUILTIN_WORKGROUP_ID: u32 = 26u32
+priv const MVK_BUILTIN_LOCAL_INVOCATION_ID: u32 = 27u32
+priv const MVK_BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28u32
+priv const MVK_BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29u32
+
+/// Failure classified while admitting or lowering a MoltenVK shader/pipeline.
+@derive(Eq, Show)
+pub enum MvkShaderFailure {
+    Invalid { pub message: str }
+    Unsupported { pub message: str }
+    Compiler { pub message: str }
+}
+
+pub fn mvk_fail_invalid(message: str) -> MvkShaderFailure {
+    .Invalid { message: message.clone() }
+}
+
+pub fn mvk_fail_unsupported(message: str) -> MvkShaderFailure {
+    .Unsupported { message: message.clone() }
+}
+
+pub fn mvk_fail_compiler(message: str) -> MvkShaderFailure {
+    .Compiler { message: message.clone() }
+}
+
+/// Format `f` matching Rust `dxil_metal::vulkan_shader::Failure`'s `Display`.
+pub fn MvkShaderFailure.format(f: MvkShaderFailure) -> str {
+    match f {
+        .Invalid { message } => "invalid input: $message"
+        .Unsupported { message } => "unsupported: $message"
+        .Compiler { message } => "compiler error: $message"
+    }
+}
+
+/// Prepend `context` to `f`'s message while preserving its variant.
+pub fn MvkShaderFailure.with_context(f: MvkShaderFailure, context: str) -> MvkShaderFailure {
+    match f {
+        .Invalid { message } => .Invalid { message: "$context $message" }
+        .Unsupported { message } => .Unsupported { message: "$context $message" }
+        .Compiler { message } => .Compiler { message: "$context $message" }
+    }
+}
+
+/// Descriptor buffer class admitted by the discrete `mixed-msl` layout contract.
+@derive(Copy, Eq, Show)
+priv enum MvkBufferKind {
+    Uniform
+    Storage
+}
+
+priv fn mvk_buffer_kind_name(k: MvkBufferKind) -> str {
+    match k {
+        .Uniform => "Uniform"
+        .Storage => "Storage"
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct MvkBufferSlot {
+    pub set: u32
+    pub binding: u32
+    pub kind: MvkBufferKind
+}
+
+/// Complete stage-visible discrete buffer layout in `(set, binding)` order.
+priv struct MvkMixedLayout {
+    pub buffers: Vec<MvkBufferSlot> = []
+    pub push_bytes: u32 = 0u32
+}
+
+priv fn mvk_mixed_layout_empty() -> MvkMixedLayout {
+    MvkMixedLayout {}
+}
+
+priv struct MvkCompiledMsl {
+    pub words: Vec<u32>
+    pub metal_entry: str
+    pub workgroup: Option<[u32; 3]>
+    pub rewrites: u64
+    pub removed_nops: u64
+    pub removed_dead: u64
+}
+
+/// Compute the 32-character lowercase hex XXH128 digest of little-endian SPIR-V
+/// `words`, bit-exact with `crates/win32-rt/src/misc/vulkan_1/shaders.rs::digest`.
+pub fn mvk_digest_words(words: [u32]) -> str {
+    let bytes = spirv_decode.encode_words_le(words)
+    shader_types.hash128(bytes.view_of()).to_hex()
+}
+
+/// Pack UTF-8 MSL source text into a NUL-terminated, word-padded MoltenVK 1.4
+/// direct-source envelope (`MVK_MSL_SOURCE_MAGIC` followed by UTF-8 + NUL).
+pub fn mvk_pack_msl_source_envelope(source: str) -> Result<Vec<u32>, MvkShaderFailure> {
+    let raw: [u8] = source
+    if raw.is_empty() {
+        return .Err(mvk_fail_compiler("invalid MSL text"))
+    }
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            return .Err(mvk_fail_compiler("invalid MSL text"))
+        }
+    }
+    let total_bytes = ((raw.len() + 1u64) + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let word_count = total_bytes / 4u64
+    let out: Vec<u32> = Vec.with_capacity(1u64 + word_count)
+    out.push(MVK_MSL_SOURCE_MAGIC)
+    for wi in 0u64..word_count {
+        let base = wi * 4u64
+        let b0 = if base < raw.len() { raw[base].to_u32() } else { 0u32 }
+        let b1 = if base + 1u64 < raw.len() { raw[base + 1u64].to_u32() } else { 0u32 }
+        let b2 = if base + 2u64 < raw.len() { raw[base + 2u64].to_u32() } else { 0u32 }
+        let b3 = if base + 3u64 < raw.len() { raw[base + 3u64].to_u32() } else { 0u32 }
+        out.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    .Ok(move out)
+}
+
+@derive(Copy, Eq)
+priv struct SpvSpan {
+    pub at: u64
+    pub len: u64
+    pub op: u32
+}
+
+priv fn spv_scan_instructions(words: [u32]) -> Result<Vec<SpvSpan>, MvkShaderFailure> {
+    if words.is_empty() || words[0] != spirv_decode.SPIRV_MAGIC_LE {
+        return .Err(mvk_fail_unsupported("expected Vulkan SPIR-V"))
+    }
+    if words.len() < 5u64 {
+        return .Err(mvk_fail_invalid("SPIR-V header"))
+    }
+    let ver = words[1]
+    let maj = (ver >> 16) & 0xFFu32
+    let min = (ver >> 8) & 0xFFu32
+    let bound = words[3]
+    let schema = words[4]
+    if maj != 1u32 || min > 6u32 || (ver & 0xFF00_00FFu32) != 0u32
+        || bound == 0u32 || bound > spirv_decode.MAX_ID_BOUND || schema != 0u32
+    {
+        return .Err(mvk_fail_invalid("SPIR-V header"))
+    }
+    let out: Vec<SpvSpan> = Vec.with_capacity(words.len() / 3u64 + 4u64)
+    let off: u64 = 5u64
+    while off < words.len() {
+        let first = words[off]
+        let n = (first >> 16).to_u64()
+        if n == 0u64 || n > words.len() - off {
+            return .Err(mvk_fail_invalid("instruction length $n at word $off"))
+        }
+        out.push(SpvSpan { at: off, len: n, op: first & 0xFFFFu32 })
+        off += n
+    }
+    .Ok(move out)
+}
+
+priv fn spv_decode_strict_string(words: [u32]) -> Result<str, MvkShaderFailure> {
+    let buf = std.bytes.Bytes.with_capacity(words.len() * 4u64)
+    let terminated = for i in 0u64..words.len() {
+        let w = words[i]
+        let b0 = (w & 0xFFu32).to_u8()
+        let b1 = ((w >> 8) & 0xFFu32).to_u8()
+        let b2 = ((w >> 16) & 0xFFu32).to_u8()
+        let b3 = ((w >> 24) & 0xFFu32).to_u8()
+        if b0 == 0u8 {
+            if b1 != 0u8 || b2 != 0u8 || b3 != 0u8 {
+                return .Err(mvk_fail_invalid("nonzero entry name padding"))
+            }
+            break true
+        }
+        buf.push_byte(b0)
+        if b1 == 0u8 {
+            if b2 != 0u8 || b3 != 0u8 {
+                return .Err(mvk_fail_invalid("nonzero entry name padding"))
+            }
+            break true
+        }
+        buf.push_byte(b1)
+        if b2 == 0u8 {
+            if b3 != 0u8 {
+                return .Err(mvk_fail_invalid("nonzero entry name padding"))
+            }
+            break true
+        }
+        buf.push_byte(b2)
+        if b3 == 0u8 {
+            break true
+        }
+        buf.push_byte(b3)
+    } else {
+        false
+    }
+    if !terminated {
+        return .Err(mvk_fail_invalid("unterminated SPIR-V entry name"))
+    }
+    match (try std.bytes.Bytes.into_str(move buf)) {
+        .Ok(s) => .Ok(move s)
+        .Err(_) => .Err(mvk_fail_invalid("non-UTF-8 SPIR-V entry name"))
+    }
+}
+
+priv fn spv_is_supported_exec_model(model: u32) -> bool {
+    model <= 5u32
+        || model == 5267u32 || model == 5268u32
+        || (model >= 5313u32 && model <= 5318u32)
+        || model == 5364u32 || model == 5365u32
+}
+
+priv fn u32_pair_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+priv fn u32_ctz(x: u32) -> u32 {
+    let v = x
+    let n: u32 = 0u32
+    while v != 0u32 && (v & 1u32) == 0u32 {
+        v >>= 1
+        n += 1u32
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn spv_fold_u32(op: u32, x: u32, y: u32) -> Option<u32> {
+    if op == spirv_decode.Op.I_ADD { .Some(x + y) }
+    else if op == spirv_decode.Op.I_SUB { .Some(x - y) }
+    else if op == spirv_decode.Op.I_MUL { .Some(x * y) }
+    else if op == MVK_OP_UDIV { if y == 0u32 { .None } else { .Some(x / y) } }
+    else if op == MVK_OP_UMOD { if y == 0u32 { .None } else { .Some(x % y) } }
+    else if op == MVK_OP_BITWISE_AND { .Some(x & y) }
+    else if op == MVK_OP_BITWISE_OR { .Some(x | y) }
+    else if op == spirv_decode.Op.BITWISE_XOR { .Some(x ^ y) }
+    else { .None }
+}
+
+priv fn spv_reduce_pow2(op: u32, rhs: u32) -> Option<(u32, u32)> {
+    if rhs == 0u32 || (rhs & (rhs - 1u32)) != 0u32 {
+        return .None
+    }
+    if op == MVK_OP_UDIV { .Some((spirv_decode.Op.SHIFT_RIGHT_LOGICAL, u32_ctz(rhs))) }
+    else if op == MVK_OP_UMOD { .Some((MVK_OP_BITWISE_AND, rhs - 1u32)) }
+    else if op == spirv_decode.Op.I_MUL { .Some((MVK_OP_SHIFT_LEFT_LOGICAL, u32_ctz(rhs))) }
+    else { .None }
+}
+
+priv fn spv_is_binary_u32_op(op: u32) -> bool {
+    op == spirv_decode.Op.I_ADD || op == spirv_decode.Op.I_SUB || op == spirv_decode.Op.I_MUL
+        || op == MVK_OP_UDIV || op == MVK_OP_UMOD
+        || op == MVK_OP_BITWISE_AND || op == MVK_OP_BITWISE_OR || op == spirv_decode.Op.BITWISE_XOR
+}
+
+priv fn spv_tracks_u32_result(op: u32) -> bool {
+    spv_is_binary_u32_op(op)
+        || op == spirv_decode.Op.CONSTANT || op == spirv_decode.Op.LOAD
+        || op == spirv_decode.Op.COMPOSITE_EXTRACT || op == spirv_decode.Op.COPY_OBJECT
+        || op == spirv_decode.Op.FUNCTION_PARAMETER || op == spirv_decode.Op.PHI
+        || op == spirv_decode.Op.SELECT || op == spirv_decode.Op.BITCAST
+        || op == spirv_decode.Op.U_CONVERT || op == MVK_OP_SHIFT_LEFT_LOGICAL
+        || op == spirv_decode.Op.SHIFT_RIGHT_LOGICAL
+}
+
+priv fn spv_private_locals(words: [u32], insts: [SpvSpan]) -> Set<u32> {
+    let locals: Set<u32> = Set.new()
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if s.op == spirv_decode.Op.VARIABLE && s.len >= 4u64
+            && words[s.at + 3u64] == spirv_decode.StorageClass.FUNCTION
+        {
+            let _ = locals.insert(words[s.at + 2u64])
+        }
+    }
+    if locals.is_empty() {
+        return locals
+    }
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let allowed: u64 = if s.op == spirv_decode.Op.VARIABLE { 2u64 }
+            else if s.op == spirv_decode.Op.LOAD && s.len == 4u64 { 3u64 }
+            else if s.op == spirv_decode.Op.STORE && s.len == 3u64 { 1u64 }
+            else if s.op == spirv_decode.Op.NAME { 1u64 }
+            else { 0u64 }
+        for k in 1u64..s.len {
+            if k != allowed {
+                let _ = locals.remove(words[s.at + k])
+            }
+        }
+    }
+    locals
+}
+
+priv struct SpvConstInterner {
+    pub bound: u32
+    pub ids: Map<u64, u32>
+    pub decls: Vec<u32>
+}
+
+priv fn spv_const_get_or_add(
+    mut c: SpvConstInterner,
+    ty: u32,
+    val: u32,
+) -> Result<u32, MvkShaderFailure> {
+    let key = u32_pair_key(ty, val)
+    if c.ids.lookup(key) is .Some(old) {
+        return .Ok(old)
+    }
+    if c.bound >= spirv_decode.MAX_ID_BOUND {
+        return .Err(mvk_fail_unsupported("SPIR-V ID bound exhausted"))
+    }
+    let nid = c.bound
+    c.bound += 1u32
+    c.decls.push(spirv_decode.Op.word(4u16, spirv_decode.Op.CONSTANT))
+    c.decls.push(ty)
+    c.decls.push(nid)
+    c.decls.push(val)
+    c.ids.insert(key, nid)
+    .Ok(nid)
+}
+
+/// Validate SPIR-V framing/entry identity and run the exact Rust
+/// `dxil_metal::vulkan_shader::optimize_spirv` pass (intra-block private local
+/// load reuse, scalar `u32` constant folding, and power-of-two reduction).
+pub fn mvk_optimize_spirv(
+    words: [u32],
+    stage: shader_types.ShaderStage,
+    entry: str,
+) -> Result<(Vec<u32>, u64), MvkShaderFailure> {
+    let want_model: u32 = match stage {
+        .Vertex => spirv_decode.ExecutionModel.VERTEX
+        .Fragment => spirv_decode.ExecutionModel.FRAGMENT
+        .Compute => spirv_decode.ExecutionModel.GL_COMPUTE
+        _ => return .Err(mvk_fail_unsupported("${stage.as_str()} stage"))
+    }
+    let insts = match spv_scan_instructions(words) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let bound = words[3]
+    let seen_entries: Set<str> = Set.new()
+    let entry_ids: Vec<(u32, u32, str)> = []
+    let saw_mem_model = false
+    let saw_fn_end = false
+    let functions: Set<u32> = Set.new()
+    let found_requested = false
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if s.op == spirv_decode.Op.ENTRY_POINT {
+            if s.len < 4u64 { return .Err(mvk_fail_invalid("truncated SPIR-V entry")) }
+            let model = words[s.at + 1u64]
+            let eid = words[s.at + 2u64]
+            if eid == 0u32 || eid >= bound {
+                return .Err(mvk_fail_invalid("SPIR-V entry ID outside bound"))
+            }
+            let ename = match spv_decode_strict_string(words[s.at + 3u64..s.at + s.len]) {
+                .Ok(n) => n
+                .Err(e) => return .Err(move e)
+            }
+            let key = "$model:$ename"
+            if !seen_entries.insert(move key) {
+                return .Err(mvk_fail_invalid("duplicate SPIR-V entry \"$ename\""))
+            }
+            if model == want_model && ename == entry {
+                found_requested = true
+            }
+            entry_ids.push((model, eid, move ename))
+        } else if s.op == MVK_OP_GRAPH_ENTRY_POINT_ARM {
+            return .Err(mvk_fail_unsupported("execution model None"))
+        } else if s.op == spirv_decode.Op.MEMORY_MODEL {
+            saw_mem_model = true
+        } else if s.op == spirv_decode.Op.FUNCTION_END {
+            saw_fn_end = true
+        } else if s.op == spirv_decode.Op.FUNCTION && s.len == 5u64 {
+            let _ = functions.insert(words[s.at + 2u64])
+        }
+    }
+    if !found_requested {
+        return .Err(mvk_fail_invalid("missing entry \"$entry\""))
+    }
+    if entry_ids.is_empty() || !saw_mem_model || !saw_fn_end {
+        return .Err(mvk_fail_invalid("missing module or entry"))
+    }
+    for i in 0u64..entry_ids.len() {
+        let model = entry_ids[i].0
+        let eid = entry_ids[i].1
+        if !spv_is_supported_exec_model(model) {
+            return .Err(mvk_fail_unsupported("execution model $model"))
+        }
+        if !functions.contains(eid) {
+            return .Err(mvk_fail_invalid("missing function for entry \"${entry_ids[i].2}\""))
+        }
+    }
+
+    let locals = spv_private_locals(words, insts.view_of())
+    let decorated: Set<u32> = Set.new()
+    let uint_tys: Set<u32> = Set.new()
+    let copyable: Set<u32> = Set.new()
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if (s.op == spirv_decode.Op.DECORATE || s.op == spirv_decode.Op.DECORATE_ID
+            || s.op == spirv_decode.Op.DECORATE_STRING) && s.len >= 2u64
+        {
+            let _ = decorated.insert(words[s.at + 1u64])
+        } else if s.op == spirv_decode.Op.GROUP_DECORATE && s.len >= 3u64 {
+            for k in 2u64..s.len { let _ = decorated.insert(words[s.at + k]) }
+        } else if s.op == spirv_decode.Op.TYPE_INT && s.len == 4u64 && words[s.at + 2u64] == 32u32 {
+            let tid = words[s.at + 1u64]
+            if words[s.at + 3u64] == 0u32 { let _ = uint_tys.insert(tid) }
+            let _ = copyable.insert(tid)
+        } else if (s.op == spirv_decode.Op.TYPE_FLOAT && s.len == 3u64 && words[s.at + 2u64] == 32u32)
+            || (s.op == spirv_decode.Op.TYPE_BOOL && s.len == 2u64)
+        {
+            let _ = copyable.insert(words[s.at + 1u64])
+        } else if s.op == spirv_decode.Op.TYPE_VECTOR && s.len == 4u64
+            && copyable.contains(words[s.at + 2u64])
+        {
+            let _ = copyable.insert(words[s.at + 1u64])
+        }
+    }
+
+    let loads: Map<u32, (u32, u32)> = Map.new()
+    let types: Map<u32, u32> = Map.new()
+    let literals: Map<u32, u32> = Map.new()
+    let consts = SpvConstInterner { bound, ids: Map.new(), decls: [] }
+    let body: Vec<u32> = Vec.with_capacity(words.len() + 16u64)
+    for h in 0u64..5u64 { body.push(words[h]) }
+    let insert_at: u64 = 5u64
+    let rewrites: u64 = 0u64
+
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let op = s.op
+        if op == spirv_decode.Op.TYPE_INT && s.len == 4u64
+            && words[s.at + 2u64] == 32u32 && words[s.at + 3u64] == 0u32
+        {
+            insert_at = body.len() + s.len
+        } else if op == spirv_decode.Op.LABEL || op == spirv_decode.Op.FUNCTION_CALL
+            || op == spirv_decode.Op.CONTROL_BARRIER || op == spirv_decode.Op.MEMORY_BARRIER
+        {
+            loads.clear()
+        } else if op == spirv_decode.Op.STORE && s.len >= 3u64 {
+            let _ = loads.remove(words[s.at + 1u64])
+        } else if op == spirv_decode.Op.LOAD && s.len == 4u64 {
+            let ty = words[s.at + 1u64]
+            let id = words[s.at + 2u64]
+            let ptr = words[s.at + 3u64]
+            if locals.contains(ptr) && copyable.contains(ty) && !decorated.contains(id) {
+                if loads.lookup(ptr) is .Some(prev) && prev.0 == ty {
+                    body.push(spirv_decode.Op.word(4u16, spirv_decode.Op.COPY_OBJECT))
+                    body.push(ty)
+                    body.push(id)
+                    body.push(prev.1)
+                    if uint_tys.contains(ty) { types.insert(id, ty) }
+                    rewrites += 1u64
+                    continue
+                }
+                loads.insert(ptr, (ty, id))
+            }
+        }
+
+        if spv_tracks_u32_result(op) && s.len >= 3u64
+            && uint_tys.contains(words[s.at + 1u64]) && !decorated.contains(words[s.at + 2u64])
+        {
+            types.insert(words[s.at + 2u64], words[s.at + 1u64])
+        }
+        if op == spirv_decode.Op.CONSTANT && s.len == 4u64 {
+            let ty = words[s.at + 1u64]
+            let id = words[s.at + 2u64]
+            let val = words[s.at + 3u64]
+            if types.lookup(id) == .Some(ty) {
+                literals.insert(id, val)
+                consts.ids.insert(u32_pair_key(ty, val), id)
+            }
+        }
+        if s.len == 5u64 && spv_is_binary_u32_op(op) {
+            let ty = words[s.at + 1u64]
+            let id = words[s.at + 2u64]
+            let lhs = words[s.at + 3u64]
+            let rhs = words[s.at + 4u64]
+            if types.lookup(id) == .Some(ty) && types.lookup(lhs) == .Some(ty)
+                && types.lookup(rhs) == .Some(ty)
+            {
+                if literals.lookup(rhs) is .Some(y) {
+                    if literals.lookup(lhs) is .Some(x) {
+                        if spv_fold_u32(op, x, y) is .Some(val) {
+                            let cid = match spv_const_get_or_add(mut consts, ty, val) {
+                                .Ok(v) => v
+                                .Err(e) => return .Err(move e)
+                            }
+                            body.push(spirv_decode.Op.word(4u16, spirv_decode.Op.COPY_OBJECT))
+                            body.push(ty)
+                            body.push(id)
+                            body.push(cid)
+                            literals.insert(id, val)
+                            rewrites += 1u64
+                            continue
+                        }
+                    }
+                    if spv_reduce_pow2(op, y) is .Some(red) {
+                        let cid = match spv_const_get_or_add(mut consts, ty, red.1) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(move e)
+                        }
+                        body.push(spirv_decode.Op.word(5u16, red.0))
+                        body.push(ty)
+                        body.push(id)
+                        body.push(lhs)
+                        body.push(cid)
+                        rewrites += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        for k in 0u64..s.len { body.push(words[s.at + k]) }
+    }
+
+    if consts.decls.is_empty() {
+        body[3] = consts.bound
+        return .Ok((move body, rewrites))
+    }
+    let final_out: Vec<u32> = Vec.with_capacity(body.len() + consts.decls.len())
+    for i in 0u64..insert_at { final_out.push(body[i]) }
+    for i in 0u64..consts.decls.len() { final_out.push(consts.decls[i]) }
+    for i in insert_at..body.len() { final_out.push(body[i]) }
+    final_out[3] = consts.bound
+    .Ok((move final_out, rewrites))
+}
+
+priv fn spv_is_pure_dead_eliminable(op: u32) -> bool {
+    spv_is_binary_u32_op(op)
+        || op == spirv_decode.Op.COPY_OBJECT || op == spirv_decode.Op.COMPOSITE_CONSTRUCT
+        || op == spirv_decode.Op.COMPOSITE_EXTRACT || op == spirv_decode.Op.COMPOSITE_INSERT
+        || op == MVK_OP_VECTOR_SHUFFLE || op == MVK_OP_CONVERT_UTOF || op == MVK_OP_CONVERT_STOF
+        || op == MVK_OP_SHIFT_LEFT_LOGICAL || op == spirv_decode.Op.SHIFT_RIGHT_LOGICAL
+        || op == MVK_OP_NOT || op == spirv_decode.Op.I_EQUAL || op == spirv_decode.Op.I_NOT_EQUAL
+        || op == MVK_OP_ULESS_THAN || op == MVK_OP_UGREATER_THAN
+        || op == MVK_OP_ULESS_THAN_EQ || op == MVK_OP_UGREATER_THAN_EQ
+        || op == MVK_OP_LOGICAL_AND || op == MVK_OP_LOGICAL_OR || op == MVK_OP_LOGICAL_NOT
+        || op == spirv_decode.Op.SELECT || op == spirv_decode.Op.BITCAST
+        || op == spirv_decode.Op.U_CONVERT
+}
+
+/// Remove `OpNop` instructions and dead pure SSA instructions inside functions.
+pub fn mvk_cleanup_spirv(words: [u32]) -> (Vec<u32>, u64, u64) {
+    let .Ok(insts) = spv_scan_instructions(words) else {
+        let copy: Vec<u32> = Vec.with_capacity(words.len())
+        for i in 0u64..words.len() { copy.push(words[i]) }
+        return (move copy, 0u64, 0u64)
+    }
+    let alive: Vec<bool> = Vec.with_capacity(insts.len())
+    let in_fn_flags: Vec<bool> = Vec.with_capacity(insts.len())
+    let in_fn = false
+    let removed_nops: u64 = 0u64
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if s.op == spirv_decode.Op.FUNCTION { in_fn = true }
+        in_fn_flags.push(in_fn)
+        if s.op == spirv_decode.Op.NOP && s.len == 1u64 {
+            alive.push(false)
+            removed_nops += 1u64
+        } else {
+            alive.push(true)
+        }
+        if s.op == spirv_decode.Op.FUNCTION_END { in_fn = false }
+    }
+    let removed_dead: u64 = 0u64
+    let changed = true
+    while changed {
+        changed = false
+        let used: Set<u32> = Set.new()
+        for i in 0u64..insts.len() {
+            if !alive[i] { continue }
+            let s = insts[i]
+            let def_pos: u64 = if in_fn_flags[i] && spv_is_pure_dead_eliminable(s.op) && s.len >= 3u64 {
+                2u64
+            } else {
+                0u64
+            }
+            for k in 1u64..s.len {
+                if k != def_pos { let _ = used.insert(words[s.at + k]) }
+            }
+        }
+        for i in 0u64..insts.len() {
+            if !alive[i] || !in_fn_flags[i] { continue }
+            let s = insts[i]
+            if spv_is_pure_dead_eliminable(s.op) && s.len >= 3u64 && !used.contains(words[s.at + 2u64]) {
+                alive[i] = false
+                removed_dead += 1u64
+                changed = true
+            }
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(words.len())
+    for h in 0u64..5u64 { out.push(words[h]) }
+    for i in 0u64..insts.len() {
+        if alive[i] {
+            let s = insts[i]
+            for k in 0u64..s.len { out.push(words[s.at + k]) }
+        }
+    }
+    (move out, removed_nops, removed_dead)
+}
+
+priv fn msl_supported_decoration(dec: u32, rest: [u32], member: bool) -> bool {
+    if dec == spirv_decode.Decoration.BLOCK
+        || dec == spirv_decode.Decoration.BUFFER_BLOCK
+        || dec == spirv_decode.Decoration.NON_WRITABLE
+        || dec == spirv_decode.Decoration.NON_READABLE
+        || dec == spirv_decode.Decoration.DESCRIPTOR_SET
+        || dec == spirv_decode.Decoration.BINDING
+        || dec == spirv_decode.Decoration.OFFSET
+        || dec == spirv_decode.Decoration.ARRAY_STRIDE
+        || dec == spirv_decode.Decoration.LOCATION
+    {
+        return true
+    }
+    if dec == spirv_decode.Decoration.BUILT_IN && !member && rest.len() == 1u64 {
+        let bi = rest[0]
+        return bi == MVK_BUILTIN_GLOBAL_INVOCATION_ID
+            || bi == MVK_BUILTIN_LOCAL_INVOCATION_ID
+            || bi == MVK_BUILTIN_LOCAL_INVOCATION_INDEX
+            || bi == MVK_BUILTIN_WORKGROUP_ID
+            || bi == spirv_decode.BuiltIn.WORKGROUP_SIZE
+    }
+    false
+}
+
+priv fn msl_check_f32_literal(float_ty: Option<u32>, ty: u32, bits: u32) -> Result<(), MvkShaderFailure> {
+    if float_ty == .Some(ty) && bits != 0u32 {
+        let exp = (bits >> 23) & 0xFFu32
+        if exp == 0u32 || exp == 0xFFu32 {
+            return .Err(mvk_fail_unsupported("exceptional floating-point literal or specialization"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn msl_is_allowed_general_op(op: u32) -> bool {
+    match op {
+        0 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 11 | 15 | 19 | 20 | 23 | 28 | 30 | 32 | 33
+            | 41 | 42 | 44 | 46 | 54 | 55 | 56 | 57 | 59 | 65 | 66 | 79 | 80 | 81 | 82 | 83
+            | 111 | 112 | 128 | 130 | 132 | 134 | 137 | 166 | 167 | 168 | 169 | 170 | 171
+            | 172 | 174 | 176 | 178 | 194 | 196 | 197 | 198 | 199 | 200 | 245 | 247 | 248
+            | 249 | 250 | 253 | 254 | 317 | 330 => true
+        _ => false
+    }
+}
+
+priv struct MslSpecialized {
+    pub words: Vec<u32>
+    pub local_size: Option<[u32; 3]>
+    pub entry_count: u64
+    pub float_ty: Option<u32>
+    pub scalar32_tys: Set<u32>
+    pub vec4_f32_tys: Set<u32>
+    pub array_tys: Map<u32, (u32, u32)>
+    pub array_strides: Map<u32, u32>
+    pub struct_members: Map<u32, Vec<u32>>
+    pub member_offsets: Map<u64, u32>
+    pub block_structs: Set<u32>
+    pub buffer_block_structs: Set<u32>
+    pub ptr_tys: Map<u32, (u32, u32)>
+    pub global_vars: Vec<(u32, u32, u32)>
+    pub var_sets: Map<u32, u32>
+    pub var_bindings: Map<u32, u32>
+    pub var_locations: Map<u32, u32>
+    pub var_builtins: Map<u32, u32>
+    pub literals: Map<u32, u32>
+}
+
+priv fn msl_specialize_strict(
+    words: [u32],
+    spec: [(u32, u32)],
+) -> Result<MslSpecialized, MvkShaderFailure> {
+    let overrides: Map<u32, u32> = Map.new()
+    for i in 0u64..spec.len() {
+        let sid = spec[i].0
+        let bits = spec[i].1
+        if overrides.contains(sid) {
+            return .Err(mvk_fail_invalid("duplicate SpecId $sid"))
+        }
+        overrides.insert(sid, bits)
+    }
+    let insts = match spv_scan_instructions(words) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let out: Vec<u32> = Vec.with_capacity(words.len())
+    for h in 0u64..5u64 { out.push(words[h]) }
+    let spec_ids: Map<u32, u32> = Map.new()
+    let scalar32_tys: Set<u32> = Set.new()
+    let float_ty: Option<u32> = .None
+    let vec4_f32_tys: Set<u32> = Set.new()
+    let array_tys: Map<u32, (u32, u32)> = Map.new()
+    let array_strides: Map<u32, u32> = Map.new()
+    let struct_members: Map<u32, Vec<u32>> = Map.new()
+    let member_offsets: Map<u64, u32> = Map.new()
+    let block_structs: Set<u32> = Set.new()
+    let buffer_block_structs: Set<u32> = Set.new()
+    let ptr_tys: Map<u32, (u32, u32)> = Map.new()
+    let global_vars: Vec<(u32, u32, u32)> = []
+    let var_sets: Map<u32, u32> = Map.new()
+    let var_bindings: Map<u32, u32> = Map.new()
+    let var_locations: Map<u32, u32> = Map.new()
+    let var_builtins: Map<u32, u32> = Map.new()
+    let literals: Map<u32, u32> = Map.new()
+    let local_size: Option<[u32; 3]> = .None
+    let builtin_size: Option<u32> = .None
+    let composite_size: Option<[u32; 3]> = .None
+    let entry_count: u64 = 0u64
+    let in_fn = false
+
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let op = s.op
+        if op == spirv_decode.Op.FUNCTION { in_fn = true }
+        let allowed = false
+        if op == spirv_decode.Op.CAPABILITY && s.len == 2u64 && words[s.at + 1u64] == 1u32 {
+            allowed = true
+        } else if op == spirv_decode.Op.MEMORY_MODEL && s.len == 3u64
+            && words[s.at + 1u64] == 0u32 && words[s.at + 2u64] == 1u32
+        {
+            allowed = true
+        } else if op == spirv_decode.Op.EXECUTION_MODE && s.len == 6u64
+            && words[s.at + 2u64] == spirv_decode.ExecutionMode.LOCAL_SIZE
+        {
+            local_size = .Some([words[s.at + 3u64], words[s.at + 4u64], words[s.at + 5u64]])
+            allowed = true
+        } else if op == spirv_decode.Op.EXECUTION_MODE && s.len == 3u64
+            && words[s.at + 2u64] == MVK_EXEC_MODE_ORIGIN_UPPER_LEFT
+        {
+            allowed = true
+        } else if op == spirv_decode.Op.DECORATE && s.len == 4u64
+            && words[s.at + 2u64] == spirv_decode.Decoration.SPEC_ID
+        {
+            spec_ids.insert(words[s.at + 1u64], words[s.at + 3u64])
+            continue
+        } else if op == spirv_decode.Op.DECORATE && s.len >= 3u64 {
+            let tid = words[s.at + 1u64]
+            let dec = words[s.at + 2u64]
+            let rest = words[s.at + 3u64..s.at + s.len]
+            if dec == spirv_decode.Decoration.BUILT_IN && rest.len() == 1u64 {
+                if rest[0] == spirv_decode.BuiltIn.WORKGROUP_SIZE { builtin_size = .Some(tid) }
+                var_builtins.insert(tid, rest[0])
+            } else if dec == spirv_decode.Decoration.DESCRIPTOR_SET && rest.len() == 1u64 {
+                var_sets.insert(tid, rest[0])
+            } else if dec == spirv_decode.Decoration.BINDING && rest.len() == 1u64 {
+                var_bindings.insert(tid, rest[0])
+            } else if dec == spirv_decode.Decoration.LOCATION && rest.len() == 1u64 {
+                var_locations.insert(tid, rest[0])
+            } else if dec == spirv_decode.Decoration.ARRAY_STRIDE && rest.len() == 1u64 {
+                array_strides.insert(tid, rest[0])
+            } else if dec == spirv_decode.Decoration.BLOCK {
+                let _ = block_structs.insert(tid)
+            } else if dec == spirv_decode.Decoration.BUFFER_BLOCK {
+                let _ = buffer_block_structs.insert(tid)
+            }
+            allowed = msl_supported_decoration(dec, rest, false)
+        } else if op == spirv_decode.Op.MEMBER_DECORATE && s.len >= 4u64 {
+            let st_id = words[s.at + 1u64]
+            let mem = words[s.at + 2u64]
+            let dec = words[s.at + 3u64]
+            let rest = words[s.at + 4u64..s.at + s.len]
+            if dec == spirv_decode.Decoration.OFFSET && rest.len() == 1u64 {
+                member_offsets.insert(u32_pair_key(st_id, mem), rest[0])
+            }
+            allowed = msl_supported_decoration(dec, rest, true)
+        } else if (op == spirv_decode.Op.TYPE_INT && s.len == 4u64 && words[s.at + 2u64] == 32u32)
+            || (op == spirv_decode.Op.TYPE_FLOAT && s.len == 3u64 && words[s.at + 2u64] == 32u32)
+        {
+            let tid = words[s.at + 1u64]
+            if op == spirv_decode.Op.TYPE_FLOAT { float_ty = .Some(tid) }
+            let _ = scalar32_tys.insert(tid)
+            allowed = true
+        } else if op == spirv_decode.Op.SPEC_CONSTANT && s.len == 4u64
+            && scalar32_tys.contains(words[s.at + 1u64])
+        {
+            let ty = words[s.at + 1u64]
+            let id = words[s.at + 2u64]
+            let defv = words[s.at + 3u64]
+            let val = match spec_ids.remove(id) {
+                .Some(sid) => overrides.lookup(sid) ?? defv
+                .None => defv
+            }
+            if msl_check_f32_literal(float_ty, ty, val) is .Err(e) { return .Err(move e) }
+            out.push(spirv_decode.Op.word(4u16, spirv_decode.Op.CONSTANT))
+            out.push(ty)
+            out.push(id)
+            out.push(val)
+            literals.insert(id, val)
+            continue
+        } else if op == spirv_decode.Op.BITCAST {
+            allowed = float_ty.is_none()
+        } else if op == spirv_decode.Op.CONSTANT && s.len == 4u64 {
+            let ty = words[s.at + 1u64]
+            let id = words[s.at + 2u64]
+            let bits = words[s.at + 3u64]
+            if msl_check_f32_literal(float_ty, ty, bits) is .Err(e) { return .Err(move e) }
+            literals.insert(id, bits)
+            allowed = true
+        } else if op == spirv_decode.Op.CONSTANT_COMPOSITE && s.len == 6u64
+            && builtin_size == .Some(words[s.at + 2u64])
+        {
+            composite_size = .Some([
+                literals.lookup(words[s.at + 3u64]) ?? 0u32,
+                literals.lookup(words[s.at + 4u64]) ?? 0u32,
+                literals.lookup(words[s.at + 5u64]) ?? 0u32,
+            ])
+            allowed = true
+        } else if (op == spirv_decode.Op.LOAD && s.len == 4u64)
+            || (op == spirv_decode.Op.STORE && s.len == 3u64)
+        {
+            allowed = true
+        } else if msl_is_allowed_general_op(op) {
+            allowed = true
+        }
+
+        if !allowed {
+            return .Err(mvk_fail_unsupported("direct MSL opcode $op"))
+        }
+        if op == spirv_decode.Op.ENTRY_POINT {
+            entry_count += 1u64
+        } else if op == spirv_decode.Op.TYPE_VECTOR && s.len == 4u64
+            && float_ty == .Some(words[s.at + 2u64]) && words[s.at + 3u64] == 4u32
+        {
+            let _ = vec4_f32_tys.insert(words[s.at + 1u64])
+        } else if op == spirv_decode.Op.TYPE_ARRAY && s.len == 4u64 {
+            array_tys.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == spirv_decode.Op.TYPE_STRUCT && s.len >= 2u64 {
+            let mems: Vec<u32> = Vec.with_capacity(s.len - 2u64)
+            for k in 2u64..s.len { mems.push(words[s.at + k]) }
+            struct_members.insert(words[s.at + 1u64], move mems)
+        } else if op == spirv_decode.Op.TYPE_POINTER && s.len == 4u64 {
+            ptr_tys.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == spirv_decode.Op.VARIABLE && !in_fn && s.len >= 4u64 {
+            global_vars.push((words[s.at + 1u64], words[s.at + 2u64], words[s.at + 3u64]))
+        }
+        if op == spirv_decode.Op.FUNCTION_END { in_fn = false }
+        for k in 0u64..s.len { out.push(words[s.at + k]) }
+    }
+    if !spec_ids.is_empty() {
+        return .Err(mvk_fail_unsupported("non-scalar specialization"))
+    }
+    if builtin_size.is_some() && (composite_size.is_none() || composite_size != local_size) {
+        return .Err(mvk_fail_unsupported("nonliteral or conflicting WorkgroupSize"))
+    }
+    .Ok(MslSpecialized {
+        words: move out
+        local_size
+        entry_count
+        float_ty
+        scalar32_tys
+        vec4_f32_tys
+        array_tys
+        array_strides
+        struct_members
+        member_offsets
+        block_structs
+        buffer_block_structs
+        ptr_tys
+        global_vars
+        var_sets
+        var_bindings
+        var_locations
+        var_builtins
+        literals
+    })
+}
+
+priv fn msl_block_size(sp: MslSpecialized, ty: u32) -> Result<u32, MvkShaderFailure> {
+    let .Some(mems) = sp.struct_members.get_view(ty) else {
+        return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+    }
+    let end: u32 = 0u32
+    for mi in 0u64..mems.len() {
+        let mty = mems[mi]
+        let cnt: u32 = if sp.scalar32_tys.contains(mty) {
+            1u32
+        } else if sp.array_tys.lookup(mty) is .Some(ap) {
+            if !sp.scalar32_tys.contains(ap.0) || sp.array_strides.lookup(mty) != .Some(4u32) {
+                return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+            }
+            let .Some(n) = sp.literals.lookup(ap.1) else {
+                return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+            }
+            if n == 0u32 {
+                return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+            }
+            n
+        } else {
+            return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+        }
+        let .Some(off) = sp.member_offsets.lookup(u32_pair_key(ty, mi.to_u32())) else {
+            return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+        }
+        if off != end {
+            return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+        }
+        let .Ok(bytes) = (try port_bytes.checked_mul_u32(cnt, 4u32)) else {
+            return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+        }
+        let .Ok(next_end) = (try port_bytes.checked_add_u32(end, bytes)) else {
+            return .Err(mvk_fail_unsupported("buffer requires a different layout or sizes buffer"))
+        }
+        end = next_end
+    }
+    .Ok(end)
+}
+
+priv fn msl_plan_bindings(
+    sp: MslSpecialized,
+    layout: MvkMixedLayout,
+    fragment: bool,
+) -> Result<Vec<spirv_msl.BindingMapEntry>, MvkShaderFailure> {
+    let first: u64 = if layout.push_bytes != 0u32 { 1u64 } else { 0u64 }
+    if layout.buffers.len() + first > 31u64 {
+        return .Err(mvk_fail_unsupported("discrete buffer count or ordering"))
+    }
+    for i in 1u64..layout.buffers.len() {
+        let a = layout.buffers[i - 1u64]
+        let b = layout.buffers[i]
+        if a.set > b.set || (a.set == b.set && a.binding >= b.binding) {
+            return .Err(mvk_fail_unsupported("discrete buffer count or ordering"))
+        }
+    }
+    let out: Vec<spirv_msl.BindingMapEntry> = []
+    let seen: Set<u64> = Set.new()
+    let frag_inputs: u64 = 0u64
+    let frag_outputs: u64 = 0u64
+    let frag_loc0_vec4 = false
+    for i in 0u64..sp.global_vars.len() {
+        let gv = sp.global_vars[i]
+        let pty = gv.0
+        let vid = gv.1
+        let sc = gv.2
+        let .Some(pt) = sp.ptr_tys.lookup(pty) else {
+            return .Err(mvk_fail_invalid("missing pointer type for variable"))
+        }
+        let pointee = pt.1
+        if sc == spirv_decode.StorageClass.PRIVATE {
+            continue
+        } else if sc == spirv_decode.StorageClass.WORKGROUP {
+            return .Err(mvk_fail_unsupported("direct MoltenVK cannot bind Naga threadgroup memory"))
+        } else if sc == spirv_decode.StorageClass.INPUT {
+            if fragment {
+                frag_inputs += 1u64
+            } else if sp.var_builtins.lookup(vid).is_none() {
+                return .Err(mvk_fail_unsupported("compute input without supported BuiltIn"))
+            }
+            continue
+        } else if sc == spirv_decode.StorageClass.OUTPUT {
+            if !fragment {
+                return .Err(mvk_fail_unsupported("compute output variable"))
+            }
+            frag_outputs += 1u64
+            if sp.var_locations.lookup(vid) == .Some(0u32) && sp.vec4_f32_tys.contains(pointee) {
+                frag_loc0_vec4 = true
+            }
+            continue
+        } else if sc == spirv_decode.StorageClass.PUSH_CONSTANT {
+            let bsz = match msl_block_size(sp, pointee) {
+                .Ok(n) => n
+                .Err(e) => return .Err(move e)
+            }
+            if layout.push_bytes == 0u32 || bsz > layout.push_bytes {
+                return .Err(mvk_fail_unsupported("push constant range"))
+            }
+            continue
+        }
+        let kind: MvkBufferKind = if sc == spirv_decode.StorageClass.UNIFORM {
+            if sp.buffer_block_structs.contains(pointee) {
+                if fragment { return .Err(mvk_fail_unsupported("MSL address space Storage")) }
+                .Storage
+            } else {
+                .Uniform
+            }
+        } else if sc == spirv_decode.StorageClass.STORAGE_BUFFER && !fragment {
+            .Storage
+        } else {
+            return .Err(mvk_fail_unsupported("MSL address space $sc"))
+        }
+        if msl_block_size(sp, pointee) is .Err(e) { return .Err(move e) }
+        let .Some(set_idx) = sp.var_sets.lookup(vid) else {
+            return .Err(mvk_fail_invalid("missing descriptor binding"))
+        }
+        let .Some(bind_idx) = sp.var_bindings.lookup(vid) else {
+            return .Err(mvk_fail_invalid("missing descriptor binding"))
+        }
+        let found_slot: Option<u64> = for bi in 0u64..layout.buffers.len() {
+            let b = layout.buffers[bi]
+            if b.set == set_idx && b.binding == bind_idx && b.kind == kind {
+                break .Some(bi)
+            }
+        } else {
+            .None
+        }
+        let .Some(slot) = found_slot else {
+            return .Err(mvk_fail_unsupported(
+                "layout has no matching ${mvk_buffer_kind_name(kind)} set=$set_idx binding=$bind_idx",
+            ))
+        }
+        let key = u32_pair_key(set_idx, bind_idx)
+        if !seen.insert(key) {
+            return .Err(mvk_fail_unsupported("aliased descriptor binding"))
+        }
+        out.push(spirv_msl.BindingMapEntry {
+            set: set_idx
+            binding: bind_idx
+            msl_index: (first + slot).to_u32()
+        })
+    }
+    if fragment && (frag_inputs != 0u64 || frag_outputs != 1u64 || !frag_loc0_vec4) {
+        return .Err(mvk_fail_unsupported("fragment requires no inputs and one float4 color at location 0"))
+    }
+    .Ok(move out)
+}
+
+/// Compile one original SPIR-V stage (`Compute` or `Fragment`) into a direct
+/// MoltenVK 1.4 MSL source envelope (`0x1996_0412`), enforcing Rust's strict
+/// `mixed-msl` admission contract before invoking `spirv_msl.translate`.
+priv fn mvk_compile_mixed_msl(
+    words: [u32],
+    stage: shader_types.ShaderStage,
+    entry: str,
+    layout: MvkMixedLayout,
+    spec: [(u32, u32)],
+) -> Result<MvkCompiledMsl, MvkShaderFailure> {
+    let fragment = match stage {
+        .Fragment => true
+        .Compute => false
+        _ => return .Err(mvk_fail_unsupported("MoltenVK reflects vertex outputs from SPIR-V"))
+    }
+    let (opt_words, rewrites) = match mvk_optimize_spirv(words, stage, entry) {
+        .Ok(r) => r
+        .Err(e) => return .Err(move e)
+    }
+    let sp = match msl_specialize_strict(opt_words.view_of(), spec) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    if sp.entry_count != 1u64 {
+        return .Err(mvk_fail_unsupported("direct MSL needs a single entry per module"))
+    }
+    let wg: Option<[u32; 3]> = if fragment {
+        .None
+    } else {
+        match sp.local_size {
+            .Some(sz) if sz[0] != 0u32 && sz[1] != 0u32 && sz[2] != 0u32 => .Some(sz)
+            _ => return .Err(mvk_fail_unsupported("compute requires literal LocalSize"))
+        }
+    }
+    let bmap = match msl_plan_bindings(sp, layout, fragment) {
+        .Ok(m) => m
+        .Err(e) => return .Err(move e)
+    }
+    let (clean_words, removed_nops, removed_dead) = mvk_cleanup_spirv(sp.words.view_of())
+    let expected_slots: Map<u64, u32> = Map.new()
+    for i in 0u64..bmap.len() {
+        expected_slots.insert(u32_pair_key(bmap[i].set, bmap[i].binding), bmap[i].msl_index)
+    }
+    let opts = spirv_msl.TranslateOptions {
+        entry_point: .Some(entry.clone())
+        msl_version: MVK_MSL_VERSION_3_1
+        flip_vertex_y: false
+        clamp_vertex_depth: false
+        push_constant_buffer_index: 0u32
+        binding_map: move bmap
+    }
+    let translated = match (try spirv_msl.translate(clean_words.view_of(), opts)) {
+        .Ok(t) => t
+        .Err(e) => return .Err(mvk_fail_compiler("Vulkan to MSL: ${e.message()}"))
+    }
+    if translated.stage != stage || translated.entry_point.is_empty() {
+        return .Err(mvk_fail_compiler("invalid direct MSL source or unresolved entry"))
+    }
+    if translated.msl.contains("threadgroup ") {
+        return .Err(mvk_fail_unsupported("emitted MSL requires explicit threadgroup memory bindings"))
+    }
+    if translated.push_constant_size > layout.push_bytes {
+        return .Err(mvk_fail_compiler("emitted binding plan differs from MoltenVK layout"))
+    }
+    for i in 0u64..translated.bindings.len() {
+        let rb = translated.bindings[i]
+        if rb.is_runtime_array {
+            return .Err(mvk_fail_compiler("emitted binding plan differs from MoltenVK layout"))
+        }
+        if expected_slots.lookup(u32_pair_key(rb.set, rb.binding)) != .Some(rb.msl_index) {
+            return .Err(mvk_fail_compiler("emitted binding plan differs from MoltenVK layout"))
+        }
+    }
+    if translated.msl.contains("function_constant") {
+        return .Err(mvk_fail_compiler("invalid direct MSL source or unresolved entry"))
+    }
+    let env_words = match mvk_pack_msl_source_envelope(translated.msl) {
+        .Ok(w) => w
+        .Err(e) => return .Err(move e)
+    }
+    .Ok(MvkCompiledMsl {
+        words: move env_words
+        metal_entry: translated.entry_point
+        workgroup: wg
+        rewrites
+        removed_nops
+        removed_dead
+    })
+}

@@ -958,3 +958,325 @@ int32_t aspf_mvk_set_shader_metadata_v1(
     }
     return 0;
 }
+
+#define ASPF_MVK_STYPE_SHADER_MODULE_CI     16u
+#define ASPF_MVK_PATCH_SET_MODULE           1ull
+#define ASPF_MVK_PATCH_SET_NAME             2ull
+#define ASPF_MVK_PATCH_SET_INLINE_SPV       4ull
+#define ASPF_MVK_PATCH_CLEAR_SPEC_AND_PNEXT 8ull
+#define ASPF_MVK_PATCH_STRIDE               7u
+#define ASPF_MVK_MAX_PATCH_STAGES           64u
+#define ASPF_MVK_MAX_SHADER_BYTES           (64ull * 1024ull * 1024ull)
+
+typedef struct aspf_vk_shader_module_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t pad1;
+    size_t code_size;
+    const uint32_t *p_code;
+} aspf_vk_shader_module_ci_t;
+_Static_assert(sizeof(aspf_vk_shader_module_ci_t) == 40u, "VkShaderModuleCreateInfo size");
+_Static_assert(offsetof(aspf_vk_shader_module_ci_t, code_size) == 24u, "VkShaderModuleCreateInfo codeSize");
+_Static_assert(offsetof(aspf_vk_shader_module_ci_t, p_code) == 32u, "VkShaderModuleCreateInfo pCode");
+
+typedef struct aspf_vk_shader_stage_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t stage;
+    uint64_t module;
+    const char *p_name;
+    const void *p_spec;
+} aspf_vk_shader_stage_ci_t;
+_Static_assert(sizeof(aspf_vk_shader_stage_ci_t) == 48u, "VkPipelineShaderStageCreateInfo size");
+_Static_assert(offsetof(aspf_vk_shader_stage_ci_t, module) == 24u, "stage module offset");
+_Static_assert(offsetof(aspf_vk_shader_stage_ci_t, p_name) == 32u, "stage pName offset");
+_Static_assert(offsetof(aspf_vk_shader_stage_ci_t, p_spec) == 40u, "stage pSpecializationInfo offset");
+
+typedef struct aspf_vk_compute_pipeline_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t pad1;
+    aspf_vk_shader_stage_ci_t stage;
+    uint64_t layout;
+    uint64_t base_handle;
+    int32_t base_index;
+    uint32_t pad2;
+} aspf_vk_compute_pipeline_ci_t;
+_Static_assert(sizeof(aspf_vk_compute_pipeline_ci_t) == 96u, "VkComputePipelineCreateInfo size");
+_Static_assert(offsetof(aspf_vk_compute_pipeline_ci_t, stage) == 24u, "compute stage offset");
+
+typedef struct aspf_vk_graphics_pipeline_ci {
+    uint32_t s_type;
+    uint32_t pad0;
+    const void *p_next;
+    uint32_t flags;
+    uint32_t stage_count;
+    const aspf_vk_shader_stage_ci_t *p_stages;
+    uint8_t tail[112];
+} aspf_vk_graphics_pipeline_ci_t;
+_Static_assert(sizeof(aspf_vk_graphics_pipeline_ci_t) == 144u, "VkGraphicsPipelineCreateInfo size");
+_Static_assert(offsetof(aspf_vk_graphics_pipeline_ci_t, stage_count) == 20u, "graphics stageCount offset");
+_Static_assert(offsetof(aspf_vk_graphics_pipeline_ci_t, p_stages) == 24u, "graphics pStages offset");
+
+typedef struct aspf_mvk_inline_arena {
+    aspf_vk_shader_module_ci_t *infos;
+    uint32_t **buffers;
+    uint64_t count;
+    uint64_t cap;
+} aspf_mvk_inline_arena_t;
+
+static void inline_arena_free(aspf_mvk_inline_arena_t *a) {
+    if (a == NULL) {
+        return;
+    }
+    if (a->buffers != NULL) {
+        for (uint64_t i = 0u; i < a->count; i++) {
+            free(a->buffers[i]);
+        }
+        free(a->buffers);
+    }
+    free(a->infos);
+    a->infos = NULL;
+    a->buffers = NULL;
+    a->count = 0u;
+    a->cap = 0u;
+}
+
+static bool apply_stage_patch(
+    aspf_vk_shader_stage_ci_t *stage,
+    const uint64_t *row,
+    const uint8_t *blob_bytes,
+    uint64_t blob_len,
+    aspf_mvk_inline_arena_t *arena) {
+    uint64_t flags = row[2];
+    uint64_t new_module = row[3];
+    uint64_t name_off = row[4];
+    uint64_t words_off = row[5];
+    uint64_t words_bytes = row[6];
+    if ((flags & ASPF_MVK_PATCH_CLEAR_SPEC_AND_PNEXT) != 0ull) {
+        stage->p_next = NULL;
+        stage->p_spec = NULL;
+    }
+    if ((flags & ASPF_MVK_PATCH_SET_MODULE) != 0ull) {
+        stage->module = new_module;
+    }
+    if ((flags & ASPF_MVK_PATCH_SET_NAME) != 0ull) {
+        if (blob_bytes == NULL || name_off >= blob_len) {
+            return false;
+        }
+        if (memchr(blob_bytes + name_off, 0, (size_t)(blob_len - name_off)) == NULL) {
+            return false;
+        }
+        stage->p_name = (const char *)(blob_bytes + name_off);
+    }
+    if ((flags & ASPF_MVK_PATCH_SET_INLINE_SPV) != 0ull) {
+        if (arena == NULL || arena->count >= arena->cap || blob_bytes == NULL) {
+            return false;
+        }
+        if (words_bytes == 0ull || (words_bytes & 3ull) != 0ull || words_bytes > ASPF_MVK_MAX_SHADER_BYTES) {
+            return false;
+        }
+        if (words_off > blob_len || words_bytes > blob_len - words_off) {
+            return false;
+        }
+        uint32_t *copy = (uint32_t *)malloc((size_t)words_bytes);
+        if (copy == NULL) {
+            return false;
+        }
+        memcpy(copy, blob_bytes + words_off, (size_t)words_bytes);
+        uint64_t slot = arena->count++;
+        arena->buffers[slot] = copy;
+        memset(&arena->infos[slot], 0, sizeof(arena->infos[slot]));
+        arena->infos[slot].s_type = ASPF_MVK_STYPE_SHADER_MODULE_CI;
+        arena->infos[slot].code_size = (size_t)words_bytes;
+        arena->infos[slot].p_code = copy;
+        stage->p_next = &arena->infos[slot];
+    }
+    return true;
+}
+
+static bool init_inline_arena(aspf_mvk_inline_arena_t *arena, const uint64_t *patches_flat7, uint64_t patch_count) {
+    memset(arena, 0, sizeof(*arena));
+    uint64_t needed = 0u;
+    for (uint64_t i = 0u; i < patch_count; i++) {
+        if ((patches_flat7[i * ASPF_MVK_PATCH_STRIDE + 2u] & ASPF_MVK_PATCH_SET_INLINE_SPV) != 0ull) {
+            needed += 1u;
+        }
+    }
+    if (needed == 0u) {
+        return true;
+    }
+    arena->infos = (aspf_vk_shader_module_ci_t *)calloc((size_t)needed, sizeof(aspf_vk_shader_module_ci_t));
+    arena->buffers = (uint32_t **)calloc((size_t)needed, sizeof(uint32_t *));
+    if (arena->infos == NULL || arena->buffers == NULL) {
+        inline_arena_free(arena);
+        return false;
+    }
+    arena->cap = needed;
+    return true;
+}
+
+int32_t aspf_mvk_create_shader_module(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    const uint32_t *words,
+    uint64_t code_size_bytes,
+    uint64_t *out_module) {
+    if (out_module != NULL) {
+        *out_module = 0u;
+    }
+    if (create_fn_ptr == 0u || device == 0u || words == NULL || out_module == NULL
+        || code_size_bytes == 0u || code_size_bytes > ASPF_MVK_MAX_SHADER_BYTES) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_shader_module_ci_t ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.s_type = ASPF_MVK_STYPE_SHADER_MODULE_CI;
+    ci.code_size = (size_t)code_size_bytes;
+    ci.p_code = words;
+    typedef int32_t (*pfn_t)(uint64_t, const aspf_vk_shader_module_ci_t *, const void *, uint64_t *);
+    void *raw = (void *)(uintptr_t)create_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    uint64_t mod = 0u;
+    int32_t rc = f(device, &ci, NULL, &mod);
+    *out_module = mod;
+    return rc;
+}
+
+int32_t aspf_mvk_create_compute_pipelines(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    uint64_t pipeline_cache,
+    uint32_t count,
+    uint64_t guest_infos_va,
+    const uint64_t *patches_flat7,
+    uint64_t patch_count,
+    const uint8_t *blob_bytes,
+    uint64_t blob_len,
+    uint64_t *out_pipelines) {
+    if (out_pipelines != NULL && count > 0u) {
+        memset(out_pipelines, 0, (size_t)count * sizeof(uint64_t));
+    }
+    if (create_fn_ptr == 0u || device == 0u || count == 0u || guest_infos_va == 0u || out_pipelines == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (patch_count > 0u && patches_flat7 == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_compute_pipeline_ci_t *infos =
+        (aspf_vk_compute_pipeline_ci_t *)malloc((size_t)count * sizeof(aspf_vk_compute_pipeline_ci_t));
+    if (infos == NULL) {
+        return ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    memcpy(infos, (const void *)(uintptr_t)guest_infos_va, (size_t)count * sizeof(aspf_vk_compute_pipeline_ci_t));
+    aspf_mvk_inline_arena_t arena;
+    if (!init_inline_arena(&arena, patches_flat7, patch_count)) {
+        free(infos);
+        return ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (uint64_t i = 0u; i < patch_count; i++) {
+        const uint64_t *row = &patches_flat7[i * ASPF_MVK_PATCH_STRIDE];
+        if (row[0] >= (uint64_t)count || row[1] != 0ull
+            || !apply_stage_patch(&infos[row[0]].stage, row, blob_bytes, blob_len, &arena)) {
+            inline_arena_free(&arena);
+            free(infos);
+            return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    typedef int32_t (*pfn_t)(uint64_t, uint64_t, uint32_t, const aspf_vk_compute_pipeline_ci_t *, const void *, uint64_t *);
+    void *raw = (void *)(uintptr_t)create_fn_ptr;
+    pfn_t f = NULL;
+    memcpy(&f, &raw, sizeof(f));
+    int32_t rc = f(device, pipeline_cache, count, infos, NULL, out_pipelines);
+    inline_arena_free(&arena);
+    free(infos);
+    return rc;
+}
+
+int32_t aspf_mvk_create_graphics_pipelines(
+    uint64_t create_fn_ptr,
+    uint64_t device,
+    uint64_t pipeline_cache,
+    uint32_t count,
+    uint64_t guest_infos_va,
+    const uint64_t *patches_flat7,
+    uint64_t patch_count,
+    const uint8_t *blob_bytes,
+    uint64_t blob_len,
+    uint64_t *out_pipelines) {
+    if (out_pipelines != NULL && count > 0u) {
+        memset(out_pipelines, 0, (size_t)count * sizeof(uint64_t));
+    }
+    if (create_fn_ptr == 0u || device == 0u || count == 0u || guest_infos_va == 0u || out_pipelines == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (patch_count > 0u && patches_flat7 == NULL) {
+        return ASPF_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    aspf_vk_graphics_pipeline_ci_t *infos =
+        (aspf_vk_graphics_pipeline_ci_t *)malloc((size_t)count * sizeof(aspf_vk_graphics_pipeline_ci_t));
+    aspf_vk_shader_stage_ci_t **stage_copies =
+        (aspf_vk_shader_stage_ci_t **)calloc((size_t)count, sizeof(aspf_vk_shader_stage_ci_t *));
+    if (infos == NULL || stage_copies == NULL) {
+        free(infos);
+        free(stage_copies);
+        return ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    memcpy(infos, (const void *)(uintptr_t)guest_infos_va, (size_t)count * sizeof(aspf_vk_graphics_pipeline_ci_t));
+    aspf_mvk_inline_arena_t arena;
+    if (!init_inline_arena(&arena, patches_flat7, patch_count)) {
+        free(infos);
+        free(stage_copies);
+        return ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    int32_t rc = ASPF_VK_SUCCESS;
+    for (uint64_t i = 0u; i < patch_count; i++) {
+        const uint64_t *row = &patches_flat7[i * ASPF_MVK_PATCH_STRIDE];
+        uint64_t pi = row[0];
+        uint64_t si = row[1];
+        if (pi >= (uint64_t)count) {
+            rc = ASPF_VK_ERROR_INITIALIZATION_FAILED;
+            goto cleanup;
+        }
+        uint32_t sc = infos[pi].stage_count;
+        if (si >= (uint64_t)sc || sc > ASPF_MVK_MAX_PATCH_STAGES || infos[pi].p_stages == NULL) {
+            rc = ASPF_VK_ERROR_INITIALIZATION_FAILED;
+            goto cleanup;
+        }
+        if (stage_copies[pi] == NULL) {
+            stage_copies[pi] = (aspf_vk_shader_stage_ci_t *)malloc((size_t)sc * sizeof(aspf_vk_shader_stage_ci_t));
+            if (stage_copies[pi] == NULL) {
+                rc = ASPF_VK_ERROR_OUT_OF_HOST_MEMORY;
+                goto cleanup;
+            }
+            memcpy(stage_copies[pi], infos[pi].p_stages, (size_t)sc * sizeof(aspf_vk_shader_stage_ci_t));
+            infos[pi].p_stages = stage_copies[pi];
+        }
+        if (!apply_stage_patch(&stage_copies[pi][si], row, blob_bytes, blob_len, &arena)) {
+            rc = ASPF_VK_ERROR_INITIALIZATION_FAILED;
+            goto cleanup;
+        }
+    }
+    {
+        typedef int32_t (*pfn_t)(uint64_t, uint64_t, uint32_t, const aspf_vk_graphics_pipeline_ci_t *, const void *, uint64_t *);
+        void *raw = (void *)(uintptr_t)create_fn_ptr;
+        pfn_t f = NULL;
+        memcpy(&f, &raw, sizeof(f));
+        rc = f(device, pipeline_cache, count, infos, NULL, out_pipelines);
+    }
+cleanup:
+    for (uint32_t i = 0u; i < count; i++) {
+        free(stage_copies[i]);
+    }
+    free(stage_copies);
+    inline_arena_free(&arena);
+    free(infos);
+    return rc;
+}
