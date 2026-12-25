@@ -82,6 +82,22 @@ pub const DEFAULT_MAX_BLOCK_WORDS: u64 = 16_384u64
 /// Hard upper bound on a single JIT invocation's signed `i64` instruction budget.
 pub const MAX_JIT_BUDGET: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
+/// `JitOptions.jit_opt` (`PORT_JIT_OPT`) bitmask: shorter locked integer ops and
+/// compact/branchless `CMPXCHG` (matches Rust `OPT_ATOMIC`).
+pub const JIT_OPT_ATOMIC: u32 = 1u32
+
+/// `JitOptions.jit_opt` (`PORT_JIT_OPT`) bitmask: compact direct/indirect plain host
+/// calls (reserved for `DF_PLAIN`, matches Rust `OPT_PLAIN`).
+pub const JIT_OPT_PLAIN: u32 = 2u32
+
+/// `JitOptions.jit_opt` (`PORT_JIT_OPT`) bitmask: NEON permutations and indexed /
+/// paired vector memory operands (matches Rust `OPT_SHUFFLE`).
+pub const JIT_OPT_SHUFFLE: u32 = 4u32
+
+/// `JitOptions.jit_opt` (`PORT_JIT_OPT`) bitmask: compact indirect-branch cache
+/// addressing (reserved, matches Rust `OPT_IC`).
+pub const JIT_OPT_IC: u32 = 8u32
+
 /// Reason a compiled block terminated (both statically on `CompiledBlock.exit_reason`
 /// and dynamically in `cpu.jx.target` on exit).
 @repr(u8)
@@ -261,6 +277,16 @@ pub struct JitOptions {
     /// clamps 0-debit normal exits to 1 executed instruction. Defaults to `false` so
     /// strict unit/JIT step-count tests remain exact.
     pub budget_no_fwd_dec: bool = false
+    /// Optional ARM64 backend optimization bitmask matching `PORT_JIT_OPT`
+    /// (`JIT_OPT_ATOMIC = 1`, `JIT_OPT_PLAIN = 2`, `JIT_OPT_SHUFFLE = 4`,
+    /// `JIT_OPT_IC = 8`). Defaults to `0` so existing codegen stays unchanged.
+    pub jit_opt: u32 = 0u32
+}
+
+pub fn JitOptions.with_jit_opt(opts: JitOptions, mask: u32) -> JitOptions {
+    let out = opts
+    out.jit_opt = mask
+    out
 }
 
 pub fn JitOptions.with_budget_no_fwd_dec(opts: JitOptions, enabled: bool) -> JitOptions {
@@ -293,6 +319,18 @@ priv fn opts_has_afp(opts: JitOptions) -> bool {
 
 priv fn opts_has_ecv(opts: JitOptions) -> bool {
     (opts.cpu_feats & port_guest_mem.CPU_FEAT_ECV) != 0u32
+}
+
+priv fn opts_has_lrcpc2(opts: JitOptions) -> bool {
+    (opts.cpu_feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+}
+
+priv fn opts_opt_atomic(opts: JitOptions) -> bool {
+    (opts.jit_opt & JIT_OPT_ATOMIC) != 0u32
+}
+
+priv fn opts_opt_shuffle(opts: JitOptions) -> bool {
+    (opts.jit_opt & JIT_OPT_SHUFFLE) != 0u32
 }
 
 priv fn opts_has_crc32(opts: JitOptions) -> bool {
@@ -954,6 +992,7 @@ priv fn compile_block_outcome_impl_ro(
         let next_rip = entry_rip
         let branch_target: u64 = 0u64
         let retry_prefix = false
+        let rsp_alias_mask: u16 = 0u16
 
         let i: u64 = 0u64
         while i < slice_len && count < opts.max_insns {
@@ -997,16 +1036,25 @@ priv fn compile_block_outcome_impl_ro(
             }
 
             // Pair consecutive `push`/`pop` (with optional dead-flags `sub`/`add rsp`)
-            // and adjacent 64-bit `[rsp+disp]` `mov` ops into `ldp`/`stp`.
+            // and adjacent 64-bit `mov` ops (stack/`rsp`-alias or any GPR when `!tso`)
+            // into `ldp`/`stp`.
             if count == 0u32 || ins.ip == expected_rip {
-                if try_lower_paired_stack_ops(
+                if try_lower_paired_stack_ops_with_alias(
                     mut em,
                     cur_slice,
                     live.view_of(),
                     i,
+                    slice_len,
                     opts.max_insns - count,
                     std.u32.MAX - guest_bytes,
+                    rsp_alias_mask,
+                    !opts.tso,
                 ) is .Some((p_cnt, p_bytes, p_nxt)) {
+                    let pk: u64 = 0u64
+                    while pk < p_cnt.to_u64() {
+                        rsp_alias_mask = update_rsp_alias_mask(rsp_alias_mask, cur_slice[i + pk])
+                        pk += 1u64
+                    }
                     count += p_cnt
                     guest_bytes += p_bytes
                     expected_rip = p_nxt
@@ -1020,6 +1068,7 @@ priv fn compile_block_outcome_impl_ro(
             let step = lower_one_insn(mut em, ins, count, expected_rip)
             match step {
                 .Continue => {
+                    rsp_alias_mask = update_rsp_alias_mask(rsp_alias_mask, ins)
                     count += 1u32
                     guest_bytes += ilen
                     let nxt = ins.next_ip()

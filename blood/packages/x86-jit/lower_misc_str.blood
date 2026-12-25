@@ -192,10 +192,13 @@ priv fn lower_rdtsc(
     em.a.addsub_ri(.W32, .Sub, .No, R_TMP, R_TMP, x86_cpu.TSC_MODE_FROZEN.to_u32(), .Lsl0)
     emit_bail_br(mut em, em.a.cbz(false, R_TMP), ins.ip, done_count)
 
-    em.a.mrs_cntfrq(R_T0)
-    em.a.mov_imm(true, R_T1, APPLE_TSC_CNTFRQ_HZ)
-    em.a.logic_rr(true, 2u32, R_T0, R_T0, R_T1, 0u32, 0u32)
-    emit_bail_br(mut em, em.a.cbnz(true, R_T0), ins.ip, done_count)
+    if !em.cntfrq_24mhz_checked {
+        em.a.mrs_cntfrq(R_T0)
+        em.a.mov_imm(true, R_T1, APPLE_TSC_CNTFRQ_HZ)
+        em.a.logic_rr(true, 2u32, R_T0, R_T0, R_T1, 0u32, 0u32)
+        emit_bail_br(mut em, em.a.cbnz(true, R_T0), ins.ip, done_count)
+        em.cntfrq_24mhz_checked = true
+    }
 
     if ordered {
         if opts_has_ecv(em.opts) {
@@ -209,9 +212,11 @@ priv fn lower_rdtsc(
         em.a.mrs_cntvct(R_T0)
     }
     // Exact Q64 24 MHz -> 1 GHz: `41 * x + umulh(x, 0xAAAA_AAAA_AAAA_AAAB)`.
+    // `0xAAAA_AAAA_AAAA_AAAA` is a 1-word logical bitmask immediate (`+ 1` = 2 words vs 4).
     em.a.movz(true, R_T1, 41u32, 0u32)
     em.a.mul(true, R_T2, R_T0, R_T1)
-    em.a.mov_imm(true, R_T3, APPLE_TSC_TWO_THIRDS_Q64)
+    em.a.mov_imm(true, R_T3, APPLE_TSC_TWO_THIRDS_Q64 - 1u64)
+    em.a.addsub_ri(.W64, .Add, .No, R_T3, R_T3, 1u32, .Lsl0)
     em.a.umulh(R_T0, R_T0, R_T3)
     em.a.addsub_rr(.W64, .Add, .No, R_T0, R_T2, R_T0, 0u32)
     em.a.lsr_i(true, R_T1, R_T0, 32u32)

@@ -1,0 +1,163 @@
+/// `PORT_JIT_OPT` bit 4 (`JIT_OPT_SHUFFLE`) NEON permutation and vector memory
+/// addressing helpers mirroring `crates/x86-runtime/src/emu/jit/xmm.rs`.
+///
+/// Only invoked when `(em.opts.jit_opt & JIT_OPT_SHUFFLE) != 0`; default
+/// (`jit_opt == 0`) output remains unchanged. All emitted NEON instructions
+/// preserve ARM64 `PSTATE.NZCV` and handle `vd == va` / `vd == vb` aliasing
+/// safely (reading full source lanes before writing `vd`).
+namespace x86_jit
+
+/// Return `true` when `mem` is an unscaled 64-bit `[base + index]` operand
+/// eligible for `ldr/str qt, [xn, xm]` (no segment override, `scale == 1`, `disp == 0`).
+priv fn can_fold_vec_reg_index(mem: x86_ir.MemOp, addr_size_bits: u8) -> bool {
+    if addr_size_bits != 64u8 || mem.seg == .FS || mem.seg == .GS || mem.disp != 0i64 || mem.scale != 1u8 {
+        return false
+    }
+    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+        return false
+    }
+    !mem.index.is_none() && mem.index.is_gpr() && mem.index.bit_width() == 64u16
+}
+
+/// Return signed 16-byte-scaled offset for `ldp/stp q` (`[-1024, 1008]`), requiring
+/// 32-byte alignment of the offset when `require_align32` is `true` so a single
+/// guard on `base` preserves exact `#GP` semantics.
+priv fn can_fold_vec_pair256(
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    require_align32: bool,
+) -> Option<i32> {
+    if addr_size_bits != 64u8 || mem.seg == .FS || mem.seg == .GS || !mem.index.is_none() {
+        return .None
+    }
+    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+        return .None
+    }
+    let align_mask: i64 = if require_align32 { 31i64 } else { 15i64 }
+    if (mem.disp & align_mask) != 0i64 || mem.disp < -1024i64 || mem.disp > 1008i64 {
+        return .None
+    }
+    .Some(mem.disp.to_i32())
+}
+
+/// Compact 128-bit `pshufd` / `vpshufd` (and self-operand `shufps` / `vshufps`).
+/// Uses 1–2 NEON permutation ops for common masks and skips the scratch `v_mov`
+/// when `vd != vs`. Clobbers at most `V_T5` when `vd == vs` on general masks.
+priv fn emit_pshufd_128_opt(mut em: Emitter, vd: u32, vs: u32, imm: u32) {
+    let m = imm & 0xFFu32
+    match m {
+        0xE4u32 => em.a.v_mov(vd, vs)
+        0x00u32 => em.a.v_dup_lane_s(vd, vs, 0u32)
+        0x55u32 => em.a.v_dup_lane_s(vd, vs, 1u32)
+        0xAAu32 => em.a.v_dup_lane_s(vd, vs, 2u32)
+        0xFFu32 => em.a.v_dup_lane_s(vd, vs, 3u32)
+        0x39u32 => em.a.v_ext(vd, vs, vs, 4u32)
+        0x4Eu32 => em.a.v_ext(vd, vs, vs, 8u32)
+        0x93u32 => em.a.v_ext(vd, vs, vs, 12u32)
+        0xB1u32 => em.a.v_rev64_4s(vd, vs)
+        0x1Bu32 => {
+            em.a.v_rev64_4s(vd, vs)
+            em.a.v_ext(vd, vd, vd, 8u32)
+        }
+        0x88u32 => em.a.v_uzp1(2u32, vd, vs, vs)
+        0xDDu32 => em.a.v_uzp2(2u32, vd, vs, vs)
+        0x50u32 => em.a.v_zip1(2u32, vd, vs, vs)
+        0xFAu32 => em.a.v_zip2(2u32, vd, vs, vs)
+        0x44u32 => em.a.v_zip1(3u32, vd, vs, vs)
+        0xEEu32 => em.a.v_zip2(3u32, vd, vs, vs)
+        0xA0u32 => em.a.v_trn1(2u32, vd, vs, vs)
+        0xF5u32 => em.a.v_trn2(2u32, vd, vs, vs)
+        _ => {
+            let tmp = if vd == vs { V_T5 } else { vd }
+            em.a.v_ins_lane(2u32, tmp, 0u32, vs, m & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 1u32, vs, (m >> 2) & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 2u32, vs, (m >> 4) & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 3u32, vs, (m >> 6) & 3u32)
+            em.a.v_mov(vd, tmp)
+        }
+    }
+}
+
+/// Compact 128-bit `shufps` / `vshufps` (`[a[m0], a[m1], b[m2], b[m3]]`).
+/// Delegates to `emit_pshufd_128_opt` when `va == vb`.
+priv fn emit_shufps_128_opt(mut em: Emitter, vd: u32, va: u32, vb: u32, imm: u32) {
+    let m = imm & 0xFFu32
+    if va == vb {
+        emit_pshufd_128_opt(mut em, vd, va, m)
+        return
+    }
+    match m {
+        0x44u32 => em.a.v_zip1(3u32, vd, va, vb)
+        0xEEu32 => em.a.v_zip2(3u32, vd, va, vb)
+        0x4Eu32 => em.a.v_ext(vd, va, vb, 8u32)
+        0x88u32 => em.a.v_uzp1(2u32, vd, va, vb)
+        0xDDu32 => em.a.v_uzp2(2u32, vd, va, vb)
+        0xE4u32 => {
+            if vd == vb {
+                em.a.v_ins_lane(3u32, vd, 0u32, va, 0u32)
+            } else {
+                em.a.v_mov(vd, va)
+                em.a.v_ins_lane(3u32, vd, 1u32, vb, 1u32)
+            }
+        }
+        0x00u32 | 0x55u32 | 0xAAu32 | 0xFFu32 => {
+            if (m & 2u32) == 0u32 {
+                em.a.v_zip1(2u32, vd, va, vb)
+            } else {
+                em.a.v_zip2(2u32, vd, va, vb)
+            }
+            if (m & 1u32) == 0u32 {
+                em.a.v_zip1(2u32, vd, vd, vd)
+            } else {
+                em.a.v_zip2(2u32, vd, vd, vd)
+            }
+        }
+        _ => {
+            let tmp = if vd == va || vd == vb { V_T5 } else { vd }
+            em.a.v_ins_lane(2u32, tmp, 0u32, va, m & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 1u32, va, (m >> 2) & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 2u32, vb, (m >> 4) & 3u32)
+            em.a.v_ins_lane(2u32, tmp, 3u32, vb, (m >> 6) & 3u32)
+            em.a.v_mov(vd, tmp)
+        }
+    }
+}
+
+/// Compact 128-bit `shufpd` / `vshufpd` (`sel = imm & 3`: `[a[sel0], b[sel1]]`).
+priv fn emit_shufpd_128_opt(mut em: Emitter, vd: u32, va: u32, vb: u32, sel: u32) {
+    match sel & 3u32 {
+        0u32 => em.a.v_zip1(3u32, vd, va, vb)
+        1u32 => em.a.v_ext(vd, va, vb, 8u32)
+        2u32 => {
+            if vd == va && va == vb {
+                return
+            }
+            if vd == vb {
+                em.a.v_ins_lane(3u32, vd, 0u32, va, 0u32)
+            } else {
+                em.a.v_mov(vd, va)
+                em.a.v_ins_lane(3u32, vd, 1u32, vb, 1u32)
+            }
+        }
+        _ => em.a.v_zip2(3u32, vd, va, vb)
+    }
+}
+
+/// Compact 128-bit `pshuflw`/`pshufhw`/`vpshuflw`/`vpshufhw`.
+priv fn emit_pshuf_w_128_opt(mut em: Emitter, vd: u32, vs: u32, imm: u32, is_high: bool) {
+    let m = imm & 0xFFu32
+    if m == 0xE4u32 {
+        em.a.v_mov(vd, vs)
+        return
+    }
+    let base: u32 = if is_high { 4u32 } else { 0u32 }
+    let tmp = if vd == vs { V_T5 } else { vd }
+    em.a.v_mov(tmp, vs)
+    for i in 0u32..4u32 {
+        let src_lane = base + ((m >> (i * 2u32)) & 3u32)
+        if src_lane != base + i {
+            em.a.v_ins_lane(1u32, tmp, base + i, vs, src_lane)
+        }
+    }
+    em.a.v_mov(vd, tmp)
+}

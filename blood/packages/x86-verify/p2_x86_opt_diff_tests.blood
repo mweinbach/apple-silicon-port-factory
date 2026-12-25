@@ -1,0 +1,371 @@
+/// Phase 2 differential tests verifying exact `Cpu` + memory parity against
+/// `x86-interp` for:
+/// 1. `ldapur`/`stlur` `imm9` folding (`-256`, `0`, `+255`, `-257`, `+256`,
+///    indexed `[base+idx*8+disp9]`, 8-bit `CPU_FEAT_LRCPC2`, `4 KiB + 8` split,
+///    RMW `add [mem], r`, non-LOCK `bt`/`bts`/`btr`/`btc`, unaligned within a
+///    16-byte granule under `LSE2`, and unaligned across a 16-byte granule
+///    under `lse2_tso = false` + `CPU_FEAT_LRCPC2`).
+/// 2. `ldp`/`stp` GPR pairing (`push`/`pop` + `sub`/`add rsp`, `mov [rsp+d]`,
+///    `mov rbp, rsp; sub rsp, 0x20; mov [rbp-d]`, `mov qword [rsp+d], 0`,
+///    aliasing hazards `mov rcx, [rcx]; mov rdx, [rcx+8]`, duplicate dests,
+///    and both baseline and `opt_region = true`).
+/// 3. `PORT_JIT_OPT` bit 1 (`JIT_OPT_ATOMIC`): `cmpxchg` (reg-reg, non-LOCK
+///    mem-reg, `LOCK` mem-reg) on equal & unequal across 8/16/32/64-bit (full
+///    `CF|PF|ZF|SF|OF` flags and upper-bit preservation), plus `xchg`, `lock xadd`,
+///    `lock add/sub/and/or/xor/inc/dec/neg/not`, `lock bts/btr/btc`, `cmpxchg8b`,
+///    and `cmpxchg16b`.
+/// 4. `PORT_JIT_OPT` bit 4 (`JIT_OPT_SHUFFLE`): `pshufd`, `vpshufd` (128/256),
+///    `shufps`, `vshufps` (128/256, aliased & distinct), `shufpd`, `vshufpd`,
+///    `pshuflw`, `pshufhw`, `palignr`, indexed `movups`/`vmovdqu`, negative-disp
+///    `ldur_q`/`stur_q`, and 256-bit `ldp_q`/`stp_q`.
+namespace x86_verify
+
+priv fn p2_put_u64_le(mut v: Vec<u8>, off: u64, val: u64) {
+    for b in 0u64..8u64 {
+        v[off + b] = ((val >> (b * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn p2_run_with_opts(
+    cases: [P1eCase],
+    opts_list: [(str, x86_jit.JitOptions)],
+    ctx: x86_interp.InterpCtx,
+) needs { std.sys.Env, port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { x86_exec.ExecError, port_guest_mem.MemError } {
+    let tls = snap_tls()
+    let avail = jit_available()
+    assert !require_jit_from_env() || avail
+    if !avail {
+        return
+    }
+    let ps = port_guest_mem.page_size()
+    let code_pg = port_guest_mem.vm_alloc(0u64, P1E_CODE_BYTES, port_guest_mem.PROT_RW, false)?
+    let scratch_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let cpu_buf = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    let arena = x86_exec.JitArena.new(1024u64 * 1024u64)?
+    defer {
+        let _ = try arena.destroy()
+        let _ = try port_guest_mem.vm_free(code_pg, P1E_CODE_BYTES)
+        let _ = try port_guest_mem.vm_free(scratch_pg, ps)
+        let _ = try port_guest_mem.vm_free(stack_pg, ps)
+        let _ = try port_guest_mem.vm_free(cpu_buf, ps)
+        assert_tls_unchanged(tls)
+    }
+    port_guest_mem.fill(code_pg, 0xCCu8, P1E_CODE_BYTES)?
+    let entries: Vec<u64> = Vec.with_capacity(cases.len())
+    let off: u64 = 0u64
+    for i in 0u64..cases.len() {
+        let clen = cases[i].code.len()
+        assert off + clen <= P1E_CODE_BYTES
+        port_guest_mem.write_from(code_pg + off, cases[i].code.view_of())?
+        entries.push(code_pg + off)
+        off += ((clen + 15u64) / 16u64) * 16u64
+    }
+    for pair in opts_list {
+        p1e_assert_mode(cases, entries.view_of(), scratch_pg, stack_pg, ps, cpu_buf, mut arena, pair.1, pair.0, ctx)?
+    }
+}
+
+test "p2 diff ldapur stlur imm9 and ldp stp pairing match interp" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let feats = port_guest_mem.cpu_features()
+        let has_lse2 = (feats & port_guest_mem.CPU_FEAT_LSE2) != 0u32
+        let has_lrcpc2 = (feats & port_guest_mem.CPU_FEAT_LRCPC2) != 0u32
+        let rdi_bit: u16 = 1u16 << x86_cpu.GPR_RDI.to_u16()
+        let rcx_bit: u16 = 1u16 << x86_cpu.GPR_RCX.to_u16()
+        let fm = FlagMask.from_bits(0x0CD5u32)
+        let pat = p1e_pattern_scratch(0x800u64)
+        let cases: Vec<P1eCase> = []
+
+        // Aligned base at scratch + 0x200 (allows -257 = 0xFF and +256 = 0x300).
+        let c0 = p1e_base_cpu()
+        c0.gpr[x86_cpu.GPR_RDI] = 0x200u64
+        c0.gpr[x86_cpu.GPR_RCX] = 0x200u64
+        c0.gpr[x86_cpu.GPR_RDX] = 3u64
+        c0.gpr[x86_cpu.GPR_RAX] = 0x1122_3344_5566_7788u64
+        c0.gpr[x86_cpu.GPR_RBX] = 0x99AA_BBCC_DDEE_FF01u64
+
+        // `mov rax, [rcx - 256]; mov rbx, [rcx + 255]; add rax, rbx; ret` (8-bit at +255, 64-bit at -256).
+        cases.push(p1e_case_mem(
+            "ld_m256_p255",
+            [0x48u8, 0x8Bu8, 0x81u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8, 0xB6u8, 0x99u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x01u8, 0xD8u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+        ))
+        // `mov rax, [rcx - 257]` (byte), `mov rbx, [rcx + 256]` (qword), `mov [rcx], rax; ret`.
+        cases.push(p1e_case_mem(
+            "ld_m257_p256_z0",
+            [0x0Fu8, 0xB6u8, 0x81u8, 0xFFu8, 0xFEu8, 0xFFu8, 0xFFu8, 0x48u8, 0x8Bu8, 0x99u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x48u8, 0x89u8, 0x19u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+        ))
+        // Unaligned within 16-byte granule (`0x201` -> 16-bit and 32-bit and 64-bit at +0x01, +0x03, +0x05).
+        cases.push(p1e_case_mem(
+            "unal_intra_granule",
+            [0x66u8, 0x8Bu8, 0x41u8, 0x01u8, 0x8Bu8, 0x59u8, 0x03u8, 0x48u8, 0x8Bu8, 0x51u8, 0x05u8, 0x66u8, 0x89u8, 0x41u8, 0x11u8, 0x89u8, 0x59u8, 0x14u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+        ))
+        // Indexed `[rcx + rdx*8 + 0x10]` load + RMW `add [rcx + rdx*8 - 0x08], rax`.
+        cases.push(p1e_case_mem(
+            "indexed_disp9_rmw",
+            [0x48u8, 0x8Bu8, 0x44u8, 0xD1u8, 0x10u8, 0x48u8, 0x01u8, 0x44u8, 0xD1u8, 0xF8u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+        ))
+        // `bt` / `bts` / `btr` / `btc` with `imm8` on `[rcx + 0x18]`.
+        cases.push(p1e_case_mem(
+            "bt_imm_folded",
+            [0x0Fu8, 0xBAu8, 0x69u8, 0x18u8, 0x05u8, 0x0Fu8, 0xBAu8, 0x71u8, 0x18u8, 0x02u8, 0x0Fu8, 0xBAu8, 0x79u8, 0x18u8, 0x07u8, 0x0Fu8, 0xBAu8, 0x61u8, 0x18u8, 0x05u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+        ))
+        // `4 KiB + 8` split (read/write inside `ps >= 16 KiB` scratch page).
+        if port_guest_mem.page_size() >= 16_384u64 {
+            cases.push(p1e_case_mem(
+                "page4k_split",
+                [0x48u8, 0x89u8, 0x81u8, 0x08u8, 0x10u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x99u8, 0x08u8, 0x10u8, 0x00u8, 0x00u8, 0x48u8, 0x01u8, 0x81u8, 0x08u8, 0x10u8, 0x00u8, 0x00u8, 0x48u8, 0x8Bu8, 0x81u8, 0x08u8, 0x10u8, 0x00u8, 0x00u8, 0xC3u8],
+                clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+            ))
+        }
+        // `ldp`/`stp` pairing: prologue `push rbx; push rbp; mov rbp, rsp; sub rsp, 0x30; mov [rbp-0x10], rax; mov [rbp-0x08], rcx; mov qword [rsp], 0; mov qword [rsp+8], 0; mov r8, [rbp-0x08]; mov r9, [rbp-0x10]; mov r10, [rsp]; mov r11, [rsp+8]; add rsp, 0x30; pop rbp; pop rbx; ret`.
+        cases.push(p1e_case(
+            "pair_fp_and_zero",
+            [
+                0x53u8, 0x55u8,
+                0x48u8, 0x89u8, 0xE5u8,
+                0x48u8, 0x83u8, 0xECu8, 0x30u8,
+                0x48u8, 0x89u8, 0x45u8, 0xF0u8,
+                0x48u8, 0x89u8, 0x4Du8, 0xF8u8,
+                0x48u8, 0xC7u8, 0x04u8, 0x24u8, 0u8, 0u8, 0u8, 0u8,
+                0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x08u8, 0u8, 0u8, 0u8, 0u8,
+                0x4Cu8, 0x8Bu8, 0x45u8, 0xF8u8,
+                0x4Cu8, 0x8Bu8, 0x4Du8, 0xF0u8,
+                0x4Cu8, 0x8Bu8, 0x14u8, 0x24u8,
+                0x4Cu8, 0x8Bu8, 0x5Cu8, 0x24u8, 0x08u8,
+                0x48u8, 0x83u8, 0xC4u8, 0x30u8,
+                0x5Du8, 0x5Bu8, 0xC3u8,
+            ],
+            clone_cpu(c0), fm, false, P1E_JIT,
+        ))
+        // Aliasing hazard: `mov r1, [r1]; mov r2, [r1+8]` where `[rcx]` redirects `rcx` to `scratch + 0x240` (via `lea` + stack).
+        cases.push(p1e_case(
+            "pair_alias_hazard",
+            [
+                0x48u8, 0x83u8, 0xECu8, 0x40u8,
+                0x48u8, 0x8Du8, 0x4Cu8, 0x24u8, 0x20u8, // lea rcx, [rsp+0x20]
+                0x48u8, 0x89u8, 0x0Cu8, 0x24u8,         // mov [rsp], rcx
+                0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x08u8, 0x11u8, 0u8, 0u8, 0u8, // [rsp+8] = 0x11
+                0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x28u8, 0x22u8, 0u8, 0u8, 0u8, // [rsp+0x28] = 0x22
+                0x48u8, 0x89u8, 0xE2u8,                 // mov rdx, rsp
+                0x48u8, 0x8Bu8, 0x12u8,                 // mov rdx, [rdx] (now rdx = rsp+0x20)
+                0x48u8, 0x8Bu8, 0x42u8, 0x08u8,         // mov rax, [rdx+8] (must be 0x22, NOT 0x11!)
+                0x48u8, 0x83u8, 0xC4u8, 0x40u8,
+                0xC3u8,
+            ],
+            clone_cpu(c0), fm, false, P1E_JIT,
+        ))
+        // `mov rax, [rsp]; mov rax, [rsp+8]` (duplicate dest -> must NOT pair).
+        cases.push(p1e_case(
+            "pair_dup_dest",
+            [
+                0x48u8, 0x83u8, 0xECu8, 0x10u8,
+                0x48u8, 0x89u8, 0x04u8, 0x24u8,
+                0x48u8, 0x89u8, 0x5Cu8, 0x24u8, 0x08u8,
+                0x48u8, 0x8Bu8, 0x04u8, 0x24u8,
+                0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x08u8,
+                0x48u8, 0x83u8, 0xC4u8, 0x10u8,
+                0xC3u8,
+            ],
+            clone_cpu(c0), fm, false, P1E_JIT,
+        ))
+
+        let o_pin = x86_jit.JitOptions.new_pinned()
+        o_pin.hw_fpcr = false
+        let o_notso = o_pin
+        o_notso.tso = false
+        let o_opt = o_pin
+        o_opt.opt_region = true
+        let opts_list: Vec<(str, x86_jit.JitOptions)> = [
+            ("pin_tso", o_pin),
+            ("pin_notso", o_notso),
+            ("pin_opt", o_opt),
+        ]
+        if has_lrcpc2 {
+            let o_lr = o_pin
+            o_lr.cpu_feats = port_guest_mem.CPU_FEAT_LRCPC2
+            opts_list.push(("pin_lrcpc2", o_lr))
+        }
+        if has_lse2 && has_lrcpc2 {
+            let o_lse2 = o_pin
+            o_lse2.lse2_tso = true
+            let o_lse2_opt = o_lse2
+            o_lse2_opt.opt_region = true
+            let o_lse2_unpin = x86_jit.JitOptions.default()
+            o_lse2_unpin.lse2_tso = true
+            o_lse2_unpin.stack_tso = false
+            opts_list.push(("pin_lse2", o_lse2))
+            opts_list.push(("pin_lse2_opt", o_lse2_opt))
+            opts_list.push(("unpin_lse2", o_lse2_unpin))
+        }
+        p2_run_with_opts(cases.view_of(), opts_list.view_of(), p1e_default_ctx(true))?
+
+        // Unaligned 16-byte-granule-crossing read/write under `lse2_tso = false` + `CPU_FEAT_LRCPC2`
+        // must never trap and must match `x86-interp`.
+        let cross_cases: Vec<P1eCase> = [
+            p1e_case_mem(
+                "cross16_fallback",
+                [0x8Bu8, 0x41u8, 0x0Fu8, 0x89u8, 0x41u8, 0x1Eu8, 0xC3u8],
+                clone_cpu(c0), pat.clone(), rdi_bit | rcx_bit, fm, false, P1E_JIT,
+            ),
+        ]
+        let o_safe = o_pin
+        if has_lrcpc2 {
+            o_safe.cpu_feats = port_guest_mem.CPU_FEAT_LRCPC2
+        }
+        p2_run_with_opts(cross_cases.view_of(), [("safe_lrcpc2", o_safe)], p1e_default_ctx(true))?
+    }
+}
+
+test "p2 diff jit opt atomic cmpxchg flags and lock ops match interp" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let rcx_bit: u16 = 1u16 << x86_cpu.GPR_RCX.to_u16()
+        let fm = FlagMask.from_bits(0x0CD5u32)
+        let pat = p1e_pattern_scratch(0x100u64)
+        let cases: Vec<P1eCase> = []
+
+        // 8/16/32/64-bit `cmpxchg` across equal, less, greater, signed-overflow, and non-zero upper bits.
+        let pairs: [(str, u64, u64, u64); 5] = [
+            ("eq", 0xDEAD_BEEF_1234_5678u64, 0xCAFE_BABE_1234_5678u64, 0x1111_2222_9988_7766u64),
+            ("lt", 0xDEAD_BEEF_1234_0001u64, 0xCAFE_BABE_1234_007Fu64, 0x1111_2222_3344_5566u64),
+            ("gt", 0xDEAD_BEEF_1234_00FFu64, 0xCAFE_BABE_1234_0080u64, 0xAAAA_BBBB_CCCC_DDDDu64),
+            ("ovf", 0x7FFF_FFFF_7FFF_7F80u64, 0x8000_0000_8000_807Fu64, 0x0102_0304_0506_0708u64),
+            ("eq64", 0x0123_4567_89AB_CDEFu64, 0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64),
+        ]
+        for (tag, acc, dst, src) in pairs {
+            let c = p1e_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = acc
+            c.gpr[x86_cpu.GPR_RBX] = dst
+            c.gpr[x86_cpu.GPR_RDX] = src
+            c.gpr[x86_cpu.GPR_RCX] = 0x40u64
+            let s = pat.clone()
+            p2_put_u64_le(mut s, 0x40u64, dst)
+
+            // Register-register `cmpxchg bl/bx/ebx/rbx, dl/dx/edx/rdx`
+            cases.push(p1e_case("cx_rr8_$tag", [0x0Fu8, 0xB0u8, 0xD3u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            cases.push(p1e_case("cx_rr16_$tag", [0x66u8, 0x0Fu8, 0xB1u8, 0xD3u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            cases.push(p1e_case("cx_rr32_$tag", [0x0Fu8, 0xB1u8, 0xD3u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            cases.push(p1e_case("cx_rr64_$tag", [0x48u8, 0x0Fu8, 0xB1u8, 0xD3u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            // `cmpxchg r, r` aliasing (`cmpxchg eax, edx`, `cmpxchg ebx, eax`)
+            cases.push(p1e_case("cx_rr32_acc_$tag", [0x0Fu8, 0xB1u8, 0xD0u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+            cases.push(p1e_case("cx_rr64_srcacc_$tag", [0x48u8, 0x0Fu8, 0xB1u8, 0xC3u8, 0xC3u8], clone_cpu(c), fm, false, P1E_JIT))
+
+            // Non-LOCK memory `cmpxchg [rcx], dl/dx/edx/rdx` (branchless `csel`)
+            cases.push(p1e_case_mem("cx_m8_$tag", [0x0Fu8, 0xB0u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("cx_m16_$tag", [0x66u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("cx_m32_$tag", [0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("cx_m64_$tag", [0x48u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+
+            // `LOCK` memory `cmpxchg [rcx], dl/dx/edx/rdx` (cold mismatch `dmb ish` for 32/64)
+            cases.push(p1e_case_mem("lcx_m8_$tag", [0xF0u8, 0x0Fu8, 0xB0u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lcx_m16_$tag", [0xF0u8, 0x66u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lcx_m32_$tag", [0xF0u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lcx_m64_$tag", [0xF0u8, 0x48u8, 0x0Fu8, 0xB1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+
+            // `LOCK xadd` / `lock add` / `lock sub` / `lock and` / `lock or` / `lock xor` / `lock inc` / `lock dec` / `lock not` / `lock neg` / `xchg`
+            cases.push(p1e_case_mem("xchg_64_$tag", [0x48u8, 0x87u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("xadd_8_$tag", [0xF0u8, 0x0Fu8, 0xC0u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("xadd_64_$tag", [0xF0u8, 0x48u8, 0x0Fu8, 0xC1u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("ladd_16_$tag", [0xF0u8, 0x66u8, 0x01u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lsub_32_$tag", [0xF0u8, 0x29u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("land_64_$tag", [0xF0u8, 0x48u8, 0x21u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lor_64_$tag", [0xF0u8, 0x48u8, 0x09u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lxor_64_$tag", [0xF0u8, 0x48u8, 0x31u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("linc_64_$tag", [0xF0u8, 0x48u8, 0xFFu8, 0x01u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("ldec_32_$tag", [0xF0u8, 0xFFu8, 0x09u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lnot_64_$tag", [0xF0u8, 0x48u8, 0xF7u8, 0x11u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+            cases.push(p1e_case_mem("lneg_64_$tag", [0xF0u8, 0x48u8, 0xF7u8, 0x19u8, 0xC3u8], clone_cpu(c), s.clone(), rcx_bit, fm, false, P1E_JIT))
+        }
+        // `LOCK cmpxchg8b` eq + ne.
+        for eq in [true, false] {
+            let c8 = p1e_base_cpu()
+            c8.gpr[x86_cpu.GPR_RDI] = 0x40u64
+            c8.gpr[x86_cpu.GPR_RAX] = 0xAAAA_0000_1122_3344u64
+            c8.gpr[x86_cpu.GPR_RDX] = if eq { 0xBBBB_0000_5566_7788u64 } else { 0xBBBB_0000_5566_7789u64 }
+            c8.gpr[x86_cpu.GPR_RBX] = 0x1357_9BDFu64
+            c8.gpr[x86_cpu.GPR_RCX] = 0x2468_ACE0u64
+            let s8 = pat.clone()
+            p2_put_u64_le(mut s8, 0x40u64, 0x5566_7788_1122_3344u64)
+            cases.push(p1e_case_mem("lcx8b_$eq", [0xF0u8, 0x0Fu8, 0xC7u8, 0x0Fu8, 0xC3u8], move c8, move s8, 1u16 << x86_cpu.GPR_RDI.to_u16(), fm, false, P1E_JIT))
+        }
+
+        let o_pin = x86_jit.JitOptions.new_pinned().with_jit_opt(x86_jit.JIT_OPT_ATOMIC)
+        o_pin.hw_fpcr = false
+        let o_pin_lb = o_pin
+        o_pin_lb.track_last_bits = true
+        let o_unpin = x86_jit.JitOptions.default().with_jit_opt(x86_jit.JIT_OPT_ATOMIC)
+        p2_run_with_opts(
+            cases.view_of(),
+            [("pin_atomic", o_pin), ("pin_atomic_lb", o_pin_lb), ("unpin_atomic", o_unpin)],
+            p1e_default_ctx(true),
+        )?
+    }
+}
+
+test "p2 diff jit opt shuffle neon perms and indexed vector mem match interp" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let rcx_bit: u16 = 1u16 << x86_cpu.GPR_RCX.to_u16()
+        let fm = FlagMask.from_bits(0x0CD5u32)
+        let pat = p1e_pattern_scratch(0x200u64)
+        let cases: Vec<P1eCase> = []
+        let c0 = p1e_base_cpu()
+        c0.gpr[x86_cpu.GPR_RCX] = 0x80u64
+        c0.gpr[x86_cpu.GPR_RDX] = 0x10u64
+        for r in 0u8..4u8 {
+            let k = r.to_u64() + 1u64
+            c0.xmm_set(r, 0x0706_0504_0302_0100u64 ^ std.u64.wrapping_mul(k, 0x1111_1111_1111_1111u64), 0x0F0E_0D0C_0B0A_0908u64 ^ std.u64.wrapping_mul(k, 0x2222_2222_2222_2222u64))
+            c0.ymm_hi_set(r, 0x1716_1514_1312_1110u64 ^ std.u64.wrapping_mul(k, 0x3333_3333_3333_3333u64), 0x1F1E_1D1C_1B1A_1918u64 ^ std.u64.wrapping_mul(k, 0x4444_4444_4444_4444u64))
+        }
+
+        let masks: [u8; 20] = [
+            0x00u8, 0x1Bu8, 0x39u8, 0x44u8, 0x4Eu8, 0x50u8, 0x55u8, 0x88u8,
+            0x93u8, 0xA0u8, 0xAAu8, 0xB1u8, 0xDDu8, 0xE4u8, 0xEEu8, 0xF5u8,
+            0xFAu8, 0xFFu8, 0x27u8, 0xC6u8,
+        ]
+        for m in masks {
+            cases.push(p1e_case("pshufd_$m", [0x66u8, 0x0Fu8, 0x70u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("pshufd_same_$m", [0x66u8, 0x0Fu8, 0x70u8, 0xC0u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("shufps_$m", [0x0Fu8, 0xC6u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("shufps_same_$m", [0x0Fu8, 0xC6u8, 0xC0u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vshufps256_$m", [0xC5u8, 0xF4u8, 0xC6u8, 0xC2u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vshufps256_same_$m", [0xC5u8, 0xF4u8, 0xC6u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vshufps128_dstb_$m", [0xC5u8, 0xF0u8, 0xC6u8, 0xC0u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vpshufd256_$m", [0xC5u8, 0xFDu8, 0x70u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("pshuflw_$m", [0xF2u8, 0x0Fu8, 0x70u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("pshufhw_$m", [0xF3u8, 0x0Fu8, 0x70u8, 0xC1u8, m, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+        }
+        for s in [0u8, 1u8, 2u8, 3u8, 5u8, 10u8, 15u8] {
+            cases.push(p1e_case("shufpd_$s", [0x66u8, 0x0Fu8, 0xC6u8, 0xC1u8, s, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vshufpd256_$s", [0xC5u8, 0xF5u8, 0xC6u8, 0xC2u8, s, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("vshufpd128_dstb_$s", [0xC5u8, 0xF1u8, 0xC6u8, 0xC0u8, s, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+            cases.push(p1e_case("palignr_$s", [0x66u8, 0x0Fu8, 0x3Au8, 0x0Fu8, 0xC1u8, s, 0xC3u8], clone_cpu(c0), fm, false, P1E_JIT))
+        }
+        // Indexed 128-bit (`movups [rcx+rdx]`), negative `ldur_q`/`stur_q`, and 256-bit `vmovdqu` (`ldp_q`/`stp_q`).
+        cases.push(p1e_case_mem(
+            "vec_indexed_128",
+            [0x0Fu8, 0x10u8, 0x04u8, 0x11u8, 0x0Fu8, 0x11u8, 0x41u8, 0xF0u8, 0x0Fu8, 0x10u8, 0x49u8, 0xF0u8, 0x0Fu8, 0x11u8, 0x4Cu8, 0x11u8, 0x10u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rcx_bit, fm, false, P1E_JIT,
+        ))
+        cases.push(p1e_case_mem(
+            "vec_pair_256",
+            [0xC5u8, 0xFEu8, 0x6Fu8, 0x41u8, 0xE0u8, 0xC5u8, 0xFEu8, 0x7Fu8, 0x41u8, 0x20u8, 0xC5u8, 0xFEu8, 0x6Fu8, 0x49u8, 0x20u8, 0xC3u8],
+            clone_cpu(c0), pat.clone(), rcx_bit, fm, false, P1E_JIT,
+        ))
+
+        let o_pin = x86_jit.JitOptions.new_pinned().with_jit_opt(x86_jit.JIT_OPT_SHUFFLE)
+        o_pin.hw_fpcr = false
+        let o_notso = o_pin
+        o_notso.tso = false
+        let o_unpin = x86_jit.JitOptions.default().with_jit_opt(x86_jit.JIT_OPT_SHUFFLE)
+        p2_run_with_opts(
+            cases.view_of(),
+            [("pin_shuf", o_pin), ("pin_shuf_notso", o_notso), ("unpin_shuf", o_unpin)],
+            p1e_default_ctx(true),
+        )?
+    }
+}

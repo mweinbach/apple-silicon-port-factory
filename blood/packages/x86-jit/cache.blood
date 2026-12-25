@@ -1248,6 +1248,7 @@ priv fn trace_baseline_block_pc_with_words(
         let terminated = false
         let retry_prefix = false
         let last_insn_rip = entry_rip
+        let rsp_alias_mask: u16 = 0u16
 
         let i: u64 = 0u64
         while i < slice_len && count < opts.max_insns {
@@ -1288,14 +1289,22 @@ priv fn trace_baseline_block_pc_with_words(
             if count == 0u32 || ins.ip == expected_rip {
                 let p_start_w = em.a.pos()
                 let p_fs_before = em.flags
-                if try_lower_paired_stack_ops(
+                if try_lower_paired_stack_ops_with_alias(
                     mut em,
                     cur_slice,
                     live.view_of(),
                     i,
+                    slice_len,
                     opts.max_insns - count,
                     std.u32.MAX - guest_bytes,
+                    rsp_alias_mask,
+                    !opts.tso,
                 ) is .Some((p_cnt, p_bytes, p_nxt)) {
+                    let pk: u64 = 0u64
+                    while pk < p_cnt.to_u64() {
+                        rsp_alias_mask = update_rsp_alias_mask(rsp_alias_mask, cur_slice[i + pk])
+                        pk += 1u64
+                    }
                     pc_trace_push(mut log, p_start_w, em.a.pos(), ins.ip, count, p_fs_before)
                     last_insn_rip = cur_slice[i + p_cnt.to_u64() - 1u64].ip
                     count += p_cnt
@@ -1316,6 +1325,7 @@ priv fn trace_baseline_block_pc_with_words(
             match step {
                 .Continue => {
                     pc_trace_push(mut log, start_w, end_w, ins.ip, count, fs_before)
+                    rsp_alias_mask = update_rsp_alias_mask(rsp_alias_mask, ins)
                     last_insn_rip = ins.ip
                     count += 1u32
                     guest_bytes += ilen

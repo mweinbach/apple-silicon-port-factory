@@ -2590,6 +2590,7 @@ priv fn compile_single_block_opt_with_trace_ro(
         let next_rip = entry_rip
         let branch_target: u64 = 0u64
         let retry_prefix = false
+        let pair_alias_mask: u16 = 0u16
 
         let i: u64 = 0u64
         while i < slice_len && count < opts.max_insns {
@@ -2701,36 +2702,39 @@ priv fn compile_single_block_opt_with_trace_ro(
                 }
             }
 
-            // Fuse adjacent 64-bit stack `[rsp+disp]` loads/stores into `ldp`/`stp`
-            // when pinned and `!tso || !stack_tso`.
-            if !skip_cmp
-                && opts.pin_regs
-                && (!opts.tso || !opts.stack_tso)
-                && i + 1u64 < slice_len
-                && count + 1u32 < opts.max_insns
-                && (count == 0u32 || ins.ip == expected_rip)
-            {
-                let ins2 = cur_slice[i + 1u64]
-                let ilen2 = ins2.len.to_u32()
-                if ilen <= std.u32.MAX - ilen2
-                    && guest_bytes <= std.u32.MAX - (ilen + ilen2)
-                    && ins.next_ip() == ins2.ip
-                    && ins2.next_ip() > ins2.ip
-                {
-                    let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
-                    let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
-                    if try_lower_paired_stack_mov(mut em, ins, ins2, mut facts, mut stats) {
-                        if trace.enabled {
-                            pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
-                            trace.last_insn_rip = ins2.ip
-                            trace.last_insn_idx = count + 1u32
-                        }
-                        guest_bytes += ilen + ilen2
-                        count += 2u32
-                        expected_rip = ins2.next_ip()
-                        i += 2u64
-                        continue
+            // Fuse consecutive `push`/`pop` (with optional dead-flags `sub`/`add rsp`)
+            // and adjacent 64-bit `mov` loads/stores (stack/`rsp`-alias or any GPR when `!tso`)
+            // into `ldp`/`stp` when pinned and `!tso || !stack_tso`.
+            if !skip_cmp && (count == 0u32 || ins.ip == expected_rip) {
+                let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
+                let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                if try_lower_paired_stack_ops_opt(
+                    mut em,
+                    cur_slice,
+                    live.view_of(),
+                    i,
+                    slice_len,
+                    opts.max_insns - count,
+                    std.u32.MAX - guest_bytes,
+                    pair_alias_mask,
+                    mut facts,
+                    mut stats,
+                ) is .Some((p_cnt, p_bytes, p_nxt)) {
+                    let pk: u64 = 0u64
+                    while pk < p_cnt.to_u64() {
+                        pair_alias_mask = update_rsp_alias_mask(pair_alias_mask, cur_slice[i + pk])
+                        pk += 1u64
                     }
+                    if trace.enabled {
+                        pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
+                        trace.last_insn_rip = cur_slice[i + p_cnt.to_u64() - 1u64].ip
+                        trace.last_insn_idx = count + p_cnt - 1u32
+                    }
+                    guest_bytes += p_bytes
+                    count += p_cnt
+                    expected_rip = p_nxt
+                    i += p_cnt.to_u64()
+                    continue
                 }
             }
 
@@ -2752,6 +2756,7 @@ priv fn compile_single_block_opt_with_trace_ro(
                     if trace.enabled {
                         pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, count, fs_before)
                     }
+                    pair_alias_mask = update_rsp_alias_mask(pair_alias_mask, ins)
                     count += 1u32
                     guest_bytes += ilen
                     let nxt = ins.next_ip()
@@ -3189,6 +3194,7 @@ priv fn try_compile_multi_block_region_with_trace_ro(
         let facts = clone_facts(blk_facts[bi])
         em.flags = flag_state_mem_all()
         em.mxcsr_checked = blk_mxcsr[bi]
+        em.cntfrq_24mhz_checked = false
         em.ymm_clean_mask = blk_ymm[bi]
         em.zmm_clean_mask = 0u16
         em.zmm_guard_checked = false
@@ -3232,7 +3238,9 @@ priv fn try_compile_multi_block_region_with_trace_ro(
         let stop_before_cmp1 = ccmp_bj.is_some()
         let limit_i = if stop_before_cmp1 { body_end - 1u64 } else { body_end }
         let exp_rip = insns[0u64].ip
-        for i in 0u64..limit_i {
+        let pair_alias_mask = facts.rsp_alias_mask
+        let i: u64 = 0u64
+        while i < limit_i {
             let ins = insns[i]
             let skip_cmp = false
             if i + 1u64 == k_len - 1u64
@@ -3249,6 +3257,34 @@ priv fn try_compile_multi_block_region_with_trace_ro(
                 }
             }
             let d_done = bail_done_for(em, max_path, rem_max[bi], i.to_u32())
+            if !skip_cmp && (i == 0u64 || ins.ip == exp_rip) {
+                let p_start = if trace.enabled { em.a.pos() } else { 0u64 }
+                let p_fs = if trace.enabled { em.flags } else { flag_state_mem_all() }
+                if try_lower_paired_stack_ops_opt(
+                    mut em,
+                    insns,
+                    live,
+                    i,
+                    limit_i,
+                    (limit_i - i).to_u32(),
+                    std.u32.MAX,
+                    pair_alias_mask,
+                    mut facts,
+                    mut stats,
+                ) is .Some((p_cnt, _p_bytes, p_nxt)) {
+                    let pk: u64 = 0u64
+                    while pk < p_cnt.to_u64() {
+                        pair_alias_mask = update_rsp_alias_mask(pair_alias_mask, insns[i + pk])
+                        pk += 1u64
+                    }
+                    if trace.enabled {
+                        pc_trace_push(mut trace, p_start, em.a.pos(), ins.ip, d_done, p_fs)
+                    }
+                    exp_rip = p_nxt
+                    i += p_cnt.to_u64()
+                    continue
+                }
+            }
             let start_w = if trace.enabled { em.a.pos() } else { 0u64 }
             let fs_before = if trace.enabled { em.flags } else { flag_state_mem_all() }
             let step = opt_emit_non_term(
@@ -3267,7 +3303,9 @@ priv fn try_compile_multi_block_region_with_trace_ro(
             if trace.enabled {
                 pc_trace_push(mut trace, start_w, em.a.pos(), ins.ip, d_done, fs_before)
             }
+            pair_alias_mask = update_rsp_alias_mask(pair_alias_mask, ins)
             exp_rip = ins.next_ip()
+            i += 1u64
         }
 
         // Emit `CCMP` merged two-branch decision when `cmp1; jcc1` is not already constant.
@@ -4001,75 +4039,7 @@ pub fn compile_region(
     }
 }
 
-/// Match `mov r64, [rsp+disp]` (is_load = true) or `mov [rsp+disp], r64` (is_load = false).
-priv fn parse_rsp_mov64(ins: x86_ir.DecodedInsn) -> Option<(bool, x86_ir.Reg, i64)> {
-    if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Mov
-        || ins.op_count != 2u8 || ins.addr_size_bits != 64u8
-    {
-        return .None
-    }
-    let o0 = ins.op(0u8)
-    let o1 = ins.op(1u8)
-    let (is_load, rop, mop) = if o0.kind == .Reg && o1.kind == .Mem {
-        (true, o0, o1)
-    } else if o0.kind == .Mem && o1.kind == .Reg {
-        (false, o1, o0)
-    } else {
-        return .None
-    }
-    if !rop.reg.is_gpr() || rop.reg.bit_width() != 64u16 {
-        return .None
-    }
-    let m = mop.mem
-    if m.base != .RSP || !m.index.is_none() || m.seg == .FS || m.seg == .GS {
-        return .None
-    }
-    if (m.disp & 7i64) != 0i64 || m.disp < -512i64 || m.disp > 512i64 {
-        return .None
-    }
-    .Some((is_load, rop.reg, m.disp))
-}
-
-/// Pair two adjacent 64-bit `[rsp+disp]` `mov` loads or stores into a single ARM64 `ldp`/`stp`
-/// (pinned mode with `!tso || !stack_tso`). Preserves `NZCV`.
-priv fn try_lower_paired_stack_mov(
-    mut em: Emitter,
-    ins0: x86_ir.DecodedInsn,
-    ins1: x86_ir.DecodedInsn,
-    mut facts: OptFacts,
-    mut stats: RegionStats,
-) -> bool {
-    let .Some((ld0, r0, d0)) = parse_rsp_mov64(ins0) else { return false }
-    let .Some((ld1, r1, d1)) = parse_rsp_mov64(ins1) else { return false }
-    if ld0 != ld1 {
-        return false
-    }
-    let (lo_r, hi_r, base_d) = if d1 == d0 + 8i64 {
-        (r0, r1, d0)
-    } else if d0 == d1 + 8i64 {
-        (r1, r0, d1)
-    } else {
-        return false
-    }
-    if base_d < -512i64 || base_d > 504i64 {
-        return false
-    }
-    if ld0 && (r0.index() == RSP_IDX || r0.index() == r1.index()) {
-        return false
-    }
-    let rsp_hr = hg(RSP_IDX)
-    if ld0 {
-        emit_ldp_gpr_pair(mut em, hg(lo_r.index()), hg(hi_r.index()), rsp_hr, base_d.to_i32())
-        emit_store_last_bits_if_tracked(mut em, lo_r.index(), 64u16, false)
-        emit_store_last_bits_if_tracked(mut em, hi_r.index(), 64u16, false)
-    } else {
-        emit_stp_gpr_pair(mut em, hg(lo_r.index()), hg(hi_r.index()), rsp_hr, base_d.to_i32())
-    }
-    facts_update(mut facts, ins0)
-    facts_update(mut facts, ins1)
-    stats.redundant_elided += 1u32
-    true
-}
+// Paired 64-bit `push`/`pop` and `mov` (`ldp`/`stp`) helpers live in `pair_opt.blood`.
 
 /// Additive block compiler that folds RIP-relative `mov r32/r64, [rip+disp]` loads
 /// strictly inside `[opts.ro_base, opts.ro_end)` using immutable PC-relative ARM64

@@ -1,0 +1,533 @@
+/// Paired 64-bit GPR load/store (`ldp`/`stp`) lowering and stack-frame base-alias
+/// tracking shared by baseline compilation, PC-trace re-emission, and `opt_region`.
+///
+/// Mirrors `crates/x86-runtime/src/emu/jit/ops.rs`:
+/// - Batches consecutive `push r64` (plus optional dead-flags `sub rsp, imm`) into
+///   `stp_pre` or one `sub x23` + fixed-offset `stp`/`str` stores.
+/// - Batches optional dead-flags `add rsp, imm` + consecutive distinct `pop r64`
+///   into `ldp_post` or fixed-offset `ldp`/`ldr` loads + one `add x23`.
+/// - Pairs consecutive 64-bit `mov` loads or stores (including `imm == 0` stores via
+///   `xzr`) sharing a 64-bit GPR base with adjacent 8-byte-aligned displacements in
+///   `[-512, 504]`.
+///
+/// Ordering & aliasing invariants:
+/// - Under `opts.tso == true`, pairing is permitted ONLY when `!opts.stack_tso` and
+///   the base is `RSP` or proven equal to `RSP + const` (`alias_mask`, e.g. `RBP`
+///   after `mov rbp, rsp` or `lea rbp, [rsp + k]`). Non-stack bases are NEVER paired
+///   with plain `ldp`/`stp` while `tso` is enabled.
+/// - Under `opts.tso == false`, any 64-bit GPR base may be paired when
+///   `allow_any_base` is `true`.
+/// - Paired loads forbid `r0 == base`, `r1 == base`, and `r0 == r1` (preventing
+///   base-overwrite hazards like `mov r1, [r1]; mov r2, [r1+8]` and ARM64
+///   CONSTRAINED UNPREDICTABLE `ldp x, x, [...]`).
+/// - `push rsp` and `pop rsp` are excluded (writeback `Rt == Rn` is UNPREDICTABLE).
+namespace x86_jit
+
+priv fn match_push_gpr64(ins: x86_ir.DecodedInsn) -> Option<u8> {
+    if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Push || ins.op_count != 1u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op0.reg.bit_width() != 64u16 || op0.reg == .RSP {
+        return .None
+    }
+    .Some(op0.reg.index())
+}
+
+priv fn match_pop_gpr64(ins: x86_ir.DecodedInsn) -> Option<u8> {
+    if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != .Pop || ins.op_count != 1u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg || !op0.reg.is_gpr() || op0.reg.bit_width() != 64u16 || op0.reg == .RSP {
+        return .None
+    }
+    .Some(op0.reg.index())
+}
+
+priv fn match_rsp_addsub_imm(ins: x86_ir.DecodedInsn, is_sub: bool) -> Option<u64> {
+    let want: x86_ir.Mnemonic = if is_sub { .Sub } else { .Add }
+    if check_insn_common(ins).is_some() || ins.is_lock() || ins.mnemonic != want || ins.op_count != 2u8 {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg || op0.reg != .RSP || op1.kind != .Imm {
+        return .None
+    }
+    let imm = eval_imm(op1, 64u32)
+    if imm == 0u64 || (imm & 7u64) != 0u64 || imm > 496u64 {
+        return .None
+    }
+    .Some(imm)
+}
+
+priv fn is_rsp_or_alias_idx(mask: u16, idx: u8) -> bool {
+    let rsp_idx = x86_cpu.GPR_RSP.to_u8()
+    idx == rsp_idx || (mask & (1u16 << idx.to_u16())) != 0u16
+}
+
+priv fn clear_alias_idx(mask: u16, idx: u8) -> u16 {
+    if idx == x86_cpu.GPR_RSP.to_u8() {
+        0u16
+    } else {
+        mask & (0xFFFFu16 ^ (1u16 << idx.to_u16()))
+    }
+}
+
+/// Update the bitmask of 64-bit GPRs (excluding `RSP`) proven equal to `RSP + const`
+/// after executing `ins`. Preserves frame-pointer aliases across `push`, non-`RSP`
+/// `pop`, and constant `add`/`sub rsp, imm`; clears conservatively on `call`,
+/// arbitrary `RSP` writes, or unfamiliar instructions.
+priv fn update_rsp_alias_mask(mask: u16, ins: x86_ir.DecodedInsn) -> u16 {
+    let rsp_idx = x86_cpu.GPR_RSP.to_u8()
+    match ins.mnemonic {
+        .Nop | .Cmp | .Test | .Push => mask
+        .Call => 0u16
+        .Pop => {
+            if ins.op_count == 1u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() {
+                clear_alias_idx(mask, ins.op(0u8).reg.index())
+            } else {
+                mask
+            }
+        }
+        .Mov => {
+            if ins.op_count != 2u8 {
+                return 0u16
+            }
+            let op0 = ins.op(0u8)
+            if op0.kind == .Mem {
+                return mask
+            }
+            if op0.kind != .Reg || !op0.reg.is_gpr() {
+                return 0u16
+            }
+            let d = op0.reg.index()
+            if d == rsp_idx {
+                return 0u16
+            }
+            let cleared = mask & (0xFFFFu16 ^ (1u16 << d.to_u16()))
+            let op1 = ins.op(1u8)
+            if op0.reg.bit_width() == 64u16
+                && op1.kind == .Reg
+                && op1.reg.is_gpr()
+                && op1.reg.bit_width() == 64u16
+                && is_rsp_or_alias_idx(mask, op1.reg.index())
+            {
+                cleared | (1u16 << d.to_u16())
+            } else {
+                cleared
+            }
+        }
+        .Lea => {
+            if ins.op_count != 2u8 {
+                return 0u16
+            }
+            let op0 = ins.op(0u8)
+            let op1 = ins.op(1u8)
+            if op0.kind != .Reg || !op0.reg.is_gpr() || op1.kind != .Mem {
+                return 0u16
+            }
+            let d = op0.reg.index()
+            if d == rsp_idx {
+                return 0u16
+            }
+            let cleared = mask & (0xFFFFu16 ^ (1u16 << d.to_u16()))
+            let m = op1.mem
+            if op0.reg.bit_width() == 64u16
+                && ins.addr_size_bits == 64u8
+                && m.index.is_none()
+                && m.base.is_gpr()
+                && m.base.bit_width() == 64u16
+                && is_rsp_or_alias_idx(mask, m.base.index())
+            {
+                cleared | (1u16 << d.to_u16())
+            } else {
+                cleared
+            }
+        }
+        .Add | .Sub => {
+            if ins.op_count != 2u8 {
+                return 0u16
+            }
+            let op0 = ins.op(0u8)
+            if op0.kind == .Mem {
+                return mask
+            }
+            if op0.kind != .Reg || !op0.reg.is_gpr() {
+                return 0u16
+            }
+            let d = op0.reg.index()
+            if op0.reg.bit_width() == 64u16 && ins.op(1u8).kind == .Imm {
+                mask
+            } else {
+                clear_alias_idx(mask, d)
+            }
+        }
+        .And | .Or | .Xor | .Adc | .Sbb | .Not | .Neg | .Inc | .Dec
+        | .Shl | .Sal | .Shr | .Sar | .Rol | .Ror | .Bswap
+        | .Movzx | .Movsx | .Movsxd | .Bt | .Bts | .Btr | .Btc => {
+            if ins.op_count == 0u8 {
+                return 0u16
+            }
+            let op0 = ins.op(0u8)
+            if op0.kind == .Mem {
+                mask
+            } else if op0.kind == .Reg && op0.reg.is_gpr() {
+                clear_alias_idx(mask, op0.reg.index())
+            } else {
+                0u16
+            }
+        }
+        .Movaps | .Movups | .Movapd | .Movupd | .Movdqa | .Movdqu | .Movss
+        | .Vmovaps | .Vmovups | .Vmovapd | .Vmovupd | .Vmovdqa | .Vmovdqu => mask
+        .Movsd => if ins.op_count == 2u8 { mask } else { 0u16 }
+        _ => {
+            if ins.op_count >= 1u8
+                && ins.op(0u8).kind == .Reg
+                && ins.op(0u8).reg.is_gpr()
+                && (!x86_interp.cmov_cond(ins.mnemonic).is_none()
+                    || !x86_interp.setcc_cond(ins.mnemonic).is_none())
+            {
+                clear_alias_idx(mask, ins.op(0u8).reg.index())
+            } else {
+                0u16
+            }
+        }
+    }
+}
+
+/// Match `mov r64, [base+disp]` or `mov [base+disp], r64|0` eligible for `ldp`/`stp`.
+/// Returns `(is_load, base_idx, gpr_idx, is_zero_imm, disp)`.
+priv fn parse_pair_mov64(
+    ins: x86_ir.DecodedInsn,
+    allow_any_base: bool,
+    alias_mask: u16,
+) -> Option<(bool, u8, u8, bool, i64)> {
+    if check_insn_common(ins).is_some()
+        || ins.is_lock()
+        || ins.mnemonic != .Mov
+        || ins.op_count != 2u8
+        || ins.addr_size_bits != 64u8
+    {
+        return .None
+    }
+    let o0 = ins.op(0u8)
+    let o1 = ins.op(1u8)
+    let is_load = false
+    let mop = o0
+    let gpr_idx: u8 = 0u8
+    let is_zero = false
+    if o0.kind == .Reg && o1.kind == .Mem {
+        if !o0.reg.is_gpr() || o0.reg.bit_width() != 64u16 {
+            return .None
+        }
+        is_load = true
+        mop = o1
+        gpr_idx = o0.reg.index()
+    } else if o0.kind == .Mem && o1.kind == .Reg {
+        if !o1.reg.is_gpr() || o1.reg.bit_width() != 64u16 {
+            return .None
+        }
+        mop = o0
+        gpr_idx = o1.reg.index()
+    } else if o0.kind == .Mem && o1.kind == .Imm {
+        if x86_interp.op_bits(ins, 0u8) != 64u32 || eval_imm(o1, 64u32) != 0u64 {
+            return .None
+        }
+        mop = o0
+        is_zero = true
+    } else {
+        return .None
+    }
+    let m = mop.mem
+    if m.base.is_none()
+        || m.base == .RIP
+        || m.base == .EIP
+        || !m.base.is_gpr()
+        || m.base.bit_width() != 64u16
+        || !m.index.is_none()
+        || m.seg == .FS
+        || m.seg == .GS
+    {
+        return .None
+    }
+    let base_idx = m.base.index()
+    if !allow_any_base && !is_rsp_or_alias_idx(alias_mask, base_idx) {
+        return .None
+    }
+    if (m.disp & 7i64) != 0i64 || m.disp < -512i64 || m.disp > 512i64 {
+        return .None
+    }
+    .Some((is_load, base_idx, gpr_idx, is_zero, m.disp))
+}
+
+/// Pair consecutive `push`/`pop` (with optional dead-flags `sub`/`add rsp`) and
+/// adjacent 64-bit `mov` loads/stores (including `imm == 0` stores) within
+/// `insns[start..limit]` into ARM64 `ldp`/`stp`.
+/// Returns `(consumed_insns, consumed_guest_bytes, next_expected_rip)` or `.None`.
+priv fn try_lower_paired_stack_ops_with_alias(
+    mut em: Emitter,
+    insns: [x86_ir.DecodedInsn],
+    live: [u8],
+    start: u64,
+    limit: u64,
+    rem_insns: u32,
+    rem_bytes: u32,
+    alias_mask: u16,
+    allow_any_base: bool,
+) -> Option<(u32, u32, u64)> {
+    if !em.opts.pin_regs || (em.opts.tso && em.opts.stack_tso) || rem_insns < 2u32 {
+        return .None
+    }
+    let n = std.num.min(insns.len(), limit)
+    if start + 1u64 >= n {
+        return .None
+    }
+    let first = insns[start]
+    let mn = first.mnemonic
+    if mn != .Push && mn != .Pop && mn != .Add && mn != .Mov {
+        return .None
+    }
+    let rsp_idx = x86_cpu.GPR_RSP.to_u8()
+    let rsp_hr = hg(rsp_idx)
+
+    if mn == .Push {
+        let regs: [u8; 64] = [0u8; 64]
+        let m: u64 = 0u64
+        let gbytes: u32 = 0u32
+        let exp_rip = first.ip
+        let cap_m = std.num.min(rem_insns.to_u64(), 63u64)
+        while start + m < n && m < cap_m {
+            let cur = insns[start + m]
+            let ilen = cur.len.to_u32()
+            if ilen == 0u32 || ilen > rem_bytes - gbytes || (m > 0u64 && cur.ip != exp_rip) {
+                break
+            }
+            let .Some(ri) = match_push_gpr64(cur) else { break }
+            let nxt = cur.next_ip()
+            if nxt <= cur.ip {
+                break
+            }
+            regs[m] = ri
+            gbytes += ilen
+            exp_rip = nxt
+            m += 1u64
+        }
+        if m == 0u64 {
+            return .None
+        }
+        let has_sub = false
+        let sub_imm: u64 = 0u64
+        let sub_bytes: u32 = 0u32
+        let final_rip = exp_rip
+        if start + m < n
+            && m < rem_insns.to_u64()
+            && start + m + 1u64 < live.len()
+            && live[start + m + 1u64] == 0u8
+        {
+            let s_ins = insns[start + m]
+            let s_len = s_ins.len.to_u32()
+            if s_len > 0u32 && s_len <= rem_bytes - gbytes && s_ins.ip == exp_rip {
+                let s_nxt = s_ins.next_ip()
+                if s_nxt > s_ins.ip {
+                    if match_rsp_addsub_imm(s_ins, true) is .Some(si) {
+                        has_sub = true
+                        sub_imm = si
+                        sub_bytes = s_len
+                        final_rip = s_nxt
+                    }
+                }
+            }
+        }
+        let total = m * 8u64 + sub_imm
+        if m < 2u64 || total > 504u64 {
+            return .None
+        }
+        if m == 2u64 && !has_sub {
+            em.a.stp_pre(hg(regs[1u64]), hg(regs[0u64]), rsp_hr, -16i32)
+            emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+            return .Some((2u32, gbytes, exp_rip))
+        }
+        em.a.addsub_ri(.W64, .Sub, .No, rsp_hr, rsp_hr, total.to_u32(), .Lsl0)
+        let j: u64 = 0u64
+        while j + 1u64 < m {
+            let off = (sub_imm + (m - 2u64 - j) * 8u64).to_i32()
+            em.a.stp_x(hg(regs[j + 1u64]), hg(regs[j]), rsp_hr, off)
+            j += 2u64
+        }
+        if j < m {
+            em.a.str(64u32, hg(regs[j]), rsp_hr, sub_imm.to_u32())
+        }
+        emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+        if has_sub {
+            em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+            return .Some(((m + 1u64).to_u32(), gbytes + sub_bytes, final_rip))
+        }
+        return .Some((m.to_u32(), gbytes, exp_rip))
+    }
+
+    if mn == .Add || mn == .Pop {
+        let has_add = false
+        let add_imm: u64 = 0u64
+        let gbytes: u32 = 0u32
+        let exp_rip = first.ip
+        let p = start
+        if mn == .Add {
+            if start + 1u64 >= live.len() || live[start + 1u64] != 0u8 {
+                return .None
+            }
+            let a_len = first.len.to_u32()
+            if a_len == 0u32 || a_len > rem_bytes {
+                return .None
+            }
+            let .Some(ai) = match_rsp_addsub_imm(first, false) else { return .None }
+            let a_nxt = first.next_ip()
+            if a_nxt <= first.ip {
+                return .None
+            }
+            has_add = true
+            add_imm = ai
+            gbytes = a_len
+            exp_rip = a_nxt
+            p += 1u64
+        }
+        let regs: [u8; 16] = [0u8; 16]
+        let seen: u16 = 0u16
+        let m: u64 = 0u64
+        let used_base: u64 = if has_add { 1u64 } else { 0u64 }
+        while p < n && used_base + m < rem_insns.to_u64() && m < 16u64 {
+            let cur = insns[p]
+            let ilen = cur.len.to_u32()
+            if ilen == 0u32 || ilen > rem_bytes - gbytes || (p > start && cur.ip != exp_rip) {
+                break
+            }
+            let .Some(ri) = match_pop_gpr64(cur) else { break }
+            let bit: u16 = 1u16 << ri.to_u16()
+            if (seen & bit) != 0u16 {
+                break
+            }
+            let nxt = cur.next_ip()
+            if nxt <= cur.ip {
+                break
+            }
+            seen |= bit
+            regs[m] = ri
+            gbytes += ilen
+            exp_rip = nxt
+            m += 1u64
+            p += 1u64
+        }
+        let total = add_imm + m * 8u64
+        if m < 2u64 || total > 504u64 {
+            return .None
+        }
+        if m == 2u64 && !has_add {
+            em.a.ldp_post(hg(regs[0u64]), hg(regs[1u64]), rsp_hr, 16i32)
+            emit_store_last_bits_if_tracked(mut em, regs[0u64], 64u16, false)
+            emit_store_last_bits_if_tracked(mut em, regs[1u64], 64u16, false)
+            emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+            return .Some((2u32, gbytes, exp_rip))
+        }
+        let j: u64 = 0u64
+        while j + 1u64 < m {
+            let off = (add_imm + j * 8u64).to_i32()
+            em.a.ldp_x(hg(regs[j]), hg(regs[j + 1u64]), rsp_hr, off)
+            emit_store_last_bits_if_tracked(mut em, regs[j], 64u16, false)
+            emit_store_last_bits_if_tracked(mut em, regs[j + 1u64], 64u16, false)
+            j += 2u64
+        }
+        if j < m {
+            em.a.ldr(64u32, hg(regs[j]), rsp_hr, (add_imm + j * 8u64).to_u32())
+            emit_store_last_bits_if_tracked(mut em, regs[j], 64u16, false)
+        }
+        em.a.addsub_ri(.W64, .Add, .No, rsp_hr, rsp_hr, total.to_u32(), .Lsl0)
+        emit_store_last_bits_if_tracked(mut em, rsp_idx, 64u16, false)
+        if has_add {
+            em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+        }
+        return .Some(((p - start).to_u32(), gbytes, exp_rip))
+    }
+
+    // `Mov`: pair two adjacent 64-bit loads or stores sharing a valid base.
+    let second = insns[start + 1u64]
+    let l0 = first.len.to_u32()
+    let l1 = second.len.to_u32()
+    if l0 == 0u32 || l1 == 0u32 || l0 > rem_bytes || l1 > rem_bytes - l0 {
+        return .None
+    }
+    let nxt0 = first.next_ip()
+    let nxt1 = second.next_ip()
+    if nxt0 != second.ip || nxt0 <= first.ip || nxt1 <= second.ip {
+        return .None
+    }
+    let eff_any = allow_any_base && !em.opts.tso
+    let .Some((ld0, b0, r0, z0, d0)) = parse_pair_mov64(first, eff_any, alias_mask) else {
+        return .None
+    }
+    let .Some((ld1, b1, r1, z1, d1)) = parse_pair_mov64(second, eff_any, alias_mask) else {
+        return .None
+    }
+    if ld0 != ld1 || b0 != b1 {
+        return .None
+    }
+    let (lo_r, lo_z, hi_r, hi_z, base_d) = if d1 == d0 + 8i64 {
+        (r0, z0, r1, z1, d0)
+    } else if d0 == d1 + 8i64 {
+        (r1, z1, r0, z0, d1)
+    } else {
+        return .None
+    }
+    if base_d < -512i64 || base_d > 504i64 {
+        return .None
+    }
+    if ld0 && (r0 == b0 || r1 == b0 || r0 == r1) {
+        return .None
+    }
+    let base_hr = hg(b0)
+    if ld0 {
+        emit_ldp_gpr_pair(mut em, hg(lo_r), hg(hi_r), base_hr, base_d.to_i32())
+        emit_store_last_bits_if_tracked(mut em, lo_r, 64u16, false)
+        emit_store_last_bits_if_tracked(mut em, hi_r, 64u16, false)
+    } else {
+        let lo_hr = if lo_z { R_ZR } else { hg(lo_r) }
+        let hi_hr = if hi_z { R_ZR } else { hg(hi_r) }
+        emit_stp_gpr_pair(mut em, lo_hr, hi_hr, base_hr, base_d.to_i32())
+    }
+    .Some((2u32, l0 + l1, nxt1))
+}
+
+priv fn try_lower_paired_stack_ops_opt(
+    mut em: Emitter,
+    insns: [x86_ir.DecodedInsn],
+    live: [u8],
+    start: u64,
+    limit: u64,
+    rem_insns: u32,
+    rem_bytes: u32,
+    pair_alias_mask: u16,
+    mut facts: OptFacts,
+    mut stats: RegionStats,
+) -> Option<(u32, u32, u64)> {
+    let eff_alias = facts.rsp_alias_mask | pair_alias_mask
+    let .Some((p_cnt, p_bytes, p_nxt)) = try_lower_paired_stack_ops_with_alias(
+        mut em,
+        insns,
+        live,
+        start,
+        limit,
+        rem_insns,
+        rem_bytes,
+        eff_alias,
+        !em.opts.tso,
+    ) else {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < p_cnt.to_u64() {
+        facts_update(mut facts, insns[start + k])
+        k += 1u64
+    }
+    stats.redundant_elided += 1u32
+    .Some((p_cnt, p_bytes, p_nxt))
+}

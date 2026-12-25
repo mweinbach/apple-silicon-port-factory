@@ -238,6 +238,7 @@ priv struct JitExecInner {
     fast_thunk_pid: u32
     fast_thunk_qpc_freq: u64
     fast_thunk_tls_mask: u64
+    fast_thunk_pointer_cookie: u64
     fast_thunk_cfg_dirty: bool
     fast_thunk_links_dirty: bool
     fast_thunk_link_srcs: Vec<u64>
@@ -376,6 +377,7 @@ priv fn state_with_ic_capacity(
             fast_thunk_pid: 0u32
             fast_thunk_qpc_freq: 0u64
             fast_thunk_tls_mask: std.u64.MAX
+            fast_thunk_pointer_cookie: 0u64
             fast_thunk_cfg_dirty: false
             fast_thunk_links_dirty: false
             fast_thunk_link_srcs: []
@@ -752,6 +754,17 @@ pub fn JitExecState.set_fast_thunk_qpc_freq(state: JitExecState, freq: u64) {
 pub fn JitExecState.set_fast_thunk_tls_mask(state: JitExecState, mask: u64) {
     std.sync.Shared.with_mutex(state.inner) { mut slot =>
         slot.fast_thunk_tls_mask = mask
+        slot.fast_thunk_cfg_dirty = true
+    }
+}
+
+/// Set the process-local 64-bit XOR cookie read by inline `EncodePointer`/`DecodePointer`
+/// fast thunks (`0` disables inline execution and bails cleanly to the host handler).
+/// Propagates into the state's `StubRuntime` whether already allocated or created later
+/// (and across `clear()` / recreation).
+pub fn JitExecState.set_fast_thunk_pointer_cookie(st: JitExecState, cookie: u64) {
+    std.sync.Shared.with_mutex(st.inner) { mut slot =>
+        slot.fast_thunk_pointer_cookie = cookie
         slot.fast_thunk_cfg_dirty = true
     }
 }
@@ -1495,13 +1508,16 @@ priv fn ensure_pinned_stub_rt_locked(
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+        slot.fast_thunk_cfg_dirty = true
         slot.stub_rt_has_afp = false
     } else if !slot.stub_rt_is_pinned {
         invalidate_stub_rt_locked(mut slot)
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+        slot.fast_thunk_cfg_dirty = true
     }
+    sync_fast_thunk_cfg_locked(mut slot)
     if slot.stub_rt_has_afp != slot.has_afp {
         slot.stub_rt.set_has_afp(slot.has_afp)
         slot.stub_rt_has_afp = slot.has_afp
@@ -1582,6 +1598,7 @@ priv fn ensure_stub_rt_rw_locked(
         slot.stub_rt_is_pinned = true
         slot.stub_bank_bound_base = 0u64
         slot.ext_stub_bank_bound_base = 0u64
+        slot.fast_thunk_cfg_dirty = true
     }
     if slot.stub_rt_has_afp != slot.has_afp {
         slot.stub_rt.set_has_afp(slot.has_afp)
@@ -1608,8 +1625,22 @@ priv fn ensure_stub_rt_rw_locked(
         }
         slot.stub_bank_bound_base = aot_enter_va
     }
+    sync_fast_thunk_cfg_locked(mut slot)
     sync_static_fast_thunks_locked(mut slot)
     .Ok(slot.stub_rt.ctx_addr())
+}
+
+priv fn sync_fast_thunk_cfg_locked(
+    mut slot: JitExecInner,
+) needs { port_guest_mem.GuestMemSys } {
+    if !slot.fast_thunk_cfg_dirty || !slot.stub_rt.is_allocated() {
+        return
+    }
+    slot.stub_rt.set_fast_pid(slot.fast_thunk_pid)
+    slot.stub_rt.set_fast_qpc_freq(slot.fast_thunk_qpc_freq)
+    slot.stub_rt.set_fast_tls_mask(slot.fast_thunk_tls_mask)
+    slot.stub_rt.set_fast_pointer_cookie(slot.fast_thunk_pointer_cookie)
+    slot.fast_thunk_cfg_dirty = false
 }
 
 priv fn sync_static_fast_thunks_locked(
@@ -1636,12 +1667,7 @@ priv fn sync_static_fast_thunks_locked(
         slot.static_fast_thunks_in_rt = true
         slot.stub_rt_clean = false
     }
-    if slot.fast_thunk_cfg_dirty {
-        slot.stub_rt.set_fast_pid(slot.fast_thunk_pid)
-        slot.stub_rt.set_fast_qpc_freq(slot.fast_thunk_qpc_freq)
-        slot.stub_rt.set_fast_tls_mask(slot.fast_thunk_tls_mask)
-        slot.fast_thunk_cfg_dirty = false
-    }
+    sync_fast_thunk_cfg_locked(mut slot)
 }
 
 priv fn sync_static_fast_thunks_to_probe_locked(
@@ -1779,12 +1805,7 @@ priv fn ensure_fast_thunks_ready_locked(
         slot.fast_thunks_in_rt = true
         slot.stub_rt_clean = false
     }
-    if slot.fast_thunk_cfg_dirty {
-        slot.stub_rt.set_fast_pid(slot.fast_thunk_pid)
-        slot.stub_rt.set_fast_qpc_freq(slot.fast_thunk_qpc_freq)
-        slot.stub_rt.set_fast_tls_mask(slot.fast_thunk_tls_mask)
-        slot.fast_thunk_cfg_dirty = false
-    }
+    sync_fast_thunk_cfg_locked(mut slot)
     if slot.fast_thunk_links_dirty && slot.cache.enable_chaining {
         let n = slot.fast_thunk_link_srcs.len()
         let i: u64 = 0u64

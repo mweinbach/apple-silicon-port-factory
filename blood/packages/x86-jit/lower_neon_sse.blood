@@ -301,6 +301,10 @@ priv fn emit_movmskpd_128(mut em: Emitter, vs: u32, dst_gpr: u32) {
 /// Shuffle either the low 4 (`is_high == false`) or high 4 (`is_high == true`) 16-bit lanes
 /// of `vs` according to `imm`, preserving the other half. Clobbers `V_T5`; `vs` must not be `V_T5`.
 priv fn emit_pshuf_w_128(mut em: Emitter, vd: u32, vs: u32, imm: u32, is_high: bool) {
+    if opts_opt_shuffle(em.opts) {
+        emit_pshuf_w_128_opt(mut em, vd, vs, imm, is_high)
+        return
+    }
     let base: u32 = if is_high { 4u32 } else { 0u32 }
     em.a.v_mov(V_T5, vs)
     for i in 0u32..4u32 {
@@ -402,6 +406,12 @@ priv fn lower_pshufd(
     }
     let imm = op2.imm.to_u32() & 0xFFu32
     let vs = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
+    if opts_opt_shuffle(em.opts) {
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T0 }
+        emit_pshufd_128_opt(mut em, out_v, vs, imm)
+        emit_store_xmm128(mut em, d, out_v)
+        return .Continue
+    }
     let s0 = imm & 3u32
     let s1 = (imm >> 2) & 3u32
     let s2 = (imm >> 4) & 3u32
@@ -575,6 +585,12 @@ priv fn lower_shufps(
     let imm = op2.imm.to_u32() & 0xFFu32
     let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
     let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    if opts_opt_shuffle(em.opts) {
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T2 }
+        emit_shufps_128_opt(mut em, out_v, va, vb, imm)
+        emit_store_xmm128(mut em, d, out_v)
+        return .Continue
+    }
     em.a.v_ins_lane(2u32, V_T2, 0u32, va, imm & 3u32)
     em.a.v_ins_lane(2u32, V_T2, 1u32, va, (imm >> 2) & 3u32)
     em.a.v_ins_lane(2u32, V_T2, 2u32, vb, (imm >> 4) & 3u32)
@@ -628,6 +644,12 @@ priv fn lower_shufpd(
     let imm = ins.op(2u8).imm.to_u32() & 0xFFu32
     let vb = emit_load_xmm_or_mem128(mut em, ins, 1u8, V_T1, true, done_count)
     let va = emit_read_xmm128_reg(mut em, d, V_T0)
+    if opts_opt_shuffle(em.opts) {
+        let out_v = if em.opts.pin_regs { vx(d) } else { V_T2 }
+        emit_shufpd_128_opt(mut em, out_v, va, vb, imm)
+        emit_store_xmm128(mut em, d, out_v)
+        return .Continue
+    }
     em.a.v_ins_lane(3u32, V_T2, 0u32, va, imm & 1u32)
     em.a.v_ins_lane(3u32, V_T2, 1u32, vb, (imm >> 1) & 1u32)
     emit_store_xmm128(mut em, d, V_T2)

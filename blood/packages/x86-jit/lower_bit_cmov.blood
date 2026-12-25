@@ -265,7 +265,11 @@ priv fn lower_bit_test(
     let need_cf = (em.cur_live_out & F_CF) != 0u8
 
     if op0.kind == .Mem {
-        emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        let fixed_mem = op1.kind == .Imm
+        let use_folded = fixed_mem && !ins.is_lock()
+        if !use_folded {
+            emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
+        }
         if op1.kind == .Reg {
             // Intel SDM: memory-register `bt*` sign-extends the bit offset and adds
             // the signed element quotient `floor(off / bits) * (bits / 8)` to `addr`.
@@ -286,33 +290,33 @@ priv fn lower_bit_test(
 
         // Only immediate bit-index forms stay at the literal `op0.mem` address;
         // register bit-index forms add a dynamic signed element offset to `R_ADDR`.
-        let fixed_mem = op1.kind == .Imm
         if mode == 0u8 {
-            let ld_tso = if fixed_mem {
-                em_needs_load_tso(em, op0.mem, ins.addr_size_bits, ins.next_ip(), (bits / 8u32).to_u64())
+            if use_folded {
+                emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
             } else {
-                em.opts.tso
+                emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso)
             }
-            emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, ld_tso)
         } else {
             em.a.movz(true, R_T2, 1u32, 0u32)
             em.a.shiftv(true, 8u32, R_T2, R_T2, R_T1) // bit_mask = 1 << bit_idx
             if ins.is_lock() {
                 emit_atomic_bit_rmw(mut em, R_ADDR, bits, mode, R_T2, R_T0, ins.ip, done_count)
             } else {
-                let ld_tso = if fixed_mem {
-                    em_needs_load_tso(em, op0.mem, ins.addr_size_bits, ins.next_ip(), (bits / 8u32).to_u64())
+                if use_folded {
+                    emit_load_mem_op(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), bits, R_T0)
                 } else {
-                    em.opts.tso
+                    emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, em.opts.tso)
                 }
-                let st_tso = if fixed_mem { em_needs_store_tso(em, op0.mem) } else { em.opts.tso }
-                emit_load_mem_tso(mut em, R_ADDR, bits, R_T0, ld_tso)
                 match mode {
                     1u8 => em.a.logic_rr(true, 1u32, R_T3, R_T0, R_T2, 0u32, 0u32)
                     2u8 => em.a.bic_rr(true, R_T3, R_T0, R_T2)
                     _ => em.a.logic_rr(true, 2u32, R_T3, R_T0, R_T2, 0u32, 0u32)
                 }
-                emit_store_mem_tso(mut em, R_ADDR, bits, R_T3, st_tso)
+                if use_folded {
+                    emit_store_mem_reuse_op(mut em, op0.mem, ins.addr_size_bits, bits, R_T3)
+                } else {
+                    emit_store_mem_tso(mut em, R_ADDR, bits, R_T3, em.opts.tso)
+                }
             }
         }
         // Store `CF` after memory write succeeds so faulting accesses leave flags untouched.

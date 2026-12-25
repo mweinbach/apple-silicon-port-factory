@@ -1,0 +1,477 @@
+/// Phase 2 JIT/AOT codegen optimization tests covering:
+/// 1. `ldapur`/`stlur` `imm9` folding (`-256`, `0`, `+255`, boundary `-257`/`+256`,
+///    indexed `[base+idx*scale+disp9]`, single-index, `gs:[disp9]`, `4 KiB + imm9`
+///    split, 8-bit `CPU_FEAT_LRCPC2` without `lse2_tso`, non-LOCK `bt [mem], imm`,
+///    and exact `trace_block_pc` word alignment).
+/// 2. `ldp`/`stp` GPR pairing (`push`/`pop` + dead-flags `sub`/`add rsp`, `mov`
+///    with `RSP`, `RBP` after `mov rbp, rsp` + `sub rsp`, `imm == 0` zero stores,
+///    arbitrary GPR base when `!tso`, strict TSO exclusion on non-stack bases,
+///    aliasing hazards `mov r1, [r1]; mov r2, [r1+8]`, duplicate dests, `opt_region`
+///    single-block and multi-block `push`/`pop` + `mov` pairing, `trace_block_pc`).
+/// 3. `PORT_JIT_OPT` bit 1 (`JIT_OPT_ATOMIC`): omitted `dmb ish` on returning LSE
+///    AMOs, direct pinned base/src, branchless `csel` for `cmpxchg r, r` and
+///    non-`LOCK` `cmpxchg [m], r`, out-of-line cold `dmb ish` for 32/64-bit
+///    `LOCK cmpxchg [m], r`, mismatch-only `dmb ish` for 8/16-bit and `cmpxchg8b`,
+///    and preserved `dmb ish` on `cmpxchg16b` and `lock neg`.
+/// 4. `PORT_JIT_OPT` bit 4 (`JIT_OPT_SHUFFLE`): `ldst_q_reg`, `ldur_q`/`stur_q`,
+///    `ldp_q`/`stp_q`, and compact NEON `pshufd`/`vpshufd`/`shufps`/`vshufps`/
+///    `shufpd`/`vshufpd`/`pshuflw`/`pshufhw`/`palignr` encodings + `jit_opt == 0`
+///    invariance.
+/// 5. `RDTSC`/`RDTSCP` within-block `cntfrq_el0` hoisting (single `mrs cntfrq_el0`
+///    across back-to-back reads) and `PinnedStubBank` (`251` words) /
+///    `FAST_THUNK_COUNT` (`39`) invariants.
+namespace x86_jit
+
+priv fn p2_count_dmb_ish(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    let exp = a64_single_word() { mut a => a.dmb_ish() }
+    for w in words {
+        if w == exp {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn p2_count_bcond(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        if (w & 0xFF00_0010u32) == 0x5400_0000u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn p2_count_csel(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        if (w & 0x7FE0_0C00u32) == 0x1A80_0000u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn p2_count_mrs_cntfrq(words: [u32]) -> u64 {
+    let n: u64 = 0u64
+    for w in words {
+        if (w & 0xFFFF_FFE0u32) == 0xD53B_E000u32 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn p2_count_ldp_stp_q(words: [u32]) -> (u64, u64) {
+    let ldp: u64 = 0u64
+    let stp: u64 = 0u64
+    for w in words {
+        if (w & 0xFFC0_0000u32) == 0xAD40_0000u32 {
+            ldp += 1u64
+        } else if (w & 0xFFC0_0000u32) == 0xAD00_0000u32 {
+            stp += 1u64
+        }
+    }
+    (ldp, stp)
+}
+
+priv fn p2_has_word(words: [u32], target: u32) -> bool {
+    for w in words {
+        if w == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p2_has_ldapur_stlur(words: [u32]) -> bool {
+    for w in words {
+        if (w & 0x3FA0_0C00u32) == 0x1900_0000u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p2_is_ldapur_or_stlur(w: u32) -> bool {
+    (w & 0x3FA0_0C00u32) == 0x1900_0000u32
+}
+
+priv fn p2_compile_via_mem(
+    code_pg: u64,
+    bytes: [u8],
+    opts: JitOptions,
+    live_out: u8,
+) -> CompiledStubBlock needs { port_guest_mem.GuestMemSys } fails { x86_exec.ExecError, JitError } {
+    let insns = decode_all_via_mem(code_pg, bytes)?
+    let so = StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: false
+        enable_ic: true
+        enable_ras: true
+    }
+    match compile_block_outcome_with_stubs(insns.view_of(), opts, live_out, so)? {
+        .Compiled(sb) => move sb
+        .Bailout { at_rip, reason } => fail .Bailout { at_rip, reason }
+    }
+}
+
+priv fn p2_compile_pinned(bytes: [u8], opts: JitOptions, live_out: u8) -> CompiledStubBlock fails { JitError, x86_decode_mini.DecodeError } {
+    compile_words_stub(bytes, 0x4000u64, opts, live_out)?
+}
+
+test "p2 ldapur stlur imm9 folding boundaries indexed gs page4k and lrcpc2 byte" {
+    let pb = emit_pinned_stub_bank_words(0x1_0000_0000u64)?
+    assert pb.words.len() == 251u64
+    assert FAST_THUNK_COUNT == 39u64
+
+    let pin = JitOptions.new_pinned()
+    let lse2 = pin
+    lse2.lse2_tso = true
+
+    // Direct `[rcx + disp]` boundaries: -256 and +255 fold into single `ldapur`/`stlur`;
+    // 0 keeps `ldapr`/`stlr`; -257 and +256 emit `add`/`sub` + `ldapr`/`stlr` (not single-insn fold).
+    let ld_m256 = p2_compile_pinned([0x48u8, 0x8Bu8, 0x81u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8], lse2, 0u8)?
+    assert ld_m256.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), hg(1u8), -256i32) }
+
+    let ld_p255 = p2_compile_pinned([0x48u8, 0x8Bu8, 0x81u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert ld_p255.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), hg(1u8), 255i32) }
+
+    let st_m256 = p2_compile_pinned([0x48u8, 0x89u8, 0x81u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8], lse2, 0u8)?
+    assert st_m256.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(false, 64u32, hg(0u8), hg(1u8), -256i32) }
+
+    let st_p255 = p2_compile_pinned([0x89u8, 0x81u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert st_p255.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(false, 32u32, hg(0u8), hg(1u8), 255i32) }
+
+    let ld_0 = p2_compile_pinned([0x48u8, 0x8Bu8, 0x01u8], lse2, 0u8)?
+    assert ld_0.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapr(64u32, hg(0u8), hg(1u8)) }
+
+    let st_0 = p2_compile_pinned([0x48u8, 0x89u8, 0x01u8], lse2, 0u8)?
+    assert st_0.block.aot_words[0u64] == a64_single_word() { mut a => a.stlr(64u32, hg(0u8), hg(1u8)) }
+
+    // Boundary -257 (`0xFFFF_FEFF`) and +256 (`0x0000_0100`): 1 word longer, uses `ldapr`/`stlr`.
+    let ld_m257 = p2_compile_pinned([0x48u8, 0x8Bu8, 0x81u8, 0xFFu8, 0xFEu8, 0xFFu8, 0xFFu8], lse2, 0u8)?
+    assert !p2_is_ldapur_or_stlur(ld_m257.block.aot_words[0u64])
+    assert ld_m257.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapr(64u32, hg(0u8), R_ADDR) }
+    assert ld_m257.block.aot_words.len() == ld_m256.block.aot_words.len() + 1u64
+
+    let ld_p256 = p2_compile_pinned([0x48u8, 0x8Bu8, 0x81u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert !p2_is_ldapur_or_stlur(ld_p256.block.aot_words[0u64])
+    assert ld_p256.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapr(64u32, hg(0u8), R_ADDR) }
+
+    // 4 KiB-aligned page split (`+0x1008` and `-0x1008`): `add/sub #1, lsl #12` + `ldapur/stlur #±8` (2 words vs 3).
+    let ld_4k = p2_compile_pinned([0x48u8, 0x8Bu8, 0x81u8, 0x08u8, 0x10u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert ld_4k.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), R_ADDR, 8i32) }
+    assert ld_4k.block.aot_words.len() == ld_p256.block.aot_words.len()
+
+    let st_m4k = p2_compile_pinned([0x48u8, 0x89u8, 0x81u8, 0xF8u8, 0xEFu8, 0xFFu8, 0xFFu8], lse2, 0u8)?
+    assert st_m4k.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(false, 64u32, hg(0u8), R_ADDR, -8i32) }
+
+    // Indexed `[rcx + rdx*8 + 0x10]`: `add x6, x20, x21, lsl #3` + `ldapur x19, [x6, #0x10]` (2 words vs 3).
+    let ld_idx = p2_compile_pinned([0x48u8, 0x8Bu8, 0x44u8, 0xD1u8, 0x10u8], lse2, 0u8)?
+    assert ld_idx.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), R_ADDR, 16i32) }
+    let ld_idx_big = p2_compile_pinned([0x48u8, 0x8Bu8, 0x84u8, 0xD1u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert ld_idx.block.aot_words.len() + 1u64 == ld_idx_big.block.aot_words.len()
+
+    // `mov rax, gs:[0x58]` -> `ldr x6, [x15, #O_TEB]` + `ldapur x19, [x6, #0x58]`.
+    let ld_gs = p2_compile_pinned([0x65u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x58u8, 0x00u8, 0x00u8, 0x00u8], lse2, 0u8)?
+    assert ld_gs.block.aot_words[1u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 64u32, hg(0u8), R_ADDR, 0x58i32) }
+
+    // 8-bit `mov al, [rcx + 5]` / `mov [rcx + 5], al` folds with `CPU_FEAT_LRCPC2` even when `lse2_tso = false`,
+    // and stays on `ldaprb` when `cpu_feats == 0 && !lse2_tso`.
+    let lrcpc = pin
+    lrcpc.cpu_feats = port_guest_mem.CPU_FEAT_LRCPC2
+    let ld_b_port = p2_compile_pinned([0x8Au8, 0x41u8, 0x05u8], pin, 0u8)?
+    let ld_b_lrcpc = p2_compile_pinned([0x8Au8, 0x41u8, 0x05u8], lrcpc, 0u8)?
+    assert !p2_has_ldapur_stlur(ld_b_port.block.aot_words.view_of())
+    assert ld_b_lrcpc.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 8u32, R_T0, hg(1u8), 5i32) }
+    assert ld_b_lrcpc.block.aot_words.len() + 1u64 == ld_b_port.block.aot_words.len()
+
+    let st_b_lrcpc = p2_compile_pinned([0x88u8, 0x41u8, 0xFBu8], lrcpc, 0u8)?
+    assert st_b_lrcpc.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(false, 8u32, hg(0u8), hg(1u8), -5i32) }
+
+    // 16-bit with `CPU_FEAT_LRCPC2` alone (no `lse2_tso`) MUST keep the alignment diamond.
+    let ld_w_lrcpc = p2_compile_pinned([0x66u8, 0x8Bu8, 0x41u8, 0x02u8], lrcpc, 0u8)?
+    assert !p2_has_ldapur_stlur(ld_w_lrcpc.block.aot_words.view_of())
+
+    // 16-bit and 8-bit with `lse2_tso = true` fold across widths.
+    let ld_w_lse2 = p2_compile_pinned([0x66u8, 0x8Bu8, 0x41u8, 0x03u8], lse2, 0u8)?
+    assert ld_w_lse2.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 16u32, R_T0, hg(1u8), 3i32) }
+    let st_w_lse2 = p2_compile_pinned([0x66u8, 0x89u8, 0x41u8, 0xFDu8], lse2, 0u8)?
+    assert st_w_lse2.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(false, 16u32, hg(0u8), hg(1u8), -3i32) }
+    let ld_b_lse2 = p2_compile_pinned([0x8Au8, 0x41u8, 0xFFu8], lse2, 0u8)?
+    assert ld_b_lse2.block.aot_words[0u64] == a64_single_word() { mut a => a.ldapur_stlur(true, 8u32, R_T0, hg(1u8), -1i32) }
+
+    // `tso = false` unpinned negative `imm9` folds to `ldur`/`stur` and `[rcx+rdx*8]` uses `ldst_reg`.
+    let notso = pin
+    notso.tso = false
+    let ld_reg_idx = p2_compile_pinned([0x48u8, 0x8Bu8, 0x04u8, 0xD1u8], notso, 0u8)?
+    assert ld_reg_idx.block.aot_words[0u64] == a64_single_word() { mut a => a.ldst_reg(.Load, 64u32, hg(0u8), hg(1u8), hg(2u8), .Scaled) }
+
+    // 32-bit address override `mov eax, [ecx+8]` must NOT fold into 64-bit `ldapur [x20, #8]`.
+    let ld_a32 = p2_compile_pinned([0x67u8, 0x8Bu8, 0x41u8, 0x08u8], lse2, 0u8)?
+    assert !p2_is_ldapur_or_stlur(ld_a32.block.aot_words[0u64])
+}
+
+test "p2 ldp stp pairing rbp alias zero store aliasing hazards and opt region" {
+    let pin = JitOptions.new_pinned()
+    pin.hw_fpcr = false
+    let notso = pin
+    notso.tso = false
+    let opt = pin
+    opt.opt_region = true
+    let opt_notso = notso
+    opt_notso.opt_region = true
+    let so = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+
+    // 1. Frame-pointer prologue: `push rbp; mov rbp, rsp; sub rsp, 0x20; mov [rbp-0x10], rax; mov [rbp-0x08], rbx; mov rcx, [rbp-0x10]; mov rdx, [rbp-0x08]`
+    let fp_bytes: [u8; 24] = [
+        0x55u8,
+        0x48u8, 0x89u8, 0xE5u8,
+        0x48u8, 0x83u8, 0xECu8, 0x20u8,
+        0x48u8, 0x89u8, 0x45u8, 0xF0u8,
+        0x48u8, 0x89u8, 0x5Du8, 0xF8u8,
+        0x48u8, 0x8Bu8, 0x4Du8, 0xF0u8,
+        0x48u8, 0x8Bu8, 0x55u8, 0xF8u8,
+    ]
+    let fp_base = p2_compile_pinned(fp_bytes, pin, 0u8)?
+    let (_, fp_ldp, fp_stp) = g4_count_ops(fp_base.block.aot_words.view_of())
+    assert fp_stp >= 1u64 && fp_ldp >= 1u64
+    let fp_opt = p2_compile_pinned(fp_bytes, opt, 0u8)?
+    let (_, fpo_ldp, fpo_stp) = g4_count_ops(fp_opt.block.aot_words.view_of())
+    assert fpo_stp >= 1u64 && fpo_ldp >= 1u64
+
+    // `trace_block_pc` must match baseline `aot_words` word-for-word.
+    let fp_ins = x86_decode_mini.decode_all(fp_bytes, 0x4000u64)?
+    let .Some(tr) = trace_baseline_block_pc_with_words(fp_ins.view_of(), pin, 0u8, so, 0u64) else {
+        assert false
+        return
+    }
+    assert tr.words == fp_base.block.aot_words
+
+    // 2. Unproven `rbp` (no `mov rbp, rsp`) MUST NOT pair under `tso = true`, and DOES pair under `tso = false`.
+    let raw_rbp: [u8; 8] = [0x48u8, 0x89u8, 0x45u8, 0xF0u8, 0x48u8, 0x89u8, 0x5Du8, 0xF8u8]
+    let rr_tso = p2_compile_pinned(raw_rbp, pin, 0u8)?
+    let (_, _, rr_tso_stp) = g4_count_ops(rr_tso.block.aot_words.view_of())
+    assert rr_tso_stp == 0u64
+    let rr_notso = p2_compile_pinned(raw_rbp, notso, 0u8)?
+    let (_, _, rr_notso_stp) = g4_count_ops(rr_notso.block.aot_words.view_of())
+    assert rr_notso_stp == 1u64
+
+    // 3. `mov qword [rsp], 0; mov qword [rsp+8], 0` -> `stp xzr, xzr, [x23]`.
+    let z_bytes: [u8; 17] = [
+        0x48u8, 0xC7u8, 0x04u8, 0x24u8, 0u8, 0u8, 0u8, 0u8,
+        0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x08u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let z_blk = p2_compile_pinned(z_bytes, pin, 0u8)?
+    assert z_blk.block.aot_words[0u64] == a64_single_word() { mut a => a.stp_x(R_ZR, R_ZR, hg(4u8), 0i32) }
+
+    // 4. `stack_tso = true` disables all pairing under `tso = true`.
+    let stso = pin
+    stso.stack_tso = true
+    let z_stso = p2_compile_pinned(z_bytes, stso, 0u8)?
+    let (_, _, zs_stp) = g4_count_ops(z_stso.block.aot_words.view_of())
+    assert zs_stp == 0u64
+
+    // 5. Aliasing hazards (even under `!tso` and `opt_region`):
+    //    `mov rcx, [rcx]; mov rdx, [rcx+8]` -> NOT paired.
+    let haz1: [u8; 7] = [0x48u8, 0x8Bu8, 0x09u8, 0x48u8, 0x8Bu8, 0x51u8, 0x08u8]
+    for o in [notso, opt_notso] {
+        let b = p2_compile_pinned(haz1, o, 0u8)?
+        let (_, ldp, _) = g4_count_ops(b.block.aot_words.view_of())
+        assert ldp == 0u64
+    }
+    //    `mov rdx, [rcx+8]; mov rcx, [rcx]` -> NOT paired.
+    let haz2: [u8; 7] = [0x48u8, 0x8Bu8, 0x51u8, 0x08u8, 0x48u8, 0x8Bu8, 0x09u8]
+    for o in [notso, opt_notso] {
+        let b = p2_compile_pinned(haz2, o, 0u8)?
+        let (_, ldp, _) = g4_count_ops(b.block.aot_words.view_of())
+        assert ldp == 0u64
+    }
+    //    `mov rax, [rsp]; mov rsp, [rsp+8]` -> NOT paired (even in `opt_region`).
+    let haz3: [u8; 9] = [0x48u8, 0x8Bu8, 0x04u8, 0x24u8, 0x48u8, 0x8Bu8, 0x64u8, 0x24u8, 0x08u8]
+    for o in [pin, opt] {
+        let b = p2_compile_pinned(haz3, o, 0u8)?
+        let (_, ldp, _) = g4_count_ops(b.block.aot_words.view_of())
+        assert ldp == 0u64
+    }
+    //    `mov rax, [rsp]; mov rax, [rsp+8]` (rt == rt2) -> NOT paired.
+    let haz4: [u8; 9] = [0x48u8, 0x8Bu8, 0x04u8, 0x24u8, 0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x08u8]
+    let h4_b = p2_compile_pinned(haz4, pin, 0u8)?
+    assert g4_count_ops(h4_b.block.aot_words.view_of()).1 == 0u64
+
+    // 6. `opt_region` now also batches `push`/`pop` runs + `sub`/`add rsp`.
+    let pp_bytes: [u8; 16] = [
+        0x53u8, 0x55u8, 0x56u8,
+        0x48u8, 0x83u8, 0xECu8, 0x20u8,
+        0x48u8, 0x83u8, 0xC4u8, 0x20u8,
+        0x5Eu8, 0x5Du8, 0x5Bu8,
+        0x90u8, 0xC3u8,
+    ]
+    let pp_opt = p2_compile_pinned(pp_bytes, opt, 0u8)?
+    let (_, pp_ldp, pp_stp) = g4_count_ops(pp_opt.block.aot_words.view_of())
+    assert pp_stp >= 1u64 && pp_ldp >= 1u64
+
+    // 7. `imm7` boundary: `[-512, 504]` pairs; `504 + 512` pairs; `512 + 520` does NOT pair.
+    let ok_hi: [u8; 16] = [
+        0x48u8, 0x89u8, 0x84u8, 0x24u8, 0xF8u8, 0x01u8, 0u8, 0u8, // [rsp+504]
+        0x48u8, 0x89u8, 0x9Cu8, 0x24u8, 0x00u8, 0x02u8, 0u8, 0u8, // [rsp+512]
+    ]
+    assert g4_count_ops(p2_compile_pinned(ok_hi, pin, 0u8)?.block.aot_words.view_of()).2 == 1u64
+    let bad_hi: [u8; 16] = [
+        0x48u8, 0x89u8, 0x84u8, 0x24u8, 0x00u8, 0x02u8, 0u8, 0u8, // [rsp+512]
+        0x48u8, 0x89u8, 0x9Cu8, 0x24u8, 0x08u8, 0x02u8, 0u8, 0u8, // [rsp+520]
+    ]
+    assert g4_count_ops(p2_compile_pinned(bad_hi, pin, 0u8)?.block.aot_words.view_of()).2 == 0u64
+
+    // 8. Multi-block `opt_region` pairs `push`/`pop` inside block bodies.
+    let b0_ins = x86_decode_mini.decode_all([0x53u8, 0x55u8, 0x48u8, 0x85u8, 0xC0u8, 0x74u8, 0x04u8], 0x5000u64)?
+    let b1_ins = x86_decode_mini.decode_all([0x5Du8, 0x5Bu8, 0x90u8, 0xC3u8], 0x5007u64)?
+    let b2_ins = x86_decode_mini.decode_all([0x5Du8, 0x5Bu8, 0xC3u8], 0x500Bu64)?
+    let reg = Region {
+        entry_rip: 0x5000u64
+        blocks: [
+            RegionBlock { entry_rip: 0x5000u64, insns: move b0_ins, exit_live_flags: 0u8 },
+            RegionBlock { entry_rip: 0x5007u64, insns: move b1_ins, exit_live_flags: 0u8 },
+            RegionBlock { entry_rip: 0x500Bu64, insns: move b2_ins, exit_live_flags: 0u8 },
+        ]
+        leaf_callees: []
+        total_insns: 11u64
+        cloned_insns: 7u64
+        pdata_end: 0u64
+        exit_live_flags: 0u8
+    }
+    let .Compiled(cr) = compile_region_outcome_with_stats(reg, opt, so)? else {
+        assert false
+        return
+    }
+    let (_, mr_ldp, mr_stp) = g4_count_ops(cr.stub_block.block.aot_words.view_of())
+    assert mr_stp >= 1u64 && mr_ldp >= 2u64
+}
+
+test "p2 jit opt atomic and shuffle codegen and rdtsc cntfrq hoist" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code_pg, code_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(code_pg, code_len) }
+
+        let base = JitOptions.new_pinned()
+        base.hw_fpcr = false
+        assert base.jit_opt == 0u32
+        let opt_a = base.with_jit_opt(JIT_OPT_ATOMIC)
+        let opt_s = base.with_jit_opt(JIT_OPT_SHUFFLE)
+
+        // 0. Non-LOCK `bt dword [rcx+0x14], 3` and `bts` reuse `emit_load_mem_op` / `emit_store_mem_reuse_op`.
+        let lse2 = base
+        lse2.lse2_tso = true
+        let bt_lse2 = p2_compile_via_mem(code_pg, [0x0Fu8, 0xBAu8, 0x61u8, 0x14u8, 0x03u8], lse2, FLAG_ALL)?
+        assert p2_has_word(bt_lse2.block.aot_words.view_of(), a64_single_word() { mut a => a.ldapur_stlur(true, 32u32, R_T0, hg(1u8), 0x14i32) })
+        let bts_lse2 = p2_compile_via_mem(code_pg, [0x0Fu8, 0xBAu8, 0x69u8, 0x14u8, 0x03u8], lse2, FLAG_ALL)?
+        assert p2_has_word(bts_lse2.block.aot_words.view_of(), a64_single_word() { mut a => a.ldapur_stlur(true, 32u32, R_T0, hg(1u8), 0x14i32) })
+        assert p2_has_word(bts_lse2.block.aot_words.view_of(), a64_single_word() { mut a => a.ldapur_stlur(false, 32u32, R_T3, hg(1u8), 0x14i32) })
+
+        // 2. `mov qword [rcx+0], 0` non-zero imm must NOT pair with `mov [rcx+8], 0`.
+        let nz_bytes: [u8; 17] = [
+            0x48u8, 0xC7u8, 0x04u8, 0x24u8, 1u8, 0u8, 0u8, 0u8,
+            0x48u8, 0xC7u8, 0x44u8, 0x24u8, 0x08u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        let nz_b = p2_compile_pinned(nz_bytes, base, 0u8)?
+        assert g4_count_ops(nz_b.block.aot_words.view_of()).2 == 0u64
+
+        // 1. `JIT_OPT_ATOMIC`: returning LSE AMO (`lock xadd [rcx], edx`) drops `dmb ish` and shrinks.
+        let xadd_bytes: [u8; 4] = [0xF0u8, 0x0Fu8, 0xC1u8, 0x11u8]
+        let xa0 = p2_compile_via_mem(code_pg, xadd_bytes, base, 0u8)?
+        let xa1 = p2_compile_via_mem(code_pg, xadd_bytes, opt_a, 0u8)?
+        assert p2_count_dmb_ish(xa0.block.aot_words.view_of()) == 1u64
+        assert p2_count_dmb_ish(xa1.block.aot_words.view_of()) == 0u64
+        assert xa1.block.aot_words.len() < xa0.block.aot_words.len()
+
+        // 2. Non-`LOCK` `cmpxchg rcx, rdx` and `cmpxchg [rcx], rdx` become branchless (`csel`, 0 `b.cond`).
+        let cr_bytes: [u8; 4] = [0x48u8, 0x0Fu8, 0xB1u8, 0xD1u8]
+        let cr0 = p2_compile_via_mem(code_pg, cr_bytes, base, FLAG_ALL)?
+        let cr1 = p2_compile_via_mem(code_pg, cr_bytes, opt_a, FLAG_ALL)?
+        assert p2_count_bcond(cr0.block.aot_words.view_of()) >= 1u64
+        assert p2_count_bcond(cr1.block.aot_words.view_of()) == 0u64
+        assert p2_count_csel(cr1.block.aot_words.view_of()) >= 2u64
+
+        let cm_bytes: [u8; 4] = [0x48u8, 0x0Fu8, 0xB1u8, 0x11u8]
+        let cm1 = p2_compile_via_mem(code_pg, cm_bytes, opt_a, FLAG_ALL)?
+        assert p2_count_bcond(cm1.block.aot_words.view_of()) == 0u64
+        assert p2_count_csel(cm1.block.aot_words.view_of()) == 1u64
+
+        // 3. `LOCK cmpxchg [rcx], rdx` keeps `dmb ish` in cold mismatch stub (not on hot path).
+        let lcm_bytes: [u8; 5] = [0xF0u8, 0x48u8, 0x0Fu8, 0xB1u8, 0x11u8]
+        let lcm0 = p2_compile_via_mem(code_pg, lcm_bytes, base, FLAG_ALL)?
+        let lcm1 = p2_compile_via_mem(code_pg, lcm_bytes, opt_a, FLAG_ALL)?
+        let dmb_w = a64_single_word() { mut a => a.dmb_ish() }
+        assert p2_count_dmb_ish(lcm1.block.aot_words.view_of()) == 1u64
+        // Hot body ends before the cold tail; verify `dmb ish` is placed strictly after the `b.ne` in `lcm1`.
+        let bne_idx: u64 = std.u64.MAX
+        let dmb_idx: u64 = std.u64.MAX
+        for wi in 0u64..lcm1.block.aot_words.len() {
+            let w = lcm1.block.aot_words[wi]
+            if bne_idx == std.u64.MAX && (w & 0xFF00_001Fu32) == (0x5400_0000u32 | a64_encode.NE) {
+                bne_idx = wi
+            }
+            if w == dmb_w {
+                dmb_idx = wi
+            }
+        }
+        assert bne_idx < dmb_idx && dmb_idx != std.u64.MAX
+        let dmb0_idx: u64 = std.u64.MAX
+        let beq0_idx: u64 = std.u64.MAX
+        for wi in 0u64..lcm0.block.aot_words.len() {
+            let w = lcm0.block.aot_words[wi]
+            if dmb0_idx == std.u64.MAX && w == dmb_w {
+                dmb0_idx = wi
+            }
+            if beq0_idx == std.u64.MAX && (w & 0xFF00_001Fu32) == (0x5400_0000u32 | a64_encode.EQ) {
+                beq0_idx = wi
+            }
+        }
+        assert dmb0_idx < beq0_idx && beq0_idx != std.u64.MAX
+
+        // 4. `LOCK cmpxchg16b [rcx]` preserves `dmb ish` on both paths (`ldaxp`/`stlxp`).
+        let c16_bytes: [u8; 5] = [0xF0u8, 0x48u8, 0x0Fu8, 0xC7u8, 0x09u8]
+        let c16_1 = p2_compile_via_mem(code_pg, c16_bytes, opt_a, FLAG_ALL)?
+        assert p2_count_dmb_ish(c16_1.block.aot_words.view_of()) == 2u64
+
+        // 5. `JIT_OPT_SHUFFLE`: `pshufd xmm0, xmm1, 0x39` shrinks from 5 words to 1 (`ext`).
+        let ps_bytes: [u8; 5] = [0x66u8, 0x0Fu8, 0x70u8, 0xC1u8, 0x39u8]
+        let ps0 = p2_compile_via_mem(code_pg, ps_bytes, base, 0u8)?
+        let ps1 = p2_compile_via_mem(code_pg, ps_bytes, opt_s, 0u8)?
+        assert ps1.block.aot_words.len() + 3u64 <= ps0.block.aot_words.len()
+        assert p2_has_word(ps1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_ext(vx(0u8), vx(1u8), vx(1u8), 4u32) })
+
+        // `shufps xmm0, xmm1, 0x88` -> `uzp1`.
+        let sp_bytes: [u8; 4] = [0x0Fu8, 0xC6u8, 0xC1u8, 0x88u8]
+        let sp0 = p2_compile_via_mem(code_pg, sp_bytes, base, 0u8)?
+        let sp1 = p2_compile_via_mem(code_pg, sp_bytes, opt_s, 0u8)?
+        assert sp1.block.aot_words.len() + 3u64 <= sp0.block.aot_words.len()
+        assert p2_has_word(sp1.block.aot_words.view_of(), a64_single_word() { mut a => a.v_uzp1(2u32, vx(0u8), vx(0u8), vx(1u8)) })
+
+        // `movups xmm0, [rcx + rdx]` -> `ldst_q_reg`.
+        let vu_bytes: [u8; 4] = [0x0Fu8, 0x10u8, 0x04u8, 0x11u8]
+        let vu0 = p2_compile_via_mem(code_pg, vu_bytes, base, 0u8)?
+        let vu1 = p2_compile_via_mem(code_pg, vu_bytes, opt_s, 0u8)?
+        assert p2_has_word(vu1.block.aot_words.view_of(), a64_single_word() { mut a => a.ldst_q_reg(true, vx(0u8), hg(1u8), hg(2u8)) })
+        assert vu1.block.aot_words.len() + 1u64 == vu0.block.aot_words.len()
+
+        // `movups xmm0, [rcx - 16]` -> `ldur_q`.
+        let vur_bytes: [u8; 4] = [0x0Fu8, 0x10u8, 0x41u8, 0xF0u8]
+        let vur1 = p2_compile_via_mem(code_pg, vur_bytes, opt_s, 0u8)?
+        assert p2_has_word(vur1.block.aot_words.view_of(), a64_single_word() { mut a => a.ldur_q(vx(0u8), hg(1u8), -16i32) })
+
+        // `vmovdqu ymm0, [rcx + 32]` -> `ldp_q`.
+        let v256_bytes: [u8; 5] = [0xC5u8, 0xFEu8, 0x6Fu8, 0x41u8, 0x20u8]
+        let v256_0 = p2_compile_via_mem(code_pg, v256_bytes, base, 0u8)?
+        let v256_1 = p2_compile_via_mem(code_pg, v256_bytes, opt_s, 0u8)?
+        assert p2_count_ldp_stp_q(v256_0.block.aot_words.view_of()).0 == 0u64
+        assert p2_count_ldp_stp_q(v256_1.block.aot_words.view_of()).0 == 1u64
+
+        // 6. `RDTSC; RDTSCP` back-to-back hoists `mrs cntfrq_el0` to a single check.
+        let tsc_bytes: [u8; 5] = [0x0Fu8, 0x31u8, 0x0Fu8, 0x01u8, 0xF9u8]
+        let tsc_b = p2_compile_via_mem(code_pg, tsc_bytes, base, FLAG_ALL)?
+        assert p2_count_mrs_cntfrq(tsc_b.block.aot_words.view_of()) == 1u64
+    }
+}

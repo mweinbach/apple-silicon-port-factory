@@ -60,6 +60,42 @@ priv fn try_lower_atomic(
     }
 }
 
+/// Emit the effective address of an atomic memory operand, returning the pinned
+/// base GPR directly (skipping `mov R_ADDR, base`) for plain `[base64]` when
+/// `JIT_OPT_ATOMIC` is active.
+priv fn emit_atomic_addr(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+) -> u32 {
+    if opts_opt_atomic(em.opts) && em.opts.pin_regs && is_direct_gpr64_mem(mem, addr_size_bits) && mem.disp == 0i64 {
+        return hg(mem.base.index())
+    }
+    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    R_ADDR
+}
+
+/// Read an atomic source GPR (low `bits` consumed; high bits ignored by LSE AMOs
+/// and masked/shifted flag helpers), reusing its pinned register directly under
+/// `JIT_OPT_ATOMIC` when `!reg.is_high8()`.
+priv fn emit_atomic_src_reg(mut em: Emitter, reg: x86_ir.Reg, scratch: u32) -> u32 {
+    if opts_opt_atomic(em.opts) && em.opts.pin_regs && !reg.is_high8() {
+        return hg(reg.index())
+    }
+    emit_load_gpr(mut em, reg, scratch)
+    scratch
+}
+
+/// Emit `dmb ish` after a returning acquire-release LSE AMO (`LD{ADD,CLR,SET,EOR}AL`,
+/// `SWPAL`) only when `JIT_OPT_ATOMIC` is off or `old_dst == R_ZR` (writing `ZR`
+/// suppresses acquire semantics). Mirrors Rust `more.rs::ordered_swap`.
+priv fn emit_atomic_amo_fence(mut em: Emitter, old_dst: u32) {
+    if !opts_opt_atomic(em.opts) || old_dst == R_ZR {
+        em.a.dmb_ish()
+    }
+}
+
 /// Shared atomic bit-test-and-modify helper used by `lower_bit_cmov.blood` for
 /// `LOCK bts` (`1`), `LOCK btr` (`2`), and `LOCK btc` (`3`). Preserves `NZCV`.
 priv fn emit_atomic_bit_rmw(
@@ -78,7 +114,7 @@ priv fn emit_atomic_bit_rmw(
         2u8 => em.a.ldclral(bits, mask_reg, old_dst, addr)
         _ => em.a.ldeoral(bits, mask_reg, old_dst, addr)
     }
-    em.a.dmb_ish()
+    emit_atomic_amo_fence(mut em, old_dst)
 }
 
 priv fn acc_reg(bits: u32) -> x86_ir.Reg {
@@ -117,11 +153,11 @@ priv fn lower_xchg_mem(
     if !is_valid_scalar_width(bits) {
         return .Bailout(.UnsupportedWidth { bits })
     }
-    emit_load_gpr(mut em, reg_op, R_T1)
-    emit_eff_addr(mut em, mem_op, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
-    em.a.swpal(bits, R_T1, R_T0, R_ADDR)
-    em.a.dmb_ish()
+    let src_r = emit_atomic_src_reg(mut em, reg_op, R_T1)
+    let addr_r = emit_atomic_addr(mut em, mem_op, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    em.a.swpal(bits, src_r, R_T0, addr_r)
+    emit_atomic_amo_fence(mut em, R_T0)
     emit_store_gpr(mut em, reg_op, R_T0)
     .Continue
 }
@@ -150,14 +186,48 @@ priv fn lower_cmpxchg(
         return .Bailout(.UnsupportedWidth { bits })
     }
     let acc = acc_reg(bits)
+    let compact = opts_opt_atomic(em.opts)
     if op0.kind == .Reg {
         if is_lock || !op0.reg.is_gpr() || op0.reg.bit_width().to_u32() != bits {
             return .Bailout(bad_op)
         }
+        let live_out = em.cur_live_out
+        if compact && em.opts.pin_regs && !em.opts.track_last_bits && !op0.reg.is_high8() && !op1.reg.is_high8() {
+            let acc_hr = hg(0u8)
+            let dst_hr = hg(op0.reg.index())
+            let src_hr = hg(op1.reg.index())
+            if live_out != 0u8 {
+                emit_add_sub_compute(mut em, bits, true, acc_hr, dst_hr, R_T3, (live_out & F_PF) != 0u8)
+                record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+            } else {
+                emit_add_sub_compute(mut em, bits, true, acc_hr, dst_hr, R_T3, false)
+                em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+            }
+            if op0.reg.index() == 0u8 {
+                emit_store_gpr(mut em, op0.reg, src_hr)
+            } else if bits == 64u32 {
+                em.a.mov_rr(true, R_T0, dst_hr)
+                em.a.csel(true, dst_hr, src_hr, dst_hr, a64_encode.EQ)
+                em.a.csel(true, acc_hr, acc_hr, R_T0, a64_encode.EQ)
+            } else if bits == 32u32 {
+                // 64-bit `csel` preserves upper 32 bits of `RAX` on equal and `dst` on unequal.
+                em.a.mov_rr(false, R_T1, src_hr)
+                em.a.mov_rr(false, R_T0, dst_hr)
+                em.a.csel(true, dst_hr, R_T1, dst_hr, a64_encode.EQ)
+                em.a.csel(true, acc_hr, acc_hr, R_T0, a64_encode.EQ)
+            } else {
+                em.a.mov_rr(true, R_T1, dst_hr)
+                em.a.bfxil0(R_T1, src_hr, bits)
+                em.a.mov_rr(true, R_T0, acc_hr)
+                em.a.bfxil0(R_T0, dst_hr, bits)
+                em.a.csel(true, dst_hr, R_T1, dst_hr, a64_encode.EQ)
+                em.a.csel(true, acc_hr, acc_hr, R_T0, a64_encode.EQ)
+            }
+            return .Continue
+        }
         emit_load_gpr(mut em, op1.reg, R_T1) // src
         emit_load_gpr(mut em, acc, R_T2)     // expected
         emit_load_gpr(mut em, op0.reg, R_T0) // dst
-        let live_out = em.cur_live_out
         if live_out != 0u8 {
             emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & F_PF) != 0u8)
             record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
@@ -185,6 +255,63 @@ priv fn lower_cmpxchg(
     if validate_mem(ins, op0.mem, false) is .Some(r) {
         return .Bailout(r)
     }
+    let live_out = em.cur_live_out
+    if compact {
+        let src_r = emit_atomic_src_reg(mut em, op1.reg, R_T1)
+        let addr_r = emit_atomic_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip())
+        let acc_r: u32 = if em.opts.pin_regs {
+            hg(0u8)
+        } else {
+            emit_load_gpr(mut em, acc, R_T2)
+            R_T2
+        }
+        emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+        em.a.mov_rr(bits == 64u32, R_T0, acc_r)
+        em.a.casal(bits, R_T0, src_r, addr_r)
+        if live_out != 0u8 {
+            emit_add_sub_compute(mut em, bits, true, acc_r, R_T0, R_T3, (live_out & F_PF) != 0u8)
+        } else if bits >= 32u32 {
+            em.a.addsub_rr(if bits == 64u32 { .W64 } else { .W32 }, .Sub, .Yes, R_ZR, acc_r, R_T0, 0u32)
+        } else if em.opts.pin_regs {
+            // `casal` zero-extends `R_T0`; mask `acc_r` to `bits` so upper bits do not skew `EQ`.
+            em.a.ubfm(false, R_TMP, acc_r, 0u32, bits - 1u32)
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, R_TMP, R_T0, 0u32)
+        } else {
+            em.a.addsub_rr(.W32, .Sub, .Yes, R_ZR, acc_r, R_T0, 0u32)
+        }
+        if !is_lock && em.opts.pin_regs && !em.opts.track_last_bits {
+            if bits >= 32u32 {
+                // `casal(32)` zero-extends `R_T0`; 64-bit `csel` preserves upper 32 bits of `RAX` on match.
+                em.a.csel(true, acc_r, acc_r, R_T0, a64_encode.EQ)
+            } else {
+                em.a.mov_rr(true, R_T1, acc_r)
+                em.a.bfxil0(R_T1, R_T0, bits)
+                em.a.csel(true, acc_r, acc_r, R_T1, a64_encode.EQ)
+            }
+        } else if is_lock && em.opts.pin_regs && !em.opts.track_last_bits && bits >= 32u32 {
+            // Succeeded `CASAL` performs an acquire-release write; emit `dmb ish` + writeback
+            // strictly off the hot path on failure (matching Rust `more.rs`).
+            let fail_br = em.a.bcond(a64_encode.NE)
+            em.cas_fail_sites.push(CasFailSite {
+                br_pos: fail_br
+                resume_pos: em.a.pos()
+                is_64: bits == 64u32
+            })
+        } else {
+            let matched = em.a.bcond(a64_encode.EQ)
+            if is_lock {
+                em.a.dmb_ish()
+            }
+            emit_store_gpr(mut em, acc, R_T0)
+            em.a.bind(matched)
+        }
+        if live_out != 0u8 {
+            record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
+        } else {
+            em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
+        }
+        return .Continue
+    }
     emit_load_gpr(mut em, op1.reg, R_T1) // desired
     emit_load_gpr(mut em, acc, R_T2)     // expected (zero-extended)
     emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
@@ -195,7 +322,6 @@ priv fn lower_cmpxchg(
     if is_lock {
         em.a.dmb_ish()
     }
-    let live_out = em.cur_live_out
     if live_out != 0u8 {
         emit_add_sub_compute(mut em, bits, true, R_T2, R_T0, R_T3, (live_out & F_PF) != 0u8)
         record_add_sub_flags(mut em, .Sub, R_T3, false, live_out)
@@ -260,16 +386,16 @@ priv fn lower_xadd(
     if validate_mem(ins, op0.mem, false) is .Some(r) {
         return .Bailout(r)
     }
-    emit_load_gpr(mut em, op1.reg, R_T1)
-    emit_eff_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
-    em.a.ldaddal(bits, R_T1, R_T0, R_ADDR)
+    let src_r = emit_atomic_src_reg(mut em, op1.reg, R_T1)
+    let addr_r = emit_atomic_addr(mut em, op0.mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    em.a.ldaddal(bits, src_r, R_T0, addr_r)
     if is_lock {
-        em.a.dmb_ish()
+        emit_atomic_amo_fence(mut em, R_T0)
     }
     let live_out = em.cur_live_out
     if live_out != 0u8 {
-        emit_add_sub_compute(mut em, bits, false, R_T0, R_T1, R_T2, (live_out & F_PF) != 0u8)
+        emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
         record_add_sub_flags(mut em, .Add, R_T2, false, live_out)
     } else {
         em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
@@ -302,42 +428,47 @@ priv fn lower_lock_alu_bin(
     if op1.kind == .Reg && op1.reg.bit_width().to_u32() != bits {
         return .Bailout(.UnsupportedWidth { bits: op1.reg.bit_width().to_u32() })
     }
-    emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
-    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let src_r: u32 = if op1.kind == .Reg {
+        emit_atomic_src_reg(mut em, op1.reg, R_T1)
+    } else {
+        emit_read_int_op(mut em, ins, 1u8, bits, R_T1)
+        R_T1
+    }
+    let addr_r = emit_atomic_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
     let x = bits == 64u32
     let live_out = em.cur_live_out
     match kind {
         0u8 => {
-            em.a.ldaddal(bits, R_T1, R_T0, R_ADDR)
-            em.a.dmb_ish()
+            em.a.ldaddal(bits, src_r, R_T0, addr_r)
+            emit_atomic_amo_fence(mut em, R_T0)
             if live_out != 0u8 {
-                emit_add_sub_compute(mut em, bits, false, R_T0, R_T1, R_T2, (live_out & F_PF) != 0u8)
+                emit_add_sub_compute(mut em, bits, false, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
                 record_add_sub_flags(mut em, .Add, R_T2, false, live_out)
             } else {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
             }
         }
         1u8 => {
-            em.a.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T2, R_ZR, R_T1, 0u32)
-            em.a.ldaddal(bits, R_T2, R_T0, R_ADDR)
-            em.a.dmb_ish()
+            em.a.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T2, R_ZR, src_r, 0u32)
+            em.a.ldaddal(bits, R_T2, R_T0, addr_r)
+            emit_atomic_amo_fence(mut em, R_T0)
             if live_out != 0u8 {
-                emit_add_sub_compute(mut em, bits, true, R_T0, R_T1, R_T2, (live_out & F_PF) != 0u8)
+                emit_add_sub_compute(mut em, bits, true, R_T0, src_r, R_T2, (live_out & F_PF) != 0u8)
                 record_add_sub_flags(mut em, .Sub, R_T2, false, live_out)
             } else {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
             }
         }
         2u8 => {
-            em.a.mvn(x, R_T2, R_T1)
-            em.a.ldclral(bits, R_T2, R_T0, R_ADDR)
-            em.a.dmb_ish()
+            em.a.mvn(x, R_T2, src_r)
+            em.a.ldclral(bits, R_T2, R_T0, addr_r)
+            emit_atomic_amo_fence(mut em, R_T0)
             if live_out == 0u8 {
                 em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
             } else if bits >= 32u32 && (live_out & (F_ZF | F_SF)) != 0u8 {
                 let dst = if (live_out & F_PF) != 0u8 { R_T2 } else { R_ZR }
-                em.a.logic_rr(x, 3u32, dst, R_T0, R_T1, 0u32, 0u32)
+                em.a.logic_rr(x, 3u32, dst, R_T0, src_r, 0u32, 0u32)
                 let mem: u8 = if (live_out & F_PF) != 0u8 {
                     em.a.str(8u32, R_T2, em.cpu_reg(), O_PFV)
                     F_PF
@@ -347,24 +478,24 @@ priv fn lower_lock_alu_bin(
                 em.flags = FlagState { src: .Logic, host: F_NZCV, mem }
             } else {
                 if (live_out & F_SZP) != 0u8 {
-                    em.a.logic_rr(x, 0u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+                    em.a.logic_rr(x, 0u32, R_T2, R_T0, src_r, 0u32, 0u32)
                 }
                 emit_set_logic_flags_live(mut em, R_T2, bits, live_out)
             }
         }
         3u8 => {
-            em.a.ldsetal(bits, R_T1, R_T0, R_ADDR)
-            em.a.dmb_ish()
+            em.a.ldsetal(bits, src_r, R_T0, addr_r)
+            emit_atomic_amo_fence(mut em, R_T0)
             if (live_out & F_SZP) != 0u8 {
-                em.a.logic_rr(x, 1u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+                em.a.logic_rr(x, 1u32, R_T2, R_T0, src_r, 0u32, 0u32)
             }
             emit_set_logic_flags_live(mut em, R_T2, bits, live_out)
         }
         _ => {
-            em.a.ldeoral(bits, R_T1, R_T0, R_ADDR)
-            em.a.dmb_ish()
+            em.a.ldeoral(bits, src_r, R_T0, addr_r)
+            emit_atomic_amo_fence(mut em, R_T0)
             if (live_out & F_SZP) != 0u8 {
-                em.a.logic_rr(x, 2u32, R_T2, R_T0, R_T1, 0u32, 0u32)
+                em.a.logic_rr(x, 2u32, R_T2, R_T0, src_r, 0u32, 0u32)
             }
             emit_set_logic_flags_live(mut em, R_T2, bits, live_out)
         }
@@ -388,16 +519,16 @@ priv fn lower_lock_inc_dec(
     if !is_valid_scalar_width(bits) {
         return .Bailout(.UnsupportedWidth { bits })
     }
-    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let addr_r = emit_atomic_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
     let x = bits == 64u32
     if is_dec {
         em.a.movn(x, R_T2, 0u32, 0u32)
     } else {
         em.a.movz(x, R_T2, 1u32, 0u32)
     }
-    em.a.ldaddal(bits, R_T2, R_T0, R_ADDR)
-    em.a.dmb_ish()
+    em.a.ldaddal(bits, R_T2, R_T0, addr_r)
+    emit_atomic_amo_fence(mut em, R_T0)
     let live_out = em.cur_live_out
     let need_new = live_out & (F_SZP | F_OF)
     if need_new != 0u8 {
@@ -434,14 +565,14 @@ priv fn lower_lock_neg(
     if !is_valid_scalar_width(bits) {
         return .Bailout(.UnsupportedWidth { bits })
     }
-    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let addr_r = emit_atomic_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
     let x = bits == 64u32
-    em.a.ldr(bits, R_T0, R_ADDR, 0u32)
+    em.a.ldr(bits, R_T0, addr_r, 0u32)
     let retry = em.a.pos()
     em.a.mov_rr(x, R_T2, R_T0)
     em.a.addsub_rr(if x { .W64 } else { .W32 }, .Sub, .No, R_T1, R_ZR, R_T0, 0u32)
-    em.a.casal(bits, R_T0, R_T1, R_ADDR)
+    em.a.casal(bits, R_T0, R_T1, addr_r)
     em.a.logic_rr(x, 2u32, R_TMP, R_T0, R_T2, 0u32, 0u32)
     let failed = em.a.cbnz(x, R_TMP)
     em.a.patch(failed, retry)
@@ -472,11 +603,11 @@ priv fn lower_lock_not(
     if !is_valid_scalar_width(bits) {
         return .Bailout(.UnsupportedWidth { bits })
     }
-    emit_eff_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
+    let addr_r = emit_atomic_addr(mut em, ins.op(0u8).mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, (bits / 8u32).to_u64(), ins.ip, done_count, .UnalignedAtomic)
     em.a.movn(bits == 64u32, R_T1, 0u32, 0u32)
-    em.a.ldeoral(bits, R_T1, R_T0, R_ADDR)
-    em.a.dmb_ish()
+    em.a.ldeoral(bits, R_T1, R_T0, addr_r)
+    emit_atomic_amo_fence(mut em, R_T0)
     .Continue
 }
 
@@ -495,8 +626,9 @@ priv fn lower_cmpxchg8b(
     if validate_mem(ins, mem, false) is .Some(r) {
         return .Bailout(r)
     }
-    emit_eff_addr(mut em, mem, ins.addr_size_bits, ins.next_ip(), R_ADDR)
-    emit_align_guard(mut em, R_ADDR, 8u64, ins.ip, done_count, .UnalignedAtomic)
+    let compact = opts_opt_atomic(em.opts)
+    let addr_r = emit_atomic_addr(mut em, mem, ins.addr_size_bits, ins.next_ip())
+    emit_align_guard(mut em, addr_r, 8u64, ins.ip, done_count, .UnalignedAtomic)
 
     // Expected = EDX:EAX, Desired = ECX:EBX (all 32-bit loads zero-extended to 64).
     emit_load_gpr(mut em, .EAX, R_T2)
@@ -509,8 +641,8 @@ priv fn lower_cmpxchg8b(
     em.a.logic_rr(true, 1u32, R_T4, R_T4, R_T5, 0u32, 32u32)
 
     em.a.mov_rr(true, R_T0, R_T2)
-    em.a.casal(64u32, R_T0, R_T4, R_ADDR)
-    if ins.is_lock() {
+    em.a.casal(64u32, R_T0, R_T4, addr_r)
+    if ins.is_lock() && !compact {
         em.a.dmb_ish()
     }
     em.a.logic_rr(true, 2u32, R_TMP, R_T0, R_T2, 0u32, 0u32)
@@ -525,6 +657,9 @@ priv fn lower_cmpxchg8b(
     let done = em.a.b()
 
     em.a.bind(mismatch)
+    if ins.is_lock() && compact {
+        em.a.dmb_ish()
+    }
     if need_zf {
         em.a.str(8u32, R_ZR, cpu_r, O_ZF)
     }

@@ -507,6 +507,10 @@ priv fn lower_vpacked_int_3same(
 // ---------------------------------------------------------------------------
 
 priv fn emit_shufps_128(mut em: Emitter, vd: u32, va: u32, vb: u32, imm: u32) {
+    if opts_opt_shuffle(em.opts) {
+        emit_shufps_128_opt(mut em, vd, va, vb, imm)
+        return
+    }
     em.a.v_ins_lane(2u32, V_T5, 0u32, va, imm & 3u32)
     em.a.v_ins_lane(2u32, V_T5, 1u32, va, (imm >> 2) & 3u32)
     em.a.v_ins_lane(2u32, V_T5, 2u32, vb, (imm >> 4) & 3u32)
@@ -522,11 +526,16 @@ priv fn lower_vshufps(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     let imm = ins.op(3u8).imm.to_u32() & 0xFFu32
     let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
     let va = emit_read_xmm128_reg(mut em, s1, V_T0)
-    emit_shufps_128(mut em, V_T2, va, vb, imm)
-    emit_store_xmm128(mut em, d, V_T2)
+    let lo_out = if opts_opt_shuffle(em.opts) && em.opts.pin_regs { vx(d) } else { V_T2 }
+    emit_shufps_128(mut em, lo_out, va, vb, imm)
+    emit_store_xmm128(mut em, d, lo_out)
     if is_256 {
-        emit_read_ymm_hi(mut em, s1, V_T0)
-        emit_shufps_128(mut em, V_T2, V_T0, V_T4, imm)
+        if opts_opt_shuffle(em.opts) && !is_mem && s1 == s2 {
+            emit_shufps_128_opt(mut em, V_T2, V_T4, V_T4, imm)
+        } else {
+            emit_read_ymm_hi(mut em, s1, V_T0)
+            emit_shufps_128(mut em, V_T2, V_T0, V_T4, imm)
+        }
         emit_store_ymm_hi_sync(mut em, d, V_T2)
     } else {
         emit_clear_ymm_hi(mut em, d)
@@ -542,6 +551,19 @@ priv fn lower_vshufpd(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
     let imm = ins.op(3u8).imm.to_u32() & 0xFFu32
     let vb = emit_load_vex_rm(mut em, ins, 2u8, is_256, is_mem, s2, V_T1, V_T4)
     let va = emit_read_xmm128_reg(mut em, s1, V_T0)
+    if opts_opt_shuffle(em.opts) {
+        let lo_out = if em.opts.pin_regs { vx(d) } else { V_T2 }
+        emit_shufpd_128_opt(mut em, lo_out, va, vb, imm)
+        emit_store_xmm128(mut em, d, lo_out)
+        if is_256 {
+            emit_read_ymm_hi(mut em, s1, V_T0)
+            emit_shufpd_128_opt(mut em, V_T2, V_T0, V_T4, imm >> 2)
+            emit_store_ymm_hi_sync(mut em, d, V_T2)
+        } else {
+            emit_clear_ymm_hi(mut em, d)
+        }
+        return .Continue
+    }
     em.a.v_ins_lane(3u32, V_T2, 0u32, va, imm & 1u32)
     em.a.v_ins_lane(3u32, V_T2, 1u32, vb, (imm >> 1) & 1u32)
     emit_store_xmm128(mut em, d, V_T2)
@@ -557,6 +579,10 @@ priv fn lower_vshufpd(mut em: Emitter, ins: x86_ir.DecodedInsn) -> LowerStep {
 }
 
 priv fn emit_pshufd_128(mut em: Emitter, vd: u32, vs: u32, imm: u32) {
+    if opts_opt_shuffle(em.opts) {
+        emit_pshufd_128_opt(mut em, vd, vs, imm)
+        return
+    }
     let s0 = imm & 3u32
     let s1 = (imm >> 2) & 3u32
     let s2 = (imm >> 4) & 3u32

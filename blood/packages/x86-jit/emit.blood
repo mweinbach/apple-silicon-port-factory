@@ -185,6 +185,13 @@ priv struct DazMinMaxSite {
     is_f64: bool
 }
 
+@derive(Copy)
+priv struct CasFailSite {
+    br_pos: u64
+    resume_pos: u64
+    is_64: bool
+}
+
 /// Per-block ARM64 emission state (exposed for thin compatibility wrappers such
 /// as `x86_jit_ext` so all baseline and extended emitters share one `Emitter`).
 pub struct Emitter {
@@ -198,6 +205,9 @@ pub struct Emitter {
     priv bail_sites: Vec<BailSite>
     priv links: Vec<BlockLink>
     priv mxcsr_checked: bool
+    /// `true` once a prior `RDTSC`/`RDTSCP` in this straight-line block has already
+    /// verified `cntfrq_el0 == 24 MHz` (architectural constant).
+    priv cntfrq_24mhz_checked: bool
     priv flags: FlagState
     priv cur_live_in: u8
     priv cur_live_out: u8
@@ -218,6 +228,7 @@ pub struct Emitter {
     priv pinned_epi_jumps: Vec<u64>
     priv ymm_clears: Vec<YmmClearSite>
     priv daz_minmax_sites: Vec<DazMinMaxSite>
+    priv cas_fail_sites: Vec<CasFailSite>
     priv ymm_clean_mask: u16
     /// Deferred static x87 FPU `TOP` register (`0..=7`, or `X87_TOP_UNKNOWN = 0xFF`).
     priv x87_top_known: u8
@@ -268,6 +279,7 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         bail_sites: []
         links: []
         mxcsr_checked: false
+        cntfrq_24mhz_checked: false
         flags: flag_state_mem_all()
         cur_live_in: F_ALL
         cur_live_out: F_ALL
@@ -288,6 +300,7 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         pinned_epi_jumps: []
         ymm_clears: []
         daz_minmax_sites: []
+        cas_fail_sites: []
         ymm_clean_mask: 0u16
         x87_top_known: X87_TOP_UNKNOWN
         x87_top_dirty: false
@@ -733,8 +746,9 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         }
     }
 
-    // 3b. Cold inline `DAZ=1` subnormal-flushing `min`/`max` stubs.
+    // 3b. Cold inline `DAZ=1` subnormal-flushing `min`/`max` and `LOCK CMPXCHG` mismatch stubs.
     emit_daz_minmax_cold_stubs(mut em)
+    emit_cas_fail_cold_stubs(mut em)
 
     // 4. Cold RAS return landing pads.
     if !em.ret_pads.is_empty() {
@@ -1078,6 +1092,21 @@ priv fn emit_daz_minmax_cold_stubs(mut em: Emitter) {
     for site in sites {
         em.a.bind(site.br_pos)
         emit_daz_minmax_body(mut em.a, site.is_max, site.is_f64, site.va.to_u32(), site.vb.to_u32())
+        let back = em.a.b()
+        em.a.patch(back, site.resume_pos)
+    }
+}
+
+priv fn emit_cas_fail_cold_stubs(mut em: Emitter) {
+    if em.cas_fail_sites.is_empty() {
+        return
+    }
+    let sites = std.mem.replace(mut em.cas_fail_sites, [])
+    let acc_hr = hg(0u8)
+    for site in sites {
+        em.a.bind(site.br_pos)
+        em.a.dmb_ish()
+        em.a.mov_rr(site.is_64, acc_hr, R_T0)
         let back = em.a.b()
         em.a.patch(back, site.resume_pos)
     }
@@ -1642,27 +1671,139 @@ priv fn fits_uoff12(disp: i64, scale_bytes: u32) -> Option<u32> {
     }
 }
 
+priv fn can_use_unscaled_tso(opts: JitOptions, bits: u32) -> bool {
+    opts.lse2_tso || (bits == 8u32 && opts_has_lrcpc2(opts))
+}
+
+priv fn is_direct_gpr64_mem(mem: x86_ir.MemOp, addr_size_bits: u8) -> bool {
+    addr_size_bits == 64u8
+        && mem.seg != .GS
+        && mem.seg != .FS
+        && mem.index.is_none()
+        && !mem.base.is_none()
+        && mem.base != .RIP
+        && mem.base != .EIP
+        && mem.base.is_gpr()
+        && mem.base.bit_width() == 64u16
+}
+
 priv fn can_fold_direct_uoff(mem: x86_ir.MemOp, addr_size_bits: u8, scale_bytes: u32) -> Option<u32> {
-    if addr_size_bits != 64u8 || mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
-        return .None
-    }
-    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+    if !is_direct_gpr64_mem(mem, addr_size_bits) {
         return .None
     }
     fits_uoff12(mem.disp, scale_bytes)
 }
 
 priv fn can_fold_direct_soff9(mem: x86_ir.MemOp, addr_size_bits: u8) -> Option<i32> {
-    if addr_size_bits != 64u8 || mem.seg == .GS || mem.seg == .FS || !mem.index.is_none() {
-        return .None
-    }
-    if mem.base.is_none() || mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16 {
+    if !is_direct_gpr64_mem(mem, addr_size_bits) {
         return .None
     }
     if mem.disp >= -256i64 && mem.disp <= 255i64 {
         .Some(mem.disp.to_i32())
     } else {
         .None
+    }
+}
+
+priv fn can_fold_gs_disp(mem: x86_ir.MemOp, addr_size_bits: u8, gs_teb: bool) -> Option<i64> {
+    if !gs_teb || mem.seg != .GS || !mem.base.is_none() || !mem.index.is_none() {
+        return .None
+    }
+    let disp = if addr_size_bits == 32u8 {
+        (mem.disp.cast_unsigned() & 0xFFFF_FFFFu64).cast_signed()
+    } else {
+        mem.disp
+    }
+    .Some(disp)
+}
+
+/// Split `disp` into `(hi, lo)` where `hi` is a nonzero `lsl #12` 4 KiB multiple
+/// (`|hi| <= 4095 * 4096`) and `lo` is a nonzero signed 9-bit byte offset
+/// (`-256..=255`), strictly when `|disp| >= 4096` so `add #hi, lsl #12; add #lo; ldapr`
+/// shrinks from 3 instructions to `add #hi, lsl #12; ldapur #lo` (2 instructions).
+priv fn split_page4k_soff9(disp: i64) -> Option<(i64, i32)> {
+    let max_hi: i64 = 4095i64 * 4096i64
+    if (disp > -4096i64 && disp < 4096i64) || disp < -max_hi - 256i64 || disp > max_hi + 255i64 {
+        return .None
+    }
+    let hi = ((disp + 256i64).cast_unsigned() & (std.u64.MAX ^ 0xFFFu64)).cast_signed()
+    let lo = disp - hi
+    if hi == 0i64 || lo == 0i64 || lo < -256i64 || lo > 255i64 || hi < -max_hi || hi > max_hi {
+        return .None
+    }
+    .Some((hi, lo.to_i32()))
+}
+
+priv fn match_indexed_addr64(mem: x86_ir.MemOp, addr_size_bits: u8) -> Option<(bool, u32)> {
+    if addr_size_bits != 64u8
+        || mem.seg == .GS
+        || mem.seg == .FS
+        || mem.index.is_none()
+        || !mem.index.is_gpr()
+        || mem.index.bit_width() != 64u16
+    {
+        return .None
+    }
+    let has_base = !mem.base.is_none()
+    if has_base && (mem.base == .RIP || mem.base == .EIP || !mem.base.is_gpr() || mem.base.bit_width() != 64u16) {
+        return .None
+    }
+    let shift: u32 = match mem.scale {
+        2u8 => 1u32
+        4u8 => 2u32
+        8u8 => 3u32
+        _ => 0u32
+    }
+    .Some((has_base, shift))
+}
+
+priv fn emit_indexed_base_into_addr(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    has_base: bool,
+    shift: u32,
+) {
+    let idx_r: u32 = if em.opts.pin_regs {
+        hg(mem.index.index())
+    } else {
+        emit_load_gpr(mut em, mem.index, R_TMP)
+        R_TMP
+    }
+    if has_base {
+        let base_r: u32 = if em.opts.pin_regs {
+            hg(mem.base.index())
+        } else {
+            emit_load_gpr(mut em, mem.base, R_ADDR)
+            R_ADDR
+        }
+        em.a.addsub_rr(.W64, .Add, .No, R_ADDR, base_r, idx_r, shift)
+    } else if shift == 0u32 {
+        em.a.mov_rr(true, R_ADDR, idx_r)
+    } else {
+        em.a.addsub_rr(.W64, .Add, .No, R_ADDR, R_ZR, idx_r, shift)
+    }
+}
+
+priv fn emit_tso_imm9(mut em: Emitter, ld: bool, bits: u32, reg: u32, base_r: u32, soff: i32) {
+    if soff == 0i32 {
+        if ld {
+            em.a.ldapr(bits, reg, base_r)
+        } else {
+            em.a.stlr(bits, reg, base_r)
+        }
+    } else {
+        em.a.ldapur_stlur(ld, bits, reg, base_r, soff)
+    }
+}
+
+priv fn fold_base_reg_for_op(mut em: Emitter, base: x86_ir.Reg, reuse_addr: bool) -> u32 {
+    if em.opts.pin_regs {
+        hg(base.index())
+    } else if reuse_addr {
+        R_ADDR
+    } else {
+        emit_load_gpr(mut em, base, R_ADDR)
+        R_ADDR
     }
 }
 
@@ -1734,10 +1875,172 @@ priv fn emit_store_mem_tso(mut em: Emitter, addr: u32, bits: u32, src: u32, use_
     em.a.bind(done)
 }
 
-/// Load a scalar guest memory operand into `dst`, folding `[base, #imm]` when
-/// non-TSO and the unsigned scaled offset fits in 12 bits. Leaves `base` in
-/// `R_ADDR` when folded, or the full effective address in `R_ADDR` otherwise
-/// (matched by `emit_store_mem_reuse_op` for RMW instructions).
+/// Unified scalar guest memory load/store with addressing-mode folding shared by
+/// `emit_load_mem_op`, `emit_store_mem_op`, and `emit_store_mem_reuse_op` so RMW
+/// reuse always agrees with the preceding load on what lives in `R_ADDR`.
+priv fn emit_mem_op_impl(
+    mut em: Emitter,
+    mem: x86_ir.MemOp,
+    addr_size_bits: u8,
+    next_ip: u64,
+    bits: u32,
+    reg: u32,
+    ld: bool,
+    reuse_addr: bool,
+) {
+    let bytes = bits / 8u32
+    let use_tso = if ld {
+        em_needs_load_tso(em, mem, addr_size_bits, next_ip, bytes.to_u64())
+    } else {
+        em_needs_store_tso(em, mem)
+    }
+    let unscaled_tso = can_use_unscaled_tso(em.opts, bits)
+
+    if can_fold_gs_disp(mem, addr_size_bits, em.opts.gs_teb) is .Some(disp) {
+        if !use_tso {
+            if fits_uoff12(disp, bytes) is .Some(uoff) {
+                if !reuse_addr {
+                    em.a.ldr(64u32, R_ADDR, em.cpu_reg(), O_TEB)
+                }
+                em.a.ldst_ui(ld, bits, reg, R_ADDR, uoff)
+                return
+            }
+            if disp >= -256i64 && disp <= 255i64 {
+                if !reuse_addr {
+                    em.a.ldr(64u32, R_ADDR, em.cpu_reg(), O_TEB)
+                }
+                em.a.ldur_stur(ld, bits, reg, R_ADDR, disp.to_i32())
+                return
+            }
+        } else if unscaled_tso && disp >= -256i64 && disp <= 255i64 {
+            if !reuse_addr {
+                em.a.ldr(64u32, R_ADDR, em.cpu_reg(), O_TEB)
+            }
+            emit_tso_imm9(mut em, ld, bits, reg, R_ADDR, disp.to_i32())
+            return
+        }
+    }
+
+    if is_direct_gpr64_mem(mem, addr_size_bits) {
+        if !use_tso {
+            if fits_uoff12(mem.disp, bytes) is .Some(uoff) {
+                let base_r = fold_base_reg_for_op(mut em, mem.base, reuse_addr)
+                em.a.ldst_ui(ld, bits, reg, base_r, uoff)
+                return
+            }
+            if mem.disp >= -256i64 && mem.disp <= 255i64 {
+                let base_r = fold_base_reg_for_op(mut em, mem.base, reuse_addr)
+                em.a.ldur_stur(ld, bits, reg, base_r, mem.disp.to_i32())
+                return
+            }
+            if split_page4k_soff9(mem.disp) is .Some((hi, lo)) {
+                if !reuse_addr {
+                    let base_r = load_fold_base_reg(mut em, mem.base)
+                    em.a.add_imm(true, R_ADDR, base_r, hi)
+                }
+                em.a.ldur_stur(ld, bits, reg, R_ADDR, lo)
+                return
+            }
+        } else if unscaled_tso {
+            if mem.disp >= -256i64 && mem.disp <= 255i64 {
+                let base_r = fold_base_reg_for_op(mut em, mem.base, reuse_addr)
+                emit_tso_imm9(mut em, ld, bits, reg, base_r, mem.disp.to_i32())
+                return
+            }
+            if split_page4k_soff9(mem.disp) is .Some((hi, lo)) {
+                if !reuse_addr {
+                    let base_r = load_fold_base_reg(mut em, mem.base)
+                    em.a.add_imm(true, R_ADDR, base_r, hi)
+                }
+                emit_tso_imm9(mut em, ld, bits, reg, R_ADDR, lo)
+                return
+            }
+        }
+    }
+
+    if match_indexed_addr64(mem, addr_size_bits) is .Some((has_base, shift)) {
+        if !has_base && shift == 0u32 && mem.disp >= -256i64 && mem.disp <= 255i64 {
+            if !use_tso || unscaled_tso {
+                let base_r = fold_base_reg_for_op(mut em, mem.index, reuse_addr)
+                if !use_tso {
+                    if fits_uoff12(mem.disp, bytes) is .Some(uoff) {
+                        em.a.ldst_ui(ld, bits, reg, base_r, uoff)
+                    } else {
+                        em.a.ldur_stur(ld, bits, reg, base_r, mem.disp.to_i32())
+                    }
+                } else {
+                    emit_tso_imm9(mut em, ld, bits, reg, base_r, mem.disp.to_i32())
+                }
+                return
+            }
+        }
+        if !use_tso {
+            if has_base
+                && mem.disp == 0i64
+                && em.opts.pin_regs
+                && (mem.scale == 1u8 || mem.scale.to_u32() == bytes)
+            {
+                let dir: a64_encode.MemDir = if ld { .Load } else { .Store }
+                let sc: a64_encode.IndexScale = if mem.scale == 1u8 { .Unscaled } else { .Scaled }
+                em.a.ldst_reg(dir, bits, reg, hg(mem.base.index()), hg(mem.index.index()), sc)
+                return
+            }
+            if mem.disp != 0i64 {
+                if fits_uoff12(mem.disp, bytes) is .Some(uoff) {
+                    if !reuse_addr {
+                        emit_indexed_base_into_addr(mut em, mem, has_base, shift)
+                    }
+                    em.a.ldst_ui(ld, bits, reg, R_ADDR, uoff)
+                    return
+                }
+                if mem.disp >= -256i64 && mem.disp <= 255i64 {
+                    if !reuse_addr {
+                        emit_indexed_base_into_addr(mut em, mem, has_base, shift)
+                    }
+                    em.a.ldur_stur(ld, bits, reg, R_ADDR, mem.disp.to_i32())
+                    return
+                }
+                if split_page4k_soff9(mem.disp) is .Some((hi, lo)) {
+                    if !reuse_addr {
+                        emit_indexed_base_into_addr(mut em, mem, has_base, shift)
+                        em.a.add_imm(true, R_ADDR, R_ADDR, hi)
+                    }
+                    em.a.ldur_stur(ld, bits, reg, R_ADDR, lo)
+                    return
+                }
+            }
+        } else if unscaled_tso && mem.disp != 0i64 {
+            if mem.disp >= -256i64 && mem.disp <= 255i64 {
+                if !reuse_addr {
+                    emit_indexed_base_into_addr(mut em, mem, has_base, shift)
+                }
+                em.a.ldapur_stlur(ld, bits, reg, R_ADDR, mem.disp.to_i32())
+                return
+            }
+            if split_page4k_soff9(mem.disp) is .Some((hi, lo)) {
+                if !reuse_addr {
+                    emit_indexed_base_into_addr(mut em, mem, has_base, shift)
+                    em.a.add_imm(true, R_ADDR, R_ADDR, hi)
+                }
+                em.a.ldapur_stlur(ld, bits, reg, R_ADDR, lo)
+                return
+            }
+        }
+    }
+
+    if !reuse_addr {
+        emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
+    }
+    if ld {
+        emit_load_mem_tso(mut em, R_ADDR, bits, reg, use_tso)
+    } else {
+        emit_store_mem_tso(mut em, R_ADDR, bits, reg, use_tso)
+    }
+}
+
+/// Load a scalar guest memory operand into `dst`, folding direct/indexed/`gs:` and
+/// `4 KiB + imm9` displacements into `ldr`/`ldur` (non-TSO) or `ldapur` (when
+/// `lse2_tso` or 8-bit `CPU_FEAT_LRCPC2`).
 priv fn emit_load_mem_op(
     mut em: Emitter,
     mem: x86_ir.MemOp,
@@ -1746,37 +2049,11 @@ priv fn emit_load_mem_op(
     bits: u32,
     dst: u32,
 ) {
-    let bytes = bits / 8u32
-    let use_tso = em_needs_load_tso(em, mem, addr_size_bits, next_ip, bytes.to_u64())
-    if !use_tso {
-        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            let base_r = load_fold_base_reg(mut em, mem.base)
-            em.a.ldr(bits, dst, base_r, off)
-            return
-        }
-        if em.opts.pin_regs {
-            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-                em.a.ldur_stur(true, bits, dst, hg(mem.base.index()), soff)
-                return
-            }
-        }
-    } else if em.opts.lse2_tso {
-        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-            let base_r = load_fold_base_reg(mut em, mem.base)
-            if soff == 0i32 {
-                em.a.ldapr(bits, dst, base_r)
-            } else {
-                em.a.ldapur_stlur(true, bits, dst, base_r, soff)
-            }
-            return
-        }
-    }
-    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
-    emit_load_mem_tso(mut em, R_ADDR, bits, dst, use_tso)
+    emit_mem_op_impl(mut em, mem, addr_size_bits, next_ip, bits, dst, true, false)
 }
 
-/// Store the low `bits` of `src` to a scalar guest memory operand, folding
-/// `[base, #imm]` when non-TSO (or `ldapur`/`stlur` when `lse2_tso` is enabled).
+/// Store the low `bits` of `src` to a scalar guest memory operand, folding direct/
+/// indexed/`gs:` and `4 KiB + imm9` displacements into `str`/`stur` or `stlur`.
 priv fn emit_store_mem_op(
     mut em: Emitter,
     mem: x86_ir.MemOp,
@@ -1785,33 +2062,7 @@ priv fn emit_store_mem_op(
     bits: u32,
     src: u32,
 ) {
-    let bytes = bits / 8u32
-    let use_tso = em_needs_store_tso(em, mem)
-    if !use_tso {
-        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            let base_r = load_fold_base_reg(mut em, mem.base)
-            em.a.str(bits, src, base_r, off)
-            return
-        }
-        if em.opts.pin_regs {
-            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-                em.a.ldur_stur(false, bits, src, hg(mem.base.index()), soff)
-                return
-            }
-        }
-    } else if em.opts.lse2_tso {
-        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-            let base_r = load_fold_base_reg(mut em, mem.base)
-            if soff == 0i32 {
-                em.a.stlr(bits, src, base_r)
-            } else {
-                em.a.ldapur_stlur(false, bits, src, base_r, soff)
-            }
-            return
-        }
-    }
-    emit_eff_addr(mut em, mem, addr_size_bits, next_ip, R_ADDR)
-    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+    emit_mem_op_impl(mut em, mem, addr_size_bits, next_ip, bits, src, false, false)
 }
 
 /// Store the low `bits` of `src` back to `mem` reusing `R_ADDR` (or `hg(base)` in pinned
@@ -1823,32 +2074,7 @@ priv fn emit_store_mem_reuse_op(
     bits: u32,
     src: u32,
 ) {
-    let bytes = bits / 8u32
-    let use_tso = em_needs_store_tso(em, mem)
-    if !use_tso {
-        if can_fold_direct_uoff(mem, addr_size_bits, bytes) is .Some(off) {
-            let base_r = if em.opts.pin_regs { hg(mem.base.index()) } else { R_ADDR }
-            em.a.str(bits, src, base_r, off)
-            return
-        }
-        if em.opts.pin_regs {
-            if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-                em.a.ldur_stur(false, bits, src, hg(mem.base.index()), soff)
-                return
-            }
-        }
-    } else if em.opts.lse2_tso {
-        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
-            let base_r = if em.opts.pin_regs { hg(mem.base.index()) } else { R_ADDR }
-            if soff == 0i32 {
-                em.a.stlr(bits, src, base_r)
-            } else {
-                em.a.ldapur_stlur(false, bits, src, base_r, soff)
-            }
-            return
-        }
-    }
-    emit_store_mem_tso(mut em, R_ADDR, bits, src, use_tso)
+    emit_mem_op_impl(mut em, mem, addr_size_bits, 0u64, bits, src, false, true)
 }
 
 /// Load a 128-bit guest memory operand into `vd` (optionally guarding 16-byte
@@ -1864,7 +2090,39 @@ priv fn emit_load_mem128_op(
     done_count: u32,
 ) {
     let use_tso = em_needs_load_tso(em, mem, addr_size_bits, next_ip, 16u64)
-    if !use_tso {
+    if opts_opt_shuffle(em.opts) {
+        if !require_align16 && em.opts.pin_regs && can_fold_vec_reg_index(mem, addr_size_bits) {
+            em.a.ldst_q_reg(true, vd, hg(mem.base.index()), hg(mem.index.index()))
+            if use_tso {
+                em.a.dmb_ishld()
+            }
+            return
+        }
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if require_align16 {
+                emit_align16_guard(mut em, base_r, at_rip, done_count)
+            }
+            em.a.ldr_v(128u32, vd, base_r, off)
+            if use_tso {
+                em.a.dmb_ishld()
+            }
+            return
+        }
+        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+            if !require_align16 || (soff & 15i32) == 0i32 {
+                let base_r = load_fold_base_reg(mut em, mem.base)
+                if require_align16 {
+                    emit_align16_guard(mut em, base_r, at_rip, done_count)
+                }
+                em.a.ldur_q(vd, base_r, soff)
+                if use_tso {
+                    em.a.dmb_ishld()
+                }
+                return
+            }
+        }
+    } else if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
             let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align16 {
@@ -1898,7 +2156,39 @@ priv fn emit_store_mem128_op(
     done_count: u32,
 ) {
     let use_tso = em_needs_store_tso(em, mem)
-    if !use_tso {
+    if opts_opt_shuffle(em.opts) {
+        if !require_align16 && em.opts.pin_regs && can_fold_vec_reg_index(mem, addr_size_bits) {
+            if use_tso {
+                em.a.dmb_ishst()
+            }
+            em.a.ldst_q_reg(false, vs, hg(mem.base.index()), hg(mem.index.index()))
+            return
+        }
+        if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if require_align16 {
+                emit_align16_guard(mut em, base_r, at_rip, done_count)
+            }
+            if use_tso {
+                em.a.dmb_ishst()
+            }
+            em.a.str_v(128u32, vs, base_r, off)
+            return
+        }
+        if can_fold_direct_soff9(mem, addr_size_bits) is .Some(soff) {
+            if !require_align16 || (soff & 15i32) == 0i32 {
+                let base_r = load_fold_base_reg(mut em, mem.base)
+                if require_align16 {
+                    emit_align16_guard(mut em, base_r, at_rip, done_count)
+                }
+                if use_tso {
+                    em.a.dmb_ishst()
+                }
+                em.a.stur_q(vs, base_r, soff)
+                return
+            }
+        }
+    } else if !use_tso {
         if can_fold_direct_uoff(mem, addr_size_bits, 16u32) is .Some(off) {
             let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align16 {

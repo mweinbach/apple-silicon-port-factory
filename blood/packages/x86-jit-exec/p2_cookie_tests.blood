@@ -1,0 +1,263 @@
+/// Phase 2 tests for `JitExecState.set_fast_thunk_pointer_cookie` across:
+/// 1. Dynamic JIT fast thunks (`EncodePointer` / `DecodePointer`): default `0`
+///    bails cleanly, setting before `StubRuntime` allocation propagates on first
+///    burst, updating after `StubRuntime` already exists propagates on next burst,
+///    updating via a shared `JitExecState` handle propagates, `clear()` preserves
+///    the cookie across `StubRuntime` destruction/recreation, and resetting to `0`
+///    bails cleanly again.
+/// 2. Zero-`MAP_JIT` `--aot-only` static `APFT` `StubRuntime` (both newly-created
+///    and already-allocated via `ensure_stub_rt_rw_locked`, plus a second
+///    independent `JitExecState` ensuring zero cross-state leakage).
+/// (Live LSE2 `SIGBUS` `is_lse2_align` cross-16-byte fault recovery is covered
+///  by `tt_check_lse2_cross16` in `trap_tests.blood`.)
+namespace x86_jit_exec
+
+priv fn p2_read_cookie_ctx(st: JitExecState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    std.sync.Shared.with_mutex(st.inner) { slot =>
+        if !slot.stub_rt.is_allocated() {
+            0u64
+        } else {
+            port_guest_mem.GuestMemSys.rd_u64(slot.stub_rt.ctx_addr() + x86_jit.STUB_CTX_OFF_FAST_PTR_COOKIE)
+        }
+    }
+}
+
+test "p2 jit exec set_fast_thunk_pointer_cookie dynamic and rw stub runtime" {
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let avail = port_guest_mem.jit_probe_writable()
+        assert !ft_require_jit() || avail
+        if !avail {
+            return
+        }
+        let ps = port_guest_mem.page_size()
+        let code_pg = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = try port_guest_mem.vm_free(code_pg, ps * 2u64)
+            let _ = try port_guest_mem.vm_free(stack_pg, ps)
+        }
+        port_guest_mem.fill(code_pg, 0xCCu8, ps * 2u64)?
+        port_guest_mem.zero(stack_pg, ps)?
+        let rsp_top = stack_pg + ps - 0x100u64
+        let enc_va = code_pg + ps + 0x100u64
+        let dec_va = code_pg + ps + 0x200u64
+        let call_enc = code_pg + 0x10u64
+        let call_dec = code_pg + 0x30u64
+        let _ = ft_write_direct_caller(call_enc, enc_va)?
+        let _ = ft_write_direct_caller(call_dec, dec_va)?
+
+        let cookie1: u64 = 0xA55A_1234_DEAD_BEEFu64
+        let cookie2: u64 = 0x1357_9BDF_CAFE_BAB1u64
+        let ptr_in: u64 = 0x0000_0001_4000_1230u64
+
+        // Part 1: Set cookie BEFORE `StubRuntime` is allocated; verify inline `EncodePointer`
+        // and `DecodePointer` on the very first execution (zero host calls).
+        let st = JitExecState.new_tuned(0u32, 64u32)
+        st.register_fast_thunk(enc_va, .EncodePointer)
+        st.register_fast_thunk(dec_va, .DecodePointer)
+        st.set_fast_thunk_pointer_cookie(cookie1)
+        let obs = st.share()
+        defer { obs.destroy() }
+        assert !state_stub_info_for_test(obs).0
+
+        provide { JitRunnerLive(move st) } {
+            let eng = x86_exec.ExecEngine.with_mode_jit(.JitWithFallback)?
+            defer { let _ = try eng.destroy_jit() }
+            let _ = eng.hooks.register(enc_va, "kernel32.dll", "EncodePointer", x86_exec.HOOK_FLAG_NONE)?
+            let _ = eng.hooks.register(dec_va, "kernel32.dll", "DecodePointer", x86_exec.HOOK_FLAG_NONE)?
+
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, rsp_top)
+            let host_calls: u64 = 0u64
+            let .Returned { rax: enc1, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_enc,
+                x86_exec.GuestArgs.regs(ptr_in, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0xBADu64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 0u64
+            assert enc1 == (ptr_in ^ cookie1)
+            assert p2_read_cookie_ctx(obs) == cookie1
+
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let .Returned { rax: dec1, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_dec,
+                x86_exec.GuestArgs.regs(enc1, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0xBADu64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 0u64
+            assert dec1 == ptr_in
+
+            // Part 2: Update cookie AFTER `StubRuntime` is already allocated (via shared handle).
+            obs.set_fast_thunk_pointer_cookie(cookie2)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let .Returned { rax: enc2, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_enc,
+                x86_exec.GuestArgs.regs(ptr_in, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0xBADu64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 0u64
+            assert enc2 == (ptr_in ^ cookie2)
+            assert p2_read_cookie_ctx(obs) == cookie2
+
+            // Part 3: `clear()` (lazy dirty) and `clear_state_with_mem()` (destroys `StubRuntime`)
+            // both preserve `cookie2` across invalidation and fresh `StubRuntime` recreation.
+            obs.clear()
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let .Returned { rax: enc3a, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_enc,
+                x86_exec.GuestArgs.regs(ptr_in, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0xBADu64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 0u64
+            assert enc3a == (ptr_in ^ cookie2)
+
+            clear_state_with_mem(obs)
+            assert !state_stub_info_for_test(obs).0
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let .Returned { rax: enc3, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_enc,
+                x86_exec.GuestArgs.regs(ptr_in, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0xBADu64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 0u64
+            assert enc3 == (ptr_in ^ cookie2)
+            assert p2_read_cookie_ctx(obs) == cookie2
+
+            // Part 4: Reset cookie back to `0` -> bails cleanly to host handler.
+            obs.set_fast_thunk_pointer_cookie(0u64)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            let .Returned { rax: enc_bail, .. } = eng.call_guest_jit(
+                mut cpu,
+                call_enc,
+                x86_exec.GuestArgs.regs(ptr_in, 0u64, 0u64, 0u64),
+                64u64,
+            ) { _c, mut _u =>
+                host_calls += 1u64
+                .Return { rax: 0x5555u64 }
+            }? else {
+                assert false
+                return
+            }
+            assert host_calls == 1u64
+            assert enc_bail == 0x5555u64
+            assert p2_read_cookie_ctx(obs) == 0u64
+
+            // Part 4b: Live back-to-back `rdtsc; rdtscp; ret` (hoisted `cntfrq_el0` + `0xAAAA...` Q64).
+            let tsc_fn = code_pg + 0x50u64
+            // `rdtsc; shl rdx, 32; or rax, rdx; mov r8, rax; rdtscp; shl rdx, 32; or rax, rdx; ret`
+            port_guest_mem.write_from(tsc_fn, [
+                0x0Fu8, 0x31u8,
+                0x48u8, 0xC1u8, 0xE2u8, 0x20u8,
+                0x48u8, 0x09u8, 0xD0u8,
+                0x49u8, 0x89u8, 0xC0u8,
+                0x0Fu8, 0x01u8, 0xF9u8,
+                0x48u8, 0xC1u8, 0xE2u8, 0x20u8,
+                0x48u8, 0x09u8, 0xD0u8,
+                0xC3u8,
+            ])?
+            let freq = port_guest_mem.cntfrq()
+            let t0 = x86_interp.scale_counter_to_tsc(port_guest_mem.cntvct_ordered(), freq)
+            cpu.reset()
+            cpu.write_gpr(.RSP, rsp_top)
+            cpu.write_gpr(.RCX, 0xDEADu64)
+            let .Returned { rax: ts2, .. } = eng.call_guest_jit_no_hooks(
+                mut cpu,
+                tsc_fn,
+                x86_exec.GuestArgs.empty(),
+                64u64,
+            )? else {
+                assert false
+                return
+            }
+            let t1 = x86_interp.scale_counter_to_tsc(port_guest_mem.cntvct_ordered(), freq)
+            let ts1 = cpu.read_gpr(.R8)
+            assert ts1 >= t0 && ts2 >= ts1 && t1 >= ts2
+            assert cpu.read_gpr(.RCX) == 0u64
+        }
+
+        // Part 5: Separate `--aot-only` `JitExecState` (`ensure_stub_rt_rw_locked`) with
+        // zero `MAP_JIT` and no registered `static_fast_thunk_vas` still syncs cookie,
+        // including after `set_fast_thunk_pointer_cookie` on an already-created `StubRuntime`,
+        // while a fresh sibling `JitExecState` stays at `0` (no cross-state leakage).
+        let .Ok(pb) = try x86_jit.emit_pinned_stub_bank_words(0u64) else {
+            assert false
+            return
+        }
+        let bank_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(bank_pg, ps) }
+        port_guest_mem.zero(bank_pg, ps)?
+        for wi in 0u64..pb.words.len() {
+            port_guest_mem.GuestMemSys.wr_u32(bank_pg + wi * 4u64, pb.words[wi])
+        }
+        let enter_va = bank_pg + pb.offs.enter.to_u64() * 4u64
+        let st_rw = JitExecState.new_tuned(0u32, 0u32)
+        st_rw.set_aot_only(true)
+        st_rw.set_fast_thunk_pointer_cookie(cookie1)
+        let obs_rw = st_rw.share()
+        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
+            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        }
+        assert p2_read_cookie_ctx(obs_rw) == cookie1
+        st_rw.set_fast_thunk_pointer_cookie(cookie2)
+        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
+            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        }
+        assert p2_read_cookie_ctx(obs_rw) == cookie2
+        std.sync.Shared.with_mutex(st_rw.inner) { mut slot =>
+            destroy_stub_rt_locked(mut slot)
+        }
+        obs_rw.destroy()
+        st_rw.destroy()
+
+        let st_zero = JitExecState.new_tuned(0u32, 0u32)
+        st_zero.set_aot_only(true)
+        std.sync.Shared.with_mutex(st_zero.inner) { mut slot =>
+            assert ensure_stub_rt_rw_locked(mut slot, enter_va).is_ok()
+        }
+        assert p2_read_cookie_ctx(st_zero) == 0u64
+        std.sync.Shared.with_mutex(st_zero.inner) { mut slot =>
+            destroy_stub_rt_locked(mut slot)
+        }
+        st_zero.destroy()
+    }
+}

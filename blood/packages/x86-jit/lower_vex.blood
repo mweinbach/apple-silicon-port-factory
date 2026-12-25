@@ -153,7 +153,21 @@ priv fn emit_load_mem256_op(
     done_count: u32,
 ) {
     let use_tso = em_needs_load_tso(em, mem, addr_size_bits, next_ip, 32u64)
-    if !use_tso {
+    let opt_s = opts_opt_shuffle(em.opts) && v_lo != v_hi
+    if opt_s {
+        if can_fold_vec_pair256(mem, addr_size_bits, require_align32) is .Some(poff) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if require_align32 {
+                emit_align_mask_guard(mut em, base_r, 31u64, at_rip, done_count)
+            }
+            em.a.ldp_q(v_lo, v_hi, base_r, poff)
+            if use_tso {
+                em.a.dmb_ishld()
+            }
+            return
+        }
+    }
+    if !use_tso || opts_opt_shuffle(em.opts) {
         if can_fold_direct_uoff256(mem, addr_size_bits, require_align32) is .Some(off) {
             let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align32 {
@@ -161,6 +175,9 @@ priv fn emit_load_mem256_op(
             }
             em.a.ldr_v(128u32, v_lo, base_r, off)
             em.a.ldr_v(128u32, v_hi, base_r, off + 16u32)
+            if use_tso {
+                em.a.dmb_ishld()
+            }
             return
         }
     }
@@ -168,8 +185,12 @@ priv fn emit_load_mem256_op(
     if require_align32 {
         emit_align_mask_guard(mut em, R_ADDR, 31u64, at_rip, done_count)
     }
-    em.a.ldr_v(128u32, v_lo, R_ADDR, 0u32)
-    em.a.ldr_v(128u32, v_hi, R_ADDR, 16u32)
+    if opt_s {
+        em.a.ldp_q(v_lo, v_hi, R_ADDR, 0i32)
+    } else {
+        em.a.ldr_v(128u32, v_lo, R_ADDR, 0u32)
+        em.a.ldr_v(128u32, v_hi, R_ADDR, 16u32)
+    }
     if use_tso {
         em.a.dmb_ishld()
     }
@@ -187,11 +208,28 @@ priv fn emit_store_mem256_op(
     done_count: u32,
 ) {
     let use_tso = em_needs_store_tso(em, mem)
-    if !use_tso {
+    let opt_s = opts_opt_shuffle(em.opts)
+    if opt_s {
+        if can_fold_vec_pair256(mem, addr_size_bits, require_align32) is .Some(poff) {
+            let base_r = load_fold_base_reg(mut em, mem.base)
+            if require_align32 {
+                emit_align_mask_guard(mut em, base_r, 31u64, at_rip, done_count)
+            }
+            if use_tso {
+                em.a.dmb_ishst()
+            }
+            em.a.stp_q(v_lo, v_hi, base_r, poff)
+            return
+        }
+    }
+    if !use_tso || opt_s {
         if can_fold_direct_uoff256(mem, addr_size_bits, require_align32) is .Some(off) {
             let base_r = load_fold_base_reg(mut em, mem.base)
             if require_align32 {
                 emit_align_mask_guard(mut em, base_r, 31u64, at_rip, done_count)
+            }
+            if use_tso {
+                em.a.dmb_ishst()
             }
             em.a.str_v(128u32, v_lo, base_r, off)
             em.a.str_v(128u32, v_hi, base_r, off + 16u32)
@@ -205,8 +243,12 @@ priv fn emit_store_mem256_op(
     if use_tso {
         em.a.dmb_ishst()
     }
-    em.a.str_v(128u32, v_lo, R_ADDR, 0u32)
-    em.a.str_v(128u32, v_hi, R_ADDR, 16u32)
+    if opt_s {
+        em.a.stp_q(v_lo, v_hi, R_ADDR, 0i32)
+    } else {
+        em.a.str_v(128u32, v_lo, R_ADDR, 0u32)
+        em.a.str_v(128u32, v_hi, R_ADDR, 16u32)
+    }
 }
 
 priv fn lower_vmov_vec(
