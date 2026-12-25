@@ -398,25 +398,64 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       + `23` unhandled SEH `posix_exit_code`s), and 15s headless Alan Wake 2 smoke (`693` presents,
       `pso_ok=915 / pso_err=0`, `stubs=0`, `crashes=0`, `AlanWake2.exe` `1088/1088` imports,
       `unresolved_count=197` uncalled `mfc140u.dll` ordinals, max RSS `4.94 GiB`).
-- [ ] Bridge `*Host` services for W2–W5 Win32 packages beyond `.Unavailable` (and close remaining
-      optional behavioral parity gaps) to raise the `wine_guest_corpus` pass rate from
-      `138 / 1,651` at `342a0f3d9` (`1,513` fail: `1,490` `exit 1` + `23` unhandled SEH
-      `posix_exit_code`s under `*Host.Unavailable`; `0` signals/timeouts/`exit 125`/`exit 126`).
+- [x] Complete the Blood `0.0.21` parity, domain-sharding, AoT pruning, and performance campaign
+      (`80` commits, `fa7af2ea2..c6536cc24`, **`313`** Blood packages): replaced the 4 wave shards
+      with **`19`** domain-grouped `staticlib` shards (`win32-shard-*`, `146` W2–W5 leaves,
+      `3.94–8.10 MiB` `< 16 MiB`, `blood/data/win32_shards.json`, `tools/gen_win32_shards.py` incl.
+      `"unleased_hook": true`, `8` direct W2–W5 packages), shipped synchronous `WaveHost` ABI v2
+      (`170 / 184` live ops, `8,207 / 10,949` = `75.0%` bridged shard host methods + `7` direct
+      W2–W5 `*Host`s, `depth_enter`/`depth_leave`), added per-app AoT pruning
+      (`scripts/build_port_runner.sh`, `tools/plan_game_shards.py`, `port-factory prune-plan`,
+      `bundle-app --prune-dlls[=domain|exact]`, `ios-bundle --plan`,
+      `scripts/build_ios_staticlibs.sh`, `port-ios-host` `29` `T` `_port_ios_*` / `95.32 MiB`),
+      added `hlsl-dxbc` (SM 4/5 HLSL compiler & linker, wired into `win32-d3dcompiler`
+      `D3DCompile*`), D3D10/10.1 COM runtime, live Metal 4 SM 4/5 GS + HS/DS emulation, `PORT_DXR` +
+      `VK_KHR_ray_query`, `PORT_D3D12_TRACE` (`AW2DTRC\0` v1) binary writer, CoreText DirectWrite
+      `Factory1..7`, `nw_protocol_tls` TLS 1.0–1.3 / Schannel / Authenticode, live RT-safe
+      CoreAudio capture, live `ISteam*` bridging, 256-entry 16 KiB ARM64 scalar interpreter
+      (`PORT_INTERP_HW_TSO`), and `39` fast thunks + pointer cookie. Verified at `c6536cc24`:
+      `port-runner` tests `65/65`, `factory-bundle` `23/23`, `x86-verify` `95/95` (`721a4519b`),
+      `57/57` non-Wine, `9` pass / `15` fail / `16` skip GPU, **`372 / 1,651`** Wine (`+234` vs.
+      `138` baseline, `0` regressions, `0` crashes/`125`/`126`/`101`/timeouts), and quiet-machine
+      AW2 `warm45` **`4,637`** presents (`103.04 FPS`, `117.13 FPS` steady `30→45s`, universal
+      `19/19`) / **`4,516`** (`100.36 FPS`, `119.07 FPS` steady, AW2-pruned `2/19`).
+- [x] Add 4 KiB subpage-aware `VmTable` / `GuestIo` (`RunnerGuestIo` / `WaveGuestIo`) probe hooks
+      for 16 KiB Apple Silicon pages (`d0c2dc27a`, `233558ebf`, `ee8f0c183`, `b70159408`,
+      `d3d55ae52`).
+- [x] Resolve the `ucrt_cpp_names` L243 follow-up (`ucrt_cpp_names` passes `exit 0` at
+      `c6536cc24`).
+- [x] Resolve the `4` unchanged `sspicli.dll -> secur32.dll` `failing` forwards in
+      `wine12_exports.tsv` (`a74c67e7a` added `AddSecurityPackage{A,W}`, `ExportSecurityContext`,
+      and `LsaLogonUser` in `win32-bcrypt-sspi-ext`).
+- [ ] Bridge the remaining `2,742 / 10,949` (`25.0%`) shard host methods, implement the remaining
+      `14 / 184` `WaveHost` v2 `NOT_SUPPORTED` ops, resolve systemic `BUSY re-entrant` same-slot
+      callback/cross-shard re-entrancy (`65` Wine tests awaiting slot release across `call_guest`),
+      and fix the `2` `exit 0` `missing_marker` Wine tests (`zero_display74`, `zero_trace403`) to
+      raise `wine_guest_corpus` beyond `372 / 1,651` at `c6536cc24`.
 - [ ] Implement optional `W3b` (`0x3D..0x42`) behavioral parity.
-- [ ] Add 4 KiB subpage-aware `VmTable` probe hooks for 16 KiB Apple Silicon pages.
-- [ ] Resolve the `ucrt_cpp_names` L243 follow-up.
-- [ ] Resolve the `4` unchanged `sspicli.dll -> secur32.dll` `failing` forwards in
-      `wine12_exports.tsv` (`3,616 / 3,620`).
-- [ ] Track/resolve the workspace-wide `blood test --list` hang on Blood `0.0.21` (currently run
-      `blood test` per package/file).
-- [ ] Link a single-binary static `libport_runner.a` (macOS/`ios/PortHost`) once `blood`
-      `--emit staticlib` and `ld_flags` support `-l`/`-framework` passthrough, removing the
-      `Contents/Frameworks/libaot_*.dylib` workaround.
-- [ ] Close the remaining `Static.app` 30s present-count gap vs. disk `.app` (`5` cold / `688` warm
-      `Static.app` vs. `908` cold / `1,918` warm disk `.app` at `cf393eff3`).
-- [ ] Implement deferred runtime/tool items when needed: `d3dcompiler_47` `D3DCompile*`, opt-in
-      `PORT_DXR` (`RS_LOCAL_ROOT_SIGNATURE` / full `DispatchRays`), binary `PORT_D3D12_TRACE`
-      writer, `cubin`/PTX/framegen ML runtimes, `CreateProcess{A,W}` (`port-runner` intentionally
-      omits `.Process`), and (only if replacing Rust `crates/`) the `7` Rust-crate-only
-      `port-factory` commands (`aot`, `aot-crate`, `cubin-audit`, `launcher`, `launcher-app`,
-      `scaffold-op`, `scaffold-dll`).
+- [ ] Close the remaining `blood 0.0.21` GPU corpus failures (`9` pass / `15` fail / `16` skip at
+      `c6536cc24`): offline Tier-1 `.metallib` pre-population for the `7` cache tests
+      (`port-runner` intentionally omits `.Process`), `capture_path` PNG readback
+      (`d3d11_frame.png`) for the `2` D3D11 E2E tests (both print `PASS ALL`), stream-output
+      geometry shaders (`3` tests, `E_NOTIMPL`), DXIL SM 6.x GS (`2` tests, `E_NOTIMPL`), and
+      `d3d10_compile_shader_readback` (`0x10040` vs. DXC-promoted `0x10060`).
+- [ ] Align `port-factory prune-plan` `skipped_symlinks` metadata with `tools/plan_game_shards.py`
+      (`[]` vs. stray symlinks; neither scans them as PEs).
+- [ ] Track/resolve remaining `blood 0.0.21` toolchain limits: workspace-wide `blood test --list`
+      hang, `blood test packages/port-runner` `close`-stage `~145 GiB` peak RSS, `Ffi.ios` and
+      `--emit staticlib` `-l`/`-framework` passthrough (removing the APFS-CoW manifest-strip
+      workaround and macOS `Contents/Frameworks/libaot_*.dylib` workaround), `ios-arm64`
+      `--lto thin` `prelink` crash (`AArch64ISD::PMULL` in `std.hash.crc32`), and linker-keep /
+      archive globalize for localized `t` `_port_static_aot_register_desc` and
+      `_port_static_aot_host_xfer` in `libport_ios_host_ios.a`.
+- [ ] Re-verify `Static.app` (not present on the `c6536cc24` test host) and close the remaining 30s
+      present-count gap vs. disk `.app` (`5` cold / `688` warm `Static.app` vs. `908` cold /
+      `1,918` warm disk `.app` at `cf393eff3`).
+- [ ] Track remaining shader & stdlib gaps: the `7` Rust-parity AW2 DXIL shaders (alongside
+      external/hardware limits: `330` AMD AGS, `192` Wave64, and `4` AW2 `NRD.dll` SPIR-V shaders
+      exceeding `8` `read_write` textures), the `2` remaining `native-dxbc` cases (`241/243`), and
+      `set_last_write_time_ft` `E_NOTIMPL` (no `utimensat` in std).
+- [ ] Implement remaining deferred runtime/tool items when needed: `cubin`/PTX/framegen ML
+      runtimes, `CreateProcess{A,W}` (`port-runner` intentionally omits `.Process`), and (only if
+      replacing Rust `crates/`) the `7` Rust-crate-only `port-factory` commands (`aot`,
+      `aot-crate`, `cubin-audit`, `launcher`, `launcher-app`, `scaffold-op`, `scaffold-dll`).
