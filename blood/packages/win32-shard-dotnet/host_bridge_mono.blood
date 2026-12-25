@@ -1,0 +1,1208 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Embedded ECMA-335 `ClrVm` (`SLOT_MSCOREE_CLR`, `0x83`) bridge helpers for
+/// `mono_2_0_bdwgc.dll` (`DotnetAuxHost.mono_*`) and `MscoreeCoreHost.mono_jit_init`
+/// in `win32_shard_dotnet`.
+namespace win32_shard_dotnet
+
+priv const WDN_MONO_IMAGE_OK: i32 = 0i32
+priv const WDN_MONO_IMAGE_ERRNO: i32 = 1i32
+priv const WDN_MONO_IMAGE_INVALID: i32 = 3i32
+
+// ---------------------------------------------------------------------------
+// 1. Search paths, JIT domain & thread lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn wdn_mono_set_dirs(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    asm_dir: Option<str>,
+    cfg_dir: Option<str>,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if asm_dir is .Some(d) { wdn_clr_push_search_dir(mut vm, d) }
+                        if cfg_dir is .Some(d) { wdn_clr_push_search_dir(mut vm, d) }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_set_assemblies_path(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    path_opt: Option<str>,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = path_opt else { return }
+    let parts = wdn_split_search_list(raw)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        for i in 0u64..parts.len() { wdn_clr_push_search_dir(mut vm, parts[i]) }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_jit_init(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    domain_name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let dom: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.root_domain == 0u64 {
+                            let label = if domain_name.is_empty() { "RootDomain" } else { domain_name }
+                            let d = vm.create_domain(label)
+                            vm.root_domain = d
+                            vm.current_domain = d
+                        }
+                        dom = vm.root_domain
+                        let _ = vm.attach_current_thread(dom)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                dom
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_domain_query(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    root: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let dom: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => if root { vm.root_domain } else { vm.current_domain }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                dom
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_domain_set(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    domain: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let ok = false
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.is_valid_domain(domain) {
+                            vm.current_domain = domain
+                            ok = true
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+priv fn wdn_mono_thread_attach(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    domain: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let thr: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        thr = vm.attach_current_thread(domain)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                thr
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_thread_detach(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    thread: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        vm.detach_thread(thread)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_thread_current(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let thr: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => vm.current_thread()
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                thr
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Assembly / image / class / member metadata lookups
+// ---------------------------------------------------------------------------
+
+priv fn wdn_mono_assembly_open(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    filename: str,
+) -> win32_t3_dotnet_aux.HostMonoOpenResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostMonoOpenResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match wdn_clr_load_file_inner(sh, mut value[0], filename) {
+                        .Ok(aid) => match value[0].vm {
+                            .Some(vm) => .Ok { handle: vm.assemblies[aid].mono_assembly, status: WDN_MONO_IMAGE_OK }
+                            .None => .Err(WDN_MONO_IMAGE_INVALID)
+                        }
+                        .Err(.FileNotFound(_)) => .Err(WDN_MONO_IMAGE_ERRNO)
+                        .Err(_) => .Err(WDN_MONO_IMAGE_INVALID)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_mono_image_open_from_data(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    data: [u8],
+) -> win32_t3_dotnet_aux.HostMonoOpenResult needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostMonoOpenResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match win32_mscoree_clr.vm_load_assembly_bytes(mut value[0], data, .None) {
+                        .Ok(aid) => match value[0].vm {
+                            .Some(vm) => .Ok { handle: vm.assemblies[aid].mono_image, status: WDN_MONO_IMAGE_OK }
+                            .None => .Err(WDN_MONO_IMAGE_INVALID)
+                        }
+                        .Err(_) => .Err(WDN_MONO_IMAGE_INVALID)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_mono_ptr_lookup(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: u32,
+    h: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => match op {
+                            0u32 => match vm.image_by_ptr.get_cloned(h) { .Some(id) => vm.assemblies[id].mono_assembly, .None => 0u64 }
+                            1u32 => match vm.assembly_by_ptr.get_cloned(h) { .Some(id) => vm.assemblies[id].mono_image, .None => 0u64 }
+                            2u32 => vm.corlib_image()
+                            3u32 => match vm.image_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.assemblies[id].mono_image + 8u64)
+                                .None => 0u64
+                            }
+                            4u32 => match vm.class_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.classes[id].mono_class + 24u64)
+                                .None => 0u64
+                            }
+                            5u32 => match vm.class_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.classes[id].mono_class + 32u64)
+                                .None => 0u64
+                            }
+                            6u32 => match vm.class_by_ptr.get_cloned(h) { .Some(id) => vm.classes[id].mono_vtable, .None => 0u64 }
+                            7u32 => match vm.method_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.methods[id].mono_method + 32u64)
+                                .None => 0u64
+                            }
+                            8u32 => match vm.field_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.fields[id].mono_field + 40u64)
+                                .None => 0u64
+                            }
+                            9u32 => match vm.prop_by_ptr.get_cloned(h) {
+                                .Some(id) => port_guest_mem.GuestMemSys.rd_u64(vm.properties[id].mono_prop + 32u64)
+                                .None => 0u64
+                            }
+                            10u32 => match vm.prop_by_ptr.get_cloned(h) {
+                                .Some(id) => match vm.properties[id].getter_method_id {
+                                    .Some(mid) => vm.methods[mid].mono_method
+                                    .None => 0u64
+                                }
+                                .None => 0u64
+                            }
+                            11u32 => match vm.prop_by_ptr.get_cloned(h) {
+                                .Some(id) => match vm.properties[id].setter_method_id {
+                                    .Some(mid) => vm.methods[mid].mono_method
+                                    .None => 0u64
+                                }
+                                .None => 0u64
+                            }
+                            12u32 => match vm.object_class_id_untrusted(h) {
+                                .Some(cid) => vm.classes[cid].mono_class
+                                .None => 0u64
+                            }
+                            13u32 => {
+                                if vm.heap.slot_for_untrusted(h).is_some() {
+                                    h + win32_mscoree_clr.MONO_OBJECT_HEADER_SIZE
+                                } else {
+                                    0u64
+                                }
+                            }
+                            14u32 => {
+                                if vm.heap.slot_for_untrusted(h) is .Some(slot) && vm.heap.entries[slot].kind is .String {
+                                    h + win32_mscoree_clr.MONO_STRING_CHARS_OFFSET
+                                } else {
+                                    0u64
+                                }
+                            }
+                            15u32 => {
+                                if vm.heap.slot_for_untrusted(h) is .Some(slot) {
+                                    match vm.heap.entries[slot].kind {
+                                        .Array { length, .. } => length
+                                        _ => 0u64
+                                    }
+                                } else {
+                                    0u64
+                                }
+                            }
+                            16u32 => match vm.class_by_ptr.get_cloned(h) {
+                                .Some(cid) => vm.classes[cid].elem_size
+                                .None => 8u64
+                            }
+                            17u32 => vm.heap.gchandle_get(wdn_u32_lo(h))
+                            _ => 0u64
+                        }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_class_from_name(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    image: u64,
+    ns: str,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => match vm.image_by_ptr.get_cloned(image) {
+                            .Some(aid) => match vm.find_class_in_assembly(aid, ns, name) {
+                                .Some(cid) => vm.classes[cid].mono_class
+                                .None => 0u64
+                            }
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_class_member(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u32,
+    klass: u64,
+    name: str,
+    param_count: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => match vm.class_by_ptr.get_cloned(klass) {
+                            .Some(cid) => match kind {
+                                0u32 => match vm.find_method_in_class(cid, name, param_count) {
+                                    .Some(mid) => vm.methods[mid].mono_method
+                                    .None => 0u64
+                                }
+                                1u32 => match vm.find_field_in_class(cid, name) {
+                                    .Some(fid) => vm.fields[fid].mono_field
+                                    .None => 0u64
+                                }
+                                _ => match vm.find_property_in_class(cid, name) {
+                                    .Some(pid) => vm.properties[pid].mono_prop
+                                    .None => 0u64
+                                }
+                            }
+                            .None => 0u64
+                        }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_class_iter(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u32,
+    klass: u64,
+    iter: u64,
+) -> win32_t3_dotnet_aux.HostMonoIterResult needs { port_guest_mem.GuestMemSys } {
+    if klass == 0u64 { return .Ok { item: 0u64, next_iter: iter } }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostMonoIterResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match value[0].vm {
+                        .Some(vm) => match vm.class_by_ptr.get_cloned(klass) {
+                            .None => .Ok { item: 0u64, next_iter: iter }
+                            .Some(cid) => {
+                                let item: u64 = match kind {
+                                    0u32 => if iter < vm.classes[cid].methods.len() { vm.methods[vm.classes[cid].methods[iter]].mono_method } else { 0u64 }
+                                    1u32 => if iter < vm.classes[cid].fields.len() { vm.fields[vm.classes[cid].fields[iter]].mono_field } else { 0u64 }
+                                    _ => if iter < vm.classes[cid].properties.len() { vm.properties[vm.classes[cid].properties[iter]].mono_prop } else { 0u64 }
+                                }
+                                let next_iter = if item != 0u64 { iter + 1u64 } else { iter }
+                                .Ok { item, next_iter }
+                            }
+                        }
+                        .None => .Unavailable
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_mono_method_desc_new(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    spec: str,
+    include_ns: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let ptr: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        let desc = win32_mscoree_clr.parse_mono_method_desc(spec, include_ns)
+                        ptr = vm.heap.alloc_raw(16u64)
+                        if ptr != 0u64 { vm.method_descs.insert(ptr, move desc) }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                ptr
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_method_desc_free(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    desc: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if desc == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.method_descs.remove(desc).is_some() {
+                            let _ = vm.heap.free_raw(desc)
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_method_desc_search(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    in_image: bool,
+    desc: u64,
+    target: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if desc == 0u64 || target == 0u64 { return 0u64 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => match vm.method_descs.get_view(desc) {
+                            .None => 0u64
+                            .Some(d) => if in_image {
+                                match vm.image_by_ptr.get_cloned(target) {
+                                    .None => 0u64
+                                    .Some(aid) => for cid in vm.assemblies[aid].class_ids {
+                                        if win32_mscoree_clr.match_method_desc_in_class(vm, d, cid) is .Some(mid) {
+                                            break vm.methods[mid].mono_method
+                                        }
+                                    } else {
+                                        0u64
+                                    }
+                                }
+                            } else {
+                                match vm.class_by_ptr.get_cloned(target) {
+                                    .Some(cid) => match win32_mscoree_clr.match_method_desc_in_class(vm, d, cid) {
+                                        .Some(mid) => vm.methods[mid].mono_method
+                                        .None => 0u64
+                                    }
+                                    .None => 0u64
+                                }
+                            }
+                        }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_builtin_class(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    which: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => {
+                            let cid = match which {
+                                1u8 => vm.core.int32
+                                2u8 => vm.core.uint32
+                                3u8 => vm.core.int64
+                                4u8 => vm.core.byte
+                                5u8 => vm.core.boolean
+                                6u8 => vm.core.single
+                                7u8 => vm.core.double
+                                8u8 => vm.core.string
+                                _ => vm.core.object
+                            }
+                            vm.classes[cid].mono_class
+                        }
+                        .None => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Execution, internal calls, strings, objects, fields, arrays, GC handles
+// ---------------------------------------------------------------------------
+
+priv fn wdn_mono_jit_exec(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    domain: u64,
+    assembly: u64,
+    args: [str],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let code: i32 = if !wdn_clr_ensure_slot(mut value) {
+                    -1i32
+                } else {
+                    let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                        tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                        return -1i32
+                    }
+                    let mid_opt: Option<u64> = if vm.is_valid_domain(domain) {
+                        match vm.assembly_by_ptr.get_cloned(assembly) {
+                            .Some(aid) => vm.entry_point_method(aid)
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    let cil_args: Vec<win32_mscoree_clr.CilVal> = []
+                    if mid_opt is .Some(mid) {
+                        if vm.methods[mid].sig.params.len() >= 1u64 {
+                            let start = if args.len() > 1u64 { 1u64 } else { args.len() }
+                            let cnt = args.len() - start
+                            let arr = vm.alloc_array_for_class(vm.core.string, cnt)
+                            if arr != 0u64 {
+                                for i in 0u64..cnt {
+                                    let so = vm.alloc_string(args[start + i])
+                                    port_guest_mem.GuestMemSys.wr_u64(
+                                        arr + win32_mscoree_clr.MONO_ARRAY_DATA_OFFSET + i * 8u64,
+                                        so,
+                                    )
+                                }
+                            }
+                            cil_args.push(.Obj(arr))
+                        }
+                    }
+                    wdn_clr_put_vm(mut value[0], move vm)
+                    match mid_opt {
+                        .None => -1i32
+                        .Some(mid) => match wdn_clr_exec_inner(sh, mut value[0], mid, move cil_args) {
+                            .Ok(.Some(v)) => v.as_i32()
+                            .Ok(.None) => match value[0].vm { .Some(vm2) => vm2.env_exit_code, .None => 0i32 }
+                            .Err(_) => -1i32
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                code
+            }
+            .Reentrant | .Contended | .Invalid => -1i32
+        }
+    }
+}
+
+priv fn wdn_mono_vm_err_msg(e: win32_mscoree_clr.VmError) -> str {
+    match e {
+        .FileNotFound(m) => m.clone()
+        .BadImage(m) => m.clone()
+        .MethodNotFound(m) => m.clone()
+        .Unsupported(m) => m.clone()
+        .ManagedException { message, .. } => message.clone()
+    }
+}
+
+priv fn wdn_mono_runtime_invoke(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    method: u64,
+    obj: u64,
+    params_va: u64,
+) -> win32_t3_dotnet_aux.HostMonoInvokeResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if method == 0u64 { return .Ok { ret: 0u64, exc: 0u64 } }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostMonoInvokeResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    let mid_opt: Option<u64> = match value[0].vm {
+                        .Some(vm) => vm.method_by_ptr.get_cloned(method)
+                        .None => .None
+                    }
+                    match mid_opt {
+                        .None => .Ok { ret: 0u64, exc: 0u64 }
+                        .Some(mid) => {
+                            let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                                return .Unavailable
+                            }
+                            let sig = win32_mscoree_clr.clone_method_sig(vm.methods[mid].sig)
+                            let asm_id = vm.methods[mid].asm_id
+                            let cls_vt = vm.classes[vm.methods[mid].class_id].is_value_type
+                            wdn_clr_put_vm(mut value[0], move vm)
+                            let cil_args: Vec<win32_mscoree_clr.CilVal> = Vec.with_capacity(sig.params.len() + 1u64)
+                            if sig.has_this && !sig.explicit_this {
+                                cil_args.push(if cls_vt && obj != 0u64 { .RawPtr(obj) } else { .Obj(obj) })
+                            }
+                            for i in 0u64..sig.params.len() {
+                                let pty = sig.params[i]
+                                let slot_ptr = if params_va == 0u64 {
+                                    0u64
+                                } else {
+                                    wdn_read_guest_u64(params_va + i * 8u64) ?? 0u64
+                                }
+                                let val: win32_mscoree_clr.CilVal = if pty.is_value_type() {
+                                    let sk = win32_mscoree_clr.StorageKind.from_sig(pty)
+                                    let esz = pty.elem_size()
+                                    if slot_ptr == 0u64 || (esz > 0u64 && !wdn_probe(slot_ptr, esz, false)) {
+                                        win32_mscoree_clr.default_val_for_sig(pty)
+                                    } else {
+                                        win32_mscoree_clr.read_kind_from_va(sk, slot_ptr)
+                                    }
+                                } else {
+                                    .Obj(slot_ptr)
+                                }
+                                cil_args.push(val)
+                            }
+                            match wdn_clr_exec_inner(sh, mut value[0], mid, move cil_args) {
+                                .Ok(.None) => .Ok { ret: 0u64, exc: 0u64 }
+                                .Ok(.Some(v)) => {
+                                    if sig.ret == .Void {
+                                        .Ok { ret: 0u64, exc: 0u64 }
+                                    } else if sig.ret.is_value_type() {
+                                        let boxed: u64 = 0u64
+                                        if std.mem.replace(mut value[0].vm, .None) is .Some(vm2) {
+                                            let cid = vm2.class_id_for_sig(asm_id, sig.ret)
+                                            boxed = vm2.box_value(cid, v)
+                                            wdn_clr_put_vm(mut value[0], move vm2)
+                                        }
+                                        .Ok { ret: boxed, exc: 0u64 }
+                                    } else {
+                                        .Ok { ret: v.as_obj(), exc: 0u64 }
+                                    }
+                                }
+                                .Err(.ManagedException { exc_obj, message }) => {
+                                    let eo = if exc_obj != 0u64 {
+                                        exc_obj
+                                    } else {
+                                        let made: u64 = 0u64
+                                        if std.mem.replace(mut value[0].vm, .None) is .Some(vm2) {
+                                            made = vm2.make_exception(vm2.core.exception, message)
+                                            wdn_clr_put_vm(mut value[0], move vm2)
+                                        }
+                                        made
+                                    }
+                                    .Ok { ret: 0u64, exc: eo }
+                                }
+                                .Err(e) => {
+                                    let msg = wdn_mono_vm_err_msg(e)
+                                    let made: u64 = 0u64
+                                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm2) {
+                                        made = vm2.make_exception(vm2.core.exception, msg)
+                                        wdn_clr_put_vm(mut value[0], move vm2)
+                                    }
+                                    .Ok { ret: 0u64, exc: made }
+                                }
+                            }
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_mono_add_internal_call(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    name: str,
+    fn_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if name.is_empty() || fn_va == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        vm.register_internal_call(name, fn_va)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_string_new(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let p: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        p = vm.alloc_string(text)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                p
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_string_new_utf16(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let p: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        p = vm.alloc_string_utf16(units)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                p
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_string_to_utf8(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    s_obj: u64,
+) -> win32_t3_dotnet_aux.HostMonoUtf8Result needs { port_guest_mem.GuestMemSys } {
+    if s_obj == 0u64 { return .Ptr(0u64) }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostMonoUtf8Result = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match value[0].vm {
+                        .Some(vm) => {
+                            if vm.heap.slot_for_untrusted(s_obj) is .Some(slot) && vm.heap.entries[slot].kind is .String {
+                                match vm.heap.read_string(s_obj) {
+                                    .Some(text) => .Owned(move text)
+                                    .None => .Ptr(0u64)
+                                }
+                            } else {
+                                .Ptr(0u64)
+                            }
+                        }
+                        .None => .Unavailable
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_mono_string_length(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    s_obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s_obj == 0u64 { return 0i32 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let n: i32 = if wdn_clr_ensure_slot(mut value) {
+                    match value[0].vm {
+                        .Some(vm) => {
+                            if vm.heap.slot_for_untrusted(s_obj) is .Some(slot) && vm.heap.entries[slot].kind is .String {
+                                port_guest_mem.GuestMemSys.rd_u32(s_obj + win32_mscoree_clr.MONO_STRING_LEN_OFFSET).cast_signed()
+                            } else {
+                                0i32
+                            }
+                        }
+                        .None => 0i32
+                    }
+                } else {
+                    0i32
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                n
+            }
+            .Reentrant | .Contended | .Invalid => 0i32
+        }
+    }
+}
+
+priv fn wdn_mono_object_new(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    klass: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let p: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.class_by_ptr.get_cloned(klass) is .Some(cid) {
+                            p = vm.alloc_object_for_class(cid)
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                p
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_object_init(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    this_obj: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if this_obj == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    let mid_opt: Option<u64> = match value[0].vm {
+                        .Some(vm) => match vm.object_class_id_untrusted(this_obj) {
+                            .Some(cid) => vm.find_method_in_class(cid, ".ctor", 0i32)
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                    if mid_opt is .Some(mid) {
+                        let a: Vec<win32_mscoree_clr.CilVal> = [.Obj(this_obj)]
+                        let _ = wdn_clr_exec_inner(sh, mut value[0], mid, move a).is_ok()
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_class_init(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    vtable: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if vtable == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    let mid_opt: Option<u64> = .None
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.vtable_by_ptr.get_cloned(vtable) is .Some(cid) {
+                            if !vm.classes[cid].cctor_ran {
+                                vm.classes[cid].cctor_ran = true
+                                mid_opt = vm.find_method_in_class(cid, ".cctor", 0i32)
+                            }
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                    if mid_opt is .Some(mid) {
+                        let empty: Vec<win32_mscoree_clr.CilVal> = []
+                        let _ = wdn_clr_exec_inner(sh, mut value[0], mid, move empty).is_ok()
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_value_box(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    klass: u64,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if klass == 0u64 || val_va == 0u64 { return 0u64 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let out: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.class_by_ptr.get_cloned(klass) is .Some(cid) {
+                            let sz = std.num.max(vm.classes[cid].elem_size, 1u64)
+                            if sz <= 65_536u64 && wdn_probe(val_va, sz, false) {
+                                let buf = Vec.zeroed_u8(sz)
+                                if wdn_read_guest_into(val_va, mut buf.view_of_mut()) {
+                                    let vt = vm.classes[cid].mono_vtable
+                                    let sig = vm.classes[cid].primitive_sig ?? .ValueType(0u32)
+                                    out = vm.heap.alloc_boxed(vt, cid, sig, buf.view_of())
+                                }
+                            }
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_field_get(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj: u64,
+    field: u64,
+    val_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if field == 0u64 || val_va == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if value[0].vm is .Some(vm) {
+                        if vm.field_by_ptr.get_cloned(field) is .Some(fid) {
+                            let f = vm.fields[fid]
+                            if f.is_static || obj == 0u64 {
+                                let bytes = win32_mscoree_clr.write_sig_to_bytes(f.sig, f.static_value)
+                                let _ = wdn_write_guest_from(val_va, bytes.view_of())
+                            } else if f.size <= 65_536u64 {
+                                let src = obj + win32_mscoree_clr.MONO_OBJECT_HEADER_SIZE + f.struct_offset
+                                let buf = Vec.zeroed_u8(f.size)
+                                if wdn_read_guest_into(src, mut buf.view_of_mut()) {
+                                    let _ = wdn_write_guest_from(val_va, buf.view_of())
+                                }
+                            }
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_field_set(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj: u64,
+    field: u64,
+    val_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if field == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        if vm.field_by_ptr.get_cloned(field) is .Some(fid) {
+                            let is_static = vm.fields[fid].is_static
+                            let sig = vm.fields[fid].sig
+                            let kind = vm.fields[fid].kind
+                            let off = vm.fields[fid].struct_offset
+                            let sz = vm.fields[fid].size
+                            if is_static || obj == 0u64 {
+                                if sig.is_value_type() {
+                                    let esz = sig.elem_size()
+                                    if val_va != 0u64 && (esz == 0u64 || wdn_probe(val_va, esz, false)) {
+                                        vm.fields[fid].static_value = win32_mscoree_clr.read_kind_from_va(kind, val_va)
+                                    }
+                                } else {
+                                    vm.fields[fid].static_value = .Obj(val_va)
+                                }
+                            } else if sig.is_value_type() {
+                                if val_va != 0u64 && sz <= 65_536u64 {
+                                    let dst = obj + win32_mscoree_clr.MONO_OBJECT_HEADER_SIZE + off
+                                    let buf = Vec.zeroed_u8(sz)
+                                    if wdn_read_guest_into(val_va, mut buf.view_of_mut()) {
+                                        let _ = wdn_write_guest_from(dst, buf.view_of())
+                                    }
+                                }
+                            } else {
+                                let dst = obj + win32_mscoree_clr.MONO_OBJECT_HEADER_SIZE + off
+                                if wdn_probe(dst, 8u64, true) {
+                                    port_guest_mem.GuestMemSys.wr_u64(dst, val_va)
+                                }
+                            }
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_mono_array_new(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    eclass: u64,
+    n: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let p: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        let cid = vm.class_by_ptr.get_cloned(eclass) ?? vm.core.object
+                        p = vm.alloc_array_for_class(cid, n)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                p
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+}
+
+priv fn wdn_mono_array_addr(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    arr: u64,
+    size: i32,
+    idx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if arr == 0u64 || size <= 0i32 { return 0u64 }
+    let is_arr = sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let ok = wdn_clr_ensure_slot(mut value) && match value[0].vm {
+                    .Some(vm) => vm.heap.slot_for_untrusted(arr) is .Some(slot) && vm.heap.entries[slot].kind is .Array { .. }
+                    .None => false
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if !is_arr { return 0u64 }
+    let .Ok(off) = try std.u64.checked_mul(idx, size.cast_unsigned().to_u64()) else { return 0u64 }
+    let .Ok(base) = try std.u64.checked_add(arr, win32_mscoree_clr.MONO_ARRAY_DATA_OFFSET) else { return 0u64 }
+    (try std.u64.checked_add(base, off)).ok() ?? 0u64
+}
+
+priv fn wdn_mono_gchandle_new(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj: u64,
+    kind: win32_mscoree_clr.GcHandleKind,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 { return 0u32 }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let gh: u32 = 0u32
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        gh = vm.heap.gchandle_new(obj, kind)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                gh
+            }
+            .Reentrant | .Contended | .Invalid => 0u32
+        }
+    }
+}
+
+priv fn wdn_mono_gchandle_free(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    gh: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if gh == 0u32 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        vm.heap.gchandle_free(gh)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}

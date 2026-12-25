@@ -66,7 +66,7 @@ priv layer WaveMscorwksCoreHost(
         wdn_wks_ptr(wdn_cotask_alloc(bytes))
     }
     fn co_task_mem_free(ptr: u64) -> bool { wdn_cotask_free(ptr) }
-    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wdn_cotask_mem_extent(sh, WDN_BAND_MSCORWKS_CORE, ptr) }
 
     fn is_callable(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
     fn is_validated_guest_callback(fn_va: u64) -> bool { wdn_is_callable(fn_va) }
@@ -155,7 +155,7 @@ priv layer WaveMscorwksCoreHost(
     fn current_thread_id() -> u32 {
         match wdn_pid_tid() { .Some((_, tid)) => wdn_u32_lo(tid), .None => 0u32 }
     }
-    fn is_thread_a_fiber() -> bool { false }
+    fn is_thread_a_fiber() -> bool { wdn_is_thread_a_fiber(sh, WDN_BAND_MSCORWKS_CORE) }
     fn runtime_started() -> bool { wdn_mscoree_runtime_started(sh) }
     fn tls_alloc_runtime() -> Option<u32> {
         let empty: [u64; 0] = []
@@ -275,11 +275,13 @@ priv layer WaveMscorwksCoreHost(
         .Handled(0u32)
     }
     fn reg_apply_com_classes(
-        _owner: win32_mscorwks_core.HostRegAsmOwner,
-        _keys: [win32_mscorwks_core.HostRegKeySpec],
-        _category: win32_mscorwks_core.HostRegKeySpec,
-        _remove: bool,
-    ) -> win32_mscorwks_core.HostU32Result { .Unavailable }
+        owner: win32_mscorwks_core.HostRegAsmOwner,
+        keys: [win32_mscorwks_core.HostRegKeySpec],
+        category: win32_mscorwks_core.HostRegKeySpec,
+        remove: bool,
+    ) -> win32_mscorwks_core.HostU32Result {
+        wdn_apply_com_registration_wks(owner, keys, category, remove)
+    }
     fn local_app_data() -> win32_mscorwks_core.HostStrResult {
         match wdn_local_app_data() {
             .Ok(s) => .Ok(move s)
@@ -290,8 +292,15 @@ priv layer WaveMscorwksCoreHost(
     fn system_dir() -> Option<str> { wdn_special_dir_w(2u64) }
     fn cwd() -> Option<str> { wdn_cwd() }
 
-    fn has_fixed_mount_root(_win_path: str) -> bool { false }
-    fn resolve_dos_target(_win_path: str) -> Option<str> { .None }
+    fn has_fixed_mount_root(win_path: str) -> bool {
+        wdn_fixed_mount_root(sh, WDN_BAND_MSCORWKS_CORE, win_path) is .Found(_)
+    }
+    fn resolve_dos_target(win_path: str) -> Option<str> {
+        match wdn_guest_dos_target(win_path) {
+            .Found(s) => .Some(move s)
+            .NotFound | .Unavailable => .None
+        }
+    }
     fn read_guest_file(
         win_path: str,
         max_bytes: u64,
@@ -363,7 +372,7 @@ priv layer WaveMscorwksCoreHost(
             legacy_dir
         })
     }
-    fn has_loader() -> bool { true }
+    fn has_loader() -> bool { wdn_loader_active() }
     fn loader_main_exe() -> Option<u64> { wdn_mod_by_name("").map { move t => t.0 } }
     fn loader_module_handle(name: str) -> Option<u64> { wdn_mod_by_name(name).map { move t => t.0 } }
     fn loader_module_path(hmod: u64) -> Option<str> { wdn_mod_path(hmod) }
@@ -417,7 +426,9 @@ priv layer WaveMscorwksCoreHost(
 
     fn sha1_digest(data: [u8]) -> Option<[u8; 20]> { wdn_sha1(data) }
     fn sha256_digest(data: [u8]) -> Option<[u8; 32]> { wdn_sha256(data) }
-    fn registered_subject_cn(_cert_handle: u64) -> win32_mscorwks_core.HostStrResult { .Unavailable }
+    fn registered_subject_cn(cert_handle: u64) -> win32_mscorwks_core.HostStrResult {
+        wdn_registered_subject_cn(sh, WDN_BAND_MSCORWKS_CORE, cert_handle)
+    }
     fn cert_get_chain(cert_ctx: u64, store: u64, para: u64, flags: u32) -> win32_mscorwks_core.HostPtrResult {
         let .Some(sc) = wdn_alloc_scratch(32u64) else { return .Handled(0u64) }
         defer wdn_free_scratch(sc)
@@ -505,7 +516,7 @@ priv layer WaveMscorwksCoreHost(
             .Err(hr) => .Err(hr)
         }
     }
-    fn load_string_rc(_res_id: u32) -> Option<str> { .None }
+    fn load_string_rc(res_id: u32) -> Option<str> { wdn_lookup_clr_message(sh, res_id) }
     fn format_system_message(code: u32) -> Option<str> { wdn_format_system_message(code) }
     fn create_error_info() -> win32_mscorwks_core.HostI32PtrResult {
         let empty: [u64; 0] = []
@@ -686,8 +697,10 @@ priv layer WaveMscorwksExtHost(
     }
 
     fn shadow_heap_on() -> bool { false }
-    fn guest_dos_target(_dir: str) -> win32_mscorwks_ext.HostPathLookup { .Unavailable }
-    fn fixed_mount_root(_base: str) -> win32_mscorwks_ext.HostPathLookup { .Unavailable }
+    fn guest_dos_target(dir: str) -> win32_mscorwks_ext.HostPathLookup { wdn_guest_dos_target(dir) }
+    fn fixed_mount_root(base: str) -> win32_mscorwks_ext.HostPathLookup {
+        wdn_fixed_mount_root(sh, WDN_BAND_MSCORWKS_EXT, base)
+    }
     fn sha1_digest(data: [u8]) -> Option<[u8; 20]> { wdn_sha1(data) }
     // Confined FixedDirectory fd handles have no WaveHost v2 opcode.
     fn shadow_dir_open(_p: str, _r: str) -> win32_mscorwks_ext.HostHandleResult {

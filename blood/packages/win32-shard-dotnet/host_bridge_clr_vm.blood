@@ -1,0 +1,1277 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Embedded ECMA-335 `ClrVm` helpers (`SLOT_MSCOREE_CLR`, `0x83`) for
+/// `mscoree`, `coreclr`, and `hostfxr` host hooks in `win32_shard_dotnet`.
+///
+/// Context records (`HostfxrContext`, `CoreClrHost`) are indexed via
+/// `WAVE_OP_SHARED_HANDLE_*` (`0x8200_1001` / `0x8200_1002`) with payload bytes
+/// stored in `ClrVm.heap` so there are zero new TLS/global slots, zero 4 KiB
+/// payload caps, and automatic release on `ClrVm.destroy()`.
+namespace win32_shard_dotnet
+
+priv const WDN_FXR_HANDLE_BASE: u64 = 0x4846_5800u64
+priv const WDN_CLR_HANDLE_BASE: u64 = 0x434C_5200u64
+priv const WDN_FXR_OK: i32 = 0i32
+priv const WDN_FXR_INVALID_ARG: i32 = -0x7FFF_7F7Fi32 // 0x8000_8081
+priv const WDN_FXR_INVALID_CONFIG: i32 = -0x7FFF_7F6Ei32 // 0x8000_8092
+priv const WDN_FXR_APP_NOT_RUNNABLE: i32 = -0x7FFF_7F6Di32 // 0x8000_8093
+priv const WDN_FXR_PROP_NOT_FOUND: i32 = -0x7FFF_7F5Fi32 // 0x8000_80A1
+priv const WDN_COR_E_TYPELOAD: i32 = -0x7FEC_EADEi32 // 0x8013_1522
+priv const WDN_COR_E_MISSINGMETHOD: i32 = -0x7FEC_EAEDi32 // 0x8013_1513
+priv const WDN_MAX_CLR_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// 1. Shared `ClrVm` slot & `MscoreeClrHost` framing (never `provide` in closure)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_clr_put_vm(mut st: win32_mscoree_clr.MscoreeClrState, move vm: win32_mscoree_clr.ClrVm) {
+    let delta = vm.take_context_delta()
+    st.perf_pending_contexts += delta
+    st.vm = .Some(move vm)
+}
+
+priv fn wdn_clr_ensure_slot(mut value: Vec<win32_mscoree_clr.MscoreeClrState>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if value.is_empty() { value.push(win32_mscoree_clr.MscoreeClrState.new()) }
+    if value[0].destroyed { return false }
+    win32_mscoree_clr.ensure_vm_initialized(mut value[0])
+    value[0].vm.is_some()
+}
+
+priv fn wdn_clr_load_file_inner(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mscoree_clr.MscoreeClrState,
+    win_path: str,
+) -> Result<u64, win32_mscoree_clr.VmError> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(vm) = std.mem.replace(mut st.vm, .None) else {
+        return .Err(.Unsupported("vm unavailable"))
+    }
+    let ch = sh.share()
+    let res = provide { WaveMscoreeClrHost(move ch) } {
+        vm.load_assembly_file(win_path)
+    }
+    wdn_clr_put_vm(mut st, move vm)
+    res
+}
+
+priv fn wdn_clr_exec_inner(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_mscoree_clr.MscoreeClrState,
+    mid: u64,
+    move args: Vec<win32_mscoree_clr.CilVal>,
+) -> Result<Option<win32_mscoree_clr.CilVal>, win32_mscoree_clr.VmError> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ch = sh.share()
+    provide { WaveMscoreeClrHost(move ch) } {
+        win32_mscoree_clr.vm_execute_method(mut st, mid, move args)
+    }
+}
+
+priv fn wdn_clr_push_search_dir(mut vm: win32_mscoree_clr.ClrVm, dir: str) {
+    if dir.is_empty() { return }
+    for i in 0u64..vm.search_dirs.len() {
+        if wdn_ascii_eq_ci(vm.search_dirs[i], dir) { return }
+    }
+    vm.search_dirs.push(dir.clone())
+}
+
+priv fn wdn_path_parent(p: str) -> str {
+    let .Some(sep) = wdn_rfind_sep(p) else { return "" }
+    p[0u64..sep].clone()
+}
+
+priv fn wdn_path_file_name(p: str) -> str {
+    match wdn_rfind_sep(p) {
+        .Some(sep) => p[(sep + 1u64)..p.len()].clone()
+        .None => p.clone()
+    }
+}
+
+priv fn wdn_path_stem(p: str) -> str {
+    let fname = wdn_path_file_name(p)
+    let i = fname.len()
+    while i > 0u64 {
+        i -= 1u64
+        if fname.byte(i) == 46u8 {
+            return if i == 0u64 { move fname } else { fname[0u64..i].clone() }
+        }
+    }
+    move fname
+}
+
+priv fn wdn_is_regular_file(win_path: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if win_path.is_empty() { return false }
+    if wdn_file_attrs(win_path) is .Some(a) {
+        a != std.u32.MAX && (a & WDN_FILE_ATTR_DIR) == 0u32
+    } else {
+        false
+    }
+}
+
+priv fn wdn_split_search_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n = raw.len()
+    for i in 0u64..n {
+        let c = raw.byte(i)
+        let is_colon_sep = c == 58u8 && !(i == start + 1u64 && i + 1u64 < n && (raw.byte(i + 1u64) == 92u8 || raw.byte(i + 1u64) == 47u8))
+        if c == 59u8 || is_colon_sep {
+            if i > start { out.push(raw[start..i].clone()) }
+            start = i + 1u64
+        }
+    }
+    if start < n { out.push(raw[start..n].clone()) }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary record codec backed by `ClrVm.heap` + `0x1701..0x1703`
+// ---------------------------------------------------------------------------
+
+priv fn wdn_push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn wdn_read_lp_str(buf: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos + 4u64 > buf.len() { return .None }
+    let n = std.bytes.load_u32_le(buf, pos).to_u64()
+    let p = pos + 4u64
+    if n > buf.len() - p { return .None }
+    let .Ok(s) = try std.text.from_utf8_slice(buf[p..(p + n)]) else { return .None }
+    .Some((move s, p + n))
+}
+
+priv fn wdn_next_shared_id(
+    kind: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let prev = match wdn_shared_lookup(kind, 0u64) {
+        .Some((n, _)) => n
+        .None => 0u64
+    }
+    let next = prev + 1u64
+    if wdn_shared_reg(kind, 0u64, next, 0u64) { .Some(next) } else { .None }
+}
+
+priv fn wdn_vm_heap_store(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    data: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let need = if data.is_empty() { 1u64 } else { data.len() }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let ptr: u64 = 0u64
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        ptr = vm.heap.alloc_raw(need)
+                        if ptr != 0u64 && !data.is_empty() {
+                            port_guest_mem.GuestMemSys.write_from(ptr, data, data.len())
+                        }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                if ptr == 0u64 { .None } else { .Some(ptr) }
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn wdn_vm_heap_free_raw(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        let _ = vm.heap.free_raw(ptr)
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_rec_read(
+    kind: u64,
+    handle: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 { return .None }
+    let (ptr, len) = wdn_shared_lookup(kind, handle)?
+    if ptr == 0u64 { return .None }
+    let out = Vec.zeroed_u8(len)
+    if len > 0u64 { port_guest_mem.GuestMemSys.read_into(ptr, mut out.view_of_mut(), len) }
+    .Some(move out)
+}
+
+priv fn wdn_rec_write(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u64,
+    handle: u64,
+    data: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let old_ptr = match wdn_shared_lookup(kind, handle) {
+        .Some((p, _)) => p
+        .None => 0u64
+    }
+    let .Some(ptr) = wdn_vm_heap_store(sh, data) else { return false }
+    if !wdn_shared_reg(kind, handle, ptr, data.len()) {
+        wdn_vm_heap_free_raw(sh, ptr)
+        return false
+    }
+    if old_ptr != 0u64 { wdn_vm_heap_free_raw(sh, old_ptr) }
+    true
+}
+
+priv fn wdn_rec_remove(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    kind: u64,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 { return false }
+    let .Some((ptr, _)) = wdn_shared_remove(kind, handle) else { return false }
+    wdn_vm_heap_free_raw(sh, ptr)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Entry-point and static-method execution (`mscoree` / `coreclr` / `hostfxr`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_clr_exec_entry(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    asm_path: str,
+    args: [str],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let path = if asm_path.is_empty() { wdn_mod_path(0u64) ?? "" } else { asm_path.clone() }
+    if path.is_empty() { return .Err(win32_mscoree_clr.COR_E_FILENOTFOUND) }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: Result<i32, i32> = if !wdn_clr_ensure_slot(mut value) {
+                    .Err(WDN_E_FAIL)
+                } else {
+                    match wdn_clr_load_file_inner(sh, mut value[0], path) {
+                        .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                        .Ok(aid) => {
+                            let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                                return .Err(WDN_E_FAIL)
+                            }
+                            let cmd: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+                            cmd.push(path.clone())
+                            for i in 0u64..args.len() { cmd.push(args[i].clone()) }
+                            vm.command_line_args = move cmd
+                            let mid_opt = vm.entry_point_method(aid)
+                            let cil_args: Vec<win32_mscoree_clr.CilVal> = []
+                            if mid_opt is .Some(mid) {
+                                if vm.methods[mid].sig.params.len() >= 1u64 {
+                                    let arr = vm.alloc_array_for_class(vm.core.string, args.len())
+                                    if arr != 0u64 {
+                                        for i in 0u64..args.len() {
+                                            let so = vm.alloc_string(args[i])
+                                            port_guest_mem.GuestMemSys.wr_u64(
+                                                arr + win32_mscoree_clr.MONO_ARRAY_DATA_OFFSET + i * 8u64,
+                                                so,
+                                            )
+                                        }
+                                    }
+                                    cil_args.push(.Obj(arr))
+                                }
+                            }
+                            wdn_clr_put_vm(mut value[0], move vm)
+                            match mid_opt {
+                                .None => .Err(WDN_COR_E_MISSINGMETHOD)
+                                .Some(mid) => match wdn_clr_exec_inner(sh, mut value[0], mid, move cil_args) {
+                                    .Ok(.Some(v)) => .Ok(v.as_i32())
+                                    .Ok(.None) => {
+                                        let code = match value[0].vm {
+                                            .Some(vm2) => vm2.env_exit_code
+                                            .None => 0i32
+                                        }
+                                        .Ok(code)
+                                    }
+                                    .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                                }
+                            }
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Err(WDN_E_FAIL)
+        }
+    }
+}
+
+priv struct WdnClrMethodCall {
+    asm_path: str
+    type_name: str
+    method_name: str
+    argument: str
+}
+
+priv fn wdn_clr_exec_default_method(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    call: WdnClrMethodCall,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if call.asm_path.is_empty() || call.type_name.is_empty() || call.method_name.is_empty() {
+        return .Err(WDN_E_INVALIDARG)
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: Result<u32, i32> = if !wdn_clr_ensure_slot(mut value) {
+                    .Err(WDN_E_FAIL)
+                } else {
+                    match wdn_clr_load_file_inner(sh, mut value[0], call.asm_path) {
+                        .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                        .Ok(aid) => {
+                            let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                                return .Err(WDN_E_FAIL)
+                            }
+                            let cid_opt = vm.find_class_by_full_name_in_assembly(aid, call.type_name)
+                            let mid_opt: Option<u64> = match cid_opt {
+                                .Some(cid) => match vm.find_method_in_class(cid, call.method_name, 1i32) {
+                                    .Some(m) => .Some(m)
+                                    .None => vm.find_method_in_class(cid, call.method_name, -1i32)
+                                }
+                                .None => .None
+                            }
+                            let cil_args: Vec<win32_mscoree_clr.CilVal> = []
+                            if mid_opt is .Some(mid) {
+                                if vm.methods[mid].sig.params.len() >= 1u64 {
+                                    cil_args.push(.Obj(vm.alloc_string(call.argument)))
+                                }
+                            }
+                            wdn_clr_put_vm(mut value[0], move vm)
+                            if cid_opt.is_none() {
+                                .Err(WDN_COR_E_TYPELOAD)
+                            } else if mid_opt is .Some(mid) {
+                                match wdn_clr_exec_inner(sh, mut value[0], mid, move cil_args) {
+                                    .Ok(.Some(v)) => .Ok(v.as_i32().cast_unsigned())
+                                    .Ok(.None) => .Ok(0u32)
+                                    .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                                }
+                            } else {
+                                .Err(WDN_COR_E_MISSINGMETHOD)
+                            }
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Err(WDN_E_FAIL)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CoreCLR embedded host (`0x8200_1002`)
+// ---------------------------------------------------------------------------
+
+priv struct WdnClrHostRec {
+    domain_id: u32
+    latched_exit: i32
+    exe_dir: str
+    tpa: Vec<str>
+    app_paths: Vec<str>
+}
+
+priv fn wdn_encode_clr_host(r: WdnClrHostRec) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(r.domain_id)
+    b.push_u32_le(r.latched_exit.cast_unsigned())
+    wdn_push_lp_str(mut b, r.exe_dir)
+    b.push_u32_le(r.tpa.len().to_u32())
+    for i in 0u64..r.tpa.len() { wdn_push_lp_str(mut b, r.tpa[i]) }
+    b.push_u32_le(r.app_paths.len().to_u32())
+    for i in 0u64..r.app_paths.len() { wdn_push_lp_str(mut b, r.app_paths[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wdn_decode_clr_host(buf: [u8]) -> Option<WdnClrHostRec> {
+    if buf.len() < 8u64 { return .None }
+    let domain_id = std.bytes.load_u32_le(buf, 0u64)
+    let latched_exit = std.bytes.load_u32_le(buf, 4u64).cast_signed()
+    let (exe_dir, p0) = wdn_read_lp_str(buf, 8u64)?
+    if p0 + 4u64 > buf.len() { return .None }
+    let tn = std.bytes.load_u32_le(buf, p0).to_u64()
+    let pos = p0 + 4u64
+    let tpa: Vec<str> = Vec.with_capacity(tn)
+    for _i in 0u64..tn {
+        let (s, np) = wdn_read_lp_str(buf, pos)?
+        tpa.push(move s)
+        pos = np
+    }
+    if pos + 4u64 > buf.len() { return .None }
+    let an = std.bytes.load_u32_le(buf, pos).to_u64()
+    pos += 4u64
+    let app_paths: Vec<str> = Vec.with_capacity(an)
+    for _i in 0u64..an {
+        let (s, np) = wdn_read_lp_str(buf, pos)?
+        app_paths.push(move s)
+        pos = np
+    }
+    .Some(WdnClrHostRec { domain_id, latched_exit, exe_dir, tpa: move tpa, app_paths: move app_paths })
+}
+
+priv fn wdn_coreclr_initialize(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    exe_path: str,
+    domain_name: str,
+    keys: [str],
+    vals: [str],
+) -> win32_t3_dotnet_aux.HostCoreClrInitResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let exe_dir = wdn_path_parent(exe_path)
+    let tpa: Vec<str> = []
+    let app_paths: Vec<str> = []
+    let n = std.num.min(keys.len(), vals.len())
+    for i in 0u64..n {
+        if keys[i] == "TRUSTED_PLATFORM_ASSEMBLIES" {
+            for item in wdn_split_search_list(vals[i]) { tpa.push(item.clone()) }
+        } else if keys[i] == "APP_PATHS" || keys[i] == "APP_CONTEXT_BASE_DIRECTORY" {
+            for item in wdn_split_search_list(vals[i]) { app_paths.push(item.clone()) }
+        }
+    }
+    let dom_label = if domain_name.is_empty() { "DefaultDomain" } else { domain_name }
+    let dom_id_opt: Option<u32> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let did: Option<u32> = if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        wdn_clr_push_search_dir(mut vm, exe_dir)
+                        for i in 0u64..app_paths.len() { wdn_clr_push_search_dir(mut vm, app_paths[i]) }
+                        let ptr = vm.create_domain(dom_label)
+                        let id = vm.domains.get_cloned(ptr) ?? 1u32
+                        wdn_clr_put_vm(mut value[0], move vm)
+                        .Some(id)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                did
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(domain_id) = dom_id_opt else { return .Unavailable }
+    let .Some(seq) = wdn_next_shared_id(WDN_KIND_CLR_HOST) else { return .Err(WDN_E_OUTOFMEMORY) }
+    let handle = WDN_CLR_HANDLE_BASE + seq * 8u64
+    let rec = WdnClrHostRec { domain_id, latched_exit: 0i32, exe_dir, tpa: move tpa, app_paths: move app_paths }
+    let enc = wdn_encode_clr_host(rec)
+    if !wdn_rec_write(sh, WDN_KIND_CLR_HOST, handle, enc.view_of()) {
+        return .Err(WDN_E_OUTOFMEMORY)
+    }
+    .Ok { host_handle: handle, domain_id }
+}
+
+priv fn wdn_coreclr_execute_assembly(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    host_handle: u64,
+    domain_id: u32,
+    args: [str],
+    asm_path: str,
+) -> win32_t3_dotnet_aux.HostU32HrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_CLR_HOST, host_handle) else { return .Err(WDN_E_INVALIDARG) }
+    let .Some(rec) = wdn_decode_clr_host(raw.view_of()) else { return .Err(WDN_E_INVALIDARG) }
+    if domain_id != 0u32 && rec.domain_id != domain_id { return .Err(WDN_E_INVALIDARG) }
+    let exit_code = match wdn_clr_exec_entry(sh, asm_path, args) {
+        .Ok(c) => c
+        .Err(hr) => return .Err(hr)
+    }
+    rec.latched_exit = exit_code
+    let enc = wdn_encode_clr_host(rec)
+    let _ = wdn_rec_write(sh, WDN_KIND_CLR_HOST, host_handle, enc.view_of())
+    .Ok(exit_code.cast_unsigned())
+}
+
+priv fn wdn_coreclr_find_asm_path(rec: WdnClrHostRec, short_asm: str) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wdn_is_regular_file(short_asm) { return .Some(short_asm.clone()) }
+    for i in 0u64..rec.tpa.len() {
+        if wdn_ascii_eq_ci(wdn_path_stem(rec.tpa[i]), short_asm) && wdn_is_regular_file(rec.tpa[i]) {
+            return .Some(rec.tpa[i].clone())
+        }
+    }
+    for i in 0u64..rec.app_paths.len() {
+        let base = wdn_trim_end_seps(rec.app_paths[i])
+        let dll = "$base\\$short_asm.dll"
+        if wdn_is_regular_file(dll) { return .Some(move dll) }
+        let exe = "$base\\$short_asm.exe"
+        if wdn_is_regular_file(exe) { return .Some(move exe) }
+    }
+    if !rec.exe_dir.is_empty() {
+        let base = wdn_trim_end_seps(rec.exe_dir)
+        let dll = "$base\\$short_asm.dll"
+        if wdn_is_regular_file(dll) { return .Some(move dll) }
+        let exe = "$base\\$short_asm.exe"
+        if wdn_is_regular_file(exe) { return .Some(move exe) }
+    }
+    .None
+}
+
+priv fn wdn_coreclr_create_delegate(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    host_handle: u64,
+    domain_id: u32,
+    asm_name: str,
+    type_name: str,
+    method_name: str,
+) -> win32_t3_dotnet_aux.HostU64HrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if asm_name.is_empty() || type_name.is_empty() || method_name.is_empty() {
+        return .Err(WDN_E_INVALIDARG)
+    }
+    let .Some(raw) = wdn_rec_read(WDN_KIND_CLR_HOST, host_handle) else { return .Err(WDN_E_INVALIDARG) }
+    let .Some(rec) = wdn_decode_clr_host(raw.view_of()) else { return .Err(WDN_E_INVALIDARG) }
+    if domain_id != 0u32 && rec.domain_id != domain_id { return .Err(WDN_E_INVALIDARG) }
+    let short_asm = match (try asm_name.find(",")).ok() {
+        .Some(c) => asm_name[0u64..c].trim()
+        .None => asm_name.trim()
+    }
+    let disk_cand = wdn_coreclr_find_asm_path(rec, short_asm)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostU64HrResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    let loaded_id: Option<u64> = match value[0].vm {
+                        .Some(vm) => vm.find_assembly_by_name(short_asm)
+                        .None => .None
+                    }
+                    let aid_res: Result<u64, i32> = match loaded_id {
+                        .Some(aid) => .Ok(aid)
+                        .None => match disk_cand {
+                            .None => .Err(win32_mscoree_clr.COR_E_FILENOTFOUND)
+                            .Some(cand) => match wdn_clr_load_file_inner(sh, mut value[0], cand) {
+                                .Ok(aid) => .Ok(aid)
+                                .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                            }
+                        }
+                    }
+                    match aid_res {
+                        .Err(hr) => .Err(hr)
+                        .Ok(aid) => {
+                            let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                                return .Err(WDN_E_FAIL)
+                            }
+                            let out: win32_t3_dotnet_aux.HostU64HrResult = match vm.find_class_by_full_name_in_assembly(aid, type_name) {
+                                .None => .Err(WDN_COR_E_TYPELOAD)
+                                .Some(cid) => match vm.find_method_in_class(cid, method_name, -1i32) {
+                                    .None => .Err(WDN_COR_E_MISSINGMETHOD)
+                                    .Some(mid) => {
+                                        let binding = win32_mscoree_clr.DelegateBinding {
+                                            asm_id: aid
+                                            method_id: mid
+                                            target_obj: 0u64
+                                        }
+                                        match vm.alloc_delegate_trampoline(binding) {
+                                            .Ok(va) => .Ok(va)
+                                            .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                                        }
+                                    }
+                                }
+                            }
+                            wdn_clr_put_vm(mut value[0], move vm)
+                            out
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_coreclr_shutdown_common(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    host_handle: u64,
+    domain_id: u32,
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_CLR_HOST, host_handle) else { return .Err(WDN_E_INVALIDARG) }
+    let .Some(rec) = wdn_decode_clr_host(raw.view_of()) else { return .Err(WDN_E_INVALIDARG) }
+    if domain_id != 0u32 && rec.domain_id != domain_id { return .Err(WDN_E_INVALIDARG) }
+    let _ = wdn_rec_remove(sh, WDN_KIND_CLR_HOST, host_handle)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    let _ = win32_mscoree_clr.vm_unload_domain(mut value[0], rec.domain_id)
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+    .Ok(rec.latched_exit)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Minimal `runtimeconfig.json` reader & hostfxr embedded host (`0x8200_1001`)
+// ---------------------------------------------------------------------------
+
+priv fn wdn_j_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn wdn_j_hex(c: u8) -> Option<u32> {
+    if c >= 48u8 && c <= 57u8 { .Some((c - 48u8).to_u32()) }
+    else if c >= 65u8 && c <= 70u8 { .Some((c - 55u8).to_u32()) }
+    else if c >= 97u8 && c <= 102u8 { .Some((c - 87u8).to_u32()) }
+    else { .None }
+}
+
+priv fn wdn_j_str(b: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos >= b.len() || b[pos] != 34u8 { return .None }
+    let out: Vec<u8> = []
+    let i = pos + 1u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            let .Ok(s) = try std.text.from_utf8(out) else { return .None }
+            return .Some((move s, i + 1u64))
+        }
+        if c < 32u8 { return .None }
+        if c != 92u8 {
+            out.push(c)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= b.len() { return .None }
+        let esc = b[i]
+        i += 1u64
+        match esc {
+            34u8 => out.push(34u8)
+            92u8 => out.push(92u8)
+            47u8 => out.push(47u8)
+            98u8 => out.push(8u8)
+            102u8 => out.push(12u8)
+            110u8 => out.push(10u8)
+            114u8 => out.push(13u8)
+            116u8 => out.push(9u8)
+            117u8 => {
+                if i + 4u64 > b.len() { return .None }
+                let h0 = wdn_j_hex(b[i])?
+                let h1 = wdn_j_hex(b[i + 1u64])?
+                let h2 = wdn_j_hex(b[i + 2u64])?
+                let h3 = wdn_j_hex(b[i + 3u64])?
+                let cp = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                i += 4u64
+                if cp < 0x80u32 {
+                    out.push(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+                    out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else if cp < 0xD800u32 || cp > 0xDFFFu32 {
+                    out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+                    out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else {
+                    out.push(63u8)
+                }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn wdn_j_scalar(b: [u8], pos_in: u64) -> Option<(Option<str>, u64)> {
+    let p = wdn_j_ws(b, pos_in)
+    if p >= b.len() { return .None }
+    let c = b[p]
+    if c == 34u8 {
+        let (s, np) = wdn_j_str(b, p)?
+        return .Some((.Some(move s), np))
+    }
+    if p + 4u64 <= b.len() && b[p] == 116u8 && b[p + 1u64] == 114u8 && b[p + 2u64] == 117u8 && b[p + 3u64] == 101u8 {
+        return .Some((.Some("true"), p + 4u64))
+    }
+    if p + 5u64 <= b.len() && b[p] == 102u8 && b[p + 1u64] == 97u8 && b[p + 2u64] == 108u8 && b[p + 3u64] == 115u8 && b[p + 4u64] == 101u8 {
+        return .Some((.Some("false"), p + 5u64))
+    }
+    if p + 4u64 <= b.len() && b[p] == 110u8 && b[p + 1u64] == 117u8 && b[p + 2u64] == 108u8 && b[p + 3u64] == 108u8 {
+        return .Some((.None, p + 4u64))
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        let e = p + 1u64
+        while e < b.len() {
+            let x = b[e]
+            if (x >= 48u8 && x <= 57u8) || x == 46u8 || x == 101u8 || x == 69u8 || x == 43u8 || x == 45u8 {
+                e += 1u64
+            } else {
+                break
+            }
+        }
+        let .Ok(num) = try std.text.from_utf8_slice(b[p..e]) else { return .None }
+        return .Some((.Some(move num), e))
+    }
+    .None
+}
+
+priv fn wdn_j_skip(b: [u8], pos_in: u64, depth: u32) -> Option<u64> {
+    if depth > 64u32 { return .None }
+    let p = wdn_j_ws(b, pos_in)
+    if p >= b.len() { return .None }
+    let c = b[p]
+    if c == 123u8 { // '{'
+        let cur = wdn_j_ws(b, p + 1u64)
+        if cur < b.len() && b[cur] == 125u8 { return .Some(cur + 1u64) }
+        loop {
+            let (_, ak) = wdn_j_str(b, cur)?
+            let col = wdn_j_ws(b, ak)
+            if col >= b.len() || b[col] != 58u8 { return .None }
+            let av = wdn_j_skip(b, col + 1u64, depth + 1u32)?
+            let sep = wdn_j_ws(b, av)
+            if sep >= b.len() { return .None }
+            if b[sep] == 125u8 { return .Some(sep + 1u64) }
+            if b[sep] != 44u8 { return .None }
+            cur = wdn_j_ws(b, sep + 1u64)
+        }
+    }
+    if c == 91u8 { // '['
+        let cur = wdn_j_ws(b, p + 1u64)
+        if cur < b.len() && b[cur] == 93u8 { return .Some(cur + 1u64) }
+        loop {
+            let av = wdn_j_skip(b, cur, depth + 1u32)?
+            let sep = wdn_j_ws(b, av)
+            if sep >= b.len() { return .None }
+            if b[sep] == 93u8 { return .Some(sep + 1u64) }
+            if b[sep] != 44u8 { return .None }
+            cur = sep + 1u64
+        }
+    }
+    let (_, np) = wdn_j_scalar(b, p)?
+    .Some(np)
+}
+
+priv fn wdn_j_parse_runtimeconfig(
+    raw: [u8],
+) -> Option<(Map<str, str>, Vec<str>)> {
+    let start: u64 = if raw.len() >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let b = raw[start..raw.len()]
+    let p = wdn_j_ws(b, 0u64)
+    if p >= b.len() || b[p] != 123u8 { return .None }
+    let props: Map<str, str> = Map.new()
+    let probing: Vec<str> = []
+    let cur = wdn_j_ws(b, p + 1u64)
+    if cur < b.len() && b[cur] == 125u8 { return .Some((move props, move probing)) }
+    loop {
+        let (rk, ak) = wdn_j_str(b, cur)?
+        let col = wdn_j_ws(b, ak)
+        if col >= b.len() || b[col] != 58u8 { return .None }
+        let vp = wdn_j_ws(b, col + 1u64)
+        let after: u64 = if rk == "runtimeOptions" && vp < b.len() && b[vp] == 123u8 {
+            let oc = wdn_j_ws(b, vp + 1u64)
+            if oc < b.len() && b[oc] == 125u8 {
+                oc + 1u64
+            } else {
+                loop {
+                    let (ok, aok) = wdn_j_str(b, oc)?
+                    let ocol = wdn_j_ws(b, aok)
+                    if ocol >= b.len() || b[ocol] != 58u8 { return .None }
+                    let ov = wdn_j_ws(b, ocol + 1u64)
+                    let oafter: u64 = if ok == "tfm" && ov < b.len() && b[ov] == 34u8 {
+                        let (sv, np) = wdn_j_str(b, ov)?
+                        props.insert("TARGET_FRAMEWORK_MONIKER", move sv)
+                        np
+                    } else if ok == "framework" && ov < b.len() && b[ov] == 123u8 {
+                        let fc = wdn_j_ws(b, ov + 1u64)
+                        if fc < b.len() && b[fc] == 125u8 {
+                            fc + 1u64
+                        } else {
+                            loop {
+                                let (fk, afk) = wdn_j_str(b, fc)?
+                                let fcol = wdn_j_ws(b, afk)
+                                if fcol >= b.len() || b[fcol] != 58u8 { return .None }
+                                let fv = wdn_j_ws(b, fcol + 1u64)
+                                let fa = if (fk == "name" || fk == "version") && fv < b.len() && b[fv] == 34u8 {
+                                    let (sv, np) = wdn_j_str(b, fv)?
+                                    props.insert(if fk == "name" { "FX_PRODUCT_NAME" } else { "FX_PRODUCT_VERSION" }, move sv)
+                                    np
+                                } else {
+                                    wdn_j_skip(b, fv, 3u32)?
+                                }
+                                let fsep = wdn_j_ws(b, fa)
+                                if fsep >= b.len() { return .None }
+                                if b[fsep] == 125u8 { break fsep + 1u64 }
+                                if b[fsep] != 44u8 { return .None }
+                                fc = wdn_j_ws(b, fsep + 1u64)
+                            }
+                        }
+                    } else if ok == "configProperties" && ov < b.len() && b[ov] == 123u8 {
+                        let cc = wdn_j_ws(b, ov + 1u64)
+                        if cc < b.len() && b[cc] == 125u8 {
+                            cc + 1u64
+                        } else {
+                            loop {
+                                let (ck, ack) = wdn_j_str(b, cc)?
+                                let ccol = wdn_j_ws(b, ack)
+                                if ccol >= b.len() || b[ccol] != 58u8 { return .None }
+                                let cv = wdn_j_ws(b, ccol + 1u64)
+                                let ca = match wdn_j_scalar(b, cv) {
+                                    .Some((.Some(sv), np)) => { props.insert(move ck, move sv); np }
+                                    .Some((.None, np)) => np
+                                    .None => wdn_j_skip(b, cv, 3u32)?
+                                }
+                                let csep = wdn_j_ws(b, ca)
+                                if csep >= b.len() { return .None }
+                                if b[csep] == 125u8 { break csep + 1u64 }
+                                if b[csep] != 44u8 { return .None }
+                                cc = wdn_j_ws(b, csep + 1u64)
+                            }
+                        }
+                    } else if ok == "additionalProbingPaths" && ov < b.len() && b[ov] == 91u8 {
+                        let ac = wdn_j_ws(b, ov + 1u64)
+                        if ac < b.len() && b[ac] == 93u8 {
+                            ac + 1u64
+                        } else {
+                            loop {
+                                let av = wdn_j_ws(b, ac)
+                                let aa = if av < b.len() && b[av] == 34u8 {
+                                    let (sv, np) = wdn_j_str(b, av)?
+                                    probing.push(move sv)
+                                    np
+                                } else {
+                                    wdn_j_skip(b, av, 3u32)?
+                                }
+                                let asep = wdn_j_ws(b, aa)
+                                if asep >= b.len() { return .None }
+                                if b[asep] == 93u8 { break asep + 1u64 }
+                                if b[asep] != 44u8 { return .None }
+                                ac = asep + 1u64
+                            }
+                        }
+                    } else {
+                        wdn_j_skip(b, ov, 2u32)?
+                    }
+                    let osep = wdn_j_ws(b, oafter)
+                    if osep >= b.len() { return .None }
+                    if b[osep] == 125u8 { break osep + 1u64 }
+                    if b[osep] != 44u8 { return .None }
+                    oc = wdn_j_ws(b, osep + 1u64)
+                }
+            }
+        } else {
+            wdn_j_skip(b, vp, 1u32)?
+        }
+        let sep = wdn_j_ws(b, after)
+        if sep >= b.len() { return .None }
+        if b[sep] == 125u8 { return .Some((move props, move probing)) }
+        if b[sep] != 44u8 { return .None }
+        cur = wdn_j_ws(b, sep + 1u64)
+    }
+}
+
+priv struct WdnFxrCtx {
+    app_asm: str
+    app_args: Vec<str>
+    props: Map<str, str>
+}
+
+priv fn wdn_encode_fxr(c: WdnFxrCtx) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wdn_push_lp_str(mut b, c.app_asm)
+    b.push_u32_le(c.app_args.len().to_u32())
+    for i in 0u64..c.app_args.len() { wdn_push_lp_str(mut b, c.app_args[i]) }
+    let ks = c.props.keys_view()
+    b.push_u32_le(ks.len().to_u32())
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        wdn_push_lp_str(mut b, k)
+        wdn_push_lp_str(mut b, c.props.lookup(k) ?? "")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wdn_decode_fxr(buf: [u8]) -> Option<WdnFxrCtx> {
+    let (app_asm, p0) = wdn_read_lp_str(buf, 0u64)?
+    if p0 + 4u64 > buf.len() { return .None }
+    let an = std.bytes.load_u32_le(buf, p0).to_u64()
+    let pos = p0 + 4u64
+    let app_args: Vec<str> = Vec.with_capacity(an)
+    for _i in 0u64..an {
+        let (s, np) = wdn_read_lp_str(buf, pos)?
+        app_args.push(move s)
+        pos = np
+    }
+    if pos + 4u64 > buf.len() { return .None }
+    let pn = std.bytes.load_u32_le(buf, pos).to_u64()
+    pos += 4u64
+    let props: Map<str, str> = Map.new()
+    for _i in 0u64..pn {
+        let (k, p1) = wdn_read_lp_str(buf, pos)?
+        let (v, p2) = wdn_read_lp_str(buf, p1)?
+        props.insert(move k, move v)
+        pos = p2
+    }
+    .Some(WdnFxrCtx { app_asm, app_args: move app_args, props: move props })
+}
+
+priv fn wdn_fxr_register_dirs(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    base_dir: str,
+    probing: [str],
+) needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if wdn_clr_ensure_slot(mut value) {
+                    if std.mem.replace(mut value[0].vm, .None) is .Some(vm) {
+                        wdn_clr_push_search_dir(mut vm, base_dir)
+                        for i in 0u64..probing.len() { wdn_clr_push_search_dir(mut vm, probing[i]) }
+                        wdn_clr_put_vm(mut value[0], move vm)
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => ()
+        }
+    }
+}
+
+priv fn wdn_fxr_init_for_config(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cfg_path: str,
+) -> win32_t3_dotnet_aux.HostU64HrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Ok(raw) = wdn_file_read_all(cfg_path, 4u64 * 1024u64 * 1024u64, false) else {
+        return .Err(WDN_FXR_INVALID_CONFIG)
+    }
+    let .Some((props, probing)) = wdn_j_parse_runtimeconfig(raw.view_of()) else {
+        return .Err(WDN_FXR_INVALID_CONFIG)
+    }
+    let base_dir = wdn_path_parent(cfg_path)
+    let eff_base = if base_dir.is_empty() { "." } else { base_dir }
+    if !props.contains("APP_CONTEXT_BASE_DIRECTORY") {
+        props.insert("APP_CONTEXT_BASE_DIRECTORY", eff_base.clone())
+    }
+    let app_asm = ""
+    let fname = wdn_path_file_name(cfg_path)
+    let suffix = ".runtimeconfig.json"
+    if fname.ends_with(suffix) && fname.len() > suffix.len() {
+        let stem = fname[0u64..(fname.len() - suffix.len())].clone()
+        let dll = wdn_join_win(eff_base, "$stem.dll")
+        if wdn_is_regular_file(dll) {
+            app_asm = move dll
+        } else {
+            let exe = wdn_join_win(eff_base, "$stem.exe")
+            if wdn_is_regular_file(exe) { app_asm = move exe }
+        }
+    }
+    wdn_fxr_register_dirs(sh, eff_base, probing.view_of())
+    let .Some(seq) = wdn_next_shared_id(WDN_KIND_FXR_CTX) else { return .Err(WDN_E_OUTOFMEMORY) }
+    let handle = WDN_FXR_HANDLE_BASE + seq * 8u64
+    let ctx = WdnFxrCtx { app_asm, app_args: [], props: move props }
+    let enc = wdn_encode_fxr(ctx)
+    if !wdn_rec_write(sh, WDN_KIND_FXR_CTX, handle, enc.view_of()) { return .Err(WDN_E_OUTOFMEMORY) }
+    .Ok(handle)
+}
+
+priv fn wdn_fxr_init_for_cmdline(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    args: [str],
+) -> win32_t3_dotnet_aux.HostU64HrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let first_opt: Option<str> = for i in 0u64..args.len() {
+        if !args[i].is_empty() && !args[i].starts_with("-") { break .Some(args[i].clone()) }
+    } else {
+        .None
+    }
+    let .Some(first) = first_opt else { return .Err(WDN_FXR_INVALID_ARG) }
+    let .Ok(bytes) = wdn_file_read_all(first, WDN_MAX_CLR_FILE_BYTES, false) else {
+        return .Err(WDN_FXR_APP_NOT_RUNNABLE)
+    }
+    if win32_mscoree_clr.AssemblyImage.parse(bytes.view_of()).is_err() {
+        return .Err(WDN_FXR_APP_NOT_RUNNABLE)
+    }
+    let base_dir = wdn_path_parent(first)
+    let eff_base = if base_dir.is_empty() { "." } else { base_dir }
+    let stem = wdn_path_stem(first)
+    let cfg_path = wdn_join_win(eff_base, "$stem.runtimeconfig.json")
+    let props: Map<str, str> = Map.new()
+    let probing: Vec<str> = []
+    if wdn_file_read_all(cfg_path, 4u64 * 1024u64 * 1024u64, false) is .Ok(craw) {
+        if wdn_j_parse_runtimeconfig(craw.view_of()) is .Some((p, pr)) {
+            props = move p
+            probing = move pr
+        }
+    }
+    if !props.contains("APP_CONTEXT_BASE_DIRECTORY") {
+        props.insert("APP_CONTEXT_BASE_DIRECTORY", eff_base.clone())
+    }
+    wdn_fxr_register_dirs(sh, eff_base, probing.view_of())
+    let app_args: Vec<str> = []
+    for i in 1u64..args.len() { app_args.push(args[i].clone()) }
+    let .Some(seq) = wdn_next_shared_id(WDN_KIND_FXR_CTX) else { return .Err(WDN_E_OUTOFMEMORY) }
+    let handle = WDN_FXR_HANDLE_BASE + seq * 8u64
+    let ctx = WdnFxrCtx { app_asm: first, app_args: move app_args, props: move props }
+    let enc = wdn_encode_fxr(ctx)
+    if !wdn_rec_write(sh, WDN_KIND_FXR_CTX, handle, enc.view_of()) { return .Err(WDN_E_OUTOFMEMORY) }
+    .Ok(handle)
+}
+
+priv fn wdn_fxr_get_delegate(
+    ctx: u64,
+    delegate_type: i32,
+) -> win32_t3_dotnet_aux.HostFxrDelegateResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ctx == 0u64 || wdn_shared_lookup(WDN_KIND_FXR_CTX, ctx).is_none() {
+        return .Err(WDN_FXR_INVALID_ARG)
+    }
+    if delegate_type >= 5i32 && delegate_type <= 8i32 { .UseAdapter } else { .Err(WDN_FXR_INVALID_ARG) }
+}
+
+priv fn wdn_fxr_get_fp(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    asm_opt: Option<str>,
+    type_name: str,
+    method_name: str,
+) -> win32_t3_dotnet_aux.HostU64HrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if type_name.is_empty() || method_name.is_empty() { return .Err(WDN_FXR_INVALID_ARG) }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostU64HrResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    let aid_res: Result<Option<u64>, i32> = match asm_opt {
+                        .None => .Ok(.None)
+                        .Some(p) => match wdn_clr_load_file_inner(sh, mut value[0], p) {
+                            .Ok(aid) => .Ok(.Some(aid))
+                            .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                        }
+                    }
+                    match aid_res {
+                        .Err(hr) => .Err(hr)
+                        .Ok(aid_opt) => {
+                            let .Some(vm) = std.mem.replace(mut value[0].vm, .None) else {
+                                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                                return .Err(WDN_E_FAIL)
+                            }
+                            let cid_opt: Option<u64> = match aid_opt {
+                                .Some(aid) => match vm.find_class_by_full_name_in_assembly(aid, type_name) {
+                                    .Some(c) => .Some(c)
+                                    .None => vm.find_class_by_full_name_any(type_name)
+                                }
+                                .None => vm.find_class_by_full_name_any(type_name)
+                            }
+                            let out: win32_t3_dotnet_aux.HostU64HrResult = match cid_opt {
+                                .None => .Err(WDN_COR_E_TYPELOAD)
+                                .Some(cid) => match vm.find_method_in_class(cid, method_name, -1i32) {
+                                    .None => .Err(WDN_COR_E_MISSINGMETHOD)
+                                    .Some(mid) => {
+                                        let binding = win32_mscoree_clr.DelegateBinding {
+                                            asm_id: vm.methods[mid].asm_id
+                                            method_id: mid
+                                            target_obj: 0u64
+                                        }
+                                        match vm.alloc_delegate_trampoline(binding) {
+                                            .Ok(va) => .Ok(va)
+                                            .Err(e) => .Err(win32_mscoree_clr.vm_err_to_hresult(e))
+                                        }
+                                    }
+                                }
+                            }
+                            wdn_clr_put_vm(mut value[0], move vm)
+                            out
+                        }
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_fxr_load_asm(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    asm_path: str,
+) -> win32_t3_dotnet_aux.HostHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostHrResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match wdn_clr_load_file_inner(sh, mut value[0], asm_path) {
+                        .Ok(_) => .Hr(WDN_FXR_OK)
+                        .Err(e) => .Hr(win32_mscoree_clr.vm_err_to_hresult(e))
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_fxr_load_asm_bytes(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    asm_bytes: [u8],
+) -> win32_t3_dotnet_aux.HostHrResult needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                let res: win32_t3_dotnet_aux.HostHrResult = if !wdn_clr_ensure_slot(mut value) {
+                    .Unavailable
+                } else {
+                    match win32_mscoree_clr.vm_load_assembly_bytes(mut value[0], asm_bytes, .None) {
+                        .Ok(_) => .Hr(WDN_FXR_OK)
+                        .Err(e) => .Hr(win32_mscoree_clr.vm_err_to_hresult(e))
+                    }
+                }
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Unavailable
+        }
+    }
+}
+
+priv fn wdn_fxr_run_app(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx_h: u64,
+) -> win32_t3_dotnet_aux.HostHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_FXR_CTX, ctx_h) else { return .Hr(WDN_FXR_INVALID_ARG) }
+    let .Some(ctx) = wdn_decode_fxr(raw.view_of()) else { return .Hr(WDN_FXR_INVALID_ARG) }
+    if ctx.app_asm.is_empty() { return .Hr(WDN_FXR_APP_NOT_RUNNABLE) }
+    match wdn_clr_exec_entry(sh, ctx.app_asm, ctx.app_args.view_of()) {
+        .Ok(code) => .Hr(code)
+        .Err(hr) => .Hr(hr)
+    }
+}
+
+priv fn wdn_fxr_get_prop(
+    ctx_h: u64,
+    name: str,
+) -> win32_t3_dotnet_aux.HostStrHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_FXR_CTX, ctx_h) else { return .Err(WDN_FXR_INVALID_ARG) }
+    let .Some(ctx) = wdn_decode_fxr(raw.view_of()) else { return .Err(WDN_FXR_INVALID_ARG) }
+    match ctx.props.lookup(name) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(WDN_FXR_PROP_NOT_FOUND)
+    }
+}
+
+priv fn wdn_fxr_set_prop(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx_h: u64,
+    name: str,
+    value: Option<str>,
+) -> win32_t3_dotnet_aux.HostHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_FXR_CTX, ctx_h) else { return .Hr(WDN_FXR_INVALID_ARG) }
+    let .Some(ctx) = wdn_decode_fxr(raw.view_of()) else { return .Hr(WDN_FXR_INVALID_ARG) }
+    match value {
+        .Some(v) => ctx.props.insert(name.clone(), v.clone())
+        .None => { let _ = ctx.props.remove(name) }
+    }
+    let enc = wdn_encode_fxr(ctx)
+    if wdn_rec_write(sh, WDN_KIND_FXR_CTX, ctx_h, enc.view_of()) {
+        .Hr(WDN_FXR_OK)
+    } else {
+        .Hr(WDN_E_OUTOFMEMORY)
+    }
+}
+
+priv fn wdn_fxr_get_props(
+    ctx_h: u64,
+) -> win32_t3_dotnet_aux.HostPropsResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wdn_rec_read(WDN_KIND_FXR_CTX, ctx_h) else { return .Err(WDN_FXR_INVALID_ARG) }
+    let .Some(ctx) = wdn_decode_fxr(raw.view_of()) else { return .Err(WDN_FXR_INVALID_ARG) }
+    let keys: Vec<str> = []
+    for k in ctx.props.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<win32_t3_dotnet_aux.HostPropPair> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        out.push(win32_t3_dotnet_aux.HostPropPair {
+            key: keys[i].clone()
+            value: ctx.props.lookup(keys[i]) ?? ""
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn wdn_fxr_close(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx_h: u64,
+) -> win32_t3_dotnet_aux.HostHrResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wdn_rec_remove(sh, WDN_KIND_FXR_CTX, ctx_h) { .Hr(WDN_FXR_OK) } else { .Hr(WDN_FXR_INVALID_ARG) }
+}
