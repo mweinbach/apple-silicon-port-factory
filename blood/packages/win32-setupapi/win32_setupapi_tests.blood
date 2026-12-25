@@ -1155,3 +1155,42 @@ test "sync_hid_devices registers HID interfaces, container IDs, and replaces sta
         assert setup_di_destroy_device_info_list(mut state, h2) == WIN32_TRUE
     }
 }
+
+test "SetupApiState.with_default_devices seeds root and primary display adapter idempotently" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(1) else { assert false; return }
+        let state = SetupApiState.with_default_devices()
+        let (r1, d1) = state.seed_default_devices()
+        let (r2, d2) = state.seed_default_devices()
+        assert r1 != 0u32 && d1 != 0u32 && r1 == r2 && d1 == d2
+        assert state.devices.device_count() == 2
+
+        let out_va = base + 1
+        let guid_va = base + 33
+        let did_va = base + 65
+        let id_va = base + 129
+        assert cm_locate_devnode_w(state, out_va, 0, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+        assert guest_read_u32(out_va) == .Some(r1)
+
+        write_guest_guid(guid_va, GUID_DEVCLASS_DISPLAY)
+        let h = setup_di_get_class_devs_w(mut state, guid_va, 0, 0, DIGCF_PRESENT)
+        assert h != INVALID_HANDLE_VALUE
+        assert guest_write_u32(did_va, SP_DEVINFO_DATA_SIZE)
+        assert setup_di_enum_device_info(state, h, 0u32, did_va) == WIN32_TRUE
+        assert guest_read_u32(did_va + 20) == .Some(d1)
+        assert setup_di_get_device_instance_id_w(state, h, did_va, id_va, 200u32, 0) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(id_va, 200)) == .Ok(DEFAULT_DISPLAY_INSTANCE_ID)
+        assert setup_di_destroy_device_info_list(mut state, h) == WIN32_TRUE
+
+        // Re-exported CM_* entries share identical dispatch VAs on setupapi.dll and cfgmgr32.dll.
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        for name in CFGMGR32_EXPORT_NAMES {
+            assert (try reg.resolve_name(SETUPAPI_DLL, name)) == (try reg.resolve_name(CFGMGR32_DLL, name))
+        }
+
+        state.destroy()
+        assert state.seed_default_devices() == (0u32, 0u32)
+        free_scratch(base, len)
+    }
+}

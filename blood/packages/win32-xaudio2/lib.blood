@@ -224,6 +224,15 @@ pub struct Voice {
     pub queue: Vec<QueuedBuffer>
 }
 
+/// DLL flavor that created an `IXAudio2` engine (selects strict `QueryInterface`
+/// IID identity and `Flags` validation for system 2.8/2.9 vs redistributable).
+@derive(Copy, Eq, Show)
+pub enum EngineVersion {
+    Redist
+    V28
+    V29
+}
+
 /// Internal `IXAudio2` engine record owned by `XAudio2State`.
 pub struct Engine {
     pub alive: bool
@@ -232,6 +241,7 @@ pub struct Engine {
     pub refcount: u32
     pub flags: u32
     pub processor: u32
+    pub version: EngineVersion = .Redist
     pub started: bool
     pub master_voice: Option<u64>
     pub engine_callbacks: Vec<u64>
@@ -488,22 +498,40 @@ priv fn resolve_voice_idx_kind(st: XAudio2State, voice_va: u64, want: VoiceKind)
 // Top-level DLL exports (`xaudio2_9redist.dll`)
 // ---------------------------------------------------------------------------
 
-/// `XAudio2Create(ppXAudio2, Flags, XAudio2Processor)` -> `HRESULT`.
+/// `XAudio2Create(ppXAudio2, Flags, XAudio2Processor)` -> `HRESULT` (redistributable).
 pub fn xaudio2_create(
     mut st: XAudio2State,
     pp_xaudio2: u64,
     flags: u32,
     processor: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xaudio2_create_versioned(mut st, pp_xaudio2, flags, processor, .Redist)
+}
+
+/// Create an `IXAudio2` engine bound to a specific `EngineVersion` (`Redist`, `V28`, or `V29`).
+/// System `xaudio2_8.dll` and `xaudio2_9.dll` reserve `flags` (must be `0`).
+pub fn xaudio2_create_versioned(
+    mut st: XAudio2State,
+    pp_xaudio2: u64,
+    flags: u32,
+    processor: u32,
+    version: EngineVersion,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     if pp_xaudio2 == 0u64 || !checked_va_span(pp_xaudio2, 8u64) {
         return E_POINTER
     }
-    let valid_flags = XAUDIO2_DEBUG_ENGINE
-        | XAUDIO2_STOP_ENGINE_WHEN_IDLE
-        | XAUDIO2_1024_QUANTUM
-        | XAUDIO2_NO_VIRTUAL_AUDIO_CLIENT
-    if (flags & (std.u32.MAX ^ valid_flags)) != 0u32 {
-        return XAUDIO2_E_INVALID_CALL
+    if version != .Redist {
+        if flags != 0u32 {
+            return XAUDIO2_E_INVALID_CALL
+        }
+    } else {
+        let valid_flags = XAUDIO2_DEBUG_ENGINE
+            | XAUDIO2_STOP_ENGINE_WHEN_IDLE
+            | XAUDIO2_1024_QUANTUM
+            | XAUDIO2_NO_VIRTUAL_AUDIO_CLIENT
+        if (flags & (std.u32.MAX ^ valid_flags)) != 0u32 {
+            return XAUDIO2_E_INVALID_CALL
+        }
     }
     let idx = st.engines.len()
     if idx > std.u32.MAX.to_u64() {
@@ -520,6 +548,7 @@ pub fn xaudio2_create(
         refcount: 1u32
         flags
         processor
+        version
         started: true
         master_voice: .None
         engine_callbacks: Vec.new()
@@ -603,7 +632,12 @@ pub fn xa2_query_interface(
     let _ = guest_write_u64(ppv_out, 0u64)
     let .Some(idx) = resolve_engine_idx(st, engine_va) else { return XAUDIO2_E_INVALID_CALL }
     let .Some(guid) = guest_read_guid(riid_va) else { return E_POINTER }
-    if guid == iid_iunknown() || guid == iid_ixaudio2_29() || guid == iid_ixaudio2_28() {
+    let matches_version = match st.engines[idx].version {
+        .V28 => guid == iid_ixaudio2_28()
+        .V29 => guid == iid_ixaudio2_29()
+        .Redist => guid == iid_ixaudio2_29() || guid == iid_ixaudio2_28()
+    }
+    if guid == iid_iunknown() || matches_version {
         let .Ok(next) = (try port_bytes.checked_add_u32(st.engines[idx].refcount, 1u32)) else {
             return E_FAIL
         }

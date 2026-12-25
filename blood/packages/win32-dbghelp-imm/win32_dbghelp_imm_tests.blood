@@ -1034,3 +1034,73 @@ test "unmapped low guest pointers fail safely in guest helpers and SymLoadModule
         port_guest_mem.vm_free(buf, len)?
     }
 }
+
+test "SymLoadModuleEx derives lowercase ModuleName from ImageName, keeps alias, evicts covering base, and UnDecorateSymbolNameW reports truncation" {
+    provide { port_guest_mem.GuestMemSys, DbgModuleHook.Empty } {
+        let (buf, len) = alloc_scratch()?
+        let pe = buf + 0x1000
+        build_synthetic_pe(pe)
+        let state = DbgImmState.new()?
+        let proc: u64 = 0x7777
+        assert sym_initialize(mut state, proc, 0, WIN32_FALSE) == WIN32_TRUE
+
+        let img_w = buf + 0x0101
+        let alias_w = buf + 0x0181
+        let mod_info = buf + 0x5101
+        put_w(img_w, "Temp.DLL")
+        put_w(alias_w, "alt")
+        assert sym_load_module_ex_w(mut state, proc, 0, img_w, alias_w, pe, 0x4000u32, 0, 0u32) == pe
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULE64_V4_SIZE)
+        assert sym_get_module_info_64(state, proc, pe + 1, mod_info) == WIN32_TRUE
+        assert get_a(mod_info + 0x024)? == "temp"
+        assert get_a(mod_info + 0x044)? == "Temp.DLL"
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULEW64_V4_SIZE)
+        assert sym_get_module_info_w64(state, proc, pe + 1, mod_info) == WIN32_TRUE
+        assert get_w(mod_info + 0x024)? == "temp"
+
+        // Both alias (`alt!Alpha`) and derived stem (`temp!Alpha`) resolve via SymFromName.
+        let sym = buf + 0x6001
+        let q = buf + 0x6201
+        let _ = guest_zero(sym, 256)
+        let _ = guest_wr_u32(sym, SYMBOL_INFO_SIZE)
+        let _ = guest_wr_u32(sym + 0x50, 64u32)
+        put_a(q, "alt!Alpha")
+        assert sym_from_name(mut state, proc, q, sym) == WIN32_TRUE
+        assert guest_rd_u64(sym + 0x38) == .Some(pe + 0x1010)
+        put_a(q, "temp!Alpha")
+        assert sym_from_name(mut state, proc, q, sym) == WIN32_TRUE
+
+        // Loading a module inside `[pe, pe + 0x4000)` evicts the covering module; an outer
+        // lower-base module keeps the existing higher-base module.
+        let inner_name = buf + 0x0201
+        put_a(inner_name, "Inner.Custom")
+        assert sym_load_module_ex(mut state, proc, 0, inner_name, 0, pe + 0x2000, 0x100u32, 0, SLMFLAG_VIRTUAL) == pe + 0x2000
+        assert sym_get_module_base_64(state, proc, pe) == 0
+        assert sym_get_module_base_64(state, proc, pe + 0x2000) == pe + 0x2000
+        let _ = guest_wr_u32(mod_info, IMAGEHLP_MODULE64_V4_SIZE)
+        assert sym_get_module_info_64(state, proc, pe + 0x2000, mod_info) == WIN32_TRUE
+        assert get_a(mod_info + 0x024)? == "inner.custom"
+
+        let outer_name = buf + 0x0241
+        put_a(outer_name, "outer.exe")
+        assert sym_load_module_ex(mut state, proc, 0, outer_name, 0, pe, 0x3000u32, 0, SLMFLAG_VIRTUAL) == pe
+        assert sym_get_module_base_64(state, proc, pe) == pe
+        assert sym_unload_module_64(mut state, proc, pe + 0x2000) == WIN32_TRUE
+        assert sym_unload_module_64(mut state, proc, pe) == WIN32_TRUE
+
+        // UnDecorateSymbolNameW reports ERROR_INSUFFICIENT_BUFFER on truncation.
+        let src_w = buf + 0x0301
+        let dst_w = buf + 0x0401
+        put_w(src_w, "?add@math@@YAHHH@Z")
+        assert undecorate_symbol_name_w(src_w, dst_w, 5u32, UNDNAME_COMPLETE) == 4u32
+        assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+        assert get_w(dst_w)? == "int "
+        assert undecorate_symbol_name_w(src_w, dst_w, 10u32, UNDNAME_NAME_ONLY) == 9u32
+        assert get_last_error() == ERROR_SUCCESS
+        assert get_w(dst_w)? == "math::add"
+
+        assert sym_cleanup(mut state, proc) == WIN32_TRUE
+        state.destroy()
+        port_guest_mem.vm_free(buf, len)?
+    }
+}

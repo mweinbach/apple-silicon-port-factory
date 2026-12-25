@@ -452,6 +452,26 @@ pub const GUID_DEVINTERFACE_HID: port_bytes.Guid = port_bytes.Guid {
     data1: 0x4D1E_55B2, data2: 0xF16F, data3: 0x11CF,
     data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
 }
+/// Display adapter device interface `{5B45201D-F2F2-4F3B-85BB-30FF1F953599}`.
+pub const GUID_DEVINTERFACE_DISPLAY_ADAPTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5B45_201D, data2: 0xF2F2, data3: 0x4F3B,
+    data4: [0x85, 0xBB, 0x30, 0xFF, 0x1F, 0x95, 0x35, 0x99],
+}
+/// Unified device property key `DEVPKEY_Device_InstanceId`
+/// (`{78C34FC8-104A-4ACA-9EA4-524D52996E57}`, pid `256`, `devpkey.h`).
+pub const DEVPKEY_DEVICE_INSTANCEID: DevPropKey = DevPropKey {
+    fmtid: port_bytes.Guid {
+        data1: 0x78C3_4FC8, data2: 0x104A, data3: 0x4ACA,
+        data4: [0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57],
+    }
+    pid: 256u32
+}
+/// Canonical Plug and Play root device instance identifier.
+pub const ROOT_DEVNODE_INSTANCE_ID: str = "HTREE\\ROOT\\0"
+/// Default primary display adapter instance identifier seeded by `seed_default_devices`.
+pub const DEFAULT_DISPLAY_INSTANCE_ID: str = "PCI\\VEN_106B&DEV_C140&SUBSYS_0000106B&REV_00\\3&11583659&0&00"
+/// Default primary display adapter device interface path seeded by `seed_default_devices`.
+pub const DEFAULT_DISPLAY_INTERFACE_PATH: str = "\\\\?\\pci#ven_106b&dev_c140&subsys_0000106b&rev_00#3&11583659&0&00#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
 
 /// Map a standard Windows system-defined device setup class GUID to its canonical class name.
 pub fn class_name_for_guid(guid: port_bytes.Guid) -> Option<str> {
@@ -498,6 +518,60 @@ pub fn SetupApiState.new() -> SetupApiState {
         synced_hid_devinsts: Vec.new()
         destroyed: false
     }
+}
+
+/// Idempotently seed the canonical `HTREE\\ROOT\\0` root node and a present
+/// primary `GUID_DEVCLASS_DISPLAY` adapter if absent. Returns `(root, display)`.
+pub fn SetupApiState.seed_default_devices(mut state: SetupApiState) -> (u32, u32) {
+    if state.destroyed {
+        return (0u32, 0u32)
+    }
+    let root_id: u32 = 0u32
+    let display_id: u32 = 0u32
+    for i in 0u64..state.devices.nodes.len() {
+        let node = state.devices.nodes[i]
+        if root_id == 0u32 && node.parent == 0u32
+            && win32_rt_base.ascii_eq_ignore_case(node.instance_id, ROOT_DEVNODE_INSTANCE_ID)
+        {
+            root_id = node.devinst
+        }
+        if display_id == 0u32 && node.present && node.class_guid == GUID_DEVCLASS_DISPLAY {
+            display_id = node.devinst
+        }
+    }
+    if root_id == 0u32 {
+        root_id = state.devices.add_device(0u32, ROOT_DEVNODE_INSTANCE_ID, GUID_DEVCLASS_SYSTEM, true)
+        if root_id != 0u32 {
+            let _ = state.devices.set_reg_property(root_id, SPDRP_CLASS, .Sz("System"))
+            let _ = state.devices.set_reg_property(root_id, SPDRP_ENUMERATOR_NAME, .Sz("HTREE"))
+            let _ = state.devices.set_dev_property(root_id, DEVPKEY_DEVICE_INSTANCEID, DevPropValue.string(ROOT_DEVNODE_INSTANCE_ID))
+        }
+    }
+    if display_id == 0u32 && root_id != 0u32 {
+        display_id = state.devices.add_device(root_id, DEFAULT_DISPLAY_INSTANCE_ID, GUID_DEVCLASS_DISPLAY, true)
+        if display_id != 0u32 {
+            let _ = state.devices.set_reg_property(display_id, SPDRP_DEVICEDESC, .Sz("Apple Silicon GPU"))
+            let _ = state.devices.set_reg_property(display_id, SPDRP_CLASS, .Sz("Display"))
+            let _ = state.devices.set_reg_property(display_id, SPDRP_CLASSGUID, .Sz("{4d36e968-e325-11ce-bfc1-08002be10318}"))
+            let _ = state.devices.set_reg_property(display_id, SPDRP_MFG, .Sz("Apple"))
+            let _ = state.devices.set_reg_property(display_id, SPDRP_ENUMERATOR_NAME, .Sz("PCI"))
+            let _ = state.devices.set_dev_property(display_id, DEVPKEY_DEVICE_INSTANCEID, DevPropValue.string(DEFAULT_DISPLAY_INSTANCE_ID))
+            let _ = state.devices.add_interface(display_id, DeviceInterface {
+                interface_class_guid: GUID_DEVINTERFACE_DISPLAY_ADAPTER
+                path: DEFAULT_DISPLAY_INTERFACE_PATH
+                flags: SPINT_DEFAULT
+                enabled: true
+            })
+        }
+    }
+    (root_id, display_id)
+}
+
+/// Create a `SetupApiState` pre-populated with `HTREE\\ROOT\\0` and a primary display adapter.
+pub fn SetupApiState.with_default_devices() -> SetupApiState {
+    let state = SetupApiState.new()
+    let _ = state.seed_default_devices()
+    state
 }
 
 /// Release all open `HDEVINFO` sets, open `HINF` files, and registered devices.

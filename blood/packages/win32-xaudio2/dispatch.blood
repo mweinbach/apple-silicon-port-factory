@@ -26,8 +26,16 @@ pub const WIN64_CALLEE_STACK_ARG_OFFSET: u64 = 0x28
 
 /// Number of canonical exports on `xaudio2_9redist.dll` (ordinals `1..=6`).
 pub const XAUDIO2_EXPORT_COUNT: u64 = 6
-/// Total dispatchable DLL export slots including `XAudio2CreateWithVersionInfo` (slot `6`).
-pub const XAUDIO2_ALL_EXPORT_SLOTS: u64 = 7
+/// Total dispatchable DLL export slots including system 2.8/2.9 entry points
+/// (slots `0..=9`; strictly below `IXAUDIO2_VTBL_DISPATCH_BASE = DISPATCH_BASE + 0x100`).
+pub const XAUDIO2_ALL_EXPORT_SLOTS: u64 = 10
+
+/// Dedicated export slot for `xaudio2_8.dll!XAudio2Create` (`EngineVersion.V28`).
+pub const SLOT_XAUDIO2_8_CREATE: u64 = 7
+/// Dedicated export slot for `xaudio2_8.dll!XAudio2CreateWithVersionInfo` (`EngineVersion.V28`).
+pub const SLOT_XAUDIO2_8_CREATE_WITH_VERSION_INFO: u64 = 8
+/// Dedicated export slot for `xaudio2_9.dll!XAudio2Create` (`EngineVersion.V29`).
+pub const SLOT_XAUDIO2_9_CREATE: u64 = 9
 
 /// Exact export names on `xaudio2_9redist.dll` in ordinal order (`1..=6`).
 pub const XAUDIO2_EXPORT_NAMES: [str; 6] = [
@@ -124,6 +132,55 @@ pub fn Export.va(export: Export) -> u64 {
     DISPATCH_BASE + (export.index() * DISPATCH_STRIDE)
 }
 
+/// Return the canonical PE export ordinal for `(dll, export)`, accounting for
+/// the swapped `X3DAudioCalculate` (`5`) / `X3DAudioInitialize` (`6`) ordinals
+/// and `XAudio2CreateWithVersionInfo` (`7`) on system `xaudio2_8.dll` and `xaudio2_9.dll`.
+pub fn dll_export_ordinal(dll: str, export: Export) -> Option<u16> {
+    if std.text.eq_ignore_ascii_case(dll, DLL_XAUDIO2_9REDIST) {
+        return match export {
+            .XAudio2Create => .Some(1u16)
+            .CreateAudioReverb => .Some(2u16)
+            .CreateAudioVolumeMeter => .Some(3u16)
+            .CreateFX => .Some(4u16)
+            .X3DAudioInitialize => .Some(5u16)
+            .X3DAudioCalculate => .Some(6u16)
+            .XAudio2CreateWithVersionInfo => .None
+        }
+    }
+    if std.text.eq_ignore_ascii_case(dll, DLL_XAUDIO2_8) || std.text.eq_ignore_ascii_case(dll, DLL_XAUDIO2_9) {
+        return match export {
+            .XAudio2Create => .Some(1u16)
+            .CreateAudioReverb => .Some(2u16)
+            .CreateAudioVolumeMeter => .Some(3u16)
+            .CreateFX => .Some(4u16)
+            .X3DAudioCalculate => .Some(5u16)
+            .X3DAudioInitialize => .Some(6u16)
+            .XAudio2CreateWithVersionInfo => .Some(7u16)
+        }
+    }
+    .None
+}
+
+/// Return the default dispatch VA for `(dll, export)` using `DISPATCH_BASE` and
+/// `DISPATCH_STRIDE`, returning distinct versioned slots for system 2.8/2.9
+/// `XAudio2Create*` entries and shared VAs for forwarded exports (`2..=6`).
+pub fn dll_export_va(dll: str, export: Export) -> Option<u64> {
+    let _ = dll_export_ordinal(dll, export)?
+    if std.text.eq_ignore_ascii_case(dll, DLL_XAUDIO2_8) {
+        if export is .XAudio2Create {
+            return .Some(DISPATCH_BASE + (SLOT_XAUDIO2_8_CREATE * DISPATCH_STRIDE))
+        }
+        if export is .XAudio2CreateWithVersionInfo {
+            return .Some(DISPATCH_BASE + (SLOT_XAUDIO2_8_CREATE_WITH_VERSION_INFO * DISPATCH_STRIDE))
+        }
+    } else if std.text.eq_ignore_ascii_case(dll, DLL_XAUDIO2_9) {
+        if export is .XAudio2Create {
+            return .Some(DISPATCH_BASE + (SLOT_XAUDIO2_9_CREATE * DISPATCH_STRIDE))
+        }
+    }
+    .Some(export.va())
+}
+
 /// Return `true` iff `va` lies inside `[DISPATCH_BASE, DISPATCH_END)` on a 16-byte slot.
 pub fn is_dispatch_va(va: u64) -> bool {
     if va < DISPATCH_BASE || va >= DISPATCH_END {
@@ -184,25 +241,17 @@ pub fn register_exports_at(
         reg.register_export(DLL_XAUDIO2_9REDIST, .Name(name.clone()), .FnPtr(target))
         reg.register_export(DLL_XAUDIO2_9REDIST, .Ordinal(ord), .FnPtr(target))
     }
-    let create_va = base
-    let create_ver_va = base + (Export.XAudio2CreateWithVersionInfo.index() * stride)
-    register_versioned_dll(mut reg, DLL_XAUDIO2_9, create_va, create_ver_va)
-    register_versioned_dll(mut reg, DLL_XAUDIO2_8, create_va, create_ver_va)
+    let create_29_va = base + (SLOT_XAUDIO2_9_CREATE * stride)
+    let create_ver_29_va = base + (Export.XAudio2CreateWithVersionInfo.index() * stride)
+    let create_28_va = base + (SLOT_XAUDIO2_8_CREATE * stride)
+    let create_ver_28_va = base + (SLOT_XAUDIO2_8_CREATE_WITH_VERSION_INFO * stride)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_9, create_29_va, create_ver_29_va)
+    register_versioned_dll(mut reg, DLL_XAUDIO2_8, create_28_va, create_ver_28_va)
 }
 
 /// Register all XAudio2 exports into `reg` using `DISPATCH_BASE` and `DISPATCH_STRIDE` (16).
 pub fn register_exports(mut reg: win32_abi_core.DllRegistry) {
-    for i in 0u64..XAUDIO2_EXPORT_COUNT {
-        let name = XAUDIO2_EXPORT_NAMES[i]
-        let target = DISPATCH_BASE + (i * DISPATCH_STRIDE)
-        let ord = (i + 1u64).to_u16()
-        reg.register_export(DLL_XAUDIO2_9REDIST, .Name(name.clone()), .FnPtr(target))
-        reg.register_export(DLL_XAUDIO2_9REDIST, .Ordinal(ord), .FnPtr(target))
-    }
-    let create_va = DISPATCH_BASE
-    let create_ver_va = DISPATCH_BASE + (Export.XAudio2CreateWithVersionInfo.index() * DISPATCH_STRIDE)
-    register_versioned_dll(mut reg, DLL_XAUDIO2_9, create_va, create_ver_va)
-    register_versioned_dll(mut reg, DLL_XAUDIO2_8, create_va, create_ver_va)
+    let _ = (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -293,8 +342,11 @@ pub fn dispatch_export_id(
     args: Win64Args,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     match export {
-        .XAudio2Create | .XAudio2CreateWithVersionInfo => {
+        .XAudio2Create => {
             hresult_to_rax(xaudio2_create(mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8)))
+        }
+        .XAudio2CreateWithVersionInfo => {
+            hresult_to_rax(xaudio2_create_versioned(mut st, args.rcx, low_u32(args.rdx), low_u32(args.r8), .V29))
         }
         .CreateAudioReverb => hresult_to_rax(create_audio_reverb_in(mut st, args.rcx))
         .CreateAudioVolumeMeter => hresult_to_rax(create_audio_volume_meter_in(mut st, args.rcx))
@@ -564,6 +616,33 @@ priv fn slot_in_range(va: u64, base: u64, count: u64, stride: u64) -> Option<u64
     if idx < count { .Some(idx) } else { .None }
 }
 
+priv fn dispatch_export_slot(
+    mut st: XAudio2State,
+    idx: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if idx == SLOT_XAUDIO2_8_CREATE || idx == SLOT_XAUDIO2_8_CREATE_WITH_VERSION_INFO {
+        return .Some(hresult_to_rax(xaudio2_create_versioned(
+            mut st,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            .V28,
+        )))
+    }
+    if idx == SLOT_XAUDIO2_9_CREATE {
+        return .Some(hresult_to_rax(xaudio2_create_versioned(
+            mut st,
+            args.rcx,
+            low_u32(args.rdx),
+            low_u32(args.r8),
+            .V29,
+        )))
+    }
+    let exp = Export.from_index(idx)?
+    .Some(dispatch_export_id(mut st, exp, args))
+}
+
 /// Dispatch any registered `win32_xaudio2` DLL export or COM vtable entry VA in
 /// the default `DISPATCH_BASE` (`0xFFFF_5841_3200_0000`, stride 16) space.
 ///
@@ -574,8 +653,7 @@ pub fn dispatch_va(
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if slot_in_range(va, DISPATCH_BASE, XAUDIO2_ALL_EXPORT_SLOTS, DISPATCH_STRIDE) is .Some(idx) {
-        let exp = Export.from_index(idx)?
-        return .Some(dispatch_export_id(mut st, exp, args))
+        return dispatch_export_slot(mut st, idx, args)
     }
     if slot_in_range(va, IXAUDIO2_VTBL_DISPATCH_BASE, IXAUDIO2_VTBL_SLOTS, DISPATCH_STRIDE) is .Some(slot) {
         return dispatch_ixaudio2(mut st, slot, args)
@@ -610,6 +688,5 @@ pub fn dispatch_va_at(
         return .None
     }
     let idx = slot_in_range(va, base, XAUDIO2_ALL_EXPORT_SLOTS, stride)?
-    let exp = Export.from_index(idx)?
-    .Some(dispatch_export_id(mut st, exp, args))
+    dispatch_export_slot(mut st, idx, args)
 }

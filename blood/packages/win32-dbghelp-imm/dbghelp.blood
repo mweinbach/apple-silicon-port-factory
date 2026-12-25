@@ -150,6 +150,7 @@ priv struct LoadedSymModule {
     sym_type: u32
     flags: u32
     name: str
+    alias: str
     image_name: str
     has_mapped_pe: bool
     exports_loaded: bool
@@ -634,11 +635,32 @@ priv fn find_module_index_by_base(state: DbgImmState, sidx: u64, base: u64) -> O
     .None
 }
 
-priv fn derive_module_name(image_name: str, explicit_name: str) -> str {
-    if !explicit_name.is_empty() {
-        return explicit_name.clone()
+priv fn ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
     }
-    let raw: [u8] = image_name
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_stripped_module_ext(ext: str) -> bool {
+    match ext {
+        "acm" | "dll" | "drv" | "exe" | "ocx" | "vxd" | "pdb" => true
+        _ => false
+    }
+}
+
+priv fn derive_module_name(image_name: str, fallback_name: str) -> str {
+    let src = if !image_name.is_empty() { image_name } else { fallback_name }
+    if src.is_empty() {
+        return ""
+    }
+    let raw: [u8] = src
     let start: u64 = 0
     for i in 0u64..raw.len() {
         let b = raw[i]
@@ -646,22 +668,27 @@ priv fn derive_module_name(image_name: str, explicit_name: str) -> str {
             start = i + 1
         }
     }
-    let end = raw.len()
-    let i = raw.len()
-    while i > start {
+    if start >= raw.len() {
+        return ""
+    }
+    let base_view: view str = src[start..raw.len()]
+    let lower = ascii_lower_str(base_view.to_owned())
+    let lraw: [u8] = lower
+    let i = lraw.len()
+    while i > 0 {
         i -= 1
-        if raw[i] == '.' {
-            end = i
+        if lraw[i] == '.' {
+            if i > 0 {
+                let ext: view str = lower[i + 1..lraw.len()]
+                if is_stripped_module_ext(ext.to_owned()) {
+                    let stem: view str = lower[0..i]
+                    return stem.to_owned()
+                }
+            }
             break
         }
     }
-    if end <= start {
-        return ""
-    }
-    // `start` and `end` are immediately after/at ASCII separators (`\\`, `/`, `.`),
-    // so both are guaranteed UTF-8 character boundaries.
-    let seg: view str = image_name[start..end]
-    seg.to_owned()
+    lower
 }
 
 priv fn ensure_module_exports_loaded(
@@ -724,6 +751,7 @@ priv fn insert_hook_module(
         sym_type
         flags: 0u32
         name: move mod_name
+        alias: hm.name.clone()
         image_name: hm.image_path.clone()
         has_mapped_pe: hm.has_mapped_pe
         exports_loaded: false
@@ -913,7 +941,18 @@ priv fn sym_load_module_impl(
     } else {
         SYM_TYPE_NONE
     }
-    let derived_name = derive_module_name(image_name, module_name)
+    // `ModuleName` is an alternate lookup alias; only `ImageName` populates
+    // `IMAGEHLP_MODULE64.ModuleName`. Remove any older module whose span covers
+    // the new base (exact-same-base duplicates already returned `0` above).
+    let derived_name = derive_module_name(image_name, "")
+    let rm_i = state.sessions[sidx].modules.len()
+    while rm_i > 0 {
+        rm_i -= 1
+        let existing = state.sessions[sidx].modules[rm_i]
+        if module_contains(existing.base, existing.size, base) {
+            let _ = (try state.sessions[sidx].modules.swap_remove(rm_i)).is_ok()
+        }
+    }
     let midx = state.sessions[sidx].modules.len()
     state.sessions[sidx].modules.push(LoadedSymModule {
         base
@@ -924,6 +963,7 @@ priv fn sym_load_module_impl(
         sym_type
         flags
         name: move derived_name
+        alias: move module_name
         image_name: move image_name
         has_mapped_pe
         exports_loaded: is_virtual || no_symbols
@@ -1617,8 +1657,12 @@ priv fn sym_from_name_impl(
     for midx in 0u64..mod_count {
         if mod_filter is .Some(mf) {
             let mname = state.sessions[sidx].modules[midx].name
+            let malias = state.sessions[sidx].modules[midx].alias
             let mstem = derive_module_name(state.sessions[sidx].modules[midx].image_name, "")
-            if !std.text.eq_ignore_ascii_case(mname, mf) && !std.text.eq_ignore_ascii_case(mstem, mf) {
+            let hit_name = !mname.is_empty() && std.text.eq_ignore_ascii_case(mname, mf)
+            let hit_alias = !malias.is_empty() && std.text.eq_ignore_ascii_case(malias, mf)
+            let hit_stem = !mstem.is_empty() && std.text.eq_ignore_ascii_case(mstem, mf)
+            if !hit_name && !hit_alias && !hit_stem {
                 continue
             }
         }
@@ -2135,7 +2179,11 @@ pub fn undecorate_symbol_name_w(
     }
     match (try win32_rt_base.write_wstr_u16_trunc(output_va, max_len.to_u64(), decoded)) {
         .Ok(out) => {
-            set_last_error(ERROR_SUCCESS)
+            if out.truncated {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            } else {
+                set_last_error(ERROR_SUCCESS)
+            }
             low_u32(out.written)
         }
         .Err(e) => {

@@ -4,10 +4,11 @@
 /// Design invariants:
 /// - Zero process globals and zero new TLS slots; all mutable state lives inside
 ///   caller-owned `Bink2State`.
-/// - Zero framework dependencies (no hardware video decoder is linked). `KB2f`..`KB2n`
-///   integer-path frames decode directly via `bink2_codec.decode_frame_slices`.
-///   `KB2v` HEVC containers and legacy `BIK*` streams are validated and rejected
-///   honestly with descriptive `BinkGetError` messages.
+/// - `KB2f`..`KB2n` integer-path frames decode directly via
+///   `bink2_codec.decode_frame_slices`. `KB2v` HEVC containers decode through
+///   the pluggable `Kb2vDecodeHook` (default `.Unavailable`, with a
+///   VideoToolbox layer in `bink2_vt`), and legacy `BIK*` (Bink 1) streams are
+///   validated and rejected honestly with descriptive `BinkGetError` messages.
 /// - Strictly VFS-only file loading: when opening a file path or `.srt` subtitle
 ///   file, paths are resolved exclusively via `win32_rt_base.Vfs.resolve_case_insensitive`,
 ///   checked with `std.sys.Fs.lstat` (must be `.File`), and read with
@@ -19,12 +20,16 @@
 ///   `BinkUtilFree` are backed by the state's lazy `GuestHeap`.
 /// - Bink Audio track headers (`max_size`, `type`, `id`) are parsed and exposed
 ///   via `BinkGetTrack*` and `BinkOpenTrack`/`BinkCloseTrack` (with `PROT_RW`
-///   40-byte `BINKTRACK` headers). Because `bink2_codec` does not carry a Bink
-///   Audio codec and no LGPL/proprietary audio decoder is linked,
-///   `BinkGetTrackData` honestly returns `0` with an error message.
-/// - Because `caps: []` forbids `.Scheduler`, `BinkDoFrameAsync{,Multi}` decode
-///   synchronously via `bink2_codec` and return `1` only when decode succeeds
-///   (`0` on error/corrupt data), with `BinkDoFrameAsyncWait` returning `1`.
+///   40-byte `BINKTRACK` headers). `BinkGetTrackData` decodes the current
+///   frame's Bink Audio RDFT/DCT packet via the clean-room decoder in
+///   `audio.blood` into caller-supplied guest memory (signed LE `i16` when
+///   `BINK_AUD_16BITS` is set, else unsigned `u8`) and returns the byte count
+///   written; decoded frames are also pushed to `BinkAudioSink` and queued for
+///   pull draining via `drain_audio_frames`.
+/// - Because `caps: []` forbids `.Scheduler`, `BinkDoFrameAsync{,Multi}` route
+///   through `AsyncDecodeHook` (default `.Inline`, decoding synchronously via
+///   `bink2_codec` and returning `1` only when decode succeeds, `0` on
+///   error/corrupt data), with `BinkDoFrameAsyncWait` returning `1`.
 namespace win32_bink2
 
 // ---------------------------------------------------------------------------

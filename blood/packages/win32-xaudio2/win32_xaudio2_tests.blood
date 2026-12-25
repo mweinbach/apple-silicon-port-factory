@@ -1343,3 +1343,93 @@ test "x3daudio forwarding createfx xapo dsp voice effect chain and callback drai
         assert approx_eq(guest_read_f32(rms_va) ?? 0.0f32, 0.5f32, 1e-4f32)
     }
 }
+
+test "system xaudio2 2.8 and 2.9 ordinals, shared alias VAs, and strict QueryInterface IIDs" {
+    let reg = win32_abi_core.DllRegistry.new()
+    register_exports(mut reg)
+
+    // Every name/ordinal pair on xaudio2_8, xaudio2_9, and xaudio2_9redist matches
+    // `dll_export_ordinal` / `dll_export_va` and shares the exact same `FnPtr` VA.
+    let dlls: [str; 3] = [DLL_XAUDIO2_8, DLL_XAUDIO2_9, DLL_XAUDIO2_9REDIST]
+    for dll in dlls {
+        for i in 0u64..7u64 {
+            let .Some(exp) = Export.from_index(i) else { assert false; return }
+            match dll_export_ordinal(dll, exp) {
+                .Some(ord) => {
+                    let .Some(want_va) = dll_export_va(dll, exp) else { assert false; return }
+                    assert (try reg.resolve_name(dll, exp.name())) == .Ok(.FnPtr(want_va))
+                    assert (try reg.resolve_ordinal(dll, ord)) == .Ok(.FnPtr(want_va))
+                }
+                .None => {
+                    assert dll_export_va(dll, exp).is_none()
+                    assert (try reg.resolve_name(dll, exp.name())).is_err()
+                }
+            }
+        }
+    }
+    assert dll_export_ordinal(DLL_XAUDIO2_8, .X3DAudioCalculate) == .Some(5u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_8, .X3DAudioInitialize) == .Some(6u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_9, .X3DAudioCalculate) == .Some(5u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_9, .X3DAudioInitialize) == .Some(6u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_9REDIST, .X3DAudioInitialize) == .Some(5u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_9REDIST, .X3DAudioCalculate) == .Some(6u16)
+    assert dll_export_ordinal(DLL_XAUDIO2_9REDIST, .XAudio2CreateWithVersionInfo).is_none()
+
+    // Forwarded helpers share identical VAs across all three DLLs; create entries are versioned.
+    assert dll_export_va(DLL_XAUDIO2_8, .CreateFX) == dll_export_va(DLL_XAUDIO2_9REDIST, .CreateFX)
+    assert dll_export_va(DLL_XAUDIO2_8, .XAudio2Create) != dll_export_va(DLL_XAUDIO2_9, .XAudio2Create)
+    assert dll_export_va(DLL_XAUDIO2_9, .XAudio2Create) != dll_export_va(DLL_XAUDIO2_9REDIST, .XAudio2Create)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_test_arena()
+        defer free_test_arena(arena)
+        let st = XAudio2State.new()
+        defer st.destroy()
+
+        let out_va = arena + 0x41u64
+        let iid28_va = arena + 0x61u64
+        let iid29_va = arena + 0x81u64
+        let qi_va = arena + 0xA1u64
+        assert guest_write_exact(iid28_va, iid_ixaudio2_28().to_le_bytes())
+        assert guest_write_exact(iid29_va, iid_ixaudio2_29().to_le_bytes())
+
+        let .Some(va28) = dll_export_va(DLL_XAUDIO2_8, .XAudio2Create) else { assert false; return }
+        let .Some(va28_ver) = dll_export_va(DLL_XAUDIO2_8, .XAudio2CreateWithVersionInfo) else { assert false; return }
+        let .Some(va29) = dll_export_va(DLL_XAUDIO2_9, .XAudio2Create) else { assert false; return }
+        let .Some(va29_ver) = dll_export_va(DLL_XAUDIO2_9, .XAudio2CreateWithVersionInfo) else { assert false; return }
+
+        // System 2.8/2.9 reject non-zero Flags and null output pointers.
+        assert dispatch_va(mut st, va28, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64))
+            == .Some(hresult_to_rax(E_POINTER))
+        assert dispatch_va(mut st, va28, Win64Args.from_host_call(out_va, 1u64, 0u64, 0u64, 0u64))
+            == .Some(hresult_to_rax(XAUDIO2_E_INVALID_CALL))
+        assert dispatch_va(mut st, va29_ver, Win64Args.from_host_call(out_va, 1u64, 0u64, 0u64, 0u64))
+            == .Some(hresult_to_rax(XAUDIO2_E_INVALID_CALL))
+
+        // 2.8 engines accept IID_IXAudio2_28 and reject IID_IXAudio2_29 (and vice versa for 2.9).
+        for cva in [va28, va28_ver] {
+            assert dispatch_va(mut st, cva, Win64Args.from_host_call(out_va, 0u64, 0xFFFF_FFFFu64, 0u64, 0u64))
+                == .Some(0u64)
+            let obj = guest_read_u64(out_va) ?? 0u64
+            assert obj != 0u64
+            assert xa2_query_interface(mut st, obj, iid28_va, qi_va) == S_OK
+            assert guest_read_u64(qi_va) == .Some(obj)
+            assert xa2_release(mut st, obj) == 1u32
+            assert xa2_query_interface(mut st, obj, iid29_va, qi_va) == E_NOINTERFACE
+            assert guest_read_u64(qi_va) == .Some(0u64)
+            assert xa2_release(mut st, obj) == 0u32
+        }
+        for cva in [va29, va29_ver] {
+            assert dispatch_va(mut st, cva, Win64Args.from_host_call(out_va, 0u64, 0xFFFF_FFFFu64, 0xFFFF_FFFFu64, 0u64))
+                == .Some(0u64)
+            let obj = guest_read_u64(out_va) ?? 0u64
+            assert obj != 0u64
+            assert xa2_query_interface(mut st, obj, iid29_va, qi_va) == S_OK
+            assert guest_read_u64(qi_va) == .Some(obj)
+            assert xa2_release(mut st, obj) == 1u32
+            assert xa2_query_interface(mut st, obj, iid28_va, qi_va) == E_NOINTERFACE
+            assert guest_read_u64(qi_va) == .Some(0u64)
+            assert xa2_release(mut st, obj) == 0u32
+        }
+    }
+}
