@@ -1,0 +1,1087 @@
+/// Clean-room MIT/Apache-2.0 runtime, descriptor, heap-handler, SEH-filter,
+/// `__dllonexit`, rounding, and invalid-parameter dispatch helpers for `win32_crt`.
+namespace win32_crt
+
+/// MSVC `<fcntl.h>` Unicode translation mode constants (`_setmode` / `_set_fmode`).
+pub const CRT_O_WTEXT: i32 = 0x10000
+pub const CRT_O_U16TEXT: i32 = 0x20000
+pub const CRT_O_U8TEXT: i32 = 0x40000
+
+/// MSVC `_REPORT_ERRMODE` query selector for `_set_error_mode`.
+pub const CRT_REPORT_ERRMODE: i32 = 3
+
+/// Win64 maximum single allocation request eligible for `new_handler` invocation.
+priv const CRT_HEAP_MAXREQ: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+/// Win32 / NT hardware exception codes mapped by `_seh_filter_exe`.
+priv const EXC_ACCESS_VIOLATION: u32 = 0xC000_0005u32
+priv const EXC_ILLEGAL_INSTRUCTION: u32 = 0xC000_001Du32
+priv const EXC_PRIV_INSTRUCTION: u32 = 0xC000_0096u32
+priv const EXC_FLT_DENORMAL: u32 = 0xC000_008Du32
+priv const EXC_FLT_DIVIDE_BY_ZERO: u32 = 0xC000_008Eu32
+priv const EXC_FLT_INEXACT: u32 = 0xC000_008Fu32
+priv const EXC_FLT_INVALID_OP: u32 = 0xC000_0090u32
+priv const EXC_FLT_OVERFLOW: u32 = 0xC000_0091u32
+priv const EXC_FLT_STACK_CHECK: u32 = 0xC000_0092u32
+priv const EXC_FLT_UNDERFLOW: u32 = 0xC000_0093u32
+
+/// MSVC `_getpid()` reading `TEB.ClientId.UniqueProcess` (`+0x40`), falling
+/// back to `1000` when no guest TEB is installed or the stored PID is zero.
+pub fn crt_getpid() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        if checked_add64(teb, win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(va) {
+            let pid = (guest_read_u64(va) ?? 0u64) & 0xFFFF_FFFFu64
+            if pid != 0u64 {
+                return pid.to_u32()
+            }
+        }
+    }
+    1000u32
+}
+
+/// MSVC / UCRT `_set_error_mode(mode)`.
+/// Accepts `0..=2` (stores new mode and returns previous) and `3`
+/// (`_REPORT_ERRMODE`, returns current without modifying). Rejects other
+/// values with `errno = EINVAL` and returns `-1`.
+pub fn crt_set_error_mode(
+    mut state: CrtState,
+    mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || mode < 0i32 || mode > CRT_REPORT_ERRMODE {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1i32
+    }
+    if mode == CRT_REPORT_ERRMODE {
+        return state.error_mode
+    }
+    let prev = state.error_mode
+    state.error_mode = mode
+    prev
+}
+
+/// MSVC / UCRT `_isatty(fd)`. Negative descriptors set `errno = EBADF` and
+/// return `0`. Standard sentinel descriptors `0..=2` return `1`.
+pub fn crt_isatty(
+    mut state: CrtState,
+    fd: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if fd < 0i32 {
+        let _ = crt_set_errno(mut state, EBADF)
+        return 0i32
+    }
+    if fd <= 2i32 { 1i32 } else { 0i32 }
+}
+
+priv fn is_valid_setmode(mode: i32) -> bool {
+    mode == CRT_O_TEXT
+        || mode == CRT_O_BINARY
+        || mode == CRT_O_WTEXT
+        || mode == CRT_O_U16TEXT
+        || mode == CRT_O_U8TEXT
+}
+
+/// MSVC / UCRT `_setmode(fd, mode)`.
+/// Validates `mode` before `fd` (`EINVAL` vs `EBADF`). `_O_U16TEXT` and
+/// `_O_U8TEXT` normalize to `_O_WTEXT` (`0x10000`) when returned by a
+/// subsequent `_setmode` call, matching UCRT / MSVCRT semantics.
+pub fn crt_setmode(
+    mut state: CrtState,
+    fd: i32,
+    mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !is_valid_setmode(mode) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return -1i32
+    }
+    if fd < 0i32 {
+        let _ = crt_set_errno(mut state, EBADF)
+        return -1i32
+    }
+    let default_mode = if fd <= 2i32 { CRT_O_TEXT } else { CRT_O_BINARY }
+    let prev = state.fd_modes.lookup(fd) ?? default_mode
+    let stored = if mode == CRT_O_U16TEXT || mode == CRT_O_U8TEXT { CRT_O_WTEXT } else { mode }
+    state.fd_modes.insert(fd, stored)
+    prev
+}
+
+/// UCRT `_get_printf_count_output()`. Returns `1` if `%n` is enabled, else `0`.
+pub fn crt_get_printf_count_output(state: CrtState) -> i32 {
+    if state.printf_count_output { 1i32 } else { 0i32 }
+}
+
+/// UCRT `_set_printf_count_output(enable)`. Returns the previous state (`0` or `1`).
+pub fn crt_set_printf_count_output(mut state: CrtState, enable: i32) -> i32 {
+    let prev = if state.printf_count_output { 1i32 } else { 0i32 }
+    state.printf_count_output = enable != 0i32
+    prev
+}
+
+priv fn map_exception_to_signal(code: u32) -> Option<(i32, u32)> {
+    match code {
+        EXC_ACCESS_VIOLATION => .Some((SIGSEGV, 0u32))
+        EXC_ILLEGAL_INSTRUCTION | EXC_PRIV_INSTRUCTION => .Some((SIGILL, 0u32))
+        EXC_FLT_DENORMAL => .Some((SIGFPE, 0x82u32))
+        EXC_FLT_DIVIDE_BY_ZERO => .Some((SIGFPE, 0x83u32))
+        EXC_FLT_INEXACT => .Some((SIGFPE, 0x86u32))
+        EXC_FLT_INVALID_OP => .Some((SIGFPE, 0x81u32))
+        EXC_FLT_OVERFLOW => .Some((SIGFPE, 0x84u32))
+        EXC_FLT_STACK_CHECK => .Some((SIGFPE, 0x8Au32))
+        EXC_FLT_UNDERFLOW => .Some((SIGFPE, 0x85u32))
+        _ => .None
+    }
+}
+
+/// MSVC / UCRT `_seh_filter_exe(exception_num, exception_ptrs)`.
+/// Reads `EXCEPTION_POINTERS.ExceptionRecord` (unaligned-safe), maps hardware
+/// exceptions to `SIGSEGV` / `SIGILL` / `SIGFPE` (+ `_FPE_*` subcode), resets
+/// any installed guest handler to `SIG_DFL` before invoking `(sig, subcode)`,
+/// and returns `-1` (`EXCEPTION_CONTINUE_EXECUTION`) or `0` (`EXCEPTION_CONTINUE_SEARCH`).
+pub fn crt_seh_filter_exe(
+    mut state: CrtState,
+    _code: u32,
+    ptrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if state.destroyed || ptrs_va == 0u64 { return 0i32 }
+    let rec_va = guest_read_u64(ptrs_va) ?? 0u64
+    if rec_va == 0u64 { return 0i32 }
+    let rec_code = guest_read_u32(rec_va) ?? 0u32
+    let .Some((sig, subcode)) = map_exception_to_signal(rec_code) else { return 0i32 }
+    let .Some(slot) = signal_slot(sig) else { return 0i32 }
+    let handler = state.signal_handlers[slot]
+    if handler == SIG_DFL { return 0i32 }
+    if handler == SIG_IGN { return -1i32 }
+    state.signal_handlers[slot] = SIG_DFL
+    let _ = (try x86_eh.GuestDispatch.call_guest4(
+        handler,
+        sig.cast_unsigned().to_u64(),
+        subcode.to_u64(),
+        0u64,
+        0u64,
+    )).is_ok()
+    -1i32
+}
+
+/// MSVC / UCRT `_seh_filter_dll(exception_num, exception_ptrs)`.
+/// Filters only C++ exceptions (`0xE06D7363`), returning `0` otherwise.
+pub fn crt_seh_filter_dll(
+    mut state: CrtState,
+    code: u32,
+    ptrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if code != win32_abi_core.CXX_EXCEPTION { return 0i32 }
+    crt_seh_filter_exe(mut state, code, ptrs_va)
+}
+
+/// MSVCRT `__dllonexit(func, pbegin, pend)`.
+/// Appends `func` to the caller-owned DLL exit-function pointer table delimited
+/// by unaligned guest pointers `*pbegin` and `*pend`, growing it via `realloc`.
+pub fn crt_dllonexit(
+    mut state: CrtState,
+    func_va: u64,
+    begin_va: u64,
+    end_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if state.destroyed || begin_va == 0u64 || end_va == 0u64 || begin_va == end_va {
+        return 0u64
+    }
+    let first = guest_read_u64(begin_va) ?? 0u64
+    let last = guest_read_u64(end_va) ?? 0u64
+    if first == 0u64 || last < first { return 0u64 }
+    let bytes = last - first
+    if (bytes % 8u64) != 0u64 { return 0u64 }
+    let count = bytes / 8u64
+    if count >= std.i32.MAX.to_u64() { return 0u64 }
+    let .Some(next_bytes) = checked_add64(bytes, 8u64) else { return 0u64 }
+    if CrtAllocator.size(first) is .Some(cap) && cap < bytes {
+        return 0u64
+    }
+    let table = crt_realloc(mut state, first, next_bytes)
+    if table == 0u64 { return 0u64 }
+    let .Some(slot_va) = checked_add64(table, bytes) else { return 0u64 }
+    let .Some(new_end) = checked_add64(table, next_bytes) else { return 0u64 }
+    let _ = guest_write_u64(slot_va, func_va)
+    let _ = guest_write_u64(begin_va, table)
+    let _ = guest_write_u64(end_va, new_end)
+    func_va
+}
+
+/// UCRT `_difftime64(time1, time0)`. Rejects negative operands with
+/// `errno = EINVAL` (without invoking the invalid-parameter handler) and `0.0`.
+pub fn crt_difftime64_checked(
+    mut state: CrtState,
+    a: i64,
+    b: i64,
+) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if a < 0i64 || b < 0i64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0.0
+    }
+    (a - b).to_f64()
+}
+
+/// C11 / UCRT `wcstoul(s, endptr, base)` (Win64 32-bit `unsigned long`).
+/// Clamps to `u32.MAX` and sets `errno = ERANGE` on overflow; sets `EINVAL` on
+/// null `s` or invalid base.
+pub fn crt_wcstoul(
+    mut state: CrtState,
+    s_va: u64,
+    endptr_va: u64,
+    base: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0u64 {
+        if endptr_va != 0u64 { let _ = guest_write_u64(endptr_va, 0u64) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0u32
+    }
+    let tmp = wstr_to_narrow_tmp(mut state, s_va)
+    if tmp == 0u64 { return 0u32 }
+    let ep_cell = arena_alloc(mut state, 8u64, 8u64) ?? 0u64
+    let v = crt_strtoul(mut state, tmp, ep_cell, base)
+    if endptr_va != 0u64 {
+        let used = if ep_cell != 0u64 { (guest_read_u64(ep_cell) ?? tmp) - tmp } else { 0u64 }
+        let _ = guest_write_u64(endptr_va, s_va + used * 2u64)
+    }
+    v
+}
+
+/// Return `true` when non-negative finite `abs_val` is an exact halfway value
+/// at `10^(-dec)` whose round-half-to-even result rounded down (away-from-zero
+/// requires incrementing the least significant emitted digit by `1`).
+priv fn f64_ties_even_rounded_down(abs_val: f64, dec: u64) -> bool {
+    let bits = abs_val.to_bits() & 0x7FFF_FFFF_FFFF_FFFFu64
+    let raw_exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if raw_exp == 0x7FFu64 || (raw_exp == 0u64 && frac == 0u64) {
+        return false
+    }
+    let mant: u64 = if raw_exp == 0u64 { frac } else { frac | 0x0010_0000_0000_0000u64 }
+    let exp2: i64 = if raw_exp == 0u64 { -1074i64 } else { raw_exp.cast_signed() - 1023i64 - 52i64 }
+    while (mant & 1u64) == 0u64 {
+        mant = mant >> 1
+        exp2 += 1i64
+    }
+    // `mant * 2^exp2 * 10^dec = (mant * 5^dec) * 2^(exp2 + dec)`.
+    // Exact midpoint iff `exp2 + dec == -1`; since `5^dec == 1 (mod 4)`,
+    // ties-even rounded down iff `(mant & 3) == 1`.
+    if dec > 2048u64 { return false }
+    exp2 == -(dec.cast_signed() + 1i64) && (mant & 3u64) == 1u64
+}
+
+/// Increment a non-negative ASCII decimal string (optional `'.'`) by one unit
+/// in its last digit, returning the incremented byte buffer.
+priv fn increment_decimal_text(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let carry = true
+    let i = raw.len()
+    while i > 0u64 && carry {
+        i -= 1u64
+        let b = raw[i]
+        if b == '.' { continue }
+        if b == '9' {
+            raw[i] = '0'
+        } else {
+            raw[i] = b + 1u8
+            carry = false
+        }
+    }
+    if carry {
+        let out: Vec<u8> = Vec.with_capacity(raw.len() + 1u64)
+        out.push('1')
+        for k in 0u64..raw.len() { out.push(raw[k]) }
+        return out
+    }
+    raw
+}
+
+/// Bounded UCRT `mbstowcs_s` avoiding reads past `min(max_count, dst_units)`.
+priv fn beh_mbstowcs_s(
+    mut state: CrtState,
+    ret_val_va: u64,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    max_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if (dst == 0u64) != (dst_units == 0u64) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    if dst != 0u64 { let _ = guest_write_u16(dst, 0u16) }
+    if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, 0u64) }
+    if dst != 0u64 && max_count == 0u64 {
+        if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, 1u64) }
+        return 0i32
+    }
+    let limit = if dst == 0u64 { 0u64 } else { std.num.min(max_count, dst_units) }
+    if src == 0u64 || (dst != 0u64 && limit > std.i32.MAX.to_u64()) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    let cp = state.active_lc_cp
+    let truncate = max_count == CRT_TRUNCATE
+    let cap: u64 = if dst == 0u64 {
+        1_048_576u64
+    } else if truncate {
+        dst_units - 1u64
+    } else {
+        limit
+    }
+    if cp == 65001u32 {
+        return beh_mbstowcs_s_utf8(mut state, ret_val_va, dst, dst_units, src, cap, truncate)
+    }
+    // C locale / single-byte codepage: 1 byte -> 1 UTF-16 code unit.
+    let used: u64 = 0u64
+    let hit_nul = false
+    while used < cap {
+        let b = guest_read_u8(src + used) ?? 0u8
+        if b == 0u8 {
+            hit_nul = true
+            break
+        }
+        if dst != 0u64 {
+            let _ = guest_write_u16(dst + used * 2u64, b.to_u16())
+        }
+        used += 1u64
+    }
+    if dst != 0u64 {
+        if used == dst_units {
+            let _ = guest_write_u16(dst, 0u16)
+            let _ = crt_set_errno(mut state, ERANGE)
+            crt_invalid_parameter_noinfo(state)
+            return ERANGE
+        }
+        let _ = guest_write_u16(dst + used * 2u64, 0u16)
+    }
+    if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, used + 1u64) }
+    if dst != 0u64 && truncate && !hit_nul {
+        let next = guest_read_u8(src + used) ?? 0u8
+        if next != 0u8 { return STRUNCATE }
+    }
+    0i32
+}
+
+priv fn decode_one_utf8_at(
+    src: u64,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+    let b0 = guest_read_u8(src) ?? 0u8
+    if b0 == 0u8 { return .Some((0u32, 0u64)) }
+    if b0 < 0x80u8 { return .Some((b0.to_u32(), 1u64)) }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        let b1 = guest_read_u8(src + 1u64) ?? 0u8
+        if (b1 & 0xC0u8) != 0x80u8 { return .None }
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+        return .Some((cp, 2u64))
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        let b1 = guest_read_u8(src + 1u64) ?? 0u8
+        let b2 = guest_read_u8(src + 2u64) ?? 0u8
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return .None }
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12) | ((b1 & 0x3Fu8).to_u32() << 6) | (b2 & 0x3Fu8).to_u32()
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return .None }
+        return .Some((cp, 3u64))
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        let b1 = guest_read_u8(src + 1u64) ?? 0u8
+        let b2 = guest_read_u8(src + 2u64) ?? 0u8
+        let b3 = guest_read_u8(src + 3u64) ?? 0u8
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return .None }
+        let cp = ((b0 & 0x07u8).to_u32() << 18) | ((b1 & 0x3Fu8).to_u32() << 12)
+            | ((b2 & 0x3Fu8).to_u32() << 6) | (b3 & 0x3Fu8).to_u32()
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 { return .None }
+        return .Some((cp, 4u64))
+    }
+    .None
+}
+
+priv fn beh_mbstowcs_s_utf8(
+    mut state: CrtState,
+    ret_val_va: u64,
+    dst: u64,
+    dst_units: u64,
+    src: u64,
+    cap: u64,
+    truncate: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let used: u64 = 0u64
+    let off: u64 = 0u64
+    let hit_nul = false
+    let truncated_mid = false
+    while used < cap {
+        let .Some((cp, width)) = decode_one_utf8_at(src + off) else {
+            if dst != 0u64 { let _ = guest_write_u16(dst, 0u16) }
+            let _ = crt_set_errno(mut state, EILSEQ)
+            return EILSEQ
+        }
+        if width == 0u64 { hit_nul = true; break }
+        let need_u: u64 = if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+        if used + need_u > cap {
+            truncated_mid = true
+            break
+        }
+        if dst != 0u64 {
+            if need_u == 1u64 {
+                let _ = guest_write_u16(dst + used * 2u64, cp.to_u16())
+            } else {
+                let adj = cp - 0x10000u32
+                let _ = guest_write_u16(dst + used * 2u64, (0xD800u32 + (adj >> 10)).to_u16())
+                let _ = guest_write_u16(dst + (used + 1u64) * 2u64, (0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+            }
+        }
+        used += need_u
+        off += width
+    }
+    if dst != 0u64 {
+        if used == dst_units || (truncated_mid && !truncate) {
+            let _ = guest_write_u16(dst, 0u16)
+            let _ = crt_set_errno(mut state, ERANGE)
+            crt_invalid_parameter_noinfo(state)
+            return ERANGE
+        }
+        let _ = guest_write_u16(dst + used * 2u64, 0u16)
+    }
+    if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, used + 1u64) }
+    if dst != 0u64 && truncate && !hit_nul {
+        let next = guest_read_u8(src + off) ?? 0u8
+        if next != 0u8 { return STRUNCATE }
+    }
+    0i32
+}
+
+/// Bounded UCRT `wcstombs_s` avoiding reads past `min(max_count, dst_bytes)`.
+priv fn beh_wcstombs_s(
+    mut state: CrtState,
+    ret_val_va: u64,
+    dst: u64,
+    dst_bytes: u64,
+    src: u64,
+    max_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if (dst == 0u64) != (dst_bytes == 0u64) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    if dst != 0u64 { let _ = guest_write_u8(dst, 0u8) }
+    if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, 0u64) }
+    if dst != 0u64 && max_count == 0u64 {
+        if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, 1u64) }
+        return 0i32
+    }
+    let limit = if dst == 0u64 { 0u64 } else { std.num.min(max_count, dst_bytes) }
+    if src == 0u64 || (dst != 0u64 && limit > std.i32.MAX.to_u64()) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        crt_invalid_parameter_noinfo(state)
+        return EINVAL
+    }
+    let cp = state.active_lc_cp
+    let truncate = max_count == CRT_TRUNCATE
+    let cap: u64 = if dst == 0u64 {
+        1_048_576u64
+    } else if truncate {
+        dst_bytes - 1u64
+    } else {
+        limit
+    }
+    let used: u64 = 0u64
+    let si: u64 = 0u64
+    let hit_nul = false
+    let truncated_mid = false
+    while used < cap {
+        let w = guest_read_u16(src + si * 2u64) ?? 0u16
+        if w == 0u16 { hit_nul = true; break }
+        if cp != 65001u32 {
+            if w > 0xFFu16 {
+                if dst != 0u64 { let _ = guest_write_u8(dst, 0u8) }
+                let _ = crt_set_errno(mut state, EILSEQ)
+                return EILSEQ
+            }
+            if dst != 0u64 { let _ = guest_write_u8(dst + used, w.to_u8()) }
+            used += 1u64
+            si += 1u64
+        } else {
+            let scalar: u32 = w.to_u32()
+            let step: u64 = 1u64
+            if scalar >= 0xD800u32 && scalar <= 0xDBFFu32 {
+                let lo = (guest_read_u16(src + (si + 1u64) * 2u64) ?? 0u16).to_u32()
+                if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                    if dst != 0u64 { let _ = guest_write_u8(dst, 0u8) }
+                    let _ = crt_set_errno(mut state, EILSEQ)
+                    return EILSEQ
+                }
+                scalar = 0x10000u32 + ((scalar - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                step = 2u64
+            } else if scalar >= 0xDC00u32 && scalar <= 0xDFFFu32 {
+                if dst != 0u64 { let _ = guest_write_u8(dst, 0u8) }
+                let _ = crt_set_errno(mut state, EILSEQ)
+                return EILSEQ
+            }
+            let tmp = ""
+            std.text.push_scalar(mut tmp, scalar)
+            let enc = std.bytes.of_str(tmp)
+            if used + enc.len() > cap {
+                truncated_mid = true
+                break
+            }
+            if dst != 0u64 {
+                for k in 0u64..enc.len() { let _ = guest_write_u8(dst + used + k, enc[k]) }
+            }
+            used += enc.len()
+            si += step
+        }
+    }
+    if dst != 0u64 {
+        if used == dst_bytes || (truncated_mid && !truncate) {
+            let _ = guest_write_u8(dst, 0u8)
+            let _ = crt_set_errno(mut state, ERANGE)
+            crt_invalid_parameter_noinfo(state)
+            return ERANGE
+        }
+        let _ = guest_write_u8(dst + used, 0u8)
+    }
+    if ret_val_va != 0u64 { let _ = guest_write_u64(ret_val_va, used + 1u64) }
+    if dst != 0u64 && truncate && !hit_nul {
+        let next = guest_read_u16(src + si * 2u64) ?? 0u16
+        if next != 0u16 { return STRUNCATE }
+    }
+    0i32
+}
+
+priv fn crt_realloc_outcome(
+    mut state: CrtState,
+    ptr: u64,
+    new_size: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    if ptr == 0u64 {
+        if new_size > CRT_HEAP_MAXREQ {
+            let _ = crt_set_errno(mut state, ENOMEM)
+            return .Return64(0u64)
+        }
+        return crt_malloc_outcome(mut state, new_size)
+    }
+    if new_size == 0u64 {
+        return .Return64(crt_realloc(mut state, ptr, 0u64))
+    }
+    if new_size > CRT_HEAP_MAXREQ {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return .Return64(0u64)
+    }
+    let attempt: u32 = 0u32
+    while attempt < MAX_NEW_HANDLER_RETRIES {
+        let out = crt_realloc(mut state, ptr, new_size)
+        if out != 0u64 { return .Return64(out) }
+        if state.destroyed || state.new_mode == 0i32 || state.new_handler == 0u64 {
+            return .Return64(0u64)
+        }
+        if crt_callnewh(state, new_size) == 0i32 {
+            let _ = crt_set_errno(mut state, ENOMEM)
+            return .Return64(0u64)
+        }
+        attempt += 1u32
+    }
+    let _ = crt_set_errno(mut state, ENOMEM)
+    .Return64(0u64)
+}
+
+priv fn crt_recalloc_outcome(
+    mut state: CrtState,
+    ptr: u64,
+    num: u64,
+    size: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator, x86_eh.GuestDispatch } {
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return .Return64(0u64)
+    }
+    if total > CRT_HEAP_MAXREQ {
+        let _ = crt_set_errno(mut state, ENOMEM)
+        return .Return64(0u64)
+    }
+    if total == 0u64 {
+        return .Return64(crt_recalloc(mut state, ptr, num, size))
+    }
+    let attempt: u32 = 0u32
+    while attempt < MAX_NEW_HANDLER_RETRIES {
+        let out = crt_recalloc(mut state, ptr, num, size)
+        if out != 0u64 { return .Return64(out) }
+        if state.destroyed || state.new_mode == 0i32 || state.new_handler == 0u64 {
+            return .Return64(0u64)
+        }
+        if crt_callnewh(state, total) == 0i32 {
+            let _ = crt_set_errno(mut state, ENOMEM)
+            return .Return64(0u64)
+        }
+        attempt += 1u32
+    }
+    let _ = crt_set_errno(mut state, ENOMEM)
+    .Return64(0u64)
+}
+
+priv fn ret_sec_str(state: CrtState, rc: i32) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if rc != 0i32 && rc != STRUNCATE {
+        crt_invalid_parameter_noinfo(state)
+    }
+    ret_i32(rc)
+}
+
+priv fn is_bad_int_parse_args(s: u64, base: i32) -> bool {
+    s == 0u64 || (base != 0i32 && (base < 2i32 || base > 36i32))
+}
+
+priv fn dispatch_crt_beh_time(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<CrtCallOutcome> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    match id {
+        EXP_GMTIME64 => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return64(0u64))
+            }
+            .Some(.Return64(crt_gmtime64(mut state, args.rcx)))
+        }
+        EXP_LOCALTIME64 => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return64(0u64))
+            }
+            .Some(.Return64(crt_localtime64(mut state, args.rcx)))
+        }
+        EXP_GMTIME64_S => {
+            let (rc, inv) = beh_gmtime64_s_inner(mut state, args.rcx, args.rdx)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(rc))
+        }
+        EXP_LOCALTIME64_S => {
+            let (rc, inv) = beh_localtime64_s_inner(mut state, args.rcx, args.rdx)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(rc))
+        }
+        EXP_MKGMTIME64 => {
+            let (t, inv) = beh_mktime64_inner(mut state, args.rcx, true)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(t.cast_unsigned()))
+        }
+        EXP_MKTIME64 => {
+            let (t, inv) = beh_mktime64_inner(mut state, args.rcx, false)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(t.cast_unsigned()))
+        }
+        EXP_STRFTIME => {
+            let (n, inv) = beh_strftime_checked(mut state, args.rcx, args.rdx, args.r8, args.r9, 0u64, false)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(n))
+        }
+        EXP_U_STRFTIME => {
+            let (n, inv) = beh_strftime_checked(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), true)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(n))
+        }
+        EXP_WCSFTIME => {
+            let (n, inv) = beh_wcsftime_checked(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), true)
+            if inv { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(n))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_crt_beh_str_conv(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<CrtCallOutcome> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    match id {
+        EXP_MEMMOVE_S => .Some(ret_sec_str(state, crt_memmove_s(mut state, args.rcx, args.rdx, args.r8, args.r9)))
+        EXP_STRCPY_S => .Some(ret_sec_str(state, crt_strcpy_s(mut state, args.rcx, args.rdx, args.r8)))
+        EXP_STRCAT_S => .Some(ret_sec_str(state, crt_strcat_s(mut state, args.rcx, args.rdx, args.r8)))
+        EXP_STRNCPY_S => .Some(ret_sec_str(state, crt_strncpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9)))
+        EXP_STRNCAT_S => .Some(ret_sec_str(state, crt_strncat_s(mut state, args.rcx, args.rdx, args.r8, args.r9)))
+        EXP_WCSCPY_S => .Some(ret_sec_str(state, crt_wcscpy_s(mut state, args.rcx, args.rdx, args.r8)))
+        EXP_WCSCAT_S => .Some(ret_sec_str(state, crt_wcscat_s(mut state, args.rcx, args.rdx, args.r8)))
+        EXP_WCSNCPY_S => .Some(ret_sec_str(state, crt_wcsncpy_s(mut state, args.rcx, args.rdx, args.r8, args.r9)))
+        EXP_WCSNCAT_S => .Some(ret_sec_str(state, crt_wcsncat_s(mut state, args.rcx, args.rdx, args.r8, args.r9)))
+        EXP_STRICMP | EXP_WCSICMP => {
+            if args.rcx == 0u64 || args.rdx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(std.i32.MAX))
+            }
+            .None
+        }
+        EXP_STRNICMP | EXP_WCSNICMP => {
+            if args.r8 > 0u64 && (args.rcx == 0u64 || args.rdx == 0u64) {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(std.i32.MAX))
+            }
+            .None
+        }
+        EXP_ATOI | EXP_ATOL => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(0i32))
+            }
+            .Some(ret_i32(crt_strtol(mut state, args.rcx, 0u64, 10i32)))
+        }
+        EXP_STRTOL => {
+            let r = crt_strtol(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_STRTOUL => {
+            let r = crt_strtoul(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return(r))
+        }
+        EXP_STRTOLL | EXP_STRTOI64 => {
+            let r = crt_strtoll(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(r.cast_unsigned()))
+        }
+        EXP_STRTOULL | EXP_STRTOUI64 => {
+            let r = crt_strtoull(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(r))
+        }
+        EXP_WCSTOUL => {
+            let r = crt_wcstoul(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return(r))
+        }
+        EXP_WCSTOI64 => {
+            let r = crt_wcstoi64(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(r.cast_unsigned()))
+        }
+        EXP_WCSTOUI64 => {
+            let r = crt_wcstoui64(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if is_bad_int_parse_args(args.rcx, args.i32(2u64)) { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(r))
+        }
+        EXP_STRERROR_S => {
+            let r = crt_strerror_s(mut state, args.rcx, args.rdx, args.i32(2u64))
+            if r == EINVAL { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_crt_beh_stdio(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<CrtCallOutcome> needs { port_guest_mem.GuestMemSys, CrtStdio, x86_eh.GuestDispatch } {
+    match id {
+        EXP_PUTS | EXP_CPUTS => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EOF))
+            }
+            .None
+        }
+        EXP_FPUTS => {
+            if args.rcx == 0u64 || args.rdx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EOF))
+            }
+            .None
+        }
+        EXP_FPUTC | EXP_PUTC => {
+            if args.rdx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EOF))
+            }
+            .None
+        }
+        EXP_FPUTWC => {
+            if args.rdx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return(WEOF_U16.to_u32()))
+            }
+            .None
+        }
+        EXP_FCLOSE => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EOF))
+            }
+            .None
+        }
+        EXP_SETVBUF => {
+            let mode = args.i32(2u64)
+            if args.rcx == 0u64 || (mode != 0i32 && mode != 4i32 && mode != 64i32) {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(-1i32))
+            }
+            .None
+        }
+        EXP_WCHDIR | EXP_ACCESS | EXP_WACCESS => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                let _ = crt_set_doserrno(mut state, 0u32)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(-1i32))
+            }
+            .None
+        }
+        EXP_STDIO_COMMON_VSSCANF | EXP_STDIO_COMMON_VSWSCANF => {
+            if args.rdx == 0u64 || args.r9 == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EOF))
+            }
+            .None
+        }
+        EXP_STDIO_COMMON_VSPRINTF | EXP_STDIO_COMMON_VSPRINTF_3 => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vsprintf(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64),
+            )
+            if r < 0i32 && (state.last_fmt_invalid_param || (args.rdx == 0u64 && args.r8 != 0u64)) {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VSPRINTF_S | EXP_STDIO_COMMON_VSPRINTF_S_3 => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vsprintf_s(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64),
+            )
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VSNPRINTF_S => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vsnprintf_s(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64), args.arg(6u64),
+            )
+            if r < 0i32 && (state.last_fmt_invalid_param || args.rdx == 0u64 || args.r8 == 0u64 || args.arg(4u64) == 0u64) {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VSWPRINTF => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vswprintf(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64),
+            )
+            if r < 0i32 && (state.last_fmt_invalid_param || (args.rdx == 0u64 && args.r8 != 0u64)) {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VSWPRINTF_S => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vswprintf_s(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64),
+            )
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VSNWPRINTF_S => {
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vsnwprintf_s(
+                mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64), args.arg(5u64), args.arg(6u64),
+            )
+            if r < 0i32 && (state.last_fmt_invalid_param || args.rdx == 0u64 || args.r8 == 0u64 || args.arg(4u64) == 0u64) {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VFPRINTF | EXP_STDIO_COMMON_VFPRINTF_3 | EXP_STDIO_COMMON_VFPRINTF_S => {
+            if args.rdx == 0u64 || args.r8 == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(-1i32))
+            }
+            state.last_fmt_invalid_param = false
+            let r = if id == EXP_STDIO_COMMON_VFPRINTF_S {
+                crt_stdio_common_vfprintf_s(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64))
+            } else {
+                crt_stdio_common_vfprintf(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64))
+            }
+            if r < 0i32 && state.last_fmt_invalid_param { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_STDIO_COMMON_VFWPRINTF => {
+            if args.rdx == 0u64 || args.r8 == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(-1i32))
+            }
+            state.last_fmt_invalid_param = false
+            let r = crt_stdio_common_vfwprintf(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4u64))
+            if r < 0i32 && state.last_fmt_invalid_param { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_crt_beh_override(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<CrtCallOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    CrtAllocator,
+    CrtStdio,
+    x86_eh.GuestDispatch,
+} {
+    if dispatch_crt_beh_time(mut state, id, args) is .Some(out) { return .Some(out) }
+    if dispatch_crt_beh_str_conv(mut state, id, args) is .Some(out) { return .Some(out) }
+    if dispatch_crt_beh_stdio(mut state, id, args) is .Some(out) { return .Some(out) }
+    match id {
+        EXP_GETPID => .Some(.Return(crt_getpid()))
+        EXP_SET_ERROR_MODE => {
+            let r = crt_set_error_mode(mut state, args.i32(0u64))
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_ISATTY => {
+            let fd = args.i32(0u64)
+            let r = crt_isatty(mut state, fd)
+            if fd < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_SETMODE => {
+            let r = crt_setmode(mut state, args.i32(0u64), args.i32(1u64))
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_SEH_FILTER_DLL => .Some(ret_i32(crt_seh_filter_dll(mut state, args.u32(0u64), args.rdx)))
+        EXP_SEH_FILTER_EXE => .Some(ret_i32(crt_seh_filter_exe(mut state, args.u32(0u64), args.rdx)))
+        EXP_DLLONEXIT => .Some(.Return64(crt_dllonexit(mut state, args.rcx, args.rdx, args.r8)))
+        EXP_REALLOC => .Some(crt_realloc_outcome(mut state, args.rcx, args.rdx))
+        EXP_RECALLOC => .Some(crt_recalloc_outcome(mut state, args.rcx, args.rdx, args.r8))
+        EXP_ALIGNED_MALLOC => {
+            let r = crt_aligned_malloc(mut state, args.rcx, args.rdx)
+            if r == 0u64 && (args.rcx == 0u64 || !is_power_of_two(args.rdx) || args.rdx > MAX_ALIGNED_ALLOC) {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(.Return64(r))
+        }
+        EXP_ALIGNED_REALLOC => {
+            let bad_arg = !is_power_of_two(args.r8) || args.r8 > MAX_ALIGNED_ALLOC
+                || (args.rcx == 0u64 && args.rdx == 0u64)
+            let r = crt_aligned_realloc(mut state, args.rcx, args.rdx, args.r8)
+            if r == 0u64 && bad_arg {
+                crt_invalid_parameter_noinfo(state)
+            }
+            .Some(.Return64(r))
+        }
+        EXP_QSORT | EXP_QSORT_S => {
+            if args.r8 == 0u64 || args.r9 == 0u64 || (args.rcx == 0u64 && args.rdx != 0u64) {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return(0u32))
+            }
+            .None
+        }
+        EXP_BSEARCH => {
+            if args.r9 == 0u64 || args.arg(4u64) == 0u64 || (args.rdx == 0u64 && args.r8 != 0u64) {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return64(0u64))
+            }
+            .None
+        }
+        EXP_SET_FMODE => {
+            let r = crt_set_fmode(mut state, args.i32(0u64))
+            if r == EINVAL { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_GET_FMODE => {
+            let r = crt_get_fmode(mut state, args.rcx)
+            if r == EINVAL { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_CONFIGTHREADLOCALE => {
+            let r = crt_configthreadlocale(mut state, args.i32(0u64))
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_SET_NEW_MODE | EXP_MANGLED_SET_NEW_MODE => {
+            let r = crt_set_new_mode(mut state, args.i32(0u64))
+            if r < 0i32 { crt_invalid_parameter_noinfo(state) }
+            .Some(ret_i32(r))
+        }
+        EXP_SIGNAL => {
+            let r = crt_signal(mut state, args.i32(0u64), args.rdx)
+            if r == SIG_ERR { crt_invalid_parameter_noinfo(state) }
+            .Some(.Return64(r))
+        }
+        EXP_RAISE => {
+            if signal_slot(args.i32(0u64)).is_none() {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(-1i32))
+            }
+            .None
+        }
+        EXP_BEGINTHREAD => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return64(std.u64.MAX))
+            }
+            .None
+        }
+        EXP_BEGINTHREADEX => {
+            if args.r8 == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(.Return64(0u64))
+            }
+            .None
+        }
+        EXP_RAND_S => {
+            if args.rcx == 0u64 {
+                let _ = crt_set_errno(mut state, EINVAL)
+                crt_invalid_parameter_noinfo(state)
+                return .Some(ret_i32(EINVAL))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn dispatch_crt_beh_xmm_override(
+    mut state: CrtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<CrtDispatchResult> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if id == EXP_DIFFTIME64 {
+        let v = crt_difftime64_checked(mut state, args.rcx.cast_signed(), args.rdx.cast_signed())
+        return .Some(xmm_result(v.to_bits()))
+    }
+    if args.rcx == 0u64 {
+        if id == EXP_STRTOD || id == EXP_STRTOF || id == EXP_WCSTOD || id == EXP_WCSTOF {
+            if args.rdx != 0u64 { let _ = guest_write_u64(args.rdx, 0u64) }
+            let _ = crt_set_errno(mut state, EINVAL)
+            crt_invalid_parameter_noinfo(state)
+            return .Some(xmm_result(0u64))
+        }
+        if id == EXP_ATOF || id == EXP_WTOF {
+            let _ = crt_set_errno(mut state, EINVAL)
+            crt_invalid_parameter_noinfo(state)
+            return .Some(xmm_result(0u64))
+        }
+    }
+    .None
+}

@@ -829,6 +829,13 @@ pub fn crt_cxx_frame_handler4_stateless_with_active(
     let cur_state = x86_eh.fh4_select_current_state(dc.scope_index, override_state, ip_state)
 
     if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
+        if fi.is_ehs()
+            && exc.code != win32_abi_core.CXX_EXCEPTION
+            && exc.code != STATUS_UNWIND_CONSOLIDATE_U32
+            && exc.code != STATUS_LONGJMP_U32
+        {
+            return .ContinueSearch
+        }
         if fi.has_unwind_map() && fi.disp_unwind_map != 0 && cur_state >= 0 {
             let target_state: i32 = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32 {
                 if exc.code == STATUS_UNWIND_CONSOLIDATE_U32 && exc.number_parameters >= 4u32 {
@@ -944,6 +951,7 @@ pub fn crt_cxx_frame_handler4_with_state(
     disp_ctx_va: u64,
 ) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
     let (a_obj, a_ti, a_base, fb_base) = peek_active_and_fallback_base(state, exc_rec_va)
+    let bumped_throw = begin_seh_unwind_throw(mut state, exc_rec_va)
     let action = crt_cxx_frame_handler4_stateless_with_active(
         exc_rec_va,
         establisher_frame,
@@ -954,6 +962,9 @@ pub fn crt_cxx_frame_handler4_with_state(
         a_base,
         fb_base,
     )
+    if bumped_throw {
+        let _ = crt_cxx_dec_processing_throw(mut state)
+    }
     record_and_lower_cxx_action(mut state, move action, true)
 }
 
@@ -1018,6 +1029,13 @@ pub fn crt_cxx_frame_handler3_stateless_with_active(
 
     let is_unwinding = (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32
     if is_unwinding {
+        if fi.is_ehs()
+            && exc.code != win32_abi_core.CXX_EXCEPTION
+            && exc.code != STATUS_UNWIND_CONSOLIDATE_U32
+            && exc.code != STATUS_LONGJMP_U32
+        {
+            return .ContinueSearch
+        }
         let cur_state: i32 = if dc.scope_index != 0u32 {
             std.u32.wrapping_sub(dc.scope_index, 2u32).cast_signed()
         } else if override_state is .Some(ov) {
@@ -1223,6 +1241,24 @@ priv fn record_and_lower_cxx_action(
     }
 }
 
+priv fn begin_seh_unwind_throw(
+    mut state: CrtState,
+    exc_rec_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || exc_rec_va == 0u64 { return false }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return false }
+    if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) == 0u32 { return false }
+    if exc.code == win32_abi_core.CXX_EXCEPTION || exc.code == STATUS_LONGJMP_U32 { return false }
+    if exc.code == STATUS_UNWIND_CONSOLIDATE_U32 && exc.number_parameters >= 2u32 {
+        let orig_va = exc.information[1]
+        if orig_va != 0u64 && (guest_read_u32(orig_va) ?? 0u32) == win32_abi_core.CXX_EXCEPTION {
+            return false
+        }
+    }
+    let _ = crt_cxx_inc_processing_throw(mut state)
+    true
+}
+
 /// State-aware MSVC C++ Frame Handler 3 (`__CxxFrameHandler3` / `2` / `1`)
 /// returning a rich `CxxFrameAction` (resolving rethrows and registered module
 /// bases from `state`).
@@ -1237,7 +1273,8 @@ pub fn crt_cxx_frame_handler3_action(
         return .ContinueSearch
     }
     let (a_obj, a_ti, a_base, fb_base) = peek_active_and_fallback_base(state, exc_rec_va)
-    crt_cxx_frame_handler3_stateless_with_active(
+    let bumped_throw = begin_seh_unwind_throw(mut state, exc_rec_va)
+    let action = crt_cxx_frame_handler3_stateless_with_active(
         exc_rec_va,
         establisher_frame,
         ctx_va,
@@ -1247,6 +1284,10 @@ pub fn crt_cxx_frame_handler3_action(
         a_base,
         fb_base,
     )
+    if bumped_throw {
+        let _ = crt_cxx_dec_processing_throw(mut state)
+    }
+    action
 }
 
 /// State-aware MSVC C++ Frame Handler 3 (`__CxxFrameHandler3` / `2` / `1`)

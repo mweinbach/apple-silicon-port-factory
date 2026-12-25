@@ -1,0 +1,370 @@
+/// Clean-room MIT/Apache-2.0 locale layout, BMP wide-character classification,
+/// and live `environ` lookup helpers for `win32_crt`.
+///
+/// Implements Win64 UCRT `__crt_locale_data_public` (16-byte prefix: `pctype`,
+/// `mb_cur_max`, `lc_codepage`), `threadmbcinfostruct` (544-byte layout),
+/// BMP `wctype` bit masks matching `GetStringTypeW(CT_CTYPE1)`, and live
+/// `*__p__environ()` scanning for `getenv` / `getenv_s`.
+namespace win32_crt
+
+priv const CT_ALPHA_BIT: u16 = 0x0100u16
+priv const CT_LEADBYTE: u16 = 0x8000u16
+
+priv const MBCINFO_BYTES: u64 = 544u64
+priv const MBCINFO_OFF_MBCTYPE: u64 = 27u64
+priv const MBCINFO_OFF_MBCASEMAP: u64 = 284u64
+priv const MB_UPPER_BIT: u8 = 0x01u8
+priv const MB_LOWER_BIT: u8 = 0x02u8
+priv const MB_LEAD_BIT: u8 = 0x04u8
+priv const MB_TRAIL_BIT: u8 = 0x08u8
+priv const MB_KANA_BIT: u8 = 0x10u8
+priv const MB_PUNCT_BIT: u8 = 0x20u8
+
+priv const LOCDATA_BYTES: u64 = 16u64
+priv const MAX_LIVE_ENV_SCAN: u64 = 65_536u64
+
+/// Normalized codepage, maximum multibyte width, and LCID for a locale name.
+@derive(Copy, Eq)
+priv struct LocaleSpec {
+    cp: u32
+    max_char: i32
+    lcid: u32
+}
+
+/// Clean-room ASCII UCRT `_pctype` / `_wctype` mask (horizontal tab carries
+/// `_SPACE | _CONTROL` without `_BLANK`, matching UCRT `iswprint('\t') == 0`).
+priv fn ascii_wctype_mask(c: u32) -> u16 {
+    if c >= 0x41u32 && c <= 0x46u32 { return CT_UPPER | CT_HEX | CT_ALPHA_BIT }
+    if c >= 0x47u32 && c <= 0x5Au32 { return CT_UPPER | CT_ALPHA_BIT }
+    if c >= 0x61u32 && c <= 0x66u32 { return CT_LOWER | CT_HEX | CT_ALPHA_BIT }
+    if c >= 0x67u32 && c <= 0x7Au32 { return CT_LOWER | CT_ALPHA_BIT }
+    if c >= 0x30u32 && c <= 0x39u32 { return CT_DIGIT | CT_HEX }
+    if c == 0x20u32 { return CT_SPACE | CT_BLANK }
+    if c >= 0x09u32 && c <= 0x0Du32 { return CT_SPACE | CT_CONTROL }
+    if c < 0x20u32 || c == 0x7Fu32 { return CT_CONTROL }
+    if c <= 0x7Fu32 { return CT_PUNCT }
+    0u16
+}
+
+/// Clean-room UCRT BMP `_wctype` classification mask for a UTF-16 code unit.
+priv fn wctype_mask_u16(c: u16) -> u16 {
+    if c < 0x80u16 {
+        return ascii_wctype_mask(c.to_u32())
+    }
+    if c == 0x85u16 { return CT_CONTROL | CT_SPACE }
+    if c <= 0x9Fu16 { return CT_CONTROL }
+    if c == 0xA0u16 { return CT_SPACE }
+    if c == 0xAAu16 || c == 0xB5u16 || c == 0xBAu16 { return CT_ALPHA_BIT | CT_LOWER | CT_PUNCT }
+    if c == 0xADu16 { return CT_CONTROL | CT_PUNCT }
+    if c == 0xB2u16 || c == 0xB3u16 || c == 0xB9u16 { return CT_PUNCT | CT_DIGIT }
+    if c <= 0xBFu16 || c == 0xD7u16 || c == 0xF7u16 { return CT_PUNCT }
+    if c >= 0xC0u16 && c <= 0xDEu16 { return CT_ALPHA_BIT | CT_UPPER }
+    if c >= 0xDFu16 && c <= 0xFFu16 { return CT_ALPHA_BIT | CT_LOWER }
+    if c == 0xFFFFu16 { return 0u16 }
+    if c == 0x3000u16 { return CT_SPACE | CT_BLANK }
+    if c == 0x1680u16 || (c >= 0x2000u16 && c <= 0x200Au16)
+        || c == 0x2028u16 || c == 0x2029u16 || c == 0x202Fu16 || c == 0x205Fu16
+    {
+        return CT_SPACE
+    }
+    if (c >= 0x0391u16 && c <= 0x03A1u16) || (c >= 0x03A3u16 && c <= 0x03ABu16)
+        || (c >= 0x0400u16 && c <= 0x042Fu16)
+    {
+        return CT_ALPHA_BIT | CT_UPPER
+    }
+    if (c >= 0x03B1u16 && c <= 0x03CBu16) || (c >= 0x0430u16 && c <= 0x045Fu16) {
+        return CT_ALPHA_BIT | CT_LOWER
+    }
+    if (c >= 0x3041u16 && c <= 0x3096u16) || (c >= 0x30A1u16 && c <= 0x30FAu16)
+        || (c >= 0x4E00u16 && c <= 0x9FFFu16) || (c >= 0xAC00u16 && c <= 0xD7A3u16)
+    {
+        return CT_ALPHA_BIT
+    }
+    0u16
+}
+
+priv fn is_cp932_lead(b: u8) -> bool {
+    (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8)
+}
+
+priv fn is_cp932_trail(b: u8) -> bool {
+    (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0x80u8 && b <= 0xFCu8)
+}
+
+priv fn parse_locale_spec(raw: [u8]) -> Option<LocaleSpec> {
+    if raw.is_empty()
+        || bytes_eq_ascii_ci(raw, "C")
+        || bytes_eq_ascii_ci(raw, "POSIX")
+    {
+        return .Some(LocaleSpec { cp: 0u32, max_char: 1i32, lcid: 0u32 })
+    }
+    if bytes_eq_ascii_ci(raw, "C.UTF-8")
+        || bytes_eq_ascii_ci(raw, "C.UTF8")
+        || bytes_eq_ascii_ci(raw, ".UTF8")
+        || bytes_eq_ascii_ci(raw, ".UTF-8")
+        || bytes_eq_ascii_ci(raw, "en_US.UTF-8")
+        || bytes_eq_ascii_ci(raw, ".65001")
+    {
+        return .Some(LocaleSpec { cp: 65001u32, max_char: 4i32, lcid: 0x0409u32 })
+    }
+    if bytes_eq_ascii_ci(raw, "en-US")
+        || bytes_eq_ascii_ci(raw, "English_United States.1252")
+        || bytes_eq_ascii_ci(raw, ".1252")
+    {
+        return .Some(LocaleSpec { cp: 1252u32, max_char: 1i32, lcid: 0x0409u32 })
+    }
+    if bytes_eq_ascii_ci(raw, "de-DE")
+        || bytes_eq_ascii_ci(raw, "German_Germany.1252")
+    {
+        return .Some(LocaleSpec { cp: 1252u32, max_char: 1i32, lcid: 0x0407u32 })
+    }
+    if bytes_eq_ascii_ci(raw, "ja-JP")
+        || bytes_eq_ascii_ci(raw, "Japanese_Japan.932")
+        || bytes_eq_ascii_ci(raw, ".932")
+    {
+        return .Some(LocaleSpec { cp: 932u32, max_char: 2i32, lcid: 0x0411u32 })
+    }
+    .None
+}
+
+priv fn ensure_cp_pctype(mut state: CrtState, cp: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cp == 0u32 {
+        return crt_pctype_func(mut state)
+    }
+    if state.cp_pctype_cache.lookup(cp) is .Some(va) {
+        return va
+    }
+    let .Some(base) = arena_alloc(mut state, 257u64 * 2u64, 16u64) else { return 0u64 }
+    let _ = guest_write_u16(base, 0u16)
+    for b in 0u32..256u32 {
+        let mask: u16 = if b < 0x80u32 {
+            ascii_wctype_mask(b)
+        } else if cp == 65001u32 {
+            if b >= 0xC2u32 && b <= 0xF4u32 { CT_LEADBYTE } else { 0u16 }
+        } else if cp == 932u32 {
+            let bu = b.to_u8()
+            if is_cp932_lead(bu) {
+                CT_LEADBYTE
+            } else if bu >= 0xA1u8 && bu <= 0xA5u8 {
+                CT_PUNCT
+            } else if bu >= 0xA6u8 && bu <= 0xDFu8 {
+                CT_ALPHA_BIT
+            } else {
+                0u16
+            }
+        } else if cp == 1252u32 {
+            if b == 0x80u32 || (b >= 0x82u32 && b <= 0x9Fu32) {
+                if b == 0x8Au32 || b == 0x8Cu32 || b == 0x8Eu32 || b == 0x9Fu32 {
+                    CT_ALPHA_BIT | CT_UPPER
+                } else if b == 0x9Au32 || b == 0x9Cu32 || b == 0x9Eu32 {
+                    CT_ALPHA_BIT | CT_LOWER
+                } else {
+                    CT_PUNCT
+                }
+            } else {
+                wctype_mask_u16(b.to_u16())
+            }
+        } else {
+            0u16
+        }
+        let _ = guest_write_u16(base + (b.to_u64() + 1u64) * 2u64, mask)
+    }
+    let table_va = base + 2u64
+    state.cp_pctype_cache.insert(cp, table_va)
+    table_va
+}
+
+priv fn ensure_locinfo_for_spec(
+    mut state: CrtState,
+    spec: LocaleSpec,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if spec.cp == 0u32 && state.c_locinfo_va != 0u64 {
+        return state.c_locinfo_va
+    }
+    if state.cp_locinfo_cache.lookup(spec.cp) is .Some(va) {
+        return va
+    }
+    let pctype = ensure_cp_pctype(mut state, spec.cp)
+    let .Some(va) = arena_alloc(mut state, LOCDATA_BYTES, 8u64) else { return 0u64 }
+    let _ = guest_write_u64(va + 0u64, pctype)
+    let _ = guest_write_u32(va + 8u64, spec.max_char.cast_unsigned())
+    let _ = guest_write_u32(va + 12u64, spec.cp)
+    if spec.cp == 0u32 {
+        state.c_locinfo_va = va
+    } else {
+        state.cp_locinfo_cache.insert(spec.cp, va)
+    }
+    va
+}
+
+priv fn ensure_mbcinfo_for_spec(
+    mut state: CrtState,
+    spec: LocaleSpec,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if spec.cp == 0u32 && state.c_mbcinfo_va != 0u64 {
+        return state.c_mbcinfo_va
+    }
+    if state.cp_mbcinfo_cache.lookup(spec.cp) is .Some(va) {
+        return va
+    }
+    let .Some(va) = arena_alloc(mut state, MBCINFO_BYTES, 8u64) else { return 0u64 }
+    let _ = guest_write_u32(va + 0u64, 1u32)
+    let _ = guest_write_u32(va + 4u64, spec.cp)
+    let is_mb: u32 = if spec.cp == 932u32 { 1u32 } else { 0u32 }
+    let _ = guest_write_u32(va + 8u64, is_mb)
+    let _ = guest_write_u32(va + 12u64, spec.lcid)
+    if spec.cp == 932u32 {
+        let _ = guest_write_u16(va + 16u64, 0x8260u16)
+        let _ = guest_write_u16(va + 18u64, 0x8279u16)
+        let _ = guest_write_u16(va + 20u64, 0x0021u16)
+    }
+    let _ = guest_write_u8(va + MBCINFO_OFF_MBCTYPE, 0u8)
+    for b_u32 in 0u32..256u32 {
+        let b = b_u32.to_u8()
+        let flags: u8 = 0u8
+        if spec.cp == 932u32 {
+            if is_cp932_trail(b) { flags = flags | MB_TRAIL_BIT }
+            if is_cp932_lead(b) { flags = flags | MB_LEAD_BIT }
+            if b >= 0xA1u8 && b <= 0xA5u8 { flags = flags | MB_PUNCT_BIT }
+            if b >= 0xA6u8 && b <= 0xDFu8 { flags = flags | MB_KANA_BIT }
+        }
+        if b_u32 < 0x80u32 && (spec.cp == 0u32 || spec.cp == 1252u32 || spec.cp == 65001u32 || spec.cp == 932u32) {
+            if b >= 'A' && b <= 'Z' { flags = flags | MB_UPPER_BIT }
+            if b >= 'a' && b <= 'z' { flags = flags | MB_LOWER_BIT }
+        }
+        let _ = guest_write_u8(va + MBCINFO_OFF_MBCTYPE + 1u64 + b_u32.to_u64(), flags)
+        let folded = if b >= 'A' && b <= 'Z' {
+            b + 32u8
+        } else if b >= 'a' && b <= 'z' {
+            b - 32u8
+        } else {
+            b
+        }
+        let _ = guest_write_u8(va + MBCINFO_OFF_MBCASEMAP + b_u32.to_u64(), folded)
+    }
+    if spec.cp == 0u32 {
+        state.c_mbcinfo_va = va
+    } else {
+        state.cp_mbcinfo_cache.insert(spec.cp, va)
+    }
+    va
+}
+
+priv fn alloc_locale_handle_for(
+    mut state: CrtState,
+    spec: LocaleSpec,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let li = ensure_locinfo_for_spec(mut state, spec)
+    let mi = ensure_mbcinfo_for_spec(mut state, spec)
+    if li == 0u64 || mi == 0u64 { return 0u64 }
+    let handle_va: u64 = if state.free_locale_handles.try_pop() is .Some(reused) {
+        reused
+    } else {
+        let .Some(fresh) = arena_alloc(mut state, 16u64, 8u64) else { return 0u64 }
+        fresh
+    }
+    let _ = guest_write_u64(handle_va + 0u64, li)
+    let _ = guest_write_u64(handle_va + 8u64, mi)
+    let _ = state.locale_handles.insert(handle_va)
+    handle_va
+}
+
+priv fn active_locale_spec(state: CrtState) -> LocaleSpec {
+    LocaleSpec {
+        cp: state.active_lc_cp
+        max_char: state.active_lc_max
+        lcid: state.active_lc_lcid
+    }
+}
+
+priv fn record_active_locale_spec(mut state: CrtState, category: i32, spec: LocaleSpec) {
+    if category == CRT_LC_ALL || category == 2i32 {
+        state.active_lc_cp = spec.cp
+        state.active_lc_max = spec.max_char
+        state.active_lc_lcid = spec.lcid
+    }
+}
+
+/// Scan the live `*__p__environ()` guest pointer array for an ASCII
+/// case-insensitive key match (`NAME=VALUE`), returning the guest VA of
+/// `VALUE` directly inside the live entry string (`entry_va + name.len() + 1`).
+priv fn find_live_env_value_va(
+    state: CrtState,
+    name: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let nlen = name.len()
+    if state.destroyed || state.environ_ptr_va == 0u64 || nlen == 0u64 {
+        return .None
+    }
+    for i in 0u64..nlen {
+        if name[i] == '=' { return .None }
+    }
+    let arr_va = guest_read_u64(state.environ_ptr_va) ?? 0u64
+    if arr_va == 0u64 { return .None }
+    for idx in 0u64..MAX_LIVE_ENV_SCAN {
+        let .Some(slot_va) = checked_add64(arr_va, idx * 8u64) else { break }
+        let entry_va = guest_read_u64(slot_va) ?? 0u64
+        if entry_va == 0u64 { break }
+        let matched = for k in 0u64..nlen {
+            let .Some(p) = checked_add64(entry_va, k) else { break false }
+            let eb = guest_read_u8(p) ?? 0u8
+            if eb == 0u8 || ascii_lower_u8(eb) != ascii_lower_u8(name[k]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            if checked_add64(entry_va, nlen) is .Some(eq_va) {
+                if guest_read_u8(eq_va) == .Some('=') {
+                    return checked_add64(eq_va, 1u64)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn beh_getenv(state: CrtState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || name_va == 0u64 { return 0u64 }
+    let .Ok(name) = (try win32_rt_base.read_cstr_bytes(name_va, 32_768u64)) else { return 0u64 }
+    find_live_env_value_va(state, name.view_of()) ?? 0u64
+}
+
+priv fn beh_getenv_s(
+    mut state: CrtState,
+    req_out: u64,
+    buf: u64,
+    buf_size: u64,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req_out == 0u64 || (buf == 0u64 && buf_size != 0u64) || (buf != 0u64 && buf_size == 0u64) || name_va == 0u64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let .Ok(name) = (try win32_rt_base.read_cstr_bytes(name_va, 32_768u64)) else {
+        let _ = guest_write_u64(req_out, 0u64)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return EINVAL
+    }
+    let .Some(val_va) = find_live_env_value_va(state, name.view_of()) else {
+        let _ = guest_write_u64(req_out, 0u64)
+        if buf != 0u64 { let _ = guest_write_u8(buf, 0u8) }
+        return 0i32
+    }
+    let vlen = crt_strlen(val_va)
+    let need = vlen + 1u64
+    let _ = guest_write_u64(req_out, need)
+    if buf == 0u64 { return 0i32 }
+    if buf_size < need {
+        let _ = guest_write_u8(buf, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return ERANGE
+    }
+    if vlen > 0u64 {
+        let _ = crt_memmove(buf, val_va, vlen)
+    }
+    let _ = guest_write_u8(buf + vlen, 0u8)
+    0i32
+}

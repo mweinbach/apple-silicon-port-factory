@@ -19,18 +19,21 @@ pub fn format_wprintf_bytes(
     options: u64,
 ) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     if fmt_va == 0 {
+        state.last_fmt_invalid_param = true
         let _ = crt_set_errno(mut state, EINVAL)
         return .None
     }
     let .Ok(fmt_str) = try win32_rt_base.read_wstr_u16_lossy(fmt_va, MAX_WIDE_SCAN) else {
+        state.last_fmt_invalid_param = true
         let _ = crt_set_errno(mut state, EINVAL)
         return .None
     }
     let fmt_bytes = std.bytes.of_str(fmt_str)
     let cur = PrintfArgs.from_va_list(va_ptr)
-    match format_printf_mode(fmt_bytes.view_of(), mut cur, options, .Wide) {
+    match format_printf_mode_opts(fmt_bytes.view_of(), mut cur, options, .Wide, state.printf_count_output) {
         .Ok(buf) => .Some(move buf)
         .Err(code) => {
+            if code == EINVAL { state.last_fmt_invalid_param = true }
             let _ = crt_set_errno(mut state, code)
             .None
         }

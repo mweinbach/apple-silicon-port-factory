@@ -203,7 +203,9 @@ pub fn crt_strncat(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.Gue
 }
 
 priv fn cmp_cstr_impl(a: u64, b: u64, max_len: u64, fold_ascii: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if max_len == 0 || a == b { return 0 }
+    if max_len == 0 { return 0 }
+    if fold_ascii && (a == 0 || b == 0) { return std.i32.MAX }
+    if a == b { return 0 }
     if a == 0 { return -1 }
     if b == 0 { return 1 }
     let limit = std.num.min(max_len, MAX_STR_SCAN)
@@ -383,7 +385,9 @@ pub fn crt_wcsncat(dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.Gue
 }
 
 priv fn cmp_wstr_impl(a: u64, b: u64, max_units: u64, fold_ascii: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if max_units == 0 || a == b { return 0 }
+    if max_units == 0 { return 0 }
+    if fold_ascii && (a == 0 || b == 0) { return std.i32.MAX }
+    if a == b { return 0 }
     if a == 0 { return -1 }
     if b == 0 { return 1 }
     let limit = std.num.min(max_units, MAX_STR_SCAN)
@@ -508,7 +512,9 @@ priv fn parse_cstr_int(
         invalid_base: false
     }
     if s == 0 {
-        return empty
+        let bad = empty
+        bad.invalid_base = true
+        return bad
     }
     if base_in != 0 && (base_in < 2 || base_in > 36) {
         let bad = empty
@@ -745,52 +751,115 @@ priv fn swap_guest_elems(a: u64, b: u64, size: u64) needs { port_guest_mem.Guest
     }
 }
 
-priv fn sift_down(
+priv fn valid_sort_span(
+    mut state: CrtState,
     base: u64,
+    num: u64,
     size: u64,
-    start: u64,
-    end: u64,
     cmp_fn: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
-    let root = start
-    while root * 2 + 1 <= end {
-        let left = root * 2 + 1
-        let swap_idx = root
-        let .Ok(c_left) = try CrtCallbackRunner.call_cmp_i32(
-            cmp_fn,
-            base + swap_idx * size,
-            base + left * size,
-        ) else {
-            return false
-        }
-        if c_left < 0 {
-            swap_idx = left
-        }
-        let right = left + 1
-        if right <= end {
-            let .Ok(c_right) = try CrtCallbackRunner.call_cmp_i32(
-                cmp_fn,
-                base + swap_idx * size,
-                base + right * size,
-            ) else {
-                return false
-            }
-            if c_right < 0 {
-                swap_idx = right
-            }
-        }
-        if swap_idx == root {
-            return true
-        }
-        swap_guest_elems(base + root * size, base + swap_idx * size, size)
-        root = swap_idx
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if size == 0 || cmp_fn == 0 || (base == 0 && num != 0) {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return false
+    }
+    if num == 0 { return true }
+    let .Some(total) = checked_mul64(num, size) else {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return false
+    }
+    if total > 0x7FFF_FFFF_FFFF_FFFFu64 || checked_add64(base, total).is_none() {
+        let _ = crt_set_errno(mut state, ERANGE)
+        return false
     }
     true
 }
 
-/// C11 `qsort(base, num, size, cmp)` implemented as an O(n log n) in-place
-/// iterative heapsort (zero recursion, zero heap allocation).
-/// Sets `errno = ENOSYS` and stops cleanly if `CrtCallbackRunner` is unavailable.
+priv fn qsort_run(
+    base: u64,
+    num: u64,
+    size: u64,
+    cmp_fn: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    let lo_stk: [u64; 64] = [0u64; 64]
+    let hi_stk: [u64; 64] = [0u64; 64]
+    let sp: u64 = 0u64
+    let first: u64 = 0u64
+    let last: u64 = num - 1u64
+    while true {
+        while last - first >= 8u64 {
+            let pivot = first + (last - first + 1u64) / 2u64
+            let .Ok(c1) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + first * size, base + pivot * size) else { return false }
+            if c1 > 0 { swap_guest_elems(base + first * size, base + pivot * size, size) }
+            let .Ok(c2) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + first * size, base + last * size) else { return false }
+            if c2 > 0 { swap_guest_elems(base + first * size, base + last * size, size) }
+            let .Ok(c3) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + pivot * size, base + last * size) else { return false }
+            if c3 > 0 { swap_guest_elems(base + pivot * size, base + last * size, size) }
+
+            let lo = first + 1u64
+            let hi = last - 1u64
+            while true {
+                while lo <= hi {
+                    if lo == pivot { lo += 1u64; continue }
+                    let .Ok(cl) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + lo * size, base + pivot * size) else { return false }
+                    if cl <= 0 { lo += 1u64 } else { break }
+                }
+                while hi > first && hi != pivot {
+                    let .Ok(ch) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + hi * size, base + pivot * size) else { return false }
+                    if ch > 0 { hi -= 1u64 } else { break }
+                }
+                if hi < lo { break }
+                swap_guest_elems(base + lo * size, base + hi * size, size)
+                if hi == pivot { pivot = lo }
+                lo += 1u64
+                if hi == 0u64 { break }
+                hi -= 1u64
+            }
+            while hi > first {
+                if hi == pivot { hi -= 1u64; continue }
+                let .Ok(ce) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + hi * size, base + pivot * size) else { return false }
+                if ce == 0 { hi -= 1u64 } else { break }
+            }
+            if hi - first >= (if last >= lo { last - lo } else { 0u64 }) {
+                if lo < last && sp < 64u64 {
+                    lo_stk[sp] = lo
+                    hi_stk[sp] = last
+                    sp += 1u64
+                }
+                last = hi
+            } else {
+                if first < hi && sp < 64u64 {
+                    lo_stk[sp] = first
+                    hi_stk[sp] = hi
+                    sp += 1u64
+                }
+                first = lo
+            }
+            if first >= last { break }
+        }
+        if first < last {
+            let end = last
+            while end > first {
+                let largest = first
+                let i = first + 1u64
+                while i <= end {
+                    let .Ok(ci) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, base + i * size, base + largest * size) else { return false }
+                    if ci > 0 { largest = i }
+                    i += 1u64
+                }
+                swap_guest_elems(base + largest * size, base + end * size, size)
+                end -= 1u64
+            }
+        }
+        if sp == 0u64 { break }
+        sp -= 1u64
+        first = lo_stk[sp]
+        last = hi_stk[sp]
+    }
+    true
+}
+
+/// C11 `qsort(base, num, size, cmp)` implemented as iterative median-of-three
+/// quicksort with selection-sort cutoff (`< 8`, bounded stack depth `log2 n`).
 pub fn crt_qsort(
     mut state: CrtState,
     base: u64,
@@ -798,39 +867,10 @@ pub fn crt_qsort(
     size: u64,
     cmp_fn: u64,
 ) needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
-    if num == 0 { return }
-    if base == 0 || size == 0 || cmp_fn == 0 {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
-    let .Some(total) = checked_mul64(num, size) else {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
-    if checked_add64(base, total).is_none() {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
+    if !valid_sort_span(mut state, base, num, size, cmp_fn) { return }
     if num <= 1 { return }
-
-    // Heapify bottom-up.
-    let start = num / 2
-    while start > 0 {
-        start -= 1
-        if !sift_down(base, size, start, num - 1, cmp_fn) {
-            let _ = crt_set_errno(mut state, ENOSYS)
-            return
-        }
-    }
-    // Extract maximum repeatedly.
-    let end = num - 1
-    while end > 0 {
-        swap_guest_elems(base, base + end * size, size)
-        end -= 1
-        if !sift_down(base, size, 0, end, cmp_fn) {
-            let _ = crt_set_errno(mut state, ENOSYS)
-            return
-        }
+    if !qsort_run(base, num, size, cmp_fn) {
+        let _ = crt_set_errno(mut state, ENOSYS)
     }
 }
 
@@ -846,56 +886,93 @@ priv fn call_cmp_ctx_i32(
     .Some((raw & 0xFFFF_FFFFu64).to_u32().cast_signed())
 }
 
-priv fn sift_down_s(
+priv fn qsort_s_run(
     base: u64,
+    num: u64,
     size: u64,
-    start: u64,
-    end: u64,
     cmp_fn: u64,
     context: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    let root = start
-    while root * 2 + 1 <= end {
-        let left = root * 2 + 1
-        let swap_idx = root
-        let .Some(c_left) = call_cmp_ctx_i32(
-            cmp_fn,
-            context,
-            base + swap_idx * size,
-            base + left * size,
-        ) else {
-            return false
-        }
-        if c_left < 0 {
-            swap_idx = left
-        }
-        let right = left + 1
-        if right <= end {
-            let .Some(c_right) = call_cmp_ctx_i32(
-                cmp_fn,
-                context,
-                base + swap_idx * size,
-                base + right * size,
-            ) else {
-                return false
+    let lo_stk: [u64; 64] = [0u64; 64]
+    let hi_stk: [u64; 64] = [0u64; 64]
+    let sp: u64 = 0u64
+    let first: u64 = 0u64
+    let last: u64 = num - 1u64
+    while true {
+        while last - first >= 8u64 {
+            let pivot = first + (last - first + 1u64) / 2u64
+            let .Some(c1) = call_cmp_ctx_i32(cmp_fn, context, base + first * size, base + pivot * size) else { return false }
+            if c1 > 0 { swap_guest_elems(base + first * size, base + pivot * size, size) }
+            let .Some(c2) = call_cmp_ctx_i32(cmp_fn, context, base + first * size, base + last * size) else { return false }
+            if c2 > 0 { swap_guest_elems(base + first * size, base + last * size, size) }
+            let .Some(c3) = call_cmp_ctx_i32(cmp_fn, context, base + pivot * size, base + last * size) else { return false }
+            if c3 > 0 { swap_guest_elems(base + pivot * size, base + last * size, size) }
+
+            let lo = first + 1u64
+            let hi = last - 1u64
+            while true {
+                while lo <= hi {
+                    if lo == pivot { lo += 1u64; continue }
+                    let .Some(cl) = call_cmp_ctx_i32(cmp_fn, context, base + lo * size, base + pivot * size) else { return false }
+                    if cl <= 0 { lo += 1u64 } else { break }
+                }
+                while hi > first && hi != pivot {
+                    let .Some(ch) = call_cmp_ctx_i32(cmp_fn, context, base + hi * size, base + pivot * size) else { return false }
+                    if ch > 0 { hi -= 1u64 } else { break }
+                }
+                if hi < lo { break }
+                swap_guest_elems(base + lo * size, base + hi * size, size)
+                if hi == pivot { pivot = lo }
+                lo += 1u64
+                if hi == 0u64 { break }
+                hi -= 1u64
             }
-            if c_right < 0 {
-                swap_idx = right
+            while hi > first {
+                if hi == pivot { hi -= 1u64; continue }
+                let .Some(ce) = call_cmp_ctx_i32(cmp_fn, context, base + hi * size, base + pivot * size) else { return false }
+                if ce == 0 { hi -= 1u64 } else { break }
+            }
+            if hi - first >= (if last >= lo { last - lo } else { 0u64 }) {
+                if lo < last && sp < 64u64 {
+                    lo_stk[sp] = lo
+                    hi_stk[sp] = last
+                    sp += 1u64
+                }
+                last = hi
+            } else {
+                if first < hi && sp < 64u64 {
+                    lo_stk[sp] = first
+                    hi_stk[sp] = hi
+                    sp += 1u64
+                }
+                first = lo
+            }
+            if first >= last { break }
+        }
+        if first < last {
+            let end = last
+            while end > first {
+                let largest = first
+                let i = first + 1u64
+                while i <= end {
+                    let .Some(ci) = call_cmp_ctx_i32(cmp_fn, context, base + i * size, base + largest * size) else { return false }
+                    if ci > 0 { largest = i }
+                    i += 1u64
+                }
+                swap_guest_elems(base + largest * size, base + end * size, size)
+                end -= 1u64
             }
         }
-        if swap_idx == root {
-            return true
-        }
-        swap_guest_elems(base + root * size, base + swap_idx * size, size)
-        root = swap_idx
+        if sp == 0u64 { break }
+        sp -= 1u64
+        first = lo_stk[sp]
+        last = hi_stk[sp]
     }
     true
 }
 
 /// MSVC / UCRT `qsort_s(base, num, size, compare, context)` where the guest
-/// comparator follows the Microsoft CRT convention
-/// `int (*compare)(void *context, const void *elem1, const void *elem2)`.
-/// Implemented as an O(n log n) in-place iterative heapsort (zero recursion).
+/// comparator follows `int (*compare)(void *context, const void *elem1, const void *elem2)`.
 pub fn crt_qsort_s(
     mut state: CrtState,
     base: u64,
@@ -904,43 +981,16 @@ pub fn crt_qsort_s(
     cmp_fn: u64,
     context: u64,
 ) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    if num == 0 { return }
-    if base == 0 || size == 0 || cmp_fn == 0 {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
-    let .Some(total) = checked_mul64(num, size) else {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
-    if checked_add64(base, total).is_none() {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return
-    }
+    if !valid_sort_span(mut state, base, num, size, cmp_fn) { return }
     if num <= 1 { return }
-
-    let start = num / 2
-    while start > 0 {
-        start -= 1
-        if !sift_down_s(base, size, start, num - 1, cmp_fn, context) {
-            let _ = crt_set_errno(mut state, ENOSYS)
-            return
-        }
-    }
-    let end = num - 1
-    while end > 0 {
-        swap_guest_elems(base, base + end * size, size)
-        end -= 1
-        if !sift_down_s(base, size, 0, end, cmp_fn, context) {
-            let _ = crt_set_errno(mut state, ENOSYS)
-            return
-        }
+    if !qsort_s_run(base, num, size, cmp_fn, context) {
+        let _ = crt_set_errno(mut state, ENOSYS)
     }
 }
 
 /// C11 `bsearch(key, base, num, size, cmp)`.
-/// Passes `key` as the first comparator argument and the candidate element as
-/// the second. Returns `0` (`NULL`) if not found or if `CrtCallbackRunner` fails.
+/// `key` is opaque and may be null; passes `key` first and candidate element
+/// second. Uses lower midpoint matching MSVC UCRT.
 pub fn crt_bsearch(
     mut state: CrtState,
     key: u64,
@@ -949,23 +999,12 @@ pub fn crt_bsearch(
     size: u64,
     cmp_fn: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, CrtCallbackRunner } {
+    if !valid_sort_span(mut state, base, num, size, cmp_fn) { return 0 }
     if num == 0 { return 0 }
-    if key == 0 || base == 0 || size == 0 || cmp_fn == 0 {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return 0
-    }
-    let .Some(total) = checked_mul64(num, size) else {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return 0
-    }
-    if checked_add64(base, total).is_none() {
-        let _ = crt_set_errno(mut state, EINVAL)
-        return 0
-    }
     let lo: u64 = 0
     let hi = num
     while lo < hi {
-        let mid = lo + (hi - lo) / 2
+        let mid = lo + (hi - lo - 1) / 2
         let elem = base + mid * size
         let .Ok(ord) = try CrtCallbackRunner.call_cmp_i32(cmp_fn, key, elem) else {
             let _ = crt_set_errno(mut state, ENOSYS)

@@ -258,6 +258,16 @@ pub struct CrtState {
     priv rtti_msg_bad_typeid: u64
     priv rtti_msg_non_rtti_read: u64
     priv rtti_msg_non_rtti_access: u64
+    priv error_mode: i32
+    priv fd_modes: Map<i32, i32>
+    priv printf_count_output: bool
+    priv last_fmt_invalid_param: bool
+    priv cp_pctype_cache: Map<u32, u64>
+    priv cp_locinfo_cache: Map<u32, u64>
+    priv cp_mbcinfo_cache: Map<u32, u64>
+    priv active_lc_cp: u32
+    priv active_lc_max: i32
+    priv active_lc_lcid: u32
     priv destroyed: bool
 }
 
@@ -525,6 +535,16 @@ pub fn CrtState.new(
         rtti_msg_bad_typeid: 0
         rtti_msg_non_rtti_read: 0
         rtti_msg_non_rtti_access: 0
+        error_mode: 0i32
+        fd_modes: Map.new()
+        printf_count_output: false
+        last_fmt_invalid_param: false
+        cp_pctype_cache: Map.new()
+        cp_locinfo_cache: Map.new()
+        cp_mbcinfo_cache: Map.new()
+        active_lc_cp: 0u32
+        active_lc_max: 1i32
+        active_lc_lcid: 0u32
         destroyed: false
     }
 }
@@ -713,6 +733,13 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.c_mbcinfo_va = 0
     s.locale_handles.clear()
     s.free_locale_handles.clear()
+    s.fd_modes.clear()
+    s.cp_pctype_cache.clear()
+    s.cp_locinfo_cache.clear()
+    s.cp_mbcinfo_cache.clear()
+    s.error_mode = 0i32
+    s.printf_count_output = false
+    s.last_fmt_invalid_param = false
     s.raw_args.clear()
     s.raw_env.clear()
     s.strtok_slots.clear()
@@ -1190,7 +1217,7 @@ pub fn crt_p_fmode(state: CrtState) -> u64 { state.fmode_va }
 
 /// MSVC `_set_fmode(mode)`. Returns `0` on success or `EINVAL` on invalid mode.
 pub fn crt_set_fmode(mut state: CrtState, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed || (mode != CRT_O_TEXT && mode != CRT_O_BINARY) {
+    if state.destroyed || (mode != CRT_O_TEXT && mode != CRT_O_BINARY && mode != CRT_O_WTEXT) {
         let _ = crt_set_errno(mut state, EINVAL)
         return EINVAL
     }
@@ -1479,51 +1506,6 @@ priv fn bytes_eq_ascii_ci(raw: [u8], expected: str) -> bool {
     true
 }
 
-priv fn is_supported_locale_bytes(raw: [u8]) -> bool {
-    if raw.is_empty() { return true }
-    let accepted: [str; 9] = [
-        "C"
-        "POSIX"
-        "C.UTF-8"
-        "C.UTF8"
-        ".UTF8"
-        ".UTF-8"
-        "en-US"
-        "en_US.UTF-8"
-        "English_United States.1252"
-    ]
-    for name in accepted {
-        if bytes_eq_ascii_ci(raw, name) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn alloc_locale_handle(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
-    if state.destroyed { return 0 }
-    if state.c_locinfo_va == 0 {
-        let .Some(li) = arena_alloc(mut state, 64, 8) else { return 0 }
-        let _ = guest_write_u32(li, 1u32)
-        state.c_locinfo_va = li
-    }
-    if state.c_mbcinfo_va == 0 {
-        let .Some(mi) = arena_alloc(mut state, 64, 8) else { return 0 }
-        let _ = guest_write_u32(mi, 1u32)
-        state.c_mbcinfo_va = mi
-    }
-    let handle_va: u64 = if state.free_locale_handles.try_pop() is .Some(reused) {
-        reused
-    } else {
-        let .Some(fresh) = arena_alloc(mut state, 16, 8) else { return 0 }
-        fresh
-    }
-    let _ = guest_write_u64(handle_va + 0, state.c_locinfo_va)
-    let _ = guest_write_u64(handle_va + 8, state.c_mbcinfo_va)
-    let _ = state.locale_handles.insert(handle_va)
-    handle_va
-}
-
 /// C11 / UCRT `setlocale(category, locale)`.
 /// Supports querying (`NULL`) and selecting `"C"`, `""`, `"POSIX"`, `"C.UTF-8"`,
 /// `"C.UTF8"`, `".UTF8"`, `".UTF-8"`, `"en-US"`, `"en_US.UTF-8"`, or
@@ -1546,7 +1528,8 @@ pub fn crt_setlocale(
     let .Ok(raw) = try win32_rt_base.read_cstr_bytes(locale_va, 256) else {
         return 0
     }
-    if is_supported_locale_bytes(raw.view_of()) {
+    if parse_locale_spec(raw.view_of()) is .Some(spec) {
+        record_active_locale_spec(mut state, category, spec)
         return state.c_locale_va
     }
     0
@@ -1568,19 +1551,19 @@ pub fn crt_create_locale(
     let .Ok(raw) = try win32_rt_base.read_cstr_bytes(locale_va, 256) else {
         return 0
     }
-    if !is_supported_locale_bytes(raw.view_of()) {
+    let .Some(spec) = parse_locale_spec(raw.view_of()) else {
         return 0
     }
-    alloc_locale_handle(mut state)
+    alloc_locale_handle_for(mut state, spec)
 }
 
 /// MSVC / UCRT `_get_current_locale() -> _locale_t`.
-/// Allocates a new snapshot handle representing the active `"C"` locale;
+/// Allocates a new snapshot handle representing the active locale;
 /// caller frees it via `_free_locale`.
 pub fn crt_get_current_locale(
     mut state: CrtState,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
-    alloc_locale_handle(mut state)
+    alloc_locale_handle_for(mut state, active_locale_spec(state))
 }
 
 /// MSVC / UCRT `_free_locale(locale)`. Null or unknown pointers are no-ops;
@@ -1669,10 +1652,13 @@ pub fn crt_beginthreadex(
     _initflag: u32,
     thrdaddr_out: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if start_addr == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return 0
+    }
     if thrdaddr_out != 0 {
         let _ = guest_write_u32(thrdaddr_out, 0u32)
     }
-    let code = if start_addr == 0 { EINVAL } else { ENOSYS }
-    let _ = crt_set_errno(mut state, code)
+    let _ = crt_set_errno(mut state, ENOSYS)
     0
 }

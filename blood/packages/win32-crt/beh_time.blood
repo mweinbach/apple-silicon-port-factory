@@ -1,0 +1,880 @@
+/// Clean-room MIT/Apache-2.0 calendar, timezone/DST, UCRT `LC_TIME` snapshot,
+/// and `strftime` / `_Strftime` / `_Wcsftime` formatting helpers for `win32_crt`.
+///
+/// Uses Euclidean division for negative timestamps and unnormalized `struct tm`
+/// fields, reads published `_timezone` / `_daylight` / `_tzname` cells directly,
+/// evaluates standard U.S. DST transition rules, and formats ISO 8601 week
+/// dates, `#`/`E`/`O` modifiers, and Windows picture strings from a 704-byte
+/// UCRT `__lc_time_data` block.
+namespace win32_crt
+
+priv const MIN_GMTIME64: i64 = -43200i64
+priv const MAX_TIME64: i64 = 32536771199i64
+priv const DEFAULT_DST_BIAS: i64 = -3600i64
+priv const LCT_COUNT: u64 = 43u64
+priv const LCT_HEADER_BYTES: u64 = 704u64
+priv const LCT_CAL_OFF: u64 = 344u64
+priv const LCT_REFS_OFF: u64 = 348u64
+priv const LCT_WIDE_OFF: u64 = 352u64
+priv const LCT_NAME_OFF: u64 = 696u64
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+priv fn floor_rem(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (floor_rem(year, 4i64) == 0i64 && floor_rem(year, 100i64) != 0i64)
+        || floor_rem(year, 400i64) == 0i64
+}
+
+priv fn write_tm_invalid_sentinel(tm_va: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..9u64 {
+        let _ = guest_write_u32(tm_va + i * 4u64, 0xFFFF_FFFFu32)
+    }
+}
+
+priv fn unpack_epoch_to_tm(
+    local_secs: i64,
+    isdst: i32,
+    tm_out: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let days = floor_div(local_secs, 86400i64)
+    let rem = floor_rem(local_secs, 86400i64).to_u32()
+    let hour = rem / 3600u32
+    let min = (rem % 3600u32) / 60u32
+    let sec = rem % 60u32
+    let (year, mon, mday) = civil_from_days(days)
+    let wday = floor_rem(days + 4i64, 7i64).to_u32()
+    let yday = (days - days_from_civil(year, 1i64, 1i64)).to_u32()
+    let _ = guest_write_u32(tm_out + 0u64, sec)
+    let _ = guest_write_u32(tm_out + 4u64, min)
+    let _ = guest_write_u32(tm_out + 8u64, hour)
+    let _ = guest_write_u32(tm_out + 12u64, mday)
+    let _ = guest_write_u32(tm_out + 16u64, mon - 1u32)
+    let _ = guest_write_u32(tm_out + 20u64, (year - 1900i64).to_i32().cast_unsigned())
+    let _ = guest_write_u32(tm_out + 24u64, wday)
+    let _ = guest_write_u32(tm_out + 28u64, yday)
+    let _ = guest_write_u32(tm_out + 32u64, isdst.cast_unsigned())
+}
+
+priv fn read_published_tz(state: CrtState) -> (i64, bool) needs { port_guest_mem.GuestMemSys } {
+    let west = if state.tz_cell_va != 0u64 {
+        (guest_read_u32(state.tz_cell_va) ?? 0u32).cast_signed().to_i64()
+    } else {
+        0i64
+    }
+    let has_dst = if state.daylight_va != 0u64 {
+        (guest_read_u32(state.daylight_va) ?? 0u32) != 0u32
+    } else {
+        false
+    }
+    (west, has_dst)
+}
+
+priv fn days_in_month(year: i64, mon: i64) -> i64 {
+    match mon {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year(year) { 29i64 } else { 28i64 }
+        _ => 30i64
+    }
+}
+
+priv fn nth_sunday_of_month(year: i64, mon: i64, nth: i64) -> i64 {
+    let first_days = days_from_civil(year, mon, 1i64)
+    let first_wday = floor_rem(first_days + 4i64, 7i64) // 0 = Sunday
+    let offset = floor_rem(7i64 - first_wday, 7i64)
+    let day = 1i64 + offset + (nth - 1i64) * 7i64
+    let dim = days_in_month(year, mon)
+    while day > dim {
+        day -= 7i64
+    }
+    day
+}
+
+priv fn us_dst_bounds_utc(year: i64, west_secs: i64, dst_bias: i64) -> (i64, i64) {
+    let (sm, sn, em, en) = if year >= 2007i64 {
+        (3i64, 2i64, 11i64, 1i64)
+    } else if year >= 1987i64 {
+        (4i64, 1i64, 10i64, 5i64)
+    } else {
+        (4i64, 5i64, 10i64, 5i64)
+    }
+    let sd = nth_sunday_of_month(year, sm, sn)
+    let ed = nth_sunday_of_month(year, em, en)
+    let start_utc = days_from_civil(year, sm, sd) * 86400i64 + 7200i64 + west_secs
+    let end_utc = days_from_civil(year, em, ed) * 86400i64 + 7200i64 + west_secs + dst_bias
+    (start_utc, end_utc)
+}
+
+priv fn is_utc_in_dst(utc: i64, west_secs: i64, dst_bias: i64) -> bool {
+    let (year, _, _) = civil_from_days(floor_div(utc - west_secs, 86400i64))
+    let (start_utc, end_utc) = us_dst_bounds_utc(year, west_secs, dst_bias)
+    utc >= start_utc && utc < end_utc
+}
+
+priv fn beh_gmtime64_s_inner(
+    mut state: CrtState,
+    tm_out: u64,
+    time_in: u64,
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys } {
+    if tm_out == 0u64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, true)
+    }
+    if time_in == 0u64 {
+        write_tm_invalid_sentinel(tm_out)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, true)
+    }
+    let t = (guest_read_u64(time_in) ?? 0u64).cast_signed()
+    if t < MIN_GMTIME64 || t > MAX_TIME64 {
+        write_tm_invalid_sentinel(tm_out)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, false)
+    }
+    unpack_epoch_to_tm(t, 0i32, tm_out)
+    (0i32, false)
+}
+
+priv fn beh_localtime64_s_inner(
+    mut state: CrtState,
+    tm_out: u64,
+    time_in: u64,
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys } {
+    if tm_out == 0u64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, true)
+    }
+    if time_in == 0u64 {
+        write_tm_invalid_sentinel(tm_out)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, true)
+    }
+    let t = (guest_read_u64(time_in) ?? 0u64).cast_signed()
+    if t < 0i64 || t > MAX_TIME64 {
+        write_tm_invalid_sentinel(tm_out)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (EINVAL, false)
+    }
+    let (west_secs, has_dst) = read_published_tz(state)
+    let dst_on = has_dst && is_utc_in_dst(t, west_secs, DEFAULT_DST_BIAS)
+    let offset = west_secs + (if dst_on { DEFAULT_DST_BIAS } else { 0i64 })
+    unpack_epoch_to_tm(t - offset, if dst_on { 1i32 } else { 0i32 }, tm_out)
+    (0i32, false)
+}
+
+/// MSVC / UCRT `_localtime64_s(tm_out, time_in)` honoring published `_timezone`
+/// and `_daylight` (with U.S. DST transition rules).
+pub fn crt_localtime64_s(
+    mut state: CrtState,
+    tm_out: u64,
+    time_in: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let (rc, _) = beh_localtime64_s_inner(mut state, tm_out, time_in)
+    rc
+}
+
+/// MSVC / UCRT `_localtime64(time_in)` returning a pointer to `state`'s reusable
+/// 36-byte `struct tm` buffer, or `0` on failure.
+pub fn crt_localtime64(
+    mut state: CrtState,
+    time_in: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.tm_buf_va == 0u64 {
+        let .Some(va) = arena_alloc(mut state, 36u64, 8u64) else { return 0u64 }
+        state.tm_buf_va = va
+    }
+    if crt_localtime64_s(mut state, state.tm_buf_va, time_in) != 0i32 { return 0u64 }
+    state.tm_buf_va
+}
+
+priv fn raw_wall_seconds_from_tm(tm_va: u64) -> Option<(i64, i32)> needs { port_guest_mem.GuestMemSys } {
+    let sec = (guest_read_u32(tm_va + 0u64) ?? 0u32).cast_signed().to_i64()
+    let min = (guest_read_u32(tm_va + 4u64) ?? 0u32).cast_signed().to_i64()
+    let hour = (guest_read_u32(tm_va + 8u64) ?? 0u32).cast_signed().to_i64()
+    let mday = (guest_read_u32(tm_va + 12u64) ?? 1u32).cast_signed().to_i64()
+    let mon = (guest_read_u32(tm_va + 16u64) ?? 0u32).cast_signed().to_i64()
+    let year = (guest_read_u32(tm_va + 20u64) ?? 0u32).cast_signed().to_i64() + 1900i64
+    let isdst = (guest_read_u32(tm_va + 32u64) ?? 0u32).cast_signed()
+    let adj_y = year + floor_div(mon, 12i64)
+    let adj_m = floor_rem(mon, 12i64) + 1i64
+    if adj_y < 1900i64 || adj_y > 3100i64 { return .None }
+    let days = days_from_civil(adj_y, adj_m, mday)
+    .Some((days * 86400i64 + hour * 3600i64 + min * 60i64 + sec, isdst))
+}
+
+priv fn beh_mkgmtime64_raw(tm_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    if tm_va == 0u64 { return -1i64 }
+    let .Some((raw, _)) = raw_wall_seconds_from_tm(tm_va) else { return -1i64 }
+    if raw < 0i64 || raw > MAX_TIME64 { return -1i64 }
+    unpack_epoch_to_tm(raw, 0i32, tm_va)
+    raw
+}
+
+priv fn beh_mktime64_inner(
+    mut state: CrtState,
+    tm_va: u64,
+    is_utc: bool,
+) -> (i64, bool) needs { port_guest_mem.GuestMemSys } {
+    if tm_va == 0u64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (-1i64, true)
+    }
+    let .Some((raw, isdst)) = raw_wall_seconds_from_tm(tm_va) else {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (-1i64, false)
+    }
+    let (utc, out_dst) = if is_utc {
+        (raw, 0i32)
+    } else {
+        let (west_secs, has_dst) = read_published_tz(state)
+        if !has_dst {
+            (raw + west_secs, 0i32)
+        } else if isdst > 0i32 {
+            (raw + west_secs + DEFAULT_DST_BIAS, 1i32)
+        } else if isdst == 0i32 {
+            (raw + west_secs, 0i32)
+        } else {
+            let cand_std = raw + west_secs
+            let cand_dst = raw + west_secs + DEFAULT_DST_BIAS
+            if !is_utc_in_dst(cand_std, west_secs, DEFAULT_DST_BIAS) {
+                (cand_std, 0i32)
+            } else if is_utc_in_dst(cand_dst, west_secs, DEFAULT_DST_BIAS) {
+                (cand_dst, 1i32)
+            } else {
+                (cand_std, 0i32)
+            }
+        }
+    }
+    if utc < 0i64 || utc > MAX_TIME64 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (-1i64, false)
+    }
+    let (west_secs, _) = read_published_tz(state)
+    let wall = if is_utc {
+        utc
+    } else {
+        utc - (west_secs + (if out_dst != 0i32 { DEFAULT_DST_BIAS } else { 0i64 }))
+    }
+    unpack_epoch_to_tm(wall, out_dst, tm_va)
+    (utc, false)
+}
+
+/// MSVC / UCRT `_mktime64(tm_va)` converting local broken-down time to UTC and
+/// normalizing `struct tm` in place.
+pub fn crt_mktime64(
+    mut state: CrtState,
+    tm_va: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys } {
+    let (t, _) = beh_mktime64_inner(mut state, tm_va, false)
+    t
+}
+
+// ---------------------------------------------------------------------------
+// UCRT 704-byte C-locale `LC_TIME` snapshot (`_Gettnames` / `_W_Gettnames`)
+// ---------------------------------------------------------------------------
+
+priv fn default_lct_entry(idx: u64) -> str {
+    let table: [str; 43] = [
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+        "AM", "PM",
+        "MM/dd/yy", "dddd, MMMM dd, yyyy", "HH:mm:ss",
+    ]
+    if idx < LCT_COUNT { table[idx].clone() } else { "" }
+}
+
+priv fn beh_alloc_gettnames(
+    mut state: CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    let total = LCT_HEADER_BYTES
+    for i in 0u64..LCT_COUNT {
+        let n = default_lct_entry(i).len() + 1u64
+        total = total + n + n * 2u64
+    }
+    let block = crt_malloc(mut state, total)
+    if block == 0u64 { return 0u64 }
+    let cur = block + LCT_HEADER_BYTES
+    for i in 0u64..LCT_COUNT {
+        let s = default_lct_entry(i)
+        let _ = guest_write_u64(block + i * 8u64, cur)
+        let raw = std.bytes.of_str(s)
+        if !raw.is_empty() { let _ = guest_write_bytes(cur, raw.view_of()) }
+        let _ = guest_write_u8(cur + raw.len(), 0u8)
+        cur = cur + raw.len() + 1u64
+    }
+    let _ = guest_write_u32(block + LCT_CAL_OFF, 1u32)
+    let _ = guest_write_u32(block + LCT_REFS_OFF, 0xFFFF_FFFFu32)
+    for i in 0u64..LCT_COUNT {
+        let s = default_lct_entry(i)
+        let _ = guest_write_u64(block + LCT_WIDE_OFF + i * 8u64, cur)
+        for k in 0u64..s.len() {
+            let _ = guest_write_u16(cur, s.byte(k).to_u16())
+            cur += 2u64
+        }
+        let _ = guest_write_u16(cur, 0u16)
+        cur += 2u64
+    }
+    let _ = guest_write_u64(block + LCT_NAME_OFF, 0u64)
+    block
+}
+
+// ---------------------------------------------------------------------------
+// `strftime` / `_Strftime` / `_Wcsftime`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct TmFields {
+    sec: i32
+    min: i32
+    hour: i32
+    mday: i32
+    mon: i32
+    year: i32
+    wday: i32
+    yday: i32
+    isdst: i32
+}
+
+priv fn read_tm_fields(tm_va: u64) -> TmFields needs { port_guest_mem.GuestMemSys } {
+    TmFields {
+        sec: (guest_read_u32(tm_va + 0u64) ?? 0u32).cast_signed()
+        min: (guest_read_u32(tm_va + 4u64) ?? 0u32).cast_signed()
+        hour: (guest_read_u32(tm_va + 8u64) ?? 0u32).cast_signed()
+        mday: (guest_read_u32(tm_va + 12u64) ?? 1u32).cast_signed()
+        mon: (guest_read_u32(tm_va + 16u64) ?? 0u32).cast_signed()
+        year: (guest_read_u32(tm_va + 20u64) ?? 0u32).cast_signed()
+        wday: (guest_read_u32(tm_va + 24u64) ?? 0u32).cast_signed()
+        yday: (guest_read_u32(tm_va + 28u64) ?? 0u32).cast_signed()
+        isdst: (guest_read_u32(tm_va + 32u64) ?? 0u32).cast_signed()
+    }
+}
+
+priv fn push_u16_ascii(mut out: Vec<u16>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i).to_u16())
+    }
+}
+
+priv fn push_u16_uint(mut out: Vec<u16>, val: u32, width: u64, pad: u16, strip: bool) {
+    let digits = ""
+    std.text.push_u64(mut digits, val.to_u64())
+    if !strip {
+        let cur = digits.len()
+        while cur < width {
+            out.push(pad)
+            cur += 1u64
+        }
+    }
+    push_u16_ascii(mut out, digits)
+}
+
+priv fn read_lct_units(
+    table_va: u64,
+    idx: u64,
+    prefer_wide: bool,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = []
+    if idx >= LCT_COUNT { return out }
+    if table_va != 0u64 && prefer_wide {
+        let wp = guest_read_u64(table_va + LCT_WIDE_OFF + idx * 8u64) ?? 0u64
+        if wp != 0u64 {
+            let n = crt_wcsnlen(wp, 512u64)
+            for i in 0u64..n {
+                out.push(guest_read_u16(wp + i * 2u64) ?? 0u16)
+            }
+            return out
+        }
+    }
+    if table_va != 0u64 {
+        let np = guest_read_u64(table_va + idx * 8u64) ?? 0u64
+        if np != 0u64 {
+            let n = crt_strnlen(np, 512u64)
+            for i in 0u64..n {
+                out.push((guest_read_u8(np + i) ?? 0u8).to_u16())
+            }
+            return out
+        }
+    }
+    push_u16_ascii(mut out, default_lct_entry(idx))
+    out
+}
+
+priv fn push_lct_units(
+    mut out: Vec<u16>,
+    table_va: u64,
+    idx: u64,
+    prefer_wide: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let u = read_lct_units(table_va, idx, prefer_wide)
+    for i in 0u64..u.len() {
+        out.push(u[i])
+    }
+}
+
+priv fn iso_week_year(tm: TmFields) -> Option<(u32, u32)> {
+    if tm.year < -1900i32 || tm.year > 8099i32 || tm.wday < 0i32 || tm.wday > 6i32 || tm.yday < 0i32 || tm.yday > 365i32 {
+        return .None
+    }
+    let fy = tm.year.to_i64() + 1900i64
+    let iso_wd = if tm.wday == 0i32 { 7i64 } else { tm.wday.to_i64() }
+    let thu_yday = tm.yday.to_i64() + (4i64 - iso_wd)
+    if thu_yday < 0i64 {
+        let py = fy - 1i64
+        if py < 0i64 { return .None }
+        let p_days = if is_leap_year(py) { 366i64 } else { 365i64 }
+        return .Some((py.to_u32(), ((thu_yday + p_days) / 7i64 + 1i64).to_u32()))
+    }
+    let c_days = if is_leap_year(fy) { 366i64 } else { 365i64 }
+    if thu_yday >= c_days {
+        let ny = fy + 1i64
+        if ny > 9999i64 { return .None }
+        return .Some((ny.to_u32(), 1u32))
+    }
+    .Some((fy.to_u32(), (thu_yday / 7i64 + 1i64).to_u32()))
+}
+
+priv fn emit_win_picture(
+    mut out: Vec<u16>,
+    pic: [u16],
+    tm: TmFields,
+    table_va: u64,
+    prefer_wide: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < pic.len() {
+        let ch = pic[i]
+        if ch == 0x27u16 {
+            i += 1u64
+            while i < pic.len() {
+                if pic[i] == 0x27u16 {
+                    if i + 1u64 < pic.len() && pic[i + 1u64] == 0x27u16 {
+                        out.push(0x27u16)
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    out.push(pic[i])
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        let run: u64 = 1u64
+        while i + run < pic.len() && pic[i + run] == ch {
+            run += 1u64
+        }
+        if ch == 0x48u16 || ch == 0x68u16 || ch == 0x6Du16 || ch == 0x73u16 {
+            // 'H', 'h', 'm', 's'
+            let val: u32 = if ch == 0x48u16 {
+                if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+                tm.hour.cast_unsigned()
+            } else if ch == 0x68u16 {
+                if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+                let h12 = tm.hour.cast_unsigned() % 12u32
+                if h12 == 0u32 { 12u32 } else { h12 }
+            } else if ch == 0x6Du16 {
+                if tm.min < 0i32 || tm.min > 59i32 { return false }
+                tm.min.cast_unsigned()
+            } else {
+                if tm.sec < 0i32 || tm.sec > 60i32 { return false }
+                tm.sec.cast_unsigned()
+            }
+            if run > 2u64 {
+                for _ in 0u64..(run - 2u64) { out.push(ch) }
+                push_u16_uint(mut out, val, 2u64, 0x30u16, false)
+            } else {
+                push_u16_uint(mut out, val, run, 0x30u16, run == 1u64)
+            }
+            i += run
+        } else if ch == 0x74u16 {
+            // 't' (AM/PM)
+            if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+            let ap = read_lct_units(table_va, if tm.hour < 12i32 { 38u64 } else { 39u64 }, prefer_wide)
+            if run == 1u64 {
+                if !ap.is_empty() { out.push(ap[0]) }
+            } else {
+                for k in 0u64..ap.len() { out.push(ap[k]) }
+            }
+            i += run
+        } else if ch == 0x64u16 {
+            // 'd'
+            if run == 1u64 || run == 2u64 {
+                if tm.mday < 1i32 || tm.mday > 31i32 { return false }
+                push_u16_uint(mut out, tm.mday.cast_unsigned(), run, 0x30u16, run == 1u64)
+            } else if run == 3u64 {
+                if tm.wday < 0i32 || tm.wday > 6i32 { return false }
+                push_lct_units(mut out, table_va, tm.wday.to_u64(), prefer_wide)
+            } else {
+                if tm.wday < 0i32 || tm.wday > 6i32 { return false }
+                push_lct_units(mut out, table_va, 7u64 + tm.wday.to_u64(), prefer_wide)
+            }
+            i += run
+        } else if ch == 0x4Du16 {
+            // 'M'
+            if tm.mon < 0i32 || tm.mon > 11i32 { return false }
+            if run == 1u64 || run == 2u64 {
+                push_u16_uint(mut out, (tm.mon + 1i32).cast_unsigned(), run, 0x30u16, run == 1u64)
+            } else if run == 3u64 {
+                push_lct_units(mut out, table_va, 14u64 + tm.mon.to_u64(), prefer_wide)
+            } else {
+                push_lct_units(mut out, table_va, 26u64 + tm.mon.to_u64(), prefer_wide)
+            }
+            i += run
+        } else if ch == 0x79u16 {
+            // 'y'
+            if tm.year < -1900i32 || tm.year > 8099i32 { return false }
+            let fy = (tm.year + 1900i32).cast_unsigned()
+            if run >= 4u64 {
+                push_u16_uint(mut out, fy, 4u64, 0x30u16, false)
+            } else if run == 1u64 {
+                push_u16_uint(mut out, fy % 100u32, 1u64, 0x30u16, true)
+            } else {
+                push_u16_uint(mut out, fy % 100u32, 2u64, 0x30u16, false)
+            }
+            i += run
+        } else {
+            out.push(ch)
+            i += 1u64
+        }
+    }
+    true
+}
+
+priv fn emit_tz_name(
+    mut state: CrtState,
+    mut out: Vec<u16>,
+    isdst: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let arr = crt_tzname(mut state)
+    if arr != 0u64 {
+        let off = if isdst > 0i32 { 8u64 } else { 0u64 }
+        let p = guest_read_u64(arr + off) ?? 0u64
+        if p != 0u64 {
+            let n = crt_strnlen(p, 128u64)
+            for i in 0u64..n {
+                out.push((guest_read_u8(p + i) ?? 0u8).to_u16())
+            }
+            return
+        }
+    }
+    push_u16_ascii(mut out, "UTC")
+}
+
+priv fn emit_tz_offset(
+    state: CrtState,
+    mut out: Vec<u16>,
+    isdst: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    let (west_secs, _) = read_published_tz(state)
+    let east = -(west_secs + (if isdst > 0i32 { DEFAULT_DST_BIAS } else { 0i64 }))
+    if east < 0i64 {
+        out.push(0x2Du16)
+    } else {
+        out.push(0x2Bu16)
+    }
+    let mag_mins = ((if east < 0i64 { -east } else { east }) / 60i64).to_u32()
+    push_u16_uint(mut out, mag_mins / 60u32, 2u64, 0x30u16, false)
+    push_u16_uint(mut out, mag_mins % 60u32, 2u64, 0x30u16, false)
+}
+
+priv fn emit_spec_u16(
+    mut state: CrtState,
+    mut out: Vec<u16>,
+    spec: u16,
+    alt: bool,
+    tm: TmFields,
+    table_va: u64,
+    prefer_wide: bool,
+    cpp_style: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let zero: u16 = 0x30u16
+    let space: u16 = 0x20u16
+    if spec == 0x25u16 { out.push(0x25u16); return true }
+    if spec == 0x6Eu16 { out.push(0x0Au16); return true }
+    if spec == 0x74u16 { out.push(0x09u16); return true }
+    if spec == 0x59u16 { // 'Y'
+        if tm.year < -1900i32 || tm.year > 8099i32 { return false }
+        push_u16_uint(mut out, (tm.year + 1900i32).cast_unsigned(), 4u64, zero, alt)
+        return true
+    }
+    if spec == 0x79u16 { // 'y'
+        if tm.year < -1900i32 || tm.year > 8099i32 { return false }
+        push_u16_uint(mut out, (tm.year + 1900i32).cast_unsigned() % 100u32, 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x43u16 { // 'C'
+        if tm.year < -1900i32 || tm.year > 8099i32 { return false }
+        push_u16_uint(mut out, (tm.year + 1900i32).cast_unsigned() / 100u32, 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x6Du16 { // 'm'
+        if tm.mon < 0i32 || tm.mon > 11i32 { return false }
+        push_u16_uint(mut out, (tm.mon + 1i32).cast_unsigned(), 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x64u16 || spec == 0x65u16 { // 'd', 'e'
+        if tm.mday < 1i32 || tm.mday > 31i32 { return false }
+        push_u16_uint(mut out, tm.mday.cast_unsigned(), 2u64, if spec == 0x65u16 { space } else { zero }, alt)
+        return true
+    }
+    if spec == 0x48u16 { // 'H'
+        if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+        push_u16_uint(mut out, tm.hour.cast_unsigned(), 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x49u16 { // 'I'
+        if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+        let h12 = tm.hour.cast_unsigned() % 12u32
+        push_u16_uint(mut out, if h12 == 0u32 { 12u32 } else { h12 }, 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x4Du16 { // 'M'
+        if tm.min < 0i32 || tm.min > 59i32 { return false }
+        push_u16_uint(mut out, tm.min.cast_unsigned(), 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x53u16 { // 'S'
+        if tm.sec < 0i32 || tm.sec > 60i32 { return false }
+        push_u16_uint(mut out, tm.sec.cast_unsigned(), 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x70u16 { // 'p'
+        if tm.hour < 0i32 || tm.hour > 23i32 { return false }
+        push_lct_units(mut out, table_va, if tm.hour < 12i32 { 38u64 } else { 39u64 }, prefer_wide)
+        return true
+    }
+    if spec == 0x61u16 || spec == 0x41u16 { // 'a', 'A'
+        if tm.wday < 0i32 || tm.wday > 6i32 { return false }
+        let base_idx: u64 = if spec == 0x61u16 { 0u64 } else { 7u64 }
+        push_lct_units(mut out, table_va, base_idx + tm.wday.to_u64(), prefer_wide)
+        return true
+    }
+    if spec == 0x62u16 || spec == 0x68u16 || spec == 0x42u16 { // 'b', 'h', 'B'
+        if tm.mon < 0i32 || tm.mon > 11i32 { return false }
+        let base_idx: u64 = if spec == 0x42u16 { 26u64 } else { 14u64 }
+        push_lct_units(mut out, table_va, base_idx + tm.mon.to_u64(), prefer_wide)
+        return true
+    }
+    if spec == 0x6Au16 { // 'j'
+        if tm.yday < 0i32 || tm.yday > 365i32 { return false }
+        push_u16_uint(mut out, (tm.yday + 1i32).cast_unsigned(), 3u64, zero, alt)
+        return true
+    }
+    if spec == 0x77u16 { // 'w'
+        if tm.wday < 0i32 || tm.wday > 6i32 { return false }
+        push_u16_uint(mut out, tm.wday.cast_unsigned(), 1u64, zero, false)
+        return true
+    }
+    if spec == 0x75u16 { // 'u'
+        if tm.wday < 0i32 || tm.wday > 6i32 { return false }
+        let u = if tm.wday == 0i32 { 7u32 } else { tm.wday.cast_unsigned() }
+        push_u16_uint(mut out, u, 1u64, zero, false)
+        return true
+    }
+    if spec == 0x55u16 || spec == 0x57u16 { // 'U', 'W'
+        if tm.wday < 0i32 || tm.wday > 6i32 || tm.yday < 0i32 || tm.yday > 365i32 { return false }
+        let wd = if spec == 0x55u16 { tm.wday } else if tm.wday == 0i32 { 6i32 } else { tm.wday - 1i32 }
+        push_u16_uint(mut out, ((tm.yday + 7i32 - wd) / 7i32).cast_unsigned(), 2u64, zero, alt)
+        return true
+    }
+    if spec == 0x47u16 || spec == 0x67u16 || spec == 0x56u16 { // 'G', 'g', 'V'
+        let .Some((iy, iw)) = iso_week_year(tm) else { return false }
+        if spec == 0x47u16 {
+            // UCRT keeps 4-digit padding for `%#G`.
+            push_u16_uint(mut out, iy, 4u64, zero, false)
+        } else if spec == 0x67u16 {
+            push_u16_uint(mut out, iy % 100u32, 2u64, zero, alt)
+        } else {
+            push_u16_uint(mut out, iw, 2u64, zero, alt)
+        }
+        return true
+    }
+    if spec == 0x5Au16 { emit_tz_name(mut state, mut out, tm.isdst); return true }
+    if spec == 0x7Au16 { emit_tz_offset(state, mut out, tm.isdst); return true }
+    if spec == 0x46u16 { // 'F'
+        if !emit_spec_u16(mut state, mut out, 0x59u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x2Du16)
+        if !emit_spec_u16(mut state, mut out, 0x6Du16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x2Du16)
+        return emit_spec_u16(mut state, mut out, 0x64u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x44u16 { // 'D'
+        if !emit_spec_u16(mut state, mut out, 0x6Du16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x2Fu16)
+        if !emit_spec_u16(mut state, mut out, 0x64u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x2Fu16)
+        return emit_spec_u16(mut state, mut out, 0x79u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x52u16 { // 'R'
+        if !emit_spec_u16(mut state, mut out, 0x48u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x3Au16)
+        return emit_spec_u16(mut state, mut out, 0x4Du16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x54u16 { // 'T'
+        if !emit_spec_u16(mut state, mut out, 0x48u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x3Au16)
+        if !emit_spec_u16(mut state, mut out, 0x4Du16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x3Au16)
+        return emit_spec_u16(mut state, mut out, 0x53u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x72u16 { // 'r'
+        if !emit_spec_u16(mut state, mut out, 0x49u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x3Au16)
+        if !emit_spec_u16(mut state, mut out, 0x4Du16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x3Au16)
+        if !emit_spec_u16(mut state, mut out, 0x53u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x20u16)
+        return emit_spec_u16(mut state, mut out, 0x70u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x78u16 { // 'x'
+        if table_va != 0u64 {
+            let pic = read_lct_units(table_va, if alt { 41u64 } else { 40u64 }, prefer_wide)
+            return emit_win_picture(mut out, pic.view_of(), tm, table_va, prefer_wide)
+        }
+        return emit_spec_u16(mut state, mut out, 0x44u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x58u16 { // 'X'
+        if table_va != 0u64 {
+            let pic = read_lct_units(table_va, 42u64, prefer_wide)
+            return emit_win_picture(mut out, pic.view_of(), tm, table_va, prefer_wide)
+        }
+        return emit_spec_u16(mut state, mut out, 0x54u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    if spec == 0x63u16 { // 'c'
+        if cpp_style {
+            if !emit_spec_u16(mut state, mut out, 0x78u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+            out.push(0x20u16)
+            return emit_spec_u16(mut state, mut out, 0x58u16, false, tm, table_va, prefer_wide, cpp_style)
+        }
+        if !emit_spec_u16(mut state, mut out, 0x61u16, false, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x20u16)
+        if !emit_spec_u16(mut state, mut out, 0x62u16, false, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x20u16)
+        if !emit_spec_u16(mut state, mut out, 0x65u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x20u16)
+        if !emit_spec_u16(mut state, mut out, 0x54u16, alt, tm, table_va, prefer_wide, cpp_style) { return false }
+        out.push(0x20u16)
+        return emit_spec_u16(mut state, mut out, 0x59u16, alt, tm, table_va, prefer_wide, cpp_style)
+    }
+    out.push(0x25u16)
+    out.push(spec)
+    true
+}
+
+priv fn format_strftime_u16(
+    mut state: CrtState,
+    fmt: [u16],
+    tm: TmFields,
+    table_va: u64,
+    prefer_wide: bool,
+    cpp_style: bool,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < fmt.len() {
+        if fmt[i] == 0x25u16 && i + 1u64 < fmt.len() {
+            i += 1u64
+            let alt = false
+            while i < fmt.len() && (fmt[i] == 0x23u16 || fmt[i] == 0x45u16 || fmt[i] == 0x4Fu16) {
+                if fmt[i] == 0x23u16 { alt = true }
+                i += 1u64
+            }
+            if i >= fmt.len() { return .None }
+            if !emit_spec_u16(mut state, mut out, fmt[i], alt, tm, table_va, prefer_wide, cpp_style) {
+                return .None
+            }
+        } else {
+            out.push(fmt[i])
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn beh_strftime_checked(
+    mut state: CrtState,
+    buf: u64,
+    max_size: u64,
+    fmt_va: u64,
+    tm_va: u64,
+    table_va: u64,
+    cpp_style: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0u64 || max_size == 0u64 || fmt_va == 0u64 || tm_va == 0u64 {
+        if buf != 0u64 && max_size > 0u64 { let _ = guest_write_u8(buf, 0u8) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (0u64, true)
+    }
+    let flen = crt_strnlen(fmt_va, 4096u64)
+    let fmt: Vec<u16> = Vec.with_capacity(flen)
+    for i in 0u64..flen {
+        fmt.push((guest_read_u8(fmt_va + i) ?? 0u8).to_u16())
+    }
+    let tm = read_tm_fields(tm_va)
+    let .Some(out) = format_strftime_u16(mut state, fmt.view_of(), tm, table_va, false, cpp_style) else {
+        let _ = guest_write_u8(buf, 0u8)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (0u64, true)
+    }
+    if out.len() + 1u64 > max_size {
+        let _ = guest_write_u8(buf, 0u8)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return (0u64, false)
+    }
+    for i in 0u64..out.len() {
+        let _ = guest_write_u8(buf + i, (out[i] & 0xFFu16).to_u8())
+    }
+    let _ = guest_write_u8(buf + out.len(), 0u8)
+    (out.len(), false)
+}
+
+priv fn beh_wcsftime_checked(
+    mut state: CrtState,
+    buf: u64,
+    max_units: u64,
+    fmt_va: u64,
+    tm_va: u64,
+    table_va: u64,
+    cpp_style: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys } {
+    if buf == 0u64 || max_units == 0u64 || fmt_va == 0u64 || tm_va == 0u64 {
+        if buf != 0u64 && max_units > 0u64 { let _ = guest_write_u16(buf, 0u16) }
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (0u64, true)
+    }
+    let flen = crt_wcsnlen(fmt_va, 4096u64)
+    let fmt: Vec<u16> = Vec.with_capacity(flen)
+    for i in 0u64..flen {
+        fmt.push(guest_read_u16(fmt_va + i * 2u64) ?? 0u16)
+    }
+    let tm = read_tm_fields(tm_va)
+    let .Some(out) = format_strftime_u16(mut state, fmt.view_of(), tm, table_va, true, cpp_style) else {
+        let _ = guest_write_u16(buf, 0u16)
+        let _ = crt_set_errno(mut state, EINVAL)
+        return (0u64, true)
+    }
+    if out.len() + 1u64 > max_units {
+        let _ = guest_write_u16(buf, 0u16)
+        let _ = crt_set_errno(mut state, ERANGE)
+        return (0u64, false)
+    }
+    for i in 0u64..out.len() {
+        let _ = guest_write_u16(buf + i * 2u64, out[i])
+    }
+    let _ = guest_write_u16(buf + out.len() * 2u64, 0u16)
+    (out.len(), false)
+}

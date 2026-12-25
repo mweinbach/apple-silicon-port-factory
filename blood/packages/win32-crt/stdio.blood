@@ -76,6 +76,10 @@ priv fn resolve_output_stream(
     mut state: CrtState,
     stream_va: u64,
 ) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if stream_va == 0 {
+        let _ = crt_set_errno(mut state, EINVAL)
+        return .None
+    }
     match resolve_stream_id(state, stream_va) {
         .Some(STREAM_STDOUT) => .Some(STREAM_STDOUT)
         .Some(STREAM_STDERR) => .Some(STREAM_STDERR)
@@ -570,7 +574,12 @@ priv fn format_float(
         if dec <= 18u8 {
             std.text.push_f64_ties_even(mut tmp, abs_val, dec)
         }
-        body.push_str(tmp)
+        if (options & CRT_PRINTF_STANDARD_ROUNDING) == 0 && dec <= 18u8 && f64_ties_even_rounded_down(abs_val, dec.to_u64()) {
+            let bumped = increment_decimal_text(tmp)
+            body.push_bytes(bumped.view_of())
+        } else {
+            body.push_str(tmp)
+        }
         if prec > 18 {
             push_repeat(mut body, '0', prec - 18)
         } else if prec == 0 && spec.alt {
@@ -773,14 +782,15 @@ pub fn format_printf(
     mut args: PrintfArgs,
     options: u64,
 ) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
-    format_printf_mode(fmt, mut args, options, .Narrow)
+    format_printf_mode_opts(fmt, mut args, options, .Narrow, false)
 }
 
-priv fn format_printf_mode(
+priv fn format_printf_mode_opts(
     fmt: [u8],
     mut args: PrintfArgs,
     options: u64,
     mode: PrintfCharMode,
+    allow_count_n: bool,
 ) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
     let out = std.bytes.Bytes.with_capacity(std.num.min(fmt.len(), MAX_FMT_OUTPUT_BYTES) + 16)
     let n = fmt.len()
@@ -901,8 +911,24 @@ priv fn format_printf_mode(
         i += 1
 
         if conv == 'n' {
-            // Unconditionally reject `%n` write-what-where per MSVC default.
-            return .Err(EINVAL)
+            if !allow_count_n {
+                return .Err(EINVAL)
+            }
+            let ptr = args.next_u64()
+            if ptr == 0u64 {
+                return .Err(EINVAL)
+            }
+            let cnt = out.len()
+            if spec.len_mod == LEN_HH {
+                let _ = guest_write_u8(ptr, (cnt & 0xFFu64).to_u8())
+            } else if spec.len_mod == LEN_H {
+                let _ = guest_write_u16(ptr, (cnt & 0xFFFFu64).to_u16())
+            } else if spec.len_mod == LEN_LL {
+                let _ = guest_write_u64(ptr, cnt)
+            } else {
+                let _ = guest_write_u32(ptr, (cnt & 0xFFFF_FFFFu64).to_u32())
+            }
+            continue
         }
         let rem = if out.len() >= MAX_FMT_OUTPUT_BYTES { 0 } else { MAX_FMT_OUTPUT_BYTES - out.len() }
         if spec.width > rem {
@@ -1011,16 +1037,19 @@ priv fn format_guest_fmt(
     options: u64,
 ) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     if fmt_va == 0 {
+        state.last_fmt_invalid_param = true
         let _ = crt_set_errno(mut state, EINVAL)
         return .None
     }
     let .Ok(fmt_bytes) = try win32_rt_base.read_cstr_bytes(fmt_va, MAX_STR_SCAN) else {
+        state.last_fmt_invalid_param = true
         let _ = crt_set_errno(mut state, EINVAL)
         return .None
     }
-    match format_printf(fmt_bytes.view_of(), mut args, options) {
+    match format_printf_mode_opts(fmt_bytes.view_of(), mut args, options, .Narrow, state.printf_count_output) {
         .Ok(buf) => .Some(move buf)
         .Err(code) => {
+            if code == EINVAL { state.last_fmt_invalid_param = true }
             let _ = crt_set_errno(mut state, code)
             .None
         }

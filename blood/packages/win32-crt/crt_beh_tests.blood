@@ -1,0 +1,731 @@
+/// Clean-room MIT/Apache-2.0 behavioral regression tests for `win32_crt`.
+/// Covers runtime/descriptor state, FP edge cases, `qsort`/`qsort_s`/`bsearch`,
+/// calendar/TZ/DST, UCRT 704-byte `LC_TIME` and `strftime`/`_Strftime`/`_Wcsftime`,
+/// BMP `_wctype` and locale layout, live `environ` lookup, `_seh_filter_*`,
+/// `__dllonexit`, secure string/multibyte/integer conversions, `printf`
+/// rounding and `%n` toggle, and FH3 `/EHs` unwind filtering.
+namespace win32_crt
+
+/// Simple tracked guest allocator with configurable byte limit (`[ctl + 0]`)
+/// and live size metadata for testing `realloc`, `_recalloc`, `_Gettnames`,
+/// and `__dllonexit`.
+priv layer BehAlloc(ctl_va: u64, arena_va: u64, cap: u64): CrtAllocator needs { port_guest_mem.GuestMemSys } {
+    fn alloc(size: u64, zero: bool) -> u64 {
+        let limit = port_guest_mem.GuestMemSys.rd_u64(ctl_va)
+        if size > limit { return 0u64 }
+        let cur = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 8u64)
+        let eff = if size == 0u64 { 16u64 } else { size }
+        let step = (eff + 31u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+        if cur + step > cap { return 0u64 }
+        let hdr = arena_va + cur
+        port_guest_mem.GuestMemSys.wr_u64(hdr, size)
+        port_guest_mem.GuestMemSys.wr_u64(ctl_va + 8u64, cur + step)
+        let ptr = hdr + 16u64
+        if zero && size > 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, size)
+        }
+        ptr
+    }
+
+    fn realloc(ptr: u64, new_size: u64) -> u64 {
+        let limit = port_guest_mem.GuestMemSys.rd_u64(ctl_va)
+        if new_size > limit { return 0u64 }
+        let old_sz = if ptr >= arena_va + 16u64 && ptr < arena_va + cap {
+            port_guest_mem.GuestMemSys.rd_u64(ptr - 16u64)
+        } else {
+            return 0u64
+        }
+        let cur = port_guest_mem.GuestMemSys.rd_u64(ctl_va + 8u64)
+        let step = (new_size + 31u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+        if cur + step > cap { return 0u64 }
+        let hdr = arena_va + cur
+        port_guest_mem.GuestMemSys.wr_u64(hdr, new_size)
+        port_guest_mem.GuestMemSys.wr_u64(ctl_va + 8u64, cur + step)
+        let dst = hdr + 16u64
+        let copy_n = std.num.min(old_sz, new_size)
+        if copy_n > 0u64 {
+            port_guest_mem.GuestMemSys.copy(dst, ptr, copy_n)
+        }
+        dst
+    }
+
+    fn free(_ptr: u64) -> bool { true }
+
+    fn size(ptr: u64) -> Option<u64> {
+        if ptr >= arena_va + 16u64 && ptr < arena_va + cap {
+            return .Some(port_guest_mem.GuestMemSys.rd_u64(ptr - 16u64))
+        }
+        .None
+    }
+}
+
+/// Callback runner comparing unaligned `u16` elements modulo `1000` (with
+/// `a == 0` treated as key `0`) for `qsort` and `bsearch` verification.
+priv layer Mod1000Callbacks: CrtCallbackRunner needs { port_guest_mem.GuestMemSys } {
+    fn call_void(_fn_va: u64) fails { CrtCallbackError } {}
+    fn call_ret_i32(_fn_va: u64) -> i32 fails { CrtCallbackError } { 0i32 }
+    fn call_cmp_i32(_fn_va: u64, a: u64, b: u64) -> i32 fails { CrtCallbackError } {
+        let va = if a == 0u64 { 0i32 } else { (guest_read_u16(a) ?? 0u16).to_i32() % 1000i32 }
+        let vb = if b == 0u64 { 0i32 } else { (guest_read_u16(b) ?? 0u16).to_i32() % 1000i32 }
+        va - vb
+    }
+}
+
+/// `GuestDispatch` supporting `qsort_s` mod-1000 comparator (target `0x8800_0001`,
+/// counting calls into `*(u64*)rcx`) and invalid-parameter / signal / `new_handler`
+/// recording into `log_va`.
+priv layer BehDispatch(log_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        if target_va == 0x8800_0001u64 {
+            let va = (guest_read_u16(rdx) ?? 0u16).to_i32() % 1000i32
+            let vb = (guest_read_u16(r8) ?? 0u16).to_i32() % 1000i32
+            if rcx == 0u64 {
+                return (vb - va).cast_unsigned().to_u64()
+            }
+            let c = guest_read_u64(rcx) ?? 0u64
+            let _ = guest_write_u64(rcx, c + 1u64)
+            return (va - vb).cast_unsigned().to_u64()
+        }
+        let n = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        let probe_va = port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64)
+        let recorded_r8 = if probe_va != 0u64 { (guest_read_u32(probe_va) ?? 0u32).to_u64() } else { r8 }
+        let slot = log_va + 16u64 + n * 24u64
+        port_guest_mem.GuestMemSys.wr_u64(slot, target_va)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 8u64, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 16u64, if probe_va != 0u64 { recorded_r8 } else { rdx })
+        port_guest_mem.GuestMemSys.wr_u64(log_va, n + 1u64)
+        0u64
+    }
+    fn is_executable_guest(_addr: u64) -> bool { true }
+}
+
+priv fn beh_wr_tm(
+    va: u64,
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+) needs { port_guest_mem.GuestMemSys } {
+    assert guest_write_u32(va + 0u64, sec.cast_unsigned())
+    assert guest_write_u32(va + 4u64, min.cast_unsigned())
+    assert guest_write_u32(va + 8u64, hour.cast_unsigned())
+    assert guest_write_u32(va + 12u64, mday.cast_unsigned())
+    assert guest_write_u32(va + 16u64, mon.cast_unsigned())
+    assert guest_write_u32(va + 20u64, year.cast_unsigned())
+    assert guest_write_u32(va + 24u64, wday.cast_unsigned())
+    assert guest_write_u32(va + 28u64, yday.cast_unsigned())
+    assert guest_write_u32(va + 32u64, isdst.cast_unsigned())
+}
+
+priv fn beh_rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (guest_read_u32(va) ?? 0u32).cast_signed()
+}
+
+priv fn beh_args(a: u64, b: u64, c: u64, d: u64) -> Win64Args {
+    Win64Args.from_regs(a, b, c, d, 0u64)
+}
+
+priv fn beh_inv_count(log_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(log_va)
+}
+
+test "crt_beh getpid error_mode isatty setmode fmode heap handlers and math" {
+    provide { port_guest_mem.GuestMemSys } {
+        let scratch = alloc_scratch(65536u64)
+        assert scratch != 0u64
+        defer free_scratch(scratch, 65536u64)
+        let ctl = scratch
+        let log = scratch + 0x200u64
+        let teb = scratch + 0x1000u64
+        let arena = scratch + 0x2000u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl, 0x4000u64)
+
+        let saved_teb = win32_rt_base.tls_get_teb()
+        defer win32_rt_base.tls_set_teb(saved_teb)
+        win32_rt_base.tls_set_teb(0u64)
+        assert crt_getpid() == 1000u32
+        assert guest_write_u64(teb + win32_abi_core.TEB_CLIENT_ID_PROCESS, 0x1234u64)
+        win32_rt_base.tls_set_teb(teb)
+        assert crt_getpid() == 0x1234u32
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let _ = crt_set_thread_local_invalid_parameter_handler(mut state, 0x9000_0001u64)
+
+        provide { BehAlloc(ctl, arena, 0x8000u64), CrtStdio.Buffered, Mod1000Callbacks, BehDispatch(log), x86_eh.ChainHooks.Default } {
+            assert dispatch_crt_by_id(mut state, EXP_GETPID, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Return(0x1234u32)
+
+            // `_set_error_mode`
+            assert crt_set_error_mode(mut state, 1i32) == 0i32
+            assert dispatch_crt_by_id(mut state, EXP_SET_ERROR_MODE, beh_args(4u64, 0u64, 0u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL
+            assert crt_set_error_mode(mut state, CRT_REPORT_ERRMODE) == 1i32
+            assert beh_inv_count(log) == 1u64
+
+            // `_isatty` & `_setmode` (mode checked before fd; UTF modes normalize to `_O_WTEXT`)
+            assert dispatch_crt_by_id(mut state, EXP_ISATTY, beh_args(std.u64.MAX, 0u64, 0u64, 0u64))
+                == .Return(0u32)
+            assert read_errno(mut state) == EBADF && beh_inv_count(log) == 2u64
+            assert crt_isatty(mut state, 1i32) == 1i32
+            assert dispatch_crt_by_id(mut state, EXP_SETMODE, beh_args(std.u64.MAX, 0u64, 0u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 3u64
+            assert dispatch_crt_by_id(mut state, EXP_SETMODE, beh_args(std.u64.MAX, 0x4000u64, 0u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EBADF && beh_inv_count(log) == 4u64
+            assert crt_setmode(mut state, 5i32, CRT_O_U16TEXT) == CRT_O_BINARY
+            assert crt_setmode(mut state, 5i32, CRT_O_U8TEXT) == CRT_O_WTEXT
+            assert crt_setmode(mut state, 5i32, CRT_O_BINARY) == CRT_O_WTEXT
+
+            // `_set_fmode(_O_WTEXT)`
+            assert crt_set_fmode(mut state, CRT_O_WTEXT) == 0i32
+            assert crt_set_fmode(mut state, CRT_O_TEXT) == 0i32
+
+            // `_aligned_malloc(0, 64)` rejected with `EINVAL` + invalid-param
+            let a = crt_aligned_malloc(mut state, 16u64, 64u64)
+            assert a != 0u64
+            assert dispatch_crt_by_id(mut state, EXP_ALIGNED_MALLOC, beh_args(0u64, 64u64, 0u64, 0u64))
+                == .Return64(0u64)
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 5u64
+            assert dispatch_crt_by_id(mut state, EXP_ALIGNED_REALLOC, beh_args(a, 30u64, 3u64, 0u64))
+                == .Return64(0u64)
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 6u64
+            crt_aligned_free(mut state, a)
+
+            // `realloc` / `_recalloc` invoke `new_handler` for `<= i64::MAX`, not `u64::MAX`
+            let p = crt_malloc(mut state, 16u64)
+            assert p != 0u64
+            let _ = crt_set_new_handler(mut state, 0x9000_0002u64)
+            let _ = crt_set_new_mode(mut state, 1i32)
+            assert dispatch_crt_by_id(mut state, EXP_REALLOC, beh_args(p, 0x7FFF_FFFF_FFFF_FFFFu64, 0u64, 0u64))
+                == .Return64(0u64)
+            assert read_errno(mut state) == ENOMEM && beh_inv_count(log) == 7u64
+            assert dispatch_crt_by_id(mut state, EXP_RECALLOC, beh_args(p, 1u64, 0x7FFF_FFFF_FFFF_FFFFu64, 0u64))
+                == .Return64(0u64)
+            assert read_errno(mut state) == ENOMEM && beh_inv_count(log) == 8u64
+            assert dispatch_crt_by_id(mut state, EXP_REALLOC, beh_args(p, std.u64.MAX, 0u64, 0u64))
+                == .Return64(0u64)
+            assert read_errno(mut state) == ENOMEM && beh_inv_count(log) == 8u64
+
+            // `_beginthreadex` with null `start_addr` preserves `thrdaddr_out`
+            let tid_out = scratch + 0x1200u64
+            assert guest_write_u32(tid_out, 123u32)
+            assert crt_beginthreadex(mut state, 0u64, 0u32, 0u64, 0u64, 0u32, tid_out) == 0u64
+            assert (guest_read_u32(tid_out) ?? 0u32) == 123u32 && read_errno(mut state) == EINVAL
+
+            // Null stream stdio returns `EINVAL` and invokes invalid-param
+            let str_va = scratch + 0x1210u64
+            put_cstr(str_va, "x")
+            assert dispatch_crt_by_id(mut state, EXP_FPUTC, beh_args(120u64, 0u64, 0u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 9u64
+            assert dispatch_crt_by_id(mut state, EXP_FPUTS, beh_args(str_va, 0u64, 0u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 10u64
+            assert dispatch_crt_by_id(mut state, EXP_FPUTWC, beh_args(3u64, 0u64, 0u64, 0u64))
+                == .Return(0xFFFFu32)
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 11u64
+            assert dispatch_crt_by_id(mut state, EXP_FCLOSE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 12u64
+            assert dispatch_crt_by_id(mut state, EXP_SETVBUF, beh_args(0u64, 0u64, 4u64, 0u64))
+                == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 13u64
+
+            // `frexp` preserves `*exp_out` on Inf/NaN; `ilogbf` returns `INT_MAX` on NaN/Inf
+            let exp_va = scratch + 0x1220u64
+            assert guest_write_u32(exp_va, 77u32)
+            let _ = crt_frexp(std.f64.INFINITY, exp_va)
+            assert (guest_read_u32(exp_va) ?? 0u32) == 77u32
+            let _ = crt_frexp(std.f64.NAN, exp_va)
+            assert (guest_read_u32(exp_va) ?? 0u32) == 77u32
+            let _ = crt_frexp(0.0, exp_va)
+            assert (guest_read_u32(exp_va) ?? 99u32) == 0u32
+
+            assert crt_ilogbf(std.f32.NAN) == std.i32.MAX
+            assert crt_ilogbf(std.f32.INFINITY) == std.i32.MAX
+            assert crt_ilogbf(0.0f32) == std.i32.MIN
+            assert crt_ilogbf(std.f32.from_bits(1u32)) == -149i32
+        }
+    }
+}
+
+test "crt_beh qsort tie order, qsort_s call count, bsearch null key, and seh_filter" {
+    provide { port_guest_mem.GuestMemSys } {
+        let scratch = alloc_scratch(32768u64)
+        assert scratch != 0u64
+        defer free_scratch(scratch, 32768u64)
+        let ctl = scratch
+        let log = scratch + 0x200u64
+        let arena = scratch + 0x2000u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl, 0x4000u64)
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let _ = crt_set_thread_local_invalid_parameter_handler(mut state, 0x9000_0001u64)
+
+        provide { BehAlloc(ctl, arena, 0x4000u64), CrtStdio.Buffered, Mod1000Callbacks, BehDispatch(log), x86_eh.ChainHooks.Default } {
+            let data = scratch + 0x1001u64 // unaligned
+            let inp: [u16; 9] = [1003u16, 2007u16, 3006u16, 4005u16, 5004u16, 6003u16, 7002u16, 8001u16, 9000u16]
+            let exp: [u16; 9] = [9000u16, 8001u16, 7002u16, 6003u16, 1003u16, 5004u16, 4005u16, 3006u16, 2007u16]
+            for i in 0u64..9u64 { assert guest_write_u16(data + i * 2u64, inp[i]) }
+            crt_qsort(mut state, data, 9u64, 2u64, 0x1000u64)
+            for i in 0u64..9u64 { assert guest_read_u16(data + i * 2u64) == .Some(exp[i]) }
+            assert crt_bsearch(mut state, 0u64, data, 9u64, 2u64, 0x1000u64) == data
+
+            let calls_va = scratch + 0x1040u64
+            assert guest_write_u64(calls_va, 0u64)
+            crt_qsort_s(mut state, data, 8u64, 2u64, 0x8800_0001u64, calls_va)
+            assert (guest_read_u64(calls_va) ?? 0u64) == 28u64
+
+            let _ = crt_set_errno(mut state, 99i32)
+            crt_qsort(mut state, 0u64, 0u64, 2u64, 0x1000u64)
+            assert crt_bsearch(mut state, scratch, 0u64, 0u64, 2u64, 0x1000u64) == 0u64
+            assert read_errno(mut state) == 99i32
+            let _ = dispatch_crt_by_id(mut state, EXP_QSORT, beh_args(data, 2u64, 2u64, 0u64))
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 1u64
+            crt_qsort_s(mut state, data, std.u64.MAX, 2u64, 0x8800_0001u64, calls_va)
+            assert read_errno(mut state) == ERANGE && beh_inv_count(log) == 1u64
+
+            // `_seh_filter_exe` / `_seh_filter_dll` with unaligned `EXCEPTION_POINTERS`
+            let rec = scratch + 0x1100u64
+            let ptrs = scratch + 0x1141u64 // unaligned
+            assert guest_write_u32(rec, 0xC000_008Eu32) // FLT_DIVIDE_BY_ZERO
+            assert guest_write_u64(ptrs, rec)
+            let _ = crt_signal(mut state, SIGFPE, 0x9000_0077u64)
+            assert crt_seh_filter_dll(mut state, 0xC000_008Eu32, ptrs) == 0i32
+            assert crt_seh_filter_exe(mut state, 0xC000_008Eu32, ptrs) == -1i32
+            assert beh_inv_count(log) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log + 16u64 + 24u64) == 0x9000_0077u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log + 16u64 + 24u64 + 8u64) == SIGFPE.to_u64()
+            assert port_guest_mem.GuestMemSys.rd_u64(log + 16u64 + 24u64 + 16u64) == 0x83u64
+            // Reset to `SIG_DFL`, so second call returns `0`.
+            assert crt_seh_filter_exe(mut state, 0xC000_008Eu32, ptrs) == 0i32
+
+            // `__dllonexit` with unaligned `begin`/`end` slots and guard bytes
+            let tbl = crt_malloc(mut state, 8u64)
+            let bg = scratch + 0x1200u64
+            let ed = scratch + 0x1220u64
+            port_guest_mem.GuestMemSys.fill(bg, 0x5Au8, 10u64)
+            port_guest_mem.GuestMemSys.fill(ed, 0x5Au8, 10u64)
+            assert guest_write_u64(bg + 1u64, tbl)
+            assert guest_write_u64(ed + 1u64, tbl)
+            assert crt_dllonexit(mut state, 0x4444_5555u64, bg + 1u64, ed + 1u64) == 0x4444_5555u64
+            let new_tbl = guest_read_u64(bg + 1u64) ?? 0u64
+            let new_end = guest_read_u64(ed + 1u64) ?? 0u64
+            assert new_end == new_tbl + 8u64
+            assert guest_read_u64(new_tbl) == .Some(0x4444_5555u64)
+            assert guest_read_u8(bg) == .Some(0x5Au8) && guest_read_u8(bg + 9u64) == .Some(0x5Au8)
+            assert guest_read_u8(ed) == .Some(0x5Au8) && guest_read_u8(ed + 9u64) == .Some(0x5Au8)
+        }
+    }
+}
+
+test "crt_beh calendar tz dst gettnames and strftime" {
+    provide { port_guest_mem.GuestMemSys } {
+        let scratch = alloc_scratch(65536u64)
+        assert scratch != 0u64
+        defer free_scratch(scratch, 65536u64)
+        let ctl = scratch
+        let log = scratch + 0x200u64
+        let arena = scratch + 0x2000u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl, 0x8000u64)
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let _ = crt_set_thread_local_invalid_parameter_handler(mut state, 0x9000_0001u64)
+
+        provide { BehAlloc(ctl, arena, 0x8000u64), CrtStdio.Buffered, Mod1000Callbacks, BehDispatch(log), x86_eh.ChainHooks.Default } {
+            // `_difftime64` rejects negative timestamps without invalid-param
+            let _ = crt_set_errno(mut state, 71i32)
+            assert crt_difftime64_checked(mut state, 0i64, 7i64) == -7.0 && read_errno(mut state) == 71i32
+            assert crt_difftime64_checked(mut state, 5i64, -20i64) == 0.0 && read_errno(mut state) == EINVAL
+            assert beh_inv_count(log) == 0u64
+
+            // `_gmtime64_s` / `_localtime64_s` sentinel fill & `-43200` boundary
+            let tm_buf = scratch + 0x1000u64
+            let tm_odd = tm_buf + 1u64
+            port_guest_mem.GuestMemSys.fill(tm_buf, 0xABu8, 38u64)
+            assert dispatch_crt_by_id(mut state, EXP_GMTIME64_S, beh_args(tm_odd, 0u64, 0u64, 0u64))
+                == .Return(EINVAL.cast_unsigned())
+            for i in 1u64..37u64 { assert guest_read_u8(tm_buf + i) == .Some(0xFFu8) }
+            assert guest_read_u8(tm_buf) == .Some(0xABu8) && guest_read_u8(tm_buf + 37u64) == .Some(0xABu8)
+            assert beh_inv_count(log) == 1u64
+
+            let t_va = scratch + 0x1040u64
+            assert guest_write_u64(t_va, (-43200i64).cast_unsigned())
+            assert crt_gmtime64_s(mut state, tm_odd, t_va) == 0i32
+            assert beh_rd_i32(tm_odd + 20u64) == 69i32 && beh_rd_i32(tm_odd + 16u64) == 11i32 && beh_rd_i32(tm_odd + 12u64) == 31i32
+            assert guest_write_u64(t_va, (-43201i64).cast_unsigned())
+            assert dispatch_crt_by_id(mut state, EXP_GMTIME64_S, beh_args(tm_odd, t_va, 0u64, 0u64))
+                == .Return(EINVAL.cast_unsigned())
+            assert beh_inv_count(log) == 1u64
+            assert guest_write_u64(t_va, (-1i64).cast_unsigned())
+            assert dispatch_crt_by_id(mut state, EXP_LOCALTIME64_S, beh_args(tm_odd, t_va, 0u64, 0u64))
+                == .Return(EINVAL.cast_unsigned())
+            assert beh_inv_count(log) == 1u64
+
+            // `_mkgmtime64` Euclidean negative month normalization & writeback
+            beh_wr_tm(tm_odd, 120i32, 58i32, 23i32, 31i32, -1i32, 71i32, std.i32.MAX, std.i32.MIN, 1i32)
+            assert crt_mkgmtime64(tm_odd) == 31536000i64
+            assert beh_rd_i32(tm_odd + 20u64) == 71i32 && beh_rd_i32(tm_odd + 16u64) == 0i32 && beh_rd_i32(tm_odd + 12u64) == 1i32
+            assert beh_rd_i32(tm_odd + 24u64) == 5i32 && beh_rd_i32(tm_odd + 28u64) == 0i32 && beh_rd_i32(tm_odd + 32u64) == 0i32
+            assert dispatch_crt_by_id(mut state, EXP_MKGMTIME64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Return64(std.u64.MAX)
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 2u64
+
+            // Published EST5EDT (west=18000, daylight=1) DST transitions & `%Z %z`
+            let est_va = scratch + 0x1060u64
+            let edt_va = scratch + 0x1068u64
+            put_cstr(est_va, "EST")
+            put_cstr(edt_va, "EDT")
+            assert guest_write_u32(crt_tz_zero_cell(mut state), 18000u32)
+            assert guest_write_u32(crt_daylight(mut state), 1u32)
+            let tzn = crt_tzname(mut state)
+            assert guest_write_u64(tzn, est_va) && guest_write_u64(tzn + 8u64, edt_va)
+            let starts: [i64; 3] = [1143961200i64, 1173596400i64, 1710054000i64]
+            let ends: [i64; 3] = [1162101600i64, 1194156000i64, 1730613600i64]
+            let fmt_va = scratch + 0x1100u64
+            let out_va = scratch + 0x1200u64
+            put_cstr(fmt_va, "%Z %z")
+            for i in 0u64..3u64 {
+                assert guest_write_u64(t_va, (starts[i] - 1i64).cast_unsigned())
+                assert crt_localtime64_s(mut state, tm_odd, t_va) == 0i32
+                assert beh_rd_i32(tm_odd + 8u64) == 1i32 && beh_rd_i32(tm_odd + 32u64) == 0i32
+                assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(9u64)
+                assert get_cstr(out_va) == "EST -0500"
+                assert crt_mktime64(mut state, tm_odd) == starts[i] - 1i64
+
+                assert guest_write_u64(t_va, starts[i].cast_unsigned())
+                assert crt_localtime64_s(mut state, tm_odd, t_va) == 0i32
+                assert beh_rd_i32(tm_odd + 8u64) == 3i32 && beh_rd_i32(tm_odd + 32u64) == 1i32
+                assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(9u64)
+                assert get_cstr(out_va) == "EDT -0400"
+                assert crt_mktime64(mut state, tm_odd) == starts[i]
+
+                // Fall-back ambiguity `01:30`: `isdst=1` -> `end - 1800`, `isdst=-1` -> `end + 1800`
+                assert guest_write_u64(t_va, ends[i].cast_unsigned())
+                assert crt_localtime64_s(mut state, tm_odd, t_va) == 0i32
+                assert guest_write_u32(tm_odd + 4u64, 30u32)
+                assert guest_write_u32(tm_odd + 32u64, 1u32)
+                assert crt_mktime64(mut state, tm_odd) == ends[i] - 1800i64
+                assert guest_write_u32(tm_odd + 32u64, 0xFFFF_FFFFu32)
+                assert crt_mktime64(mut state, tm_odd) == ends[i] + 1800i64
+            }
+
+            // `IST-05:30`
+            let ist_va = scratch + 0x1070u64
+            put_cstr(ist_va, "IST")
+            assert guest_write_u32(crt_tz_zero_cell(mut state), (-19800i32).cast_unsigned())
+            assert guest_write_u32(crt_daylight(mut state), 0u32)
+            assert guest_write_u64(tzn, ist_va)
+            assert guest_write_u64(t_va, 0u64)
+            assert crt_localtime64_s(mut state, tm_odd, t_va) == 0i32
+            assert beh_rd_i32(tm_odd + 8u64) == 5i32 && beh_rd_i32(tm_odd + 4u64) == 30i32
+            assert crt_mktime64(mut state, tm_odd) == 0i64
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(9u64)
+            assert get_cstr(out_va) == "IST +0530"
+
+            // `_Gettnames` packed 704-byte UCRT layout
+            let tn = crt_gettnames(mut state)
+            assert tn != 0u64
+            assert beh_rd_i32(tn + 344u64) == 1i32 && beh_rd_i32(tn + 348u64) == -1i32
+            assert get_cstr(guest_read_u64(tn) ?? 0u64) == "Sun"
+            assert get_cstr(guest_read_u64(tn + 27u64 * 8u64) ?? 0u64) == "February"
+            let cur = tn + 704u64
+            for i in 0u64..43u64 {
+                assert guest_read_u64(tn + i * 8u64) == .Some(cur)
+                cur = cur + crt_strlen(cur) + 1u64
+            }
+            for i in 0u64..43u64 {
+                assert guest_read_u64(tn + 352u64 + i * 8u64) == .Some(cur)
+                let np = guest_read_u64(tn + i * 8u64) ?? 0u64
+                cur = cur + (crt_strlen(np) + 1u64) * 2u64
+            }
+
+            // `strftime` vs `_Strftime` & `_Wcsftime`
+            beh_wr_tm(tm_odd, 0i32, 0i32, 0i32, 1i32, 0i32, 70i32, 4i32, 0i32, 0i32)
+            put_cstr(fmt_va, "%c")
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(24u64)
+            assert get_cstr(out_va) == "Thu Jan  1 00:00:00 1970"
+            assert dispatch_crt_by_id(mut state, EXP_U_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(17u64)
+            assert get_cstr(out_va) == "01/01/70 00:00:00"
+            put_cstr(fmt_va, "%#D|%#F|%#R|%#r")
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(29u64)
+            assert get_cstr(out_va) == "1/1/70|1970-1-1|0:0|12:0:0 AM"
+
+            beh_wr_tm(tm_odd, 0i32, 0i32, 0i32, 2i32, 0i32, -1893i32, 2i32, 1i32, 0i32)
+            put_cstr(fmt_va, "%Y|%#Y|%G|%#G|%g")
+            let _ = dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd))
+            assert get_cstr(out_va) == "0007|7|0007|0007|07"
+
+            beh_wr_tm(tm_odd, 60i32, 59i32, 23i32, 1i32, 0i32, 121i32, 5i32, 0i32, 0i32)
+            put_cstr(fmt_va, "%G-W%OV-%Ou %OX")
+            let _ = dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd))
+            assert get_cstr(out_va) == "2020-W53-5 23:59:60"
+
+            // Partial validation + `ERANGE` + Windows picture string at odd alignment
+            beh_wr_tm(tm_odd, 3i32, 2i32, 1i32, std.i32.MIN, std.i32.MAX, std.i32.MAX, std.i32.MAX, std.i32.MIN, 0i32)
+            put_cstr(fmt_va, "%X")
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(8u64)
+            assert get_cstr(out_va) == "01:02:03"
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 8u64, fmt_va, tm_odd)) == .Return64(0u64)
+            assert read_errno(mut state) == ERANGE && guest_read_u8(out_va) == .Some(0u8) && beh_inv_count(log) == 2u64
+            put_cstr(fmt_va, "%Y")
+            assert dispatch_crt_by_id(mut state, EXP_STRFTIME, beh_args(out_va, 64u64, fmt_va, tm_odd)) == .Return64(0u64)
+            assert read_errno(mut state) == EINVAL && guest_read_u8(out_va) == .Some(0u8) && beh_inv_count(log) == 3u64
+
+            let wpic = scratch + 0x1300u64
+            put_wstr(wpic, "HHH:mmm:sss 'test' tt")
+            assert guest_write_u64(tn + 352u64 + 42u64 * 8u64, wpic)
+            let wfmt = scratch + 0x1380u64
+            let wout = scratch + 0x1401u64
+            put_wstr(wfmt, "%X")
+            let stk = scratch + 0x1600u64
+            assert guest_write_u64(stk, tn)
+            let wargs = Win64Args.from_regs(wout, 128u64, wfmt, tm_odd, stk)
+            assert dispatch_crt_by_id(mut state, EXP_WCSFTIME, wargs) == .Return64(19u64)
+            assert get_wstr(wout) == "H01:m02:s03 test AM"
+        }
+    }
+}
+
+test "crt_beh wctype locale layout live getenv strings mbcs and printf" {
+    provide { port_guest_mem.GuestMemSys } {
+        let scratch = alloc_scratch(32768u64)
+        assert scratch != 0u64
+        defer free_scratch(scratch, 32768u64)
+        let ctl = scratch
+        let log = scratch + 0x200u64
+        let arena = scratch + 0x2000u64
+        port_guest_mem.GuestMemSys.wr_u64(ctl, 0x4000u64)
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let _ = crt_set_thread_local_invalid_parameter_handler(mut state, 0x9000_0001u64)
+
+        provide { BehAlloc(ctl, arena, 0x4000u64), CrtStdio.Buffered, Mod1000Callbacks, BehDispatch(log), x86_eh.ChainHooks.Default } {
+            // BMP `_wctype` spot checks
+            assert crt_wctype_test(0x09u16, 0x157u16) == 0i32
+            assert crt_wctype_test(0x09u16, 0xFFFFu16) == 0x28i32
+            assert crt_wctype_test(0x85u16, 0xFFFFu16) == 0x28i32
+            assert crt_wctype_test(0xA0u16, 0xFFFFu16) == 0x08i32
+            assert crt_wctype_test(0xAAu16, 0xFFFFu16) == 0x112i32
+            assert crt_wctype_test(0xADu16, 0xFFFFu16) == 0x30i32
+            assert crt_wctype_test(0xB2u16, 0xFFFFu16) == 0x14i32
+            assert crt_wctype_test(0xD7u16, 0xFFFFu16) == 0x10i32
+            assert crt_wctype_test(0xE4u16, 0xFFFFu16) == 0x102i32
+            assert crt_wctype_test(0x3A9u16, 0xFFFFu16) == 0x101i32
+            assert crt_wctype_test(0x3000u16, 0xFFFFu16) == 0x48i32
+            assert crt_wctype_test(0x3042u16, 0xFFFFu16) == 0x100i32
+            assert crt_wctype_test(0xFFFFu16, 0xFFFFu16) == 0i32
+
+            // Locale handle layout (`de-DE`, `ja-JP`, `.UTF8`)
+            let name_va = scratch + 0x1000u64
+            put_cstr(name_va, "de-DE")
+            let de = crt_create_locale(mut state, 0i32, name_va)
+            assert de != 0u64
+            let de_info = guest_read_u64(de) ?? 0u64
+            let de_pt = guest_read_u64(de_info) ?? 0u64
+            assert guest_read_u32(de_info + 8u64) == .Some(1u32) && guest_read_u32(de_info + 12u64) == .Some(1252u32)
+            assert guest_read_u16(de_pt - 2u64) == .Some(0u16)
+            assert ((guest_read_u16(de_pt + 0xE4u64 * 2u64) ?? 0u16) & 0x0100u16) != 0u16
+
+            put_cstr(name_va, "ja-JP")
+            let ja = crt_create_locale(mut state, 2i32, name_va)
+            let ja_info = guest_read_u64(ja) ?? 0u64
+            let ja_pt = guest_read_u64(ja_info) ?? 0u64
+            let ja_mb = guest_read_u64(ja + 8u64) ?? 0u64
+            assert guest_read_u32(ja_info + 8u64) == .Some(2u32) && guest_read_u32(ja_info + 12u64) == .Some(932u32)
+            assert ((guest_read_u16(ja_pt + 0x82u64 * 2u64) ?? 0u16) & 0x8000u16) != 0u16
+            assert ((guest_read_u8(ja_mb + 28u64 + 0x83u64) ?? 0u8) & 4u8) != 0u8
+
+            put_cstr(name_va, ".UTF8")
+            assert crt_setlocale(mut state, 0i32, name_va) != 0u64
+            let utf = crt_get_current_locale(mut state)
+            let utf_info = guest_read_u64(utf) ?? 0u64
+            let utf_pt = guest_read_u64(utf_info) ?? 0u64
+            assert guest_read_u32(utf_info + 8u64) == .Some(4u32) && guest_read_u32(utf_info + 12u64) == .Some(65001u32)
+            assert guest_read_u16(utf_pt + 0xC2u64 * 2u64) == .Some(0x8000u16)
+            assert guest_read_u16(utf_pt + 0xC1u64 * 2u64) == .Some(0u16)
+            put_cstr(name_va, "C")
+            assert crt_setlocale(mut state, 0i32, name_va) != 0u64
+            put_cstr(name_va, "fr-FR")
+            assert crt_setlocale(mut state, 0i32, name_va) == 0u64
+            crt_free_locale(mut state, utf)
+            crt_free_locale(mut state, ja)
+            crt_free_locale(mut state, de)
+
+            // Live `*__p__environ()` scanning in `getenv` / `getenv_s`
+            let entry = scratch + 0x1080u64
+            let env_arr = scratch + 0x10C0u64
+            put_cstr(entry, "CRT_TEST_KEY=alpha")
+            assert guest_write_u64(env_arr, entry) && guest_write_u64(env_arr + 8u64, 0u64)
+            assert guest_write_u64(crt_p_environ(state), env_arr)
+            put_cstr(name_va, "crt_test_key")
+            assert crt_getenv(mut state, name_va) == entry + 13u64
+            let req_va = scratch + 0x10E0u64
+            let gbuf = scratch + 0x1100u64
+            assert crt_getenv_s(mut state, req_va, gbuf, 16u64, name_va) == 0i32
+            assert guest_read_u64(req_va) == .Some(6u64) && get_cstr(gbuf) == "alpha"
+            assert guest_write_u64(env_arr, 0u64)
+            assert crt_getenv(mut state, name_va) == 0u64
+
+            // `strcpy_s` / `strncat_s` copy-before-zero on `ERANGE`
+            let dst = scratch + 0x1140u64
+            let src = scratch + 0x1160u64
+            port_guest_mem.GuestMemSys.fill(dst, 'X', 8u64)
+            put_cstr(src, "abc")
+            assert dispatch_crt_by_id(mut state, EXP_STRCPY_S, beh_args(dst, 3u64, src, 0u64))
+                == .Return(ERANGE.cast_unsigned())
+            assert guest_read_u8(dst) == .Some(0u8) && guest_read_u8(dst + 1u64) == .Some('b')
+            assert guest_read_u8(dst + 2u64) == .Some('c') && guest_read_u8(dst + 3u64) == .Some('X')
+            assert beh_inv_count(log) == 1u64
+            put_cstr(dst, "ab")
+            put_cstr(src, "xyz")
+            assert dispatch_crt_by_id(mut state, EXP_STRNCAT_S, beh_args(dst, 5u64, src, 3u64))
+                == .Return(ERANGE.cast_unsigned())
+            assert guest_read_u8(dst) == .Some(0u8) && guest_read_u8(dst + 1u64) == .Some('b')
+            assert guest_read_u8(dst + 2u64) == .Some('x') && guest_read_u8(dst + 3u64) == .Some('y')
+            assert guest_read_u8(dst + 4u64) == .Some('z') && beh_inv_count(log) == 2u64
+
+            // `_wcsnicmp` null -> `INT_MAX` + `EINVAL` + invalid-param
+            let ws = scratch + 0x1180u64
+            put_wstr(ws, "x")
+            assert dispatch_crt_by_id(mut state, EXP_WCSNICMP, beh_args(0u64, ws, 1u64, 0u64))
+                == .Return(std.i32.MAX.cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 3u64
+
+            // `wcstoul` clamps to `u32.MAX` + `ERANGE`; `atoi` / `strtol` / `strtod` null validation
+            let wnum = scratch + 0x11A1u64
+            let wend = scratch + 0x11E1u64
+            put_wstr(wnum, "-4294967296!")
+            assert crt_wcstoul(mut state, wnum, wend, 10i32) == std.u32.MAX
+            assert read_errno(mut state) == ERANGE && guest_read_u64(wend) == .Some(wnum + 22u64)
+            put_cstr(src, "4294967296")
+            assert dispatch_crt_by_id(mut state, EXP_ATOI, beh_args(src, 0u64, 0u64, 0u64))
+                == .Return(std.i32.MAX.cast_unsigned())
+            assert read_errno(mut state) == ERANGE
+            assert dispatch_crt_by_id(mut state, EXP_ATOI, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Return(0u32)
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == 4u64
+            let _ = dispatch_crt_by_id_xmm(mut state, EXP_STRTOD, beh_args(0u64, wend, 0u64, 0u64), Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64))
+            assert guest_read_u64(wend) == .Some(0u64) && read_errno(mut state) == EINVAL && beh_inv_count(log) == 5u64
+
+            // Bounded `mbstowcs_s` / `wcstombs_s`
+            let ret_va = scratch + 0x1200u64
+            let wdst = scratch + 0x1210u64
+            assert crt_mbstowcs_s(mut state, ret_va, wdst, 2u64, 0u64, 0u64) == 0i32 && guest_read_u64(ret_va) == .Some(1u64)
+            assert crt_wcstombs_s(mut state, ret_va, dst, 2u64, 0u64, 0u64) == 0i32 && guest_read_u64(ret_va) == .Some(1u64)
+            assert crt_mbstowcs_s(mut state, ret_va, wdst, 0x8000_0000u64, src, CRT_TRUNCATE) == EINVAL
+            assert guest_write_u16(ws, 0x51u16) && guest_write_u16(ws + 2u64, 0xFFFDu16) && guest_write_u16(ws + 4u64, 0u16)
+            assert crt_wcstombs_s(mut state, ret_va, dst, 8u64, ws, 1u64) == 0i32 && get_cstr(dst) == "Q"
+            assert crt_wcstombs_s(mut state, ret_va, dst, 8u64, ws + 2u64, 1u64) == EILSEQ
+
+            // `printf` default half-away-from-zero rounding & `%n` toggle
+            let fmt = scratch + 0x1240u64
+            let out = scratch + 0x1280u64
+            let va = scratch + 0x12C0u64
+            put_cstr(fmt, "%.0f/%.0f")
+            assert guest_write_u64(va, std.f64.to_bits(0.5))
+            assert guest_write_u64(va + 8u64, std.f64.to_bits(2.5))
+            assert crt_stdio_common_vsprintf(mut state, 2u64, out, 32u64, fmt, 0u64, va) == 3i32
+            assert get_cstr(out) == "1/3"
+            assert crt_stdio_common_vsprintf(mut state, 2u64 | CRT_PRINTF_STANDARD_ROUNDING, out, 32u64, fmt, 0u64, va) == 3i32
+            assert get_cstr(out) == "0/2"
+
+            let n32 = scratch + 0x1300u64
+            let n64 = scratch + 0x1311u64 // unaligned
+            assert guest_write_u32(n32, 0xFFFF_FFFFu32)
+            put_cstr(fmt, "xy%n")
+            assert guest_write_u64(va, n32)
+            let stk = scratch + 0x1340u64
+            assert guest_write_u64(stk, 0u64) && guest_write_u64(stk + 8u64, va)
+            let p_args = Win64Args.from_regs(2u64, out, 32u64, fmt, stk)
+            let before_inv = beh_inv_count(log)
+            assert dispatch_crt_by_id(mut state, EXP_STDIO_COMMON_VSPRINTF, p_args) == .Return((-1i32).cast_unsigned())
+            assert read_errno(mut state) == EINVAL && beh_inv_count(log) == before_inv + 1u64
+            assert crt_set_printf_count_output(mut state, -1i32) == 0i32
+            assert crt_get_printf_count_output(state) == 1i32
+            put_cstr(fmt, "%d:%.1f%n-%I64nX")
+            assert guest_write_u64(va, 23u64)
+            assert guest_write_u64(va + 8u64, std.f64.to_bits(1.5))
+            assert guest_write_u64(va + 16u64, n32)
+            assert guest_write_u64(va + 24u64, n64)
+            assert crt_stdio_common_vsprintf(mut state, 2u64, out, 64u64, fmt, 0u64, va) == 8i32
+            assert get_cstr(out) == "23:1.5-X"
+            assert guest_read_u32(n32) == .Some(6u32) && guest_read_u64(n64) == .Some(7u64)
+            assert crt_set_printf_count_output(mut state, 0i32) == 1i32
+        }
+    }
+}
+
+test "crt_beh fh3 ehs skips seh unwind and eha bumps processing_throw" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let img = alloc_scratch(ps * 2u64)
+        assert img != 0u64
+        defer free_scratch(img, ps * 2u64)
+        let frame_va = img + ps
+        let exc_va = frame_va + 0x200u64
+        let ctx_va = frame_va + 0x300u64
+        let dc_va = frame_va + 0x800u64
+        let rf_va = frame_va + 0x900u64
+        let hd_va = frame_va + 0x920u64
+        let log_va = frame_va + 0xA00u64
+        let _ = guest_write_u64(frame_va + 0x40u64, x86_eh.FH3_STATE_UNINITIALIZED.to_i64().cast_unsigned())
+
+        // UnwindMap: state 0 -> -1 (0x700), IPtoState: 0x500 -> 0.
+        t_wr_i32(img + 0x100u64, -1i32)
+        t_wr_i32(img + 0x104u64, 0x700i32)
+        t_wr_i32(img + 0x1C0u64, 0x500i32)
+        t_wr_i32(img + 0x1C4u64, 0i32)
+        // FuncInfo3 with `FI_EHS_FLAG`.
+        assert guest_write_u32(img + 0x040u64, x86_eh.EH_MAGIC_NUMBER3)
+        t_wr_i32(img + 0x044u64, 1i32)
+        t_wr_i32(img + 0x048u64, 0x100i32)
+        assert guest_write_u32(img + 0x054u64, 1u32)
+        t_wr_i32(img + 0x058u64, 0x1C0i32)
+        t_wr_i32(img + 0x05Cu64, 0x40i32)
+        assert guest_write_u32(img + 0x064u64, x86_eh.FI_EHS_FLAG)
+        assert guest_write_u32(rf_va, 0x500u32)
+        assert guest_write_u32(rf_va + 4u64, 0x600u32)
+        assert guest_write_u32(hd_va, 0x040u32)
+
+        let seh = win32_abi_core.ExceptionRecord.for_guest(0xE040_4343u32, img + 0x510u64, [])
+        seh.flags = win32_abi_core.EXCEPTION_UNWINDING
+        assert (try x86_eh.write_exception_record_raw(exc_va, seh)).is_ok()
+        let dc = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x510u64
+            image_base: img
+            function_entry: rf_va
+            establisher_frame: frame_va
+            context_record: ctx_va
+            handler_data: hd_va
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+
+        let state = CrtState.default_state()?
+        defer state.destroy()
+        let pt_va = crt_processing_throw(mut state)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, pt_va)
+        provide { BehDispatch(log_va) } {
+            // `/EHs`: ordinary SEH unwind must NOT invoke cleanup.
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, frame_va, ctx_va, dc_va)
+                == .Return(win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP)
+            assert beh_inv_count(log_va) == 0u64
+            assert crt_uncaught_exceptions(state) == 0i32
+
+            // `/EHa`: ordinary SEH unwind invokes cleanup with `processing_throw == 1`, then resets to `0`.
+            assert guest_write_u32(img + 0x064u64, 0u32)
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, frame_va, ctx_va, dc_va)
+                == .Return(win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP)
+            assert beh_inv_count(log_va) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64 + 16u64) == 1u64
+            assert crt_uncaught_exceptions(state) == 0i32
+        }
+    }
+}
