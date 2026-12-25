@@ -62,17 +62,52 @@ typedef struct StaticAotModuleDesc {
     /// Immutable `got_count` descriptors in `(__TEXT, __const)` matching `got_slots`.
     const StaticAotGotEntry *got_entries;
     uint32_t got_count;
+    /// With HAS_LSE2_RELOCS this holds the LSE2 relocation tail offset inside entries const data.
     uint32_t _got_pad;
 } StaticAotModuleDesc;
+
+/// Extended v7 descriptor (136 bytes) emitted by the Blood `factory-bundle` static AOT
+/// emitter and consumed by Blood `port-runner`. Bytes `0..119` match v6
+/// `StaticAotModuleDesc` identically; bytes `120..135` append the 128-bit codegen digest.
+///
+/// Rust `crates/x86-runtime` (`libport_loader.a`) still emits and accepts only v6
+/// (120 bytes), while Blood emits and accepts only v7 (136 bytes). Keep
+/// `STATIC_AOT_DESC_VERSION = 6u` until Rust `exec_mem.rs`, `static_macho.rs`,
+/// `port-loader/src/lib.rs`, and `port-manifest/src/knobs.rs` advance to v7.
+typedef struct StaticAotModuleDescV7 {
+    StaticAotModuleDesc v6;
+    uint64_t codegen_hash_lo;
+    uint64_t codegen_hash_hi;
+} StaticAotModuleDescV7;
+
+#if defined(__LP64__)
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(StaticAotModuleDesc) == 120u, "StaticAotModuleDesc v6 must be 120 bytes");
+static_assert(sizeof(StaticAotModuleDescV7) == 136u, "StaticAotModuleDescV7 must be 136 bytes");
+static_assert(offsetof(StaticAotModuleDescV7, codegen_hash_lo) == 120u, "codegen_hash_lo offset");
+static_assert(offsetof(StaticAotModuleDescV7, codegen_hash_hi) == 128u, "codegen_hash_hi offset");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(StaticAotModuleDesc) == 120u, "StaticAotModuleDesc v6 must be 120 bytes");
+_Static_assert(sizeof(StaticAotModuleDescV7) == 136u, "StaticAotModuleDescV7 must be 136 bytes");
+_Static_assert(offsetof(StaticAotModuleDescV7, codegen_hash_lo) == 120u, "codegen_hash_lo offset");
+_Static_assert(offsetof(StaticAotModuleDescV7, codegen_hash_hi) == 128u, "codegen_hash_hi offset");
+#endif
+#endif
 
 enum {
     STATIC_AOT_DESC_MAGIC = 0x53414F54u,
     STATIC_AOT_DESC_VERSION = 6u,
+    STATIC_AOT_DESC_VERSION_V7 = 7u,
+    STATIC_AOT_DESC_V6_SIZE = 120u,
+    STATIC_AOT_DESC_V7_SIZE = 136u,
     STATIC_AOT_MOD_HAS_RAS = 1u << 0,
     STATIC_AOT_MOD_HAS_XMM_PIN = 1u << 1,
     STATIC_AOT_MOD_HAS_AOT_PROBE = 1u << 2,
     STATIC_AOT_MOD_HAS_ROUTE_CHECKS = 1u << 3,
     STATIC_AOT_MOD_HAS_LSE2_RELOCS = 1u << 4,
+    STATIC_AOT_MOD_HAS_ENTRY_INSNS = 1u << 5,
+    STATIC_AOT_MOD_IS_PINNED = 1u << 6,
+    STATIC_AOT_MOD_HAS_FAST_THUNKS = 1u << 7,
 };
 
 /// Touch phases matching `win32_rt::platform::uikit::TOUCH_*`.
@@ -137,6 +172,12 @@ void port_ios_set_rumble_callback(PortIosRumbleCallback cb);
 void port_ios_tick(void);
 void port_ios_memory_warning(void);
 void port_static_aot_register_desc(const StaticAotModuleDesc *desc);
+/// Register a Blood v7 static AOT descriptor (136 bytes) when linking against a Blood
+/// runtime (whose `port_static_aot_register_desc` takes an opaque pointer and expects v7).
+/// Rust `libport_loader.a` accepts v6 only and rejects v7 descriptors.
+static inline void port_static_aot_register_desc_v7(const StaticAotModuleDescV7 *desc) {
+    port_static_aot_register_desc(desc != NULL ? &desc->v6 : NULL);
+}
 void port_ios_register_static_aot(
     const char *module_name,
     uintptr_t code_base,
