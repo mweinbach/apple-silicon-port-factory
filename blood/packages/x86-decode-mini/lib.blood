@@ -105,6 +105,10 @@ priv fn cur_u16_le(mut c: Cursor) -> u16 fails { DecodeError } {
     v
 }
 
+priv fn cur_i16_le(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u16_le(mut c)?.to_i16().to_i64()
+}
+
 priv fn cur_u32_le(mut c: Cursor) -> u32 fails { DecodeError } {
     cur_need(c, 4)?
     let v = std.bytes.load_u32_le(c.data, c.pos)
@@ -438,9 +442,20 @@ priv fn finish(c: Cursor, pfx: Prefixes, d: Draft) -> x86_ir.DecodedInsn fails {
     }
 }
 
-priv fn finish_rel(c: Cursor, pfx: Prefixes, mut d: Draft, rel: i64) -> x86_ir.DecodedInsn fails { DecodeError } {
+priv fn finish_rel_sized(
+    c: Cursor,
+    pfx: Prefixes,
+    mut d: Draft,
+    rel: i64,
+    bits: u16,
+) -> x86_ir.DecodedInsn fails { DecodeError } {
     let next_ip = wrap_add_u64(c.rip, c.pos)
-    let target = wrap_add_u64(next_ip, rel.to_u64())
-    set_op1(mut d, x86_ir.Operand.near_branch(target, 64u16))
+    let raw = wrap_add_u64(next_ip, rel.to_u64())
+    let target = if bits == 16u16 { raw & 0xFFFFu64 } else { raw }
+    set_op1(mut d, x86_ir.Operand.near_branch(target, bits))
     finish(c, pfx, d)?
+}
+
+priv fn finish_rel(c: Cursor, pfx: Prefixes, mut d: Draft, rel: i64) -> x86_ir.DecodedInsn fails { DecodeError } {
+    finish_rel_sized(c, pfx, mut d, rel, 64u16)?
 }

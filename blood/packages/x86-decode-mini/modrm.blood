@@ -88,6 +88,28 @@ priv fn rm_gpr(m: ModRm, bits: u16, has_rex: bool) -> x86_ir.Operand {
     }
 }
 
+priv fn rm_gpr_mem(m: ModRm, reg_bits: u16, mem_bytes: u8, has_rex: bool) -> x86_ir.Operand {
+    if m.is_mem {
+        let mem = m.mem
+        mem.size_bytes = mem_bytes
+        x86_ir.Operand.mem(mem)
+    } else {
+        x86_ir.Operand.reg(gpr_reg(m.rm, reg_bits, has_rex))
+    }
+}
+
+priv fn seg_reg(rip: u64, reg_op: u8) -> x86_ir.Reg fails { DecodeError } {
+    match reg_op {
+        0u8 => .ES
+        1u8 => .CS
+        2u8 => .SS
+        3u8 => .DS
+        4u8 => .FS
+        5u8 => .GS
+        _ => fail .InvalidModRm { rip }
+    }
+}
+
 priv fn rm_xmm(m: ModRm, mem_bytes: u8) -> x86_ir.Operand {
     if m.is_mem {
         let mem = m.mem

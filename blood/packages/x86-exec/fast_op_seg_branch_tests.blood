@@ -1,0 +1,341 @@
+/// End-to-end decode, `FastOp` lowering (`K_GENERIC` bailout), `x86_interp`, and
+/// `FastBlockCache` execution parity tests for segment-register `MOV`/`PUSH`/`POP`
+/// (`0x8C`, `0x8E`, `0x0F A0/A1/A8/A9`) and 16-bit / indirect far `CALL`/`JMP`
+/// (`66 E8`, `66 E9`, `66 FF /2,/4`, `0xFF /3,/5`).
+namespace x86_exec
+
+priv const SEG_TEST_CS: u16 = win32_abi_core.DEFAULT_USER_CS
+priv const SEG_TEST_SS: u16 = win32_abi_core.DEFAULT_USER_SS
+priv const SEG_TEST_FS: u16 = 0x0053u16
+priv const SEG_TEST_GS_BASE: u64 = 0x7000_1234u64
+priv const SEG_TEST_FS_BASE: u64 = 0x7000_5678u64
+priv const SEG_TEST_TEB: u64 = 0x7000_9ABCu64
+
+priv fn seg_branch_ctx() -> x86_interp.InterpCtx {
+    x86_interp.InterpCtx.with_segments(SEG_TEST_GS_BASE, SEG_TEST_FS_BASE)
+        .with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+}
+
+/// Assert `x86_decode_mini.decode` and `x86_decode_ext.decode_ir` match `bytes` at `code`,
+/// `lower_fast_op` emits `want_kind`, and `x86_interp.step_detail` matches
+/// `FastBlockCache.run_burst` (restoring the 32-byte window at `stack_top - 16` and
+/// 16-byte window at `data` between the reference and fast runs).
+priv fn assert_seg_branch_parity(
+    code: u64,
+    bytes: [u8],
+    init: x86_cpu.Cpu,
+    stack_snap_va: u64,
+    data_snap_va: u64,
+    want_kind: u8,
+    expect_fast: bool,
+) -> (x86_cpu.Cpu, x86_interp.StepStop) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError } {
+    port_guest_mem.write_from(code, bytes)?
+    let .Ok(ext_ins) = x86_decode_ext.decode_ir(bytes, code) else {
+        assert false
+        return (init.clone(), .Step)
+    }
+    let mini_ins = x86_decode_mini.decode(bytes, code) catch {
+        _ => {
+            assert false
+            return (init.clone(), .Step)
+        }
+    }
+    assert ext_ins == mini_ins
+    let fop = lower_fast_op(ext_ins, 0u32, FAST_SLOT_NONE)
+    assert fop.kind == want_kind
+
+    let orig_stack: [u8; 32] = [0u8; 32]
+    let orig_data: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(stack_snap_va, mut orig_stack)?
+    port_guest_mem.read_into(data_snap_va, mut orig_data)?
+
+    let ctx = seg_branch_ctx()
+    let c_ref = init.clone()
+    c_ref.rip = code
+    let ref_stop = x86_interp.step_detail(mut c_ref, ext_ins, ctx)?
+
+    let ref_stack: [u8; 32] = [0u8; 32]
+    let ref_data: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(stack_snap_va, mut ref_stack)?
+    port_guest_mem.read_into(data_snap_va, mut ref_data)?
+
+    port_guest_mem.write_from(stack_snap_va, orig_stack)?
+    port_guest_mem.write_from(data_snap_va, orig_data)?
+
+    let c_fast = init.clone()
+    c_fast.rip = code
+    let bc = FastBlockCache.new()
+    let dc = DecodeCache.new()
+    let hooks = HookRegistry.new()
+    let out = bc.run_burst(mut c_fast, ctx, 1u64, hooks, mut dc)
+    let .Stopped { stop: fast_stop, steps, .. } = out else {
+        assert false
+        return (move c_ref, ref_stop)
+    }
+    assert steps == 1u64
+    let expected_stop = if ref_stop == .Step { x86_interp.StepStop.StepLimit } else { ref_stop }
+    assert fast_stop == expected_stop
+    assert c_fast.gpr == c_ref.gpr
+    assert c_fast.rip == c_ref.rip
+    assert c_fast.last_bits == c_ref.last_bits
+    assert c_fast.jx.teb == c_ref.jx.teb
+    assert c_fast.cf == c_ref.cf && c_fast.zf == c_ref.zf && c_fast.sf == c_ref.sf && c_fast.of == c_ref.of
+
+    let fast_stack: [u8; 32] = [0u8; 32]
+    let fast_data: [u8; 16] = [0u8; 16]
+    port_guest_mem.read_into(stack_snap_va, mut fast_stack)?
+    port_guest_mem.read_into(data_snap_va, mut fast_data)?
+    assert fast_stack == ref_stack
+    assert fast_data == ref_data
+
+    let st = bc.stats()
+    if expect_fast {
+        assert st.fast_steps == 1u64 && st.generic_steps == 0u64
+    } else {
+        assert st.fast_steps == 0u64 && st.generic_steps == 1u64
+    }
+    (move c_ref, ref_stop)
+}
+
+priv fn fill_pattern(va: u64, len: u64, seed: u8) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    for i in 0u64..len {
+        port_guest_mem.wr_u8(va + i, ((seed.to_u64() + i) & 0xFFu64).to_u8())?
+    }
+}
+
+priv fn write_far_ptr(va: u64, offset: u64, off_bytes: u64, sel: u16) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    match off_bytes {
+        2u64 => port_guest_mem.wr_u16(va, offset.to_u16())?
+        4u64 => port_guest_mem.wr_u32(va, offset.to_u32())?
+        _ => port_guest_mem.wr_u64(va, offset)?
+    }
+    port_guest_mem.wr_u16(va + off_bytes, sel)?
+}
+
+priv fn mk_branch_insn(mn: x86_ir.Mnemonic, flow: x86_ir.FlowControl, op_sz: u16, op0: x86_ir.Operand) -> x86_ir.DecodedInsn {
+    x86_ir.DecodedInsn {
+        ip: 0x4000u64
+        len: 3u8
+        mnemonic: mn
+        op_count: 1u8
+        ops: [op0, x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none(), x86_ir.Operand.none()]
+        flow
+        cond: .None
+        flags: 0u32
+        op_size_bits: op_sz
+        addr_size_bits: 64u8
+        gpr_read_mask: 0u16
+        gpr_write_mask: 0u16
+        flag_read_mask: 0u8
+        flag_write_mask: 0u8
+        rounding_control: x86_ir.ROUNDING_NONE
+    }
+}
+
+test "fast_op synthetic guards for segment regs and 16-bit or far branches" {
+    // `op_size_bits == 0` with `width_bits == 16` on `.NearBranch` / `.Imm` must bail to `K_GENERIC`.
+    assert lower_fast_op(mk_branch_insn(.Call, .Call, 0u16, x86_ir.Operand.near_branch(0x1234u64, 16u16)), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+    assert lower_fast_op(mk_branch_insn(.Jmp, .UnconditionalBranch, 0u16, x86_ir.Operand.near_branch(0x1234u64, 16u16)), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+    assert lower_fast_op(mk_branch_insn(.Call, .Call, 16u16, x86_ir.Operand.near_branch(0x1234u64, 64u16)), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+    assert lower_fast_op(mk_branch_insn(.Jmp, .UnconditionalBranch, 32u16, x86_ir.Operand.imm(0x1234u64, 64u16)), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+    // Far `.Mem` (`4`/`6`/`10` B) with `op_size_bits == 64` must bail to `K_GENERIC`.
+    for sb in [2u8, 4u8, 6u8, 10u8] {
+        let mop = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RBX, index: .None, scale: 1u8, seg: .None, size_bytes: sb })
+        assert lower_fast_op(mk_branch_insn(.Call, .IndirectCall, 64u16, mop), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+        assert lower_fast_op(mk_branch_insn(.Jmp, .IndirectBranch, 64u16, mop), 0u32, FAST_SLOT_NONE).kind == K_GENERIC
+    }
+    // Near 64-bit `CALL`/`JMP` (including `66 48` override) remain fast-lowered.
+    assert lower_bytes([0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8], 0x4000u64).kind == K_CALL_REL
+    assert lower_bytes([0x66u8, 0x48u8, 0xE8u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8], 0x4000u64).kind == K_CALL_REL
+    assert lower_bytes([0xE9u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8], 0x4000u64).kind == K_JMP_REL
+    assert lower_bytes([0x66u8, 0x48u8, 0xE9u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8], 0x4000u64).kind == K_JMP_REL
+    assert lower_bytes([0xFFu8, 0x13u8], 0x4000u64).kind == K_CALL_IND
+    assert lower_bytes([0x66u8, 0x48u8, 0xFFu8, 0x13u8], 0x4000u64).kind == K_CALL_IND
+    assert lower_bytes([0x66u8, 0x48u8, 0xFFu8, 0x23u8], 0x4000u64).kind == K_JMP_IND
+    assert lower_bytes([0xFFu8, 0xD0u8], 0x4000u64).kind == K_CALL_IND
+    assert lower_bytes([0xFFu8, 0xE0u8], 0x4000u64).kind == K_JMP_IND
+}
+
+test "end-to-end segment mov push pop execution via x86_interp and x86_exec" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = alloc_rw_page()?
+        let (data, dlen) = alloc_rw_page()?
+        let (stack, slen) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        let rsp = stack + 0x100u64
+        let snap = rsp - 16u64
+        let base = x86_cpu.Cpu.new()
+        base.write_gpr(.RSP, rsp)
+        base.write_gpr(.RAX, 0xDEAD_BEEF_CAFE_BABEu64)
+        base.write_gpr(.RBX, data)
+        base.jx.teb = SEG_TEST_TEB
+
+        // `0x8C`: `r16` preserves bits 63:16; `r32`/`r64` zero-extend to 64.
+        let want_sels: [u16; 6] = [SEG_TEST_SS, SEG_TEST_CS, SEG_TEST_SS, SEG_TEST_SS, SEG_TEST_FS, SEG_TEST_SS]
+        for si in 0u8..6u8 {
+            let mr = 0xC0u8 | (si << 3)
+            let want = want_sels[si.to_u64()].to_u64()
+            fill_pattern(snap, 32u64, 0xA0u8)?
+            fill_pattern(data, 16u64, 0x50u8)?
+            let (c16, s16) = assert_seg_branch_parity(code, [0x66u8, 0x8Cu8, mr], base, snap, data, K_GENERIC, false)?
+            assert s16 == .Step && c16.gpr[x86_cpu.GPR_RAX] == (0xDEAD_BEEF_CAFE_0000u64 | want) && c16.rip == code + 3u64
+            let (c32, s32) = assert_seg_branch_parity(code, [0x8Cu8, mr], base, snap, data, K_GENERIC, false)?
+            assert s32 == .Step && c32.gpr[x86_cpu.GPR_RAX] == want && c32.rip == code + 2u64
+            let (c64, s64) = assert_seg_branch_parity(code, [0x48u8, 0x8Cu8, mr], base, snap, data, K_GENERIC, false)?
+            assert s64 == .Step && c64.gpr[x86_cpu.GPR_RAX] == want && c64.rip == code + 3u64
+        }
+        // `48 8C 0B` (`mov word [rbx], cs`) stores strictly 2 bytes, preserving `[rbx + 2..]`.
+        fill_pattern(data, 16u64, 0x41u8)?
+        let (cm, sm) = assert_seg_branch_parity(code, [0x48u8, 0x8Cu8, 0x0Bu8], base, snap, data, K_GENERIC, false)?
+        assert sm == .Step && cm.rip == code + 3u64
+        assert port_guest_mem.rd_u16(data)? == SEG_TEST_CS
+        assert port_guest_mem.rd_u8(data + 2u64)? == 0x43u8
+
+        // `0x8E`: load `ES`/`SS`/`DS`/`FS`/`GS` from reg/mem preserves `teb` and reads 2 bytes.
+        port_guest_mem.wr_u16(data, 0u16)?
+        for mr in [0xC0u8, 0xD0u8, 0xD8u8, 0xE0u8, 0xE8u8] {
+            let (cl, sl) = assert_seg_branch_parity(code, [0x66u8, 0x8Eu8, mr], base, snap, data, K_GENERIC, false)?
+            assert sl == .Step && cl.jx.teb == SEG_TEST_TEB && cl.rip == code + 3u64
+        }
+        let (clm, slm) = assert_seg_branch_parity(code, [0x48u8, 0x8Eu8, 0x1Bu8], base, snap, data, K_GENERIC, false)?
+        assert slm == .Step && clm.jx.teb == SEG_TEST_TEB && clm.rip == code + 3u64
+
+        // `0F A0`/`A1`/`A8`/`A9`: 64-bit (`RSP -= 8`) and 16-bit (`66`, `RSP -= 2`).
+        fill_pattern(snap, 32u64, 0xCCu8)?
+        let (cp_fs64, _) = assert_seg_branch_parity(code, [0x0Fu8, 0xA0u8], base, snap, data, K_GENERIC, false)?
+        assert cp_fs64.gpr[x86_cpu.GPR_RSP] == rsp - 8u64
+        assert port_guest_mem.rd_u64(rsp - 8u64)? == SEG_TEST_FS.to_u64()
+        let (cpop_fs64, _) = assert_seg_branch_parity(code, [0x0Fu8, 0xA1u8], cp_fs64, snap, data, K_GENERIC, false)?
+        assert cpop_fs64.gpr[x86_cpu.GPR_RSP] == rsp && cpop_fs64.jx.teb == SEG_TEST_TEB
+
+        fill_pattern(snap, 32u64, 0x70u8)?
+        let (cp_gs16, _) = assert_seg_branch_parity(code, [0x66u8, 0x0Fu8, 0xA8u8], base, snap, data, K_GENERIC, false)?
+        assert cp_gs16.gpr[x86_cpu.GPR_RSP] == rsp - 2u64
+        assert port_guest_mem.rd_u16(rsp - 2u64)? == SEG_TEST_SS
+        assert port_guest_mem.rd_u8(rsp - 3u64)? == 0x7Du8
+        let (cpop_gs16, _) = assert_seg_branch_parity(code, [0x66u8, 0x0Fu8, 0xA9u8], cp_gs16, snap, data, K_GENERIC, false)?
+        assert cpop_gs16.gpr[x86_cpu.GPR_RSP] == rsp && cpop_gs16.jx.teb == SEG_TEST_TEB
+
+        // `66 48 0F A0` restores 64-bit operand size (`REX.W` overrides `66`).
+        fill_pattern(snap, 32u64, 0x20u8)?
+        let (cp_w, _) = assert_seg_branch_parity(code, [0x66u8, 0x48u8, 0x0Fu8, 0xA0u8], base, snap, data, K_GENERIC, false)?
+        assert cp_w.gpr[x86_cpu.GPR_RSP] == rsp - 8u64 && port_guest_mem.rd_u64(rsp - 8u64)? == SEG_TEST_FS.to_u64()
+    }
+}
+
+test "end-to-end 16-bit and indirect far call jmp execution via x86_interp and x86_exec" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = alloc_rw_page()?
+        let (data, dlen) = alloc_rw_page()?
+        let (stack, slen) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        let rsp = stack + 0x100u64
+        let snap = rsp - 16u64
+        let base = x86_cpu.Cpu.new()
+        base.write_gpr(.RSP, rsp)
+        base.write_gpr(.RAX, 0xAAAA_BBBB_CCCC_2345u64)
+        base.write_gpr(.RBX, data)
+        base.jx.teb = SEG_TEST_TEB
+
+        // `66 E8 rel16` and `66 E9 rel16` (16-bit masked RIP, 2-byte push for `CALL`).
+        let rel16 = (0x1_2468u64 - ((code + 4u64) & 0xFFFFu64)) & 0xFFFFu64
+        let r_lo = (rel16 & 0xFFu64).to_u8()
+        let r_hi = ((rel16 >> 8u64) & 0xFFu64).to_u8()
+        fill_pattern(snap, 32u64, 0x30u8)?
+        let (cc_r16, sc_r16) = assert_seg_branch_parity(code, [0x66u8, 0xE8u8, r_lo, r_hi], base, snap, data, K_GENERIC, false)?
+        assert sc_r16 == .Step && cc_r16.rip == 0x2468u64 && cc_r16.gpr[x86_cpu.GPR_RSP] == rsp - 2u64
+        assert port_guest_mem.rd_u16(rsp - 2u64)? == ((code + 4u64) & 0xFFFFu64).to_u16()
+        assert port_guest_mem.rd_u8(rsp - 3u64)? == 0x3Du8
+
+        fill_pattern(snap, 32u64, 0x30u8)?
+        let (cj_r16, sj_r16) = assert_seg_branch_parity(code, [0x66u8, 0xE9u8, r_lo, r_hi], base, snap, data, K_GENERIC, false)?
+        assert sj_r16 == .Step && cj_r16.rip == 0x2468u64 && cj_r16.gpr[x86_cpu.GPR_RSP] == rsp
+
+        // `66 48 E8 rel32` keeps 64-bit fast lowering (`REX.W` overrides `66`).
+        fill_pattern(snap, 32u64, 0x30u8)?
+        let (cc_r64, _) = assert_seg_branch_parity(code, [0x66u8, 0x48u8, 0xE8u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8], base, snap, data, K_CALL_REL, true)?
+        assert cc_r64.rip == code + 0x17u64 && cc_r64.gpr[x86_cpu.GPR_RSP] == rsp - 8u64
+        assert port_guest_mem.rd_u64(rsp - 8u64)? == code + 7u64
+
+        // `66 FF /2` and `66 FF /4` (`r16` and `m16`).
+        port_guest_mem.wr_u64(data, 0x1111_2222_3333_3456u64)?
+        fill_pattern(snap, 32u64, 0x50u8)?
+        let (cc_reg16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0xD0u8], base, snap, data, K_GENERIC, false)?
+        assert cc_reg16.rip == 0x2345u64 && cc_reg16.gpr[x86_cpu.GPR_RSP] == rsp - 2u64
+        assert port_guest_mem.rd_u16(rsp - 2u64)? == ((code + 3u64) & 0xFFFFu64).to_u16()
+        let (cc_mem16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0x13u8], base, snap, data, K_GENERIC, false)?
+        assert cc_mem16.rip == 0x3456u64 && cc_mem16.gpr[x86_cpu.GPR_RSP] == rsp - 2u64
+        let (cj_reg16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0xE0u8], base, snap, data, K_GENERIC, false)?
+        assert cj_reg16.rip == 0x2345u64 && cj_reg16.gpr[x86_cpu.GPR_RSP] == rsp
+        let (cj_mem16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0x23u8], base, snap, data, K_GENERIC, false)?
+        assert cj_mem16.rip == 0x3456u64 && cj_mem16.gpr[x86_cpu.GPR_RSP] == rsp
+
+        // `0xFF /3` (`CALL m16:{16,32,64}`) and `0xFF /5` (`JMP m16:{16,32,64}`).
+        let cs = win32_abi_core.DEFAULT_USER_CS
+        write_far_ptr(data, 0x4567u64, 2u64, cs)?
+        fill_pattern(snap, 32u64, 0x60u8)?
+        let (cf16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0x1Bu8], base, snap, data, K_GENERIC, false)?
+        assert cf16.rip == 0x4567u64 && cf16.gpr[x86_cpu.GPR_RSP] == rsp - 4u64
+        assert port_guest_mem.rd_u16(rsp - 2u64)? == cs
+        assert port_guest_mem.rd_u16(rsp - 4u64)? == ((code + 3u64) & 0xFFFFu64).to_u16()
+        let (jf16, _) = assert_seg_branch_parity(code, [0x66u8, 0xFFu8, 0x2Bu8], base, snap, data, K_GENERIC, false)?
+        assert jf16.rip == 0x4567u64 && jf16.gpr[x86_cpu.GPR_RSP] == rsp
+
+        write_far_ptr(data, 0x1234_5678u64, 4u64, cs)?
+        fill_pattern(snap, 32u64, 0x60u8)?
+        let (cf32, _) = assert_seg_branch_parity(code, [0xFFu8, 0x1Bu8], base, snap, data, K_GENERIC, false)?
+        assert cf32.rip == 0x1234_5678u64 && cf32.gpr[x86_cpu.GPR_RSP] == rsp - 8u64
+        assert port_guest_mem.rd_u32(rsp - 4u64)? == cs.to_u32()
+        assert port_guest_mem.rd_u32(rsp - 8u64)? == ((code + 2u64) & 0xFFFF_FFFFu64).to_u32()
+        let (jf32, _) = assert_seg_branch_parity(code, [0xFFu8, 0x2Bu8], base, snap, data, K_GENERIC, false)?
+        assert jf32.rip == 0x1234_5678u64 && jf32.gpr[x86_cpu.GPR_RSP] == rsp
+
+        let target64 = code + 0x80u64
+        write_far_ptr(data, target64, 8u64, cs)?
+        fill_pattern(snap, 32u64, 0x60u8)?
+        let (cf64, _) = assert_seg_branch_parity(code, [0x48u8, 0xFFu8, 0x1Bu8], base, snap, data, K_GENERIC, false)?
+        assert cf64.rip == target64 && cf64.gpr[x86_cpu.GPR_RSP] == rsp - 16u64
+        assert port_guest_mem.rd_u64(rsp - 8u64)? == cs.to_u64()
+        assert port_guest_mem.rd_u64(rsp - 16u64)? == code + 3u64
+        let (jf64, _) = assert_seg_branch_parity(code, [0x48u8, 0xFFu8, 0x2Bu8], base, snap, data, K_GENERIC, false)?
+        assert jf64.rip == target64 && jf64.gpr[x86_cpu.GPR_RSP] == rsp
+
+        // Null selector (`sel & 0xFFFC == 0`) -> `.GeneralProtection`; non-64-bit `CS` -> `.Unimplemented`.
+        write_far_ptr(data, target64, 8u64, 0x0003u16)?
+        let (cgp, sgp) = assert_seg_branch_parity(code, [0x48u8, 0xFFu8, 0x1Bu8], base, snap, data, K_GENERIC, false)?
+        assert sgp == .GeneralProtection { rip: code } && cgp.rip == code && cgp.gpr[x86_cpu.GPR_RSP] == rsp
+        write_far_ptr(data, target64, 8u64, 0x0023u16)?
+        let (cu, su) = assert_seg_branch_parity(code, [0x48u8, 0xFFu8, 0x2Bu8], base, snap, data, K_GENERIC, false)?
+        assert su == .Unimplemented { rip: code, mnemonic: .Jmp } && cu.rip == code && cu.gpr[x86_cpu.GPR_RSP] == rsp
+
+        // Multi-step block mixing `8C`, `0F A0`, `48 FF /5` (`K_GENERIC` branch), and `RET`.
+        port_guest_mem.write_from(code, [0x8Cu8, 0xC8u8, 0x0Fu8, 0xA0u8, 0x48u8, 0xFFu8, 0x2Bu8])?
+        port_guest_mem.write_from(target64, [0x59u8, 0xC3u8])? // pop rcx; ret
+        write_far_ptr(data, target64, 8u64, cs)?
+        port_guest_mem.wr_u64(rsp, DEFAULT_RETURN_SENTINEL)?
+        let cm = base.clone()
+        cm.rip = code
+        let bc = FastBlockCache.new()
+        let dc = DecodeCache.new()
+        let hooks = HookRegistry.new()
+        let mout = bc.run_burst(mut cm, seg_branch_ctx(), 16u64, hooks, mut dc)
+        let .Stopped { stop: mstop, steps: msteps, .. } = mout else {
+            assert false
+            return
+        }
+        assert mstop == .Returned && msteps == 5u64
+        assert cm.gpr[x86_cpu.GPR_RAX] == SEG_TEST_CS.to_u64()
+        assert cm.gpr[x86_cpu.GPR_RCX] == SEG_TEST_FS.to_u64()
+        assert cm.gpr[x86_cpu.GPR_RSP] == rsp + 8u64
+        let mst = bc.stats()
+        assert mst.generic_steps == 3u64 && mst.fast_steps == 2u64
+    }
+}

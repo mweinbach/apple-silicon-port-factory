@@ -14,7 +14,7 @@ namespace x86_decode_mini
 // 36 = cmpxchg8         37 = cmpxchgv         38 = movzx/sx 8       39 = movzx/sx 16
 // 40 = popcnt           41 = grp8 (0F BA)     42 = bsf/tz, bsr/lz   43 = xadd8
 // 44 = xaddv            45 = cmps*/cmpp*      46 = shufps/pd        47 = grp9 (0F C7)
-// 48 = bswap            49 = movq d6 st       50 = cvt 0F E6
+// 48 = bswap            49 = movq d6 st       50 = cvt 0F E6        51 = push/pop fs/gs
 priv const OP2_KIND: [u8; 256] = [
     0u8, 2u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, // 0x0_
     5u8, 6u8, 7u8, 8u8, 9u8, 9u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 11u8, 12u8, // 0x1_
@@ -26,7 +26,7 @@ priv const OP2_KIND: [u8; 256] = [
     24u8, 25u8, 25u8, 25u8, 21u8, 21u8, 21u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 26u8, 27u8, // 0x7_
     28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, // 0x8_
     29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, 29u8, // 0x9_
-    0u8, 0u8, 30u8, 31u8, 32u8, 33u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8, 32u8, 33u8, 34u8, 35u8, // 0xA_
+    51u8, 51u8, 30u8, 31u8, 32u8, 33u8, 0u8, 0u8, 51u8, 51u8, 0u8, 31u8, 32u8, 33u8, 34u8, 35u8, // 0xA_
     36u8, 37u8, 0u8, 31u8, 0u8, 0u8, 38u8, 39u8, 40u8, 0u8, 41u8, 31u8, 42u8, 42u8, 38u8, 39u8, // 0xB_
     43u8, 44u8, 45u8, 0u8, 0u8, 0u8, 46u8, 47u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, // 0xC_
     0u8, 0u8, 0u8, 0u8, 21u8, 0u8, 49u8, 18u8, 0u8, 0u8, 0u8, 21u8, 0u8, 0u8, 0u8, 21u8, // 0xD_
@@ -234,6 +234,11 @@ priv fn decode_two_byte(mut c: Cursor, pfx: Prefixes, op: u8) -> x86_ir.DecodedI
             finish_xmm_rm(mut c, pfx, .Movq, 64u16, 8u8, true, 0u8)?
         }
         50u8 => decode_cvt_e6(mut c, pfx, op)?
+        51u8 => {
+            let bits = op_size_d64(pfx)
+            let seg: x86_ir.Reg = if (op & 8u8) != 0u8 { .GS } else { .FS }
+            finish_stack(c, pfx, bits, x86_ir.Operand.reg(seg), (op & 1u8) != 0u8)?
+        }
         _ => fail fail_unsup(c.rip, pfx, op, 0u8, true)
     }
 }

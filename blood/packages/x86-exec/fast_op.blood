@@ -537,6 +537,42 @@ priv fn lower_sse_bin(
     .None
 }
 
+priv fn lower_near_branch64(
+    ins: x86_ir.DecodedInsn,
+    k_rel: u8,
+    k_ind: u8,
+    rel_flow: x86_ir.FlowControl,
+    ind_flow: x86_ir.FlowControl,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 1u8 || (ins.op_size_bits != 0u16 && ins.op_size_bits != 64u16) {
+        return .None
+    }
+    let op0 = ins.op(0u8)
+    if (op0.kind == .NearBranch || op0.kind == .Imm) && ins.flow == rel_flow {
+        if op0.width_bits != 0u16 && op0.width_bits != 64u16 {
+            return .None
+        }
+        return .Some(make_op(k_rel, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, op0.imm, rip_off))
+    }
+    if ins.flow != ind_flow { return .None }
+    if op0.kind == .Reg {
+        let .Some((r, wc)) = low_gpr_info(op0.reg) else { return .None }
+        if wc != FAST_W64 { return .None }
+        return .Some(make_op(k_ind, FAST_W64, r, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+    }
+    if op0.kind == .Mem {
+        // Bail 16-bit (`m16`, 2 B) and indirect far `m16:{16,32,64}` (`4`/`6`/`10` B) to `K_GENERIC`.
+        if x86_interp.op_bits(ins, 0u8) != 64u32 {
+            return .None
+        }
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op(k_ind, FAST_W64, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
+    }
+    .None
+}
+
 priv fn lower_try(
     ins: x86_ir.DecodedInsn,
     rip_off: u32,
@@ -567,6 +603,9 @@ priv fn lower_try(
             if ins.op_count != 2u8 { return .None }
             let op0 = ins.op(0u8)
             let op1 = ins.op(1u8)
+            if (op0.kind == .Reg && op0.reg.is_seg()) || (op1.kind == .Reg && op1.reg.is_seg()) {
+                return .None
+            }
             if op0.kind == .Mem && op1.kind == .Imm {
                 let bits = x86_interp.op_bits(ins, 0u8)
                 let .Some(wc) = width_code(bits) else { return .None }
@@ -629,6 +668,7 @@ priv fn lower_try(
             }
             let op0 = ins.op(0u8)
             if op0.kind == .Reg {
+                if op0.reg.is_seg() { return .None }
                 let .Some((s, wc)) = low_gpr_info(op0.reg) else { return .None }
                 if wc != FAST_W64 { return .None }
                 return .Some(make_op(K_PUSH_R, FAST_W64, s, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
@@ -649,6 +689,7 @@ priv fn lower_try(
             }
             let op0 = ins.op(0u8)
             if op0.kind == .Reg {
+                if op0.reg.is_seg() { return .None }
                 let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
                 if wc != FAST_W64 { return .None }
                 return .Some(make_op(K_POP_R, FAST_W64, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
@@ -719,42 +760,8 @@ priv fn lower_try(
             }
             .None
         }
-        .Jmp => {
-            if ins.op_count != 1u8 { return .None }
-            let op0 = ins.op(0u8)
-            if (op0.kind == .NearBranch || op0.kind == .Imm) && ins.flow == .UnconditionalBranch {
-                return .Some(make_op(K_JMP_REL, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, op0.imm, rip_off))
-            }
-            if ins.flow != .IndirectBranch { return .None }
-            if op0.kind == .Reg {
-                let .Some((r, wc)) = low_gpr_info(op0.reg) else { return .None }
-                if wc != FAST_W64 { return .None }
-                return .Some(make_op(K_JMP_IND, FAST_W64, r, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
-            }
-            if op0.kind == .Mem {
-                let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
-                return .Some(make_op(K_JMP_IND, FAST_W64, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
-            }
-            .None
-        }
-        .Call => {
-            if ins.op_count != 1u8 { return .None }
-            let op0 = ins.op(0u8)
-            if (op0.kind == .NearBranch || op0.kind == .Imm) && ins.flow == .Call {
-                return .Some(make_op(K_CALL_REL, 0u8, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, op0.imm, rip_off))
-            }
-            if ins.flow != .IndirectCall { return .None }
-            if op0.kind == .Reg {
-                let .Some((r, wc)) = low_gpr_info(op0.reg) else { return .None }
-                if wc != FAST_W64 { return .None }
-                return .Some(make_op(K_CALL_IND, FAST_W64, r, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
-            }
-            if op0.kind == .Mem {
-                let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
-                return .Some(make_op(K_CALL_IND, FAST_W64, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags, m.disp, 0u64, rip_off))
-            }
-            .None
-        }
+        .Jmp => lower_near_branch64(ins, K_JMP_REL, K_JMP_IND, .UnconditionalBranch, .IndirectBranch, rip_off, next_ip)
+        .Call => lower_near_branch64(ins, K_CALL_REL, K_CALL_IND, .Call, .IndirectCall, rip_off, next_ip)
         .Ret => {
             if ins.flow != .Return { return .None }
             if ins.op_count == 0u8 {
