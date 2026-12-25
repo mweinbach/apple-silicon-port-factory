@@ -12,8 +12,9 @@ Supported suites:
   - `abi`:   `wine_abi_guests.rs` (freestanding MSVC-ABI `clang` + `lld-link`)
   - `wine`:  `wine_guest_corpus.rs` (`wine/mod.rs`, `ordinal_pass/mod.rs`,
              and `wine_abi/paired.rs`)
-  - `gpu`:   standalone GPU E2E C guests (`d3d12_e2e`, `d3d11_e2e`, `vulkan_e2e`,
-             `opengl_e2e`, `sm13_e2e`, plus any standalone `os_guests/*.c`)
+  - `gpu`:   standalone GPU E2E C guests (`d3d12_e2e`, `d3d12_advanced_e2e`,
+             `d3d11_e2e`, `d3d10_e2e`, `vulkan_e2e`, `opengl_e2e`, `sm13_e2e`,
+             `sm13_precompiled`, plus any standalone `os_guests/*.c`)
   - `e2e`:   standalone runtime E2E C guests (`create_process_guest`,
              `fail_loudly_e2e`, `run_limits_and_json`, `stub_report_e2e`)
 
@@ -28,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -395,6 +397,8 @@ class TestCase:
     define_wine_extensions: bool = False
     # Optional per-case compile/run extensions (used by `gpu` and `e2e` suites).
     extra_c_flags: tuple[str, ...] = ()
+    extra_link_flags: tuple[str, ...] = ()
+    two_step_link: bool = False
     no_default_warnings: bool = False
     def_lib: tuple[str, str] | None = None
     extra_env: tuple[tuple[str, str], ...] = ()
@@ -402,6 +406,11 @@ class TestCase:
     expected_exit_code: int = 0
     allow_forbidden: bool = False
     forbidden_markers: tuple[str, ...] = ()
+    windowed: bool = False
+    compile_skip_reason: str | None = None
+    external_builder: str = ""
+    sub_cases: tuple[TestCase, ...] = ()
+    gpu_meta: tuple[tuple[str, Any], ...] = ()
 
 
 @dataclass
@@ -425,6 +434,9 @@ class RunnerCaps:
     has_aot_dir: bool
     has_headless: bool
     has_removable_mount: bool
+    has_prewarm_shaders: bool = False
+    has_verify_pso_cache: bool = False
+    has_report_json: bool = False
 
 
 @dataclass
@@ -1132,11 +1144,842 @@ def _parse_u32_slice_const(src: str, const_name: str) -> list[str] | None:
     return words if words else None
 
 
-def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
-    """Discover standalone GPU E2E C guest fixtures when their files exist."""
-    cases: list[TestCase] = []
+# ---------------------------------------------------------------------------
+# GPU fixture helpers (DXBC containers, XXH64, optional external asset probes)
+# ---------------------------------------------------------------------------
 
-    # 1. `d3d12_e2e` (`d3d12/triangle_compute.c`)
+_MASK32 = 0xFFFF_FFFF
+_MASK64 = 0xFFFF_FFFF_FFFF_FFFF
+_XXH_P1 = 0x9E37_79B1_85EB_CA87
+_XXH_P2 = 0xC2B2_AE3D_27D4_EB4F
+_XXH_P3 = 0x1656_67B1_9E37_79F9
+_XXH_P4 = 0x85EB_CA77_C2B2_AE63
+_XXH_P5 = 0x27D4_EB2F_1656_67C5
+_MD5_K = tuple(int(abs(math.sin(i + 1)) * 4294967296.0) & _MASK32 for i in range(64))
+_MD5_S = (
+    (7, 12, 17, 22),
+    (5, 9, 14, 20),
+    (4, 11, 16, 23),
+    (6, 10, 15, 21),
+)
+_METAL_ERROR_MARKERS = (
+    "MTLDebugRenderCommandEncoder",
+    "MTLDebugComputeCommandEncoder",
+    "Shader Validation Error",
+    "GPU Address Error",
+    "GPU Address Fault",
+    "IOGPUCommandBufferError",
+)
+_D3D12_ADVANCED_FORBIDDEN = (
+    "GPU Address Fault",
+    "IOGPUCommandBufferError",
+    "Shader Validation Error",
+    "Invalid Metal usage",
+    "Error detected in dispatch",
+    "Invalid device load",
+    "Invalid device store",
+    "FAIL ",
+)
+_D3D12_ADVANCED_MARKERS = (
+    "ADVANCED DXR matched 24 ray payloads and both guards",
+    "ADVANCED RayQuery matched 16 rays through table and root SRVs",
+    "ADVANCED AS+MS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED counted AS+MS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED MS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED VS+GS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED tri VS+HS+DS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED tri VS+HS+DS+GS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED quad VS+HS+DS+PS matched all 1024 RGBA8 pixels",
+    "ADVANCED PASS",
+)
+_D3D12_ADVANCED_DXIL = (
+    ("native_ray", "d3d12-metal", "native_ray"),
+    ("ray_query", "d3d12-metal", "rayquery.cs"),
+    ("mesh_as", "d3d12-metal", "mesh.as"),
+    ("mesh_ms", "d3d12-metal", "mesh.ms"),
+    ("mesh_direct", "d3d12-metal", "mesh_direct.ms"),
+    ("mesh_ps", "d3d12-metal", "mesh.ps"),
+    ("gs_vs", "dxil-metal", "geometry/VS"),
+    ("gs_tri", "dxil-metal", "geometry/Triangles"),
+    ("gs_ps", "dxil-metal", "geometry/Color"),
+    ("tri_vs", "d3d12-metal", "tess_tri.vs"),
+    ("tri_hs", "d3d12-metal", "tess_tri.hs"),
+    ("tri_ds", "d3d12-metal", "tess_tri.ds"),
+    ("quad_vs", "d3d12-metal", "tess_quad.vs"),
+    ("quad_hs", "d3d12-metal", "tess_quad.hs"),
+    ("quad_ds", "d3d12-metal", "tess_quad.ds"),
+    ("tess_gs", "d3d12-metal", "tess_swizzle.gs"),
+    ("tess_ps", "d3d12-metal", "tess_color.ps"),
+)
+_D3D11_E2E_MARKERS = (
+    "D3D11_E2E: window created",
+    "D3D11_E2E: device+swapchain created",
+    "D3D11_E2E: QI chain verified",
+    "D3D11_E2E: original signatures and thread group verified",
+    "D3D11_E2E: 256x256 frame1 corner=(0,64,255,255) center=(0,255,0,255)",
+    "D3D11_E2E: 256x256 frame2 corner=(0,64,255,255) center=(0,255,0,255)",
+    "D3D11_E2E: 320x200 corner=(128,0,128,255) center=(255,255,0,255) far=(128,0,128,255)",
+    "D3D11_E2E: separate VS and PS b0 verified",
+    "D3D11_E2E: auto-resize 192x160 verified",
+    "D3D11_E2E: compute dispatch verified (64/64 float4 exact match)",
+    "D3D11_E2E: PASS ALL",
+)
+_D3D11_LIBS = ("d3d11", "dxgi", "user32", "kernel32", "uuid")
+_D3D11_SDL_NAMES = (
+    "VertexShader",
+    "PixelShader_Colors",
+    "PixelShader_Textures",
+    "PixelShader_YUV_JPEG",
+    "PixelShader_YUV_BT601",
+    "PixelShader_YUV_BT709",
+    "PixelShader_NV12_JPEG",
+    "PixelShader_NV12_BT601",
+    "PixelShader_NV12_BT709",
+    "PixelShader_NV21_JPEG",
+    "PixelShader_NV21_BT601",
+    "PixelShader_NV21_BT709",
+)
+_SM13_ANGLE_NAMES = (
+    "standardvs",
+    "passthroughps",
+    "componentmaskps",
+    "componentmaskpremultps",
+    "componentmaskunmultps",
+    "luminanceps",
+    "luminancepremultps",
+    "luminanceunmultps",
+)
+_VULKAN_E2E_MARKERS = (
+    "VK_E2E_START",
+    "WINDOW_CREATED",
+    "STATIC_IMPORT_OK",
+    "DYNAMIC_LOAD_OK",
+    "INSTANCE_CREATED",
+    "WIN32_SURFACE_CREATED",
+    "PHYSICAL_DEVICE",
+    "DEVICE_CREATED",
+    "DEVICE_PROCS_RESOLVED",
+    "ALLOCATOR_SANITIZE_OK",
+    "PIPELINE_CREATED",
+    "SWAPCHAIN1_CREATED",
+    "PRE_RESIZE_FRAME_0_PRESENTED",
+    "PRE_RESIZE_FRAME_1_PRESENTED",
+    "PIXEL_READBACK pre_resize_corner",
+    "PIXEL_READBACK pre_resize_center",
+    "PRE_RESIZE_READBACK_OK",
+    "PRE_RESIZE_FRAME_2_PRESENTED",
+    "WINDOW_RESIZED client=320x200",
+    "SWAPCHAIN2_CREATED",
+    "POST_RESIZE_FRAME_0_PRESENTED",
+    "POST_RESIZE_FRAME_1_PRESENTED",
+    "PIXEL_READBACK post_resize_corner",
+    "PIXEL_READBACK post_resize_center",
+    "POST_RESIZE_READBACK_OK",
+    "POST_RESIZE_FRAME_2_PRESENTED",
+    "VK_E2E_PASS",
+)
+_VULKAN_COMPUTE_MARKERS = tuple(
+    f"COMPUTE_READBACK layout={layout} spec={spec} words=192"
+    for layout in (0, 1)
+    for spec in (0, 1)
+)
+_VULKAN_DIRECT_SAMPLES = (
+    ("TRI_V", "triangle.vert", "ce3b705e8360f0f16ea76d5bcfddc103"),
+    ("TRI_F", "triangle.frag", "ad78f697008a53ad180373d6fd749629"),
+    ("UI_V", "imgui.vert", "b01a7f60851320a1446087054e1a0a5a"),
+    ("UI_F", "imgui.frag", "c8a25384aaefe2add4777bb5fbcc1e9d"),
+    ("SEP_V", "separate_image_sampler/glsl/separate_image_sampler.vert", "23eaa3ee38403d036d6e5a527139fda0"),
+    ("SEP_F", "separate_image_sampler/glsl/separate_image_sampler.frag", "c04365190246ecbb89b02cf8fc1231f0"),
+    ("FORCES", "compute_nbody/glsl/particle_calculate.comp", "96af51d09871bd8d56cda8db35f9b91c"),
+    ("PARTICLE", "compute_nbody/glsl/particle_integrate.comp", "d0105d3f9c19c6842a387cbbcf4587d5"),
+)
+_VULKAN_DIRECT_WGSL = (
+    ("LENGTH", "vulkan_lengths.wgsl"),
+    ("DYNAMIC", "vulkan_dynamic.wgsl"),
+    ("RASTER_V", "vulkan_raster_vertex.wgsl"),
+    ("RASTER_F", "vulkan_raster_fragment.wgsl"),
+)
+_VULKAN_TIMELINE_INPUTS = (
+    ("G_INIT", "glsl/game_of_life_init.comp.spv", "750b4cd83ef560f503269435a26b04cbad3f8ad79d20fc0a26555801dbf29162"),
+    ("G_UPDATE", "glsl/game_of_life_update.comp.spv", "866c3bb9485a44caa2aa5a5ea076f20814fcec5039d6082aba8d1b089a6df0f3"),
+    ("G_MUTATE", "glsl/game_of_life_mutate.comp.spv", "7ebc3881722dd7d7dbb84325efbfc07f66a789066f7f89093cdac66840536292"),
+    ("G_VERT", "glsl/render.vert.spv", "c2c64247e3c003305e050680ec7ab175cd2a7f377a7a65da129dcb72c2349725"),
+    ("G_FRAG", "glsl/render.frag.spv", "aaed3b8f6e834a96e35c4f3e5bdabc002214a5c5751b370cf72571d45d5fe103"),
+    ("S_INIT", "slang/game_of_life_init.comp.spv", "af953e4a63479c484fad2ae4b982ad88642455e734f17eb7067151c74e085c3a"),
+    ("S_UPDATE", "slang/game_of_life_update.comp.spv", "a2df8899b20fd97f4916cd5e070f326ecc6e61a154038673011fa1b7b633a8d3"),
+    ("S_MUTATE", "slang/game_of_life_mutate.comp.spv", "f3a309a8872217e43d917dd23938827f511c0c752183c5094040bfdd93ebaffd"),
+    ("S_VERT", "slang/render.vert.spv", "8470649487b064e572fe2887e6af40d02a34048de26f8f1c0575daf0110cf1aa"),
+    ("S_FRAG", "slang/render.frag.spv", "906d2e49d422d1c31c115e7932d21794002464e60bb3d49932270688df9b189e"),
+)
+
+
+def _rotl32(val: int, shift: int) -> int:
+    val &= _MASK32
+    return ((val << shift) | (val >> (32 - shift))) & _MASK32
+
+
+def _rotl64(val: int, shift: int) -> int:
+    val &= _MASK64
+    return ((val << shift) | (val >> (64 - shift))) & _MASK64
+
+
+def _xxh64(data: bytes, seed: int) -> int:
+    """Reference XXH64 matching `crates/dxil-metal/src/hash.rs`."""
+    def xround(acc: int, inp: int) -> int:
+        return (_rotl64((acc + ((inp * _XXH_P2) & _MASK64)) & _MASK64, 31) * _XXH_P1) & _MASK64
+
+    def xmerge(acc: int, val: int) -> int:
+        return (((acc ^ xround(0, val)) * _XXH_P1) + _XXH_P4) & _MASK64
+
+    n = len(data)
+    i = 0
+    if n >= 32:
+        v = [
+            (seed + _XXH_P1 + _XXH_P2) & _MASK64,
+            (seed + _XXH_P2) & _MASK64,
+            seed & _MASK64,
+            (seed - _XXH_P1) & _MASK64,
+        ]
+        while i + 32 <= n:
+            for k in range(4):
+                v[k] = xround(v[k], struct.unpack_from("<Q", data, i + k * 8)[0])
+            i += 32
+        h = (_rotl64(v[0], 1) + _rotl64(v[1], 7) + _rotl64(v[2], 12) + _rotl64(v[3], 18)) & _MASK64
+        for vk in v:
+            h = xmerge(h, vk)
+    else:
+        h = (seed + _XXH_P5) & _MASK64
+    h = (h + n) & _MASK64
+    while i + 8 <= n:
+        h ^= xround(0, struct.unpack_from("<Q", data, i)[0])
+        h = ((_rotl64(h, 27) * _XXH_P1) + _XXH_P4) & _MASK64
+        i += 8
+    if i + 4 <= n:
+        h ^= (struct.unpack_from("<I", data, i)[0] * _XXH_P1) & _MASK64
+        h = ((_rotl64(h, 23) * _XXH_P2) + _XXH_P3) & _MASK64
+        i += 4
+    while i < n:
+        h ^= (data[i] * _XXH_P5) & _MASK64
+        h = (_rotl64(h, 11) * _XXH_P1) & _MASK64
+        i += 1
+    h ^= h >> 33
+    h = (h * _XXH_P2) & _MASK64
+    h ^= h >> 29
+    h = (h * _XXH_P3) & _MASK64
+    return (h ^ (h >> 32)) & _MASK64
+
+
+def _dxil_hash128_hex(data: bytes) -> str:
+    """Two-lane XXH64 hex digest matching `dxil_metal::hash::hash128`."""
+    hi = _xxh64(data, 0x4157_3253_4841_4452)
+    lo = _xxh64(data, 0x6177_3273_6861_6472)
+    return f"{hi:016x}{lo:016x}"
+
+
+def _dxbc_checksum(data: bytes) -> bytes:
+    """Modified MD5 DXBC checksum matching `dxil_metal::hash::dxbc_checksum`."""
+    state = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476]
+
+    def transform(block: bytes | bytearray) -> None:
+        x = struct.unpack("<16I", block)
+        a, b, c, d = state
+        for i in range(64):
+            q = i >> 4
+            if q == 0:
+                f, g = (b & c) | ((~b & _MASK32) & d), i
+            elif q == 1:
+                f, g = (d & b) | ((~d & _MASK32) & c), (5 * i + 1) & 15
+            elif q == 2:
+                f, g = b ^ c ^ d, (3 * i + 5) & 15
+            else:
+                f, g = c ^ (b | (~d & _MASK32)), (7 * i) & 15
+            t = d
+            d = c
+            c = b
+            b = (b + _rotl32(a + f + _MD5_K[i] + x[g], _MD5_S[q][i & 3])) & _MASK32
+            a = t
+        state[0] = (state[0] + a) & _MASK32
+        state[1] = (state[1] + b) & _MASK32
+        state[2] = (state[2] + c) & _MASK32
+        state[3] = (state[3] + d) & _MASK32
+
+    n = len(data)
+    full = n // 64
+    for blk in range(full):
+        transform(data[blk * 64 : blk * 64 + 64])
+    rem = data[full * 64 :]
+    bits = (n << 3) & _MASK32
+    tail = (1 | (n << 1)) & _MASK32
+    last = bytearray(64)
+    if len(rem) < 56:
+        struct.pack_into("<I", last, 0, bits)
+        last[4 : 4 + len(rem)] = rem
+        last[4 + len(rem)] = 0x80
+        struct.pack_into("<I", last, 60, tail)
+        transform(last)
+    else:
+        row = bytearray(64)
+        row[: len(rem)] = rem
+        row[len(rem)] = 0x80
+        transform(row)
+        struct.pack_into("<I", last, 0, bits)
+        struct.pack_into("<I", last, 60, tail)
+        transform(last)
+    return struct.pack("<4I", *state)
+
+
+def _dxbc_build_container(parts: list[tuple[bytes, bytes]]) -> bytes:
+    """Build a signed DXBC container matching `dxil_metal::dxbc::build_container`."""
+    header = 32 + len(parts) * 4
+    total = header + sum(8 + len(d) for _, d in parts)
+    out = bytearray()
+    out.extend(b"DXBC")
+    out.extend(b"\x00" * 16)
+    out.extend(struct.pack("<HHII", 1, 0, total, len(parts)))
+    off = header
+    for _, d in parts:
+        out.extend(struct.pack("<I", off))
+        off += 8 + len(d)
+    for fourcc, d in parts:
+        out.extend(fourcc)
+        out.extend(struct.pack("<I", len(d)))
+        out.extend(d)
+    out[4:20] = _dxbc_checksum(bytes(out[20:]))
+    return bytes(out)
+
+
+def _dxbc_sign_container(raw: bytes) -> bytes:
+    """Populate a zero DXBC checksum and verify existing non-zero checksums."""
+    if len(raw) < 32 or raw[:4] != b"DXBC":
+        raise ValueError("invalid DXBC container header")
+    size = struct.unpack_from("<I", raw, 24)[0]
+    if size < 32 or size > len(raw):
+        raise ValueError(f"invalid DXBC container size {size}")
+    digest = _dxbc_checksum(raw[20:size])
+    if raw[4:20] == b"\x00" * 16:
+        buf = bytearray(raw)
+        buf[4:20] = digest
+        return bytes(buf)
+    if raw[4:20] != digest:
+        raise ValueError("DXBC container checksum mismatch")
+    return raw
+
+
+def _u32_le(words: list[int] | tuple[int, ...]) -> bytes:
+    return struct.pack(f"<{len(words)}I", *(w & _MASK32 for w in words))
+
+
+def _f32_bits(val: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", val))[0]
+
+
+def _c_u8_array(name: str, data: bytes) -> str:
+    return f"static const unsigned char {name}[] = {{{','.join(str(b) for b in data)}}};\n"
+
+
+def _d3d11_scale_vertex_dxbc() -> bytes:
+    inp = _u32_le((1, 8, 32, 0, 0, 3, 0, 0x0F0F)) + b"POSITION\x00\x00\x00\x00"
+    out = _u32_le((1, 8, 32, 0, 1, 3, 0, 0x000F)) + b"SV_Position\x00"
+    prog = _u32_le((
+        0x10040, 22,
+        0x04000059, 0x00208E46, 0, 1,
+        0x0300005F, 0x001010F2, 0,
+        0x04000067, 0x001020F2, 0, 1,
+        0x08000038, 0x001020F2, 0, 0x00101E46, 0, 0x00208E46, 0, 0,
+        0x0100003E,
+    ))
+    return _dxbc_build_container([(b"ISGN", inp), (b"OSGN", out), (b"SHDR", prog)])
+
+
+def _d3d11_sparse_compute_dxbc(cb: int) -> bytes:
+    body = (
+        0x0100406A,
+        0x04000059, 0x00208E46, cb, 1,
+        0x030000A1, 0x00107000, 3,
+        0x0300009D, 0x0011E000, 1,
+        0x0200005F, 0x00020012,
+        0x02000068, 2,
+        0x0400009B, 4, 1, 1,
+        0x06000029, 0x00100012, 0, 0x0002000A, 0x00004001, 2,
+        0x070000A5, 0x00100012, 1, 0x0010000A, 0, 0x00107006, 3,
+        0x0800001E, 0x00100012, 1, 0x0010000A, 1, 0x0020800A, cb, 0,
+        0x070000A6, 0x0011E012, 1, 0x0010000A, 0, 0x0010000A, 1,
+        0x0100003E,
+    )
+    prog = _u32_le((0x50050, len(body) + 2, *body))
+    empty = _u32_le((0, 8))
+    return _dxbc_build_container([(b"ISGN", empty), (b"OSGN", empty), (b"SHEX", prog)])
+
+
+def _d3d11_mrt_pixel_dxbc() -> bytes:
+    out = _u32_le((2, 8, 56, 0, 0, 3, 0, 15, 56, 1, 0, 3, 1, 15)) + b"SV_Target\x00\x00\x00"
+    prog = _u32_le((
+        0x50, 25,
+        0x04000059, 0x00208E46, 2, 2,
+        0x03000065, 0x001020F2, 0,
+        0x03000065, 0x001020F2, 1,
+        0x06000036, 0x001020F2, 0, 0x00208E46, 2, 0,
+        0x06000036, 0x001020F2, 1, 0x00208E46, 2, 1,
+        0x0100003E,
+    ))
+    return _dxbc_build_container([(b"ISGN", _u32_le((0, 8))), (b"OSGN", out), (b"SHEX", prog)])
+
+
+def _d3d11_input_dxbc() -> tuple[bytes, bytes]:
+    vs_in = (
+        _u32_le((3, 8, 80, 0, 0, 3, 0, 0xF0F, 89, 0, 0, 3, 1, 0x407, 89, 1, 0, 3, 2, 0xE0F))
+        + b"POSITION\x00VALUE\x00\x00"
+    )
+    vs_out = _u32_le((2, 8, 56, 0, 0, 3, 0, 15, 62, 0, 1, 3, 1, 15)) + b"VALUE\x00SV_Position\x00\x00\x00"
+    vs_prog = _u32_le((
+        0x10040, 34,
+        0x0300005F, 0x001010F2, 0,
+        0x0300005F, 0x00101072, 1,
+        0x0300005F, 0x001010F2, 2,
+        0x03000065, 0x001020F2, 0,
+        0x04000067, 0x001020F2, 1, 1,
+        0x05000036, 0x00102012, 0, 0x00101AA6, 1,
+        0x05000036, 0x001020E2, 0, 0x00101E46, 2,
+        0x05000036, 0x001020F2, 1, 0x00101E46, 0,
+        0x0100003E,
+    ))
+    ps_in = _u32_le((1, 8, 32, 0, 0, 3, 0, 0xF0F)) + b"VALUE\x00\x00\x00"
+    ps_out = _u32_le((1, 8, 32, 0, 0, 3, 0, 15)) + b"SV_Target\x00\x00\x00"
+    ps_prog = _u32_le((
+        0x40, 14,
+        0x03000862, 0x001010F2, 0,
+        0x03000065, 0x001020F2, 0,
+        0x05000036, 0x001020F2, 0, 0x00101E46, 0,
+        0x0100003E,
+    ))
+    return (
+        _dxbc_build_container([(b"ISGN", vs_in), (b"OSGN", vs_out), (b"SHDR", vs_prog)]),
+        _dxbc_build_container([(b"ISGN", ps_in), (b"OSGN", ps_out), (b"SHDR", ps_prog)]),
+    )
+
+
+def _d3d10_signature(name: str, system: int, mask: int) -> bytes:
+    raw = bytearray(_u32_le((1, 8, 32, 0, system, 3, 0, mask)))
+    raw.extend(name.encode("ascii") + b"\x00")
+    while len(raw) % 4:
+        raw.append(0)
+    return bytes(raw)
+
+
+def _d3d10_shaders_header(case_kind: str) -> str:
+    """Synthesize `shaders.h` matching `crates/port-loader/tests/d3d10_e2e.rs`."""
+    header = [
+        "#define HLSL 0\n",
+        f"#define SAMPLE {1 if case_kind == 'sample' else 0}\n",
+        f"#define GEOMETRY {1 if case_kind == 'geometry' else 0}\n",
+        f"#define STREAM_OUT {1 if case_kind == 'stream' else 0}\n",
+        f"#define INSTANCED {1 if case_kind == 'instanced' else 0}\n",
+    ]
+    empty = _u32_le((0, 8))
+    target = _d3d10_signature("SV_Target", 0, 0xF)
+    pos_out = _d3d10_signature("SV_Position", 1, 0xF)
+    for minor in (0, 1):
+        model = 0x40 | minor
+        if case_kind == "instanced":
+            vs_prog = _u32_le((
+                0x0001_0000 | model, 20,
+                0x0300_005F, 0x0010_10F2, 0,
+                0x0300_005F, 0x0010_10F2, 1,
+                0x0400_0067, 0x0010_20F2, 0, 1,
+                0x0700_0000, 0x0010_20F2, 0, 0x0010_1E46, 0, 0x0010_1E46, 1,
+                0x0100_003E,
+            ))
+            vs_in = _u32_le((2, 8, 56, 0, 0, 3, 0, 0xF0F, 65, 0, 0, 3, 1, 0xF0F)) + b"POSITION\x00OFFSET\x00"
+        else:
+            vs_prog = _u32_le((
+                0x0001_0000 | model, 15,
+                0x0300_005F, 0x0010_10F2, 0,
+                0x0400_0067, 0x0010_20F2, 0, 1,
+                0x0500_0036, 0x0010_20F2, 0, 0x0010_1E46, 0,
+                0x0100_003E,
+            ))
+            vs_in = _d3d10_signature("POSITION", 0, 0xF0F)
+        if case_kind == "sample":
+            ps_prog = _u32_le((
+                model, 27,
+                0x0400_0059, 0x0020_8E46, 2, 1,
+                0x0300_005A, 0x0010_6000, 1,
+                0x0400_1858, 0x0010_7000, 3, 0x5555,
+                0x0300_0065, 0x0010_20F2, 0,
+                0x0A00_0045, 0x0010_20F2, 0, 0x0020_8E46, 2, 0,
+                0x0010_7E46, 3, 0x0010_6000, 1,
+                0x0100_003E,
+            ))
+            ps_parts: list[tuple[bytes, bytes]] = []
+        else:
+            ps_prog = _u32_le((
+                model, 16,
+                0x0400_0059, 0x0020_8E46, 2, 1,
+                0x0300_0065, 0x0010_20F2, 0,
+                0x0600_0036, 0x0010_20F2, 0, 0x0020_8E46, 2, 0,
+                0x0100_003E,
+            ))
+            rdef = _u32_le((
+                1, 28, 1, 52, 0xFFFF_0400 | minor, 0, 0,
+                124, 1, 84, 16, 0, 0,
+                124, 0, 0, 0, 0, 2, 1, 0,
+                132, 0, 16, 2, 108, 0,
+                0x0003_0001, 0x0004_0001, 0, 0,
+            )) + b"Params\x00\x00tint\x00\x00\x00\x00"
+            ps_parts = [(b"RDEF", rdef)]
+        ps_parts.extend([(b"ISGN", empty), (b"OSGN", target), (b"SHDR", ps_prog)])
+        stages: list[tuple[str, bytes]] = [
+            ("vs", _dxbc_build_container([(b"ISGN", vs_in), (b"OSGN", pos_out), (b"SHDR", vs_prog)])),
+            ("ps", _dxbc_build_container(ps_parts)),
+        ]
+        if case_kind in ("geometry", "stream"):
+            gs_words = [
+                0x0002_0000 | model, 39,
+                0x0100_085D,
+                0x0100_285C,
+                0x0200_005E, 3,
+                0x0400_0067, 0x0010_20F2, 0, 1,
+            ]
+            one = _f32_bits(1.0)
+            for vx, vy in ((-1.0, 1.0), (3.0, 1.0), (-1.0, -3.0)):
+                gs_words.extend((
+                    0x0800_0036, 0x0010_20F2, 0, 0x0000_4002,
+                    _f32_bits(vx), _f32_bits(vy), 0, one,
+                    0x0100_0013,
+                ))
+            gs_words.extend((0x0100_0009, 0x0100_003E))
+            stages.append((
+                "gs",
+                _dxbc_build_container([(b"ISGN", empty), (b"OSGN", pos_out), (b"SHDR", _u32_le(gs_words))]),
+            ))
+        for sname, sbytes in stages:
+            header.append(_c_u8_array(f"{sname}{minor}", sbytes))
+    return "".join(header)
+
+
+def _d3d12_advanced_shaders_header(repo_root: Path) -> str:
+    crates = repo_root / "crates"
+    lines: list[str] = []
+    for name, krate, rel in _D3D12_ADVANCED_DXIL:
+        raw = (crates / krate / "tests/fixtures" / f"{rel}.dxil").read_bytes()
+        signed = _dxbc_sign_container(raw)
+        lines.append(f"static const unsigned char {name}[] = {{\n")
+        for off in range(0, len(signed), 32):
+            lines.append(",".join(str(b) for b in signed[off : off + 32]) + ",\n")
+        lines.append("};\n")
+    return "".join(lines)
+
+
+def _env_file(var: str) -> Path | None:
+    val = os.environ.get(var, "").strip()
+    if not val:
+        return None
+    p = Path(os.path.expanduser(val))
+    return p if p.is_file() else None
+
+
+def _env_dir(var: str) -> Path | None:
+    val = os.environ.get(var, "").strip()
+    if not val:
+        return None
+    p = Path(os.path.expanduser(val))
+    return p if p.is_dir() else None
+
+
+def _find_naga_cli() -> Path | None:
+    return _resolve_tool(None, "NAGA", "naga", ("/opt/homebrew/bin/naga", "/usr/local/bin/naga"))
+
+
+def _find_dxc() -> tuple[Path | None, Path | None]:
+    """Return `(dylib, cli)` for optional DXC runtime HLSL compilation."""
+    dxcompiler = os.environ.get("DXCOMPILER", "").strip()
+    dylib_cands = [
+        "~/.local/lib/libdxcompiler.dylib",
+        "~/.local/src/DirectXShaderCompiler/build/lib/libdxcompiler.dylib",
+        "/opt/homebrew/lib/libdxcompiler.dylib",
+        "/usr/local/lib/libdxcompiler.dylib",
+    ]
+    if dxcompiler:
+        dylib_cands.insert(0, dxcompiler)
+    dylib = _resolve_tool(None, "DXC_DYLIB", "libdxcompiler.dylib", tuple(dylib_cands))
+    cli = _resolve_tool(
+        None,
+        "DXC",
+        "dxc",
+        (
+            "~/.local/bin/dxc",
+            "/opt/homebrew/bin/dxc",
+            "/usr/local/bin/dxc",
+            "/opt/homebrew/opt/directx-shader-compiler/bin/dxc",
+        ),
+    )
+    return dylib, cli
+
+
+def _find_moltenvk_dylib() -> Path | None:
+    cands: list[str] = []
+    for var in ("PORT_VULKAN_DYLIB", "PORT_MOLTENVK_DYLIB", "MOLTENVK_DYLIB"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            cands.append(val)
+    cands.extend(("/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib"))
+    sdk = os.environ.get("VULKAN_SDK", "").strip()
+    if sdk:
+        cands.append(str(Path(sdk) / "lib/libMoltenVK.dylib"))
+    for avar in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        asdk = os.environ.get(avar, "").strip()
+        if asdk:
+            cands.append(str(Path(asdk) / "emulator/lib64/vulkan/libMoltenVK.dylib"))
+    cands.append("~/Library/Android/sdk/emulator/lib64/vulkan/libMoltenVK.dylib")
+    for cand in cands:
+        p = Path(os.path.expanduser(cand))
+        if p.is_file():
+            return p
+    return None
+
+
+def _dylib_exports_symbol(dylib: Path, symbol: str) -> bool:
+    rc, out, _, timed_out = _run_cmd(["nm", "-gU", str(dylib)], timeout=10.0)
+    return (not timed_out) and rc == 0 and symbol in out
+
+
+def _has_xcode_metal() -> bool:
+    if sys.platform != "darwin":
+        return False
+    rc, _, _, timed_out = _run_cmd(["xcrun", "--find", "metal"], timeout=10.0)
+    return (not timed_out) and rc == 0
+
+
+def _require_moltenvk(require_metadata: bool = False) -> tuple[Path | None, str | None]:
+    if os.environ.get("PORT_TEST_MOLTENVK", "").strip() != "1":
+        return None, (
+            "set PORT_TEST_MOLTENVK=1 (and optionally PORT_VULKAN_DYLIB=/path/to/libMoltenVK.dylib)"
+        )
+    drv = _find_moltenvk_dylib()
+    if drv is None:
+        return None, "libMoltenVK.dylib not found (set PORT_VULKAN_DYLIB)"
+    if require_metadata and not _dylib_exports_symbol(drv, "_portSetShaderMetadataMVK1"):
+        return None, "requires metadata v1 MoltenVK dylib exporting _portSetShaderMetadataMVK1"
+    return drv, None
+
+
+def _read_spv_words(path: Path) -> list[str]:
+    raw = path.read_bytes()
+    if len(raw) % 4 != 0:
+        raise CompileError(f"{path.name}: SPIR-V byte length {len(raw)} is not a multiple of 4")
+    return [f"{w}u" for w in struct.unpack(f"<{len(raw) // 4}I", raw)]
+
+
+def _read_pinned_spv_hash128(root: Path, rel: str, expected_hex: str) -> list[str]:
+    p = root / rel
+    if not p.is_file():
+        raise SkipTest(f"missing Vulkan-Samples SPIR-V file: {p}")
+    raw = p.read_bytes()
+    got = _dxil_hash128_hex(raw)
+    if got != expected_hex:
+        raise CompileError(
+            f"{rel}: pinned hash128 mismatch (got {got}, expected {expected_hex})"
+        )
+    return _read_spv_words(p)
+
+
+def _read_pinned_spv_sha256(root: Path, rel: str, expected_sha: str) -> list[str]:
+    p = root / rel
+    if not p.is_file():
+        raise SkipTest(f"missing Vulkan-Samples SPIR-V file: {p}")
+    raw = p.read_bytes()
+    got = hashlib.sha256(raw).hexdigest()
+    if got != expected_sha:
+        raise CompileError(f"{rel}: pinned sha256 mismatch (got {got}, expected {expected_sha})")
+    return _read_spv_words(p)
+
+
+def _build_external_gpu_sources(
+    case: TestCase, repo_root: Path
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Build prefix C source and extra headers for externally sourced GPU guests."""
+    kind = case.external_builder
+    if kind == "d3d11_sdl":
+        sdl_path = _env_file("PORT_D3D11_SDL_SOURCE")
+        if sdl_path is None:
+            raise SkipTest("requires PORT_D3D11_SDL_SOURCE (SDL 2.32.10 SDL_shaders_d3d11.c)")
+        text = sdl_path.read_text(encoding="utf-8")
+        out: list[str] = []
+        dxbc_magic = struct.unpack("<I", b"DXBC")[0]
+        for idx, name in enumerate(_D3D11_SDL_NAMES):
+            tag = f"static const DWORD D3D11_{name}[] = {{"
+            bodies = text.split(tag)[1:]
+            if len(bodies) != 2:
+                raise CompileError(f"{sdl_path.name}: {name}: expected 2 FXC profiles, got {len(bodies)}")
+            for prof, body in enumerate(bodies):
+                words = [
+                    int(tok.removeprefix("0x"), 16)
+                    for tok in (t.strip() for t in body.split("}", 1)[0].split(","))
+                    if tok
+                ]
+                if not words or words[0] != dxbc_magic or (len(words) > 6 and words[6] != len(words) * 4):
+                    raise CompileError(f"{sdl_path.name}: {name}[{prof}]: invalid DXBC header")
+                vals = ",".join(f"0x{w:08x}" for w in words)
+                out.append(f"static const unsigned s{prof}_{idx}[] = {{{vals}}};\n")
+        out.append("struct blob { const unsigned *data; unsigned size; };\n")
+        out.append("static const struct blob shaders[2][12] = {\n")
+        for prof in (0, 1):
+            entries = ",".join(
+                f"{{s{prof}_{idx}, sizeof(s{prof}_{idx})}}" for idx in range(len(_D3D11_SDL_NAMES))
+            )
+            out.append(f"{{{entries}}},\n")
+        out.append("};\n")
+        return "".join(out), ()
+
+    if kind == "sm13_sdl":
+        sdl_path = _env_file("PORT_SM13_SDL_SOURCE")
+        if sdl_path is None:
+            raise SkipTest("requires PORT_SM13_SDL_SOURCE (SDL2 SDL_shaders_d3d.c)")
+        text = sdl_path.read_text(encoding="utf-8")
+        out = ['#include "device9.h"\n']
+        for idx, name in enumerate(("JPEG", "BT601", "BT709")):
+            tag = f"D3D9_PixelShader_YUV_{name}[] = {{"
+            if tag not in text:
+                raise CompileError(f"{sdl_path.name}: missing {tag}")
+            body = text.split(tag, 1)[1].split("}", 1)[0]
+            words = [
+                int(tok.removeprefix("0x"), 16)
+                for tok in (t.strip() for t in body.split(","))
+                if tok
+            ]
+            out.append(f"static const DWORD ps{idx}[] = {{{','.join(f'0x{w:08x}' for w in words)}}};\n")
+        return "".join(out), ()
+
+    if kind == "sm13_angle":
+        angle_dir = _env_dir("PORT_SM13_ANGLE_DIR")
+        if angle_dir is None:
+            raise SkipTest("requires PORT_SM13_ANGLE_DIR (ANGLE compiled blit headers)")
+        out = ['#include "device9.h"\n']
+        for name in _SM13_ANGLE_NAMES:
+            hp = angle_dir / f"{name}.h"
+            if not hp.is_file():
+                raise SkipTest(f"missing ANGLE blit header: {hp}")
+            body = hp.read_text(encoding="utf-8").split("[] = {", 1)[1].split("}", 1)[0]
+            raw = bytes(int(tok) for tok in (t.strip() for t in body.split(",")) if tok)
+            if len(raw) % 4 != 0:
+                raise CompileError(f"{hp.name}: byte array length {len(raw)} not multiple of 4")
+            words = struct.unpack(f"<{len(raw) // 4}I", raw)
+            out.append(f"static const DWORD {name}[] = {{{','.join(f'0x{w:08x}' for w in words)}}};\n")
+        return "".join(out), ()
+
+    if kind in ("vulkan_external_samples", "vulkan_store_external"):
+        samples = _env_dir("PORT_TEST_VULKAN_SAMPLES")
+        if samples is None:
+            raise SkipTest("requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)")
+        comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
+        comp_words = _parse_u32_slice_const(comp_rs.read_text(encoding="utf-8"), "COMPUTE")
+        assert comp_words is not None
+        part_words = _read_pinned_spv_hash128(
+            samples, "compute_nbody/glsl/particle_integrate.comp.spv", "d0105d3f9c19c6842a387cbbcf4587d5"
+        )
+        frag_words = _read_pinned_spv_hash128(
+            samples, "extended_dynamic_state2/glsl/tess.frag.spv", "668d863e9170163a9b6e4a0b80aff841"
+        )
+        hdr = (
+            "#define VERIFY_SAMPLES 1\n"
+            f"static const uint32_t COMPUTE_SPV[] = {{{','.join(comp_words)}}};\n"
+            f"static const uint32_t PARTICLE_SPV[] = {{{','.join(part_words)}}};\n"
+            f"static const uint32_t FRAG_SPV[] = {{{','.join(frag_words)}}};\n"
+        )
+        if kind == "vulkan_store_external":
+            hdr += "#define STORE_TRACE\n"
+        return "", (("shader_words.h", hdr),)
+
+    if kind == "vulkan_direct_programs":
+        samples = _env_dir("PORT_TEST_VULKAN_SAMPLES")
+        if samples is None:
+            raise SkipTest("requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)")
+        naga = _find_naga_cli()
+        if naga is None:
+            raise SkipTest(
+                "requires naga CLI (on PATH or NAGA) to compile WGSL fixtures to SPIR-V "
+                "(or run cargo test -p port-loader --test vulkan_e2e direct::external_whole_programs)"
+            )
+        comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
+        comp_words = _parse_u32_slice_const(comp_rs.read_text(encoding="utf-8"), "COMPUTE")
+        assert comp_words is not None
+        drv = _find_moltenvk_dylib()
+        keep_bound = drv is not None and _dylib_exports_symbol(drv, "_portSetShaderMetadataMVK1")
+        lines = ["#define DIRECT_PROGRAMS 1\n#define VERIFY_SAMPLES 1\n"]
+        if keep_bound:
+            lines.append("#define KEEP_SET_BOUND 1\n")
+        lines.append(f"static const uint32_t COMPUTE_SPV[] = {{{','.join(comp_words)}}};\n")
+        for label, stem, hhex in _VULKAN_DIRECT_SAMPLES:
+            words = _read_pinned_spv_hash128(samples, f"{stem}.spv", hhex)
+            lines.append(f"static const uint32_t {label}_SPV[] = {{{','.join(words)}}};\n")
+        wgsl_sources: list[tuple[str, str]] = [
+            (
+                "PREFIX",
+                "@group(0) @binding(1) var<storage, read_write> mark: u32; "
+                "@compute @workgroup_size(1) fn main() { mark = 0x13579bdfu; }\n",
+            )
+        ]
+        fix_dir = repo_root / "crates/dxil-metal/tests/fixtures"
+        for label, fname in _VULKAN_DIRECT_WGSL:
+            wgsl_sources.append((label, (fix_dir / fname).read_text(encoding="utf-8")))
+        with tempfile.TemporaryDirectory(prefix="bgc-naga-") as td:
+            tdir = Path(td)
+            for label, wgsl in wgsl_sources:
+                in_p = tdir / f"{label}.wgsl"
+                out_p = tdir / f"{label}.spv"
+                in_p.write_text(wgsl, encoding="utf-8")
+                _compile_checked([str(naga), str(in_p), str(out_p)], tdir, dict(os.environ), f"naga {label}")
+                words = _read_spv_words(out_p)
+                lines.append(f"static const uint32_t {label}_SPV[] = {{{','.join(words)}}};\n")
+        return "", (("shader_words.h", "".join(lines)),)
+
+    if kind == "vulkan_timeline_programs":
+        samples = _env_dir("PORT_TEST_VULKAN_SAMPLES")
+        if samples is None:
+            raise SkipTest("requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)")
+        troot = samples / "timeline_semaphore"
+        lines = ["#define TIMELINE_PROGRAMS 1\n#define STORE_TRACE 1\n"]
+        for label, rel, sha in _VULKAN_TIMELINE_INPUTS:
+            words = _read_pinned_spv_sha256(troot, rel, sha)
+            lines.append(f"static const uint32_t {label}_SPV[] = {{{','.join(words)}}};\n")
+        return "", (("shader_words.h", "".join(lines)),)
+
+    raise ValueError(f"unknown external_builder: {kind!r}")
+
+
+def _vk_shader_words_header(
+    comp_words: list[str], frag_words: list[str], extra: str = ""
+) -> str:
+    return (
+        f"static const uint32_t COMPUTE_SPV[] = {{{','.join(comp_words)}}};\n"
+        f"static const uint32_t FRAG_SPV[] = {{{','.join(frag_words)}}};\n"
+        f"{extra}"
+    )
+
+
+def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
+    """Discover GPU E2E Win64 guest-PE fixtures from `crates/port-loader/tests/`.
+
+    Covers all 40 guest-PE tests across the 43 Rust `#[test]` functions in
+    `d3d12_e2e`, `d3d12_advanced_e2e`, `d3d11_e2e` (incl. `input.rs`, `sdl.rs`),
+    `d3d10_e2e`, `vulkan_e2e` (incl. `direct.rs`, `store.rs`, `timeline.rs`,
+    `timeline/package.rs`), `opengl_e2e`, `sm13_e2e`, and `sm13_precompiled`.
+
+    Omitted pure-Rust unit tests (never compile or execute a guest PE):
+      - `d3d11_e2e::sparse_translation_matches_the_runtime_root_and_access_plan`
+      - `vulkan_e2e::timeline::oracle::wraps_the_board_and_preserves_alpha_on_a_lower_counter`
+      - `vulkan_e2e::timeline::oracle::exact_reference_detects_a_single_component_and_short_reads`
+      - `shader_playback::dxbc::required_native_needs_all_installed_stages_and_rejects_mixed_or_stale_evidence`
+        (shared helper unit test included by both `d3d10_e2e` and `d3d11_e2e`)
+
+    Tests requiring external downloaded files/tools skip honestly with the
+    required environment variable rather than failing or faking success.
+    """
+    cases: list[TestCase] = []
+    d3d11_forbidden = (*_METAL_ERROR_MARKERS, "format conversion not implemented")
+    d3d10_forbidden = (*_METAL_ERROR_MARKERS, "panicked at", "FAIL line ")
+
+    # 1. `d3d12_e2e` (`d3d12/triangle_compute.c`) + `d3d12_advanced_e2e` (`d3d12/advanced.c`)
     d3d12_c = tests_dir / "d3d12/triangle_compute.c"
     if d3d12_c.is_file():
         markers: tuple[str, ...] = (
@@ -1170,9 +2013,52 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
             )
         )
 
-    # 2. `d3d11_e2e` standalone inline stress guest (other d3d11_e2e/*.c files
-    #    require Rust `dxil_metal::dxbc::build_container` or external SDL2).
+    adv_c = tests_dir / "d3d12/advanced.c"
+    crates_dir = repo_root / "crates"
+    if adv_c.is_file() and all(
+        (crates_dir / krate / "tests/fixtures" / f"{rel}.dxil").is_file()
+        for _, krate, rel in _D3D12_ADVANCED_DXIL
+    ):
+        adv_hdr = _d3d12_advanced_shaders_header(repo_root)
+        adv_common: dict[str, Any] = dict(
+            suite="gpu",
+            exe_stem="d3d12_advanced",
+            build_kind="zig_c",
+            src_path=adv_c.resolve(),
+            extra_headers=(("shaders.h", adv_hdr),),
+            libs=("d3d12", "kernel32", "ucrtbase"),
+            werror=True,
+            two_step_link=True,
+            extra_link_flags=("-nostdlib", "-Wl,-e,mainCRTStartup", "-Wl,--subsystem,console"),
+            markers=_D3D12_ADVANCED_MARKERS,
+            default_timeout=180.0,
+        )
+        # `advanced_guest_archive` exercises `MTL_SHADER_VALIDATION=0` build,
+        # `--prewarm-shaders`, `--verify-pso-cache`, loose cache-only replay,
+        # and `--bad-sbt`. The Rust-only `Bundle::seal()` / `ray_dispatch_key()`
+        # signed-bundle phase remains in
+        # `cargo test -p port-loader --test d3d12_advanced_e2e -- --ignored`.
+        cases.append(
+            TestCase(
+                name="advanced_guest_execution",
+                full_name="d3d12_advanced_e2e::advanced_guest_execution",
+                extra_kind="d3d12_advanced_exec",
+                **adv_common,
+            )
+        )
+        cases.append(
+            TestCase(
+                name="advanced_guest_archive",
+                full_name="d3d12_advanced_e2e::advanced_guest_archive",
+                extra_kind="d3d12_advanced_archive",
+                **adv_common,
+            )
+        )
+
+    # 2. `d3d11_e2e` (existing `stress_4096` + 8 remaining guest-PE tests;
+    #    `sparse_translation_matches_the_runtime_root_and_access_plan` is pure Rust).
     d3d11_rs = tests_dir / "d3d11_e2e.rs"
+    d3d11_dir = tests_dir / "d3d11_e2e"
     if d3d11_rs.is_file():
         d3d11_consts = _parse_str_consts(d3d11_rs.read_text(encoding="utf-8"))
         stress_src = d3d11_consts.get("STRESS_GUEST_C_SOURCE")
@@ -1185,7 +2071,7 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                     exe_stem="d3d11_stress_4096",
                     build_kind="zig_c",
                     src_inline=stress_src,
-                    libs=("d3d11", "dxgi", "user32", "kernel32", "uuid"),
+                    libs=_D3D11_LIBS,
                     markers=(
                         "D3D11_STRESS: center=(0,255,255,255)",
                         "D3D11_STRESS: PASS",
@@ -1195,10 +2081,261 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                 )
             )
 
-    # 3. `vulkan_e2e` headless guest (synthesizes `shader_words.h` from plain
-    #    u32 SPIR-V fixture arrays + `vulkan/compute.h` + `vulkan-1.def`).
+        scale_vs = _d3d11_scale_vertex_dxbc()
+        sparse_cs2 = _d3d11_sparse_compute_dxbc(2)
+
+        sparse_c = d3d11_dir / "sparse.c"
+        if sparse_c.is_file():
+            bad_body = _dxbc_build_container([
+                (b"SHEX", _u32_le((0x50050, 8, 0x0400009B, 4, 1, 1, 0x010007FF, 0x0100003E)))
+            ])
+            sparse_prefix = (
+                _c_u8_array("kBadBody", bad_body)
+                + _c_u8_array("kOutsideRoot", _d3d11_sparse_compute_dxbc(14))
+                + "#define REQUIRE_NATIVE\n"
+                + _c_u8_array("kShader", sparse_cs2)
+            )
+            sparse_case: TestCase | None = TestCase(
+                suite="gpu",
+                name="d3d11_e2e_sparse_compute",
+                full_name="d3d11_e2e::d3d11_e2e_sparse_compute",
+                exe_stem="d3d11_sparse",
+                build_kind="zig_c",
+                src_path=sparse_c.resolve(),
+                src_prefix=sparse_prefix,
+                libs=_D3D11_LIBS,
+                markers=(
+                    "D3D11_SPARSE: rejected b14 and invalid body during validation and creation",
+                    "D3D11_SPARSE: rejected structured t3 at submit, no stale readback or query",
+                    "D3D11_SPARSE: b2 t3 u1, two dispatches, 64 results and 16 guards verified",
+                ),
+                default_timeout=120.0,
+                extra_kind="d3d11_e2e",
+                forbidden_markers=d3d11_forbidden,
+                gpu_meta=(("min_stages", 1), ("min_archives", 1), ("check_control", False)),
+            )
+            cases.append(sparse_case)
+        else:
+            sparse_case = None
+
+        guest_src = d3d11_consts.get("GUEST_C_SOURCE")
+        if guest_src:
+            vs_prefix = _c_u8_array("kVsScale", scale_vs)
+            headless_case: TestCase | None = TestCase(
+                suite="gpu",
+                name="d3d11_e2e_headless_offscreen",
+                full_name="d3d11_e2e::d3d11_e2e_headless_offscreen",
+                exe_stem="d3d11_e2e_guest",
+                build_kind="zig_c",
+                src_inline=guest_src,
+                src_prefix=vs_prefix,
+                libs=_D3D11_LIBS,
+                markers=_D3D11_E2E_MARKERS,
+                default_timeout=120.0,
+                extra_kind="d3d11_e2e",
+                forbidden_markers=d3d11_forbidden,
+                gpu_meta=(("min_stages", 4), ("min_archives", 3), ("check_control", True)),
+            )
+            cases.append(headless_case)
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name="d3d11_e2e_windowed_nswindow_swapchain",
+                    full_name="d3d11_e2e::d3d11_e2e_windowed_nswindow_swapchain",
+                    exe_stem="d3d11_e2e_guest",
+                    build_kind="zig_c",
+                    src_inline=guest_src,
+                    src_prefix=vs_prefix,
+                    libs=_D3D11_LIBS,
+                    markers=_D3D11_E2E_MARKERS,
+                    default_timeout=120.0,
+                    extra_kind="d3d11_e2e",
+                    extra_env=(("AW2_NO_ACTIVATE", "1"),),
+                    forbidden_markers=(*d3d11_forbidden, "2 buffers, offscreen"),
+                    windowed=True,
+                    gpu_meta=(("min_stages", 4), ("min_archives", 3), ("check_control", True)),
+                )
+            )
+        else:
+            headless_case = None
+
+        mrt_c = d3d11_dir / "mrt.c"
+        if mrt_c.is_file():
+            mrt_prefix = (
+                _c_u8_array("kPs", _d3d11_mrt_pixel_dxbc())
+                + _c_u8_array("kVs", scale_vs)
+                + _c_u8_array("kCs", sparse_cs2)
+            )
+            mrt_case: TestCase | None = TestCase(
+                suite="gpu",
+                name="d3d11_e2e_compute_to_mrt",
+                full_name="d3d11_e2e::d3d11_e2e_compute_to_mrt",
+                exe_stem="d3d11_mrt",
+                build_kind="zig_c",
+                src_path=mrt_c.resolve(),
+                src_prefix=mrt_prefix,
+                libs=_D3D11_LIBS,
+                markers=(
+                    "D3D11_MRT: verified 11 stream words including guards",
+                    "D3D11_MRT: verified 24 buffer words and 2340 pixels across eight subresources",
+                ),
+                default_timeout=120.0,
+                extra_kind="d3d11_e2e",
+                forbidden_markers=d3d11_forbidden,
+                gpu_meta=(("min_stages", 3), ("min_archives", 2), ("check_control", False)),
+            )
+            cases.append(mrt_case)
+        else:
+            mrt_case = None
+
+        input_c = d3d11_dir / "input.c"
+        if input_c.is_file():
+            in_vs, in_ps = _d3d11_input_dxbc()
+            input_case: TestCase | None = TestCase(
+                suite="gpu",
+                name="d3d11_e2e_float2_input_defaults",
+                full_name="d3d11_e2e::d3d11_e2e_float2_input_defaults",
+                exe_stem="d3d11_inputs",
+                build_kind="zig_c",
+                src_path=input_c.resolve(),
+                src_prefix=_c_u8_array("ps", in_ps) + _c_u8_array("vs", in_vs),
+                libs=_D3D11_LIBS,
+                markers=("D3D11_INPUT: 32 exact float4 pixels (0,-4,0,1)",),
+                default_timeout=120.0,
+                extra_kind="d3d11_e2e",
+                forbidden_markers=d3d11_forbidden,
+                gpu_meta=(("min_stages", 2), ("min_archives", 1), ("check_control", False)),
+            )
+            cases.append(input_case)
+        else:
+            input_case = None
+
+        if mrt_case and input_case and headless_case and sparse_case:
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name="d3d11_prepared_playback",
+                    full_name="d3d11_e2e::d3d11_prepared_playback",
+                    exe_stem="d3d11_prepared_playback",
+                    build_kind="zig_c",
+                    src_inline="",
+                    default_timeout=180.0,
+                    extra_kind="d3d11_prepared_playback",
+                    sub_cases=(mrt_case, input_case, headless_case, sparse_case),
+                )
+            )
+
+        sdl_c = d3d11_dir / "sdl.c"
+        if sdl_c.is_file():
+            sdl_skip = (
+                None
+                if _env_file("PORT_D3D11_SDL_SOURCE") is not None
+                else "requires PORT_D3D11_SDL_SOURCE (SDL 2.32.10 SDL_shaders_d3d11.c)"
+            )
+            for tname, prepared in (
+                ("external_sdl2_readback", False),
+                ("external_sdl2_prepared_playback", True),
+            ):
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name=tname,
+                        full_name=f"d3d11_e2e::{tname}",
+                        exe_stem="d3d11_sdl",
+                        build_kind="zig_c",
+                        src_path=sdl_c.resolve(),
+                        libs=_D3D11_LIBS,
+                        markers=(
+                            "D3D11_SDL: verified 1408 exact pixels for 22 original FXC pairs",
+                        ),
+                        default_timeout=180.0,
+                        extra_kind="d3d11_e2e",
+                        forbidden_markers=d3d11_forbidden,
+                        compile_skip_reason=sdl_skip,
+                        external_builder="d3d11_sdl",
+                        gpu_meta=(
+                            ("min_stages", 24),
+                            ("min_archives", 22),
+                            ("check_control", False),
+                            ("prepared", prepared),
+                        ),
+                    )
+                )
+
+    # 3. `d3d10_e2e` (all 7 guest-PE tests using `d3d10/draw.c`)
+    d3d10_c = tests_dir / "d3d10/draw.c"
+    if d3d10_c.is_file():
+        sm4_subs: list[TestCase] = []
+        for tname, ckind, min_stages in (
+            ("sm4_draw_readback", "color", 4),
+            ("sm4_sample_readback", "sample", 4),
+            ("sm4_geometry_readback", "geometry", 6),
+            ("sm4_stream_output_readback", "stream", 4),
+            ("sm4_instanced_readback", "instanced", 4),
+        ):
+            sub = TestCase(
+                suite="gpu",
+                name=tname,
+                full_name=f"d3d10_e2e::{tname}",
+                exe_stem=f"d3d10_{ckind}",
+                build_kind="zig_c",
+                src_path=d3d10_c.resolve(),
+                extra_headers=(("shaders.h", _d3d10_shaders_header(ckind)),),
+                libs=("d3d10", "kernel32"),
+                markers=("D3D10 PASS sm4.0", "D3D10 PASS sm4.1"),
+                default_timeout=90.0,
+                extra_kind="d3d10_sm4",
+                forbidden_markers=d3d10_forbidden,
+                gpu_meta=(
+                    ("case_kind", ckind),
+                    ("min_stages", min_stages),
+                    ("stream_out", ckind == "stream"),
+                ),
+            )
+            cases.append(sub)
+            sm4_subs.append(sub)
+        cases.append(
+            TestCase(
+                suite="gpu",
+                name="sm4_prepared_playback",
+                full_name="d3d10_e2e::sm4_prepared_playback",
+                exe_stem="d3d10_prepared_playback",
+                build_kind="zig_c",
+                src_inline="",
+                default_timeout=180.0,
+                extra_kind="d3d10_prepared_playback",
+                sub_cases=tuple(sm4_subs),
+            )
+        )
+        cases.append(
+            TestCase(
+                suite="gpu",
+                name="d3d10_compile_shader_readback",
+                full_name="d3d10_e2e::d3d10_compile_shader_readback",
+                exe_stem="d3d10_hlsl",
+                build_kind="zig_c",
+                src_path=d3d10_c.resolve(),
+                extra_headers=((
+                    "shaders.h",
+                    "#define HLSL 1\n#define SAMPLE 0\n#define GEOMETRY 0\n"
+                    "#define STREAM_OUT 0\n#define INSTANCED 0\n",
+                ),),
+                libs=("d3d10", "kernel32"),
+                markers=("D3D10 PASS HLSL",),
+                default_timeout=90.0,
+                extra_kind="d3d10_hlsl",
+                forbidden_markers=(*d3d10_forbidden, "D3D10 draw failed"),
+            )
+        )
+
+    # 4. `vulkan_e2e` (existing native headless + 12 remaining guest-PE tests;
+    #    2 pure-Rust tests in `vulkan/timeline/oracle.rs` are omitted).
+    #    Offline `vulkan_store::rebuild()` replay, `optimize_spirv()` byte
+    #    checks, and the Rust CPU Game-of-Life oracle remain in
+    #    `cargo test -p port-loader --test vulkan_e2e`.
     vk_rs = tests_dir / "vulkan_e2e.rs"
-    vk_compute_h = tests_dir / "vulkan/compute.h"
+    vk_dir = tests_dir / "vulkan"
+    vk_compute_h = vk_dir / "compute.h"
     vk_comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
     vk_frag_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_fragment.rs"
     if vk_rs.is_file() and vk_compute_h.is_file() and vk_comp_rs.is_file() and vk_frag_rs.is_file():
@@ -1208,32 +2345,295 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
         comp_words = _parse_u32_slice_const(vk_comp_rs.read_text(encoding="utf-8"), "COMPUTE")
         frag_words = _parse_u32_slice_const(vk_frag_rs.read_text(encoding="utf-8"), "FRAGMENT")
         if vk_c and vk_def and comp_words and frag_words:
-            shader_words_h = (
-                f"static const uint32_t COMPUTE_SPV[] = {{{','.join(comp_words)}}};\n"
-                f"static const uint32_t FRAG_SPV[] = {{{','.join(frag_words)}}};\n"
+            compute_h_txt = vk_compute_h.read_text(encoding="utf-8")
+            shader_words_h = _vk_shader_words_header(comp_words, frag_words)
+            vk_std_headers = (
+                ("shader_words.h", shader_words_h),
+                ("compute.h", compute_h_txt),
+            )
+            vk_std_common: dict[str, Any] = dict(
+                suite="gpu",
+                exe_stem="vulkan_e2e",
+                build_kind="zig_c",
+                src_inline=vk_c,
+                extra_headers=vk_std_headers,
+                libs=("user32", "kernel32"),
+                default_timeout=90.0,
+                no_default_warnings=True,
+                def_lib=("vulkan-1.def", vk_def),
+            )
+            # Existing native headless guest (maps to
+            # `windows_x86_64_vulkan_native_headless_present_resize_and_readback`).
+            cases.append(
+                TestCase(
+                    name="vulkan_e2e_headless",
+                    full_name="vulkan_e2e::vulkan_e2e_headless",
+                    markers=("VK_E2E_START", "VK_E2E_PASS"),
+                    extra_env=(("AW2_NO_ACTIVATE", "1"),),
+                    **vk_std_common,
+                )
+            )
+            cases.append(
+                TestCase(
+                    name="windows_x86_64_vulkan_windowed_present_resize_and_readback",
+                    full_name="vulkan_e2e::windows_x86_64_vulkan_windowed_present_resize_and_readback",
+                    markers=(*_VULKAN_E2E_MARKERS, *_VULKAN_COMPUTE_MARKERS),
+                    extra_kind="vulkan_moltenvk_basic",
+                    windowed=True,
+                    **vk_std_common,
+                )
+            )
+            cases.append(
+                TestCase(
+                    name="windows_x86_64_vulkan_headless_present_resize_and_readback",
+                    full_name="vulkan_e2e::windows_x86_64_vulkan_headless_present_resize_and_readback",
+                    markers=(*_VULKAN_E2E_MARKERS, *_VULKAN_COMPUTE_MARKERS),
+                    extra_kind="vulkan_moltenvk_basic",
+                    **vk_std_common,
+                )
+            )
+            vk_std_case = TestCase(
+                name="_vk_std",
+                full_name="vulkan_e2e::_vk_std",
+                **vk_std_common,
+            )
+            vk_probe_case = TestCase(
+                name="_vk_direct_vertex",
+                full_name="vulkan_e2e::_vk_direct_vertex",
+                extra_c_flags=("-DVERIFY_MOLTENVK_VERTEX",),
+                **{**vk_std_common, "exe_stem": "vulkan_e2e_direct_vertex"},
             )
             cases.append(
                 TestCase(
                     suite="gpu",
-                    name="vulkan_e2e_headless",
-                    full_name="vulkan_e2e::vulkan_e2e_headless",
-                    exe_stem="vulkan_e2e",
+                    name="windows_x86_64_vulkan_shader_processing",
+                    full_name="vulkan_e2e::windows_x86_64_vulkan_shader_processing",
+                    exe_stem="vulkan_e2e_shader_processing",
                     build_kind="zig_c",
-                    src_inline=vk_c,
-                    extra_headers=(
-                        ("shader_words.h", shader_words_h),
-                        ("compute.h", vk_compute_h.read_text(encoding="utf-8")),
-                    ),
-                    libs=("user32", "kernel32"),
-                    markers=("VK_E2E_START", "VK_E2E_PASS"),
-                    default_timeout=90.0,
-                    no_default_warnings=True,
-                    def_lib=("vulkan-1.def", vk_def),
-                    extra_env=(("AW2_NO_ACTIVATE", "1"),),
+                    src_inline="",
+                    default_timeout=120.0,
+                    extra_kind="vulkan_shader_processing",
+                    sub_cases=(vk_std_case, vk_probe_case),
                 )
             )
 
-    # 4. `opengl_e2e` (`opengl/guest.c`, freestanding Win64 C11)
+            samples_skip = (
+                None
+                if _env_dir("PORT_TEST_VULKAN_SAMPLES") is not None
+                else "requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)"
+            )
+            cases.append(
+                TestCase(
+                    suite="gpu",
+                    name="windows_x86_64_vulkan_external_samples",
+                    full_name="vulkan_e2e::windows_x86_64_vulkan_external_samples",
+                    exe_stem="vulkan_e2e_external",
+                    build_kind="zig_c",
+                    src_inline=vk_c,
+                    extra_headers=(("compute.h", compute_h_txt),),
+                    libs=("user32", "kernel32"),
+                    default_timeout=120.0,
+                    no_default_warnings=True,
+                    def_lib=("vulkan-1.def", vk_def),
+                    extra_kind="vulkan_external_samples",
+                    compile_skip_reason=samples_skip,
+                    external_builder="vulkan_external_samples",
+                )
+            )
+
+            vk_direct_h = vk_dir / "direct.h"
+            vk_resources_h = vk_dir / "resources.h"
+            if vk_direct_h.is_file() and vk_resources_h.is_file():
+                direct_skip = samples_skip
+                if direct_skip is None and _find_naga_cli() is None:
+                    direct_skip = (
+                        "requires naga CLI (on PATH or NAGA) to compile WGSL fixtures to SPIR-V "
+                        "(or run cargo test -p port-loader --test vulkan_e2e direct::external_whole_programs)"
+                    )
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="external_whole_programs",
+                        full_name="vulkan_e2e::direct::external_whole_programs",
+                        exe_stem="vulkan_e2e_direct",
+                        build_kind="zig_c",
+                        src_inline=vk_c,
+                        extra_headers=(
+                            ("compute.h", compute_h_txt),
+                            ("direct.h", vk_direct_h.read_text(encoding="utf-8")),
+                            ("resources.h", vk_resources_h.read_text(encoding="utf-8")),
+                        ),
+                        libs=("user32", "kernel32"),
+                        default_timeout=180.0,
+                        no_default_warnings=True,
+                        def_lib=("vulkan-1.def", vk_def),
+                        extra_kind="vulkan_direct_programs",
+                        compile_skip_reason=direct_skip,
+                        external_builder="vulkan_direct_programs",
+                    )
+                )
+
+            vk_store_compute_h = vk_dir / "store_compute.h"
+            vk_store_probe_h = vk_dir / "store_probe.h"
+            vk_volume_rs = vk_dir / "volume.rs"
+            if vk_store_compute_h.is_file() and vk_store_probe_h.is_file():
+                store_hdrs = (
+                    ("compute.h", compute_h_txt),
+                    ("store_compute.h", vk_store_compute_h.read_text(encoding="utf-8")),
+                    ("store_probe.h", vk_store_probe_h.read_text(encoding="utf-8")),
+                )
+
+                def _vk_store_sub(stem: str, cwords: list[str], extra_def: str) -> TestCase:
+                    hdr = _vk_shader_words_header(cwords, frag_words, f"#define STORE_TRACE\n{extra_def}")
+                    return TestCase(
+                        suite="gpu",
+                        name=f"_{stem}",
+                        full_name=f"vulkan_e2e::store::_{stem}",
+                        exe_stem=stem,
+                        build_kind="zig_c",
+                        src_inline=vk_c,
+                        extra_headers=(("shader_words.h", hdr), *store_hdrs),
+                        libs=("user32", "kernel32"),
+                        default_timeout=120.0,
+                        no_default_warnings=True,
+                        def_lib=("vulkan-1.def", vk_def),
+                    )
+
+                if vk_volume_rs.is_file():
+                    vol_words = _parse_u32_slice_const(vk_volume_rs.read_text(encoding="utf-8"), "VOLUME")
+                    if vol_words:
+                        vol_sub = _vk_store_sub(
+                            "vk_store_volume",
+                            vol_words,
+                            "#define STORE_COMPUTE_ONLY\n#define STORE_VOLUME\n",
+                        )
+                        cases.append(
+                            TestCase(
+                                suite="gpu",
+                                name="metadata_volume",
+                                full_name="vulkan_e2e::store::metadata_volume",
+                                exe_stem="vk_store_volume",
+                                build_kind="zig_c",
+                                src_inline="",
+                                default_timeout=120.0,
+                                extra_kind="vulkan_store_volume",
+                                sub_cases=(vol_sub,),
+                            )
+                        )
+
+                stock_main = _vk_store_sub("vk_store_stock", comp_words, "#define STORE_COMPUTE_ONLY\n")
+                stock_startup = _vk_store_sub(
+                    "vk_store_startup", comp_words, "#define STORE_COMPUTE_ONLY\n#define STORE_DEVICE_ONLY\n"
+                )
+                stock_export = _vk_store_sub(
+                    "vk_store_export", comp_words, "#define STORE_COMPUTE_ONLY\n#define STORE_EXPORT_CACHE\n"
+                )
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="stock_compute",
+                        full_name="vulkan_e2e::store::stock_compute",
+                        exe_stem="vk_store_stock",
+                        build_kind="zig_c",
+                        src_inline="",
+                        default_timeout=120.0,
+                        extra_kind="vulkan_store_compute",
+                        sub_cases=(stock_main, stock_startup, stock_export),
+                    )
+                )
+
+                gfx_sub = _vk_store_sub("vk_store_graphics", comp_words, "")
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="metadata_graphics",
+                        full_name="vulkan_e2e::store::metadata_graphics",
+                        exe_stem="vk_store_graphics",
+                        build_kind="zig_c",
+                        src_inline="",
+                        default_timeout=120.0,
+                        extra_kind="vulkan_store_graphics",
+                        sub_cases=(gfx_sub,),
+                        gpu_meta=(("external", False),),
+                    )
+                )
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="metadata_external",
+                        full_name="vulkan_e2e::store::metadata_external",
+                        exe_stem="vk_store_external",
+                        build_kind="zig_c",
+                        src_inline=vk_c,
+                        extra_headers=store_hdrs,
+                        libs=("user32", "kernel32"),
+                        default_timeout=120.0,
+                        no_default_warnings=True,
+                        def_lib=("vulkan-1.def", vk_def),
+                        extra_kind="vulkan_store_graphics",
+                        compile_skip_reason=samples_skip,
+                        external_builder="vulkan_store_external",
+                        gpu_meta=(("external", True),),
+                    )
+                )
+
+            vk_timeline_h = vk_dir / "timeline.h"
+            if vk_timeline_h.is_file() and vk_resources_h.is_file():
+                tl_hdrs = (
+                    ("compute.h", compute_h_txt),
+                    ("timeline.h", vk_timeline_h.read_text(encoding="utf-8")),
+                    ("resources.h", vk_resources_h.read_text(encoding="utf-8")),
+                )
+                for tname, argbuf in (
+                    ("compute_to_present_discrete", False),
+                    ("compute_to_present_arguments", True),
+                ):
+                    cases.append(
+                        TestCase(
+                            suite="gpu",
+                            name=tname,
+                            full_name=f"vulkan_e2e::timeline::{tname}",
+                            exe_stem="vulkan_e2e_timeline",
+                            build_kind="zig_c",
+                            src_inline=vk_c,
+                            extra_headers=tl_hdrs,
+                            libs=("user32", "kernel32"),
+                            default_timeout=180.0,
+                            no_default_warnings=True,
+                            def_lib=("vulkan-1.def", vk_def),
+                            extra_kind="vulkan_timeline",
+                            compile_skip_reason=samples_skip,
+                            external_builder="vulkan_timeline_programs",
+                            gpu_meta=(("argument_buffers", argbuf),),
+                        )
+                    )
+                # `signed_playback` repackages retained `vk-timeline-*` output via
+                # `PORT_TEST_VULKAN_KIT/port-factory steam-convert` and executes the
+                # kit's signed `Timeline.app` rather than `--runner`, so skip honestly.
+                if _env_dir("PORT_TEST_VULKAN_STORE_OUT") is None or _env_dir("PORT_TEST_VULKAN_KIT") is None:
+                    pkg_skip = (
+                        "requires PORT_TEST_VULKAN_STORE_OUT (retained compute_to_present outputs) "
+                        "and PORT_TEST_VULKAN_KIT (matching paired shader kit)"
+                    )
+                else:
+                    pkg_skip = (
+                        "run via cargo test -p port-loader --test vulkan_e2e "
+                        "timeline::package::signed_playback -- --ignored "
+                        "(tests signed Timeline.app built by PORT_TEST_VULKAN_KIT/port-factory, not --runner)"
+                    )
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="signed_playback",
+                        full_name="vulkan_e2e::timeline::package::signed_playback",
+                        exe_stem="vulkan_e2e_signed_playback",
+                        build_kind="zig_c",
+                        src_inline="",
+                        compile_skip_reason=pkg_skip,
+                    )
+                )
+
+    # 5. `opengl_e2e` (`opengl/guest.c`, freestanding Win64 C11)
     gl_c = tests_dir / "opengl/guest.c"
     if gl_c.is_file():
         gl_base_flags = (
@@ -1285,8 +2685,7 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
             )
         )
 
-    # 5. `sm13_e2e` standalone guests (`policy.c`, `d3d8.c`, `d3d9.c`; `yuv.c`
-    #    and `blit.c` require external SDL2/ANGLE sources).
+    # 6. `sm13_e2e` (3 standalone + 2 externally gated) + `sm13_precompiled`
     sm13_dir = tests_dir / "sm13_guests"
     sm13_check = sm13_dir / "check.h"
     sm13_dev9 = sm13_dir / "device9.h"
@@ -1322,6 +2721,7 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                 ),
             ),
         )
+        sm13_by_name: dict[str, TestCase] = {}
         for name, rel_c, needs_d3d9, prefix, mk in sm13_specs:
             c_path = sm13_dir / rel_c
             if not c_path.is_file() or (needs_d3d9 and dev9_txt is None):
@@ -1331,25 +2731,103 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                 if needs_d3d9 and dev9_txt is not None
                 else (("check.h", check_txt),)
             )
-            cases.append(
-                TestCase(
+            tc = TestCase(
+                suite="gpu",
+                name=name,
+                full_name=f"sm13_e2e::{name}",
+                exe_stem=name,
+                build_kind="zig_c",
+                src_path=c_path.resolve(),
+                src_prefix=prefix,
+                extra_headers=hdrs,
+                libs=("d3d9", "kernel32") if needs_d3d9 else ("kernel32",),
+                markers=mk,
+                default_timeout=90.0,
+                extra_env=(("PORT_SHADER_COMPILER", "native"),),
+            )
+            cases.append(tc)
+            sm13_by_name[name] = tc
+
+        if dev9_txt is not None:
+            d3d9_hdrs = (("check.h", check_txt), ("device9.h", dev9_txt))
+            yuv_c = sm13_dir / "yuv.c"
+            if yuv_c.is_file():
+                yuv_skip = (
+                    None
+                    if _env_file("PORT_SM13_SDL_SOURCE") is not None
+                    else "requires PORT_SM13_SDL_SOURCE (SDL2 SDL_shaders_d3d.c)"
+                )
+                yuv_tc = TestCase(
                     suite="gpu",
-                    name=name,
-                    full_name=f"sm13_e2e::{name}",
-                    exe_stem=name,
+                    name="external_sdl2_yuv",
+                    full_name="sm13_e2e::external_sdl2_yuv",
+                    exe_stem="sm13_yuv",
                     build_kind="zig_c",
-                    src_path=c_path.resolve(),
-                    src_prefix=prefix,
-                    extra_headers=hdrs,
-                    libs=("d3d9", "kernel32") if needs_d3d9 else ("kernel32",),
-                    markers=mk,
+                    src_path=yuv_c.resolve(),
+                    extra_headers=d3d9_hdrs,
+                    libs=("d3d9", "kernel32"),
+                    markers=("SM13 YUV PASS",),
                     default_timeout=90.0,
                     extra_env=(("PORT_SHADER_COMPILER", "native"),),
+                    compile_skip_reason=yuv_skip,
+                    external_builder="sm13_sdl",
                 )
-            )
+                cases.append(yuv_tc)
+                if yuv_skip is None:
+                    sm13_by_name["yuv"] = yuv_tc
 
-    # 6. Optional standalone `.c` overrides placed directly under `os_guests/`.
-    for stem in ("d3d12_e2e", "d3d11_e2e", "vulkan_e2e", "opengl_e2e", "sm13_e2e"):
+            blit_c = sm13_dir / "blit.c"
+            if blit_c.is_file():
+                blit_skip = (
+                    None
+                    if _env_dir("PORT_SM13_ANGLE_DIR") is not None
+                    else "requires PORT_SM13_ANGLE_DIR (ANGLE compiled blit headers)"
+                )
+                blit_tc = TestCase(
+                    suite="gpu",
+                    name="external_angle_blits",
+                    full_name="sm13_e2e::external_angle_blits",
+                    exe_stem="sm13_blit",
+                    build_kind="zig_c",
+                    src_path=blit_c.resolve(),
+                    extra_headers=d3d9_hdrs,
+                    libs=("d3d9", "kernel32"),
+                    markers=("SM13 BLIT PASS",),
+                    default_timeout=90.0,
+                    extra_env=(("PORT_SHADER_COMPILER", "native"),),
+                    compile_skip_reason=blit_skip,
+                    external_builder="sm13_angle",
+                )
+                cases.append(blit_tc)
+                if blit_skip is None:
+                    sm13_by_name["blit"] = blit_tc
+
+            if "sm13_d3d8" in sm13_by_name and "sm13_d3d9" in sm13_by_name:
+                pre_subs = [sm13_by_name["sm13_d3d8"], sm13_by_name["sm13_d3d9"]]
+                if "yuv" in sm13_by_name:
+                    pre_subs.append(sm13_by_name["yuv"])
+                if "blit" in sm13_by_name:
+                    pre_subs.append(sm13_by_name["blit"])
+                # Exercises live capture and exit-flushed live-archive replay over
+                # `draw8`/`draw9` (plus optional `yuv`/`blit`). The Rust-only
+                # `sm13::export()` + `package::sign()` + tampered-bundle checks
+                # remain in `cargo test -p port-loader --test sm13_precompiled -- --ignored`.
+                cases.append(
+                    TestCase(
+                        suite="gpu",
+                        name="signed_pairs_only_guests",
+                        full_name="sm13_precompiled::signed_pairs_only_guests",
+                        exe_stem="sm13_precompiled",
+                        build_kind="zig_c",
+                        src_inline="",
+                        default_timeout=180.0,
+                        extra_kind="sm13_precompiled",
+                        sub_cases=tuple(pre_subs),
+                    )
+                )
+
+    # 7. Optional standalone `.c` overrides placed directly under `os_guests/`.
+    for stem in ("d3d12_e2e", "d3d11_e2e", "d3d10_e2e", "vulkan_e2e", "opengl_e2e", "sm13_e2e"):
         cand = tests_dir / "os_guests" / f"{stem}.c"
         if cand.is_file():
             cases.append(
@@ -1664,6 +3142,9 @@ def probe_runner(runner_path: Path) -> RunnerCaps:
         has_aot_dir="--aot-dir" in tokens,
         has_headless="--headless" in tokens,
         has_removable_mount=has_removable,
+        has_prewarm_shaders="--prewarm-shaders" in tokens,
+        has_verify_pso_cache="--verify-pso-cache" in tokens,
+        has_report_json="--report-json" in tokens,
     )
 
 
@@ -1778,6 +3259,7 @@ def _compute_cache_key(
     tools: Toolchain,
     headers: dict[str, bytes],
     src_bytes: bytes,
+    dynamic_headers: tuple[tuple[str, str], ...] = (),
 ) -> str:
     h = hashlib.sha256()
 
@@ -1835,6 +3317,12 @@ def _compute_cache_key(
     if case.def_lib is not None:
         feed("def_lib_name", case.def_lib[0].encode("utf-8"))
         feed("def_lib_body", case.def_lib[1].encode("utf-8"))
+    if case.two_step_link:
+        feed("two_step_link", b"1")
+    for fl in case.extra_link_flags:
+        feed("extra_link_flag", fl.encode("utf-8"))
+    for hname, htext in dynamic_headers:
+        feed(f"dyn_hdr:{hname}", htext.encode("utf-8"))
     return h.hexdigest()
 
 
@@ -1871,10 +3359,11 @@ def _build_into_dir(
     headers: dict[str, bytes],
     src_bytes: bytes,
     build_dir: Path,
+    dynamic_headers: tuple[tuple[str, str], ...] = (),
 ) -> None:
     if case.header_kind != "none":
         (build_dir / "check.h").write_bytes(headers[case.header_kind])
-    for hname, htext in case.extra_headers:
+    for hname, htext in (*case.extra_headers, *dynamic_headers):
         (build_dir / hname).write_text(htext, encoding="utf-8")
 
     if case.build_kind in ("zig_c", "zig_cpp"):
@@ -1914,6 +3403,22 @@ def _build_into_dir(
             cmd.append("-DPORT_TEST_WINE_EXTENSIONS=1")
         if case.extra_c_flags:
             cmd.extend(case.extra_c_flags)
+        if case.two_step_link:
+            obj_name = f"{case.exe_stem}.o"
+            _compile_checked(
+                [*cmd, "-c", src_file.name, "-o", obj_name],
+                build_dir,
+                env,
+                f"zig {'c++' if is_cpp else 'cc'} -c {case.exe_stem}",
+            )
+            link_cmd = [zig, "c++" if is_cpp else "cc", "-target", "x86_64-windows-gnu"]
+            link_cmd.extend(case.extra_link_flags)
+            link_cmd.append(obj_name)
+            for lib in case.libs:
+                link_cmd.append(f"-l{lib}")
+            link_cmd.extend(["-o", f"{case.exe_stem}.exe"])
+            _compile_checked(link_cmd, build_dir, env, f"zig link {case.exe_stem}")
+            return
         cmd.append(src_file.name)
         if case.def_lib is not None:
             def_name, def_body = case.def_lib
@@ -2092,7 +3597,10 @@ def ensure_compiled(
     tools: Toolchain,
     headers: dict[str, bytes],
     cache_dir: Path,
+    repo_root: Path | None = None,
 ) -> CompiledArtifacts:
+    if case.compile_skip_reason is not None:
+        raise SkipTest(case.compile_skip_reason)
     if case.build_kind == "msvc_abi":
         if (tools.clangxx if case.msvc_ext == ".cpp" else tools.clang) is None:
             raise SkipTest(f"missing {'clang++' if case.msvc_ext == '.cpp' else 'clang'}")
@@ -2101,13 +3609,19 @@ def ensure_compiled(
     elif tools.zig is None:
         raise SkipTest("missing zig compiler")
 
+    dyn_prefix = ""
+    dyn_headers: tuple[tuple[str, str], ...] = ()
+    if case.external_builder:
+        assert repo_root is not None
+        dyn_prefix, dyn_headers = _build_external_gpu_sources(case, repo_root)
+
     if case.src_inline is not None:
         raw_src = case.src_inline
     else:
         assert case.src_path is not None
         raw_src = case.src_path.read_text(encoding="utf-8")
-    src_bytes = (case.src_prefix + raw_src).encode("utf-8")
-    digest = _compute_cache_key(case, tools, headers, src_bytes)
+    src_bytes = (dyn_prefix + case.src_prefix + raw_src).encode("utf-8")
+    digest = _compute_cache_key(case, tools, headers, src_bytes, dyn_headers)
     expected = _expected_outputs(case)
     slot_dir = cache_dir / case.suite / digest[:2] / digest
     ready_file = slot_dir / "ready.ok"
@@ -2127,7 +3641,7 @@ def ensure_compiled(
         tempfile.mkdtemp(prefix=f".stage-{digest[:12]}-", dir=str(slot_dir.parent))
     )
     try:
-        _build_into_dir(case, tools, headers, src_bytes, tmp_build)
+        _build_into_dir(case, tools, headers, src_bytes, tmp_build, dyn_headers)
         for fname in expected:
             built = tmp_build / fname
             if not built.is_file():
@@ -2183,7 +3697,7 @@ def _clean_runner_env(
     aot_dir: Path,
     log_dir: Path,
     pso_dir: Path,
-    extra: dict[str, str] | None = None,
+    extra: dict[str, str | None] | None = None,
 ) -> dict[str, str]:
     env: dict[str, str] = {}
     for key in PASSTHROUGH_ENV_KEYS:
@@ -2209,7 +3723,11 @@ def _clean_runner_env(
         }
     )
     if extra:
-        env.update(extra)
+        for key, val in extra.items():
+            if val is None:
+                env.pop(key, None)
+            else:
+                env[key] = val
     return env
 
 
@@ -2333,12 +3851,14 @@ def _invoke_once(
     *,
     needs_removable: bool = False,
     manifest_toml: str | None = None,
-    extra_env: dict[str, str] | None = None,
+    extra_env: dict[str, str | None] | None = None,
     extra_runner_args: tuple[str, ...] = (),
     expected_exit_code: int = 0,
     allow_forbidden: bool = False,
     forbidden_markers: tuple[str, ...] = (),
+    windowed: bool = False,
     tag: str | None = None,
+    out_log: list[str] | None = None,
 ) -> _ExecFailure | None:
     run_tag = tag or mode
     drive_c = work_dir / f"drive_c-{run_tag}"
@@ -2359,10 +3879,12 @@ def _invoke_once(
         mpath = work_dir / f"{run_tag}.toml"
         mpath.write_text(manifest_toml, encoding="utf-8")
         cmd.extend(["--manifest", str(mpath)])
-    if caps.has_headless:
+    if caps.has_headless and not windowed:
         cmd.append("--headless")
 
-    mode_env: dict[str, str] = {}
+    mode_env: dict[str, str | None] = {}
+    if windowed:
+        mode_env.update({"PORT_HEADLESS": "0", "AW2_HEADLESS": "0"})
     if mode == "interp":
         if caps.has_no_jit:
             cmd.append("--no-jit")
@@ -2396,6 +3918,8 @@ def _invoke_once(
     env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir, mode_env)
     rc, out, err, timed_out = _run_cmd(cmd, cwd=exe_path.parent, env=env, timeout=timeout)
     combined = _combine_output(log_dir, out, err)
+    if out_log is not None:
+        out_log.append(combined)
     if timed_out:
         return _ExecFailure("timeout", "timeout", None, f"timed out after {timeout:g}s", combined)
     if rc != expected_exit_code:
@@ -2422,24 +3946,1119 @@ def _invoke_once(
     return None
 
 
-def _run_case_mode(
+def _stage_artifact_exe(
+    artifacts: CompiledArtifacts, bin_dir: Path, is_ime: bool = False
+) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for fname, fpath in artifacts.files.items():
+        if is_ime and fname in ("imefixture.dll", "imeinstall.dll"):
+            continue
+        _link_or_copy(fpath, bin_dir / fname)
+    return bin_dir / artifacts.exe_name
+
+
+def _check_control_channel(
+    ctl_dir: Path, api: str, shot_name: str, expected_size: tuple[int, int] | None, log: str
+) -> _ExecFailure | None:
+    if (ctl_dir / "cmd.txt").exists():
+        return _ExecFailure("failed", "runtime_error", 0, f"PORT_CONTROL_DIR cmd.txt not consumed ({api})", log)
+    status_path = ctl_dir / "status.json"
+    if not status_path.is_file():
+        return _ExecFailure("failed", "missing_marker", 0, f"missing {status_path.name}", log)
+    try:
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return _ExecFailure("failed", "runtime_error", 0, f"invalid status.json: {exc}", log)
+    if status.get("api") != api:
+        return _ExecFailure("failed", "runtime_error", 0, f"status.json api={status.get('api')!r} (expected {api!r})", log)
+    if status.get("cmds") != 1:
+        return _ExecFailure("failed", "runtime_error", 0, f"status.json cmds={status.get('cmds')!r} (expected 1)", log)
+    shot = ctl_dir / shot_name
+    if not shot.is_file():
+        return _ExecFailure("failed", "missing_marker", 0, f"missing screenshot {shot_name}", log)
+    png = shot.read_bytes()
+    if len(png) <= 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+        return _ExecFailure("failed", "runtime_error", 0, f"invalid PNG header in {shot_name}", log)
+    w, h = struct.unpack_from(">II", png, 16)
+    if expected_size is not None and (w, h) != expected_size:
+        return _ExecFailure(
+            "failed", "runtime_error", 0, f"{shot_name} size {w}x{h} (expected {expected_size[0]}x{expected_size[1]})", log
+        )
+    if expected_size is None and (w == 0 or h == 0):
+        return _ExecFailure("failed", "runtime_error", 0, f"{shot_name} zero size {w}x{h}", log)
+    return None
+
+
+def _verify_shader_report(
+    report_path: Path, min_stages: int, min_archives: int | None, log: str
+) -> _ExecFailure | None:
+    if not report_path.is_file():
+        return _ExecFailure("failed", "missing_marker", 0, f"missing {report_path.name}", log)
+    try:
+        root = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return _ExecFailure("failed", "runtime_error", 0, f"invalid {report_path.name}: {exc}", log)
+    stats = root.get("shaders")
+    if not isinstance(stats, dict):
+        return _ExecFailure("failed", "runtime_error", 0, f"{report_path.name} missing 'shaders' object", log)
+    if stats.get("tier1_compiles") != 0:
+        return _ExecFailure("failed", "runtime_error", 0, f"tier1_compiles={stats.get('tier1_compiles')} (expected 0)", log)
+    disk_hits = stats.get("tier1_disk_hits", -1)
+    if not isinstance(disk_hits, int) or disk_hits < min_stages:
+        return _ExecFailure("failed", "runtime_error", 0, f"tier1_disk_hits={disk_hits} (expected >= {min_stages})", log)
+    if min_stages > 0 and stats.get("tier1_failures") != 0:
+        return _ExecFailure("failed", "runtime_error", 0, f"tier1_failures={stats.get('tier1_failures')}", log)
+    if min_archives is not None:
+        if stats.get("pso_compiles") != 0:
+            return _ExecFailure("failed", "runtime_error", 0, f"pso_compiles={stats.get('pso_compiles')} (expected 0)", log)
+        if stats.get("pso_failures") != 0:
+            return _ExecFailure("failed", "runtime_error", 0, f"pso_failures={stats.get('pso_failures')}", log)
+        arc_hits = stats.get("pso_archive_hits", -1)
+        if not isinstance(arc_hits, int) or arc_hits < min_archives:
+            return _ExecFailure(
+                "failed", "runtime_error", 0, f"pso_archive_hits={arc_hits} (expected >= {min_archives})", log
+            )
+    return None
+
+
+def _extract_shader_namespace(log: str, cache_dir: Path) -> str | None:
+    for line in log.splitlines():
+        if "D3D11_PSO " in line and "namespace=" in line:
+            for tok in line.split():
+                if tok.startswith("namespace="):
+                    ns = tok.removeprefix("namespace=")
+                    if ns and "/" not in ns:
+                        return ns
+    if cache_dir.is_dir():
+        dirs = [p.name for p in sorted(cache_dir.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+        if len(dirs) == 1:
+            return dirs[0]
+    return None
+
+
+def _unreviewed_moltenvk(log: str) -> str | None:
+    for line in log.splitlines():
+        if "unverified MoltenVK version" in line:
+            return line.strip()
+    return None
+
+
+def _frame_hashes(log: str) -> list[str]:
+    return [ln.strip() for ln in log.splitlines() if ln.strip().startswith("FRAME_HASH ")]
+
+
+def _invoke_runner_cli(
+    caps: RunnerCaps,
+    repo_root: Path,
+    work_dir: Path,
+    aot_dir: Path,
+    args: tuple[str, ...],
+    extra_env: dict[str, str | None],
+    timeout: float,
+    tag: str,
+) -> tuple[_ExecFailure | None, str]:
+    drive_c = work_dir / f"drive_c-{tag}"
+    log_dir = work_dir / f"logs-{tag}"
+    pso_dir = work_dir / f"pso-{tag}"
+    for d in (drive_c, log_dir, pso_dir, aot_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    env = _clean_runner_env(repo_root, drive_c, aot_dir, log_dir, pso_dir, extra_env)
+    rc, out, err, timed_out = _run_cmd([str(caps.path), *args], cwd=work_dir, env=env, timeout=timeout)
+    combined = _combine_output(log_dir, out, err)
+    if timed_out:
+        return _ExecFailure("timeout", "timeout", None, f"[{tag}] timed out after {timeout:g}s", combined), out
+    if rc != 0:
+        diag = _first_diagnostic_line(combined)
+        msg = f"[{tag}] exit {rc}" + (f": {diag}" if diag else "")
+        return _ExecFailure("failed", "runtime_error", rc, msg, combined), out
+    return None, out
+
+
+def _check_gpu_runtime_prereqs(case: TestCase) -> str | None:
+    kind = case.extra_kind
+    if kind in ("d3d12_advanced_exec", "d3d12_advanced_archive"):
+        if not _has_xcode_metal():
+            return "requires macOS with Xcode Metal tools (xcrun --find metal)"
+    elif kind == "sm13_precompiled":
+        if sys.platform != "darwin":
+            return "requires macOS Metal 4 device"
+    elif kind == "d3d10_hlsl":
+        dylib, cli = _find_dxc()
+        if dylib is None and cli is None:
+            return "requires DXC (libdxcompiler.dylib via DXC_DYLIB or dxc on PATH) for SM 6.0 D3D10CompileShader"
+    elif kind in (
+        "vulkan_moltenvk_basic",
+        "vulkan_shader_processing",
+        "vulkan_external_samples",
+        "vulkan_direct_programs",
+        "vulkan_store_compute",
+    ):
+        _, reason = _require_moltenvk(require_metadata=False)
+        return reason
+    elif kind in ("vulkan_store_volume", "vulkan_store_graphics", "vulkan_timeline"):
+        _, reason = _require_moltenvk(require_metadata=True)
+        return reason
+    return None
+
+
+def _run_d3d11_guest(
     case: TestCase,
     mode: str,
     artifacts: CompiledArtifacts,
     caps: RunnerCaps,
     repo_root: Path,
+    work_dir: Path,
+    timeout: float,
+    prepared: bool,
+) -> _ExecFailure | None:
+    meta = dict(case.gpu_meta)
+    min_stages = int(meta["min_stages"])
+    min_archives = int(meta["min_archives"]) if (prepared or meta.get("prepared")) else None
+    check_control = bool(meta.get("check_control"))
+    exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
+    aot_dir = work_dir / "aot"
+    if mode == "aot":
+        fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
+        if fail is not None:
+            return fail
+    shaders_dir = work_dir / "shaders"
+    pso_dir = work_dir / "pso"
+    shaders_dir.mkdir(parents=True, exist_ok=True)
+    pso_dir.mkdir(parents=True, exist_ok=True)
+    cold_ns: str | None = None
+    for replay in (False, True):
+        phase = "cache-only" if replay else "cold"
+        pdir = work_dir / phase
+        ctl_dir = pdir / "ctl"
+        ctl_dir.mkdir(parents=True, exist_ok=True)
+        (ctl_dir / "cmd.txt").write_text("shot d3d11_frame.png\n", encoding="utf-8")
+        report_path = pdir / "report.json"
+        env: dict[str, str | None] = {
+            **dict(case.extra_env),
+            "PORT_PREWARM_SHADERS": "off",
+            "PORT_PSO_HYDRATE": "0",
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_BACKEND": "inprocess",
+            "PORT_SHADER_CACHE": str(shaders_dir),
+            "PORT_PSO_CACHE": str(pso_dir),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "PORT_SHADER_MANIFEST": "off",
+            "PORT_PSO_MANIFEST": "off",
+            "PORT_CONTROL_DIR": str(ctl_dir),
+            "RUST_LOG": "info,d3d11_shader=debug",
+        }
+        if replay:
+            empty = pdir / "empty"
+            empty.mkdir(parents=True, exist_ok=True)
+            env["PORT_SHADER_BACKEND"] = "cache-only"
+            env["PATH"] = str(empty)
+            env["PORT_SHADERD"] = str(pdir / "absent-worker")
+            if cold_ns is not None:
+                env["PORT_SHADER_FINGERPRINT"] = cold_ns
+                env["PORT_SHADER_COMPILER"] = None
+        r_args = ("--report-json", str(report_path)) if caps.has_report_json else ()
+        markers = list(case.markers)
+        if not caps.is_blood:
+            if case.windowed:
+                markers.append("NSWindow for hwnd")
+            elif check_control:
+                markers.append("offscreen")
+        logs: list[str] = []
+        fail = _invoke_once(
+            caps,
+            repo_root,
+            exe_path,
+            pdir,
+            aot_dir,
+            mode,
+            tuple(markers),
+            artifacts,
+            False,
+            timeout,
+            extra_env=env,
+            extra_runner_args=r_args,
+            forbidden_markers=case.forbidden_markers,
+            windowed=case.windowed,
+            tag=f"{mode}-{phase}",
+            out_log=logs,
+        )
+        if fail is not None:
+            fail.reason = f"[pass={phase}] {fail.reason}"
+            return fail
+        log = logs[-1]
+        if check_control:
+            fail = _check_control_channel(ctl_dir, "d3d11", "d3d11_frame.png", (256, 256), log)
+            if fail is not None:
+                fail.reason = f"[pass={phase}] {fail.reason}"
+                return fail
+        if not replay:
+            cold_ns = _extract_shader_namespace(log, shaders_dir)
+        elif caps.has_report_json:
+            fail = _verify_shader_report(report_path, min_stages, min_archives, log)
+            if fail is not None:
+                fail.reason = f"[pass={phase}] {fail.reason}"
+                return fail
+        else:
+            return _ExecFailure("failed", "runtime_error", 0, f"[pass={phase}] runner lacks --report-json", log)
+    return None
+
+
+def _run_d3d10_sm4(
+    case: TestCase,
+    mode: str,
+    artifacts: CompiledArtifacts,
+    caps: RunnerCaps,
+    repo_root: Path,
+    work_dir: Path,
+    timeout: float,
+    prepared: bool,
+) -> _ExecFailure | None:
+    meta = dict(case.gpu_meta)
+    min_stages = int(meta["min_stages"])
+    stream_out = bool(meta.get("stream_out"))
+    exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
+    aot_dir = work_dir / "aot"
+    if mode == "aot":
+        fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
+        if fail is not None:
+            return fail
+    shaders_dir = work_dir / "shaders"
+    shaders_dir.mkdir(parents=True, exist_ok=True)
+    phases = ("compile", "cache", "miss", "prepared") if prepared else ("compile", "cache", "miss")
+    for phase in phases:
+        pdir = work_dir / phase
+        pdir.mkdir(parents=True, exist_ok=True)
+        cache_root = pdir if phase == "miss" else work_dir
+        (cache_root / "shaders").mkdir(parents=True, exist_ok=True)
+        if phase == "miss":
+            for entry in shaders_dir.iterdir():
+                if entry.is_dir():
+                    (cache_root / "shaders" / entry.name).mkdir(parents=True, exist_ok=True)
+        pso_dir = (work_dir / "cache/pso") if phase == "prepared" else (pdir / "pso")
+        report_path = pdir / "report.json"
+        env: dict[str, str | None] = {
+            "PORT_D3D11": "0",
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_BACKEND": "inprocess" if phase == "compile" else "cache-only",
+            "PORT_PREWARM_SHADERS": "0",
+            "PORT_PSO_HYDRATE": "0",
+            "PORT_SHADER_CACHE": str(cache_root / "shaders"),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "PORT_SHADER_MANIFEST": str(pdir / "manifest"),
+            "PORT_SHADER_MANIFEST_FALLBACK": "0",
+            "PORT_PSO_CACHE": str(pso_dir),
+            "PORT_PSO_MANIFEST": str(pdir / "recipes"),
+            "PORT_PSO_MANIFEST_FALLBACK": "0",
+            "RUST_LOG": "info,d3d11_shader=debug",
+            "MTL_DEBUG_LAYER": "1",
+        }
+        if phase != "compile":
+            empty = pdir / "empty"
+            empty.mkdir(parents=True, exist_ok=True)
+            env["HOME"] = str(empty)
+            env["PATH"] = str(empty)
+            env["PORT_SHADERD"] = str(pdir / "absent")
+        r_args = ("--report-json", str(report_path)) if caps.has_report_json else ()
+        markers: list[str] = []
+        if stream_out:
+            markers.extend(("D3D10 STREAM sm4.0", "D3D10 STREAM sm4.1"))
+        if not caps.is_blood:
+            markers.extend((
+                "D3D10 draw rejected input layout: missing input POSITION0",
+                "D3D10 draw requires a vertex shader",
+            ))
+        if phase == "miss":
+            markers.extend(("D3D10 REMOVED sm4.0", "D3D10 REMOVED sm4.1"))
+            if not caps.is_blood:
+                markers.extend(("D3D10 draw failed", "cache miss", "D3D11 rejected recording"))
+            exp_exit = 3
+            forbid = (*case.forbidden_markers, "D3D10 PASS")
+        else:
+            markers.extend(("D3D10 PASS sm4.0", "D3D10 PASS sm4.1"))
+            exp_exit = 0
+            forbid = (*case.forbidden_markers, "D3D10 draw failed")
+        logs: list[str] = []
+        fail = _invoke_once(
+            caps,
+            repo_root,
+            exe_path,
+            pdir,
+            aot_dir,
+            mode,
+            tuple(markers),
+            artifacts,
+            False,
+            timeout,
+            extra_env=env,
+            extra_runner_args=r_args,
+            expected_exit_code=exp_exit,
+            forbidden_markers=forbid,
+            tag=f"{mode}-{phase}",
+            out_log=logs,
+        )
+        if fail is not None:
+            fail.reason = f"[pass={phase}] {fail.reason}"
+            return fail
+        if phase in ("cache", "prepared"):
+            if not caps.has_report_json:
+                return _ExecFailure("failed", "runtime_error", 0, f"[pass={phase}] runner lacks --report-json", logs[-1])
+            fail = _verify_shader_report(
+                report_path, min_stages, 2 if phase == "prepared" else None, logs[-1]
+            )
+            if fail is not None:
+                fail.reason = f"[pass={phase}] {fail.reason}"
+                return fail
+    return None
+
+
+def _run_d3d12_advanced(
+    mode: str,
+    artifacts: CompiledArtifacts,
+    caps: RunnerCaps,
+    repo_root: Path,
+    work_dir: Path,
+    timeout: float,
+    archive_mode: bool,
+) -> _ExecFailure | None:
+    exe_path = _stage_artifact_exe(artifacts, work_dir / "bin")
+    aot_dir = work_dir / "aot"
+    if mode == "aot":
+        fail = _invoke_prewarm(caps, repo_root, exe_path, work_dir, aot_dir, artifacts, False, timeout)
+        if fail is not None:
+            return fail
+    store = work_dir / "store"
+    recipes = store / "pso/pso_manifest"
+    pso_dir = work_dir / "pso"
+    util_dir = work_dir / "utility-cache"
+    empty = work_dir / "empty"
+    for d in (store, pso_dir, util_dir, empty):
+        d.mkdir(parents=True, exist_ok=True)
+    validation = not archive_mode
+
+    def base_env(cache_only: bool) -> dict[str, str | None]:
+        return {
+            "AW2_NO_ACTIVATE": "1",
+            "AW2_RAYTRACING": "1",
+            "PORT_EI_ICB": "1",
+            "PORT_CHILD_STDIO": "1",
+            "PORT_PREWARM_SHADERS": "off",
+            "PORT_PSO_HYDRATE": "0",
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_TARGET": "macos-27.0",
+            "PORT_SHADER_CACHE": str(store),
+            "PORT_PSO_CACHE": "off" if validation else str(pso_dir),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "PORT_SHADER_MANIFEST": "off",
+            "PORT_PSO_MANIFEST": "off" if cache_only else str(recipes),
+            "PORT_SHADER_BACKEND": "cache-only" if cache_only else "inprocess",
+            "PORT_METAL_UTILITY_DIR": str(util_dir),
+            "METAL_IRCONVERTER_DYLIB": str(work_dir / "absent"),
+            "AW2_DXILCONV": str(work_dir / "absent"),
+            "MTL_DEBUG_LAYER": "1",
+            "MTL_SHADER_VALIDATION": "1" if validation else "0",
+            "MTL_SHADER_VALIDATION_REPORT_TO_STDERR": "1",
+            "PATH": str(empty) if cache_only else "/usr/bin:/bin",
+        }
+
+    def play(label: str, cache_only: bool, fault: bool) -> _ExecFailure | None:
+        if fault:
+            mk: tuple[str, ...] = ("ADVANCED rejected damaged shader identifier and retired fence",)
+            if not caps.is_blood:
+                mk = (*mk, "native DispatchRays GPU fault", "identifier")
+            forbid = _D3D12_ADVANCED_FORBIDDEN
+            r_args: tuple[str, ...] = ("--", "--bad-sbt")
+        else:
+            mk = _D3D12_ADVANCED_MARKERS
+            forbid = (*_D3D12_ADVANCED_FORBIDDEN, "native DispatchRays GPU fault")
+            r_args = ()
+        fail = _invoke_once(
+            caps,
+            repo_root,
+            exe_path,
+            work_dir / label,
+            aot_dir,
+            mode,
+            mk,
+            artifacts,
+            False,
+            timeout,
+            extra_env=base_env(cache_only),
+            extra_runner_args=r_args,
+            forbidden_markers=forbid,
+            tag=f"{mode}-{label}",
+        )
+        if fail is not None:
+            fail.reason = f"[phase={label}] {fail.reason}"
+        return fail
+
+    fail = play("build", False, False)
+    if fail is not None:
+        return fail
+    if archive_mode:
+        if not caps.has_prewarm_shaders:
+            return _ExecFailure("failed", "runtime_error", 0, "[phase=prepare-loose] runner lacks --prewarm-shaders", "")
+        fail, _ = _invoke_runner_cli(
+            caps,
+            repo_root,
+            work_dir,
+            aot_dir,
+            ("--prewarm-shaders", "--prewarm-jobs", "1", "--json", "--pso-manifest", str(recipes)),
+            base_env(False),
+            timeout,
+            "prepare-loose",
+        )
+        if fail is not None:
+            return fail
+        if not caps.has_verify_pso_cache:
+            return _ExecFailure("failed", "runtime_error", 0, "[phase=verify-loose] runner lacks --verify-pso-cache", "")
+        fail, vout = _invoke_runner_cli(
+            caps,
+            repo_root,
+            work_dir,
+            aot_dir,
+            ("--verify-pso-cache", "--prewarm-jobs", "1", "--json", "--pso-manifest", str(recipes)),
+            base_env(True),
+            timeout,
+            "verify-loose",
+        )
+        if fail is not None:
+            return fail
+        try:
+            vdata = json.loads(vout)
+            verify = vdata.get("data", {}).get("verify", {})
+            if verify.get("passed") is not True:
+                return _ExecFailure("failed", "runtime_error", 0, f"[phase=verify-loose] verify.passed={verify.get('passed')!r}", vout)
+        except json.JSONDecodeError as exc:
+            return _ExecFailure("failed", "runtime_error", 0, f"[phase=verify-loose] invalid JSON: {exc}", vout)
+    fail = play("loose", True, False)
+    if fail is not None:
+        return fail
+    return play("bad-record", True, True)
+
+
+def _run_sm13_precompiled(
+    case: TestCase,
+    mode: str,
+    sub_artifacts: list[CompiledArtifacts],
+    caps: RunnerCaps,
+    repo_root: Path,
+    work_dir: Path,
+    timeout: float,
+) -> _ExecFailure | None:
+    specs: list[tuple[str, CompiledArtifacts, tuple[str, ...], int]] = []
+    for sub, art in zip(case.sub_cases, sub_artifacts):
+        if sub.name == "sm13_d3d8":
+            specs.append(("draw8", art, sub.markers, 6))
+        elif sub.name == "sm13_d3d9":
+            specs.append(("draw9", art, sub.markers, 5))
+        elif sub.name == "external_sdl2_yuv":
+            specs.append(("yuv", art, sub.markers, 3))
+        elif sub.name == "external_angle_blits":
+            specs.append(("blit", art, sub.markers, 7))
+    capture = work_dir / "capture"
+    live_device = work_dir / "live/device"
+    pairs = capture / "pso/pso_manifest"
+    for d in (capture, live_device):
+        d.mkdir(parents=True, exist_ok=True)
+    for label, art, markers, min_archives in specs:
+        gdir = work_dir / label
+        exe_path = _stage_artifact_exe(art, gdir / "bin")
+        aot_dir = gdir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, gdir, aot_dir, art, False, timeout)
+            if fail is not None:
+                fail.reason = f"[{label}] {fail.reason}"
+                return fail
+        cap_env: dict[str, str | None] = {
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_CACHE": str(capture),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "PORT_PSO_CACHE": str(live_device),
+            "PORT_PSO_MANIFEST": str(pairs),
+            "PORT_SHADER_MANIFEST": "0",
+            "PORT_PREWARM_SHADERS": "0",
+            "PORT_PSO_HYDRATE": "0",
+            "MTL_DEBUG_LAYER": "1",
+        }
+        fail = _invoke_once(
+            caps,
+            repo_root,
+            exe_path,
+            gdir / "capture",
+            aot_dir,
+            mode,
+            markers,
+            art,
+            False,
+            timeout,
+            extra_env=cap_env,
+            forbidden_markers=_METAL_ERROR_MARKERS,
+            tag=f"{mode}-capture",
+        )
+        if fail is not None:
+            fail.reason = f"[{label}/capture] {fail.reason}"
+            return fail
+        rep_dir = gdir / "live-archive"
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        report_path = rep_dir / "report.json"
+        r_args = ("--report-json", str(report_path)) if caps.has_report_json else ()
+        rep_env: dict[str, str | None] = {
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_CACHE": str(rep_dir / "shaders"),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "PORT_PSO_CACHE": str(live_device),
+            "PORT_PSO_MANIFEST": "off",
+            "PORT_SHADER_MANIFEST": "off",
+            "PORT_PREWARM_SHADERS": "0",
+            "PORT_PSO_HYDRATE": "0",
+            "MTL_DEBUG_LAYER": "1",
+        }
+        logs: list[str] = []
+        fail = _invoke_once(
+            caps,
+            repo_root,
+            exe_path,
+            rep_dir,
+            aot_dir,
+            mode,
+            markers,
+            art,
+            False,
+            timeout,
+            extra_env=rep_env,
+            extra_runner_args=r_args,
+            forbidden_markers=_METAL_ERROR_MARKERS,
+            tag=f"{mode}-live-archive",
+            out_log=logs,
+        )
+        if fail is not None:
+            fail.reason = f"[{label}/live-archive] {fail.reason}"
+            return fail
+        if not caps.has_report_json:
+            return _ExecFailure("failed", "runtime_error", 0, f"[{label}/live-archive] runner lacks --report-json", logs[-1])
+        fail = _verify_shader_report(report_path, 0, min_archives, logs[-1])
+        if fail is not None:
+            fail.reason = f"[{label}/live-archive] {fail.reason}"
+            return fail
+    return None
+
+
+def _vk_invoke(
+    caps: RunnerCaps,
+    repo_root: Path,
+    exe_path: Path,
+    artifacts: CompiledArtifacts,
+    aot_dir: Path,
+    mode: str,
+    moltenvk: Path,
+    run_dir: Path,
+    timeout: float,
+    tag: str,
+    *,
+    windowed: bool = False,
+    shader_mode: str | None = None,
+    argument_buffers: bool = False,
+    cache_only: bool = False,
+    extra_env: dict[str, str | None] | None = None,
+    markers: tuple[str, ...] = (),
+    expected_exit_code: int | None = 0,
+    forbidden_markers: tuple[str, ...] = (),
+) -> tuple[_ExecFailure | None, str, Path, int | None]:
+    ctl_dir = run_dir / "ctl"
+    ctl_dir.mkdir(parents=True, exist_ok=True)
+    (ctl_dir / "cmd.txt").write_text("shot vk_frame.png\n", encoding="utf-8")
+    drv_dump = run_dir / "driver"
+    drv_dump.mkdir(parents=True, exist_ok=True)
+    env: dict[str, str | None] = {
+        "PORT_VULKAN_BACKEND": "moltenvk",
+        "PORT_VULKAN_DYLIB": str(moltenvk),
+        "PORT_CONTROL_DIR": str(ctl_dir),
+        "PORT_SHADER_CACHE": str(run_dir / "shaders"),
+        "PORT_SHADER_CACHE_FALLBACK": "0",
+        "AW2_NO_ACTIVATE": "1",
+    }
+    if shader_mode is not None:
+        env["PORT_VULKAN_SHADER_MODE"] = shader_mode
+        env["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = "1" if argument_buffers else "0"
+        env["MVK_CONFIG_SHADER_DUMP_DIR"] = str(drv_dump)
+        if cache_only:
+            env["PORT_SHADER_BACKEND"] = "cache-only"
+    if extra_env:
+        env.update(extra_env)
+    logs: list[str] = []
+    fail = _invoke_once(
+        caps,
+        repo_root,
+        exe_path,
+        run_dir,
+        aot_dir,
+        mode,
+        markers if expected_exit_code is not None else (),
+        artifacts,
+        False,
+        timeout,
+        extra_env=env,
+        expected_exit_code=expected_exit_code if expected_exit_code is not None else 0,
+        allow_forbidden=(expected_exit_code is None),
+        forbidden_markers=forbidden_markers,
+        windowed=windowed,
+        tag=f"{mode}-{tag}",
+        out_log=logs,
+    )
+    log = logs[-1] if logs else ""
+    if expected_exit_code is None and fail is not None and fail.status == "failed" and fail.exit_code is not None:
+        return None, log, ctl_dir, fail.exit_code
+    return fail, log, ctl_dir, 0 if fail is None else fail.exit_code
+
+
+def _check_vk_markers(log: str, rc: int | None, label: str) -> _ExecFailure | None:
+    if rc != 0:
+        diag = _first_diagnostic_line(log)
+        return _ExecFailure("failed", "runtime_error", rc, f"[{label}] exit {rc}" + (f": {diag}" if diag else ""), log)
+    for bad in ("FAIL:", "UNIMPLEMENTED"):
+        if bad in log:
+            return _ExecFailure("failed", "runtime_error", rc, f"[{label}] forbidden marker {bad!r}", log)
+    for mk in _VULKAN_E2E_MARKERS:
+        if mk not in log:
+            return _ExecFailure("failed", "missing_marker", rc, f"[{label}] missing {mk!r}", log)
+    if "vkCreateMetalSurfaceEXT=0" not in log and "vkCreateMacOSSurfaceMVK=0" not in log:
+        return _ExecFailure("failed", "missing_marker", rc, f"[{label}] missing Metal/macOS surface creation marker", log)
+    return None
+
+
+def _run_gpu_case_mode(
+    case: TestCase,
+    mode: str,
+    artifacts: CompiledArtifacts | None,
+    sub_artifacts: list[CompiledArtifacts],
+    caps: RunnerCaps,
+    repo_root: Path,
+    tmp_dir: Path,
+    timeout: float,
+) -> _ExecFailure | None:
+    kind = case.extra_kind
+    if kind == "d3d12_advanced_exec":
+        assert artifacts is not None
+        return _run_d3d12_advanced(mode, artifacts, caps, repo_root, tmp_dir, timeout, False)
+    if kind == "d3d12_advanced_archive":
+        assert artifacts is not None
+        return _run_d3d12_advanced(mode, artifacts, caps, repo_root, tmp_dir, timeout, True)
+    if kind == "d3d11_e2e":
+        assert artifacts is not None
+        return _run_d3d11_guest(case, mode, artifacts, caps, repo_root, tmp_dir, timeout, False)
+    if kind == "d3d11_prepared_playback":
+        for sub, art in zip(case.sub_cases, sub_artifacts):
+            fail = _run_d3d11_guest(sub, mode, art, caps, repo_root, tmp_dir / sub.name, timeout, True)
+            if fail is not None:
+                fail.reason = f"[{sub.name}] {fail.reason}"
+                return fail
+        return None
+    if kind == "d3d10_sm4":
+        assert artifacts is not None
+        return _run_d3d10_sm4(case, mode, artifacts, caps, repo_root, tmp_dir, timeout, False)
+    if kind == "d3d10_prepared_playback":
+        for sub, art in zip(case.sub_cases, sub_artifacts):
+            fail = _run_d3d10_sm4(sub, mode, art, caps, repo_root, tmp_dir / sub.name, timeout, True)
+            if fail is not None:
+                fail.reason = f"[{sub.name}] {fail.reason}"
+                return fail
+        return None
+    if kind == "d3d10_hlsl":
+        assert artifacts is not None
+        exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
+            if fail is not None:
+                return fail
+        dylib, _ = _find_dxc()
+        env: dict[str, str | None] = {
+            "PORT_D3D11": "0",
+            "PORT_SHADER_COMPILER": "native",
+            "PORT_SHADER_CACHE": str(tmp_dir / "shaders"),
+            "PORT_SHADER_CACHE_FALLBACK": "0",
+            "MTL_DEBUG_LAYER": "1",
+        }
+        if dylib is not None:
+            env["DXC_DYLIB"] = str(dylib)
+        mk = list(case.markers)
+        if not caps.is_blood:
+            mk.extend((
+                "D3D10 draw rejected input layout: missing input POSITION0",
+                "D3D10 draw requires a vertex shader",
+            ))
+        return _invoke_once(
+            caps, repo_root, exe_path, tmp_dir, aot_dir, mode, tuple(mk), artifacts, False, timeout,
+            extra_env=env, forbidden_markers=case.forbidden_markers,
+        )
+    if kind == "sm13_precompiled":
+        return _run_sm13_precompiled(case, mode, sub_artifacts, caps, repo_root, tmp_dir, timeout)
+
+    # Vulkan MoltenVK-backed multi-phase / gated tests.
+    req_meta = kind in ("vulkan_store_volume", "vulkan_store_graphics", "vulkan_timeline")
+    moltenvk, reason = _require_moltenvk(require_metadata=req_meta)
+    assert moltenvk is not None, reason or "MoltenVK required"
+
+    if kind == "vulkan_moltenvk_basic":
+        assert artifacts is not None
+        exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
+            if fail is not None:
+                return fail
+        extra_mk = list(case.markers)
+        if not caps.is_blood:
+            extra_mk.append("NSWindow for hwnd" if case.windowed else "created headless offscreen CAMetalLayer")
+        fail, log, ctl_dir, rc = _vk_invoke(
+            caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, tmp_dir, timeout, "run",
+            windowed=case.windowed, markers=tuple(extra_mk),
+        )
+        if fail is not None:
+            return fail
+        fail = _check_vk_markers(log, rc, "windowed" if case.windowed else "headless")
+        if fail is not None:
+            return fail
+        return _check_control_channel(ctl_dir, "vulkan", "vk_frame.png", None, log)
+
+    if kind == "vulkan_shader_processing":
+        std_art, probe_art = sub_artifacts[0], sub_artifacts[1]
+        exe_path = _stage_artifact_exe(std_art, tmp_dir / "bin-std")
+        aot_dir = tmp_dir / "aot-std"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, std_art, False, timeout)
+            if fail is not None:
+                return fail
+        reference: list[str] = []
+        unverified = False
+        for smode, argbuf in (
+            ("off", False),
+            ("spirv-required", False),
+            ("mixed-msl-required", False),
+            ("mixed-msl", True),
+            ("mixed-msl-required", True),
+        ):
+            label = f"{smode}-{int(argbuf)}"
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, exe_path, std_art, aot_dir, mode, moltenvk, tmp_dir / label, timeout, label,
+                shader_mode=smode, argument_buffers=argbuf, expected_exit_code=None,
+            )
+            if fail is not None:
+                return fail
+            if smode.startswith("mixed-msl") and (unverified or _unreviewed_moltenvk(log) is not None):
+                unverified = True
+                if smode.endswith("-required"):
+                    if rc != 23 or "GRAPHICS_REQUIRED_REJECTED" not in log:
+                        return _ExecFailure("failed", "runtime_error", rc, f"[{label}] expected exit 23 rejection on unverified driver", log)
+                else:
+                    fail = _check_vk_markers(log, rc, label)
+                    if fail is not None:
+                        return fail
+                continue
+            fail = _check_vk_markers(log, rc, label)
+            if fail is not None:
+                return fail
+            if "[mvk-error]" in log or "failed assertion" in log:
+                return _ExecFailure("failed", "runtime_error", rc, f"[{label}] driver error", log)
+            frames = _frame_hashes(log)
+            if len(frames) != 2:
+                return _ExecFailure("failed", "missing_marker", rc, f"[{label}] expected 2 FRAME_HASH lines", log)
+            if smode == "off":
+                reference = frames
+            elif frames != reference:
+                return _ExecFailure("failed", "runtime_error", rc, f"[{label}] FRAME_HASH mismatch vs off", log)
+            ctrl = "GRAPHICS_REJECTED_BOTH_NULL" if smode.endswith("-required") else "GRAPHICS_CONTROL_FORWARDED"
+            if ctrl not in log:
+                return _ExecFailure("failed", "missing_marker", rc, f"[{label}] missing {ctrl}", log)
+        for smode in ("spirv", "spirv-required"):
+            label = f"cache-only-{smode}"
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, exe_path, std_art, aot_dir, mode, moltenvk, tmp_dir / label, timeout, label,
+                shader_mode=smode, cache_only=True, expected_exit_code=None,
+            )
+            if fail is not None:
+                return fail
+            if smode.endswith("-required"):
+                if rc != 23 or "GRAPHICS_REQUIRED_REJECTED" not in log:
+                    return _ExecFailure("failed", "runtime_error", rc, f"[{label}] expected exit 23 rejection", log)
+            else:
+                fail = _check_vk_markers(log, rc, label)
+                if fail is not None:
+                    return fail
+        if not unverified:
+            probe_exe = _stage_artifact_exe(probe_art, tmp_dir / "bin-probe")
+            probe_aot = tmp_dir / "aot-probe"
+            if mode == "aot":
+                fail = _invoke_prewarm(caps, repo_root, probe_exe, tmp_dir / "probe", probe_aot, probe_art, False, timeout)
+                if fail is not None:
+                    return fail
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, probe_exe, probe_art, probe_aot, mode, moltenvk, tmp_dir / "probe", timeout, "probe",
+                markers=("DIRECT_VERTEX_MODULE_ACCEPTED_PIPELINE_REJECTED",),
+            )
+            if fail is not None:
+                fail.reason = f"[direct-vertex-probe] {fail.reason}"
+                return fail
+            return _check_vk_markers(log, rc, "direct-vertex-probe")
+        return None
+
+    if kind == "vulkan_external_samples":
+        assert artifacts is not None
+        exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
+            if fail is not None:
+                return fail
+        reference = []
+        for smode in ("off", "spirv-required", "mixed-msl", "mixed-msl-required"):
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, tmp_dir / smode, timeout, smode,
+                shader_mode=smode, expected_exit_code=None,
+            )
+            if fail is not None:
+                return fail
+            if _unreviewed_moltenvk(log) is not None and smode == "mixed-msl-required":
+                if rc != 23 or "GRAPHICS_REQUIRED_REJECTED" not in log:
+                    return _ExecFailure("failed", "runtime_error", rc, f"[{smode}] expected exit 23 rejection", log)
+                continue
+            fail = _check_vk_markers(log, rc, smode)
+            if fail is not None:
+                return fail
+            frames = _frame_hashes(log)
+            if smode == "off":
+                reference = frames
+            elif frames != reference:
+                return _ExecFailure("failed", "runtime_error", rc, f"[{smode}] FRAME_HASH mismatch", log)
+            want = "PARTICLE_REJECTED_NULL" if smode == "mixed-msl-required" else "PARTICLE_READBACK records=16 bytes=768"
+            if want not in log:
+                return _ExecFailure("failed", "missing_marker", rc, f"[{smode}] missing {want}", log)
+        return None
+
+    if kind == "vulkan_direct_programs":
+        assert artifacts is not None
+        exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
+            if fail is not None:
+                return fail
+        has_meta = _dylib_exports_symbol(moltenvk, "_portSetShaderMetadataMVK1")
+        extra_base: dict[str, str | None] = {
+            "MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y": "1",
+            "PORT_VULKAN_SHADER_STORE": str(tmp_dir / "captured"),
+            "MTL_DEBUG_LAYER": "1",
+        }
+        if not has_meta:
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, tmp_dir / "direct-msl-required",
+                timeout, "direct-msl-required", shader_mode="direct-msl-required", extra_env=extra_base,
+                expected_exit_code=None,
+            )
+            if fail is not None:
+                return fail
+            if rc == 0:
+                return _ExecFailure("failed", "runtime_error", 0, "[direct-msl-required] expected non-zero on stock driver", log)
+            if _unreviewed_moltenvk(log) is not None:
+                return None
+            if "DIRECT_DRAW_REJECTED 0" not in log or "metadata v1" not in log:
+                return _ExecFailure("failed", "missing_marker", rc, "[direct-msl-required] missing stock metadata v1 rejection", log)
+        mk = (
+            "DIRECT_PROGRAMS_PASS",
+            "DYNAMIC_IMAGE_PASS bytes=8192",
+            "FORCES_PASS particles=8",
+            "LENGTH 4 got=9,8,7,6",
+            "PARTICLE_READBACK records=16 bytes=768",
+            *_VULKAN_COMPUTE_MARKERS,
+        )
+        run_modes = ("off", "direct-msl-required", "capture") if has_meta else ("off", "direct-msl")
+        ref_pixels: list[str] = []
+        for smode in run_modes:
+            fail, log, _, _ = _vk_invoke(
+                caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, tmp_dir / smode, timeout, smode,
+                shader_mode=smode, extra_env=extra_base, markers=mk, forbidden_markers=(*_METAL_ERROR_MARKERS, "[mvk-error]"),
+            )
+            if fail is not None:
+                fail.reason = f"[{smode}] {fail.reason}"
+                return fail
+            px = sorted(ln.split("PIXELS ", 1)[1].strip() for ln in log.splitlines() if "PIXELS " in ln)
+            if smode == "off":
+                ref_pixels = px
+            elif px != ref_pixels:
+                return _ExecFailure("failed", "runtime_error", 0, f"[{smode}] PIXELS output mismatch vs off", log)
+        return None
+
+    store_env: dict[str, str | None] = {
+        "PORT_VULKAN_SHADER_STORE": str(tmp_dir / "capture"),
+        "MTL_DEBUG_LAYER": "1",
+        "MVK_CONFIG_PERFORMANCE_TRACKING": "1",
+        "MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE": "2",
+    }
+    if kind in ("vulkan_store_compute", "vulkan_store_volume"):
+        main_art = sub_artifacts[0]
+        ref_art = main_art
+        if kind == "vulkan_store_compute":
+            start_art = sub_artifacts[1]
+            ref_art = sub_artifacts[2]
+            start_exe = _stage_artifact_exe(start_art, tmp_dir / "bin-startup")
+            start_aot = tmp_dir / "aot-startup"
+            if mode == "aot":
+                fail = _invoke_prewarm(caps, repo_root, start_exe, tmp_dir / "startup", start_aot, start_art, False, timeout)
+                if fail is not None:
+                    return fail
+            fail, _, _, _ = _vk_invoke(
+                caps, repo_root, start_exe, start_art, start_aot, mode, moltenvk, tmp_dir / "startup", timeout, "startup",
+                shader_mode="off", extra_env=store_env, markers=("STORE_DEVICE_ONLY_FINISHED",),
+            )
+            if fail is not None:
+                fail.reason = f"[startup] {fail.reason}"
+                return fail
+        mk = (*_VULKAN_COMPUTE_MARKERS, "STORE_COMPUTE_FINISHED") if kind == "vulkan_store_compute" else _VULKAN_COMPUTE_MARKERS
+        for label, smode, art in (("reference", "off", ref_art), ("live", "capture", main_art)):
+            exe_path = _stage_artifact_exe(art, tmp_dir / f"bin-{label}")
+            aot_dir = tmp_dir / f"aot-{label}"
+            if mode == "aot":
+                fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir / label, aot_dir, art, False, timeout)
+                if fail is not None:
+                    return fail
+            fail, _, _, _ = _vk_invoke(
+                caps, repo_root, exe_path, art, aot_dir, mode, moltenvk, tmp_dir / label, timeout, label,
+                shader_mode=smode, extra_env=store_env, markers=mk, forbidden_markers=(*_METAL_ERROR_MARKERS, "[mvk-error]"),
+            )
+            if fail is not None:
+                fail.reason = f"[{label}] {fail.reason}"
+                return fail
+        return None
+
+    if kind == "vulkan_store_graphics":
+        art = artifacts if artifacts is not None else sub_artifacts[0]
+        external = bool(dict(case.gpu_meta).get("external"))
+        exe_path = _stage_artifact_exe(art, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, art, False, timeout)
+            if fail is not None:
+                return fail
+        mk_list = list(_VULKAN_COMPUTE_MARKERS)
+        if external:
+            mk_list.append("PARTICLE_READBACK records=16 bytes=768")
+        ref_frames: list[str] = []
+        for label, smode in (("reference", "off"), ("live", "capture")):
+            fail, log, _, rc = _vk_invoke(
+                caps, repo_root, exe_path, art, aot_dir, mode, moltenvk, tmp_dir / label, timeout, label,
+                shader_mode=smode, extra_env=store_env, markers=tuple(mk_list),
+                forbidden_markers=(*_METAL_ERROR_MARKERS, "[mvk-error]"),
+            )
+            if fail is not None:
+                fail.reason = f"[{label}] {fail.reason}"
+                return fail
+            fail = _check_vk_markers(log, rc, label)
+            if fail is not None:
+                return fail
+            frames = _frame_hashes(log)
+            if label == "reference":
+                ref_frames = frames
+            elif frames != ref_frames:
+                return _ExecFailure("failed", "runtime_error", 0, f"[{label}] FRAME_HASH mismatch vs reference", log)
+        return None
+
+    if kind == "vulkan_timeline":
+        assert artifacts is not None
+        argbuf = bool(dict(case.gpu_meta).get("argument_buffers"))
+        exe_path = _stage_artifact_exe(artifacts, tmp_dir / "bin")
+        aot_dir = tmp_dir / "aot"
+        if mode == "aot":
+            fail = _invoke_prewarm(caps, repo_root, exe_path, tmp_dir, aot_dir, artifacts, False, timeout)
+            if fail is not None:
+                return fail
+        ref_rgba: bytes | None = None
+        for label, smode in (
+            ("reference", "off"),
+            ("optimized", "spirv-required"),
+            ("direct", "direct-msl-required"),
+            ("record", "capture"),
+        ):
+            rdir = tmp_dir / label
+            tl_env: dict[str, str | None] = {
+                **store_env,
+                "MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y": "1",
+                "PORT_SHADER_TARGET": "macos-27.0",
+            }
+            if smode == "off":
+                tl_env["PORT_VULKAN_SHADER_STORE"] = None
+            fail, log, _, _ = _vk_invoke(
+                caps, repo_root, exe_path, artifacts, aot_dir, mode, moltenvk, rdir, timeout, label,
+                shader_mode=smode, argument_buffers=argbuf, extra_env=tl_env,
+                markers=("STORE_BEFORE_SHADERS", "LIFE_FINISHED", "VK_E2E_PASS"),
+                forbidden_markers=(*_METAL_ERROR_MARKERS, "[mvk-error]"),
+            )
+            if fail is not None:
+                fail.reason = f"[{label}] {fail.reason}"
+                return fail
+            rgba_path = rdir / f"drive_c-{mode}-{label}" / "drive_c/vulkan-life.rgba"
+            if not rgba_path.is_file():
+                rgba_path = rdir / f"drive_c-{mode}-{label}" / "vulkan-life.rgba"
+            if not rgba_path.is_file():
+                return _ExecFailure("failed", "missing_marker", 0, f"[{label}] missing vulkan-life.rgba", log)
+            rgba = rgba_path.read_bytes()
+            if ref_rgba is None:
+                ref_rgba = rgba
+            elif rgba != ref_rgba:
+                return _ExecFailure("failed", "runtime_error", 0, f"[{label}] vulkan-life.rgba differs from reference", log)
+        return None
+
+    raise ValueError(f"unknown GPU extra_kind: {kind!r}")
+
+
+_GPU_EXTRA_KINDS = frozenset({
+    "d3d12_advanced_exec",
+    "d3d12_advanced_archive",
+    "d3d11_e2e",
+    "d3d11_prepared_playback",
+    "d3d10_sm4",
+    "d3d10_prepared_playback",
+    "d3d10_hlsl",
+    "sm13_precompiled",
+    "vulkan_moltenvk_basic",
+    "vulkan_shader_processing",
+    "vulkan_external_samples",
+    "vulkan_direct_programs",
+    "vulkan_store_compute",
+    "vulkan_store_volume",
+    "vulkan_store_graphics",
+    "vulkan_timeline",
+})
+
+
+def _run_case_mode(
+    case: TestCase,
+    mode: str,
+    artifacts: CompiledArtifacts | None,
+    caps: RunnerCaps,
+    repo_root: Path,
     host_cpu: HostCpuInfo,
     timeout: float,
     keep_tmp: bool,
+    sub_artifacts: list[CompiledArtifacts] | None = None,
 ) -> TestResult:
     t0 = time.monotonic()
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", case.name)[:48]
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"bgc-{safe}-{mode}-"))
     is_ime = case.build_kind == "paired_ime"
     failure: _ExecFailure | None = None
+    cache_hit = (
+        artifacts.cache_hit
+        if artifacts is not None
+        else all(a.cache_hit for a in (sub_artifacts or ()))
+    )
 
     try:
-        if case.exe_cases:
+        if case.extra_kind in _GPU_EXTRA_KINDS:
+            failure = _run_gpu_case_mode(
+                case, mode, artifacts, sub_artifacts or [], caps, repo_root, tmp_dir, timeout
+            )
+        elif case.exe_cases:
+            assert artifacts is not None
             # e.g. `zero_natural410`: run 5 renamed copies in isolated dirs.
             for sub in case.exe_cases:
                 sub_dir = tmp_dir / sub
@@ -2474,6 +5093,7 @@ def _run_case_mode(
                     failure.reason = f"[case={sub}] {failure.reason}"
                     break
         else:
+            assert artifacts is not None
             bin_dir = tmp_dir / "bin"
             bin_dir.mkdir(parents=True, exist_ok=True)
             exe_path = bin_dir / artifacts.exe_name
@@ -2509,6 +5129,7 @@ def _run_case_mode(
                     expected_exit_code=case.expected_exit_code,
                     allow_forbidden=case.allow_forbidden,
                     forbidden_markers=case.forbidden_markers,
+                    windowed=case.windowed,
                 )
             if failure is None and case.extra_kind == "cpu_topo":
                 cap_below = 2 if host_cpu.logical > 2 else 1
@@ -2583,7 +5204,7 @@ def _run_case_mode(
             failure_kind=None,
             exit_code=0,
             elapsed_ms=elapsed_ms,
-            cache_hit=artifacts.cache_hit,
+            cache_hit=cache_hit,
         )
     return TestResult(
         suite=case.suite,
@@ -2594,7 +5215,7 @@ def _run_case_mode(
         failure_kind=failure.failure_kind,
         exit_code=failure.exit_code,
         elapsed_ms=elapsed_ms,
-        cache_hit=artifacts.cache_hit,
+        cache_hit=cache_hit,
         reason=failure.reason,
         tmp_dir=str(tmp_dir) if keep_tmp else None,
         output_tail=_tail_text(failure.output),
@@ -2617,10 +5238,8 @@ def _execute_case(
 ) -> list[TestResult]:
     if stop_event.is_set():
         return []
-    t_compile = time.monotonic()
-    try:
-        artifacts = ensure_compiled(case, tools, headers, cache_dir)
-    except SkipTest as exc:
+
+    def _skipped(reason: str) -> list[TestResult]:
         return [
             TestResult(
                 suite=case.suite,
@@ -2632,10 +5251,29 @@ def _execute_case(
                 exit_code=None,
                 elapsed_ms=0,
                 cache_hit=False,
-                reason=str(exc),
+                reason=reason,
             )
             for m in (("compile",) if compile_only else modes)
         ]
+
+    if case.compile_skip_reason is not None:
+        return _skipped(case.compile_skip_reason)
+    if not compile_only and case.extra_kind in _GPU_EXTRA_KINDS:
+        rt_skip = _check_gpu_runtime_prereqs(case)
+        if rt_skip is not None:
+            return _skipped(rt_skip)
+
+    t_compile = time.monotonic()
+    artifacts: CompiledArtifacts | None = None
+    sub_artifacts: list[CompiledArtifacts] = []
+    try:
+        if case.sub_cases:
+            for sub in case.sub_cases:
+                sub_artifacts.append(ensure_compiled(sub, tools, headers, cache_dir, repo_root))
+        else:
+            artifacts = ensure_compiled(case, tools, headers, cache_dir, repo_root)
+    except SkipTest as exc:
+        return _skipped(str(exc))
     except CompileError as exc:
         elapsed_ms = int((time.monotonic() - t_compile) * 1000)
         return [
@@ -2657,6 +5295,11 @@ def _execute_case(
 
     if compile_only:
         elapsed_ms = int((time.monotonic() - t_compile) * 1000)
+        hit = (
+            artifacts.cache_hit
+            if artifacts is not None
+            else all(a.cache_hit for a in sub_artifacts)
+        )
         return [
             TestResult(
                 suite=case.suite,
@@ -2667,7 +5310,7 @@ def _execute_case(
                 failure_kind=None,
                 exit_code=0,
                 elapsed_ms=elapsed_ms,
-                cache_hit=artifacts.cache_hit,
+                cache_hit=hit,
             )
         ]
 
@@ -2678,7 +5321,17 @@ def _execute_case(
         if stop_event.is_set():
             break
         results.append(
-            _run_case_mode(case, mode, artifacts, caps, repo_root, host_cpu, timeout, keep_tmp)
+            _run_case_mode(
+                case,
+                mode,
+                artifacts,
+                caps,
+                repo_root,
+                host_cpu,
+                timeout,
+                keep_tmp,
+                sub_artifacts=sub_artifacts,
+            )
         )
     return results
 
