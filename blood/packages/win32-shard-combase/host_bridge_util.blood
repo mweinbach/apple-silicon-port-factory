@@ -1165,6 +1165,7 @@ priv fn wb_rpc_b_call(
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
+                    wb_patch_ndr_tables(mut value[0u64])
                     value[0u64].clear_last_exception()
                     let wa = win32_rpcrt4_b.Win64Args.from_host_call(rcx, rdx, r8, r9, sc.0)
                     let res = win32_rpcrt4_b.dispatch_by_id_with_host(mut value[0u64], id, wa)
@@ -1175,7 +1176,7 @@ priv fn wb_rpc_b_call(
                         .Some(.Err(code))
                     } else {
                         match res {
-                            .Some(v) => .Some(.Ok(v))
+                            .Some(v) => { wb_ndr_msg_sync_after(name, rcx, v); .Some(.Ok(v)) }
                             .None => .None
                         }
                     }

@@ -259,9 +259,14 @@ priv fn o32c_is_builtin_fn(target: u64, is_alloc: bool) -> bool needs {
     if target == 0u64 { return false }
     let s1 = if is_alloc { "CoTaskMemAlloc" } else { "CoTaskMemFree" }
     let s2 = if is_alloc { "NdrOleAllocate" } else { "NdrOleFree" }
-    if wole_resolve_export("ole32.dll", s1) == .Some(target) { return true }
-    if wole_resolve_export("combase.dll", s1) == .Some(target) { return true }
+    if wole_resolve_export("ole32.dll", s1) == .Some(target)
+        || wole_dll_pe_export_va("ole32.dll", s1) == target
+    { return true }
+    if wole_resolve_export("combase.dll", s1) == .Some(target)
+        || wole_dll_pe_export_va("combase.dll", s1) == target
+    { return true }
     wole_resolve_export("rpcrt4.dll", s2) == .Some(target)
+        || wole_dll_pe_export_va("rpcrt4.dll", s2) == target
 }
 
 priv layer WaveOle32CoreHost(
@@ -303,8 +308,8 @@ priv layer WaveOle32CoreHost(
     // Cross-package allocators
     fn task_mem_alloc(bytes: u64) -> u64 { wole_cotask_alloc(bytes) ?? 0u64 }
     fn task_mem_free(ptr: u64) { let _ = wole_cotask_free(ptr) }
-    fn task_mem_owns(_ptr: u64) -> Option<bool> { .None }
-    fn task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn task_mem_owns(ptr: u64) -> Option<bool> { .Some(wole_cotask_size(sh, ptr).is_some()) }
+    fn task_mem_extent(ptr: u64) -> Option<u64> { wole_cotask_size(sh, ptr) }
 
     fn bstr_byte_len(bstr: u64) -> Option<u32> {
         let a: [u64; 1] = [bstr]
@@ -473,31 +478,37 @@ priv layer WaveOle32CoreHost(
         wole_call_exp(sh, "ole32.dll", "ReleaseStgMedium", a).is_some()
     }
 
-    // Internal FTM wire hooks have no standalone export outside `win32-combase-b`.
-    fn ftm_class(_dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> port_bytes.Guid fails {
+    // Direct FTM 28-byte wire hooks backed by shared handles (`0x0D00_1002`).
+    fn ftm_class(dest_ctx: u32, dest_data: u64, mshlflags: u32) -> port_bytes.Guid fails {
         win32_ole32_core.HrErr
     } {
-        fail win32_ole32_core.HrErr { code: WOLE_E_NOTIMPL }
+        match wole_ftm_class(dest_ctx, dest_data, mshlflags) {
+            .Ok(g) => g
+            .Err(code) => fail win32_ole32_core.HrErr { code }
+        }
     }
 
-    fn ftm_size(_dest_ctx: u32, _dest_data: u64, _mshlflags: u32) -> u32 fails {
+    fn ftm_size(dest_ctx: u32, dest_data: u64, mshlflags: u32) -> u32 fails {
         win32_ole32_core.HrErr
     } {
-        fail win32_ole32_core.HrErr { code: WOLE_E_NOTIMPL }
+        match wole_ftm_size(dest_ctx, dest_data, mshlflags) {
+            .Ok(sz) => sz
+            .Err(code) => fail win32_ole32_core.HrErr { code }
+        }
     }
 
     fn ftm_marshal(
-        _pstm: u64, _iid: port_bytes.Guid, _pv: u64,
-        _dest_ctx: u32, _dest_data: u64, _mshlflags: u32,
+        pstm: u64, iid: port_bytes.Guid, pv: u64,
+        dest_ctx: u32, dest_data: u64, mshlflags: u32,
     ) -> i32 {
-        WOLE_E_NOTIMPL
+        wole_ftm_marshal(sh, pstm, iid, pv, dest_ctx, dest_data, mshlflags)
     }
 
-    fn ftm_unmarshal(_pstm: u64, _iid: port_bytes.Guid) -> win32_ole32_core.HostHrPtr {
-        win32_ole32_core.HostHrPtr { hr: WOLE_E_NOTIMPL, ptr: 0u64 }
+    fn ftm_unmarshal(pstm: u64, iid: port_bytes.Guid) -> win32_ole32_core.HostHrPtr {
+        wole_ftm_unmarshal(sh, pstm, iid)
     }
 
-    fn ftm_release(_pstm: u64) -> i32 { WOLE_E_NOTIMPL }
+    fn ftm_release(pstm: u64) -> i32 { wole_ftm_release(sh, pstm) }
 
     fn ole_create_default_handler(
         clsid: port_bytes.Guid,
@@ -1094,23 +1105,33 @@ priv layer WaveOle32CoreHost(
         ok && restored
     }
 
-    // RPC `HBITMAP_User*` & `WdtpInterfacePointer_*` raise exceptions via pending stop;
-    // keep fail-closed so local `RpcErr` recovery cannot be bypassed by `WAVE_HOST_TRAP`.
-    fn bitmap_user_size(_flags: u32, _hbm: u64) -> u64 fails { win32_ole32_core.RpcErr } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+    // RPC `HBITMAP_User*` bridged via `0x1704` (`WAVE_HOST_TRAP` -> `RpcErr`).
+    fn bitmap_user_size(flags: u32, hbm: u64) -> u64 fails { win32_ole32_core.RpcErr } {
+        match wole_bitmap_user_size(flags, hbm) {
+            .Ok(n) => n
+            .Err(code) => fail win32_ole32_core.RpcErr { code }
+        }
     }
-    fn bitmap_user_marshal(_flags: u32, _buf_va: u64, _limit: u64, _hbm: u64) -> u64 fails {
+    fn bitmap_user_marshal(flags: u32, buf_va: u64, limit: u64, hbm: u64) -> u64 fails {
         win32_ole32_core.RpcErr
     } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+        match wole_bitmap_user_marshal(flags, buf_va, limit, hbm) {
+            .Ok(n) => n
+            .Err(code) => fail win32_ole32_core.RpcErr { code }
+        }
     }
     fn bitmap_user_unmarshal(
-        _flags: u32, _buf_va: u64, _limit: u64,
+        flags: u32, buf_va: u64, limit: u64,
     ) -> win32_ole32_core.HostUnmarshalHandle fails { win32_ole32_core.RpcErr } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+        match wole_bitmap_user_unmarshal(flags, buf_va, limit) {
+            .Ok(r) => r
+            .Err(code) => fail win32_ole32_core.RpcErr { code }
+        }
     }
-    fn bitmap_user_free(_flags: u32, _hbm: u64) fails { win32_ole32_core.RpcErr } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+    fn bitmap_user_free(flags: u32, hbm: u64) fails { win32_ole32_core.RpcErr } {
+        if wole_bitmap_user_free(flags, hbm) is .Err(code) {
+            fail win32_ole32_core.RpcErr { code }
+        }
     }
 
     // NDR user-marshal & interface wire hooks
@@ -1130,19 +1151,26 @@ priv layer WaveOle32CoreHost(
     fn is_builtin_task_alloc(target: u64) -> bool { o32c_is_builtin_fn(target, true) }
     fn is_builtin_task_free(target: u64) -> bool { o32c_is_builtin_fn(target, false) }
 
-    fn wdtp_prepare_interface(_flags_va: u64, _punk: u64, _iid: port_bytes.Guid) fails {
+    fn wdtp_prepare_interface(flags_va: u64, punk: u64, iid: port_bytes.Guid) fails {
         win32_ole32_core.RpcErr
     } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+        if wole_wdtp_prepare_single(sh, flags_va, punk, wole_pb_guid_bytes(iid)) is .Err(code) {
+            fail win32_ole32_core.RpcErr { code }
+        }
     }
     fn wdtp_marshal_interface(
-        _flags_va: u64, _punk: u64, _iid: port_bytes.Guid, _out_buf_va: u64,
+        flags_va: u64, punk: u64, iid: port_bytes.Guid, out_buf_va: u64,
     ) fails { win32_ole32_core.RpcErr } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+        if wole_wdtp_marshal_single(sh, flags_va, punk, wole_pb_guid_bytes(iid), out_buf_va) is .Err(code) {
+            fail win32_ole32_core.RpcErr { code }
+        }
     }
     fn wdtp_unmarshal_interface(
-        _flags_va: u64, _in_buf_va: u64, _iid: port_bytes.Guid,
+        flags_va: u64, in_buf_va: u64, iid: port_bytes.Guid,
     ) -> u64 fails { win32_ole32_core.RpcErr } {
-        fail win32_ole32_core.RpcErr { code: WOLE_RPC_S_CANNOT_SUPPORT }
+        match wole_wdtp_unmarshal_one(sh, flags_va, in_buf_va, wole_pb_guid_bytes(iid)) {
+            .Ok(obj) => obj
+            .Err(code) => fail win32_ole32_core.RpcErr { code }
+        }
     }
 }

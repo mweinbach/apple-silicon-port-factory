@@ -730,26 +730,123 @@ pub fn sh_get_special_folder_path_a(
     if sh_get_folder_path_a(state, hwnd, eff, 0, SHGFP_TYPE_CURRENT, psz_path) == S_OK { 1 } else { 0 }
 }
 
-/// Allocate a standard `ITEMIDLIST` (`SHITEMID { cb, utf16le_z }` + trailing `0u16`)
-/// via `CoTaskMemAlloc` so callers may free it with either `ILFree` or `CoTaskMemFree`.
+/// Clean-room standard Windows `ITEMIDLIST` (`SHITEMID` chain + trailing `0u16`)
+/// for an absolute drive path: My Computer GUID item (`0x1F`), drive item
+/// (`0x2F`), per-segment filesystem item (`0x31` dir / `0x32` file) with a
+/// `0xBEEF0004` v3 UTF-16LE extension block, and terminating `0u16`.
+/// Allocated via `CoTaskMemAlloc` so callers may free with `ILFree` or `CoTaskMemFree`.
+priv fn push_pidl_fs_item(
+    mut buf: std.bytes.Bytes,
+    segment: str,
+    is_dir: bool,
+) -> bool {
+    let short_buf = std.bytes.Bytes.with_capacity(segment.len() + 2)
+    for i in 0u64..segment.len() {
+        let b = segment.byte(i)
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            short_buf.push_byte(b)
+        } else {
+            short_buf.push_byte('_')
+        }
+    }
+    short_buf.push_byte(0u8)
+    if (short_buf.len() & 1u64) != 0u64 {
+        short_buf.push_byte(0u8)
+    }
+    let ext_off = 14u64 + short_buf.len()
+    let wide_z = win32_rt_base.utf8_to_utf16le_z(segment)
+    let ext_size = 20u64 + wide_z.len() + 2u64
+    let item_cb = ext_off + ext_size
+    if item_cb > std.u16.MAX.to_u64() {
+        return false
+    }
+    let ty: u8 = if is_dir { 0x31u8 } else { 0x32u8 }
+    let attrs: u16 = if is_dir { 0x0010u16 } else { 0x0000u16 }
+    buf.push_u16_le(item_cb.to_u16())
+    buf.push_byte(ty)
+    buf.push_byte(0u8)
+    buf.push_u32_le(0u32) // file size
+    buf.push_u16_le(0u16) // DOS date
+    buf.push_u16_le(0u16) // DOS time
+    buf.push_u16_le(attrs)
+    buf.push_bytes(short_buf.view_of())
+    // 0xBEEF0004 v3 extension block
+    buf.push_u16_le(ext_size.to_u16())
+    buf.push_u16_le(0x0003u16)
+    buf.push_u32_le(0xBEEF_0004u32)
+    buf.push_u64_le(0u64) // creation/access DOS timestamps
+    buf.push_u32_le(0u32) // v3 identifier + reserved
+    buf.push_bytes(wide_z.view_of())
+    buf.push_u16_le(ext_off.to_u16())
+    true
+}
+
 priv fn alloc_pidl_for_path(
     mut state: ComShellState,
     win_path: str,
+    leaf_is_dir: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
-    let payload = win32_rt_base.utf8_to_utf16le_z(win_path)
-    let .Some(item_cb) = checked_add64(2, payload.len()) else { return 0 }
-    if item_cb > std.u16.MAX.to_u64() {
+    let norm = win_path.replace("/", "\\")
+    if norm.starts_with("\\\\?\\") && norm.len() >= 6u64 {
+        norm = norm[4u64..norm.len()].clone()
+    }
+    if norm.len() < 2u64 || !is_ascii_alpha_u8(norm.byte(0)) || norm.byte(1) != ':' {
         return 0
     }
-    let .Some(total) = checked_add64(item_cb, 2) else { return 0 }
-    let ptr = co_task_mem_alloc(mut state, total)
+    if norm.len() > 2u64 && norm.byte(2) != '\\' {
+        return 0
+    }
+    let drv_raw = norm.byte(0)
+    let drv: u8 = if drv_raw >= 'a' && drv_raw <= 'z' { drv_raw - 32u8 } else { drv_raw }
+    let parts: Vec<str> = []
+    if norm.len() > 3u64 {
+        let cur = std.bytes.Bytes.new()
+        for i in 3u64..norm.len() {
+            let b = norm.byte(i)
+            if b == '\\' {
+                if !cur.is_empty() {
+                    let s = std.bytes.Bytes.into_str(move cur) ?? ""
+                    cur = std.bytes.Bytes.new()
+                    if !s.is_empty() && s != "." { parts.push(move s) }
+                }
+            } else {
+                cur.push_byte(b)
+            }
+        }
+        if !cur.is_empty() {
+            let s = std.bytes.Bytes.into_str(move cur) ?? ""
+            if !s.is_empty() && s != "." { parts.push(move s) }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64u64 + parts.len() * 48u64)
+    // My Computer GUID item ({20D04FE0-3AEA-1069-A2D8-08002B30309D}).
+    let my_computer: [u8; 20] = [
+        20u8, 0u8, 0x1Fu8, 0x50u8,
+        0xE0u8, 0x4Fu8, 0xD0u8, 0x20u8, 0xEAu8, 0x3Au8, 0x69u8, 0x10u8,
+        0xA2u8, 0xD8u8, 0x08u8, 0x00u8, 0x2Bu8, 0x30u8, 0x30u8, 0x9Du8,
+    ]
+    buf.push_bytes(my_computer)
+    // Drive root item (25 bytes: cb=25, type=0x2F, "X:\\\0", 18 zero bytes).
+    buf.push_u16_le(25u16)
+    buf.push_byte(0x2Fu8)
+    buf.push_byte(drv)
+    buf.push_byte(':')
+    buf.push_byte('\\')
+    for _ in 0u32..19u32 {
+        buf.push_byte(0u8)
+    }
+    for i in 0u64..parts.len() {
+        let is_dir = (i + 1u64 < parts.len()) || leaf_is_dir
+        if !push_pidl_fs_item(mut buf, parts[i], is_dir) {
+            return 0
+        }
+    }
+    buf.push_u16_le(0u16)
+    let ptr = co_task_mem_alloc(mut state, buf.len())
     if ptr == 0 {
         return 0
     }
-    if !guest_wr_u16(ptr, item_cb.to_u16())
-        || !guest_write_bytes(ptr + 2, payload.view_of())
-        || !guest_wr_u16(ptr + item_cb, 0u16)
-    {
+    if !guest_write_bytes(ptr, buf.view_of()) {
         co_task_mem_free(mut state, ptr)
         return 0
     }
@@ -773,7 +870,7 @@ pub fn sh_get_special_folder_location(
         .Ok(p) => p
         .Err(hr) => return hr
     }
-    let pidl = alloc_pidl_for_path(mut state, win_path)
+    let pidl = alloc_pidl_for_path(mut state, win_path, true)
     if pidl == 0 {
         return E_OUTOFMEMORY
     }
@@ -814,7 +911,7 @@ pub fn sh_parse_display_name(
     let .Some(st) = vfs_stat_win_path(state, name) else {
         return win32_abi_core.hresult_from_win32(ERROR_FILE_NOT_FOUND)
     }
-    let pidl = alloc_pidl_for_path(mut state, name)
+    let pidl = alloc_pidl_for_path(mut state, name, st.kind == .Dir)
     if pidl == 0 {
         return E_OUTOFMEMORY
     }
@@ -840,10 +937,13 @@ pub fn il_create_from_path_w(
     let .Ok(path) = (try win32_rt_base.read_wstr_u16(psz_path, MAX_GUEST_WSTR_UNITS)) else {
         return 0
     }
-    if path.is_empty() || vfs_stat_win_path(state, path).is_none() {
+    if path.is_empty() {
         return 0
     }
-    alloc_pidl_for_path(mut state, path)
+    let .Some(st) = vfs_stat_win_path(state, path) else {
+        return 0
+    }
+    alloc_pidl_for_path(mut state, path, st.kind == .Dir)
 }
 
 /// `ILFree(pidl)` — frees a PIDL allocated via `CoTaskMemAlloc`.

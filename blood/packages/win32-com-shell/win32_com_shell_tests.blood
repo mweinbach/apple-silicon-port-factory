@@ -1344,14 +1344,30 @@ test "shell execute fail closed special folders pidls drag icons and aumid" {
         assert sh_get_special_folder_location(mut state, 0, CSIDL_WINDOWS.cast_signed(), ptr_va) == S_OK
         let pidl1 = guest_rd_u64(ptr_va) ?? 0
         assert pidl1 != 0
-        let cb1 = (guest_rd_u16(pidl1) ?? 0u16).to_u64()
-        assert cb1 > 2 && guest_rd_u16(pidl1 + cb1) == .Some(0u16)
-        assert get_wstr(pidl1 + 2) == "C:\\Windows"
+        // MyComputer (20B, 0x1F) -> Drive "C:\\" (25B, 0x2F) -> "Windows" dir (0x31) -> 0u16.
+        assert guest_rd_u16(pidl1) == .Some(20u16) && guest_rd_u8(pidl1 + 2) == .Some(0x1Fu8)
+        assert guest_rd_u16(pidl1 + 20) == .Some(25u16) && guest_rd_u8(pidl1 + 22) == .Some(0x2Fu8)
+        assert get_cstr(pidl1 + 23) == "C:\\"
+        let seg1_off: u64 = 45u64
+        let seg1_cb = (guest_rd_u16(pidl1 + seg1_off) ?? 0u16).to_u64()
+        assert seg1_cb > 22u64 && guest_rd_u8(pidl1 + seg1_off + 2) == .Some(0x31u8)
+        let ext1 = (guest_rd_u16(pidl1 + seg1_off + seg1_cb - 2) ?? 0u16).to_u64()
+        assert guest_rd_u32(pidl1 + seg1_off + ext1 + 4) == .Some(0xBEEF_0004u32)
+        assert get_wstr(pidl1 + seg1_off + ext1 + 20) == "Windows"
+        assert guest_rd_u16(pidl1 + seg1_off + seg1_cb) == .Some(0u16)
         il_free(mut state, pidl1)
 
         put_wstr(str_va, "C:\\alpha\\beta")
         let pidl2 = il_create_from_path_w(mut state, str_va)
-        assert pidl2 != 0 && get_wstr(pidl2 + 2) == "C:\\alpha\\beta"
+        assert pidl2 != 0 && guest_rd_u16(pidl2) == .Some(20u16) && guest_rd_u16(pidl2 + 20) == .Some(25u16)
+        let a_cb = (guest_rd_u16(pidl2 + 45) ?? 0u16).to_u64()
+        let a_ext = (guest_rd_u16(pidl2 + 45 + a_cb - 2) ?? 0u16).to_u64()
+        assert get_wstr(pidl2 + 45 + a_ext + 20) == "alpha"
+        let b_off = 45u64 + a_cb
+        let b_cb = (guest_rd_u16(pidl2 + b_off) ?? 0u16).to_u64()
+        let b_ext = (guest_rd_u16(pidl2 + b_off + b_cb - 2) ?? 0u16).to_u64()
+        assert get_wstr(pidl2 + b_off + b_ext + 20) == "beta"
+        assert guest_rd_u16(pidl2 + b_off + b_cb) == .Some(0u16)
         il_free(mut state, pidl2)
         put_wstr(str_va, "C:\\does_not_exist")
         assert il_create_from_path_w(mut state, str_va) == 0
@@ -1918,5 +1934,188 @@ test "oleaut32 VariantChangeType, VariantCopyInd, VT_ARRAY VariantCopy, and Safe
         assert variant_clear(mut state, vr) == S_OK
         assert variant_clear(mut state, vind) == S_OK
         assert state.live_bstr_count() == 0 && state.live_safearray_count() == 0
+    }
+}
+
+priv fn push_hook_log(log_va: u64, tag: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    let n = port_guest_mem.GuestMemSys.rd_u64(log_va)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64 + n * 16u64, tag)
+    port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64 + n * 16u64, val)
+    port_guest_mem.GuestMemSys.wr_u64(log_va, n + 1u64)
+}
+
+priv layer RecordingComShellHooks(
+    log_va: u64,
+    accept_release: bool,
+): ComShellHooks needs { port_guest_mem.GuestMemSys } {
+    fn on_apartment_changed(tid: u64, initialized: bool, is_mta: bool) {
+        let bits = (if initialized { 1u64 } else { 0u64 }) | (if is_mta { 2u64 } else { 0u64 })
+        push_hook_log(log_va, 1u64, (tid << 4u64) | bits)
+    }
+    fn release_unknown(unk_va: u64) -> bool {
+        push_hook_log(log_va, 2u64, unk_va)
+        accept_release
+    }
+    fn delete_gdi_object(hgdi: u64) -> bool {
+        push_hook_log(log_va, 3u64, hgdi)
+        true
+    }
+    fn delete_metafile(hmf: u64) -> bool {
+        push_hook_log(log_va, 4u64, hmf)
+        true
+    }
+    fn delete_enh_metafile(hemf: u64) -> bool {
+        push_hook_log(log_va, 5u64, hemf)
+        true
+    }
+}
+
+priv layer FixedGlobalMemHook(
+    log_va: u64,
+    locked_ptr: u64,
+    locked_sz: u64,
+): GlobalMemHook needs { port_guest_mem.GuestMemSys } {
+    fn global_alloc(_f: u32, _b: u64) -> Option<u64> { .None }
+    fn global_realloc(_h: u64, _b: u64, _f: u32) -> Option<u64> { .None }
+    fn global_lock(_h: u64) -> Option<u64> { .Some(locked_ptr) }
+    fn global_unlock(h: u64) -> bool { push_hook_log(log_va, 6u64, h); true }
+    fn global_size(_h: u64) -> Option<u64> { .Some(locked_sz) }
+    fn global_free(h: u64) -> bool { push_hook_log(log_va, 7u64, h); true }
+}
+
+test "IMalloc CoGetMalloc, known_size, BSTR prefix size, and ComShellHooks" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        BcryptRngSys,
+        ComRegistry.Empty,
+        std.sys.MemFs,
+    } {
+        std.sys.Fs.make_dir_all("/drive_c/tmp")?
+        std.sys.Fs.write("/drive_c/tmp/stg.bin", [1u8, 2u8, 3u8])?
+        let state = ComShellState.with_drive_c("/drive_c")?
+        defer state.destroy()
+        let page = port_guest_mem.vm_alloc(0, 4096, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096)).is_ok() }
+
+        provide { win32_rt_base.GuestIo.Direct } {
+            let out_va = page
+            let iid_va = page + 16
+            let qi_out = page + 32
+            assert dispatch_com_shell(mut state, "CoGetMalloc", Win64Args.from_host_call(0, out_va, 0, 0, 0))
+                == .Return(hresult_to_u32(E_INVALIDARG))
+            assert dispatch_com_shell(mut state, "CoGetMalloc", Win64Args.from_host_call(MEMCTX_TASK.to_u64(), out_va, 0, 0, 0))
+                == .Return(0)
+            let im = guest_rd_u64(out_va) ?? 0
+            assert im != 0
+            assert dispatch_com_shell(mut state, "CoGetMalloc", Win64Args.from_host_call(MEMCTX_TASK.to_u64(), out_va, 0, 0, 0))
+                == .Return(0)
+            assert guest_rd_u64(out_va) == .Some(im)
+            // Internal singleton/vtable are protected from free/realloc/known_size.
+            assert state.known_size(im).is_none()
+            co_task_mem_free(mut state, im)
+            assert co_task_mem_realloc(mut state, im, 64) == 0
+
+            // QueryInterface, AddRef, Release, Alloc, Realloc, GetSize, DidAlloc, HeapMinimize, Free.
+            assert guest_write_guid(iid_va, IID_IMALLOC)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 0, Win64Args.from_host_call(im, iid_va, qi_out, 0, 0))
+                == .Return(0)
+            assert guest_rd_u64(qi_out) == .Some(im)
+            assert guest_write_guid(iid_va, IID_ISTREAM)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 0, Win64Args.from_host_call(im, iid_va, qi_out, 0, 0))
+                == .Return(hresult_to_u32(E_NOINTERFACE))
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 1, Win64Args.from_host_call(im, 0, 0, 0, 0)) == .Return(1)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 2, Win64Args.from_host_call(im, 0, 0, 0, 0)) == .Return(1)
+            let p = match dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 3, Win64Args.from_host_call(im, 37, 0, 0, 0)) {
+                .Return64(v) => v
+                _ => 0u64
+            }
+            assert p != 0 && co_task_mem_size(state, p) == .Some(37)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 6, Win64Args.from_host_call(im, p, 0, 0, 0)) == .Return64(37)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 7, Win64Args.from_host_call(im, p, 0, 0, 0)) == .Return(1)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 7, Win64Args.from_host_call(im, 0, 0, 0, 0)) == .Return((-1i32).cast_unsigned())
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 7, Win64Args.from_host_call(im, page, 0, 0, 0)) == .Return(0)
+            let p2 = match dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 4, Win64Args.from_host_call(im, p, 96, 0, 0)) {
+                .Return64(v) => v
+                _ => 0u64
+            }
+            assert p2 != 0 && state.known_size(p2) == .Some(96)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 8, Win64Args.from_host_call(im, 0, 0, 0, 0)) == .Return(0)
+            assert dispatch_com_shell_by_id(mut state, ISTREAM_VTHUNK_ID_BASE + 5, Win64Args.from_host_call(im, p2, 0, 0, 0)) == .Return(0)
+            assert state.known_size(p2).is_none()
+
+            // Odd and even BSTR `bstr - 4` known_size returns `6 + padded`.
+            let b_odd = sys_alloc_string_byte_len(mut state, 0, 5)
+            assert b_odd != 0 && state.known_size(b_odd - 4) == .Some(12)
+            sys_free_string(mut state, b_odd)
+            let b_even = sys_alloc_string_byte_len(mut state, 0, 6)
+            assert b_even != 0 && state.known_size(b_even - 4) == .Some(12)
+            sys_free_string(mut state, b_even)
+
+            // ComShellHooks: apartment lifecycle, VariantClear, PropVariantClear, ReleaseStgMedium.
+            let log_va = page + 1024
+            port_guest_mem.GuestMemSys.wr_u64(log_va, 0u64)
+            let mfp_va = page + 128
+            assert guest_wr_u64(mfp_va + 16, 0x5555)
+            let med_va = page + 192
+            let var_va = page + 256
+            provide { FixedGlobalMemHook(log_va, mfp_va, 24), RecordingComShellHooks(log_va, true) } {
+                assert co_initialize_ex_for_thread_with_hooks(mut state, 77, 0, COINIT_MULTITHREADED) == S_OK
+                assert co_initialize_ex_for_thread_with_hooks(mut state, 77, 0, COINIT_MULTITHREADED) == S_FALSE
+                co_uninitialize_for_thread_with_hooks(mut state, 77)
+                co_uninitialize_for_thread_with_hooks(mut state, 77)
+
+                assert guest_wr_u16(var_va, VT_UNKNOWN) && guest_wr_u64(var_va + 8, 0x1111)
+                assert variant_clear_with_hooks(mut state, var_va) == S_OK
+                assert guest_rd_u16(var_va) == .Some(VT_EMPTY)
+                assert guest_wr_u16(var_va, VT_DISPATCH) && guest_wr_u64(var_va + 8, 0x2222)
+                assert prop_variant_clear_with_hooks(mut state, var_va) == S_OK
+
+                // TYMED_HGLOBAL (punk == 0)
+                assert guest_wr_u32(med_va, TYMED_HGLOBAL) && guest_wr_u64(med_va + 8, 0x3333) && guest_wr_u64(med_va + 16, 0)
+                release_stg_medium_with_hooks(mut state, med_va)
+                // TYMED_ISTORAGE with punk != 0 releases both data and punk.
+                assert guest_wr_u32(med_va, TYMED_ISTORAGE) && guest_wr_u64(med_va + 8, 0x4444) && guest_wr_u64(med_va + 16, 0x4445)
+                release_stg_medium_with_hooks(mut state, med_va)
+                // TYMED_GDI, TYMED_ENHMF, TYMED_MFPICT
+                assert guest_wr_u32(med_va, TYMED_GDI) && guest_wr_u64(med_va + 8, 0x6001) && guest_wr_u64(med_va + 16, 0)
+                release_stg_medium_with_hooks(mut state, med_va)
+                assert guest_wr_u32(med_va, TYMED_ENHMF) && guest_wr_u64(med_va + 8, 0x6002) && guest_wr_u64(med_va + 16, 0)
+                release_stg_medium_with_hooks(mut state, med_va)
+                assert guest_wr_u32(med_va, TYMED_MFPICT) && guest_wr_u64(med_va + 8, 0x6003) && guest_wr_u64(med_va + 16, 0)
+                release_stg_medium_with_hooks(mut state, med_va)
+                // TYMED_FILE deletes file when punk == 0 and frees owned filename buffer.
+                let fname = co_task_alloc_wstr(mut state, "C:\\tmp\\stg.bin")
+                assert fname != 0 && std.sys.Fs.exists("/drive_c/tmp/stg.bin")?
+                assert guest_wr_u32(med_va, TYMED_FILE) && guest_wr_u64(med_va + 8, fname) && guest_wr_u64(med_va + 16, 0)
+                release_stg_medium_with_hooks(mut state, med_va)
+                assert !std.sys.Fs.exists("/drive_c/tmp/stg.bin")? && state.known_size(fname).is_none()
+                // SafeArrayCreateVector(VT_UNKNOWN/VT_DISPATCH) sets FADF_HAVEIID + hidden IID;
+                // safe_array_destroy_with_hooks invokes ComShellHooks.release_unknown on elements.
+                let sa_u = safe_array_create_vector(mut state, VT_UNKNOWN, 0, 1)
+                assert sa_u != 0 && guest_rd_u16(sa_u + SAFEARRAY_OFF_FEATURES) == .Some(FADF_HAVEIID | FADF_UNKNOWN)
+                assert guest_read_guid(sa_u - SAFEARRAY_PREFIX_SIZE) == .Some(IID_IUNKNOWN)
+                let sa_u_data = guest_rd_u64(sa_u + SAFEARRAY_OFF_PVDATA) ?? 0
+                assert guest_wr_u64(sa_u_data, 0x7777)
+                assert safe_array_destroy_with_hooks(mut state, sa_u) == S_OK
+                let sa_d = safe_array_create_vector(mut state, VT_DISPATCH, 0, 1)
+                assert sa_d != 0 && guest_rd_u16(sa_d + SAFEARRAY_OFF_FEATURES) == .Some(FADF_HAVEIID | FADF_DISPATCH)
+                assert guest_read_guid(sa_d - SAFEARRAY_PREFIX_SIZE) == .Some(IID_IDISPATCH)
+                assert safe_array_destroy_with_hooks(mut state, sa_d) == S_OK
+            }
+            let want: [(u64, u64); 13] = [
+                (1u64, (77u64 << 4u64) | 3u64), (1u64, 77u64 << 4u64),
+                (2u64, 0x1111u64), (2u64, 0x2222u64),
+                (7u64, 0x3333u64),
+                (2u64, 0x4444u64), (2u64, 0x4445u64),
+                (3u64, 0x6001u64), (5u64, 0x6002u64),
+                (6u64, 0x6003u64), (4u64, 0x5555u64), (7u64, 0x6003u64),
+                (2u64, 0x7777u64),
+            ]
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 13u64
+            for i in 0u64..13u64 {
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64 + i * 16u64) == want[i].0
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64 + i * 16u64) == want[i].1
+            }
+        }
     }
 }

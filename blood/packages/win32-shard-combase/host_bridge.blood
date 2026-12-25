@@ -35,11 +35,14 @@ priv fn try_bridge_unleased_rpcrt4_b(
         win32_rpcrt4_b.DISPATCH_STRIDE,
         req.va,
     ) else { return .None }
+    if !wb_slot_owned_here(sh, SLOT_RPCRT4_B) { return .None }
+    if id == 128u32 {
+        // `NdrGetUserMarshalInfo` called re-entrantly from a `*_User*` callback
+        // reads only guest `USER_MARSHAL_CB` / `MIDL_STUB_MESSAGE` (plus `0x1100_1001`).
+        let rc = wb_ndr_marshal_info_unleased(req.rcx, wb_u32_lo(req.rdx), req.r8)
+        return .Some(port_wave_abi.WaveCallReply.continue_rax(rc))
+    }
     if id != 181u32 { return .None }
-    let raw_tid = port_guest_mem.GuestMemSys.thr_self_id()
-    let self_tid = if raw_tid == 0u64 { 1u64 } else { raw_tid }
-    let owned = sh.with { tbl => !tbl.is_destroying() && tbl.owner_tid(SLOT_RPCRT4_B) == self_tid }
-    if !owned { return .None }
     .Some(port_wave_abi.WaveCallReply.raise_exception(0x0000_06BEu32, 0u32, 0u32, 0u64, 0u64, 0u64, 0u64))
 }
 
@@ -51,9 +54,20 @@ priv fn bridge_rpcrt4_b(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveRpcrt4BHost(sh.share(), true) } {
+    wb_patch_ndr_tables(mut st)
+    let rep = provide { WaveRpcrt4BHost(sh.share(), true) } {
         dispatch_body_rpcrt4_b(mut st, req)
     }
+    if rep.status == port_wave_abi.WAVE_STATUS_CONTINUE {
+        if win32_rpcrt4_b.export_id_from_va(
+            win32_rpcrt4_b.DISPATCH_BASE, win32_rpcrt4_b.DISPATCH_STRIDE, req.va,
+        ) is .Some(id) {
+            if win32_rpcrt4_b.export_name_by_id(id) is .Some(nm) {
+                wb_ndr_msg_sync_after(nm, req.rcx, rep.rax)
+            }
+        }
+    }
+    rep
 }
 
 priv fn bridge_combase_core(

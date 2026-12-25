@@ -596,9 +596,9 @@ pub fn register_exports_table(
 }
 
 /// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`) or an
-/// `IStream` vtable slot ID (`ISTREAM_VTHUNK_ID_BASE..ISTREAM_VTHUNK_ID_BASE + 14`)
-/// using the active `win32_rt_base.GuestIo` and `GlobalMemHook` layers.
-pub fn dispatch_com_shell_by_id_with_io_and_global(
+/// `IStream`/`IMalloc` vtable slot ID using `GuestIo`, `GlobalMemHook`, and
+/// `ComShellHooks`.
+pub fn dispatch_com_shell_by_id_with_hooks(
     mut state: ComShellState,
     id: u32,
     args: Win64Args,
@@ -609,20 +609,28 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
     BcryptRngSys,
     ComRegistry,
     std.sys.Fs,
+    ComShellHooks,
 } {
     if id >= ISTREAM_VTHUNK_ID_BASE && id < ISTREAM_VTHUNK_ID_BASE + ISTREAM_VTHUNK_COUNT {
-        return dispatch_istream_slot_with_io_and_global(
-            mut state, id - ISTREAM_VTHUNK_ID_BASE, args,
-        )
+        let slot = id - ISTREAM_VTHUNK_ID_BASE
+        if slot < IMALLOC_VTHUNK_COUNT
+            && state.imalloc_obj_va != 0u64
+            && args.arg(0) == state.imalloc_obj_va
+        {
+            return dispatch_imalloc_slot(mut state, slot, args)
+        }
+        return dispatch_istream_slot_with_io_and_global(mut state, slot, args)
     }
     match id {
         // ole32.dll / combase.dll
-        EXP_CO_INITIALIZE => .Return(hresult_to_u32(co_initialize(mut state, args.arg(0))))
+        EXP_CO_INITIALIZE => .Return(hresult_to_u32(
+            co_initialize_ex_with_hooks(mut state, args.arg(0), COINIT_APARTMENTTHREADED),
+        ))
         EXP_CO_INITIALIZE_EX => .Return(hresult_to_u32(
-            co_initialize_ex(mut state, args.arg(0), args.u32(1)),
+            co_initialize_ex_with_hooks(mut state, args.arg(0), args.u32(1)),
         ))
         EXP_CO_UNINITIALIZE => {
-            co_uninitialize(mut state)
+            co_uninitialize_with_hooks(mut state)
             .Return(0)
         }
         EXP_CO_TASK_MEM_ALLOC => .Return64(co_task_mem_alloc(mut state, args.arg(0)))
@@ -652,7 +660,7 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
         EXP_IS_EQUAL_GUID => .Return(is_equal_guid(args.arg(0), args.arg(1)).cast_unsigned())
         EXP_CO_GET_CURRENT_PROCESS => .Return(co_get_current_process(mut state))
         EXP_PROP_VARIANT_CLEAR => .Return(hresult_to_u32(
-            prop_variant_clear(mut state, args.arg(0)),
+            prop_variant_clear_with_hooks(mut state, args.arg(0)),
         ))
 
         // oleaut32.dll
@@ -676,7 +684,7 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
             variant_init(args.arg(0))
             .Return(0)
         }
-        EXP_VARIANT_CLEAR => .Return(hresult_to_u32(variant_clear(mut state, args.arg(0))))
+        EXP_VARIANT_CLEAR => .Return(hresult_to_u32(variant_clear_with_hooks(mut state, args.arg(0))))
         EXP_VARIANT_COPY => .Return(hresult_to_u32(
             variant_copy(mut state, args.arg(0), args.arg(1)),
         ))
@@ -845,9 +853,9 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
         ))
 
         // ole32.dll / combase.dll additions
-        EXP_OLE_INITIALIZE => .Return(hresult_to_u32(ole_initialize(mut state, args.arg(0))))
+        EXP_OLE_INITIALIZE => .Return(hresult_to_u32(ole_initialize_with_hooks(mut state, args.arg(0))))
         EXP_OLE_UNINITIALIZE => {
-            ole_uninitialize(mut state)
+            ole_uninitialize_with_hooks(mut state)
             .Return(0)
         }
         EXP_CO_LOCK_OBJECT_EXTERNAL => .Return(hresult_to_u32(
@@ -860,13 +868,15 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
         EXP_CREATE_STREAM_ON_HGLOBAL => .Return(hresult_to_u32(
             create_stream_on_hglobal_with_global(mut state, args.arg(0), args.i32(1), args.arg(2)),
         ))
-        EXP_CO_GET_MALLOC => .Return(hresult_to_u32(co_get_malloc(args.u32(0), args.arg(1))))
+        EXP_CO_GET_MALLOC => .Return(hresult_to_u32(
+            co_get_malloc_with_state(mut state, args.u32(0), args.arg(1)),
+        ))
         EXP_REGISTER_DRAG_DROP => .Return(hresult_to_u32(
             register_drag_drop(state, args.arg(0), args.arg(1)),
         ))
         EXP_REVOKE_DRAG_DROP => .Return(hresult_to_u32(revoke_drag_drop(args.arg(0))))
         EXP_RELEASE_STG_MEDIUM => {
-            release_stg_medium(mut state, args.arg(0))
+            release_stg_medium_with_hooks(mut state, args.arg(0))
             .Return(0)
         }
 
@@ -921,7 +931,7 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
         EXP_SAFE_ARRAY_CREATE_VECTOR => .Return64(safe_array_create_vector(
             mut state, (args.u32(0) & 0xFFFFu32).to_u16(), args.i32(1), args.u32(2),
         ))
-        EXP_SAFE_ARRAY_DESTROY => .Return(hresult_to_u32(safe_array_destroy(mut state, args.arg(0))))
+        EXP_SAFE_ARRAY_DESTROY => .Return(hresult_to_u32(safe_array_destroy_with_hooks(mut state, args.arg(0))))
         EXP_SAFE_ARRAY_ACCESS_DATA => .Return(hresult_to_u32(
             safe_array_access_data(state, args.arg(0), args.arg(1)),
         ))
@@ -990,6 +1000,26 @@ pub fn dispatch_com_shell_by_id_with_io_and_global(
         ))
 
         _ => .Unimplemented
+    }
+}
+
+/// Dispatch an export by numeric ID (`0..COM_SHELL_UNIQUE_EXPORT_COUNT`) or an
+/// `IStream`/`IMalloc` vtable slot ID using `GuestIo`, `GlobalMemHook`, and
+/// `ComShellHooks.Noop`.
+pub fn dispatch_com_shell_by_id_with_io_and_global(
+    mut state: ComShellState,
+    id: u32,
+    args: Win64Args,
+) -> CallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    GlobalMemHook,
+    BcryptRngSys,
+    ComRegistry,
+    std.sys.Fs,
+} {
+    provide { ComShellHooks.Noop } {
+        dispatch_com_shell_by_id_with_hooks(mut state, id, args)
     }
 }
 

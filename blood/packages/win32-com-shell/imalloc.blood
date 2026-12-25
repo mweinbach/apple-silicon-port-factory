@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room MIT/Apache-2.0 decoupled `ComShellHooks` service, `CoTaskMem`
+/// size query, and 9-slot singleton `IMalloc` COM vtable (`CoGetMalloc`).
+///
+/// The `IMalloc` vtable reuses `ISTREAM_VTHUNK_BASE + slot * ISTREAM_VTHUNK_STRIDE`
+/// (`slot = 0..9`) on `PROT_RW` `ComShellState.heap` memory (never executable
+/// pages) and dispatches on `this == state.imalloc_obj_va`.
+namespace win32_com_shell
+
+/// Canonical `IID_IMalloc` (`{00000002-0000-0000-C000-000000000046}`).
+pub const IID_IMALLOC: port_bytes.Guid = port_bytes.Guid {
+    data1: 2
+    data2: 0
+    data3: 0
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
+
+/// Number of vtable slots in `IMalloc` (`IUnknown` 3 + `IMalloc` 6).
+pub const IMALLOC_VTHUNK_COUNT: u32 = 9
+
+priv const IMALLOC_OBJ_SIZE: u64 = 16
+priv const IMALLOC_VTBL_BYTES: u64 = 9 * 8
+
+/// Optional additive hooks invoked by `*_with_hooks` entry points when a host
+/// runner wants apartment-change notifications, external COM interface release,
+/// or GDI/metafile deletion without introducing cross-package cycles.
+///
+/// Embedding runners holding `SLOT_COM` during dispatch should queue side
+/// effects and drain them after releasing `SLOT_COM` to avoid re-entrancy.
+pub service ComShellHooks default ComShellHooks.Noop {
+    fn on_apartment_changed(tid: u64, initialized: bool, is_mta: bool)
+    fn release_unknown(unk_va: u64) -> bool
+    fn delete_gdi_object(hgdi: u64) -> bool
+    fn delete_metafile(hmf: u64) -> bool
+    fn delete_enh_metafile(hemf: u64) -> bool
+}
+
+/// Default no-op `ComShellHooks` layer (preserves fail-closed standalone behavior).
+pub layer ComShellHooks.Noop: ComShellHooks {
+    fn on_apartment_changed(_tid: u64, _initialized: bool, _is_mta: bool) {}
+    fn release_unknown(_unk_va: u64) -> bool { false }
+    fn delete_gdi_object(_hgdi: u64) -> bool { false }
+    fn delete_metafile(_hmf: u64) -> bool { false }
+    fn delete_enh_metafile(_hemf: u64) -> bool { false }
+}
+
+priv fn is_internal_com_alloc(state: ComShellState, pv: u64) -> bool {
+    pv != 0u64 && (pv == state.imalloc_obj_va || pv == state.imalloc_vtbl_va || pv == state.istream_vtbl_va)
+}
+
+/// Return the known allocation size in bytes for `pv` if owned by `state.heap`
+/// (excluding internal COM singleton/vtable blocks), or the remaining byte
+/// extent `total - 12` when `pv` points at the 4-byte length prefix (`bstr - 4`)
+/// of a live `BSTR` tracked by `state`.
+pub fn ComShellState.known_size(
+    state: ComShellState,
+    pv: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if pv == 0u64 || state.destroyed || is_internal_com_alloc(state, pv) {
+        return .None
+    }
+    if (try state.heap.size(pv)) is .Ok(sz) {
+        return .Some(sz)
+    }
+    let prefix_off = BSTR_HEADER_SIZE - BSTR_LEN_PREFIX_OFFSET
+    if pv >= prefix_off {
+        let bstr = pv + BSTR_LEN_PREFIX_OFFSET
+        if state.bstr_ptrs.contains(bstr) {
+            if (try state.heap.size(pv - prefix_off)) is .Ok(total) && total >= prefix_off {
+                return .Some(total - prefix_off)
+            }
+        }
+    }
+    .None
+}
+
+/// Return the known byte size of `pv` in `state`'s COM task heap (or `bstr - 4`
+/// for a tracked `BSTR`).
+pub fn co_task_mem_size(
+    state: ComShellState,
+    pv: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    state.known_size(pv)
+}
+
+priv fn ensure_imalloc_singleton(
+    mut state: ComShellState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if state.destroyed {
+        return .None
+    }
+    if state.imalloc_obj_va != 0u64 && state.imalloc_vtbl_va != 0u64 {
+        return .Some(state.imalloc_obj_va)
+    }
+    let vtbl = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, IMALLOC_VTBL_BYTES)).ok() ?? 0u64
+    if vtbl == 0u64 {
+        return .None
+    }
+    for i in 0u32..IMALLOC_VTHUNK_COUNT {
+        let thunk = ISTREAM_VTHUNK_BASE + i.to_u64() * ISTREAM_VTHUNK_STRIDE
+        if !guest_wr_u64(vtbl + i.to_u64() * 8u64, thunk) {
+            let _ = (try state.heap.free(vtbl)).is_ok()
+            return .None
+        }
+    }
+    let obj = (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, IMALLOC_OBJ_SIZE)).ok() ?? 0u64
+    if obj == 0u64 {
+        let _ = (try state.heap.free(vtbl)).is_ok()
+        return .None
+    }
+    if !guest_wr_u64(obj, vtbl) {
+        let _ = (try state.heap.free(obj)).is_ok()
+        let _ = (try state.heap.free(vtbl)).is_ok()
+        return .None
+    }
+    state.imalloc_vtbl_va = vtbl
+    state.imalloc_obj_va = obj
+    .Some(obj)
+}
+
+/// `CoGetMalloc(dwMemContext, ppMalloc)` returning the process-wide `IMalloc`
+/// task-allocator singleton backed by `state.heap`.
+pub fn co_get_malloc_with_state(
+    mut state: ComShellState,
+    dw_mem_context: u32,
+    pp_malloc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if pp_malloc == 0u64 || !guest_wr_u64(pp_malloc, 0u64) {
+        return E_INVALIDARG
+    }
+    if dw_mem_context != MEMCTX_TASK {
+        return E_INVALIDARG
+    }
+    let .Some(obj) = ensure_imalloc_singleton(mut state) else {
+        return E_OUTOFMEMORY
+    }
+    if !guest_wr_u64(pp_malloc, obj) {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+priv fn imalloc_query_interface(
+    state: ComShellState,
+    this_va: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { win32_rt_base.GuestIo } {
+    if ppv == 0u64 || !guest_wr_u64(ppv, 0u64) {
+        return E_POINTER
+    }
+    if state.imalloc_obj_va == 0u64 || this_va != state.imalloc_obj_va {
+        return E_INVALIDARG
+    }
+    let .Some(iid) = guest_read_guid(riid) else {
+        return E_INVALIDARG
+    }
+    if iid == IID_IUNKNOWN || iid == IID_IMALLOC {
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn dispatch_imalloc_slot(
+    mut state: ComShellState,
+    slot: u32,
+    args: Win64Args,
+) -> CallOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    match slot {
+        0u32 => .Return(hresult_to_u32(
+            imalloc_query_interface(state, args.arg(0), args.arg(1), args.arg(2)),
+        ))
+        1u32 => .Return(1u32)
+        2u32 => .Return(1u32)
+        3u32 => .Return64(co_task_mem_alloc(mut state, args.arg(1)))
+        4u32 => .Return64(co_task_mem_realloc(mut state, args.arg(1), args.arg(2)))
+        5u32 => {
+            co_task_mem_free(mut state, args.arg(1))
+            .Return(0u32)
+        }
+        6u32 => .Return64(state.known_size(args.arg(1)) ?? std.u64.MAX)
+        7u32 => {
+            let pv = args.arg(1)
+            let res: i32 = if pv == 0u64 {
+                -1i32
+            } else if state.known_size(pv).is_some() {
+                1i32
+            } else {
+                0i32
+            }
+            .Return(res.cast_unsigned())
+        }
+        8u32 => .Return(0u32)
+        _ => .Unimplemented
+    }
+}

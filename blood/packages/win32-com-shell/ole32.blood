@@ -235,6 +235,56 @@ pub fn co_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMem
     co_uninitialize_for_thread(mut state, current_tid())
 }
 
+/// `CoInitializeEx` scoped to `tid`, firing `ComShellHooks.on_apartment_changed`
+/// on first initialization (`S_OK`).
+pub fn co_initialize_ex_for_thread_with_hooks(
+    mut state: ComShellState,
+    tid: u64,
+    pv_reserved: u64,
+    dw_co_init: u32,
+) -> i32 needs { ComShellHooks } {
+    let hr = co_initialize_ex_for_thread(mut state, tid, pv_reserved, dw_co_init)
+    if hr == S_OK {
+        ComShellHooks.on_apartment_changed(tid, true, (dw_co_init & COINIT_APARTMENTTHREADED) == 0u32)
+    }
+    hr
+}
+
+/// `CoUninitialize` scoped to `tid`, firing `ComShellHooks.on_apartment_changed`
+/// when `tid`'s apartment refcount drops to zero.
+pub fn co_uninitialize_for_thread_with_hooks(
+    mut state: ComShellState,
+    tid: u64,
+) needs { ComShellHooks } {
+    if state.destroyed {
+        return
+    }
+    let was_last = match state.apartments.lookup(tid) {
+        .Some(entry) => entry.refcount <= 1
+        .None => false
+    }
+    co_uninitialize_for_thread(mut state, tid)
+    if was_last {
+        ComShellHooks.on_apartment_changed(tid, false, false)
+    }
+}
+
+/// `CoInitializeEx(pvReserved, dwCoInit)` for the calling thread with `ComShellHooks`.
+pub fn co_initialize_ex_with_hooks(
+    mut state: ComShellState,
+    pv_reserved: u64,
+    dw_co_init: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    co_initialize_ex_for_thread_with_hooks(mut state, current_tid(), pv_reserved, dw_co_init)
+}
+
+/// `CoUninitialize()` for the calling thread with `ComShellHooks`.
+pub fn co_uninitialize_with_hooks(
+    mut state: ComShellState,
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    co_uninitialize_for_thread_with_hooks(mut state, current_tid())
+}
+
 // ---------------------------------------------------------------------------
 // COM task memory allocator
 // ---------------------------------------------------------------------------
@@ -266,6 +316,9 @@ pub fn co_task_mem_realloc(
     if pv == 0 {
         return co_task_mem_alloc(mut state, cb)
     }
+    if is_internal_com_alloc(state, pv) {
+        return 0
+    }
     if cb == 0 {
         co_task_mem_free(mut state, pv)
         return 0
@@ -278,7 +331,7 @@ pub fn co_task_mem_free(
     mut state: ComShellState,
     pv: u64,
 ) needs { port_guest_mem.GuestMemSys } {
-    if pv == 0 || state.destroyed {
+    if pv == 0 || state.destroyed || is_internal_com_alloc(state, pv) {
         return
     }
     if (try state.heap.free(pv)).is_err() {
@@ -745,6 +798,28 @@ pub fn prop_variant_clear(
     prop_variant_clear_depth(mut state, pvar, 0u32)
 }
 
+/// `PropVariantClear(pvar)` delegating non-null `VT_UNKNOWN` / `VT_DISPATCH`
+/// teardown to `ComShellHooks.release_unknown` (returns `E_NOTIMPL` if declined).
+pub fn prop_variant_clear_with_hooks(
+    mut state: ComShellState,
+    pvar: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    let hr = prop_variant_clear_depth(mut state, pvar, 0u32)
+    if hr != E_NOTIMPL || pvar == 0 || !is_valid_guest_span(pvar, PROPVARIANT_SIZE) {
+        return hr
+    }
+    let vt = guest_rd_u16(pvar) ?? VT_EMPTY
+    if vt != VT_UNKNOWN && vt != VT_DISPATCH {
+        return hr
+    }
+    let punk = guest_rd_u64(pvar + VARIANT_OFF_DATA) ?? 0
+    if punk != 0 && ComShellHooks.release_unknown(punk) {
+        let _ = guest_zero(pvar, PROPVARIANT_SIZE)
+        return S_OK
+    }
+    E_NOTIMPL
+}
+
 priv fn prop_variant_clear_depth(
     mut state: ComShellState,
     pvar: u64,
@@ -869,6 +944,11 @@ pub const STGMEDIUM_SIZE: u64 = 24
 pub const TYMED_NULL: u32 = 0
 pub const TYMED_HGLOBAL: u32 = 1
 pub const TYMED_FILE: u32 = 2
+pub const TYMED_ISTREAM: u32 = 4
+pub const TYMED_ISTORAGE: u32 = 8
+pub const TYMED_GDI: u32 = 16
+pub const TYMED_MFPICT: u32 = 32
+pub const TYMED_ENHMF: u32 = 64
 
 /// `OleInitialize(pvReserved)` — initializes STA COM apartment on calling thread.
 pub fn ole_initialize(
@@ -881,6 +961,21 @@ pub fn ole_initialize(
 /// `OleUninitialize()` — releases STA COM apartment on calling thread.
 pub fn ole_uninitialize(mut state: ComShellState) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     co_uninitialize(mut state)
+}
+
+/// `OleInitialize(pvReserved)` with `ComShellHooks`.
+pub fn ole_initialize_with_hooks(
+    mut state: ComShellState,
+    pv_reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    co_initialize_ex_with_hooks(mut state, pv_reserved, COINIT_APARTMENTTHREADED)
+}
+
+/// `OleUninitialize()` with `ComShellHooks`.
+pub fn ole_uninitialize_with_hooks(
+    mut state: ComShellState,
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    co_uninitialize_with_hooks(mut state)
 }
 
 /// `CoLockObjectExternal(pUnk, fLock, fLastUnlockReleases)` — honest `E_NOTIMPL`
@@ -985,5 +1080,107 @@ pub fn release_stg_medium(
         }
         let _ = guest_wr_u32(pmedium, TYMED_NULL)
         let _ = guest_wr_u64(pmedium + 8, 0u64)
+    }
+}
+
+/// `ReleaseStgMedium(pmedium)` supporting all standard `TYMED_*` media kinds
+/// (`HGLOBAL`, `FILE`, `ISTREAM`, `ISTORAGE`, `GDI`, `MFPICT`, `ENHMF`) and
+/// `pUnkForRelease` via `GlobalMemHook`, `std.sys.Fs`, and `ComShellHooks`.
+///
+/// Clears all `STGMEDIUM` fields before invoking any release callback.
+/// `TYMED_ISTREAM` and `TYMED_ISTORAGE` release their own interface reference
+/// even when `pUnkForRelease` is non-null, and `TYMED_FILE` frees an owned
+/// task-memory filename buffer regardless of whether `pUnkForRelease` is null.
+pub fn release_stg_medium_with_hooks(
+    mut state: ComShellState,
+    pmedium: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    GlobalMemHook,
+    std.sys.Fs,
+    ComShellHooks,
+} {
+    if pmedium == 0u64 || !probe_guest_span(pmedium, STGMEDIUM_SIZE, true) {
+        return
+    }
+    let tymed = guest_rd_u32(pmedium) ?? TYMED_NULL
+    let data = guest_rd_u64(pmedium + 8u64) ?? 0u64
+    let punk = guest_rd_u64(pmedium + 16u64) ?? 0u64
+    let _ = guest_wr_u32(pmedium, TYMED_NULL)
+    let _ = guest_wr_u64(pmedium + 8u64, 0u64)
+    let _ = guest_wr_u64(pmedium + 16u64, 0u64)
+    if data != 0u64 {
+        if tymed == TYMED_HGLOBAL {
+            if punk == 0u64 && !GlobalMemHook.global_free(data) {
+                co_task_mem_free(mut state, data)
+            }
+        } else if tymed == TYMED_FILE {
+            if punk == 0u64 && !state.destroyed {
+                if guest_read_wstr_units(data, MAX_GUEST_LONG_WSTR_UNITS).is_some() {
+                    if (try win32_rt_base.read_wstr_u16(data, MAX_GUEST_LONG_WSTR_UNITS)) is .Ok(path) {
+                        if !path.is_empty() && !path.starts_with("\\\\") {
+                            if (try state.vfs.resolve_case_insensitive(path)) is .Ok(host) {
+                                if (try std.sys.Fs.stat(host)) is .Ok(st) && st.kind != .Dir {
+                                    let _ = (try std.sys.Fs.remove(host)).is_ok()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if state.known_size(data).is_some() {
+                co_task_mem_free(mut state, data)
+            }
+        } else if tymed == TYMED_ISTREAM {
+            if !istream_release_local(mut state, data) {
+                let _ = ComShellHooks.release_unknown(data)
+            }
+        } else if tymed == TYMED_ISTORAGE {
+            let _ = ComShellHooks.release_unknown(data)
+        } else if tymed == TYMED_GDI {
+            if punk == 0u64 {
+                let _ = ComShellHooks.delete_gdi_object(data)
+            }
+        } else if tymed == TYMED_ENHMF {
+            if punk == 0u64 {
+                let _ = ComShellHooks.delete_enh_metafile(data)
+            }
+        } else if tymed == TYMED_MFPICT {
+            if punk == 0u64 {
+                if GlobalMemHook.global_lock(data) is .Some(ptr) && ptr != 0u64 {
+                    let has_hdr = match GlobalMemHook.global_size(data) {
+                        .Some(sz) => sz >= 24u64
+                        .None => false
+                    }
+                    let hmf = if has_hdr { guest_rd_u64(ptr + 16u64) ?? 0u64 } else { 0u64 }
+                    let _ = GlobalMemHook.global_unlock(data)
+                    if hmf != 0u64 {
+                        let _ = ComShellHooks.delete_metafile(hmf)
+                    }
+                }
+                let _ = GlobalMemHook.global_free(data)
+            }
+        }
+    }
+    if punk != 0u64 {
+        if !istream_release_local(mut state, punk) && punk != state.imalloc_obj_va {
+            let _ = ComShellHooks.release_unknown(punk)
+        }
+    }
+}
+
+/// `ReleaseStgMedium(pmedium)` using `GlobalMemHook`, `std.sys.Fs`, and `ComShellHooks.Noop`.
+pub fn release_stg_medium_with_global(
+    mut state: ComShellState,
+    pmedium: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    GlobalMemHook,
+    std.sys.Fs,
+} {
+    provide { ComShellHooks.Noop } {
+        release_stg_medium_with_hooks(mut state, pmedium)
     }
 }

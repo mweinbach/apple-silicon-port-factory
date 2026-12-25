@@ -1,0 +1,927 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared-handle (`0x1701..0x1703`), PE-export resolution, `IMalloc::GetSize`,
+/// `VariantClear` COM-interface fallback, WDTP marshaling, and FTM wire hooks
+/// for `win32_shard_ole`.
+namespace win32_shard_ole
+
+priv const WOLE_E_NOINTERFACE: i32 = -0x7FFF_BFFEi32
+priv const WOLE_CO_E_NOT_SUPPORTED: i32 = -0x7FFF_BFDFi32
+priv const WOLE_CO_E_OBJNOTCONNECTED: i32 = -0x7FFB_FE03i32
+priv const WOLE_RPC_E_INVALID_OBJREF: i32 = -0x7FFE_FEE3i32
+priv const WOLE_STG_E_READFAULT: i32 = -0x7FFC_FFE2i32
+priv const WOLE_STG_E_MEDIUMFULL: i32 = -0x7FFC_FF90i32
+priv const WOLE_RPC_E_OBJNOTCONNECTED_U32: u32 = 0x8004_01FDu32
+priv const WOLE_RPC_OUT_OF_MEMORY_U32: u32 = 14u32
+
+// Disjoint `0x1701..0x1703` shared-handle kind IDs in the `0x0D00_10xx` range.
+priv const WOLE_KIND_IMALLOC: u64 = 0x0D00_1000u64
+priv const WOLE_KIND_WDTP_BATCH: u64 = 0x0D00_1001u64
+priv const WOLE_KIND_FTM_PACKET: u64 = 0x0D00_1002u64
+priv const WOLE_KIND_WDTP_CHUNK: u64 = 0x0D00_1003u64
+
+priv const WOLE_WDTP_OBJREF_BYTES: u64 = 68u64
+priv const WOLE_WDTP_PACKET_BYTES: u64 = 76u64
+priv const WOLE_WDTP_CHUNK_ITEMS: u64 = 60u64 // 60 * 68 = 4080 <= WAVE_MAX_SHARED_EXTRA (4096)
+priv const WOLE_WDTP_MAX_CHUNKS: u64 = 65535u64
+priv const WOLE_FTM_DATA_BYTES: u64 = 28u64
+priv const WOLE_SHARED_MAX_EXTRA: u64 = 4096u64
+
+priv const WOLE_VT_DISPATCH: u16 = 9u16
+priv const WOLE_VT_UNKNOWN: u16 = 13u16
+priv const WOLE_MEMCTX_TASK: u64 = 1u64
+priv const WOLE_MSHCTX_INPROC: u32 = 3u32
+priv const WOLE_MSHCTX_CROSSCTX: u32 = 4u32
+priv const WOLE_MSHLFLAGS_TABLESTRONG: u32 = 1u32
+priv const WOLE_MSHLFLAGS_TABLEWEAK: u32 = 2u32
+
+priv const WOLE_C0_46: [u8; 8] = [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+priv const WOLE_IID_INO_MARSHAL: [u8; 16] = [
+    0x1Bu8, 0x69u8, 0xC8u8, 0xECu8, 0xDBu8, 0xC1u8, 0xC0u8, 0x4Du8,
+    0x85u8, 0x5Eu8, 0x65u8, 0xF6u8, 0xC5u8, 0x51u8, 0xAFu8, 0x49u8,
+]
+priv const WOLE_IID_IUNKNOWN_BYTES: [u8; 16] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8,
+]
+
+// ---------------------------------------------------------------------------
+// Shared-handle (`0x1701..0x1703`) helpers
+// ---------------------------------------------------------------------------
+
+priv fn wole_shared_register(
+    kind: u64,
+    key: u64,
+    native_val: u64,
+    flags: u64,
+    extra: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if extra.len() > WOLE_SHARED_MAX_EXTRA { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = native_val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, extra, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wole_shared_lookup(
+    kind: u64,
+    key: u64,
+    cap_hint: u64,
+) -> Option<(u64, u64, Vec<u8>)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap = if cap_hint > WOLE_SHARED_MAX_EXTRA { WOLE_SHARED_MAX_EXTRA } else { cap_hint }
+    for _ in 0u32..2u32 {
+        let out = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = kind
+        req.a1 = key
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n == 0u64 { return .Some((rep.r0, rep.r1, [])) }
+            if n > out.len() { return .None }
+            let trimmed: Vec<u8> = Vec.with_capacity(n)
+            for i in 0u64..n { trimmed.push(out[i]) }
+            return .Some((rep.r0, rep.r1, move trimmed))
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+            let need = rep.out_len.to_u64()
+            if need > cap && need <= WOLE_SHARED_MAX_EXTRA {
+                cap = need
+                continue
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn wole_shared_remove(
+    kind: u64,
+    key: u64,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some((rep.r0, rep.r1))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PE export VA, `IMalloc::GetSize`, and `VariantClear` COM fallback
+// ---------------------------------------------------------------------------
+
+priv fn wole_dll_pe_export_va(
+    dll: str,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dll.is_empty() || name.is_empty() { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let mod_bytes = std.bytes.of_str(dll)
+    let mreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+    mreq.subop = 4u64
+    let mrep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let mrc = port_wave_abi.host_call_bufs(mut mreq, mut mrep, mod_bytes.view_of(), mut empty)
+    if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 || mrep.r2 == 0u64 {
+        return 0u64
+    }
+    let cname = wole_stage_cstr(name)
+    if cname == 0u64 { return 0u64 }
+    defer wole_scratch_free(cname)
+    wole_op_u64(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, [mrep.r0, cname]) ?? 0u64
+}
+
+priv fn wole_get_imalloc_cached() -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wole_shared_lookup(WOLE_KIND_IMALLOC, 0u64, 0u64) is .Some((obj, get_sz, _)) {
+        if obj != 0u64 && get_sz != 0u64 { return .Some((obj, get_sz)) }
+    }
+    let sc = wole_scratch_alloc(8u64)
+    if sc == 0u64 { return .None }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+    let hr = wole_op_i32(
+        port_wave_abi.WAVE_OP_CO_APARTMENT_OP,
+        4u64,
+        [WOLE_MEMCTX_TASK, sc],
+        WOLE_E_NOTIMPL,
+    )
+    if hr < 0i32 { return .None }
+    let obj = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let .Some(get_sz) = wole_read_com_slot(obj, 6u64) else { return .None }
+    let empty: [u8; 0] = []
+    let _ = wole_shared_register(WOLE_KIND_IMALLOC, 0u64, obj, get_sz, empty)
+    .Some((obj, get_sz))
+}
+
+priv fn wole_cotask_size(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr <= 0xFFFFu64 || ptr >= 0xFFFF_0000_0000_0000u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((obj, get_sz)) = wole_get_imalloc_cached() else { return .None }
+    let .Some(sz) = wole_dispatch_va(sh, get_sz, [obj, ptr]) else { return .None }
+    if sz == std.u64.MAX { .None } else { .Some(sz) }
+}
+
+priv fn wole_variant_clear(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    var_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let hr = wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, [var_va], WOLE_E_NOTIMPL)
+    if hr != WOLE_E_NOTIMPL || var_va == 0u64 { return hr }
+    if !wole_probe_or_direct(var_va, 24u64, true) { return WOLE_E_INVALIDARG }
+    let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
+    if vt != WOLE_VT_UNKNOWN && vt != WOLE_VT_DISPATCH { return hr }
+    let punk = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+    if punk == 0u64 {
+        port_guest_mem.GuestMemSys.zero(var_va, 24u64)
+        return WOLE_S_OK
+    }
+    let .Some(rel_va) = wole_read_com_slot(punk, 2u64) else { return WOLE_E_INVALIDARG }
+    if !wole_is_valid_cb(rel_va) { return WOLE_E_INVALIDARG }
+    port_guest_mem.GuestMemSys.zero(var_va, 24u64)
+    wole_com_release(sh, punk)
+    WOLE_S_OK
+}
+
+// ---------------------------------------------------------------------------
+// GUID / byte helpers & COM `QueryInterface`
+// ---------------------------------------------------------------------------
+
+priv fn wole_ob_guid_bytes(g: win32_oleaut32_b.Guid) -> [u8; 16] {
+    let b: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut b, 0u64, g.d1)
+    std.bytes.store_u16_le_slice(mut b, 4u64, g.d2)
+    std.bytes.store_u16_le_slice(mut b, 6u64, g.d3)
+    for i in 0u64..8u64 { b[8u64 + i] = g.d4[i] }
+    b
+}
+
+priv fn wole_pb_guid_bytes(g: port_bytes.Guid) -> [u8; 16] {
+    g.to_le_bytes()
+}
+
+priv fn wole_guid16_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn wole_rd_u64_le(b: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(b, off)
+}
+
+priv fn wole_com_qi(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if obj_va == 0u64 { return (WOLE_E_NOINTERFACE, 0u64) }
+    let sc = wole_scratch_alloc(24u64)
+    if sc == 0u64 { return (WOLE_E_OUTOFMEMORY, 0u64) }
+    defer wole_scratch_free(sc)
+    let _ = wole_wr_bytes(sc, iid)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let .Some(hr_u) = wole_call_com_slot(sh, obj_va, 0u64, [sc, sc + 16u64]) else {
+        return (WOLE_E_NOINTERFACE, 0u64)
+    }
+    let hr = wole_i32(hr_u)
+    let out = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
+    if hr >= 0i32 && out == 0u64 { (WOLE_E_NOINTERFACE, 0u64) } else { (hr, out) }
+}
+
+// ---------------------------------------------------------------------------
+// WDTP (`WdtpInterfacePointer`) bridging via `combase.dll!Co*Marshal*`
+// ---------------------------------------------------------------------------
+
+priv fn wole_wdtp_ctx(flags_va: u64) -> Result<u32, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if flags_va == 0u64 || !wole_probe_or_direct(flags_va, 4u64, false) {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let ctx = port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32
+    if ctx != WOLE_MSHCTX_INPROC && ctx != WOLE_MSHCTX_CROSSCTX {
+        return .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+    .Ok(ctx)
+}
+
+priv fn wole_wdtp_validate_obj_slots(obj_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if obj_va == 0u64 { return .Err(WOLE_RPC_X_BAD_STUB_DATA) }
+    let .Some(add_va) = wole_read_com_slot(obj_va, 1u64) else { return .Err(WOLE_RPC_X_BAD_STUB_DATA) }
+    let .Some(rel_va) = wole_read_com_slot(obj_va, 2u64) else { return .Err(WOLE_RPC_X_BAD_STUB_DATA) }
+    if !wole_is_valid_cb(add_va) || !wole_is_valid_cb(rel_va) {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    .Ok(())
+}
+
+priv fn wole_wdtp_release_objref(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    objref: [u8],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if objref.is_empty() { return }
+    let .Some(stm) = o32b_stream_from_packet(sh, objref) else { return }
+    defer wole_com_release(sh, stm)
+    let _ = wole_call_exp(sh, "combase.dll", "CoReleaseMarshalData", [stm])
+}
+
+priv fn wole_wdtp_release_objrefs(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    raw: [u8],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let off: u64 = 0u64
+    while off + WOLE_WDTP_OBJREF_BYTES <= raw.len() {
+        wole_wdtp_release_objref(sh, raw[off..off + WOLE_WDTP_OBJREF_BYTES])
+        off += WOLE_WDTP_OBJREF_BYTES
+    }
+}
+
+priv fn wole_wdtp_marshal_one(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ctx: u32,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> Result<[u8; 68], u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wole_wdtp_validate_obj_slots(obj_va)?
+    let empty: [u64; 0] = []
+    if wole_call_com_slot(sh, obj_va, 1u64, empty).is_none() {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    defer wole_com_release(sh, obj_va)
+    let (shr, stm) = wole_create_stream_hglobal(0u64, true)
+    if shr < 0i32 || stm == 0u64 {
+        return .Err(if shr < 0i32 { shr.cast_unsigned() } else { WOLE_RPC_OUT_OF_MEMORY_U32 })
+    }
+    defer wole_com_release(sh, stm)
+    let sc = wole_scratch_alloc(96u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    let _ = wole_wr_bytes(sc, iid)
+    let margs: [u64; 6] = [stm, sc, obj_va, ctx.to_u64(), 0u64, 0u64]
+    let mhr = wole_call_exp_i32(sh, "combase.dll", "CoMarshalInterface", margs, WOLE_CO_E_NOT_SUPPORTED)
+    if mhr < 0i32 { return .Err(mhr.cast_unsigned()) }
+    // Query current stream length via Seek(0, STREAM_SEEK_CUR), then rewind.
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let s1 = wole_call_com_slot(sh, stm, 5u64, [0u64, 1u64, sc + 16u64])
+    let written = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let _ = wole_call_com_slot(sh, stm, 5u64, [0u64, 0u64, 0u64])
+    if s1.is_none() || written != WOLE_WDTP_OBJREF_BYTES {
+        let _ = wole_call_exp(sh, "combase.dll", "CoReleaseMarshalData", [stm])
+        return .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sc + 16u64, 0u32)
+    let rr = wole_call_com_slot(sh, stm, 3u64, [sc + 24u64, WOLE_WDTP_OBJREF_BYTES, sc + 16u64])
+    let got = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64).to_u64()
+    if rr is .Some(rhr_u) && wole_i32(rhr_u) >= 0i32 && got == WOLE_WDTP_OBJREF_BYTES {
+        let out: [u8; 68] = [0u8; 68]
+        for i in 0u64..WOLE_WDTP_OBJREF_BYTES {
+            out[i] = port_guest_mem.GuestMemSys.rd_u8(sc + 24u64 + i)
+        }
+        return .Ok(out)
+    }
+    let _ = wole_call_com_slot(sh, stm, 5u64, [0u64, 0u64, 0u64])
+    let _ = wole_call_exp(sh, "combase.dll", "CoReleaseMarshalData", [stm])
+    .Err(WOLE_RPC_X_BAD_STUB_DATA)
+}
+
+priv fn wole_wdtp_unmarshal_one(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flags_va: u64,
+    payload_va: u64,
+    iid: [u8; 16],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ctx = wole_wdtp_ctx(flags_va)?
+    if payload_va == 0u64 || !wole_probe_or_direct(payload_va, WOLE_WDTP_PACKET_BYTES, false) {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let c0 = port_guest_mem.GuestMemSys.rd_u32(payload_va)
+    let c1 = port_guest_mem.GuestMemSys.rd_u32(payload_va + 4u64)
+    if c0 != 68u32 || c1 != 68u32 {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let objref: [u8; 68] = [0u8; 68]
+    for i in 0u64..WOLE_WDTP_OBJREF_BYTES {
+        objref[i] = port_guest_mem.GuestMemSys.rd_u8(payload_va + 8u64 + i)
+    }
+    let wire_iid: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { wire_iid[i] = objref[8u64 + i] }
+    if !wole_guid16_eq(wire_iid, iid) {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let .Some(stm) = o32b_stream_from_packet(sh, objref) else {
+        return .Err(WOLE_RPC_OUT_OF_MEMORY_U32)
+    }
+    defer wole_com_release(sh, stm)
+    let sc = wole_scratch_alloc(24u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    let _ = wole_wr_bytes(sc, iid)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
+    let uhr = wole_call_exp_i32(sh, "combase.dll", "CoUnmarshalInterface", [stm, sc, sc + 16u64], WOLE_CO_E_NOT_SUPPORTED)
+    if uhr < 0i32 { return .Err(uhr.cast_unsigned()) }
+    let obj = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    if obj == 0u64 { return .Err(WOLE_RPC_X_BAD_STUB_DATA) }
+    if !wole_probe_or_direct(flags_va, 4u64, false)
+        || (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) != ctx
+    {
+        wole_com_release(sh, obj)
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    .Ok(obj)
+}
+
+priv fn wole_wdtp_check_sources(reqs: [win32_oleaut32_b.WdtpOutRequest]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    for i in 0u64..reqs.len() {
+        let r = reqs[i]
+        if r.source_va != 0u64 {
+            if !wole_probe_or_direct(r.source_va, 8u64, false)
+                || port_guest_mem.GuestMemSys.rd_u64(r.source_va) != r.object_va
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn wole_wdtp_prepare_batch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flags_va: u64,
+    reqs: [win32_oleaut32_b.WdtpOutRequest],
+) -> win32_oleaut32_b.WdtpPrepareResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n = reqs.len()
+    if n == 0u64 {
+        return .Ok { token: 0u64, packets: [] }
+    }
+    let ctx = match wole_wdtp_ctx(flags_va) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    if !wole_wdtp_check_sources(reqs) {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let objrefs = std.bytes.Bytes.with_capacity(n * WOLE_WDTP_OBJREF_BYTES)
+    let packets = std.bytes.Bytes.with_capacity(n * WOLE_WDTP_PACKET_BYTES)
+    for i in 0u64..n {
+        let r = reqs[i]
+        let iid = wole_ob_guid_bytes(r.iid)
+        match wole_wdtp_marshal_one(sh, ctx, r.object_va, iid) {
+            .Ok(raw) => {
+                objrefs.push_bytes(raw)
+                packets.push_u32_le(68u32)
+                packets.push_u32_le(68u32)
+                packets.push_bytes(raw)
+            }
+            .Err(e) => {
+                wole_wdtp_release_objrefs(sh, objrefs.view_of())
+                return .Err(e)
+            }
+        }
+    }
+    if !wole_probe_or_direct(flags_va, 4u64, false)
+        || (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) != ctx
+        || !wole_wdtp_check_sources(reqs)
+    {
+        wole_wdtp_release_objrefs(sh, objrefs.view_of())
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    let token = (port_guest_mem.random_u64() & 0x0000_FFFF_FFFF_FFFFu64) | 1u64
+    let raw_all = objrefs.view_of()
+    if n <= WOLE_WDTP_CHUNK_ITEMS {
+        if !wole_shared_register(WOLE_KIND_WDTP_BATCH, token, n, 0u64, raw_all) {
+            wole_wdtp_release_objrefs(sh, raw_all)
+            return .Err(WOLE_RPC_OUT_OF_MEMORY_U32)
+        }
+    } else {
+        let chunks = (n + WOLE_WDTP_CHUNK_ITEMS - 1u64) / WOLE_WDTP_CHUNK_ITEMS
+        if chunks > WOLE_WDTP_MAX_CHUNKS {
+            wole_wdtp_release_objrefs(sh, raw_all)
+            return .Err(WOLE_RPC_OUT_OF_MEMORY_U32)
+        }
+        let stored: u64 = 0u64
+        while stored < chunks {
+            let start = stored * WOLE_WDTP_CHUNK_ITEMS * WOLE_WDTP_OBJREF_BYTES
+            let end = std.num.min(start + WOLE_WDTP_CHUNK_ITEMS * WOLE_WDTP_OBJREF_BYTES, raw_all.len())
+            if !wole_shared_register(WOLE_KIND_WDTP_CHUNK, (token << 16u64) | stored, 0u64, 0u64, raw_all[start..end]) {
+                break
+            }
+            stored += 1u64
+        }
+        let empty: [u8; 0] = []
+        if stored != chunks || !wole_shared_register(WOLE_KIND_WDTP_BATCH, token, n, chunks, empty) {
+            for c in 0u64..stored {
+                let _ = wole_shared_remove(WOLE_KIND_WDTP_CHUNK, (token << 16u64) | c)
+            }
+            wole_wdtp_release_objrefs(sh, raw_all)
+            return .Err(WOLE_RPC_OUT_OF_MEMORY_U32)
+        }
+    }
+    .Ok { token, packets: std.bytes.Bytes.into_vec(move packets) }
+}
+
+priv fn wole_wdtp_publish_batch(token: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token == 0u64 { return .None }
+    let .Some((_, chunks)) = wole_shared_remove(WOLE_KIND_WDTP_BATCH, token) else {
+        return .Some(WOLE_RPC_E_OBJNOTCONNECTED_U32)
+    }
+    for c in 0u64..chunks {
+        let _ = wole_shared_remove(WOLE_KIND_WDTP_CHUNK, (token << 16u64) | c)
+    }
+    .None
+}
+
+priv fn wole_wdtp_discard_batch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    token: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 { return }
+    let .Some((_, chunks, inline_raw)) = wole_shared_lookup(WOLE_KIND_WDTP_BATCH, token, WOLE_SHARED_MAX_EXTRA) else {
+        return
+    }
+    if wole_shared_remove(WOLE_KIND_WDTP_BATCH, token).is_none() { return }
+    if chunks == 0u64 {
+        wole_wdtp_release_objrefs(sh, inline_raw.view_of())
+        return
+    }
+    for c in 0u64..chunks {
+        let ck = (token << 16u64) | c
+        if wole_shared_lookup(WOLE_KIND_WDTP_CHUNK, ck, WOLE_SHARED_MAX_EXTRA) is .Some((_, _, part)) {
+            let _ = wole_shared_remove(WOLE_KIND_WDTP_CHUNK, ck)
+            wole_wdtp_release_objrefs(sh, part.view_of())
+        }
+    }
+}
+
+priv fn wole_wdtp_prepare_single(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flags_va: u64,
+    punk: u64,
+    iid: [u8; 16],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ctx = wole_wdtp_ctx(flags_va)?
+    wole_wdtp_validate_obj_slots(punk)?
+    let empty: [u64; 0] = []
+    if wole_call_com_slot(sh, punk, 1u64, empty).is_none() {
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    defer wole_com_release(sh, punk)
+    let sc = wole_scratch_alloc(24u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+    let _ = wole_wr_bytes(sc + 8u64, iid)
+    let sargs: [u64; 6] = [sc, sc + 8u64, punk, ctx.to_u64(), 0u64, 0u64]
+    let shr = wole_call_exp_i32(sh, "combase.dll", "CoGetMarshalSizeMax", sargs, WOLE_CO_E_NOT_SUPPORTED)
+    if shr < 0i32 { return .Err(shr.cast_unsigned()) }
+    // `CoGetMarshalSizeMax` does not query `iid` on standard objects; check explicitly.
+    let (qhr, qobj) = wole_com_qi(sh, punk, iid)
+    if qhr < 0i32 { return .Err(qhr.cast_unsigned()) }
+    wole_com_release(sh, qobj)
+    .Ok(())
+}
+
+priv fn wole_wdtp_marshal_single(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flags_va: u64,
+    punk: u64,
+    iid: [u8; 16],
+    out_buf_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ctx = wole_wdtp_ctx(flags_va)?
+    let raw = wole_wdtp_marshal_one(sh, ctx, punk, iid)?
+    if out_buf_va == 0u64
+        || !wole_probe_or_direct(out_buf_va, WOLE_WDTP_PACKET_BYTES, true)
+        || !wole_probe_or_direct(flags_va, 4u64, false)
+        || (port_guest_mem.GuestMemSys.rd_u32(flags_va) & 0xFFFFu32) != ctx
+    {
+        wole_wdtp_release_objref(sh, raw)
+        return .Err(WOLE_RPC_X_BAD_STUB_DATA)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(out_buf_va, 68u32)
+    port_guest_mem.GuestMemSys.wr_u32(out_buf_va + 4u64, 68u32)
+    let _ = wole_wr_bytes(out_buf_va + 8u64, raw)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Direct Free-Threaded Marshaler (FTM) 28-byte wire hooks (`0x0D00_1002`)
+// ---------------------------------------------------------------------------
+
+priv fn wole_ftm_validate_opts(ctx: u32, data_va: u64, flags: u32) -> i32 {
+    if data_va != 0u64 || ctx > 4u32 || (flags & ~7u32) != 0u32 || (flags & 3u32) == 3u32 {
+        return WOLE_E_INVALIDARG
+    }
+    if (ctx != WOLE_MSHCTX_INPROC && ctx != WOLE_MSHCTX_CROSSCTX)
+        || (flags & WOLE_MSHLFLAGS_TABLEWEAK) != 0u32
+    {
+        return WOLE_CO_E_NOT_SUPPORTED
+    }
+    WOLE_S_OK
+}
+
+priv fn wole_ftm_class(ctx: u32, data_va: u64, flags: u32) -> Result<port_bytes.Guid, i32> {
+    if ctx < WOLE_MSHCTX_INPROC {
+        let hr = wole_ftm_validate_opts(WOLE_MSHCTX_INPROC, data_va, flags)
+        if hr < 0i32 { return .Err(hr) }
+        return .Ok(port_bytes.Guid { data1: 0x0000_0017u32, data2: 0u16, data3: 0u16, data4: WOLE_C0_46 })
+    }
+    let hr = wole_ftm_validate_opts(ctx, data_va, flags)
+    if hr < 0i32 { return .Err(hr) }
+    .Ok(port_bytes.Guid { data1: 0x0000_033Au32, data2: 0u16, data3: 0u16, data4: WOLE_C0_46 })
+}
+
+priv fn wole_ftm_size(ctx: u32, data_va: u64, flags: u32) -> Result<u32, i32> {
+    let hr = wole_ftm_validate_opts(ctx, data_va, flags)
+    if hr < 0i32 { .Err(hr) } else { .Ok(WOLE_FTM_DATA_BYTES.to_u32()) }
+}
+
+priv fn wole_ftm_marshal(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pstm: u64,
+    iid: port_bytes.Guid,
+    pv: u64,
+    ctx: u32,
+    data_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if pstm == 0u64 || pv == 0u64 { return WOLE_E_INVALIDARG }
+    let vhr = wole_ftm_validate_opts(ctx, data_va, flags)
+    if vhr < 0i32 { return vhr }
+    let iid_b = wole_pb_guid_bytes(iid)
+    if wole_guid16_eq(iid_b, WOLE_IID_INO_MARSHAL) { return WOLE_CO_E_NOT_SUPPORTED }
+    let (nm_hr, nm_va) = wole_com_qi(sh, pv, WOLE_IID_INO_MARSHAL)
+    if nm_hr >= 0i32 && nm_va != 0u64 {
+        wole_com_release(sh, nm_va)
+        return WOLE_CO_E_NOT_SUPPORTED
+    }
+    let (id_hr, ident) = wole_com_qi(sh, pv, WOLE_IID_IUNKNOWN_BYTES)
+    if id_hr < 0i32 { return id_hr }
+    let held_va: u64 = if wole_guid16_eq(iid_b, WOLE_IID_IUNKNOWN_BYTES) {
+        ident
+    } else {
+        let (qhr, qva) = wole_com_qi(sh, pv, iid_b)
+        wole_com_release(sh, ident)
+        if qhr < 0i32 { return qhr }
+        qva
+    }
+    let oid = port_guest_mem.random_u64()
+    while oid == 0u64 || oid == pv || oid == ident || oid == held_va {
+        oid = port_guest_mem.random_u64()
+    }
+    let tok_lo = port_guest_mem.random_u64() | 1u64
+    let tok_hi = port_guest_mem.random_u64()
+    let flags_wire = flags & 5u32
+    let extra: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut extra, 0u64, oid)
+    std.bytes.store_u64_le_slice(mut extra, 8u64, tok_hi)
+    if !wole_shared_register(WOLE_KIND_FTM_PACKET, tok_lo, held_va, flags_wire.to_u64(), extra) {
+        wole_com_release(sh, held_va)
+        return WOLE_E_OUTOFMEMORY
+    }
+    let sc = wole_scratch_alloc(40u64)
+    if sc == 0u64 {
+        let _ = wole_shared_remove(WOLE_KIND_FTM_PACKET, tok_lo)
+        wole_com_release(sh, held_va)
+        return WOLE_E_OUTOFMEMORY
+    }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, flags_wire)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 4u64, oid)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 12u64, tok_lo)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 20u64, tok_hi)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 32u64, 0u32)
+    let wr = wole_call_com_slot(sh, pstm, 4u64, [sc, WOLE_FTM_DATA_BYTES, sc + 32u64])
+    let wrote = port_guest_mem.GuestMemSys.rd_u32(sc + 32u64).to_u64()
+    if wr is .Some(whr_u) {
+        let whr = wole_i32(whr_u)
+        if whr >= 0i32 && wrote == WOLE_FTM_DATA_BYTES { return WOLE_S_OK }
+        if wole_shared_remove(WOLE_KIND_FTM_PACKET, tok_lo).is_some() {
+            wole_com_release(sh, held_va)
+        }
+        return if whr < 0i32 { whr } else { WOLE_STG_E_MEDIUMFULL }
+    }
+    if wole_shared_remove(WOLE_KIND_FTM_PACKET, tok_lo).is_some() {
+        wole_com_release(sh, held_va)
+    }
+    WOLE_STG_E_MEDIUMFULL
+}
+
+priv fn wole_ftm_read_record(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pstm: u64,
+) -> Option<(u32, u64, u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if pstm == 0u64 { return .None }
+    let sc = wole_scratch_alloc(40u64)
+    if sc == 0u64 { return .None }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc + 32u64, 0u32)
+    let rr = wole_call_com_slot(sh, pstm, 3u64, [sc, WOLE_FTM_DATA_BYTES, sc + 32u64])
+    let got = port_guest_mem.GuestMemSys.rd_u32(sc + 32u64).to_u64()
+    if rr is .Some(rhr_u) && wole_i32(rhr_u) == WOLE_S_OK && got == WOLE_FTM_DATA_BYTES {
+        .Some((
+            port_guest_mem.GuestMemSys.rd_u32(sc),
+            port_guest_mem.GuestMemSys.rd_u64(sc + 4u64),
+            port_guest_mem.GuestMemSys.rd_u64(sc + 12u64),
+            port_guest_mem.GuestMemSys.rd_u64(sc + 20u64),
+        ))
+    } else {
+        .None
+    }
+}
+
+priv fn wole_ftm_unmarshal(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pstm: u64,
+    iid: port_bytes.Guid,
+) -> win32_ole32_core.HostHrPtr needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((flags_wire, oid, tok_lo, tok_hi)) = wole_ftm_read_record(sh, pstm) else {
+        return win32_ole32_core.HostHrPtr { hr: WOLE_STG_E_READFAULT, ptr: 0u64 }
+    }
+    let .Some((held_va, stored_flags, extra)) = wole_shared_lookup(WOLE_KIND_FTM_PACKET, tok_lo, 16u64) else {
+        return win32_ole32_core.HostHrPtr { hr: WOLE_CO_E_OBJNOTCONNECTED, ptr: 0u64 }
+    }
+    if extra.len() != 16u64
+        || stored_flags != flags_wire.to_u64()
+        || wole_rd_u64_le(extra.view_of(), 0u64) != oid
+        || wole_rd_u64_le(extra.view_of(), 8u64) != tok_hi
+    {
+        return win32_ole32_core.HostHrPtr { hr: WOLE_RPC_E_INVALID_OBJREF, ptr: 0u64 }
+    }
+    let should_rel = false
+    if (flags_wire & WOLE_MSHLFLAGS_TABLESTRONG) == 0u32 {
+        if wole_shared_remove(WOLE_KIND_FTM_PACKET, tok_lo).is_none() {
+            return win32_ole32_core.HostHrPtr { hr: WOLE_CO_E_OBJNOTCONNECTED, ptr: 0u64 }
+        }
+        should_rel = true
+    }
+    let (qhr, out) = wole_com_qi(sh, held_va, wole_pb_guid_bytes(iid))
+    if should_rel { wole_com_release(sh, held_va) }
+    win32_ole32_core.HostHrPtr { hr: qhr, ptr: out }
+}
+
+priv fn wole_ftm_release(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pstm: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((flags_wire, oid, tok_lo, tok_hi)) = wole_ftm_read_record(sh, pstm) else {
+        return WOLE_STG_E_READFAULT
+    }
+    let .Some((held_va, stored_flags, extra)) = wole_shared_lookup(WOLE_KIND_FTM_PACKET, tok_lo, 16u64) else {
+        return WOLE_RPC_E_INVALID_OBJREF
+    }
+    if extra.len() != 16u64
+        || stored_flags != flags_wire.to_u64()
+        || wole_rd_u64_le(extra.view_of(), 0u64) != oid
+        || wole_rd_u64_le(extra.view_of(), 8u64) != tok_hi
+    {
+        return WOLE_RPC_E_INVALID_OBJREF
+    }
+    if wole_shared_remove(WOLE_KIND_FTM_PACKET, tok_lo).is_none() {
+        return WOLE_RPC_E_INVALID_OBJREF
+    }
+    wole_com_release(sh, held_va)
+    WOLE_S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Cross-shard `HBITMAP_User*` via `0x1704` (catches traps as `RpcErr`) and
+// `SafeArrayDestroy` interface-element release before host descriptor teardown
+// ---------------------------------------------------------------------------
+
+priv const WOLE_GSLOT_OLE32_CORE: u64 = 0x0Du64
+priv const WOLE_RPC_X_INVALID_BOUND: u32 = 1734u32
+
+priv fn wole_peer_call_rpc(
+    caller_gslot: u64,
+    dll: str,
+    name: str,
+    args: [u64],
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dll.is_empty() || name.is_empty() || args.len() > 7u64 {
+        return .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+    let key = std.bytes.Bytes.with_capacity(dll.len() + 1u64 + name.len())
+    key.push_str(dll)
+    key.push_byte(0u8)
+    key.push_str(name)
+    let preq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    preq.subop = 0u64
+    let prep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut preq, mut prep, key.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+    if prep.r0 == 0u64 || prep.r1 != 1u64 || prep.r2 == caller_gslot {
+        return .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = 2u64
+    req.flags = 0x0004u16 // no_same_shard
+    req.reserved = caller_gslot
+    req.a0 = prep.r0
+    req.nargs = args.len().to_u32()
+    wole_set_inline_a1(mut req, args)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        .Ok(rep.r0)
+    } else if rc == port_wave_abi.WAVE_HOST_TRAP {
+        .Err(rep.ntstatus.cast_unsigned())
+    } else {
+        .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    }
+}
+
+priv fn wole_bitmap_user_size(flags: u32, hbm: u64) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(16u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, flags)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 8u64, hbm)
+    let v = wole_peer_call_rpc(WOLE_GSLOT_OLE32_CORE, "combase.dll", "HBITMAP_UserSize", [sc, 0u64, sc + 8u64])?
+    .Ok(wole_u32(v).to_u64())
+}
+
+priv fn wole_bitmap_user_marshal(
+    flags: u32,
+    buf_va: u64,
+    limit: u64,
+    hbm: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sc = wole_scratch_alloc(16u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, flags)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 8u64, hbm)
+    let next = wole_peer_call_rpc(WOLE_GSLOT_OLE32_CORE, "combase.dll", "HBITMAP_UserMarshal", [sc, buf_va, sc + 8u64])?
+    if next < buf_va || next - buf_va > limit { return .Err(WOLE_RPC_X_INVALID_BOUND) }
+    .Ok(next - buf_va)
+}
+
+priv fn wole_bitmap_user_unmarshal(
+    flags: u32,
+    buf_va: u64,
+    limit: u64,
+) -> Result<win32_ole32_core.HostUnmarshalHandle, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(16u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, flags)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 8u64, 0u64)
+    let next = wole_peer_call_rpc(WOLE_GSLOT_OLE32_CORE, "combase.dll", "HBITMAP_UserUnmarshal", [sc, buf_va, sc + 8u64])?
+    let handle = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64)
+    if next < buf_va || next - buf_va > limit {
+        if handle != 0u64 {
+            let _ = wole_peer_call_rpc(WOLE_GSLOT_OLE32_CORE, "combase.dll", "HBITMAP_UserFree", [sc, sc + 8u64])
+        }
+        return .Err(WOLE_RPC_X_INVALID_BOUND)
+    }
+    .Ok(win32_ole32_core.HostUnmarshalHandle { consumed: next - buf_va, handle })
+}
+
+priv fn wole_bitmap_user_free(flags: u32, hbm: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = wole_scratch_alloc(16u64)
+    if sc == 0u64 { return .Err(WOLE_RPC_OUT_OF_MEMORY_U32) }
+    defer wole_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc, flags)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 8u64, hbm)
+    let _ = wole_peer_call_rpc(WOLE_GSLOT_OLE32_CORE, "combase.dll", "HBITMAP_UserFree", [sc, sc + 8u64])?
+    .Ok(())
+}
+
+/// Destroy a host-owned `SAFEARRAY`, detaching and releasing non-null
+/// `FADF_UNKNOWN`/`FADF_DISPATCH` elements (zeroing their slots first so host
+/// teardown never double-releases; restoring them if destruction fails).
+priv fn wole_safe_array_destroy_host(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    psa: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let pv_data: u64 = 0u64
+    let detached: Vec<(u64, u64)> = []
+    if psa != 0u64 && wole_probe_or_direct(psa, 32u64, false) {
+        let cdims = port_guest_mem.GuestMemSys.rd_u16(psa).to_u64()
+        let features = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+        let cb_elem = port_guest_mem.GuestMemSys.rd_u32(psa + 4u64)
+        let locks = port_guest_mem.GuestMemSys.rd_u32(psa + 8u64)
+        let data = port_guest_mem.GuestMemSys.rd_u64(psa + 16u64)
+        if locks == 0u32 && (features & 0x0600u16) != 0u16 && cb_elem == 8u32
+            && data != 0u64 && cdims > 0u64 && cdims <= 64u64
+            && wole_probe_or_direct(psa, 24u64 + cdims * 8u64, false)
+        {
+            let total: u64 = 1u64
+            let ok = true
+            for d in 0u64..cdims {
+                let cnt = port_guest_mem.GuestMemSys.rd_u32(psa + 24u64 + d * 8u64).to_u64()
+                if cnt == 0u64 { total = 0u64; break }
+                if total > 1_048_576u64 / cnt { ok = false; break }
+                total *= cnt
+            }
+            if ok && total > 0u64 && wole_probe_or_direct(data, total * 8u64, true) {
+                pv_data = data
+                for i in 0u64..total {
+                    let p = port_guest_mem.GuestMemSys.rd_u64(data + i * 8u64)
+                    if p != 0u64 {
+                        detached.push((i, p))
+                        port_guest_mem.GuestMemSys.wr_u64(data + i * 8u64, 0u64)
+                    }
+                }
+            }
+        }
+    }
+    let res = wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, [psa])
+    if res is .Some(v) && wole_i32(v) == WOLE_S_OK {
+        for i in 0u64..detached.len() {
+            wole_com_release(sh, detached[i].1)
+        }
+        return .Some(WOLE_S_OK)
+    }
+    if pv_data != 0u64 {
+        for i in 0u64..detached.len() {
+            port_guest_mem.GuestMemSys.wr_u64(pv_data + detached[i].0 * 8u64, detached[i].1)
+        }
+    }
+    match res {
+        .Some(v) => .Some(wole_i32(v))
+        .None => .None
+    }
+}

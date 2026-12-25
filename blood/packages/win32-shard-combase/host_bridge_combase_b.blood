@@ -35,7 +35,7 @@ priv layer WaveCombaseBHost(
     }
 
     fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
-    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_or_cotask_size(ptr) }
     fn heap_owns(ptr: u64) -> bool { ptr != 0u64 && wb_heap_size(ptr).is_some() }
 
     fn co_task_mem_alloc(bytes: u64) -> win32_combase_b.HostPtrResult {
@@ -393,8 +393,12 @@ priv layer WaveCombaseBHost(
         port_guest_mem.GuestMemSys.rd_u64(sc.0)
     }
 
-    fn moniker_objref_target(_obj: u64) -> win32_combase_b.MonikerTargetResult { .NotMoniker }
-    fn moniker_pointer_target(_obj: u64) -> win32_combase_b.MonikerTargetResult { .NotMoniker }
+    fn moniker_objref_target(obj: u64) -> win32_combase_b.MonikerTargetResult {
+        wb_moniker_target(obj, true)
+    }
+    fn moniker_pointer_target(obj: u64) -> win32_combase_b.MonikerTargetResult {
+        wb_moniker_target(obj, false)
+    }
 
     fn moniker_create_objref(target: u64) -> u64 {
         let .Some(sc) = wb_scratch_alloc(8u64) else { return 0u64 }
@@ -402,7 +406,13 @@ priv layer WaveCombaseBHost(
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let args: [u64; 2] = [target, sc.0]
         if wb_dispatch_dll("ole32.dll", "CreateObjrefMoniker", args) is .Some(hr_u) && wb_i32_lo(hr_u) >= 0i32 {
-            port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            let mk = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            // `win32-combase-b` transfers an owned reference on `target`; `CreateObjrefMoniker` retains its own.
+            if mk != 0u64 && target != 0u64 {
+                let empty: [u64; 0] = []
+                let _ = wb_call_com_slot(target, 2u64, empty)
+            }
+            mk
         } else {
             0u64
         }
@@ -414,7 +424,13 @@ priv layer WaveCombaseBHost(
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let args: [u64; 2] = [target, sc.0]
         if wb_dispatch_dll("ole32.dll", "CreatePointerMoniker", args) is .Some(hr_u) && wb_i32_lo(hr_u) >= 0i32 {
-            port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            let mk = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            // `win32-combase-b` transfers an owned reference on `target`; `CreatePointerMoniker` retains its own.
+            if mk != 0u64 && target != 0u64 {
+                let empty: [u64; 0] = []
+                let _ = wb_call_com_slot(target, 2u64, empty)
+            }
+            mk
         } else {
             0u64
         }
@@ -466,7 +482,9 @@ priv layer WaveCombaseBHost(
         }
     }
 
-    fn rpc_registered_proxy_connected(_outer: u64) -> Option<bool> { .None }
+    fn rpc_registered_proxy_connected(outer: u64) -> Option<bool> {
+        wb_registered_proxy_connected(outer)
+    }
 
     // GDI32 bitmap/palette bridges
     fn gdi_get_object_type(handle: u64) -> u32 {

@@ -77,7 +77,8 @@ priv fn alloc_bstr_bytes(
     if src_va != 0 && len64 > 0 && !is_valid_guest_span(src_va, len64) {
         return 0
     }
-    let .Some(with_hdr) = checked_add64(BSTR_HEADER_SIZE, len64) else { return 0 }
+    let padded = len64 + (len64 & 1u64)
+    let .Some(with_hdr) = checked_add64(BSTR_HEADER_SIZE, padded) else { return 0 }
     let .Some(total) = checked_add64(with_hdr, 2) else { return 0 }
     let .Ok(raw) = (try state.heap.alloc(0, total)) else { return 0 }
     let bstr = raw + BSTR_HEADER_SIZE
@@ -91,6 +92,9 @@ priv fn alloc_bstr_bytes(
         }
     }
     let _ = guest_wr_u16(bstr + len64, 0u16)
+    if padded > len64 {
+        let _ = guest_wr_u8(bstr + len64 + 2, 0u8)
+    }
     let _ = state.bstr_ptrs.insert(bstr)
     bstr
 }
@@ -294,6 +298,29 @@ pub fn variant_clear(
     DISP_E_BADVARTYPE
 }
 
+/// `VariantClear(pvarg)` delegating non-null `VT_UNKNOWN` / `VT_DISPATCH`
+/// teardown to `ComShellHooks.release_unknown` (returns `E_NOTIMPL` when the
+/// active hook declines to release the pointer).
+pub fn variant_clear_with_hooks(
+    mut state: ComShellState,
+    pvarg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo, ComShellHooks } {
+    let hr = variant_clear(mut state, pvarg)
+    if hr != E_NOTIMPL || pvarg == 0 || !is_valid_guest_span(pvarg, VARIANT_SIZE) {
+        return hr
+    }
+    let vt = guest_rd_u16(pvarg + VARIANT_OFF_VT) ?? VT_EMPTY
+    if vt != VT_UNKNOWN && vt != VT_DISPATCH {
+        return hr
+    }
+    let punk = guest_rd_u64(pvarg + VARIANT_OFF_DATA) ?? 0
+    if punk != 0 && ComShellHooks.release_unknown(punk) {
+        let _ = guest_zero(pvarg, VARIANT_SIZE)
+        return S_OK
+    }
+    E_NOTIMPL
+}
+
 /// `VariantCopy(pvargDest, pvargSrc)` — copies a Win64 24-byte `VARIANT`,
 /// deep-copying `VT_BSTR` via `SysAllocStringByteLen` (preserving embedded NULs
 /// and odd byte lengths).
@@ -483,11 +510,20 @@ pub const SAFEARRAY_OFF_CBELEMENTS: u64 = 4
 pub const SAFEARRAY_OFF_CLOCKS: u64 = 8
 pub const SAFEARRAY_OFF_PVDATA: u64 = 16
 
+pub const FADF_HAVEIID: u16 = 0x0040
 pub const FADF_HAVEVARTYPE: u16 = 0x0080
 pub const FADF_BSTR: u16 = 0x0100
 pub const FADF_UNKNOWN: u16 = 0x0200
 pub const FADF_DISPATCH: u16 = 0x0400
 pub const FADF_VARIANT: u16 = 0x0800
+
+/// Canonical `IID_IDispatch` (`{00020400-0000-0000-C000-000000000046}`).
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0400u32
+    data2: 0
+    data3: 0
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+}
 
 priv const SAFEARRAY_MAX_DATA_BYTES: u64 = 256 * 1024 * 1024
 
@@ -504,10 +540,14 @@ priv fn safe_array_elem_size(vt: u16) -> Option<u32> {
 }
 
 priv fn safe_array_features(vt: u16) -> u16 {
+    if vt == VT_UNKNOWN {
+        return FADF_HAVEIID | FADF_UNKNOWN
+    }
+    if vt == VT_DISPATCH {
+        return FADF_HAVEIID | FADF_DISPATCH
+    }
     let base: u16 = match vt {
         VT_BSTR => FADF_BSTR
-        VT_UNKNOWN => FADF_UNKNOWN
-        VT_DISPATCH => FADF_DISPATCH
         VT_VARIANT => FADF_VARIANT
         _ => 0u16
     }
@@ -544,7 +584,13 @@ priv fn safe_array_alloc_with_bounds(
     } else {
         0
     }
-    let _ = guest_wr_u32(psa - 4, vt.to_u32())
+    if vt == VT_UNKNOWN {
+        let _ = guest_write_guid(psa - SAFEARRAY_PREFIX_SIZE, IID_IUNKNOWN)
+    } else if vt == VT_DISPATCH {
+        let _ = guest_write_guid(psa - SAFEARRAY_PREFIX_SIZE, IID_IDISPATCH)
+    } else {
+        let _ = guest_wr_u32(psa - 4, vt.to_u32())
+    }
     let _ = guest_wr_u16(psa + SAFEARRAY_OFF_CDIMS, cdims.to_u16())
     let _ = guest_wr_u16(psa + SAFEARRAY_OFF_FEATURES, safe_array_features(vt))
     let _ = guest_wr_u32(psa + SAFEARRAY_OFF_CBELEMENTS, cb_elem)
@@ -633,6 +679,53 @@ pub fn safe_array_destroy(
         } else if (features & FADF_VARIANT) != 0u16 {
             for i in 0u64..total {
                 let _ = variant_clear(mut state, pv_data + i * VARIANT_SIZE)
+            }
+        }
+        let _ = (try state.heap.free(pv_data)).is_ok()
+    }
+    let _ = state.safearray_ptrs.remove(psa)
+    let _ = (try state.heap.free(psa - SAFEARRAY_PREFIX_SIZE)).is_ok()
+    S_OK
+}
+
+/// `SafeArrayDestroy(psa)` releasing `FADF_UNKNOWN`/`FADF_DISPATCH` entries
+/// via local `IStream` teardown or `ComShellHooks.release_unknown` and
+/// `FADF_VARIANT` entries via `variant_clear_with_hooks`.
+pub fn safe_array_destroy_with_hooks(
+    mut state: ComShellState,
+    psa: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
+    GlobalMemHook,
+    ComShellHooks,
+} {
+    if psa == 0 { return S_OK }
+    if state.destroyed || psa < SAFEARRAY_PREFIX_SIZE || !state.safearray_ptrs.contains(psa) {
+        return E_INVALIDARG
+    }
+    let locks = guest_rd_u32(psa + SAFEARRAY_OFF_CLOCKS) ?? 0u32
+    if locks > 0u32 {
+        return DISP_E_ARRAYISLOCKED
+    }
+    let features = guest_rd_u16(psa + SAFEARRAY_OFF_FEATURES) ?? 0u16
+    let pv_data = guest_rd_u64(psa + SAFEARRAY_OFF_PVDATA) ?? 0
+    if pv_data != 0 {
+        let total = safe_array_total_elements(psa) ?? 0
+        if (features & FADF_BSTR) != 0u16 {
+            for i in 0u64..total {
+                sys_free_string(mut state, guest_rd_u64(pv_data + i * 8) ?? 0)
+            }
+        } else if (features & (FADF_UNKNOWN | FADF_DISPATCH)) != 0u16 {
+            for i in 0u64..total {
+                let p = guest_rd_u64(pv_data + i * 8) ?? 0
+                if p != 0 && !istream_release_local(mut state, p) && p != state.imalloc_obj_va {
+                    let _ = ComShellHooks.release_unknown(p)
+                }
+            }
+        } else if (features & FADF_VARIANT) != 0u16 {
+            for i in 0u64..total {
+                let _ = variant_clear_with_hooks(mut state, pv_data + i * VARIANT_SIZE)
             }
         }
         let _ = (try state.heap.free(pv_data)).is_ok()
@@ -803,8 +896,15 @@ priv fn safe_array_copy_ptr(
     let cb_elem = guest_rd_u32(psa + SAFEARRAY_OFF_CBELEMENTS) ?? 0u32
     let src_data = guest_rd_u64(psa + SAFEARRAY_OFF_PVDATA) ?? 0
     if cdims == 0 || cdims > SAFEARRAY_MAX_DIMS { return .Err(E_INVALIDARG) }
-    if (features & FADF_HAVEVARTYPE) == 0u16 { return .Err(E_INVALIDARG) }
-    let vt = ((guest_rd_u32(psa - 4) ?? 0u32) & 0xFFFFu32).to_u16()
+    let vt: u16 = if (features & FADF_HAVEVARTYPE) != 0u16 {
+        ((guest_rd_u32(psa - 4) ?? 0u32) & 0xFFFFu32).to_u16()
+    } else if (features & FADF_UNKNOWN) != 0u16 {
+        VT_UNKNOWN
+    } else if (features & FADF_DISPATCH) != 0u16 {
+        VT_DISPATCH
+    } else {
+        return .Err(E_INVALIDARG)
+    }
     let bounds: Vec<(u32, i32)> = Vec.with_capacity(cdims.to_u64())
     for dim in 1u32..=cdims {
         let .Some(b) = safe_array_read_dim_bound(psa, dim) else { return .Err(E_INVALIDARG) }
@@ -820,6 +920,11 @@ priv fn safe_array_copy_ptr(
     }
     let dst = safe_array_alloc_with_bounds(mut state, vt, bounds.view_of())
     if dst == 0 { return .Err(E_OUTOFMEMORY) }
+    if (features & FADF_HAVEIID) != 0u16 {
+        if guest_read_guid(psa - SAFEARRAY_PREFIX_SIZE) is .Some(g) {
+            let _ = guest_write_guid(dst - SAFEARRAY_PREFIX_SIZE, g)
+        }
+    }
     let dst_data = guest_rd_u64(dst + SAFEARRAY_OFF_PVDATA) ?? 0
     if total > 0 && src_data != 0 && dst_data != 0 {
         if (features & FADF_BSTR) != 0u16 {

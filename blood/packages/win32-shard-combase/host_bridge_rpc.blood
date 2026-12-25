@@ -22,21 +22,7 @@ priv fn wb_rpcrt4_pe_export_va(name: str) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if name.is_empty() { return 0u64 }
-    let mod_bytes = std.bytes.of_str("rpcrt4.dll")
-    let mreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
-    mreq.subop = 4u64
-    let mrep = port_wave_abi.WaveHostRep.zero()
-    let empty: [u8; 0] = []
-    let saved_err = wb_get_last_error()
-    defer wb_set_last_error(saved_err)
-    let mrc = port_wave_abi.host_call_bufs(mut mreq, mut mrep, mod_bytes.view_of(), mut empty)
-    if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 || mrep.r2 == 0u64 { return 0u64 }
-    let .Some(sc) = wb_scratch_alloc(name.len() + 8u64) else { return 0u64 }
-    defer wb_scratch_free(sc)
-    if !wb_stage_cstr(sc.0, sc.1, name) { return 0u64 }
-    let args: [u64; 2] = [mrep.r0, sc.0]
-    wb_fwd(port_wave_abi.WAVE_OP_LOADER_GET_PROC, 0u64, args) ?? 0u64
+    wb_dll_pe_export_va("rpcrt4.dll", name)
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +162,7 @@ priv layer WaveRpcrt4CoreHost(
     fn has_process_heap() -> bool { wb_has_process_heap() }
     fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) ?? 0u64 }
     fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
-    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_or_cotask_size(ptr) }
     fn ole_alloc(size: u64) -> Option<u64> { wb_cotaskmem_alloc(size) }
 
     fn ole_free(ptr: u64) -> Option<bool> {
@@ -608,7 +594,9 @@ priv layer WaveRpcrt4CoreHost(
         }
     }
 
-    fn ndr_msg_owned_bounds(_owner: u64, _msg: u64) -> Result<(u64, u64), i32> { .Err(WB_RPC_INVALID_BINDING) }
+    fn ndr_msg_owned_bounds(owner: u64, msg: u64) -> Result<(u64, u64), i32> {
+        wb_ndr_msg_owned_bounds(owner, msg)
+    }
 
     fn ndr_msg_get_for_stub(_o: u64, _m: u64, _h: u64, _s: u32) -> Result<win32_rpcrt4_core.NdrAllocResult, i32> {
         .Err(WB_RPC_CANNOT_SUPPORT)
@@ -731,6 +719,9 @@ priv layer WaveRpcrt4CoreHost(
     fn async_server_begin(_w: u64) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
     fn async_server_finish(_sv: u64, _ok: bool, _code: i32) -> Result<u64, i32> { .Err(WB_RPC_CANNOT_SUPPORT) }
 
+    // Local `ncalrpc` dispatch via `I_RpcSendReceive` re-enters `SLOT_RPCRT4_CORE`
+    // (`0x11 -> 0x12 -> 0x11`, e.g. `NdrServerCallAll` / `NdrPipesInitialize`); keep
+    // fail-closed while `SLOT_RPCRT4_CORE` stays leased across callbacks.
     fn transport_exchange(
         _req: win32_rpcrt4_core.RpcTransportMsg,
         _payload: [u8],
@@ -908,7 +899,7 @@ priv layer WaveRpcrt4BHost(
 
     fn heap_alloc(size: u64, zero: bool) -> u64 { wb_heap_alloc(size, zero) ?? 0u64 }
     fn heap_free(ptr: u64) -> bool { wb_heap_free(ptr) }
-    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_size(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wb_heap_or_cotask_size(ptr) }
     fn ole_alloc(size: u64) -> u64 { wb_cotaskmem_alloc(size) ?? 0u64 }
     fn ole_free(ptr: u64) { let _ = wb_cotaskmem_free(ptr) }
 
@@ -923,7 +914,7 @@ priv layer WaveRpcrt4BHost(
         let _ = wb_dispatch_dll("ucrtbase.dll", "free", args)
     }
 
-    fn builtin_thunk(dll: str, name: str) -> Option<u64> { wb_resolve_dll(dll, name) }
+    fn builtin_thunk(dll: str, name: str) -> Option<u64> { wb_builtin_thunk_va(dll, name) }
     fn module_path(hmodule: u64) -> Option<str> { wb_module_path(hmodule) }
     fn resolve_user_marshal_builtin(addr: u64) -> Option<(str, str)> {
         wb_resolve_user_marshal_builtin(addr)
@@ -1334,9 +1325,9 @@ priv layer WaveRpcrt4BHost(
         }
     }
 
-    fn com_proxy_channel(_iface: u64) -> Result<u64, i32> { .Err(WB_HR_CO_OBJNOTCONNECTED) }
-    fn com_proxy_iid(_iface: u64) -> Result<u64, i32> { .Err(WB_RPC_BAD_STUB_DATA) }
-    fn com_stub_iid(_stub: u64) -> Result<u64, i32> { .Err(WB_RPC_BAD_STUB_DATA) }
+    fn com_proxy_channel(iface: u64) -> Result<u64, i32> { wb_com_proxy_channel(iface) }
+    fn com_proxy_iid(iface: u64) -> Result<u64, i32> { wb_com_proxy_iid(iface) }
+    fn com_stub_iid(stub: u64) -> Result<u64, i32> { wb_com_stub_iid(stub) }
 
     fn com_interface_op(op: u32, stub: u64, mem: u64, format: u64, force: bool) -> Result<u64, i32> {
         let sym = match op {

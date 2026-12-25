@@ -98,7 +98,7 @@ priv layer WaveOleaut32AHost(
     fn sys_free_string(bstr_va: u64) { let _ = wole_bstr_free(bstr_va) }
 
     fn variant_clear(var_va: u64) -> i32 {
-        wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 1u64, [var_va], WOLE_E_NOTIMPL)
+        wole_variant_clear(sh, var_va)
     }
     fn variant_copy(dst_va: u64, src_va: u64) -> i32 {
         wole_op_i32(port_wave_abi.WAVE_OP_VARIANT_OP, 2u64, [dst_va, src_va], WOLE_E_NOTIMPL)
@@ -333,10 +333,7 @@ priv layer WaveOleaut32BHost(
         }
     }
     fn safe_array_destroy(psa: u64) -> Option<i32> {
-        match wole_op_u64(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 2u64, [psa]) {
-            .Some(v) => .Some(wole_i32(v))
-            .None => .None
-        }
+        wole_safe_array_destroy_host(sh, psa)
     }
 
     fn co_task_mem_alloc(bytes: u64) -> win32_oleaut32_b.HostPtrResult {
@@ -346,15 +343,20 @@ priv layer WaveOleaut32BHost(
         }
     }
     fn co_task_mem_free(ptr: u64) -> bool { wole_cotask_free(ptr) }
-    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
-    fn co_task_mem_owns(_ptr: u64) -> bool { false }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wole_cotask_size(sh, ptr) }
+    fn co_task_mem_owns(ptr: u64) -> bool { wole_cotask_size(sh, ptr).is_some() }
 
     fn heap_alloc(bytes: u64, zero: bool) -> win32_oleaut32_b.HostPtrResult {
         let (ok, ptr) = wole_heap_alloc(bytes, zero)
         if ok { .Handled(ptr) } else { .Unavailable }
     }
     fn heap_free(ptr: u64) -> bool { wole_heap_free(ptr) }
-    fn heap_size(ptr: u64) -> Option<u64> { wole_heap_size(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> {
+        match wole_heap_size(ptr) {
+            .Some(sz) => .Some(sz)
+            .None => wole_cotask_size(sh, ptr)
+        }
+    }
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wole_probe_or_direct(addr, len, write) }
     fn is_callable(fn_va: u64) -> bool { wole_is_valid_cb(fn_va) }
@@ -488,14 +490,17 @@ priv layer WaveOleaut32BHost(
         }
     }
 
-    // Batched WDTP prepare/publish/receive/claim hooks are internal to `win32-combase-b`.
-    fn wdtp_prepare(_flags_va: u64, _requests: [win32_oleaut32_b.WdtpOutRequest]) -> win32_oleaut32_b.WdtpPrepareResult {
-        .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    // Batched WDTP prepare/publish/receive hooks bridged via `combase.dll!Co*Marshal*`.
+    fn wdtp_prepare(flags_va: u64, requests: [win32_oleaut32_b.WdtpOutRequest]) -> win32_oleaut32_b.WdtpPrepareResult {
+        wole_wdtp_prepare_batch(sh, flags_va, requests)
     }
-    fn wdtp_publish(_token: u64) -> Option<u32> { .Some(WOLE_RPC_S_CANNOT_SUPPORT) }
-    fn wdtp_discard(_token: u64) {}
-    fn wdtp_receive(_flags_va: u64, _payload_va: u64, _iid: win32_oleaut32_b.Guid) -> win32_oleaut32_b.WdtpReceiveResult {
-        .Err(WOLE_RPC_S_CANNOT_SUPPORT)
+    fn wdtp_publish(token: u64) -> Option<u32> { wole_wdtp_publish_batch(token) }
+    fn wdtp_discard(token: u64) { wole_wdtp_discard_batch(sh, token) }
+    fn wdtp_receive(flags_va: u64, payload_va: u64, iid: win32_oleaut32_b.Guid) -> win32_oleaut32_b.WdtpReceiveResult {
+        match wole_wdtp_unmarshal_one(sh, flags_va, payload_va, wole_ob_guid_bytes(iid)) {
+            .Ok(object_va) => .Ok { claim_id: 0u64, object_va }
+            .Err(code) => .Err(code)
+        }
     }
     fn wdtp_validate_claims(_claims: [u64]) -> Option<u32> { .None }
     fn wdtp_commit_claims(_claims: [u64]) {}
