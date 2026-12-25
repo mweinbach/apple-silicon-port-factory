@@ -269,7 +269,7 @@ priv fn apply_manifest_extra_fields(
         env.trace_gpu = .Some(true)
     }
     if env.d3d12_trace is .Some(tp) && !tp.trim().is_empty() {
-        log_verbose(verbose, "[trace] PORT_D3D12_TRACE='$tp' recorded (binary D3D12 trace recording not yet enabled in Blood d3d12-cmdlist)")
+        log_verbose(verbose, "[trace] PORT_D3D12_TRACE='$tp' enabled")
     }
     let _ = cfg.no_builtin_overrides
     ex
@@ -353,7 +353,7 @@ priv fn run_list_exports(pe_path: str, pe_bytes: [u8], as_json: bool) -> RunOutp
 priv fn run_prewarm_shaders(
     pso_manifest_path: Option<str>,
     verbose: bool,
-) -> RunOutput needs { std.sys.Fs, OutputSink } {
+) -> RunOutput needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     let .Some(mp) = pso_manifest_path else {
         emit_stderr_line("error: --prewarm-shaders requires --pso-manifest <path> or PORT_PSO_MANIFEST")
         return RunOutput.with_code(EXIT_USAGE, "missing --pso-manifest")
@@ -364,7 +364,15 @@ priv fn run_prewarm_shaders(
         return RunOutput.with_code(EXIT_ERROR, "missing pso manifest")
     }
     log_verbose(verbose, "[shaders] inspected --pso-manifest '$mp'")
-    emit_stderr_line("error: --prewarm-shaders live offline Metal 4 archive compilation is not yet implemented in Blood port-runner (manifest '$mp' verified readable)")
+    match (try d3d12_pipeline.set_recipe_path(.Some(mp.clone()))) {
+        .Ok(_) => {
+            d3d12_pipeline.set_recipe_writer(.None)
+            emit_stderr_line("error: --prewarm-shaders live offline Metal 4 archive compilation is not yet implemented in Blood d3d12-pipeline (manifest '$mp' verified readable and recipe writer opened cleanly)")
+        }
+        .Err(e) => {
+            emit_stderr_line("error: --prewarm-shaders failed to open recipe manifest '$mp': ${e.message()}")
+        }
+    }
     RunOutput.with_code(EXIT_ERROR, "prewarm-shaders unimplemented")
 }
 

@@ -24,6 +24,8 @@ DB_DIR=""
 DOMAIN_SHARDS=1
 DLL_PROFILE=""
 SHARDS_SPEC=""
+FOR_GAME=""
+FOR_GAME_MANIFEST=""
 SHARD_OPT="s"
 SHARD_LTO=""
 SHARD_LTO_SET=0
@@ -55,6 +57,8 @@ Options:
   --domain-shards              Build the 19 Stage-3 domain shards (default; kept for compatibility)
   --dll-profile MODE           Select domain shards: universal | minimal | shards:<csv>
   --shards-spec JSON           Select domain shards from a JSON file ({"shards":[...]} or [...])
+  --for-game DIR               Scan a game install via tools/plan_game_shards.py to select required shards
+  --for-game-manifest TOML     Optional game.toml manifest passed to tools/plan_game_shards.py (also --manifest)
   --shards-manifest JSON       Override blood/data/win32_shards.json
   --shard-opt N                Optimization level for domain shards (0, 1, 2, 3, s, z; default: s)
   --shard-lto MODE             LTO mode for domain shards (off, thin, full; default: thin for --release, off for --dev)
@@ -142,7 +146,7 @@ EOF
         xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -Os -Wall -Wextra -Werror \
             -c -DPFX="$pfx" "$stub_c" -o "$stub_o"
     else
-        xcrun clang -arch arm64 -Os -Wall -Wextra -Werror \
+        xcrun clang -arch arm64 -mmacosx-version-min=15.0 -Os -Wall -Wextra -Werror \
             -c -DPFX="$pfx" "$stub_c" -o "$stub_o"
     fi
     rm -f "$out_a"
@@ -253,6 +257,26 @@ while [ $# -gt 0 ]; do
             DOMAIN_SHARDS=1
             shift
             ;;
+        --for-game)
+            [ $# -ge 2 ] || { echo "error: --for-game requires a value" >&2; exit 2; }
+            FOR_GAME="$(abs_path_from_cwd "$2")"
+            DOMAIN_SHARDS=1
+            shift 2
+            ;;
+        --for-game=*)
+            FOR_GAME="$(abs_path_from_cwd "${1#--for-game=}")"
+            DOMAIN_SHARDS=1
+            shift
+            ;;
+        --for-game-manifest|--manifest)
+            [ $# -ge 2 ] || { echo "error: $1 requires a value" >&2; exit 2; }
+            FOR_GAME_MANIFEST="$(abs_path_from_cwd "$2")"
+            shift 2
+            ;;
+        --for-game-manifest=*|--manifest=*)
+            FOR_GAME_MANIFEST="$(abs_path_from_cwd "${1#*=}")"
+            shift
+            ;;
         --shards-manifest)
             [ $# -ge 2 ] || { echo "error: --shards-manifest requires a value" >&2; exit 2; }
             SHARDS_MANIFEST="$(abs_path_from_cwd "$2")"
@@ -343,6 +367,16 @@ if [ "$TARGET" = "ios-arm64" ] && [ "$SHARDS_ONLY" -eq 0 ]; then
     exit 2
 fi
 
+if [ -n "$FOR_GAME" ] && { [ -n "$DLL_PROFILE" ] || [ -n "$SHARDS_SPEC" ]; }; then
+    echo "error: --for-game cannot be combined with --dll-profile or --shards-spec" >&2
+    exit 2
+fi
+
+if [ -n "$FOR_GAME_MANIFEST" ] && [ -z "$FOR_GAME" ]; then
+    echo "error: --for-game-manifest / --manifest requires --for-game" >&2
+    exit 2
+fi
+
 if [ -n "$DLL_PROFILE" ] && [ -n "$SHARDS_SPEC" ]; then
     echo "error: pass either --dll-profile or --shards-spec, not both" >&2
     exit 2
@@ -376,11 +410,28 @@ if [ "$DOMAIN_SHARDS" -eq 1 ]; then
         echo "error: --shards-spec file not found: $SHARDS_SPEC" >&2
         exit 1
     fi
-    if [ -z "$DLL_PROFILE" ] && [ -z "$SHARDS_SPEC" ]; then
+    if [ -n "$FOR_GAME" ] && [ ! -d "$FOR_GAME" ]; then
+        echo "error: --for-game directory not found: $FOR_GAME" >&2
+        exit 1
+    fi
+    if [ -n "$FOR_GAME_MANIFEST" ] && [ ! -f "$FOR_GAME_MANIFEST" ]; then
+        echo "error: --for-game-manifest file not found: $FOR_GAME_MANIFEST" >&2
+        exit 1
+    fi
+    if [ -z "$DLL_PROFILE" ] && [ -z "$SHARDS_SPEC" ] && [ -z "$FOR_GAME" ]; then
         DLL_PROFILE="universal"
     fi
 
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/port_shards.XXXXXX")"
+
+    if [ -n "$FOR_GAME" ]; then
+        SHARDS_SPEC="$WORK_TMP/required_shards.json"
+        plan_cmd=(python3 "$REPO_ROOT/tools/plan_game_shards.py" --game-dir "$FOR_GAME" --out "$SHARDS_SPEC")
+        if [ -n "$FOR_GAME_MANIFEST" ]; then
+            plan_cmd+=(--manifest "$FOR_GAME_MANIFEST")
+        fi
+        "${plan_cmd[@]}"
+    fi
 
     PLAN_LINES="$(python3 - "$SHARDS_MANIFEST" "$DLL_PROFILE" "$SHARDS_SPEC" <<'PY'
 import json, sys

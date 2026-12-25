@@ -134,7 +134,7 @@ priv fn create_upscaler_with_desc(
     ext: ExtHandle,
     mode: win32_gpu_vendor.UpscalerMode,
     d: win32_gpu_vendor.UpscalerCreateDesc,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
     let policy = with_meta(h) { mut m => m.upscaler_mode }
     if policy == UPSCALER_MODE_OFF {
         return .Err(win32_abi_core.E_NOTIMPL)
@@ -151,8 +151,11 @@ priv fn create_upscaler_with_desc(
     let compiler = be.psos.compiler()
     let desc_opt: Option<d3d12_extras.MetalFxScalerDesc> = match mode {
         .Spatial => {
+            let is_linear_fmt = d.color_format == 2u32 || d.color_format == 10u32 || d.color_format == 26u32
             let cm: d3d12_resources.ColorProcessingMode = if (d.flags & win32_gpu_vendor.UPSCALER_FLAG_HDR) != 0u32 {
                 .Hdr
+            } else if is_linear_fmt {
+                .Linear
             } else {
                 .Perceptual
             }
@@ -317,7 +320,7 @@ priv fn evaluate_upscaler_handle(
 priv layer RunnerUpscalerBackendHook(
     move h: RunnerHandle,
     move ext: ExtHandle,
-): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+): win32_gpu_vendor.UpscalerBackendHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
     defer close_ext_handle(move ext)
     defer close_runner_handle(move h)
 
@@ -651,7 +654,7 @@ priv fn dispatch_ext_gpu_vendor(
         xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3
     }
     let res = provide {
-        win32_gpu_vendor.DStorageGpuCopyHook.Unsupported,
+        RunnerDStorageGpuCopyHook(share_runner_handle(h), share_ext_handle(ext)),
         win32_gpu_vendor.DStorageCodecHook.BuiltinGDeflate,
         RunnerDStorageSyncHook(share_runner_handle(h), share_ext_handle(ext)),
         RunnerUpscalerBackendHook(share_runner_handle(h), share_ext_handle(ext)),
@@ -674,7 +677,14 @@ priv fn dispatch_ext_d3d10(
     r8: u64,
     r9: u64,
     rsp: u64,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    // Strict lock order: `d3d10 -> d3d11`. Intentionally bypasses `m.d3d11_disabled`
+    // because `win32-d3d10` is backed internally by `win32-d3d11`.
     let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d10) }) {
         .Ready(s) => move s
         .Init => {
@@ -682,13 +692,44 @@ priv fn dispatch_ext_d3d10(
                 std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d10) }
                 return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d10 state init failed" })
             }
+            std.sync.Shared.with(ext.inner) { ex => ex.d10_initialized.store(1u32, .Release) }
             move s
         }
         .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d10" })
     }
-    let args = win32_d3d10.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-    let res = win32_d3d10.dispatch_token(mut st, va, args)
+    let d11 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d11) }) {
+        .Ready(s) => move s
+        .Init => {
+            let .Ok(s) = try win32_d3d11.D3d11State.new_shared() else {
+                std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d11) }
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "d3d11 state init failed for d3d10" })
+            }
+            std.sync.Shared.with(ext.inner) { ex => ex.d11_initialized.store(1u32, .Release) }
+            move s
+        }
+        .Busy => {
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d11 from d3d10" })
+        }
+    }
+    let args = win32_d3d11.Win64Args.from_host_call_xmm(
+        rcx, rdx, r8, r9, rsp,
+        low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
+    )
+    let res = provide {
+        RunnerDxgiSurfaceHook(share_runner_handle(h)),
+        RunnerD3d10IncludeHook(share_runner_handle(h)),
+    } {
+        win32_d3d10.dispatch_va_with_d3d11_hooks(mut st, mut d11, va, args)
+    }
+    let _ = cpu
+    let evs = d11.drain_pending_dxgi_events()
+    put_ext_lazy_with(ext, move d11) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+    for evh in evs {
+        signal_nt_event(h, evh)
+    }
     finish_opt_u64(h, target, res)
 }
 

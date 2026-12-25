@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Direct x86-64 `syscall` dispatch covering all 30 Windows 10 SSNs in
+/// `win32_ntdll.standard_win10_ssns()` plus `NtContinue` (`0x0043`) and
+/// `NtRemoveIoCompletion` (`0x0009`).
+namespace port_runner
+
+priv const SSN_NT_REMOVE_IO_COMPLETION: u32 = 0x0009u32
+priv const SSN_NT_CONTINUE: u32 = 0x0043u32
+
+/// Map a Windows 10 x64 system service number (SSN) from
+/// `win32_ntdll.standard_win10_ssns()` to its `win32_ntdll` export ID.
+priv fn ntdll_export_id_for_win10_ssn(ssn: u32) -> Option<u32> {
+    match ssn {
+        0x0004u32 => .Some(win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT)
+        0x0006u32 => .Some(win32_ntdll.EXP_NT_READ_FILE)
+        0x0008u32 => .Some(win32_ntdll.EXP_NT_WRITE_FILE)
+        0x000Au32 => .Some(win32_ntdll.EXP_NT_RELEASE_SEMAPHORE)
+        0x000Eu32 => .Some(win32_ntdll.EXP_NT_SET_EVENT)
+        0x000Fu32 => .Some(win32_ntdll.EXP_NT_CLOSE)
+        0x0011u32 => .Some(win32_ntdll.EXP_NT_QUERY_INFORMATION_FILE)
+        0x0018u32 => .Some(win32_ntdll.EXP_NT_ALLOCATE_VIRTUAL_MEMORY)
+        0x0019u32 => .Some(win32_ntdll.EXP_NT_QUERY_INFO_PROCESS)
+        0x001Eu32 => .Some(win32_ntdll.EXP_NT_FREE_VIRTUAL_MEMORY)
+        0x0020u32 => .Some(win32_ntdll.EXP_NT_RELEASE_MUTANT)
+        0x0023u32 => .Some(win32_ntdll.EXP_NT_QUERY_VIRTUAL_MEMORY)
+        0x0025u32 => .Some(win32_ntdll.EXP_NT_QUERY_INFO_THREAD)
+        0x0027u32 => .Some(win32_ntdll.EXP_NT_SET_INFORMATION_FILE)
+        0x002Cu32 => .Some(win32_ntdll.EXP_NT_TERMINATE_PROCESS)
+        0x0031u32 => .Some(win32_ntdll.EXP_NT_QUERY_PERF_COUNTER)
+        0x0033u32 => .Some(win32_ntdll.EXP_NT_OPEN_FILE)
+        0x0034u32 => .Some(win32_ntdll.EXP_NT_DELAY_EXECUTION)
+        0x0036u32 => .Some(win32_ntdll.EXP_NT_QUERY_SYSTEM_INFO)
+        0x003Cu32 => .Some(win32_ntdll.EXP_NT_DUPLICATE_OBJECT)
+        0x003Eu32 => .Some(win32_ntdll.EXP_NT_CLEAR_EVENT)
+        0x0046u32 => .Some(win32_ntdll.EXP_NT_YIELD_EXECUTION)
+        0x0048u32 => .Some(win32_ntdll.EXP_NT_CREATE_EVENT)
+        0x0050u32 => .Some(win32_ntdll.EXP_NT_PROTECT_VIRTUAL_MEMORY)
+        0x0053u32 => .Some(win32_ntdll.EXP_NT_TERMINATE_THREAD)
+        0x0055u32 => .Some(win32_ntdll.EXP_NT_CREATE_FILE)
+        0x005Au32 => .Some(win32_ntdll.EXP_NT_QUERY_SYSTEM_TIME)
+        0x005Bu32 => .Some(win32_ntdll.EXP_NT_WAIT_FOR_MULTIPLE_OBJECTS)
+        0x0061u32 => .Some(win32_ntdll.EXP_NT_CANCEL_TIMER)
+        0x0062u32 => .Some(win32_ntdll.EXP_NT_SET_TIMER)
+        _ => .None
+    }
+}
+
+/// Dispatch a direct x86-64 `syscall` instruction into `win32_ntdll` using the
+/// Win64 syscall ABI (`eax` = SSN, `r10` = arg0, `rdx` = arg1, `r8` = arg2,
+/// `r9` = arg3, stack args at `rsp + 0x28`).
+priv fn handle_syscall_stop(
+    h: RunnerHandle,
+    num: u64,
+    rip: u64,
+    next_rip_in: u64,
+    mut cpu: x86_cpu.Cpu,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let resume_rip = if next_rip_in != 0u64 { next_rip_in } else { rip + 2u64 }
+    let ssn = (num & 0xFFFF_FFFFu64).to_u32()
+    let r10 = cpu.gpr[x86_cpu.GPR_R10]
+    let rdx = cpu.gpr[x86_cpu.GPR_RDX]
+    let r8 = cpu.gpr[x86_cpu.GPR_R8]
+    let r9 = cpu.gpr[x86_cpu.GPR_R9]
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    let arg5 = (try port_guest_mem.rd_u64(rsp + 0x28u64)).ok() ?? 0u64
+    if ssn == SSN_NT_CONTINUE {
+        if r10 != 0u64 {
+            if (try x86_eh.read_context_raw(r10)) is .Ok(ctx) {
+                apply_context_to_cpu(mut cpu, ctx)
+                return
+            }
+        }
+        cpu.write_gpr(.RAX, 0xC000_000Du64)
+        cpu.write_gpr(.RCX, resume_rip)
+        cpu.rip = resume_rip
+        return
+    }
+    let status: u64 = if ssn == SSN_NT_REMOVE_IO_COMPLETION {
+        dispatch_syscall_remove_iocp(h, r10, rdx, r8, r9, arg5)
+    } else if ntdll_export_id_for_win10_ssn(ssn) is .Some(nt_id) {
+        let nt_args = win32_ntdll.Win64Args.from_host_call(r10, rdx, r8, r9, rsp)
+        let act = provide {
+            RunnerLoaderHooks(h),
+            RunnerGuestDispatch(h),
+        } {
+            dispatch_ntdll_call(h, nt_id, nt_args, mut cpu)
+        }
+        match move act {
+            .Continue { rax } => rax
+            .ContinueCpu => return
+            .Stop(stp) => {
+                meta_set_pending_if_none(h, move stp)
+                0u64
+            }
+        }
+    } else {
+        let ssn_hex = format_hex4_lower(ssn)
+        let log_key = "ntsyscall:$ssn_hex"
+        let first = with_meta(h) { mut m => m.unimpl_logged.insert(log_key.clone()) }
+        if first {
+            let r10_h = win32_abi_core.format_hex_u64(r10)
+            let rdx_h = win32_abi_core.format_hex_u64(rdx)
+            let r8_h = win32_abi_core.format_hex_u64(r8)
+            let r9_h = win32_abi_core.format_hex_u64(r9)
+            emit_stderr_line("ntsyscall: unhandled direct syscall unknown (SSN=$ssn_hex, r10=$r10_h, rdx=$rdx_h, r8=$r8_h, r9=$r9_h) -> STATUS_NOT_IMPLEMENTED")
+        }
+        win32_abi_core.STATUS_NOT_IMPLEMENTED.cast_unsigned().to_u64()
+    }
+    cpu.write_gpr(.RAX, status)
+    cpu.write_gpr(.RCX, resume_rip)
+    cpu.rip = resume_rip
+}

@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core OS, middleware, graphics-hook, and JIT host-helper layers bridging
+/// leaf `win32-*` packages to `port-runner` state.
+///
+/// Lock discipline:
+/// - `RunnerGlobalMemHook` acquires `SLOT_K32 -> SLOT_NT` (only used when
+///   `SLOT_COM` is held or standalone).
+/// - `RunnerWs2IocpHook` and `RunnerWs2FileReadHook` run under `SLOT_WS2` and
+///   only acquire `SLOT_K32 -> SLOT_NT` (`SLOT_WS2 -> SLOT_K32 -> SLOT_NT`).
+/// - `RunnerIocpExternalHandleHook` NEVER acquires `SLOT_WS2`; callers probe
+///   `ws.is_socket_handle` before `SLOT_K32` and associate after releasing.
+/// - Steam callbacks are queued during `dispatch_va_with_callbacks` and invoked
+///   AFTER returning `SteamState` to `ext.inner.steam` (zero `.Busy` re-entrancy).
+namespace port_runner
+
+// ---------------------------------------------------------------------------
+// 1. win32-com-shell: GlobalMemHook & GetHGlobalFromStream
+// ---------------------------------------------------------------------------
+
+priv layer RunnerGlobalMemHook(
+    move h: RunnerHandle,
+): win32_com_shell.GlobalMemHook needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn global_alloc(flags: u32, bytes: u64) -> Option<u64> {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .None }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .None
+        }
+        let hm = win32_kernel32.global_alloc_ex(mut k32, mut nt, flags, bytes)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if hm == 0u64 { .None } else { .Some(hm) }
+    }
+
+    fn global_realloc(hmem: u64, bytes: u64, flags: u32) -> Option<u64> {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .None }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .None
+        }
+        let hm = win32_kernel32.global_realloc(mut k32, mut nt, hmem, bytes, flags)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if hm == 0u64 { .None } else { .Some(hm) }
+    }
+
+    fn global_lock(hmem: u64) -> Option<u64> {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .None }
+        let p = win32_kernel32.global_lock(mut k32, hmem)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if p == 0u64 { .None } else { .Some(p) }
+    }
+
+    fn global_unlock(hmem: u64) -> bool {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return false }
+        let prev_err = win32_rt_base.tls_get_last_error()
+        let rc = win32_kernel32.global_unlock(mut k32, hmem)
+        let err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_last_error(prev_err)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        rc != 0u32 || err == 0u32
+    }
+
+    fn global_size(hmem: u64) -> Option<u64> {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return .None }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .None
+        }
+        let sz = win32_kernel32.global_size(k32, nt, hmem)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        .Some(sz)
+    }
+
+    fn global_free(hmem: u64) -> bool {
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return false }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return false
+        }
+        let rem = win32_kernel32.global_free_ex(mut k32, mut nt, hmem)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        rem == 0u64
+    }
+}
+
+priv fn dispatch_get_hglobal_from_stream(
+    h: RunnerHandle,
+    pstm: u64,
+    phglobal: u64,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, RunnerHostServices } {
+    let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant com-shell GetHGlobalFromStream" })
+    }
+    let hr = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
+        win32_com_shell.get_hglobal_from_stream(cs, pstm, phglobal)
+    }
+    put_slot_with(h, SLOT_COM, move cs) { ri_h, sg_h => put_slot_staged(ri_h.com, sg_h) }
+    .Continue { rax: hr.cast_unsigned().to_u64() }
+}
+
+// ---------------------------------------------------------------------------
+// 2. win32-steam: deferred unlocked ContextInit + CallbackInvoke hooks
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum PendingSteamCb {
+    ContextInit { cb_va: u64, ctx_va: u64 }
+    Broadcast { fn_va: u64, cb_va: u64, param_va: u64 }
+    CallResult { fn_va: u64, cb_va: u64, param_va: u64, io_failure: bool, api_call: u64 }
+}
+
+priv fn release_steam_cb_queue(move q: std.sync.Shared<std.sync.Mutex<Vec<PendingSteamCb>>>) {
+    std.sync.Shared.release_mutex(move q)
+}
+
+priv layer RunnerSteamContextInitHook(
+    move q: std.sync.Shared<std.sync.Mutex<Vec<PendingSteamCb>>>,
+): win32_steam.ContextInitHook {
+    defer release_steam_cb_queue(move q)
+
+    fn invoke(cb_va: u64, ctx_va: u64) {
+        if cb_va != 0u64 {
+            std.sync.Shared.with_mutex(q) { mut v => v.push(.ContextInit { cb_va, ctx_va }) }
+        }
+    }
+}
+
+priv layer RunnerSteamCallbackHook(
+    move q: std.sync.Shared<std.sync.Mutex<Vec<PendingSteamCb>>>,
+): win32_steam.CallbackInvokeHook {
+    defer release_steam_cb_queue(move q)
+
+    fn invoke_broadcast(fn_va: u64, cb_va: u64, param_va: u64) {
+        if fn_va != 0u64 {
+            std.sync.Shared.with_mutex(q) { mut v => v.push(.Broadcast { fn_va, cb_va, param_va }) }
+        }
+    }
+
+    fn invoke_call_result(fn_va: u64, cb_va: u64, param_va: u64, io_failure: bool, api_call: u64) {
+        if fn_va != 0u64 {
+            std.sync.Shared.with_mutex(q) { mut v =>
+                v.push(.CallResult { fn_va, cb_va, param_va, io_failure, api_call })
+            }
+        }
+    }
+}
+
+priv fn run_pending_steam_callbacks(
+    h: RunnerHandle,
+    cbs: [PendingSteamCb],
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    for cb in cbs {
+        match cb {
+            .ContextInit { cb_va, ctx_va } => {
+                let _ = invoke_guest_callback(h, cb_va, ctx_va, 0u64, 0u64, 0u64)
+            }
+            .Broadcast { fn_va, cb_va, param_va } => {
+                let _ = invoke_guest_callback(h, fn_va, cb_va, param_va, 0u64, 0u64)
+            }
+            .CallResult { fn_va, cb_va, param_va, io_failure, api_call } => {
+                let fail_u64 = if io_failure { 1u64 } else { 0u64 }
+                let _ = invoke_guest_callback(h, fn_va, cb_va, param_va, fail_u64, api_call)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. win32-dbghelp-imm, win32-crypt-extra, KeyLayoutHook, D3d11GdiHook
+// ---------------------------------------------------------------------------
+
+priv fn hook_mod_from_loaded(lm: port_mapper.LoadedModule) -> win32_dbghelp_imm.HookModuleInfo {
+    win32_dbghelp_imm.HookModuleInfo {
+        base: lm.base
+        size: lm.size_of_image
+        time_date_stamp: 0u32
+        checksum: 0u32
+        name: lm.name.clone()
+        image_path: lm.full_path.clone()
+        has_mapped_pe: !lm.is_builtin && !lm.force_empty
+    }
+}
+
+priv layer RunnerDbgModuleHook(
+    move h: RunnerHandle,
+): win32_dbghelp_imm.DbgModuleHook needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn list_modules(_process: u64) -> Vec<win32_dbghelp_imm.HookModuleInfo> {
+        with_mapper(h) { mut slot =>
+            let out: Vec<win32_dbghelp_imm.HookModuleInfo> = []
+            if slot is .Some(m) {
+                let mods = m.modules()
+                for i in 0u64..mods.len() {
+                    if mods.get_view(i) is .Some(lm) {
+                        if !lm.force_empty && lm.base != 0u64 {
+                            out.push(hook_mod_from_loaded(lm))
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn module_by_addr(_process: u64, addr: u64) -> Option<win32_dbghelp_imm.HookModuleInfo> {
+        if addr == 0u64 { return .None }
+        with_mapper(h) { mut slot =>
+            let found: Option<win32_dbghelp_imm.HookModuleInfo> = .None
+            if slot is .Some(m) {
+                let mods = m.modules()
+                for i in 0u64..mods.len() {
+                    if mods.get_view(i) is .Some(lm) {
+                        let sz = lm.size_of_image.to_u64()
+                        if !lm.force_empty && lm.base != 0u64 && addr >= lm.base && addr - lm.base < sz {
+                            found = .Some(hook_mod_from_loaded(lm))
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    fn module_by_name(_process: u64, name: str) -> Option<win32_dbghelp_imm.HookModuleInfo> {
+        if name.is_empty() { return .None }
+        let want = port_manifest.to_ascii_lower(path_basename(name))
+        with_mapper(h) { mut slot =>
+            let found: Option<win32_dbghelp_imm.HookModuleInfo> = .None
+            if slot is .Some(m) {
+                let mods = m.modules()
+                for i in 0u64..mods.len() {
+                    if mods.get_view(i) is .Some(lm) {
+                        if !lm.force_empty && port_manifest.to_ascii_lower(lm.name) == want {
+                            found = .Some(hook_mod_from_loaded(lm))
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    fn nearest_symbol(_process: u64, _addr: u64) -> Option<win32_dbghelp_imm.HookSymbolInfo> { .None }
+    fn symbol_by_name(_process: u64, _name: str) -> Option<win32_dbghelp_imm.HookSymbolInfo> { .None }
+
+    fn runtime_function(_process: u64, addr: u64) -> Option<u64> {
+        if addr == 0u64 { return .None }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .None }
+        let rf = provide { x86_eh.GuestDispatch.Unavailable } {
+            win32_ntdll.rtl_lookup_function_entry(mut nt, addr, 0u64, 0u64)
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        if rf == 0u64 { .None } else { .Some(rf) }
+    }
+}
+
+priv layer RunnerDpapiKeyHook(
+    enabled: bool,
+): win32_crypt_extra.DpapiKeyHook needs { win32_crypt32.Crypt32AppleFfi } {
+    fn get_master_key(local_machine: bool) -> win32_crypt_extra.DpapiKeyResult {
+        if !enabled {
+            return .UseEphemeral
+        }
+        let acct = if local_machine { "local-machine" } else { "current-user" }
+        match (try win32_crypt32.keychain_get_or_create_dpapi_key(acct)) {
+            .Ok(key) => .Provided(key)
+            .Err(_) => .UseEphemeral
+        }
+    }
+}
+
+priv layer RunnerKeyLayoutHook: win32_user_gdi_advapi.KeyLayoutHook needs { win32_window.WindowAppkitFfi } {
+    fn translate_vk(
+        vk: u32,
+        scancode: u32,
+        key_state: [u8; 256],
+        preserve_state: bool,
+        dead_state: u32,
+    ) -> win32_user_gdi_advapi.KeyLayoutResult {
+        let ds = dead_state
+        match win32_window.translate_vk_to_unicode(vk, scancode, key_state, preserve_state, mut ds) {
+            .Chars { units } => .Chars { units: move units, dead_state: ds }
+            .DeadKey { units } => .DeadKey { units: move units, dead_state: ds }
+            .None => .None { dead_state: ds }
+            .Unavailable => .Unavailable
+        }
+    }
+}
+
+priv layer RunnerD3d11GdiHook(
+    move h: RunnerHandle,
+): win32_d3d11.D3d11GdiHook needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn is_supported() -> bool { true }
+
+    fn create_surface_dc(width: u32, height: u32, stride: u32, ptr: u64, byte_len: u64) -> (u64, u64) {
+        let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+            return (0u64, 0u64)
+        }
+        let pair = win32_user_gdi_advapi.create_external_surface_dc(mut uga[0].gdi32, width, height, stride, ptr, byte_len)
+        put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        pair
+    }
+
+    fn destroy_surface_dc(hdc: u64, hbmp: u64) {
+        if hdc == 0u64 && hbmp == 0u64 { return }
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            win32_user_gdi_advapi.destroy_external_surface_dc(mut uga[0].gdi32, hdc, hbmp)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. WS2 <-> Kernel32 IOCP hooks (ABBA-free SLOT_WS2 -> SLOT_K32 -> SLOT_NT)
+// ---------------------------------------------------------------------------
+
+priv const WS2_FILE_READ_MAX_CHUNK: u32 = 4u32 * 1024u32 * 1024u32
+
+priv layer RunnerWs2IocpHook(
+    move h: RunnerHandle,
+): win32_ws2.Ws2IocpHook needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn post_completion(iocp_handle: u64, bytes: u32, key: u64, overlapped_va: u64) {
+        if iocp_handle == 0u64 { return }
+        let ring_opt: Option<u64> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let r = win32_kernel32.iocp_acquire_ring(k32, iocp_handle)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            r
+        } else {
+            .None
+        }
+        if ring_opt is .Some(ring_va) {
+            defer win32_kernel32.iocp_release_ring(ring_va)
+            let prev_err = win32_rt_base.tls_get_last_error()
+            let _ = win32_kernel32.post_queued_completion_status_unlocked(ring_va, bytes, key, overlapped_va)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+    }
+}
+
+priv layer RunnerWs2FileReadHook(
+    move h: RunnerHandle,
+): win32_ws2.Ws2FileReadHook needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    defer close_runner_handle(move h)
+
+    fn read_file_chunk(h_file: u64, offset: u64, use_offset: bool, max_bytes: u32) -> Option<Result<Vec<u8>, u32>> {
+        if h_file == 0u64 { return .Some(.Err(win32_abi_core.ERROR_INVALID_HANDLE)) }
+        if max_bytes == 0u32 { return .Some(.Ok([])) }
+        let want = if max_bytes > WS2_FILE_READ_MAX_CHUNK { WS2_FILE_READ_MAX_CHUNK } else { max_bytes }
+        let total = 64u64 + want.to_u64()
+        let ps = port_guest_mem.page_size()
+        let map_len = ((total + ps - 1u64) / ps) * ps
+        let .Ok(base) = try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false) else {
+            return .Some(.Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY))
+        }
+        defer { let _ = (try port_guest_mem.vm_free(base, map_len)).is_ok() }
+        let ov_va = if use_offset {
+            port_guest_mem.GuestMemSys.wr_u64(base + 0u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(base + 8u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u32(base + 16u64, (offset & 0xFFFF_FFFFu64).to_u32())
+            port_guest_mem.GuestMemSys.wr_u32(base + 20u64, (offset >> 32u32).to_u32())
+            port_guest_mem.GuestMemSys.wr_u64(base + 24u64, 0u64)
+            base
+        } else {
+            0u64
+        }
+        let nread_va = base + 32u64
+        let buf_va = base + 64u64
+        port_guest_mem.GuestMemSys.wr_u32(nread_va, 0u32)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return .Some(.Err(win32_abi_core.ERROR_INVALID_HANDLE))
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return .Some(.Err(win32_abi_core.ERROR_INVALID_HANDLE))
+        }
+        let prev_err = win32_rt_base.tls_get_last_error()
+        let ok = win32_kernel32.read_file(mut k32, mut nt, h_file, buf_va, want, nread_va, ov_va)
+        let err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_last_error(prev_err)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if ok == 0u32 {
+            return .Some(.Err(if err != 0u32 { err } else { win32_abi_core.ERROR_INVALID_HANDLE }))
+        }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(nread_va).to_u64(), want.to_u64())
+        let out = Vec.zeroed_u8(got)
+        if got > 0u64 {
+            let _ = (try port_guest_mem.read_into(buf_va, mut out.view_of_mut())).is_ok()
+        }
+        .Some(.Ok(move out))
+    }
+}
+
+priv fn release_iocp_assoc_box(move b: std.sync.Shared<std.sync.Mutex<Option<(u64, u64, u64)>>>) {
+    std.sync.Shared.release_mutex(move b)
+}
+
+priv layer RunnerIocpExternalHandleHook(
+    ext_handle: u64,
+    is_sock: bool,
+    move assoc: std.sync.Shared<std.sync.Mutex<Option<(u64, u64, u64)>>>,
+): win32_kernel32.IocpExternalHandleHook {
+    defer release_iocp_assoc_box(move assoc)
+
+    fn is_external_handle(handle: u64) -> bool {
+        is_sock && handle == ext_handle
+    }
+
+    fn associate_external(handle: u64, iocp_handle: u64, key: u64) -> u32 {
+        if !is_sock || handle != ext_handle {
+            return win32_abi_core.ERROR_INVALID_HANDLE
+        }
+        std.sync.Shared.with_mutex(assoc) { mut slot => slot = .Some((handle, iocp_handle, key)) }
+        0u32
+    }
+
+    fn set_completion_modes(handle: u64, _flags: u8) -> u32 {
+        if is_sock && handle == ext_handle { 0u32 } else { win32_abi_core.ERROR_INVALID_HANDLE }
+    }
+}
+
+priv fn dispatch_create_io_completion_port_hooked(
+    h: RunnerHandle,
+    file_handle: u64,
+    existing_port: u64,
+    completion_key: u64,
+    concurrent_threads: u32,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys } {
+    // Probe `SLOT_WS2` BEFORE taking `SLOT_K32 -> SLOT_NT` to preserve ABBA freedom.
+    let is_sock = if file_handle != 0u64 && file_handle != std.u64.MAX && file_handle != 0xFFFF_FFFFu64 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
+            let s = ws.is_socket_handle(file_handle)
+            put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+            s
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let assoc_box = std.sync.Shared.new_mutex(Option<(u64, u64, u64)>.None)
+    defer std.sync.Shared.release_mutex(move assoc_box)
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 CreateIoCompletionPort" })
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll CreateIoCompletionPort" })
+    }
+    let port = provide { RunnerIocpExternalHandleHook(file_handle, is_sock, std.sync.Shared.share(assoc_box)) } {
+        win32_kernel32.create_io_completion_port_with_hook(
+            mut k32, nt, file_handle, existing_port, completion_key, concurrent_threads,
+        )
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let assoc = std.sync.Shared.with_mutex(assoc_box) { mut slot => std.mem.take(mut slot) }
+    if port != 0u64 {
+        if assoc is .Some((sock, iocp_h, key)) {
+            let linked = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
+                let ok = ws.associate_iocp(sock, iocp_h, key)
+                put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+                ok
+            } else {
+                false
+            }
+            if !linked {
+                if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k2) {
+                    k2.disassociate_iocp_handle(sock)
+                    put_slot_with(h, SLOT_K32, move k2) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                }
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                return .Continue { rax: 0u64 }
+            }
+        }
+    }
+    .Continue { rax: port }
+}
+
+priv fn poll_ws2_iocp_completions(h: RunnerHandle) needs { port_guest_mem.GuestMemSys, win32_ws2.Ws2Sys, win32_ws2.EventSignaler } {
+    if std.sync.Shared.with(h.inner, { ri_h => try_take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
+        if ws.pending_op_count() > 0u64 {
+            let _ = provide { RunnerWs2IocpHook(share_runner_handle(h)) } {
+                ws.poll_completions_with_iocp()
+            }
+        }
+        put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
+    }
+}
+
+priv fn disassociate_ws2_iocp_handle(h: RunnerHandle, sock: u64) needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        k32.disassociate_iocp_handle(sock)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Audio hotplug snapshot & deferred IMMNotificationClient delivery
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct AudioHotplugSnap {
+    def_render: str
+    def_capture: str
+    ids: Vec<str>
+}
+
+@derive(Eq, Show)
+priv enum PendingAudioNotify {
+    DeviceAdded(str)
+    DeviceRemoved(str)
+    DefaultChanged { flow: u32, id: str }
+}
+
+priv fn capture_audio_snap(ast: win32_audio.AudioState) -> AudioHotplugSnap {
+    let def_r = match (try ast.enumerator.get_default_audio_endpoint(win32_audio.DATA_FLOW_RENDER, 0u32)) {
+        .Ok(d) => d.id.clone()
+        .Err(_) => ""
+    }
+    let def_c = match (try ast.enumerator.get_default_audio_endpoint(win32_audio.DATA_FLOW_CAPTURE, 0u32)) {
+        .Ok(d) => d.id.clone()
+        .Err(_) => ""
+    }
+    let ids: Vec<str> = []
+    if (try ast.enumerator.enum_audio_endpoints(win32_audio.DATA_FLOW_ALL, win32_audio.DEVICE_STATE_ACTIVE)) is .Ok(devs) {
+        for d in devs {
+            ids.push(d.id.clone())
+        }
+    }
+    AudioHotplugSnap { def_render: def_r, def_capture: def_c, ids: move ids }
+}
+
+priv fn diff_audio_snaps(before: AudioHotplugSnap, after: AudioHotplugSnap) -> Vec<PendingAudioNotify> {
+    let out: Vec<PendingAudioNotify> = []
+    for id in after.ids {
+        if !before.ids.contains(id) {
+            out.push(.DeviceAdded(id.clone()))
+        }
+    }
+    for id in before.ids {
+        if !after.ids.contains(id) {
+            out.push(.DeviceRemoved(id.clone()))
+        }
+    }
+    if !after.def_render.is_empty() && after.def_render != before.def_render {
+        out.push(.DefaultChanged { flow: win32_audio.DATA_FLOW_RENDER, id: after.def_render.clone() })
+    }
+    if !after.def_capture.is_empty() && after.def_capture != before.def_capture {
+        out.push(.DefaultChanged { flow: win32_audio.DATA_FLOW_CAPTURE, id: after.def_capture.clone() })
+    }
+    out
+}
+
+/// Drain any audio hotplug notifications collected by `poll_audio_hotplug_events`
+/// onto registered `IMMNotificationClient` COM objects with both `ext.audio` and
+/// `ext.audio_com` unlocked.
+priv fn drain_audio_hotplug_notifications(h: RunnerHandle) needs { RunnerHostServices, RunnerBaseLayers } {
+    let evs = with_meta(h) { mut m =>
+        if m.pending_audio_notifies.is_empty() {
+            Vec<PendingAudioNotify>.new()
+        } else {
+            std.mem.replace(mut m.pending_audio_notifies, [])
+        }
+    }
+    if evs.is_empty() { return }
+    let clients: Vec<u64> = match std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.audio_com) }) {
+        .Some(.Ready(cst)) => {
+            let cs = cst.notify_callbacks.clone()
+            put_lazy_with(h, move cst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio_com, sg_h) }
+            cs
+        }
+        .Some(.Init) => {
+            std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.audio_com) }
+            []
+        }
+        _ => []
+    }
+    if clients.is_empty() { return }
+    let map_len = port_guest_mem.page_size()
+    let .Ok(str_va) = try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false) else { return }
+    defer { let _ = (try port_guest_mem.vm_free(str_va, map_len)).is_ok() }
+    for ev in evs {
+        match ev {
+            .DeviceAdded(id) => {
+                let _ = (try win32_rt_base.write_wstr_u16_trunc(str_va, 2048u64, id)).is_ok()
+                for c in clients {
+                    let _ = call_guest_com_method(h, c, 4u64, str_va, 0u64, 0u64)
+                }
+            }
+            .DeviceRemoved(id) => {
+                let _ = (try win32_rt_base.write_wstr_u16_trunc(str_va, 2048u64, id)).is_ok()
+                for c in clients {
+                    let _ = call_guest_com_method(h, c, 5u64, str_va, 0u64, 0u64)
+                }
+            }
+            .DefaultChanged { flow, id } => {
+                let _ = (try win32_rt_base.write_wstr_u16_trunc(str_va, 2048u64, id)).is_ok()
+                for c in clients {
+                    let _ = call_guest_com_method(h, c, 6u64, flow.to_u64(), 0u64, str_va)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. C11: JIT sys_helpers and avx512_helper callbacks (return 0 to bail)
+// ---------------------------------------------------------------------------
+
+/// `fn(cpu: *mut Cpu, op_id: u64, arg0: u64, arg1: u64) -> u64`.
+/// Handles topology-independent `CPUID`, `XGETBV`, `RDRAND`, and `RDSEED`
+/// directly; returns `0` for `X87_*`, `FXSAVE`/`XSAVE`, and topology-dependent
+/// `CPUID` leaves so JIT bails cleanly to `x86_interp` without mutating state.
+@c_fn("aspf_runner_sys_helper")
+priv fn runner_sys_helper_cb(cpu_ptr: u64, op_id: u64, arg0: u64, _arg1: u64) -> u64 {
+    if cpu_ptr == 0u64 { return 0u64 }
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        if op_id == x86_jit.SYS_OP_XGETBV {
+            let ecx = (port_guest_mem.GuestMemSys.rd_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64) & 0xFFFF_FFFFu64).to_u32()
+            if ecx != 0u32 { return 0u64 }
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, x86_cpu.CPUID_XCR0.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RDX * 8u64, 0u64)
+            return 1u64
+        }
+        if op_id == x86_jit.SYS_OP_CPUID {
+            let leaf = (port_guest_mem.GuestMemSys.rd_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64) & 0xFFFF_FFFFu64).to_u32()
+            let sub = (port_guest_mem.GuestMemSys.rd_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64) & 0xFFFF_FFFFu64).to_u32()
+            let indep = leaf == 0u32 || leaf == 7u32 || leaf == 0xDu32
+                || (leaf >= 0x8000_0000u32 && leaf <= 0x8000_0007u32)
+            if !indep { return 0u64 }
+            let feats = runner_cpuid_features()
+            let topo = x86_cpu.CpuTopology.with_cores(1u32)
+            let r = x86_cpu.cpuid_leaf(leaf, sub, feats, topo, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RAX * 8u64, r.eax.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RBX * 8u64, r.ebx.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RCX * 8u64, r.ecx.to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(cpu_ptr + x86_cpu.OFF_GPR + x86_cpu.GPR_RDX * 8u64, r.edx.to_u64())
+            return 1u64
+        }
+        if op_id == x86_jit.SYS_OP_RDRAND || op_id == x86_jit.SYS_OP_RDSEED {
+            let reg_idx = arg0 & 0xFFu64
+            let bits = (arg0 >> 8u32) & 0xFFu64
+            if reg_idx >= 16u64 || (bits != 16u64 && bits != 32u64 && bits != 64u64) {
+                return 0u64
+            }
+            let buf: [u8; 8] = [0u8; 8]
+            let ok = win32_bcrypt.BcryptAppleFfi.random(mut buf, 8u32) == 0i32
+            let raw = if ok { std.bytes.load_u64_le(buf, 0u64) } else { 0u64 }
+            let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_ptr) else { return 0u64 }
+            if bits == 16u64 {
+                cpu.gpr[reg_idx] = (cpu.gpr[reg_idx] & (std.u64.MAX ^ 0xFFFFu64)) | (raw & 0xFFFFu64)
+            } else if bits == 32u64 {
+                cpu.gpr[reg_idx] = raw & 0xFFFF_FFFFu64
+            } else {
+                cpu.gpr[reg_idx] = raw
+            }
+            let rf = (cpu.rflags() & (std.u32.MAX ^ 0x08D5u32)) | (if ok { 1u32 } else { 0u32 })
+            cpu.set_rflags(rf)
+            if (try x86_exec.write_cpu_raw(cpu_ptr, cpu)).is_ok() { 1u64 } else { 0u64 }
+        } else {
+            0u64
+        }
+    }
+}
+
+/// `fn(cpu: *mut Cpu, avx512_state: *mut Avx512State, meta: u64, ip: u64) -> u64`.
+/// Executes register-only EVEX/opmask/XOP instructions in place; returns `0`
+/// for memory-operand or unhandled instructions so JIT bails cleanly to
+/// `x86_interp` without risking a `SIGSEGV` longjmp past Blood stack frames.
+@c_fn("aspf_runner_avx512_helper")
+priv fn runner_avx512_helper_cb(cpu_ptr: u64, avx_ptr: u64, _meta: u64, ip: u64) -> u64 {
+    if cpu_ptr == 0u64 || avx_ptr == 0u64 || ip == 0u64 { return 0u64 }
+    provide { port_guest_mem.GuestMemSys } {
+        let buf: [u8; 15] = [0u8; 15]
+        let have: u64 = 0u64
+        while have < 15u64 {
+            let .Ok(va) = try port_bytes.checked_add_u64(ip, have) else { break }
+            if va <= 0xFFFFu64 || va >= 0xFFFF_0000_0000_0000u64 { break }
+            let .Ok(b) = try port_guest_mem.probe_ld8(va) else { break }
+            buf[have] = b
+            have += 1u64
+        }
+        if have == 0u64 { return 0u64 }
+        let .Ok(insn) = x86_decode_ext.decode_ir(buf[0u64..have], ip) else { return 0u64 }
+        if !x86_avx512.is_avx512_or_xop(insn) { return 0u64 }
+        let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+        for i in 0u64..n_ops {
+            if insn.ops[i].kind == .Mem {
+                return 0u64
+            }
+        }
+        let .Ok(cpu) = try x86_exec.read_cpu_raw(cpu_ptr) else { return 0u64 }
+        let .Ok(avx) = try x86_avx512.read_avx512_raw(avx_ptr) else { return 0u64 }
+        match x86_avx512.step_avx512(mut cpu, mut avx, insn) {
+            .Handled => {
+                if (try x86_avx512.write_avx512_raw(avx_ptr, avx)).is_err() { return 0u64 }
+                if (try x86_exec.write_cpu_raw(cpu_ptr, cpu)).is_err() { return 0u64 }
+                1u64
+            }
+            .Unimplemented | .Fault(_) => 0u64
+        }
+    }
+}

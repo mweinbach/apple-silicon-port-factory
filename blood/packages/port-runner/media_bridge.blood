@@ -269,10 +269,24 @@ priv fn poll_audio_hotplug_events(h: RunnerHandle) needs { port_guest_mem.GuestM
     let .Some(slot) = std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.audio) }) else {
         return
     }
+    let diffs: Vec<PendingAudioNotify> = []
     match move slot {
         .Ready(ast) => {
             if !ast.headless {
-                let _ = ast.poll_events()
+                let raw_evs = ast.poll_events()
+                let changed = for ev in raw_evs {
+                    if ev.kind == .DevicesChanged || ev.kind == .DefaultOutputChanged || ev.kind == .DefaultInputChanged {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if changed {
+                    let before = capture_audio_snap(ast)
+                    ast.enumerator.refresh()
+                    let after = capture_audio_snap(ast)
+                    diffs = diff_audio_snaps(before, after)
+                }
             }
             put_lazy_with(h, move ast) { ri_h, sg_h => put_lazy_staged(ri_h.ext.audio, sg_h) }
         }
@@ -280,6 +294,16 @@ priv fn poll_audio_hotplug_events(h: RunnerHandle) needs { port_guest_mem.GuestM
             std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.audio) }
         }
         .Busy => {}
+    }
+    if !diffs.is_empty() {
+        let dbox = std.sync.Mutex.new(move diffs)
+        with_meta(h) { mut m =>
+            let items = dbox.with { mut v => std.mem.take(mut v) }
+            for it in items {
+                m.pending_audio_notifies.push(it.clone())
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move dbox)
     }
 }
 

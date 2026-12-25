@@ -292,7 +292,12 @@ priv fn dispatch_ws2_call(
     let .Some(ws) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) } else {
         return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ws2_32" })
     }
-    let res = win32_ws2.dispatch_ws2_by_id(mut ws, id, wargs)
+    let res = provide {
+        RunnerWs2IocpHook(share_runner_handle(h)),
+        RunnerWs2FileReadHook(share_runner_handle(h)),
+    } {
+        win32_ws2.dispatch_ws2_by_id_with_hooks(mut ws, id, wargs)
+    }
     put_slot_with(h, SLOT_WS2, move ws) { ri_h, sg_h => put_slot_staged(ri_h.ws2, sg_h) }
     if id == WS2_ID_WSA_EVENT_SELECT && res == .Some(0u64) {
         let mask = (r8 & 0xFFFF_FFFFu64).to_u32()
@@ -309,6 +314,7 @@ priv fn dispatch_ws2_call(
             notify_sync_handle(h, rdx)
         }
     } else if id == WS2_ID_CLOSESOCKET && res == .Some(0u64) {
+        disassociate_ws2_iocp_handle(h, rcx)
         with_meta(h) { mut m =>
             let _ = m.wsa_events.remove(rcx)
             let _ = m.ws2_rcv_timeouts.remove(rcx)

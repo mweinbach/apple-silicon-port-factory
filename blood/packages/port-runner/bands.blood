@@ -34,7 +34,8 @@ pub const SYNTH_TYPE_INFO_DTOR: u32 = 4u32
 pub const SYNTH_MSVCRT_RT_CAST_TO_VOID: u32 = 5u32
 pub const SYNTH_MSVCRT_RT_DYNAMIC_CAST: u32 = 6u32
 pub const SYNTH_MSVCRT_RT_TYPEID: u32 = 7u32
-pub const RUNNER_SYNTH_COUNT: u64 = 8u64
+pub const SYNTH_GET_HGLOBAL_FROM_STREAM: u32 = 8u32
+pub const RUNNER_SYNTH_COUNT: u64 = 9u64
 
 /// Return the synthetic dispatch VA for runner-internal slot `slot` (`0..RUNNER_SYNTH_COUNT`).
 pub fn runner_synth_va(slot: u32) -> u64 {
@@ -206,6 +207,9 @@ pub fn resolve_dispatch_va(va: u64) -> Option<DispatchTarget> {
     if band_slot(va, BAND_COM_SHELL_BASE, win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64()) is .Some(i) {
         return .Some(.ComShell(i.to_u32()))
     }
+    if band_slot(va, win32_com_shell.ISTREAM_VTHUNK_BASE, win32_com_shell.ISTREAM_VTHUNK_COUNT.to_u64()) is .Some(i) {
+        return .Some(.ComShell(win32_com_shell.ISTREAM_VTHUNK_ID_BASE + i.to_u32()))
+    }
     resolve_ext_dispatch_va(va)
 }
 
@@ -256,6 +260,7 @@ pub fn dispatch_target_label(target: DispatchTarget) -> str {
             SYNTH_MSVCRT_RT_CAST_TO_VOID => "msvcrt.dll!__RTCastToVoid"
             SYNTH_MSVCRT_RT_DYNAMIC_CAST => "msvcrt.dll!__RTDynamicCast"
             SYNTH_MSVCRT_RT_TYPEID => "msvcrt.dll!__RTtypeid"
+            SYNTH_GET_HGLOBAL_FROM_STREAM => "ole32.dll!GetHGlobalFromStream"
             _ => "runner!synth#$slot"
         }
         .TrapHandler => "<trap>"
@@ -1251,6 +1256,9 @@ priv fn all_dispatch_vas() -> Vec<u64> {
     }
     for i in 0u64..win32_com_shell.COM_SHELL_UNIQUE_EXPORT_COUNT.to_u64() {
         out.push(BAND_COM_SHELL_BASE + i * BAND_STRIDE)
+    }
+    for i in 0u64..win32_com_shell.ISTREAM_VTHUNK_COUNT.to_u64() {
+        out.push(win32_com_shell.ISTREAM_VTHUNK_BASE + i * BAND_STRIDE)
     }
     push_ext_dispatch_vas(mut out)
     for i in 0u64..RUNNER_SYNTH_COUNT {

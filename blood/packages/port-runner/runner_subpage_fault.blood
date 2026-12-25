@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Hardened 4 KiB subpage fault emulation on Apple Silicon 16 KiB host pages.
+///
+/// Uses `port_guest_mem`'s shared concurrency primitives:
+/// - `HPAGE_LOCKS[64]` (`hpage_lock` / `hpage_unlock`), acquired strictly in
+///   ascending stripe order with duplicate-stripe deduplication (zero self- or
+///   ABBA-deadlock when two host pages alias mod 64).
+/// - `SUBPAGE_ATOMIC_LOCK` (`subpage_atomic_rdlock` / `subpage_atomic_wrlock` /
+///   `subpage_atomic_unlock`) plus `FROZEN_ATOMIC_HPAGES` and
+///   `ATOMIC_FREEZE_EPOCH` around `LOCK` / RMW / `XCHG` / `XADD` / `CMPXCHG*`.
+/// - `RECENT_PROT_HPAGES` / `RECENT_FROZEN_HPAGES` single-retry race handling
+///   keyed by `(rip, fault_addr)` stored on `ThreadLocalState` (zero new TLS slots).
+/// - Stack (`Push`/`Pop`/`Call`/`Ret`/`Pushf*`/`Popf*`/`Leave`) and single-step
+///   `REP`/`REPNE` + 2-memory-operand string instructions (`Movs*`/`Cmps*`/
+///   `Stos*`/`Lods*`/`Scas*`) via `SubpageAlias`.
+namespace port_runner
+
+priv const HPAGE_SHIFT: u32 = 14u32
+priv const HPAGE_LOCK_MASK: u64 = 63u64
+priv const SUBPAGE_RFLAGS_DF: u64 = 1u64 << 10u32
+
+priv fn hpage_lock_stripe(hp: u64) -> u64 {
+    (hp >> HPAGE_SHIFT) & HPAGE_LOCK_MASK
+}
+
+/// Acquire up to two distinct `HPAGE_LOCKS[64]` stripes in ascending stripe order.
+priv fn lock_hpages_ordered(hp0: u64, hp1: u64) needs { port_guest_mem.GuestMemSys } {
+    if hp0 == 0u64 && hp1 == 0u64 {
+        return
+    }
+    if hp0 == 0u64 {
+        port_guest_mem.hpage_lock(hp1)
+        return
+    }
+    if hp1 == 0u64 {
+        port_guest_mem.hpage_lock(hp0)
+        return
+    }
+    let s0 = hpage_lock_stripe(hp0)
+    let s1 = hpage_lock_stripe(hp1)
+    if s0 == s1 {
+        port_guest_mem.hpage_lock(hp0)
+    } else if s0 < s1 {
+        port_guest_mem.hpage_lock(hp0)
+        port_guest_mem.hpage_lock(hp1)
+    } else {
+        port_guest_mem.hpage_lock(hp1)
+        port_guest_mem.hpage_lock(hp0)
+    }
+}
+
+/// Release the stripe(s) acquired by `lock_hpages_ordered(hp0, hp1)` in reverse order.
+priv fn unlock_hpages_ordered(hp0: u64, hp1: u64) needs { port_guest_mem.GuestMemSys } {
+    if hp0 == 0u64 && hp1 == 0u64 {
+        return
+    }
+    if hp0 == 0u64 {
+        port_guest_mem.hpage_unlock(hp1)
+        return
+    }
+    if hp1 == 0u64 {
+        port_guest_mem.hpage_unlock(hp0)
+        return
+    }
+    let s0 = hpage_lock_stripe(hp0)
+    let s1 = hpage_lock_stripe(hp1)
+    if s0 == s1 {
+        port_guest_mem.hpage_unlock(hp0)
+    } else if s0 < s1 {
+        port_guest_mem.hpage_unlock(hp1)
+        port_guest_mem.hpage_unlock(hp0)
+    } else {
+        port_guest_mem.hpage_unlock(hp0)
+        port_guest_mem.hpage_unlock(hp1)
+    }
+}
+
+/// Return `true` if a transient `.AccessViolation` at `(rip, fault_addr)` may
+/// have raced with a recent `VirtualProtect` or atomic-subpage freeze on the
+/// containing 16 KiB host page, and arm the single-retry latch on the thread's
+/// `ThreadLocalState`.
+priv fn should_retry_subpage_prot_race(
+    rip: u64,
+    fault_addr: u64,
+    ps: u64,
+    consec_faults: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if fault_addr == 0u64 || ps == 0u64 || consec_faults >= MAX_CONSEC_SAME_RIP_FAULTS {
+        return false
+    }
+    let hp = fault_addr & (std.u64.MAX ^ (ps - 1u64))
+    let recent = port_guest_mem.was_hpage_recently_protected(hp)
+        || port_guest_mem.is_hpage_frozen_atomic(hp)
+        || port_guest_mem.was_hpage_recently_frozen(hp)
+    if !recent {
+        return false
+    }
+    RunnerThreadLocal.try_arm_subpage_race_retry(rip, fault_addr)
+}
+
+priv fn insn_is_atomic_rmw(insn: x86_ir.DecodedInsn) -> bool {
+    if (insn.flags & x86_ir.InsnFlags.LOCK) != 0u32 {
+        return true
+    }
+    match insn.mnemonic {
+        .Xchg | .Xadd | .Cmpxchg | .Cmpxchg8b | .Cmpxchg16b => true
+        _ => false
+    }
+}
+
+priv fn insn_writes_mem_operand(insn: x86_ir.DecodedInsn, mem_idx: u64) -> bool {
+    if insn_is_atomic_rmw(insn) {
+        return true
+    }
+    if mem_idx != 0u64 {
+        return false
+    }
+    match insn.mnemonic {
+        .Cmp | .Test | .Bt | .Lea | .Comiss | .Comisd | .Ucomiss | .Ucomisd | .Ptest
+        | .Vcomiss | .Vcomisd | .Vucomiss | .Vucomisd | .Vptest
+        | .Prefetcht0 | .Prefetcht1 | .Prefetcht2 | .Prefetchnta | .Prefetchw
+        | .Ldmxcsr | .Vldmxcsr | .Fxrstor | .Xrstor | .Push | .Call | .Jmp => false
+        _ => true
+    }
+}
+
+priv fn map_subpage_alias_locked(
+    h: RunnerHandle,
+    va: u64,
+    writable: bool,
+) -> Option<win32_ntdll.SubpageAlias> needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let a = nt.vm.map_subpage_alias(va, writable)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        a
+    } else {
+        .None
+    }
+}
+
+priv fn probe_subpage_range(
+    h: RunnerHandle,
+    ea: u64,
+    sz: u64,
+    is_write: bool,
+    fault_pg: u64,
+    skip_fault_pg: bool,
+) -> (u8, u64) needs { port_guest_mem.GuestMemSys } {
+    if sz == 0u64 || ea == 0u64 {
+        return (2u8, ea)
+    }
+    let .Ok(last_addr) = try port_bytes.checked_add_u64(ea, sz - 1u64) else {
+        return (2u8, ea)
+    }
+    let first_pg = ea & (std.u64.MAX ^ 4095u64)
+    let last_pg = last_addr & (std.u64.MAX ^ 4095u64)
+    if skip_fault_pg && first_pg == last_pg && first_pg == fault_pg {
+        return (0u8, 0u64)
+    }
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return (2u8, ea)
+    }
+    let status: u8 = 0u8
+    let bad_addr: u64 = 0u64
+    let pg = first_pg
+    loop {
+        if !(skip_fault_pg && pg == fault_pg) {
+            let probe_va = if pg < ea { ea } else { pg }
+            match win32_ntdll.handle_access_fault(mut nt.vm, probe_va, is_write) {
+                .GuardPage => {
+                    status = 1u8
+                    bad_addr = probe_va
+                    break
+                }
+                .AccessViolation => {
+                    status = 2u8
+                    bad_addr = probe_va
+                    break
+                }
+                .Resume | .SubpageEmulate { .. } => {}
+            }
+        }
+        if pg == last_pg { break }
+        pg += 4096u64
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    (status, bad_addr)
+}
+
+priv fn dispatch_subpage_probe_err(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    status: u8,
+    addr: u64,
+    is_write: bool,
+    fallback_kind: port_signals.AccessKind,
+    orig_rsp: u64,
+    sentinel: u64,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    let ea_info: [u64; 15] = [0u64; 15]
+    ea_info[0] = if is_write { 1u64 } else { fallback_kind.to_raw() }
+    ea_info[1] = addr
+    let code = if status == 1u8 {
+        win32_abi_core.STATUS_GUARD_PAGE_VIOLATION.cast_unsigned()
+    } else {
+        port_signals.EXCEPTION_ACCESS_VIOLATION
+    }
+    try_dispatch_runtime_exception(h, mut cpu, code, 0u32, 2u32, ea_info, orig_rsp, sentinel, false)
+}
+
+priv fn subpage_copy_read(
+    h: RunnerHandle,
+    ea: u64,
+    ps: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let sz = dst.len()
+    if sz == 0u64 { return true }
+    let .Ok(last) = try port_bytes.checked_add_u64(ea, sz - 1u64) else { return false }
+    let host_mask = ps - 1u64
+    let hp0 = ea & (std.u64.MAX ^ host_mask)
+    let hp1 = last & (std.u64.MAX ^ host_mask)
+    if hp1 > hp0 + ps { return false }
+    lock_hpages_ordered(hp0, if hp1 == hp0 { 0u64 } else { hp1 })
+    defer unlock_hpages_ordered(hp0, if hp1 == hp0 { 0u64 } else { hp1 })
+    let .Some(a0) = map_subpage_alias_locked(h, ea, false) else { return false }
+    defer win32_ntdll.unmap_subpage_alias(a0)
+    if hp0 == hp1 {
+        let base = a0.alias_base + (ea - a0.guest_base)
+        for i in 0u64..sz {
+            dst[i] = port_guest_mem.GuestMemSys.rd_u8(base + i)
+        }
+        return true
+    }
+    let .Some(a1) = map_subpage_alias_locked(h, last, false) else { return false }
+    defer win32_ntdll.unmap_subpage_alias(a1)
+    let split = (hp0 + ps) - ea
+    let base0 = a0.alias_base + (ea - a0.guest_base)
+    for i in 0u64..split {
+        dst[i] = port_guest_mem.GuestMemSys.rd_u8(base0 + i)
+    }
+    for i in split..sz {
+        dst[i] = port_guest_mem.GuestMemSys.rd_u8(a1.alias_base + (i - split))
+    }
+    true
+}
+
+priv fn subpage_copy_write(
+    h: RunnerHandle,
+    ea: u64,
+    ps: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let sz = src.len()
+    if sz == 0u64 { return true }
+    let .Ok(last) = try port_bytes.checked_add_u64(ea, sz - 1u64) else { return false }
+    let host_mask = ps - 1u64
+    let hp0 = ea & (std.u64.MAX ^ host_mask)
+    let hp1 = last & (std.u64.MAX ^ host_mask)
+    if hp1 > hp0 + ps { return false }
+    lock_hpages_ordered(hp0, if hp1 == hp0 { 0u64 } else { hp1 })
+    defer unlock_hpages_ordered(hp0, if hp1 == hp0 { 0u64 } else { hp1 })
+    let .Some(a0) = map_subpage_alias_locked(h, ea, true) else { return false }
+    defer win32_ntdll.unmap_subpage_alias(a0)
+    if hp0 == hp1 {
+        let base = a0.alias_base + (ea - a0.guest_base)
+        for i in 0u64..sz {
+            port_guest_mem.GuestMemSys.wr_u8(base + i, src[i])
+        }
+        return true
+    }
+    let .Some(a1) = map_subpage_alias_locked(h, last, true) else { return false }
+    defer win32_ntdll.unmap_subpage_alias(a1)
+    let split = (hp0 + ps) - ea
+    let base0 = a0.alias_base + (ea - a0.guest_base)
+    for i in 0u64..split {
+        port_guest_mem.GuestMemSys.wr_u8(base0 + i, src[i])
+    }
+    for i in split..sz {
+        port_guest_mem.GuestMemSys.wr_u8(a1.alias_base + (i - split), src[i])
+    }
+    true
+}
+
+priv fn subpage_read_u64_le(h: RunnerHandle, ea: u64, ps: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 8] = [0u8; 8]
+    if !subpage_copy_read(h, ea, ps, mut raw) { return .None }
+    .Some(std.bytes.load_u64_le(raw, 0u64))
+}
+
+priv fn subpage_write_u64_le(h: RunnerHandle, ea: u64, ps: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut raw, 0u64, val)
+    subpage_copy_write(h, ea, ps, raw)
+}
+
+priv fn fetch_insn_bytes_subpage(
+    h: RunnerHandle,
+    rip: u64,
+    mut buf: [u8; 15],
+    ps: u64,
+    fault_addr: u64,
+    is_exec: bool,
+) -> u64 needs { RunnerHostServices } {
+    let host_mask = ps - 1u64
+    let rip_page = rip & (std.u64.MAX ^ host_mask)
+    let fault_page = fault_addr & (std.u64.MAX ^ host_mask)
+    if !is_exec && rip_page != fault_page && ((rip + 14u64) & (std.u64.MAX ^ host_mask)) != fault_page {
+        return fetch_insn_bytes(rip, mut buf, ps, true)
+    }
+    let .Some(a0) = map_subpage_alias_locked(h, rip, false) else { return 0u64 }
+    defer win32_ntdll.unmap_subpage_alias(a0)
+    let avail = std.num.min(15u64, ps - (rip - a0.guest_base))
+    for i in 0u64..avail {
+        buf[i] = port_guest_mem.GuestMemSys.rd_u8(a0.alias_base + (rip - a0.guest_base) + i)
+    }
+    if avail < 15u64 {
+        if map_subpage_alias_locked(h, rip + avail, false) is .Some(a1) {
+            defer win32_ntdll.unmap_subpage_alias(a1)
+            for i in avail..15u64 {
+                buf[i] = port_guest_mem.GuestMemSys.rd_u8(a1.alias_base + (i - avail))
+            }
+            return 15u64
+        }
+    }
+    avail
+}
+
+/// Emulate one 64-bit stack instruction (`Push`/`Pop`/`Call`/`Ret`/`Pushfq`/
+/// `Popfq`/`Leave`) whose memory operand or `[RSP]` touches a 4 KiB subpage.
+priv fn try_emulate_subpage_stack_insn(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ictx: x86_interp.InterpCtx,
+    next_ip: u64,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    orig_rsp: u64,
+    sentinel: u64,
+    ps: u64,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    let fault_pg = fault.fault_addr & (std.u64.MAX ^ 4095u64)
+    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+    match insn.mnemonic {
+        .Push | .Pushfq | .Pushf | .Pushfd => {
+            let val_opt: Option<u64> = if insn.mnemonic == .Push {
+                if insn.op_count != 1u8 { return .Unhandled }
+                let op = insn.ops[0]
+                if op.width_bits == 16u16 { return .Unhandled }
+                match op.kind {
+                    .Reg if op.reg.is_gpr() => .Some(cpu.read_gpr(op.reg))
+                    .Imm => .Some(op.imm)
+                    .Mem => {
+                        let ea = x86_interp.eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+                        let (st, ba) = probe_subpage_range(h, ea, 8u64, false, fault_pg, !is_write)
+                        if st != 0u8 {
+                            return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+                        }
+                        subpage_read_u64_le(h, ea, ps)
+                    }
+                    _ => .None
+                }
+            } else {
+                .Some(cpu.rflags().to_u64() & (std.u64.MAX ^ 0x0003_0000u64))
+            }
+            let .Some(val) = val_opt else { return .Unhandled }
+            let .Ok(new_rsp) = try port_bytes.checked_sub_u64(rsp, 8u64) else { return .Unhandled }
+            let (st, ba) = probe_subpage_range(h, new_rsp, 8u64, true, fault_pg, is_write)
+            if st != 0u8 {
+                return dispatch_subpage_probe_err(h, mut cpu, st, ba, true, fault.access_kind, orig_rsp, sentinel)
+            }
+            if !subpage_write_u64_le(h, new_rsp, ps, val) { return .Unhandled }
+            cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+            cpu.rip = next_ip
+            .Resumed
+        }
+        .Pop | .Popfq | .Popf | .Popfd => {
+            let (st, ba) = probe_subpage_range(h, rsp, 8u64, false, fault_pg, !is_write)
+            if st != 0u8 {
+                return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+            }
+            let .Some(val) = subpage_read_u64_le(h, rsp, ps) else { return .Unhandled }
+            let .Ok(new_rsp) = try port_bytes.checked_add_u64(rsp, 8u64) else { return .Unhandled }
+            if insn.mnemonic == .Pop {
+                if insn.op_count != 1u8 { return .Unhandled }
+                let op = insn.ops[0]
+                if op.width_bits == 16u16 { return .Unhandled }
+                match op.kind {
+                    .Reg if op.reg.is_gpr() => {
+                        cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+                        cpu.write_gpr(op.reg, val)
+                    }
+                    .Mem => {
+                        let tmp_cpu = cpu
+                        tmp_cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+                        let ea = x86_interp.eff_addr(tmp_cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+                        let (wst, wba) = probe_subpage_range(h, ea, 8u64, true, fault_pg, is_write)
+                        if wst != 0u8 {
+                            return dispatch_subpage_probe_err(h, mut cpu, wst, wba, true, fault.access_kind, orig_rsp, sentinel)
+                        }
+                        if !subpage_write_u64_le(h, ea, ps, val) { return .Unhandled }
+                        cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+                    }
+                    _ => return .Unhandled
+                }
+            } else {
+                let keep = cpu.rflags() & (std.u32.MAX ^ 0x0024_0DD5u32)
+                cpu.set_rflags(keep | (val & 0x0024_0DD5u64).to_u32() | 2u32)
+                cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+            }
+            cpu.rip = next_ip
+            .Resumed
+        }
+        .Call => {
+            if insn.op_count != 1u8 { return .Unhandled }
+            let op = insn.ops[0]
+            let target_opt: Option<u64> = match op.kind {
+                .NearBranch => .Some(op.imm)
+                .Reg if op.reg.is_gpr() && op.width_bits == 64u16 => .Some(cpu.read_gpr(op.reg))
+                .Mem => {
+                    let ea = x86_interp.eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+                    let (st, ba) = probe_subpage_range(h, ea, 8u64, false, fault_pg, !is_write)
+                    if st != 0u8 {
+                        return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+                    }
+                    subpage_read_u64_le(h, ea, ps)
+                }
+                _ => .None
+            }
+            let .Some(target) = target_opt else { return .Unhandled }
+            let .Ok(new_rsp) = try port_bytes.checked_sub_u64(rsp, 8u64) else { return .Unhandled }
+            let (st, ba) = probe_subpage_range(h, new_rsp, 8u64, true, fault_pg, is_write)
+            if st != 0u8 {
+                return dispatch_subpage_probe_err(h, mut cpu, st, ba, true, fault.access_kind, orig_rsp, sentinel)
+            }
+            if !subpage_write_u64_le(h, new_rsp, ps, next_ip) { return .Unhandled }
+            cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+            cpu.rip = target
+            .Resumed
+        }
+        .Ret => {
+            let pop_extra: u64 = if insn.op_count == 1u8 && insn.ops[0].kind == .Imm {
+                insn.ops[0].imm & 0xFFFFu64
+            } else if insn.op_count == 0u8 {
+                0u64
+            } else {
+                return .Unhandled
+            }
+            let (st, ba) = probe_subpage_range(h, rsp, 8u64, false, fault_pg, !is_write)
+            if st != 0u8 {
+                return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+            }
+            let .Some(ret_ip) = subpage_read_u64_le(h, rsp, ps) else { return .Unhandled }
+            let .Ok(new_rsp) = try port_bytes.checked_add_u64(rsp, 8u64 + pop_extra) else { return .Unhandled }
+            cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+            cpu.rip = ret_ip
+            .Resumed
+        }
+        .Leave => {
+            let rbp = cpu.gpr[x86_cpu.GPR_RBP]
+            let (st, ba) = probe_subpage_range(h, rbp, 8u64, false, fault_pg, !is_write)
+            if st != 0u8 {
+                return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+            }
+            let .Some(old_rbp) = subpage_read_u64_le(h, rbp, ps) else { return .Unhandled }
+            let .Ok(new_rsp) = try port_bytes.checked_add_u64(rbp, 8u64) else { return .Unhandled }
+            cpu.gpr[x86_cpu.GPR_RBP] = old_rbp
+            cpu.gpr[x86_cpu.GPR_RSP] = new_rsp
+            cpu.rip = next_ip
+            .Resumed
+        }
+        _ => .Unhandled
+    }
+}
+
+priv fn string_op_info(mn: x86_ir.Mnemonic) -> Option<(u8, u64)> {
+    // kind: 1=movs, 2=stos, 3=lods, 4=cmps, 5=scas
+    match mn {
+        .Movsb => .Some((1u8, 1u64))
+        .Movsw => .Some((1u8, 2u64))
+        .Movsd => .Some((1u8, 4u64))
+        .Movsq => .Some((1u8, 8u64))
+        .Stosb => .Some((2u8, 1u64))
+        .Stosw => .Some((2u8, 2u64))
+        .Stosd => .Some((2u8, 4u64))
+        .Stosq => .Some((2u8, 8u64))
+        .Lodsb => .Some((3u8, 1u64))
+        .Lodsw => .Some((3u8, 2u64))
+        .Lodsd => .Some((3u8, 4u64))
+        .Lodsq => .Some((3u8, 8u64))
+        .Cmpsb => .Some((4u8, 1u64))
+        .Cmpsw => .Some((4u8, 2u64))
+        .Cmpsd => .Some((4u8, 4u64))
+        .Cmpsq => .Some((4u8, 8u64))
+        .Scasb => .Some((5u8, 1u64))
+        .Scasw => .Some((5u8, 2u64))
+        .Scasd => .Some((5u8, 4u64))
+        .Scasq => .Some((5u8, 8u64))
+        _ => .None
+    }
+}
+
+/// Emulate a single iteration of a string instruction (`Movs*`/`Stos*`/`Lods*`/
+/// `Cmps*`/`Scas*`, with or without `REP`/`REPNE`) across up to two subpage
+/// aliases, advancing `RIP` only when the `REP` count reaches 0 or the `ZF`
+/// termination condition triggers.
+@overflow(wrap)
+priv fn advance_str_ptr(ptr: u64, elem: u64, df: bool) -> u64 {
+    if df { ptr - elem } else { ptr + elem }
+}
+
+priv fn try_emulate_subpage_string_insn(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    insn: x86_ir.DecodedInsn,
+    ictx: x86_interp.InterpCtx,
+    next_ip: u64,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    orig_rsp: u64,
+    sentinel: u64,
+    ps: u64,
+    bounce_va: u64,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    if insn.addr_size_bits != 64u8 {
+        return .Unhandled
+    }
+    let .Some((kind, elem)) = string_op_info(insn.mnemonic) else {
+        return .Unhandled
+    }
+    let has_rep = (insn.flags & x86_ir.InsnFlags.REP) != 0u32
+    let has_repne = (insn.flags & x86_ir.InsnFlags.REPNE) != 0u32
+    let is_rep = has_rep || has_repne
+    if is_rep && cpu.gpr[x86_cpu.GPR_RCX] == 0u64 {
+        cpu.rip = next_ip
+        return .Resumed
+    }
+    let fault_pg = fault.fault_addr & (std.u64.MAX ^ 4095u64)
+    let rsi = cpu.gpr[x86_cpu.GPR_RSI]
+    let rdi = cpu.gpr[x86_cpu.GPR_RDI]
+    let df = (cpu.rflags().to_u64() & SUBPAGE_RFLAGS_DF) != 0u64
+    let tmp_s: [u8; 8] = [0u8; 8]
+    let tmp_d: [u8; 8] = [0u8; 8]
+
+    if kind == 1u8 || kind == 3u8 || kind == 4u8 {
+        let (st, ba) = probe_subpage_range(h, rsi, elem, false, fault_pg, !is_write)
+        if st != 0u8 {
+            return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+        }
+        if !subpage_copy_read(h, rsi, ps, mut tmp_s[0u64..elem]) { return .Unhandled }
+    }
+    if kind == 1u8 || kind == 2u8 {
+        let (st, ba) = probe_subpage_range(h, rdi, elem, true, fault_pg, is_write)
+        if st != 0u8 {
+            return dispatch_subpage_probe_err(h, mut cpu, st, ba, true, fault.access_kind, orig_rsp, sentinel)
+        }
+    } else if kind == 4u8 || kind == 5u8 {
+        let (st, ba) = probe_subpage_range(h, rdi, elem, false, fault_pg, !is_write)
+        if st != 0u8 {
+            return dispatch_subpage_probe_err(h, mut cpu, st, ba, false, fault.access_kind, orig_rsp, sentinel)
+        }
+        if !subpage_copy_read(h, rdi, ps, mut tmp_d[0u64..elem]) { return .Unhandled }
+    }
+
+    if kind == 1u8 {
+        if !subpage_copy_write(h, rdi, ps, tmp_s[0u64..elem]) { return .Unhandled }
+        cpu.gpr[x86_cpu.GPR_RSI] = advance_str_ptr(rsi, elem, df)
+        cpu.gpr[x86_cpu.GPR_RDI] = advance_str_ptr(rdi, elem, df)
+    } else if kind == 2u8 {
+        std.bytes.store_u64_le_slice(mut tmp_d, 0u64, cpu.gpr[x86_cpu.GPR_RAX])
+        if !subpage_copy_write(h, rdi, ps, tmp_d[0u64..elem]) { return .Unhandled }
+        cpu.gpr[x86_cpu.GPR_RDI] = advance_str_ptr(rdi, elem, df)
+    } else if kind == 3u8 {
+        let v = std.bytes.load_u64_le(tmp_s, 0u64)
+        match elem {
+            1u64 => cpu.write_gpr(.AL, v)
+            2u64 => cpu.write_gpr(.AX, v)
+            4u64 => cpu.write_gpr(.EAX, v)
+            _ => cpu.write_gpr(.RAX, v)
+        }
+        cpu.gpr[x86_cpu.GPR_RSI] = advance_str_ptr(rsi, elem, df)
+    } else {
+        // Delegate `CMPS*`/`SCAS*` single step onto `bounce_va` for exact flag parity.
+        if bounce_va == 0u64 { return .Unhandled }
+        let b_src = bounce_va
+        let b_dst = bounce_va + 16u64
+        for i in 0u64..elem {
+            port_guest_mem.GuestMemSys.wr_u8(b_src + i, tmp_s[i])
+            port_guest_mem.GuestMemSys.wr_u8(b_dst + i, tmp_d[i])
+        }
+        let saved_rip = cpu.rip
+        let saved_rcx = cpu.gpr[x86_cpu.GPR_RCX]
+        cpu.gpr[x86_cpu.GPR_RSI] = b_src
+        cpu.gpr[x86_cpu.GPR_RDI] = b_dst
+        let one = insn
+        one.flags = insn.flags & (std.u32.MAX ^ (x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE))
+        let step_res = try x86_interp.step_detail_with(mut cpu, one, ictx) { _ => false }
+        cpu.gpr[x86_cpu.GPR_RCX] = saved_rcx
+        cpu.rip = saved_rip
+        if !(step_res is .Ok(.Step)) {
+            cpu.gpr[x86_cpu.GPR_RSI] = rsi
+            cpu.gpr[x86_cpu.GPR_RDI] = rdi
+            return .Unhandled
+        }
+        cpu.gpr[x86_cpu.GPR_RSI] = if kind == 4u8 { advance_str_ptr(rsi, elem, df) } else { rsi }
+        cpu.gpr[x86_cpu.GPR_RDI] = advance_str_ptr(rdi, elem, df)
+    }
+
+    if is_rep {
+        let new_rcx = cpu.gpr[x86_cpu.GPR_RCX] - 1u64
+        cpu.gpr[x86_cpu.GPR_RCX] = new_rcx
+        let zf = (cpu.rflags() & (1u32 << 6u32)) != 0u32
+        let done_cond = new_rcx == 0u64
+            || ((kind == 4u8 || kind == 5u8) && ((has_rep && !zf) || (has_repne && zf)))
+        if done_cond {
+            cpu.rip = next_ip
+        }
+    } else {
+        cpu.rip = next_ip
+    }
+    .Resumed
+}
+
+priv fn try_emulate_subpage_fault(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    fault: port_signals.FaultInfo,
+    is_write: bool,
+    teb: u64,
+    sentinel: u64,
+    orig_rsp: u64,
+    ps: u64,
+    bounce_va: u64,
+    cpu_count: u32,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    let is_exec = fault.access_kind == .Execute
+    let buf: [u8; 15] = [0u8; 15]
+    let have = fetch_insn_bytes_subpage(h, cpu.rip, mut buf, ps, fault.fault_addr, is_exec)
+    if have == 0u64 {
+        return .Unhandled
+    }
+    let .Ok(insn) = x86_decode_ext.decode_ir(buf[0..have], cpu.rip) else {
+        return .Unhandled
+    }
+    let ictx = x86_interp.InterpCtx.with_segments(teb, 0u64).with_return_sentinel(sentinel)
+    ictx.features = runner_cpuid_features()
+    ictx.topo = x86_cpu.CpuTopology.with_cores(cpu_count)
+    ictx.tso = true
+    let next_ip = cpu.rip + insn.len.to_u64()
+
+    match insn.mnemonic {
+        .Push | .Pop | .Call | .Ret | .Leave | .Pushf | .Pushfd | .Pushfq | .Popf | .Popfd | .Popfq => {
+            port_guest_mem.subpage_atomic_rdlock()
+            defer port_guest_mem.subpage_atomic_unlock()
+            return try_emulate_subpage_stack_insn(
+                h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps,
+            )
+        }
+        .Retf | .Enter => return .Unhandled
+        _ => {}
+    }
+    let has_rep = (insn.flags & (x86_ir.InsnFlags.REP | x86_ir.InsnFlags.REPNE)) != 0u32
+    if has_rep || string_op_info(insn.mnemonic).is_some() {
+        port_guest_mem.subpage_atomic_rdlock()
+        defer port_guest_mem.subpage_atomic_unlock()
+        return try_emulate_subpage_string_insn(
+            h, mut cpu, insn, ictx, next_ip, fault, is_write, orig_rsp, sentinel, ps, bounce_va,
+        )
+    }
+
+    if is_exec && insn.mnemonic == .Lea {
+        return .Unhandled
+    }
+    let n_ops = std.num.min(insn.op_count.to_u64(), x86_ir.MAX_OPERANDS)
+    let mem_count: u64 = 0u64
+    let mem_idx: u64 = 0u64
+    let mem_ea: u64 = 0u64
+    let mem_sz: u64 = 0u64
+    let found = false
+    for i in 0u64..n_ops {
+        if insn.ops[i].kind == .Mem {
+            mem_count += 1u64
+            let op = insn.ops[i]
+            let sz: u64 = if op.mem.size_bytes > 0u8 {
+                op.mem.size_bytes.to_u64()
+            } else if op.width_bits > 0u16 {
+                (op.width_bits.to_u64() + 7u64) / 8u64
+            } else {
+                8u64
+            }
+            let ea = x86_interp.eff_addr(cpu, op.mem, insn.addr_size_bits, next_ip, ictx)
+            if ea <= fault.fault_addr && fault.fault_addr - ea < sz {
+                mem_idx = i
+                mem_ea = ea
+                mem_sz = sz
+                found = true
+            }
+        }
+    }
+    if !found && is_exec && mem_count == 0u64 {
+        let step_res = try x86_interp.step_detail_with(mut cpu, insn, ictx) { _ => false }
+        return if step_res is .Ok(.Step) { .Resumed } else { .Unhandled }
+    }
+    if !found || mem_count != 1u64 || insn.mnemonic == .Lea || mem_sz == 0u64 {
+        return .Unhandled
+    }
+    let insn_writes = is_write || insn_writes_mem_operand(insn, mem_idx)
+    let is_atomic = insn_is_atomic_rmw(insn)
+    let .Ok(last_addr) = try port_bytes.checked_add_u64(mem_ea, mem_sz - 1u64) else { return .Unhandled }
+    let fault_pg = fault.fault_addr & (std.u64.MAX ^ 4095u64)
+    let (extra_status, extra_addr) = probe_subpage_range(
+        h, mem_ea, mem_sz, insn_writes, fault_pg, !(insn_writes && !is_write),
+    )
+    if extra_status != 0u8 {
+        return dispatch_subpage_probe_err(
+            h, mut cpu, extra_status, extra_addr, insn_writes, fault.access_kind, orig_rsp, sentinel,
+        )
+    }
+
+    let host_mask = ps - 1u64
+    let hp0 = mem_ea & (std.u64.MAX ^ host_mask)
+    let hp1 = last_addr & (std.u64.MAX ^ host_mask)
+    let hp1_opt = if hp1 == hp0 { 0u64 } else { hp1 }
+    if is_atomic {
+        port_guest_mem.subpage_atomic_wrlock()
+        port_guest_mem.set_frozen_atomic_hpages(hp0, hp1_opt)
+        port_guest_mem.note_frozen_atomic_hpage(hp0)
+        if hp1_opt != 0u64 { port_guest_mem.note_frozen_atomic_hpage(hp1_opt) }
+    } else {
+        port_guest_mem.subpage_atomic_rdlock()
+    }
+    defer {
+        if is_atomic {
+            port_guest_mem.set_frozen_atomic_hpages(0u64, 0u64)
+            let _ = port_guest_mem.bump_atomic_freeze_epoch()
+        }
+        port_guest_mem.subpage_atomic_unlock()
+    }
+    lock_hpages_ordered(hp0, hp1_opt)
+    defer unlock_hpages_ordered(hp0, hp1_opt)
+
+    let .Some(a0) = map_subpage_alias_locked(h, mem_ea, insn_writes) else { return .Unhandled }
+    defer win32_ntdll.unmap_subpage_alias(a0)
+    if hp0 == hp1 {
+        let alias_ea = a0.alias_base + (mem_ea - a0.guest_base)
+        let alias_insn = insn
+        alias_insn.addr_size_bits = 64u8
+        alias_insn.ops[mem_idx].mem.base = .None
+        alias_insn.ops[mem_idx].mem.index = .None
+        alias_insn.ops[mem_idx].mem.scale = 0u8
+        alias_insn.ops[mem_idx].mem.seg = .None
+        alias_insn.ops[mem_idx].mem.disp = alias_ea.cast_signed()
+        let step_res = try x86_interp.step_detail_with(mut cpu, alias_insn, ictx) { _ => false }
+        return if step_res is .Ok(.Step) { .Resumed } else { .Unhandled }
+    }
+    if mem_sz > 64u64 || bounce_va == 0u64 || hp1 > hp0 + ps {
+        return .Unhandled
+    }
+    let .Some(a1) = map_subpage_alias_locked(h, last_addr, insn_writes) else { return .Unhandled }
+    defer win32_ntdll.unmap_subpage_alias(a1)
+    let split = (hp0 + ps) - mem_ea
+    for i in 0u64..split {
+        let b = port_guest_mem.GuestMemSys.rd_u8(a0.alias_base + (mem_ea - a0.guest_base) + i)
+        port_guest_mem.GuestMemSys.wr_u8(bounce_va + i, b)
+    }
+    for i in split..mem_sz {
+        let b = port_guest_mem.GuestMemSys.rd_u8(a1.alias_base + (i - split))
+        port_guest_mem.GuestMemSys.wr_u8(bounce_va + i, b)
+    }
+    let alias_insn = insn
+    alias_insn.addr_size_bits = 64u8
+    alias_insn.ops[mem_idx].mem.base = .None
+    alias_insn.ops[mem_idx].mem.index = .None
+    alias_insn.ops[mem_idx].mem.scale = 0u8
+    alias_insn.ops[mem_idx].mem.seg = .None
+    alias_insn.ops[mem_idx].mem.disp = bounce_va.cast_signed()
+    let step_res = try x86_interp.step_detail_with(mut cpu, alias_insn, ictx) { _ => false }
+    if !(step_res is .Ok(.Step)) {
+        return .Unhandled
+    }
+    if insn_writes {
+        for i in 0u64..split {
+            let b = port_guest_mem.GuestMemSys.rd_u8(bounce_va + i)
+            port_guest_mem.GuestMemSys.wr_u8(a0.alias_base + (mem_ea - a0.guest_base) + i, b)
+        }
+        for i in split..mem_sz {
+            let b = port_guest_mem.GuestMemSys.rd_u8(bounce_va + i)
+            port_guest_mem.GuestMemSys.wr_u8(a1.alias_base + (i - split), b)
+        }
+    }
+    .Resumed
+}

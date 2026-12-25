@@ -173,6 +173,100 @@ priv fn aot_load_flag_candidates(policy: AotLoadPolicy) -> Vec<x86_aot_cache.Run
     out
 }
 
+priv const AOT_MAX_RO_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Extract the primary immutable `.rdata` RVA span `[ro_base, ro_end)` and its
+/// post-relocation mapped bytes from `pe`/`snap`, excluding writable/executable/
+/// discardable sections, `.idata`/`.reloc`, and any overlap with the Import
+/// Directory (`DataDirectory[1]`) or IAT (`DataDirectory[12]`).
+priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) {
+    let best_lo: u64 = 0u64
+    let best_hi: u64 = 0u64
+    let best_is_rdata = false
+    let iat = pe.headers.dir(12u64)
+    let imp = pe.headers.dir(1u64)
+    let iat_lo = iat.rva.to_u64()
+    let iat_hi = iat_lo + iat.size.to_u64()
+    let imp_lo = imp.rva.to_u64()
+    let imp_hi = imp_lo + imp.size.to_u64()
+    for sec in pe.sections {
+        let is_read = (sec.characteristics & pe_image.consts.IMAGE_SCN_MEM_READ) != 0u32
+        let is_write = sec.is_write()
+        let is_exec = sec.is_exec()
+        let is_disc = (sec.characteristics & pe_image.consts.IMAGE_SCN_MEM_DISCARDABLE) != 0u32
+        if !is_read || is_write || is_exec || is_disc { continue }
+        if sec.name.starts_with(".idata") || sec.name.starts_with(".reloc") { continue }
+        let lo = sec.rva.to_u64()
+        let vsz = sec.virtual_size.to_u64()
+        let rsz = sec.raw_size.to_u64()
+        let span = if vsz > rsz { vsz } else { rsz }
+        if span == 0u64 || lo >= snap.len() { continue }
+        let hi = std.num.min(lo + span, snap.len())
+        if iat.size > 0u32 && iat_lo < hi && iat_hi > lo {
+            let left = if iat_lo > lo { iat_lo - lo } else { 0u64 }
+            let right_lo = (iat_hi + 15u64) & (std.u64.MAX ^ 15u64)
+            let right = if hi > right_lo { hi - right_lo } else { 0u64 }
+            if right >= left { lo = right_lo } else { hi = iat_lo }
+        }
+        if imp.size > 0u32 && imp_lo < hi && imp_hi > lo {
+            let left = if imp_lo > lo { imp_lo - lo } else { 0u64 }
+            let right_lo = (imp_hi + 15u64) & (std.u64.MAX ^ 15u64)
+            let right = if hi > right_lo { hi - right_lo } else { 0u64 }
+            if right >= left { lo = right_lo } else { hi = imp_lo }
+        }
+        if lo >= hi || hi > snap.len() { continue }
+        let len = hi - lo
+        if len > AOT_MAX_RO_BYTES {
+            hi = lo + AOT_MAX_RO_BYTES
+        }
+        let is_rdata = sec.name == ".rdata"
+        let take = if is_rdata && !best_is_rdata {
+            true
+        } else if !is_rdata && best_is_rdata {
+            false
+        } else {
+            (hi - lo) > (best_hi - best_lo)
+        }
+        if take {
+            best_lo = lo
+            best_hi = hi
+            best_is_rdata = is_rdata
+        }
+    }
+    if best_lo >= best_hi {
+        return (0u64, 0u64, [])
+    }
+    let out = Vec.zeroed_u8(best_hi - best_lo)
+    for i in 0u64..(best_hi - best_lo) {
+        out[i] = snap[best_lo + i]
+    }
+    (best_lo, best_hi, move out)
+}
+
+priv fn load_aot_profile_hints(
+    aot_dir: str,
+    mod_name: str,
+    snap: [u8],
+    mod_base: u64,
+    jit_opts: x86_jit.JitOptions,
+    mut opts: x86_aot_cache.PrewarmOptions,
+) needs { std.sys.Fs } {
+    if aot_dir.is_empty() { return }
+    if (try x86_aot_cache.module_key_for_mapped_pe(snap, mod_base, jit_opts, .Base, 0u64, .None)) is .Ok(pkey) {
+        if (try x86_aot_cache.profile_path_for(aot_dir, mod_name, pkey.image_hash)) is .Ok(ppath) {
+            if (try x86_aot_cache.try_load_profile_tsv(ppath)) is .Ok(prof) && !prof.is_empty() {
+                opts.profile_roots = prof.sorted_rvas()
+            }
+        }
+        if (try x86_aot_cache.load_runtime_callbacks(aot_dir, pkey.id())) is .Ok(cbs) && !cbs.is_empty() {
+            opts.extra_callback_rvas = move cbs
+        }
+        if (try x86_aot_cache.load_runtime_lse2(aot_dir, pkey.id())) is .Ok(lse2_rvas) && !lse2_rvas.is_empty() {
+            opts.extra_lse2_strict_rvas = move lse2_rvas
+        }
+    }
+}
+
 /// Compute `(AotKey, cg128)` pairs for every candidate `(JitOptions, cg128)` spec
 /// while hashing `pe`'s executable sections only once.
 priv fn build_aot_candidate_keys(
@@ -180,11 +274,23 @@ priv fn build_aot_candidate_keys(
     mod_base: u64,
     cand_specs: [(x86_jit.JitOptions, [u64; 2])],
 ) -> Vec<(aot_format.AotKey, [u64; 2])> {
+    build_aot_candidate_keys_ro(pe, mod_base, cand_specs, [])
+}
+
+priv fn build_aot_candidate_keys_ro(
+    pe: pe_image.Pe,
+    mod_base: u64,
+    cand_specs: [(x86_jit.JitOptions, [u64; 2])],
+    ro_bytes: [u8],
+) -> Vec<(aot_format.AotKey, [u64; 2])> {
     let image_hash = x86_aot_cache.compute_pe_image_hash(pe, mod_base, .Base)
     let image_size = pe.data().len()
     let out: Vec<(aot_format.AotKey, [u64; 2])> = Vec.with_capacity(cand_specs.len())
     for spec in cand_specs {
         let knobs = x86_aot_cache.encode_pe_knobs(spec.0, .Base, false, pe.headers, .None)
+        if x86_aot_cache.ro_bytes_folding_active(spec.0, ro_bytes.len()) {
+            knobs = x86_aot_cache.mix_ro_bytes_knobs(knobs, ro_bytes)
+        }
         out.push((aot_format.AotKey.new(image_hash, mod_base, image_size, spec.1[0], knobs), spec.1))
     }
     out
@@ -353,17 +459,13 @@ priv fn prewarm_mapped_modules(
         }
         let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
         let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, move mod_hooks)
-        if (try x86_aot_cache.module_key_for_mapped_pe(snap.view_of(), mod_base, opts.jit, .Base, 0u64, .None)) is .Ok(pkey) {
-            if (try x86_aot_cache.profile_path_for(aot_dir, mod_name, pkey.image_hash)) is .Ok(ppath) {
-                if (try x86_aot_cache.try_load_profile_tsv(ppath)) is .Ok(prof) && !prof.is_empty() {
-                    opts.profile_roots = prof.sorted_rvas()
-                }
-            }
-            if (try x86_aot_cache.load_runtime_callbacks(aot_dir, pkey.id())) is .Ok(cbs) && !cbs.is_empty() {
-                opts.extra_callback_rvas = move cbs
-            }
-            if (try x86_aot_cache.load_runtime_lse2(aot_dir, pkey.id())) is .Ok(lse2_rvas) && !lse2_rvas.is_empty() {
-                opts.extra_lse2_strict_rvas = move lse2_rvas
+        load_aot_profile_hints(aot_dir, mod_name, snap.view_of(), mod_base, opts.jit, mut opts)
+        if (try pe_image.Pe.parse_mapped(snap.view_of())) is .Ok(pe_ro) {
+            let (ro_base, ro_end, ro_bytes) = extract_pe_rdata_ro(pe_ro, snap.view_of())
+            if ro_base < ro_end && !ro_bytes.is_empty() {
+                opts.ro_base = ro_base
+                opts.ro_end = ro_end
+                opts.ro_bytes = move ro_bytes
             }
         }
         let pw_res = if eff_threads > 1u32 {
@@ -448,6 +550,7 @@ priv fn emit_static_o_mapped_modules(
     threads: u32,
     skip_stems: Set<str>,
     aot_flags: x86_aot_cache.RunnerAotFlags,
+    aot_dir_opt: Option<str>,
     verbose: bool,
 ) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
     if out_dir.is_empty() || str_contains_nul(out_dir) {
@@ -496,6 +599,27 @@ priv fn emit_static_o_mapped_modules(
         let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
         let opts = runner_prewarm_opts(max_blocks_opt, eff_threads, aot_flags, mod_hooks.clone())
         opts.jit = jit_opts
+        if aot_dir_opt is .Some(adir) {
+            load_aot_profile_hints(adir, mod_name, snap.view_of(), mod_base, jit_opts, mut opts)
+        }
+        let eff_jit = jit_opts
+        if (try pe_image.Pe.parse_mapped(snap.view_of())) is .Ok(pe_ro) {
+            let (ro_base, ro_end, ro_bytes) = extract_pe_rdata_ro(pe_ro, snap.view_of())
+            if ro_base < ro_end && !ro_bytes.is_empty() {
+                if (try x86_aot_cache.jit_opts_with_ro_rva(jit_opts, mod_base, ro_base, ro_end)) is .Ok(rj) {
+                    opts.ro_base = ro_base
+                    opts.ro_end = ro_end
+                    opts.ro_bytes = move ro_bytes
+                    eff_jit = rj
+                }
+            }
+        }
+        let mod_cg128 = if eff_jit == jit_opts { cg128 } else { x86_aot_cache.compute_codegen_hash_128(eff_jit, 0u64) }
+        let emit_cpu_feats: u32 = if platform == .MacOs {
+            port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_ECV
+        } else {
+            0u32
+        }
         let pw_res = if eff_threads > 1u32 {
             try x86_aot_cache.prewarm_pe_bytes_parallel(mod_name, snap.view_of(), .Mapped, .Some(mod_base), [], opts)
         } else {
@@ -517,7 +641,8 @@ priv fn emit_static_o_mapped_modules(
                     platform
                     chain_entry_offset: factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET
                     skip_hook_vas: move mod_hooks
-                    codegen_hash_hi: cg128[1]
+                    codegen_hash_hi: mod_cg128[1]
+                    cpu_feats: emit_cpu_feats
                 }
                 match move (try factory_bundle.emit_static_aot_object(res.name, res.key, res.image, emit_opts)) {
                     .Err(be) => {
@@ -632,11 +757,11 @@ priv fn new_aot_runtime(
     }
 }
 
-priv fn dlopen_bundled_static_aot(contents: str, verbose: bool) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+priv fn collect_bundled_static_aot_paths(contents: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let fw_dir = std.path.join(contents, "Frameworks")
-    let .Ok(canon_fw_raw) = try std.sys.Fs.resolve(fw_dir) else { return }
+    let .Ok(canon_fw_raw) = try std.sys.Fs.resolve(fw_dir) else { return [] }
     let canon_fw = trim_trailing_posix_slashes(canon_fw_raw)
-    let .Ok(entries) = try std.sys.Fs.list(fw_dir) else { return }
+    let .Ok(entries) = try std.sys.Fs.list(fw_dir) else { return [] }
     let names: Vec<str> = []
     for e in entries {
         if e.name.starts_with("libaot_") && e.name.ends_with(".dylib") {
@@ -644,19 +769,82 @@ priv fn dlopen_bundled_static_aot(contents: str, verbose: bool) needs { std.sys.
         }
     }
     names.sort()
+    let valid: Vec<(str, str)> = []
     for fname in names {
         let full = std.path.join(fw_dir, fname)
         if (try std.sys.Fs.lstat(full)) is .Ok(st) && st.kind == .File {
             if (try std.sys.Fs.resolve(full)) is .Ok(resolved) {
                 let rc = trim_trailing_posix_slashes(resolved)
                 if is_strictly_within_dir(canon_fw, rc) {
-                    if port_guest_mem.static_aot_dlopen(rc) {
-                        log_verbose(verbose, "[aot] loaded static dylib $fname")
-                    } else {
-                        emit_stderr_line("[aot] warning: dlopen failed for Frameworks/$fname")
-                    }
+                    valid.push((fname.clone(), move rc))
                 }
             }
+        }
+    }
+    valid
+}
+
+priv fn dlopen_bundled_static_aot_serial(contents: str, verbose: bool) needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
+    let valid = collect_bundled_static_aot_paths(contents)
+    for pair in valid {
+        if port_guest_mem.static_aot_dlopen(pair.1) {
+            log_verbose(verbose, "[aot] loaded static dylib ${pair.0}")
+        } else {
+            emit_stderr_line("[aot] warning: dlopen failed for Frameworks/${pair.0}")
+        }
+    }
+}
+
+priv fn dlopen_one_static_aot(move path: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.static_aot_dlopen(path)
+}
+
+priv fn dlopen_bundled_static_aot(contents: str, verbose: bool) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
+    let valid = collect_bundled_static_aot_paths(contents)
+    if valid.len() <= 1u64 {
+        for pair in valid {
+            if port_guest_mem.static_aot_dlopen(pair.1) {
+                log_verbose(verbose, "[aot] loaded static dylib ${pair.0}")
+            } else {
+                emit_stderr_line("[aot] warning: dlopen failed for Frameworks/${pair.0}")
+            }
+        }
+        return
+    }
+    let n = valid.len()
+    let paths_ch: std.sync.Channel<(u64, str)> = std.sync.Channel.new(n)
+    for i in 0u64..n {
+        let _ = paths_ch.try_send((i, valid[i].1.clone()))
+    }
+    let results: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        results.push(false)
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(u64, bool), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..n {
+            tasks.push_linear(fork {
+                match (try paths_ch.recv()) {
+                    .Ok((idx, p)) => (idx, dlopen_one_static_aot(move p))
+                    .Err(_) => (std.u64.MAX, false)
+                }
+            })
+        }
+        tasks.drain_with { move t =>
+            let (idx, ok) = std.tasks.Task.join_ok(move t)
+            if idx < results.len() {
+                results[idx] = ok
+            }
+        }
+    }
+    std.sync.Channel.close(paths_ch)
+    std.sync.Channel.release(move paths_ch)
+    for i in 0u64..n {
+        let ok = i < results.len() && results[i]
+        if ok {
+            log_verbose(verbose, "[aot] loaded static dylib ${valid[i].0}")
+        } else {
+            emit_stderr_line("[aot] warning: dlopen failed for Frameworks/${valid[i].0}")
         }
     }
 }
@@ -994,6 +1182,9 @@ priv fn try_load_disk_aot_image(
     snap: [u8],
     mod_base: u64,
     lse2_strict_rvas: [u64],
+    ro_base: u64,
+    ro_end: u64,
+    ro_bytes: [u8],
     is_fallback_dir: bool,
     mod_hooks: [u64],
     no_link: bool,
@@ -1005,6 +1196,7 @@ priv fn try_load_disk_aot_image(
         return .None
     }
     let lopts = x86_aot_cache.LoaderOptions.default()
+    lopts.cpu_feats = port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_ECV
     let is_pinned = aot_format.knob_bit_set(key.knobs, aot_format.KNOB_BIT_XMM_PIN)
     lopts.chain_entry_offset = if is_pinned { 0u32 } else { factory_bundle.DEFAULT_CHAIN_ENTRY_OFFSET }
     let skip_hooks: Vec<u64> = Vec.with_capacity(mod_hooks.len())
@@ -1019,6 +1211,13 @@ priv fn try_load_disk_aot_image(
             for r in lse2_strict_rvas {
                 lse2_vec.push(r)
             }
+            let ro_vec: Vec<u8> = if ro_base < ro_end && !ro_bytes.is_empty() {
+                let rv = Vec.zeroed_u8(ro_bytes.len())
+                for ri in 0u64..ro_bytes.len() { rv[ri] = ro_bytes[ri] }
+                move rv
+            } else {
+                []
+            }
             let vopts = x86_aot_cache.VerifyPendingOptions {
                 sample_seed: 1u64
                 force_verify: true
@@ -1028,6 +1227,9 @@ priv fn try_load_disk_aot_image(
                 is_mapped_pe: true
                 jit: .Some(jit_opts)
                 lse2_strict_rvas: move lse2_vec
+                ro_base: if ro_vec.is_empty() { 0u64 } else { ro_base }
+                ro_end: if ro_vec.is_empty() { 0u64 } else { ro_end }
+                ro_bytes: move ro_vec
             }
             // Call `load_file_zero_copy_verified` directly so `lse2_strict_rvas` is preserved.
             return match (try x86_aot_cache.load_file_zero_copy_verified(
@@ -1089,6 +1291,9 @@ priv fn load_disk_aot_from_dirs(
     snap: [u8],
     mod_base: u64,
     lse2_strict_rvas: [u64],
+    ro_base: u64,
+    ro_end: u64,
+    ro_bytes: [u8],
     mod_hooks: [u64],
     no_link: bool,
     verify: bool,
@@ -1096,17 +1301,34 @@ priv fn load_disk_aot_from_dirs(
     mut verify_mismatch: bool,
 ) -> Option<x86_aot_cache.LoadedAot> needs { std.sys.Fs, port_guest_mem.GuestMemSys, OutputSink } {
     if aot_dir is .Some(d) {
-        if try_load_disk_aot_image(d, mod_name, key, jit_opts, snap, mod_base, lse2_strict_rvas, false, mod_hooks, no_link, verify, verbose, mut verify_mismatch) is .Some(loaded) {
+        if try_load_disk_aot_image(d, mod_name, key, jit_opts, snap, mod_base, lse2_strict_rvas, ro_base, ro_end, ro_bytes, false, mod_hooks, no_link, verify, verbose, mut verify_mismatch) is .Some(loaded) {
             return .Some(move loaded)
         }
     }
     if fb_dir is .Some(fd) {
         let same_as_primary = if aot_dir is .Some(pd) { pd == fd } else { false }
         if !same_as_primary {
-            return try_load_disk_aot_image(fd, mod_name, key, jit_opts, snap, mod_base, lse2_strict_rvas, true, mod_hooks, no_link, verify, verbose, mut verify_mismatch)
+            return try_load_disk_aot_image(fd, mod_name, key, jit_opts, snap, mod_base, lse2_strict_rvas, ro_base, ro_end, ro_bytes, true, mod_hooks, no_link, verify, verbose, mut verify_mismatch)
         }
     }
     .None
+}
+
+priv fn ensure_bundled_static_aot_loaded(
+    h: RunnerHandle,
+    verbose: bool,
+) needs { std.sys.Fs, std.tasks.Tasks, port_guest_mem.GuestMemSys, OutputSink } {
+    let bundle_opt: Option<str> = with_aot_rt(h) { mut rt =>
+        if rt.enabled && !rt.load_policy.pin_ymm_hi && !rt.static_dylibs_loaded && rt.bundle_contents.is_some() {
+            rt.static_dylibs_loaded = true
+            rt.bundle_contents.clone()
+        } else {
+            .None
+        }
+    }
+    if bundle_opt is .Some(contents) {
+        dlopen_bundled_static_aot(contents, verbose)
+    }
 }
 
 priv fn load_aot_for_runner_modules(
@@ -1127,7 +1349,7 @@ priv fn load_aot_for_runner_modules(
     }
     if need_dlopen {
         if bundle_opt is .Some(contents) {
-            dlopen_bundled_static_aot(contents, verbose)
+            dlopen_bundled_static_aot_serial(contents, verbose)
         }
     }
     let mods: Vec<(u64, str, u64, u64)> = with_mapper(h) { mut slot =>
@@ -1192,7 +1414,29 @@ priv fn load_aot_for_runner_modules(
         let .Ok(pe) = try pe_image.Pe.parse_mapped(snap.view_of()) else {
             continue
         }
-        let cand_keys = build_aot_candidate_keys(pe, mod_base, cand_specs.view_of())
+        let (ro_base, ro_end, ro_bytes) = extract_pe_rdata_ro(pe, snap.view_of())
+        let eff_specs: Vec<(x86_jit.JitOptions, [u64; 2], bool)> = Vec.with_capacity(cand_specs.len() * 2u64)
+        let ro_keys: Vec<(aot_format.AotKey, [u64; 2])> = []
+        if ro_base < ro_end && !ro_bytes.is_empty() {
+            let rspecs: Vec<(x86_jit.JitOptions, [u64; 2])> = Vec.with_capacity(cand_specs.len())
+            for cs in cand_specs {
+                if (try x86_aot_cache.jit_opts_with_ro_rva(cs.0, mod_base, ro_base, ro_end)) is .Ok(rj) {
+                    let rcg = x86_aot_cache.compute_codegen_hash_128(rj, 0u64)
+                    rspecs.push((rj, rcg))
+                    eff_specs.push((rj, rcg, true))
+                }
+            }
+            if !rspecs.is_empty() {
+                ro_keys = build_aot_candidate_keys_ro(pe, mod_base, rspecs.view_of(), ro_bytes.view_of())
+            }
+        }
+        let plain_keys = build_aot_candidate_keys(pe, mod_base, cand_specs.view_of())
+        for cs in cand_specs {
+            eff_specs.push((cs.0, cs.1, false))
+        }
+        let cand_keys: Vec<(aot_format.AotKey, [u64; 2])> = Vec.with_capacity(ro_keys.len() + plain_keys.len())
+        for rk in ro_keys { cand_keys.push(rk) }
+        for pk in plain_keys { cand_keys.push(pk) }
         let mod_hooks = collect_hooks_in_module(all_hooks.view_of(), mod_base, mod_size)
 
         // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT
@@ -1253,7 +1497,8 @@ priv fn load_aot_for_runner_modules(
         let saw_verify_mismatch = false
         for ci in 0u64..cand_keys.len() {
             let ck = cand_keys[ci]
-            let c_jit = cand_specs[ci].0
+            let c_jit = eff_specs[ci].0
+            let use_ro = eff_specs[ci].2
             let lse2_rvas: Vec<u64> = if verify {
                 if aot_dir is .Some(d) {
                     (try x86_aot_cache.load_runtime_lse2(d, ck.0.id())).ok() ?? []
@@ -1263,9 +1508,14 @@ priv fn load_aot_for_runner_modules(
             } else {
                 []
             }
+            let empty_ro: Vec<u8> = []
             if load_disk_aot_from_dirs(
                 aot_dir, fb_dir, mod_name, ck.0, c_jit, snap.view_of(), mod_base,
-                lse2_rvas.view_of(), mod_hooks.view_of(), no_link, verify, verbose, mut saw_verify_mismatch,
+                lse2_rvas.view_of(),
+                if use_ro { ro_base } else { 0u64 },
+                if use_ro { ro_end } else { 0u64 },
+                if use_ro { ro_bytes.view_of() } else { empty_ro.view_of() },
+                mod_hooks.view_of(), no_link, verify, verbose, mut saw_verify_mismatch,
             ) is .Some(loaded) {
                 matched_key = ck.0
                 loaded_opt = .Some(move loaded)

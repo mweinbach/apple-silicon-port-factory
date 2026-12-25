@@ -50,6 +50,9 @@ priv struct ExtColdStates {
     d3dx_vfs_gen: std.sync.Atomic<u64>
     gpu_vendor_vfs_gen: std.sync.Atomic<u64>
     d3dcompiler_vfs_gen: std.sync.Atomic<u64>
+    d11_initialized: std.sync.Atomic<u32>
+    d10_initialized: std.sync.Atomic<u32>
+    d3d12_trace_enabled: std.sync.Atomic<u32>
 }
 
 priv linear struct ExtHandle {
@@ -92,6 +95,9 @@ priv fn new_ext_cold_states() -> ExtColdStates needs { port_guest_mem.GuestMemSy
         d3dx_vfs_gen: std.sync.Atomic.new(0u64)
         gpu_vendor_vfs_gen: std.sync.Atomic.new(0u64)
         d3dcompiler_vfs_gen: std.sync.Atomic.new(0u64)
+        d11_initialized: std.sync.Atomic.new(0u32)
+        d10_initialized: std.sync.Atomic.new(0u32)
+        d3d12_trace_enabled: std.sync.Atomic.new(0u32)
     }
 }
 
@@ -102,6 +108,7 @@ priv fn close_ext_cold_states(move c: ExtColdStates) {
         gpu_vendor, gdiplus, media_extra, input, dsound, dxgi, d3d12, d3d11,
         d3d10, vulkan, d3d9, opengl32, upscalers, stage_cache,
         d3dx_vfs_gen: _, gpu_vendor_vfs_gen: _, d3dcompiler_vfs_gen: _,
+        d11_initialized: _, d10_initialized: _, d3d12_trace_enabled: _,
     } = c
     std.sync.Shared.release_mutex(move stage_cache)
     let _ = std.sync.Mutex.into_inner(move upscalers)
@@ -229,8 +236,16 @@ priv fn destroy_ext_cold_inner(
     if take_lazy_opt(e.opengl32) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.d3d9) is .Some(st) { st.destroy() }
         if take_lazy_opt(e.vulkan) is .Some(st) { st.destroy() }
-        if take_lazy_opt(e.d3d10) is .Some(st) { st.destroy() }
-        if take_lazy_opt(e.d3d11) is .Some(st) { st.destroy() }
+    if take_lazy_opt(e.d3d10) is .Some(d10_st) {
+        if take_lazy_opt(e.d3d11) is .Some(d11_st) {
+            d10_st.destroy_with_d3d11(mut d11_st)
+            d11_st.destroy()
+        } else {
+            d10_st.destroy()
+        }
+    } else if take_lazy_opt(e.d3d11) is .Some(st) {
+        st.destroy()
+    }
         let has_upscalers = e.upscalers.with { mut u => u.scalers.len() > 0u64 }
         let dxgi_opt = take_lazy_opt(e.dxgi)
         let d3d12_opt = take_lazy_opt(e.d3d12)
@@ -247,6 +262,7 @@ priv fn destroy_ext_cold_inner(
                     } else {
                         dxgi_st.destroy()
                     }
+                    let _ = (try d3d12_st.close_trace()).is_ok()
                     d3d12_st.destroy()
                 }
                 .None => dxgi_st.destroy()
@@ -259,6 +275,7 @@ priv fn destroy_ext_cold_inner(
                         d3d12_st.backend = .Some(move be)
                     }
                 }
+                let _ = (try d3d12_st.close_trace()).is_ok()
                 d3d12_st.destroy()
             }
         }

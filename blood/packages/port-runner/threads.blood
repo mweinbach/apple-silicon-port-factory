@@ -113,6 +113,38 @@ priv fn sleep_brief_ns(ns: u64) {
     wf.close()
 }
 
+/// 128-byte-padded per-shard counters (Apple Silicon cache-line aligned) to
+/// eliminate false sharing on `host_calls`, `fast_k32_counts`, and `fast_crt_counts`.
+priv struct FastCountShard {
+    host_calls: std.sync.Atomic<u64>
+    fast_k32: [[std.sync.Atomic<u64>; 8]; 3]
+    fast_crt: [[std.sync.Atomic<u64>; 8]; 8]
+    _pad: [u64; 7]
+}
+
+priv fn new_fast_count_shard() -> FastCountShard {
+    FastCountShard {
+        host_calls: std.sync.Atomic.new(0u64)
+        fast_k32: new_atomic_u64_24()
+        fast_crt: new_atomic_u64_64()
+        _pad: [0u64; 7]
+    }
+}
+
+priv fn new_fast_count_shards_8() -> [FastCountShard; 8] {
+    [
+        new_fast_count_shard(), new_fast_count_shard(), new_fast_count_shard(), new_fast_count_shard(),
+        new_fast_count_shard(), new_fast_count_shard(), new_fast_count_shard(), new_fast_count_shard(),
+    ]
+}
+
+priv fn new_fast_count_shards() -> [[FastCountShard; 8]; 8] {
+    [
+        new_fast_count_shards_8(), new_fast_count_shards_8(), new_fast_count_shards_8(), new_fast_count_shards_8(),
+        new_fast_count_shards_8(), new_fast_count_shards_8(), new_fast_count_shards_8(), new_fast_count_shards_8(),
+    ]
+}
+
 /// Lock-free atomic and immutable state shared inline inside `RunnerInner` so hot
 /// burst, host-call, wait, slot ownership, exit, WSA-event, and fast-leaf paths
 /// never lock `meta`.
@@ -156,6 +188,7 @@ priv struct RunnerAtomics {
     wait_scratch_va: std.sync.Atomic<u64>
     fast_k32_counts: [[std.sync.Atomic<u64>; 8]; 3]
     fast_crt_counts: [[std.sync.Atomic<u64>; 8]; 8]
+    fast_shards: [[FastCountShard; 8]; 8]
     crt_thread_locale_mode: std.sync.Atomic<u32>
     crt_thread_locale_dirty: std.sync.Atomic<u32>
     crt_user_matherr: std.sync.Atomic<u64>
@@ -163,6 +196,8 @@ priv struct RunnerAtomics {
     cpu_count: u32
     interp_loops: bool
     interp_arm64: bool
+    interp_hw_tso: bool
+    pointer_cookie: std.sync.Atomic<u64>
     msvcp_meta_lo: u64
     msvcp_meta_hi: u64
     w1_meta: W1MetaRanges
@@ -300,6 +335,7 @@ priv fn new_runner_atomics(
         wait_scratch_va: std.sync.Atomic.new(0u64)
         fast_k32_counts: new_atomic_u64_24()
         fast_crt_counts: new_atomic_u64_64()
+        fast_shards: new_fast_count_shards()
         crt_thread_locale_mode: std.sync.Atomic.new(win32_crt.CRT_DISABLE_PER_THREAD_LOCALE.cast_unsigned())
         crt_thread_locale_dirty: std.sync.Atomic.new(0u32)
         crt_user_matherr: std.sync.Atomic.new(0u64)
@@ -307,6 +343,8 @@ priv fn new_runner_atomics(
         cpu_count
         interp_loops
         interp_arm64: meta.interp_arm64
+        interp_hw_tso: meta.interp_hw_tso
+        pointer_cookie: std.sync.Atomic.new(meta.pointer_cookie)
         msvcp_meta_lo: meta.msvcp_meta_lo
         msvcp_meta_hi: meta.msvcp_meta_hi
         w1_meta: meta.w1_meta
@@ -323,6 +361,10 @@ priv fn new_runner_atomics(
 
 priv fn runner_interp_arm64(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.interp_arm64 }
+}
+
+priv fn runner_interp_hw_tso(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.interp_hw_tso }
 }
 
 priv linear struct WakeWaiter {
@@ -795,11 +837,31 @@ priv fn load_steps_used(h: RunnerHandle) -> u64 {
 
 priv fn add_host_calls(h: RunnerHandle, n: u64) {
     if n == 0u64 { return }
-    std.sync.Shared.with(h.inner) { ri => let _ = ri.atomics.host_calls.fetch_add(n, .Relaxed) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.fast_shards[0u64][0u64].host_calls.fetch_add(n, .Relaxed)
+    }
+}
+
+priv fn add_host_calls_shard(h: RunnerHandle, shard: u64, n: u64) {
+    if n == 0u64 { return }
+    let idx = shard & (CALL_COUNT_SHARDS - 1u64)
+    let sr = idx >> 3u32
+    let sc = idx & 7u64
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.atomics.fast_shards[sr][sc].host_calls.fetch_add(n, .Relaxed)
+    }
 }
 
 priv fn load_host_calls(h: RunnerHandle) -> u64 {
-    std.sync.Shared.with(h.inner) { ri => ri.atomics.host_calls.load(.Acquire) }
+    std.sync.Shared.with(h.inner) { ri =>
+        let total = ri.atomics.host_calls.load(.Acquire)
+        for sr in 0u64..8u64 {
+            for sc in 0u64..8u64 {
+                total += ri.atomics.fast_shards[sr][sc].host_calls.load(.Acquire)
+            }
+        }
+        total
+    }
 }
 
 priv fn load_vfs_gen(h: RunnerHandle) -> u64 {
@@ -3053,6 +3115,7 @@ priv fn run_worker_task(
             }
             let pin_ymm_hi_eff = pin_ymm_hi && !aot_only
             let w_jit = make_runner_jit_state(aot_only, ic_cap, use_lse2)
+            attach_runner_jit_helpers(w_jit, pin_ymm_hi_eff)
             if pin_ymm_hi_eff {
                 w_jit.set_pin_ymm_hi(true)
             }

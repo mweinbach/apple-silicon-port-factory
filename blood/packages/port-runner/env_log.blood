@@ -34,6 +34,7 @@ pub struct RunnerEnv {
     pub aot_lse2: Option<bool> = .None
     pub interp_loops: bool = false
     pub interp_arm64: bool = false
+    pub interp_hw_tso: bool = false
     pub base_retry_attempt: u32 = 0u32
     pub no_base_retry: bool = false
     pub allow_base_reexec: bool = false
@@ -63,6 +64,8 @@ pub struct RunnerEnv {
     pub metalfx_temporal: Option<bool> = .None
     pub nvapi: Option<bool> = .None
     pub d3d12_trace: Option<str> = .None
+    pub d3d12_behaviors: Option<str> = .None
+    pub dpapi_keychain: bool = false
     pub d3d11_disabled: bool = false
     pub gl_programmable: bool = false
     pub dxr_enabled: bool = false
@@ -70,7 +73,9 @@ pub struct RunnerEnv {
     pub frame_breakdown_range: Option<str> = .None
     pub frame_breakdown_pc_hz: Option<u64> = .None
     pub prewarm_shaders: bool = false
+    pub prewarm_shaders_mode: Option<str> = .None
     pub pso_manifest: Option<str> = .None
+    pub pso_record_recipes: Option<str> = .None
     pub control_dir: Option<str> = .None
     pub present_capture: Option<str> = .None
     pub present_capture_at: Option<str> = .None
@@ -177,6 +182,7 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         .None => false
     }
     let interp_arm64 = x86_exec.interp_arm64_env_enabled()
+    let interp_hw_tso = x86_exec.interp_hw_tso_env_enabled()
     let pso_cache_fallback: Option<str> = match read_opt_env("PORT_PSO_CACHE_FALLBACK") {
         .Some(v) => .Some(move v)
         .None => read_opt_env("PORT_SHADER_CACHE_FALLBACK")
@@ -222,6 +228,7 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
         base_retry_attempt: read_opt_env_u32("PORT_BASE_RETRY_ATTEMPT") ?? 0u32
         no_base_retry
         allow_base_reexec: false
+        interp_hw_tso
         num_cpus: read_opt_env_u32("PORT_NUM_CPUS")
         cpu_max_cores: read_opt_env_u32("PORT_CPU_MAX_CORES")
         cpu_mode: read_opt_env("PORT_CPU_MODE")
@@ -261,7 +268,15 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
             .Some(v) => parse_env_bool(v)
             .None => .None
         }
-        d3d12_trace: read_opt_env("PORT_D3D12_TRACE")
+        d3d12_trace: match read_opt_env("PORT_D3D12_TRACE") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_D3D12_TRACE")
+        }
+        d3d12_behaviors: read_opt_env("PORT_D3D12_BEHAVIORS")
+        dpapi_keychain: match read_opt_env("PORT_DPAPI_KEYCHAIN") {
+            .Some(v) => parse_env_bool(v) ?? false
+            .None => false
+        }
         d3d11_disabled: match read_opt_env("PORT_D3D11") {
             .Some(v) => !(parse_env_bool(v) ?? true)
             .None => false
@@ -284,7 +299,12 @@ pub fn RunnerEnv.from_host() -> RunnerEnv needs { std.sys.Env } {
             .Some(v) => parse_env_bool(v) ?? false
             .None => false
         }
+        prewarm_shaders_mode: read_opt_env("PORT_PREWARM_SHADERS")
         pso_manifest: read_opt_env("PORT_PSO_MANIFEST")
+        pso_record_recipes: match read_opt_env("PORT_RECORD_PSO_RECIPES") {
+            .Some(v) => .Some(move v)
+            .None => read_opt_env("AW2_RECORD_PSO_RECIPES")
+        }
         control_dir: read_opt_env("PORT_CONTROL_DIR")
         present_capture: match read_opt_env("PORT_PRESENT_CAPTURE") {
             .Some(v) => .Some(move v)
@@ -767,6 +787,7 @@ priv fn run_args(
     win32_window.WindowAppkitFfi,
     win32_input.InputMacosFfi,
     bink2_vt.VideoToolbox,
+    win32_d2d.DWriteAppleFfi,
 } {
     let cap = OutputCapture.new()
     defer cap.close()

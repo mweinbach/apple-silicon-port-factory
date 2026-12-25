@@ -961,22 +961,18 @@ priv fn append_ext_mapper_exports(
     // 30. win32-dinput
     let _ = append_named_slice(mut lists, "dinput8.dll", win32_dinput.DINPUT8_EXPORT_NAMES, win32_dinput.DISPATCH_BASE, 0u64, s)
 
-    // 31. win32-xaudio2
-    for i in 0u64..win32_xaudio2.XAUDIO2_EXPORT_COUNT {
-        let name = win32_xaudio2.XAUDIO2_EXPORT_NAMES[i]
-        let va = win32_xaudio2.DISPATCH_BASE + i * s
-        let ord = (i + 1u64).to_u16()
-        append_builtin_export(mut lists, "xaudio2_9redist.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va))
-        append_builtin_export(mut lists, "xaudio2_9.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name.clone()), [ord], va))
-        append_builtin_export(mut lists, "xaudio2_8.dll", port_builtin_pe.ImageExport.code_with_ordinals(.Some(name), [ord], va))
-    }
-    let xa_ver_va = win32_xaudio2.DISPATCH_BASE + win32_xaudio2.Export.XAudio2CreateWithVersionInfo.index() * s
-    for dll in ["xaudio2_9.dll", "xaudio2_8.dll"] {
-        append_builtin_export(
-            mut lists,
-            dll,
-            port_builtin_pe.ImageExport.code_with_ordinals(.Some(win32_xaudio2.EXPORT_NAME_CREATE_WITH_VERSION_INFO), [7u16], xa_ver_va),
-        )
+    // 31. win32-xaudio2 (use canonical per-DLL ordinals and versioned dispatch VAs)
+    for dll in ["xaudio2_9redist.dll", "xaudio2_9.dll", "xaudio2_8.dll"] {
+        for i in 0u64..7u64 {
+            let .Some(exp) = win32_xaudio2.Export.from_index(i) else { continue }
+            let .Some(ord) = win32_xaudio2.dll_export_ordinal(dll, exp) else { continue }
+            let .Some(va) = win32_xaudio2.dll_export_va(dll, exp) else { continue }
+            append_builtin_export(
+                mut lists,
+                dll,
+                port_builtin_pe.ImageExport.code_with_ordinals(.Some(exp.name()), [ord], va),
+            )
+        }
     }
 
     // 32. win32-dsound (dsound + x3daudio1_7 + openal32 + soft_oal)

@@ -909,6 +909,17 @@ priv fn w1_sys_find_next(h: RunnerHandle, handle: u64) -> Result<win32_ucrt_sys.
     }
 }
 
+priv fn registry_has_builtin_dll(reg: win32_abi_core.DllRegistry, dll: str) -> bool {
+    let canon = reg.canonical_dll(dll)
+    let found = false
+    reg.for_each_builtin { d, _, _ =>
+        if !found && d == canon {
+            found = true
+        }
+    }
+    found
+}
+
 priv layer RunnerUcrtSysHost(
     move ctx: W1MxcsrCtx,
 ): win32_ucrt_sys.UcrtSysHost needs { RunnerHostServices, RunnerBaseLayers } {
@@ -1036,9 +1047,76 @@ priv layer RunnerUcrtSysHost(
         if ms > 0u32 { sleep_brief_ns(ms.to_u64() * 1_000_000u64) }
     }
     fn beep(_freq: u32, _duration_ms: u32) {}
-    fn load_library(_name: str) -> u64 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    fn free_library(_handle: u64) fails { win32_ucrt_sys.HostError } { fail .Unsupported }
-    fn get_proc_address(_handle: u64, _name: Option<str>, _ordinal: u16) -> u64 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
+    fn load_library(name: str) -> u64 fails { win32_ucrt_sys.HostError } {
+        if name.is_empty() || str_contains_nul(name) {
+            fail .Unsupported
+        }
+        // Only resolve already-loaded or builtin modules while `SLOT_CRT` is held
+        // so an external DLL's `DllMain` cannot re-enter `SLOT_CRT`.
+        let want = port_manifest.to_ascii_lower(path_basename(name))
+        let existing: Option<u64> = with_mapper(ctx.h) { mut slot =>
+            let found: Option<u64> = .None
+            if slot is .Some(m) {
+                let mods = m.modules()
+                for i in 0u64..mods.len() {
+                    if mods.get_view(i) is .Some(lm) {
+                        if !lm.force_empty && port_manifest.to_ascii_lower(lm.name) == want {
+                            found = .Some(lm.base)
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+        if existing is .Some(base) && base != 0u64 {
+            return base
+        }
+        let is_builtin = with_mapper(ctx.h) { mut slot =>
+            if slot is .Some(m) { registry_has_builtin_dll(m.registry, want) } else { false }
+        }
+        if !is_builtin {
+            fail .Unsupported
+        }
+        let base_res = provide { RunnerLoaderHooks(ctx.h) } {
+            try win32_ntdll.LoaderHooks.load_dll(.None, 0u32, name)
+        }
+        match base_res {
+            .Ok(b) if b != 0u64 => b
+            _ => fail .Unsupported
+        }
+    }
+    fn free_library(handle: u64) fails { win32_ucrt_sys.HostError } {
+        let base = handle & (std.u64.MAX ^ 3u64)
+        if base == 0u64 { fail .Unsupported }
+        let pinned = with_k32_slot(ctx.h) { mut slot =>
+            if slot is .Some(st) {
+                st.pinned_modules.contains(handle) || st.pinned_modules.contains(base)
+            } else {
+                false
+            }
+        }
+        if pinned { return }
+        let res = provide { RunnerLoaderHooks(ctx.h) } {
+            try win32_ntdll.LoaderHooks.unload_dll(base)
+        }
+        if res is .Err(_) { fail .Unsupported }
+    }
+    fn get_proc_address(handle: u64, name: Option<str>, ordinal: u16) -> u64 fails { win32_ucrt_sys.HostError } {
+        let base = handle & (std.u64.MAX ^ 3u64)
+        if base == 0u64 { fail .Unsupported }
+        let key: win32_abi_core.ExportKey = match name {
+            .Some(n) if !n.is_empty() => .Name(n.clone())
+            _ => .Ordinal(ordinal)
+        }
+        let res = provide { RunnerLoaderHooks(ctx.h) } {
+            try win32_ntdll.LoaderHooks.get_procedure_address(base, key, 0u32)
+        }
+        match res {
+            .Ok(va) if va != 0u64 => va
+            _ => fail .Unsupported
+        }
+    }
     fn wait_child_process(_handle: u64) -> u32 fails { win32_ucrt_sys.HostError } { fail .Unsupported }
     // `port-runner` intentionally omits `.Process`; fail closed honestly.
     fn spawn_process(_m: i32, _f: str, _c: str, _e: Option<Vec<str>>, _u: bool) -> win32_ucrt_sys.HostSpawnResult fails { win32_ucrt_sys.HostError } { fail .Unsupported }
@@ -1178,17 +1256,29 @@ priv layer RunnerMsvcrtExtHost(
     }
     fn stdin_read_line(_max_chars: u64) -> Option<Vec<u8>> { .None }
     fn spawn_process(_m: i32, _n: str, _a: [str], _he: bool, _ep: [str], _up: bool) -> Result<i64, i32> { .Err(win32_crt.ENOSYS) }
+    // `SLOT_CRT` is held across `RunnerMsvcrtExtHost`; keep `spawn_thread` honest
+    // so newly spawned worker startup cannot contend on `SLOT_CRT`.
     fn spawn_thread(_entry_va: u64, _arg_va: u64, _stack_size: u32, _suspended: bool) -> Result<(u64, u32), u32> { .Err(win32_msvcrt_ext.ERROR_NOT_SUPPORTED) }
-    fn close_handle(_handle: u64) -> bool { false }
+    fn close_handle(handle: u64) -> bool {
+        if handle == 0u64 { return false }
+        let .Some(nt) = std.sync.Shared.with(ctx.h.inner) { ri_h => take_slot_mt(ctx.h, SLOT_NT, ri_h.nt) } else { return false }
+        let ok = win32_kernel32.close_handle(mut nt, handle) != 0u32
+        put_slot_with(ctx.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        ok
+    }
     fn wait_handle(_handle: u64, _timeout_ms: u32) -> u32 { win32_msvcrt_ext.WAIT_FAILED }
     fn thread_exit_code(_handle: u64) -> Option<u32> { .None }
     fn capture_previous_context(_out_ctx_va: u64) -> bool { false }
     fn capture_callstack(_out_va: u64, _skip: u32, _count: u32) -> u16 { 0u16 }
-    fn nls_get_string_type_w(_i: u32, _s: u64, _c: i32, _o: u64) -> i32 { 0i32 }
+    fn nls_get_string_type_w(info_type: u32, src_va: u64, cch_src: i32, out_va: u64) -> i32 {
+        win32_kernel32.get_string_type_w(info_type, src_va, cch_src, out_va).cast_signed()
+    }
     fn nls_lc_map_string_w(_l: u32, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
     fn nls_enum_system_locales_ex(_cb: u64, _f: u32, _p: u64) -> i32 { 0i32 }
     fn nls_get_date_format_ex(_l: u64, _f: u32, _st: u64, _fmt: u64, _o: u64, _cap: i32) -> i32 { 0i32 }
-    fn nls_compare_string_ex(_l: u64, _f: u32, _a: u64, _al: i32, _b: u64, _bl: i32) -> i32 { 0i32 }
+    fn nls_compare_string_ex(locale_va: u64, flags: u32, a_va: u64, al: i32, b_va: u64, bl: i32) -> i32 {
+        win32_kernel32.compare_string_ex(locale_va, flags, a_va, al, b_va, bl)
+    }
     fn nls_lc_map_string_ex(_l: u64, _f: u32, _s: u64, _sl: i32, _d: u64, _dl: i32) -> i32 { 0i32 }
     fn undname(mangled: str, flags: u32) -> Option<str> { .Some(win32_ucrt_sys.demangle_msvc(mangled, flags)) }
     fn random_u32() -> Option<u32> {

@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Graphics and shader hook layers for `port-runner`:
+/// - `win32-d3dcompiler` `RunnerFileIoHook` & `RunnerIncludeHook`
+/// - `win32-d3d10` `RunnerD3d10IncludeHook`, `dispatch_dxgi_d3d10_export`, and
+///   `d3d10 -> d3d11` bridging helpers
+/// - `win32-d3d12-com` `RunnerLayeredDeviceHook`, DXGI trace forwarding, and
+///   `Fence::GetCompletedValue` off-lock backoff helper
+/// - `win32-gpu-vendor` `RunnerDStorageGpuCopyHook`
+namespace port_runner
+
+priv const D3D_STANDARD_FILE_INCLUDE: u64 = 1u64
+priv const D3D_INCLUDE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const D3D_E_FAIL: i32 = -0x7FFF_BFFB // 0x80004005
+
+priv fn resolve_vfs_host_path(
+    h: RunnerHandle,
+    win_path: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if win_path.is_empty() || str_contains_nul(win_path) {
+        return .None
+    }
+    let .Some(vfs) = make_vfs_snapshot(h) else { return .None }
+    match (try vfs.resolve(win_path)) {
+        .Ok(hp) => .Some(hp)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_shader_file_via_vfs(
+    h: RunnerHandle,
+    path: str,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let .Some(hp) = resolve_vfs_host_path(h, path) else {
+        return .Err(D3D_E_FAIL)
+    }
+    match (try std.sys.Fs.read(hp)) {
+        .Ok(bytes) => {
+            if bytes.len() > D3D_INCLUDE_MAX_BYTES {
+                .Err(win32_abi_core.E_OUTOFMEMORY)
+            } else {
+                .Ok(move bytes)
+            }
+        }
+        .Err(_) => .Err(D3D_E_FAIL)
+    }
+}
+
+priv fn open_guest_d3d_include(
+    h: RunnerHandle,
+    include_va: u64,
+    include_type: u32,
+    file_name: str,
+    parent_file: str,
+) -> Result<Vec<u8>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if include_va == 0u64 || file_name.is_empty() {
+        return .Err(D3D_E_FAIL)
+    }
+    if include_va == D3D_STANDARD_FILE_INCLUDE {
+        if !parent_file.is_empty() {
+            let pdir = (try std.path.parent(parent_file)).ok() ?? ""
+            if !pdir.is_empty() {
+                if read_shader_file_via_vfs(h, "$pdir\\$file_name") is .Ok(bytes) {
+                    return .Ok(move bytes)
+                }
+            }
+        }
+        return read_shader_file_via_vfs(h, file_name)
+    }
+    let .Ok(vtbl) = try port_guest_mem.rd_u64(include_va) else { return .Err(D3D_E_FAIL) }
+    if vtbl == 0u64 { return .Err(D3D_E_FAIL) }
+    let .Ok(open_fn) = try port_guest_mem.rd_u64(vtbl) else { return .Err(D3D_E_FAIL) }
+    let .Ok(close_fn) = try port_guest_mem.rd_u64(vtbl + 8u64) else { return .Err(D3D_E_FAIL) }
+    if open_fn == 0u64 { return .Err(D3D_E_FAIL) }
+    let name_bytes = std.bytes.of_str(file_name)
+    if name_bytes.len() > 2000u64 { return .Err(win32_abi_core.E_INVALIDARG) }
+    let map_len = port_guest_mem.page_size()
+    let .Ok(base) = try port_guest_mem.vm_alloc(0u64, map_len, port_guest_mem.PROT_RW, false) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    defer { let _ = (try port_guest_mem.vm_free(base, map_len)).is_ok() }
+    let pp_va = base
+    let pb_va = base + 8u64
+    let name_va = base + 16u64
+    port_guest_mem.GuestMemSys.wr_u64(pp_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pb_va, 0u32)
+    port_guest_mem.GuestMemSys.write_from(name_va, name_bytes, name_bytes.len())
+    port_guest_mem.GuestMemSys.wr_u8(name_va + name_bytes.len(), 0u8)
+    let call_args: [u64; 6] = [include_va, include_type.to_u64(), name_va, 0u64, pp_va, pb_va]
+    let .Ok(raw_hr) = invoke_guest_callback_args(h, open_fn, call_args) else {
+        return .Err(D3D_E_FAIL)
+    }
+    let hr = (raw_hr & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 {
+        return .Err(hr)
+    }
+    let data_va = port_guest_mem.GuestMemSys.rd_u64(pp_va)
+    let data_len = port_guest_mem.GuestMemSys.rd_u32(pb_va).to_u64()
+    if data_va == 0u64 || data_len > D3D_INCLUDE_MAX_BYTES {
+        if data_va != 0u64 && close_fn != 0u64 {
+            let _ = invoke_guest_callback(h, close_fn, include_va, data_va, 0u64, 0u64)
+        }
+        return .Err(D3D_E_FAIL)
+    }
+    let out = Vec.zeroed_u8(data_len)
+    let read_ok = if data_len == 0u64 {
+        true
+    } else {
+        (try port_guest_mem.read_into(data_va, mut out.view_of_mut())).is_ok()
+    }
+    if close_fn != 0u64 {
+        let _ = invoke_guest_callback(h, close_fn, include_va, data_va, 0u64, 0u64)
+    }
+    if read_ok { .Ok(move out) } else { .Err(D3D_E_FAIL) }
+}
+
+priv layer RunnerFileIoHook(
+    move h: RunnerHandle,
+): win32_d3dcompiler.FileIoHook needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    defer close_runner_handle(move h)
+
+    fn read_file(path: str) -> Result<Vec<u8>, i32> {
+        read_shader_file_via_vfs(h, path)
+    }
+
+    fn write_file(path: str, data: [u8], overwrite: bool) -> i32 {
+        let .Some(hp) = resolve_vfs_host_path(h, path) else { return D3D_E_FAIL }
+        if !overwrite && (try std.sys.Fs.lstat(hp)).is_ok() {
+            return D3D_E_FAIL
+        }
+        let owned = Vec.zeroed_u8(data.len())
+        for i in 0u64..data.len() {
+            owned[i] = data[i]
+        }
+        match (try std.sys.Fs.write(hp, owned)) {
+            .Ok(_) => win32_abi_core.S_OK
+            .Err(_) => D3D_E_FAIL
+        }
+    }
+}
+
+priv layer RunnerIncludeHook(
+    move h: RunnerHandle,
+): win32_d3dcompiler.IncludeHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn open(include_va: u64, include_type: u32, file_name: str, parent_file: str) -> Result<Vec<u8>, i32> {
+        open_guest_d3d_include(h, include_va, include_type, file_name, parent_file)
+    }
+}
+
+priv layer RunnerD3d10IncludeHook(
+    move h: RunnerHandle,
+): win32_d3d10.IncludeHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn open(include_va: u64, include_type: u32, file_name: str, parent_file: str) -> Result<Vec<u8>, i32> {
+        open_guest_d3d_include(h, include_va, include_type, file_name, parent_file)
+    }
+}
+
+priv layer RunnerDxgiD3d10Hook(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+): win32_dxgi.DxgiD3d10Hook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn create_device(
+        h_module: u64,
+        p_factory: u64,
+        p_adapter: u64,
+        flags: u32,
+        p_feature_levels: u64,
+        feature_levels: u32,
+        pp_device_va: u64,
+    ) -> u32 {
+        let _ = h
+        let d10 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d10) }) {
+            .Ready(s) => move s
+            .Init => match (try win32_d3d10.D3d10State.new()) {
+                .Ok(s) => {
+                    std.sync.Shared.with(ext.inner) { ex => ex.d10_initialized.store(1u32, .Release) }
+                    move s
+                }
+                .Err(_) => {
+                    std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d10) }
+                    return win32_abi_core.E_FAIL.cast_unsigned()
+                }
+            }
+            .Busy => return win32_abi_core.E_FAIL.cast_unsigned()
+        }
+        let d11 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d11) }) {
+            .Ready(s) => move s
+            .Init => match (try win32_d3d11.D3d11State.new_shared()) {
+                .Ok(s) => {
+                    std.sync.Shared.with(ext.inner) { ex => ex.d11_initialized.store(1u32, .Release) }
+                    move s
+                }
+                .Err(_) => {
+                    std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d11) }
+                    put_ext_lazy_with(ext, move d10) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+                    return win32_abi_core.E_FAIL.cast_unsigned()
+                }
+            }
+            .Busy => {
+                put_ext_lazy_with(ext, move d10) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+                return win32_abi_core.E_FAIL.cast_unsigned()
+            }
+        }
+        let hr = win32_d3d10.d3d10_dxgi_create_device(
+            mut d10, mut d11, h_module, p_factory, p_adapter, flags, p_feature_levels, feature_levels, pp_device_va,
+        )
+        put_ext_lazy_with(ext, move d11) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
+        put_ext_lazy_with(ext, move d10) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
+        hr.cast_unsigned()
+    }
+
+    fn register_layers(p_layers_va: u64, num_layers: u32) -> u32 {
+        win32_d3d10.d3d10_dxgi_register_layers(p_layers_va, num_layers).cast_unsigned()
+    }
+}
+
+/// Dispatch `dxgi!DXGID3D10CreateDevice` (slot 5) and `DXGID3D10RegisterLayers`
+/// (slot 6) before taking `dxgi`/`d3d12` locks so lock order stays `d3d10 -> d3d11`.
+priv fn try_dispatch_dxgi_d3d10_export(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    cpu: x86_cpu.Cpu,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let create_va = win32_dxgi.DISPATCH_BASE + 5u64 * BAND_STRIDE
+    let reg_va = win32_dxgi.DISPATCH_BASE + 6u64 * BAND_STRIDE
+    if va != create_va && va != reg_va {
+        return .None
+    }
+    provide { RunnerDxgiD3d10Hook(share_runner_handle(h), share_ext_handle(ext)) } {
+        if va == create_va {
+            let a4 = x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64
+            let a5 = ((x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64) & 0xFFFF_FFFFu64).to_u32()
+            let a6 = x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64
+            .Some(win32_dxgi.dxgi_d3d10_create_device_with_hook(
+                rcx, rdx, r8, (r9 & 0xFFFF_FFFFu64).to_u32(), a4, a5, a6,
+            ).to_u64())
+        } else {
+            .Some(win32_dxgi.dxgi_d3d10_register_layers_with_hook(
+                rcx, (rdx & 0xFFFF_FFFFu64).to_u32(),
+            ).to_u64())
+        }
+    }
+}
+
+/// Forward queued `win32_dxgi` swapchain trace events into `d3d12_st`.
+priv fn forward_dxgi_trace_events(
+    mut d3d12_st: win32_d3d12_com.D3d12ComState,
+    events: [win32_dxgi.DxgiTraceEvent],
+) needs { port_guest_mem.GuestMemSys } {
+    if !d3d12_st.trace_enabled || events.is_empty() {
+        return
+    }
+    for ev in events {
+        match ev {
+            .CreateSwapChain { queue, swapchain, desc1 } => {
+                d3d12_st.record_dxgi_create_swapchain(queue, swapchain, desc1)
+            }
+            .GetSwapChainBuffer { swapchain, index, resource } => {
+                d3d12_st.record_dxgi_get_buffer(swapchain, index, resource)
+            }
+            .ResizeBuffers { swapchain, count, width, height, format, flags } => {
+                d3d12_st.record_dxgi_resize_buffers(swapchain, count, width, height, format, flags)
+            }
+            .Present { swapchain, sync_interval, flags } => {
+                d3d12_st.record_dxgi_present(swapchain, sync_interval, flags)
+            }
+            .FrameEnd { frame } => {
+                d3d12_st.record_dxgi_frame_end(frame)
+            }
+            .Release { object } => {
+                d3d12_st.record_dxgi_release(object)
+            }
+        }
+    }
+}
+
+priv layer RunnerLayeredDeviceHook(
+    move h: RunnerHandle,
+): win32_d3d12_com.LayeredDeviceHook needs { RunnerHostServices, RunnerBaseLayers } {
+    defer close_runner_handle(move h)
+
+    fn valid_callback(addr: u64) -> bool {
+        if addr < 0x10000u64 {
+            return false
+        }
+        let vm_exec = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+            let ok = match nt.vm.host_prot_at(addr) {
+                .Some(p) => (p & port_guest_mem.PROT_EXEC) != 0u32
+                .None => false
+            }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            ok
+        } else {
+            false
+        }
+        if vm_exec { return true }
+        with_mapper(h) { mut slot =>
+            let ok = false
+            if slot is .Some(m) {
+                let mods = m.modules()
+                for i in 0u64..mods.len() {
+                    if mods.get_view(i) is .Some(lm) {
+                        if !lm.is_builtin && !lm.force_empty && lm.base != 0u64 && addr >= lm.base {
+                            let rva = addr - lm.base
+                            let rngs = lm.exec_rva_ranges()
+                            for j in 0u64..rngs.len() {
+                                if rngs.get_view(j) is .Some(rng) {
+                                    if rva >= rng.0.to_u64() && rva < rng.1.to_u64() {
+                                        ok = true
+                                        break
+                                    }
+                                }
+                            }
+                            if ok { break }
+                        }
+                    }
+                }
+            }
+            ok
+        }
+    }
+
+    fn invoke_get_size(cb: u64, layer_id: u32, next_args_va: u64, size: u64) -> u64 {
+        if cb == 0u64 { return win32_d3d12_com.LAYERED_SIZE_ERROR }
+        match invoke_guest_callback(h, cb, layer_id.to_u64(), next_args_va, size, 0u64) {
+            .Ok(v) => v
+            .Err(_) => win32_d3d12_com.LAYERED_SIZE_ERROR
+        }
+    }
+
+    fn invoke_create_device(
+        cb: u64,
+        layer_id: u32,
+        next_args_va: u64,
+        size: u64,
+        outer_va: u64,
+        riid_va: u64,
+        out_va: u64,
+    ) -> u32 {
+        if cb == 0u64 { return win32_abi_core.E_NOTIMPL.cast_unsigned() }
+        let a: [u64; 6] = [layer_id.to_u64(), next_args_va, size, outer_va, riid_va, out_va]
+        match invoke_guest_callback_args(h, cb, a) {
+            .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32()
+            .Err(_) => win32_abi_core.E_NOTIMPL.cast_unsigned()
+        }
+    }
+}
+
+priv layer RunnerDStorageGpuCopyHook(
+    move h: RunnerHandle,
+    move ext: ExtHandle,
+): win32_gpu_vendor.DStorageGpuCopyHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    defer close_ext_handle(move ext)
+    defer close_runner_handle(move h)
+
+    fn copy_buffer(resource_va: u64, offset: u64, size: u32, data: [u8]) -> i32 {
+        if resource_va == 0u64 || size.to_u64() > data.len() {
+            return win32_abi_core.E_INVALIDARG
+        }
+        if size == 0u32 { return win32_abi_core.S_OK }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match st.backend {
+                .Some(be) => match (try be.dev.write_buffer(rid, offset, data[0u64..size.to_u64()])) {
+                    .Ok(_) => win32_abi_core.S_OK
+                    .Err(e) => e.to_hresult().cast_signed()
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        hr
+    }
+
+    fn copy_texture_region(
+        _resource_va: u64,
+        _subresource: u32,
+        _dst_box: win32_gpu_vendor.DStorageBox,
+        _data: [u8],
+    ) -> i32 {
+        win32_abi_core.E_NOTIMPL
+    }
+
+    fn copy_multiple_subresources(_resource_va: u64, _first_subresource: u32, _data: [u8]) -> i32 {
+        win32_abi_core.E_NOTIMPL
+    }
+
+    fn copy_tiles(
+        _resource_va: u64,
+        _coord: win32_gpu_vendor.DStorageTileCoord,
+        _tile_region: win32_gpu_vendor.DStorageTileRegionSize,
+        _data: [u8],
+    ) -> i32 {
+        win32_abi_core.E_NOTIMPL
+    }
+
+    fn copy_multiple_subresources_range(
+        _resource_va: u64,
+        _first_subresource: u32,
+        _num_subresources: u32,
+        _data: [u8],
+    ) -> i32 {
+        win32_abi_core.E_NOTIMPL
+    }
+
+    fn signal_fence(fence_va: u64, value: u64) -> i32 {
+        if fence_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let hr: i32 = match st.fence_id(fence_va) {
+            .Some(fid) => match st.backend {
+                .Some(be) => match (try be.dev.fence_signal_cpu(fid, value)) {
+                    .Ok(_) => win32_abi_core.S_OK
+                    .Err(e) => e.to_hresult().cast_signed()
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        if hr == win32_abi_core.S_OK {
+            wake_fence_watcher(h)
+        }
+        hr
+    }
+
+    fn set_event(event_handle: u64) -> i32 {
+        if event_handle == 0u64 { return win32_abi_core.E_INVALIDARG }
+        signal_nt_event(h, event_handle)
+        win32_abi_core.S_OK
+    }
+}

@@ -17,6 +17,8 @@ BLOOD_DIR="$REPO_ROOT/blood"
 SHARDS_CSV=""
 SHARDS_CSV_SET=0
 SHARDS_SPEC=""
+FOR_GAME=""
+FOR_GAME_MANIFEST=""
 SHARD_SET=""
 OUT_DIR="$REPO_ROOT/out/ios-staticlibs"
 OPT_LEVEL=""
@@ -33,6 +35,7 @@ DB_DIR=""
 
 SHADOW_TMP=""
 STUB_TMP=""
+PLAN_TMP=""
 
 cleanup() {
     if [ -n "$SHADOW_TMP" ] && [ -d "$SHADOW_TMP" ]; then
@@ -40,6 +43,9 @@ cleanup() {
     fi
     if [ -n "$STUB_TMP" ] && [ -d "$STUB_TMP" ]; then
         rm -rf "$STUB_TMP" || true
+    fi
+    if [ -n "$PLAN_TMP" ] && [ -d "$PLAN_TMP" ]; then
+        rm -rf "$PLAN_TMP" || true
     fi
 }
 trap cleanup EXIT INT TERM
@@ -60,9 +66,12 @@ Options:
                           when `--core` is passed without `--shards`.
   --shards-spec <json>    JSON spec (`required_shards.json`) with `shards` and
                           optional `stub_shards` arrays.
-  --shard-set <set>       Catalog to use: `domain19` (default) or `wave4`
-                          (legacy Stage 2 shards; auto-selected when `--shards`
-                          names only `wave*` entries).
+  --for-game <dir>        Scan a game install via `tools/plan_game_shards.py`
+                          to select required domain shards.
+  --for-game-manifest <t> Optional `game.toml` manifest passed to
+                          `tools/plan_game_shards.py` (also `--manifest`).
+  --shard-set <set>       Catalog to use: `domain19` (default; legacy `wave4`
+                          was removed after the Stage-3 19-shard migration).
   --out-dir <dir>         Output directory (default: out/ios-staticlibs).
   --opt <s|z|2|3>         Optimization level passed to `blood build --opt`
                           (also accepts `0` or `1`).
@@ -137,6 +146,24 @@ while [ $# -gt 0 ]; do
             ;;
         --shards-spec=*)
             SHARDS_SPEC="$(abs_from_cwd "${1#--shards-spec=}")"
+            shift
+            ;;
+        --for-game)
+            [ $# -ge 2 ] || { echo "error: --for-game requires a value" >&2; exit 2; }
+            FOR_GAME="$(abs_from_cwd "$2")"
+            shift 2
+            ;;
+        --for-game=*)
+            FOR_GAME="$(abs_from_cwd "${1#--for-game=}")"
+            shift
+            ;;
+        --for-game-manifest|--manifest)
+            [ $# -ge 2 ] || { echo "error: $1 requires a value" >&2; exit 2; }
+            FOR_GAME_MANIFEST="$(abs_from_cwd "$2")"
+            shift 2
+            ;;
+        --for-game-manifest=*|--manifest=*)
+            FOR_GAME_MANIFEST="$(abs_from_cwd "${1#*=}")"
             shift
             ;;
         --shard-set)
@@ -257,13 +284,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$FOR_GAME" ] && { [ "$SHARDS_CSV_SET" -eq 1 ] || [ -n "$SHARDS_SPEC" ]; }; then
+    echo "error: --for-game cannot be combined with --shards or --shards-spec" >&2
+    exit 2
+fi
+
+if [ -n "$FOR_GAME_MANIFEST" ] && [ -z "$FOR_GAME" ]; then
+    echo "error: --for-game-manifest / --manifest requires --for-game" >&2
+    exit 2
+fi
+
 if [ "$SHARDS_CSV_SET" -eq 1 ] && [ -n "$SHARDS_SPEC" ]; then
     echo "error: pass either --shards or --shards-spec, not both" >&2
     exit 2
 fi
 
-if [ -n "$SHARD_SET" ] && [ "$SHARD_SET" != "domain19" ] && [ "$SHARD_SET" != "wave4" ]; then
-    echo "error: invalid --shard-set '$SHARD_SET' (expected domain19 or wave4)" >&2
+if [ -n "$SHARD_SET" ] && [ "$SHARD_SET" != "domain19" ]; then
+    echo "error: invalid --shard-set '$SHARD_SET' (expected domain19; legacy wave4 shards were removed)" >&2
     exit 2
 fi
 
@@ -280,6 +317,26 @@ if [ ! -d "$BLOOD_DIR/packages" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
+
+if [ -n "$FOR_GAME" ]; then
+    if [ ! -d "$FOR_GAME" ]; then
+        echo "error: --for-game directory not found: $FOR_GAME" >&2
+        exit 1
+    fi
+    if [ -n "$FOR_GAME_MANIFEST" ] && [ ! -f "$FOR_GAME_MANIFEST" ]; then
+        echo "error: --for-game-manifest file not found: $FOR_GAME_MANIFEST" >&2
+        exit 1
+    fi
+    tmp_plan_root="${TMPDIR:-/tmp}"
+    tmp_plan_root="${tmp_plan_root%/}"
+    PLAN_TMP="$(mktemp -d "${tmp_plan_root}/aspf-ios-plan.XXXXXX")"
+    SHARDS_SPEC="$PLAN_TMP/required_shards.json"
+    plan_cmd=(python3 "$REPO_ROOT/tools/plan_game_shards.py" --game-dir "$FOR_GAME" --out "$SHARDS_SPEC")
+    if [ -n "$FOR_GAME_MANIFEST" ]; then
+        plan_cmd+=(--manifest "$FOR_GAME_MANIFEST")
+    fi
+    "${plan_cmd[@]}"
+fi
 
 RUN_SHARDS=1
 if [ "$SHARDS_CSV_SET" -eq 0 ] && [ -z "$SHARDS_SPEC" ]; then
@@ -323,48 +380,32 @@ domain19 = [
     ("win32-shard-diag", "wdiag"),
     ("win32-shard-sysadmin", "wsysadmin"),
 ]
-wave4 = [
-    ("win32-wave4", "wave4"),
-    ("win32-wave5a", "wave5a"),
-    ("win32-wave5b", "wave5b"),
-    ("win32-wave5c", "wave5c"),
-]
 
-wave_tokens = {x for pair in wave4 for x in pair}
-
-def pick_catalog(tokens, explicit_set):
-    if explicit_set == "domain19":
-        return domain19
-    if explicit_set == "wave4":
-        return wave4
-    if tokens and all(t in wave_tokens for t in tokens):
-        return wave4
-    return domain19
+catalog = domain19
 
 explicit_stubs = None
 if spec_file:
     with open(spec_file, "r", encoding="utf-8") as fh:
         doc = json.load(fh)
-    if not isinstance(doc, dict) or not isinstance(doc.get("shards"), list):
-        sys.stderr.write(f"error: {spec_file} must be a JSON object with a 'shards' array\n")
+    if isinstance(doc, list):
+        raw_req = [str(x).strip() for x in doc if str(x).strip()]
+    elif isinstance(doc, dict) and isinstance(doc.get("shards"), list):
+        raw_req = [str(x).strip() for x in doc["shards"] if str(x).strip()]
+        if "stub_shards" in doc and doc["stub_shards"] is not None:
+            if not isinstance(doc["stub_shards"], list):
+                sys.stderr.write(f"error: {spec_file} 'stub_shards' must be an array\n")
+                sys.exit(2)
+            explicit_stubs = [str(x).strip() for x in doc["stub_shards"] if str(x).strip()]
+    else:
+        sys.stderr.write(f"error: {spec_file} must be a JSON array or object with a 'shards' array\n")
         sys.exit(2)
-    raw_req = [str(x).strip() for x in doc["shards"] if str(x).strip()]
-    if "stub_shards" in doc and doc["stub_shards"] is not None:
-        if not isinstance(doc["stub_shards"], list):
-            sys.stderr.write(f"error: {spec_file} 'stub_shards' must be an array\n")
-            sys.exit(2)
-        explicit_stubs = [str(x).strip() for x in doc["stub_shards"] if str(x).strip()]
-    catalog = pick_catalog(raw_req + (explicit_stubs or []), shard_set)
 else:
     if csv_arg in ("", "none"):
         raw_req = []
-        catalog = pick_catalog([], shard_set)
     elif csv_arg == "all":
-        catalog = pick_catalog([], shard_set)
         raw_req = [pfx for _, pfx in catalog]
     else:
         raw_req = [t.strip() for t in csv_arg.split(",") if t.strip()]
-        catalog = pick_catalog(raw_req, shard_set)
 
 by_key = {}
 for pkg, pfx in catalog:
@@ -438,7 +479,7 @@ int32_t     FN(PFX, last_trap_code)(void) { return 0; }
 const char *FN(PFX, last_trap_msg)(void) { return ""; }
 int32_t     FN(PFX, cdylib_last_trap)(void) { return 0; }
 void        FN(PFX, probe_bounds)(uint64_t *b, uint64_t *e) { if (b) *b = 0; if (e) *e = 0; }
-void        FN(PFX, set_host)(uint64_t fn_ptr) { (void)fn_ptr; }
+void        FN(PFX, set_host)(uint64_t fn, uint64_t sf, uint64_t st) { (void)fn; (void)sf; (void)st; }
 uint64_t    FN(PFX, create)(void) { return 1; }
 uint32_t    FN(PFX, export_count)(uint64_t h) { (void)h; return 0; }
 int32_t     FN(PFX, get_export)(uint64_t h, uint32_t i, uint64_t r, uint64_t s, uint32_t c) { (void)h; (void)i; (void)r; (void)s; (void)c; return -1; }
@@ -883,13 +924,14 @@ while stack:
     stack.extend(info["deps"])
 
 if core_pkg == "port-runner":
-    # Swift `ios/PortHost` UIKit/AVFAudio host frameworks.
+    # Swift `ios/PortHost` UIKit/AVFAudio host frameworks plus CoreText for `win32-d2d`.
+    all_fw.add("CoreText")
     all_fw.add("UIKit")
     all_fw.add("AVFAudio")
 
 # Deterministic ordering with `Network`, graphics, UI, audio, media, input, and crypto grouped cleanly.
 preferred_fw_order = [
-    "Network", "Metal", "MetalFX", "QuartzCore", "CoreGraphics", "UIKit",
+    "Network", "Metal", "MetalFX", "QuartzCore", "CoreGraphics", "CoreText", "UIKit",
     "Foundation", "CoreFoundation", "AudioToolbox", "CoreAudio", "AVFoundation",
     "AVFAudio", "VideoToolbox", "CoreVideo", "CoreMedia", "GameController",
     "CoreHaptics", "Security", "Accelerate",
