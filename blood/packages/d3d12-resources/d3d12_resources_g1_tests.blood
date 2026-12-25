@@ -1,0 +1,142 @@
+/// Unit and live Metal 4 tests for `d3d12_resources` RT AS GPU header helpers
+/// and `CopyDescriptorsSimple` / `copy_descriptors_by_id` fast paths.
+namespace d3d12_resources
+
+test "rt accel gpu header layout and srv encoding helpers" {
+    assert RT_AS_GPU_HEADER_SIZE == 64u64
+    assert RT_AS_BYTE_ALIGNMENT == 256u64
+
+    let h = RtAccelGpuHeader {
+        acceleration_structure_id: 0x0123_4567_89AB_CDEFu64
+        instance_contributions_ptr: 0x0000_00F0_1234_5640u64
+    }
+    let raw = h.to_bytes()
+    assert raw.len() == 64u64
+    assert std.bytes.load_u64_le(raw, 0u64) == h.acceleration_structure_id
+    assert std.bytes.load_u64_le(raw, 8u64) == h.instance_contributions_ptr
+    for i in 16u64..64u64 {
+        assert raw[i] == 0u8
+    }
+    let decoded = RtAccelGpuHeader.from_bytes(raw)?
+    assert decoded == h
+
+    let short: [u8; 63] = [0u8; 63]
+    assert (try RtAccelGpuHeader.from_bytes(short)) is .Err(.InvalidArg { .. })
+
+    assert rt_as_result_buffer_size(0u32)? == 256u64
+    assert rt_as_result_buffer_size(48u32)? == 256u64
+    assert rt_as_result_buffer_size(49u32)? == 512u64
+
+    let null_e = encode_rt_as_srv(0u64)
+    assert null_e == dxbc_core.DescriptorTableEntry.null()
+    assert encode_rt_as_srv_checked(0u64)? == dxbc_core.DescriptorTableEntry.null()
+
+    let e = encode_rt_as_srv(0x2000_0100u64)
+    assert e.gpu_va == 0x2000_0100u64
+    assert e.texture_view_id == 0u64
+    assert e.metadata == 0u64
+    assert encode_rt_as_srv_checked(0x2000_0100u64)? == e
+    assert (try encode_rt_as_srv_checked(0x2000_0104u64)) is .Err(.InvalidArg { .. })
+}
+
+test "copy_descriptors_simple cached cpu_base fast path and sparse uav metadata" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let inc = descriptor_increment_size(DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        let src_id = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: 32u32
+            flags: DESC_HEAP_FLAG_NONE
+        }, "g1-src-cpu")?
+        let dst_cpu_id = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: 32u32
+            flags: DESC_HEAP_FLAG_NONE
+        }, "g1-dst-cpu")?
+        let dst_sv_id = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+            heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+            num_descriptors: 32u32
+            flags: DESC_HEAP_FLAG_SHADER_VISIBLE
+        }, "g1-dst-sv")?
+        let src_base = dev.get_desc_heap(src_id)?.cpu_descriptor_handle_for_heap_start()
+        let dst_cpu_base = dev.get_desc_heap(dst_cpu_id)?.cpu_descriptor_handle_for_heap_start()
+        let dst_sv_base = dev.get_desc_heap(dst_sv_id)?.cpu_descriptor_handle_for_heap_start()
+
+        // 1. Zero-UAV CPU -> shader-visible fast path via cached cpu_base.
+        for i in 0u32..8u32 {
+            dev.create_cbv(.Some(CbvDesc {
+                buffer_location: 0x1000_0000u64 + i.to_u64() * 256u64
+                size_in_bytes: 256u32
+            }), src_base.offset(i, inc)?)?
+        }
+        let gen_before = dev.descriptor_gen()
+        dev.copy_descriptors_simple(8u32, dst_sv_base.offset(4u32, inc)?, src_base, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.descriptor_gen() == gen_before + 1u64
+        for i in 0u32..8u32 {
+            let got = dev.read_descriptor_entry(dst_sv_base.offset(4u32 + i, inc)?)?
+            assert got.gpu_va == 0x1000_0000u64 + i.to_u64() * 256u64
+        }
+        // Direct cached-cpu_base variant (zero ObjC MTLBuffer calls).
+        dev.copy_descriptors_simple_direct(8u32, dst_sv_base.offset(12u32, inc)?, src_base, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.descriptor_gen() == gen_before + 2u64
+        for i in 0u32..8u32 {
+            let got = dev.read_descriptor_entry(dst_sv_base.offset(12u32 + i, inc)?)?
+            assert got.gpu_va == 0x1000_0000u64 + i.to_u64() * 256u64
+        }
+        dev.copy_descriptors_by_id_direct(4u32, dst_sv_id, 20u32, src_id, 2u32, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        for i in 0u32..4u32 {
+            let got = dev.read_descriptor_entry(dst_sv_base.offset(20u32 + i, inc)?)?
+            assert got.gpu_va == 0x1000_0000u64 + (i + 2u32).to_u64() * 256u64
+        }
+
+        // 2. Sparse UAV copy (src has 2 UAVs across a 16-slot range, dst has 0 UAVs).
+        let uav_buf = dev.create_committed_resource(
+            heap_props_default(),
+            HEAP_FLAG_NONE,
+            buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            STATE_UNORDERED_ACCESS,
+            .None,
+            "g1-uav-buf",
+        )?
+        let ud = UavDesc {
+            format: 42u32
+            view_dimension: UAV_DIM_BUFFER
+            first_element: 0u64
+            num_elements: 64u32
+        }
+        dev.create_uav(.Some(uav_buf), .None, .Some(ud), src_base.offset(10u32, inc)?)?
+        dev.create_uav(.Some(uav_buf), .None, .Some(ud), src_base.offset(22u32, inc)?)?
+        dev.copy_descriptors_simple(16u32, dst_sv_base.offset(8u32, inc)?, src_base.offset(8u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_sv_id)?.uav_count() == 2u32
+        assert dev.get_desc_heap(dst_sv_id)?.uav_metadata(10u32).is_some()
+        assert dev.get_desc_heap(dst_sv_id)?.uav_metadata(22u32).is_some()
+        assert dev.get_desc_heap(dst_sv_id)?.uav_metadata(11u32).is_none()
+
+        // 3. Overwrite shader-visible sparse UAVs from a zero-UAV CPU heap (prune fast path).
+        dev.copy_descriptors_simple(16u32, dst_sv_base.offset(8u32, inc)?, dst_cpu_base, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_sv_id)?.uav_count() == 0u32
+        assert dev.get_desc_heap(dst_sv_id)?.uav_metadata(10u32).is_none()
+        assert dev.get_desc_heap(dst_sv_id)?.uav_metadata(22u32).is_none()
+
+        // 4. Same-heap overlapping copy with UAV metadata (forward and backward).
+        dev.copy_descriptors_simple(4u32, dst_cpu_base.offset(0u32, inc)?, src_base.offset(9u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(1u32).is_some()
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(2u32).is_none()
+        // Backward overlap: [0..4) -> [2..6), UAV at 1 moves to 3.
+        dev.copy_descriptors_simple(4u32, dst_cpu_base.offset(2u32, inc)?, dst_cpu_base.offset(0u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(1u32).is_some()
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(2u32).is_none()
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(3u32).is_some()
+        // Forward overlap: [2..6) -> [0..4), UAV at 3 moves to 1, slot 0 cleared.
+        dev.copy_descriptors_simple(4u32, dst_cpu_base.offset(0u32, inc)?, dst_cpu_base.offset(2u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(1u32).is_some()
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(3u32).is_none()
+        // Same-slot no-op preserves UAV metadata.
+        dev.copy_descriptors_simple(4u32, dst_cpu_base.offset(0u32, inc)?, dst_cpu_base.offset(0u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_cpu_id)?.uav_metadata(1u32).is_some()
+    }
+}

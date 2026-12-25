@@ -1,0 +1,1425 @@
+/// `ClearUnorderedAccessView{Uint,Float}` (buffers with multi-dispatch chunking,
+/// plus 1D/1DArray/2D/2DArray/3D textures), `write_buffer_u32` (reusing the
+/// command-list scratch upload ring), `transition_all_to`, and barriered,
+/// resource-retained `generate_mips` (including SRV sub-range, sRGB view, and
+/// non-filterable 2x2 `tex.read()` fallback).
+namespace d3d12_cmdlist
+
+/// `D3D12_HEAP_TYPE_DEFAULT`.
+priv const HEAP_TYPE_DEFAULT: u32 = 1u32
+
+/// Maximum elements cleared by a single 1D UAV-clear compute dispatch (`65535 * 64`).
+pub const MAX_UAV_CLEAR_ELEMS_PER_DISPATCH: u64 = MAX_DISPATCH_GROUPS_PER_DIM.to_u64() * 64u64
+
+priv const UAV_CLEAR_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct ClearParams {
+    uint4 val;
+    uint count;
+    uint width;
+    uint height;
+    uint origin_x;
+    uint origin_y;
+    uint depth;
+    uint origin_z;
+    uint period;
+};
+kernel void clear_buf_u32(
+    device uint *dst [[buffer(0)]],
+    constant ClearParams &p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid < p.count) { dst[tid] = p.val.x; }
+}
+kernel void clear_buf_u32_period(
+    device uint *dst [[buffer(0)]],
+    constant ClearParams &p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid < p.count) { dst[tid] = p.val[tid % p.period]; }
+}
+kernel void clear_buf_u32x4(
+    device uint4 *dst [[buffer(0)]],
+    constant ClearParams &p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid < p.count) { dst[tid] = p.val; }
+}
+kernel void clear_tex2d_u32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d<uint, access::write> tex [[texture(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height) {
+        tex.write(p.val, uint2(p.origin_x + tid.x, p.origin_y + tid.y));
+    }
+}
+kernel void clear_tex2d_i32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d<int, access::write> tex [[texture(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height) {
+        tex.write(as_type<int4>(p.val), uint2(p.origin_x + tid.x, p.origin_y + tid.y));
+    }
+}
+kernel void clear_tex2d_f32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d<float, access::write> tex [[texture(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height) {
+        tex.write(as_type<float4>(p.val), uint2(p.origin_x + tid.x, p.origin_y + tid.y));
+    }
+}
+kernel void clear_tex2da_u32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d_array<uint, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(p.val, uint2(p.origin_x + tid.x, p.origin_y + tid.y), p.origin_z + tid.z);
+    }
+}
+kernel void clear_tex2da_i32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d_array<int, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(as_type<int4>(p.val), uint2(p.origin_x + tid.x, p.origin_y + tid.y), p.origin_z + tid.z);
+    }
+}
+kernel void clear_tex2da_f32(
+    constant ClearParams &p [[buffer(0)]],
+    texture2d_array<float, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(as_type<float4>(p.val), uint2(p.origin_x + tid.x, p.origin_y + tid.y), p.origin_z + tid.z);
+    }
+}
+kernel void clear_tex3d_u32(
+    constant ClearParams &p [[buffer(0)]],
+    texture3d<uint, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(p.val, uint3(p.origin_x + tid.x, p.origin_y + tid.y, p.origin_z + tid.z));
+    }
+}
+kernel void clear_tex3d_i32(
+    constant ClearParams &p [[buffer(0)]],
+    texture3d<int, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(as_type<int4>(p.val), uint3(p.origin_x + tid.x, p.origin_y + tid.y, p.origin_z + tid.z));
+    }
+}
+kernel void clear_tex3d_f32(
+    constant ClearParams &p [[buffer(0)]],
+    texture3d<float, access::write> tex [[texture(0)]],
+    uint3 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.width && tid.y < p.height && tid.z < p.depth) {
+        tex.write(as_type<float4>(p.val), uint3(p.origin_x + tid.x, p.origin_y + tid.y, p.origin_z + tid.z));
+    }
+}
+"""
+
+priv const MIPGEN_FALLBACK_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct MipParams {
+    uint dst_w;
+    uint dst_h;
+    uint src_w;
+    uint src_h;
+};
+struct MipVsOut {
+    float4 pos [[position]];
+};
+vertex MipVsOut mipgen_vs(uint vid [[vertex_id]]) {
+    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    MipVsOut o;
+    o.pos = float4(pts[vid], 0.0, 1.0);
+    return o;
+}
+static inline float4 sample_box2x2(texture2d<float, access::read> src, uint2 dpos, constant MipParams &p) {
+    uint x0 = min(dpos.x * 2u, p.src_w - 1u);
+    uint y0 = min(dpos.y * 2u, p.src_h - 1u);
+    uint x1 = min(x0 + 1u, p.src_w - 1u);
+    uint y1 = min(y0 + 1u, p.src_h - 1u);
+    return (src.read(uint2(x0, y0)) + src.read(uint2(x1, y0))
+          + src.read(uint2(x0, y1)) + src.read(uint2(x1, y1))) * 0.25f;
+}
+fragment float4 mipgen_2d_fs(
+    MipVsOut in [[stage_in]],
+    texture2d<float, access::read> src [[texture(0)]],
+    constant MipParams &p [[buffer(0)]]) {
+    return sample_box2x2(src, uint2(in.pos.xy), p);
+}
+kernel void mipgen_2d_cs(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant MipParams &p [[buffer(0)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    if (tid.x < p.dst_w && tid.y < p.dst_h) {
+        dst.write(sample_box2x2(src, tid, p), tid);
+    }
+}
+"""
+
+// ---------------------------------------------------------------------------
+// ClearPipelineCache initialization & UAV clear implementation
+// ---------------------------------------------------------------------------
+
+priv fn build_clear_pso(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+    name: str,
+    label: str,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    try {
+        port_metal4.ComputePipeline.new_v2(
+            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, name, opts, label,
+        )?
+    } catch { e => fail err_from_metal(e) }
+}
+
+priv fn ensure_clear_pipelines(
+    mut cache: ClearPipelineCache,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if cache.initialized { return }
+    if mtl.is_null() {
+        fail .InvalidCall { message: "clear pipeline cache requires a bound Metal device" }
+    }
+    let compiler = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(compiler.handle())
+    let lang = if port_metal4.runtime_supports_msl41() {
+        port_metal4.LANG_VERSION_4_1
+    } else {
+        port_metal4.LANG_VERSION_4_0
+    }
+    let lib = try {
+        compiler.library_from_source("d3d12-uav-clear", UAV_CLEAR_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let buf_u32 = build_clear_pso(compiler, lib, "clear_buf_u32", "d3d12-clear-buf-u32")?
+    errdefer port_metal4.release(buf_u32.handle())
+    let buf_u32_period = build_clear_pso(compiler, lib, "clear_buf_u32_period", "d3d12-clear-buf-u32p")?
+    errdefer port_metal4.release(buf_u32_period.handle())
+    let buf_u32x4 = build_clear_pso(compiler, lib, "clear_buf_u32x4", "d3d12-clear-buf-u32x4")?
+    errdefer port_metal4.release(buf_u32x4.handle())
+    let tex2d_u32 = build_clear_pso(compiler, lib, "clear_tex2d_u32", "d3d12-clear-tex2d-u32")?
+    errdefer port_metal4.release(tex2d_u32.handle())
+    let tex2d_i32 = build_clear_pso(compiler, lib, "clear_tex2d_i32", "d3d12-clear-tex2d-i32")?
+    errdefer port_metal4.release(tex2d_i32.handle())
+    let tex2d_f32 = build_clear_pso(compiler, lib, "clear_tex2d_f32", "d3d12-clear-tex2d-f32")?
+    errdefer port_metal4.release(tex2d_f32.handle())
+    let tex2da_u32 = build_clear_pso(compiler, lib, "clear_tex2da_u32", "d3d12-clear-tex2da-u32")?
+    errdefer port_metal4.release(tex2da_u32.handle())
+    let tex2da_i32 = build_clear_pso(compiler, lib, "clear_tex2da_i32", "d3d12-clear-tex2da-i32")?
+    errdefer port_metal4.release(tex2da_i32.handle())
+    let tex2da_f32 = build_clear_pso(compiler, lib, "clear_tex2da_f32", "d3d12-clear-tex2da-f32")?
+    errdefer port_metal4.release(tex2da_f32.handle())
+    let tex3d_u32 = build_clear_pso(compiler, lib, "clear_tex3d_u32", "d3d12-clear-tex3d-u32")?
+    errdefer port_metal4.release(tex3d_u32.handle())
+    let tex3d_i32 = build_clear_pso(compiler, lib, "clear_tex3d_i32", "d3d12-clear-tex3d-i32")?
+    errdefer port_metal4.release(tex3d_i32.handle())
+    let tex3d_f32 = build_clear_pso(compiler, lib, "clear_tex3d_f32", "d3d12-clear-tex3d-f32")?
+    cache.compiler = compiler
+    cache.library = lib
+    cache.buf_u32 = buf_u32
+    cache.buf_u32_period = buf_u32_period
+    cache.buf_u32x4 = buf_u32x4
+    cache.tex2d_u32 = tex2d_u32
+    cache.tex2d_i32 = tex2d_i32
+    cache.tex2d_f32 = tex2d_f32
+    cache.tex2da_u32 = tex2da_u32
+    cache.tex2da_i32 = tex2da_i32
+    cache.tex2da_f32 = tex2da_f32
+    cache.tex3d_u32 = tex3d_u32
+    cache.tex3d_i32 = tex3d_i32
+    cache.tex3d_f32 = tex3d_f32
+    cache.initialized = true
+}
+
+priv fn pack_clear_params(
+    vals: [u32; 4],
+    count: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    ox: u32,
+    oy: u32,
+    oz: u32,
+    period: u32,
+) -> [u8; 48] {
+    let b: [u8; 48] = [0u8; 48]
+    std.bytes.store_u32_le_slice(mut b, 0u64, vals[0])
+    std.bytes.store_u32_le_slice(mut b, 4u64, vals[1])
+    std.bytes.store_u32_le_slice(mut b, 8u64, vals[2])
+    std.bytes.store_u32_le_slice(mut b, 12u64, vals[3])
+    std.bytes.store_u32_le_slice(mut b, 16u64, count)
+    std.bytes.store_u32_le_slice(mut b, 20u64, w)
+    std.bytes.store_u32_le_slice(mut b, 24u64, h)
+    std.bytes.store_u32_le_slice(mut b, 28u64, ox)
+    std.bytes.store_u32_le_slice(mut b, 32u64, oy)
+    std.bytes.store_u32_le_slice(mut b, 36u64, d)
+    std.bytes.store_u32_le_slice(mut b, 40u64, oz)
+    std.bytes.store_u32_le_slice(mut b, 44u64, period)
+    b
+}
+
+priv fn uniform_fill_byte(vals: [u32; 4], elem_words: u32) -> Option<u8> {
+    let byte = (vals[0] & 0xFFu32).to_u8()
+    let b32 = byte.to_u32()
+    let rep = b32 | (b32 << 8) | (b32 << 16) | (b32 << 24)
+    if vals[0] != rep { return .None }
+    if elem_words <= 1u32 { return .Some(byte) }
+    if vals[1] != rep { return .None }
+    if elem_words == 2u32 { return .Some(byte) }
+    if vals[2] == rep && vals[3] == rep { .Some(byte) } else { .None }
+}
+
+priv const CLEAR_CLS_UINT: u32 = 0u32
+priv const CLEAR_CLS_SINT: u32 = 1u32
+priv const CLEAR_CLS_FLOAT: u32 = 2u32
+
+priv fn encode_tex_clear_value(
+    fi: d3d12_types.FormatInfo,
+    vals: [u32; 4],
+    is_float: bool,
+) -> (u32, [u32; 4]) fails { CmdError } {
+    if is_float {
+        return match fi.num {
+            .Float | .Unorm | .Snorm | .Srgb => (CLEAR_CLS_FLOAT, vals)
+            .Uint => {
+                let out: [u32; 4] = [0u32; 4]
+                for c in 0u64..4u64 {
+                    let f = std.f32.from_bits(vals[c])
+                    out[c] = if std.f32.is_finite(f) && f > 0.0f32 { std.f32.to_u32_sat(f) } else { 0u32 }
+                }
+                (CLEAR_CLS_UINT, out)
+            }
+            .Sint => {
+                let out: [u32; 4] = [0u32; 4]
+                for c in 0u64..4u64 {
+                    let f = std.f32.from_bits(vals[c])
+                    out[c] = if std.f32.is_finite(f) { std.f32.to_i32_sat(f).to_u32() } else { 0u32 }
+                }
+                (CLEAR_CLS_SINT, out)
+            }
+            _ => fail .NotImplemented { message: "ClearUnorderedAccessViewFloat unsupported for format ${fi.name}" }
+        }
+    }
+    match fi.num {
+        .Uint => (CLEAR_CLS_UINT, vals)
+        .Sint => (CLEAR_CLS_SINT, vals)
+        .Float if fi.chan_bits == 32u32 => (CLEAR_CLS_FLOAT, vals)
+        .Unorm | .Srgb if fi.chan_bits == 8u32 || fi.chan_bits == 16u32 => {
+            let mask: u32 = (1u32 << fi.chan_bits) - 1u32
+            let denom: f32 = mask.to_f32()
+            let out: [u32; 4] = [0u32; 4]
+            for c in 0u64..4u64 {
+                out[c] = std.f32.to_bits((vals[c] & mask).to_f32() / denom)
+            }
+            (CLEAR_CLS_FLOAT, out)
+        }
+        .Snorm if fi.chan_bits == 8u32 || fi.chan_bits == 16u32 => {
+            let shift: u32 = 32u32 - fi.chan_bits
+            let denom: f32 = ((1u32 << (fi.chan_bits - 1u32)) - 1u32).to_f32()
+            let out: [u32; 4] = [0u32; 4]
+            for c in 0u64..4u64 {
+                let sx: i32 = (vals[c] << shift).to_i32() >> shift.to_i32()
+                let fv = std.num.max(sx.to_f32() / denom, -1.0f32)
+                out[c] = std.f32.to_bits(fv)
+            }
+            (CLEAR_CLS_FLOAT, out)
+        }
+        _ => fail .NotImplemented { message: "ClearUnorderedAccessViewUint unsupported for format ${fi.name}" }
+    }
+}
+
+priv fn dispatch_clear_buffer_range(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    buf: port_metal4.Buffer,
+    buf_base_va: u64,
+    start_off: u64,
+    total_elems: u64,
+    elem_words: u32,
+    vals: [u32; 4],
+    fill_b: Option<u8>,
+) -> bool needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if total_elems == 0u64 { return false }
+    let stride_bytes = elem_words.to_u64() * 4u64
+    let byte_len = checked_mul_u64(total_elems, stride_bytes, "UAV clear buffer bytes")?
+    if fill_b is .Some(b) {
+        let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+        try { ce.fill_buffer(buf, start_off, byte_len, b)? } catch { e => fail err_from_metal(e) }
+        cl.enc.replay.push(.FillBuffer { buf, off: start_off, len: byte_len, byte: b })
+        cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+        return false
+    }
+    ensure_clear_pipelines(mut cache, scratch.mtl_dev)?
+    let use_vec4 = elem_words == 4u32 && ((buf_base_va + start_off) & 15u64) == 0u64
+    let (pso, step_bytes, total_units, period): (port_metal4.ComputePipeline, u64, u64, u32) = if elem_words == 1u32 {
+        (cache.buf_u32, 4u64, total_elems, 1u32)
+    } else if use_vec4 {
+        (cache.buf_u32x4, 16u64, total_elems, 4u32)
+    } else {
+        (cache.buf_u32_period, 4u64, total_elems * elem_words.to_u64(), elem_words)
+    }
+    // Keep chunk size a multiple of `period` so `tid % period` stays aligned at chunk boundaries.
+    let raw_max = MAX_UAV_CLEAR_ELEMS_PER_DISPATCH
+    let max_chunk = if elem_words == 1u32 || use_vec4 {
+        raw_max
+    } else {
+        raw_max - (raw_max % elem_words.to_u64())
+    }
+    let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+    let tbl = cl.cs_arg_table
+    ce.set_pso(pso)
+    cl.enc.replay.push(.CsSetPso { pso })
+    let done: u64 = 0u64
+    while done < total_units {
+        let chunk = std.num.min(total_units - done, max_chunk)
+        let groups = div_ceil_u64(chunk, 64u64, "UAV clear groups")?
+        let byte_off = checked_add_u64(start_off, done * step_bytes, "UAV clear chunk offset")?
+        let dst_va = checked_add_u64(buf_base_va, byte_off, "UAV clear buffer VA")?
+        let params = pack_clear_params(vals, chunk.to_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, period)
+        let params_va = alloc_cmd_upload(mut scratch, mut cl, params, 16u64)?
+        tbl.set_address(dst_va, 0u32)
+        tbl.set_address(params_va, 1u32)
+        ce.set_arg_table(tbl)
+        ce.dispatch_threadgroups(groups.to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32)
+        cl.enc.replay.push(.ClearBufBind { dst_va, params_va })
+        cl.enc.replay.push(.Dispatch { gx: groups.to_u32(), gy: 1u32, gz: 1u32, tx: 64u32, ty: 1u32, tz: 1u32 })
+        done += chunk
+    }
+    retain_aux_once(mut cl, pso.handle())
+    retain_aux_once(mut cl, buf.handle())
+    true
+}
+
+priv fn clear_uav_buffer(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    buf: port_metal4.Buffer,
+    base_va: u64,
+    buf_len: u64,
+    entry: dxbc_core.DescriptorTableEntry,
+    uav_desc_opt: Option<d3d12_resources.UavDesc>,
+    vals: [u32; 4],
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let (off, byte_len, elem_words): (u64, u64, u32) = match uav_desc_opt {
+        .Some(ud) if ud.view_dimension == d3d12_resources.UAV_DIM_BUFFER => {
+            let raw = (ud.flags & d3d12_resources.BUFFER_UAV_FLAG_RAW) != 0u32
+            let (bpe, ew): (u64, u32) = if raw {
+                (4u64, 1u32)
+            } else if ud.structure_byte_stride != 0u32 {
+                (ud.structure_byte_stride.to_u64(), 1u32)
+            } else {
+                match ud.format {
+                    41u32 | 42u32 | 43u32 => (4u64, 1u32) // R32_FLOAT/UINT/SINT
+                    16u32 | 17u32 | 18u32 => (8u64, 2u32) // RG32_FLOAT/UINT/SINT
+                    2u32 | 3u32 | 4u32 => (16u64, 4u32)   // RGBA32_FLOAT/UINT/SINT
+                    _ => (std.num.max(d3d12_types.format_info(ud.format).bytes.to_u64(), 4u64), 0u32)
+                }
+            }
+            let o = checked_mul_u64(ud.first_element, bpe, "UAV clear offset")?
+            let sz = checked_mul_u64(ud.num_elements.to_u64(), bpe, "UAV clear size")?
+            (o, sz, ew)
+        }
+        _ => {
+            let o = if entry.gpu_va >= base_va && entry.gpu_va < base_va + buf_len {
+                entry.gpu_va - base_va
+            } else {
+                0u64
+            }
+            let msz = entry.metadata & dxbc_core.BUF_SIZE_MASK
+            let sz = if msz > 0u64 && msz <= buf_len - o { msz } else { buf_len - o }
+            (o, sz, 1u32)
+        }
+    }
+    let _ = checked_range_u64(off, byte_len, buf_len, "ClearUnorderedAccessView buffer range")?
+    if byte_len == 0u64 { return }
+    if (off & 3u64) != 0u64 || (byte_len & 3u64) != 0u64 {
+        fail .NotImplemented { message: "ClearUnorderedAccessView requires 4-byte aligned buffer offset and length" }
+    }
+    if elem_words == 0u32 {
+        fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
+    }
+    let stride_bytes = elem_words.to_u64() * 4u64
+    if (byte_len % stride_bytes) != 0u64 {
+        fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
+    }
+    let total_elems = byte_len / stride_bytes
+    let fill_b = uniform_fill_byte(vals, elem_words)
+    let gpu_base = if fill_b.is_some() { 0u64 } else { buf.gpu_address() }
+    let dispatched_any = false
+    if rects.is_empty() {
+        dispatched_any = dispatch_clear_buffer_range(
+            mut scratch, mut cache, dev, mut cl, buf, gpu_base, off, total_elems, elem_words, vals, fill_b,
+        )?
+    } else {
+        for i in 0u64..rects.len() {
+            let r = rects[i]
+            if r.right <= r.left || r.bottom <= r.top || r.top > 0 { continue }
+            let e0 = std.num.min(r.left.to_u64(), total_elems)
+            let e1 = std.num.min(r.right.to_u64(), total_elems)
+            if e1 <= e0 { continue }
+            let r_off = checked_add_u64(off, e0 * stride_bytes, "UAV clear rect offset")?
+            if dispatch_clear_buffer_range(
+                mut scratch, mut cache, dev, mut cl, buf, gpu_base, r_off, e1 - e0, elem_words, vals, fill_b,
+            )? {
+                dispatched_any = true
+            }
+        }
+    }
+    if dispatched_any {
+        cl.state.dirty |= DIRTY_CS_ALL
+        cl.enc.cs_arg_table_bound = false
+        cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+        if cl.state.active_encoder is .Compute(ce) {
+            port_metal4.encoder_barrier_after_encoder_stages(
+                ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+            )
+            cl.enc.replay.push(.BarrierAfterEnc {
+                is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE,
+            })
+            cl.enc.barrier_emit_count += 1u64
+        }
+    }
+}
+
+priv fn select_tex_clear_pso(cache: ClearPipelineCache, phys_ty: u32, cls: u32) -> port_metal4.ComputePipeline {
+    if phys_ty == port_metal4.TEXTURE_TYPE_2D_ARRAY {
+        return match cls {
+            CLEAR_CLS_FLOAT => cache.tex2da_f32
+            CLEAR_CLS_SINT => cache.tex2da_i32
+            _ => cache.tex2da_u32
+        }
+    }
+    if phys_ty == port_metal4.TEXTURE_TYPE_3D {
+        return match cls {
+            CLEAR_CLS_FLOAT => cache.tex3d_f32
+            CLEAR_CLS_SINT => cache.tex3d_i32
+            _ => cache.tex3d_u32
+        }
+    }
+    match cls {
+        CLEAR_CLS_FLOAT => cache.tex2d_f32
+        CLEAR_CLS_SINT => cache.tex2d_i32
+        _ => cache.tex2d_u32
+    }
+}
+
+priv fn clear_uav_texture(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    tex: port_metal4.Texture,
+    rdesc: d3d12_types.ResourceDesc,
+    res_mtl_fmt: u32,
+    res_mtl_ty: u32,
+    uav_desc_opt: Option<d3d12_resources.UavDesc>,
+    vals: [u32; 4],
+    is_float: bool,
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if rdesc.sample_count > 1u32 {
+        fail .NotImplemented { message: "ClearUnorderedAccessView on MSAA textures is not implemented" }
+    }
+    let total_mips = rdesc.resolved_mip_levels()
+    let arr = rdesc.array_size()
+    // Note: `d3d12_resources` stores D3D12 1D / 1DArray textures as height-1
+    // Metal `TEXTURE_TYPE_2D` / `TEXTURE_TYPE_2D_ARRAY` matching DXIL ABI.
+    let (phys_ty, mip, sl, sn, z0, depth): (u32, u32, u32, u32, u32, u32) = match uav_desc_opt {
+        .None => {
+            match rdesc.dimension {
+                d3d12_types.DIM_TEXTURE1D | d3d12_types.DIM_TEXTURE2D => {
+                    if arr > 1u32 {
+                        (port_metal4.TEXTURE_TYPE_2D_ARRAY, 0u32, 0u32, arr, 0u32, arr)
+                    } else {
+                        (port_metal4.TEXTURE_TYPE_2D, 0u32, 0u32, 1u32, 0u32, 1u32)
+                    }
+                }
+                d3d12_types.DIM_TEXTURE3D => {
+                    (port_metal4.TEXTURE_TYPE_3D, 0u32, 0u32, 1u32, 0u32, rdesc.depth())
+                }
+                _ => fail .NotImplemented { message: "ClearUnorderedAccessView texture dimension is not implemented" }
+            }
+        }
+        .Some(ud) => {
+            let m = ud.mip_slice
+            if m >= total_mips {
+                fail .OutOfBounds { message: "ClearUnorderedAccessView mip_slice $m out of bounds" }
+            }
+            match ud.view_dimension {
+                d3d12_resources.UAV_DIM_TEXTURE1D => {
+                    if rdesc.dimension != d3d12_types.DIM_TEXTURE1D {
+                        fail .InvalidArg { message: "TEXTURE1D UAV requires a 1D texture" }
+                    }
+                    (port_metal4.TEXTURE_TYPE_2D, m, 0u32, 1u32, 0u32, 1u32)
+                }
+                d3d12_resources.UAV_DIM_TEXTURE1DARRAY => {
+                    if rdesc.dimension != d3d12_types.DIM_TEXTURE1D {
+                        fail .InvalidArg { message: "TEXTURE1DARRAY UAV requires a 1D texture" }
+                    }
+                    if ud.first_array_slice >= arr {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView first_array_slice out of bounds" }
+                    }
+                    let sc = if ud.array_size == std.u32.MAX { arr - ud.first_array_slice } else { ud.array_size }
+                    if sc == 0u32 || sc > arr - ud.first_array_slice {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView array_size out of bounds" }
+                    }
+                    (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, ud.first_array_slice, sc, 0u32, sc)
+                }
+                d3d12_resources.UAV_DIM_TEXTURE2D => {
+                    if rdesc.dimension != d3d12_types.DIM_TEXTURE2D {
+                        fail .InvalidArg { message: "TEXTURE2D UAV requires a 2D texture" }
+                    }
+                    (port_metal4.TEXTURE_TYPE_2D, m, 0u32, 1u32, 0u32, 1u32)
+                }
+                d3d12_resources.UAV_DIM_TEXTURE2DARRAY => {
+                    if rdesc.dimension != d3d12_types.DIM_TEXTURE2D {
+                        fail .InvalidArg { message: "TEXTURE2DARRAY UAV requires a 2D texture" }
+                    }
+                    if ud.first_array_slice >= arr {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView first_array_slice out of bounds" }
+                    }
+                    let sc = if ud.array_size == std.u32.MAX { arr - ud.first_array_slice } else { ud.array_size }
+                    if sc == 0u32 || sc > arr - ud.first_array_slice {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView array_size out of bounds" }
+                    }
+                    (port_metal4.TEXTURE_TYPE_2D_ARRAY, m, ud.first_array_slice, sc, 0u32, sc)
+                }
+                d3d12_resources.UAV_DIM_TEXTURE3D => {
+                    if rdesc.dimension != d3d12_types.DIM_TEXTURE3D {
+                        fail .InvalidArg { message: "TEXTURE3D UAV requires a 3D texture" }
+                    }
+                    let mip_d = if m >= 32u32 { 1u32 } else { std.num.max(rdesc.depth() >> m, 1u32) }
+                    if ud.first_array_slice >= mip_d {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView first_w_slice out of bounds" }
+                    }
+                    let ws = if ud.array_size == std.u32.MAX { mip_d - ud.first_array_slice } else { ud.array_size }
+                    if ws == 0u32 || ws > mip_d - ud.first_array_slice {
+                        fail .OutOfBounds { message: "ClearUnorderedAccessView w_size out of bounds" }
+                    }
+                    (port_metal4.TEXTURE_TYPE_3D, m, 0u32, 1u32, ud.first_array_slice, ws)
+                }
+                _ => fail .NotImplemented { message: "ClearUnorderedAccessView view dimension ${ud.view_dimension} is not implemented" }
+            }
+        }
+    }
+    if depth == 0u32 { return }
+    let fmt_dxgi = match uav_desc_opt { .Some(ud) if ud.format != 0u32 => ud.format, _ => rdesc.format }
+    let fi = d3d12_types.format_info(fmt_dxgi)
+    let (cls, enc_vals) = encode_tex_clear_value(fi, vals, is_float)?
+    let view_fmt = d3d12_types.view_format(fmt_dxgi, res_mtl_fmt)
+    if view_fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .NotImplemented { message: "ClearUnorderedAccessView unsupported for format ${fi.name}" }
+    }
+    let (mw, mh_raw) = target_mip_extent(rdesc, mip.to_u16())
+    let mh = if rdesc.dimension == d3d12_types.DIM_TEXTURE1D { 1u32 } else { mh_raw }
+    let is_identity = mip == 0u32 && total_mips == 1u32 && view_fmt == res_mtl_fmt
+        && phys_ty == res_mtl_ty && sl == 0u32 && (phys_ty == port_metal4.TEXTURE_TYPE_3D || sn == arr)
+    retain_aux_once(mut cl, tex.handle())
+    let target_tex = if is_identity {
+        tex
+    } else {
+        let vt = try {
+            tex.new_view(
+                view_fmt, phys_ty, mip, 1u32, sl, sn,
+                port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET,
+            )?
+        } catch { e => fail err_from_metal(e) }
+        let _ = cl.enc.retained_ids.insert(vt.handle().bits())
+        cl.retained_handles.push(vt.handle())
+        vt
+    }
+    ensure_clear_pipelines(mut cache, scratch.mtl_dev)?
+    let pso = select_tex_clear_pso(cache, phys_ty, cls)
+    let tflags = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+    let tex_tbl = try {
+        port_metal4.ArgumentTable.new_v2(scratch.mtl_dev, 1u32, 1u32, 0u32, tflags, "d3d12-clear-tex-arg-table")?
+    } catch { e => fail err_from_metal(e) }
+    let _ = cl.enc.retained_ids.insert(tex_tbl.handle().bits())
+    cl.retained_handles.push(tex_tbl.handle())
+    let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+    let tid_gpu = target_tex.gpu_resource_id()
+    tex_tbl.set_texture(tid_gpu, 0u32)
+    ce.set_pso(pso)
+    cl.enc.replay.push(.CsSetPso { pso })
+    let (tx, ty): (u32, u32) = if mh == 1u32 { (64u32, 1u32) } else { (8u32, 8u32) }
+    if rects_cover_full_target(rects, mw, mh) {
+        let params = pack_clear_params(enc_vals, 0u32, mw, mh, depth, 0u32, 0u32, z0, 1u32)
+        let params_va = alloc_cmd_upload(mut scratch, mut cl, params, 16u64)?
+        tex_tbl.set_address(params_va, 0u32)
+        let gx = div_ceil_u64(mw.to_u64(), tx.to_u64(), "UAV clear gx")?
+        let gy = div_ceil_u64(mh.to_u64(), ty.to_u64(), "UAV clear gy")?
+        ce.set_arg_table(tex_tbl)
+        ce.dispatch_threadgroups(gx.to_u32(), gy.to_u32(), depth, tx, ty, 1u32)
+        cl.enc.replay.push(.ClearTexBind { tex_id: tid_gpu, params_va })
+        cl.enc.replay.push(.Dispatch { gx: gx.to_u32(), gy: gy.to_u32(), gz: depth, tx, ty, tz: 1u32 })
+    } else {
+        for i in 0u64..rects.len() {
+            let (ox, oy, cw, ch) = clip_clear_rect(rects[i], mw, mh)
+            if cw == 0u32 || ch == 0u32 { continue }
+            let params = pack_clear_params(enc_vals, 0u32, cw, ch, depth, ox, oy, z0, 1u32)
+            let params_va = alloc_cmd_upload(mut scratch, mut cl, params, 16u64)?
+            tex_tbl.set_address(params_va, 0u32)
+            let gx = div_ceil_u64(cw.to_u64(), tx.to_u64(), "UAV clear gx")?
+            let gy = div_ceil_u64(ch.to_u64(), ty.to_u64(), "UAV clear gy")?
+            ce.set_arg_table(tex_tbl)
+            ce.dispatch_threadgroups(gx.to_u32(), gy.to_u32(), depth, tx, ty, 1u32)
+            cl.enc.replay.push(.ClearTexBind { tex_id: tid_gpu, params_va })
+            cl.enc.replay.push(.Dispatch { gx: gx.to_u32(), gy: gy.to_u32(), gz: depth, tx, ty, tz: 1u32 })
+        }
+    }
+    retain_aux_once(mut cl, pso.handle())
+    cl.state.dirty |= DIRTY_CS_ALL
+    cl.enc.cs_arg_table_bound = false
+    cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+    port_metal4.encoder_barrier_after_encoder_stages(
+        ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+    )
+    cl.enc.replay.push(.BarrierAfterEnc {
+        is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE,
+    })
+    cl.enc.barrier_emit_count += 1u64
+}
+
+priv fn clear_uav_common(
+    mut scratch: ScratchState,
+    mut cache: ClearPipelineCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    view_gpu: d3d12_resources.GpuDescriptorHandle,
+    view_cpu: d3d12_resources.CpuDescriptorHandle,
+    resource_id: d3d12_resources.ResourceId,
+    vals: [u32; 4],
+    is_float: bool,
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    validate_clear_rects(rects)?
+    let entry = try { dev.read_descriptor_entry(view_cpu)? } catch { e => fail CmdError.from_resource(e) }
+    let .Some((hid, slot_idx)) = dev.resolve_gpu_descriptor_handle(view_gpu) else {
+        fail .InvalidArg { message: "ClearUnorderedAccessView GPU handle does not resolve to a shader-visible heap" }
+    }
+    let (uav_meta, heap_kind) = try {
+        let h = dev.get_desc_heap(hid)?
+        (h.uav_metadata(slot_idx), h.kind())
+    } catch { e => fail CmdError.from_resource(e) }
+    if heap_kind != d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV {
+        fail .InvalidArg { message: "ClearUnorderedAccessView GPU handle must belong to a CBV_SRV_UAV heap" }
+    }
+    if cl.state.cbv_srv_uav_heap is .Some(bound_h) && bound_h != hid {
+        fail .InvalidCall { message: "ClearUnorderedAccessView GPU handle is not in the currently bound CBV_SRV_UAV heap" }
+    }
+    let uav_desc_opt: Option<d3d12_resources.UavDesc> = match uav_meta {
+        .Some((_, ud)) => ud
+        .None => .None
+    }
+    let (rdesc, buf_opt, tex_opt, base_va, res_fmt, res_ty) = try {
+        let res = dev.get_resource(resource_id)?
+        (res.desc(), res.mtl_buffer(), res.mtl_texture(), res.gpu_virtual_address(), res.mtl_format(), res.mtl_texture_type())
+    } catch { e => fail CmdError.from_resource(e) }
+    if (rdesc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u32 {
+        fail .InvalidArg { message: "ClearUnorderedAccessView resource lacks ALLOW_UNORDERED_ACCESS" }
+    }
+    if buf_opt is .Some(buf) {
+        clear_uav_buffer(mut scratch, mut cache, dev, mut cl, buf, base_va, rdesc.width, entry, uav_desc_opt, vals, rects)?
+        return
+    }
+    let .Some(tex) = tex_opt else {
+        fail .InvalidCall { message: "ClearUnorderedAccessView resource has no backing Metal object" }
+    }
+    clear_uav_texture(mut scratch, mut cache, dev, mut cl, tex, rdesc, res_fmt, res_ty, uav_desc_opt, vals, is_float, rects)?
+}
+
+/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint`.
+pub fn CmdRuntime.clear_uav_uint(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    view_gpu: d3d12_resources.GpuDescriptorHandle,
+    view_cpu: d3d12_resources.CpuDescriptorHandle,
+    resource_id: d3d12_resources.ResourceId,
+    values: [u32; 4],
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "clear_uav_uint")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        clear_uav_common(
+            mut rt.scratch, mut rt.clear_cache, dev, mut rt.cmdlists.slots[idx].value,
+            view_gpu, view_cpu, resource_id, values, false, rects,
+        )?
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat`.
+pub fn CmdRuntime.clear_uav_float(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    view_gpu: d3d12_resources.GpuDescriptorHandle,
+    view_cpu: d3d12_resources.CpuDescriptorHandle,
+    resource_id: d3d12_resources.ResourceId,
+    values: [f32; 4],
+    rects: [d3d12_types.Rect],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let bits: [u32; 4] = [
+        std.f32.to_bits(values[0]),
+        std.f32.to_bits(values[1]),
+        std.f32.to_bits(values[2]),
+        std.f32.to_bits(values[3]),
+    ]
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "clear_uav_float")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        clear_uav_common(
+            mut rt.scratch, mut rt.clear_cache, dev, mut rt.cmdlists.slots[idx].value,
+            view_gpu, view_cpu, resource_id, bits, true, rects,
+        )?
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+// ---------------------------------------------------------------------------
+// `write_buffer_u32` (scratch upload ring, zero per-call UPLOAD buffer alloc)
+// ---------------------------------------------------------------------------
+
+/// Write a single little-endian `u32` value into `dst_id` at 4-byte-aligned
+/// `dst_offset` on the GPU timeline by staging 4 bytes in `cmd_id`'s scratch
+/// upload ring (matching `stage_upload_bytes`) and encoding a 4-byte blit copy.
+pub fn CmdRuntime.write_buffer_u32(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    dst_id: d3d12_resources.ResourceId,
+    dst_offset: u64,
+    value: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if (dst_offset & 3u64) != 0u64 {
+            fail .InvalidArg { message: "write_buffer_u32 dst_offset ($dst_offset) must be 4-byte aligned" }
+        }
+        let (db_opt, width) = try {
+            let r = dev.get_resource(dst_id)?
+            (r.mtl_buffer(), r.desc().width)
+        } catch { e => fail CmdError.from_resource(e) }
+        let .Some(db) = db_opt else {
+            fail .InvalidArg { message: "write_buffer_u32 target is not a buffer" }
+        }
+        let _ = checked_range_u64(dst_offset, 4u64, width, "write_buffer_u32")?
+        let raw: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_le_slice(mut raw, 0u64, value)
+        let (src_buf, src_off, _) = alloc_cmd_upload_buf(mut rt.scratch, mut rt.cmdlists.slots[idx].value, raw, 4u64)?
+        let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_BLIT)?
+        try { ce.copy_buffer(src_buf, src_off, db, dst_offset, 4u64)? } catch { e => fail err_from_metal(e) }
+        retain_aux_once(mut rt.cmdlists.slots[idx].value, db.handle())
+        rt.cmdlists.slots[idx].value.enc.replay.push(.CopyBuffer {
+            src: src_buf, dst: db, src_off, dst_off: dst_offset, len: 4u64,
+        })
+        rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+// ---------------------------------------------------------------------------
+// `transition_all_to` & `generate_mips` (with non-filterable 2x2 fallback)
+// ---------------------------------------------------------------------------
+
+struct MipgenFallbackCache {
+    initialized: bool
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    cs_pso: port_metal4.ComputePipeline
+    rp_psos: Map<u32, port_metal4.RenderPipeline>
+}
+
+fn MipgenFallbackCache.empty() -> MipgenFallbackCache {
+    MipgenFallbackCache {
+        initialized: false
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        cs_pso: port_metal4.ComputePipeline.null()
+        rp_psos: Map.new()
+    }
+}
+
+fn MipgenFallbackCache.release(mut c: MipgenFallbackCache) needs { port_metal4.Metal4Ffi } {
+    let keys = c.rp_psos.keys_view()
+    for i in 0u64..keys.len() {
+        if c.rp_psos.lookup(keys[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    c.rp_psos = Map.new()
+    if !c.cs_pso.is_null() {
+        port_metal4.release(c.cs_pso.handle())
+        c.cs_pso = port_metal4.ComputePipeline.null()
+    }
+    if !c.initialized { return }
+    c.initialized = false
+    port_metal4.release(c.library.handle())
+    port_metal4.release(c.compiler.handle())
+    c.library = port_metal4.Library.null()
+    c.compiler = port_metal4.Compiler.null()
+}
+
+priv fn MipgenFallbackCache.ensure_init(
+    mut c: MipgenFallbackCache,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if c.initialized { return }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(comp.handle())
+    let lib = try {
+        comp.library_from_source(
+            "d3d12-mipgen-fallback", MIPGEN_FALLBACK_MSL,
+            port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false,
+        )?
+    } catch { e => fail err_from_metal(e) }
+    c.compiler = comp
+    c.library = lib
+    c.initialized = true
+}
+
+priv fn MipgenFallbackCache.compute_pipeline(
+    mut c: MipgenFallbackCache,
+    mtl: port_metal4.Device,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    c.ensure_init(mtl)?
+    if !c.cs_pso.is_null() { return c.cs_pso }
+    let pso = build_clear_pso(c.compiler, c.library, "mipgen_2d_cs", "d3d12-mipgen-2d-cs")?
+    c.cs_pso = pso
+    pso
+}
+
+priv fn MipgenFallbackCache.render_pipeline(
+    mut c: MipgenFallbackCache,
+    mtl: port_metal4.Device,
+    mtl_fmt: u32,
+) -> port_metal4.RenderPipeline needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    c.ensure_init(mtl)?
+    if c.rp_psos.lookup(mtl_fmt) is .Some(existing) { return existing }
+    let pso = try {
+        port_metal4.RenderPipeline.new(
+            c.compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            c.library, "mipgen_vs", c.library, "mipgen_2d_fs",
+            [], [], [port_metal4.ColorAttachmentDesc.opaque(mtl_fmt)],
+            0u32, port_metal4.TOPOLOGY_TRIANGLE, 1u32, "d3d12-mipgen-2d-rp",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    c.rp_psos.insert(mtl_fmt, pso)
+    pso
+}
+
+fn flush_barrier_on_active_encoder(mut cl: GraphicsCommandList) needs { port_metal4.Metal4Ffi } {
+    if cl.enc.pending_barrier.is_empty() && !cl.enc.pending_barrier.needs_render_pass_break {
+        return
+    }
+    if (cl.enc.pending_barrier.visibility & port_metal4.VISIBILITY_RESOURCE_ALIAS) != 0u32 {
+        cl.enc.enc_close_vis |= port_metal4.VISIBILITY_RESOURCE_ALIAS
+    }
+    match cl.state.active_encoder {
+        .Render(_) => {
+            if cl.enc.pending_barrier.needs_render_pass_break {
+                end_active_encoder_raw(mut cl.state, mut cl.enc)
+            } else {
+                cl.enc.barrier_emit_count += flush_pending_barriers_rec(
+                    cl.state.active_encoder, mut cl.enc.pending_barrier,
+                    cl.enc.enc_written_stages != 0u64, mut cl.enc.replay,
+                )
+            }
+        }
+        .Compute(_) => {
+            cl.enc.barrier_emit_count += flush_pending_barriers_rec(
+                cl.state.active_encoder, mut cl.enc.pending_barrier,
+                cl.enc.enc_written_stages != 0u64, mut cl.enc.replay,
+            )
+        }
+        .None => {}
+    }
+}
+
+priv fn transition_all_to_inner(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    resource_id: d3d12_resources.ResourceId,
+    desired: u32,
+) -> bool needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if resource_id.is_null() { return false }
+    let (is_default, count) = try {
+        let r = dev.get_resource(resource_id)?
+        (r.heap_properties().heap_type == HEAP_TYPE_DEFAULT, r.subresource_count())
+    } catch { e => fail CmdError.from_resource(e) }
+    if !is_default || count == 0u32 { return false }
+    let emitted = false
+    for s in 0u32..count {
+        let cur = try { dev.resource_state(resource_id, s)? } catch { e => fail CmdError.from_resource(e) }
+        if cur != desired {
+            if !emitted {
+                flush_all_pending_clears(dev, mut cl)?
+            }
+            cl.enc.barrier_tracker.record_barrier(
+                mut dev, ResourceBarrier.transition(resource_id, s, cur, desired), mut cl.enc.pending_barrier,
+            )?
+            emitted = true
+        }
+    }
+    if emitted {
+        flush_barrier_on_active_encoder(mut cl)
+    }
+    emitted
+}
+
+/// Transition all subresources of a `DEFAULT`-heap resource from their current
+/// tracked state to `desired` (no-op for `UPLOAD`/`READBACK` resources).
+pub fn CmdRuntime.transition_all_to(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    resource_id: d3d12_resources.ResourceId,
+    desired: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        let _ = transition_all_to_inner(mut dev, mut rt.cmdlists.slots[idx].value, resource_id, desired)?
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+priv fn snapshot_subresource_states(
+    dev: d3d12_resources.D3d12Device,
+    resource_id: d3d12_resources.ResourceId,
+    count: u32,
+) -> Vec<u32> fails { CmdError } {
+    let out: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for s in 0u32..count {
+        let cur = try { dev.resource_state(resource_id, s)? } catch { e => fail CmdError.from_resource(e) }
+        out.push(cur)
+    }
+    out
+}
+
+priv fn restore_subresource_states(
+    mut dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    resource_id: d3d12_resources.ResourceId,
+    prev: [u32],
+    from_state: u32,
+) -> bool needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let emitted = false
+    for s in 0u64..prev.len() {
+        let want = prev[s]
+        if want != from_state {
+            cl.enc.barrier_tracker.record_barrier(
+                mut dev, ResourceBarrier.transition(resource_id, s.to_u32(), from_state, want), mut cl.enc.pending_barrier,
+            )?
+            emitted = true
+        }
+    }
+    if emitted {
+        flush_barrier_on_active_encoder(mut cl)
+    }
+    emitted
+}
+
+priv fn pack_mip_params(dw: u32, dh: u32, sw: u32, sh: u32) -> [u8; 16] {
+    let b: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut b, 0u64, dw)
+    std.bytes.store_u32_le_slice(mut b, 4u64, dh)
+    std.bytes.store_u32_le_slice(mut b, 8u64, sw)
+    std.bytes.store_u32_le_slice(mut b, 12u64, sh)
+    b
+}
+
+priv fn run_mipgen_fallback_2d(
+    mut scratch: ScratchState,
+    mut mcache: MipgenFallbackCache,
+    dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    base_tex: port_metal4.Texture,
+    rdesc: d3d12_types.ResourceDesc,
+    fmt: u32,
+    ty: u32,
+    usage: u32,
+    most_detailed_mip: u32,
+    mips: u32,
+    s0: u32,
+    sc: u32,
+    is_srgb: bool,
+) -> bool needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if !(ty is port_metal4.TEXTURE_TYPE_2D | port_metal4.TEXTURE_TYPE_2D_ARRAY | port_metal4.TEXTURE_TYPE_CUBE | port_metal4.TEXTURE_TYPE_CUBE_ARRAY) {
+        return false
+    }
+    if (usage & port_metal4.TEXTURE_USAGE_SHADER_READ) == 0u32 {
+        return false
+    }
+    let can_rt = (usage & port_metal4.TEXTURE_USAGE_RENDER_TARGET) != 0u32 && cl.list_type == .Direct
+    let can_cs = (usage & port_metal4.TEXTURE_USAGE_SHADER_WRITE) != 0u32 && !is_srgb
+    if !can_rt && !can_cs {
+        return false
+    }
+    let mtl = scratch.mtl_dev
+    if can_rt {
+        let pso = mcache.render_pipeline(mtl, fmt)?
+        let tflags = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+        let tbl = try {
+            port_metal4.ArgumentTable.new_v2(mtl, 1u32, 1u32, 0u32, tflags, "d3d12-mipgen-rp-tbl")?
+        } catch { e => fail err_from_metal(e) }
+        let _ = cl.enc.retained_ids.insert(tbl.handle().bits())
+        cl.retained_handles.push(tbl.handle())
+        retain_aux_once(mut cl, pso.handle())
+        for m in 1u32..mips {
+            let src_mip = most_detailed_mip + m - 1u32
+            let dst_mip = most_detailed_mip + m
+            let (sw, sh_raw) = target_mip_extent(rdesc, src_mip.to_u16())
+            let (dw, dh_raw) = target_mip_extent(rdesc, dst_mip.to_u16())
+            let sh = if rdesc.dimension == d3d12_types.DIM_TEXTURE1D { 1u32 } else { sh_raw }
+            let dh = if rdesc.dimension == d3d12_types.DIM_TEXTURE1D { 1u32 } else { dh_raw }
+            let pva = alloc_cmd_upload(mut scratch, mut cl, pack_mip_params(dw, dh, sw, sh), 16u64)?
+            for si in 0u32..sc {
+                let slice = s0 + si
+                let sv = try {
+                    base_tex.new_view(fmt, port_metal4.TEXTURE_TYPE_2D, src_mip, 1u32, slice, 1u32, port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET)?
+                } catch { e => fail err_from_metal(e) }
+                let _ = cl.enc.retained_ids.insert(sv.handle().bits())
+                cl.retained_handles.push(sv.handle())
+                let dv = try {
+                    base_tex.new_view(fmt, port_metal4.TEXTURE_TYPE_2D, dst_mip, 1u32, slice, 1u32, port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET)?
+                } catch { e => fail err_from_metal(e) }
+                let _ = cl.enc.retained_ids.insert(dv.handle().bits())
+                cl.retained_handles.push(dv.handle())
+                end_active_encoder_raw(mut cl.state, mut cl.enc)
+                let ca = port_metal4.RenderPassColorDescV2 {
+                    texture: dv
+                    level: 0u32
+                    slice: 0u32
+                    depth_plane: 0u32
+                    load_action: port_metal4.LOAD_ACTION_LOAD
+                    store_action: port_metal4.STORE_ACTION_STORE
+                    _pad: 0u32
+                    resolve_texture: port_metal4.Texture.null()
+                    resolve_level: 0u32
+                    resolve_slice: 0u32
+                    resolve_depth_plane: 0u32
+                    _pad2: 0u32
+                    clear_r: 0.0
+                    clear_g: 0.0
+                    clear_b: 0.0
+                    clear_a: 0.0
+                }
+                let cols: Vec<port_metal4.RenderPassColorDescV2> = [move ca]
+                let re = try {
+                    cl.cb.render_encoder_v2(cols.view_of(), .None, .None, .None, [], "d3d12-mipgen-fb")?
+                } catch { e => fail err_from_metal(e) }
+                cl.enc.render_pass_count += 1u64
+                let draw_res = try {
+                    port_metal4.encoder_barrier_after_queue_stages(
+                        re.handle(), STAGE_MASK_ALL, port_metal4.STAGE_FRAGMENT, port_metal4.VISIBILITY_DEVICE,
+                    )
+                    re.set_pso(pso)
+                    re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
+                    try {
+                        re.set_viewports([port_metal4.Viewport { x: 0.0, y: 0.0, w: dw.to_f64(), h: dh.to_f64(), znear: 0.0, zfar: 1.0 }])?
+                        re.set_scissors([port_metal4.ScissorRect { x: 0u32, y: 0u32, w: dw, h: dh }])?
+                    } catch { e => fail err_from_metal(e) }
+                    tbl.set_texture(sv.gpu_resource_id(), 0u32)
+                    tbl.set_address(pva, 0u32)
+                    re.set_arg_table(tbl, port_metal4.RENDER_STAGE_FRAGMENT)
+                    re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
+                    port_metal4.encoder_barrier_after_stages(
+                        re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, port_metal4.VISIBILITY_DEVICE,
+                    )
+                }
+                re.end()
+                port_metal4.release(re.handle())
+                draw_res?
+                cl.enc.barrier_emit_count += 2u64
+            }
+        }
+        cl.enc.has_unreplayable_ext = true
+        cl.state.dirty |= DIRTY_GFX_ALL
+        cl.enc.gfx_arg_table_bound = false
+        return true
+    }
+
+    // Compute fallback (requires `SHADER_READ | SHADER_WRITE` and non-sRGB).
+    let pso = mcache.compute_pipeline(mtl)?
+    let tflags = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+    let tbl = try {
+        port_metal4.ArgumentTable.new_v2(mtl, 1u32, 2u32, 0u32, tflags, "d3d12-mipgen-cs-tbl")?
+    } catch { e => fail err_from_metal(e) }
+    let _ = cl.enc.retained_ids.insert(tbl.handle().bits())
+    cl.retained_handles.push(tbl.handle())
+    retain_aux_once(mut cl, pso.handle())
+    let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
+    ce.set_pso(pso)
+    for m in 1u32..mips {
+        let src_mip = most_detailed_mip + m - 1u32
+        let dst_mip = most_detailed_mip + m
+        let (sw, sh_raw) = target_mip_extent(rdesc, src_mip.to_u16())
+        let (dw, dh_raw) = target_mip_extent(rdesc, dst_mip.to_u16())
+        let sh = if rdesc.dimension == d3d12_types.DIM_TEXTURE1D { 1u32 } else { sh_raw }
+        let dh = if rdesc.dimension == d3d12_types.DIM_TEXTURE1D { 1u32 } else { dh_raw }
+        let pva = alloc_cmd_upload(mut scratch, mut cl, pack_mip_params(dw, dh, sw, sh), 16u64)?
+        let gx = div_ceil_u64(dw.to_u64(), 8u64, "mipgen gx")?
+        let gy = div_ceil_u64(dh.to_u64(), 8u64, "mipgen gy")?
+        for si in 0u32..sc {
+            let slice = s0 + si
+            let sv = try {
+                base_tex.new_view(fmt, port_metal4.TEXTURE_TYPE_2D, src_mip, 1u32, slice, 1u32, port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET)?
+            } catch { e => fail err_from_metal(e) }
+            let _ = cl.enc.retained_ids.insert(sv.handle().bits())
+            cl.retained_handles.push(sv.handle())
+            let dv = try {
+                base_tex.new_view(fmt, port_metal4.TEXTURE_TYPE_2D, dst_mip, 1u32, slice, 1u32, port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET)?
+            } catch { e => fail err_from_metal(e) }
+            let _ = cl.enc.retained_ids.insert(dv.handle().bits())
+            cl.retained_handles.push(dv.handle())
+            tbl.set_texture(sv.gpu_resource_id(), 0u32)
+            tbl.set_texture(dv.gpu_resource_id(), 1u32)
+            tbl.set_address(pva, 0u32)
+            ce.set_arg_table(tbl)
+            ce.dispatch_threadgroups(gx.to_u32(), gy.to_u32(), 1u32, 8u32, 8u32, 1u32)
+        }
+        port_metal4.encoder_barrier_after_encoder_stages(
+            ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+        )
+        cl.enc.barrier_emit_count += 1u64
+    }
+    cl.enc.has_unreplayable_ext = true
+    cl.state.dirty |= DIRTY_CS_ALL
+    cl.enc.cs_arg_table_bound = false
+    cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+    true
+}
+
+fn generate_mips_inner(
+    mut scratch: ScratchState,
+    mut mcache: MipgenFallbackCache,
+    mut dev: d3d12_resources.D3d12Device,
+    mut cl: GraphicsCommandList,
+    resource_id: d3d12_resources.ResourceId,
+    view_dxgi: u32,
+    most_detailed_mip: u32,
+    mip_levels: u32,
+    first_slice: u32,
+    slice_count: u32,
+    force_fallback: bool,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    flush_all_pending_clears(dev, mut cl)?
+    let (rdesc, tex_opt, res_fmt, ty, usage, is_default, sub_count) = try {
+        let r = dev.get_resource(resource_id)?
+        (
+            r.desc(), r.mtl_texture(), r.mtl_format(), r.mtl_texture_type(),
+            r.mtl_usage(), r.heap_properties().heap_type == HEAP_TYPE_DEFAULT, r.subresource_count(),
+        )
+    } catch { e => fail CmdError.from_resource(e) }
+    let .Some(base_tex) = tex_opt else {
+        fail .InvalidArg { message: "generate_mips: resource is not a texture" }
+    }
+    if rdesc.sample_count > 1u32 {
+        fail .Unsupported { message: "generate_mips: multisampled texture not supported" }
+    }
+    let total_mips = rdesc.resolved_mip_levels()
+    if most_detailed_mip >= total_mips { return }
+    let rem_mips = total_mips - most_detailed_mip
+    let mips = if mip_levels == 0u32 || mip_levels == std.u32.MAX {
+        rem_mips
+    } else {
+        std.num.min(mip_levels, rem_mips)
+    }
+    if mips <= 1u32 { return }
+
+    let eff_dxgi = if view_dxgi != 0u32 { view_dxgi } else { rdesc.format }
+    let fi = d3d12_types.format_info(eff_dxgi)
+    if fi.is_depth_stencil() || fi.block_w > 1u32 || fi.block_h > 1u32 || fi.planes > 1u32
+        || (fi.num is .Uint | .Sint | .Typeless | .Video)
+    {
+        fail .Unsupported { message: "generate_mips: unsupported format ${fi.name}" }
+    }
+    if view_dxgi != 0u32 && view_dxgi != rdesc.format {
+        try { d3d12_types.validate_view_cast(rdesc.format, view_dxgi, .Srv)? } catch {
+            e => fail .InvalidArg { message: "generate_mips: incompatible view format: ${std.text.show(e)}" }
+        }
+    }
+    let fmt = d3d12_types.view_format(eff_dxgi, res_fmt)
+    if fmt == d3d12_types.PIXEL_FORMAT_INVALID {
+        fail .Unsupported { message: "generate_mips: invalid Metal pixel format for ${fi.name}" }
+    }
+    let total_slices = if ty is port_metal4.TEXTURE_TYPE_1D_ARRAY | port_metal4.TEXTURE_TYPE_2D_ARRAY
+        | port_metal4.TEXTURE_TYPE_CUBE | port_metal4.TEXTURE_TYPE_CUBE_ARRAY
+    {
+        rdesc.array_size()
+    } else {
+        1u32
+    }
+    let (s0, sc): (u32, u32) = if ty is port_metal4.TEXTURE_TYPE_1D_ARRAY | port_metal4.TEXTURE_TYPE_2D_ARRAY
+        | port_metal4.TEXTURE_TYPE_CUBE | port_metal4.TEXTURE_TYPE_CUBE_ARRAY
+    {
+        if first_slice >= total_slices { return }
+        let rem_s = total_slices - first_slice
+        let n = if slice_count == 0u32 || slice_count == std.u32.MAX { rem_s } else { std.num.min(slice_count, rem_s) }
+        if n == 0u32 { return }
+        (first_slice, n)
+    } else if ty is port_metal4.TEXTURE_TYPE_1D | port_metal4.TEXTURE_TYPE_2D | port_metal4.TEXTURE_TYPE_3D {
+        (0u32, 1u32)
+    } else {
+        fail .Unsupported { message: "generate_mips: unsupported Metal texture type $ty" }
+    }
+
+    let is_srgb = fi.num == .Srgb
+    let prev_states: Vec<u32> = if is_default {
+        snapshot_subresource_states(dev, resource_id, sub_count)?
+    } else {
+        []
+    }
+    let pre_transitioned = transition_all_to_inner(mut dev, mut cl, resource_id, d3d12_resources.STATE_COPY_DEST)?
+    if !pre_transitioned {
+        cl.enc.pending_barrier.merge(PendingBarrier {
+            after_stages: STAGE_MASK_ALL
+            before_stages: port_metal4.STAGE_BLIT | port_metal4.STAGE_DISPATCH
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: true
+        })
+    }
+
+    let run_res = try {
+        retain_aux_once(mut cl, base_tex.handle())
+        let need_view = fmt != res_fmt || most_detailed_mip != 0u32 || mips != total_mips
+            || s0 != 0u32 || sc != total_slices
+        let target_tex = if need_view {
+            let vt = try {
+                base_tex.new_view(fmt, ty, most_detailed_mip, mips, s0, sc, port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET)?
+            } catch { e => fail err_from_metal(e) }
+            let _ = cl.enc.retained_ids.insert(vt.handle().bits())
+            cl.retained_handles.push(vt.handle())
+            vt
+        } else {
+            base_tex
+        }
+
+        let is_f32 = fi.num == .Float && fi.chan_bits >= 32u32
+        let hw_filterable = !force_fallback && (!is_f32 || scratch.mtl_dev.supports_float32_filtering())
+        if hw_filterable {
+            let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+            match (try ce.generate_mipmaps(target_tex)) {
+                .Ok(_) => {
+                    cl.enc.replay.push(.GenerateMipmaps { tex: target_tex })
+                    cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+                    port_metal4.encoder_barrier_after_encoder_stages(
+                        ce.handle(), port_metal4.STAGE_BLIT, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
+                    )
+                    cl.enc.replay.push(.BarrierAfterEnc {
+                        is_compute: true, after: port_metal4.STAGE_BLIT, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE,
+                    })
+                    cl.enc.barrier_emit_count += 1u64
+                    false
+                }
+                .Err(me) => {
+                    if !run_mipgen_fallback_2d(
+                        mut scratch, mut mcache, dev, mut cl, base_tex, rdesc, fmt, ty, usage,
+                        most_detailed_mip, mips, s0, sc, is_srgb,
+                    )? {
+                        fail err_from_metal(me)
+                    }
+                    true
+                }
+            }
+        } else {
+            if !run_mipgen_fallback_2d(
+                mut scratch, mut mcache, dev, mut cl, base_tex, rdesc, fmt, ty, usage,
+                most_detailed_mip, mips, s0, sc, is_srgb,
+            )? {
+                fail .Unsupported { message: "generate_mips: non-filterable format ${fi.name} requires a 2D/array/cube texture with SHADER_READ and RENDER_TARGET or SHADER_WRITE" }
+            }
+            true
+        }
+    }
+    let post_restored = if is_default {
+        match (try restore_subresource_states(mut dev, mut cl, resource_id, prev_states.view_of(), d3d12_resources.STATE_COPY_DEST)) {
+            .Ok(r) => r
+            .Err(re) => {
+                if run_res is .Err(e) { fail e }
+                fail re
+            }
+        }
+    } else {
+        false
+    }
+    let used_fallback = run_res?
+    if !post_restored || used_fallback {
+        cl.enc.pending_barrier.merge(PendingBarrier {
+            after_stages: STAGE_MASK_ALL
+            before_stages: STAGE_MASK_ALL
+            visibility: port_metal4.VISIBILITY_DEVICE
+            needs_render_pass_break: true
+        })
+    }
+}
+
+/// Generate a mipmap chain on the GPU for `resource_id` over the requested SRV
+/// sub-range `(most_detailed_mip, mip_levels, first_slice, slice_count)`.
+///
+/// * `view_dxgi == 0` uses the resource's format; sRGB view formats are passed
+///   directly to Metal 4 `generateMipmapsForTexture:` for gamma-correct filtering.
+/// * `mip_levels == 0 || mip_levels == u32.MAX` covers all remaining mips.
+/// * `slice_count == 0 || slice_count == u32.MAX` covers all remaining slices.
+/// * Transitions `DEFAULT`-heap subresources via `transition_all_to` to
+///   `STATE_COPY_DEST` before encoding and restores their tracked states after,
+///   retaining the backing texture and any sub-range/format view on `cmd_id`.
+/// * Falls back to a 2x2 `tex.read()` render/compute downsample for
+///   non-filterable 2D/array/cube float/norm formats (e.g. `R32_FLOAT` when
+///   `supports_float32_filtering()` is false) and rejects unsupported formats
+///   (depth/stencil, BC, integer, typeless, MSAA) with `CmdError.Unsupported`.
+pub fn CmdRuntime.generate_mips(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    resource_id: d3d12_resources.ResourceId,
+    view_dxgi: u32,
+    most_detailed_mip: u32,
+    mip_levels: u32,
+    first_slice: u32,
+    slice_count: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "generate_mips")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        generate_mips_inner(
+            mut rt.scratch, mut rt.mipgen_cache, mut dev, mut rt.cmdlists.slots[idx].value,
+            resource_id, view_dxgi, most_detailed_mip, mip_levels, first_slice, slice_count, false,
+        )?
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}

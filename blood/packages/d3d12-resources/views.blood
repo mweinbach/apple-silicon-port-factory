@@ -18,6 +18,14 @@ pub const DEFAULT_SHADER_4_COMPONENT_MAPPING: u32 = 0x1688
 /// `D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`.
 pub const CBV_ALIGNMENT: u64 = 256
 
+/// Size in bytes of the 64-byte `IRRaytracingAccelerationStructureGPUHeader`
+/// (`PFAccelerationStructure`) stored at the start of a D3D12 acceleration
+/// structure result buffer: `{ u64 asid; u64 contributions_ptr; u64 pad[6]; }`.
+pub const RT_AS_GPU_HEADER_SIZE: u64 = 64
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT` (`256` bytes).
+pub const RT_AS_BYTE_ALIGNMENT: u64 = 256
+
 // `D3D12_SRV_DIMENSION`
 pub const SRV_DIM_UNKNOWN: u32 = 0
 pub const SRV_DIM_BUFFER: u32 = 1
@@ -709,10 +717,70 @@ priv fn validate_slice_range(total: u32, first: u32, count: u32) -> (u32, u32) f
     (first, n)
 }
 
+/// CPU-side representation of the 64-byte `IRRaytracingAccelerationStructureGPUHeader`
+/// (matching `dxil_ray.PFAccelerationStructure`: `{ asid, contributions, pad[6] }`).
+///
+/// Both descriptor-table SRVs (`SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE`) and
+/// root SRVs reference the D3D12 result buffer VA directly; the builder writes
+/// this header plus per-instance `u32` hit-group contributions at `dest_va + 64`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RtAccelGpuHeader {
+    pub acceleration_structure_id: u64 = 0
+    pub instance_contributions_ptr: u64 = 0
+}
+
+/// Encode `h` to its little-endian 64-byte GPU header layout (zero-padded).
+pub fn RtAccelGpuHeader.to_bytes(h: RtAccelGpuHeader) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    std.bytes.store_u64_le_slice(mut out, 0u64, h.acceleration_structure_id)
+    std.bytes.store_u64_le_slice(mut out, 8u64, h.instance_contributions_ptr)
+    out
+}
+
+/// Decode a 64-byte `IRRaytracingAccelerationStructureGPUHeader` from `bytes`.
+pub fn RtAccelGpuHeader.from_bytes(bytes: [u8]) -> RtAccelGpuHeader fails { D3d12Error } {
+    if bytes.len() < RT_AS_GPU_HEADER_SIZE {
+        fail .InvalidArg { message: "RT acceleration structure GPU header requires $RT_AS_GPU_HEADER_SIZE bytes (got ${bytes.len()})" }
+    }
+    RtAccelGpuHeader {
+        acceleration_structure_id: std.bytes.load_u64_le(bytes, 0u64)
+        instance_contributions_ptr: std.bytes.load_u64_le(bytes, 8u64)
+    }
+}
+
+/// Compute the 256-byte-aligned D3D12 result buffer size holding the 64-byte
+/// `IRRaytracingAccelerationStructureGPUHeader` followed by `instance_count`
+/// `u32` `InstanceContributionToHitGroupIndex` entries (pass `0` for BLAS).
+pub fn rt_as_result_buffer_size(instance_count: u32) -> u64 fails { D3d12Error } {
+    let contrib = checked_mul_u64(instance_count.to_u64(), 4u64, "RT AS contribution table size")?
+    let raw = checked_add_u64(RT_AS_GPU_HEADER_SIZE, contrib, "RT AS result buffer size")?
+    align_up_u64(raw, RT_AS_BYTE_ALIGNMENT, "RT AS result buffer size")?
+}
+
+/// Encode a `SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE` descriptor table entry
+/// pointing at `location` (the `dest_va` of the 64-byte GPU header buffer; `0`
+/// yields a null descriptor). Matches `dxil_emit` (`PFBuffer.data` ->
+/// `const device PFAccelerationStructure*`) with zero metadata.
+pub fn encode_rt_as_srv(location: u64) -> dxbc_core.DescriptorTableEntry {
+    if location == 0u64 {
+        return dxbc_core.DescriptorTableEntry.null()
+    }
+    dxbc_core.DescriptorTableEntry.buffer(location, 0u64)
+}
+
+/// Same as `encode_rt_as_srv`, rejecting non-zero `location` values not aligned
+/// to `RT_AS_BYTE_ALIGNMENT` (`256` bytes).
+pub fn encode_rt_as_srv_checked(location: u64) -> dxbc_core.DescriptorTableEntry fails { D3d12Error } {
+    if location != 0u64 && (location & (RT_AS_BYTE_ALIGNMENT - 1u64)) != 0u64 {
+        fail .InvalidArg { message: "RT acceleration structure SRV location ($location) must be $RT_AS_BYTE_ALIGNMENT-byte aligned" }
+    }
+    encode_rt_as_srv(location)
+}
+
 priv fn encode_null_srv(desc: Option<SrvDesc>) -> dxbc_core.DescriptorTableEntry {
     if desc is .Some(d) {
         if d.view_dimension == SRV_DIM_RAYTRACING_ACCELERATION_STRUCTURE {
-            return dxbc_core.DescriptorTableEntry.buffer(d.first_element, 0)
+            return encode_rt_as_srv(d.first_element)
         }
     }
     dxbc_core.DescriptorTableEntry.null()

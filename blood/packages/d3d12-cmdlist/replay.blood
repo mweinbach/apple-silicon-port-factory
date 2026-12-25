@@ -93,6 +93,7 @@ enum ReplayOp {
     CopyBufToTex { idx: u32 }
     CopyTexToBuf { idx: u32 }
     CopyTexture { idx: u32 }
+    GenerateMipmaps { tex: port_metal4.Texture }
     ClearBufBind { dst_va: u64, params_va: u64 }
     ClearTexBind { tex_id: u64, params_va: u64 }
     GfxBindHeaps { cbv_va: u64, smp_va: u64 }
@@ -118,7 +119,14 @@ enum ReplayOp {
 }
 
 /// Owned per-command-list replay buffer with reusable backing `Vec`s.
+///
+/// Recording is gated by `enabled` (default `false` so single-submit command
+/// lists incur zero replay-log writes or allocations). Whenever an operation is
+/// skipped while `enabled == false`, `omitted` is latched to `true` so a later
+/// re-execution without `Reset` fails honestly with `CmdError.NotImplemented`.
 struct ReplayLog {
+    enabled: bool
+    omitted: bool
     ops: Vec<ReplayOp>
     colors: Vec<port_metal4.RenderPassColorDescV2>
     depths: Vec<port_metal4.RenderPassDepthDesc>
@@ -133,8 +141,10 @@ struct ReplayLog {
     tex_copies: Vec<ReplayTexCopy>
 }
 
-fn ReplayLog.new() -> ReplayLog {
+fn ReplayLog.new_with(enabled: bool) -> ReplayLog {
     ReplayLog {
+        enabled
+        omitted: false
         ops: []
         colors: []
         depths: []
@@ -150,7 +160,12 @@ fn ReplayLog.new() -> ReplayLog {
     }
 }
 
+fn ReplayLog.new() -> ReplayLog {
+    ReplayLog.new_with(false)
+}
+
 fn ReplayLog.clear(mut log: ReplayLog) {
+    log.omitted = false
     log.ops.clear()
     log.colors.clear()
     log.depths.clear()
@@ -163,6 +178,19 @@ fn ReplayLog.clear(mut log: ReplayLog) {
     log.draws_indexed.clear()
     log.buf_tex_copies.clear()
     log.tex_copies.clear()
+}
+
+fn ReplayLog.clear_with(mut log: ReplayLog, enabled: bool) {
+    log.enabled = enabled
+    log.clear()
+}
+
+fn ReplayLog.push(mut log: ReplayLog, op: ReplayOp) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
+    log.ops.push(op)
 }
 
 priv fn copy_color_desc(c: port_metal4.RenderPassColorDescV2) -> port_metal4.RenderPassColorDescV2 {
@@ -194,6 +222,10 @@ fn ReplayLog.push_render_pass(
     rp_opt: Option<port_metal4.RenderPassDesc>,
     sample_pos: [port_metal4.SamplePosition],
 ) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let col_start = log.colors.len().to_u32()
     for i in 0u64..colors.len() {
         log.colors.push(copy_color_desc(colors[i]))
@@ -238,6 +270,10 @@ fn ReplayLog.push_render_pass(
 }
 
 fn ReplayLog.push_viewports(mut log: ReplayLog, vps: [port_metal4.Viewport]) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let start = log.viewports.len().to_u32()
     for i in 0u64..vps.len() {
         log.viewports.push(vps[i])
@@ -246,6 +282,10 @@ fn ReplayLog.push_viewports(mut log: ReplayLog, vps: [port_metal4.Viewport]) {
 }
 
 fn ReplayLog.push_scissors(mut log: ReplayLog, rects: [port_metal4.ScissorRect]) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let start = log.scissors.len().to_u32()
     for i in 0u64..rects.len() {
         log.scissors.push(rects[i])
@@ -254,18 +294,30 @@ fn ReplayLog.push_scissors(mut log: ReplayLog, rects: [port_metal4.ScissorRect])
 }
 
 fn ReplayLog.push_raster(mut log: ReplayLog, r: d3d12_pipeline.RasterState) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let idx = log.rasters.len().to_u32()
     log.rasters.push(r)
     log.ops.push(.GfxApplyRaster { idx })
 }
 
 fn ReplayLog.push_draw_indexed(mut log: ReplayLog, d: ReplayDrawIndexed) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let idx = log.draws_indexed.len().to_u32()
     log.draws_indexed.push(d)
     log.ops.push(.DrawIndexed { idx })
 }
 
 fn ReplayLog.push_buf_tex(mut log: ReplayLog, is_b2t: bool, move c: ReplayBufTexCopy) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let idx = log.buf_tex_copies.len().to_u32()
     log.buf_tex_copies.push(move c)
     if is_b2t {
@@ -276,6 +328,10 @@ fn ReplayLog.push_buf_tex(mut log: ReplayLog, is_b2t: bool, move c: ReplayBufTex
 }
 
 fn ReplayLog.push_tex_copy(mut log: ReplayLog, move c: ReplayTexCopy) {
+    if !log.enabled {
+        log.omitted = true
+        return
+    }
     let idx = log.tex_copies.len().to_u32()
     log.tex_copies.push(move c)
     log.ops.push(.CopyTexture { idx })
@@ -468,6 +524,11 @@ fn replay_log_into_cb(
                                 c.dst, c.dst_slice, c.dst_mip, c.dx, c.dy, c.dz,
                             )?
                         } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .GenerateMipmaps { tex } => {
+                    if enc is .Compute(ce) {
+                        try { ce.generate_mipmaps(tex)? } catch { e => fail err_from_metal(e) }
                     }
                 }
                 .ClearBufBind { dst_va, params_va } => {

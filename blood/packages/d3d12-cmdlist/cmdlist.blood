@@ -16,46 +16,6 @@ const ROOT_SRV_UAV_ALIGN: u64 = 4
 /// `MTLTexture.new_view` sentinel omitting `setMinLOD:`.
 const MIN_LOD_UNSET: f32 = -1.0f32
 
-priv const UAV_CLEAR_MSL: str = """
-#include <metal_stdlib>
-using namespace metal;
-struct ClearParams {
-    uint4 val;
-    uint count;
-    uint width;
-    uint height;
-    uint origin_x;
-    uint origin_y;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-};
-kernel void clear_buf_u32(
-    device uint *dst [[buffer(0)]],
-    constant ClearParams &p [[buffer(1)]],
-    uint tid [[thread_position_in_grid]]) {
-    if (tid < p.count) { dst[tid] = p.val.x; }
-}
-kernel void clear_buf_u32x4(
-    device uint4 *dst [[buffer(0)]],
-    constant ClearParams &p [[buffer(1)]],
-    uint tid [[thread_position_in_grid]]) {
-    if (tid < p.count) { dst[tid] = p.val; }
-}
-kernel void clear_tex2d_u32(
-    constant ClearParams &p [[buffer(0)]],
-    texture2d<uint, access::write> tex [[texture(0)]],
-    uint2 tid [[thread_position_in_grid]]) {
-    if (tid.x < p.width && tid.y < p.height) { tex.write(p.val, uint2(p.origin_x + tid.x, p.origin_y + tid.y)); }
-}
-kernel void clear_tex2d_f32(
-    constant ClearParams &p [[buffer(0)]],
-    texture2d<float, access::write> tex [[texture(0)]],
-    uint2 tid [[thread_position_in_grid]]) {
-    if (tid.x < p.width && tid.y < p.height) { tex.write(as_type<float4>(p.val), uint2(p.origin_x + tid.x, p.origin_y + tid.y)); }
-}
-"""
-
 // ---------------------------------------------------------------------------
 // Public copy-location descriptors & diagnostic snapshot (`<= 64` bytes)
 // ---------------------------------------------------------------------------
@@ -111,6 +71,7 @@ pub struct GraphicsCommandList {
     list_type: CommandListType
     status: CmdListStatus
     committed: bool
+    replay_explicit: Option<bool>
     allocator: Option<AllocatorId>
     allocator_epoch: u64
     cb: port_metal4.CommandBuffer
@@ -124,11 +85,32 @@ pub struct GraphicsCommandList {
     enc: EncoderState
 }
 
+/// Zero-allocation empty placeholder stored in vacated `CmdListTable` slots.
+fn GraphicsCommandList.empty() -> GraphicsCommandList {
+    GraphicsCommandList {
+        list_type: .Direct
+        status: .Closed
+        committed: false
+        replay_explicit: .None
+        allocator: .None
+        allocator_epoch: 0u64
+        cb: port_metal4.CommandBuffer.null()
+        gfx_arg_table: port_metal4.ArgumentTable.null()
+        cs_arg_table: port_metal4.ArgumentTable.null()
+        upload_buffers: []
+        static_sampler_buffers: []
+        retained_handles: []
+        recorded_error: .None
+        state: RecordedState.empty()
+        enc: EncoderState.new()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal resource lifetime & upload helpers
 // ---------------------------------------------------------------------------
 
-priv fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) needs { port_metal4.Metal4Ffi } {
+fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) needs { port_metal4.Metal4Ffi } {
     match state.active_encoder {
         .None => return
         .Render(re) => {
@@ -139,11 +121,11 @@ priv fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) 
             }
             if enc.enc_written_stages != 0u64 {
                 port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-                enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+                enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
                 enc.barrier_emit_count += 1u64
             }
             re.end()
-            enc.replay.ops.push(.EndEncoder)
+            enc.replay.push(.EndEncoder)
             port_metal4.release(re.handle())
             state.active_encoder = .None
             enc.enc_written_stages = 0u64
@@ -169,11 +151,11 @@ priv fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) 
             }
             if enc.enc_written_stages != 0u64 {
                 port_metal4.encoder_barrier_after_stages(ce.handle(), STAGE_MASK_COMPUTE, STAGE_MASK_ALL, vis)
-                enc.replay.ops.push(.BarrierAfterStages { is_compute: true, after: STAGE_MASK_COMPUTE, before: STAGE_MASK_ALL, vis })
+                enc.replay.push(.BarrierAfterStages { is_compute: true, after: STAGE_MASK_COMPUTE, before: STAGE_MASK_ALL, vis })
                 enc.barrier_emit_count += 1u64
             }
             ce.end()
-            enc.replay.ops.push(.EndEncoder)
+            enc.replay.push(.EndEncoder)
             port_metal4.release(ce.handle())
             state.active_encoder = .None
             enc.enc_written_stages = 0u64
@@ -220,11 +202,13 @@ fn release_cmdlist_handles(
     }
     cl.enc.cur_upload_pos = 0u64
     cl.enc.cur_upload_cap = 0u64
+    cl.enc.cur_upload_cpu_ptr = 0u64
+    cl.enc.cur_upload_gpu_va = 0u64
     cl.enc.retained_ids = Set.new()
     cl.enc.static_sampler_ids = Set.new()
 }
 
-priv fn retain_aux_once(mut cl: GraphicsCommandList, h: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi } {
+fn retain_aux_once(mut cl: GraphicsCommandList, h: port_metal4.MtlHandle) needs { port_metal4.Metal4Ffi } {
     if h.is_null() { return }
     let key = h.bits()
     if cl.enc.retained_ids.insert(key) {
@@ -232,8 +216,8 @@ priv fn retain_aux_once(mut cl: GraphicsCommandList, h: port_metal4.MtlHandle) n
     }
 }
 
-priv fn alloc_cmd_scratch(
-    mut rt: CmdRuntime,
+fn alloc_cmd_scratch(
+    mut scratch: ScratchState,
     mut cl: GraphicsCommandList,
     need_bytes: u64,
     align_req: u64,
@@ -254,15 +238,17 @@ priv fn alloc_cmd_scratch(
     if !fits {
         let cap = std.num.max(need, CMD_UPLOAD_CHUNK_BYTES)
         let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
-        let buf = try { port_metal4.Buffer.new(rt.mtl_dev, cap, opts, "d3d12-cmd-upload")? } catch {
+        let buf = try { port_metal4.Buffer.new(scratch.mtl_dev, cap, opts, "d3d12-cmd-upload")? } catch {
             e => fail err_from_metal_alloc(e)
         }
-        if (try rt.track_scratch_handle(buf.handle())) is .Err(e) {
+        if (try scratch.track_handle(buf.handle())) is .Err(e) {
             port_metal4.release(buf.handle())
             fail e
         }
         cl.enc.cur_upload_cap = buf.length()
         cl.enc.cur_upload_pos = 0u64
+        cl.enc.cur_upload_cpu_ptr = buf.contents()
+        cl.enc.cur_upload_gpu_va = buf.gpu_address()
         cl.upload_buffers.push(buf)
     }
     let off = align_up_u64(cl.enc.cur_upload_pos, align, "command upload offset")?
@@ -272,17 +258,74 @@ priv fn alloc_cmd_scratch(
     (buf, off)
 }
 
-priv fn alloc_cmd_upload(
-    mut rt: CmdRuntime,
+/// Allocate and populate a slice in `cl`'s scratch upload ring, returning
+/// `(buffer, byte_offset, gpu_va)`. Reuses cached `cur_upload_gpu_va` to avoid
+/// a per-call `Buffer.gpu_address()` Objective-C FFI call.
+fn alloc_cmd_upload_buf(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+    bytes: [u8],
+    align_req: u64,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let (buf, off) = alloc_cmd_scratch(mut scratch, mut cl, bytes.len(), align_req)?
+    if !bytes.is_empty() {
+        try { buf.write(off, bytes)? } catch { e => fail err_from_metal(e) }
+    }
+    let gpu_base = if cl.enc.cur_upload_gpu_va != 0u64 {
+        cl.enc.cur_upload_gpu_va
+    } else {
+        buf.gpu_address()
+    }
+    let gpu_va = checked_add_u64(gpu_base, off, "command upload GPU address")?
+    (buf, off, gpu_va)
+}
+
+/// Same as `alloc_cmd_upload_buf`, writing bytes directly into the cached
+/// `cur_upload_cpu_ptr` via unaligned-safe `port_guest_mem.GuestMemSys.write_from`
+/// to eliminate both `Buffer.write` and `Buffer.gpu_address` `Metal4Ffi` calls.
+fn alloc_cmd_upload_buf_direct(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+    bytes: [u8],
+    align_req: u64,
+) -> (port_metal4.Buffer, u64, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (buf, off) = alloc_cmd_scratch(mut scratch, mut cl, bytes.len(), align_req)?
+    if !bytes.is_empty() {
+        let cpu_base = cl.enc.cur_upload_cpu_ptr
+        if cpu_base != 0u64 {
+            let dst_ptr = checked_add_u64(cpu_base, off, "command upload CPU pointer")?
+            port_guest_mem.GuestMemSys.write_from(dst_ptr, bytes, bytes.len())
+        } else {
+            try { buf.write(off, bytes)? } catch { e => fail err_from_metal(e) }
+        }
+    }
+    let gpu_base = if cl.enc.cur_upload_gpu_va != 0u64 {
+        cl.enc.cur_upload_gpu_va
+    } else {
+        buf.gpu_address()
+    }
+    let gpu_va = checked_add_u64(gpu_base, off, "command upload GPU address")?
+    (buf, off, gpu_va)
+}
+
+fn alloc_cmd_upload(
+    mut scratch: ScratchState,
     mut cl: GraphicsCommandList,
     bytes: [u8],
     align_req: u64,
 ) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let (buf, off) = alloc_cmd_scratch(mut rt, mut cl, bytes.len(), align_req)?
-    if !bytes.is_empty() {
-        try { buf.write(off, bytes)? } catch { e => fail err_from_metal(e) }
-    }
-    checked_add_u64(buf.gpu_address(), off, "command upload GPU address")?
+    let (_, _, gpu_va) = alloc_cmd_upload_buf(mut scratch, mut cl, bytes, align_req)?
+    gpu_va
+}
+
+fn alloc_cmd_upload_direct(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+    bytes: [u8],
+    align_req: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (_, _, gpu_va) = alloc_cmd_upload_buf_direct(mut scratch, mut cl, bytes, align_req)?
+    gpu_va
 }
 
 priv fn record_error(mut cl: GraphicsCommandList, e: CmdError) {
@@ -313,7 +356,7 @@ priv fn validate_initial_pso(list_type: CommandListType, initial_pso: PsoId) fai
     }
 }
 
-priv fn require_open(cl: GraphicsCommandList) fails { CmdError } {
+fn require_open(cl: GraphicsCommandList) fails { CmdError } {
     match cl.status {
         .Open => {}
         .Closed => fail .InvalidCall { message: "command list is closed; call reset_command_list before recording" }
@@ -327,9 +370,34 @@ priv fn require_direct(cl: GraphicsCommandList, op: str) fails { CmdError } {
     }
 }
 
-priv fn require_compute_capable(cl: GraphicsCommandList, op: str) fails { CmdError } {
+fn require_compute_capable(cl: GraphicsCommandList, op: str) fails { CmdError } {
     if cl.list_type == .Copy {
         fail .InvalidCall { message: "$op is not valid on Copy command lists" }
+    }
+}
+
+fn CmdRuntime.resolve_cmdlist_index(
+    rt: CmdRuntime,
+    cmd_id: CmdListId,
+) -> u64 fails { CmdError } {
+    rt.require_alive()?
+    rt.cmdlists.resolve_index(cmd_id.index(), cmd_id.generation(), "CmdListId")?
+}
+
+fn finish_record_in_place(
+    mut cl: GraphicsCommandList,
+    was_open: bool,
+    res: Result<(), CmdError>,
+) fails { CmdError } {
+    if res is .Err(e) {
+        if was_open {
+            if is_non_fatal_unsupported(e) {
+                record_non_fatal_unsupported(mut cl, e.message())
+            } else {
+                record_error(mut cl, e)
+            }
+        }
+        fail e.duplicate()
     }
 }
 
@@ -447,10 +515,13 @@ pub fn CmdRuntime.create_command_list(
     let st = RecordedState.new()
     st.active_pso = initial_pso
     st.pipeline_kind = initial_pso.kind()
+    let enc = EncoderState.new()
+    enc.replay.enabled = rt.record_replay
     let entry = GraphicsCommandList {
         list_type
         status: .Open
         committed: false
+        replay_explicit: .None
         allocator: .Some(alloc_id)
         allocator_epoch: alloc_epoch
         cb
@@ -461,7 +532,7 @@ pub fn CmdRuntime.create_command_list(
         retained_handles: []
         recorded_error: .None
         state: st
-        enc: EncoderState.new()
+        enc
     }
     let cid = match (try rt.cmdlists.insert(move entry)) {
         .Ok((idx, gen)) => CmdListId.from_parts(idx, gen)
@@ -488,10 +559,13 @@ pub fn CmdRuntime.create_command_list_closed(
     list_type: CommandListType,
 ) -> CmdListId needs { port_metal4.Metal4Ffi } fails { CmdError } {
     let _ = rt.ensure_device(dev)?
+    let enc = EncoderState.new()
+    enc.replay.enabled = rt.record_replay
     let entry = GraphicsCommandList {
         list_type
         status: .Closed
         committed: false
+        replay_explicit: .None
         allocator: .None
         allocator_epoch: 0u64
         cb: port_metal4.CommandBuffer.null()
@@ -502,7 +576,7 @@ pub fn CmdRuntime.create_command_list_closed(
         retained_handles: []
         recorded_error: .None
         state: RecordedState.new()
-        enc: EncoderState.new()
+        enc
     }
     let (idx, gen) = rt.cmdlists.insert(move entry)?
     CmdListId.from_parts(idx, gen)
@@ -578,7 +652,8 @@ pub fn CmdRuntime.reset_command_list(
     cl.recorded_error = .None
     cl.state = st
     let prev_replay = std.mem.replace(mut cl.enc.replay, ReplayLog.new())
-    prev_replay.clear()
+    let want_replay = cl.replay_explicit ?? rt.record_replay
+    prev_replay.clear_with(want_replay)
     cl.enc = EncoderState.new()
     cl.enc.replay = prev_replay
     rt.cmdlists.put_back(cmd_id.index(), move cl)
@@ -659,6 +734,43 @@ pub fn CmdRuntime.destroy_command_list(
     }
 }
 
+/// Configure whether `cmd_id` records encoder-level replay ops so it can be
+/// re-executed via `execute_command_lists` without calling `reset_command_list`.
+///
+/// Must be called before recording commands on an open list (or while closed,
+/// taking effect on the next `reset_command_list`). Returns `CmdError.InvalidCall`
+/// if enabling after an open list has already skipped recording operations.
+pub fn CmdRuntime.set_cmdlist_replayable(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    enabled: bool,
+) fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    if rt.cmdlists.slots[idx].value.status == .Open {
+        if enabled && rt.cmdlists.slots[idx].value.enc.replay.omitted {
+            fail .InvalidCall { message: "cannot enable replay recording after commands were already recorded on this open command list; call before recording or after reset" }
+        }
+        if !enabled && !rt.cmdlists.slots[idx].value.enc.replay.ops.is_empty() {
+            rt.cmdlists.slots[idx].value.enc.replay.clear()
+            rt.cmdlists.slots[idx].value.enc.replay.omitted = true
+        }
+        rt.cmdlists.slots[idx].value.enc.replay.enabled = enabled
+    }
+    rt.cmdlists.slots[idx].value.replay_explicit = .Some(enabled)
+}
+
+/// Return whether `cmd_id` is currently configured to record replay ops.
+pub fn CmdRuntime.cmdlist_replayable(
+    rt: CmdRuntime,
+    cmd_id: CmdListId,
+) -> bool fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    if rt.cmdlists.slots[idx].value.status == .Open {
+        return rt.cmdlists.slots[idx].value.enc.replay.enabled
+    }
+    rt.cmdlists.slots[idx].value.replay_explicit ?? rt.record_replay
+}
+
 /// Inspect a live `GraphicsCommandList`.
 pub fn CmdRuntime.cmdlist_info(rt: CmdRuntime, cmd_id: CmdListId) -> CmdListInfo fails { CmdError } {
     rt.require_alive()?
@@ -679,7 +791,7 @@ pub fn CmdRuntime.cmdlist_info(rt: CmdRuntime, cmd_id: CmdListId) -> CmdListInfo
 // Internal render-target / clear-coalescing / encoder-open helpers
 // ---------------------------------------------------------------------------
 
-priv fn target_mip_extent(desc: d3d12_types.ResourceDesc, mip: u16) -> (u32, u32) {
+fn target_mip_extent(desc: d3d12_types.ResourceDesc, mip: u16) -> (u32, u32) {
     let m = mip.to_u64()
     let w = if m >= 64u64 { 1u32 } else { std.num.max((desc.width >> m).to_u32(), 1u32) }
     let h = if m >= 32u64 { 1u32 } else { std.num.max(desc.height >> mip.to_u32(), 1u32) }
@@ -781,10 +893,10 @@ priv fn run_standalone_rtv_clear(
     }
     cl.enc.barrier_emit_count += flush_pending_barriers_rec(.Render(re), mut cl.enc.pending_barrier, false, mut cl.enc.replay)
     port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-    cl.enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+    cl.enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
     cl.enc.barrier_emit_count += 1u64
     re.end()
-    cl.enc.replay.ops.push(.EndEncoder)
+    cl.enc.replay.push(.EndEncoder)
     port_metal4.release(re.handle())
 }
 
@@ -843,14 +955,14 @@ priv fn run_standalone_dsv_clear(
     }
     cl.enc.barrier_emit_count += flush_pending_barriers_rec(.Render(re), mut cl.enc.pending_barrier, false, mut cl.enc.replay)
     port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-    cl.enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+    cl.enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
     cl.enc.barrier_emit_count += 1u64
     re.end()
-    cl.enc.replay.ops.push(.EndEncoder)
+    cl.enc.replay.push(.EndEncoder)
     port_metal4.release(re.handle())
 }
 
-priv fn flush_all_pending_clears(
+fn flush_all_pending_clears(
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
@@ -957,7 +1069,7 @@ priv fn take_pending_dsv_clear(
     found
 }
 
-priv fn ensure_compute_encoder(
+fn ensure_compute_encoder(
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
     consumer_stage: u64,
@@ -986,7 +1098,7 @@ priv fn ensure_compute_encoder(
                     port_metal4.encoder_barrier_after_encoder_stages(
                         ce.handle(), after, consumer_stage, port_metal4.VISIBILITY_DEVICE,
                     )
-                    cl.enc.replay.ops.push(.BarrierAfterEnc { is_compute: true, after, before: consumer_stage, vis: port_metal4.VISIBILITY_DEVICE })
+                    cl.enc.replay.push(.BarrierAfterEnc { is_compute: true, after, before: consumer_stage, vis: port_metal4.VISIBILITY_DEVICE })
                     cl.enc.barrier_emit_count += 1u64
                 }
             }
@@ -998,7 +1110,7 @@ priv fn ensure_compute_encoder(
         .None => {}
     }
     let ce = try { cl.cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
-    cl.enc.replay.ops.push(.BeginCompute)
+    cl.enc.replay.push(.BeginCompute)
     cl.state.active_encoder = .Compute(ce)
     cl.state.dirty |= DIRTY_CS_ALL
     cl.enc.enc_written_stages = 0u64
@@ -1260,7 +1372,7 @@ priv fn ensure_render_encoder(
         retain_aux_once(mut cl, vis_buf.handle())
         if cl.enc.active_vis_mode != port_metal4.VISIBILITY_MODE_DISABLED {
             re.set_visibility_mode(cl.enc.active_vis_mode, cl.enc.active_vis_offset)
-            cl.enc.replay.ops.push(.SetVisibilityMode { mode: cl.enc.active_vis_mode, offset: cl.enc.active_vis_offset })
+            cl.enc.replay.push(.SetVisibilityMode { mode: cl.enc.active_vis_mode, offset: cl.enc.active_vis_offset })
             cl.enc.active_vis_opened = true
         }
     }
@@ -1277,25 +1389,25 @@ pub fn CmdRuntime.set_pipeline_state_graphics(
     cmd_id: CmdListId,
     pso_id: d3d12_pipeline.GraphicsPsoId,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_pipeline_state_graphics")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_pipeline_state_graphics")?
         if !pso_id.is_valid() {
             fail .InvalidArg { message: "invalid GraphicsPsoId" }
         }
-        let was_mesh = cl.enc.active_mesh_pso.is_some()
-        cl.enc.active_mesh_pso = .None
-        cl.enc.mesh_pso_dirty = false
-        if was_mesh || cl.state.active_pso != .Graphics(pso_id) {
-            cl.state.active_pso = .Graphics(pso_id)
-            cl.state.pipeline_kind = .Graphics
-            cl.state.dirty |= DIRTY_GFX_PSO | DIRTY_GFX_RASTER | DIRTY_GFX_VBS
-            cl.enc.gfx_arg_table_bound = false
+        let was_mesh = rt.cmdlists.slots[idx].value.enc.active_mesh_pso.is_some()
+        rt.cmdlists.slots[idx].value.enc.active_mesh_pso = .None
+        rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = false
+        if was_mesh || rt.cmdlists.slots[idx].value.state.active_pso != .Graphics(pso_id) {
+            rt.cmdlists.slots[idx].value.state.active_pso = .Graphics(pso_id)
+            rt.cmdlists.slots[idx].value.state.pipeline_kind = .Graphics
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_PSO | DIRTY_GFX_RASTER | DIRTY_GFX_VBS
+            rt.cmdlists.slots[idx].value.enc.gfx_arg_table_bound = false
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Bind a compute pipeline state object (`ID3D12GraphicsCommandList::SetPipelineState`).
@@ -1304,34 +1416,34 @@ pub fn CmdRuntime.set_pipeline_state_compute(
     cmd_id: CmdListId,
     pso_id: d3d12_pipeline.ComputePsoId,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_pipeline_state_compute")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_pipeline_state_compute")?
         if !pso_id.is_valid() {
             fail .InvalidArg { message: "invalid ComputePsoId" }
         }
-        cl.enc.active_mesh_pso = .None
-        cl.enc.mesh_pso_dirty = false
-        if cl.state.active_pso != .Compute(pso_id) {
-            cl.state.active_pso = .Compute(pso_id)
-            cl.state.pipeline_kind = .Compute
-            cl.state.dirty |= DIRTY_CS_PSO
+        rt.cmdlists.slots[idx].value.enc.active_mesh_pso = .None
+        rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = false
+        if rt.cmdlists.slots[idx].value.state.active_pso != .Compute(pso_id) {
+            rt.cmdlists.slots[idx].value.state.active_pso = .Compute(pso_id)
+            rt.cmdlists.slots[idx].value.state.pipeline_kind = .Compute
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_PSO
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 priv fn retain_static_sampler_buf(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     mut cl: GraphicsCommandList,
     buf: port_metal4.Buffer,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
     if buf.is_null() { return }
     let key = buf.handle().bits()
     if cl.enc.static_sampler_ids.insert(key) {
-        rt.track_scratch_handle(buf.handle())?
+        scratch.track_handle(buf.handle())?
         cl.static_sampler_buffers.push(buf.retain())
     }
 }
@@ -1355,31 +1467,31 @@ pub fn CmdRuntime.set_graphics_root_signature(
     cmd_id: CmdListId,
     rs_id: d3d12_pipeline.RootSigId,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_signature")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_signature")?
         let (rs_hash, ss_va, ss_buf) = fetch_root_sig_meta(psos, rs_id)?
-        retain_static_sampler_buf(mut rt, mut cl, ss_buf)?
-        let unchanged = cl.state.graphics_root.slot_plan.is_some()
+        retain_static_sampler_buf(mut rt.scratch, mut rt.cmdlists.slots[idx].value, ss_buf)?
+        let unchanged = rt.cmdlists.slots[idx].value.state.graphics_root.slot_plan.is_some()
             && !rs_hash.is_zero()
-            && cl.state.graphics_root.rs_hash == rs_hash
-            && cl.state.graphics_root.static_sampler_table_va == ss_va
+            && rt.cmdlists.slots[idx].value.state.graphics_root.rs_hash == rs_hash
+            && rt.cmdlists.slots[idx].value.state.graphics_root.static_sampler_table_va == ss_va
         if !unchanged {
             let .Some(plan) = psos.with_root_signature(rs_id) { rs => rs.slot_plan.clone() } else {
                 fail .StaleHandle { kind: "RootSigId", raw: (rs_id.generation.to_u64() << 32) | rs_id.index.to_u64() }
             }
-            let prev_gen = cl.state.graphics_root.bind_gen
-            cl.state.graphics_root.set_slot_plan(plan, rs_hash, ss_va)
-            if cl.state.graphics_root.bind_gen != prev_gen {
-                cl.state.graphics_root_va = 0u64
-                cl.state.dirty |= DIRTY_GFX_ROOT
+            let prev_gen = rt.cmdlists.slots[idx].value.state.graphics_root.bind_gen
+            rt.cmdlists.slots[idx].value.state.graphics_root.set_slot_plan(plan, rs_hash, ss_va)
+            if rt.cmdlists.slots[idx].value.state.graphics_root.bind_gen != prev_gen {
+                rt.cmdlists.slots[idx].value.state.graphics_root_va = 0u64
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
             }
         }
-        cl.state.graphics_root_sig = .Some(rs_id)
+        rt.cmdlists.slots[idx].value.state.graphics_root_sig = .Some(rs_id)
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRootSignature`.
@@ -1389,31 +1501,31 @@ pub fn CmdRuntime.set_compute_root_signature(
     cmd_id: CmdListId,
     rs_id: d3d12_pipeline.RootSigId,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_signature")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_signature")?
         let (rs_hash, ss_va, ss_buf) = fetch_root_sig_meta(psos, rs_id)?
-        retain_static_sampler_buf(mut rt, mut cl, ss_buf)?
-        let unchanged = cl.state.compute_root.slot_plan.is_some()
+        retain_static_sampler_buf(mut rt.scratch, mut rt.cmdlists.slots[idx].value, ss_buf)?
+        let unchanged = rt.cmdlists.slots[idx].value.state.compute_root.slot_plan.is_some()
             && !rs_hash.is_zero()
-            && cl.state.compute_root.rs_hash == rs_hash
-            && cl.state.compute_root.static_sampler_table_va == ss_va
+            && rt.cmdlists.slots[idx].value.state.compute_root.rs_hash == rs_hash
+            && rt.cmdlists.slots[idx].value.state.compute_root.static_sampler_table_va == ss_va
         if !unchanged {
             let .Some(plan) = psos.with_root_signature(rs_id) { rs => rs.slot_plan.clone() } else {
                 fail .StaleHandle { kind: "RootSigId", raw: (rs_id.generation.to_u64() << 32) | rs_id.index.to_u64() }
             }
-            let prev_gen = cl.state.compute_root.bind_gen
-            cl.state.compute_root.set_slot_plan(plan, rs_hash, ss_va)
-            if cl.state.compute_root.bind_gen != prev_gen {
-                cl.state.compute_root_va = 0u64
-                cl.state.dirty |= DIRTY_CS_ROOT
+            let prev_gen = rt.cmdlists.slots[idx].value.state.compute_root.bind_gen
+            rt.cmdlists.slots[idx].value.state.compute_root.set_slot_plan(plan, rs_hash, ss_va)
+            if rt.cmdlists.slots[idx].value.state.compute_root.bind_gen != prev_gen {
+                rt.cmdlists.slots[idx].value.state.compute_root_va = 0u64
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
             }
         }
-        cl.state.compute_root_sig = .Some(rs_id)
+        rt.cmdlists.slots[idx].value.state.compute_root_sig = .Some(rs_id)
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 priv fn check_root_descriptor_kind(
@@ -1466,17 +1578,17 @@ pub fn CmdRuntime.set_graphics_root_32bit_constant(
     src_data: u32,
     dest_offset_32bit: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_32bit_constant")?
-        try { cl.state.graphics_root.set_constant(param, dest_offset_32bit, src_data)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_32bit_constant")?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_constant(param, dest_offset_32bit, src_data)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants`.
@@ -1487,17 +1599,17 @@ pub fn CmdRuntime.set_graphics_root_32bit_constants(
     values: [u32],
     dest_offset_32bit: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_32bit_constants")?
-        try { cl.state.graphics_root.set_constants(param, dest_offset_32bit, values)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_32bit_constants")?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_constants(param, dest_offset_32bit, values)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView`.
@@ -1507,18 +1619,18 @@ pub fn CmdRuntime.set_graphics_root_cbv(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_cbv")?
-        check_root_descriptor_kind(cl.state.graphics_root, param, .Cbv, buffer_location, ROOT_CBV_ALIGN)?
-        try { cl.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_cbv")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.graphics_root, param, .Cbv, buffer_location, ROOT_CBV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView`.
@@ -1528,18 +1640,18 @@ pub fn CmdRuntime.set_graphics_root_srv(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_srv")?
-        check_root_descriptor_kind(cl.state.graphics_root, param, .Srv, buffer_location, ROOT_SRV_UAV_ALIGN)?
-        try { cl.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_srv")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.graphics_root, param, .Srv, buffer_location, ROOT_SRV_UAV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView`.
@@ -1549,18 +1661,18 @@ pub fn CmdRuntime.set_graphics_root_uav(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_uav")?
-        check_root_descriptor_kind(cl.state.graphics_root, param, .Uav, buffer_location, ROOT_SRV_UAV_ALIGN)?
-        try { cl.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_uav")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.graphics_root, param, .Uav, buffer_location, ROOT_SRV_UAV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable`.
@@ -1570,18 +1682,18 @@ pub fn CmdRuntime.set_graphics_root_descriptor_table(
     param: u32,
     base_descriptor: d3d12_resources.GpuDescriptorHandle,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_graphics_root_descriptor_table")?
-        check_root_table_param(cl.state.graphics_root, param, base_descriptor)?
-        try { cl.state.graphics_root.set_descriptor_table(param, base_descriptor.ptr)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_graphics_root_descriptor_table")?
+        check_root_table_param(rt.cmdlists.slots[idx].value.state.graphics_root, param, base_descriptor)?
+        try { rt.cmdlists.slots[idx].value.state.graphics_root.set_descriptor_table(param, base_descriptor.ptr)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_GFX_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstant`.
@@ -1592,17 +1704,17 @@ pub fn CmdRuntime.set_compute_root_32bit_constant(
     src_data: u32,
     dest_offset_32bit: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_32bit_constant")?
-        try { cl.state.compute_root.set_constant(param, dest_offset_32bit, src_data)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_32bit_constant")?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_constant(param, dest_offset_32bit, src_data)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants`.
@@ -1613,17 +1725,17 @@ pub fn CmdRuntime.set_compute_root_32bit_constants(
     values: [u32],
     dest_offset_32bit: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_32bit_constants")?
-        try { cl.state.compute_root.set_constants(param, dest_offset_32bit, values)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_32bit_constants")?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_constants(param, dest_offset_32bit, values)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRootConstantBufferView`.
@@ -1633,18 +1745,18 @@ pub fn CmdRuntime.set_compute_root_cbv(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_cbv")?
-        check_root_descriptor_kind(cl.state.compute_root, param, .Cbv, buffer_location, ROOT_CBV_ALIGN)?
-        try { cl.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_cbv")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.compute_root, param, .Cbv, buffer_location, ROOT_CBV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView`.
@@ -1654,18 +1766,18 @@ pub fn CmdRuntime.set_compute_root_srv(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_srv")?
-        check_root_descriptor_kind(cl.state.compute_root, param, .Srv, buffer_location, ROOT_SRV_UAV_ALIGN)?
-        try { cl.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_srv")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.compute_root, param, .Srv, buffer_location, ROOT_SRV_UAV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView`.
@@ -1675,18 +1787,18 @@ pub fn CmdRuntime.set_compute_root_uav(
     param: u32,
     buffer_location: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_uav")?
-        check_root_descriptor_kind(cl.state.compute_root, param, .Uav, buffer_location, ROOT_SRV_UAV_ALIGN)?
-        try { cl.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_uav")?
+        check_root_descriptor_kind(rt.cmdlists.slots[idx].value.state.compute_root, param, .Uav, buffer_location, ROOT_SRV_UAV_ALIGN)?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_root_descriptor(param, buffer_location)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetComputeRootDescriptorTable`.
@@ -1696,18 +1808,18 @@ pub fn CmdRuntime.set_compute_root_descriptor_table(
     param: u32,
     base_descriptor: d3d12_resources.GpuDescriptorHandle,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_compute_root_descriptor_table")?
-        check_root_table_param(cl.state.compute_root, param, base_descriptor)?
-        try { cl.state.compute_root.set_descriptor_table(param, base_descriptor.ptr)? } catch {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_compute_root_descriptor_table")?
+        check_root_table_param(rt.cmdlists.slots[idx].value.state.compute_root, param, base_descriptor)?
+        try { rt.cmdlists.slots[idx].value.state.compute_root.set_descriptor_table(param, base_descriptor.ptr)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        cl.state.dirty |= DIRTY_CS_ROOT
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetDescriptorHeaps`.
@@ -1720,12 +1832,13 @@ pub fn CmdRuntime.set_descriptor_heaps(
     cmd_id: CmdListId,
     heaps: [d3d12_resources.DescHeapId],
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.check_device(dev)
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_descriptor_heaps")?
-        rt.check_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_descriptor_heaps")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if heaps.len() > 2u64 {
             fail .InvalidArg { message: "SetDescriptorHeaps accepts at most 2 descriptor heaps" }
         }
@@ -1758,13 +1871,13 @@ pub fn CmdRuntime.set_descriptor_heaps(
                 _ => fail .InvalidArg { message: "RTV/DSV heaps cannot be bound with SetDescriptorHeaps" }
             }
         }
-        cl.state.cbv_srv_uav_heap = res_heap
-        cl.state.cbv_srv_uav_heap_va = res_va
-        cl.state.sampler_heap = smp_heap
-        cl.state.sampler_heap_va = smp_va
-        cl.state.dirty |= DIRTY_GFX_HEAPS | DIRTY_CS_HEAPS
+        rt.cmdlists.slots[idx].value.state.cbv_srv_uav_heap = res_heap
+        rt.cmdlists.slots[idx].value.state.cbv_srv_uav_heap_va = res_va
+        rt.cmdlists.slots[idx].value.state.sampler_heap = smp_heap
+        rt.cmdlists.slots[idx].value.state.sampler_heap_va = smp_va
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_HEAPS | DIRTY_CS_HEAPS
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::IASetPrimitiveTopology`.
@@ -1773,17 +1886,17 @@ pub fn CmdRuntime.ia_set_primitive_topology(
     cmd_id: CmdListId,
     topology: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "ia_set_primitive_topology")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "ia_set_primitive_topology")?
         if d3d12_types.topology(topology).is_none() {
             fail .InvalidArg { message: "unknown D3D_PRIMITIVE_TOPOLOGY $topology" }
         }
-        cl.state.topology = topology
+        rt.cmdlists.slots[idx].value.state.topology = topology
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::IASetVertexBuffers`.
@@ -1793,18 +1906,33 @@ pub fn CmdRuntime.ia_set_vertex_buffers(
     start_slot: u32,
     views: [VertexBufferView],
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "ia_set_vertex_buffers")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "ia_set_vertex_buffers")?
         let _ = checked_range_u64(start_slot.to_u64(), views.len(), MAX_IA_VERTEX_SLOTS.to_u64(), "vertex buffer slots")?
+        let changed = false
         for i in 0u64..views.len() {
-            cl.state.vertex_buffers[start_slot.to_u64() + i] = views[i]
+            let slot_u64 = start_slot.to_u64() + i
+            let v = views[i]
+            if rt.cmdlists.slots[idx].value.state.vertex_buffers[slot_u64] != v {
+                rt.cmdlists.slots[idx].value.state.vertex_buffers[slot_u64] = v
+                let bit = (1u32 << (start_slot + i.to_u32())).to_u16()
+                rt.cmdlists.slots[idx].value.enc.dirty_vb_mask |= bit
+                if v.buffer_location != 0u64 {
+                    rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask |= bit
+                } else {
+                    rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask &= 0xFFFFu16 ^ bit
+                }
+                changed = true
+            }
         }
-        cl.state.dirty |= DIRTY_GFX_VBS
+        if changed {
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_VBS
+        }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::IASetIndexBuffer`.
@@ -1813,31 +1941,31 @@ pub fn CmdRuntime.ia_set_index_buffer(
     cmd_id: CmdListId,
     view: Option<IndexBufferView>,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "ia_set_index_buffer")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "ia_set_index_buffer")?
         match view {
             .None => {
-                cl.state.index_buffer = IndexBufferView.empty()
-                cl.state.has_index_buffer = false
+                rt.cmdlists.slots[idx].value.state.index_buffer = IndexBufferView.empty()
+                rt.cmdlists.slots[idx].value.state.has_index_buffer = false
             }
             .Some(v) => {
                 if v.buffer_location == 0u64 && v.size_in_bytes == 0u32 {
-                    cl.state.index_buffer = IndexBufferView.empty()
-                    cl.state.has_index_buffer = false
+                    rt.cmdlists.slots[idx].value.state.index_buffer = IndexBufferView.empty()
+                    rt.cmdlists.slots[idx].value.state.has_index_buffer = false
                 } else {
                     if d3d12_types.index_format(v.format).is_none() {
                         fail .InvalidArg { message: "invalid index buffer format ${v.format} (expected R16_UINT=57 or R32_UINT=42)" }
                     }
-                    cl.state.index_buffer = v
-                    cl.state.has_index_buffer = true
+                    rt.cmdlists.slots[idx].value.state.index_buffer = v
+                    rt.cmdlists.slots[idx].value.state.has_index_buffer = true
                 }
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::RSSetViewports`.
@@ -1846,11 +1974,11 @@ pub fn CmdRuntime.rs_set_viewports(
     cmd_id: CmdListId,
     viewports: [d3d12_types.Viewport],
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "rs_set_viewports")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "rs_set_viewports")?
         if viewports.len() > MAX_VIEWPORTS.to_u64() {
             fail .InvalidArg { message: "RSSetViewports accepts at most $MAX_VIEWPORTS viewports" }
         }
@@ -1872,13 +2000,13 @@ pub fn CmdRuntime.rs_set_viewports(
                 fail .InvalidArg { message: "viewport $i depth bounds must lie within [0.0, 1.0]" }
             }
         }
-        cl.state.viewports.clear()
+        rt.cmdlists.slots[idx].value.state.viewports.clear()
         for i in 0u64..viewports.len() {
-            cl.state.viewports.push(viewports[i])
+            rt.cmdlists.slots[idx].value.state.viewports.push(viewports[i])
         }
-        cl.state.dirty |= DIRTY_GFX_VIEWPORTS
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_VIEWPORTS
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::RSSetScissorRects`.
@@ -1887,11 +2015,11 @@ pub fn CmdRuntime.rs_set_scissor_rects(
     cmd_id: CmdListId,
     rects: [d3d12_types.Rect],
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "rs_set_scissor_rects")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "rs_set_scissor_rects")?
         if rects.len() > MAX_SCISSORS.to_u64() {
             fail .InvalidArg { message: "RSSetScissorRects accepts at most $MAX_SCISSORS rects" }
         }
@@ -1901,13 +2029,13 @@ pub fn CmdRuntime.rs_set_scissor_rects(
                 fail .InvalidArg { message: "scissor rect $i is negative or inverted" }
             }
         }
-        cl.state.scissors.clear()
+        rt.cmdlists.slots[idx].value.state.scissors.clear()
         for i in 0u64..rects.len() {
-            cl.state.scissors.push(rects[i])
+            rt.cmdlists.slots[idx].value.state.scissors.push(rects[i])
         }
-        cl.state.dirty |= DIRTY_GFX_SCISSORS
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_SCISSORS
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::OMSetRenderTargets`.
@@ -1918,12 +2046,13 @@ pub fn CmdRuntime.om_set_render_targets(
     rtv_handles: [d3d12_resources.CpuDescriptorHandle],
     dsv_handle: Option<d3d12_resources.CpuDescriptorHandle>,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "om_set_render_targets")?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "om_set_render_targets")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if rtv_handles.len() > MAX_RENDER_TARGETS.to_u64() {
             fail .InvalidArg { message: "OMSetRenderTargets accepts at most $MAX_RENDER_TARGETS RTVs" }
         }
@@ -1951,22 +2080,22 @@ pub fn CmdRuntime.om_set_render_targets(
             }
         }
         // Flush any pending clears for targets not present in the new binding set.
-        flush_pending_clears_except(dev, mut cl, new_rtvs[0u64..rtv_n], new_dsv)?
-        if cl.state.active_encoder is .Render(_) {
-            if !same_target_bindings(cl.enc.open_rtvs.view_of(), cl.enc.open_dsv, new_rtvs[0u64..rtv_n], new_dsv) {
-                end_active_encoder_raw(mut cl.state, mut cl.enc)
-                cl.state.dirty |= DIRTY_GFX_TARGETS
+        flush_pending_clears_except(dev, mut rt.cmdlists.slots[idx].value, new_rtvs[0u64..rtv_n], new_dsv)?
+        if rt.cmdlists.slots[idx].value.state.active_encoder is .Render(_) {
+            if !same_target_bindings(rt.cmdlists.slots[idx].value.enc.open_rtvs.view_of(), rt.cmdlists.slots[idx].value.enc.open_dsv, new_rtvs[0u64..rtv_n], new_dsv) {
+                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_TARGETS
             }
         } else {
-            cl.state.dirty |= DIRTY_GFX_TARGETS
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_TARGETS
         }
-        cl.state.rtvs.clear()
+        rt.cmdlists.slots[idx].value.state.rtvs.clear()
         for i in 0u64..rtv_n {
-            cl.state.rtvs.push(new_rtvs[i])
+            rt.cmdlists.slots[idx].value.state.rtvs.push(new_rtvs[i])
         }
-        cl.state.dsv = new_dsv
+        rt.cmdlists.slots[idx].value.state.dsv = new_dsv
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::OMSetBlendFactor`.
@@ -1975,15 +2104,15 @@ pub fn CmdRuntime.om_set_blend_factor(
     cmd_id: CmdListId,
     factor: [f32; 4],
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "om_set_blend_factor")?
-        cl.state.blend_factor = factor
-        cl.state.dirty |= DIRTY_GFX_BLEND_FACTOR
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "om_set_blend_factor")?
+        rt.cmdlists.slots[idx].value.state.blend_factor = factor
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_BLEND_FACTOR
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::OMSetStencilRef`.
@@ -1992,17 +2121,17 @@ pub fn CmdRuntime.om_set_stencil_ref(
     cmd_id: CmdListId,
     stencil_ref: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "om_set_stencil_ref")?
-        cl.state.stencil_ref = stencil_ref
-        cl.state.back_stencil_ref = stencil_ref
-        cl.state.separate_stencil_ref = false
-        cl.state.dirty |= DIRTY_GFX_STENCIL_REF
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "om_set_stencil_ref")?
+        rt.cmdlists.slots[idx].value.state.stencil_ref = stencil_ref
+        rt.cmdlists.slots[idx].value.state.back_stencil_ref = stencil_ref
+        rt.cmdlists.slots[idx].value.state.separate_stencil_ref = false
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_STENCIL_REF
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef`.
@@ -2012,17 +2141,17 @@ pub fn CmdRuntime.om_set_front_and_back_stencil_ref(
     front_ref: u32,
     back_ref: u32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "om_set_front_and_back_stencil_ref")?
-        cl.state.stencil_ref = front_ref
-        cl.state.back_stencil_ref = back_ref
-        cl.state.separate_stencil_ref = true
-        cl.state.dirty |= DIRTY_GFX_STENCIL_REF
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "om_set_front_and_back_stencil_ref")?
+        rt.cmdlists.slots[idx].value.state.stencil_ref = front_ref
+        rt.cmdlists.slots[idx].value.state.back_stencil_ref = back_ref
+        rt.cmdlists.slots[idx].value.state.separate_stencil_ref = true
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_STENCIL_REF
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList1::OMSetDepthBounds`.
@@ -2032,22 +2161,22 @@ pub fn CmdRuntime.om_set_depth_bounds(
     min_bound: f32,
     max_bound: f32,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "om_set_depth_bounds")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "om_set_depth_bounds")?
         if !std.f32.is_finite(min_bound) || !std.f32.is_finite(max_bound)
             || min_bound < 0.0f32 || max_bound > 1.0f32 || min_bound > max_bound
         {
             fail .InvalidArg { message: "OMSetDepthBounds requires 0.0 <= min <= max <= 1.0" }
         }
-        cl.state.depth_bounds_min = min_bound
-        cl.state.depth_bounds_max = max_bound
-        cl.state.depth_bounds_set = true
-        cl.state.dirty |= DIRTY_GFX_DEPTH_BOUNDS
+        rt.cmdlists.slots[idx].value.state.depth_bounds_min = min_bound
+        rt.cmdlists.slots[idx].value.state.depth_bounds_max = max_bound
+        rt.cmdlists.slots[idx].value.state.depth_bounds_set = true
+        rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_DEPTH_BOUNDS
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::ClearState`.
@@ -2060,25 +2189,28 @@ pub fn CmdRuntime.clear_state(
     cmd_id: CmdListId,
     initial_pso: PsoId,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        let _ = rt.ensure_device(dev)?
-        validate_initial_pso(cl.list_type, initial_pso)?
-        flush_all_pending_clears(dev, mut cl)?
-        end_active_encoder_raw(mut cl.state, mut cl.enc)
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        validate_initial_pso(rt.cmdlists.slots[idx].value.list_type, initial_pso)?
+        flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
+        end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
         let st = RecordedState.new()
         st.blend_factor = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
         st.active_pso = initial_pso
         st.pipeline_kind = initial_pso.kind()
-        cl.state = st
-        cl.enc.active_mesh_pso = .None
-        cl.enc.mesh_pso_dirty = false
-        cl.enc.mesh_arg_table_bound = false
-        cl.enc.active_state_object_id = 0u64
+        rt.cmdlists.slots[idx].value.state = st
+        rt.cmdlists.slots[idx].value.enc.active_mesh_pso = .None
+        rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = false
+        rt.cmdlists.slots[idx].value.enc.mesh_arg_table_bound = false
+        rt.cmdlists.slots[idx].value.enc.active_state_object_id = 0u64
+        rt.cmdlists.slots[idx].value.enc.dirty_vb_mask = 0u16
+        rt.cmdlists.slots[idx].value.enc.nonzero_vb_mask = 0u16
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::DiscardResource`.
@@ -2090,47 +2222,53 @@ pub fn CmdRuntime.discard_resource(
     cmd_id: CmdListId,
     resource_id: d3d12_resources.ResourceId,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.check_device(dev)
     let res = try {
-        require_open(cl)?
-        rt.check_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if resource_id.is_null() {
             fail .InvalidPointer { message: "DiscardResource requires a non-null ResourceId" }
         }
         let _ = try { dev.get_resource(resource_id)? } catch { e => fail CmdError.from_resource(e) }
-        if !cl.enc.pending_rtv_clears.is_empty() {
+        if !rt.cmdlists.slots[idx].value.enc.pending_rtv_clears.is_empty() {
             let empty_r: Vec<PendingRtvClear> = []
-            let all = std.mem.replace(mut cl.enc.pending_rtv_clears, move empty_r)
+            let all = std.mem.replace(mut rt.cmdlists.slots[idx].value.enc.pending_rtv_clears, move empty_r)
             let kept: Vec<PendingRtvClear> = []
             for i in 0u64..all.len() {
                 if all[i].view.resource != resource_id {
                     kept.push(all[i])
                 }
             }
-            cl.enc.pending_rtv_clears = kept
+            rt.cmdlists.slots[idx].value.enc.pending_rtv_clears = kept
         }
-        if !cl.enc.pending_dsv_clears.is_empty() {
+        if !rt.cmdlists.slots[idx].value.enc.pending_dsv_clears.is_empty() {
             let empty_d: Vec<PendingDsvClear> = []
-            let all = std.mem.replace(mut cl.enc.pending_dsv_clears, move empty_d)
+            let all = std.mem.replace(mut rt.cmdlists.slots[idx].value.enc.pending_dsv_clears, move empty_d)
             let kept: Vec<PendingDsvClear> = []
             for i in 0u64..all.len() {
                 if all[i].view.resource != resource_id {
                     kept.push(all[i])
                 }
             }
-            cl.enc.pending_dsv_clears = kept
+            rt.cmdlists.slots[idx].value.enc.pending_dsv_clears = kept
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::SetPredication`.
 ///
 /// Validates alignment and bounds; evaluates `cpu_skip` immediately for
 /// CPU-accessible buffers. Private (`DEFAULT`-heap) GPU predication cannot be
-/// read synchronously here and is recorded as a non-fatal unsupported note
-/// without poisoning `Close()` (`cpu_skip = false`).
+/// implemented via Metal 4's `visibilityResultBuffer` (which is write-only for
+/// occlusion query counts and has no hardware conditional-draw/dispatch mode);
+/// full GPU predication requires routing every predicated draw/dispatch/clear/
+/// copy through a compute indirect-argument zeroing pass (matching Rust
+/// `crates/d3d12-metal/src/metal/cmdlist/{draw,compute}.rs`, tracked under
+/// `G2-5`). Until then, `DEFAULT`-heap buffers record a non-fatal unsupported
+/// note without poisoning `Close()` (`cpu_skip = false`).
 pub fn CmdRuntime.set_predication(
     mut rt: CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -2139,20 +2277,21 @@ pub fn CmdRuntime.set_predication(
     aligned_offset: u64,
     op: u32,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.check_device(dev)
     let res = try {
-        require_open(cl)?
-        rt.check_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if op > PREDICATION_OP_NOT_EQUAL_ZERO {
             fail .InvalidArg { message: "invalid D3D12_PREDICATION_OP $op" }
         }
         match buffer {
             .None => {
-                cl.state.predication = PredicationState.none()
+                rt.cmdlists.slots[idx].value.state.predication = PredicationState.none()
             }
             .Some(rid) if rid.is_null() => {
-                cl.state.predication = PredicationState.none()
+                rt.cmdlists.slots[idx].value.state.predication = PredicationState.none()
             }
             .Some(rid) => {
                 if (aligned_offset & 7u64) != 0u64 {
@@ -2176,11 +2315,11 @@ pub fn CmdRuntime.set_predication(
                     skip = if op == PREDICATION_OP_EQUAL_ZERO { val == 0u64 } else { val != 0u64 }
                 } else {
                     record_non_fatal_unsupported(
-                        mut cl,
+                        mut rt.cmdlists.slots[idx].value,
                         "SetPredication on DEFAULT-heap buffer is not evaluated on GPU; draws/dispatches remain unskipped",
                     )
                 }
-                cl.state.predication = PredicationState {
+                rt.cmdlists.slots[idx].value.state.predication = PredicationState {
                     buffer: .Some(rid)
                     aligned_offset
                     op
@@ -2189,7 +2328,7 @@ pub fn CmdRuntime.set_predication(
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Normalized programmable sample position in `[0.0, 15.0 / 16.0]` (8 bytes).
@@ -2206,40 +2345,40 @@ pub fn CmdRuntime.set_sample_positions(
     cmd_id: CmdListId,
     positions: [SamplePosition],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_sample_positions")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_sample_positions")?
         if positions.len() > 32u64 {
             fail .InvalidArg { message: "SetSamplePositions supports at most 32 sample positions" }
         }
         let max_p: f32 = 15.0f32 / 16.0f32
-        let changed = positions.len() != cl.state.sample_positions.len()
+        let changed = positions.len() != rt.cmdlists.slots[idx].value.state.sample_positions.len()
         if !changed {
             for i in 0u64..positions.len() {
                 let cx = std.num.clamp(positions[i].x, 0.0f32, max_p)
                 let cy = std.num.clamp(positions[i].y, 0.0f32, max_p)
-                if cl.state.sample_positions[i].x != cx || cl.state.sample_positions[i].y != cy {
+                if rt.cmdlists.slots[idx].value.state.sample_positions[i].x != cx || rt.cmdlists.slots[idx].value.state.sample_positions[i].y != cy {
                     changed = true
                     break
                 }
             }
         }
         if changed {
-            if cl.state.active_encoder is .Render(_) {
-                end_active_encoder_raw(mut cl.state, mut cl.enc)
+            if rt.cmdlists.slots[idx].value.state.active_encoder is .Render(_) {
+                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
             }
-            cl.state.sample_positions.clear()
+            rt.cmdlists.slots[idx].value.state.sample_positions.clear()
             for i in 0u64..positions.len() {
-                cl.state.sample_positions.push(port_metal4.SamplePosition {
+                rt.cmdlists.slots[idx].value.state.sample_positions.push(port_metal4.SamplePosition {
                     x: std.num.clamp(positions[i].x, 0.0f32, max_p)
                     y: std.num.clamp(positions[i].y, 0.0f32, max_p)
                 })
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 // ---------------------------------------------------------------------------
@@ -2253,46 +2392,22 @@ pub fn CmdRuntime.resource_barrier(
     cmd_id: CmdListId,
     barriers: [ResourceBarrier],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if !barriers.is_empty() {
             // Ensure pending clears execute strictly prior to the barrier.
-            flush_all_pending_clears(dev, mut cl)?
+            flush_all_pending_clears(dev, mut rt.cmdlists.slots[idx].value)?
             for i in 0u64..barriers.len() {
-                cl.enc.barrier_tracker.record_barrier(mut dev, barriers[i], mut cl.enc.pending_barrier)?
+                rt.cmdlists.slots[idx].value.enc.barrier_tracker.record_barrier(mut dev, barriers[i], mut rt.cmdlists.slots[idx].value.enc.pending_barrier)?
             }
-            if (cl.enc.pending_barrier.visibility & port_metal4.VISIBILITY_RESOURCE_ALIAS) != 0u32 {
-                cl.enc.enc_close_vis |= port_metal4.VISIBILITY_RESOURCE_ALIAS
-            }
-            match cl.state.active_encoder {
-                .Render(_) => {
-                    if cl.enc.pending_barrier.needs_render_pass_break {
-                        end_active_encoder_raw(mut cl.state, mut cl.enc)
-                    } else {
-                        cl.enc.barrier_emit_count += flush_pending_barriers_rec(
-                            cl.state.active_encoder,
-                            mut cl.enc.pending_barrier,
-                            cl.enc.enc_written_stages != 0u64,
-                            mut cl.enc.replay,
-                        )
-                    }
-                }
-                .Compute(_) => {
-                    cl.enc.barrier_emit_count += flush_pending_barriers_rec(
-                        cl.state.active_encoder,
-                        mut cl.enc.pending_barrier,
-                        cl.enc.enc_written_stages != 0u64,
-                        mut cl.enc.replay,
-                    )
-                }
-                .None => {}
-            }
+            flush_barrier_on_active_encoder(mut rt.cmdlists.slots[idx].value)
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 // ---------------------------------------------------------------------------
@@ -2320,7 +2435,7 @@ pub fn CmdRuntime.cmdlist_ib_bindless_war(rt: CmdRuntime, cmd_id: CmdListId) -> 
     rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.enc.barrier_tracker.ib_bindless_war
 }
 
-priv fn validate_clear_rects(rects: [d3d12_types.Rect]) fails { CmdError } {
+fn validate_clear_rects(rects: [d3d12_types.Rect]) fails { CmdError } {
     for i in 0u64..rects.len() {
         let r = rects[i]
         if r.left < 0 || r.top < 0 || r.right < r.left || r.bottom < r.top {
@@ -2329,7 +2444,7 @@ priv fn validate_clear_rects(rects: [d3d12_types.Rect]) fails { CmdError } {
     }
 }
 
-priv fn clip_clear_rect(r: d3d12_types.Rect, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
+fn clip_clear_rect(r: d3d12_types.Rect, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
     let x0 = std.num.min(r.left.to_u32(), max_w)
     let y0 = std.num.min(r.top.to_u32(), max_h)
     let x1 = std.num.min(r.right.to_u32(), max_w)
@@ -2337,7 +2452,7 @@ priv fn clip_clear_rect(r: d3d12_types.Rect, max_w: u32, max_h: u32) -> (u32, u3
     (x0, y0, std.u32.saturating_sub(x1, x0), std.u32.saturating_sub(y1, y0))
 }
 
-priv fn rects_cover_full_target(rects: [d3d12_types.Rect], w: u32, h: u32) -> bool {
+fn rects_cover_full_target(rects: [d3d12_types.Rect], w: u32, h: u32) -> bool {
     if rects.is_empty() { return true }
     if rects.len() == 1u64 {
         let (x0, y0, cw, ch) = clip_clear_rect(rects[0], w, h)
@@ -2361,7 +2476,8 @@ priv fn pack_rect_clear_params(color: [f32; 4], depth: f32) -> [u8; 64] {
 }
 
 priv fn run_partial_rtv_clear(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
+    mut rect_cache: RectClearCache,
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
     tv: d3d12_resources.TargetView,
@@ -2378,9 +2494,9 @@ priv fn run_partial_rtv_clear(
     }
     end_active_encoder_raw(mut cl.state, mut cl.enc)
     let (tex, _, _, is_3d) = resolve_target_texture(dev, mut cl, tv)?
-    let (pso, tbl) = rt.rect_clear_cache.color_pipeline(rt.mtl_dev, mtl_fmt, sample_count, num_kind)?
+    let (pso, tbl) = rect_cache.color_pipeline(scratch.mtl_dev, mtl_fmt, sample_count, num_kind)?
     let params = pack_rect_clear_params(color, 0.0f32)
-    let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
+    let params_va = alloc_cmd_upload(mut scratch, mut cl, params, 16u64)?
     let ca = port_metal4.RenderPassColorDescV2 {
         texture: tex
         level: tv.mip.to_u32()
@@ -2416,31 +2532,32 @@ priv fn run_partial_rtv_clear(
     re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
     re.set_viewport(0.0, 0.0, mw.to_f64(), mh.to_f64(), 0.0, 1.0)
     re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
-    cl.enc.replay.ops.push(.GfxSetPso { pso })
-    cl.enc.replay.ops.push(.GfxSetCullWinding { cull: port_metal4.CULL_NONE, winding: port_metal4.WINDING_CLOCKWISE })
+    cl.enc.replay.push(.GfxSetPso { pso })
+    cl.enc.replay.push(.GfxSetCullWinding { cull: port_metal4.CULL_NONE, winding: port_metal4.WINDING_CLOCKWISE })
     cl.enc.replay.push_viewports([port_metal4.Viewport { x: 0.0, y: 0.0, w: mw.to_f64(), h: mh.to_f64(), znear: 0.0, zfar: 1.0 }])
-    cl.enc.replay.ops.push(.RectClearBind { params_va, stages: port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT })
+    cl.enc.replay.push(.RectClearBind { params_va, stages: port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT })
     for i in 0u64..rects.len() {
         let (x0, y0, cw, ch) = clip_clear_rect(rects[i], mw, mh)
         if cw > 0u32 && ch > 0u32 {
             re.set_scissor(x0, y0, cw, ch)
             re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
             cl.enc.replay.push_scissors([port_metal4.ScissorRect { x: x0, y: y0, w: cw, h: ch }])
-            cl.enc.replay.ops.push(.DrawInstanced { prim: port_metal4.PRIMITIVE_TRIANGLE, start_v: 0u32, v_cnt: 3u32, inst_cnt: 1u32, start_i: 0u32 })
+            cl.enc.replay.push(.DrawInstanced { prim: port_metal4.PRIMITIVE_TRIANGLE, start_v: 0u32, v_cnt: 3u32, inst_cnt: 1u32, start_i: 0u32 })
         }
     }
     retain_aux_once(mut cl, pso.handle())
     retain_aux_once(mut cl, tbl.handle())
     port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-    cl.enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+    cl.enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
     cl.enc.barrier_emit_count += 1u64
     re.end()
-    cl.enc.replay.ops.push(.EndEncoder)
+    cl.enc.replay.push(.EndEncoder)
     port_metal4.release(re.handle())
 }
 
 priv fn run_partial_dsv_clear(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
+    mut rect_cache: RectClearCache,
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
     tv: d3d12_resources.TargetView,
@@ -2464,9 +2581,9 @@ priv fn run_partial_dsv_clear(
     let eff_stencil = clear_stencil && has_s
     if !clear_depth && !eff_stencil { return }
     let dsv_flags = (if clear_depth { CLEAR_FLAG_DEPTH } else { 0u32 }) | (if eff_stencil { CLEAR_FLAG_STENCIL } else { 0u32 })
-    let (pso, dss, tbl) = rt.rect_clear_cache.dsv_pipeline(rt.mtl_dev, sample_count, dsv_flags)?
+    let (pso, dss, tbl) = rect_cache.dsv_pipeline(scratch.mtl_dev, sample_count, dsv_flags)?
     let params = pack_rect_clear_params([0.0f32, 0.0f32, 0.0f32, 0.0f32], depth)
-    let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
+    let params_va = alloc_cmd_upload(mut scratch, mut cl, params, 16u64)?
     let da = port_metal4.RenderPassDepthDesc {
         texture: tex
         level: tv.mip.to_u32()
@@ -2514,35 +2631,35 @@ priv fn run_partial_dsv_clear(
     tbl.set_address(params_va, 0u32)
     re.set_pso(pso)
     re.set_depth_stencil(dss)
-    cl.enc.replay.ops.push(.GfxSetPso { pso })
-    cl.enc.replay.ops.push(.GfxSetDss { dss })
+    cl.enc.replay.push(.GfxSetPso { pso })
+    cl.enc.replay.push(.GfxSetDss { dss })
     if eff_stencil {
         re.set_stencil_ref(stencil)
-        cl.enc.replay.ops.push(.GfxSetStencilRef { val: stencil })
+        cl.enc.replay.push(.GfxSetStencilRef { val: stencil })
     }
     re.set_cull_winding(port_metal4.CULL_NONE, port_metal4.WINDING_CLOCKWISE)
     re.set_viewport(0.0, 0.0, mw.to_f64(), mh.to_f64(), 0.0, 1.0)
     re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX)
-    cl.enc.replay.ops.push(.GfxSetCullWinding { cull: port_metal4.CULL_NONE, winding: port_metal4.WINDING_CLOCKWISE })
+    cl.enc.replay.push(.GfxSetCullWinding { cull: port_metal4.CULL_NONE, winding: port_metal4.WINDING_CLOCKWISE })
     cl.enc.replay.push_viewports([port_metal4.Viewport { x: 0.0, y: 0.0, w: mw.to_f64(), h: mh.to_f64(), znear: 0.0, zfar: 1.0 }])
-    cl.enc.replay.ops.push(.RectClearBind { params_va, stages: port_metal4.RENDER_STAGE_VERTEX })
+    cl.enc.replay.push(.RectClearBind { params_va, stages: port_metal4.RENDER_STAGE_VERTEX })
     for i in 0u64..rects.len() {
         let (x0, y0, cw, ch) = clip_clear_rect(rects[i], mw, mh)
         if cw > 0u32 && ch > 0u32 {
             re.set_scissor(x0, y0, cw, ch)
             re.draw_instanced(port_metal4.PRIMITIVE_TRIANGLE, 0u32, 3u32, 1u32, 0u32)
             cl.enc.replay.push_scissors([port_metal4.ScissorRect { x: x0, y: y0, w: cw, h: ch }])
-            cl.enc.replay.ops.push(.DrawInstanced { prim: port_metal4.PRIMITIVE_TRIANGLE, start_v: 0u32, v_cnt: 3u32, inst_cnt: 1u32, start_i: 0u32 })
+            cl.enc.replay.push(.DrawInstanced { prim: port_metal4.PRIMITIVE_TRIANGLE, start_v: 0u32, v_cnt: 3u32, inst_cnt: 1u32, start_i: 0u32 })
         }
     }
     retain_aux_once(mut cl, pso.handle())
     retain_aux_once(mut cl, dss.handle())
     retain_aux_once(mut cl, tbl.handle())
     port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-    cl.enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+    cl.enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
     cl.enc.barrier_emit_count += 1u64
     re.end()
-    cl.enc.replay.ops.push(.EndEncoder)
+    cl.enc.replay.push(.EndEncoder)
     port_metal4.release(re.handle())
 }
 
@@ -2559,12 +2676,13 @@ pub fn CmdRuntime.clear_render_target_view(
     color: [f32; 4],
     rects: [d3d12_types.Rect],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "clear_render_target_view")?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "clear_render_target_view")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         validate_clear_rects(rects)?
         let tv = try { dev.read_target_view(rtv_handle)? } catch { e => fail CmdError.from_resource(e) }
         if tv.is_null() || tv.is_dsv() {
@@ -2590,11 +2708,11 @@ pub fn CmdRuntime.clear_render_target_view(
             (0u32, 0u32, 0u32, 1u32, RECT_CLEAR_KIND_FLOAT)
         }
         if do_full {
-            if !(cl.state.active_encoder is .None) {
-                end_active_encoder_raw(mut cl.state, mut cl.enc)
+            if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
+                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
             }
-            let _ = take_pending_rtv_clear(mut cl, tv)
-            cl.enc.pending_rtv_clears.push(PendingRtvClear {
+            let _ = take_pending_rtv_clear(mut rt.cmdlists.slots[idx].value, tv)
+            rt.cmdlists.slots[idx].value.enc.pending_rtv_clears.push(PendingRtvClear {
                 view: tv
                 r: color[0].to_f64()
                 g: color[1].to_f64()
@@ -2611,11 +2729,11 @@ pub fn CmdRuntime.clear_render_target_view(
                 false
             }
             if any_non_empty {
-                run_partial_rtv_clear(mut rt, dev, mut cl, tv, color, rects, mw, mh, mtl_fmt, sample_count, num_kind)?
+                run_partial_rtv_clear(mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, tv, color, rects, mw, mh, mtl_fmt, sample_count, num_kind)?
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::ClearDepthStencilView`.
@@ -2634,12 +2752,13 @@ pub fn CmdRuntime.clear_depth_stencil_view(
     stencil: u8,
     rects: [d3d12_types.Rect],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "clear_depth_stencil_view")?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "clear_depth_stencil_view")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         validate_clear_rects(rects)?
         let valid_mask = CLEAR_FLAG_DEPTH | CLEAR_FLAG_STENCIL
         if clear_flags == 0u32 || (clear_flags & (std.u32.MAX ^ valid_mask)) != 0u32 {
@@ -2664,10 +2783,10 @@ pub fn CmdRuntime.clear_depth_stencil_view(
             (0u32, 0u32, 1u32)
         }
         if do_full {
-            if !(cl.state.active_encoder is .None) {
-                end_active_encoder_raw(mut cl.state, mut cl.enc)
+            if !(rt.cmdlists.slots[idx].value.state.active_encoder is .None) {
+                end_active_encoder_raw(mut rt.cmdlists.slots[idx].value.state, mut rt.cmdlists.slots[idx].value.enc)
             }
-            let prev = take_pending_dsv_clear(mut cl, tv)
+            let prev = take_pending_dsv_clear(mut rt.cmdlists.slots[idx].value, tv)
             let (cd, cs, dv, sv): (bool, bool, f64, u32) = match prev {
                 .Some((pd, ps, pdv, psv)) => (
                     pd || want_d,
@@ -2677,7 +2796,7 @@ pub fn CmdRuntime.clear_depth_stencil_view(
                 )
                 .None => (want_d, want_s, depth.to_f64(), stencil.to_u32())
             }
-            cl.enc.pending_dsv_clears.push(PendingDsvClear {
+            rt.cmdlists.slots[idx].value.enc.pending_dsv_clears.push(PendingDsvClear {
                 view: tv
                 clear_depth: cd
                 clear_stencil: cs
@@ -2695,423 +2814,12 @@ pub fn CmdRuntime.clear_depth_stencil_view(
             }
             if any_non_empty {
                 run_partial_dsv_clear(
-                    mut rt, dev, mut cl, tv, want_d, want_s, depth, stencil.to_u32(), rects, mw, mh, sample_count,
+                    mut rt.scratch, mut rt.rect_clear_cache, dev, mut rt.cmdlists.slots[idx].value, tv, want_d, want_s, depth, stencil.to_u32(), rects, mw, mh, sample_count,
                 )?
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
-}
-
-priv fn ensure_clear_pipelines(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    if rt.clear_cache.initialized { return }
-    let mtl = rt.mtl_dev
-    if mtl.is_null() {
-        fail .InvalidCall { message: "clear pipeline cache requires a bound Metal device" }
-    }
-    let compiler = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
-    errdefer port_metal4.release(compiler.handle())
-    let lang = if port_metal4.runtime_supports_msl41() {
-        port_metal4.LANG_VERSION_4_1
-    } else {
-        port_metal4.LANG_VERSION_4_0
-    }
-    let lib = try {
-        compiler.library_from_source("d3d12-uav-clear", UAV_CLEAR_MSL, lang, port_metal4.MATH_MODE_SAFE, false)?
-    } catch {
-        e => fail err_from_metal(e)
-    }
-    errdefer port_metal4.release(lib.handle())
-    let opts = port_metal4.ComputePipelineOpts.defaults()
-    let buf_u32 = try {
-        port_metal4.ComputePipeline.new_v2(
-            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
-            lib, "clear_buf_u32", opts, "d3d12-clear-buf-u32",
-        )?
-    } catch { e => fail err_from_metal(e) }
-    errdefer port_metal4.release(buf_u32.handle())
-    let buf_u32x4 = try {
-        port_metal4.ComputePipeline.new_v2(
-            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
-            lib, "clear_buf_u32x4", opts, "d3d12-clear-buf-u32x4",
-        )?
-    } catch { e => fail err_from_metal(e) }
-    errdefer port_metal4.release(buf_u32x4.handle())
-    let tex2d_u32 = try {
-        port_metal4.ComputePipeline.new_v2(
-            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
-            lib, "clear_tex2d_u32", opts, "d3d12-clear-tex2d-u32",
-        )?
-    } catch { e => fail err_from_metal(e) }
-    errdefer port_metal4.release(tex2d_u32.handle())
-    let tex2d_f32 = try {
-        port_metal4.ComputePipeline.new_v2(
-            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
-            lib, "clear_tex2d_f32", opts, "d3d12-clear-tex2d-f32",
-        )?
-    } catch { e => fail err_from_metal(e) }
-    rt.clear_cache.compiler = compiler
-    rt.clear_cache.library = lib
-    rt.clear_cache.buf_u32 = buf_u32
-    rt.clear_cache.buf_u32x4 = buf_u32x4
-    rt.clear_cache.tex2d_u32 = tex2d_u32
-    rt.clear_cache.tex2d_f32 = tex2d_f32
-    rt.clear_cache.initialized = true
-}
-
-priv fn pack_clear_params(vals: [u32; 4], count: u32, w: u32, h: u32, ox: u32, oy: u32) -> [u8; 48] {
-    let b: [u8; 48] = [0u8; 48]
-    std.bytes.store_u32_le_slice(mut b, 0, vals[0])
-    std.bytes.store_u32_le_slice(mut b, 4, vals[1])
-    std.bytes.store_u32_le_slice(mut b, 8, vals[2])
-    std.bytes.store_u32_le_slice(mut b, 12, vals[3])
-    std.bytes.store_u32_le_slice(mut b, 16, count)
-    std.bytes.store_u32_le_slice(mut b, 20, w)
-    std.bytes.store_u32_le_slice(mut b, 24, h)
-    std.bytes.store_u32_le_slice(mut b, 28, ox)
-    std.bytes.store_u32_le_slice(mut b, 32, oy)
-    b
-}
-
-priv fn uniform_fill_byte(vals: [u32; 4], elem_words: u32) -> Option<u8> {
-    let byte = (vals[0] & 0xFFu32).to_u8()
-    let b32 = byte.to_u32()
-    let rep = b32 | (b32 << 8) | (b32 << 16) | (b32 << 24)
-    if vals[0] != rep { return .None }
-    if elem_words == 1u32 { return .Some(byte) }
-    if vals[1] == rep && vals[2] == rep && vals[3] == rep { .Some(byte) } else { .None }
-}
-
-priv fn clear_uav_common(
-    mut rt: CmdRuntime,
-    dev: d3d12_resources.D3d12Device,
-    mut cl: GraphicsCommandList,
-    view_gpu: d3d12_resources.GpuDescriptorHandle,
-    view_cpu: d3d12_resources.CpuDescriptorHandle,
-    resource_id: d3d12_resources.ResourceId,
-    vals: [u32; 4],
-    is_float: bool,
-    rects: [d3d12_types.Rect],
-) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    validate_clear_rects(rects)?
-    let entry = try { dev.read_descriptor_entry(view_cpu)? } catch { e => fail CmdError.from_resource(e) }
-    let .Some((hid, slot_idx)) = dev.resolve_gpu_descriptor_handle(view_gpu) else {
-        fail .InvalidArg { message: "ClearUnorderedAccessView GPU handle does not resolve to a shader-visible heap" }
-    }
-    let (uav_meta, heap_kind) = try {
-        let h = dev.get_desc_heap(hid)?
-        (h.uav_metadata(slot_idx), h.kind())
-    } catch {
-        e => fail CmdError.from_resource(e)
-    }
-    if heap_kind != d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV {
-        fail .InvalidArg { message: "ClearUnorderedAccessView GPU handle must belong to a CBV_SRV_UAV heap" }
-    }
-    if cl.state.cbv_srv_uav_heap is .Some(bound_h) && bound_h != hid {
-        fail .InvalidCall { message: "ClearUnorderedAccessView GPU handle is not in the currently bound CBV_SRV_UAV heap" }
-    }
-    let uav_desc_opt: Option<d3d12_resources.UavDesc> = match uav_meta {
-        .Some((_, ud)) => ud
-        .None => .None
-    }
-    let res = try { dev.get_resource(resource_id)? } catch { e => fail CmdError.from_resource(e) }
-    let rdesc = res.desc()
-    if (rdesc.flags & d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u32 {
-        fail .InvalidArg { message: "ClearUnorderedAccessView resource lacks ALLOW_UNORDERED_ACCESS" }
-    }
-
-    if res.mtl_buffer() is .Some(buf) {
-        let base_va = res.gpu_virtual_address()
-        let buf_len = rdesc.width
-        let (off, byte_len, elem_words): (u64, u64, u32) = match uav_desc_opt {
-            .Some(ud) if ud.view_dimension == d3d12_resources.UAV_DIM_BUFFER => {
-                let raw = (ud.flags & d3d12_resources.BUFFER_UAV_FLAG_RAW) != 0u32
-                let (bpe, ew): (u64, u32) = if raw {
-                    (4u64, 1u32)
-                } else if ud.structure_byte_stride != 0u32 {
-                    (ud.structure_byte_stride.to_u64(), 1u32)
-                } else {
-                    match ud.format {
-                        41u32 | 42u32 | 43u32 => (4u64, 1u32) // R32_FLOAT/UINT/SINT
-                        2u32 | 3u32 | 4u32 => (16u64, 4u32)   // RGBA32_FLOAT/UINT/SINT
-                        _ => (std.num.max(d3d12_types.format_info(ud.format).bytes.to_u64(), 4u64), 0u32)
-                    }
-                }
-                let o = checked_mul_u64(ud.first_element, bpe, "UAV clear offset")?
-                let sz = checked_mul_u64(ud.num_elements.to_u64(), bpe, "UAV clear size")?
-                (o, sz, ew)
-            }
-            _ => {
-                let o = if entry.gpu_va >= base_va && entry.gpu_va < base_va + buf_len {
-                    entry.gpu_va - base_va
-                } else {
-                    0u64
-                }
-                let msz = entry.metadata & dxbc_core.BUF_SIZE_MASK
-                let sz = if msz > 0u64 && msz <= buf_len - o { msz } else { buf_len - o }
-                (o, sz, 1u32)
-            }
-        }
-        let _ = checked_range_u64(off, byte_len, buf_len, "ClearUnorderedAccessView buffer range")?
-        if byte_len == 0u64 { return }
-        if (off & 3u64) != 0u64 || (byte_len & 3u64) != 0u64 {
-            fail .NotImplemented { message: "ClearUnorderedAccessView requires 4-byte aligned buffer offset and length" }
-        }
-        if elem_words == 0u32 {
-            fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-        }
-        let stride_bytes: u64 = if elem_words == 4u32 { 16u64 } else { 4u64 }
-        let total_elems = byte_len / stride_bytes
-        if elem_words == 4u32 && (byte_len & 15u64) != 0u64 {
-            fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-        }
-        let fill_b = uniform_fill_byte(vals, elem_words)
-        if rects.is_empty() {
-            if fill_b is .Some(b) {
-                let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
-                try { ce.fill_buffer(buf, off, byte_len, b)? } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.FillBuffer { buf, off, len: byte_len, byte: b })
-                cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
-                return
-            }
-            if elem_words == 0u32 {
-                fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-            }
-            if total_elems > std.u32.MAX.to_u64() {
-                fail .Overflow { message: "ClearUnorderedAccessView element count exceeds u32::MAX" }
-            }
-            let groups = div_ceil_u64(total_elems, 64u64, "UAV clear groups")?
-            if groups > MAX_DISPATCH_GROUPS_PER_DIM.to_u64() {
-                fail .NotImplemented { message: "ClearUnorderedAccessView buffer exceeds single-dispatch limit" }
-            }
-            ensure_clear_pipelines(mut rt)?
-            let pso = if elem_words == 4u32 { rt.clear_cache.buf_u32x4 } else { rt.clear_cache.buf_u32 }
-            let dst_va = checked_add_u64(buf.gpu_address(), off, "UAV clear buffer VA")?
-            let params = pack_clear_params(vals, total_elems.to_u32(), 0u32, 0u32, 0u32, 0u32)
-            let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
-            let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
-            let tbl = cl.cs_arg_table
-            tbl.set_address(dst_va, 0u32)
-            tbl.set_address(params_va, 1u32)
-            ce.set_pso(pso)
-            ce.set_arg_table(tbl)
-            ce.dispatch_threadgroups(groups.to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32)
-            cl.enc.replay.ops.push(.CsSetPso { pso })
-            cl.enc.replay.ops.push(.ClearBufBind { dst_va, params_va })
-            cl.enc.replay.ops.push(.Dispatch { gx: groups.to_u32(), gy: 1u32, gz: 1u32, tx: 64u32, ty: 1u32, tz: 1u32 })
-            retain_aux_once(mut cl, pso.handle())
-            cl.state.dirty |= DIRTY_CS_ALL
-            cl.enc.cs_arg_table_bound = false
-            cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
-            port_metal4.encoder_barrier_after_encoder_stages(
-                ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
-            )
-            cl.enc.replay.ops.push(.BarrierAfterEnc { is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE })
-            cl.enc.barrier_emit_count += 1u64
-            return
-        }
-        let dispatched_any = false
-        for i in 0u64..rects.len() {
-            let r = rects[i]
-            if r.right <= r.left || r.bottom <= r.top || r.top > 0 { continue }
-            let e0 = std.num.min(r.left.to_u64(), total_elems)
-            let e1 = std.num.min(r.right.to_u64(), total_elems)
-            if e1 <= e0 { continue }
-            let r_count = e1 - e0
-            let r_off = checked_add_u64(off, e0 * stride_bytes, "UAV clear rect offset")?
-            let r_bytes = r_count * stride_bytes
-            if fill_b is .Some(b) {
-                let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
-                try { ce.fill_buffer(buf, r_off, r_bytes, b)? } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.FillBuffer { buf, off: r_off, len: r_bytes, byte: b })
-                cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
-            } else {
-                if elem_words == 0u32 {
-                    fail .NotImplemented { message: "ClearUnorderedAccessView buffer format is not supported for non-uniform clears" }
-                }
-                if r_count > std.u32.MAX.to_u64() {
-                    fail .Overflow { message: "ClearUnorderedAccessView element count exceeds u32::MAX" }
-                }
-                let groups = div_ceil_u64(r_count, 64u64, "UAV clear groups")?
-                if groups > MAX_DISPATCH_GROUPS_PER_DIM.to_u64() {
-                    fail .NotImplemented { message: "ClearUnorderedAccessView buffer exceeds single-dispatch limit" }
-                }
-                ensure_clear_pipelines(mut rt)?
-                let pso = if elem_words == 4u32 { rt.clear_cache.buf_u32x4 } else { rt.clear_cache.buf_u32 }
-                let dst_va = checked_add_u64(buf.gpu_address(), r_off, "UAV clear buffer VA")?
-                let params = pack_clear_params(vals, r_count.to_u32(), 0u32, 0u32, 0u32, 0u32)
-                let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
-                let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
-                let tbl = cl.cs_arg_table
-                tbl.set_address(dst_va, 0u32)
-                tbl.set_address(params_va, 1u32)
-                ce.set_pso(pso)
-                ce.set_arg_table(tbl)
-                ce.dispatch_threadgroups(groups.to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32)
-                cl.enc.replay.ops.push(.CsSetPso { pso })
-                cl.enc.replay.ops.push(.ClearBufBind { dst_va, params_va })
-                cl.enc.replay.ops.push(.Dispatch { gx: groups.to_u32(), gy: 1u32, gz: 1u32, tx: 64u32, ty: 1u32, tz: 1u32 })
-                retain_aux_once(mut cl, pso.handle())
-                dispatched_any = true
-            }
-        }
-        if dispatched_any {
-            cl.state.dirty |= DIRTY_CS_ALL
-            cl.enc.cs_arg_table_bound = false
-            cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
-            if cl.state.active_encoder is .Compute(ce) {
-                port_metal4.encoder_barrier_after_encoder_stages(
-                    ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
-                )
-                cl.enc.replay.ops.push(.BarrierAfterEnc { is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE })
-                cl.enc.barrier_emit_count += 1u64
-            }
-        }
-        return
-    }
-
-    let .Some(tex) = res.mtl_texture() else {
-        fail .InvalidCall { message: "ClearUnorderedAccessView resource has no backing Metal object" }
-    }
-    if rdesc.dimension == d3d12_types.DIM_TEXTURE3D {
-        fail .NotImplemented { message: "ClearUnorderedAccessView on 3D textures is not implemented" }
-    }
-    if rdesc.dimension != d3d12_types.DIM_TEXTURE2D || rdesc.sample_count > 1u32 || rdesc.array_size() > 1u32 {
-        fail .NotImplemented { message: "ClearUnorderedAccessView on 1D/array/MSAA textures is not implemented" }
-    }
-    let mip = match uav_desc_opt { .Some(ud) => ud.mip_slice, .None => 0u32 }
-    if mip >= rdesc.resolved_mip_levels() {
-        fail .OutOfBounds { message: "ClearUnorderedAccessView mip_slice $mip out of bounds" }
-    }
-    let fmt_dxgi = match uav_desc_opt { .Some(ud) if ud.format != 0u32 => ud.format, _ => rdesc.format }
-    let fi = d3d12_types.format_info(fmt_dxgi)
-    let use_float_kernel = if is_float {
-        if !(fi.num is .Float | .Unorm | .Snorm) {
-            fail .NotImplemented { message: "ClearUnorderedAccessViewFloat unsupported for format ${fi.name}" }
-        }
-        true
-    } else {
-        if fi.num != .Uint {
-            fail .NotImplemented { message: "ClearUnorderedAccessViewUint unsupported for format ${fi.name}" }
-        }
-        false
-    }
-    let (mw, mh) = target_mip_extent(rdesc, mip.to_u16())
-    let target_tex = if mip == 0u32 && fi.mtl == res.mtl_format() {
-        tex
-    } else {
-        let vt = try {
-            tex.new_view(
-                if fi.mtl != 0u32 { fi.mtl } else { res.mtl_format() },
-                port_metal4.TEXTURE_TYPE_2D, mip, 1u32, 0u32, 1u32,
-                port_metal4.SWIZZLE_IDENTITY, MIN_LOD_UNSET,
-            )?
-        } catch {
-            e => fail err_from_metal(e)
-        }
-        cl.enc.retained_ids.insert(vt.handle().bits())
-        cl.retained_handles.push(vt.handle())
-        vt
-    }
-    ensure_clear_pipelines(mut rt)?
-    let pso = if use_float_kernel { rt.clear_cache.tex2d_f32 } else { rt.clear_cache.tex2d_u32 }
-    let tflags = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
-    let tex_tbl = try {
-        port_metal4.ArgumentTable.new_v2(rt.mtl_dev, 1u32, 1u32, 0u32, tflags, "d3d12-clear-tex-arg-table")?
-    } catch {
-        e => fail err_from_metal(e)
-    }
-    cl.enc.retained_ids.insert(tex_tbl.handle().bits())
-    cl.retained_handles.push(tex_tbl.handle())
-    let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
-    let tid_gpu = target_tex.gpu_resource_id()
-    tex_tbl.set_texture(tid_gpu, 0u32)
-    ce.set_pso(pso)
-    cl.enc.replay.ops.push(.CsSetPso { pso })
-    if rects_cover_full_target(rects, mw, mh) {
-        let params = pack_clear_params(vals, 0u32, mw, mh, 0u32, 0u32)
-        let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
-        tex_tbl.set_address(params_va, 0u32)
-        let gx = div_ceil_u64(mw.to_u64(), 8u64, "UAV clear gx")?
-        let gy = div_ceil_u64(mh.to_u64(), 8u64, "UAV clear gy")?
-        ce.set_arg_table(tex_tbl)
-        ce.dispatch_threadgroups(gx.to_u32(), gy.to_u32(), 1u32, 8u32, 8u32, 1u32)
-        cl.enc.replay.ops.push(.ClearTexBind { tex_id: tid_gpu, params_va })
-        cl.enc.replay.ops.push(.Dispatch { gx: gx.to_u32(), gy: gy.to_u32(), gz: 1u32, tx: 8u32, ty: 8u32, tz: 1u32 })
-    } else {
-        for i in 0u64..rects.len() {
-            let (ox, oy, cw, ch) = clip_clear_rect(rects[i], mw, mh)
-            if cw == 0u32 || ch == 0u32 { continue }
-            let params = pack_clear_params(vals, 0u32, cw, ch, ox, oy)
-            let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
-            tex_tbl.set_address(params_va, 0u32)
-            let gx = div_ceil_u64(cw.to_u64(), 8u64, "UAV clear gx")?
-            let gy = div_ceil_u64(ch.to_u64(), 8u64, "UAV clear gy")?
-            ce.set_arg_table(tex_tbl)
-            ce.dispatch_threadgroups(gx.to_u32(), gy.to_u32(), 1u32, 8u32, 8u32, 1u32)
-            cl.enc.replay.ops.push(.ClearTexBind { tex_id: tid_gpu, params_va })
-            cl.enc.replay.ops.push(.Dispatch { gx: gx.to_u32(), gy: gy.to_u32(), gz: 1u32, tx: 8u32, ty: 8u32, tz: 1u32 })
-        }
-    }
-    retain_aux_once(mut cl, pso.handle())
-    cl.state.dirty |= DIRTY_CS_ALL
-    cl.enc.cs_arg_table_bound = false
-    cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
-    port_metal4.encoder_barrier_after_encoder_stages(
-        ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
-    )
-    cl.enc.replay.ops.push(.BarrierAfterEnc { is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE })
-    cl.enc.barrier_emit_count += 1u64
-}
-
-/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint`.
-pub fn CmdRuntime.clear_uav_uint(
-    mut rt: CmdRuntime,
-    dev: d3d12_resources.D3d12Device,
-    cmd_id: CmdListId,
-    view_gpu: d3d12_resources.GpuDescriptorHandle,
-    view_cpu: d3d12_resources.CpuDescriptorHandle,
-    resource_id: d3d12_resources.ResourceId,
-    values: [u32; 4],
-    rects: [d3d12_types.Rect],
-) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
-    let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "clear_uav_uint")?
-        let _ = rt.ensure_device(dev)?
-        clear_uav_common(mut rt, dev, mut cl, view_gpu, view_cpu, resource_id, values, false, rects)?
-    }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
-}
-
-/// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat`.
-pub fn CmdRuntime.clear_uav_float(
-    mut rt: CmdRuntime,
-    dev: d3d12_resources.D3d12Device,
-    cmd_id: CmdListId,
-    view_gpu: d3d12_resources.GpuDescriptorHandle,
-    view_cpu: d3d12_resources.CpuDescriptorHandle,
-    resource_id: d3d12_resources.ResourceId,
-    values: [f32; 4],
-    rects: [d3d12_types.Rect],
-) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let bits: [u32; 4] = [
-        std.f32.to_bits(values[0]),
-        std.f32.to_bits(values[1]),
-        std.f32.to_bits(values[2]),
-        std.f32.to_bits(values[3]),
-    ]
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
-    let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "clear_uav_float")?
-        let _ = rt.ensure_device(dev)?
-        clear_uav_common(mut rt, dev, mut cl, view_gpu, view_cpu, resource_id, bits, true, rects)?
-    }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 // ---------------------------------------------------------------------------
@@ -3126,11 +2834,12 @@ pub fn CmdRuntime.copy_resource(
     dst_id: d3d12_resources.ResourceId,
     src_id: d3d12_resources.ResourceId,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if dst_id == src_id {
             fail .InvalidArg { message: "CopyResource source and destination must be distinct resources" }
         }
@@ -3146,10 +2855,10 @@ pub fn CmdRuntime.copy_resource(
                 if sd.width != dd.width {
                     fail .InvalidArg { message: "CopyResource buffer widths differ (${sd.width} vs ${dd.width})" }
                 }
-                let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+                let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_BLIT)?
                 try { ce.copy_buffer(sb, 0u64, db, 0u64, sd.width)? } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.CopyBuffer { src: sb, dst: db, src_off: 0u64, dst_off: 0u64, len: sd.width })
-                cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+                rt.cmdlists.slots[idx].value.enc.replay.push(.CopyBuffer { src: sb, dst: db, src_off: 0u64, dst_off: 0u64, len: sd.width })
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_BLIT
             }
             _ => {
                 let .Some(st) = src.mtl_texture() else {
@@ -3167,14 +2876,14 @@ pub fn CmdRuntime.copy_resource(
                 {
                     fail .InvalidArg { message: "CopyResource texture dimensions, mips, slices, or sample counts differ" }
                 }
-                let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+                let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_BLIT)?
                 try { ce.copy_texture_whole(st, dt)? } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.CopyTextureWhole { src: st, dst: dt })
-                cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+                rt.cmdlists.slots[idx].value.enc.replay.push(.CopyTextureWhole { src: st, dst: dt })
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_BLIT
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// `ID3D12GraphicsCommandList::CopyBufferRegion`.
@@ -3188,11 +2897,12 @@ pub fn CmdRuntime.copy_buffer_region(
     src_offset: u64,
     num_bytes: u64,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         let dst = try { dev.get_resource(dst_id)? } catch { e => fail CmdError.from_resource(e) }
         let src = try { dev.get_resource(src_id)? } catch { e => fail CmdError.from_resource(e) }
         let .Some(sb) = src.mtl_buffer() else {
@@ -3207,13 +2917,13 @@ pub fn CmdRuntime.copy_buffer_region(
             if src_id == dst_id && src_offset < dst_end && dst_offset < src_end {
                 fail .InvalidArg { message: "CopyBufferRegion forbids overlapping ranges within the same buffer" }
             }
-            let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
+            let ce = ensure_compute_encoder(dev, mut rt.cmdlists.slots[idx].value, port_metal4.STAGE_BLIT)?
             try { ce.copy_buffer(sb, src_offset, db, dst_offset, num_bytes)? } catch { e => fail err_from_metal(e) }
-            cl.enc.replay.ops.push(.CopyBuffer { src: sb, dst: db, src_off: src_offset, dst_off: dst_offset, len: num_bytes })
-            cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
+            rt.cmdlists.slots[idx].value.enc.replay.push(.CopyBuffer { src: sb, dst: db, src_off: src_offset, dst_off: dst_offset, len: num_bytes })
+            rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_BLIT
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 @derive(Copy, Eq)
@@ -3680,10 +3390,10 @@ pub fn CmdRuntime.resolve_subresource_live(
         }
         cl.enc.barrier_emit_count += flush_pending_barriers_rec(.Render(re), mut cl.enc.pending_barrier, false, mut cl.enc.replay)
         port_metal4.encoder_barrier_after_stages(re.handle(), STAGE_MASK_RENDER, STAGE_MASK_ALL, vis)
-        cl.enc.replay.ops.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
+        cl.enc.replay.push(.BarrierAfterStages { is_compute: false, after: STAGE_MASK_RENDER, before: STAGE_MASK_ALL, vis })
         cl.enc.barrier_emit_count += 1u64
         re.end()
-        cl.enc.replay.ops.push(.EndEncoder)
+        cl.enc.replay.push(.EndEncoder)
         port_metal4.release(re.handle())
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
@@ -3754,7 +3464,7 @@ priv fn fetch_gfx_pso_snapshot(
 const INLINE_ROOT_ARG_BYTES: u64 = 256
 
 priv fn upload_graphics_root_args(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     mut cl: GraphicsCommandList,
 ) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
     let len = cl.state.graphics_root.required_bytes()
@@ -3763,7 +3473,7 @@ priv fn upload_graphics_root_args(
         let _ = try { d3d12_pipeline.pack_root_arguments(cl.state.graphics_root, mut stack_buf, 0u64)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        let va = alloc_cmd_upload(mut rt, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
+        let va = alloc_cmd_upload(mut scratch, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
         cl.state.graphics_root.mark_clean()
         return va
     }
@@ -3771,7 +3481,37 @@ priv fn upload_graphics_root_args(
     let up_res: Result<u64, CmdError> = if rstate.slot_plan.is_none() {
         .Err(.InvalidArg { message: "cannot pack root arguments: no root signature bound" })
     } else {
-        try alloc_cmd_upload(mut rt, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
+        try alloc_cmd_upload(mut scratch, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
+    }
+    if up_res.is_ok() {
+        rstate.mark_clean()
+    }
+    cl.state.graphics_root = rstate
+    match up_res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn upload_graphics_root_args_direct(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let len = cl.state.graphics_root.required_bytes()
+    if len <= INLINE_ROOT_ARG_BYTES {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let _ = try { d3d12_pipeline.pack_root_arguments(cl.state.graphics_root, mut stack_buf, 0u64)? } catch {
+            e => fail CmdError.from_pipeline(e)
+        }
+        let va = alloc_cmd_upload_direct(mut scratch, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
+        cl.state.graphics_root.mark_clean()
+        return va
+    }
+    let rstate = std.mem.replace(mut cl.state.graphics_root, d3d12_pipeline.RootBindingState.new())
+    let up_res: Result<u64, CmdError> = if rstate.slot_plan.is_none() {
+        .Err(.InvalidArg { message: "cannot pack root arguments: no root signature bound" })
+    } else {
+        try alloc_cmd_upload_direct(mut scratch, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
     }
     if up_res.is_ok() {
         rstate.mark_clean()
@@ -3784,7 +3524,7 @@ priv fn upload_graphics_root_args(
 }
 
 priv fn upload_compute_root_args(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     mut cl: GraphicsCommandList,
 ) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
     let len = cl.state.compute_root.required_bytes()
@@ -3793,7 +3533,7 @@ priv fn upload_compute_root_args(
         let _ = try { d3d12_pipeline.pack_root_arguments(cl.state.compute_root, mut stack_buf, 0u64)? } catch {
             e => fail CmdError.from_pipeline(e)
         }
-        let va = alloc_cmd_upload(mut rt, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
+        let va = alloc_cmd_upload(mut scratch, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
         cl.state.compute_root.mark_clean()
         return va
     }
@@ -3801,7 +3541,37 @@ priv fn upload_compute_root_args(
     let up_res: Result<u64, CmdError> = if rstate.slot_plan.is_none() {
         .Err(.InvalidArg { message: "cannot pack root arguments: no root signature bound" })
     } else {
-        try alloc_cmd_upload(mut rt, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
+        try alloc_cmd_upload(mut scratch, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
+    }
+    if up_res.is_ok() {
+        rstate.mark_clean()
+    }
+    cl.state.compute_root = rstate
+    match up_res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn upload_compute_root_args_direct(
+    mut scratch: ScratchState,
+    mut cl: GraphicsCommandList,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let len = cl.state.compute_root.required_bytes()
+    if len <= INLINE_ROOT_ARG_BYTES {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let _ = try { d3d12_pipeline.pack_root_arguments(cl.state.compute_root, mut stack_buf, 0u64)? } catch {
+            e => fail CmdError.from_pipeline(e)
+        }
+        let va = alloc_cmd_upload_direct(mut scratch, mut cl, stack_buf[0u64..len], d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)?
+        cl.state.compute_root.mark_clean()
+        return va
+    }
+    let rstate = std.mem.replace(mut cl.state.compute_root, d3d12_pipeline.RootBindingState.new())
+    let up_res: Result<u64, CmdError> = if rstate.slot_plan.is_none() {
+        .Err(.InvalidArg { message: "cannot pack root arguments: no root signature bound" })
+    } else {
+        try alloc_cmd_upload_direct(mut scratch, mut cl, rstate.image(), d3d12_pipeline.ROOT_ARGUMENT_BUFFER_ALIGN)
     }
     if up_res.is_ok() {
         rstate.mark_clean()
@@ -3827,7 +3597,7 @@ priv fn clamp_scissor(r: d3d12_types.Rect, pass_w: u32, pass_h: u32) -> port_met
 }
 
 priv fn prepare_graphics_draw(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     dev: d3d12_resources.D3d12Device,
     psos: d3d12_pipeline.PipelineStore,
     mut cl: GraphicsCommandList,
@@ -3889,26 +3659,32 @@ priv fn prepare_graphics_draw(
     }
 
     let tbl = cl.gfx_arg_table
-    let arg_changed = (dirty & (DIRTY_GFX_HEAPS | DIRTY_GFX_VBS)) != 0u32
+    let arg_changed = (dirty & DIRTY_GFX_HEAPS) != 0u32
     if (dirty & DIRTY_GFX_HEAPS) != 0u32 {
         d3d12_pipeline.bind_descriptor_heaps(tbl, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
-        cl.enc.replay.ops.push(.GfxBindHeaps { cbv_va: cl.state.cbv_srv_uav_heap_va, smp_va: cl.state.sampler_heap_va })
+        cl.enc.replay.push(.GfxBindHeaps { cbv_va: cl.state.cbv_srv_uav_heap_va, smp_va: cl.state.sampler_heap_va })
     }
     if cl.state.graphics_root.slot_plan.is_some()
         && (cl.state.graphics_root.dirty || cl.state.graphics_root_va == 0u64)
     {
-        let va = upload_graphics_root_args(mut rt, mut cl)?
+        let va = upload_graphics_root_args(mut scratch, mut cl)?
         cl.state.graphics_root_va = va
         d3d12_pipeline.bind_argument_buffer(tbl, va)
-        cl.enc.replay.ops.push(.GfxBindRoot { root_va: va })
+        cl.enc.replay.push(.GfxBindRoot { root_va: va })
         arg_changed = true
     } else if cl.state.graphics_root_va != 0u64 && (dirty & DIRTY_GFX_ROOT) != 0u32 {
         d3d12_pipeline.bind_argument_buffer(tbl, cl.state.graphics_root_va)
-        cl.enc.replay.ops.push(.GfxBindRoot { root_va: cl.state.graphics_root_va })
+        cl.enc.replay.push(.GfxBindRoot { root_va: cl.state.graphics_root_va })
         arg_changed = true
     }
     if (dirty & DIRTY_GFX_VBS) != 0u32 {
-        for slot in 0u32..MAX_IA_VERTEX_SLOTS {
+        let mask: u16 = cl.enc.dirty_vb_mask
+        if (dirty & DIRTY_GFX_PSO) != 0u32 {
+            mask |= cl.enc.nonzero_vb_mask | (snap.vertex_slots_mask & 0xFFFFu32).to_u16()
+        }
+        while mask != 0u16 {
+            let slot = std.u16.trailing_zeros(mask).to_u32()
+            mask &= mask - 1u16
             let vb = cl.state.vertex_buffers[slot.to_u64()]
             let wanted = (snap.vertex_slots_mask & (1u32 << slot)) != 0u32
             if wanted || vb.buffer_location != 0u64 {
@@ -3917,22 +3693,24 @@ priv fn prepare_graphics_draw(
                 } catch {
                     e => fail CmdError.from_pipeline(e)
                 }
-                cl.enc.replay.ops.push(.GfxBindVb { slot, addr: vb.buffer_location, stride: vb.stride_in_bytes.to_u64() })
+                cl.enc.replay.push(.GfxBindVb { slot, addr: vb.buffer_location, stride: vb.stride_in_bytes.to_u64() })
+                arg_changed = true
             }
         }
+        cl.enc.dirty_vb_mask = 0u16
     }
     if arg_changed || !cl.enc.gfx_arg_table_bound {
         re.set_arg_table(tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
-        cl.enc.replay.ops.push(.GfxSetArgTable)
+        cl.enc.replay.push(.GfxSetArgTable)
         cl.enc.gfx_arg_table_bound = true
     }
 
     if (dirty & DIRTY_GFX_PSO) != 0u32 {
         re.set_pso(snap.pso)
-        cl.enc.replay.ops.push(.GfxSetPso { pso: snap.pso })
+        cl.enc.replay.push(.GfxSetPso { pso: snap.pso })
         if !snap.dss.is_null() {
             re.set_depth_stencil(snap.dss)
-            cl.enc.replay.ops.push(.GfxSetDss { dss: snap.dss })
+            cl.enc.replay.push(.GfxSetDss { dss: snap.dss })
             retain_aux_once(mut cl, snap.dss.handle())
         }
         retain_aux_once(mut cl, snap.pso.handle())
@@ -3963,20 +3741,20 @@ priv fn prepare_graphics_draw(
     if (dirty & DIRTY_GFX_BLEND_FACTOR) != 0u32 {
         let bf = cl.state.blend_factor
         re.set_blend_color(bf[0], bf[1], bf[2], bf[3])
-        cl.enc.replay.ops.push(.GfxSetBlendColor { r: bf[0], g: bf[1], b: bf[2], a: bf[3] })
+        cl.enc.replay.push(.GfxSetBlendColor { r: bf[0], g: bf[1], b: bf[2], a: bf[3] })
     }
     if (dirty & DIRTY_GFX_STENCIL_REF) != 0u32 {
         if cl.state.separate_stencil_ref {
             re.set_stencil_ref_sep(cl.state.stencil_ref, cl.state.back_stencil_ref)
-            cl.enc.replay.ops.push(.GfxSetStencilRefSep { front: cl.state.stencil_ref, back: cl.state.back_stencil_ref })
+            cl.enc.replay.push(.GfxSetStencilRefSep { front: cl.state.stencil_ref, back: cl.state.back_stencil_ref })
         } else {
             re.set_stencil_ref(cl.state.stencil_ref)
-            cl.enc.replay.ops.push(.GfxSetStencilRef { val: cl.state.stencil_ref })
+            cl.enc.replay.push(.GfxSetStencilRef { val: cl.state.stencil_ref })
         }
     }
     if cl.state.depth_bounds_set && (dirty & DIRTY_GFX_DEPTH_BOUNDS) != 0u32 {
         re.set_depth_bounds(cl.state.depth_bounds_min, cl.state.depth_bounds_max)
-        cl.enc.replay.ops.push(.GfxSetDepthBounds { min_b: cl.state.depth_bounds_min, max_b: cl.state.depth_bounds_max })
+        cl.enc.replay.push(.GfxSetDepthBounds { min_b: cl.state.depth_bounds_min, max_b: cl.state.depth_bounds_max })
     }
     cl.state.dirty &= std.u32.MAX ^ DIRTY_GFX_ALL
     .Some((re, mtl_prim))
@@ -3993,24 +3771,123 @@ pub fn CmdRuntime.draw_instanced(
     start_vertex_location: u32,
     start_instance_location: u32,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "draw_instanced")?
-        let _ = rt.ensure_device(dev)?
-        if !cl.state.predication.cpu_skip && vertex_count_per_instance > 0u32 && instance_count > 0u32 {
-            if prepare_graphics_draw(mut rt, dev, psos, mut cl)? is .Some((re, prim)) {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "draw_instanced")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && vertex_count_per_instance > 0u32 && instance_count > 0u32 {
+            if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
                 re.draw_instanced(prim, start_vertex_location, vertex_count_per_instance, instance_count, start_instance_location)
-                cl.enc.replay.ops.push(.DrawInstanced {
-                    prim, start_v: start_vertex_location, v_cnt: vertex_count_per_instance,
-                    inst_cnt: instance_count, start_i: start_instance_location,
-                })
-                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+                if rt.cmdlists.slots[idx].value.enc.replay.enabled {
+                    rt.cmdlists.slots[idx].value.enc.replay.ops.push(.DrawInstanced {
+                        prim, start_v: start_vertex_location, v_cnt: vertex_count_per_instance,
+                        inst_cnt: instance_count, start_i: start_instance_location,
+                    })
+                } else {
+                    rt.cmdlists.slots[idx].value.enc.replay.omitted = true
+                }
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_RENDER
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+/// Same as `draw_instanced`, pre-uploading dirty graphics root arguments via
+/// cached `cur_upload_cpu_ptr` (`port_guest_mem.GuestMemSys.write_from`) so
+/// steady-state dirty-root draws avoid both `Buffer.write` and `Buffer.gpu_address`
+/// `Metal4Ffi` calls.
+pub fn CmdRuntime.draw_instanced_direct(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    vertex_count_per_instance: u32,
+    instance_count: u32,
+    start_vertex_location: u32,
+    start_instance_location: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "draw_instanced")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && vertex_count_per_instance > 0u32 && instance_count > 0u32 {
+            if rt.cmdlists.slots[idx].value.state.graphics_root.slot_plan.is_some()
+                && (rt.cmdlists.slots[idx].value.state.graphics_root.dirty || rt.cmdlists.slots[idx].value.state.graphics_root_va == 0u64)
+            {
+                let va = upload_graphics_root_args_direct(mut rt.scratch, mut rt.cmdlists.slots[idx].value)?
+                rt.cmdlists.slots[idx].value.state.graphics_root_va = va
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
+            }
+            if prepare_graphics_draw(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)? is .Some((re, prim)) {
+                re.draw_instanced(prim, start_vertex_location, vertex_count_per_instance, instance_count, start_instance_location)
+                if rt.cmdlists.slots[idx].value.enc.replay.enabled {
+                    rt.cmdlists.slots[idx].value.enc.replay.ops.push(.DrawInstanced {
+                        prim, start_v: start_vertex_location, v_cnt: vertex_count_per_instance,
+                        inst_cnt: instance_count, start_i: start_instance_location,
+                    })
+                } else {
+                    rt.cmdlists.slots[idx].value.enc.replay.omitted = true
+                }
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_RENDER
+            }
+        }
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+priv fn draw_indexed_body(
+    mut scratch: ScratchState,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    mut cl: GraphicsCommandList,
+    index_count_per_instance: u32,
+    instance_count: u32,
+    start_index_location: u32,
+    base_vertex_location: i32,
+    start_instance_location: u32,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if !cl.state.has_index_buffer {
+        fail .InvalidCall { message: "DrawIndexedInstanced requires a bound index buffer" }
+    }
+    let ib = cl.state.index_buffer
+    let .Some(ifmt) = d3d12_types.index_format(ib.format) else {
+        fail .InvalidArg { message: "invalid bound index buffer format ${ib.format}" }
+    }
+    let end_idx = checked_add_u64(start_index_location.to_u64(), index_count_per_instance.to_u64(), "index range")?
+    let req_bytes = checked_mul_u64(end_idx, ifmt.size.to_u64(), "index range bytes")?
+    if req_bytes > ib.size_in_bytes.to_u64() {
+        fail .OutOfBounds { message: "DrawIndexedInstanced range ($req_bytes B) exceeds index buffer (${ib.size_in_bytes} B)" }
+    }
+    let byte_off = checked_mul_u64(start_index_location.to_u64(), ifmt.size.to_u64(), "index byte offset")?
+    let idx_addr = checked_add_u64(ib.buffer_location, byte_off, "index buffer GPU address")?
+    if (idx_addr % ifmt.size.to_u64()) != 0u64 {
+        fail .InvalidArg { message: "index buffer GPU address must be ${ifmt.size}-byte aligned" }
+    }
+    let idx_len = ib.size_in_bytes.to_u64() - byte_off
+    if prepare_graphics_draw(mut scratch, dev, psos, mut cl)? is .Some((re, prim)) {
+        re.draw_indexed_instanced(
+            prim, index_count_per_instance, ifmt.mtl,
+            idx_addr, idx_len,
+            instance_count, base_vertex_location, start_instance_location,
+        )
+        if cl.enc.replay.enabled {
+            cl.enc.replay.push_draw_indexed(ReplayDrawIndexed {
+                prim, index_count: index_count_per_instance, index_type: ifmt.mtl,
+                base_vertex: base_vertex_location, instance_count,
+                start_instance: start_instance_location, index_addr: idx_addr, index_len: idx_len,
+            })
+        } else {
+            cl.enc.replay.omitted = true
+        }
+        cl.enc.enc_written_stages |= STAGE_MASK_RENDER
+    }
 }
 
 /// `ID3D12GraphicsCommandList::DrawIndexedInstanced`.
@@ -4025,51 +3902,62 @@ pub fn CmdRuntime.draw_indexed_instanced(
     base_vertex_location: i32,
     start_instance_location: u32,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "draw_indexed_instanced")?
-        let _ = rt.ensure_device(dev)?
-        if !cl.state.predication.cpu_skip && index_count_per_instance > 0u32 && instance_count > 0u32 {
-            if !cl.state.has_index_buffer {
-                fail .InvalidCall { message: "DrawIndexedInstanced requires a bound index buffer" }
-            }
-            let ib = cl.state.index_buffer
-            let .Some(ifmt) = d3d12_types.index_format(ib.format) else {
-                fail .InvalidArg { message: "invalid bound index buffer format ${ib.format}" }
-            }
-            let end_idx = checked_add_u64(start_index_location.to_u64(), index_count_per_instance.to_u64(), "index range")?
-            let req_bytes = checked_mul_u64(end_idx, ifmt.size.to_u64(), "index range bytes")?
-            if req_bytes > ib.size_in_bytes.to_u64() {
-                fail .OutOfBounds { message: "DrawIndexedInstanced range ($req_bytes B) exceeds index buffer (${ib.size_in_bytes} B)" }
-            }
-            let byte_off = checked_mul_u64(start_index_location.to_u64(), ifmt.size.to_u64(), "index byte offset")?
-            let idx_addr = checked_add_u64(ib.buffer_location, byte_off, "index buffer GPU address")?
-            if (idx_addr % ifmt.size.to_u64()) != 0u64 {
-                fail .InvalidArg { message: "index buffer GPU address must be ${ifmt.size}-byte aligned" }
-            }
-            let idx_len = ib.size_in_bytes.to_u64() - byte_off
-            if prepare_graphics_draw(mut rt, dev, psos, mut cl)? is .Some((re, prim)) {
-                re.draw_indexed_instanced(
-                    prim, index_count_per_instance, ifmt.mtl,
-                    idx_addr, idx_len,
-                    instance_count, base_vertex_location, start_instance_location,
-                )
-                cl.enc.replay.push_draw_indexed(ReplayDrawIndexed {
-                    prim, index_count: index_count_per_instance, index_type: ifmt.mtl,
-                    base_vertex: base_vertex_location, instance_count,
-                    start_instance: start_instance_location, index_addr: idx_addr, index_len: idx_len,
-                })
-                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
-            }
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "draw_indexed_instanced")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && index_count_per_instance > 0u32 && instance_count > 0u32 {
+            draw_indexed_body(
+                mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value,
+                index_count_per_instance, instance_count, start_index_location, base_vertex_location, start_instance_location,
+            )?
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+/// Same as `draw_indexed_instanced`, pre-uploading dirty graphics root arguments
+/// via cached `cur_upload_cpu_ptr` (`port_guest_mem.GuestMemSys.write_from`).
+pub fn CmdRuntime.draw_indexed_instanced_direct(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    index_count_per_instance: u32,
+    instance_count: u32,
+    start_index_location: u32,
+    base_vertex_location: i32,
+    start_instance_location: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "draw_indexed_instanced")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && index_count_per_instance > 0u32 && instance_count > 0u32 {
+            if rt.cmdlists.slots[idx].value.state.graphics_root.slot_plan.is_some()
+                && (rt.cmdlists.slots[idx].value.state.graphics_root.dirty || rt.cmdlists.slots[idx].value.state.graphics_root_va == 0u64)
+            {
+                let va = upload_graphics_root_args_direct(mut rt.scratch, mut rt.cmdlists.slots[idx].value)?
+                rt.cmdlists.slots[idx].value.state.graphics_root_va = va
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_ROOT
+            }
+            draw_indexed_body(
+                mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value,
+                index_count_per_instance, instance_count, start_index_location, base_vertex_location, start_instance_location,
+            )?
+        }
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 priv fn prepare_compute_dispatch(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     dev: d3d12_resources.D3d12Device,
     psos: d3d12_pipeline.PipelineStore,
     mut cl: GraphicsCommandList,
@@ -4089,29 +3977,29 @@ priv fn prepare_compute_dispatch(
     let arg_changed = (dirty & DIRTY_CS_HEAPS) != 0u32
     if (dirty & DIRTY_CS_HEAPS) != 0u32 {
         d3d12_pipeline.bind_descriptor_heaps(tbl, cl.state.cbv_srv_uav_heap_va, cl.state.sampler_heap_va)
-        cl.enc.replay.ops.push(.CsBindHeaps { cbv_va: cl.state.cbv_srv_uav_heap_va, smp_va: cl.state.sampler_heap_va })
+        cl.enc.replay.push(.CsBindHeaps { cbv_va: cl.state.cbv_srv_uav_heap_va, smp_va: cl.state.sampler_heap_va })
     }
     if cl.state.compute_root.slot_plan.is_some()
         && (cl.state.compute_root.dirty || cl.state.compute_root_va == 0u64)
     {
-        let va = upload_compute_root_args(mut rt, mut cl)?
+        let va = upload_compute_root_args(mut scratch, mut cl)?
         cl.state.compute_root_va = va
         d3d12_pipeline.bind_argument_buffer(tbl, va)
-        cl.enc.replay.ops.push(.CsBindRoot { root_va: va })
+        cl.enc.replay.push(.CsBindRoot { root_va: va })
         arg_changed = true
     } else if cl.state.compute_root_va != 0u64 && (dirty & DIRTY_CS_ROOT) != 0u32 {
         d3d12_pipeline.bind_argument_buffer(tbl, cl.state.compute_root_va)
-        cl.enc.replay.ops.push(.CsBindRoot { root_va: cl.state.compute_root_va })
+        cl.enc.replay.push(.CsBindRoot { root_va: cl.state.compute_root_va })
         arg_changed = true
     }
     if arg_changed || !cl.enc.cs_arg_table_bound {
         ce.set_arg_table(tbl)
-        cl.enc.replay.ops.push(.CsSetArgTable)
+        cl.enc.replay.push(.CsSetArgTable)
         cl.enc.cs_arg_table_bound = true
     }
     if (dirty & DIRTY_CS_PSO) != 0u32 {
         ce.set_pso(mtl_pso)
-        cl.enc.replay.ops.push(.CsSetPso { pso: mtl_pso })
+        cl.enc.replay.push(.CsSetPso { pso: mtl_pso })
         retain_aux_once(mut cl, mtl_pso.handle())
     }
     cl.state.dirty &= std.u32.MAX ^ DIRTY_CS_ALL
@@ -4128,13 +4016,14 @@ pub fn CmdRuntime.dispatch(
     thread_group_count_y: u32,
     thread_group_count_z: u32,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "dispatch")?
-        let _ = rt.ensure_device(dev)?
-        if !cl.state.predication.cpu_skip
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "dispatch")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip
             && thread_group_count_x > 0u32
             && thread_group_count_y > 0u32
             && thread_group_count_z > 0u32
@@ -4145,19 +4034,78 @@ pub fn CmdRuntime.dispatch(
             {
                 fail .InvalidArg { message: "Dispatch thread group count exceeds $MAX_DISPATCH_GROUPS_PER_DIM" }
             }
-            let (ce, tg) = prepare_compute_dispatch(mut rt, dev, psos, mut cl)?
+            let (ce, tg) = prepare_compute_dispatch(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)?
             ce.dispatch_threadgroups(
                 thread_group_count_x, thread_group_count_y, thread_group_count_z,
                 tg[0], tg[1], tg[2],
             )
-            cl.enc.replay.ops.push(.Dispatch {
-                gx: thread_group_count_x, gy: thread_group_count_y, gz: thread_group_count_z,
-                tx: tg[0], ty: tg[1], tz: tg[2],
-            })
-            cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            if rt.cmdlists.slots[idx].value.enc.replay.enabled {
+                rt.cmdlists.slots[idx].value.enc.replay.ops.push(.Dispatch {
+                    gx: thread_group_count_x, gy: thread_group_count_y, gz: thread_group_count_z,
+                    tx: tg[0], ty: tg[1], tz: tg[2],
+                })
+            } else {
+                rt.cmdlists.slots[idx].value.enc.replay.omitted = true
+            }
+            rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
+}
+
+/// Same as `dispatch`, pre-uploading dirty compute root arguments via cached
+/// `cur_upload_cpu_ptr` (`port_guest_mem.GuestMemSys.write_from`).
+pub fn CmdRuntime.dispatch_direct(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: CmdListId,
+    thread_group_count_x: u32,
+    thread_group_count_y: u32,
+    thread_group_count_z: u32,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let res = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "dispatch")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip
+            && thread_group_count_x > 0u32
+            && thread_group_count_y > 0u32
+            && thread_group_count_z > 0u32
+        {
+            if thread_group_count_x > MAX_DISPATCH_GROUPS_PER_DIM
+                || thread_group_count_y > MAX_DISPATCH_GROUPS_PER_DIM
+                || thread_group_count_z > MAX_DISPATCH_GROUPS_PER_DIM
+            {
+                fail .InvalidArg { message: "Dispatch thread group count exceeds $MAX_DISPATCH_GROUPS_PER_DIM" }
+            }
+            if rt.cmdlists.slots[idx].value.state.compute_root.slot_plan.is_some()
+                && (rt.cmdlists.slots[idx].value.state.compute_root.dirty || rt.cmdlists.slots[idx].value.state.compute_root_va == 0u64)
+            {
+                let va = upload_compute_root_args_direct(mut rt.scratch, mut rt.cmdlists.slots[idx].value)?
+                rt.cmdlists.slots[idx].value.state.compute_root_va = va
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_CS_ROOT
+            }
+            let (ce, tg) = prepare_compute_dispatch(mut rt.scratch, dev, psos, mut rt.cmdlists.slots[idx].value)?
+            ce.dispatch_threadgroups(
+                thread_group_count_x, thread_group_count_y, thread_group_count_z,
+                tg[0], tg[1], tg[2],
+            )
+            if rt.cmdlists.slots[idx].value.enc.replay.enabled {
+                rt.cmdlists.slots[idx].value.enc.replay.ops.push(.Dispatch {
+                    gx: thread_group_count_x, gy: thread_group_count_y, gz: thread_group_count_z,
+                    tx: tg[0], ty: tg[1], tz: tg[2],
+                })
+            } else {
+                rt.cmdlists.slots[idx].value.enc.replay.omitted = true
+            }
+            rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+        }
+    }
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 // ---------------------------------------------------------------------------
@@ -4238,17 +4186,17 @@ pub fn CmdRuntime.write_timestamp(
                         index,
                     )?
                 } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.WriteTimestamp { target: 2u32, heap, index })
+                cl.enc.replay.push(.WriteTimestamp { target: 2u32, heap, index })
             }
             .Compute(ce) => {
                 try {
                     ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, index)?
                 } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.WriteTimestamp { target: 1u32, heap, index })
+                cl.enc.replay.push(.WriteTimestamp { target: 1u32, heap, index })
             }
             .None => {
                 try { cl.cb.write_timestamp(heap, index)? } catch { e => fail err_from_metal(e) }
-                cl.enc.replay.ops.push(.WriteTimestamp { target: 0u32, heap, index })
+                cl.enc.replay.push(.WriteTimestamp { target: 0u32, heap, index })
             }
         }
     }
@@ -4303,7 +4251,7 @@ pub fn CmdRuntime.resolve_counter_heap(
                     port_metal4.Fence.null(),
                 )?
             } catch { e => fail err_from_metal(e) }
-            cl.enc.replay.ops.push(.ResolveCounterHeap { heap, start: start_index, count: num_queries, dst_va, dst_len })
+            cl.enc.replay.push(.ResolveCounterHeap { heap, start: start_index, count: num_queries, dst_va, dst_len })
             cl.enc.pending_barrier.merge(PendingBarrier {
                 after_stages: STAGE_MASK_ALL
                 before_stages: STAGE_MASK_ALL
@@ -4349,7 +4297,7 @@ pub fn CmdRuntime.begin_occlusion_query(
             && cl.enc.open_vis_type == port_metal4.VISIBILITY_TYPE_RESET
         {
             re.set_visibility_mode(visibility_mode, byte_offset)
-            cl.enc.replay.ops.push(.SetVisibilityMode { mode: visibility_mode, offset: byte_offset })
+            cl.enc.replay.push(.SetVisibilityMode { mode: visibility_mode, offset: byte_offset })
             cl.enc.active_vis_opened = true
         } else {
             end_active_encoder_raw(mut cl.state, mut cl.enc)
@@ -4378,14 +4326,14 @@ pub fn CmdRuntime.end_occlusion_query(
         let vis_off = cl.enc.active_vis_offset
         if cl.state.active_encoder is .Render(re) && was_active && was_opened {
             re.set_visibility_mode(port_metal4.VISIBILITY_MODE_DISABLED, 0u64)
-            cl.enc.replay.ops.push(.SetVisibilityMode { mode: port_metal4.VISIBILITY_MODE_DISABLED, offset: 0u64 })
+            cl.enc.replay.push(.SetVisibilityMode { mode: port_metal4.VISIBILITY_MODE_DISABLED, offset: 0u64 })
         }
         cl.enc.active_vis_mode = port_metal4.VISIBILITY_MODE_DISABLED
         cl.enc.active_vis_opened = false
         if was_active && !was_opened && !vis_buf.is_null() {
             let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_BLIT)?
             try { ce.fill_buffer(vis_buf, vis_off, 8u64, 0u8)? } catch { e => fail err_from_metal(e) }
-            cl.enc.replay.ops.push(.FillBuffer { buf: vis_buf, off: vis_off, len: 8u64, byte: 0u8 })
+            cl.enc.replay.push(.FillBuffer { buf: vis_buf, off: vis_off, len: 8u64, byte: 0u8 })
             cl.enc.enc_written_stages |= port_metal4.STAGE_BLIT
         }
     }
@@ -4511,7 +4459,7 @@ pub fn CmdRuntime.begin_ext_render_encoder(
         if cl.state.predication.cpu_skip {
             .None
         } else {
-            match prepare_graphics_draw(mut rt, dev, psos, mut cl)? {
+            match prepare_graphics_draw(mut rt.scratch, dev, psos, mut cl)? {
                 .None => .None
                 .Some((re, prim)) => {
                     let (has_ib, itype, iaddr, ilen) = if cl.state.has_index_buffer {
@@ -4602,7 +4550,7 @@ pub fn CmdRuntime.begin_ext_compute_dispatch(
         if cl.state.predication.cpu_skip {
             .None
         } else {
-            let (ce, tg) = prepare_compute_dispatch(mut rt, dev, psos, mut cl)?
+            let (ce, tg) = prepare_compute_dispatch(mut rt.scratch, dev, psos, mut cl)?
             .Some(PreparedIndirectDispatch { encoder: ce, threadgroup_size: tg })
         }
     }
@@ -4737,25 +4685,25 @@ pub fn CmdRuntime.set_pipeline_state_mesh(
     cmd_id: CmdListId,
     pso_id: d3d12_pipeline.MeshPsoId,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "set_pipeline_state_mesh")?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "set_pipeline_state_mesh")?
         if !pso_id.is_valid() {
             fail .InvalidArg { message: "invalid MeshPsoId" }
         }
-        let same = cl.enc.active_mesh_pso is .Some(cur) && cur == pso_id
-        cl.state.active_pso = .None
-        cl.state.pipeline_kind = .None
+        let same = rt.cmdlists.slots[idx].value.enc.active_mesh_pso is .Some(cur) && cur == pso_id
+        rt.cmdlists.slots[idx].value.state.active_pso = .None
+        rt.cmdlists.slots[idx].value.state.pipeline_kind = .None
         if !same {
-            cl.enc.active_mesh_pso = .Some(pso_id)
-            cl.enc.mesh_pso_dirty = true
-            cl.enc.mesh_arg_table_bound = false
-            cl.state.dirty |= DIRTY_GFX_RASTER | DIRTY_GFX_ROOT | DIRTY_GFX_HEAPS
+            rt.cmdlists.slots[idx].value.enc.active_mesh_pso = .Some(pso_id)
+            rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = true
+            rt.cmdlists.slots[idx].value.enc.mesh_arg_table_bound = false
+            rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_RASTER | DIRTY_GFX_ROOT | DIRTY_GFX_HEAPS
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Return the currently bound `MeshPsoId` on `cmd_id`, if any.
@@ -4782,7 +4730,7 @@ priv fn validate_mesh_dispatch_dims(x: u32, y: u32, z: u32) fails { CmdError } {
 }
 
 priv fn apply_mesh_render_state(
-    mut rt: CmdRuntime,
+    mut scratch: ScratchState,
     dev: d3d12_resources.D3d12Device,
     mut cl: GraphicsCommandList,
     pso: port_metal4.RenderPipeline,
@@ -4832,7 +4780,7 @@ priv fn apply_mesh_render_state(
     if cl.state.graphics_root.slot_plan.is_some()
         && (cl.state.graphics_root.dirty || cl.state.graphics_root_va == 0u64)
     {
-        let va = upload_graphics_root_args(mut rt, mut cl)?
+        let va = upload_graphics_root_args(mut scratch, mut cl)?
         cl.state.graphics_root_va = va
         d3d12_pipeline.bind_argument_buffer(tbl, va)
         arg_changed = true
@@ -4916,24 +4864,25 @@ pub fn CmdRuntime.dispatch_mesh_live(
     thread_group_count_y: u32,
     thread_group_count_z: u32,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "dispatch_mesh_live")?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "dispatch_mesh_live")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         validate_mesh_dispatch_dims(thread_group_count_x, thread_group_count_y, thread_group_count_z)?
-        let .Some(pso_id) = cl.enc.active_mesh_pso else {
+        let .Some(pso_id) = rt.cmdlists.slots[idx].value.enc.active_mesh_pso else {
             fail .InvalidCall { message: "DispatchMesh requires a bound mesh pipeline state" }
         }
         let snap = fetch_mesh_pso_snapshot(psos, pso_id)?
-        if !cl.state.predication.cpu_skip
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip
             && thread_group_count_x > 0u32
             && thread_group_count_y > 0u32
             && thread_group_count_z > 0u32
         {
             if apply_mesh_render_state(
-                mut rt, dev, mut cl,
+                mut rt.scratch, dev, mut rt.cmdlists.slots[idx].value,
                 snap.pso, snap.dss, .Some(snap.raster), snap.sample_count,
                 snap.has_amplification, snap.object_tg_mem_len, false,
             )? is .Some(re) {
@@ -4945,12 +4894,12 @@ pub fn CmdRuntime.dispatch_mesh_live(
                 }
                 let mesh_tg = port_metal4.Size3 { x: snap.mesh_threads[0], y: snap.mesh_threads[1], z: snap.mesh_threads[2] }
                 try { re.draw_mesh_threadgroups(grid, obj_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
-                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
-                cl.enc.has_unreplayable_ext = true
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_RENDER
+                rt.cmdlists.slots[idx].value.enc.has_unreplayable_ext = true
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Live `drawMeshThreadgroups` using an explicit raw `RenderPipeline` handle.
@@ -4968,34 +4917,35 @@ pub fn CmdRuntime.dispatch_mesh_raw(
     object_tg_mem_len: u32,
     keep: [port_metal4.MtlHandle],
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let res = try {
-        require_open(cl)?
-        require_direct(cl, "dispatch_mesh_raw")?
-        let _ = rt.ensure_device(dev)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_direct(rt.cmdlists.slots[idx].value, "dispatch_mesh_raw")?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
         if pso.is_null() {
             fail .InvalidArg { message: "dispatch_mesh_raw requires a non-null RenderPipeline" }
         }
         validate_mesh_dispatch_dims(grid.x, grid.y, grid.z)?
         for i in 0u64..keep.len() {
-            retain_aux_once(mut cl, keep[i])
+            retain_aux_once(mut rt.cmdlists.slots[idx].value, keep[i])
         }
-        if !cl.state.predication.cpu_skip && grid.x > 0u32 && grid.y > 0u32 && grid.z > 0u32 {
+        if !rt.cmdlists.slots[idx].value.state.predication.cpu_skip && grid.x > 0u32 && grid.y > 0u32 && grid.z > 0u32 {
             if apply_mesh_render_state(
-                mut rt, dev, mut cl,
+                mut rt.scratch, dev, mut rt.cmdlists.slots[idx].value,
                 pso, dss, .None, std.num.max(sample_count, 1u32),
                 has_amplification, object_tg_mem_len, true,
             )? is .Some(re) {
                 try { re.draw_mesh_threadgroups(grid, object_tg, mesh_tg)? } catch { e => fail err_from_metal(e) }
-                cl.enc.enc_written_stages |= STAGE_MASK_RENDER
-                cl.enc.has_unreplayable_ext = true
-                cl.state.dirty |= DIRTY_GFX_PSO
-                cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
+                rt.cmdlists.slots[idx].value.enc.enc_written_stages |= STAGE_MASK_RENDER
+                rt.cmdlists.slots[idx].value.enc.has_unreplayable_ext = true
+                rt.cmdlists.slots[idx].value.state.dirty |= DIRTY_GFX_PSO
+                rt.cmdlists.slots[idx].value.enc.mesh_pso_dirty = rt.cmdlists.slots[idx].value.enc.active_mesh_pso.is_some()
             }
         }
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Live `ID3D12GraphicsCommandList4::SetPipelineState1` (binds a DXR state object ID; `0` clears).
@@ -5004,14 +4954,14 @@ pub fn CmdRuntime.set_pipeline_state1(
     cmd_id: CmdListId,
     state_object_id: u64,
 ) fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
     let res = try {
-        require_open(cl)?
-        require_compute_capable(cl, "set_pipeline_state1")?
-        cl.enc.active_state_object_id = state_object_id
+        require_open(rt.cmdlists.slots[idx].value)?
+        require_compute_capable(rt.cmdlists.slots[idx].value, "set_pipeline_state1")?
+        rt.cmdlists.slots[idx].value.enc.active_state_object_id = state_object_id
     }
-    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+    finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
 }
 
 /// Return the currently bound DXR state object ID on `cmd_id` (`0` if none).
@@ -5174,7 +5124,7 @@ pub fn CmdRuntime.dispatch_rays_live(
                 if cl.state.compute_root.slot_plan.is_some()
                     && (cl.state.compute_root.dirty || cl.state.compute_root_va == 0u64)
                 {
-                    let va = upload_compute_root_args(mut rt, mut cl)?
+                    let va = upload_compute_root_args(mut rt.scratch, mut cl)?
                     cl.state.compute_root_va = va
                 }
                 if cl.state.compute_root_va != 0u64 {
@@ -5207,25 +5157,50 @@ pub fn CmdRuntime.stage_upload_bytes(
     bytes: [u8],
     align: u64,
 ) -> u64 needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    let cl = rt.take_cmdlist(cmd_id)?
-    let was_open = cl.status == .Open
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
     let out_res: Result<u64, CmdError> = try {
-        require_open(cl)?
-        let _ = rt.ensure_device(dev)?
-        alloc_cmd_upload(mut rt, mut cl, bytes, align)?
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        alloc_cmd_upload(mut rt.scratch, mut rt.cmdlists.slots[idx].value, bytes, align)?
     }
     match out_res {
-        .Ok(va) => {
-            rt.cmdlists.put_back(cmd_id.index(), move cl)
-            va
-        }
+        .Ok(va) => va
         .Err(e) => {
             if was_open {
-                record_error(mut cl, e)
+                record_error(mut rt.cmdlists.slots[idx].value, e)
             }
-            let out = e.duplicate()
-            rt.cmdlists.put_back(cmd_id.index(), move cl)
-            fail out
+            fail e.duplicate()
+        }
+    }
+}
+
+/// Same as `stage_upload_bytes`, copying directly into the cached scratch chunk
+/// `cpu_ptr` via `port_guest_mem.GuestMemSys.write_from` (zero `Metal4Ffi`
+/// calls when the allocation fits inside the current 64 KiB chunk).
+pub fn CmdRuntime.stage_upload_bytes_direct(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    bytes: [u8],
+    align: u64,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let idx = rt.resolve_cmdlist_index(cmd_id)?
+    let was_open = rt.cmdlists.slots[idx].value.status == .Open
+    let dev_res = try rt.ensure_device(dev)
+    let out_res: Result<u64, CmdError> = try {
+        require_open(rt.cmdlists.slots[idx].value)?
+        match dev_res { .Ok(_) => {}, .Err(e) => fail e }
+        alloc_cmd_upload_direct(mut rt.scratch, mut rt.cmdlists.slots[idx].value, bytes, align)?
+    }
+    match out_res {
+        .Ok(va) => va
+        .Err(e) => {
+            if was_open {
+                record_error(mut rt.cmdlists.slots[idx].value, e)
+            }
+            fail e.duplicate()
         }
     }
 }
@@ -5373,14 +5348,15 @@ pub fn CmdRuntime.clamp_indirect_args_gpu(
         require_compute_capable(cl, "clamp_indirect_args_gpu")?
         let mtl = rt.ensure_device(dev)?
         let pso = rt.indirect_clamp_cache.pipeline(mtl)?
-        let (dst_buf, dst_off) = alloc_cmd_scratch(mut rt, mut cl, out_bytes, 16u64)?
-        let dst_va = checked_add_u64(dst_buf.gpu_address(), dst_off, "clamp_indirect_args_gpu dst VA")?
+        let (dst_buf, dst_off) = alloc_cmd_scratch(mut rt.scratch, mut cl, out_bytes, 16u64)?
+        let dst_base = if cl.enc.cur_upload_gpu_va != 0u64 { cl.enc.cur_upload_gpu_va } else { dst_buf.gpu_address() }
+        let dst_va = checked_add_u64(dst_base, dst_off, "clamp_indirect_args_gpu dst VA")?
         let params: [u8; 16] = [0u8; 16]
         std.bytes.store_u32_le_slice(mut params, 0u64, max_count)
         std.bytes.store_u32_le_slice(mut params, 4u64, stride_dw.to_u32())
         std.bytes.store_u32_le_slice(mut params, 8u64, copy_dw.to_u32())
         std.bytes.store_u32_le_slice(mut params, 12u64, 0u32)
-        let params_va = alloc_cmd_upload(mut rt, mut cl, params, 16u64)?
+        let params_va = alloc_cmd_upload(mut rt.scratch, mut cl, params, 16u64)?
         let ce = ensure_compute_encoder(dev, mut cl, port_metal4.STAGE_DISPATCH)?
         let tbl = cl.cs_arg_table
         tbl.set_address(count_va, 0u32)

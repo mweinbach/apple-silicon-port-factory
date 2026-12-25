@@ -413,7 +413,7 @@ fn CmdRuntime.reap_pinned_queues(
         }
     }
     rt.pinned_queues = keep
-    let scratch_set = rt.scratch_residency
+    let scratch_set = rt.scratch.scratch_residency
     let reaped: u64 = 0u64
     while (try done.pop()) is .Ok(q) {
         let empty_subs: Vec<InFlightSubmission> = []
@@ -514,6 +514,9 @@ pub fn CmdRuntime.execute_command_lists(
         if cl.committed && cl.enc.has_unreplayable_ext {
             fail .NotImplemented { message: "re-executing a committed command list containing raw extension encoder or scaler passes (index $i) is not implemented" }
         }
+        if cl.committed && cl.enc.replay.omitted {
+            fail .NotImplemented { message: "re-executing a committed command list without reset_command_list requires replay recording (index $i); enable via set_record_replay or set_cmdlist_replayable" }
+        }
     }
 
     // 2. Commit staged device residency and ensure it is attached to the queue.
@@ -534,22 +537,24 @@ pub fn CmdRuntime.execute_command_lists(
     }
     for i in 0u64..n {
         let cid = lists[i]
-        let .Some(cl) = rt.cmdlists.take(cid.index(), cid.generation()) else {
-            release_submission_handles(mut rt, sub, false)
-            fail .StaleHandle { kind: "CmdListId", raw: cid.to_raw() }
-        }
-        let aid = cl.allocator ?? AllocatorId.null()
-        let alloc_mtl = match (try rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")) {
-            .Ok(a) => a.mtl
+        let cl_i = match (try rt.cmdlists.resolve_index(cid.index(), cid.generation(), "CmdListId")) {
+            .Ok(v) => v
             .Err(e) => {
-                rt.cmdlists.put_back(cid.index(), move cl)
                 release_submission_handles(mut rt, sub, false)
                 fail e
             }
         }
-        let was_committed = cl.committed
+        let aid = rt.cmdlists.slots[cl_i].value.allocator ?? AllocatorId.null()
+        let alloc_mtl = match (try rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")) {
+            .Ok(a) => a.mtl
+            .Err(e) => {
+                release_submission_handles(mut rt, sub, false)
+                fail e
+            }
+        }
+        let was_committed = rt.cmdlists.slots[cl_i].value.committed
         let retained_cb = if was_committed {
-            match (try replay_log_into_cb(rt.mtl_dev, cl.enc.replay, cl.list_type)) {
+            match (try replay_log_into_cb(rt.scratch.mtl_dev, rt.cmdlists.slots[cl_i].value.enc.replay, rt.cmdlists.slots[cl_i].value.list_type)) {
                 .Ok(rep) => {
                     sub.push_handle(rep.alloc.handle())
                     sub.push_handle(rep.gfx_tbl.handle())
@@ -559,13 +564,12 @@ pub fn CmdRuntime.execute_command_lists(
                     rep.cb
                 }
                 .Err(e) => {
-                    rt.cmdlists.put_back(cid.index(), move cl)
                     release_submission_handles(mut rt, sub, false)
                     fail e
                 }
             }
         } else {
-            cl.cb.retain()
+            rt.cmdlists.slots[cl_i].value.cb.retain()
         }
         let aref = RetainedAllocatorRef { id: aid, mtl: alloc_mtl.retain() }
         if use_small {
@@ -580,18 +584,18 @@ pub fn CmdRuntime.execute_command_lists(
             alloc_ids_large.push(aid)
         }
         let track_err: Option<CmdError> = .None
-        for j in 0u64..cl.upload_buffers.len() {
-            let b = cl.upload_buffers[j]
-            if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
+        for j in 0u64..rt.cmdlists.slots[cl_i].value.upload_buffers.len() {
+            let b = rt.cmdlists.slots[cl_i].value.upload_buffers[j]
+            if (try rt.scratch.track_handle(b.handle())) is .Err(e) {
                 track_err = .Some(e)
                 break
             }
             sub.scratch_buffers.push(b.retain())
         }
         if track_err.is_none() {
-            for j in 0u64..cl.static_sampler_buffers.len() {
-                let b = cl.static_sampler_buffers[j]
-                if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
+            for j in 0u64..rt.cmdlists.slots[cl_i].value.static_sampler_buffers.len() {
+                let b = rt.cmdlists.slots[cl_i].value.static_sampler_buffers[j]
+                if (try rt.scratch.track_handle(b.handle())) is .Err(e) {
                     track_err = .Some(e)
                     break
                 }
@@ -599,22 +603,20 @@ pub fn CmdRuntime.execute_command_lists(
             }
         }
         if track_err is .Some(e) {
-            rt.cmdlists.put_back(cid.index(), move cl)
             release_submission_handles(mut rt, sub, false)
             fail e
         }
-        for j in 0u64..cl.retained_handles.len() {
-            sub.push_handle(port_metal4.retain(cl.retained_handles[j]))
+        for j in 0u64..rt.cmdlists.slots[cl_i].value.retained_handles.len() {
+            sub.push_handle(port_metal4.retain(rt.cmdlists.slots[cl_i].value.retained_handles[j]))
         }
         if !was_committed {
-            if !cl.gfx_arg_table.is_null() {
-                sub.push_handle(port_metal4.retain(cl.gfx_arg_table.handle()))
+            if !rt.cmdlists.slots[cl_i].value.gfx_arg_table.is_null() {
+                sub.push_handle(port_metal4.retain(rt.cmdlists.slots[cl_i].value.gfx_arg_table.handle()))
             }
-            if !cl.cs_arg_table.is_null() {
-                sub.push_handle(port_metal4.retain(cl.cs_arg_table.handle()))
+            if !rt.cmdlists.slots[cl_i].value.cs_arg_table.is_null() {
+                sub.push_handle(port_metal4.retain(rt.cmdlists.slots[cl_i].value.cs_arg_table.handle()))
             }
         }
-        rt.cmdlists.put_back(cid.index(), move cl)
     }
 
     // 4. Attach residency sets and commit to Metal 4.
@@ -662,9 +664,8 @@ pub fn CmdRuntime.execute_command_lists(
 
     for i in 0u64..n {
         let cid = lists[i]
-        if rt.cmdlists.take(cid.index(), cid.generation()) is .Some(cl) {
-            cl.committed = true
-            rt.cmdlists.put_back(cid.index(), move cl)
+        if (try rt.cmdlists.resolve_index(cid.index(), cid.generation(), "CmdListId")) is .Ok(cl_i) {
+            rt.cmdlists.slots[cl_i].value.committed = true
         }
         let aid = if use_small { alloc_ids_small[i] } else { alloc_ids_large[i] }
         if rt.allocators.take(aid.index(), aid.generation()) is .Some(alloc) {
@@ -770,7 +771,7 @@ fn CmdRuntime.destroy_command_queue_with_timeout(
     }
     let empty_subs: Vec<InFlightSubmission> = []
     let subs = std.mem.replace(mut q.in_flight, move empty_subs)
-    let scratch_set = rt.scratch_residency
+    let scratch_set = rt.scratch.scratch_residency
     release_queue_metal_handles(q, scratch_set)
     while (try subs.pop()) is .Ok(s) {
         release_submission_handles(mut rt, s, true)

@@ -469,18 +469,150 @@ fn SlotTable.drain_all<T: std.Storable>(mut t: SlotTable<T>) -> Vec<T> {
 }
 
 // ---------------------------------------------------------------------------
+// In-place generational `GraphicsCommandList` table (zero move on hot paths)
+// ---------------------------------------------------------------------------
+
+struct CmdListSlot {
+    generation: u32
+    occupied: bool
+    value: GraphicsCommandList
+}
+
+struct CmdListTable {
+    slots: Vec<CmdListSlot>
+    free: Vec<u32>
+    live: u64
+    retired: u64
+}
+
+fn CmdListTable.new() -> CmdListTable {
+    CmdListTable { slots: [], free: [], live: 0, retired: 0 }
+}
+
+fn CmdListTable.insert(mut t: CmdListTable, move val: GraphicsCommandList) -> (u32, u32) fails { CmdError } {
+    if (try t.free.pop()) is .Ok(idx) {
+        let i = idx.to_u64()
+        let gen = t.slots[i].generation
+        t.slots[i].value = move val
+        t.slots[i].occupied = true
+        t.live += 1
+        return (idx, gen)
+    }
+    let len = t.slots.len()
+    if len >= std.u32.MAX.to_u64() {
+        fail .OutOfMemory { message: "command handle table capacity exhausted" }
+    }
+    let idx = len.to_u32()
+    t.slots.push(CmdListSlot { generation: 1u32, occupied: true, value: move val })
+    t.live += 1
+    (idx, 1u32)
+}
+
+fn CmdListTable.resolve_index(
+    t: CmdListTable,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> u64 fails { CmdError } {
+    if generation == 0u32 {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        fail .StaleHandle { kind: kind.clone(), raw: pack_id(index, generation) }
+    }
+    i
+}
+
+fn CmdListTable.get_view(
+    t: CmdListTable,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> view GraphicsCommandList from { t } fails { CmdError } {
+    let i = t.resolve_index(index, generation, kind)?
+    t.slots[i].value
+}
+
+fn CmdListTable.take(mut t: CmdListTable, index: u32, generation: u32) -> Option<GraphicsCommandList> {
+    if generation == 0u32 { return .None }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        return .None
+    }
+    t.slots[i].occupied = false
+    .Some(std.mem.replace(mut t.slots[i].value, GraphicsCommandList.empty()))
+}
+
+fn CmdListTable.put_back(mut t: CmdListTable, index: u32, move val: GraphicsCommandList) {
+    let i = index.to_u64()
+    if i < t.slots.len() {
+        t.slots[i].value = move val
+        t.slots[i].occupied = true
+    }
+}
+
+fn CmdListTable.remove(mut t: CmdListTable, index: u32, generation: u32) -> Option<GraphicsCommandList> {
+    if generation == 0u32 { return .None }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        return .None
+    }
+    t.slots[i].occupied = false
+    let taken = std.mem.replace(mut t.slots[i].value, GraphicsCommandList.empty())
+    let gen = t.slots[i].generation
+    if gen < std.u32.MAX {
+        t.slots[i].generation = gen + 1u32
+        t.free.push(index)
+    } else {
+        t.slots[i].generation = 0u32
+        t.retired += 1
+    }
+    t.live -= 1
+    .Some(move taken)
+}
+
+fn CmdListTable.drain_all(mut t: CmdListTable) -> Vec<GraphicsCommandList> {
+    let out: Vec<GraphicsCommandList> = Vec.with_capacity(t.live)
+    for slot in mut t.slots {
+        if slot.occupied {
+            slot.occupied = false
+            out.push(std.mem.replace(mut slot.value, GraphicsCommandList.empty()))
+        }
+        let gen = slot.generation
+        if gen > 0u32 && gen < std.u32.MAX {
+            slot.generation = gen + 1u32
+        } else if gen == std.u32.MAX {
+            slot.generation = 0u32
+            t.retired += 1
+        }
+    }
+    let empty_free: Vec<u32> = []
+    t.free = empty_free
+    t.live = 0
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Lazily compiled utility compute pipelines for `clear_uav_uint` / `clear_uav_float`
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
 struct ClearPipelineCache {
     initialized: bool
     compiler: port_metal4.Compiler
     library: port_metal4.Library
     buf_u32: port_metal4.ComputePipeline
+    buf_u32_period: port_metal4.ComputePipeline
     buf_u32x4: port_metal4.ComputePipeline
     tex2d_u32: port_metal4.ComputePipeline
+    tex2d_i32: port_metal4.ComputePipeline
     tex2d_f32: port_metal4.ComputePipeline
+    tex2da_u32: port_metal4.ComputePipeline
+    tex2da_i32: port_metal4.ComputePipeline
+    tex2da_f32: port_metal4.ComputePipeline
+    tex3d_u32: port_metal4.ComputePipeline
+    tex3d_i32: port_metal4.ComputePipeline
+    tex3d_f32: port_metal4.ComputePipeline
 }
 
 fn ClearPipelineCache.empty() -> ClearPipelineCache {
@@ -489,27 +621,38 @@ fn ClearPipelineCache.empty() -> ClearPipelineCache {
         compiler: port_metal4.Compiler.null()
         library: port_metal4.Library.null()
         buf_u32: port_metal4.ComputePipeline.null()
+        buf_u32_period: port_metal4.ComputePipeline.null()
         buf_u32x4: port_metal4.ComputePipeline.null()
         tex2d_u32: port_metal4.ComputePipeline.null()
+        tex2d_i32: port_metal4.ComputePipeline.null()
         tex2d_f32: port_metal4.ComputePipeline.null()
+        tex2da_u32: port_metal4.ComputePipeline.null()
+        tex2da_i32: port_metal4.ComputePipeline.null()
+        tex2da_f32: port_metal4.ComputePipeline.null()
+        tex3d_u32: port_metal4.ComputePipeline.null()
+        tex3d_i32: port_metal4.ComputePipeline.null()
+        tex3d_f32: port_metal4.ComputePipeline.null()
     }
 }
 
 fn ClearPipelineCache.release(mut c: ClearPipelineCache) needs { port_metal4.Metal4Ffi } {
     if !c.initialized { return }
     c.initialized = false
+    port_metal4.release(c.tex3d_f32.handle())
+    port_metal4.release(c.tex3d_i32.handle())
+    port_metal4.release(c.tex3d_u32.handle())
+    port_metal4.release(c.tex2da_f32.handle())
+    port_metal4.release(c.tex2da_i32.handle())
+    port_metal4.release(c.tex2da_u32.handle())
     port_metal4.release(c.tex2d_f32.handle())
+    port_metal4.release(c.tex2d_i32.handle())
     port_metal4.release(c.tex2d_u32.handle())
     port_metal4.release(c.buf_u32x4.handle())
+    port_metal4.release(c.buf_u32_period.handle())
     port_metal4.release(c.buf_u32.handle())
     port_metal4.release(c.library.handle())
     port_metal4.release(c.compiler.handle())
-    c.tex2d_f32 = port_metal4.ComputePipeline.null()
-    c.tex2d_u32 = port_metal4.ComputePipeline.null()
-    c.buf_u32x4 = port_metal4.ComputePipeline.null()
-    c.buf_u32 = port_metal4.ComputePipeline.null()
-    c.library = port_metal4.Library.null()
-    c.compiler = port_metal4.Compiler.null()
+    c = ClearPipelineCache.empty()
 }
 
 priv const PRESENT_BLIT_MSL: str = """
@@ -974,6 +1117,91 @@ priv struct ScratchRef {
     refs: u64
 }
 
+/// Disjoint device handle + scratch residency state kept separate from
+/// `CmdRuntime.cmdlists` so hot-path command recording can mutate a slot's
+/// `GraphicsCommandList` in place while borrowing scratch residency mutably.
+struct ScratchState {
+    mtl_dev: port_metal4.Device
+    dev_residency: port_metal4.ResidencySet
+    scratch_residency: port_metal4.ResidencySet
+    scratch_dirty: bool
+    scratch_refs: Map<u64, ScratchRef>
+}
+
+fn ScratchState.empty() -> ScratchState {
+    ScratchState {
+        mtl_dev: port_metal4.Device.null()
+        dev_residency: port_metal4.ResidencySet.null()
+        scratch_residency: port_metal4.ResidencySet.null()
+        scratch_dirty: false
+        scratch_refs: Map.new()
+    }
+}
+
+fn ScratchState.track_handle(
+    mut s: ScratchState,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if h.is_null() { return }
+    let key = h.bits()
+    if s.scratch_refs.lookup(key) is .Some(cur) {
+        if cur.refs == std.u64.MAX {
+            fail .Overflow { message: "scratch residency refcount overflow" }
+        }
+        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs + 1 })
+        return
+    }
+    if s.scratch_residency.is_null() {
+        if s.mtl_dev.is_null() {
+            fail .InvalidCall { message: "scratch residency requested before device binding" }
+        }
+        let set = try { port_metal4.ResidencySet.new(s.mtl_dev, 16u32, "d3d12-cmd-scratch-residency")? } catch {
+            e => fail err_from_metal_alloc(e)
+        }
+        s.scratch_residency = set
+    }
+    s.scratch_residency.add(h)
+    s.scratch_dirty = true
+    s.scratch_refs.insert(key, ScratchRef { handle: h, refs: 1 })
+}
+
+fn ScratchState.untrack_handle(
+    mut s: ScratchState,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi } {
+    if h.is_null() { return }
+    let key = h.bits()
+    let .Some(cur) = s.scratch_refs.lookup(key) else { return }
+    if cur.refs > 1 {
+        s.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1 })
+        return
+    }
+    let _ = s.scratch_refs.remove(key)
+    if !s.scratch_residency.is_null() {
+        s.scratch_residency.remove(cur.handle)
+        s.scratch_dirty = true
+    }
+}
+
+fn ScratchState.commit_residency(
+    mut s: ScratchState,
+    q_mtl: port_metal4.CommandQueue,
+    already_attached: bool,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    if s.scratch_residency.is_null() {
+        return already_attached
+    }
+    if s.scratch_dirty {
+        s.scratch_residency.commit()
+        s.scratch_dirty = false
+    }
+    if !already_attached {
+        q_mtl.add_residency(s.scratch_residency)
+        return true
+    }
+    true
+}
+
 /// Owning runtime holding generational tables of `CommandQueue`,
 /// `CommandAllocator`, and `GraphicsCommandList`, plus an isolated scratch
 /// `MTLResidencySet` for transient per-command-list upload buffers and lazily
@@ -983,11 +1211,11 @@ priv struct ScratchRef {
 /// ARC-safe if called afterwards).
 pub struct CmdRuntime {
     priv destroyed: bool
-    priv mtl_dev: port_metal4.Device
-    priv dev_residency: port_metal4.ResidencySet
-    priv scratch_residency: port_metal4.ResidencySet
-    priv scratch_dirty: bool
-    priv scratch_refs: Map<u64, ScratchRef>
+    /// Default replay-log recording flag inherited by newly created/reset command
+    /// lists (`false` by default; enable via `new_with_replay` / `set_record_replay`
+    /// or per-list via `set_cmdlist_replayable` before re-executing without `Reset`).
+    priv record_replay: bool
+    priv scratch: ScratchState
     priv queues: SlotTable<CommandQueue>
     /// Queues whose `destroy_command_queue` timed out waiting on an unsatisfied
     /// external fence; kept pinned (retaining `inflight_atomic`, `progress_ev`,
@@ -995,31 +1223,47 @@ pub struct CmdRuntime {
     /// `reap_completed` observes GPU completion (or leaked safely on `destroy`).
     priv pinned_queues: Vec<CommandQueue>
     priv allocators: SlotTable<CommandAllocator>
-    priv cmdlists: SlotTable<GraphicsCommandList>
+    priv cmdlists: CmdListTable
     priv clear_cache: ClearPipelineCache
+    priv mipgen_cache: MipgenFallbackCache
     priv present_cache: PresentBlitCache
     priv rect_clear_cache: RectClearCache
     priv indirect_clamp_cache: IndirectClampCache
 }
 
-/// Construct an empty `CmdRuntime`.
+/// Construct an empty `CmdRuntime` with replay-log recording disabled by default.
 pub fn CmdRuntime.new() -> CmdRuntime {
+    CmdRuntime.new_with_replay(false)
+}
+
+/// Construct an empty `CmdRuntime` with the given default replay-log recording flag.
+pub fn CmdRuntime.new_with_replay(record_replay: bool) -> CmdRuntime {
     CmdRuntime {
         destroyed: false
-        mtl_dev: port_metal4.Device.null()
-        dev_residency: port_metal4.ResidencySet.null()
-        scratch_residency: port_metal4.ResidencySet.null()
-        scratch_dirty: false
-        scratch_refs: Map.new()
+        record_replay
+        scratch: ScratchState.empty()
         queues: SlotTable.new()
         pinned_queues: []
         allocators: SlotTable.new()
-        cmdlists: SlotTable.new()
+        cmdlists: CmdListTable.new()
         clear_cache: ClearPipelineCache.empty()
+        mipgen_cache: MipgenFallbackCache.empty()
         present_cache: PresentBlitCache.empty()
         rect_clear_cache: RectClearCache.empty()
         indirect_clamp_cache: IndirectClampCache.empty()
     }
+}
+
+/// Return the default replay-log recording flag for newly created/reset command lists.
+pub fn CmdRuntime.record_replay(rt: CmdRuntime) -> bool {
+    rt.record_replay
+}
+
+/// Set the default replay-log recording flag for subsequently created or reset
+/// command lists (lists configured explicitly via `set_cmdlist_replayable` keep
+/// their own setting).
+pub fn CmdRuntime.set_record_replay(mut rt: CmdRuntime, enabled: bool) {
+    rt.record_replay = enabled
 }
 
 pub fn CmdRuntime.is_destroyed(rt: CmdRuntime) -> bool {
@@ -1041,7 +1285,7 @@ pub fn CmdRuntime.stats(rt: CmdRuntime) -> CmdRuntimeStats {
         allocators: rt.allocators.live
         cmdlists: rt.cmdlists.live
         in_flight_submissions: inflight
-        scratch_buffers: rt.scratch_refs.len()
+        scratch_buffers: rt.scratch.scratch_refs.len()
         destroyed: rt.destroyed
     }
 }
@@ -1071,13 +1315,13 @@ fn CmdRuntime.check_device(
     } catch {
         e => fail CmdError.from_resource(e)
     }
-    if rt.mtl_dev.is_null() {
+    if rt.scratch.mtl_dev.is_null() {
         return
     }
-    if rt.mtl_dev.handle().bits() != mtl_bits {
+    if rt.scratch.mtl_dev.handle().bits() != mtl_bits {
         fail .InvalidArg { message: "CmdRuntime cannot be shared across different MTLDevice instances" }
     }
-    if !rt.dev_residency.is_null() && rt.dev_residency.handle().bits() != res_bits {
+    if !rt.scratch.dev_residency.is_null() && rt.scratch.dev_residency.handle().bits() != res_bits {
         fail .InvalidArg { message: "CmdRuntime cannot be shared across different D3d12Device instances" }
     }
 }
@@ -1093,10 +1337,10 @@ fn CmdRuntime.ensure_device(
     } catch {
         e => fail CmdError.from_resource(e)
     }
-    if rt.mtl_dev.is_null() {
-        rt.mtl_dev = mtl.retain()
+    if rt.scratch.mtl_dev.is_null() {
+        rt.scratch.mtl_dev = mtl.retain()
         if !res.is_null() {
-            rt.dev_residency = res.retain()
+            rt.scratch.dev_residency = res.retain()
         }
     }
     mtl
@@ -1107,27 +1351,7 @@ fn CmdRuntime.track_scratch_handle(
     mut rt: CmdRuntime,
     h: port_metal4.MtlHandle,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
-    if h.is_null() { return }
-    let key = h.bits()
-    if rt.scratch_refs.lookup(key) is .Some(cur) {
-        if cur.refs == std.u64.MAX {
-            fail .Overflow { message: "scratch residency refcount overflow" }
-        }
-        rt.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs + 1 })
-        return
-    }
-    if rt.scratch_residency.is_null() {
-        if rt.mtl_dev.is_null() {
-            fail .InvalidCall { message: "scratch residency requested before device binding" }
-        }
-        let set = try { port_metal4.ResidencySet.new(rt.mtl_dev, 16u32, "d3d12-cmd-scratch-residency")? } catch {
-            e => fail err_from_metal_alloc(e)
-        }
-        rt.scratch_residency = set
-    }
-    rt.scratch_residency.add(h)
-    rt.scratch_dirty = true
-    rt.scratch_refs.insert(key, ScratchRef { handle: h, refs: 1 })
+    rt.scratch.track_handle(h)?
 }
 
 /// Decrement refcount for `h` in the scratch residency set; removes when 0.
@@ -1135,18 +1359,7 @@ fn CmdRuntime.untrack_scratch_handle(
     mut rt: CmdRuntime,
     h: port_metal4.MtlHandle,
 ) needs { port_metal4.Metal4Ffi } {
-    if h.is_null() { return }
-    let key = h.bits()
-    let .Some(cur) = rt.scratch_refs.lookup(key) else { return }
-    if cur.refs > 1 {
-        rt.scratch_refs.insert(key, ScratchRef { handle: cur.handle, refs: cur.refs - 1 })
-        return
-    }
-    let _ = rt.scratch_refs.remove(key)
-    if !rt.scratch_residency.is_null() {
-        rt.scratch_residency.remove(cur.handle)
-        rt.scratch_dirty = true
-    }
+    rt.scratch.untrack_handle(h)
 }
 
 /// Commit pending scratch residency mutations and attach the set to `q_mtl` if needed.
@@ -1155,18 +1368,7 @@ fn CmdRuntime.commit_scratch_residency(
     q_mtl: port_metal4.CommandQueue,
     already_attached: bool,
 ) -> bool needs { port_metal4.Metal4Ffi } {
-    if rt.scratch_residency.is_null() {
-        return already_attached
-    }
-    if rt.scratch_dirty {
-        rt.scratch_residency.commit()
-        rt.scratch_dirty = false
-    }
-    if !already_attached {
-        q_mtl.add_residency(rt.scratch_residency)
-        return true
-    }
-    true
+    rt.scratch.commit_residency(q_mtl, already_attached)
 }
 
 /// Wait for any in-flight GPU work and release all owned Metal 4 objects.
@@ -1181,7 +1383,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     //    pinned (intentionally leaked) rather than freed while GPU work may run.
     let _ = rt.reap_pinned_queues(false)
     let q_list = rt.queues.drain_all()
-    let scratch_set = rt.scratch_residency
+    let scratch_set = rt.scratch.scratch_residency
     let drained_subs: Vec<InFlightSubmission> = []
     let any_pinned = !rt.pinned_queues.is_empty()
     while (try q_list.pop()) is .Ok(q) {
@@ -1218,45 +1420,41 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     // 5. Release clear helper pipelines, scratch residency set, and retained device
     //    only when no GPU queue timed out and remained pinned in flight.
     if any_pinned {
-        let empty_map: Map<u64, ScratchRef> = Map.new()
-        rt.scratch_refs = empty_map
-        rt.scratch_dirty = false
-        rt.scratch_residency = port_metal4.ResidencySet.null()
-        rt.dev_residency = port_metal4.ResidencySet.null()
-        rt.mtl_dev = port_metal4.Device.null()
+        rt.scratch = ScratchState.empty()
         return
     }
     rt.clear_cache.release()
+    rt.mipgen_cache.release()
     rt.present_cache.release()
     rt.rect_clear_cache.release()
     rt.indirect_clamp_cache.release()
-    if !rt.scratch_residency.is_null() {
-        let keys = rt.scratch_refs.keys_view()
+    if !rt.scratch.scratch_residency.is_null() {
+        let keys = rt.scratch.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())
         for i in 0u64..keys.len() {
-            if rt.scratch_refs.lookup(keys[i]) is .Some(sr) {
+            if rt.scratch.scratch_refs.lookup(keys[i]) is .Some(sr) {
                 to_rm.push(sr.handle)
             }
         }
         let empty_map: Map<u64, ScratchRef> = Map.new()
-        rt.scratch_refs = empty_map
+        rt.scratch.scratch_refs = empty_map
         for i in 0u64..to_rm.len() {
-            rt.scratch_residency.remove(to_rm[i])
-            rt.scratch_dirty = true
+            rt.scratch.scratch_residency.remove(to_rm[i])
+            rt.scratch.scratch_dirty = true
         }
-        if rt.scratch_dirty {
-            rt.scratch_residency.commit()
-            rt.scratch_dirty = false
+        if rt.scratch.scratch_dirty {
+            rt.scratch.scratch_residency.commit()
+            rt.scratch.scratch_dirty = false
         }
-        port_metal4.release(rt.scratch_residency.handle())
-        rt.scratch_residency = port_metal4.ResidencySet.null()
+        port_metal4.release(rt.scratch.scratch_residency.handle())
+        rt.scratch.scratch_residency = port_metal4.ResidencySet.null()
     }
-    if !rt.dev_residency.is_null() {
-        port_metal4.release(rt.dev_residency.handle())
-        rt.dev_residency = port_metal4.ResidencySet.null()
+    if !rt.scratch.dev_residency.is_null() {
+        port_metal4.release(rt.scratch.dev_residency.handle())
+        rt.scratch.dev_residency = port_metal4.ResidencySet.null()
     }
-    if !rt.mtl_dev.is_null() {
-        port_metal4.release(rt.mtl_dev.handle())
-        rt.mtl_dev = port_metal4.Device.null()
+    if !rt.scratch.mtl_dev.is_null() {
+        port_metal4.release(rt.scratch.mtl_dev.handle())
+        rt.scratch.mtl_dev = port_metal4.Device.null()
     }
 }

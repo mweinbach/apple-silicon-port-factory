@@ -196,6 +196,13 @@ struct EncoderState {
     /// Cached current upload buffer write cursor into `cmd.upload_buffers`.
     cur_upload_pos: u64
     cur_upload_cap: u64
+    /// Cached CPU `contents()` pointer and GPU VA of the tail upload chunk.
+    cur_upload_cpu_ptr: u64
+    cur_upload_gpu_va: u64
+    /// Bitmask of IA vertex buffer slots dirtied since the last graphics draw.
+    dirty_vb_mask: u16
+    /// Bitmask of IA vertex buffer slots currently holding a non-zero `buffer_location`.
+    nonzero_vb_mask: u16
     /// Deduplication sets for retained handles and static sampler buffers.
     retained_ids: Set<u64>
     static_sampler_ids: Set<u64>
@@ -245,6 +252,10 @@ fn EncoderState.new() -> EncoderState {
         barrier_emit_count: 0u64
         cur_upload_pos: 0u64
         cur_upload_cap: 0u64
+        cur_upload_cpu_ptr: 0u64
+        cur_upload_gpu_va: 0u64
+        dirty_vb_mask: 0u16
+        nonzero_vb_mask: 0u16
         retained_ids: Set.new()
         static_sampler_ids: Set.new()
         cached_scissors_empty: false
@@ -295,6 +306,43 @@ pub struct RecordedState {
     pub sample_positions: Vec<port_metal4.SamplePosition>
     pub active_encoder: ActiveEncoder
     pub dirty: u32
+}
+
+/// Zero-allocation empty `RecordedState` used for vacated `CmdListTable` slots.
+fn RecordedState.empty() -> RecordedState {
+    RecordedState {
+        pipeline_kind: .None
+        active_pso: .None
+        graphics_root_sig: .None
+        compute_root_sig: .None
+        graphics_root: d3d12_pipeline.RootBindingState.new()
+        compute_root: d3d12_pipeline.RootBindingState.new()
+        graphics_root_va: 0u64
+        compute_root_va: 0u64
+        cbv_srv_uav_heap: .None
+        cbv_srv_uav_heap_va: 0u64
+        sampler_heap: .None
+        sampler_heap_va: 0u64
+        topology: d3d12_types.TOPO_UNDEFINED
+        vertex_buffers: []
+        index_buffer: IndexBufferView.empty()
+        has_index_buffer: false
+        viewports: []
+        scissors: []
+        rtvs: []
+        dsv: .None
+        blend_factor: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        stencil_ref: 0u32
+        back_stencil_ref: 0u32
+        separate_stencil_ref: false
+        depth_bounds_min: 0.0f32
+        depth_bounds_max: 1.0f32
+        depth_bounds_set: false
+        predication: PredicationState.none()
+        sample_positions: []
+        active_encoder: .None
+        dirty: 0u32
+    }
 }
 
 /// Construct a freshly reset `RecordedState` with default D3D12 state.

@@ -1,0 +1,896 @@
+/// Unit and live Metal 4 GPU tests for G1-4 and G1-8 (`write_buffer_u32`,
+/// `generate_mips`, expanded UAV clears across 1D/1DArray/2DArray/3D and
+/// multi-dispatch buffers, cached scratch upload / `*_direct` paths,
+/// `dirty_vb_mask`, and gated multi-execute replay).
+namespace d3d12_cmdlist
+
+priv fn g1_open() -> (d3d12_resources.D3d12Device, d3d12_pipeline.PipelineStore, CmdRuntime)
+    needs { port_metal4.Metal4Ffi }
+    fails { CmdError }
+{
+    let dev = try { d3d12_resources.D3d12Device.open()? } catch { e => fail CmdError.from_resource(e) }
+    let mtl = try { dev.mtl_device()? } catch { e => fail CmdError.from_resource(e) }
+    let psos = try { d3d12_pipeline.PipelineStore.new(mtl)? } catch { e => fail CmdError.from_pipeline(e) }
+    (dev, psos, CmdRuntime.new())
+}
+
+priv fn g1_zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0u8) }
+    v
+}
+
+priv fn g1_make_default_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    size: u64,
+    flags: u32,
+    state: u32,
+    label: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let id = try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_default(), 0u32,
+            d3d12_resources.buffer_desc(size, flags), state, .None, label,
+        )?
+    } catch { e => fail CmdError.from_resource(e) }
+    let va = try { dev.get_resource(id)?.gpu_virtual_address() } catch { e => fail CmdError.from_resource(e) }
+    (id, va)
+}
+
+priv fn g1_make_upload_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    data: [u8],
+    label: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let id = try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_upload(), 0u32,
+            d3d12_resources.buffer_desc(data.len(), 0u32), d3d12_resources.STATE_GENERIC_READ, .None, label,
+        )?
+    } catch { e => fail CmdError.from_resource(e) }
+    try { dev.write_buffer(id, 0u64, data)? } catch { e => fail CmdError.from_resource(e) }
+    let va = try { dev.get_resource(id)?.gpu_virtual_address() } catch { e => fail CmdError.from_resource(e) }
+    (id, va)
+}
+
+priv fn g1_make_readback_buf(
+    mut dev: d3d12_resources.D3d12Device,
+    size: u64,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_readback(), 0u32,
+            d3d12_resources.buffer_desc(size, 0u32), d3d12_resources.STATE_COPY_DEST, .None, label,
+        )?
+    } catch { e => fail CmdError.from_resource(e) }
+}
+
+priv fn g1_read_u32s(
+    dev: d3d12_resources.D3d12Device,
+    rb: d3d12_resources.ResourceId,
+    count: u64,
+) -> Vec<u32> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let raw = g1_zeros(count * 4u64)
+    try { dev.read_buffer(rb, 0u64, mut raw)? } catch { e => fail CmdError.from_resource(e) }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count { out.push(std.bytes.load_u32_le(raw.view_of(), i * 4u64)) }
+    out
+}
+
+priv fn g1_make_tex(
+    mut dev: d3d12_resources.D3d12Device,
+    desc: d3d12_types.ResourceDesc,
+    state: u32,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    try {
+        dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, desc, state, .None, label)?
+    } catch { e => fail CmdError.from_resource(e) }
+}
+
+priv fn g1_footprint(
+    desc: d3d12_types.ResourceDesc,
+    sub: u32,
+) -> (d3d12_types.PlacedFootprint, u64) fails { CmdError } {
+    let (layouts, total) = try { d3d12_resources.get_copyable_footprints(desc, sub, 1u32, 0u64)? } catch {
+        e => fail CmdError.from_resource(e)
+    }
+    (layouts[0].footprint, total)
+}
+
+priv fn g1_upload_sub_solid_rgba(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd: CmdListId,
+    tex: d3d12_resources.ResourceId,
+    desc: d3d12_types.ResourceDesc,
+    sub: u32,
+    w: u32,
+    h: u32,
+    rgba: (u8, u8, u8, u8),
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (fp, total) = g1_footprint(desc, sub)?
+    let data = g1_zeros(total)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let off = y.to_u64() * fp.row_pitch.to_u64() + x.to_u64() * 4u64
+            data[off] = rgba.0
+            data[off + 1u64] = rgba.1
+            data[off + 2u64] = rgba.2
+            data[off + 3u64] = rgba.3
+        }
+    }
+    let (up, _) = g1_make_upload_buf(mut dev, data.view_of(), "g1-up-sub")?
+    rt.copy_texture_region(
+        dev, cmd,
+        TextureCopyLocation.subresource(tex, sub), 0u32, 0u32, 0u32,
+        TextureCopyLocation.footprint(up, fp), .None,
+    )?
+}
+
+priv fn g1_stage_sub_readback(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    cmd: CmdListId,
+    tex: d3d12_resources.ResourceId,
+    desc: d3d12_types.ResourceDesc,
+    sub: u32,
+) -> (d3d12_resources.ResourceId, u32, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (fp, total) = g1_footprint(desc, sub)?
+    let rb = g1_make_readback_buf(mut dev, total, "g1-rb-sub")?
+    rt.copy_texture_region(
+        dev, cmd,
+        TextureCopyLocation.footprint(rb, fp), 0u32, 0u32, 0u32,
+        TextureCopyLocation.subresource(tex, sub), .None,
+    )?
+    (rb, fp.row_pitch, total)
+}
+
+priv fn g1_read_bytes(
+    dev: d3d12_resources.D3d12Device,
+    rb: d3d12_resources.ResourceId,
+    len: u64,
+) -> Vec<u8> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let raw = g1_zeros(len)
+    try { dev.read_buffer(rb, 0u64, mut raw)? } catch { e => fail CmdError.from_resource(e) }
+    raw
+}
+
+priv fn g1_abs_diff(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn g1_rgba_near(raw: [u8], pitch: u32, x: u32, y: u32, exp: (u8, u8, u8, u8), tol: u32) -> bool {
+    let off = y.to_u64() * pitch.to_u64() + x.to_u64() * 4u64
+    let d0 = g1_abs_diff(raw[off].to_u32(), exp.0.to_u32())
+    let d1 = g1_abs_diff(raw[off + 1u64].to_u32(), exp.1.to_u32())
+    let d2 = g1_abs_diff(raw[off + 2u64].to_u32(), exp.2.to_u32())
+    let d3 = g1_abs_diff(raw[off + 3u64].to_u32(), exp.3.to_u32())
+    d0 <= tol && d1 <= tol && d2 <= tol && d3 <= tol
+}
+
+priv fn g1_f32s_to_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() { b.push_u32_le(std.f32.to_bits(vals[i])) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn g1_uav_handles(
+    dev: d3d12_resources.D3d12Device,
+    heap: d3d12_resources.DescHeapId,
+    slot: u32,
+) -> (d3d12_resources.CpuDescriptorHandle, d3d12_resources.GpuDescriptorHandle) fails { CmdError } {
+    try {
+        let h = dev.get_desc_heap(heap)?
+        (h.cpu_handle(slot)?, h.gpu_handle(slot)?)
+    } catch { e => fail CmdError.from_resource(e) }
+}
+
+priv fn g1_exec_wait(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    q: QueueId,
+    cmd: CmdListId,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    rt.close_command_list(dev, cmd)?
+    rt.execute_command_lists(mut dev, q, [cmd])?
+    rt.queue_wait_idle(dev, q)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. write_buffer_u32
+// ---------------------------------------------------------------------------
+
+test "g1 write_buffer_u32 reuses scratch upload ring and validates arguments" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-w32-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        let (dst, _) = g1_make_default_buf(mut dev, 64u64, 0u32, d3d12_resources.STATE_COPY_DEST, "g1-w32-dst")?
+        let rb = g1_make_readback_buf(mut dev, 64u64, "g1-w32-rb")?
+
+        rt.write_buffer_u32(dev, cmd, dst, 0u64, 0xDEAD_BEEFu32)?
+        rt.write_buffer_u32(dev, cmd, dst, 4u64, 0x1111_1111u32)?
+        rt.write_buffer_u32(dev, cmd, dst, 4u64, 0xCAFE_BABEu32)?
+        rt.write_buffer_u32(dev, cmd, dst, 8u64, 0x0123_4567u32)?
+        rt.write_buffer_u32(dev, cmd, dst, 60u64, 0x89AB_CDEFu32)?
+
+        let ci = rt.resolve_cmdlist_index(cmd)?
+        assert rt.cmdlists.slots[ci].value.upload_buffers.len() == 1u64
+
+        rt.transition_all_to(mut dev, cmd, dst, d3d12_resources.STATE_COPY_SOURCE)?
+        assert (try { dev.resource_state(dst, 0u32)? } catch { e => fail CmdError.from_resource(e) }) == d3d12_resources.STATE_COPY_SOURCE
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, dst, 0u64, 64u64)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let got = g1_read_u32s(dev, rb, 16u64)?
+        assert got[0] == 0xDEAD_BEEFu32
+        assert got[1] == 0xCAFE_BABEu32
+        assert got[2] == 0x0123_4567u32
+        assert got[15] == 0x89AB_CDEFu32
+
+        // Validation: unaligned, out-of-bounds, and non-buffer targets.
+        let tdesc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32)
+        let tex = g1_make_tex(mut dev, tdesc, d3d12_resources.STATE_COPY_DEST, "g1-w32-tex")?
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        assert (try rt.write_buffer_u32(dev, cmd, dst, 2u64, 1u32)) is .Err(.InvalidArg { .. })
+        assert (try rt.write_buffer_u32(dev, cmd, dst, 64u64, 1u32)) is .Err(.OutOfBounds { .. })
+        assert (try rt.write_buffer_u32(dev, cmd, tex, 0u64, 1u32)) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev, cmd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. generate_mips (2D, sub-range, 2DArray, sRGB, RT & CS fallback, rejections)
+// ---------------------------------------------------------------------------
+
+test "g1 generate_mips 2d subrange array srgb fallback and rejections" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-mip-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // (a) Full 2D 8x8 (4 mips), state preservation (PSR -> PSR) & retention.
+        let d2 = d3d12_resources.texture_2d_desc(28u32, 8u32, 8u32, 4u16, 1u16, 1u32, 0u32)
+        let t2 = g1_make_tex(mut dev, d2, d3d12_resources.STATE_COPY_DEST, "g1-mip-2d")?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, t2, d2, 0u32, 8u32, 8u32, (80u8, 160u8, 240u8, 255u8))?
+        rt.transition_all_to(mut dev, cmd, t2, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE)?
+        let ci = rt.resolve_cmdlist_index(cmd)?
+        let ret_before = rt.cmdlists.slots[ci].value.retained_handles.len()
+        rt.generate_mips(mut dev, cmd, t2, 0u32, 0u32, 0u32, 0u32, 0u32)?
+        assert rt.cmdlists.slots[ci].value.retained_handles.len() >= ret_before + 1u64
+        for s in 0u32..4u32 {
+            assert (try { dev.resource_state(t2, s)? } catch { e => fail CmdError.from_resource(e) }) == d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+        }
+        rt.transition_all_to(mut dev, cmd, t2, d3d12_resources.STATE_COPY_SOURCE)?
+        let (t2_rb1, t2_p1, t2_n1) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2, d2, 1u32)?
+        let (t2_rb2, t2_p2, t2_n2) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2, d2, 2u32)?
+        let (t2_rb3, t2_p3, t2_n3) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2, d2, 3u32)?
+
+        // (b) 2D SRV sub-range (most_detailed_mip = 1, mip_levels = 2) starting in COPY_DEST.
+        let ts = g1_make_tex(mut dev, d2, d3d12_resources.STATE_COPY_DEST, "g1-mip-sub")?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ts, d2, 0u32, 8u32, 8u32, (255u8, 0u8, 0u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ts, d2, 1u32, 4u32, 4u32, (0u8, 200u8, 40u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ts, d2, 2u32, 2u32, 2u32, (0u8, 0u8, 0u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ts, d2, 3u32, 1u32, 1u32, (12u8, 34u8, 56u8, 255u8))?
+        rt.generate_mips(mut dev, cmd, ts, 0u32, 1u32, 2u32, 0u32, 1u32)?
+        assert (try { dev.resource_state(ts, 0u32)? } catch { e => fail CmdError.from_resource(e) }) == d3d12_resources.STATE_COPY_DEST
+        rt.transition_all_to(mut dev, cmd, ts, d3d12_resources.STATE_COPY_SOURCE)?
+        let (ts_rb0, ts_p0, ts_n0) = g1_stage_sub_readback(mut rt, mut dev, cmd, ts, d2, 0u32)?
+        let (ts_rb2, ts_p2, ts_n2) = g1_stage_sub_readback(mut rt, mut dev, cmd, ts, d2, 2u32)?
+        let (ts_rb3, ts_p3, ts_n3) = g1_stage_sub_readback(mut rt, mut dev, cmd, ts, d2, 3u32)?
+
+        // (c) 2DArray (3 slices, 3 mips, 4x4): generate slice 1 only.
+        let da = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 3u16, 3u16, 1u32, 0u32)
+        let ta = g1_make_tex(mut dev, da, d3d12_resources.STATE_COPY_DEST, "g1-mip-arr")?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ta, da, 0u32, 4u32, 4u32, (200u8, 0u8, 0u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ta, da, 1u32, 2u32, 2u32, (9u8, 9u8, 9u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ta, da, 3u32, 4u32, 4u32, (0u8, 200u8, 0u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ta, da, 4u32, 2u32, 2u32, (0u8, 0u8, 0u8, 255u8))?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, ta, da, 7u32, 2u32, 2u32, (7u8, 7u8, 7u8, 255u8))?
+        rt.generate_mips(mut dev, cmd, ta, 0u32, 0u32, 3u32, 1u32, 1u32)?
+        rt.transition_all_to(mut dev, cmd, ta, d3d12_resources.STATE_COPY_SOURCE)?
+        let (ta_s0m1, ta_p0, ta_n0) = g1_stage_sub_readback(mut rt, mut dev, cmd, ta, da, 1u32)?
+        let (ta_s1m1, ta_p1, ta_n1) = g1_stage_sub_readback(mut rt, mut dev, cmd, ta, da, 4u32)?
+        let (ta_s1m2, ta_p2, ta_n2) = g1_stage_sub_readback(mut rt, mut dev, cmd, ta, da, 5u32)?
+        let (ta_s2m1, ta_p3, ta_n3) = g1_stage_sub_readback(mut rt, mut dev, cmd, ta, da, 7u32)?
+
+        // (d) sRGB gamma-correct checkerboard (0 & 255 -> ~0.5 linear -> ~188 sRGB).
+        let ds = d3d12_resources.texture_2d_desc(29u32, 4u32, 4u32, 3u16, 1u16, 1u32, 0u32)
+        let tg = g1_make_tex(mut dev, ds, d3d12_resources.STATE_COPY_DEST, "g1-mip-srgb")?
+        let (sg_fp, sg_tot) = g1_footprint(ds, 0u32)?
+        let sg_data = g1_zeros(sg_tot)
+        for y in 0u32..4u32 {
+            for x in 0u32..4u32 {
+                let v: u8 = if ((x + y) & 1u32) == 0u32 { 0u8 } else { 255u8 }
+                let off = y.to_u64() * sg_fp.row_pitch.to_u64() + x.to_u64() * 4u64
+                sg_data[off] = v; sg_data[off + 1u64] = v; sg_data[off + 2u64] = v; sg_data[off + 3u64] = 255u8
+            }
+        }
+        let (sg_up, _) = g1_make_upload_buf(mut dev, sg_data.view_of(), "g1-sg-up")?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.subresource(tg, 0u32), 0u32, 0u32, 0u32, TextureCopyLocation.footprint(sg_up, sg_fp), .None)?
+        rt.generate_mips(mut dev, cmd, tg, 0u32, 0u32, 3u32, 0u32, 1u32)?
+        rt.transition_all_to(mut dev, cmd, tg, d3d12_resources.STATE_COPY_SOURCE)?
+        let (sg_rb1, sg_p1, sg_n1) = g1_stage_sub_readback(mut rt, mut dev, cmd, tg, ds, 1u32)?
+
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        assert g1_rgba_near(g1_read_bytes(dev, t2_rb1, t2_n1)?.view_of(), t2_p1, 2u32, 1u32, (80u8, 160u8, 240u8, 255u8), 1u32)
+        assert g1_rgba_near(g1_read_bytes(dev, t2_rb2, t2_n2)?.view_of(), t2_p2, 1u32, 1u32, (80u8, 160u8, 240u8, 255u8), 1u32)
+        assert g1_rgba_near(g1_read_bytes(dev, t2_rb3, t2_n3)?.view_of(), t2_p3, 0u32, 0u32, (80u8, 160u8, 240u8, 255u8), 1u32)
+
+        assert g1_rgba_near(g1_read_bytes(dev, ts_rb0, ts_n0)?.view_of(), ts_p0, 0u32, 0u32, (255u8, 0u8, 0u8, 255u8), 0u32)
+        assert g1_rgba_near(g1_read_bytes(dev, ts_rb2, ts_n2)?.view_of(), ts_p2, 0u32, 0u32, (0u8, 200u8, 40u8, 255u8), 1u32)
+        assert g1_rgba_near(g1_read_bytes(dev, ts_rb3, ts_n3)?.view_of(), ts_p3, 0u32, 0u32, (12u8, 34u8, 56u8, 255u8), 0u32)
+
+        assert g1_rgba_near(g1_read_bytes(dev, ta_s0m1, ta_n0)?.view_of(), ta_p0, 0u32, 0u32, (9u8, 9u8, 9u8, 255u8), 0u32)
+        assert g1_rgba_near(g1_read_bytes(dev, ta_s1m1, ta_n1)?.view_of(), ta_p1, 1u32, 0u32, (0u8, 200u8, 0u8, 255u8), 1u32)
+        assert g1_rgba_near(g1_read_bytes(dev, ta_s1m2, ta_n2)?.view_of(), ta_p2, 0u32, 0u32, (0u8, 200u8, 0u8, 255u8), 1u32)
+        assert g1_rgba_near(g1_read_bytes(dev, ta_s2m1, ta_n3)?.view_of(), ta_p3, 0u32, 0u32, (7u8, 7u8, 7u8, 255u8), 0u32)
+
+        let sg_raw = g1_read_bytes(dev, sg_rb1, sg_n1)?
+        let sg_r = sg_raw[0].to_u32()
+        assert sg_r >= 175u32 && sg_r <= 200u32 && sg_raw[3] == 255u8
+
+        // (e) Non-filterable fallback (RT and CS paths) + public generate_mips on R32_FLOAT.
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        let df_rt = d3d12_resources.texture_2d_desc(41u32, 4u32, 4u32, 2u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let df_ua = d3d12_resources.texture_2d_desc(41u32, 4u32, 4u32, 2u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let tf_rt = g1_make_tex(mut dev, df_rt, d3d12_resources.STATE_COPY_DEST, "g1-mip-f32-rt")?
+        let tf_ua = g1_make_tex(mut dev, df_ua, d3d12_resources.STATE_COPY_DEST, "g1-mip-f32-ua")?
+        let tf_pub = g1_make_tex(mut dev, df_rt, d3d12_resources.STATE_COPY_DEST, "g1-mip-f32-pub")?
+        let (ffp, ftot) = g1_footprint(df_rt, 0u32)?
+        let fdata = g1_zeros(ftot)
+        let rows: [[f32; 4]; 4] = [
+            [2.0f32, 4.0f32, 10.0f32, 10.0f32],
+            [6.0f32, 8.0f32, 10.0f32, 10.0f32],
+            [1.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 1.0f32, 0.0f32, 0.0f32],
+        ]
+        for y in 0u32..4u32 {
+            for x in 0u32..4u32 {
+                let off = y.to_u64() * ffp.row_pitch.to_u64() + x.to_u64() * 4u64
+                std.bytes.store_u32_le_slice(mut fdata, off, std.f32.to_bits(rows[y.to_u64()][x.to_u64()]))
+            }
+        }
+        let (fup, _) = g1_make_upload_buf(mut dev, fdata.view_of(), "g1-f32-up")?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.subresource(tf_rt, 0u32), 0u32, 0u32, 0u32, TextureCopyLocation.footprint(fup, ffp), .None)?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.subresource(tf_ua, 0u32), 0u32, 0u32, 0u32, TextureCopyLocation.footprint(fup, ffp), .None)?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.subresource(tf_pub, 0u32), 0u32, 0u32, 0u32, TextureCopyLocation.footprint(fup, ffp), .None)?
+
+        let ci2 = rt.resolve_cmdlist_index(cmd)?
+        generate_mips_inner(mut rt.scratch, mut rt.mipgen_cache, mut dev, mut rt.cmdlists.slots[ci2].value, tf_rt, 0u32, 0u32, 2u32, 0u32, 1u32, true)?
+        generate_mips_inner(mut rt.scratch, mut rt.mipgen_cache, mut dev, mut rt.cmdlists.slots[ci2].value, tf_ua, 0u32, 0u32, 2u32, 0u32, 1u32, true)?
+        rt.generate_mips(mut dev, cmd, tf_pub, 0u32, 0u32, 2u32, 0u32, 1u32)?
+
+        rt.transition_all_to(mut dev, cmd, tf_rt, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.transition_all_to(mut dev, cmd, tf_ua, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.transition_all_to(mut dev, cmd, tf_pub, d3d12_resources.STATE_COPY_SOURCE)?
+        let (fr_rt, fp_rt, fn_rt) = g1_stage_sub_readback(mut rt, mut dev, cmd, tf_rt, df_rt, 1u32)?
+        let (fr_ua, fp_ua, fn_ua) = g1_stage_sub_readback(mut rt, mut dev, cmd, tf_ua, df_ua, 1u32)?
+        let (fr_pub, fp_pub, fn_pub) = g1_stage_sub_readback(mut rt, mut dev, cmd, tf_pub, df_rt, 1u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let rbs: [(d3d12_resources.ResourceId, u32, u64); 3] = [(fr_rt, fp_rt, fn_rt), (fr_ua, fp_ua, fn_ua), (fr_pub, fp_pub, fn_pub)]
+        for k in 0u64..3u64 {
+            let b = g1_read_bytes(dev, rbs[k].0, rbs[k].2)?
+            let p = rbs[k].1.to_u64()
+            assert std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), 0u64)) == 5.0f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), 4u64)) == 10.0f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), p)) == 1.0f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(b.view_of(), p + 4u64)) == 0.0f32
+        }
+
+        // (f) No-ops and unsupported rejections.
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        let t_one = g1_make_tex(mut dev, d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32), d3d12_resources.STATE_COMMON, "g1-mip-1")?
+        rt.generate_mips(mut dev, cmd, t_one, 0u32, 0u32, 0u32, 0u32, 0u32)?
+        rt.generate_mips(mut dev, cmd, t2, 0u32, 0u32, 1u32, 0u32, 1u32)?
+        rt.generate_mips(mut dev, cmd, t2, 0u32, 99u32, 0u32, 0u32, 1u32)?
+        let t_u32 = g1_make_tex(mut dev, d3d12_resources.texture_2d_desc(42u32, 4u32, 4u32, 2u16, 1u16, 1u32, 0u32), d3d12_resources.STATE_COMMON, "g1-mip-u32")?
+        let t_ds = g1_make_tex(mut dev, d3d12_resources.texture_2d_desc(40u32, 4u32, 4u32, 2u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), d3d12_resources.STATE_DEPTH_WRITE, "g1-mip-ds")?
+        let t_bc = g1_make_tex(mut dev, d3d12_resources.texture_2d_desc(71u32, 8u32, 8u32, 2u16, 1u16, 1u32, 0u32), d3d12_resources.STATE_COMMON, "g1-mip-bc")?
+        let t_ms = g1_make_tex(mut dev, d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 4u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET), d3d12_resources.STATE_RENDER_TARGET, "g1-mip-ms")?
+        assert (try rt.generate_mips(mut dev, cmd, t_u32, 0u32, 0u32, 0u32, 0u32, 0u32)) is .Err(.Unsupported { .. })
+        assert (try rt.generate_mips(mut dev, cmd, t_ds, 0u32, 0u32, 0u32, 0u32, 0u32)) is .Err(.Unsupported { .. })
+        assert (try rt.generate_mips(mut dev, cmd, t_bc, 0u32, 0u32, 0u32, 0u32, 0u32)) is .Err(.Unsupported { .. })
+        assert (try rt.generate_mips(mut dev, cmd, t_ms, 0u32, 0u32, 0u32, 0u32, 0u32)) is .Err(.Unsupported { .. })
+        assert (try rt.generate_mips(mut dev, cmd, fup, 0u32, 0u32, 0u32, 0u32, 0u32)) is .Err(.InvalidArg { .. })
+        let _ = try rt.close_command_list(dev, cmd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Expanded ClearUnorderedAccessView{Uint,Float} (1D, 1DArray, 2DArray, 3D, SINT, UNORM)
+// ---------------------------------------------------------------------------
+
+test "g1 clear_uav 1d 1darray 2darray 3d sint and unorm textures" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 16u32
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            }, "g1-uav-tex-h")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        let uav_st = d3d12_resources.STATE_UNORDERED_ACCESS
+
+        let d1 = d3d12_resources.texture_1d_desc(42u32, 8u32, 1u16, 1u16, uav_flag)
+        let t1 = g1_make_tex(mut dev, d1, uav_st, "g1-t1d")?
+        let (c0, g0) = g1_uav_handles(dev, heap, 0u32)?
+        try { dev.create_uav(.Some(t1), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE1D, mip_slice: 0u32 }), c0)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d1a = d3d12_resources.texture_1d_desc(41u32, 4u32, 1u16, 3u16, uav_flag)
+        let t1a = g1_make_tex(mut dev, d1a, uav_st, "g1-t1da")?
+        let (c1, g1) = g1_uav_handles(dev, heap, 1u32)?
+        let (c2, g2) = g1_uav_handles(dev, heap, 2u32)?
+        try { dev.create_uav(.Some(t1a), .None, .None, c1)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_uav(.Some(t1a), .None, .Some(d3d12_resources.UavDesc { format: 41u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE1DARRAY, first_array_slice: 1u32, array_size: 1u32 }), c2)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d2a = d3d12_resources.texture_2d_desc(42u32, 4u32, 4u32, 2u16, 3u16, 1u32, uav_flag)
+        let t2a = g1_make_tex(mut dev, d2a, uav_st, "g1-t2da")?
+        let (c3, g3) = g1_uav_handles(dev, heap, 3u32)?
+        let (c4, g4) = g1_uav_handles(dev, heap, 4u32)?
+        try { dev.create_uav(.Some(t2a), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2DARRAY, mip_slice: 1u32, first_array_slice: 0u32, array_size: 3u32 }), c3)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_uav(.Some(t2a), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE2DARRAY, mip_slice: 1u32, first_array_slice: 1u32, array_size: 1u32 }), c4)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d3u = d3d12_resources.texture_3d_desc(42u32, 4u32, 4u32, 4u16, 1u16, uav_flag)
+        let t3u = g1_make_tex(mut dev, d3u, uav_st, "g1-t3du")?
+        let (c5, g5) = g1_uav_handles(dev, heap, 5u32)?
+        let (c6, g6) = g1_uav_handles(dev, heap, 6u32)?
+        try { dev.create_uav(.Some(t3u), .None, .None, c5)? } catch { e => fail CmdError.from_resource(e) }
+        // Metal forbids partial W-slice `texture3d` UAV views (`views.blood`); test full-depth 3D `UavDesc` + partial XY rect.
+        assert (try dev.create_uav(.Some(t3u), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE3D, first_array_slice: 1u32, array_size: 2u32 }), c6)) is .Err(.NotImplemented { .. })
+        try { dev.create_uav(.Some(t3u), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_TEXTURE3D, first_array_slice: 0u32, array_size: 4u32 }), c6)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d3f = d3d12_resources.texture_3d_desc(41u32, 2u32, 2u32, 2u16, 1u16, uav_flag)
+        let t3f = g1_make_tex(mut dev, d3f, uav_st, "g1-t3df")?
+        let (c7, g7) = g1_uav_handles(dev, heap, 7u32)?
+        try { dev.create_uav(.Some(t3f), .None, .None, c7)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d3n = d3d12_resources.texture_3d_desc(28u32, 2u32, 2u32, 2u16, 1u16, uav_flag)
+        let t3n = g1_make_tex(mut dev, d3n, uav_st, "g1-t3dn")?
+        let (c8, g8) = g1_uav_handles(dev, heap, 8u32)?
+        try { dev.create_uav(.Some(t3n), .None, .None, c8)? } catch { e => fail CmdError.from_resource(e) }
+
+        let d2s = d3d12_resources.texture_2d_desc(43u32, 2u32, 2u32, 1u16, 1u16, 1u32, uav_flag)
+        let t2s = g1_make_tex(mut dev, d2s, uav_st, "g1-t2ds")?
+        let (c9, g9) = g1_uav_handles(dev, heap, 9u32)?
+        try { dev.create_uav(.Some(t2s), .None, .None, c9)? } catch { e => fail CmdError.from_resource(e) }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-ut-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        rt.set_descriptor_heaps(dev, cmd, [heap])?
+
+        rt.clear_uav_uint(dev, cmd, g0, c0, t1, [0x1122_3344u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g0, c0, t1, [0xAABB_CCDDu32, 0u32, 0u32, 0u32], [d3d12_types.Rect { left: 2, top: 0, right: 5, bottom: 1 }])?
+
+        rt.clear_uav_float(dev, cmd, g1, c1, t1a, [0.0f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        rt.clear_uav_float(dev, cmd, g2, c2, t1a, [3.25f32, 0.0f32, 0.0f32, 0.0f32], [])?
+
+        rt.clear_uav_uint(dev, cmd, g3, c3, t2a, [11u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g4, c4, t2a, [99u32, 0u32, 0u32, 0u32], [])?
+
+        rt.clear_uav_uint(dev, cmd, g5, c5, t3u, [7u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g6, c6, t3u, [0xCAFE_BABEu32, 0u32, 0u32, 0u32], [d3d12_types.Rect { left: 1, top: 1, right: 3, bottom: 3 }])?
+
+        rt.clear_uav_float(dev, cmd, g7, c7, t3f, [1.5f32, 0.0f32, 0.0f32, 0.0f32], [])?
+        rt.clear_uav_uint(dev, cmd, g8, c8, t3n, [10u32, 20u32, 30u32, 40u32], [])?
+        let neg42 = (-42i32).to_u32()
+        rt.clear_uav_uint(dev, cmd, g9, c9, t2s, [neg42, 0u32, 0u32, 0u32], [])?
+
+        let csrc = d3d12_resources.STATE_COPY_SOURCE
+        rt.transition_all_to(mut dev, cmd, t1, csrc)?
+        rt.transition_all_to(mut dev, cmd, t1a, csrc)?
+        rt.transition_all_to(mut dev, cmd, t2a, csrc)?
+        rt.transition_all_to(mut dev, cmd, t3u, csrc)?
+        rt.transition_all_to(mut dev, cmd, t3f, csrc)?
+        rt.transition_all_to(mut dev, cmd, t3n, csrc)?
+        rt.transition_all_to(mut dev, cmd, t2s, csrc)?
+
+        let (rb1, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t1, d1, 0u32)?
+        let (rb1a0, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t1a, d1a, 0u32)?
+        let (rb1a1, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t1a, d1a, 1u32)?
+        let (rb1a2, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t1a, d1a, 2u32)?
+        let (rb2a0, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2a, d2a, 1u32)?
+        let (rb2a1, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2a, d2a, 3u32)?
+        let (rb2a2, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2a, d2a, 5u32)?
+        let (rb3u, p3u, n3u) = g1_stage_sub_readback(mut rt, mut dev, cmd, t3u, d3u, 0u32)?
+        let (rb3f, p3f, n3f) = g1_stage_sub_readback(mut rt, mut dev, cmd, t3f, d3f, 0u32)?
+        let (rb3n, p3n, n3n) = g1_stage_sub_readback(mut rt, mut dev, cmd, t3n, d3n, 0u32)?
+        let (rb2s, _, _) = g1_stage_sub_readback(mut rt, mut dev, cmd, t2s, d2s, 0u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let v1 = g1_read_u32s(dev, rb1, 8u64)?
+        assert v1[0] == 0x1122_3344u32 && v1[1] == 0x1122_3344u32 && v1[2] == 0xAABB_CCDDu32
+        assert v1[3] == 0xAABB_CCDDu32 && v1[4] == 0xAABB_CCDDu32 && v1[5] == 0x1122_3344u32
+
+        let f325 = std.f32.to_bits(3.25f32)
+        assert g1_read_u32s(dev, rb1a0, 4u64)?[0] == 0u32
+        assert g1_read_u32s(dev, rb1a1, 4u64)?[2] == f325
+        assert g1_read_u32s(dev, rb1a2, 4u64)?[3] == 0u32
+
+        assert g1_read_u32s(dev, rb2a0, 2u64)?[0] == 11u32
+        assert g1_read_u32s(dev, rb2a1, 2u64)?[1] == 99u32
+        assert g1_read_u32s(dev, rb2a2, 2u64)?[0] == 11u32
+
+        let b3u = g1_read_bytes(dev, rb3u, n3u)?
+        let sp3u = p3u.to_u64() * 4u64
+        for z in 0u64..4u64 {
+            for y in 0u64..4u64 {
+                for x in 0u64..4u64 {
+                    let got = std.bytes.load_u32_le(b3u.view_of(), z * sp3u + y * p3u.to_u64() + x * 4u64)
+                    let inside = x >= 1u64 && x <= 2u64 && y >= 1u64 && y <= 2u64
+                    assert got == (if inside { 0xCAFE_BABEu32 } else { 7u32 })
+                }
+            }
+        }
+        let b3f = g1_read_bytes(dev, rb3f, n3f)?
+        assert std.bytes.load_u32_le(b3f.view_of(), p3f.to_u64() * 2u64 + p3f.to_u64() + 4u64) == std.f32.to_bits(1.5f32)
+        let b3n = g1_read_bytes(dev, rb3n, n3n)?
+        assert g1_rgba_near(b3n.view_of(), p3n, 1u32, 3u32, (10u8, 20u8, 30u8, 40u8), 0u32)
+        assert g1_read_u32s(dev, rb2s, 2u64)?[1] == neg42
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Expanded ClearUnorderedAccessView buffers (multi-dispatch, RG32, RGBA32)
+// ---------------------------------------------------------------------------
+
+test "g1 clear_uav buffer multi-dispatch boundary rg32 and rgba32" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 4u32
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE
+            }, "g1-ub-h")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let uav_flag = d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+
+        let big_n = MAX_UAV_CLEAR_ELEMS_PER_DISPATCH + 137u64
+        let (big_buf, _) = g1_make_default_buf(mut dev, big_n * 4u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "g1-ub-big")?
+        let (rg_buf, _) = g1_make_default_buf(mut dev, 96u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "g1-ub-rg")?
+        let (rgba_buf, _) = g1_make_default_buf(mut dev, 128u64, uav_flag, d3d12_resources.STATE_UNORDERED_ACCESS, "g1-ub-rgba")?
+        let (c0, g0) = g1_uav_handles(dev, heap, 0u32)?
+        let (c1, g1) = g1_uav_handles(dev, heap, 1u32)?
+        let (c2, g2) = g1_uav_handles(dev, heap, 2u32)?
+        try {
+            dev.create_uav(.Some(big_buf), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: big_n.to_u32() }), c0)?
+            dev.create_uav(.Some(rg_buf), .None, .Some(d3d12_resources.UavDesc { format: 17u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 12u32 }), c1)?
+            dev.create_uav(.Some(rgba_buf), .None, .Some(d3d12_resources.UavDesc { format: 3u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 8u32 }), c2)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let rb_big = g1_make_readback_buf(mut dev, 48u64, "g1-ub-rb-big")?
+        let rb_rg = g1_make_readback_buf(mut dev, 96u64, "g1-ub-rb-rg")?
+        let rb_rgba = g1_make_readback_buf(mut dev, 128u64, "g1-ub-rb-rgba")?
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_COMPUTE }, "g1-ub-q")?
+        let alloc = rt.create_command_allocator(dev, .Compute)?
+        let cmd = rt.create_command_list(dev, .Compute, alloc, .None)?
+        rt.set_descriptor_heaps(dev, cmd, [heap])?
+
+        rt.clear_uav_uint(dev, cmd, g0, c0, big_buf, [0x1234_5678u32, 0u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g1, c1, rg_buf, [0x1111_2222u32, 0x3333_4444u32, 0u32, 0u32], [])?
+        rt.clear_uav_uint(dev, cmd, g2, c2, rgba_buf, [0xA1A2_A3A4u32, 0xB1B2_B3B4u32, 0xC1C2_C3C4u32, 0xD1D2_D3D4u32], [])?
+
+        let csrc = d3d12_resources.STATE_COPY_SOURCE
+        rt.transition_all_to(mut dev, cmd, big_buf, csrc)?
+        rt.transition_all_to(mut dev, cmd, rg_buf, csrc)?
+        rt.transition_all_to(mut dev, cmd, rgba_buf, csrc)?
+        rt.copy_buffer_region(dev, cmd, rb_big, 0u64, big_buf, 0u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rb_big, 16u64, big_buf, (MAX_UAV_CLEAR_ELEMS_PER_DISPATCH - 2u64) * 4u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rb_big, 32u64, big_buf, (big_n - 4u64) * 4u64, 16u64)?
+        rt.copy_buffer_region(dev, cmd, rb_rg, 0u64, rg_buf, 0u64, 96u64)?
+        rt.copy_buffer_region(dev, cmd, rb_rgba, 0u64, rgba_buf, 0u64, 128u64)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let vb = g1_read_u32s(dev, rb_big, 12u64)?
+        for i in 0u64..12u64 { assert vb[i] == 0x1234_5678u32 }
+        let vrg = g1_read_u32s(dev, rb_rg, 24u64)?
+        for i in 0u64..12u64 {
+            assert vrg[i * 2u64] == 0x1111_2222u32 && vrg[i * 2u64 + 1u64] == 0x3333_4444u32
+        }
+        let vrgba = g1_read_u32s(dev, rb_rgba, 32u64)?
+        for i in 0u64..8u64 {
+            assert vrgba[i * 4u64] == 0xA1A2_A3A4u32
+            assert vrgba[i * 4u64 + 1u64] == 0xB1B2_B3B4u32
+            assert vrgba[i * 4u64 + 2u64] == 0xC1C2_C3C4u32
+            assert vrgba[i * 4u64 + 3u64] == 0xD1D2_D3D4u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cached scratch upload & `*_direct` dispatch / draw paths
+// ---------------------------------------------------------------------------
+
+test "g1 cached scratch upload rollover and direct dispatch" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_COMPUTE }, "g1-dir-q")?
+        let alloc = rt.create_command_allocator(dev, .Compute)?
+        let cmd = rt.create_command_list(dev, .Compute, alloc, .None)?
+
+        let odd: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        let va0 = rt.stage_upload_bytes_direct(dev, cmd, odd, 16u64)?
+        let ci = rt.resolve_cmdlist_index(cmd)?
+        let cpu0 = rt.cmdlists.slots[ci].value.enc.cur_upload_cpu_ptr
+        let gpu0 = rt.cmdlists.slots[ci].value.enc.cur_upload_gpu_va
+        assert cpu0 != 0u64 && gpu0 != 0u64 && va0 == gpu0
+        assert rt.cmdlists.slots[ci].value.upload_buffers.len() == 1u64
+        let back = g1_zeros(13u64)
+        port_guest_mem.GuestMemSys.read_into(cpu0, mut back, 13u64)
+        for i in 0u64..13u64 { assert back[i] == odd[i] }
+
+        // Second small upload stays on the same cached chunk.
+        let va1 = rt.stage_upload_bytes_direct(dev, cmd, odd, 16u64)?
+        assert va1 == gpu0 + 16u64
+        assert rt.cmdlists.slots[ci].value.enc.cur_upload_cpu_ptr == cpu0
+        assert rt.cmdlists.slots[ci].value.enc.cur_upload_gpu_va == gpu0
+        assert rt.cmdlists.slots[ci].value.upload_buffers.len() == 1u64
+
+        // Oversized upload rolls over to a fresh chunk and updates cached pointers.
+        let huge = g1_zeros(CMD_UPLOAD_CHUNK_BYTES + 16u64)
+        let va2 = rt.stage_upload_bytes_direct(dev, cmd, huge.view_of(), 16u64)?
+        assert rt.cmdlists.slots[ci].value.upload_buffers.len() == 2u64
+        assert rt.cmdlists.slots[ci].value.enc.cur_upload_gpu_va == va2 && va2 != gpu0
+        assert rt.cmdlists.slots[ci].value.enc.cur_upload_cpu_ptr != 0u64 && rt.cmdlists.slots[ci].value.enc.cur_upload_cpu_ptr != cpu0
+
+        // Live `dispatch_direct` consuming dirty root args uploaded via `cur_upload_cpu_ptr`.
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Constants { shader_register: 0u32, register_space: 0u32, num_32bit_values: 4u32 }
+                },
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Args { uint base; uint mul; uint bias; uint pad; device uint *out; };
+kernel void cs_dir(constant Args &a [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    a.out[tid] = tid * a.mul + a.base + a.bias;
+}
+"""
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: msl, entry: "cs_dir" }
+                root_signature: .Some(rs_desc)
+                threadgroup_size: .Some([16u32, 1u32, 1u32])
+                label: "g1-cs-dir"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let (uav, uav_va) = g1_make_default_buf(mut dev, 64u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "g1-dir-uav")?
+        let rb = g1_make_readback_buf(mut dev, 64u64, "g1-dir-rb")?
+        rt.set_pipeline_state_compute(cmd, cpso)?
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_compute_root_32bit_constants(cmd, 0u32, [100u32, 3u32, 7u32, 0u32], 0u32)?
+        rt.set_compute_root_uav(cmd, 1u32, uav_va)?
+        rt.dispatch_direct(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        rt.transition_all_to(mut dev, cmd, uav, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, uav, 0u64, 64u64)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        let got = g1_read_u32s(dev, rb, 16u64)?
+        for i in 0u64..16u64 { assert got[i] == i.to_u32() * 3u32 + 107u32 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. dirty_vb_mask (live dual-slot draw) & gated multi-execute replay
+// ---------------------------------------------------------------------------
+
+test "g1 dirty vb bitmask and replay gating multi-execute" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = g1_open()?
+        defer { rt.destroy(); psos.destroy(); dev.destroy() }
+        assert !rt.record_replay()
+
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-vbr-q")?
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+
+        // Dual-slot VB shader (slot 0 = position, slot 2 = color).
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct VIn { float4 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };
+struct VOut { float4 pos [[position]]; float4 col; };
+vertex VOut vs_vb(VIn in [[stage_in]]) { VOut o; o.pos = in.pos; o.col = in.col; return o; }
+fragment float4 ps_vb(VOut in [[stage_in]]) { return in.col; }
+"""
+        let f4 = d3d12_types.vertex_format(2u32) ?? 31u32
+        let il = try {
+            d3d12_pipeline.InputLayout.from_raw(
+                [
+                    port_metal4.VertexAttrDesc { index: 0u32, format: f4, offset: 0u32, buffer_index: d3d12_pipeline.vertex_buffer_index(0u32) },
+                    port_metal4.VertexAttrDesc { index: 1u32, format: f4, offset: 0u32, buffer_index: d3d12_pipeline.vertex_buffer_index(2u32) },
+                ],
+                [
+                    port_metal4.VertexLayoutDescV2 { buffer_index: d3d12_pipeline.vertex_buffer_index(0u32), stride: 16u32, step_function: port_metal4.VERTEX_STEP_PER_VERTEX, step_rate: 1u32 },
+                    port_metal4.VertexLayoutDescV2 { buffer_index: d3d12_pipeline.vertex_buffer_index(2u32), stride: 16u32, step_function: port_metal4.VERTEX_STEP_PER_VERTEX, step_rate: 1u32 },
+                ],
+            )?
+        } catch { e => fail CmdError.from_pipeline(e) }
+        let gpso = try {
+            psos.create_graphics_pso(d3d12_pipeline.GraphicsPipelineDesc {
+                vs: .Msl { source: msl.clone(), entry: "vs_vb" }
+                ps: .Some(.Msl { source: msl, entry: "ps_vb" })
+                rasterizer_override: .Some(d3d12_pipeline.RasterState { cull_mode: port_metal4.CULL_NONE })
+                raw_input_layout: .Some(il)
+                rtv_formats: [28u32]
+                label: "g1-vb-pso"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let (_, pos_va) = g1_make_upload_buf(mut dev, g1_f32s_to_bytes([-1.0f32, -1.0f32, 0.0f32, 1.0f32, 3.0f32, -1.0f32, 0.0f32, 1.0f32, -1.0f32, 3.0f32, 0.0f32, 1.0f32]).view_of(), "g1-pos")?
+        let (_, red_va) = g1_make_upload_buf(mut dev, g1_f32s_to_bytes([1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32]).view_of(), "g1-red")?
+        let (_, grn_va) = g1_make_upload_buf(mut dev, g1_f32s_to_bytes([0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32]).view_of(), "g1-grn")?
+
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 8u32, 8u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_tex = g1_make_tex(mut dev, rt_desc, d3d12_resources.STATE_RENDER_TARGET, "g1-vb-rt")?
+        let rtv_h = try { dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "g1-rtv-h")? } catch { e => fail CmdError.from_resource(e) }
+        let rtv_c = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_tex), .None, rtv_c)? } catch { e => fail CmdError.from_resource(e) }
+
+        let ci = rt.resolve_cmdlist_index(cmd)?
+        let vb_pos = VertexBufferView { buffer_location: pos_va, size_in_bytes: 48u32, stride_in_bytes: 16u32 }
+        let vb_red = VertexBufferView { buffer_location: red_va, size_in_bytes: 48u32, stride_in_bytes: 16u32 }
+        let vb_grn = VertexBufferView { buffer_location: grn_va, size_in_bytes: 48u32, stride_in_bytes: 16u32 }
+        rt.ia_set_vertex_buffers(cmd, 0u32, [vb_pos])?
+        rt.ia_set_vertex_buffers(cmd, 2u32, [vb_red])?
+        rt.ia_set_vertex_buffers(cmd, 11u32, [vb_red])?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0805u16
+        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0x0805u16
+
+        rt.om_set_render_targets(dev, cmd, [rtv_c], .None)?
+        rt.set_pipeline_state_graphics(cmd, gpso)?
+        rt.ia_set_primitive_topology(cmd, d3d12_types.TOPO_TRIANGLELIST)?
+        rt.rs_set_viewports(cmd, [d3d12_types.Viewport { x: 0.0f32, y: 0.0f32, w: 8.0f32, h: 8.0f32, min_depth: 0.0f32, max_depth: 1.0f32 }])?
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 0, top: 0, right: 8, bottom: 8 }])?
+        rt.draw_instanced_direct(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+
+        // Identical re-bind leaves dirty_vb_mask clear; updating slot 2 sets only bit 2.
+        rt.ia_set_vertex_buffers(cmd, 2u32, [vb_red])?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+        rt.ia_set_vertex_buffers(cmd, 2u32, [vb_grn])?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0x0004u16
+        rt.rs_set_scissor_rects(cmd, [d3d12_types.Rect { left: 2, top: 2, right: 6, bottom: 6 }])?
+        rt.draw_instanced_direct(dev, psos, cmd, 3u32, 1u32, 0u32, 0u32)?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+
+        rt.clear_state(dev, cmd, .None)?
+        assert rt.cmdlists.slots[ci].value.enc.dirty_vb_mask == 0u16
+        assert rt.cmdlists.slots[ci].value.enc.nonzero_vb_mask == 0u16
+
+        rt.transition_all_to(mut dev, cmd, rt_tex, d3d12_resources.STATE_COPY_SOURCE)?
+        let (rt_rb, rt_p, rt_n) = g1_stage_sub_readback(mut rt, mut dev, cmd, rt_tex, rt_desc, 0u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        let pix = g1_read_bytes(dev, rt_rb, rt_n)?
+        assert g1_rgba_near(pix.view_of(), rt_p, 0u32, 0u32, (255u8, 0u8, 0u8, 255u8), 0u32)
+        assert g1_rgba_near(pix.view_of(), rt_p, 4u32, 4u32, (0u8, 255u8, 0u8, 255u8), 0u32)
+
+        // Default replay gating: non-empty cmdlist records 0 ops, executes once, rejects 2nd execute.
+        let (dst, _) = g1_make_default_buf(mut dev, 16u64, 0u32, d3d12_resources.STATE_COPY_DEST, "g1-rep-dst")?
+        let rb = g1_make_readback_buf(mut dev, 16u64, "g1-rep-rb")?
+        let (up, _) = g1_make_upload_buf(mut dev, [9u8, 8u8, 7u8, 6u8], "g1-rep-up")?
+        let (zup, _) = g1_make_upload_buf(mut dev, [0u8; 16], "g1-rep-zup")?
+        let mdesc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 2u16, 1u16, 1u32, 0u32)
+        let mtex = g1_make_tex(mut dev, mdesc, d3d12_resources.STATE_COPY_DEST, "g1-rep-mtex")?
+        let (mfp1, mtot1) = g1_footprint(mdesc, 1u32)?
+        let mrb1 = g1_make_readback_buf(mut dev, mtot1, "g1-rep-mrb1")?
+
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        // Empty cmdlist still re-executes cleanly when replay is disabled.
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.write_buffer_u32(dev, cmd, rb, 0u64, 0x55AA_55AAu32)?
+        assert rt.cmdlists.slots[ci].value.enc.replay.ops.is_empty()
+        assert rt.cmdlists.slots[ci].value.enc.replay.omitted
+        assert (try rt.set_cmdlist_replayable(cmd, true)) is .Err(.InvalidCall { .. })
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        assert g1_read_u32s(dev, rb, 1u64)?[0] == 0x55AA_55AAu32
+        assert (try rt.execute_command_lists(mut dev, q, [cmd])) is .Err(.NotImplemented { .. })
+
+        // Opt-in replayable cmdlist replays copy_buffer_region + write_buffer_u32 + generate_mips.
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, cmd, mtex, mdesc, 0u32, 4u32, 4u32, (60u8, 120u8, 180u8, 255u8))?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.set_cmdlist_replayable(cmd, true)?
+        assert rt.cmdlist_replayable(cmd)?
+        rt.copy_buffer_region(dev, cmd, dst, 0u64, up, 0u64, 4u64)?
+        rt.write_buffer_u32(dev, cmd, rb, 4u64, 0x7788_99AAu32)?
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, up, 0u64, 4u64)?
+        rt.generate_mips(mut dev, cmd, mtex, 0u32, 0u32, 2u32, 0u32, 1u32)?
+        g1_exec_wait(mut rt, mut dev, q, cmd)?
+        let r1 = g1_read_u32s(dev, rb, 2u64)?
+        assert r1[0] == 0x0607_0809u32 && r1[1] == 0x7788_99AAu32
+
+        // Wipe readback & mip 1, then re-execute `cmd` without Reset.
+        let helper = rt.create_command_list(dev, .Direct, alloc, .None)?
+        rt.copy_buffer_region(dev, helper, rb, 0u64, zup, 0u64, 16u64)?
+        g1_upload_sub_solid_rgba(mut rt, mut dev, helper, mtex, mdesc, 1u32, 2u32, 2u32, (0u8, 0u8, 0u8, 255u8))?
+        g1_exec_wait(mut rt, mut dev, q, helper)?
+        assert g1_read_u32s(dev, rb, 2u64)?[1] == 0u32
+
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        let r2 = g1_read_u32s(dev, rb, 2u64)?
+        assert r2[0] == 0x0607_0809u32 && r2[1] == 0x7788_99AAu32
+
+        rt.reset_command_list(dev, helper, alloc, .None)?
+        rt.transition_all_to(mut dev, helper, mtex, d3d12_resources.STATE_COPY_SOURCE)?
+        rt.copy_texture_region(dev, helper, TextureCopyLocation.footprint(mrb1, mfp1), 0u32, 0u32, 0u32, TextureCopyLocation.subresource(mtex, 1u32), .None)?
+        g1_exec_wait(mut rt, mut dev, q, helper)?
+        assert g1_rgba_near(g1_read_bytes(dev, mrb1, mtot1)?.view_of(), mfp1.row_pitch, 0u32, 0u32, (60u8, 120u8, 180u8, 255u8), 1u32)
+
+        // Runtime-wide `new_with_replay(true)` and `set_record_replay(false)`.
+        let rt2 = CmdRuntime.new_with_replay(true)
+        defer rt2.destroy()
+        assert rt2.record_replay()
+        let q2 = rt2.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "g1-rt2-q")?
+        let a2 = rt2.create_command_allocator(dev, .Direct)?
+        let c2 = rt2.create_command_list(dev, .Direct, a2, .None)?
+        assert rt2.cmdlist_replayable(c2)?
+        rt2.write_buffer_u32(dev, c2, rb, 8u64, 0x1357_2468u32)?
+        g1_exec_wait(mut rt2, mut dev, q2, c2)?
+        rt2.execute_command_lists(mut dev, q2, [c2])?
+        rt2.queue_wait_idle(dev, q2)?
+        assert g1_read_u32s(dev, rb, 3u64)?[2] == 0x1357_2468u32
+        rt2.set_record_replay(false)
+        assert !rt2.record_replay()
+    }
+}

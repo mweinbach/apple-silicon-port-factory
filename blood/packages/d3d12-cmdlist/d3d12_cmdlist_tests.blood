@@ -1433,7 +1433,13 @@ fragment float4 ps_red() { return float4(1.0, 0.0, 0.0, 1.0); }
             (h.cpu_handle(0u32)?, h.gpu_handle(0u32)?)
         } catch { e => fail CmdError.from_resource(e) }
         try { dev.create_uav(.Some(t3d_id), .None, .None, tc)? } catch { e => fail CmdError.from_resource(e) }
-        assert (try rt.clear_uav_uint(dev, cmd, tg, tc, t3d_id, [1u32; 4], [])) is .Err(.NotImplemented { .. })
+        // 3D UAV clear is now supported (full value checks live in `d3d12_cmdlist_g1_tests.blood`);
+        // verify unsupported format/operation (`clear_uav_uint` on `R16G16B16A16_FLOAT`) stays `.NotImplemented`.
+        rt.clear_uav_uint(dev, cmd, tg, tc, t3d_id, [1u32; 4], [])?
+        let tf16_desc = d3d12_resources.texture_2d_desc(10u32, 2u32, 2u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let tf16_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, tf16_desc, d3d12_resources.STATE_UNORDERED_ACCESS, .None, "d3d12-test-tf16")? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_uav(.Some(tf16_id), .None, .None, tc)? } catch { e => fail CmdError.from_resource(e) }
+        assert (try rt.clear_uav_uint(dev, cmd, tg, tc, tf16_id, [1u32; 4], [])) is .Err(.NotImplemented { .. })
         let _ = try rt.close_command_list(dev, cmd)
 
         // Duplicate in same batch -> InvalidCall; re-executing a committed command list
@@ -1754,6 +1760,7 @@ test "re-execute committed command list replays real gpu copy" {
         let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "reexec-q")?
         let a = rt.create_command_allocator(dev, .Direct)?
         let cmd = rt.create_command_list(dev, .Direct, a, .None)?
+        rt.set_cmdlist_replayable(cmd, true)?
 
         let pat: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         let (up, _) = make_upload_buf(mut dev, pat, "reexec-up")?

@@ -28,8 +28,6 @@ pub const TARGET_DESCRIPTOR_SIZE: u32 = 32
 /// D3D12 maximum number of descriptors in a shader-visible sampler heap.
 pub const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048
 
-priv const COPY_CHUNK_BYTES: u64 = 4096
-
 /// Return the descriptor stride in bytes for `heap_type`, or `E_INVALIDARG`.
 pub fn descriptor_increment_size(heap_type: u32) -> u32 fails { D3d12Error } {
     match heap_type {
@@ -97,6 +95,53 @@ pub struct DescriptorHeap {
     priv uav_count: u32
 }
 
+fn DescriptorHeap.empty() -> DescriptorHeap {
+    DescriptorHeap {
+        kind: 0u32
+        count: 0u32
+        increment_size: 0u32
+        byte_len: 0u64
+        shader_visible: false
+        cpu_base: 0u64
+        gpu_base: 0u64
+        gpu_bytes: 0u64
+        gpu_buf: .None
+        host_bytes: []
+        uav_meta: Map.new()
+        uav_count: 0u32
+    }
+}
+
+/// Write `src` into a shader-visible heap's `StorageModeShared` buffer at `off`
+/// using the cached `cpu_base` pointer via `port_guest_mem.GuestMemSys.write_from`
+/// (unaligned-safe `memmove`, avoiding per-call Objective-C `storageMode`/`length`/
+/// `contents` dispatch). Caller must have bounds-checked `off + src.len() <= h.byte_len`.
+fn DescriptorHeap.write_gpu_checked_direct(
+    h: DescriptorHeap,
+    buf: port_metal4.Buffer,
+    off: u64,
+    src: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
+    let n = src.len()
+    if n == 0u64 { return }
+    if h.cpu_base != 0u64 && off <= h.gpu_bytes && n <= h.gpu_bytes - off {
+        port_guest_mem.GuestMemSys.write_from(h.cpu_base + off, src, n)
+        return
+    }
+    try { buf.write(off, src)? } catch { e => fail err_from_metal(e) }
+}
+
+/// Write `src` into a shader-visible heap's `MTLBuffer` when the caller only
+/// holds `port_metal4.Metal4Ffi` (preserving existing `pub` effect signatures).
+fn DescriptorHeap.write_gpu_checked(
+    buf: port_metal4.Buffer,
+    off: u64,
+    src: [u8],
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    if src.is_empty() { return }
+    try { buf.write(off, src)? } catch { e => fail err_from_metal(e) }
+}
+
 priv fn zero_fill_mtl_buffer(cpu_base: u64, total: u64) needs { port_guest_mem.GuestMemSys } {
     if total > 0 && cpu_base != 0 {
         port_guest_mem.GuestMemSys.zero(cpu_base, total)
@@ -105,27 +150,8 @@ priv fn zero_fill_mtl_buffer(cpu_base: u64, total: u64) needs { port_guest_mem.G
 
 fn copy_host_bytes_overlap(mut bytes: Vec<u8>, dst_off: u64, src_off: u64, len: u64) {
     if len == 0 || dst_off == src_off { return }
-    let scratch: [u8; 4096] = [0; 4096]
-    if dst_off < src_off || dst_off >= src_off + len {
-        let done: u64 = 0
-        while done < len {
-            let n = std.num.min(len - done, COPY_CHUNK_BYTES)
-            let _ = std.slice.copy_bytes(mut scratch[0..n], bytes.view_of()[src_off + done..src_off + done + n])
-            let dst_v = bytes.view_of_mut()
-            let _ = std.slice.copy_bytes(mut dst_v[dst_off + done..dst_off + done + n], scratch[0..n])
-            done += n
-        }
-    } else {
-        let rem: u64 = len
-        while rem > 0 {
-            let n = std.num.min(rem, COPY_CHUNK_BYTES)
-            let off = rem - n
-            let _ = std.slice.copy_bytes(mut scratch[0..n], bytes.view_of()[src_off + off..src_off + off + n])
-            let dst_v = bytes.view_of_mut()
-            let _ = std.slice.copy_bytes(mut dst_v[dst_off + off..dst_off + off + n], scratch[0..n])
-            rem = off
-        }
-    }
+    let v = bytes.view_of_mut()
+    std.slice.copy_within(mut v, dst_off, src_off, len)
 }
 
 priv fn make_zero_vec(len: u64) -> Vec<u8> {
@@ -281,7 +307,7 @@ fn DescriptorHeap.write_raw_range(mut h: DescriptorHeap, offset: u64, src: [u8])
     if src.is_empty() { return }
     match h.gpu_buf {
         .Some(buf) => {
-            try { buf.write(start, src)? } catch { e => fail err_from_metal(e) }
+            DescriptorHeap.write_gpu_checked(buf, start, src)?
         }
         .None => {
             let dst_v = h.host_bytes.view_of_mut()
@@ -353,4 +379,225 @@ pub fn DescriptorHeap.read_target_view(h: DescriptorHeap, index: u32) -> TargetV
     }
     let off = index.to_u64() * TARGET_DESCRIPTOR_SIZE.to_u64()
     TargetView.from_bytes(h.host_bytes[off..off + 32u64])?
+}
+
+// ---------------------------------------------------------------------------
+// In-place generational `DescriptorHeap` slot table & `uav_meta` copy helpers
+// ---------------------------------------------------------------------------
+
+struct DescHeapSlot {
+    generation: u32
+    occupied: bool
+    value: DescriptorHeap
+}
+
+struct DescHeapTable {
+    slots: Vec<DescHeapSlot>
+    free: Vec<u32>
+    live: u64
+}
+
+fn DescHeapTable.new() -> DescHeapTable {
+    DescHeapTable { slots: [], free: [], live: 0 }
+}
+
+fn DescHeapTable.insert(mut t: DescHeapTable, move val: DescriptorHeap) -> (u32, u32) fails { D3d12Error } {
+    if (try t.free.pop()) is .Ok(idx) {
+        let i = idx.to_u64()
+        let gen = t.slots[i].generation
+        t.slots[i].value = move val
+        t.slots[i].occupied = true
+        t.live += 1
+        return (idx, gen)
+    }
+    let len = t.slots.len()
+    if len >= std.u32.MAX.to_u64() {
+        fail .OutOfMemory { message: "handle table capacity exhausted" }
+    }
+    let idx = len.to_u32()
+    t.slots.push(DescHeapSlot { generation: 1, occupied: true, value: move val })
+    t.live += 1
+    (idx, 1)
+}
+
+fn DescHeapTable.resolve_index(
+    t: DescHeapTable,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> u64 fails { D3d12Error } {
+    if generation == 0 {
+        fail .StaleHandle { kind: kind.clone(), raw: (generation.to_u64() << 32) | index.to_u64() }
+    }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        fail .StaleHandle { kind: kind.clone(), raw: (generation.to_u64() << 32) | index.to_u64() }
+    }
+    i
+}
+
+fn DescHeapTable.get_view(
+    t: DescHeapTable,
+    index: u32,
+    generation: u32,
+    kind: str,
+) -> view DescriptorHeap from { t } fails { D3d12Error } {
+    let i = t.resolve_index(index, generation, kind)?
+    t.slots[i].value
+}
+
+fn DescHeapTable.take_at(mut t: DescHeapTable, i: u64) -> DescriptorHeap {
+    t.slots[i].occupied = false
+    std.mem.replace(mut t.slots[i].value, DescriptorHeap.empty())
+}
+
+fn DescHeapTable.take(mut t: DescHeapTable, index: u32, generation: u32) -> Option<DescriptorHeap> {
+    if generation == 0 { return .None }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        return .None
+    }
+    .Some(t.take_at(i))
+}
+
+fn DescHeapTable.put_back(mut t: DescHeapTable, index: u32, move val: DescriptorHeap) {
+    let i = index.to_u64()
+    if i < t.slots.len() {
+        t.slots[i].value = move val
+        t.slots[i].occupied = true
+    }
+}
+
+fn DescHeapTable.remove(mut t: DescHeapTable, index: u32, generation: u32) -> Option<DescriptorHeap> {
+    if generation == 0 { return .None }
+    let i = index.to_u64()
+    if i >= t.slots.len() || t.slots[i].generation != generation || !t.slots[i].occupied {
+        return .None
+    }
+    let taken = t.take_at(i)
+    let gen = t.slots[i].generation
+    if gen < std.u32.MAX {
+        t.slots[i].generation = gen + 1
+        t.free.push(index)
+    } else {
+        t.slots[i].generation = 0
+    }
+    t.live -= 1
+    .Some(move taken)
+}
+
+fn DescHeapTable.drain_all(mut t: DescHeapTable) -> Vec<DescriptorHeap> {
+    let out: Vec<DescriptorHeap> = Vec.with_capacity(t.live)
+    for slot in mut t.slots {
+        if slot.occupied {
+            slot.occupied = false
+            out.push(std.mem.replace(mut slot.value, DescriptorHeap.empty()))
+        }
+        let gen = slot.generation
+        if gen > 0 && gen < std.u32.MAX {
+            slot.generation = gen + 1
+        } else {
+            slot.generation = 0
+        }
+    }
+    let empty_free: Vec<u32> = []
+    t.free = empty_free
+    t.live = 0
+    out
+}
+
+fn prune_uav_meta_in_place(mut dst_h: DescriptorHeap, dst_idx: u32, num_descriptors: u32) {
+    if dst_h.uav_count == 0u32 { return }
+    let count = num_descriptors.to_u64()
+    if dst_h.uav_count < num_descriptors {
+        let d0 = dst_idx.to_u64()
+        let d1 = d0 + count
+        let keys = dst_h.uav_meta.keys_view()
+        let drop_keys: Vec<u32> = []
+        for i in 0u64..keys.len() {
+            let ku = keys[i].to_u64()
+            if ku >= d0 && ku < d1 {
+                drop_keys.push(keys[i])
+            }
+        }
+        for i in 0u64..drop_keys.len() {
+            let _ = dst_h.uav_meta.remove(drop_keys[i])
+        }
+    } else {
+        for k in 0u32..num_descriptors {
+            let _ = dst_h.uav_meta.remove(dst_idx + k)
+            if dst_h.uav_meta.is_empty() { break }
+        }
+    }
+    dst_h.uav_count = dst_h.uav_meta.len().to_u32()
+}
+
+fn copy_uav_meta_disjoint(
+    mut dst_h: DescriptorHeap,
+    dst_idx: u32,
+    src_h: DescriptorHeap,
+    src_idx: u32,
+    num_descriptors: u32,
+) {
+    if src_h.uav_count == 0u32 {
+        prune_uav_meta_in_place(mut dst_h, dst_idx, num_descriptors)
+        return
+    }
+    let dst_had_uav = dst_h.uav_count != 0u32
+    let count = num_descriptors.to_u64()
+    if !dst_had_uav && src_h.uav_count < num_descriptors {
+        let s0 = src_idx.to_u64()
+        let s1 = s0 + count
+        let keys = src_h.uav_meta.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let ku = k.to_u64()
+            if ku >= s0 && ku < s1 {
+                if src_h.uav_meta.lookup(k) is .Some(rec) {
+                    dst_h.uav_meta.insert(dst_idx + (ku - s0).to_u32(), rec)
+                }
+            }
+        }
+    } else if !dst_had_uav {
+        for k in 0u32..num_descriptors {
+            if src_h.uav_meta.lookup(src_idx + k) is .Some(rec) {
+                dst_h.uav_meta.insert(dst_idx + k, rec)
+            }
+        }
+    } else {
+        for k in 0u32..num_descriptors {
+            match src_h.uav_meta.lookup(src_idx + k) {
+                .Some(rec) => dst_h.uav_meta.insert(dst_idx + k, rec)
+                .None => { let _ = dst_h.uav_meta.remove(dst_idx + k) }
+            }
+        }
+    }
+    dst_h.uav_count = dst_h.uav_meta.len().to_u32()
+}
+
+fn copy_uav_meta_same_heap(
+    mut h: DescriptorHeap,
+    dst_idx: u32,
+    src_idx: u32,
+    num_descriptors: u32,
+) {
+    if dst_idx < src_idx {
+        for k in 0u32..num_descriptors {
+            match h.uav_meta.lookup(src_idx + k) {
+                .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
+                .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+            }
+        }
+    } else {
+        let rem = num_descriptors
+        while rem > 0u32 {
+            let k = rem - 1u32
+            match h.uav_meta.lookup(src_idx + k) {
+                .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
+                .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+            }
+            rem = k
+        }
+    }
+    h.uav_count = h.uav_meta.len().to_u32()
 }
