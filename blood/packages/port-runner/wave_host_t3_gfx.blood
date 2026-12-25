@@ -1,0 +1,990 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 graphics & KMT handlers (`0x0D06`, `0x0D07`, `0x0D08`,
+/// `0x1601`). Codecs (`0x1605`) and peer dispatch (`0x1704`) live in
+/// `wave_host_t3_codec_peer.blood`.
+namespace port_runner
+
+priv const WAVE_MAX_GDI_ITEMS: u32 = 16_384u32
+priv const WAVE_MAX_IMAGE_DIM: u32 = 16_384u32
+
+priv fn wave_f32_bits_finite(bits: u32) -> bool {
+    (bits & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+priv fn wave_rd_u32_be(buf: [u8], off: u64) -> Option<u32> {
+    if off > buf.len() || buf.len() - off < 4u64 { return .None }
+    .Some(
+        (buf[off].to_u32() << 24u32)
+            | (buf[off + 1u64].to_u32() << 16u32)
+            | (buf[off + 2u64].to_u32() << 8u32)
+            | buf[off + 3u64].to_u32(),
+    )
+}
+
+priv fn wave_rgn_type_for_len(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else if n == 1u64 { 2u64 } else { 3u64 }
+}
+
+priv fn wave_round_f64_i32(v: f64) -> i32 {
+    if v >= 2147483647.0 { return std.i32.MAX }
+    if v <= -2147483648.0 { return std.i32.MIN }
+    if v >= 0.0 { (v + 0.5).to_i64().to_i32() } else { (v - 0.5).to_i64().to_i32() }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0D06 — `WAVE_OP_GDI32_REGION_CLIP`
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_gdi32_region_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let hdc = req.a0
+    match req.subop {
+        20u64 => {
+            if hdc == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let n = req.in_len.to_u64()
+            if n < 4u64 || n > WAVE_MAX_STR_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let .Some(cnt) = wave_rd_u32_le(raw.view_of(), 0u64) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if cnt > WAVE_MAX_GDI_ITEMS || 4u64 + cnt.to_u64() * 16u64 > n {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let rects: Vec<[i32; 4]> = Vec.with_capacity(cnt.to_u64())
+            for i in 0u32..cnt {
+                let o = 4u64 + i.to_u64() * 16u64
+                let l = (wave_rd_u32_le(raw.view_of(), o) ?? 0u32).cast_signed()
+                let t = (wave_rd_u32_le(raw.view_of(), o + 4u64) ?? 0u32).cast_signed()
+                let r = (wave_rd_u32_le(raw.view_of(), o + 8u64) ?? 0u32).cast_signed()
+                let b = (wave_rd_u32_le(raw.view_of(), o + 12u64) ?? 0u32).cast_signed()
+                rects.push([l, t, r, b])
+            }
+            let rty = wave_rgn_type_for_len(rects.len())
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let rc: i32 = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        value.dc_clips.insert(hdc, std.mem.replace(mut rects, []))
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        0i32
+                    }
+                    .Reentrant | .Contended => port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    .Invalid => port_wave_abi.WAVE_HOST_UNAVAILABLE
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = rty
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => {
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, has, cnt, packed): (i32, bool, u64, Vec<u8>) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, bool, u64, Vec<u8>) = if value.dc_clips.get_view(hdc) is .Some(rv) {
+                            let b = std.bytes.Bytes.with_capacity(4u64 + rv.len() * 16u64)
+                            b.push_u32_le(rv.len().to_u32())
+                            for i in 0u64..rv.len() {
+                                b.push_u32_le(rv[i][0].cast_unsigned())
+                                b.push_u32_le(rv[i][1].cast_unsigned())
+                                b.push_u32_le(rv[i][2].cast_unsigned())
+                                b.push_u32_le(rv[i][3].cast_unsigned())
+                            }
+                            let pr = std.bytes.Bytes.into_vec(move b)
+                            (0i32, true, rv.len(), move pr)
+                        } else {
+                            (0i32, false, 0u64, [])
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false, 0u64, [])
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false, 0u64, [])
+                }
+            }
+            if rc != 0i32 { return rc }
+            if !has {
+                rep.r0 = 0u64
+                rep.r1 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            rep.r0 = wave_rgn_type_for_len(cnt)
+            rep.r1 = cnt
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        22u64 => {
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, has, rty, r0, r1): (i32, bool, u64, u64, u64) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, bool, u64, u64, u64) = if value.dc_clips.get_view(hdc) is .Some(rv) {
+                            if rv.is_empty() {
+                                (0i32, true, 1u64, 0u64, 0u64)
+                            } else {
+                                let ml = rv[0u64][0]
+                                let mt = rv[0u64][1]
+                                let mr = rv[0u64][2]
+                                let mb = rv[0u64][3]
+                                for i in 1u64..rv.len() {
+                                    if rv[i][0] < ml { ml = rv[i][0] }
+                                    if rv[i][1] < mt { mt = rv[i][1] }
+                                    if rv[i][2] > mr { mr = rv[i][2] }
+                                    if rv[i][3] > mb { mb = rv[i][3] }
+                                }
+                                let p0 = ml.cast_unsigned().to_u64() | (mt.cast_unsigned().to_u64() << 32u32)
+                                let p1 = mr.cast_unsigned().to_u64() | (mb.cast_unsigned().to_u64() << 32u32)
+                                (0i32, true, wave_rgn_type_for_len(rv.len()), p0, p1)
+                            }
+                        } else {
+                            (0i32, false, 0u64, 0u64, 0u64)
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false, 0u64, 0u64, 0u64)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false, 0u64, 0u64, 0u64)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if !has { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            rep.r0 = r0
+            rep.r1 = r1
+            rep.r2 = rty
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => {
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, removed): (i32, bool) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let ok = value.dc_clips.remove(hdc).is_some()
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, ok)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false)
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = if removed { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_gdi32_region_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        0u64 => wave_call_export_op(h, "gdi32.dll", "CreateRectRgn", req, mut rep)
+        1u64 => wave_call_export_op(h, "gdi32.dll", "CreateRectRgnIndirect", req, mut rep)
+        2u64 => wave_call_export_op(h, "gdi32.dll", "ExtCreateRegion", req, mut rep)
+        3u64 => wave_call_export_op(h, "gdi32.dll", "CombineRgn", req, mut rep)
+        4u64 => wave_call_export_op(h, "gdi32.dll", "OffsetRgn", req, mut rep)
+        5u64 => wave_call_export_op(h, "gdi32.dll", "GetRgnBox", req, mut rep)
+        6u64 => wave_call_export_op(h, "gdi32.dll", "GetRegionData", req, mut rep)
+        7u64 => wave_call_export_op(h, "gdi32.dll", "SelectClipRgn", req, mut rep)
+        8u64 => wave_call_export_op(h, "gdi32.dll", "ExtSelectClipRgn", req, mut rep)
+        9u64 => wave_call_export_op(h, "gdi32.dll", "GetClipRgn", req, mut rep)
+        10u64 => wave_call_export_op(h, "gdi32.dll", "GetClipBox", req, mut rep)
+        11u64 => wave_call_export_op(h, "gdi32.dll", "IntersectClipRect", req, mut rep)
+        12u64 => wave_call_export_op(h, "gdi32.dll", "ExcludeClipRect", req, mut rep)
+        13u64 => wave_call_export_op(h, "gdi32.dll", "SetRectRgn", req, mut rep)
+        14u64 => wave_call_export_op(h, "gdi32.dll", "PtInRegion", req, mut rep)
+        15u64 => wave_call_export_op(h, "gdi32.dll", "RectInRegion", req, mut rep)
+        16u64 => wave_call_export_op(h, "gdi32.dll", "EqualRgn", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0D07 — `WAVE_OP_GDI32_TRANSFORM`
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_gdi32_transform_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let hdc = req.a0
+    match req.subop {
+        20u64 => {
+            if hdc == 0u64 || req.in_len.to_u64() < 24u64 || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, 24u64) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let b0 = wave_rd_u32_le(raw.view_of(), 0u64) ?? 0u32
+            let b1 = wave_rd_u32_le(raw.view_of(), 4u64) ?? 0u32
+            let b2 = wave_rd_u32_le(raw.view_of(), 8u64) ?? 0u32
+            let b3 = wave_rd_u32_le(raw.view_of(), 12u64) ?? 0u32
+            let b4 = wave_rd_u32_le(raw.view_of(), 16u64) ?? 0u32
+            let b5 = wave_rd_u32_le(raw.view_of(), 20u64) ?? 0u32
+            if !wave_f32_bits_finite(b0) || !wave_f32_bits_finite(b1)
+                || !wave_f32_bits_finite(b2) || !wave_f32_bits_finite(b3)
+                || !wave_f32_bits_finite(b4) || !wave_f32_bits_finite(b5)
+            {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let xf = WaveGdiXform {
+                m11: std.f32.from_bits(b0)
+                m12: std.f32.from_bits(b1)
+                m21: std.f32.from_bits(b2)
+                m22: std.f32.from_bits(b3)
+                dx: std.f32.from_bits(b4)
+                dy: std.f32.from_bits(b5)
+            }
+            let det = xf.m11.to_f64() * xf.m22.to_f64() - xf.m12.to_f64() * xf.m21.to_f64()
+            if det == 0.0 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let rc: i32 = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        value.dc_xforms.insert(hdc, xf)
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        0i32
+                    }
+                    .Reentrant | .Contended => port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    .Invalid => port_wave_abi.WAVE_HOST_UNAVAILABLE
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 | 22u64 => {
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, xf): (i32, WaveGdiXform) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let cur = value.dc_xforms.lookup(hdc) ?? wave_gdi_xform_identity()
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, cur)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, wave_gdi_xform_identity())
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, wave_gdi_xform_identity())
+                }
+            }
+            if rc != 0i32 { return rc }
+            if req.subop == 21u64 {
+                let b = std.bytes.Bytes.with_capacity(24u64)
+                b.push_u32_le(std.f32.to_bits(xf.m11))
+                b.push_u32_le(std.f32.to_bits(xf.m12))
+                b.push_u32_le(std.f32.to_bits(xf.m21))
+                b.push_u32_le(std.f32.to_bits(xf.m22))
+                b.push_u32_le(std.f32.to_bits(xf.dx))
+                b.push_u32_le(std.f32.to_bits(xf.dy))
+                let raw = std.bytes.Bytes.into_vec(move b)
+                rep.r0 = 1u64
+                return wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            let n = req.in_len.to_u64()
+            if n < 4u64 || n > WAVE_MAX_STR_IO || req.in_ptr == 0u64 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let .Some(cnt) = wave_rd_u32_le(raw.view_of(), 0u64) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if cnt > WAVE_MAX_GDI_ITEMS || 4u64 + cnt.to_u64() * 8u64 > n {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let dp_to_lp = req.a1 != 0u64
+            let m11 = xf.m11.to_f64()
+            let m12 = xf.m12.to_f64()
+            let m21 = xf.m21.to_f64()
+            let m22 = xf.m22.to_f64()
+            let dx = xf.dx.to_f64()
+            let dy = xf.dy.to_f64()
+            let det = m11 * m22 - m12 * m21
+            if dp_to_lp && det == 0.0 {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let out = std.bytes.Bytes.with_capacity(4u64 + cnt.to_u64() * 8u64)
+            out.push_u32_le(cnt)
+            for i in 0u32..cnt {
+                let o = 4u64 + i.to_u64() * 8u64
+                let px = (wave_rd_u32_le(raw.view_of(), o) ?? 0u32).cast_signed().to_f64()
+                let py = (wave_rd_u32_le(raw.view_of(), o + 4u64) ?? 0u32).cast_signed().to_f64()
+                let (ox, oy) = if dp_to_lp {
+                    let tx = px - dx
+                    let ty = py - dy
+                    ((tx * m22 - ty * m21) / det, (m11 * ty - m12 * tx) / det)
+                } else {
+                    (px * m11 + py * m21 + dx, px * m12 + py * m22 + dy)
+                }
+                out.push_u32_le(wave_round_f64_i32(ox).cast_unsigned())
+                out.push_u32_le(wave_round_f64_i32(oy).cast_unsigned())
+            }
+            let pr = std.bytes.Bytes.into_vec(move out)
+            rep.r0 = cnt.to_u64()
+            wave_write_host_bytes(req, mut rep, pr.view_of())
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_gdi32_transform_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        0u64 => wave_call_export_op(h, "gdi32.dll", "DPtoLP", req, mut rep)
+        1u64 => wave_call_export_op(h, "gdi32.dll", "LPtoDP", req, mut rep)
+        2u64 => wave_call_export_op(h, "gdi32.dll", "GetWorldTransform", req, mut rep)
+        3u64 => wave_call_export_op(h, "gdi32.dll", "SetWorldTransform", req, mut rep)
+        4u64 => wave_call_export_op(h, "gdi32.dll", "ModifyWorldTransform", req, mut rep)
+        5u64 => wave_call_export_op(h, "gdi32.dll", "GetMapMode", req, mut rep)
+        6u64 => wave_call_export_op(h, "gdi32.dll", "SetMapMode", req, mut rep)
+        7u64 => wave_call_export_op(h, "gdi32.dll", "GetViewportOrgEx", req, mut rep)
+        8u64 => wave_call_export_op(h, "gdi32.dll", "SetViewportOrgEx", req, mut rep)
+        9u64 => wave_call_export_op(h, "gdi32.dll", "GetViewportExtEx", req, mut rep)
+        10u64 => wave_call_export_op(h, "gdi32.dll", "SetViewportExtEx", req, mut rep)
+        11u64 => wave_call_export_op(h, "gdi32.dll", "GetWindowOrgEx", req, mut rep)
+        12u64 => wave_call_export_op(h, "gdi32.dll", "SetWindowOrgEx", req, mut rep)
+        13u64 => wave_call_export_op(h, "gdi32.dll", "GetWindowExtEx", req, mut rep)
+        14u64 => wave_call_export_op(h, "gdi32.dll", "SetWindowExtEx", req, mut rep)
+        15u64 => wave_call_export_op(h, "gdi32.dll", "OffsetViewportOrgEx", req, mut rep)
+        16u64 => wave_call_export_op(h, "gdi32.dll", "OffsetWindowOrgEx", req, mut rep)
+        17u64 => wave_call_export_op(h, "gdi32.dll", "GetGraphicsMode", req, mut rep)
+        18u64 => wave_call_export_op(h, "gdi32.dll", "SetGraphicsMode", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0D08 — `WAVE_OP_GDI32_COLOR_PAL`
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_gdi32_color_pal_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let hdc = req.a0
+    match req.subop {
+        20u64 => {
+            if hdc == 0u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            let entries: Vec<u32> = []
+            if req.in_len > 0u32 {
+                let n = req.in_len.to_u64()
+                if n < 4u64 || n > WAVE_MAX_STR_IO || req.in_ptr == 0u64 {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                    return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+                }
+                let .Some(cnt) = wave_rd_u32_le(raw.view_of(), 0u64) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                if cnt > WAVE_MAX_GDI_ITEMS || 4u64 + cnt.to_u64() * 4u64 > n {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                for i in 0u32..cnt {
+                    entries.push(wave_rd_u32_le(raw.view_of(), 4u64 + i.to_u64() * 4u64) ?? 0u32)
+                }
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, prev): (i32, u64) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let old_h = if value.dc_palettes.remove(hdc) is .Some(op) { op.hpal } else { 0u64 }
+                        if req.a1 != 0u64 {
+                            value.dc_palettes.insert(hdc, WaveGdiPalette {
+                                hpal: req.a1
+                                entries: std.mem.replace(mut entries, [])
+                            })
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, old_h)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64)
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = prev
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => {
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, hpal, cnt, packed): (i32, u64, u64, Vec<u8>) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, u64, u64, Vec<u8>) = if value.dc_palettes.get_view(hdc) is .Some(pv) {
+                            let b = std.bytes.Bytes.with_capacity(4u64 + pv.entries.len() * 4u64)
+                            b.push_u32_le(pv.entries.len().to_u32())
+                            for i in 0u64..pv.entries.len() { b.push_u32_le(pv.entries[i]) }
+                            let pr = std.bytes.Bytes.into_vec(move b)
+                            (0i32, pv.hpal, pv.entries.len(), move pr)
+                        } else {
+                            (0i32, 0u64, 0u64, [])
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64, [])
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64, 0u64, [])
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = hpal
+            rep.r1 = cnt
+            if hpal == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            wave_write_host_bytes(req, mut rep, packed.view_of())
+        }
+        22u64 => {
+            let target = u32_lo(req.a1)
+            let tr = (target & 0xFFu32).to_i64()
+            let tg = ((target >> 8u32) & 0xFFu32).to_i64()
+            let tb = ((target >> 16u32) & 0xFFu32).to_i64()
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, found, best_i, best_c): (i32, bool, u64, u32) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, bool, u64, u32) = if value.dc_palettes.get_view(hdc) is .Some(pv) && !pv.entries.is_empty() {
+                            let bi: u64 = 0u64
+                            let bc = pv.entries[0u64] & 0x00FF_FFFFu32
+                            let bd: i64 = std.i64.MAX
+                            for i in 0u64..pv.entries.len() {
+                                let c = pv.entries[i] & 0x00FF_FFFFu32
+                                let dr = (c & 0xFFu32).to_i64() - tr
+                                let dg = ((c >> 8u32) & 0xFFu32).to_i64() - tg
+                                let db = ((c >> 16u32) & 0xFFu32).to_i64() - tb
+                                let d = dr * dr + dg * dg + db * db
+                                if d < bd {
+                                    bd = d
+                                    bi = i
+                                    bc = c
+                                }
+                            }
+                            (0i32, true, bi, bc)
+                        } else {
+                            (0i32, false, 0u64, 0u32)
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false, 0u64, 0u32)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false, 0u64, 0u32)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if !found { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            rep.r0 = best_i
+            rep.r1 = best_c.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => {
+            // Identity pass-through under default sRGB (no active custom ICC profile).
+            rep.r0 = req.a1 & 0x00FF_FFFFu64
+            rep.r1 = 0u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_gdi32_color_pal_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        0u64 => wave_call_export_op(h, "gdi32.dll", "CreatePalette", req, mut rep)
+        1u64 => wave_call_export_op(h, "gdi32.dll", "SelectPalette", req, mut rep)
+        2u64 => wave_call_export_op(h, "gdi32.dll", "RealizePalette", req, mut rep)
+        3u64 => wave_call_export_op(h, "gdi32.dll", "GetPaletteEntries", req, mut rep)
+        4u64 => wave_call_export_op(h, "gdi32.dll", "SetPaletteEntries", req, mut rep)
+        5u64 => wave_call_export_op(h, "gdi32.dll", "ResizePalette", req, mut rep)
+        6u64 => wave_call_export_op(h, "gdi32.dll", "AnimatePalette", req, mut rep)
+        7u64 => wave_call_export_op(h, "gdi32.dll", "GetNearestPaletteIndex", req, mut rep)
+        8u64 => wave_call_export_op(h, "gdi32.dll", "GetSystemPaletteEntries", req, mut rep)
+        9u64 => wave_call_export_op(h, "gdi32.dll", "GetSystemPaletteUse", req, mut rep)
+        10u64 => wave_call_export_op(h, "gdi32.dll", "SetSystemPaletteUse", req, mut rep)
+        11u64 => wave_call_export_op(h, "gdi32.dll", "GetNearestColor", req, mut rep)
+        12u64 => wave_call_export_op(h, "gdi32.dll", "SetICMMode", req, mut rep)
+        13u64 => wave_call_export_op(h, "gdi32.dll", "GetICMProfileW", req, mut rep)
+        14u64 => wave_call_export_op(h, "gdi32.dll", "GetICMProfileA", req, mut rep)
+        15u64 => wave_call_export_op(h, "gdi32.dll", "EnumICMProfilesW", req, mut rep)
+        16u64 => wave_call_export_op(h, "gdi32.dll", "GetLogColorSpaceW", req, mut rep)
+        17u64 => wave_call_export_op(h, "gdi32.dll", "CheckColorsInGamut", req, mut rep)
+        18u64 => wave_call_export_op(h, "gdi32.dll", "ColorMatchToTarget", req, mut rep)
+        19u64 => wave_call_export_op(h, "gdi32.dll", "CreateHalftonePalette", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x1601 — `WAVE_OP_GPU_KMT_OP`
+// ---------------------------------------------------------------------------
+
+priv fn wave_kmt_subop_is_fast(subop: u64) -> bool {
+    subop <= 3u64
+        || subop == 7u64
+        || (subop >= 9u64 && subop <= 11u64)
+        || (subop >= 21u64 && subop <= 24u64)
+        || (subop >= 30u64 && subop <= 32u64)
+}
+
+priv fn wave_query_adapter_info(
+    allow_synthetic: bool,
+) -> Option<(win32_dxgi.AdapterInfo, bool)> needs {
+    port_metal4.Metal4Ffi,
+    port_guest_mem.GuestMemSys,
+} {
+    if (try d3d12_resources.D3d12Device.open_shared()) is .Ok(dev) {
+        let res = (try win32_dxgi.AdapterInfo.from_device(dev)).ok()
+        dev.destroy()
+        if res is .Some(ai) {
+            return .Some((move ai, false))
+        }
+    }
+    if allow_synthetic {
+        return .Some((win32_dxgi.AdapterInfo.default_headless(), true))
+    }
+    .None
+}
+
+priv fn wave_op_gpu_kmt_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let h = ctx.h
+    let dh = shard_table_direct_handle(ctx.shards)
+    let allow_syn = (req.flags & 1u16) != 0u16
+    match req.subop {
+        0u64 => {
+            let .Some((ai, synthetic)) = wave_query_adapter_info(allow_syn) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            rep.r0 = ai.adapter_luid
+            rep.r1 = ai.driver_version
+            rep.r2 = ai.vendor_id.to_u64() | (ai.device_id.to_u64() << 32u32)
+            rep.r3 = ai.sub_sys_id.to_u64() | (ai.revision.to_u64() << 32u32)
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_u64_le(ai.adapter_luid)
+            b.push_u64_le(ai.driver_version)
+            b.push_u32_le(ai.vendor_id)
+            b.push_u32_le(ai.device_id)
+            b.push_u32_le(ai.sub_sys_id)
+            b.push_u32_le(ai.revision)
+            b.push_u64_le(ai.dedicated_video_memory)
+            b.push_u64_le(ai.dedicated_system_memory)
+            b.push_u64_le(ai.shared_system_memory)
+            b.push_u64_le(ai.current_usage)
+            let fl: u32 = (if ai.unified_memory { 1u32 } else { 0u32 })
+                | (if synthetic { 2u32 } else { 0u32 })
+            b.push_u32_le(fl)
+            b.push_u32_le(ai.outputs.len().to_u32())
+            let db = std.bytes.of_str(ai.description)
+            wave_push_lp(mut b, db.view_of())
+            let raw = std.bytes.Bytes.into_vec(move b)
+            if req.out_ptr != 0u64 || req.out_cap > 0u32 {
+                return wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            rep.out_len = raw.len().to_u32()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        1u64 => {
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let (mons, hz): (Vec<win32_user_gdi_advapi.MonitorDesc>, u32) = if !uga.is_empty() {
+                (win32_user_gdi_advapi.get_monitors(uga[0u64]), uga[0u64].display.refresh_hz)
+            } else {
+                ([], 60u32)
+            }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            let eff_hz = if hz == 0u32 { 60u32 } else { hz }
+            let b = std.bytes.Bytes.with_capacity(4u64 + mons.len() * 80u64)
+            b.push_u32_le(mons.len().to_u32())
+            for i in 0u64..mons.len() {
+                let m = mons[i]
+                let mfl: u32 = (if m.is_primary { 1u32 } else { 0u32 }) | 2u32 // boot_persistent
+                b.push_u32_le(i.to_u32())
+                b.push_u32_le(mfl)
+                b.push_u64_le(m.handle)
+                b.push_u32_le(m.frame.left.cast_unsigned())
+                b.push_u32_le(m.frame.top.cast_unsigned())
+                b.push_u32_le(m.frame.right.cast_unsigned())
+                b.push_u32_le(m.frame.bottom.cast_unsigned())
+                b.push_u32_le(m.work.left.cast_unsigned())
+                b.push_u32_le(m.work.top.cast_unsigned())
+                b.push_u32_le(m.work.right.cast_unsigned())
+                b.push_u32_le(m.work.bottom.cast_unsigned())
+                b.push_u32_le(m.dpi)
+                b.push_u32_le(eff_hz * 1000u32)
+                b.push_u32_le(1000u32)
+                b.push_u32_le(eff_hz)
+                let nb = std.bytes.of_str(m.device_name)
+                wave_push_lp(mut b, nb.view_of())
+            }
+            rep.r0 = mons.len()
+            let raw = std.bytes.Bytes.into_vec(move b)
+            wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+        2u64 => {
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let luid = if !uga.is_empty() { uga[0u64].ccd_adapter_luid() } else { 0u64 }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            if luid != 0u64 {
+                rep.r0 = luid
+                rep.r1 = 1u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if wave_query_adapter_info(allow_syn) is .Some((ai, _)) {
+                rep.r0 = ai.adapter_luid
+                rep.r1 = 0u64
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        3u64 => {
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            if !uga.is_empty() {
+                uga[0u64].set_ccd_adapter_luid(req.a0)
+            }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        7u64 => {
+            rep.r0 = win32_user_gdi_advapi.display_config_set_device_info(req.a0).to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        9u64 => {
+            let .Some((ai, _)) = wave_query_adapter_info(allow_syn) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            let ven_hex: str = ""
+            std.text.push_hex_u64_upper(mut ven_hex, ai.vendor_id.to_u64(), 4u64)
+            let dev_hex: str = ""
+            std.text.push_hex_u64_upper(mut dev_hex, ai.device_id.to_u64(), 4u64)
+            let iface = r"\\?\PCI#VEN_"
+            iface.push(ven_hex)
+            iface.push("&DEV_")
+            iface.push(dev_hex)
+            iface.push("#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}")
+            let b = std.bytes.Bytes.new()
+            let nb = std.bytes.of_str(ai.description)
+            let ib = std.bytes.of_str(iface)
+            wave_push_lp(mut b, nb.view_of())
+            wave_push_lp(mut b, ib.view_of())
+            rep.r0 = ai.vendor_id.to_u64() | (ai.device_id.to_u64() << 32u32)
+            let raw = std.bytes.Bytes.into_vec(move b)
+            wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+        10u64 | 11u64 => {
+            if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let mid = u32_lo(req.a0)
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, val): (i32, u64) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let v: u64 = if req.subop == 10u64 {
+                            if value.kmt_exclusive_monitors.contains(mid) { 1u64 } else { 0u64 }
+                        } else {
+                            if req.a1 != 0u64 {
+                                let _ = value.kmt_exclusive_monitors.insert(mid)
+                            } else {
+                                let _ = value.kmt_exclusive_monitors.remove(mid)
+                            }
+                            1u64
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, v)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64)
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = val
+            port_wave_abi.WAVE_HOST_OK
+        }
+        21u64 => {
+            if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let luid = req.a0
+            let pid = with_meta(h) { mut m => m.guest_pid }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, cnt): (i32, u32) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let cur = value.kmt_open_counts.lookup(luid) ?? 0u32
+                        let next = match req.a1 {
+                            1u64 => if cur == std.u32.MAX { cur } else { cur + 1u32 }
+                            2u64 => if cur == 0u32 { 0u32 } else { cur - 1u32 }
+                            _ => cur
+                        }
+                        if req.a1 == 1u64 || req.a1 == 2u64 {
+                            if next == 0u32 {
+                                let _ = value.kmt_open_counts.remove(luid)
+                            } else {
+                                value.kmt_open_counts.insert(luid, next)
+                            }
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, next)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u32)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u32)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if req.a1 == 3u64 {
+                let b = std.bytes.Bytes.with_capacity(8u64)
+                if cnt > 0u32 {
+                    b.push_u32_le(1u32)
+                    b.push_u32_le(pid)
+                    rep.r0 = 1u64
+                } else {
+                    b.push_u32_le(0u32)
+                    rep.r0 = 0u64
+                }
+                let raw = std.bytes.Bytes.into_vec(move b)
+                return wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            rep.r0 = cnt.to_u64()
+            rep.r1 = if cnt > 0u32 { pid.to_u64() } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        22u64 => {
+            let .Some((ai, _)) = wave_query_adapter_info(allow_syn) else {
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            rep.r0 = ai.dedicated_video_memory
+            rep.r1 = ai.shared_system_memory
+            rep.r2 = ai.current_usage
+            rep.r3 = ai.dedicated_video_memory
+            port_wave_abi.WAVE_HOST_OK
+        }
+        23u64 => {
+            if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let is_set = (req.flags & 1u16) != 0u16
+            let is_rem = (req.flags & 2u16) != 0u16
+            let (rc, found, luid): (i32, bool, u64) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, bool, u64) = if is_rem {
+                            let ok = value.kmt_shared_luids.remove(req.a0).is_some()
+                            (0i32, ok, 0u64)
+                        } else if is_set {
+                            value.kmt_shared_luids.insert(req.a0, req.a1)
+                            (0i32, true, req.a1)
+                        } else if value.kmt_shared_luids.lookup(req.a0) is .Some(l) {
+                            (0i32, true, l)
+                        } else {
+                            (0i32, false, 0u64)
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false, 0u64)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false, 0u64)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if !found { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+            rep.r0 = luid
+            port_wave_abi.WAVE_HOST_OK
+        }
+        24u64 => {
+            // Honest KMT GPU-VA management is owned by the Metal 4 backend (no guest GPU-VA paging).
+            rep.ntstatus = -1073741822i32 // STATUS_NOT_IMPLEMENTED
+            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        }
+        30u64 | 31u64 | 32u64 => wave_op_dcomp_fast(dh, req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_dcomp_fast(
+    dh: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer port_wave_abi.shared_table_release(move sh)
+    let (rc, r0, r1, r2, r3): (i32, u64, u64, u64, u64) = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let out: (i32, u64, u64, u64, u64) = match req.subop {
+                    30u64 => match req.a0 {
+                        0u64 => {
+                            let id = value.dcomp_next_id
+                            value.dcomp_next_id += 1u64
+                            value.dcomp_surfaces.insert(id, WaveDcompSurface {
+                                id, hwnd: 0u64, width: u32_lo(req.a1), height: u32_lo(req.a2),
+                                format: u32_lo(req.a3), commit_gen: 0u64,
+                            })
+                            (0i32, id, 0u64, 0u64, 0u64)
+                        }
+                        1u64 => {
+                            if value.dcomp_surfaces.remove(req.a1).is_some() {
+                                (0i32, 1u64, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        2u64 => {
+                            if value.dcomp_surfaces.lookup(req.a1) is .Some(sf) {
+                                (0i32, sf.hwnd, sf.width.to_u64() | (sf.height.to_u64() << 32u32), sf.format.to_u64(), sf.commit_gen)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        3u64 => {
+                            if value.dcomp_surfaces.remove(req.a1) is .Some(sf) {
+                                let cur = sf
+                                cur.hwnd = req.a2
+                                value.dcomp_surfaces.insert(req.a1, cur)
+                                (0i32, 1u64, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        4u64 => {
+                            if value.dcomp_surfaces.remove(req.a1) is .Some(sf) {
+                                let cur = sf
+                                cur.commit_gen += 1u64
+                                let g = cur.commit_gen
+                                value.dcomp_surfaces.insert(req.a1, cur)
+                                (0i32, g, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        _ => (port_wave_abi.WAVE_HOST_INVALID_ARG, 0u64, 0u64, 0u64, 0u64)
+                    }
+                    31u64 => match req.a0 {
+                        0u64 => {
+                            let id = value.dcomp_next_id
+                            value.dcomp_next_id += 1u64
+                            value.dcomp_visuals.insert(id, WaveDcompVisual { id, parent_id: 0u64, content_id: 0u64 })
+                            (0i32, id, 0u64, 0u64, 0u64)
+                        }
+                        1u64 => {
+                            if value.dcomp_visuals.remove(req.a1).is_some() {
+                                (0i32, 1u64, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        2u64 => {
+                            if value.dcomp_visuals.remove(req.a1) is .Some(vs) {
+                                let cur = vs
+                                cur.content_id = req.a2
+                                value.dcomp_visuals.insert(req.a1, cur)
+                                (0i32, 1u64, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        3u64 => {
+                            if value.dcomp_visuals.remove(req.a1) is .Some(vs) {
+                                let cur = vs
+                                cur.parent_id = req.a2
+                                value.dcomp_visuals.insert(req.a1, cur)
+                                (0i32, 1u64, 0u64, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        4u64 => {
+                            if value.dcomp_visuals.lookup(req.a1) is .Some(vs) {
+                                (0i32, vs.parent_id, vs.content_id, 0u64, 0u64)
+                            } else {
+                                (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u64)
+                            }
+                        }
+                        _ => (port_wave_abi.WAVE_HOST_INVALID_ARG, 0u64, 0u64, 0u64, 0u64)
+                    }
+                    _ => {
+                        let cur = value.dcomp_channels.lookup(req.a0) ?? 0u64
+                        if req.a1 == 1u64 {
+                            let next = cur + 1u64
+                            value.dcomp_channels.insert(req.a0, next)
+                            (0i32, next, 0u64, 0u64, 0u64)
+                        } else {
+                            (0i32, cur, 0u64, 0u64, 0u64)
+                        }
+                    }
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64, 0u64, 0u64)
+            .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    if rc != 0i32 { return rc }
+    rep.r0 = r0
+    rep.r1 = r1
+    rep.r2 = r2
+    rep.r3 = r3
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wave_op_gpu_kmt_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        4u64 => wave_call_export_op(h, "user32.dll", "GetDisplayConfigBufferSizes", req, mut rep)
+        5u64 => wave_call_export_op(h, "user32.dll", "QueryDisplayConfig", req, mut rep)
+        6u64 => wave_call_export_op(h, "user32.dll", "DisplayConfigGetDeviceInfo", req, mut rep)
+        8u64 => wave_call_export_op(h, "user32.dll", "SetDisplayConfig", req, mut rep)
+        12u64 => wave_call_export_op(h, "win32u.dll", "NtDxgkEnumAdapters3", req, mut rep)
+        13u64 => wave_call_export_op(h, "win32u.dll", "NtDxgkEnumProcesses", req, mut rep)
+        14u64 => wave_call_export_op(h, "win32u.dll", "NtDxgkGetProcessList", req, mut rep)
+        15u64 => wave_call_export_op(h, "win32u.dll", "NtDxgkCheckSinglePlaneForMultiPlaneOverlaySupport", req, mut rep)
+        16u64 => wave_call_export_op(h, "win32u.dll", "NtGdiDdDDIOpenAdapterFromLuid", req, mut rep)
+        17u64 => wave_call_export_op(h, "win32u.dll", "NtGdiDdDDICloseAdapter", req, mut rep)
+        18u64 => wave_call_export_op(h, "win32u.dll", "NtGdiDdDDIQueryAdapterInfo", req, mut rep)
+        19u64 => wave_call_export_op(h, "win32u.dll", "NtGdiDdDDICreateDevice", req, mut rep)
+        20u64 => wave_call_export_op(h, "win32u.dll", "NtGdiDdDDIDestroyDevice", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}

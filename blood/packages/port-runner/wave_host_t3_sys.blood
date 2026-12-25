@@ -1,0 +1,1089 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `WaveHost` v2 system/OS handlers (`0x0005`, `0x1406`, `0x0204`, `0x030C`,
+/// `0x0908`). Security, WinRT, SCM, and WMI/PDH live in `wave_host_t3_sec_scm.blood`.
+namespace port_runner
+
+priv const WAVE_ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const WAVE_ERR_INVALID_HANDLE: u32 = 6u32
+priv const WAVE_ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+priv const WAVE_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const WAVE_ERR_INVALID_NAME: u32 = 123u32
+priv const WAVE_ERR_NOT_LOCKED: u32 = 158u32
+priv const WAVE_ERR_INVALID_ADDRESS: u32 = 487u32
+priv const WAVE_ERR_INVALID_SECURITY_DESCR: u32 = 1338u32
+
+priv const WAVE_ST_INVALID_PARAM: i32 = -1073741811i32 // 0xC000_000D
+priv const WAVE_ST_ACCESS_DENIED: i32 = -1073741790i32 // 0xC000_0022
+priv const WAVE_ST_NOT_LOCKED: i32 = -1073741782i32    // 0xC000_002A
+priv const WAVE_ST_NOT_COMMITTED: i32 = -1073741779i32 // 0xC000_002D
+priv const WAVE_REGDB_E_CLASSNOTREG: i32 = -2147221164i32 // 0x8004_0154
+
+priv const WAVE_MAX_LOCKED_VM_PAGES: u64 = 1_048_576u64
+priv const WAVE_MAX_ATOM_UNITS: u64 = 255u64
+priv const WAVE_MAX_DIAG_SLOTS: u64 = 128u64
+priv const WAVE_MAX_DIAG_LIMIT: u64 = 65_536u64
+priv const WAVE_MAX_DIAG_STR_UNITS: u64 = 4096u64
+
+priv const WAVE_FMT_ARG_SCALAR: u8 = 0u8
+priv const WAVE_FMT_ARG_STR_NARROW: u8 = 1u8
+priv const WAVE_FMT_ARG_STR_WIDE: u8 = 2u8
+
+priv const WAVE_SE_SELF_RELATIVE: u16 = 0x8000u16
+priv const WAVE_SE_DACL_PRESENT: u16 = 0x0004u16
+priv const WAVE_SE_SACL_PRESENT: u16 = 0x0010u16
+
+priv fn wave_ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 0x0005 — `WAVE_OP_IS_DEBUGGER_PRESENT` (`TEB+0x60 -> PEB+0x02`)
+// ---------------------------------------------------------------------------
+
+priv fn wave_op_is_debugger_present(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rep.r0 = 0u64
+    let teb_va = if req.tls0 != 0u64 { req.tls0 } else { win32_rt_base.tls_get_teb() }
+    if teb_va < WAVE_GUEST_MIN_ADDR {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Ok(peb_ptr_va) = try std.u64.checked_add(teb_va, win32_abi_core.TEB_PEB) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let peb_buf: [u8; 8] = [0u8; 8]
+    if !runner_subpage_read(h, peb_ptr_va, mut peb_buf) {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let peb_va = std.bytes.load_u64_le(peb_buf, 0u64)
+    if peb_va < WAVE_GUEST_MIN_ADDR {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let .Ok(dbg_va) = try std.u64.checked_add(peb_va, win32_abi_core.PEB_BEING_DEBUGGED) else {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let flag_buf: [u8; 1] = [0u8; 1]
+    if !runner_subpage_read(h, dbg_va, mut flag_buf) {
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    rep.r0 = if flag_buf[0] != 0u8 { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+// ---------------------------------------------------------------------------
+// 0x1406 — `WAVE_OP_FORMAT_DIAGNOSTIC` (validated `win32-crt` printf)
+// ---------------------------------------------------------------------------
+
+priv fn wave_scan_diag_fmt_args(fmt: [u8]) -> Option<Vec<u8>> {
+    let kinds: Vec<u8> = []
+    let n = fmt.len()
+    let i: u64 = 0u64
+    while i < n {
+        if fmt[i] != '%' {
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n { return .None }
+        if fmt[i] == '%' {
+            i += 1u64
+            continue
+        }
+        while i < n {
+            let f = fmt[i]
+            if f == '-' || f == '+' || f == ' ' || f == '0' || f == '#' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i < n && fmt[i] == '*' {
+            kinds.push(WAVE_FMT_ARG_SCALAR)
+            i += 1u64
+        } else {
+            while i < n && fmt[i] >= '0' && fmt[i] <= '9' { i += 1u64 }
+        }
+        if i < n && fmt[i] == '.' {
+            i += 1u64
+            if i < n && fmt[i] == '*' {
+                kinds.push(WAVE_FMT_ARG_SCALAR)
+                i += 1u64
+            } else {
+                while i < n && fmt[i] >= '0' && fmt[i] <= '9' { i += 1u64 }
+            }
+        }
+        let is_short = false
+        let is_long_or_w = false
+        if i < n {
+            let m = fmt[i]
+            if m == 'h' {
+                if i + 1u64 < n && fmt[i + 1u64] == 'h' {
+                    i += 2u64
+                } else {
+                    is_short = true
+                    i += 1u64
+                }
+            } else if m == 'l' {
+                if i + 1u64 < n && fmt[i + 1u64] == 'l' {
+                    i += 2u64
+                } else {
+                    is_long_or_w = true
+                    i += 1u64
+                }
+            } else if m == 'w' {
+                is_long_or_w = true
+                i += 1u64
+            } else if m == 'z' || m == 't' || m == 'j' || m == 'L' {
+                i += 1u64
+            } else if m == 'I' {
+                if i + 2u64 < n && ((fmt[i + 1u64] == '6' && fmt[i + 2u64] == '4')
+                    || (fmt[i + 1u64] == '3' && fmt[i + 2u64] == '2'))
+                {
+                    i += 3u64
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+        if i >= n { return .None }
+        let conv = fmt[i]
+        i += 1u64
+        if conv == 'n' || conv == 'Z' {
+            return .None
+        }
+        if conv == 's' || conv == 'S' {
+            let wide = (conv == 'S' && !is_short) || (conv == 's' && is_long_or_w)
+            kinds.push(if wide { WAVE_FMT_ARG_STR_WIDE } else { WAVE_FMT_ARG_STR_NARROW })
+        } else if conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o'
+            || conv == 'x' || conv == 'X' || conv == 'p'
+            || conv == 'c' || conv == 'C'
+            || conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E'
+            || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A'
+        {
+            kinds.push(WAVE_FMT_ARG_SCALAR)
+        } else {
+            return .None
+        }
+        if kinds.len() >= WAVE_MAX_DIAG_SLOTS {
+            return .None
+        }
+    }
+    .Some(move kinds)
+}
+
+priv fn wave_op_format_diagnostic(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if req.subop != 0u64 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let slots: Vec<u64> = []
+    if req.in_len > 0u32 {
+        let nbytes = req.in_len.to_u64()
+        if (nbytes & 7u64) != 0u64 || req.in_ptr == 0u64 {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let count = nbytes / 8u64
+        if count == 0u64 || count > WAVE_MAX_DIAG_SLOTS {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        let .Some(raw) = wave_read_host_bytes(req.in_ptr, nbytes) else {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        for i in 0u64..count {
+            slots.push(wave_rd_u64_le(raw.view_of(), i * 8u64) ?? 0u64)
+        }
+    } else if req.args_ptr != 0u64 {
+        let count = req.nargs.to_u64()
+        if count == 0u64 || count > WAVE_MAX_DIAG_SLOTS {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        for i in 0u64..count {
+            let .Ok(v) = try port_guest_mem.probe_ld64(req.args_ptr + i * 8u64) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            slots.push(v)
+        }
+    } else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let fmt_va = slots[0u64]
+    if fmt_va < WAVE_GUEST_MIN_ADDR {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let .Some(fmt) = runner_subpage_read_cstr_z(h, fmt_va, 1u64, WAVE_MAX_DIAG_STR_UNITS) else {
+        return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+    }
+    let .Some(kinds) = wave_scan_diag_fmt_args(fmt.view_of()) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if slots.len() < 1u64 + kinds.len() {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let staged_args: Vec<u64> = Vec.with_capacity(kinds.len())
+    let staged_strs: Vec<(u64, Vec<u8>, bool)> = []
+    let str_total: u64 = 0u64
+    for i in 0u64..kinds.len() {
+        let k = kinds[i]
+        let v = slots[1u64 + i]
+        if k == WAVE_FMT_ARG_SCALAR || v == 0u64 {
+            staged_args.push(v)
+        } else {
+            if v < WAVE_GUEST_MIN_ADDR {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let wide = k == WAVE_FMT_ARG_STR_WIDE
+            let unit = if wide { 2u64 } else { 1u64 }
+            let .Some(sb) = runner_subpage_read_cstr_z(h, v, unit, WAVE_MAX_DIAG_STR_UNITS) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let nul_bytes = if wide { 2u64 } else { 1u64 }
+            let pad = (sb.len() + nul_bytes + 7u64) & (std.u64.MAX ^ 7u64)
+            str_total += pad
+            staged_args.push(0u64)
+            staged_strs.push((i, move sb, wide))
+        }
+    }
+    let args_bytes = (staged_args.len() + 1u64) * 8u64
+    let need = args_bytes + str_total
+    let ps = host_page_bytes()
+    let alloc_sz = (need + ps - 1u64) & (std.u64.MAX ^ (ps - 1u64))
+    let .Ok(stage_va) = try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false) else {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    defer { let _ = (try port_guest_mem.vm_free(stage_va, alloc_sz)).is_ok() }
+
+    let cursor = stage_va + args_bytes
+    for i in 0u64..staged_strs.len() {
+        let idx = staged_strs[i].0
+        let sb_view = staged_strs[i].1.view_of()
+        let wide = staged_strs[i].2
+        if !sb_view.is_empty() && (try port_guest_mem.write_from(cursor, sb_view)).is_err() {
+            return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+        }
+        if wide {
+            let _ = (try port_guest_mem.wr_u16(cursor + sb_view.len(), 0u16)).is_ok()
+        } else {
+            let _ = (try port_guest_mem.wr_u8(cursor + sb_view.len(), 0u8)).is_ok()
+        }
+        staged_args[idx] = cursor
+        let nul_bytes = if wide { 2u64 } else { 1u64 }
+        cursor += (sb_view.len() + nul_bytes + 7u64) & (std.u64.MAX ^ 7u64)
+    }
+    for i in 0u64..staged_args.len() {
+        let _ = (try port_guest_mem.wr_u64(stage_va + i * 8u64, staged_args[i])).is_ok()
+    }
+    let opts = if req.a1 != 0u64 {
+        req.a1
+    } else {
+        win32_crt.CRT_PRINTF_LEGACY_MSVCRT_COMPATIBILITY
+            | win32_crt.CRT_PRINTF_LEGACY_THREE_DIGIT_EXPONENTS
+    }
+    let va_cur = win32_crt.PrintfArgs.from_va_list(stage_va)
+    let rendered = match win32_crt.format_printf(fmt.view_of(), mut va_cur, opts) {
+        .Ok(buf) => move buf
+        .Err(_) => return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let full_len = rendered.len()
+    let limit: u64 = if req.a0 > 0u64 {
+        std.num.min(req.a0, WAVE_MAX_DIAG_LIMIT)
+    } else if req.out_cap > 0u32 {
+        std.num.min(req.out_cap.to_u64(), WAVE_MAX_DIAG_LIMIT)
+    } else {
+        4096u64
+    }
+    let keep = std.num.min(full_len, limit)
+    rep.r0 = full_len
+    rep.r1 = if full_len > limit { 1u64 } else { 0u64 }
+    wave_write_host_bytes(req, mut rep, rendered.view_of()[0u64..keep])
+}
+
+// ---------------------------------------------------------------------------
+// 0x0204 — `WAVE_OP_VM_LOCK_UNLOCK`
+// ---------------------------------------------------------------------------
+
+priv fn wave_vm_validate_committed_private(
+    h: RunnerHandle,
+    start: u64,
+    end: u64,
+    check_prot: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(page) = acquire_burst_page(h) else { return WAVE_ST_NOT_COMMITTED }
+    defer release_burst_page(h, page)
+    let tmp = page.0
+    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+        return -5i32
+    }
+    let status: i32 = 0i32
+    let alloc_base_first: u64 = 0u64
+    let cur = start
+    while cur < end {
+        let st = win32_ntdll.nt_query_virtual_memory(nt, std.u64.MAX, cur, 0u32, tmp, WAVE_HOST_MBI_SIZE, 0u64)
+        if st < 0i32 {
+            status = WAVE_ST_ACCESS_DENIED
+            break
+        }
+        let base = port_guest_mem.GuestMemSys.rd_u64(tmp + 0u64)
+        let abase = port_guest_mem.GuestMemSys.rd_u64(tmp + 8u64)
+        let reg_sz = port_guest_mem.GuestMemSys.rd_u64(tmp + 24u64)
+        let state = port_guest_mem.GuestMemSys.rd_u32(tmp + 32u64)
+        let prot = port_guest_mem.GuestMemSys.rd_u32(tmp + 36u64)
+        let mtype = port_guest_mem.GuestMemSys.rd_u32(tmp + 40u64)
+        if reg_sz == 0u64 || state != 0x1000u32 || mtype != 0x20000u32 {
+            status = WAVE_ST_ACCESS_DENIED
+            break
+        }
+        if alloc_base_first == 0u64 {
+            alloc_base_first = abase
+        } else if abase != alloc_base_first {
+            status = WAVE_ST_ACCESS_DENIED
+            break
+        }
+        if check_prot && (prot & 0x101u32) != 0u32 {
+            status = WAVE_ST_ACCESS_DENIED
+            break
+        }
+        let .Ok(next) = try std.u64.checked_add(base, reg_sz) else {
+            status = WAVE_ST_INVALID_PARAM
+            break
+        }
+        if next <= cur {
+            status = WAVE_ST_ACCESS_DENIED
+            break
+        }
+        cur = next
+    }
+    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    status
+}
+
+priv fn wave_op_vm_lock_unlock_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let h = ctx.h
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    match req.subop {
+        0u64 | 1u64 => {
+            let is_lock = req.subop == 0u64
+            let addr = req.a0
+            let size = req.a1
+            let flags = u32_lo(req.a2)
+            if addr < WAVE_GUEST_MIN_ADDR || size == 0u64 || (flags != 0u32 && flags != 1u32) {
+                rep.ntstatus = WAVE_ST_INVALID_PARAM
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let start = addr & WAVE_GUEST_PAGE_MASK
+            let .Ok(raw_end) = try std.u64.checked_add(addr, size) else {
+                rep.ntstatus = WAVE_ST_INVALID_PARAM
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Ok(up_end) = try std.u64.checked_add(raw_end, WAVE_GUEST_PAGE_SIZE - 1u64) else {
+                rep.ntstatus = WAVE_ST_INVALID_PARAM
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let end = up_end & WAVE_GUEST_PAGE_MASK
+            let span = end - start
+            let npages = span / WAVE_GUEST_PAGE_SIZE
+            if npages == 0u64 || npages > WAVE_MAX_LOCKED_VM_PAGES {
+                rep.ntstatus = WAVE_ST_INVALID_PARAM
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let vst = wave_vm_validate_committed_private(h, start, end, is_lock)
+            if vst == -5i32 { return port_wave_abi.WAVE_HOST_BUSY_REENTRANT }
+            if vst < 0i32 {
+                rep.ntstatus = vst
+                win32_rt_base.tls_set_last_error(win32_ntdll.rtl_nt_status_to_dos_error(vst))
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let res_st: i32 = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out_st: i32 = 0i32
+                        if is_lock {
+                            if value.locked_vm_pages.len() + npages > WAVE_MAX_LOCKED_VM_PAGES {
+                                out_st = WAVE_ST_INVALID_PARAM
+                            } else {
+                                for k in 0u64..npages {
+                                    let pva = start + k * WAVE_GUEST_PAGE_SIZE
+                                    let prev = value.locked_vm_pages.lookup(pva) ?? 0u32
+                                    let next = if prev == std.u32.MAX { std.u32.MAX } else { prev + 1u32 }
+                                    value.locked_vm_pages.insert(pva, next)
+                                }
+                            }
+                        } else {
+                            let all_locked = for k in 0u64..npages {
+                                if !value.locked_vm_pages.contains(start + k * WAVE_GUEST_PAGE_SIZE) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if !all_locked {
+                                out_st = WAVE_ST_NOT_LOCKED
+                            } else {
+                                for k in 0u64..npages {
+                                    let pva = start + k * WAVE_GUEST_PAGE_SIZE
+                                    let prev = value.locked_vm_pages.lookup(pva) ?? 0u32
+                                    if prev <= 1u32 {
+                                        let _ = value.locked_vm_pages.remove(pva)
+                                    } else {
+                                        value.locked_vm_pages.insert(pva, prev - 1u32)
+                                    }
+                                }
+                            }
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out_st
+                    }
+                    .Reentrant | .Contended => -5i32
+                    .Invalid => -38i32
+                }
+            }
+            if res_st == -5i32 || res_st == -38i32 { return res_st }
+            rep.ntstatus = res_st
+            if res_st < 0i32 {
+                let werr = if res_st == WAVE_ST_NOT_LOCKED { WAVE_ERR_NOT_LOCKED } else { WAVE_ERR_INVALID_ADDRESS }
+                win32_rt_base.tls_set_last_error(werr)
+                rep.r0 = 0u64
+            } else {
+                rep.r0 = 1u64
+                rep.r1 = start
+                rep.r2 = span
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let committed = nt.vm.committed_bytes()
+            let peak = nt.vm.peak_committed_bytes()
+            let allocs = nt.vm.allocation_count().to_u32()
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, wmin, wmax, wfl, lcnt): (i32, u64, u64, u32, u64) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let r = (0i32, value.ws_min, value.ws_max, value.ws_flags, value.locked_vm_pages.len())
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64, 0u32, 0u64)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64, 0u64, 0u32, 0u64)
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = wmin
+            rep.r1 = wmax
+            rep.r2 = committed
+            rep.r3 = lcnt
+            if req.out_ptr != 0u64 || req.out_cap > 0u32 {
+                let b = std.bytes.Bytes.with_capacity(16u64)
+                b.push_u64_le(peak)
+                b.push_u32_le(wfl)
+                b.push_u32_le(allocs)
+                let raw = std.bytes.Bytes.into_vec(move b)
+                return wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        3u64 => {
+            let min_b = req.a0
+            let max_b = req.a1
+            let wfl = u32_lo(req.a2)
+            let is_empty_ws = min_b == std.u64.MAX && max_b == std.u64.MAX
+            if !is_empty_ws && (min_b == 0u64 || max_b < min_b) {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let rc: i32 = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        if !is_empty_ws {
+                            value.ws_min = min_b
+                            value.ws_max = max_b
+                            value.ws_flags = wfl
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        port_wave_abi.WAVE_HOST_OK
+                    }
+                    .Reentrant | .Contended => port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    .Invalid => port_wave_abi.WAVE_HOST_UNAVAILABLE
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = 1u64
+            port_wave_abi.WAVE_HOST_OK
+        }
+        4u64 => {
+            let start_idx = req.a0
+            let max_ent = if req.a1 == 0u64 { 4096u64 } else { std.num.min(req.a1, 65_536u64) }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, total, pages): (i32, u64, Vec<u64>) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let keys = value.locked_vm_pages.keys_view()
+                        let tot = keys.len()
+                        let out: Vec<u64> = []
+                        if start_idx < tot {
+                            let stop = std.num.min(tot, start_idx + max_ent)
+                            for i in start_idx..stop { out.push(keys[i]) }
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, tot, move out)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, [])
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u64, [])
+                }
+            }
+            if rc != 0i32 { return rc }
+            let b = std.bytes.Bytes.with_capacity(4u64 + pages.len() * 16u64)
+            b.push_u32_le(pages.len().to_u32())
+            for pva in pages {
+                b.push_u64_le(pva)
+                b.push_u64_le(1u64) // Valid resident/locked page attribute bit
+            }
+            rep.r0 = pages.len()
+            rep.r1 = total
+            let raw = std.bytes.Bytes.into_vec(move b)
+            wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_vm_lock_unlock_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        5u64 => wave_call_export_op(h, "kernel32.dll", "VirtualLock", req, mut rep)
+        6u64 => wave_call_export_op(h, "kernel32.dll", "VirtualUnlock", req, mut rep)
+        7u64 => wave_call_export_op(h, "ntdll.dll", "NtLockVirtualMemory", req, mut rep)
+        8u64 => wave_call_export_op(h, "ntdll.dll", "NtUnlockVirtualMemory", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x030C — `WAVE_OP_ATOM_OP` (per-runner global atom table)
+// ---------------------------------------------------------------------------
+
+priv fn wave_parse_int_atom_units(units: [u16]) -> Option<u16> {
+    if units.len() < 2u64 || units[0u64] != 35u16 { // '#'
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 1u64..units.len() {
+        let u = units[i]
+        if u < 48u16 || u > 57u16 { return .None }
+        val = val * 10u32 + (u - 48u16).to_u32()
+        if val >= 0xC000u32 { return .None }
+    }
+    if val == 0u32 { .None } else { .Some(val.to_u16()) }
+}
+
+priv fn wave_atom_lower_key(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for u in units {
+        let lu = if u >= 65u16 && u <= 90u16 { u + 32u16 } else { u }
+        b.push_u16_le(lu)
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn wave_read_atom_units(
+    req: port_wave_abi.WaveHostReq,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys } {
+    let is_utf8 = (req.flags & 1u16) != 0u16
+    if is_utf8 {
+        let .Some(s) = wave_read_utf8(req, 1024u64) else { return .None }
+        let enc = std.bytes.Bytes.new()
+        port_bytes.encode_utf16_le_into(s, mut enc)
+        let raw = std.bytes.Bytes.into_vec(move enc)
+        let n = raw.len() / 2u64
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(wave_rd_u16_le(raw.view_of(), i * 2u64) ?? 0u16) }
+        return .Some(move out)
+    }
+    let nbytes = req.in_len.to_u64()
+    if nbytes == 0u64 { return .Some([]) }
+    if (nbytes & 1u64) != 0u64 || nbytes > 2048u64 || req.in_ptr == 0u64 {
+        return .None
+    }
+    let .Some(raw) = wave_read_host_bytes(req.in_ptr, nbytes) else { return .None }
+    let n = nbytes / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(wave_rd_u16_le(raw.view_of(), i * 2u64) ?? 0u16) }
+    .Some(move out)
+}
+
+priv fn wave_op_atom_op_fast(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    match req.subop {
+        0u64 | 1u64 => {
+            let is_add = req.subop == 0u64
+            let .Some(units) = wave_read_atom_units(req) else {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if units.is_empty() || units.len() > WAVE_MAX_ATOM_UNITS {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_NAME)
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if wave_parse_int_atom_units(units.view_of()) is .Some(ia) {
+                rep.r0 = ia.to_u64()
+                rep.r1 = 1u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let key = wave_atom_lower_key(units.view_of())
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, atom, refs, werr): (i32, u16, u16, u32) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, u16, u16, u32) = if value.atoms_by_key.lookup(key) is .Some(existing) {
+                            let new_refs: u16 = 1u16
+                            if value.atoms_by_id.remove(existing) is .Some(ent) {
+                                if is_add && !ent.pinned {
+                                    if ent.refs == std.u16.MAX {
+                                        ent.pinned = true
+                                    } else {
+                                        ent.refs += 1u16
+                                    }
+                                }
+                                new_refs = ent.refs
+                                value.atoms_by_id.insert(existing, move ent)
+                            }
+                            (0i32, existing, new_refs, 0u32)
+                        } else if !is_add {
+                            (0i32, 0u16, 0u16, WAVE_ERR_FILE_NOT_FOUND)
+                        } else {
+                            let found_id: u16 = 0u16
+                            for step in 0u32..0x4000u32 {
+                                let cand = (0xC000u32 + ((value.next_atom - 0xC000u32 + step) & 0x3FFFu32)).to_u16()
+                                if !value.atoms_by_id.contains(cand) {
+                                    found_id = cand
+                                    value.next_atom = 0xC000u32 + ((cand.to_u32() - 0xC000u32 + 1u32) & 0x3FFFu32)
+                                    break
+                                }
+                            }
+                            if found_id == 0u16 {
+                                (0i32, 0u16, 0u16, WAVE_ERR_NOT_ENOUGH_MEMORY)
+                            } else {
+                                let cp_u: Vec<u16> = Vec.with_capacity(units.len())
+                                for u in units { cp_u.push(u) }
+                                value.atoms_by_key.insert(key.clone(), found_id)
+                                value.atoms_by_id.insert(found_id, WaveAtomEntry {
+                                    name_u16: move cp_u
+                                    lower_key: key.clone()
+                                    refs: 1u16
+                                    pinned: false
+                                })
+                                (0i32, found_id, 1u16, 0u32)
+                            }
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u16, 0u16, 0u32)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, 0u16, 0u16, 0u32)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if werr != 0u32 { win32_rt_base.tls_set_last_error(werr) }
+            rep.r0 = atom.to_u64()
+            rep.r1 = refs.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        2u64 => {
+            let atom = (req.a0 & 0xFFFFu64).to_u16()
+            if atom == 0u16 {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_HANDLE)
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if atom < 0xC000u16 {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, ret_atom, werr): (i32, u16, u32) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, u16, u32) = if value.atoms_by_id.remove(atom) is .Some(ent) {
+                            if ent.pinned || ent.refs > 1u16 {
+                                if !ent.pinned { ent.refs -= 1u16 }
+                                value.atoms_by_id.insert(atom, move ent)
+                            } else {
+                                let _ = value.atoms_by_key.remove(ent.lower_key)
+                            }
+                            (0i32, 0u16, 0u32)
+                        } else {
+                            (0i32, atom, WAVE_ERR_INVALID_HANDLE)
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, atom, 0u32)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, atom, 0u32)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if werr != 0u32 { win32_rt_base.tls_set_last_error(werr) }
+            rep.r0 = ret_atom.to_u64()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        3u64 => {
+            let atom = (req.a0 & 0xFFFFu64).to_u16()
+            let as_utf8 = (req.flags & 1u16) != 0u16
+            if atom == 0u16 {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_HANDLE)
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            if atom < 0xC000u16 {
+                let s = "#$atom"
+                rep.r1 = 1u64
+                rep.r2 = 1u64
+                if as_utf8 {
+                    rep.r0 = s.len()
+                    return wave_write_host_str(req, mut rep, s)
+                }
+                let enc = std.bytes.Bytes.new()
+                port_bytes.encode_utf16_le_into(s, mut enc)
+                let raw = std.bytes.Bytes.into_vec(move enc)
+                rep.r0 = raw.len() / 2u64
+                return wave_write_host_bytes(req, mut rep, raw.view_of())
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, found, units, refs, pinned): (i32, bool, Vec<u16>, u16, bool) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out: (i32, bool, Vec<u16>, u16, bool) = if value.atoms_by_id.get_view(atom) is .Some(ev) {
+                            let cp: Vec<u16> = Vec.with_capacity(ev.name_u16.len())
+                            for i in 0u64..ev.name_u16.len() { cp.push(ev.name_u16[i]) }
+                            (0i32, true, move cp, ev.refs, ev.pinned)
+                        } else {
+                            (0i32, false, [], 0u16, false)
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        move out
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false, [], 0u16, false)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false, [], 0u16, false)
+                }
+            }
+            if rc != 0i32 { return rc }
+            if !found {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_HANDLE)
+                return port_wave_abi.WAVE_HOST_NOT_FOUND
+            }
+            rep.r1 = refs.to_u64()
+            rep.r2 = if pinned { 1u64 } else { 0u64 }
+            let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+            for u in units { b.push_u16_le(u) }
+            let raw = std.bytes.Bytes.into_vec(move b)
+            if as_utf8 {
+                let txt = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+                rep.r0 = txt.len()
+                return wave_write_host_str(req, mut rep, txt)
+            }
+            rep.r0 = units.len()
+            wave_write_host_bytes(req, mut rep, raw.view_of())
+        }
+        4u64 => {
+            let atom = (req.a0 & 0xFFFFu64).to_u16()
+            if atom < 0xC000u16 {
+                rep.r0 = if atom != 0u16 { 1u64 } else { 0u64 }
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            defer port_wave_abi.shared_table_release(move sh)
+            let (rc, ok): (i32, bool) = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let pinned = if value.atoms_by_id.remove(atom) is .Some(ent) {
+                            ent.pinned = true
+                            value.atoms_by_id.insert(atom, move ent)
+                            true
+                        } else {
+                            false
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        (0i32, pinned)
+                    }
+                    .Reentrant | .Contended => (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, false)
+                    .Invalid => (port_wave_abi.WAVE_HOST_UNAVAILABLE, false)
+                }
+            }
+            if rc != 0i32 { return rc }
+            rep.r0 = if ok { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+priv fn wave_op_atom_op_fwd(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    match req.subop {
+        5u64 => wave_call_export_op(h, "kernel32.dll", "GlobalAddAtomW", req, mut rep)
+        6u64 => wave_call_export_op(h, "kernel32.dll", "GlobalAddAtomA", req, mut rep)
+        7u64 => wave_call_export_op(h, "kernel32.dll", "GlobalFindAtomW", req, mut rep)
+        8u64 => wave_call_export_op(h, "kernel32.dll", "GlobalFindAtomA", req, mut rep)
+        9u64 => wave_call_export_op(h, "kernel32.dll", "GlobalDeleteAtom", req, mut rep)
+        10u64 => wave_call_export_op(h, "kernel32.dll", "GlobalGetAtomNameW", req, mut rep)
+        11u64 => wave_call_export_op(h, "kernel32.dll", "GlobalGetAtomNameA", req, mut rep)
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0x0908 — `WAVE_OP_PROCESS_CREATE` (`RunnerProcessSpawner` + callback hook)
+// ---------------------------------------------------------------------------
+
+priv fn wave_pack_spawn_req(req: win32_kernel32.ProcessSpawnRequest) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let eb = std.bytes.of_str(req.exe_win)
+    let cb = std.bytes.of_str(req.cmdline)
+    let db = std.bytes.of_str(req.cwd ?? "")
+    wave_push_lp(mut b, eb.view_of())
+    wave_push_lp(mut b, cb.view_of())
+    wave_push_lp(mut b, db.view_of())
+    b.push_u32_le(req.flags)
+    b.push_u32_le(if req.inherit_handles { 1u32 } else { 0u32 })
+    match req.env_block {
+        .Some(pairs) => {
+            b.push_u32_le(1u32)
+            b.push_u32_le(pairs.len().to_u32())
+            for p in pairs {
+                let kb = std.bytes.of_str(p.0)
+                let vb = std.bytes.of_str(p.1)
+                wave_push_lp(mut b, kb.view_of())
+                wave_push_lp(mut b, vb.view_of())
+            }
+        }
+        .None => {
+            b.push_u32_le(0u32)
+            b.push_u32_le(0u32)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wave_unpack_spawn_req(buf: [u8]) -> Option<win32_kernel32.ProcessSpawnRequest> {
+    let off: u64 = 0u64
+    let .Some(eb) = wave_rd_lp(buf, mut off) else { return .None }
+    let .Some(cb) = wave_rd_lp(buf, mut off) else { return .None }
+    let .Some(db) = wave_rd_lp(buf, mut off) else { return .None }
+    let .Some(flags) = wave_rd_u32_le(buf, off) else { return .None }
+    let .Some(inh) = wave_rd_u32_le(buf, off + 4u64) else { return .None }
+    let .Ok(exe_win) = try std.text.from_utf8_slice(eb.view_of()) else { return .None }
+    let .Ok(cmdline) = try std.text.from_utf8_slice(cb.view_of()) else { return .None }
+    let .Ok(cwd_s) = try std.text.from_utf8_slice(db.view_of()) else { return .None }
+    off += 8u64
+    let env_block: Option<Vec<(str, str)>> = if off + 8u64 <= buf.len() {
+        let has_env = wave_rd_u32_le(buf, off) ?? 0u32
+        let cnt = wave_rd_u32_le(buf, off + 4u64) ?? 0u32
+        off += 8u64
+        if has_env != 0u32 {
+            if cnt > 4096u32 { return .None }
+            let pairs: Vec<(str, str)> = Vec.with_capacity(cnt.to_u64())
+            for _ in 0u32..cnt {
+                let .Some(kb) = wave_rd_lp(buf, mut off) else { return .None }
+                let .Some(vb) = wave_rd_lp(buf, mut off) else { return .None }
+                let .Ok(ks) = try std.text.from_utf8_slice(kb.view_of()) else { return .None }
+                let .Ok(vs) = try std.text.from_utf8_slice(vb.view_of()) else { return .None }
+                pairs.push((move ks, move vs))
+            }
+            .Some(move pairs)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let cwd: Option<str> = if cwd_s.is_empty() { .None } else { .Some(move cwd_s) }
+    .Some(win32_kernel32.ProcessSpawnRequest {
+        exe_win: move exe_win
+        cmdline: move cmdline
+        cwd: move cwd
+        flags
+        inherit_handles: inh != 0u32
+        env_block: move env_block
+    })
+}
+
+priv layer WaveK32ProcessSpawnHook: win32_kernel32.ProcessSpawnHook needs {
+    port_wave_abi.WaveHostSys,
+    RunnerProcessSpawner,
+} {
+    fn spawn(
+        req: win32_kernel32.ProcessSpawnRequest,
+    ) -> Result<win32_kernel32.ChildProcessInfo, win32_kernel32.Win32Err> {
+        if port_wave_abi.proc_spawn_has_cb() {
+            let packed = wave_pack_spawn_req(req)
+            let wreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
+            let wrep = port_wave_abi.WaveHostRep.zero()
+            let empty_out: [u8; 0] = []
+            let rc = port_wave_abi.proc_spawn_call_bufs(mut wreq, mut wrep, packed.view_of(), mut empty_out)
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                return .Ok(win32_kernel32.ChildProcessInfo {
+                    pid: u32_lo(wrep.r2)
+                    tid: u32_lo(wrep.r3)
+                    host_handle_id: wrep.r0
+                })
+            }
+            let code = if wrep.win32_err != 0u32 { wrep.win32_err } else { WAVE_ERR_NOT_SUPPORTED }
+            return .Err(win32_kernel32.Win32Err { code })
+        }
+        RunnerProcessSpawner.spawn(req)
+    }
+}
+
+priv fn wave_op_process_create(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerProcessSpawner } {
+    match req.subop {
+        1u64 => {
+            let avail = port_wave_abi.proc_spawn_has_cb() || RunnerProcessSpawner.is_available()
+            rep.r0 = if avail { 1u64 } else { 0u64 }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        0u64 => {
+            let has_cb = port_wave_abi.proc_spawn_has_cb()
+            if !has_cb && !RunnerProcessSpawner.is_available() {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_NOT_SUPPORTED)
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            if has_cb {
+                let fwd_rep = port_wave_abi.WaveHostRep.zero()
+                let rc = port_wave_abi.proc_spawn_call(req, mut fwd_rep)
+                rep.r0 = fwd_rep.r0
+                rep.r1 = fwd_rep.r1
+                rep.r2 = fwd_rep.r2
+                rep.r3 = fwd_rep.r3
+                rep.out_len = fwd_rep.out_len
+                rep.ntstatus = fwd_rep.ntstatus
+                rep.status_flags = fwd_rep.status_flags
+                if rc != port_wave_abi.WAVE_HOST_OK {
+                    let err = if fwd_rep.win32_err != 0u32 {
+                        fwd_rep.win32_err
+                    } else if rc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED {
+                        WAVE_ERR_NOT_SUPPORTED
+                    } else {
+                        WAVE_ERR_INVALID_PARAMETER
+                    }
+                    win32_rt_base.tls_set_last_error(err)
+                }
+                return rc
+            }
+            let n = req.in_len.to_u64()
+            if n == 0u64 || n > WAVE_MAX_STR_IO || req.in_ptr == 0u64 {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(raw) = wave_read_host_bytes(req.in_ptr, n) else {
+                return port_wave_abi.WAVE_HOST_ACCESS_DENIED
+            }
+            let .Some(parsed) = wave_unpack_spawn_req(raw.view_of()) else {
+                win32_rt_base.tls_set_last_error(WAVE_ERR_INVALID_PARAMETER)
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            match RunnerProcessSpawner.spawn(parsed) {
+                .Ok(info) => {
+                    rep.r0 = info.host_handle_id
+                    rep.r1 = 0u64
+                    rep.r2 = info.pid.to_u64()
+                    rep.r3 = info.tid.to_u64()
+                    port_wave_abi.WAVE_HOST_OK
+                }
+                .Err(err) => {
+                    let code = if err.code == 0u32 { WAVE_ERR_NOT_SUPPORTED } else { err.code }
+                    win32_rt_base.tls_set_last_error(code)
+                    if code == WAVE_ERR_NOT_SUPPORTED {
+                        port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                    } else {
+                        port_wave_abi.WAVE_HOST_OK
+                    }
+                }
+            }
+        }
+        2u64 | 3u64 => {
+            let wide = req.subop == 2u64
+            let .Some(args) = wave_collect_op_args(req, 10u32) else {
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            if args.len() < 10u64 {
+                if !port_wave_abi.proc_spawn_has_cb() && !RunnerProcessSpawner.is_available() {
+                    win32_rt_base.tls_set_last_error(WAVE_ERR_NOT_SUPPORTED)
+                    return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+                }
+                return port_wave_abi.WAVE_HOST_INVALID_ARG
+            }
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let ok = provide { WaveK32ProcessSpawnHook } {
+                if wide {
+                    win32_kernel32.create_process_ex_w(
+                        mut k32, args[0], args[1], args[2], args[3],
+                        u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
+                    )
+                } else {
+                    win32_kernel32.create_process_ex_a(
+                        mut k32, args[0], args[1], args[2], args[3],
+                        u32_lo(args[4]), u32_lo(args[5]), args[6], args[7], args[8], args[9],
+                    )
+                }
+            }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            rep.r0 = ok.to_u64()
+            if ok == 0u32 && win32_rt_base.tls_get_last_error() == WAVE_ERR_NOT_SUPPORTED {
+                return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            }
+            port_wave_abi.WAVE_HOST_OK
+        }
+        _ => port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+}

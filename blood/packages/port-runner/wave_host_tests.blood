@@ -87,6 +87,237 @@ test "wave_host_t123_ops_and_caps" {
     }
 }
 
+priv fn wt_verify_w23_peb_and_diag(teb_page: u64, scratch: u64) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let empty_out: [u8; 0] = []
+    // 0x0005 PEB.BeingDebugged: null PEB -> 0, unmapped PEB -> 0, 0 -> 0, 1 -> 1.
+    win32_rt_base.tls_set_last_error(0x7777u32)
+    let (rc_d0, rep_d0) = wave_test_call_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc_d0 == port_wave_abi.WAVE_HOST_OK && rep_d0.r0 == 0u64
+    let peb_va = scratch + 0x1000u64
+    assert (try port_guest_mem.wr_u64(teb_page + win32_abi_core.TEB_PEB, 0x100u64)).is_ok()
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert (try port_guest_mem.wr_u64(teb_page + win32_abi_core.TEB_PEB, peb_va)).is_ok()
+    assert (try port_guest_mem.wr_u8(peb_va + win32_abi_core.PEB_BEING_DEBUGGED, 0u8)).is_ok()
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert (try port_guest_mem.wr_u8(peb_va + win32_abi_core.PEB_BEING_DEBUGGED, 1u8)).is_ok()
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT, 0u64, 0u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert (try port_guest_mem.wr_u8(peb_va + win32_abi_core.PEB_BEING_DEBUGGED, 0u8)).is_ok()
+    assert win32_rt_base.tls_get_last_error() == 0x7777u32
+
+    // 0x1406 WAVE_OP_FORMAT_DIAGNOSTIC: exact zero_trace403 lines + 19 slots + truncation + rejection.
+    let fmt1 = scratch + 0x1100u64
+    let s_left = scratch + 0x1200u64
+    let w_right = scratch + 0x1220u64
+    wt_stage_a(fmt1, "audio403=%s/%S/%08x/%I64u %.2f\n")
+    wt_stage_a(s_left, "left")
+    wt_stage_w(w_right, 32u64, "right")
+    let b1 = std.bytes.Bytes.new()
+    b1.push_u64_le(fmt1)
+    b1.push_u64_le(s_left)
+    b1.push_u64_le(w_right)
+    b1.push_u64_le(123u64)
+    b1.push_u64_le(4294967297u64)
+    b1.push_u64_le(0x3FF4_0000_0000_0000u64) // 1.25f64
+    let v1 = std.bytes.Bytes.into_vec(move b1)
+    let out1: [u8; 128] = [0u8; 128]
+    let (rc_f1, rep_f1) = wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 4095u64, 0u64, 0u64, 0u64, v1.view_of(), mut out1)
+    assert rc_f1 == port_wave_abi.WAVE_HOST_OK && rep_f1.r1 == 0u64
+    let exp1 = "audio403=left/right/0000007b/4294967297 1.25\n"
+    assert (try std.text.from_utf8_slice(out1[0u64..rep_f1.out_len.to_u64()])).ok() == .Some(exp1)
+
+    let fmt2 = scratch + 0x1300u64
+    let s_end = scratch + 0x1380u64
+    wt_stage_a(fmt2, "slots403=%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%s\n")
+    wt_stage_a(s_end, "end")
+    let b2 = std.bytes.Bytes.new()
+    b2.push_u64_le(fmt2)
+    for k in 0u64..17u64 { b2.push_u64_le(k % 10u64) }
+    b2.push_u64_le(s_end)
+    let v2 = std.bytes.Bytes.into_vec(move b2)
+    let out2: [u8; 128] = [0u8; 128]
+    let (rc_f2, rep_f2) = wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 4095u64, 0u64, 0u64, 0u64, v2.view_of(), mut out2)
+    assert rc_f2 == port_wave_abi.WAVE_HOST_OK
+    assert (try std.text.from_utf8_slice(out2[0u64..rep_f2.out_len.to_u64()])).ok() == .Some("slots403=01234567890123456end\n")
+
+    // Truncation (%05000d with limit=100), bad string ptr (1), truncated slots, %n rejected.
+    let fmt3 = scratch + 0x1400u64
+    wt_stage_a(fmt3, "%05000d")
+    let b3 = std.bytes.Bytes.new()
+    b3.push_u64_le(fmt3)
+    b3.push_u64_le(1u64)
+    let v3 = std.bytes.Bytes.into_vec(move b3)
+    let out3: [u8; 128] = [0u8; 128]
+    let (rc_f3, rep_f3) = wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 100u64, 0u64, 0u64, 0u64, v3.view_of(), mut out3)
+    assert rc_f3 == port_wave_abi.WAVE_HOST_OK && rep_f3.out_len == 100u32 && rep_f3.r0 == 5000u64 && rep_f3.r1 == 1u64
+    let fmt_bad = scratch + 0x1420u64
+    wt_stage_a(fmt_bad, "%s")
+    let bb = std.bytes.Bytes.new()
+    bb.push_u64_le(fmt_bad)
+    bb.push_u64_le(1u64)
+    let vb = std.bytes.Bytes.into_vec(move bb)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 64u64, 0u64, 0u64, 0u64, vb.view_of(), mut empty_out).0 != port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 64u64, 0u64, 0u64, 0u64, vb.view_of()[0u64..8u64], mut empty_out).0 == port_wave_abi.WAVE_HOST_INVALID_ARG
+    wt_stage_a(fmt_bad, "%n")
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC, 0u64, 0u16, 64u64, 0u64, 0u64, 0u64, vb.view_of()[0u64..16u64], mut empty_out).0 == port_wave_abi.WAVE_HOST_INVALID_ARG
+    assert win32_rt_base.tls_get_last_error() == 0x7777u32
+}
+
+priv fn wt_verify_w23_ops(h: RunnerHandle, teb_page: u64, scratch: u64) needs { RunnerHostServices } {
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    wt_verify_w23_peb_and_diag(teb_page, scratch)
+
+    // 0x0204 VM_LOCK_UNLOCK (lock, query WS, enum, unlock, double-unlock fails NOT_LOCKED).
+    let (_, rep_va) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, 0u64, 8192u64, 0x3000u64, 0x04u64)
+    assert rep_va.r0 != 0u64
+    let vbase = rep_va.r0
+    defer { let _ = wave_test_call_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, vbase, 0u64, 0x8000u64, 0u64) }
+    let (rc_vl, rep_vl) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK, 0u64, vbase + 7u64, 16u64, 1u64, 0u64)
+    assert rc_vl == port_wave_abi.WAVE_HOST_OK && rep_vl.r0 == 1u64 && rep_vl.r1 == vbase && rep_vl.r2 == 4096u64
+    let (rc_ws, rep_ws) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK, 2u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc_ws == port_wave_abi.WAVE_HOST_OK && rep_ws.r3 >= 1u64
+    let ws_buf: [u8; 64] = [0u8; 64]
+    let (rc_we, rep_we) = wave_test_call_bufs(port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK, 4u64, 0u16, 0u64, 8u64, 0u64, 0u64, empty_in, mut ws_buf)
+    assert rc_we == port_wave_abi.WAVE_HOST_OK && rep_we.r0 >= 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK, 1u64, vbase, 4096u64, 1u64, 0u64).1.r0 == 1u64
+    let (_, rep_vu2) = wave_test_call_op(port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK, 1u64, vbase, 4096u64, 1u64, 0u64)
+    assert rep_vu2.r0 == 0u64 && rep_vu2.win32_err == 158u32
+
+    // 0x030C ATOM_OP (case-insensitive UTF-8 + refcount + GetName + integer atom + delete).
+    let an = std.bytes.of_str("WaveAtom")
+    let an_lo = std.bytes.of_str("waveatom")
+    let (rc_a1, rep_a1) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ATOM_OP, 0u64, 1u16, 0u64, 0u64, 0u64, 0u64, an.view_of(), mut empty_out)
+    assert rc_a1 == port_wave_abi.WAVE_HOST_OK && rep_a1.r0 >= 0xC000u64 && rep_a1.r1 == 1u64
+    let atom = rep_a1.r0
+    let (rc_a2, rep_a2) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ATOM_OP, 0u64, 1u16, 0u64, 0u64, 0u64, 0u64, an_lo.view_of(), mut empty_out)
+    assert rc_a2 == port_wave_abi.WAVE_HOST_OK && rep_a2.r0 == atom && rep_a2.r1 == 2u64
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_ATOM_OP, 1u64, 1u16, 0u64, 0u64, 0u64, 0u64, an_lo.view_of(), mut empty_out).1.r0 == atom
+    let aout: [u8; 64] = [0u8; 64]
+    let (rc_ag, rep_ag) = wave_test_call_bufs(port_wave_abi.WAVE_OP_ATOM_OP, 3u64, 1u16, atom, 0u64, 0u64, 0u64, empty_in, mut aout)
+    assert rc_ag == port_wave_abi.WAVE_HOST_OK && (try std.text.from_utf8_slice(aout[0u64..rep_ag.out_len.to_u64()])).ok() == .Some("WaveAtom")
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ATOM_OP, 2u64, atom, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ATOM_OP, 2u64, atom, 0u64, 0u64, 0u64).1.r0 == 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_ATOM_OP, 2u64, atom, 0u64, 0u64, 0u64).1.r0 == atom
+
+    // 0x0908 PROCESS_CREATE (Unavailable default -> is_available=0, spawn -> -6 / 50).
+    let (rc_pa, rep_pa) = wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 1u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc_pa == port_wave_abi.WAVE_HOST_OK && rep_pa.r0 == 0u64
+    let (rc_pc, rep_pc) = wave_test_call_op(port_wave_abi.WAVE_OP_PROCESS_CREATE, 0u64, 0u64, 0u64, 0u64, 0u64)
+    assert rc_pc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED && rep_pc.win32_err == 50u32
+
+    // 0x0B06 RO_ACTIVATION_OP (register, lookup, list, revoke).
+    let cls = std.bytes.of_str("Windows.Foundation.Uri")
+    let (rc_rr, rep_rr) = wave_test_call_bufs(port_wave_abi.WAVE_OP_RO_ACTIVATION_OP, 0u64, 0u16, 0x1234_0000u64, 1u64, 0u64, 0u64, cls.view_of(), mut empty_out)
+    assert rc_rr == port_wave_abi.WAVE_HOST_OK && rep_rr.r0 != 0u64
+    let (rc_rl, rep_rl) = wave_test_call_bufs(port_wave_abi.WAVE_OP_RO_ACTIVATION_OP, 2u64, 0u16, 0u64, 0u64, 0u64, 0u64, cls.view_of(), mut empty_out)
+    assert rc_rl == port_wave_abi.WAVE_HOST_OK && rep_rl.r0 == 0x1234_0000u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_RO_ACTIVATION_OP, 1u64, rep_rr.r0, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_RO_ACTIVATION_OP, 2u64, 0u16, 0u64, 0u64, 0u64, 0u64, cls.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+
+    // 0x0D06..0x0D08 GDI32 clip, transform, palette.
+    let cb = std.bytes.Bytes.new()
+    cb.push_u32_le(2u32)
+    cb.push_u32_le(10u32); cb.push_u32_le(20u32); cb.push_u32_le(30u32); cb.push_u32_le(40u32)
+    cb.push_u32_le(5u32); cb.push_u32_le(25u32); cb.push_u32_le(50u32); cb.push_u32_le(35u32)
+    let cv = std.bytes.Bytes.into_vec(move cb)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_GDI32_REGION_CLIP, 20u64, 0u16, 0x42u64, 0u64, 0u64, 0u64, cv.view_of(), mut empty_out).1.r0 == 3u64
+    let (rc_gb, rep_gb) = wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_REGION_CLIP, 22u64, 0x42u64, 0u64, 0u64, 0u64)
+    assert rc_gb == port_wave_abi.WAVE_HOST_OK && rep_gb.r0 == (5u64 | (20u64 << 32u32)) && rep_gb.r1 == (50u64 | (40u64 << 32u32))
+    let xb = std.bytes.Bytes.new()
+    xb.push_u32_le(std.f32.to_bits(2.0f32)); xb.push_u32_le(0u32); xb.push_u32_le(0u32); xb.push_u32_le(std.f32.to_bits(3.0f32))
+    xb.push_u32_le(std.f32.to_bits(10.0f32)); xb.push_u32_le(std.f32.to_bits(20.0f32))
+    let xv = std.bytes.Bytes.into_vec(move xb)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_GDI32_TRANSFORM, 20u64, 0u16, 0x42u64, 0u64, 0u64, 0u64, xv.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_OK
+    let pt_in = std.bytes.Bytes.new()
+    pt_in.push_u32_le(1u32); pt_in.push_u32_le(4u32); pt_in.push_u32_le(5u32)
+    let pv = std.bytes.Bytes.into_vec(move pt_in)
+    let pt_out: [u8; 16] = [0u8; 16]
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_GDI32_TRANSFORM, 22u64, 0u16, 0x42u64, 0u64, 0u64, 0u64, pv.view_of(), mut pt_out).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_rd_u32_le(pt_out, 4u64) == .Some(18u32) && wave_rd_u32_le(pt_out, 8u64) == .Some(35u32)
+    let pal_in = std.bytes.Bytes.new()
+    pal_in.push_u32_le(2u32); pal_in.push_u32_le(0x0000_00FFu32); pal_in.push_u32_le(0x0000_FF00u32)
+    let palv = std.bytes.Bytes.into_vec(move pal_in)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_GDI32_COLOR_PAL, 20u64, 0u16, 0x42u64, 0x99u64, 0u64, 0u64, palv.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_GDI32_COLOR_PAL, 22u64, 0x42u64, 0x0000_FE01u64, 0u64, 0u64).1.r0 == 1u64
+
+    // 0x1005 & 0x1006 Security access check & SD create/validate/store/get/destroy.
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK, 10u64, 0x8000_0001u64, 0x12u64, 0u64, 0u64).1.r0 == 0x13u64
+    let sd_buf: [u8; 256] = [0u8; 256]
+    let (rc_sd, rep_sd) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 31u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut sd_buf)
+    assert rc_sd == port_wave_abi.WAVE_HOST_OK && rep_sd.out_len >= 20u32
+    let sd_slice = sd_buf[0u64..rep_sd.out_len.to_u64()]
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 30u64, 0u16, 0u64, 0u64, 0u64, 0u64, sd_slice, mut empty_out).1.r0 == 1u64
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK, 11u64, 0u16, 0u64, 0x1u64, 0x1u64, 0u64, sd_slice, mut empty_out).1.r0 == 1u64
+    let (_, rep_sid) = wave_test_call_bufs(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 32u64, 0u16, 0u64, 0u64, 0u64, 0u64, sd_slice, mut empty_out)
+    assert rep_sid.r0 != 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 34u64, rep_sid.r0, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_OK
+
+    // 0x1502 SCM & 0x1504 WMI/PDH.
+    let sb = std.bytes.Bytes.new()
+    wave_push_lp(mut sb, std.bytes.of_str("SvcA").view_of())
+    wave_push_lp(mut sb, std.bytes.of_str("Service A").view_of())
+    wave_push_lp(mut sb, sd_slice)
+    let sv = std.bytes.Bytes.into_vec(move sb)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SCM_OP, 20u64, 0u16, 0x501u64, 0x10u64 | (4u64 << 32u32), 0xFu64, 0u64, sv.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_SCM_OP, 22u64, 0x501u64, 0u64, 0u64, 0u64).1.r0 == 1u64
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SCM_OP, 23u64, 0u16, 0x501u64, 4u64, 0u64, 0u64, empty_in, mut sd_buf).1.out_len == rep_sd.out_len
+    let wb = std.bytes.Bytes.new()
+    wave_push_lp(mut wb, std.bytes.of_str("RegisteredGuids").view_of())
+    wave_push_lp(mut wb, std.bytes.of_str("GuidType").view_of())
+    wb.push_u32_le(1u32); wb.push_u32_le(7u32); wave_push_lp(mut wb, std.bytes.of_str("Trace").view_of())
+    let wv = std.bytes.Bytes.into_vec(move wb)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_WMI_PDH_OP, 21u64, 0u16, 0u64, 0u64, 0u64, 0u64, wv.view_of(), mut empty_out).1.r0 == 1u64
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_WMI_PDH_OP, 20u64, 0u16, 0u64, 0u64, 0u64, 0u64, wv.view_of(), mut sd_buf).1.r0 == 1u64
+
+    // 0x1601 GPU_KMT_OP (adapter identity, monitor list, CCD LUID, KMT open count, DComp).
+    let (rc_ka, rep_ka) = wave_test_call_bufs(port_wave_abi.WAVE_OP_GPU_KMT_OP, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut sd_buf)
+    assert rc_ka == port_wave_abi.WAVE_HOST_OK && rep_ka.r0 != 0u64 && (rep_ka.r2 & 0xFFFF_FFFFu64) == 0x106Bu64
+    let (rc_ml, rep_ml) = wave_test_call_bufs(port_wave_abi.WAVE_OP_GPU_KMT_OP, 1u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut sd_buf)
+    assert rc_ml == port_wave_abi.WAVE_HOST_OK && rep_ml.r0 >= 1u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_GPU_KMT_OP, 21u64, rep_ka.r0, 1u64, 0u64, 0u64).1.r0 == 1u64
+    let (_, rep_sf) = wave_test_call_op(port_wave_abi.WAVE_OP_GPU_KMT_OP, 30u64, 0u64, 64u64, 64u64, 87u64)
+    assert rep_sf.r0 != 0u64
+    assert wave_test_call_op(port_wave_abi.WAVE_OP_GPU_KMT_OP, 32u64, 1u64, 1u64, 0u64, 0u64).1.r0 == 1u64
+
+    // 0x1605 DSTORAGE_CODEC_OP (GDeflate roundtrip + BMP & PNG encode/decode + pixel convert).
+    let gd_src = std.bytes.of_str("DirectStorage GDeflate roundtrip payload!")
+    let gd_cmp: [u8; 512] = [0u8; 512]
+    let (rc_gc, rep_gc) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 2u64, 0u16, 0u64, 0u64, 0u64, 0u64, gd_src.view_of(), mut gd_cmp)
+    assert rc_gc == port_wave_abi.WAVE_HOST_OK && rep_gc.out_len > 0u32
+    let gd_out: [u8; 128] = [0u8; 128]
+    let (rc_gd, rep_gd) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 1u64, 0u16, gd_src.len(), 0u64, 0u64, 0u64, gd_cmp[0u64..rep_gc.out_len.to_u64()], mut gd_out)
+    assert rc_gd == port_wave_abi.WAVE_HOST_OK && rep_gd.out_len.to_u64() == gd_src.len()
+    let px1: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0xFFu8] // BGRA
+    let img_enc: [u8; 256] = [0u8; 256]
+    let (rc_pe, rep_pe) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 8u64, 0u16, 1u64 | (1u64 << 32u32), 4u64, 0u64, 0u64, px1, mut img_enc)
+    assert rc_pe == port_wave_abi.WAVE_HOST_OK && rep_pe.out_len > 32u32
+    let img_dec: [u8; 64] = [0u8; 64]
+    let (rc_pd, rep_pd) = wave_test_call_bufs(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 10u64, 0u16, 0u64, 0u64, 0u64, 0u64, img_enc[0u64..rep_pe.out_len.to_u64()], mut img_dec)
+    assert rc_pd == port_wave_abi.WAVE_HOST_OK && rep_pd.r0 == (1u64 | (1u64 << 32u32)) && img_dec[32] == 0x10u8 && img_dec[33] == 0x20u8 && img_dec[34] == 0x30u8
+
+    // 0x1704 SHARD_PEER_CALL (probe, register/lookup/call, same-slot re-entry -5, LastError preserve).
+    win32_rt_base.tls_set_last_error(0x5555u32)
+    let pid_va = wave_resolve_export_va(h, "kernel32.dll", "GetCurrentProcessId") ?? 0u64
+    assert pid_va != 0u64
+    let pk = std.bytes.Bytes.new()
+    pk.push_str("kernel32.dll"); pk.push_byte(0u8); pk.push_str("GetCurrentProcessId")
+    let pkv = std.bytes.Bytes.into_vec(move pk)
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SHARD_PEER_CALL, 0u64, 0u16, 0u64, 0u64, 0u64, 0u64, pkv.view_of(), mut empty_out).1.r0 == pid_va
+    let sn = std.bytes.of_str("peer.pid")
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SHARD_PEER_CALL, 4u64, 0u16, pid_va, 0x22u64, 0u64, 0u64, sn.view_of(), mut empty_out).0 == port_wave_abi.WAVE_HOST_OK
+    assert wave_test_call_bufs(port_wave_abi.WAVE_OP_SHARD_PEER_CALL, 6u64, 0u16, 0u64, 0u64, 0u64, 0u64, sn.view_of(), mut empty_out).1.r0 != 0u64
+    // Same-slot re-entry (caller_slot == owner_slot == 0x22) returns -5 immediately.
+    let re_req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    re_req.subop = 6u64
+    re_req.reserved = 0x22u64
+    let re_rep = port_wave_abi.WaveHostRep.zero()
+    assert port_wave_abi.host_call_bufs(mut re_req, mut re_rep, sn.view_of(), mut empty_out) == port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    assert win32_rt_base.tls_get_last_error() == 0x5555u32
+}
+
 test "direct_host_bridges_7_w25_services" {
     provide {
         std.sys.SystemFs,

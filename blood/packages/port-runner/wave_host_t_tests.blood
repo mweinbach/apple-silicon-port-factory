@@ -559,40 +559,16 @@ priv fn wt_run_t123_ops(root: str) needs { RunnerHostServices } fails {
             port_wave_abi.host_set_cb_cfn(.None)
         }
 
-        // PING_CAPS reflects ABI v2, T0..T3 mask 0x0F, 170 live / 184 total.
+        // PING_CAPS reflects ABI v2, T0..T3 mask 0x0F, 184 live / 184 total.
         let (rc_p, rep_p) = wave_test_call_op(port_wave_abi.WAVE_OP_PING_CAPS, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert rc_p == port_wave_abi.WAVE_HOST_OK
-        assert rep_p.r0 == 2u64 && rep_p.r1 == 0x0Fu64 && rep_p.r2 == 170u64 && rep_p.r3 == 184u64
+        assert rep_p.r0 == 2u64 && rep_p.r1 == 0x0Fu64 && rep_p.r2 == 184u64 && rep_p.r3 == 184u64
 
         wt_verify_dispatch_export(h, scratch)
         wt_verify_ole_reg_vfs(scratch)
         wt_verify_sync_proc_ui(scratch)
         wt_verify_crypto_net_nls_misc(scratch)
-
-        // All 14 genuinely unbacked ops return WAVE_HOST_NOT_SUPPORTED (-6) honestly.
-        let unsup: [u32; 14] = [
-            port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK,
-            port_wave_abi.WAVE_OP_ATOM_OP,
-            port_wave_abi.WAVE_OP_PROCESS_CREATE,
-            port_wave_abi.WAVE_OP_RO_ACTIVATION_OP,
-            port_wave_abi.WAVE_OP_GDI32_REGION_CLIP,
-            port_wave_abi.WAVE_OP_GDI32_TRANSFORM,
-            port_wave_abi.WAVE_OP_GDI32_COLOR_PAL,
-            port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK,
-            port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP,
-            port_wave_abi.WAVE_OP_SCM_OP,
-            port_wave_abi.WAVE_OP_WMI_PDH_OP,
-            port_wave_abi.WAVE_OP_GPU_KMT_OP,
-            port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP,
-            port_wave_abi.WAVE_OP_SHARD_PEER_CALL,
-        ]
-        for op in unsup {
-            let (rc_u, rep_u) = wave_test_call_op(op, 0u64, 0u64, 0u64, 0u64, 0u64)
-            assert rc_u == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
-            if op == port_wave_abi.WAVE_OP_PROCESS_CREATE {
-                assert rep_u.win32_err == 50u32
-            }
-        }
+        wt_verify_w23_ops(h, teb_page, scratch)
 }
 
 priv fn wt_run_reentrancy(root: str) needs { RunnerHostServices } fails {

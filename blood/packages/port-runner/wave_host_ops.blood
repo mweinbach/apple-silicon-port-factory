@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// `WaveHost` v2 Tier-0..3 top-level dispatcher and Tier-0 inline handlers.
 ///
-/// Tier-1/2/3 category handlers live in `wave_host_t*.blood` (`170` `LIVE` ops
-/// total across `T0=34/34`, `T1=56/56`, `T2=71/81`, `T3=9/13`; `14` ops with no
-/// host primitive return `WAVE_HOST_NOT_SUPPORTED` (`-6`) honestly).
+/// Tier-1/2/3 category handlers live in `wave_host_t*.blood` (`184 / 184`
+/// `LIVE` ops total across `T0=34/34`, `T1=56/56`, `T2=81/81`, `T3=13/13`, plus
+/// additive `0x1406` `WAVE_OP_FORMAT_DIAGNOSTIC`).
 namespace port_runner
 
 priv const WAVE_HOST_MAX_IO_LEN: u64 = 64u64 * 1024u64 * 1024u64
@@ -615,6 +615,19 @@ priv fn dispatch_wave_host_op_with_layers(
             wave_invoke_guest_full(h, fn_va, args.view_of(), req, mut rep)
         }
         port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT => wave_dispatch_dll_export(h, req, mut rep)
+        port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK => wave_op_vm_lock_unlock_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_ATOM_OP => wave_op_atom_op_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_RO_ACTIVATION_OP => wave_op_ro_activation_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_GDI32_REGION_CLIP => wave_op_gdi32_region_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_GDI32_TRANSFORM => wave_op_gdi32_transform_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_GDI32_COLOR_PAL => wave_op_gdi32_color_pal_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK => wave_op_sec_access_check_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP => wave_op_sec_descriptor_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_SCM_OP => wave_op_scm_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_WMI_PDH_OP => wave_op_wmi_pdh_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_GPU_KMT_OP => wave_op_gpu_kmt_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => wave_op_dstorage_codec_fwd(h, req, mut rep)
+        port_wave_abi.WAVE_OP_SHARD_PEER_CALL => wave_op_shard_peer_fwd(h, req, mut rep)
         port_wave_abi.WAVE_OP_RAISE_EXCEPTION => {
             let code = u32_lo(req.a0)
             let flags = u32_lo(req.a1)
@@ -674,7 +687,7 @@ priv fn dispatch_wave_host_op(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { RunnerHostServices } {
+) -> i32 needs { RunnerHostServices, RunnerProcessSpawner } {
     let h = ctx.h
     let cat = req.op >> 8u32
     if cat == 0x01u32 {
@@ -682,7 +695,10 @@ priv fn dispatch_wave_host_op(
     }
     if cat == 0x02u32 {
         if req.op == port_wave_abi.WAVE_OP_VM_LOCK_UNLOCK {
-            return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+            if req.subop <= 4u64 {
+                return wave_op_vm_lock_unlock_fast(ctx, req, mut rep)
+            }
+            return run_with_wave_base_layers(ctx, req, mut rep)
         }
         if req.op == port_wave_abi.WAVE_OP_VM_FLUSH_ICACHE {
             return wave_op_vm_flush_icache(h, req, mut rep)
@@ -695,9 +711,18 @@ priv fn dispatch_wave_host_op(
         return wave_op_mem_and_vm(h, req, mut rep)
     }
     if cat == 0x03u32 {
+        if req.op == port_wave_abi.WAVE_OP_ATOM_OP {
+            if req.subop <= 4u64 {
+                return wave_op_atom_op_fast(ctx, req, mut rep)
+            }
+            return run_with_wave_base_layers(ctx, req, mut rep)
+        }
         return wave_op_heap_and_alloc(h, req, mut rep)
     }
     if cat == 0x17u32 {
+        if req.op == port_wave_abi.WAVE_OP_SHARD_PEER_CALL {
+            return wave_op_shard_peer_entry(ctx, req, mut rep)
+        }
         return wave_op_shared_handles(ctx, req, mut rep)
     }
     match req.op {
@@ -726,10 +751,7 @@ priv fn dispatch_wave_host_op(
             }
             port_wave_abi.WAVE_HOST_OK
         }
-        port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT => {
-            rep.r0 = 0u64
-            port_wave_abi.WAVE_HOST_OK
-        }
+        port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT => wave_op_is_debugger_present(h, req, mut rep)
         port_wave_abi.WAVE_OP_IS_VALID_CALLBACK => {
             let va = req.a0
             let valid = if va == 0u64 {
@@ -833,20 +855,78 @@ priv fn dispatch_wave_host_op(
             }
             port_wave_abi.WAVE_HOST_OK
         }
-        port_wave_abi.WAVE_OP_PROCESS_CREATE => {
-            win32_rt_base.tls_set_last_error(WAVE_ERR_NOT_SUPPORTED)
-            port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        port_wave_abi.WAVE_OP_PROCESS_CREATE => wave_op_process_create(h, req, mut rep)
+        port_wave_abi.WAVE_OP_FORMAT_DIAGNOSTIC => wave_op_format_diagnostic(h, req, mut rep)
+        port_wave_abi.WAVE_OP_RO_ACTIVATION_OP => {
+            if req.subop <= 3u64 {
+                wave_op_ro_activation_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
         }
-        port_wave_abi.WAVE_OP_RO_ACTIVATION_OP
-        | port_wave_abi.WAVE_OP_GDI32_REGION_CLIP
-        | port_wave_abi.WAVE_OP_GDI32_TRANSFORM
-        | port_wave_abi.WAVE_OP_GDI32_COLOR_PAL
-        | port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK
-        | port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP
-        | port_wave_abi.WAVE_OP_SCM_OP
-        | port_wave_abi.WAVE_OP_WMI_PDH_OP
-        | port_wave_abi.WAVE_OP_GPU_KMT_OP
-        | port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        port_wave_abi.WAVE_OP_GDI32_REGION_CLIP => {
+            if req.subop >= 20u64 {
+                wave_op_gdi32_region_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_GDI32_TRANSFORM => {
+            if req.subop >= 20u64 {
+                wave_op_gdi32_transform_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_GDI32_COLOR_PAL => {
+            if req.subop >= 20u64 {
+                wave_op_gdi32_color_pal_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK => {
+            if req.subop >= 10u64 {
+                wave_op_sec_access_check_fast(h, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP => {
+            if req.subop >= 30u64 {
+                wave_op_sec_descriptor_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_SCM_OP => {
+            if req.subop >= 20u64 {
+                wave_op_scm_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_WMI_PDH_OP => {
+            if req.subop >= 20u64 {
+                wave_op_wmi_pdh_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_GPU_KMT_OP => {
+            if wave_kmt_subop_is_fast(req.subop) {
+                wave_op_gpu_kmt_fast(ctx, req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => {
+            if req.subop <= 10u64 {
+                wave_op_dstorage_codec_fast(req, mut rep)
+            } else {
+                run_with_wave_base_layers(ctx, req, mut rep)
+            }
+        }
         port_wave_abi.WAVE_OP_RANDOM_BYTES => wave_op_random_bytes(req, mut rep)
         port_wave_abi.WAVE_OP_BCRYPT_HASH_OP => wave_op_bcrypt_hash(req, mut rep)
         port_wave_abi.WAVE_OP_BCRYPT_HMAC_OP => wave_op_bcrypt_hmac(req, mut rep)

@@ -237,6 +237,19 @@ pub shareable extern service WaveHostSys {
     fn depth_leave(slot: u32) -> u32 = "aspf_wave_depth_leave"
     fn set_subpage_flag_ptr(ptr: u64) = "aspf_wave_host_set_subpage_flag_ptr"
     fn has_subpage_flag() -> u32 = "aspf_wave_host_has_subpage_flag"
+    fn proc_set_cb(fn_ptr: u64, ctx: u64) = "aspf_wave_proc_set_cb"
+    fn proc_set_cb_cfn(fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>, ctx: u64) = "aspf_wave_proc_set_cb_cfn"
+    fn proc_has_cb() -> u32 = "aspf_wave_proc_has_cb"
+    fn proc_call_structs(op: u32, req: WaveHostReq, mut rep: WaveHostRep) -> i32 = "aspf_wave_proc_call_structs"
+    fn proc_call_bufs(
+        op: u32,
+        mut req: WaveHostReq,
+        mut rep: WaveHostRep,
+        @ptr in_buf: [u8],
+        in_len: u32,
+        @ptr mut out_buf: [u8],
+        out_cap: u32,
+    ) -> i32 = "aspf_wave_proc_call_bufs"
 }
 
 /// Install (or clear with `0`) the shard-local synchronous `WaveHost` callback.
@@ -283,6 +296,51 @@ pub fn host_set_subpage_flag_ptr(ptr: u64) needs { WaveHostSys } {
 /// Return `true` iff the registered host subpage flag is non-zero (1 acquire load).
 pub fn host_has_subpage_flag() -> bool needs { WaveHostSys } {
     WaveHostSys.has_subpage_flag() != 0u32
+}
+
+/// Install (or clear with `0`) the optional process-spawn callback used by
+/// `WAVE_OP_PROCESS_CREATE` (`0x0908`) when a host supplies `.Process`.
+pub fn proc_spawn_set_cb(fn_ptr: u64, ctx: u64) needs { WaveHostSys } {
+    WaveHostSys.proc_set_cb(fn_ptr, ctx)
+}
+
+/// Install (or clear with `.None`) a typed `@c_fn` process-spawn callback.
+pub fn proc_spawn_set_cb_cfn(
+    fn_ptr: Option<std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>>,
+    ctx: u64,
+) needs { WaveHostSys } {
+    WaveHostSys.proc_set_cb_cfn(fn_ptr, ctx)
+}
+
+/// Return `true` iff a process-spawn callback is currently installed.
+pub fn proc_spawn_has_cb() -> bool needs { WaveHostSys } {
+    WaveHostSys.proc_has_cb() != 0u32
+}
+
+/// Invoke the installed process-spawn callback (`WAVE_HOST_NOT_SUPPORTED` when unset).
+pub fn proc_spawn_call(
+    req: WaveHostReq,
+    mut rep: WaveHostRep,
+) -> i32 needs { WaveHostSys } {
+    WaveHostSys.proc_call_structs(req.op, req, mut rep)
+}
+
+/// Invoke the installed process-spawn callback with pinned byte slices.
+pub fn proc_spawn_call_bufs(
+    mut req: WaveHostReq,
+    mut rep: WaveHostRep,
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> i32 needs { WaveHostSys } {
+    let max_u32 = std.u32.MAX.to_u64()
+    if in_buf.len() > max_u32 || out_buf.len() > max_u32 {
+        return WAVE_HOST_INVALID_ARG
+    }
+    WaveHostSys.proc_call_bufs(
+        req.op, mut req, mut rep,
+        in_buf, in_buf.len().to_u32(),
+        mut out_buf, out_buf.len().to_u32(),
+    )
 }
 
 /// Invoke the installed `WaveHost` callback, mirroring shard TLS slots `0..3`

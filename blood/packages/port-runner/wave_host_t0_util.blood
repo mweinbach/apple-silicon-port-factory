@@ -8,7 +8,7 @@ priv const WAVE_HOST_CAPS_T1: u64 = 0x02u64
 priv const WAVE_HOST_CAPS_T2: u64 = 0x04u64
 priv const WAVE_HOST_CAPS_T3: u64 = 0x08u64
 priv const WAVE_HOST_CAPS_ALL: u64 = 0x0Fu64
-priv const WAVE_HOST_LIVE_OP_COUNT: u64 = 170u64
+priv const WAVE_HOST_LIVE_OP_COUNT: u64 = 184u64
 
 priv const WAVE_MAX_CRYPTO_IO: u64 = 16u64 * 1024u64 * 1024u64
 priv const WAVE_MAX_SHARED_EXTRA: u64 = 4096u64
@@ -16,7 +16,7 @@ priv const WAVE_MAX_STR_IO: u64 = 256u64 * 1024u64
 priv const WAVE_ERR_NOT_SUPPORTED: u32 = 50u32
 
 // ---------------------------------------------------------------------------
-// Per-runner cross-shard shared-handle registry (`0x1701..0x1703`, slot 7)
+// Per-runner cross-shard shared-handle & aux state (`0x17xx` + T2/T3, slot 7)
 // ---------------------------------------------------------------------------
 
 priv struct WaveSharedHandleEntry {
@@ -25,12 +25,149 @@ priv struct WaveSharedHandleEntry {
     extra: Vec<u8>
 }
 
+priv struct WaveAtomEntry {
+    name_u16: Vec<u16>
+    lower_key: str
+    refs: u16
+    pinned: bool
+}
+
+priv struct WaveRoFactoryEntry {
+    class_name: str
+    cookie: u64
+    factory_va: u64
+    flags: u64
+}
+
+@derive(Copy)
+priv struct WaveGdiXform {
+    m11: f32
+    m12: f32
+    m21: f32
+    m22: f32
+    dx: f32
+    dy: f32
+}
+
+priv fn wave_gdi_xform_identity() -> WaveGdiXform {
+    WaveGdiXform { m11: 1.0f32, m12: 0.0f32, m21: 0.0f32, m22: 1.0f32, dx: 0.0f32, dy: 0.0f32 }
+}
+
+priv struct WaveGdiPalette {
+    hpal: u64
+    entries: Vec<u32>
+}
+
+priv struct WaveScmService {
+    handle: u64
+    service_type: u32
+    current_state: u32
+    access_mask: u32
+    pid: u32
+    seq: u32
+    name: str
+    display: str
+    sd: Vec<u8>
+}
+
+priv struct WaveWbemEntry {
+    value: u32
+    label: str
+}
+
+@derive(Copy, Eq)
+priv struct WaveDcompSurface {
+    id: u64
+    hwnd: u64
+    width: u32
+    height: u32
+    format: u32
+    commit_gen: u64
+}
+
+@derive(Copy, Eq)
+priv struct WaveDcompVisual {
+    id: u64
+    parent_id: u64
+    content_id: u64
+}
+
+@derive(Copy, Eq)
+priv struct WavePeerService {
+    target_va: u64
+    owner_slot: u64
+    flags: u64
+}
+
 priv struct WaveSharedHandleTable {
     entries: Map<str, WaveSharedHandleEntry>
+    // 0x0204 VM lock/unlock & working-set tracking
+    locked_vm_pages: Map<u64, u32>
+    ws_min: u64
+    ws_max: u64
+    ws_flags: u32
+    // 0x030C Global atom table (0xC000..0xFFFF)
+    atoms_by_id: Map<u16, WaveAtomEntry>
+    atoms_by_key: Map<str, u16>
+    next_atom: u32
+    // 0x0B06 WinRT activation factory registry
+    ro_by_name: Map<str, WaveRoFactoryEntry>
+    ro_next_cookie: u64
+    // 0x0D06..0x0D08 GDI clip/transform/palette per-DC tables
+    dc_clips: Map<u64, Vec<[i32; 4]>>
+    dc_xforms: Map<u64, WaveGdiXform>
+    dc_palettes: Map<u64, WaveGdiPalette>
+    // 0x1006 Private security descriptors
+    sec_descs: Map<u64, Vec<u8>>
+    sec_next_id: u64
+    // 0x1502 SCM metadata table
+    scm_services: Map<u64, WaveScmService>
+    scm_seq: u32
+    // 0x1504 WBEM numeric map table ("class\0prop" lowercase -> entries)
+    wbem_maps: Map<str, Vec<WaveWbemEntry>>
+    // 0x1601 KMT & DComp tracking
+    kmt_exclusive_monitors: Set<u32>
+    kmt_open_counts: Map<u64, u32>
+    kmt_shared_luids: Map<u64, u64>
+    dcomp_surfaces: Map<u64, WaveDcompSurface>
+    dcomp_visuals: Map<u64, WaveDcompVisual>
+    dcomp_channels: Map<u64, u64>
+    dcomp_next_id: u64
+    // 0x1704 Cross-shard peer services & per-OS-thread active slot stack
+    peer_services: Map<str, WavePeerService>
+    peer_call_stack: Map<u64, Vec<u64>>
 }
 
 priv fn new_wave_shared_handle_table() -> WaveSharedHandleTable {
-    WaveSharedHandleTable { entries: Map.new() }
+    WaveSharedHandleTable {
+        entries: Map.new()
+        locked_vm_pages: Map.new()
+        ws_min: 204_800u64
+        ws_max: 64u64 * 1024u64 * 1024u64
+        ws_flags: 0u32
+        atoms_by_id: Map.new()
+        atoms_by_key: Map.new()
+        next_atom: 0xC000u32
+        ro_by_name: Map.new()
+        ro_next_cookie: 1u64
+        dc_clips: Map.new()
+        dc_xforms: Map.new()
+        dc_palettes: Map.new()
+        sec_descs: Map.new()
+        sec_next_id: 1u64
+        scm_services: Map.new()
+        scm_seq: 0u32
+        wbem_maps: Map.new()
+        kmt_exclusive_monitors: Set.new()
+        kmt_open_counts: Map.new()
+        kmt_shared_luids: Map.new()
+        dcomp_surfaces: Map.new()
+        dcomp_visuals: Map.new()
+        dcomp_channels: Map.new()
+        dcomp_next_id: 1u64
+        peer_services: Map.new()
+        peer_call_stack: Map.new()
+    }
 }
 
 priv fn wave_shared_handle_key(kind: u64, guest_handle: u64) -> str {
@@ -88,7 +225,7 @@ priv fn wave_read_utf8(
 }
 
 priv fn wave_rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
-    if off + 4u64 > buf.len() {
+    if off > buf.len() || buf.len() - off < 4u64 {
         return .None
     }
     let v = buf[off].to_u32()
@@ -96,6 +233,19 @@ priv fn wave_rd_u32_le(buf: [u8], off: u64) -> Option<u32> {
         | (buf[off + 2u64].to_u32() << 16u32)
         | (buf[off + 3u64].to_u32() << 24u32)
     .Some(v)
+}
+
+priv fn wave_rd_u16_le(buf: [u8], off: u64) -> Option<u16> {
+    if off > buf.len() || buf.len() - off < 2u64 {
+        return .None
+    }
+    .Some(buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn wave_rd_u64_le(buf: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = wave_rd_u32_le(buf, off) else { return .None }
+    let .Some(hi) = wave_rd_u32_le(buf, off + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u32))
 }
 
 priv fn wave_rd_lp(buf: [u8], mut off: u64) -> Option<Vec<u8>> {
@@ -417,6 +567,20 @@ priv fn wave_resolve_core_band_va(dll: str, name: str) -> Option<u64> {
             return win32_eos.export_va_by_id(id)
         }
         return .None
+    }
+    if std.text.eq_ignore_ascii_case(dll, "dstorage.dll")
+        || std.text.eq_ignore_ascii_case(dll, "dstoragecore.dll")
+    {
+        return win32_gpu_vendor.export_va_for_dll(dll, name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "windowscodecs.dll")
+        || std.text.eq_ignore_ascii_case(dll, "d2d1.dll")
+        || std.text.eq_ignore_ascii_case(dll, "dwrite.dll")
+    {
+        return win32_d2d.export_va(name)
+    }
+    if std.text.eq_ignore_ascii_case(dll, "gdiplus.dll") {
+        return win32_gdiplus.export_va_for(dll, name)
     }
     .None
 }

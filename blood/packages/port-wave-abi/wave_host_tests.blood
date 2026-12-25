@@ -97,6 +97,7 @@ test "WaveHost v2 struct sizes constants and unaligned wire round-trips" {
     assert WAVE_OP_DISPATCH_DLL_EXPORT != 0u32
     assert WAVE_OP_CALL_GUEST != 0u32
     assert WAVE_OP_SHARD_PEER_CALL != 0u32
+    assert WAVE_OP_FORMAT_DIAGNOSTIC == 0x1406u32
 
     assert WaveCallReply.exit_thread(7u32).status == WAVE_STATUS_EXIT_THREAD
     assert WaveCallReply.exit_thread(7u32).exit_code == 7u32
@@ -231,6 +232,26 @@ test "WaveHost callback dispatch depth nesting TLS3 sync subpage flag and WaveGu
         assert win32_rt_base.GuestIo.write_from(page + 0xFFCu64, tag)
         assert win32_rt_base.GuestIo.read_cstr_z(page + 0xFFCu64, 1u64, 64u64) == .Some(['A', 'B', 'C'])
         assert !win32_rt_base.GuestIo.write_from(page + 0xFFEu64, tag) // straddles into denied 4 KiB
+
+        // Optional process-spawn callback (`0x0908` hook): defaults to -6, round-trips when set.
+        proc_spawn_set_cb(0u64, 0u64)
+        defer proc_spawn_set_cb(0u64, 0u64)
+        assert !proc_spawn_has_cb()
+        let preq0 = WaveHostReq.for_op(WAVE_OP_PROCESS_CREATE)
+        let prep0 = WaveHostRep.zero()
+        assert proc_spawn_call(preq0, mut prep0) == WAVE_HOST_NOT_SUPPORTED
+        proc_spawn_set_cb_cfn(.Some(WaveHostTestSyms.test_cb()), 0xBEEFu64)
+        assert proc_spawn_has_cb()
+        let preq1 = WaveHostReq.for_op(WAVE_OP_PING_CAPS)
+        preq1.a0 = 7u64
+        preq1.a1 = 35u64
+        let prep1 = WaveHostRep.zero()
+        let pe_in: [u8; 2] = [1u8, 2u8]
+        let pe_out: [u8; 2] = [0u8, 0u8]
+        assert proc_spawn_call_bufs(mut preq1, mut prep1, pe_in, mut pe_out) == WAVE_HOST_OK
+        assert prep1.r0 == 0xBEEFu64 && prep1.r1 == 42u64
+        proc_spawn_set_cb(0u64, 0u64)
+        assert !proc_spawn_has_cb()
     }
 }
 
