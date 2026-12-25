@@ -11,7 +11,13 @@ namespace port_runner
 priv fn crt_reent_sync_before_w1(
     h: RunnerHandle,
     mut crt: win32_crt.CrtState,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.get_crt_errno_va() == 0u64 {
+        let ev = win32_crt.crt_errno(mut crt)
+        if ev != 0u64 {
+            RunnerThreadLocal.set_crt_errno_va(ev)
+        }
+    }
     let mode = win32_crt.crt_configthreadlocale(mut crt, 0i32).cast_unsigned()
     let mh = crt.user_matherr
     std.sync.Shared.with(h.inner) { ri_h =>
@@ -87,7 +93,7 @@ priv fn dispatch_w1_unicows(
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.unicows) }) {
         .Ready(s) => move s
         .Init => win32_unicows.UnicowsState.new()
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-unicows" })
+        .Busy => return reentrant_busy_action(h, "win32-unicows")
     }
     let args = win32_unicows.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let res = provide { RunnerUnicowsHostHook(share_runner_handle(h)) } {
@@ -114,7 +120,7 @@ priv fn dispatch_w1_crtdll(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-crtdll" })
+        .Busy => return reentrant_busy_action(h, "win32-crtdll")
     }
     let args = win32_crtdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_crtdll.Win64XmmArgs.new(x0, x1, x2, x3)
@@ -145,11 +151,11 @@ priv fn dispatch_w1_ucrt_io(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-ucrt-io" })
+        .Busy => return reentrant_busy_action(h, "win32-ucrt-io")
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-io while CrtState busy" })
+        return reentrant_busy_action(h, "ucrt-io while CrtState busy")
     }
     crt_reent_sync_before_w1(h, mut crt)
     let args = win32_crt.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
@@ -225,7 +231,7 @@ priv fn dispatch_w1_ucrt_sys(
         }
         if name_opt == .Some("__FrameUnwindFilter") {
             let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-sys!__FrameUnwindFilter while CrtState busy" })
+                return reentrant_busy_action(h, "ucrt-sys!__FrameUnwindFilter while CrtState busy")
             }
             let should_term = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
                 win32_ucrt_sys.ucrt_frame_unwind_filter_should_terminate_with_io(mut crt, rcx)
@@ -235,6 +241,26 @@ priv fn dispatch_w1_ucrt_sys(
                 return run_ucrt_terminate(h)
             }
             return .Continue { rax: 0u64 }
+        }
+        if name_opt == .Some("__pxcptinfoptrs") || name_opt == .Some("__fpecode") {
+            let st_tls = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.ucrt_sys) }) {
+                .Ready(s) => move s
+                .Init => {
+                    let .Ok(s) = try win32_ucrt_sys.UcrtSysState.new() else {
+                        std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.ucrt_sys) }
+                        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "ucrt-sys init failed" })
+                    }
+                    move s
+                }
+                .Busy => return reentrant_busy_action(h, "win32-ucrt-sys")
+            }
+            let ptr_va = if name_opt == .Some("__pxcptinfoptrs") {
+                win32_ucrt_sys.ucrt_pxcptinfoptrs(mut st_tls)
+            } else {
+                win32_ucrt_sys.ucrt_fpecode(mut st_tls)
+            }
+            put_lazy_with(h, move st_tls) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
+            return .Continue { rax: ptr_va }
         }
         if name_opt == .Some("unexpected") {
             let fn_va = read_ucrt_handler(h, false)
@@ -258,11 +284,11 @@ priv fn dispatch_w1_ucrt_sys(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-ucrt-sys" })
+        .Busy => return reentrant_busy_action(h, "win32-ucrt-sys")
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_sys, sg_h) }
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ucrt-sys while CrtState busy" })
+        return reentrant_busy_action(h, "ucrt-sys while CrtState busy")
     }
     crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))
@@ -310,11 +336,11 @@ priv fn dispatch_w1_msvcrt_ext(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcrt-ext" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcrt-ext")
     }
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.msvcrt_ext, sg_h) }
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant msvcrt-ext while CrtState busy" })
+        return reentrant_busy_action(h, "msvcrt-ext while CrtState busy")
     }
     crt_reent_sync_before_w1(h, mut crt)
     let mx = std.sync.Shared.new_mutex((cpu.mxcsr(), false))

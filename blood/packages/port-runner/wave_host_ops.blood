@@ -625,6 +625,13 @@ priv fn dispatch_wave_host_op_with_layers(
             for i in 0u64..raw_args.len() {
                 ea[i] = raw_args[i]
             }
+            let pr = PendingWaveRaise { code, flags, nargs: raw_args.len().to_u32(), args: ea }
+            // Defer onto the live caller `Cpu` so unwinding uses the real guest RIP/regs
+            // and runs after the shard releases its package slot (and yields to any
+            // explicit `.Raise`/`.Raise4` reply returned by the shard).
+            if RunnerThreadLocal.set_pending_raise(move pr) {
+                return port_wave_abi.WAVE_HOST_OK
+            }
             let tf = get_thread_frame(h)
             let cpu = x86_cpu.Cpu.new()
             cpu.write_gpr(.RSP, tf.active_rsp)

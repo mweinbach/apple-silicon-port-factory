@@ -742,6 +742,17 @@ priv fn apply_host_win_ops_on_main(
         return
     }
     let ops = win32_user_gdi_advapi.drain_host_win_ops(mut uga[0])
+    let op_styles: Map<u64, u32> = Map.new()
+    for op in ops {
+        match op {
+            .SetWindowPos { hwnd, .. } | .MoveWindow { hwnd, .. } => {
+                if !op_styles.contains(hwnd) {
+                    op_styles.insert(hwnd, uga_effective_window_style(uga[0], hwnd))
+                }
+            }
+            _ => {}
+        }
+    }
     let clip_out = win32_user_gdi_advapi.take_clipboard_to_host(mut uga[0])
     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
     if clip_out is .Some(txt) {
@@ -761,20 +772,24 @@ priv fn apply_host_win_ops_on_main(
             .SetWindowPos { hwnd, width, height, flags, .. } => {
                 if (flags & 1u32) == 0u32 && width > 0i32 && height > 0i32 {
                     if lookup_host_window(h, hwnd) is .Some(raw) {
-                        let w = width.cast_unsigned()
-                        let ht = height.cast_unsigned()
-                        let _ = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
-                        refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+                        let style = op_styles.lookup(hwnd) ?? 0u32
+                        let (w, ht) = outer_to_client_size(style, width, height)
+                        if w > 0u32 && ht > 0u32 {
+                            let _ = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
+                            refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+                        }
                     }
                 }
             }
             .MoveWindow { hwnd, width, height, .. } => {
                 if width > 0i32 && height > 0i32 {
                     if lookup_host_window(h, hwnd) is .Some(raw) {
-                        let w = width.cast_unsigned()
-                        let ht = height.cast_unsigned()
-                        let _ = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
-                        refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+                        let style = op_styles.lookup(hwnd) ?? 0u32
+                        let (w, ht) = outer_to_client_size(style, width, height)
+                        if w > 0u32 && ht > 0u32 {
+                            let _ = (try win32_window.Window.from_raw(raw).set_size(w, ht)).is_ok()
+                            refresh_host_window_size_on_main(h, hwnd, raw, w, ht)
+                        }
                     }
                 }
             }
@@ -944,7 +959,7 @@ priv fn dispatch_ext_eos(
     let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.eos) }) {
         .Ready(s) => move s
         .Init => win32_eos.EosState.new()
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-eos" })
+        .Busy => return reentrant_busy_action(h, "win32-eos")
     }
     let res = win32_eos.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.eos, sg_h) }
@@ -975,7 +990,7 @@ priv fn dispatch_ext_bink2(
                 .None => win32_bink2.Bink2State.new()
             }
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-bink2" })
+        .Busy => return reentrant_busy_action(h, "win32-bink2")
     }
     let args = win32_bink2.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let res = provide {

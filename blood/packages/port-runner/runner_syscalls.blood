@@ -78,7 +78,8 @@ priv fn handle_syscall_stop(
     let status: u64 = if ssn == SSN_NT_REMOVE_IO_COMPLETION {
         dispatch_syscall_remove_iocp(h, r10, rdx, r8, r9, arg5)
     } else if ntdll_export_id_for_win10_ssn(ssn) is .Some(nt_id) {
-        let nt_args = win32_ntdll.Win64Args.from_host_call(r10, rdx, r8, r9, rsp)
+        // Direct `syscall` does not pop a return address, so stack arg 5 sits at `[rsp + 0x28]`.
+        let nt_args = win32_ntdll.Win64Args.from_callee_entry(r10, rdx, r8, r9, rsp)
         let act = provide {
             RunnerLoaderHooks(h),
             RunnerGuestDispatch(h),

@@ -285,26 +285,26 @@ priv fn forward_dxgi_trace_events(
 }
 
 priv layer RunnerLayeredDeviceHook(
-    move h: RunnerHandle,
+    move st: RunnerExtHookState,
 ): win32_d3d12_com.LayeredDeviceHook needs { RunnerHostServices, RunnerBaseLayers } {
-    defer close_runner_handle(move h)
+    defer close_runner_ext_hook_state(move st)
 
     fn valid_callback(addr: u64) -> bool {
         if addr < 0x10000u64 {
             return false
         }
-        let vm_exec = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let vm_exec = if std.sync.Shared.with(st.h.inner, { ri_h => take_slot_mt(st.h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
             let ok = match nt.vm.host_prot_at(addr) {
                 .Some(p) => (p & port_guest_mem.PROT_EXEC) != 0u32
                 .None => false
             }
-            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(st.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
             ok
         } else {
             false
         }
         if vm_exec { return true }
-        with_mapper(h) { mut slot =>
+        with_mapper(st.h) { mut slot =>
             let ok = false
             if slot is .Some(m) {
                 let mods = m.modules()
@@ -332,7 +332,8 @@ priv layer RunnerLayeredDeviceHook(
 
     fn invoke_get_size(cb: u64, layer_id: u32, next_args_va: u64, size: u64) -> u64 {
         if cb == 0u64 { return win32_d3d12_com.LAYERED_SIZE_ERROR }
-        match invoke_guest_callback(h, cb, layer_id.to_u64(), next_args_va, size, 0u64) {
+        let a: [u64; 3] = [layer_id.to_u64(), next_args_va, size]
+        match invoke_guest_callback_args_ext(st.h, st.ext, cb, a) {
             .Ok(v) => v
             .Err(_) => win32_d3d12_com.LAYERED_SIZE_ERROR
         }
@@ -349,7 +350,7 @@ priv layer RunnerLayeredDeviceHook(
     ) -> u32 {
         if cb == 0u64 { return win32_abi_core.E_NOTIMPL.cast_unsigned() }
         let a: [u64; 6] = [layer_id.to_u64(), next_args_va, size, outer_va, riid_va, out_va]
-        match invoke_guest_callback_args(h, cb, a) {
+        match invoke_guest_callback_args_ext(st.h, st.ext, cb, a) {
             .Ok(v) => (v & 0xFFFF_FFFFu64).to_u32()
             .Err(_) => win32_abi_core.E_NOTIMPL.cast_unsigned()
         }

@@ -415,6 +415,38 @@ priv fn run_with_wave_jit_layer(
     }
 }
 
+/// True when `op`/`subop` is an internal memory/heap/metadata probe that must
+/// not clobber the guest thread's `LastError` (for example `WAVE_OP_HEAP_SIZE`
+/// invoking `rtl_size_heap` on a non-heap pointer sets `ERROR_INVALID_ADDRESS`).
+priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
+    match op {
+        port_wave_abi.WAVE_OP_PING_CAPS
+        | port_wave_abi.WAVE_OP_GET_ABI_VERSION
+        | port_wave_abi.WAVE_OP_LOG_TRACE
+        | port_wave_abi.WAVE_OP_DEBUG_OUTPUT
+        | port_wave_abi.WAVE_OP_IS_DEBUGGER_PRESENT
+        | port_wave_abi.WAVE_OP_IS_VALID_CALLBACK
+        | port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT
+        | port_wave_abi.WAVE_OP_ENCODE_DECODE_POINTER
+        | port_wave_abi.WAVE_OP_GET_STACK_BOUNDS
+        | port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST
+        | port_wave_abi.WAVE_OP_GET_PID_TID
+        | port_wave_abi.WAVE_OP_CLOCK_MONO_NS
+        | port_wave_abi.WAVE_OP_CLOCK_UTC_FILETIME
+        | port_wave_abi.WAVE_OP_CLOCK_QPC_QPF
+        | port_wave_abi.WAVE_OP_MEM_PROBE_SUBPAGE
+        | port_wave_abi.WAVE_OP_MEM_READ_SUBPAGE
+        | port_wave_abi.WAVE_OP_MEM_WRITE_SUBPAGE
+        | port_wave_abi.WAVE_OP_MEM_QUERY_REGION
+        | port_wave_abi.WAVE_OP_MEM_IS_EXECUTABLE
+        | port_wave_abi.WAVE_OP_MEM_ATOMIC_SLOW
+        | port_wave_abi.WAVE_OP_HEAP_SIZE
+        | port_wave_abi.WAVE_OP_HEAP_VALIDATE => true
+        port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO => subop == 2u64 || subop == 3u64
+        _ => false
+    }
+}
+
 priv fn wave_host_entry_inner(
     ctx_h: u64,
     op: u32,
@@ -468,7 +500,9 @@ priv fn wave_host_entry_inner(
     if req.tls0 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_TEB, req.tls0) }
     if req.tls1 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CUR_CPU, req.tls1) }
     if req.tls2 != 0u64 { port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_CALL_CTX, req.tls2) }
-    win32_rt_base.tls_set_last_error((req.tls3 & 0xFFFF_FFFFu64).to_u32())
+    let saved_le = (req.tls3 & 0xFFFF_FFFFu64).to_u32()
+    let preserve_le = wave_op_preserves_last_error(req.op, req.subop)
+    win32_rt_base.tls_set_last_error(saved_le)
 
     let rep = port_wave_abi.WaveHostRep.zero()
     let out_shards = share_shard_table(ctx.shards)
@@ -476,6 +510,9 @@ priv fn wave_host_entry_inner(
         dispatch_wave_host_op(ctx, req, mut rep)
     }
 
+    if preserve_le {
+        win32_rt_base.tls_set_last_error(saved_le)
+    }
     // Mirror updated TLS slots `0..3` back into `rep` (and restore host `0..2`).
     rep.tls0 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_TEB)
     rep.tls1 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_CUR_CPU)

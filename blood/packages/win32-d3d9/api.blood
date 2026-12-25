@@ -447,6 +447,22 @@ pub fn d3d9_create_device_common(
     p_pp: u64,
     pp_dev: u64,
 ) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    provide { D3d9ContextHook.Memory } {
+        d3d9_create_device_common_with_hook(mut st, this_va, is_ex, adapter, dev_type, focus_hwnd, behavior_flags, p_pp, pp_dev)
+    }
+}
+
+priv fn d3d9_create_device_common_with_hook(
+    mut st: D3d9State,
+    this_va: u64,
+    is_ex: bool,
+    adapter: u32,
+    dev_type: u32,
+    focus_hwnd: u64,
+    behavior_flags: u32,
+    p_pp: u64,
+    pp_dev: u64,
+) -> u32 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs, D3d9ContextHook } {
     if pp_dev == 0 || !write_guest_u64(pp_dev, 0) {
         return D3DERR_INVALIDCALL
     }
@@ -460,8 +476,12 @@ pub fn d3d9_create_device_common(
     let .Some(pp) = normalize_present_params(raw_pp, focus_hwnd) else { return D3DERR_INVALIDCALL }
 
     let ctx = if st.allow_gpu {
-        match (try sm13_metal.Context.open_memory(.None)) {
-            .Ok(c) => move c
+        match (try D3d9ContextHook.open_context()) {
+            .Ok(.Some(c)) => move c
+            .Ok(.None) => match (try sm13_metal.Context.open_memory(.None)) {
+                .Ok(c) => move c
+                .Err(_) => return D3DERR_NOTAVAILABLE
+            }
             .Err(_) => return D3DERR_NOTAVAILABLE
         }
     } else {

@@ -1011,6 +1011,10 @@ priv fn append_w1_mapper_exports(
         }
     }
     merge_dll_batch(mut lists, mut fn_batch, false)
+    refresh_msvcrt_ext_eat_overrides(mut lists, reg, win32_crt.MSVCRT_DLL_NAME)
+    for leg_dll in win32_crt.MSVCR_LEGACY_DLL_NAMES {
+        refresh_msvcrt_ext_eat_overrides(mut lists, reg, leg_dll)
+    }
 
     // 8. All Wave W1 `DataPtr` exports (preserve existing core DataPtrs; overwrite standard streams;
     // guard 32-bit RVA span).
@@ -1027,6 +1031,25 @@ priv fn append_w1_mapper_exports(
     }
     merge_dll_batch(mut lists, mut data_batch, false)
     merge_dll_batch(mut lists, mut std_batch, true)
+}
+
+priv fn refresh_msvcrt_ext_eat_overrides(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+) {
+    let canon = port_manifest.dll_map.canonical_dll(dll)
+    let .Some(cur) = lists.remove(canon) else { return }
+    for i in 0u64..cur.len() {
+        if cur[i].name is .Some(name) && cur[i].kind is .Code { target } {
+            if (try reg.resolve_name(dll, name)) is .Ok(.FnPtr(rva)) {
+                if rva != target && win32_msvcrt_ext.is_dispatch_va(rva) {
+                    cur[i].kind = .Code { target: rva }
+                }
+            }
+        }
+    }
+    lists.insert(canon, move cur)
 }
 
 priv fn apply_w1_msvcp_overrides(

@@ -567,18 +567,30 @@ pub fn dispatch_va_with_layers(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_layers_and_io(mut st, va, args)
+    }
+}
+
+/// Same as `dispatch_va_with_layers`, routing layered-device guest memory reads
+/// and writes through `win32_rt_base.GuestIo` (for 4 KiB subpage-safe probing).
+pub fn dispatch_va_with_layers_and_io(
+    mut st: D3d12ComState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, LayeredDeviceHook, win32_rt_base.GuestIo } {
     if st.is_d3d12_va(va) {
         let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
         if mid == 8u64 {
-            return .Some(d3d12_core_create_layered_device_with_hook(
+            return .Some(d3d12_core_create_layered_device_io(
                 mut st, args.rcx, args.rdx, args.r8, args.r9, args.arg(4),
             ).to_u64())
         }
         if mid == 9u64 {
-            return .Some(d3d12_core_get_layered_device_size_with_hook(st, args.rcx, args.rdx))
+            return .Some(d3d12_core_get_layered_device_size_io(st, args.rcx, args.rdx))
         }
         if mid == 10u64 {
-            return .Some(d3d12_core_register_layers_with_hook(mut st, args.rcx, args.rdx).to_u64())
+            return .Some(d3d12_core_register_layers_io(mut st, args.rcx, args.rdx).to_u64())
         }
     }
     dispatch_va(mut st, va, args)

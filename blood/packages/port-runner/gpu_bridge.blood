@@ -656,7 +656,7 @@ priv fn dispatch_ext_gpu_vendor(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-gpu-vendor" })
+        .Busy => return reentrant_busy_action(h, "win32-gpu-vendor")
     }
     let args = win32_gpu_vendor.Win64Args {
         rcx, rdx, r8, r9, rsp
@@ -704,7 +704,7 @@ priv fn dispatch_ext_d3d10(
             std.sync.Shared.with(ext.inner) { ex => ex.d10_initialized.store(1u32, .Release) }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d10" })
+        .Busy => return reentrant_busy_action(h, "win32-d3d10")
     }
     let d11 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d11) }) {
         .Ready(s) => move s
@@ -720,7 +720,7 @@ priv fn dispatch_ext_d3d10(
         }
         .Busy => {
             put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d10, sg_h) }
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-d3d11 from d3d10" })
+            return reentrant_busy_action(h, "win32-d3d11 from d3d10")
         }
     }
     let args = win32_d3d11.Win64Args.from_host_call_xmm(

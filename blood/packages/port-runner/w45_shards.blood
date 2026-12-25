@@ -742,6 +742,8 @@ priv fn w45_fault_action(code: u32, move reason: str) -> DispatchAction {
     .Stop(.Fault { exit_code, reason: move reason })
 }
 
+priv const W45_EXCEPTION_STUB_DELAY_LOAD: u32 = 0x8000_0100u32
+
 priv fn w45_raise4(
     h: RunnerHandle,
     mut cpu: x86_cpu.Cpu,
@@ -749,6 +751,7 @@ priv fn w45_raise4(
     flags: u32,
     nargs: u32,
     a0: u64, a1: u64, a2: u64, a3: u64,
+    exc_addr_override: u64,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     let ea: [u64; 15] = [0u64; 15]
     ea[0] = a0
@@ -757,7 +760,7 @@ priv fn w45_raise4(
     ea[3] = a3
     let capped = if nargs > 4u32 { 4u32 } else { nargs }
     provide { RunnerGuestDispatch(h) } {
-        dispatch_guest_exception(h, mut cpu, code, flags, capped, ea)
+        dispatch_guest_exception_at(h, mut cpu, code, flags, capped, ea, exc_addr_override)
     }
 }
 
@@ -767,27 +770,51 @@ priv fn apply_w2_outcome(
     target: DispatchTarget,
     move oc: W2CallOutcome,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    apply_w2_outcome_at(h, mut cpu, target, 0u64, move oc)
+}
+
+priv fn apply_w2_outcome_at(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    target: DispatchTarget,
+    raw_target_va: u64,
+    move oc: W2CallOutcome,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let deferred_raise = RunnerThreadLocal.take_pending_raise()
     let pending = meta_get_pending(h)
     if !(pending is .None) {
         meta_clear_pending(h)
         return .Stop(move pending)
     }
     match oc {
-        .Continue(rax) => .Continue { rax }
-        .ContinueXmm { rax, xmm0 } => finish_xmm_result(mut cpu, rax, xmm0, true)
-        .ContinueXmm128 { rax, xmm0_lo, xmm0_hi } => {
-            cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
-            .Continue { rax }
-        }
         .Raise { code, flags, nargs, a0, a1 } => w2_raise_exception(h, mut cpu, code, flags, nargs, a0, a1)
-        .Raise4 { code, flags, nargs, a0, a1, a2, a3 } => w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3)
+        .Raise4 { code, flags, nargs, a0, a1, a2, a3 } => {
+            let addr_ov = if code == W45_EXCEPTION_STUB_DELAY_LOAD { raw_target_va } else { 0u64 }
+            w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3, addr_ov)
+        }
         .ExitProcess { code, label } => w2_exit_process(h, code, label)
         .ExitThread(code) => w2_exit_thread(code)
         .FailFast { code, label } => w2_fail_fast(h, code, label)
         .Fault { code, reason } => w45_fault_action(code, move reason)
         .InitFail(pkg) => w2_init_fail(pkg)
-        .Busy(pkg) => w2_busy(pkg)
-        .NotFound => finish_opt_u64(h, target, .None)
+        .Busy(pkg) => w2_busy(h, pkg)
+        other => {
+            if deferred_raise is .Some(pr) {
+                return provide { RunnerGuestDispatch(h) } {
+                    dispatch_guest_exception(h, mut cpu, pr.code, pr.flags, pr.nargs, pr.args)
+                }
+            }
+            match other {
+                .Continue(rax) => .Continue { rax }
+                .ContinueXmm { rax, xmm0 } => finish_xmm_result(mut cpu, rax, xmm0, true)
+                .ContinueXmm128 { rax, xmm0_lo, xmm0_hi } => {
+                    cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
+                    .Continue { rax }
+                }
+                .NotFound => finish_opt_u64(h, target, .None)
+                _ => finish_opt_u64(h, target, .None)
+            }
+        }
     }
 }
 
@@ -796,6 +823,7 @@ priv fn dispatch_w45_shard_target(
     target: DispatchTarget,
     sid: u8,
     va: u64,
+    raw_target_va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
     mut cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
@@ -823,5 +851,5 @@ priv fn dispatch_w45_shard_target(
         sid, host_ctx, va, rcx, rdx, r8, r9, rsp,
         x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi,
     )
-    apply_w2_outcome(h, mut cpu, target, move oc)
+    apply_w2_outcome_at(h, mut cpu, target, raw_target_va, move oc)
 }

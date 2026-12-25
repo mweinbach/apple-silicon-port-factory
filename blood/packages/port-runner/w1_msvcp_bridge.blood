@@ -102,7 +102,7 @@ priv fn take_w1_concrt_state(
             }
             .Ok(move s)
         }
-        .Busy => .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-concrt" }))
+        .Busy => .Err(reentrant_busy_action(h, "win32-concrt"))
     }
 }
 
@@ -393,7 +393,7 @@ priv fn dispatch_w1_streams_copyfmt_unlocked(
             std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.streams) }
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams uninit in copyfmt" })
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-streams")
     }
     let ok = provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
         win32_msvcp_streams.ios_copyfmt_body(mut st, ver, this_va, rhs_va, copy_state)
@@ -423,7 +423,7 @@ priv fn dispatch_w1_streams_copyfmt_unlocked(
             std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.streams) }
             return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "msvcp-streams uninit in copyfmt" })
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-streams")
     }
     let threw = provide { RunnerMsvcpStreamHost(share_runner_handle(h)) } {
         win32_msvcp_streams.ios_copyfmt_finish(mut st2, ver, this_va, rhs_va)
@@ -467,7 +467,7 @@ priv fn dispatch_w1_msvcp_streams(
             if win32_msvcp_streams.try_dispatch_stateless(va, rcx, rdx, r8) is .Some(v) {
                 return .Continue { rax: v }
             }
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-streams" })
+            return reentrant_busy_action(h, "win32-msvcp-streams")
         }
     }
     if rcx != 0u64 && rdx != 0u64 && rcx != rdx {
@@ -540,7 +540,7 @@ priv fn dispatch_w1_locale_retry_newh(
             std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.w1.locale) }
             0u64
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-locale new_handler" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-locale new_handler")
     }
     if cb == 0u64 { return .Continue { rax: 0u64 } }
     if invoke_guest_callback(h, cb, 0u64, 0u64, 0u64, 0u64).is_err() {
@@ -574,7 +574,7 @@ priv fn dispatch_w1_msvcp_locale(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-locale" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-locale")
     }
     let args = win32_msvcp_locale.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
     let xmm = win32_msvcp_locale.Win64XmmArgs.new(x0)
@@ -623,7 +623,7 @@ priv fn dispatch_w1_msvcp_facets(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-facets" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-facets")
     }
     let frame = port_guest_mem.CallFrame.zero()
     frame.gpr[0] = rcx
@@ -686,7 +686,7 @@ priv fn take_w1_legacy_state(
             }
             .Ok(move s)
         }
-        .Busy => .Err(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" }))
+        .Busy => .Err(reentrant_busy_action(h, "win32-msvcp-legacy"))
     }
 }
 
@@ -1025,7 +1025,7 @@ priv fn dispatch_w1_msvcp_tables(
             }
             move s
         }
-        .Busy => return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-tables" })
+        .Busy => return reentrant_busy_action(h, "win32-msvcp-tables")
     }
     let lst = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w1.legacy) }) {
         .Ready(s) => move s
@@ -1039,7 +1039,7 @@ priv fn dispatch_w1_msvcp_tables(
         }
         .Busy => {
             put_lazy_with(h, move tst) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.tables, sg_h) }
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant win32-msvcp-legacy" })
+            return reentrant_busy_action(h, "win32-msvcp-legacy")
         }
     }
     let args = win32_msvcp_legacy.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)

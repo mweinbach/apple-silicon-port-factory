@@ -457,6 +457,14 @@ pub fn dispatch_d3d8(
     slot: u64,
     args: Win64Args,
 ) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
+    provide { D3d9ContextHook.Memory } { dispatch_d3d8_with_hook(mut st, slot, args) }
+}
+
+priv fn dispatch_d3d8_with_hook(
+    mut st: D3d9State,
+    slot: u64,
+    args: Win64Args,
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs, D3d9ContextHook } {
     if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
     let .Some(inner) = d3d8_inner(st, args.rcx) else { return D3DERR_INVALIDCALL.to_u64() }
     match slot {
@@ -495,7 +503,7 @@ pub fn dispatch_d3d8(
             let .Some(pp8) = D3dPresentParameters8.read_guest(p_pp8) else { return D3DERR_INVALIDCALL.to_u64() }
             let .Some(tmp) = alloc_scratch_u64(mut st, 80) else { return E_OUTOFMEMORY.to_u64() }
             let _ = pp8.to_d3d9().write_guest(tmp)
-            let hr = d3d9_create_device_common(mut st, inner, false, args.u32(1), args.u32(2), args.r9, args.u32(4), tmp, tmp + 64)
+            let hr = d3d9_create_device_common_with_hook(mut st, inner, false, args.u32(1), args.u32(2), args.r9, args.u32(4), tmp, tmp + 64)
             let dev9_va = read_guest_u64(tmp + 64) ?? 0
             if hr == D3D_OK {
                 if D3dPresentParameters.read_guest(tmp) is .Some(norm9) {

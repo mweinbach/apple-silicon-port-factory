@@ -16,6 +16,48 @@
 namespace port_runner
 
 priv const CW_USEDEFAULT_I32: i32 = -2147483648i32
+priv const WS_CAPTION_U32: u32 = 0x00C0_0000u32
+priv const WS_THICKFRAME_U32: u32 = 0x0004_0000u32
+
+/// Inverse of `win32-user-gdi-advapi`'s `AdjustWindowRectEx` chrome padding so
+/// DXGI/AppKit content sizes stay in client pixels instead of outer frame pixels.
+priv fn outer_to_client_size(style: u32, w: i32, ht: i32) -> (u32, u32) {
+    let has_cap = (style & WS_CAPTION_U32) == WS_CAPTION_U32
+    let has_frame = (style & WS_THICKFRAME_U32) != 0u32
+    let bx = if has_frame { 8i32 } else if has_cap { 3i32 } else { 0i32 }
+    let top_pad = if has_cap { 31i32 } else { bx }
+    let pad_x = bx * 2i32
+    let pad_y = top_pad + bx
+    let cw = if w <= 0i32 || w == CW_USEDEFAULT_I32 {
+        0u32
+    } else if w > pad_x {
+        (w - pad_x).cast_unsigned()
+    } else {
+        w.cast_unsigned()
+    }
+    let ch = if ht <= 0i32 || ht == CW_USEDEFAULT_I32 {
+        0u32
+    } else if ht > pad_y {
+        (ht - pad_y).cast_unsigned()
+    } else {
+        ht.cast_unsigned()
+    }
+    (cw, ch)
+}
+
+priv fn uga_effective_window_style(
+    uga: win32_user_gdi_advapi.UserGdiAdvapiState,
+    hwnd: u64,
+) -> u32 {
+    if hwnd == 0u64 { return 0u32 }
+    match uga.ext.style_ov.lookup(hwnd) {
+        .Some(s) => s
+        .None => match uga.user32.get_window(hwnd) {
+            .Some(w) => w.style
+            .None => 0u32
+        }
+    }
+}
 
 priv enum HostWinCmd {
     Create { id: u64, hwnd: u64, title: str, w: u32, h: u32 }
@@ -119,8 +161,8 @@ priv fn refresh_host_window_size_on_main(
     fallback_h: u32,
 ) needs { win32_window.WindowAppkitFfi } {
     let sz: (u32, u32) = match (try win32_window.Window.from_raw(raw).metrics()) {
-        .Ok(mt) => if mt.backing_w > 0u32 && mt.backing_h > 0u32 {
-            (mt.backing_w, mt.backing_h)
+        .Ok(mt) => if mt.client_w > 0u32 && mt.client_h > 0u32 {
+            (mt.client_w, mt.client_h)
         } else {
             (fallback_w, fallback_h)
         }
@@ -146,8 +188,8 @@ priv fn create_host_window_on_main(
             let raw = win.raw()
             let layer = (try win.metal_layer()).ok() ?? 0u64
             let sz: (u32, u32) = match (try win.metrics()) {
-                .Ok(mt) => if mt.backing_w > 0u32 && mt.backing_h > 0u32 {
-                    (mt.backing_w, mt.backing_h)
+                .Ok(mt) => if mt.client_w > 0u32 && mt.client_h > 0u32 {
+                    (mt.client_w, mt.client_h)
                 } else {
                     (w, ht)
                 }

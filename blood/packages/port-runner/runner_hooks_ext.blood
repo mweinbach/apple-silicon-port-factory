@@ -94,7 +94,7 @@ priv fn dispatch_get_hglobal_from_stream(
     phglobal: u64,
 ) -> DispatchAction needs { port_guest_mem.GuestMemSys, RunnerHostServices } {
     let .Some(cs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_COM, ri_h.com) } else {
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant com-shell GetHGlobalFromStream" })
+        return reentrant_busy_action(h, "com-shell GetHGlobalFromStream")
     }
     let hr = provide { RunnerGuestIo(std.sync.Mutex.new(share_runner_handle(h))) } {
         win32_com_shell.get_hglobal_from_stream(cs, pstm, phglobal)
@@ -437,7 +437,7 @@ priv fn dispatch_create_io_completion_port_hooked(
     existing_port: u64,
     completion_key: u64,
     concurrent_threads: u32,
-) -> DispatchAction needs { port_guest_mem.GuestMemSys } {
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
     // Probe `SLOT_WS2` BEFORE taking `SLOT_K32 -> SLOT_NT` to preserve ABBA freedom.
     let is_sock = if file_handle != 0u64 && file_handle != std.u64.MAX && file_handle != 0xFFFF_FFFFu64 {
         if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) }) is .Some(ws) {
@@ -453,11 +453,11 @@ priv fn dispatch_create_io_completion_port_hooked(
     let assoc_box = std.sync.Shared.new_mutex(Option<(u64, u64, u64)>.None)
     defer std.sync.Shared.release_mutex(move assoc_box)
     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant kernel32 CreateIoCompletionPort" })
+        return reentrant_busy_action(h, "kernel32 CreateIoCompletionPort")
     }
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant ntdll CreateIoCompletionPort" })
+        return reentrant_busy_action(h, "ntdll CreateIoCompletionPort")
     }
     let port = provide { RunnerIocpExternalHandleHook(file_handle, is_sock, std.sync.Shared.share(assoc_box)) } {
         win32_kernel32.create_io_completion_port_with_hook(

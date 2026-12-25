@@ -198,7 +198,7 @@ priv fn dispatch_d3d9(
     is_ex: bool,
     slot: u64,
     args: Win64Args,
-) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs } {
+) -> u64 needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Fs, D3d9ContextHook } {
     if slot < 3 { return dispatch_iunknown(mut st, slot, args) }
     match slot {
         3 => d3d9_register_software_device(st, args.rcx).to_u64()
@@ -214,11 +214,11 @@ priv fn dispatch_d3d9(
         13 => d3d9_check_device_format_conversion(st, args.rcx, args.u32(1), args.u32(2), args.u32(3), args.u32(4)).to_u64()
         14 => d3d9_get_device_caps(st, args.rcx, args.u32(1), args.u32(2), args.r9).to_u64()
         15 => d3d9_get_adapter_monitor(st, args.rcx, args.u32(1))
-        16 => d3d9_create_device_common(mut st, args.rcx, false, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(6)).to_u64()
+        16 => d3d9_create_device_common_with_hook(mut st, args.rcx, false, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(6)).to_u64()
         17 if is_ex => d3d9ex_get_adapter_mode_count_ex(st, args.rcx, args.u32(1), args.r8).to_u64()
         18 if is_ex => d3d9ex_enum_adapter_modes_ex(st, args.rcx, args.u32(1), args.r8, args.u32(3), args.arg(4)).to_u64()
         19 if is_ex => d3d9ex_get_adapter_display_mode_ex(st, args.rcx, args.u32(1), args.r8, args.r9).to_u64()
-        20 if is_ex => d3d9_create_device_common(mut st, args.rcx, true, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(7)).to_u64()
+        20 if is_ex => d3d9_create_device_common_with_hook(mut st, args.rcx, true, args.u32(1), args.u32(2), args.r9, args.u32(4), args.arg(5), args.arg(7)).to_u64()
         21 if is_ex => d3d9ex_get_adapter_luid(st, args.rcx, args.u32(1), args.r8).to_u64()
         _ => E_NOTIMPL.to_u64()
     }
@@ -444,6 +444,17 @@ pub fn dispatch_va(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook } {
+    provide { D3d9ContextHook.Memory } {
+        dispatch_va_with_context_hook(mut st, va, args)
+    }
+}
+
+/// Like `dispatch_va`, creating new SM 1-3 device contexts through `D3d9ContextHook`.
+pub fn dispatch_va_with_context_hook(
+    mut st: D3d9State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { sm13_metal.GpuSys, port_guest_mem.GuestMemSys, std.sys.Env, std.sys.Fs, sm13_metal.Sm13ArtifactStore, D3d9PresentHook, D3d9ContextHook } {
     if !st.is_d3d9_va(va) { return .None }
     let mid = (va - st.dispatch_base) / DISPATCH_STRIDE
     if mid < METHOD_D3D9_BASE {
@@ -563,7 +574,7 @@ pub fn dispatch_va(
         return .Some(ret)
     }
     if mid < METHOD_DEVICE8_BASE {
-        return .Some(dispatch_d3d8(mut st, mid - METHOD_D3D8_BASE, args))
+        return .Some(dispatch_d3d8_with_hook(mut st, mid - METHOD_D3D8_BASE, args))
     }
     if mid < METHOD_SWAPCHAIN8_BASE {
         return .Some(dispatch_device8(mut st, mid - METHOD_DEVICE8_BASE, args))

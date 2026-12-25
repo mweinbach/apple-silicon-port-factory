@@ -396,6 +396,96 @@ priv fn wave_op_handles_sync(
 // 0x09xx — Threads / Threadpool / Processes (9 remaining ops; 0x0908 stays -6)
 // ---------------------------------------------------------------------------
 
+/// Bounce an optional `TP_CALLBACK_ENVIRON` pointer (`arg[2]`) through a host
+/// scratch page using `runner_subpage_read` whenever 4 KiB subpage splits are
+/// active so `win32_kernel32.parse_tp_callback_environ` never faults (`SIGBUS`)
+/// on a readable 4 KiB subpage sharing a `PROT_NONE` 16 KiB host page.
+priv fn wave_call_tp_with_env_bounce(
+    h: RunnerHandle,
+    name: str,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if !port_guest_mem.has_subpage_flag() {
+        return wave_call_export_op(h, "kernel32.dll", name, req, mut rep)
+    }
+    let .Some(va) = wave_resolve_export_va(h, "kernel32.dll", name) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let .Some(args) = wave_collect_op_args(req, WAVE_HOST_MAX_CALL_ARGS) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if args.len() > 2u64 && args[2] != 0u64 {
+        let env_va = args[2]
+        let ver_buf: [u8; 4] = [0u8; 4]
+        if !runner_subpage_read(h, env_va, mut ver_buf[0..4]) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let ver = std.bytes.load_u32_le(ver_buf[0..4], 0u64)
+        let read_len: u64 = if ver == 1u32 {
+            win32_kernel32.TP_CALLBACK_ENVIRON_V1_SIZE
+        } else if ver == 3u32 {
+            win32_kernel32.TP_CALLBACK_ENVIRON_V3_SIZE
+        } else {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        let .Some(page) = acquire_burst_page(h) else {
+            return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        defer release_burst_page(h, page)
+        let tmp: [u8; 72] = [0u8; 72]
+        if !runner_subpage_read(h, env_va, mut tmp[0..read_len]) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        port_guest_mem.GuestMemSys.write_from(page.0, tmp[0..read_len], read_len)
+        args[2] = page.0
+        return wave_call_va(h, va, args.view_of(), req, mut rep)
+    }
+    wave_call_va(h, va, args.view_of(), req, mut rep)
+}
+
+/// Bounce an optional 8-byte `FILETIME *` due-time pointer at `due_idx` when
+/// 4 KiB subpage splits are active.
+priv fn wave_call_tp_with_due_bounce(
+    h: RunnerHandle,
+    name: str,
+    due_idx: u64,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if !port_guest_mem.has_subpage_flag() {
+        return wave_call_export_op(h, "kernel32.dll", name, req, mut rep)
+    }
+    let .Some(va) = wave_resolve_export_va(h, "kernel32.dll", name) else {
+        return port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+    }
+    let .Some(args) = wave_collect_op_args(req, WAVE_HOST_MAX_CALL_ARGS) else {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    if args.len() > due_idx && args[due_idx] != 0u64 {
+        let .Some(page) = acquire_burst_page(h) else {
+            return port_wave_abi.WAVE_HOST_UNAVAILABLE
+        }
+        defer release_burst_page(h, page)
+        let due_buf: [u8; 8] = [0u8; 8]
+        if !runner_subpage_read(h, args[due_idx], mut due_buf[0..8]) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        port_guest_mem.GuestMemSys.write_from(page.0, due_buf[0..8], 8u64)
+        args[due_idx] = page.0
+        return wave_call_va(h, va, args.view_of(), req, mut rep)
+    }
+    wave_call_va(h, va, args.view_of(), req, mut rep)
+}
+
 priv fn wave_op_threads_proc(
     h: RunnerHandle,
     req: port_wave_abi.WaveHostReq,
@@ -435,23 +525,23 @@ priv fn wave_op_threads_proc(
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_TP_SUBMIT_WORK => match req.subop {
-            0u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolWork", req, mut rep)
+            0u64 => wave_call_tp_with_env_bounce(h, "CreateThreadpoolWork", req, mut rep)
             1u64 => wave_call_export_op(h, "kernel32.dll", "SubmitThreadpoolWork", req, mut rep)
             2u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolWorkCallbacks", req, mut rep)
             3u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolWork", req, mut rep)
             4u64 => wave_call_export_op(h, "kernel32.dll", "QueueUserWorkItem", req, mut rep)
-            5u64 => wave_call_export_op(h, "kernel32.dll", "TrySubmitThreadpoolCallback", req, mut rep)
+            5u64 => wave_call_tp_with_env_bounce(h, "TrySubmitThreadpoolCallback", req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO => match req.subop {
             0u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpool", req, mut rep)
             1u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpool", req, mut rep)
-            2u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolWait", req, mut rep)
-            3u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolWait", req, mut rep)
+            2u64 => wave_call_tp_with_env_bounce(h, "CreateThreadpoolWait", req, mut rep)
+            3u64 => wave_call_tp_with_due_bounce(h, "SetThreadpoolWait", 2u64, req, mut rep)
             4u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolWaitCallbacks", req, mut rep)
             5u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolWait", req, mut rep)
-            6u64 => wave_call_export_op(h, "kernel32.dll", "CreateThreadpoolTimer", req, mut rep)
-            7u64 => wave_call_export_op(h, "kernel32.dll", "SetThreadpoolTimer", req, mut rep)
+            6u64 => wave_call_tp_with_env_bounce(h, "CreateThreadpoolTimer", req, mut rep)
+            7u64 => wave_call_tp_with_due_bounce(h, "SetThreadpoolTimer", 1u64, req, mut rep)
             8u64 => wave_call_export_op(h, "kernel32.dll", "WaitForThreadpoolTimerCallbacks", req, mut rep)
             9u64 => wave_call_export_op(h, "kernel32.dll", "CloseThreadpoolTimer", req, mut rep)
             10u64 => wave_call_export_op(h, "kernel32.dll", "IsThreadpoolTimerSet", req, mut rep)

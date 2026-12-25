@@ -61,8 +61,26 @@ priv fn w2_exit_thread(code: u32) -> DispatchAction {
     .Stop(.ThreadExit { code })
 }
 
-priv fn w2_busy(pkg: str) -> DispatchAction {
-    .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant $pkg" })
+priv const RUNNER_ERROR_BUSY: u32 = 170u32
+
+/// Convert a same-thread re-entrant `.Busy` / `WAVE_DISPATCH_BUSY` dispatch
+/// into a clean guest return (`rax = 0`, `LastError = ERROR_BUSY` `170`) with a
+/// deduplicated diagnostic line instead of aborting the process with exit 125.
+priv fn reentrant_busy_action(
+    h: RunnerHandle,
+    pkg: str,
+) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
+    win32_rt_base.tls_set_last_error(RUNNER_ERROR_BUSY)
+    let key = "busy:$pkg"
+    let should_log = with_meta(h) { mut m => m.unimpl_logged.insert(key.clone()) }
+    if should_log {
+        emit_stderr_line("BUSY re-entrant $pkg (returning 0, LastError=170)")
+    }
+    .Continue { rax: 0u64 }
+}
+
+priv fn w2_busy(h: RunnerHandle, pkg: str) -> DispatchAction needs { port_guest_mem.GuestMemSys, OutputSink } {
+    reentrant_busy_action(h, pkg)
 }
 
 priv fn w2_init_fail(pkg: str) -> DispatchAction {
@@ -318,8 +336,7 @@ priv fn dispatch_w2_crt_residual(
     // AB-BA deadlocks with callers that already hold `SLOT_CRT`.
     let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
         let lbl = dispatch_target_label(target)
-        emit_stderr_line("error: re-entrant $lbl while CrtState busy")
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant $lbl while CrtState busy" })
+        return reentrant_busy_action(h, "$lbl while CrtState busy")
     }
     let st = match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.w2_crt) }) {
         .Ready(s) => move s
@@ -334,8 +351,7 @@ priv fn dispatch_w2_crt_residual(
         .Busy => {
             put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
             let lbl = dispatch_target_label(target)
-            emit_stderr_line("error: re-entrant $lbl")
-            return w2_busy(lbl)
+            return w2_busy(h, lbl)
         }
     }
     crt_reent_sync_before_w1(h, mut crt)

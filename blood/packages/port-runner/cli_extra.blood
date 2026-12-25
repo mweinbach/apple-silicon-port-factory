@@ -507,7 +507,7 @@ priv fn dispatch_crt_new_slow(
     let attempt: u32 = 0u32
     while attempt < win32_crt.MAX_NEW_HANDLER_RETRIES {
         let .Some(crt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+            return reentrant_busy_action(h, "crt operator new")
         }
         let step = win32_crt.crt_new_step(crt, size, policy)
         match step {
@@ -526,7 +526,7 @@ priv fn dispatch_crt_new_slow(
                     .Ok(rv) => {
                         if (rv & 0xFFFF_FFFFu64) == 0u64 {
                             let .Some(crt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-                                return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+                                return reentrant_busy_action(h, "crt operator new")
                             }
                             let oc = win32_crt.crt_new_finish_oom(mut crt2, policy == .Throwing)
                             put_slot_with(h, SLOT_CRT, move crt2) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
@@ -539,7 +539,7 @@ priv fn dispatch_crt_new_slow(
                             return .Stop(ps)
                         }
                         let .Some(crt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-                            return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+                            return reentrant_busy_action(h, "crt operator new")
                         }
                         let oc = win32_crt.crt_new_finish_oom(mut crt2, policy == .Throwing)
                         put_slot_with(h, SLOT_CRT, move crt2) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
@@ -551,7 +551,7 @@ priv fn dispatch_crt_new_slow(
         attempt += 1u32
     }
     let .Some(crt_end) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) } else {
-        return .Stop(.Fault { exit_code: EXIT_FAULT, reason: "re-entrant crt operator new" })
+        return reentrant_busy_action(h, "crt operator new")
     }
     let oc = win32_crt.crt_new_finish_oom(mut crt_end, policy == .Throwing)
     put_slot_with(h, SLOT_CRT, move crt_end) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
