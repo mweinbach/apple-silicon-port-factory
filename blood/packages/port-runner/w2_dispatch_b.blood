@@ -315,7 +315,7 @@ priv fn dispatch_w2_states(
 priv fn run_w2_server(
     move w2_init: W2InitBundle,
     rx: std.sync.Channel<W2CallReq>,
-) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib } {
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, port_zlib.Zlib, WaveShardFfi } {
     let init_b = move w2_init
     let direct_c2 = std.mem.take(mut init_b.crypto_sec_2)
     let direct_c3 = std.mem.take(mut init_b.crypto_sec_3)
@@ -325,6 +325,11 @@ priv fn run_w2_server(
     defer destroy_w3_states(mut w3)
     let wd = new_w_direct_states(move direct_c2, move direct_c3)
     defer destroy_w_direct_states(mut wd)
+    let s4 = w2.wave4
+    let s5a = w2.wave5a
+    let s5b = w2.wave5b
+    let s5c = w2.wave5c
+    defer destroy_w45_handles(s4, s5a, s5b, s5c)
     loop {
         let req = match (try rx.recv()) {
             .Ok(r) => move r
@@ -332,7 +337,7 @@ priv fn run_w2_server(
         }
         let W2CallReq {
             slot, va, rcx, rdx, r8, r9, rsp,
-            x0, x1, x2, x3, rax_in, stack_limit,
+            x0, x0_hi, x1, x1_hi, x2, x2_hi, x3, x3_hi, rax_in, stack_limit,
             teb, cur_cpu, call_ctx, last_err, reply,
         } = req
         let prev_teb = win32_rt_base.tls_get_teb()
@@ -343,10 +348,14 @@ priv fn run_w2_server(
         win32_rt_base.tls_set_cur_cpu(cur_cpu)
         win32_rt_base.tls_set_call_ctx(call_ctx)
         win32_rt_base.tls_set_last_error(last_err)
-        let out = if slot >= 0x30u64 && slot <= 0x3Cu64 {
+        let out: W2CallOutcome = if (slot & W2_SLOT_SHARD_CONTAINS_FLAG) != 0u64 {
+            if w45_contains_va_states(w2, (slot & 0x3u64).to_u8(), va) { .Continue(1u64) } else { .NotFound }
+        } else if slot >= 0x30u64 && slot <= 0x3Cu64 {
             dispatch_w3_states(mut w3, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
         } else if is_w_direct_slot(slot) {
             dispatch_w_direct_states(mut wd, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3)
+        } else if is_w_shard_slot(slot) {
+            dispatch_w45_states(w2, slot, va, rcx, rdx, r8, r9, rsp, x0, x0_hi, x1, x1_hi, x2, x2_hi, x3, x3_hi)
         } else {
             dispatch_w2_states(mut w2, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
         }
@@ -394,10 +403,16 @@ priv fn dispatch_w2_target(
     match W2Dispatch.call_w2(slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit) {
         .Continue(rax) => .Continue { rax }
         .ContinueXmm { rax, xmm0 } => finish_xmm_result(mut cpu, rax, xmm0, true)
+        .ContinueXmm128 { rax, xmm0_lo, xmm0_hi } => {
+            cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
+            .Continue { rax }
+        }
         .Raise { code, flags, nargs, a0, a1 } => w2_raise_exception(h, mut cpu, code, flags, nargs, a0, a1)
+        .Raise4 { code, flags, nargs, a0, a1, a2, a3 } => w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3)
         .ExitProcess { code, label } => w2_exit_process(h, code, label)
         .ExitThread(code) => w2_exit_thread(code)
         .FailFast { code, label } => w2_fail_fast(h, code, label)
+        .Fault { code, reason } => w45_fault_action(code, move reason)
         .InitFail(pkg) => w2_init_fail(pkg)
         .Busy(pkg) => w2_busy(pkg)
         .NotFound => finish_opt_u64(h, target, .None)

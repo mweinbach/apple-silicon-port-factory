@@ -1,0 +1,899 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Stage 2 staticlib wave-shard wiring for `win32-wave4` (`0x50..0x6A`, 27 pkgs),
+/// `win32-wave5a` (`0x72..0x87`, 22 pkgs), `win32-wave5b` (`0x88..0x9C`, 21 pkgs),
+/// and `win32-wave5c` (`0x9D`, `0x9F..0xA0`, `0xA4..0xB6`, 22 pkgs).
+///
+/// Each shard is linked as a prebuilt static library with its own isolated
+/// runtime prefix (`wave4`, `wave5a`, `wave5b`, `wave5c`) and exposes the 7
+/// `port_wave_abi` C-ABI symbols plus the 3 lifecycle/trap hooks. Only the 4
+/// opaque `u64` shard handles are stored inside `W2InitBundle` / `W2States`,
+/// reusing `run_w2_server` and `W2Dispatch` with zero new `RunnerInner` fields,
+/// zero new `LazyCell`/`Shared`/`Mutex`/`WakeBucket` wrappers, zero new
+/// `RunnerBaseLayers` services, and zero `std.Unsafe`.
+namespace port_runner
+
+priv const WSHARD_4: u8 = 0u8
+priv const WSHARD_5A: u8 = 1u8
+priv const WSHARD_5B: u8 = 2u8
+priv const WSHARD_5C: u8 = 3u8
+priv const WSHARD_COUNT: u8 = 4u8
+
+priv const W45_STR_BUF_INIT: u64 = 4096u64
+priv const W45_STR_BUF_MAX: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Bit set in `W2CallReq.slot` to query `<pfx>_contains_va` without dispatching.
+priv const W2_SLOT_SHARD_CONTAINS_FLAG: u64 = 0x100u64
+
+/// C-ABI import surface for `libwave4.a` (`0x50..0x6A`).
+pub shareable extern service Wave4Ffi {
+    fn thread_enter() -> i32 = "wave4_thread_enter"
+    fn thread_leave() = "wave4_thread_leave"
+    fn last_trap_code() -> i32 = "wave4_last_trap_code"
+    fn probe_bounds(mut out_begin: u64, mut out_end: u64) = "wave4_probe_bounds"
+    fn create() -> u64 = "wave4_create"
+    fn export_count(h: u64) -> u32 = "wave4_export_count"
+    fn get_export(
+        h: u64,
+        idx: u32,
+        mut out_rec: port_wave_abi.WaveExportRec,
+        @ptr mut str_buf: [u8],
+        str_cap: u32,
+    ) -> i32 = "wave4_get_export"
+    fn contains_va(h: u64, va: u64) -> u32 = "wave4_contains_va"
+    fn dispatch(
+        h: u64,
+        req: port_wave_abi.WaveCallReq,
+        mut reply: port_wave_abi.WaveCallReply,
+    ) -> i32 = "wave4_dispatch"
+    fn destroy(h: u64) = "wave4_destroy"
+}
+
+/// C-ABI import surface for `libwave5a.a` (`0x72..0x87`).
+pub shareable extern service Wave5aFfi {
+    fn thread_enter() -> i32 = "wave5a_thread_enter"
+    fn thread_leave() = "wave5a_thread_leave"
+    fn last_trap_code() -> i32 = "wave5a_last_trap_code"
+    fn probe_bounds(mut out_begin: u64, mut out_end: u64) = "wave5a_probe_bounds"
+    fn create() -> u64 = "wave5a_create"
+    fn export_count(h: u64) -> u32 = "wave5a_export_count"
+    fn get_export(
+        h: u64,
+        idx: u32,
+        mut out_rec: port_wave_abi.WaveExportRec,
+        @ptr mut str_buf: [u8],
+        str_cap: u32,
+    ) -> i32 = "wave5a_get_export"
+    fn contains_va(h: u64, va: u64) -> u32 = "wave5a_contains_va"
+    fn dispatch(
+        h: u64,
+        req: port_wave_abi.WaveCallReq,
+        mut reply: port_wave_abi.WaveCallReply,
+    ) -> i32 = "wave5a_dispatch"
+    fn destroy(h: u64) = "wave5a_destroy"
+}
+
+/// C-ABI import surface for `libwave5b.a` (`0x88..0x9C`).
+pub shareable extern service Wave5bFfi {
+    fn thread_enter() -> i32 = "wave5b_thread_enter"
+    fn thread_leave() = "wave5b_thread_leave"
+    fn last_trap_code() -> i32 = "wave5b_last_trap_code"
+    fn probe_bounds(mut out_begin: u64, mut out_end: u64) = "wave5b_probe_bounds"
+    fn create() -> u64 = "wave5b_create"
+    fn export_count(h: u64) -> u32 = "wave5b_export_count"
+    fn get_export(
+        h: u64,
+        idx: u32,
+        mut out_rec: port_wave_abi.WaveExportRec,
+        @ptr mut str_buf: [u8],
+        str_cap: u32,
+    ) -> i32 = "wave5b_get_export"
+    fn contains_va(h: u64, va: u64) -> u32 = "wave5b_contains_va"
+    fn dispatch(
+        h: u64,
+        req: port_wave_abi.WaveCallReq,
+        mut reply: port_wave_abi.WaveCallReply,
+    ) -> i32 = "wave5b_dispatch"
+    fn destroy(h: u64) = "wave5b_destroy"
+}
+
+/// C-ABI import surface for `libwave5c.a` (`0x9D`, `0x9F..0xA0`, `0xA4..0xB6`).
+pub shareable extern service Wave5cFfi {
+    fn thread_enter() -> i32 = "wave5c_thread_enter"
+    fn thread_leave() = "wave5c_thread_leave"
+    fn last_trap_code() -> i32 = "wave5c_last_trap_code"
+    fn probe_bounds(mut out_begin: u64, mut out_end: u64) = "wave5c_probe_bounds"
+    fn create() -> u64 = "wave5c_create"
+    fn export_count(h: u64) -> u32 = "wave5c_export_count"
+    fn get_export(
+        h: u64,
+        idx: u32,
+        mut out_rec: port_wave_abi.WaveExportRec,
+        @ptr mut str_buf: [u8],
+        str_cap: u32,
+    ) -> i32 = "wave5c_get_export"
+    fn contains_va(h: u64, va: u64) -> u32 = "wave5c_contains_va"
+    fn dispatch(
+        h: u64,
+        req: port_wave_abi.WaveCallReq,
+        mut reply: port_wave_abi.WaveCallReply,
+    ) -> i32 = "wave5c_dispatch"
+    fn destroy(h: u64) = "wave5c_destroy"
+}
+
+/// Convenience bundle grouping the four staticlib wave-shard FFI services.
+pub bundle WaveShardFfi = {
+    Wave4Ffi,
+    Wave5aFfi,
+    Wave5bFfi,
+    Wave5cFfi,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level uniform wrappers (every synchronous call wrapped in enter/leave)
+// ---------------------------------------------------------------------------
+
+priv fn w45_shard_name(sid: u8) -> str {
+    match sid {
+        0u8 => "wave4"
+        1u8 => "wave5a"
+        2u8 => "wave5b"
+        3u8 => "wave5c"
+        _ => "wave?"
+    }
+}
+
+priv fn w45_thread_enter(sid: u8) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => Wave4Ffi.thread_enter()
+        1u8 => Wave5aFfi.thread_enter()
+        2u8 => Wave5bFfi.thread_enter()
+        3u8 => Wave5cFfi.thread_enter()
+        _ => -1i32
+    }
+}
+
+priv fn w45_thread_leave(sid: u8) needs { WaveShardFfi } {
+    match sid {
+        0u8 => Wave4Ffi.thread_leave()
+        1u8 => Wave5aFfi.thread_leave()
+        2u8 => Wave5bFfi.thread_leave()
+        3u8 => Wave5cFfi.thread_leave()
+        _ => {}
+    }
+}
+
+priv fn w45_last_trap_code(sid: u8) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => Wave4Ffi.last_trap_code()
+        1u8 => Wave5aFfi.last_trap_code()
+        2u8 => Wave5bFfi.last_trap_code()
+        3u8 => Wave5cFfi.last_trap_code()
+        _ => -1i32
+    }
+}
+
+priv fn w45_probe_bounds(sid: u8) -> (u64, u64) needs { WaveShardFfi } {
+    let b: u64 = 0u64
+    let e: u64 = 0u64
+    let _ = w45_thread_enter(sid)
+    match sid {
+        0u8 => Wave4Ffi.probe_bounds(mut b, mut e)
+        1u8 => Wave5aFfi.probe_bounds(mut b, mut e)
+        2u8 => Wave5bFfi.probe_bounds(mut b, mut e)
+        3u8 => Wave5cFfi.probe_bounds(mut b, mut e)
+        _ => {}
+    }
+    let trap = w45_last_trap_code(sid)
+    w45_thread_leave(sid)
+    if trap != 0i32 { (0u64, 0u64) } else { (b, e) }
+}
+
+priv fn w45_create_raw(sid: u8) -> u64 needs { WaveShardFfi } {
+    let _ = w45_thread_enter(sid)
+    let h: u64 = match sid {
+        0u8 => Wave4Ffi.create()
+        1u8 => Wave5aFfi.create()
+        2u8 => Wave5bFfi.create()
+        3u8 => Wave5cFfi.create()
+        _ => 0u64
+    }
+    let trap = w45_last_trap_code(sid)
+    if trap != 0i32 || h == 0u64 {
+        w45_thread_leave(sid)
+        return 0u64
+    }
+    w45_thread_leave(sid)
+    h
+}
+
+priv fn w45_destroy_raw(sid: u8, h: u64) needs { WaveShardFfi } {
+    if h == 0u64 { return }
+    let _ = w45_thread_enter(sid)
+    match sid {
+        0u8 => Wave4Ffi.destroy(h)
+        1u8 => Wave5aFfi.destroy(h)
+        2u8 => Wave5bFfi.destroy(h)
+        3u8 => Wave5cFfi.destroy(h)
+        _ => {}
+    }
+    w45_thread_leave(sid)
+}
+
+/// Destroy all four wave-shard handles in reverse order (`wave5c -> wave4`).
+priv fn destroy_w45_handles(
+    w4: u64,
+    w5a: u64,
+    w5b: u64,
+    w5c: u64,
+) needs { WaveShardFfi } {
+    w45_destroy_raw(WSHARD_5C, w5c)
+    w45_destroy_raw(WSHARD_5B, w5b)
+    w45_destroy_raw(WSHARD_5A, w5a)
+    w45_destroy_raw(WSHARD_4, w4)
+}
+
+priv fn w45_export_count(sid: u8, h: u64) -> u32 needs { WaveShardFfi } {
+    if h == 0u64 { return 0u32 }
+    let _ = w45_thread_enter(sid)
+    let n: u32 = match sid {
+        0u8 => Wave4Ffi.export_count(h)
+        1u8 => Wave5aFfi.export_count(h)
+        2u8 => Wave5bFfi.export_count(h)
+        3u8 => Wave5cFfi.export_count(h)
+        _ => 0u32
+    }
+    let trap = w45_last_trap_code(sid)
+    w45_thread_leave(sid)
+    if trap != 0i32 { 0u32 } else { n }
+}
+
+priv fn w45_get_export_once(
+    sid: u8,
+    h: u64,
+    idx: u32,
+    mut rec: port_wave_abi.WaveExportRec,
+    mut str_buf: [u8],
+    cap: u32,
+) -> (i32, i32) needs { WaveShardFfi } {
+    let _ = w45_thread_enter(sid)
+    let rc: i32 = match sid {
+        0u8 => Wave4Ffi.get_export(h, idx, mut rec, mut str_buf, cap)
+        1u8 => Wave5aFfi.get_export(h, idx, mut rec, mut str_buf, cap)
+        2u8 => Wave5bFfi.get_export(h, idx, mut rec, mut str_buf, cap)
+        3u8 => Wave5cFfi.get_export(h, idx, mut rec, mut str_buf, cap)
+        _ => -1i32
+    }
+    let trap = w45_last_trap_code(sid)
+    w45_thread_leave(sid)
+    (rc, trap)
+}
+
+/// Fetch export record `idx` from shard `sid`, growing `buf` if `rc < -2`.
+/// Returns `0` on success, `-2` on busy, or `-1` on invalid/trap/oversized.
+priv fn w45_get_export(
+    sid: u8,
+    h: u64,
+    idx: u32,
+    mut rec: port_wave_abi.WaveExportRec,
+    mut buf: Vec<u8>,
+) -> i32 needs { WaveShardFfi } {
+    if h == 0u64 { return -1i32 }
+    if buf.len() < W45_STR_BUF_INIT {
+        buf = Vec.zeroed_u8(W45_STR_BUF_INIT)
+    }
+    let attempt: u32 = 0u32
+    while attempt < 3u32 {
+        attempt += 1u32
+        let cap = buf.len().to_u32()
+        let (rc, trap) = w45_get_export_once(sid, h, idx, mut rec, mut buf.view_of_mut(), cap)
+        if trap != 0i32 { return -1i32 }
+        if rc == 0i32 { return 0i32 }
+        if rc == -2i32 { return -2i32 }
+        if rc == -1i32 { return -1i32 }
+        if rc < -2i32 {
+            let needed = (0i64 - rc.to_i64()).to_u64()
+            if needed <= buf.len() || needed > W45_STR_BUF_MAX {
+                return -1i32
+            }
+            let next_len = if needed < buf.len() * 2u64 { buf.len() * 2u64 } else { needed }
+            let clamped = if next_len > W45_STR_BUF_MAX { W45_STR_BUF_MAX } else { next_len }
+            buf = Vec.zeroed_u8(clamped)
+            continue
+        }
+        return -1i32
+    }
+    -1i32
+}
+
+priv fn w45_contains_va_in_session(sid: u8, h: u64, va: u64) -> u32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => Wave4Ffi.contains_va(h, va)
+        1u8 => Wave5aFfi.contains_va(h, va)
+        2u8 => Wave5bFfi.contains_va(h, va)
+        3u8 => Wave5cFfi.contains_va(h, va)
+        _ => 0u32
+    }
+}
+
+priv fn w45_contains_va(sid: u8, h: u64, va: u64) -> bool needs { WaveShardFfi } {
+    if h == 0u64 { return false }
+    let _ = w45_thread_enter(sid)
+    let ok = w45_contains_va_in_session(sid, h, va)
+    let trap = w45_last_trap_code(sid)
+    w45_thread_leave(sid)
+    trap == 0i32 && ok != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch-band routing (92 shard slots; 0x6B..0x6C, 0x70..0x71, 0x9E, 0xA1..0xA3 stay direct)
+// ---------------------------------------------------------------------------
+
+/// Map `slot` (`(va >> 24) & 0xFF`) to its owning staticlib wave shard (`0..3`).
+priv fn wave_shard_for_slot(slot: u64) -> Option<u8> {
+    if slot >= 0x50u64 && slot <= 0x6Au64 { return .Some(WSHARD_4) }
+    if slot >= 0x72u64 && slot <= 0x87u64 { return .Some(WSHARD_5A) }
+    if slot >= 0x88u64 && slot <= 0x9Cu64 { return .Some(WSHARD_5B) }
+    if slot == 0x9Du64 || slot == 0x9Fu64 || slot == 0xA0u64 || (slot >= 0xA4u64 && slot <= 0xB6u64) {
+        return .Some(WSHARD_5C)
+    }
+    .None
+}
+
+priv fn is_w_shard_slot(slot: u64) -> bool {
+    wave_shard_for_slot(slot).is_some()
+}
+
+/// Resolve an aligned synthetic dispatch VA inside `0xFFFF_4000_XX00_0000`
+/// belonging to one of the four staticlib wave shards. Exact sub-band membership
+/// (including internal COM/vtable/callback and `0xAC` `atlthunk` slots) is
+/// verified via `<pfx>_contains_va` on dispatch and lazy JIT hook installation.
+priv fn resolve_w_shard_dispatch_va(va: u64) -> Option<DispatchTarget> {
+    if (va & W2_PREFIX_MASK) != W2_PREFIX_VAL || (va & (BAND_STRIDE - 1u64)) != 0u64 {
+        return .None
+    }
+    if wave_shard_for_slot(w2_slot_of(va)) is .Some(sid) {
+        return .Some(.WShard(sid, va))
+    }
+    .None
+}
+
+priv fn w45_dispatch_target_label(sid: u8, va: u64) -> str {
+    fmt_pkg_va(w45_shard_name(sid), va)
+}
+
+// ---------------------------------------------------------------------------
+// Startup probe-bounds registration (idempotent; deduped in port-signals)
+// ---------------------------------------------------------------------------
+
+/// Register each shard's localized guarded-probe PC range with `port_signals`
+/// so cross-shard `probe_ld*`/`probe_st*` faults recover cleanly.
+priv fn register_w45_probe_bounds() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    WaveShardFfi,
+    OutputSink,
+} {
+    let ok = true
+    let sid: u8 = 0u8
+    while sid < WSHARD_COUNT {
+        let (b, e) = w45_probe_bounds(sid)
+        let nm = w45_shard_name(sid)
+        if b == 0u64 || e <= b {
+            emit_stderr_line("error: $nm returned invalid probe bounds")
+            ok = false
+        } else if !port_signals.register_extra_probe_bounds(b, e) {
+            emit_stderr_line("error: failed to register extra probe bounds for $nm")
+            ok = false
+        }
+        sid += 1u8
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Companion ordinal backfill (21 xinput* + 4 riched20 + 28 legacy fixed ordinals)
+// ---------------------------------------------------------------------------
+
+priv const W45_COMPANION_ORDINALS: [(str, u16, str); 53] = [
+    // xinput1_3.dll (7)
+    ("xinput1_3.dll", 2u16, "XInputGetState")
+    ("xinput1_3.dll", 3u16, "XInputSetState")
+    ("xinput1_3.dll", 4u16, "XInputGetCapabilities")
+    ("xinput1_3.dll", 5u16, "XInputEnable")
+    ("xinput1_3.dll", 6u16, "XInputGetDSoundAudioDeviceGuids")
+    ("xinput1_3.dll", 7u16, "XInputGetBatteryInformation")
+    ("xinput1_3.dll", 8u16, "XInputGetKeystroke")
+    // xinput1_4.dll (7)
+    ("xinput1_4.dll", 2u16, "XInputGetState")
+    ("xinput1_4.dll", 3u16, "XInputSetState")
+    ("xinput1_4.dll", 4u16, "XInputGetCapabilities")
+    ("xinput1_4.dll", 5u16, "XInputEnable")
+    ("xinput1_4.dll", 7u16, "XInputGetBatteryInformation")
+    ("xinput1_4.dll", 8u16, "XInputGetKeystroke")
+    ("xinput1_4.dll", 10u16, "XInputGetAudioDeviceIds")
+    // xinputuap.dll (7)
+    ("xinputuap.dll", 2u16, "XInputEnable")
+    ("xinputuap.dll", 3u16, "XInputGetAudioDeviceIds")
+    ("xinputuap.dll", 4u16, "XInputGetBatteryInformation")
+    ("xinputuap.dll", 5u16, "XInputGetCapabilities")
+    ("xinputuap.dll", 6u16, "XInputGetKeystroke")
+    ("xinputuap.dll", 7u16, "XInputGetState")
+    ("xinputuap.dll", 8u16, "XInputSetState")
+    // riched20.dll (4)
+    ("riched20.dll", 4u16, "CreateTextServices")
+    ("riched20.dll", 8u16, "REExtendedRegisterClass")
+    ("riched20.dll", 9u16, "RichEdit10ANSIWndProc")
+    ("riched20.dll", 10u16, "RichEditANSIWndProc")
+    // cabinet.dll (6)
+    ("cabinet.dll", 10u16, "FCICreate")
+    ("cabinet.dll", 20u16, "FDICreate")
+    ("cabinet.dll", 21u16, "FDIIsCabinet")
+    ("cabinet.dll", 22u16, "FDICopy")
+    ("cabinet.dll", 23u16, "FDIDestroy")
+    ("cabinet.dll", 24u16, "FDITruncateCabinet")
+    // dwmapi.dll (1)
+    ("dwmapi.dll", 102u16, "DwmEnableComposition")
+    // msacm32.dll (19)
+    ("msacm32.dll", 3u16, "acmDriverClose")
+    ("msacm32.dll", 4u16, "acmDriverDetailsA")
+    ("msacm32.dll", 5u16, "acmDriverDetailsW")
+    ("msacm32.dll", 6u16, "acmDriverEnum")
+    ("msacm32.dll", 9u16, "acmDriverOpen")
+    ("msacm32.dll", 24u16, "acmFormatDetailsA")
+    ("msacm32.dll", 25u16, "acmFormatDetailsW")
+    ("msacm32.dll", 28u16, "acmFormatSuggest")
+    ("msacm32.dll", 29u16, "acmFormatTagDetailsA")
+    ("msacm32.dll", 30u16, "acmFormatTagDetailsW")
+    ("msacm32.dll", 33u16, "acmGetVersion")
+    ("msacm32.dll", 34u16, "acmMetrics")
+    ("msacm32.dll", 35u16, "acmStreamClose")
+    ("msacm32.dll", 36u16, "acmStreamConvert")
+    ("msacm32.dll", 38u16, "acmStreamOpen")
+    ("msacm32.dll", 39u16, "acmStreamPrepareHeader")
+    ("msacm32.dll", 40u16, "acmStreamReset")
+    ("msacm32.dll", 41u16, "acmStreamSize")
+    ("msacm32.dll", 42u16, "acmStreamUnprepareHeader")
+    // msimg32.dll (1)
+    ("msimg32.dll", 1u16, "vSetDdrawflag")
+    // xapofx1_5.dll (1)
+    ("xapofx1_5.dll", 1u16, "CreateFX")
+]
+
+priv fn backfill_w45_companion_ordinals(mut reg: win32_abi_core.DllRegistry) {
+    for entry in W45_COMPANION_ORDINALS {
+        let (dll, ord, sym) = entry
+        let okey: win32_abi_core.ExportKey = .Ordinal(ord)
+        if reg.lookup_direct(dll, okey) is .Some(.FnPtr(_)) | .Some(.DataPtr(_)) {
+            continue
+        }
+        match reg.lookup_direct(dll, .Name(sym.clone())) {
+            .Some(.FnPtr(va)) => reg.register_export(dll, move okey, .FnPtr(va))
+            .Some(.Forward { dll: td, key: tk }) => reg.register_forward(dll, move okey, td, tk.clone())
+            _ => {}
+        }
+    }
+}
+
+priv fn append_w45_companion_eat_ordinals(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+) {
+    for entry in W45_COMPANION_ORDINALS {
+        let (dll, ord, sym) = entry
+        let .Ok(.FnPtr(va)) = (try reg.resolve(dll, .Ordinal(ord))) else { continue }
+        let canon = port_manifest.dll_map.canonical_dll(dll)
+        let cur: Vec<port_builtin_pe.ImageExport> = match lists.remove(canon) {
+            .Some(v) => move v
+            .None => []
+        }
+        let has_ord = for existing in cur {
+            if existing.ordinals.contains(ord) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_ord {
+            let attached = for i in 0u64..cur.len() {
+                if cur[i].name == .Some(sym.clone()) && cur[i].kind is .Code { target } && target == va {
+                    cur[i].ordinals.push(ord)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !attached {
+                cur.push(port_builtin_pe.ImageExport.ordinal_code(ord, va))
+            }
+        }
+        lists.insert(canon, move cur)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Initialization, registration, and synthetic PE EAT mirroring
+// ---------------------------------------------------------------------------
+
+priv fn w45_shard_data_fits(
+    sid: u8,
+    h: u64,
+    pa_range: Option<(u64, u64)>,
+    mut buf: Vec<u8>,
+) -> bool needs { WaveShardFfi } {
+    if pa_range.is_none() { return true }
+    let count = w45_export_count(sid, h)
+    let rec = port_wave_abi.WaveExportRec.zero()
+    for i in 0u32..count {
+        let rc = w45_get_export(sid, h, i, mut rec, mut buf)
+        if rc != 0i32 { return false }
+        if rec.kind == port_wave_abi.WAVE_EXPORT_KIND_DATA_PTR
+            && rec.va != 0u64
+            && !data_va_fits_placement_arena(pa_range, rec.va, rec.data_size)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn create_w45_shard_above_arena(
+    sid: u8,
+    pa_range: Option<(u64, u64)>,
+    mut plugged: bool,
+    mut plugs: Vec<(u64, u64)>,
+    mut buf: Vec<u8>,
+) -> u64 needs { port_guest_mem.GuestMemSys, WaveShardFfi, OutputSink } {
+    let first = w45_create_raw(sid)
+    let nm = w45_shard_name(sid)
+    if first == 0u64 {
+        emit_stderr_line("error: ${nm}_create failed")
+        return 0u64
+    }
+    if w45_shard_data_fits(sid, first, pa_range, mut buf) {
+        return first
+    }
+    w45_destroy_raw(sid, first)
+    ensure_gap_plugs(pa_range, mut plugged, mut plugs)
+    let second = w45_create_raw(sid)
+    if second == 0u64 {
+        emit_stderr_line("error: ${nm}_create retry failed")
+        return 0u64
+    }
+    if !w45_shard_data_fits(sid, second, pa_range, mut buf) {
+        emit_stderr_line("warning: $nm DataPtr export fell outside PlacementArena 32-bit RVA window")
+    }
+    second
+}
+
+priv fn register_one_w45_shard(
+    sid: u8,
+    h: u64,
+    mut reg: win32_abi_core.DllRegistry,
+    mut buf: Vec<u8>,
+) -> bool needs { WaveShardFfi, OutputSink } {
+    let count = w45_export_count(sid, h)
+    let rec = port_wave_abi.WaveExportRec.zero()
+    let nm = w45_shard_name(sid)
+    for i in 0u32..count {
+        let rc = w45_get_export(sid, h, i, mut rec, mut buf)
+        if rc != 0i32 {
+            emit_stderr_line("error: ${nm}_get_export($i) returned $rc")
+            return false
+        }
+        let _ = port_wave_abi.apply_export_rec(mut reg, rec, buf.view_of())
+    }
+    true
+}
+
+/// Create all four staticlib wave shards (above `pa_range`), register every
+/// exported `.FnPtr`, `.DataPtr`, and `.Forward` into `reg` (after direct W4/W5
+/// and before TSV fallback tables), backfill the 53 companion ordinals, and
+/// store the four opaque handles in `b`. On any failure, destroys all
+/// already-created handles in reverse order and returns `false`.
+priv fn init_and_register_w45(
+    pa_range: Option<(u64, u64)>,
+    mut reg: win32_abi_core.DllRegistry,
+    mut b: W2InitBundle,
+) -> bool needs { port_guest_mem.GuestMemSys, WaveShardFfi, OutputSink } {
+    let plugged = false
+    let plugs: Vec<(u64, u64)> = []
+    defer release_vm_plugs(mut plugs)
+    let buf = Vec.zeroed_u8(W45_STR_BUF_INIT)
+
+    let h4 = create_w45_shard_above_arena(WSHARD_4, pa_range, mut plugged, mut plugs, mut buf)
+    if h4 == 0u64 { return false }
+    let h5a = create_w45_shard_above_arena(WSHARD_5A, pa_range, mut plugged, mut plugs, mut buf)
+    if h5a == 0u64 {
+        destroy_w45_handles(h4, 0u64, 0u64, 0u64)
+        return false
+    }
+    let h5b = create_w45_shard_above_arena(WSHARD_5B, pa_range, mut plugged, mut plugs, mut buf)
+    if h5b == 0u64 {
+        destroy_w45_handles(h4, h5a, 0u64, 0u64)
+        return false
+    }
+    let h5c = create_w45_shard_above_arena(WSHARD_5C, pa_range, mut plugged, mut plugs, mut buf)
+    if h5c == 0u64 {
+        destroy_w45_handles(h4, h5a, h5b, 0u64)
+        return false
+    }
+
+    let ok = register_one_w45_shard(WSHARD_4, h4, mut reg, mut buf)
+        && register_one_w45_shard(WSHARD_5A, h5a, mut reg, mut buf)
+        && register_one_w45_shard(WSHARD_5B, h5b, mut reg, mut buf)
+        && register_one_w45_shard(WSHARD_5C, h5c, mut reg, mut buf)
+    if !ok {
+        destroy_w45_handles(h4, h5a, h5b, h5c)
+        return false
+    }
+    backfill_w45_companion_ordinals(mut reg)
+    b.wave4 = h4
+    b.wave5a = h5a
+    b.wave5b = h5b
+    b.wave5c = h5c
+    true
+}
+
+priv fn stage_w45_data_entry(
+    mut batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    dll: str,
+    name_opt: Option<str>,
+    ord_opt: Option<u16>,
+    va: u64,
+) {
+    match (name_opt, ord_opt) {
+        (.Some(name), .Some(ord)) => {
+            if ord != 0u16 {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.data_with_ordinals(.Some(name.clone()), [ord], va))
+            } else {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.data(name, va))
+            }
+        }
+        (.Some(name), .None) => stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.data(name, va))
+        (.None, .Some(ord)) => {
+            if ord != 0u16 {
+                stage_batch_export(mut batch, dll, port_builtin_pe.ImageExport.ordinal_data(ord, va))
+            }
+        }
+        (.None, .None) => {}
+    }
+}
+
+priv fn stage_one_w45_shard_eat(
+    sid: u8,
+    h: u64,
+    reg: win32_abi_core.DllRegistry,
+    pa_range: Option<(u64, u64)>,
+    mut fn_batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    mut data_batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    mut fwd_batch: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    mut buf: Vec<u8>,
+) needs { WaveShardFfi } {
+    if h == 0u64 { return }
+    let count = w45_export_count(sid, h)
+    let rec = port_wave_abi.WaveExportRec.zero()
+    for i in 0u32..count {
+        if w45_get_export(sid, h, i, mut rec, mut buf) != 0i32 {
+            continue
+        }
+        let .Some(dec) = port_wave_abi.decode_export_rec(rec, buf.view_of()) else { continue }
+        if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR {
+            stage_code_entry(mut fn_batch, dec.dll, dec.name, dec.ordinal, dec.va)
+        } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_DATA_PTR {
+            // Note: zero-size marker exports (e.g. TurboDispatchJumpAddressEnd) are valid.
+            if dec.va != 0u64 && data_va_fits_placement_arena(pa_range, dec.va, dec.data_size) {
+                stage_w45_data_entry(mut data_batch, dec.dll, dec.name, dec.ordinal, dec.va)
+            }
+        } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FORWARD {
+            if dec.target_key is .Some(tk) {
+                stage_forward_entry(mut fwd_batch, reg, pa_range, dec.dll, dec.name, dec.ordinal, dec.target_dll, move tk)
+            }
+        }
+    }
+}
+
+/// Mirror all four wave shards' `.FnPtr`, `.DataPtr`, and `.Forward` exports
+/// plus the 53 companion ordinals into synthetic PE EAT lists.
+priv fn append_w45_mapper_exports(
+    mut lists: Map<str, Vec<port_builtin_pe.ImageExport>>,
+    reg: win32_abi_core.DllRegistry,
+    w4: u64,
+    w5a: u64,
+    w5b: u64,
+    w5c: u64,
+    pa_range: Option<(u64, u64)>,
+) needs { WaveShardFfi } {
+    let fn_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    let data_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    let fwd_batch: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    let buf = Vec.zeroed_u8(W45_STR_BUF_INIT)
+
+    stage_one_w45_shard_eat(WSHARD_4, w4, reg, pa_range, mut fn_batch, mut data_batch, mut fwd_batch, mut buf)
+    stage_one_w45_shard_eat(WSHARD_5A, w5a, reg, pa_range, mut fn_batch, mut data_batch, mut fwd_batch, mut buf)
+    stage_one_w45_shard_eat(WSHARD_5B, w5b, reg, pa_range, mut fn_batch, mut data_batch, mut fwd_batch, mut buf)
+    stage_one_w45_shard_eat(WSHARD_5C, w5c, reg, pa_range, mut fn_batch, mut data_batch, mut fwd_batch, mut buf)
+
+    // Concrete code and data exports merge before forwarders.
+    merge_dll_batch_dedup_ords(mut lists, mut fn_batch)
+    merge_dll_batch_dedup_ords(mut lists, mut data_batch)
+    merge_dll_batch_dedup_ords(mut lists, mut fwd_batch)
+    append_w45_companion_eat_ordinals(mut lists, reg)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime dispatch inside `run_w2_server` and guest-thread outcome mapping
+// ---------------------------------------------------------------------------
+
+priv fn w45_handle_for_shard(w2: W2States, sid: u8) -> u64 {
+    match sid {
+        0u8 => w2.wave4
+        1u8 => w2.wave5a
+        2u8 => w2.wave5b
+        3u8 => w2.wave5c
+        _ => 0u64
+    }
+}
+
+priv fn w45_contains_va_states(w2: W2States, sid: u8, va: u64) -> bool needs { WaveShardFfi } {
+    w45_contains_va(sid, w45_handle_for_shard(w2, sid), va)
+}
+
+priv fn w45_dispatch_in_session(
+    sid: u8,
+    h: u64,
+    req: port_wave_abi.WaveCallReq,
+    mut reply: port_wave_abi.WaveCallReply,
+) -> i32 needs { WaveShardFfi } {
+    match sid {
+        0u8 => Wave4Ffi.dispatch(h, req, mut reply)
+        1u8 => Wave5aFfi.dispatch(h, req, mut reply)
+        2u8 => Wave5bFfi.dispatch(h, req, mut reply)
+        3u8 => Wave5cFfi.dispatch(h, req, mut reply)
+        _ => -1i32
+    }
+}
+
+priv fn dispatch_wave_shard_handle(
+    sid: u8,
+    h: u64,
+    va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0_lo: u64, x0_hi: u64,
+    x1_lo: u64, x1_hi: u64,
+    x2_lo: u64, x2_hi: u64,
+    x3_lo: u64, x3_hi: u64,
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, WaveShardFfi } {
+    let name = w45_shard_name(sid)
+    if h == 0u64 {
+        return .InitFail(name)
+    }
+    let req = port_wave_abi.WaveCallReq {
+        va, rcx, rdx, r8, r9, rsp,
+        xmm0_lo: x0_lo, xmm0_hi: x0_hi,
+        xmm1_lo: x1_lo, xmm1_hi: x1_hi,
+        xmm2_lo: x2_lo, xmm2_hi: x2_hi,
+        xmm3_lo: x3_lo, xmm3_hi: x3_hi,
+    }
+    port_wave_abi.fill_req_tls(mut req)
+    let reply = port_wave_abi.WaveCallReply.unhandled()
+
+    let _ = w45_thread_enter(sid)
+    let has_va = w45_contains_va_in_session(sid, h, va)
+    let ctrap = w45_last_trap_code(sid)
+    if ctrap != 0i32 {
+        w45_thread_leave(sid)
+        return .Fault { code: EXIT_FAULT.to_u32(), reason: "$name trap $ctrap in contains_va" }
+    }
+    if has_va == 0u32 {
+        w45_thread_leave(sid)
+        return .NotFound
+    }
+    let rc = w45_dispatch_in_session(sid, h, req, mut reply)
+    let trap = w45_last_trap_code(sid)
+    w45_thread_leave(sid)
+
+    if trap != 0i32 {
+        return .Fault { code: EXIT_FAULT.to_u32(), reason: "$name trap $trap" }
+    }
+    if rc == port_wave_abi.WAVE_DISPATCH_BUSY {
+        return .Busy(name)
+    }
+    if rc != port_wave_abi.WAVE_DISPATCH_OK {
+        return .Fault { code: EXIT_FAULT.to_u32(), reason: "$name dispatch rc=$rc" }
+    }
+    port_wave_abi.apply_reply_tls_sync_teb(reply)
+    match reply.status {
+        0u32 => .NotFound
+        1u32 => .Continue(reply.rax)
+        2u32 => .ContinueXmm128 { rax: reply.rax, xmm0_lo: reply.xmm0_lo, xmm0_hi: reply.xmm0_hi }
+        3u32 => .ExitProcess { code: reply.exit_code, label: name }
+        4u32 => .Raise4 {
+            code: reply.exc_code
+            flags: reply.exc_flags
+            nargs: reply.exc_nargs
+            a0: reply.exc_arg0
+            a1: reply.exc_arg1
+            a2: reply.exc_arg2
+            a3: reply.exc_arg3
+        }
+        5u32 => .Fault { code: reply.exit_code, reason: "$name fault (${reply.exit_code})" }
+        other => .Fault { code: EXIT_FAULT.to_u32(), reason: "$name invalid reply status $other" }
+    }
+}
+
+priv fn dispatch_w45_states(
+    w2: W2States,
+    slot: u64,
+    va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    x0_lo: u64, x0_hi: u64,
+    x1_lo: u64, x1_hi: u64,
+    x2_lo: u64, x2_hi: u64,
+    x3_lo: u64, x3_hi: u64,
+) -> W2CallOutcome needs { port_guest_mem.GuestMemSys, WaveShardFfi } {
+    let .Some(sid) = wave_shard_for_slot(slot) else { return .NotFound }
+    let h = w45_handle_for_shard(w2, sid)
+    dispatch_wave_shard_handle(
+        sid, h, va, rcx, rdx, r8, r9, rsp,
+        x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi,
+    )
+}
+
+priv fn w45_fault_action(code: u32, move reason: str) -> DispatchAction {
+    let lo = (code & 0xFFu32).to_u8()
+    let exit_code = if lo == 0u8 { EXIT_FAULT } else { lo }
+    .Stop(.Fault { exit_code, reason: move reason })
+}
+
+priv fn w45_raise4(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    nargs: u32,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let ea: [u64; 15] = [0u64; 15]
+    ea[0] = a0
+    ea[1] = a1
+    ea[2] = a2
+    ea[3] = a3
+    let capped = if nargs > 4u32 { 4u32 } else { nargs }
+    provide { RunnerGuestDispatch(h) } {
+        dispatch_guest_exception(h, mut cpu, code, flags, capped, ea)
+    }
+}
+
+priv fn dispatch_w45_shard_target(
+    h: RunnerHandle,
+    target: DispatchTarget,
+    _sid: u8,
+    va: u64,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let (x0_lo, x0_hi) = cpu.xmm_get(0u8)
+    let (x1_lo, x1_hi) = cpu.xmm_get(1u8)
+    let (x2_lo, x2_hi) = cpu.xmm_get(2u8)
+    let (x3_lo, x3_hi) = cpu.xmm_get(3u8)
+    let slot = w2_slot_of(va)
+    match W2Dispatch.call_w2_shard(
+        slot, va, rcx, rdx, r8, r9, rsp,
+        x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi,
+    ) {
+        .Continue(rax) => .Continue { rax }
+        .ContinueXmm { rax, xmm0 } => finish_xmm_result(mut cpu, rax, xmm0, true)
+        .ContinueXmm128 { rax, xmm0_lo, xmm0_hi } => {
+            cpu.xmm_set(0u8, xmm0_lo, xmm0_hi)
+            .Continue { rax }
+        }
+        .Raise { code, flags, nargs, a0, a1 } => w2_raise_exception(h, mut cpu, code, flags, nargs, a0, a1)
+        .Raise4 { code, flags, nargs, a0, a1, a2, a3 } => w45_raise4(h, mut cpu, code, flags, nargs, a0, a1, a2, a3)
+        .ExitProcess { code, label } => w2_exit_process(h, code, label)
+        .ExitThread(code) => w2_exit_thread(code)
+        .FailFast { code, label } => w2_fail_fast(h, code, label)
+        .Fault { code, reason } => w45_fault_action(code, move reason)
+        .InitFail(pkg) => w2_init_fail(pkg)
+        .Busy(pkg) => w2_busy(pkg)
+        .NotFound => finish_opt_u64(h, target, .None)
+    }
+}

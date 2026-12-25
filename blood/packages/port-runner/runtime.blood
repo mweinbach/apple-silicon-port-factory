@@ -117,6 +117,10 @@ pub bundle RunnerHostServices = {
     x86_jit_exec.JitExecSyms,
     x86_eh.EhCallbackSyms,
     RunnerSyms,
+    Wave4Ffi,
+    Wave5aFfi,
+    Wave5bFfi,
+    Wave5cFfi,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -8674,7 +8678,29 @@ priv fn run_guest_call_jit(
             }
             .MemFault { rip, err, stats } => {
                 record_runner_steps(h, stats.steps)
-                if RunnerJitObs.take_hw_fault() is .Some(hw) {
+                let hw_opt = RunnerJitObs.take_hw_fault()
+                let is_fetch_at_rip = match hw_opt {
+                    .Some(hw) => hw.guest_rip == rip && !hw.is_write && hw.fault_addr == rip
+                    .None => true
+                }
+                if is_fetch_at_rip && resolve_w_shard_dispatch_va(rip) is .Some(.WShard(sid, _)) {
+                    let already_hooked = !held_slot.is_empty() && held_slot[0].eng.hooks.is_host_target(rip)
+                    release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                    if !already_hooked && W2Dispatch.call_w2_shard_contains(sid, rip) {
+                        let new_len = with_meta(h) { mut m =>
+                            m.hook_vas.push(rip)
+                            m.hook_dirty = true
+                            m.hook_vas.len()
+                        }
+                        std.sync.Shared.with(h.inner) { ri =>
+                            ri.atomics.hooks_len.store(new_len, .Release)
+                            ri.atomics.hook_dirty.store(1u32, .Release)
+                        }
+                        cpu.rip = rip
+                        continue
+                    }
+                }
+                if hw_opt is .Some(hw) {
                     cpu.rip = hw.guest_rip
                     release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                     let extra_steps: u64 = 0u64
@@ -10552,6 +10578,11 @@ priv fn run_config_inner(
     defer destroy_w2_init_bundle(mut w2_bundle)
     register_w3_exports(mut mapper.registry)
     init_and_register_w_direct(pa_range, mut mapper.registry, mut w2_bundle)
+    if !init_and_register_w45(pa_range, mut mapper.registry, mut w2_bundle) {
+        let _ = (try mapper.unload_all()).is_ok()
+        emit_stderr_line("error: failed to initialize W4-W5 wave shards")
+        return RunOutput.with_code(EXIT_ERROR, "wave shard init error")
+    }
     let (forwards_rows, wine_rows, tsv_builtin_dlls) = load_registry_tsv_tables(mut mapper.registry, env.repo_root, verbose)
     reg_summary.forwards_rows = forwards_rows
     reg_summary.wine_rows = wine_rows
@@ -10593,6 +10624,7 @@ priv fn run_config_inner(
     append_w2_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.data_entries.view_of(), pa_range)
     append_w3_mapper_exports(mut builtin_lists, mapper.registry, pa_range)
     append_w_direct_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.direct_data_entries.view_of(), pa_range)
+    append_w45_mapper_exports(mut builtin_lists, mapper.registry, w2_bundle.wave4, w2_bundle.wave5a, w2_bundle.wave5b, w2_bundle.wave5c, pa_range)
     flush_builtin_export_lists(mut mapper, mut builtin_lists)
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
@@ -11012,6 +11044,11 @@ priv fn run_config_inner(
         if !was_sig_installed {
             let _ = (try port_signals.restore()).is_ok()
         }
+    }
+    if !register_w45_probe_bounds() {
+        close_and_drop_spawn_ch(move spawn_ch)
+        emit_stderr_line("error: failed to register W4-W5 wave shard probe bounds")
+        return RunOutput.with_code(EXIT_ERROR, "wave shard probe bounds error")
     }
 
     let can_use_lse2 = host_has_lse2_tso() && port_signals.is_installed()

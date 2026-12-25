@@ -30,6 +30,10 @@ priv struct W2InitBundle {
     crt_residual: Option<win32_crt_residual_ext.CrtResidualState>
     crypto_sec_2: Option<win32_t3_crypto_sec_2.Win32T3CryptoSec2State>
     crypto_sec_3: Option<win32_t3_crypto_sec_3.Win32T3CryptoSec3State>
+    wave4: u64
+    wave5a: u64
+    wave5b: u64
+    wave5c: u64
     data_entries: Vec<W2DataEntry>
     direct_data_entries: Vec<W2DataEntry>
 }
@@ -43,12 +47,21 @@ priv fn empty_w2_init_bundle() -> W2InitBundle {
         crt_residual: .None
         crypto_sec_2: .None
         crypto_sec_3: .None
+        wave4: 0u64
+        wave5a: 0u64
+        wave5b: 0u64
+        wave5c: 0u64
         data_entries: []
         direct_data_entries: []
     }
 }
 
-priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, WaveShardFfi } {
+    destroy_w45_handles(b.wave4, b.wave5a, b.wave5b, b.wave5c)
+    b.wave4 = 0u64
+    b.wave5a = 0u64
+    b.wave5b = 0u64
+    b.wave5c = 0u64
     if std.mem.take(mut b.crypto_sec_3) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.crypto_sec_2) is .Some(st) { st.destroy() }
     if std.mem.take(mut b.crt_residual) is .Some(st) { st.destroy() }
@@ -60,7 +73,7 @@ priv fn destroy_w2_init_bundle(mut b: W2InitBundle) needs { port_guest_mem.Guest
     b.data_entries.clear()
 }
 
-priv fn close_w2_init_mutex(move m: std.sync.Mutex<W2InitBundle>) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+priv fn close_w2_init_mutex(move m: std.sync.Mutex<W2InitBundle>) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, WaveShardFfi } {
     let b = std.sync.Mutex.into_inner(move m)
     destroy_w2_init_bundle(mut b)
 }
@@ -128,12 +141,18 @@ priv struct W2States {
     g1: W2Group1
     g2: W2Group2
     g3: W2Group3
+    wave4: u64
+    wave5a: u64
+    wave5b: u64
+    wave5c: u64
 }
 
 priv fn new_w2_states(move b: W2InitBundle) -> W2States {
     let W2InitBundle {
         gdi32_a, rpcrt4_core, rpcrt4_b, ntdll_core, crt_residual: _,
-        crypto_sec_2: _, crypto_sec_3: _, data_entries: _, direct_data_entries: _,
+        crypto_sec_2: _, crypto_sec_3: _,
+        wave4, wave5a, wave5b, wave5c,
+        data_entries: _, direct_data_entries: _,
     } = b
     let v_gdi32_a: Vec<win32_gdi32_a.Gdi32AState> = []
     if move gdi32_a is .Some(s) { v_gdi32_a.push(move s) }
@@ -194,6 +213,10 @@ priv fn new_w2_states(move b: W2InitBundle) -> W2States {
             user32_e: []
             vulkan_compute: []
         }
+        wave4
+        wave5a
+        wave5b
+        wave5c
     }
 }
 
@@ -263,10 +286,13 @@ priv fn destroy_w2_states(mut w: W2States) needs { port_guest_mem.GuestMemSys } 
 priv enum W2CallOutcome {
     Continue(u64)
     ContinueXmm { rax: u64, xmm0: u64 }
+    ContinueXmm128 { rax: u64, xmm0_lo: u64, xmm0_hi: u64 }
     Raise { code: u32, flags: u32, nargs: u32, a0: u64, a1: u64 }
+    Raise4 { code: u32, flags: u32, nargs: u32, a0: u64, a1: u64, a2: u64, a3: u64 }
     ExitProcess { code: u32, label: str }
     ExitThread(u32)
     FailFast { code: u32, label: str }
+    Fault { code: u32, reason: str }
     InitFail(str)
     Busy(str)
     NotFound
@@ -296,9 +322,13 @@ priv linear struct W2CallReq {
     r9: u64
     rsp: u64
     x0: u64
+    x0_hi: u64
     x1: u64
+    x1_hi: u64
     x2: u64
+    x2_hi: u64
     x3: u64
+    x3_hi: u64
     rax_in: u64
     stack_limit: u64
     teb: u64
@@ -311,7 +341,8 @@ priv linear struct W2CallReq {
 priv fn drop_w2_call_req(move r: W2CallReq) {
     let W2CallReq {
         slot: _, va: _, rcx: _, rdx: _, r8: _, r9: _, rsp: _,
-        x0: _, x1: _, x2: _, x3: _, rax_in: _, stack_limit: _,
+        x0: _, x0_hi: _, x1: _, x1_hi: _, x2: _, x2_hi: _, x3: _, x3_hi: _,
+        rax_in: _, stack_limit: _,
         teb: _, cur_cpu: _, call_ctx: _, last_err: _, reply,
     } = r
     std.sync.Sink.close(reply)
@@ -334,6 +365,13 @@ priv service W2Dispatch default W2Dispatch.Empty {
         x0: u64, x1: u64, x2: u64, x3: u64,
         rax_in: u64, stack_limit: u64,
     ) -> W2CallOutcome
+    fn call_w2_shard(
+        slot: u64, va: u64,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0_lo: u64, x0_hi: u64, x1_lo: u64, x1_hi: u64,
+        x2_lo: u64, x2_hi: u64, x3_lo: u64, x3_hi: u64,
+    ) -> W2CallOutcome
+    fn call_w2_shard_contains(sid: u8, va: u64) -> bool
 }
 
 priv layer W2Dispatch.Empty: W2Dispatch {
@@ -345,6 +383,17 @@ priv layer W2Dispatch.Empty: W2Dispatch {
     ) -> W2CallOutcome {
         .InitFail("w2-dispatch-uninitialized")
     }
+    fn call_w2_shard(
+        _slot: u64, _va: u64,
+        _rcx: u64, _rdx: u64, _r8: u64, _r9: u64, _rsp: u64,
+        _x0_lo: u64, _x0_hi: u64, _x1_lo: u64, _x1_hi: u64,
+        _x2_lo: u64, _x2_hi: u64, _x3_lo: u64, _x3_hi: u64,
+    ) -> W2CallOutcome {
+        .InitFail("w2-dispatch-uninitialized")
+    }
+    fn call_w2_shard_contains(_sid: u8, _va: u64) -> bool {
+        false
+    }
 }
 
 priv fn release_w2_sink(move s: std.sync.Sink<W2CallReq>) {
@@ -355,14 +404,16 @@ priv fn w2_dispatch_send_recv(
     tx: std.sync.Sink<W2CallReq>,
     slot: u64, va: u64,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-    x0: u64, x1: u64, x2: u64, x3: u64,
+    x0: u64, x0_hi: u64, x1: u64, x1_hi: u64,
+    x2: u64, x2_hi: u64, x3: u64, x3_hi: u64,
     rax_in: u64, stack_limit: u64,
 ) -> W2CallOutcome needs { port_guest_mem.GuestMemSys } {
     let rch: std.sync.Channel<W2CallReply> = std.sync.Channel.new(1u64)
     let rtx = rch.sink()
     let req = W2CallReq {
         slot, va, rcx, rdx, r8, r9, rsp,
-        x0, x1, x2, x3, rax_in, stack_limit,
+        x0, x0_hi, x1, x1_hi, x2, x2_hi, x3, x3_hi,
+        rax_in, stack_limit,
         teb: win32_rt_base.tls_get_teb()
         cur_cpu: win32_rt_base.tls_get_cur_cpu()
         call_ctx: win32_rt_base.tls_get_call_ctx()
@@ -401,6 +452,18 @@ priv layer W2DispatchLive(
         x0: u64, x1: u64, x2: u64, x3: u64,
         rax_in: u64, stack_limit: u64,
     ) -> W2CallOutcome {
-        w2_dispatch_send_recv(tx, slot, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, rax_in, stack_limit)
+        w2_dispatch_send_recv(tx, slot, va, rcx, rdx, r8, r9, rsp, x0, 0u64, x1, 0u64, x2, 0u64, x3, 0u64, rax_in, stack_limit)
+    }
+    fn call_w2_shard(
+        slot: u64, va: u64,
+        rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+        x0_lo: u64, x0_hi: u64, x1_lo: u64, x1_hi: u64,
+        x2_lo: u64, x2_hi: u64, x3_lo: u64, x3_hi: u64,
+    ) -> W2CallOutcome {
+        w2_dispatch_send_recv(tx, slot, va, rcx, rdx, r8, r9, rsp, x0_lo, x0_hi, x1_lo, x1_hi, x2_lo, x2_hi, x3_lo, x3_hi, 0u64, 0u64)
+    }
+    fn call_w2_shard_contains(sid: u8, va: u64) -> bool {
+        let qslot = W2_SLOT_SHARD_CONTAINS_FLAG | (sid.to_u64() & 0x3u64)
+        w2_dispatch_send_recv(tx, qslot, va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) is .Continue(1u64)
     }
 }
