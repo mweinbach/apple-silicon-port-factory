@@ -26,7 +26,7 @@ priv const IMRE_FLAG_FLUSH_PREFIX: u32 = 1u32
 // `stack75.rs`: `*FromStack`, `IsLocalAddress`, `NhpGetInterfaceIndexFromStack`
 // ---------------------------------------------------------------------------
 
-priv fn check_stack_table_buf(table_va: u64, size: u32) -> Result<u64, u32> needs { IphlpapiExtHost } {
+priv fn check_stack_table_buf(table_va: u64, size: u32) -> Result<u64, u32> needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     let eff: u64 = if size == 0u32 { 1u64 } else { size.to_u64() }
     if table_va == 0u64 || !guest_writable(table_va, eff) { return .Err(ERROR_INVALID_PARAMETER) }
     if size < 4u32 { return .Err(ERROR_MORE_DATA) }
@@ -39,7 +39,7 @@ priv fn copy_whole_table_from_stack(
     size: u32,
     order: i32,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let avail = match check_stack_table_buf(table_va, size) {
         .Ok(n) => n
         .Err(e) => return e
@@ -82,7 +82,7 @@ pub fn allocate_and_get_arp_ent_table_from_stack(
     heap: u64,
     alloc_flags: u32,
     realloc_flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(table_va, 8u64)
         || !guest_writable(count_va, 4u64)
         || spans_overlap(table_va, 8u64, count_va, 4u64)
@@ -141,7 +141,7 @@ pub fn get_best_interface_from_stack(
     st: IphlpapiExtState,
     dest_addr: u32,
     best_if_index_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(best_if_index_va, 4u64) { return ERROR_INVALID_PARAMETER }
     match netio_best_interface_v4(st, dest_addr) {
         .Ok(idx) => {
@@ -157,27 +157,27 @@ pub fn get_best_route_from_stack(
     dest_addr: u32,
     source_addr: u32,
     best_route_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(best_route_va, MIB_IPFORWARDROW_SIZE) { return ERROR_INVALID_PARAMETER }
     get_best_route(st, dest_addr, source_addr, best_route_va)
 }
 
-pub fn get_icmp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_icmp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(stats_va, MIB_ICMP_SIZE) { return ERROR_INVALID_PARAMETER }
     get_icmp_statistics(stats_va)
 }
 
-pub fn get_ip_stats_from_stack(st: IphlpapiExtState, stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_ip_stats_from_stack(st: IphlpapiExtState, stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(stats_va, MIB_IPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
     get_ip_statistics(st, stats_va)
 }
 
-pub fn get_tcp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(stats_va, MIB_TCPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
     get_tcp_statistics(stats_va)
 }
 
-pub fn get_udp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_udp_stats_from_stack(stats_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(stats_va, MIB_UDPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
     get_udp_statistics(stats_va)
 }
@@ -187,7 +187,7 @@ pub fn get_if_entry_from_stack(
     row_va: u64,
     adapter_index: u32,
     _force_update: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(row_va, MIB_IFROW_SIZE) { return ERROR_INVALID_PARAMETER }
     let iface = match find_iface_by_index(st, adapter_index, ERROR_INVALID_DATA) {
         .Ok(i) => move i
@@ -205,7 +205,7 @@ pub fn get_if_table_from_stack(
     size: u32,
     order: i32,
     _force_update: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let avail = match check_stack_table_buf(table_va, size) {
         .Ok(n) => n
         .Err(e) => return e
@@ -242,7 +242,7 @@ pub fn get_if_table_from_stack(
     if truncated { ERROR_MORE_DATA } else { ERROR_SUCCESS }
 }
 
-pub fn get_ip_addr_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_ip_addr_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_IPADDR)
 }
 
@@ -251,7 +251,7 @@ pub fn get_ip_forward_table_from_stack(
     table_va: u64,
     size: u32,
     order: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let avail = match check_stack_table_buf(table_va, size) {
         .Ok(n) => n
         .Err(e) => return e
@@ -285,7 +285,7 @@ pub fn get_ip_net_table_from_stack(
     size: u32,
     order: i32,
     _force_update: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let avail = match check_stack_table_buf(table_va, size) {
         .Ok(n) => n
         .Err(e) => return e
@@ -343,11 +343,11 @@ pub fn get_ip_net_table_from_stack(
     if truncated { ERROR_MORE_DATA } else { ERROR_SUCCESS }
 }
 
-pub fn get_tcp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_TCP)
 }
 
-pub fn get_udp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_udp_table_from_stack(st: IphlpapiExtState, t: u64, sz: u32, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     copy_whole_table_from_stack(st, t, sz, o, LEGACY_TBL_UDP)
 }
 
@@ -355,7 +355,7 @@ pub fn nhp_get_interface_index_from_stack(
     st: IphlpapiExtState,
     name_va: u64,
     index_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !guest_writable(index_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let .Some(text) = guest_read_wstr_strict(name_va, NHP_IF_NAME_MAX_CHARS + 1u64) else {
         return ERROR_INVALID_PARAMETER
@@ -387,7 +387,7 @@ priv fn allocate_internal_table(
     flags: u32,
     row_size: u32,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if table_out_va == 0u64 || !guest_writable(table_out_va, 8u64) || heap == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -427,22 +427,22 @@ priv fn allocate_internal_table(
     ERROR_SUCCESS
 }
 
-pub fn internal_get_if_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_if_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_IFROW_SIZE), LEGACY_TBL_IF)
 }
-pub fn internal_get_ip_addr_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_ip_addr_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_IPADDRROW_SIZE), LEGACY_TBL_IPADDR)
 }
-pub fn internal_get_ip_forward_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_ip_forward_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_IPFORWARDROW_SIZE), LEGACY_TBL_IPFORWARD)
 }
-pub fn internal_get_ip_net_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_ip_net_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_IPNETROW_SIZE), LEGACY_TBL_IPNET)
 }
-pub fn internal_get_tcp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_tcp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_TCPROW_SIZE), LEGACY_TBL_TCP)
 }
-pub fn internal_get_udp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_get_udp_table(st: IphlpapiExtState, t: u64, h: u64, f: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_internal_table(st, t, h, f, low_u32(MIB_UDPROW_SIZE), LEGACY_TBL_UDP)
 }
 
@@ -535,7 +535,7 @@ pub fn set_if_entry_to_stack(
     mut st: IphlpapiExtState,
     row_va: u64,
     _force_update: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(row_va, IF_ENTRY_STACK_READ_BYTES) { return ERROR_INVALID_PARAMETER }
     let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(status) = guest_rd_u32(row_va + 0x21Cu64) else { return ERROR_INVALID_PARAMETER }
@@ -554,7 +554,7 @@ pub fn set_if_entry_to_stack(
 pub fn set_ip_route_entry_to_stack(
     mut st: IphlpapiExtState,
     entry_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(entry_va, IP_ROUTE_ENTRY_SIZE) { return ERROR_INVALID_PARAMETER }
     let raw: [u8; 52] = [0u8; 52]
     if !guest_rd_bytes_into(entry_va, mut raw) { return ERROR_INVALID_PARAMETER }
@@ -564,7 +564,7 @@ pub fn set_ip_route_entry_to_stack(
 pub fn set_ip_forward_entry_to_stack(
     mut st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(row_va, MIB_IPFORWARDROW_SIZE) { return ERROR_INVALID_PARAMETER }
     let raw: [u8; 56] = [0u8; 56]
     if !guest_rd_bytes_into(row_va, mut raw) { return ERROR_INVALID_PARAMETER }
@@ -581,7 +581,7 @@ pub fn set_ip_net_entry_to_stack(
     mut st: IphlpapiExtState,
     arp_va: u64,
     _force_update: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(arp_va, MIB_IPNETROW_SIZE) { return ERROR_INVALID_PARAMETER }
     let raw: [u8; 24] = [0u8; 24]
     if !guest_rd_bytes_into(arp_va, mut raw) { return ERROR_INVALID_PARAMETER }
@@ -613,19 +613,19 @@ pub fn set_ip_net_entry_to_stack(
 pub fn set_ip_stats_to_stack(
     mut st: IphlpapiExtState,
     stats_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(stats_va, MIB_IPSTATS_SIZE) { return ERROR_INVALID_PARAMETER }
     set_ip_statistics(mut st, stats_va)
 }
 
-pub fn set_tcp_entry_to_stack(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn set_tcp_entry_to_stack(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     set_tcp_entry(row_va)
 }
 
 pub fn set_route_with_ref(
     mut st: IphlpapiExtState,
     entry_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(entry_va, IP_ROUTE_ENTRY_SIZE) { return ERROR_INVALID_PARAMETER }
     let raw: [u8; 52] = [0u8; 52]
     if !guest_rd_bytes_into(entry_va, mut raw) { return ERROR_INVALID_PARAMETER }
@@ -650,7 +650,7 @@ pub fn set_block_routes(
     block_va: u64,
     out_len_va: u64,
     statuses_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_len_va == 0u64 || checked_add64(out_len_va, 4u64).is_none() {
         return ERROR_INVALID_PARAMETER
     }
@@ -705,7 +705,7 @@ pub fn set_block_routes(
 pub fn set_ip_multihop_route_entry_to_stack(
     mut st: IphlpapiExtState,
     entry_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if entry_va == 0u64 || !guest_readable(entry_va, MULTIHOP_MIN_SIZE) {
         return ERROR_INVALID_PARAMETER
     }

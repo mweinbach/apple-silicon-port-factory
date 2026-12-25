@@ -1078,6 +1078,8 @@ priv fn clone_descriptor_writes_for_set(
         for j in 0u64..w.images.len() { imgs.push(w.images[j]) }
         let tvs: Vec<vulkan_types.VkBufferView> = Vec.with_capacity(w.texel_buffer_views.len())
         for j in 0u64..w.texel_buffer_views.len() { tvs.push(w.texel_buffer_views[j]) }
+        let accels: Vec<vulkan_resources.DescriptorAccelInfo> = Vec.with_capacity(w.acceleration_structures.len())
+        for j in 0u64..w.acceleration_structures.len() { accels.push(w.acceleration_structures[j]) }
         out.push(vulkan_resources.DescriptorWrite {
             dst_set: dst_set
             dst_binding: w.dst_binding
@@ -1086,6 +1088,7 @@ priv fn clone_descriptor_writes_for_set(
             buffers: move bufs
             images: move imgs
             texel_buffer_views: move tvs
+            acceleration_structures: move accels
         })
     }
     out
@@ -2945,7 +2948,7 @@ priv fn ext_encode_ext_cmd(
             } else if ctx.compute_enc is .Some(ce) {
                 try { port_metal4.encoder_insert_debug_signpost(ce.handle(), safe)? } catch { e => fail .Metal(e) }
             } else {
-                cb_insert_debug_signpost_emulated(ctx.cb, safe)?
+                try { ctx.cb.insert_debug_signpost(safe)? } catch { e => fail .Metal(e) }
             }
         }
         .TraceRays { pipeline, width, height, depth } => {
@@ -2989,6 +2992,7 @@ priv fn ext_retain_descriptor_set_resources(
         if !e.buffer_mtl.is_null() { keep_alive.push(port_metal4.retain(e.buffer_mtl.handle())) }
         if !e.texture_mtl.is_null() { keep_alive.push(port_metal4.retain(e.texture_mtl.handle())) }
         if !e.sampler_mtl.is_null() { keep_alive.push(port_metal4.retain(e.sampler_mtl.handle())) }
+        if !e.accel_mtl.is_null() { keep_alive.push(port_metal4.retain(e.accel_mtl)) }
     }
 }
 
@@ -4676,9 +4680,10 @@ pub fn ext_device_extensions() -> Vec<vulkan_resources.ExtensionInfo> {
 }
 
 /// Return device extensions backed by `vulkan_ext` on `dev`, adding
-/// `VK_KHR_acceleration_structure` strictly when `dev.supports_raytracing()` is true
-/// (never hardcoded). `VK_KHR_ray_tracing_pipeline`, `VK_KHR_ray_query`,
-/// `VK_KHR_deferred_host_operations`, `VK_EXT_mesh_shader`, and
+/// `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` strictly when
+/// `dev.supports_raytracing()` is true (matching
+/// `vulkan_resources.vk_physical_device_supports_raytracing`, never hardcoded).
+/// `VK_KHR_ray_tracing_pipeline`, `VK_EXT_mesh_shader`, and
 /// `VK_EXT_transform_feedback` remain omitted until full Vulkan-spec lowering lands.
 pub fn ext_device_extensions_for_device(
     dev: port_metal4.Device,
@@ -4686,6 +4691,7 @@ pub fn ext_device_extensions_for_device(
     let out = ext_device_extensions()
     if dev.supports_raytracing() {
         out.push(vulkan_resources.ExtensionInfo { name: "VK_KHR_acceleration_structure", spec_version: 13 })
+        out.push(vulkan_resources.ExtensionInfo { name: "VK_KHR_ray_query", spec_version: 1 })
     }
     out
 }

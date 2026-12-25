@@ -416,9 +416,7 @@ pub layer Kernel32FHost.Unavailable: Kernel32FHost {
     fn heap_free(_ptr: u64) -> bool { false }
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
-    fn vm_first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
-        if len == 0u64 { .None } else { .Some(addr) }
-    }
+    fn vm_first_inaccessible(_addr: u64, _len: u64, _write: bool) -> Option<u64> { .None }
     fn safe_read(_addr: u64, _len: u64) -> Option<Vec<u8>> { .None }
     fn string_page_prefix(_addr: u64, _max_len: u64) -> Vec<u8> { Vec.new() }
 
@@ -617,7 +615,8 @@ pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.G
     let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
     let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
     let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
-    guest_read_u64(addr)
+    if !checked_va_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
 }
 
 pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {

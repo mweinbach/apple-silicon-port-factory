@@ -724,115 +724,127 @@ pub fn guest_span_ok(addr: u64, len: u64) -> bool {
     checked_add64(addr, len).is_some()
 }
 
-pub fn guest_probe(addr: u64, len: u64, write: bool) -> bool needs { IphlpapiExtHost } {
+pub fn guest_probe(addr: u64, len: u64, write: bool) -> bool needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    if addr == 0u64 { return false }
-    if checked_add64(addr, len).is_none() { return false }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
     match IphlpapiExtHost.probe_guest(addr, len, write) {
         .Some(ok) => ok
-        .None => true
+        .None => probe_guest_span(addr, len, write)
     }
 }
 
-pub fn guest_readable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost } {
+pub fn guest_readable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return false }
-    let eff = if len == 0u64 { 1u64 } else { len }
-    guest_probe(addr, eff, false)
+    guest_probe(addr, if len == 0u64 { 1u64 } else { len }, false)
 }
 
-pub fn guest_writable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost } {
+pub fn guest_writable(addr: u64, len: u64) -> bool needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return false }
-    let eff = if len == 0u64 { 1u64 } else { len }
-    guest_probe(addr, eff, true)
+    guest_probe(addr, if len == 0u64 { 1u64 } else { len }, true)
 }
 
 /// Probe `addr..addr+len`, distinguishing null (`ERROR_INVALID_PARAMETER`) from
-/// an explicit host probe failure (`ERROR_NOACCESS`).
-pub fn guest_probe_strict(addr: u64, len: u64, write: bool) -> u32 needs { IphlpapiExtHost } {
+/// an explicit host or `GuestIo` probe failure (`ERROR_NOACCESS`).
+pub fn guest_probe_strict(addr: u64, len: u64, write: bool) -> u32 needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return ERROR_INVALID_PARAMETER }
     if len == 0u64 { return ERROR_SUCCESS }
     if checked_add64(addr, len).is_none() { return ERROR_NOACCESS }
     match IphlpapiExtHost.probe_guest(addr, len, write) {
         .Some(false) => ERROR_NOACCESS
-        _ => ERROR_SUCCESS
+        .Some(true) => ERROR_SUCCESS
+        .None => if probe_guest_span(addr, len, write) { ERROR_SUCCESS } else { ERROR_NOACCESS }
     }
 }
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    let b: [u8; 1] = [0u8; 1]
+    if !guest_rd_bytes_into(addr, mut b) { return .None }
+    .Some(b[0u64])
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    let b: [u8; 2] = [0u8; 2]
+    if !guest_rd_bytes_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    let b: [u8; 4] = [0u8; 4]
+    if !guest_rd_bytes_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u32_le(b, 0u64))
 }
 
-pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     .Some(guest_rd_u32(addr)?.cast_signed())
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    let b: [u8; 8] = [0u8; 8]
+    if !guest_rd_bytes_into(addr, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
 }
 
-pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-    true
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    let b: [u8; 1] = [v]
+    guest_wr_bytes(addr, b)
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-    true
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    let b: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(addr, b)
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(addr, b)
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(addr, b)
 }
 
-pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    if !guest_span_ok(addr, len) { return false }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+    if !probe_guest_span(addr, len, true) { return false }
+    let cap = u64_min(len, 4096u64)
+    let zeros = std.bytes.Bytes.zeroed(cap)
+    let done: u64 = 0u64
+    while done < len {
+        let chunk = u64_min(len - done, cap)
+        let ok = if chunk == cap {
+            win32_rt_base.GuestIo.write_from(addr + done, zeros.view_of())
+        } else {
+            win32_rt_base.GuestIo.write_from(addr + done, std.bytes.Bytes.zeroed(chunk).view_of())
+        }
+        if !ok { return false }
+        done += chunk
+    }
+    true
 }
 
-pub fn guest_rd_bytes_into(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_bytes_into(addr: u64, mut dst: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     let n = dst.len()
     if n == 0u64 { return true }
-    if !guest_span_ok(addr, n) { return false }
-    (try port_guest_mem.read_into(addr, mut dst)).is_ok()
+    guest_span_ok(addr, n) && win32_rt_base.GuestIo.read_into(addr, mut dst)
 }
 
-pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     let n = data.len()
     if n == 0u64 { return true }
-    if !guest_span_ok(addr, n) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+    guest_span_ok(addr, n) && win32_rt_base.GuestIo.write_from(addr, data)
 }
 
-pub fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { win32_rt_base.GuestIo } {
     let buf: [u8; 16] = [0u8; 16]
     if !guest_rd_bytes_into(addr, mut buf) { return .None }
     .Some(port_bytes.Guid.from_le_bytes(buf))
 }
 
-pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_bytes(addr, g.to_le_bytes())
 }
 
@@ -842,19 +854,14 @@ pub fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_m
 pub fn guest_read_cstr_bounded(
     addr: u64,
     max_units: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Result<Vec<u8>, u32> needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
-    let out = std.bytes.Bytes.new()
-    for i in 0u64..max_units {
-        let .Some(cur) = checked_add64(addr, i) else { return .Err(ERROR_INVALID_PARAMETER) }
-        if !guest_probe(cur, 1u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
-        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
-        if b == 0u8 {
-            return .Ok(std.bytes.Bytes.into_vec(move out))
-        }
-        out.push_byte(b)
+    if max_units == 0u64 { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    if win32_rt_base.GuestIo.read_cstr_z(addr, 1u64, max_units) is .Some(raw) {
+        if !guest_probe(addr, raw.len() + 1u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
+        return .Ok(move raw)
     }
-    .Err(ERROR_INSUFFICIENT_BUFFER)
+    if guest_probe(addr, max_units, false) { .Err(ERROR_INSUFFICIENT_BUFFER) } else { .Err(ERROR_INVALID_PARAMETER) }
 }
 
 /// Read a NUL-terminated UTF-16LE string inspecting at most `max_units` code units (incl. NUL).
@@ -862,32 +869,32 @@ pub fn guest_read_cstr_bounded(
 pub fn guest_read_wstr_strict(
     addr: u64,
     max_units: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
-    if addr == 0u64 { return .None }
-    let raw = std.bytes.Bytes.new()
-    for i in 0u64..max_units {
-        let off = checked_mul64(i, 2u64)?
-        let cur = checked_add64(addr, off)?
-        if !guest_probe(cur, 2u64, false) { return .None }
-        let u = port_guest_mem.GuestMemSys.rd_u16(cur)
-        if u == 0u16 {
-            return (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
-        }
-        raw.push_u16_le(u)
-    }
-    .None
+) -> Option<str> needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
+    if addr == 0u64 || max_units == 0u64 { return .None }
+    let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(addr, 2u64, max_units) else { return .None }
+    if !guest_probe(addr, raw.len() + 2u64, false) { return .None }
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
 }
 
 /// Write `text` as NUL-terminated ASCII/UTF-8 into `cap` bytes (truncating cleanly on UTF-8 boundary).
-pub fn guest_write_ansi_z(addr: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_ansi_z(addr: u64, cap: u64, text: str) needs { win32_rt_base.GuestIo } {
     if addr == 0u64 || cap == 0u64 { return }
-    if (try win32_rt_base.write_cstr_u8_trunc(addr, cap, text)).is_err() { return }
+    let n = text.floor_char_boundary(u64_min(text.len(), cap - 1u64))
+    let buf = std.bytes.Bytes.with_capacity(n + 1u64)
+    for i in 0u64..n { buf.push_byte(text.byte(i)) }
+    buf.push_byte(0u8)
+    let _ = guest_wr_bytes(addr, buf.view_of())
 }
 
 /// Write `text` as NUL-terminated UTF-16LE into `cap_units` code units (truncating safely).
-pub fn guest_write_wide_z(addr: u64, cap_units: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_wide_z(addr: u64, cap_units: u64, text: str) needs { win32_rt_base.GuestIo } {
     if addr == 0u64 || cap_units == 0u64 { return }
-    if (try win32_rt_base.write_wstr_u16_trunc(addr, cap_units, text)).is_err() { return }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let n = u64_min(units.len(), cap_units - 1u64)
+    let buf = std.bytes.Bytes.with_capacity((n + 1u64) * 2u64)
+    for i in 0u64..n { buf.push_u16_le(units[i]) }
+    buf.push_u16_le(0u16)
+    let _ = guest_wr_bytes(addr, buf.view_of())
 }
 
 pub fn write_fixed_cstr_buf(mut buf: [u8], off: u64, cap: u64, text: str) {
@@ -1298,7 +1305,7 @@ pub fn alloc_mib_block(
     let eff = if size == 0u64 { 1u64 } else { size }
     let host_va = IphlpapiExtHost.mib_alloc(eff)
     if host_va != 0u64 {
-        let _ = guest_zero(host_va, eff)
+        let _ = (try port_guest_mem.zero(host_va, eff)).is_ok()
         return (host_va, true)
     }
     if st.destroyed { return (0u64, false) }

@@ -52,7 +52,7 @@ pub fn volume_mount_name(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let .Some(mount) = mount_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if validate_volume_root(mount) is .Err(e) { return fail_bool(e) }
@@ -69,7 +69,7 @@ pub fn get_volume_name_for_volume_mount_point_a(
     mount_va: u64,
     out_va: u64,
     cap: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     volume_mount_name(guest_read_opt_text(mount_va, false), out_va, cap, false)
 }
 
@@ -94,7 +94,7 @@ priv fn volume_paths_inner(
     cap: u32,
     returned_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if !ascii_eq_ci(name, VIRTUAL_VOLUME_ROOT) {
         return fail_bool(if is_volume_guid_path(name) { ERROR_FILE_NOT_FOUND } else { ERROR_INVALID_NAME })
     }
@@ -124,7 +124,7 @@ priv fn volume_paths_inner(
     let units: u64 = if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
     let need = (units + 1u64).to_u32()
     if returned_va != 0u64 && guest_accessible(returned_va, 4u64, true) {
-        port_guest_mem.GuestMemSys.wr_u32(returned_va, need)
+        let _ = guest_write_u32(returned_va, need)
     }
     if cap < need { return fail_bool(ERROR_MORE_DATA) }
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -139,7 +139,7 @@ pub fn get_volume_path_names_for_volume_name_w(
     out_va: u64,
     cap: u32,
     returned_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     volume_paths_inner(guest_read_opt_text(name_va, true) ?? "", out_va, cap, returned_va, true)
 }
 
@@ -148,7 +148,7 @@ pub fn get_volume_path_names_for_volume_name_a(
     out_va: u64,
     cap: u32,
     returned_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     volume_paths_inner(guest_read_opt_text(name_va, false) ?? "", out_va, cap, returned_va, false)
 }
 
@@ -157,7 +157,7 @@ priv fn first_volume_inner(
     out_va: u64,
     cap: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if cap.to_u64() <= VIRTUAL_VOLUME_ROOT.len() {
         set_last_error(ERROR_FILENAME_EXCED_RANGE)
         return INVALID_HANDLE_VALUE
@@ -178,7 +178,7 @@ pub fn find_first_volume_w(
     mut state: Kernel32FState,
     out_va: u64,
     cap: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     first_volume_inner(mut state, out_va, cap, true)
 }
 
@@ -186,7 +186,7 @@ pub fn find_first_volume_a(
     mut state: Kernel32FState,
     out_va: u64,
     cap: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     first_volume_inner(mut state, out_va, cap, false)
 }
 
@@ -252,7 +252,7 @@ pub fn set_volume_label_w(
     mut state: Kernel32FState,
     root_va: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_volume_label_inner(mut state, guest_read_opt_text(root_va, true), guest_read_opt_text(name_va, true) ?? "")
 }
 
@@ -260,7 +260,7 @@ pub fn set_volume_label_a(
     mut state: Kernel32FState,
     root_va: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_volume_label_inner(mut state, guest_read_opt_text(root_va, false), guest_read_opt_text(name_va, false) ?? "")
 }
 
@@ -280,7 +280,7 @@ pub fn volume_query_space(root_opt: Option<str>) -> Result<VolumeSpace, u32> nee
 priv fn disk_space_info_inner(
     root_opt: Option<str>,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return HRESULT_NT_INVALID_PARAMETER }
     let space = match volume_query_space(root_opt) {
         .Ok(s) => s
@@ -318,20 +318,22 @@ priv fn disk_space_info_inner(
     for i in 0u64..8u64 { staged[48u64 + i] = ((used >> (i * 8u64)) & 0xFFu64).to_u8() }
     set_u32_le(mut staged, 88u64, space.sectors_per_unit)
     set_u32_le(mut staged, 92u64, space.sector_size)
-    port_guest_mem.GuestMemSys.write_from(info_va, staged.view_of(), 96u64)
+    if !guest_write_bytes(info_va, staged.view_of()) {
+        return hresult_from_win32(ERROR_NOACCESS)
+    }
     S_OK
 }
 
 pub fn get_disk_space_information_w(
     root_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     disk_space_info_inner(guest_read_opt_text(root_va, true), info_va)
 }
 
 pub fn get_disk_space_information_a(
     root_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     disk_space_info_inner(guest_read_opt_text(root_va, false), info_va)
 }

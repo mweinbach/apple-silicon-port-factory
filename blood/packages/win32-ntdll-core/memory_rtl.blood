@@ -6,7 +6,7 @@
 /// lock, QPC, processor feature, object comparison, and virtual memory exports.
 namespace win32_ntdll_core
 
-pub fn rtl_get_nt_version_numbers(major: u64, minor: u64, build: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_get_nt_version_numbers(major: u64, minor: u64, build: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if major != 0u64 { let _ = wr_u32(major, OS_MAJOR) }
     if minor != 0u64 { let _ = wr_u32(minor, OS_MINOR) }
     if build != 0u64 { let _ = wr_u32(build, 0xF000_0000u32 | OS_BUILD) }
@@ -33,7 +33,7 @@ pub fn rtl_verify_version_info(v: u64, type_mask: u32, cond_mask: u64) -> i32 ne
     }
 }
 
-pub fn nt_set_timer_resolution(mut st: NtdllCoreState, desired: u32, set_flag: u8, current: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn nt_set_timer_resolution(mut st: NtdllCoreState, desired: u32, set_flag: u8, current: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if set_flag != 0u8 {
         st.timer_resolution = if desired < 5000u32 { 5000u32 } else { desired }
     }
@@ -43,7 +43,7 @@ pub fn nt_set_timer_resolution(mut st: NtdllCoreState, desired: u32, set_flag: u
     STATUS_SUCCESS
 }
 
-pub fn nt_query_timer_resolution(st: NtdllCoreState, min_va: u64, max_va: u64, cur_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn nt_query_timer_resolution(st: NtdllCoreState, min_va: u64, max_va: u64, cur_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if min_va == 0u64 || max_va == 0u64 || cur_va == 0u64 { return STATUS_ACCESS_VIOLATION }
     let _ = wr_u32(min_va, 156_250u32)
     let _ = wr_u32(max_va, 5000u32)
@@ -51,7 +51,7 @@ pub fn nt_query_timer_resolution(st: NtdllCoreState, min_va: u64, max_va: u64, c
     STATUS_SUCCESS
 }
 
-pub fn rtl_fill_memory_ulong(dst: u64, len: u32, value: u32) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_fill_memory_ulong(dst: u64, len: u32, value: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return }
     let words = (len / 4u32).to_u64()
     for i in 0u64..words {
@@ -59,7 +59,7 @@ pub fn rtl_fill_memory_ulong(dst: u64, len: u32, value: u32) needs { port_guest_
     }
 }
 
-pub fn rtl_compare_memory_ulong(src: u64, len: u64, value: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_compare_memory_ulong(src: u64, len: u64, value: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src == 0u64 { return 0u64 }
     let words = len / 4u64
     for i in 0u64..words {
@@ -70,23 +70,37 @@ pub fn rtl_compare_memory_ulong(src: u64, len: u64, value: u32) -> u64 needs { p
     words * 4u64
 }
 
-pub fn rtl_zero_memory(dst: u64, n: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_zero_memory(dst: u64, n: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst != 0u64 && n != 0u64 { let _ = zero_bytes(dst, n) }
 }
 
-pub fn rtl_fill_memory(dst: u64, n: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
-    if dst != 0u64 && n != 0u64 {
-        let _ = (try port_guest_mem.fill(dst, v, n)).is_ok()
+pub fn rtl_fill_memory(dst: u64, n: u64, v: u8) needs { win32_rt_base.GuestIo } {
+    if dst == 0u64 || n == 0u64 || checked_add64(dst, n).is_none() { return }
+    if !win32_rt_base.GuestIo.probe(dst, n, true) { return }
+    let cap = if n < 4096u64 { n } else { 4096u64 }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { buf.push(v) }
+    let done: u64 = 0u64
+    while done < n {
+        let rem = n - done
+        let chunk = if rem < cap { rem } else { cap }
+        let ok = if chunk == cap {
+            win32_rt_base.GuestIo.write_from(dst + done, buf.view_of())
+        } else {
+            win32_rt_base.GuestIo.write_from(dst + done, buf.slice(0u64, chunk).view_of())
+        }
+        if !ok { return }
+        done += chunk
     }
 }
 
-pub fn rtl_move_memory(dst: u64, src: u64, n: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_move_memory(dst: u64, src: u64, n: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst != 0u64 && src != 0u64 && n != 0u64 {
         let _ = copy_bytes(dst, src, n)
     }
 }
 
-pub fn rtl_compare_memory(a: u64, b: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_compare_memory(a: u64, b: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if n == 0u64 { return 0u64 }
     if a == 0u64 || b == 0u64 { return 0u64 }
     let done = 0u64
@@ -103,7 +117,7 @@ pub fn rtl_compare_memory(a: u64, b: u64, n: u64) -> u64 needs { port_guest_mem.
     n
 }
 
-pub fn rtl_free_unicode_string(mut st: NtdllCoreState, us: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_free_unicode_string(mut st: NtdllCoreState, us: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if us == 0u64 { return }
     let buf = rd_u64(us + 8u64) ?? 0u64
     if buf != 0u64 {
@@ -113,7 +127,7 @@ pub fn rtl_free_unicode_string(mut st: NtdllCoreState, us: u64) needs { port_gue
 }
 
 @overflow(wrap)
-pub fn rtl_random_ex(mut st: NtdllCoreState, seed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_random_ex(mut st: NtdllCoreState, seed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = if seed_va == 0u64 { st.rand_state } else { rd_u32(seed_va) ?? 0u32 }
     let n = (s * 0x7FFF_FFEDu32 + 0x7FFF_FFC3u32) % 0x7FFF_FFFFu32
     if seed_va != 0u64 {
@@ -125,7 +139,7 @@ pub fn rtl_random_ex(mut st: NtdllCoreState, seed_va: u64) -> u32 needs { port_g
 }
 
 /// Fill `buf[0..len)` using OS `arc4random_buf` via `port_guest_mem.random_u64`.
-pub fn rtl_gen_random(buf: u64, len: u32) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_gen_random(buf: u64, len: u32) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u32 { return 1u8 }
     if buf == 0u64 { return 0u8 }
     let total = len.to_u64()
@@ -156,7 +170,7 @@ pub fn nt_allocate_virtual_memory_ex(
     page_prot: u32,
     ext_params: u64,
     ext_count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let has_prot = (alloc_type & MEM_COMMIT) != 0u32
     let pair = match read_vm_range_inout(base_va, size_va, has_prot, page_prot) {
         .Ok(p) => p
@@ -166,19 +180,19 @@ pub fn nt_allocate_virtual_memory_ex(
     finish_vm_range_inout(base_va, size_va, res)
 }
 
-pub fn rtl_query_performance_counter(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_query_performance_counter(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return 0i32 }
     let .Some(v) = NtdllCoreHost.qpc_counter() else { return 0i32 }
     if wr_u64(out, v.cast_unsigned()) { 1i32 } else { 0i32 }
 }
 
-pub fn rtl_query_performance_frequency(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_query_performance_frequency(out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if out == 0u64 { return 0i32 }
     let .Some(v) = NtdllCoreHost.qpc_frequency() else { return 0i32 }
     if wr_u64(out, v.cast_unsigned()) { 1i32 } else { 0i32 }
 }
 
-pub fn nt_read_virtual_memory(proc_h: u64, base_addr: u64, buffer: u64, size: u64, bytes_read: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_read_virtual_memory(proc_h: u64, base_addr: u64, buffer: u64, size: u64, bytes_read: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if NtdllCoreHost.passive_read_snapshot(proc_h, base_addr, buffer, size, bytes_read) is .Some(st) {
         return st
     }
@@ -193,7 +207,7 @@ pub fn nt_read_virtual_memory(proc_h: u64, base_addr: u64, buffer: u64, size: u6
     STATUS_SUCCESS
 }
 
-pub fn nt_write_virtual_memory(proc_h: u64, base_addr: u64, buffer: u64, size: u64, bytes_written: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_write_virtual_memory(proc_h: u64, base_addr: u64, buffer: u64, size: u64, bytes_written: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let pst = NtdllCoreHost.check_vm_process(proc_h)
     if pst != STATUS_SUCCESS { return pst }
     if (base_addr == 0u64 || buffer == 0u64) && size > 0u64 { return STATUS_INVALID_PARAMETER }
@@ -211,7 +225,7 @@ pub fn nt_flush_instruction_cache(proc_h: u64, base_addr: u64, len: u64) -> i32 
     STATUS_SUCCESS
 }
 
-pub fn ldr_lock_loader_lock(_flags: u32, disposition: u64, cookie: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn ldr_lock_loader_lock(_flags: u32, disposition: u64, cookie: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if disposition != 0u64 { let _ = wr_u32(disposition, 1u32) }
     if cookie != 0u64 { let _ = wr_u64(cookie, 0x4C44_5231u64) }
     STATUS_SUCCESS

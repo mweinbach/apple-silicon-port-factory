@@ -35,7 +35,7 @@ priv fn t_align_page(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     align_up64(need, eff) ?? eff
 }
 
-priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sz = t_align_page(len)
     let base = (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
     assert base != 0u64
@@ -48,20 +48,20 @@ priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, t_align_page(len))).is_ok()
 }
 
-priv fn t_bump_u64(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_bump_u64(ctrl: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctrl == 0u64 { return }
     let cur = rd_u64(ctrl + off) ?? 0u64
     let _ = wr_u64(ctrl + off, cur + 1u64)
 }
 
-priv fn t_put_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_ascii_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         let _ = wr_u8(va + i, s.byte(i))
     }
     let _ = wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_get_ascii_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_get_ascii_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..max {
         let b = rd_u8(va + i) ?? 0u8
@@ -71,14 +71,14 @@ priv fn t_get_ascii_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemS
     (try std.text.from_utf8(out)).ok() ?? ""
 }
 
-priv fn t_put_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         let _ = wr_u16(va + i * 2u64, s.byte(i).to_u16())
     }
     let _ = wr_u16(va + s.len() * 2u64, 0u16)
 }
 
-priv fn t_get_wide_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_get_wide_z(va: u64, max: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..max {
         let u = rd_u16(va + i * 2u64) ?? 0u16
@@ -118,7 +118,7 @@ priv fn t_call_stack(
     r9: u64,
     stack_va: u64,
     extra: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     for i in 0u64..extra.len() {
         let _ = wr_u64(stack_va + i * 8u64, extra[i])
     }
@@ -150,7 +150,7 @@ priv fn t_mix_u32(state: u32, block: [u8; 64], lane: u64) -> u32 {
 }
 
 /// Deterministic in-memory mock layer keyed by a guest control block `ctrl`.
-priv layer TestHost(ctrl: u64): NtdllCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer TestHost(ctrl: u64): NtdllCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _w: bool) -> bool {
         if ctrl == 0u64 || (rd_u64(ctrl + CTRL_ALLOW_ACCESS) ?? 0u64) == 0u64 { return false }
         addr >= 0x10000u64 && checked_add64(addr, len).is_some()
@@ -428,7 +428,7 @@ priv layer TestHost(ctrl: u64): NtdllCoreHost needs { port_guest_mem.GuestMemSys
     fn log_error(_m: str) {}
 }
 
-priv fn t_make_ctrl() -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_ctrl() -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctrl = t_alloc(4096u64)
     let heap = t_alloc(16_384u64)
     let _ = wr_u64(ctrl + CTRL_HEAP_CUR, heap)
@@ -438,7 +438,7 @@ priv fn t_make_ctrl() -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
 }
 
 test "registration_and_data_exports_contract" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert DISPATCH_BASE == 0xFFFF_4000_1C00_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert EXPORT_COUNT == 234u64
@@ -523,7 +523,7 @@ test "registration_and_data_exports_contract" {
 }
 
 test "unavailable_host_fails_closed_including_digests" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()?
         let buf = t_alloc(4096u64)
         let a = Win64Args.from_regs(buf, 0u64, buf + 64u64, 0u64, 0u64)
@@ -563,7 +563,7 @@ test "unavailable_host_fails_closed_including_digests" {
 }
 
 test "digests_layout_copyability_and_host_compression" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -612,7 +612,7 @@ test "digests_layout_copyability_and_host_compression" {
 }
 
 test "crt_util_paths_search_and_sort" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -685,7 +685,7 @@ test "crt_util_paths_search_and_sort" {
 }
 
 test "property_names_and_ui_list" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -727,7 +727,7 @@ test "property_names_and_ui_list" {
 }
 
 test "debug_objects_and_teb_helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -799,7 +799,7 @@ test "debug_objects_and_teb_helpers" {
 }
 
 test "extra_local_csr_encode_cache_bt_and_mem_stream" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -886,7 +886,7 @@ test "extra_local_csr_encode_cache_bt_and_mem_stream" {
 }
 
 test "trees_and_handle_table" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -960,7 +960,7 @@ test "trees_and_handle_table" {
 }
 
 test "rtl_acl_security_ext_and_user_security" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -1016,7 +1016,7 @@ test "rtl_acl_security_ext_and_user_security" {
 }
 
 test "memory_rtl_appcompat_and_chkstk" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let pair = t_make_ctrl()
         let ctrl = pair.0
         let heap = pair.1
@@ -1101,7 +1101,7 @@ test "memory_rtl_appcompat_and_chkstk" {
 }
 
 test "ntsyscall_table_stubs_and_dispatch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert SYSCALL_TABLE_COUNT == 60u64
         let seen_names: Set<str> = Set.new()
         for i in 0u64..SYSCALL_TABLE_COUNT {

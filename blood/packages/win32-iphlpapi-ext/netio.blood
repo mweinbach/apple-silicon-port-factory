@@ -108,7 +108,7 @@ pub fn decode_sockaddr_checked(b: [u8], off: u64) -> Result<SockAddrInet, u32> {
     }
 }
 
-pub fn guest_rd_sockaddr_checked(va: u64) -> Result<SockAddrInet, u32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_sockaddr_checked(va: u64) -> Result<SockAddrInet, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(fam) = guest_rd_u16(va) else { return .Err(ERROR_INVALID_PARAMETER) }
     if fam == WIN_AF_INET {
@@ -679,7 +679,7 @@ priv fn publish_mib_payload(
     mut st: IphlpapiExtState,
     out_va: u64,
     payload: [u8],
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let (table_va, from_host) = alloc_mib_block(mut st, payload.len())
     if table_va == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
     if !guest_wr_bytes(table_va, payload) {
@@ -694,7 +694,7 @@ pub fn get_anycast_ip_address_table(
     mut st: IphlpapiExtState,
     family: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if check_netio_family(family) != ERROR_SUCCESS { return ERROR_INVALID_PARAMETER }
     if family == WIN_AF_INET { return ERROR_NOT_SUPPORTED }
@@ -718,7 +718,7 @@ pub fn get_unicast_ip_address_table(
     mut st: IphlpapiExtState,
     family: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let rows = match netio_unicast(st, family) {
         .Ok(r) => move r
@@ -739,7 +739,7 @@ pub fn get_ip_interface_table(
     mut st: IphlpapiExtState,
     family: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let rows = match netio_interfaces(st, family) {
         .Ok(r) => move r
@@ -760,7 +760,7 @@ pub fn get_ip_forward_table2(
     mut st: IphlpapiExtState,
     family: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let rows = match netio_routes(st, family) {
         .Ok(r) => move r
@@ -781,7 +781,7 @@ pub fn get_ip_net_table2(
     mut st: IphlpapiExtState,
     family: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let rows = match netio_neighbours(st, family) {
         .Ok(r) => move r
@@ -803,7 +803,7 @@ pub fn query_ip_net_table_buf(
     table_va: u64,
     cap: u32,
     order: i32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let rows = match netio_neighbours(st, WIN_AF_INET) {
         .Ok(r) => move r
         .Err(e) => return (e, cap)
@@ -869,7 +869,7 @@ pub fn get_ip_net_table(
     table_va: u64,
     size_va: u64,
     order: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
     let (rc, needed) = query_ip_net_table_buf(st, table_va, cap, order)
@@ -883,7 +883,7 @@ priv fn read_row_selector_luid(
     st: IphlpapiExtState,
     row_va: u64,
     luid_off: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let .Some(luid) = guest_rd_u64(row_va + luid_off) else { return .Err(ERROR_INVALID_PARAMETER) }
     if luid != 0u64 { return .Ok(luid) }
     let .Some(index) = guest_rd_u32(row_va + luid_off + 8u64) else {
@@ -898,7 +898,7 @@ priv fn read_row_selector_luid(
 pub fn get_unicast_ip_address_entry(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let .Ok(addr) = guest_rd_sockaddr_checked(row_va) else { return ERROR_INVALID_PARAMETER }
     let luid = match read_row_selector_luid(st, row_va, 32u64) {
         .Ok(l) => l
@@ -922,7 +922,7 @@ pub fn get_unicast_ip_address_entry(
 pub fn get_ip_interface_entry(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(family) = guest_rd_u16(row_va) else { return ERROR_INVALID_PARAMETER }
     if family != WIN_AF_INET && family != WIN_AF_INET6 { return ERROR_INVALID_PARAMETER }
@@ -945,7 +945,7 @@ pub fn get_ip_interface_entry(
 pub fn get_ip_forward_entry2(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Ok(prefix) = guest_rd_sockaddr_checked(row_va + 12u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(length) = guest_rd_u8(row_va + 40u64) else { return ERROR_INVALID_PARAMETER }
@@ -979,7 +979,7 @@ pub fn get_ip_forward_entry2(
 pub fn get_ip_net_entry2(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(row_va, NETIO_NEIGHBOUR_SIZE) { return ERROR_INVALID_PARAMETER }
     let raw: [u8; 88] = [0u8; 88]
     if !guest_rd_bytes_into(row_va, mut raw) { return ERROR_INVALID_PARAMETER }
@@ -1010,7 +1010,7 @@ pub fn get_ip_net_entry2(
 // Initializers
 // ---------------------------------------------------------------------------
 
-pub fn initialize_unicast_ip_address_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn initialize_unicast_ip_address_entry(row_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return }
     let row = NetioUnicast.default()
     row.prefix_origin = 16u32
@@ -1023,12 +1023,12 @@ pub fn initialize_unicast_ip_address_entry(row_va: u64) needs { port_guest_mem.G
     let _ = guest_wr_bytes(row_va, buf)
 }
 
-pub fn initialize_ip_interface_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn initialize_ip_interface_entry(row_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return }
     let _ = guest_zero(row_va, NETIO_INTERFACE_SIZE)
 }
 
-pub fn initialize_ip_forward_entry(row_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn initialize_ip_forward_entry(row_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return }
     let row = NetioRoute.default()
     row.site_prefix_length = 0xFFu8

@@ -578,7 +578,7 @@ priv fn http_create_http_handle(
     mut st: NetRas4State,
     out_h: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_h == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let h = http_new_queue(mut st)
     let _ = guest_wr_u64(out_h, h)
@@ -591,7 +591,7 @@ priv fn http_create_request_queue(
     name_va: u64,
     flags: u32,
     out_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_h == 0u64 { return ERROR_INVALID_PARAMETER }
     let maj = low_u16(ver_raw.to_u64())
     let min = low_u16((ver_raw >> 16u32).to_u64())
@@ -642,7 +642,7 @@ priv fn http_create_server_session(
     ver_raw: u32,
     out_id: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_id == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let maj = low_u16(ver_raw.to_u64())
     let min = low_u16((ver_raw >> 16u32).to_u64())
@@ -670,7 +670,7 @@ priv fn http_create_url_group(
     sid: u64,
     out_gid: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_gid == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(sidx) = st.http_session_map.lookup(sid) else { return ERROR_INVALID_PARAMETER }
     let gid = st.http_next_group
@@ -710,7 +710,7 @@ priv fn http_add_url_to_group(
     url_va: u64,
     ctx: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if url_va == 0u64 || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let url = read_wide_z(url_va)
     let .Some(parsed) = http_parse_url_prefix(url, ctx, gid) else { return ERROR_INVALID_PARAMETER }
@@ -738,7 +738,7 @@ priv fn http_remove_url_from_group(
     gid: u64,
     url_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let remove_all = (flags & HTTP_URL_FLAG_REMOVE_ALL) != 0u32
     let target: Option<str> = if remove_all {
         .None
@@ -793,7 +793,7 @@ priv fn http_set_url_group_property(
     prop: u32,
     info_va: u64,
     info_len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if prop == HTTP_SERVER_BINDING_PROPERTY {
         if info_len < HTTP_BINDING_INFO_SIZE { return ERROR_INVALID_PARAMETER }
@@ -863,7 +863,7 @@ priv fn http_query_prop_map(
     info_va: u64,
     info_len: u32,
     ret_len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(val) = props.get_view(prop) else { return ERROR_FILE_NOT_FOUND }
     if ret_len != 0u64 { let _ = guest_wr_u32(ret_len, low_u32(val.len())) }
     if info_va == 0u64 || info_len.to_u64() < val.len() { return ERROR_MORE_DATA }
@@ -878,7 +878,7 @@ priv fn http_query_url_group_property(
     info_va: u64,
     info_len: u32,
     ret_len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(gi) = st.http_group_map.lookup(gid) else { return ERROR_INVALID_PARAMETER }
     http_query_prop_map(st.http_groups[gi].properties, prop, info_va, info_len, ret_len)
 }
@@ -890,7 +890,7 @@ priv fn http_query_session_property(
     info_va: u64,
     info_len: u32,
     ret_len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(si) = st.http_session_map.lookup(sid) else { return ERROR_INVALID_PARAMETER }
     http_query_prop_map(st.http_sessions[si].properties, prop, info_va, info_len, ret_len)
 }
@@ -901,7 +901,7 @@ priv fn http_set_session_property(
     prop: u32,
     info_va: u64,
     info_len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let n = min64(info_len.to_u64(), 4096u64)
     let bytes = guest_read_vec(info_va, n) ?? []
@@ -918,7 +918,7 @@ priv fn http_set_queue_property(
     info_len: u32,
     r1: u32,
     r2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r1 != 0u32 || r2 != 0u64 || info_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
     if prop == HTTP_SERVER_QUEUE_LENGTH_PROPERTY && info_len >= 4u32 {
@@ -943,7 +943,7 @@ priv fn http_query_queue_property(
     r1: u32,
     ret_len: u64,
     r2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if r1 != 0u32 || r2 != 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
     if prop == HTTP_SERVER_QUEUE_LENGTH_PROPERTY {
@@ -960,7 +960,7 @@ priv fn http_add_url(
     qh: u64,
     url_va: u64,
     reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if reserved != 0u64 || url_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let url = read_wide_z(url_va)
     let .Some(parsed) = http_parse_url_prefix(url, 0u64, 0u64) else { return ERROR_INVALID_PARAMETER }
@@ -972,7 +972,7 @@ priv fn http_remove_url(
     mut st: NetRas4State,
     qh: u64,
     url_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let url = read_wide_z(url_va)
     let parsed = http_parse_url_prefix(url, 0u64, 0u64)
@@ -1015,7 +1015,7 @@ priv fn http_receive_request(
     buf_len: u32,
     p_rx: u64,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if buf_len.to_u64() < HTTP_REQUEST_V1_SIZE { return ERROR_INSUFFICIENT_BUFFER }
     let .Some(outputs) = http_completion_capture(true, buf_va, buf_len, p_rx, ovl_va) else {
@@ -1114,7 +1114,7 @@ priv fn http_receive_entity_body(
     buf_len: u32,
     p_rx: u64,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
     if buf_va == 0u64 || buf_len == 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(outputs) = http_completion_capture(true, buf_va, buf_len, p_rx, ovl_va) else {
@@ -1154,7 +1154,7 @@ priv fn http_send_response(
     r1: u64,
     r2: u32,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if r1 != 0u64 || r2 != 0u32 || resp_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
     let .Some(outputs) = http_completion_capture(false, 0u64, 0u32, p_sent, ovl_va) else {
@@ -1230,7 +1230,7 @@ priv fn http_send_entity_body(
     r1: u64,
     r2: u32,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if r1 != 0u64 || r2 != 0u32 { return ERROR_INVALID_PARAMETER }
     if req_id == 0u64 { return ERROR_CONNECTION_INVALID }
     let .Some(outputs) = http_completion_capture(false, 0u64, 0u32, p_sent, ovl_va) else {
@@ -1283,7 +1283,7 @@ priv fn http_set_service_config(
     info_va: u64,
     info_len: u32,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if svc_h != 0u64 || ovl_va != 0u64 || info_va == 0u64 || info_len == 0u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -1305,7 +1305,7 @@ priv fn http_query_service_config(
     out_len: u32,
     ret_len: u64,
     ovl_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if svc_h != 0u64 || ovl_va != 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(list) = st.http_service_config.get_view(cfg_id) else { return ERROR_FILE_NOT_FOUND }
     if list.is_empty() { return ERROR_NO_MORE_ITEMS }
@@ -1348,7 +1348,7 @@ priv fn http_add_fragment(
     qh: u64,
     url_va: u64,
     chunk_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if url_va == 0u64 || chunk_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
     let key = read_wide_z(url_va)
@@ -1367,7 +1367,7 @@ priv fn http_read_fragment(
     buf_va: u64,
     buf_len: u32,
     p_read: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
     let key = read_wide_z(url_va)
@@ -1383,7 +1383,7 @@ priv fn http_flush_cache(
     qh: u64,
     url_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(qidx) = st.http_queue_map.lookup(qh) else { return ERROR_INVALID_HANDLE }
     if url_va == 0u64 {
         st.http_queues[qidx].fragments.clear()

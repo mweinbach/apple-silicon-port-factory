@@ -29,7 +29,7 @@ pub fn nt_create_debug_object(
     access: u32,
     attributes: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(output, 8u64) { return STATUS_ACCESS_VIOLATION }
     if (flags & (std.u32.MAX ^ 1u32)) != 0u32 { return STATUS_INVALID_PARAMETER }
     let .Ok(parsed) = parse_object_attributes(attributes) else {
@@ -66,7 +66,7 @@ pub fn nt_set_information_debug_object(
     input: u64,
     bytes: u32,
     returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if class != 1u32 { return STATUS_INVALID_PARAMETER }
     if returned != 0u64 && !mem_writable(returned, 4u64) { return STATUS_ACCESS_VIOLATION }
     if bytes != 4u32 {
@@ -92,7 +92,7 @@ pub fn nt_wait_for_debug_event(
     alertable: u8,
     timeout: u64,
     state_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let entry = match lookup_debug(st, handle, 1u32) {
         .Ok(e) => e
         .Err(err) => return err
@@ -111,7 +111,7 @@ pub fn nt_debug_continue(
     handle: u64,
     client: u64,
     status: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let su = status.cast_unsigned()
     if su != 0x8001_0001u32 && su != 0x0001_0001u32 && su != 0x0001_0002u32 && su != 0x4001_0001u32 {
         return STATUS_INVALID_PARAMETER
@@ -178,11 +178,11 @@ pub fn dbg_ui_connect_to_dbg(mut st: NtdllCoreState) -> i32 needs { port_guest_m
     STATUS_SUCCESS
 }
 
-pub fn dbg_ui_continue(st: NtdllCoreState, client: u64, status: i32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn dbg_ui_continue(st: NtdllCoreState, client: u64, status: i32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     nt_debug_continue(st, dbg_ui_get_thread_debug_object(), client, status)
 }
 
-pub fn dbg_ui_wait_state_change(st: NtdllCoreState, state_va: u64, timeout: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn dbg_ui_wait_state_change(st: NtdllCoreState, state_va: u64, timeout: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     nt_wait_for_debug_event(st, dbg_ui_get_thread_debug_object(), 1u8, timeout, state_va)
 }
 
@@ -239,7 +239,7 @@ priv fn copy_slice_data(mut dst: [u8; 160], dst_off: u64, src: [u8], src_off: u6
     }
 }
 
-pub fn dbg_ui_convert_state_change_structure(state_va: u64, event_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn dbg_ui_convert_state_change_structure(state_va: u64, event_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(state_va, 184u64) { return STATUS_ACCESS_VIOLATION }
     let .Some(record) = rd_bytes(state_va, 184u64) else { return STATUS_ACCESS_VIOLATION }
     let rv = record.view_of()

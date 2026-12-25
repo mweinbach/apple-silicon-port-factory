@@ -37,7 +37,7 @@ pub fn dbg_user_break_point() needs { NtdllCoreHost } {
     NtdllCoreHost.raise_export_exception("DbgUserBreakPoint", STATUS_BREAKPOINT.cast_unsigned(), 0u32, empty)
 }
 
-pub fn rtl_raise_exception(rec_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_raise_exception(rec_va: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if rec_va == 0u64 || !mem_readable(rec_va, 28u64) || !mem_writable(rec_va + 16u64, 8u64) {
         let params: [u64; 2] = [1u64, checked_add64(rec_va, 16u64) ?? 0u64]
         NtdllCoreHost.raise_export_exception("RtlRaiseException", STATUS_ACCESS_VIOLATION.cast_unsigned(), 0u32, params)
@@ -63,7 +63,7 @@ pub fn ki_raise_user_exception_dispatcher() -> u64 needs { port_guest_mem.GuestM
     code.to_u64()
 }
 
-pub fn nt_continue_ex(context: u64, args: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_continue_ex(context: u64, args: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if context == 0u64 { return STATUS_INVALID_PARAMETER }
     let alert = if args <= 0xFFu64 {
         args != 0u64
@@ -86,7 +86,7 @@ pub fn nt_test_alert() -> i32 needs { NtdllCoreHost } {
     STATUS_SUCCESS
 }
 
-pub fn rtl_assert(assertion: u64, file: u64, line: u32, message: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_assert(assertion: u64, file: u64, line: u32, message: u64) needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let f = read_cstr_bounded(file, 4096u64) ?? "<unreadable>"
     let a = read_cstr_bounded(assertion, 4096u64) ?? "<unreadable>"
     let m = read_cstr_bounded(message, 4096u64) ?? "<unreadable>"

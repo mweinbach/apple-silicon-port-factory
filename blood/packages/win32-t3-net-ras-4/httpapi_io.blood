@@ -165,7 +165,7 @@ priv fn http_completion_capture(
     buf_len: u32,
     cnt_va: u64,
     ovl_va: u64,
-) -> Option<HttpCompletion> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Option<HttpCompletion> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let r_start: Vec<u64> = []
     let r_end: Vec<u64> = []
     if has_buf {
@@ -216,7 +216,7 @@ priv fn http_completion_publish(
     data: [u8],
     total: u32,
     success: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if data.len() > 0u64 {
         if !c.has_buf { return false }
         let .Some(end_off) = checked_add64(offset, data.len()) else { return false }
@@ -267,7 +267,7 @@ priv fn http_pack_request(
     flags: u32,
     buf_va: u64,
     buf_size: u64,
-) -> (HttpPackResult, bool) needs { NetRas4Host } {
+) -> (HttpPackResult, bool) needs { NetRas4Host, win32_rt_base.GuestIo } {
     let copy_body = (flags & HTTP_RECEIVE_REQUEST_FLAG_COPY_BODY) != 0u32 && !req.body.is_empty()
     let full_w = win32_rt_base.utf8_to_utf16le_z(req.full_url)
     let full_w_units = full_w.len() / 2u64
@@ -458,7 +458,7 @@ priv fn http_format_date() -> str needs { NetRas4Host } {
 priv fn http_read_guest_checked(
     src: u64,
     len: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if src == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !is_accessible(src, len, false) { return .Err(ERROR_NOACCESS) }
@@ -470,7 +470,7 @@ priv fn http_collect_chunks(
     q: HttpQueue,
     count: u16,
     chunks_va: u64,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     if count == 0u16 { return .Ok(move out) }
     if chunks_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
@@ -520,7 +520,7 @@ priv fn http_serialize_tcp_response(
     resp_raw: [u8],
     flags: u32,
     body: [u8],
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let status = (try port_bytes.read_u16_le(resp_raw, 8u64)).ok() ?? 200u16
     let reason_len = ((try port_bytes.read_u16_le(resp_raw, 10u64)).ok() ?? 0u16).to_u64()
     let p_reason = (try port_bytes.read_u64_le(resp_raw, 16u64)).ok() ?? 0u64
@@ -697,7 +697,7 @@ priv fn l622_parse_cl(raw: [u8]) -> Result<u64, u32> {
 priv fn l622_extract_response(
     flags: u32,
     resp_raw: [u8],
-) -> Result<(u16, Vec<u8>, u32), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Result<(u16, Vec<u8>, u32), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ HTTP_SEND_RESPONSE_FLAG_DISCONNECT)) != 0u32 {
         return .Err(ERROR_NOT_SUPPORTED)
     }

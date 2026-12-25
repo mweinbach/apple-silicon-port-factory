@@ -34,21 +34,21 @@ priv const GT_ALLOCATE: u64 = 48u64
 priv const GT_FREE: u64 = 56u64
 priv const GT_CONTEXT: u64 = 64u64
 
-priv fn sl_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64(n + SL_PARENT) ?? 0u64 }
-priv fn sl_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sl_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { rd_u64(n + SL_PARENT) ?? 0u64 }
+priv fn sl_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(n + (if right { SL_RIGHT } else { SL_LEFT })) ?? 0u64
 }
-priv fn sl_set_parent(n: u64, p: u64) needs { port_guest_mem.GuestMemSys } { let _ = wr_u64(n + SL_PARENT, p) }
-priv fn sl_set_child(n: u64, right: bool, c: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_set_parent(n: u64, p: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { let _ = wr_u64(n + SL_PARENT, p) }
+priv fn sl_set_child(n: u64, right: bool, c: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(n + (if right { SL_RIGHT } else { SL_LEFT }), c)
 }
 
-priv fn sl_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     sl_set_child(parent, right, node)
     if node != 0u64 { sl_set_parent(node, parent) }
 }
 
-priv fn sl_replace(old: u64, new_node: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_replace(old: u64, new_node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = sl_parent(old)
     if p != old && p != 0u64 {
         sl_attach(p, sl_child(p, true) == old, new_node)
@@ -57,7 +57,7 @@ priv fn sl_replace(old: u64, new_node: u64) needs { port_guest_mem.GuestMemSys }
     }
 }
 
-priv fn sl_extreme(start: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sl_extreme(start: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let node = start
     while node != 0u64 {
         let next = sl_child(node, right)
@@ -67,7 +67,7 @@ priv fn sl_extreme(start: u64, right: bool) -> u64 needs { port_guest_mem.GuestM
     node
 }
 
-priv fn sl_neighbor(start: u64, successor: bool, climb: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sl_neighbor(start: u64, successor: bool, climb: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if start == 0u64 { return 0u64 }
     let branch = sl_child(start, successor)
     if branch != 0u64 || !climb {
@@ -83,12 +83,12 @@ priv fn sl_neighbor(start: u64, successor: bool, climb: bool) -> u64 needs { por
     0u64
 }
 
-pub fn rtl_subtree_predecessor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } { sl_neighbor(node, false, false) }
-pub fn rtl_subtree_successor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } { sl_neighbor(node, true, false) }
-pub fn rtl_real_predecessor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } { sl_neighbor(node, false, true) }
-pub fn rtl_real_successor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } { sl_neighbor(node, true, true) }
+pub fn rtl_subtree_predecessor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { sl_neighbor(node, false, false) }
+pub fn rtl_subtree_successor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { sl_neighbor(node, true, false) }
+pub fn rtl_real_predecessor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { sl_neighbor(node, false, true) }
+pub fn rtl_real_successor(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { sl_neighbor(node, true, true) }
 
-priv fn sl_promote(node: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_promote(node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parent = sl_parent(node)
     let right = sl_child(parent, true) == node
     let inner = sl_child(node, !right)
@@ -97,7 +97,7 @@ priv fn sl_promote(node: u64) needs { port_guest_mem.GuestMemSys } {
     sl_attach(node, !right, parent)
 }
 
-pub fn rtl_splay(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_splay(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node == 0u64 { return 0u64 }
     while true {
         let parent = sl_parent(node)
@@ -112,7 +112,7 @@ pub fn rtl_splay(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
     node
 }
 
-priv fn sl_detach(node: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sl_detach(node: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parent = sl_parent(node)
     let left = sl_child(node, false)
     let right = sl_child(node, true)
@@ -132,7 +132,7 @@ priv fn sl_detach(node: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } 
     (pred, if old_parent == node { pred } else { old_parent })
 }
 
-pub fn rtl_delete_no_splay(node: u64, root_va: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_delete_no_splay(node: u64, root_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node == 0u64 || root_va == 0u64 { return }
     let was_root = sl_parent(node) == node
     let res = sl_detach(node)
@@ -141,7 +141,7 @@ pub fn rtl_delete_no_splay(node: u64, root_va: u64) needs { port_guest_mem.Guest
     }
 }
 
-pub fn rtl_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node == 0u64 { return 0u64 }
     let res = sl_detach(node)
     rtl_splay(res.1)
@@ -150,7 +150,7 @@ pub fn rtl_delete(node: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
 priv fn gt_list_entry(node: u64) -> u64 { node + SL_SIZE }
 priv fn gt_data(node: u64) -> u64 { node + SL_SIZE + LE_SIZE }
 
-pub fn rtl_initialize_generic_table(table: u64, compare: u64, allocate: u64, free_fn: u64, context: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_initialize_generic_table(table: u64, compare: u64, allocate: u64, free_fn: u64, context: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 { return }
     let head = table + GT_ORDER
     let _ = wr_u64(table + GT_ROOT, 0u64)
@@ -165,11 +165,11 @@ pub fn rtl_initialize_generic_table(table: u64, compare: u64, allocate: u64, fre
     let _ = wr_u64(table + GT_CONTEXT, context)
 }
 
-pub fn rtl_number_generic_table_elements(table: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_number_generic_table_elements(table: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 { 0u32 } else { rd_u32(table + GT_COUNT) ?? 0u32 }
 }
 
-pub fn rtl_is_generic_table_empty(table: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_is_generic_table_empty(table: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 || (rd_u64(table + GT_ROOT) ?? 0u64) == 0u64 { 1u8 } else { 0u8 }
 }
 
@@ -180,7 +180,7 @@ priv enum GtSearch {
     Invalid
 }
 
-priv fn gt_search(table: u64, key: u64) -> GtSearch needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn gt_search(table: u64, key: u64) -> GtSearch needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if table == 0u64 || key == 0u64 { return .Invalid }
     let compare = rd_u64(table + GT_COMPARE) ?? 0u64
     if compare == 0u64 { return .Invalid }
@@ -203,7 +203,7 @@ priv fn gt_search(table: u64, key: u64) -> GtSearch needs { port_guest_mem.Guest
     .Vacant { parent, right }
 }
 
-pub fn rtl_insert_element_generic_table(table: u64, value: u64, size: u32, new_elem: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_insert_element_generic_table(table: u64, value: u64, size: u32, new_elem: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if new_elem != 0u64 { let _ = wr_u8(new_elem, 0u8) }
     let .Some(bytes) = checked_add32(size, GT_HEADER_SIZE) else { return 0u64 }
     let parent = 0u64
@@ -241,13 +241,13 @@ pub fn rtl_insert_element_generic_table(table: u64, value: u64, size: u32, new_e
     gt_data(node)
 }
 
-pub fn rtl_lookup_element_generic_table(table: u64, key: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_lookup_element_generic_table(table: u64, key: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Found(node) = gt_search(table, key) else { return 0u64 }
     let _ = wr_u64(table + GT_ROOT, rtl_splay(node))
     gt_data(node)
 }
 
-pub fn rtl_delete_element_generic_table(table: u64, key: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_delete_element_generic_table(table: u64, key: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Found(node) = gt_search(table, key) else { return 0u8 }
     let free_fn = rd_u64(table + GT_FREE) ?? 0u64
     let count = rd_u32(table + GT_COUNT) ?? 0u32
@@ -265,7 +265,7 @@ pub fn rtl_delete_element_generic_table(table: u64, key: u64) -> u8 needs { port
     1u8
 }
 
-pub fn rtl_enumerate_generic_table_without_splaying(table: u64, restart_key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_enumerate_generic_table_without_splaying(table: u64, restart_key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rtl_is_generic_table_empty(table) != 0u8 || restart_key_va == 0u64 { return 0u64 }
     let prev = rd_u64(restart_key_va) ?? 0u64
     let node = if prev == 0u64 {
@@ -278,7 +278,7 @@ pub fn rtl_enumerate_generic_table_without_splaying(table: u64, restart_key_va: 
     gt_data(node)
 }
 
-pub fn rtl_enumerate_generic_table(table: u64, restart: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_enumerate_generic_table(table: u64, restart: u8) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rtl_is_generic_table_empty(table) != 0u8 { return 0u64 }
     let root = rd_u64(table + GT_ROOT) ?? 0u64
     let node = if restart != 0u8 { sl_extreme(root, false) } else { rtl_real_successor(root) }
@@ -291,7 +291,7 @@ priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
     if a >= b { a - b } else { b - a }
 }
 
-pub fn rtl_get_element_generic_table(table: u64, index: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_get_element_generic_table(table: u64, index: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = rtl_number_generic_table_elements(table)
     if index >= count { return 0u64 }
     let last = count - 1u32
@@ -335,7 +335,7 @@ priv struct HandleTableHdr {
     end: u64 = 0u64
 }
 
-priv fn ht_read(va: u64) -> HandleTableHdr needs { port_guest_mem.GuestMemSys } {
+priv fn ht_read(va: u64) -> HandleTableHdr needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     HandleTableHdr {
         count: rd_u32(va) ?? 0u32
         stride: rd_u32(va + 4u64) ?? 0u32
@@ -346,7 +346,7 @@ priv fn ht_read(va: u64) -> HandleTableHdr needs { port_guest_mem.GuestMemSys } 
     }
 }
 
-priv fn ht_write(va: u64, t: HandleTableHdr) needs { port_guest_mem.GuestMemSys } {
+priv fn ht_write(va: u64, t: HandleTableHdr) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, t.count)
     let _ = wr_u32(va + 4u64, t.stride)
     let _ = wr_u64(va + 8u64, 0u64)
@@ -365,7 +365,7 @@ priv fn ht_contains(t: HandleTableHdr, addr: u64) -> bool {
         && ((addr - t.first) % t.stride.to_u64()) == 0u64
 }
 
-priv fn ht_reserve(mut st: NtdllCoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn ht_reserve(mut st: NtdllCoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if NtdllCoreHost.vm_reserve_or_commit(0u64, bytes, false) is .Some(va) {
         if va != 0u64 && checked_add64(va, bytes).is_some() {
             return .Some(va)
@@ -396,7 +396,7 @@ priv fn ht_release(mut st: NtdllCoreState, first: u64) -> bool needs { port_gues
     NtdllCoreHost.vm_release(first)
 }
 
-priv fn ht_grow(mut st: NtdllCoreState, mut t: HandleTableHdr) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn ht_grow(mut st: NtdllCoreState, mut t: HandleTableHdr) -> bool needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let stride = t.stride.to_u64()
     if stride < 8u64 || (stride & 1u64) != 0u64 || t.count == 0u32 { return false }
     if t.first == 0u64 {
@@ -425,12 +425,12 @@ priv fn ht_grow(mut st: NtdllCoreState, mut t: HandleTableHdr) -> bool needs { p
     true
 }
 
-pub fn rtl_initialize_handle_table(count: u32, stride: u32, table: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_initialize_handle_table(count: u32, stride: u32, table: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 { return }
     ht_write(table, HandleTableHdr { count, stride, free: 0u64, first: 0u64, committed_end: 0u64, end: 0u64 })
 }
 
-pub fn rtl_destroy_handle_table(mut st: NtdllCoreState, table: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_destroy_handle_table(mut st: NtdllCoreState, table: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if table == 0u64 { return STATUS_INVALID_PARAMETER }
     let t = ht_read(table)
     if t.first != 0u64 && !ht_release(mut st, t.first) {
@@ -440,7 +440,7 @@ pub fn rtl_destroy_handle_table(mut st: NtdllCoreState, table: u64) -> i32 needs
     STATUS_SUCCESS
 }
 
-pub fn rtl_allocate_handle(mut st: NtdllCoreState, table: u64, index_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_allocate_handle(mut st: NtdllCoreState, table: u64, index_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if table == 0u64 { return 0u64 }
     let t = ht_read(table)
     if t.free == 0u64 && !ht_grow(mut st, mut t) {
@@ -457,7 +457,7 @@ pub fn rtl_allocate_handle(mut st: NtdllCoreState, table: u64, index_va: u64) ->
     addr
 }
 
-pub fn rtl_is_valid_handle(table: u64, handle: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_is_valid_handle(table: u64, handle: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 || handle == 0u64 { return 0u8 }
     let t = ht_read(table)
     if !ht_contains(t, handle) { return 0u8 }
@@ -465,7 +465,7 @@ pub fn rtl_is_valid_handle(table: u64, handle: u64) -> u8 needs { port_guest_mem
     if (b & 1u8) != 0u8 { 1u8 } else { 0u8 }
 }
 
-pub fn rtl_is_valid_index_handle(table: u64, index: u32, out_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_is_valid_index_handle(table: u64, index: u32, out_va: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table == 0u64 { return 0u8 }
     let t = ht_read(table)
     if index >= t.count { return 0u8 }
@@ -476,7 +476,7 @@ pub fn rtl_is_valid_index_handle(table: u64, index: u32, out_va: u64) -> u8 need
     1u8
 }
 
-pub fn rtl_free_handle(table: u64, handle: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rtl_free_handle(table: u64, handle: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rtl_is_valid_handle(table, handle) == 0u8 { return 0u8 }
     let t = ht_read(table)
     let _ = zero_bytes(handle, t.stride.to_u64())

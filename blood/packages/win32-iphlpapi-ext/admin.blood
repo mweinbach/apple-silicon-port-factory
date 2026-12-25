@@ -263,7 +263,7 @@ pub fn add_ip_address(
     index: u32,
     context_va: u64,
     instance_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(context_va, 4u64) || !guest_writable(instance_va, 4u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -343,7 +343,7 @@ pub fn delete_ip_address(
 pub fn set_if_entry(
     mut st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(row_va, 0x220u64) { return ERROR_INVALID_PARAMETER }
     let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(status) = guest_rd_u32(row_va + 0x21Cu64) else { return ERROR_INVALID_PARAMETER }
@@ -361,7 +361,7 @@ pub fn set_if_entry(
 pub fn internal_set_if_entry(
     mut st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     set_if_entry(mut st, row_va)
 }
 
@@ -404,7 +404,7 @@ pub fn set_ip_ttl(mut st: IphlpapiExtState, ttl: u32) -> u32 needs { IphlpapiExt
 pub fn set_ip_statistics(
     mut st: IphlpapiExtState,
     stats_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     set_ip_statistics_ex(mut st, stats_va, WIN_AF_INET.to_u32())
 }
 
@@ -412,7 +412,7 @@ pub fn set_ip_statistics_ex(
     mut st: IphlpapiExtState,
     stats_va: u64,
     family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if family != WIN_AF_INET.to_u32() && family != WIN_AF_INET6.to_u32() {
         return ERROR_INVALID_PARAMETER
     }
@@ -436,7 +436,7 @@ pub fn set_ip_statistics_ex(
 pub fn internal_set_ip_stats(
     mut st: IphlpapiExtState,
     stats_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     set_ip_statistics(mut st, stats_va)
 }
 
@@ -447,7 +447,7 @@ pub fn set_adapter_ip_address(
     address: u32,
     mask: u32,
     gateway: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if adapter_guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Ok(raw) = guest_read_cstr_bounded(adapter_guid_va, 128u64) else {
         return ERROR_INVALID_PARAMETER
@@ -544,7 +544,7 @@ pub fn set_adapter_ip_address(
 pub fn get_uni_directional_adapter_info(
     info_va: u64,
     length_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(length_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let .Some(cap) = guest_rd_u32(length_va) else { return ERROR_INVALID_PARAMETER }
     if info_va == 0u64 || cap < 4u32 {
@@ -561,7 +561,7 @@ priv fn ip_lease_op(
     st: IphlpapiExtState,
     adapter_va: u64,
     renew: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(adapter_va, 260u64) { return ERROR_INVALID_PARAMETER }
     let .Some(text) = guest_read_wstr_strict(adapter_va + 4u64, 128u64) else {
         return ERROR_INVALID_PARAMETER
@@ -577,14 +577,14 @@ priv fn ip_lease_op(
 pub fn ip_renew_address(
     st: IphlpapiExtState,
     adapter_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     ip_lease_op(st, adapter_va, true)
 }
 
 pub fn ip_release_address(
     st: IphlpapiExtState,
     adapter_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     ip_lease_op(st, adapter_va, false)
 }
 

@@ -80,7 +80,7 @@ priv fn ioring_cq_len(ring: IoRingObj) -> u64 {
 
 pub fn query_ioring_capabilities(
     caps_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if caps_va == 0u64 { return E_POINTER }
     if !guest_accessible(caps_va, 16u64, true) { return E_POINTER }
     let _ = guest_write_u32(caps_va, IORING_VERSION_3)
@@ -97,7 +97,7 @@ pub fn create_ioring(
     sq_size: u32,
     cq_size: u32,
     out_h_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if out_h_va == 0u64 { return E_POINTER }
     if !guest_accessible(out_h_va, 8u64, true) { return E_POINTER }
     let _ = guest_write_u64(out_h_va, 0u64)
@@ -158,7 +158,7 @@ pub fn build_ioring_register_buffers(
     count: u32,
     buffers_va: u64,
     user_data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if io_ring == 0u64 || !state.iorings.contains(io_ring) { return E_HANDLE }
     if count > IORING_MAX_REGISTERED_BUFFERS { return E_INVALIDARG }
     if count > 0u32 && buffers_va == 0u64 { return E_POINTER }
@@ -167,8 +167,8 @@ pub fn build_ioring_register_buffers(
     let snap: Vec<IoRingBuffer> = Vec.with_capacity(count.to_u64())
     for i in 0u64..count.to_u64() {
         let base = buffers_va + i * 16u64
-        let address = port_guest_mem.GuestMemSys.rd_u64(base)
-        let length = port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+        let address = guest_read_u64(base) ?? 0u64
+        let length = guest_read_u32(base + 8u64) ?? 0u32
         snap.push(IoRingBuffer { address, length })
     }
     let .Some(removed) = state.iorings.remove(io_ring) else { return E_HANDLE }
@@ -191,7 +191,7 @@ pub fn build_ioring_read_file(
     file_offset: u64,
     user_data: u64,
     sqe_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if io_ring == 0u64 || !state.iorings.contains(io_ring) { return E_HANDLE }
     if file_ref_va == 0u64 || data_ref_va == 0u64 { return E_POINTER }
     if !guest_accessible(file_ref_va, 16u64, false) || !guest_accessible(data_ref_va, 16u64, false) {
@@ -200,12 +200,12 @@ pub fn build_ioring_read_file(
     if (sqe_flags & bnot32(IOSQE_FLAGS_DRAIN_PRECEDING_OPS)) != 0u32 {
         return IORING_E_REQUIRED_FLAG_NOT_SUPPORTED
     }
-    let fkind = port_guest_mem.GuestMemSys.rd_u32(file_ref_va)
-    let fval = port_guest_mem.GuestMemSys.rd_u64(file_ref_va + 8u64)
+    let fkind = guest_read_u32(file_ref_va) ?? 0u32
+    let fval = guest_read_u64(file_ref_va + 8u64) ?? 0u64
     if fkind != IORING_REF_RAW && fkind != IORING_REF_REGISTERED { return E_INVALIDARG }
 
-    let dkind = port_guest_mem.GuestMemSys.rd_u32(data_ref_va)
-    let dval = port_guest_mem.GuestMemSys.rd_u64(data_ref_va + 8u64)
+    let dkind = guest_read_u32(data_ref_va) ?? 0u32
+    let dval = guest_read_u64(data_ref_va + 8u64) ?? 0u64
     if dkind != IORING_REF_RAW && dkind != IORING_REF_REGISTERED { return E_INVALIDARG }
 
     let .Some(removed) = state.iorings.remove(io_ring) else { return E_HANDLE }
@@ -239,7 +239,7 @@ priv fn execute_ioring_read(
     len: u32,
     offset: u64,
     reg_bufs: [IoRingBuffer],
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let dst: u64 = 0u64
     if !buf_is_registered {
         if len > 0u32 && buf_raw == 0u64 { return (E_INVALIDARG, 0u64) }
@@ -268,7 +268,7 @@ priv fn execute_ioring_read(
             if len == 0u32 { return (S_OK, 0u64) }
             let n = if bytes.len() > len.to_u64() { len.to_u64() } else { bytes.len() }
             if n == 0u64 { return (HRESULT_ERROR_HANDLE_EOF, 0u64) }
-            port_guest_mem.GuestMemSys.write_from(dst, bytes.view_of(), n)
+            if !guest_write_bytes(dst, bytes.slice(0u64, n).view_of()) { return (E_POINTER, 0u64) }
             (S_OK, n)
         }
     }
@@ -280,7 +280,7 @@ pub fn submit_ioring(
     wait_operations: u32,
     _milliseconds: u32,
     submitted_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if submitted_va != 0u64 {
         if !guest_accessible(submitted_va, 4u64, true) { return E_POINTER }
         let _ = guest_write_u32(submitted_va, 0u32)
@@ -351,7 +351,7 @@ pub fn pop_ioring_completion(
     mut state: Kernel32FState,
     io_ring: u64,
     cqe_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if io_ring == 0u64 || !state.iorings.contains(io_ring) { return E_HANDLE }
     if cqe_va == 0u64 { return E_POINTER }
     if !guest_accessible(cqe_va, 24u64, true) { return E_POINTER }

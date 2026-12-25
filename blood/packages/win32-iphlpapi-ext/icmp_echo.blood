@@ -84,7 +84,7 @@ pub fn publish_icmp_echo_reply(
     mode: EchoReplyMode,
     err_code: u32,
     echo: EchoReply,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let v6 = mode.ipv6
     let ok = mode.ok
     let pending = mode.pending
@@ -170,7 +170,7 @@ pub fn icmp_close_handle(
 pub fn icmp_parse_replies(
     reply_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if reply_va == 0u64 || size < 40u32 {
         set_last_error(if reply_va == 0u64 { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL })
         return 0u32
@@ -190,7 +190,7 @@ pub fn icmp_parse_replies(
 pub fn icmp6_parse_replies(
     reply_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if reply_va == 0u64 || size < 36u32 {
         set_last_error(if reply_va == 0u64 { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL })
         return 0u32
@@ -264,7 +264,7 @@ priv fn submit_echo(
     reply_va: u64,
     capacity: u32,
     timeout: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64
         || handle == INVALID_HANDLE_VALUE
         || reply_va == 0u64
@@ -359,7 +359,7 @@ pub fn icmp_send_echo(
     reply_va: u64,
     capacity: u32,
     timeout: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     finish_echo(submit_echo(
         st, handle, 0u64, 0u64, 0u64, false, check_peer_v4(0u32, destination),
         data_va, size, options_va, reply_va, capacity, timeout,
@@ -379,7 +379,7 @@ pub fn icmp_send_echo2(
     reply_va: u64,
     capacity: u32,
     timeout: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     finish_echo(submit_echo(
         st, handle, event_h, apc, context, false, check_peer_v4(0u32, destination),
         data_va, size, options_va, reply_va, capacity, timeout,
@@ -400,7 +400,7 @@ pub fn icmp_send_echo2_ex(
     reply_va: u64,
     capacity: u32,
     timeout: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     finish_echo(submit_echo(
         st, handle, event_h, apc, context, false, check_peer_v4(source, destination),
         data_va, size, options_va, reply_va, capacity, timeout,
@@ -421,7 +421,7 @@ pub fn icmp6_send_echo2(
     reply_va: u64,
     capacity: u32,
     timeout: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(source_va, 28u64) || !guest_readable(dest_va, 28u64) {
         return finish_echo(ERROR_INVALID_PARAMETER)
     }
@@ -442,7 +442,7 @@ pub fn get_rtt_and_hop_count(
     hops_va: u64,
     max_hops: u32,
     time_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(hops_va, 4u64)
         || !guest_writable(time_va, 4u64)
         || max_hops == 0u32
@@ -501,7 +501,7 @@ pub fn do_echo_req(
     ttl: u32,
     precedence_slot: u64,
     service: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let .Some(rec) = st.icmp_handles.remove(handle) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return ERROR_INVALID_HANDLE
@@ -567,7 +567,7 @@ pub fn do_echo_rep(
     df_va: u64,
     options_va: u64,
     options_size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let popped: Option<LegacyEchoItem> = .None
     match st.icmp_handles.remove(handle) {
         .Some(rec) => {

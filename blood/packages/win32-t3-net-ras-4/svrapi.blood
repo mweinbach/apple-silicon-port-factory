@@ -144,7 +144,7 @@ priv fn svr_local_computer_name() -> str needs { NetRas4Host } {
 
 priv fn svr_validate_server_a(
     psz_server: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if psz_server == 0u64 { return .Ok(()) }
     let trimmed = trim_ascii(read_ansi_z(psz_server))
     if trimmed.is_empty() { return .Ok(()) }
@@ -171,7 +171,7 @@ priv struct LmBuf {
 priv fn lm_push_str(
     mut b: LmBuf,
     s: str,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let need = s.len() + 1u64
     if b.tail < b.head + need { return .None }
     b.tail -= need
@@ -186,7 +186,7 @@ priv fn lm_push_str(
 priv fn lm_push_bytes(
     mut b: LmBuf,
     raw: [u8],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if b.head + raw.len() > b.tail { return .None }
     let dst = b.base + b.head
     let _ = guest_write_bytes(dst, raw)
@@ -212,7 +212,7 @@ priv fn svr_pack_share(
     mut b: LmBuf,
     level: i16,
     r: SvrShareRecord,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match level {
         0i16 => {
             let v = alloc_zero_vec_u8(SZ_SHARE_INFO_0)
@@ -277,7 +277,7 @@ priv fn svr_net_share_enum(
     cb_buf: u16,
     pc_read: u64,
     pc_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
     if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
     if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -315,7 +315,7 @@ priv fn svr_net_share_get_info(
     buf: u64,
     cb_buf: u16,
     pcb_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
     if net_name == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
@@ -333,7 +333,7 @@ priv fn svr_net_share_get_info(
     NERR_SUCCESS
 }
 
-priv fn svr_read_pw9(addr: u64) -> [u8; 9] needs { port_guest_mem.GuestMemSys } {
+priv fn svr_read_pw9(addr: u64) -> [u8; 9] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: [u8; 9] = [0u8; 9]
     for i in 0u64..9u64 { out[i] = guest_rd_u8(addr + i) ?? 0u8 }
     out
@@ -345,7 +345,7 @@ priv fn svr_net_share_add(
     level: i16,
     buf: u64,
     cb_buf: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if buf == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 50i16 { return ERROR_INVALID_LEVEL }
     if cb_buf.to_u64() < SZ_SHARE_INFO_50 { return ERROR_INVALID_PARAMETER }
@@ -381,7 +381,7 @@ priv fn svr_net_share_del(
     server: u64,
     net_name: u64,
     reserved: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if net_name == 0u64 || reserved != 0u16 { return ERROR_INVALID_PARAMETER }
     if svr_validate_server_a(server) is .Err(e) { return e }
     svr_ensure_seeded(mut st)
@@ -398,7 +398,7 @@ priv fn svr_net_share_set_info(
     level: i16,
     buf: u64,
     cb_buf: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if net_name == 0u64 || buf == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 50i16 { return ERROR_INVALID_LEVEL }
     if cb_buf.to_u64() < SZ_SHARE_INFO_50 { return ERROR_INVALID_PARAMETER }
@@ -426,7 +426,7 @@ priv fn svr_net_server_get_info(
     buf: u64,
     cb_buf: u16,
     pcb_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
     if pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 0i16 && level != 1i16 && level != 50i16 { return ERROR_INVALID_LEVEL }
@@ -487,7 +487,7 @@ priv fn svr_net_security_get_info(
     buf: u64,
     cb_buf: u16,
     pcb_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
     if pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 1i16 { return ERROR_INVALID_LEVEL }
@@ -518,7 +518,7 @@ priv fn svr_net_session_enum(
     level: i16,
     pc_read: u64,
     pc_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
     if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
     if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -532,7 +532,7 @@ priv fn svr_net_session_get_info(
     client: u64,
     level: i16,
     pcb_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
     if client == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
     if !svr_is_session_level(level) { return ERROR_INVALID_LEVEL }
@@ -544,7 +544,7 @@ priv fn svr_net_session_del(
     server: u64,
     client: u64,
     reserved: i16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if client == 0u64 || reserved != 0i16 { return ERROR_INVALID_PARAMETER }
     if svr_validate_server_a(server) is .Err(e) { return e }
     NERR_CLIENT_NAME_NOT_FOUND
@@ -556,7 +556,7 @@ priv fn svr_net_conn_enum(
     level: i16,
     pc_read: u64,
     pc_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
     if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
     if qualifier == 0u64 || pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -570,7 +570,7 @@ priv fn svr_net_file_enum(
     level: i16,
     pc_read: u64,
     pc_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
     if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
     if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -579,7 +579,7 @@ priv fn svr_net_file_enum(
     NERR_SUCCESS
 }
 
-priv fn svr_net_file_close(server: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+priv fn svr_net_file_close(server: u64) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if svr_validate_server_a(server) is .Err(e) { return e }
     NERR_FILE_ID_NOT_FOUND
 }
@@ -588,7 +588,7 @@ priv fn svr_read_acl_entries(
     buf: u64,
     cb_buf: u16,
     count_i: i16,
-) -> Option<Vec<SvrAclEntry>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<Vec<SvrAclEntry>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count_i < 0i16 { return .None }
     let count = i16_to_u16(count_i).to_u64()
     if cb_buf.to_u64() < SZ_ACCESS_INFO_1 + count * SZ_ACCESS_LIST { return .None }
@@ -608,7 +608,7 @@ priv fn svr_net_access_add(
     level: i16,
     buf: u64,
     cb_buf: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if buf == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 1i16 { return ERROR_INVALID_LEVEL }
     if cb_buf.to_u64() < SZ_ACCESS_INFO_1 { return ERROR_INVALID_PARAMETER }
@@ -638,7 +638,7 @@ priv fn svr_net_access_del(
     mut st: NetRas4State,
     server: u64,
     resource: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if resource == 0u64 { return ERROR_INVALID_PARAMETER }
     if svr_validate_server_a(server) is .Err(e) { return e }
     let key = ascii_upper(read_ansi_z(resource))
@@ -651,7 +651,7 @@ priv fn svr_pack_acl_entry(
     mut packer: LmBuf,
     level: i16,
     acl: SvrResourceAcl,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if level == 0i16 {
         let .Some(rp) = lm_push_str(mut packer, acl.resource) else { return false }
         let v = alloc_zero_vec_u8(SZ_ACCESS_INFO_0)
@@ -684,7 +684,7 @@ priv fn svr_net_access_get_info(
     buf: u64,
     cb_buf: u16,
     pcb_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pcb_total != 0u64 { let _ = guest_wr_u16(pcb_total, 0u16) }
     if resource == 0u64 || pcb_total == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 0i16 && level != 1i16 { return ERROR_INVALID_LEVEL }
@@ -707,7 +707,7 @@ priv fn svr_net_access_set_info(
     level: i16,
     buf: u64,
     cb_buf: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if resource == 0u64 || buf == 0u64 { return ERROR_INVALID_PARAMETER }
     if level != 1i16 { return ERROR_INVALID_LEVEL }
     if cb_buf.to_u64() < SZ_ACCESS_INFO_1 { return ERROR_INVALID_PARAMETER }
@@ -732,7 +732,7 @@ priv fn svr_net_access_enum(
     cb_buf: u16,
     pc_read: u64,
     pc_total: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pc_read != 0u64 { let _ = guest_wr_u16(pc_read, 0u16) }
     if pc_total != 0u64 { let _ = guest_wr_u16(pc_total, 0u16) }
     if pc_read == 0u64 || pc_total == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -780,7 +780,7 @@ priv fn svr_net_access_get_user_perms(
     ug_name: u64,
     resource: u64,
     pus_perms: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if pus_perms != 0u64 { let _ = guest_wr_u16(pus_perms, ACCESS_NONE) }
     if ug_name == 0u64 || resource == 0u64 || pus_perms == 0u64 { return ERROR_INVALID_PARAMETER }
     if svr_validate_server_a(server) is .Err(e) { return e }
@@ -810,7 +810,7 @@ priv fn svr_net_access_check(
     resource: u64,
     operation: u16,
     pus_result: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pus_result != 0u64 { let _ = guest_wr_u16(pus_result, low_u16(ERROR_ACCESS_DENIED.to_u64())) }
     if reserved != 0u64 || user_name == 0u64 || resource == 0u64 || pus_result == 0u64 {
         return ERROR_INVALID_PARAMETER

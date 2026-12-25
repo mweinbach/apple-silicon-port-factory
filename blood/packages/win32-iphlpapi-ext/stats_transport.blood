@@ -28,7 +28,7 @@ priv fn write_legacy_icmp_side(mut buf: [u8], off: u64, msgs: u32, errs: u32, ty
     }
 }
 
-pub fn get_icmp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_icmp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let raw = match IphlpapiExtHost.read_icmp_stats(WIN_AF_INET) {
         .Ok(r) => move r
@@ -44,7 +44,7 @@ pub fn get_icmp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSy
 pub fn get_icmp_statistics_ex(
     out_va: u64,
     family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !check_stats_family(family) { return ERROR_INVALID_PARAMETER }
     let _ = guest_zero(out_va, MIB_ICMP_EX_SIZE)
     let raw = match IphlpapiExtHost.read_icmp_stats(family.to_u16()) {
@@ -69,7 +69,7 @@ pub fn get_icmp_statistics_ex(
 pub fn get_ip_statistics(
     st: IphlpapiExtState,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     get_ip_statistics_ex(st, out_va, WIN_AF_INET.to_u32())
 }
 
@@ -77,7 +77,7 @@ pub fn get_ip_statistics_ex(
     st: IphlpapiExtState,
     out_va: u64,
     family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !check_stats_family(family) { return ERROR_INVALID_PARAMETER }
     let _ = guest_zero(out_va, MIB_IPSTATS_SIZE)
     let raw = match IphlpapiExtHost.read_ip_stats(family.to_u16()) {
@@ -96,14 +96,14 @@ pub fn get_ip_statistics_ex(
     ERROR_SUCCESS
 }
 
-pub fn get_tcp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     get_tcp_statistics_ex(out_va, WIN_AF_INET.to_u32())
 }
 
 pub fn get_tcp_statistics_ex(
     out_va: u64,
     family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !check_stats_family(family) { return ERROR_INVALID_PARAMETER }
     let _ = guest_zero(out_va, MIB_TCPSTATS_SIZE)
     let raw = match IphlpapiExtHost.read_tcp_stats(family.to_u16()) {
@@ -116,14 +116,14 @@ pub fn get_tcp_statistics_ex(
     ERROR_SUCCESS
 }
 
-pub fn get_udp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_udp_statistics(out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     get_udp_statistics_ex(out_va, WIN_AF_INET.to_u32())
 }
 
 pub fn get_udp_statistics_ex(
     out_va: u64,
     family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !check_stats_family(family) { return ERROR_INVALID_PARAMETER }
     let _ = guest_zero(out_va, MIB_UDPSTATS_SIZE)
     let raw = match IphlpapiExtHost.read_udp_stats(family.to_u16()) {
@@ -231,7 +231,7 @@ priv fn publish_endpoints_buf(
     cap: u32,
     order: i32,
     all_rows: [TransportEndpoint],
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sel: Vec<u64> = []
     for i in 0u64..all_rows.len() {
         if sl_u16_le(all_rows[i].local, 0u64) == family { sel.push(i) }
@@ -277,7 +277,7 @@ pub fn query_tcp_table_buf(
     order: i32,
     family: u32,
     class_opt: Option<u32>,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !check_stats_family(family) { return (ERROR_INVALID_PARAMETER, cap) }
     let view: u32 = match class_opt {
         .Some(0u32) | .Some(1u32) | .Some(2u32) => VIEW_BASIC
@@ -305,7 +305,7 @@ pub fn query_udp_table_buf(
     order: i32,
     family: u32,
     class: u32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !check_stats_family(family) { return (ERROR_INVALID_PARAMETER, cap) }
     let view: u32 = match class {
         0u32 => VIEW_BASIC
@@ -326,7 +326,7 @@ priv fn tcp_table_api(
     order: i32,
     family: u32,
     class_opt: Option<u32>,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
     let (rc, out_sz) = query_tcp_table_buf(table_va, cap, order, family, class_opt)
@@ -342,7 +342,7 @@ priv fn udp_table_api(
     order: i32,
     family: u32,
     class: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
     let (rc, out_sz) = query_udp_table_buf(table_va, cap, order, family, class)
@@ -352,29 +352,29 @@ priv fn udp_table_api(
     rc
 }
 
-pub fn get_tcp_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     tcp_table_api(t, s, o, WIN_AF_INET.to_u32(), .Some(2u32))
 }
-pub fn get_tcp6_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp6_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     tcp_table_api(t, s, o, WIN_AF_INET6.to_u32(), .Some(2u32))
 }
-pub fn get_tcp_table2(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp_table2(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     tcp_table_api(t, s, o, WIN_AF_INET.to_u32(), .None)
 }
-pub fn get_tcp6_table2(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_tcp6_table2(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     tcp_table_api(t, s, o, WIN_AF_INET6.to_u32(), .None)
 }
-pub fn get_udp_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_udp_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     udp_table_api(t, s, o, WIN_AF_INET.to_u32(), 0u32)
 }
-pub fn get_udp6_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_udp6_table(t: u64, s: u64, o: i32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     udp_table_api(t, s, o, WIN_AF_INET6.to_u32(), 0u32)
 }
-pub fn get_extended_tcp_table(t: u64, s: u64, o: i32, fam: u32, cls: u32, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_extended_tcp_table(t: u64, s: u64, o: i32, fam: u32, cls: u32, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     tcp_table_api(t, s, o, fam, .Some(cls))
 }
-pub fn get_extended_udp_table(t: u64, s: u64, o: i32, fam: u32, cls: u32, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_extended_udp_table(t: u64, s: u64, o: i32, fam: u32, cls: u32, reserved: u32) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     udp_table_api(t, s, o, fam, cls)
 }
@@ -385,7 +385,7 @@ priv fn owner_module_api(
     class: u32,
     info_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if entry_va == 0u64 || size_va == 0u64 || class != 0u32 { return ERROR_INVALID_PARAMETER }
     let basic = ep_basic_size(true, family)
     let .Some(pid) = guest_rd_u32(entry_va + basic) else { return ERROR_INVALID_PARAMETER }
@@ -422,10 +422,10 @@ priv fn owner_module_api(
     ERROR_SUCCESS
 }
 
-pub fn get_owner_module_from_tcp_entry(e: u64, c: u32, i: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_owner_module_from_tcp_entry(e: u64, c: u32, i: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     owner_module_api(e, WIN_AF_INET, c, i, s)
 }
-pub fn get_owner_module_from_tcp6_entry(e: u64, c: u32, i: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn get_owner_module_from_tcp6_entry(e: u64, c: u32, i: u64, s: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     owner_module_api(e, WIN_AF_INET6, c, i, s)
 }
 
@@ -444,7 +444,7 @@ priv const ESTATS_ROD_SIZES: [u32; 9] = [0u32, 96u32, 88u32, 160u32, 32u32, 72u3
 priv fn find_tcp_connection(
     row_va: u64,
     family: u16,
-) -> Result<TcpConnKey, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Result<TcpConnKey, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let size = ep_basic_size(true, family)
     if !guest_readable(row_va, size) { return .Err(ERROR_INVALID_PARAMETER) }
     let wanted: [u8; 52] = [0u8; 52]
@@ -474,7 +474,7 @@ priv fn find_tcp_connection(
     .Err(ERROR_NOT_FOUND)
 }
 
-priv fn validate_estats_out(ptr: u64, version: u32, supplied: u32, needed: u32) -> u32 needs { IphlpapiExtHost } {
+priv fn validate_estats_out(ptr: u64, version: u32, supplied: u32, needed: u32) -> u32 needs { IphlpapiExtHost, win32_rt_base.GuestIo } {
     if version != 0u32 { return ERROR_NOT_SUPPORTED }
     if supplied == 0u32 && ptr == 0u64 { return ERROR_SUCCESS }
     if ptr == 0u64 { return ERROR_INVALID_USER_BUFFER }
@@ -490,7 +490,7 @@ priv fn estats_get(
     rw: u64, rw_ver: u32, rw_sz: u32,
     ros: u64, ros_ver: u32, ros_sz: u32,
     rod: u64, rod_ver: u32, rod_sz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 || kind >= 9u32 { return ERROR_INVALID_PARAMETER }
     let ki = kind.to_u64()
     let need_rw = ESTATS_RW_SIZES[ki]
@@ -539,7 +539,7 @@ priv fn estats_set(
     version: u32,
     size: u32,
     offset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 || kind == 0u32 || kind >= 9u32 { return ERROR_INVALID_PARAMETER }
     if version != 0u32 || offset != 0u32 { return ERROR_NOT_SUPPORTED }
     if size == 0u32 { return ERROR_SUCCESS }
@@ -573,30 +573,30 @@ priv fn estats_set(
 pub fn get_per_tcp_connection_estats(
     row: u64, kind: u32, rw: u64, rw_ver: u32, rw_sz: u32,
     ros: u64, ros_ver: u32, ros_sz: u32, rod: u64, rod_ver: u32, rod_sz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     estats_get(row, WIN_AF_INET, kind, rw, rw_ver, rw_sz, ros, ros_ver, ros_sz, rod, rod_ver, rod_sz)
 }
 
 pub fn get_per_tcp6_connection_estats(
     row: u64, kind: u32, rw: u64, rw_ver: u32, rw_sz: u32,
     ros: u64, ros_ver: u32, ros_sz: u32, rod: u64, rod_ver: u32, rod_sz: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     estats_get(row, WIN_AF_INET6, kind, rw, rw_ver, rw_sz, ros, ros_ver, ros_sz, rod, rod_ver, rod_sz)
 }
 
 pub fn set_per_tcp_connection_estats(
     row: u64, kind: u32, rw: u64, ver: u32, sz: u32, off: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     estats_set(row, WIN_AF_INET, kind, rw, ver, sz, off)
 }
 
 pub fn set_per_tcp6_connection_estats(
     row: u64, kind: u32, rw: u64, ver: u32, sz: u32, off: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     estats_set(row, WIN_AF_INET6, kind, rw, ver, sz, off)
 }
 
-pub fn set_tcp_entry(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn set_tcp_entry(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(row_va, MIB_TCPROW_SIZE) { return ERROR_INVALID_PARAMETER }
     let .Some(state) = guest_rd_u32(row_va) else { return ERROR_INVALID_PARAMETER }
     if state != MIB_TCP_STATE_DELETE_TCB { return ERROR_INVALID_PARAMETER }
@@ -607,7 +607,7 @@ pub fn set_tcp_entry(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Iph
     }
 }
 
-pub fn internal_set_tcp_entry(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+pub fn internal_set_tcp_entry(row_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     set_tcp_entry(row_va)
 }
 
@@ -620,7 +620,7 @@ pub fn get_igmp_list(
     address: u32,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(size_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let has_buf = buf_va != 0u64
     let cap_entries: u64 = 0u64

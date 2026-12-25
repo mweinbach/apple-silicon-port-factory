@@ -52,7 +52,7 @@ pub fn dll_search_config(state: Kernel32FState) -> DllSearchConfig {
 priv fn read_dll_directory_arg(
     addr: u64,
     wide: bool,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let limit = if wide { DLL_DIRECTORY_MAX_UNITS + 1u64 } else { 3u64 * DLL_DIRECTORY_MAX_UNITS + 1u64 }
     let units = match (try guest_read_terminated_units(addr, wide, limit)) {
         .Ok(u) => move u
@@ -97,7 +97,7 @@ priv fn set_dll_directory_inner(
     mut state: Kernel32FState,
     addr: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let dir: Option<Vec<u16>> = if addr == 0u64 {
         .None
     } else {
@@ -112,19 +112,19 @@ priv fn set_dll_directory_inner(
     WIN32_TRUE
 }
 
-pub fn set_dll_directory_w(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_dll_directory_w(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_dll_directory_inner(mut state, p, true)
 }
 
-pub fn set_dll_directory_a(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_dll_directory_a(mut state: Kernel32FState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_dll_directory_inner(mut state, p, false)
 }
 
-pub fn get_dll_directory_w(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_dll_directory_w(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     buf_write_directory(state.legacy_dll_text.view_of(), out_va, true, cap)
 }
 
-pub fn get_dll_directory_a(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_dll_directory_a(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     buf_write_directory(state.legacy_dll_text.view_of(), out_va, false, cap)
 }
 
@@ -143,7 +143,7 @@ pub fn set_default_dll_directories(
 pub fn add_dll_directory(
     mut state: Kernel32FState,
     new_dir_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if new_dir_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -245,7 +245,7 @@ priv fn psapi_name_w(
     buf_va: u64,
     size: u32,
     basename: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if size == 0u32 { return 0u32 }
     if buf_va == 0u64 { return fail_u32(ERROR_INVALID_PARAMETER) }
     let path = match process_module_path(proc_h, hmod, basename) {
@@ -262,7 +262,7 @@ priv fn psapi_name_a(
     buf_va: u64,
     size: u32,
     basename: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
     let direct = !basename && proc_h == CURRENT_PROCESS_HANDLE
     let path = match process_module_path(proc_h, hmod, basename) {
@@ -274,16 +274,16 @@ priv fn psapi_name_a(
     if truncated { size } else { written }
 }
 
-pub fn k32_get_module_file_name_ex_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn k32_get_module_file_name_ex_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     psapi_name_w(p, h, buf, sz, false)
 }
-pub fn k32_get_module_file_name_ex_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn k32_get_module_file_name_ex_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     psapi_name_a(p, h, buf, sz, false)
 }
-pub fn k32_get_module_base_name_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn k32_get_module_base_name_w(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     psapi_name_w(p, h, buf, sz, true)
 }
-pub fn k32_get_module_base_name_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn k32_get_module_base_name_a(p: u64, h: u64, buf: u64, sz: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     psapi_name_a(p, h, buf, sz, true)
 }
 
@@ -292,7 +292,7 @@ pub fn get_module_information(
     hmod: u64,
     info_va: u64,
     cb: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if cb < 24u32 { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let pc = Kernel32FHost.check_process_handle(proc_h)
     if pc != ERROR_SUCCESS { return fail_bool(pc) }
@@ -326,7 +326,7 @@ priv fn write_module_list(
     out_va: u64,
     cb: u32,
     needed_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let bytes: u32 = 0u32
     for i in 0u64..bases.len() {
         if bytes > 0xFFFF_FFF7u32 { return fail_bool(ERROR_BAD_LENGTH) }
@@ -350,7 +350,7 @@ pub fn k32_enum_process_modules_ex(
     cb: u32,
     needed_va: u64,
     filter: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let pc = Kernel32FHost.check_process_handle(proc_h)
     if pc != ERROR_SUCCESS { return fail_bool(pc) }
     if (filter & bnot32(3u32)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -376,7 +376,7 @@ pub fn k32_enum_process_modules_ex(
     write_module_list(bases.view_of(), out_va, cb, needed_va)
 }
 
-pub fn k32_enum_process_modules(p: u64, out: u64, cb: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn k32_enum_process_modules(p: u64, out: u64, cb: u32, needed: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     k32_enum_process_modules_ex(p, out, cb, needed, 0u32)
 }
 
@@ -385,7 +385,7 @@ pub fn k32_get_mapped_file_name_w(
     addr: u64,
     buf_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
     let path = match (try Kernel32FHost.loader_mapped_file_name(proc_h, addr)) {
         .Ok(p) => p
@@ -404,7 +404,7 @@ pub fn k32_get_mapped_file_name_a(
     addr: u64,
     buf_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || size == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
     let path = match (try Kernel32FHost.loader_mapped_file_name(proc_h, addr)) {
         .Ok(p) => p
@@ -481,7 +481,7 @@ priv fn find_actctx_section_string_inner(
     key_va: u64,
     wide: bool,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || key_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let units = match (try guest_read_terminated_units(key_va, wide, 32767u64)) {
         .Ok(u) => move u
@@ -514,7 +514,7 @@ pub fn find_actctx_section_string_w(
     section: u32,
     key_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     find_actctx_section_string_inner(mut state, flags, ext_va, section, key_va, true, info_va)
 }
 
@@ -525,7 +525,7 @@ pub fn find_actctx_section_string_a(
     section: u32,
     key_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     find_actctx_section_string_inner(mut state, flags, ext_va, section, key_va, false, info_va)
 }
 

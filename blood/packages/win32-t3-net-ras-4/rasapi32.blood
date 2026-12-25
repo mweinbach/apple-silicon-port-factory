@@ -111,14 +111,14 @@ priv fn ras_error_message(error: u32) -> Option<str> {
 // Connections, dial, hangup, statistics & projection
 // ---------------------------------------------------------------------------
 
-priv fn ras_enum_connections(lpcb: u64, lpc: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ras_enum_connections(lpcb: u64, lpc: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpcb == 0u64 || lpc == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(lpcb, 0u32)
     let _ = guest_wr_u32(lpc, 0u32)
     ERROR_SUCCESS
 }
 
-priv fn ras_dial(dial_params: u64, lph_conn: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ras_dial(dial_params: u64, lph_conn: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dial_params == 0u64 || lph_conn == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(lph_conn, 0u64)
     RAS_ERROR_PORT_NOT_AVAILABLE
@@ -132,7 +132,7 @@ priv fn ras_get_connect_status(
     hconn: u64,
     status: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hconn == 0u64 { return ERROR_INVALID_HANDLE }
     if status == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(status) ?? 0u32
@@ -157,7 +157,7 @@ priv fn ras_connection_notification(h_event: u64) -> u32 {
 priv fn ras_get_connection_statistics(
     hconn: u64,
     stats: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hconn == 0u64 { return ERROR_INVALID_HANDLE }
     if stats == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(stats) ?? 0u32
@@ -182,7 +182,7 @@ priv fn ras_enum_devices(
     lpcb: u64,
     lpc_devices: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpcb == 0u64 || lpc_devices == 0u64 { return ERROR_INVALID_PARAMETER }
     let elem_size = if wide { RASDEVINFOW_SIZE } else { RASDEVINFOA_SIZE }
     if dev_info != 0u64 {
@@ -219,7 +219,7 @@ priv fn ras_enum_entries(
     lpcb: u64,
     lpc_entries: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpcb == 0u64 || lpc_entries == 0u64 { return ERROR_INVALID_PARAMETER }
     let v1_sz = if wide { RASENTRYNAME_V1W_SIZE } else { RASENTRYNAME_V1A_SIZE }
     let v2_sz = if wide { RASENTRYNAME_V2W_SIZE } else { RASENTRYNAME_V2A_SIZE }
@@ -270,7 +270,7 @@ priv fn ras_enum_entries(
     ERROR_SUCCESS
 }
 
-priv fn ras_validate_entry_name(entry: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ras_validate_entry_name(entry: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     ras_validate_name_str(name)
 }
@@ -278,7 +278,7 @@ priv fn ras_validate_entry_name(entry: u64, wide: bool) -> u32 needs { port_gues
 priv fn ras_read_opt_blob(
     ptr: u64,
     size: u32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 || size == 0u32 { return .Ok([]) }
     let n = size.to_u64()
     if n > MAX_GUEST_BLOB_BYTES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
@@ -296,7 +296,7 @@ priv fn ras_set_entry_properties(
     device_info: u64,
     device_info_size: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let valid = ras_validate_name_str(name)
     if valid != ERROR_SUCCESS { return valid }
@@ -319,7 +319,7 @@ priv fn ras_get_entry_properties(
     device_info: u64,
     device_info_size: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if entry_info_size == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
@@ -350,7 +350,7 @@ priv fn ras_delete_entry(
     phonebook: u64,
     entry: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
     let .Some(idx) = st.ras_entry_map.remove(key) else { return RAS_ERROR_CANNOT_FIND_ENTRY }
@@ -364,7 +364,7 @@ priv fn ras_rename_entry(
     old_entry: u64,
     new_entry: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(old_name) = read_guest_str_opt(old_entry, wide) else { return ERROR_INVALID_PARAMETER }
     let .Some(new_name) = read_guest_str_opt(new_entry, wide) else { return ERROR_INVALID_PARAMETER }
     let valid = ras_validate_name_str(new_name)
@@ -395,7 +395,7 @@ priv fn ras_set_entry_dial_params(
     params: u64,
     remove_password: i32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if params == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(params) ?? 0u32
     if !ras_valid_dial_params_size(dw_size, wide) { return RAS_ERROR_INVALID_SIZE }
@@ -428,7 +428,7 @@ priv fn ras_get_entry_dial_params(
     params: u64,
     lpf_password: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if params == 0u64 || lpf_password == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(params) ?? 0u32
     if !ras_valid_dial_params_size(dw_size, wide) { return RAS_ERROR_INVALID_SIZE }
@@ -459,7 +459,7 @@ priv fn ras_set_credentials(
     creds: u64,
     clear: i32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
     let .Some(idx) = st.ras_entry_map.lookup(key) else { return RAS_ERROR_CANNOT_FIND_ENTRY }
@@ -486,7 +486,7 @@ priv fn ras_get_credentials(
     entry: u64,
     creds: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if creds == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
@@ -510,7 +510,7 @@ priv fn ras_set_custom_auth_data(
     auth_data: u64,
     size: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let .Ok(blob) = ras_read_opt_blob(auth_data, size) else { return ERROR_INVALID_PARAMETER }
     let (pbk_l, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
@@ -528,7 +528,7 @@ priv fn ras_set_sub_entry_properties(
     sub_data: u64,
     cb_sub: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let .Ok(blob) = ras_read_opt_blob(sub_data, cb_sub) else { return ERROR_INVALID_PARAMETER }
     let (pbk_l, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
@@ -546,7 +546,7 @@ priv fn ras_get_sub_entry_properties(
     out_buf: u64,
     lpcb: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpcb == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
@@ -573,7 +573,7 @@ priv fn ras_delete_sub_entry(
     entry: u64,
     sub_entry: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_guest_str_opt(entry, wide) else { return ERROR_INVALID_PARAMETER }
     let (_, key) = ras_pbk_key(read_guest_str_opt(phonebook, wide), name)
     if st.ras_entry_map.lookup(key) is .Some(idx) {
@@ -596,7 +596,7 @@ priv fn ras_get_autodial_enable(
     st: NetRas4State,
     loc: u32,
     lpf_enabled: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpf_enabled == 0u64 { return ERROR_INVALID_PARAMETER }
     let on = st.ras_autodial_enabled.lookup(loc) ?? false
     let _ = guest_wr_i32(lpf_enabled, if on { WIN32_TRUE } else { WIN32_FALSE })
@@ -613,7 +613,7 @@ priv fn ras_set_autodial_param(
     dw_key: u32,
     value: u64,
     cb_value: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if value == 0u64 && cb_value > 0u32 { return ERROR_INVALID_PARAMETER }
     let .Ok(data) = ras_read_opt_blob(value, cb_value) else { return ERROR_INVALID_PARAMETER }
     st.ras_autodial_params.insert(dw_key, move data)
@@ -625,7 +625,7 @@ priv fn ras_get_autodial_param(
     dw_key: u32,
     value: u64,
     lpdwcb: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdwcb == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(data) = st.ras_autodial_params.get_view(dw_key) else {
         let _ = guest_wr_u32(lpdwcb, 0u32)
@@ -646,7 +646,7 @@ priv fn ras_get_autodial_address(
     address: u64,
     lpdwcb: u64,
     lpdwc: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if address == 0u64 || lpdwcb == 0u64 || lpdwc == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(lpdwcb, 0u32)
     let _ = guest_wr_u32(lpdwc, 0u32)
@@ -659,7 +659,7 @@ priv fn ras_set_autodial_address(
     entries: u64,
     c_entries: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(addr) = read_guest_str_opt(address, wide) else { return ERROR_INVALID_PARAMETER }
     let key = ascii_lower(addr)
     if entries == 0u64 || c_entries == 0u32 {
@@ -675,7 +675,7 @@ priv fn ras_get_error_string(
     buf: u64,
     buf_size: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf == 0u64 || buf_size == 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(msg) = ras_error_message(error_val) else { return ERROR_INVALID_PARAMETER }
     if wide {

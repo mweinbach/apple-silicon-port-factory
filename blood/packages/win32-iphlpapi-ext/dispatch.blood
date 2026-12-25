@@ -13,7 +13,7 @@ priv fn dispatch_band_0(
     mut st: IphlpapiExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(add_ip_address(mut st, a.u32_arg(0u64), a.u32_arg(1u64), a.u32_arg(2u64), a.r9, a.arg(4u64)).to_u64())
         1u64 => .Some(allocate_and_get_arp_ent_table_from_stack(st, a.rcx, a.rdx, a.r8, a.u32_arg(3u64), a.u32_arg(4u64)).to_u64())
@@ -119,7 +119,7 @@ priv fn dispatch_band_1(
     mut st: IphlpapiExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     match id {
         96u64 => .Some(get_unicast_ip_address_entry(st, a.rcx).to_u64())
         97u64 => .Some(get_unicast_ip_address_table(mut st, a.u16_arg(0u64), a.rdx).to_u64())
@@ -224,30 +224,70 @@ priv fn dispatch_band_1(
     }
 }
 
-/// Dispatch a `win32_iphlpapi_ext` export by slot ID (`0..EXPORT_COUNT`) with active `IphlpapiExtHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID (`0..EXPORT_COUNT`) with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: IphlpapiExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 96u64 { return dispatch_band_0(mut st, id, a) }
     if id < EXPORT_COUNT { return dispatch_band_1(mut st, id, a) }
     .None
 }
 
-/// Dispatch a `win32_iphlpapi_ext` export by slot ID using fail-closed `IphlpapiExtHost.Unavailable`.
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID (`0..EXPORT_COUNT`) with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID using `IphlpapiExtHost.Unavailable`
+/// and the active `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_io(
+    mut st: IphlpapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a `win32_iphlpapi_ext` export by slot ID using `IphlpapiExtHost.Unavailable`
+/// and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_id(
     mut st: IphlpapiExtState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { IphlpapiExtHost.Unavailable } {
-        dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_io(mut st, id, a)
     }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` with active `IphlpapiExtHost`.
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `IphlpapiExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: IphlpapiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `IphlpapiExtHost`
+/// and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_at_with_host(
     mut st: IphlpapiExtState,
     base: u64,
@@ -255,11 +295,27 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
-/// Dispatch a synthetic VA relative to `(base, stride)` using `IphlpapiExtHost.Unavailable`.
+/// Dispatch a synthetic VA relative to `(base, stride)` using `IphlpapiExtHost.Unavailable`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_io(
+    mut st: IphlpapiExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `IphlpapiExtHost.Unavailable`
+/// and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_at(
     mut st: IphlpapiExtState,
     base: u64,
@@ -267,62 +323,114 @@ pub fn dispatch_va_at(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { IphlpapiExtHost.Unavailable } {
-        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_io(mut st, base, stride, va, a)
     }
 }
 
-/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `IphlpapiExtHost`.
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: IphlpapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va(va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut st: IphlpapiExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
-    let .Some(id) = export_id_from_va(va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
-/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using `IphlpapiExtHost.Unavailable`.
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(
+    mut st: IphlpapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va(
     mut st: IphlpapiExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { IphlpapiExtHost.Unavailable } {
-        dispatch_va_with_host(mut st, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_io(mut st, va, a)
     }
 }
 
-/// Dispatch an exact case-sensitive `iphlpapi.dll` export name with active `IphlpapiExtHost`.
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_name_with_host_io(
+    mut st: IphlpapiExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_name_with_host(
     mut st: IphlpapiExtState,
     name: str,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_host_io(mut st, name, a)
+    }
 }
 
-/// Dispatch an exact case-sensitive `iphlpapi.dll` export name using `IphlpapiExtHost.Unavailable`.
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_name_with_io(
+    mut st: IphlpapiExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_by_name_with_host_io(mut st, name, a)
+    }
+}
+
+/// Dispatch an exact case-sensitive `iphlpapi.dll` export name using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_name(
     mut st: IphlpapiExtState,
     name: str,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { IphlpapiExtHost.Unavailable } {
-        dispatch_by_name_with_host(mut st, name, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_io(mut st, name, a)
     }
 }
 
-/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` with active `IphlpapiExtHost`.
-/// Writes `RAX` on hit; returns `false` without modifying `ctx` on miss or destroyed state.
-pub fn dispatch_context_with_host(
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_context_with_host_io(
     mut st: IphlpapiExtState,
     va: u64,
     mut ctx: win32_abi_core.Context,
-) -> bool needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let a = Win64Args.from_context(ctx)
-    match dispatch_va_with_host(mut st, va, a) {
+    match dispatch_va_with_host_io(mut st, va, a) {
         .Some(ret) => {
             ctx.gpr[win32_abi_core.RAX] = ret
             true
@@ -331,13 +439,38 @@ pub fn dispatch_context_with_host(
     }
 }
 
-/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` using `IphlpapiExtHost.Unavailable`.
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` with active
+/// `IphlpapiExtHost` and `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_context_with_host(
+    mut st: IphlpapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_context_with_host_io(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_context_with_io(
+    mut st: IphlpapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { IphlpapiExtHost.Unavailable } {
+        dispatch_context_with_host_io(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a default-band synthetic VA against a `win32_abi_core.Context` using
+/// `IphlpapiExtHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_context(
     mut st: IphlpapiExtState,
     va: u64,
     mut ctx: win32_abi_core.Context,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
-    provide { IphlpapiExtHost.Unavailable } {
-        dispatch_context_with_host(mut st, va, mut ctx)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_context_with_io(mut st, va, mut ctx)
     }
 }

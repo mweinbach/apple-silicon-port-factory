@@ -74,7 +74,7 @@ priv fn filter_matches_spec(a: PfFilter, b: PfFilter, require_rule: bool) -> boo
 priv fn read_pf_descriptors(
     ptr_va: u64,
     count: u32,
-) -> Result<Vec<PfFilter>, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> Result<Vec<PfFilter>, u32> needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return .Ok([]) }
     if count > MAX_PF_FILTERS_PER_CALL { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(byte_len) = checked_mul64(count.to_u64(), PF_FILTER_DESCRIPTOR_SIZE) else {
@@ -143,7 +143,7 @@ pub fn pf_create_interface(
     use_log: i32,
     must_be_unique: i32,
     output_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if inbound > PF_ACTION_DROP || outbound > PF_ACTION_DROP || !guest_writable(output_va, 8u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -197,7 +197,7 @@ pub fn pf_bind_interface_to_ip_address(
     handle: u64,
     family: u32,
     address_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if family == PF_IPV6 { return ERROR_IPV6_NOT_IMPLEMENTED }
     if family != PF_IPV4 || !guest_readable(address_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let ip: [u8; 4] = [0u8; 4]
@@ -234,7 +234,7 @@ pub fn pf_bind_interface_to_index(
     index: u32,
     family: u32,
     link_addr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if family == PF_IPV6 { return ERROR_IPV6_NOT_IMPLEMENTED }
     if family != PF_IPV4 { return ERROR_INVALID_PARAMETER }
     let has_link = false
@@ -274,7 +274,7 @@ pub fn pf_add_filters_to_interface(
     c_out: u32,
     p_out_va: u64,
     pf_handle_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
     if c_in == 0u32 && c_out == 0u32 {
         return if st.pf.interfaces.contains(ih) { PFERROR_NO_FILTERS_GIVEN } else { PFERROR_NO_PF_INTERFACE }
@@ -351,7 +351,7 @@ pub fn pf_remove_filters_from_interface(
     p_in_va: u64,
     c_out: u32,
     p_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
     if c_in == 0u32 && c_out == 0u32 {
         return if st.pf.interfaces.contains(ih) { PFERROR_NO_FILTERS_GIVEN } else { PFERROR_NO_PF_INTERFACE }
@@ -426,7 +426,7 @@ pub fn pf_remove_filter_handles(
     ih: u64,
     c_filters: u32,
     pv_handles_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
     if c_filters == 0u32 {
         return if st.pf.interfaces.contains(ih) { PFERROR_NO_FILTERS_GIVEN } else { PFERROR_NO_PF_INTERFACE }
@@ -564,7 +564,7 @@ pub fn pf_rebind_filters(
     mut st: IphlpapiExtState,
     ih: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
     if !guest_readable(info_va, PF_LATEBIND_INFO_SIZE) { return ERROR_INVALID_PARAMETER }
     let .Some(src_p) = guest_rd_u64(info_va + 0x00u64) else { return ERROR_INVALID_PARAMETER }
@@ -615,7 +615,7 @@ pub fn pf_set_log_buffer(
     p_logged_va: u64,
     p_lost_va: u64,
     p_used_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if dw_size.to_u64() < PFLOGFRAME_MIN_SIZE { return ERROR_INSUFFICIENT_BUFFER }
     if (buf_va & 7u64) != 0u64 || (dw_size & 7u32) != 0u32 { return ERROR_MAPPED_ALIGNMENT }
     if dw_threshold > dw_size || dw_threshold.to_u64() < PFLOGFRAME_MIN_SIZE {

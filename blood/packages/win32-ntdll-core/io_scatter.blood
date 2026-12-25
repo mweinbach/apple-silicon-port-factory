@@ -13,14 +13,14 @@ namespace win32_ntdll_core
 
 priv const FILE_NOTIFY_ALL: u32 = 0x0000_017Fu32
 
-priv fn write_iosb(iosb: u64, status: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_iosb(iosb: u64, status: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !wr_u64(iosb + 8u64, info) || !wr_u32(iosb, status.cast_unsigned()) {
         return STATUS_ACCESS_VIOLATION
     }
     status
 }
 
-priv fn cancel_file_io(handle: u64, io_tag: u64, io_status: u64, cur_thread_only: bool) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn cancel_file_io(handle: u64, io_tag: u64, io_status: u64, cur_thread_only: bool) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(io_status, 16u64) { return STATUS_ACCESS_VIOLATION }
     let status = NtdllCoreHost.cancel_io_file(handle, io_tag != 0u64, io_tag, cur_thread_only)
     if status == STATUS_INVALID_HANDLE || status == STATUS_OBJECT_TYPE_MISMATCH {
@@ -29,15 +29,15 @@ priv fn cancel_file_io(handle: u64, io_tag: u64, io_status: u64, cur_thread_only
     write_iosb(io_status, status, 0u64)
 }
 
-pub fn nt_cancel_io_file(handle: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_cancel_io_file(handle: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     cancel_file_io(handle, 0u64, io_status, true)
 }
 
-pub fn nt_cancel_io_file_ex(handle: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_cancel_io_file_ex(handle: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     cancel_file_io(handle, io_tag, io_status, false)
 }
 
-pub fn nt_cancel_synchronous_io_file(thread: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_cancel_synchronous_io_file(thread: u64, io_tag: u64, io_status: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(io_status, 16u64) { return STATUS_ACCESS_VIOLATION }
     let .Some(tid) = NtdllCoreHost.thread_tid_from_handle(thread) else {
         if thread == win32_abi_core.CURRENT_PROCESS_HANDLE || NtdllCoreHost.is_known_handle(thread) {
@@ -80,7 +80,7 @@ pub fn nt_notify_change_directory_file(
     buffer_size: u32,
     filter: u32,
     watch_tree: u8,
-) -> i32 needs { NtdllCoreHost } {
+) -> i32 needs { NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
     if filter == 0u32 || (filter & (std.u32.MAX ^ FILE_NOTIFY_ALL)) != 0u32 {
         return STATUS_INVALID_PARAMETER
@@ -111,7 +111,7 @@ priv fn transfer_scatter_gather(
     segments: u64,
     length: u32,
     offset_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !is_read && (length % 4096u32) != 0u32 { return STATUS_INVALID_PARAMETER }
     if iosb == 0u64 || !mem_writable(iosb, 16u64) { return STATUS_ACCESS_VIOLATION }
     let .Some(finfo) = NtdllCoreHost.file_info_for_handle(handle) else {
@@ -136,11 +136,11 @@ priv fn transfer_scatter_gather(
     if is_read { STATUS_PENDING } else { STATUS_SUCCESS }
 }
 
-pub fn nt_read_file_scatter(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_read_file_scatter(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     transfer_scatter_gather(true, f, ev, apc, ctx, iosb, segs, len, off)
 }
 
-pub fn nt_write_file_gather(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_write_file_gather(f: u64, ev: u64, apc: u64, ctx: u64, iosb: u64, segs: u64, len: u32, off: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     transfer_scatter_gather(false, f, ev, apc, ctx, iosb, segs, len, off)
 }
 
@@ -161,7 +161,7 @@ pub fn rtl_set_io_completion_callback(handle: u64, callback: u64, flags: u32) ->
     if err == 0i32 { STATUS_SUCCESS } else { win32_file_err_to_ntstatus(err.cast_unsigned()) }
 }
 
-pub fn nt_flush_buffers_file_ex(handle: u64, flags: u32, params: u64, size: u32, iosb: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn nt_flush_buffers_file_ex(handle: u64, flags: u32, params: u64, size: u32, iosb: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if params != 0u64 || size != 0u32 { return STATUS_INVALID_PARAMETER }
     let data_only = if flags == 0u32 {
         false

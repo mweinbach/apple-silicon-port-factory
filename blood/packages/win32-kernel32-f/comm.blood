@@ -217,7 +217,7 @@ priv fn build_comm_dcb_inner(
     dcb_va: u64,
     timeouts_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if def_va == 0u64 || dcb_va == 0u64 {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -234,7 +234,7 @@ priv fn build_comm_dcb_inner(
         let _ = guest_write_u32(dcb_va + 4u64, s.baud)
     }
     if s.flags_mask != 0u32 {
-        let cur = port_guest_mem.GuestMemSys.rd_u32(dcb_va + 8u64)
+        let cur = guest_read_u32(dcb_va + 8u64) ?? 0u32
         let _ = guest_write_u32(dcb_va + 8u64, (cur & bnot32(s.flags_mask)) | s.flags_value)
     }
     if s.has_data {
@@ -258,7 +258,7 @@ priv fn build_comm_dcb_inner(
     WIN32_TRUE
 }
 
-pub fn build_comm_dcb_w(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn build_comm_dcb_w(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     build_comm_dcb_inner(def_va, dcb_va, 0u64, true)
 }
 
@@ -266,11 +266,11 @@ pub fn build_comm_dcb_and_timeouts_w(
     def_va: u64,
     dcb_va: u64,
     timeouts_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     build_comm_dcb_inner(def_va, dcb_va, timeouts_va, true)
 }
 
-pub fn build_comm_dcb_a(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn build_comm_dcb_a(def_va: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     build_comm_dcb_inner(def_va, dcb_va, 0u64, false)
 }
 
@@ -278,7 +278,7 @@ pub fn build_comm_dcb_and_timeouts_a(
     def_va: u64,
     dcb_va: u64,
     timeouts_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     build_comm_dcb_inner(def_va, dcb_va, timeouts_va, false)
 }
 
@@ -324,7 +324,7 @@ priv fn serial_output(
     function: u32,
     out_va: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(out_va, out_len.to_u64(), true) { return fail_bool(ERROR_NOACCESS) }
     let empty: Vec<u8> = Vec.new()
@@ -338,7 +338,7 @@ priv fn serial_output(
     WIN32_TRUE
 }
 
-pub fn get_comm_mask(h: u64, mask_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_mask(h: u64, mask_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     serial_output(h, 16u32, mask_va, 4u32)
 }
 
@@ -347,19 +347,19 @@ pub fn set_comm_mask(h: u64, mask: u32) -> i32 needs { port_guest_mem.GuestMemSy
     serial_finish_empty(h, 17u32, b.view_of())
 }
 
-pub fn get_comm_modem_status(h: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_modem_status(h: u64, status_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     serial_output(h, 26u32, status_va, 4u32)
 }
 
-pub fn get_comm_properties(h: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_properties(h: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     serial_output(h, 29u32, prop_va, 64u32)
 }
 
-pub fn get_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     serial_output(h, 8u32, timeouts_va, 20u32)
 }
 
-pub fn set_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_comm_timeouts(h: u64, timeouts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if timeouts_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     match (try guest_read_checked(timeouts_va, 20u64)) {
         .Ok(b) => serial_finish_empty(h, 7u32, b.view_of())
@@ -392,7 +392,7 @@ pub fn wait_comm_event(
     h: u64,
     events_va: u64,
     ov_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if ov_va == 0u64 {
         return serial_output(h, 18u32, events_va, 4u32)
     }
@@ -452,7 +452,7 @@ pub fn clear_comm_error(
     h: u64,
     errors_va: u64,
     stat_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if (errors_va != 0u64 && !guest_accessible(errors_va, 4u64, true))
         || (stat_va != 0u64 && !guest_accessible(stat_va, 12u64, true))
     {
@@ -562,7 +562,7 @@ priv fn serial_get_settings(h: u64) -> Result<SerialDriverSettings, u32> needs {
     .Ok(SerialDriverSettings { baud, line, flow, chars })
 }
 
-pub fn get_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if dcb_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let s = match serial_get_settings(h) {
         .Ok(v) => move v
@@ -575,7 +575,7 @@ pub fn get_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMe
     WIN32_TRUE
 }
 
-pub fn set_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_comm_state(h: u64, dcb_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if dcb_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let raw = match (try guest_read_checked(dcb_va, 28u64)) {
         .Ok(b) => move b
@@ -596,7 +596,7 @@ priv fn publish_comm_config_bytes(
     config_va: u64,
     size_va: u64,
     dcb: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let out = zero_vec(52u64)
     out[0u64] = 52u8
     out[4u64] = 1u8
@@ -616,7 +616,7 @@ priv fn publish_comm_config_bytes(
 priv fn check_comm_config_out(
     config_va: u64,
     size_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if config_va == 0u64 || size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let cap = match (try guest_read_u32_checked(size_va)) {
         .Ok(v) => v
@@ -634,7 +634,7 @@ priv fn check_comm_config_out(
     .Ok(())
 }
 
-pub fn get_comm_config(h: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_comm_config(h: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if check_comm_config_out(config_va, size_va) is .Err(e) { return fail_bool(e) }
     let s = match serial_get_settings(h) {
         .Ok(v) => move v
@@ -644,7 +644,7 @@ pub fn get_comm_config(h: u64, config_va: u64, size_va: u64) -> i32 needs { port
     publish_comm_config_bytes(config_va, size_va, dcb.view_of())
 }
 
-pub fn set_comm_config(h: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_comm_config(h: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if size < 52u32 || config_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Ok(dcb_va) = (try port_bytes.checked_add_u64(config_va, 8u64)) else {
         return fail_bool(ERROR_NOACCESS)
@@ -674,7 +674,7 @@ priv fn comm_port_name(name: str) -> Result<str, u32> {
 priv fn read_comm_port_arg(
     addr: u64,
     wide: bool,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let raw = match (try guest_read_terminated_bytes(addr, wide, 260u64)) {
         .Ok(b) => move b
         .Err(e) => { return .Err(e.code) }
@@ -720,7 +720,7 @@ priv fn get_default_comm_config_inner(
     config_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if check_comm_config_out(config_va, size_va) is .Err(e) { return fail_bool(e) }
     let port = match read_comm_port_arg(name_va, wide) {
@@ -734,11 +734,11 @@ priv fn get_default_comm_config_inner(
     publish_comm_config_bytes(config_va, size_va, dcb.view_of())
 }
 
-pub fn get_default_comm_config_w(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_default_comm_config_w(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     get_default_comm_config_inner(name_va, config_va, size_va, true)
 }
 
-pub fn get_default_comm_config_a(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_default_comm_config_a(name_va: u64, config_va: u64, size_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     get_default_comm_config_inner(name_va, config_va, size_va, false)
 }
 
@@ -747,7 +747,7 @@ priv fn set_default_comm_config_inner(
     config_va: u64,
     size: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if config_va == 0u64 || size < 52u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let port = match read_comm_port_arg(name_va, wide) {
         .Ok(p) => p
@@ -766,11 +766,11 @@ priv fn set_default_comm_config_inner(
     }
 }
 
-pub fn set_default_comm_config_w(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_default_comm_config_w(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_default_comm_config_inner(name_va, config_va, size, true)
 }
 
-pub fn set_default_comm_config_a(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn set_default_comm_config_a(name_va: u64, config_va: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     set_default_comm_config_inner(name_va, config_va, size, false)
 }
 
@@ -780,7 +780,7 @@ priv fn comm_config_dialog_inner(
     hwnd: u64,
     config_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let port = match read_comm_port_arg(name_va, wide) {
         .Ok(p) => p
         .Err(e) => { return fail_bool(e) }
@@ -818,7 +818,7 @@ pub fn comm_config_dialog_w(
     name_va: u64,
     hwnd: u64,
     config_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     comm_config_dialog_inner(mut state, name_va, hwnd, config_va, true)
 }
 
@@ -827,6 +827,6 @@ pub fn comm_config_dialog_a(
     name_va: u64,
     hwnd: u64,
     config_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     comm_config_dialog_inner(mut state, name_va, hwnd, config_va, false)
 }

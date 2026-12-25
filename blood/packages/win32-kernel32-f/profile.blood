@@ -437,7 +437,7 @@ priv fn profile_output(
     text: str,
     wide: bool,
     multi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || cap == 0u32 { return 0u32 }
     let cap_u64 = cap.to_u64()
     let raw = encode_text_units_le(text, wide)
@@ -471,7 +471,7 @@ priv fn profile_get_string(
     cap: u32,
     filename_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || cap == 0u32 { return 0u32 }
     let p = read_profile(guest_read_opt_text(filename_va, wide))
     let .Some(section) = guest_read_opt_text(section_va, wide) else {
@@ -502,7 +502,7 @@ priv fn profile_get_section(
     cap: u32,
     filename_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if section_va == 0u64 || out_va == 0u64 {
         return fail_u32(ERROR_INVALID_PARAMETER)
     }
@@ -523,7 +523,7 @@ priv fn profile_get_int(
     default_val: i32,
     filename_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let p = read_profile(guest_read_opt_text(filename_va, wide))
     let text: str = match guest_read_opt_text(section_va, wide) {
         .None => profile_list(p, .None, false)
@@ -571,7 +571,7 @@ priv fn profile_write_string(
     value_opt: Option<str>,
     filename_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let .Some(section) = guest_read_opt_text(section_va, wide) else {
         if entry_va != 0u64 || value_opt.is_some() {
             set_last_error(ERROR_FILE_NOT_FOUND)
@@ -598,7 +598,7 @@ priv fn profile_write_section(
     lines_va: u64,
     filename_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let .Some(section) = guest_read_opt_text(section_va, wide) else {
         if lines_va != 0u64 { set_last_error(ERROR_INVALID_PARAMETER) }
         return WIN32_FALSE
@@ -620,9 +620,9 @@ priv fn profile_write_section(
     let cur = lines_va
     while guest_accessible(cur, stride, false) {
         let first_zero = if wide {
-            port_guest_mem.GuestMemSys.rd_u16(cur) == 0u16
+            (guest_read_u16(cur) ?? 0u16) == 0u16
         } else {
-            port_guest_mem.GuestMemSys.rd_u8(cur) == 0u8
+            (guest_read_u8(cur) ?? 0u8) == 0u8
         }
         if first_zero { break }
         let raw = match (try guest_read_terminated_bytes(cur, wide, DEFAULT_MAX_STR_LEN)) {
@@ -663,7 +663,7 @@ priv fn profile_write_struct(
     len: u32,
     filename_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 {
         return profile_write_string(section_va, entry_va, .None, filename_va, wide)
     }
@@ -697,7 +697,7 @@ priv fn profile_get_struct(
     len: u32,
     filename_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let .Some(section) = guest_read_opt_text(section_va, wide) else { return WIN32_FALSE }
     let .Some(entry) = guest_read_opt_text(entry_va, wide) else { return WIN32_FALSE }
     if data_va == 0u64 && len != 0u32 {
@@ -727,83 +727,83 @@ priv fn profile_get_struct(
     WIN32_TRUE
 }
 
-pub fn get_private_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(s, e, d, o, c, f, false)
 }
-pub fn get_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_string_a(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(s, e, d, o, c, 0u64, false)
 }
-pub fn get_private_profile_section_a(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_section_a(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_section(s, o, c, f, false)
 }
-pub fn get_profile_section_a(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_section_a(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_section(s, o, c, 0u64, false)
 }
-pub fn get_private_profile_section_names_a(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_section_names_a(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(0u64, 0u64, 0u64, o, c, f, false)
 }
-pub fn get_private_profile_int_a(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_int_a(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_int(s, e, d, f, false)
 }
-pub fn get_profile_int_a(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_int_a(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_int(s, e, d, 0u64, false)
 }
-pub fn write_private_profile_string_a(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_string_a(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_string(s, e, guest_read_opt_text(v, false), f, false)
 }
-pub fn write_profile_string_a(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_profile_string_a(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_string(s, e, guest_read_opt_text(v, false), 0u64, false)
 }
-pub fn write_private_profile_section_a(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_section_a(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_section(s, l, f, false)
 }
-pub fn write_profile_section_a(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_profile_section_a(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_section(s, l, 0u64, false)
 }
-pub fn write_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_struct(s, e, d, l, f, false)
 }
-pub fn get_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_struct_a(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_struct(s, e, d, l, f, false)
 }
 
-pub fn get_private_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(s, e, d, o, c, f, true)
 }
-pub fn get_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_string_w(s: u64, e: u64, d: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(s, e, d, o, c, 0u64, true)
 }
-pub fn get_private_profile_section_w(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_section_w(s: u64, o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_section(s, o, c, f, true)
 }
-pub fn get_profile_section_w(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_section_w(s: u64, o: u64, c: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_section(s, o, c, 0u64, true)
 }
-pub fn get_private_profile_section_names_w(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_section_names_w(o: u64, c: u32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_string(0u64, 0u64, 0u64, o, c, f, true)
 }
-pub fn get_private_profile_int_w(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_int_w(s: u64, e: u64, d: i32, f: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_int(s, e, d, f, true)
 }
-pub fn get_profile_int_w(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_profile_int_w(s: u64, e: u64, d: i32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_int(s, e, d, 0u64, true)
 }
-pub fn write_private_profile_string_w(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_string_w(s: u64, e: u64, v: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_string(s, e, guest_read_opt_text(v, true), f, true)
 }
-pub fn write_profile_string_w(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_profile_string_w(s: u64, e: u64, v: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_string(s, e, guest_read_opt_text(v, true), 0u64, true)
 }
-pub fn write_private_profile_section_w(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_section_w(s: u64, l: u64, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_section(s, l, f, true)
 }
-pub fn write_profile_section_w(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_profile_section_w(s: u64, l: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_section(s, l, 0u64, true)
 }
-pub fn write_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn write_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_write_struct(s, e, d, l, f, true)
 }
-pub fn get_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+pub fn get_private_profile_struct_w(s: u64, e: u64, d: u64, l: u32, f: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     profile_get_struct(s, e, d, l, f, true)
 }
 
@@ -850,7 +850,7 @@ pub fn query_win31_ini_files_mapped_to_registry(
     buffer_va: u64,
     capacity: u32,
     used_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if used_va == 0u64 || !guest_accessible(used_va, 4u64, true) {
         return fail_bool(ERROR_NOACCESS)
     }

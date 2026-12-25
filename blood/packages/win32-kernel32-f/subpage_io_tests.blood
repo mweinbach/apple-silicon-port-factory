@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests verifying `win32_kernel32_f` routes guest probing, reads, and
+/// writes through `win32_rt_base.GuestIo` on a simulated 16 KiB `PROT_NONE`
+/// host page whose subpage 1 (`[0x1000..0x2000)`) is denied, while honoring
+/// explicit `Kernel32FHost.vm_first_inaccessible` overrides.
+namespace win32_kernel32_f
+
+priv const K32_SUBPAGE_HOST_LEN: u64 = 16384u64
+priv const K32_SUBPAGE_DENY_LO: u64 = 4096u64
+priv const K32_SUBPAGE_DENY_HI: u64 = 8192u64
+
+priv fn mock_translate_k32(
+    guest_base: u64,
+    backing: u64,
+    addr: u64,
+    len: u64,
+    write: bool,
+    deny_read: bool,
+) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = (try port_bytes.checked_add_u64(addr, len)) else { return .None }
+    let g_end = guest_base + K32_SUBPAGE_HOST_LEN
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    let touches_denied = off < K32_SUBPAGE_DENY_HI && off_end > K32_SUBPAGE_DENY_LO
+    if touches_denied && (write || deny_read) { return .None }
+    .Some(backing + off)
+}
+
+priv layer MockSubpageIoK32(
+    guest_base: u64,
+    backing: u64,
+    deny_read: bool,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = mock_translate_k32(guest_base, backing, addr, len, write, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = mock_translate_k32(guest_base, backing, addr, dst.len(), false, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = mock_translate_k32(guest_base, backing, addr, src.len(), true, deny_read) else {
+            return false
+        }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let g_end = guest_base + K32_SUBPAGE_HOST_LEN
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        let i: u64 = 0u64
+        while i < max_units {
+            let .Some(tva) = mock_translate_k32(guest_base, backing, cur, unit_bytes, false, deny_read) else {
+                return .None
+            }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+            i += 1u64
+        }
+        .None
+    }
+}
+
+priv layer SubpageK32FHost(deny_va: u64): Kernel32FHost {
+    fn heap_alloc(_b: u64, _z: bool) -> u64 { 0u64 }
+    fn heap_free(_p: u64) -> bool { false }
+    fn is_accessible(addr: u64, len: u64, _w: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_first_inaccessible(addr: u64, len: u64, _w: bool) -> Option<u64> {
+        if len == 0u64 { return .None }
+        if deny_va != 0u64 {
+            let .Ok(end) = (try port_bytes.checked_add_u64(addr, len)) else { return .Some(addr) }
+            if addr <= deny_va && deny_va < end { return .Some(deny_va) }
+        }
+        .None
+    }
+    fn safe_read(_a: u64, _l: u64) -> Option<Vec<u8>> { .None }
+    fn string_page_prefix(_a: u64, _m: u64) -> Vec<u8> { Vec.new() }
+    fn check_process_handle(h: u64) -> u32 { if h == CURRENT_PROCESS_HANDLE { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE } }
+    fn has_privilege(_l: u32) -> bool { false }
+    fn reported_physical_memory() -> Option<u64> { .Some(0x1_0000_0000u64) }
+    fn windows_dir() -> str { DEFAULT_WINDOWS_DIR }
+    fn current_dir() -> str { DEFAULT_CURRENT_DIR }
+    fn device_io_control(_h: u64, _i: u32, _in: [u8], _o: u32) -> Vec<u8> fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn device_io_control_overlapped(_h: u64, _i: u32, _ov: u64, _ol: u32, _p: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_read_hklm_binary(_s: str, _v: str) -> Vec<u8> fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn reg_write_hklm_binary(_s: str, _v: str, _d: [u8]) fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn reg_list_ini_mappings() -> Vec<IniRegEntry> fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn is_window(_h: u64) -> bool { false }
+    fn is_valid_callback(_v: u64) -> bool { false }
+    fn call_guest5(_f: u64, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn file_pread_handle(_h: u64, _o: u64, _l: u32) -> IoRingReadResult { .Err { hr: HRESULT_ERROR_NOT_SUPPORTED } }
+    fn event_is_valid(_h: u64) -> bool { false }
+    fn event_signal(_h: u64) -> bool { false }
+    fn wait_single_zero(_h: u64) -> u32 { WAIT_FAILED }
+    fn vfs_read_file(_p: str, _m: u64) -> StampedFile fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vfs_write_file(_p: str, _d: [u8], _c: bool) fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vfs_replace_file_if_stamp(_p: str, _l: u64, _h: u64, _d: [u8]) fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vfs_is_file(_p: str) -> bool { false }
+    fn vfs_list_subdirs(_p: str) -> Vec<str> fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vfs_mounted_drives() -> Vec<u8> { Vec.new() }
+    fn vfs_dos_mount_status(_r: str) -> Option<bool> { .None }
+    fn vfs_dos_mount_folders() -> Vec<str> { Vec.new() }
+    fn vfs_volume_space(_p: str) -> VolumeSpace fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn kuser_shared_data_base() -> u64 { 0x7FFE_0000u64 }
+    fn read_kuser_shadow(_o: u64, _l: u64) -> Option<Vec<u8>> { .None }
+    fn read_passive_snapshot(_p: u64, _a: u64, _b: u64, _s: u64, _o: u64) -> Option<i32> { .None }
+    fn read_process_memory(_a: u64, _b: u64, _s: u64) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn write_process_memory(_a: u64, _b: u64, _s: u64) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vm_alloc(_a: u64, _s: u64, _t: u32, _p: u32) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vm_alloc_extended(_a: u64, _s: u64, _t: u32, _p: u32, _lo: u64, _hi: u64, _al: u64) -> u64 fails { HostWin32Error } { 0x4200_0000u64 }
+    fn vm_free(_a: u64, _s: u64, _t: u32) fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vm_protect(_a: u64, _s: u64, _t: u32, _o: u64) fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vm_query(_a: u64, _o: u64, _l: u64) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn vm_query_region_info(_a: u64) -> Option<VmRegionInfo> {
+        .Some(VmRegionInfo { base: 0x4200_0000u64, protection: 4u32, flags: 0u32, size: 4096u64, commit: 4096u64 })
+    }
+    fn vm_lock(_a: u64, _s: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn vm_prefetch_range(_s: u64, _e: u64) -> bool { true }
+    fn vm_discard(_a: u64, _s: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn heap_all_handles() -> Vec<u64> fails { HostWin32Error } { [T_HEAP_H] }
+    fn heap_lock(_h: u64) -> bool { false }
+    fn heap_unlock(_h: u64) -> bool { false }
+    fn heap_summary(_h: u64) -> HeapSummaryInfo fails { HostNtError } { HeapSummaryInfo { allocated: 64u64, committed: 4096u64 } }
+    fn global_lock(_h: u64) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn global_unlock(_h: u64) -> bool fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn register_secure_mem_callback(_c: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn deregister_secure_mem_callback(_c: u64) -> bool { false }
+    fn loader_is_present() -> bool { false }
+    fn loader_main_module() -> Option<u64> { .None }
+    fn loader_get_module_handle(_n: str) -> Option<u64> { .None }
+    fn loader_get_proc_address(_h: u64, _n: str) -> Option<u64> { .None }
+    fn loader_is_module_live(_b: u64) -> bool { false }
+    fn loader_module_path(_b: u64) -> Option<str> { .None }
+    fn loader_module_image_info(_b: u64) -> Option<ModuleImageInfo> { .None }
+    fn loader_module_from_address(_a: u64) -> Option<u64> { .None }
+    fn loader_loaded_modules() -> Vec<u64> { Vec.new() }
+    fn loader_process_image(_p: u64) -> str fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn loader_mapped_file_name(_p: u64, _a: u64) -> str fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn loader_load_library(_p: str, _f: u32) -> u64 fails { HostWin32Error } { fail HostWin32Error { code: ERROR_NOT_SUPPORTED } }
+    fn loader_free_library(_b: u64) -> bool { false }
+    fn loader_resource_bounds(_h: u64) -> Option<ResourceBounds> { .None }
+    fn loader_has_datafile_tag(_b: u64) -> bool { false }
+    fn nls_resolve_lcid(_l: u32) -> Option<ResolvedLocale> { .None }
+    fn nls_resolve_tag(_t: str) -> Option<ResolvedLocale> { .None }
+    fn nls_resource_language_order() -> Vec<u16> { Vec.new() }
+    fn nls_installed_ui_languages() -> Vec<str> { Vec.new() }
+    fn actctx_create(_d: u64, _w: bool) -> u64 fails { HostNtError } { fail HostNtError { status: STATUS_NOT_SUPPORTED } }
+    fn actctx_add_ref(_h: u64) {}
+    fn actctx_release(_h: u64) {}
+    fn actctx_activate(_f: u32, _h: u64, _o: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_deactivate(_f: u32, _c: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_get_current(_o: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_find_section_guid(_f: u32, _e: u64, _s: u32, _k: u64, _i: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_find_section_string(_f: u32, _e: u64, _s: u32, _k: u64, _i: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_query(_f: u32, _h: u64, _i: u64, _c: u32, _b: u64, _cap: u64, _r: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_query_settings(_f: u32, _h: u64, _n: u64, _nm: u64, _b: u64, _cap: u64, _r: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn actctx_zombify(_h: u64) -> i32 { STATUS_NOT_SUPPORTED }
+}
+
+priv fn k32_tok(name: str) -> u64 {
+    let id = export_id_by_name(name) ?? 9999u64
+    DISPATCH_BASE + id * DISPATCH_STRIDE
+}
+
+test "kernel32_f GuestIo handles 4 KiB subpage 0 boundary strings and atomic writes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved_err = win32_rt_base.tls_get_last_error()
+        let span = std.num.max(port_guest_mem.page_size(), K32_SUBPAGE_HOST_LEN)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = Kernel32FState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+            win32_rt_base.tls_set_last_error(saved_err)
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xCCu8, K32_SUBPAGE_HOST_LEN)
+
+        // Backward-compatible `dispatch_va` (no `GuestIo` in scope) still runs via `GuestIo.Direct`.
+        assert dispatch_va(mut st, k32_tok("IsBadReadPtr"), Win64Args.from_regs(0x1000u64, 4u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+        assert dispatch_va(mut st, k32_tok("IsBadReadPtr"), Win64Args.from_regs(backing, 4u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+        // PrefetchVirtualMemory entry at +16 (valid) and at +0x800 (explicitly denied by host override).
+        port_guest_mem.GuestMemSys.wr_u64(backing + 16u64, 0x10000u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 24u64, 4096u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 0x800u64, 0x10000u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 0x808u64, 4096u64)
+        // Extended parameter (type 2 = preferred NUMA node) at +64 (valid) and +4088 (straddling).
+        port_guest_mem.GuestMemSys.wr_u64(backing + 64u64, 2u64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 72u64, 0u64)
+        // HeapSummary cbSize=40 at +128 (valid) and +4080 (straddling).
+        port_guest_mem.GuestMemSys.wr_u32(backing + 128u64, 40u32)
+        // NUL-terminated ANSI "hi\0" ending right at 0x1000 (+4093..+4096).
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4093u64, 'h')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4094u64, 'i')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4095u64, 0u8)
+
+        let deny_va = guest_base + 0x800u64
+        provide { MockSubpageIoK32(guest_base, backing, true), SubpageK32FHost(deny_va) } {
+            // `IsBad*Ptr` via `Unavailable` (`dispatch_va_with_io`) falls through `.None` to `GuestIo.probe`.
+            assert dispatch_va_with_io(mut st, k32_tok("IsBadReadPtr"), Win64Args.from_regs(guest_base, 16u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va_with_io(mut st, k32_tok("IsBadReadPtr"), Win64Args.from_regs(guest_base + 4096u64, 4u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert dispatch_va_with_io(mut st, k32_tok("IsBadWritePtr"), Win64Args.from_regs(guest_base + 4092u64, 8u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert dispatch_va_with_io(mut st, k32_tok("IsBadStringPtrA"), Win64Args.from_regs(guest_base + 4093u64, 16u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            // `guest_read_terminated_bytes` stops at NUL right before denied subpage 1.
+            let .Ok(sraw) = (try guest_read_terminated_bytes(guest_base + 4093u64, false, 32u64)) else {
+                assert false
+                return
+            }
+            assert sraw.len() == 2u64 && sraw[0u64] == 'h' && sraw[1u64] == 'i'
+
+            // `PrefetchVirtualMemory`: valid subpage 0 succeeds; explicit host override & straddling fail with ERROR_NOACCESS.
+            assert dispatch_va_with_host_io(mut st, k32_tok("PrefetchVirtualMemory"), Win64Args.from_regs(CURRENT_PROCESS_HANDLE, 1u64, guest_base + 16u64, 0u64, 0u64)) == .Some(1u64)
+            assert dispatch_by_name_with_io(mut st, "PrefetchVirtualMemory", Win64Args.from_regs(CURRENT_PROCESS_HANDLE, 1u64, deny_va, 0u64, 0u64)) == .Some(0u64)
+            assert get_last_error() == ERROR_NOACCESS
+            assert dispatch_by_name_with_io(mut st, "IsBadReadPtr", Win64Args.from_regs(deny_va, 4u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert dispatch_by_name_with_io(mut st, "PrefetchVirtualMemory", Win64Args.from_regs(CURRENT_PROCESS_HANDLE, 1u64, guest_base + 4088u64, 0u64, 0u64)) == .Some(0u64)
+            assert get_last_error() == ERROR_NOACCESS
+
+            // `VirtualAlloc2` reads extended params via `GuestIo` and rejects straddling span.
+            assert virtual_alloc_2(0u64, 0u64, 4096u64, MEM_RESERVE, 4u32, guest_base + 64u64, 1u32) == 0x4200_0000u64
+            assert virtual_alloc_2(0u64, 0u64, 4096u64, MEM_RESERVE, 4u32, guest_base + 4088u64, 1u32) == 0u64
+            assert get_last_error() == ERROR_NOACCESS
+
+            // Valid subpage 0 write vs straddling writes without partial writes.
+            assert heap_summary(T_HEAP_H, 0u32, guest_base + 128u64) == WIN32_TRUE
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 136u64) == 64u64
+
+            port_guest_mem.GuestMemSys.fill(backing + 4064u64, 0xCCu8, 64u64)
+            assert query_virtual_memory_information(CURRENT_PROCESS_HANDLE, 0x4200_0000u64, 0u32, guest_base + 4080u64, 24u64, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOACCESS
+            for i in 4080u64..4096u64 {
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + i) == 0xCCu8
+            }
+            assert !guest_write_u64(guest_base + 4092u64, 0x1122_3344_5566_7788u64)
+            assert !guest_zero_bytes(guest_base + 4094u64, 8u64)
+            for i in 4092u64..4096u64 {
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + i) == 0xCCu8
+            }
+
+            // Unterminated ANSI string crossing into denied subpage 1 fails cleanly.
+            assert is_bad_string_ptr_a(guest_base + 4093u64, 16u64) == WIN32_TRUE
+            assert (try guest_read_terminated_bytes(guest_base + 4093u64, false, 16u64)).is_err()
+
+            // UTF-16LE "A\0" ending right at 0x1000 (+4092..+4096) succeeds; "A" at +4094 fails.
+            port_guest_mem.GuestMemSys.wr_u16(backing + 4092u64, 65u16)
+            port_guest_mem.GuestMemSys.wr_u16(backing + 4094u64, 0u16)
+            assert is_bad_string_ptr_w(guest_base + 4092u64, 16u64) == WIN32_FALSE
+            port_guest_mem.GuestMemSys.wr_u16(backing + 4094u64, 65u16)
+            assert is_bad_string_ptr_w(guest_base + 4094u64, 16u64) == WIN32_TRUE
+        }
+    }
+}

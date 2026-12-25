@@ -57,7 +57,7 @@ priv fn t_call_stk(
     regs: [u64; 4],
     rsp: u64,
     extra: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..extra.len() {
         assert guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, extra[i])
     }
@@ -74,7 +74,7 @@ priv fn t_call_stk(
     res
 }
 
-priv fn t_read_ansi(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+priv fn t_read_ansi(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     match guest_read_cstr_bounded(va, max_len) {
         .Ok(bytes) => (try std.text.from_utf8(bytes)).ok() ?? ""
         .Err(_) => ""
@@ -118,7 +118,7 @@ priv fn t_write_pf_desc(
     proto: u32,
     late_bound: u32,
     ports: [u16; 4],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     assert guest_zero(base, 0x40u64)
     assert guest_wr_bytes(ip_pool + 0u64, ips[0])
     assert guest_wr_bytes(ip_pool + 4u64, ips[1])
@@ -245,7 +245,7 @@ test "iphlpapi_ext contract table and registration" {
 }
 
 test "iphlpapi_ext dispatch entrypoints and idempotent destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert !st.is_destroyed()
         assert data_exports(st).is_empty()
@@ -296,7 +296,7 @@ test "iphlpapi_ext dispatch entrypoints and idempotent destroy" {
 // ---------------------------------------------------------------------------
 
 test "iphlpapi_ext fail closed under unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16_384u64)
         defer t_free(mem, 16_384u64)
         let rsp = mem + 0x3000u64
@@ -369,7 +369,7 @@ test "iphlpapi_ext fail closed under unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "iphlpapi_ext pure helpers and parse network string" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16_384u64)
         defer t_free(mem, 16_384u64)
         let st = new()
@@ -523,7 +523,7 @@ test "iphlpapi_ext pure helpers and parse network string" {
 // ---------------------------------------------------------------------------
 
 test "iphlpapi_ext packet filter engine offline" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16_384u64)
         defer t_free(mem, 16_384u64)
         let rsp = mem + 0x3000u64

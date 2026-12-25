@@ -281,7 +281,7 @@ priv fn dispatch_part_0(
     mut state: Kernel32FState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(bool_to_rax(activate_actctx(a.rcx, a.rdx)))
         1u64 => .Some(add_dll_directory(mut state, a.rcx))
@@ -388,7 +388,7 @@ priv fn dispatch_part_1(
     mut state: Kernel32FState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     match id {
         94u64 => .Some(get_tape_parameters(a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
         95u64 => .Some(get_tape_position(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)).to_u64())
@@ -497,20 +497,47 @@ priv fn dispatch_part_1(
     }
 }
 
-/// Dispatch dense export ID `0..188` using the active `Kernel32FHost`.
-/// Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch dense export ID `0..188` using the active `Kernel32FHost` and
+/// `win32_rt_base.GuestIo`. Returns `.None` if `state.destroyed` or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host_io(
     mut state: Kernel32FState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 94u64 { return dispatch_part_0(mut state, id, a) }
     if id < EXPORT_COUNT { return dispatch_part_1(mut state, id, a) }
     .None
 }
 
-/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32FHost`.
+/// Dispatch dense export ID `0..188` using the active `Kernel32FHost` and
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_with_host(
+    mut state: Kernel32FState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32FHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Kernel32FState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `Kernel32FHost`
+/// and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_at_with_host(
     mut state: Kernel32FState,
     base_va: u64,
@@ -518,30 +545,64 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
-    if state.destroyed { return .None }
-    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base_va, stride, va, a)
+    }
 }
 
-/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Kernel32FHost`.
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Kernel32FHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Kernel32FState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `Kernel32FHost`
+/// and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va_with_host(
     mut state: Kernel32FState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using
-/// `Kernel32FHost.Unavailable` (fail-closed).
+/// `Kernel32FHost.Unavailable` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_io(
+    mut state: Kernel32FState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    provide { Kernel32FHost.Unavailable } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using
+/// `Kernel32FHost.Unavailable` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_va(
     mut state: Kernel32FState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    provide { Kernel32FHost.Unavailable } {
-        dispatch_va_with_host(mut state, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_io(mut state, va, a)
     }
+}
+
+/// Alias for `dispatch_va_with_host_io` using the default synthetic token band.
+pub fn dispatch_token_with_host_io(
+    mut state: Kernel32FState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, token, a)
 }
 
 /// Alias for `dispatch_va_with_host` using the default synthetic token band.
@@ -553,6 +614,15 @@ pub fn dispatch_token_with_host(
     dispatch_va_with_host(mut state, token, a)
 }
 
+/// Alias for `dispatch_va_with_io` using `Kernel32FHost.Unavailable`.
+pub fn dispatch_token_with_io(
+    mut state: Kernel32FState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    dispatch_va_with_io(mut state, token, a)
+}
+
 /// Alias for `dispatch_va` using `Kernel32FHost.Unavailable`.
 pub fn dispatch_token(
     mut state: Kernel32FState,
@@ -562,13 +632,26 @@ pub fn dispatch_token(
     dispatch_va(mut state, token, a)
 }
 
-/// Dispatch an exact case-sensitive `kernel32.dll` export name using `Kernel32FHost`.
+/// Dispatch an exact case-sensitive `kernel32.dll` export name using
+/// `Kernel32FHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_name_with_io(
+    mut state: Kernel32FState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
+/// Dispatch an exact case-sensitive `kernel32.dll` export name using
+/// `Kernel32FHost` and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_by_name(
     mut state: Kernel32FState,
     name: str,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
-    if state.destroyed { return .None }
-    let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_name_with_io(mut state, name, a)
+    }
 }

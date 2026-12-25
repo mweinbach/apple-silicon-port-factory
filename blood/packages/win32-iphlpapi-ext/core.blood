@@ -132,7 +132,7 @@ pub fn get_current_thread_compartment_id() -> u32 {
 pub fn convert_length_to_ipv4_mask(
     length: u32,
     mask_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if mask_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if length > 32u32 {
         let _ = guest_wr_u32(mask_va, 0xFFFF_FFFFu32)
@@ -146,7 +146,7 @@ pub fn convert_length_to_ipv4_mask(
 pub fn convert_ipv4_mask_to_length(
     mask: u32,
     length_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bits = bswap32(mask)
     let ones = u32_leading_ones(bits)
     if length_va == 0u64 || ones + u32_trailing_zeros(bits) != 32u32 {
@@ -160,7 +160,7 @@ pub fn convert_guid_to_string_a(
     guid_va: u64,
     out_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len < 39u32 { return ERROR_INSUFFICIENT_BUFFER }
     if guid_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(g) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
@@ -172,7 +172,7 @@ pub fn convert_guid_to_string_w(
     guid_va: u64,
     out_va: u64,
     len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len < 39u32 { return ERROR_INSUFFICIENT_BUFFER }
     if guid_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(g) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
@@ -183,7 +183,7 @@ pub fn convert_guid_to_string_w(
 pub fn convert_string_to_guid_w(
     text_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if text_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(text) = guest_read_wstr_strict(text_va, 39u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(g) = parse_guid_braced(text) else { return ERROR_INVALID_PARAMETER }
@@ -255,7 +255,7 @@ pub fn convert_interface_index_to_luid(
     st: IphlpapiExtState,
     index: u32,
     luid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND) {
         .Ok(iface) => {
@@ -273,7 +273,7 @@ pub fn convert_interface_alias_to_luid(
     st: IphlpapiExtState,
     alias_va: u64,
     luid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if alias_va == 0u64 || luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(text) = guest_read_wstr_strict(alias_va, IF_MAX_STRING_SIZE + 1u64) else {
         return ERROR_INVALID_PARAMETER
@@ -300,7 +300,7 @@ pub fn convert_interface_guid_to_luid(
     st: IphlpapiExtState,
     guid_va: u64,
     luid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 || luid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(id) = guest_rd_guid(guid_va) else { return ERROR_INVALID_PARAMETER }
     match find_iface_by_guid(st, id, ERROR_INVALID_PARAMETER) {
@@ -319,7 +319,7 @@ pub fn convert_interface_luid_to_index(
     st: IphlpapiExtState,
     luid_va: u64,
     index_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if luid_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
     match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
@@ -339,7 +339,7 @@ pub fn convert_interface_luid_to_alias(
     luid_va: u64,
     alias_va: u64,
     len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if luid_va == 0u64 || alias_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
     let iface = match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
@@ -356,7 +356,7 @@ pub fn convert_interface_luid_to_guid(
     st: IphlpapiExtState,
     luid_va: u64,
     guid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if luid_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(luid) = guest_rd_u64(luid_va) else { return ERROR_INVALID_PARAMETER }
     match find_iface_by_luid(st, luid, ERROR_FILE_NOT_FOUND) {
@@ -378,7 +378,7 @@ pub fn nh_get_interface_name_from_guid(
     out_buf_len_va: u64,
     _cache: u32,
     _refresh: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_readable(guid_va, 16u64) || !guest_writable(out_buf_len_va, 4u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -414,7 +414,7 @@ pub fn nh_get_guid_from_interface_name(
     guid_va: u64,
     _cache: u32,
     _refresh: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !guest_writable(guid_va, 16u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -438,7 +438,7 @@ pub fn nh_get_guid_from_interface_name(
 pub fn if_nametoindex_api(
     st: IphlpapiExtState,
     name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return 0u32 }
     let .Ok(bytes) = guest_read_cstr_bounded(name_va, IF_MAX_STRING_SIZE) else { return 0u32 }
     if bytes.is_empty() { return 0u32 }
@@ -464,7 +464,7 @@ pub fn if_indextoname_api(
     st: IphlpapiExtState,
     idx: u32,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return 0u64 }
     let .Ok(iface) = find_iface_by_index(st, idx, ERROR_FILE_NOT_FOUND) else { return 0u64 }
     let text = interface_name_from_luid(iface.luid())
@@ -517,7 +517,7 @@ pub fn get_if_table2_ex(
     mut st: IphlpapiExtState,
     level: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || level > 2u32 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
     let ifaces = match effective_interfaces(st, true) {
@@ -547,7 +547,7 @@ pub fn get_if_table2_ex(
 pub fn get_if_entry2(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     get_if_entry2_ex(st, 0u32, row_va)
 }
 
@@ -555,7 +555,7 @@ pub fn get_if_entry2_ex(
     st: IphlpapiExtState,
     level: u32,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 || (level != 0u32 && level != 2u32) {
         return ERROR_INVALID_PARAMETER
     }
@@ -608,7 +608,7 @@ pub fn encode_if_row(mut dst: [u8], off: u64, iface: HostInterface) {
 pub fn get_if_entry(
     st: IphlpapiExtState,
     row_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if row_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(index) = guest_rd_u32(row_va + 0x200u64) else { return ERROR_INVALID_PARAMETER }
     let iface = match find_iface_by_index(st, index, ERROR_FILE_NOT_FOUND) {
@@ -638,7 +638,7 @@ pub fn get_adapter_index(
     st: IphlpapiExtState,
     name_va: u64,
     index_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(text) = guest_read_wstr_strict(name_va, 128u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(id) = parse_tcpip_device_guid(text) else { return ERROR_INVALID_PARAMETER }
@@ -655,7 +655,7 @@ pub fn get_interface_info(
     st: IphlpapiExtState,
     table_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
@@ -690,7 +690,7 @@ pub fn get_interface_info(
 /// Returns `IP_ADAPTER_ORDER_MAP` allocated via `IphlpapiExtHost.local_alloc(LPTR, bytes)`.
 pub fn get_adapter_order_map(
     st: IphlpapiExtState,
-) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let all = match effective_interfaces(st, false) {
         .Ok(list) => move list
         .Err(e) => {
@@ -776,7 +776,7 @@ pub fn get_per_adapter_info(
     index: u32,
     info_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
@@ -984,7 +984,7 @@ pub fn get_ip_forward_table(
     table_va: u64,
     size_va: u64,
     order: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
@@ -1017,7 +1017,7 @@ pub fn get_best_route(
     dest: u32,
     source: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
@@ -1079,7 +1079,7 @@ pub fn query_if_table_buf(
     table_va: u64,
     cap: u32,
     order: i32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
         .Err(e) => return (e, cap)
@@ -1126,7 +1126,7 @@ pub fn query_ip_addr_table_buf(
     table_va: u64,
     cap: u32,
     order: i32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
         .Err(e) => return (e, cap)
@@ -1186,7 +1186,7 @@ pub fn query_ip_forward_table_buf(
     table_va: u64,
     cap: u32,
     order: i32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let ifaces = match effective_interfaces(st, false) {
         .Ok(list) => move list
         .Err(e) => return (e, cap)
@@ -1217,7 +1217,7 @@ pub fn query_legacy_table_kind(
     table_va: u64,
     cap: u32,
     order: i32,
-) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u32) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     match kind {
         LEGACY_TBL_IF => query_if_table_buf(st, table_va, cap, order)
         LEGACY_TBL_IPADDR => query_ip_addr_table_buf(st, table_va, cap, order)
@@ -1238,7 +1238,7 @@ pub fn allocate_legacy_table(
     heap: u64,
     flags: u32,
     kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if table_out_va == 0u64 || heap == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(table_out_va, 0u64)
     let (status, size) = query_legacy_table_kind(st, kind, 0u64, 0u32, order)
@@ -1260,43 +1260,43 @@ pub fn allocate_legacy_table(
 
 pub fn allocate_and_get_if_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IF)
 }
 
 pub fn allocate_and_get_ip_addr_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPADDR)
 }
 
 pub fn allocate_and_get_ip_forward_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPFORWARD)
 }
 
 pub fn allocate_and_get_ip_net_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_IPNET)
 }
 
 pub fn allocate_and_get_tcp_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_TCP)
 }
 
 pub fn allocate_and_get_udp_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     allocate_legacy_table(st, table_out_va, order, heap, flags, LEGACY_TBL_UDP)
 }
 
 pub fn allocate_and_get_tcp_ex_table_from_stack(
     st: IphlpapiExtState, table_out_va: u64, order: i32, heap: u64, flags: u32, family: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if table_out_va == 0u64 || (family != WIN_AF_INET.to_u32() && family != WIN_AF_INET6.to_u32()) {
         return ERROR_INVALID_PARAMETER
     }
@@ -1313,7 +1313,7 @@ pub fn nhp_allocate_and_get_interface_info_from_stack(
     order: i32,
     heap: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if table_out_va == 0u64 || count_out_va == 0u64 || heap == 0u64 {
         return ERROR_INVALID_PARAMETER
     }

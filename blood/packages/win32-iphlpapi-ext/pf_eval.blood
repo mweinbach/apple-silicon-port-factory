@@ -176,7 +176,7 @@ priv fn emit_pf_log_frame(
     rule: u32,
     pkt: [u8],
     ihl: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !ifc.use_log || !pf.has_log || !ifc.has_log_id || ifc.log_id != pf.log.id || !pf.log.has_buffer {
         return 0u64
     }
@@ -229,7 +229,7 @@ priv fn evaluate_direction(
     inbound: bool,
     pkt: [u8],
     ip: ParsedIpv4,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     let is_frag = ip.mf || ip.frag_offset != 0u16
     if ifc.gf_fragments > 0u32 && is_frag {
         ifc.frag_drops = sat_add_u32(ifc.frag_drops, 1u32)
@@ -304,7 +304,7 @@ pub fn pf_get_interface_statistics(
     stats_va: u64,
     size_va: u64,
     reset_counters: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if ih == 0u64 || ih == INVALID_HANDLE_VALUE { return PFERROR_NO_PF_INTERFACE }
     if !guest_writable(size_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let .Some(caller_sz_u32) = guest_rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
@@ -403,7 +403,7 @@ pub fn pf_test_packet(
     c_bytes: u32,
     pkt_va: u64,
     action_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, IphlpapiExtHost, win32_rt_base.GuestIo } {
     if !guest_writable(action_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if in_ih == 0u64 && out_ih == 0u64 {
         let _ = guest_wr_u32(action_va, PF_ACTION_FORWARD)

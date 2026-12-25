@@ -455,3 +455,134 @@ test "live gpu draw indirect count private buffer and push descriptor template" 
         dev.destroy()
     }
 }
+
+test "direct push descriptor copies accel struct retains handle and advertises ray query" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys, vulkan_pipeline.SpirvTranslator.Unavailable } {
+        let inst = try { vulkan_resources.vk_create_instance(vulkan_resources.InstanceCreateOptions {})? } catch { e => fail ExtError.Vk(e) }
+        let pds = vulkan_resources.vk_enumerate_physical_devices(inst)
+        assert !pds.is_empty()
+        let pd = pds[0]
+        let pd_rt = try { vulkan_resources.vk_physical_device_supports_raytracing(inst, pd)? } catch { e => fail ExtError.Vk(e) }
+        let dev = try {
+            vulkan_resources.vk_create_device_with_extra_extensions(
+                mut inst, pd,
+                vulkan_resources.DeviceCreateOptions { enabled_extensions: ["VK_KHR_acceleration_structure"] },
+                ["VK_KHR_acceleration_structure"],
+            )?
+        } catch { e => fail ExtError.Vk(e) }
+        let pstate = try { vulkan_pipeline.VulkanPipelineState.new(dev)? } catch { e => fail ExtError.Vk(e) }
+        let ext = VulkanExtState.new(dev)?
+        let rt = vk_device_supports_raytracing(dev)
+        assert rt == pd_rt
+
+        // Unconditional `ext_device_extensions` omits RT-gated extensions;
+        // `ext_device_extensions_for_device` includes `VK_KHR_ray_query` (specVersion 1) iff RT is supported.
+        let base_exts = ext_device_extensions()
+        let base_rq = false
+        for i in 0u64..base_exts.len() {
+            if base_exts[i].name == "VK_KHR_ray_query" { base_rq = true }
+        }
+        assert !base_rq
+        let dev_exts = ext_device_extensions_for_device(dev.mtl.dev)
+        let rq_count: u64 = 0u64
+        let rq_ver: u32 = 0u32
+        for i in 0u64..dev_exts.len() {
+            if dev_exts[i].name == "VK_KHR_ray_query" {
+                rq_count += 1u64
+                rq_ver = dev_exts[i].spec_version
+            }
+        }
+        assert rq_count == (if rt { 1u64 } else { 0u64 })
+        if rt { assert rq_ver == 1u32 }
+
+        // `cb_insert_debug_signpost_emulated` delegates to `CommandBuffer.insert_debug_signpost`
+        // (no-op on null CB for valid/empty labels, rejects interior NUL).
+        let null_cb = port_metal4.CommandBuffer.null()
+        cb_insert_debug_signpost_emulated(null_cb, "ok-signpost")?
+        cb_insert_debug_signpost_emulated(null_cb, "")?
+        assert (try cb_insert_debug_signpost_emulated(null_cb, "bad\0label")).is_err()
+
+        // Direct `vk_cmd_push_descriptor_set_khr` preserves `acceleration_structures`
+        // and `ext_retain_descriptor_set_resources` retains `e.accel_mtl`.
+        let (dummy_buf, _dm) = try {
+            alloc_host_buf(mut dev, 16u64, vulkan_types.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)?
+        } catch { e => fail ExtError.Vk(e) }
+        let dummy_mtl = match dev.buffers.get_view(dummy_buf.raw) {
+            .Some(b) => if b.mtl is .Some(mb) { mb.handle() } else { port_metal4.MtlHandle.null() }
+            .None => port_metal4.MtlHandle.null()
+        }
+        assert !dummy_mtl.is_null()
+        let test_rid: u64 = 0x1122_3344_5566_7788u64
+        let as_dsl = vk_create_descriptor_set_layout_ext(
+            mut ext, mut dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+            [vulkan_resources.LayoutBindingSpec {
+                binding: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                descriptor_count: 1u32
+                stage_flags: vulkan_types.VK_SHADER_STAGE_COMPUTE_BIT
+            }],
+        )?
+        let as_pl = try { vulkan_resources.vk_create_pipeline_layout(mut dev, 0u32, [as_dsl], [])? } catch { e => fail ExtError.Vk(e) }
+        let cpool = try {
+            vulkan_pipeline.vk_create_command_pool(mut pstate, dev, vulkan_pipeline.CommandPoolCreateInfo {
+                flags: vulkan_pipeline.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cbs = try {
+            vulkan_pipeline.vk_allocate_command_buffers(mut pstate, dev, vulkan_pipeline.CommandBufferAllocateInfo {
+                command_pool: cpool, command_buffer_count: 1u32
+            })?
+        } catch { e => fail ExtError.Vk(e) }
+        let cb = cbs[0]
+        vk_begin_command_buffer_ext(mut ext, mut pstate, mut dev, cb, vulkan_pipeline.CommandBufferBeginInfo {})?
+        vk_cmd_push_descriptor_set_khr(
+            mut ext, mut pstate, mut dev, cb,
+            vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, as_pl, 0u32,
+            [vulkan_resources.DescriptorWrite {
+                dst_binding: 0u32
+                dst_array_element: 0u32
+                descriptor_type: vulkan_types.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                acceleration_structures: [vulkan_resources.DescriptorAccelInfo {
+                    resource_id: test_rid
+                    mtl: dummy_mtl
+                }]
+            }],
+        )?
+        let pushed_set: Option<vulkan_types.VkDescriptorSet> = match ext.cb_states.get_view(cb.raw) {
+            .Some(cbs_st) => cbs_st.current_push_sets.lookup(PushSetSlotKey {
+                bind_point: vulkan_types.VK_PIPELINE_BIND_POINT_COMPUTE, set: 0u32
+            })
+            .None => .None
+        }
+        let .Some(fs) = pushed_set else {
+            assert false
+            return
+        }
+        let found_as = false
+        if dev.descriptor_sets.get_view(fs.raw) is .Some(ds) {
+            let vals = ds.entries.values_view()
+            for i in 0u64..vals.len() {
+                if vals[i].accel_rid == test_rid && vals[i].accel_mtl.bits() == dummy_mtl.bits() {
+                    found_as = true
+                }
+            }
+        }
+        assert found_as
+        let ka: Vec<port_metal4.MtlHandle> = []
+        ext_retain_descriptor_set_resources(dev, fs, mut ka)
+        let retained_as = false
+        for i in 0u64..ka.len() {
+            if ka[i].bits() == dummy_mtl.bits() { retained_as = true }
+            port_metal4.release(ka[i])
+        }
+        assert retained_as
+
+        vk_end_command_buffer_ext(mut ext, mut pstate, dev, cb)?
+        let _ = (try vulkan_resources.vk_destroy_pipeline_layout(mut dev, as_pl)).ok()
+        let _ = (try vk_destroy_descriptor_set_layout_ext(mut ext, mut dev, as_dsl)).ok()
+        ext.destroy_with_device(mut dev)?
+        pstate.destroy()
+        dev.destroy()
+        inst.destroy()
+    }
+}

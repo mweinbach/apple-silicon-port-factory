@@ -255,7 +255,7 @@ priv fn syscall_stack_arg(rsp: u64, index_from_5th: u64) -> u64 needs { port_gue
     let .Some(scaled) = checked_mul64(index_from_5th, 8u64) else { return 0u64 }
     let .Some(off) = checked_add64(scaled, 0x28u64) else { return 0u64 }
     let .Some(addr) = checked_add64(rsp, off) else { return 0u64 }
-    rd_u64(addr) ?? 0u64
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 priv fn warn_unhandled_ssn_once(mut st: NtdllCoreState, ssn: u32) needs { NtdllCoreHost } {
@@ -267,7 +267,7 @@ priv fn warn_unhandled_ssn_once(mut st: NtdllCoreState, ssn: u32) needs { NtdllC
 
 /// Dispatch a direct `x86-64` `syscall` (`0F 05`) using the Windows x64 ABI
 /// (`EAX = ssn`, `R10 = arg0`, `RDX = arg1`, `R8 = arg2`, `R9 = arg3`,
-/// `[RSP + 0x28 + 8*i] = arg(4 + i)`).
+/// `[RSP + 0x28 + 8*i] = arg(4 + i)`) and `win32_rt_base.GuestIo.Direct`.
 pub fn dispatch_nt_syscall(
     mut st: NtdllCoreState,
     ssn: u32,
@@ -277,6 +277,22 @@ pub fn dispatch_nt_syscall(
     r9: u64,
     rsp: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_nt_syscall_with_io(mut st, ssn, r10, rdx, r8, r9, rsp)
+    }
+}
+
+/// Dispatch a direct `x86-64` `syscall` (`0F 05`) using the Windows x64 ABI
+/// and the active `win32_rt_base.GuestIo`.
+pub fn dispatch_nt_syscall_with_io(
+    mut st: NtdllCoreState,
+    ssn: u32,
+    r10: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return STATUS_NOT_IMPLEMENTED }
     match ssn {
         SSN_NT_ACCESS_CHECK => nt_access_check(

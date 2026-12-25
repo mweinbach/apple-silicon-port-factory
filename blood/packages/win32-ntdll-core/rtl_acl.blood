@@ -27,7 +27,7 @@ priv struct ParsedAcl {
     used: u64
 }
 
-priv fn read_acl_header(acl: u64) -> Option<AclHeader> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn read_acl_header(acl: u64) -> Option<AclHeader> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(acl, ACL_HEADER) { return .None }
     let .Some(h) = rd_bytes(acl, ACL_HEADER) else { return .None }
     let sz = h[2u64].to_u64() | (h[3u64].to_u64() << 8u64)
@@ -40,7 +40,7 @@ priv fn ace_len_from(lo: u8, hi: u8) -> Option<u64> {
     if n >= ACE_HEADER && (n % 4u64) == 0u64 { .Some(n) } else { .None }
 }
 
-priv fn parse_acl(acl: u64) -> Option<ParsedAcl> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn parse_acl(acl: u64) -> Option<ParsedAcl> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = read_acl_header(acl) else { return .None }
     if hdr.revision < 2u8 || hdr.revision > 4u8 || ACL_HEADER + hdr.count.to_u64() * ACE_HEADER > hdr.size {
         return .None
@@ -58,7 +58,7 @@ priv fn parse_acl(acl: u64) -> Option<ParsedAcl> needs { port_guest_mem.GuestMem
     .Some(ParsedAcl { header: hdr, offsets: move offsets, used })
 }
 
-priv fn acl_insert(data: ParsedAcl, acl: u64, revision: u32, index: u32, bytes: [u8], count: u16) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn acl_insert(data: ParsedAcl, acl: u64, revision: u32, index: u32, bytes: [u8], count: u16) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if count > std.u16.MAX - data.header.count { return STATUS_INVALID_PARAMETER }
     let new_count = data.header.count + count
     if data.used + bytes.len() > data.header.size { return STATUS_ALLOTTED_SPACE_EXCEEDED }
@@ -74,7 +74,7 @@ priv fn acl_insert(data: ParsedAcl, acl: u64, revision: u32, index: u32, bytes: 
     STATUS_SUCCESS
 }
 
-pub fn rtl_create_acl(acl: u64, size: u32, revision: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_create_acl(acl: u64, size: u32, revision: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if revision < 2u32 || revision > 4u32 || size > std.u16.MAX.to_u32() {
         return STATUS_INVALID_PARAMETER
     }
@@ -86,11 +86,11 @@ pub fn rtl_create_acl(acl: u64, size: u32, revision: u32) -> i32 needs { port_gu
     STATUS_SUCCESS
 }
 
-pub fn rtl_valid_acl(acl: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_valid_acl(acl: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if parse_acl(acl).is_some() { 1u8 } else { 0u8 }
 }
 
-pub fn rtl_first_free_ace(acl: u64, out: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_first_free_ace(acl: u64, out: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out, 8u64) { return 0u8 }
     let _ = wr_u64(out, 0u64)
     let .Some(h) = read_acl_header(acl) else { return 0u8 }
@@ -108,7 +108,7 @@ pub fn rtl_first_free_ace(acl: u64, out: u64) -> u8 needs { port_guest_mem.Guest
     1u8
 }
 
-pub fn rtl_get_ace(acl: u64, index: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_get_ace(acl: u64, index: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(data) = parse_acl(acl) else { return STATUS_INVALID_PARAMETER }
     let idx = index.to_u64()
     if idx >= data.offsets.len() { return STATUS_INVALID_PARAMETER }
@@ -117,7 +117,7 @@ pub fn rtl_get_ace(acl: u64, index: u32, out: u64) -> i32 needs { port_guest_mem
     STATUS_SUCCESS
 }
 
-pub fn rtl_delete_ace(acl: u64, index: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_delete_ace(acl: u64, index: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(data) = parse_acl(acl) else { return STATUS_INVALID_PARAMETER }
     let idx = index.to_u64()
     if idx >= data.offsets.len() { return STATUS_INVALID_PARAMETER }
@@ -133,7 +133,7 @@ priv fn is_object_ace_type(t: u8) -> bool {
     (t >= 5u8 && t <= 8u8) || t == 11u8 || t == 12u8 || t == 15u8 || t == 16u8
 }
 
-pub fn rtl_add_ace(acl: u64, revision: u32, index: u32, list_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_ace(acl: u64, revision: u32, index: u32, list_va: u64, len: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(data) = parse_acl(acl) else { return STATUS_INVALID_PARAMETER }
     if len == 0u32 || list_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let len64 = len.to_u64()
@@ -154,7 +154,7 @@ pub fn rtl_add_ace(acl: u64, revision: u32, index: u32, list_va: u64, len: u32) 
     acl_insert(data, acl, revision, index, bytes.view_of(), count)
 }
 
-pub fn rtl_query_information_acl(acl: u64, info: u64, len: u32, class: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_query_information_acl(acl: u64, info: u64, len: u32, class: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(data) = parse_acl(acl) else { return STATUS_INVALID_PARAMETER }
     if class == 1u32 && len >= 4u32 && mem_writable(info, 4u64) {
         let _ = wr_u32(info, data.header.revision.to_u32())
@@ -169,7 +169,7 @@ pub fn rtl_query_information_acl(acl: u64, info: u64, len: u32, class: u32) -> i
     STATUS_INVALID_PARAMETER
 }
 
-pub fn rtl_set_information_acl(acl: u64, info: u64, len: u32, class: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_set_information_acl(acl: u64, info: u64, len: u32, class: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if class != 1u32 || len < 4u32 || !mem_readable(info, 4u64) { return STATUS_INVALID_PARAMETER }
     let .Some(rev) = rd_u32(info) else { return STATUS_INVALID_PARAMETER }
     let .Some(data) = parse_acl(acl) else { return STATUS_INVALID_ACL }
@@ -188,7 +188,7 @@ priv fn build_ace_bytes(
     has_guids: bool,
     obj_guid: u64,
     inh_guid: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(prefix) = rd_bytes_checked(sid_va, 2u64) else { return .Err(STATUS_INVALID_SID) }
     if prefix[0u64] != 1u8 || prefix[1u64] > 15u8 { return .Err(STATUS_INVALID_SID) }
     let sid_len = 8u64 + prefix[1u64].to_u64() * 4u64
@@ -236,7 +236,7 @@ priv fn append_ace(
     has_guids: bool,
     obj_guid: u64,
     inh_guid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(prefix) = rd_bytes_checked(sid_va, 2u64) else { return STATUS_INVALID_SID }
     if prefix[0u64] != 1u8 || prefix[1u64] > 15u8 { return STATUS_INVALID_SID }
     let bad_hdr_rev = if read_acl_header(acl) is .Some(h) { h.revision > 4u8 } else { false }
@@ -257,36 +257,36 @@ priv fn audit_flags(flags: u32, success: u8, failure: u8) -> u32 {
     flags | (if success != 0u8 { 0x40u32 } else { 0u32 }) | (if failure != 0u8 { 0x80u32 } else { 0u32 })
 }
 
-pub fn rtl_add_access_allowed_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_access_allowed_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, flags, mask, sid, 0u8, false, 0u64, 0u64)
 }
 
-pub fn rtl_add_access_denied_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_access_denied_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, flags, mask, sid, 1u8, false, 0u64, 0u64)
 }
 
-pub fn rtl_add_access_allowed_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_access_allowed_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, flags, mask, sid, 5u8, true, obj, inh)
 }
 
-pub fn rtl_add_access_denied_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_access_denied_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, flags, mask, sid, 6u8, true, obj, inh)
 }
 
-pub fn rtl_add_audit_access_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64, succ: u8, fail_f: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_audit_access_ace_ex(acl: u64, rev: u32, flags: u32, mask: u32, sid: u64, succ: u8, fail_f: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, audit_flags(flags, succ, fail_f), mask, sid, 2u8, false, 0u64, 0u64)
 }
 
-pub fn rtl_add_audit_access_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64, succ: u8, fail_f: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_audit_access_object_ace(acl: u64, rev: u32, flags: u32, mask: u32, obj: u64, inh: u64, sid: u64, succ: u8, fail_f: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     append_ace(acl, rev, audit_flags(flags, succ, fail_f), mask, sid, 7u8, true, obj, inh)
 }
 
-pub fn rtl_add_mandatory_ace(acl: u64, rev: u32, flags: u32, policy: u32, kind: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_mandatory_ace(acl: u64, rev: u32, flags: u32, policy: u32, kind: u32, sid: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if kind != 0x11u32 || (policy & (std.u32.MAX ^ 7u32)) != 0u32 { return STATUS_INVALID_PARAMETER }
     append_ace(acl, rev, flags, policy, sid, 0x11u8, false, 0u64, 0u64)
 }
 
-pub fn rtl_add_process_trust_label_ace(acl: u64, rev: u32, flags: u32, sid: u64, kind: u8, mask: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_add_process_trust_label_ace(acl: u64, rev: u32, flags: u32, sid: u64, kind: u8, mask: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if kind != 0x14u8 || (mask & (std.u32.MAX ^ 0x00FF_FFFFu32)) != 0u32 { return STATUS_INVALID_PARAMETER }
     append_ace(acl, rev, flags, mask, sid, kind, false, 0u64, 0u64)
 }
@@ -300,7 +300,7 @@ priv const WRITE_OWNER: u32 = 0x0008_0000u32
 priv const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000u32
 priv const SE_PRIVILEGE_USED_FOR_ACCESS: u32 = 0x8000_0000u32
 
-priv fn read_valid_sid(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn read_valid_sid(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if sid_va == 0u64 { return .None }
     let .Some(p) = rd_bytes_checked(sid_va, 2u64) else { return .None }
     if p[0u64] != 1u8 || p[1u64] > 15u8 { return .None }
@@ -326,7 +326,7 @@ pub fn rtl_create_and_set_sd(
     owner_sid: u64,
     group_sid: u64,
     new_descriptor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if new_descriptor == 0u64 { return STATUS_INVALID_PARAMETER }
     if !mem_writable(new_descriptor, 8u64) { return STATUS_ACCESS_VIOLATION }
     let _ = wr_u64(new_descriptor, 0u64)
@@ -453,7 +453,7 @@ pub fn rtl_create_user_security_object(
     is_dir: u8,
     generic_mapping: u64,
     new_descriptor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if generic_mapping == 0u64 || new_descriptor == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(sc) = ensure_scratch(mut st, 8u64) else { return STATUS_NO_MEMORY }
     let st1 = rtl_create_and_set_sd(mut st, ace_data, ace_count, owner_sid, group_sid, sc)
@@ -476,7 +476,7 @@ priv fn map_generic_mask(mask: u32, r: u32, w: u32, x: u32, a: u32) -> u32 {
     m & 0x0FFF_FFFFu32
 }
 
-priv fn host_token_has_priv(mut st: NtdllCoreState, token: u64, luid_low: u32) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+priv fn host_token_has_priv(mut st: NtdllCoreState, token: u64, luid_low: u32) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     let .Some(sc) = ensure_scratch(mut st, 24u64) else { return .Err(STATUS_NO_MEMORY) }
     let _ = wr_u32(sc, 1u32)
     let _ = wr_u32(sc + 4u64, 1u32)
@@ -498,7 +498,7 @@ pub fn rtl_new_security_granted_access(
     token_in: u64,
     generic_mapping: u64,
     remaining_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if length_va == 0u64 || remaining_va == 0u64 || generic_mapping == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -585,7 +585,7 @@ priv fn format_sid_string(sid: [u8]) -> Option<str> {
     .Some(move out)
 }
 
-pub fn rtl_format_current_user_key_path(mut st: NtdllCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_format_current_user_key_path(mut st: NtdllCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || !mem_writable(path_va, 16u64) { return STATUS_ACCESS_VIOLATION }
     let .Some(sid) = NtdllCoreHost.token_user_sid() else { return STATUS_UNSUCCESSFUL }
     let .Some(sid_str) = format_sid_string(sid.view_of()) else { return STATUS_INVALID_SID }
@@ -602,7 +602,7 @@ pub fn rtl_format_current_user_key_path(mut st: NtdllCoreState, path_va: u64) ->
     STATUS_SUCCESS
 }
 
-pub fn rtl_open_current_user(access: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost } {
+pub fn rtl_open_current_user(access: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !mem_writable(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     let saved = win32_rt_base.tls_get_last_error()
     let res = NtdllCoreHost.reg_open_current_user(access)

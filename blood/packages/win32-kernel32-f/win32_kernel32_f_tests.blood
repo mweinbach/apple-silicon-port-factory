@@ -73,7 +73,7 @@ priv fn t_make_sample_pe(pe64: bool) -> Vec<u8> {
     b
 }
 
-priv layer MockK32FHost: Kernel32FHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockK32FHost: Kernel32FHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
     fn heap_free(_ptr: u64) -> bool { false }
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
@@ -387,7 +387,7 @@ test "registry count uniqueness bounds and exclusions" {
 }
 
 test "destroy is idempotent and unavailable fails closed" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert !st.is_destroyed()
         let .Some(va_bad) = export_id_by_name("IsBadReadPtr") else {
@@ -422,7 +422,7 @@ test "destroy is idempotent and unavailable fails closed" {
 test "tape ioctls and unaligned parameters" {
     assert tape_ioctl(0u32) == 0x001F_C000u32
     assert tape_ioctl(9u32) == 0x001F_4024u32
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
             assert buf != 0u64
@@ -444,7 +444,7 @@ test "tape ioctls and unaligned parameters" {
 }
 
 test "comm dcb parsing serial bits and defaults" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
             assert buf != 0u64
@@ -510,7 +510,7 @@ test "comm dcb parsing serial bits and defaults" {
 }
 
 test "ioring lifecycle reads registered buffers and overflow" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let st = Kernel32FState.new()
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
@@ -580,7 +580,7 @@ test "profile ini parsing struct and win31 registry mappings" {
     bom_utf8.push_byte(0xBFu8)
     bom_utf8.push_str("[App]\r\nk=v\r\n")
     assert section_from_bytes(bom_utf8.view_of(), "app") == .Ok("k=v\0")
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
             assert buf != 0u64
@@ -614,7 +614,7 @@ test "profile ini parsing struct and win31 registry mappings" {
 }
 
 test "context xstate alignment compaction locate and copy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 8192u64, 3u32, 0i32)
             assert buf != 0u64
@@ -652,7 +652,7 @@ test "context xstate alignment compaction locate and copy" {
 }
 
 test "memory controls awe extended alloc heap summary and probes" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
             assert buf != 0u64
@@ -698,7 +698,7 @@ test "memory controls awe extended alloc heap summary and probes" {
 }
 
 test "module dirs psapi actctx mui and resource update" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let st = Kernel32FState.new()
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)
@@ -787,7 +787,7 @@ test "module dirs psapi actctx mui and resource update" {
 }
 
 test "volume enumeration labels and disk space info" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { MockK32FHost } {
             let st = Kernel32FState.new()
             let buf = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, 3u32, 0i32)

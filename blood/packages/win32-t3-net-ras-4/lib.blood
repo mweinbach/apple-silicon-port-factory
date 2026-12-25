@@ -483,9 +483,7 @@ priv fn populate_static_page(
 
         // qmgrprxy EMPTY_PROXY_FILE_LIST = [NULL] & PS_CLSID_DATA
         port_guest_mem.wr_u64(page_va + STATIC_OFF_QMGR_PROXY_LIST, 0u64)?
-        if !write_guid(page_va + STATIC_OFF_QMGR_CLSID, clsid_qmgr_ps_factory_buffer()) {
-            fail port_guest_mem.MemError.Fault
-        }
+        port_guest_mem.write_from(page_va + STATIC_OFF_QMGR_CLSID, guid_to_le_bytes(clsid_qmgr_ps_factory_buffer()))?
 
         // snmpapi Microsoft Enterprise OID: 1.3.6.1.4.1.311.1.1.3.1.1
         let ent: [u32; 12] = [
@@ -553,7 +551,7 @@ pub fn NetRas4State.with_dispatch_base(
     } catch {
         e => fail .Memory(e)
     }
-    let _ = guest_zero(page_va, page_len)
+    let _ = (try port_guest_mem.zero(page_va, page_len)).is_ok()
     let vtbls = match populate_static_page(dispatch_base, dispatch_stride, page_va, page_len) {
         .Ok(v) => move v
         .Err(e) => {
@@ -809,7 +807,7 @@ priv fn com_alloc_obj(
     kind: ComKind,
     data_id: u32,
     ifaces: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed || ifaces.len() == 0u64 { return 0u64 }
     let base_va = state_heap_alloc_zero(mut st, ifaces.len() * 8u64)
     if base_va == 0u64 { return 0u64 }
@@ -904,7 +902,7 @@ priv fn com_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas4Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(r) = com_resolve(st, this_va) else { return E_INVALIDARG }

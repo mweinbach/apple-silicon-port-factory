@@ -144,7 +144,7 @@ priv fn mui_write_config(
     info_va: u64,
     capacity: u32,
     size_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let flags = if flags_in == 0u32 { MUI_QUERY_TYPE | MUI_QUERY_CHECKSUM } else { flags_in }
     let extent = MUI_BUFFER_OFF
     if (flags & MUI_QUERY_LANGUAGE) != 0u32 {
@@ -248,7 +248,7 @@ pub fn get_file_mui_info(
     path_va: u64,
     info_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || !guest_accessible(size_va, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -502,7 +502,7 @@ priv fn mui_locate(
     .Err(ERROR_NO_MORE_FILES)
 }
 
-priv fn mui_path_read_w(addr: u64, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+priv fn mui_path_read_w(addr: u64, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let raw = match (try guest_read_terminated_bytes(addr, true, max_units)) {
         .Ok(b) => move b
         .Err(_) => { return .Err(ERROR_INVALID_PARAMETER) }
@@ -521,7 +521,7 @@ priv fn mui_path_inner(
     path_va: u64,
     path_len_va: u64,
     cursor_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     if !mui_validate_flags(flags) { return .Err(ERROR_INVALID_FLAGS) }
     if source_va == 0u64
         || lang_len_va == 0u64 || !guest_accessible(lang_len_va, 4u64, true)
@@ -530,8 +530,8 @@ priv fn mui_path_inner(
     {
         return .Err(ERROR_INVALID_PARAMETER)
     }
-    let lang_cap = port_guest_mem.GuestMemSys.rd_u32(lang_len_va)
-    let path_cap = port_guest_mem.GuestMemSys.rd_u32(path_len_va)
+    let lang_cap = guest_read_u32(lang_len_va) ?? 0u32
+    let path_cap = guest_read_u32(path_len_va) ?? 0u32
     if (lang_va == 0u64) != (lang_cap == 0u32) || (path_va == 0u64) != (path_cap == 0u32) {
         return .Err(ERROR_INSUFFICIENT_BUFFER)
     }
@@ -541,8 +541,8 @@ priv fn mui_path_inner(
     }
     if source.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
     if lang_cap == 0u32 && path_cap == 0u32 {
-        port_guest_mem.GuestMemSys.wr_u32(lang_len_va, MUI_MAX_LANGUAGE)
-        port_guest_mem.GuestMemSys.wr_u32(path_len_va, MUI_MAX_PATH)
+        let _ = guest_write_u32(lang_len_va, MUI_MAX_LANGUAGE)
+        let _ = guest_write_u32(path_len_va, MUI_MAX_PATH)
         return .Ok(())
     }
     let requested: str = if lang_cap == 0u32 {
@@ -554,7 +554,7 @@ priv fn mui_path_inner(
             .Err(e) => { return .Err(e) }
         }
     }
-    let index = port_guest_mem.GuestMemSys.rd_u64(cursor_va)
+    let index = guest_read_u64(cursor_va) ?? 0u64
     let (tag, file) = match mui_locate(source, flags, requested, index) {
         .Ok(pair) => pair
         .Err(e) => { return .Err(e) }
@@ -569,17 +569,17 @@ priv fn mui_path_inner(
         return .Err(ERROR_INSUFFICIENT_BUFFER)
     }
     if lang_cap == 0u32 {
-        port_guest_mem.GuestMemSys.wr_u32(lang_len_va, MUI_MAX_LANGUAGE)
-    } else {
-        port_guest_mem.GuestMemSys.write_from(lang_va, tag_bytes.view_of(), tag_bytes.len())
+        let _ = guest_write_u32(lang_len_va, MUI_MAX_LANGUAGE)
+    } else if !guest_write_bytes(lang_va, tag_bytes.view_of()) {
+        return .Err(ERROR_NOACCESS)
     }
     if path_cap == 0u32 {
-        port_guest_mem.GuestMemSys.wr_u32(path_len_va, MUI_MAX_PATH)
+        let _ = guest_write_u32(path_len_va, MUI_MAX_PATH)
     } else {
-        port_guest_mem.GuestMemSys.write_from(path_va, file_bytes.view_of(), file_bytes.len())
-        port_guest_mem.GuestMemSys.wr_u32(path_len_va, file_units.to_u32())
+        if !guest_write_bytes(path_va, file_bytes.view_of()) { return .Err(ERROR_NOACCESS) }
+        let _ = guest_write_u32(path_len_va, file_units.to_u32())
     }
-    port_guest_mem.GuestMemSys.wr_u64(cursor_va, index + 1u64)
+    let _ = guest_write_u64(cursor_va, index + 1u64)
     .Ok(())
 }
 
@@ -591,7 +591,7 @@ pub fn get_file_mui_path(
     path_va: u64,
     path_len_va: u64,
     cursor_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     match mui_path_inner(flags, source_va, lang_va, lang_len_va, path_va, path_len_va, cursor_va) {
         .Ok(_) => {
