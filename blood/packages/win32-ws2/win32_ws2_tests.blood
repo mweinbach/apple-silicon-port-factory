@@ -1347,24 +1347,27 @@ test "ws2_ioctl_udp_reset_address_list_route_query_and_new_exports" {
             port_guest_mem.wr_u64(page + 0x600, OV_STATUS_PENDING)?
             assert st.get_addr_info_ex_overlapped_result(page + 0x600) == WSA_IO_INCOMPLETE.cast_signed()
 
-            // WSAEnumNameSpaceProviders{,Ex}{A,W}
+            // WSAEnumNameSpaceProviders{,Ex}{A,W} (NS_DNS + NS_NLA)
             let ns_len_va = page + 0x700
             let ns_buf_va = page + 0x720
             port_guest_mem.wr_u32(ns_len_va, 0u32)?
             assert st.wsa_enum_namespace_providers_a(ns_len_va, 0) == SOCKET_ERROR
             assert wsa_get_last_error() == WSAEFAULT
             let nsa_need = port_guest_mem.rd_u32(ns_len_va)?
-            assert nsa_need == 46u32 // 40 + "Tcpip\0" (6)
-            assert st.wsa_enum_namespace_providers_a(ns_len_va, ns_buf_va) == 1
+            assert nsa_need == 113u32 // 2*40 + "Tcpip\0" (6) + "Network Location Awareness\0" (27)
+            assert st.wsa_enum_namespace_providers_a(ns_len_va, ns_buf_va) == 2
             assert port_guest_mem.rd_u32(ns_buf_va + 16u64)? == NS_DNS
+            assert port_guest_mem.rd_u32(ns_buf_va + 40u64 + 16u64)? == NS_NLA
             let nsa_id = port_guest_mem.rd_u64(ns_buf_va + 32u64)?
             assert win32_rt_base.read_cstr_u8(nsa_id, 16)? == "Tcpip"
+            let nsa_id1 = port_guest_mem.rd_u64(ns_buf_va + 40u64 + 32u64)?
+            assert win32_rt_base.read_cstr_u8(nsa_id1, 64)? == "Network Location Awareness"
 
             port_guest_mem.wr_u32(ns_len_va, 0u32)?
             assert st.wsa_enum_namespace_providers_ex_w(ns_len_va, 0) == SOCKET_ERROR
             let nsw_need = port_guest_mem.rd_u32(ns_len_va)?
-            assert nsw_need == 68u32 // 56 + L"Tcpip\0" (12)
-            assert st.wsa_enum_namespace_providers_ex_w(ns_len_va, ns_buf_va) == 1
+            assert nsw_need == 178u32 // 2*56 + L"Tcpip\0" (12) + L"Network Location Awareness\0" (54)
+            assert st.wsa_enum_namespace_providers_ex_w(ns_len_va, ns_buf_va) == 2
             let nsw_id = port_guest_mem.rd_u64(ns_buf_va + 32u64)?
             assert win32_rt_base.read_wstr_u16(nsw_id, 16)? == "Tcpip"
 

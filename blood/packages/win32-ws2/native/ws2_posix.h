@@ -62,7 +62,8 @@ enum {
     ASPF_WS2_IPV6_MULTICAST_LOOP  = 33,
     ASPF_WS2_IPV6_ADD_MEMBERSHIP  = 34,
     ASPF_WS2_IPV6_DROP_MEMBERSHIP = 35,
-    ASPF_WS2_TCP_KEEPCNT          = 36
+    ASPF_WS2_TCP_KEEPCNT          = 36,
+    ASPF_WS2_TCP_IDEAL_SEND_BACKLOG = 37
 };
 
 /* Canonical message flags (input and output). */

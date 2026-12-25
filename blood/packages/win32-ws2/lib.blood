@@ -149,6 +149,7 @@ pub struct Ws2State {
     priv completion_modes: Map<u64, u8>
     priv completed_results: Map<u64, CompletedOpResult>
     priv reactor_handle: u64
+    priv ext: Ws2ExtState
 }
 
 /// Construct a fresh, uninitialized `Ws2State` with zeroed extension thunks.
@@ -175,6 +176,7 @@ pub fn Ws2State.new() -> Ws2State {
         completion_modes: Map.new()
         completed_results: Map.new()
         reactor_handle: 0u64
+        ext: ws2_ext_state_new()
     }
 }
 
@@ -570,6 +572,7 @@ pub fn Ws2State.wsa_cleanup(mut st: Ws2State) -> i32 needs { port_guest_mem.Gues
     if st.startup_count == 0u32 {
         cancel_all_ops(mut st, 1)
         close_all_sockets(mut st)
+        cleanup_ext_state(mut st)
     }
     0
 }
@@ -760,6 +763,7 @@ pub fn Ws2State.getsockopt(
     optval_va: u64,
     optlen_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if level == SOL_SOCKET && optname == SO_OPENTYPE { return getsockopt_open_type(st, optval_va, optlen_va) }
     let .Some(info) = require_socket(st, sock) else {
         return SOCKET_ERROR
     }
@@ -923,6 +927,7 @@ priv fn wsa_ioctl_impl(
             return fail_wsa(WSAEFAULT)
         }
         let nb: i32 = if port_guest_mem.GuestMemSys.rd_u32(in_buf_va) != 0u32 { 1 } else { 0 }
+        if nb == 0 && st.event_selects.contains(sock) { return fail_wsa(WSAEINVAL) }
         let err: i32 = 0
         if Ws2Sys.set_nonblocking(sock, nb, mut err) < 0 {
             return fail_errno(err)
@@ -999,6 +1004,7 @@ priv fn wsa_ioctl_impl(
             port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
         }
         complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 0u32, true)
+        wsa_set_last_error(0u32)
         return 0
     }
     if io_control_code == SIO_ADDRESS_LIST_QUERY {
@@ -1111,6 +1117,7 @@ priv fn wsa_ioctl_impl(
         complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, win_len, true)
         return 0
     }
+    if wsa_ioctl_ext_ro(st, sock, info, io_control_code, in_buf_va, in_buf_len, out_buf_va, out_buf_len, bytes_returned_va, overlapped_va) is .Some(rc) { return rc }
     if io_control_code == SIO_GET_QOS {
         return fail_wsa(WSAEOPNOTSUPP)
     }

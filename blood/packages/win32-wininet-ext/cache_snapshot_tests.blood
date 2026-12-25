@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wininet/{cookies,urlcache}.rs
+// (Wine 12.0-rc2 dlls/wininet/{cookie,urlcache}.c).
+// Copyright 1999 Corel Corporation, 2000 Ulrich Czekalla, 2002 CodeWeavers Inc.,
+// 2004 Mike McCormack for CodeWeavers, and the Wine project authors.
+
+/// Focused `W1-F` unit tests for non-HTTP cookie scheme rejection and
+/// lease-free `CacheVisitSnapshot` isolation in `win32_wininet_ext`.
+namespace win32_wininet_ext
+
+test "w1f cookie scheme validation and cache visit snapshot isolation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockWininetState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWininetHost(move mref) } {
+            let .Ok(st) = try WininetExtState.new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // Known non-HTTP scheme (`ftp://`) maps to ERROR_INVALID_PARAMETER,
+            // while an unrecognized scheme keeps ERROR_INTERNET_UNRECOGNIZED_SCHEME.
+            let ftp_va = buf + 0x100u64
+            let unk_va = buf + 0x140u64
+            let val_va = buf + 0x180u64
+            t_wr_a(ftp_va, "ftp://archive.invalid/")
+            t_wr_a(unk_va, "customproto://archive.invalid/")
+            t_wr_a(val_va, "x=1")
+            assert t_call(mut st, "InternetSetCookieA", t_a3(ftp_va, 0u64, val_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "InternetSetCookieA", t_a3(unk_va, 0u64, val_va)) == 0u64
+            assert get_last_error() == ERROR_INTERNET_UNRECOGNIZED_SCHEME
+
+            // Empty cache visitor returns ERROR_NO_MORE_FILES.
+            assert take_cache_visit_snapshot(mut st, 0u64, 0u32, NORMAL_CACHE_ENTRY, 0i64, 0u64, 0u64, 0u64, MOCK_CB_CACHE_OP).is_err()
+
+            // Commit two entries in reverse order and snapshot them.
+            let u1_va = buf + 0x200u64
+            let u2_va = buf + 0x280u64
+            t_wr_a(u1_va, "https://cache.invalid/snap-1")
+            t_wr_a(u2_va, "https://cache.invalid/snap-2")
+            let gid = t_call(mut st, "CreateUrlCacheGroup", t_a2(0u64, 0u64))
+            assert gid > 0u64
+            let csa = t_stack(buf + 0x400u64, [NORMAL_CACHE_ENTRY.to_u64(), 0u64, 0u64, 0u64, 0u64])
+            assert t_call(mut st, "CommitUrlCacheEntryA", Win64Args.from_regs(u2_va, 0u64, 0u64, 0u64, csa)) == 1u64
+            assert t_call(mut st, "CommitUrlCacheEntryA", Win64Args.from_regs(u1_va, 0u64, 0u64, 0u64, csa)) == 1u64
+            let gsa = t_stack(buf + 0x480u64, [0u64, 0u64])
+            assert t_call(mut st, "SetUrlCacheEntryGroupA", Win64Args.from_regs(u2_va, 0u64, gid, 0u64, gsa)) == 1u64
+            assert t_call(mut st, "SetUrlCacheEntryGroupA", Win64Args.from_regs(u1_va, 0u64, gid, 0u64, gsa)) == 1u64
+
+            let .Ok(snap) = take_cache_visit_snapshot(
+                mut st, 0u64, 0u32, NORMAL_CACHE_ENTRY, gid.cast_signed(), 0u64, 0u64, 0u64, MOCK_CB_CACHE_OP,
+            ) else { assert false; return }
+
+            // Delete both entries while the snapshot is detached from `st`.
+            assert t_call(mut st, "DeleteUrlCacheEntryA", t_a1(u1_va)) == 1u64
+            assert t_call(mut st, "DeleteUrlCacheEntryA", t_a1(u2_va)) == 1u64
+
+            // Dispatch visits both snapshotted entries in sorted order without touching `st`.
+            assert dispatch_cache_visit_snapshot(snap, MOCK_CB_CACHE_OP, 0u64) == WIN32_TRUE
+            let seen = std.sync.Shared.with_mutex(mock) { s => s.cache_op_urls.clone() }
+            assert seen.len() == 2u64
+            assert seen[0] == "https://cache.invalid/snap-1"
+            assert seen[1] == "https://cache.invalid/snap-2"
+            free_cache_visit_snapshot(mut st, move snap)
+        }
+    }
+}

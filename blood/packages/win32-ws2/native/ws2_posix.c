@@ -996,7 +996,8 @@ int32_t aspf_ws2_getsockopt(
             && (opt == ASPF_WS2_SO_LINGER || opt == ASPF_WS2_SO_DONTLINGER
                 || opt == ASPF_WS2_SO_SNDTIMEO || opt == ASPF_WS2_SO_RCVTIMEO))
         || (level == ASPF_WS2_LVL_IP
-            && (opt == ASPF_WS2_IP_MULTICAST_TTL || opt == ASPF_WS2_IP_MULTICAST_LOOP));
+            && (opt == ASPF_WS2_IP_MULTICAST_TTL || opt == ASPF_WS2_IP_MULTICAST_LOOP))
+        || (level == ASPF_WS2_LVL_TCP && opt == ASPF_WS2_TCP_IDEAL_SEND_BACKLOG);
     int hlvl = 0;
     int hopt = 0;
     if (!is_special && !ws2_translate_opt(level, opt, 0, &hlvl, &hopt)) {
@@ -1046,6 +1047,32 @@ int32_t aspf_ws2_getsockopt(
             memcpy(out_val, &ms, 4u);
             *inout_len = 4u;
             ret = 0;
+        } else if (level == ASPF_WS2_LVL_TCP && opt == ASPF_WS2_TCP_IDEAL_SEND_BACKLOG) {
+            struct sockaddr_storage peer;
+            memset(&peer, 0, sizeof(peer));
+            socklen_t plen = (socklen_t)sizeof(peer);
+            if (getpeername(sock->fd, (struct sockaddr *)&peer, &plen) != 0) {
+                ws2_set_err(out_errno, (int32_t)errno);
+            } else {
+#ifdef TCP_CONNECTION_INFO
+                struct tcp_connection_info tci;
+                memset(&tci, 0, sizeof(tci));
+                socklen_t tlen = (socklen_t)sizeof(tci);
+                if (getsockopt(sock->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tci, &tlen) != 0) {
+                    ws2_set_err(out_errno, (int32_t)errno);
+                } else if ((size_t)tlen < offsetof(struct tcp_connection_info, tcpi_snd_wnd) + sizeof(uint32_t)) {
+                    ws2_set_err(out_errno, ENOTSUP);
+                } else {
+                    uint32_t win = (tci.tcpi_snd_cwnd < tci.tcpi_snd_wnd) ? tci.tcpi_snd_cwnd : tci.tcpi_snd_wnd;
+                    if (win > 16777216u) { win = 16777216u; }
+                    memcpy(out_val, &win, 4u);
+                    *inout_len = 4u;
+                    ret = 0;
+                }
+#else
+                ws2_set_err(out_errno, ENOTSUP);
+#endif
+            }
         } else {
             unsigned char uc = 0u;
             socklen_t sl = (socklen_t)sizeof(uc);

@@ -261,6 +261,21 @@ priv struct CookieSite {
     https: bool
 }
 
+priv fn is_known_non_http_scheme(url: str) -> bool {
+    let .Some(colon_pos) = str_find_byte(url, 58u8) else { return false }
+    let scheme = str_slice_owned(url, 0u64, colon_pos)
+    str_eq_ignore_ascii_case(scheme, "ftp")
+        || str_eq_ignore_ascii_case(scheme, "gopher")
+        || str_eq_ignore_ascii_case(scheme, "file")
+        || str_eq_ignore_ascii_case(scheme, "news")
+        || str_eq_ignore_ascii_case(scheme, "mailto")
+        || str_eq_ignore_ascii_case(scheme, "socks")
+        || str_eq_ignore_ascii_case(scheme, "javascript")
+        || str_eq_ignore_ascii_case(scheme, "vbscript")
+        || str_eq_ignore_ascii_case(scheme, "res")
+        || str_eq_ignore_ascii_case(scheme, "about")
+}
+
 priv fn parse_cookie_site(
     url_va: u64,
     wide: bool,
@@ -271,7 +286,12 @@ priv fn parse_cookie_site(
     }
     let parts = match parse_http_url_parts(raw) {
         .Ok(v) => v
-        .Err(e) => return .Err(e)
+        .Err(e) => {
+            if e == ERROR_INTERNET_UNRECOGNIZED_SCHEME && is_known_non_http_scheme(raw) {
+                return .Err(ERROR_INVALID_PARAMETER)
+            }
+            return .Err(e)
+        }
     }
     let raw_host = str_slice_owned(raw, parts.host_start, parts.host_end)
     let .Ok(host) = canonical_host(raw_host) else { return .Err(ERROR_INVALID_PARAMETER) }

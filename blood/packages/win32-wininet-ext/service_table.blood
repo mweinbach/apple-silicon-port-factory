@@ -336,8 +336,16 @@ priv fn ftp_set_busy(mut st: WininetExtState, h: u64, busy: bool) {
     )
 }
 
-priv fn ftp_acquire_busy(mut st: WininetExtState, h: u64) -> Result<(), u32> {
-    let .Some(sh) = st.services.handles.remove(h) else { return .Err(ERROR_INVALID_HANDLE) }
+priv fn missing_service_handle_err(h: u64) -> u32 needs { WininetExtHost } {
+    if h == 0u64 { return ERROR_INVALID_HANDLE }
+    match WininetExtHost.request_status(h) {
+        .Request(_) | .NonRequest => ERROR_INTERNET_INCORRECT_HANDLE_TYPE
+        .Err(_) | .Unavailable => ERROR_INVALID_HANDLE
+    }
+}
+
+priv fn ftp_acquire_busy(mut st: WininetExtState, h: u64) -> Result<(), u32> needs { WininetExtHost } {
+    let .Some(sh) = st.services.handles.remove(h) else { return .Err(missing_service_handle_err(h)) }
     let err_code = 0u32
     let updated = match move sh.obj {
         .FtpSession(sess) => {
@@ -747,7 +755,7 @@ priv fn internet_find_next_file(
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
     let .Some(sh) = st.services.handles.remove(id) else {
-        return service_fail(mut st, ERROR_INVALID_HANDLE)
+        return service_fail(mut st, missing_service_handle_err(id))
     }
     let err_code = 0u32
     let updated = match sh.obj {

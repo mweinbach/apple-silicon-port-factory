@@ -63,10 +63,13 @@ priv fn nb_query_mib_sized(dll: str, sym: str, own_slot: u64) -> Option<win32_wi
 // 3. `WaveWinsockExtHost` (`win32-winsock-ext`, slot `0x5F`)
 // ---------------------------------------------------------------------------
 
-priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
+priv layer WaveWinsockExtHost(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_winsock_ext.WinsockExtHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(nb_probe(addr, len, write)) }
     fn is_wsa_initialized() -> bool {
         let .Some(prev) = nb_wsa_last_err() else { return false }
@@ -143,12 +146,12 @@ priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
         sock: u64, msg_va: u64, bytes_recvd_va: u64, overlapped_va: u64, completion_va: u64,
     ) -> Option<i32> {
         let args: [u64; 5] = [sock, msg_va, bytes_recvd_va, overlapped_va, completion_va]
-        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "WSARecvMsg", 0x5Fu64, args) {
-            .Some(v) => .Some(v)
-            .None => nb_call_dll_other("mswsock.dll", "WSARecvMsg", 0x5Fu64, args)
-        }
-        let .Some(v) = r else { return .None }
-        .Some(nb_lo32(v).cast_signed())
+        nb_call_ws2_ext(
+            sock,
+            0xF689_D7C8u32, 0x6F1Fu16, 0x436Bu16, [0x8Au8, 0x53u8, 0xE5u8, 0x4Fu8, 0xE3u8, 0x51u8, 0xC3u8, 0x22u8],
+            args,
+            NB_SOCKET_ERROR_I32,
+        )
     }
     fn accept_ex(
         s_listen: u64, s_accept: u64, out_buf_va: u64, recv_data_len: u32,
@@ -158,12 +161,12 @@ priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
             s_listen, s_accept, out_buf_va, recv_data_len.to_u64(),
             local_addr_len.to_u64(), remote_addr_len.to_u64(), bytes_recvd_va, overlapped_va,
         ]
-        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "AcceptEx", 0x5Fu64, args) {
-            .Some(v) => .Some(v)
-            .None => nb_call_dll_other("mswsock.dll", "AcceptEx", 0x5Fu64, args)
-        }
-        let .Some(v) = r else { return .None }
-        .Some(nb_lo32(v).cast_signed())
+        nb_call_ws2_ext(
+            s_listen,
+            0xB536_7DF1u32, 0xCBACu16, 0x11CFu16, [0x95u8, 0xCAu8, 0x00u8, 0x80u8, 0x5Fu8, 0x48u8, 0xA1u8, 0x92u8],
+            args,
+            0i32,
+        )
     }
     fn transmit_file(
         sock: u64, h_file: u64, bytes_to_write: u32, bytes_per_send: u32,
@@ -173,12 +176,12 @@ priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
             sock, h_file, bytes_to_write.to_u64(), bytes_per_send.to_u64(),
             overlapped_va, buffers_va, flags.to_u64(),
         ]
-        let r: Option<u64> = match nb_call_dll_other("ws2_32.dll", "TransmitFile", 0x5Fu64, args) {
-            .Some(v) => .Some(v)
-            .None => nb_call_dll_other("mswsock.dll", "TransmitFile", 0x5Fu64, args)
-        }
-        let .Some(v) = r else { return .None }
-        .Some(nb_lo32(v).cast_signed())
+        nb_call_ws2_ext(
+            sock,
+            0xB536_7DF0u32, 0xCBACu16, 0x11CFu16, [0x95u8, 0xCAu8, 0x00u8, 0x80u8, 0x5Fu8, 0x48u8, 0xA1u8, 0x92u8],
+            args,
+            0i32,
+        )
     }
     fn socket_open_tcp_v4() -> Option<u64> {
         nb_fwd(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 0u64, [2u64, 1u64, 6u64])
@@ -280,7 +283,9 @@ priv layer WaveWinsockExtHost: win32_winsock_ext.WinsockExtHost needs {
         }
         .Some(move out)
     }
-    fn proxy_arp_snapshot(_idx: u32) -> Option<Vec<win32_winsock_ext.ProxyArpEntry>> { .None }
+    fn proxy_arp_snapshot(iface_index: u32) -> Option<Vec<win32_winsock_ext.ProxyArpEntry>> {
+        nb_winsock_proxy_arp_snapshot(sh, iface_index)
+    }
     fn get_if_entry(iface_index: u32) -> Option<win32_winsock_ext.MibBytesResult> {
         let va = nb_scratch_alloc(860u64)
         if va == 0u64 { return .None }
@@ -395,7 +400,7 @@ priv layer WaveDnsapiExtHost: win32_dnsapi_ext.DnsapiExtHost needs {
     fn computer_name() -> str {
         nb_computer_name() ?? win32_rt_base.AppIdentity.default_identity().computer_name
     }
-    fn read_resolv_conf() -> Option<str> { .None }
+    fn read_resolv_conf() -> Option<str> { nb_dns_read_resolv_conf() }
     fn read_hosts_file() -> Option<str> {
         nb_vfs_read_all_text("C:\\Windows\\System32\\drivers\\etc\\hosts", 1_048_576u64)
     }
@@ -636,40 +641,7 @@ priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
     fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<win32_iphlpapi_ext.HostInterface>, u32> {
         let .Ok(raw) = nb_enumerate_adapters() else { return .Err(NB_ERR_NOT_SUPPORTED) }
         let out: Vec<win32_iphlpapi_ext.HostInterface> = []
-        for a in raw {
-            let fl: u32 = if a.oper_status == 1u32 { NB_IFF_UP | NB_IFF_RUNNING } else { 0u32 }
-            if a.if_type == 24u32 { fl = fl | NB_IFF_LOOPBACK }
-            let ipv4: Vec<win32_iphlpapi_ext.HostIpv4> = []
-            for p4 in a.v4 {
-                ipv4.push(win32_iphlpapi_ext.HostIpv4 {
-                    addr: p4.addr
-                    mask: nb_ipv4_mask(p4.prefix)
-                    prefix_len: p4.prefix
-                })
-            }
-            let ipv6: Vec<win32_iphlpapi_ext.HostIpv6> = []
-            for p6 in a.v6 {
-                ipv6.push(win32_iphlpapi_ext.HostIpv6 {
-                    addr: p6.addr
-                    scope_id: p6.scope_id
-                    prefix_len: p6.prefix
-                    contiguous_mask: true
-                })
-            }
-            out.push(win32_iphlpapi_ext.HostInterface {
-                name: a.name.clone()
-                index: a.index
-                flags: fl
-                mac: a.mac
-                mac_len: a.mac_len
-                if_type: a.if_type
-                mtu: a.mtu
-                speed: a.speed
-                counters: [0u64; 18]
-                ipv4: move ipv4
-                ipv6: move ipv6
-            })
-        }
+        for a in raw { out.push(nb_adapter_to_iphlp_iface(a)) }
         .Ok(move out)
     }
     fn read_ipv4_routes() -> Result<Vec<win32_iphlpapi_ext.HostRouteV4>, u32> { .Err(NB_ERR_NOT_SUPPORTED) }
@@ -744,7 +716,9 @@ priv layer WaveIphlpapiExtHost: win32_iphlpapi_ext.IphlpapiExtHost needs {
     // entries, so leave `mib_alloc` at `0` to use `IphlpapiExtState`'s heap.
     fn mib_alloc(_size: u64) -> u64 { 0u64 }
     fn mib_free(_ptr: u64) {}
-    fn pin_log_buffer(_addr: u64, _size: u64) -> Option<u64> { .None }
-    fn log_buffer_is_writable(_token: u64, _offset: u64, _len: u64) -> bool { false }
-    fn unpin_log_buffer(_token: u64) {}
+    fn pin_log_buffer(addr: u64, size: u64) -> Option<u64> { nb_pf_pin_log_buffer(addr, size) }
+    fn log_buffer_is_writable(token: u64, offset: u64, len: u64) -> bool {
+        nb_pf_log_buffer_is_writable(token, offset, len)
+    }
+    fn unpin_log_buffer(token: u64) { nb_pf_unpin_log_buffer(token) }
 }

@@ -232,6 +232,131 @@ priv fn find_close_url_cache(
     }
 }
 
+/// Owned, sorted snapshot of cache entries and pre-allocated guest staging
+/// buffers for `PerformOperationOverUrlCacheA` (ordinal `#103`).
+///
+/// Once prepared via `take_cache_visit_snapshot`, `dispatch_cache_visit_snapshot`
+/// runs strictly without touching `WininetExtState`, allowing a shard dispatcher
+/// to drop its slot lease across guest `operation` callbacks (e.g. when the
+/// callback invokes `DeleteUrlCacheEntryA`) before freeing the buffers via
+/// `free_cache_visit_snapshot`.
+pub struct CacheVisitSnapshot {
+    priv entries: Vec<(str, CacheEntry)>
+    priv len_va: u64
+    priv buf_va: u64
+    priv buf_cap: u64
+}
+
+/// Snapshot matching cache entries and pre-allocate staging buffers on `st`'s
+/// guest heap before entering an unlocked `PerformOperationOverUrlCacheA` loop.
+pub fn take_cache_visit_snapshot(
+    mut st: WininetExtState,
+    pattern_va: u64,
+    flags: u32,
+    mask: u32,
+    group: i64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    operation: u64,
+) -> Result<CacheVisitSnapshot, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    if flags != 0u32
+        || (mask & (0xFFFF_FFFFu32 ^ CACHE_FILTER_MASK)) != 0u32
+        || r1 != 0u64
+        || r2 != 0u64
+        || r3 != 0u64
+        || operation == 0u64
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let filter = match cursor_new(st, pattern_va, false, .Some(CacheExtended { mask, group })) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(e)
+    }
+    let matched_keys: Vec<str> = Vec.new()
+    for k in st.cache.entries.keys_view() {
+        if st.cache.entries.get_view(k) is .Some(e) {
+            if cursor_matches(filter, k, e) { matched_keys.push(k.clone()) }
+        }
+    }
+    if matched_keys.is_empty() { return .Err(ERROR_NO_MORE_FILES) }
+    sort_strs(mut matched_keys)
+    let entries: Vec<(str, CacheEntry)> = Vec.new()
+    for k in matched_keys {
+        if st.cache.entries.get_view(k) is .Some(e) {
+            entries.push((k.clone(), cache_entry_dup(e)))
+        }
+    }
+    let .Some(len_va) = heap_alloc_zero(mut st, 4u64) else {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let max_needed: u64 = 0u64
+    for (k, entry) in entries {
+        let _ = guest_wr_u32(len_va, 0u32)
+        match cache_copy_entry(k, entry, 0u64, len_va, false) {
+            .Ok(_) => {}
+            .Err(status) => {
+                if status != ERROR_INSUFFICIENT_BUFFER {
+                    heap_free(mut st, len_va)
+                    return .Err(status)
+                }
+            }
+        }
+        let needed = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+        if needed > max_needed { max_needed = needed }
+    }
+    let buf_va: u64 = 0u64
+    if max_needed > 0u64 {
+        let .Some(alloc) = heap_alloc_zero(mut st, max_needed) else {
+            heap_free(mut st, len_va)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        buf_va = alloc
+    }
+    .Ok(CacheVisitSnapshot { entries: move entries, len_va, buf_va, buf_cap: max_needed })
+}
+
+/// Invoke `operation(buf_va, len_va, data)` for every entry in `snap` without
+/// accessing `WininetExtState`.
+pub fn dispatch_cache_visit_snapshot(
+    snap: CacheVisitSnapshot,
+    operation: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+    for (k, entry) in snap.entries {
+        let _ = guest_wr_u32(snap.len_va, 0u32)
+        match cache_copy_entry(k, entry, 0u64, snap.len_va, false) {
+            .Ok(_) => {}
+            .Err(status) => {
+                if status != ERROR_INSUFFICIENT_BUFFER { return fail_err(status) }
+            }
+        }
+        let needed = (guest_rd_u32(snap.len_va) ?? 0u32).to_u64()
+        if needed > snap.buf_cap { return fail_err(ERROR_INSUFFICIENT_BUFFER) }
+        let _ = guest_wr_u32(snap.len_va, needed.to_u32())
+        match cache_copy_entry(k, entry, snap.buf_va, snap.len_va, false) {
+            .Ok(_) => {}
+            .Err(status) => return fail_err(status)
+        }
+        let cb_res = WininetExtHost.call_guest8(operation, snap.buf_va, snap.len_va, data, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let keep_going = match cb_res {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32() != 0u32
+            .None => false
+        }
+        if !keep_going { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+/// Release guest staging buffers held by a `CacheVisitSnapshot`.
+pub fn free_cache_visit_snapshot(
+    mut st: WininetExtState,
+    move snap: CacheVisitSnapshot,
+) needs { port_guest_mem.GuestMemSys } {
+    heap_free(mut st, snap.buf_va)
+    heap_free(mut st, snap.len_va)
+}
+
 /// Ordinal `#103` (`-noname`): `PerformOperationOverUrlCacheA`.
 /// Takes a finite sorted snapshot before calling `operation` on the guest heap.
 priv fn perform_operation_over_url_cache_a(
@@ -246,80 +371,11 @@ priv fn perform_operation_over_url_cache_a(
     operation: u64,
     data: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
-    if flags != 0u32
-        || (mask & (0xFFFF_FFFFu32 ^ CACHE_FILTER_MASK)) != 0u32
-        || r1 != 0u64
-        || r2 != 0u64
-        || r3 != 0u64
-        || operation == 0u64
-    {
-        return fail_err(ERROR_INVALID_PARAMETER)
-    }
-    let filter = match cursor_new(st, pattern_va, false, .Some(CacheExtended { mask, group })) {
-        .Ok(f) => move f
+    let snap = match take_cache_visit_snapshot(mut st, pattern_va, flags, mask, group, r1, r2, r3, operation) {
+        .Ok(s) => move s
         .Err(e) => return fail_err(e)
     }
-    let matched_keys: Vec<str> = Vec.new()
-    for k in st.cache.entries.keys_view() {
-        if st.cache.entries.get_view(k) is .Some(e) {
-            if cursor_matches(filter, k, e) { matched_keys.push(k.clone()) }
-        }
-    }
-    if matched_keys.is_empty() { return fail_err(ERROR_NO_MORE_FILES) }
-    sort_strs(mut matched_keys)
-    let snap: Vec<(str, CacheEntry)> = Vec.new()
-    for k in matched_keys {
-        if st.cache.entries.get_view(k) is .Some(e) {
-            snap.push((k.clone(), cache_entry_dup(e)))
-        }
-    }
-    let .Some(len_va) = heap_alloc_zero(mut st, 4u64) else {
-        return fail_err(ERROR_NOT_ENOUGH_MEMORY)
-    }
-    let buf_va = 0u64
-    let buf_cap = 0u64
-    for (k, entry) in snap {
-        let _ = guest_wr_u32(len_va, 0u32)
-        match cache_copy_entry(k, entry, 0u64, len_va, false) {
-            .Ok(_) => {}
-            .Err(status) => {
-                if status != ERROR_INSUFFICIENT_BUFFER {
-                    heap_free(mut st, buf_va)
-                    heap_free(mut st, len_va)
-                    return fail_err(status)
-                }
-            }
-        }
-        let needed = (guest_rd_u32(len_va) ?? 0u32).to_u64()
-        if needed > buf_cap {
-            heap_free(mut st, buf_va)
-            let .Some(new_buf) = heap_alloc_zero(mut st, needed) else {
-                heap_free(mut st, len_va)
-                return fail_err(ERROR_NOT_ENOUGH_MEMORY)
-            }
-            buf_va = new_buf
-            buf_cap = needed
-        }
-        match cache_copy_entry(k, entry, buf_va, len_va, false) {
-            .Ok(_) => {}
-            .Err(status) => {
-                heap_free(mut st, buf_va)
-                heap_free(mut st, len_va)
-                return fail_err(status)
-            }
-        }
-        let cb_res = WininetExtHost.call_guest8(operation, buf_va, len_va, data, 0u64, 0u64, 0u64, 0u64, 0u64)
-        let keep_going = match cb_res {
-            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32() != 0u32
-            .None => false
-        }
-        if !keep_going {
-            heap_free(mut st, buf_va)
-            heap_free(mut st, len_va)
-            return WIN32_FALSE
-        }
-    }
-    heap_free(mut st, buf_va)
-    heap_free(mut st, len_va)
-    WIN32_TRUE
+    let rc = dispatch_cache_visit_snapshot(snap, operation, data)
+    free_cache_visit_snapshot(mut st, move snap)
+    rc
 }

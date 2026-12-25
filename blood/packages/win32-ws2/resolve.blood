@@ -152,11 +152,21 @@ pub fn inet_addr(cp_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     let s = raw.view_of()
     let n = s.len()
     if n == 0u64 { return 0u32 } // Windows `inet_addr("")` returns 0 (INADDR_ANY)
+    if n == 1u64 && s[0] == 32u8 { return 0u32 } // Windows `inet_addr(" ")` returns 0
+    let end = n
+    for i in 0u64..n {
+        let b = s[i]
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 { return INADDR_NONE }
     let parts: [u32; 4] = [0u32; 4]
     let pcount: u64 = 0u64
     let start: u64 = 0u64
-    for i in 0u64..=n {
-        if i == n || s[i] == '.' {
+    for i in 0u64..=end {
+        if i == end || s[i] == '.' {
             if pcount >= 4u64 { return INADDR_NONE }
             let .Some(val) = parse_inet_part(s[start..i]) else { return INADDR_NONE }
             parts[pcount] = val
@@ -335,6 +345,8 @@ priv fn wsa_address_to_string_impl(
         let scope = port_guest_mem.GuestMemSys.rd_u32(sa_va + 24u64)
         let with_scope = if scope != 0u32 { "$ip%$scope" } else { ip }
         if port != 0u16 { "[$with_scope]:$port" } else { with_scope }
+    } else if fam == AF_BTH.to_i32() && sa_len >= 30u32 {
+        format_bth_sockaddr(sa_va)
     } else {
         return fail_wsa(WSAEAFNOSUPPORT)
     }
@@ -1744,6 +1756,15 @@ pub fn Ws2State.wsa_connect_by_name_w(
     )
 }
 
+priv fn ns_nla_provider_guid() -> port_bytes.Guid {
+    port_bytes.Guid {
+        data1: 0x6642_243Au32
+        data2: 0x3BA8u16
+        data3: 0x4AA6u16
+        data4: [0xBA, 0xA5, 0x2E, 0x0B, 0xD7, 0x1F, 0xDD, 0x83]
+    }
+}
+
 priv fn wsa_enum_namespace_providers_impl(
     st: Ws2State,
     buflen_va: u64,
@@ -1753,14 +1774,13 @@ priv fn wsa_enum_namespace_providers_impl(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if !require_initialized(st) { return SOCKET_ERROR }
     if buflen_va == 0 { return fail_wsa(WSAEFAULT) }
-    let label = "Tcpip"
-    let label_bytes = if wide {
-        (label.len() + 1u64) * 2u64
-    } else {
-        label.len() + 1u64
-    }
+    let label0 = "Tcpip"
+    let label1 = "Network Location Awareness"
+    let unit_sz: u64 = if wide { 2u64 } else { 1u64 }
+    let bytes0 = (label0.len() + 1u64) * unit_sz
+    let bytes1 = (label1.len() + 1u64) * unit_sz
     let hdr_size = if extended { WSANAMESPACE_INFOEX_SIZE } else { WSANAMESPACE_INFO_SIZE }
-    let needed = hdr_size + label_bytes
+    let needed = hdr_size * 2u64 + bytes0 + bytes1
     let have = port_guest_mem.GuestMemSys.rd_u32(buflen_va).to_u64()
     let span_ok = buf_va != 0 && (try port_bytes.checked_add_u64(buf_va, needed)).is_ok()
     if !span_ok || have < needed {
@@ -1768,16 +1788,25 @@ priv fn wsa_enum_namespace_providers_impl(
         return fail_wsa(WSAEFAULT)
     }
     port_guest_mem.GuestMemSys.zero(buf_va, needed)
-    let gb = ns_dns_provider_guid().to_le_bytes()
-    port_guest_mem.GuestMemSys.write_from(buf_va, gb, 16u64)
+    let id0_va = buf_va + hdr_size * 2u64
+    let id1_va = id0_va + bytes0
+    port_guest_mem.GuestMemSys.write_from(buf_va, ns_dns_provider_guid().to_le_bytes(), 16u64)
     port_guest_mem.GuestMemSys.wr_u32(buf_va + 16u64, NS_DNS)
-    port_guest_mem.GuestMemSys.wr_u32(buf_va + 20u64, 1u32) // fActive = TRUE
-    port_guest_mem.GuestMemSys.wr_u32(buf_va + 24u64, 0u32) // dwVersion = 0
-    let id_va = buf_va + hdr_size
-    let _ = write_cstr_or_wstr(id_va, label.len() + 1u64, label, wide)
-    port_guest_mem.GuestMemSys.wr_u64(buf_va + 32u64, id_va)
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 24u64, 0u32)
+    let _ = write_cstr_or_wstr(id0_va, label0.len() + 1u64, label0, wide)
+    port_guest_mem.GuestMemSys.wr_u64(buf_va + 32u64, id0_va)
+
+    let e1 = buf_va + hdr_size
+    port_guest_mem.GuestMemSys.write_from(e1, ns_nla_provider_guid().to_le_bytes(), 16u64)
+    port_guest_mem.GuestMemSys.wr_u32(e1 + 16u64, NS_NLA)
+    port_guest_mem.GuestMemSys.wr_u32(e1 + 20u64, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(e1 + 24u64, 0u32)
+    let _ = write_cstr_or_wstr(id1_va, label1.len() + 1u64, label1, wide)
+    port_guest_mem.GuestMemSys.wr_u64(e1 + 32u64, id1_va)
+
     port_guest_mem.GuestMemSys.wr_u32(buflen_va, needed.to_u32())
-    1
+    2
 }
 
 /// `WSAEnumNameSpaceProvidersA`.

@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+/// Extended `WSAIoctl` controls (`SIO_IDEAL_SEND_BACKLOG_QUERY`,
+/// `SIO_BASE_HANDLE`, `SIO_ADDRESS_LIST_CHANGE`,
+/// `SIO_ROUTING_INTERFACE_CHANGE`, `SIO_ADDRESS_LIST_SORT`), per-thread
+/// `SO_OPENTYPE`, Winsock 1 blocking-hook state, `AF_BTH` address formatting,
+/// and `WSAProviderConfigChange` watch state for `win32_ws2`.
+namespace win32_ws2
+
+// Dedicated top-byte handle tag `0x79` ('y') for `WSAProviderConfigChange`
+// watches, disjoint from `WSA_EVENT_HANDLE_TAG` (`0x77`) and all other tags.
+priv const WATCH_HANDLE_TAG: u64 = 0x7900_0000_0000_0000u64
+priv const DEFAULT_BLOCKING_HOOK_SENTINEL: u64 = 0xFFFF_7F00_5753_0001u64
+priv const WSAEWOULDBLOCK_CODE: u32 = 10035u32
+
+@derive(Copy, Eq, Show)
+priv struct BlockingHookSlot {
+    gen: u64
+    hook_fn: u64
+    active: bool
+    cancelled: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingWatchOp {
+    handle: u64
+    tid: u64
+    ov_va: u64
+    completion_va: u64
+}
+
+/// Auxiliary state stored inline on `Ws2State` (zero new TLS/global slots).
+priv struct Ws2ExtState {
+    open_type: Map<u64, i32>
+    blocking_gen: u64
+    blocking_hooks: Map<u64, BlockingHookSlot>
+    default_blocking_hook: u64
+    next_watch_id: u64
+    config_watches: Set<u64>
+    pending_watches: Vec<PendingWatchOp>
+}
+
+priv fn ws2_ext_state_new() -> Ws2ExtState {
+    Ws2ExtState {
+        open_type: Map.new()
+        blocking_gen: 1u64
+        blocking_hooks: Map.new()
+        default_blocking_hook: DEFAULT_BLOCKING_HOOK_SENTINEL
+        next_watch_id: 1u64
+        config_watches: Set.new()
+        pending_watches: Vec.new()
+    }
+}
+
+priv fn current_tid_key() -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_teb()
+}
+
+priv fn cleanup_ext_state(mut st: Ws2State) needs { port_guest_mem.GuestMemSys } {
+    st.ext.blocking_gen += 1u64
+    st.ext.blocking_hooks = Map.new()
+    st.ext.open_type = Map.new()
+    // Final `WSACleanup` aborts pending notification `OVERLAPPED`s silently.
+    // Watch handles remain owned by the caller until `CloseHandle`.
+    let pending = std.mem.replace(mut st.ext.pending_watches, Vec.new())
+    for op in pending {
+        if op.ov_va != 0u64 {
+            write_overlapped_status(op.ov_va, OV_STATUS_CANCELLED, 0u64)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `AF_BTH` formatting for `WSAAddressToString{A,W}`
+// ---------------------------------------------------------------------------
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn format_bth_sockaddr(sa_va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    // Packed `SOCKADDR_BTH` (30 B): +0 family, +2 btAddr (u64 LE), +10 GUID, +26 port (u32).
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_byte(40u8) // '('
+    let idx: u64 = 6u64
+    while idx > 0u64 {
+        idx -= 1u64
+        let b = port_guest_mem.GuestMemSys.rd_u8(sa_va + 2u64 + idx)
+        buf.push_byte(hex_upper_nibble((b >> 4u8) & 0xFu8))
+        buf.push_byte(hex_upper_nibble(b & 0xFu8))
+        if idx > 0u64 { buf.push_byte(58u8) } // ':'
+    }
+    buf.push_byte(41u8) // ')'
+    let bth_port = port_guest_mem.GuestMemSys.rd_u32(sa_va + 26u64)
+    let base = (try buf.to_str()).ok() ?? "(00:00:00:00:00:00)"
+    if bth_port != 0u32 && bth_port != 0xFFFF_FFFFu32 {
+        "$base:$bth_port"
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread `SO_OPENTYPE` (`SOL_SOCKET`, `0x7008`)
+// ---------------------------------------------------------------------------
+
+priv fn getsockopt_open_type(
+    st: Ws2State,
+    optval_va: u64,
+    optlen_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    if optlen_va == 0u64 || optval_va == 0u64 { return fail_wsa(WSAEFAULT) }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(optlen_va).cast_signed()
+    if cap < 4i32 { return fail_wsa(WSAEFAULT) }
+    let val = st.ext.open_type.get_cloned(current_tid_key()) ?? 0i32
+    port_guest_mem.GuestMemSys.wr_u32(optval_va, val.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(optlen_va, 4u32)
+    0
+}
+
+/// Additive `setsockopt` entry supporting per-thread `SO_OPENTYPE` (`INVALID_SOCKET`).
+pub fn Ws2State.setsockopt_mut(
+    mut st: Ws2State,
+    sock: u64,
+    level: i32,
+    optname: i32,
+    optval_va: u64,
+    optlen: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys } {
+    if level == SOL_SOCKET && optname == SO_OPENTYPE {
+        if !require_initialized(st) { return SOCKET_ERROR }
+        if optval_va == 0u64 || optlen < 4i32 { return fail_wsa(WSAEFAULT) }
+        let val = port_guest_mem.GuestMemSys.rd_u32(optval_va).cast_signed()
+        let tid = current_tid_key()
+        if val == 0i32 {
+            let _ = st.ext.open_type.remove(tid)
+        } else {
+            st.ext.open_type.insert(tid, val)
+        }
+        return 0
+    }
+    st.setsockopt(sock, level, optname, optval_va, optlen)
+}
+
+// ---------------------------------------------------------------------------
+// Extended `WSAIoctl` controls
+// ---------------------------------------------------------------------------
+
+priv fn ioctl_ideal_send_backlog(
+    st: Ws2State,
+    sock: u64,
+    info: SocketInfo,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
+    if bytes_returned_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 0u32)
+    }
+    if out_buf_len < 4u32 { return fail_wsa(WSAEINVAL) }
+    if out_buf_va == 0u64 { return fail_wsa(WSAEFAULT) }
+    if info.socktype != SOCK_STREAM || (info.protocol != 0i32 && info.protocol != IPPROTO_TCP) {
+        return fail_wsa(WSAEOPNOTSUPP)
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    let len: u32 = 4u32
+    let err: i32 = 0
+    if Ws2Sys.getsockopt(sock, SHIM_LVL_TCP, SHIM_TCP_IDEAL_SEND_BACKLOG, mut buf, mut len, mut err) < 0 {
+        return fail_errno(err)
+    }
+    if len < 4u32 { return fail_wsa(WSAEOPNOTSUPP) }
+    port_guest_mem.GuestMemSys.write_from(out_buf_va, buf, 4u64)
+    if bytes_returned_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 4u32)
+    }
+    complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, 4u32, true)
+    wsa_set_last_error(0u32)
+    0
+}
+
+priv fn ioctl_base_handle(
+    st: Ws2State,
+    sock: u64,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if bytes_returned_va == 0u64 { return fail_wsa(WSAEFAULT) }
+    if overlapped_va != 0u64 {
+        // Match Wine `test_base_handle`: `WSA_IO_PENDING` with `STATUS_NOT_SUPPORTED`
+        // completion and no immediate writes to `out_buf` or `bytes_returned`.
+        complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_NOT_SUPPORTED, 0u32, false)
+        return fail_wsa(WSA_IO_PENDING)
+    }
+    if out_buf_va == 0u64 || out_buf_len < 8u32 { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.wr_u64(out_buf_va, sock)
+    port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, 8u32)
+    wsa_set_last_error(0u32)
+    0
+}
+
+priv fn ioctl_address_list_sort(
+    st: Ws2State,
+    sock: u64,
+    in_buf_va: u64,
+    in_buf_len: u32,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if in_buf_va == 0u64 || in_buf_len < 8u32 { return fail_wsa(WSAEFAULT) }
+    let raw_count = port_guest_mem.GuestMemSys.rd_u32(in_buf_va).cast_signed()
+    if raw_count < 0i32 || raw_count > 1024i32 { return fail_wsa(WSAEINVAL) }
+    let count = raw_count.cast_unsigned().to_u64()
+    let slots = if count == 0u64 { 1u64 } else { count }
+    let header = SOCKET_ADDRESS_LIST_HEADER_SIZE + slots * SOCKET_ADDRESS_SIZE
+    if count > 0u64 && in_buf_len.to_u64() < header { return fail_wsa(WSAEFAULT) }
+    let rows: Vec<Vec<u8>> = []
+    let total = header
+    for i in 0u64..count {
+        let elem_va = in_buf_va + SOCKET_ADDRESS_LIST_HEADER_SIZE + i * SOCKET_ADDRESS_SIZE
+        let sa_va = port_guest_mem.GuestMemSys.rd_u64(elem_va)
+        let sa_len_i = port_guest_mem.GuestMemSys.rd_u32(elem_va + 8u64).cast_signed()
+        if sa_va == 0u64 || sa_len_i <= 0i32 || sa_len_i > 128i32 { return fail_wsa(WSAEFAULT) }
+        let sa_len = sa_len_i.cast_unsigned().to_u64()
+        if (try port_bytes.checked_add_u64(sa_va, sa_len)).is_err() { return fail_wsa(WSAEFAULT) }
+        let row: Vec<u8> = []
+        row.resize_u8(sa_len, 0u8)
+        for k in 0u64..sa_len { row[k] = port_guest_mem.GuestMemSys.rd_u8(sa_va + k) }
+        total += sa_len
+        rows.push(move row)
+    }
+    if bytes_returned_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(bytes_returned_va, total.to_u32())
+    }
+    let span_ok = out_buf_va != 0u64 && (try port_bytes.checked_add_u64(out_buf_va, total)).is_ok()
+    if !span_ok || out_buf_len.to_u64() < total { return fail_wsa(WSAEFAULT) }
+    port_guest_mem.GuestMemSys.zero(out_buf_va, header)
+    port_guest_mem.GuestMemSys.wr_u32(out_buf_va, count.to_u32())
+    let cursor = header
+    for i in 0u64..count {
+        let rlen = rows[i].len()
+        let payload_va = out_buf_va + cursor
+        port_guest_mem.GuestMemSys.write_from(payload_va, rows[i].view_of(), rlen)
+        let elem_va = out_buf_va + SOCKET_ADDRESS_LIST_HEADER_SIZE + i * SOCKET_ADDRESS_SIZE
+        port_guest_mem.GuestMemSys.wr_u64(elem_va, payload_va)
+        port_guest_mem.GuestMemSys.wr_u32(elem_va + 8u64, rlen.to_u32())
+        cursor += rlen
+    }
+    complete_overlapped_st(st, sock, overlapped_va, OV_STATUS_SUCCESS, total.to_u32(), true)
+    wsa_set_last_error(0u32)
+    0
+}
+
+priv fn wsa_ioctl_ext_ro(
+    st: Ws2State,
+    sock: u64,
+    info: SocketInfo,
+    io_control_code: u32,
+    in_buf_va: u64,
+    in_buf_len: u32,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
+    if io_control_code == SIO_IDEAL_SEND_BACKLOG_QUERY {
+        return .Some(ioctl_ideal_send_backlog(
+            st, sock, info, out_buf_va, out_buf_len, bytes_returned_va, overlapped_va,
+        ))
+    }
+    if io_control_code == SIO_BASE_HANDLE {
+        return .Some(ioctl_base_handle(
+            st, sock, out_buf_va, out_buf_len, bytes_returned_va, overlapped_va,
+        ))
+    }
+    if io_control_code == SIO_ADDRESS_LIST_SORT {
+        return .Some(ioctl_address_list_sort(
+            st, sock, in_buf_va, in_buf_len, out_buf_va, out_buf_len, bytes_returned_va, overlapped_va,
+        ))
+    }
+    .None
+}
+
+priv fn reset_wsa_event_if_owned(st: Ws2State, overlapped_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let (h_event, _) = split_overlapped_event(overlapped_va)
+    if h_event == 0u64 { return }
+    if st.events.get_cloned(h_event) is .Some(slot_va) {
+        if (try win32_rt_base.Event.from_addr(slot_va, .Manual)) is .Ok(ev) {
+            let _ = (try ev.reset()).is_ok()
+        }
+    }
+}
+
+/// Additive `WSAIoctl` entry supporting stateful change-notification controls
+/// (`SIO_ADDRESS_LIST_CHANGE`, `SIO_ROUTING_INTERFACE_CHANGE`) plus all
+/// read-only controls.
+pub fn Ws2State.wsa_ioctl_mut(
+    mut st: Ws2State,
+    sock: u64,
+    io_control_code: u32,
+    in_buf_va: u64,
+    in_buf_len: u32,
+    out_buf_va: u64,
+    out_buf_len: u32,
+    bytes_returned_va: u64,
+    overlapped_va: u64,
+    completion_routine_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Ws2Sys, EventSignaler, Ws2IocpHook } {
+    if io_control_code == SIO_ADDRESS_LIST_CHANGE || io_control_code == SIO_ROUTING_INTERFACE_CHANGE {
+        let .Some(info) = require_socket(st, sock) else { return SOCKET_ERROR }
+        if completion_routine_va != 0u64 { return fail_wsa(WSAEOPNOTSUPP) }
+        if bytes_returned_va == 0u64 && overlapped_va == 0u64 { return fail_wsa(WSAEFAULT) }
+        if io_control_code == SIO_ROUTING_INTERFACE_CHANGE {
+            if in_buf_va == 0u64 || in_buf_len < 16u32 { return fail_wsa(WSAEINVAL) }
+            let fam = port_guest_mem.GuestMemSys.rd_u16(in_buf_va)
+            if fam != info.family { return fail_wsa(WSAEAFNOSUPPORT) }
+            let expected: u32 = if fam == AF_INET {
+                16u32
+            } else if fam == AF_INET6 {
+                28u32
+            } else {
+                return fail_wsa(WSAEAFNOSUPPORT)
+            }
+            if in_buf_len < expected { return fail_wsa(WSAEINVAL) }
+            if (try port_bytes.checked_add_u64(in_buf_va, expected.to_u64())).is_err() {
+                return fail_wsa(WSAEFAULT)
+            }
+        }
+        if overlapped_va == 0u64 {
+            return if info.nonblocking { fail_wsa(WSAEWOULDBLOCK_CODE) } else { fail_wsa(WSAEOPNOTSUPP) }
+        }
+        reset_wsa_event_if_owned(st, overlapped_va)
+        write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0u64)
+        st.ext.pending_watches.push(PendingWatchOp {
+            handle: sock
+            tid: current_tid_key()
+            ov_va: overlapped_va
+            completion_va: 0u64
+        })
+        return fail_wsa(WSA_IO_PENDING)
+    }
+    wsa_ioctl_impl(
+        st, sock, io_control_code, in_buf_va, in_buf_len,
+        out_buf_va, out_buf_len, bytes_returned_va, overlapped_va, completion_routine_va,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Winsock 1 per-thread blocking hook state
+// ---------------------------------------------------------------------------
+
+/// Override the non-zero thunk VA returned as the default blocking hook.
+pub fn Ws2State.set_default_blocking_hook(mut st: Ws2State, va: u64) {
+    if va != 0u64 { st.ext.default_blocking_hook = va }
+}
+
+/// Return the current thread's installed blocking hook VA, if non-default.
+pub fn Ws2State.current_blocking_hook(st: Ws2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !st.is_initialized() { return .None }
+    if st.ext.blocking_hooks.get_cloned(current_tid_key()) is .Some(slot) {
+        if slot.gen == st.ext.blocking_gen && slot.hook_fn != st.ext.default_blocking_hook {
+            return .Some(slot.hook_fn)
+        }
+    }
+    .None
+}
+
+/// Mark the current thread as inside a blocking call and return its hook VA.
+pub fn Ws2State.enter_blocking_call(mut st: Ws2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !st.is_initialized() { return .None }
+    let tid = current_tid_key()
+    let .Some(slot) = st.ext.blocking_hooks.get_cloned(tid) else { return .None }
+    if slot.gen != st.ext.blocking_gen || slot.active { return .None }
+    st.ext.blocking_hooks.insert(tid, BlockingHookSlot {
+        gen: slot.gen, hook_fn: slot.hook_fn, active: true, cancelled: false,
+    })
+    .Some(slot.hook_fn)
+}
+
+/// Exit a blocking call on the current thread; returns `true` iff cancelled.
+pub fn Ws2State.leave_blocking_call(mut st: Ws2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_key()
+    let .Some(slot) = st.ext.blocking_hooks.get_cloned(tid) else { return false }
+    if slot.gen != st.ext.blocking_gen {
+        let _ = st.ext.blocking_hooks.remove(tid)
+        return false
+    }
+    let was_cancelled = slot.cancelled
+    st.ext.blocking_hooks.insert(tid, BlockingHookSlot {
+        gen: slot.gen, hook_fn: slot.hook_fn, active: false, cancelled: false,
+    })
+    was_cancelled
+}
+
+/// Additive `WSASetBlockingHook` (`#109`) with per-thread hook registration.
+pub fn Ws2State.wsa_set_blocking_hook_mut(
+    mut st: Ws2State,
+    hook_fn: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return 0u64 }
+    if hook_fn == 0u64 {
+        wsa_set_last_error(WSAEFAULT)
+        return 0u64
+    }
+    let tid = current_tid_key()
+    let def = st.ext.default_blocking_hook
+    let prev = def
+    if st.ext.blocking_hooks.get_cloned(tid) is .Some(slot) && slot.gen == st.ext.blocking_gen {
+        if slot.active {
+            wsa_set_last_error(WSAEINPROGRESS)
+            return 0u64
+        }
+        prev = slot.hook_fn
+    }
+    if hook_fn == def {
+        let _ = st.ext.blocking_hooks.remove(tid)
+    } else {
+        st.ext.blocking_hooks.insert(tid, BlockingHookSlot {
+            gen: st.ext.blocking_gen, hook_fn, active: false, cancelled: false,
+        })
+    }
+    prev
+}
+
+/// Additive `WSAUnhookBlockingHook` (`#110`).
+pub fn Ws2State.wsa_unhook_blocking_hook_mut(mut st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    let tid = current_tid_key()
+    if st.ext.blocking_hooks.get_cloned(tid) is .Some(slot) && slot.gen == st.ext.blocking_gen {
+        if slot.active { return fail_wsa(WSAEINPROGRESS) }
+        let _ = st.ext.blocking_hooks.remove(tid)
+    }
+    0
+}
+
+/// Additive `WSACancelBlockingCall` (`#113`).
+pub fn Ws2State.wsa_cancel_blocking_call_mut(mut st: Ws2State) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    let tid = current_tid_key()
+    if st.ext.blocking_hooks.get_cloned(tid) is .Some(slot) && slot.gen == st.ext.blocking_gen && slot.active {
+        st.ext.blocking_hooks.insert(tid, BlockingHookSlot {
+            gen: slot.gen, hook_fn: slot.hook_fn, active: true, cancelled: true,
+        })
+        return 0
+    }
+    fail_wsa(WSAEINVAL)
+}
+
+priv fn is_blocking_active(st: Ws2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.ext.blocking_hooks.get_cloned(current_tid_key()) is .Some(slot) {
+        slot.gen == st.ext.blocking_gen && slot.active
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `WSAProviderConfigChange` watch handles & cancellation hooks
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `handle` is an open `WSAProviderConfigChange` watch handle.
+pub fn Ws2State.is_watch_handle(st: Ws2State, handle: u64) -> bool {
+    handle != 0u64 && st.ext.config_watches.contains(handle)
+}
+
+/// Additive `WSAProviderConfigChange` implementation with watch handles and
+/// overlapped pending subscription tracking.
+pub fn Ws2State.wsa_provider_config_change_mut(
+    mut st: Ws2State,
+    notify_handle_va: u64,
+    overlapped_va: u64,
+    completion_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !require_initialized(st) { return SOCKET_ERROR }
+    if notify_handle_va == 0u64 { return fail_wsa(WSAEFAULT) }
+    let cur = port_guest_mem.GuestMemSys.rd_u64(notify_handle_va)
+    let watch = if cur == 0u64 {
+        let id = st.ext.next_watch_id
+        st.ext.next_watch_id += 1u64
+        let h = WATCH_HANDLE_TAG | (id & 0xFFFF_FFFFu64)
+        let _ = st.ext.config_watches.insert(h)
+        port_guest_mem.GuestMemSys.wr_u64(notify_handle_va, h)
+        if overlapped_va == 0u64 && completion_va == 0u64 { return 0 }
+        h
+    } else {
+        if !st.ext.config_watches.contains(cur) { return fail_wsa(WSA_INVALID_HANDLE) }
+        cur
+    }
+    if overlapped_va == 0u64 { return fail_wsa(WSAEOPNOTSUPP) }
+    if completion_va != 0u64 { return fail_wsa(WSAEOPNOTSUPP) }
+    reset_wsa_event_if_owned(st, overlapped_va)
+    write_overlapped_status(overlapped_va, OV_STATUS_PENDING, 0u64)
+    st.ext.pending_watches.push(PendingWatchOp {
+        handle: watch
+        tid: current_tid_key()
+        ov_va: overlapped_va
+        completion_va
+    })
+    fail_wsa(WSA_IO_PENDING)
+}
+
+/// Cancel pending overlapped notifications on `handle` (socket or watch handle)
+/// for `CancelIo` (`ex == false`) / `CancelIoEx` (`ex == true`) integration.
+pub fn Ws2State.cancel_io_watch(
+    mut st: Ws2State,
+    handle: u64,
+    overlapped_va: u64,
+    ex: bool,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if !st.sockets.contains(handle) && !st.ext.config_watches.contains(handle) {
+        return .None
+    }
+    let tid = current_tid_key()
+    let kept: Vec<PendingWatchOp> = []
+    let cancelled: Vec<PendingWatchOp> = []
+    let old = std.mem.replace(mut st.ext.pending_watches, Vec.new())
+    for op in old {
+        let hit = op.handle == handle
+            && (ex || op.tid == tid)
+            && (!ex || overlapped_va == 0u64 || op.ov_va == overlapped_va)
+        if hit { cancelled.push(op) } else { kept.push(op) }
+    }
+    st.ext.pending_watches = move kept
+    if cancelled.is_empty() { return .Some(false) }
+    for op in cancelled {
+        complete_overlapped_st(st, op.handle, op.ov_va, OV_STATUS_CANCELLED, 0u32, false)
+    }
+    .Some(true)
+}
+
+/// Close a `WSAProviderConfigChange` watch handle, aborting pending waits.
+pub fn Ws2State.close_config_watch(
+    mut st: Ws2State,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    if !st.ext.config_watches.contains(handle) { return false }
+    let _ = st.cancel_io_watch(handle, 0u64, true)
+    let _ = st.ext.config_watches.remove(handle)
+    let _ = st.iocp_assoc.remove(handle)
+    true
+}
+
+/// Complete all pending `WSAProviderConfigChange` subscriptions with `STATUS_SUCCESS`.
+pub fn Ws2State.publish_provider_config_change(
+    mut st: Ws2State,
+) -> u32 needs { port_guest_mem.GuestMemSys, EventSignaler, Ws2IocpHook } {
+    let kept: Vec<PendingWatchOp> = []
+    let ready: Vec<PendingWatchOp> = []
+    let old = std.mem.replace(mut st.ext.pending_watches, Vec.new())
+    for op in old {
+        if st.ext.config_watches.contains(op.handle) { ready.push(op) } else { kept.push(op) }
+    }
+    st.ext.pending_watches = move kept
+    let n = ready.len().to_u32()
+    for op in ready {
+        complete_overlapped_st(st, op.handle, op.ov_va, OV_STATUS_SUCCESS, 0u32, false)
+    }
+    n
+}
