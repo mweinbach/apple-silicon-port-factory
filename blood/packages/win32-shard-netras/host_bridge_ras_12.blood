@@ -43,7 +43,28 @@ priv layer WaveNetRas1Host: win32_t3_net_ras_1.NetRas1Host needs {
     }
 
     fn enumerate_interfaces(_with_stats: bool) -> Result<Vec<win32_t3_net_ras_1.HostInterface>, u32> {
-        .Err(WB_ERR_NOT_SUPPORTED)
+        let rows = wb_enum_adapters()?
+        let out: Vec<win32_t3_net_ras_1.HostInterface> = Vec.with_capacity(rows.len())
+        for r in move rows {
+            let v4: Vec<win32_t3_net_ras_1.HostIpv4> = Vec.with_capacity(r.v4.len())
+            for a in r.v4 {
+                v4.push(win32_t3_net_ras_1.HostIpv4 {
+                    addr: a.addr, mask: wb_ipv4_mask(a.prefix), prefix_len: a.prefix,
+                })
+            }
+            let v6: Vec<win32_t3_net_ras_1.HostIpv6> = Vec.with_capacity(r.v6.len())
+            for a in r.v6 {
+                v6.push(win32_t3_net_ras_1.HostIpv6 {
+                    addr: a.addr, scope_id: a.scope_id, prefix_len: a.prefix, contiguous_mask: true,
+                })
+            }
+            out.push(win32_t3_net_ras_1.HostInterface {
+                name: r.name, index: r.index, flags: r.flags, mac: r.mac, mac_len: r.mac_len,
+                if_type: r.if_type, mtu: r.mtu, speed: r.speed, counters: [0u64; 18],
+                ipv4: move v4, ipv6: move v6,
+            })
+        }
+        .Ok(move out)
     }
     fn sysctl_query(_mib: [i32], _limit: u64) -> Result<Vec<u8>, u32> { .Err(WB_ERR_NOT_SUPPORTED) }
     fn read_tcp_endpoints(_table: u32) -> Result<Vec<win32_t3_net_ras_1.TransportEndpoint>, u32> {
@@ -86,7 +107,10 @@ priv layer WaveNetRas1Host: win32_t3_net_ras_1.NetRas1Host needs {
         .None
     }
 
-    fn access_check(_sd_bytes: [u8], _desired: u32, _generic_mapping: [u32; 4]) -> Option<u32> { .None }
+    fn access_check(sd_bytes: [u8], desired: u32, generic_mapping: [u32; 4]) -> Option<u32> {
+        let (ok, _, err) = wb_eval_sd_access(0xA4u64, sd_bytes, desired, generic_mapping)?
+        .Some(if ok { 0u32 } else { err })
+    }
     fn token_user_sid() -> Option<Vec<u8>> { wb_default_user_sid() }
     fn can_write_net() -> bool { wb_is_admin() }
 
@@ -223,9 +247,30 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
         .Some(if ft >= WB_EPOCH_100NS { ((ft - WB_EPOCH_100NS) / 10_000_000u64).cast_signed() } else { 0i64 })
     }
 
-    fn ipv6_interfaces() -> Vec<win32_t3_net_ras_2.Ipv6InterfaceInfo> { [] }
+    fn ipv6_interfaces() -> Vec<win32_t3_net_ras_2.Ipv6InterfaceInfo> {
+        let .Ok(rows) = wb_enum_adapters() else { return [] }
+        let out: Vec<win32_t3_net_ras_2.Ipv6InterfaceInfo> = []
+        for r in move rows {
+            let lo = r.if_type == 24u32
+            for a in r.v6 {
+                out.push(win32_t3_net_ras_2.Ipv6InterfaceInfo {
+                    name: r.name.clone(), index: r.index, is_loopback: lo,
+                    addr: a.addr, netmask: wb_ipv6_mask(a.prefix),
+                })
+            }
+        }
+        move out
+    }
     fn resolv_v6() -> win32_t3_net_ras_2.ResolvV6Info { win32_t3_net_ras_2.ResolvV6Info {} }
-    fn loopback_link_stats() -> Result<Option<win32_t3_net_ras_2.LoopbackLinkStats>, u32> { .Ok(.None) }
+    fn loopback_link_stats() -> Result<Option<win32_t3_net_ras_2.LoopbackLinkStats>, u32> {
+        let .Ok(rows) = wb_enum_adapters() else { return .Ok(.None) }
+        for r in rows {
+            if r.if_type == 24u32 {
+                return .Ok(.Some(win32_t3_net_ras_2.LoopbackLinkStats { speed_bps: r.speed, mtu: r.mtu }))
+            }
+        }
+        .Ok(.None)
+    }
 
     fn ws_ioctl(
         sock: u64,
@@ -253,7 +298,9 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
         }
     }
 
-    fn ws_socket_peer_token(_sock: u64, _peer_va: u64, _peer_len: u32) -> i32 { -1i32 }
+    fn ws_socket_peer_token(sock: u64, peer_va: u64, peer_len: u32) -> i32 {
+        wb_ws_socket_peer_token(sock, peer_va, peer_len)
+    }
     fn ws_get_last_error() -> i32 {
         let a: [u64; 0] = []
         if wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 9u64, a) is .Some(r) { wb_i32(r.r0) } else { 10045i32 }
@@ -274,7 +321,16 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
     fn system_message(code: u32) -> Option<str> { wb_format_message(code) }
     fn computer_name() -> str { wb_computer_name() ?? "WIN64PORT" }
     fn user_name() -> str { wb_user_name() ?? "user" }
-    fn has_mpr_dialog_resource(_res_id: u16) -> bool { false }
+    fn has_mpr_dialog_resource(res_id: u16) -> bool {
+        let .Some(sc) = wb_scratch_alloc(32u64) else { return false }
+        defer wb_scratch_free(sc)
+        if wb_stage_wstr(sc.0, sc.1, "mpr.dll").is_none() { return false }
+        let ma: [u64; 1] = [sc.0]
+        let .Some(mr) = wb_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, ma) else { return false }
+        if mr.r0 == 0u64 { return false }
+        let ra: [u64; 3] = [mr.r0, res_id.to_u64(), 5u64] // RT_DIALOG
+        if wb_op(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 2u64, ra) is .Some(rr) { rr.r0 != 0u64 } else { false }
+    }
 
     fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
     fn validate_owner(hwnd: u64) -> Result<u64, u32> {
@@ -287,7 +343,9 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
     }
     fn is_interactive() -> bool { wb_is_interactive() }
     fn has_modal_driver() -> bool { false }
-    fn broadcast_device_change(_drive_index: u32, _remove: bool, _luid: u64) -> bool { false }
+    fn broadcast_device_change(drive_index: u32, remove: bool, _luid: u64) -> bool {
+        wb_broadcast_device_change(drive_index, remove)
+    }
     fn show_warning_dialog(owner: u64, title: str, text: str) -> u32 {
         if !wb_is_interactive() { return 1459u32 }
         let .Some(sc) = wb_scratch_alloc((title.len() + text.len()) * 2u64 + 32u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }

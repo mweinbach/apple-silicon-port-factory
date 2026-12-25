@@ -278,15 +278,17 @@ priv layer WaveNetApi32CoreHost(
             }
         }
     }
-    fn guest_server_run(_record_perm_err: bool) -> Option<win32_netapi32_core.HostServerRun> { .None }
+    fn guest_server_run(_record_perm_err: bool) -> Option<win32_netapi32_core.HostServerRun> {
+        nb_scm_server_run()
+    }
     fn enum_active_services() -> Vec<win32_netapi32_core.HostServiceStatus> fails { win32_netapi32_core.HostErr } {
         nb_enum_active_services()?
     }
-    fn outbound_trust_names() -> Vec<Vec<u16>> { [] }
+    fn outbound_trust_names() -> Vec<Vec<u16>> { nb_outbound_trust_names() }
     fn query_emulated_domains() -> Vec<win32_netapi32_core.HostEmulatedDomain> {
         nb_query_emulated_domains_sibling(sh)
     }
-    fn query_server_aliases() -> Vec<str> { [] }
+    fn query_server_aliases() -> Vec<str> { nb_query_server_aliases() }
     fn wksta_statistics_get(server_va: u64, level: u32, options: u32, out_buf_va: u64) -> u32 {
         let .Some(r) = nb_call_dll_other(
             "netapi32.dll",
@@ -346,12 +348,12 @@ priv layer WaveNetApi32CoreHost(
         if rep.r0 != 0u64 { 0u32 } else if rep.win32_err == 0u32 { NB_ERR_ACCESS_DENIED } else { rep.win32_err }
     }
     fn create_security_object(
-        _aces: [win32_netapi32_core.HostAce],
-        _owner_sid: Option<Vec<u8>>,
-        _group_sid: Option<Vec<u8>>,
-        _generic_mapping: [u32; 4],
+        aces: [win32_netapi32_core.HostAce],
+        owner_sid: Option<Vec<u8>>,
+        group_sid: Option<Vec<u8>>,
+        generic_mapping: [u32; 4],
     ) -> u64 fails { win32_netapi32_core.HostNtStatus } {
-        fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
+        nb_create_security_object(aces, owner_sid, group_sid, generic_mapping)?
     }
     fn delete_security_object(sd_ptr_va: u64) -> i32 {
         let rep = port_wave_abi.WaveHostRep.zero()
@@ -360,14 +362,16 @@ priv layer WaveNetApi32CoreHost(
         if rep.r0 != 0u64 { 0i32 } else { 0xC000_000Du32.cast_signed() }
     }
     fn access_check_thread_token(
-        _sd_va: u64,
-        _desired_access: u32,
-        _generic_mapping: [u32; 4],
-    ) -> i32 { NB_STATUS_NO_TOKEN }
-    fn enable_thread_privileges(_privs: [u32]) -> (u64, bool) fails { win32_netapi32_core.HostErr } {
-        fail win32_netapi32_core.HostErr.of(NB_ERR_NOT_SUPPORTED)
+        sd_va: u64,
+        desired_access: u32,
+        generic_mapping: [u32; 4],
+    ) -> i32 { nb_access_check_thread_token(sd_va, desired_access, generic_mapping) }
+    fn enable_thread_privileges(privs: [u32]) -> (u64, bool) fails { win32_netapi32_core.HostErr } {
+        nb_enable_thread_privileges(privs)?
     }
-    fn release_thread_privileges(_frame_id: u64, _installed_self: bool) {}
+    fn release_thread_privileges(frame_id: u64, installed_self: bool) {
+        nb_release_thread_privileges(frame_id, installed_self)
+    }
     fn ntstatus_to_dos_error(status: i32) -> u32 {
         nb_ntstatus_to_dos(status) ?? NB_ERR_MR_MID_NOT_FOUND
     }
@@ -413,7 +417,9 @@ priv layer WaveNetApi32CoreHost(
         }
         nb_lo32(r)
     }
-    fn use_mappings(_only_name: Option<str>) -> Vec<win32_netapi32_core.HostUseMapping> { [] }
+    fn use_mappings(only_name: Option<str>) -> Vec<win32_netapi32_core.HostUseMapping> {
+        nb_use_mappings(only_name)
+    }
 }
 
 // ---------------------------------------------------------------------------

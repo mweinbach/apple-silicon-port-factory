@@ -133,7 +133,7 @@ priv layer WaveMfCHost(
         match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
     }
     fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
-    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wmf_cotask_mem_extent(sh, WMF_BAND_MF_C, ptr) }
     fn span_generation(_addr: u64, _len: u64) -> u64 { 0u64 }
     fn callback_generation(_fn_va: u64) -> u64 { 0u64 }
 
@@ -233,7 +233,9 @@ priv layer WaveMfCHost(
         wmf_export_hr_ptr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFCreateAsyncResult", a)
             ?? (WMF_E_NOTIMPL, 0u64)
     }
-    fn mf_is_live_native_result(_result_va: u64) -> bool { false }
+    fn mf_is_live_native_result(result_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MF_C, result_va, wmf_iid_async_result())
+    }
     fn mf_invoke_callback(result_va: u64) -> i32 {
         let a: [u64; 1] = [result_va]
         wmf_export_hr(sh, WMF_BAND_MF_C, "mfplat.dll", "MFInvokeCallback", a) ?? WMF_E_NOTIMPL
@@ -444,7 +446,7 @@ priv layer WaveMfCHost(
         }
     }
 
-    fn is_external_mf_own_object(_ptr_va: u64) -> bool { false }
+    fn is_external_mf_own_object(ptr_va: u64) -> bool { wmf_is_external_own_com(sh, WMF_BAND_MF_C, ptr_va) }
     fn notify_stream_event(_stream_id: u64) {}
     fn wait_for_stream_event(_stream_id: u64) -> bool { false }
 }
@@ -477,7 +479,7 @@ priv layer WaveMfDHost(
         match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
     }
     fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
-    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wmf_cotask_mem_extent(sh, WMF_BAND_MF_D, ptr) }
     fn process_heap_size(ptr: u64) -> Option<u64> { wmf_heap_size(ptr) }
     fn sys_alloc_string_len(src_va: u64, len: u32) -> win32_mf_d.HostPtrResult {
         match wmf_bstr_alloc_va(src_va, len) { .Some(p) => .Handled(p), .None => .Unavailable }
@@ -513,8 +515,13 @@ priv layer WaveMfDHost(
         }
     }
 
-    fn rtworkq_active_generation() -> Option<u64> { .None }
-    fn is_native_async_result(_ptr_va: u64) -> bool { false }
+    fn rtworkq_active_generation() -> Option<u64> {
+        let (gen, cnt, _, _) = wmf_rtwq_read_plat()?
+        if cnt > 0u32 { .Some(gen) } else { .None }
+    }
+    fn is_native_async_result(ptr_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MF_D, ptr_va, wmf_iid_async_result())
+    }
     fn mf_create_collection() -> Result<u64, i32> {
         let empty: [u64; 0] = []
         wmf_d_res(wmf_export_hr_ptr(sh, WMF_BAND_MF_D, "mfplat.dll", "MFCreateCollection", empty))
@@ -634,8 +641,8 @@ priv layer WaveMfDHost(
         }
     }
 
-    fn wininet_cache_snapshot(_url: str, _max_bytes: u64) -> win32_mf_d.CacheSnapshotResult {
-        .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    fn wininet_cache_snapshot(url: str, max_bytes: u64) -> win32_mf_d.CacheSnapshotResult {
+        wmf_wininet_cache_snapshot(url, max_bytes)
     }
 
     fn pmp_open_signaled_event(name: str) -> Result<u64, i32> {

@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// WaveHost v2 peer-call (`0x1704`), shared-handle (`0x1701..0x1703`), security
+/// (`0x1005`/`0x1006`), SCM (`0x1502`), adapter (`0x1105`), MPR (`0x1108`),
+/// CSP, Winsock peer-token, and user32/MAPI helpers for `win32_shard_netras`.
+namespace win32_shard_netras
+
+priv const WB_KIND_SRV_EVENT: u64 = 0xA801u64
+priv const WB_KIND_SVC_RUN: u64 = 0xA802u64
+priv const WB_SVC_KEY_WKSTA: u64 = 1u64
+priv const WB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
+priv const WB_SIO_QUERY_SECURITY: u32 = 0xD800_00C9u32
+priv const WB_WLAN_READ: u32 = 0x0002_0001u32
+priv const WB_WLAN_EXEC: u32 = 0x0002_0021u32
+priv const WB_WLAN_WRITE: u32 = 0x0007_0023u32
+priv const WB_MAXIMUM_ALLOWED: u32 = 0x0200_0000u32
+
+// ---------------------------------------------------------------------------
+// `0x1704` peer export call (with `reserved = caller_slot` and `preserve_le`)
+// ---------------------------------------------------------------------------
+
+priv fn wb_peer_call_rep(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let key = wb_pack_dll_sym(dll, sym)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = if preserve_le { 3u64 } else { 2u64 }
+    req.flags = if preserve_le { WB_PEER_FLAG_PRESERVE_LE } else { 0u16 }
+    req.reserved = caller_slot
+    let .Some(sc) = wb_fill_call_args(mut req, args) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer wb_scratch_free(sc)
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, key.view_of(), mut empty)
+}
+
+priv fn wb_peer_call(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wb_peer_call_rep(caller_slot, dll, sym, args, preserve_le, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `0x1701..0x1703` shared handle registry & LUID allocation
+// ---------------------------------------------------------------------------
+
+priv fn wb_shared_reg(kind: u64, key: u64, val: u64, flags: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 4] = [kind, key, val, flags]
+    wb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a).is_some()
+}
+
+priv fn wb_shared_lookup(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 2] = [kind, key]
+    let r = wb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, a)?
+    .Some((r.r0, r.r1))
+}
+
+priv fn wb_shared_remove(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    let r = wb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, a)?
+    .Some((r.r0, r.r1))
+}
+
+priv fn wb_alloc_luid() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let sc = wb_scratch_alloc(16u64)?
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 1] = [sc.0]
+    let r = wb_op(port_wave_abi.WAVE_OP_SEC_SID_ACCOUNT, 0u64, a)?
+    if r.r0 == 0u64 { return .None }
+    let v = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if v == 0u64 { .None } else { .Some(v) }
+}
+
+priv fn wb_read_cstr_va(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let b = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if b == 0u8 { break }
+        out.push_byte(b)
+    }
+    let raw = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Security descriptor (`0x1006`) & access check (`0x1005`)
+// ---------------------------------------------------------------------------
+
+/// Evaluate `sd_bytes` against the active thread impersonation token (if any)
+/// or process token via `WAVE_OP_SEC_ACCESS_CHECK` (`0x1005`).
+/// Returns `.Some((allowed, granted_mask, win32_err))` or `.None` if unavailable.
+priv fn wb_eval_sd_access(
+    caller_slot: u64,
+    sd_bytes: [u8],
+    desired: u32,
+    gm: [u32; 4],
+) -> Option<(bool, u32, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sd_bytes.len() < 20u64 { return .Some((false, 0u32, 1338u32)) }
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let htok: u64 = 0u64
+    if wb_scratch_alloc(16u64) is .Some(tsc) {
+        port_guest_mem.GuestMemSys.wr_u64(tsc.0, 0u64)
+        let cur_thr = 0xFFFF_FFFF_FFFF_FFFEu64
+        let ta: [u64; 4] = [cur_thr, 8u64, 1u64, tsc.0]
+        if wb_peer_call(caller_slot, "advapi32.dll", "OpenThreadToken", ta, true) is .Some(ok) && ok != 0u64 {
+            htok = port_guest_mem.GuestMemSys.rd_u64(tsc.0)
+        }
+        wb_scratch_free(tsc)
+    }
+    defer { if htok != 0u64 { let _ = wb_close_handle(htok) } }
+    if htok != 0u64 {
+        if wb_scratch_alloc(sd_bytes.len() + 64u64) is .Some(sc) {
+            let sd_va = sc.0 + 64u64
+            let gm_va = sc.0
+            let ps_va = sc.0 + 16u64
+            let pl_va = sc.0 + 40u64
+            let gr_va = sc.0 + 44u64
+            let st_va = sc.0 + 48u64
+            for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u32(gm_va + i * 4u64, gm[i]) }
+            port_guest_mem.GuestMemSys.wr_u32(pl_va, 20u32)
+            port_guest_mem.GuestMemSys.wr_u32(gr_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(st_va, 0u32)
+            if (try port_guest_mem.write_from(sd_va, sd_bytes)).is_ok() {
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let a: [u64; 8] = [sd_va, htok, desired.to_u64(), gm_va, ps_va, pl_va, gr_va, st_va]
+                let rc = wb_op_rc(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK, 0u64, a, mut rep)
+                if rc == port_wave_abi.WAVE_HOST_OK {
+                    let granted = port_guest_mem.GuestMemSys.rd_u32(gr_va)
+                    let ok = rep.r0 != 0u64 && port_guest_mem.GuestMemSys.rd_u32(st_va) != 0u32
+                    let err = if ok { 0u32 } else if rep.win32_err != 0u32 { rep.win32_err } else { WB_ERR_ACCESS_DENIED }
+                    wb_scratch_free(sc)
+                    return .Some((ok, granted, err))
+                }
+            }
+            wb_scratch_free(sc)
+        }
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_ACCESS_CHECK)
+    req.subop = 11u64
+    req.a0 = 0u64
+    req.a1 = desired.to_u64()
+    req.a2 = gm[0].to_u64() | (gm[1].to_u64() << 32u32)
+    req.a3 = gm[2].to_u64() | (gm[3].to_u64() << 32u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, sd_bytes, mut empty)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let ok = rep.r0 != 0u64
+        let err = if ok { 0u32 } else if rep.win32_err != 0u32 { rep.win32_err } else { WB_ERR_ACCESS_DENIED }
+        return .Some((ok, wb_u32(rep.r1), err))
+    }
+    if rep.win32_err != 0u32 && rc != port_wave_abi.WAVE_HOST_NOT_SUPPORTED && rc != port_wave_abi.WAVE_HOST_UNAVAILABLE {
+        return .Some((false, 0u32, rep.win32_err))
+    }
+    .None
+}
+
+priv fn wb_validate_measure_sd(sd_va: u64) -> win32_t3_net_ras_3.SdValidateResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if sd_va == 0u64 || !wb_probe(sd_va, 20u64, false) { return .Invalid }
+    let a: [u64; 1] = [sd_va]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 1u64, a, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        if rep.r0 == 0u64 { return .Invalid }
+        let rep2 = port_wave_abi.WaveHostRep.zero()
+        if wb_op_rc(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 2u64, a, mut rep2) == port_wave_abi.WAVE_HOST_OK {
+            return .Valid(wb_u32(rep2.r0))
+        }
+        return .Unavailable
+    }
+    // Fallback to in-host self-relative SD validator (`0x1006` subop 30).
+    let .Some(hdr) = wb_read_bytes(sd_va, 20u64) else { return .Invalid }
+    let ctrl = wb_rd_u16_le(hdr.view_of(), 2u64)
+    if (ctrl & 0x8000u16) == 0u16 { return .Unavailable }
+    let max_off: u64 = 20u64
+    for i in 0u64..4u64 {
+        let o = wb_rd_u32_le(hdr.view_of(), 4u64 + i * 4u64).to_u64()
+        if o > 65_536u64 { return .Invalid }
+        if o >= 20u64 && wb_probe(sd_va + o, 4u64, false) {
+            let sub_len: u64 = if i < 2u64 {
+                8u64 + port_guest_mem.GuestMemSys.rd_u8(sd_va + o + 1u64).to_u64() * 4u64
+            } else {
+                port_guest_mem.GuestMemSys.rd_u16(sd_va + o + 2u64).to_u64()
+            }
+            if o + sub_len > max_off { max_off = o + sub_len }
+        }
+    }
+    if max_off > 65_536u64 || !wb_probe(sd_va, max_off, false) { return .Invalid }
+    let .Some(raw) = wb_read_bytes(sd_va, max_off) else { return .Invalid }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP)
+    req.subop = 30u64
+    let vrep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut vrep, raw.view_of(), mut empty) != port_wave_abi.WAVE_HOST_OK {
+        return .Unavailable
+    }
+    if vrep.r0 != 0u64 { .Valid(wb_u32(vrep.r2)) } else { .Invalid }
+}
+
+priv fn wb_wlan_eval_sddl(sddl: str) -> win32_t3_net_ras_3.SddlCheckResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wb_scratch_alloc(sddl.len() * 2u64 + 32u64) else { return .Unavailable }
+    defer wb_scratch_free(sc)
+    let p_sd_va = sc.0
+    let p_len_va = sc.0 + 8u64
+    let str_va = sc.0 + 16u64
+    if wb_stage_wstr(str_va, sc.1 - 16u64, sddl).is_none() { return .Invalid(WB_ERR_INVALID_PARAMETER) }
+    port_guest_mem.GuestMemSys.wr_u64(p_sd_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(p_len_va, 0u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let a: [u64; 4] = [str_va, 1u64, p_sd_va, p_len_va]
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP, 16u64, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+    if rep.r0 == 0u64 {
+        let e = if rep.win32_err != 0u32 { rep.win32_err } else { wb_last_err() }
+        return .Invalid(if e != 0u32 { e } else { 1338u32 })
+    }
+    let sd_ptr = port_guest_mem.GuestMemSys.rd_u64(p_sd_va)
+    defer { if sd_ptr != 0u64 { let _ = wb_local_free(sd_ptr) } }
+    let sd_len = port_guest_mem.GuestMemSys.rd_u32(p_len_va).to_u64()
+    if sd_ptr == 0u64 || sd_len < 20u64 || sd_len > 65_536u64 { return .Invalid(1338u32) }
+    let .Some(sd_bytes) = wb_read_bytes(sd_ptr, sd_len) else { return .Invalid(1338u32) }
+    let gm: [u32; 4] = [WB_WLAN_READ, WB_WLAN_WRITE, WB_WLAN_EXEC, WB_WLAN_WRITE]
+    let .Some((ok, granted, err)) = wb_eval_sd_access(0xA6u64, sd_bytes.view_of(), WB_MAXIMUM_ALLOWED, gm) else {
+        return .Unavailable
+    }
+    if ok || err == WB_ERR_ACCESS_DENIED { .Granted(granted & WB_WLAN_WRITE) } else { .Invalid(err) }
+}
+
+// ---------------------------------------------------------------------------
+// SCM (`0x1502`) observed active-service run timestamp & server stats
+// ---------------------------------------------------------------------------
+
+priv fn wb_scm_service_run_secs(name: str, key: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let sc = wb_scratch_alloc(name.len() * 2u64 + 64u64)?
+    defer wb_scratch_free(sc)
+    let oa: [u64; 3] = [0u64, 0u64, 1u64] // SC_MANAGER_CONNECT
+    let hscm = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 0u64, oa)?.r0
+    if hscm == 0u64 { return .None }
+    defer { let ca: [u64; 1] = [hscm]; let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, ca) }
+    let _ = wb_stage_wstr(sc.0 + 32u64, sc.1 - 32u64, name)?
+    let sa: [u64; 3] = [hscm, sc.0 + 32u64, 4u64] // SERVICE_QUERY_STATUS
+    let hsvc = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 2u64, sa)?.r0
+    if hsvc == 0u64 {
+        let _ = wb_shared_remove(WB_KIND_SVC_RUN, key)
+        return .None
+    }
+    defer { let ca: [u64; 1] = [hsvc]; let _ = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 4u64, ca) }
+    let qa: [u64; 2] = [hsvc, sc.0]
+    let qr = wb_op(port_wave_abi.WAVE_OP_SCM_OP, 10u64, qa)?
+    if qr.r0 == 0u64 { return .None }
+    let cur_state = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64)
+    if cur_state != 4u32 && cur_state != 7u32 { // RUNNING / PAUSED
+        let _ = wb_shared_remove(WB_KIND_SVC_RUN, key)
+        return .None
+    }
+    if wb_shared_lookup(WB_KIND_SVC_RUN, key) is .Some((ts, _)) {
+        return .Some(wb_u32(ts))
+    }
+    let ft = wb_now_filetime() ?? 0u64
+    let secs = if ft >= WB_EPOCH_100NS { wb_u32((ft - WB_EPOCH_100NS) / 10_000_000u64) } else { 0u32 }
+    let _ = wb_shared_reg(WB_KIND_SVC_RUN, key, secs.to_u64(), 0u64)
+    .Some(secs)
+}
+
+priv fn wb_server_stats_query() -> win32_t3_net_ras_3.ServerStatsResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return .Unavailable }
+    defer wb_scratch_free(sc)
+    if wb_stage_wstr(sc.0 + 8u64, sc.1 - 8u64, "LanmanServer").is_none() { return .Unavailable }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 5] = [0u64, sc.0 + 8u64, 0u64, 0u64, sc.0]
+    let .Some(st_u) = wb_peer_call(0xA6u64, "netapi32.dll", "NetStatisticsGet", a, false) else {
+        return .Unavailable
+    }
+    let st = wb_u32(st_u)
+    let buf = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    defer { if buf != 0u64 { let _ = wb_net_buf_free(buf) } }
+    if st == 0u32 && buf != 0u64 {
+        return .Running {
+            start_secs: port_guest_mem.GuestMemSys.rd_u32(buf + 0u64)
+            perm_errors: port_guest_mem.GuestMemSys.rd_u32(buf + 32u64)
+        }
+    }
+    match st {
+        2114u32 => .NotStarted
+        5u32 => .AccessDenied
+        50u32 => .ActiveUsesUnsupported
+        _ => .Unavailable
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network adapters (`0x1105`) & MPR connected uses (`0x1108` + `0x1704`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WbAddrV4 { addr: [u8; 4], prefix: u8 }
+
+@derive(Copy)
+priv struct WbAddrV6 { addr: [u8; 16], scope_id: u32, prefix: u8 }
+
+priv struct WbAdapter {
+    name: str
+    index: u32
+    flags: u32
+    mac: [u8; 32]
+    mac_len: u64
+    if_type: u32
+    oper_status: u32
+    mtu: u32
+    speed: u64
+    v4: Vec<WbAddrV4>
+    v6: Vec<WbAddrV6>
+}
+
+priv fn wb_ipv4_mask(prefix: u8) -> [u8; 4] {
+    let m: u32 = if prefix == 0u8 { 0u32 } else if prefix >= 32u8 { 0xFFFF_FFFFu32 } else { 0xFFFF_FFFFu32 << (32u32 - prefix.to_u32()) }
+    [((m >> 24u32) & 0xFFu32).to_u8(), ((m >> 16u32) & 0xFFu32).to_u8(), ((m >> 8u32) & 0xFFu32).to_u8(), (m & 0xFFu32).to_u8()]
+}
+
+priv fn wb_ipv6_mask(prefix: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let rem = if prefix > 128u8 { 128u8 } else { prefix }
+    for i in 0u64..16u64 {
+        if rem >= 8u8 {
+            out[i] = 0xFFu8
+            rem -= 8u8
+        } else if rem > 0u8 {
+            out[i] = (0xFFu32 << (8u32 - rem.to_u32())).to_u8()
+            rem = 0u8
+        }
+    }
+    out
+}
+
+priv fn wb_parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.trim().split(".")
+    if parts.len() != 4u64 { return .None }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        let parsed: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(v) = parsed else { return .None }
+        if v > 255u64 { return .None }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn wb_enum_adapters() -> Result<Vec<WbAdapter>, u32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sz_sc) = wb_scratch_alloc(16u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_scratch_free(sz_sc)
+    let cap: u64 = 16384u64
+    let .Some(buf_sc) = wb_scratch_alloc(cap) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_scratch_free(buf_sc)
+    port_guest_mem.GuestMemSys.wr_u32(sz_sc.0, cap.to_u32())
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let a: [u64; 5] = [0u64, 0u64, 0u64, buf_sc.0, sz_sc.0]
+    if wb_op_rc(port_wave_abi.WAVE_OP_NET_ADAPTERS, 0u64, a, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return .Err(WB_ERR_NOT_SUPPORTED)
+    }
+    let st = wb_u32(rep.r0)
+    if st == 111u32 { // ERROR_BUFFER_OVERFLOW
+        let need = port_guest_mem.GuestMemSys.rd_u32(sz_sc.0).to_u64()
+        if need == 0u64 || need > 4u64 * 1024u64 * 1024u64 { return .Err(WB_ERR_INVALID_PARAMETER) }
+        wb_scratch_free(buf_sc)
+        let .Some(nb) = wb_scratch_alloc(need) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        buf_sc = nb
+        port_guest_mem.GuestMemSys.wr_u32(sz_sc.0, need.to_u32())
+        let a2: [u64; 5] = [0u64, 0u64, 0u64, buf_sc.0, sz_sc.0]
+        if wb_op_rc(port_wave_abi.WAVE_OP_NET_ADAPTERS, 0u64, a2, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .Err(WB_ERR_NOT_SUPPORTED)
+        }
+        st = wb_u32(rep.r0)
+    }
+    if st == 232u32 { return .Ok([]) } // ERROR_NO_DATA
+    if st != 0u32 { return .Err(st) }
+    let out: Vec<WbAdapter> = []
+    let cur = buf_sc.0
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 256u64 {
+        guard += 1u64
+        let idx = port_guest_mem.GuestMemSys.rd_u32(cur + 4u64)
+        let next = port_guest_mem.GuestMemSys.rd_u64(cur + 8u64)
+        let name_va = port_guest_mem.GuestMemSys.rd_u64(cur + 16u64)
+        let uni = port_guest_mem.GuestMemSys.rd_u64(cur + 24u64)
+        let mac_len = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cur + 88u64).to_u64(), 8u64)
+        let mac: [u8; 32] = [0u8; 32]
+        for i in 0u64..mac_len { mac[i] = port_guest_mem.GuestMemSys.rd_u8(cur + 80u64 + i) }
+        let mtu = port_guest_mem.GuestMemSys.rd_u32(cur + 96u64)
+        let if_type = port_guest_mem.GuestMemSys.rd_u32(cur + 100u64)
+        let oper = port_guest_mem.GuestMemSys.rd_u32(cur + 104u64)
+        let speed = port_guest_mem.GuestMemSys.rd_u64(cur + 184u64)
+        let a_flags: u32 = (if oper == 1u32 { 0x41u32 } else { 0u32 }) | (if if_type == 24u32 { 0x8u32 } else { 0u32 })
+        let v4: Vec<WbAddrV4> = []
+        let v6: Vec<WbAddrV6> = []
+        let ucur = uni
+        let ug: u64 = 0u64
+        while ucur != 0u64 && ug < 128u64 {
+            ug += 1u64
+            let sa = port_guest_mem.GuestMemSys.rd_u64(ucur + 16u64)
+            let plen = port_guest_mem.GuestMemSys.rd_u8(ucur + 56u64)
+            if sa != 0u64 {
+                let fam = port_guest_mem.GuestMemSys.rd_u16(sa)
+                if fam == 2u16 {
+                    let ip: [u8; 4] = [
+                        port_guest_mem.GuestMemSys.rd_u8(sa + 4u64), port_guest_mem.GuestMemSys.rd_u8(sa + 5u64),
+                        port_guest_mem.GuestMemSys.rd_u8(sa + 6u64), port_guest_mem.GuestMemSys.rd_u8(sa + 7u64),
+                    ]
+                    v4.push(WbAddrV4 { addr: ip, prefix: plen })
+                } else if fam == 23u16 {
+                    let ip6: [u8; 16] = [0u8; 16]
+                    for k in 0u64..16u64 { ip6[k] = port_guest_mem.GuestMemSys.rd_u8(sa + 8u64 + k) }
+                    v6.push(WbAddrV6 { addr: ip6, scope_id: port_guest_mem.GuestMemSys.rd_u32(sa + 24u64), prefix: plen })
+                }
+            }
+            ucur = port_guest_mem.GuestMemSys.rd_u64(ucur + 8u64)
+        }
+        out.push(WbAdapter {
+            name: wb_read_cstr_va(name_va, 260u64), index: idx, flags: a_flags, mac, mac_len,
+            if_type, oper_status: oper, mtu, speed, v4: move v4, v6: move v6,
+        })
+        cur = next
+    }
+    .Ok(move out)
+}
+
+priv fn wb_gateways_v4(if_index: u32) -> Vec<[u8; 4]> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(16384u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let sz_va = sc.0
+    let buf_va = sc.0 + 16u64
+    let cap: u32 = 16368u32
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, cap)
+    let a: [u64; 2] = [buf_va, sz_va]
+    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_NET_ADAPTERS, 1u64, a) else { return [] }
+    let st = wb_u32(r.r0)
+    let big_sc: (u64, u64) = (0u64, 0u64)
+    defer wb_scratch_free(big_sc)
+    let cur = buf_va
+    if st == 111u32 {
+        let need = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+        if need == 0u64 || need > 1024u64 * 1024u64 { return [] }
+        let .Some(bs) = wb_scratch_alloc(need) else { return [] }
+        big_sc = bs
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, need.to_u32())
+        let a2: [u64; 2] = [big_sc.0, sz_va]
+        let .Some(r2) = wb_op(port_wave_abi.WAVE_OP_NET_ADAPTERS, 1u64, a2) else { return [] }
+        if wb_u32(r2.r0) != 0u32 { return [] }
+        cur = big_sc.0
+    } else if st != 0u32 {
+        return []
+    }
+    let out: Vec<[u8; 4]> = []
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 256u64 {
+        guard += 1u64
+        let idx = port_guest_mem.GuestMemSys.rd_u32(cur + 416u64)
+        if if_index == 0u32 || idx == if_index {
+            let gw = cur + 488u64
+            let gg: u64 = 0u64
+            while gw != 0u64 && gg < 16u64 {
+                gg += 1u64
+                if wb_parse_ipv4(wb_read_cstr_va(gw + 8u64, 16u64)) is .Some(ip) {
+                    if ip[0] != 0u8 || ip[1] != 0u8 || ip[2] != 0u8 || ip[3] != 0u8 { out.push(ip) }
+                }
+                gw = port_guest_mem.GuestMemSys.rd_u64(gw)
+            }
+        }
+        cur = port_guest_mem.GuestMemSys.rd_u64(cur)
+    }
+    move out
+}
+
+priv fn wb_str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if wb_ascii_lo(a.byte(i)) != wb_ascii_lo(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wb_wnet_user_for(name: str) -> (str, str) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() { return ("", "") }
+    let .Some(sc) = wb_scratch_alloc(name.len() * 2u64 + 1056u64) else { return ("", "") }
+    defer wb_scratch_free(sc)
+    let nv = sc.0 + 1040u64
+    if wb_stage_wstr(nv, sc.1 - 1040u64, name).is_none() { return ("", "") }
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 512u32)
+    let a: [u64; 3] = [nv, sc.0 + 16u64, sc.0]
+    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 3u64, a) else { return ("", "") }
+    if wb_u32(r.r0) != 0u32 { return ("", "") }
+    let raw = wb_read_wstr(sc.0 + 16u64, 511u64)
+    if (try raw.find("\\")) is .Ok(pos) {
+        (raw[0u64..pos].clone(), raw[pos + 1u64..raw.len()].clone())
+    } else {
+        ("", move raw)
+    }
+}
+
+priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5.MprMapping> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(16384u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let h_va = sc.0
+    let cnt_va = sc.0 + 8u64
+    let sz_va = sc.0 + 12u64
+    let buf_va = sc.0 + 16u64
+    port_guest_mem.GuestMemSys.wr_u64(h_va, 0u64)
+    let oa: [u64; 5] = [1u64, 0u64, 0u64, 0u64, h_va] // RESOURCE_CONNECTED, RESOURCETYPE_ANY
+    let .Some(or) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 6u64, oa) else { return [] }
+    let he = port_guest_mem.GuestMemSys.rd_u64(h_va)
+    if wb_u32(or.r0) != 0u32 || he == 0u64 { return [] }
+    defer { let ca: [u64; 1] = [he]; let _ = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 7u64, ca) }
+    let out: Vec<win32_t3_net_ras_5.MprMapping> = []
+    for _ in 0u64..64u64 {
+        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0xFFFF_FFFFu32)
+        port_guest_mem.GuestMemSys.wr_u32(sz_va, 16368u32)
+        let ea: [u64; 4] = [he, cnt_va, buf_va, sz_va]
+        let .Some(er) = wb_peer_call(0xA8u64, "mpr.dll", "WNetEnumResourceW", ea, false) else { break }
+        let st = wb_u32(er)
+        if st != 0u32 { break }
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
+        if cnt == 0u64 { break }
+        for i in 0u64..std.num.min(cnt, 256u64) {
+            let p = buf_va + i * 48u64
+            let ty = port_guest_mem.GuestMemSys.rd_u32(p + 4u64)
+            let loc = wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 16u64), 260u64)
+            let rem = wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 24u64), 1024u64)
+            if only_local is .Some(want) && !wb_str_eq_ci(loc, want) { continue }
+            let (domain, user) = if !loc.is_empty() { wb_wnet_user_for(loc) } else { wb_wnet_user_for(rem) }
+            out.push(win32_t3_net_ras_5.MprMapping {
+                local: move loc, remote: move rem, user: move user, domain: move domain, assignment: ty, count: 1u32,
+            })
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Winsock peer token (`ws2_32.rs::socket_peer_token`), CSP, & user32 helpers
+// ---------------------------------------------------------------------------
+
+priv fn wb_ws_set_err(code: i32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [code.cast_unsigned().to_u64()]
+    let _ = wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 10u64, a)
+}
+
+priv fn wb_ws_socket_peer_token(sock: u64, peer_va: u64, peer_len: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(256u64) else { wb_ws_set_err(10055i32); return -1i32 }
+    defer wb_scratch_free(sc)
+    let ty_va = sc.0
+    let tlen_va = sc.0 + 4u64
+    let cnt_va = sc.0 + 8u64
+    let tmpl_va = sc.0 + 16u64
+    let info_va = sc.0 + 160u64
+    port_guest_mem.GuestMemSys.wr_u32(ty_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(tlen_va, 4u32)
+    let ga: [u64; 5] = [sock, 0xFFFFu64, 0x1008u64, ty_va, tlen_va] // SOL_SOCKET, SO_TYPE
+    let .Some(gr) = wb_op(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, ga) else {
+        wb_ws_set_err(10045i32); return -1i32
+    }
+    if wb_i32(gr.r0) != 0i32 { wb_ws_set_err(10038i32); return -1i32 } // WSAENOTSOCK
+    let sock_type = port_guest_mem.GuestMemSys.rd_u32(ty_va)
+    if sock_type == 2u32 { // SOCK_DGRAM requires an explicit peer address
+        if peer_va == 0u64 || peer_len < 16u32 { wb_ws_set_err(if peer_va == 0u64 { 10014i32 } else { 10022i32 }); return -1i32 }
+        let plen = std.num.min(peer_len.to_u64(), 128u64)
+        if !wb_probe(peer_va, plen, false) { wb_ws_set_err(10014i32); return -1i32 }
+        let fam = port_guest_mem.GuestMemSys.rd_u16(peer_va)
+        if (fam == 2u16 && peer_len < 16u32) || (fam == 23u16 && peer_len < 28u32) || (fam != 2u16 && fam != 23u16) {
+            wb_ws_set_err(10022i32); return -1i32
+        }
+        let .Some(pb) = wb_read_bytes(peer_va, plen) else { wb_ws_set_err(10014i32); return -1i32 }
+        if (try port_guest_mem.write_from(tmpl_va + 8u64, pb.view_of())).is_err() {
+            wb_ws_set_err(10014i32); return -1i32
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(tmpl_va + 136u64, 4u32) // TOKEN_IMPERSONATE
+    port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0u32)
+    let ia: [u64; 9] = [sock, WB_SIO_QUERY_SECURITY.to_u64(), tmpl_va, 144u64, info_va, 24u64, cnt_va, 0u64, 0u64]
+    let .Some(ir) = wb_peer_call(0xA5u64, "ws2_32.dll", "WSAIoctl", ia, false) else {
+        wb_ws_set_err(10045i32); return -1i32
+    }
+    if wb_i32(ir) == -1i32 { return -1i32 }
+    // A flags-only security query never authorizes impersonation.
+    wb_ws_set_err(10013i32) // WSAEACCES
+    -1i32
+}
+
+priv fn wb_probe_local_csp_algs(provider_name: Option<str>) -> Vec<win32_inetcomm_ext.HostCspAlg> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(sc) = wb_scratch_alloc(512u64) else { return [] }
+    defer wb_scratch_free(sc)
+    let prov_va: u64 = 0u64
+    if provider_name is .Some(p) && !p.is_empty() {
+        if wb_stage_cstr(sc.0 + 32u64, sc.1 - 32u64, p).is_none() { return [] }
+        prov_va = sc.0 + 32u64
+    }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let aa: [u64; 5] = [sc.0, 0u64, prov_va, 1u64, 0xF000_0000u64] // PROV_RSA_FULL, CRYPT_VERIFYCONTEXT
+    if (wb_peer_call(0x79u64, "advapi32.dll", "CryptAcquireContextA", aa, true) ?? 0u64) == 0u64 {
+        return []
+    }
+    let hprov = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if hprov == 0u64 { return [] }
+    defer { let ra: [u64; 2] = [hprov, 0u64]; let _ = wb_peer_call(0x79u64, "advapi32.dll", "CryptReleaseContext", ra, true) }
+    let out: Vec<win32_inetcomm_ext.HostCspAlg> = []
+    let ids: [u32; 2] = [0x8004u32, 0x8003u32]
+    let bits: [u32; 2] = [160u32, 128u32]
+    for i in 0u64..2u64 {
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+        let ha: [u64; 5] = [hprov, ids[i].to_u64(), 0u64, 0u64, sc.0 + 8u64]
+        if (wb_peer_call(0x79u64, "advapi32.dll", "CryptCreateHash", ha, true) ?? 0u64) != 0u64 {
+            let hh = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+            if hh != 0u64 {
+                let da: [u64; 1] = [hh]
+                let _ = wb_peer_call(0x79u64, "advapi32.dll", "CryptDestroyHash", da, true)
+            }
+            let nm: str = if i == 0u64 { "SHA-1" } else { "MD5" }
+            out.push(win32_inetcomm_ext.HostCspAlg { name: move nm, bits: bits[i] })
+        }
+    }
+    move out
+}
+
+priv fn wb_cert_key_prov_name(cert_ctx: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if cert_ctx == 0u64 || !wb_probe(cert_ctx, 8u64, false) { return .None }
+    let sc = wb_scratch_alloc(16u64)?
+    defer wb_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    let qa: [u64; 4] = [cert_ctx, 2u64, 0u64, sc.0] // CERT_KEY_PROV_INFO_PROP_ID
+    if (wb_peer_call(0x79u64, "crypt32.dll", "CertGetCertificateContextProperty", qa, true) ?? 0u64) == 0u64 {
+        return .None
+    }
+    let cb = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+    if cb < 24u64 || cb > 8192u64 { return .None }
+    let bsc = wb_scratch_alloc(cb)?
+    defer wb_scratch_free(bsc)
+    let fa: [u64; 4] = [cert_ctx, 2u64, bsc.0, sc.0]
+    if (wb_peer_call(0x79u64, "crypt32.dll", "CertGetCertificateContextProperty", fa, true) ?? 0u64) == 0u64 {
+        return .None
+    }
+    let pw = port_guest_mem.GuestMemSys.rd_u64(bsc.0 + 8u64)
+    if pw == 0u64 || !wb_probe(pw, 2u64, false) { return .None }
+    let name = wb_read_wstr(pw, 512u64)
+    if name.is_empty() { .None } else { .Some(move name) }
+}
+
+priv fn wb_get_class_name(caller_slot: u64, hwnd: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || !wb_is_window(hwnd) { return .None }
+    let sc = wb_scratch_alloc(512u64)?
+    defer wb_scratch_free(sc)
+    let a: [u64; 3] = [hwnd, sc.0, 256u64]
+    let n = wb_u32(wb_peer_call(caller_slot, "user32.dll", "GetClassNameW", a, true)?)
+    if n == 0u32 { .None } else { .Some(wb_read_wstr(sc.0, std.num.min(n.to_u64(), 255u64))) }
+}
+
+priv fn wb_is_native_control_class(cls: str) -> bool {
+    wb_str_eq_ci(cls, "Button") || wb_str_eq_ci(cls, "ListBox") || wb_str_eq_ci(cls, "Edit")
+        || wb_str_eq_ci(cls, "Static") || wb_str_eq_ci(cls, "ComboBox") || wb_str_eq_ci(cls, "ScrollBar")
+}
+
+priv fn wb_peek_msg(hwnd: u64, lo: u32, hi: u32, remove: bool) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return false }
+    defer wb_scratch_free(sc)
+    let a: [u64; 5] = [sc.0, hwnd, lo.to_u64(), hi.to_u64(), if remove { 1u64 } else { 0u64 }]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+}
+
+priv fn wb_queue_alive(tid: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u64 || tid > 0xFFFF_FFFFu64 { return false }
+    if wb_pid_tid() is .Some((_, cur)) && cur.to_u64() == tid { return true }
+    let oa: [u64; 3] = [0x0010_0040u64, 0u64, tid] // SYNCHRONIZE | THREAD_QUERY_INFORMATION
+    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, oa) else { return false }
+    if r.r0 == 0u64 { return false }
+    let ht = r.r0
+    defer { let _ = wb_close_handle(ht) }
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return false }
+    defer wb_scratch_free(sc)
+    let ea: [u64; 2] = [ht, sc.0]
+    if wb_op(port_wave_abi.WAVE_OP_THREAD_OP, 5u64, ea) is .Some(er) && er.r0 != 0u64 {
+        port_guest_mem.GuestMemSys.rd_u32(sc.0) == 259u32 // STILL_ACTIVE
+    } else {
+        false
+    }
+}
+
+priv fn wb_create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyWindow needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wndproc_va == 0u64 || !wb_is_valid_cb(wndproc_va) {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_INVALIDARG, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    let .Some(sc) = wb_scratch_alloc(256u64) else {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_OUTOFMEMORY, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    defer wb_scratch_free(sc)
+    let cls_va = sc.0 + 96u64
+    if wb_stage_wstr(cls_va, 128u64, "MapiNotifyWnd").is_none() {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    // WNDCLASSEXW (80 bytes on Win64): cbSize=0, lpfnWndProc=8, lpszClassName=64.
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 80u32)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, wndproc_va)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 64u64, cls_va)
+    let ra: [u64; 1] = [sc.0]
+    let _ = wb_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 0u64, ra)
+    let hwnd_msg = 0xFFFF_FFFF_FFFF_FFFDu64
+    let ca: [u64; 12] = [0u64, cls_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, hwnd_msg, 0u64, 0u64, 0u64]
+    let .Some(cr) = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 0u64, ca) else {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    if cr.r0 == 0u64 {
+        return win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    }
+    win32_mapi32_ext.HostNotifyWindow { hr: 0i32, hwnd: cr.r0, wakeup_msg: 0x8000u32 }
+}
+
+priv fn wb_broadcast_device_change(drive_index: u32, remove: bool) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if drive_index >= 26u32 { return false }
+    let .Some(sc) = wb_scratch_alloc(64u64) else { return false }
+    defer wb_scratch_free(sc)
+    let rec_va = sc.0
+    let dbv_va = sc.0 + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(rec_va, 0x0000_0008u32) // BSM_APPLICATIONS
+    port_guest_mem.GuestMemSys.wr_u32(dbv_va + 0u64, 20u32) // dbcv_size
+    port_guest_mem.GuestMemSys.wr_u32(dbv_va + 4u64, 2u32) // DBT_DEVTYP_VOLUME
+    port_guest_mem.GuestMemSys.wr_u32(dbv_va + 12u64, 1u32 << drive_index) // dbcv_unitmask
+    port_guest_mem.GuestMemSys.wr_u16(dbv_va + 16u64, 2u16) // DBTF_NET
+    let ev: u64 = if remove { 0x8004u64 } else { 0x8000u64 } // DBT_DEVICEREMOVECOMPLETE / ARRIVAL
+    let ba: [u64; 5] = [0x0000_0010u64, rec_va, 0x0219u64, ev, dbv_va] // BSF_IGNORECURRENTTASK, WM_DEVICECHANGE
+    if wb_peer_call(0xA5u64, "user32.dll", "BroadcastSystemMessageW", ba, false) is .Some(r) {
+        return wb_i32(r) > 0i32
+    }
+    let sa: [u64; 7] = [0xFFFFu64, 0x0219u64, ev, dbv_va, 0x0002u64, 1000u64, 0u64]
+    (wb_peer_call(0xA5u64, "user32.dll", "SendMessageTimeoutW", sa, false) ?? 0u64) != 0u64
+}

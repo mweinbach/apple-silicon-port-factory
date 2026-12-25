@@ -107,7 +107,7 @@ priv layer WaveMfplatCoreHost(
         match wmf_cotask_alloc(bytes) { .Some(p) => .Handled(p), .None => .Unavailable }
     }
     fn co_task_mem_free(ptr: u64) -> bool { wmf_cotask_free(ptr) }
-    fn co_task_mem_extent(_ptr: u64) -> Option<u64> { .None }
+    fn co_task_mem_extent(ptr: u64) -> Option<u64> { wmf_cotask_mem_extent(sh, WMF_BAND_MFPLAT_CORE, ptr) }
     fn sys_alloc_string_len(units: [u16]) -> win32_mfplat_core.HostPtrResult {
         match wmf_bstr_alloc_units(units) { .Some(p) => .Handled(p), .None => .Unavailable }
     }
@@ -321,7 +321,9 @@ priv layer WaveMfplatCoreHost(
         if got <= 0i32 { return .None }
         .Some(wmf_read_scratch_u16s(dsc.0, got.cast_unsigned().to_u64()))
     }
-    fn is_external_media_event(_ptr_va: u64) -> bool { false }
+    fn is_external_media_event(ptr_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MFPLAT_CORE, ptr_va, wmf_iid_media_event())
+    }
     fn create_external_media_event(
         met: u32,
         ext_guid: win32_mfplat_core.Guid,
@@ -450,7 +452,9 @@ priv layer WaveMfplatBHost(
 
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wmf_probe(addr, len, write) }
     fn is_callable(fn_va: u64) -> bool { wmf_is_callable(fn_va) }
-    fn is_external_internal_vtable_target(_target: u64) -> bool { false }
+    fn is_external_internal_vtable_target(target: u64) -> bool {
+        wmf_va_is_held(sh, WMF_BAND_MFPLAT_B, target)
+    }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
         wmf_call_guest(sh, WMF_BAND_MFPLAT_B, fn_va, args)
     }
@@ -504,7 +508,9 @@ priv layer WaveMfplatBHost(
         wmf_export_hr_ptr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFWrapMediaType", a)
             ?? (WMF_E_NOTIMPL, 0u64)
     }
-    fn is_native_media_type(_mt_va: u64) -> bool { false }
+    fn is_native_media_type(mt_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MFPLAT_B, mt_va, wmf_iid_media_type())
+    }
     fn mf_init_attributes_from_blob(dest_va: u64, data: [u8]) -> i32 {
         let n = data.len()
         let .Some(sc) = wmf_alloc_scratch(if n == 0u64 { 16u64 } else { n }) else {
@@ -549,13 +555,17 @@ priv layer WaveMfplatBHost(
         wmf_export_hr(sh, WMF_BAND_MFPLAT_B, "mfplat.dll", "MFPutWorkItem", a) ?? WMF_E_NOTIMPL
     }
     fn mf_publish_and_invoke_async(
-        _result_va: u64,
+        result_va: u64,
         _cb_va: u64,
-        _status: i32,
+        status: i32,
         _bytes: u32,
-        _generation: u64,
-    ) -> i32 { WMF_E_NOTIMPL }
-    fn is_native_async_result(_obj_va: u64) -> bool { false }
+        generation: u64,
+    ) -> i32 {
+        wmf_publish_and_invoke_async(sh, WMF_BAND_MFPLAT_B, result_va, status, generation)
+    }
+    fn is_native_async_result(obj_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MFPLAT_B, obj_va, wmf_iid_async_result())
+    }
     fn co_create_instance(
         clsid: win32_mfplat_b.Guid,
         clsctx: u32,
@@ -571,10 +581,20 @@ priv layer WaveMfplatBHost(
     }
     fn evr_attach_sample_lease(_sample_va: u64, _lease_id: u64) -> bool { false }
 
-    fn active_generation() -> Option<u64> { .None }
-    fn started_platform_state() -> Option<win32_mfplat_b.PlatformGenState> { .None }
-    fn mf_sockets_active() -> bool { false }
-    fn private_workqueues() -> bool { false }
+    fn active_generation() -> Option<u64> {
+        let (gen, cnt, _, _) = wmf_rtwq_read_plat()?
+        if cnt > 0u32 { .Some(gen) } else { .None }
+    }
+    fn started_platform_state() -> Option<win32_mfplat_b.PlatformGenState> {
+        let (generation, count, sockets, _) = wmf_rtwq_read_plat()?
+        if count > 0u32 { .Some(win32_mfplat_b.PlatformGenState { generation, count, sockets }) } else { .None }
+    }
+    fn mf_sockets_active() -> bool {
+        if wmf_rtwq_read_plat() is .Some((_, cnt, sockets, _)) { cnt > 0u32 && sockets } else { false }
+    }
+    fn private_workqueues() -> bool {
+        if wmf_rtwq_read_plat() is .Some((_, cnt, _, priv_wq)) { cnt > 0u32 && priv_wq } else { false }
+    }
     fn ensure_io_port(generation: u64) -> u64 {
         if wmf_shared_lookup(WMF_KIND_IOCP, generation) is .Some((existing, _)) {
             if existing != 0u64 { return existing }

@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// WaveHost v2 peer-call (`0x1704`) and shared-handle (`0x1701..0x1703`)
+/// RTWorkQ/MFPlat bridge helpers for `win32_shard_codecs`.
+namespace win32_shard_codecs
+
+priv const WC_KIND_IOCP: u64 = 0x3801u64
+priv const WC_KIND_RTWQ_PLAT: u64 = 0x3802u64
+priv const WC_PEER_FLAG_PRESERVE_LE: u16 = 8u16
+
+priv fn wc_peer_call(
+    caller_slot: u64,
+    dll: str,
+    name: str,
+    args: [u64],
+    preserve_le: bool,
+) -> (i32, port_wave_abi.WaveHostRep) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(dll.len() + 1u64 + name.len())
+    b.push_str(dll)
+    b.push_byte(0u8)
+    b.push_str(name)
+    let empty: [u8; 0] = []
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = if preserve_le { 3u64 } else { 2u64 }
+    req.flags = if preserve_le { WC_PEER_FLAG_PRESERVE_LE } else { 0u16 }
+    req.reserved = caller_slot
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if args.len() <= 7u64 {
+        wc_fill_call_args(mut req, args, 0u64)
+        let rc = wc_call_bufs(mut req, mut rep, b.view_of(), mut empty, preserve_le)
+        return (rc, move rep)
+    }
+    let .Some(sc) = wc_scratch_alloc(args.len() * 8u64) else {
+        return (port_wave_abi.WAVE_HOST_INVALID_ARG, move rep)
+    }
+    defer wc_scratch_free(sc)
+    wc_fill_call_args(mut req, args, sc.0)
+    let rc = wc_call_bufs(mut req, mut rep, b.view_of(), mut empty, preserve_le)
+    (rc, move rep)
+}
+
+priv fn wc_shared_reg(kind: u64, key: u64, val: u64, flags: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 4] = [kind, key, val, flags]
+    let _ = wc_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a)
+}
+
+priv fn wc_shared_lookup(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some((rep.r0, rep.r1)) } else { .None }
+}
+
+priv fn wc_shared_remove(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some((rep.r0, rep.r1)) } else { .None }
+}
+
+/// Read `RT\AssignQueues` via `mfplat.dll!MFGetConfigurationDWORD` and publish
+/// the initial generation (`prev + 1`, `count = 1`) for `win32_shard_mf`
+/// (since `rtwq_startup_ex` calls this hook on the `0 -> 1` transition without
+/// calling `rtwq_refresh_platform_record`).
+priv fn wc_rtwq_read_queue_assignment() -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let assign = false
+    if wc_scratch_alloc(256u64) is .Some(sc) {
+        let out_va = sc.0
+        let key_va = sc.0 + 16u64
+        let enc = win32_rt_base.utf8_to_utf16le_z(r"RT\AssignQueues")
+        if enc.len() <= 240u64 && wc_stage_bytes(key_va, enc.view_of()) {
+            port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32)
+            let a: [u64; 3] = [0u64, key_va, out_va]
+            let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFGetConfigurationDWORD", a, true)
+            if rc == port_wave_abi.WAVE_HOST_OK && wc_hr(rep.r0) >= 0i32 {
+                assign = port_guest_mem.GuestMemSys.rd_u32(out_va) != 0u32
+            }
+        }
+        wc_scratch_free(sc)
+    }
+    let prev_gen = match wc_shared_lookup(WC_KIND_RTWQ_PLAT, 0u64) { .Some((g, _)) => g, .None => 0u64 }
+    let next_gen = std.u64.wrapping_add(prev_gen, 1u64)
+    let flags: u64 = 1u64 | (if assign { 1u64 << 33u32 } else { 0u64 })
+    wc_shared_reg(WC_KIND_RTWQ_PLAT, 0u64, next_gen, flags)
+    assign
+}
+
+priv fn wc_rtwq_refresh_platform_record(generation: u64, startup_count: u32, mf_sockets: bool) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let priv_bit: u64 = if startup_count > 0u32 {
+        match wc_shared_lookup(WC_KIND_RTWQ_PLAT, 0u64) {
+            .Some((_, fl)) => fl & (1u64 << 33u32)
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let sock_bit: u64 = if startup_count > 0u32 && mf_sockets { 1u64 << 32u32 } else { 0u64 }
+    wc_shared_reg(WC_KIND_RTWQ_PLAT, 0u64, generation, startup_count.to_u64() | sock_bit | priv_bit)
+}
+
+priv fn wc_rtwq_retire_io_port(generation: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if wc_shared_remove(WC_KIND_IOCP, generation) is .Some((h, _)) {
+        if h != 0u64 && h != WC_INVALID_HANDLE {
+            let a: [u64; 1] = [h]
+            let _ = wc_op(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, a)
+        }
+    }
+}
+
+priv fn wc_rtwq_validate_wait_target(result_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if result_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    if wc_read_com_slot(result_va, 0u32).is_none() { return win32_abi_core.E_INVALIDARG }
+    let .Some(sc) = wc_scratch_alloc(32u64) else { return WC_E_OUTOFMEMORY }
+    defer wc_scratch_free(sc)
+    let iid = port_bytes.Guid {
+        data1: 0xAC6B_7889u32, data2: 0x0740u16, data3: 0x4D51u16,
+        data4: [0x86u8, 0x19u8, 0x90u8, 0x59u8, 0x94u8, 0xA5u8, 0x5Cu8, 0xC6u8],
+    }
+    wc_write_guid(sc.0, iid)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let .Some(r0) = wc_call_com_no_self(0x96u64, result_va, 0u32, a, 0u32, 0u64) else { return WC_E_FAIL }
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+    if out != 0u64 {
+        let empty: [u64; 0] = []
+        let _ = wc_call_com_no_self(0x96u64, out, 2u32, empty, 0u32, 0u64)
+    }
+    if wc_hr(r0) >= 0i32 && out != 0u64 { 0i32 } else { win32_abi_core.E_NOINTERFACE }
+}

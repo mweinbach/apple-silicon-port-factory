@@ -283,7 +283,19 @@ priv layer WaveInetCommCoreHost(
         }
     }
 
-    fn sibling_in_use() -> bool { false }
+    fn sibling_in_use() -> bool {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_inetcomm_ext.InetcommExtState>>(SLOT_INETCOMM_EXT) {
+                .Claimed { lease, value } => {
+                    let used = !value.is_empty() && value[0].live_object_count() > 0u64
+                    tbl.release<Vec<win32_inetcomm_ext.InetcommExtState>>(SLOT_INETCOMM_EXT, move lease, move value)
+                    used
+                }
+                .Reentrant => true
+                .Contended | .Invalid => false
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,8 +563,10 @@ priv layer WaveInetcommExtHost(
         match wb_mb_to_wide(0u32, 0u32, data) { .Some(.Some(u)) => .Some(move u), _ => .None }
     }
 
-    fn probe_local_csp_algs(_provider_name: Option<str>) -> Vec<win32_inetcomm_ext.HostCspAlg> { [] }
-    fn cert_key_prov_name(_cert_ctx: u64) -> Option<str> { .None }
+    fn probe_local_csp_algs(provider_name: Option<str>) -> Vec<win32_inetcomm_ext.HostCspAlg> {
+        wb_probe_local_csp_algs(provider_name)
+    }
+    fn cert_key_prov_name(cert_ctx: u64) -> Option<str> { wb_cert_key_prov_name(cert_ctx) }
 
     fn send_dlg_item_msg_a(hwnd_dlg: u64, ctrl_id: i32, msg: u32, wp: u64, lp: u64) -> i64 {
         let a: [u64; 5] = [hwnd_dlg, ctrl_id.cast_unsigned().to_u64(), msg.to_u64(), wp, lp]
@@ -674,7 +688,13 @@ priv layer WaveInetcommExtHost(
         if (wb_call_export("shell32.dll", "SHGetFileInfoW", a) ?? 0u64) == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u64(sc.0) }
     }
 
-    fn load_copy_app_icon() -> u64 { 0u64 }
+    fn load_copy_app_icon() -> u64 {
+        let la: [u64; 2] = [0u64, 32512u64] // IDI_APPLICATION
+        let .Some(h) = wb_peer_call(0x79u64, "user32.dll", "LoadIconW", la, false) else { return 0u64 }
+        if h == 0u64 { return 0u64 }
+        let ca: [u64; 1] = [h]
+        wb_peer_call(0x79u64, "user32.dll", "CopyIcon", ca, false) ?? 0u64
+    }
     fn destroy_icon(h_icon: u64) {
         if h_icon != 0u64 { let a: [u64; 1] = [h_icon]; let _ = wb_call_export("user32.dll", "DestroyIcon", a) }
     }

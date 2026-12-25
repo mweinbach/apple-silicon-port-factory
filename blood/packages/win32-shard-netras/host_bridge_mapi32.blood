@@ -943,7 +943,15 @@ priv layer WaveMapi32ExtHost(
     fn interrupt_time_100ns() -> u64 {
         match wb_mono_ns() { .Some((now, boot)) => if now >= boot { (now - boot) / 100u64 } else { now / 100u64 }, .None => 0u64 }
     }
-    fn last_input_time_ms() -> Option<u32> { .None }
+    fn last_input_time_ms() -> Option<u32> {
+        let sc = wb_scratch_alloc(16u64)?
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 8u32) // sizeof(LASTINPUTINFO)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+        let a: [u64; 1] = [sc.0]
+        let ok = wb_peer_call(0x7Bu64, "user32.dll", "GetLastInputInfo", a, true)?
+        if ok != 0u64 { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64)) } else { .None }
+    }
     fn new_guid() -> Option<[u8; 16]> { wb_co_guid_bytes() }
     fn current_thread_id() -> u64 { match wb_pid_tid() { .Some((_, t)) => t.to_u64(), .None => 0u64 } }
     fn get_last_error() -> u32 { wb_last_err() }
@@ -996,12 +1004,15 @@ priv layer WaveMapi32ExtHost(
     fn idle_init(_owner_tid: u64) -> bool { false }
     fn idle_deinit() {}
     fn idle_schedule(_owner_tid: u64, _due_100ns: Option<u64>) {}
-    fn queue_alive(_tid: u64) -> bool { false }
-    fn queue_is_busy_for_idle() -> bool { false }
-    fn has_pending_quit() -> bool { false }
-    fn has_pending_end_session() -> bool { false }
-    fn create_notify_window(_wndproc_va: u64) -> win32_mapi32_ext.HostNotifyWindow {
-        win32_mapi32_ext.HostNotifyWindow { hr: WB_E_FAIL, hwnd: 0u64, wakeup_msg: 0u32 }
+    fn queue_alive(tid: u64) -> bool { wb_queue_alive(tid) }
+    fn queue_is_busy_for_idle() -> bool {
+        let a: [u64; 1] = [0x04FFu64] // QS_ALLINPUT
+        (wb_peer_call(0x7Bu64, "user32.dll", "GetQueueStatus", a, true) ?? 0u64) != 0u64
+    }
+    fn has_pending_quit() -> bool { wb_peek_msg(0u64, 0x0012u32, 0x0012u32, false) }
+    fn has_pending_end_session() -> bool { wb_peek_msg(0u64, 0x0016u32, 0x0016u32, false) }
+    fn create_notify_window(wndproc_va: u64) -> win32_mapi32_ext.HostNotifyWindow {
+        wb_create_notify_window(wndproc_va)
     }
     fn destroy_window(hwnd: u64) {
         let a: [u64; 1] = [hwnd]
@@ -1011,7 +1022,12 @@ priv layer WaveMapi32ExtHost(
         let a: [u64; 4] = [hwnd, wakeup_msg.to_u64(), 0u64, 0u64]
         if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
     }
-    fn remove_posted_wakeup(_hwnd: u64, _wakeup_msg: u32) {}
+    fn remove_posted_wakeup(hwnd: u64, wakeup_msg: u32) {
+        if hwnd == 0u64 || wakeup_msg == 0u32 { return }
+        for _ in 0u64..64u64 {
+            if !wb_peek_msg(hwnd, wakeup_msg, wakeup_msg, true) { break }
+        }
+    }
     fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
         let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp]
         if wb_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, a) is .Some(r) { r.r0 } else { 0u64 }
@@ -1064,6 +1080,24 @@ priv layer WaveMapi32ExtHost(
         let a: [u64; 1] = [hwnd]
         (wb_call_export("user32.dll", "IsWindowVisible", a) ?? 0u64) != 0u64
     }
-    fn verify_system_listbox(_dlg_hwnd: u64, _list_hwnd: u64, _expected_id: u64) -> u64 { 0u64 }
-    fn window_is_native_control(_hwnd: u64) -> bool { false }
+    fn verify_system_listbox(dlg_hwnd: u64, list_hwnd: u64, expected_id: u64) -> u64 {
+        if dlg_hwnd == 0u64 || list_hwnd == 0u64 || !wb_is_window(dlg_hwnd) || !wb_is_window(list_hwnd) {
+            return 0u64
+        }
+        if expected_id != 0u64 && expected_id != list_hwnd { return 0u64 }
+        let .Some(dt) = wb_window_tid(dlg_hwnd) else { return 0u64 }
+        let .Some(lt) = wb_window_tid(list_hwnd) else { return 0u64 }
+        if dt != lt { return 0u64 }
+        let pa: [u64; 1] = [list_hwnd]
+        let parent = wb_peer_call(0x7Bu64, "user32.dll", "GetParent", pa, true) ?? 0u64
+        if parent != 0u64 && parent != dlg_hwnd { return 0u64 }
+        if wb_get_class_name(0x7Bu64, list_hwnd) is .Some(cls) && wb_str_eq_ci(cls, "ListBox") {
+            list_hwnd
+        } else {
+            0u64
+        }
+    }
+    fn window_is_native_control(hwnd: u64) -> bool {
+        if wb_get_class_name(0x7Bu64, hwnd) is .Some(cls) { wb_is_native_control_class(cls) } else { false }
+    }
 }

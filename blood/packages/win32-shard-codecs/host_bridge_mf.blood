@@ -672,18 +672,39 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
     }
 
     // Honest fail-closed fallbacks matching `MfCodecs4Host.Unavailable` (no WaveHost op)
-    fn rtwq_read_queue_assignment() -> bool { false }
-    fn rtwq_refresh_platform_record(_generation: u64, _startup_count: u32, _mf_sockets: bool) {}
-    fn rtwq_retire_io_port(_generation: u64) {}
-    fn rtwq_retire_system_queues() {}
-    fn rtwq_allocate_work_queue(_queue_type: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
-    fn rtwq_allocate_serial_target(_norm_target: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
-    fn rtwq_lock_work_queue(_queue_id: u32) -> i32 { WC_E_NOTIMPL }
-    fn rtwq_unlock_work_queue(_queue_id: u32) -> i32 { WC_E_NOTIMPL }
-    fn rtwq_put_work_item(_queue_id: u32, _priority: i32, _result_va: u64, _generation: u64) -> i32 {
-        WC_E_NOTIMPL
+    fn rtwq_read_queue_assignment() -> bool { wc_rtwq_read_queue_assignment() }
+    fn rtwq_refresh_platform_record(generation: u64, startup_count: u32, mf_sockets: bool) {
+        wc_rtwq_refresh_platform_record(generation, startup_count, mf_sockets)
     }
-    fn rtwq_validate_wait_target(_result_va: u64) -> i32 { 0i32 }
+    fn rtwq_retire_io_port(generation: u64) { wc_rtwq_retire_io_port(generation) }
+    fn rtwq_retire_system_queues() {}
+    fn rtwq_allocate_work_queue(queue_type: u32) -> Result<u32, i32> {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 2] = [queue_type.to_u64(), sc.0]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFAllocateWorkQueueEx", a, false)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WC_E_NOTIMPL) }
+        let hr = wc_hr(rep.r0)
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(hr) }
+    }
+    fn rtwq_allocate_serial_target(_norm_target: u32) -> Result<u32, i32> { .Err(WC_E_NOTIMPL) }
+    fn rtwq_lock_work_queue(queue_id: u32) -> i32 {
+        let a: [u64; 1] = [queue_id.to_u64()]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFLockWorkQueue", a, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn rtwq_unlock_work_queue(queue_id: u32) -> i32 {
+        let a: [u64; 1] = [queue_id.to_u64()]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFUnlockWorkQueue", a, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn rtwq_put_work_item(queue_id: u32, priority: i32, result_va: u64, _generation: u64) -> i32 {
+        let a: [u64; 3] = [queue_id.to_u64(), priority.cast_unsigned().to_u64(), result_va]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFPutWorkItemEx2", a, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { WC_E_NOTIMPL }
+    }
+    fn rtwq_validate_wait_target(result_va: u64) -> i32 { wc_rtwq_validate_wait_target(result_va) }
     fn rtwq_start_wait(
         _key: u64,
         _events: [u64],
@@ -691,11 +712,26 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
         _result_va: u64,
         _generation: u64,
     ) -> i32 { WC_E_NOTIMPL }
-    fn rtwq_cancel_wait(_key: u64) -> i32 { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
-    fn rtwq_schedule_work_item(_result_va: u64, _timeout_ms: i64) -> Result<u64, i32> {
-        .Err(WC_E_NOTIMPL)
+    fn rtwq_cancel_wait(key: u64) -> i32 {
+        let a: [u64; 1] = [key]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFCancelWorkItem", a, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
     }
-    fn rtwq_cancel_scheduled_item(_key: u64) -> i32 { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
+    fn rtwq_schedule_work_item(result_va: u64, timeout_ms: i64) -> Result<u64, i32> {
+        let .Some(sc) = wc_scratch_alloc(16u64) else { return .Err(WC_E_OUTOFMEMORY) }
+        defer wc_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+        let a: [u64; 3] = [result_va, timeout_ms.cast_unsigned(), sc.0]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFScheduleWorkItemEx", a, false)
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WC_E_NOTIMPL) }
+        let hr = wc_hr(rep.r0)
+        if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(hr) }
+    }
+    fn rtwq_cancel_scheduled_item(key: u64) -> i32 {
+        let a: [u64; 1] = [key]
+        let (rc, rep) = wc_peer_call(0x96u64, "mfplat.dll", "MFCancelWorkItem", a, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { wc_hr(rep.r0) } else { win32_t3_mf_codecs_4.MF_E_NOT_FOUND }
+    }
     fn rtwq_start_periodic(_key: u32, _callback_va: u64, _context_va: u64, _period_ms: u64) -> i32 {
         WC_E_NOTIMPL
     }

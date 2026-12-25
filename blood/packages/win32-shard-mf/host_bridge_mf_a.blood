@@ -215,7 +215,7 @@ priv layer WaveMfCoreHost(
             }
         }
     }
-    fn is_external_own_com_object(_obj_va: u64) -> bool { false }
+    fn is_external_own_com_object(obj_va: u64) -> bool { wmf_is_external_own_com(sh, WMF_BAND_MF_CORE, obj_va) }
 
     fn enumerate_capture_endpoints() -> Vec<win32_mf_core.HostCaptureEndpoint> { [] }
     fn open_capture_client(_endpoint_id: str) -> win32_mf_core.HostI32PtrResult { .Unavailable }
@@ -224,14 +224,16 @@ priv layer WaveMfCoreHost(
     fn http_fetch_loopback(req: win32_mf_core.HostHttpRequest) -> win32_mf_core.HostHttpResult {
         wmf_http_fetch_loopback(req)
     }
-    fn parse_http_date_filetime(_text: str) -> Option<u64> { .None }
+    fn parse_http_date_filetime(text: str) -> Option<u64> { wmf_parse_http_date_filetime(text) }
     fn resolve_redirect_url(
-        _base_scheme: str,
-        _base_host: str,
-        _base_port: u16,
-        _base_target: str,
-        _location: str,
-    ) -> Option<str> { .None }
+        base_scheme: str,
+        base_host: str,
+        base_port: u16,
+        base_target: str,
+        location: str,
+    ) -> Option<str> {
+        wmf_resolve_redirect_url(base_scheme, base_host, base_port, base_target, location)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +327,9 @@ priv layer WaveMfBHost(
         wmf_export_hr_ptr(sh, WMF_BAND_MF_B, "mfplat.dll", "MFCreateAsyncResult", a)
             ?? (win32_mf_b.E_NOTIMPL, 0u64)
     }
-    fn mf_is_live_native_async_result(_ptr_va: u64) -> bool { false }
+    fn mf_is_live_native_async_result(ptr_va: u64) -> bool {
+        wmf_is_live_native_iface(sh, WMF_BAND_MF_B, ptr_va, wmf_iid_async_result())
+    }
     fn mf_invoke_callback(ar_va: u64) -> i32 {
         let a: [u64; 1] = [ar_va]
         wmf_export_hr(sh, WMF_BAND_MF_B, "mfplat.dll", "MFInvokeCallback", a) ?? win32_mf_b.E_NOTIMPL

@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// WaveHost v2 peer-call (`0x1704`), RTWorkQ shared platform record (`0x3802`),
+/// HTTP date/redirect, WinINet cache snapshot, `CoTaskMem` extent, and
+/// live native COM identity helpers for `win32_shard_mf`.
+namespace win32_shard_mf
+
+priv const WMF_KIND_RTWQ_PLAT: u64 = 0x3802u64
+priv const WMF_PEER_FLAG_PRESERVE_LE: u16 = 8u16
+priv const WMF_DIRECT_BASE: u64 = 0xFFFF_4D46_5000_0000u64
+priv const WMF_DIRECT_END: u64 = 0xFFFF_4D46_5000_2400u64
+
+priv fn wmf_peer_call_rep(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if args.len() > 64u64 { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let key = wmf_pack_dll_name(dll, sym)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARD_PEER_CALL)
+    req.subop = if preserve_le { 3u64 } else { 2u64 }
+    req.flags = if preserve_le { WMF_PEER_FLAG_PRESERVE_LE } else { 0u16 }
+    req.reserved = caller_slot
+    let empty: [u8; 0] = []
+    if args.len() <= 7u64 {
+        wmf_set_call_args_a1(mut req, args)
+        return port_wave_abi.host_call_bufs(mut req, mut rep, key.view_of(), mut empty)
+    }
+    let .Some(sc) = wmf_stage_args_u64(args) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    defer wmf_free_scratch(sc)
+    req.args_ptr = sc.0
+    req.nargs = args.len().to_u32()
+    port_wave_abi.host_call_bufs(mut req, mut rep, key.view_of(), mut empty)
+}
+
+priv fn wmf_peer_call(
+    caller_slot: u64,
+    dll: str,
+    sym: str,
+    args: [u64],
+    preserve_le: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wmf_peer_call_rep(caller_slot, dll, sym, args, preserve_le, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn wmf_parse_http_date_filetime(text: str) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if text.is_empty() { return .None }
+    let sc = wmf_alloc_scratch(text.len() * 2u64 + 64u64)?
+    defer wmf_free_scratch(sc)
+    let st_va = sc.0
+    let ft_va = sc.0 + 16u64
+    let txt_va = sc.0 + 32u64
+    let _ = wmf_stage_utf16z(txt_va, sc.1 - 32u64, text)?
+    let a: [u64; 3] = [txt_va, st_va, 0u64]
+    let ok = (wmf_peer_call(WMF_BAND_MF_CORE, "wininet.dll", "InternetTimeToSystemTimeW", a, true) ?? 0u64) != 0u64
+    let parsed = if ok {
+        true
+    } else {
+        (wmf_peer_call(WMF_BAND_MF_CORE, "winhttp.dll", "InternetTimeToSystemTimeW", a, true) ?? 0u64) != 0u64
+    }
+    if !parsed { return .None }
+    port_guest_mem.GuestMemSys.wr_u64(ft_va, 0u64)
+    let fa: [u64; 2] = [st_va, ft_va]
+    let r = wmf_fwd_r0(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 6u64, fa)?
+    if r == 0u64 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u64(ft_va)) }
+}
+
+priv fn wmf_resolve_redirect_url(
+    base_scheme: str,
+    base_host: str,
+    base_port: u16,
+    base_target: str,
+    location: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let base = "$base_scheme://$base_host:${base_port.to_u64()}$base_target"
+    let need = (base.len() + location.len()) * 2u64 + 8256u64
+    let sc = wmf_alloc_scratch(need)?
+    defer wmf_free_scratch(sc)
+    let len_va = sc.0
+    let out_va = sc.0 + 16u64
+    let b_va = sc.0 + 8208u64
+    let bn = wmf_stage_utf16z(b_va, sc.1 - 8208u64, base)?
+    let l_va = b_va + bn
+    let _ = wmf_stage_utf16z(l_va, sc.1 - 8208u64 - bn, location)?
+    port_guest_mem.GuestMemSys.wr_u32(len_va, 4096u32)
+    let a: [u64; 5] = [b_va, l_va, out_va, len_va, 0u64]
+    if (wmf_peer_call(WMF_BAND_MF_CORE, "wininet.dll", "InternetCombineUrlW", a, true) ?? 0u64) != 0u64 {
+        let s = wmf_read_scratch_utf16z(out_va, 4095u64)
+        if !s.is_empty() { return .Some(move s) }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(len_va, 4096u32)
+    if wmf_peer_call(WMF_BAND_MF_CORE, "shlwapi.dll", "UrlCombineW", a, true) is .Some(hr_u) {
+        if wmf_i32_lo(hr_u) >= 0i32 {
+            let s = wmf_read_scratch_utf16z(out_va, 4095u64)
+            if !s.is_empty() { return .Some(move s) }
+        }
+    }
+    .None
+}
+
+priv fn wmf_rtwq_read_plat() -> Option<(u64, u32, bool, bool)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let (gen, flags) = wmf_shared_lookup(WMF_KIND_RTWQ_PLAT, 0u64)?
+    let cnt = wmf_u32_lo(flags)
+    let sockets = ((flags >> 32u32) & 1u64) != 0u64
+    let priv_wq = ((flags >> 33u32) & 1u64) != 0u64
+    .Some((gen, cnt, sockets, priv_wq))
+}
+
+priv fn wmf_is_direct_vtable_fn(fn_va: u64) -> bool {
+    fn_va >= WMF_DIRECT_BASE && fn_va < WMF_DIRECT_END && (fn_va & 0xFu64) == 0u64
+}
+
+priv fn wmf_is_external_own_com(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    obj_va: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if obj_va == 0u64 { return false }
+    let .Some(vtbl) = wmf_read_guest_u64(obj_va) else { return false }
+    let .Some(fn0) = wmf_read_guest_u64(vtbl) else { return false }
+    wmf_va_is_held(sh, self_band, fn0)
+}
+
+priv fn wmf_is_live_native_iface(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    obj_va: u64,
+    iid: [u8; 16],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if obj_va == 0u64 { return false }
+    let .Some(vtbl) = wmf_read_guest_u64(obj_va) else { return false }
+    let .Some(fn0) = wmf_read_guest_u64(vtbl) else { return false }
+    if win32_mfplat_core.is_com_vtable_va(fn0) {
+        if self_band == WMF_BAND_MFPLAT_CORE { return false }
+        let owned = sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_mfplat_core.MfplatCoreState>>(SLOT_MFPLAT_CORE) {
+                .Claimed { lease, value } => {
+                    let ok = !value.is_empty() && value[0].owns_com_face(obj_va)
+                    tbl.release<Vec<win32_mfplat_core.MfplatCoreState>>(SLOT_MFPLAT_CORE, move lease, move value)
+                    ok
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        if !owned { return false }
+    } else if !wmf_is_direct_vtable_fn(fn0) {
+        return false
+    }
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return false }
+    defer wmf_free_scratch(sc)
+    wmf_stage_guid(sc.0, iid)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let a: [u64; 2] = [sc.0, sc.0 + 16u64]
+    let .Some(r0) = wmf_call_com_slot(sh, self_band, obj_va, 0u32, a) else { return false }
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+    if out != 0u64 { wmf_com_release(sh, self_band, out) }
+    wmf_i32_lo(r0) >= 0i32 && out != 0u64
+}
+
+priv fn wmf_iid_async_result() -> [u8; 16] {
+    wmf_guid_bytes_parts(0xAC6B_7889u32, 0x0740u16, 0x4D51u16, [0x86u8, 0x19u8, 0x90u8, 0x59u8, 0x94u8, 0xA5u8, 0x5Cu8, 0xC6u8])
+}
+
+priv fn wmf_iid_media_type() -> [u8; 16] {
+    wmf_guid_bytes_parts(0x44AE_0FA8u32, 0xEA31u16, 0x4109u16, [0x8Du8, 0x2Eu8, 0x4Cu8, 0xAEu8, 0x49u8, 0x97u8, 0xC5u8, 0x55u8])
+}
+
+priv fn wmf_iid_media_event() -> [u8; 16] {
+    wmf_guid_bytes_parts(0xDF59_8932u32, 0xF10Cu16, 0x4E39u16, [0xBBu8, 0xA2u8, 0xC3u8, 0x08u8, 0xF1u8, 0x01u8, 0xDAu8, 0xA3u8])
+}
+
+priv fn wmf_cotask_mem_extent(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return .None }
+    let sc = wmf_alloc_scratch(16u64)?
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let a: [u64; 2] = [1u64, sc.0] // MEMCTX_TASK
+    let hr_u = wmf_fwd_r0(port_wave_abi.WAVE_OP_CO_APARTMENT_OP, 4u64, a)?
+    if wmf_i32_lo(hr_u) < 0i32 { return .None }
+    let pm = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+    if pm == 0u64 { return .None }
+    defer wmf_com_release(sh, self_band, pm)
+    let da: [u64; 1] = [ptr]
+    let did = wmf_i32_lo(wmf_call_com_slot(sh, self_band, pm, 7u32, da)?)
+    if did != 1i32 { return .None }
+    let sz = wmf_call_com_slot(sh, self_band, pm, 6u32, da)?
+    if sz == std.u64.MAX { .None } else { .Some(sz) }
+}
+
+priv fn wmf_wininet_cache_snapshot(url: str, max_bytes: u64) -> win32_mf_d.CacheSnapshotResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wmf_alloc_scratch(url.len() * 2u64 + 32u64) else {
+        return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+    }
+    defer wmf_free_scratch(sc)
+    let sz_va = sc.0
+    let url_va = sc.0 + 16u64
+    if wmf_stage_utf16z(url_va, sc.1 - 16u64, url).is_none() {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, 0u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let qa: [u64; 3] = [url_va, 0u64, sz_va]
+    let rc = wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", qa, true, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED)
+    }
+    if rep.r0 == 0u64 && rep.win32_err != WMF_ERR_INSUFF_BUF {
+        return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
+    }
+    let need = port_guest_mem.GuestMemSys.rd_u32(sz_va).to_u64()
+    if need < 32u64 || need > 262_144u64 { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    let .Some(bsc) = wmf_alloc_scratch(need) else { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+    defer wmf_free_scratch(bsc)
+    let fa: [u64; 3] = [url_va, bsc.0, sz_va]
+    let rep2 = port_wave_abi.WaveHostRep.zero()
+    if wmf_peer_call_rep(WMF_BAND_MF_D, "wininet.dll", "GetUrlCacheEntryInfoW", fa, true, mut rep2) != port_wave_abi.WAVE_HOST_OK
+        || rep2.r0 == 0u64
+    {
+        return .Err(if rep2.win32_err != 0u32 { rep2.win32_err } else { win32_abi_core.ERROR_FILE_NOT_FOUND })
+    }
+    let lp_va = port_guest_mem.GuestMemSys.rd_u64(bsc.0 + 24u64) // lpszLocalFileName
+    if lp_va == 0u64 || !wmf_probe(lp_va, 2u64, false) { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    let local_path = wmf_read_scratch_utf16z(lp_va, 2048u64)
+    if local_path.is_empty() { return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND) }
+    let .Some(psc) = wmf_alloc_scratch(local_path.len() * 2u64 + 32u64) else {
+        return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+    }
+    defer wmf_free_scratch(psc)
+    if wmf_stage_utf16z(psc.0, psc.1, local_path).is_none() {
+        return .Err(win32_abi_core.ERROR_INVALID_PARAMETER)
+    }
+    let oa: [u64; 7] = [psc.0, 0x8000_0000u64, 7u64, 0u64, 3u64, 0x80u64, 0u64]
+    let fh = wmf_fwd_r0(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, oa) ?? win32_abi_core.INVALID_HANDLE_VALUE
+    if fh == win32_abi_core.INVALID_HANDLE_VALUE || fh == 0u64 {
+        return .Err(win32_abi_core.ERROR_FILE_NOT_FOUND)
+    }
+    defer { let ca: [u64; 1] = [fh]; let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ca) }
+    let cap = std.num.min(if max_bytes == 0u64 { 16u64 * 1024u64 * 1024u64 } else { max_bytes }, 16u64 * 1024u64 * 1024u64)
+    let .Some(rsc) = wmf_alloc_scratch(65_552u64) else { return .Err(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY) }
+    defer wmf_free_scratch(rsc)
+    let out: Vec<u8> = []
+    while out.len() < cap {
+        let want = std.num.min(65_536u64, cap - out.len())
+        port_guest_mem.GuestMemSys.wr_u32(rsc.0, 0u32)
+        let ra: [u64; 5] = [fh, rsc.0 + 16u64, want, rsc.0, 0u64]
+        if (wmf_fwd_r0(port_wave_abi.WAVE_OP_VFS_READ, 0u64, ra) ?? 0u64) == 0u64 { break }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(rsc.0).to_u64(), want)
+        if got == 0u64 { break }
+        let chunk = Vec.zeroed_u8(got)
+        port_guest_mem.GuestMemSys.read_into(rsc.0 + 16u64, mut chunk.view_of_mut(), got)
+        for b in chunk { out.push(b) }
+        if got < want { break }
+    }
+    .Found { local_path: move local_path, bytes: move out }
+}
+
+priv fn wmf_publish_and_invoke_async(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    result_va: u64,
+    status: i32,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if result_va == 0u64 { return win32_abi_core.E_POINTER }
+    let .Some((gen, cnt, _, _)) = wmf_rtwq_read_plat() else { return win32_mfplat_b.MF_E_SHUTDOWN }
+    if cnt == 0u32 || gen != generation { return win32_mfplat_b.MF_E_SHUTDOWN }
+    if !wmf_is_live_native_iface(sh, self_band, result_va, wmf_iid_async_result()) {
+        return WMF_E_INVALIDARG
+    }
+    let sa: [u64; 1] = [wmf_i32_u64(status)]
+    let _ = wmf_call_com_slot(sh, self_band, result_va, 5u32, sa) // SetStatus
+    let ia: [u64; 1] = [result_va]
+    wmf_export_hr(sh, self_band, "mfplat.dll", "MFInvokeCallback", ia) ?? WMF_E_NOTIMPL
+}
