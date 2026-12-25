@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Optional host-configured DXC hook (`DxcCompileHook`) for `win32_d3d10`.
+///
+/// Mirrors `win32_d3dcompiler.DxcCompileHook` while also carrying the active
+/// `shader_tools.HlslCompilerPolicy` so `D3D10CompileShader` defaults to
+/// pure-Blood `hlsl_dxbc` (`.Auto` / `.NativeOnly`) and runs DXC directly when
+/// opted in via `PORT_HLSL_COMPILER=dxc` (`.Dxc`), failing honestly if DXC is
+/// unavailable and never modifying or faking shader versions.
+namespace win32_d3d10
+
+/// Outcome returned by an optional runtime DXC compiler backend.
+@derive(Eq, Show)
+pub enum DxcFallbackResult {
+    /// No DXC backend is configured/available or policy is `.NativeOnly`.
+    Unavailable
+    /// DXC compiled the shader; bytes are returned verbatim without version rewriting.
+    Compiled { pub bytecode: Vec<u8>, pub warnings: str }
+    /// DXC ran (or failed to load under explicit `.Dxc`) and reported a diagnostic.
+    Failed { pub message: str }
+}
+
+/// Optional HLSL compiler service for `D3D10CompileShader`.
+/// Defaults to `DxcCompileHook.Unavailable` (`.Auto`, pure-Blood `hlsl_dxbc` only).
+pub service DxcCompileHook default DxcCompileHook.Unavailable {
+    fn policy() -> shader_tools.HlslCompilerPolicy
+    fn compile(
+        source: str,
+        source_name: str,
+        entrypoint: str,
+        target: str,
+        flags1: u32,
+    ) -> DxcFallbackResult
+}
+
+/// Default fail-closed `DxcCompileHook` (pure-Blood `hlsl_dxbc` only).
+pub layer DxcCompileHook.Unavailable: DxcCompileHook {
+    fn policy() -> shader_tools.HlslCompilerPolicy {
+        .Auto
+    }
+
+    fn compile(
+        _source: str,
+        _source_name: str,
+        _entrypoint: str,
+        _target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        .Unavailable
+    }
+}
+
+/// `DxcCompileHook` backed by an explicit host-supplied `libdxcompiler.dylib`
+/// path via `shader_tools.DxcDylibSys`.
+///
+/// Under `.Auto`, missing or unloadable dylibs return `.Unavailable`. Under
+/// explicit `.Dxc`, an empty path returns `.Unavailable` (turned into an honest
+/// diagnostic by `d3d10_compile_shader_with_dxc`) and load/driver errors return
+/// `.Failed` with the underlying message.
+pub layer DxcDylibCompileHook(
+    dylib_path: str,
+    mode: shader_tools.HlslCompilerPolicy,
+): DxcCompileHook needs { shader_tools.DxcDylibSys } {
+    fn policy() -> shader_tools.HlslCompilerPolicy {
+        mode
+    }
+
+    fn compile(
+        source: str,
+        source_name: str,
+        entrypoint: str,
+        target: str,
+        flags1: u32,
+    ) -> DxcFallbackResult {
+        if mode == .NativeOnly || dylib_path.trim().is_empty() {
+            return .Unavailable
+        }
+        let drv = match (try shader_tools.DxcDriver.open_path(dylib_path.trim())) {
+            .Ok(d) => move d
+            .Err(err) => {
+                return if mode == .Dxc {
+                    .Failed { message: err.message() }
+                } else {
+                    .Unavailable
+                }
+            }
+        }
+        defer drv.close()
+        let req = shader_tools.DxcCompileRequest {
+            source: source.clone()
+            source_name: source_name.clone()
+            entrypoint: entrypoint.clone()
+            target: target.clone()
+            flags1
+        }
+        match (try drv.compile(req)) {
+            .Ok(out) => .Compiled { bytecode: move out.bytecode, warnings: move out.warnings }
+            .Err(.CompileFailed { stderr, .. }) => .Failed {
+                message: if stderr.is_empty() { "DXC shader compilation failed" } else { stderr }
+            }
+            .Err(err) => if mode == .Dxc {
+                .Failed { message: err.message() }
+            } else {
+                .Unavailable
+            }
+        }
+    }
+}

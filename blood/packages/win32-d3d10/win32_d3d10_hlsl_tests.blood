@@ -663,3 +663,139 @@ test "win32_d3d10 live gpu compiled HLSL readback and ID3D10StateBlock Capture/A
         assert d11.live_objects == 0u64
     }
 }
+
+priv layer D3d10DxcSpyHook(mode: shader_tools.HlslCompilerPolicy): DxcCompileHook {
+    fn policy() -> shader_tools.HlslCompilerPolicy {
+        mode
+    }
+
+    fn compile(
+        source: str,
+        _source_name: str,
+        entrypoint: str,
+        target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        let payload = "D10_DXC:$target:$entrypoint:${source.contains("tint")}"
+        .Compiled { bytecode: std.bytes.of_str(payload), warnings: "d10-dxc:ok" }
+    }
+}
+
+priv layer D3d10DxcPanicHook(mode: shader_tools.HlslCompilerPolicy): DxcCompileHook {
+    fn policy() -> shader_tools.HlslCompilerPolicy {
+        mode
+    }
+
+    fn compile(
+        _source: str,
+        _source_name: str,
+        _entrypoint: str,
+        _target: str,
+        _flags1: u32,
+    ) -> DxcFallbackResult {
+        .Failed { message: "unexpected DXC invocation" }
+    }
+}
+
+test "D3D10CompileShader honors Auto, NativeOnly, and opt-in Dxc policies honestly" {
+    provide { port_guest_mem.GuestMemSys, shader_tools.DxcDylibSys, d3d12_resources.GpuSys } {
+        let st = D3d10State.new()?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_pages(4u64)?
+        defer free_pages(mem, mem_len)
+
+        let src_va = mem + 0x100u64
+        let fn_va = mem + 0x400u64
+        let prof_va = mem + 0x420u64
+        let pp_sh = mem + 0x500u64
+        let pp_err = mem + 0x508u64
+        let pp_refl = mem + 0x510u64
+        let rdesc = mem + 0x600u64
+        let rsp = mem + 0x2000u64
+        write_cstr(src_va, READBACK_HLSL)
+        write_cstr(fn_va, "VS")
+        write_cstr(prof_va, "vs_4_0")
+
+        // 1. Default Auto runs hlsl_dxbc first on vs_4_0 and emits honest SM 4.0 (0x10040), never calling DXC.
+        let hr_auto = provide { IncludeHook.Unavailable, D3d10DxcPanicHook(.Auto) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_auto == S_OK
+        let b_auto = port_guest_mem.GuestMemSys.rd_u64(pp_sh)
+        assert d3d10_reflect_shader(mut st, blob_get_buffer_pointer(st, b_auto), blob_get_buffer_size(st, b_auto), pp_refl) == S_OK
+        let r_auto = port_guest_mem.GuestMemSys.rd_u64(pp_refl)
+        assert hr32(call_vt_solo(mut st, r_auto, REFL_SLOT_GET_DESC, rdesc, 0u64, 0u64)) == S_OK
+        assert port_guest_mem.GuestMemSys.rd_u32(rdesc) == 0x0001_0040u32
+        assert call_vt_solo(mut st, r_auto, REFL_SLOT_RELEASE, 0u64, 0u64, 0u64) == 0u64
+        assert blob_release(mut st, b_auto) == 0u32
+
+        // 2. Opt-in Dxc invokes DxcCompileHook directly on vs_4_0 and returns bytecode + warnings verbatim.
+        let hr_dxc = provide { IncludeHook.Unavailable, D3d10DxcSpyHook(.Dxc) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_dxc == S_OK
+        let b_dxc = port_guest_mem.GuestMemSys.rd_u64(pp_sh)
+        let e_dxc = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert std.text.from_utf8(blob_bytes(st, b_dxc))? == "D10_DXC:vs_4_0:VS:true"
+        assert read_cstr(blob_get_buffer_pointer(st, e_dxc))? == "d10-dxc:ok"
+        assert blob_release(mut st, b_dxc) == 0u32
+        assert blob_release(mut st, e_dxc) == 0u32
+
+        // 3. Opt-in Dxc without DXC_DYLIB fails honestly with E_FAIL and clear diagnostic (never falls back).
+        let hr_missing = provide { IncludeHook.Unavailable, DxcDylibCompileHook("", .Dxc) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_missing == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_sh) == 0u64
+        let e_miss = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert read_cstr(blob_get_buffer_pointer(st, e_miss))?.contains("DXC_DYLIB")
+        assert blob_release(mut st, e_miss) == 0u32
+
+        // 4. Opt-in Dxc with nonexistent dylib path fails honestly with E_FAIL and dlopen diagnostic.
+        let hr_bad = provide { IncludeHook.Unavailable, DxcDylibCompileHook("/nonexistent/libdxcompiler.dylib", .Dxc) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_bad == E_FAIL
+        assert port_guest_mem.GuestMemSys.rd_u64(pp_sh) == 0u64
+        let e_bad = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert !read_cstr(blob_get_buffer_pointer(st, e_bad))?.is_empty()
+        assert blob_release(mut st, e_bad) == 0u32
+
+        // 5. Unsupported SM 6.0 profile: Auto falls back to DXC; NativeOnly returns E_NOTIMPL without calling DXC.
+        write_cstr(prof_va, "vs_6_0")
+        let hr_fb = provide { IncludeHook.Unavailable, D3d10DxcSpyHook(.Auto) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_fb == S_OK
+        let b_fb = port_guest_mem.GuestMemSys.rd_u64(pp_sh)
+        let e_fb = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert std.text.from_utf8(blob_bytes(st, b_fb))? == "D10_DXC:vs_6_0:VS:true"
+        assert blob_release(mut st, b_fb) == 0u32
+        assert blob_release(mut st, e_fb) == 0u32
+
+        let hr_nat = provide { IncludeHook.Unavailable, D3d10DxcPanicHook(.NativeOnly) } {
+            d3d10_compile_shader_with_dxc(mut st, src_va, READBACK_HLSL.len(), 0u64, 0u64, 0u64, fn_va, prof_va, 0u32, pp_sh, pp_err)
+        }
+        assert hr_nat == E_NOTIMPL
+        let e_nat = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert e_nat != 0u64 && blob_release(mut st, e_nat) == 0u32
+
+        // 6. dispatch_va_with_d3d11_dxc routes D3D10CompileShader through active DxcCompileHook.
+        let d11 = win32_d3d11.D3d11State.new()?
+        defer d11.destroy()
+        write_cstr(prof_va, "vs_4_0")
+        put_stack(rsp, [0u64, fn_va, prof_va, 0u64, pp_sh, pp_err])
+        let compile_va = export_token(1u32) ?? 0u64
+        let a11 = win32_d3d11.Win64Args.from_host_call(src_va, READBACK_HLSL.len(), 0u64, 0u64, rsp)
+        let hr_disp = provide { win32_dxgi.DxgiSurfaceHook.Headless, IncludeHook.Unavailable, D3d10DxcSpyHook(.Dxc) } {
+            hr32(dispatch_va_with_d3d11_dxc(mut st, mut d11, compile_va, a11) ?? 0xDEAD_BEEFu64)
+        }
+        assert hr_disp == S_OK
+        let b_disp = port_guest_mem.GuestMemSys.rd_u64(pp_sh)
+        let e_disp = port_guest_mem.GuestMemSys.rd_u64(pp_err)
+        assert std.text.from_utf8(blob_bytes(st, b_disp))? == "D10_DXC:vs_4_0:VS:true"
+        assert blob_release(mut st, b_disp) == 0u32
+        assert blob_release(mut st, e_disp) == 0u32
+        assert st.live_blob_count() == 0u64 && st.live_reflection_count() == 0u64
+    }
+}

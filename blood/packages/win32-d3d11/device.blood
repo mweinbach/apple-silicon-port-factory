@@ -1633,6 +1633,51 @@ priv fn validate_linked_shader_with_fallback(
     }
 }
 
+priv fn dxil_part_has_bitcode_magic(dxil: [u8]) -> bool {
+    if dxil.len() < 28u64 {
+        return false
+    }
+    let bc_rel = std.bytes.load_u32_le(dxil, 16u64).to_u64()
+    let bc_sz = std.bytes.load_u32_le(dxil, 20u64).to_u64()
+    if bc_rel < 16u64 || bc_sz < 4u64 {
+        return false
+    }
+    let bc_off = 8u64 + bc_rel
+    if bc_off > dxil.len() || bc_sz > dxil.len() - bc_off {
+        return false
+    }
+    dxil[bc_off] == 0x42u8
+        && dxil[bc_off + 1u64] == 0x43u8
+        && dxil[bc_off + 2u64] == 0xC0u8
+        && dxil[bc_off + 3u64] == 0xDEu8
+}
+
+priv fn dxil_stage_counts_from_psv(container: dxbc_core.Container) -> Result<StageCounts, u32> {
+    let counts = StageCounts {}
+    let .Some(resources) = container.psv_resources() else {
+        return .Ok(counts)
+    }
+    for i in 0u64..resources.len() {
+        let r = resources[i]
+        if r.space != 0u32 || r.upper_bound < r.lower_bound || r.upper_bound == std.u32.MAX {
+            return .Err(DXGI_ERROR_UNSUPPORTED)
+        }
+        let need = r.upper_bound + 1u32
+        if r.res_type == 1u32 {
+            if need > counts.smp { counts.smp = need }
+        } else if r.res_type == 2u32 {
+            if need > counts.cb { counts.cb = need }
+        } else if r.res_type >= 3u32 && r.res_type <= 5u32 {
+            if need > counts.srv { counts.srv = need }
+        } else if r.res_type >= 6u32 && r.res_type <= 9u32 {
+            if need > counts.uav { counts.uav = need }
+        } else {
+            return .Err(DXGI_ERROR_UNSUPPORTED)
+        }
+    }
+    .Ok(counts)
+}
+
 priv fn device_create_shader_common(
     mut st: D3d11State,
     this_va: u64,
@@ -1642,6 +1687,7 @@ priv fn device_create_shader_common(
     pp_shader_va: u64,
     expected_stage: shader_types.ShaderStage,
     expected_kind: dxbc_core.ProgramKind,
+    allow_dxil: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if pp_shader_va != 0u64 { let _ = guest_wr_u64(pp_shader_va, 0u64) }
     if !st.is_live_kind(this_va, .Device) { return E_INVALIDARG }
@@ -1658,14 +1704,34 @@ priv fn device_create_shader_common(
         .Ok(c) => c
         .Err(_) => return E_INVALIDARG
     }
-    if container.shdr().is_none() && container.shex().is_none() {
-        return if container.dxil().is_some() { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+    let is_dxil_only = container.shdr().is_none() && container.shex().is_none()
+    if is_dxil_only {
+        if container.dxil().is_none() {
+            return E_INVALIDARG
+        }
+        if !allow_dxil {
+            return DXGI_ERROR_UNSUPPORTED
+        }
     }
     let .Some(prog) = container.program() else { return E_INVALIDARG }
     if prog.kind != expected_kind { return E_INVALIDARG }
 
     let opts = shader_types.CompileOptions.default()
-    let (counts, needs_compat_filter, bindings): (StageCounts, bool, Vec<native_dxbc.Binding>) = if expected_stage is .Geometry | .Hull | .Domain {
+    let (counts, needs_compat_filter, bindings): (StageCounts, bool, Vec<native_dxbc.Binding>) = if is_dxil_only {
+        let .Some(dxil_part) = container.dxil() else { return E_INVALIDARG }
+        if prog.major != 6u8 || !dxil_part_has_bitcode_magic(dxil_part) {
+            return E_INVALIDARG
+        }
+        if (try dxbc_core.read_signature(container, .Input)).is_err()
+            || (try dxbc_core.read_signature(container, .Output)).is_err()
+        {
+            return E_INVALIDARG
+        }
+        match dxil_stage_counts_from_psv(container) {
+            .Ok(c) => (c, false, [])
+            .Err(hr) => return hr
+        }
+    } else if expected_stage is .Geometry | .Hull | .Domain {
         opts.geometry_tessellation_emulation = true
         match validate_linked_shader_with_fallback(mut st, bc.view_of(), expected_stage, opts, E_NOTIMPL) {
             .Ok(triple) => triple
@@ -1732,37 +1798,55 @@ priv fn device_create_shader_common(
 pub fn device_create_geometry_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Geometry, .Geometry)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Geometry, .Geometry, false)
 }
 
 pub fn device_create_hull_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Hull, .Hull)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Hull, .Hull, false)
 }
 
 pub fn device_create_domain_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Domain, .Domain)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Domain, .Domain, false)
 }
 
 pub fn device_create_vertex_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Vertex, .Vertex)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Vertex, .Vertex, false)
+}
+
+/// Additive `CreateVertexShader` helper accepting DXC-promoted SM 6.x DXIL
+/// containers (e.g. from `D3D10CompileShader` under `PORT_HLSL_COMPILER=dxc`),
+/// matching `crates/win32-rt/src/misc/d3d10core/shaders.rs`.
+pub fn device_create_vertex_shader_allow_dxil(
+    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Vertex, .Vertex, true)
 }
 
 pub fn device_create_pixel_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Fragment, .Pixel)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Fragment, .Pixel, false)
+}
+
+/// Additive `CreatePixelShader` helper accepting DXC-promoted SM 6.x DXIL
+/// containers (e.g. from `D3D10CompileShader` under `PORT_HLSL_COMPILER=dxc`),
+/// matching `crates/win32-rt/src/misc/d3d10core/shaders.rs`.
+pub fn device_create_pixel_shader_allow_dxil(
+    mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Fragment, .Pixel, true)
 }
 
 pub fn device_create_compute_shader(
     mut st: D3d11State, this_va: u64, bc_va: u64, bc_len: u64, linkage_va: u64, pp_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Compute, .Compute)
+    device_create_shader_common(mut st, this_va, bc_va, bc_len, linkage_va, pp_va, .Compute, .Compute, false)
 }
 
 // ---------------------------------------------------------------------------

@@ -3,9 +3,11 @@
 /// `std.sys.Process`) runtime HLSL compilation routing, matching
 /// `crates/win32-rt/src/misc/d3dcompiler_47/compile.rs::dxc_backend`.
 ///
-/// Pure-Blood `hlsl_dxbc` stays the default backend. DXC is only invoked when
-/// explicitly requested/configured by the host after `hlsl_dxbc` declines an
-/// unsupported profile or construct. Never modifies or fakes shader versions.
+/// Pure-Blood `hlsl_dxbc` stays the default backend. DXC is invoked only when
+/// configured by the host after `hlsl_dxbc` declines an unsupported profile or
+/// construct (`PORT_HLSL_COMPILER=auto`), or directly when opted in via
+/// `PORT_HLSL_COMPILER=dxc` (failing honestly if unavailable). Never modifies
+/// or fakes shader versions.
 namespace shader_tools
 
 pub const ENV_DXC_DYLIB: str = "DXC_DYLIB"
@@ -32,13 +34,15 @@ priv const D3DC_WARNINGS_ARE_ERRORS: u32 = 1u32 << 18
 priv const D3DC_RESOURCES_MAY_ALIAS: u32 = 1u32 << 19
 priv const D3DC_ALL_RESOURCES_BOUND: u32 = 1u32 << 21
 
-/// Runtime HLSL compiler fallback policy (`PORT_HLSL_COMPILER=auto|native`).
+/// Runtime HLSL compiler policy (`PORT_HLSL_COMPILER=auto|native|dxc`).
 @derive(Copy, Eq, Show)
 pub enum HlslCompilerPolicy {
     /// Run pure-Blood `hlsl_dxbc` first; allow optional DXC fallback on `.Unsupported`.
     Auto
     /// Run pure-Blood `hlsl_dxbc` only; disable optional DXC fallback.
     NativeOnly
+    /// Opt-in: compile directly via DXC and fail honestly if DXC is unavailable.
+    Dxc
 }
 
 /// Optional host-supplied configuration for runtime DXC fallback.
@@ -113,11 +117,15 @@ priv fn dxc_ascii_lower(s: str) -> str {
     (try out.to_str()).ok() ?? s.clone()
 }
 
-/// Parse `PORT_HLSL_COMPILER` (`"native"` -> `.NativeOnly`, otherwise `.Auto`).
+/// Parse `PORT_HLSL_COMPILER` (`"native"` -> `.NativeOnly`, `"dxc"` -> `.Dxc`, otherwise `.Auto`).
 pub fn resolve_hlsl_compiler_policy(env_val: Option<str>) -> HlslCompilerPolicy {
     if env_val is .Some(raw) {
-        if dxc_ascii_lower(raw.trim()) == "native" {
+        let lower = dxc_ascii_lower(raw.trim())
+        if lower == "native" {
             return .NativeOnly
+        }
+        if lower == "dxc" {
+            return .Dxc
         }
     }
     .Auto

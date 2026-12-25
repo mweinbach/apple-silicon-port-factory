@@ -520,17 +520,95 @@ test "shader manifest v1 v2 ledger compaction paths and archive header" {
     assert (try validate_relative_path("a/../b")).is_err()
     assert (try validate_relative_path("")).is_err()
 
-    // Valid fat MTL4 archive header (0xcbfebabe, 1 slice starting at 28, len 16, total 44).
+    // Valid fat MTL4 archive header (0xcbfebabe, 1 slice starting at 32, len 16, align 4, total 48).
     let fat = std.bytes.Bytes.new()
     port_bytes.append_u32_be(mut fat, 0xCBFE_BABEu32)
     port_bytes.append_u32_be(mut fat, 1u32)
-    port_bytes.append_u32_be(mut fat, 0u32)
-    port_bytes.append_u32_be(mut fat, 0u32)
-    port_bytes.append_u32_be(mut fat, 28u32)
+    port_bytes.append_u32_be(mut fat, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut fat, 0x0Du32)
+    port_bytes.append_u32_be(mut fat, 32u32)
     port_bytes.append_u32_be(mut fat, 16u32)
-    port_bytes.append_u32_be(mut fat, 0u32)
-    validate_mtlb_archive_header(fat.view_of(), 44)?
-    assert (try validate_mtlb_archive_header(fat.view_of(), 43)).is_err()
+    port_bytes.append_u32_be(mut fat, 4u32)
+    validate_mtlb_archive_header(fat.view_of(), 48)?
+    assert (try validate_mtlb_archive_header(fat.view_of(), 47)).is_err()
+
+    // Reject zero cputype, misaligned offset, excessive align, undersized slice, and overlapping slices.
+    let bad_cpu = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut bad_cpu, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut bad_cpu, 1u32)
+    port_bytes.append_u32_be(mut bad_cpu, 0u32)
+    port_bytes.append_u32_be(mut bad_cpu, 0u32)
+    port_bytes.append_u32_be(mut bad_cpu, 28u32)
+    port_bytes.append_u32_be(mut bad_cpu, 32u32)
+    port_bytes.append_u32_be(mut bad_cpu, 0u32)
+    assert (try validate_mtlb_archive_header(bad_cpu.view_of(), 60)).is_err()
+
+    let bad_align = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut bad_align, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut bad_align, 1u32)
+    port_bytes.append_u32_be(mut bad_align, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut bad_align, 0x0Du32)
+    port_bytes.append_u32_be(mut bad_align, 28u32)
+    port_bytes.append_u32_be(mut bad_align, 16u32)
+    port_bytes.append_u32_be(mut bad_align, 4u32)
+    assert (try validate_mtlb_archive_header(bad_align.view_of(), 44)).is_err()
+
+    let huge_align = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut huge_align, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut huge_align, 1u32)
+    port_bytes.append_u32_be(mut huge_align, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut huge_align, 0x0Du32)
+    port_bytes.append_u32_be(mut huge_align, 64u32)
+    port_bytes.append_u32_be(mut huge_align, 16u32)
+    port_bytes.append_u32_be(mut huge_align, 17u32)
+    assert (try validate_mtlb_archive_header(huge_align.view_of(), 128)).is_err()
+
+    let tiny_slice = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut tiny_slice, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut tiny_slice, 1u32)
+    port_bytes.append_u32_be(mut tiny_slice, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut tiny_slice, 0x0Du32)
+    port_bytes.append_u32_be(mut tiny_slice, 32u32)
+    port_bytes.append_u32_be(mut tiny_slice, 15u32)
+    port_bytes.append_u32_be(mut tiny_slice, 4u32)
+    assert (try validate_mtlb_archive_header(tiny_slice.view_of(), 64)).is_err()
+
+    let overlap = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut overlap, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut overlap, 2u32)
+    port_bytes.append_u32_be(mut overlap, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut overlap, 0x0Du32)
+    port_bytes.append_u32_be(mut overlap, 0x30u32)
+    port_bytes.append_u32_be(mut overlap, 0x20u32)
+    port_bytes.append_u32_be(mut overlap, 4u32)
+    port_bytes.append_u32_be(mut overlap, CPU_TYPE_APPLEGPU)
+    port_bytes.append_u32_be(mut overlap, 0xB3u32)
+    port_bytes.append_u32_be(mut overlap, 0x40u32)
+    port_bytes.append_u32_be(mut overlap, 0x20u32)
+    port_bytes.append_u32_be(mut overlap, 4u32)
+    assert (try validate_mtlb_archive_header(overlap.view_of(), 0x100)).is_err()
+
+    // Real 2-slice MTL4Archive header (AIR64 MTLB + APPLEGPU Mach-O 64) succeeds.
+    let fat2 = std.bytes.Bytes.new()
+    port_bytes.append_u32_be(mut fat2, 0xCBFE_BABEu32)
+    port_bytes.append_u32_be(mut fat2, 2u32)
+    port_bytes.append_u32_be(mut fat2, CPU_TYPE_AIR64)
+    port_bytes.append_u32_be(mut fat2, 0x0Du32)
+    port_bytes.append_u32_be(mut fat2, 0x30u32)
+    port_bytes.append_u32_be(mut fat2, 0x20u32)
+    port_bytes.append_u32_be(mut fat2, 4u32)
+    port_bytes.append_u32_be(mut fat2, CPU_TYPE_APPLEGPU)
+    port_bytes.append_u32_be(mut fat2, 0xB3u32)
+    port_bytes.append_u32_be(mut fat2, 0x50u32)
+    port_bytes.append_u32_be(mut fat2, 0x20u32)
+    port_bytes.append_u32_be(mut fat2, 4u32)
+    validate_mtlb_archive_header(fat2.view_of(), 0x70)?
+
+    validate_mtlb_archive_slice_magic(CPU_TYPE_AIR64, b"MTLB")?
+    validate_mtlb_archive_slice_magic(CPU_TYPE_APPLEGPU, [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8])?
+    assert (try validate_mtlb_archive_slice_magic(CPU_TYPE_AIR64, [0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8])).is_err()
+    assert (try validate_mtlb_archive_slice_magic(CPU_TYPE_AIR64, [0u8, 0u8, 0u8, 0u8])).is_err()
+    assert (try validate_mtlb_archive_slice_magic(CPU_TYPE_APPLEGPU, [0u8, 0u8, 0u8, 0u8])).is_err()
 }
 
 test "json roundtrip for recipes manifest summary device summary and export report" {

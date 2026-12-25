@@ -15,19 +15,45 @@ priv fn ptest_device() -> metal_core.device.Device needs { port_metal4.Metal4Ffi
     d
 }
 
-priv fn make_fake_fat_archive(payload_len: u32) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(28u64 + payload_len.to_u64())
+priv fn make_custom_fat_archive(
+    cputype: u32,
+    cpusubtype: u32,
+    off: u32,
+    payload_len: u32,
+    align: u32,
+    with_mtlb_magic: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(off.to_u64() + payload_len.to_u64())
     port_bytes.append_u32_be(mut b, 0xCBFE_BABEu32)
     port_bytes.append_u32_be(mut b, 1u32)
-    port_bytes.append_u32_be(mut b, 0u32)
-    port_bytes.append_u32_be(mut b, 0u32)
-    port_bytes.append_u32_be(mut b, 28u32)
+    port_bytes.append_u32_be(mut b, cputype)
+    port_bytes.append_u32_be(mut b, cpusubtype)
+    port_bytes.append_u32_be(mut b, off)
     port_bytes.append_u32_be(mut b, payload_len)
-    port_bytes.append_u32_be(mut b, 0u32)
-    for i in 0u32..payload_len {
+    port_bytes.append_u32_be(mut b, align)
+    let hdr_len = 28u32
+    if off > hdr_len {
+        for _ in hdr_len..off {
+            b.push_byte(0u8)
+        }
+    }
+    let start = if with_mtlb_magic && payload_len >= 4u32 {
+        b.push_byte(0x4Du8)
+        b.push_byte(0x54u8)
+        b.push_byte(0x4Cu8)
+        b.push_byte(0x42u8)
+        4u32
+    } else {
+        0u32
+    }
+    for i in start..payload_len {
         b.push_byte((i & 0xFFu32).to_u8())
     }
     std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_fake_fat_archive(payload_len: u32) -> Vec<u8> {
+    make_custom_fat_archive(pso_manifest.CPU_TYPE_AIR64, 0x0Du32, 32u32, payload_len, 4u32, true)
 }
 
 priv fn write_synthetic_archive(
@@ -196,22 +222,31 @@ test "verify_published_archive and publish_pending_flush reject corrupt archives
         let _ = publish_pending_flush(port_metal4.Device.null(), dir, mut pf_retry, false, .None)?
         assert (try verify_published_archive(port_metal4.Device.null(), ok_dst, [ek1], no_mtl)).is_ok()
 
-        // 7. Synthetic fat header fails real Metal `Archive.open` (`verify_metal: true`) and cleans up temp.
+        // 7. Malformed fat archives (`cputype=0`, missing `MTLB` slice magic, misaligned offset)
+        // are rejected by `check_archive_file` BEFORE reaching Apple's `Archive.open` (which
+        // SIGSEGVs on `cputype=0` / unmatched fat headers) and cleaned up even when `verify_metal: true`.
         let dev = ptest_device()?
-        let fake_tmp = std.path.join(dir, "tmp-p1-fake-mtl.mtl4a")
-        let fake_dst = std.path.join(dir, "fake-mtl.mtl4a")
-        std.sys.Fs.write(fake_tmp, make_fake_fat_archive(32u32))?
-        let pf_fake = PendingFlush {
-            tmp_archive: fake_tmp.clone()
-            dst_archive: fake_dst.clone()
-            base_name: "fake-mtl.mtl4a"
-            keys: [ek1]
-            has_unkeyed: false
-            archive_renamed: false
+        let fake_cases = [
+            make_custom_fat_archive(0u32, 0u32, 28u32, 32u32, 0u32, false),
+            make_custom_fat_archive(pso_manifest.CPU_TYPE_AIR64, 0x0Du32, 32u32, 32u32, 4u32, false),
+            make_custom_fat_archive(pso_manifest.CPU_TYPE_AIR64, 0x0Du32, 28u32, 32u32, 4u32, true),
+        ]
+        for ci in 0u64..fake_cases.len() {
+            let fake_tmp = std.path.join(dir, "tmp-p1-fake-mtl-$ci.mtl4a")
+            let fake_dst = std.path.join(dir, "fake-mtl-$ci.mtl4a")
+            std.sys.Fs.write(fake_tmp, fake_cases[ci].clone())?
+            let pf_fake = PendingFlush {
+                tmp_archive: fake_tmp.clone()
+                dst_archive: fake_dst.clone()
+                base_name: "fake-mtl-$ci.mtl4a"
+                keys: [ek1]
+                has_unkeyed: false
+                archive_renamed: false
+            }
+            assert (try publish_pending_flush(dev.dev, dir, mut pf_fake, true, .None)).is_err()
+            assert !std.sys.Fs.exists(fake_tmp)?
+            assert !std.sys.Fs.exists(fake_dst)?
         }
-        assert (try publish_pending_flush(dev.dev, dir, mut pf_fake, true, .None)).is_err()
-        assert !std.sys.Fs.exists(fake_tmp)?
-        assert !std.sys.Fs.exists(fake_dst)?
 
         // 8. `cleanup_stale_tmp_files` removes current-PID `tmp-*` and orphan `.idx`, keeps live & active.
         let pid = std.os.current_pid()

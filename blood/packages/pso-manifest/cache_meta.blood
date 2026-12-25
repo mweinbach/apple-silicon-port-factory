@@ -517,6 +517,36 @@ pub fn uses_dxbc_inputs(recipe: PsoRecipe) -> bool {
     !(recipe is .Sm13 { .. } | .OpenGl { .. } | .Vulkan { .. })
 }
 
+/// Minimum valid slice byte size inside a universal Metal archive (`0xcbfebabe`).
+pub const MTLB_ARCHIVE_MIN_SLICE_SIZE: u64 = 16
+/// Maximum accepted power-of-two slice alignment exponent (`1 << 16 = 64 KiB`).
+pub const MTLB_ARCHIVE_MAX_ALIGN: u32 = 16
+/// Mach-O `CPU_TYPE_APPLEGPU` (`0x01000013`) binary slice in universal `MTL4Archive` files.
+pub const CPU_TYPE_APPLEGPU: u32 = 0x0100_0013
+/// Mach-O `CPU_TYPE_AIR64` (`0x01000017`) `MTLB` slice in universal `MTL4Archive` files.
+pub const CPU_TYPE_AIR64: u32 = 0x0100_0017
+
+/// Validate the 4-byte leading magic of a slice inside a universal Metal archive.
+///
+/// Real Apple Silicon `MTL4Archive` files contain `MTLB` (`CPU_TYPE_AIR64`) and
+/// 64-bit Mach-O (`0xFEEDFACF`, `CPU_TYPE_APPLEGPU`) slices.
+pub fn validate_mtlb_archive_slice_magic(cputype: u32, magic4: [u8]) fails { ManifestError } {
+    if magic4.len() < 4u64 {
+        fail fmt_err("not an MTL4 archive (truncated slice magic)")
+    }
+    let is_mtlb = magic4[0] == 0x4Du8 && magic4[1] == 0x54u8 && magic4[2] == 0x4Cu8 && magic4[3] == 0x42u8
+    let is_macho64 = magic4[0] == 0xCFu8 && magic4[1] == 0xFAu8 && magic4[2] == 0xEDu8 && magic4[3] == 0xFEu8
+    if cputype == CPU_TYPE_AIR64 {
+        if !is_mtlb {
+            fail fmt_err("not an MTL4 archive (expected MTLB slice magic)")
+        }
+        return
+    }
+    if !is_mtlb && !is_macho64 {
+        fail fmt_err("not an MTL4 archive (invalid slice magic)")
+    }
+}
+
 /// Validate the big-endian universal Metal archive header (`0xcbfebabe`) and slice table
 /// before handing a file to Metal (`precompiled::check_archive_file`).
 pub fn validate_mtlb_archive_header(header_bytes: [u8], total_file_len: u64) fails { ManifestError } {
@@ -537,10 +567,29 @@ pub fn validate_mtlb_archive_header(header_bytes: [u8], total_file_len: u64) fai
     }
     for i in 0u64..n {
         let base = 8 + i * 20
+        let cputype = std.bytes.load_u32_be(header_bytes, base)
         let off = std.bytes.load_u32_be(header_bytes, base + 8).to_u64()
         let size = std.bytes.load_u32_be(header_bytes, base + 12).to_u64()
-        if off < table_end || size == 0 || off + size > total_file_len {
+        let align = std.bytes.load_u32_be(header_bytes, base + 16)
+        if cputype == 0u32 {
+            fail fmt_err("not an MTL4 archive (zero slice cputype)")
+        }
+        if align > MTLB_ARCHIVE_MAX_ALIGN {
+            fail fmt_err("not an MTL4 archive (invalid slice alignment)")
+        }
+        if off < table_end || size < MTLB_ARCHIVE_MIN_SLICE_SIZE || off + size > total_file_len {
             fail fmt_err("not an MTL4 archive (truncated or invalid slice)")
+        }
+        if align > 0u32 && (off & ((1u64 << align) - 1u64)) != 0u64 {
+            fail fmt_err("not an MTL4 archive (misaligned slice offset)")
+        }
+        for j in 0u64..i {
+            let pbase = 8 + j * 20
+            let poff = std.bytes.load_u32_be(header_bytes, pbase + 8).to_u64()
+            let psize = std.bytes.load_u32_be(header_bytes, pbase + 12).to_u64()
+            if off < poff + psize && poff < off + size {
+                fail fmt_err("not an MTL4 archive (overlapping slices)")
+            }
         }
     }
 }

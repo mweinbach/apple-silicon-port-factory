@@ -338,12 +338,17 @@ pub fn d3d10_preprocess_shader(
     }
 }
 
-/// `D3D10CompileShader` (`<d3d10shader.h>`, 10 args) with an active `IncludeHook` service.
+/// `D3D10CompileShader` (`<d3d10shader.h>`, 10 args) with active `IncludeHook`
+/// and optional `DxcCompileHook` services.
 ///
-/// Preprocesses macros and `#include` directives via `shader_tools`, compiles
-/// via pure-Blood `hlsl_dxbc`, and returns a retail-signed DXBC `ID3D10Blob`
-/// on success or a NUL-terminated diagnostic `ID3D10Blob` on failure.
-pub fn d3d10_compile_shader_with_include(
+/// Preprocesses macros and `#include` directives via `shader_tools`. Under
+/// `.Auto` (default), compiles via pure-Blood `hlsl_dxbc` first and invokes
+/// `DxcCompileHook` only when `hlsl_dxbc` returns `.Unsupported`. Under
+/// `.NativeOnly`, disables DXC fallback. Under explicit `.Dxc`
+/// (`PORT_HLSL_COMPILER=dxc`), compiles directly via `DxcCompileHook` and fails
+/// honestly with a diagnostic blob if `DXC_DYLIB` is unavailable. Bytecode is
+/// always returned verbatim without rewriting or faking shader versions.
+pub fn d3d10_compile_shader_with_dxc(
     mut state: D3d10State,
     src_va: u64,
     src_size: u64,
@@ -355,7 +360,7 @@ pub fn d3d10_compile_shader_with_include(
     flags: u32,
     pp_shader: u64,
     pp_error_msgs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, IncludeHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, IncludeHook, DxcCompileHook } {
     zero_opt_out_ptr(pp_error_msgs)
     if !init_req_out_ptr(pp_shader) {
         return E_INVALIDARG
@@ -391,9 +396,14 @@ pub fn d3d10_compile_shader_with_include(
         .Ok(d) => move d
         .Err(hr) => return hr
     }
-    let src_for_pp: str = match hlsl_dxbc.rootsig_sentinel_suffix(profile, entrypoint) {
-        .Some(suffix) => "$source\n$suffix\n"
-        .None => source.clone()
+    let policy = DxcCompileHook.policy()
+    let src_for_pp: str = if policy == .Dxc {
+        source.clone()
+    } else {
+        match hlsl_dxbc.rootsig_sentinel_suffix(profile, entrypoint) {
+            .Some(suffix) => "$source\n$suffix\n"
+            .None => source.clone()
+        }
     }
     let pp_res = provide { GuestIncludeResolver(include_va) } {
         try shader_tools.preprocess_hlsl_with_resolver(src_for_pp, file_name, defines.view_of())
@@ -408,18 +418,77 @@ pub fn d3d10_compile_shader_with_include(
             }
         }
     }
-    let outcome = match (try hlsl_dxbc.compile(preprocessed, file_name, entrypoint, profile, flags)) {
-        .Ok(o) => move o
-        .Err(err) => {
-            write_opt_error_blob(mut state, pp_error_msgs, err.message())
-            return if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }
+    let (bc_bytes, warnings) = match policy {
+        .Dxc => match DxcCompileHook.compile(preprocessed, file_name, entrypoint, profile, flags) {
+            .Compiled { bytecode, warnings } => (move bytecode, move warnings)
+            .Failed { message } => {
+                write_opt_error_blob(mut state, pp_error_msgs, message)
+                return E_FAIL
+            }
+            .Unavailable => {
+                write_opt_error_blob(
+                    mut state,
+                    pp_error_msgs,
+                    "PORT_HLSL_COMPILER=dxc requested, but libdxcompiler.dylib (DXC_DYLIB) is unavailable",
+                )
+                return E_FAIL
+            }
+        }
+        .NativeOnly => match (try hlsl_dxbc.compile(preprocessed, file_name, entrypoint, profile, flags)) {
+            .Ok(o) => (move o.bytecode, move o.warnings)
+            .Err(err) => {
+                write_opt_error_blob(mut state, pp_error_msgs, err.message())
+                return if err.is_unsupported() { E_NOTIMPL } else { E_FAIL }
+            }
+        }
+        .Auto => match (try hlsl_dxbc.compile(preprocessed, file_name, entrypoint, profile, flags)) {
+            .Ok(o) => (move o.bytecode, move o.warnings)
+            .Err(err) => {
+                if !err.is_unsupported() {
+                    write_opt_error_blob(mut state, pp_error_msgs, err.message())
+                    return E_FAIL
+                }
+                match DxcCompileHook.compile(preprocessed, file_name, entrypoint, profile, flags) {
+                    .Compiled { bytecode, warnings } => (move bytecode, move warnings)
+                    .Failed { message } => {
+                        write_opt_error_blob(mut state, pp_error_msgs, message)
+                        return E_FAIL
+                    }
+                    .Unavailable => {
+                        write_opt_error_blob(mut state, pp_error_msgs, err.message())
+                        return E_NOTIMPL
+                    }
+                }
+            }
         }
     }
-    let hr = return_blob_vec(mut state, outcome.bytecode.view_of(), pp_shader)
-    if hr == S_OK && !outcome.warnings.is_empty() {
-        write_opt_error_blob(mut state, pp_error_msgs, outcome.warnings)
+    let hr = return_blob_vec(mut state, bc_bytes.view_of(), pp_shader)
+    if hr == S_OK && !warnings.is_empty() {
+        write_opt_error_blob(mut state, pp_error_msgs, warnings)
     }
     hr
+}
+
+/// `D3D10CompileShader` (`<d3d10shader.h>`, 10 args) with an active `IncludeHook` service.
+pub fn d3d10_compile_shader_with_include(
+    mut state: D3d10State,
+    src_va: u64,
+    src_size: u64,
+    file_name_va: u64,
+    defines_va: u64,
+    include_va: u64,
+    function_name_va: u64,
+    profile_va: u64,
+    flags: u32,
+    pp_shader: u64,
+    pp_error_msgs: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, IncludeHook } {
+    provide { DxcCompileHook.Unavailable } {
+        d3d10_compile_shader_with_dxc(
+            mut state, src_va, src_size, file_name_va, defines_va, include_va,
+            function_name_va, profile_va, flags, pp_shader, pp_error_msgs,
+        )
+    }
 }
 
 /// `D3D10CompileShader(pSrcData, SrcDataSize, pFileName, pDefines, pInclude, pFunctionName, pProfile, Flags, ppShader, ppErrorMsgs)`.

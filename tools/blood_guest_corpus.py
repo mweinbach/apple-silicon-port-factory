@@ -1686,8 +1686,62 @@ def _env_dir(var: str) -> Path | None:
     return p if p.is_dir() else None
 
 
+_NAGA_HELPER_CACHE: Path | None = None
+_NAGA_HELPER_TRIED = False
+
+
+def _ensure_naga_helper() -> Path | None:
+    """Build `tools/naga-wgsl2spv` offline in a staged temp dir so the repo stays clean."""
+    global _NAGA_HELPER_CACHE, _NAGA_HELPER_TRIED
+    if _NAGA_HELPER_TRIED:
+        return _NAGA_HELPER_CACHE
+    _NAGA_HELPER_TRIED = True
+    helper_dir = Path(__file__).resolve().parent / "naga-wgsl2spv"
+    manifest = helper_dir / "Cargo.toml"
+    src_main = helper_dir / "src/main.rs"
+    cargo = shutil.which("cargo")
+    if not (manifest.is_file() and src_main.is_file() and cargo):
+        return None
+    digest = hashlib.sha256(manifest.read_bytes() + src_main.read_bytes()).hexdigest()[:12]
+    cache_bin = Path(DEFAULT_CACHE_DIR) / f"naga-wgsl2spv-{digest}"
+    if cache_bin.is_file() and os.access(cache_bin, os.X_OK):
+        _NAGA_HELPER_CACHE = cache_bin
+        return cache_bin
+    try:
+        with tempfile.TemporaryDirectory(prefix="bgc-naga-build-") as td:
+            tdir = Path(td)
+            (tdir / "src").mkdir()
+            shutil.copy2(manifest, tdir / "Cargo.toml")
+            shutil.copy2(src_main, tdir / "src/main.rs")
+            root_lock = Path(__file__).resolve().parent.parent / "Cargo.lock"
+            if root_lock.is_file():
+                shutil.copy2(root_lock, tdir / "Cargo.lock")
+            env = dict(os.environ)
+            env["CARGO_TARGET_DIR"] = str(tdir / "target")
+            res = subprocess.run(
+                [cargo, "build", "--offline", "--release", "--manifest-path", str(tdir / "Cargo.toml")],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            built = tdir / "target/release/naga-wgsl2spv"
+            if res.returncode != 0 or not built.is_file():
+                return None
+            cache_bin.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = cache_bin.with_suffix(".tmp")
+            shutil.copy2(built, tmp_out)
+            os.replace(tmp_out, cache_bin)
+            _NAGA_HELPER_CACHE = cache_bin
+            return cache_bin
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _find_naga_cli() -> Path | None:
-    return _resolve_tool(None, "NAGA", "naga", ("/opt/homebrew/bin/naga", "/usr/local/bin/naga"))
+    found = _resolve_tool(None, "NAGA", "naga", ("/opt/homebrew/bin/naga", "/usr/local/bin/naga"))
+    return found if found is not None else _ensure_naga_helper()
 
 
 def _find_dxc() -> tuple[Path | None, Path | None]:
@@ -4681,6 +4735,7 @@ def _run_gpu_case_mode(
         }
         if dylib is not None:
             env["DXC_DYLIB"] = str(dylib)
+            env["PORT_HLSL_COMPILER"] = "dxc"
         mk = list(case.markers)
         if not caps.is_blood:
             mk.extend((

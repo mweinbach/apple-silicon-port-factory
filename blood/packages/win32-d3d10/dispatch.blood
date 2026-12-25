@@ -228,6 +228,40 @@ pub fn register_exports_at(
     }
 }
 
+priv fn dispatch_compile_shader_slot(
+    mut state: D3d10State,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, IncludeHook, DxcCompileHook } {
+    let bad = hresult_to_rax(E_INVALIDARG)
+    let pp_sh = a.try_arg(8u64) ?? 0u64
+    let pp_err = a.try_arg(9u64) ?? 0u64
+    let .Some(inc_va) = a.try_arg(4u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return bad }
+    let .Some(fn_va) = a.try_arg(5u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return bad }
+    let .Some(prof_va) = a.try_arg(6u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return bad }
+    let .Some(flags) = a.try_arg(7u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return bad }
+    if a.try_arg(8u64).is_none() || a.try_arg(9u64).is_none() {
+        zero_opt_out_ptr(pp_sh)
+        zero_opt_out_ptr(pp_err)
+        return bad
+    }
+    hresult_to_rax(d3d10_compile_shader_with_dxc(
+        mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, fn_va, prof_va, low_u32(flags), pp_sh, pp_err,
+    ))
+}
+
+/// Dispatch an export by dense slot `id` (`0..35`) with active `D3d10DeviceHook`,
+/// `IncludeHook`, and optional `DxcCompileHook`.
+pub fn dispatch_by_id_with_dxc(
+    mut state: D3d10State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3d10DeviceHook, IncludeHook, DxcCompileHook } {
+    if id == 1u32 {
+        return .Some(dispatch_compile_shader_slot(mut state, a))
+    }
+    dispatch_by_id_with_hooks(mut state, id, a)
+}
+
 /// Dispatch an export by dense slot `id` (`0..35`) with active `D3d10DeviceHook`
 /// and `IncludeHook`.
 pub fn dispatch_by_id_with_hooks(
@@ -244,21 +278,8 @@ pub fn dispatch_by_id_with_hooks(
             if !init_req_out_ptr(pp_eff) { return .Some(bad) }
             .Some(hresult_to_rax(E_NOTIMPL))
         }
-        1u32 => {
-            let pp_sh = a.try_arg(8u64) ?? 0u64
-            let pp_err = a.try_arg(9u64) ?? 0u64
-            let .Some(inc_va) = a.try_arg(4u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return .Some(bad) }
-            let .Some(fn_va) = a.try_arg(5u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return .Some(bad) }
-            let .Some(prof_va) = a.try_arg(6u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return .Some(bad) }
-            let .Some(flags) = a.try_arg(7u64) else { zero_opt_out_ptr(pp_sh); zero_opt_out_ptr(pp_err); return .Some(bad) }
-            if a.try_arg(8u64).is_none() || a.try_arg(9u64).is_none() {
-                zero_opt_out_ptr(pp_sh)
-                zero_opt_out_ptr(pp_err)
-                return .Some(bad)
-            }
-            .Some(hresult_to_rax(d3d10_compile_shader_with_include(
-                mut state, a.rcx, a.rdx, a.r8, a.r9, inc_va, fn_va, prof_va, low_u32(flags), pp_sh, pp_err,
-            )))
+        1u32 => provide { DxcCompileHook.Unavailable } {
+            .Some(dispatch_compile_shader_slot(mut state, a))
         }
         2u32 => .Some(hresult_to_rax(d3d10_create_blob(mut state, a.rcx, a.rdx)))
         3u32 => {
@@ -586,6 +607,18 @@ pub fn dispatch_va_with_d3d11_surface(
 }
 
 /// Dispatch a D3D10 export or COM vtable call at default `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// backed by `d11`, preserving `xmm0..xmm3` and using active `DxgiSurfaceHook`, `IncludeHook`,
+/// and optional `DxcCompileHook`.
+pub fn dispatch_va_with_d3d11_dxc(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    va: u64,
+    args: win32_d3d11.Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook, IncludeHook, DxcCompileHook } {
+    dispatch_va_with_d3d11_at_dxc(mut d10, mut d11, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Dispatch a D3D10 export or COM vtable call at default `(DISPATCH_BASE, DISPATCH_STRIDE)`
 /// backed by `d11`, preserving `xmm0..xmm3` and using active `DxgiSurfaceHook` and `IncludeHook`.
 pub fn dispatch_va_with_d3d11_hooks(
     mut d10: D3d10State,
@@ -620,6 +653,21 @@ pub fn dispatch_va_with_d3d11_at_hooks(
     va: u64,
     args: win32_d3d11.Win64Args,
 ) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook, IncludeHook } {
+    provide { DxcCompileHook.Unavailable } {
+        dispatch_va_with_d3d11_at_dxc(mut d10, mut d11, base, stride, va, args)
+    }
+}
+
+/// Dispatch a D3D10 export or COM vtable call relative to `(base, stride)` backed by `d11`
+/// with active `IncludeHook` and optional `DxcCompileHook` services.
+pub fn dispatch_va_with_d3d11_at_dxc(
+    mut d10: D3d10State,
+    mut d11: win32_d3d11.D3d11State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: win32_d3d11.Win64Args,
+) -> Option<u64> needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys, win32_dxgi.DxgiSurfaceHook, IncludeHook, DxcCompileHook } {
     let a10 = Win64Args.from_host_call(args.rcx, args.rdx, args.r8, args.r9, args.rsp)
     if export_id_from_va(base, stride, va) is .Some(id) {
         let bad = hresult_to_rax(E_INVALIDARG)
@@ -670,7 +718,7 @@ pub fn dispatch_va_with_d3d11_at_hooks(
                 )))
             }
             _ => provide { D3d10DeviceHook.Unsupported } {
-                dispatch_by_id_with_hooks(mut d10, id, a10)
+                dispatch_by_id_with_dxc(mut d10, id, a10)
             }
         }
     }

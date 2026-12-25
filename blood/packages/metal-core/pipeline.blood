@@ -439,6 +439,18 @@ pub fn check_archive_file(archive_path: str) -> u64 needs { std.sys.Fs } fails {
     try { pso_manifest.validate_mtlb_archive_header(hdr.view_of(), st.len)? } catch {
         e => fail metal_core.err_from_manifest(e)
     }
+    let slice_count = std.bytes.load_u32_be(hdr.view_of(), 4u64).to_u64()
+    for i in 0u64..slice_count {
+        let base = 8u64 + i * 20u64
+        let cputype = std.bytes.load_u32_be(hdr.view_of(), base)
+        let off = std.bytes.load_u32_be(hdr.view_of(), base + 8u64).to_u64()
+        let smagic = try { std.sys.Fs.read_exact_at(fd, off, 4u64)? } catch {
+            e => fail metal_core.err_from_io(e)
+        }
+        try { pso_manifest.validate_mtlb_archive_slice_magic(cputype, smagic.view_of())? } catch {
+            e => fail metal_core.err_from_manifest(e)
+        }
+    }
     st.len
 }
 

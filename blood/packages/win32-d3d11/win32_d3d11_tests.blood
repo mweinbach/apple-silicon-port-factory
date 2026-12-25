@@ -1798,3 +1798,115 @@ test "CreatePixelShader packed_filter compat fallback sets DebugFaults profile" 
         assert bad_hr == E_INVALIDARG.to_u64() || bad_hr == DXGI_ERROR_UNSUPPORTED.to_u64()
     }
 }
+
+priv fn build_minimal_dxil_container(
+    kind_raw: u16,
+    major: u8,
+    valid_magic: bool,
+    psv_space: u32,
+    psv_cb_upper: Option<u32>,
+) -> Vec<u8> {
+    let sig_empty: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+    let psv = std.bytes.Bytes.new()
+    port_bytes.append_u32_le(mut psv, 0u32) // info_size = 0
+    if psv_cb_upper is .Some(hi) {
+        port_bytes.append_u32_le(mut psv, 1u32) // count
+        port_bytes.append_u32_le(mut psv, 24u32) // stride
+        port_bytes.append_u32_le(mut psv, 2u32) // CBV
+        port_bytes.append_u32_le(mut psv, psv_space)
+        port_bytes.append_u32_le(mut psv, hi)
+        port_bytes.append_u32_le(mut psv, hi)
+        port_bytes.append_u32_le(mut psv, 13u32)
+        port_bytes.append_u32_le(mut psv, 0u32)
+    } else {
+        port_bytes.append_u32_le(mut psv, 0u32)
+    }
+    let psv_vec = std.bytes.Bytes.into_vec(move psv)
+
+    let dxil = std.bytes.Bytes.new()
+    let pv = (kind_raw.to_u32() << 16) | ((major.to_u32() & 0xFu32) << 4)
+    port_bytes.append_u32_le(mut dxil, pv)
+    port_bytes.append_u32_le(mut dxil, 7u32)
+    dxil.push_bytes(b"DXIL")
+    port_bytes.append_u32_le(mut dxil, 0x100u32)
+    port_bytes.append_u32_le(mut dxil, 16u32) // bitcode offset relative to DXIL magic
+    port_bytes.append_u32_le(mut dxil, 4u32)  // bitcode size
+    if valid_magic {
+        dxil.push_bytes([0x42u8, 0x43u8, 0xC0u8, 0xDEu8])
+    } else {
+        dxil.push_bytes([0u8, 0u8, 0u8, 0u8])
+    }
+    let dxil_vec = std.bytes.Bytes.into_vec(move dxil)
+
+    let off0 = 32u32 + 16u32
+    let off1 = off0 + 8u32 + 8u32
+    let off2 = off1 + 8u32 + 8u32
+    let off3 = off2 + 8u32 + psv_vec.len().to_u32()
+    let total = off3 + 8u32 + dxil_vec.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(total.to_u64())
+    out.push_bytes(b"DXBC")
+    for _ in 0u64..16u64 { out.push_byte(0u8) }
+    port_bytes.append_u32_le(mut out, 1u32)
+    port_bytes.append_u32_le(mut out, total)
+    port_bytes.append_u32_le(mut out, 4u32)
+    port_bytes.append_u32_le(mut out, off0)
+    port_bytes.append_u32_le(mut out, off1)
+    port_bytes.append_u32_le(mut out, off2)
+    port_bytes.append_u32_le(mut out, off3)
+    out.push_bytes(b"ISGN")
+    port_bytes.append_u32_le(mut out, 8u32)
+    out.push_bytes(sig_empty)
+    out.push_bytes(b"OSGN")
+    port_bytes.append_u32_le(mut out, 8u32)
+    out.push_bytes(sig_empty)
+    out.push_bytes(b"PSV0")
+    port_bytes.append_u32_le(mut out, psv_vec.len().to_u32())
+    out.push_bytes(psv_vec.view_of())
+    out.push_bytes(b"DXIL")
+    port_bytes.append_u32_le(mut out, dxil_vec.len().to_u32())
+    out.push_bytes(dxil_vec.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "device_create_{vertex,pixel}_shader_allow_dxil validates SM 6.x DXIL while default rejects" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d11State.new()?
+        defer st.destroy()
+        let (mem, mem_len) = alloc_scratch(4u64)?
+        defer free_scratch(mem, mem_len)
+        let rsp = mem + 0x2000u64
+        let (dev, _, _) = create_default_dev_ctx(mut st, 0u32, mem, rsp)
+        let out_va = mem + 0x100u64
+        let bc_va = mem + 0x400u64
+
+        let vs6 = build_minimal_dxil_container(1u16, 6u8, true, 0u32, .None)
+        for i in 0u64..vs6.len() { port_guest_mem.GuestMemSys.wr_u8(bc_va + i, vs6[i]) }
+        assert device_create_vertex_shader(mut st, dev, bc_va, vs6.len(), 0u64, out_va) == DXGI_ERROR_UNSUPPORTED
+        assert device_create_vertex_shader_allow_dxil(mut st, dev, bc_va, vs6.len(), 0u64, 0u64) == S_FALSE
+        assert device_create_vertex_shader_allow_dxil(mut st, dev, bc_va, vs6.len(), 0u64, out_va) == S_OK
+        let vs_h = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert vs_h != 0u64
+        let _ = com_release(mut st, vs_h)
+
+        let ps6 = build_minimal_dxil_container(0u16, 6u8, true, 0u32, .Some(2u32))
+        for i in 0u64..ps6.len() { port_guest_mem.GuestMemSys.wr_u8(bc_va + i, ps6[i]) }
+        assert device_create_pixel_shader(mut st, dev, bc_va, ps6.len(), 0u64, out_va) == DXGI_ERROR_UNSUPPORTED
+        assert device_create_vertex_shader_allow_dxil(mut st, dev, bc_va, ps6.len(), 0u64, out_va) == E_INVALIDARG
+        assert device_create_pixel_shader_allow_dxil(mut st, dev, bc_va, ps6.len(), 0u64, out_va) == S_OK
+        let ps_h = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert ps_h != 0u64
+        let _ = com_release(mut st, ps_h)
+
+        let bad_magic = build_minimal_dxil_container(1u16, 6u8, false, 0u32, .None)
+        for i in 0u64..bad_magic.len() { port_guest_mem.GuestMemSys.wr_u8(bc_va + i, bad_magic[i]) }
+        assert device_create_vertex_shader_allow_dxil(mut st, dev, bc_va, bad_magic.len(), 0u64, out_va) == E_INVALIDARG
+
+        let bad_ver = build_minimal_dxil_container(1u16, 5u8, true, 0u32, .None)
+        for i in 0u64..bad_ver.len() { port_guest_mem.GuestMemSys.wr_u8(bc_va + i, bad_ver[i]) }
+        assert device_create_vertex_shader_allow_dxil(mut st, dev, bc_va, bad_ver.len(), 0u64, out_va) == E_INVALIDARG
+
+        let bad_space = build_minimal_dxil_container(0u16, 6u8, true, 1u32, .Some(0u32))
+        for i in 0u64..bad_space.len() { port_guest_mem.GuestMemSys.wr_u8(bc_va + i, bad_space[i]) }
+        assert device_create_pixel_shader_allow_dxil(mut st, dev, bc_va, bad_space.len(), 0u64, out_va) == DXGI_ERROR_UNSUPPORTED
+    }
+}
