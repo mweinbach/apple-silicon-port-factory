@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 host layers for `win32_crypt32_core` (slot `0x13`) and
+/// `win32_crypt32_b` (slot `0x14`).
+namespace win32_shard_ntdll
+
+// ---------------------------------------------------------------------------
+// 7. `WaveCrypt32CoreHost` (`win32_crypt32_core`, slot `0x13`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_cc_create_ctx(
+    sym: str,
+    encoding: u32,
+    encoded: u64,
+    len: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 3] = [encoding.to_u64(), encoded, len.to_u64()]
+    let .Some(ctx) = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", sym, a) else {
+        return .Err(WH_ERR_NOT_SUPPORTED)
+    }
+    if ctx != 0u64 { .Ok(ctx) } else { .Err(wh_last_err_or(WH_ERR_INVALID_PARAMETER)) }
+}
+
+priv fn wh_cc_host_bool(ok: bool, err: u32) -> win32_crypt32_core.HostBool {
+    if ok { .Ok } else { .Err(err) }
+}
+
+priv fn wh_sys_store_names_reg(
+    machine: bool,
+) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let root = if machine { WH_HKEY_LOCAL_MACHINE } else { WH_HKEY_CURRENT_USER }
+    let h = match wh_reg_open(root, "Software\\Microsoft\\SystemCertificates", 0u32, WH_KEY_ENUM_SUB_KEYS) {
+        .Ok(v) => v
+        .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return .Ok([])
+        .Err(e) => return .Err(e)
+    }
+    defer { let _ = wh_reg_close(h) }
+    let out: Vec<str> = []
+    let i: u32 = 0u32
+    while i < 4096u32 {
+        match wh_reg_enum_key(h, i) {
+            .Ok((nm, _, _)) => out.push(nm)
+            .Err(WH_ERR_NO_MORE_ITEMS) => break
+            .Err(e) => return .Err(e)
+        }
+        i += 1u32
+    }
+    .Ok(move out)
+}
+
+priv layer WaveCrypt32CoreHost: win32_crypt32_core.Crypt32CoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_readable(addr: u64, len: u64) -> bool { wh_probe(addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { wh_probe(addr, len, true) }
+    fn is_valid_callback(va: u64) -> bool { wh_is_valid_cb(va) }
+    fn call_guest(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        let (rc, r0) = wh_call_guest(fn_va, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Some(r0) } else { .None }
+    }
+    fn now_filetime() -> u64 { wh_now_filetime() ?? 0u64 }
+    fn encode_acp(units: [u16]) -> Option<Vec<u8>> { wh_wide_to_mb(0u32, 0u32, units) }
+
+    fn process_heap_alloc(size: u64) -> Option<u64> { wh_heap_alloc(size, false) }
+    fn process_heap_realloc(ptr: u64, new_size: u64) -> Option<u64> { wh_heap_realloc(ptr, new_size, false) }
+    fn process_heap_free(ptr: u64) -> bool { wh_heap_free(ptr) }
+
+    fn tls_alloc() -> u32 {
+        let empty: [u64; 0] = []
+        wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 0u64, empty) ?? 0xFFFF_FFFFu64)
+    }
+    fn tls_get(index: u32) -> u64 {
+        let a: [u64; 1] = [index.to_u64()]
+        wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 2u64, a) ?? 0u64
+    }
+    fn tls_set(index: u32, value: u64) -> bool {
+        let a: [u64; 2] = [index.to_u64(), value]
+        (wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 3u64, a) ?? 0u64) != 0u64
+    }
+    fn tls_free(index: u32) -> bool {
+        let a: [u64; 1] = [index.to_u64()]
+        (wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_TLS_FLS, 1u64, a) ?? 0u64) != 0u64
+    }
+
+    fn hash_bytes(alg: win32_crypt32_core.DigestAlg, data: [u8]) -> Result<Vec<u8>, u32> {
+        let sa: i32 = match alg {
+            .Md5 => 1i32
+            .Sha1 => 2i32
+            .Sha256 => 3i32
+            .Sha384 => 4i32
+            .Sha512 => 5i32
+            _ => return .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+        }
+        match wh_hash_shim(sa, data) {
+            .Some(d) => .Ok(move d)
+            .None => .Err(WH_ERR_NOT_SUPPORTED)
+        }
+    }
+    fn capi_hash_with_provider(_p: u64, _a: u32, _d: [u8]) -> Result<Vec<u8>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn capi_hash_default(_a: u32, _d: [u8]) -> Result<Vec<u8>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn decrypt_cbc_pkcs7(
+        cipher: win32_crypt32_core.CbcCipher, key: [u8], iv: [u8], ciphertext: [u8],
+    ) -> Result<Vec<u8>, u32> {
+        let want_len: u64 = match cipher {
+            .Aes128 => 16u64
+            .Aes192 => 24u64
+            .Aes256 => 32u64
+            .TripleDes => return .Err(WH_ERR_NOT_SUPPORTED)
+        }
+        if key.len() != want_len { return .Err(WH_ERR_INVALID_PARAMETER) }
+        match wh_aes_cbc_pkcs7_decrypt(key, iv, ciphertext) {
+            .Some(pt) => .Ok(move pt)
+            .None => .Err(0x8009_0005u32)
+        }
+    }
+
+    fn verify_signature(_req: win32_crypt32_core.VerifySigRequest) -> Result<(), u32> {
+        .Err(WH_CRYPT_E_UNKNOWN_ALGO)
+    }
+    fn provider_key_kind(_h: u64, _ks: u32) -> Result<win32_crypt32_core.PublicKeyKind, u32> {
+        .Err(WH_ERR_NOT_SUPPORTED)
+    }
+    fn provider_sign_wire(
+        _h: u64, _ks: u32, _r: bool, _d: win32_crypt32_core.DigestAlg, _data: [u8],
+    ) -> Result<Vec<u8>, u32> {
+        .Err(WH_ERR_NOT_SUPPORTED)
+    }
+
+    fn acquire_default_rsa_aes_context() -> Result<u64, u32> {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        let a: [u64; 5] = [sc.0, 0u64, 0u64, 24u64, 0xF000_0000u64]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "advapi32.dll", "CryptAcquireContextW", a, WH_ERR_NOT_SUPPORTED)
+        if ok { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(err) }
+    }
+    fn release_crypt_context(h_prov: u64) {
+        let a: [u64; 2] = [h_prov, 0u64]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "advapi32.dll", "CryptReleaseContext", a)
+    }
+    fn export_capi_private_key_blob(_h: u64, _ks: u32) -> Result<Vec<u8>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn validate_capi_rsa_private_blob(_b: [u8]) -> bool { false }
+    fn import_capi_private_key(_h: u64, _b: [u8], _f: u32) -> Result<(), u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn decrypt_cek_with_cert(_c: u64, _w: [u8]) -> Result<Vec<u8>, u32> { .Err(WH_CRYPT_E_NO_DECRYPT_CERT) }
+
+    fn dpapi_protect_memory(data_va: u64, len: u32, flags: u32) -> win32_crypt32_core.HostBool {
+        let a: [u64; 3] = [data_va, len.to_u64(), flags.to_u64()]
+        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_DPAPI_SSPI_OP, 2u64, a, WH_ERR_NOT_SUPPORTED)
+        wh_cc_host_bool(ok, err)
+    }
+    fn dpapi_unprotect_memory(data_va: u64, len: u32, flags: u32) -> win32_crypt32_core.HostBool {
+        let a: [u64; 3] = [data_va, len.to_u64(), flags.to_u64()]
+        let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_DPAPI_SSPI_OP, 3u64, a, WH_ERR_NOT_SUPPORTED)
+        wh_cc_host_bool(ok, err)
+    }
+
+    fn registry_hklm_dword(subkey: str, value_name: str) -> Result<Option<u32>, u32> {
+        let h = match wh_reg_open(WH_HKEY_LOCAL_MACHINE, subkey, 0u32, WH_KEY_QUERY_VALUE) {
+            .Ok(v) => v
+            .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return .Ok(.None)
+            .Err(e) => return .Err(e)
+        }
+        defer { let _ = wh_reg_close(h) }
+        match wh_reg_query_value(h, value_name) {
+            .Ok((ty, data)) => {
+                if ty == 4u32 && data.len() >= 4u64 {
+                    .Ok(wh_rd_u32_le(data.view_of(), 0u64))
+                } else {
+                    .Ok(.None)
+                }
+            }
+            .Err(WH_ERR_FILE_NOT_FOUND) => .Ok(.None)
+            .Err(e) => .Err(e)
+        }
+    }
+    fn system_certificate_store_names(machine: bool) -> Result<Vec<str>, u32> {
+        wh_sys_store_names_reg(machine)
+    }
+    fn named_store_extra_names(_loc: u32) -> Vec<str> { [] }
+    fn named_store_enumerate_physical(_s: str, _i: u64, _l: u32, _a: u64, _cb: u64) -> Option<i32> { .None }
+
+    fn oid_encode(_c: win32_crypt32_core.OidEncodeCall) -> Option<i32> { .None }
+    fn oid_format(_c: win32_crypt32_core.OidFormatCall) -> Option<i32> { .None }
+    fn oid_label_override(_g: u32, _o: str) -> Option<str> { .None }
+    fn lookup_spki_raw_der(_v: u64) -> Option<Vec<u8>> { .None }
+
+    fn create_cert_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32> {
+        wh_cc_create_ctx("CertCreateCertificateContext", encoding, encoded, len)
+    }
+    fn create_crl_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32> {
+        wh_cc_create_ctx("CertCreateCRLContext", encoding, encoded, len)
+    }
+    fn create_ctl_context(encoding: u32, encoded: u64, len: u32) -> Result<u64, u32> {
+        wh_cc_create_ctx("CertCreateCTLContext", encoding, encoded, len)
+    }
+    fn enum_certs_in_store(store_h: u64, prev_cert: u64) -> u64 {
+        let a: [u64; 2] = [store_h, prev_cert]
+        wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertEnumCertificatesInStore", a) ?? 0u64
+    }
+    fn dup_cert_context(cert_ctx: u64) -> u64 {
+        let a: [u64; 1] = [cert_ctx]
+        wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertDuplicateCertificateContext", a) ?? 0u64
+    }
+    fn free_cert_context(cert_ctx: u64) {
+        let a: [u64; 1] = [cert_ctx]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateContext", a)
+    }
+    fn cert_eku_property_oids(_c: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn cert_matches_key_for_chain(_c: u64, _ks: u32, _af: Option<u32>) -> bool { false }
+    fn store_crl_bytes(_s: u64) -> Result<Vec<Vec<u8>>, u32> { .Err(WH_ERR_NOT_SUPPORTED) }
+    fn store_certs_der(store_h: u64) -> Vec<Vec<u8>> { wh_cert_enum_der(WH_SLOT_CRYPT32_CORE, store_h) }
+    fn open_pkcs7_store(_e: u32, _p: u64, _f: u32, _i: u64, _l: u32) -> Result<u64, u32> {
+        .Err(WH_ERR_NOT_SUPPORTED)
+    }
+    fn get_message_signer_count(_encoding: u32, input: u64, len: u32) -> Result<i32, u32> {
+        let .Some(der) = wh_read_safe(input, len.to_u64()) else { return .Err(WH_ERR_NOACCESS) }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CERT_CMS_VERIFY)
+        req.subop = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        if port_wave_abi.host_call_bufs(mut req, mut rep, der.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK {
+            .Ok(wh_i32(rep.r0))
+        } else {
+            .Err(0x8009_100Au32)
+        }
+    }
+    fn get_certificate_chain(call: win32_crypt32_core.GetChainCall) -> Result<u64, u32> {
+        let .Some(sc) = wh_scratch_alloc(48u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.zero(sc.0, 48u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, 32u32)
+        let a: [u64; 8] = [
+            call.engine, call.leaf_cert, 0u64, call.extra_store, sc.0 + 16u64, call.flags.to_u64(), 0u64, sc.0,
+        ]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertGetCertificateChain", a, WH_ERR_NOT_SUPPORTED)
+        if ok { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .Err(err) }
+    }
+    fn duplicate_certificate_chain(_c: u64) -> Option<u64> { .None }
+    fn free_certificate_chain(chain_h: u64) {
+        let a: [u64; 1] = [chain_h]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CertFreeCertificateChain", a)
+    }
+    fn chain_element_certs_der(_c: u64) -> Option<Vec<Vec<u8>>> { .None }
+    fn sign_message_cms(call: win32_crypt32_core.SignMsgCall) -> win32_crypt32_core.HostBool {
+        let a: [u64; 7] = [
+            call.sign_para, call.detached.cast_unsigned().to_u64(), call.to_be_signed_count.to_u64(),
+            call.to_be_signed_ptrs, call.to_be_signed_sizes, call.out_blob, call.out_size_ptr,
+        ]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CryptSignMessage", a, WH_ERR_NOT_SUPPORTED)
+        wh_cc_host_bool(ok, err)
+    }
+    fn encrypt_message_cms(call: win32_crypt32_core.EncryptMsgCall) -> win32_crypt32_core.HostBool {
+        let a: [u64; 7] = [
+            call.encrypt_para, call.recipient_count.to_u64(), call.recipient_certs,
+            call.plain_ptr, call.plain_len.to_u64(), call.out_blob, call.out_size_ptr,
+        ]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CryptEncryptMessage", a, WH_ERR_NOT_SUPPORTED)
+        wh_cc_host_bool(ok, err)
+    }
+    fn verify_message_signature(call: win32_crypt32_core.VerifyMsgCall) -> win32_crypt32_core.HostBool {
+        let a: [u64; 7] = [
+            call.verify_para, call.signer_index.to_u64(), call.signed_blob, call.signed_len.to_u64(),
+            call.decoded_ptr, call.decoded_size_ptr, call.signer_cert_out,
+        ]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_CORE, "crypt32.dll", "CryptVerifyMessageSignature", a, WH_ERR_NOT_SUPPORTED)
+        wh_cc_host_bool(ok, err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `WaveCrypt32BHost` (`win32_crypt32_b`, slot `0x14`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_cb_status(ok: bool, err: u32) -> win32_crypt32_b.HostStatus {
+    if ok { win32_crypt32_b.HostStatus.success() } else { win32_crypt32_b.HostStatus.fail(err) }
+}
+
+priv fn wh_cb_u64_out(
+    dll: str,
+    sym: str,
+    args_before_out: [u64],
+) -> win32_crypt32_b.HostU64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
+    let full: Vec<u64> = Vec.with_capacity(args_before_out.len() + 1u64)
+    for x in args_before_out { full.push(x) }
+    full.push(sc.0)
+    let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, dll, sym, full.view_of(), WH_ERR_NOT_SUPPORTED)
+    if ok { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(err) }
+}
+
+priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_readable(addr: u64, len: u64) -> bool { wh_probe(addr, len, false) }
+    fn is_writable(addr: u64, len: u64) -> bool { wh_probe(addr, len, true) }
+    fn is_valid_callback(va: u64) -> bool { wh_is_valid_cb(va) }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Option<u64> {
+        let a: [u64; 4] = [a0, a1, a2, a3]
+        let (rc, r0) = wh_call_guest(fn_va, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Some(r0) } else { .None }
+    }
+    fn heap_alloc_size(addr: u64) -> Option<u64> { wh_heap_size(addr) }
+    fn current_tid() -> u32 { wh_pid_tid().1 }
+    fn now_filetime() -> u64 { wh_now_filetime() ?? 0u64 }
+
+    fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>> { wh_hash_shim(wh_calg_to_shim(alg), data) }
+    fn random_bytes(len: u32) -> Option<Vec<u8>> { wh_random_bytes(len.to_u64()) }
+    fn verify_cert_signature(_s: [u8], _i: [u8]) -> Option<bool> { .None }
+
+    fn capi_acquire_context(
+        has_container: bool, container: str, has_prov_name: bool, prov_name: str, prov_type: u32, flags: u32,
+    ) -> win32_crypt32_b.HostU64 {
+        let ce: Vec<u8> = if has_container { win32_rt_base.utf8_to_utf16le_z(container) } else { [] }
+        let pe: Vec<u8> = if has_prov_name { win32_rt_base.utf8_to_utf16le_z(prov_name) } else { [] }
+        let .Some(sc) = wh_scratch_alloc(16u64 + ce.len() + pe.len()) else {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        let c_va = if has_container { sc.0 + 16u64 } else { 0u64 }
+        let p_va = if has_prov_name { sc.0 + 16u64 + ce.len() } else { 0u64 }
+        if !wh_stage_bytes(sc.0 + 16u64, ce.view_of()) || !wh_stage_bytes(sc.0 + 16u64 + ce.len(), pe.view_of()) {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOACCESS)
+        }
+        let a: [u64; 5] = [sc.0, c_va, p_va, prov_type.to_u64(), flags.to_u64()]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptAcquireContextW", a, WH_ERR_NOT_SUPPORTED)
+        if ok { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(err) }
+    }
+    fn capi_context_add_ref(hprov: u64) -> win32_crypt32_b.HostStatus {
+        let a: [u64; 3] = [hprov, 0u64, 0u64]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptContextAddRef", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(ok, err)
+    }
+    fn capi_release_context(hprov: u64) -> win32_crypt32_b.HostStatus {
+        let a: [u64; 2] = [hprov, 0u64]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptReleaseContext", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(ok, err)
+    }
+    fn capi_gen_key(hprov: u64, algid: u32, flags: u32) -> win32_crypt32_b.HostU64 {
+        let a: [u64; 3] = [hprov, algid.to_u64(), flags.to_u64()]
+        wh_cb_u64_out("advapi32.dll", "CryptGenKey", a)
+    }
+    fn capi_get_user_key(hprov: u64, key_spec: u32) -> win32_crypt32_b.HostU64 {
+        let a: [u64; 2] = [hprov, key_spec.to_u64()]
+        wh_cb_u64_out("advapi32.dll", "CryptGetUserKey", a)
+    }
+    fn capi_export_public_key(hkey: u64) -> win32_crypt32_b.HostBytes {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 6] = [hkey, 0u64, 6u64, 0u64, 0u64, sc.0]
+        let (ok0, e0) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptExportKey", q, WH_ERR_NOT_SUPPORTED)
+        if !ok0 { return win32_crypt32_b.HostBytes.fail(e0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 || need > 65536u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_INVALID_PARAMETER) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let g: [u64; 6] = [hkey, 0u64, 6u64, 0u64, ob.0, sc.0]
+        let (ok1, e1) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptExportKey", g, WH_ERR_NOT_SUPPORTED)
+        if !ok1 { return win32_crypt32_b.HostBytes.fail(e1) }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, got))
+    }
+    fn capi_destroy_key(hkey: u64) -> win32_crypt32_b.HostStatus {
+        let a: [u64; 1] = [hkey]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptDestroyKey", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(ok, err)
+    }
+    fn capi_get_prov_param(hprov: u64, param: u32) -> win32_crypt32_b.HostBytes {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 5] = [hprov, param.to_u64(), 0u64, sc.0, 0u64]
+        let (ok0, e0) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptGetProvParam", q, WH_ERR_NOT_SUPPORTED)
+        if !ok0 { return win32_crypt32_b.HostBytes.fail(e0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need > 65536u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(ob) = wh_scratch_alloc(std.num.max(need, 1u64)) else {
+            return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(ob)
+        let g: [u64; 5] = [hprov, param.to_u64(), ob.0, sc.0, 0u64]
+        let (ok1, e1) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptGetProvParam", g, WH_ERR_NOT_SUPPORTED)
+        if !ok1 { return win32_crypt32_b.HostBytes.fail(e1) }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, got))
+    }
+    fn capi_set_prov_param(hprov: u64, param: u32, data_va: u64, flags: u32) -> win32_crypt32_b.HostStatus {
+        let a: [u64; 4] = [hprov, param.to_u64(), data_va, flags.to_u64()]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptSetProvParam", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(ok, err)
+    }
+    fn capi_sign_hash(hprov: u64, algid: u32, key_spec: u32, data: [u8]) -> win32_crypt32_b.HostBytes {
+        let .Some(sc) = wh_scratch_alloc(32u64 + data.len()) else {
+            return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        let ca: [u64; 5] = [hprov, algid.to_u64(), 0u64, 0u64, sc.0]
+        let (okc, ec) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptCreateHash", ca, WH_ERR_NOT_SUPPORTED)
+        if !okc { return win32_crypt32_b.HostBytes.fail(ec) }
+        let hh = port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        defer {
+            let da: [u64; 1] = [hh]
+            let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptDestroyHash", da)
+        }
+        if !data.is_empty() {
+            if !wh_stage_bytes(sc.0 + 32u64, data) { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOACCESS) }
+            let ha: [u64; 4] = [hh, sc.0 + 32u64, data.len(), 0u64]
+            let (okh, eh) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptHashData", ha, WH_ERR_NOT_SUPPORTED)
+            if !okh { return win32_crypt32_b.HostBytes.fail(eh) }
+        }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 0u32)
+        let s0: [u64; 6] = [hh, key_spec.to_u64(), 0u64, 0u64, 0u64, sc.0 + 8u64]
+        let (oks0, es0) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptSignHashW", s0, WH_ERR_NOT_SUPPORTED)
+        if !oks0 { return win32_crypt32_b.HostBytes.fail(es0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).to_u64()
+        if need == 0u64 || need > 65536u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_INVALID_PARAMETER) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let s1: [u64; 6] = [hh, key_spec.to_u64(), 0u64, 0u64, ob.0, sc.0 + 8u64]
+        let (oks1, es1) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "advapi32.dll", "CryptSignHashW", s1, WH_ERR_NOT_SUPPORTED)
+        if !oks1 { return win32_crypt32_b.HostBytes.fail(es1) }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).to_u64(), need)
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, got))
+    }
+    fn capi_system_store_names(machine: bool) -> win32_crypt32_b.HostStrings {
+        match wh_sys_store_names_reg(machine) {
+            .Ok(items) => win32_crypt32_b.HostStrings.success(move items)
+            .Err(e) => win32_crypt32_b.HostStrings.fail(e)
+        }
+    }
+
+    fn ncrypt_is_key_handle(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        (wh_call_ext_safe(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptIsKeyHandle", a) ?? 0u64) != 0u64
+    }
+    fn ncrypt_retain_key(_handle: u64) -> bool { false }
+    fn ncrypt_free_object(handle: u64) -> win32_crypt32_b.HostStatus {
+        let a: [u64; 1] = [handle]
+        let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptFreeObject", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(st == 0u32, st)
+    }
+    fn ncrypt_open_storage_provider(has_name: bool, name: str) -> win32_crypt32_b.HostU64 {
+        let ne: Vec<u8> = if has_name { win32_rt_base.utf8_to_utf16le_z(name) } else { [] }
+        let .Some(sc) = wh_scratch_alloc(16u64 + ne.len()) else {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        let n_va = if has_name { sc.0 + 16u64 } else { 0u64 }
+        if !wh_stage_bytes(sc.0 + 16u64, ne.view_of()) { return win32_crypt32_b.HostU64.fail(WH_ERR_NOACCESS) }
+        let a: [u64; 3] = [sc.0, n_va, 0u64]
+        let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptOpenStorageProvider", a, WH_ERR_NOT_SUPPORTED)
+        if st == 0u32 { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(st) }
+    }
+    fn ncrypt_open_key(hprov: u64, name: str, flags: u32) -> win32_crypt32_b.HostU64 {
+        let ne = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = wh_scratch_alloc(16u64 + ne.len()) else {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        if !wh_stage_bytes(sc.0 + 16u64, ne.view_of()) { return win32_crypt32_b.HostU64.fail(WH_ERR_NOACCESS) }
+        let a: [u64; 5] = [hprov, sc.0, sc.0 + 16u64, 0u64, flags.to_u64()]
+        let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptOpenKey", a, WH_ERR_NOT_SUPPORTED)
+        if st == 0u32 { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(st) }
+    }
+    fn ncrypt_export_public_blob(hkey: u64) -> win32_crypt32_b.HostBytes {
+        let te = win32_rt_base.utf8_to_utf16le_z("PUBLICBLOB")
+        let .Some(sc) = wh_scratch_alloc(32u64 + te.len()) else {
+            return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        if !wh_stage_bytes(sc.0 + 32u64, te.view_of()) { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOACCESS) }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 8] = [hkey, 0u64, sc.0 + 32u64, 0u64, 0u64, 0u64, sc.0, 0u64]
+        let st0 = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptExportKey", q, WH_ERR_NOT_SUPPORTED)
+        if st0 != 0u32 { return win32_crypt32_b.HostBytes.fail(st0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 || need > 65536u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_INVALID_PARAMETER) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let g: [u64; 8] = [hkey, 0u64, sc.0 + 32u64, 0u64, ob.0, need, sc.0, 0u64]
+        let st1 = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptExportKey", g, WH_ERR_NOT_SUPPORTED)
+        if st1 != 0u32 { return win32_crypt32_b.HostBytes.fail(st1) }
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)))
+    }
+    fn ncrypt_key_name(hkey: u64) -> win32_crypt32_b.HostKeyName {
+        let pe = win32_rt_base.utf8_to_utf16le_z("Name")
+        let .Some(sc) = wh_scratch_alloc(1024u64) else {
+            return win32_crypt32_b.HostKeyName { ok: false, has_name: false, name: "", machine: false }
+        }
+        defer wh_scratch_free(sc)
+        if !wh_stage_bytes(sc.0 + 16u64, pe.view_of()) {
+            return win32_crypt32_b.HostKeyName { ok: false, has_name: false, name: "", machine: false }
+        }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let a: [u64; 6] = [hkey, sc.0 + 16u64, sc.0 + 64u64, 960u64, sc.0, 0u64]
+        if wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptGetProperty", a, WH_ERR_NOT_SUPPORTED) != 0u32 {
+            return win32_crypt32_b.HostKeyName { ok: false, has_name: false, name: "", machine: false }
+        }
+        let nm = wh_read_utf16z_raw(sc.0 + 64u64, 480u64)
+        win32_crypt32_b.HostKeyName { ok: true, has_name: !nm.is_empty(), name: nm, machine: false }
+    }
+    fn ncrypt_sign_hash(hkey: u64, hash_alg_name: str, digest: [u8], pkcs1: bool) -> win32_crypt32_b.HostBytes {
+        let ae = win32_rt_base.utf8_to_utf16le_z(hash_alg_name)
+        let .Some(sc) = wh_scratch_alloc(32u64 + ae.len() + digest.len()) else {
+            return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+        }
+        defer wh_scratch_free(sc)
+        let alg_va = sc.0 + 32u64
+        let dig_va = alg_va + ae.len()
+        if !wh_stage_bytes(alg_va, ae.view_of()) || !wh_stage_bytes(dig_va, digest) {
+            return win32_crypt32_b.HostBytes.fail(WH_ERR_NOACCESS)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, alg_va)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, 0u32)
+        let pad_va = if pkcs1 { sc.0 + 8u64 } else { 0u64 }
+        let fl: u64 = if pkcs1 { 2u64 } else { 0u64 }
+        let q: [u64; 8] = [hkey, pad_va, dig_va, digest.len(), 0u64, 0u64, sc.0, fl]
+        let st0 = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptSignHash", q, WH_ERR_NOT_SUPPORTED)
+        if st0 != 0u32 { return win32_crypt32_b.HostBytes.fail(st0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 || need > 65536u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_INVALID_PARAMETER) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let g: [u64; 8] = [hkey, pad_va, dig_va, digest.len(), ob.0, need, sc.0, fl]
+        let st1 = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "ncrypt.dll", "NCryptSignHash", g, WH_ERR_NOT_SUPPORTED)
+        if st1 != 0u32 { return win32_crypt32_b.HostBytes.fail(st1) }
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)))
+    }
+
+    fn msasn1_create_encoder(module_va: u64) -> win32_crypt32_b.HostU64 {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        let a: [u64; 5] = [module_va, sc.0, 0u64, 0u64, 0u64]
+        let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "msasn1.dll", "ASN1_CreateEncoder", a, WH_ERR_NOT_SUPPORTED)
+        if st == 0u32 { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(st) }
+    }
+    fn msasn1_close_encoder(enc_va: u64) {
+        let a: [u64; 1] = [enc_va]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "msasn1.dll", "ASN1_CloseEncoder", a)
+    }
+    fn msasn1_create_decoder(module_va: u64) -> win32_crypt32_b.HostU64 {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        let a: [u64; 6] = [module_va, sc.0, 0u64, 0u64, 0u64, 0u64]
+        let st = wh_call_ext_u32(WH_SLOT_CRYPT32_B, "msasn1.dll", "ASN1_CreateDecoder", a, WH_ERR_NOT_SUPPORTED)
+        if st == 0u32 { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(st) }
+    }
+    fn msasn1_close_decoder(dec_va: u64) {
+        let a: [u64; 1] = [dec_va]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "msasn1.dll", "ASN1_CloseDecoder", a)
+    }
+
+    fn file_open_read(win_path: str) -> win32_crypt32_b.HostU64 {
+        match wh_file_open_w(win_path, 0x8000_0000u32, 7u32, 3u32, 0x80u32) {
+            .Ok(h) => win32_crypt32_b.HostU64.success(h)
+            .Err(e) => win32_crypt32_b.HostU64.fail(e)
+        }
+    }
+    fn file_close(handle: u64) { let _ = wh_handle_close(handle) }
+    fn file_info(handle: u64) -> win32_crypt32_b.HostFileInfo {
+        let ft = wh_file_type(handle)
+        if ft == 0u32 { return win32_crypt32_b.HostFileInfo.fail(WH_ERR_INVALID_HANDLE) }
+        let wp = if ft == 1u32 { wh_file_final_path(handle) ?? "" } else { "" }
+        let attrs = if wp.is_empty() { 0u32 } else { wh_file_attrs_w(wp) }
+        let is_dir = attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) != 0u32
+        win32_crypt32_b.HostFileInfo {
+            ok: true
+            err: 0u32
+            is_disk: ft == 1u32
+            is_file: ft == 1u32 && !is_dir
+            is_overlapped: false
+            delete_on_close: false
+            access: 0x8000_0000u32
+            attributes: if attrs == 0xFFFF_FFFFu32 { 0u32 } else { attrs }
+            len: wh_file_size(handle) ?? 0u64
+            win_path: wp
+        }
+    }
+    fn file_read_at(handle: u64, offset: u64, len: u64) -> win32_crypt32_b.HostBytes {
+        match wh_file_read_at(handle, offset, len) {
+            .Ok(b) => win32_crypt32_b.HostBytes.success(move b)
+            .Err(e) => win32_crypt32_b.HostBytes.fail(e)
+        }
+    }
+    fn file_resolve_absolute(win_path: str) -> Option<str> { .Some(wh_full_path_w(win_path) ?? win_path.clone()) }
+    fn sip_load(guid_lo: u64, guid_hi: u64, flags: u32, cb_size: u32) -> win32_crypt32_b.HostSipDispatch {
+        let .Some(sc) = wh_scratch_alloc(80u64) else {
+            return win32_crypt32_b.HostSipDispatch { ok: false, err: WH_ERR_NOT_ENOUGH_MEMORY }
+        }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0u64, guid_lo)
+        port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, guid_hi)
+        let di = sc.0 + 16u64
+        port_guest_mem.GuestMemSys.zero(di, 56u64)
+        port_guest_mem.GuestMemSys.wr_u32(di + 0u64, cb_size)
+        let a: [u64; 3] = [sc.0, flags.to_u64(), di]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptSIPLoad", a, WH_TRUST_E_FORM_UNKNOWN)
+        if !ok { return win32_crypt32_b.HostSipDispatch { ok: false, err } }
+        win32_crypt32_b.HostSipDispatch {
+            ok: true
+            err: 0u32
+            h_sip: port_guest_mem.GuestMemSys.rd_u64(di + 8u64)
+            pf_get: port_guest_mem.GuestMemSys.rd_u64(di + 16u64)
+            pf_put: port_guest_mem.GuestMemSys.rd_u64(di + 24u64)
+            pf_create: port_guest_mem.GuestMemSys.rd_u64(di + 32u64)
+            pf_verify: port_guest_mem.GuestMemSys.rd_u64(di + 40u64)
+            pf_remove: port_guest_mem.GuestMemSys.rd_u64(di + 48u64)
+        }
+    }
+
+    fn crypt_encode_object(encoding: u32, struct_type_va: u64, info_va: u64) -> win32_crypt32_b.HostBytes {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 5] = [encoding.to_u64(), struct_type_va, info_va, 0u64, sc.0]
+        let (ok0, e0) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptEncodeObject", q, WH_ERR_NOT_SUPPORTED)
+        if !ok0 { return win32_crypt32_b.HostBytes.fail(e0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 { return win32_crypt32_b.HostBytes.success([]) }
+        if need > 1_048_576u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let g: [u64; 5] = [encoding.to_u64(), struct_type_va, info_va, ob.0, sc.0]
+        let (ok1, e1) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptEncodeObject", g, WH_ERR_NOT_SUPPORTED)
+        if !ok1 { return win32_crypt32_b.HostBytes.fail(e1) }
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)))
+    }
+    fn crypt_msg_open_decode(encoding: u32, data: [u8]) -> win32_crypt32_b.HostU64 {
+        let oa: [u64; 6] = [encoding.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64]
+        let .Some(hm) = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgOpenToDecode", oa) else {
+            return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_SUPPORTED)
+        }
+        if hm == 0u64 { return win32_crypt32_b.HostU64.fail(wh_last_err_or(WH_ERR_INVALID_PARAMETER)) }
+        if !data.is_empty() {
+            let .Some(sc) = wh_scratch_alloc(data.len()) else {
+                let ca: [u64; 1] = [hm]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgClose", ca)
+                return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+            }
+            defer wh_scratch_free(sc)
+            if !wh_stage_bytes(sc.0, data) {
+                let ca: [u64; 1] = [hm]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgClose", ca)
+                return win32_crypt32_b.HostU64.fail(WH_ERR_NOACCESS)
+            }
+            let ua: [u64; 4] = [hm, sc.0, data.len(), 1u64]
+            let (oku, eu) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgUpdate", ua, WH_ERR_INVALID_PARAMETER)
+            if !oku {
+                let ca: [u64; 1] = [hm]
+                let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgClose", ca)
+                return win32_crypt32_b.HostU64.fail(eu)
+            }
+        }
+        win32_crypt32_b.HostU64.success(hm)
+    }
+    fn crypt_msg_has(_hmsg: u64) -> bool { false }
+    fn crypt_msg_close(hmsg: u64) {
+        let a: [u64; 1] = [hmsg]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgClose", a)
+    }
+    fn crypt_msg_get_and_verify_signer(
+        hmsg: u64, signer_count: u32, signer_stores_va: u64, flags: u32,
+    ) -> win32_crypt32_b.HostSignerResult {
+        let .Some(sc) = wh_scratch_alloc(16u64) else {
+            return win32_crypt32_b.HostSignerResult { ok: false, err: WH_ERR_NOT_ENOUGH_MEMORY }
+        }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.zero(sc.0, 16u64)
+        let a: [u64; 6] = [hmsg, signer_count.to_u64(), signer_stores_va, flags.to_u64(), sc.0, sc.0 + 8u64]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CryptMsgGetAndVerifySigner", a, 0x8009_200Eu32)
+        if !ok { return win32_crypt32_b.HostSignerResult { ok: false, err } }
+        win32_crypt32_b.HostSignerResult {
+            ok: true
+            err: 0u32
+            signer_cert_va: port_guest_mem.GuestMemSys.rd_u64(sc.0)
+            signer_index: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64)
+        }
+    }
+    fn ext_cert_free(ctx_va: u64) {
+        let a: [u64; 1] = [ctx_va]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertFreeCertificateContext", a)
+    }
+    fn ext_cert_create(encoding: u32, der: [u8]) -> win32_crypt32_b.HostU64 {
+        let ctx = wh_cert_create_ctx_bytes(WH_SLOT_CRYPT32_B, encoding, der)
+        if ctx != 0u64 { win32_crypt32_b.HostU64.success(ctx) } else { win32_crypt32_b.HostU64.fail(wh_last_err_or(WH_ERR_NOT_SUPPORTED)) }
+    }
+    fn ext_cert_get_prop(ctx_va: u64, prop_id: u32) -> win32_crypt32_b.HostBytes {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+        let q: [u64; 4] = [ctx_va, prop_id.to_u64(), 0u64, sc.0]
+        let (ok0, e0) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertGetCertificateContextProperty", q, WH_CRYPT_E_NOT_FOUND)
+        if !ok0 { return win32_crypt32_b.HostBytes.fail(e0) }
+        let need = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if need == 0u64 { return win32_crypt32_b.HostBytes.success([]) }
+        if need > 1_048_576u64 { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        let .Some(ob) = wh_scratch_alloc(need) else { return win32_crypt32_b.HostBytes.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(ob)
+        let g: [u64; 4] = [ctx_va, prop_id.to_u64(), ob.0, sc.0]
+        let (ok1, e1) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertGetCertificateContextProperty", g, WH_CRYPT_E_NOT_FOUND)
+        if !ok1 { return win32_crypt32_b.HostBytes.fail(e1) }
+        win32_crypt32_b.HostBytes.success(wh_read_raw_vec(ob.0, std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), need)))
+    }
+    fn ext_cert_set_prop(ctx_va: u64, prop_id: u32, is_delete: bool, data: [u8]) -> win32_crypt32_b.HostStatus {
+        let sc: (u64, u64) = (0u64, 0u64)
+        defer wh_scratch_free(sc)
+        let val_va: u64 = if is_delete {
+            0u64
+        } else {
+            let .Some(buf) = wh_scratch_alloc(16u64 + data.len()) else {
+                return win32_crypt32_b.HostStatus.fail(WH_ERR_NOT_ENOUGH_MEMORY)
+            }
+            sc = buf
+            if !wh_stage_bytes(sc.0 + 16u64, data) { return win32_crypt32_b.HostStatus.fail(WH_ERR_NOACCESS) }
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, data.len().to_u32())
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, sc.0 + 16u64)
+            sc.0
+        }
+        let a: [u64; 4] = [ctx_va, prop_id.to_u64(), 0u64, val_va]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertSetCertificateContextProperty", a, WH_ERR_NOT_SUPPORTED)
+        wh_cb_status(ok, err)
+    }
+    fn ext_cert_add_to_store(store: u64, ctx_va: u64, disposition: u32) -> win32_crypt32_b.HostU64 {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_crypt32_b.HostU64.fail(WH_ERR_NOT_ENOUGH_MEMORY) }
+        defer wh_scratch_free(sc)
+        let a: [u64; 4] = [store, ctx_va, disposition.to_u64(), sc.0]
+        let (ok, err) = wh_call_ext_bool(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertAddCertificateContextToStore", a, WH_ERR_NOT_SUPPORTED)
+        if ok { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(err) }
+    }
+    fn ext_cert_is_read_only(_ctx_va: u64) -> bool { false }
+    // `0x14` owns `CertDuplicateStore`; fail closed instead of self-reentering.
+    fn ext_store_duplicate(_store: u64) -> bool { false }
+    fn ext_store_close(store: u64) {
+        let a: [u64; 2] = [store, 0u64]
+        let _ = wh_call_ext_safe(WH_SLOT_CRYPT32_B, "crypt32.dll", "CertCloseStore", a)
+    }
+}

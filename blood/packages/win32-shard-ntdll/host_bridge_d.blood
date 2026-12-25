@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 host layers for `win32_advapi32_a` (slot `0x06`) and
+/// `win32_advapi32_b` (slot `0x07`).
+namespace win32_shard_ntdll
+
+// ---------------------------------------------------------------------------
+// 5. `WaveAdvapi32AHost` (`win32_advapi32_a`, slot `0x06`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_aa_call_kb_u32(
+    name: str,
+    args: [u64],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_advapi32_a.HostError } {
+    let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "kernelbase.dll", name, args) else {
+        fail .Unavailable
+    }
+    if r0 != 0u64 { 0u32 } else { wh_last_err_or(WH_ERR_NOT_SUPPORTED) }
+}
+
+priv layer WaveAdvapi32AHost: win32_advapi32_a.Advapi32AHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn reg_open_key(hkey: u64, sub: str, opts: u32, sam: u32) -> u64 fails { win32_advapi32_a.HostError } {
+        match wh_reg_open(hkey, sub, opts, sam) {
+            .Ok(h) => h
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_create_key(
+        hkey: u64, sub: str, class_name: str, opts: u32, sam: u32, inherit_volatile: bool,
+    ) -> (u64, u32) fails { win32_advapi32_a.HostError } {
+        let eff_opts = if inherit_volatile { opts | 1u32 } else { opts }
+        match wh_reg_create(hkey, sub, class_name, eff_opts, sam) {
+            .Ok(pair) => pair
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_close_key(hkey: u64) -> u32 fails { win32_advapi32_a.HostError } {
+        wh_reg_close(hkey)
+    }
+    fn reg_duplicate_for_override(hkey: u64) -> u64 fails { win32_advapi32_a.HostError } {
+        match wh_reg_open(hkey, "", 0u32, WH_MAXIMUM_ALLOWED) {
+            .Ok(h) => h
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_validate_key(hkey: u64, required_access: u32) -> u32 fails { win32_advapi32_a.HostError } {
+        wh_reg_validate(hkey, required_access)
+    }
+    fn reg_query_value(hkey: u64, name: str) -> win32_advapi32_a.HostRegValue fails { win32_advapi32_a.HostError } {
+        match wh_reg_query_value(hkey, name) {
+            .Ok((ty, data)) => win32_advapi32_a.HostRegValue { ty, data: move data }
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_set_value(hkey: u64, name: str, ty: u32, data: [u8]) -> u32 fails { win32_advapi32_a.HostError } {
+        wh_reg_set_value(hkey, name, ty, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 fails { win32_advapi32_a.HostError } {
+        wh_reg_delete_value(hkey, name)
+    }
+    fn reg_delete_key(hkey: u64, sub: str, sam: u32) -> u32 fails { win32_advapi32_a.HostError } {
+        wh_reg_delete_key(hkey, sub, sam)
+    }
+    fn reg_enum_key(hkey: u64, index: u32) -> win32_advapi32_a.HostRegSubkey fails { win32_advapi32_a.HostError } {
+        match wh_reg_enum_key(hkey, index) {
+            .Ok((name, class_name, last_write_filetime)) => win32_advapi32_a.HostRegSubkey {
+                name
+                class_name
+                last_write_filetime
+            }
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_enum_value(
+        hkey: u64, index: u32,
+    ) -> win32_advapi32_a.HostRegNamedValue fails { win32_advapi32_a.HostError } {
+        match wh_reg_enum_value(hkey, index) {
+            .Ok((name, ty, data)) => win32_advapi32_a.HostRegNamedValue { name, ty, data: move data }
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_query_info(hkey: u64) -> win32_advapi32_a.HostRegKeyInfo fails { win32_advapi32_a.HostError } {
+        match wh_reg_query_info(hkey) {
+            .Ok(i) => win32_advapi32_a.HostRegKeyInfo {
+                class_name: i.class_name
+                subkeys: i.subkeys
+                max_subkey_len: i.max_subkey
+                max_class_len: i.max_class
+                values: i.values
+                max_value_name_len: i.max_val_name
+                max_value_data_len: i.max_val_data
+                last_write_filetime: i.last_write
+            }
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn reg_rename_key(_h: u64, _s: Option<str>, _nn: str) -> u32 fails { win32_advapi32_a.HostError } {
+        fail .Win32 { code: WH_ERR_NOT_SUPPORTED }
+    }
+    // `win32_registry` has no predef-key override table; overrides remain in `Advapi32AState`.
+    fn reg_note_override(_r: u64) {}
+
+    fn has_privilege(_luid: u32) -> bool fails { win32_advapi32_a.HostError } { fail .Unavailable }
+    fn token_check_query(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
+        let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 2u64, 0u16, token, 0u64, 0u64, 0u64)
+        if rc != port_wave_abi.WAVE_HOST_OK { fail .Unavailable }
+        if rep.r0 != 0u64 { 0u32 } else { WH_ERR_INVALID_HANDLE }
+    }
+    fn token_open_thread(
+        thread_handle: u64, access: u32, open_as_self: bool,
+    ) -> u64 fails { win32_advapi32_a.HostError } {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
+        defer wh_scratch_free(sc)
+        let a: [u64; 4] = [thread_handle, access.to_u64(), if open_as_self { 1u64 } else { 0u64 }, sc.0]
+        let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "kernelbase.dll", "OpenThreadToken", a) else {
+            fail .Unavailable
+        }
+        if r0 != 0u64 {
+            port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        } else {
+            fail .Win32 { code: wh_last_err_or(WH_ERR_INVALID_HANDLE) }
+        }
+    }
+    fn token_duplicate_ex(
+        existing: u64, access: u32, imp_level: u32, token_type: u32,
+    ) -> u64 fails { win32_advapi32_a.HostError } {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
+        defer wh_scratch_free(sc)
+        let a: [u64; 6] = [existing, access.to_u64(), 0u64, imp_level.to_u64(), token_type.to_u64(), sc.0]
+        let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "kernelbase.dll", "DuplicateTokenEx", a) else {
+            fail .Unavailable
+        }
+        if r0 != 0u64 {
+            port_guest_mem.GuestMemSys.rd_u64(sc.0)
+        } else {
+            fail .Win32 { code: wh_last_err_or(WH_ERR_INVALID_HANDLE) }
+        }
+    }
+    fn token_impersonate_logged_on(token: u64) -> u32 fails { win32_advapi32_a.HostError } {
+        let a: [u64; 1] = [token]
+        wh_aa_call_kb_u32("ImpersonateLoggedOnUser", a)?
+    }
+    fn token_impersonate_named_pipe(pipe_handle: u64) -> u32 fails { win32_advapi32_a.HostError } {
+        let a: [u64; 1] = [pipe_handle]
+        wh_aa_call_kb_u32("ImpersonateNamedPipeClient", a)?
+    }
+    fn token_revert_to_self() -> u32 fails { win32_advapi32_a.HostError } {
+        let empty: [u64; 0] = []
+        wh_aa_call_kb_u32("RevertToSelf", empty)?
+    }
+    fn token_restricted_sids(_t: u64) -> Vec<Vec<u8>> fails { win32_advapi32_a.HostError } { fail .Unavailable }
+    fn lookup_account_sid(name: str) -> Option<Vec<u8>> {
+        let enc = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = wh_scratch_alloc(1024u64 + enc.len()) else { return .None }
+        defer wh_scratch_free(sc)
+        let name_va = sc.0 + 1024u64
+        if !wh_stage_bytes(name_va, enc.view_of()) { return .None }
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 0u64, 128u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 256u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 0u32)
+        let sid_va = sc.0 + 16u64
+        let dom_va = sc.0 + 160u64
+        let a: [u64; 7] = [0u64, name_va, sid_va, sc.0 + 0u64, dom_va, sc.0 + 4u64, sc.0 + 8u64]
+        if (wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "advapi32.dll", "LookupAccountNameW", a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        let cb = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0 + 0u64), 128u32).to_u64()
+        if cb < 8u64 { .None } else { .Some(wh_read_raw_vec(sid_va, cb)) }
+    }
+    fn current_user_sid() -> Option<Vec<u8>> { wh_default_user_sid() }
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wh_probe(addr, len, write)) }
+    fn is_valid_callback(addr: u64) -> bool { wh_is_valid_cb(addr) }
+    fn call_guest(
+        addr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
+    ) -> Option<u64> {
+        let a: [u64; 7] = [a0, a1, a2, a3, a4, a5, a6]
+        let (rc, r0) = wh_call_guest(addr, a)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Some(r0) } else { .None }
+    }
+    fn queue_apc(_tid: u32, _cb: u64, _arg: u64) -> bool { false }
+    fn spawn_guest_thread(entry: u64, args: [u64]) -> u64 fails { win32_advapi32_a.HostError } {
+        if args.len() > 1u64 { fail .Win32 { code: WH_ERR_NOT_SUPPORTED } }
+        let param = if args.len() == 1u64 { args[0] } else { 0u64 }
+        let a: [u64; 6] = [0u64, 0u64, entry, param, 0u64, 0u64]
+        let .Some(h) = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, a) else { fail .Unavailable }
+        if h != 0u64 { h } else { fail .Win32 { code: wh_last_err_or(WH_ERR_NOT_ENOUGH_MEMORY) } }
+    }
+    fn join_guest_thread(handle: u64) -> bool {
+        let a: [u64; 2] = [handle, 0xFFFF_FFFFu64]
+        let ok = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) == .Some(0u64)
+        let _ = wh_handle_close(handle)
+        ok
+    }
+    fn local_alloc(size: u64, zero: bool) -> u64 fails { win32_advapi32_a.HostError } {
+        let fl: u32 = if zero { 0x40u32 } else { 0u32 }
+        let .Some(p) = wh_local_alloc(fl, size) else { fail .Unavailable }
+        if p != 0u64 { p } else { fail .Win32 { code: WH_ERR_NOT_ENOUGH_MEMORY } }
+    }
+    fn local_free(ptr: u64) { let _ = wh_local_free(ptr) }
+    fn is_event_handle(handle: u64) -> bool { wh_handle_kind(handle) == .Some(2u64) }
+    fn is_kernel_handle(handle: u64) -> bool { wh_handle_kind(handle).is_some() }
+    fn set_event(handle: u64) -> bool { wh_event_set(handle) }
+    fn wait_event(handle: u64, timeout_ms: u32) -> u32 fails { win32_advapi32_a.HostError } {
+        let a: [u64; 2] = [handle, timeout_ms.to_u64()]
+        let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) else { fail .Unavailable }
+        wh_u32(r0)
+    }
+    fn sleep_ms(ms: u32) {
+        let a: [u64; 1] = [ms.to_u64()]
+        let _ = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, a)
+    }
+    fn wait_etw_event(_h: u64) -> win32_advapi32_a.EtwWaitOutcome { .Unsupported }
+
+    fn process_id() -> u32 {
+        let p = wh_pid_tid().0
+        if p != 0u32 { p } else { 1000u32 }
+    }
+    fn current_thread_id() -> u32 {
+        let t = wh_pid_tid().1
+        if t != 0u32 { t } else { 1u32 }
+    }
+    fn lookup_thread(tid: u32) -> win32_advapi32_a.ThreadLookup {
+        if tid == 0u32 { return .Missing }
+        if tid == wh_pid_tid().1 { return .Running }
+        let a: [u64; 3] = [0x0040u64, 0u64, tid.to_u64()]
+        let h = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, a) ?? 0u64
+        if h == 0u64 { return .Missing }
+        let _ = wh_handle_close(h)
+        .Running
+    }
+    fn computer_name() -> Option<str> { wh_computer_name() }
+    fn user_name() -> Option<str> { wh_user_name() }
+    fn user_profile_dir() -> Option<str> { wh_env_get("USERPROFILE") }
+    fn expand_env(text: str) -> str { wh_env_expand(text) }
+    fn now_filetime() -> Option<u64> { wh_now_filetime() }
+    fn interrupt_time_100ns() -> u64 {
+        if wh_mono_ns() is .Some((now, boot)) {
+            if now >= boot { (now - boot) / 100u64 } else { 0u64 }
+        } else {
+            0u64
+        }
+    }
+    fn qpc_frequency() -> u64 {
+        if wh_qpc_qpf() is .Some((_, f)) && f != 0u64 { f } else { 10_000_000u64 }
+    }
+    fn os_version() -> u32 { 0x4A61_000Au32 }
+    fn active_processor_count() -> u32 { wh_sys_summary().0 }
+    fn current_processor_number() -> u32 {
+        let empty: [u64; 0] = []
+        wh_call_ext_u32(WH_SLOT_ADVAPI32_A, "kernel32.dll", "GetCurrentProcessorNumber", empty, 0u32)
+    }
+    fn tz_info_bytes() -> Option<Vec<u8>> {
+        let .Some(sc) = wh_scratch_alloc(176u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.zero(sc.0, 172u64)
+        let a: [u64; 1] = [sc.0]
+        let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_CLOCK_TIMEZONE, 0u64, a) else { return .None }
+        if wh_u32(r0) == 0xFFFF_FFFFu32 { .None } else { .Some(wh_read_raw_vec(sc.0, 172u64)) }
+    }
+    fn ui_languages() -> Vec<u16> { [] }
+    fn should_forward_low_resources(_s: str) -> bool { false }
+
+    fn vfs_read_file_bounded(guest_path: str, max_bytes: u64) -> Vec<u8> fails { win32_advapi32_a.HostError } {
+        match wh_file_read_all_bounded(guest_path, max_bytes) {
+            .Ok(b) => move b
+            .Err(code) => fail .Win32 { code }
+        }
+    }
+    fn vfs_write_file_create_new(guest_path: str, data: [u8]) -> u32 fails { win32_advapi32_a.HostError } {
+        let h = match wh_file_open_w(guest_path, 0x4000_0000u32, 0u32, 1u32, 0x80u32) {
+            .Ok(v) => v
+            .Err(code) => return code
+        }
+        defer { let _ = wh_handle_close(h) }
+        match wh_file_write(h, data) {
+            .Ok(_) => 0u32
+            .Err(code) => code
+        }
+    }
+    fn vfs_is_regular_file(guest_path: str) -> bool fails { win32_advapi32_a.HostError } {
+        let attrs = wh_file_attrs_w(guest_path)
+        attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) == 0u32
+    }
+    fn load_mui_builtin(_p: str, _id: u16) -> Option<Result<Vec<u8>, u32>> { .None }
+    fn msi_provide_component_from_descriptor_w(
+        desc_va: u64, out_va: u64, len_va: u64,
+    ) -> u32 fails { win32_advapi32_a.HostError } {
+        let a: [u64; 3] = [desc_va, out_va, len_va]
+        let .Some(r0) = wh_call_ext_safe(WH_SLOT_ADVAPI32_A, "msi.dll", "MsiProvideComponentFromDescriptorW", a) else {
+            fail .Unavailable
+        }
+        wh_u32(r0)
+    }
+    fn rtl_crypt_memory(encrypt: bool, ptr: u64, len: u32) -> u32 fails { win32_advapi32_a.HostError } {
+        // `0x06` owns `SystemFunction040/041`; route via DPAPI opcode `0x0F09` subops 2/3.
+        let sub: u64 = if encrypt { 2u64 } else { 3u64 }
+        let a: [u64; 3] = [ptr, len.to_u64(), 0u64]
+        let .Some(r0) = wh_call_fwd(port_wave_abi.WAVE_OP_DPAPI_SSPI_OP, sub, a) else { fail .Unavailable }
+        if r0 != 0u64 { 0u32 } else { wh_last_err_or(WH_ERR_NOT_SUPPORTED) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. `WaveAdvapi32BHost` (`win32_advapi32_b`, slot `0x07`)
+// ---------------------------------------------------------------------------
+
+priv fn wh_ab_list_desc_rec(
+    hkey: u64,
+    prefix: str,
+    depth: u32,
+    mut out: Vec<win32_advapi32_b.RegKeyEntry>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if depth >= 16u32 || out.len() >= 4096u64 { return }
+    let i: u32 = 0u32
+    while out.len() < 4096u64 {
+        let .Ok((sub_name, _, _)) = wh_reg_enum_key(hkey, i) else { break }
+        let rel = if prefix.is_empty() { sub_name.clone() } else { "$prefix\\$sub_name" }
+        if wh_reg_open(hkey, sub_name, 0u32, WH_KEY_READ) is .Ok(ch) {
+            let item_data: Option<win32_advapi32_b.RegValue> = match wh_reg_query_value(ch, "ItemData") {
+                .Ok((ty, data)) => .Some(win32_advapi32_b.RegValue { ty, data: move data })
+                .Err(_) => .None
+            }
+            let has_values = match wh_reg_query_info(ch) {
+                .Ok(inf) => inf.values > 0u32
+                .Err(_) => item_data.is_some()
+            }
+            out.push(win32_advapi32_b.RegKeyEntry { rel_path: rel.clone(), item_data, has_values })
+            wh_ab_list_desc_rec(ch, rel, depth + 1u32, mut out)
+            let _ = wh_reg_close(ch)
+        }
+        if i == 0xFFFF_FFFFu32 { break }
+        i += 1u32
+    }
+}
+
+priv layer WaveAdvapi32BHost: win32_advapi32_b.Advapi32BHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn heap_alloc(bytes: u64, zero: bool) -> u64 { wh_heap_alloc(bytes, zero) ?? 0u64 }
+    fn heap_free(ptr: u64) -> bool { wh_heap_free(ptr) }
+    fn heap_size(ptr: u64) -> Option<u64> { wh_heap_size(ptr) }
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wh_probe(addr, len, write) }
+    fn computer_name() -> Option<str> { wh_computer_name() }
+    fn user_name() -> Option<str> { wh_user_name() }
+    fn initial_user_name() -> Option<str> { wh_user_name() }
+    fn workgroup_name() -> Option<str> { .Some("WORKGROUP") }
+    fn now_filetime() -> Option<u64> { wh_now_filetime() }
+    fn process_start_filetime() -> Option<u64> {
+        let .Some(sc) = wh_scratch_alloc(32u64) else { return .None }
+        defer wh_scratch_free(sc)
+        let a: [u64; 5] = [WH_CURRENT_PROC, sc.0, sc.0 + 8u64, sc.0 + 16u64, sc.0 + 24u64]
+        if (wh_call_fwd(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 0u64, a) ?? 0u64) != 0u64 {
+            .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0))
+        } else {
+            .None
+        }
+    }
+    fn current_thread_id() -> u32 {
+        let t = wh_pid_tid().1
+        if t != 0u32 { t } else { 1u32 }
+    }
+    fn thread_id_from_handle(handle: u64) -> u32 { wh_thread_tid(WH_SLOT_ADVAPI32_B, handle) }
+    fn event_object_id(handle: u64) -> Option<u64> { wh_event_oid(handle) }
+    fn signal_event(handle: u64) -> bool { wh_event_set(handle) }
+    fn file_query_meta(_p: str, _w: bool) -> win32_advapi32_b.FileMeta fails { win32_advapi32_b.HostWin32Error } {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+    fn file_query_by_handle(_h: u64) -> win32_advapi32_b.FileHandleMeta fails { win32_advapi32_b.HostWin32Error } {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+    fn file_parent_is_dir(path: str) -> bool fails { win32_advapi32_b.HostWin32Error } {
+        let .Some((parent, _)) = wh_split_last_byte(path, 92u8) else { return false }
+        let attrs = wh_file_attrs_w(if parent.ends_with(":") { "$parent\\" } else { parent })
+        attrs != 0xFFFF_FFFFu32 && (attrs & 0x10u32) != 0u32
+    }
+    fn file_list_dir(path: str) -> Vec<str> fails { win32_advapi32_b.HostWin32Error } {
+        let pat = if path.ends_with("\\") { "$path*" } else { "$path\\*" }
+        match wh_file_list_pattern(pat) {
+            .Ok(v) => move v
+            .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+        }
+    }
+    fn file_encryption_info(_p: str) -> win32_advapi32_b.FileEncryptInfo fails { win32_advapi32_b.HostWin32Error } {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+    fn reg_resolve_key(handle: u64, access: u32) -> str fails { win32_advapi32_b.HostWin32Error } {
+        let vr = wh_reg_validate(handle, access)
+        if vr != 0u32 { fail win32_advapi32_b.HostWin32Error { code: vr } }
+        match wh_reg_cached_path(handle) {
+            .Some(p) => wh_ascii_lower(p)
+            .None => fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+        }
+    }
+    fn reg_key_exists(canonical_path: str) -> bool {
+        match wh_reg_open_path(canonical_path, WH_KEY_READ) {
+            .Ok(h) => {
+                let _ = wh_reg_close(h)
+                true
+            }
+            .Err(_) => false
+        }
+    }
+    fn reg_read_value(
+        canonical_path: str, value_name: str,
+    ) -> Option<win32_advapi32_b.RegValue> fails { win32_advapi32_b.HostWin32Error } {
+        let h = match wh_reg_open_path(canonical_path, WH_KEY_QUERY_VALUE) {
+            .Ok(v) => v
+            .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return .None
+            .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+        }
+        defer { let _ = wh_reg_close(h) }
+        match wh_reg_query_value(h, value_name) {
+            .Ok((ty, data)) => .Some(win32_advapi32_b.RegValue { ty, data: move data })
+            .Err(WH_ERR_FILE_NOT_FOUND) => .None
+            .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+        }
+    }
+    fn reg_list_subkeys(canonical_path: str) -> Vec<str> fails { win32_advapi32_b.HostWin32Error } {
+        let h = match wh_reg_open_path(canonical_path, WH_KEY_ENUM_SUB_KEYS) {
+            .Ok(v) => v
+            .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return []
+            .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+        }
+        defer { let _ = wh_reg_close(h) }
+        let out: Vec<str> = []
+        let i: u32 = 0u32
+        while i < 65536u32 {
+            match wh_reg_enum_key(h, i) {
+                .Ok((nm, _, _)) => out.push(nm)
+                .Err(WH_ERR_NO_MORE_ITEMS) => break
+                .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+            }
+            i += 1u32
+        }
+        move out
+    }
+    fn reg_list_descendants(
+        canonical_prefix: str,
+    ) -> Vec<win32_advapi32_b.RegKeyEntry> fails { win32_advapi32_b.HostWin32Error } {
+        let h = match wh_reg_open_path(canonical_prefix, WH_KEY_READ) {
+            .Ok(v) => v
+            .Err(WH_ERR_FILE_NOT_FOUND) | .Err(WH_ERR_PATH_NOT_FOUND) => return []
+            .Err(code) => fail win32_advapi32_b.HostWin32Error { code }
+        }
+        defer { let _ = wh_reg_close(h) }
+        let out: Vec<win32_advapi32_b.RegKeyEntry> = []
+        wh_ab_list_desc_rec(h, "", 0u32, mut out)
+        move out
+    }
+    fn reg_notify_security_change(_p: str) {}
+    fn service_resolve_handle(_h: u64) -> Option<win32_advapi32_b.ServiceMeta> { .None }
+    fn service_exists_by_name(_n: str) -> bool { false }
+    fn kernel_object_meta(handle: u64) -> Option<win32_advapi32_b.KernelObjMeta> {
+        let .Some(oid) = wh_event_oid(handle) else { return .None }
+        .Some(win32_advapi32_b.KernelObjMeta { object_id: oid, is_token: false, access: 0x001F_0003u32 })
+    }
+    fn is_callable(va: u64) -> bool { wh_is_valid_cb(va) }
+    fn call_guest5(
+        fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
+    ) -> u64 fails { win32_advapi32_b.HostWin32Error } {
+        let a: [u64; 5] = [a0, a1, a2, a3, a4]
+        let (rc, r0) = wh_call_guest(fn_va, a)
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            r0
+        } else {
+            fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+        }
+    }
+    fn random_bytes(len: u64) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        match wh_random_bytes(len) {
+            .Some(b) => move b
+            .None => fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+        }
+    }
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        match wh_hmac_sha256(key, data) {
+            .Some(b) => move b
+            .None => fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+        }
+    }
+    // `WAVE_OP_BCRYPT_CIPHER_OP` (`0x0F04`) has no AAD/tag wire payload.
+    fn aes_gcm_seal(_k: [u8], _n: [u8], _a: [u8], _p: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+    fn aes_gcm_open(_k: [u8], _n: [u8], _a: [u8], _c: [u8]) -> Vec<u8> fails { win32_advapi32_b.HostWin32Error } {
+        fail win32_advapi32_b.HostWin32Error { code: WH_ERR_NOT_SUPPORTED }
+    }
+}
