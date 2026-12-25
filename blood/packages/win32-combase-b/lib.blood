@@ -1014,6 +1014,11 @@ pub struct CombaseBState {
     priv id_objs: Map<u64, IdObjectEntry>
     priv id_by_pid: Map<WrapperKey, u64>
     priv id_by_wrapper: Map<u64, u64>
+
+    // In-process 32-bit wire discriminant map for live >u32::MAX GDI handles
+    priv gdi_wire_to_id: Map<u64, u32>
+    priv gdi_id_to_wire: Map<u32, u64>
+    priv next_gdi_wire_id: u32
 }
 
 /// Allocate a fresh `CombaseBState` with its owned 16-byte-aligned `GuestHeap`.
@@ -1091,6 +1096,10 @@ pub fn CombaseBState.new() -> CombaseBState needs { port_guest_mem.GuestMemSys }
         id_objs: Map.new()
         id_by_pid: Map.new()
         id_by_wrapper: Map.new()
+
+        gdi_wire_to_id: Map.new()
+        gdi_id_to_wire: Map.new()
+        next_gdi_wire_id: 1u32
     }
 }
 
@@ -1152,6 +1161,9 @@ pub fn CombaseBState.destroy(mut state: CombaseBState) needs { port_guest_mem.Gu
     state.id_objs.clear()
     state.id_by_pid.clear()
     state.id_by_wrapper.clear()
+    state.gdi_wire_to_id.clear()
+    state.gdi_id_to_wire.clear()
+    state.next_gdi_wire_id = 1u32
     let _ = (try state.heap.destroy()).is_ok()
 }
 

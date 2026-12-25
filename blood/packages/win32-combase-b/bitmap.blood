@@ -97,7 +97,6 @@ priv fn gdi_payload(
     is_palette: bool, flags: u32, handle: u64
 ) -> Result<GdiPayload, u32> needs { CombaseBHost } {
     if gdi_valid_handle(is_palette, handle) is .Err(e) { return .Err(e) }
-    if handle > std.u32.MAX.to_u64() { return .Err(RPC_X_INVALID_BOUND) }
     let ctx16 = (flags & 0xFFFFu32).to_u16()
     if ctx16 == MSHCTX_INPROC_16 || handle == 0u64 {
         return .Ok(.Handle { bytes: 8u64, value: handle })
@@ -123,8 +122,46 @@ priv fn gdi_payload(
     }
 }
 
-priv fn gdi_marshal_inner(
-    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64, handle: u64
+priv fn gdi_remote_disc_id(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    let lo = (handle & 0xFFFF_FFFFu64).to_u32()
+    if lo == 0u32 { 1u32 } else { lo }
+}
+
+priv fn gdi_intern_inproc_id(
+    mut state: CombaseBState, handle: u64
+) -> Result<u32, u32> needs { CombaseBHost } {
+    if handle <= std.u32.MAX.to_u64() { return .Ok(handle.to_u32()) }
+    if state.gdi_wire_to_id.lookup(handle) is .Some(existing) {
+        return .Ok(existing)
+    }
+    if state.gdi_id_to_wire.len() >= 0xFFFF_FFFEu64 {
+        return .Err(RPC_S_OUT_OF_MEMORY)
+    }
+    let lo = (handle & 0xFFFF_FFFFu64).to_u32()
+    let chosen: u32 = 0u32
+    if lo != 0u32 && !state.gdi_id_to_wire.contains(lo) && CombaseBHost.gdi_get_object_type(lo.to_u64()) == 0u32 {
+        chosen = lo
+    } else {
+        let cand = if state.next_gdi_wire_id == 0u32 { 1u32 } else { state.next_gdi_wire_id }
+        let start = cand
+        loop {
+            if !state.gdi_id_to_wire.contains(cand) && CombaseBHost.gdi_get_object_type(cand.to_u64()) == 0u32 {
+                chosen = cand
+                state.next_gdi_wire_id = if cand == 0xFFFF_FFFFu32 { 1u32 } else { cand + 1u32 }
+                break
+            }
+            cand = if cand == 0xFFFF_FFFFu32 { 1u32 } else { cand + 1u32 }
+            if cand == start { return .Err(RPC_S_OUT_OF_MEMORY) }
+        }
+    }
+    state.gdi_wire_to_id.insert(handle, chosen)
+    state.gdi_id_to_wire.insert(chosen, handle)
+    .Ok(chosen)
+}
+
+priv fn gdi_marshal_write_body(
+    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64, handle: u64, wire_id: u32
 ) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
     let payload = match gdi_payload(is_palette, flags, handle) {
         .Ok(p) => p
@@ -153,8 +190,48 @@ priv fn gdi_marshal_inner(
     let ctx16 = (flags & 0xFFFFu32).to_u16()
     let disc = if ctx16 == MSHCTX_INPROC_16 { WDT_INPROC_CALL } else { WDT_REMOTE_CALL }
     port_guest_mem.GuestMemSys.wr_u32(buf_va, disc)
-    port_guest_mem.GuestMemSys.wr_u32(buf_va + 4u64, (handle & 0xFFFF_FFFFu64).to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(buf_va + 4u64, wire_id)
     .Ok(bytes)
+}
+
+priv fn gdi_marshal_inner(
+    state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64, handle: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if gdi_valid_handle(is_palette, handle) is .Err(e) { return .Err(e) }
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    let wire_id: u32 = if ctx16 == MSHCTX_INPROC_16 {
+        if handle <= std.u32.MAX.to_u64() {
+            handle.to_u32()
+        } else {
+            match state.gdi_wire_to_id.lookup(handle) {
+                .Some(id) => id
+                .None => return .Err(RPC_X_INVALID_BOUND)
+            }
+        }
+    } else {
+        gdi_remote_disc_id(handle)
+    }
+    gdi_marshal_write_body(state, is_palette, flags, buf_va, limit, handle, wire_id)
+}
+
+priv fn gdi_marshal_stateful(
+    mut state: CombaseBState, is_palette: bool, flags: u32, buf_va: u64, limit: u64, handle: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    let payload = match gdi_payload(is_palette, flags, handle) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if gdi_bounded(state, buf_va, gdi_payload_bytes(payload), limit, true) is .Err(e) { return .Err(e) }
+    let ctx16 = (flags & 0xFFFFu32).to_u16()
+    let wire_id: u32 = if ctx16 == MSHCTX_INPROC_16 {
+        match gdi_intern_inproc_id(mut state, handle) {
+            .Ok(id) => id
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        gdi_remote_disc_id(handle)
+    }
+    gdi_marshal_write_body(state, is_palette, flags, buf_va, limit, handle, wire_id)
 }
 
 priv fn gdi_decode_inner(
@@ -169,7 +246,12 @@ priv fn gdi_decode_inner(
         let handle: u64 = 0u64
         if disc == WDT_INPROC_CALL {
             bytes = 8u64
-            handle = id.to_u64()
+            let raw_h = id.to_u64()
+            if id != 0u32 && gdi_valid_handle(is_palette, raw_h).is_err() {
+                handle = state.gdi_id_to_wire.lookup(id) ?? raw_h
+            } else {
+                handle = raw_h
+            }
         } else if disc == WDT_INPROC64_CALL {
             if gdi_bounded(state, buf_va, 12u64, limit, false) is .Err(e) { return .Err(e) }
             bytes = 12u64
@@ -268,6 +350,25 @@ pub fn gdi_user_size(
     let .Some(aligned) = checked_next_mult32(start, 4u32) else { return .Err(RPC_X_INVALID_BOUND) }
     let .Some(total) = checked_add32(aligned, len.to_u32()) else { return .Err(RPC_X_INVALID_BOUND) }
     .Ok(total)
+}
+
+priv fn gdi_user_marshal_stateful(
+    mut state: CombaseBState, is_palette: bool, flags_va: u64, buf_va: u64, slot_va: u64
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, CombaseBHost } {
+    if wire_check(state, flags_va, 4u64, false) is .Err(e) { return .Err(e) }
+    if wire_check(state, slot_va, 8u64, false) is .Err(e) { return .Err(e) }
+    let (p, limit) = match gdi_window(state, flags_va, buf_va, true) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    let handle = port_guest_mem.GuestMemSys.rd_u64(slot_va)
+    let bytes = match gdi_marshal_stateful(mut state, is_palette, flags, p, limit, handle) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let .Some(end) = checked_add64(p, bytes) else { return .Err(RPC_X_INVALID_BOUND) }
+    .Ok(end)
 }
 
 pub fn gdi_user_marshal(

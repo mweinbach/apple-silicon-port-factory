@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rpcrt4/ndr/{stub.rs,stub/channel.rs}.
+// Adapted from Wine 12.0-rc2 dlls/rpcrt4/ (ndr_clientserver.c, ndr_marshall.c,
+// cstub.c; Copyright 2001-2002 Ove Kaven, 2002 Greg Turner, 2003-2006 CodeWeavers).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Strictly stateless re-entrant server-stub NDR helpers invoked when slot
+/// `0x12` (`win32-rpcrt4-b`) is already leased on the current thread (e.g. an
+/// in-process COM stub called inside `NdrProxySendReceive`):
+/// `NdrSimpleTypeMarshall` (187), `NdrSimpleTypeUnmarshall` (188),
+/// `NdrStubGetBuffer` (189), and `NdrStubInitialize` (190).
+///
+/// Exceptions are reported via `Rpcrt4BHost.raise_exception` (deferred onto the
+/// caller `Cpu` by `WaveRpcrt4BHost(sh.share(), true)`). Stubs with
+/// `STUB_BUFFER_VALID` set are rejected with `RPC_BAD_STUB_DATA` because their
+/// owned-buffer bounds live inside `Rpcrt4BState`.
+namespace win32_rpcrt4_b
+
+priv fn sl_access(base: u64, bytes: u64, write: bool) -> Result<(), i32> needs { Rpcrt4BHost } {
+    if !mem_page_accessible(base, bytes, write) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    if Rpcrt4BHost.heap_size(base) is .Some(sz) {
+        if sz < bytes { return .Err(RPC_BAD_STUB_DATA) }
+    }
+    .Ok(())
+}
+
+priv fn sl_field(base: u64, off: u64, width: u64) -> Result<u64, i32> needs { Rpcrt4BHost } {
+    if base == 0u64 { return .Err(RPC_BAD_STUB_DATA) }
+    let addr = ndr_add64(base, off)?
+    sl_access(addr, width, false)?
+    .Ok(addr)
+}
+
+priv fn sl_rd_u8(base: u64, off: u64) -> Result<u8, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    .Ok(raw_rd_u8(sl_field(base, off, 1u64)?))
+}
+
+priv fn sl_rd_u16(base: u64, off: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    .Ok(raw_rd_u16(sl_field(base, off, 2u64)?))
+}
+
+priv fn sl_rd_u32(base: u64, off: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    .Ok(raw_rd_u32(sl_field(base, off, 4u64)?))
+}
+
+priv fn sl_rd_u64(base: u64, off: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    .Ok(raw_rd_u64(sl_field(base, off, 8u64)?))
+}
+
+priv fn sl_com_call(obj: u64, slot: u64, a1: u64, a2: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if Rpcrt4BHost.com_call_method(obj, slot, a1, a2) is .Some(res) {
+        return res
+    }
+    let .Some(off) = checked_mul64(slot, 8u64) else { return .Err(RPC_BAD_STUB_DATA) }
+    let table = sl_rd_u64(obj, 0u64)?
+    let target = sl_rd_u64(table, off)?
+    if !Rpcrt4BHost.valid_callback(target) {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(low_u32(Rpcrt4BHost.call_guest8(target, obj, a1, a2, 0u64, 0u64, 0u64, 0u64, 0u64)))
+}
+
+priv fn sl_ch_attached(stub: u64, msg: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_access(stub, STUB_PHASE + 4u64, true)?
+    if sl_rd_u64(stub, STUB_RPC_MSG)? != msg || sl_rd_u64(stub, STUB_CHANNEL)? != channel {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    .Ok(())
+}
+
+priv fn sl_stub_init_inner(msg: u64, stub: u64, desc: u64, channel: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_access(stub, STUB_MEMORY_LIST + 8u64, true)?
+    sl_access(msg, 80u64, false)?
+    ndr_separate_descriptors(stub, msg)?
+    let _ = sl_rd_u64(desc, 0u64)?
+    let alloc_fn = sl_rd_u64(desc, 8u64)?
+    let free_fn = sl_rd_u64(desc, 16u64)?
+    let start = sl_rd_u64(msg, MSG_BUFFER_OFF)?
+    let length = sl_rd_u32(msg, MSG_LENGTH_OFF)?.to_u64()
+    let end = ndr_add64(start, length)?
+    if length > 0u64 {
+        sl_access(start, length, false)?
+    }
+    raw_wr_u64(stub + STUB_BUFFER, start)
+    raw_wr_u64(stub + STUB_START, start)
+    raw_wr_u64(stub + STUB_END, end)
+    raw_wr_u64(stub + STUB_FULL_PTR, 0u64)
+    raw_wr_u64(stub + STUB_RPC_MSG, msg)
+    raw_wr_u32(stub + STUB_LENGTH, 0u32)
+    raw_wr_u8(stub + STUB_IS_CLIENT, 0u8)
+    raw_wr_u32(stub + 60u64, 0u32)
+    raw_wr_u64(stub + 64u64, 0u64)
+    raw_wr_u64(stub + 72u64, 0u64)
+    raw_wr_u32(stub + 80u64, 0u32)
+    raw_wr_u64(stub + 88u64, 0u64)
+    raw_wr_u32(stub + 96u64, 0u32)
+    raw_wr_u64(stub + STUB_ALLOC, alloc_fn)
+    raw_wr_u64(stub + STUB_ALLOC + 8u64, free_fn)
+    raw_wr_u64(stub + STUB_ALLOC + 16u64, 0u64)
+    raw_wr_u64(stub + STUB_DESC, desc)
+    raw_wr_u32(stub + 184u64, 0u32)
+    raw_wr_u32(stub + 188u64, 0u32)
+    raw_wr_u16(stub + STUB_FLAGS, 0u16)
+    raw_wr_u32(stub + STUB_DEST_CONTEXT, 2u32)
+    raw_wr_u64(stub + STUB_DEST_DATA, 0u64)
+    raw_wr_u64(stub + STUB_CHANNEL, channel)
+    raw_wr_u64(stub + STUB_CHANNEL + 8u64, 0u64)
+    raw_wr_u32(stub + STUB_PHASE, 0u32)
+    raw_wr_u64(stub + 288u64, 0u64)
+    raw_wr_u64(stub + 296u64, 0u64)
+    raw_wr_u64(stub + 304u64, 0u64)
+    raw_wr_u64(stub + 312u64, 0u64)
+    let _ = sl_com_call(channel, CH_GET_DEST_CTX, stub + STUB_DEST_CONTEXT, stub + STUB_DEST_DATA)?
+    sl_ch_attached(stub, msg, channel)
+}
+
+priv fn sl_stub_get_inner(iface: u64, channel: u64, stub: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    let msg = sl_rd_u64(stub, STUB_RPC_MSG)?
+    let iid = Rpcrt4BHost.com_stub_iid(iface)?
+    sl_ch_attached(stub, msg, channel)?
+    sl_access(msg, 80u64, true)?
+    let length = sl_rd_u32(stub, STUB_LENGTH)?
+    raw_wr_u32(msg + MSG_LENGTH_OFF, length)
+    let hr = sl_com_call(channel, CH_GET_BUFFER, msg, iid)?.cast_signed()
+    if hr < 0 { return .Err(hr) }
+    let res: Result<u64, i32> = match sl_ch_attached(stub, msg, channel) {
+        .Err(e) => .Err(e)
+        .Ok(()) => {
+            let start = sl_rd_u64(msg, MSG_BUFFER_OFF)?
+            let avail = sl_rd_u32(msg, MSG_LENGTH_OFF)?
+            if avail < length {
+                .Err(RPC_BAD_STUB_DATA)
+            } else {
+                let len64 = length.to_u64()
+                let end = ndr_add64(start, len64)?
+                if length != 0u32 {
+                    let msg_end = ndr_add64(msg, 80u64)?
+                    let stub_end = ndr_add64(stub, STUB_MEMORY_LIST + 8u64)?
+                    if (start < msg_end && msg < end) || (start < stub_end && stub < end) {
+                        .Err(RPC_BAD_STUB_DATA)
+                    } else if sl_access(start, len64, true) is .Err(e) {
+                        .Err(e)
+                    } else {
+                        .Ok(start)
+                    }
+                } else {
+                    .Ok(start)
+                }
+            }
+        }
+    }
+    match res {
+        .Ok(start) => {
+            raw_wr_u64(stub + STUB_BUFFER, start)
+            .Ok(())
+        }
+        .Err(e) => {
+            if sl_access(msg, 80u64, true).is_ok() {
+                let _ = sl_com_call(channel, CH_FREE_BUFFER, msg, 0u64)
+            }
+            .Err(e)
+        }
+    }
+}
+
+priv fn sl_simple_inner(stub: u64, memory: u64, format: u8, writing: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    if format == 0x0Fu8 { return .Ok(()) }
+    let (wire, native) = ndr_scalar_layout(format)?
+    sl_access(stub, STUB_BUFFER + 8u64, true)?
+    let cursor = sl_rd_u64(stub, STUB_BUFFER)?
+    let raw_start = sl_rd_u64(stub, STUB_START)?
+    let raw_end = sl_rd_u64(stub, STUB_END)?
+    let flags = sl_rd_u16(stub, STUB_FLAGS)?
+    if (flags & STUB_BUFFER_VALID) != 0u16 {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let start = 0u64
+    let end = 0u64
+    if writing && sl_rd_u8(stub, STUB_IS_CLIENT)? == 0u8 && sl_rd_u64(stub, STUB_CHANNEL)? != 0u64 {
+        let msg = sl_rd_u64(stub, STUB_RPC_MSG)?
+        let base = sl_rd_u64(msg, MSG_BUFFER_OFF)?
+        let size = sl_rd_u32(msg, MSG_LENGTH_OFF)?.to_u64()
+        let .Some(limit) = checked_add64(base, size) else { return .Err(RPC_INVALID_BUFFER) }
+        let requested = ndr_add64(base, sl_rd_u32(stub, STUB_LENGTH)?.to_u64())?
+        start = base
+        end = if requested < limit { requested } else { limit }
+    } else if raw_end != 0u64 {
+        start = raw_start
+        end = raw_end
+    } else if raw_start != 0u64 {
+        start = raw_start
+        end = ndr_add64(raw_start, sl_rd_u32(stub, STUB_LENGTH)?.to_u64())?
+    } else {
+        return .Err(RPC_BAD_STUB_DATA)
+    }
+    let aligned = ndr_next_mult(cursor, wire)?
+    let next = ndr_add64(aligned, wire)?
+    if start != 0u64 {
+        if Rpcrt4BHost.heap_size(start) is .Some(sz) {
+            let cap = sat_add64(start, sz)
+            if cap < end { end = cap }
+        }
+    }
+    if cursor < start || next > end { return .Err(RPC_BAD_STUB_DATA) }
+    sl_access(cursor, next - cursor, writing)?
+    sl_access(memory, native, !writing)?
+    let data: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if writing {
+        for i in 0u64..native { data[i] = raw_rd_u8(memory + i) }
+        if format == 0x0Du8 && ndr_u64_from_le_bytes(data) > 0x7FFFu64 {
+            return .Err(RPC_ENUM_VALUE_OUT_OF_RANGE)
+        }
+        raw_zero(cursor, aligned - cursor)
+        for i in 0u64..wire { raw_wr_u8(aligned + i, data[i]) }
+    } else {
+        for i in 0u64..wire { data[i] = raw_rd_u8(aligned + i) }
+        if format == 0xB8u8 && (data[3] & 0x80u8) != 0u8 {
+            data[4] = 0xFFu8; data[5] = 0xFFu8; data[6] = 0xFFu8; data[7] = 0xFFu8
+        }
+        for i in 0u64..native { raw_wr_u8(memory + i, data[i]) }
+    }
+    raw_wr_u64(stub + STUB_BUFFER, next)
+    .Ok(())
+}
+
+priv fn sl_finish(name: str, res: Result<(), i32>) -> u64 needs { Rpcrt4BHost } {
+    if res is .Err(code) { Rpcrt4BHost.raise_exception(code, name) }
+    0u64
+}
+
+/// Stateless re-entrant `NdrSimpleTypeMarshall` (ID 187).
+pub fn reentrant_ndr_simple_marshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_finish("NdrSimpleTypeMarshall", sl_simple_inner(a.rcx, a.rdx, low_u8(a.r8), true))
+}
+
+/// Stateless re-entrant `NdrSimpleTypeUnmarshall` (ID 188).
+pub fn reentrant_ndr_simple_unmarshal(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_finish("NdrSimpleTypeUnmarshall", sl_simple_inner(a.rcx, a.rdx, low_u8(a.r8), false))
+}
+
+/// Stateless re-entrant `NdrStubGetBuffer` (ID 189).
+pub fn reentrant_ndr_stub_get_buffer(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_finish("NdrStubGetBuffer", sl_stub_get_inner(a.rcx, a.rdx, a.r8))
+}
+
+/// Stateless re-entrant `NdrStubInitialize` (ID 190).
+pub fn reentrant_ndr_stub_initialize(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Rpcrt4BHost } {
+    sl_finish("NdrStubInitialize", sl_stub_init_inner(a.rcx, a.rdx, a.r8, a.r9))
+}

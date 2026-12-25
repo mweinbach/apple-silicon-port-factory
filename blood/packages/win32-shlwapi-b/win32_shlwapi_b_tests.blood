@@ -919,3 +919,63 @@ test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, gr
         }
     }
 }
+
+test "reentrant qi search and owned stream pidl write plus temp stream read" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShlwapiBState.new()
+        defer state.destroy()
+        provide { ShlwapiBHost.Unavailable } {
+            // Re-entrant QISearch rejects null/missing interface cleanly.
+            let out_va = state.alloc_guest(8u64, true)
+            let iid_va = state.alloc_guest(16u64, true)
+            let tab_va = state.alloc_guest(16u64, true)
+            assert reentrant_qi_search(Win64Args.from_regs(0x1000u64, tab_va, iid_va, out_va, 0u64)) == ret_i32(E_NOINTERFACE)
+            assert (rd_u64(out_va) ?? 1u64) == 0u64
+
+            // Owned SHCreateStreamWrapper: IStream_WritePidl writes directly without calling shell32.
+            let stm_out = state.alloc_guest(8u64, true)
+            assert fn_sh_create_stream_wrapper(mut state, 0u64, 0u32, 0u32, stm_out) == S_OK
+            let stm = rd_u64(stm_out) ?? 0u64
+            assert stm != 0u64
+            let pidl = state.alloc_guest(8u64, true)
+            let _ = wr_u16(pidl, 4u16)
+            let _ = wr_u16(pidl + 2u64, 0xBEEFu16)
+            let _ = wr_u16(pidl + 4u64, 0u16) // terminator
+            assert fn_istream_write_pidl(mut state, stm, pidl) == S_OK
+            // Seek back to 0 and verify 2-byte length (6) + 6-byte PIDL payload.
+            assert vt_stream_seek(mut state, stm, 0i64, 0u32, 0u64) == ret_i32(S_OK)
+            let buf = state.alloc_guest(16u64, true)
+            let got = state.alloc_guest(4u64, true)
+            assert vt_stream_read(mut state, stm, buf, 8u32, got) == ret_i32(S_OK)
+            assert (rd_u32(got) ?? 0u32) == 8u32
+            assert (rd_u16(buf) ?? 0u16) == 6u16
+            assert (rd_u16(buf + 2u64) ?? 0u16) == 4u16
+            assert (rd_u16(buf + 4u64) ?? 0u16) == 0xBEEFu16
+            assert (rd_u16(buf + 6u64) ?? 1u16) == 0u16
+
+            // Null PIDL writes 0-length header and reads back NULL without shell32.
+            assert vt_stream_seek(mut state, stm, 0i64, 0u32, 0u64) == ret_i32(S_OK)
+            assert fn_istream_write_pidl(mut state, stm, 0u64) == S_OK
+            assert vt_stream_seek(mut state, stm, 0i64, 0u32, 0u64) == ret_i32(S_OK)
+            let _ = wr_u64(out_va, 0x1234u64)
+            assert fn_istream_read_pidl(mut state, stm, out_va) == S_OK
+            assert (rd_u64(out_va) ?? 1u64) == 0u64
+
+            // Re-entrant inline temp stream rejects real streams & serves magic proxy.
+            assert reentrant_vt_stream(VT_STREAM_READ, Win64Args.from_regs(stm, buf, 2u64, got, 0u64)) == ret_i32(STG_E_INVALIDPOINTER)
+            let proxy = state.alloc_guest(PIDL_TMP_STREAM_HDR + 8u64, true)
+            let _ = wr_u64(proxy + 8u64, 0u64)
+            let _ = wr_u64(proxy + 16u64, PIDL_TMP_STREAM_MAGIC)
+            let _ = wr_u32(proxy + 24u64, 4u32)
+            let _ = wr_u32(proxy + 32u64, 1u32)
+            let _ = wr_u32(proxy + PIDL_TMP_STREAM_HDR, 0xCAFE_BABEu32)
+            assert reentrant_vt_stream(VT_STREAM_ADDREF, Win64Args.from_regs(proxy, 0u64, 0u64, 0u64, 0u64)) == 2u64
+            let _ = wr_u32(buf, 0u32)
+            assert reentrant_vt_stream(VT_STREAM_READ, Win64Args.from_regs(proxy, buf, 2u64, got, 0u64)) == ret_i32(S_OK)
+            assert (rd_u32(got) ?? 0u32) == 2u32 && (rd_u16(buf) ?? 0u16) == 0xBABEu16
+            assert reentrant_vt_stream(VT_STREAM_READ, Win64Args.from_regs(proxy, buf, 8u64, got, 0u64)) == ret_i32(S_OK)
+            assert (rd_u32(got) ?? 0u32) == 2u32 && (rd_u16(buf) ?? 0u16) == 0xCAFEu16
+            assert reentrant_vt_stream(VT_STREAM_RELEASE, Win64Args.from_regs(proxy, 0u64, 0u64, 0u64, 0u64)) == 1u64
+        }
+    }
+}

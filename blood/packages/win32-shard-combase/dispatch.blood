@@ -21,6 +21,10 @@ priv fn reply_opt_u64(res: Option<u64>) -> port_wave_abi.WaveCallReply {
     }
 }
 
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
 priv fn init_fault() -> port_wave_abi.WaveCallReply {
     port_wave_abi.WaveCallReply.fault(EXIT_FAULT)
 }
@@ -79,6 +83,35 @@ priv fn dispatch_body_rpcrt4_b(
     reply_opt_u64(res)
 }
 
+priv fn try_reentrant_stateless_rpcrt4_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_rpcrt4_b.DISPATCH_BASE
+    let stride = win32_rpcrt4_b.DISPATCH_STRIDE
+    if req.va < base || stride == 0u64 || ((req.va - base) % stride) != 0u64 {
+        return .None
+    }
+    let id = (req.va - base) / stride
+    let a = win32_rpcrt4_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let rax_opt: Option<u64> = provide { WaveRpcrt4BHost(sh.share(), true) } {
+        match id {
+            187u64 => .Some(win32_rpcrt4_b.reentrant_ndr_simple_marshal(a))
+            188u64 => .Some(win32_rpcrt4_b.reentrant_ndr_simple_unmarshal(a))
+            189u64 => .Some(win32_rpcrt4_b.reentrant_ndr_stub_get_buffer(a))
+            190u64 => .Some(win32_rpcrt4_b.reentrant_ndr_stub_initialize(a))
+            _ => .None
+        }
+    }
+    match rax_opt {
+        .Some(rax) => .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .None => .None
+    }
+}
+
 priv fn dispatch_pkg_rpcrt4_b(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -89,7 +122,7 @@ priv fn dispatch_pkg_rpcrt4_b(
     if try_bridge_unleased_rpcrt4_b(sh, req) is .Some(reply) {
         return .Replied(move reply)
     }
-    sh.with { tbl =>
+    let out: DispatchSlotOutcome = sh.with { tbl =>
         match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
@@ -101,6 +134,12 @@ priv fn dispatch_pkg_rpcrt4_b(
             .Invalid => .Invalid
         }
     }
+    if out is .Busy && sh.with({ tbl => tbl.is_owned_by_self(SLOT_RPCRT4_B) }) {
+        if try_reentrant_stateless_rpcrt4_b(sh, req) is .Some(reply) {
+            return .Replied(move reply)
+        }
+    }
+    out
 }
 
 priv fn dispatch_body_combase_core(
@@ -198,6 +237,42 @@ priv fn dispatch_body_combase_c(
     }
 }
 
+priv fn try_reentrant_stateless_combase_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_combase_c.DISPATCH_BASE
+    let stride = win32_combase_c.DISPATCH_STRIDE
+    if req.va < base || stride == 0u64 || ((req.va - base) % stride) != 0u64 {
+        return .None
+    }
+    let id = (req.va - base) / stride
+    let a = win32_combase_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let rax_opt: Option<u64> = provide { WaveCombaseCHost(sh.share()) } {
+        match id {
+            27u64 => .Some(win32_combase_c.is_error_propagation_enabled().cast_unsigned().to_u64())
+            4096u64 => .Some(win32_combase_c.reentrant_meta_builder(0u64, a))
+            4097u64 => .Some(win32_combase_c.reentrant_meta_builder(1u64, a))
+            4098u64 => .Some(win32_combase_c.reentrant_meta_builder(2u64, a))
+            4099u64 => .Some(win32_combase_c.reentrant_meta_builder(3u64, a))
+            4100u64 => .Some(win32_combase_c.reentrant_meta_builder(4u64, a))
+            4101u64 => .Some(win32_combase_c.reentrant_meta_builder(5u64, a))
+            4102u64 => .Some(win32_combase_c.reentrant_meta_builder(6u64, a))
+            4103u64 => .Some(win32_combase_c.reentrant_meta_builder(7u64, a))
+            4104u64 => .Some(win32_combase_c.reentrant_meta_builder(8u64, a))
+            4105u64 => .Some(win32_combase_c.reentrant_meta_builder(9u64, a))
+            _ => .None
+        }
+    }
+    match rax_opt {
+        .Some(rax) => .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .None => .None
+    }
+}
+
 priv fn dispatch_pkg_combase_c(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,
@@ -205,7 +280,7 @@ priv fn dispatch_pkg_combase_c(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    sh.with { tbl =>
+    let out: DispatchSlotOutcome = sh.with { tbl =>
         match tbl.claim<Vec<win32_combase_c.CombaseCState>>(SLOT_COMBASE_C, 0u64) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_combase_c.CombaseCState.new()) }
@@ -217,6 +292,12 @@ priv fn dispatch_pkg_combase_c(
             .Invalid => .Invalid
         }
     }
+    if out is .Busy && sh.with({ tbl => tbl.is_owned_by_self(SLOT_COMBASE_C) }) {
+        if try_reentrant_stateless_combase_c(sh, req) is .Some(reply) {
+            return .Replied(move reply)
+        }
+    }
+    out
 }
 
 priv fn dispatch_body_t3_winrt_1(

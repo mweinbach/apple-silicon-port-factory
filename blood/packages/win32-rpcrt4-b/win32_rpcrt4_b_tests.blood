@@ -1027,3 +1027,97 @@ test "rpcrt4 b mes fixed buffer encode decode round trip" {
         }
     }
 }
+
+test "user marshal resource wire sizing and stateless reentrant ndr simple" {
+    provide { port_guest_mem.GuestMemSys } {
+        let arena = alloc_arena()
+        defer free_arena(arena)
+        let st = Rpcrt4BState.new()
+        defer st.destroy()
+        provide { Rpcrt4BHost.Unavailable } {
+            let w = arena + 0x100u64
+            // HMETAFILE remote with valid 34-byte WMF payload.
+            let wmf: [u8; 34] = [
+                1u8, 0u8, 9u8, 0u8, 0u8, 3u8, 17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 11u8, 2u8, 0xFEu8, 0xFFu8, 9u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8
+            ]
+            raw_wr_u32(w, WDT_REMOTE_CALL)
+            raw_wr_u32(w + 4u64, 1u32)
+            raw_wr_u32(w + 8u64, 34u32)
+            raw_wr_u32(w + 12u64, 34u32)
+            for i in 0u64..34u64 { raw_wr_u8(w + 16u64 + i, wmf[i]) }
+            let cb_mf = UmCallback {
+                address: 1u64, kind: UM_TGT_RESOURCE, dll: "ole32.dll",
+                name: "HMETAFILE_UserUnmarshal", op: UM_OP_UNMARSHAL, flags: 0u32, stub: 0u64, format: 0u64
+            }
+            assert um_resource_wire_size(st, cb_mf, w, 50u64) == .Ok(50u64)
+            assert um_resource_wire_size(st, cb_mf, w, 49u64) == .Err(RPC_INVALID_BOUND)
+            assert um_cb_expected_end(st, cb_mf, w, w + 50u64, 0u64) == .Ok(.Some(w + 50u64))
+            // Corrupt WMF header prefix -> RPC_BAD_STUB_DATA.
+            raw_wr_u8(w + 16u64, 2u8)
+            assert um_resource_wire_size(st, cb_mf, w, 50u64) == .Err(RPC_BAD_STUB_DATA)
+            raw_wr_u8(w + 16u64, 1u8)
+
+            // HMETAFILEPICT remote with nested HMETAFILE.
+            let wp = arena + 0x200u64
+            raw_wr_u32(wp, WDT_REMOTE_CALL)
+            raw_wr_u32(wp + 4u64, 2u32)
+            raw_wr_u32(wp + 20u64, UM_USER_TAG)
+            raw_wr_u32(wp + 24u64, WDT_REMOTE_CALL)
+            raw_wr_u32(wp + 28u64, 3u32)
+            raw_wr_u32(wp + 32u64, 34u32)
+            raw_wr_u32(wp + 36u64, 34u32)
+            for i in 0u64..34u64 { raw_wr_u8(wp + 40u64 + i, wmf[i]) }
+            let cb_mp = UmCallback {
+                address: 1u64, kind: UM_TGT_RESOURCE, dll: "ole32.dll",
+                name: "HMETAFILEPICT_UserUnmarshal", op: UM_OP_UNMARSHAL, flags: 0u32, stub: 0u64, format: 0u64
+            }
+            assert um_resource_wire_size(st, cb_mp, wp, 74u64) == .Ok(74u64)
+            // Null nested id -> 32 bytes.
+            raw_wr_u32(wp + 28u64, 0u32)
+            assert um_resource_wire_size(st, cb_mp, wp, 74u64) == .Ok(32u64)
+
+            // HGLOBAL remote + HBITMAP remote + in-proc tags.
+            let wg = arena + 0x300u64
+            raw_wr_u32(wg, WDT_REMOTE_CALL)
+            raw_wr_u32(wg + 4u64, 5u32)
+            raw_wr_u32(wg + 8u64, 7u32)
+            raw_wr_u32(wg + 12u64, 5u32)
+            raw_wr_u32(wg + 16u64, 7u32)
+            let cb_hg = UmCallback {
+                address: 1u64, kind: UM_TGT_RESOURCE, dll: "ole32.dll",
+                name: "HGLOBAL_UserUnmarshal", op: UM_OP_UNMARSHAL, flags: 0u32, stub: 0u64, format: 0u64
+            }
+            assert um_resource_wire_size(st, cb_hg, wg, 27u64) == .Ok(27u64)
+            raw_wr_u32(wg + 16u64, 8u32)
+            assert um_resource_wire_size(st, cb_hg, wg, 27u64) == .Err(RPC_BAD_STUB_DATA)
+
+            let cb_bm = UmCallback {
+                address: 1u64, kind: UM_TGT_RESOURCE, dll: "combase.dll",
+                name: "HBITMAP_UserUnmarshal", op: UM_OP_UNMARSHAL, flags: 3u32, stub: 0u64, format: 0u64
+            }
+            raw_wr_u32(wg, WDT_INPROC_CALL)
+            assert um_resource_wire_size(st, cb_bm, wg, 8u64) == .Ok(8u64)
+            raw_wr_u32(wg, WDT_REMOTE_CALL)
+            assert um_resource_wire_size(st, cb_bm, wg, 8u64) == .Err(RPC_INVALID_TAG)
+
+            // Stateless NdrSimpleTypeMarshall / Unmarshall roundtrip + STUB_BUFFER_VALID rejection.
+            let stub = arena + 0x400u64
+            let buf = arena + 0x600u64
+            let val = arena + 0x700u64
+            raw_wr_u64(stub + STUB_BUFFER, buf)
+            raw_wr_u64(stub + STUB_START, buf)
+            raw_wr_u64(stub + STUB_END, buf + 16u64)
+            raw_wr_u32(val, 0x1234_5678u32)
+            assert sl_simple_inner(stub, val, 0x08u8, true) == .Ok(())
+            assert raw_rd_u64(stub + STUB_BUFFER) == buf + 4u64
+            assert raw_rd_u32(buf) == 0x1234_5678u32
+            raw_wr_u64(stub + STUB_BUFFER, buf)
+            raw_wr_u32(val, 0u32)
+            assert sl_simple_inner(stub, val, 0x08u8, false) == .Ok(())
+            assert raw_rd_u32(val) == 0x1234_5678u32
+            raw_wr_u16(stub + STUB_FLAGS, STUB_BUFFER_VALID)
+            assert sl_simple_inner(stub, val, 0x08u8, false) == .Err(RPC_BAD_STUB_DATA)
+        }
+    }
+}

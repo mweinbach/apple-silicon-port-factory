@@ -20,17 +20,16 @@ priv const FIRST_CMD_ID: u32 = 1u32
 priv const LAST_CMD_ID: u32 = 0x7FFFu32
 priv const OBJECT_COMPAT_PATH: str = "Software\\Microsoft\\Windows\\CurrentVersion\\ShellCompatibility\\Objects"
 
-priv fn fn_qi_search(
-    mut state: ShlwapiBState,
+priv fn qi_search_resolve(
     base: u64,
     table: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
-    if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if !valid_buffer(out_va, 8u64, true) { return .Err(E_POINTER) }
     let _ = wr_u64(out_va, 0u64)
-    if base == 0u64 || !valid_buffer(iid_va, 16u64, false) { return E_POINTER }
-    let .Some(requested) = rd_guid(iid_va) else { return E_POINTER }
+    if base == 0u64 || !valid_buffer(iid_va, 16u64, false) { return .Err(E_POINTER) }
+    let .Some(requested) = rd_guid(iid_va) else { return .Err(E_POINTER) }
     let remaining: u64 = match ShlwapiBHost.heap_size(table, false) {
         .Some(n) => n / QITAB_SIZE
         .None => std.u64.MAX
@@ -39,35 +38,69 @@ priv fn fn_qi_search(
     let offset: u32 = 0u32
     let found = false
     while !found {
-        if remaining == 0u64 || !valid_buffer(entry, QITAB_SIZE, false) { return E_POINTER }
+        if remaining == 0u64 || !valid_buffer(entry, QITAB_SIZE, false) { return .Err(E_POINTER) }
         remaining -= 1u64
-        let .Some(row_iid) = rd_u64(entry) else { return E_POINTER }
-        let .Some(row_off) = rd_u32(entry + 8u64) else { return E_POINTER }
+        let .Some(row_iid) = rd_u64(entry) else { return .Err(E_POINTER) }
+        let .Some(row_off) = rd_u32(entry + 8u64) else { return .Err(E_POINTER) }
         if row_iid == 0u64 {
             if guid_eq(requested, IID_IUNKNOWN) {
                 offset = rd_u32(table + 8u64) ?? 0u32
                 found = true
             } else {
-                return E_NOINTERFACE
+                return .Err(E_NOINTERFACE)
             }
         } else {
-            if !valid_buffer(row_iid, 16u64, false) { return E_POINTER }
-            let .Some(cand) = rd_guid(row_iid) else { return E_POINTER }
+            if !valid_buffer(row_iid, 16u64, false) { return .Err(E_POINTER) }
+            let .Some(cand) = rd_guid(row_iid) else { return .Err(E_POINTER) }
             if guid_eq(requested, cand) {
                 offset = row_off
                 found = true
             } else {
-                let .Some(next) = checked_add64(entry, QITAB_SIZE) else { return E_POINTER }
+                let .Some(next) = checked_add64(entry, QITAB_SIZE) else { return .Err(E_POINTER) }
                 entry = next
             }
         }
     }
-    let .Some(iface) = checked_add64(base, offset.to_u64()) else { return E_POINTER }
+    let .Some(iface) = checked_add64(base, offset.to_u64()) else { return .Err(E_POINTER) }
     if ShlwapiBHost.heap_size(base, false) is .Some(n) {
-        let .Some(need) = checked_add64(offset.to_u64(), 8u64) else { return E_POINTER }
-        if n < need { return E_POINTER }
+        let .Some(need) = checked_add64(offset.to_u64(), 8u64) else { return .Err(E_POINTER) }
+        if n < need { return .Err(E_POINTER) }
     }
-    if !valid_table(iface, 1u64) { return E_POINTER }
+    if !valid_table(iface, 1u64) { return .Err(E_POINTER) }
+    .Ok(iface)
+}
+
+/// Stateless re-entrant `QISearch` (delegates `AddRef` to `ShlwapiBHost.call_guest`).
+pub fn reentrant_qi_search(
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let out_va = a.r9
+    let iface = match qi_search_resolve(a.rcx, a.rdx, a.r8, out_va) {
+        .Ok(p) => p
+        .Err(hr) => return ret_i32(hr)
+    }
+    let .Some(vt) = rd_u64(iface) else { return ret_i32(E_POINTER) }
+    let .Some(fn_va) = rd_u64(vt + 8u64) else { return ret_i32(E_POINTER) }
+    if fn_va == 0u64 { return ret_i32(E_POINTER) }
+    let _ = wr_u64(out_va, iface)
+    if ShlwapiBHost.call_guest(fn_va, iface, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
+        let _ = wr_u64(out_va, 0u64)
+        return ret_i32(E_NOINTERFACE)
+    }
+    ret_i32(S_OK)
+}
+
+priv fn fn_qi_search(
+    mut state: ShlwapiBState,
+    base: u64,
+    table: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let iface = match qi_search_resolve(base, table, iid_va, out_va) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
     let _ = wr_u64(out_va, iface)
     if com_call_raw(mut state, iface, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_none() {
         let _ = wr_u64(out_va, 0u64)
@@ -352,6 +385,105 @@ priv fn fn_icp_invoke_with_cancel(
     fn_icp_simple_invoke(mut state, point, dispid, params)
 }
 
+priv const PIDL_TMP_STREAM_MAGIC: u64 = 0x5049_444C_5354_5231u64
+priv const PIDL_TMP_STREAM_HDR: u64 = 40u64
+priv const PIDL_TMP_STREAM_MAX: u32 = 65_537u32
+
+priv fn is_pidl_tmp_stream(this_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if this_va == 0u64 || !valid_buffer(this_va, PIDL_TMP_STREAM_HDR, true) { return .None }
+    if (rd_u64(this_va + 8u64) ?? 1u64) != 0u64 { return .None }
+    if (rd_u64(this_va + 16u64) ?? 0u64) != PIDL_TMP_STREAM_MAGIC { return .None }
+    let len = rd_u32(this_va + 24u64) ?? 0u32
+    if len > PIDL_TMP_STREAM_MAX || !valid_buffer(this_va + PIDL_TMP_STREAM_HDR, len.to_u64(), false) {
+        return .None
+    }
+    .Some(len)
+}
+
+/// Stateless re-entrant `IStream::{AddRef,Release,Read}` for the ephemeral
+/// inline-buffered stream passed by `fn_istream_read_pidl` to `ILLoadFromStream`.
+pub fn reentrant_vt_stream(slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    let this_va = a.rcx
+    let .Some(len) = is_pidl_tmp_stream(this_va) else {
+        return if slot == VT_STREAM_READ { ret_i32(STG_E_INVALIDPOINTER) } else { 0u64 }
+    }
+    if slot == VT_STREAM_ADDREF {
+        let refs = (rd_u32(this_va + 32u64) ?? 0u32) + 1u32
+        let _ = wr_u32(this_va + 32u64, refs)
+        return refs.to_u64()
+    }
+    if slot == VT_STREAM_RELEASE {
+        let refs = rd_u32(this_va + 32u64) ?? 0u32
+        let next = if refs > 0u32 { refs - 1u32 } else { 0u32 }
+        let _ = wr_u32(this_va + 32u64, next)
+        return next.to_u64()
+    }
+    if slot == VT_STREAM_READ {
+        let dst = a.rdx
+        let count = a.u32(2u64)
+        let read_va = a.r9
+        if read_va != 0u64 && !valid_buffer(read_va, 4u64, true) { return ret_i32(STG_E_INVALIDPOINTER) }
+        let pos = rd_u32(this_va + 28u64) ?? len
+        let avail = if len > pos { len - pos } else { 0u32 }
+        let n = if count < avail { count } else { avail }
+        if n != 0u32 {
+            if !valid_buffer(dst, n.to_u64(), true) { return ret_i32(STG_E_INVALIDPOINTER) }
+            let _ = move_guest(dst, this_va + PIDL_TMP_STREAM_HDR + pos.to_u64(), n.to_u64())
+            let _ = wr_u32(this_va + 28u64, pos + n)
+        }
+        if read_va != 0u64 { let _ = wr_u32(read_va, n) }
+        return ret_i32(S_OK)
+    }
+    ret_i32(E_NOTIMPL)
+}
+
+priv fn is_owned_wrapper_stream(state: ShlwapiBState, stream: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.vtable_stream_va == 0u64 { return false }
+    if (rd_u64(stream) ?? 0u64) != state.vtable_stream_va { return false }
+    let .Some(id) = stream_id_from_this(stream) else { return false }
+    let .Some(obj) = state.streams.get_view(id) else { return false }
+    obj.obj_va == stream
+}
+
+priv fn pidl_measure_bytes(pidl: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if pidl == 0u64 { return .Some(0u16) }
+    let off: u64 = 0u64
+    while off <= 0xFFFFu64 {
+        let .Some(cur) = checked_add64(pidl, off) else { return .None }
+        if !valid_buffer(cur, 2u64, false) { return .None }
+        let cb = (rd_u16(cur) ?? 0u16).to_u64()
+        if cb == 0u64 {
+            let total = off + 2u64
+            if total > 0xFFFFu64 { return .None }
+            return .Some(total.to_u16())
+        }
+        if cb < 2u64 || cb > 0xFFFFu64 - off { return .None }
+        if !valid_buffer(cur, cb, false) { return .None }
+        off += cb
+    }
+    .None
+}
+
+priv fn owned_stream_read_exact(
+    mut state: ShlwapiBState, stream: u64, dst: u64, count: u32, cnt_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if count == 0u32 { return S_OK }
+    let _ = wr_u32(cnt_va, 0u32)
+    let hr = to_i32(vt_stream_read(mut state, stream, dst, count, cnt_va))
+    let got = rd_u32(cnt_va) ?? 0u32
+    if hr < 0i32 || got != count { E_FAIL } else { S_OK }
+}
+
+priv fn owned_stream_write_exact(
+    mut state: ShlwapiBState, stream: u64, src: u64, count: u32, cnt_va: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+    if count == 0u32 { return S_OK }
+    let _ = wr_u32(cnt_va, 0u32)
+    let hr = to_i32(vt_stream_write(mut state, stream, src, count, cnt_va))
+    let put = rd_u32(cnt_va) ?? 0u32
+    if hr < 0i32 || put != count { E_FAIL } else { S_OK }
+}
+
 priv fn fn_istream_read_pidl(
     mut state: ShlwapiBState,
     stream: u64,
@@ -360,6 +492,55 @@ priv fn fn_istream_read_pidl(
     if !valid_buffer(out_va, 8u64, true) { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if !valid_table(stream, 3u64) { return E_INVALIDARG }
+    if is_owned_wrapper_stream(state, stream) {
+        let scratch = internal_heap_alloc(mut state, 16u64, true)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let hdr_va = scratch
+        let cnt_va = scratch + 4u64
+        let tmp_va = scratch + 8u64
+        let _ = vt_stream_addref(mut state, stream)
+        let hr = owned_stream_read_exact(mut state, stream, hdr_va, 2u32, cnt_va)
+        if hr < 0i32 {
+            let _ = vt_stream_release(mut state, stream)
+            free_scratch(mut state, scratch)
+            return E_FAIL
+        }
+        let sz = rd_u16(hdr_va) ?? 0u16
+        if sz == 0u16 {
+            let _ = vt_stream_release(mut state, stream)
+            free_scratch(mut state, scratch)
+            return S_OK
+        }
+        let proxy_len = 2u64 + sz.to_u64()
+        let proxy_va = internal_heap_alloc(mut state, PIDL_TMP_STREAM_HDR + proxy_len, true)
+        if proxy_va == 0u64 {
+            let _ = vt_stream_release(mut state, stream)
+            free_scratch(mut state, scratch)
+            return E_OUTOFMEMORY
+        }
+        let data_va = proxy_va + PIDL_TMP_STREAM_HDR + 2u64
+        let rhr = owned_stream_read_exact(mut state, stream, data_va, sz.to_u32(), cnt_va)
+        let _ = vt_stream_release(mut state, stream)
+        if rhr < 0i32 || pidl_measure_bytes(data_va) != .Some(sz) {
+            free_scratch(mut state, proxy_va)
+            free_scratch(mut state, scratch)
+            return E_FAIL
+        }
+        let _ = wr_u64(proxy_va, state.vtable_stream_va)
+        let _ = wr_u64(proxy_va + 8u64, 0u64)
+        let _ = wr_u64(proxy_va + 16u64, PIDL_TMP_STREAM_MAGIC)
+        let _ = wr_u32(proxy_va + 24u64, proxy_len.to_u32())
+        let _ = wr_u32(proxy_va + 28u64, 0u32)
+        let _ = wr_u32(proxy_va + 32u64, 1u32)
+        let _ = wr_u16(proxy_va + PIDL_TMP_STREAM_HDR, sz)
+        let lhr = to_i32(ShlwapiBHost.call_shell(.ILLoadFromStream, proxy_va, tmp_va, 0u64, 0u64, 0u64, 0u64))
+        let val = rd_u64(tmp_va) ?? 0u64
+        let _ = wr_u64(proxy_va + 16u64, 0u64)
+        free_scratch(mut state, proxy_va)
+        free_scratch(mut state, scratch)
+        if lhr >= 0i32 { let _ = wr_u64(out_va, val) }
+        return lhr
+    }
     let tmp = internal_heap_alloc(mut state, 8u64, true)
     if tmp == 0u64 { return E_OUTOFMEMORY }
     let hr = to_i32(ShlwapiBHost.call_shell(.ILLoadFromStream, stream, tmp, 0u64, 0u64, 0u64, 0u64))
@@ -371,8 +552,25 @@ priv fn fn_istream_read_pidl(
     hr
 }
 
-priv fn fn_istream_write_pidl(stream: u64, pidl: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
+priv fn fn_istream_write_pidl(
+    mut state: ShlwapiBState, stream: u64, pidl: u64
+) -> i32 needs { port_guest_mem.GuestMemSys, ShlwapiBHost } {
     if !valid_table(stream, 4u64) { return E_INVALIDARG }
+    if is_owned_wrapper_stream(state, stream) {
+        let .Some(sz) = pidl_measure_bytes(pidl) else { return E_INVALIDARG }
+        let scratch = internal_heap_alloc(mut state, 8u64, true)
+        if scratch == 0u64 { return E_OUTOFMEMORY }
+        let _ = wr_u16(scratch, sz)
+        let cnt_va = scratch + 4u64
+        let _ = vt_stream_addref(mut state, stream)
+        let hr = owned_stream_write_exact(mut state, stream, scratch, 2u32, cnt_va)
+        if hr >= 0i32 && sz != 0u16 {
+            hr = owned_stream_write_exact(mut state, stream, pidl, sz.to_u32(), cnt_va)
+        }
+        let _ = vt_stream_release(mut state, stream)
+        free_scratch(mut state, scratch)
+        return if hr < 0i32 { E_FAIL } else { S_OK }
+    }
     to_i32(ShlwapiBHost.call_shell(.ILSaveToStream, stream, pidl, 0u64, 0u64, 0u64, 0u64))
 }
 

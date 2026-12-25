@@ -172,9 +172,71 @@ pub fn is_internal_va(va: u64) -> bool {
     internal_id_from_va(va).is_some()
 }
 
-/// Return `true` iff `va` maps to a primary export token OR an internal slot in slot `0x82`.
+/// ASCII-sorted exact names of the `15` `mscoree.dll` replacement exports
+/// (`register_mscoree_replacements`, superseding `win32-media-extra`).
+pub const MSCOREE_REPL_NAMES: [str; 15] = [
+    "CLRCreateInstance" // 0
+    "CorBindToRuntimeEx" // 1
+    "CorBindToRuntimeHost" // 2
+    "CorExitProcess" // 3
+    "GetCORSystemDirectory" // 4
+    "GetCORVersion" // 5
+    "GetRealProcAddress" // 6
+    "GetRequestedRuntimeVersion" // 7
+    "GetVersionFromProcess" // 8
+    "LoadLibraryShim" // 9
+    "StrongNameErrorInfo" // 10
+    "StrongNameFreeBuffer" // 11
+    "StrongNameSignatureVerificationEx" // 12
+    "_CorDllMain" // 13
+    "_CorExeMain" // 14
+]
+
+/// Decode a replacement export VA relative to `(base, stride)` into `0..15`.
+pub fn mscoree_repl_slot_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(sub_base) = checked_add64(base, MSCOREE_REPL_BASE_OFFSET) else { return .None }
+    if va < sub_base { return .None }
+    let delta = va - sub_base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= MSCOREE_REPL_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Return the default synthetic dispatch VA for replacement slot `id` (`0..15`).
+pub fn mscoree_repl_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= MSCOREE_REPL_COUNT { return .None }
+    .Some(MSCOREE_REPL_BASE + (idx * DISPATCH_STRIDE))
+}
+
+/// Register all `15` `mscoree.dll` replacement `.FnPtr` exports at
+/// `base + MSCOREE_REPL_BASE_OFFSET + i * stride`. Returns `0` on invalid
+/// `(base, stride)` or overflow; otherwise overwrites stubs and returns `15`.
+pub fn register_mscoree_replacements(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 {
+    if base == 0u64 || stride == 0u64 { return 0u64 }
+    let .Some(sub_base) = checked_add64(base, MSCOREE_REPL_BASE_OFFSET) else { return 0u64 }
+    let .Some(span) = checked_mul64(MSCOREE_REPL_COUNT - 1u64, stride) else { return 0u64 }
+    if checked_add64(sub_base, span).is_none() { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0u64..MSCOREE_REPL_COUNT {
+        let name = MSCOREE_REPL_NAMES[i]
+        reg.register_export(MSCOREE_DLL, .Name(name.clone()), .FnPtr(sub_base + (i * stride)))
+        count += 1u64
+    }
+    count
+}
+
+/// Return `true` iff `va` maps to a primary export token, internal slot, or replacement slot in slot `0x82`.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_internal_va(va)
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || is_internal_va(va)
+        || mscoree_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn has_direct_concrete_key(reg: win32_abi_core.DllRegistry, key: win32_abi_core.ExportKey) -> bool {

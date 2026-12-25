@@ -241,8 +241,10 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
     fn gdi_get_object_type(handle: u64) -> u32 {
         let bh = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 76u64).to_u64()
         let ph = port_guest_mem.GuestMemSys.rd_u32(cfg_va + 80u64).to_u64()
-        if handle == bh && bh != 0u64 { return 7u32 }
-        if handle == ph && ph != 0u64 { return 5u32 }
+        let bh64 = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 96u64)
+        let ph64 = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 104u64)
+        if (handle == bh && bh != 0u64) || (handle == bh64 && bh64 != 0u64) { return 7u32 }
+        if (handle == ph && ph != 0u64) || (handle == ph64 && ph64 != 0u64) { return 5u32 }
         0u32
     }
     fn gdi_get_bitmap_header(_handle: u64) -> Option<BitmapHeader> {
@@ -257,7 +259,8 @@ priv layer MockCombaseHost(cfg_va: u64): CombaseBHost needs { port_guest_mem.Gue
         0i32
     }
     fn gdi_create_bitmap(_w: i32, _h: i32, _p: u32, _b: u32, _bits: u64) -> u64 {
-        port_guest_mem.GuestMemSys.rd_u32(cfg_va + 76u64).to_u64()
+        let bh64 = port_guest_mem.GuestMemSys.rd_u64(cfg_va + 96u64)
+        if bh64 != 0u64 { bh64 } else { port_guest_mem.GuestMemSys.rd_u32(cfg_va + 76u64).to_u64() }
     }
     fn gdi_get_palette_entries(_handle: u64, _start: u32, count: u32, dst_va: u64) -> u32 {
         if count == 0u32 { return 2u32 }
@@ -648,5 +651,59 @@ test "cancel cleanup58 interface marshaling and ctx171 light187" {
             assert(!st.empty_attr_views.contains(ev))
         }
         st.destroy()
+    }
+}
+
+test "bitmap 64-bit live handle remote and inproc wire roundtrip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try CombaseBState.new()) else { assert(false); return }
+        let cfg = alloc_scratch(mut st, 128u64)
+        let h64: u64 = 0x0000_0007_0000_0101u64
+        let h64_zero_lo: u64 = 0x0000_0009_0000_0000u64
+        port_guest_mem.GuestMemSys.wr_u32(cfg + 76u64, 0x101u32) // collides with low32 of h64
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 96u64, h64)
+        port_guest_mem.GuestMemSys.wr_u64(cfg + 104u64, h64_zero_lo)
+        let flags_va = alloc_scratch(mut st, 4u64)
+        let slot_va = alloc_scratch(mut st, 8u64)
+        let wire = alloc_scratch(mut st, 128u64)
+        let out_slot = alloc_scratch(mut st, 8u64)
+        provide { MockCombaseHost(cfg) } {
+            // Remote bitmap (MSHCTX_DIFFERENTMACHINE = 2): 32 + 4 = 36 bytes
+            port_guest_mem.GuestMemSys.wr_u32(flags_va, 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, h64)
+            assert(gdi_user_size(st, false, flags_va, 0u32, slot_va) == .Ok(36u32))
+            assert(gdi_user_marshal_stateful(mut st, false, flags_va, wire, slot_va) == .Ok(wire + 36u64))
+            assert(gdi_user_unmarshal(st, false, flags_va, wire, out_slot) == .Ok(wire + 36u64))
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_slot) == h64)
+            // Remote palette with low32 == 0 emits non-zero discriminant 1
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, h64_zero_lo)
+            assert(gdi_user_marshal_stateful(mut st, true, flags_va, wire, slot_va) == .Ok(wire + 24u64))
+            assert(port_guest_mem.GuestMemSys.rd_u32(wire + 4u64) == 1u32)
+            // In-process 64-bit bitmap (MSHCTX_INPROC = 3): 8-byte wire, avoids colliding low32 0x101
+            port_guest_mem.GuestMemSys.wr_u32(flags_va, 3u32)
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, h64)
+            assert(gdi_user_size(st, false, flags_va, 0u32, slot_va) == .Ok(8u32))
+            assert(gdi_user_marshal_stateful(mut st, false, flags_va, wire, slot_va) == .Ok(wire + 8u64))
+            assert(port_guest_mem.GuestMemSys.rd_u32(wire) == WDT_INPROC_CALL)
+            let wid = port_guest_mem.GuestMemSys.rd_u32(wire + 4u64)
+            assert(wid != 0u32 && wid != 0x101u32)
+            port_guest_mem.GuestMemSys.wr_u64(out_slot, 0u64)
+            assert(gdi_user_unmarshal(st, false, flags_va, wire, out_slot) == .Ok(wire + 8u64))
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_slot) == h64)
+            // 32-bit handle stays verbatim without using intern map
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, 0x101u64)
+            assert(gdi_user_marshal_stateful(mut st, false, flags_va, wire + 16u64, slot_va) == .Ok(wire + 24u64))
+            assert(port_guest_mem.GuestMemSys.rd_u32(wire + 20u64) == 0x101u32)
+            assert(gdi_user_unmarshal(st, false, flags_va, wire + 16u64, out_slot) == .Ok(wire + 24u64))
+            assert(port_guest_mem.GuestMemSys.rd_u64(out_slot) == 0x101u64)
+            // Deleted 64-bit handle fails live revalidation on decode
+            port_guest_mem.GuestMemSys.wr_u64(cfg + 96u64, 0u64)
+            assert(gdi_user_unmarshal(st, false, flags_va, wire, out_slot) == .Err(RPC_X_BAD_STUB_DATA))
+            // Bogus 64-bit handle fails sizing with RPC_X_BAD_STUB_DATA
+            port_guest_mem.GuestMemSys.wr_u64(slot_va, 0x0000_000B_0000_DEADu64)
+            assert(gdi_user_size(st, false, flags_va, 0u32, slot_va) == .Err(RPC_X_BAD_STUB_DATA))
+        }
+        st.destroy()
+        assert(st.gdi_wire_to_id.is_empty() && st.gdi_id_to_wire.is_empty())
     }
 }

@@ -258,6 +258,211 @@ priv fn dispatch_meta_builder_state(
     hr
 }
 
+priv const META_BUF_MAGIC: u64 = 0x4D45_5441_424C_4431u64
+priv const META_BUF_HDR: u64 = 64u64
+priv const META_BUF_CAP: u64 = 16_384u64
+
+priv fn meta_buf_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn meta_buf_push_str(mut out: Vec<u8>, s: str) -> bool {
+    if out.len() + 4u64 > META_BUF_CAP || s.len() > META_BUF_CAP - (out.len() + 4u64) {
+        return false
+    }
+    meta_buf_push_u32(mut out, s.len().to_u32())
+    for i in 0u64..s.len() { out.push(s.byte(i)) }
+    true
+}
+
+priv fn meta_buf_push_strs(mut out: Vec<u8>, xs: [str]) -> bool {
+    if xs.len() > PARAM_MAX_ELEMENTS || out.len() + 4u64 > META_BUF_CAP { return false }
+    meta_buf_push_u32(mut out, xs.len().to_u32())
+    for i in 0u64..xs.len() {
+        if !meta_buf_push_str(mut out, xs[i]) { return false }
+    }
+    true
+}
+
+priv fn meta_buf_write_err(va: u64, hr: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 2u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, hr.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 56u64, 0u32)
+}
+
+priv fn meta_buf_encode(va: u64, mb: MetaBuilderState) -> bool needs { port_guest_mem.GuestMemSys } {
+    match mb {
+        .Empty => {
+            port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(va + 56u64, 0u32)
+            true
+        }
+        .Err(hr) => {
+            meta_buf_write_err(va, hr)
+            true
+        }
+        .Ok(rec) => {
+            let tag: u32 = 0u32
+            let flags: u32 = 0u32
+            let arity: u64 = 0u64
+            let guid = IID_IUNKNOWN
+            let payload: Vec<u8> = []
+            match rec {
+                .Interface(g) => { tag = 0u32; guid = g }
+                .Delegate(g) => { tag = 1u32; guid = g }
+                .Generic { piid, arity: a, is_delegate } => {
+                    tag = 2u32; flags = if is_delegate { 1u32 } else { 0u32 }; arity = a; guid = piid
+                }
+                .Group { prefix, name, default_itf } => {
+                    tag = 3u32
+                    if !meta_buf_push_str(mut payload, prefix) || !meta_buf_push_str(mut payload, name) { return false }
+                    match default_itf {
+                        .Known(g) => { flags = 0u32; guid = g }
+                        .Named(dn) => {
+                            flags = 1u32
+                            if !meta_buf_push_str(mut payload, dn) { return false }
+                        }
+                        .Generic(parts) => {
+                            flags = 2u32
+                            if !meta_buf_push_strs(mut payload, parts.view_of()) { return false }
+                        }
+                    }
+                }
+                .Struct { name, fields } => {
+                    tag = 4u32
+                    if !meta_buf_push_str(mut payload, name) || !meta_buf_push_strs(mut payload, fields.view_of()) { return false }
+                }
+                .Enum { name, base_code } => {
+                    tag = 5u32
+                    if !meta_buf_push_str(mut payload, name) || !meta_buf_push_str(mut payload, base_code) { return false }
+                }
+            }
+            if payload.len() > META_BUF_CAP { return false }
+            port_guest_mem.GuestMemSys.wr_u32(va + 16u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(va + 20u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(va + 24u64, tag)
+            port_guest_mem.GuestMemSys.wr_u32(va + 28u64, flags)
+            port_guest_mem.GuestMemSys.wr_u64(va + 32u64, arity)
+            guest_write_guid_raw(va + 40u64, guid)
+            port_guest_mem.GuestMemSys.wr_u32(va + 56u64, payload.len().to_u32())
+            if !payload.is_empty() {
+                port_guest_mem.GuestMemSys.write_from(va + META_BUF_HDR, payload.view_of(), payload.len())
+            }
+            true
+        }
+    }
+}
+
+priv fn meta_buf_read_u32(base: u64, mut pos: u64, end: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if end - pos < 4u64 { return .None }
+    let v = port_guest_mem.GuestMemSys.rd_u32(base + pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn meta_buf_read_str(base: u64, mut pos: u64, end: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    let n = meta_buf_read_u32(base, mut pos, end)?.to_u64()
+    if n > end - pos { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { raw.push(port_guest_mem.GuestMemSys.rd_u8(base + pos + i)) }
+    pos += n
+    (try std.text.from_utf8(raw)).ok()
+}
+
+priv fn meta_buf_read_strs(base: u64, mut pos: u64, end: u64) -> Option<Vec<str>> needs { port_guest_mem.GuestMemSys } {
+    let count = meta_buf_read_u32(base, mut pos, end)?.to_u64()
+    if count > PARAM_MAX_ELEMENTS { return .None }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        out.push(meta_buf_read_str(base, mut pos, end)?)
+    }
+    .Some(move out)
+}
+
+priv fn meta_buf_decode(va: u64) -> Result<MetaBuilderState, ()> needs { port_guest_mem.GuestMemSys } {
+    let st = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+    if st == 0u32 { return .Ok(.Empty) }
+    if st == 2u32 {
+        return .Ok(.Err(port_guest_mem.GuestMemSys.rd_u32(va + 20u64).cast_signed()))
+    }
+    if st != 1u32 { return .Err(()) }
+    let tag = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 28u64)
+    let arity = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+    let guid = guest_read_guid_raw(va + 40u64)
+    let plen = port_guest_mem.GuestMemSys.rd_u32(va + 56u64).to_u64()
+    if plen > META_BUF_CAP { return .Err(()) }
+    let pbase = va + META_BUF_HDR
+    let pos: u64 = 0u64
+    let rec: MetaRecord = match tag {
+        0u32 => .Interface(guid)
+        1u32 => .Delegate(guid)
+        2u32 => .Generic { piid: guid, arity, is_delegate: flags != 0u32 }
+        3u32 => {
+            let .Some(prefix) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+            let .Some(name) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+            let def: MetaDefaultInterface = match flags {
+                0u32 => .Known(guid)
+                1u32 => {
+                    let .Some(dn) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+                    .Named(move dn)
+                }
+                2u32 => {
+                    let .Some(parts) = meta_buf_read_strs(pbase, mut pos, plen) else { return .Err(()) }
+                    .Generic(move parts)
+                }
+                _ => return .Err(())
+            }
+            .Group { prefix: move prefix, name: move name, default_itf: move def }
+        }
+        4u32 => {
+            let .Some(name) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+            let .Some(fields) = meta_buf_read_strs(pbase, mut pos, plen) else { return .Err(()) }
+            .Struct { name: move name, fields: move fields }
+        }
+        5u32 => {
+            let .Some(name) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+            let .Some(base_code) = meta_buf_read_str(pbase, mut pos, plen) else { return .Err(()) }
+            .Enum { name: move name, base_code: move base_code }
+        }
+        _ => return .Err(())
+    }
+    if pos != plen { return .Err(()) }
+    .Ok(.Ok(move rec))
+}
+
+/// Stateless re-entrant `IRoSimpleMetaDataBuilder` vtable handler (`slot` `0..10`)
+/// backed by the inline fixed-capacity guest buffer owned by `locate_metadata`.
+pub fn reentrant_meta_builder(
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CombaseCHost } {
+    if slot >= 10u64 { return E_INVALIDARG.cast_unsigned().to_u64() }
+    let this_va = a.rcx
+    if this_va == 0u64 || !writable_range(this_va, META_BUF_HDR) {
+        return E_INVALIDARG.cast_unsigned().to_u64()
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(this_va + 8u64) != META_BUF_MAGIC {
+        return E_INVALIDARG.cast_unsigned().to_u64()
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(this_va + 60u64).to_u64()
+    if cap != META_BUF_CAP || !writable_range(this_va, META_BUF_HDR + cap) {
+        return E_INVALIDARG.cast_unsigned().to_u64()
+    }
+    let .Ok(mb) = meta_buf_decode(this_va) else {
+        return E_INVALIDARG.cast_unsigned().to_u64()
+    }
+    let hr = dispatch_meta_builder_standalone(mut mb, slot, a)
+    if !meta_buf_encode(this_va, mb) {
+        meta_buf_write_err(this_va, E_OUTOFMEMORY)
+        return E_OUTOFMEMORY.cast_unsigned().to_u64()
+    }
+    hr.cast_unsigned().to_u64()
+}
+
 priv fn locate_metadata(
     mut state: CombaseCState,
     locator_va: u64,
@@ -270,12 +475,14 @@ priv fn locate_metadata(
     if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
     let text_va = alloc_wide_z_str(mut state, ty)
     if text_va == 0u64 { return .Err(E_OUTOFMEMORY) }
-    let builder_va = priv_alloc(mut state, 8u64)
+    let builder_va = priv_alloc_zero(mut state, META_BUF_HDR + META_BUF_CAP)
     if builder_va == 0u64 {
         priv_free(mut state, text_va)
         return .Err(E_OUTOFMEMORY)
     }
     port_guest_mem.GuestMemSys.wr_u64(builder_va, state.vtables.meta_builder)
+    port_guest_mem.GuestMemSys.wr_u64(builder_va + 8u64, META_BUF_MAGIC)
+    port_guest_mem.GuestMemSys.wr_u32(builder_va + 60u64, META_BUF_CAP.to_u32())
     let call_res = CombaseCHost.call_meta_locator(locator_va, text_va, builder_va)
     let hr: i32 = E_FAIL
     let mb: MetaBuilderState = .Empty
@@ -289,12 +496,19 @@ priv fn locate_metadata(
             let args: [u64; 3] = [locator_va, text_va, builder_va]
             let raw = invoke_target(mut state, target, args)
             mb = state.meta_builders.remove(builder_va) ?? .Empty
+            if mb is .Empty && port_guest_mem.GuestMemSys.rd_u32(builder_va + 16u64) != 0u32 {
+                mb = match meta_buf_decode(builder_va) {
+                    .Ok(decoded) => move decoded
+                    .Err(_) => .Err(E_INVALIDARG)
+                }
+            }
             hr = match raw {
                 .Some(v) => (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
                 .None => E_FAIL
             }
         }
     }
+    port_guest_mem.GuestMemSys.wr_u64(builder_va + 8u64, 0u64)
     priv_free(mut state, builder_va)
     priv_free(mut state, text_va)
     match mb {

@@ -471,3 +471,41 @@ test "catalog469 singleton interfaces class process runtime and typelib" {
         st.destroy()
     }
 }
+
+test "reentrant meta builder inline guest buffer roundtrip and bounds" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = CombaseCState.new()
+        let b = priv_alloc_zero(mut st, META_BUF_HDR + META_BUF_CAP)
+        assert(b != 0u64)
+        provide { CombaseCHost.Unavailable } {
+            let g = t_guid(mut st, TEST_IID_CUSTOM)
+            // Missing magic is rejected.
+            assert(reentrant_meta_builder(0u64, Win64Args { rcx: b, rdx: g }) == E_INVALIDARG.cast_unsigned().to_u64())
+            port_guest_mem.GuestMemSys.wr_u64(b + 8u64, META_BUF_MAGIC)
+            port_guest_mem.GuestMemSys.wr_u32(b + 60u64, META_BUF_CAP.to_u32())
+            // SetParameterizedInterface (slot 8) succeeds once, rejects second call.
+            assert(reentrant_meta_builder(8u64, Win64Args { rcx: b, rdx: g, r8: 2u64 }) == S_OK.cast_unsigned().to_u64())
+            assert(meta_buf_decode(b) == .Ok(.Ok(.Generic { piid: TEST_IID_CUSTOM, arity: 2u64, is_delegate: false })))
+            assert(reentrant_meta_builder(0u64, Win64Args { rcx: b, rdx: g }) == E_INVALIDARG.cast_unsigned().to_u64())
+            assert(meta_buf_decode(b) == .Ok(.Err(E_INVALIDARG)))
+            // Reset and test Group with Generic default names (slot 5) + SetEnum (slot 7).
+            port_guest_mem.GuestMemSys.wr_u32(b + 16u64, 0u32)
+            let w_cls = alloc_wide_z_str(mut st, "My.Class")
+            let w_p0 = alloc_wide_z_str(mut st, "My.IFoo")
+            let arr = t_alloc(mut st, 8u64)
+            port_guest_mem.GuestMemSys.wr_u64(arr, w_p0)
+            assert(reentrant_meta_builder(5u64, Win64Args { rcx: b, rdx: w_cls, r8: 1u64, r9: arr }) == S_OK.cast_unsigned().to_u64())
+            assert(meta_buf_decode(b) == .Ok(.Ok(.Group {
+                prefix: "rc("
+                name: "My.Class"
+                default_itf: .Generic(["My.IFoo"])
+            })))
+            // Out-of-range slot and invalid payload_cap rejected.
+            assert(reentrant_meta_builder(10u64, Win64Args { rcx: b }) == E_INVALIDARG.cast_unsigned().to_u64())
+            port_guest_mem.GuestMemSys.wr_u32(b + 60u64, 128u32)
+            assert(reentrant_meta_builder(0u64, Win64Args { rcx: b, rdx: g }) == E_INVALIDARG.cast_unsigned().to_u64())
+        }
+        priv_free(mut st, b)
+        st.destroy()
+    }
+}
