@@ -359,9 +359,23 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(low_u32(id))
 }
 
-/// True iff `va` is a 16-byte-aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+/// Decode a reserved internal host-dispatch VA inside `(base, stride)` into `0..INTERNAL_SLOT_COUNT`.
+pub fn internal_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(ibase) = checked_add64(base, INTERNAL_BASE_OFFSET) else { return .None }
+    if va < ibase { return .None }
+    let off = va - ibase
+    if (off % stride) != 0u64 { return .None }
+    let id = off / stride
+    if id >= INTERNAL_SLOT_COUNT { return .None }
+    .Some(low_u32(id))
+}
+
+/// True iff `va` is a default-band public export (`[DISPATCH_BASE, DISPATCH_END)`)
+/// or a reserved internal host-dispatch slot.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 /// Return the synthetic VA for slot `id` in the default dispatch band.

@@ -277,6 +277,11 @@ priv layer RunnerDpapiKeyHook(
     }
 }
 
+priv const GDI32A_DC_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const GDI32A_DC_TAG: u64 = 0xA444_4300_0000_0000u64
+/// Matches `win32_gdi32_a.INTERNAL_DELETE_DC_VA` (unexported internal slot in `wwin32u`).
+priv const GDI32A_INTERNAL_DELETE_DC_VA: u64 = 0xFFFF_4000_0401_0000u64
+
 @derive(Copy, Eq, Show)
 priv enum GdiFallbackReq {
     CreateCompatibleDc(u64)
@@ -354,11 +359,22 @@ priv fn run_gdi_fallback(
             put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
             .Some(new_dc)
         }
-        .DeleteDc(_hdc) => {
-            // `win32-gdi32-a.delete_internal_dc` has no exported dispatch slot in
-            // `win32-shard-win32u` yet; return `.Some(0)` honestly rather than faking
-            // deletion via `GdiDeleteLocalDC` (which leaves the DC live).
-            .Some(0u64)
+        .DeleteDc(hdc) => {
+            if (hdc & GDI32A_DC_TAG_MASK) != GDI32A_DC_TAG {
+                return .Some(0u64)
+            }
+            if !W2Dispatch.call_w2_shard_contains(WSHARD_WIN32U, GDI32A_INTERNAL_DELETE_DC_VA) {
+                return .Some(0u64)
+            }
+            let host_ctx = RunnerThreadLocal.get_wave_ctx()
+            match W2Dispatch.call_w2_shard(
+                WSHARD_WIN32U, host_ctx, GDI32A_INTERNAL_DELETE_DC_VA,
+                hdc, 0u64, 0u64, 0u64, 0u64,
+                0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+            ) {
+                .Continue(rax) => .Some(rax & 0xFFFF_FFFFu64)
+                _ => .Some(0u64)
+            }
         }
         .DeleteObject(ho) => {
             let saved_le = win32_rt_base.tls_get_last_error()

@@ -1079,3 +1079,37 @@ test "leaf client slots, local helpers, and external bitmap dims" {
         free_page(dig_va, 4096u64)
     }
 }
+
+test "internal delete_dc dispatch slot stays unexported and deletes 0xA4 DCs" {
+    assert INTERNAL_DELETE_DC_VA == 0xFFFF_4000_0401_0000u64
+    assert is_dispatch_va(INTERNAL_DELETE_DC_VA)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(INTERNAL_DELETE_DC_VA - DISPATCH_STRIDE)
+    assert !is_dispatch_va(INTERNAL_DELETE_DC_VA + 1u64)
+    assert !is_dispatch_va(INTERNAL_DELETE_DC_VA + DISPATCH_STRIDE)
+    assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, INTERNAL_DELETE_DC_VA).is_none()
+    assert internal_slot_from_va(0u64, 16u64, INTERNAL_DELETE_DC_VA).is_none()
+    assert internal_slot_from_va(DISPATCH_BASE, 0u64, INTERNAL_DELETE_DC_VA).is_none()
+    assert internal_slot_from_va(std.u64.MAX - 8u64, 16u64, std.u64.MAX).is_none()
+    assert internal_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, INTERNAL_DELETE_DC_VA) == .Some(INTERNAL_SLOT_DELETE_DC)
+    assert export_va_by_id(EXPORT_COUNT.to_u32()).is_none()
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Gdi32AState.new()?
+        let reg = win32_abi_core.DllRegistry.new()
+        assert register_exports_with_state(st, mut reg)? == 305u64
+        assert reg.builtin_count() == 305u64
+        provide { Gdi32AHost.Unavailable } {
+            let dc = create_internal_compatible_dc(mut st, 0u64)
+            assert (dc & GDI32A_TAG_MASK) == GDI32A_DC_TAG
+            assert st.dcs.contains(dc)
+            assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert !st.dcs.contains(dc)
+            assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA + DISPATCH_STRIDE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+        }
+        st.destroy()
+        assert dispatch_va(mut st, INTERNAL_DELETE_DC_VA, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
+    }
+}

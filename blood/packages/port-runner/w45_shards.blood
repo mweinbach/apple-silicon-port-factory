@@ -667,9 +667,9 @@ priv fn init_and_register_w45(
             let _ = port_wave_abi.apply_export_rec(mut reg, rec, str_view)
         }
     }
-    // Let `wuser32` win ONLY for exact `comctl32.dll` `.FnPtr` exports it currently
-    // provides (preserving `minimal` and any direct exports until `register_v5_overrides`
-    // is enabled in `win32-shard-user32`).
+    // Let `wuser32` win for every `comctl32.dll` `.FnPtr` export it provides
+    // (including `register_v5_overrides_post`; `minimal` keeps `win32_shell_misc`
+    // exports when `wuser32` is omitted).
     let u32_idx = WSHARD_SID_USER32.to_u64()
     if u32_idx < b.shard_exports.len() && !b.shard_exports[u32_idx].recs.is_empty() {
         apply_wuser32_comctl32_overrides(mut reg, b.shard_exports[u32_idx])
@@ -759,6 +759,7 @@ priv fn append_w45_mapper_exports(
         let cc_canon = port_manifest.dll_map.canonical_dll("comctl32.dll")
         if lists.remove(cc_canon.clone()) is .Some(exps) {
             let by_name: Map<str, u64> = Map.new()
+            let by_ord: Map<u16, u64> = Map.new()
             let str_view = cached[u32_idx].strs.view_of()
             for rec in cached[u32_idx].recs {
                 let .Some(dec) = port_wave_abi.decode_export_rec(rec, str_view) else { continue }
@@ -768,9 +769,12 @@ priv fn append_w45_mapper_exports(
                     if dec.name is .Some(nm) {
                         by_name.insert(nm.clone(), dec.va)
                     }
+                    if dec.ordinal is .Some(ord) && ord != 0u16 {
+                        by_ord.insert(ord, dec.va)
+                    }
                 }
             }
-            if !by_name.is_empty() {
+            if !by_name.is_empty() || !by_ord.is_empty() {
                 for ei in 0u64..exps.len() {
                     if exps[ei].name is .Some(nm) {
                         if by_name.lookup(nm) is .Some(new_va) {
@@ -781,6 +785,11 @@ priv fn append_w45_mapper_exports(
                             } else {
                                 exps[ei] = port_builtin_pe.ImageExport.code_with_ordinals(.Some(owned_nm), cur.ordinals, new_va)
                             }
+                        }
+                    } else if exps[ei].ordinals.len() == 1u64 {
+                        let ord = exps[ei].ordinals[0]
+                        if by_ord.lookup(ord) is .Some(new_va) {
+                            exps[ei] = port_builtin_pe.ImageExport.ordinal_code(ord, new_va)
                         }
                     }
                 }

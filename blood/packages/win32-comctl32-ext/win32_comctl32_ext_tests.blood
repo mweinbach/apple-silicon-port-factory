@@ -151,6 +151,20 @@ test "registration counts, fixed ordinals, forwards, zero shell-misc overlap, an
     for i in 0u64..13u64 {
         assert reg.resolve_ordinal(DLL_COMCTL32, sm_ords[i])? != .FnPtr(sentinel + 100u64 + i)
     }
+
+    // Infallible post_reg_replacements wrapper registers 18 named + 12 ordinal overrides (deferring #414).
+    let bad_post = win32_abi_core.DllRegistry.new()
+    assert register_v5_overrides_post(mut bad_post, 0u64, 16u64) == 0u64
+    assert register_v5_overrides_post(mut bad_post, DISPATCH_BASE, 0u64) == 0u64
+    assert register_v5_overrides_post(mut bad_post, DISPATCH_BASE, 32u64) == 0u64
+    assert bad_post.builtin_count() == 0u64
+    let post_reg = win32_abi_core.DllRegistry.new()
+    post_reg.register_export(DLL_COMCTL32, .Ordinal(414u16), .FnPtr(sentinel + 414u64))
+    register_exports(mut post_reg)
+    assert register_v5_overrides_post(mut post_reg, DISPATCH_BASE, DISPATCH_STRIDE) == 30u64
+    assert post_reg.resolve_name(DLL_COMCTL32, "DllGetVersion")? == .FnPtr(v5_ver)
+    assert post_reg.resolve_ordinal(DLL_COMCTL32, 414u16)? == .FnPtr(sentinel + 414u64)
+    assert post_reg.resolve_name(DLL_COMCTL32, "MirrorIcon")? == .FnPtr(mi_va)
 }
 
 test "v5 vs v6 version/MUI/class, alloc, Str*, and unaligned dispatch" {

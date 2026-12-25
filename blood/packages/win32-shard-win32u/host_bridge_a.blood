@@ -20,7 +20,20 @@ priv layer WaveGdi32AHost(
 
     fn external_object_type(handle: u64) -> u32 { sib_any_gdi_obj_type(sh, handle, false, true) } // live
     fn external_dc_current_object(hdc: u64, obj_type: u32) -> u64 {
-        wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+        let h = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? 0u64
+        if obj_type == win32_gdi32_a.OBJ_BITMAP
+            && h == win32_gdi32_a.STOCK_BASE + 21u64
+            && wb_uga_obj_type(hdc) == win32_gdi32_a.OBJ_DC
+        {
+            // `win32-user-gdi-advapi`'s `GetCurrentObject` skips
+            // `ensure_window_dc_surface`; a 0x0 `PatBlt` binds any shared
+            // window backbuffer without writing pixels or mutating `LastError`.
+            let saved = win32_rt_base.tls_get_last_error()
+            defer win32_rt_base.tls_set_last_error(saved)
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, [hdc, 0u64, 0u64, 0u64, 0u64, 0x0000_0042u64])
+            return wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, obj_type.to_u64()]) ?? h
+        }
+        h
     } // live
     // `user32.dll!WindowFromDC` (`win32-user32-b` slot `0x27`) only calls
     // `WaveUser32BHost.window_from_dc`, which unconditionally returns `0u64`.

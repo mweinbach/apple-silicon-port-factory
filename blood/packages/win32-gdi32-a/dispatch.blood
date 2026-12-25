@@ -267,8 +267,15 @@ pub fn dispatch_at_xmm_with_host(
     args: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_xmm_with_host(mut state, id, args, xmm)
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_xmm_with_host(mut state, id, args, xmm)
+    }
+    if !state.destroyed && internal_slot_from_va(base, stride, va) is .Some(slot) {
+        if slot == INTERNAL_SLOT_DELETE_DC {
+            return .Some(i32_to_u64(delete_internal_dc(mut state, args.rcx)))
+        }
+    }
+    .None
 }
 
 /// Dispatch a default-band synthetic VA with `Gdi32AHost` and `Win64XmmArgs`.
