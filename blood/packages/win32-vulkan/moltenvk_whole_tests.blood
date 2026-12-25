@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live-MoltenVK tests for whole-program shader store modes
+/// (`capture`, `direct-msl`, `direct-msl-required`, `cache-only`),
+/// `VulkanStoreFs` path-traversal/symlink guards, canonical JSON + SHA-256
+/// serialization, discrete and tier-2 argument-buffer MSL rewriting, and
+/// `portSetShaderMetadataMVK1` submission.
+namespace win32_vulkan
+
+priv struct MemStoreData {
+    pub dirs: Set<str>
+    pub files: Map<str, Vec<u8>>
+    pub symlinks: Set<str>
+    pub os_ver: Option<(u16, u16)>
+}
+
+priv fn mem_store_new(os_ver: Option<(u16, u16)>) -> std.sync.Shared<std.sync.Mutex<MemStoreData>> {
+    std.sync.Shared.new_mutex(MemStoreData {
+        dirs: Set.new()
+        files: Map.new()
+        symlinks: Set.new()
+        os_ver
+    })
+}
+
+priv fn mem_norm(p: str) -> str {
+    if p.len() > 1u64 && p.ends_with("/") {
+        let s: str = p[0..p.len() - 1u64]
+        s
+    } else {
+        p.clone()
+    }
+}
+
+priv fn mem_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv layer TestMemVulkanStoreFs(
+    state: std.sync.Shared<std.sync.Mutex<MemStoreData>>,
+): VulkanStoreFs {
+
+    fn is_available() -> bool { true }
+
+    fn make_dir_all(dir: str) fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        let res: Result<(), VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { mut m =>
+            if m.symlinks.contains(d) || m.files.contains(d) {
+                .Err(.NotADirectory { message: "not a dir: $d" })
+            } else {
+                let _ = m.dirs.insert(d.clone())
+                .Ok(())
+            }
+        }
+        res?
+    }
+
+    fn is_dir_nofollow(dir: str) -> bool fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        std.sync.Shared.with_mutex(state) { m => m.dirs.contains(d) && !m.symlinks.contains(d) }
+    }
+
+    fn exists_nofollow(target: str) -> bool fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        std.sync.Shared.with_mutex(state) { m =>
+            m.files.contains(t) || m.dirs.contains(t) || m.symlinks.contains(t)
+        }
+    }
+
+    fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        let res: Result<Vec<u8>, VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { m =>
+            if m.symlinks.contains(t) {
+                .Err(.InvalidPath { message: "symlink rejected" })
+            } else if m.files.get_view(t) is .Some(v) {
+                if v.len() > max_bytes {
+                    .Err(.TooLarge { message: "too large" })
+                } else {
+                    .Ok(mem_copy_bytes(v.view_of()))
+                }
+            } else {
+                .Err(.NotFound { message: "not found: $t" })
+            }
+        }
+        res?
+    }
+
+    fn write_file_atomic(target: str, bytes: [u8]) fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(target) is .Err(e) { fail move e }
+        let t = mem_norm(target)
+        let res: Result<(), VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { mut m =>
+            if m.symlinks.contains(t) || m.dirs.contains(t) {
+                .Err(.InvalidPath { message: "non-regular file" })
+            } else {
+                m.files.insert(t.clone(), mem_copy_bytes(bytes))
+                .Ok(())
+            }
+        }
+        res?
+    }
+
+    fn list_dir(dir: str) -> Vec<VulkanStoreDirEntry> fails { VulkanStoreFsError } {
+        if mvk_validate_store_root(dir) is .Err(e) { fail move e }
+        let d = mem_norm(dir)
+        let prefix = "$d/"
+        let res: Result<Vec<VulkanStoreDirEntry>, VulkanStoreFsError> = std.sync.Shared.with_mutex(state) { m =>
+            if !m.dirs.contains(d) || m.symlinks.contains(d) {
+                .Err(.NotADirectory { message: "not a dir" })
+            } else {
+                let out: Vec<VulkanStoreDirEntry> = []
+                let fkeys = m.files.keys_view()
+                for i in 0u64..fkeys.len() {
+                    let k = fkeys[i]
+                    if k.starts_with(prefix) {
+                        let rest: str = k[prefix.len()..k.len()].clone()
+                        if !rest.contains("/") {
+                            out.push(VulkanStoreDirEntry { name: move rest, is_file: true, is_dir: false, is_symlink: false })
+                        }
+                    }
+                }
+                let sitems = m.symlinks.items_view()
+                for i in 0u64..sitems.len() {
+                    let k = sitems[i]
+                    if k.starts_with(prefix) {
+                        let rest: str = k[prefix.len()..k.len()].clone()
+                        if !rest.contains("/") {
+                            out.push(VulkanStoreDirEntry { name: move rest, is_file: false, is_dir: false, is_symlink: true })
+                        }
+                    }
+                }
+                .Ok(move out)
+            }
+        }
+        res?
+    }
+
+    fn host_os_version() -> Option<(u16, u16)> {
+        std.sync.Shared.with_mutex(state) { m => m.os_ver }
+    }
+}
+
+priv fn test_sample_compute_req(argbuf: bool, meta_ver: u32) -> MvkProgramRequest {
+    let spv = test_compute_spv()
+    let set0: Vec<MvkDescriptorDesc> = [
+        MvkDescriptorDesc { binding: 1u32, kind: 7u32, count: 1u32, stages: 32u32 },
+        MvkDescriptorDesc { binding: 3u32, kind: 7u32, count: 1u32, stages: 32u32 },
+        MvkDescriptorDesc { binding: 7u32, kind: 7u32, count: 1u32, stages: 32u32 },
+    ]
+    MvkProgramRequest {
+        driver: MoltenVkDriverAbi {
+            major: 1u32
+            minor: 4u32
+            patch: 0u32
+            metadata_version: meta_ver
+            flip_y: false
+            argument_buffers: argbuf
+        }
+        stages: [MvkStageRequestWords {
+            stage: 32u32
+            words: move spv
+            entry: "main"
+            specialization: [(11u32, 0x8000_0123u32)]
+        }]
+        sets: [move set0]
+        pushes: [MvkPushRange { stages: 32u32, offset: 0u32, size: 4u32 }]
+        graphics: .None
+    }
+}
+
+priv fn test_unpack_msl_env(words: [u32]) -> str {
+    assert words.len() > 1u64
+    assert words[0] == MVK_MSL_SOURCE_MAGIC
+    let raw = spirv_decode.encode_words_le(words[1..words.len()])
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    (try std.text.from_utf8_slice(raw[0..end])).ok() ?? ""
+}
+
+priv fn test_build_minimal_mtlb(entry: str, kind: u8, os_maj: u16, os_min: u16) -> Vec<u8> {
+    let nbytes: [u8] = entry
+    let rec = std.bytes.Bytes.new()
+    // Placeholder record size.
+    port_bytes.append_u32_le(mut rec, 0u32)
+    rec.push_str("NAME")
+    port_bytes.append_u16_le(mut rec, (nbytes.len() + 1u64).to_u16())
+    rec.push_bytes(nbytes)
+    rec.push_byte(0u8)
+    rec.push_str("TYPE")
+    port_bytes.append_u16_le(mut rec, 1u16)
+    rec.push_byte(kind)
+    rec.push_str("ENDT")
+    let rec_vec = std.bytes.Bytes.into_vec(move rec)
+    let rsz = rec_vec.len().to_u32()
+    rec_vec[0] = (rsz & 0xFFu32).to_u8()
+    rec_vec[1] = ((rsz >> 8) & 0xFFu32).to_u8()
+    rec_vec[2] = ((rsz >> 16) & 0xFFu32).to_u8()
+    rec_vec[3] = ((rsz >> 24) & 0xFFu32).to_u8()
+
+    let fn_start: u64 = 88u64
+    let fn_size: u64 = rec_vec.len()
+    let bit_start: u64 = fn_start + fn_size + 4u64
+    let bit_size: u64 = 8u64
+    let total: u64 = bit_start + bit_size
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("MTLB")
+    port_bytes.append_u16_le(mut out, 0x8002u16)
+    port_bytes.append_u16_le(mut out, 7u16)
+    port_bytes.append_u16_le(mut out, 0u16)
+    out.push_byte(0u8)
+    out.push_byte(0x81u8)
+    port_bytes.append_u16_le(mut out, os_maj)
+    port_bytes.append_u16_le(mut out, os_min)
+    port_bytes.append_u64_le(mut out, total)
+    // Section 0: function list.
+    port_bytes.append_u64_le(mut out, fn_start)
+    port_bytes.append_u64_le(mut out, fn_size)
+    // Section 1: public metadata (empty).
+    port_bytes.append_u64_le(mut out, bit_start)
+    port_bytes.append_u64_le(mut out, 0u64)
+    // Section 2: private metadata (empty).
+    port_bytes.append_u64_le(mut out, bit_start)
+    port_bytes.append_u64_le(mut out, 0u64)
+    // Section 3: bitcode payload (non-empty placeholder).
+    port_bytes.append_u64_le(mut out, bit_start)
+    port_bytes.append_u64_le(mut out, bit_size)
+    port_bytes.append_u32_le(mut out, 1u32)
+    out.push_bytes(rec_vec.view_of())
+    out.push_bytes(b"BC")
+    out.push_byte(0xC0u8)
+    out.push_byte(0xDEu8)
+    port_bytes.append_u32_le(mut out, 0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "mvk_store path validation and unavailable default layer" {
+    assert mvk_validate_store_root("").is_err()
+    assert mvk_validate_store_root("..").is_err()
+    assert mvk_validate_store_root("../escape").is_err()
+    assert mvk_validate_store_root("/tmp/../escape").is_err()
+    assert mvk_validate_store_root("/tmp/escape/..").is_err()
+    assert mvk_validate_store_root("a\\..\\b").is_err()
+    assert mvk_validate_store_root("/tmp/bad\0dir").is_err()
+    assert mvk_validate_store_root("/tmp/ok-store").is_ok()
+    assert mvk_validate_store_root("/tmp/a..b/c").is_ok()
+
+    assert mvk_validate_store_leaf("").is_err()
+    assert mvk_validate_store_leaf(".").is_err()
+    assert mvk_validate_store_leaf("..").is_err()
+    assert mvk_validate_store_leaf("a/b").is_err()
+    assert mvk_validate_store_leaf("a\\b").is_err()
+    assert mvk_validate_store_leaf("a\0b").is_err()
+    assert mvk_validate_store_leaf("inventory.json").is_ok()
+    assert mvk_join_store_child("/tmp/s", "a.spv") == .Ok("/tmp/s/a.spv")
+    assert mvk_join_store_child("/tmp/s/", "a.spv") == .Ok("/tmp/s/a.spv")
+    assert mvk_join_store_child("/tmp/s", "../x").is_err()
+
+    assert mvk_sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert mvk_sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert mvk_check_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert !mvk_check_sha256_hex("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
+    assert !mvk_check_sha256_hex("abc")
+
+    provide { VulkanStoreFs.Unavailable } {
+        assert !VulkanStoreFs.is_available()
+        assert (try VulkanStoreFs.read_file("/tmp/x", 16u64)) is .Err(.Unavailable)
+        let req = test_sample_compute_req(false, 1u32)
+        assert mvk_store_record_request("/tmp/x", req) is .Err(.Compiler { .. })
+    }
+}
+
+test "mvk_store capture canonical json sha256 and conflict detection" {
+    let mem = mem_store_new(.Some((27u16, 0u16)))
+    defer std.sync.Shared.release_mutex(move mem)
+    let req = test_sample_compute_req(false, 1u32)
+    let rec = mvk_request_to_recipe(req)
+    let rec_json = mvk_encode_recipe_json(rec)
+    let rec_str = (try std.text.from_utf8_slice(rec_json.view_of())).ok() ?? ""
+    assert rec_str.starts_with("{\"driver\":{\"version\":[1,4,0],\"metadata_version\":1,\"flip_y\":false,\"argument_buffers\":false},\"stages\":[{\"stage\":32,\"words\":\"")
+    assert rec_str.contains(",\"entry\":\"main\",\"specialization\":[[11,2147483939]]}],\"sets\":[[{\"binding\":1,\"kind\":7,\"count\":1,\"stages\":32},")
+    assert rec_str.ends_with(",\"pushes\":[{\"stages\":32,\"offset\":0,\"size\":4}],\"graphics\":null}\n")
+
+    provide { TestMemVulkanStoreFs(mem) } {
+        let key = match mvk_store_record_request("/cap", req) {
+            .Ok(k) => k
+            .Err(e) => {
+                assert false
+                let _ = e.format()
+                ""
+            }
+        }
+        assert key == mvk_sha256_hex(rec_json.view_of())
+        // Idempotent second capture succeeds.
+        assert mvk_store_record_request("/cap", req) == .Ok(key.clone())
+        // Recording linked batch succeeds and verifies request blob exists.
+        assert mvk_store_record_linked("/cap", [test_sample_compute_req(false, 1u32)]).is_ok()
+        let linked_json = mvk_encode_linked_json([key.clone()])
+        let lkey = mvk_sha256_hex(linked_json.view_of())
+        assert std.sync.Shared.with_mutex(mem) { m =>
+            m.files.contains("/cap/$key.$MVK_STORE_REQUEST_EXT")
+                && m.files.contains("/cap/$lkey.$MVK_STORE_LINKED_EXT")
+                && m.files.contains("/cap/${rec.stages[0].words}.spv")
+        }
+        // Conflicting content in existing recipe file fails closed.
+        std.sync.Shared.with_mutex(mem) { mut m =>
+            m.files.insert("/cap/$key.$MVK_STORE_REQUEST_EXT", mem_copy_bytes(b"corrupt"))
+        }
+        assert mvk_store_record_request("/cap", req) is .Err(.Compiler { .. })
+        // Refuses to capture into a directory holding `inventory.json`.
+        let _ = (try VulkanStoreFs.make_dir_all("/sealed")).ok()
+        let _ = (try VulkanStoreFs.write_file_atomic("/sealed/inventory.json", b"{}\n")).ok()
+        assert mvk_store_record_request("/sealed", req) is .Err(.Compiler { .. })
+    }
+}
+
+test "mvk_whole direct-msl discrete and argument-buffer compilation and driver rows" {
+    let req_disc = test_sample_compute_req(false, 1u32)
+    let out_disc: Vec<MvkDirectStage> = match mvk_compile_program(req_disc) {
+        .Ok(v) => move v
+        .Err(e) => {
+            assert false
+            let _ = e.format()
+            []
+        }
+    }
+    assert out_disc.len() == 1u64
+    let msl_disc = test_unpack_msl_env(out_disc[0].words.view_of())
+    assert out_disc[0].info.workgroup == .Some([4u32, 2u32, 1u32])
+    assert out_disc[0].info.sizes_buffer.is_none()
+    assert out_disc[0].info.used_bindings == [(0u32, 3u32), (0u32, 7u32)]
+    // Push at buffer(0), unused binding 1 takes buffer(1), binding 3 -> buffer(2), binding 7 -> buffer(3).
+    assert msl_disc.contains("[[buffer(0)]]")
+    assert msl_disc.contains("[[buffer(2)]]")
+    assert msl_disc.contains("[[buffer(3)]]")
+    let rows_disc: Vec<[u32; 5]> = match mvk_driver_bindings(req_disc, 0u64, out_disc[0].info) {
+        .Ok(r) => move r
+        .Err(e) => {
+            assert false
+            let _ = e.format()
+            []
+        }
+    }
+    assert rows_disc == [
+        [MVK_SLOT_NONE, 0u32, 0u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+        [0u32, 3u32, 2u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+        [0u32, 7u32, 3u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+    ]
+
+    let req_arg = test_sample_compute_req(true, 1u32)
+    let out_arg: Vec<MvkDirectStage> = match mvk_compile_program(req_arg) {
+        .Ok(v) => move v
+        .Err(e) => {
+            assert false
+            let _ = e.format()
+            []
+        }
+    }
+    let msl_arg = test_unpack_msl_env(out_arg[0].words.view_of())
+    assert msl_arg.contains("struct pf_mvk_args_0 {")
+    assert msl_arg.contains("pf_mvk_field_0 [[id(0)]];")
+    assert msl_arg.contains("pf_mvk_field_1 [[id(1)]];")
+    assert msl_arg.contains("pf_mvk_field_2 [[id(2)]];")
+    assert msl_arg.contains("pf_mvk_field_3 [[id(3)]];")
+    assert msl_arg.contains("[[buffer(8)]]")
+    assert msl_arg.contains("constant pf_mvk_args_0& pf_mvk_set_0 [[buffer(0)]]")
+    let rows_arg: Vec<[u32; 5]> = match mvk_driver_bindings(req_arg, 0u64, out_arg[0].info) {
+        .Ok(r) => move r
+        .Err(e) => {
+            assert false
+            let _ = e.format()
+            []
+        }
+    }
+    assert rows_arg == [
+        [MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE],
+        [MVK_SLOT_NONE, 0u32, 8u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+        [0u32, 3u32, 2u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+        [0u32, 7u32, 3u32, MVK_SLOT_NONE, MVK_SLOT_NONE],
+    ]
+
+    // Argument buffers with metadata_version=0 must be rejected.
+    let req_bad = test_sample_compute_req(true, 0u32)
+    assert mvk_compile_program(req_bad) is .Err(.Unsupported { .. })
+}
+
+test "mvk_whole graphics pair and metadata v1 gate and draw-parameters strip" {
+    let vs = test_vert_spv_full()
+    let fs = mvk_copy_u32s(TEST_FRAG_SPV)
+    let g = MvkGraphicsState {
+        topology: 3u32
+        bindings: []
+        attributes: []
+        colors: [44u32]
+        depth: 0u32
+        stencil: 0u32
+        samples: 1u32
+    }
+    let req = MvkProgramRequest {
+        driver: MoltenVkDriverAbi { major: 1u32, minor: 4u32, patch: 0u32, metadata_version: 1u32, flip_y: true, argument_buffers: false }
+        stages: [
+            MvkStageRequestWords { stage: 1u32, words: mvk_copy_u32s(vs.view_of()), entry: "main", specialization: [] },
+            MvkStageRequestWords { stage: 16u32, words: mvk_copy_u32s(fs.view_of()), entry: "main", specialization: [(3u32, 4u32)] },
+        ]
+        sets: []
+        pushes: []
+        graphics: .Some(mvk_clone_graphics_state(g))
+    }
+    let out: Vec<MvkDirectStage> = match mvk_compile_program(req) {
+        .Ok(v) => move v
+        .Err(e) => {
+            assert false
+            let _ = e.format()
+            []
+        }
+    }
+    assert out.len() == 2u64
+    let vmsl = test_unpack_msl_env(out[0].words.view_of())
+    assert vmsl.contains("spv_out.pos.y = -spv_out.pos.y;")
+    assert out[0].info.workgroup.is_none()
+    assert out[1].info.workgroup.is_none()
+
+    // Stock driver (metadata_version=0) rejects direct vertex.
+    req.driver.metadata_version = 0u32
+    assert mvk_compile_program(req) is .Err(.Unsupported { .. })
+
+    // Verify DrawParameters capability (4427) is stripped when DrawIndex is unused.
+    let vs_dp: Vec<u32> = []
+    for i in 0u64..5u64 { vs_dp.push(vs[i]) }
+    vs_dp.push(spirv_decode.Op.word(2u16, spirv_decode.Op.CAPABILITY))
+    vs_dp.push(MVK_CAP_DRAW_PARAMETERS)
+    for i in 5u64..vs.len() { vs_dp.push(vs[i]) }
+    let req_dp = MvkProgramRequest {
+        driver: MoltenVkDriverAbi { major: 1u32, minor: 4u32, patch: 0u32, metadata_version: 1u32, flip_y: false, argument_buffers: false }
+        stages: [MvkStageRequestWords { stage: 1u32, words: move vs_dp, entry: "main", specialization: [] }]
+        sets: []
+        pushes: []
+        graphics: .Some(move g)
+    }
+    assert mvk_compile_program(req_dp).is_ok()
+}
+
+test "mvk_store cache-only open lookup miss corruption and target check" {
+    let mem = mem_store_new(.Some((27u16, 0u16)))
+    defer std.sync.Shared.release_mutex(move mem)
+    let req = test_sample_compute_req(false, 1u32)
+    let rec = mvk_request_to_recipe(req)
+    let key = mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
+    let mtlb = test_build_minimal_mtlb("main0", 2u8, 27u16, 0u16)
+    let mtlb_sha = mvk_sha256_hex(mtlb.view_of())
+    let msl_sha = mvk_sha256_hex(b"kernel void main0() {}")
+    let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-mtargetos=macosx27.0 -std=metal4.1"
+    let info = MvkDirectInfo {
+        metal_entry: "main0"
+        workgroup: .Some([4u32, 2u32, 1u32])
+        sizes_buffer: .None
+        used_bindings: [(0u32, 3u32), (0u32, 7u32)]
+        used_attributes: []
+        rewrites: 2u64
+    }
+    let inv = MvkStoreInventory {
+        schema: MVK_STORE_SCHEMA
+        compiler: "blood-test"
+        target: "macos-27.0"
+        toolchain: tc
+        source_batches: [[key.clone()]]
+        groups: [MvkStoreGroupEntry {
+            key: key.clone()
+            group: MvkStoreGroup {
+                request: move rec
+                stages: [MvkStoreArtifact { info: move info, msl_sha256: msl_sha, metallib_sha256: mtlb_sha.clone() }]
+            }
+        }]
+    }
+    let inv_sha = mvk_sha256_hex(mvk_encode_inventory_json(inv).view_of())
+    let idx = MvkStoreIndex { sha256: inv_sha.clone(), inventory: move inv }
+    let idx_bytes = mvk_encode_index_json(idx)
+
+    provide { TestMemVulkanStoreFs(mem) } {
+        let _ = (try VulkanStoreFs.make_dir_all("/store")).ok()
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/$mtlb_sha.metallib", mtlb.view_of())).ok()
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/inventory.json", idx_bytes.view_of())).ok()
+
+        let opened = match mvk_store_open("/store", .Some("macos-27.0"), .Some("blood-test")) {
+            .Ok(s) => move s
+            .Err(e) => {
+                assert false
+                let _ = e.format()
+                return
+            }
+        }
+        let loaded: Vec<MvkDirectStage> = match mvk_store_load(opened, req) {
+            .Ok(v) => move v
+            .Err(e) => {
+                assert false
+                let _ = e.format()
+                []
+            }
+        }
+        assert loaded.len() == 1u64
+        assert loaded[0].words[0] == MVK_MSL_COMPILED_MAGIC
+        assert mvk_direct_stage_submission_size(loaded[0], true) == .Ok(mtlb.len() + 4u64)
+        assert mvk_direct_stage_submission_size(loaded[0], false) is .Err(.Invalid { .. })
+        assert mvk_store_link_report(opened, [test_sample_compute_req(false, 1u32)]) == .Ok("PORT_VK_STORE linked inventory=$inv_sha groups=$key")
+
+        // Miss on different specialization.
+        let req_miss = test_sample_compute_req(false, 1u32)
+        req_miss.stages[0].specialization = [(11u32, 99u32)]
+        assert mvk_store_load(opened, req_miss) is .Err(.Compiler { .. })
+
+        // Target mismatch and compiler build mismatch rejected.
+        assert mvk_store_open("/store", .Some("macos-26.0"), .Some("blood-test")) is .Err(.Compiler { .. })
+        assert mvk_store_open("/store", .Some("macos-27.0"), .Some("other-build")) is .Err(.Compiler { .. })
+
+        // Extra orphan file rejected.
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/extra.txt", b"hi")).ok()
+        assert mvk_store_open("/store", .None, .None) is .Err(.Compiler { .. })
+        std.sync.Shared.with_mutex(mem) { mut m => let _ = m.files.remove("/store/extra.txt") }
+
+        // Non-canonical whitespace in inventory.json rejected.
+        let bad_idx = mem_copy_bytes(idx_bytes.view_of())
+        bad_idx.push(' ')
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/inventory.json", bad_idx.view_of())).ok()
+        assert mvk_store_open("/store", .None, .None) is .Err(.Compiler { .. })
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/inventory.json", idx_bytes.view_of())).ok()
+
+        // Corrupt metallib rejected on load even after open.
+        let bad_lib = mem_copy_bytes(mtlb.view_of())
+        bad_lib[mtlb.len() - 1u64] ^= 1u8
+        let _ = (try VulkanStoreFs.write_file_atomic("/store/$mtlb_sha.metallib", bad_lib.view_of())).ok()
+        assert mvk_store_load(opened, req) is .Err(.Compiler { .. })
+        assert mvk_store_open("/store", .None, .None) is .Err(.Compiler { .. })
+    }
+}

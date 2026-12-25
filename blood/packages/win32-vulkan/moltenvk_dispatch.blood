@@ -587,6 +587,12 @@ pub fn VulkanBridgeState.from_env() -> VulkanBridgeState needs { std.sys.Env, Mo
     let st = VulkanBridgeState.new_with_backend(resolve_vulkan_backend_env())?
     let policy = VulkanShaderPolicy.from_env()
     st.set_moltenvk_shader_policy(move policy)
+    if std.mem.take(mut st.mvk) is .Some(mvk) {
+        mvk.shaders.shader_target = opt_trimmed_non_empty(std.sys.Env.var(shader_types.ENV_SHADER_TARGET))
+        mvk.shaders.shader_build = opt_trimmed_non_empty(std.sys.Env.var("PORT_SHADER_BUILD"))
+        mvk.shaders.opened_store = .None
+        st.mvk = .Some(move mvk)
+    }
     st
 }
 
@@ -598,6 +604,7 @@ pub fn VulkanBridgeState.set_moltenvk_shader_policy(
 ) {
     if std.mem.take(mut st.mvk) is .Some(mvk) {
         mvk.shaders.policy = move policy
+        mvk.shaders.opened_store = .None
         st.mvk = .Some(move mvk)
     }
 }
@@ -1094,7 +1101,7 @@ priv fn mvk_dispatch_slot(
     dispatch_base: u64,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys, VulkanStoreFs } {
     match slot {
         0 => {
             if a.rdx == 0u64 { return 0u64 }
@@ -1318,14 +1325,20 @@ priv fn mvk_dispatch_slot(
     out_ret
 }
 
-/// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`,
-/// supporting native `vulkan-metal` (default), optional MoltenVK ICD forwarding,
-/// and disabled (`VulkanBackend.None`) backends.
-pub fn dispatch_va_with_mvk(
+/// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`
+/// with an explicit `VulkanStoreFs` layer for `PORT_VULKAN_SHADER_STORE`
+/// (`capture` / `cache-only`).
+pub fn dispatch_va_with_mvk_store(
     mut st: VulkanBridgeState,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+) -> Option<u64> needs {
+    vulkan_resources.GpuSys,
+    port_guest_mem.GuestMemSys,
+    Win32SurfaceHook,
+    MoltenVkSys,
+    VulkanStoreFs,
+} {
     if !st.is_vulkan_va(va) {
         return .None
     }
@@ -1347,6 +1360,48 @@ pub fn dispatch_va_with_mvk(
     }
 }
 
+/// Dispatch a synthetic `vulkan-1.dll` thunk `va` using Win64 arguments `a`,
+/// supporting native `vulkan-metal` (default), optional MoltenVK ICD forwarding,
+/// and disabled (`VulkanBackend.None`) backends.
+pub fn dispatch_va_with_mvk(
+    mut st: VulkanBridgeState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+    provide { VulkanStoreFs.Unavailable } {
+        dispatch_va_with_mvk_store(mut st, va, a)
+    }
+}
+
+/// Dispatch `vkQueuePresentKHR` (slot `115`) with optional pre-present capture
+/// and an explicit `VulkanStoreFs` layer for `PORT_VULKAN_SHADER_STORE`.
+pub fn dispatch_present_with_capture_store(
+    mut st: VulkanBridgeState,
+    va: u64,
+    a: Win64Args,
+    want_capture: bool,
+) -> (Option<u64>, Option<MoltenVkCapturedFrame>) needs {
+    vulkan_resources.GpuSys,
+    port_guest_mem.GuestMemSys,
+    Win32SurfaceHook,
+    MoltenVkSys,
+    VulkanStoreFs,
+} {
+    if !want_capture || st.backend_kind != .MoltenVk || !st.is_vulkan_va(va) {
+        return (dispatch_va_with_mvk_store(mut st, va, a), .None)
+    }
+    let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if slot != 115u64 {
+        return (dispatch_va_with_mvk_store(mut st, va, a), .None)
+    }
+    let .Some(mvk) = std.mem.take(mut st.mvk) else {
+        return (.Some(mvk_incompatible_ret_for_slot(slot)), .None)
+    }
+    let (ret, frame) = mvk_capture_and_present(mut mvk, a.rcx, a.rdx, true)
+    st.mvk = .Some(move mvk)
+    (.Some(ret), move frame)
+}
+
 /// Dispatch `vkQueuePresentKHR` (slot `115`), optionally capturing the primary
 /// swapchain image via `vkCmdCopyImageToBuffer` before calling `vkQueuePresentKHR`
 /// when running on the MoltenVK backend and `want_capture` is `true`.
@@ -1361,17 +1416,7 @@ pub fn dispatch_present_with_capture(
     Win32SurfaceHook,
     MoltenVkSys,
 } {
-    if !want_capture || st.backend_kind != .MoltenVk || !st.is_vulkan_va(va) {
-        return (dispatch_va_with_mvk(mut st, va, a), .None)
+    provide { VulkanStoreFs.Unavailable } {
+        dispatch_present_with_capture_store(mut st, va, a, want_capture)
     }
-    let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
-    if slot != 115u64 {
-        return (dispatch_va_with_mvk(mut st, va, a), .None)
-    }
-    let .Some(mvk) = std.mem.take(mut st.mvk) else {
-        return (.Some(mvk_incompatible_ret_for_slot(slot)), .None)
-    }
-    let (ret, frame) = mvk_capture_and_present(mut mvk, a.rcx, a.rdx, true)
-    st.mvk = .Some(move mvk)
-    (.Some(ret), move frame)
 }

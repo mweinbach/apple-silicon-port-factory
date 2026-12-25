@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Whole-program SPIR-V validation, specialization, MoltenVK 1.4 discrete and
+/// tier-2 argument-buffer layout planning, interface linkage, and MSL rewriting
+/// matching Rust `crates/dxil-metal/src/vulkan_shader/direct.rs` and
+/// `direct/{interface,layout,arguments,metal}.rs`.
+///
+/// Zero GPU-backend, Metal, Objective-C, filesystem, or host-tool dependencies.
+namespace win32_vulkan
+
+priv const MVK_ARGBUF_PUSH_SLOT: u32 = 8u32
+priv const MVK_ARGBUF_DYNAMIC_BINDING: u32 = 1u32
+priv const MVK_SCALAR_FLOAT: u8 = 0u8
+priv const MVK_SCALAR_UINT: u8 = 1u8
+priv const MVK_SCALAR_SINT: u8 = 2u8
+priv const MVK_SCALAR_BOOL: u8 = 3u8
+priv const MVK_CAP_DRAW_PARAMETERS: u32 = 4427u32
+priv const MVK_BUILTIN_POSITION: u32 = 0u32
+priv const MVK_BUILTIN_POINT_SIZE: u32 = 1u32
+priv const MVK_BUILTIN_FRAG_COORD: u32 = 15u32
+priv const MVK_BUILTIN_POINT_COORD: u32 = 16u32
+priv const MVK_BUILTIN_FRONT_FACING: u32 = 17u32
+priv const MVK_BUILTIN_SAMPLE_ID: u32 = 18u32
+priv const MVK_BUILTIN_FRAG_DEPTH: u32 = 22u32
+priv const MVK_BUILTIN_NUM_WORKGROUPS: u32 = 24u32
+priv const MVK_BUILTIN_VERTEX_INDEX: u32 = 42u32
+priv const MVK_BUILTIN_INSTANCE_INDEX: u32 = 43u32
+priv const MVK_BUILTIN_BASE_VERTEX: u32 = 4424u32
+priv const MVK_BUILTIN_BASE_INSTANCE: u32 = 4425u32
+priv const MVK_BUILTIN_DRAW_INDEX: u32 = 4426u32
+priv const MVK_DEC_ROW_MAJOR: u32 = 4u32
+priv const MVK_DEC_INVARIANT: u32 = 15u32
+priv const MVK_DEC_COHERENT: u32 = 22u32
+priv const MVK_DEC_INDEX: u32 = 32u32
+priv const MVK_DEC_PER_PRIMITIVE_EXT: u32 = 5271u32
+priv const MVK_EXEC_MODE_EARLY_FRAG_TESTS: u32 = 9u32
+priv const MVK_EXEC_MODE_DEPTH_REPLACING: u32 = 12u32
+priv const MVK_OP_EXTENSION: u32 = 10u32
+priv const MVK_OP_EXECUTION_MODE_ID: u32 = 332u32
+priv const MVK_OP_TYPE_MATRIX: u32 = 24u32
+priv const MVK_OP_TYPE_IMAGE: u32 = 25u32
+priv const MVK_OP_TYPE_SAMPLER: u32 = 26u32
+priv const MVK_OP_TYPE_SAMPLED_IMAGE: u32 = 27u32
+priv const MVK_OP_TYPE_RUNTIME_ARRAY: u32 = 29u32
+priv const MVK_OP_SPEC_CONST_TRUE: u32 = 48u32
+priv const MVK_OP_SPEC_CONST_FALSE: u32 = 49u32
+priv const MVK_OP_SPEC_CONST: u32 = 50u32
+priv const MVK_OP_SPEC_CONST_COMP: u32 = 51u32
+priv const MVK_OP_IMAGE_TEXEL_POINTER: u32 = 67u32
+priv const MVK_OP_ARRAY_LENGTH: u32 = 68u32
+priv const MVK_OP_ATOMIC_FIRST: u32 = 227u32
+priv const MVK_OP_ATOMIC_LAST: u32 = 244u32
+
+// ---------------------------------------------------------------------------
+// Vulkan format & graphics-state validation (matches direct/interface.rs)
+// ---------------------------------------------------------------------------
+
+/// Return `(scalar_kind, component_count, byte_size)` for a supported `VkFormat`.
+priv fn mvk_vk_format_info(f: u32, vertex: bool) -> Result<(u8, u32, u32), MvkShaderFailure> {
+    if f == 9u32 || f == 10u32 { return .Ok((MVK_SCALAR_FLOAT, 1u32, 1u32)) }
+    if f == 13u32 { return .Ok((MVK_SCALAR_UINT, 1u32, 1u32)) }
+    if f == 14u32 { return .Ok((MVK_SCALAR_SINT, 1u32, 1u32)) }
+    if f == 16u32 || f == 17u32 { return .Ok((MVK_SCALAR_FLOAT, 2u32, 2u32)) }
+    if f == 20u32 { return .Ok((MVK_SCALAR_UINT, 2u32, 2u32)) }
+    if f == 21u32 { return .Ok((MVK_SCALAR_SINT, 2u32, 2u32)) }
+    if (f == 23u32 || f == 24u32) && vertex { return .Ok((MVK_SCALAR_FLOAT, 3u32, 3u32)) }
+    if f == 27u32 && vertex { return .Ok((MVK_SCALAR_UINT, 3u32, 3u32)) }
+    if f == 28u32 && vertex { return .Ok((MVK_SCALAR_SINT, 3u32, 3u32)) }
+    if f == 37u32 || f == 38u32 || f == 44u32 || f == 51u32 || f == 52u32 { return .Ok((MVK_SCALAR_FLOAT, 4u32, 4u32)) }
+    if (f == 43u32 || f == 50u32 || f == 57u32) && !vertex { return .Ok((MVK_SCALAR_FLOAT, 4u32, 4u32)) }
+    if f == 41u32 || f == 55u32 { return .Ok((MVK_SCALAR_UINT, 4u32, 4u32)) }
+    if f == 42u32 || f == 56u32 { return .Ok((MVK_SCALAR_SINT, 4u32, 4u32)) }
+    if (f == 58u32 || f == 64u32) && !vertex { return .Ok((MVK_SCALAR_FLOAT, 4u32, 4u32)) }
+    if f == 68u32 && !vertex { return .Ok((MVK_SCALAR_UINT, 4u32, 4u32)) }
+    if f >= 70u32 && f <= 97u32 {
+        let count = (f - 70u32) / 7u32 + 1u32
+        let rem = (f - 70u32) % 7u32
+        let kind = if rem == 0u32 || rem == 1u32 || rem == 6u32 { MVK_SCALAR_FLOAT }
+            else if rem == 4u32 { MVK_SCALAR_UINT }
+            else if rem == 5u32 { MVK_SCALAR_SINT }
+            else { return .Err(mvk_fail_unsupported("scaled format $f")) }
+        return .Ok((kind, count, count * 2u32))
+    }
+    if f >= 98u32 && f <= 109u32 {
+        let rem = (f - 98u32) % 3u32
+        let kind = if rem == 0u32 { MVK_SCALAR_UINT } else if rem == 1u32 { MVK_SCALAR_SINT } else { MVK_SCALAR_FLOAT }
+        let count = (f - 98u32) / 3u32 + 1u32
+        return .Ok((kind, count, count * 4u32))
+    }
+    if f == 122u32 && !vertex {
+        return .Ok((MVK_SCALAR_FLOAT, 3u32, 4u32))
+    }
+    let label = if vertex { "vertex" } else { "color" }
+    .Err(mvk_fail_unsupported("$label format $f"))
+}
+
+priv fn mvk_check_graphics_state(g: MvkGraphicsState) -> Result<(), MvkShaderFailure> {
+    let samples_ok = g.samples == 1u32 || g.samples == 2u32 || g.samples == 4u32 || g.samples == 8u32
+    let depth_ok = g.depth == 0u32 || (g.depth >= 124u32 && g.depth <= 126u32) || (g.depth >= 128u32 && g.depth <= 130u32)
+    let stencil_ok = g.stencil == 0u32 || (g.stencil >= 127u32 && g.stencil <= 130u32)
+    if g.topology > 4u32 || !samples_ok || g.colors.len() > 8u64 || !depth_ok || !stencil_ok {
+        return .Err(mvk_fail_unsupported("direct topology, sample count or attachment layout"))
+    }
+    for i in 0u64..g.colors.len() {
+        if g.colors[i] != 0u32 {
+            if mvk_vk_format_info(g.colors[i], false) is .Err(e) { return .Err(move e) }
+        }
+    }
+    let strides: Map<u32, u32> = Map.new()
+    for i in 0u64..g.bindings.len() {
+        let b = g.bindings[i]
+        if b.binding >= 31u32 || b.rate > 1u32 || strides.contains(b.binding) {
+            return .Err(mvk_fail_unsupported("vertex binding index, rate or duplicate"))
+        }
+        strides.insert(b.binding, b.stride)
+    }
+    let locs: Set<u32> = Set.new()
+    for i in 0u64..g.attributes.len() {
+        let a = g.attributes[i]
+        let .Some(stride) = strides.lookup(a.binding) else {
+            return .Err(mvk_fail_invalid("missing vertex binding"))
+        }
+        let (_, _, bytes) = match mvk_vk_format_info(a.format, true) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let .Ok(end) = (try port_bytes.checked_add_u32(a.offset, bytes)) else {
+            return .Err(mvk_fail_invalid("vertex offset overflow"))
+        }
+        if a.location >= 31u32 || !locs.insert(a.location) || (stride != 0u32 && end > stride) {
+            return .Err(mvk_fail_unsupported("vertex location or attribute crossing a stride"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn mvk_vertex_reserved(g: MvkGraphicsState) -> u32 {
+    let streams: u32 = 0u32
+    for i in 0u64..g.bindings.len() {
+        let cand = g.bindings[i].binding + 1u32
+        if cand > streams { streams = cand }
+    }
+    let extra: u32 = 0u32
+    for i in 0u64..g.attributes.len() {
+        let a = g.attributes[i]
+        if a.offset != 0u32 {
+            let zero_stride = for bi in 0u64..g.bindings.len() {
+                if g.bindings[bi].binding == a.binding && g.bindings[bi].stride == 0u32 { break true }
+            } else {
+                false
+            }
+            if zero_stride { extra += 1u32 }
+        }
+    }
+    streams + extra
+}
+
+priv fn mvk_check_request_header(
+    driver: MoltenVkDriverAbi,
+    stage_bits: [u32],
+    has_sets: bool,
+    graphics: Option<MvkGraphicsState>,
+) -> Result<(), MvkShaderFailure> {
+    let abi_ok = (driver.major == 1u32 && driver.minor == 4u32 && driver.patch == 0u32 && driver.metadata_version <= 1u32)
+        || (driver.major == 1u32 && driver.minor == 4u32 && (driver.patch == 1u32 || driver.patch == 2u32) && driver.metadata_version == 0u32)
+    if !abi_ok {
+        return .Err(mvk_fail_unsupported("unverified MoltenVK ABI ${driver.major}.${driver.minor}.${driver.patch} metadata=${driver.metadata_version}"))
+    }
+    if driver.argument_buffers && has_sets && driver.metadata_version != 1u32 {
+        return .Err(mvk_fail_unsupported("direct argument buffers require MoltenVK metadata v1"))
+    }
+    match graphics {
+        .None => {
+            if stage_bits.len() == 1u64 && stage_bits[0] == MVK_STAGE_COMPUTE {
+                return .Ok(())
+            }
+        }
+        .Some(g) => {
+            let ok = (stage_bits.len() == 1u64 && stage_bits[0] == MVK_STAGE_VERTEX)
+                || (stage_bits.len() == 2u64 && (
+                    (stage_bits[0] == MVK_STAGE_VERTEX && stage_bits[1] == MVK_STAGE_FRAGMENT)
+                    || (stage_bits[0] == MVK_STAGE_FRAGMENT && stage_bits[1] == MVK_STAGE_VERTEX)
+                ))
+            if ok {
+                if driver.metadata_version != 1u32 {
+                    return .Err(mvk_fail_unsupported("direct vertex requires MoltenVK metadata v1"))
+                }
+                return mvk_check_graphics_state(g)
+            }
+        }
+    }
+    .Err(mvk_fail_unsupported("expected compute, vertex or a vertex/fragment pair"))
+}
+
+// ---------------------------------------------------------------------------
+// Discrete and tier-2 argument-buffer slot allocation (layout.rs + arguments.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct MvkArgField {
+    pub buffer: u32
+    pub texture: u32
+    pub sampler: u32
+    pub dynamic: Option<u32>
+}
+
+priv struct MvkArgLayout {
+    pub fields: Map<u64, MvkArgField>
+    pub dynamic_slot: u32
+}
+
+priv fn mvk_arg_layout_new(
+    sets: [Vec<MvkDescriptorDesc>],
+    limit: u32,
+    has_push: bool,
+) -> Result<MvkArgLayout, MvkShaderFailure> {
+    let need = MVK_ARGBUF_PUSH_SLOT + (if has_push { 1u32 } else { 0u32 })
+    if sets.len() > MVK_ARGBUF_PUSH_SLOT.to_u64() || limit < need {
+        return .Err(mvk_fail_unsupported("argument buffers overlap vertex streams"))
+    }
+    let fields: Map<u64, MvkArgField> = Map.new()
+    let dynamic: u32 = 0u32
+    for si in 0u64..sets.len() {
+        let sorted: Vec<MvkDescriptorDesc> = Vec.with_capacity(sets[si].len())
+        let has_buf = false
+        for di in 0u64..sets[si].len() {
+            let d = sets[si][di]
+            if d.count != 0u32 && d.kind >= 6u32 && d.kind <= 9u32 { has_buf = true }
+            sorted.push(d)
+        }
+        sorted.sort_by { a, b =>
+            if a.binding < b.binding { .Less } else if a.binding > b.binding { .Greater } else { .Equal }
+        }
+        let id: u32 = if has_buf { 1u32 } else { 0u32 }
+        for di in 0u64..sorted.len() {
+            let d = sorted[di]
+            if d.count == 0u32 { continue }
+            let f = MvkArgField { buffer: MVK_SLOT_NONE, texture: MVK_SLOT_NONE, sampler: MVK_SLOT_NONE, dynamic: .None }
+            if d.kind == 0u32 {
+                let .Ok(nxt) = (try port_bytes.checked_add_u32(id, d.count)) else {
+                    return .Err(mvk_fail_invalid("argument ID overflow"))
+                }
+                f.sampler = id
+                id = nxt
+            } else if d.kind == 1u32 {
+                let .Ok(n1) = (try port_bytes.checked_add_u32(id, d.count)) else {
+                    return .Err(mvk_fail_invalid("argument ID overflow"))
+                }
+                f.texture = id
+                let .Ok(n2) = (try port_bytes.checked_add_u32(n1, d.count)) else {
+                    return .Err(mvk_fail_invalid("argument ID overflow"))
+                }
+                f.sampler = n1
+                id = n2
+            } else if d.kind == 2u32 || d.kind == 3u32 {
+                let .Ok(nxt) = (try port_bytes.checked_add_u32(id, d.count)) else {
+                    return .Err(mvk_fail_invalid("argument ID overflow"))
+                }
+                f.texture = id
+                id = nxt
+            } else if d.kind >= 6u32 && d.kind <= 9u32 {
+                let .Ok(nxt) = (try port_bytes.checked_add_u32(id, d.count)) else {
+                    return .Err(mvk_fail_invalid("argument ID overflow"))
+                }
+                f.buffer = id
+                id = nxt
+                if d.kind >= 8u32 {
+                    f.dynamic = .Some(dynamic)
+                    let .Ok(dn) = (try port_bytes.checked_add_u32(dynamic, d.count)) else {
+                        return .Err(mvk_fail_invalid("dynamic offset overflow"))
+                    }
+                    dynamic = dn
+                }
+            } else {
+                return .Err(mvk_fail_unsupported("argument descriptor type ${d.kind}"))
+            }
+            let key = u32_pair_key(si.to_u32(), d.binding)
+            if fields.contains(key) {
+                return .Err(mvk_fail_invalid("duplicate argument binding"))
+            }
+            fields.insert(key, f)
+        }
+    }
+    let dynamic_slot = limit - 1u32
+    if dynamic != 0u32 && dynamic_slot < need {
+        return .Err(mvk_fail_unsupported("dynamic offsets overlap argument buffers"))
+    }
+    .Ok(MvkArgLayout { fields: move fields, dynamic_slot })
+}
+
+@derive(Copy, Eq)
+priv struct MvkSlotEntry {
+    pub kind: u32
+    pub buffer: u32
+    pub texture: u32
+    pub sampler: u32
+}
+
+priv struct MvkDirectSlots {
+    pub arguments: Option<MvkArgLayout>
+    pub entries: Map<u64, MvkSlotEntry>
+    pub push: Option<MvkPushRange>
+    pub buffers: u32
+    pub limit: u32
+}
+
+priv fn mvk_take_slot(mut next: u32, count: u32, limit: u32) -> Result<u32, MvkShaderFailure> {
+    let slot = next
+    let .Ok(end) = (try port_bytes.checked_add_u32(next, count)) else {
+        return .Err(mvk_fail_unsupported("descriptor and vertex slots exceed Metal limits"))
+    }
+    if end > limit {
+        return .Err(mvk_fail_unsupported("descriptor and vertex slots exceed Metal limits"))
+    }
+    next = end
+    .Ok(slot)
+}
+
+priv fn mvk_direct_slots_new(
+    driver: MoltenVkDriverAbi,
+    sets: [Vec<MvkDescriptorDesc>],
+    pushes: [MvkPushRange],
+    graphics: Option<MvkGraphicsState>,
+    stage: u32,
+) -> Result<MvkDirectSlots, MvkShaderFailure> {
+    let push: Option<MvkPushRange> = .None
+    for i in 0u64..pushes.len() {
+        let p = pushes[i]
+        if p.size == 0u32 || ((p.offset | p.size) & 3u32) != 0u32
+            || (try port_bytes.checked_add_u32(p.offset, p.size)).is_err()
+        {
+            return .Err(mvk_fail_invalid("push range extent"))
+        }
+        if (p.stages & stage) != 0u32 {
+            if push.is_some() { return .Err(mvk_fail_invalid("multiple push ranges for one stage")) }
+            push = .Some(p)
+        }
+    }
+    let reserved: u32 = if stage == MVK_STAGE_VERTEX {
+        match graphics {
+            .Some(g) => mvk_vertex_reserved(g)
+            .None => return .Err(mvk_fail_invalid("missing graphics layout"))
+        }
+    } else {
+        0u32
+    }
+    if reserved > 31u32 {
+        return .Err(mvk_fail_unsupported("vertex stream range"))
+    }
+    let limit = 31u32 - reserved
+    let arguments: Option<MvkArgLayout> = if driver.argument_buffers && !sets.is_empty() {
+        match mvk_arg_layout_new(sets, limit, push.is_some()) {
+            .Ok(al) => .Some(move al)
+            .Err(e) => return .Err(move e)
+        }
+    } else {
+        .None
+    }
+    let buffers: u32 = 0u32
+    let textures: u32 = 0u32
+    let samplers: u32 = 0u32
+    if push.is_some() {
+        if mvk_take_slot(mut buffers, 1u32, limit) is .Err(e) { return .Err(move e) }
+    }
+    let entries: Map<u64, MvkSlotEntry> = Map.new()
+    for si in 0u64..sets.len() {
+        let ordered: Vec<MvkDescriptorDesc> = Vec.with_capacity(sets[si].len())
+        for di in 0u64..sets[si].len() { ordered.push(sets[si][di]) }
+        ordered.sort_by { a, b =>
+            if a.binding < b.binding { .Less } else if a.binding > b.binding { .Greater } else { .Equal }
+        }
+        for di in 1u64..ordered.len() {
+            if ordered[di - 1u64].binding == ordered[di].binding {
+                return .Err(mvk_fail_invalid("duplicate descriptor binding"))
+            }
+        }
+        for di in 0u64..ordered.len() {
+            let d = ordered[di]
+            if (d.stages & stage) == 0u32 || d.count == 0u32 { continue }
+            let ent = MvkSlotEntry { kind: d.kind, buffer: MVK_SLOT_NONE, texture: MVK_SLOT_NONE, sampler: MVK_SLOT_NONE }
+            if arguments.is_none() {
+                if d.kind == 0u32 {
+                    match mvk_take_slot(mut samplers, d.count, 16u32) {
+                        .Ok(s) => ent.sampler = s
+                        .Err(e) => return .Err(move e)
+                    }
+                } else if d.kind == 1u32 {
+                    match mvk_take_slot(mut textures, d.count, 128u32) {
+                        .Ok(s) => ent.texture = s
+                        .Err(e) => return .Err(move e)
+                    }
+                    match mvk_take_slot(mut samplers, d.count, 16u32) {
+                        .Ok(s) => ent.sampler = s
+                        .Err(e) => return .Err(move e)
+                    }
+                } else if d.kind == 2u32 || (d.kind == 3u32 && driver.metadata_version == 1u32) {
+                    match mvk_take_slot(mut textures, d.count, 128u32) {
+                        .Ok(s) => ent.texture = s
+                        .Err(e) => return .Err(move e)
+                    }
+                } else if d.kind >= 6u32 && d.kind <= 9u32 {
+                    match mvk_take_slot(mut buffers, d.count, limit) {
+                        .Ok(s) => ent.buffer = s
+                        .Err(e) => return .Err(move e)
+                    }
+                } else {
+                    return .Err(mvk_fail_unsupported("descriptor type ${d.kind}"))
+                }
+            }
+            entries.insert(u32_pair_key(si.to_u32(), d.binding), ent)
+        }
+    }
+    .Ok(MvkDirectSlots { arguments: move arguments, entries: move entries, push, buffers, limit })
+}
+
+priv fn mvk_direct_slots_check_sizes(slots: MvkDirectSlots, size: u32) -> Result<(), MvkShaderFailure> {
+    if slots.limit < 2u32 || slots.limit - 2u32 != size || slots.buffers > size {
+        return .Err(mvk_fail_unsupported("implicit sizes slot overlaps descriptors or disagrees with MoltenVK"))
+    }
+    .Ok(())
+}
+
+priv fn mvk_direct_slots_driver_rows(
+    slots: MvkDirectSlots,
+    used: [(u32, u32)],
+) -> Result<Vec<[u32; 5]>, MvkShaderFailure> {
+    let seen: Set<u64> = Set.new()
+    for i in 0u64..used.len() {
+        let key = u32_pair_key(used[i].0, used[i].1)
+        if !slots.entries.contains(key) {
+            return .Err(mvk_fail_invalid("saved binding outside stage layout"))
+        }
+        if !seen.insert(key) {
+            return .Err(mvk_fail_invalid("duplicate saved binding"))
+        }
+    }
+    if slots.arguments is .Some(args) {
+        let rows: Vec<[u32; 5]> = []
+        rows.push([MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE])
+        if slots.push.is_some() {
+            rows.push([MVK_SLOT_NONE, 0u32, MVK_ARGBUF_PUSH_SLOT, MVK_SLOT_NONE, MVK_SLOT_NONE])
+        }
+        for i in 0u64..used.len() {
+            let (set_i, bind_i) = used[i]
+            let .Some(f) = args.fields.lookup(u32_pair_key(set_i, bind_i)) else {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            rows.push([set_i, bind_i, f.buffer, f.texture, f.sampler])
+            if f.dynamic is .Some(off) {
+                let hdr = rows[0]
+                rows[0] = [hdr[0], hdr[1], args.dynamic_slot, hdr[3], hdr[4]]
+                rows.push([MVK_SLOT_NONE, MVK_ARGBUF_DYNAMIC_BINDING, set_i, bind_i, off])
+            }
+        }
+        return .Ok(move rows)
+    }
+    let rows: Vec<[u32; 5]> = []
+    if slots.push.is_some() {
+        rows.push([MVK_SLOT_NONE, 0u32, 0u32, MVK_SLOT_NONE, MVK_SLOT_NONE])
+    }
+    for i in 0u64..used.len() {
+        let (set_i, bind_i) = used[i]
+        let .Some(s) = slots.entries.lookup(u32_pair_key(set_i, bind_i)) else {
+            return .Err(mvk_fail_invalid("saved binding outside stage layout"))
+        }
+        rows.push([set_i, bind_i, s.buffer, s.texture, s.sampler])
+    }
+    .Ok(move rows)
+}
+
+priv fn mvk_driver_bindings_parts(
+    driver: MoltenVkDriverAbi,
+    stage_bits: [u32],
+    sets: [Vec<MvkDescriptorDesc>],
+    pushes: [MvkPushRange],
+    graphics: Option<MvkGraphicsState>,
+    index: u64,
+    info: MvkDirectInfo,
+) -> Result<Vec<[u32; 5]>, MvkShaderFailure> {
+    if mvk_check_request_header(driver, stage_bits, !sets.is_empty(), graphics) is .Err(e) {
+        return .Err(move e)
+    }
+    if index >= stage_bits.len() {
+        return .Err(mvk_fail_invalid("missing direct stage"))
+    }
+    let stage = stage_bits[index]
+    let wg_ok = match info.workgroup {
+        .Some(d) => {
+            if stage != MVK_STAGE_COMPUTE { false }
+            else {
+                match (try port_bytes.checked_mul_u32(d[0], d[1])) {
+                    .Ok(p0) => match (try port_bytes.checked_mul_u32(p0, d[2])) {
+                        .Ok(p) => p >= 1u32 && p <= 1024u32
+                        .Err(_) => false
+                    }
+                    .Err(_) => false
+                }
+            }
+        }
+        .None => stage != MVK_STAGE_COMPUTE
+    }
+    if !wg_ok || info.metal_entry.is_empty() || str_has_nul(info.metal_entry) {
+        return .Err(mvk_fail_invalid("direct Metal entry or workgroup"))
+    }
+    let seen_attr: Set<u32> = Set.new()
+    for i in 0u64..info.used_attributes.len() {
+        let loc = info.used_attributes[i]
+        let has_attr = match graphics {
+            .Some(g) => for ai in 0u64..g.attributes.len() {
+                if g.attributes[ai].location == loc { break true }
+            } else {
+                false
+            }
+            .None => false
+        }
+        if stage != MVK_STAGE_VERTEX || !seen_attr.insert(loc) || !has_attr {
+            return .Err(mvk_fail_invalid("direct vertex usage disagrees with input layout"))
+        }
+    }
+    let slots = match mvk_direct_slots_new(driver, sets, pushes, graphics, stage) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    if info.sizes_buffer is .Some(sz) {
+        if driver.metadata_version != 1u32 {
+            return .Err(mvk_fail_unsupported("runtime sizes require MoltenVK metadata v1"))
+        }
+        if slots.arguments.is_some() {
+            return .Err(mvk_fail_invalid("argument buffers carry sizes in each set"))
+        }
+        if mvk_direct_slots_check_sizes(slots, sz) is .Err(e) { return .Err(move e) }
+    }
+    let rows = match mvk_direct_slots_driver_rows(slots, info.used_bindings.view_of()) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(move e)
+    }
+    if driver.metadata_version == 1u32 && driver.argument_buffers && sets.is_empty() {
+        let out: Vec<[u32; 5]> = Vec.with_capacity(rows.len() + 1u64)
+        out.push([MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE, MVK_SLOT_NONE])
+        for i in 0u64..rows.len() { out.push(rows[i]) }
+        return .Ok(move out)
+    }
+    .Ok(move rows)
+}
+
+priv fn mvk_driver_bindings(
+    req: MvkProgramRequest,
+    index: u64,
+    info: MvkDirectInfo,
+) -> Result<Vec<[u32; 5]>, MvkShaderFailure> {
+    let sbits: Vec<u32> = Vec.with_capacity(req.stages.len())
+    for i in 0u64..req.stages.len() { sbits.push(req.stages[i].stage) }
+    mvk_driver_bindings_parts(req.driver, sbits.view_of(), req.sets.view_of(), req.pushes.view_of(), req.graphics, index, info)
+}
+
+priv fn mvk_driver_bindings_recipe(
+    rec: MvkRecipe,
+    index: u64,
+    info: MvkDirectInfo,
+) -> Result<Vec<[u32; 5]>, MvkShaderFailure> {
+    let sbits: Vec<u32> = Vec.with_capacity(rec.stages.len())
+    for i in 0u64..rec.stages.len() { sbits.push(rec.stages[i].stage) }
+    mvk_driver_bindings_parts(rec.driver, sbits.view_of(), rec.sets.view_of(), rec.pushes.view_of(), rec.graphics, index, info)
+}
+
+// ---------------------------------------------------------------------------
+// Whole-program SPIR-V validation, specialization, and interface reflection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct MvkStageVal {
+    pub kind: u8
+    pub width: u32
+    pub lanes: u32
+}
+
+priv struct MvkStageInterface {
+    pub inputs: Map<u32, MvkStageVal>
+    pub outputs: Map<u32, MvkStageVal>
+    pub fetch_widths: Map<u32, (u32, u32)>
+    pub has_position: bool
+    pub has_point_size: bool
+}
+
+priv fn mvk_stage_interface_empty() -> MvkStageInterface {
+    MvkStageInterface {
+        inputs: Map.new()
+        outputs: Map.new()
+        fetch_widths: Map.new()
+        has_position: false
+        has_point_size: false
+    }
+}
+
+priv fn mvk_link_interfaces(vs: MvkStageInterface, fs: MvkStageInterface) -> Result<(), MvkShaderFailure> {
+    let keys = fs.inputs.keys_view()
+    for i in 0u64..keys.len() {
+        let loc = keys[i]
+        let .Some(want) = fs.inputs.lookup(loc) else { continue }
+        if vs.outputs.lookup(loc) != .Some(want) {
+            return .Err(mvk_fail_unsupported("varying location $loc mismatch between vertex and fragment"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn mvk_spv_bits_to_f64_checked(kind: u8, bits: u32, spec_id: u32) -> Result<f64, MvkShaderFailure> {
+    if kind == MVK_SCALAR_UINT { return .Ok(bits.to_f64()) }
+    if kind == MVK_SCALAR_SINT { return .Ok(bits.cast_signed().to_f64()) }
+    if kind == MVK_SCALAR_BOOL { return .Ok(if bits != 0u32 { 1.0 } else { 0.0 }) }
+    if kind == MVK_SCALAR_FLOAT {
+        if bits == 0u32 { return .Ok(0.0) }
+        let exp = (bits >> 23) & 0xFFu32
+        if exp != 0u32 && exp != 0xFFu32 {
+            return .Ok(std.f32.from_bits(bits).to_f64())
+        }
+    }
+    .Err(mvk_fail_unsupported("specialization type or payload for SpecId $spec_id"))
+}
+

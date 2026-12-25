@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Whole-program SPIR-V inspection, block layout checks, stage I/O and
+/// resource validation, specialization freezing, and translation-copy
+/// normalization matching Rust `vulkan_shader/direct/{interface,layout,metal}.rs`.
+namespace win32_vulkan
+
+priv struct MvkSpvInfo {
+    pub scalars: Map<u32, (u8, u32)>
+    pub vectors: Map<u32, (u32, u32)>
+    pub matrices: Map<u32, (u32, u32)>
+    pub arrays: Map<u32, (u32, u32)>
+    pub rt_arrays: Map<u32, u32>
+    pub structs: Map<u32, Vec<u32>>
+    pub ptrs: Map<u32, (u32, u32)>
+    pub images: Map<u32, (u32, u32)>
+    pub samplers: Set<u32>
+    pub sampled_images: Map<u32, u32>
+    pub array_strides: Map<u32, u32>
+    pub member_offsets: Map<u64, u32>
+    pub builtins: Map<u32, u32>
+    pub member_builtins: Map<u64, u32>
+    pub locations: Map<u32, u32>
+    pub member_locations: Map<u64, u32>
+    pub sets: Map<u32, u32>
+    pub bindings: Map<u32, u32>
+    pub dual_src_or_pp: Set<u32>
+    pub buffer_blocks: Set<u32>
+    pub const_u32: Map<u32, u32>
+    pub const_comp3: Map<u32, [u32; 3]>
+    pub globals: Vec<(u32, u32, u32)>
+    pub entry_id: u32
+    pub entry_iface: Set<u32>
+    pub accessed_vars: Set<u32>
+    pub accessed_members: Set<u64>
+    pub atomic_vars: Set<u32>
+    pub has_array_length: bool
+    pub has_draw_params_cap: bool
+    pub has_draw_index_builtin: bool
+    pub wg_size_builtin: Option<[u32; 3]>
+}
+
+priv fn mvk_collect_spv_info(
+    words: [u32],
+    want_model: u32,
+    entry: str,
+) -> Result<MvkSpvInfo, MvkShaderFailure> {
+    let insts = match spv_scan_instructions(words) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let scalars: Map<u32, (u8, u32)> = Map.new()
+    let vectors: Map<u32, (u32, u32)> = Map.new()
+    let matrices: Map<u32, (u32, u32)> = Map.new()
+    let arrays: Map<u32, (u32, u32)> = Map.new()
+    let rt_arrays: Map<u32, u32> = Map.new()
+    let structs: Map<u32, Vec<u32>> = Map.new()
+    let ptrs: Map<u32, (u32, u32)> = Map.new()
+    let images: Map<u32, (u32, u32)> = Map.new()
+    let samplers: Set<u32> = Set.new()
+    let sampled_images: Map<u32, u32> = Map.new()
+    let array_strides: Map<u32, u32> = Map.new()
+    let member_offsets: Map<u64, u32> = Map.new()
+    let builtins: Map<u32, u32> = Map.new()
+    let member_builtins: Map<u64, u32> = Map.new()
+    let locations: Map<u32, u32> = Map.new()
+    let member_locations: Map<u64, u32> = Map.new()
+    let sets: Map<u32, u32> = Map.new()
+    let bindings: Map<u32, u32> = Map.new()
+    let dual_src_or_pp: Set<u32> = Set.new()
+    let buffer_blocks: Set<u32> = Set.new()
+    let const_u32: Map<u32, u32> = Map.new()
+    let const_comp3: Map<u32, [u32; 3]> = Map.new()
+    let globals: Vec<(u32, u32, u32)> = []
+    let entry_id: u32 = 0u32
+    let entry_iface: Set<u32> = Set.new()
+    let has_array_length = false
+    let has_draw_params_cap = false
+    let has_draw_index_builtin = false
+    let in_fn = false
+
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let op = s.op
+        if op == spirv_decode.Op.FUNCTION { in_fn = true }
+        if op == spirv_decode.Op.CAPABILITY && s.len == 2u64 && words[s.at + 1u64] == MVK_CAP_DRAW_PARAMETERS {
+            has_draw_params_cap = true
+        } else if op == spirv_decode.Op.ENTRY_POINT && s.len >= 4u64 {
+            let model = words[s.at + 1u64]
+            let eid = words[s.at + 2u64]
+            let .Ok(ename) = spv_decode_strict_string(words[s.at + 3u64..s.at + s.len]) else { continue }
+            if model == want_model && ename == entry {
+                entry_id = eid
+                let nbytes: [u8] = ename
+                let nwords = (nbytes.len() + 1u64 + 3u64) / 4u64
+                for k in (3u64 + nwords)..s.len {
+                    let _ = entry_iface.insert(words[s.at + k])
+                }
+            }
+        } else if op == spirv_decode.Op.TYPE_BOOL && s.len == 2u64 {
+            scalars.insert(words[s.at + 1u64], (MVK_SCALAR_BOOL, 1u32))
+        } else if op == spirv_decode.Op.TYPE_INT && s.len == 4u64 {
+            let k = if words[s.at + 3u64] == 0u32 { MVK_SCALAR_UINT } else { MVK_SCALAR_SINT }
+            scalars.insert(words[s.at + 1u64], (k, words[s.at + 2u64] / 8u32))
+        } else if op == spirv_decode.Op.TYPE_FLOAT && s.len == 3u64 {
+            scalars.insert(words[s.at + 1u64], (MVK_SCALAR_FLOAT, words[s.at + 2u64] / 8u32))
+        } else if op == spirv_decode.Op.TYPE_VECTOR && s.len == 4u64 {
+            vectors.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == MVK_OP_TYPE_MATRIX && s.len == 4u64 {
+            matrices.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == spirv_decode.Op.TYPE_ARRAY && s.len == 4u64 {
+            arrays.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == MVK_OP_TYPE_RUNTIME_ARRAY && s.len == 3u64 {
+            rt_arrays.insert(words[s.at + 1u64], words[s.at + 2u64])
+        } else if op == spirv_decode.Op.TYPE_STRUCT && s.len >= 2u64 {
+            let mems: Vec<u32> = Vec.with_capacity(s.len - 2u64)
+            for k in 2u64..s.len { mems.push(words[s.at + k]) }
+            structs.insert(words[s.at + 1u64], move mems)
+        } else if op == spirv_decode.Op.TYPE_POINTER && s.len == 4u64 {
+            ptrs.insert(words[s.at + 1u64], (words[s.at + 2u64], words[s.at + 3u64]))
+        } else if op == MVK_OP_TYPE_IMAGE && s.len >= 9u64 {
+            images.insert(words[s.at + 1u64], (words[s.at + 3u64], words[s.at + 7u64]))
+        } else if op == MVK_OP_TYPE_SAMPLER && s.len == 2u64 {
+            let _ = samplers.insert(words[s.at + 1u64])
+        } else if op == MVK_OP_TYPE_SAMPLED_IMAGE && s.len == 3u64 {
+            sampled_images.insert(words[s.at + 1u64], words[s.at + 2u64])
+        } else if op == spirv_decode.Op.DECORATE && s.len >= 3u64 {
+            let tid = words[s.at + 1u64]
+            let dec = words[s.at + 2u64]
+            if dec == spirv_decode.Decoration.ARRAY_STRIDE && s.len == 4u64 { array_strides.insert(tid, words[s.at + 3u64]) }
+            else if dec == spirv_decode.Decoration.BUILT_IN && s.len == 4u64 {
+                let bi = words[s.at + 3u64]
+                builtins.insert(tid, bi)
+                if bi == MVK_BUILTIN_DRAW_INDEX { has_draw_index_builtin = true }
+            } else if dec == spirv_decode.Decoration.LOCATION && s.len == 4u64 { locations.insert(tid, words[s.at + 3u64]) }
+            else if dec == spirv_decode.Decoration.DESCRIPTOR_SET && s.len == 4u64 { sets.insert(tid, words[s.at + 3u64]) }
+            else if dec == spirv_decode.Decoration.BINDING && s.len == 4u64 { bindings.insert(tid, words[s.at + 3u64]) }
+            else if dec == spirv_decode.Decoration.BUFFER_BLOCK { let _ = buffer_blocks.insert(tid) }
+            else if dec == MVK_DEC_INDEX || dec == MVK_DEC_PER_PRIMITIVE_EXT { let _ = dual_src_or_pp.insert(tid) }
+        } else if op == spirv_decode.Op.MEMBER_DECORATE && s.len >= 4u64 {
+            let st_id = words[s.at + 1u64]
+            let mem = words[s.at + 2u64]
+            let dec = words[s.at + 3u64]
+            let key = u32_pair_key(st_id, mem)
+            if dec == spirv_decode.Decoration.OFFSET && s.len == 5u64 { member_offsets.insert(key, words[s.at + 4u64]) }
+            else if dec == spirv_decode.Decoration.BUILT_IN && s.len == 5u64 {
+                let bi = words[s.at + 4u64]
+                member_builtins.insert(key, bi)
+                if bi == MVK_BUILTIN_DRAW_INDEX { has_draw_index_builtin = true }
+            } else if dec == spirv_decode.Decoration.LOCATION && s.len == 5u64 { member_locations.insert(key, words[s.at + 4u64]) }
+            else if dec == MVK_DEC_INDEX || dec == MVK_DEC_PER_PRIMITIVE_EXT { let _ = dual_src_or_pp.insert(st_id) }
+        } else if op == spirv_decode.Op.CONSTANT && s.len == 4u64 {
+            const_u32.insert(words[s.at + 2u64], words[s.at + 3u64])
+        } else if op == spirv_decode.Op.CONSTANT_COMPOSITE && s.len == 6u64 {
+            const_comp3.insert(words[s.at + 2u64], [words[s.at + 3u64], words[s.at + 4u64], words[s.at + 5u64]])
+        } else if op == spirv_decode.Op.VARIABLE && !in_fn && s.len >= 4u64 {
+            globals.push((words[s.at + 1u64], words[s.at + 2u64], words[s.at + 3u64]))
+        }
+        if op == spirv_decode.Op.FUNCTION_END { in_fn = false }
+    }
+
+    // Track call graph from entry_id to collect accessed globals, struct members, and image atomics.
+    let fn_spans: Map<u32, (u64, u64)> = Map.new()
+    let cur_fn: u32 = 0u32
+    let cur_start: u64 = 0u64
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if s.op == spirv_decode.Op.FUNCTION && s.len == 5u64 {
+            cur_fn = words[s.at + 2u64]
+            cur_start = i
+        } else if s.op == spirv_decode.Op.FUNCTION_END && cur_fn != 0u32 {
+            fn_spans.insert(cur_fn, (cur_start, i))
+            cur_fn = 0u32
+        }
+    }
+    let reachable: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    if entry_id != 0u32 {
+        let _ = reachable.insert(entry_id)
+        work.push(entry_id)
+    }
+    let wi: u64 = 0u64
+    while wi < work.len() {
+        let fid = work[wi]
+        wi += 1u64
+        let .Some((fs, fe)) = fn_spans.lookup(fid) else { continue }
+        for i in fs..=fe {
+            let s = insts[i]
+            if s.op == spirv_decode.Op.FUNCTION_CALL && s.len >= 4u64 {
+                let callee = words[s.at + 3u64]
+                if reachable.insert(callee) { work.push(callee) }
+            }
+        }
+    }
+    let global_ids: Set<u32> = Set.new()
+    for i in 0u64..globals.len() { let _ = global_ids.insert(globals[i].1) }
+    let accessed_vars: Set<u32> = Set.new()
+    let accessed_members: Set<u64> = Set.new()
+    let atomic_vars: Set<u32> = Set.new()
+    let texel_ptr_root: Map<u32, u32> = Map.new()
+    let rkeys = reachable.items_view()
+    for ri in 0u64..rkeys.len() {
+        let .Some((fs, fe)) = fn_spans.lookup(rkeys[ri]) else { continue }
+        for i in fs..=fe {
+            let s = insts[i]
+            if s.op == MVK_OP_ARRAY_LENGTH { has_array_length = true }
+            if (s.op == spirv_decode.Op.ACCESS_CHAIN || s.op == spirv_decode.Op.IN_BOUNDS_ACCESS_CHAIN) && s.len >= 5u64 {
+                let base = words[s.at + 3u64]
+                if global_ids.contains(base) {
+                    if const_u32.lookup(words[s.at + 4u64]) is .Some(mi) {
+                        let _ = accessed_members.insert(u32_pair_key(base, mi))
+                    } else {
+                        let _ = accessed_members.insert(u32_pair_key(base, MVK_SLOT_NONE))
+                    }
+                }
+            } else if s.op == MVK_OP_IMAGE_TEXEL_POINTER && s.len == 6u64 {
+                texel_ptr_root.insert(words[s.at + 2u64], words[s.at + 3u64])
+            } else if s.op >= MVK_OP_ATOMIC_FIRST && s.op <= MVK_OP_ATOMIC_LAST && s.len >= 4u64 {
+                let ptr_op = if s.op == 228u32 { words[s.at + 1u64] } else { words[s.at + 3u64] }
+                if texel_ptr_root.lookup(ptr_op) is .Some(root_v) { let _ = atomic_vars.insert(root_v) }
+                else if global_ids.contains(ptr_op) { let _ = atomic_vars.insert(ptr_op) }
+            }
+            for k in 1u64..s.len {
+                let w = words[s.at + k]
+                if global_ids.contains(w) { let _ = accessed_vars.insert(w) }
+            }
+        }
+    }
+    let wg_size_builtin: Option<[u32; 3]> = .None
+    let bkeys = builtins.keys_view()
+    for i in 0u64..bkeys.len() {
+        let cid = bkeys[i]
+        if builtins.lookup(cid) == .Some(spirv_decode.BuiltIn.WORKGROUP_SIZE) {
+            if const_comp3.lookup(cid) is .Some(ids) {
+                if const_u32.lookup(ids[0]) is .Some(x)
+                    && const_u32.lookup(ids[1]) is .Some(y)
+                    && const_u32.lookup(ids[2]) is .Some(z)
+                    && x != 0u32 && y != 0u32 && z != 0u32
+                {
+                    wg_size_builtin = .Some([x, y, z])
+                }
+            }
+        }
+    }
+    .Ok(MvkSpvInfo {
+        scalars: move scalars, vectors: move vectors, matrices: move matrices, arrays: move arrays
+        rt_arrays: move rt_arrays, structs: move structs, ptrs: move ptrs, images: move images
+        samplers: move samplers, sampled_images: move sampled_images
+        array_strides: move array_strides, member_offsets: move member_offsets
+        builtins: move builtins, member_builtins: move member_builtins
+        locations: move locations, member_locations: move member_locations
+        sets: move sets, bindings: move bindings, dual_src_or_pp: move dual_src_or_pp
+        buffer_blocks: move buffer_blocks, const_u32: move const_u32, const_comp3: move const_comp3
+        globals: move globals, entry_id, entry_iface: move entry_iface
+        accessed_vars: move accessed_vars, accessed_members: move accessed_members
+        atomic_vars: move atomic_vars, has_array_length
+        has_draw_params_cap, has_draw_index_builtin, wg_size_builtin
+    })
+}
+
+/// Return `(size, align)` matching Metal/Naga `Layouter` (for `vec3`, `size = 3*w, align = 4*w`).
+priv fn mvk_spv_type_layout(
+    info: MvkSpvInfo,
+    ty: u32,
+    depth: u32,
+) -> Result<(u32, u32), MvkShaderFailure> {
+    if depth > 32u32 { return .Err(mvk_fail_unsupported("type nesting too deep")) }
+    if info.scalars.lookup(ty) is .Some((_, w)) {
+        let a = if w == 0u32 { 1u32 } else { w }
+        return .Ok((a, a))
+    }
+    if info.vectors.lookup(ty) is .Some((elem, lanes)) {
+        let .Some((_, w)) = info.scalars.lookup(elem) else {
+            return .Err(mvk_fail_unsupported("unverified vector element layout"))
+        }
+        let align = if lanes == 3u32 { w * 4u32 } else { w * lanes }
+        return .Ok((w * lanes, align))
+    }
+    if info.matrices.lookup(ty) is .Some((col_ty, cols)) {
+        let (_, ca) = match mvk_spv_type_layout(info, col_ty, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let (cs, _) = match mvk_spv_type_layout(info, col_ty, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let .Ok(cstride) = (try port_bytes.align_up_u32(cs, ca)) else {
+            return .Err(mvk_fail_invalid("matrix layout overflow"))
+        }
+        let .Ok(sz) = (try port_bytes.checked_mul_u32(cstride, cols)) else {
+            return .Err(mvk_fail_invalid("matrix layout overflow"))
+        }
+        return .Ok((sz, ca))
+    }
+    if info.arrays.lookup(ty) is .Some((base, len_id)) {
+        let (_, ba) = match mvk_spv_type_layout(info, base, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let .Some(stride) = info.array_strides.lookup(ty) else {
+            return .Err(mvk_fail_unsupported("array missing ArrayStride"))
+        }
+        let .Some(n) = info.const_u32.lookup(len_id) else {
+            return .Err(mvk_fail_unsupported("array missing constant length"))
+        }
+        let .Ok(sz) = (try port_bytes.checked_mul_u32(stride, n)) else {
+            return .Err(mvk_fail_invalid("array layout overflow"))
+        }
+        return .Ok((sz, ba))
+    }
+    if info.rt_arrays.lookup(ty) is .Some(base) {
+        let (_, ba) = match mvk_spv_type_layout(info, base, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        return .Ok((0u32, ba))
+    }
+    if info.structs.get_view(ty) is .Some(mems) {
+        let max_a: u32 = 1u32
+        let end: u32 = 0u32
+        for i in 0u64..mems.len() {
+            let mty = mems[i]
+            let .Some(off) = info.member_offsets.lookup(u32_pair_key(ty, i.to_u32())) else {
+                return .Err(mvk_fail_unsupported("struct member missing Offset"))
+            }
+            let (ms, ma) = match mvk_spv_type_layout(info, mty, depth + 1u32) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if ma > max_a { max_a = ma }
+            let is_rt = info.rt_arrays.contains(mty)
+            let mend = if is_rt { off } else {
+                match (try port_bytes.checked_add_u32(off, ms)) {
+                    .Ok(v) => v
+                    .Err(_) => return .Err(mvk_fail_invalid("struct layout overflow"))
+                }
+            }
+            if mend > end { end = mend }
+        }
+        let .Ok(span) = (try port_bytes.align_up_u32(end, max_a)) else {
+            return .Err(mvk_fail_invalid("struct layout overflow"))
+        }
+        return .Ok((span, max_a))
+    }
+    .Err(mvk_fail_unsupported("unverified Metal block layout"))
+}
+
+priv fn mvk_check_block_layout(info: MvkSpvInfo, ty: u32, depth: u32) -> Result<u32, MvkShaderFailure> {
+    if depth > 32u32 { return .Err(mvk_fail_unsupported("block nesting too deep")) }
+    if info.scalars.contains(ty) || info.vectors.contains(ty) || info.matrices.contains(ty) {
+        let (sz, _) = match mvk_spv_type_layout(info, ty, depth) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        return .Ok(sz)
+    }
+    if info.arrays.lookup(ty) is .Some((base, _)) {
+        let (bs, ba) = match mvk_spv_type_layout(info, base, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let .Ok(nat) = (try port_bytes.align_up_u32(bs, ba)) else {
+            return .Err(mvk_fail_invalid("array stride overflow"))
+        }
+        if info.array_strides.lookup(ty) != .Some(nat) {
+            return .Err(mvk_fail_unsupported("unverified Metal block array stride"))
+        }
+        if mvk_check_block_layout(info, base, depth + 1u32) is .Err(e) { return .Err(move e) }
+        let (sz, _) = match mvk_spv_type_layout(info, ty, depth) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        return .Ok(sz)
+    }
+    if info.rt_arrays.lookup(ty) is .Some(base) {
+        let (bs, ba) = match mvk_spv_type_layout(info, base, depth + 1u32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let .Ok(nat) = (try port_bytes.align_up_u32(bs, ba)) else {
+            return .Err(mvk_fail_invalid("array stride overflow"))
+        }
+        if info.array_strides.lookup(ty) != .Some(nat) {
+            return .Err(mvk_fail_unsupported("unverified Metal block runtime array stride"))
+        }
+        return mvk_check_block_layout(info, base, depth + 1u32)
+    }
+    if info.structs.get_view(ty) is .Some(mems) {
+        let (span, _) = match mvk_spv_type_layout(info, ty, depth) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        for i in 0u64..mems.len() {
+            let mty = mems[i]
+            let .Some(off) = info.member_offsets.lookup(u32_pair_key(ty, i.to_u32())) else {
+                return .Err(mvk_fail_unsupported("Metal block member $i missing offset"))
+            }
+            let (ms, ma) = match mvk_spv_type_layout(info, mty, depth + 1u32) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if info.rt_arrays.contains(mty) {
+                if (ma > 1u32 && (off % ma) != 0u32) || i + 1u64 != mems.len() {
+                    return .Err(mvk_fail_unsupported("Metal block runtime array at offset $off"))
+                }
+                if mvk_check_block_layout(info, mty, depth + 1u32) is .Err(e) { return .Err(move e) }
+                continue
+            }
+            let next_off = if i + 1u64 < mems.len() {
+                info.member_offsets.lookup(u32_pair_key(ty, (i + 1u64).to_u32())) ?? span
+            } else {
+                span
+            }
+            let tight_vec3 = match info.vectors.lookup(mty) {
+                .Some((elem, 3u32)) => match info.scalars.lookup(elem) {
+                    .Some((_, w)) if (w == 2u32 || w == 4u32) && next_off >= off && next_off - off == ms => (off % w) == 0u32
+                    _ => false
+                }
+                _ => false
+            }
+            if !tight_vec3 {
+                let .Ok(nat) = (try port_bytes.align_up_u32(ms, ma)) else {
+                    return .Err(mvk_fail_invalid("member stride overflow"))
+                }
+                if (ma > 1u32 && (off % ma) != 0u32) || next_off < off || next_off - off < nat {
+                    return .Err(mvk_fail_unsupported("Metal block member $i at offset $off"))
+                }
+            }
+            if mvk_check_block_layout(info, mty, depth + 1u32) is .Err(e) { return .Err(move e) }
+        }
+        return .Ok(span)
+    }
+    .Err(mvk_fail_unsupported("unverified Metal block layout"))
+}
+
+priv fn mvk_spv_stage_val(info: MvkSpvInfo, ty: u32) -> Option<MvkStageVal> {
+    if info.scalars.lookup(ty) is .Some((k, w)) {
+        return .Some(MvkStageVal { kind: k, width: w, lanes: 1u32 })
+    }
+    if info.vectors.lookup(ty) is .Some((elem, lanes)) {
+        if info.scalars.lookup(elem) is .Some((k, w)) {
+            return .Some(MvkStageVal { kind: k, width: w, lanes })
+        }
+    }
+    .None
+}
+
+priv fn mvk_check_builtin(
+    stage: u32,
+    is_input: bool,
+    bi: u32,
+    g: Option<MvkGraphicsState>,
+    mut iface: MvkStageInterface,
+) -> Result<(), MvkShaderFailure> {
+    if stage == MVK_STAGE_VERTEX && !is_input {
+        if bi == MVK_BUILTIN_POSITION {
+            iface.has_position = true
+            return .Ok(())
+        }
+        if bi == MVK_BUILTIN_POINT_SIZE {
+            iface.has_point_size = true
+            return .Ok(())
+        }
+    } else if stage == MVK_STAGE_VERTEX && is_input {
+        if bi == MVK_BUILTIN_VERTEX_INDEX || bi == MVK_BUILTIN_INSTANCE_INDEX
+            || bi == MVK_BUILTIN_BASE_VERTEX || bi == MVK_BUILTIN_BASE_INSTANCE
+        {
+            return .Ok(())
+        }
+    } else if stage == MVK_STAGE_FRAGMENT && is_input {
+        if bi == MVK_BUILTIN_FRAG_COORD || bi == MVK_BUILTIN_FRONT_FACING || bi == MVK_BUILTIN_SAMPLE_ID {
+            return .Ok(())
+        }
+        if bi == MVK_BUILTIN_POINT_COORD {
+            if g is .Some(gs) && gs.topology == 0u32 { return .Ok(()) }
+        }
+    } else if stage == MVK_STAGE_FRAGMENT && !is_input {
+        if bi == MVK_BUILTIN_FRAG_DEPTH {
+            if g is .Some(gs) && gs.depth != 0u32 { return .Ok(()) }
+        }
+    } else if stage == MVK_STAGE_COMPUTE && is_input {
+        if bi == MVK_BUILTIN_GLOBAL_INVOCATION_ID || bi == MVK_BUILTIN_LOCAL_INVOCATION_ID
+            || bi == MVK_BUILTIN_LOCAL_INVOCATION_INDEX || bi == MVK_BUILTIN_WORKGROUP_ID
+            || bi == spirv_decode.BuiltIn.WORKGROUP_SIZE || bi == MVK_BUILTIN_NUM_WORKGROUPS
+        {
+            return .Ok(())
+        }
+    }
+    .Err(mvk_fail_unsupported("direct stage builtin $bi"))
+}
+
+priv fn mvk_check_location_field(
+    info: MvkSpvInfo,
+    stage: u32,
+    is_input: bool,
+    loc: u32,
+    ty: u32,
+    g_opt: Option<MvkGraphicsState>,
+    mut iface: MvkStageInterface,
+) -> Result<(), MvkShaderFailure> {
+    let .Some(val) = mvk_spv_stage_val(info, ty) else {
+        return .Err(mvk_fail_unsupported("stage value at location $loc"))
+    }
+    let .Some(g) = g_opt else {
+        return .Err(mvk_fail_invalid("location on compute stage"))
+    }
+    if stage == MVK_STAGE_VERTEX && is_input {
+        let found: Option<MvkVertexAttribute> = for i in 0u64..g.attributes.len() {
+            if g.attributes[i].location == loc { break .Some(g.attributes[i]) }
+        } else {
+            .None
+        }
+        let .Some(a) = found else {
+            return .Err(mvk_fail_unsupported("missing vertex attribute $loc"))
+        }
+        let (fk, fc, _) = match mvk_vk_format_info(a.format, true) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        if val.kind != fk || val.width != 4u32 {
+            return .Err(mvk_fail_unsupported("vertex attribute $loc format ${a.format} does not match shader type"))
+        }
+        if fc != val.lanes {
+            iface.fetch_widths.insert(loc, (fc, val.lanes))
+        }
+    } else if stage == MVK_STAGE_FRAGMENT && !is_input {
+        if loc.to_u64() >= g.colors.len() {
+            return .Err(mvk_fail_unsupported("no color attachment $loc"))
+        }
+        let fmt = g.colors[loc.to_u64()]
+        if fmt != 0u32 {
+            let (fk, _, _) = match mvk_vk_format_info(fmt, false) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if fk != val.kind {
+                return .Err(mvk_fail_unsupported("fragment output $loc mismatches color format $fmt"))
+            }
+        }
+    }
+    if is_input {
+        if iface.inputs.contains(loc) { return .Err(mvk_fail_invalid("duplicate stage location")) }
+        iface.inputs.insert(loc, val)
+    } else {
+        if iface.outputs.contains(loc) { return .Err(mvk_fail_invalid("duplicate stage location")) }
+        iface.outputs.insert(loc, val)
+    }
+    .Ok(())
+}
+
+priv fn mvk_validate_stage_io_and_resources(
+    info: MvkSpvInfo,
+    stage: u32,
+    g_opt: Option<MvkGraphicsState>,
+    slots: MvkDirectSlots,
+) -> Result<MvkStageInterface, MvkShaderFailure> {
+    let iface = mvk_stage_interface_empty()
+    let seen_res: Set<u64> = Set.new()
+    for gi in 0u64..info.globals.len() {
+        let (pty, vid, sc) = info.globals[gi]
+        if !info.accessed_vars.contains(vid) && !info.entry_iface.contains(vid) { continue }
+        let .Some((_, pointee)) = info.ptrs.lookup(pty) else { continue }
+        if sc == spirv_decode.StorageClass.INPUT || sc == spirv_decode.StorageClass.OUTPUT {
+            let is_input = sc == spirv_decode.StorageClass.INPUT
+            if info.dual_src_or_pp.contains(vid) {
+                return .Err(mvk_fail_unsupported("dual-source or per-primitive stage value"))
+            }
+            if info.structs.get_view(pointee) is .Some(mems) {
+                if info.dual_src_or_pp.contains(pointee) {
+                    return .Err(mvk_fail_unsupported("dual-source or per-primitive stage value"))
+                }
+                let base_loc = info.locations.lookup(vid)
+                let all_acc = info.accessed_members.contains(u32_pair_key(vid, MVK_SLOT_NONE))
+                for mi in 0u64..mems.len() {
+                    let mkey = u32_pair_key(pointee, mi.to_u32())
+                    if info.member_builtins.lookup(mkey) is .Some(bi) {
+                        if bi != MVK_BUILTIN_POSITION && !all_acc && !info.accessed_members.contains(u32_pair_key(vid, mi.to_u32())) {
+                            continue
+                        }
+                        if mvk_check_builtin(stage, is_input, bi, g_opt, mut iface) is .Err(e) { return .Err(move e) }
+                    } else {
+                        let loc_opt: Option<u32> = match info.member_locations.lookup(mkey) {
+                            .Some(l) => .Some(l)
+                            .None => match base_loc {
+                                .Some(bl) => .Some(bl + mi.to_u32())
+                                .None => .None
+                            }
+                        }
+                        let .Some(loc) = loc_opt else {
+                            return .Err(mvk_fail_invalid("unbound stage value"))
+                        }
+                        if mvk_check_location_field(info, stage, is_input, loc, mems[mi], g_opt, mut iface) is .Err(e) {
+                            return .Err(move e)
+                        }
+                    }
+                }
+            } else if info.builtins.lookup(vid) is .Some(bi) {
+                if mvk_check_builtin(stage, is_input, bi, g_opt, mut iface) is .Err(e) { return .Err(move e) }
+            } else if info.locations.lookup(vid) is .Some(loc) {
+                if mvk_check_location_field(info, stage, is_input, loc, pointee, g_opt, mut iface) is .Err(e) {
+                    return .Err(move e)
+                }
+            } else {
+                return .Err(mvk_fail_invalid("unbound stage value"))
+            }
+            continue
+        }
+        if !info.accessed_vars.contains(vid) { continue }
+        if sc == spirv_decode.StorageClass.PRIVATE || sc == spirv_decode.StorageClass.WORKGROUP {
+            continue
+        }
+        if sc == spirv_decode.StorageClass.PUSH_CONSTANT {
+            let psize = match mvk_check_block_layout(info, pointee, 0u32) {
+                .Ok(sz) => sz
+                .Err(e) => return .Err(move e)
+            }
+            let .Some(pr) = slots.push else {
+                return .Err(mvk_fail_unsupported("missing stage push range"))
+            }
+            let .Some(mems) = info.structs.get_view(pointee) else {
+                return .Err(mvk_fail_unsupported("push block type"))
+            }
+            for mi in 0u64..mems.len() {
+                let off = info.member_offsets.lookup(u32_pair_key(pointee, mi.to_u32())) ?? 0u32
+                if off < pr.offset {
+                    return .Err(mvk_fail_unsupported("push block outside stage range"))
+                }
+            }
+            if psize > pr.offset + pr.size {
+                return .Err(mvk_fail_unsupported("push block outside stage range"))
+            }
+            continue
+        }
+        if sc != spirv_decode.StorageClass.UNIFORM
+            && sc != spirv_decode.StorageClass.STORAGE_BUFFER
+            && sc != spirv_decode.StorageClass.UNIFORM_CONSTANT
+        {
+            return .Err(mvk_fail_unsupported("direct storage class $sc"))
+        }
+        let .Some(set_i) = info.sets.lookup(vid) else { return .Err(mvk_fail_invalid("missing resource binding")) }
+        let .Some(bind_i) = info.bindings.lookup(vid) else { return .Err(mvk_fail_invalid("missing resource binding")) }
+        let key = u32_pair_key(set_i, bind_i)
+        if !seen_res.insert(key) {
+            return .Err(mvk_fail_unsupported("aliased descriptor ($set_i, $bind_i)"))
+        }
+        let .Some(s) = slots.entries.lookup(key) else {
+            return .Err(mvk_fail_unsupported("missing descriptor ($set_i, $bind_i)"))
+        }
+        if sc == spirv_decode.StorageClass.UNIFORM_CONSTANT {
+            if info.atomic_vars.contains(vid) {
+                return .Err(mvk_fail_unsupported("storage image atomics require verified layout"))
+            }
+            if info.samplers.contains(pointee) {
+                if s.kind != 0u32 { return .Err(mvk_fail_unsupported("descriptor ($set_i, $bind_i) type ${s.kind} sampler mismatch")) }
+            } else if info.sampled_images.lookup(pointee) is .Some(img_ty) {
+                let .Some((dim, _)) = info.images.lookup(img_ty) else {
+                    return .Err(mvk_fail_unsupported("unknown sampled image type"))
+                }
+                if dim == spirv_decode.Dim.DIM_1D || s.kind != 1u32 {
+                    return .Err(mvk_fail_unsupported("descriptor ($set_i, $bind_i) type ${s.kind} combined image mismatch"))
+                }
+            } else if info.images.lookup(pointee) is .Some((dim, sampled)) {
+                let want_kind = if sampled == 2u32 { 3u32 } else if sampled == 1u32 { 2u32 } else { 99u32 }
+                if dim == spirv_decode.Dim.DIM_1D || s.kind != want_kind {
+                    return .Err(mvk_fail_unsupported("descriptor ($set_i, $bind_i) type ${s.kind} image mismatch"))
+                }
+            } else {
+                return .Err(mvk_fail_unsupported("descriptor ($set_i, $bind_i) unsupported handle type"))
+            }
+        } else {
+            let is_ssbo = sc == spirv_decode.StorageClass.STORAGE_BUFFER || info.buffer_blocks.contains(pointee)
+            let ok_kind = if is_ssbo { s.kind == 7u32 || s.kind == 9u32 } else { s.kind == 6u32 || s.kind == 8u32 }
+            if !ok_kind {
+                return .Err(mvk_fail_unsupported("descriptor ($set_i, $bind_i) type ${s.kind} buffer mismatch"))
+            }
+            if mvk_check_block_layout(info, pointee, 0u32) is .Err(e) { return .Err(move e) }
+        }
+    }
+    if stage == MVK_STAGE_VERTEX && !iface.has_position {
+        return .Err(mvk_fail_unsupported("rasterizing vertex needs Position"))
+    }
+    .Ok(move iface)
+}
+
+priv fn mvk_check_and_freeze_spec(
+    words: [u32],
+    spec: [(u32, u32)],
+) -> Result<Vec<u32>, MvkShaderFailure> {
+    let values: Map<u32, u32> = Map.new()
+    for i in 0u64..spec.len() {
+        let (sid, bits) = spec[i]
+        if values.contains(sid) { return .Err(mvk_fail_invalid("duplicate SpecId $sid")) }
+        values.insert(sid, bits)
+    }
+    let insts = match spv_scan_instructions(words) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let spec_ids: Map<u32, u32> = Map.new()
+    let scalar_types: Map<u32, u8> = Map.new()
+    let has_spec = false
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let op = s.op
+        if op == MVK_OP_EXTENSION {
+            return .Err(mvk_fail_unsupported("unverified SPIR-V extension interface"))
+        } else if op == spirv_decode.Op.VARIABLE && s.len >= 5u64
+            && words[s.at + 3u64] == spirv_decode.StorageClass.WORKGROUP
+        {
+            return .Err(mvk_fail_unsupported("explicit Workgroup initializer"))
+        } else if (op == spirv_decode.Op.EXECUTION_MODE || op == MVK_OP_EXECUTION_MODE_ID) && s.len >= 3u64 {
+            let mode = words[s.at + 2u64]
+            let ok = mode == spirv_decode.ExecutionMode.LOCAL_SIZE
+                || mode == spirv_decode.ExecutionMode.LOCAL_SIZE_ID
+                || mode == MVK_EXEC_MODE_ORIGIN_UPPER_LEFT
+                || mode == MVK_EXEC_MODE_EARLY_FRAG_TESTS
+                || mode == MVK_EXEC_MODE_DEPTH_REPLACING
+            if !ok {
+                return .Err(mvk_fail_unsupported("execution mode $mode needs a driver contract"))
+            }
+        } else if op == spirv_decode.Op.DECORATE && s.len >= 3u64 {
+            let dec = words[s.at + 2u64]
+            if dec == spirv_decode.Decoration.SPEC_ID && s.len == 4u64 {
+                spec_ids.insert(words[s.at + 1u64], words[s.at + 3u64])
+            } else if dec == MVK_DEC_INVARIANT || dec == MVK_DEC_ROW_MAJOR || dec == MVK_DEC_COHERENT {
+                return .Err(mvk_fail_unsupported("direct decoration $dec"))
+            }
+        } else if op == spirv_decode.Op.MEMBER_DECORATE && s.len >= 4u64 {
+            let dec = words[s.at + 3u64]
+            if dec == MVK_DEC_INVARIANT || dec == MVK_DEC_ROW_MAJOR || dec == MVK_DEC_COHERENT {
+                return .Err(mvk_fail_unsupported("direct decoration $dec"))
+            }
+        } else if op == spirv_decode.Op.TYPE_INT && s.len == 4u64 && words[s.at + 2u64] == 32u32 {
+            scalar_types.insert(words[s.at + 1u64], if words[s.at + 3u64] == 0u32 { MVK_SCALAR_UINT } else { MVK_SCALAR_SINT })
+        } else if op == spirv_decode.Op.TYPE_FLOAT && s.len == 3u64 && words[s.at + 2u64] == 32u32 {
+            scalar_types.insert(words[s.at + 1u64], MVK_SCALAR_FLOAT)
+        } else if op == spirv_decode.Op.TYPE_BOOL && s.len == 2u64 {
+            scalar_types.insert(words[s.at + 1u64], MVK_SCALAR_BOOL)
+        }
+    }
+    let f64_map: Map<str, f64> = Map.new()
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        let op = s.op
+        if op == MVK_OP_SPEC_CONST || op == MVK_OP_SPEC_CONST_TRUE || op == MVK_OP_SPEC_CONST_FALSE {
+            has_spec = true
+            if s.len >= 3u64 {
+                let ty = words[s.at + 1u64]
+                let id = words[s.at + 2u64]
+                if spec_ids.lookup(id) is .Some(sid) {
+                    if values.lookup(sid) is .Some(bits) {
+                        let .Some(kind) = scalar_types.lookup(ty) else {
+                            return .Err(mvk_fail_unsupported("specialization type or payload for SpecId $sid"))
+                        }
+                        let fv = match mvk_spv_bits_to_f64_checked(kind, bits, sid) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(move e)
+                        }
+                        f64_map.insert("$sid", fv)
+                    }
+                }
+            }
+        } else if op == MVK_OP_SPEC_CONST_COMP || op == 52u32 {
+            has_spec = true
+        }
+    }
+    let frozen = mvk_copy_u32s(words)
+    if has_spec {
+        if (try spirv_decode.specialize_freeze(mut frozen, f64_map)) is .Err(e) {
+            return .Err(mvk_fail_unsupported("specialization: ${std.text.show(e)}"))
+        }
+    }
+    .Ok(move frozen)
+}
+
+priv fn mvk_patch_spv_for_spirv_msl(
+    words: [u32],
+    entry_id: u32,
+    wg_builtin: Option<[u32; 3]>,
+    strip_draw_params: bool,
+) -> Vec<u32> {
+    if wg_builtin.is_none() && !strip_draw_params {
+        return mvk_copy_u32s(words)
+    }
+    let .Ok(insts) = spv_scan_instructions(words) else { return mvk_copy_u32s(words) }
+    let out: Vec<u32> = Vec.with_capacity(words.len() + 6u64)
+    for h in 0u64..5u64 { out.push(words[h]) }
+    let rewrote_ls = false
+    for i in 0u64..insts.len() {
+        let s = insts[i]
+        if strip_draw_params && s.op == spirv_decode.Op.CAPABILITY && s.len == 2u64
+            && words[s.at + 1u64] == MVK_CAP_DRAW_PARAMETERS
+        {
+            continue
+        }
+        if wg_builtin is .Some(wg) && s.op == spirv_decode.Op.EXECUTION_MODE && s.len == 6u64
+            && words[s.at + 1u64] == entry_id && words[s.at + 2u64] == spirv_decode.ExecutionMode.LOCAL_SIZE
+        {
+            out.push(words[s.at])
+            out.push(entry_id)
+            out.push(spirv_decode.ExecutionMode.LOCAL_SIZE)
+            out.push(wg[0])
+            out.push(wg[1])
+            out.push(wg[2])
+            rewrote_ls = true
+            continue
+        }
+        for k in 0u64..s.len { out.push(words[s.at + k]) }
+    }
+    let _ = rewrote_ls
+    out
+}
+

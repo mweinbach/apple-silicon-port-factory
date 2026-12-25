@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Whole-program MoltenVK pipeline preparation, full render-pass and graphics
+/// state snapshotting, `PORT_VULKAN_SHADER_STORE` capture/replay dispatch, and
+/// `portSetShaderMetadataMVK1` attachment, matching Rust
+/// `crates/win32-rt/src/misc/vulkan_1/shaders/{direct,portable,render,driver}.rs`.
+///
+/// Zero `port_metal4`, `Metal`, `objc2`, or `std.sys.Fs` imports.
+namespace win32_vulkan
+
+priv const MVK_STYPE_ATTACHMENT_2: u32 = 1_000_109_000u32
+priv const MVK_STYPE_ATTACHMENT_REF_2: u32 = 1_000_109_001u32
+priv const MVK_STYPE_SUBPASS_2: u32 = 1_000_109_002u32
+priv const MVK_ATTACHMENT_UNUSED: u32 = 0xFFFF_FFFFu32
+priv const MVK_SLOT_NONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Eq)
+priv struct MvkSubpassAttachments {
+    pub colors: Vec<u32>
+    pub depth: u32
+    pub stencil: u32
+    pub samples: Option<u32>
+}
+
+priv fn mvk_subpass_attachments_empty() -> MvkSubpassAttachments {
+    MvkSubpassAttachments { colors: [], depth: 0u32, stencil: 0u32, samples: .None }
+}
+
+priv fn mvk_clone_subpass_attachments(a: MvkSubpassAttachments) -> MvkSubpassAttachments {
+    let cols: Vec<u32> = Vec.with_capacity(a.colors.len())
+    for i in 0u64..a.colors.len() { cols.push(a.colors[i]) }
+    MvkSubpassAttachments { colors: move cols, depth: a.depth, stencil: a.stencil, samples: a.samples }
+}
+
+priv fn mvk_subpass_add_attachment(
+    mut out: MvkSubpassAttachments,
+    att_opt: Option<(u32, u32)>,
+    is_depth: bool,
+) -> Result<(), MvkShaderFailure> {
+    if att_opt is .Some((fmt, samples)) {
+        if out.samples is .Some(prev) {
+            if prev != samples {
+                return .Err(mvk_fail_unsupported("mixed attachment sample counts"))
+            }
+        }
+        out.samples = .Some(samples)
+        if is_depth {
+            if fmt != 127u32 { out.depth = fmt }
+            if fmt >= 127u32 { out.stencil = fmt }
+        }
+    }
+    if !is_depth {
+        out.colors.push(match att_opt {
+            .Some((fmt, _)) => fmt
+            .None => 0u32
+        })
+    }
+    .Ok(())
+}
+
+priv fn mvk_read_rp_attachment(
+    ty: u32,
+    att_cnt: u32,
+    p_atts: u64,
+    index: u32,
+) -> Result<Option<(u32, u32)>, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    if index == MVK_ATTACHMENT_UNUSED {
+        return .Ok(.None)
+    }
+    if index >= att_cnt {
+        return .Err(mvk_fail_invalid("subpass attachment index"))
+    }
+    let i = index.to_u64()
+    if ty == 38u32 {
+        let base = p_atts + i * 36u64
+        if p_atts == 0u64 || !guest_range_ok(base, 36u64) {
+            return .Err(mvk_fail_invalid("null attachment"))
+        }
+        let fmt = port_guest_mem.GuestMemSys.rd_u32(base + 4u64)
+        let samples = port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+        return .Ok(.Some((fmt, samples)))
+    }
+    let base = p_atts + i * 56u64
+    if p_atts == 0u64 || !guest_range_ok(base, 56u64) {
+        return .Err(mvk_fail_invalid("null attachment2"))
+    }
+    let aty = port_guest_mem.GuestMemSys.rd_u32(base)
+    let pnext = port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+    if aty != MVK_STYPE_ATTACHMENT_2 || pnext != 0u64 {
+        return .Err(mvk_fail_unsupported("attachment2 chain"))
+    }
+    let fmt = port_guest_mem.GuestMemSys.rd_u32(base + 20u64)
+    let samples = port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+    .Ok(.Some((fmt, samples)))
+}
+
+priv fn mvk_read_rp_ref2(ref_va: u64) -> Result<u32, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    if ref_va == 0u64 || !guest_range_ok(ref_va, 32u64) {
+        return .Err(mvk_fail_invalid("null attachment reference2"))
+    }
+    let rty = port_guest_mem.GuestMemSys.rd_u32(ref_va)
+    let pnext = port_guest_mem.GuestMemSys.rd_u64(ref_va + 8u64)
+    if rty != MVK_STYPE_ATTACHMENT_REF_2 || pnext != 0u64 {
+        return .Err(mvk_fail_unsupported("attachment reference2 chain"))
+    }
+    .Ok(port_guest_mem.GuestMemSys.rd_u32(ref_va + 16u64))
+}
+
+priv fn mvk_parse_rp_subpass(
+    ty: u32,
+    att_cnt: u32,
+    p_atts: u64,
+    sub_cnt: u32,
+    p_subs: u64,
+    idx: u64,
+    mut legacy: bool,
+) -> Result<MvkSubpassAttachments, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    let out = mvk_subpass_attachments_empty()
+    if ty == 38u32 {
+        let base = p_subs + idx * 72u64
+        if p_subs == 0u64 || !guest_range_ok(base, 56u64) {
+            return .Err(mvk_fail_invalid("null subpass"))
+        }
+        let s_flags = port_guest_mem.GuestMemSys.rd_u32(base)
+        let s_bp = port_guest_mem.GuestMemSys.rd_u32(base + 4u64)
+        let s_in = port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+        let s_col = port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+        let s_pcol = port_guest_mem.GuestMemSys.rd_u64(base + 32u64)
+        let s_pres = port_guest_mem.GuestMemSys.rd_u64(base + 40u64)
+        let s_pdep = port_guest_mem.GuestMemSys.rd_u64(base + 48u64)
+        if s_flags != 0u32 || s_bp != 0u32 || s_in != 0u32 || s_col > 8u32 {
+            return .Err(mvk_fail_unsupported("direct render pass subpass"))
+        }
+        if (try check_guest_array(s_pcol, s_col.to_u64(), 8u64)).is_err() {
+            return .Err(mvk_fail_invalid("null attachment reference"))
+        }
+        for j in 0u64..s_col.to_u64() {
+            let aidx = port_guest_mem.GuestMemSys.rd_u32(s_pcol + j * 8u64)
+            let att = match mvk_read_rp_attachment(ty, att_cnt, p_atts, aidx) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if mvk_subpass_add_attachment(mut out, att, false) is .Err(e) { return .Err(move e) }
+        }
+        if s_pdep != 0u64 {
+            if !guest_range_ok(s_pdep, 8u64) { return .Err(mvk_fail_invalid("null depth reference")) }
+            let didx = port_guest_mem.GuestMemSys.rd_u32(s_pdep)
+            let datt = match mvk_read_rp_attachment(ty, att_cnt, p_atts, didx) {
+                .Ok(v) => v
+                .Err(e) => return .Err(move e)
+            }
+            if mvk_subpass_add_attachment(mut out, datt, true) is .Err(e) { return .Err(move e) }
+        }
+        legacy = att_cnt == 1u32
+            && sub_cnt == 1u32
+            && s_pres == 0u64
+            && s_pdep == 0u64
+            && out.samples == .Some(1u32)
+            && out.colors.len() == 1u64
+            && mvk_color_format_simple(out.colors[0])
+        return .Ok(move out)
+    }
+    let base = p_subs + idx * 88u64
+    if p_subs == 0u64 || !guest_range_ok(base, 72u64) {
+        return .Err(mvk_fail_invalid("null subpass2"))
+    }
+    let sty = port_guest_mem.GuestMemSys.rd_u32(base)
+    let pnext = port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+    let s_flags = port_guest_mem.GuestMemSys.rd_u32(base + 16u64)
+    let s_bp = port_guest_mem.GuestMemSys.rd_u32(base + 20u64)
+    let s_vm = port_guest_mem.GuestMemSys.rd_u32(base + 24u64)
+    let s_in = port_guest_mem.GuestMemSys.rd_u32(base + 28u64)
+    let s_col = port_guest_mem.GuestMemSys.rd_u32(base + 40u64)
+    let s_pcol = port_guest_mem.GuestMemSys.rd_u64(base + 48u64)
+    let s_pdep = port_guest_mem.GuestMemSys.rd_u64(base + 64u64)
+    if sty != MVK_STYPE_SUBPASS_2 || pnext != 0u64 || s_flags != 0u32 || s_bp != 0u32
+        || s_in != 0u32 || s_vm != 0u32 || s_col > 8u32
+    {
+        return .Err(mvk_fail_unsupported("direct render pass subpass2"))
+    }
+    if (try check_guest_array(s_pcol, s_col.to_u64(), 32u64)).is_err() {
+        return .Err(mvk_fail_invalid("null attachment reference2"))
+    }
+    for j in 0u64..s_col.to_u64() {
+        let aidx = match mvk_read_rp_ref2(s_pcol + j * 32u64) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let att = match mvk_read_rp_attachment(ty, att_cnt, p_atts, aidx) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        if mvk_subpass_add_attachment(mut out, att, false) is .Err(e) { return .Err(move e) }
+    }
+    if s_pdep != 0u64 {
+        let didx = match mvk_read_rp_ref2(s_pdep) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        let datt = match mvk_read_rp_attachment(ty, att_cnt, p_atts, didx) {
+            .Ok(v) => v
+            .Err(e) => return .Err(move e)
+        }
+        if mvk_subpass_add_attachment(mut out, datt, true) is .Err(e) { return .Err(move e) }
+    }
+    .Ok(move out)
+}
+
+/// Parse `VkRenderPassCreateInfo` (`38`) or `VkRenderPassCreateInfo2` (`1000109004`)
+/// with full per-subpass attachment snapshots matching Rust `shaders/render.rs::pass`.
+priv fn mvk_parse_render_pass_full(
+    ci_va: u64,
+) -> Result<MvkRenderPassDesc, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(ci_va, 48u64) { return .Err(mvk_fail_invalid("null render pass")) }
+    let ty = port_guest_mem.GuestMemSys.rd_u32(ci_va)
+    let pnext = port_guest_mem.GuestMemSys.rd_u64(ci_va + 8u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(ci_va + 16u64)
+    if (ty != 38u32 && ty != MVK_STYPE_RENDER_PASS_2) || pnext != 0u64 || flags != 0u32 {
+        return .Err(mvk_fail_unsupported("render pass flags or chain"))
+    }
+    let att_cnt = port_guest_mem.GuestMemSys.rd_u32(ci_va + 20u64)
+    let p_atts = port_guest_mem.GuestMemSys.rd_u64(ci_va + 24u64)
+    let sub_cnt = port_guest_mem.GuestMemSys.rd_u32(ci_va + 32u64)
+    let p_subs = port_guest_mem.GuestMemSys.rd_u64(ci_va + 40u64)
+    if sub_cnt > 1024u32 {
+        return .Err(mvk_fail_unsupported("direct render pass subpass"))
+    }
+    let legacy = false
+    let subpasses: Vec<Result<MvkSubpassAttachments, MvkShaderFailure>> = Vec.with_capacity(sub_cnt.to_u64())
+    for i in 0u64..sub_cnt.to_u64() {
+        subpasses.push(mvk_parse_rp_subpass(ty, att_cnt, p_atts, sub_cnt, p_subs, i, mut legacy))
+    }
+    .Ok(MvkRenderPassDesc { legacy_simple: legacy, subpasses: move subpasses })
+}
+
+priv fn mvk_check_ordinary_dynamic(
+    ci_va: u64,
+    whole: bool,
+) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    let dyn_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 96u64)
+    if dyn_va == 0u64 { return .Ok(()) }
+    if !guest_range_ok(dyn_va, 32u64) { return .Err(mvk_fail_invalid("null dynamic state")) }
+    let dcnt = port_guest_mem.GuestMemSys.rd_u32(dyn_va + 20u64).to_u64()
+    let p_st = port_guest_mem.GuestMemSys.rd_u64(dyn_va + 24u64)
+    let max_states: u64 = if whole { 20u64 } else { 9u64 }
+    if port_guest_mem.GuestMemSys.rd_u64(dyn_va + 8u64) != 0u64 || dcnt > max_states {
+        return .Err(mvk_fail_unsupported("dynamic state chain"))
+    }
+    if (try check_guest_array(p_st, dcnt, 4u64)).is_err() {
+        return .Err(mvk_fail_invalid("null dynamic state"))
+    }
+    for i in 0u64..dcnt {
+        let ds = port_guest_mem.GuestMemSys.rd_u32(p_st + i * 4u64)
+        let ok = ds <= 8u32 || (whole && (
+            ds == 1_000_267_000u32 || ds == 1_000_267_001u32
+            || (ds >= 1_000_267_006u32 && ds <= 1_000_267_011u32)
+            || ds == 1_000_377_002u32 || ds == 1_000_377_004u32
+            || ds == 1_000_381_000u32
+        ))
+        if !ok {
+            return .Err(mvk_fail_unsupported("extended dynamic state $ds"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn u32_trailing_ones(x: u32) -> u32 {
+    let v = x
+    let n: u32 = 0u32
+    while (v & 1u32) != 0u32 && n < 32u32 {
+        v >>= 1
+        n += 1u32
+    }
+    n
+}
+
+priv fn mvk_parse_whole_graphics_state(
+    st: MvkShaderState,
+    device: u64,
+    ci_va: u64,
+    rendering_va: u64,
+) -> Result<MvkGraphicsState, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    if mvk_check_ordinary_dynamic(ci_va, true) is .Err(e) { return .Err(move e) }
+    let raster_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 64u64)
+    if raster_va == 0u64 || !guest_range_ok(raster_va, 32u64) {
+        return .Err(mvk_fail_invalid("null rasterization"))
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(raster_va + 8u64) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u32(raster_va + 16u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(raster_va + 24u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(raster_va + 28u64) > 1u32
+    {
+        return .Err(mvk_fail_unsupported("direct rasterization state"))
+    }
+    let rp = port_guest_mem.GuestMemSys.rd_u64(ci_va + 112u64)
+    let subpass = port_guest_mem.GuestMemSys.rd_u32(ci_va + 120u64)
+    let att: MvkSubpassAttachments = if rp == 0u64 {
+        if rendering_va == 0u64 || !guest_range_ok(rendering_va, 40u64) {
+            return .Err(mvk_fail_invalid("null dynamic rendering"))
+        }
+        let vm = port_guest_mem.GuestMemSys.rd_u32(rendering_va + 16u64)
+        let cnt = port_guest_mem.GuestMemSys.rd_u32(rendering_va + 20u64)
+        let p_fmts = port_guest_mem.GuestMemSys.rd_u64(rendering_va + 24u64)
+        let depth = port_guest_mem.GuestMemSys.rd_u32(rendering_va + 32u64)
+        let stencil = port_guest_mem.GuestMemSys.rd_u32(rendering_va + 36u64)
+        if vm != 0u32 || cnt > 8u32 {
+            return .Err(mvk_fail_unsupported("dynamic rendering multiview or color count"))
+        }
+        if (try check_guest_array(p_fmts, cnt.to_u64(), 4u64)).is_err() {
+            return .Err(mvk_fail_invalid("null dynamic color format"))
+        }
+        let cols: Vec<u32> = Vec.with_capacity(cnt.to_u64())
+        for i in 0u64..cnt.to_u64() { cols.push(port_guest_mem.GuestMemSys.rd_u32(p_fmts + i * 4u64)) }
+        MvkSubpassAttachments { colors: move cols, depth, stencil, samples: .None }
+    } else {
+        let .Some(dev_tbl) = st.render_passes.get_view(device) else {
+            return .Err(mvk_fail_unsupported("untracked render pass ${win32_abi_core.format_hex_u64(rp)}"))
+        }
+        let .Some(slot) = dev_tbl.get_view(rp) else {
+            return .Err(mvk_fail_unsupported("untracked render pass ${win32_abi_core.format_hex_u64(rp)}"))
+        }
+        match slot.value {
+            .Ok(desc) => {
+                if subpass.to_u64() >= desc.subpasses.len() {
+                    return .Err(mvk_fail_invalid("subpass index"))
+                }
+                match desc.subpasses[subpass.to_u64()] {
+                    .Ok(sa) => mvk_clone_subpass_attachments(sa)
+                    .Err(e) => return .Err(mvk_clone_failure(e))
+                }
+            }
+            .Err(e) => return .Err(mvk_clone_failure(e))
+        }
+    }
+    let samples_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 72u64)
+    if samples_va == 0u64 || !guest_range_ok(samples_va, 48u64) {
+        return .Err(mvk_fail_invalid("null multisample"))
+    }
+    let s_count = port_guest_mem.GuestMemSys.rd_u32(samples_va + 20u64)
+    let mask_va = port_guest_mem.GuestMemSys.rd_u64(samples_va + 32u64)
+    let mask_bad = if mask_va == 0u64 {
+        false
+    } else if guest_range_ok(mask_va, 4u64) {
+        u32_trailing_ones(port_guest_mem.GuestMemSys.rd_u32(mask_va)) < s_count
+    } else {
+        return .Err(mvk_fail_invalid("null sample mask"))
+    }
+    let att_sample_bad = match att.samples {
+        .Some(n) => n != s_count
+        .None => false
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(samples_va + 8u64) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u32(samples_va + 16u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(samples_va + 24u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u32(samples_va + 44u64) != 0u32
+        || mask_bad || att_sample_bad
+    {
+        return .Err(mvk_fail_unsupported("direct multisample state or sample mask"))
+    }
+    let vp_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 56u64)
+    if vp_va == 0u64 || !guest_range_ok(vp_va, 16u64) {
+        return .Err(mvk_fail_invalid("null viewport state"))
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(vp_va + 8u64) != 0u64 {
+        return .Err(mvk_fail_unsupported("viewport chain"))
+    }
+    let ia_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 40u64)
+    let vi_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 32u64)
+    if ia_va == 0u64 || !guest_range_ok(ia_va, 24u64) {
+        return .Err(mvk_fail_invalid("null input assembly"))
+    }
+    if vi_va == 0u64 || !guest_range_ok(vi_va, 48u64) {
+        return .Err(mvk_fail_invalid("null vertex input"))
+    }
+    let v_bcnt = port_guest_mem.GuestMemSys.rd_u32(vi_va + 20u64)
+    let v_pbind = port_guest_mem.GuestMemSys.rd_u64(vi_va + 24u64)
+    let v_acnt = port_guest_mem.GuestMemSys.rd_u32(vi_va + 32u64)
+    let v_pattr = port_guest_mem.GuestMemSys.rd_u64(vi_va + 40u64)
+    if port_guest_mem.GuestMemSys.rd_u64(ia_va + 8u64) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u32(ia_va + 16u64) != 0u32
+        || port_guest_mem.GuestMemSys.rd_u64(vi_va + 8u64) != 0u64
+        || port_guest_mem.GuestMemSys.rd_u32(vi_va + 16u64) != 0u32
+        || v_bcnt > 31u32 || v_acnt > 31u32
+    {
+        return .Err(mvk_fail_unsupported("vertex input or assembly state"))
+    }
+    if (try check_guest_array(v_pbind, v_bcnt.to_u64(), 12u64)).is_err() {
+        return .Err(mvk_fail_invalid("null vertex binding"))
+    }
+    if (try check_guest_array(v_pattr, v_acnt.to_u64(), 16u64)).is_err() {
+        return .Err(mvk_fail_invalid("null vertex attribute"))
+    }
+    let bindings: Vec<MvkVertexBinding> = Vec.with_capacity(v_bcnt.to_u64())
+    for i in 0u64..v_bcnt.to_u64() {
+        let base = v_pbind + i * 12u64
+        bindings.push(MvkVertexBinding {
+            binding: port_guest_mem.GuestMemSys.rd_u32(base)
+            stride: port_guest_mem.GuestMemSys.rd_u32(base + 4u64)
+            rate: port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+        })
+    }
+    let attributes: Vec<MvkVertexAttribute> = Vec.with_capacity(v_acnt.to_u64())
+    for i in 0u64..v_acnt.to_u64() {
+        let base = v_pattr + i * 16u64
+        attributes.push(MvkVertexAttribute {
+            location: port_guest_mem.GuestMemSys.rd_u32(base)
+            binding: port_guest_mem.GuestMemSys.rd_u32(base + 4u64)
+            format: port_guest_mem.GuestMemSys.rd_u32(base + 8u64)
+            offset: port_guest_mem.GuestMemSys.rd_u32(base + 12u64)
+        })
+    }
+    bindings.sort_by { a, b =>
+        if a.binding < b.binding { .Less } else if a.binding > b.binding { .Greater } else { .Equal }
+    }
+    attributes.sort_by { a, b =>
+        if a.location < b.location { .Less } else if a.location > b.location { .Greater } else { .Equal }
+    }
+    .Ok(MvkGraphicsState {
+        topology: port_guest_mem.GuestMemSys.rd_u32(ia_va + 20u64)
+        bindings: move bindings
+        attributes: move attributes
+        colors: move att.colors
+        depth: att.depth
+        stencil: att.stencil
+        samples: s_count
+    })
+}
+
+priv fn mvk_snapshot_whole_stage(
+    st: MvkShaderState,
+    device: u64,
+    stage_va: u64,
+) -> Result<(MvkStageRequestWords, u64), MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(stage_va, 48u64) {
+        return .Err(mvk_fail_invalid("null pipeline shader stage"))
+    }
+    let s_ty = port_guest_mem.GuestMemSys.rd_u32(stage_va)
+    let s_pnext = port_guest_mem.GuestMemSys.rd_u64(stage_va + 8u64)
+    let s_flags = port_guest_mem.GuestMemSys.rd_u32(stage_va + 16u64)
+    let s_bits = port_guest_mem.GuestMemSys.rd_u32(stage_va + 20u64)
+    let s_mod = port_guest_mem.GuestMemSys.rd_u64(stage_va + 24u64)
+    let s_name_va = port_guest_mem.GuestMemSys.rd_u64(stage_va + 32u64)
+    let s_spec_va = port_guest_mem.GuestMemSys.rd_u64(stage_va + 40u64)
+    if s_ty != MVK_STYPE_PIPELINE_STAGE_CI || s_name_va == 0u64 || s_flags != 0u32 {
+        return .Err(mvk_fail_unsupported("direct stage flags, type or entry"))
+    }
+    let words: Vec<u32> = if s_mod == 0u64 {
+        if s_pnext == 0u64 || !guest_range_ok(s_pnext, 40u64) {
+            return .Err(mvk_fail_invalid("null inline module"))
+        }
+        if port_guest_mem.GuestMemSys.rd_u32(s_pnext) != vulkan_types.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO {
+            return .Err(mvk_fail_unsupported("direct inline module chain"))
+        }
+        match mvk_read_module_words(s_pnext) {
+            .Ok(w) => move w
+            .Err(e) => return .Err(move e)
+        }
+    } else {
+        if s_pnext != 0u64 {
+            return .Err(mvk_fail_unsupported("direct stage pNext"))
+        }
+        match mvk_lookup_module_words(st, device, s_mod) {
+            .Ok(w) => move w
+            .Err(e) => return .Err(move e)
+        }
+    }
+    if words.is_empty() || words[0] != spirv_decode.SPIRV_MAGIC_LE {
+        return .Err(mvk_fail_unsupported("direct programs require original SPIR-V"))
+    }
+    let .Ok(entry) = (try rd_cstr_checked(s_name_va)) else {
+        return .Err(mvk_fail_invalid("non-UTF-8 entry"))
+    }
+    let spec = match mvk_read_specialization(s_spec_va) {
+        .Ok(sv) => move sv
+        .Err(e) => return .Err(move e)
+    }
+    spec.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    .Ok((MvkStageRequestWords { stage: s_bits, words: move words, entry: move entry, specialization: move spec }, s_mod))
+}
+
+priv fn mvk_lookup_layout_copy(
+    st: MvkShaderState,
+    device: u64,
+    layout_handle: u64,
+) -> Result<(Vec<Vec<MvkDescriptorDesc>>, Vec<MvkPushRange>), MvkShaderFailure> {
+    let .Some(dev_tbl) = st.pipeline_layouts.get_view(device) else {
+        return .Err(mvk_fail_unsupported("untracked pipeline layout ${win32_abi_core.format_hex_u64(layout_handle)}"))
+    }
+    let .Some(slot) = dev_tbl.get_view(layout_handle) else {
+        return .Err(mvk_fail_unsupported("untracked pipeline layout ${win32_abi_core.format_hex_u64(layout_handle)}"))
+    }
+    match slot.value {
+        .Ok(desc) => .Ok((mvk_clone_sets(desc.sets.view_of()), mvk_clone_pushes(desc.pushes.view_of())))
+        .Err(e) => .Err(mvk_clone_failure(e))
+    }
+}
+
+priv fn mvk_store_root_required(st: MvkShaderState) -> Result<str, MvkShaderFailure> {
+    match st.policy.store_dir {
+        .Some(d) if !d.is_empty() => {
+            match mvk_validate_store_root(d) {
+                .Ok(clean) => .Ok(move clean)
+                .Err(e) => .Err(mvk_fail_compiler("Vulkan store: ${e.message()}"))
+            }
+        }
+        _ => .Err(mvk_fail_compiler("Vulkan store: set PORT_VULKAN_SHADER_STORE to a directory"))
+    }
+}
+
+priv fn mvk_ensure_opened_store(
+    mut st: MvkShaderState,
+) -> Result<bool, MvkShaderFailure> needs { VulkanStoreFs } {
+    if st.opened_store is .Some(res) {
+        return match res {
+            .Ok(_) => .Ok(true)
+            .Err(e) => .Err(mvk_clone_failure(e))
+        }
+    }
+    let root = match mvk_store_root_required(st) {
+        .Ok(r) => r
+        .Err(e) => {
+            let ret = mvk_clone_failure(e)
+            st.opened_store = .Some(.Err(move e))
+            return .Err(move ret)
+        }
+    }
+    match mvk_store_open(root, st.shader_target, st.shader_build) {
+        .Ok(opened) => {
+            st.opened_store = .Some(.Ok(move opened))
+            .Ok(true)
+        }
+        .Err(e) => {
+            let ret = mvk_clone_failure(e)
+            st.opened_store = .Some(.Err(move e))
+            .Err(move ret)
+        }
+    }
+}
+
+priv fn mvk_prepare_whole_program(
+    driver: MoltenVkDriver,
+    mut st: MvkShaderState,
+    target: VulkanShaderTarget,
+    device: u64,
+    create_mod_fn: u64,
+    create_pipe_fn: u64,
+    pipeline_index: u64,
+    layout_handle: u64,
+    stage_vas: [u64],
+    move graphics_opt: Option<MvkGraphicsState>,
+    mut prep: MvkPreparedPipeline,
+) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys, MoltenVkSys, VulkanStoreFs } {
+    let (sets, pushes) = match mvk_lookup_layout_copy(st, device, layout_handle) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(move e)
+    }
+    let has_sets = !sets.is_empty()
+    let abi = match mvk_check_msl_driver(driver, st, device, create_mod_fn, create_pipe_fn, has_sets, true) {
+        .Ok(a) => a
+        .Err(e) => return .Err(move e)
+    }
+    let stages: Vec<MvkStageRequestWords> = Vec.with_capacity(stage_vas.len())
+    let orig_mods: Vec<u64> = Vec.with_capacity(stage_vas.len())
+    for i in 0u64..stage_vas.len() {
+        match mvk_snapshot_whole_stage(st, device, stage_vas[i]) {
+            .Ok((sr, mh)) => {
+                stages.push(move sr)
+                orig_mods.push(mh)
+            }
+            .Err(e) => return .Err(move e)
+        }
+    }
+    let req = MvkProgramRequest {
+        driver: abi
+        stages: move stages
+        sets: move sets
+        pushes: move pushes
+        graphics: move graphics_opt
+    }
+    let replay = target == .CacheOnly
+    let uses_store = target == .Capture || target == .CacheOnly
+    let outputs: Vec<MvkDirectStage> = if replay {
+        if mvk_ensure_opened_store(mut st) is .Err(e) { return .Err(move e) }
+        let .Some(.Ok(opened)) = std.mem.take(mut st.opened_store) else {
+            return .Err(mvk_fail_compiler("Vulkan store: not open"))
+        }
+        let loaded = mvk_store_load(opened, req)
+        st.opened_store = .Some(.Ok(move opened))
+        match move loaded {
+            .Ok(v) => move v
+            .Err(e) => return .Err(move e)
+        }
+    } else if target == .Capture {
+        let root = match mvk_store_root_required(st) {
+            .Ok(r) => r
+            .Err(e) => return .Err(move e)
+        }
+        let key = match mvk_store_record_request(root, req) {
+            .Ok(k) => k
+            .Err(e) => return .Err(move e)
+        }
+        mvk_log_shader_line("PORT_VK_STORE captured group=$key\n")
+        match mvk_compile_program(req) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(move e)
+        }
+    } else {
+        match mvk_compile_program(req) {
+            .Ok(v) => move v
+            .Err(e) => return .Err(move e)
+        }
+    }
+    if outputs.len() != stage_vas.len() {
+        return .Err(mvk_fail_invalid("incomplete direct program"))
+    }
+    let backend = if replay { "metallib" } else { "msl" }
+    let lay_hex = win32_abi_core.format_hex_u64(layout_handle)
+    for i in 0u64..outputs.len() {
+        let input = req.stages[i]
+        let out_stage = outputs[i]
+        let kind: shader_types.ShaderStage = if input.stage == MVK_STAGE_VERTEX {
+            .Vertex
+        } else if input.stage == MVK_STAGE_FRAGMENT {
+            .Fragment
+        } else if input.stage == MVK_STAGE_COMPUTE {
+            .Compute
+        } else {
+            return .Err(mvk_fail_unsupported("direct stage"))
+        }
+        let code_size = match mvk_direct_stage_submission_size(out_stage, replay) {
+            .Ok(sz) => sz
+            .Err(e) => return .Err(move e)
+        }
+        if str_has_nul(out_stage.info.metal_entry) || out_stage.info.metal_entry.is_empty() {
+            return .Err(mvk_fail_invalid("Metal entry contains NUL"))
+        }
+        let tmp_mod: u64 = 0u64
+        let rc = MoltenVkSys.create_shader_module_raw(
+            create_mod_fn, device, out_stage.words.view_of(), code_size, mut tmp_mod,
+        )
+        if rc != vulkan_types.VK_SUCCESS || tmp_mod == 0u64 {
+            let err_code = if rc == vulkan_types.VK_SUCCESS { vulkan_types.VK_ERROR_UNKNOWN } else { rc }
+            prep.driver_error = .Some(err_code)
+            return .Err(mvk_fail_compiler("driver rejected $backend module, VkResult=$rc"))
+        }
+        prep.temp_modules.push(tmp_mod)
+        let rows = match mvk_driver_bindings(req, i, out_stage.info) {
+            .Ok(r) => move r
+            .Err(e) => return .Err(move e)
+        }
+        if abi.metadata_version == 1u32 {
+            let attr_mask: u32 = 0u32
+            for ai in 0u64..out_stage.info.used_attributes.len() {
+                let loc = out_stage.info.used_attributes[ai]
+                if loc < 32u32 { attr_mask |= 1u32 << loc }
+            }
+            let meta = MoltenVkShaderMetadataV1 {
+                words: mvk_copy_u32s(input.words.view_of())
+                entry: out_stage.info.metal_entry.clone()
+                bindings: move rows
+                stage: input.stage
+                attribute_mask: attr_mask
+                sizes_buffer: out_stage.info.sizes_buffer ?? MVK_SLOT_NONE
+                flip_y: abi.flip_y
+                argument_buffers: abi.argument_buffers
+            }
+            let mrc = match (try driver.set_shader_metadata_v1(tmp_mod, meta)) {
+                .Ok(v) => v
+                .Err(_) => {
+                    return .Err(mvk_fail_unsupported("direct MoltenVK requires \"portSetShaderMetadataMVK1\""))
+                }
+            }
+            if mrc != vulkan_types.VK_SUCCESS {
+                prep.driver_error = .Some(mrc)
+                return .Err(mvk_fail_compiler("driver rejected direct metadata, VkResult=$mrc"))
+            }
+        }
+        if out_stage.info.workgroup is .Some(wg) {
+            if (try driver.set_workgroup_size(tmp_mod, wg[0], wg[1], wg[2])).is_err() {
+                return .Err(mvk_fail_unsupported("direct MoltenVK requires \"vkSetWorkgroupSizeMVK\""))
+            }
+        }
+        let kind_name = mvk_stage_debug_name(kind)
+        let mod_hex = win32_abi_core.format_hex_u64(orig_mods[i])
+        let in_hex = mvk_digest_words(input.words.view_of())
+        let out_hex = mvk_digest_words(out_stage.words.view_of())
+        let wg_str = match out_stage.info.workgroup {
+            .Some(wg) => "Some([${wg[0]}, ${wg[1]}, ${wg[2]}])"
+            .None => "None"
+        }
+        let sz_str = match out_stage.info.sizes_buffer {
+            .Some(sz) => "Some($sz)"
+            .None => "None"
+        }
+        prep.reports.push(
+            "stage=$kind_name backend=$backend rewrites=${out_stage.info.rewrites} entry=\"${input.entry}\" layout=$lay_hex module=$mod_hex input=$in_hex output=$out_hex metal_entry=\"${out_stage.info.metal_entry}\" workgroup=$wg_str sizes=$sz_str metadata=${abi.metadata_version} bytes=$code_size",
+        )
+        let pflags = MVK_PATCH_SET_MODULE | MVK_PATCH_CLEAR_SPEC_AND_PNEXT
+            | (if abi.metadata_version == 0u32 { MVK_PATCH_SET_NAME } else { 0u64 })
+        let pname: Option<str> = if abi.metadata_version == 0u32 {
+            .Some(out_stage.info.metal_entry.clone())
+        } else {
+            .None
+        }
+        prep.patches.push(MvkStagePatch {
+            pipeline_index
+            stage_index: i
+            flags: pflags
+            new_module: tmp_mod
+            name: move pname
+            inline_words: []
+        })
+    }
+    if uses_store {
+        prep.store_req = .Some((move req, replay))
+    }
+    .Ok(())
+}
+
+priv fn mvk_record_whole_batch_linked(
+    mut st: MvkShaderState,
+    requests: [MvkProgramRequest],
+    replay: bool,
+) needs { port_guest_mem.GuestMemSys, VulkanStoreFs } {
+    if replay {
+        if mvk_ensure_opened_store(mut st) is .Err(e) {
+            mvk_log_shader_line("PORT_VK_STORE failed to record linked batch: ${e.format()}\n")
+            return
+        }
+        let .Some(.Ok(opened)) = std.mem.take(mut st.opened_store) else { return }
+        let rep = mvk_store_link_report(opened, requests)
+        st.opened_store = .Some(.Ok(move opened))
+        match move rep {
+            .Ok(line) => mvk_log_shader_line("$line\n")
+            .Err(e) => mvk_log_shader_line("PORT_VK_STORE failed to record linked batch: ${e.format()}\n")
+        }
+        return
+    }
+    let root = match mvk_store_root_required(st) {
+        .Ok(r) => r
+        .Err(e) => {
+            mvk_log_shader_line("PORT_VK_STORE failed to record linked batch: ${e.format()}\n")
+            return
+        }
+    }
+    match mvk_store_record_linked(root, requests) {
+        .Ok(_) => mvk_log_shader_line("PORT_VK_STORE source_linked count=${requests.len()}\n")
+        .Err(e) => mvk_log_shader_line("PORT_VK_STORE failed to record linked batch: ${e.format()}\n")
+    }
+}

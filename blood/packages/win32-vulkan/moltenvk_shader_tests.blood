@@ -382,7 +382,9 @@ test "tracked handle ambiguity, required batch zeroing, and last_present snapsho
         let outs = mvk_alloc(mut g, 16u64)
         port_guest_mem.GuestMemSys.wr_u64(outs, 0xDEADu64)
         port_guest_mem.GuestMemSys.wr_u64(outs + 8u64, 0xBEEFu64)
-        let rc = mvk_handle_create_pipelines(mut mvk, 0x1234u64, true, 0x10u64, 0u64, 2u32, infos, outs)
+        let rc = provide { VulkanStoreFs.Unavailable } {
+            mvk_handle_create_pipelines(mut mvk, 0x1234u64, true, 0x10u64, 0u64, 2u32, infos, outs)
+        }
         assert rc == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
         assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
         assert port_guest_mem.GuestMemSys.rd_u64(outs + 8u64) == 0u64
@@ -686,8 +688,10 @@ test "env-gated live MoltenVK PORT_VULKAN_SHADER_MODE graphics and compute admis
             let rc_gfx = test_live_call_create_pipes(mut st, mut g, 100u64, dev, 1u32, gpci, 0u64, outs)
             let abi = st.moltenvk_driver_abi()?
             let verified = abi.is_verified_version()
-            let whole_req = smode == "direct-msl-required" || smode == "capture" || smode == "cache-only"
-            if (cache_only && is_req) || whole_req || (!verified && smode == "mixed-msl-required") {
+            let store_req = smode == "capture" || smode == "cache-only"
+            let direct_gfx_rej = smode == "direct-msl-required" && (!verified || abi.metadata_version != 1u32)
+            let direct_comp_rej = smode == "direct-msl-required" && (!verified || (abi.argument_buffers && abi.metadata_version != 1u32))
+            if (cache_only && is_req) || store_req || direct_gfx_rej || (!verified && smode == "mixed-msl-required") {
                 assert rc_gfx == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
                 assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
             } else {
@@ -711,7 +715,7 @@ test "env-gated live MoltenVK PORT_VULKAN_SHADER_MODE graphics and compute admis
             port_guest_mem.GuestMemSys.wr_u32(rci + 88u64, 0xFFFF_FFFFu32)
             port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
             let rc_rta = test_live_call_create_pipes(mut st, mut g, 99u64, dev, 1u32, rci, 0u64, outs)
-            if smode == "mixed-msl-required" || whole_req || (cache_only && is_req) {
+            if smode == "mixed-msl-required" || store_req || direct_comp_rej || (cache_only && is_req) {
                 assert rc_rta == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)
                 assert port_guest_mem.GuestMemSys.rd_u64(outs) == 0u64
             } else if rc_rta == 0u64 {
@@ -752,7 +756,7 @@ test "env-gated live MoltenVK PORT_VULKAN_SHADER_MODE graphics and compute admis
             port_guest_mem.GuestMemSys.wr_u64(outs, std.u64.MAX)
             port_guest_mem.GuestMemSys.wr_u64(outs + 8u64, std.u64.MAX)
             let rc_comp = test_live_call_create_pipes(mut st, mut g, 99u64, dev, 2u32, cbatch, 0xDEADu64, outs)
-            let comp_rej = (cache_only && is_req) || whole_req
+            let comp_rej = (cache_only && is_req) || store_req || direct_comp_rej
                 || (smode == "mixed-msl-required" && (!verified || abi.argument_buffers))
             if comp_rej {
                 assert rc_comp == vk_ret(vulkan_types.VK_ERROR_UNKNOWN)

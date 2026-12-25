@@ -1,0 +1,1396 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive `VulkanStoreFs` host-filesystem service (default `.Unavailable`,
+/// keeping `win32-vulkan` strictly `caps: []`), portable Vulkan shader-store
+/// request/recipe/inventory canonical JSON codec, SHA-256 content-addressed
+/// `capture` writer, and strict verified `cache-only` reader matching Rust
+/// `crates/dxil-metal/src/vulkan_store.rs`, `capture.rs`, and `playback.rs`.
+///
+/// Zero `port_metal4`, `Metal`, `objc2`, or `std.sys.Fs` imports.
+namespace win32_vulkan
+
+/// Maximum size in bytes of any single Vulkan shader-store object (64 MiB).
+pub const MVK_STORE_MAX_BLOB_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Canonical index filename at the root of a compiled portable Vulkan store.
+pub const MVK_STORE_INDEX_FILE: str = "inventory.json"
+
+/// File suffix for captured whole-program request recipes.
+pub const MVK_STORE_REQUEST_EXT: str = "request-v1.json"
+
+/// File suffix for captured ordered linked pipeline-batch records.
+pub const MVK_STORE_LINKED_EXT: str = "linked-v1.json"
+
+/// Inventory schema identifier matching Rust `vulkan_store::playback::SCHEMA`.
+pub const MVK_STORE_SCHEMA: str = "port-vulkan-store-v1"
+
+priv const MVK_STORE_LINK_PREFIX: str = "PORT_VK_STORE linked inventory="
+
+// ---------------------------------------------------------------------------
+// Additive `VulkanStoreFs` service (default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+/// Typed error returned by `VulkanStoreFs` operations.
+@derive(Eq, Show)
+pub enum VulkanStoreFsError {
+    Unavailable
+    NotFound { message: str }
+    InvalidPath { message: str }
+    AlreadyExists { message: str }
+    NotADirectory { message: str }
+    TooLarge { message: str }
+    Io { message: str }
+}
+
+/// Format `e` as a concise diagnostic string.
+pub fn VulkanStoreFsError.message(e: VulkanStoreFsError) -> str {
+    match e {
+        .Unavailable => "filesystem hook unavailable"
+        .NotFound { message } => message.clone()
+        .InvalidPath { message } => message.clone()
+        .AlreadyExists { message } => message.clone()
+        .NotADirectory { message } => message.clone()
+        .TooLarge { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+/// Directory entry metadata returned by `VulkanStoreFs.list_dir` (no symlink follow).
+@derive(Eq, Show)
+pub struct VulkanStoreDirEntry {
+    pub name: str
+    pub is_file: bool
+    pub is_dir: bool
+    pub is_symlink: bool
+}
+
+/// Optional host filesystem service for `PORT_VULKAN_SHADER_STORE`
+/// (`capture` and `cache-only` modes). Defaults to `VulkanStoreFs.Unavailable`
+/// so `win32-vulkan` stays `caps: []` and callers without FS access fail closed.
+pub service VulkanStoreFs default VulkanStoreFs.Unavailable {
+    /// Return `true` when backed by a real or in-memory store filesystem.
+    fn is_available() -> bool
+    /// Create `dir` and any missing parent directories; reject symlinks/non-dirs.
+    fn make_dir_all(dir: str) fails { VulkanStoreFsError }
+    /// Return `true` iff `dir` exists as a non-symlink directory.
+    fn is_dir_nofollow(dir: str) -> bool fails { VulkanStoreFsError }
+    /// Return `true` iff `target` exists (including dangling symlinks, via `lstat`).
+    fn exists_nofollow(target: str) -> bool fails { VulkanStoreFsError }
+    /// Read a regular file without following symlinks, bounded by `max_bytes`.
+    fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { VulkanStoreFsError }
+    /// Atomically write `bytes` to `target` without overwriting symlinks/dirs.
+    fn write_file_atomic(target: str, bytes: [u8]) fails { VulkanStoreFsError }
+    /// List direct children of `dir` without following symlinks.
+    fn list_dir(dir: str) -> Vec<VulkanStoreDirEntry> fails { VulkanStoreFsError }
+    /// Return host `(os_major, os_minor)` if known, or `.None` when unavailable.
+    fn host_os_version() -> Option<(u16, u16)>
+}
+
+/// Default unavailable layer (returns `false` / fails `.Unavailable`).
+pub layer VulkanStoreFs.Unavailable: VulkanStoreFs {
+    fn is_available() -> bool { false }
+    fn make_dir_all(_dir: str) fails { VulkanStoreFsError } { fail .Unavailable }
+    fn is_dir_nofollow(_dir: str) -> bool fails { VulkanStoreFsError } { fail .Unavailable }
+    fn exists_nofollow(_target: str) -> bool fails { VulkanStoreFsError } { fail .Unavailable }
+    fn read_file(_target: str, _max_bytes: u64) -> Vec<u8> fails { VulkanStoreFsError } { fail .Unavailable }
+    fn write_file_atomic(_target: str, _bytes: [u8]) fails { VulkanStoreFsError } { fail .Unavailable }
+    fn list_dir(_dir: str) -> Vec<VulkanStoreDirEntry> fails { VulkanStoreFsError } { fail .Unavailable }
+    fn host_os_version() -> Option<(u16, u16)> { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Path validation, SHA-256, and slice cloning helpers
+// ---------------------------------------------------------------------------
+
+priv fn str_has_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 { return true }
+    }
+    false
+}
+
+priv fn mvk_copy_u32s(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn mvk_clone_sets(sets: [Vec<MvkDescriptorDesc>]) -> Vec<Vec<MvkDescriptorDesc>> {
+    let out: Vec<Vec<MvkDescriptorDesc>> = Vec.with_capacity(sets.len())
+    for i in 0u64..sets.len() {
+        let row: Vec<MvkDescriptorDesc> = Vec.with_capacity(sets[i].len())
+        for j in 0u64..sets[i].len() { row.push(sets[i][j]) }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn mvk_clone_pushes(pushes: [MvkPushRange]) -> Vec<MvkPushRange> {
+    let out: Vec<MvkPushRange> = Vec.with_capacity(pushes.len())
+    for i in 0u64..pushes.len() { out.push(pushes[i]) }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Validate a `PORT_VULKAN_SHADER_STORE` root directory path, rejecting empty
+/// paths, NUL bytes, and `..` traversal segments (across `/` and `\`).
+pub fn mvk_validate_store_root(root: str) -> Result<str, VulkanStoreFsError> {
+    let raw: [u8] = root
+    if raw.is_empty() {
+        return .Err(.InvalidPath { message: "empty Vulkan store path" })
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 {
+            return .Err(.InvalidPath { message: "Vulkan store path contains NUL byte" })
+        }
+        if b == '/' || b == '\\' {
+            if i == seg_start + 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+                return .Err(.InvalidPath { message: "Vulkan store path contains parent traversal" })
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if raw.len() == seg_start + 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+        return .Err(.InvalidPath { message: "Vulkan store path contains parent traversal" })
+    }
+    .Ok(root.clone())
+}
+
+/// Validate a single direct child filename inside a Vulkan shader store root.
+pub fn mvk_validate_store_leaf(name: str) -> Result<str, VulkanStoreFsError> {
+    let raw: [u8] = name
+    if raw.is_empty() || name == "." || name == ".." {
+        return .Err(.InvalidPath { message: "invalid Vulkan store filename" })
+    }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == '/' || b == '\\' {
+            return .Err(.InvalidPath { message: "invalid character in Vulkan store filename" })
+        }
+    }
+    .Ok(name.clone())
+}
+
+/// Safely join a validated store root and single child filename.
+pub fn mvk_join_store_child(root: str, leaf: str) -> Result<str, VulkanStoreFsError> {
+    let r = match mvk_validate_store_root(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    let l = match mvk_validate_store_leaf(leaf) {
+        .Ok(v) => v
+        .Err(e) => return .Err(move e)
+    }
+    if r.ends_with("/") {
+        .Ok("$r$l")
+    } else {
+        .Ok("$r/$l")
+    }
+}
+
+/// Compute lowercase 64-hex-character SHA-256 of `data`.
+pub fn mvk_sha256_hex(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let out: str = ""
+    for i in 0u64..32u64 {
+        std.text.push_hex_u64(mut out, sum[i].to_u64(), 2u64)
+    }
+    out
+}
+
+/// Return `true` iff `id` is a strict 64-character lowercase hexadecimal SHA-256.
+pub fn mvk_check_sha256_hex(id: str) -> bool {
+    let raw: [u8] = id
+    if raw.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = raw[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Portable request, recipe, direct-info, and inventory data model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct MvkVertexBinding {
+    pub binding: u32
+    pub stride: u32
+    pub rate: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct MvkVertexAttribute {
+    pub location: u32
+    pub binding: u32
+    pub format: u32
+    pub offset: u32
+}
+
+@derive(Eq, Show)
+priv struct MvkGraphicsState {
+    pub topology: u32
+    pub bindings: Vec<MvkVertexBinding>
+    pub attributes: Vec<MvkVertexAttribute>
+    pub colors: Vec<u32>
+    pub depth: u32
+    pub stencil: u32
+    pub samples: u32
+}
+
+@derive(Eq)
+priv struct MvkStageRequestWords {
+    pub stage: u32
+    pub words: Vec<u32>
+    pub entry: str
+    pub specialization: Vec<(u32, u32)>
+}
+
+@derive(Eq, Show)
+priv struct MvkStageRequestDigest {
+    pub stage: u32
+    pub words: str
+    pub entry: str
+    pub specialization: Vec<(u32, u32)>
+}
+
+@derive(Eq)
+priv struct MvkProgramRequest {
+    pub driver: MoltenVkDriverAbi
+    pub stages: Vec<MvkStageRequestWords>
+    pub sets: Vec<Vec<MvkDescriptorDesc>>
+    pub pushes: Vec<MvkPushRange>
+    pub graphics: Option<MvkGraphicsState>
+}
+
+@derive(Eq)
+priv struct MvkRecipe {
+    pub driver: MoltenVkDriverAbi
+    pub stages: Vec<MvkStageRequestDigest>
+    pub sets: Vec<Vec<MvkDescriptorDesc>>
+    pub pushes: Vec<MvkPushRange>
+    pub graphics: Option<MvkGraphicsState>
+}
+
+@derive(Eq)
+priv struct MvkDirectInfo {
+    pub metal_entry: str
+    pub workgroup: Option<[u32; 3]>
+    pub sizes_buffer: Option<u32>
+    pub used_bindings: Vec<(u32, u32)>
+    pub used_attributes: Vec<u32>
+    pub rewrites: u64
+}
+
+@derive(Eq)
+priv struct MvkDirectStage {
+    pub words: Vec<u32>
+    pub info: MvkDirectInfo
+}
+
+@derive(Eq)
+priv struct MvkStoreArtifact {
+    pub info: MvkDirectInfo
+    pub msl_sha256: str
+    pub metallib_sha256: str
+}
+
+@derive(Eq)
+priv struct MvkStoreGroup {
+    pub request: MvkRecipe
+    pub stages: Vec<MvkStoreArtifact>
+}
+
+@derive(Eq)
+priv struct MvkStoreGroupEntry {
+    pub key: str
+    pub group: MvkStoreGroup
+}
+
+@derive(Eq)
+priv struct MvkStoreInventory {
+    pub schema: str
+    pub compiler: str
+    pub target: str
+    pub toolchain: str
+    pub source_batches: Vec<Vec<str>>
+    pub groups: Vec<MvkStoreGroupEntry>
+}
+
+@derive(Eq)
+priv struct MvkStoreIndex {
+    pub sha256: str
+    pub inventory: MvkStoreInventory
+}
+
+priv struct MvkOpenedStore {
+    pub root: str
+    pub target: shader_types.MetalTarget
+    pub index: MvkStoreIndex
+}
+
+priv fn mvk_clone_graphics_state(g: MvkGraphicsState) -> MvkGraphicsState {
+    let bs: Vec<MvkVertexBinding> = Vec.with_capacity(g.bindings.len())
+    for i in 0u64..g.bindings.len() { bs.push(g.bindings[i]) }
+    let ats: Vec<MvkVertexAttribute> = Vec.with_capacity(g.attributes.len())
+    for i in 0u64..g.attributes.len() { ats.push(g.attributes[i]) }
+    let cs = mvk_copy_u32s(g.colors.view_of())
+    MvkGraphicsState { topology: g.topology, bindings: move bs, attributes: move ats, colors: move cs, depth: g.depth, stencil: g.stencil, samples: g.samples }
+}
+
+priv fn mvk_clone_direct_info(info: MvkDirectInfo) -> MvkDirectInfo {
+    let ub: Vec<(u32, u32)> = Vec.with_capacity(info.used_bindings.len())
+    for i in 0u64..info.used_bindings.len() { ub.push(info.used_bindings[i]) }
+    let ua = mvk_copy_u32s(info.used_attributes.view_of())
+    MvkDirectInfo {
+        metal_entry: info.metal_entry.clone()
+        workgroup: info.workgroup
+        sizes_buffer: info.sizes_buffer
+        used_bindings: move ub
+        used_attributes: move ua
+        rewrites: info.rewrites
+    }
+}
+
+priv fn mvk_direct_stage_code_size(stage: MvkDirectStage) -> Result<u64, MvkShaderFailure> {
+    let allocated = stage.words.len() * 4u64
+    if stage.words.is_empty() {
+        return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+    }
+    let magic = stage.words[0]
+    let last = stage.words[stage.words.len() - 1u64]
+    if magic == MVK_MSL_SOURCE_MAGIC {
+        if stage.words.len() > 1u64 && (last >> 24) == 0u32 {
+            return .Ok(allocated)
+        }
+        return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+    }
+    if magic == MVK_MSL_COMPILED_MAGIC && allocated >= 92u64 && stage.words[1] == 0x424C_544Du32 {
+        let len = stage.words[5].to_u64() | (stage.words[6].to_u64() << 32)
+        let .Ok(size) = (try port_bytes.checked_add_u64(len, 4u64)) else {
+            return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+        }
+        let .Ok(aligned) = (try port_bytes.align_up_u64(size, 4u64)) else {
+            return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+        }
+        if size < 92u64 || aligned != allocated {
+            return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+        }
+        let pad = allocated - size
+        let b1 = ((last >> 8) & 0xFFu32).to_u8()
+        let b2 = ((last >> 16) & 0xFFu32).to_u8()
+        let b3 = ((last >> 24) & 0xFFu32).to_u8()
+        let tail_ok = if pad == 0u64 { true }
+            else if pad == 1u64 { b3 == 0u8 }
+            else if pad == 2u64 { b2 == 0u8 && b3 == 0u8 }
+            else { b1 == 0u8 && b2 == 0u8 && b3 == 0u8 }
+        if !tail_ok {
+            return .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+        }
+        return .Ok(size)
+    }
+    .Err(mvk_fail_invalid("malformed direct MoltenVK envelope"))
+}
+
+priv fn mvk_direct_stage_submission_size(stage: MvkDirectStage, compiled: bool) -> Result<u64, MvkShaderFailure> {
+    let want = if compiled { MVK_MSL_COMPILED_MAGIC } else { MVK_MSL_SOURCE_MAGIC }
+    if stage.words.is_empty() || stage.words[0] != want {
+        return .Err(mvk_fail_invalid("wrong direct module envelope for Vulkan mode"))
+    }
+    mvk_direct_stage_code_size(stage)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical compact JSON encoding (matches Rust serde_json::to_vec + '\n')
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(std.json.encode<str>(s))
+}
+
+priv fn push_json_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_recipe_json(mut b: std.bytes.Bytes, r: MvkRecipe) {
+    b.push_str("{\"driver\":{\"version\":[")
+    b.push_u64(r.driver.major.to_u64())
+    b.push_byte(',')
+    b.push_u64(r.driver.minor.to_u64())
+    b.push_byte(',')
+    b.push_u64(r.driver.patch.to_u64())
+    b.push_str("],\"metadata_version\":")
+    b.push_u64(r.driver.metadata_version.to_u64())
+    b.push_str(",\"flip_y\":")
+    push_json_bool(mut b, r.driver.flip_y)
+    b.push_str(",\"argument_buffers\":")
+    push_json_bool(mut b, r.driver.argument_buffers)
+    b.push_str("},\"stages\":[")
+    for i in 0u64..r.stages.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let st = r.stages[i]
+        b.push_str("{\"stage\":")
+        b.push_u64(st.stage.to_u64())
+        b.push_str(",\"words\":")
+        push_json_str(mut b, st.words)
+        b.push_str(",\"entry\":")
+        push_json_str(mut b, st.entry)
+        b.push_str(",\"specialization\":[")
+        for j in 0u64..st.specialization.len() {
+            if j > 0u64 { b.push_byte(',') }
+            b.push_byte('[')
+            b.push_u64(st.specialization[j].0.to_u64())
+            b.push_byte(',')
+            b.push_u64(st.specialization[j].1.to_u64())
+            b.push_byte(']')
+        }
+        b.push_str("]}")
+    }
+    b.push_str("],\"sets\":[")
+    for i in 0u64..r.sets.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_byte('[')
+        for j in 0u64..r.sets[i].len() {
+            if j > 0u64 { b.push_byte(',') }
+            let d = r.sets[i][j]
+            b.push_str("{\"binding\":")
+            b.push_u64(d.binding.to_u64())
+            b.push_str(",\"kind\":")
+            b.push_u64(d.kind.to_u64())
+            b.push_str(",\"count\":")
+            b.push_u64(d.count.to_u64())
+            b.push_str(",\"stages\":")
+            b.push_u64(d.stages.to_u64())
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+    }
+    b.push_str("],\"pushes\":[")
+    for i in 0u64..r.pushes.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let p = r.pushes[i]
+        b.push_str("{\"stages\":")
+        b.push_u64(p.stages.to_u64())
+        b.push_str(",\"offset\":")
+        b.push_u64(p.offset.to_u64())
+        b.push_str(",\"size\":")
+        b.push_u64(p.size.to_u64())
+        b.push_byte('}')
+    }
+    b.push_str("],\"graphics\":")
+    match r.graphics {
+        .None => b.push_str("null")
+        .Some(g) => {
+            b.push_str("{\"topology\":")
+            b.push_u64(g.topology.to_u64())
+            b.push_str(",\"bindings\":[")
+            for i in 0u64..g.bindings.len() {
+                if i > 0u64 { b.push_byte(',') }
+                let vb = g.bindings[i]
+                b.push_str("{\"binding\":")
+                b.push_u64(vb.binding.to_u64())
+                b.push_str(",\"stride\":")
+                b.push_u64(vb.stride.to_u64())
+                b.push_str(",\"rate\":")
+                b.push_u64(vb.rate.to_u64())
+                b.push_byte('}')
+            }
+            b.push_str("],\"attributes\":[")
+            for i in 0u64..g.attributes.len() {
+                if i > 0u64 { b.push_byte(',') }
+                let va = g.attributes[i]
+                b.push_str("{\"location\":")
+                b.push_u64(va.location.to_u64())
+                b.push_str(",\"binding\":")
+                b.push_u64(va.binding.to_u64())
+                b.push_str(",\"format\":")
+                b.push_u64(va.format.to_u64())
+                b.push_str(",\"offset\":")
+                b.push_u64(va.offset.to_u64())
+                b.push_byte('}')
+            }
+            b.push_str("],\"colors\":[")
+            for i in 0u64..g.colors.len() {
+                if i > 0u64 { b.push_byte(',') }
+                b.push_u64(g.colors[i].to_u64())
+            }
+            b.push_str("],\"depth\":")
+            b.push_u64(g.depth.to_u64())
+            b.push_str(",\"stencil\":")
+            b.push_u64(g.stencil.to_u64())
+            b.push_str(",\"samples\":")
+            b.push_u64(g.samples.to_u64())
+            b.push_byte('}')
+        }
+    }
+    b.push_byte('}')
+}
+
+priv fn push_direct_info_json(mut b: std.bytes.Bytes, info: MvkDirectInfo) {
+    b.push_str("{\"metal_entry\":")
+    push_json_str(mut b, info.metal_entry)
+    b.push_str(",\"workgroup\":")
+    match info.workgroup {
+        .None => b.push_str("null")
+        .Some(wg) => {
+            b.push_byte('[')
+            b.push_u64(wg[0].to_u64())
+            b.push_byte(',')
+            b.push_u64(wg[1].to_u64())
+            b.push_byte(',')
+            b.push_u64(wg[2].to_u64())
+            b.push_byte(']')
+        }
+    }
+    b.push_str(",\"sizes_buffer\":")
+    match info.sizes_buffer {
+        .None => b.push_str("null")
+        .Some(sz) => b.push_u64(sz.to_u64())
+    }
+    b.push_str(",\"used_bindings\":[")
+    for i in 0u64..info.used_bindings.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_byte('[')
+        b.push_u64(info.used_bindings[i].0.to_u64())
+        b.push_byte(',')
+        b.push_u64(info.used_bindings[i].1.to_u64())
+        b.push_byte(']')
+    }
+    b.push_str("],\"used_attributes\":[")
+    for i in 0u64..info.used_attributes.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_u64(info.used_attributes[i].to_u64())
+    }
+    b.push_str("],\"rewrites\":")
+    b.push_u64(info.rewrites)
+    b.push_byte('}')
+}
+
+priv fn push_inventory_json(mut b: std.bytes.Bytes, inv: MvkStoreInventory) {
+    b.push_str("{\"schema\":")
+    push_json_str(mut b, inv.schema)
+    b.push_str(",\"compiler\":")
+    push_json_str(mut b, inv.compiler)
+    b.push_str(",\"target\":")
+    push_json_str(mut b, inv.target)
+    b.push_str(",\"toolchain\":")
+    push_json_str(mut b, inv.toolchain)
+    b.push_str(",\"source_batches\":[")
+    for i in 0u64..inv.source_batches.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_byte('[')
+        for j in 0u64..inv.source_batches[i].len() {
+            if j > 0u64 { b.push_byte(',') }
+            push_json_str(mut b, inv.source_batches[i][j])
+        }
+        b.push_byte(']')
+    }
+    b.push_str("],\"groups\":{")
+    for i in 0u64..inv.groups.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let ge = inv.groups[i]
+        push_json_str(mut b, ge.key)
+        b.push_str(":{\"request\":")
+        push_recipe_json(mut b, ge.group.request)
+        b.push_str(",\"stages\":[")
+        for j in 0u64..ge.group.stages.len() {
+            if j > 0u64 { b.push_byte(',') }
+            let art = ge.group.stages[j]
+            b.push_str("{\"info\":")
+            push_direct_info_json(mut b, art.info)
+            b.push_str(",\"msl_sha256\":")
+            push_json_str(mut b, art.msl_sha256)
+            b.push_str(",\"metallib_sha256\":")
+            push_json_str(mut b, art.metallib_sha256)
+            b.push_byte('}')
+        }
+        b.push_str("]}")
+    }
+    b.push_str("}}")
+}
+
+priv fn mvk_encode_recipe_json(r: MvkRecipe) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    push_recipe_json(mut b, r)
+    b.push_byte('\n')
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mvk_encode_linked_json(keys: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(keys.len() * 68u64 + 4u64)
+    b.push_byte('[')
+    for i in 0u64..keys.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_json_str(mut b, keys[i])
+    }
+    b.push_str("]\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mvk_encode_inventory_json(inv: MvkStoreInventory) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    push_inventory_json(mut b, inv)
+    b.push_byte('\n')
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mvk_encode_index_json(idx: MvkStoreIndex) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\"sha256\":")
+    push_json_str(mut b, idx.sha256)
+    b.push_str(",\"inventory\":")
+    push_inventory_json(mut b, idx.inventory)
+    b.push_str("}\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Strict canonical JSON decoding for `inventory.json`
+// ---------------------------------------------------------------------------
+
+priv fn store_err(msg: str) -> MvkShaderFailure {
+    mvk_fail_compiler("Vulkan store: $msg")
+}
+
+priv fn vk_jc_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { MvkShaderFailure } {
+    try { c.field(key)? } catch { e => fail store_err(e.format()) }
+}
+
+priv fn vk_jc_str(c: std.json.Cursor) -> str fails { MvkShaderFailure } {
+    try { c.as_str()? } catch { e => fail store_err(e.format()) }
+}
+
+priv fn vk_jc_bool(c: std.json.Cursor) -> bool fails { MvkShaderFailure } {
+    try { c.as_bool()? } catch { e => fail store_err(e.format()) }
+}
+
+priv fn vk_jc_u64(c: std.json.Cursor) -> u64 fails { MvkShaderFailure } {
+    try { c.as_u64()? } catch { e => fail store_err(e.format()) }
+}
+
+priv fn vk_jc_u32(c: std.json.Cursor) -> u32 fails { MvkShaderFailure } {
+    let v = vk_jc_u64(c)?
+    if v > std.u32.MAX.to_u64() { fail store_err("u32 out of range") }
+    v.to_u32()
+}
+
+priv fn vk_jc_kind(c: std.json.Cursor) -> std.json.Kind fails { MvkShaderFailure } {
+    try { c.kind()? } catch { e => fail store_err(e.format()) }
+}
+
+priv fn vk_parse_u32_pair(mut c: std.json.Cursor) -> (u32, u32) fails { MvkShaderFailure } {
+    let e0 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    let .Some(a_cur) = e0 else { fail store_err("expected 2-element array") }
+    let a = vk_jc_u32(a_cur)?
+    let e1 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    let .Some(b_cur) = e1 else { fail store_err("expected 2-element array") }
+    let b = vk_jc_u32(b_cur)?
+    let e2 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    if e2.is_some() { fail store_err("expected 2-element array") }
+    (a, b)
+}
+
+priv fn vk_parse_u32_triple(mut c: std.json.Cursor) -> [u32; 3] fails { MvkShaderFailure } {
+    let e0 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    let .Some(a_cur) = e0 else { fail store_err("expected 3-element array") }
+    let a = vk_jc_u32(a_cur)?
+    let e1 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    let .Some(b_cur) = e1 else { fail store_err("expected 3-element array") }
+    let b = vk_jc_u32(b_cur)?
+    let e2 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    let .Some(d_cur) = e2 else { fail store_err("expected 3-element array") }
+    let d = vk_jc_u32(d_cur)?
+    let e3 = try { c.next_elem()? } catch { e => fail store_err(e.format()) }
+    if e3.is_some() { fail store_err("expected 3-element array") }
+    [a, b, d]
+}
+
+priv fn vk_parse_recipe(c: std.json.Cursor) -> MvkRecipe fails { MvkShaderFailure } {
+    let dc = vk_jc_field(c, "driver")?
+    let vc = vk_jc_field(dc, "version")?
+    let ver = vk_parse_u32_triple(mut vc)?
+    let driver = MoltenVkDriverAbi {
+        major: ver[0]
+        minor: ver[1]
+        patch: ver[2]
+        metadata_version: vk_jc_u32(vk_jc_field(dc, "metadata_version")?)?
+        flip_y: vk_jc_bool(vk_jc_field(dc, "flip_y")?)?
+        argument_buffers: vk_jc_bool(vk_jc_field(dc, "argument_buffers")?)?
+    }
+    let sc = vk_jc_field(c, "stages")?
+    let stages: Vec<MvkStageRequestDigest> = []
+    loop {
+        let nxt = try { sc.next_elem()? } catch { e => fail store_err(e.format()) }
+        let .Some(el) = nxt else { break }
+        let spc = vk_jc_field(el, "specialization")?
+        let spec: Vec<(u32, u32)> = []
+        loop {
+            let sn = try { spc.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(se) = sn else { break }
+            spec.push(vk_parse_u32_pair(mut se)?)
+        }
+        stages.push(MvkStageRequestDigest {
+            stage: vk_jc_u32(vk_jc_field(el, "stage")?)?
+            words: vk_jc_str(vk_jc_field(el, "words")?)?
+            entry: vk_jc_str(vk_jc_field(el, "entry")?)?
+            specialization: move spec
+        })
+    }
+    let setsc = vk_jc_field(c, "sets")?
+    let sets: Vec<Vec<MvkDescriptorDesc>> = []
+    loop {
+        let nxt = try { setsc.next_elem()? } catch { e => fail store_err(e.format()) }
+        let .Some(row_c) = nxt else { break }
+        let row: Vec<MvkDescriptorDesc> = []
+        loop {
+            let dn = try { row_c.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(de) = dn else { break }
+            row.push(MvkDescriptorDesc {
+                binding: vk_jc_u32(vk_jc_field(de, "binding")?)?
+                kind: vk_jc_u32(vk_jc_field(de, "kind")?)?
+                count: vk_jc_u32(vk_jc_field(de, "count")?)?
+                stages: vk_jc_u32(vk_jc_field(de, "stages")?)?
+            })
+        }
+        sets.push(move row)
+    }
+    let pushc = vk_jc_field(c, "pushes")?
+    let pushes: Vec<MvkPushRange> = []
+    loop {
+        let nxt = try { pushc.next_elem()? } catch { e => fail store_err(e.format()) }
+        let .Some(pe) = nxt else { break }
+        pushes.push(MvkPushRange {
+            stages: vk_jc_u32(vk_jc_field(pe, "stages")?)?
+            offset: vk_jc_u32(vk_jc_field(pe, "offset")?)?
+            size: vk_jc_u32(vk_jc_field(pe, "size")?)?
+        })
+    }
+    let gc = vk_jc_field(c, "graphics")?
+    let graphics: Option<MvkGraphicsState> = if vk_jc_kind(gc)? is .Null {
+        .None
+    } else {
+        let vbc = vk_jc_field(gc, "bindings")?
+        let vbs: Vec<MvkVertexBinding> = []
+        loop {
+            let nxt = try { vbc.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(el) = nxt else { break }
+            vbs.push(MvkVertexBinding {
+                binding: vk_jc_u32(vk_jc_field(el, "binding")?)?
+                stride: vk_jc_u32(vk_jc_field(el, "stride")?)?
+                rate: vk_jc_u32(vk_jc_field(el, "rate")?)?
+            })
+        }
+        let vac = vk_jc_field(gc, "attributes")?
+        let vas: Vec<MvkVertexAttribute> = []
+        loop {
+            let nxt = try { vac.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(el) = nxt else { break }
+            vas.push(MvkVertexAttribute {
+                location: vk_jc_u32(vk_jc_field(el, "location")?)?
+                binding: vk_jc_u32(vk_jc_field(el, "binding")?)?
+                format: vk_jc_u32(vk_jc_field(el, "format")?)?
+                offset: vk_jc_u32(vk_jc_field(el, "offset")?)?
+            })
+        }
+        let cc = vk_jc_field(gc, "colors")?
+        let cols: Vec<u32> = []
+        loop {
+            let nxt = try { cc.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(el) = nxt else { break }
+            cols.push(vk_jc_u32(el)?)
+        }
+        .Some(MvkGraphicsState {
+            topology: vk_jc_u32(vk_jc_field(gc, "topology")?)?
+            bindings: move vbs
+            attributes: move vas
+            colors: move cols
+            depth: vk_jc_u32(vk_jc_field(gc, "depth")?)?
+            stencil: vk_jc_u32(vk_jc_field(gc, "stencil")?)?
+            samples: vk_jc_u32(vk_jc_field(gc, "samples")?)?
+        })
+    }
+    MvkRecipe { driver, stages: move stages, sets: move sets, pushes: move pushes, graphics: move graphics }
+}
+
+priv fn vk_parse_direct_info(c: std.json.Cursor) -> MvkDirectInfo fails { MvkShaderFailure } {
+    let wgc = vk_jc_field(c, "workgroup")?
+    let wg: Option<[u32; 3]> = if vk_jc_kind(wgc)? is .Null { .None } else { .Some(vk_parse_u32_triple(mut wgc)?) }
+    let szc = vk_jc_field(c, "sizes_buffer")?
+    let sz: Option<u32> = if vk_jc_kind(szc)? is .Null { .None } else { .Some(vk_jc_u32(szc)?) }
+    let ubc = vk_jc_field(c, "used_bindings")?
+    let ubs: Vec<(u32, u32)> = []
+    loop {
+        let nxt = try { ubc.next_elem()? } catch { e => fail store_err(e.format()) }
+        let .Some(el) = nxt else { break }
+        ubs.push(vk_parse_u32_pair(mut el)?)
+    }
+    let uac = vk_jc_field(c, "used_attributes")?
+    let uas: Vec<u32> = []
+    loop {
+        let nxt = try { uac.next_elem()? } catch { e => fail store_err(e.format()) }
+        let .Some(el) = nxt else { break }
+        uas.push(vk_jc_u32(el)?)
+    }
+    MvkDirectInfo {
+        metal_entry: vk_jc_str(vk_jc_field(c, "metal_entry")?)?
+        workgroup: wg
+        sizes_buffer: sz
+        used_bindings: move ubs
+        used_attributes: move uas
+        rewrites: vk_jc_u64(vk_jc_field(c, "rewrites")?)?
+    }
+}
+
+priv fn str_vec_cmp(a: [str], b: [str]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn mvk_parse_index_json(data: [u8]) -> Result<MvkStoreIndex, MvkShaderFailure> {
+    let parsed: Result<MvkStoreIndex, MvkShaderFailure> = try {
+        let root = std.json.Cursor.new(data)
+        let sha256 = vk_jc_str(vk_jc_field(root, "sha256")?)?
+        let ic = vk_jc_field(root, "inventory")?
+        let schema = vk_jc_str(vk_jc_field(ic, "schema")?)?
+        let compiler = vk_jc_str(vk_jc_field(ic, "compiler")?)?
+        let target = vk_jc_str(vk_jc_field(ic, "target")?)?
+        let toolchain = vk_jc_str(vk_jc_field(ic, "toolchain")?)?
+        let sbc = vk_jc_field(ic, "source_batches")?
+        let batches: Vec<Vec<str>> = []
+        loop {
+            let nxt = try { sbc.next_elem()? } catch { e => fail store_err(e.format()) }
+            let .Some(bc) = nxt else { break }
+            let row: Vec<str> = []
+            loop {
+                let kn = try { bc.next_elem()? } catch { e => fail store_err(e.format()) }
+                let .Some(ke) = kn else { break }
+                row.push(vk_jc_str(ke)?)
+            }
+            batches.push(move row)
+        }
+        // Reject unsorted/duplicate source_batches (Rust BTreeSet order).
+        for i in 1u64..batches.len() {
+            if !(str_vec_cmp(batches[i - 1u64].view_of(), batches[i].view_of()) is .Less) {
+                fail store_err("noncanonical Vulkan record")
+            }
+        }
+        let gc = vk_jc_field(ic, "groups")?
+        let groups: Vec<MvkStoreGroupEntry> = []
+        loop {
+            let nxt = try { gc.next_field()? } catch { e => fail store_err(e.format()) }
+            let .Some(fld) = nxt else { break }
+            let key = try { std.text.from_utf8_slice(fld.key_raw)? } catch {
+                _ => fail store_err("non-UTF-8 group key")
+            }
+            let req = vk_parse_recipe(vk_jc_field(fld.value, "request")?)?
+            let stc = vk_jc_field(fld.value, "stages")?
+            let arts: Vec<MvkStoreArtifact> = []
+            loop {
+                let an = try { stc.next_elem()? } catch { e => fail store_err(e.format()) }
+                let .Some(ae) = an else { break }
+                arts.push(MvkStoreArtifact {
+                    info: vk_parse_direct_info(vk_jc_field(ae, "info")?)?
+                    msl_sha256: vk_jc_str(vk_jc_field(ae, "msl_sha256")?)?
+                    metallib_sha256: vk_jc_str(vk_jc_field(ae, "metallib_sha256")?)?
+                })
+            }
+            groups.push(MvkStoreGroupEntry { key: move key, group: MvkStoreGroup { request: move req, stages: move arts } })
+        }
+        for i in 1u64..groups.len() {
+            if !(groups[i - 1u64].key < groups[i].key) {
+                fail store_err("noncanonical Vulkan record")
+            }
+        }
+        MvkStoreIndex {
+            sha256: move sha256
+            inventory: MvkStoreInventory {
+                schema: move schema
+                compiler: move compiler
+                target: move target
+                toolchain: move toolchain
+                source_batches: move batches
+                groups: move groups
+            }
+        }
+    }
+    let idx = match move parsed {
+        .Ok(v) => move v
+        .Err(e) => return .Err(move e)
+    }
+    let reencoded = mvk_encode_index_json(idx)
+    if !bytes_eq(reencoded.view_of(), data) {
+        return .Err(store_err("noncanonical Vulkan record"))
+    }
+    .Ok(move idx)
+}
+
+// ---------------------------------------------------------------------------
+// Store I/O: capture (`record_request`, `record_linked`) & playback (`open`, `load`)
+// ---------------------------------------------------------------------------
+
+priv fn mvk_request_to_recipe(req: MvkProgramRequest) -> MvkRecipe {
+    let stages: Vec<MvkStageRequestDigest> = Vec.with_capacity(req.stages.len())
+    for i in 0u64..req.stages.len() {
+        let st = req.stages[i]
+        let raw = spirv_decode.encode_words_le(st.words.view_of())
+        let spec: Vec<(u32, u32)> = Vec.with_capacity(st.specialization.len())
+        for j in 0u64..st.specialization.len() { spec.push(st.specialization[j]) }
+        stages.push(MvkStageRequestDigest {
+            stage: st.stage
+            words: mvk_sha256_hex(raw.view_of())
+            entry: st.entry.clone()
+            specialization: move spec
+        })
+    }
+    let g_opt: Option<MvkGraphicsState> = match req.graphics {
+        .Some(g) => .Some(mvk_clone_graphics_state(g))
+        .None => .None
+    }
+    MvkRecipe {
+        driver: req.driver
+        stages: move stages
+        sets: mvk_clone_sets(req.sets.view_of())
+        pushes: mvk_clone_pushes(req.pushes.view_of())
+        graphics: move g_opt
+    }
+}
+
+priv fn mvk_request_key(req: MvkProgramRequest) -> str {
+    let rec = mvk_request_to_recipe(req)
+    mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
+}
+
+priv fn mvk_check_recipe(id: str, r: MvkRecipe) -> Result<(), MvkShaderFailure> {
+    if mvk_sha256_hex(mvk_encode_recipe_json(r).view_of()) != id {
+        return .Err(store_err("wrong Vulkan request key $id"))
+    }
+    let ok_stages = if r.graphics.is_none() {
+        r.stages.len() == 1u64 && r.stages[0].stage == MVK_STAGE_COMPUTE
+    } else {
+        (r.stages.len() == 1u64 && r.stages[0].stage == MVK_STAGE_VERTEX)
+            || (r.stages.len() == 2u64 && (
+                (r.stages[0].stage == MVK_STAGE_VERTEX && r.stages[1].stage == MVK_STAGE_FRAGMENT)
+                || (r.stages[0].stage == MVK_STAGE_FRAGMENT && r.stages[1].stage == MVK_STAGE_VERTEX)
+            ))
+    }
+    if !ok_stages {
+        return .Err(store_err("$id: incomplete or unknown stage group"))
+    }
+    for i in 0u64..r.stages.len() {
+        let st = r.stages[i]
+        if !mvk_check_sha256_hex(st.words) {
+            return .Err(store_err("expected lowercase SHA-256"))
+        }
+        if st.entry.is_empty() || str_has_nul(st.entry) {
+            return .Err(store_err("$id: invalid entry or duplicate specialization"))
+        }
+        let ids: Set<u32> = Set.new()
+        for j in 0u64..st.specialization.len() {
+            if !ids.insert(st.specialization[j].0) {
+                return .Err(store_err("$id: invalid entry or duplicate specialization"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn mvk_store_read_file(root: str, leaf: str) -> Result<Vec<u8>, MvkShaderFailure> needs { VulkanStoreFs } {
+    let full = match mvk_join_store_child(root, leaf) {
+        .Ok(p) => p
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    match (try VulkanStoreFs.read_file(full, MVK_STORE_MAX_BLOB_BYTES)) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(e) => .Err(store_err("$full: ${e.message()}"))
+    }
+}
+
+priv fn mvk_store_read_blob(root: str, id: str, ext: str) -> Result<Vec<u8>, MvkShaderFailure> needs { VulkanStoreFs } {
+    if !mvk_check_sha256_hex(id) {
+        return .Err(store_err("expected lowercase SHA-256"))
+    }
+    let name = "$id.$ext"
+    let data = match mvk_store_read_file(root, name) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    if mvk_sha256_hex(data.view_of()) != id {
+        return .Err(store_err("$name checksum mismatch"))
+    }
+    .Ok(move data)
+}
+
+priv fn mvk_store_put_idempotent(root: str, leaf: str, data: [u8]) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+    let full = match mvk_join_store_child(root, leaf) {
+        .Ok(p) => p
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let exists = match (try VulkanStoreFs.exists_nofollow(full)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !exists {
+        return match (try VulkanStoreFs.write_file_atomic(full, data)) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(store_err(e.message()))
+        }
+    }
+    let prev = match mvk_store_read_file(root, leaf) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    if !bytes_eq(prev.view_of(), data) {
+        return .Err(store_err("conflicting data in $full"))
+    }
+    .Ok(())
+}
+
+priv fn mvk_store_ensure_writable(root: str) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+    if !VulkanStoreFs.is_available() {
+        return .Err(store_err("filesystem hook unavailable"))
+    }
+    if mvk_validate_store_root(root) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    if (try VulkanStoreFs.make_dir_all(root)) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let is_dir = match (try VulkanStoreFs.is_dir_nofollow(root)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let idx_path = match mvk_join_store_child(root, MVK_STORE_INDEX_FILE) {
+        .Ok(p) => p
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let has_idx = match (try VulkanStoreFs.exists_nofollow(idx_path)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !is_dir || has_idx {
+        return .Err(store_err("Vulkan capture needs its own writable directory"))
+    }
+    .Ok(())
+}
+
+priv fn mvk_store_record_request(
+    root: str,
+    req: MvkProgramRequest,
+) -> Result<str, MvkShaderFailure> needs { VulkanStoreFs } {
+    if mvk_store_ensure_writable(root) is .Err(e) { return .Err(move e) }
+    let stages: Vec<MvkStageRequestDigest> = Vec.with_capacity(req.stages.len())
+    for i in 0u64..req.stages.len() {
+        let st = req.stages[i]
+        let raw = spirv_decode.encode_words_le(st.words.view_of())
+        let id = mvk_sha256_hex(raw.view_of())
+        if mvk_store_put_idempotent(root, "$id.spv", raw.view_of()) is .Err(e) {
+            return .Err(move e)
+        }
+        let spec: Vec<(u32, u32)> = Vec.with_capacity(st.specialization.len())
+        for j in 0u64..st.specialization.len() { spec.push(st.specialization[j]) }
+        stages.push(MvkStageRequestDigest {
+            stage: st.stage
+            words: move id
+            entry: st.entry.clone()
+            specialization: move spec
+        })
+    }
+    let g_opt: Option<MvkGraphicsState> = match req.graphics {
+        .Some(g) => .Some(mvk_clone_graphics_state(g))
+        .None => .None
+    }
+    let rec = MvkRecipe {
+        driver: req.driver
+        stages: move stages
+        sets: mvk_clone_sets(req.sets.view_of())
+        pushes: mvk_clone_pushes(req.pushes.view_of())
+        graphics: move g_opt
+    }
+    let data = mvk_encode_recipe_json(rec)
+    let id = mvk_sha256_hex(data.view_of())
+    if mvk_check_recipe(id, rec) is .Err(e) { return .Err(move e) }
+    if mvk_store_put_idempotent(root, "$id.$MVK_STORE_REQUEST_EXT", data.view_of()) is .Err(e) {
+        return .Err(move e)
+    }
+    .Ok(move id)
+}
+
+priv fn mvk_store_record_linked(
+    root: str,
+    requests: [MvkProgramRequest],
+) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+    if mvk_store_ensure_writable(root) is .Err(e) { return .Err(move e) }
+    if requests.is_empty() { return .Err(store_err("empty Vulkan batch")) }
+    let keys: Vec<str> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let key = mvk_request_key(requests[i])
+        if mvk_store_read_blob(root, key, MVK_STORE_REQUEST_EXT) is .Err(e) {
+            return .Err(move e)
+        }
+        keys.push(move key)
+    }
+    let data = mvk_encode_linked_json(keys.view_of())
+    let bkey = mvk_sha256_hex(data.view_of())
+    mvk_store_put_idempotent(root, "$bkey.$MVK_STORE_LINKED_EXT", data.view_of())
+}
+
+priv fn mvk_target_name(t: shader_types.MetalTarget) -> str {
+    "${t.platform.as_str()}-${t.min_os_major}.${t.min_os_minor}"
+}
+
+priv fn mvk_pack_compiled_metallib(data: [u8], info: MvkDirectInfo) -> Result<MvkDirectStage, MvkShaderFailure> {
+    let wcnt = (data.len() + 3u64) / 4u64
+    let words: Vec<u32> = Vec.with_capacity(1u64 + wcnt)
+    words.push(MVK_MSL_COMPILED_MAGIC)
+    for wi in 0u64..wcnt {
+        let base = wi * 4u64
+        let b0 = if base < data.len() { data[base].to_u32() } else { 0u32 }
+        let b1 = if base + 1u64 < data.len() { data[base + 1u64].to_u32() } else { 0u32 }
+        let b2 = if base + 2u64 < data.len() { data[base + 2u64].to_u32() } else { 0u32 }
+        let b3 = if base + 3u64 < data.len() { data[base + 3u64].to_u32() } else { 0u32 }
+        words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    let stage = MvkDirectStage { words: move words, info: info.clone() }
+    let sz = match mvk_direct_stage_code_size(stage) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.format()))
+    }
+    if sz != data.len() + 4u64 {
+        return .Err(store_err("wrong direct library length"))
+    }
+    .Ok(move stage)
+}
+
+priv fn mvk_verify_store_library(
+    root: str,
+    target: shader_types.MetalTarget,
+    stage: u32,
+    art: MvkStoreArtifact,
+) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+    let kind: shader_types.ShaderStage = if stage == MVK_STAGE_VERTEX {
+        .Vertex
+    } else if stage == MVK_STAGE_FRAGMENT {
+        .Fragment
+    } else if stage == MVK_STAGE_COMPUTE {
+        .Compute
+    } else {
+        return .Err(store_err("unknown Vulkan stage"))
+    }
+    let data = match mvk_store_read_blob(root, art.metallib_sha256, "metallib") {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    if (try target.check_deployment(data.view_of())) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    if data[10] != 0u8 {
+        return .Err(store_err("expected executable Metal IR library"))
+    }
+    let entries = match (try shader_types.metal_entries(data.view_of())) {
+        .Ok(es) => move es
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if entries.len() != 1u64 || entries[0].name != art.info.metal_entry || entries[0].stage() != .Some(kind) {
+        return .Err(store_err("metallib must export exactly ${art.info.metal_entry} for stage ${kind.as_str()}"))
+    }
+    .Ok(())
+}
+
+priv fn mvk_store_open(
+    root: str,
+    target_env: Option<str>,
+    build_env: Option<str>,
+) -> Result<MvkOpenedStore, MvkShaderFailure> needs { VulkanStoreFs } {
+    if !VulkanStoreFs.is_available() {
+        return .Err(store_err("filesystem hook unavailable"))
+    }
+    if mvk_validate_store_root(root) is .Err(e) {
+        return .Err(store_err(e.message()))
+    }
+    let is_dir = match (try VulkanStoreFs.is_dir_nofollow(root)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if !is_dir {
+        return .Err(store_err("expected a directory at $root"))
+    }
+    let listed = match (try VulkanStoreFs.list_dir(root)) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    let files: Set<str> = Set.new()
+    for i in 0u64..listed.len() {
+        let ent = listed[i]
+        if !ent.is_file || ent.is_symlink || ent.is_dir {
+            return .Err(store_err("unexpected non-file ${ent.name}"))
+        }
+        let _ = files.insert(ent.name.clone())
+    }
+    let idx_raw = match mvk_store_read_file(root, MVK_STORE_INDEX_FILE) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let idx = match mvk_parse_index_json(idx_raw.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(move e)
+    }
+    let inv_sha = mvk_sha256_hex(mvk_encode_inventory_json(idx.inventory).view_of())
+    if idx.inventory.schema != MVK_STORE_SCHEMA || idx.sha256 != inv_sha {
+        return .Err(store_err("wrong Vulkan inventory version or checksum"))
+    }
+    if build_env is .Some(b) && !b.is_empty() && idx.inventory.compiler != b {
+        return .Err(store_err("Vulkan inventory and shader compiler build differ. Rebuild from the capture"))
+    }
+    if idx.inventory.compiler.is_empty() {
+        return .Err(store_err("Vulkan inventory and shader compiler build differ. Rebuild from the capture"))
+    }
+    let target = match (try shader_types.parse_target(idx.inventory.target, .None)) {
+        .Ok(t) => move t
+        .Err(e) => return .Err(store_err(e.message()))
+    }
+    if idx.inventory.target != mvk_target_name(target) || !target.matches_offline_identity(idx.inventory.toolchain) {
+        return .Err(store_err("wrong Vulkan offline deployment or Metal profile"))
+    }
+    if target.platform != .MacOS {
+        return .Err(store_err("${idx.inventory.target} cannot run on macOS"))
+    }
+    if VulkanStoreFs.host_os_version() is .Some((hmaj, hmin)) {
+        if target.min_os_major > hmaj || (target.min_os_major == hmaj && target.min_os_minor > hmin) {
+            return .Err(store_err("${idx.inventory.target} cannot run on MacOS $hmaj.$hmin"))
+        }
+    }
+    if target_env is .Some(te) && !te.is_empty() {
+        let want_t = match (try shader_types.parse_target(te, .None)) {
+            .Ok(t) => move t
+            .Err(e) => return .Err(store_err(e.message()))
+        }
+        if want_t.platform != target.platform || want_t.min_os_major != target.min_os_major || want_t.min_os_minor != target.min_os_minor {
+            return .Err(store_err("expected Vulkan target $te, found ${idx.inventory.target}"))
+        }
+    }
+    let group_keys: Set<str> = Set.new()
+    for i in 0u64..idx.inventory.groups.len() {
+        let _ = group_keys.insert(idx.inventory.groups[i].key.clone())
+    }
+    let linked: Set<str> = Set.new()
+    for i in 0u64..idx.inventory.source_batches.len() {
+        let batch = idx.inventory.source_batches[i]
+        if batch.is_empty() { return .Err(store_err("empty Vulkan batch record")) }
+        for j in 0u64..batch.len() {
+            let k = batch[j]
+            if !group_keys.contains(k) {
+                return .Err(store_err("batch references missing Vulkan group $k"))
+            }
+            let _ = linked.insert(k.clone())
+        }
+    }
+    if idx.inventory.groups.is_empty() || linked.len() != idx.inventory.groups.len() {
+        return .Err(store_err("empty or incompletely linked Vulkan inventory"))
+    }
+    let expected: Set<str> = Set.new()
+    let _ = expected.insert(MVK_STORE_INDEX_FILE.clone())
+    let checked: Set<str> = Set.new()
+    for i in 0u64..idx.inventory.groups.len() {
+        let ge = idx.inventory.groups[i]
+        if mvk_check_recipe(ge.key, ge.group.request) is .Err(e) { return .Err(move e) }
+        if ge.group.stages.len() != ge.group.request.stages.len() {
+            return .Err(store_err("${ge.key}: incomplete Vulkan group"))
+        }
+        for si in 0u64..ge.group.stages.len() {
+            let art = ge.group.stages[si]
+            if mvk_driver_bindings_recipe(ge.group.request, si, art.info) is .Err(e) {
+                return .Err(store_err("${ge.key}: ${e.format()}"))
+            }
+            if !mvk_check_sha256_hex(art.msl_sha256) {
+                return .Err(store_err("expected lowercase SHA-256"))
+            }
+            let st_bits = ge.group.request.stages[si].stage
+            let ck = "${art.metallib_sha256}:$st_bits:${art.info.metal_entry}"
+            if checked.insert(move ck) {
+                if mvk_verify_store_library(root, target, st_bits, art) is .Err(e) {
+                    return .Err(move e)
+                }
+                let _ = expected.insert("${art.metallib_sha256}.metallib")
+            }
+        }
+    }
+    if files.len() != expected.len() {
+        return .Err(store_err("unexpected or missing Vulkan files in store"))
+    }
+    let fitems = files.items_view()
+    for i in 0u64..fitems.len() {
+        if !expected.contains(fitems[i]) {
+            return .Err(store_err("unexpected or missing Vulkan files: ${fitems[i]}"))
+        }
+    }
+    .Ok(MvkOpenedStore { root: root.clone(), target: move target, index: move idx })
+}
+
+priv fn mvk_store_find_group(inv: MvkStoreInventory, key: str) -> Option<u64> {
+    for i in 0u64..inv.groups.len() {
+        if inv.groups[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mvk_store_load(
+    store: MvkOpenedStore,
+    req: MvkProgramRequest,
+) -> Result<Vec<MvkDirectStage>, MvkShaderFailure> needs { VulkanStoreFs } {
+    let rec = mvk_request_to_recipe(req)
+    let key = mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
+    let .Some(gidx) = mvk_store_find_group(store.index.inventory, key) else {
+        return .Err(store_err("missing Vulkan group $key in ${store.index.sha256}"))
+    }
+    let ge = store.index.inventory.groups[gidx]
+    if ge.group.request != rec {
+        return .Err(store_err("missing Vulkan group $key in ${store.index.sha256}"))
+    }
+    let out: Vec<MvkDirectStage> = Vec.with_capacity(ge.group.stages.len())
+    for i in 0u64..ge.group.stages.len() {
+        let art = ge.group.stages[i]
+        let data = match mvk_store_read_blob(store.root, art.metallib_sha256, "metallib") {
+            .Ok(d) => move d
+            .Err(e) => return .Err(move e)
+        }
+        let packed = match mvk_pack_compiled_metallib(data.view_of(), mvk_clone_direct_info(art.info)) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(move e)
+        }
+        out.push(move packed)
+    }
+    .Ok(move out)
+}
+
+priv fn mvk_store_link_report(
+    store: MvkOpenedStore,
+    requests: [MvkProgramRequest],
+) -> Result<str, MvkShaderFailure> {
+    if requests.is_empty() { return .Err(store_err("empty Vulkan batch")) }
+    let keys: Vec<str> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let key = mvk_request_key(requests[i])
+        if mvk_store_find_group(store.index.inventory, key).is_none() {
+            return .Err(store_err("linked Vulkan request outside the inventory"))
+        }
+        keys.push(move key)
+    }
+    let joined = std.text.join(keys, ",")
+    .Ok("$MVK_STORE_LINK_PREFIX${store.index.sha256} groups=$joined")
+}

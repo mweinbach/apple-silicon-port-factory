@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Whole-program MSL entry-point rewriting (discrete slot remapping, tier-2
+/// argument buffers, vertex-fetch normalization) and `mvk_compile_program`
+/// matching Rust `vulkan_shader/direct/{arguments,metal}.rs` and `direct.rs`.
+namespace win32_vulkan
+
+// ---------------------------------------------------------------------------
+// MSL entry-point rewriting (discrete remap, tier-2 argbufs, vertex fetch)
+// ---------------------------------------------------------------------------
+
+priv fn str_find_opt(s: str, pat: str) -> Option<u64> {
+    (try s.find(pat)).ok()
+}
+
+priv fn str_rfind_opt(s: str, pat: str) -> Option<u64> {
+    (try std.text.rfind(s, pat)).ok()
+}
+
+priv fn str_split_params_top_level(params: str) -> Vec<str> {
+    let raw: [u8] = params
+    let out: Vec<str> = []
+    let depth: u32 = 0u32
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '<' || b == '(' || b == '[' { depth += 1u32 }
+        else if (b == '>' || b == ')' || b == ']') && depth > 0u32 { depth -= 1u32 }
+        else if b == ',' && depth == 0u32 {
+            let seg: str = params[start..i]
+            let t = seg.trim()
+            if !t.is_empty() { out.push(move t) }
+            start = i + 1u64
+        }
+    }
+    let tail: str = params[start..raw.len()]
+    let tt = tail.trim()
+    if !tt.is_empty() { out.push(move tt) }
+    out
+}
+
+priv fn mvk_split_entry_sig(
+    source: str,
+    metal_entry: str,
+) -> Result<(str, str, str, str), MvkShaderFailure> {
+    let marker = " $metal_entry("
+    let .Some(mpos) = str_rfind_opt(source, marker) else {
+        return .Err(mvk_fail_unsupported("unexpected MSL entry declaration"))
+    }
+    let prefix_to_m: str = source[0..mpos]
+    let line: u64 = match str_rfind_opt(prefix_to_m, "\n") {
+        .Some(nl) => nl + 1u64
+        .None => 0u64
+    }
+    while line > 0u64 {
+        let above: str = source[0..line - 1u64]
+        let prev_start: u64 = match str_rfind_opt(above, "\n") {
+            .Some(nl) => nl + 1u64
+            .None => 0u64
+        }
+        let prev_line: str = source[prev_start..line - 1u64]
+        if prev_line.trim().starts_with("[[") {
+            line = prev_start
+        } else {
+            break
+        }
+    }
+    let pstart = mpos + marker.len()
+    let after_open: str = source[pstart..source.len()]
+    let .Some(close_rel) = str_find_opt(after_open, ") {\n") else {
+        return .Err(mvk_fail_unsupported("unexpected MSL entry signature end"))
+    }
+    let before: str = source[0..line].clone()
+    let sig_prefix: str = source[line..pstart].clone()
+    let params_str: str = source[pstart..pstart + close_rel].clone()
+    let body: str = source[pstart + close_rel + 4u64..source.len()].clone()
+    .Ok((move before, move sig_prefix, move params_str, move body))
+}
+
+priv fn mvk_binding_tag(kind: spirv_msl.BindingKind, idx: u32) -> str {
+    match kind {
+        .UniformBuffer | .StorageBuffer => "[[buffer($idx)]]"
+        .Texture | .StorageTexture => "[[texture($idx)]]"
+        .Sampler => "[[sampler($idx)]]"
+    }
+}
+
+priv fn mvk_rewrite_vertex_fetch(
+    source: str,
+    widths: Map<u32, (u32, u32)>,
+) -> Result<str, MvkShaderFailure> {
+    if widths.is_empty() { return .Ok(source.clone()) }
+    if source.contains("pf_fetch_") {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    let mark = " [[stage_in]]"
+    let .Some(arg_end) = str_find_opt(source, mark) else {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    let before_mark: str = source[0..arg_end]
+    let .Some(tag_pos) = str_rfind_opt(before_mark, "struct StageIn {\n") else {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    let after_tag: str = source[tag_pos + 17u64..arg_end]
+    let .Some(close_rel) = str_find_opt(after_tag, "};") else {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    let rows_str: str = source[tag_pos + 17u64..tag_pos + 17u64 + close_rel]
+    let struct_end = tag_pos + 17u64 + close_rel + 2u64
+    let orig: str = "struct StageIn {\n"
+    let fetch: str = "struct pf_fetch_input {\n"
+    let vals: Vec<str> = []
+    let handled: u64 = 0u64
+    let lines = rows_str.lines()
+    for i in 0u64..lines.len() {
+        let row = lines[i].trim()
+        if row.is_empty() { continue }
+        let .Some(apos) = str_find_opt(row, " [[attribute(") else {
+            return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+        }
+        let field: str = row[0..apos]
+        let rest: str = row[apos + 13u64..row.len()]
+        if !rest.ends_with(")]];") { return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout")) }
+        let loc_str: str = rest[0..rest.len() - 4u64]
+        let loc64_opt: Option<u64> = try std.num.parse_u64(loc_str)
+        let .Some(loc64) = loc64_opt else {
+            return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+        }
+        let loc = loc64.to_u32()
+        let .Some(sp) = str_find_opt(field, " ") else {
+            return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+        }
+        let kind: str = field[0..sp]
+        let fname: str = field[sp + 1u64..field.len()]
+        orig.push("    $field;\n")
+        let vexpr = "pf_fetch_data.$fname"
+        if widths.lookup(loc) is .Some((from_n, to_n)) {
+            handled += 1u64
+            let base_k = if kind.starts_with("metal::") {
+                let s: str = kind[7..kind.len()]
+                s
+            } else {
+                kind.clone()
+            }
+            let scalar = if base_k.starts_with("float") { "float" }
+                else if base_k.starts_with("uint") { "uint" }
+                else if base_k.starts_with("int") { "int" }
+                else { return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout")) }
+            let fty = if from_n == 1u32 { scalar.clone() } else { "$scalar$from_n" }
+            let tty = if to_n == 1u32 { scalar.clone() } else { "$scalar$to_n" }
+            if base_k != tty { return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout")) }
+            fetch.push("    $fty $fname [[attribute($loc)]];\n")
+            if from_n > to_n {
+                let swiz = if to_n == 1u32 { "x" } else if to_n == 2u32 { "xy" } else { "xyz" }
+                vals.push("$vexpr.$swiz")
+            } else {
+                let expr: str = "$kind($vexpr"
+                let lane = from_n
+                while lane < to_n {
+                    expr.push(if lane == 3u32 { ", 1" } else { ", 0" })
+                    lane += 1u32
+                }
+                expr.push(")")
+                vals.push(move expr)
+            }
+        } else {
+            fetch.push("    $row\n")
+            vals.push(move vexpr)
+        }
+    }
+    if handled != widths.len() {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    orig.push("};\n")
+    fetch.push("};")
+    let out: str = source[0..tag_pos].clone()
+    out.push(orig)
+    out.push(fetch)
+    let mid_and_tail: str = source[struct_end..source.len()].clone()
+    let replaced = mid_and_tail.replace("StageIn spv_in [[stage_in]]", "pf_fetch_input pf_fetch_data [[stage_in]]")
+    let .Some(bpos) = str_find_opt(replaced, ") {\n") else {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex input layout"))
+    }
+    let joined = std.text.join(vals, ", ")
+    let h1: str = replaced[0..bpos + 4u64]
+    let h2: str = replaced[bpos + 4u64..replaced.len()]
+    out.push(h1)
+    out.push("    const StageIn spv_in = {$joined};\n")
+    out.push(h2)
+    .Ok(move out)
+}
+
+priv fn mvk_insert_default_point_size(source: str) -> Result<str, MvkShaderFailure> {
+    if !source.contains("struct StageOut {\n") {
+        return .Err(mvk_fail_unsupported("unexpected MSL vertex output layout for point list"))
+    }
+    let s1 = source.replace("struct StageOut {\n", "struct StageOut {\n    float pf_mvk_psize [[point_size]];\n")
+    let s2 = s1.replace("    StageOut spv_out{};\n", "    StageOut spv_out{};\n    spv_out.pf_mvk_psize = 1.0f;\n")
+    .Ok(move s2)
+}
+
+priv fn mvk_rewrite_direct_msl(
+    source_in: str,
+    metal_entry: str,
+    bindings: [spirv_msl.ReflectedBinding],
+    slots: MvkDirectSlots,
+    fetch_widths: Map<u32, (u32, u32)>,
+    add_point_size: bool,
+) -> Result<(str, Option<u32>, Vec<(u32, u32)>), MvkShaderFailure> {
+    if source_in.contains("pf_mvk_") || source_in.contains("function_constant") || source_in.contains("spv_desc_") {
+        return .Err(mvk_fail_unsupported("reserved argument adapter identifier or unresolved MSL requirement"))
+    }
+    let uses_sizes = source_in.contains("constant uint* spv_buf_sizes")
+    let tag_to_bind: Map<str, (u32, u32, u8)> = Map.new()
+    let used_set: Set<u64> = Set.new()
+    for i in 0u64..bindings.len() {
+        let rb = bindings[i]
+        let key = u32_pair_key(rb.set, rb.binding)
+        if !slots.entries.contains(key) {
+            return .Err(mvk_fail_compiler("unmapped emitted resource (${rb.set}, ${rb.binding})"))
+        }
+        let kcode: u8 = match rb.kind {
+            .UniformBuffer | .StorageBuffer => 0u8
+            .Texture | .StorageTexture => 1u8
+            .Sampler => 2u8
+        }
+        let tag = mvk_binding_tag(rb.kind, rb.msl_index)
+        if tag_to_bind.contains(tag) {
+            return .Err(mvk_fail_compiler("duplicate emitted MSL binding tag $tag"))
+        }
+        tag_to_bind.insert(move tag, (rb.set, rb.binding, kcode))
+        let _ = used_set.insert(key)
+    }
+    let used_keys = used_set.items_view()
+    let used_bindings: Vec<(u32, u32)> = Vec.with_capacity(used_keys.len())
+    for i in 0u64..used_keys.len() {
+        let k = used_keys[i]
+        used_bindings.push(((k >> 32).to_u32(), (k & 0xFFFF_FFFFu64).to_u32()))
+    }
+    used_bindings.sort_by { a, b =>
+        if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+
+    let (before_raw, sig_prefix, params_str, body_raw) = match mvk_split_entry_sig(source_in, metal_entry) {
+        .Ok(t) => t
+        .Err(e) => return .Err(move e)
+    }
+    let params = str_split_params_top_level(params_str)
+
+    // Case A: Discrete descriptor slots.
+    if slots.arguments.is_none() {
+        let before = move before_raw
+        let body = move body_raw
+        let sizes_buf: Option<u32> = .None
+        if uses_sizes {
+            if slots.limit < 2u32 {
+                return .Err(mvk_fail_unsupported("implicit sizes slot overlaps descriptors or disagrees with MoltenVK"))
+            }
+            let sz_slot = slots.limit - 2u32
+            if mvk_direct_slots_check_sizes(slots, sz_slot) is .Err(e) { return .Err(move e) }
+            sizes_buf = .Some(sz_slot)
+            // 2-phase rewrite of `spv_buf_sizes[old_idx u]` to target discrete buffer slot.
+            for i in 0u64..bindings.len() {
+                let rb = bindings[i]
+                if rb.kind is .UniformBuffer | .StorageBuffer {
+                    let old_tok = "spv_buf_sizes[${rb.msl_index}u]"
+                    let tmp_tok = "pf_mvk_bsz_${rb.msl_index}_"
+                    before = before.replace(old_tok, tmp_tok)
+                    body = body.replace(old_tok, tmp_tok)
+                }
+            }
+            for i in 0u64..bindings.len() {
+                let rb = bindings[i]
+                if rb.kind is .UniformBuffer | .StorageBuffer {
+                    let .Some(ent) = slots.entries.lookup(u32_pair_key(rb.set, rb.binding)) else { continue }
+                    let tmp_tok = "pf_mvk_bsz_${rb.msl_index}_"
+                    let new_tok = "spv_buf_sizes[${ent.buffer}u]"
+                    before = before.replace(tmp_tok, new_tok)
+                    body = body.replace(tmp_tok, new_tok)
+                }
+            }
+        }
+        let out_params: Vec<str> = Vec.with_capacity(params.len())
+        let matched: u64 = 0u64
+        let saw_sizes_param = false
+        for i in 0u64..params.len() {
+            let p = params[i]
+            let .Some(tpos) = str_rfind_opt(p, " [[") else {
+                out_params.push(p.clone())
+                continue
+            }
+            let decl: str = p[0..tpos]
+            let tag: str = p[tpos + 1u64..p.len()]
+            if tag_to_bind.lookup(tag) is .Some((set_i, bind_i, kcode)) {
+                matched += 1u64
+                let .Some(ent) = slots.entries.lookup(u32_pair_key(set_i, bind_i)) else {
+                    return .Err(mvk_fail_compiler("unmapped emitted resource"))
+                }
+                let new_tag = if kcode == 0u8 { "[[buffer(${ent.buffer})]]" }
+                    else if kcode == 1u8 { "[[texture(${ent.texture})]]" }
+                    else { "[[sampler(${ent.sampler})]]" }
+                out_params.push("$decl $new_tag")
+            } else if decl == "constant uint* spv_buf_sizes" && tag.starts_with("[[buffer(") {
+                saw_sizes_param = true
+                let sz_slot = sizes_buf ?? 29u32
+                out_params.push("$decl [[buffer($sz_slot)]]")
+            } else if tag == "[[buffer(0)]]" {
+                if slots.push.is_none() {
+                    return .Err(mvk_fail_compiler("emitted push slot without stage push range"))
+                }
+                out_params.push(p.clone())
+            } else if tag.starts_with("[[buffer(") || tag.starts_with("[[texture(") || tag.starts_with("[[sampler(") {
+                return .Err(mvk_fail_unsupported("unexpected MSL resource tag $tag"))
+            } else {
+                out_params.push(p.clone())
+            }
+        }
+        if matched != bindings.len() || (uses_sizes && !saw_sizes_param) {
+            return .Err(mvk_fail_unsupported("unexpected MSL entry resource parameter list"))
+        }
+        let rebuilt: str = before
+        rebuilt.push(sig_prefix)
+        rebuilt.push(std.text.join(out_params, ", "))
+        rebuilt.push(") {\n")
+        rebuilt.push(body)
+        if add_point_size {
+            rebuilt = match mvk_insert_default_point_size(rebuilt) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(move e)
+            }
+        }
+        rebuilt = match mvk_rewrite_vertex_fetch(rebuilt, fetch_widths) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(move e)
+        }
+        return .Ok((move rebuilt, sizes_buf, move used_bindings))
+    }
+
+    // Case B: Tier-2 argument buffers (matches direct/arguments.rs::emit).
+    let .Some(args) = slots.arguments else {
+        return .Err(mvk_fail_unsupported("unexpected direct argument buffer state"))
+    }
+    let before = move before_raw
+    let body = move body_raw
+    let size_sets_set: Set<u32> = Set.new()
+    if uses_sizes {
+        for i in 0u64..bindings.len() {
+            let rb = bindings[i]
+            if rb.kind is .UniformBuffer | .StorageBuffer {
+                let old_tok = "spv_buf_sizes[${rb.msl_index}u]"
+                if before.contains(old_tok) || body.contains(old_tok) {
+                    let _ = size_sets_set.insert(rb.set)
+                    let tmp_tok = "pf_mvk_bsz_${rb.msl_index}_"
+                    before = before.replace(old_tok, tmp_tok)
+                    body = body.replace(old_tok, tmp_tok)
+                }
+            }
+        }
+        for i in 0u64..bindings.len() {
+            let rb = bindings[i]
+            if rb.kind is .UniformBuffer | .StorageBuffer {
+                let .Some(f) = args.fields.lookup(u32_pair_key(rb.set, rb.binding)) else {
+                    return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+                }
+                let tmp_tok = "pf_mvk_bsz_${rb.msl_index}_"
+                let new_tok = "spv_buf_sizes.pf_mvk_sizes_${rb.set}[${f.buffer}u]"
+                before = before.replace(tmp_tok, new_tok)
+                body = body.replace(tmp_tok, new_tok)
+            }
+        }
+        if size_sets_set.is_empty() || before.contains("spv_buf_sizes[") || body.contains("spv_buf_sizes[") {
+            return .Err(mvk_fail_unsupported("unexpected direct argument buffer sizes reference"))
+        }
+        let sitems = size_sets_set.items_view()
+        let sorted_ss: Vec<u32> = Vec.with_capacity(sitems.len())
+        for i in 0u64..sitems.len() { sorted_ss.push(sitems[i]) }
+        sorted_ss.sort()
+        let tbl: str = "struct pf_mvk_buffer_sizes {\n"
+        for i in 0u64..sorted_ss.len() {
+            tbl.push("    constant uint* pf_mvk_sizes_${sorted_ss[i]};\n")
+        }
+        tbl.push("};\n")
+        before = before.replace("constant uint* spv_buf_sizes", "pf_mvk_buffer_sizes spv_buf_sizes")
+        before = before.replace("using namespace metal;\n\n", "using namespace metal;\n\n$tbl")
+    }
+    let set_fields: Map<u32, Map<u32, str>> = Map.new()
+    let keep: Vec<str> = []
+    let aliases: str = ""
+    let dynamic_used = false
+    let saw_sizes_param = false
+    let matched: u64 = 0u64
+    for i in 0u64..params.len() {
+        let p = params[i]
+        let .Some(tpos) = str_rfind_opt(p, " [[") else {
+            keep.push(p.clone())
+            continue
+        }
+        let decl: str = p[0..tpos]
+        let tag: str = p[tpos + 1u64..p.len()]
+        if tag_to_bind.lookup(tag) is .Some((set_i, bind_i, kcode)) {
+            matched += 1u64
+            let .Some(f) = args.fields.lookup(u32_pair_key(set_i, bind_i)) else {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            let fid = if kcode == 0u8 { f.buffer } else if kcode == 1u8 { f.texture } else { f.sampler }
+            if fid == MVK_SLOT_NONE {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            let .Some(sp) = str_rfind_opt(decl, " ") else {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            let ty: str = decl[0..sp]
+            let name: str = decl[sp + 1u64..decl.len()]
+            let member = "pf_mvk_set_$set_i.pf_mvk_field_$fid"
+            let fty: str = if ty.ends_with("&") {
+                let base: str = ty[0..ty.len() - 1u64]
+                let ptr_expr = match f.dynamic {
+                    .Some(didx) => {
+                        dynamic_used = true
+                        let space = if base.starts_with("constant ") { "constant " }
+                            else if base.starts_with("const device ") { "const device " }
+                            else if base.starts_with("device const ") { "device const " }
+                            else if base.starts_with("device ") { "device " }
+                            else { return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration")) }
+                        "reinterpret_cast<$base*>(reinterpret_cast<${space}uchar*>($member) + pf_mvk_offsets[$didx])"
+                    }
+                    .None => member
+                }
+                aliases.push("    $decl = *$ptr_expr;\n")
+                "$base*"
+            } else if f.dynamic.is_none() && (
+                ty.starts_with("texture") || ty.starts_with("depth")
+                || ty.starts_with("metal::texture") || ty.starts_with("metal::depth")
+                || ty == "sampler" || ty == "metal::sampler"
+            ) {
+                aliases.push("    $ty $name = $member;\n")
+                ty.clone()
+            } else {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            let fmap = match set_fields.remove(set_i) {
+                .Some(m) => move m
+                .None => Map.new()
+            }
+            if fmap.contains(fid) {
+                set_fields.insert(set_i, move fmap)
+                return .Err(mvk_fail_unsupported("duplicate argument buffer field id"))
+            }
+            fmap.insert(fid, move fty)
+            set_fields.insert(set_i, move fmap)
+        } else if decl == "constant uint* spv_buf_sizes" && tag.starts_with("[[buffer(") {
+            saw_sizes_param = true
+        } else if tag == "[[buffer(0)]]" {
+            if slots.push.is_none() {
+                return .Err(mvk_fail_compiler("emitted push slot without stage push range"))
+            }
+            keep.push("$decl [[buffer($MVK_ARGBUF_PUSH_SLOT)]]")
+        } else if tag.starts_with("[[buffer(") || tag.starts_with("[[texture(") || tag.starts_with("[[sampler(") {
+            return .Err(mvk_fail_unsupported("unexpected MSL resource tag $tag"))
+        } else {
+            keep.push(p.clone())
+        }
+    }
+    if matched != bindings.len() || (uses_sizes && !saw_sizes_param) {
+        return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+    }
+    if uses_sizes {
+        let sitems = size_sets_set.items_view()
+        let sorted_ss: Vec<u32> = Vec.with_capacity(sitems.len())
+        for i in 0u64..sitems.len() { sorted_ss.push(sitems[i]) }
+        sorted_ss.sort()
+        let ptrs: Vec<str> = Vec.with_capacity(sorted_ss.len())
+        for i in 0u64..sorted_ss.len() {
+            let si = sorted_ss[i]
+            let .Some(fmap) = set_fields.remove(si) else {
+                return .Err(mvk_fail_unsupported("unexpected direct argument buffer layout or MSL declaration"))
+            }
+            if fmap.contains(0u32) {
+                set_fields.insert(si, move fmap)
+                return .Err(mvk_fail_unsupported("argument buffer slot 0 collision with sizes pointer"))
+            }
+            fmap.insert(0u32, "constant uint*")
+            set_fields.insert(si, move fmap)
+            ptrs.push("pf_mvk_set_$si.pf_mvk_field_0")
+        }
+        let joined_p = std.text.join(ptrs, ", ")
+        aliases.push("    pf_mvk_buffer_sizes spv_buf_sizes = {$joined_p};\n")
+    }
+    if dynamic_used {
+        keep.push("constant uint* pf_mvk_offsets [[buffer(${args.dynamic_slot})]]")
+    }
+    let skeys = set_fields.keys_view()
+    let sorted_sets: Vec<u32> = Vec.with_capacity(skeys.len())
+    for i in 0u64..skeys.len() { sorted_sets.push(skeys[i]) }
+    sorted_sets.sort()
+    let decls: str = ""
+    for i in 0u64..sorted_sets.len() {
+        let si = sorted_sets[i]
+        let .Some(fmap) = set_fields.get_view(si) else { continue }
+        let fkeys = fmap.keys_view()
+        if fkeys.is_empty() { continue }
+        let last: u32 = 0u32
+        for fi in 0u64..fkeys.len() {
+            if fkeys[fi] > last { last = fkeys[fi] }
+        }
+        if last >= 65536u32 {
+            return .Err(mvk_fail_unsupported("argument layout too large to pad"))
+        }
+        decls.push("struct pf_mvk_args_$si {\n")
+        for id in 0u32..=last {
+            let fty = match fmap.get_view(id) {
+                .Some(t) => t.to_owned()
+                .None => "constant void*"
+            }
+            decls.push("    $fty pf_mvk_field_$id [[id($id)]];\n")
+        }
+        decls.push("};\n")
+        keep.push("constant pf_mvk_args_$si& pf_mvk_set_$si [[buffer($si)]]")
+    }
+    let rebuilt: str = before
+    rebuilt.push(decls)
+    rebuilt.push(sig_prefix)
+    if !keep.is_empty() {
+        rebuilt.push("\n  ")
+        rebuilt.push(std.text.join(keep, ",\n  "))
+        rebuilt.push("\n")
+    }
+    rebuilt.push(") {\n")
+    rebuilt.push(aliases)
+    rebuilt.push(body)
+    if add_point_size {
+        rebuilt = match mvk_insert_default_point_size(rebuilt) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(move e)
+        }
+    }
+    rebuilt = match mvk_rewrite_vertex_fetch(rebuilt, fetch_widths) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(move e)
+    }
+    .Ok((move rebuilt, .None, move used_bindings))
+}
+
+/// Compile a whole `MvkProgramRequest` into MoltenVK 1.4 direct-source envelopes
+/// (`0x1996_0412`) in submission order, matching Rust `direct::compile_program`.
+priv fn mvk_compile_program(
+    req: MvkProgramRequest,
+) -> Result<Vec<MvkDirectStage>, MvkShaderFailure> {
+    let sbits: Vec<u32> = Vec.with_capacity(req.stages.len())
+    for i in 0u64..req.stages.len() { sbits.push(req.stages[i].stage) }
+    if mvk_check_request_header(req.driver, sbits.view_of(), !req.sets.is_empty(), req.graphics) is .Err(e) {
+        return .Err(move e)
+    }
+    let out: Vec<MvkDirectStage> = Vec.with_capacity(req.stages.len())
+    let vs_iface: Option<MvkStageInterface> = .None
+    let fs_iface: Option<MvkStageInterface> = .None
+    for i in 0u64..req.stages.len() {
+        let stg = req.stages[i]
+        let (kind, model): (shader_types.ShaderStage, u32) = if stg.stage == MVK_STAGE_VERTEX {
+            (.Vertex, spirv_decode.ExecutionModel.VERTEX)
+        } else if stg.stage == MVK_STAGE_FRAGMENT {
+            (.Fragment, spirv_decode.ExecutionModel.FRAGMENT)
+        } else if stg.stage == MVK_STAGE_COMPUTE {
+            (.Compute, spirv_decode.ExecutionModel.GL_COMPUTE)
+        } else {
+            return .Err(mvk_fail_unsupported("direct stage ${stg.stage}"))
+        }
+        let (opt_words, rewrites) = match mvk_optimize_spirv(stg.words.view_of(), kind, stg.entry) {
+            .Ok(r) => r
+            .Err(e) => return .Err(move e)
+        }
+        let frozen = match mvk_check_and_freeze_spec(opt_words.view_of(), stg.specialization.view_of()) {
+            .Ok(w) => move w
+            .Err(e) => return .Err(move e)
+        }
+        let spv_info = match mvk_collect_spv_info(frozen.view_of(), model, stg.entry) {
+            .Ok(si) => move si
+            .Err(e) => return .Err(move e)
+        }
+        if spv_info.has_draw_params_cap && spv_info.has_draw_index_builtin {
+            return .Err(mvk_fail_unsupported("direct stage builtin DrawIndex"))
+        }
+        let slots = match mvk_direct_slots_new(req.driver, req.sets.view_of(), req.pushes.view_of(), req.graphics, stg.stage) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(move e)
+        }
+        let iface = match mvk_validate_stage_io_and_resources(spv_info, stg.stage, req.graphics, slots) {
+            .Ok(io) => move io
+            .Err(e) => return .Err(move e)
+        }
+        let wg_override: Option<[u32; 3]> = if stg.stage == MVK_STAGE_COMPUTE { spv_info.wg_size_builtin } else { .None }
+        let strip_dp = spv_info.has_draw_params_cap && !spv_info.has_draw_index_builtin
+        let patched_words = mvk_patch_spv_for_spirv_msl(frozen.view_of(), spv_info.entry_id, wg_override, strip_dp)
+        let opts = spirv_msl.TranslateOptions {
+            entry_point: .Some(stg.entry.clone())
+            msl_version: MVK_MSL_VERSION_3_1
+            flip_vertex_y: stg.stage == MVK_STAGE_VERTEX && req.driver.flip_y
+            clamp_vertex_depth: false
+            push_constant_buffer_index: 0u32
+            binding_map: []
+        }
+        let translated = match (try spirv_msl.translate(patched_words.view_of(), opts)) {
+            .Ok(t) => move t
+            .Err(e) => return .Err(mvk_fail_compiler(e.message()))
+        }
+        if translated.stage != kind || translated.entry_point.is_empty() {
+            return .Err(mvk_fail_compiler("invalid direct MSL entry or stage mismatch"))
+        }
+        let add_psize = stg.stage == MVK_STAGE_VERTEX && !iface.has_point_size
+            && (match req.graphics { .Some(g) => g.topology == 0u32, .None => false })
+        let (msl_src, sizes_buffer, used_bindings) = match mvk_rewrite_direct_msl(
+            translated.msl, translated.entry_point, translated.bindings.view_of(), slots, iface.fetch_widths, add_psize,
+        ) {
+            .Ok(t) => t
+            .Err(e) => return .Err(move e)
+        }
+        let used_attrs: Vec<u32> = if stg.stage == MVK_STAGE_VERTEX {
+            let akeys = iface.inputs.keys_view()
+            let av: Vec<u32> = Vec.with_capacity(akeys.len())
+            for ai in 0u64..akeys.len() { av.push(akeys[ai]) }
+            av.sort()
+            move av
+        } else {
+            []
+        }
+        let wg: Option<[u32; 3]> = if stg.stage == MVK_STAGE_COMPUTE {
+            match wg_override {
+                .Some(w) => .Some(w)
+                .None => .Some([translated.workgroup_size.0, translated.workgroup_size.1, translated.workgroup_size.2])
+            }
+        } else {
+            .None
+        }
+        let dinfo = MvkDirectInfo {
+            metal_entry: translated.entry_point
+            workgroup: wg
+            sizes_buffer
+            used_bindings: move used_bindings
+            used_attributes: move used_attrs
+            rewrites
+        }
+        if mvk_driver_bindings(req, i, dinfo) is .Err(e) { return .Err(move e) }
+        let env_words = match mvk_pack_msl_source_envelope(msl_src) {
+            .Ok(w) => move w
+            .Err(e) => return .Err(move e)
+        }
+        if stg.stage == MVK_STAGE_VERTEX { vs_iface = .Some(move iface) }
+        else if stg.stage == MVK_STAGE_FRAGMENT { fs_iface = .Some(move iface) }
+        out.push(MvkDirectStage { words: move env_words, info: move dinfo })
+    }
+    if vs_iface is .Some(v) && fs_iface is .Some(f) {
+        if mvk_link_interfaces(v, f) is .Err(e) { return .Err(move e) }
+    }
+    .Ok(move out)
+}

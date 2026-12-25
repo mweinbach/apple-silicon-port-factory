@@ -22,6 +22,7 @@ priv const MVK_STAGE_COMPUTE: u32 = 0x20u32
 priv const MVK_PATCH_SET_MODULE: u64 = 1u64
 priv const MVK_PATCH_SET_NAME: u64 = 2u64
 priv const MVK_PATCH_SET_INLINE_SPV: u64 = 4u64
+priv const MVK_PATCH_CLEAR_SPEC_AND_PNEXT: u64 = 8u64
 
 priv const MVK_STYPE_PIPELINE_STAGE_CI: u32 = 18u32
 priv const MVK_STYPE_PIPELINE_FEEDBACK_CI: u32 = 1_000_192_000u32
@@ -314,9 +315,9 @@ priv fn mvk_layout_mixed(
     .Ok((move comp, move frag))
 }
 
-@derive(Copy, Eq)
 priv struct MvkRenderPassDesc {
     pub legacy_simple: bool
+    pub subpasses: Vec<Result<MvkSubpassAttachments, MvkShaderFailure>>
 }
 
 priv struct MvkTrackedSlot<T> {
@@ -368,6 +369,9 @@ priv fn tracked_remove<T>(
 
 priv struct MvkShaderState {
     pub policy: VulkanShaderPolicy
+    pub shader_target: Option<str>
+    pub shader_build: Option<str>
+    pub opened_store: Option<Result<MvkOpenedStore, MvkShaderFailure>>
     pub instance_abis: Map<u64, Option<MoltenVkDriverAbi>>
     pub descriptor_access: Map<u64, Result<(), MvkShaderFailure>>
     pub modules: Map<u64, Map<u64, MvkTrackedSlot<Vec<u32>>>>
@@ -379,6 +383,9 @@ priv struct MvkShaderState {
 priv fn mvk_shader_state_default_off() -> MvkShaderState {
     MvkShaderState {
         policy: VulkanShaderPolicy.default_off()
+        shader_target: .None
+        shader_build: .None
+        opened_store: .None
         instance_abis: Map.new()
         descriptor_access: Map.new()
         modules: Map.new()
@@ -574,45 +581,7 @@ priv fn mvk_parse_pipeline_layout(
 }
 
 priv fn mvk_parse_render_pass(ci_va: u64) -> Result<MvkRenderPassDesc, MvkShaderFailure> needs { port_guest_mem.GuestMemSys } {
-    if !guest_range_ok(ci_va, 48u64) { return .Err(mvk_fail_invalid("null render pass")) }
-    let ty = port_guest_mem.GuestMemSys.rd_u32(ci_va)
-    let pnext = port_guest_mem.GuestMemSys.rd_u64(ci_va + 8u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(ci_va + 16u64)
-    if (ty != 38u32 && ty != MVK_STYPE_RENDER_PASS_2) || pnext != 0u64 || flags != 0u32 {
-        return .Err(mvk_fail_unsupported("render pass flags or chain"))
-    }
-    if ty != 38u32 {
-        return .Ok(MvkRenderPassDesc { legacy_simple: false })
-    }
-    let att_cnt = port_guest_mem.GuestMemSys.rd_u32(ci_va + 20u64)
-    let p_atts = port_guest_mem.GuestMemSys.rd_u64(ci_va + 24u64)
-    let sub_cnt = port_guest_mem.GuestMemSys.rd_u32(ci_va + 32u64)
-    let p_subs = port_guest_mem.GuestMemSys.rd_u64(ci_va + 40u64)
-    if att_cnt != 1u32 || sub_cnt != 1u32 {
-        return .Ok(MvkRenderPassDesc { legacy_simple: false })
-    }
-    if !guest_range_ok(p_atts, 36u64) || !guest_range_ok(p_subs, 56u64) {
-        return .Err(mvk_fail_invalid("null render pass attachment or subpass"))
-    }
-    let s_flags = port_guest_mem.GuestMemSys.rd_u32(p_subs)
-    let s_bp = port_guest_mem.GuestMemSys.rd_u32(p_subs + 4u64)
-    let s_in = port_guest_mem.GuestMemSys.rd_u32(p_subs + 8u64)
-    let s_col = port_guest_mem.GuestMemSys.rd_u32(p_subs + 24u64)
-    let s_pcol = port_guest_mem.GuestMemSys.rd_u64(p_subs + 32u64)
-    let s_pres = port_guest_mem.GuestMemSys.rd_u64(p_subs + 40u64)
-    let s_pdep = port_guest_mem.GuestMemSys.rd_u64(p_subs + 48u64)
-    if s_flags != 0u32 || s_bp != 0u32 || s_in != 0u32 || s_col != 1u32
-        || s_pres != 0u64 || s_pdep != 0u64 || !guest_range_ok(s_pcol, 8u64)
-    {
-        return .Ok(MvkRenderPassDesc { legacy_simple: false })
-    }
-    let att_idx = port_guest_mem.GuestMemSys.rd_u32(s_pcol)
-    if att_idx != 0u32 {
-        return .Ok(MvkRenderPassDesc { legacy_simple: false })
-    }
-    let fmt = port_guest_mem.GuestMemSys.rd_u32(p_atts + 4u64)
-    let samples = port_guest_mem.GuestMemSys.rd_u32(p_atts + 8u64)
-    .Ok(MvkRenderPassDesc { legacy_simple: samples == 1u32 && mvk_color_format_simple(fmt) })
+    mvk_parse_render_pass_full(ci_va)
 }
 
 priv fn mvk_shaders_on_instance_created(
@@ -957,11 +926,12 @@ priv struct MvkPreparedPipeline {
     pub temp_modules: Vec<u64>
     pub patches: Vec<MvkStagePatch>
     pub reports: Vec<str>
+    pub store_req: Option<(MvkProgramRequest, bool)>
     pub driver_error: Option<i32>
 }
 
 priv fn mvk_prepared_pipeline_empty() -> MvkPreparedPipeline {
-    MvkPreparedPipeline { temp_modules: [], patches: [], reports: [], driver_error: .None }
+    MvkPreparedPipeline { temp_modules: [], patches: [], reports: [], store_req: .None, driver_error: .None }
 }
 
 priv fn mvk_destroy_temp_modules(
@@ -1170,16 +1140,9 @@ priv fn mvk_lookup_mixed_layout(
     }
 }
 
-priv fn mvk_prepare_whole_stub(st: MvkShaderState, target: VulkanShaderTarget) -> MvkShaderFailure {
-    if target == .CacheOnly && st.policy.store_dir.is_none() {
-        return mvk_fail_compiler("Vulkan store: set PORT_VULKAN_SHADER_STORE to a directory")
-    }
-    mvk_fail_unsupported("whole-program direct MSL / store replay not yet implemented in MoltenVK bridge")
-}
-
 priv fn mvk_prepare_compute(
     driver: MoltenVkDriver,
-    st: MvkShaderState,
+    mut st: MvkShaderState,
     target: VulkanShaderTarget,
     device: u64,
     create_mod_fn: u64,
@@ -1187,7 +1150,7 @@ priv fn mvk_prepare_compute(
     index: u64,
     ci_va: u64,
     mut prep: MvkPreparedPipeline,
-) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys, MoltenVkSys, VulkanStoreFs } {
     if mvk_check_pipeline_header(ci_va, false) is .Err(e) { return .Err(move e) }
     let stage_va = ci_va + 24u64
     if port_guest_mem.GuestMemSys.rd_u32(stage_va + 20u64) != MVK_STAGE_COMPUTE {
@@ -1195,7 +1158,10 @@ priv fn mvk_prepare_compute(
     }
     let layout_h = port_guest_mem.GuestMemSys.rd_u64(ci_va + 72u64)
     if target.is_whole() {
-        return .Err(mvk_prepare_whole_stub(st, target))
+        let svas: [u64; 1] = [stage_va]
+        return mvk_prepare_whole_program(
+            driver, mut st, target, device, create_mod_fn, create_pipe_fn, index, layout_h, svas, .None, mut prep,
+        )
     }
     let plan_opt: Option<MvkMixedLayout> = if target == .MixedMsl {
         let (comp, _, has_sets) = match mvk_lookup_mixed_layout(st, device, layout_h) {
@@ -1214,7 +1180,7 @@ priv fn mvk_prepare_compute(
 
 priv fn mvk_prepare_graphics(
     driver: MoltenVkDriver,
-    st: MvkShaderState,
+    mut st: MvkShaderState,
     target: VulkanShaderTarget,
     device: u64,
     create_mod_fn: u64,
@@ -1222,7 +1188,7 @@ priv fn mvk_prepare_graphics(
     index: u64,
     ci_va: u64,
     mut prep: MvkPreparedPipeline,
-) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+) -> Result<(), MvkShaderFailure> needs { port_guest_mem.GuestMemSys, MoltenVkSys, VulkanStoreFs } {
     let rendering_va = match mvk_check_pipeline_header(ci_va, true) {
         .Ok(r) => r
         .Err(e) => return .Err(move e)
@@ -1235,7 +1201,27 @@ priv fn mvk_prepare_graphics(
         return .Err(mvk_fail_unsupported("expected vertex or vertex/fragment stages"))
     }
     if target.is_whole() {
-        return .Err(mvk_prepare_whole_stub(st, target))
+        let s0 = p_stages
+        let b0 = port_guest_mem.GuestMemSys.rd_u32(s0 + 20u64)
+        let combo_ok = if scount == 1u32 {
+            b0 == MVK_STAGE_VERTEX
+        } else {
+            let b1 = port_guest_mem.GuestMemSys.rd_u32(p_stages + 48u64 + 20u64)
+            (b0 == MVK_STAGE_VERTEX && b1 == MVK_STAGE_FRAGMENT)
+                || (b0 == MVK_STAGE_FRAGMENT && b1 == MVK_STAGE_VERTEX)
+        }
+        if !combo_ok {
+            return .Err(mvk_fail_unsupported("graphics stage combination"))
+        }
+        let gstate = match mvk_parse_whole_graphics_state(st, device, ci_va, rendering_va) {
+            .Ok(g) => move g
+            .Err(e) => return .Err(move e)
+        }
+        let layout_h = port_guest_mem.GuestMemSys.rd_u64(ci_va + 104u64)
+        let svas: Vec<u64> = if scount == 1u32 { [s0] } else { [s0, p_stages + 48u64] }
+        return mvk_prepare_whole_program(
+            driver, mut st, target, device, create_mod_fn, create_pipe_fn, index, layout_h, svas.view_of(), .Some(move gstate), mut prep,
+        )
     }
     if scount == 2u32 {
         let raster_va = port_guest_mem.GuestMemSys.rd_u64(ci_va + 64u64)
@@ -1319,7 +1305,7 @@ priv fn mvk_handle_create_pipelines(
     count: u32,
     infos_va: u64,
     out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MoltenVkSys, VulkanStoreFs } {
     let cnt_u64 = count.to_u64()
     let stride: u64 = if graphics { 144u64 } else { 96u64 }
     if device == 0u64 || (cnt_u64 > 0u64 && (infos_va == 0u64 || out_va == 0u64)) {
@@ -1361,13 +1347,15 @@ priv fn mvk_handle_create_pipelines(
     let all_temp_mods: Vec<u64> = []
     let all_patches: Vec<MvkStagePatch> = []
     let all_reports: Vec<(u64, str)> = []
+    let store_reqs: Vec<MvkProgramRequest> = []
+    let store_replay: Option<bool> = .None
     for idx in 0u64..cnt_u64 {
         let ci_va = infos_va + idx * stride
         let prep = mvk_prepared_pipeline_empty()
         let res = if graphics {
-            mvk_prepare_graphics(mvk.driver, mvk.shaders, target, device, create_mod_fn, create_pipe_fn, idx, ci_va, mut prep)
+            mvk_prepare_graphics(mvk.driver, mut mvk.shaders, target, device, create_mod_fn, create_pipe_fn, idx, ci_va, mut prep)
         } else {
-            mvk_prepare_compute(mvk.driver, mvk.shaders, target, device, create_mod_fn, create_pipe_fn, idx, ci_va, mut prep)
+            mvk_prepare_compute(mvk.driver, mut mvk.shaders, target, device, create_mod_fn, create_pipe_fn, idx, ci_va, mut prep)
         }
         if res is .Err(reason) {
             mvk_destroy_temp_modules(destroy_mod_fn, device, prep.temp_modules.view_of())
@@ -1382,6 +1370,10 @@ priv fn mvk_handle_create_pipelines(
         }
         for k in 0u64..prep.temp_modules.len() { all_temp_mods.push(prep.temp_modules[k]) }
         for k in 0u64..prep.reports.len() { all_reports.push((idx, prep.reports[k].clone())) }
+        if prep.store_req is .Some((sreq, srep)) {
+            if store_replay.is_none() { store_replay = .Some(srep) }
+            store_reqs.push(move sreq)
+        }
         while !prep.patches.is_empty() {
             if (try prep.patches.pop()) is .Ok(pt) { all_patches.push(move pt) }
         }
@@ -1441,6 +1433,22 @@ priv fn mvk_handle_create_pipelines(
         mvk_log_shader_line(
             "PORT_VK_SHADER submitted index=$ridx pipeline=$h_hex batch_result=$status ${all_reports[i].1}\n",
         )
+    }
+    if status == vulkan_types.VK_SUCCESS {
+        let all_non_null = for i in 0u64..cnt_u64 {
+            if out_buf[i] == 0u64 { break false }
+        } else {
+            true
+        }
+        if all_non_null {
+            if store_replay is .Some(is_replay) {
+                if store_reqs.len() != cnt_u64 {
+                    mvk_log_shader_line("PORT_VK_STORE incomplete batch bookkeeping\n")
+                } else {
+                    mvk_record_whole_batch_linked(mut mvk.shaders, store_reqs.view_of(), is_replay)
+                }
+            }
+        }
     }
     mvk_destroy_temp_modules(destroy_mod_fn, device, all_temp_mods.view_of())
     vk_ret(status)

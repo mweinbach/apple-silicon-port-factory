@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `std.sys.Fs`-backed `win32_vulkan.VulkanStoreFs` layer for `port-runner`.
+///
+/// Enforces bounded no-follow reads, symlink rejection, atomic writes, and
+/// path-traversal (`..` / NUL) rejection so `win32-vulkan` stays strictly
+/// `caps: []` and zero `port-metal4`/`objc2` types leak into `win32-vulkan`.
+namespace port_runner
+
+priv fn map_vk_store_io_err(e: std.sys.IoError) -> win32_vulkan.VulkanStoreFsError {
+    match e.kind {
+        .NotFound => .NotFound { message: std.text.show(e) }
+        .Exists => .AlreadyExists { message: std.text.show(e) }
+        .NotDir => .NotADirectory { message: std.text.show(e) }
+        _ => .Io { message: std.text.show(e) }
+    }
+}
+
+priv fn check_vk_store_path(p: str) fails { win32_vulkan.VulkanStoreFsError } {
+    if win32_vulkan.mvk_validate_store_root(p) is .Err(err) {
+        fail move err
+    }
+}
+
+/// Host filesystem layer backing `PORT_VULKAN_SHADER_STORE` inside `port-runner`.
+priv layer RunnerVulkanStoreFs: win32_vulkan.VulkanStoreFs needs { std.sys.Fs, port_metal4.Metal4Ffi } {
+    fn is_available() -> bool {
+        true
+    }
+
+    fn make_dir_all(dir: str) fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(dir)?
+        if (try std.sys.Fs.lstat(dir)) is .Ok(st) {
+            if st.kind == .Dir {
+                return
+            }
+            fail .NotADirectory { message: "expected a directory at $dir" }
+        }
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+        let st = try { std.sys.Fs.lstat(dir)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+        if st.kind != .Dir {
+            fail .NotADirectory { message: "expected a directory at $dir" }
+        }
+    }
+
+    fn is_dir_nofollow(dir: str) -> bool fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(dir)?
+        match (try std.sys.Fs.lstat(dir)) {
+            .Ok(st) => st.kind == .Dir
+            .Err(_) => false
+        }
+    }
+
+    fn exists_nofollow(target: str) -> bool fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(target)?
+        (try std.sys.Fs.lstat(target)).is_ok()
+    }
+
+    fn read_file(target: str, max_bytes: u64) -> Vec<u8> fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(target)?
+        let cap = if max_bytes > win32_vulkan.MVK_STORE_MAX_BLOB_BYTES {
+            win32_vulkan.MVK_STORE_MAX_BLOB_BYTES
+        } else {
+            max_bytes
+        }
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(target, cap)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+        std.bytes.Bytes.into_vec(move bytes)
+    }
+
+    fn write_file_atomic(target: str, bytes: [u8]) fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(target)?
+        if bytes.len() > win32_vulkan.MVK_STORE_MAX_BLOB_BYTES {
+            fail .TooLarge { message: "Vulkan store object exceeds 64 MiB limit" }
+        }
+        if (try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind != .File {
+            fail .InvalidPath { message: "refusing to overwrite non-regular file $target" }
+        }
+        try { std.sys.Fs.write_atomic(target, bytes)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+    }
+
+    fn list_dir(dir: str) -> Vec<win32_vulkan.VulkanStoreDirEntry> fails { win32_vulkan.VulkanStoreFsError } {
+        check_vk_store_path(dir)?
+        let st = try { std.sys.Fs.lstat(dir)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+        if st.kind != .Dir {
+            fail .NotADirectory { message: "expected a directory at $dir" }
+        }
+        let raw = try { std.sys.Fs.list(dir)? } catch {
+            e => fail map_vk_store_io_err(e)
+        }
+        let out: Vec<win32_vulkan.VulkanStoreDirEntry> = Vec.with_capacity(raw.len())
+        for i in 0u64..raw.len() {
+            let ent = raw[i]
+            out.push(win32_vulkan.VulkanStoreDirEntry {
+                name: ent.name.clone()
+                is_file: ent.kind == .File
+                is_dir: ent.kind == .Dir
+                is_symlink: ent.kind == .Symlink
+            })
+        }
+        out
+    }
+
+    fn host_os_version() -> Option<(u16, u16)> {
+        let v = port_metal4.os_version()
+        if v.x == 0u32 {
+            return .None
+        }
+        .Some((v.x.to_u16(), v.y.to_u16()))
+    }
+}
