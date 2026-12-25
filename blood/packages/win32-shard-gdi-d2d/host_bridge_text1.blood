@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveHost` v2 host bridge layer for `win32_t3_text_ui_1` (slot `0xAE`).
+namespace win32_shard_gdi_d2d
+
+priv const TU1_SLOT: u64 = 0xAEu64
+priv const TU1_GMEM_INVALID_HANDLE: u32 = 0x8000u32
+priv const TU1_MEM_COMMIT: u32 = 0x1000u32
+priv const TU1_GDI_ERROR: u32 = 0xFFFF_FFFFu32
+priv const TU1_WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+priv const TU1_CBM_INIT: u64 = 4u64
+
+priv fn tu1_stage_rect(dst: u64, r: win32_t3_text_ui_1.Rect) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(dst + 0u64, r.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 4u64, r.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 8u64, r.right.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(dst + 12u64, r.bottom.cast_unsigned())
+}
+
+priv fn tu1_read_rect(src: u64) -> win32_t3_text_ui_1.Rect needs { port_guest_mem.GuestMemSys } {
+    win32_t3_text_ui_1.Rect {
+        left: port_guest_mem.GuestMemSys.rd_u32(src + 0u64).cast_signed(),
+        top: port_guest_mem.GuestMemSys.rd_u32(src + 4u64).cast_signed(),
+        right: port_guest_mem.GuestMemSys.rd_u32(src + 8u64).cast_signed(),
+        bottom: port_guest_mem.GuestMemSys.rd_u32(src + 12u64).cast_signed(),
+    }
+}
+
+priv fn tu1_create_dialog_va(
+    instance: u64,
+    template_va: u64,
+    owner: u64,
+    proc_va: u64,
+    init_param: i64,
+) -> win32_t3_text_ui_1.CreatedDialog needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if template_va == 0u64 { return win32_t3_text_ui_1.CreatedDialog {} }
+    let a: [u64; 5] = [instance, template_va, owner, proc_va, init_param.cast_unsigned()]
+    let hwnd = gd_call_dll_other(TU1_SLOT, "user32.dll", "CreateDialogIndirectParamW", a) ?? 0u64
+    // Leave `init_dispatched = false` so `comdlg_find` initializes its entry if
+    // the synchronous `WM_INITDIALOG` callback bounced on slot `0xAE` re-entrancy.
+    win32_t3_text_ui_1.CreatedDialog { hwnd, init_wparam: 0u64, init_dispatched: false }
+}
+
+/// Live `WaveHost` v2 layer for `win32_t3_text_ui_1.Win32T3TextUi1Host` (slot `0xAE`).
+priv layer WaveWin32T3TextUi1Host: win32_t3_text_ui_1.Win32T3TextUi1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        gd_probe(addr, len, write)
+    }
+    fn accessible_host_end(addr: u64, write: bool) -> Option<u64> {
+        if addr == 0u64 { return .None }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION)
+        req.a0 = addr
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            return .None
+        }
+        let state = gd_lo32(rep.r2)
+        if state != TU1_MEM_COMMIT || rep.r1 == 0u64 { return .None }
+        let prot = gd_lo32(rep.r2 >> 32u64) & 0xFFu32
+        if write && prot != 0x04u32 && prot != 0x08u32 && prot != 0x40u32 && prot != 0x80u32 {
+            return .None
+        }
+        if !write && prot == 0x01u32 { return .None }
+        let .Ok(end_va) = try std.u64.checked_add(rep.r0, rep.r1) else { return .None }
+        if end_va >= addr { .Some(end_va) } else { .None }
+    }
+    fn process_heap_alloc_zero(bytes: u64) -> u64 {
+        gd_heap_alloc_opt(bytes, true) ?? 0u64
+    }
+    fn process_heap_free(ptr: u64) -> bool {
+        gd_heap_free(ptr)
+    }
+    fn global_is_handle(handle: u64) -> bool {
+        if handle == 0u64 { return false }
+        let a: [u64; 1] = [handle]
+        match gd_call_dll("kernel32.dll", "GlobalFlags", a) {
+            .Some(r) => gd_lo32(r) != TU1_GMEM_INVALID_HANDLE
+            .None => false
+        }
+    }
+    fn global_lock(handle: u64) -> u64 {
+        gd_global_lock_opt(handle) ?? 0u64
+    }
+    fn global_unlock(handle: u64) {
+        let _ = gd_global_unlock(handle)
+    }
+    fn global_size(handle: u64) -> u64 {
+        if handle == 0u64 { return 0u64 }
+        let a: [u64; 1] = [handle]
+        gd_call_dll("kernel32.dll", "GlobalSize", a) ?? 0u64
+    }
+    fn kernel32_create_event_w(manual_reset: bool, initial_state: bool) -> u64 {
+        let a: [u64; 4] = [
+            0u64,
+            if manual_reset { 1u64 } else { 0u64 },
+            if initial_state { 1u64 } else { 0u64 },
+            0u64,
+        ]
+        gd_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, a) ?? 0u64
+    }
+    fn kernel32_set_event(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        (gd_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, a) ?? 0u64) != 0u64
+    }
+    fn kernel32_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+        let a: [u64; 2] = [handle, timeout_ms.to_u64()]
+        gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) ?? TU1_WAIT_FAILED.to_u64())
+    }
+    fn kernel32_close_handle(handle: u64) -> bool {
+        let a: [u64; 1] = [handle]
+        (gd_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, a) ?? 0u64) != 0u64
+    }
+
+    fn has_loader() -> bool {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_ENUM_MODULES)
+        req.subop = 2u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
+    }
+    fn module_get_handle(name: str) -> u64 {
+        let raw = std.bytes.of_str(name)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_GET_MODULE)
+        req.subop = 4u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        if port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK {
+            rep.r0
+        } else {
+            0u64
+        }
+    }
+    fn module_find_resource_w(hmod: u64, name_or_id: u64, res_type: u64) -> u64 {
+        let a: [u64; 3] = [hmod, name_or_id, res_type]
+        gd_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 2u64, a) ?? 0u64
+    }
+    fn module_find_resource_a(hmod: u64, name_or_id: u64, res_type: u64) -> u64 {
+        let a: [u64; 3] = [hmod, name_or_id, res_type]
+        gd_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 3u64, a) ?? 0u64
+    }
+    fn module_load_resource(hmod: u64, hres: u64) -> u64 {
+        let a: [u64; 2] = [hmod, hres]
+        gd_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 4u64, a) ?? 0u64
+    }
+    fn module_sizeof_resource(hmod: u64, hres: u64) -> u32 {
+        let a: [u64; 2] = [hmod, hres]
+        gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 6u64, a) ?? 0u64)
+    }
+    fn module_lock_resource(hmem: u64) -> u64 {
+        let a: [u64; 1] = [hmem]
+        gd_fwd(port_wave_abi.WAVE_OP_LOADER_RESOURCE_OP, 5u64, a) ?? 0u64
+    }
+
+    fn can_invoke_guest_hooks() -> bool {
+        gd_can_invoke_guest()
+    }
+    fn call_guest8(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        gd_call_va(target, a)
+    }
+    fn com_add_ref(obj: u64) -> u32 {
+        let empty: [u64; 0] = []
+        gd_lo32(gd_com_call_slot(obj, 1u64, empty) ?? 0u64)
+    }
+    fn com_release(obj: u64) -> u32 {
+        let empty: [u64; 0] = []
+        gd_lo32(gd_com_call_slot(obj, 2u64, empty) ?? 0u64)
+    }
+    fn com_query_interface(obj: u64, iid: win32_t3_text_ui_1.Guid16) -> Option<u64> {
+        let .Some(sc) = gd_scratch_alloc(24u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let iid_va = sc.addr
+        let out_va = sc.addr + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(iid_va + 0u64, iid.lo)
+        port_guest_mem.GuestMemSys.wr_u64(iid_va + 8u64, iid.hi)
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let a: [u64; 2] = [iid_va, out_va]
+        let hr = gd_lo_i32(gd_com_call_slot(obj, 0u64, a)?)
+        if hr < 0i32 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u64(out_va)) }
+    }
+    fn com_call_slot(obj: u64, slot: u32, args: [u64]) -> Option<u64> {
+        gd_com_call_slot(obj, slot.to_u64(), args)
+    }
+
+    fn advapi32_reg_enum_dwords(
+        root: u64,
+        subkey: str,
+    ) -> Option<Vec<win32_t3_text_ui_1.RegDwordEntry>> {
+        let hkey = gd_reg_open(root, subkey, 0x20019u32).ok()?
+        defer { let _ = gd_reg_close(hkey) }
+        let name_cap_u16: u64 = 1024u64
+        let .Some(sc) = gd_scratch_alloc(32u64 + name_cap_u16 * 2u64 + 16u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let cch_va = sc.addr + 0u64
+        let type_va = sc.addr + 4u64
+        let cb_va = sc.addr + 8u64
+        let data_va = sc.addr + 16u64
+        let name_va = sc.addr + 32u64
+        let out: Vec<win32_t3_text_ui_1.RegDwordEntry> = Vec.with_capacity(8u64)
+        for idx in 0u64..4096u64 {
+            port_guest_mem.GuestMemSys.wr_u32(cch_va, name_cap_u16.to_u32())
+            port_guest_mem.GuestMemSys.wr_u32(type_va, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(cb_va, 16u32)
+            port_guest_mem.GuestMemSys.wr_u32(data_va, 0u32)
+            let a: [u64; 8] = [hkey, idx, name_va, cch_va, 0u64, type_va, data_va, cb_va]
+            let rc = gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_REG_ENUM_VALUE, 0u64, a)?)
+            if rc == 259u32 { break } // ERROR_NO_MORE_ITEMS
+            if rc == 234u32 { continue } // larger than 16 bytes (not REG_DWORD) or long name
+            if rc != 0u32 { return .None }
+            let ty = port_guest_mem.GuestMemSys.rd_u32(type_va)
+            let cb = port_guest_mem.GuestMemSys.rd_u32(cb_va)
+            if ty == 4u32 && cb == 4u32 {
+                let cch = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cch_va).to_u64(), name_cap_u16 - 1u64)
+                port_guest_mem.GuestMemSys.wr_u16(name_va + cch * 2u64, 0u16)
+                if (try win32_rt_base.read_wstr_u16_lossy(name_va, cch + 1u64)) is .Ok(nm) {
+                    out.push(win32_t3_text_ui_1.RegDwordEntry {
+                        name: move nm,
+                        value: port_guest_mem.GuestMemSys.rd_u32(data_va),
+                    })
+                }
+            }
+        }
+        .Some(move out)
+    }
+    fn advapi32_reg_set_dword(root: u64, subkey: str, value_name: str, value: u32) -> bool {
+        let .Ok(hkey) = gd_reg_create(root, subkey, 0x20006u32) else { return false }
+        defer { let _ = gd_reg_close(hkey) }
+        let buf: [u8; 4] = [
+            (value & 0xFFu32).to_u8(),
+            ((value >> 8u32) & 0xFFu32).to_u8(),
+            ((value >> 16u32) & 0xFFu32).to_u8(),
+            ((value >> 24u32) & 0xFFu32).to_u8(),
+        ]
+        gd_reg_set(hkey, value_name, 4u32, buf) == 0u32
+    }
+    fn advapi32_register_service_ctrl_handler_ex_w(
+        service_name: str,
+        handler_va: u64,
+        context: u64,
+    ) -> u64 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(service_name)
+        let .Some(sc) = gd_scratch_alloc(raw.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, raw.view_of()) { return 0u64 }
+        let a: [u64; 3] = [sc.addr, handler_va, context]
+        gd_call_dll("advapi32.dll", "RegisterServiceCtrlHandlerExW", a) ?? 0u64
+    }
+    fn advapi32_set_service_status(
+        service_handle: u64,
+        status: win32_t3_text_ui_1.ServiceStatus,
+    ) -> bool {
+        let .Some(sc) = gd_scratch_alloc(28u64) else { return false }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, status.service_type)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, status.current_state)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, status.controls_accepted)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, status.win32_exit_code)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 16u64, status.service_specific_exit_code)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 20u64, status.check_point)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 24u64, status.wait_hint)
+        let a: [u64; 2] = [service_handle, sc.addr]
+        (gd_call_dll("advapi32.dll", "SetServiceStatus", a) ?? 0u64) != 0u64
+    }
+
+    fn multi_byte_to_wide_char(
+        codepage: u32,
+        flags: u32,
+        src_va: u64,
+        src_len: i32,
+        dst_va: u64,
+        dst_len: i32,
+    ) -> i32 {
+        let a: [u64; 6] = [
+            codepage.to_u64(),
+            flags.to_u64(),
+            src_va,
+            gd_i32_u64(src_len),
+            dst_va,
+            gd_i32_u64(dst_len),
+        ]
+        gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, a) ?? 0u64)
+    }
+
+    fn set_commdlg_extended_error(_code: u32) {
+        // No setter export in `win32_system_misc` or `WaveHost` v2.
+    }
+    fn user32_def_window_proc_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 6u64, a) ?? 0u64).cast_signed()
+    }
+    fn user32_register_window_message_w(name: str) -> u32 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = gd_scratch_alloc(raw.len()) else { return 0u32 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, raw.view_of()) { return 0u32 }
+        let a: [u64; 1] = [sc.addr]
+        gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 4u64, a) ?? 0u64)
+    }
+    fn user32_get_class_wndproc(name: str) -> u64 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(name)
+        let .Some(sc) = gd_scratch_alloc(80u64 + raw.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        let wcx_va = sc.addr
+        let name_va = sc.addr + 80u64
+        port_guest_mem.GuestMemSys.wr_u32(wcx_va, 80u32)
+        port_guest_mem.GuestMemSys.wr_u64(wcx_va + 8u64, 0u64)
+        if !gd_stage_bytes(name_va, raw.view_of()) { return 0u64 }
+        let a: [u64; 3] = [0u64, name_va, wcx_va]
+        if (gd_call_dll("user32.dll", "GetClassInfoExW", a) ?? 0u64) == 0u64 {
+            return 0u64
+        }
+        port_guest_mem.GuestMemSys.rd_u64(wcx_va + 8u64)
+    }
+    fn user32_is_window(hwnd: u64) -> bool {
+        let a: [u64; 1] = [hwnd]
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) ?? 0u64) != 0u64
+    }
+    fn user32_get_parent(hwnd: u64) -> u64 {
+        let a: [u64; 1] = [hwnd]
+        gd_call_dll("user32.dll", "GetParent", a) ?? 0u64
+    }
+    fn user32_get_dlg_item(parent: u64, id: i32) -> u64 {
+        let a: [u64; 2] = [parent, gd_i32_u64(id)]
+        gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, a) ?? 0u64
+    }
+    fn user32_get_prop_atom(hwnd: u64, atom: u16) -> u64 {
+        let a: [u64; 2] = [hwnd, atom.to_u64()]
+        gd_call_dll("user32.dll", "GetPropW", a) ?? 0u64
+    }
+    fn user32_get_window_long_w(hwnd: u64, index: i32) -> i32 {
+        let a: [u64; 2] = [hwnd, gd_i32_u64(index)]
+        gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, a) ?? 0u64)
+    }
+    fn user32_get_window_rect(hwnd: u64) -> Option<win32_t3_text_ui_1.Rect> {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        .Some(tu1_read_rect(sc.addr))
+    }
+    fn user32_map_rect_to_client(
+        parent: u64,
+        rect: win32_t3_text_ui_1.Rect,
+    ) -> win32_t3_text_ui_1.Rect {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return rect }
+        defer gd_scratch_free(sc)
+        tu1_stage_rect(sc.addr, rect)
+        let a: [u64; 4] = [0u64, parent, sc.addr, 2u64]
+        if gd_call_dll("user32.dll", "MapWindowPoints", a) is .Some(_) {
+            tu1_read_rect(sc.addr)
+        } else {
+            rect
+        }
+    }
+    fn user32_get_dc(hwnd: u64) -> u64 {
+        let a: [u64; 1] = [hwnd]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, a) ?? 0u64
+    }
+    fn user32_release_dc(hwnd: u64, hdc: u64) {
+        let a: [u64; 2] = [hwnd, hdc]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, a)
+    }
+    fn user32_draw_focus_rect(hdc: u64, rect: win32_t3_text_ui_1.Rect) {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return }
+        defer gd_scratch_free(sc)
+        tu1_stage_rect(sc.addr, rect)
+        let a: [u64; 2] = [hdc, sc.addr]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 6u64, a)
+    }
+    fn user32_send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, a) ?? 0u64).cast_signed()
+    }
+    fn user32_send_dlg_item_message_w(
+        parent: u64,
+        id: i32,
+        msg: u32,
+        wp: u64,
+        lp: i64,
+    ) -> i64 {
+        let a: [u64; 5] = [parent, gd_i32_u64(id), msg.to_u64(), wp, lp.cast_unsigned()]
+        (gd_call_dll("user32.dll", "SendDlgItemMessageW", a) ?? 0u64).cast_signed()
+    }
+    fn user32_call_window_proc_w(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 5] = [proc_va, hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 7u64, a) ?? 0u64).cast_signed()
+    }
+    fn user32_dispatch_wndproc(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
+        (gd_call_va(proc_va, a) ?? 0u64).cast_signed()
+    }
+    fn user32_valid_dialog_proc(proc_va: u64) -> bool {
+        gd_is_valid_cb(proc_va)
+    }
+    fn user32_enable_window(hwnd: u64, enable: bool) {
+        let a: [u64; 2] = [hwnd, if enable { 1u64 } else { 0u64 }]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, a)
+    }
+    fn user32_show_window(hwnd: u64, cmd: i32) {
+        let a: [u64; 2] = [hwnd, gd_i32_u64(cmd)]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 0u64, a)
+    }
+    fn user32_update_window(hwnd: u64) {
+        let a: [u64; 1] = [hwnd]
+        let _ = gd_call_dll("user32.dll", "UpdateWindow", a)
+    }
+    fn user32_destroy_window(hwnd: u64) {
+        let a: [u64; 1] = [hwnd]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, a)
+    }
+    fn user32_check_dlg_button(hwnd: u64, id: i32, check: u32) {
+        let a: [u64; 3] = [hwnd, gd_i32_u64(id), check.to_u64()]
+        let _ = gd_call_dll("user32.dll", "CheckDlgButton", a)
+    }
+    fn user32_is_dlg_button_checked(hwnd: u64, id: i32) -> u32 {
+        let a: [u64; 2] = [hwnd, gd_i32_u64(id)]
+        gd_lo32(gd_call_dll("user32.dll", "IsDlgButtonChecked", a) ?? 0u64)
+    }
+    fn user32_set_dlg_item_text_w(hwnd: u64, id: i32, text: [u16]) {
+        let .Some(sc) = gd_scratch_alloc((text.len() + 1u64) * 2u64) else { return }
+        defer gd_scratch_free(sc)
+        if !gd_stage_u16z(sc.addr, sc.size, text) { return }
+        let a: [u64; 3] = [hwnd, gd_i32_u64(id), sc.addr]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 13u64, a)
+    }
+    fn user32_get_dlg_item_text_w(hwnd: u64, id: i32, max_units: u64) -> Vec<u16> {
+        if max_units == 0u64 { return [] }
+        let cap = std.num.min(max_units, 65536u64)
+        let .Some(sc) = gd_scratch_alloc(cap * 2u64) else { return [] }
+        defer gd_scratch_free(sc)
+        let a: [u64; 4] = [hwnd, gd_i32_u64(id), sc.addr, cap]
+        let got = std.num.min(gd_lo32(gd_call_dll("user32.dll", "GetDlgItemTextW", a) ?? 0u64).to_u64(), cap)
+        let out: Vec<u16> = Vec.with_capacity(got)
+        for i in 0u64..got {
+            out.push(port_guest_mem.GuestMemSys.rd_u16(sc.addr + i * 2u64))
+        }
+        move out
+    }
+    fn user32_create_modeless_dialog_bytes(
+        instance: u64,
+        template: [u8],
+        owner: u64,
+        proc_va: u64,
+        init_param: i64,
+    ) -> win32_t3_text_ui_1.CreatedDialog {
+        if template.is_empty() { return win32_t3_text_ui_1.CreatedDialog {} }
+        let .Some(sc) = gd_scratch_alloc(template.len()) else {
+            return win32_t3_text_ui_1.CreatedDialog {}
+        }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, template) { return win32_t3_text_ui_1.CreatedDialog {} }
+        tu1_create_dialog_va(instance, sc.addr, owner, proc_va, init_param)
+    }
+    fn user32_create_modeless_dialog_va(
+        instance: u64,
+        template_va: u64,
+        _template_size: u64,
+        owner: u64,
+        proc_va: u64,
+        init_param: i64,
+    ) -> win32_t3_text_ui_1.CreatedDialog {
+        tu1_create_dialog_va(instance, template_va, owner, proc_va, init_param)
+    }
+    fn user32_set_dialog_cleanup(_hwnd: u64) -> bool {
+        // Internal `user32` dialog-cleanup hook is not exposed in `WaveHost` v2.
+        false
+    }
+
+    fn gdi_get_current_object(hdc: u64, obj_type: u32) -> u64 {
+        let a: [u64; 2] = [hdc, obj_type.to_u64()]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, a) ?? 0u64
+    }
+    fn gdi_get_text_metrics(hdc: u64) -> Option<win32_t3_text_ui_1.TextMetricInfo> {
+        let .Some(sc) = gd_scratch_alloc(64u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [hdc, sc.addr]
+        if (gd_call_dll("gdi32.dll", "GetTextMetricsW", a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        .Some(win32_t3_text_ui_1.TextMetricInfo {
+            height: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed(),
+            ave_char_width: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 20u64).cast_signed(),
+            pitch_and_family: port_guest_mem.GuestMemSys.rd_u8(sc.addr + 55u64),
+        })
+    }
+    fn gdi_get_glyph_indices(hdc: u64, chars: [u16], flags: u32) -> Option<Vec<u16>> {
+        if chars.is_empty() { return .Some([]) }
+        if chars.len() > 0x10_0000u64 { return .None }
+        let bytes = chars.len() * 2u64
+        let .Some(sc) = gd_scratch_alloc(bytes * 2u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let src_va = sc.addr
+        let dst_va = sc.addr + bytes
+        for i in 0u64..chars.len() {
+            port_guest_mem.GuestMemSys.wr_u16(src_va + i * 2u64, chars[i])
+        }
+        let a: [u64; 5] = [hdc, src_va, chars.len(), dst_va, flags.to_u64()]
+        let got = gd_lo32(gd_call_dll("gdi32.dll", "GetGlyphIndicesW", a)?)
+        if got == TU1_GDI_ERROR { return .None }
+        let n = std.num.min(got.to_u64(), chars.len())
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            out.push(port_guest_mem.GuestMemSys.rd_u16(dst_va + i * 2u64))
+        }
+        .Some(move out)
+    }
+    fn gdi_get_char_abc_widths_i(
+        hdc: u64,
+        glyphs: [u16],
+    ) -> Option<Vec<win32_t3_text_ui_1.Abc>> {
+        if glyphs.is_empty() { return .Some([]) }
+        if glyphs.len() > 0x10_0000u64 { return .None }
+        let in_bytes = glyphs.len() * 2u64
+        let out_off = (in_bytes + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let out_bytes = glyphs.len() * 12u64
+        let .Some(sc) = gd_scratch_alloc(out_off + out_bytes) else { return .None }
+        defer gd_scratch_free(sc)
+        for i in 0u64..glyphs.len() {
+            port_guest_mem.GuestMemSys.wr_u16(sc.addr + i * 2u64, glyphs[i])
+        }
+        let dst_va = sc.addr + out_off
+        let a: [u64; 5] = [hdc, 0u64, glyphs.len(), sc.addr, dst_va]
+        if (gd_call_dll("gdi32.dll", "GetCharABCWidthsI", a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        let out: Vec<win32_t3_text_ui_1.Abc> = Vec.with_capacity(glyphs.len())
+        for i in 0u64..glyphs.len() {
+            let base = dst_va + i * 12u64
+            out.push(win32_t3_text_ui_1.Abc {
+                abc_a: port_guest_mem.GuestMemSys.rd_u32(base + 0u64).cast_signed(),
+                abc_b: port_guest_mem.GuestMemSys.rd_u32(base + 4u64),
+                abc_c: port_guest_mem.GuestMemSys.rd_u32(base + 8u64).cast_signed(),
+            })
+        }
+        .Some(move out)
+    }
+    fn gdi_get_font_data(hdc: u64, table_tag: u32, offset: u32, size: u32) -> Option<Vec<u8>> {
+        if size == 0u32 { return .Some([]) }
+        let want = size.to_u64()
+        if want > GD_MAX_SCRATCH { return .None }
+        let .Some(sc) = gd_scratch_alloc(want) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 5] = [hdc, table_tag.to_u64(), offset.to_u64(), sc.addr, want]
+        let got = gd_lo32(gd_call_dll("gdi32.dll", "GetFontData", a)?)
+        if got == TU1_GDI_ERROR { return .None }
+        let n = std.num.min(got.to_u64(), want)
+        let out = Vec.zeroed_u8(n)
+        if n > 0u64 && !gd_read_guest(sc.addr, mut out.view_of_mut()) { return .None }
+        .Some(move out)
+    }
+    fn gdi_get_font_data_size(hdc: u64, table_tag: u32) -> u32 {
+        let a: [u64; 5] = [hdc, table_tag.to_u64(), 0u64, 0u64, 0u64]
+        gd_lo32(gd_call_dll("gdi32.dll", "GetFontData", a) ?? TU1_GDI_ERROR.to_u64())
+    }
+    fn gdi_create_dibitmap(hdc: u64, dib: [u8], bits_off: u64) -> u64 {
+        if dib.len() < 12u64 || bits_off > dib.len() { return 0u64 }
+        let .Some(sc) = gd_scratch_alloc(dib.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, dib) { return 0u64 }
+        let a: [u64; 6] = [hdc, sc.addr, TU1_CBM_INIT, sc.addr + bits_off, sc.addr, 0u64]
+        gd_call_dll("gdi32.dll", "CreateDIBitmap", a) ?? 0u64
+    }
+    fn gdi_add_font_mem_resource_ex(data: [u8]) -> u64 {
+        if data.is_empty() || data.len() > GD_MAX_U32 { return 0u64 }
+        let .Some(sc) = gd_scratch_alloc(16u64 + data.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let data_va = sc.addr + 16u64
+        if !gd_stage_bytes(data_va, data) { return 0u64 }
+        let a: [u64; 4] = [data_va, data.len(), 0u64, sc.addr]
+        gd_call_dll("gdi32.dll", "AddFontMemResourceEx", a) ?? 0u64
+    }
+    fn gdi_remove_font_mem_resource_ex(handle: u64) -> bool {
+        if handle == 0u64 { return false }
+        let a: [u64; 1] = [handle]
+        (gd_call_dll("gdi32.dll", "RemoveFontMemResourceEx", a) ?? 0u64) != 0u64
+    }
+    fn gdi_ext_text_out_w(
+        hdc: u64,
+        x: i32,
+        y: i32,
+        options: u32,
+        clip_rect_va: u64,
+        glyphs: [u16],
+        dx: [i32],
+    ) -> bool {
+        let g_bytes = glyphs.len() * 2u64
+        let dx_off = (g_bytes + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let dx_bytes = dx.len() * 4u64
+        let total = dx_off + dx_bytes
+        let .Some(sc) = gd_scratch_alloc(if total == 0u64 { 16u64 } else { total }) else {
+            return false
+        }
+        defer gd_scratch_free(sc)
+        for i in 0u64..glyphs.len() {
+            port_guest_mem.GuestMemSys.wr_u16(sc.addr + i * 2u64, glyphs[i])
+        }
+        let dx_va = if dx.is_empty() {
+            0u64
+        } else {
+            for i in 0u64..dx.len() {
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr + dx_off + i * 4u64, dx[i].cast_unsigned())
+            }
+            sc.addr + dx_off
+        }
+        let a: [u64; 8] = [
+            hdc, gd_i32_u64(x), gd_i32_u64(y), options.to_u64(),
+            clip_rect_va, sc.addr, glyphs.len(), dx_va,
+        ]
+        (gd_call_dll("gdi32.dll", "ExtTextOutW", a) ?? 0u64) != 0u64
+    }
+
+    fn riched20_ensure_class(_name: str, _unicode: bool) -> u16 {
+        // Internal `win32_media_extra` RichEdit class registration helper has no export.
+        0u16
+    }
+    fn usp_ssa_info(_ssa: u64) -> Option<win32_t3_text_ui_1.UspSsaInfo> {
+        // Internal `SCRIPT_STRING_ANALYSIS` state snapshot is not exposed in `WaveHost` v2.
+        .None
+    }
+}

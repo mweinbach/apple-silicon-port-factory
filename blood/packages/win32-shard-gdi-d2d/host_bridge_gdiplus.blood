@@ -1,0 +1,800 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveGdiplusCoreHost` (`0x30`) and `WaveGdiplusCHost` (`0x32`) layers
+/// for `win32_shard_gdi_d2d`.
+namespace win32_shard_gdi_d2d
+
+priv const GPCORE_SELF_SLOT: u64 = 0x30u64
+priv const GPC_SELF_SLOT: u64 = 0x32u64
+
+// ---------------------------------------------------------------------------
+// 1. `WaveGdiplusCoreHost` (`win32_gdiplus_core`, slot `0x30`)
+// ---------------------------------------------------------------------------
+
+priv fn gpcore_win32_to_status(err: u32) -> u32 {
+    match err {
+        0u32 => win32_gdiplus_core.STATUS_OK
+        2u32 | 3u32 => win32_gdiplus_core.STATUS_FILE_NOT_FOUND
+        5u32 => win32_gdiplus_core.STATUS_ACCESS_DENIED
+        8u32 => win32_gdiplus_core.STATUS_OUT_OF_MEMORY
+        87u32 => win32_gdiplus_core.STATUS_INVALID_PARAMETER
+        120u32 | 50u32 => win32_gdiplus_core.STATUS_NOT_IMPLEMENTED
+        _ => win32_gdiplus_core.STATUS_GENERIC_ERROR
+    }
+}
+
+priv layer WaveGdiplusCoreHost: win32_gdiplus_core.GdiplusCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_initialized() -> bool { gd_gdip_is_init(GPCORE_SELF_SLOT) }
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(gd_probe(addr, len, write)) }
+    fn heap_alloc_size(ptr: u64) -> Option<u64> { gd_heap_size(ptr) }
+    fn is_valid_callback(target: u64) -> bool { gd_is_valid_cb(target) }
+    fn call_guest5(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
+        let a: [u64; 5] = [a0, a1, a2, a3, a4]
+        gd_call_va(target, a)
+    }
+
+    fn get_matrix(handle: u64) -> Option<win32_gdiplus_core.Matrix6> {
+        let m = gd_gdip_get_matrix(GPCORE_SELF_SLOT, handle)?
+        .Some(win32_gdiplus_core.Matrix6 {
+            m0: m[0u64], m1: m[1u64], m2: m[2u64], m3: m[3u64], m4: m[4u64], m5: m[5u64],
+        })
+    }
+
+    fn image_exists(handle: u64) -> bool {
+        if handle == 0u64 { return false }
+        let .Some(sc) = gd_scratch_alloc(8u64) else { return false }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [handle, sc.addr]
+        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetImageType", a) ?? 1u64) == 0u32
+    }
+
+    fn image_info(handle: u64) -> Option<win32_gdiplus_core.HostImageInfo> {
+        if handle == 0u64 { return .None }
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let ta: [u64; 2] = [handle, sc.addr + 0u64]
+        if gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetImageType", ta)?) != 0u32 { return .None }
+        let wa: [u64; 2] = [handle, sc.addr + 4u64]
+        let ha: [u64; 2] = [handle, sc.addr + 8u64]
+        let fa: [u64; 2] = [handle, sc.addr + 12u64]
+        let _ = gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetImageWidth", wa)
+        let _ = gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetImageHeight", ha)
+        let _ = gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetImagePixelFormat", fa)
+        .Some(win32_gdiplus_core.HostImageInfo {
+            width: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+            height: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64)
+            format: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64)
+            is_bitmap: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64) == 1u32
+        })
+    }
+
+    fn image_snapshot(_handle: u64) -> win32_gdiplus_core.ImageLookup { .NotFound }
+    fn insert_bitmap(move _spec: win32_gdiplus_core.NewBitmapSpec) -> u64 { 0u64 }
+
+    fn create_bitmap_from_scan0(width: i32, height: i32, stride: i32, format: u32, scan0: u64) -> win32_gdiplus_core.HostStatusHandle {
+        let p: [u64; 5] = [gd_i32_u64(width), gd_i32_u64(height), gd_i32_u64(stride), format.to_u64(), scan0]
+        let (status, handle) = gd_gdip_out_handle(GPCORE_SELF_SLOT, "GdipCreateBitmapFromScan0", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        win32_gdiplus_core.HostStatusHandle { status, handle }
+    }
+
+    fn set_image_palette(handle: u64, palette: win32_gdiplus_core.GpPalette) -> u32 {
+        let n = palette.entries.len()
+        let .Some(sc) = gd_scratch_alloc(8u64 + n * 4u64) else { return win32_gdiplus_core.STATUS_OUT_OF_MEMORY }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, palette.flags)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, n.to_u32())
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64 + i * 4u64, palette.entries[i])
+        }
+        let a: [u64; 2] = [handle, sc.addr]
+        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipSetImagePalette", a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+
+    fn dispose_image(handle: u64) -> u32 {
+        let a: [u64; 1] = [handle]
+        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+
+    fn encoding_frame(_handle: u64) -> win32_gdiplus_core.HostEncodingFrameResult {
+        .Err(win32_gdiplus_core.STATUS_INVALID_PARAMETER)
+    }
+
+    fn graphics_get_state(_graphics: u64) -> Option<win32_gdiplus_core.HostGraphicsSnapshot> { .None }
+    fn graphics_set_state(_graphics: u64, _state: win32_gdiplus_core.GraphicsState) -> u32 { win32_gdiplus_core.STATUS_INVALID_PARAMETER }
+    fn graphics_set_clip(_graphics: u64, _clip: Option<Vec<win32_gdiplus_core.GdiRect>>) -> u32 { win32_gdiplus_core.STATUS_INVALID_PARAMETER }
+
+    fn create_graphics_from_hdc(hdc: u64) -> win32_gdiplus_core.HostStatusHandle {
+        let p: [u64; 1] = [hdc]
+        let (status, handle) = gd_gdip_out_handle(GPCORE_SELF_SLOT, "GdipCreateFromHDC", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        win32_gdiplus_core.HostStatusHandle { status, handle }
+    }
+
+    fn get_image_graphics_context(image: u64) -> win32_gdiplus_core.HostStatusHandle {
+        let p: [u64; 1] = [image]
+        let (status, handle) = gd_gdip_out_handle(GPCORE_SELF_SLOT, "GdipGetImageGraphicsContext", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        win32_gdiplus_core.HostStatusHandle { status, handle }
+    }
+
+    fn delete_graphics(graphics: u64) -> u32 {
+        let a: [u64; 1] = [graphics]
+        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipDeleteGraphics", a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+
+    fn metafile_get(_handle: u64) -> Option<win32_gdiplus_core.HostMetafileSnapshot> { .None }
+    fn metafile_begin_recording(
+        _rid: u32, _k: u32, _b: win32_gdiplus_core.GpRectF, _xr: f32, _yr: f32, _lx: i32, _ly: i32, _fl: u32,
+    ) -> win32_gdiplus_core.HostStatusHandle {
+        win32_gdiplus_core.HostStatusHandle {}
+    }
+    fn metafile_finish_recording(_handle: u64, move _bytes: Vec<u8>) -> u32 { win32_gdiplus_core.STATUS_GENERIC_ERROR }
+    fn metafile_load(move _bytes: Vec<u8>) -> win32_gdiplus_core.HostStatusHandle { win32_gdiplus_core.HostStatusHandle {} }
+
+    fn metafile_create_from_emf(hemf: u64, delete_on_dispose: bool) -> win32_gdiplus_core.HostStatusHandle {
+        let p: [u64; 2] = [hemf, if delete_on_dispose { 1u64 } else { 0u64 }]
+        let (status, handle) = gd_gdip_out_handle(GPCORE_SELF_SLOT, "GdipCreateMetafileFromEmf", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        win32_gdiplus_core.HostStatusHandle { status, handle }
+    }
+
+    fn metafile_get_downlevel_limit(handle: u64) -> win32_gdiplus_core.HostStatusU32 {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { return win32_gdiplus_core.HostStatusU32 { status: 3u32, value: 0u32 } }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 2] = [handle, sc.addr]
+        let status = gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipGetMetafileDownLevelRasterizationLimit", a) ?? GD_GP_NOT_IMPL.to_u64())
+        win32_gdiplus_core.HostStatusU32 { status, value: port_guest_mem.GuestMemSys.rd_u32(sc.addr) }
+    }
+
+    fn metafile_draw(
+        graphics: u64, metafile: u64,
+        p0: win32_gdiplus_core.GpPointF, p1: win32_gdiplus_core.GpPointF, p2: win32_gdiplus_core.GpPointF,
+        src: win32_gdiplus_core.GpRectF, unit: u32,
+    ) -> u32 {
+        let .Some(sc) = gd_scratch_alloc(24u64) else { return 3u32 }
+        defer gd_scratch_free(sc)
+        let pts: [f32; 6] = [p0.x, p0.y, p1.x, p1.y, p2.x, p2.y]
+        gd_stage_f32s(sc.addr, pts)
+        let a: [u64; 12] = [
+            graphics, metafile, sc.addr, 3u64,
+            gd_f32_u64(src.x), gd_f32_u64(src.y), gd_f32_u64(src.width), gd_f32_u64(src.height),
+            unit.to_u64(), 0u64, 0u64, 0u64,
+        ]
+        gd_lo32(gd_call_dll_other(GPCORE_SELF_SLOT, GD_GP_DLL, "GdipDrawImagePointsRect", a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+
+    fn playback_begin(
+        _g: u64, _m: u64, _s: win32_gdiplus_core.GpRectF,
+        _p0: win32_gdiplus_core.GpPointF, _p1: win32_gdiplus_core.GpPointF, _p2: win32_gdiplus_core.GpPointF,
+    ) -> u32 { win32_gdiplus_core.STATUS_NOT_IMPLEMENTED }
+    fn playback_play(_m: u64, _ty: u32, _fl: u32, _p: [u8]) -> u32 { win32_gdiplus_core.STATUS_NOT_IMPLEMENTED }
+    fn playback_end(_m: u64) -> u32 { win32_gdiplus_core.STATUS_OK }
+    fn font_recording_info(_font: u64) -> win32_gdiplus_core.HostFontInfoResult { .Err(win32_gdiplus_core.STATUS_INVALID_PARAMETER) }
+    fn outline_alternate_contours(_path: win32_gdiplus_core.GpPathData) -> win32_gdiplus_core.HostPathResult {
+        .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn gdi_get_object_type(h: u64) -> u32 { gd_gdi_get_object_type(h) }
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 {
+        let a: [u64; 2] = [hdc, gd_i32_u64(index)]
+        gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+    }
+    fn gdi_create_compatible_dc(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a) ?? 0u64
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        (gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a) ?? 0u64) != 0u64
+    }
+    fn gdi_delete_object(h: u64) -> bool {
+        let a: [u64; 1] = [h]
+        (gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, a) ?? 0u64) != 0u64
+    }
+    fn gdi_create_halftone_palette(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        gd_call_dll("gdi32.dll", "CreateHalftonePalette", a) ?? 0u64
+    }
+    fn gdi_get_dibits_header(hbm: u64) -> Option<win32_gdiplus_core.HostDibHeader> {
+        let .Some(sc) = gd_scratch_alloc(48u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 3] = [hbm, 32u64, sc.addr]
+        if gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, a) ?? 0u64) < 24u32 { return .None }
+        let bw = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+        let bh = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+        let bpp = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 18u64).to_u32()
+        if bw <= 0i32 || bh == 0i32 { return .None }
+        let uh = if bh < 0i32 { (0i64 - bh.to_i64()).cast_unsigned().to_u32() } else { bh.cast_unsigned() }
+        .Some(win32_gdiplus_core.HostDibHeader { width: bw.cast_unsigned(), height: uh, bpp })
+    }
+    fn gdi_get_dibits_topdown(hbm: u64, width: u32, height: u32, bpp: u32, compression: u32) -> Option<win32_gdiplus_core.HostDibData> {
+        if hbm == 0u64 || width == 0u32 || height == 0u32 || bpp == 0u32 || bpp > 32u32 { return .None }
+        let .Ok(row_bits) = try std.u64.checked_mul(width.to_u64(), bpp.to_u64()) else { return .None }
+        let stride = ((row_bits + 31u64) / 32u64) * 4u64
+        let .Ok(nbytes) = try std.u64.checked_mul(stride, height.to_u64()) else { return .None }
+        if nbytes == 0u64 || nbytes > GD_MAX_SCRATCH { return .None }
+        let extra_cnt: u64 = if bpp <= 8u32 { 1u64 << bpp.to_u64() } else if compression == 3u32 { 3u64 } else { 0u64 }
+        let dca: [u64; 1] = [0u64]
+        let dc = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, dca) ?? 0u64
+        if dc == 0u64 { return .None }
+        defer {
+            let dda: [u64; 1] = [dc]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dda)
+        }
+        let bmi_sz = 40u64 + extra_cnt * 4u64
+        let .Some(sc) = gd_scratch_alloc(bmi_sz + nbytes) else { return .None }
+        defer gd_scratch_free(sc)
+        let bmi = sc.addr
+        let pix = sc.addr + bmi_sz
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 0u64, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 4u64, width)
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 8u64, (0i64 - height.to_i64()).cast_unsigned().to_u32())
+        port_guest_mem.GuestMemSys.wr_u16(bmi + 12u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(bmi + 14u64, bpp.to_u16())
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 16u64, compression)
+        let ga: [u64; 7] = [dc, hbm, 0u64, height.to_u64(), pix, bmi, 0u64]
+        if gd_lo32(gd_call_dll("gdi32.dll", "GetDIBits", ga) ?? 0u64) == 0u32 { return .None }
+        let bytes = Vec.zeroed_u8(nbytes)
+        if !gd_read_guest(pix, mut bytes.view_of_mut()) { return .None }
+        let extra: Vec<u32> = Vec.with_capacity(extra_cnt)
+        for i in 0u64..extra_cnt { extra.push(port_guest_mem.GuestMemSys.rd_u32(bmi + 40u64 + i * 4u64)) }
+        .Some(win32_gdiplus_core.HostDibData { bytes: move bytes, extra: move extra })
+    }
+    fn gdi_create_dib_section_32(width: i32, height: i32) -> Option<win32_gdiplus_core.HostDibSection> {
+        let (hbm, bits_va) = gd_gdi_create_dib_32(width, height)?
+        .Some(win32_gdiplus_core.HostDibSection { hbm, bits_va })
+    }
+    fn gdi_create_bitmap_1bpp(width: i32, height: i32, data: [u8]) -> u64 {
+        let .Some(sc) = gd_scratch_alloc(data.len() + 16u64) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, data) { return 0u64 }
+        let a: [u64; 5] = [gd_i32_u64(width), gd_i32_u64(height), 1u64, 1u64, if data.is_empty() { 0u64 } else { sc.addr }]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 0u64, a) ?? 0u64
+    }
+    fn gdi_get_palette_entries(hpal: u64, max_count: u32) -> Option<Vec<u32>> {
+        gd_gdi_get_palette_entries(hpal, 0u32, max_count)
+    }
+    fn gdi_copy_bitmap_bgra_opaque(hbm: u64) -> Option<win32_gdiplus_core.HostBgraBitmap> {
+        let (width, height, bytes) = gd_gdi_copy_bitmap_bgra(hbm, true)?
+        .Some(win32_gdiplus_core.HostBgraBitmap { width, height, bytes: move bytes })
+    }
+    fn gdi_get_bitmap_bits(hbm: u64, count: u32) -> Option<Vec<u8>> {
+        if count == 0u32 { return .Some([]) }
+        let n = std.num.min(count.to_u64(), GD_MAX_SCRATCH)
+        let .Some(sc) = gd_scratch_alloc(n) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 3] = [hbm, n, sc.addr]
+        let got = std.num.min(gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 3u64, a)?).to_u64(), n)
+        if got == 0u64 { return .None }
+        let out = Vec.zeroed_u8(got)
+        if !gd_read_guest(sc.addr, mut out.view_of_mut()) { return .None }
+        .Some(move out)
+    }
+    fn gdi_set_enh_metafile_bits(bytes: [u8]) -> u64 {
+        if bytes.is_empty() { return 0u64 }
+        let .Some(sc) = gd_scratch_alloc(bytes.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, bytes) { return 0u64 }
+        let a: [u64; 2] = [bytes.len(), sc.addr]
+        gd_call_dll("gdi32.dll", "SetEnhMetaFileBits", a) ?? 0u64
+    }
+    fn gdi_delete_enh_metafile(hemf: u64) -> bool {
+        let a: [u64; 1] = [hemf]
+        (gd_call_dll("gdi32.dll", "DeleteEnhMetaFile", a) ?? 0u64) != 0u64
+    }
+    fn gdi_get_bounds_rect(hdc: u64) -> win32_gdiplus_core.HostBoundsResult {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return win32_gdiplus_core.HostBoundsResult.default() }
+        defer gd_scratch_free(sc)
+        let a: [u64; 3] = [hdc, sc.addr, 0u64]
+        let status = gd_lo32(gd_call_dll("gdi32.dll", "GetBoundsRect", a) ?? 0u64)
+        win32_gdiplus_core.HostBoundsResult {
+            status
+            rect: win32_gdiplus_core.GdiRect {
+                left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+                top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+                right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+                bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+            }
+        }
+    }
+    fn gdi_set_bounds_rect(hdc: u64, rect: Option<win32_gdiplus_core.GdiRect>, flags: u32) -> u32 {
+        let sc_opt: Option<GdScratch> = if rect is .Some(r) {
+            let .Some(sc) = gd_scratch_alloc(16u64) else { return 0u32 }
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, r.left.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, r.top.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, r.right.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, r.bottom.cast_unsigned())
+            .Some(sc)
+        } else {
+            .None
+        }
+        let rva = match sc_opt { .Some(sc) => sc.addr, .None => 0u64 }
+        let a: [u64; 3] = [hdc, rva, flags.to_u64()]
+        let out = gd_lo32(gd_call_dll("gdi32.dll", "SetBoundsRect", a) ?? 0u64)
+        if sc_opt is .Some(sc) { gd_scratch_free(sc) }
+        out
+    }
+    fn gdi_lp_to_dp2(hdc: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<win32_gdiplus_core.GdiRect> {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, x0.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, y0.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, x1.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, y1.cast_unsigned())
+        let a: [u64; 3] = [hdc, sc.addr, 2u64]
+        if (gd_call_dll("gdi32.dll", "LPtoDP", a) ?? 0u64) == 0u64 { return .None }
+        .Some(win32_gdiplus_core.GdiRect {
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        })
+    }
+
+    fn user_load_bitmap_resource(instance: u64, name_va: u64) -> u64 {
+        let a: [u64; 2] = [instance, name_va]
+        gd_call_dll("user32.dll", "LoadBitmapW", a) ?? 0u64
+    }
+    fn user_get_icon_info(hicon: u64) -> Option<win32_gdiplus_core.HostIconInfo> {
+        let .Some(sc) = gd_scratch_alloc(40u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [hicon, sc.addr]
+        if (gd_call_dll("user32.dll", "GetIconInfo", a) ?? 0u64) == 0u64 { return .None }
+        .Some(win32_gdiplus_core.HostIconInfo {
+            f_icon: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            hbm_mask: port_guest_mem.GuestMemSys.rd_u64(sc.addr + 16u64)
+            hbm_color: port_guest_mem.GuestMemSys.rd_u64(sc.addr + 24u64)
+        })
+    }
+    fn user_create_icon_32(w: i32, h: i32, mask: [u8], colors: [u8]) -> u64 {
+        let hbm_mask = if mask.is_empty() { 0u64 } else {
+            let .Some(sc) = gd_scratch_alloc(mask.len()) else { return 0u64 }
+            let ok = gd_stage_bytes(sc.addr, mask)
+            let a: [u64; 5] = [gd_i32_u64(w), gd_i32_u64(h), 1u64, 1u64, sc.addr]
+            let r = if ok { gd_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 0u64, a) ?? 0u64 } else { 0u64 }
+            gd_scratch_free(sc)
+            r
+        }
+        let .Some((hbm_color, bits)) = gd_gdi_create_dib_32(w, 0i32 - h) else {
+            if hbm_mask != 0u64 {
+                let da: [u64; 1] = [hbm_mask]
+                let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, da)
+            }
+            return 0u64
+        }
+        if bits != 0u64 && !colors.is_empty() { let _ = gd_write_guest(bits, colors) }
+        let .Some(isc) = gd_scratch_alloc(32u64) else {
+            let d1: [u64; 1] = [hbm_color]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, d1)
+            if hbm_mask != 0u64 {
+                let d2: [u64; 1] = [hbm_mask]
+                let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, d2)
+            }
+            return 0u64
+        }
+        defer gd_scratch_free(isc)
+        port_guest_mem.GuestMemSys.wr_u32(isc.addr + 0u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(isc.addr + 16u64, hbm_mask)
+        port_guest_mem.GuestMemSys.wr_u64(isc.addr + 24u64, hbm_color)
+        let ca: [u64; 1] = [isc.addr]
+        let icon = gd_call_dll("user32.dll", "CreateIconIndirect", ca) ?? 0u64
+        let d1: [u64; 1] = [hbm_color]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, d1)
+        if hbm_mask != 0u64 {
+            let d2: [u64; 1] = [hbm_mask]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, d2)
+        }
+        icon
+    }
+    fn check_path_policy(win_path: str, _write: bool) -> win32_gdiplus_core.PathPolicy {
+        if win_path.is_empty() { return .Invalid }
+        match gd_vfs_resolve(win_path) {
+            .Ok(_) => .Allowed
+            .Err(5u32) => .Denied
+            .Err(_) => .Invalid
+        }
+    }
+    fn shcore_create_stream_on_file(name_units: [u16], mode: u32, out_va: u64) -> i32 {
+        let .Some(sc) = gd_scratch_alloc((name_units.len() + 1u64) * 2u64) else { return win32_abi_core.E_OUTOFMEMORY }
+        defer gd_scratch_free(sc)
+        if !gd_stage_u16z(sc.addr, sc.size, name_units) { return win32_abi_core.E_INVALIDARG }
+        let a: [u64; 3] = [sc.addr, mode.to_u64(), out_va]
+        gd_lo_i32(gd_call_dll("shcore.dll", "SHCreateStreamOnFileW", a) ?? gd_i32_u64(win32_abi_core.E_NOTIMPL))
+    }
+    fn file_open_write(win_path: str) -> win32_gdiplus_core.HostFileOpenResult {
+        match gd_file_open(win_path, GD_GENERIC_WRITE, GD_CREATE_ALWAYS) {
+            .Ok(h) => {
+                if h <= GD_MAX_U32 {
+                    .Ok(h.to_u32())
+                } else {
+                    gd_file_close(h)
+                    .Err(win32_gdiplus_core.STATUS_OUT_OF_MEMORY)
+                }
+            }
+            .Err(e) => .Err(gpcore_win32_to_status(e))
+        }
+    }
+    fn file_write_all(file_id: u32, bytes: [u8]) -> u32 {
+        match gd_file_write_all_h(file_id.to_u64(), bytes) {
+            .Ok(_) => win32_gdiplus_core.STATUS_OK
+            .Err(e) => gpcore_win32_to_status(e)
+        }
+    }
+    fn file_close(file_id: u32) { gd_file_close(file_id.to_u64()) }
+
+    fn wic_decode_indexed(_is_png: bool, _bytes: [u8]) -> Option<win32_gdiplus_core.HostWicFrame> { .None }
+    fn wic_encode_image(_png: bool, _w: u32, _h: u32, _fmt: u32, _s: u32, _px: [u8], _pal: [u32], _xr: f64, _yr: f64) -> Option<Vec<u8>> { .None }
+    fn codec_encode_frames(_cid: u32, _frames: [win32_gdiplus_core.HostEncodingFrame], _sk: u32, _sq: f64, _st: u16) -> Option<Vec<u8>> { .None }
+    fn codec_decode_frame0(_bytes: [u8]) -> Option<win32_gdiplus_core.HostBgraBitmap> { .None }
+    fn props_postencode(_cid: u32, _frames: [win32_gdiplus_core.HostEncodingFrame], move _bytes: Vec<u8>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
+    fn props_postencode_png(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary, _hist: Option<Vec<u32>>) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
+    fn props_postencode_gif(move _bytes: Vec<u8>, _props: win32_gdiplus_core.ImagePropsSummary) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
+    fn props_encode_indexed_tiff(_w: u32, _h: u32, _d: u32, move _px: Vec<u8>, _col: [u32], _xr: f64, _yr: f64, _pr: win32_gdiplus_core.ImagePropsSummary, _c: u16) -> win32_gdiplus_core.HostBytesResult { .Err(win32_gdiplus_core.STATUS_NOT_IMPLEMENTED) }
+    fn props_check_tiff_compression(_bytes: [u8], _fc: u64, _exp: u16) -> u32 { win32_gdiplus_core.STATUS_NOT_IMPLEMENTED }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveGdiplusCHost` (`win32_gdiplus_c`, slot `0x32`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveGdiplusCHost: win32_gdiplus_c.GdiplusCHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_initialized() -> bool { gd_gdip_is_init(GPC_SELF_SLOT) }
+    fn probe_guest(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(gd_probe(addr, len, write)) }
+    fn alloc_handle(_kind: u32) -> Option<u64> { .None }
+    fn release_handle(_handle: u64) {}
+    fn report_boundary_nan(api: str, arg_idx: u32, detail: str) {
+        gd_log_trace("gdiplus-c NaN: $api arg=$arg_idx $detail")
+    }
+
+    fn matrix_get(h: u64) -> Option<win32_gdiplus_c.Matrix6> {
+        let m = gd_gdip_get_matrix(GPC_SELF_SLOT, h)?
+        .Some(win32_gdiplus_c.Matrix6 { m0: m[0u64], m1: m[1u64], m2: m[2u64], m3: m[3u64], m4: m[4u64], m5: m[5u64] })
+    }
+    fn matrix_set(h: u64, m: win32_gdiplus_c.Matrix6) -> bool {
+        gd_gdip_set_matrix(GPC_SELF_SLOT, h, [m.m0, m.m1, m.m2, m.m3, m.m4, m.m5]) == 0u32
+    }
+
+    fn path_get(_h: u64) -> Option<win32_gdiplus_c.PathSnapshot> { .None }
+    fn path_set(_h: u64, _snap: win32_gdiplus_c.PathSnapshot) -> bool { false }
+    fn path_create(snap: win32_gdiplus_c.PathSnapshot) -> Option<u64> {
+        let n = snap.xs_bits.len()
+        if n != snap.ys_bits.len() || n != snap.types.len() { return .None }
+        if n == 0u64 {
+            let p: [u64; 1] = [snap.fill_mode.to_u64()]
+            let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+            return if st == 0u32 { .Some(h) } else { .None }
+        }
+        let .Some(sc) = gd_scratch_alloc(n * 9u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let pts_va = sc.addr
+        let tys_va = sc.addr + n * 8u64
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64, snap.xs_bits[i])
+            port_guest_mem.GuestMemSys.wr_u32(pts_va + i * 8u64 + 4u64, snap.ys_bits[i])
+            port_guest_mem.GuestMemSys.wr_u8(tys_va + i, snap.types[i])
+        }
+        let p: [u64; 4] = [pts_va, tys_va, n, snap.fill_mode.to_u64()]
+        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePath2", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        if st == 0u32 { .Some(h) } else { .None }
+    }
+
+    fn cap_get_base(_h: u64) -> Option<win32_gdiplus_c.CustomCapBaseInfo> { .None }
+    fn cap_create_base(_info: win32_gdiplus_c.CustomCapBaseInfo) -> Option<u64> { .None }
+
+    fn brush_get_base(_h: u64) -> Option<win32_gdiplus_c.BrushBaseInfo> { .None }
+    fn brush_create_solid(color: u32) -> Option<u64> {
+        let p: [u64; 1] = [color.to_u64()]
+        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreateSolidFill", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        if st == 0u32 { .Some(h) } else { .None }
+    }
+    fn brush_clone_external(_h: u64) -> Option<u64> { .None }
+    fn brush_external_is_invertible(_h: u64) -> Option<bool> { .None }
+    fn brush_sample_external(_h: u64, _x_bits: u32, _y_bits: u32) -> u32 { 0u32 }
+
+    fn pen_get_base(_h: u64) -> Option<win32_gdiplus_c.PenBaseInfo> { .None }
+    fn pen_set_base(_h: u64, _color: u32, _width_bits: u32, _unit: u32) -> bool { false }
+    fn pen_create_base(color: u32, width_bits: u32, unit: u32) -> Option<u64> {
+        let wb = width_bits.to_u64()
+        let p: [u64; 3] = [color.to_u64(), wb, unit.to_u64()]
+        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreatePen1", p, 0x02u32, 0u64, wb, 0u64, 0u64)
+        if st == 0u32 { .Some(h) } else { .None }
+    }
+
+    fn image_get_info(h: u64) -> Option<win32_gdiplus_c.ImageInfo> {
+        if h == 0u64 { return .None }
+        let .Some(sc) = gd_scratch_alloc(32u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let wa: [u64; 2] = [h, sc.addr + 0u64]
+        if gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImageWidth", wa)?) != 0u32 { return .None }
+        let ha: [u64; 2] = [h, sc.addr + 4u64]
+        let fa: [u64; 2] = [h, sc.addr + 8u64]
+        let fla: [u64; 2] = [h, sc.addr + 12u64]
+        let xa: [u64; 2] = [h, sc.addr + 16u64]
+        let ya: [u64; 2] = [h, sc.addr + 20u64]
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImageHeight", ha)
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImagePixelFormat", fa)
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImageFlags", fla)
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImageHorizontalResolution", xa)
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipGetImageVerticalResolution", ya)
+        .Some(win32_gdiplus_c.ImageInfo {
+            width: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64)
+            height: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)
+            format: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            flags: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64)
+            dpi_x_bits: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 16u64)
+            dpi_y_bits: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 20u64)
+            is_locked: false
+        })
+    }
+    fn image_read_raw(_h: u64) -> Option<win32_gdiplus_c.ImageRawData> { .None }
+    fn image_replace_raw(_h: u64, _data: win32_gdiplus_c.ImageRawData) -> u32 { win32_gdiplus_c.GP_NOT_IMPLEMENTED }
+    fn image_create_raw(_data: win32_gdiplus_c.ImageRawData) -> Option<u64> { .None }
+    fn image_dispose(h: u64) {
+        let a: [u64; 1] = [h]
+        let _ = gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipDisposeImage", a)
+    }
+    fn image_read_argb_rect(_h: u64, _x: u32, _y: u32, _w: u32, _h_px: u32) -> Option<Vec<u32>> { .None }
+    fn image_write_argb_rect(_h: u64, _x: u32, _y: u32, _w: u32, _h_px: u32, _pixels: [u32]) -> bool { false }
+    fn image_get_encoded_source(_h: u64) -> Option<win32_gdiplus_c.EncodedImageSource> { .None }
+    fn image_render_metafile(_h: u64, _w: u32, _h_px: u32, _fmt: i32, _cb: u64, _d: u64) -> Result<u64, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
+    fn image_attr_get_effects(_h: u64, _at: u32) -> Result<Option<win32_gdiplus_c.ColorAdjustEffects>, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
+    fn image_attr_apply_pixels(_h: u64, _at: u32, _px: [u32]) -> Option<Vec<u32>> { .None }
+
+    fn graphics_get_info(_h: u64) -> Option<win32_gdiplus_c.GraphicsInfo> { .None }
+    fn graphics_reset_page_transform(h: u64) -> u32 {
+        let a: [u64; 1] = [h]
+        gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipResetPageTransform", a) ?? GD_GP_NOT_IMPL.to_u64())
+    }
+    fn graphics_set_clip_rect(h: u64, has_clip: bool, r: win32_gdiplus_c.GpRectF) -> bool {
+        if !has_clip {
+            let a: [u64; 1] = [h]
+            return gd_lo32(gd_call_dll_other(GPC_SELF_SLOT, GD_GP_DLL, "GdipResetClip", a) ?? 1u64) == 0u32
+        }
+        let bx = gd_f32_u64(r.x)
+        let by = gd_f32_u64(r.y)
+        let bw = gd_f32_u64(r.width)
+        let bh = gd_f32_u64(r.height)
+        let a: [u64; 6] = [h, bx, by, bw, bh, 0u64]
+        gd_lo32(gd_call_dll_other_xmm(GPC_SELF_SLOT, GD_GP_DLL, "GdipSetClipRect", a, 0x0Eu32, 0u64, bx, by, bw) ?? 1u64) == 0u32
+    }
+    fn graphics_create_from_hwnd(hwnd: u64) -> Result<u64, u32> {
+        let p: [u64; 1] = [hwnd]
+        let (st, h) = gd_gdip_out_handle(GPC_SELF_SLOT, "GdipCreateFromHWND", p, 0u32, 0u64, 0u64, 0u64, 0u64)
+        if st == 0u32 { .Ok(h) } else { .Err(st) }
+    }
+    fn graphics_set_dc_busy(_h: u64, _busy: bool) -> bool { false }
+    fn graphics_abort_busy(_h: u64) -> bool { false }
+    fn abort_check(_graphics: u64, _image: u64, cb_va: u64, cb_data: u64) -> u32 {
+        if cb_va == 0u64 { return win32_gdiplus_c.GP_OK }
+        if !gd_is_valid_cb(cb_va) { return win32_gdiplus_c.GP_NOT_IMPLEMENTED }
+        let a: [u64; 1] = [cb_data]
+        match gd_call_va(cb_va, a) {
+            .Some(r) => if gd_lo32(r) != 0u32 { 9u32 } else { win32_gdiplus_c.GP_OK }
+            .None => win32_gdiplus_c.GP_NOT_IMPLEMENTED
+        }
+    }
+    fn graphics_record_fill_path(_h: u64, _bh: u64, _fm: u32, _x: [u32], _y: [u32], _t: [u8]) -> u32 { win32_gdiplus_c.GP_NOT_IMPLEMENTED }
+    fn graphics_record_image_points(_h: u64, _w: u32, _hp: u32, _px: [u32], _p0: win32_gdiplus_c.GpPointF, _p1: win32_gdiplus_c.GpPointF, _p2: win32_gdiplus_c.GpPointF, _s: win32_gdiplus_c.GpRectF) -> u32 { win32_gdiplus_c.GP_NOT_IMPLEMENTED }
+    fn graphics_recording_frame_bounds(_h: u64) -> Option<win32_gdiplus_c.GdiRect> { .None }
+    fn graphics_plot_hdc_pixel(hdc: u64, x: i32, y: i32, argb: u32, _replace: bool) -> bool {
+        let r = (argb >> 16u32) & 0xFFu32
+        let g = (argb >> 8u32) & 0xFFu32
+        let b = argb & 0xFFu32
+        let cref = r | (g << 8u32) | (b << 16u32)
+        let a: [u64; 4] = [hdc, gd_i32_u64(x), gd_i32_u64(y), cref.to_u64()]
+        gd_lo32(gd_call_dll("gdi32.dll", "SetPixel", a) ?? 0xFFFF_FFFFu64) != 0xFFFF_FFFFu32
+    }
+    fn normalize_path(_segs: [win32_gdiplus_c.NormPathSeg], _alt: bool) -> Result<Vec<win32_gdiplus_c.NormPathSeg>, u32> { .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED) }
+
+    fn gdi_get_object_type(h: u64) -> u32 { gd_gdi_get_object_type(h) }
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 {
+        let a: [u64; 2] = [hdc, gd_i32_u64(index)]
+        gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+    }
+    fn gdi_create_compatible_dc(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a) ?? 0u64
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        (gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a) ?? 0u64) != 0u64
+    }
+    fn gdi_create_dib_32(w: u32, h: u32) -> u64 {
+        match gd_gdi_create_dib_32(w.cast_signed(), 0i32 - h.cast_signed()) {
+            .Some((hbm, _)) => hbm
+            .None => 0u64
+        }
+    }
+    fn gdi_read_dib_32(hbitmap: u64, w: u32, h: u32) -> Option<Vec<u32>> {
+        let (bw, bh, bytes) = gd_gdi_copy_bitmap_bgra(hbitmap, false)?
+        if bw != w || bh != h { return .None }
+        let n = bytes.len() / 4u64
+        let out: Vec<u32> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(std.bytes.load_u32_le(bytes.view_of(), i * 4u64)) }
+        .Some(move out)
+    }
+    fn gdi_write_dib_32(hbitmap: u64, w: u32, h: u32, pixels: [u32]) -> bool {
+        if hbitmap == 0u64 || w == 0u32 || h == 0u32 { return false }
+        let .Ok(px) = try std.u64.checked_mul(w.to_u64(), h.to_u64()) else { return false }
+        if pixels.len() < px || px * 4u64 > GD_MAX_SCRATCH { return false }
+        let .Some(sc) = gd_scratch_alloc(48u64 + px * 4u64) else { return false }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, w)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, (0i64 - h.to_i64()).cast_unsigned().to_u32())
+        port_guest_mem.GuestMemSys.wr_u16(sc.addr + 12u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(sc.addr + 14u64, 32u16)
+        for i in 0u64..px {
+            port_guest_mem.GuestMemSys.wr_u32(sc.addr + 48u64 + i * 4u64, pixels[i])
+        }
+        let dca: [u64; 1] = [0u64]
+        let dc = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, dca) ?? 0u64
+        if dc == 0u64 { return false }
+        defer {
+            let dda: [u64; 1] = [dc]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dda)
+        }
+        let a: [u64; 7] = [dc, hbitmap, 0u64, h.to_u64(), sc.addr + 48u64, sc.addr, 0u64]
+        gd_lo32(gd_call_dll("gdi32.dll", "SetDIBits", a) ?? 0u64) > 0u32
+    }
+    fn gdi_select_object(hdc: u64, h: u64) -> u64 {
+        let a: [u64; 2] = [hdc, h]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, a) ?? 0u64
+    }
+    fn gdi_delete_object(h: u64) -> bool {
+        let a: [u64; 1] = [h]
+        (gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, a) ?? 0u64) != 0u64
+    }
+    fn gdi_set_window_org_ex(hdc: u64, x: i32, y: i32) -> bool {
+        let a: [u64; 4] = [hdc, gd_i32_u64(x), gd_i32_u64(y), 0u64]
+        (gd_call_dll("gdi32.dll", "SetWindowOrgEx", a) ?? 0u64) != 0u64
+    }
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<win32_gdiplus_c.GdiRect>> {
+        let raw = gd_gdi_get_region_data(hrgn)?
+        let count = std.bytes.load_u32_le(raw.view_of(), 8u64).to_u64()
+        if 32u64 + count * 16u64 > raw.len() { return .None }
+        let out: Vec<win32_gdiplus_c.GdiRect> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let o = 32u64 + i * 16u64
+            out.push(win32_gdiplus_c.GdiRect {
+                left: std.bytes.load_u32_le(raw.view_of(), o + 0u64).cast_signed()
+                top: std.bytes.load_u32_le(raw.view_of(), o + 4u64).cast_signed()
+                right: std.bytes.load_u32_le(raw.view_of(), o + 8u64).cast_signed()
+                bottom: std.bytes.load_u32_le(raw.view_of(), o + 12u64).cast_signed()
+            })
+        }
+        .Some(move out)
+    }
+    fn gdi_alloc_region(rects: [win32_gdiplus_c.GdiRect]) -> u64 {
+        let n = rects.len()
+        let sz = 32u64 + n * 16u64
+        let .Some(sc) = gd_scratch_alloc(sz) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, 32u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, n.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, (n * 16u64).to_u32())
+        for i in 0u64..n {
+            let o = sc.addr + 32u64 + i * 16u64
+            port_guest_mem.GuestMemSys.wr_u32(o + 0u64, rects[i].left.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(o + 4u64, rects[i].top.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(o + 8u64, rects[i].right.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(o + 12u64, rects[i].bottom.cast_unsigned())
+        }
+        let a: [u64; 3] = [0u64, sz, sc.addr]
+        gd_call_dll("gdi32.dll", "ExtCreateRegion", a) ?? 0u64
+    }
+    fn gdi_get_stock_object(idx: i32) -> u64 {
+        let a: [u64; 1] = [gd_i32_u64(idx)]
+        gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 2u64, a) ?? 0u64
+    }
+    fn gdi_create_halftone_palette(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        gd_call_dll("gdi32.dll", "CreateHalftonePalette", a) ?? 0u64
+    }
+    fn gdi_get_palette_entries(hpal: u64, start: u32, count: u32) -> Option<Vec<u32>> {
+        gd_gdi_get_palette_entries(hpal, start, count)
+    }
+    fn gdi_metafile_bits(hmf: u64) -> Option<Vec<u8>> {
+        let qa: [u64; 3] = [hmf, 0u64, 0u64]
+        let need = gd_lo32(gd_call_dll("gdi32.dll", "GetMetaFileBitsEx", qa)?).to_u64()
+        if need == 0u64 || need > GD_MAX_SCRATCH { return .None }
+        let .Some(sc) = gd_scratch_alloc(need) else { return .None }
+        defer gd_scratch_free(sc)
+        let fa: [u64; 3] = [hmf, need, sc.addr]
+        let got = std.num.min(gd_lo32(gd_call_dll("gdi32.dll", "GetMetaFileBitsEx", fa)?).to_u64(), need)
+        let out = Vec.zeroed_u8(got)
+        if !gd_read_guest(sc.addr, mut out.view_of_mut()) { return .None }
+        .Some(move out)
+    }
+    fn gdi_enh_metafile_bits(hemf: u64) -> Option<Vec<u8>> {
+        let qa: [u64; 3] = [hemf, 0u64, 0u64]
+        let need = gd_lo32(gd_call_dll("gdi32.dll", "GetEnhMetaFileBits", qa)?).to_u64()
+        if need == 0u64 || need > GD_MAX_SCRATCH { return .None }
+        let .Some(sc) = gd_scratch_alloc(need) else { return .None }
+        defer gd_scratch_free(sc)
+        let fa: [u64; 3] = [hemf, need, sc.addr]
+        let got = std.num.min(gd_lo32(gd_call_dll("gdi32.dll", "GetEnhMetaFileBits", fa)?).to_u64(), need)
+        let out = Vec.zeroed_u8(got)
+        if !gd_read_guest(sc.addr, mut out.view_of_mut()) { return .None }
+        .Some(move out)
+    }
+    fn gdi_create_enh_metafile(bits: [u8]) -> u64 {
+        if bits.is_empty() { return 0u64 }
+        let .Some(sc) = gd_scratch_alloc(bits.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, bits) { return 0u64 }
+        let a: [u64; 2] = [bits.len(), sc.addr]
+        gd_call_dll("gdi32.dll", "SetEnhMetaFileBits", a) ?? 0u64
+    }
+    fn gdi_delete_enh_metafile(hemf: u64) -> bool {
+        let a: [u64; 1] = [hemf]
+        (gd_call_dll("gdi32.dll", "DeleteEnhMetaFile", a) ?? 0u64) != 0u64
+    }
+    fn gdi_delete_metafile(hmf: u64) -> bool {
+        let a: [u64; 1] = [hmf]
+        (gd_call_dll("gdi32.dll", "DeleteMetaFile", a) ?? 0u64) != 0u64
+    }
+    fn gdi_emf_to_wmf_bits(emf_bits: [u8], size: u32, want_bytes: bool, mode: i32, flags: i32) -> win32_gdiplus_c.EmfToWmfResult {
+        if emf_bits.is_empty() { return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] } }
+        let .Some(sc) = gd_scratch_alloc(emf_bits.len()) else { return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] } }
+        let ok = gd_stage_bytes(sc.addr, emf_bits)
+        let sa: [u64; 2] = [emf_bits.len(), sc.addr]
+        let hemf = if ok { gd_call_dll("gdi32.dll", "SetEnhMetaFileBits", sa) ?? 0u64 } else { 0u64 }
+        gd_scratch_free(sc)
+        if hemf == 0u64 { return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] } }
+        defer {
+            let da: [u64; 1] = [hemf]
+            let _ = gd_call_dll("gdi32.dll", "DeleteEnhMetaFile", da)
+        }
+        let dca: [u64; 1] = [0u64]
+        let dc = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, dca) ?? 0u64
+        defer {
+            if dc != 0u64 {
+                let dda: [u64; 1] = [dc]
+                let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dda)
+            }
+        }
+        let cap = if want_bytes { std.num.min(size.to_u64(), GD_MAX_SCRATCH) } else { 0u64 }
+        let osc_opt: Option<GdScratch> = if cap > 0u64 { gd_scratch_alloc(cap) } else { .None }
+        let out_va = match osc_opt { .Some(osc) => osc.addr, .None => 0u64 }
+        let a: [u64; 6] = [hemf, cap, out_va, dc, gd_i32_u64(mode), gd_i32_u64(flags)]
+        let cnt = gd_lo32(gd_call_dll("gdi32.dll", "GetWinMetaFileBits", a) ?? 0u64)
+        let bytes: Vec<u8> = if osc_opt is .Some(osc) {
+            let got = std.num.min(cnt.to_u64(), cap)
+            let v = Vec.zeroed_u8(got)
+            if got > 0u64 { let _ = gd_read_guest(osc.addr, mut v.view_of_mut()) }
+            gd_scratch_free(osc)
+            move v
+        } else {
+            []
+        }
+        win32_gdiplus_c.EmfToWmfResult { count: cnt, bytes: move bytes }
+    }
+    fn gdi_measure_wmf_text(
+        _f: Option<Vec<u8>>, _mf: u32, _ra: i32, _ce: i32, _be: i32, _bc: i32, _nm: bool, _b: [u8], _hew: bool,
+    ) -> Result<win32_gdiplus_c.MeasuredTextInfo, u32> {
+        .Err(win32_gdiplus_c.GP_NOT_IMPLEMENTED)
+    }
+    fn nls_get_acp() -> u32 { gd_nls_get_cp(0u64, 65001u32) }
+    fn nls_is_dbcs_lead_byte(cp: u32, b: u8) -> bool {
+        let a: [u64; 2] = [cp.to_u64(), b.to_u64()]
+        (gd_call_dll("kernel32.dll", "IsDBCSLeadByteEx", a) ?? 0u64) != 0u64
+    }
+    fn nls_mb_to_wide(cp: u32, bytes: [u8]) -> Option<Vec<u16>> { gd_mb_to_wide(cp, 0u32, bytes) }
+    fn stream_read_all(stream_va: u64) -> Result<Vec<u8>, u32> {
+        match gd_stream_read_all(stream_va, 64u64 * 1024u64 * 1024u64) {
+            .Some(v) => .Ok(move v)
+            .None => .Err(win32_gdiplus_c.GP_GENERIC_ERROR)
+        }
+    }
+    fn file_read_all(path: str) -> Result<Vec<u8>, u32> {
+        match gd_vfs_read_all(path, 64u64 * 1024u64 * 1024u64) {
+            .Ok(v) => .Ok(move v)
+            .Err(e) => .Err(gpcore_win32_to_status(e))
+        }
+    }
+}

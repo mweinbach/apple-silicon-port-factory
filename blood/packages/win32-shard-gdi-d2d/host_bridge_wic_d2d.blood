@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWicExtHost` (`0x3A`), `WaveD2d1ExtHost` (`0x3B`), and
+/// `WaveD3dxD3dkmtExtHost` (`0x3C`) layers for `win32_shard_gdi_d2d`.
+namespace win32_shard_gdi_d2d
+
+priv const D2D_DEFAULT_DPI: f32 = 96.0f32
+
+// ---------------------------------------------------------------------------
+// 1. `WaveWicExtHost` (`win32_wic_ext`, slot `0x3A`)
+// ---------------------------------------------------------------------------
+
+priv fn wic_hr(win32_err: u32) -> win32_wic_ext.HrErr {
+    win32_wic_ext.HrErr { code: win32_abi_core.hresult_from_win32(win32_err) }
+}
+
+priv layer WaveWicExtHost: win32_wic_ext.WicExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(gd_probe(addr, len, write))
+    }
+
+    fn call_guest(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        gd_call_va(target, a)
+    }
+
+    fn call_guest_xmm(
+        target: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+        xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        gd_call_va_xmm(target, a, 0x0Fu32, xmm0, xmm1, xmm2, xmm3)
+    }
+
+    fn file_open(win_path: str, readable: bool, writable: bool) -> u64 fails { win32_wic_ext.HrErr } {
+        let access: u64 = (if readable { GD_GENERIC_READ } else { 0u64 })
+            | (if writable { GD_GENERIC_WRITE } else { 0u64 })
+        let disp = if writable && !readable { GD_CREATE_ALWAYS } else if writable { GD_OPEN_ALWAYS } else { GD_OPEN_EXISTING }
+        match gd_file_open(win_path, access, disp) {
+            .Ok(h) => h
+            .Err(e) => fail wic_hr(e)
+        }
+    }
+
+    fn file_read(token: u64, max_bytes: u32) -> Vec<u8> fails { win32_wic_ext.HrErr } {
+        match gd_file_read_chunk(token, max_bytes) {
+            .Ok(v) => move v
+            .Err(e) => fail wic_hr(e)
+        }
+    }
+
+    fn file_write(token: u64, data: [u8]) -> u32 fails { win32_wic_ext.HrErr } {
+        match gd_file_write_all_h(token, data) {
+            .Ok(n) => n
+            .Err(e) => fail wic_hr(e)
+        }
+    }
+
+    fn file_seek(token: u64, offset: i64, origin: u32) -> u64 fails { win32_wic_ext.HrErr } {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { fail wic_hr(8u32) }
+        defer gd_scratch_free(sc)
+        let a: [u64; 4] = [token, offset.cast_unsigned(), sc.addr, origin.to_u64()]
+        if (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, a) ?? 0u64) == 0u64 {
+            let e = gd_last_err()
+            fail wic_hr(if e != 0u32 { e } else { 87u32 })
+        }
+        port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+    }
+
+    fn file_set_len(token: u64, new_size: u64) fails { win32_wic_ext.HrErr } {
+        let sa: [u64; 4] = [token, new_size, 0u64, 0u64]
+        if (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, sa) ?? 0u64) == 0u64 {
+            fail wic_hr(gd_last_err())
+        }
+        let ea: [u64; 1] = [token]
+        if (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 10u64, ea) ?? 0u64) == 0u64 {
+            fail wic_hr(gd_last_err())
+        }
+    }
+
+    fn file_flush(token: u64) fails { win32_wic_ext.HrErr } {
+        let a: [u64; 1] = [token]
+        if (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 9u64, a) ?? 0u64) == 0u64 {
+            fail wic_hr(gd_last_err())
+        }
+    }
+
+    fn file_len(token: u64) -> u64 fails { win32_wic_ext.HrErr } {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { fail wic_hr(8u32) }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [token, sc.addr]
+        if (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 1u64, a) ?? 0u64) == 0u64 {
+            fail wic_hr(gd_last_err())
+        }
+        port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+    }
+
+    fn file_close(token: u64) {
+        gd_file_close(token)
+    }
+
+    fn read_file_by_path(win_path: str, max_bytes: u64) -> Vec<u8> fails { win32_wic_ext.HrErr } {
+        match gd_vfs_read_all(win_path, max_bytes) {
+            .Ok(v) => move v
+            .Err(e) => fail wic_hr(e)
+        }
+    }
+
+    fn read_win32_file_handle(h_file: u64, max_bytes: u64) -> Vec<u8> fails { win32_wic_ext.HrErr } {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { fail wic_hr(8u32) }
+        defer gd_scratch_free(sc)
+        let pa: [u64; 4] = [h_file, 0u64, sc.addr, 1u64]
+        let saved_ok = (gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, pa) ?? 0u64) != 0u64
+        let saved_pos = port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+        let r0: [u64; 4] = [h_file, 0u64, 0u64, 0u64]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, r0)
+        let res = gd_file_read_all_h(h_file, max_bytes)
+        if saved_ok {
+            let rr: [u64; 4] = [h_file, saved_pos, 0u64, 0u64]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_VFS_SEEK_STAT, 0u64, rr)
+        }
+        match res {
+            .Ok(v) => move v
+            .Err(e) => fail wic_hr(e)
+        }
+    }
+
+    fn map_view_of_file(h_section: u64, access: u32, offset_lo: u32, view_size: u64) -> u64 fails { win32_wic_ext.HrErr } {
+        let a: [u64; 5] = [h_section, access.to_u64(), 0u64, offset_lo.to_u64(), view_size]
+        let base = gd_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 0u64, a) ?? 0u64
+        if base == 0u64 {
+            let e = gd_last_err()
+            fail wic_hr(if e != 0u32 { e } else { 87u32 })
+        }
+        base
+    }
+
+    fn unmap_view_of_file(view_base: u64) {
+        if view_base == 0u64 { return }
+        let a: [u64; 1] = [view_base]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, a)
+    }
+
+    fn read_hbitmap_bgra(h_bitmap: u64) -> win32_wic_ext.HostBitmapBits fails { win32_wic_ext.HrErr } {
+        let .Some((width, height, pixels)) = gd_gdi_copy_bitmap_bgra(h_bitmap, false) else {
+            fail win32_wic_ext.HrErr { code: -0x7767_D00Ci32 } // WINCODEC_ERR_WIN32ERROR
+        }
+        win32_wic_ext.HostBitmapBits { width, height, pixels: move pixels }
+    }
+
+    fn decode_platform_image(_container: port_bytes.Guid, _data: [u8]) -> win32_wic_ext.HostDecodedImage fails {
+        win32_wic_ext.HrErr
+    } {
+        fail win32_wic_ext.HrErr { code: win32_wic_ext.WINCODEC_ERR_COMPONENTNOTFOUND }
+    }
+
+    fn encode_jpeg(
+        _width: u32,
+        _height: u32,
+        _pixel_format: port_bytes.Guid,
+        _stride: u32,
+        _pixels: [u8],
+    ) -> Vec<u8> fails { win32_wic_ext.HrErr } {
+        fail win32_wic_ext.HrErr { code: win32_abi_core.E_NOTIMPL }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveD2d1ExtHost` (`win32_d2d1_ext`, slot `0x3B`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveD2d1ExtHost: win32_d2d1_ext.D2d1ExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        gd_probe(addr, len, write)
+    }
+
+    fn desktop_dpi() -> f32 {
+        let da: [u64; 1] = [0u64]
+        let hdc = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, da) ?? 0u64
+        if hdc == 0u64 { return D2D_DEFAULT_DPI }
+        defer {
+            let ra: [u64; 2] = [0u64, hdc]
+            let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, ra)
+        }
+        let a: [u64; 2] = [hdc, 88u64] // LOGPIXELSX
+        let d = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+        if d > 0i32 { d.to_f32() } else { D2D_DEFAULT_DPI }
+    }
+
+    fn window_client_size(hwnd: u64) -> Option<(u32, u32)> {
+        let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, a) ?? 0u64) == 0u64 { return .None }
+        let l = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+        let t = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+        let r = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+        let b = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        let w = if r > l { (r - l).cast_unsigned() } else { 0u32 }
+        let h = if b > t { (b - t).cast_unsigned() } else { 0u32 }
+        .Some((w, h))
+    }
+
+    fn gdi_flush_rgba(hdc: u64, dst_x: i32, dst_y: i32, width: u32, height: u32, rgba: [u8]) -> bool {
+        if hdc == 0u64 || width == 0u32 || height == 0u32 { return false }
+        let .Ok(px) = try std.u64.checked_mul(width.to_u64(), height.to_u64()) else { return false }
+        let .Ok(need) = try std.u64.checked_mul(px, 4u64) else { return false }
+        if rgba.len() < need || need > GD_MAX_SCRATCH { return false }
+        let .Some(sc) = gd_scratch_alloc(48u64 + need) else { return false }
+        defer gd_scratch_free(sc)
+        let bmi = sc.addr
+        let pix = sc.addr + 48u64
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 0u64, 40u32)
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 4u64, width)
+        port_guest_mem.GuestMemSys.wr_u32(bmi + 8u64, (0i64 - height.to_i64()).cast_unsigned().to_u32())
+        port_guest_mem.GuestMemSys.wr_u16(bmi + 12u64, 1u16)
+        port_guest_mem.GuestMemSys.wr_u16(bmi + 14u64, 32u16)
+        let bgra = Vec.zeroed_u8(need)
+        for i in 0u64..px {
+            let o = i * 4u64
+            bgra[o + 0u64] = rgba[o + 2u64]
+            bgra[o + 1u64] = rgba[o + 1u64]
+            bgra[o + 2u64] = rgba[o + 0u64]
+            bgra[o + 3u64] = rgba[o + 3u64]
+        }
+        if !gd_stage_bytes(pix, bgra.view_of()) { return false }
+        let a: [u64; 12] = [
+            hdc, gd_i32_u64(dst_x), gd_i32_u64(dst_y), width.to_u64(), height.to_u64(),
+            0u64, 0u64, 0u64, height.to_u64(), pix, bmi, 0u64,
+        ]
+        gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 2u64, a) ?? 0u64) > 0u32
+    }
+
+    fn load_color_profile(name: str) -> Option<Vec<u8>> {
+        if name.is_empty() { return .None }
+        if name.contains("\\") || name.contains("/") || name.contains(":") {
+            return gd_vfs_read_all(name, GD_MAX_SCRATCH).ok()
+        }
+        let dir = gd_color_directory()?
+        let full = if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+        gd_vfs_read_all(full, GD_MAX_SCRATCH).ok()
+    }
+
+    fn dwrite_layout_text(_u: [u16], _tf: u64, _mw: f32, _mh: f32) -> Option<Vec<win32_d2d1_ext.GlyphRunInfo>> { .None }
+    fn dwrite_extract_layout_runs(_tl: u64) -> Option<Vec<win32_d2d1_ext.GlyphRunInfo>> { .None }
+    fn dwrite_rasterize_glyph(_ff: u64, _gid: u16, _em: f32) -> Option<win32_d2d1_ext.GlyphBitmap> { .None }
+
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        gd_call_va(fn_va, a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `WaveD3dxD3dkmtExtHost` (`win32_d3dx_d3dkmt_ext`, slot `0x3C`)
+// ---------------------------------------------------------------------------
+
+priv const D3DX_SELF_SLOT: u64 = 0x3Cu64
+
+priv layer WaveD3dxD3dkmtExtHost: win32_d3dx_d3dkmt_ext.D3dxD3dkmtExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(gd_probe(addr, len, write))
+    }
+
+    fn kmt_device_state(h_device: u32) -> win32_d3dx_d3dkmt_ext.KmtDeviceState {
+        if h_device == 0u32 { return .NotFound }
+        let .Some(sc) = gd_scratch_alloc(48u64) else { return .NotFound }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, h_device)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, 1u32) // D3DKMT_DEVICESTATE_EXECUTION
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, 0u32)
+        let a: [u64; 1] = [sc.addr]
+        let .Some(r) = gd_call_dll_other(D3DX_SELF_SLOT, "win32u.dll", "NtGdiDdDDIGetDeviceState", a) else {
+            return .NotFound
+        }
+        if gd_lo_i32(r) != 0i32 { return .NotFound }
+        let exec = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64)
+        if exec == 1u32 { .Active } else { .Inactive }
+    }
+
+    fn kmt_monitor_id_for_source(_vid_pn_source_id: u32) -> Option<u32> { .None }
+    fn kmt_is_exclusive_owner(_monitor_id: u32, _h_device: u32) -> bool { false }
+    fn create_effect_sdk26(_req: win32_d3dx_d3dkmt_ext.EffectCreateRequest) -> Option<i32> { .None }
+}

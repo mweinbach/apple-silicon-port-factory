@@ -1,0 +1,765 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveGfx1Host` (`win32_t3_gfx_1`, slot `0x8E`) and `WaveGfx2Host`
+/// (`win32_t3_gfx_2`, slot `0x8F`) layers.
+namespace win32_shard_gfx
+
+priv const GFX1_SELF_SLOT: u64 = 0x8Eu64
+priv const GFX2_SELF_SLOT: u64 = 0x8Fu64
+priv const GFX1_DDERR_UNSUPPORTED: i32 = -0x7FFF_BFFFi32
+priv const GFX1_HR_NOT_SUPPORTED: i32 = -0x7FF8_FFCEi32
+
+priv fn gfx1_pad2(v: u16) -> str {
+    if v < 10u16 { "0$v" } else { "$v" }
+}
+
+priv fn gfx1_event_oid(
+    handle: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 {
+        return .None
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO)
+    req.subop = 3u64
+    req.a0 = handle
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let saved = wh_last_err()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    wh_set_last_err(saved)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r0) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `WaveGfx1Host` (`win32_t3_gfx_1`, slot `0x8E`)
+// ---------------------------------------------------------------------------
+
+priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        wh_probe(addr, len, write)
+    }
+
+    fn heap_block_size(addr: u64) -> Option<u64> {
+        wh_heap_size(addr)
+    }
+
+    fn is_unregistered_host_text(addr: u64) -> bool {
+        !wh_is_valid_cb(addr)
+    }
+
+    fn cotaskmem_alloc(len: u64) -> u64 {
+        wh_cotask_alloc(len)
+    }
+
+    fn cotaskmem_free(addr: u64) {
+        wh_cotask_free(addr)
+    }
+
+    fn cotaskmem_extent(_addr: u64) -> Option<u64> { .None }
+
+    fn sys_alloc_string(units: [u16]) -> u64 {
+        wh_sys_alloc_string(units)
+    }
+
+    fn hstring_read(hstr: u64) -> Option<str> {
+        wh_hstring_read(hstr)
+    }
+
+    fn hstring_create(text: str) -> Option<u64> {
+        wh_hstring_create(text)
+    }
+
+    fn hstring_delete(hstr: u64) {
+        wh_hstring_delete(hstr)
+    }
+
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wh_call_va(fn_va, a)
+    }
+
+    fn gdi_create_compatible_dc(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a) ?? 0u64
+    }
+
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        (wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_get_object_type(h: u64) -> u32 {
+        wh_gdi_get_object_type(h)
+    }
+
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 {
+        let a: [u64; 2] = [hdc, i32_u64(index)]
+        lo_i32(wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, a) ?? 0u64)
+    }
+
+    fn gdi_get_clip_rgndata(hdc: u64) -> Option<Vec<u8>> {
+        let ra: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+        let hrgn = wh_call_dll("gdi32.dll", "CreateRectRgn", ra) ?? 0u64
+        if hrgn == 0u64 {
+            return .None
+        }
+        defer {
+            let da: [u64; 1] = [hrgn]
+            let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, da)
+        }
+        let ca: [u64; 2] = [hdc, hrgn]
+        if lo_i32(wh_call_dll("gdi32.dll", "GetClipRgn", ca) ?? 0u64) != 1i32 {
+            return .None
+        }
+        wh_gdi_get_region_data(hrgn)
+    }
+
+    fn gdi_get_clip_box(hdc: u64) -> Option<win32_t3_gfx_1.Rect> {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [hdc, sc.addr]
+        if lo_i32(wh_call_dll("gdi32.dll", "GetClipBox", a) ?? 0u64) <= 0i32 {
+            return .None
+        }
+        .Some(win32_t3_gfx_1.Rect {
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        })
+    }
+
+    fn gdi_on_composed_frame() {}
+
+    fn user_get_window_rect(hwnd: u64) -> Option<win32_t3_gfx_1.Rect> {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        .Some(win32_t3_gfx_1.Rect {
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        })
+    }
+
+    fn ddraw_create(guid_va: u64, outer_va: u64, out_dd_va: u64) -> i32 {
+        let a: [u64; 3] = [guid_va, out_dd_va, outer_va]
+        lo_i32(wh_call_dll_other(GFX1_SELF_SLOT, "ddraw.dll", "DirectDrawCreate", a) ?? i32_u64(GFX1_DDERR_UNSUPPORTED))
+    }
+
+    fn ddraw_enumerate_w(cb_va: u64, ctx_va: u64) -> i32 {
+        let a: [u64; 2] = [cb_va, ctx_va]
+        lo_i32(wh_call_dll_other(GFX1_SELF_SLOT, "ddraw.dll", "DirectDrawEnumerateW", a) ?? i32_u64(GFX1_DDERR_UNSUPPORTED))
+    }
+
+    fn query_host_diag() -> win32_t3_gfx_1.HostDiagInfo {
+        let info = win32_t3_gfx_1.HostDiagInfo.defaults()
+        if wh_sys_summary() is .Some((cpus, mem)) {
+            if cpus > 0u32 { info.cpu_count = cpus }
+            info.phys_mem_bytes = mem
+        }
+        if wh_op_str_out(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64) is .Some(name) && !name.is_empty() {
+            info.hostname = name
+        }
+        let sx_a: [u64; 1] = [0u64]
+        let sy_a: [u64; 1] = [1u64]
+        let sw = lo_i32(wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, sx_a) ?? 0u64)
+        let sh_px = lo_i32(wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, sy_a) ?? 0u64)
+        if sw > 0i32 { info.display_w = sw.cast_unsigned() }
+        if sh_px > 0i32 { info.display_h = sh_px.cast_unsigned() }
+        if wh_scratch_alloc(16u64) is .Some(sc) {
+            let ta: [u64; 1] = [sc.addr]
+            if wh_fwd(port_wave_abi.WAVE_OP_CLOCK_SYSTEM_TIMES, 2u64, ta).is_some() {
+                let yr = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 0u64)
+                let mo = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 2u64)
+                let dy = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 6u64)
+                let hr = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 8u64)
+                let mn = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 10u64)
+                let se = port_guest_mem.GuestMemSys.rd_u16(sc.addr + 12u64)
+                if yr >= 1601u16 {
+                    let h_s = gfx1_pad2(hr)
+                    let m_s = gfx1_pad2(mn)
+                    let s_s = gfx1_pad2(se)
+                    let mo_s = gfx1_pad2(mo)
+                    let dy_s = gfx1_pad2(dy)
+                    info.time_eng = "$mo/$dy/$yr, $h_s:$m_s:$s_s"
+                    info.time_loc = "$yr-$mo_s-$dy_s, $h_s:$m_s:$s_s"
+                }
+            }
+            wh_scratch_free(sc)
+        }
+        move info
+    }
+
+    fn qpc_now() -> i64 {
+        match wh_qpc_qpf() {
+            .Some(q) => q.0
+            .None => 0i64
+        }
+    }
+
+    fn qpc_freq() -> i64 {
+        match wh_qpc_qpf() {
+            .Some(q) => if q.1 > 0i64 { q.1 } else { 10_000_000i64 }
+            .None => 10_000_000i64
+        }
+    }
+
+    fn primary_refresh_hz() -> u32 { 60u32 }
+    fn adapter_luid() -> u64 { 0u64 }
+
+    fn dwm_enable_mmcss(enable: bool) -> i32 {
+        let a: [u64; 1] = [if enable { 1u64 } else { 0u64 }]
+        match wh_call_dll_other(GFX1_SELF_SLOT, "dwmapi.dll", "DwmEnableMMCSS", a) {
+            .Some(r) => lo_i32(r)
+            .None => if enable { GFX1_HR_NOT_SUPPORTED } else { win32_abi_core.S_OK }
+        }
+    }
+
+    fn dwm_has_composition_clock() -> bool { false }
+
+    fn nt_dcomp_create_shared_resource_handle(resource_type: u32, out_handle_va: u64) -> i32 {
+        let a: [u64; 2] = [resource_type.to_u64(), out_handle_va]
+        lo_i32(
+            wh_call_dll_other(GFX1_SELF_SLOT, "win32u.dll", "NtDCompositionCreateSharedResourceHandle", a)
+                ?? i32_u64(win32_abi_core.STATUS_NOT_IMPLEMENTED),
+        )
+    }
+
+    fn win32u_confirm_channel_batches(_frame_id: u64) {}
+    fn win32u_composition_surface_id(_handle: u64) -> Option<u64> { .None }
+    fn win32u_shared_trigger_id(_handle: u64) -> Option<u64> { .None }
+
+    fn handle_alloc_dcomp(kind: u32, obj_id: u64) -> Option<u64> {
+        let ea: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+        let ev_h = wh_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, ea) ?? 0u64
+        if ev_h == 0u64 {
+            return .None
+        }
+        let .Some(oid) = gfx1_event_oid(ev_h) else {
+            wh_close_handle(ev_h)
+            return .None
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+        req.a0 = WH_DCOMP_REG_KIND_BASE + kind.to_u64()
+        req.a1 = oid
+        req.a2 = obj_id
+        req.a3 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+            wh_close_handle(ev_h)
+            return .None
+        }
+        .Some(ev_h)
+    }
+
+    fn handle_resolve_dcomp(handle: u64, kind: u32) -> Option<u64> {
+        let oid = gfx1_event_oid(handle)?
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+        req.a0 = WH_DCOMP_REG_KIND_BASE + kind.to_u64()
+        req.a1 = oid
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let saved = wh_last_err()
+        let rc = port_wave_abi.host_call(mut req, mut rep)
+        wh_set_last_err(saved)
+        if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+    }
+
+    fn handle_duplicate_same_access(handle: u64) -> Option<u64> {
+        wh_duplicate_handle(handle)
+    }
+
+    fn handle_close(handle: u64) {
+        wh_close_handle(handle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `WaveGfx2Host` (`win32_t3_gfx_2`, slot `0x8F`)
+// ---------------------------------------------------------------------------
+
+priv fn gfx2_gl_call_matrix(
+    name: str,
+    m: [f64],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if m.len() < 16u64 {
+        return
+    }
+    let .Some(sc) = wh_scratch_alloc(128u64) else { return }
+    defer wh_scratch_free(sc)
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr + i * 8u64, std.f64.to_bits(m[i]))
+    }
+    let a: [u64; 1] = [sc.addr]
+    let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", name, a)
+}
+
+priv layer WaveGfx2Host: win32_t3_gfx_2.Gfx2Host needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn heap_alloc(size: u64, zero: bool) -> u64 {
+        wh_heap_alloc(size, zero)
+    }
+
+    fn heap_realloc(ptr: u64, size: u64, zero: bool) -> u64 {
+        wh_heap_realloc(ptr, size, zero)
+    }
+
+    fn heap_free(ptr: u64) {
+        let _ = wh_heap_free(ptr)
+    }
+
+    fn co_task_mem_alloc(size: u64) -> u64 {
+        wh_cotask_alloc(size)
+    }
+
+    fn sys_string_len(bstr_va: u64) -> Option<u32> {
+        wh_sys_string_len(bstr_va)
+    }
+
+    fn sys_alloc_string_len(units: [u16]) -> Option<u64> {
+        let b = wh_sys_alloc_string(units)
+        if b == 0u64 { .None } else { .Some(b) }
+    }
+
+    fn safe_array_access_data(psa_va: u64, pp_data_va: u64) -> i32 {
+        let a: [u64; 2] = [psa_va, pp_data_va]
+        lo_i32(wh_fwd(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 4u64, a) ?? i32_u64(win32_abi_core.E_NOTIMPL))
+    }
+
+    fn safe_array_unlock(psa_va: u64) -> i32 {
+        let a: [u64; 1] = [psa_va]
+        lo_i32(wh_fwd(port_wave_abi.WAVE_OP_SAFEARRAY_OP, 12u64, a) ?? i32_u64(win32_abi_core.E_NOTIMPL))
+    }
+
+    fn direct3d_create8(sdk_version: u32) -> u64 {
+        let a: [u64; 1] = [sdk_version.to_u64()]
+        wh_call_dll_other(GFX2_SELF_SLOT, "d3d8.dll", "Direct3DCreate8", a) ?? 0u64
+    }
+
+    fn winrt_get_string(hstring: u64) -> Option<str> {
+        wh_hstring_read(hstring)
+    }
+
+    fn winrt_create_string(text: str) -> Option<u64> {
+        wh_hstring_create(text)
+    }
+
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64> {
+        let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
+        wh_call_va(fn_va, a)
+    }
+
+    fn gdi_create_compatible_dc(hdc: u64) -> u64 {
+        let a: [u64; 1] = [hdc]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a) ?? 0u64
+    }
+
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        (wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_delete_object(hobj: u64) -> bool {
+        let a: [u64; 1] = [hobj]
+        (wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_select_object(hdc: u64, hobj: u64) -> u64 {
+        let a: [u64; 2] = [hdc, hobj]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, a) ?? 0u64
+    }
+
+    fn gdi_get_object_type(hobj: u64) -> u32 {
+        wh_gdi_get_object_type(hobj)
+    }
+
+    fn gdi_get_stock_object(index: i32) -> u64 {
+        let a: [u64; 1] = [i32_u64(index)]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 2u64, a) ?? 0u64
+    }
+
+    fn gdi_create_solid_brush(color: u32) -> u64 {
+        let a: [u64; 1] = [color.to_u64()]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, a) ?? 0u64
+    }
+
+    fn gdi_create_dib_section(
+        hdc: u64,
+        bmi_bytes: [u8],
+        usage: u32,
+    ) -> Option<win32_t3_gfx_2.GdiDibResult> {
+        if bmi_bytes.len() < 40u64 || bmi_bytes.len() > 65536u64 {
+            return .None
+        }
+        let .Some(sc) = wh_scratch_alloc(16u64 + bmi_bytes.len()) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+        let bmi_va = sc.addr + 16u64
+        if !wh_stage_bytes(bmi_va, bmi_bytes) {
+            return .None
+        }
+        let a: [u64; 6] = [hdc, bmi_va, usage.to_u64(), sc.addr, 0u64, 0u64]
+        let hbitmap = wh_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 2u64, a) ?? 0u64
+        if hbitmap == 0u64 {
+            return .None
+        }
+        .Some(win32_t3_gfx_2.GdiDibResult {
+            hbitmap
+            bits_va: port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+        })
+    }
+
+    fn gdi_get_dib_section_info(hbmp: u64) -> Option<win32_t3_gfx_2.GdiDibSectionInfo> {
+        let .Some(sc) = wh_scratch_alloc(112u64) else { return .None }
+        defer wh_scratch_free(sc)
+        let a: [u64; 3] = [hbmp, 104u64, sc.addr]
+        if lo32(wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, a) ?? 0u64) < 72u32 {
+            return .None
+        }
+        let bits_va = port_guest_mem.GuestMemSys.rd_u64(sc.addr + 24u64)
+        let hdr: [u8; 40] = [0u8; 40]
+        if !wh_read_guest(sc.addr + 32u64, mut hdr) {
+            return .None
+        }
+        .Some(win32_t3_gfx_2.GdiDibSectionInfo { bits_va, bmi_header: hdr })
+    }
+
+    fn gdi_set_bk_color(hdc: u64, color: u32) -> u32 {
+        let a: [u64; 2] = [hdc, color.to_u64()]
+        lo32(wh_call_dll("gdi32.dll", "SetBkColor", a) ?? 0xFFFF_FFFFu64)
+    }
+
+    fn gdi_set_stretch_blt_mode(hdc: u64, mode: i32) -> i32 {
+        let a: [u64; 2] = [hdc, i32_u64(mode)]
+        lo_i32(wh_call_dll("gdi32.dll", "SetStretchBltMode", a) ?? 0u64)
+    }
+
+    fn gdi_pat_blt(hdc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
+        let a: [u64; 6] = [hdc, i32_u64(x), i32_u64(y), i32_u64(w), i32_u64(h), rop.to_u64()]
+        (wh_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_bit_blt(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, rop: u32) -> bool {
+        let a: [u64; 9] = [
+            dst, i32_u64(x), i32_u64(y), i32_u64(w), i32_u64(h),
+            src, i32_u64(sx), i32_u64(sy), rop.to_u64(),
+        ]
+        (wh_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 0u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_stretch_blt(
+        dst: u64, dx: i32, dy: i32, dw: i32, dh: i32,
+        src: u64, sx: i32, sy: i32, sw: i32, sh_px: i32, rop: u32,
+    ) -> bool {
+        let a: [u64; 11] = [
+            dst, i32_u64(dx), i32_u64(dy), i32_u64(dw), i32_u64(dh),
+            src, i32_u64(sx), i32_u64(sy), i32_u64(sw), i32_u64(sh_px), rop.to_u64(),
+        ]
+        (wh_call_dll("gdi32.dll", "StretchBlt", a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_create_rect_rgn(l: i32, t: i32, r: i32, b: i32) -> u64 {
+        let a: [u64; 4] = [i32_u64(l), i32_u64(t), i32_u64(r), i32_u64(b)]
+        wh_call_dll("gdi32.dll", "CreateRectRgn", a) ?? 0u64
+    }
+
+    fn gdi_set_rect_rgn(hrgn: u64, l: i32, t: i32, r: i32, b: i32) -> bool {
+        let a: [u64; 5] = [hrgn, i32_u64(l), i32_u64(t), i32_u64(r), i32_u64(b)]
+        (wh_call_dll("gdi32.dll", "SetRectRgn", a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_combine_rgn(dst: u64, s1: u64, s2: u64, mode: i32) -> i32 {
+        let a: [u64; 4] = [dst, s1, s2, i32_u64(mode)]
+        lo_i32(wh_call_dll("gdi32.dll", "CombineRgn", a) ?? 0u64)
+    }
+
+    fn gdi_get_clip_rgn(hdc: u64, hrgn: u64) -> i32 {
+        let a: [u64; 2] = [hdc, hrgn]
+        lo_i32(wh_call_dll("gdi32.dll", "GetClipRgn", a) ?? i32_u64(-1i32))
+    }
+
+    fn gdi_ext_select_clip_rgn(hdc: u64, hrgn: u64, mode: i32) -> i32 {
+        let a: [u64; 3] = [hdc, hrgn, i32_u64(mode)]
+        lo_i32(wh_call_dll("gdi32.dll", "ExtSelectClipRgn", a) ?? 0u64)
+    }
+
+    fn gdi_select_clip_rgn(hdc: u64, hrgn: u64) -> i32 {
+        let a: [u64; 2] = [hdc, hrgn]
+        lo_i32(wh_call_dll("gdi32.dll", "SelectClipRgn", a) ?? 0u64)
+    }
+
+    fn gl_current_context() -> Option<win32_t3_gfx_2.GlContextIds> {
+        let empty: [u64; 0] = []
+        let hglrc = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "wglGetCurrentContext", empty) ?? 0u64
+        if hglrc == 0u64 {
+            return .None
+        }
+        .Some(win32_t3_gfx_2.GlContextIds {
+            ctx_id: hglrc
+            share_group_id: hglrc
+            programmable: false
+            array_buffer_bound: false
+            element_buffer_bound: false
+            in_begin: false
+        })
+    }
+
+    fn gl_set_error(_err: u32) {}
+
+    fn gl_resolve_proc(name: str) -> u64 {
+        let .Some(sc) = wh_scratch_alloc(name.len() + 16u64) else { return 0u64 }
+        defer wh_scratch_free(sc)
+        if !wh_stage_cstr(sc.addr, sc.size, name) {
+            return 0u64
+        }
+        let a: [u64; 1] = [sc.addr]
+        let p = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "wglGetProcAddress", a) ?? 0u64
+        if p != 0u64 && !wh_in_slot_band(p, GFX2_SELF_SLOT) {
+            return p
+        }
+        wh_resolve_other(GFX2_SELF_SLOT, "opengl32.dll", name) ?? 0u64
+    }
+
+    fn gl_get_state_f64(_pname: u32) -> Option<Vec<f64>> { .None }
+
+    fn gl_begin(mode: u32) {
+        let a: [u64; 1] = [mode.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glBegin", a)
+    }
+
+    fn gl_end() {
+        let empty: [u64; 0] = []
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glEnd", empty)
+    }
+
+    fn gl_vertex4d(x: f64, y: f64, z: f64, w: f64) {
+        let bx = std.f64.to_bits(x)
+        let by = std.f64.to_bits(y)
+        let bz = std.f64.to_bits(z)
+        let bw = std.f64.to_bits(w)
+        let a: [u64; 4] = [bx, by, bz, bw]
+        if wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glVertex4d", a, 0x0Fu32, bx, by, bz, bw).is_some() {
+            return
+        }
+        let fx = std.f32.to_bits(x.to_f32()).to_u64()
+        let fy = std.f32.to_bits(y.to_f32()).to_u64()
+        let fz = std.f32.to_bits(z.to_f32()).to_u64()
+        let fw = std.f32.to_bits(w.to_f32()).to_u64()
+        let fa: [u64; 4] = [fx, fy, fz, fw]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glVertex4f", fa, 0x0Fu32, fx, fy, fz, fw)
+    }
+
+    fn gl_color4f(r: f32, g: f32, b: f32, a_ch: f32) {
+        let br = std.f32.to_bits(r).to_u64()
+        let bg = std.f32.to_bits(g).to_u64()
+        let bb = std.f32.to_bits(b).to_u64()
+        let ba = std.f32.to_bits(a_ch).to_u64()
+        let a: [u64; 4] = [br, bg, bb, ba]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glColor4f", a, 0x0Fu32, br, bg, bb, ba)
+    }
+
+    fn gl_normal3f(x: f32, y: f32, z: f32) {
+        let bx = std.f32.to_bits(x).to_u64()
+        let by = std.f32.to_bits(y).to_u64()
+        let bz = std.f32.to_bits(z).to_u64()
+        let a: [u64; 3] = [bx, by, bz]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glNormal3f", a, 0x07u32, bx, by, bz, 0u64)
+    }
+
+    fn gl_texcoord4d(s: f64, t: f64, r: f64, q: f64) {
+        let bs = std.f64.to_bits(s)
+        let bt = std.f64.to_bits(t)
+        let br = std.f64.to_bits(r)
+        let bq = std.f64.to_bits(q)
+        let a: [u64; 4] = [bs, bt, br, bq]
+        if wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glTexCoord4d", a, 0x0Fu32, bs, bt, br, bq).is_some() {
+            return
+        }
+        let fs = std.f32.to_bits(s.to_f32()).to_u64()
+        let ft = std.f32.to_bits(t.to_f32()).to_u64()
+        let fr = std.f32.to_bits(r.to_f32()).to_u64()
+        let fq = std.f32.to_bits(q.to_f32()).to_u64()
+        let fa: [u64; 4] = [fs, ft, fr, fq]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glTexCoord4f", fa, 0x0Fu32, fs, ft, fr, fq)
+    }
+
+    fn gl_enable(cap: u32) {
+        let a: [u64; 1] = [cap.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glEnable", a)
+    }
+
+    fn gl_disable(cap: u32) {
+        let a: [u64; 1] = [cap.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glDisable", a)
+    }
+
+    fn gl_set_client_state(array: u32, enabled: bool) {
+        let sym = if enabled { "glEnableClientState" } else { "glDisableClientState" }
+        let a: [u64; 1] = [array.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", sym, a)
+    }
+
+    fn gl_matrix_mode(mode: u32) {
+        let a: [u64; 1] = [mode.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glMatrixMode", a)
+    }
+
+    fn gl_load_identity() {
+        let empty: [u64; 0] = []
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glLoadIdentity", empty)
+    }
+
+    fn gl_load_matrixd(m: [f64]) { gfx2_gl_call_matrix("glLoadMatrixd", m) }
+    fn gl_mult_matrixd(m: [f64]) { gfx2_gl_call_matrix("glMultMatrixd", m) }
+
+    fn gl_push_matrix() {
+        let empty: [u64; 0] = []
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPushMatrix", empty)
+    }
+
+    fn gl_pop_matrix() {
+        let empty: [u64; 0] = []
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPopMatrix", empty)
+    }
+
+    fn gl_bind_texture(target: u32, tex: u32) {
+        let a: [u64; 2] = [target.to_u64(), tex.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glBindTexture", a)
+    }
+
+    fn gl_is_texture(tex: u32) -> bool {
+        let a: [u64; 1] = [tex.to_u64()]
+        (wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glIsTexture", a) ?? 0u64) != 0u64
+    }
+
+    fn gl_bound_texture_2d() -> u32 {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return 0u32 }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 2] = [0x8069u64, sc.addr] // GL_TEXTURE_BINDING_2D
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glGetIntegerv", a)
+        port_guest_mem.GuestMemSys.rd_u32(sc.addr)
+    }
+
+    fn gl_tex_image_2d(
+        target: u32,
+        level: i32,
+        internal_fmt: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        data_type: u32,
+        pixels_va: u64,
+    ) {
+        let a: [u64; 9] = [
+            target.to_u64(), i32_u64(level), i32_u64(internal_fmt),
+            i32_u64(width), i32_u64(height), i32_u64(border),
+            format.to_u64(), data_type.to_u64(), pixels_va,
+        ]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glTexImage2D", a)
+    }
+
+    fn gl_tex_parameteri(target: u32, pname: u32, param: i32) {
+        let a: [u64; 3] = [target.to_u64(), pname.to_u64(), i32_u64(param)]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glTexParameteri", a)
+    }
+
+    fn gl_tex_parameterf(target: u32, pname: u32, param: f32) {
+        let bp = std.f32.to_bits(param).to_u64()
+        let a: [u64; 3] = [target.to_u64(), pname.to_u64(), bp]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glTexParameterf", a, 0x04u32, 0u64, 0u64, bp, 0u64)
+    }
+
+    fn gl_get_tex_parameteri(target: u32, pname: u32) -> Option<i32> {
+        let va = wh_resolve_other(GFX2_SELF_SLOT, "opengl32.dll", "glGetTexParameteriv")?
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 3] = [target.to_u64(), pname.to_u64(), sc.addr]
+        let _ = wh_call_va(va, a)?
+        .Some(port_guest_mem.GuestMemSys.rd_u32(sc.addr).cast_signed())
+    }
+
+    fn gl_get_tex_parameterf(target: u32, pname: u32) -> Option<f32> {
+        let va = wh_resolve_other(GFX2_SELF_SLOT, "opengl32.dll", "glGetTexParameterfv")?
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 3] = [target.to_u64(), pname.to_u64(), sc.addr]
+        let _ = wh_call_va(va, a)?
+        .Some(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr)))
+    }
+
+    fn gl_get_tex_level_parameteri(target: u32, level: i32, pname: u32) -> Option<i32> {
+        let va = wh_resolve_other(GFX2_SELF_SLOT, "opengl32.dll", "glGetTexLevelParameteriv")?
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return .None }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 4] = [target.to_u64(), i32_u64(level), pname.to_u64(), sc.addr]
+        let _ = wh_call_va(va, a)?
+        .Some(port_guest_mem.GuestMemSys.rd_u32(sc.addr).cast_signed())
+    }
+
+    fn gl_get_tex_image(target: u32, level: i32, format: u32, data_type: u32, pixels_va: u64) {
+        let a: [u64; 5] = [target.to_u64(), i32_u64(level), format.to_u64(), data_type.to_u64(), pixels_va]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glGetTexImage", a)
+    }
+
+    fn gl_pixel_storei(pname: u32, param: i32) {
+        let a: [u64; 2] = [pname.to_u64(), i32_u64(param)]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPixelStorei", a)
+    }
+
+    fn gl_clear_color(r: f32, g: f32, b: f32, a_ch: f32) {
+        let br = std.f32.to_bits(r).to_u64()
+        let bg = std.f32.to_bits(g).to_u64()
+        let bb = std.f32.to_bits(b).to_u64()
+        let ba = std.f32.to_bits(a_ch).to_u64()
+        let a: [u64; 4] = [br, bg, bb, ba]
+        let _ = wh_call_dll_other_xmm(GFX2_SELF_SLOT, "opengl32.dll", "glClearColor", a, 0x0Fu32, br, bg, bb, ba)
+    }
+
+    fn gl_clear(mask: u32) {
+        let a: [u64; 1] = [mask.to_u64()]
+        let _ = wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glClear", a)
+    }
+
+    fn gl_push_attrib(mask: u32) -> bool {
+        let a: [u64; 1] = [mask.to_u64()]
+        wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPushAttrib", a).is_some()
+    }
+
+    fn gl_pop_attrib() -> bool {
+        let empty: [u64; 0] = []
+        wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPopAttrib", empty).is_some()
+    }
+
+    fn gl_push_client_attrib(mask: u32) -> bool {
+        let a: [u64; 1] = [mask.to_u64()]
+        wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPushClientAttrib", a).is_some()
+    }
+
+    fn gl_pop_client_attrib() -> bool {
+        let empty: [u64; 0] = []
+        wh_call_dll_other(GFX2_SELF_SLOT, "opengl32.dll", "glPopClientAttrib", empty).is_some()
+    }
+
+    fn glu_tess_query_props(_tess: u64) -> Option<win32_t3_gfx_2.GluTessProps> { .None }
+    fn glu_nurbs_exists(_nobj: u64) -> bool { false }
+}

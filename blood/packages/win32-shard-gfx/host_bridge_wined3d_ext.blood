@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWined3dExtHost` layer for `win32_wined3d_ext` (slot `0x7F`),
+/// including non-blocking in-shard sibling bridging to `win32_wined3d_core`
+/// (slot `0x7E`).
+namespace win32_shard_gfx
+
+priv const WDE_DXGI_UNSUPPORTED: i32 = -0x7785_FFFCi32
+priv const WDE_HR_INVALID: i32 = -0x7789_F794i32
+priv const WDE_E_NOTIMPL: i32 = -0x7FFF_BFFFi32
+priv const WDE_E_FAIL: i32 = -0x7FFF_BFFBi32
+
+priv fn wd_core_obj_kind(ext_kind: u32) -> Option<u32> {
+    match ext_kind {
+        1u32 => .Some(win32_wined3d_core.OBJ_DEVICE)
+        2u32 => .Some(win32_wined3d_core.OBJ_RESOURCE)
+        3u32 => .Some(win32_wined3d_core.OBJ_VK_INSTANCE)
+        _ => .None
+    }
+}
+
+priv fn wd_core_dispatch_name(
+    mut cst: win32_wined3d_core.Wined3dCoreState,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_core.Wined3dCoreHost,
+} {
+    let n = args.len()
+    let rcx = if n > 0u64 { args[0u64] } else { 0u64 }
+    let rdx = if n > 1u64 { args[1u64] } else { 0u64 }
+    let r8 = if n > 2u64 { args[2u64] } else { 0u64 }
+    let r9 = if n > 3u64 { args[3u64] } else { 0u64 }
+    let stack_va: u64 = 0u64
+    let sc_opt: Option<WhScratch> = .None
+    if n > 4u64 {
+        let .Some(sc) = wh_scratch_alloc((n - 4u64) * 8u64) else { return .None }
+        for i in 4u64..n {
+            port_guest_mem.GuestMemSys.wr_u64(sc.addr + (i - 4u64) * 8u64, args[i])
+        }
+        stack_va = sc.addr
+        sc_opt = .Some(sc)
+    }
+    let wa = win32_wined3d_core.Win64Args.from_regs(rcx, rdx, r8, r9, stack_va)
+    let res = win32_wined3d_core.dispatch_by_name_with_host(mut cst, name, wa)
+    if sc_opt is .Some(sc) {
+        wh_scratch_free(sc)
+    }
+    match res {
+        .Some(r) => .Some(r.rax)
+        .None => .None
+    }
+}
+
+priv fn wd_primary_monitor() -> Option<win32_wined3d_ext.HostMonitor> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(sc) = wh_scratch_alloc(128u64) else { return .None }
+    defer wh_scratch_free(sc)
+    let ma: [u64; 2] = [0u64, 1u64] // MONITOR_DEFAULTTOPRIMARY
+    let hmon = wh_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 3u64, ma) ?? 0u64
+    if hmon != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 40u32)
+        let ia: [u64; 2] = [hmon, sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 4u64, ia) ?? 0u64) != 0u64 {
+            let l = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            let t = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            let r = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+            let b = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 16u64).cast_signed()
+            let w = if r > l { (r - l).cast_unsigned() } else { 1920u32 }
+            let h = if b > t { (b - t).cast_unsigned() } else { 1080u32 }
+            let modes: Vec<win32_wined3d_ext.HostDisplayMode> = [
+                win32_wined3d_ext.HostDisplayMode { width: w, height: h, refresh_hz: 60u32 },
+            ]
+            return .Some(win32_wined3d_ext.HostMonitor {
+                id: 0u32
+                left: l
+                top: t
+                right: r
+                bottom: b
+                refresh_hz: 60u32
+                hmonitor: hmon
+                modes: move modes
+            })
+        }
+    }
+    let sx_a: [u64; 1] = [0u64]
+    let sy_a: [u64; 1] = [1u64]
+    let sw = lo_i32(wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, sx_a) ?? 0u64)
+    let sh_px = lo_i32(wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, sy_a) ?? 0u64)
+    if sw <= 0i32 || sh_px <= 0i32 {
+        return .None
+    }
+    let modes: Vec<win32_wined3d_ext.HostDisplayMode> = [
+        win32_wined3d_ext.HostDisplayMode {
+            width: sw.cast_unsigned()
+            height: sh_px.cast_unsigned()
+            refresh_hz: 60u32
+        },
+    ]
+    .Some(win32_wined3d_ext.HostMonitor {
+        id: 0u32
+        left: 0i32
+        top: 0i32
+        right: sw
+        bottom: sh_px
+        refresh_hz: 60u32
+        hmonitor: 0u64
+        modes: move modes
+    })
+}
+
+priv fn wd_build_pipeline_snap(
+    p: win32_wined3d_core.Pipeline,
+) -> win32_wined3d_ext.HostPipelineSnapshot {
+    let snap = win32_wined3d_ext.HostPipelineSnapshot {
+        valid: true
+        topology: p.topology
+        patch: p.patch
+        factor: [
+            std.f32.to_bits(p.factor[0u64]),
+            std.f32.to_bits(p.factor[1u64]),
+            std.f32.to_bits(p.factor[2u64]),
+            std.f32.to_bits(p.factor[3u64]),
+        ]
+        mask: p.mask
+        stencil: p.stencil
+        predicate_allows: true
+        has_legacy: p.has_legacy
+    }
+    for i in 0u64..p.viewports.len() {
+        let vp = p.viewports[i]
+        snap.viewports.push(win32_wined3d_ext.HostViewport {
+            x: std.f32.to_bits(vp[0u64])
+            y: std.f32.to_bits(vp[1u64])
+            w: std.f32.to_bits(vp[2u64])
+            h: std.f32.to_bits(vp[3u64])
+            min_z: std.f32.to_bits(vp[4u64])
+            max_z: std.f32.to_bits(vp[5u64])
+        })
+    }
+    for i in 0u64..p.scissors.len() {
+        let sc = p.scissors[i]
+        snap.scissors.push(win32_wined3d_ext.HostRectI32 {
+            left: sc.left
+            top: sc.top
+            right: sc.right
+            bottom: sc.bottom
+        })
+    }
+    let keys = p.bindings.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(b) = p.bindings.get_view(k) else { continue }
+        let kind = win32_wined3d_core.slot_kind(k)
+        let arg_a = win32_wined3d_core.slot_arg_a(k)
+        let arg_b = (k & 0xFFFFu64).to_u32()
+        match kind {
+            1u32 => { snap.declaration = b.handle }
+            2u32 => {
+                snap.index_buffer = b.handle
+                snap.index_format = b.args[0u64]
+                snap.index_offset = b.args[1u64]
+            }
+            3u32 => {
+                let idx = arg_a.to_u64()
+                if idx < 64u64 {
+                    let need = idx + 1u64
+                    if snap.streams.len() < need {
+                        snap.streams.reserve(need - snap.streams.len())
+                        while snap.streams.len() < need {
+                            snap.streams.push(win32_wined3d_ext.HostStream {})
+                        }
+                    }
+                    snap.streams[idx] = win32_wined3d_ext.HostStream {
+                        buffer: b.handle
+                        offset: b.args[0u64]
+                        stride: b.args[1u64]
+                        frequency: b.args[2u64]
+                        flags: b.args[3u64]
+                    }
+                }
+            }
+            4u32 => {
+                if b.handle != 0u64 { snap.has_any_stream_output = true }
+            }
+            5u32 => {
+                if arg_a == 5u32 {
+                    snap.cs_cbs.push(win32_wined3d_ext.HostCbBinding {
+                        slot: arg_b
+                        handle: b.handle
+                        offset: b.args[0u64]
+                        size: b.args[1u64]
+                    })
+                }
+            }
+            10u32 => {
+                if arg_a == 5u32 {
+                    snap.cs_shader = b.handle
+                } else if b.handle != 0u64 {
+                    snap.has_any_gfx_shader = true
+                }
+            }
+            12u32 => {
+                if arg_a == 4u32 && b.handle != 0u64 { snap.has_ps_srv = true }
+                if arg_a == 5u32 {
+                    snap.cs_srvs.push(win32_wined3d_ext.HostViewBinding {
+                        slot: arg_b
+                        handle: b.handle
+                        has_view: b.has_view
+                        view: wd_view_core_to_ext(b.view)
+                    })
+                }
+            }
+            13u32 => {
+                if arg_a == 1u32 {
+                    snap.cs_uavs.push(win32_wined3d_ext.HostViewBinding {
+                        slot: arg_b
+                        handle: b.handle
+                        has_view: b.has_view
+                        view: wd_view_core_to_ext(b.view)
+                    })
+                }
+            }
+            14u32 => {
+                if arg_a > 0u32 && b.handle != 0u64 { snap.has_extra_target = true }
+                snap.rts.push(win32_wined3d_ext.HostViewBinding {
+                    slot: arg_a
+                    handle: b.handle
+                    has_view: b.has_view
+                    view: wd_view_core_to_ext(b.view)
+                })
+            }
+            15u32 => {
+                if b.has_view {
+                    snap.has_dsv = true
+                    snap.dsv = wd_view_core_to_ext(b.view)
+                }
+            }
+            _ => {}
+        }
+    }
+    move snap
+}
+
+priv layer WaveWined3dExtLeaf: win32_wined3d_ext.Wined3dExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        wh_probe(addr, len, write)
+    }
+
+    fn call_guest2(fn_va: u64, a0: u64, a1: u64) -> Option<u64> {
+        let a: [u64; 2] = [a0, a1]
+        wh_call_va(fn_va, a)
+    }
+
+    fn mutex_lock() {}
+    fn mutex_unlock() {}
+
+    fn list_monitors() -> Vec<win32_wined3d_ext.HostMonitor> {
+        match wd_primary_monitor() {
+            .Some(m) => [move m]
+            .None => []
+        }
+    }
+
+    fn find_monitor(id: u32) -> Option<win32_wined3d_ext.HostMonitor> {
+        if id == 0u32 { wd_primary_monitor() } else { .None }
+    }
+
+    fn adapter_gpu_info() -> win32_wined3d_ext.HostGpuInfo {
+        match wh_sys_summary() {
+            .Some(s) => win32_wined3d_ext.HostGpuInfo {
+                available: false
+                name: "CPU (NO3D)"
+                reported_vram: 0u64
+                physical_memory: s.1
+                pci_device_id: 0u32
+                luid: 0u64
+            }
+            .None => win32_wined3d_ext.HostGpuInfo {}
+        }
+    }
+
+    fn dynamic_vram_budget() -> win32_wined3d_ext.HostVramBudget {
+        match wh_sys_summary() {
+            .Some(s) => win32_wined3d_ext.HostVramBudget {
+                available: true
+                budget: (s.1 * 3u64) / 4u64
+                current: 0u64
+            }
+            .None => win32_wined3d_ext.HostVramBudget {}
+        }
+    }
+
+    fn interrupt_time_100ns() -> Option<u64> {
+        let ns = wh_mono_ns()
+        if ns == 0u64 { .None } else { .Some(ns / 100u64) }
+    }
+
+    fn broadcast_display_change(_bpp: i32, _width: i32, _height: i32) {}
+    fn register_budget_notification(_event: u64) -> win32_wined3d_ext.HostBudgetReg {
+        win32_wined3d_ext.HostBudgetReg { hr: WDE_DXGI_UNSUPPORTED, cookie: 0u32 }
+    }
+    fn unregister_budget_notification(_cookie: u32) {}
+
+    fn win_is_window(hwnd: u64) -> bool {
+        if hwnd == 0u64 {
+            return false
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE)
+        req.subop = 3u64
+        req.a0 = hwnd
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn win_get_client_rect(hwnd: u64) -> win32_wined3d_ext.HostRect {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_wined3d_ext.HostRect {} }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, a) ?? 0u64) == 0u64 {
+            return win32_wined3d_ext.HostRect {}
+        }
+        win32_wined3d_ext.HostRect {
+            ok: true
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        }
+    }
+
+    fn win_get_window_rect(hwnd: u64) -> win32_wined3d_ext.HostRect {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_wined3d_ext.HostRect {} }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, a) ?? 0u64) == 0u64 {
+            return win32_wined3d_ext.HostRect {}
+        }
+        win32_wined3d_ext.HostRect {
+            ok: true
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        }
+    }
+
+    fn win_get_window_long(hwnd: u64, index: i32) -> u32 {
+        let a: [u64; 2] = [hwnd, i32_u64(index)]
+        lo32(wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, a) ?? 0u64)
+    }
+
+    fn win_adjust_window_rect_ex(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        style: u32,
+        exstyle: u32,
+    ) -> win32_wined3d_ext.HostRect {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return win32_wined3d_ext.HostRect {} }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, left.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, top.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, right.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, bottom.cast_unsigned())
+        let a: [u64; 4] = [sc.addr, style.to_u64(), 0u64, exstyle.to_u64()]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 4u64, a) ?? 0u64) == 0u64 {
+            return win32_wined3d_ext.HostRect {}
+        }
+        win32_wined3d_ext.HostRect {
+            ok: true
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        }
+    }
+
+    fn win_move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let a: [u64; 6] = [hwnd, i32_u64(x), i32_u64(y), i32_u64(w), i32_u64(h), 1u64]
+        (wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 2u64, a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_create_compatible_dc() -> u64 {
+        let a: [u64; 1] = [0u64]
+        wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, a) ?? 0u64
+    }
+
+    fn gdi_delete_dc(dc: u64) {
+        let a: [u64; 1] = [dc]
+        let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, a)
+    }
+
+    fn gdi_set_device_gamma_ramp(dc: u64, ramp_va: u64) -> bool {
+        let a: [u64; 2] = [dc, ramp_va]
+        (wh_call_dll("gdi32.dll", "SetDeviceGammaRamp", a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_get_device_gamma_ramp(dc: u64, ramp_va: u64) -> bool {
+        let a: [u64; 2] = [dc, ramp_va]
+        (wh_call_dll("gdi32.dll", "GetDeviceGammaRamp", a) ?? 0u64) != 0u64
+    }
+
+    fn gdi_set_dib_color_table(dc: u64, entries_va: u64, count: u32) {
+        let a: [u64; 4] = [dc, 0u64, count.to_u64(), entries_va]
+        let _ = wh_call_dll("gdi32.dll", "SetDIBColorTable", a)
+    }
+
+    fn gdi_create_external_surface_dc(_w: u64, _h: u64, _row: u64, _addr: u64, _size: u64) -> win32_wined3d_ext.HostExtDc {
+        win32_wined3d_ext.HostExtDc {}
+    }
+
+    fn gdi_destroy_external_surface_dc(dc: u64, bitmap: u64) {
+        if dc != 0u64 {
+            let da: [u64; 1] = [dc]
+            let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, da)
+        }
+        if bitmap != 0u64 {
+            let oa: [u64; 1] = [bitmap]
+            let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, oa)
+        }
+    }
+
+    fn vt_h264_available() -> bool { false }
+    fn vt_h264_create() -> u64 { 0u64 }
+    fn vt_h264_destroy(_codec_id: u64) {}
+    fn vt_h264_decode_nv12(_codec_id: u64, _sps: [u8], _pps: [u8], _au: [u8]) -> win32_wined3d_ext.HostDecodeResult {
+        win32_wined3d_ext.HostDecodeResult {}
+    }
+
+    // Fail-closed sibling stubs (wrapped by `WaveWined3dExtHost` at `0x7F` entry).
+    fn obj_retain(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn obj_release(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn is_device(_device: u64) -> bool { false }
+    fn device_adapter(_device: u64) -> u64 { 0u64 }
+    fn device_root(_device: u64) -> u64 { 0u64 }
+    fn device_immediate_context(_device: u64) -> u64 { 0u64 }
+    fn device_apply_stateblock(_device: u64, _block: u64) {}
+    fn block_snapshot(_block: u64, _device: u64) -> win32_wined3d_ext.HostBlockSnapshot { win32_wined3d_ext.HostBlockSnapshot {} }
+    fn publish_stats(_device: u64, _stats: win32_wined3d_ext.HostStats) {}
+    fn ctx_info(_ctx: u64) -> win32_wined3d_ext.HostCtxInfo { win32_wined3d_ext.HostCtxInfo {} }
+    fn ctx_get_topology(_ctx: u64) -> win32_wined3d_ext.HostTopology { win32_wined3d_ext.HostTopology {} }
+    fn ctx_set_topology(_ctx: u64, _topology: u32, _patch: u32) {}
+    fn ctx_get_viewports(_ctx: u64) -> Option<Vec<win32_wined3d_ext.HostViewport>> { .None }
+    fn ctx_set_viewports(_ctx: u64, _vps: [win32_wined3d_ext.HostViewport]) {}
+    fn ctx_get_scissors(_ctx: u64) -> Option<Vec<win32_wined3d_ext.HostRectI32>> { .None }
+    fn ctx_set_scissors(_ctx: u64, _rects: [win32_wined3d_ext.HostRectI32]) {}
+    fn ctx_reset_state(_ctx: u64) {}
+    fn ctx_enqueue_cmd(_ctx: u64, _cmd_id: u64) -> i32 { WDE_HR_INVALID }
+    fn ctx_take_cmds(_ctx: u64) -> Option<Vec<u64>> { .None }
+    fn ctx_extend_cmds(_ctx: u64, _cmd_ids: [u64]) {}
+    fn ctx_retain_cmd(_cmd_id: u64) {}
+    fn ctx_release_cmd(_cmd_id: u64) {}
+    fn ctx_exec_cmd(_cmd_id: u64) -> i32 { WDE_HR_INVALID }
+    fn ctx_pipeline_snapshot(_ctx: u64) -> win32_wined3d_ext.HostPipelineSnapshot { win32_wined3d_ext.HostPipelineSnapshot {} }
+    fn is_resource(_res: u64) -> bool { false }
+    fn res_info(_res: u64) -> win32_wined3d_ext.HostResourceInfo { win32_wined3d_ext.HostResourceInfo {} }
+    fn res_set_identity_srv(_res: u64, _srv: u64) -> bool { false }
+    fn res_sub_info(_res: u64, _idx: u32) -> win32_wined3d_ext.HostSubInfo { win32_wined3d_ext.HostSubInfo {} }
+    fn res_any_dc_busy(_res: u64) -> bool { false }
+    fn res_any_busy(_res: u64) -> bool { false }
+    fn res_sub_set_maps(_res: u64, _idx: u32, _maps: u32) {}
+    fn res_sub_set_dc_refs(_res: u64, _idx: u32, _refs: u32) {}
+    fn res_sub_set_overlay(_res: u64, _idx: u32, _target: u64, _target_idx: u32, _src: [i32; 4], _dst: [i32; 4]) {}
+    fn res_mark(_res: u64, _idx: u32, _area: [u32; 6]) {}
+    fn res_buffer_create(_dev: u64, _size: u32, _usage: u32, _bind: u32, _access: u32) -> win32_wined3d_ext.HostU64 {
+        win32_wined3d_ext.HostU64 { hr: WDE_E_NOTIMPL, value: 0u64 }
+    }
+    fn vk_new_instance(_create_info_va: u64) -> win32_wined3d_ext.HostU64 {
+        win32_wined3d_ext.HostU64 { hr: WDE_E_FAIL, value: 0u64 }
+    }
+    fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
+
+    fn translate_dxil_strict(_bytes: [u8]) -> win32_wined3d_ext.HostDxilScan {
+        win32_wined3d_ext.HostDxilScan {}
+    }
+
+    fn com_add_ref(ptr: u64) -> u32 {
+        let empty: [u64; 0] = []
+        lo32(wh_com_call_slot(ptr, 1u64, empty) ?? 0u64)
+    }
+
+    fn com_release(ptr: u64) -> u32 {
+        let empty: [u64; 0] = []
+        lo32(wh_com_call_slot(ptr, 2u64, empty) ?? 0u64)
+    }
+
+    fn d3d12_create_device(level: u32, iid_lo: u64, iid_hi: u64, want_out: bool) -> win32_wined3d_ext.HostU64 {
+        let .Some(sc) = wh_scratch_alloc(32u64) else {
+            return win32_wined3d_ext.HostU64 { hr: WDE_DXGI_UNSUPPORTED, value: 0u64 }
+        }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr + 0u64, iid_lo)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr + 8u64, iid_hi)
+        let out_va = sc.addr + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let a: [u64; 4] = [0u64, level.to_u64(), sc.addr, if want_out { out_va } else { 0u64 }]
+        let .Some(r) = wh_call_dll("d3d12.dll", "D3D12CreateDevice", a) else {
+            return win32_wined3d_ext.HostU64 { hr: WDE_DXGI_UNSUPPORTED, value: 0u64 }
+        }
+        let hr = lo_i32(r)
+        win32_wined3d_ext.HostU64 {
+            hr
+            value: if want_out && hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(out_va) } else { 0u64 }
+        }
+    }
+
+    fn d3d12_is_device(_ptr: u64) -> bool { false }
+    fn d3d12_is_device_removed(_ptr: u64) -> bool { false }
+    fn d3d12_is_resource(_ptr: u64) -> bool { false }
+    fn d3d12_is_queue(_ptr: u64) -> bool { false }
+    fn d3d12_is_fence(_ptr: u64) -> bool { false }
+    fn d3d12_queue_signal_on_cpu(_queue: u64, _fence: u64, _value: u64) -> i32 { WDE_DXGI_UNSUPPORTED }
+}

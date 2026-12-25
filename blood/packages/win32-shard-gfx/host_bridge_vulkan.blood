@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveVulkanComputeExtHost` layer for `win32_vulkan_compute_ext` (slot `0x71`).
+///
+/// Every `vulkan-1.dll` resolution guards against self-band `0x71` so extension
+/// entry points never self-re-enter their own `ShardPkgTable` slot. When the
+/// core Vulkan backend (`win32-vulkan`) is present, `vk_instance_version()`
+/// returns its reported API version and unexposed extension hooks report
+/// `VK_ERROR_EXTENSION_NOT_PRESENT` (`-7`) / `.ExtensionNotPresent` (enabling
+/// maintenance5/6 lowerings). When absent, they report
+/// `VK_ERROR_INCOMPATIBLE_DRIVER` (`-9`) / `.NoDriver`.
+namespace win32_shard_gfx
+
+priv const VK_SELF_SLOT: u64 = 0x71u64
+priv const VK_DLL: str = "vulkan-1.dll"
+priv const VK_ERR_EXT_NOT_PRESENT: i32 = -7i32
+priv const VK_ERR_INCOMPAT_DRIVER: i32 = -9i32
+
+priv fn vk_probe_instance_version() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(va) = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkEnumerateInstanceVersion") else {
+        return 0u32
+    }
+    let .Some(sc) = wh_scratch_alloc(16u64) else { return 0u32 }
+    defer wh_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+    let a: [u64; 1] = [sc.addr]
+    let saved = wh_last_err()
+    let res = wh_call_va(va, a)
+    wh_set_last_err(saved)
+    let .Some(raw) = res else { return 0u32 }
+    if lo_i32(raw) != 0i32 {
+        return 0u32
+    }
+    port_guest_mem.GuestMemSys.rd_u32(sc.addr)
+}
+
+priv fn vk_missing_status() -> win32_vulkan_compute_ext.VkHostCallStatus needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if vk_probe_instance_version() != 0u32 { .ExtensionNotPresent } else { .NoDriver }
+}
+
+priv fn vk_missing_result() -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if vk_probe_instance_version() != 0u32 { VK_ERR_EXT_NOT_PRESENT } else { VK_ERR_INCOMPAT_DRIVER }
+}
+
+priv fn vk_forward_cmd(
+    name: str,
+    args: [u64],
+) -> win32_vulkan_compute_ext.VkHostCallStatus needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wh_resolve_other(VK_SELF_SLOT, VK_DLL, name) is .Some(va) {
+        if wh_call_va(va, args).is_some() {
+            return .Handled
+        }
+    }
+    vk_missing_status()
+}
+
+priv layer WaveVulkanComputeExtHost: win32_vulkan_compute_ext.VulkanComputeExtHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn vk_is_available() -> bool {
+        vk_probe_instance_version() != 0u32
+    }
+
+    fn vk_instance_version() -> u32 {
+        vk_probe_instance_version()
+    }
+
+    fn vk_is_valid_device(device: u64) -> bool {
+        if device == 0u64 {
+            return false
+        }
+        let .Some(va) = wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkGetDeviceProcAddr") else {
+            return false
+        }
+        let .Some(sc) = wh_scratch_alloc(64u64) else { return false }
+        defer wh_scratch_free(sc)
+        if !wh_stage_cstr(sc.addr, sc.size, "vkDeviceWaitIdle") {
+            return false
+        }
+        let a: [u64; 2] = [device, sc.addr]
+        let saved = wh_last_err()
+        let r = wh_call_va(va, a) ?? 0u64
+        wh_set_last_err(saved)
+        r != 0u64
+    }
+
+    fn vk_cmd_call(
+        name: str,
+        cmd: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        if name == "vkCmdDrawIndirectCount" || name == "vkCmdDrawIndexedIndirectCount" {
+            let args: [u64; 7] = [cmd, a1, a2, a3, a4, a5, a6]
+            return vk_forward_cmd(name, args)
+        }
+        vk_missing_status()
+    }
+
+    fn vk_cmd_bind_descriptor_sets(
+        cmd: u64,
+        bind_point: u32,
+        layout: u64,
+        first_set: u32,
+        set_count: u32,
+        sets_va: u64,
+        dyn_count: u32,
+        dyn_offsets_va: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        let args: [u64; 8] = [
+            cmd, bind_point.to_u64(), layout, first_set.to_u64(),
+            set_count.to_u64(), sets_va, dyn_count.to_u64(), dyn_offsets_va,
+        ]
+        vk_forward_cmd("vkCmdBindDescriptorSets", args)
+    }
+
+    fn vk_cmd_bind_index_buffer(
+        cmd: u64,
+        buffer: u64,
+        offset: u64,
+        index_type: u32,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        let args: [u64; 4] = [cmd, buffer, offset, index_type.to_u64()]
+        vk_forward_cmd("vkCmdBindIndexBuffer", args)
+    }
+
+    fn vk_cmd_push_constants(
+        cmd: u64,
+        layout: u64,
+        stages: u32,
+        offset: u32,
+        size: u32,
+        values_va: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        let args: [u64; 6] = [
+            cmd, layout, stages.to_u64(), offset.to_u64(), size.to_u64(), values_va,
+        ]
+        vk_forward_cmd("vkCmdPushConstants", args)
+    }
+
+    fn vk_cmd_push_descriptor_set(
+        cmd: u64,
+        bind_point: u32,
+        layout: u64,
+        set_idx: u32,
+        count: u32,
+        writes_va: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        let args: [u64; 6] = [
+            cmd, bind_point.to_u64(), layout, set_idx.to_u64(), count.to_u64(), writes_va,
+        ]
+        if wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkCmdPushDescriptorSetKHR") is .Some(va) {
+            if wh_call_va(va, args).is_some() {
+                return .Handled
+            }
+        }
+        vk_forward_cmd("vkCmdPushDescriptorSet", args)
+    }
+
+    fn vk_cmd_push_descriptor_set_with_template(
+        cmd: u64,
+        tmpl: u64,
+        layout: u64,
+        set_idx: u32,
+        data_va: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        let args: [u64; 5] = [cmd, tmpl, layout, set_idx.to_u64(), data_va]
+        if wh_resolve_other(VK_SELF_SLOT, VK_DLL, "vkCmdPushDescriptorSetWithTemplateKHR") is .Some(va) {
+            if wh_call_va(va, args).is_some() {
+                return .Handled
+            }
+        }
+        vk_forward_cmd("vkCmdPushDescriptorSetWithTemplate", args)
+    }
+
+    fn vk_result_call(name: str, obj: u64, a1: u64, a2: u64, a3: u64, _a4: u64) -> i32 {
+        if name == "vkCreateSharedSwapchainsKHR" {
+            if wh_resolve_other(VK_SELF_SLOT, VK_DLL, name) is .Some(va) {
+                let args: [u64; 5] = [obj, a1, a2, 0u64, a3]
+                if wh_call_va(va, args) is .Some(r) {
+                    return lo_i32(r)
+                }
+            }
+        }
+        vk_missing_result()
+    }
+
+    fn vk_void_call(
+        _name: str,
+        _obj: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+    ) -> win32_vulkan_compute_ext.VkHostCallStatus {
+        vk_missing_status()
+    }
+
+    fn vk_u64_call(name: str, obj: u64, a1: u64) -> u64 {
+        if name == "vkGetBufferOpaqueCaptureAddress" || name == "vkGetBufferOpaqueCaptureAddressKHR" {
+            if wh_resolve_other(VK_SELF_SLOT, VK_DLL, name) is .Some(va) {
+                let args: [u64; 2] = [obj, a1]
+                return wh_call_va(va, args) ?? 0u64
+            }
+        }
+        0u64
+    }
+
+    fn vk_create_handle(name: str, obj: u64, a1: u64, info_va: u64) -> (i32, u64) {
+        if name == "vkCreateDisplayModeKHR" || name == "vkCreateDisplayPlaneSurfaceKHR" {
+            if wh_resolve_other(VK_SELF_SLOT, VK_DLL, name) is .Some(va) {
+                let .Some(sc) = wh_scratch_alloc(16u64) else { return (vk_missing_result(), 0u64) }
+                defer wh_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+                let res = if name == "vkCreateDisplayModeKHR" {
+                    let args: [u64; 5] = [obj, a1, info_va, 0u64, sc.addr]
+                    wh_call_va(va, args)
+                } else {
+                    let args: [u64; 4] = [obj, info_va, 0u64, sc.addr]
+                    wh_call_va(va, args)
+                }
+                if res is .Some(r) {
+                    return (lo_i32(r), port_guest_mem.GuestMemSys.rd_u64(sc.addr))
+                }
+            }
+        }
+        (vk_missing_result(), 0u64)
+    }
+
+    fn vk_enumerate_u32(
+        name: str,
+        obj: u64,
+        a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        capacity: u32,
+        has_items: bool,
+        items_va: u64,
+    ) -> (i32, u32) {
+        if name == "vkGetDeviceImageSparseMemoryRequirements"
+            || name == "vkGetDeviceImageSparseMemoryRequirementsKHR"
+        {
+            if wh_resolve_other(VK_SELF_SLOT, VK_DLL, name) is .Some(va) {
+                let .Some(sc) = wh_scratch_alloc(16u64) else { return (vk_missing_result(), 0u32) }
+                defer wh_scratch_free(sc)
+                port_guest_mem.GuestMemSys.wr_u32(sc.addr, if has_items { capacity } else { 0u32 })
+                let dst = if has_items { items_va } else { 0u64 }
+                let args: [u64; 4] = [obj, a1, sc.addr, dst]
+                if wh_call_va(va, args).is_some() {
+                    return (0i32, port_guest_mem.GuestMemSys.rd_u32(sc.addr))
+                }
+            }
+        }
+        (vk_missing_result(), 0u32)
+    }
+
+    fn vk_get_u32(_name: str, _obj: u64, _a1: u64) -> (i32, u32) {
+        (vk_missing_result(), 0u32)
+    }
+
+    fn vk_get_extent2d(
+        _name: str,
+        _obj: u64,
+        _info_va: u64,
+    ) -> (win32_vulkan_compute_ext.VkHostCallStatus, u32, u32) {
+        (vk_missing_status(), 0u32, 0u32)
+    }
+
+    fn vk_get_display_plane_caps(
+        _physical: u64,
+        _mode: u64,
+        _plane: u32,
+    ) -> (i32, win32_vulkan_compute_ext.VkDisplayPlaneCaps) {
+        (vk_missing_result(), win32_vulkan_compute_ext.VkDisplayPlaneCaps.zero())
+    }
+
+    fn vk_get_fault_data(
+        _device: u64,
+        _behavior: u32,
+        _capacity: u32,
+        _has_faults: bool,
+        _faults_va: u64,
+    ) -> (i32, u32, u32) {
+        (vk_missing_result(), 0u32, 0u32)
+    }
+
+    fn vk_sync_surface_layer(_surface: u64) {}
+    fn vk_remember_swapchain(_device: u64, _swapchain: u64, _info_va: u64) {}
+    fn vk_private_data_create(_device: u64, _info_va: u64) -> Option<(i32, u64)> { .None }
+    fn vk_private_data_destroy(_device: u64, _slot: u64) -> bool { false }
+    fn vk_private_data_set(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+        _data: u64,
+    ) -> Option<i32> {
+        .None
+    }
+    fn vk_private_data_get(
+        _device: u64,
+        _obj_type: u32,
+        _obj_handle: u64,
+        _slot: u64,
+    ) -> Option<u64> {
+        .None
+    }
+
+    fn cl_native_available() -> bool { false }
+    fn cl_native_dispatch(_name: str, _args: win32_vulkan_compute_ext.ClCallArgs) -> Option<u64> { .None }
+    fn cl_has_apple_destructor_ext(_platform: u64) -> bool { false }
+
+    fn is_callable(va: u64) -> bool {
+        wh_is_valid_cb(va)
+    }
+
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        wh_probe(addr, len, write)
+    }
+
+    fn call_guest(
+        fn_va: u64,
+        rcx: u64,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+    ) -> u64 fails { win32_vulkan_compute_ext.HostCallbackError } {
+        if fn_va == 0u64 || !wh_is_valid_cb(fn_va) {
+            fail .InvalidTarget
+        }
+        if !wh_can_invoke_guest() {
+            fail .Unavailable
+        }
+        let args: [u64; 4] = [rcx, rdx, r8, r9]
+        match wh_call_va(fn_va, args) {
+            .Some(r) => r
+            .None => fail .Failed
+        }
+    }
+
+    fn cpu_count() -> u32 {
+        match wh_sys_summary() {
+            .Some(s) => s.0
+            .None => 0u32
+        }
+    }
+
+    fn total_memory_bytes() -> u64 {
+        match wh_sys_summary() {
+            .Some(s) => s.1
+            .None => 0u64
+        }
+    }
+
+    fn monotonic_ns() -> u64 {
+        wh_mono_ns()
+    }
+}

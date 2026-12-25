@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live `WaveWined3dCoreHost` layer for `win32_wined3d_core` (slot `0x7E`),
+/// including in-shard sibling bridging to `win32_wined3d_ext` (slot `0x7F`).
+///
+/// Lock order: `SLOT_WINED3D_CORE (1) < SLOT_WINED3D_EXT (2)`. Claims from
+/// `0x7E -> 0x7F` wait briefly (5 ms) and release before returning; reverse
+/// calls from `0x7F -> 0x7E` use non-blocking `try_claim` so AB-BA deadlocks
+/// cannot occur and same-thread `0x7E -> 0x7F -> 0x7E` returns fail-closed via
+/// `.Reentrant`.
+namespace win32_shard_gfx
+
+priv const WD_E_NOTIMPL: i32 = -0x7FFF_BFFFi32
+priv const WD_E_FAIL: i32 = -0x7FFF_BFFBi32
+priv const WD_E_INVALIDARG: i32 = -0x7FF8_FFA9i32
+priv const WD_D3DERR_INVALIDCALL: i32 = -0x7789_F794i32
+priv const WD_CLAIM_TIMEOUT_NS: u64 = 5_000_000u64
+
+priv fn wd_chain_core_to_ext(d: win32_wined3d_core.ChainDesc) -> win32_wined3d_ext.ChainDesc {
+    win32_wined3d_ext.ChainDesc {
+        output: d.output
+        width: d.width
+        height: d.height
+        format: d.format
+        count: d.count
+        bind: d.bind
+        samples: d.samples
+        quality: d.quality
+        effect: d.effect
+        window: d.window
+        windowed: d.windowed
+        auto_depth: d.auto_depth
+        depth_format: d.depth_format
+        flags: d.flags
+        refresh: d.refresh
+        restore: d.restore
+    }
+}
+
+priv fn wd_chain_ext_to_core(d: win32_wined3d_ext.ChainDesc) -> win32_wined3d_core.ChainDesc {
+    win32_wined3d_core.ChainDesc {
+        output: d.output
+        width: d.width
+        height: d.height
+        format: d.format
+        count: d.count
+        bind: d.bind
+        samples: d.samples
+        quality: d.quality
+        effect: d.effect
+        window: d.window
+        windowed: d.windowed
+        auto_depth: d.auto_depth
+        depth_format: d.depth_format
+        flags: d.flags
+        refresh: d.refresh
+        restore: d.restore
+    }
+}
+
+priv fn wd_view_ext_to_core(v: win32_wined3d_ext.ViewInfo) -> win32_wined3d_core.ViewInfo {
+    win32_wined3d_core.ViewInfo {
+        device: v.device
+        resource: v.resource
+        desc: v.desc
+        sub: v.sub
+        width: v.width
+        height: v.height
+        stride: v.stride
+        all: v.all
+        format: v.format
+    }
+}
+
+priv fn wd_view_core_to_ext(v: win32_wined3d_core.ViewInfo) -> win32_wined3d_ext.ViewInfo {
+    win32_wined3d_ext.ViewInfo {
+        device: v.device
+        resource: v.resource
+        desc: v.desc
+        sub: v.sub
+        width: v.width
+        height: v.height
+        stride: v.stride
+        all: v.all
+        format: v.format
+    }
+}
+
+priv fn wd_write_chain_desc(va: u64, d: win32_wined3d_core.ChainDesc) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va + 0u64, d.output)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, d.width)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, d.height)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, d.format)
+    port_guest_mem.GuestMemSys.wr_u32(va + 20u64, d.count)
+    port_guest_mem.GuestMemSys.wr_u32(va + 24u64, d.bind)
+    port_guest_mem.GuestMemSys.wr_u32(va + 28u64, d.samples)
+    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, d.quality)
+    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, d.effect)
+    port_guest_mem.GuestMemSys.wr_u64(va + 40u64, d.window)
+    port_guest_mem.GuestMemSys.wr_u32(va + 48u64, d.windowed.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 52u64, d.auto_depth.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 56u64, d.depth_format)
+    port_guest_mem.GuestMemSys.wr_u32(va + 60u64, d.flags)
+    port_guest_mem.GuestMemSys.wr_u32(va + 64u64, d.refresh)
+    port_guest_mem.GuestMemSys.wr_u32(va + 68u64, d.restore.cast_unsigned())
+}
+
+priv fn wd_ext_view_kind(core_kind: u32) -> Option<u32> {
+    match core_kind {
+        108u32 => .Some(win32_wined3d_ext.VIEW_TARGET)
+        109u32 => .Some(win32_wined3d_ext.VIEW_SHADER)
+        110u32 => .Some(win32_wined3d_ext.VIEW_UNORDERED)
+        111u32 => .Some(win32_wined3d_ext.VIEW_DECODER)
+        _ => .None
+    }
+}
+
+priv fn wd_ext_dispatch_name(
+    mut est: win32_wined3d_ext.Wined3dExtState,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_wined3d_ext.Wined3dExtHost,
+} {
+    let n = args.len()
+    let rcx = if n > 0u64 { args[0u64] } else { 0u64 }
+    let rdx = if n > 1u64 { args[1u64] } else { 0u64 }
+    let r8 = if n > 2u64 { args[2u64] } else { 0u64 }
+    let r9 = if n > 3u64 { args[3u64] } else { 0u64 }
+    let stack_va: u64 = 0u64
+    let sc_opt: Option<WhScratch> = .None
+    if n > 4u64 {
+        let .Some(sc) = wh_scratch_alloc((n - 4u64) * 8u64) else { return .None }
+        for i in 4u64..n {
+            port_guest_mem.GuestMemSys.wr_u64(sc.addr + (i - 4u64) * 8u64, args[i])
+        }
+        stack_va = sc.addr
+        sc_opt = .Some(sc)
+    }
+    let wa = win32_wined3d_ext.Win64Args.from_regs(rcx, rdx, r8, r9, stack_va)
+    let res = win32_wined3d_ext.dispatch_by_name_with_host(mut est, name, wa)
+    if sc_opt is .Some(sc) {
+        wh_scratch_free(sc)
+    }
+    match res {
+        .Some(r) => .Some(r.rax)
+        .None => .None
+    }
+}
+
+priv fn wd_make_vk_cstr_array(
+    strs: [Vec<u8>],
+) -> Option<(WhScratch, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if strs.is_empty() {
+        return .None
+    }
+    let total: u64 = strs.len() * 8u64
+    for i in 0u64..strs.len() {
+        total += strs[i].len() + 1u64
+    }
+    let sc = wh_scratch_alloc(total)?
+    let mut_off = strs.len() * 8u64
+    for i in 0u64..strs.len() {
+        let ptr = sc.addr + mut_off
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr + i * 8u64, ptr)
+        if !wh_stage_bytes(ptr, strs[i].view_of()) {
+            wh_scratch_free(sc)
+            return .None
+        }
+        port_guest_mem.GuestMemSys.wr_u8(ptr + strs[i].len(), 0u8)
+        mut_off += strs[i].len() + 1u64
+    }
+    .Some((sc, sc.addr))
+}
+
+priv fn wd_cstr_strip_nul(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            break
+        }
+        out.push(raw[i])
+    }
+    move out
+}
+
+priv fn wd_d3dcompiler_call(
+    name: str,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wh_call_dll("d3dcompiler_47.dll", name, args) is .Some(r) {
+        return lo_i32(r)
+    }
+    if wh_call_dll("d3dcompiler_43.dll", name, args) is .Some(r) {
+        return lo_i32(r)
+    }
+    WD_E_NOTIMPL
+}
+
+priv layer WaveWined3dCoreLeaf: win32_wined3d_core.Wined3dCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wh_probe(addr, len, write) }
+    fn call_guest(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64> {
+        let a: [u64; 6] = [a0, a1, a2, a3, a4, a5]
+        wh_call_va(fn_va, a)
+    }
+
+    // Fail-closed sibling stubs (wrapped by `WaveWined3dCoreHost` at `0x7E` entry).
+    fn ext_is(_kind: u32, _handle: u64) -> bool { false }
+    fn ext_retain(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn ext_release(_kind: u32, _handle: u64) -> u32 { 0u32 }
+    fn ext_owns_adapter(_root: u64, _adapter: u64) -> bool { false }
+    fn ext_root_flags(_root: u64) -> Option<u32> { .None }
+    fn ext_root_insert_window(_root: u64, _hwnd: u64, _dev: u64, _flags: u32) -> bool { false }
+    fn ext_root_clear_windows(_root: u64) {}
+    fn ext_output_get_adapter(_output: u64) -> u64 { 0u64 }
+    fn ext_output_get_mode_count(_output: u64, _format: u32, _flags: u32, _scanline: u32) -> u32 { 0u32 }
+    fn ext_output_get_display_mode(_output: u64, _mode_va: u64, _rotation_va: u64) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_output_get_raster_status(_output: u64, _status_va: u64) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_output_gamma(_output: u64, _ramp_va: u64, _set: bool) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_get_device_caps(_adapter: u64, _kind: u32, _dst_va: u64) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_decl_info(_decl: u64) -> win32_wined3d_core.HostDeclInfo { win32_wined3d_core.HostDeclInfo {} }
+    fn ext_shader_info(_shader: u64) -> win32_wined3d_core.HostShaderInfo { win32_wined3d_core.HostShaderInfo {} }
+    fn ext_view_info(_kind: u32, _view: u64) -> win32_wined3d_core.HostViewInfo { win32_wined3d_core.HostViewInfo {} }
+    fn ext_uav_set_counter(_view: u64, _value: u32) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_create_rtv_from_sub(_resource: u64, _index: u32) -> win32_wined3d_core.HostCreateResult {
+        win32_wined3d_core.HostCreateResult { hr: WD_E_INVALIDARG, handle: 0u64 }
+    }
+    fn ext_acquire_identity_srv(_texture: u64) -> u64 { 0u64 }
+    fn ext_palette_colors(_palette: u64) -> Option<Vec<u8>> { .None }
+    fn ext_chain_state_create(_root: u64, _desc: win32_wined3d_core.ChainDesc, _window: u64, _parent: u64) -> win32_wined3d_core.HostChainStateCreate {
+        win32_wined3d_core.HostChainStateCreate {}
+    }
+    fn ext_chain_state_info(_state: u64) -> win32_wined3d_core.HostChainStateInfo { win32_wined3d_core.HostChainStateInfo {} }
+    fn ext_chain_state_set_desc(_state: u64, _desc: win32_wined3d_core.ChainDesc) -> bool { false }
+    fn ext_chain_state_set_fullscreen(_state: u64, _desc: win32_wined3d_core.ChainDesc, _mode_va: u64) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_clear_device(_device: u64, _count: u32, _rects_va: u64, _flags: u32, _color: [f32; 4], _z: f32, _stencil: u32) -> i32 { WD_D3DERR_INVALIDCALL }
+    fn ext_run_command(_cmd_id: u64) -> i32 { WD_E_NOTIMPL }
+    fn ext_retain_command(_cmd_id: u64) {}
+    fn ext_release_command(_cmd_id: u64) {}
+    fn vk_dispose_foreign(_kind: u32, _addr: u64) {}
+
+    fn interrupt_time_100ns() -> u64 {
+        wh_mono_ns() / 100u64
+    }
+
+    fn dynamic_vram_budget() -> win32_wined3d_core.HostVramBudget {
+        match wh_sys_summary() {
+            .Some(s) => win32_wined3d_core.HostVramBudget { budget: (s.1 * 3u64) / 4u64, current: 0u64 }
+            .None => win32_wined3d_core.HostVramBudget {}
+        }
+    }
+
+    fn window_exists(hwnd: u64) -> bool {
+        if hwnd == 0u64 {
+            return false
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE)
+        req.subop = 3u64
+        req.a0 = hwnd
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn window_is_window(hwnd: u64) -> bool {
+        if hwnd == 0u64 {
+            return false
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE)
+        req.subop = 3u64
+        req.a0 = hwnd
+        let rep = port_wave_abi.WaveHostRep.zero()
+        port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    }
+
+    fn window_client_rect(hwnd: u64) -> Option<win32_wined3d_core.Rect> {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return .None }
+        defer wh_scratch_free(sc)
+        let a: [u64; 2] = [hwnd, sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, a) ?? 0u64) == 0u64 {
+            return .None
+        }
+        .Some(win32_wined3d_core.Rect {
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        })
+    }
+
+    fn window_set_pos(hwnd: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) {
+        let a: [u64; 7] = [hwnd, 0u64, i32_u64(x), i32_u64(y), i32_u64(w), i32_u64(h), flags.to_u64()]
+        let _ = wh_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a)
+    }
+
+    fn window_map_points_to_screen(hwnd: u64, rect: win32_wined3d_core.Rect) -> win32_wined3d_core.Rect {
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return rect }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, rect.left.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, rect.top.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, rect.right.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, rect.bottom.cast_unsigned())
+        let a1: [u64; 2] = [hwnd, sc.addr]
+        let a2: [u64; 2] = [hwnd, sc.addr + 8u64]
+        let _ = wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 5u64, a1)
+        let _ = wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 5u64, a2)
+        win32_wined3d_core.Rect {
+            left: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64).cast_signed()
+            top: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+            right: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+            bottom: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64).cast_signed()
+        }
+    }
+
+    fn set_window_subclass(hwnd: u64, proc_va: u64, key: u64, ref_data: u64) -> i32 {
+        let a: [u64; 4] = [hwnd, proc_va, key, ref_data]
+        lo_i32(wh_call_dll("comctl32.dll", "SetWindowSubclass", a) ?? 0u64)
+    }
+
+    fn remove_window_subclass(hwnd: u64, proc_va: u64, key: u64) -> i32 {
+        let a: [u64; 3] = [hwnd, proc_va, key]
+        lo_i32(wh_call_dll("comctl32.dll", "RemoveWindowSubclass", a) ?? 0u64)
+    }
+
+    fn def_subclass_proc(hwnd: u64, msg: u32, w: u64, l: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), w, l.cast_unsigned()]
+        (wh_call_dll("comctl32.dll", "DefSubclassProc", a) ?? 0u64).cast_signed()
+    }
+
+    fn cursor_pos() -> win32_wined3d_core.HostPoint {
+        let .Some(sc) = wh_scratch_alloc(8u64) else { return win32_wined3d_core.HostPoint {} }
+        defer wh_scratch_free(sc)
+        let a: [u64; 1] = [sc.addr]
+        if (wh_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 10u64, a) ?? 0u64) == 0u64 {
+            return win32_wined3d_core.HostPoint {}
+        }
+        win32_wined3d_core.HostPoint {
+            x: port_guest_mem.GuestMemSys.rd_u32(sc.addr).cast_signed()
+            y: port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+        }
+    }
+
+    fn set_cursor_pos(x: i32, y: i32) {
+        let a: [u64; 2] = [i32_u64(x), i32_u64(y)]
+        let _ = wh_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 11u64, a)
+    }
+
+    fn set_cursor(handle: u64) {
+        let a: [u64; 1] = [handle]
+        let _ = wh_call_dll("user32.dll", "SetCursor", a)
+    }
+
+    fn destroy_cursor(handle: u64) {
+        let a: [u64; 1] = [handle]
+        let _ = wh_call_dll("user32.dll", "DestroyCursor", a)
+    }
+
+    fn create_bgra_cursor(
+        _w: u32,
+        _h: u32,
+        _x_hotspot: u32,
+        _y_hotspot: u32,
+        _bgra_va: u64,
+    ) -> win32_wined3d_core.HostCreateResult {
+        win32_wined3d_core.HostCreateResult { hr: WD_E_NOTIMPL, handle: 0u64 }
+    }
+
+    fn destroy_external_surface_dc(dc: u64, bitmap: u64) {
+        if dc != 0u64 {
+            let da: [u64; 1] = [dc]
+            let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, da)
+        }
+        if bitmap != 0u64 {
+            let oa: [u64; 1] = [bitmap]
+            let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, oa)
+        }
+    }
+
+    fn create_semaphore(initial: i32, maximum: i32) -> u64 {
+        let a: [u64; 4] = [0u64, i32_u64(initial), i32_u64(maximum), 0u64]
+        wh_fwd(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 1u64, a) ?? 0u64
+    }
+
+    fn duplicate_handle(handle: u64) -> u64 {
+        wh_duplicate_handle(handle) ?? 0u64
+    }
+
+    fn wait_single_object(handle: u64, timeout_ms: u32) -> u32 {
+        let a: [u64; 2] = [handle, timeout_ms.to_u64()]
+        lo32(wh_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a) ?? 0xFFFF_FFFFu64)
+    }
+
+    fn release_semaphore(handle: u64, count: i32) -> bool {
+        let a: [u64; 3] = [handle, i32_u64(count), 0u64]
+        (wh_fwd(port_wave_abi.WAVE_OP_SEMAPHORE_OP, 4u64, a) ?? 0u64) != 0u64
+    }
+
+    fn close_win32_handle(handle: u64) {
+        wh_close_handle(handle)
+    }
+
+    fn present_rgba(
+        _hwnd: u64,
+        _client: win32_wined3d_core.Rect,
+        _dst: win32_wined3d_core.Rect,
+        _w: u32,
+        _h: u32,
+        _pixels: [u8],
+        _interval: u32,
+    ) -> i32 {
+        WD_E_FAIL
+    }
+
+    fn d3d_preprocess(source: u64, size: u64, name: u64, defines: u64, include: u64, code: u64, messages: u64) -> i32 {
+        let a: [u64; 7] = [source, size, name, defines, include, code, messages]
+        wd_d3dcompiler_call("D3DPreprocess", a)
+    }
+
+    fn d3d_compile2(
+        source: u64,
+        size: u64,
+        name: u64,
+        defines: u64,
+        include: u64,
+        entry: u64,
+        target: u64,
+        flags: u32,
+        effects: u64,
+        sec_flags: u64,
+        sec: u64,
+        sec_size: u64,
+        code: u64,
+        messages: u64,
+    ) -> i32 {
+        let a: [u64; 14] = [
+            source, size, name, defines, include, entry, target,
+            flags.to_u64(), effects, sec_flags, sec, sec_size, code, messages,
+        ]
+        wd_d3dcompiler_call("D3DCompile2", a)
+    }
+
+    fn d3d_compile2_fx_legacy(
+        _source: u64,
+        _size: u64,
+        _name: u64,
+        _defines: u64,
+        _include: u64,
+        _profile: str,
+        _flags: u32,
+        _effects: u32,
+    ) -> win32_wined3d_core.HostBlobResult {
+        win32_wined3d_core.HostBlobResult {}
+    }
+
+    fn d3d_make_error_blob(msg: str) -> u64 {
+        let raw = std.bytes.of_str(msg)
+        let n = raw.len() + 1u64
+        let .Some(sc) = wh_scratch_alloc(16u64) else { return 0u64 }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+        let a: [u64; 2] = [n, sc.addr]
+        if wd_d3dcompiler_call("D3DCreateBlob", a) < 0i32 {
+            return 0u64
+        }
+        let blob = port_guest_mem.GuestMemSys.rd_u64(sc.addr)
+        if blob == 0u64 {
+            return 0u64
+        }
+        let empty_u64: [u64; 0] = []
+        let ptr = wh_com_call_slot(blob, 3u64, empty_u64) ?? 0u64
+        if ptr != 0u64 && wh_probe(ptr, n, true) {
+            let _ = wh_write_guest(ptr, raw.view_of())
+            port_guest_mem.GuestMemSys.wr_u8(ptr + raw.len(), 0u8)
+        }
+        blob
+    }
+
+    fn d3d_reflect(_version: u32, data: u64, size: u64, iid: u64, dst: u64) -> i32 {
+        let a: [u64; 4] = [data, size, iid, dst]
+        wd_d3dcompiler_call("D3DReflect", a)
+    }
+
+    fn d3d12_serialize_root_sig(desc: u64, version: u32, dst: u64, err: u64) -> i32 {
+        let a: [u64; 4] = [desc, version.to_u64(), dst, err]
+        lo_i32(wh_call_dll("d3d12.dll", "D3D12SerializeRootSignature", a) ?? i32_u64(WD_E_NOTIMPL))
+    }
+
+    fn d3d12_serialize_versioned_root_sig(desc: u64, dst: u64, err: u64) -> i32 {
+        let a: [u64; 3] = [desc, dst, err]
+        lo_i32(wh_call_dll("d3d12.dll", "D3D12SerializeVersionedRootSignature", a) ?? i32_u64(WD_E_NOTIMPL))
+    }
+
+    fn d3d12_create_root_sig_deserializer(data: u64, size: u64, iid: u64, dst: u64, versioned: bool) -> i32 {
+        let sym = if versioned { "D3D12CreateVersionedRootSignatureDeserializer" } else { "D3D12CreateRootSignatureDeserializer" }
+        let a: [u64; 4] = [data, size, iid, dst]
+        lo_i32(wh_call_dll("d3d12.dll", sym, a) ?? i32_u64(WD_E_NOTIMPL))
+    }
+
+    fn supports_hlsl_to_msl() -> bool { false }
+
+    fn hlsl_preprocess(
+        _source: [u8],
+        _name: str,
+        _macros: Vec<win32_wined3d_core.HostMacro>,
+        _include_va: u64,
+    ) -> win32_wined3d_core.HostShaderBytes {
+        win32_wined3d_core.HostShaderBytes.unavail("HLSL preprocessor backend is unavailable.")
+    }
+
+    fn hlsl_compile(
+        _text: [u8],
+        _name: str,
+        _entry: str,
+        _profile: str,
+        _flags: u32,
+        _effect_flags: u32,
+        _backward_compat: bool,
+    ) -> win32_wined3d_core.HostShaderBytes {
+        win32_wined3d_core.HostShaderBytes.unavail("HLSL compiler backend is unavailable.")
+    }
+
+    fn translate_shader(_source_type: u32, _bytes: [u8]) -> win32_wined3d_core.HostShaderBytes {
+        win32_wined3d_core.HostShaderBytes.unavail("Shader translator backend is unavailable.")
+    }
+
+    fn vk_enumerate_instance_extensions() -> win32_wined3d_core.HostVkExtensions {
+        let .Some(sc) = wh_scratch_alloc(16u64) else {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        defer wh_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let qa: [u64; 3] = [0u64, sc.addr, 0u64]
+        let .Some(r0) = wh_call_dll(VK_DLL, "vkEnumerateInstanceExtensionProperties", qa) else {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        if lo_i32(r0) < 0i32 {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        let count = port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64()
+        if count == 0u64 {
+            return win32_wined3d_core.HostVkExtensions { hr: 0i32, names: [] }
+        }
+        if count > 2048u64 {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        let .Some(arr) = wh_scratch_alloc(count * 260u64) else {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        defer wh_scratch_free(arr)
+        let fa: [u64; 3] = [0u64, sc.addr, arr.addr]
+        let .Some(r1) = wh_call_dll(VK_DLL, "vkEnumerateInstanceExtensionProperties", fa) else {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        if lo_i32(r1) < 0i32 {
+            return win32_wined3d_core.HostVkExtensions { hr: WD_E_FAIL, names: [] }
+        }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64(), count)
+        let names: Vec<Vec<u8>> = Vec.with_capacity(got)
+        let tmp = Vec.zeroed_u8(256u64)
+        for i in 0u64..got {
+            if wh_read_guest(arr.addr + i * 260u64, mut tmp.view_of_mut()) {
+                names.push(wd_cstr_strip_nul(tmp.view_of()))
+            }
+        }
+        win32_wined3d_core.HostVkExtensions { hr: 0i32, names: move names }
+    }
+
+    fn vk_enumerate_instance_version() -> win32_wined3d_core.HostVkVersion {
+        let ver = vk_probe_instance_version()
+        if ver == 0u32 {
+            win32_wined3d_core.HostVkVersion { status: -1i32, version: 0u32 }
+        } else {
+            win32_wined3d_core.HostVkVersion { status: 0i32, version: ver }
+        }
+    }
+
+    fn vk_create_instance(
+        has_app: bool,
+        app_name: [u8],
+        app_ver: u32,
+        engine_name: [u8],
+        engine_ver: u32,
+        api_ver: u32,
+        exts: Vec<Vec<u8>>,
+    ) -> win32_wined3d_core.HostCreateResult {
+        let hdr_need = 160u64 + app_name.len() + 1u64 + engine_name.len() + 1u64
+        let .Some(sc) = wh_scratch_alloc(hdr_need) else {
+            return win32_wined3d_core.HostCreateResult { hr: WD_E_FAIL, handle: 0u64 }
+        }
+        defer wh_scratch_free(sc)
+        let ci_va = sc.addr
+        let ai_va = sc.addr + 64u64
+        let out_va = sc.addr + 128u64
+        let str_va = sc.addr + 160u64
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        let app_ptr: u64 = 0u64
+        if has_app {
+            let app_clean = wd_cstr_strip_nul(app_name)
+            let eng_clean = wd_cstr_strip_nul(engine_name)
+            let an_va = str_va
+            let en_va = an_va + app_clean.len() + 1u64
+            let _ = wh_stage_bytes(an_va, app_clean.view_of())
+            port_guest_mem.GuestMemSys.wr_u8(an_va + app_clean.len(), 0u8)
+            let _ = wh_stage_bytes(en_va, eng_clean.view_of())
+            port_guest_mem.GuestMemSys.wr_u8(en_va + eng_clean.len(), 0u8)
+            port_guest_mem.GuestMemSys.wr_u32(ai_va + 0u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(ai_va + 16u64, if app_clean.is_empty() { 0u64 } else { an_va })
+            port_guest_mem.GuestMemSys.wr_u32(ai_va + 24u64, app_ver)
+            port_guest_mem.GuestMemSys.wr_u64(ai_va + 32u64, if eng_clean.is_empty() { 0u64 } else { en_va })
+            port_guest_mem.GuestMemSys.wr_u32(ai_va + 40u64, engine_ver)
+            port_guest_mem.GuestMemSys.wr_u32(ai_va + 44u64, api_ver)
+            app_ptr = ai_va
+        }
+        let ext_sc: Option<WhScratch> = .None
+        let ext_ptr: u64 = 0u64
+        if !exts.is_empty() {
+            let .Some((es, ep)) = wd_make_vk_cstr_array(exts.view_of()) else {
+                return win32_wined3d_core.HostCreateResult { hr: WD_E_FAIL, handle: 0u64 }
+            }
+            ext_sc = .Some(es)
+            ext_ptr = ep
+        }
+        port_guest_mem.GuestMemSys.wr_u32(ci_va + 0u64, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(ci_va + 24u64, app_ptr)
+        port_guest_mem.GuestMemSys.wr_u32(ci_va + 48u64, exts.len().to_u32())
+        port_guest_mem.GuestMemSys.wr_u64(ci_va + 56u64, ext_ptr)
+        let a: [u64; 3] = [ci_va, 0u64, out_va]
+        let res = wh_call_dll(VK_DLL, "vkCreateInstance", a)
+        if ext_sc is .Some(es) {
+            wh_scratch_free(es)
+        }
+        let .Some(r) = res else {
+            return win32_wined3d_core.HostCreateResult { hr: WD_E_FAIL, handle: 0u64 }
+        }
+        let st = lo_i32(r)
+        if st == 0i32 {
+            win32_wined3d_core.HostCreateResult { hr: 0i32, handle: port_guest_mem.GuestMemSys.rd_u64(out_va) }
+        } else {
+            win32_wined3d_core.HostCreateResult { hr: WD_E_FAIL, handle: 0u64 }
+        }
+    }
+
+    fn vk_destroy_instance(handle: u64) {
+        if handle == 0u64 {
+            return
+        }
+        let a: [u64; 2] = [handle, 0u64]
+        let _ = wh_call_dll(VK_DLL, "vkDestroyInstance", a)
+    }
+}

@@ -1,0 +1,1072 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Shared `WaveHost` v2 marshaling, scratch-memory, probing, cross-DLL call,
+/// VFS, registry, NLS, BSTR/HSTRING, GDI32, and GDI+ helper routines for
+/// `win32_shard_gdi_d2d`.
+namespace win32_shard_gdi_d2d
+
+priv const GD_HEAP_ZERO_MEMORY: u64 = 0x08u64
+priv const GD_MAX_U32: u64 = 0xFFFF_FFFFu64
+priv const GD_MAX_SCRATCH: u64 = 16u64 * 1024u64 * 1024u64
+priv const GD_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const GD_GENERIC_READ: u64 = 0x8000_0000u64
+priv const GD_GENERIC_WRITE: u64 = 0x4000_0000u64
+priv const GD_FILE_SHARE_RW: u64 = 0x03u64
+priv const GD_CREATE_ALWAYS: u64 = 2u64
+priv const GD_OPEN_EXISTING: u64 = 3u64
+priv const GD_OPEN_ALWAYS: u64 = 4u64
+priv const GD_FILE_ATTR_NORMAL: u64 = 0x80u64
+priv const GD_GP_DLL: str = "gdiplus.dll"
+priv const GD_GP_NOT_IMPL: u32 = 6u32
+
+priv fn gd_lo32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn gd_i32_u64(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn gd_lo_i32(v: u64) -> i32 {
+    gd_lo32(v).cast_signed()
+}
+
+priv fn gd_f32_u64(v: f32) -> u64 {
+    std.f32.to_bits(v).to_u64()
+}
+
+priv fn gd_in_slot_band(va: u64, slot: u64) -> bool {
+    (va & 0xFFFF_FFFF_FF00_0000u64) == (BAND_PREFIX_VAL | (slot << 24u64))
+}
+
+priv fn gd_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn gd_set_last_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn gd_log_trace(
+    msg: str,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = std.bytes.of_str(msg)
+    let n = std.num.min(raw.len(), 4096u64)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOG_TRACE)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let saved = gd_last_err()
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of()[0u64..n], mut empty)
+    gd_set_last_err(saved)
+}
+
+// ---------------------------------------------------------------------------
+// Guest memory probing & unaligned-safe transfers
+// ---------------------------------------------------------------------------
+
+priv fn gd_probe(
+    addr: u64,
+    len: u64,
+    write: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if len == 0u64 { return true }
+    if !port_wave_abi.host_has_subpage_flag() {
+        return win32_rt_base.direct_probe_span(addr, len, write)
+    }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_PROBE_SUBPAGE)
+    req.a0 = addr
+    req.a1 = len
+    req.a2 = if write { 1u64 } else { 0u64 }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn gd_read_guest(
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dst.is_empty() { return true }
+    if !port_wave_abi.host_has_subpage_flag() {
+        return win32_rt_base.direct_read_into(addr, mut dst)
+    }
+    if dst.len() > GD_MAX_U32 { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_READ_SUBPAGE)
+    req.a0 = addr
+    req.a1 = dst.len()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut dst)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == dst.len()
+}
+
+priv fn gd_write_guest(
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if src.is_empty() { return true }
+    if !port_wave_abi.host_has_subpage_flag() {
+        return win32_rt_base.direct_write_from(addr, src)
+    }
+    if src.len() > GD_MAX_U32 { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_WRITE_SUBPAGE)
+    req.a0 = addr
+    req.a1 = src.len()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, src, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn gd_is_valid_cb(
+    va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if va == 0u64 { return false }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_IS_VALID_CALLBACK)
+    req.a0 = va
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn gd_can_invoke_guest() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Heap, CoTaskMem, Global, and LastError-preserving scratch
+// ---------------------------------------------------------------------------
+
+priv fn gd_heap_alloc_opt(
+    bytes: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+    req.a0 = 0u64
+    req.a1 = if zero { GD_HEAP_ZERO_MEMORY } else { 0u64 }
+    req.a2 = bytes
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_heap_free(
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return true }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+    req.a0 = 0u64
+    req.a1 = 0u64
+    req.a2 = ptr
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn gd_heap_size(
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_SIZE)
+    req.a0 = 0u64
+    req.a1 = 0u64
+    req.a2 = ptr
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK { return .None }
+    if rep.r0 == std.u64.MAX { .None } else { .Some(rep.r0) }
+}
+
+priv fn gd_cotask_alloc_opt(
+    bytes: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_COTASKMEM_ALLOC)
+    req.a0 = bytes
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_cotask_free(
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return true }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_COTASKMEM_FREE)
+    req.a0 = ptr
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn gd_global_alloc_opt(
+    flags: u32,
+    bytes: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC)
+    req.subop = 0u64
+    req.a0 = flags.to_u64()
+    req.a1 = bytes
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_global_free(
+    hmem: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hmem == 0u64 { return true }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_FREE)
+    req.a0 = hmem
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 == 0u64
+}
+
+priv fn gd_global_lock_opt(
+    hmem: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK)
+    req.subop = 0u64
+    req.a0 = hmem
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_global_unlock(
+    hmem: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_LOCK)
+    req.subop = 1u64
+    req.a0 = hmem
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+@derive(Copy, Default, Eq)
+priv struct GdScratch {
+    addr: u64 = 0u64
+    size: u64 = 0u64
+    is_vm: bool = false
+}
+
+priv fn gd_scratch_alloc(
+    bytes: u64,
+) -> Option<GdScratch> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let want = if bytes == 0u64 { 16u64 } else { bytes }
+    if want > GD_MAX_SCRATCH { return .None }
+    let saved = gd_last_err()
+    let hp = gd_heap_alloc_opt(want, true) ?? 0u64
+    gd_set_last_err(saved)
+    if hp != 0u64 {
+        return .Some(GdScratch { addr: hp, size: want, is_vm: false })
+    }
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 16384u64 } else { ps }
+    let aligned = ((want + page - 1u64) / page) * page
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, aligned, port_guest_mem.PROT_RW, false) else { return .None }
+    .Some(GdScratch { addr: va, size: aligned, is_vm: true })
+}
+
+priv fn gd_scratch_free(
+    sc: GdScratch,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sc.addr == 0u64 { return }
+    if sc.is_vm {
+        let _ = (try port_guest_mem.vm_free(sc.addr, sc.size)).is_ok()
+        return
+    }
+    let saved = gd_last_err()
+    let _ = gd_heap_free(sc.addr)
+    gd_set_last_err(saved)
+}
+
+priv fn gd_stage_bytes(dst: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return true }
+    (try port_guest_mem.write_from(dst, data)).is_ok()
+}
+
+priv fn gd_stage_cstr(dst: u64, cap: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() + 1u64 > cap { return false }
+    if !gd_stage_bytes(dst, raw.view_of()) { return false }
+    port_guest_mem.GuestMemSys.wr_u8(dst + raw.len(), 0u8)
+    true
+}
+
+priv fn gd_stage_u16z(dst: u64, cap: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let need = (units.len() + 1u64) * 2u64
+    if need > cap { return false }
+    for i in 0u64..units.len() {
+        port_guest_mem.GuestMemSys.wr_u16(dst + i * 2u64, units[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u16(dst + units.len() * 2u64, 0u16)
+    true
+}
+
+priv fn gd_stage_f32s(dst: u64, vals: [f32]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u32(dst + i * 4u64, std.f32.to_bits(vals[i]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FWD, RESOLVE, CALL, and variable-length UTF-8 output helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_fwd(
+    op: u32,
+    subop: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    let n = args.len()
+    let sc_opt: Option<GdScratch> = .None
+    if n <= 8u64 {
+        req.nargs = n.to_u32()
+        if n > 0u64 { req.a0 = args[0u64] }
+        if n > 1u64 { req.a1 = args[1u64] }
+        if n > 2u64 { req.a2 = args[2u64] }
+        if n > 3u64 { req.a3 = args[3u64] }
+        if n > 4u64 { req.a4 = args[4u64] }
+        if n > 5u64 { req.a5 = args[5u64] }
+        if n > 6u64 { req.a6 = args[6u64] }
+        if n > 7u64 { req.a7 = args[7u64] }
+    } else {
+        if n > 64u64 { return .None }
+        let .Some(sc) = gd_scratch_alloc(n * 8u64) else { return .None }
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u64(sc.addr + i * 8u64, args[i])
+        }
+        req.args_ptr = sc.addr
+        req.nargs = n.to_u32()
+        sc_opt = .Some(sc)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    if sc_opt is .Some(sc) { gd_scratch_free(sc) }
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_resolve(
+    dll: str,
+    name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let b = std.bytes.Bytes.with_capacity(dll.len() + 1u64 + name.len())
+    b.push_str(dll)
+    b.push_byte(0u8)
+    b.push_str(name)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RESOLVE_DLL_EXPORT)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let saved = gd_last_err()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, b.view_of(), mut empty)
+    gd_set_last_err(saved)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && rep.r1 == 1u64 { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_resolve_other(
+    self_slot: u64,
+    dll: str,
+    name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = gd_resolve(dll, name)?
+    if gd_in_slot_band(va, self_slot) { .None } else { .Some(va) }
+}
+
+priv fn gd_call_va_xmm(
+    fn_va: u64,
+    args: [u64],
+    xmm_mask: u32,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if fn_va == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+    req.a0 = fn_va
+    req.xmm_mask = xmm_mask
+    req.x0_lo = x0
+    req.x1_lo = x1
+    req.x2_lo = x2
+    req.x3_lo = x3
+    let n = args.len()
+    let sc_opt: Option<GdScratch> = .None
+    if n <= 7u64 {
+        req.nargs = n.to_u32()
+        if n > 0u64 { req.a1 = args[0u64] }
+        if n > 1u64 { req.a2 = args[1u64] }
+        if n > 2u64 { req.a3 = args[2u64] }
+        if n > 3u64 { req.a4 = args[3u64] }
+        if n > 4u64 { req.a5 = args[4u64] }
+        if n > 5u64 { req.a6 = args[5u64] }
+        if n > 6u64 { req.a7 = args[6u64] }
+    } else {
+        if n > 64u64 { return .None }
+        let .Some(sc) = gd_scratch_alloc(n * 8u64) else { return .None }
+        for i in 0u64..n {
+            port_guest_mem.GuestMemSys.wr_u64(sc.addr + i * 8u64, args[i])
+        }
+        req.args_ptr = sc.addr
+        req.nargs = n.to_u32()
+        sc_opt = .Some(sc)
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    if sc_opt is .Some(sc) { gd_scratch_free(sc) }
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn gd_call_va(
+    fn_va: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    gd_call_va_xmm(fn_va, args, 0u32, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn gd_call_dll(
+    dll: str,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = gd_resolve(dll, name)?
+    gd_call_va(va, args)
+}
+
+priv fn gd_call_dll_other(
+    self_slot: u64,
+    dll: str,
+    name: str,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = gd_resolve_other(self_slot, dll, name)?
+    gd_call_va(va, args)
+}
+
+priv fn gd_call_dll_other_xmm(
+    self_slot: u64,
+    dll: str,
+    name: str,
+    args: [u64],
+    xmm_mask: u32,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let va = gd_resolve_other(self_slot, dll, name)?
+    gd_call_va_xmm(va, args, xmm_mask, x0, x1, x2, x3)
+}
+
+priv fn gd_com_call_slot(
+    obj: u64,
+    slot: u64,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if obj <= 0xFFFFu64 { return .None }
+    let .Ok(vtbl) = try port_guest_mem.probe_ld64(obj) else { return .None }
+    if vtbl <= 0xFFFFu64 { return .None }
+    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .None }
+    let .Ok(ent) = try std.u64.checked_add(vtbl, off) else { return .None }
+    let .Ok(fn_va) = try port_guest_mem.probe_ld64(ent) else { return .None }
+    if fn_va == 0u64 { return .None }
+    let full: Vec<u64> = Vec.with_capacity(args.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..args.len() { full.push(args[i]) }
+    gd_call_va(fn_va, full.view_of())
+}
+
+priv fn gd_op_str_in_out(
+    op: u32,
+    subop: u64,
+    input: [u8],
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap: u64 = 512u64
+    for _attempt in 0u64..2u64 {
+        let buf = Vec.zeroed_u8(cap)
+        let req = port_wave_abi.WaveHostReq.for_op(op)
+        req.subop = subop
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, input, mut buf.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let n = rep.out_len.to_u64()
+            if n > cap { return .Err(87u32) }
+            return .Ok(std.text.from_utf8_lossy(buf.view_of()[0u64..n]))
+        }
+        if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.out_len > 0u32 && rep.out_len <= 262144u32 {
+            cap = rep.out_len.to_u64()
+        } else {
+            return .Err(if rep.win32_err != 0u32 { rep.win32_err } else { 50u32 })
+        }
+    }
+    .Err(50u32)
+}
+
+priv fn gd_op_str_out(
+    op: u32,
+    subop: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    gd_op_str_in_out(op, subop, empty).ok()
+}
+
+priv fn gd_vfs_resolve(
+    win_path: str,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = std.bytes.of_str(win_path)
+    gd_op_str_in_out(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 0u64, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// VFS / File handle helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_file_open(
+    win_path: str,
+    access: u64,
+    disp: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(win_path)
+    let .Some(sc) = gd_scratch_alloc(raw.len() + 16u64) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    if !gd_stage_bytes(sc.addr, raw.view_of()) { return .Err(87u32) }
+    let a: [u64; 7] = [sc.addr, access, GD_FILE_SHARE_RW, 0u64, disp, GD_FILE_ATTR_NORMAL, 0u64]
+    let .Some(h) = gd_fwd(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, a) else { return .Err(120u32) }
+    if h == GD_INVALID_HANDLE || h == 0u64 {
+        let e = gd_last_err()
+        return .Err(if e != 0u32 { e } else { 2u32 })
+    }
+    .Ok(h)
+}
+
+priv fn gd_file_close(
+    h: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 || h == GD_INVALID_HANDLE { return }
+    let a: [u64; 1] = [h]
+    let _ = gd_fwd(port_wave_abi.WAVE_OP_VFS_CLOSE, 0u64, a)
+}
+
+priv fn gd_file_read_chunk(
+    h: u64,
+    max_bytes: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if max_bytes == 0u32 { return .Ok([]) }
+    let want = std.num.min(max_bytes.to_u64(), 4u64 * 1024u64 * 1024u64)
+    let .Some(sc) = gd_scratch_alloc(16u64 + want) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+    let a: [u64; 5] = [h, sc.addr + 16u64, want, sc.addr, 0u64]
+    let .Some(ok) = gd_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, a) else { return .Err(120u32) }
+    if ok == 0u64 {
+        let e = gd_last_err()
+        return .Err(if e != 0u32 { e } else { 30u32 })
+    }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64(), want)
+    let out = Vec.zeroed_u8(got)
+    if got > 0u64 && !gd_read_guest(sc.addr + 16u64, mut out.view_of_mut()) {
+        return .Err(30u32)
+    }
+    .Ok(move out)
+}
+
+priv fn gd_file_write_all_h(
+    h: u64,
+    data: [u8],
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let total: u64 = 0u64
+    let step_cap: u64 = 1024u64 * 1024u64
+    let .Some(sc) = gd_scratch_alloc(16u64 + std.num.min(data.len(), step_cap)) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    while total < data.len() {
+        let chunk = std.num.min(data.len() - total, step_cap)
+        if !gd_stage_bytes(sc.addr + 16u64, data[total..(total + chunk)]) { return .Err(29u32) }
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 5] = [h, sc.addr + 16u64, chunk, sc.addr, 0u64]
+        let .Some(ok) = gd_fwd(port_wave_abi.WAVE_OP_VFS_WRITE, 0u64, a) else { return .Err(120u32) }
+        if ok == 0u64 {
+            let e = gd_last_err()
+            return .Err(if e != 0u32 { e } else { 29u32 })
+        }
+        let wrote = port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64()
+        if wrote == 0u64 { return .Err(29u32) }
+        total += wrote
+    }
+    .Ok(std.num.min(total, GD_MAX_U32).to_u32())
+}
+
+priv fn gd_file_read_all_h(
+    h: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let cap_limit = std.num.min(max_bytes, 64u64 * 1024u64 * 1024u64)
+    let out: Vec<u8> = []
+    let .Some(sc) = gd_scratch_alloc(16u64 + 65536u64) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    loop {
+        let rem = cap_limit - out.len()
+        let ask = std.num.min(rem + 1u64, 65536u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 5] = [h, sc.addr + 16u64, ask, sc.addr, 0u64]
+        let .Some(ok) = gd_fwd(port_wave_abi.WAVE_OP_VFS_READ, 0u64, a) else { return .Err(120u32) }
+        if ok == 0u64 {
+            let e = gd_last_err()
+            return .Err(if e != 0u32 { e } else { 30u32 })
+        }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64(), ask)
+        if got == 0u64 {
+            return .Ok(move out)
+        }
+        if out.len() + got > cap_limit {
+            return .Err(223u32) // ERROR_FILE_TOO_LARGE
+        }
+        let tmp = Vec.zeroed_u8(got)
+        if !gd_read_guest(sc.addr + 16u64, mut tmp.view_of_mut()) { return .Err(30u32) }
+        out.reserve(got)
+        for i in 0u64..got { out.push(tmp[i]) }
+    }
+}
+
+priv fn gd_vfs_read_all(
+    win_path: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let h = gd_file_open(win_path, GD_GENERIC_READ, GD_OPEN_EXISTING)?
+    defer gd_file_close(h)
+    gd_file_read_all_h(h, max_bytes)
+}
+
+priv fn gd_vfs_write_all(
+    win_path: str,
+    data: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let h = match gd_file_open(win_path, GD_GENERIC_WRITE, GD_CREATE_ALWAYS) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    defer gd_file_close(h)
+    match gd_file_write_all_h(h, data) {
+        .Ok(_) => 0u32
+        .Err(e) => e
+    }
+}
+
+priv fn gd_stream_read_all(
+    stream_va: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if stream_va <= 0xFFFFu64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(16u64 + 65536u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let out: Vec<u8> = []
+    loop {
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 3] = [sc.addr + 16u64, 65536u64, sc.addr]
+        let hr = gd_lo_i32(gd_com_call_slot(stream_va, 3u64, a)?)
+        if hr < 0i32 { return .None }
+        let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64(), 65536u64)
+        if got == 0u64 { return .Some(move out) }
+        if out.len() + got > max_bytes { return .None }
+        let tmp = Vec.zeroed_u8(got)
+        if !gd_read_guest(sc.addr + 16u64, mut tmp.view_of_mut()) { return .None }
+        out.reserve(got)
+        for i in 0u64..got { out.push(tmp[i]) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_reg_open(
+    root: u64,
+    subkey: str,
+    sam: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(subkey)
+    let .Some(sc) = gd_scratch_alloc(16u64 + raw.len()) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    if !gd_stage_bytes(sc.addr + 16u64, raw.view_of()) { return .Err(87u32) }
+    let a: [u64; 5] = [root, sc.addr + 16u64, 0u64, sam.to_u64(), sc.addr]
+    let .Some(r) = gd_fwd(port_wave_abi.WAVE_OP_REG_OPEN_KEY, 0u64, a) else { return .Err(120u32) }
+    let st = gd_lo32(r)
+    if st == 0u32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.addr)) } else { .Err(st) }
+}
+
+priv fn gd_reg_create(
+    root: u64,
+    subkey: str,
+    sam: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(subkey)
+    let .Some(sc) = gd_scratch_alloc(16u64 + raw.len()) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    if !gd_stage_bytes(sc.addr + 16u64, raw.view_of()) { return .Err(87u32) }
+    let a: [u64; 9] = [root, sc.addr + 16u64, 0u64, 0u64, 0u64, sam.to_u64(), 0u64, sc.addr, 0u64]
+    let .Some(r) = gd_fwd(port_wave_abi.WAVE_OP_REG_CREATE_KEY, 0u64, a) else { return .Err(120u32) }
+    let st = gd_lo32(r)
+    if st == 0u32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.addr)) } else { .Err(st) }
+}
+
+priv fn gd_reg_close(
+    hkey: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [hkey]
+    gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, a) ?? 120u64)
+}
+
+priv fn gd_reg_query(
+    hkey: u64,
+    name: str,
+) -> Result<(u32, Vec<u8>), u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(name)
+    let .Some(sc) = gd_scratch_alloc(16u64 + raw.len()) else { return .Err(8u32) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, 0u32)
+    if !gd_stage_bytes(sc.addr + 16u64, raw.view_of()) { return .Err(87u32) }
+    let qa: [u64; 6] = [hkey, sc.addr + 16u64, 0u64, sc.addr, 0u64, sc.addr + 4u64]
+    let .Some(r0) = gd_fwd(port_wave_abi.WAVE_OP_REG_QUERY_VALUE, 0u64, qa) else { return .Err(120u32) }
+    let st0 = gd_lo32(r0)
+    if st0 != 0u32 && st0 != 234u32 { return .Err(st0) }
+    let cb = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).to_u64()
+    if cb == 0u64 {
+        return .Ok((port_guest_mem.GuestMemSys.rd_u32(sc.addr), []))
+    }
+    let .Some(dsc) = gd_scratch_alloc(cb) else { return .Err(8u32) }
+    defer gd_scratch_free(dsc)
+    let fa: [u64; 6] = [hkey, sc.addr + 16u64, 0u64, sc.addr, dsc.addr, sc.addr + 4u64]
+    let .Some(r1) = gd_fwd(port_wave_abi.WAVE_OP_REG_QUERY_VALUE, 0u64, fa) else { return .Err(120u32) }
+    let st1 = gd_lo32(r1)
+    if st1 != 0u32 { return .Err(st1) }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).to_u64(), cb)
+    let out = Vec.zeroed_u8(got)
+    if got > 0u64 && !gd_read_guest(dsc.addr, mut out.view_of_mut()) { return .Err(8u32) }
+    .Ok((port_guest_mem.GuestMemSys.rd_u32(sc.addr), move out))
+}
+
+priv fn gd_reg_set(
+    hkey: u64,
+    name: str,
+    reg_type: u32,
+    data: [u8],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(name)
+    let .Some(sc) = gd_scratch_alloc(16u64 + raw.len() + data.len()) else { return 8u32 }
+    defer gd_scratch_free(sc)
+    let name_va = sc.addr
+    let data_va = sc.addr + raw.len()
+    if !gd_stage_bytes(name_va, raw.view_of()) || !gd_stage_bytes(data_va, data) { return 87u32 }
+    let a: [u64; 6] = [hkey, name_va, 0u64, reg_type.to_u64(), data_va, data.len()]
+    gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_REG_SET_VALUE, 0u64, a) ?? 120u64)
+}
+
+// ---------------------------------------------------------------------------
+// NLS, GDI32, and GDI+ shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn gd_nls_get_cp(subop: u64, fallback: u32) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOCALE_CODEPAGE)
+    req.subop = subop
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        gd_lo32(rep.r0)
+    } else {
+        fallback
+    }
+}
+
+priv fn gd_mb_to_wide(
+    cp: u32,
+    flags: u32,
+    input: [u8],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if input.is_empty() { return .Some([]) }
+    if input.len() > 0x400_0000u64 { return .None }
+    let .Some(in_sc) = gd_scratch_alloc(input.len()) else { return .None }
+    defer gd_scratch_free(in_sc)
+    if !gd_stage_bytes(in_sc.addr, input) { return .None }
+    let qa: [u64; 6] = [cp.to_u64(), flags.to_u64(), in_sc.addr, input.len(), 0u64, 0u64]
+    let need = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, qa)?)
+    if need <= 0i32 { return .None }
+    let n = need.cast_unsigned().to_u64()
+    let .Some(out_sc) = gd_scratch_alloc(n * 2u64) else { return .None }
+    defer gd_scratch_free(out_sc)
+    let fa: [u64; 6] = [cp.to_u64(), flags.to_u64(), in_sc.addr, input.len(), out_sc.addr, n]
+    let got = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 0u64, fa)?)
+    if got <= 0i32 { return .None }
+    let gn = std.num.min(got.cast_unsigned().to_u64(), n)
+    let out: Vec<u16> = Vec.with_capacity(gn)
+    for i in 0u64..gn {
+        out.push(port_guest_mem.GuestMemSys.rd_u16(out_sc.addr + i * 2u64))
+    }
+    .Some(move out)
+}
+
+priv fn gd_wide_to_mb(
+    cp: u32,
+    flags: u32,
+    input: [u16],
+) -> Option<(Vec<u8>, bool)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if input.is_empty() { return .Some(([], false)) }
+    if input.len() > 0x200_0000u64 { return .None }
+    let .Some(in_sc) = gd_scratch_alloc(input.len() * 2u64 + 16u64) else { return .None }
+    defer gd_scratch_free(in_sc)
+    let used_va = in_sc.addr
+    let src_va = in_sc.addr + 16u64
+    for i in 0u64..input.len() {
+        port_guest_mem.GuestMemSys.wr_u16(src_va + i * 2u64, input[i])
+    }
+    let qa: [u64; 8] = [cp.to_u64(), flags.to_u64(), src_va, input.len(), 0u64, 0u64, 0u64, 0u64]
+    let need = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 1u64, qa)?)
+    if need <= 0i32 { return .None }
+    let n = need.cast_unsigned().to_u64()
+    let .Some(out_sc) = gd_scratch_alloc(n) else { return .None }
+    defer gd_scratch_free(out_sc)
+    port_guest_mem.GuestMemSys.wr_u32(used_va, 0u32)
+    let can_used = cp != 65001u32 && cp != 65000u32 && cp != 54936u32
+    let fa: [u64; 8] = [
+        cp.to_u64(), flags.to_u64(), src_va, input.len(),
+        out_sc.addr, n, 0u64, if can_used { used_va } else { 0u64 },
+    ]
+    let got = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_LOCALE_CONVERT, 1u64, fa)?)
+    if got <= 0i32 { return .None }
+    let gn = std.num.min(got.cast_unsigned().to_u64(), n)
+    let out = Vec.zeroed_u8(gn)
+    if !gd_read_guest(out_sc.addr, mut out.view_of_mut()) { return .None }
+    .Some((move out, port_guest_mem.GuestMemSys.rd_u32(used_va) != 0u32))
+}
+
+priv fn gd_sys_alloc_string(
+    units: [u16],
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc((units.len() + 1u64) * 2u64) else { return 0u64 }
+    defer gd_scratch_free(sc)
+    if !gd_stage_u16z(sc.addr, sc.size, units) { return 0u64 }
+    let a: [u64; 2] = [sc.addr, units.len()]
+    gd_fwd(port_wave_abi.WAVE_OP_BSTR_ALLOC, 1u64, a) ?? 0u64
+}
+
+priv fn gd_hstring_read(
+    hstr: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hstr == 0u64 { return .Some("") }
+    let .Some(sc) = gd_scratch_alloc(16u64) else { return .None }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+    let a: [u64; 2] = [hstr, sc.addr]
+    let ptr = gd_fwd(port_wave_abi.WAVE_OP_HSTRING_GET_BUF, 0u64, a)?
+    let len = port_guest_mem.GuestMemSys.rd_u32(sc.addr).to_u64()
+    if len == 0u64 { return .Some("") }
+    if ptr == 0u64 || len > 0x10_0000u64 { return .None }
+    let raw = Vec.zeroed_u8(len * 2u64)
+    if !gd_read_guest(ptr, mut raw.view_of_mut()) { return .None }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+priv fn gd_hstring_create(
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let units = (raw.len() - 2u64) / 2u64
+    let .Some(sc) = gd_scratch_alloc(16u64 + raw.len()) else { return .None }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    if !gd_stage_bytes(sc.addr + 16u64, raw.view_of()) { return .None }
+    let a: [u64; 3] = [sc.addr + 16u64, units, sc.addr]
+    let hr = gd_lo_i32(gd_fwd(port_wave_abi.WAVE_OP_HSTRING_CREATE, 0u64, a)?)
+    if hr < 0i32 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u64(sc.addr)) }
+}
+
+priv fn gd_gdi_get_object_type(h: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [h]
+    gd_lo32(gd_call_dll("gdi32.dll", "GetObjectType", a) ?? 0u64)
+}
+
+priv fn gd_gdi_create_dib_32(
+    w: i32,
+    h: i32,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if w <= 0i32 || h == 0i32 { return .None }
+    let .Some(sc) = gd_scratch_alloc(64u64) else { return .None }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 0u64, 40u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 4u64, w.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr + 8u64, h.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u16(sc.addr + 12u64, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(sc.addr + 14u64, 32u16)
+    let bits_pp = sc.addr + 48u64
+    port_guest_mem.GuestMemSys.wr_u64(bits_pp, 0u64)
+    let a: [u64; 6] = [0u64, sc.addr, 0u64, bits_pp, 0u64, 0u64]
+    let hbm = gd_fwd(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 2u64, a) ?? 0u64
+    if hbm == 0u64 { .None } else { .Some((hbm, port_guest_mem.GuestMemSys.rd_u64(bits_pp))) }
+}
+
+priv fn gd_gdi_copy_bitmap_bgra(
+    hbm: u64,
+    opaque: bool,
+) -> Option<(u32, u32, Vec<u8>)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hbm == 0u64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(128u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let ga: [u64; 3] = [hbm, 32u64, sc.addr]
+    if gd_lo32(gd_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 3u64, ga) ?? 0u64) < 24u32 { return .None }
+    let bw = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64).cast_signed()
+    let bh = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64).cast_signed()
+    if bw <= 0i32 || bh == 0i32 { return .None }
+    let uw = bw.cast_unsigned().to_u64()
+    let uh = if bh < 0i32 { (0i64 - bh.to_i64()).cast_unsigned() } else { bh.cast_unsigned().to_u64() }
+    let .Ok(px) = try std.u64.checked_mul(uw, uh) else { return .None }
+    let .Ok(nbytes) = try std.u64.checked_mul(px, 4u64) else { return .None }
+    if nbytes == 0u64 || nbytes > GD_MAX_SCRATCH { return .None }
+    let dca: [u64; 1] = [0u64]
+    let memdc = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 2u64, dca) ?? 0u64
+    if memdc == 0u64 { return .None }
+    defer {
+        let dda: [u64; 1] = [memdc]
+        let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dda)
+    }
+    let .Some(pix_sc) = gd_scratch_alloc(nbytes) else { return .None }
+    defer gd_scratch_free(pix_sc)
+    let bmi = sc.addr + 40u64
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 0u64, 40u32)
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 4u64, uw.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 8u64, (0i64 - uh.cast_signed()).cast_unsigned().to_u32())
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 12u64, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 14u64, 32u16)
+    let da: [u64; 7] = [memdc, hbm, 0u64, uh, pix_sc.addr, bmi, 0u64]
+    if gd_lo32(gd_call_dll("gdi32.dll", "GetDIBits", da) ?? 0u64) == 0u32 { return .None }
+    let out = Vec.zeroed_u8(nbytes)
+    if !gd_read_guest(pix_sc.addr, mut out.view_of_mut()) { return .None }
+    if opaque {
+        for i in 0u64..px {
+            out[i * 4u64 + 3u64] = 0xFFu8
+        }
+    }
+    .Some((uw.to_u32(), uh.to_u32(), move out))
+}
+
+priv fn gd_gdi_get_region_data(
+    hrgn: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hrgn == 0u64 { return .None }
+    let qa: [u64; 3] = [hrgn, 0u64, 0u64]
+    let need = gd_lo32(gd_call_dll("gdi32.dll", "GetRegionData", qa) ?? 0u64).to_u64()
+    if need < 32u64 || need > GD_MAX_SCRATCH { return .None }
+    let .Some(sc) = gd_scratch_alloc(need) else { return .None }
+    defer gd_scratch_free(sc)
+    let fa: [u64; 3] = [hrgn, need, sc.addr]
+    let got = gd_lo32(gd_call_dll("gdi32.dll", "GetRegionData", fa) ?? 0u64).to_u64()
+    if got < 32u64 || got > need { return .None }
+    let out = Vec.zeroed_u8(got)
+    if !gd_read_guest(sc.addr, mut out.view_of_mut()) { return .None }
+    .Some(move out)
+}
+
+priv fn gd_gdi_get_palette_entries(
+    hpal: u64,
+    start: u32,
+    count: u32,
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hpal == 0u64 || count == 0u32 { return .Some([]) }
+    let n = std.num.min(count.to_u64(), 65536u64)
+    let .Some(sc) = gd_scratch_alloc(n * 4u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let a: [u64; 4] = [hpal, start.to_u64(), n, sc.addr]
+    let got = gd_lo32(gd_call_dll("gdi32.dll", "GetPaletteEntries", a)?).to_u64()
+    let gn = std.num.min(got, n)
+    let out: Vec<u32> = Vec.with_capacity(gn)
+    for i in 0u64..gn { out.push(port_guest_mem.GuestMemSys.rd_u32(sc.addr + i * 4u64)) }
+    .Some(move out)
+}
+
+priv fn gd_color_directory() -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(1040u64) else { return .None }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.addr, 1024u32)
+    let a: [u64; 3] = [0u64, sc.addr + 16u64, sc.addr]
+    if (gd_call_dll("mscms.dll", "GetColorDirectoryW", a) ?? 0u64) == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(sc.addr + 16u64, 512u64)).ok()
+}
+
+priv fn gd_gdip_is_init(self_slot: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [0u64, 0u64]
+    match gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetImageType", a) {
+        .Some(r) => gd_lo32(r) != 18u32 // 18 = GdiplusNotInitialized
+        .None => false
+    }
+}
+
+priv fn gd_gdip_get_matrix(
+    self_slot: u64,
+    h: u64,
+) -> Option<[f32; 6]> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return .None }
+    let .Some(sc) = gd_scratch_alloc(24u64) else { return .None }
+    defer gd_scratch_free(sc)
+    let a: [u64; 2] = [h, sc.addr]
+    if gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipGetMatrixElements", a)?) != 0u32 {
+        return .None
+    }
+    .Some([
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 0u64)),
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 4u64)),
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 8u64)),
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 12u64)),
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 16u64)),
+        std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 20u64)),
+    ])
+}
+
+priv fn gd_gdip_set_matrix(
+    self_slot: u64,
+    h: u64,
+    m: [f32; 6],
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return 2u32 }
+    let b0 = gd_f32_u64(m[0u64])
+    let b1 = gd_f32_u64(m[1u64])
+    let b2 = gd_f32_u64(m[2u64])
+    let b3 = gd_f32_u64(m[3u64])
+    let b4 = gd_f32_u64(m[4u64])
+    let b5 = gd_f32_u64(m[5u64])
+    let a: [u64; 7] = [h, b0, b1, b2, b3, b4, b5]
+    gd_lo32(gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipSetMatrixElements", a, 0x0Eu32, 0u64, b0, b1, b2) ?? GD_GP_NOT_IMPL.to_u64())
+}
+
+priv fn gd_gdip_create_matrix(
+    self_slot: u64,
+    m: [f32; 6],
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return (3u32, 0u64) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    let b0 = gd_f32_u64(m[0u64])
+    let b1 = gd_f32_u64(m[1u64])
+    let b2 = gd_f32_u64(m[2u64])
+    let b3 = gd_f32_u64(m[3u64])
+    let b4 = gd_f32_u64(m[4u64])
+    let b5 = gd_f32_u64(m[5u64])
+    let a: [u64; 7] = [b0, b1, b2, b3, b4, b5, sc.addr]
+    let st = gd_lo32(gd_call_dll_other_xmm(self_slot, GD_GP_DLL, "GdipCreateMatrix2", a, 0x0Fu32, b0, b1, b2, b3) ?? GD_GP_NOT_IMPL.to_u64())
+    (st, if st == 0u32 { port_guest_mem.GuestMemSys.rd_u64(sc.addr) } else { 0u64 })
+}
+
+priv fn gd_gdip_delete_matrix(self_slot: u64, h: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [h]
+    gd_lo32(gd_call_dll_other(self_slot, GD_GP_DLL, "GdipDeleteMatrix", a) ?? GD_GP_NOT_IMPL.to_u64())
+}
+
+priv fn gd_gdip_out_handle(
+    self_slot: u64,
+    name: str,
+    prefix: [u64],
+    xmm_mask: u32,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = gd_scratch_alloc(8u64) else { return (3u32, 0u64) }
+    defer gd_scratch_free(sc)
+    port_guest_mem.GuestMemSys.wr_u64(sc.addr, 0u64)
+    let args: Vec<u64> = Vec.with_capacity(prefix.len() + 1u64)
+    for i in 0u64..prefix.len() { args.push(prefix[i]) }
+    args.push(sc.addr)
+    let st = gd_lo32(gd_call_dll_other_xmm(self_slot, GD_GP_DLL, name, args.view_of(), xmm_mask, x0, x1, x2, x3) ?? GD_GP_NOT_IMPL.to_u64())
+    (st, if st == 0u32 { port_guest_mem.GuestMemSys.rd_u64(sc.addr) } else { 0u64 })
+}
