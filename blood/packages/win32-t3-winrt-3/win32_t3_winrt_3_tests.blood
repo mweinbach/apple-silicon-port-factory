@@ -34,6 +34,7 @@ priv const CFG_HN_TYPE: u64 = 0x5Cu64
 priv const CFG_FAKE_OBJ: u64 = 0x68u64
 priv const CFG_FAKE_BUF: u64 = 0x70u64
 priv const CFG_ENV_DE: u64 = 0x78u64
+priv const CFG_STRICT_CALL: u64 = 0x7Cu64
 priv const CFG_BUF_DATA: u64 = 0x100u64
 priv const CFG_SENT_DATA: u64 = 0x200u64
 
@@ -81,8 +82,16 @@ priv fn make_sockaddr_v6_loopback(port: u16) -> Vec<u8> {
 }
 
 priv layer MockWinrt3Host(cfg: u64): Winrt3Host needs { port_guest_mem.GuestMemSys } {
-    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .Some(.None) }
-    fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
+    fn inaccessible_at(a: u64, _l: u64, _w: bool) -> Option<Option<u64>> {
+        if cfg_r32(cfg, CFG_STRICT_CALL) != 0u32 && a != 0u64 { return .Some(.Some(a)) }
+        .Some(.None)
+    }
+    fn is_unregistered_host_text(a: u64) -> Option<bool> {
+        if cfg_r32(cfg, CFG_STRICT_CALL) != 0u32 {
+            return .Some(a != 0xFFFF_408B_0000_1000u64)
+        }
+        .Some(false)
+    }
     fn call_guest4(fn_va: u64, _a0: u64, _a1: u64, a2: u64, _a3: u64) -> Option<u64> {
         cfg_inc(cfg, CFG_CALL_COUNT)
         if fn_va == 0x10030u64 {
@@ -690,6 +699,14 @@ test "Globalization, Connectivity, Networking ordinal #1, and Web.Json" {
             let _ = t_rel(mut st, jn)
             let _ = t_rel(mut st, jvs)
             assert st.live_count_for_group(DLL_GRP_WEB) == 0u32
+            // Registered unmapped synthetic dispatch thunks (`0xFFFF_...`) are callable;
+            // unregistered high addresses and unmapped low addresses are rejected.
+            cfg_w32(cfg, CFG_STRICT_CALL, 1u32)
+            assert is_callable(0xFFFF_408B_0000_1000u64)
+            assert !is_callable(0xFFFF_408B_0000_2000u64)
+            assert !is_callable(0x0000_0000_0001_0000u64)
+            assert !is_callable(0u64)
+            cfg_w32(cfg, CFG_STRICT_CALL, 0u32)
             st.destroy_with_host()
         }
 

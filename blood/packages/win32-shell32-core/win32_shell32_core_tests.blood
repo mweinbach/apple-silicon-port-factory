@@ -325,6 +325,12 @@ priv layer MockHost(cfg: MockCfg): Shell32CoreHost needs { port_guest_mem.GuestM
                 return HostComCallResult { ok: true, value: 0u64 }
             }
         }
+        // Fake IContextMenu for SHFindComputer at cfg.page + 0x3200
+        if iface_va == cfg.page + 0x3200u64 && slot == 4u32 {
+            let p_va = rd_u64(a0 + 24u64) ?? 0u64
+            let _ = copy_mem(cfg.page + 0x3280u64, p_va, 39u64)
+            return HostComCallResult { ok: true, value: 0u64 }
+        }
         if slot == 2u32 {
             let n = rd_u64(cfg.page + 0x3018u64) ?? 0u64
             let _ = wr_u64(cfg.page + 0x3018u64, n + 1u64)
@@ -332,7 +338,14 @@ priv layer MockHost(cfg: MockCfg): Shell32CoreHost needs { port_guest_mem.GuestM
         }
         HostComCallResult {}
     }
-    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _i: u64, _out: u64) -> i32 { E_NOTIMPL }
+    fn co_create_instance(_c: u64, _o: u64, _ctx: u32, _i: u64, out: u64) -> i32 {
+        let menu = rd_u64(cfg.page + 0x3028u64) ?? 0u64
+        if menu != 0u64 {
+            let _ = wr_u64(out, menu)
+            return S_OK
+        }
+        E_NOTIMPL
+    }
     fn ole_initialize() -> i32 { S_OK }
     fn ole_uninitialize() {}
     fn create_stream_on_hglobal(_h: u64, _d: bool) -> (i32, u64) { (S_OK, 0x9100_0000u64) }
@@ -929,8 +942,20 @@ test "shell32 core wine paths exec140 runas appbar edit mappings menu ui" {
             assert search_menu_get_cmd_str(1u64, 6u32, 0u64, 0u64, 0u32) == S_FALSE
             let _ = search_menu_release(mut st, cm)
 
-            // SHFindComputer / SHFindFiles / SHBrowseForFolder fail-closed
+            // SHFindComputer passes lowercase `11d1` GUID parameter string.
             assert shell_find_computer(mut st, 0u64, 0u64) == FALSE_I32
+            let fc_menu = page + 0x3200u64
+            let fc_vt = page + 0x3210u64
+            let _ = wr_u64(fc_menu, fc_vt)
+            for si in 0u64..5u64 { let _ = wr_u64(fc_vt + si * 8u64, page + 0x3260u64 + si) }
+            let _ = wr_u64(page + 0x3028u64, fc_menu)
+            assert shell_find_computer(mut st, 0u64, 0u64) == TRUE_I32
+            let _ = wr_u64(page + 0x3028u64, 0u64)
+            let want_fc = "{996E1EB1-B524-11d1-9120-00A0C98BA67D}"
+            for ci in 0u64..want_fc.len() {
+                assert (rd_u8(page + 0x3280u64 + ci) ?? 0u8) == want_fc.byte(ci)
+            }
+            assert (rd_u8(page + 0x3280u64 + want_fc.len()) ?? 1u8) == 0u8
             assert shell_find_files(mut st, 0u64, buf) == FALSE_I32
             assert last_error() == ERROR_NOT_SUPPORTED
             assert shell_browse_for_folder_impl(mut st, 0u64, true) == 0u64

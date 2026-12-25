@@ -678,13 +678,37 @@ priv layer MockHost(sc: u64): ShlwapiBHost needs { port_guest_mem.GuestMemSys } 
             _ => E_NOTIMPL.cast_unsigned().to_u64()
         }
     }
-    fn call_reg(op: RegOp, _a0: u64, _a1: u64, _a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
+    fn call_reg(op: RegOp, a0: u64, _a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
         match op {
             .SHRegGetBoolUSValueW => if (rd_u64(sc + 24u64) ?? 0u64) != 0u64 { 0u64 } else { a3 }
             .SHSetValueW => {
                 let _ = wr_u64(sc + 32u64, (rd_u64(sc + 32u64) ?? 0u64) + 1u64)
                 let _ = wr_u64(sc + 72u64, (rd_u64(sc + 72u64) ?? 0u64) + 1u64)
                 0u64
+            }
+            .RegOpenKeyExW => {
+                if (rd_u64(sc + 88u64) ?? 0u64) == 0u64 { return ERR_CALL_NOT_IMPLEMENTED.to_u64() }
+                let _ = wr_u64(a4, 0x7778u64)
+                0u64
+            }
+            .RegQueryValueExW => {
+                // `lpReserved` (arg 2) MUST be NULL; `lpType`/`lpData`/`lpcbData` are args 3/4/5.
+                if a2 != 0u64 || a3 == 0u64 || a4 == 0u64 || a5 == 0u64 { return ERR_INVALID_PARAMETER.to_u64() }
+                if a0 == 0x7779u64 {
+                    let _ = wr_u32(a3, REG_DWORD)
+                    let _ = wr_u32(a4, 0x1234_5678u32)
+                    let _ = wr_u32(a5, 4u32)
+                    return 0u64
+                }
+                if a0 == 0x7778u64 {
+                    let _ = wr_u32(a3, REG_SZ)
+                    let units = str_to_units("C:\\hh.ocx")
+                    for i in 0u64..units.len() { let _ = wr_u16(a4 + i * 2u64, units[i]) }
+                    let _ = wr_u16(a4 + units.len() * 2u64, 0u16)
+                    let _ = wr_u32(a5, ((units.len() + 1u64) * 2u64).to_u32())
+                    return 0u64
+                }
+                ERR_CALL_NOT_IMPLEMENTED.to_u64()
             }
             .RegCloseKey => 0u64
             _ => ERR_CALL_NOT_IMPLEMENTED.to_u64()
@@ -782,7 +806,15 @@ test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, gr
 
             // Wait pool register / unregister / terminate.
             let stk = state.alloc_guest(32u64, true)
+            // `#258` `SHRegisterWaitForSingleObject` reads `flags` from arg 5 (`stk + 8`),
+            // not `_library` at arg 4 (`stk + 0`).
+            let _ = wr_u64(stk, 0xFFFF_FFFFu64)
+            let _ = wr_u64(stk + 8u64, 0x0000_0001u64)
+            assert call_ord_args(mut state, 258u16, Win64Args.from_regs(1u64, MOCK_WAIT_CB, 0u64, 100u64, stk)) == 0u64
+            assert get_last_error() == ERR_INVALID_PARAMETER
+            let _ = wr_u64(stk + 8u64, 0u64)
             let wh1 = call_ord_args(mut state, 258u16, Win64Args.from_regs(1u64, MOCK_WAIT_CB, 0u64, 100u64, stk))
+            let _ = wr_u64(stk, 0u64)
             let wh2 = call_ord_args(mut state, 258u16, Win64Args.from_regs(2u64, MOCK_WAIT_CB, 0u64, 100u64, stk))
             assert wh1 != 0u64 && wh2 != 0u64 && wh1 != wh2
             assert call_ord_args(mut state, 259u16, Win64Args.from_regs(wh1, 0u64, 0u64, 0u64, 0u64)) == 1u64
@@ -879,6 +911,11 @@ test "mock host: QISearch, strict ReadLONG, waits, MD5, msgbox, menus, assoc, gr
             assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x2000u64, hdr, 0u64, 0u64, 0u64)) == .Some(0u64)
             assert dispatch_va_with_host(mut state, ztok, Win64Args.from_regs(0x3000u64, hdr, 0u64, 0u64, 0u64)) == .Some(0u64)
             assert (rd_u32(hdr + 40u64) ?? 0u32) == 16u32
+
+            // `ord102` `RegQueryValueExW` passes `lpReserved = 0` at arg 2.
+            assert query_reg_dword_w(mut state, 0x7779u64, "MaxEntries") == .Some(0x1234_5678u32)
+            let _ = wr_u64(sc + 88u64, 1u64)
+            assert query_hhctrl_path(mut state) == .Some("C:\\hh.ocx")
         }
     }
 }

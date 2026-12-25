@@ -212,7 +212,21 @@ priv fn get_find_data_for_path(
                 let _ = copy_wide_cch_guest(find_data + C_FILE_NAME_OFFSET, C_FILE_NAME_CAP, exact_units.view_of())
                 return S_OK
             }
-            .Ok(.None) => return HRESULT_FILE_NOT_FOUND
+            .Ok(.None) => {
+                // Distinguish a missing file in an existing parent directory from a
+                // missing parent directory when the host directory listing folds
+                // `ERROR_FILE_NOT_FOUND` on `<missing>\*` into an empty list.
+                match WinStorageEHost.create_file_read_attrs(parent_win) {
+                    .Ok(h) => {
+                        WinStorageEHost.close_handle(h)
+                        return HRESULT_FILE_NOT_FOUND
+                    }
+                    .Err(code) if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND => {
+                        return HRESULT_PATH_NOT_FOUND
+                    }
+                    .Err(_) => return HRESULT_FILE_NOT_FOUND
+                }
+            }
             .Err(code) => {
                 if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
                     return HRESULT_PATH_NOT_FOUND
