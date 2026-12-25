@@ -67,6 +67,8 @@ priv fn wb_event_create_pair(manual: bool, initial: bool) -> Option<(u64, u64)> 
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let m = if manual { 1u64 } else { 0u64 }
     let i = if initial { 1u64 } else { 0u64 }
     let h = wb_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, [0u64, m, i, 0u64]) ?? 0u64
@@ -80,6 +82,8 @@ priv fn wb_event_set_by_oid(oid: u64) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let h = if wb_shared_lookup(WB_SHK_EVENT_OBJ, oid) is .Some(pair) { pair.0 } else { oid }
     if h != 0u64 {
         let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, [h])
@@ -90,6 +94,8 @@ priv fn wb_event_reset_by_oid(oid: u64) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let h = if wb_shared_lookup(WB_SHK_EVENT_OBJ, oid) is .Some(pair) { pair.0 } else { oid }
     if h != 0u64 {
         let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 1u64, [h])
@@ -100,9 +106,13 @@ priv fn wb_event_wait_by_oid(oid: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let h = if wb_shared_lookup(WB_SHK_EVENT_OBJ, oid) is .Some(pair) { pair.0 } else { oid }
     if h == 0u64 { return false }
-    let r = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [h, 0xFFFF_FFFFu64])
+    // Non-blocking poll: callers hold their `ShardPkgTable` slot lease across this call,
+    // so an `INFINITE` wait would deadlock the signaler thread on the same slot.
+    let r = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [h, 0u64])
     wb_u32(r ?? 0xFFFF_FFFFu64) == 0u32
 }
 
@@ -110,6 +120,8 @@ priv fn wb_event_dup_by_oid(oid: u64, access: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let src = if wb_shared_lookup(WB_SHK_EVENT_OBJ, oid) is .Some(pair) { pair.0 } else { oid }
     if src == 0u64 { return 0u64 }
     let out_va = wb_alloc(8u64)

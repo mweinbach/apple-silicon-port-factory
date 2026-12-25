@@ -229,10 +229,11 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn delay_execution(_rel_100ns: i64) -> i32 { ST_SUCCESS }
     fn wait_multiple_objects(_count: u32, _objects_va: u64, _wait_any: bool, _rel_100ns: i64) -> i32 { ST_TIMEOUT }
 
-    fn alloc_kernel_handle(_kind: OwnedHandleKind, _obj_id: u64) -> u64 { 0u64 }
+    fn alloc_kernel_handle(_kind: OwnedHandleKind, _obj_id: u64) -> u64 { sc_r64(sc, 0x200u64) }
     fn close_kernel_handle(_handle: u64) { sc_inc(sc, 0x174u64) }
     fn is_any_kernel_handle(handle: u64) -> bool {
-        handle == TEST_EVT_HANDLE || handle == TEST_SURF_HANDLE || handle == TEST_OTHER_HANDLE || handle == TEST_DISK_HANDLE
+        let kh = sc_r64(sc, 0x208u64)
+        handle == TEST_EVT_HANDLE || handle == TEST_SURF_HANDLE || handle == TEST_OTHER_HANDLE || handle == TEST_DISK_HANDLE || (kh != 0u64 && handle == kh)
     }
     fn resolve_event(handle: u64, _need_modify: bool) -> EventResolve {
         if handle == TEST_EVT_HANDLE { .Ok { obj_id: 77u64 } }
@@ -261,7 +262,10 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
         else { .Err(ST_INVALID_HANDLE) }
     }
     fn can_duplicate_comp_handle(handle: u64) -> bool { handle == TEST_SURF_HANDLE }
-    fn is_readable_disk_file(handle: u64) -> bool { handle == TEST_DISK_HANDLE }
+    fn is_readable_disk_file(handle: u64) -> bool {
+        if sc_r64(sc, 0x210u64) != 0u64 { set_last_error(999u32) }
+        handle == TEST_DISK_HANDLE
+    }
 
     fn window_exists(hwnd: u64) -> bool {
         hwnd == TEST_HWND_MAIN || hwnd == TEST_HWND_CHILD || hwnd == TEST_HWND_SHELL
@@ -474,7 +478,10 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn clip_cursor(_has_rect: bool, _rect: Rect) -> i32 { WIN_TRUE }
     fn link_dpi_cursor(_base_cursor: u64, _dpi_cursor: u64, _dpi: u32) -> i32 { WIN_TRUE }
     fn get_keyboard_layout(_tid: u32) -> u64 { 0x0409_0409u64 }
-    fn loaded_keyboard_layouts() -> Vec<u64> { [0x0409_0409u64, 0x0407_0407u64] }
+    fn loaded_keyboard_layouts() -> Vec<u64> {
+        if sc_r64(sc, 0x210u64) != 0u64 { set_last_error(998u32) }
+        [0x0409_0409u64, 0x0407_0407u64]
+    }
     fn load_keyboard_layout_checked(_klid_wstr: [u16], _flags: u32, expected: u64) -> u64 {
         if expected != 0u64 { expected } else { 0x040C_040Cu64 }
     }

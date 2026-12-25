@@ -18,13 +18,13 @@ priv layer WaveWin32uCHost(
     fn host_pid() -> u64 { wb_pid(0u32).to_u64() } // live
     fn peb_va() -> u64 { wb_peb_va() } // live
     fn kuser_shadow_page() -> u64 { wb_kuser_va() } // live
-    fn publish_rit_tick(_page: u64) {} // fallback
+    fn publish_rit_tick(page: u64) { wb_publish_rit_tick(page) } // live
     fn now_filetime() -> u64 { wb_filetime() } // live
     fn active_console_session_id() -> u32 { wb_session_id() } // live
     fn can_set_current_process_info(handle: u64) -> Result<bool, i32> {
         .Ok(wb_is_self_process(handle))
     } // live
-    fn job_allows_session_handle(_hwnd: u64) -> bool { false } // fallback
+    fn job_allows_session_handle(_hwnd: u64) -> bool { true } // fallback
     fn capability_check(_name: str) -> Result<bool, i32> { .Err(WB_ST_ACCESS_DENIED) } // fallback
     fn ntstatus_to_dos_error(status: i32) -> u32 { wb_ntstatus_to_dos(status) } // live
     fn reg_read_dword(hklm: bool, subkey: str, value: str) -> Option<u32> {
@@ -40,9 +40,9 @@ priv layer WaveWin32uCHost(
     fn resolve_composition_surface(h: u64, ra: u32) -> Result<u64, i32> {
         wb_kmt_resolve_surface_handle(h, ra)
     } // live
-    fn kmt_retain_composition_resource(_h: u64) -> Result<u64, i32> { .Err(WB_ST_INVALID_HANDLE) } // fallback
-    fn kmt_release_composition_resource(_id: u64) {} // fallback
-    fn kmt_realization_grant_insert(_id: u64) -> Result<u64, i32> { .Err(WB_ST_NOT_SUPPORTED) } // fallback
+    fn kmt_retain_composition_resource(h: u64) -> Result<u64, i32> { wb_kmt_retain_comp_res(sh, h) } // live
+    fn kmt_release_composition_resource(id: u64) { wb_kmt_release_comp_res(sh, id) } // live
+    fn kmt_realization_grant_insert(id: u64) -> Result<u64, i32> { wb_kmt_realization_grant_insert(sh, id) } // live
     fn kmt_close_granted_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
     fn kmt_enum_adapters2(v2_va: u64) -> i32 {
         wb_i32(wb_call("gdi32.dll", "D3DKMTEnumAdapters2", [v2_va]) ?? WB_ST_NOT_SUPPORTED.cast_unsigned().to_u64())
@@ -361,7 +361,7 @@ priv layer WaveWin32uCHost(
     fn gdi_is_font_realization_live(_id: u32, _g: u64) -> bool { false } // fallback
     fn gdi_realized_glyph_render(_id: u32, _g: u16, _wb: bool, _wp: bool) -> Option<win32_win32u_c.RealizedGlyphRender> { .None } // fallback
     fn gdi_ext_surface_mark_changed(_pv: u64) -> bool { false } // fallback
-    fn gdi_ext_mark_banding_surface(_h: u64) -> i32 { 0i32 } // fallback
+    fn gdi_ext_mark_banding_surface(h: u64) -> i32 { sib_d_mark_banding_surface(sh, h) } // live
     fn gdi_ext_path_enum_start(_pv: u64) {} // fallback
     fn gdi_ext_path_enum_next(_pv: u64, _pd: u64) -> i32 { 0i32 } // fallback
     fn gdi_ext_create_outline_path(_b0: i32, _b1: i32, _b2: i32, _b3: i32, _sp: [win32_win32u_c.GlyphSubpath]) -> u64 { 0u64 } // fallback
@@ -393,6 +393,14 @@ priv fn wb_call_win32u(op: win32_win32u_d.Win32uCallOp, hwnd: u64, param: u64) -
     port_wave_abi.WaveHostSys,
 } {
     match op {
+        .ScheduleDispatchNotification => wb_call("win32u.dll", "NtUserScheduleDispatchNotification", [hwnd]) ?? 0u64
+        .InitThreadCoreMessagingIocp => wb_call("win32u.dll", "NtUserInitThreadCoreMessagingIocp", [hwnd]) ?? 0u64
+        .SetSysMenu => wb_call("win32u.dll", "NtUserSetSysMenu", [hwnd]) ?? 0u64
+        .SetDialogSystemMenu => wb_call("win32u.dll", "NtUserSetDialogSystemMenu", [hwnd]) ?? 0u64
+        .CheckImeShowStatusInThread => wb_call("win32u.dll", "NtUserCheckImeShowStatusInThread", [hwnd]) ?? 0u64
+        .BroadcastImeShowStatusChange => wb_call("win32u.dll", "NtUserBroadcastImeShowStatusChange", [hwnd]) ?? 0u64
+        .SetProgmanWindow => wb_call("user32.dll", "SetProgmanWindow", [hwnd]) ?? 0u64
+        .SetTaskmanWindow => wb_call("user32.dll", "SetTaskmanWindow", [hwnd]) ?? 0u64
         .ArrangeIconicWindows => wb_call("user32.dll", "ArrangeIconicWindows", [hwnd]) ?? 0u64
         .DrawMenuBar => wb_call("user32.dll", "DrawMenuBar", [hwnd]) ?? 0u64
         .RedrawFrame | .RedrawFrameAndHook | .RedrawTitle => {
@@ -405,7 +413,6 @@ priv fn wb_call_win32u(op: win32_win32u_d.Win32uCallOp, hwnd: u64, param: u64) -
         .ValidateRgn => wb_call("user32.dll", "ValidateRgn", [hwnd, param]) ?? 0u64
         .EnableWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, [hwnd, param]) ?? 0u64
         .UpdateClientRect => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, [hwnd, 0u64, 1u64]) ?? 0u64
-        _ => 0u64
     }
 }
 
@@ -422,7 +429,7 @@ priv layer WaveWin32uDHost(
     fn current_thread_id() -> u32 { wb_tid(0u32) } // live
     fn current_process_id() -> u32 { wb_pid(0u32) } // live
     fn active_console_session_id() -> u32 { wb_session_id() } // live
-    fn guest_logon_session() -> Option<(u64, u32)> { .None } // fallback
+    fn guest_logon_session() -> Option<(u64, u32)> { wb_guest_logon_session() } // live
     fn job_allows_session_handle(_hwnd: u64) -> bool { true } // fallback
     fn thread_is_live_gui(tid: u32) -> bool { wb_thread_exists(tid) } // live
     fn thread_exists_or_has_queue(tid: u32) -> bool { wb_thread_exists(tid) } // live
@@ -627,7 +634,7 @@ priv layer WaveWin32uDHost(
     fn dcomp_sync_is_committed(sid: u64) -> bool { wb_kmt_dcomp_sync_is_committed(sid) } // live
     fn dcomp_sync_commit(sid: u64) { wb_kmt_dcomp_sync_commit(sid) } // live
     fn dcomp_sync_export_handle(sid: u64) -> u64 { wb_kmt_dcomp_sync_export(sid) } // live
-    fn dcomp_channel_batch_id(ch: u32) -> Option<u32> { wb_kmt_dcomp_channel_batch(ch) } // live
+    fn dcomp_channel_batch_id(ch: u32) -> Option<u32> { sib_f_channel_batch_id(sh, ch) } // live
     fn dcomp_dequeue_deleted_resources(channel: u32, max_count: u32) -> Vec<u64> {
         sib_f_deq_deleted(sh, channel, max_count)
     } // live

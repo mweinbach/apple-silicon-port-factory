@@ -211,6 +211,22 @@ priv fn try_palette_hook(
 // 19 exported Palette Win32 APIs
 // ---------------------------------------------------------------------------
 
+/// Hostless `NtGdiCreatePaletteInternal` helper reading `count` entries from `pal_va + 4`.
+/// Caller must verify `4 + count * 4` bytes are readable at `pal_va`.
+pub fn create_palette_internal_local(
+    mut state: Gdi32AState,
+    pal_va: u64, count: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = count.to_u64()
+    if state.destroyed || pal_va == 0u64 || n == 0u64 || n > 0xFFFFu64 { return 0u64 }
+    let colors: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(c) = rd_u32(pal_va + 4u64 + i * 4u64) else { return 0u64 }
+        colors.push(c)
+    }
+    insert_palette(mut state, move colors)
+}
+
 pub fn gdi_create_palette(
     mut state: Gdi32AState,
     pal_va: u64,

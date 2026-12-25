@@ -125,6 +125,10 @@ priv fn fn_nt_gdi_get_dc_object(a: Win64Args) -> u64 needs { Win32uCoreHost } {
         0x300000u32 | 0x500000u32 => 1u64
         _ => return 0u64
     }
+    if obj == 5u64 {
+        let pal = ext1(.Gdi32Internal, "get_current_palette", a.rcx, 0u64)
+        if pal != 0u64 { return pal }
+    }
     ext2(.Gdi32, "GetCurrentObject", a.rcx, obj, 0u64)
 }
 
@@ -188,7 +192,12 @@ priv fn fn_nt_gdi_delete_object_app(a: Win64Args) -> u64 needs { Win32uCoreHost 
     if ty == OBJ_DC || ty == OBJ_MEMDC {
         ext1(.Gdi32, "DeleteDC", a.rcx, 0u64) & 0xFFFF_FFFFu64
     } else {
-        ext1(.Gdi32, "DeleteObject", a.rcx, 0u64) & 0xFFFF_FFFFu64
+        let ok = ext1(.Gdi32, "DeleteObject", a.rcx, 0u64) & 0xFFFF_FFFFu64
+        if ok != 0u64 {
+            ok
+        } else {
+            ext1(.Gdi32Internal, "delete_object_local", a.rcx, 0u64) & 0xFFFF_FFFFu64
+        }
     }
 }
 

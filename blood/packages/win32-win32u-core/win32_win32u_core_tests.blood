@@ -174,7 +174,12 @@ priv layer MockHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys 
             return .Some(0u64)
         }
         if symbol == "DeleteDC" { return .Some(101u64) }
-        if symbol == "DeleteObject" { return .Some(202u64) }
+        if symbol == "DeleteObject" {
+            if args[0u64] == 0xA400_0055u64 { return .Some(0u64) }
+            return .Some(202u64)
+        }
+        if symbol == "delete_object_local" && args[0u64] == 0xA400_0055u64 { return .Some(1u64) }
+        if symbol == "get_current_palette" && args[0u64] == 0x9900u64 { return .Some(0xA400_0055u64) }
         if symbol == "GetCurrentObject" { return .Some(args[1u64] + 0x5000u64) }
         if symbol == "SetBkColor" {
             let prev = rd_u32(sc + 0x38u64) ?? 0x00FF_FFFFu32
@@ -1034,6 +1039,11 @@ test "win32u core dial319 and edgy376 state machines" {
             assert edgy_buffer_epoch(state) == ep0 + 1u64
             assert unregister_edgy(mut state, 1u32, item) == WIN_TRUE
             assert !edgy_is_enabled(state)
+
+            // Gdi32Internal palette lookup & delete_object_local fallback.
+            assert t_call_h(mut state, "NtGdiGetDCObject", 0x9900u64, 0x08_0000u64, 0u64, 0u64) == 0xA400_0055u64
+            assert t_call_h(mut state, "NtGdiGetDCObject", T_DC_MEM, 0x08_0000u64, 0u64, 0u64) == 0x5005u64
+            assert t_call_h(mut state, "NtGdiDeleteObjectApp", 0xA400_0055u64, 0u64, 0u64, 0u64) == 1u64
         }
         state.destroy()
     }

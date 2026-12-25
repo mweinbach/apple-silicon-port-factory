@@ -150,6 +150,7 @@ priv fn t_init_sc(sc: u64) needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn t_make_win(sc: u64, hwnd: u64) -> Option<WindowInfo> needs { port_guest_mem.GuestMemSys } {
+    if hwnd != 0u64 && hwnd == t_rd(sc, 600u64) { return .None }
     let tok = t_rd(sc, T_SC_DL_TOK)
     match hwnd {
         0x1001u64 => .Some(WindowInfo {
@@ -1390,6 +1391,16 @@ test "win32u_e ntuser_a exports" {
             assert rd_u32(w + 1872u64) == .Some(2u32)
             assert t_call(mut st, "NtUserGetGestureExtArgs", 0x777u64, 4u64, w + 1888u64, 0u64) == 1u64
             assert rd_u32(w + 1888u64) == .Some(0x0403_0201u32)
+
+            // Leaf fixes: DEFAULT_DESKTOP_HWND, lazy IAM shell sync, AO liveness after window teardown.
+            assert DEFAULT_DESKTOP_HWND == 0x0001_0000u64
+            t_wr(sc, T_SC_SHELL_HWND, T_HWND_1)
+            assert t_call(mut st, "NtUserAcquireIAMKey", w + 1904u64, 0u64, 0u64, 0u64) == 1u64
+            assert (rd_u64(w + 1904u64) ?? 0u64) != 0u64
+            assert t_call(mut st, "NtUserCreateActivationObject", T_HWND_1, w + 1920u64, w + 1928u64, 0u64) == 1u64
+            t_wr(sc, 600u64, T_HWND_1)
+            assert t_call(mut st, "NtUserQueryActivationObject", w + 1928u64, w + 1936u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "NtUserConfigureActivationObject", w + 1928u64, 0u64, 0u64, 0u64) == 0u64
         }
     }
 }

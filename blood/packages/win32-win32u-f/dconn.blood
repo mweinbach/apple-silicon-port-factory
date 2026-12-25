@@ -186,6 +186,27 @@ priv fn fn_nt_dcomp_sync_wait(
     st
 }
 
+priv fn prune_dead_conn_handles(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let dead: Vec<u64> = []
+    for h in state.local_handles.keys_view() {
+        if state.local_handles.lookup(h) is .Some(entry)
+            && entry.kind == .DCompConnection
+            && entry.host_backed
+            && !Win32uFHost.is_any_kernel_handle(h)
+        {
+            dead.push(h)
+        }
+    }
+    for h in dead {
+        if state.local_handles.remove(h) is .Some(entry) {
+            close_conn_obj_ref(mut state, entry.obj_id)
+            release_active_connection(mut state, entry.obj_id)
+        }
+    }
+}
+
 /// `NtDCompositionCreateConnection` (3 args) -> `NTSTATUS`.
 priv fn fn_nt_dcomp_create_connection(
     mut state: Win32uFState,
@@ -207,6 +228,7 @@ priv fn fn_nt_dcomp_create_connection(
             }
         }
     }
+    prune_dead_conn_handles(mut state)
     if state.active_conn_id != 0u64 { return ST_ACCESS_DENIED }
     let id = state.next_conn_id
     state.next_conn_id = wrap_add_u64(id, 1u64)
@@ -258,6 +280,12 @@ priv fn fn_nt_dcomp_destroy_connection(
         return ST_INVALID_HANDLE
     }
     if entry.kind != .DCompConnection { return ST_OBJECT_TYPE_MISMATCH }
+    if entry.host_backed && !Win32uFHost.is_any_kernel_handle(connection) {
+        let _ = state.local_handles.remove(connection)
+        close_conn_obj_ref(mut state, entry.obj_id)
+        release_active_connection(mut state, entry.obj_id)
+        return ST_INVALID_HANDLE
+    }
     let _ = state.local_handles.remove(connection)
     Win32uFHost.close_kernel_handle(connection)
     close_conn_obj_ref(mut state, entry.obj_id)

@@ -1136,8 +1136,16 @@ pub fn gdi_get_bitmap_dimension_ex(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
     batch_flush_all(mut state)
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
-    let .Some(bm) = state.bitmaps.get_view(hbm) else { return WIN32_FALSE }
-    let _ = wr_size(out_va, GdiSize { cx: bm.dim_x, cy: bm.dim_y })
+    if state.bitmaps.get_view(hbm) is .Some(bm) {
+        let _ = wr_size(out_va, GdiSize { cx: bm.dim_x, cy: bm.dim_y })
+        return WIN32_TRUE
+    }
+    if Gdi32AHost.external_bitmap_info(hbm).is_none() {
+        let _ = state.ext_bitmap_dims.remove(hbm)
+        return WIN32_FALSE
+    }
+    let dim = state.ext_bitmap_dims.lookup(hbm) ?? GdiSize { cx: 0i32, cy: 0i32 }
+    let _ = wr_size(out_va, dim)
     WIN32_TRUE
 }
 
@@ -1147,13 +1155,24 @@ pub fn gdi_set_bitmap_dimension_ex(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
     batch_flush_all(mut state)
     if old_va != 0u64 && !guest_buffer(old_va, 8u64, true) { return WIN32_FALSE }
-    let .Some(bm) = state.bitmaps.remove(hbm) else { return WIN32_FALSE }
-    if old_va != 0u64 {
-        let _ = wr_size(old_va, GdiSize { cx: bm.dim_x, cy: bm.dim_y })
+    if state.bitmaps.remove(hbm) is .Some(bm) {
+        if old_va != 0u64 {
+            let _ = wr_size(old_va, GdiSize { cx: bm.dim_x, cy: bm.dim_y })
+        }
+        bm.dim_x = x
+        bm.dim_y = y
+        state.bitmaps.insert(hbm, move bm)
+        return WIN32_TRUE
     }
-    bm.dim_x = x
-    bm.dim_y = y
-    state.bitmaps.insert(hbm, move bm)
+    if Gdi32AHost.external_bitmap_info(hbm).is_none() {
+        let _ = state.ext_bitmap_dims.remove(hbm)
+        return WIN32_FALSE
+    }
+    let prev = state.ext_bitmap_dims.lookup(hbm) ?? GdiSize { cx: 0i32, cy: 0i32 }
+    if old_va != 0u64 {
+        let _ = wr_size(old_va, prev)
+    }
+    state.ext_bitmap_dims.insert(hbm, GdiSize { cx: x, cy: y })
     WIN32_TRUE
 }
 

@@ -104,7 +104,12 @@ priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.Guest
     fn external_dc_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
     fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 }
     fn external_dc_is_outer(_hdc: u64) -> bool { false }
-    fn external_bitmap_info(_hbm: u64) -> Option<ExternalBitmapInfo> { .None }
+    fn external_bitmap_info(hbm: u64) -> Option<ExternalBitmapInfo> {
+        if cfg.digest_va != 0u64 && hbm == 0x4400_0077u64 && (rd_u64(cfg.digest_va + 64u64) ?? 0u64) != 0u64 {
+            return .Some(ExternalBitmapInfo { width: 8u64, height: 4u64 })
+        }
+        .None
+    }
     fn external_bitmap_read(_hbm: u64) -> Option<Vec<u8>> { .None }
     fn external_bitmap_write(_hbm: u64, _bits: [u8]) -> bool { false }
     fn external_brush_info(_hbr: u64) -> Option<HostBrushInfo> { .None }
@@ -1009,6 +1014,64 @@ test "local legacy retail ordinals and dwm composition id" {
             assert get_last_error() == 42u32
             on_composed_frame(mut st)
             assert rd_u64(dig_va + 32u64) == .Some(1u64)
+
+            assert delete_internal_dc(mut st, dc) == WIN32_TRUE
+            st.destroy()
+        }
+        free_page(dig_va, 4096u64)
+    }
+}
+
+test "leaf client slots, local helpers, and external bitmap dims" {
+    provide { port_guest_mem.GuestMemSys } {
+        let dig_va = alloc_zero(4096u64)
+        let cfg = default_probe_cfg()
+        cfg.digest_va = dig_va
+        provide { ProbeHost(cfg) } {
+            let st = Gdi32AState.new()?
+            let h = client_create_object(mut st, NTGDI_OBJ_METAFILE)
+            assert h != 0u64
+            let slot = (h & 0xFFFFu64).to_u32()
+            assert slot >= 1u32
+            assert ((h >> 24u64) & 0xFFu64) == 1u64
+            assert (h & 0x00FF_0000u64) == NTGDI_OBJ_METAFILE.to_u64()
+            let .Some(eb) = client_entry_bytes(st, slot, 43u32) else { assert false; return }
+            assert eb.len() == 24u64
+            assert eb[8u64] == 40u8 && eb[9u64] == 0u8 && eb[14u64] == 6u8 && eb[15u64] == 0u8
+            assert client_delete_object(mut st, h) == WIN32_TRUE
+            assert client_entry_bytes(st, slot, 43u32).is_none()
+
+            let dc = create_internal_compatible_dc(mut st, 0u64)
+            assert client_set_dc_transfer_with_pid(mut st, dc, .Some(40u32), 43u32) == WIN32_FALSE
+            assert client_set_dc_transfer_with_pid(mut st, dc, .Some(88u32), 43u32) == WIN32_TRUE
+            let .Some(db) = client_entry_bytes(st, (dc & 0xFFFFu64).to_u32(), 40u32) else { assert false; return }
+            assert db[14u64] == 1u8 && db[15u64] == 0x20u8
+
+            let out_va = dig_va + 128u64
+            assert set_miter_limit_bits_local(mut st, dc, 0x3F00_0000u32, out_va) == WIN32_TRUE
+            assert rd_u32(out_va) == .Some(0x4120_0000u32)
+            assert gdi_get_miter_limit(mut st, dc, out_va) == WIN32_TRUE
+            assert rd_u32(out_va) == .Some(0x3F00_0000u32)
+
+            let pal_va = dig_va + 160u64
+            let _ = wr_u32(pal_va, 0x0002_0300u32)
+            let _ = wr_u32(pal_va + 4u64, 0x0011_2233u32)
+            let _ = wr_u32(pal_va + 8u64, 0x0044_5566u32)
+            let hpal = create_palette_internal_local(mut st, pal_va, 2u32)
+            assert hpal != 0u64
+            assert delete_internal_object_local(mut st, hpal) == WIN32_TRUE
+            assert delete_internal_object_local(mut st, hpal) == WIN32_FALSE
+
+            let ext_bm = 0x4400_0077u64
+            assert gdi_get_bitmap_dimension_ex(mut st, ext_bm, out_va) == WIN32_FALSE
+            let _ = wr_u64(dig_va + 64u64, 1u64)
+            assert gdi_set_bitmap_dimension_ex(mut st, ext_bm, -9i32, 22i32, out_va) == WIN32_TRUE
+            assert rd_i32(out_va) == .Some(0i32) && rd_i32(out_va + 4u64) == .Some(0i32)
+            assert gdi_get_bitmap_dimension_ex(mut st, ext_bm, out_va) == WIN32_TRUE
+            assert rd_i32(out_va) == .Some(-9i32) && rd_i32(out_va + 4u64) == .Some(22i32)
+            let _ = wr_u64(dig_va + 64u64, 0u64)
+            assert gdi_get_bitmap_dimension_ex(mut st, ext_bm, out_va) == WIN32_FALSE
+            assert !st.ext_bitmap_dims.contains(ext_bm)
 
             assert delete_internal_dc(mut st, dc) == WIN32_TRUE
             st.destroy()

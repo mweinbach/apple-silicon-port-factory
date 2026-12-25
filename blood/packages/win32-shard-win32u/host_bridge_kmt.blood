@@ -868,9 +868,12 @@ priv fn wb_kmt_resolve_surface_handle(h: u64, req_access: u32) -> Result<u64, i3
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let .Some(oid) = wb_event_oid(h) else { return .Err(WB_ST_INVALID_HANDLE) }
-    let .Some((sid, acc)) = wb_shared_lookup_le(WB_SHK_COMP_SURFACE_ID, oid) else {
+    let .Some(oid) = wb_event_oid(h) else {
+        if wb_handle_kind(h).is_some() { return .Err(WB_ST_OBJECT_TYPE_MISMATCH) }
         return .Err(WB_ST_INVALID_HANDLE)
+    }
+    let .Some((sid, acc)) = wb_shared_lookup_le(WB_SHK_COMP_SURFACE_ID, oid) else {
+        return .Err(WB_ST_OBJECT_TYPE_MISMATCH)
     }
     if (acc & req_access.to_u64()) != req_access.to_u64() { return .Err(WB_ST_ACCESS_DENIED) }
     .Ok(sid)
@@ -1308,9 +1311,8 @@ priv fn wb_hardware_clock_pair() -> Option<(u64, u64, u64)> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let (_, freq) = wb_qpc_qpf()
-    let ns = wb_mono_ns()
-    if freq == 0u64 || ns == 0u64 { .None } else { .Some((freq, ns, ns)) }
+    let (qpc, freq) = wb_qpc_qpf()
+    if freq == 0u64 || qpc == 0u64 { .None } else { .Some((freq, qpc, qpc)) }
 }
 
 priv fn wb_reserve_commit_guest_section(aligned_len: u64) -> Option<(u64, u64)> needs {

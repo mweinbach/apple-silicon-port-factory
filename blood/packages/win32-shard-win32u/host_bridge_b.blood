@@ -7,7 +7,12 @@ priv fn wb_arg(args: [u64], idx: u64) -> u64 {
     if idx < args.len() { args[idx] } else { 0u64 }
 }
 
-priv fn wb_call_ext(dll: win32_win32u_core.ExtDll, sym: str, args: [u64]) -> Option<u64> needs {
+priv fn wb_call_ext(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    dll: win32_win32u_core.ExtDll,
+    sym: str,
+    args: [u64],
+) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -23,16 +28,7 @@ priv fn wb_call_ext(dll: win32_win32u_core.ExtDll, sym: str, args: [u64]) -> Opt
                 .None
             }
         }
-        .Gdi32Internal => {
-            if sym == "set_miter_limit_bits" {
-                let bits = wb_arg(args, 1u64) & 0xFFFF_FFFFu64
-                wb_call_xmm1("gdi32.dll", "SetMiterLimit", [wb_arg(args, 0u64), bits, wb_arg(args, 2u64)], bits)
-            } else if sym == "create_dib_brush" {
-                wb_call("gdi32.dll", "CreateDIBPatternBrushPt", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
-            } else {
-                .None
-            }
-        }
+        .Gdi32Internal => wb_call_gdi32_internal(sh, sym, args)
         .User32Internal => {
             match sym {
                 "set_thread_dpi_context" => wb_call("user32.dll", "SetThreadDpiAwarenessContext", [wb_arg(args, 0u64)])
@@ -42,10 +38,7 @@ priv fn wb_call_ext(dll: win32_win32u_core.ExtDll, sym: str, args: [u64]) -> Opt
                 "nt_get_scroll_info" => wb_call("user32.dll", "GetScrollInfo", [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
                 "nt_get_process_default_layout" => wb_call("user32.dll", "GetProcessDefaultLayout", [wb_arg(args, 0u64)])
                 "wait_for_input_idle" => wb_call("user32.dll", "WaitForInputIdle", [wb_arg(args, 0u64), wb_arg(args, 1u64)])
-                "get_long" => {
-                    let sub = if wb_arg(args, 2u64) == 4u64 { 4u64 } else { 3u64 }
-                    wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, sub, [wb_arg(args, 0u64), wb_arg(args, 1u64)])
-                }
+                "get_long" => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [wb_arg(args, 0u64), wb_arg(args, 1u64)])
                 "set_long" => {
                     let sub = if wb_arg(args, 3u64) == 4u64 { 4u64 } else { 3u64 }
                     wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, sub, [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)])
@@ -88,7 +81,7 @@ priv layer WaveWin32uCoreHost(
     fn single_surface_mode() -> bool { false } // fallback
 
     fn call_ext(dll: win32_win32u_core.ExtDll, symbol: str, args: [u64]) -> Option<u64> {
-        wb_call_ext(dll, symbol, args)
+        wb_call_ext(sh, dll, symbol, args)
     } // live
 
     fn current_pid() -> u32 { wb_pid(0u32) } // live
@@ -214,7 +207,7 @@ priv layer WaveWin32uCoreHost(
     } // live
     fn class_name_by_atom(atom: u16) -> Option<str> { wb_global_atom_name(atom) } // live
 
-    fn gdi_client_entry(_index: u32) -> Option<Vec<u8>> { .None } // fallback
+    fn gdi_client_entry(index: u32) -> Option<Vec<u8>> { sib_gdi_a_client_entry(sh, index) } // live
     fn gdi_display_state_counters() -> (u32, u32, u32) { (0u32, 0u32, 0u32) } // fallback
     fn gdi_display_dc_source(hdc: u64) -> Option<u32> { sib_gdi_a_dc_source(sh, hdc) } // live
     fn gdi_dc_window_handle(hdc: u64) -> u64 {
@@ -266,7 +259,7 @@ priv layer WaveWin32uCoreHost(
     fn icons_get_info(_icon: u64, _iv: u64, _mv: u64, _rv: u64) -> i32 { 0i32 } // fallback
     fn icons_reserve(_is_icon: bool) -> u64 { 0u64 } // fallback
     fn sibling_nt_gdi_init() -> i32 { wb_i32(wb_call("win32u.dll", "NtGdiInit", []) ?? 0u64) } // live
-    fn composition_channel_batch_id(channel: u32) -> Option<u32> { wb_kmt_dcomp_channel_batch(channel) } // live
+    fn composition_channel_batch_id(channel: u32) -> Option<u32> { sib_f_channel_batch_id(sh, channel) } // live
     fn focus301_video_overlay_active(_hwnd: u64) -> bool { false } // fallback
     fn delegate316_is_window_delegated(hwnd: u64) -> bool { sib_d_delegate_active(sh, hwnd) } // live
     fn ptp298_is_live_device(device: u64) -> bool { sib_e_ptp_live(sh, device) } // live
@@ -348,7 +341,7 @@ priv fn wb_call_user(
         .GetAltTabInfoA => wb_call("user32.dll", "GetAltTabInfoA", [a0, a1, a2, a3, a4]) ?? 0u64
         .GetAltTabInfoW => wb_call("user32.dll", "GetAltTabInfoW", [a0, a1, a2, a3, a4]) ?? 0u64
         .IsTouchWindow => wb_call("user32.dll", "IsTouchWindow", [a0, a1]) ?? 0u64
-        .RegisterTasklist => wb_call("user32.dll", "RegisterTasklist", [a0]) ?? 0u64
+        .RegisterTasklist => wb_register_tasklist(a0)
         .GetWindowDpiAwarenessContext => wb_call("user32.dll", "GetWindowDpiAwarenessContext", [a0]) ?? 0u64
         .GetThreadDpiAwarenessContext => wb_call("user32.dll", "GetThreadDpiAwarenessContext", []) ?? 0u64
         .IsValidDpiAwarenessContext => wb_call("user32.dll", "IsValidDpiAwarenessContext", [a0]) ?? 0u64
@@ -369,7 +362,7 @@ priv fn wb_call_user(
         .DrawMenuBarTemp => wb_call("user32.dll", "DrawMenuBarTemp", [a0, a1, a2, a3, a4]) ?? 0u64
         .GetSystemMenu => wb_call("user32.dll", "GetSystemMenu", [a0, a1]) ?? 0u64
         .DeleteMenu => wb_call("user32.dll", "DeleteMenu", [a0, a1, a2]) ?? 0u64
-        .GetAncestor => wb_call("user32.dll", "GetAncestor", [a0, a1]) ?? 0u64
+        .GetAncestor => wb_uga_get_ancestor(a0, wb_u32(a1))
         .SendInput => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [a0, a1, a2]) ?? 0u64
         .InjectSyntheticPointerInput => wb_call("user32.dll", "InjectSyntheticPointerInput", [a0, a1, a2]) ?? 0u64
         .DestroySyntheticPointerDevice => wb_call("user32.dll", "DestroySyntheticPointerDevice", [a0]) ?? 0u64
@@ -392,8 +385,8 @@ priv fn wb_call_user(
         .ReleaseDC => wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, [a0, a1]) ?? 0u64
         .FillRect => wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 5u64, [a0, a1, a2]) ?? 0u64
         .MonitorFromWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [a0, a1]) ?? 0u64
-        .CreateInputContext => wb_call("imm32.dll", "ImmCreateContext", []) ?? 0u64
-        .DestroyInputContext => wb_call("imm32.dll", "ImmDestroyContext", [a0]) ?? 0u64
+        .CreateInputContext => wb_imm_create_ctx()
+        .DestroyInputContext => wb_imm_destroy_ctx(a0)
         .WindowInputContext => wb_call("imm32.dll", "ImmGetContext", [a0]) ?? 0u64
         .ImmNotifyIME => wb_call("imm32.dll", "ImmNotifyIME", [a0, a1, a2, a3]) ?? 0u64
         .ImmGetDefaultIMEWnd => wb_call("imm32.dll", "ImmGetDefaultIMEWnd", [a0]) ?? 0u64
@@ -579,7 +572,7 @@ priv layer WaveWin32uBHost(
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, [hwnd, after, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]) ?? 0u64)
     } // live
     fn window_snap(hwnd: u64) -> Option<win32_win32u_b.WindowSnap> {
-        let .Some(s) = wb_window_snap(hwnd) else { return .None }
+        let .Some(s) = wb_window_snap_ex(hwnd, false, true) else { return .None }
         .Some(win32_win32u_b.WindowSnap {
             hwnd: s.hwnd, generation: s.hwnd, tid: s.tid, owner: s.owner, parent: s.parent,
             style: s.style, message_only: s.message_only, destroying: false,
@@ -649,7 +642,7 @@ priv layer WaveWin32uBHost(
     fn imm_is_enabled() -> bool { sib_f_imm_enabled(sh) } // live
     fn imm_is_cicero_enabled() -> bool { false } // fallback
     fn imm_replace_context_client(_h: u64, _v: u64) -> Result<(), u32> { .Err(WB_ERR_INVALID_HANDLE) } // fallback
-    fn imm_context_owner(_h: u64) -> Option<u32> { .None } // fallback
+    fn imm_context_owner(h: u64) -> Option<u32> { wb_imm_ctx_owner(h) } // live
     fn imm_associate_context(_hwnd: u64, _h: u64, _f: u32) -> Option<(u64, u64)> { .None } // fallback
     fn imm_init_window_context() {} // fallback
     fn imm_context_handles(_tid: u32) -> Vec<u64> { [] } // fallback

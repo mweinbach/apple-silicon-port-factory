@@ -56,7 +56,7 @@ priv fn kmt_shared_on_close(
     sh.open = sat_sub_u32(sh.open, 1u32)
     if prev == 1u32 {
         if sh.name is .Some(n) {
-            Win32uBHost.nt_unregister_named(n.clone(), .DxgkShared, id)
+            Win32uBHost.nt_unregister_named(n, .DxgkShared, id)
         }
     }
     if sh.open == 0u32 && sh.grants == 0u32 && sh.extra_refs == 0u32 {
@@ -336,8 +336,58 @@ pub fn kmt_realization_grant(
     let new_id = alloc_obj_id(mut state)
     state.kmt.shared_nt.insert(new_id, KmtSharedNt {
         res_id, sync_obj_id: 0u64, mutex_share_id: 0u64,
-        name: .None, open: 0u32, grants: 0u32, extra_refs: 0u32,
+        name: .None, open: 1u32, grants: 1u32, extra_refs: 0u32,
         access: KMT_RESOURCE_VALID_ACCESS,
     })
     .Ok(new_id)
+}
+
+/// Hostless retention of a resolved `.DxgkShared` resource for composition binding.
+pub fn kmt_retain_shared_composition_resource(
+    mut state: Win32uBState, sh_id: u64, access: u32, is_grant: bool,
+) -> Result<u64, i32> {
+    let eff: u32 = match state.kmt.shared_nt.get_view(sh_id) {
+        .Some(sh) => if is_grant { access } else { sh.access }
+        .None => return .Err(ST_OBJECT_TYPE_MISMATCH)
+    }
+    if kmt_share_resource_id(state, sh_id) is .Err(e) { return .Err(e) }
+    if (eff & 0x000F_0000u32) != 0x000F_0000u32 { return .Err(ST_ACCESS_DENIED) }
+    if state.kmt.shared_nt.remove(sh_id) is .Some(sh) {
+        sh.extra_refs = sat_add_u32(sh.extra_refs, 1u32)
+        state.kmt.shared_nt.insert(sh_id, move sh)
+    }
+    .Ok(sh_id)
+}
+
+/// Hostless retention of a resolved `.DxgkShared` object matching `want_resource`.
+pub fn kmt_retain_shared_object(
+    mut state: Win32uBState, sh_id: u64, want_resource: bool,
+) -> Result<(u64, u32), i32> {
+    let eff: u32 = match state.kmt.shared_nt.get_view(sh_id) {
+        .Some(sh) => {
+            if want_resource {
+                if kmt_share_resource_id(state, sh_id) is .Err(e) { return .Err(e) }
+            } else if kmt_share_sync_only_id(state, sh_id) is .Err(e) {
+                return .Err(e)
+            }
+            sh.access
+        }
+        .None => return .Err(ST_OBJECT_TYPE_MISMATCH)
+    }
+    if state.kmt.shared_nt.remove(sh_id) is .Some(sh) {
+        sh.extra_refs = sat_add_u32(sh.extra_refs, 1u32)
+        state.kmt.shared_nt.insert(sh_id, move sh)
+    }
+    .Ok((sh_id, eff))
+}
+
+/// Hostless release of an `extra_refs` count acquired on a `.DxgkShared` object.
+pub fn kmt_release_shared_extra(mut state: Win32uBState, sh_id: u64) {
+    let .Some(sh) = state.kmt.shared_nt.remove(sh_id) else { return }
+    sh.extra_refs = sat_sub_u32(sh.extra_refs, 1u32)
+    if sh.open == 0u32 && sh.grants == 0u32 && sh.extra_refs == 0u32 && sh.mutex_share_id == 0u64 && sh.sync_obj_id == 0u64 {
+        if sh.res_id != 0u64 { kmt_shared_res_release(mut state, sh.res_id) }
+    } else {
+        state.kmt.shared_nt.insert(sh_id, move sh)
+    }
 }

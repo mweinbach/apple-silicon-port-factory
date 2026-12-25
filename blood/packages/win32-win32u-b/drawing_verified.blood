@@ -265,8 +265,14 @@ priv fn fn_nt_user_is_touch_window(
 priv fn fn_nt_user_register_tasklist(
     hwnd: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
-    if hwnd > 0xFFFF_FFFFu64 {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    let .Some(w) = Win32uBHost.window_snap(hwnd) else {
+        return fail_bool(ERR_INVALID_WINDOW_HANDLE)
+    }
+    if w.message_only || (w.style & WS_CHILD) != 0u32 {
+        return fail_bool(ERR_INVALID_PARAMETER)
     }
     to_i32(Win32uBHost.call_user(.RegisterTasklist, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64))
 }

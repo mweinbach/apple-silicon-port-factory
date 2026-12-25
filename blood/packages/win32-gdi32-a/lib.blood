@@ -303,6 +303,7 @@ pub struct Gdi32AState {
     pub palette_hook_active: Map<u64, u8>
     pub display_gamma: Map<u32, Vec<u16>>
     pub bitmap_color_spaces: Map<u64, u64>
+    pub ext_bitmap_dims: Map<u64, GdiSize> = Map.new()
     pub eudc_enabled: bool
     pub client_slots: ClientSlotTable
     pub init_cookie: u64
@@ -374,6 +375,7 @@ pub fn Gdi32AState.with_dispatch_band(
         eudc_enabled: false
         client_slots: ClientSlotTable { cursor: 0u32, generations: zero_u64s(1024u64), handles: Map.new() }
         init_cookie: 0u64
+        ext_bitmap_dims: Map.new()
         dwm_comp_id: 0u32
         dwm_comp_event: ""
         stamp_display: DigestStamp {}
@@ -858,6 +860,41 @@ priv fn is_bitmap_selected_elsewhere(state: Gdi32AState, skip_hdc: u64, hbm: u64
         }
     }
     false
+}
+
+/// Hostless object deletion for `Gdi32AState`-owned objects (used when an outer
+/// `DeleteObject` router does not own `0xA4` handles, without violating layer DAGs).
+pub fn delete_internal_object_local(
+    mut state: Gdi32AState,
+    h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if is_stock(h) || state.system_objects.contains(h) { return WIN32_TRUE }
+    for k in state.dcs.keys_view() {
+        if state.dcs.get_view(k) is .Some(dc) {
+            if dc.state.bitmap == h || dc.state.palette == h { return WIN32_FALSE }
+            for i in 0u64..dc.saved.len() {
+                let s = dc.saved[i]
+                if s.bitmap == h || s.font == h || s.pen == h || s.brush == h || s.palette == h {
+                    return WIN32_FALSE
+                }
+            }
+        }
+    }
+    if state.fonts.remove(h).is_some() { return WIN32_TRUE }
+    if state.brushes.remove(h).is_some() { return WIN32_TRUE }
+    if state.pens.remove(h).is_some() { return WIN32_TRUE }
+    if state.palettes.remove(h).is_some() { return WIN32_TRUE }
+    if move state.regions.remove(h) is .Some(r) {
+        if r.attr_va != 0u64 && r.attr_len != 0u64 {
+            let _ = (try port_guest_mem.vm_free(r.attr_va, r.attr_len)).is_ok()
+        }
+        return WIN32_TRUE
+    }
+    if state.bitmaps.remove(h).is_some() {
+        let _ = state.bitmap_color_spaces.remove(h)
+        return WIN32_TRUE
+    }
+    WIN32_FALSE
 }
 
 /// Delete a GDI object owned by `Gdi32AState` (for `port-runner` bridging & tests).

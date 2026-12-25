@@ -385,6 +385,22 @@ pub fn gdi_get_miter_limit(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32
     WIN32_FALSE
 }
 
+/// Hostless raw-bits miter-limit setter for `NtGdiSetMiterLimit` (accepts values `< 1.0`).
+/// Caller must probe `old_va` (4 bytes, write) and ensure `hdc` is adopted beforehand.
+pub fn set_miter_limit_bits_local(
+    mut state: Gdi32AState,
+    hdc: u64, limit_bits: u32, old_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(dc) = state.dcs.remove(hdc) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if old_va != 0u64 { let _ = wr_f32(old_va, dc.state.miter_limit) }
+    dc.state.miter_limit = std.f32.from_bits(limit_bits)
+    state.dcs.insert(hdc, move dc)
+    WIN32_TRUE
+}
+
 pub fn gdi_set_miter_limit(
     mut state: Gdi32AState,
     hdc: u64, limit_bits: u32, old_va: u64,

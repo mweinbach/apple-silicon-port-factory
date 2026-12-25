@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/ (slice 0x55) unit tests and
+// Wine 12.0-rc2 dlls/win32u/tests/ (LGPL-2.1-or-later).
+// Copyright 1993-2026 Alexandre Julliard and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused leaf regression tests for `win32_win32u_f` (`win32u.dll` slot `0x55`).
+namespace win32_win32u_f
+
+test "leaf desktop sentinel, channel batch query, dead host dconn, and kbd LastError" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert DESKTOP_HWND == 0x0001_0000u64
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        let teb = scratch_alloc(mut state, 0x2000u64, true)
+        let prev_teb = win32_rt_base.tls_get_teb()
+        win32_rt_base.tls_set_teb(teb)
+        defer win32_rt_base.tls_set_teb(prev_teb)
+        provide { MockHost(sc) } {
+            // Host-backed connection pruned when closed externally via CloseHandle.
+            let conn_va = buf + 0x010u64
+            sc_w64(sc, 0x200u64, 0x7700u64)
+            sc_w64(sc, 0x208u64, 0x7700u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+            assert rd_u64(conn_va) == .Some(0x7700u64)
+            sc_w64(sc, 0x208u64, 0u64)
+            assert as_i32(call_host(mut state, "NtDCompositionDestroyConnection", 0x7700u64, 0u64, 0u64, 0u64)) == ST_INVALID_HANDLE
+            sc_w64(sc, 0x200u64, 0x7704u64)
+            sc_w64(sc, 0x208u64, 0x7704u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+            sc_w64(sc, 0x208u64, 0u64)
+            sc_w64(sc, 0x200u64, 0x7708u64)
+            sc_w64(sc, 0x208u64, 0u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+            sc_w64(sc, 0x208u64, 0x7708u64)
+            assert as_i32(call_host(mut state, "NtDCompositionDestroyConnection", 0x7708u64, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            sc_w64(sc, 0x200u64, 0u64)
+
+            // current_channel_batch_id tracks live channel and returns None after destroy.
+            let ch_va = buf + 0x040u64
+            let sz_va = buf + 0x048u64
+            let _ = wr_u64(sz_va, 0x1000u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateChannel", ch_va, sz_va, buf + 0x050u64, 0u64)) == ST_SUCCESS
+            let ch = rd_u32(ch_va) ?? 0u32
+            assert current_channel_batch_id(state, ch) == .Some(0u32)
+            assert as_i32(call_host(mut state, "NtDCompositionDestroyChannel", ch.to_u64(), 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert current_channel_batch_id(state, ch).is_none()
+
+            // NtUserLoadKeyboardLayoutEx preserves LastError across clobbering host probes.
+            sc_w64(sc, 0x210u64, 1u64)
+            let stk = buf + 0x100u64
+            let klid_us = buf + 0x140u64
+            write_ustr(klid_us, buf + 0x160u64, "00000409")
+            let _ = wr_u64(stk, 0u64)
+            let _ = wr_u64(stk + 8u64, klid_us)
+            let _ = wr_u64(stk + 16u64, 0u64)
+            let _ = wr_u64(stk + 24u64, 0x0200u64) // KLF_FAILSAFE_ERR_MASK
+            set_last_error(0x1357_2468u32)
+            assert call_args_host(mut state, "NtUserLoadKeyboardLayoutEx", Win64Args.from_regs(0x9999u64, 0u64, 0u64, 0u64, stk)) == 0u64
+            assert get_last_error() == 0x1357_2468u32
+            let _ = wr_u64(stk + 24u64, 0u64)
+            assert call_args_host(mut state, "NtUserLoadKeyboardLayoutEx", Win64Args.from_regs(TEST_DISK_HANDLE, 0u64, 0u64, 0u64, stk)) == 0u64
+            assert get_last_error() == 0x1357_2468u32
+            let _ = wr_u64(stk, 0x0409_0409u64)
+            let _ = wr_u64(stk + 16u64, 0x0409u64)
+            assert call_args_host(mut state, "NtUserLoadKeyboardLayoutEx", Win64Args.from_regs(TEST_DISK_HANDLE, 0u64, 0u64, 0u64, stk)) == 0x0409_0409u64
+            assert get_last_error() == 0x1357_2468u32
+            state.destroy_with_host()
+        }
+    }
+}

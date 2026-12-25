@@ -98,10 +98,9 @@ priv fn children_reconcile(
     let ckeys = clone_u32_vec(state.kmt.children.connection_ids.keys_view())
     for i in 0u64..ckeys.len() {
         let mid = ckeys[i]
-        let present = false
-        for j in 0u64..n {
-            if bounded[j].id == mid { present = true; break }
-        }
+        let present = for j in 0u64..n {
+            if bounded[j].id == mid { break true }
+        } else { false }
         if !present { let _ = state.kmt.children.connection_ids.remove(mid) }
     }
     let out = Vec.with_capacity<u32>(n)
@@ -394,6 +393,8 @@ pub fn vblank_on_tick(
 priv fn fn_nt_gdi_ddi_get_dwm_vblank_event(
     mut state: Win32uBState, p: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    let saved_err = get_last_error()
+    defer set_last_error(saved_err)
     let .Some(raw) = kguest_read(p, GET_VBLANK_EVENT_SIZE) else { return ST_INVALID_PARAMETER }
     let rv = raw.view_of()
     let h_adapter = le_u32(rv, 0u64)

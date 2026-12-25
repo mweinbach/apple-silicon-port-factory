@@ -403,6 +403,7 @@ priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
             .RedrawWindow => 1u64
             .SetPropW => 1u64
             .GetFocus => MOCK_HWND
+            .RegisterTasklist => 1u64
             _ => 0u64
         }
     }
@@ -410,6 +411,18 @@ priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
         _h: u64, _a: u64, _x: i32, _y: i32, _cx: i32, _cy: i32, _f: u32,
     ) -> i32 { WIN_TRUE }
     fn window_snap(hwnd: u64) -> Option<WindowSnap> {
+        if hwnd == 0x5700_0000_0000_0001u64 || hwnd == 0x5700_0000_0000_0002u64 {
+            let st = if hwnd == 0x5700_0000_0000_0002u64 { WS_CHILD } else { 0x1000_0000u32 }
+            return .Some(WindowSnap {
+                hwnd, generation: 1u64, tid: MOCK_TID,
+                owner: 0u64, parent: 0u64, style: st,
+                message_only: false, destroying: false, minimized: false, native: false,
+                topmost: false, visible: true,
+                rect: Rect.new(0i32, 0i32, 100i32, 100i32),
+                client: Rect.new(0i32, 0i32, 100i32, 100i32),
+                class_name: "TestWnd",
+            })
+        }
         if hwnd != MOCK_HWND { return .None }
         .Some(WindowSnap {
             hwnd: MOCK_HWND, generation: MOCK_HWND_GEN, tid: MOCK_TID,
@@ -1108,6 +1121,43 @@ test "kmt_display_features_props_children_vblank_dupl" {
             assert sc_rd(sc, SC_KM_ABANDONED) == 1u64
             // Idempotent second destroy.
             assert call_host_i32(mut state, "NtGdiDdDDIDestroyOutputDupl", dod, 0u64, 0u64, 0u64) == ST_SUCCESS
+
+            // Leaf fixes: DESKTOP_HWND, 64-bit tasklist HWND validation, LastError preservation, shared KMT retention.
+            assert DESKTOP_HWND == 0x0001_0000u64
+            assert call_host_i32(mut state, "NtUserRegisterTasklist", 0x5700_0000_0000_0001u64, 0u64, 0u64, 0u64) == WIN_TRUE
+            assert call_host_i32(mut state, "NtUserRegisterTasklist", 0x5700_0000_0000_0002u64, 0u64, 0u64, 0u64) == WIN_FALSE
+            assert call_host_i32(mut state, "NtUserRegisterTasklist", DESKTOP_HWND, 0u64, 0u64, 0u64) == WIN_FALSE
+
+            let teb = scratch_alloc(mut state, 0x2000u64, true)
+            let prev_teb = win32_rt_base.tls_get_teb()
+            win32_rt_base.tls_set_teb(teb)
+            defer win32_rt_base.tls_set_teb(prev_teb)
+            set_last_error(0x1357_2468u32)
+            assert call_host_i32(mut state, "NtGdiDdDDIGetDWMVerticalBlankEvent", vb, 0u64, 0u64, 0u64) == ST_SUCCESS
+            assert get_last_error() == 0x1357_2468u32
+            let rem = scratch_alloc(mut state, 24u64, true)
+            let _ = wr_u64(rem, 0xDEADu64)
+            let _ = call_host_i32(mut state, "NtGdiDdDDIGetProcessDeviceRemovalSupport", rem, 0u64, 0u64, 0u64)
+            assert get_last_error() == 0x1357_2468u32
+
+            state.kmt.shared_res.insert(91u64, KmtSharedResource {
+                luid: MOCK_ADAPTER_LUID, owner: MOCK_PID, allow_local_open: true,
+                backing_id: 1u64, global: 0u32, nt: true, runtime: [], driver: [], refs: 1u32,
+            })
+            state.kmt.shared_nt.insert(92u64, KmtSharedNt {
+                res_id: 91u64, sync_obj_id: 0u64, mutex_share_id: 0u64,
+                name: .None, open: 1u32, grants: 0u32, extra_refs: 0u32, access: KMT_RESOURCE_VALID_ACCESS,
+            })
+            assert kmt_retain_shared_composition_resource(mut state, 92u64, 0u32, true) == .Err(ST_ACCESS_DENIED)
+            assert kmt_retain_shared_composition_resource(mut state, 92u64, 0x000F_0000u32, true) == .Ok(92u64)
+            assert kmt_retain_shared_object(mut state, 92u64, true) == .Ok((92u64, KMT_RESOURCE_VALID_ACCESS))
+            let .Ok(gid) = kmt_realization_grant(mut state, 92u64, KMT_RESOURCE_VALID_ACCESS) else { assert false; return }
+            let .Some(g) = state.kmt.shared_nt.get_view(gid) else { assert false; return }
+            assert g.open == 1u32 && g.grants == 1u32
+            kmt_release_shared_extra(mut state, 92u64)
+            kmt_release_shared_extra(mut state, 92u64)
+            let .Some(sh_after) = state.kmt.shared_nt.get_view(92u64) else { assert false; return }
+            assert sh_after.extra_refs == 0u32
         }
         state.destroy_with_host_via_mock(sc)
     }

@@ -30,7 +30,7 @@ priv layer WaveWin32uFHost(
     fn is_known_process_pid(pid: u32) -> bool { wb_process_exists(pid) } // live
     fn is_self_process_handle(h: u64) -> bool { wb_is_self_process(h) } // live
     fn is_child_process_handle(_h: u64) -> bool { false } // fallback
-    fn job_allows_session_handle(_h: u64) -> bool { false } // fallback
+    fn job_allows_session_handle(_h: u64) -> bool { true } // fallback
     fn get_module_handle(has_name: bool, name: str) -> u64 { wb_module_by_name(has_name, name) } // live
     fn get_exe_path() -> Option<str> { wb_module_path(0u64) } // live
     fn query_no_interactive_services_dword() -> u32 {
@@ -46,22 +46,16 @@ priv layer WaveWin32uFHost(
         wb_wait_multi(count, objects_va, wait_any, rel_100ns)
     } // live
 
-    fn alloc_kernel_handle(_kind: win32_win32u_f.OwnedHandleKind, _obj_id: u64) -> u64 { 0u64 } // fallback
+    fn alloc_kernel_handle(kind: win32_win32u_f.OwnedHandleKind, obj_id: u64) -> u64 { wb_f_alloc_kernel_handle(kind, obj_id) } // live
     fn close_kernel_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
     fn is_any_kernel_handle(handle: u64) -> bool { wb_handle_kind(handle).is_some() } // live
-    fn resolve_event(handle: u64, _need_modify: bool) -> win32_win32u_f.EventResolve {
-        match wb_handle_kind(handle) {
-            .None => .InvalidHandle
-            .Some(2u64) => .Ok { obj_id: wb_event_oid(handle) ?? handle }
-            .Some(_) => .WrongType
-        }
-    } // live
+    fn resolve_event(handle: u64, _need_modify: bool) -> win32_win32u_f.EventResolve { wb_f_resolve_event(handle) } // live
     fn create_notification_event(manual_reset: bool, initial_signaled: bool) -> Option<(u64, u64)> {
         wb_event_create_pair(manual_reset, initial_signaled)
     } // live
     fn signal_event(obj_id: u64) { wb_event_set_by_oid(obj_id) } // live
     fn wait_event_blocking(obj_id: u64) -> bool { wb_event_wait_by_oid(obj_id) } // live
-    fn wake_sync_object(obj_id: u64) { wb_event_set_by_oid(obj_id) } // live
+    fn wake_sync_object(obj_id: u64) { wb_f_wake_sync_object(obj_id) } // live
     fn open_current_process_token(desired_access: u32) -> Option<u64> { wb_open_proc_token(desired_access) } // live
     fn create_pagefile_section(aligned_size: u64) -> Result<(u64, u64), u32> {
         wb_create_pagefile_section(aligned_size)
@@ -70,8 +64,8 @@ priv layer WaveWin32uFHost(
     fn open_token_section_handle(_sid: u64) -> u64 { 0u64 } // fallback
     fn token_section_is_mapped(_sid: u64) -> bool { false } // fallback
     fn duplicate_object_to_self(source: u64) -> Result<u64, i32> { wb_dup_handle_self(source) } // live
-    fn can_duplicate_comp_handle(_h: u64) -> bool { false } // fallback
-    fn is_readable_disk_file(handle: u64) -> bool { wb_is_readable_disk_file(handle) } // live
+    fn can_duplicate_comp_handle(h: u64) -> bool { wb_can_dup_comp_handle(h) } // live
+    fn is_readable_disk_file(handle: u64) -> bool { wb_is_readable_disk_file_checked(handle) } // live
 
     fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) } // live
     fn window_snap(hwnd: u64) -> Option<win32_win32u_f.WindowSnap> {
@@ -81,6 +75,7 @@ priv layer WaveWin32uFHost(
             parent: s.parent, owner: s.owner, visible: s.visible, enabled: s.enabled,
             minimized: s.minimized, maximized: s.maximized, topmost: s.topmost,
             message_only: s.message_only,
+            has_touchpad_reg: wb_win_has_flag(hwnd, 0u32),
             rect: win32_win32u_f.Rect { left: s.rect.l, top: s.rect.t, right: s.rect.r, bottom: s.rect.b },
             client: win32_win32u_f.Rect { left: s.client.l, top: s.client.t, right: s.client.r, bottom: s.client.b },
             normal: win32_win32u_f.Rect { left: s.normal.l, top: s.normal.t, right: s.normal.r, bottom: s.normal.b },
@@ -94,15 +89,15 @@ priv layer WaveWin32uFHost(
     fn top_level_windows() -> Vec<u64> { wb_top_level_windows() } // live
     fn windows_of_thread(tid: u32) -> Vec<u64> { wb_windows_of_thread(tid) } // live
     fn get_shell_window() -> u64 { wb_call("user32.dll", "GetShellWindow", []) ?? 0u64 } // live
-    fn get_ancestor_parent(hwnd: u64) -> u64 { wb_call("user32.dll", "GetAncestor", [hwnd, 1u64]) ?? 0u64 } // live
+    fn get_ancestor_parent(hwnd: u64) -> u64 { wb_uga_get_ancestor(hwnd, 1u32) } // live
     fn hung_window_from_ghost(_hwnd: u64) -> u64 { 0u64 } // fallback
     fn set_window_builtin_class(_h: u64, _n: str) -> bool { false } // fallback
-    fn set_window_touchpad_reg(_h: u64, _e: bool) -> bool { false } // fallback
+    fn set_window_touchpad_reg(h: u64, e: bool) -> bool { wb_win_set_flag(h, 0u32, e, e) } // live
     fn on_window_touchpad_unregistered(_h: u64) {} // fallback
-    fn set_window_foreground_self(_h: u64, _e: bool) -> bool { false } // fallback
+    fn set_window_foreground_self(h: u64, e: bool) -> bool { wb_win_set_flag(h, 1u32, e, e) } // live
     fn set_window_ime_notified(_h: u64, _v: bool) -> bool { false } // fallback
-    fn get_window_feedback(_h: u64, _s: u32) -> Option<bool> { .None } // fallback
-    fn set_window_feedback(_h: u64, _s: u32, _hv: bool, _v: bool) -> bool { false } // fallback
+    fn get_window_feedback(h: u64, s: u32) -> Option<bool> { wb_win_get_feedback(h, s) } // live
+    fn set_window_feedback(h: u64, s: u32, hv: bool, v: bool) -> bool { wb_win_set_feedback(h, s, hv, v) } // live
     fn set_window_dialog_dpi_behavior(_h: u64, _m: u32, _v: u32) -> bool { false } // fallback
     fn set_window_dialog_pointer(_h: u64, _p: u64) -> bool { false } // fallback
     fn set_window_msgbox(_h: u64) -> bool { false } // fallback
@@ -319,8 +314,8 @@ priv layer WaveWin32uFHost(
     fn gdi_fill_rect(hdc: u64, rect: win32_win32u_f.Rect, brush: u64) -> i32 {
         wb_fill_rect(hdc, rect.left, rect.top, rect.right, rect.bottom, brush)
     } // live
-    fn gdi_window_dib(_hwnd: u64, _w: i32, _h: i32) -> u64 { 0u64 } // fallback
-    fn gdi_forget_window_dc(_hwnd: u64) {} // fallback
+    fn gdi_window_dib(hwnd: u64, w: i32, h: i32) -> u64 { wb_gdi_window_dib(hwnd, w, h) } // live
+    fn gdi_forget_window_dc(hwnd: u64) { wb_gdi_forget_window_dc(hwnd) } // live
     fn gdi_blit_bgra(hdc: u64, x: i32, y: i32, cx: i32, cy: i32, bgra: [u8], rop: u32) -> i32 {
         wb_gdi_blit_bgra(hdc, x, y, cx, cy, bgra, rop)
     } // live
@@ -380,7 +375,7 @@ priv layer WaveWin32uFHost(
             _ => .None
         }
     } // live
-    fn find_raw_input_device_by_path(_p: str) -> Option<u64> { .None } // fallback
+    fn find_raw_input_device_by_path(p: str) -> Option<u64> { wb_find_raw_input_device_by_path(p) } // live
     fn raw_hid_preparsed_bytes(_id: u64) -> Vec<u8> { [] } // fallback
 
     fn iam_access(tid: u32) -> Option<win32_win32u_f.IamAccessSnap> {
@@ -408,7 +403,7 @@ priv layer WaveWin32uFHost(
         _info: win32_win32u_f.ShellCalloutInfo, _tm: u32,
     ) -> Option<win32_win32u_f.ShellCalloutInfo> { .None } // fallback
     fn dwm_is_composition_enabled() -> bool { wb_dwm_enabled() ?? false } // live
-    fn composition_clock() -> Option<(u64, u64)> { .None } // fallback
+    fn composition_clock() -> Option<(u64, u64)> { wb_composition_clock() } // live
     fn create_surface_handle(da: u32) -> (i32, u64) { wb_kmt_create_surface_handle(da) } // live
     fn latest_frame_id(_fit: i32) -> Option<u64> { .None } // fallback
     fn kernel_frame_statistics() -> ([u8; 40], [u8; 20]) { ([0u8; 40], [0u8; 20]) } // fallback

@@ -447,6 +447,7 @@ priv fn fn_nt_user_load_keyboard_layout_ex(
     dw_klid: u32,
     flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved_err = get_last_error()
     if (flags & KLF_FORBIDDEN_MASK) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)
         return 0u64
@@ -464,15 +465,25 @@ priv fn fn_nt_user_load_keyboard_layout_ex(
         return 0u64
     }
     if hfile == 0u64 || hfile == INVALID_HANDLE_VAL || !Win32uFHost.is_readable_disk_file(hfile) {
-        if (flags & KLF_FAILSAFE_ERR_MASK) == 0u32 { set_last_error(0u32) }
+        if (flags & KLF_FAILSAFE_ERR_MASK) == 0u32 {
+            set_last_error(0u32)
+        } else {
+            set_last_error(saved_err)
+        }
         return 0u64
     }
-    if dw_klid == 0u32 { return 0u64 }
+    if dw_klid == 0u32 {
+        set_last_error(saved_err)
+        return 0u64
+    }
     let current_layouts = Win32uFHost.loaded_keyboard_layouts()
     let has_old = false
     let resolved_old: u64 = 0u64
     if hkl != 0u64 {
-        let .Some(raw_old) = canonical_hkl(hkl) else { return 0u64 }
+        let .Some(raw_old) = canonical_hkl(hkl) else {
+            set_last_error(saved_err)
+            return 0u64
+        }
         for i in 0u64..current_layouts.len() {
             let entry = current_layouts[i]
             if (entry & 0xFFFF_FFFFu64).to_u32() == raw_old {
@@ -481,8 +492,12 @@ priv fn fn_nt_user_load_keyboard_layout_ex(
                 break
             }
         }
-        if !has_old { return 0u64 }
+        if !has_old {
+            set_last_error(saved_err)
+            return 0u64
+        }
         if raw_old == dw_klid || (resolved_old == DEFAULT_US_HKL && dw_klid == 0x0409u32) {
+            set_last_error(saved_err)
             return resolved_old
         }
     }
@@ -498,7 +513,6 @@ priv fn fn_nt_user_load_keyboard_layout_ex(
         set_last_error(ERR_INVALID_KEYBOARD_HANDLE)
         return 0u64
     }
-    let saved_err = get_last_error()
     let prev_active = Win32uFHost.get_keyboard_layout(0u32)
     let loaded = Win32uFHost.load_keyboard_layout_checked(
         klid_wstr.view_of(), flags & KLF_CORE_LOAD_MASK, expected_hkl,

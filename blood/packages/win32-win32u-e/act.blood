@@ -344,6 +344,9 @@ priv fn fn_configure_activation_object(
     }
 
     let .Some(obj) = state.ao_objects.lookup(luid) else { return fail_bool(ERR_NOT_FOUND) }
+    if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {
+        return fail_bool(ERR_NOT_FOUND)
+    }
     if behavior == AOCB_NO_ACTIVATION_EVENTS && !ao_is_process_foreground(state, current_pid()) {
         return fail_bool(ERR_ACCESS_DENIED)
     }
@@ -449,6 +452,9 @@ priv fn fn_query_activation_object(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
     let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(obj) = state.ao_objects.lookup(luid) else { return fail_bool(ERR_NOT_FOUND) }
+    if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {
+        return fail_bool(ERR_NOT_FOUND)
+    }
     if !valid_buffer(out_info_va, 16u64, true) { return fail_bool(ERR_INVALID_PARAMETER) }
     let buf = Vec.zeroed_u8(16u64)
     put_le_u64(mut buf.view_of_mut(), 0u64, obj.cookie)

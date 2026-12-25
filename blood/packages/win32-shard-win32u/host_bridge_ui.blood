@@ -19,7 +19,7 @@ priv fn wb_is_interactive() -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    (wb_fwd(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 0u64, []) ?? 0u64) != 0u64
+    wb_is_interactive_station()
 }
 
 priv fn wb_is_window(hwnd: u64) -> bool needs {
@@ -80,9 +80,11 @@ priv fn wb_window_tid_pid(hwnd: u64) -> Option<(u32, u32)> needs {
     let va = wb_alloc(8u64)
     if va == 0u64 { return .None }
     let tid = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, va]) ?? 0u64)
-    let pid = port_guest_mem.GuestMemSys.rd_u32(va)
+    let raw_pid = port_guest_mem.GuestMemSys.rd_u32(va)
     wb_free(va, 8u64)
-    if tid != 0u32 { .Some((tid, pid)) } else { .None }
+    if tid == 0u32 { return .None }
+    let pid = if raw_pid == 0u32 || raw_pid == 1000u32 { wb_pid(raw_pid) } else { raw_pid }
+    .Some((tid, pid))
 }
 
 priv fn wb_invalidate_rect(hwnd: u64, rc_opt: Option<WbRect>, erase: bool) -> bool needs {
@@ -299,20 +301,39 @@ priv fn wb_window_snap(hwnd: u64) -> Option<WbWinSnap> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    wb_window_snap_ex(hwnd, false, false)
+}
+
+priv fn wb_window_snap_ex(
+    hwnd: u64,
+    want_cstyle: bool,
+    want_cname: bool,
+) -> Option<WbWinSnap> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
     if !wb_is_window(hwnd) { return .None }
     let sc = wb_alloc(384u64)
     if sc == 0u64 { return .None }
     let tid = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, sc]) ?? 0u64)
-    let pid = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let raw_pid = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let pid = if raw_pid == 0u32 || raw_pid == 1000u32 { wb_pid(raw_pid) } else { raw_pid }
     let style = wb_u32(wb_fwd(
         port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [hwnd, wb_i32_u64(-16i32)],
     ) ?? 0u64)
     let exstyle = wb_u32(wb_fwd(
         port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [hwnd, wb_i32_u64(-20i32)],
     ) ?? 0u64)
-    let parent = wb_call("user32.dll", "GetParent", [hwnd]) ?? 0u64
-    let owner = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, [hwnd, 4u64]) ?? 0u64
-    let cstyle = wb_u32(wb_call("user32.dll", "GetClassLongPtrW", [hwnd, wb_i32_u64(-26i32)]) ?? 0u64)
+    let (raw_parent, msg_only) = wb_uga_find_parent(hwnd)
+    let raw_owner = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, [hwnd, 4u64]) ?? 0u64
+    let is_child_style = (style & 0x4000_0000u32) != 0u32
+    let parent = if msg_only || is_child_style { raw_parent } else { 0u64 }
+    let owner = if !msg_only && !is_child_style && raw_parent != 0u64 { raw_parent } else { raw_owner }
+    let cstyle = if want_cstyle {
+        wb_u32(wb_call("user32.dll", "GetClassLongPtrW", [hwnd, wb_i32_u64(-26i32)]) ?? 0u64)
+    } else {
+        0u32
+    }
     let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 0u64, [hwnd, sc + 8u64])
     let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 1u64, [hwnd, sc + 24u64])
     port_guest_mem.GuestMemSys.wr_u32(sc + 40u64, 44u32)
@@ -322,12 +343,15 @@ priv fn wb_window_snap(hwnd: u64) -> Option<WbWinSnap> needs {
     let client = wb_rd_rect(sc + 24u64)
     let normal = if has_pl { wb_rd_rect(sc + 68u64) } else { rect }
     let tlen = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 9u64, [hwnd]) ?? 0u64).to_u64()
-    let cn_len = wb_u32(wb_call("user32.dll", "GetClassNameW", [hwnd, sc + 96u64, 128u64]) ?? 0u64)
-    let cname = if cn_len > 0u32 { wb_read_wstr_lossy(sc + 96u64, 128u64) ?? "" } else { "" }
+    let cname = if want_cname {
+        let cn_len = wb_u32(wb_call("user32.dll", "GetClassNameW", [hwnd, sc + 96u64, 128u64]) ?? 0u64)
+        if cn_len > 0u32 { wb_read_wstr_lossy(sc + 96u64, 128u64) ?? "" } else { "" }
+    } else {
+        ""
+    }
     wb_free(sc, 384u64)
     let desk = wb_desktop_hwnd()
     let iconic = (wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 10u64, [hwnd]) ?? 0u64) != 0u64
-    let msg_only = parent == 0xFFFF_FFFF_FFFF_FFFDu64
     .Some(WbWinSnap {
         hwnd
         tid
@@ -818,7 +842,8 @@ priv fn wb_uga_bitmap_write(hbm: u64, bits: [u8]) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     let .Some(info) = wb_uga_bitmap_info(hbm) else { return false }
-    if info.guest_bits_va == 0u64 || bits.len() > info.byte_len { return false }
+    if info.guest_bits_va == 0u64 { return wb_uga_bitmap_write_compat(hbm, info, bits) }
+    if bits.len() > info.byte_len { return false }
     (try port_guest_mem.write_from(info.guest_bits_va, bits)).is_ok()
 }
 
