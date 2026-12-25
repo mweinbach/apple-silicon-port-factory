@@ -651,12 +651,22 @@ priv layer RunnerMsvcpFsHost(
 
     fn probe_local_pipe(_path: [u16]) -> win32_msvcp_legacy.FsResult<()> { .Err(W1_ERR_CALL_NOT_IMPL) }
 
-    fn get_disk_free_space(_path: [u16]) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsSpaceInfo> {
+    fn get_disk_free_space(path: [u16]) -> win32_msvcp_legacy.FsResult<win32_msvcp_legacy.FsSpaceInfo> {
         with_crt_files(h) { mut tbl =>
             let scratch = ensure_crt_scratch(mut tbl)
             if scratch == 0u64 { return .Err(8u32) }
-            let ok = win32_kernel32.get_disk_free_space_ex_w(scratch + CRT_SCRATCH_OUT, scratch + CRT_SCRATCH_OUT + 8u64, scratch + CRT_SCRATCH_OUT + 16u64)
-            if ok == 0u32 { return .Err(win32_rt_base.tls_get_last_error()) }
+            if !w1_stage_utf16(scratch + CRT_SCRATCH_P1, path) { return .Err(87u32) }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .Err(21u32) }
+            let ok = win32_kernel32.get_disk_free_space_ex_w_vfs(
+                mut nt,
+                scratch + CRT_SCRATCH_P1,
+                scratch + CRT_SCRATCH_OUT,
+                scratch + CRT_SCRATCH_OUT + 8u64,
+                scratch + CRT_SCRATCH_OUT + 16u64,
+            )
+            let werr = if ok == 0u32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            if ok == 0u32 { return .Err(if werr != 0u32 { werr } else { 3u32 }) }
             .Ok(win32_msvcp_legacy.FsSpaceInfo {
                 available: port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT)
                 total: port_guest_mem.GuestMemSys.rd_u64(scratch + CRT_SCRATCH_OUT + 8u64)

@@ -617,15 +617,26 @@ priv fn register_ext_builtin_bands_with_skip(
     win32_gpu_vendor.register_extra_vendor_dlls(mut reg)
     // 27. win32-gdiplus (gdiplus + dcomp + dxva2 + ddraw)
     win32_gdiplus.register_exports(mut reg)
-    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32 overlaps only when owning shards exported records)
-    win32_media_extra.register_exports_with_options(
-        mut reg,
-        win32_media_extra.RegisterOptions {
-            skip_xapofx: true
-            skip_msxml6: skip.skip_msxml6
-            skip_avifil32: skip.skip_avifil32
-        },
-    )
+    // 28. win32-media-extra (skip xapofx1_5!CreateFX + msxml6/avifil32/mscoree overlaps only when owning shards exported records)
+    let me_opts = win32_media_extra.RegisterOptions {
+        skip_xapofx: true
+        skip_msxml6: skip.skip_msxml6
+        skip_avifil32: skip.skip_avifil32
+    }
+    if skip.skip_mscoree {
+        for i in 0u64..win32_media_extra.EXPORT_COUNT {
+            if win32_media_extra.is_export_skipped(i, me_opts) { continue }
+            let .Some(dll) = win32_media_extra.dll_name_for_index(i) else { continue }
+            if dll == win32_media_extra.MSCOREE_DLL { continue }
+            reg.register_export(
+                dll,
+                .Name(win32_media_extra.EXPORT_NAMES[i].clone()),
+                .FnPtr(win32_media_extra.DISPATCH_BASE + i * BAND_STRIDE),
+            )
+        }
+    } else {
+        win32_media_extra.register_exports_with_options(mut reg, me_opts)
+    }
     reg.register_export(
         win32_media_extra.XAPOFX1_5_DLL,
         .Name("CreateFX"),
@@ -965,6 +976,7 @@ priv fn append_ext_mapper_exports_with_skip(
             continue
         }
         let .Some(dll) = win32_media_extra.dll_name_for_index(i) else { continue }
+        if skip.skip_mscoree && dll == win32_media_extra.MSCOREE_DLL { continue }
         append_builtin_export(mut lists, dll, port_builtin_pe.ImageExport.code(win32_media_extra.EXPORT_NAMES[i], win32_media_extra.DISPATCH_BASE + i * s))
     }
     append_builtin_export(

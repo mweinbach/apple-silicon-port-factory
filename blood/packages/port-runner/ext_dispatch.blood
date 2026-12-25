@@ -3958,22 +3958,16 @@ priv fn dispatch_ext_vulkan(
     let vk_wait_fences_va = win32_vulkan.DISPATCH_BASE + 78u64 * BAND_STRIDE
     let vk_queue_wait_idle_va = win32_vulkan.DISPATCH_BASE + 30u64 * BAND_STRIDE
     let vk_device_wait_idle_va = win32_vulkan.DISPATCH_BASE + 28u64 * BAND_STRIDE
+    let vk_queue_present_va = win32_vulkan.DISPATCH_BASE + 115u64 * BAND_STRIDE
     let vk_args = win32_vulkan.Win64Args.from_host_call_xmm(
         rcx, rdx, r8, r9, rsp,
         low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
     )
-    if va != vk_wait_fences_va && va != vk_queue_wait_idle_va && va != vk_device_wait_idle_va {
+    if va != vk_wait_fences_va && va != vk_queue_wait_idle_va && va != vk_device_wait_idle_va && va != vk_queue_present_va {
         let fast_vk = std.sync.Shared.with(ext.inner) { ex_h =>
             try_dispatch_vulkan_once(ex_h.vulkan, h, va, vk_args)
         }
         if fast_vk is .Some(res) {
-            if va == win32_vulkan.DISPATCH_BASE + 115u64 * BAND_STRIDE && res is .Some(0u64) {
-                let (exit_opt, cap_opt) = record_runner_present_ex(h, .Vulkan, 0u64, 0u32, 0u32, 0u32)
-                if cap_opt.is_some() { record_runner_capture_failed(h) }
-                if exit_opt is .Some((c, reason)) {
-                    return .Stop(.Exit { code: c.to_u32(), reason })
-                }
-            }
             return finish_opt_u64(h, target, res)
         }
     }
@@ -4054,13 +4048,22 @@ priv fn dispatch_ext_vulkan(
         rcx, rdx, r8, r9, rsp,
         low_u32_bits(x0), low_u32_bits(x1), low_u32_bits(x2), low_u32_bits(x3),
     )
-    let res = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
-        win32_vulkan.dispatch_va_with_mvk(mut st, va, args)
+    let is_present = va == vk_queue_present_va
+    let want_cap = is_present && st.is_moltenvk() && prepare_runner_present_capture(h)
+    let (res, cap_frame) = provide { RunnerVulkanSurfaceHook(share_runner_handle(h)) } {
+        win32_vulkan.dispatch_present_with_capture(mut st, va, args, want_cap)
     }
+    let last_p: Option<win32_vulkan.MoltenVkLastPresent> = if is_present { st.moltenvk_last_present() } else { .None }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.vulkan, sg_h) }
-    if va == win32_vulkan.DISPATCH_BASE + 115u64 * BAND_STRIDE && res is .Some(0u64) {
-        let (exit_opt, cap_opt) = record_runner_present_ex(h, .Vulkan, 0u64, 0u32, 0u32, 0u32)
-        if cap_opt.is_some() { record_runner_capture_failed(h) }
+    if is_present && (res is .Some(0u64) || res is .Some(1_000_001_003u64)) {
+        let (p_hwnd, p_w, p_h) = match last_p {
+            .Some(lp) => (lp.hwnd, lp.width, lp.height)
+            .None => (0u64, 0u32, 0u32)
+        }
+        let (exit_opt, cap_opt) = record_runner_present_ex(h, .Vulkan, p_hwnd, p_w, p_h, 0u32)
+        if cap_opt is .Some(cap_path) {
+            write_vulkan_capture_png(h, cap_path, move cap_frame)
+        }
         if exit_opt is .Some((c, reason)) {
             return .Stop(.Exit { code: c.to_u32(), reason })
         }

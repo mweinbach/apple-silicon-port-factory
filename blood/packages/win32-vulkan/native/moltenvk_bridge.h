@@ -222,4 +222,30 @@ int32_t aspf_mvk_create_graphics_pipelines(
     uint64_t blob_len,
     uint64_t *out_pipelines);
 
+/* Pre-present pure-Vulkan swapchain image readback + vkQueuePresentKHR forwarder.
+ * fns_21 order: [get_mem_props, create_buf, destroy_buf, get_buf_reqs, alloc_mem,
+ * free_mem, bind_buf_mem, map_mem, unmap_mem, create_pool, destroy_pool, alloc_cmd,
+ * begin_cmd, end_cmd, cmd_barrier, cmd_copy, create_fence, destroy_fence,
+ * wait_fences, queue_submit, get_swapchain_images].
+ * Returns 1 iff capture succeeded; always writes *out_present_rc when args valid.
+ */
+int32_t aspf_mvk_capture_and_present(
+    uint64_t present_fn_ptr,
+    const uint64_t *fns_21,
+    uint32_t capture_enabled,
+    uint64_t device,
+    uint64_t phys_dev,
+    uint64_t queue,
+    uint32_t queue_family,
+    uint64_t swapchain,
+    uint32_t image_index,
+    uint64_t image,
+    uint32_t width,
+    uint32_t height,
+    uint64_t byte_len,
+    uint64_t present_info_va,
+    uint8_t *out_pixels,
+    uint64_t out_cap,
+    int32_t *out_present_rc);
+
 #endif /* ASPF_MOLTENVK_BRIDGE_H */

@@ -277,6 +277,293 @@ priv layer RunnerDpapiKeyHook(
     }
 }
 
+@derive(Copy, Eq, Show)
+priv enum GdiFallbackReq {
+    CreateCompatibleDc(u64)
+    DeleteDc(u64)
+    DeleteObject(u64)
+}
+
+priv fn release_gdi_fb_slot(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<GdiFallbackReq>>>,
+) {
+    std.sync.Shared.release_mutex(move slot)
+}
+
+/// Record non-local GDI fallback requests while `SLOT_UGA` is held so
+/// `run_gdi_fallback` can dispatch into `wwin32u` strictly after releasing
+/// `SLOT_UGA` (preventing `BUSY re-entrant` deadlocks).
+priv layer RunnerGdiFallbackHook(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<GdiFallbackReq>>>,
+): win32_user_gdi_advapi.GdiFallbackHook {
+    defer release_gdi_fb_slot(move slot)
+
+    fn create_compatible_dc(hdc: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(slot) { mut p => p = .Some(.CreateCompatibleDc(hdc)) }
+        .None
+    }
+
+    fn delete_dc(hdc: u64) -> Option<i32> {
+        std.sync.Shared.with_mutex(slot) { mut p => p = .Some(.DeleteDc(hdc)) }
+        .None
+    }
+
+    fn delete_object(ho: u64) -> Option<i32> {
+        std.sync.Shared.with_mutex(slot) { mut p => p = .Some(.DeleteObject(ho)) }
+        .None
+    }
+}
+
+priv fn query_shard_gdi_object_type(
+    h: RunnerHandle,
+    obj: u64,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if obj == 0u64 { return 0u32 }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 1] = [obj]
+    if wave_call_export(h, "gdi32.dll", "GetObjectType", args, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        (rep.r0 & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Execute a deferred non-local `GdiFallbackReq` against `wwin32u` (`win32-gdi32-a`
+/// / `win32-gdi32-b` / `win32-win32u-core`). Caller MUST have released `SLOT_UGA`.
+priv fn run_gdi_fallback(
+    h: RunnerHandle,
+    req: GdiFallbackReq,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if RunnerThreadLocal.is_gdi_fb_active() {
+        return .None
+    }
+    RunnerThreadLocal.set_gdi_fb_active(true)
+    defer RunnerThreadLocal.set_gdi_fb_active(false)
+    match req {
+        .CreateCompatibleDc(hdc) => {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let ty = query_shard_gdi_object_type(h, hdc)
+            win32_rt_base.tls_set_last_error(saved_le)
+            if ty != win32_user_gdi_advapi.OBJ_DC && ty != win32_user_gdi_advapi.OBJ_MEMDC {
+                return .Some(0u64)
+            }
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return .Some(0u64)
+            }
+            let new_dc = win32_user_gdi_advapi.create_compatible_dc(mut uga[0].gdi32, 0u64)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            .Some(new_dc)
+        }
+        .DeleteDc(_hdc) => {
+            // `win32-gdi32-a.delete_internal_dc` has no exported dispatch slot in
+            // `win32-shard-win32u` yet; return `.Some(0)` honestly rather than faking
+            // deletion via `GdiDeleteLocalDC` (which leaves the DC live).
+            .Some(0u64)
+        }
+        .DeleteObject(ho) => {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let ty = query_shard_gdi_object_type(h, ho)
+            win32_rt_base.tls_set_last_error(saved_le)
+            if ty == win32_user_gdi_advapi.OBJ_DC || ty == win32_user_gdi_advapi.OBJ_MEMDC {
+                return .Some(0u64)
+            }
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let args: [u64; 1] = [ho]
+            let rc = if ty == 9u32 {
+                wave_call_export(h, "gdi32.dll", "DeleteMetaFile", args, mut rep)
+            } else if ty == 13u32 {
+                wave_call_export(h, "gdi32.dll", "DeleteEnhMetaFile", args, mut rep)
+            } else if ty == 14u32 {
+                wave_call_export(h, "gdi32.dll", "DeleteColorSpace", args, mut rep)
+            } else if ty != 0u32 || (ho >> 56u32) == 0xA4u64 {
+                wave_call_export(h, "win32u.dll", "NtGdiDeleteObjectApp", args, mut rep)
+            } else {
+                return .Some(0u64)
+            }
+            if rc == port_wave_abi.WAVE_HOST_OK {
+                .Some(rep.r0 & 0xFFFF_FFFFu64)
+            } else {
+                .Some(0u64)
+            }
+        }
+    }
+}
+
+priv fn edm_intersect_rect(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let l = std.num.max(a.0, b.0)
+    let t = std.num.max(a.1, b.1)
+    let r = std.num.min(a.2, b.2)
+    let bot = std.num.min(a.3, b.3)
+    if l < r && t < bot { .Some((l, t, r, bot)) } else { .None }
+}
+
+priv fn edm_write_rect(va: u64, r: (i32, i32, i32, i32)) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    port_guest_mem.GuestMemSys.wr_u32(va + 0u64, r.0.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, r.1.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, r.2.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, r.3.cast_unsigned())
+}
+
+priv fn edm_emit_monitor(
+    h: RunnerHandle,
+    cb_va: u64,
+    hmon: u64,
+    hdc: u64,
+    frame: (i32, i32, i32, i32),
+    origin: (i32, i32),
+    limit: (i32, i32, i32, i32),
+    rect_va: u64,
+    dw_data: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let rel = (
+        std.i32.saturating_sub(frame.0, origin.0),
+        std.i32.saturating_sub(frame.1, origin.1),
+        std.i32.saturating_sub(frame.2, origin.0),
+        std.i32.saturating_sub(frame.3, origin.1),
+    )
+    let .Some(r) = edm_intersect_rect(rel, limit) else { return true }
+    edm_write_rect(rect_va, r)
+    match invoke_guest_callback(h, cb_va, hmon, hdc, rect_va, dw_data) {
+        .Ok(v) => (v & 0xFFFF_FFFFu64) != 0u64
+        .Err(_) => false
+    }
+}
+
+/// `EnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData)` with `SLOT_UGA` released
+/// across callbacks, full 64-bit `hdc` forwarding, DC clip/origin intersection,
+/// and `FALSE` propagation when the guest callback stops enumeration.
+priv fn dispatch_enum_display_monitors(
+    h: RunnerHandle,
+    hdc: u64,
+    clip_va: u64,
+    cb_va: u64,
+    dw_data: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    if cb_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Continue { rax: 0u64 }
+    }
+    let (mons, dw, dh, in_uga, is_disp) = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() {
+            let live = hdc != 0u64 && slot[0].gdi32.is_live_dc(hdc)
+            let disp = live && slot[0].gdi32.is_display_dc(hdc)
+            (win32_user_gdi_advapi.get_monitors(slot[0]), slot[0].display.width, slot[0].display.height, live, disp)
+        } else {
+            let empty_mons: Vec<win32_user_gdi_advapi.MonitorDesc> = []
+            (move empty_mons, 1920u32, 1080u32, false, false)
+        }
+    }
+    let scratch = win32_crt.CrtAllocator.alloc(80u64, true)
+    defer {
+        if scratch != 0u64 {
+            let _ = win32_crt.CrtAllocator.free(scratch)
+        }
+    }
+    let limit: (i32, i32, i32, i32) = (std.i32.MIN, std.i32.MIN, std.i32.MAX, std.i32.MAX)
+    let origin: (i32, i32) = (0i32, 0i32)
+    if hdc != 0u64 {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let ext_ty = if !in_uga { query_shard_gdi_object_type(h, hdc) } else { 0u32 }
+        win32_rt_base.tls_set_last_error(saved_le)
+        if !in_uga && ext_ty != win32_user_gdi_advapi.OBJ_DC && ext_ty != win32_user_gdi_advapi.OBJ_MEMDC {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+            return .Continue { rax: 0u64 }
+        }
+        let got_clip = false
+        if scratch != 0u64 {
+            let rep_org = port_wave_abi.WaveHostRep.zero()
+            let a_org: [u64; 2] = [hdc, scratch + 16u64]
+            if wave_call_export(h, "gdi32.dll", "GetDCOrgEx", a_org, mut rep_org) == port_wave_abi.WAVE_HOST_OK
+                && (rep_org.r0 & 0xFFFF_FFFFu64) != 0u64
+            {
+                let ox = port_guest_mem.GuestMemSys.rd_u32(scratch + 16u64).cast_signed()
+                let oy = port_guest_mem.GuestMemSys.rd_u32(scratch + 20u64).cast_signed()
+                origin = (ox, oy)
+            }
+            let rep_cb = port_wave_abi.WaveHostRep.zero()
+            let a_cb: [u64; 2] = [hdc, scratch + 24u64]
+            if wave_call_export(h, "gdi32.dll", "GetClipBox", a_cb, mut rep_cb) == port_wave_abi.WAVE_HOST_OK {
+                let kind = (rep_cb.r0 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                if kind == 1i32 {
+                    limit = (0i32, 0i32, 0i32, 0i32)
+                    got_clip = true
+                } else if kind == 2i32 || kind == 3i32 {
+                    let cl = port_guest_mem.GuestMemSys.rd_u32(scratch + 24u64).cast_signed()
+                    let ct = port_guest_mem.GuestMemSys.rd_u32(scratch + 28u64).cast_signed()
+                    let cr = port_guest_mem.GuestMemSys.rd_u32(scratch + 32u64).cast_signed()
+                    let cbot = port_guest_mem.GuestMemSys.rd_u32(scratch + 36u64).cast_signed()
+                    limit = (cl, ct, cr, cbot)
+                    got_clip = true
+                }
+            }
+            if !got_clip && !is_disp && ext_ty != win32_user_gdi_advapi.OBJ_DC {
+                let rep_co = port_wave_abi.WaveHostRep.zero()
+                let a_co: [u64; 2] = [hdc, win32_user_gdi_advapi.OBJ_BITMAP.to_u64()]
+                let bw: i32 = 1i32
+                let bh: i32 = 1i32
+                if wave_call_export(h, "gdi32.dll", "GetCurrentObject", a_co, mut rep_co) == port_wave_abi.WAVE_HOST_OK
+                    && rep_co.r0 != 0u64
+                {
+                    let rep_ob = port_wave_abi.WaveHostRep.zero()
+                    let a_ob: [u64; 3] = [rep_co.r0, 32u64, scratch + 40u64]
+                    if wave_call_export(h, "gdi32.dll", "GetObjectW", a_ob, mut rep_ob) == port_wave_abi.WAVE_HOST_OK
+                        && (rep_ob.r0 & 0xFFFF_FFFFu64) >= 12u64
+                    {
+                        bw = port_guest_mem.GuestMemSys.rd_u32(scratch + 44u64).cast_signed()
+                        bh = port_guest_mem.GuestMemSys.rd_u32(scratch + 48u64).cast_signed()
+                    }
+                }
+                limit = (0i32, 0i32, bw, bh)
+            }
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
+    }
+    if clip_va != 0u64 {
+        if !win32_user_gdi_advapi.checked_va_span(clip_va, 16u64) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return .Continue { rax: 0u64 }
+        }
+        let raw_r: [u8; 16] = [0u8; 16]
+        if !win32_user_gdi_advapi.guest_read_exact(clip_va, mut raw_r) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return .Continue { rax: 0u64 }
+        }
+        let cl = (raw_r[0].to_u32() | (raw_r[1].to_u32() << 8u32) | (raw_r[2].to_u32() << 16u32) | (raw_r[3].to_u32() << 24u32)).cast_signed()
+        let ct = (raw_r[4].to_u32() | (raw_r[5].to_u32() << 8u32) | (raw_r[6].to_u32() << 16u32) | (raw_r[7].to_u32() << 24u32)).cast_signed()
+        let cr = (raw_r[8].to_u32() | (raw_r[9].to_u32() << 8u32) | (raw_r[10].to_u32() << 16u32) | (raw_r[11].to_u32() << 24u32)).cast_signed()
+        let cbot = (raw_r[12].to_u32() | (raw_r[13].to_u32() << 8u32) | (raw_r[14].to_u32() << 16u32) | (raw_r[15].to_u32() << 24u32)).cast_signed()
+        let .Some(next_lim) = edm_intersect_rect(limit, (cl, ct, cr, cbot)) else {
+            return .Continue { rax: 1u64 }
+        }
+        limit = next_lim
+    }
+    if mons.is_empty() {
+        let cont = edm_emit_monitor(
+            h, cb_va, win32_user_gdi_advapi.HMONITOR_PRIMARY_PSEUDO, hdc,
+            (0i32, 0i32, dw.cast_signed(), dh.cast_signed()), origin, limit, scratch, dw_data,
+        )
+        return .Continue { rax: if cont { 1u64 } else { 0u64 } }
+    }
+    for pass in 0u32..2u32 {
+        let want_primary = pass == 0u32
+        for i in 0u64..mons.len() {
+            if mons[i].is_primary != want_primary { continue }
+            let f = mons[i].frame
+            if !edm_emit_monitor(
+                h, cb_va, mons[i].handle, hdc,
+                (f.left, f.top, f.right, f.bottom), origin, limit, scratch, dw_data,
+            ) {
+                return .Continue { rax: 0u64 }
+            }
+        }
+    }
+    .Continue { rax: 1u64 }
+}
+
 priv layer RunnerKeyLayoutHook: win32_user_gdi_advapi.KeyLayoutHook needs { win32_window.WindowAppkitFfi } {
     fn translate_vk(
         vk: u32,

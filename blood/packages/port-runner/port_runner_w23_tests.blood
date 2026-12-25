@@ -11,11 +11,11 @@ test "w23_aot_cap_and_skip_flags_preserve_minimal_exports" {
 
     let none = ext_band_skip_flags_from_mask(0u32)
     assert !none.skip_wer && !none.skip_winspool && !none.skip_mpr
-        && !none.skip_msxml6 && !none.skip_avifil32 && !none.skip_comctl32
+        && !none.skip_msxml6 && !none.skip_avifil32 && !none.skip_comctl32 && !none.skip_mscoree
 
     let leg = ext_band_skip_flags_legacy()
     assert leg.skip_wer && leg.skip_winspool && leg.skip_mpr
-        && leg.skip_msxml6 && leg.skip_avifil32 && !leg.skip_comctl32
+        && leg.skip_msxml6 && leg.skip_avifil32 && !leg.skip_comctl32 && !leg.skip_mscoree
 
     let mask_all = (1u32 << WSHARD_SID_DIAG.to_u32())
         | (1u32 << WSHARD_SID_GDI_D2D.to_u32())
@@ -23,21 +23,29 @@ test "w23_aot_cap_and_skip_flags_preserve_minimal_exports" {
         | (1u32 << WSHARD_SID_WINSTOR.to_u32())
         | (1u32 << WSHARD_SID_CODECS.to_u32())
         | (1u32 << WSHARD_SID_USER32.to_u32())
+        | (1u32 << WSHARD_SID_DOTNET.to_u32())
     let all = ext_band_skip_flags_from_mask(mask_all)
     assert all.skip_wer && all.skip_winspool && all.skip_mpr
-        && all.skip_msxml6 && all.skip_avifil32 && all.skip_comctl32
+        && all.skip_msxml6 && all.skip_avifil32 && all.skip_comctl32 && all.skip_mscoree
 
     let reg_min = win32_abi_core.DllRegistry.new()
     register_ext_builtin_bands_with_skip(mut reg_min, 0u64, 0u64, none)?
     let reg_full = win32_abi_core.DllRegistry.new()
     register_ext_builtin_bands_with_skip(mut reg_full, 0u64, 0u64, leg)?
+    let reg_all = win32_abi_core.DllRegistry.new()
+    register_ext_builtin_bands_with_skip(mut reg_all, 0u64, 0u64, all)?
     assert reg_min.builtin_count() == reg_full.builtin_count() + 40u64
+    assert reg_min.builtin_count() == reg_all.builtin_count() + 55u64
+    assert (try reg_min.resolve_name("mscoree.dll", "CLRCreateInstance")).is_ok()
+    assert (try reg_all.resolve_name("mscoree.dll", "CLRCreateInstance")).is_err()
 
     let empty_md: [win32_msvcp.MsvcpDataExport; 0] = []
     let lists_min: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
     append_ext_mapper_exports_with_skip(mut lists_min, 0u64, empty_md, 0u64, false, none)
     let lists_full: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
     append_ext_mapper_exports_with_skip(mut lists_full, 0u64, empty_md, 0u64, false, leg)
+    let lists_all: Map<str, Vec<port_builtin_pe.ImageExport>> = Map.new()
+    append_ext_mapper_exports_with_skip(mut lists_all, 0u64, empty_md, 0u64, false, all)
     let min_n: u64 = 0u64
     for k in lists_min.keys_view() {
         if lists_min.get_view(k) is .Some(v) { min_n += v.len() }
@@ -46,7 +54,12 @@ test "w23_aot_cap_and_skip_flags_preserve_minimal_exports" {
     for k in lists_full.keys_view() {
         if lists_full.get_view(k) is .Some(v) { full_n += v.len() }
     }
+    let all_n: u64 = 0u64
+    for k in lists_all.keys_view() {
+        if lists_all.get_view(k) is .Some(v) { all_n += v.len() }
+    }
     assert min_n == full_n + 40u64
+    assert min_n == all_n + 55u64
 }
 
 test "w23_shard_table_is_loaded_and_peer_stack_cycle" {
@@ -146,4 +159,44 @@ test "w23_com_shell_hooks_queue_and_tls_sync_flag" {
         let argv: [str; 3] = ["a", "b", "c"]
         assert w1_join_argv(argv) == "a b c"
     }
+}
+
+test "w23_gdi_fallback_hook_vk_pixel_convert_and_tls_flag" {
+    let fb_slot = std.sync.Shared.new_mutex(Option<GdiFallbackReq>.None)
+    provide { RunnerGdiFallbackHook(std.sync.Shared.share(fb_slot)) } {
+        assert win32_user_gdi_advapi.GdiFallbackHook.create_compatible_dc(0xA444_4300_0000_0001u64).is_none()
+    }
+    assert std.sync.Shared.with_mutex(fb_slot, { mut p => std.mem.take(mut p) }) == .Some(.CreateCompatibleDc(0xA444_4300_0000_0001u64))
+    provide { RunnerGdiFallbackHook(std.sync.Shared.share(fb_slot)) } {
+        assert win32_user_gdi_advapi.GdiFallbackHook.delete_dc(0xA444_4300_0000_0002u64).is_none()
+    }
+    assert std.sync.Shared.with_mutex(fb_slot, { mut p => std.mem.take(mut p) }) == .Some(.DeleteDc(0xA444_4300_0000_0002u64))
+    provide { RunnerGdiFallbackHook(std.sync.Shared.share(fb_slot)) } {
+        assert win32_user_gdi_advapi.GdiFallbackHook.delete_object(0xA450_4E00_0000_0003u64).is_none()
+    }
+    assert std.sync.Shared.with_mutex(fb_slot, { mut p => std.mem.take(mut p) }) == .Some(.DeleteObject(0xA450_4E00_0000_0003u64))
+    std.sync.Shared.release_mutex(move fb_slot)
+
+    let tl = new_thread_local_state(0u64, 0x1000u64, 0x2000u64, false, 0u64)
+    provide { RunnerThreadLocalLive(move tl) } {
+        assert !RunnerThreadLocal.is_gdi_fb_active()
+        RunnerThreadLocal.set_gdi_fb_active(true)
+        assert RunnerThreadLocal.is_gdi_fb_active()
+        RunnerThreadLocal.set_gdi_fb_active(false)
+        assert !RunnerThreadLocal.is_gdi_fb_active()
+    }
+
+    let bgra: [u8; 4] = [0x10u8, 0x20u8, 0x30u8, 0xFFu8]
+    let .Some(rgba_from_bgra) = convert_vk_pixels_to_rgba8(bgra, 1u32, 1u32, 44u32) else { assert false; return }
+    assert rgba_from_bgra[0] == 0x30u8 && rgba_from_bgra[1] == 0x20u8 && rgba_from_bgra[2] == 0x10u8 && rgba_from_bgra[3] == 0xFFu8
+    let .Some(rgba_direct) = convert_vk_pixels_to_rgba8(bgra, 1u32, 1u32, 37u32) else { assert false; return }
+    assert rgba_direct[0] == 0x10u8 && rgba_direct[2] == 0x30u8
+    // f16: 1.0 = 0x3C00, 0.5 = 0x3800, 0.0 = 0x0000, -1.0 = 0xBC00
+    let f16_px: [u8; 8] = [0x00u8, 0x3Cu8, 0x00u8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0xBCu8]
+    let .Some(rgba_f16) = convert_vk_pixels_to_rgba8(f16_px, 1u32, 1u32, 97u32) else { assert false; return }
+    assert rgba_f16[0] == 255u8 && rgba_f16[1] == 128u8 && rgba_f16[2] == 0u8 && rgba_f16[3] == 0u8
+    assert convert_vk_pixels_to_rgba8(bgra, 1u32, 1u32, 999u32).is_none()
+
+    assert edm_intersect_rect((1i32, 5i32, 10i32, 15i32), (3i32, 4i32, 12i32, 13i32)) == .Some((3i32, 5i32, 10i32, 13i32))
+    assert edm_intersect_rect((0i32, 0i32, 5i32, 5i32), (5i32, 0i32, 10i32, 5i32)).is_none()
 }

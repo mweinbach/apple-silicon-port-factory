@@ -229,6 +229,7 @@ priv struct ThreadLocalState {
     last_race_retry_addr: std.sync.Atomic<u64>
     crt_errno_va: std.sync.Atomic<u64>
     com_apt_syncing: std.sync.Atomic<u32>
+    gdi_fb_active: std.sync.Atomic<u32>
     jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
     thunk_cache: std.sync.Mutex<Map<u64, u64>>
     pending_raise: std.sync.Mutex<Option<PendingWaveRaise>>
@@ -260,6 +261,7 @@ priv fn new_thread_local_state(
         last_race_retry_addr: std.sync.Atomic.new(0u64)
         crt_errno_va: std.sync.Atomic.new(0u64)
         com_apt_syncing: std.sync.Atomic.new(0u32)
+        gdi_fb_active: std.sync.Atomic.new(0u32)
         jit_slot: std.sync.Mutex.new([])
         thunk_cache: std.sync.Mutex.new(Map.new())
         pending_raise: std.sync.Mutex.new(.None)
@@ -272,6 +274,7 @@ priv fn close_thread_local_state(move st: ThreadLocalState) {
         teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
         active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _, wave_ctx: _,
         last_race_retry_rip: _, last_race_retry_addr: _, crt_errno_va: _, com_apt_syncing: _,
+        gdi_fb_active: _,
         jit_slot, thunk_cache, pending_raise,
     } = st
     let _ = std.sync.Mutex.into_inner(move pending_raise)
@@ -373,6 +376,8 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn set_crt_errno_va(va: u64)
     fn is_com_apt_syncing() -> bool
     fn set_com_apt_syncing(v: bool)
+    fn is_gdi_fb_active() -> bool
+    fn set_gdi_fb_active(v: bool)
 }
 
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
@@ -394,6 +399,8 @@ priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn set_crt_errno_va(_va: u64) {}
     fn is_com_apt_syncing() -> bool { false }
     fn set_com_apt_syncing(_v: bool) {}
+    fn is_gdi_fb_active() -> bool { false }
+    fn set_gdi_fb_active(_v: bool) {}
 }
 
 priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal {
@@ -487,6 +494,14 @@ priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal 
 
     fn set_com_apt_syncing(v: bool) {
         std.sync.Shared.with(st.inner) { s => s.com_apt_syncing.store(if v { 1u32 } else { 0u32 }, .Release) }
+    }
+
+    fn is_gdi_fb_active() -> bool {
+        std.sync.Shared.with(st.inner) { s => s.gdi_fb_active.load(.Acquire) != 0u32 }
+    }
+
+    fn set_gdi_fb_active(v: bool) {
+        std.sync.Shared.with(st.inner) { s => s.gdi_fb_active.store(if v { 1u32 } else { 0u32 }, .Release) }
     }
 }
 
@@ -6347,39 +6362,7 @@ priv fn dispatch_uga_call(
         return .Continue { rax: if vp != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(vp, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9) } else { 0u64 } }
     }
     if id == win32_user_gdi_advapi.EXPORT_ENUM_DISPLAY_MONITORS {
-        if r8 == 0u64 { return .Continue { rax: 0u64 } }
-        let (mons, dw, dh) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() {
-                (win32_user_gdi_advapi.get_monitors(slot[0]), slot[0].display.width, slot[0].display.height)
-            } else {
-                let empty_mons: Vec<win32_user_gdi_advapi.MonitorDesc> = []
-                (move empty_mons, 1920u32, 1080u32)
-            }
-        }
-        let rect_va = win32_crt.CrtAllocator.alloc(16u64, true)
-        if mons.is_empty() {
-            if rect_va != 0u64 {
-                port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, dw)
-                port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, dh)
-            }
-            let _ = invoke_guest_callback(h, r8, win32_user_gdi_advapi.HMONITOR_PRIMARY_PSEUDO, 0u64, rect_va, r9).is_ok()
-        } else {
-            for mon in mons {
-                if rect_va != 0u64 {
-                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 0u64, mon.frame.left.cast_unsigned())
-                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 4u64, mon.frame.top.cast_unsigned())
-                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 8u64, mon.frame.right.cast_unsigned())
-                    port_guest_mem.GuestMemSys.wr_u32(rect_va + 12u64, mon.frame.bottom.cast_unsigned())
-                }
-                if invoke_guest_callback(h, r8, mon.handle, 0u64, rect_va, r9) is .Ok(0u64) {
-                    break
-                }
-            }
-        }
-        if rect_va != 0u64 {
-            let _ = win32_crt.CrtAllocator.free(rect_va)
-        }
-        return .Continue { rax: 1u64 }
+        return dispatch_enum_display_monitors(h, rcx, rdx, r8, r9)
     }
     if id == win32_user_gdi_advapi.EXPORT_MESSAGE_BOX_W {
         let text = if rdx != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 512u64)).ok() ?? "" } else { "" }
@@ -6444,8 +6427,27 @@ priv fn dispatch_uga_call(
         let ttl_s = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 512u64)).ok() ?? "" } else { "" }
         emit_stderr_line("[CreateWindowExW] class=\"$cls_s\" title=\"$ttl_s\"")
     }
-    let res = provide { RunnerKeyLayoutHook } {
-        win32_user_gdi_advapi.dispatch_by_id_with_hooks(mut uga[0], id, uga_args)
+    let want_gdi_fb = rcx != 0u64 && (
+        id == win32_user_gdi_advapi.EXPORT_CREATE_COMPATIBLE_DC
+            || id == win32_user_gdi_advapi.EXPORT_DELETE_DC
+            || id == win32_user_gdi_advapi.EXPORT_DELETE_OBJECT
+    )
+    let (res, pending_gdi_fb): (Option<u64>, Option<GdiFallbackReq>) = if want_gdi_fb {
+        let fb_slot = std.sync.Shared.new_mutex(Option<GdiFallbackReq>.None)
+        let r = provide {
+            RunnerKeyLayoutHook,
+            RunnerGdiFallbackHook(std.sync.Shared.share(fb_slot)),
+        } {
+            win32_user_gdi_advapi.dispatch_by_id_with_all_hooks(mut uga[0], id, uga_args)
+        }
+        let req_opt = std.sync.Shared.with_mutex(fb_slot) { mut p => std.mem.take(mut p) }
+        std.sync.Shared.release_mutex(move fb_slot)
+        (r, req_opt)
+    } else {
+        let r = provide { RunnerKeyLayoutHook } {
+            win32_user_gdi_advapi.dispatch_by_id_with_hooks(mut uga[0], id, uga_args)
+        }
+        (r, .None)
     }
     let created_sz: Option<(u32, u32)> = if (id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_W
         || id == win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A)
@@ -6472,6 +6474,11 @@ priv fn dispatch_uga_call(
         0u32
     }
     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    if pending_gdi_fb is .Some(fb_req) {
+        if run_gdi_fallback(h, fb_req) is .Some(fb_rax) {
+            res = .Some(fb_rax)
+        }
+    }
     if is_uga_msg_posting_export(id) {
         notify_uga_msg_wake(h)
     }

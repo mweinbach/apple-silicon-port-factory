@@ -137,6 +137,7 @@ test "moltenvk vkCreateWin32SurfaceKHR reads hwnd at offset 32 and checks 40-byt
             physical_owners: Map.new()
             devices: Map.new()
             queue_owners: Map.new()
+            queue_families: Map.new()
             cmd_owners: Map.new()
             shaders: mvk_shader_state_default_off()
             surfaces: Map.new()
@@ -367,5 +368,51 @@ test "env-gated live MoltenVkDriver wiring smoke test via PORT_VULKAN_DYLIB" {
         let _ = dispatch_va_with_mvk(mut st, export_va(103u64), Win64Args.from_host_call(dev, cp, bogus_alloc, 0u64, 0u64))
         let _ = dispatch_va_with_mvk(mut st, export_va(27u64), Win64Args.from_host_call(dev, bogus_alloc, 0u64, 0u64, 0u64))
         let _ = dispatch_va_with_mvk(mut st, export_va(5u64), Win64Args.from_host_call(inst, bogus_alloc, 0u64, 0u64, 0u64))
+    }
+}
+
+test "moltenvk capture format bpp and disabled present helper" {
+    assert mvk_capture_format_bpp(37u32) == .Some(4u64)
+    assert mvk_capture_format_bpp(43u32) == .Some(4u64)
+    assert mvk_capture_format_bpp(44u32) == .Some(4u64)
+    assert mvk_capture_format_bpp(50u32) == .Some(4u64)
+    assert mvk_capture_format_bpp(64u32) == .Some(4u64)
+    assert mvk_capture_format_bpp(97u32) == .Some(8u64)
+    assert mvk_capture_format_bpp(0u32).is_none()
+    assert mvk_capture_format_bpp(100u32).is_none()
+
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys } {
+        let st_none = VulkanBridgeState.new_at(DISPATCH_BASE)
+        st_none.backend_kind = .Disabled
+        let (rc, frame) = dispatch_present_with_capture(
+            mut st_none, export_va(115u64), Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64), true,
+        )
+        assert rc == .Some(vk_ret(vulkan_types.VK_ERROR_INCOMPATIBLE_DRIVER))
+        assert frame.is_none()
+
+        let mvk = MoltenVkState {
+            driver: MoltenVkDriver { raw_handle: 0u64, loaded_path: "synthetic" }
+            caps: MoltenVkInstanceCaps {}
+            global_procs: Map.new()
+            instances: Map.new()
+            physical_owners: Map.new()
+            devices: Map.new()
+            queue_owners: Map.new()
+            queue_families: Map.new()
+            cmd_owners: Map.new()
+            shaders: mvk_shader_state_default_off()
+            surfaces: Map.new()
+            swapchains: Map.new()
+            last_present: .None
+        }
+        let st = VulkanBridgeState.new_at(DISPATCH_BASE)
+        st.backend_kind = .MoltenVk
+        st.mvk = .Some(move mvk)
+        defer { st.mvk = .None }
+        let (rc2, frame2) = dispatch_present_with_capture(
+            mut st, export_va(115u64), Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64), true,
+        )
+        assert rc2 == .Some(vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED))
+        assert frame2.is_none()
     }
 }

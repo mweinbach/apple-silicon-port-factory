@@ -330,6 +330,15 @@ priv fn wave_op_gdi32(
             5u64 => wave_call_export_op(h, "gdi32.dll", "GetCurrentObject", req, mut rep)
             6u64 => wave_call_export_op(h, "gdi32.dll", "CreatePen", req, mut rep)
             7u64 => wave_call_export_op(h, "gdi32.dll", "CreateSolidBrush", req, mut rep)
+            8u64 => {
+                let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let ty = if !uga.is_empty() { win32_user_gdi_advapi.get_object_type(uga[0].gdi32, req.a0) } else { 0u32 }
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                rep.r0 = ty.to_u64()
+                port_wave_abi.WAVE_HOST_OK
+            }
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_GDI32_BITMAP_OP => match req.subop {

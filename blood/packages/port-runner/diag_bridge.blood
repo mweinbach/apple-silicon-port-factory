@@ -13,6 +13,10 @@ priv struct DiagState {
     watchdog_enabled: bool
     pspc_plan: Option<port_loader_diag.PspcMountPlan>
     pending_exit: Option<(u8, str)>
+    staged_ctl_polled: bool
+    staged_had_cmd: bool
+    staged_ctl_cmds: Vec<port_loader_diag.ControlCommand>
+    staged_ctl_errs: Vec<port_loader_diag.DiagError>
 }
 
 priv fn make_diag_state(
@@ -106,6 +110,10 @@ priv fn make_diag_state(
         watchdog_enabled: stall_ns > 0u64
         pspc_plan: move pspc_plan
         pending_exit: .None
+        staged_ctl_polled: false
+        staged_had_cmd: false
+        staged_ctl_cmds: []
+        staged_ctl_errs: []
     }
 }
 
@@ -532,6 +540,119 @@ priv fn capture_d3d12_swapchain_png(
     }
 }
 
+priv fn f16_bits_to_u8(bits: u16) -> u8 {
+    let sign = (bits >> 15u16) & 1u16
+    if sign != 0u16 { return 0u8 }
+    let exp = ((bits >> 10u16) & 0x1Fu16).to_i32()
+    let mant = (bits & 0x3FFu16).to_u32()
+    if exp == 0x1Fi32 {
+        return if mant == 0u32 { 255u8 } else { 0u8 }
+    }
+    let val: f64 = if exp == 0i32 {
+        (mant.to_f64() / 1024.0) * (1.0 / 16384.0)
+    } else {
+        let f = 1.0 + (mant.to_f64() / 1024.0)
+        let e = exp - 15i32
+        let scaled = f
+        if e >= 0i32 {
+            for _ in 0i32..e { scaled = scaled * 2.0 }
+        } else {
+            for _ in 0i32..(-e) { scaled = scaled * 0.5 }
+        }
+        scaled
+    }
+    if val <= 0.0 { return 0u8 }
+    if val >= 1.0 { return 255u8 }
+    (val * 255.0 + 0.5).to_u32().to_u8()
+}
+
+priv fn convert_vk_pixels_to_rgba8(raw: [u8], w: u32, h: u32, vk_fmt: u32) -> Option<Vec<u8>> {
+    match vk_fmt {
+        37u32 | 43u32 => convert_dxgi_pixels_to_rgba8(raw, w, h, 0u64, 28u32)
+        44u32 | 50u32 => convert_dxgi_pixels_to_rgba8(raw, w, h, 0u64, 87u32)
+        64u32 => convert_dxgi_pixels_to_rgba8(raw, w, h, 0u64, 24u32)
+        97u32 => {
+            if w == 0u32 || h == 0u32 || w > WAVE_MAX_IMAGE_DIM || h > WAVE_MAX_IMAGE_DIM { return .None }
+            let n = w.to_u64() * h.to_u64()
+            if raw.len() < n * 8u64 { return .None }
+            let out = Vec.zeroed_u8(n * 4u64)
+            for i in 0u64..n {
+                let si = i * 8u64
+                let di = i * 4u64
+                out[di] = f16_bits_to_u8(raw[si].to_u16() | (raw[si + 1u64].to_u16() << 8u16))
+                out[di + 1u64] = f16_bits_to_u8(raw[si + 2u64].to_u16() | (raw[si + 3u64].to_u16() << 8u16))
+                out[di + 2u64] = f16_bits_to_u8(raw[si + 4u64].to_u16() | (raw[si + 5u64].to_u16() << 8u16))
+                out[di + 3u64] = f16_bits_to_u8(raw[si + 6u64].to_u16() | (raw[si + 7u64].to_u16() << 8u16))
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn write_vulkan_capture_png(
+    h: RunnerHandle,
+    cap_path: str,
+    move frame_opt: Option<win32_vulkan.MoltenVkCapturedFrame>,
+) needs { std.sys.Fs, port_zlib.Zlib } {
+    let .Some(frame) = move frame_opt else {
+        record_runner_capture_failed(h)
+        return
+    }
+    if convert_vk_pixels_to_rgba8(frame.pixels.view_of(), frame.width, frame.height, frame.format) is .Some(rgba) {
+        let _ = write_runner_capture_png(h, cap_path, frame.width, frame.height, rgba.view_of())
+    } else {
+        record_runner_capture_failed(h)
+    }
+}
+
+priv fn prepare_runner_present_capture(h: RunnerHandle) -> bool needs { std.sys.Fs } {
+    with_diag(h) { mut slot =>
+        let .Some(ds) = std.mem.take(mut slot) else { return false }
+        if !ds.staged_ctl_polled {
+            ds.staged_ctl_polled = true
+            if ds.pipeline.control_dir is .Some(cd) {
+                match (try cd.poll_all()) {
+                    .Ok(batch) => {
+                        for i in 0u64..batch.accepted.len() {
+                            ds.staged_had_cmd = true
+                            let cmds = batch.accepted[i].commands
+                            for ci in 0u64..cmds.len() {
+                                ds.staged_ctl_cmds.push(cmds[ci].clone())
+                            }
+                        }
+                        for i in 0u64..batch.rejected.len() {
+                            ds.staged_ctl_errs.push(batch.rejected[i].error.clone())
+                        }
+                    }
+                    .Err(err) => {
+                        if !(err is .NotFound { .. }) {
+                            ds.staged_ctl_errs.push(err)
+                        }
+                    }
+                }
+            }
+        }
+        let want = ds.pipeline.pending_capture_count() > 0u64
+        if !want {
+            for ci in 0u64..ds.staged_ctl_cmds.len() {
+                if ds.staged_ctl_cmds[ci] is .Screenshot || ds.staged_ctl_cmds[ci] is .ScreenshotTo { .. } {
+                    want = true
+                    break
+                }
+            }
+        }
+        if !want {
+            if ds.pipeline.capture_schedule is .Some(sched) {
+                let next_frame = std.u64.saturating_add(ds.pipeline.limits.frames_presented(), 1u64)
+                want = sched.matches(next_frame)
+            }
+        }
+        slot = .Some(move ds)
+        want
+    }
+}
+
 priv fn record_runner_present_ex(
     h: RunnerHandle,
     api: port_loader_diag.PresentApi,
@@ -552,7 +673,35 @@ priv fn record_runner_present_ex(
                 height
                 sync_interval
             }
-            let out = ds.pipeline.on_present(ev)
+            let out = if ds.staged_ctl_polled {
+                let had_cmd = ds.staged_had_cmd
+                let cmds = std.mem.replace(mut ds.staged_ctl_cmds, [])
+                let errs = std.mem.replace(mut ds.staged_ctl_errs, [])
+                ds.staged_ctl_polled = false
+                ds.staged_had_cmd = false
+                let pure_out = ds.pipeline.on_present_pure(ev, cmds.view_of())
+                if !errs.is_empty() {
+                    ds.pipeline.live_ctl.last_error = errs[errs.len() - 1u64].message()
+                }
+                if ds.pipeline.control_dir is .Some(cd)
+                    && ds.pipeline.live_ctl.should_write_status(had_cmd, pure_out.frame)
+                {
+                    let status = ds.pipeline.live_ctl.build_status(
+                        ds.pipeline.pid,
+                        ev.hwnd,
+                        ev.api.as_str(),
+                        pure_out.frame,
+                        ev.width,
+                        ev.height,
+                        ev.now_ns,
+                        ds.pipeline.pending_capture_count(),
+                    )
+                    let _ = (try cd.write_status(status)).is_ok()
+                }
+                move pure_out
+            } else {
+                ds.pipeline.on_present(ev)
+            }
             let ex: Option<(u8, str)> = if out.should_exit {
                 let r = out.stop_reason.as_str()
                 let label = if r.is_empty() { "present_exit" } else { r }

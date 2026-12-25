@@ -349,6 +349,7 @@ priv struct MoltenVkState {
     pub physical_owners: Map<u64, u64>
     pub devices: Map<u64, MvkDeviceEntry>
     pub queue_owners: Map<u64, u64>
+    pub queue_families: Map<u64, u32>
     pub cmd_owners: Map<u64, MvkCmdBufOwner>
     pub shaders: MvkShaderState
     pub surfaces: Map<u64, MvkSurfaceMeta>
@@ -366,6 +367,7 @@ priv fn MoltenVkState.new(move driver: MoltenVkDriver) -> MoltenVkState needs { 
         physical_owners: Map.new()
         devices: Map.new()
         queue_owners: Map.new()
+        queue_families: Map.new()
         cmd_owners: Map.new()
         shaders: mvk_shader_state_default_off()
         surfaces: Map.new()
@@ -1030,6 +1032,7 @@ priv fn mvk_handle_destroy_device(mut mvk: MoltenVkState, device: u64) needs { M
     }
     for i in 0u64..drop_q.len() {
         let _ = mvk.queue_owners.remove(drop_q[i])
+        let _ = mvk.queue_families.remove(drop_q[i])
     }
     let ckeys = mvk.cmd_owners.keys_view()
     let drop_c: Vec<u64> = []
@@ -1272,10 +1275,16 @@ priv fn mvk_dispatch_slot(
     } else if slot == 29u64 && v3 != 0u64 {
         if (try rd_u64_checked(v3)) is .Ok(q) && q != 0u64 {
             mvk.queue_owners.insert(q, v0)
+            mvk.queue_families.insert(q, (v1 & 0xFFFF_FFFFu64).to_u32())
         }
     } else if slot == 154u64 && v2 != 0u64 {
         if (try rd_u64_checked(v2)) is .Ok(q) && q != 0u64 {
             mvk.queue_owners.insert(q, v0)
+            if v1 != 0u64 && guest_range_ok(v1, 24u64) {
+                if (try rd_u32_checked(v1 + 20u64)) is .Ok(qf) {
+                    mvk.queue_families.insert(q, qf)
+                }
+            }
         }
     } else if slot == 105u64 && out_ret == 0u64 && v1 != 0u64 && v2 != 0u64 {
         if guest_range_ok(v1, 32u64) {
@@ -1336,4 +1345,33 @@ pub fn dispatch_va_with_mvk(
             .Some(ret)
         }
     }
+}
+
+/// Dispatch `vkQueuePresentKHR` (slot `115`), optionally capturing the primary
+/// swapchain image via `vkCmdCopyImageToBuffer` before calling `vkQueuePresentKHR`
+/// when running on the MoltenVK backend and `want_capture` is `true`.
+pub fn dispatch_present_with_capture(
+    mut st: VulkanBridgeState,
+    va: u64,
+    a: Win64Args,
+    want_capture: bool,
+) -> (Option<u64>, Option<MoltenVkCapturedFrame>) needs {
+    vulkan_resources.GpuSys,
+    port_guest_mem.GuestMemSys,
+    Win32SurfaceHook,
+    MoltenVkSys,
+} {
+    if !want_capture || st.backend_kind != .MoltenVk || !st.is_vulkan_va(va) {
+        return (dispatch_va_with_mvk(mut st, va, a), .None)
+    }
+    let slot = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if slot != 115u64 {
+        return (dispatch_va_with_mvk(mut st, va, a), .None)
+    }
+    let .Some(mvk) = std.mem.take(mut st.mvk) else {
+        return (.Some(mvk_incompatible_ret_for_slot(slot)), .None)
+    }
+    let (ret, frame) = mvk_capture_and_present(mut mvk, a.rcx, a.rdx, true)
+    st.mvk = .Some(move mvk)
+    (.Some(ret), move frame)
 }

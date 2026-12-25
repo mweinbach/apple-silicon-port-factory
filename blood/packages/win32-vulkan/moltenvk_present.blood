@@ -117,3 +117,147 @@ priv fn mvk_record_present(
         usage: sc.usage
     })
 }
+
+priv const MVK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1u32
+priv const MVK_MAX_CAPTURE_DIM: u32 = 16_384u32
+priv const MVK_MAX_CAPTURE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Tightly packed raw pixel bytes read back from a MoltenVK swapchain image
+/// immediately before `vkQueuePresentKHR` (in the swapchain's native `VkFormat`).
+pub struct MoltenVkCapturedFrame {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub pixels: Vec<u8>
+}
+
+/// Bytes per pixel for Vulkan swapchain formats supported by pre-present capture.
+pub fn mvk_capture_format_bpp(format: u32) -> Option<u64> {
+    match format {
+        37u32 | 43u32 | 44u32 | 50u32 | 64u32 => .Some(4u64)
+        97u32 => .Some(8u64)
+        _ => .None
+    }
+}
+
+priv fn mvk_capture_and_present(
+    mut mvk: MoltenVkState,
+    queue: u64,
+    present_info_va: u64,
+    want_capture: bool,
+) -> (u64, Option<MoltenVkCapturedFrame>) needs { port_guest_mem.GuestMemSys, MoltenVkSys } {
+    if queue == 0u64 || present_info_va == 0u64 || !guest_range_ok(present_info_va, 64u64) {
+        return (vk_ret(vulkan_types.VK_ERROR_INITIALIZATION_FAILED), .None)
+    }
+    let present_fn = match mvk_resolve_for_call(mut mvk, 115u64, queue) {
+        .Ok(p) => p
+        .Err(code) => return (vk_ret(code), .None)
+    }
+    let fns: [u64; 21] = [0u64; 21]
+    let cap_en: u32 = 0u32
+    let device: u64 = 0u64
+    let phys_dev: u64 = 0u64
+    let queue_family: u32 = 0u32
+    let swapchain: u64 = 0u64
+    let image_index: u32 = 0u32
+    let image: u64 = 0u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let format: u32 = 0u32
+    let byte_len: u64 = 0u64
+    let pixels: Vec<u8> = Vec.zeroed_u8(1u64)
+
+    if want_capture {
+        let sc_cnt = (try rd_u32_checked(present_info_va + 32u64)).ok() ?? 0u32
+        let p_scs = (try rd_u64_checked(present_info_va + 40u64)).ok() ?? 0u64
+        let p_idxs = (try rd_u64_checked(present_info_va + 48u64)).ok() ?? 0u64
+        if sc_cnt > 0u32 && p_scs != 0u64 && p_idxs != 0u64 {
+            let sc_h = (try rd_u64_checked(p_scs)).ok() ?? 0u64
+            let idx = (try rd_u32_checked(p_idxs)).ok() ?? 0u32
+            let meta_opt: Option<(u64, u64, u32, u32, u32, u32)> = match mvk.swapchains.get_view(sc_h) {
+                .Some(sc) => {
+                    let img_h = if idx.to_u64() < sc.images.len() { sc.images[idx.to_u64()] } else { 0u64 }
+                    .Some((sc.device, img_h, sc.format, sc.width, sc.height, sc.usage))
+                }
+                .None => .None
+            }
+            if meta_opt is .Some((dev, img_h, fmt, w, h, usage))
+                && w > 0u32 && h > 0u32 && w <= MVK_MAX_CAPTURE_DIM && h <= MVK_MAX_CAPTURE_DIM
+                && (usage & MVK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u32
+            {
+                if mvk_capture_format_bpp(fmt) is .Some(bpp) {
+                    let wait_cnt = (try rd_u32_checked(present_info_va + 16u64)).ok() ?? 0u32
+                    let p_waits = (try rd_u64_checked(present_info_va + 24u64)).ok() ?? 0u64
+                    let waits_ok = wait_cnt == 0u32 || p_waits == 0u64
+                        || (wait_cnt <= 4096u32 && (try check_guest_array(p_waits, wait_cnt.to_u64(), 8u64)).is_ok())
+                    let total = w.to_u64() * h.to_u64() * bpp
+                    let dev_pd = match mvk.devices.get_view(dev) {
+                        .Some(de) => (de.instance, de.physical_device)
+                        .None => (0u64, 0u64)
+                    }
+                    if waits_ok && total > 0u64 && total <= MVK_MAX_CAPTURE_BYTES && dev_pd.1 != 0u64 {
+                        let p_mp = (mvk_resolve_instance(mut mvk, dev_pd.0, 11u64)).ok() ?? 0u64
+                        fns[0] = if p_mp != 0u64 { p_mp } else { mvk.driver.dlsym("vkGetPhysicalDeviceMemoryProperties") }
+                        fns[1] = (mvk_resolve_device(mut mvk, dev, 42u64)).ok() ?? 0u64
+                        fns[2] = (mvk_resolve_device(mut mvk, dev, 43u64)).ok() ?? 0u64
+                        fns[3] = (mvk_resolve_device(mut mvk, dev, 44u64)).ok() ?? 0u64
+                        fns[4] = (mvk_resolve_device(mut mvk, dev, 33u64)).ok() ?? 0u64
+                        fns[5] = (mvk_resolve_device(mut mvk, dev, 34u64)).ok() ?? 0u64
+                        fns[6] = (mvk_resolve_device(mut mvk, dev, 47u64)).ok() ?? 0u64
+                        fns[7] = (mvk_resolve_device(mut mvk, dev, 35u64)).ok() ?? 0u64
+                        fns[8] = (mvk_resolve_device(mut mvk, dev, 37u64)).ok() ?? 0u64
+                        fns[9] = (mvk_resolve_device(mut mvk, dev, 102u64)).ok() ?? 0u64
+                        fns[10] = (mvk_resolve_device(mut mvk, dev, 103u64)).ok() ?? 0u64
+                        fns[11] = (mvk_resolve_device(mut mvk, dev, 105u64)).ok() ?? 0u64
+                        fns[12] = (mvk_resolve_device(mut mvk, dev, 107u64)).ok() ?? 0u64
+                        fns[13] = (mvk_resolve_device(mut mvk, dev, 108u64)).ok() ?? 0u64
+                        fns[14] = (mvk_resolve_device(mut mvk, dev, 145u64)).ok() ?? 0u64
+                        fns[15] = (mvk_resolve_device(mut mvk, dev, 139u64)).ok() ?? 0u64
+                        fns[16] = (mvk_resolve_device(mut mvk, dev, 74u64)).ok() ?? 0u64
+                        fns[17] = (mvk_resolve_device(mut mvk, dev, 75u64)).ok() ?? 0u64
+                        fns[18] = (mvk_resolve_device(mut mvk, dev, 78u64)).ok() ?? 0u64
+                        fns[19] = (mvk_resolve_device(mut mvk, dev, 31u64)).ok() ?? 0u64
+                        fns[20] = (mvk_resolve_device(mut mvk, dev, 112u64)).ok() ?? 0u64
+                        let have_all = for fi in 0u64..20u64 {
+                            if fns[fi] == 0u64 { break false }
+                        } else {
+                            img_h != 0u64 || fns[20] != 0u64
+                        }
+                        if have_all {
+                            device = dev
+                            phys_dev = dev_pd.1
+                            queue_family = mvk.queue_families.lookup(queue) ?? 0u32
+                            swapchain = sc_h
+                            image_index = idx
+                            image = img_h
+                            width = w
+                            height = h
+                            format = fmt
+                            byte_len = total
+                            pixels = Vec.zeroed_u8(total)
+                            cap_en = 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let present_rc: i32 = vulkan_types.VK_ERROR_INITIALIZATION_FAILED
+    let out_cap = pixels.len()
+    let cap_ok = MoltenVkSys.capture_and_present_raw(
+        present_fn, fns, cap_en, device, phys_dev, queue, queue_family,
+        swapchain, image_index, image, width, height, byte_len, present_info_va,
+        mut pixels, out_cap, mut present_rc,
+    )
+    let out_ret = vk_ret(present_rc)
+    if out_ret == 0u64 || out_ret == vulkan_types.VK_SUBOPTIMAL_KHR.cast_unsigned().to_u64() {
+        mvk_record_present(mut mvk, queue, present_info_va)
+    }
+    let frame: Option<MoltenVkCapturedFrame> = if cap_en != 0u32 && cap_ok != 0i32 {
+        .Some(MoltenVkCapturedFrame { width, height, format, pixels: move pixels })
+    } else {
+        .None
+    }
+    (out_ret, move frame)
+}

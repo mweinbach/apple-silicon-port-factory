@@ -737,12 +737,14 @@ test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv imp
         let msvcp = win32_msvcp.MsvcpState.default_new()?
         defer msvcp.destroy()
         let msvcp_data = win32_msvcp.msvcp_data_exports(msvcp)
-        let _ = register_builtin_bands_full(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), sdk_pg.va())?
+        let w2 = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut w2)
+        assert create_w45_shards(pa_range, mut w2)
+        let ext_skip = ext_band_skip_flags_from_mask(w2.shard_loaded_mask)
+        let _ = register_builtin_bands_full_with_skip(mut mapper.registry, fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), sdk_pg.va(), ext_skip)?
         let _ = win32_msvcp.register_msvcp_all_exports(mut mapper.registry, mut msvcp)
         let w1 = create_and_register_w1(pa_range, mut mapper.registry, mut crt_opt, crt_data.view_of(), msvcp_data.view_of(), 0u64, 4u32)
         defer destroy_w1_init_bundle(mut w1)
-        let w2 = empty_w2_init_bundle()
-        defer destroy_w2_init_bundle(mut w2)
         init_and_register_w_direct(pa_range, mut mapper.registry, mut w2)
         assert init_and_register_w45(pa_range, mut mapper.registry, mut w2)
         let _ = load_registry_tsv_tables(mut mapper.registry, .None, false)
@@ -761,6 +763,15 @@ test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv imp
             }
             assert (va & W2_PREFIX_MASK) == W2_PREFIX_VAL
             assert resolve_dispatch_va(va) is .Some(.WShard(_, _))
+        }
+        // 15 mscoree.dll replacement exports route into `win32-shard-dotnet` (`0x82`, +0x2_0000).
+        for msym in ["CLRCreateInstance", "GetRealProcAddress", "LoadLibraryShim", "StrongNameErrorInfo", "_CorExeMain"] {
+            let .FnPtr(mva) = mapper.registry.resolve_name("mscoree.dll", msym)? else {
+                assert false
+                return
+            }
+            assert mva >= 0xFFFF_4000_8202_0000u64 && mva < 0xFFFF_4000_8203_0000u64
+            assert resolve_dispatch_va(mva) is .Some(.WShard(WSHARD_DOTNET, _))
         }
 
         // XInput UAP ordinals (#2=XInputEnable, #7=XInputGetState, no #100) and ws2_32!getsockopt #1142.
@@ -854,7 +865,7 @@ test "40 T3 overlap replacements, XInput/ws2_32 ordinals, and win32_apis.tsv imp
         assert ord_distinct_va == 2u64
 
         // Verify zero duplicate ordinals and zero `#`-prefixed names across all synthesized PE EATs.
-        let lists = build_builtin_export_lists(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), sdk_pg.va(), true)
+        let lists = build_builtin_export_lists_with_skip(fmode_va, msvcp.byte_reverse_table(), crt_data.view_of(), msvcp_data.view_of(), sdk_pg.va(), true, ext_skip)
         append_w1_mapper_exports(mut lists, mapper.registry, w1.data_entries.view_of(), pa_range)
         append_w_direct_mapper_exports(mut lists, mapper.registry, w2.direct_data_entries.view_of(), pa_range)
         append_w45_mapper_exports(mut lists, mapper.registry, w2.shard_exports.view_of(), pa_range)
