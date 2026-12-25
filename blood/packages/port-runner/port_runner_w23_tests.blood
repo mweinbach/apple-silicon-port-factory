@@ -279,3 +279,332 @@ test "w23_static_aot_forced_base_hint" {
         assert find_static_aot_forced_base("sampledyn64.dll", b"not-pe", AotLoadPolicy {}).is_none()
     }
 }
+
+priv fn w23_find_env(pairs: [(str, str)], key: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+test "w23_port_shader_build_forwarded_in_vulkan_env" {
+    let vars_set: Vec<(str, str)> = [
+        ("PORT_VULKAN_SHADER_MODE", "cache-only"),
+        ("PORT_SHADER_BUILD", "  build-abc-123  "),
+    ]
+    let env_set = provide { SteamSnapshotEnv(move vars_set) } {
+        RunnerEnv.from_host()
+    }
+    assert w23_find_env(env_set.vulkan_env.view_of(), "PORT_VULKAN_SHADER_MODE") == .Some("cache-only")
+    assert w23_find_env(env_set.vulkan_env.view_of(), "PORT_SHADER_BUILD") == .Some("build-abc-123")
+
+    let vars_blank: Vec<(str, str)> = [("PORT_SHADER_BUILD", "   ")]
+    let env_blank = provide { SteamSnapshotEnv(move vars_blank) } {
+        RunnerEnv.from_host()
+    }
+    assert w23_find_env(env_blank.vulkan_env.view_of(), "PORT_SHADER_BUILD").is_none()
+
+    let vars_empty: Vec<(str, str)> = []
+    let env_empty = provide { SteamSnapshotEnv(move vars_empty) } {
+        RunnerEnv.from_host()
+    }
+    assert w23_find_env(env_empty.vulkan_env.view_of(), "PORT_SHADER_BUILD").is_none()
+}
+
+test "w23_wait_single_on_nt_state_process_handle" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        port_wave_abi.WaveHostSys,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w23-proc-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            assert false
+            return
+        }
+        let .Ok(proc_h) = win32_ntdll.nt_open_current_process_handle(mut nt, 0x1234u32, true) else {
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            assert false
+            return
+        }
+        assert nt.handles.kind_of(proc_h) == .Some(.Process)
+        let (p_live, tid_live) = wait_single_on_nt_state(nt, 0u64, 0u64, proc_h, 0u64)
+        assert p_live == .Busy && !tid_live
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+
+        let hpage = port_guest_mem.vm_alloc(0u64, 0x1000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(hpage, 0x1000u64)).is_ok() }
+        port_guest_mem.GuestMemSys.wr_u64(hpage, proc_h)
+
+        provide { RunnerEventSignaler(share_runner_handle(h)) } {
+            assert wait_single_unlocked(h, proc_h, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
+            assert wait_multiple_unlocked(h, 1u32, hpage, 0u32, 0u32, 0u32) == .Done(WAIT_TIMEOUT_U32)
+
+            let .Some(nt2) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                assert false
+                return
+            }
+            nt2.exit_code = .Some(0u32)
+            let (p_done, tid_done) = wait_single_on_nt_state(nt2, 0u64, 0u64, proc_h, 0u64)
+            assert p_done == .Ready(0u32) && !tid_done
+            put_slot_with(h, SLOT_NT, move nt2) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+
+            assert wait_single_unlocked(h, proc_h, 0u32, 0u32) == .Done(0u32)
+            assert wait_multiple_unlocked(h, 1u32, hpage, 0u32, 0u32, 0u32) == .Done(0u32)
+
+            let .Some(nt3) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                assert false
+                return
+            }
+            assert win32_ntdll.nt_close(mut nt3, proc_h) == 0i32
+            put_slot_with(h, SLOT_NT, move nt3) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            assert wait_single_unlocked(h, proc_h, 0u32, 0u32) == .Done(WAIT_FAILED_U32)
+        }
+    }
+}
+
+test "w23_suspended_thread_context_roundtrip_and_resume" {
+    assert resolve_dispatch_va(W45_SET_THREAD_CONTEXT_VA) == .Some(.WShard(WSHARD_KERNEL, W45_SET_THREAD_CONTEXT_VA))
+    assert resolve_dispatch_va(W45_NT_GET_CONTEXT_THREAD_VA) == .Some(.WShard(WSHARD_NTDLL, W45_NT_GET_CONTEXT_THREAD_VA))
+    assert resolve_dispatch_va(W45_NT_SET_CONTEXT_THREAD_VA) == .Some(.WShard(WSHARD_NTDLL, W45_NT_SET_CONTEXT_THREAD_VA))
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        port_wave_abi.WaveHostSys,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w23-ctx-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(2_000_000u64), .Some(10u64), std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let page = port_guest_mem.vm_alloc(0u64, 0x4000u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 0x4000u64)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(page, 0x4000u64)
+        let ctx_va = page
+        let stack_limit: u64 = 0x1_0000_0000u64
+        let stack_base: u64 = 0x1_0020_0000u64
+        let init_rsp: u64 = stack_base - SUSPENDED_INIT_FRAME_BYTES
+        let orig_fn: u64 = 0x1_4000_1000u64
+        let new_fn: u64 = 0x1_4000_2000u64
+
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { assert false; return }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            assert false
+            return
+        }
+        let done_ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+        let resume_ev = win32_kernel32.create_event_w(mut k32, mut nt, 0u64, 1u32, 0u32, 0u64)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+
+        let th = THREAD_HANDLE_TAG | 0x101u64
+        with_meta(h) { mut m =>
+            m.threads.insert(th, GuestThreadInfo {
+                done_event: done_ev
+                resume_event: resume_ev
+                tid: 42u32
+                suspend_count: 1u32
+                refcount: 1u32
+                exited: false
+                exit_code: STILL_ACTIVE_U32
+                closed: false
+                sync_done: 1u8
+            })
+            m.thread_contexts.insert(th, GuestThreadContextState {
+                stack_limit
+                stack_base
+                teb_va: 0u64
+                ready: true
+                modified: false
+                ctx_bytes: make_initial_thread_context_bytes(orig_fn, 0x1111_2222_3333_4444u64, init_rsp)
+            })
+        }
+
+        // Control|Integer reads initial RIP/RCX/RSP while preserving unrequested MxCsr sentinel.
+        let probe = win32_abi_core.Context.zeroed()
+        probe.context_flags = win32_abi_core.CONTEXT_CONTROL | win32_abi_core.CONTEXT_INTEGER
+        probe.mx_csr = 0xDEAD_BEEFu32
+        x86_eh.write_context_raw(ctx_va, probe)?
+        assert get_guest_thread_context_nt(h, th, ctx_va) == 0i32
+        let got = x86_eh.read_context_raw(ctx_va)?
+        assert got.context_flags == (win32_abi_core.CONTEXT_CONTROL | win32_abi_core.CONTEXT_INTEGER)
+        assert got.rip == orig_fn && got.gpr[win32_abi_core.RCX] == 0x1111_2222_3333_4444u64
+        assert got.gpr[win32_abi_core.RSP] == init_rsp && got.mx_csr == 0xDEAD_BEEFu32
+
+        // Unsupported CONTEXT_XSTATE bit must be cleared in the returned flags.
+        let xprobe = win32_abi_core.Context.zeroed()
+        xprobe.context_flags = win32_abi_core.CONTEXT_CONTROL | win32_abi_core.CONTEXT_XSTATE
+        x86_eh.write_context_raw(ctx_va, xprobe)?
+        assert get_guest_thread_context_nt(h, th, ctx_va) == 0i32
+        assert x86_eh.read_context_raw(ctx_va)?.context_flags == win32_abi_core.CONTEXT_CONTROL
+
+        // Non-0x39 handles bypass the WShard intercept; 0x39 handles route through it.
+        assert try_dispatch_thread_ctx_wshard(h, WSHARD_KERNEL, W45_SET_THREAD_CONTEXT_VA, win32_kernel32.CURRENT_THREAD_HANDLE, ctx_va).is_none()
+        assert try_dispatch_thread_ctx_wshard(h, WSHARD_NTDLL, W45_NT_GET_CONTEXT_THREAD_VA, th, ctx_va) is .Some(.Continue { rax: 0u64 })
+
+        // Full update via W45_SET_THREAD_CONTEXT_VA, followed by INTEGER-only update preserving RIP/RSP.
+        let new_rsp = (init_rsp - 0x40000u64) & (std.u64.MAX ^ 0xFu64)
+        let upd = win32_abi_core.Context.zeroed()
+        upd.context_flags = win32_abi_core.CONTEXT_FULL
+        upd.rip = new_fn
+        upd.gpr[win32_abi_core.RSP] = new_rsp
+        upd.gpr[win32_abi_core.RAX] = 0xAAAA_BBBB_CCCC_DDDDu64
+        upd.gpr[win32_abi_core.RCX] = 0x1234_5678u64
+        upd.gpr[win32_abi_core.RDI] = 0x99u64
+        upd.gpr[win32_abi_core.R12] = 0xFACE_B00Cu64
+        upd.mx_csr = 0x3F80u32
+        upd.eflags = 0x0244u32
+        upd.set_xmm(0u64, win32_abi_core.M128A.from_parts(0x1122u64, 0x3344u64))
+        x86_eh.write_context_raw(ctx_va, upd)?
+        assert try_dispatch_thread_ctx_wshard(h, WSHARD_KERNEL, W45_SET_THREAD_CONTEXT_VA, th, ctx_va) is .Some(.Continue { rax: 1u64 })
+
+        let int_only = win32_abi_core.Context.zeroed()
+        int_only.context_flags = win32_abi_core.CONTEXT_INTEGER
+        int_only.gpr[win32_abi_core.RAX] = 0xAAAA_BBBB_CCCC_DDDDu64
+        int_only.gpr[win32_abi_core.RCX] = 0x1234_5678u64
+        int_only.gpr[win32_abi_core.RDI] = 0x7777u64
+        int_only.gpr[win32_abi_core.R12] = 0xFACE_B00Cu64
+        int_only.rip = 0x5678u64
+        int_only.gpr[win32_abi_core.RSP] = 0x1234u64
+        x86_eh.write_context_raw(ctx_va, int_only)?
+        assert try_dispatch_thread_ctx_wshard(h, WSHARD_NTDLL, W45_NT_SET_CONTEXT_THREAD_VA, th, ctx_va) is .Some(.Continue { rax: 0u64 })
+
+        // Unmapped buffer rejection and nested suspend/resume count.
+        assert get_guest_thread_context_nt(h, th, 0x1000u64) == win32_ntdll.STATUS_ACCESS_VIOLATION
+        assert set_guest_thread_context_nt(h, th, 0x1000u64) == win32_ntdll.STATUS_ACCESS_VIOLATION
+        assert suspend_guest_thread(h, th) == 1u32
+        assert resume_guest_thread(h, th) == 2u32
+        assert get_guest_thread_context_nt(h, th, ctx_va) == 0i32
+        assert resume_guest_thread(h, th) == 1u32
+
+        // Wait-and-take returns modified bytes once resumed, and apply_suspended_context_bytes_to_cpu applies all fields.
+        let (taken, sl, ok) = provide { RunnerEventSignaler(share_runner_handle(h)) } {
+            wait_and_take_suspended_context(h, th, resume_ev)
+        }
+        assert ok && sl == stack_limit && taken.len() == win32_abi_core.CONTEXT_SIZE
+        let cpu = x86_cpu.Cpu.new()
+        apply_suspended_context_bytes_to_cpu(mut cpu, taken.view_of())
+        assert cpu.rip == new_fn && cpu.gpr[x86_cpu.GPR_RSP] == new_rsp
+        assert cpu.gpr[x86_cpu.GPR_RAX] == 0xAAAA_BBBB_CCCC_DDDDu64
+        assert cpu.gpr[x86_cpu.GPR_RCX] == 0x1234_5678u64
+        assert cpu.gpr[x86_cpu.GPR_RDI] == 0x7777u64
+        assert cpu.gpr[x86_cpu.GPR_R12] == 0xFACE_B00Cu64
+        assert cpu.mxcsr() == 0x3F80u32 && (cpu.rflags() & 0x0246u32) == 0x0246u32
+        let (x0_lo, x0_hi) = cpu.xmm_get(0u8)
+        assert x0_lo == 0x1122u64 && x0_hi == 0x3344u64
+
+        // Running, exited, closed, invalid, and null-pointer checks.
+        assert get_guest_thread_context_nt(h, th, ctx_va) == win32_ntdll.STATUS_NOT_SUPPORTED
+        assert set_guest_thread_context_nt(h, th, ctx_va) == win32_ntdll.STATUS_NOT_SUPPORTED
+        assert suspend_guest_thread(h, th) == SUSPEND_FAILED_U32
+        assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_NOT_SUPPORTED
+        finish_guest_thread(h, th, done_ev, 0u32)
+        assert get_guest_thread_context_nt(h, th, ctx_va) == win32_ntdll.STATUS_ACCESS_DENIED
+        assert set_guest_thread_context_nt(h, th, ctx_va) == win32_ntdll.STATUS_ACCESS_DENIED
+        assert get_guest_thread_context_nt(h, th, 0u64) == win32_ntdll.STATUS_INVALID_PARAMETER
+        assert set_guest_thread_context_nt(h, th, 0u64) == win32_ntdll.STATUS_INVALID_PARAMETER
+        assert close_thread_handle(h, th) == 1u32
+        assert get_guest_thread_context_nt(h, th, ctx_va) == win32_ntdll.STATUS_INVALID_HANDLE
+        assert get_guest_thread_context_nt(h, THREAD_HANDLE_TAG | 0xDEADu64, ctx_va) == win32_ntdll.STATUS_INVALID_HANDLE
+
+        // Unmodified thread context yields empty bytes; explicit MxCsr=0 is preserved on apply.
+        let zero_mx = Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE)
+        ctx_wr_u32(mut zero_mx.view_of_mut(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS, win32_abi_core.CONTEXT_FLOATING_POINT)
+        let dst_mx = make_initial_thread_context_bytes(orig_fn, 0u64, init_rsp)
+        let _ = merge_context_bytes_by_flags(mut dst_mx.view_of_mut(), zero_mx.view_of(), win32_abi_core.CONTEXT_FLOATING_POINT, true)
+        apply_suspended_context_bytes_to_cpu(mut cpu, dst_mx.view_of())
+        assert cpu.mxcsr() == 0u32
+
+        // Abort/exit while still suspended yields resumed_ok=false and clears stored context.
+        let th_ab = THREAD_HANDLE_TAG | 0x102u64
+        with_meta(h) { mut m =>
+            m.threads.insert(th_ab, GuestThreadInfo {
+                done_event: 0u64
+                resume_event: 1u64
+                tid: 43u32
+                suspend_count: 1u32
+                refcount: 1u32
+                exited: false
+                exit_code: STILL_ACTIVE_U32
+                closed: false
+                sync_done: 1u8
+            })
+            m.thread_contexts.insert(th_ab, GuestThreadContextState {
+                stack_limit
+                stack_base
+                teb_va: 0u64
+                ready: true
+                modified: true
+                ctx_bytes: make_initial_thread_context_bytes(orig_fn, 0u64, init_rsp)
+            })
+        }
+        mark_process_exiting(h)
+        let (ab_bytes, _, ab_ok) = provide { RunnerEventSignaler(share_runner_handle(h)) } {
+            wait_and_take_suspended_context(h, th_ab, 1u64)
+        }
+        assert !ab_ok && ab_bytes.is_empty()
+        assert with_meta(h) { mut m => !m.thread_contexts.contains(th_ab) }
+        assert close_thread_handle(h, th_ab) == 1u32
+    }
+}

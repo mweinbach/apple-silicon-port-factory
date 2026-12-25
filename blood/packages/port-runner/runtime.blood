@@ -40,6 +40,10 @@ priv const PKT_OUT_C: u64 = 0x50u64
 priv const PKT_OUT_D: u64 = 0x58u64
 priv const PKT_MODE: u64 = 0x60u64
 priv const PKT_CPU_COUNT: u64 = 0x68u64
+priv const W45_SET_THREAD_CONTEXT_VA: u64 = 0xFFFF_4000_2300_0BB0u64
+priv const W45_NT_GET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_0390u64
+priv const W45_NT_SET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_04F0u64
+
 priv const PKT_MODE_BURST: u64 = 0u64
 priv const PKT_MODE_SETUP_FRAME: u64 = 1u64
 
@@ -1176,6 +1180,7 @@ priv struct SharedMeta {
     eh_fault_depth: Map<u64, u32>
     eh_unhandled_active: Set<u64>
     threads: Map<u64, GuestThreadInfo>
+    thread_contexts: Map<u64, GuestThreadContextState>
     next_thread_seq: u64
     next_tid: u32
     disabled_thread_notify: Set<u64>
@@ -2800,6 +2805,52 @@ priv fn apply_context_to_cpu(mut cpu: x86_cpu.Cpu, ctx: win32_abi_core.Context) 
         let hi = std.bytes.load_u64_le(ctx.flt_save, off + 8u64)
         cpu.xmm_set(i, lo, hi)
     }
+}
+
+priv fn apply_suspended_context_bytes_to_cpu(mut cpu: x86_cpu.Cpu, buf: [u8]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        cpu.gpr[i] = std.bytes.load_u64_le(buf, win32_abi_core.CTX_OFF_GPR + i * 8u64)
+        i += 1u64
+    }
+    cpu.rip = std.bytes.load_u64_le(buf, win32_abi_core.CTX_OFF_RIP)
+    cpu.set_mxcsr(std.bytes.load_u32_le(buf, win32_abi_core.CTX_OFF_MX_CSR))
+    cpu.set_rflags(std.bytes.load_u32_le(buf, win32_abi_core.CTX_OFF_EFLAGS) | 0x2u32)
+    let x: u8 = 0u8
+    while x < 16u8 {
+        let off = win32_abi_core.CTX_OFF_XMM0 + x.to_u64() * 16u64
+        let lo = std.bytes.load_u64_le(buf, off)
+        let hi = std.bytes.load_u64_le(buf, off + 8u64)
+        cpu.xmm_set(x, lo, hi)
+        x += 1u8
+    }
+}
+
+priv fn try_dispatch_thread_ctx_wshard(
+    h: RunnerHandle,
+    sid: u8,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+) -> Option<DispatchAction> needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if !is_thread_handle(rcx) {
+        return .None
+    }
+    if sid == WSHARD_KERNEL && va == W45_SET_THREAD_CONTEXT_VA {
+        let st = set_guest_thread_context_nt(h, rcx, rdx)
+        if st == 0i32 {
+            return .Some(.Continue { rax: 1u64 })
+        }
+        set_last_error_from_ntstatus(st)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    if sid == WSHARD_NTDLL && va == W45_NT_GET_CONTEXT_THREAD_VA {
+        return .Some(.Continue { rax: get_guest_thread_context_nt(h, rcx, rdx).cast_unsigned().to_u64() })
+    }
+    if sid == WSHARD_NTDLL && va == W45_NT_SET_CONTEXT_THREAD_VA {
+        return .Some(.Continue { rax: set_guest_thread_context_nt(h, rcx, rdx).cast_unsigned().to_u64() })
+    }
+    .None
 }
 
 priv fn apply_unwind_target(
@@ -4874,6 +4925,17 @@ priv fn dispatch_kernel32_call_body(
         if is_thread_handle(th) {
             return .Continue { rax: resume_guest_thread(h, th).to_u64() }
         }
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_SUSPEND_THREAD && is_thread_handle(args.arg(0u64)) {
+        return .Continue { rax: suspend_guest_thread(h, args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_GET_THREAD_CONTEXT && is_thread_handle(args.arg(0u64)) {
+        let st = get_guest_thread_context_nt(h, args.arg(0u64), args.arg(1u64))
+        if st == 0i32 {
+            return .Continue { rax: 1u64 }
+        }
+        set_last_error_from_ntstatus(st)
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_OPEN_THREAD {
@@ -7084,6 +7146,10 @@ priv fn dispatch_host_call(
                 dispatch_runner_synth(h, slot, rcx, rdx, r8, r9, mut cpu)
             }
         }
+        .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
+            .Some(act) => act
+            .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+        }
         other => dispatch_ext_target(h, ext_v, other, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
     }
 
@@ -8820,6 +8886,7 @@ priv fn run_guest_call_jit(
     ctx_addr: u64,
     cpu_addr: u64,
     x87_addr: u64,
+    entered_init: bool,
 ) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
     let saved_tls = x86_exec.SavedTls.capture()
     let init_tf = get_thread_frame(h)
@@ -8834,7 +8901,7 @@ priv fn run_guest_call_jit(
         set_thread_active_rsp(h, prev_rsp)
     }
 
-    let entered = false
+    let entered = entered_init
     let init_args_opt: Option<x86_exec.GuestArgs> = .Some(move args)
     let avx_addr = x87_addr + (BP_OFF_AVX512 - BP_OFF_X87)
     let subpage_tmp = x87_addr + (BP_OFF_SUBPAGE_TMP - BP_OFF_X87)
@@ -9782,6 +9849,28 @@ priv fn run_guest_call_ext(
     entry_rip: u64,
     move args: x86_exec.GuestArgs,
 ) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    run_guest_call_ext_inner(h, ext_v, mut cpu, entry_rip, move args, false, 0u64)
+}
+
+priv fn run_guest_resumed_ext(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    restore_rsp: u64,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
+    let entry_rip = cpu.rip
+    run_guest_call_ext_inner(h, ext_v, mut cpu, entry_rip, x86_exec.GuestArgs.empty(), true, restore_rsp)
+}
+
+priv fn run_guest_call_ext_inner(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    entry_rip: u64,
+    move args: x86_exec.GuestArgs,
+    preserve_cpu: bool,
+    restore_rsp: u64,
+) -> GuestCallResult needs { RunnerHostServices, RunnerBaseLayers } {
     let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
     if entry_rip == 0u64 {
         emit_stderr_line("error: failed to build Win64 frame: null entry")
@@ -9791,7 +9880,7 @@ priv fn run_guest_call_ext(
     let tf = get_thread_frame(h)
     let stack_limit = tf.stack_limit
     let stack_base = tf.stack_base
-    if validate_win64_frame_bounds(cpu.gpr[x86_cpu.GPR_RSP], n_stack, stack_limit, stack_base).is_none() {
+    if !preserve_cpu && validate_win64_frame_bounds(cpu.gpr[x86_cpu.GPR_RSP], n_stack, stack_limit, stack_base).is_none() {
         let rsp_hex = win32_abi_core.format_hex_u64(cpu.gpr[x86_cpu.GPR_RSP])
         let msg = "failed to build Win64 frame: RSP $rsp_hex outside guest stack bounds"
         emit_stderr_line("error: $msg")
@@ -9813,60 +9902,63 @@ priv fn run_guest_call_ext(
         ri.atomics.jit_enabled.load(.Acquire) != 0u32 || ri.atomics.aot_only.load(.Acquire) != 0u32
     }
 
-    // Execute Win64 call-frame writes inside `with_fault_trap` so a `PROT_NONE`
-    // or unmapped page at `RSP` (even inside `[stack_limit, stack_base]`) cannot
-    // cause an untrapped host fault.
-    let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_SETUP_FRAME)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_ENTRY, entry_rip)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_SENTINEL, sentinel)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RCX, args.rcx)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RDX, args.rdx)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R8, args.r8)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R9, args.r9)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, n_stack)
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_XMM_MASK, args.xmm_mask.to_u64())
-    port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_TAG, SETUP_ERR_FRAME)
-    for i in 0u64..4u64 {
-        let base = pkt_addr + PKT_SETUP_XMM + i * 16u64
-        port_guest_mem.GuestMemSys.wr_u64(base, args.xmm[i].lo)
-        port_guest_mem.GuestMemSys.wr_u64(base + 8u64, args.xmm[i].hi)
-    }
-    for i in 0u64..n_stack {
-        port_guest_mem.GuestMemSys.wr_u64(args_addr + i * 8u64, args.stack_args[i])
-    }
-    match (try port_signals.with_fault_trap(
-        trap_addr,
-        port_signals.SIG_MASK_ALL,
-        RunnerSyms.burst(),
-        pkt_addr,
-    )) {
-        .Err(sig_err) => {
-            emit_stderr_line("error: fault trap failed during frame setup: $sig_err")
-            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
+    let orig_rsp = restore_rsp
+    if !preserve_cpu {
+        // Execute Win64 call-frame writes inside `with_fault_trap` so a `PROT_NONE`
+        // or unmapped page at `RSP` (even inside `[stack_limit, stack_base]`) cannot
+        // cause an untrapped host fault.
+        let _ = (try x86_exec.write_cpu_raw(cpu_addr, cpu)).is_ok()
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_MODE, PKT_MODE_SETUP_FRAME)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_ENTRY, entry_rip)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_SENTINEL, sentinel)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RCX, args.rcx)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_RDX, args.rdx)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R8, args.r8)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_R9, args.r9)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_NSTACK, n_stack)
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_SETUP_XMM_MASK, args.xmm_mask.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(pkt_addr + PKT_OUT_TAG, SETUP_ERR_FRAME)
+        for i in 0u64..4u64 {
+            let base = pkt_addr + PKT_SETUP_XMM + i * 16u64
+            port_guest_mem.GuestMemSys.wr_u64(base, args.xmm[i].lo)
+            port_guest_mem.GuestMemSys.wr_u64(base + 8u64, args.xmm[i].hi)
         }
-        .Ok(.Faulted(fault)) => {
-            let rec = eh_fault_record_from_signal(fault, entry_rip)
-            let orig_rsp_fs = cpu.gpr[x86_cpu.GPR_RSP]
-            cpu.rip = entry_rip
-            match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true) {
-                .Done(r) => return r
-                .Resumed | .Unhandled => {}
+        for i in 0u64..n_stack {
+            port_guest_mem.GuestMemSys.wr_u64(args_addr + i * 8u64, args.stack_args[i])
+        }
+        match (try port_signals.with_fault_trap(
+            trap_addr,
+            port_signals.SIG_MASK_ALL,
+            RunnerSyms.burst(),
+            pkt_addr,
+        )) {
+            .Err(sig_err) => {
+                emit_stderr_line("error: fault trap failed during frame setup: $sig_err")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "fault trap error" })
             }
-            let desc = port_signals.format_fault(fault)
-            let sym = symbolize_addr(h, entry_rip)
-            let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
-            emit_stderr_line("FAULT $code_hex guest_rip=$sym (Win64 frame setup) host=[$desc]")
-            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
+            .Ok(.Faulted(fault)) => {
+                let rec = eh_fault_record_from_signal(fault, entry_rip)
+                let orig_rsp_fs = cpu.gpr[x86_cpu.GPR_RSP]
+                cpu.rip = entry_rip
+                match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true) {
+                    .Done(r) => return r
+                    .Resumed | .Unhandled => {}
+                }
+                let desc = port_signals.format_fault(fault)
+                let sym = symbolize_addr(h, entry_rip)
+                let code_hex = win32_abi_core.format_hex_u64(rec.code.to_u64())
+                emit_stderr_line("FAULT $code_hex guest_rip=$sym (Win64 frame setup) host=[$desc]")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "FAULT $code_hex at $sym" })
+            }
+            .Ok(.Ok(_)) => {}
         }
-        .Ok(.Ok(_)) => {}
+        if port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG) != SETUP_OK {
+            let msg = "failed to build Win64 frame"
+            emit_stderr_line("error: $msg")
+            return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
+        }
+        orig_rsp = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
     }
-    if port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_TAG) != SETUP_OK {
-        let msg = "failed to build Win64 frame"
-        emit_stderr_line("error: $msg")
-        return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: msg })
-    }
-    let orig_rsp = port_guest_mem.GuestMemSys.rd_u64(pkt_addr + PKT_OUT_A)
     let teb = if cpu.jx.teb != 0u64 {
         cpu.jx.teb
     } else {
@@ -9887,9 +9979,12 @@ priv fn run_guest_call_ext(
             ctx_addr,
             cpu_addr,
             x87_addr,
+            preserve_cpu,
         )
     }
-    let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+    if !preserve_cpu {
+        let _ = (try x86_exec.read_cpu_raw_into(cpu_addr, mut cpu)).is_ok()
+    }
     // Attach the thread's persistent `X87State` & `Avx512State` page so x87/AVX-512
     // architectural state persists across guest calls/callbacks and survives `siglongjmp`.
     let coproc_va = if cpu.jx.x87_state == 0u64 || cpu.jx.avx512_state == 0u64 {
@@ -10268,6 +10363,7 @@ priv fn make_empty_meta(
         eh_fault_depth: Map.new()
         eh_unhandled_active: Set.new()
         threads: Map.new()
+        thread_contexts: Map.new()
         next_thread_seq: 1u64
         next_tid: 2u32
         disabled_thread_notify: Set.new()

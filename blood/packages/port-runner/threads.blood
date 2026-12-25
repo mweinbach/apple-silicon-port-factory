@@ -16,6 +16,18 @@ priv const WAIT_TIMEOUT_U32: u32 = 258u32
 priv const WAIT_FAILED_U32: u32 = 0xFFFF_FFFFu32
 priv const INFINITE_MS: u32 = 0xFFFF_FFFFu32
 priv const STILL_ACTIVE_U32: u32 = 259u32
+priv const SUSPEND_FAILED_U32: u32 = 0xFFFF_FFFFu32
+priv const MAXIMUM_SUSPEND_COUNT: u32 = 127u32
+priv const ERROR_SIGNAL_REFUSED_U32: u32 = 156u32
+priv const SUSPENDED_CTX_WAIT_MAX_NS: u64 = 5_000_000_000u64
+priv const SUSPENDED_INIT_FRAME_BYTES: u64 = 0x28u64
+priv const DEFAULT_THREAD_EFLAGS: u32 = 0x0000_0202u32
+priv const CTX_BIT_CONTROL: u32 = 0x01u32
+priv const CTX_BIT_INTEGER: u32 = 0x02u32
+priv const CTX_BIT_SEGMENTS: u32 = 0x04u32
+priv const CTX_BIT_FLOATING_POINT: u32 = 0x08u32
+priv const CTX_BIT_DEBUG_REGISTERS: u32 = 0x10u32
+priv const CTX_SUPPORTED_BITS: u32 = 0x1Fu32
 priv const ERROR_TIMEOUT_U32: u32 = 1460u32
 priv const CV_LOCKMODE_SHARED: u32 = 1u32
 priv const WAIT_SLICE_MS: u32 = 25u32
@@ -68,6 +80,17 @@ priv struct GuestThreadInfo {
     exit_code: u32
     closed: bool
     sync_done: u8
+}
+
+/// Stored stack bounds and Win64 `CONTEXT` bytes (`0x4D0` B when `ready`) for a
+/// `CREATE_SUSPENDED` `0x39` worker thread prior to first resume (guarded by `h.meta`).
+priv struct GuestThreadContextState {
+    stack_limit: u64
+    stack_base: u64
+    teb_va: u64
+    ready: bool
+    modified: bool
+    ctx_bytes: Vec<u8>
 }
 
 @derive(Copy, Eq, Show)
@@ -1816,6 +1839,10 @@ priv fn wait_single_on_nt_state(
             (p, false)
         }
         .Some(.Timer(_)) => (WaitProbe.NeedNtCall, false)
+        .Some(.Section(_)) if nt.handles.kind_of(target_h) == .Some(.Process) => {
+            let p = if nt.exit_code.is_some() { WaitProbe.Ready(0u32) } else { WaitProbe.Busy }
+            (p, false)
+        }
         .Some(.File(_)) | .Some(.Section(_)) => (WaitProbe.NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH), false)
         .None => (WaitProbe.NtError(win32_ntdll.STATUS_INVALID_HANDLE), false)
     }
@@ -1899,6 +1926,7 @@ priv fn try_wait_multiple_any_borrowed(
                 match nt.handles.get(translated[i]) {
                     .Some(.Event(_)) | .Some(.Mutant(_)) | .Some(.Semaphore(_)) => {}
                     .Some(.Timer(_)) => return .NeedNtCall
+                    .Some(.Section(_)) if nt.handles.kind_of(translated[i]) == .Some(.Process) => {}
                     .Some(.File(_)) | .Some(.Section(_)) => return .NtError(win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH)
                     .None => return .NtError(win32_ntdll.STATUS_INVALID_HANDLE)
                 }
@@ -1918,6 +1946,11 @@ priv fn try_wait_multiple_any_borrowed(
                     }
                     .Some(.Semaphore(sem)) => {
                         if (try sem.try_acquire()).ok() ?? false {
+                            return .Ready(i.to_u32())
+                        }
+                    }
+                    .Some(.Section(_)) if nt.handles.kind_of(translated[i]) == .Some(.Process) => {
+                        if nt.exit_code.is_some() {
                             return .Ready(i.to_u32())
                         }
                     }
@@ -2672,6 +2705,16 @@ priv fn spawn_guest_thread_opt_pin(
             closed: false
             sync_done: 1u8
         })
+        if suspended {
+            m.thread_contexts.insert(th, GuestThreadContextState {
+                stack_limit: 0u64
+                stack_base: 0u64
+                teb_va: 0u64
+                ready: false
+                modified: false
+                ctx_bytes: []
+            })
+        }
         (th, assigned_tid)
     }
     if req.thread_id_out_va != 0u64 {
@@ -2737,7 +2780,10 @@ priv fn spawn_guest_thread_opt_pin(
                 }
             }
         }
-        let n_thr = with_meta(h) { mut m => m.threads.len() }
+        let n_thr = with_meta(h) { mut m =>
+            let _ = m.thread_contexts.remove(handle)
+            m.threads.len()
+        }
         if meta_trace_gpu(h) { emit_stderr_line("[thread-fail] spawn_tx.try_send failed (threads=$n_thr)") }
         let _ = close_thread_handle(h, handle)
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
@@ -2904,6 +2950,7 @@ priv fn close_thread_handle(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
                     unreg_k32 = true
                     cleanup_events = .Some((info.done_event, info.resume_event))
                     let _ = m.threads.remove(th)
+                    let _ = m.thread_contexts.remove(th)
                 } else {
                     unreg_k32 = true
                     let ni = info
@@ -2994,6 +3041,297 @@ priv fn resume_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { RunnerHostS
     prev
 }
 
+priv fn suspend_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let (ret, err): (u32, u32) = with_meta(h) { mut m =>
+        match m.threads.get_cloned(th) {
+            .None => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_INVALID_HANDLE)
+            .Some(info) if info.closed => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_INVALID_HANDLE)
+            .Some(info) if info.exited => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_ACCESS_DENIED)
+            .Some(info) if info.suspend_count == 0u32 => (SUSPEND_FAILED_U32, win32_abi_core.ERROR_NOT_SUPPORTED)
+            .Some(info) if info.suspend_count >= MAXIMUM_SUSPEND_COUNT => (SUSPEND_FAILED_U32, ERROR_SIGNAL_REFUSED_U32)
+            .Some(info) => {
+                let prev = info.suspend_count
+                let ni = info
+                ni.suspend_count = prev + 1u32
+                m.threads.insert(th, ni)
+                (prev, 0u32)
+            }
+        }
+    }
+    if err != 0u32 {
+        win32_rt_base.tls_set_last_error(err)
+    }
+    ret
+}
+
+priv fn copy_ctx_range(mut dst: [u8], src: [u8], off: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[off + i] = src[off + i]
+        i += 1u64
+    }
+}
+
+priv fn ctx_wr_u16(mut dst: [u8], off: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut dst, off, v)
+}
+
+priv fn ctx_wr_u32(mut dst: [u8], off: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, off, v)
+}
+
+priv fn ctx_wr_u64(mut dst: [u8], off: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, off, v)
+}
+
+priv fn init_thread_context_slice(mut dst: [u8], start_va: u64, param: u64, init_rsp: u64) {
+    ctx_wr_u32(mut dst, win32_abi_core.CTX_OFF_CONTEXT_FLAGS, win32_abi_core.CONTEXT_FULL)
+    ctx_wr_u32(mut dst, win32_abi_core.CTX_OFF_MX_CSR, win32_abi_core.DEFAULT_MXCSR)
+    ctx_wr_u32(mut dst, win32_abi_core.CTX_OFF_FLT_SAVE + x86_eh.FLT_MXCSR, win32_abi_core.DEFAULT_MXCSR)
+    ctx_wr_u16(mut dst, win32_abi_core.CTX_OFF_SEG_CS, win32_abi_core.DEFAULT_USER_CS)
+    ctx_wr_u16(mut dst, win32_abi_core.CTX_OFF_SEG_SS, win32_abi_core.DEFAULT_USER_SS)
+    ctx_wr_u32(mut dst, win32_abi_core.CTX_OFF_EFLAGS, DEFAULT_THREAD_EFLAGS)
+    ctx_wr_u64(mut dst, win32_abi_core.CTX_OFF_RCX, param)
+    ctx_wr_u64(mut dst, win32_abi_core.CTX_OFF_RSP, init_rsp)
+    ctx_wr_u64(mut dst, win32_abi_core.CTX_OFF_RIP, start_va)
+}
+
+priv fn make_initial_thread_context_bytes(start_va: u64, param: u64, init_rsp: u64) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE)
+    init_thread_context_slice(mut buf.view_of_mut(), start_va, param, init_rsp)
+    buf
+}
+
+priv fn merge_context_bytes_by_flags(
+    mut dst: [u8],
+    src: [u8],
+    req_flags: u32,
+    is_set: bool,
+) -> u32 {
+    if (req_flags & win32_abi_core.CONTEXT_AMD64) == 0u32 {
+        return 0u32
+    }
+    let bits = req_flags & CTX_SUPPORTED_BITS
+    if bits == 0u32 {
+        return 0u32
+    }
+    if (bits & CTX_BIT_CONTROL) != 0u32 {
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_CS, 2u64)
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_SS, 2u64)
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_EFLAGS, 4u64)
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_RSP, 8u64)
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_RIP, 8u64)
+    }
+    if (bits & CTX_BIT_INTEGER) != 0u32 {
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_RAX, 32u64) // rax, rcx, rdx, rbx
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_RBP, 88u64) // rbp, rsi, rdi, r8..r15
+    }
+    if (bits & CTX_BIT_SEGMENTS) != 0u32 {
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_DS, 8u64) // ds, es, fs, gs
+    }
+    if (bits & CTX_BIT_FLOATING_POINT) != 0u32 {
+        let flt_mx_off = win32_abi_core.CTX_OFF_FLT_SAVE + x86_eh.FLT_MXCSR
+        let prev_mx = std.bytes.load_u32_le(dst, win32_abi_core.CTX_OFF_MX_CSR)
+        let prev_flt_mx = std.bytes.load_u32_le(dst, flt_mx_off)
+        let src_mx = std.bytes.load_u32_le(src, win32_abi_core.CTX_OFF_MX_CSR)
+        let src_flt_mx = std.bytes.load_u32_le(src, flt_mx_off)
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_FLT_SAVE, win32_abi_core.CTX_FLT_SAVE_SIZE)
+        let next_mx = if is_set {
+            if src_mx == 0u32 && src_flt_mx != 0u32 && src_flt_mx != prev_flt_mx {
+                src_flt_mx
+            } else if src_mx != prev_mx {
+                src_mx
+            } else if src_flt_mx != prev_flt_mx {
+                src_flt_mx
+            } else {
+                src_mx
+            }
+        } else {
+            src_mx
+        }
+        std.bytes.store_u32_le_slice(mut dst, win32_abi_core.CTX_OFF_MX_CSR, next_mx)
+        std.bytes.store_u32_le_slice(mut dst, flt_mx_off, next_mx)
+    }
+    if (bits & CTX_BIT_DEBUG_REGISTERS) != 0u32 {
+        copy_ctx_range(mut dst, src, win32_abi_core.CTX_OFF_DR, 48u64)
+    }
+    win32_abi_core.CONTEXT_AMD64 | bits
+}
+
+priv fn wait_suspended_thread_context_ready(
+    h: RunnerHandle,
+    th: u64,
+) -> i32 needs { std.sys.Clock } {
+    let start_ns: u64 = 0u64
+    loop {
+        // `1` = waiting for worker stack/context init; `<= 0` = terminal NTSTATUS.
+        let poll: i32 = with_meta(h) { mut m =>
+            match m.threads.get_cloned(th) {
+                .None => return win32_ntdll.STATUS_INVALID_HANDLE
+                .Some(info) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
+                .Some(info) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
+                .Some(info) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
+                .Some(_) => {}
+            }
+            match m.thread_contexts.get_view(th) {
+                .Some(st) if st.ready => 0i32
+                .Some(_) => 1i32
+                .None => win32_ntdll.STATUS_NOT_SUPPORTED
+            }
+        }
+        if poll != 1i32 {
+            return poll
+        }
+        let spawner_done = std.sync.Shared.with(h.inner) { ri =>
+            ri.atomics.spawner_done.load(.Acquire) != 0u32
+        }
+        if spawner_done || !(check_wait_abort(h) is .None) {
+            return win32_ntdll.STATUS_NOT_SUPPORTED
+        }
+        let now = std.sys.Clock.now()
+        if start_ns == 0u64 {
+            start_ns = now
+        } else if now >= start_ns && (now - start_ns) >= SUSPENDED_CTX_WAIT_MAX_NS {
+            return win32_ntdll.STATUS_NOT_SUPPORTED
+        }
+        sleep_brief_ns(WAIT_POLL_INIT_NS)
+    }
+}
+
+priv fn get_guest_thread_context_nt(
+    h: RunnerHandle,
+    th: u64,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if ctx_va == 0u64 {
+        return win32_ntdll.STATUS_INVALID_PARAMETER
+    }
+    let ready_st = wait_suspended_thread_context_ready(h, th)
+    if ready_st != 0i32 {
+        return ready_st
+    }
+    let buf = Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE)
+    if !runner_subpage_read(h, ctx_va, mut buf.view_of_mut()) {
+        return win32_ntdll.STATUS_ACCESS_VIOLATION
+    }
+    let req_flags = std.bytes.load_u32_le(buf.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
+    let (copy_st, snap): (i32, Vec<u8>) = with_meta(h) { mut m =>
+        match m.threads.get_cloned(th) {
+            .None => return (win32_ntdll.STATUS_INVALID_HANDLE, [])
+            .Some(info) if info.closed => return (win32_ntdll.STATUS_INVALID_HANDLE, [])
+            .Some(info) if info.exited => return (win32_ntdll.STATUS_ACCESS_DENIED, [])
+            .Some(info) if info.suspend_count == 0u32 => return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
+            .Some(_) => {}
+        }
+        let .Some(st) = m.thread_contexts.get_view(th) else {
+            return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
+        }
+        if !st.ready || st.ctx_bytes.len() != win32_abi_core.CONTEXT_SIZE {
+            return (win32_ntdll.STATUS_NOT_SUPPORTED, [])
+        }
+        (0i32, st.ctx_bytes.clone())
+    }
+    if copy_st != 0i32 {
+        return copy_st
+    }
+    let copied_flags = merge_context_bytes_by_flags(mut buf.view_of_mut(), snap.view_of(), req_flags, false)
+    ctx_wr_u32(mut buf.view_of_mut(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS, copied_flags)
+    if !runner_subpage_write(h, ctx_va, buf.view_of()) {
+        return win32_ntdll.STATUS_ACCESS_VIOLATION
+    }
+    0i32
+}
+
+priv fn set_guest_thread_context_nt(
+    h: RunnerHandle,
+    th: u64,
+    ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if ctx_va == 0u64 {
+        return win32_ntdll.STATUS_INVALID_PARAMETER
+    }
+    let ready_st = wait_suspended_thread_context_ready(h, th)
+    if ready_st != 0i32 {
+        return ready_st
+    }
+    let buf = Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE)
+    if !runner_subpage_read(h, ctx_va, mut buf.view_of_mut()) {
+        return win32_ntdll.STATUS_ACCESS_VIOLATION
+    }
+    let req_flags = std.bytes.load_u32_le(buf.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
+    with_meta(h) { mut m =>
+        match m.threads.get_cloned(th) {
+            .None => return win32_ntdll.STATUS_INVALID_HANDLE
+            .Some(info) if info.closed => return win32_ntdll.STATUS_INVALID_HANDLE
+            .Some(info) if info.exited => return win32_ntdll.STATUS_ACCESS_DENIED
+            .Some(info) if info.suspend_count == 0u32 => return win32_ntdll.STATUS_NOT_SUPPORTED
+            .Some(_) => {}
+        }
+        let .Some(st) = m.thread_contexts.remove(th) else {
+            return win32_ntdll.STATUS_NOT_SUPPORTED
+        }
+        if !st.ready || st.ctx_bytes.len() != win32_abi_core.CONTEXT_SIZE {
+            m.thread_contexts.insert(th, move st)
+            return win32_ntdll.STATUS_NOT_SUPPORTED
+        }
+        let applied = merge_context_bytes_by_flags(mut st.ctx_bytes.view_of_mut(), buf.view_of(), req_flags, true)
+        if applied != 0u32 {
+            let cur_flags = std.bytes.load_u32_le(st.ctx_bytes.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
+            ctx_wr_u32(mut st.ctx_bytes.view_of_mut(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS, cur_flags | applied)
+            if (applied & (CTX_BIT_CONTROL | CTX_BIT_INTEGER | CTX_BIT_FLOATING_POINT)) != 0u32 {
+                st.modified = true
+            }
+        }
+        m.thread_contexts.insert(th, move st)
+        0i32
+    }
+}
+
+priv fn take_modified_thread_context_bytes(
+    mut m: SharedMeta,
+    handle: u64,
+) -> (Vec<u8>, u64) {
+    if m.thread_contexts.remove(handle) is .Some(st) && st.modified && st.ctx_bytes.len() == win32_abi_core.CONTEXT_SIZE {
+        return (move st.ctx_bytes, st.stack_limit)
+    }
+    ([], 0u64)
+}
+
+priv fn wait_and_take_suspended_context(
+    h: RunnerHandle,
+    handle: u64,
+    resume_event: u64,
+) -> (Vec<u8>, u64, bool) needs { RunnerHostServices, win32_ws2.EventSignaler } {
+    loop {
+        let still_suspended = with_meta(h) { mut m =>
+            match m.threads.get_cloned(handle) {
+                .Some(info) => !info.exited && info.suspend_count > 0u32
+                .None => false
+            }
+        }
+        if !still_suspended {
+            let (bytes, sl) = with_meta(h) { mut m => take_modified_thread_context_bytes(mut m, handle) }
+            return (move bytes, sl, true)
+        }
+        if is_process_exiting(h) {
+            let _ = with_meta(h) { mut m => m.thread_contexts.remove(handle) }
+            return ([], 0u64, false)
+        }
+        match wait_single_unlocked(h, resume_event, INFINITE_MS, 0u32) {
+            .Done(rc) => {
+                if rc == WAIT_FAILED_U32 {
+                    let _ = with_meta(h) { mut m => m.thread_contexts.remove(handle) }
+                    return ([], 0u64, false)
+                }
+            }
+            .Timeout | .Exiting => {
+                let _ = with_meta(h) { mut m => m.thread_contexts.remove(handle) }
+                return ([], 0u64, false)
+            }
+        }
+    }
+}
+
 priv fn run_worker_task(
     move h: RunnerHandle,
     move ext: ExtHandle,
@@ -3053,6 +3391,26 @@ priv fn run_worker_task(
                         active_rsp: stack_base
                         is_worker: true
                     })
+                    if msg is .Thread { handle, start_va, param, resume_event, .. } && resume_event != 0u64 {
+                        if meta.threads.get_cloned(handle) is .Some(info) && !info.exited {
+                            let init_rsp = if stack_base >= stack_limit + SUSPENDED_INIT_FRAME_BYTES {
+                                let r = stack_base - SUSPENDED_INIT_FRAME_BYTES
+                                port_guest_mem.GuestMemSys.zero(r, SUSPENDED_INIT_FRAME_BYTES)
+                                port_guest_mem.GuestMemSys.wr_u64(r, x86_exec.DEFAULT_RETURN_SENTINEL)
+                                r
+                            } else {
+                                stack_base
+                            }
+                            meta.thread_contexts.insert(handle, GuestThreadContextState {
+                                stack_limit
+                                stack_base
+                                teb_va
+                                ready: true
+                                modified: false
+                                ctx_bytes: make_initial_thread_context_bytes(start_va, param, init_rsp)
+                            })
+                        }
+                    }
                 }
             }
             slot = .Some(move m)
@@ -3234,14 +3592,27 @@ priv fn run_worker_body(
     cpu.jx.teb = teb_va
     match msg {
         .Thread { handle, start_va, param, tid, done_event, resume_event, sync_cb, inherited_tref, inherited_pref, pinned_module, .. } => {
-            if resume_event != 0u64 {
-                let _ = wait_single_unlocked(h, resume_event, INFINITE_MS, 0u32)
+            let (resumed_bytes, resumed_stack_limit, resumed_ok): (Vec<u8>, u64, bool) = if resume_event != 0u64 {
+                wait_and_take_suspended_context(h, handle, resume_event)
+            } else {
+                ([], 0u64, true)
             }
+            let has_mod_ctx = resumed_bytes.len() == win32_abi_core.CONTEXT_SIZE
             let exit_code: u32 = 0u32
-            if !is_process_exiting(h) {
+            if resumed_ok && !is_process_exiting(h) {
+                if has_mod_ctx {
+                    let saved_rsp = std.bytes.load_u64_le(resumed_bytes.view_of(), win32_abi_core.CTX_OFF_RSP)
+                    if saved_rsp > resumed_stack_limit && saved_rsp < stack_base {
+                        let safe_rsp = saved_rsp & (std.u64.MAX ^ 15u64)
+                        if safe_rsp >= resumed_stack_limit + 0x1000u64 {
+                            cpu.write_gpr(.RSP, safe_rsp)
+                        }
+                    }
+                }
                 run_dll_thread_notify(h, mut cpu, DLL_THREAD_ATTACH)
+                cpu.write_gpr(.RSP, stack_base)
             }
-            let sync_ok = true
+            let sync_ok = resumed_ok
             if sync_cb != 0u64 && !is_process_exiting(h) {
                 let sargs = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
                 match run_guest_call_ext(h, ext_v, mut cpu, sync_cb, move sargs) {
@@ -3273,8 +3644,16 @@ priv fn run_worker_body(
                 set_thread_sync_done(h, handle, if sync_ok { 1u8 } else { 2u8 })
             }
             if sync_ok && !is_process_exiting(h) {
-                let args = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
-                exit_code = match run_guest_call_ext(h, ext_v, mut cpu, start_va, move args) {
+                let call_res = if has_mod_ctx {
+                    let saved_teb = cpu.jx.teb
+                    apply_suspended_context_bytes_to_cpu(mut cpu, resumed_bytes.view_of())
+                    cpu.jx.teb = saved_teb
+                    run_guest_resumed_ext(h, ext_v, mut cpu, stack_base)
+                } else {
+                    let args = x86_exec.GuestArgs.regs(param, 0u64, 0u64, 0u64)
+                    run_guest_call_ext(h, ext_v, mut cpu, start_va, move args)
+                }
+                exit_code = match call_res {
                     .Returned { rax } => (rax & 0xFFFF_FFFFu64).to_u32()
                     .Stopped(.ThreadExit { code }) => code
                     .Stopped(.Exit { code, reason }) => {
@@ -3287,6 +3666,7 @@ priv fn run_worker_body(
                         1u32
                     }
                 }
+                cpu.write_gpr(.RSP, stack_base)
             }
             if sync_ok && (inherited_tref != 0u64 || inherited_pref != 0u64) {
                 shell_misc_cleanup_worker_refs(h, inherited_pref)
@@ -3296,7 +3676,7 @@ priv fn run_worker_body(
                     let _ = (try win32_ntdll.LoaderHooks.unload_dll(pinned_module)).is_ok()
                 }
             }
-            if !is_process_exiting(h) {
+            if resumed_ok && !is_process_exiting(h) {
                 run_dll_thread_notify(h, mut cpu, DLL_THREAD_DETACH)
             }
             // Drain FLS exit destructors, unregister TEB/Toolhelp32 thread, and clear
@@ -3346,6 +3726,7 @@ priv fn finish_guest_thread(
     let exited_tid: Option<u32> = .None
     let remove_handle_tid = false
     with_meta(h) { mut m =>
+        let _ = m.thread_contexts.remove(handle)
         if m.threads.get_cloned(handle) is .Some(info) {
             exited_tid = .Some(info.tid)
             if info.closed {
